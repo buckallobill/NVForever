@@ -228,7 +228,7 @@ fn show_notes(
                     (false, true) => ("sKarmaMajorLost", "sKarmaMajorLostImage", "UIKarmaDown"),
                     (false, false) => ("sKarmaMinorLost", "sKarmaMinorLostImage", "UIKarmaDown"),
                 };
-                let setting = |n: &str| match sim.forms.settings.get(&n.to_ascii_lowercase()) {
+                let setting = |n: &str| match sim.world.setting_value(n) {
                     Some(fnv_sim::settings::Setting::Str(s)) => Some(s.clone()),
                     _ => None,
                 };

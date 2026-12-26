@@ -712,6 +712,9 @@ pub struct Character {
     /// (`crate::coop_questlines::QuestSync`): they go with it to every host.
     #[serde(skip_serializing_if = "crate::coop_questlines::QuestSync::is_empty", default)]
     pub quest_sync: crate::coop_questlines::QuestSync,
+    /// What it was paid of its hosts' awards (`crate::coop_rewards::CoopAwards`): with its XP.
+    #[serde(skip_serializing_if = "crate::coop_rewards::CoopAwards::is_empty", default)]
+    pub coop_awards: crate::coop_rewards::CoopAwards,
 }
 
 impl Character {
@@ -739,6 +742,7 @@ impl Character {
             character_id: p.character_id,
             claims: p.claims.clone(),
             quest_sync: p.quest_sync.clone(),
+            coop_awards: p.coop_awards.clone(),
         }
     }
 }
@@ -769,6 +773,7 @@ impl Character {
         p.character_id = self.character_id;
         p.claims = self.claims.clone();
         p.quest_sync = self.quest_sync.clone();
+        p.coop_awards = self.coop_awards.clone();
     }
 }
 
@@ -903,6 +908,7 @@ impl Game<'_> {
     /// The host's quest view and ended quests are forgotten: this game is no guest now.
     pub fn coop_forget_host_quests(&mut self) {
         self.guest_wrote.clear();
+        self.guest_tool_wrote.clear();
         self.coop_host_quest = None;
         self.coop_host_ended.clear();
         self.coop_host_objectives.clear();
@@ -945,9 +951,10 @@ impl Game<'_> {
     }
 
     /// A guest's: the host's story for a script running as `inst`, when it reads the
-    /// host's ([`HostStory`]: a guest's game, a placed reference's script).
+    /// host's ([`HostStory`]: a guest's game, a placed reference's script, a quest weapon's
+    /// (`crate::coop_quest_tools`), or anything while [`Game::reads_host`]).
     pub fn host_story(&self, inst: Option<crate::game::InstKey>) -> Option<&HostStory> {
-        (self.coop_guest && matches!(inst, Some(crate::game::InstKey::Ref { .. }))).then_some(&self.coop_host_story)
+        (self.coop_guest && (self.reads_host || matches!(inst, Some(crate::game::InstKey::Ref { .. })) || self.guest_tool(inst))).then_some(&self.coop_host_story)
     }
 
     /// Player `slot` (2–4), when the game has one.
@@ -1495,6 +1502,22 @@ impl Game<'_> {
         self.story_hold(actor, true)
     }
 
+    /// The story hold the screens show now, with the players still not near its NPC: the
+    /// story NPC and its far players' actors, for the host's guests to be offered a
+    /// teleport (`nvf_coop::net::SceneView::waiting`). Not cut off by [`StoryWait::shown`]:
+    /// that only hides the host's own banner, while the guests stay offered the teleport for
+    /// as long as the NPC's greet keeps asking. Empty once the host's last ask is
+    /// older than [`STORY_WAIT_LIVE`] (a host that walked away), or every player is near
+    /// it. The far players are measured again here, all of them, not only those far when
+    /// it was asked: one that walked off since holds the host's talk as much (the gate
+    /// measures every player, `Game::story_hold`). Measures in the game's world, so asked
+    /// with it in place.
+    pub fn story_wait_live(&self) -> Option<(FormId, Vec<FormId>)> {
+        let w = self.coop_story_wait.as_ref().filter(|w| !self.coop_guest && self.time - w.at <= STORY_WAIT_LIVE)?;
+        let far = self.players_far_from(w.actor);
+        (!far.is_empty()).then_some((w.actor, far))
+    }
+
     fn story_hold(&mut self, actor: FormId, by_npc: bool) -> bool {
         if self.coop_guest || self.coop_actors.is_empty() {
             self.coop_story_wait = None;
@@ -1540,6 +1563,11 @@ pub struct StoryWait {
     /// ([`Game::story_gate_npc`]).
     pub by_npc: bool,
 }
+
+/// How long (game seconds) after the host last asked to talk a hold still offers the far
+/// guests a teleport [design: a host that walked away from the NPC stops the offer; an
+/// NPC's greet asks again every update, so it lasts while it does].
+pub const STORY_WAIT_LIVE: f64 = 20.0;
 
 /// How long (game seconds) a hold an NPC's greet asked for shows on the screens
 /// ([`Game::story_gate_npc`]) [design: long enough to read the banner once].

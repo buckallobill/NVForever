@@ -623,7 +623,7 @@ fn is_authored(world: &fnv_sim::World, r: FormId, v: &Value) -> bool {
 }
 
 /// Whether reference `r` is in the area of a player at `place`, `feet`.
-fn in_area(world: &fnv_sim::World, r: FormId, place: Place, feet: [f32; 3]) -> bool {
+pub(super) fn in_area(world: &fnv_sim::World, r: FormId, place: Place, feet: [f32; 3]) -> bool {
     let (cell, pos) = match world.peek(r) {
         Some(s) => (s.cell, s.pos),
         None => match world.placed.get(r) {
@@ -2701,8 +2701,10 @@ pub(super) fn dismember_in(mut coop: ResMut<Coop>, mut script: Option<ResMut<nvf
 /// them and passes them on to the other guests, never back to the sender. Their damage
 /// already reaches the host as hits, so only the look and the sound go. What each game
 /// sets off by itself as before (a destructible's stage blast, gas) does not go,
-/// and neither does a body part's own blast (`gore`: it goes as its part does,
-/// `Effect::Dismember`) or one [`blasts_in`] showed (`remote`).
+/// and neither does the blast of a limb blown off or cut (`crate::dismember` sends it not
+/// `shared`: it goes as its part does, `Effect::Dismember`) or one [`blasts_in`] showed
+/// (`remote`). A body part's blast the simulation set off (a script's)
+/// goes as any other: nothing else would show it there.
 pub(super) fn blasts_out(mut coop: ResMut<Coop>, mut booms: MessageReader<nvf_play::combat::ExplosionFx>) {
     let Some(link) = coop.link.as_ref() else {
         booms.clear();
@@ -2713,8 +2715,8 @@ pub(super) fn blasts_out(mut coop: ResMut<Coop>, mut booms: MessageReader<nvf_pl
     // follows that guest's place, and goes to it too.
     let sent: Vec<(Option<u8>, Blast)> = booms
         .read()
-        .filter(|b| blast_goes(host, b.gore, b.remote, b.shared, b.own))
-        .map(|b| (b.cause.and_then(|c| coop.peers.iter().find(|(_, p)| p.actor == Some(c)).map(|(&id, _)| id)), Blast { explosion: b.explosion.0, pos: b.point, look: wire_look(b.look) }))
+        .filter(|b| blast_goes(host, b.remote, b.shared, b.own))
+        .map(|b| (b.cause.and_then(|c| coop.peers.iter().find(|(_, p)| p.actor == Some(c)).map(|(&id, _)| id)), Blast { explosion: b.explosion.0, pos: b.point, look: wire_look(b.look), turn: b.turn }))
         .collect();
     if sent.is_empty() {
         return;
@@ -2731,11 +2733,11 @@ pub(super) fn blasts_out(mut coop: ResMut<Coop>, mut booms: MessageReader<nvf_pl
 }
 
 /// Whether this game sends a blast on (see [`blasts_out`]): `host`, and its
-/// [`ExplosionFx`](nvf_play::combat::ExplosionFx) `gore`, `remote`, `shared`, `own`.
+/// [`ExplosionFx`](nvf_play::combat::ExplosionFx) `remote`, `shared`, `own`.
 /// A guest sends only those its own player caused (its water splash too: it carries its
 /// blast's `own`).
-fn blast_goes(host: bool, gore: bool, remote: bool, shared: bool, own: bool) -> bool {
-    shared && !gore && !remote && (host || own)
+fn blast_goes(host: bool, remote: bool, shared: bool, own: bool) -> bool {
+    shared && !remote && (host || own)
 }
 
 /// The impacts this game showed ([`nvf_play::combat::CombatStats::shared_impacts`]) go to the
@@ -2832,31 +2834,43 @@ pub(super) fn blasts_in(
     sfx: Option<Res<nvf_play::sfx::Sfx>>,
     mut phys: Option<ResMut<nvf_play::phys::PhysState>>,
     mut impacts: MessageWriter<nvf_play::combat::RemoteImpact>,
+    combat: Option<Res<nvf_play::combat::Combat>>,
     mut booms: MessageWriter<nvf_play::combat::ExplosionFx>,
     mut sounds: MessageWriter<nvf_play::sfx::PlaySound>,
 ) {
-    use nvf_play::combat::ExplosionLook;
     for b in std::mem::take(&mut coop.repl.blasts_in) {
-        let look = match b.look {
-            Blast::HIDDEN => ExplosionLook::Hidden,
-            Blast::SURFACE => ExplosionLook::WaterSurface,
-            _ => ExplosionLook::Own,
-        };
         let id = FormId(b.explosion);
         debug!("replication: an explosion {id} went off at {:?} in another game: shown and heard here", b.pos);
-        booms.write(nvf_play::combat::ExplosionFx { explosion: id, point: b.pos, cause: None, normal: None, look, gore: false, shared: false, own: false, remote: true });
+        let shown = shown_blast(&b, combat.as_deref().map(|c| &c.forms));
+        let look = shown.look;
+        booms.write(shown);
         if let Some(e) = sfx.as_deref().and_then(|s| s.forms.explosions.get(&id)) {
             for sound in e.sound_1.into_iter().chain(e.sound_2) {
                 sounds.write(nvf_play::sfx::PlaySound { sound, at: Some(b.pos) });
             }
             // The dirt it throws up, on this game's own ground; none where it throws up water.
-            let (ExplosionLook::Own, Some(p), Some(s), Some(set)) = (look, phys.as_deref_mut(), sfx.as_deref(), e.impact_dataset) else { continue };
+            let (nvf_play::combat::ExplosionLook::Own, Some(p), Some(s), Some(set)) = (look, phys.as_deref_mut(), sfx.as_deref(), e.impact_dataset) else { continue };
             if let Some(hit) = nvf_play::combat::RemoteImpact::blast_ground(p, s, set, b.pos) {
                 debug!("replication: explosion {id} of another game strikes the ground here at {:?}: impact {}", hit.point, hit.impact);
                 impacts.write(hit);
             }
         }
     }
+}
+
+/// The explosion [`blasts_in`] shows for blast `b`. Whether it is a body part's own (a
+/// script's in the host's world) is told by its explosion, not by the message, so
+/// the Gore Shake setting covers it here as in the sender's game (#9442).
+fn shown_blast(b: &Blast, forms: Option<&fnv_combat::CombatForms>) -> nvf_play::combat::ExplosionFx {
+    use nvf_play::combat::ExplosionLook;
+    let look = match b.look {
+        Blast::HIDDEN => ExplosionLook::Hidden,
+        Blast::SURFACE => ExplosionLook::WaterSurface,
+        _ => ExplosionLook::Own,
+    };
+    let id = FormId(b.explosion);
+    let gore = forms.is_some_and(|f| f.body_part_blast(id));
+    nvf_play::combat::ExplosionFx { explosion: id, point: b.pos, cause: None, normal: None, turn: b.turn, look, gore, shared: false, own: false, remote: true, stump: None }
 }
 
 /// Shots waiting to be drawn here at most (a guest's); the rest are not kept [design].
@@ -3286,6 +3300,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_guest_quest_passes_leave_placed_enables_to_the_host() {
+        let r = FormId(0x800);
+        let mut table = fnv_sim::RefTable::default();
+        table.refs.insert(r, placed_in(r.0, 0x0010_0200, true, None));
+        let world = fnv_sim::World::new(Box::leak(Box::default()), Box::leak(Box::new(table)), Default::default());
+        let mut game = crate::outfits::tests::game(world);
+        let ctx = fnv_game::game::RunCtx { self_ref: Some(r), ..Default::default() };
+
+        // Dispatch the same commands inside and outside the guest's periodic quest pass.
+        game.coop_game = true;
+        game.coop_guest = true;
+        game.guest_quest_pass = true;
+        game.run_console_line("Enable", ctx).unwrap();
+        assert!(!game.world.is_enabled(r).unwrap());
+        game.guest_quest_pass = false;
+        game.run_console_line("Enable", ctx).unwrap();
+        assert!(game.world.is_enabled(r).unwrap());
+        game.guest_quest_pass = true;
+        game.run_console_line("Disable", ctx).unwrap();
+        assert!(game.world.is_enabled(r).unwrap());
+
+        // Even with the pass flag set, neither host nor solo is a guest.
+        game.coop_guest = false;
+        for coop in [true, false] {
+            game.coop_game = coop;
+            game.run_console_line("Disable", ctx).unwrap();
+            assert!(!game.world.is_enabled(r).unwrap());
+            game.run_console_line("Enable", ctx).unwrap();
+            assert!(game.world.is_enabled(r).unwrap());
+        }
+    }
+
     /// Issue #7743: Wild Wasteland's items follow one enabler, Initially Disabled and placed
     /// far from them, that the trait's quest script enables [documented:
     /// docs/spec-notes/dead-on-spawn.md §5.3]. The host has the trait, the guest has not:
@@ -3671,8 +3718,8 @@ mod tests {
         assert!(!live.retired_scene_bases.contains_key(&alias));
 
         let save = before.with_character_of(&live);
-        let bytes = serde_json::to_vec(&save).unwrap();
-        let restored = load(&serde_json::from_slice(&bytes).unwrap());
+        let bytes = fnv_game::snapshot_serde::snapshot_to_vec(&save).unwrap();
+        let restored = load(&fnv_game::snapshot_serde::snapshot_from_slice(&bytes).unwrap());
         assert!(restored.world.peek(id).is_none());
         assert_eq!(restored.world.deleted_base(id), Some(alias));
         assert_eq!(restored.checked_snapshot().unwrap().retired_scene_bases, save.retired_scene_bases);
@@ -3713,8 +3760,8 @@ mod tests {
         send_to_guest(&host, &mut sim, &[id, mine]);
         sim.forms.remove_runtime_base(alias);
         guest.world = sim.world;
-        let bytes = serde_json::to_vec(&guest.checked_snapshot().unwrap()).unwrap();
-        let saved: GameSnapshot = serde_json::from_slice(&bytes).unwrap();
+        let bytes = fnv_game::snapshot_serde::snapshot_to_vec(&guest.checked_snapshot().unwrap()).unwrap();
+        let saved: GameSnapshot = fnv_game::snapshot_serde::snapshot_from_slice(&bytes).unwrap();
         let back = load(&saved);
         assert_eq!(back.world.deleted_base(id), Some(alias));
         assert!(back.world.peek(id).is_none());
@@ -3794,7 +3841,7 @@ mod tests {
     /// shows on the ground under it here too (#6477).
     #[test]
     fn another_players_blast_strikes_the_ground_under_it() {
-        let hits = received_ground_impacts(&[Blast { explosion: 0x700, pos: [100.0, 200.0, 40.0], look: Blast::OWN }]);
+        let hits = received_ground_impacts(&[Blast { explosion: 0x700, pos: [100.0, 200.0, 40.0], look: Blast::OWN, turn: None }]);
         assert_eq!(hits.len(), 1);
         let h = hits[0];
         assert_eq!((h.impact, h.actor, h.no_spray, h.no_decal), (FormId(0x711), None, false, false));
@@ -3805,7 +3852,7 @@ mod tests {
     /// None for a blast that throws up water, one without a data set, or one high up.
     #[test]
     fn a_blast_over_water_or_far_above_the_ground_strikes_none() {
-        let b = Blast { explosion: 0x700, pos: [100.0, 200.0, 5.0], look: Blast::OWN };
+        let b = Blast { explosion: 0x700, pos: [100.0, 200.0, 5.0], look: Blast::OWN, turn: None };
         let hits = received_ground_impacts(&[
             Blast { look: Blast::HIDDEN, ..b },
             Blast { look: Blast::SURFACE, ..b },
@@ -3819,7 +3866,7 @@ mod tests {
 
     #[test]
     fn a_blast_goes_to_the_guests_in_its_place_and_in_sight_not_back_to_its_sender() {
-        let b = Blast { explosion: 0x0001_540D, pos: [0.0, 0.0, 0.0], look: Blast::OWN };
+        let b = Blast { explosion: 0x0001_540D, pos: [0.0, 0.0, 0.0], look: Blast::OWN, turn: None };
         let here = Place::Exterior(0xDA726);
         let guests: Vec<GuestAt> = vec![
             (0, here, [100.0, 0.0, 0.0], 0.0),
@@ -3844,7 +3891,7 @@ mod tests {
     #[test]
     fn an_impact_goes_on_the_wire_only_as_one_the_wire_takes() {
         use nvf_play::combat::ImpactFx;
-        let fx = ImpactFx { impact: FormId(0x1234), shooter: FormId::PLAYER_REF, point: [1.0, 2.0, 3.0], normal: [0.0, 0.0, 1.0], dir: [0.0, 0.0, -1.0], actor: Some(0x10_2030), no_spray: true, no_decal: false, splatter: false, shot: None };
+        let fx = ImpactFx { impact: FormId(0x1234), shooter: FormId::PLAYER_REF, point: [1.0, 2.0, 3.0], normal: [0.0, 0.0, 1.0], dir: [0.0, 0.0, -1.0], actor: Some(0x10_2030), no_spray: true, no_decal: false, splatter: false, shot: None, stump: None };
         let i = wire_impact(fx).unwrap();
         assert_eq!((i.ipct, i.actor, i.flags), (0x1234, 0x10_2030, Impact::NO_SPRAY));
         assert_eq!(wire_impact(ImpactFx { actor: None, no_decal: true, ..fx }).map(|i| (i.actor, i.flags)), Some((0, Impact::NO_SPRAY | Impact::NO_DECAL)));
@@ -3854,7 +3901,7 @@ mod tests {
 
     #[test]
     fn a_guests_meltdown_follows_the_guests_place_and_reaches_the_guest_itself() {
-        let b = Blast { explosion: 0x0001_540D, pos: [0.0, 0.0, 0.0], look: Blast::OWN };
+        let b = Blast { explosion: 0x0001_540D, pos: [0.0, 0.0, 0.0], look: Blast::OWN, turn: None };
         let (hosts, elsewhere) = (Place::Exterior(0xDA726), Place::Interior(0x1555FD));
         let guests: Vec<GuestAt> = vec![
             (0, elsewhere, [100.0, 0.0, 0.0], 0.0), // the killer, away from the host
@@ -3882,16 +3929,40 @@ mod tests {
         assert!(!impact_goes(false, npc, false, &[]), "...and not another actor's");
     }
 
+    /// #10059: a guest sees a placed explosion turned as the host does.
+    #[test]
+    fn a_placed_blast_keeps_its_angles_in_the_other_games() {
+        let b = Blast { explosion: 0x2222, pos: [1.0, 2.0, 3.0], look: Blast::OWN, turn: Some([0.0, 0.0, 0.9]) };
+        assert_eq!(shown_blast(&repl::unpack_blast(&repl::pack_blast(&b)).unwrap(), None).turn, b.turn);
+        assert_eq!(shown_blast(&Blast { turn: None, ..b }, None).turn, None);
+    }
+
+    /// #9442: a body part's blast that came from another game is shown as one, so Gore
+    /// Shake covers it; a real explosion's, and one with no forms loaded, is not.
+    #[test]
+    fn a_body_parts_blast_from_another_game_is_marked_gore() {
+        use fnv_combat::data::{BodyPart, BodyPartData, ExplosionStats};
+        let mut forms = fnv_combat::CombatForms::default();
+        forms.body_parts.insert(FormId(0x900), BodyPartData { parts: vec![BodyPart { explodable_explosion: Some(FormId(0x1111)), ..Default::default() }], edid: None, model: None, ragdoll: None });
+        forms.explosions.insert(FormId(0x2222), ExplosionStats::default());
+        // Over the wire as it is: nothing in the item says so.
+        let sent = |explosion| repl::unpack_blast(&repl::pack_blast(&Blast { explosion, pos: [1.0, 2.0, 3.0], look: Blast::OWN, turn: None })).unwrap();
+        let gore = shown_blast(&sent(0x1111), Some(&forms));
+        assert!(gore.gore && gore.remote && !gore.shared, "{gore:?}");
+        assert!(!shown_blast(&sent(0x2222), Some(&forms)).gore, "a grenade's");
+        assert!(!shown_blast(&sent(0x1111), None).gore);
+    }
+
     #[test]
     fn a_blast_goes_on_when_a_shot_of_its_own_game_caused_it() {
-        assert!(blast_goes(true, false, false, true, true) && blast_goes(true, false, false, true, false), "the host sends its player's and its NPCs'");
-        assert!(blast_goes(false, false, false, true, true), "a guest sends its own player's, its water splash too (it carries its blast's own)");
-        assert!(!blast_goes(false, false, false, true, false), "...and not another actor's");
-        assert!(!blast_goes(true, false, false, false, true), "a destructible's or a mine's stays in its game");
-        assert!(blast_goes(true, false, false, true, false), "the host's scripted blast has no cause (own is false) and goes");
-        assert!(!blast_goes(false, false, false, true, false), "a guest sends no blast of a cause that is not its player's");
-        assert!(!blast_goes(true, true, false, true, true), "gore goes as its part does");
-        assert!(!blast_goes(true, false, true, true, true), "one shown for another game goes no further");
+        assert!(blast_goes(true, false, true, true) && blast_goes(true, false, true, false), "the host sends its player's and its NPCs'");
+        assert!(blast_goes(false, false, true, true), "a guest sends its own player's, its water splash too (it carries its blast's own)");
+        assert!(!blast_goes(false, false, true, false), "...and not another actor's");
+        assert!(!blast_goes(true, false, false, true), "a destructible's or a mine's stays in its game");
+        assert!(blast_goes(true, false, true, false), "the host's scripted blast has no cause (own is false) and goes");
+        assert!(!blast_goes(false, false, true, false), "a guest sends no blast of a cause that is not its player's");
+        assert!(!blast_goes(true, false, false, false), "a limb's goes as its part does (`dismember` sends it not shared)");
+        assert!(!blast_goes(true, true, true, true), "one shown for another game goes no further");
     }
 
     #[test]

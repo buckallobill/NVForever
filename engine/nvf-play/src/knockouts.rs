@@ -184,7 +184,7 @@ fn test_hits(
             }
         }
         match r {
-            Some(r) => info!("test aid: {} hits {target} for {:.0}{}: health {:.0}/{:.0}", if by == FormId::PLAYER_REF { "the player".to_string() } else { by.to_string() }, r.dealt, weapon.map_or(String::new(), |w| format!(" with {w}")), r.health, r.max_health),
+            Some(r) => info!("test aid: {} hits {target} for {:.0}{}: health {}/{:.0}", if by == FormId::PLAYER_REF { "the player".to_string() } else { by.to_string() }, r.dealt, weapon.map_or(String::new(), |w| format!(" with {w}")), fnv_game::combat::health_text(r.health), r.max_health),
             None => warn!("test aid: hit {target}: no scripts"),
         }
     }

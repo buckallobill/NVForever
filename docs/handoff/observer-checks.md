@@ -2647,6 +2647,16 @@ already talking takes over at once, same topic or another; nothing is queued or 
      player, what stage is VMS29a afterwards (`GetStage VMS29a`), and does the customer
      (00124121) run out without swinging? Then again, hitting the customer once as he
      runs: do the Van Graffs turn on the player then?
+     **Answered 2026-12-24** (#9901; captures obs_silver_rush_intro_01_alone, p55k, p55l,
+     p55o, p55p, p55q, p55r; the player stood still) [observed]: they do, once the actor has
+     detected the player, and not before. The customer does only 0.8 to 1.3 s after his
+     fight, which the package his script gives him ends after about 0.1 s: nobody draws, VMS29a stays at 0
+     and he is gone 3 to 5 s later (6 runs, 3 of them with a companion). A thug given
+     the same order notices the player within 0.3 s and the others join from 0.4 s on, VMS29a
+     200 (2 runs); the volunteer made brave after 7.5 to 7.7 s, and they join 0.1 to 0.3 s
+     later (2 runs); the volunteer as he is, cowardly, not in 5.7 s, and nobody joins (1 run).
+     Ours does the same now (combat-ai.md §10.3). Hitting the customer as he runs was not
+     tried.
 
 ## Added 2026-11-14 (Mr. House's screens after his death, #2431)
 
@@ -3441,8 +3451,8 @@ already talking takes over at once, same topic or another; nothing is queued or 
        and more joined. None had been in combat before the call. Ours turned the first member
        in FormID order (0x0011F654) and let the combat-group alarm spread it; since #7055 it
        turns every member present, alive, loaded and not ignoring crime within 1,900 units
-       of the player (crime-karma.md §3.5): whether that gives the same 9 is to be checked
-       in a headless run.
+       of the player (crime-karma.md §3.5): 9 in a headless run from the marker whose
+       distances fit (smoke `techatticup-alarm-reach`).
      Not covered: crime gold (the job's `player.GetCrimeGold` did not compile), the
      guards at the entrance outside the cell.
 
@@ -3533,26 +3543,6 @@ already talking takes over at once, same topic or another; nothing is queued or 
      and without Microfusion Breeder rounds carried: count the beams (a video at 30 fps
      does it), watch for a reload, and read the ammo count before and after.
 
-## Added 2026-11-21 (greetings of two quests at equal priority, #3199, #3061)
-
-248. **Which greeting does an actor say when two quests of the same priority both have
-     one it can say?** (P1: All or Nothing cannot be finished on House's path without the
-     answer; #3199, #3061, dialogue.md §7 item A.) The runtime takes the one stored first
-     (rule 2, an owner statement of 2026-10-10). Two cases where the shipped quest needs
-     the later one [observed: records]:
-     - On House's path, install the override chip in the Hoover Dam control room
-       (VHDControlOverrideBoxSCRIPT runs `VHDMainControlPanel1REF.StartConversation
-       Player, Greeting`). Does the panel say 0x001554D8 (his welcome at the dam;
-       VHDHouseBattle, Say Once) or House's generic Lucky 38 greeting 0x00125EBD (about
-       the Legion's coming assault; VDialogueMrHouse)? Both quests are priority 55; the generic line is stored first.
-     - In Fallout 3 (or TTW), talk to Doctor Zimmer in Rivet City before The Replicated
-       Man starts: the hire line 0x0002026A (MS08, Say Once) or MS08Fin's goodbye
-       0x000C84FF ("Our dealings are done...")? Both priority 50; the goodbye is stored first.
-     Our [hypothesis]: at equal priority a Say Once line of one quest wins over another
-     quest's plain line. If both come out as the quests need, any further pair that tells
-     "Say Once first" from "later quest first" (the second case has the earlier quest win)
-     is worth a frame.
-
 ## Added 2026-11-15 (the Camp McCarran observation window, #2462)
 
 249. **How does the observation window at Camp McCarran look from each side?** (P3;
@@ -3596,6 +3586,14 @@ already talking takes over at once, same topic or another; nothing is queued or 
      the bars (`player.drop` then nudge it in, or one placed there with `PlaceAtMe`), is it
      offered? A screenshot of each prompt answers it; `GetCrosshairRef` printed at the
      bars says which reference the crosshair holds.
+     **Evidence for activators (#8964, 2026-12-19)**: Fallout 3's Harold's Heart
+     (`MS10HaroldsHeartNoDD`, ref 0x00076EE5, `OasisCave01`) is enclosed by `Haroldroots`
+     (ref 0x000AB4EF, one body on layer 3), and MS10 ends by activating the heart, so the
+     original's crosshair reaches at least an activator through layer 3 [hypothesis, from
+     the data; the scene was played through in the original]. Ours now lets activators
+     (ACTI, TACT) through as well as Talk (simulation.md §5). To check: in TTW or Fallout 3,
+     stand against the roots and look at the heart: does the prompt show, and does
+     `GetCrosshairRef` name the heart or the roots?
 
 ## Added 2026-11-21 (GetMapMarkerVisible on a marker authored Visible, #3268)
 

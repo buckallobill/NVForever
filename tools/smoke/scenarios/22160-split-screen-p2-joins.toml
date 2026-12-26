@@ -3,7 +3,7 @@ name = "split-screen-p2-joins"
 source = "[design] docs/design/split-screen.md (two processes, the lobby for this PC only): --split opens a loopback lobby once in the world, saves a game for player 2's character, starts player 2's game (--split-p2) with that save, which joins the lobby as a guest; the game's own exit tells player 2's to quit (end=1) and waits for it"
 note = "Player 1's log only: player 2's game runs in its own process with its own home under player 1's (its console in the home's split/p2-console.txt). Both windows take a half of the screen while it runs. Windows only (the backdrop, the windows' owner and the controller relay are Win32)"
 areas = ["coop", "split"]
-paths = ["engine/nvforever/src/split.rs", "engine/nvforever/src/split/**", "engine/nvf-play/src/split_screen.rs", "engine/nvf-coop/src/seam.rs"]
+paths = ["engine/nvforever/src/split.rs", "engine/nvforever/src/split/**", "engine/nvf-play/src/split_screen.rs", "engine/nvf-coop/src/seam.rs", "engine/nvforever/src/coop/sneak.rs", "engine/nvforever/src/coop/stealth.rs", "engine/nvforever/src/coop/out_cold.rs", "engine/nvf-play/src/player/beside.rs", "engine/nvf-play/src/save/story_back.rs"]
 platforms = ["windows"]
 env = { NVFOREVER_HOME = "split-screen-home" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--split"]

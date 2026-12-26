@@ -425,10 +425,28 @@ fn fit_plane(points: &[([f32; 2], f32)]) -> Option<(f32, [f32; 2])> {
 /// The ray shapes of the model at `path` (an archive path), read from its file; empty when
 /// it has none or cannot be read.
 pub fn ray_shapes(data: &GameData, path: &str) -> Vec<RayShape> {
+    ray_shapes_with_geometry(data, path).into_iter().map(|(shape, _)| shape).collect()
+}
+
+/// A ray shape's geometry as the fit read it, in the shape's own space (for diagnostics:
+/// `examples/ray_fit_probe.rs`).
+#[derive(Debug, Clone)]
+pub struct RayGeometry {
+    pub verts: Vec<Vec3>,
+    pub tris: Vec<[u32; 3]>,
+    /// The vertex alphas the fit used (`None`: the material draws no vertex alpha).
+    pub alphas: Option<Vec<f32>>,
+    /// The shape's transform into the model, the nodes above it included and the root's own
+    /// transform left out (as `model::PreparedShape::transform`).
+    pub to_model: bevy::math::Affine3A,
+}
+
+/// [`ray_shapes`] with each shape's geometry.
+pub fn ray_shapes_with_geometry(data: &GameData, path: &str) -> Vec<(RayShape, RayGeometry)> {
     crate::guard::guarded(|| Ok::<_, String>(read_rays(data, path))).ok().flatten().unwrap_or_default()
 }
 
-fn read_rays(data: &GameData, path: &str) -> Option<Vec<RayShape>> {
+fn read_rays(data: &GameData, path: &str) -> Option<Vec<(RayShape, RayGeometry)>> {
     let bytes = data.read(path)?;
     let schema = data.schema.clone();
     let file = NifFile::parse(&bytes, Some(&schema)).ok()?;
@@ -450,7 +468,17 @@ fn read_rays(data: &GameData, path: &str) -> Option<Vec<RayShape>> {
         let tris = triangle_indices(d);
         let beam = ray_beam_why(&verts, &tris, alphas.as_deref());
         let shafts = beam.as_ref().map(|b| ray_shafts(&verts, &tris, b)).unwrap_or_default();
-        out.push(RayShape { block: o.block as u32, name: o.name.clone(), beam, shafts });
+        // The nodes above the shape, the root's own transform left out.
+        let mut to_model = crate::nif_spawn::affine(&o.transform);
+        let mut up = o.parent;
+        while let Some(p) = up.and_then(|p| by_block.get(&p)) {
+            if p.parent.is_none() {
+                break;
+            }
+            to_model = crate::nif_spawn::affine(&p.transform) * to_model;
+            up = p.parent;
+        }
+        out.push((RayShape { block: o.block as u32, name: o.name.clone(), beam, shafts }, RayGeometry { verts, tris, alphas, to_model }));
     }
     Some(out)
 }

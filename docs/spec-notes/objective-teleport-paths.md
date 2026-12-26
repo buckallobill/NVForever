@@ -12,8 +12,17 @@ door graph already determines a bounded first-door marker with lock preference.
 
 [design] Reuse that placed-door graph to retain each complete bounded route and
 append its target. The nested interface returns one path array per shown target;
-Alt returns the first marker in each path, or the target in the same place. Preserve
-the existing first displayed, incomplete objective policy and read live lock state.
+Alt returns the first marker in each path, or the target in the same place. Read live lock state.
+
+[observed: capture `p55c_objective_links_9868`, the original with the script extender, one run (the
+maintainer's, quoted in the pull request of #9868)] The nested list holds the targets of every open
+objective of the quest, not only of the current one: two open objectives that both have a target
+gave 2, a lower one without a target gave the other's alone, showing them in the other order gave
+the same list, and with the lowest completed the rest remained. The order follows the objectives
+in the quest's record, not their numbers nor the order they were shown. The wiki page reads
+narrower ("Works only on the current objective of the current quest for the player"). This
+replaces the earlier first-open-objective-only policy of this note. Test:
+`small_libs::objective_links_follow_the_records_order_of_the_objectives`.
 Cache the immutable placed-door graph for the Game; no per-callback rebuild is needed.
 
 [observed: historical private repair, separate source] The repair ledger records

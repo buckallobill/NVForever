@@ -56,6 +56,14 @@ the bullet and note the ruling in the spec it links to.
   knew it to be, and goes on firing at one in its plain view that it does not detect (a
   Stealth Boy, the dark; #9213). What the original does with such a hit is observer check
   9215-fighter-that-turns-its-back ([alert](design/alert.md) §2).
+- **Should a cloaked foe who does not sneak start and hold a fight (#10085)?** Ours: being
+  detected under a cloak starts no fight, and a foe that keeps quiet is lost 10 s after its
+  last shot (#9149, #9881, #9213; from player reports and captures with a Stealth Boy).
+  [observed: #9907, det_11 and det_12] In 48 of 48 later trials (Chameleon 75, set on the
+  player or an NPC by script) a hostile attacked such a target, and the cloak alone ended no
+  fight within 28 s; only with sneaking did it hide them. The two sets of captures
+  contradict each other, and why is not known; both sides are on the issue. Until you rule,
+  nothing changes ([detection](design/detection.md) §9).
 - **Automatic device switching (#2200).** [design, #2200] Switch the saved two-device
   choice on fresh use, default ON with a Controls/INI opt-out; ignore only the switching
   press edge, preserve all releases, and require the old device idle at frame start with
@@ -73,6 +81,19 @@ the bullet and note the ruling in the spec it links to.
   interval is observer check 221. Ruling otherwise: back to 1 ÷ Attack Shots/Sec for
   NPCs (`fnv_combat::attack::npc_clip_timing`)
   ([combat-rules section 4.1](spec-notes/combat-rules.md)).
+- **Linux: every sound 70 ms later, for no pops through short stalls (#8618).** [design,
+  #8618] On Linux and the Steam Deck the sound buffer is now twice as long: a stall of the
+  sound thread under about 85 ms should no longer pop (before: about 43 ms; measured with a
+  stand-in device, not yet on a Deck). The price is that every
+  sound there, shots and menu clicks too, is heard 70 ms later on average (162 ms after its
+  start instead of 92, 93 ms more at most), and that quick shots start on a coarser beat (a
+  sound can start every 85 to 128 ms, before every 43 to 85). Mouths wait the 70 ms with
+  the voice; the opening film's picture does not. Windows and macOS are unchanged. The
+  size tried in between (3072 frames) still popped at 50 ms. Ruling otherwise: back to the old size (`alsa_frames`
+  returns `None`) and the pops of the reports stay. Not built, and yours to ask for: a
+  real-time priority for the sound thread on Linux, which might let the buffer be short
+  again, or a Sound tab row for its length
+  (`engine/nvf-play/src/audio_out.rs`, "The buffer on Linux").
 - **Pip-Boy pages from their menu files by default (#2215).** [design, #2215] An absent
   `[UI] TileMenus` selects StatsMenu, InventoryMenu, RepairMenu, ItemModMenu, MapMenu and
   QuantityMenu, keeping the hand-built fallback for missing or cut-down files. An empty
@@ -180,7 +201,8 @@ the bullet and note the ruling in the spec it links to.
     at once, unhurt, whatever the odds; before, it fled only once hurt and its threat
     ratios said so, and it still fought whoever attacked it. The GECK wiki says a coward
     "will always flee from combat"; from the very start is our reading, not seen in the
-    original (observer check 180 asks about the Silver Rush customer this was found on).
+    original (observer check 180: the Silver Rush customer this was found on leaves his
+    fight by the package his script gives him, which does not settle it).
     It changes every Cowardly actor in every fight. Should cowards still fight back when
     cornered, or wait until hurt? ([combat-ai §12](design/combat-ai.md))
 85. **Faction allies of the player take up fights against the player (#2794).** An actor
@@ -390,12 +412,17 @@ the bullet and note the ruling in the spec it links to.
     share of the distance, or the old stop at the distance?
     ([actor-behaviour §5.1](design/actor-behaviour.md), `FOLLOW_STOP_INSET`)
 
-- **In the Pip-Boy a controller's B puts it away; only Start pauses over it (#8986).**
-  [design] Esc on the keyboard and Start open the pause menu over the Pip-Boy, as you asked.
-  B presses Esc in every menu, so it would have paused too; it stays the back button that
-  puts the Pip-Boy away. The container and barter menus still close on Esc (#8995 asks
-  whether they should pause too). Rule otherwise and B pauses as Esc does
-  ([pipboy.md §6](spec-notes/pipboy.md)).
+- **In the Pip-Boy, the container and the barter menu a controller's B closes; only Start
+  pauses over them (#8986, #8995).** [design] Esc on the keyboard and Start open the pause
+  menu over them, as you asked. B presses Esc in every menu, so it would have paused too;
+  it stays the back button that closes them. Rule otherwise and B pauses as Esc does
+  ([pipboy.md §6](spec-notes/pipboy.md), [barter-menu.md §5](spec-notes/barter-menu.md)).
+- **Save from the pause menu over a barter saves the world without the trade (#8995).**
+  [design] Items put up are the menu's alone until Accept, so the save has them where they
+  were, as if never put up; after Continue the trade is still put together in the menu.
+  Over a barter in a conversation Save is refused, as in any conversation. "How many?"
+  over the container and barter menus is now cancelled by E (or B), as Esc pauses over it
+  ([barter-menu.md §5, §7](spec-notes/barter-menu.md)).
 
 ## Tier 3: rules where we chose to differ, or that the original has no answer for
 
@@ -486,6 +513,15 @@ the bullet and note the ruling in the spec it links to.
   (b) a Neutral NPC already fighting the player when it dies is no murder, whoever
   started the fight, which keeps the cost for shooting bystanders; (c) Neutral kills give
   no karma at all, as HelpKarma's rule reads. Until you rule, (a) stays
+  ([crime-karma §4](spec-notes/crime-karma.md)).
+- **Karma now stops at −1000 and +1000, and an older save's karma drops to that (#9148).**
+  The original stops there [observed: `RewardKarma`, probe `w6d8_29`]; ours had no limit, so
+  long games hold more (a player's report: 3852.5). [design] Such a save comes to the limit
+  once, just after it is loaded, with a log line and no message on screen. Players will see
+  their karma number drop; the title and alignment stay, since Very Good starts at 750.
+  A mod that widens the limits keeps the karma. Choices: (a) keep it; (b) also say it in a
+  corner message; (c) leave the saved number until the next karma change, which would then
+  cut it and show as karma lost. Until you rule, (a) stays
   ([crime-karma §4](spec-notes/crime-karma.md)).
 - **Chinese and other multi-byte game text, and a bundled font (#1443 step 4).** [design,
   #1443] NVForever's own words have a Simplified Chinese file (`lang/zh.toml`) and the
@@ -1122,6 +1158,9 @@ the bullet and note the ruling in the spec it links to.
   and every later one, until someone tests. (2) Players on FSR: two such runs lasted hours with
   the blend on (#9542), and they lose it as well unless they set the key. (3) The key: it is the
   ray-traced rows' `rt-ignore-known-crash`, so on a Radeon 780M it admits both.
+  (4) Surface weather (#8632), left out of the shaders under the same rule: its loss was seen on
+  an RX 9070 XT alone, so the rule could name that card only. (5) Subsurface scattering in a
+  multisampled view (#9948), the same: seen on that card alone.
   [graphics-enhanced](design/graphics-enhanced.md) §3.14 "The known-crash rule".
 
 - **Quick Loot on a scripted body: its OnActivate block runs at the first take, once per
@@ -1237,11 +1276,16 @@ by runtime-compiled queries (tools/capture/jip_probes.py), results in the jip-* 
 - **xNVSE choices made while you were away (branch claude/ext-compiler, 2026-10-26).**
   *Check* any you would rather have differently:
   - The base-form setters (SetWeapon…, SetWeight, SetBaseItemValue, SetName …) change
-    what the getters read for the session only. Combat, the menus and saves keep the
-    record's values. Whether the original saves them was not observed.
+    what the getters read for the session only; saves keep the record's values. The weapon
+    stats among them reach combat and the Pip-Boy's weapon card since #2272
+    (docs/spec-notes/weapon-stat-bridge.md). Whether the original saves them was not
+    observed.
   - DisableKey/DisableControl hide a key from the player's controls (the engine's
     ControlInput) and from IsKeyPressed. GetControl of an unbound control gives 255
     (the INI's "none"). Neither is observed.
+  - Armour's DT, DR, full health and slots set by scripts reach combat, the Pip-Boy and the
+    repair menu, for the session only (docs/spec-notes/armor-stat-bridge.md, #2272), unlike
+    what the first entry of this list says of the other setters.
   - The delayed calls count game seconds, which stop while a menu is open, so a
     CallAfterSeconds with runWhen 1 does not count down in a menu. The page says
     the time counts there too.

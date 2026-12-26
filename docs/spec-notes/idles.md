@@ -574,7 +574,7 @@ record order; `GetRandomPercent` in percent):
   rifle's about every 40 s.
 - **Replay delay** [hypothesis: seconds]: a leaf is skipped for its replay delay after
   the same actor last started it.
-- **Ends** [design]: a fidget fades out when its actor moves or puts the weapon away
+- **Ends** [design]: a fidget fades out when its actor moves, crouches or puts the weapon away
   (the player also: aims, fires, reloads, goes to first person, or a script package
   starts).
 - **IsWeaponOut and GetWeaponAnimType on NPCs**: the rules are now told each drawn
@@ -661,7 +661,9 @@ nails) and never smoked, a Goodsprings settler (neither) none.
   often [documented: GECK wiki, Idle Animations], with no numbers given; Energy is not
   used here. Observer check 116 asks the original's cadence; `docs/owner-review.md`
   has the choice.
-- **Ends** [design]: the fidget fades out when its actor moves, draws its weapon (or
+- **Ends** [design]: the fidget fades out when its actor moves, crouches (`GeneralIdles`
+  wants `IsSneaking` 0, §11.1; the drawn stance is asked, which on a co-op guest is the one
+  the network gives, and none starts on a crouched actor), draws its weapon (or
   starts to), is alerted, dies, is drawn into a conversation (so it can turn to the
   other and gesture, as a collection's idle does), or something with idles of its own
   takes over: furniture, a package with an idle collection or flagged No Idle Anims, an
@@ -1051,6 +1053,15 @@ sessions; the frame rate was lower, the clock normal):
   no dodge clip, so the combat style's dodges are drawn with the walking clips
   (docs/design/combat-ai.md §17.1). How often the original's Ghosts hop, and whether a
   hop moves them, is observer check 8449-ghost-people-dodges-and-throws.
+
+### 14.5 Switched off: the powered-down pose (#1977, #9167)
+
+A creature that a script set unconscious stands in its tree's idle that asks
+GetUnconscious, looping until SetUnconscious 0 (`Game::unconscious_idle`), as its standing
+look. It starts no fidget meanwhile. Knocked out or knocked down as well, or dead, it lies
+and takes no look (`idles.rs`, `lies_fallen`). Between #7043 and #9167 the filter for the
+fidgets kept the look from the switched-off too, and TTW's protectrons stood in their pods
+in the waking stance [observed: report R-LEUUB352].
 
 ## 15. Idles that hold their actor in place (issue #1072, 2026-10-31)
 

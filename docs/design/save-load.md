@@ -311,7 +311,7 @@ restore dropped effects. See [timed aid settlement](../spec-notes/aid-endurance-
    `fnvtool` commands read the optional sibling `.nvse` co-save.
    The `fnvtool save convert <input.fos> --out <output.nvfsave>` (and
    `fnvtool save inspect-fos <input.fos>`) utility converts the decoded `.fos` subset
-   (`crates/fnv-save/src/fos.rs`, `crates/fnv-game/src/fos_convert.rs`) — and, when a
+   (`crates/fnv-save/src/fos.rs`, `crates/fnv-save-convert/src/fos_convert.rs`) — and, when a
    sibling `<input>.nvse` co-save is present, decodes its observed chunks
    (`crates/fnv-save/src/nvse.rs`, `docs/spec-notes/nvse-cosaves.md`, #4747) — into a
    standard `NVFSAVE\0` v1 save and emits a structured JSON report separating `converted`,

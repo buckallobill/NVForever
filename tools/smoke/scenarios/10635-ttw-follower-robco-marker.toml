@@ -1,0 +1,14 @@
+[[scenario]]
+name = "ttw-follower-robco-marker"
+source = "issue #10058 (player report R-LCMFCM7N): fast travel to TTW's RobCo Facility (0x060031D7), whose marker is about 76 units over the navmesh (fnvtool nav near); a follower was left in the air at the marker's height (z 13825) while the player dropped to the ground. The follower is put on the ground there (engine/nvforever/src/residents.rs Beside)"
+note = "NVF_TTW_DATA: a Data folder holding Tale of Two Wastelands' masters beside the New Vegas ones (the owner's merged folder). Boone is moved to the player at 4 s and made a teammate at 5 s by SetPlayerTeammate; RobCo's marker is made a travel target by ShowMap's canTravel at 6 s"
+areas = ["followers", "fast-travel", "ttw"]
+paths = ["crates/fnv-game/src/followers.rs", "engine/nvforever/src/residents.rs"]
+env = { RUST_LOG = "info", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_UNSEEN = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_SCRIPT = "4:moveto:CraigBooneREF:player:0:100:0,5:call:CraigBooneREF:SetPlayerTeammate:1,6:call:-:ShowMap:0x060031D7:1", NVF_PLAY_TEST_PIPBOY = "12:open,14:page=data,15:tab=1,16:travel=060031D7,17:key=use" }
+requires = ["NVF_TTW_DATA"]
+args = ["--data", "{env:NVF_TTW_DATA}", "--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "CaravanPack.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--world", "Wasteland", "--pos", "-50000,-59985,14200", "--hour", "12", "--play", "--no-voice", "--no-messages"]
+run_seconds = 45
+expect = [
+  { re = 'fast travel: to RobCo Facility \(0x060031D7\): arrive at', label = "the trip to RobCo Facility" },
+  { re = "followers: CraigBooneREF \\S+ brought along to \\(-?\\d+, -?\\d+, 13825\\), .*: put at \\(-?\\d+, -?\\d+, 137\\d\\d\\) instead", label = "put on the ground, not at the marker's height" },
+]

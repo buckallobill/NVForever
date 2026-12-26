@@ -14,7 +14,8 @@
 //!   read.
 //! - **What is tested** [engineering choice, level-design.md §3.2: which references are
 //!   multibounds in New Vegas is open]: every placed object's and item's mesh by its own
-//!   bounds, in game space and axis-aligned (so never smaller than the mesh). A mesh is
+//!   bounds, in game space and axis-aligned (so never smaller than the mesh), but no mesh
+//!   of a room the camera stands in (`rooms.rs`, "Occlusion planes", #9496). A mesh is
 //!   hidden only when all eight corners of its bounds are in one plane's volume; the
 //!   volume is convex, so the whole mesh is then behind that plane. Planes are not joined:
 //!   a mesh seen past the edge between two planes stays drawn.

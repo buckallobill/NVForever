@@ -1115,8 +1115,9 @@ per situation (AI, packages, movement) is Layer 6 and not done here.
   is left unbound. By rotation channel: 51 B-spline (compressed), 2 keyed (`Bip01
   Spine`, `Bip01 L ForeTwist`), 7 static (`Bip01 L Toe0`, `Bip01 Neck`, both clavicles,
   both pauldrons, `Bip01 NonAccum`).
-- The other 4 are not transforms and are not played: an `NiFloatExtraDataController` on
-  `Bip01 Head` and an `NiGeomMorpherController` on `HeadAnims:0` (both with an
+- The other 4 are not transforms: an `NiFloatExtraDataController` on `Bip01 Head` (the
+  `HeadTrack` float, §7.6 and §12.2) and, not played, an `NiGeomMorpherController` on
+  `HeadAnims:0` (both with an
   `NiFloatInterpolator`), and `NiVisController`s on `HeadAnims` and `##VisCtrl` (with an
   `NiBoolInterpolator`) [hypothesis: facial animation and visibility switches; what they
   drive is open].
@@ -1231,8 +1232,8 @@ What `nvforever` relies on to turn an actor's head to the player in a conversati
   Head` (§7.1) fits what the wiki says of skeletons: a float extra data named
   `HeadTrack` marks the bone animated for head tracking, and a clip can animate that
   float through such a controller [documented: GECK wiki "NIF Block Types" and "NIF
-  Animation Controllers", owner export]. [hypothesis: the idle's track is that float,
-  and a clip uses it to weaken or switch off head tracking while it plays.] Not played.
+  Animation Controllers", owner export]. A clip switches head tracking off with it while
+  it plays [observed: §12.1]; read since #9945 (§12.2).
 - **What follows a turned head** [observed: screenshots of Easy Pete and Sunny Smiles,
   the head at up to 60° to a side]: the skinned head and neck (no gap at the collar),
   the rigid parts under `Bip01 Head` (hair, eyes, beard, hat), and the face while its
@@ -1434,6 +1435,10 @@ All rules here are engine choices unless tagged otherwise. Layer 6 replaces the 
   (`fnv_actor::locomotion::clip_candidates`; a missing file falls back to `male\`).
   Children (`child\`) need the race's child flag, which the records reader does not take
   yet [open].
+- **A child's pace** (#9312) [design]: a person's, 85.3 and 344 units/s × Speed Mult × the
+  armour's share, whatever the race's or its own height; its clips are played faster to
+  match, as its drawn steps are shorter. No child's speed has been measured in the original
+  [open: observer check 9312-child-follower-far-behind].
 
 ### 8.4 Test aid `--actor-walk-test <speed>`
 
@@ -2173,7 +2178,16 @@ stopped and started, as Victor's walk had before #258). Code:
     the standing clip meanwhile. Rule [design]: for creatures (`Blend::set_off_at_once`, set on
     every creature's locomotion), a walk or run asked for while the clip playing is a
     standing one starts at once, fading from that clip; changes between moves still wait
-    for the fade. People keep the eased fade (their movement look is the owner's).
+    for the fade. People do too since #3670.
+  - **A walk stopped for a moment** (#9492) [observed in the code: `residents.rs` gives a
+    walker no velocity for the one frame in which it opens a door or looks for its way
+    anew]: that frame began the fade into the idle, and setting off within it started
+    from the idle alone, so the legs went from mid-stride to standing in one frame and
+    the walk began again at its first step. Rule [design]: the same walk or run (either
+    gait) asked for again while it still fades out comes back in from the weight it has,
+    in the step it was in (`Locomotion::take_up`); another direction, or a change of set,
+    sets off as above. The run's log counts them (`actor walks taken up again`).
+    [hypothesis] That this is the jump the player saw on Mabel Henderson's leg.
 - **Not done**: the aim's up and down forms for creatures that have them (ghoul,
   protectron, smbehemoth, smspinebreaker: `h2haimup.kf`, `h2haimdown.kf`; people's are
   in `attack_anims.rs`); the creature alert look is not compared with the original game
@@ -3311,13 +3325,30 @@ on are in §12.1 with the usual tags. Pure rules and their tests:
   bind rotation taken as "facing the actor's +y, z up" gives a head that turns to the
   camera as expected [observed: screenshot]; this supports the actor axes of §8.2
   [hypothesis there] for the head.
+- **The clip switches head tracking** (#9945) [observed: captures
+  `p57a_headtrack_sunny_9945`, `p57g_headtrack_clips_sunny_9945`,
+  `p57g_headtrack_clips_settler_9945` and `p57g_headtrack_clips_look_9945`, base game,
+  two people standing (and one walking) with the player 150 units away, 60° to one side
+  and then to the other; the readings are on the issue]:
+  - The playing clip's `HeadTrack` float (§7.6) is an on/off switch, not a strength. While
+    it is low the head follows the player fully, also at about half way up; while it is
+    high the head follows the clip alone. The human walk is a clip that holds it high.
+  - It switches between about 88 and 93. The exact number, 90, and that 90 itself is off,
+    are [hypothesis].
+  - A script's `Look` does not override it, standing or walking.
+  - Letting go of the head and taking it back are not instant: the head turns at its usual
+    rate, at most about 200° a second.
+  - While tracking is on, the clip's own head motion is added on top of the turn.
+  - **Not measured**: somebody talking, people on furniture, creatures. Not explained: now
+    and then a head does not look at the player for a while, with or without such a clip.
 - **Not captured**: the original's notice distance, field of view, turn limits in
-  pitch, turn speed, whom an actor prefers to look at, and whether creatures track.
+  pitch, whom an actor prefers to look at, and whether creatures track.
   A capture would be needed before any of §12.2 is called parity.
 
 ### 12.2 Rules [design]
 
-All of this section is **[design]**. Angles are measured in the frame of the bone the
+All of this section is **[design]** unless tagged otherwise. Angles are measured in the
+frame of the bone the
 turn is made against (§12.3): yaw to either side of straight ahead, pitch up and down.
 
 | What | Value |
@@ -3329,7 +3360,7 @@ turn is made against (§12.3): yaw to either side of straight ahead, pitch up an
 | Tilt, at most | 30° up, 25° down |
 | Target nearly straight behind (beyond 150°) | keeps the side the head was turned to |
 | Share of the turn on the neck bones above the head | 0.4, spread evenly; the head bone has the whole turn |
-| Easing | critically damped, time constant 0.25 s (nine tenths of the way after 0.5 s), never faster than 240°/s |
+| Easing | critically damped, time constant 0.25 s (nine tenths of the way after 0.5 s), never faster than 200°/s [observed: §12.1] |
 | Heads are turned only within | 2500 units of the camera |
 | Eye point of an actor | 9 units in front of and 7 above its head bone (the looker measures from 7 above its own) |
 
@@ -3350,6 +3381,18 @@ turn is made against (§12.3): yaw to either side of straight ahead, pitch up an
   other.
 - **A forced target** (§12.3) is looked at whatever its distance and direction; the
   turn limits and the easing still hold.
+- **The clip's `HeadTrack` float** (§12.1) decides first: at 90 or more
+  (`fnv_actor::head_look::HEAD_TRACK_OFF`) a person's head is left to the clip, walking,
+  in an idle and under a script's `Look`; it eases back and out again as for any change of
+  target. With several clips on one body the float is blended as the head bone's tracks
+  are, by priority and weight (§9.4), and a clip without the float has no say
+  [hypothesis: the original blends it so]. Left as it was, because the original was not
+  measured there: creatures, people on furniture, and the look of somebody speaking a line
+  or spoken to, in a conversation with the player (§12.6) or outside one (`speech_look.rs`).
+- **The clip's own motion under a turn** differs from the original: ours aims the head at
+  the target, so a slow movement of the clip's head is evened out and only a quick one
+  shows, where the original adds the clip's motion to the turn (§12.1). From which pose
+  the original counts that motion was not measured, so it is not changed here [open].
 - **No stare breaking**: an actor looks at its target for as long as the target counts.
   Glancing away is not built. Blinks, the eyes making up what the head's turn stops
   short of, and small glances of the eyes are the idle face of
@@ -3435,8 +3478,12 @@ turn is made against (§12.3): yaw to either side of straight ahead, pitch up an
   end of a run `head tracking summary: N of M actors with a head to turn looked at
   something (… at the player, … at another actor, … at a target forced on them), up to
   … at once, … at the end; largest turn on top of the animation …°; … us per frame on
-  average`, then one `head tracking at the end:` line for up to twelve actors still
-  looking (who, where, at whom, how far the head is turned). `debug` lines name every
+  average`, then `head tracking and clips: a clip took a head N times and gave one back N
+  times, up to N heads at once`, then one `head tracking at the end:` line for up to
+  twelve actors still
+  looking (who, where, at whom, how far the head is turned). `<actor>: its clip keeps the
+  head (HeadTrack N)` and `… gives the head back (HeadTrack N)` when the clip's float
+  switches it, the first six changes per actor. `debug` lines name every
   change of target.
 
 ### 12.5 Checks (2026-10-10, owner's install)

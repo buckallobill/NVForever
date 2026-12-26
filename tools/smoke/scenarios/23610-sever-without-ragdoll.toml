@@ -1,0 +1,27 @@
+[[scenario]]
+name = "sever-without-ragdoll"
+source = "[design, #10048] docs/spec-notes/dismemberment.md §5: a part severed from a corpse whose ragdoll was given up has no ragdoll to fall away with, so it is not drawn on the body and falls as a body of its own; the stump and its cap stay"
+note = "sever-chet with Chet's ragdoll refused by the aid NVF_PLAY_TEST_RAGDOLL_FAIL, so he is shown in his death pose; the hit aid kills him by the body, then takes his corpse's head and right leg with a knife (seeded rolls), the player beside him. A frame after each for a look"
+areas = ["combat"]
+paths = ["engine/nvforever/src/dismember.rs", "engine/nvforever/src/ragdoll.rs", "engine/nvforever/src/facegen.rs", "engine/nvforever/src/actors.rs", "engine/nvf-assets/src/actor.rs", "crates/fnv-phys/src/gore.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_HIT = "8:GSChetRef:500:WeapKnife:limb=EnduranceCondition,10:GSChetRef:30:WeapKnife:limb=PerceptionCondition,10.5:GSChetRef:30:WeapKnife:limb=PerceptionCondition,11:GSChetRef:30:WeapKnife:limb=PerceptionCondition,11.5:GSChetRef:30:WeapKnife:limb=PerceptionCondition,12:GSChetRef:30:WeapKnife:limb=PerceptionCondition,12.5:GSChetRef:30:WeapKnife:limb=PerceptionCondition,13:GSChetRef:30:WeapKnife:limb=RightMobilityCondition,13.5:GSChetRef:30:WeapKnife:limb=RightMobilityCondition,14:GSChetRef:30:WeapKnife:limb=RightMobilityCondition,14.5:GSChetRef:30:WeapKnife:limb=RightMobilityCondition,15:GSChetRef:30:WeapKnife:limb=RightMobilityCondition,15.5:GSChetRef:30:WeapKnife:limb=RightMobilityCondition", NVF_PLAY_TEST_GOTO = "5:-583:440:700,9.2:-350:640:640", NVF_PLAY_TEST_LOOK = "5.5:0:-10,9.4:-70:-50", NVF_PLAY_TEST_SHOTS = "12.9:sever_no_ragdoll_head.png,17:sever_no_ragdoll_after.png", NVF_PLAY_TEST_RAGDOLL_FAIL = "00104C79" }
+args = ["--cell", "GSGeneralStore", "--play", "--hour", "12", "--no-voice"]
+run_seconds = 19
+expect = [
+  { re = 'ragdoll: actor 00104C79: not built; shown dead without it', label = "Chet has no ragdoll" },
+  { re = 'dismember: .* 0x00104C79: Head severed', label = "a knife severs his head (no ragdoll)" },
+  { re = 'dismember: 00104C79 has no ragdoll for its severed parts to fall away with: not drawn on the body: 1 \([1-9]\d* triangles\)$', label = "the head is not left standing on the neck" },
+  { re = 'dismember: .* 0x00104C79: Right Leg[^:]* severed', label = "and his right leg (no ragdoll)" },
+  { re = 'dismember: 00104C79 has no ragdoll for its severed parts to fall away with: not drawn on the body: 1 \([1-9]\d* triangles\), 10 \([1-9]\d* triangles\)$', label = "nor the leg on the hip" },
+  { re = 'dismember: 00104C79 part at location 1 falls as a body of its own from .*: [1-9]\d* shapes, [1-9]\d* triangles', count = 1, label = "his head falls, once" },
+  { re = 'dismember: 00104C79 part at location 10 falls as a body of its own from .*: [1-9]\d* shapes, [1-9]\d* triangles', count = 1, label = "and his leg" },
+  { re = 'dismember: 00104C79 part at location 1 came to rest at .*, (?P<n>-?\d+) units under', range = [20, 200], label = "the head comes to rest on the floor, well under his neck" },
+  { re = 'dismember: 00104C79 part at location 10 came to rest at .*, (?P<n>-?\d+) units under', range = [5, 200], label = "so does the leg" },
+  { re = 'dismember summary: .* (?P<n>\d+) severed parts fell as bodies of their own', range = [2, 2], label = "two parts in all" },
+]
+forbid = [
+  { re = 'dismember: 00104C79 cut apart for severed', label = "a severed part drawn with nothing to fall away with" },
+  { re = 'dismember: 00104C79 part at location \d+ cut from its ragdoll', label = "a ragdoll after all" },
+  { re = 'dismember: gore piece \d+ of 00104C79 (left the loaded cells|fell through the ground)', label = "a part lost" },
+]
+manual = "sever_no_ragdoll_head.png: Chet in his death pose with no head and no hair, a cap on the neck, his head with his own face on the floor by him; sever_no_ragdoll_after.png: his right leg off too, its stump capped"

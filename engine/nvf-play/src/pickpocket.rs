@@ -174,7 +174,7 @@ impl Plugin for PickpocketPlugin {
 /// The text after a victim's name when it caught the player before: `sNoPickPocketAgain`
 /// ("has already caught you." [observed: FalloutNV.esm]).
 pub fn caught_before_line(sim: &SimState, name: &str) -> String {
-    match sim.forms.settings.get("snopickpocketagain") {
+    match sim.world.setting_value("sNoPickPocketAgain") {
         Some(fnv_sim::settings::Setting::Str(s)) if !s.trim().is_empty() => format!("{name} {}", s.trim()),
         // Without the setting, our own words as one text (#3146).
         _ => trf("{name} has already caught you.", &[("name", &name)]),

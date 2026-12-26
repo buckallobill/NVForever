@@ -82,13 +82,13 @@ fn ui_instance_id_separates_recreated_ui_trees_and_pad_glyphs_key_tracks_loads()
         .run_system_once(move |mut kit: FontKit| {
             kit.write_widths(&mut ui1);
             let k1 = kit.fonts.widths_last_gen.unwrap();
-            let u1 = kit.fonts.unmeasured_cache.as_ref().unwrap().0;
+            let u1 = kit.fonts.unmeasured_cache.as_ref().unwrap().ui_instance;
             assert_eq!(k1.0, ui1.instance_id());
             assert_eq!(u1, ui1.instance_id());
 
             kit.write_widths(&mut ui2);
             let k2 = kit.fonts.widths_last_gen.unwrap();
-            let u2 = kit.fonts.unmeasured_cache.as_ref().unwrap().0;
+            let u2 = kit.fonts.unmeasured_cache.as_ref().unwrap().ui_instance;
             assert_eq!(k2.0, ui2.instance_id());
             assert_eq!(u2, ui2.instance_id());
             assert_ne!(k1, k2);

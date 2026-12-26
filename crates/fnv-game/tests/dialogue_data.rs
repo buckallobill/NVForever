@@ -60,7 +60,41 @@ fn the_masters_dialogue() {
     sunny_opens_conversations_with_conversation_lines(&l);
     a_dim_player_gets_the_dumb_responses_and_lines(&l);
     powder_ganger_hellos_keep_their_shared_random_pool(&l);
+    the_casino_loudspeaker_asks_again_about_once_a_second(&l);
     vms07_shared_greetings_remain_selectable_with_controlled_eligibility(&mut l);
+}
+
+/// The Sierra Madre casino's loudspeaker (0x01011B04, SCPT 0x01013D98) answers the end of
+/// each of Elijah's lines for the returning player with a SayTo of the same topic; once the
+/// two Say Once lines are said it goes on asking, about once a second and not every frame
+/// (#9352).
+fn the_casino_loudspeaker_asks_again_about_once_a_second(l: &Loaded) {
+    use fnv_game::game::GameConfig;
+    use fnv_game::trace::EventKind;
+    use fnv_sim::{SimConfig, World};
+    let (speaker, topic) = (FormId(0x0101_1B04), l.data.by_edid("NVDLC01ElijahCasinoReturn3").unwrap());
+    let world = World::new(&l.forms, &l.refs, SimConfig::default());
+    let mut g = fnv_extender::new_game(&l.data, world, GameConfig::default());
+    g.new_game();
+    assert_eq!(g.say_by_script(speaker, None, topic, false), Some(FormId(0x0101_3674)));
+    for line in [0x0101_3674, 0x0101_3675].map(FormId) {
+        assert_eq!(g.speech.iter().find(|s| s.place() == speaker).map(|s| s.info), Some(line));
+        g.speech.iter_mut().find(|s| s.place() == speaker).unwrap().remaining = 0.0;
+        g.tick();
+    }
+    assert!(!g.is_talking(speaker), "both lines are said");
+    // Ten seconds of game time: a menu a start-game quest opens holds it, and is closed.
+    let (from, start, mut frames, mut menus) = (g.events.len(), g.time, 0, Vec::new());
+    while g.time - start < 10.0 - 1e-6 {
+        g.tick();
+        frames += 1;
+        if g.in_menu() {
+            menus.extend(g.close_menu());
+        }
+        assert!(frames < 6000, "game time stands still: {menus:?}");
+    }
+    let ran = g.events[from..].iter().filter(|e| matches!(&e.kind, EventKind::BlockRun { block, on: Some(r), .. } if block == "SayToDone" && *r == speaker)).count();
+    assert_eq!(ran, 10, "in {frames} frames, menus closed: {menus:?}");
 }
 
 /// [observed: fnvtool dialogue topics/lines over FalloutNV.esm, issue #1895] The eligible

@@ -49,3 +49,6 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 nvf-signal-server = { path = "../../crates/nvf-signal-server" }
 # Arbitrary and mutated bytes against every decoder (src/fuzz.rs, #4948). MIT/Apache.
 proptest = "1"
+
+[lints.rust]
+unsafe_code = "forbid"

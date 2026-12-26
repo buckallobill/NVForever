@@ -38,6 +38,11 @@ pub(super) struct Report {
 }
 
 fn write(ui: &mut Ui, state: &mut Metrics, read: &mut impl FnMut(&str) -> Option<(f64, f64)>) -> Report {
+    write_dyn(ui, state, read)
+}
+
+#[inline(never)]
+fn write_dyn(ui: &mut Ui, state: &mut Metrics, read: &mut dyn FnMut(&str) -> Option<(f64, f64)>) -> Report {
     let root = ui.globals();
     if state.root != Some(root) {
         state.root = Some(root);

@@ -560,6 +560,14 @@ The follow-ups §16 listed, ported onto main's seam and Co-op screens [design]:
   `Online::host_again`); an address code is kept as it was. The guests' sessions start again
   by themselves: the host started again answers their data with the unknown-session hint
   (`noise.rs`). A new run that fails leaves this run hosting again.
+  **Beside the host** (#9549) [design]: a guest that joins, rejoins, is summoned or is
+  brought to a scene stands one step (72 units) from the host, each guest at its own place
+  (`coop/scene.rs`, `beside_host`). The place is taken only when the host could walk there: a
+  walkable floor and room for the body all the way, tested every 11 units at most
+  (`nvf_play::player::beside`). Otherwise the other guests' places are tried, those a player
+  stands in last, and then the host's own spot. A guest that travels is placed once the
+  destination's collision is loaded. If it still has nothing under it indoors, the safety net
+  (physics.md §6.7) takes the host's spot before the cell's marker.
   **The guests are told** (#5908, optional feature 5908, `features/host-restart.wire`):
   before its link goes, the old run sends each guest that agreed to the feature
   `Msg::Restarting` (an empty body on the kind 32 lane, from the host only, three copies as a

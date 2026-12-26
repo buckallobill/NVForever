@@ -27,6 +27,7 @@ use crate::codemod_vfx::CodemodVfxState;
 
 #[derive(Component)]
 #[allow(dead_code)]
+#[require(crate::place_layers::InCurrentPlace)]
 pub struct CodemodProceduralMesh {
     pub owner_mod_id: String,
     pub owner_generation: u64,

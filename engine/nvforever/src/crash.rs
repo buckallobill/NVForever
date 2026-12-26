@@ -49,6 +49,7 @@
 //! in the run log, the console and crash reports ([`redact`]; owner's request 2026-11-06,
 //! #1710).
 
+use bevy::log::tracing;
 use bevy::log::tracing_subscriber;
 use bevy::log::BoxedLayer;
 use bevy::prelude::*;
@@ -652,6 +653,36 @@ pub fn console_layer(_app: &mut App) -> Option<bevy::log::BoxedFmtLayer> {
     Some(Box::new(tracing_subscriber::fmt::Layer::default().with_writer(|| ConsoleWriter)))
 }
 
+/// Lines logged before the log plugin is up (#9425). While the world opens, `main()` logs
+/// with `info!` (the Base Object Swapper's load line, the hNVSE one) before Bevy's
+/// `LogPlugin` sets the global subscriber, and those lines went nowhere. While the guard
+/// lives, this thread's lines go to the run log and the console as the plugin's layers
+/// write them, under the plugin's default filter [design]; the user's `[Log]` levels do
+/// not apply to them. Only this thread's: a line
+/// from a worker thread still goes nowhere. Drop the guard before the log plugin is
+/// added; while it lives it stands in front of the plugin's subscriber on this thread.
+pub fn early_log() -> tracing::subscriber::DefaultGuard {
+    use tracing_subscriber::fmt::writer::BoxMakeWriter;
+    let file = RUN_LOG.get().map(|log| BoxMakeWriter::new(move || RunLogWriter(log)));
+    tracing::subscriber::set_default(early_subscriber(file, BoxMakeWriter::new(|| ConsoleWriter)))
+}
+
+/// [`early_log`]'s subscriber: the log plugin's filter (`RUST_LOG`, else its level and
+/// default directives), a run log layer without colours and a console layer.
+fn early_subscriber(
+    file: Option<tracing_subscriber::fmt::writer::BoxMakeWriter>,
+    console: tracing_subscriber::fmt::writer::BoxMakeWriter,
+) -> impl tracing::Subscriber + Send + Sync {
+    use tracing_subscriber::{layer::SubscriberExt, EnvFilter, Registry};
+    let filter = EnvFilter::try_from_default_env()
+        .or_else(|_| EnvFilter::try_new(format!("info,{}", bevy::log::DEFAULT_FILTER)))
+        .unwrap_or_else(|_| EnvFilter::new("info"));
+    Registry::default()
+        .with(filter)
+        .with(file.map(|w| tracing_subscriber::fmt::layer().with_ansi(false).with_writer(w)))
+        .with(tracing_subscriber::fmt::layer().with_writer(console))
+}
+
 /// A line to the console, redacted (this crate's `eprintln!`, main.rs).
 pub fn eprint_line(args: std::fmt::Arguments<'_>) {
     let text = redact(&args.to_string()).into_owned();
@@ -814,6 +845,8 @@ pub struct Overlay {
 ///   own, shipped with it and MSI Afterburner; observed in a player's crash, #4958].
 /// - `reshade64.dll`: ReShade, which hooks the graphics API [observed in a player's crash,
 ///   #9767]. NVForever does not support it.
+/// - `gtiii-osd64-vk.dll`: ASUS GPU Tweak III's on-screen display, its Vulkan hook [observed in
+///   a player's crash, #4958: the module name, called from the graphics driver].
 const KNOWN_OVERLAYS: &[Overlay] = &[
     Overlay {
         module: "rtsshooks64.dll",
@@ -824,6 +857,11 @@ const KNOWN_OVERLAYS: &[Overlay] = &[
         module: "reshade64.dll",
         name: "ReShade",
         advice: "NVForever does not support ReShade: remove it from nvforever.exe with ReShade's own setup program",
+    },
+    Overlay {
+        module: "gtiii-osd64-vk.dll",
+        name: "ASUS GPU Tweak III's on-screen display",
+        advice: "If it happens again, turn the on-screen display off in GPU Tweak III",
     },
 ];
 
@@ -868,12 +906,23 @@ const GPU_DRIVER_MODULES: &[&str] = &["nvoglv64.dll", "nvgpucomp64.dll", "amdvlk
 /// Windows' own modules that every thread's stack ends in, lower case [design].
 const WINDOWS_MODULES: &[&str] = &["kernel32.dll", "kernelbase.dll", "ntdll.dll", "ucrtbase.dll"];
 
+/// STATUS_IN_PAGE_ERROR: Windows could not read a page of a mapped file (the program, a DLL,
+/// an archive) back from the disk when it was needed [documented: Microsoft, "NTSTATUS
+/// Values"; "EXCEPTION_RECORD", EXCEPTION_IN_PAGE_ERROR].
+pub const IN_PAGE_ERROR: u32 = 0xC000_0006;
+
+/// What [`IN_PAGE_ERROR`] means and what the player can do about it; the launcher says it in
+/// words of its own (`crates/nvf-launcher/src/launch.rs` `exit_message`, #9936).
+pub const IN_PAGE_WORDS: &str = "a file could not be read back from the disk; check the drive the game and its data are on";
+
 /// The end of the line for a crash on the graphics driver's own thread (#9503).
 const DRIVER_THREAD: &str = "It crashed in the graphics driver: update the graphics driver; if it happens again, lower the graphics settings (resolution, shadows, draw distances)";
 
 /// The run log's lines for a native crash: the exception, the dump and where the code was;
 /// then, when that was in a known overlay, which and what the player can do; then, when
-/// none of the crashing thread's frames were NVForever's, the modules they were in.
+/// none of the crashing thread's frames were NVForever's, the modules they were in. After an
+/// [`IN_PAGE_ERROR`] the second line names the disk and nothing else is blamed: the code that
+/// touched the page, an overlay's or a driver's too, is not what failed (#9936).
 fn native_lines(code: u32, dump: Option<&str>, at: Option<&FaultAt<'_>>, thread: Option<&ThreadFrames<'_>>, foreign_said: bool) -> Vec<String> {
     let dump = dump.map_or_else(|| "no dump written".to_string(), |p| format!("dump written to {p}"));
     let mut line = format!("native crash, exception 0x{code:08X}; {dump}");
@@ -881,6 +930,10 @@ fn native_lines(code: u32, dump: Option<&str>, at: Option<&FaultAt<'_>>, thread:
         line.push_str(&format!("; at 0x{:X} {}+0x{:X}", at.address, at.module, at.offset));
     }
     let mut lines = vec![line];
+    if code == IN_PAGE_ERROR {
+        lines.push(format!("native crash because {IN_PAGE_WORDS}"));
+        return lines;
+    }
     if let Some((o, module)) = at.and_then(|at| overlay_of(at.module).map(|o| (o, at.module))) {
         lines.push(format!("{OVERLAY_CRASH}{}, in {module}. {}", o.name, o.advice));
     }
@@ -1390,6 +1443,45 @@ pub(crate) fn end_process(code: i32, by: EndBy) -> ! {
 mod tests {
     use super::*;
 
+    /// A writer the test reads back.
+    #[derive(Clone, Default)]
+    struct Kept(std::sync::Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Kept {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Kept {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    #[test]
+    fn lines_logged_before_the_log_plugin_reach_the_run_log() {
+        use tracing_subscriber::fmt::writer::BoxMakeWriter;
+        let (file, console) = (Kept::default(), Kept::default());
+        let (f, c) = (file.clone(), console.clone());
+        let guard = tracing::subscriber::set_default(early_subscriber(Some(BoxMakeWriter::new(move || f.clone())), BoxMakeWriter::new(move || c.clone())));
+        tracing::info!(target: "nvforever::world", "base object swapper: 2 file(s), 5 form rule(s), 0 reference rule(s), 1 skipped");
+        tracing::debug!(target: "nvforever::world", "a debug line");
+        tracing::info!(target: "wgpu_core::device", "a wgpu line the default filter holds back");
+        drop(guard);
+        tracing::info!(target: "nvforever::world", "after the guard");
+        let text = file.text();
+        assert!(text.contains(" INFO nvforever::world: base object swapper: 2 file(s), 5 form rule(s), 0 reference rule(s), 1 skipped"), "{text}");
+        assert!(!text.contains('\u{1b}'), "no colours in the run log: {text}");
+        assert!(!text.contains("a debug line") && !text.contains("wgpu line"), "the plugin's filter: {text}");
+        assert!(!text.contains("after the guard"), "nothing once the guard is dropped: {text}");
+        assert!(console.text().contains("base object swapper: 2 file(s)"), "the console gets the line too");
+    }
+
     /// #8480: the Linux log's last line names the exit code.
     #[test]
     fn the_tail_line_names_the_exit_code() {
@@ -1445,6 +1537,26 @@ mod tests {
         assert!(KNOWN_OVERLAYS.iter().all(|o| o.module == o.module.to_ascii_lowercase()));
         // The launcher looks for the same words on the game's console.
         assert!(include_str!("../../../crates/nvf-launcher/src/watch.rs").contains(&format!("\"{OVERLAY_CRASH}\"")));
+    }
+
+    #[test]
+    fn a_crash_inside_gpu_tweaks_display_is_named() {
+        // #4958: an access violation at GTIII-OSD64-VK.dll+0x3D4E2.
+        let at = FaultAt { address: 0x7FFA_0003_D4E2, module: "GTIII-OSD64-VK.dll", offset: 0x3_D4E2 };
+        let lines = native_lines(0xC000_0005, None, Some(&at), None, false);
+        assert_eq!(lines[1], format!("{OVERLAY_CRASH}ASUS GPU Tweak III's on-screen display, in GTIII-OSD64-VK.dll. If it happens again, turn the on-screen display off in GPU Tweak III"));
+    }
+
+    #[test]
+    fn a_page_that_could_not_be_read_blames_the_disk_and_no_one_else() {
+        // #9936. An overlay's code met it, on a thread with no frame of ours.
+        let at = FaultAt { address: 0x7FFA_0000_1000, module: "RTSSHooks64.dll", offset: 0x1000 };
+        let modules = ["RTSSHooks64.dll", "nvoglv64.dll", "ntdll.dll"].map(String::from).to_vec();
+        let lines = native_lines(0xC000_0006, None, Some(&at), Some(&ThreadFrames { ours: false, modules: &modules }), true);
+        assert_eq!(lines, [
+            "native crash, exception 0xC0000006; no dump written; at 0x7FFA00001000 RTSSHooks64.dll+0x1000",
+            "native crash because a file could not be read back from the disk; check the drive the game and its data are on",
+        ]);
     }
 
     #[test]

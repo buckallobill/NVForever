@@ -252,7 +252,7 @@ const fn effect(enhanced: [Cap; 5]) -> Entry {
 ///
 /// A row whose cost was measured cites it beside its line; the others say "unmeasured". The
 /// costs are each row against a fresh install's value, the rest of the picture unchanged.
-pub const TABLE: [(&str, Entry); 55] = [
+pub const TABLE: [(&str, Entry); 56] = [
     // Shadows.
     ("sun-shadows", Entry::Files),
     ("shadow-filter", Entry::Files),
@@ -293,6 +293,9 @@ pub const TABLE: [(&str, Entry); 55] = [
     ("volumetric-light", effect(FREE)),
     // A strength of Volumetric light (greyed while it is off): its cost is that row's.
     ("volumetric-light-strength", Entry::AtMost(FREE)),
+    // Off in both looks, unmeasured (#4698).
+    // Slice 2: Off at Low, Medium and Steam Deck.
+    ("interior-beams", effect(FREE)),
     // Slice 2: Off at Low, Medium and Steam Deck.
     ("aerial-perspective", effect(FREE)),
     // Off in both looks, unmeasured.

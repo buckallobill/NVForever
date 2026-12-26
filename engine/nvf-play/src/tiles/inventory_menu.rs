@@ -173,7 +173,7 @@ const TAB_SETTINGS: [&str; 5] = ["sInventoryWeapons", "sInventoryApparel", "sInv
 
 /// The tabs' words: each setting's text when the load order defines it, else [`TAB_WORDS`]'.
 fn tab_words() -> [&'static str; 5] {
-    tab_words_by(crate::pipboy::labels::label)
+    tab_words_by(crate::pipboy::labels::word)
 }
 
 /// [`tab_words`] through a lookup of (setting, fallback), so tests need no load order.
@@ -381,7 +381,7 @@ fn text(s: &str) -> Value {
 
 /// Write what the page shows of `s`. A list's places are `item_menu::settle`'s, once the texts
 /// are measured.
-pub fn write_model(ui: &mut Ui, s: &Shown, view: &mut MenuTiles, file_repair_word: &mut Option<String>) {
+pub fn write_model(ui: &mut Ui, s: &Shown, view: &mut MenuTiles, file_repair_word: &mut Option<FileWord>) {
     item_menu::write_lists(ui, &s.list, view);
     put(ui, BACKGROUND, "visible", on(false));
     put(ui, HEADLINE_DR, "visible", on(false));
@@ -420,13 +420,13 @@ pub fn write_model(ui: &mut Ui, s: &Shown, view: &mut MenuTiles, file_repair_wor
     put(ui, BUTTON_RECT, "visible", on(s.panel.is_none()));
 }
 
-/// Titles too wide for their card ([`TIGHT_TITLES`]), once, only while the title is the strings
-/// table's label: a plugin's setting or a script's word stands (`Ui::built_in_label`).
+/// Titles too wide for their card ([`TIGHT_TITLES`]), only while the title is the strings
+/// table's label: a plugin's setting or a script's word stands (`Ui::shorten_label`, which
+/// lets a new language take the short word's place too).
 fn write_tight_titles(ui: &mut Ui, condition: &str) {
-    for (path, word) in TIGHT_TITLES.into_iter().chain([(CONDITION_CARD, condition)]) {
-        let Some(t) = resolve_tile(ui, path) else { continue };
-        if ui.built_in_label(t, "_Title").is_some() {
-            ui.set_trait(t, "_Title", text(word));
+    for (path, word) in TIGHT_TITLES.map(|(path, word)| (path, fnv_util::words::tr(word))).into_iter().chain([(CONDITION_CARD, condition)]) {
+        if let Some(t) = resolve_tile(ui, path) {
+            ui.shorten_label(t, "_Title", word);
         }
     }
 }
@@ -517,7 +517,7 @@ fn prepare_button_layout(ui: &mut Ui) {
 }
 
 /// The buttons' visibility, key hints and enabled states, plus the repair and equip words.
-fn write_buttons(ui: &mut Ui, s: &Shown, file_repair_word: &mut Option<String>) {
+fn write_buttons(ui: &mut Ui, s: &Shown, file_repair_word: &mut Option<FileWord>) {
     let equip_drop = s.hints.equip_drop.as_ref();
     put(ui, INVENTORY_MENU, CONTROLLER_HINTS, on(equip_drop.is_some()));
     let inset = if s.hints.labels == crate::pad::Labels::PlayStation { PLAYSTATION_HINT_INSET } else { 0.0 };
@@ -559,11 +559,27 @@ fn write_buttons(ui: &mut Ui, s: &Shown, file_repair_word: &mut Option<String>) 
     let path = button_path("IM_RepairButton");
     let Some(button) = resolve_tile(ui, &path) else { return };
     // The file's word (a setting's, a plugin's) is kept to come back to.
-    let file_word = file_repair_word.get_or_insert_with(|| ui.tile(button).get("string").map_or_else(String::new, |v| v.text().to_string()));
-    let word = s.repair.word.unwrap_or(file_word.as_str());
+    let file_word = file_repair_word.get_or_insert_with(|| match ui.built_in_label(button, "string") {
+        Some(setting) => FileWord::Label(setting.to_owned()),
+        None => FileWord::Text(ui.tile(button).get("string").map_or_else(String::new, |v| v.text().to_string())),
+    });
+    let word = s.repair.word.unwrap_or(match file_word {
+        FileWord::Label(setting) => fnv_ui::strings::shown(setting).unwrap_or_default(),
+        FileWord::Text(word) => word.as_str(),
+    });
     if ui.tile(button).get("string").map(Value::text).as_deref() != Some(word) {
         ui.set_trait(button, "string", text(word));
     }
+}
+
+/// The word the file gives the Repair button.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FileWord {
+    /// NVForever's own label for this setting, no plugin defining it: read in the language
+    /// chosen each time it is wanted (#6511).
+    Label(String),
+    /// A plugin's setting or the file's own text.
+    Text(String),
 }
 
 /// The Repair button's word when it is not the file's: `upkeep` ([`MAINTAIN_SETTING`]'s text, else
@@ -800,7 +816,7 @@ pub(crate) struct Written {
     /// The tabs' places last logged.
     places_told: Option<String>,
     /// The Repair button's word in the file, before any of ours.
-    file_repair_word: Option<String>,
+    file_repair_word: Option<FileWord>,
     /// Final passes in a row that failed: a state that lasts a frame or two is no fallback to warn of.
     failing: u32,
     /// The tab and frame the last failure was for, the tree it met, and its reason.
@@ -1180,7 +1196,7 @@ fn pass(p: &mut ItemsPage<'_, '_>, late: bool) -> Option<Result<TileId, String>>
         let figures = [wg, hp, dt, caps.to_string()];
         let offer = repair::current(active, sim, Some(&*script));
         let last = p.tiles.written.shown.as_ref().and_then(|s| s.repair.word);
-        let upkeep = crate::pipboy::labels::label(MAINTAIN_SETTING, REPAIR_UPKEEP);
+        let upkeep = crate::pipboy::labels::word(MAINTAIN_SETTING, REPAIR_UPKEEP);
         let word = repair_word(offer.as_ref().map(|o| fnv_game::repair::hint(o.gear, o.condition)), tab, last, upkeep);
         // Inside a vanilla Misc folder Cancel stands in Repair's place; inside a ySI category
         // folder (e.g. Weapons/Apparel) Repair remains available for selected items [design].

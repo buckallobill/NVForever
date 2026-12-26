@@ -593,7 +593,22 @@ function does. Tests run the VM in strict mode; the game runs it in lenient mode
 - **Step budget**: each statement and call counts; a run stops after
   `RunOpts::max_steps` (100,000) with a `script_error`. Classic scripts have no loops, so
   only a runaway chain through the host (a stage result setting stages) can reach it; the
-  extender's `while` and `foreach` can. Once-per-start setup gets the Script Runner's
+  extender's `while` and `foreach` can. Menu-mode / held-page UI runs (`Game::page_tick`,
+  `Game::page_menu_event`, `MenuMode` blocks, and menu open/close handlers) get a floor
+  of `MENU_MODE_MAX_STEPS` (500,000) so nested `Label`/`GoTo` UI list sorts (such as
+  sorting large mod lists in The Mod Configuration Menu 1.5
+  [<https://www.nexusmods.com/newvegas/mods/42507>]; see `docs/spec-notes/mcm.md` for
+  the documented `MenuMode 1013` / `StartMenu/MCM` contract and form list `0x00000AE6`;
+  no committed mod-list capture [hypothesis]; demonstrated reproducibly by the synthetic
+  80-entry nested `Label`/`GoTo` sort in
+  `crates/fnv-game/tests/menumode_step_budget.rs`, taking ~175,000 steps) complete
+  without tripping the per-frame guard while infinite loops still terminate safely
+  (~37-55 ms per runaway `Label 0; GoTo 0` frame in `--release` on a laptop i7-8750H,
+  vs ~8-12 ms at 100,000 and ~154-163 ms at 2,000,000); ordinary `GameMode` frames,
+  `Game::tick` main-loop/key/delayed callbacks (even while `time_held()` is true),
+  queries, and console runs keep `GameConfig::max_steps` (`100_000` by default)
+  [design].
+  Once-per-start setup gets the Script Runner's
   budget (5,000,000): the files of `nvse\plugins\scripts`, and a run in which
   GetGameRestarted or GetGameLoaded answered true, from that answer to the end of the
   run, its nested runs included. Such setup loops over every loaded form (Vanilla SWEEP's
@@ -1399,6 +1414,29 @@ at random, Say Once a Day), and a response is timed in one place
   (a Death line of a dead one aside) starts no line, spends no Say Once and runs no result
   script, and a refused SayTo's SayToDone still runs (#7075) [hypothesis]. IsTalking is 1
   while a line is said.
+- **A SayTo that says nothing, asked again** (#9352). The SayToDone of a SayTo with no
+  line runs in the next frame (above). When that block asks for its own topic again there
+  is no end to it: the Sierra Madre casino's loudspeaker (DeadMoney.esm, SCPT 0x01013D98 on
+  0x01011B04) does so without a condition for NVDLC01ElijahCasinoReturn1, 2 and 3, whose two
+  or three lines are all Say Once, so the loop starts when the last of them has been said
+  [observed: `fnvtool script decompile`, `dialogue lines` and `script run`]. It ran every
+  frame, three blocks at once after the third topic, in every place and from every later
+  save (`GameSnapshot::say_to_unsaid`). `Game::run_unsaid_ends` paces the repeat [design]:
+  - The first end for a speaker and topic still comes in the next frame. Asked for again,
+    it waits until `SAY_TO_REPEAT_SECONDS` (1 s) after the last, in the seconds lines count
+    (none while a menu holds time, `Game::time_held`; the hours of a wait or fast travel
+    are not among them), and then asks again, so a line whose conditions come true later is
+    said about a second later at most. One repeat runs a frame, the one waiting longest, so
+    several topics do not fall due together.
+  - Several asks for one speaker and topic, in one frame or while it waits, have one end,
+    not one each: a script that asks every frame would pile them up otherwise.
+  - A chain through topics not asked for in the last second goes on frame by frame; one that
+    comes back to the same speaker and topic (A, B, A) waits there like any repeat.
+  - A line of the topic that starts there meanwhile, by Say or SayTo, takes the waiting end's
+    place: the block runs when the line ends (not at all if the line is cut), not in the
+    middle of it.
+  - The pace is not saved: after a load the waiting ends all run in the first frame and are
+    paced from there. How often the original runs the block of such a SayTo is not known.
 - A Say or SayTo on a speaker already talking takes over at once, for the same topic or
   another: nothing is queued and the call is not ignored [observed: campaigns o30_say,
   o30b_say, 2026-11-14 (#1858 batch o30), the Strip Gatekeeper VFSSecuritronGreeterREF with

@@ -545,7 +545,7 @@ pub fn drive(
         let moving = ev == WalkEvent::Moved;
         let stage = (&mut tr.spawned, &mut tr.root);
         let air = tr.walker.air.is_some();
-        if let Err(e) = show_actor(&mut commands, root, visible, actor_world.as_deref(), sim.as_deref().map(|s| &s.world), &mut ahead, &mut spawn_stats, &mut parts, &mut models, &roots, &mut actors, Who { reference: tr.reference, base: tr.base, creature: false, scale: tr.scale, strafe: false, air, jumped: false, at_once: false }, stage, (tr.walker.feet, tr.walker.heading), moving, dt) {
+        if let Err(e) = show_actor(&mut commands, root, visible, actor_world.as_deref(), sim.as_deref().map(|s| &s.world), &mut ahead, &mut spawn_stats, &mut parts, &mut models, &roots, &mut actors, Who { reference: tr.reference, base: tr.base, creature: false, scale: tr.scale, strafe: false, air, jumped: false, at_once: false, lying: false }, stage, (tr.walker.feet, tr.walker.heading), moving, dt) {
             warn!("nav: {} could not be drawn", tr.label);
             tr.failed = Some(e.into());
         }
@@ -575,6 +575,9 @@ pub(crate) struct Who {
     /// read-ahead has them: an actor a script just created beside the player, whose 3D
     /// the original has within five frames [observed: nif-blocks.md; #2133].
     pub at_once: bool,
+    /// Knocked out and lying ([`crate::knockouts::KnockedOut::stays_put`]): its body stays
+    /// where it is, whatever its walker does, unless it is put somewhere (`jumped`).
+    pub lying: bool,
 }
 
 /// A drawn actor's move in one frame longer than this (units) is a jump, not a step:
@@ -612,7 +615,7 @@ pub(crate) fn show_actor(
     moving: bool,
     dt: f32,
 ) -> Result<(), &'static str> {
-    let Who { reference, base, creature, scale, strafe, air, jumped, at_once } = who;
+    let Who { reference, base, creature, scale, strafe, air, jumped, at_once, lying } = who;
     if !visible {
         if let Some(e) = root.take() {
             commands.entity(e).despawn();
@@ -699,6 +702,15 @@ pub(crate) fn show_actor(
     // MoveToMarkerWithFade, ran 14 of its first 28 frames drawn though its package walks,
     // smoke strip-fade-in-walk 2026-11-06].
     let found_now = found_now || t.is_added();
+    // The bones of a ragdoll at rest are not written again and hang on the root: turned to
+    // the heading its walker goes on taking, a body lying away from where it stood swung
+    // round that spot.
+    if lying && !jumped && !found_now {
+        if let Some(mut lo) = lo {
+            (lo.velocity, lo.turn) = ([0.0; 2], 0.0);
+        }
+        return Ok(());
+    }
     let before = (t.translation, tr_heading(&t));
     t.translation = Vec3::from_array(feet);
     t.rotation = Quat::from_rotation_z(-heading);

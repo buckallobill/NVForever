@@ -106,9 +106,9 @@ pub fn title_shown(fame: usize, infamy: usize, setting: impl Fn(&str) -> Option<
     setting(&format!("sRepTitlePos{}Neg{}", NUMBERS[f], NUMBERS[i])).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| fnv_util::words::tr_str(TITLES[f][i]).to_string())
 }
 
-/// A string game setting of the load order, by name.
-pub fn string_setting(settings: &std::collections::HashMap<String, fnv_sim::settings::Setting>, name: &str) -> Option<String> {
-    match settings.get(&name.to_ascii_lowercase()) {
+/// A string game setting as it is now, by name.
+pub fn string_setting(world: &fnv_sim::World, name: &str) -> Option<String> {
+    match world.setting_value(name) {
         Some(fnv_sim::settings::Setting::Str(s)) => Some(s.clone()),
         _ => None,
     }
@@ -145,7 +145,7 @@ pub fn name(g: &fnv_game::Game, rep: FormId) -> String {
 /// The box for reputation `rep` (the front of the game's box queue).
 pub fn panel(g: &fnv_game::Game, sim: &SimState, rep: FormId) -> PanelView {
     let (fame, infamy) = levels(g, rep);
-    let setting = |n: &str| string_setting(&sim.forms.settings, n);
+    let setting = |n: &str| string_setting(&sim.world, n);
     let name = name(g, rep);
     PanelView {
         title: Some(name),

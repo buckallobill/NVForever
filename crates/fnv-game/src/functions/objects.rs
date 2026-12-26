@@ -113,16 +113,37 @@ pub fn place_at_me(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     // MineFragExplosion PlaceAtMe'd at the player hit the player; hypothesis: that it is
     // nobody's blast]. Its reference is the blast's own and goes with it (#9550).
     let explodes = g.data.sig(base) == Some(*b"EXPL");
+    // Its model takes the caller's angles, as any other object placed here does (#10059)
+    // [hypothesis: explosion-effects.md §10]. A caller that is not turned gives none: the
+    // blast then follows the ground as one of a hit does [design].
+    let turn = Some(rot).filter(|r| r.iter().any(|a| *a != 0.0));
+    // A co-op guest's quest weapon: its blast hits the host's world's actors, so it goes off
+    // there (`crate::coop_quest_tools`); the host's shared blasts show it here.
+    if explodes && g.guest_tool(ctx.inst) && g.data.quest_tools().blasts.contains(&base) {
+        tracing::info!("co-op: this guest's quest weapon sets off {} at {pos:?}: the host's world is asked", g.data.name(base));
+        g.party.out.push(crate::coop_party::Request::Blast { explosion: base, at: pos });
+        return Ok(Value::NONE);
+    }
     let mut last = None;
     for _ in 0..refs {
         let r = g.place_scene_base(base, cell, pos, rot, each)?;
         note_created(g, r);
+        g.guest_tool_made(ctx.inst, r);
         if explodes {
-            g.combat_requests.push(crate::combat::CombatRequest::Explode { explosion: base, at: pos, source: Some(at), placed: r });
+            g.combat_requests.push(crate::combat::CombatRequest::Explode { explosion: base, at: pos, source: Some(at), placed: r, turn });
         }
         last = Some(r);
     }
     Ok(last.map(|r| Value::Ref(r.0)).unwrap_or(Value::NONE))
+}
+
+/// Place explosion `base` at `at` in `cell`, where it goes off as one of PlaceAtMe's does; `source`
+/// as that function's calling reference (none: the explosion's own reference).
+pub(crate) fn place_blast(g: &mut Game, base: FormId, cell: Option<FormId>, at: [f32; 3], source: Option<FormId>) -> Result<FormId, String> {
+    let r = g.place_scene_base(base, cell, at, [0.0; 3], 1)?;
+    note_created(g, r);
+    g.combat_requests.push(crate::combat::CombatRequest::Explode { explosion: base, at, source: source.or(Some(r)), placed: r, turn: None });
+    Ok(r)
 }
 
 /// `PlaceAtReticle object count [minDistance] [maxDistance]`: places the object at the
@@ -134,7 +155,7 @@ pub fn place_at_me(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 /// heading and the cell]. maxDistance is clamped to 1-50000 [documented: the wiki's
 /// range]; left out, 50000 [hypothesis]. Nothing hit within it, or no crosshair told (a
 /// headless run): nothing is placed and 0 is returned [hypothesis].
-pub fn place_at_reticle(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
+pub fn place_at_reticle(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let base = a.form(0)?;
     let count = a.num_or(1, 1.0).max(1.0) as i32;
     let max = (a.num_or(3, super::senses::RETICLE_REACH as f64) as f32).clamp(1.0, super::senses::RETICLE_REACH);
@@ -149,6 +170,7 @@ pub fn place_at_reticle(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, Str
     for _ in 0..refs {
         let r = g.place_scene_base(base, cell, pos, rot, each)?;
         note_created(g, r);
+        g.guest_tool_made(ctx.inst, r);
         last = Some(r);
     }
     Ok(last.map(|r| Value::Ref(r.0)).unwrap_or(Value::NONE))

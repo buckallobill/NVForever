@@ -1,0 +1,13 @@
+{
+  "format": "fnv.script.actions/1",
+  "title": "Dead Money, after the Gala Event: the Sierra Madre casino's loudspeaker says Elijah's lines for the returning player, and its SayToDone blocks ask for more when there are none left (#9352)",
+  "actions": [
+    {"op": "note", "text": "The casino's encounter script (SCPT 0x0100A59B) has the loudspeaker 0x01011B04 Say NVDLC01ElijahCasinoReturn1, 2 and 3 as the player clears the rooms. Every line of the three is Say Once; the loudspeaker's own script (SCPT 0x01013D98) answers the end of each with a SayTo of the same topic."},
+    {"op": "call", "line": "0x01011B04.Say NVDLC01ElijahCasinoReturn1"},
+    {"op": "wait_frames", "frames": 4800},
+    {"op": "call", "line": "0x01011B04.Say NVDLC01ElijahCasinoReturn2"},
+    {"op": "wait_frames", "frames": 2400},
+    {"op": "call", "line": "0x01011B04.Say NVDLC01ElijahCasinoReturn3"},
+    {"op": "wait_frames", "frames": 1800}
+  ]
+}

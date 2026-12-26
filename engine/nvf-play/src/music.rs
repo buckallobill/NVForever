@@ -685,10 +685,7 @@ fn read_places(d: crate::PlayData) -> AudioPlaces {
 }
 
 fn setting(sim: &SimState, (name, default): (&str, f32)) -> f32 {
-    match sim.forms.settings.get(&name.to_ascii_lowercase()) {
-        Some(fnv_sim::settings::Setting::Float(v)) => *v,
-        _ => default,
-    }
+    sim.world.setting_f32(name).unwrap_or(default)
 }
 
 /// Take the music scripts asked for; a few times a second, look at the actors near the

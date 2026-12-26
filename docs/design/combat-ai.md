@@ -321,7 +321,7 @@ the actor a script set on the player, and the player is the one attacked there. 
 on the House route the Legate's camp Securitrons (VHDSecuritronFaction, PlayerFaction
 Ally; Helps Allies) are each set on one of General Oliver's guards when the player picks
 the fight, and Oliver on the player with `StartCombat player` [documented:
-issue #2794, cited records] (a fight his own guards stay out of when the player has not hit him); by this rule,
+issue #2794, cited records] (a fight his own guards stay out of until he detects the player or the player hits him); by this rule,
 once its guard is down, a Securitron goes on to Oliver and the fifth guard [design; observer
 check 217 asks the original]. Smoke:
 `house-camp-securitron-assist`.
@@ -330,19 +330,100 @@ Goodsprings' settlers share GoodspringsFaction and have Assistance 2 [observed:
 `fnvtool actor values`], so shooting one brings the others that see it; Violet's dogs
 share FiendsFactionNV with her (Assistance 2), so they now join her fights.
 
-**A fight a script gave** (#2520): an ally's fight is taken up only when the ally was
-attacked. A StartCombat on the player, who has not hit the actor and whom it would leave
-alone otherwise (no grudge, no hostility by its records), is the actor's own: no ally
-takes it up and it sends no alarm (`Game::unprovoked_scripted_fight`; log `provocation:
-…'s allies stay out of its fight against the player: a script started it …`)
-[hypothesis: Assistance answers an ally being attacked; observer-checks.md question 180].
-The case: the Silver Rush intro ends with `VFSVanGraffCustomerREF.startcombat player`
-(INFO 0012423E); the customer (Cowardly, Unaggressive, Helps Nobody) is meant to run out
-on his OnStartCombat flee package, and his script's OnHit player alone sets the Van
-Graffs against the player (SCPT 0012424C) [observed: `fnvtool esm decode`]. Before,
-Jean-Baptiste took up the fight and his own OnStartCombat failed Birds of a Feather
-(VMS29a stage 200) on every first visit. Once the player hits him, the fight counts as
-provoked (his Hurt alarm) and his allies help as before.
+**A fight a script gave** (#2520, #9901): a StartCombat on the player, who has not hit the
+actor and whom it would leave alone otherwise (no grudge, no hostility by its records), is
+taken up by its allies only once the actor has itself detected the player. Before that
+nobody joins and its alarm waits (`Game::unprovoked_scripted_fight`; log `provocation: …'s
+allies stay out of its fight against the player: a script started it …`). In the original,
+at the Silver Rush with the player standing still [observed: captures
+obs_silver_rush_intro_01_alone, p55k, p55l, p55o, p55p, p55q, p55r, 2026-12-24]:
+
+| StartCombat on the player given to | It notices the player | Its allies | VMS29a |
+|---|---|---|---|
+| the intro's customer, in the scene (6 runs, 2 with Boone, 1 with ED-E) | 0.8 to 1.3 s after his fight has ended: the package his script gives him ends it after about 0.1 s | nobody joins | 0 |
+| a thug (2 runs) | within 0.3 s | the first at 0.4 s, all within about 1 s | 200 |
+| the volunteer, made brave (2 runs) | after 7.5 to 7.7 s | nobody before; the first 0.1 to 0.3 s after | 200 |
+| the volunteer as he is, cowardly (1 run) | never in a fight of 5.7 s | nobody | not noted |
+
+**The original's rule: target and detection** [hypothesis, from #9901's second table: 18
+runs of captures p55v_rule_*_9901, 2026-12-24/25, in the Goodsprings saloon, at Camp Golf
+and in the Atomic Wrangler]. An ally joins once the actor has the player as its combat
+target **and** detects them. In all 18 runs nobody joined before both held, and the first
+came 0 to 0.72 s after [observed]. Detection alone is not enough: in two runs of the
+Silver Rush scene (p55w_silver_rush_viewb_9901, viewc_9901) the customer had noticed the
+player before his fight, had no target in it, and nobody joined [observed]. Whether the
+allies themselves detect the player does not count [observed: the cloaked runs].
+
+**The target comes after the order** (#10064). In the original IsInCombat is true at once
+(0.03 to 0.05 s), but the target waits until the actor is on its feet [observed: captures `p56i_startcombat_ranger_*_9952` and
+`p56i_startcombat_settler_*_9952`, 25 runs, tools/capture/jobs/make_observer_o56_jobs.py]:
+
+| The actor at the order | Runs | Its target, seconds after the order |
+|---|---|---|
+| standing or walking, whatever its package (Travel finished or on its way, Sandbox, Guard) | 15 | 0.12 to 0.14 |
+| seated, on a Travel, finished or not | 7 | 4.41 to 4.43, 0.02 after GetSitting reads 0 |
+| seated in a Sandbox | 3 | 3.40 to 3.44, 0.02 after GetSitting reads 0 |
+
+The weapon is out about 1.4 s after the target. The actor had not detected the player when the
+target came, in any run. GetCurrentAIProcedure makes no difference: 17 (DONE) before the order
+was fast standing and slow seated. Why a Sandbox seat is left a second sooner is not known.
+
+Ours waits the same way (`Awareness::awaiting`, `Game::give_awaited_targets`; log
+`awareness: … as its combat target … s after its StartCombat`). A script's StartCombat puts an
+actor that was not fighting in Combat at once; it has its target 0.12 s later or, on
+furniture, once it is off it, however long its getting-off animation takes. It gets up before
+anything else, also when its package would hold it. Until then it has no combat target and
+stands, its fight draws no weapon, and nobody helps it or hears its alarm. In ours also:
+
+- a hit ends the wait, seated or not [observed: one run of p55v_rule_*_9901];
+- one its fight's end finds waiting (the customer, below) never gets a target; he flees at
+  once all the same, as his fight is over within the wait [design];
+- an actor nothing gets up has its target after 15 s, one with its AI off after 0.12 s [design];
+- an order the engine gives itself (a package's attack) gives the target at once [design: only
+  the script function was measured].
+
+**Known differences**: a seated Sandbox actor is not up a second sooner than another (no cause
+known), and the target of one with a script package from before the order, below, comes after
+0.12 s here, not 0.03 s, and is not dropped at 6.3 s.
+
+In ours:
+
+- **Detected** is a measurement after the order, not the band StartCombat writes itself so
+  that the fight starts (`Awarenesses::found_out`), and counts once the actor's
+  OnStartCombat blocks have run, since these may take it out of the fight [design].
+- **Running out**: an actor such an order alone set on the player, on a package its script
+  gave it (AddScriptPackage) with Continue During Combat, leaves the fight 0.1 s after it began, with
+  nobody drawn in, whether or not it detected the player by then; its package moves it on
+  (log `provocation: … leaves the fight a script gave it 0.1 s after it began`, then
+  `… detects the player … s after it left its fight`). A second later he notices the player,
+  so a fight that ended late would bring the Van Graffs in. The customer
+  (VFSVanGraffCustomerREF; the order is INFO 0x0012423E, the package 0x00124270, a Travel
+  package) [observed: the first row; the type and flag: FalloutNV.esm PACK PKDT, `fnvtool esm
+  decode`]. Any type counts but Ambush, Use Weapon and Guard, which fight themselves
+  [design]; an ordinary package with the flag does not: such actors fight on their way.
+  The package's conditions must have passed when it was given, and again when the order
+  found the actor out of combat (`Game::weigh_script_package`, #9952). Otherwise the actor
+  fights on, its package does not hold it on its way, and its allies join by the rule
+  above (log `… fights on: the script package it had before its StartCombat was not valid
+  then`). In the original the customer's package given before StartCombat never became the
+  actor's package and its friends joined (6 of 6 runs); given after it, it did and the
+  fight was over within about 0.1 s (6 of 6 runs without a hit) [observed: p55v_rule_*_9901].
+  That its conditions make the difference is [hypothesis]; one of them is function 289,
+  IsInCombat [observed: PACK 0x00124270, #9901; the number: schemas/script/functions.json]. One without
+  conditions (0x0010747C) ends the fight given after StartCombat (2 runs), and does not given
+  1 s before it: it was the actor's package, the
+  target came at 0.03 s, and he was still in combat 8.4 s on, his target gone from 6.3 s
+  (3 runs) [observed: `p56g_startcombat_q2_9952`, `p56i_startcombat_ranger_q2_9952`; #10064].
+  So in ours no script package the actor already had when the order came ends that fight
+  (`RefExtra::script_package_before_fight`); a valid one stays its package and holds it on its
+  way as before. Hit by the player, he stays in it and his allies help him; his script's
+  OnHit (SCPT 0x0012424C) sets the Van Graffs against the player besides.
+- **The player's companions** stand for the player here: the actor is after them by its
+  order alone, so its allies do not take a companion for its attacker, unless the companion
+  hit it [design].
+
+Before #2520 Jean-Baptiste took up the customer's fight and his own OnStartCombat failed
+Birds of a Feather (VMS29a stage 200) on every first visit.
 
 ### 10.3.1 An Evil faction's area (#1538, owner decision 2026-11-13)
 
@@ -666,7 +747,8 @@ a way that stops short.
 
 - **Cowards**: a Cowardly fighter (confidence 0, not raised in this fight) that is not
   frenzied flees at once, hurt or not, whatever the ratios (`Game::always_flees`; log
-  `npc combat: … flees from …: its confidence is Cowardly`) [documented: Confidence,
+  `npc combat: … flees from …: its confidence is Cowardly`; one the ratios would send off
+  too says so only once it is hurt) [documented: Confidence,
   "Cowardly … I will always flee from combat"; hypothesis: from the fight's start]. A
   package that continues during combat still has it first (alert.md §5.2); the flight
   takes over where the package lets go. Before (#2520), a foe that does no damage (an
@@ -914,9 +996,13 @@ Not checked: comrades with no sight of the player, and a group indoors.
   on …`) instead of firing from it.
 - **Flanks** [design: the owner's "work together in order to win"]: the gunmen of one
   combat group fighting one target, not in cover, spread round it: each gets a place at
-  the distance it fights from, turned from the side the group comes from by 0, +35°,
-  −35°, +70° … in FormID order, looked at again every 2 s and only walked to when 192
-  units or more away. Log: `takes a flank place, 35° round …`.
+  the distance it fights from, turned from the side the group's first gunman is on by 0,
+  +35°, −35°, +70° … in FormID order, looked at again every 2 s and only walked to when
+  192 units or more away. Not from the side of the group's middle: that turns with each
+  of them that walks, so they circled the target for good (#9968). One that stands at its
+  place without a line of sight to the target leaves it, takes no flank place for a while
+  and closes in: it stood there without a shot (#9968). Log: `takes a flank place, 35°
+  round …`, `leaves its flank place: … is behind something from there`.
 - **Line of fire** [design]: a fighter does not fire while a comrade (or the player, when
   not its target) stands within 40 units of the line from its eyes to its target's chest;
   it steps 128 units aside, away from them. Bystanders do not hold it back (the Fiends'
@@ -965,7 +1051,12 @@ Not checked: comrades with no sight of the player, and a group indoors.
   steps back from a gunman, and out of its own weapon's blast, where it could not fire.
   A Foolhardy protectron had walked backwards at a crawl from a mutant with a bat until
   it died, which looked like fleeing [observed: player report R-EB9TP39G's log]. The
-  original's rule is not known: observer check 9221-foolhardy-gunman-against-melee. Log:
+  original does step back: a protectron and a rifleman at Confidence 4 and at 2, each with
+  the player kept at 52 to 81 units, walk backwards facing the player and firing, at 37-38
+  units/s (protectron, 88 to 94 % of the time) and 78-111 (the rifleman, without a pause or
+  in bursts, either Confidence), whether the player holds a melee weapon or a rifle; the distance at which it
+  starts and ends was not measured [observed 2026-12-26: jobs
+  p62b_gunman_against_melee_9221, p62b_gunman_against_rifle_9221]. So ours is a departure. Log:
   `stands and fires at … , in melee … units away: no step back`; the battle summary
   counts `stood instead`.
   Accepted as built, Foolhardy people included (owner decision 2026-12-22, #9623): an exception to the
@@ -2000,11 +2091,36 @@ move away from them" [documented], so without the flag it moves away. Built for 
 grenades [hypothesis: what counts]: a lobbed projectile with an explosion (a thrown
 grenade, a grenade launcher's round), in flight or at rest, within its explosion's radius
 plus 64 units of a fighter's feet. The fighter runs to a navmesh point 64 units beyond the
-radius, straight away from the grenade, and says its AvoidThreat line once per grenade
+radius and says its AvoidThreat line once per grenade it runs from
 [documented: the topic, docs/spec-notes/combat-dialogue.md]. This comes before any other
 post. Only fighters in combat (the AI runs posts in combat); not the player; not the
 thrower's own round in flight within its first 0.5 s [design: it leaves from its hand].
 **Not built**: threats out of combat, mines, exploding cars, AvoidThreatResponse.
+
+**Only where there is a way out, and not for ever** (#9460) [observed: the owner,
+2026-12-21, in NVForever: a cornered enemy tried to run from each grenade thrown at it and
+never attacked]. What the original does is not known: observer check
+9460-cornered-npc-under-grenades. Until it is answered [design]:
+
+- **The way out** (`npc_combat::evade_point`): straight away from the grenade, else turned
+  from that by 30, 60, 90 or 120° to either side, the least turn that has one. The place
+  is on the navmesh, outside the blast and that of every other live grenade, and the
+  fighter can reach it by the ways it may use for a post (`fnv_ai::Ai::post_params`) in no
+  more than 1.5 times the radius plus 64 units, without coming nearer the grenade than
+  three quarters of its distance now. When the grenade rolls so near that the place is in
+  its blast, it looks again (every 0.25 s at most).
+- **Cornered**, with no such place, it takes no run and says no line: it goes on fighting
+  as if the grenade were not there. It does not crouch or take cover from the blast.
+- **Grenade after grenade** (`npc_combat::Evade`): a run lasts 3 s at most (a frag
+  grenade's fuse, 2.5 s, combat-rules.md §5, fits in one), however many grenades land
+  meanwhile. After any run, whether the grenade went off, the 3 s were up or the AI gave
+  the run up, the fighter fights for 4 s before it runs from a grenade again. The count
+  goes with it to a new target.
+
+Accepted as built (owner decision 2026-12-22, #9564), not with a cornered enemy crouching or taking cover. The lengths are `EVADE_LONGEST` and `EVADE_REST`.
+
+Log: `npc combat: … runs from a grenade …`, `… has no way out of the blast of a grenade …`,
+`… has run from grenades for 3 s …`; the style summary counts all three.
 
 ### 17.8 Melee Alert OK and Cannot Use Stealthboy: nothing to build
 
@@ -2019,7 +2135,8 @@ thrower's own round in flight within its first 0.5 s [design: it leaves from its
 
 Unit tests in `fnv_game::combat_style` (the maneuver decision's chance, direction and
 timers; the rush distance; the fatigue modifier; the radius and the FOV) and in
-`npc_combat` (the dodge point, the blast check). Smoke: `combat-style-dodge` (two melee
+`npc_combat` (the dodge point, the blast check, the way out of a grenade's blast, and a
+fighter under a grenade every 2 s, cornered and in the open). Smoke: `combat-style-dodge` (two melee
 fighters: a dodge and an idle logged), `combat-grenade-evade` (a grenade lands among
 fighters: AvoidThreat and a run away logged).
 
@@ -2100,6 +2217,13 @@ its blows), `crippled-torso-arms` (the player is held).
   player hit 8 times. An ordinary blow's hit time (`attack_anims::AttackTimes::hit`) is no longer taken
   from a power attack's clip: after the ghoul's lunge (hit at 0.67 s) its blow on the run
   had begun 232 units out by the lunge's time and missed.
+
+**A stall says why** (`npc_combat::stall_due`, #9837) [design]: a creature or melee fighter
+within 256 units beyond its strike distance that has decided nothing (no blow, hold or
+block, none due) for 5 s logs what keeps it, and again every 15 s: `… has begun no attack on
+… for 5 s: not facing it (80° off), …; at …, the target at …, moving at … units/s, stops
+within …, post …`. It changes nothing in the fight. A night stalker once stood 45 s without
+a line of log; the cause is not known.
 
 ### 18.4 Creatures' weapons (item 39, the nightkin's rebar club)
 
@@ -2583,7 +2707,11 @@ Combat is not a parity target; the rules are **[design]** unless tagged. Rules:
   condition kept). Ammunition is copied: one round of it is added to the fetcher's
   inventory and the source keeps its own. Then the weapon it went for is equipped. A
   fetch that has not arrived after 20 s, or whose item is gone, is dropped and the item
-  given up.
+  given up. An actor whose way has got no shorter for 2.5 s (`rearm::held_up`) while the
+  item is within its reach, 160 units horizontally and 192 up or down, takes it from where
+  it stands: what holds it up is what the item lies on [design, #9899: Violet pressed on a
+  rock 46 units from her ammunition until the 20 s were over]. It climbs to an item out of
+  reach from its way (actor-jumps.md §4).
 - **Fists** remain what an NPC fights with when nothing is usable and nothing is within
   reach.
 - **Not changed**: the weapon an actor starts with (the outfitting's rule by damage,

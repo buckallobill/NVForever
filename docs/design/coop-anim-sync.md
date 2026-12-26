@@ -89,6 +89,25 @@ them, as short records on an optional kind 32 lane ([coop-net-core](coop-net-cor
   before the lane.
 - A copy is not slowed by its leg here: it moves as fast as its pose does.
 
+## A killed NPC (#6406)
+
+| Tag | Act | What it says |
+|---|---|---|
+| 6 | dies | A blow killed it: its hit location, and the shove its body took (point and change of velocity, whole game units) |
+
+- That it is dead goes on the reliable stream as before. This says of what: the copy's death is
+  given the blow's hit location, and its body the shove once it falls as a ragdoll, waiting up
+  to two seconds for it. The shoves of one frame (a shotgun's pellets) go as one, at
+  the middle of where they struck. The kill is told once more 0.15 s later, for a burst of
+  loss, and a body the guest's own shot shoved as it lay is not shoved for it again.
+- The two games' ragdolls still fall by their own physics from slightly different poses, so
+  the body lands about the same way and not in the same spot; where it comes to rest is told
+  as before (`corpses_out`).
+- A death with no blow on the body (a script's, a poison's, a blast's) is told nothing more
+  of. A blast strikes no one part of the body, and this engine does not throw somebody the
+  blast itself kills, on the host either, so the body drops where it stood in both games. An
+  NPC that a blast knocks down and does not kill is #9904.
+
 ## Not covered
 
 An NPC that fights a guest away from the host (`far_combat.rs`) is not drawn on

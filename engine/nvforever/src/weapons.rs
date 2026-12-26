@@ -76,6 +76,44 @@ pub struct Stance {
     /// The facts of the crouched draw cycle: each clip's crouched form where there is one,
     /// else the standing clip's.
     pub sneak_facts: StanceFacts,
+    /// The files of the clips an actor's kNVSE replacements gave ([`Stance::with_replacements`]),
+    /// by clip and whether it is the crouched form; empty on the shared stance.
+    pub replaced: BTreeMap<(EquipClip, bool), String>,
+}
+
+/// The files among an actor's replacements that take clips of its stance, as `meshes\…`
+/// paths ([`Stance::replacements`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct StanceFiles {
+    /// The draw cycle's, by clip and whether it is the crouched form.
+    pub clips: BTreeMap<(EquipClip, bool), String>,
+    /// The armed walks', runs' and turns', standing and crouched.
+    pub stand: Vec<String>,
+    pub sneak: Vec<String>,
+}
+
+impl StanceFiles {
+    pub fn is_empty(&self) -> bool {
+        self.clips.is_empty() && self.stand.is_empty() && self.sneak.is_empty()
+    }
+
+    pub fn paths(&self) -> impl Iterator<Item = &String> {
+        self.clips.values().chain(&self.stand).chain(&self.sneak)
+    }
+}
+
+/// The clips and facts a [`Stance`] is made of ([`Stance::assemble`]).
+struct StanceParts {
+    prefix: String,
+    folder: String,
+    weapon_node: usize,
+    no_weapon_node: bool,
+    clips: BTreeMap<EquipClip, Arc<BoundClip>>,
+    facts: StanceFacts,
+    sneak: BTreeMap<EquipClip, Arc<BoundClip>>,
+    sneak_facts: StanceFacts,
+    moves: Arc<crate::locomotion::WeaponMoves>,
+    replaced: BTreeMap<(EquipClip, bool), String>,
 }
 
 impl Stance {
@@ -115,22 +153,38 @@ impl Stance {
                 sneak.insert(c, Arc::new(bind_clip(skel, clip)));
             }
         }
+        let (moves, moves_line) = crate::locomotion::WeaponMoves::load(ctx, skeleton, skel, prefix);
+        let st = Stance::assemble(skel, StanceParts { prefix: prefix.to_string(), folder, weapon_node, no_weapon_node, clips, facts, sneak, sneak_facts, moves: Arc::new(moves), replaced: BTreeMap::new() });
+        let line = format!(
+            "{} {prefix}: clips {:?}, crouched {:?}, holstered at {}, drawn at {}, bones found {}; {moves_line}",
+            st.folder,
+            st.clips.keys().collect::<Vec<_>>(),
+            st.sneak.keys().collect::<Vec<_>>(),
+            st.holster,
+            st.drawn,
+            st.bones.len()
+        );
+        let line = match (st.weapon_rest, st.sneak.contains_key(&EquipClip::Equip).then_some(st.sneak_weapon_rest).flatten()) {
+            (Some(a), Some(b)) => format!("{line}; weapon rest crouched {:.1} units and {:.0} degrees from standing", a.translation.distance(b.translation), a.rotation.angle_between(b.rotation).to_degrees()),
+            _ => line,
+        };
+        let line = if no_weapon_node { format!("{line}; no Weapon node: for body weapons only") } else { line };
+        Ok((st, line))
+    }
+
+    /// The stance of these clips: where its weapon hangs, rests and is gripped, worked out
+    /// from them.
+    fn assemble(skel: &PreparedSkeleton, p: StanceParts) -> Stance {
+        let StanceParts { prefix, folder, weapon_node, no_weapon_node, clips, facts, sneak, sneak_facts, moves, replaced } = p;
         let parent = skel.parents[weapon_node].and_then(|p| skel.names[p].clone()).unwrap_or_default();
         let (holster, drawn) = mount_bones(&facts, &parent);
         let mut bones = HashMap::new();
-        let names = facts.values().flat_map(|f| f.prn.iter().map(|(_, b)| b.clone())).chain([holster.clone(), drawn.clone()]);
+        let names = facts.values().chain(sneak_facts.values()).flat_map(|f| f.prn.iter().map(|(_, b)| b.clone())).chain([holster.clone(), drawn.clone()]);
         for n in names {
             if let Some(&i) = skel.by_name.get(&n) {
                 bones.insert(n, i);
             }
         }
-        let (moves, moves_line) = crate::locomotion::WeaponMoves::load(ctx, skeleton, skel, prefix);
-        let line = format!(
-            "{folder} {prefix}: clips {:?}, crouched {:?}, holstered at {holster}, drawn at {drawn}, bones found {}; {moves_line}",
-            clips.keys().collect::<Vec<_>>(),
-            sneak.keys().collect::<Vec<_>>(),
-            bones.len()
-        );
         // Without a `Weapon` node nothing hangs, rests or is gripped: the root's own track
         // stays the clips' (`no_weapon_node`).
         let real = !no_weapon_node;
@@ -138,15 +192,62 @@ impl Stance {
         let sneak_weapon_only = sneak.iter().filter(|_| real).map(|(c, b)| (*c, Arc::new(weapon_track_only(b, weapon_node)))).collect();
         let weapon_rest = clips.get(&EquipClip::Equip).filter(|_| real).and_then(|c| track_end(c, weapon_node, skel.locals[weapon_node]));
         let sneak_weapon_rest = sneak.get(&EquipClip::Equip).filter(|_| real).and_then(|c| track_end(c, weapon_node, skel.locals[weapon_node])).or(weapon_rest);
-        let line = match (weapon_rest, sneak.contains_key(&EquipClip::Equip).then_some(sneak_weapon_rest).flatten()) {
-            (Some(a), Some(b)) => format!("{line}; weapon rest crouched {:.1} units and {:.0} degrees from standing", a.translation.distance(b.translation), a.rotation.angle_between(b.rotation).to_degrees()),
-            _ => line,
-        };
         let grip = clips.get(&EquipClip::Equip).filter(|_| real).and_then(|c| left_grip(skel, c, weapon_node));
         let sneak_grip = sneak.get(&EquipClip::Equip).filter(|_| real).and_then(|c| left_grip(skel, c, weapon_node)).or(grip);
         let holstered_off = clips.get(&EquipClip::Holster).map_or_else(Vec::new, |c| holstered_off(&c.clip));
-        let line = if no_weapon_node { format!("{line}; no Weapon node: for body weapons only") } else { line };
-        Ok((Stance { prefix: prefix.to_string(), clips, weapon_only, facts, holster, drawn, weapon_node, no_weapon_node, bones, weapon_rest, sneak_weapon_rest, grip, sneak_grip, holstered_off, moves: Arc::new(moves), folder, sneak, sneak_weapon_only, sneak_facts }, line))
+        Stance { prefix, clips, weapon_only, facts, holster, drawn, weapon_node, no_weapon_node, bones, weapon_rest, sneak_weapon_rest, grip, sneak_grip, holstered_off, moves, folder, sneak, sneak_weapon_only, sneak_facts, replaced }
+    }
+
+    /// Which of `files` (an actor's kNVSE replacements, `anim_paths::ActorAnimFiles`) take
+    /// this shared stance's clips: the draw cycle's by file name (`anim_paths::replaced`),
+    /// only where the stance has the clip [design], and the armed walks', runs' and turns'.
+    /// `exists`: whether the game has a file at a path.
+    pub fn replacements(&self, files: &[String], exists: impl Fn(&str) -> bool) -> StanceFiles {
+        let mut out = StanceFiles::default();
+        for (crouched, clips) in [(false, &self.clips), (true, &self.sneak)] {
+            for c in clips.keys() {
+                if let Some(f) = crate::anim_paths::replaced(files, &self.path_for(*c, crouched), &exists) {
+                    out.clips.insert((*c, crouched), f);
+                }
+            }
+        }
+        out.stand = crate::locomotion::replacement_files(files, &[&self.prefix]).into_iter().map(|(_, f)| f).collect();
+        out.sneak = crate::locomotion::replacement_files(files, &[&format!("sneak{}", self.prefix)]).into_iter().map(|(_, f)| f).collect();
+        out
+    }
+
+    /// This shared stance with an actor's replacement `files` in it. A file that does not
+    /// load leaves the stance's own clip. A clip without a `prn:` or an `Attach`/`Detach`
+    /// key keeps the ones of the clip it replaces, so the weapon still changes hands
+    /// [design: what the original does with such a file is not known].
+    pub fn with_replacements(&self, ctx: &mut impl ClipSource, skel: &PreparedSkeleton, files: &StanceFiles) -> Stance {
+        let (mut clips, mut facts) = (self.clips.clone(), self.facts.clone());
+        let (mut sneak, mut sneak_facts) = (self.sneak.clone(), self.sneak_facts.clone());
+        let mut replaced = BTreeMap::new();
+        for (&(c, crouched), file) in &files.clips {
+            let Some(clip) = ctx.clip(file) else { continue };
+            let mut f = fnv_actor::weapon::ClipFacts::from_parts(clip.start, clip.stop, &clip.text_keys);
+            if let Some(own) = self.facts_for(crouched).get(&c) {
+                if f.prn.is_empty() {
+                    f.prn.clone_from(&own.prn);
+                }
+                f.switch = f.switch.or(own.switch);
+            }
+            let bound = Arc::new(bind_clip(skel, clip));
+            // A crouched form the stance lacks is its standing clip (`Stance::sneak_facts`).
+            if crouched || !sneak.contains_key(&c) {
+                sneak_facts.insert(c, f.clone());
+            }
+            if crouched {
+                sneak.insert(c, bound);
+            } else {
+                facts.insert(c, f);
+                clips.insert(c, bound);
+            }
+            replaced.insert((c, crouched), file.clone());
+        }
+        let moves = if files.stand.is_empty() && files.sneak.is_empty() { self.moves.clone() } else { Arc::new(self.moves.with_replacements(ctx, skel, &files.stand, &files.sneak)) };
+        Stance::assemble(skel, StanceParts { prefix: self.prefix.clone(), folder: self.folder.clone(), weapon_node: self.weapon_node, no_weapon_node: self.no_weapon_node, clips, facts, sneak, sneak_facts, moves, replaced })
     }
 
     /// The left hand's grip standing or crouched ([`Stance::grip`]).
@@ -176,6 +277,9 @@ impl Stance {
 
     /// The file clip `c` plays from, standing or crouched.
     pub fn path_for(&self, c: EquipClip, crouched: bool) -> String {
+        if let Some(f) = self.replaced.get(&(c, crouched && self.sneak.contains_key(&c))) {
+            return f.clone();
+        }
         match sneak_clip_path(&self.folder, &self.prefix, c).filter(|_| crouched && self.sneak.contains_key(&c)) {
             Some(p) => p,
             None => clip_path(&self.folder, &self.prefix, c),
@@ -256,6 +360,9 @@ pub struct WeaponHold {
     /// fading out (`anim.prev`) is a crouched one.
     pub crouched: bool,
     prev_crouched: bool,
+    /// The stance the clip fading out belongs to, while a change of stance
+    /// ([`WeaponHold::set_stance`]) fades; `None`: the current one.
+    prev_stance: Option<Arc<Stance>>,
     /// The crouched clip files logged for this actor ([`WeaponHold::crouched_clip_news`]).
     logged: Vec<String>,
     /// A creature's body weapon (`body_weapons.rs`): no model of its own, nothing to hide
@@ -265,7 +372,7 @@ pub struct WeaponHold {
 
 impl WeaponHold {
     pub fn new(stance: Arc<Stance>, drawn: bool, skel_parent: usize) -> WeaponHold {
-        WeaponHold { stance, anim: WeaponAnim::new(drawn), drawn, hold: false, parent: skel_parent, test: None, visibility: WeaponVisibility::default(), visibility_stage: None, back: Vec::new(), parts: Vec::new(), parts_in_hand: None, crouched: false, prev_crouched: false, logged: Vec::new(), body: false }
+        WeaponHold { stance, anim: WeaponAnim::new(drawn), drawn, hold: false, parent: skel_parent, test: None, visibility: WeaponVisibility::default(), visibility_stage: None, back: Vec::new(), parts: Vec::new(), parts_in_hand: None, crouched: false, prev_crouched: false, prev_stance: None, logged: Vec::new(), body: false }
     }
 
     /// Crouch with the weapon or stand up with it (the actor's locomotion sneaking,
@@ -283,12 +390,42 @@ impl WeaponHold {
         }
         let c = self.anim.stage.clip();
         self.prev_crouched = self.crouched;
+        self.prev_stance = None;
         self.crouched = on;
         if self.stance.sneak.contains_key(&c) {
             let fade = self.stance.facts_for(on).get(&c).map_or(fnv_actor::locomotion::DEFAULT_BLEND, |f| f.blend_time);
             self.anim.fade_from_current(fade);
         }
         true
+    }
+
+    /// Hold the weapon in another form of its stance (the actor's own replacements in it or
+    /// gone, `anim_paths::apply_stances`): the draw cycle goes on at the same stage and
+    /// time. Where the clip playing is another one, the old one fades out over the new
+    /// clip's blend time, as in [`WeaponHold::set_crouched`]; a held pose changes at once.
+    pub fn set_stance(&mut self, stance: Arc<Stance>) {
+        let c = self.anim.stage.clip();
+        let old = std::mem::replace(&mut self.stance, stance);
+        let same = match (old.clip_for(c, self.crouched, false), self.stance.clip_for(c, self.crouched, false)) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        if same {
+            // A clip fading out already goes on in the stance it is of.
+            if self.anim.prev.is_some() && self.prev_stance.is_none() {
+                self.prev_stance = Some(old);
+            }
+            return;
+        }
+        let fade = if self.hold { 0.0 } else { self.stance.facts_for(self.crouched).get(&c).map_or(fnv_actor::locomotion::DEFAULT_BLEND, |f| f.blend_time) };
+        self.anim.fade_from_current(fade);
+        self.prev_crouched = self.crouched;
+        self.prev_stance = self.anim.prev.is_some().then_some(old);
+    }
+
+    /// The stance of the clip fading out ([`WeaponHold::set_stance`]).
+    fn fading(&self) -> &Stance {
+        self.prev_stance.as_deref().unwrap_or(&self.stance)
     }
 
     /// While crouched, the clip and file the draw cycle plays now, the first time that
@@ -314,18 +451,17 @@ impl WeaponHold {
         let c = self.anim.stage.clip();
         [
             Some((c, self.crouched, WeaponAnim::phase(c, self.anim.time, st.facts_for(self.crouched)), w)),
-            self.anim.prev.map(|(p, t)| (p, self.prev_crouched, WeaponAnim::phase(p, t, st.facts_for(self.prev_crouched)), 1.0 - w)),
+            self.anim.prev.map(|(p, t)| (p, self.prev_crouched, WeaponAnim::phase(p, t, self.fading().facts_for(self.prev_crouched)), 1.0 - w)),
         ]
     }
 
     /// The draw cycle's clips (whole, or only their `Weapon` tracks) as player layers 2
     /// and 3.
     fn set_layers(&self, player: &mut BlendPlayer, weapon_only: bool) {
-        let st = &self.stance;
         let [a, b] = self.specs();
-        let layer = |l: Option<(EquipClip, bool, f32, f32)>| l.and_then(|(c, crouched, phase, weight)| Some(Layer { clip: st.clip_for(c, crouched, weapon_only)?.clone(), phase, weight }));
-        player.layers[2] = layer(a);
-        player.layers[3] = layer(b);
+        let layer = |st: &Stance, l: Option<(EquipClip, bool, f32, f32)>| l.and_then(|(c, crouched, phase, weight)| Some(Layer { clip: st.clip_for(c, crouched, weapon_only)?.clone(), phase, weight }));
+        player.layers[2] = layer(&self.stance, a);
+        player.layers[3] = layer(self.fading(), b);
         self.rest(player);
     }
 
@@ -341,6 +477,9 @@ impl WeaponHold {
         // A new stage: the clip fading out is of the posture the actor has now.
         if self.anim.stage != stage {
             self.prev_crouched = self.crouched;
+        }
+        if self.anim.stage != stage || self.anim.prev.is_none() {
+            self.prev_stance = None;
         }
     }
 
@@ -674,7 +813,7 @@ pub fn reparent(mut commands: Commands, mut q: Query<ReparentItem>, parents: Que
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use fnv_actor::weapon::{ClipFacts, Stage};
 
@@ -687,7 +826,175 @@ mod tests {
             (EquipClip::Unequip, f(0.5, "Bip01 Pelvis")),
         ]);
         let bones = HashMap::from([("Bip01 Pelvis".to_string(), 3), ("Bip01 R Hand".to_string(), 7)]);
-        Arc::new(Stance { prefix: "1hp".into(), clips: BTreeMap::new(), weapon_only: BTreeMap::new(), sneak_facts: facts.clone(), facts, holster: "Bip01 Pelvis".into(), drawn: "Bip01 R Hand".into(), weapon_node: 8, no_weapon_node: false, bones, weapon_rest: None, sneak_weapon_rest: None, grip: None, sneak_grip: None, holstered_off: Vec::new(), moves: Arc::default(), folder: r"meshes\characters\_male".into(), sneak: BTreeMap::new(), sneak_weapon_only: BTreeMap::new() })
+        Arc::new(Stance { prefix: "1hp".into(), clips: BTreeMap::new(), weapon_only: BTreeMap::new(), sneak_facts: facts.clone(), facts, holster: "Bip01 Pelvis".into(), drawn: "Bip01 R Hand".into(), weapon_node: 8, no_weapon_node: false, bones, weapon_rest: None, sneak_weapon_rest: None, grip: None, sneak_grip: None, holstered_off: Vec::new(), moves: Arc::default(), folder: r"meshes\characters\_male".into(), sneak: BTreeMap::new(), sneak_weapon_only: BTreeMap::new(), replaced: BTreeMap::new() })
+    }
+
+    /// Clips by path, no game files.
+    struct Files(HashMap<String, Arc<nvf_assets::anim_play::Clip>>);
+
+    impl ClipSource for Files {
+        fn data(&self) -> &nvf_assets::data::GameData {
+            unreachable!("a replacement is read by its own path")
+        }
+
+        fn clip(&mut self, path: &str) -> Option<Arc<nvf_assets::anim_play::Clip>> {
+            self.0.get(&fnv_vfs::normalize(path)).cloned()
+        }
+    }
+
+    fn kf(name: &str, len: f32, keys: &[(f32, &str)]) -> Arc<nvf_assets::anim_play::Clip> {
+        Arc::new(nvf_assets::anim_play::Clip {
+            name: name.into(),
+            start: 0.0,
+            stop: len,
+            frequency: 1.0,
+            cycle_type: 0,
+            tracks: Vec::new(),
+            priorities: Vec::new(),
+            skipped: 0,
+            accum_root: None,
+            text_keys: keys.iter().map(|&(t, k)| (t, k.to_string())).collect(),
+            visibility: Vec::new(),
+            emitters: Vec::new(),
+            materials: Vec::new(),
+            free: Vec::new(),
+            free_visibility: Vec::new(),
+            head_track: None,
+            lights: Vec::new(),
+        })
+    }
+
+    /// A pistol stance of one empty aim clip on `skel`, whose `Weapon` node is node 0.
+    pub(crate) fn aim_only(skel: &PreparedSkeleton) -> Arc<Stance> {
+        let mut st = Arc::try_unwrap(stance()).ok().expect("one owner");
+        st.weapon_node = 0;
+        st.clips.insert(EquipClip::Aim, Arc::new(bind_clip(skel, kf("aim", 1.0, &[]))));
+        Arc::new(st)
+    }
+
+    fn skeleton() -> PreparedSkeleton {
+        let names = ["Bip01", "Bip01 Pelvis", "Bip01 R Hand", "Weapon"];
+        PreparedSkeleton {
+            names: names.iter().map(|n| Some(n.to_string())).collect(),
+            parents: vec![None, Some(0), Some(0), Some(2)],
+            locals: vec![Transform::IDENTITY; 4],
+            by_name: names.iter().enumerate().map(|(i, n)| (n.to_string(), i)).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_change_of_stance_fades_from_the_old_ones_clip() {
+        let skel = skeleton();
+        let with = |name: &str| {
+            let mut st = Arc::try_unwrap(stance()).ok().expect("one owner");
+            st.weapon_node = 3;
+            for c in EquipClip::ALL {
+                st.clips.insert(c, Arc::new(bind_clip(&skel, kf(name, 1.0, &[]))));
+            }
+            Arc::new(st)
+        };
+        let (old, new) = (with("old"), with("new"));
+        let mut w = WeaponHold::new(old.clone(), true, 2);
+        let mut player = BlendPlayer::new(vec![Entity::PLACEHOLDER; 4], Arc::new(vec![Transform::IDENTITY; 4]));
+        let shown = |w: &WeaponHold, p: &mut BlendPlayer| {
+            w.layers(p);
+            [2, 3].map(|i| p.layers[i].as_ref().map(|l| (l.clip.clip.name.clone(), l.weight)))
+        };
+        w.step(0.1);
+        w.set_stance(new.clone());
+        assert_eq!(shown(&w, &mut player), [Some(("new".into(), 0.0)), Some(("old".into(), 1.0))], "no jump");
+        w.step(0.1);
+        let [a, b] = shown(&w, &mut player).map(Option::unwrap);
+        assert!((a.1 - 0.5).abs() < 1e-3 && (b.1 - 0.5).abs() < 1e-3, "half way through the 0.2 s blend: {a:?} {b:?}");
+        w.step(0.2);
+        assert_eq!(shown(&w, &mut player), [Some(("new".into(), 1.0)), None]);
+        // Put away: the new stance's aim fades out, not the old one's.
+        w.drawn = false;
+        w.step(0.01);
+        assert_eq!(shown(&w, &mut player)[1].as_ref().unwrap().0, "new");
+        // The same clip in both: nothing to fade.
+        let mut w = WeaponHold::new(new.clone(), true, 2);
+        w.set_stance(Arc::new(new.with_replacements(&mut Files(HashMap::new()), &skel, &StanceFiles::default())));
+        assert!(w.anim.prev.is_none());
+        // A held pose changes at once.
+        w.hold = true;
+        w.set_stance(old);
+        assert_eq!(shown(&w, &mut player), [Some(("old".into(), 1.0)), None]);
+    }
+
+    #[test]
+    fn an_actors_files_take_their_clips_of_the_stance_and_leave_the_shared_one() {
+        let skel = skeleton();
+        let bound = |c: &Arc<nvf_assets::anim_play::Clip>| Arc::new(bind_clip(&skel, c.clone()));
+        let mut shared = Arc::try_unwrap(stance()).ok().expect("one owner");
+        shared.weapon_node = 3;
+        shared.moves = Arc::new(crate::locomotion::WeaponMoves { prefix: "1hp".into(), ..Default::default() });
+        for c in EquipClip::ALL {
+            shared.clips.insert(c, bound(&kf(c.stem(), 1.0, &[])));
+        }
+        shared.sneak.insert(EquipClip::Aim, bound(&kf("sneakaim", 1.0, &[])));
+        let files: Vec<String> = [
+            "AnimGroupOverride\\Mod\\_male\\1hpAim.kf",
+            "AnimGroupOverride\\Mod\\_male\\1hpequip.kf",
+            "AnimGroupOverride\\Mod\\_male\\1hpunequip.kf",
+            // Another weapon's, an up form (`attack_anims`), and a crouched clip the stance lacks.
+            "AnimGroupOverride\\Mod\\_male\\2hraim.kf",
+            "AnimGroupOverride\\Mod\\_male\\1hpaimup.kf",
+            "AnimGroupOverride\\Mod\\_male\\sneak1hpequip.kf",
+            "AnimGroupOverride\\Mod\\_male\\1hpforward.kf",
+            "AnimGroupOverride\\Mod\\_male\\sneak1hpforward.kf",
+        ]
+        .map(String::from)
+        .to_vec();
+        let want = shared.replacements(&files, |_| false);
+        assert_eq!(want.clips.keys().copied().collect::<Vec<_>>(), [(EquipClip::Equip, false), (EquipClip::Aim, false), (EquipClip::Unequip, false)]);
+        assert_eq!((want.stand.len(), want.sneak.len()), (1, 1));
+        assert!(shared.replacements(&files[3..5], |_| false).is_empty(), "nothing of this stance");
+
+        let at = |f: &str| fnv_vfs::normalize(&format!(r"meshes\AnimGroupOverride\Mod\_male\{f}"));
+        let (aim, equip) = (kf("mod aim", 3.0, &[]), kf("mod equip", 0.8, &[(0.0, "prn: Bip01 R Hand"), (0.2, "Attach")]));
+        let mut src = Files(HashMap::from([(at("1hpaim.kf"), aim.clone()), (at("1hpequip.kf"), equip.clone()), (at("1hpforward.kf"), kf("mod walk", 1.0, &[]))]));
+        let own = shared.with_replacements(&mut src, &skel, &want);
+        assert!(Arc::ptr_eq(&own.clips[&EquipClip::Aim].clip, &aim));
+        assert!(Arc::ptr_eq(&own.clips[&EquipClip::Equip].clip, &equip));
+        assert!(Arc::ptr_eq(&own.clips[&EquipClip::Holster], &shared.clips[&EquipClip::Holster]), "no file: the shared clip");
+        assert!(Arc::ptr_eq(&own.clips[&EquipClip::Unequip], &shared.clips[&EquipClip::Unequip]), "a file that does not load: the shared clip");
+        // Lengths and the hand-over come from the new clips; one without the keys keeps the
+        // old clip's.
+        assert_eq!(own.facts[&EquipClip::Aim].duration, 3.0);
+        assert_eq!(own.facts[&EquipClip::Aim].prn, shared.facts[&EquipClip::Aim].prn);
+        assert_eq!(own.facts[&EquipClip::Equip].switch, Some(0.25));
+        // The stance has no crouched equip clip: crouched, the new standing one plays.
+        assert_eq!(own.sneak_facts[&EquipClip::Equip], own.facts[&EquipClip::Equip]);
+        assert_eq!(own.sneak_facts[&EquipClip::Aim], shared.sneak_facts[&EquipClip::Aim], "its own crouched aim stays");
+        assert_eq!((own.holster.as_str(), own.drawn.as_str()), ("Bip01 Pelvis", "Bip01 R Hand"));
+        assert_eq!(own.moves.stand.clips.len(), 1);
+        assert!(own.moves.sneak.clips.is_empty(), "the crouched walk's file does not load");
+        assert_eq!(own.path_for(EquipClip::Aim, false), at("1hpaim.kf"));
+        assert_eq!(own.path_for(EquipClip::Holster, false), r"meshes\characters\_male\1hpholster.kf");
+        assert!(shared.replaced.is_empty() && shared.moves.is_empty());
+    }
+
+    /// #9842: files with more in their name than the stance's clips (`1hpAim v1.9.kf`).
+    #[test]
+    fn a_stance_takes_replacements_with_more_in_their_names() {
+        let skel = skeleton();
+        let mut shared = Arc::try_unwrap(stance()).ok().expect("one owner");
+        for c in EquipClip::ALL {
+            shared.clips.insert(c, Arc::new(bind_clip(&skel, kf(c.stem(), 1.0, &[]))));
+        }
+        shared.sneak.insert(EquipClip::Aim, Arc::new(bind_clip(&skel, kf("sneakaim", 1.0, &[]))));
+        let files: Vec<String> = ["M\\_male\\1hpAim v1.9.kf", "M\\_male\\sneak1hpAim v1.9.kf", "M\\_male\\1hpAimUp v1.9.kf", "M\\_male\\1hpEquip_a.kf", "M\\_male\\1hpUnequip_partial.kf", "M\\_male\\1hpForward v1.9.kf"]
+            .map(String::from)
+            .to_vec();
+        let want = shared.replacements(&files, |p| p.eq_ignore_ascii_case(r"meshes\characters\_male\1hpequip_a.kf"));
+        assert_eq!(
+            want.clips.iter().map(|(k, f)| (*k, f.to_ascii_lowercase())).collect::<Vec<_>>(),
+            [((EquipClip::Aim, false), "meshes\\m\\_male\\1hpaim v1.9.kf".to_string()), ((EquipClip::Aim, true), "meshes\\m\\_male\\sneak1hpaim v1.9.kf".to_string())],
+            "1hpequip_a is a clip of the game's own there"
+        );
+        assert_eq!((want.stand.len(), want.sneak.len()), (1, 0));
     }
 
     #[test]

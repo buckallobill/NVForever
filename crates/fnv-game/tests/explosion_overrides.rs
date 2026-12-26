@@ -492,6 +492,26 @@ fn live_explosion_overrides_reach_effect_pickpocket_radiation_placement_and_hit_
     ));
 }
 
+/// #10059: a placed explosion takes the angles of the reference it is placed at, the
+/// player's view pitch left out; one placed at a reference that is not turned has none.
+#[test]
+fn a_placed_explosion_carries_the_angles_of_what_it_is_placed_at() {
+    let f = fixture();
+    let mut g = game(&f);
+    let mut placed_at = |id: u32, rot: [f32; 3]| {
+        g.world.get(FormId(id)).unwrap().rot = rot;
+        g.combat_requests.clear();
+        q(&mut g, &format!("ref at\nlet at := StringToRef \"{id:08X}\"\nat.PlaceAtMe OwnedBlastExpl 1"));
+        match g.combat_requests[..] {
+            [CombatRequest::Explode { turn, placed, .. }] => (turn, g.world.peek(placed).unwrap().rot),
+            _ => panic!("{:?}", g.combat_requests),
+        }
+    };
+    assert_eq!(placed_at(TARGET_REF, [0.1, -0.2, 0.7]), (Some([0.1, -0.2, 0.7]), [0.1, -0.2, 0.7]));
+    assert_eq!(placed_at(FormId::PLAYER_REF.0, [0.4, 0.0, 1.5]).0, Some([0.0, 0.0, 1.5]));
+    assert_eq!(placed_at(TARGET_REF, [0.0; 3]).0, None);
+}
+
 #[test]
 fn unhandled_explosion_hit_damage_does_not_spawn_explosion_ref() {
     let f = fixture();
@@ -555,7 +575,7 @@ fn showoff_on_explosion_hit_passes_explosion_ref_as_self_and_source_actor() {
 fn blast_frame(g: &mut Game) -> FormId {
     let XVal::Ref(r) = q(g, "SetFunctionValue (player.PlaceAtMe OwnedBlastExpl 1)") else { panic!("a reference") };
     for req in std::mem::take(&mut g.combat_requests) {
-        let CombatRequest::Explode { explosion, at, source, placed } = req else { panic!("{req:?}") };
+        let CombatRequest::Explode { explosion, at, source, placed, .. } = req else { panic!("{req:?}") };
         assert_eq!(placed.0, r, "the request names what PlaceAtMe returned");
         assert_eq!(g.placed_explosion_goes_off(placed, explosion, source, at, 400.0), Some(placed), "one reference, not two");
     }

@@ -3,6 +3,7 @@ name = "terrain-parallax-no-pack"
 source = "[design, #3322] engine/nvforever/src/terrain.rs \"Parallax\", docs/spec-notes/pbr-materials.md \"Terrain layers: parallax\": the Terrain parallax switch (off by default and in both presets) on from the start, beside Terrain height blending so the folded main-pass pipelines can be told apart in the pipeline log (they carry TERRAIN_HEIGHT_BLEND), and flipped off and on while the game runs, over data with no ground height maps: no folded material holds a height map, none is edited by the flips, and no folded pipeline carries TERRAIN_PARALLAX, so the picture is the one without the switch. What a ground pack's relief looks like needs a generated ground set (no aid yet: the PBR field builds its own panels, not the landscape)"
 areas = ["renderer", "graphics", "terrain", "settings"]
 paths = [
+  "engine/nvf-shader-types/src/lib.rs",
   "engine/nvforever/src/terrain.rs", "engine/nvforever/src/terrain.wesl", "engine/nvforever/src/terrain_surface.rs",
   "engine/nvforever/src/graphics.rs", "engine/nvforever/src/settings.rs", "engine/nvforever/src/pipeline_gate.rs",
   "engine/nvf-play/src/settings_layout.rs", "crates/nvf-settings-layout/src/lib.rs",

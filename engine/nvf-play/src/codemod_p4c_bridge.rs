@@ -548,13 +548,16 @@ fn execute_http_once(
     let _ = stream.flush();
 
     let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    let n = reader
-        .read_line(&mut status_line)
-        .map_err(|e| format!("HTTP status read failed: {e}"))?;
-    if n == 0 {
+    let mut header_budget = MAX_HTTP_HEADER_BLOCK_BYTES;
+    let Some(status_line) = read_bounded_line(
+        &mut reader,
+        MAX_HTTP_LINE_BYTES,
+        Some(&mut header_budget),
+        "HTTP status line",
+    )?
+    else {
         return Err("HTTP server closed connection before status line".into());
-    }
+    };
     let status: u16 = status_line
         .split_whitespace()
         .nth(1)
@@ -565,13 +568,15 @@ fn execute_http_once(
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
     for _ in 0..128 {
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("HTTP header read failed: {e}"))?;
-        if n == 0 {
+        let Some(line) = read_bounded_line(
+            &mut reader,
+            MAX_HTTP_LINE_BYTES,
+            Some(&mut header_budget),
+            "HTTP header line",
+        )?
+        else {
             break;
-        }
+        };
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
@@ -622,15 +627,60 @@ fn execute_http_once(
     Ok((status, headers, body))
 }
 
-fn read_chunked_body<R: BufRead>(reader: &mut R, out: &mut Vec<u8>) -> Result<(), String> {
+/// Maximum bytes accepted for a single HTTP status, header, or chunk-size line [design].
+const MAX_HTTP_LINE_BYTES: usize = 8 * 1024;
+/// Maximum total bytes accepted across the HTTP status line and response headers [design].
+const MAX_HTTP_HEADER_BLOCK_BYTES: usize = 64 * 1024;
+
+/// Read a single LF-terminated line with strict per-line and optional total byte caps so
+/// an HTTP peer streaming bytes without `\n` cannot cause unbounded heap growth [design].
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_line_bytes: usize,
+    mut total_remaining: Option<&mut usize>,
+    label: &str,
+) -> Result<Option<String>, String> {
+    let mut raw = Vec::new();
     loop {
-        let mut size_line = String::new();
-        let n = reader
-            .read_line(&mut size_line)
-            .map_err(|e| format!("chunked size read failed: {e}"))?;
-        if n == 0 {
+        let avail = reader
+            .fill_buf()
+            .map_err(|e| format!("{label} read failed: {e}"))?;
+        if avail.is_empty() {
+            if raw.is_empty() {
+                return Ok(None);
+            }
             break;
         }
+        let (take, found_nl) = match avail.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (avail.len(), false),
+        };
+        if raw.len().saturating_add(take) > max_line_bytes {
+            return Err(format!("{label} exceeded max {max_line_bytes} bytes"));
+        }
+        if let Some(rem) = total_remaining.as_deref_mut() {
+            if take > *rem {
+                return Err(format!(
+                    "HTTP response headers exceeded max {MAX_HTTP_HEADER_BLOCK_BYTES} bytes"
+                ));
+            }
+            *rem -= take;
+        }
+        raw.extend_from_slice(&avail[..take]);
+        reader.consume(take);
+        if found_nl {
+            break;
+        }
+    }
+    String::from_utf8(raw)
+        .map(Some)
+        .map_err(|e| format!("{label} is not valid UTF-8: {e}"))
+}
+
+fn read_chunked_body<R: BufRead>(reader: &mut R, out: &mut Vec<u8>) -> Result<(), String> {
+    while let Some(size_line) =
+        read_bounded_line(reader, MAX_HTTP_LINE_BYTES, None, "HTTP chunked size line")?
+    {
         let hex = size_line.trim().split(';').next().unwrap_or("");
         let chunk_len = usize::from_str_radix(hex, 16)
             .map_err(|_| format!("invalid chunked hex length {hex:?}"))?;
@@ -1356,5 +1406,89 @@ mod tests {
         server.join().unwrap();
         std::thread::sleep(Duration::from_millis(60));
         assert!(bridge.drain_events().is_empty());
+    }
+
+    #[test]
+    fn http_bounded_line_caps_status_headers_and_chunk_sizes() {
+        // 1. Oversized single line without '\n' is rejected without reading past the cap.
+        let huge_line = vec![b'A'; MAX_HTTP_LINE_BYTES + 64];
+        let mut cursor = std::io::Cursor::new(huge_line);
+        let err = read_bounded_line(&mut cursor, MAX_HTTP_LINE_BYTES, None, "HTTP status line")
+            .unwrap_err();
+        assert!(err.contains("exceeded max"), "unexpected err: {err}");
+
+        // 2. Cumulative header block budget rejects many near-cap lines.
+        let mut header_budget = MAX_HTTP_HEADER_BLOCK_BYTES;
+        let line_6k = format!("X-Pad: {}\r\n", "b".repeat(6000));
+        let mut repeated = Vec::new();
+        for _ in 0..12 {
+            repeated.extend_from_slice(line_6k.as_bytes());
+        }
+        let mut cursor = std::io::Cursor::new(repeated);
+        let mut hit_cap = false;
+        for _ in 0..12 {
+            match read_bounded_line(
+                &mut cursor,
+                MAX_HTTP_LINE_BYTES,
+                Some(&mut header_budget),
+                "HTTP header line",
+            ) {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(e) => {
+                    assert!(e.contains("HTTP response headers exceeded max"), "{e}");
+                    hit_cap = true;
+                    break;
+                }
+            }
+        }
+        assert!(hit_cap, "expected aggregate header budget error");
+
+        // 3. Chunked body reader rejects oversized chunk-size lines and accepts valid chunks.
+        let bad_chunk = format!("4;ext={}\r\ntest\r\n0\r\n\r\n", "x".repeat(MAX_HTTP_LINE_BYTES + 16));
+        let mut out = Vec::new();
+        let err = read_chunked_body(&mut std::io::Cursor::new(bad_chunk.as_bytes()), &mut out)
+            .unwrap_err();
+        assert!(err.contains("HTTP chunked size line exceeded max"), "{err}");
+
+        let ok_chunk = b"5\r\nhello\r\n0\r\n\r\n";
+        let mut out = Vec::new();
+        read_chunked_body(&mut std::io::Cursor::new(&ok_chunk[..]), &mut out).unwrap();
+        assert_eq!(out, b"hello");
+
+        // 4. End-to-end loopback HTTP request rejects an oversized status line cleanly.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(&vec![b'X'; MAX_HTTP_LINE_BYTES + 128]);
+            }
+        });
+        let bridge = Phase4cBridge::new();
+        let o = owner("http-cap-mod", 1);
+        bridge.set_mod_policy("http-cap-mod", &[addr.to_string()], true);
+        let ticket = bridge
+            .http_request(
+                &o,
+                true,
+                false,
+                HttpRequestSpec {
+                    method: HttpMethod::Get,
+                    url: format!("http://{addr}/overflow"),
+                    headers: vec![],
+                    body: vec![],
+                    timeout_ms: 2000,
+                },
+            )
+            .unwrap();
+        let events = wait_for_events(&bridge, 1);
+        server.join().unwrap();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            EventV04::NetHttpResponse { ticket: t, error: Some(err), .. }
+            if *t == ticket && err.contains("HTTP status line exceeded max")
+        )));
     }
 }

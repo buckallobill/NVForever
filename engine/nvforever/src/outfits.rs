@@ -1158,6 +1158,40 @@ pub(crate) mod tests {
         assert_face_moves(&app, actor);
     }
 
+    /// The actor drawn anew elsewhere, as a trip does with the followers it brings along: its
+    /// old body goes with its cell, a new one is spawned from what it wears now.
+    fn drawn_again(app: &mut App, actor: Entity) -> Entity {
+        let reference = app.world().get::<ActorRig>(actor).unwrap().reference;
+        app.world_mut().despawn(actor);
+        let parent = app.world_mut().spawn_empty().id();
+        app.world_mut()
+            .run_system_once(move |mut commands: Commands, world: Res<ActorWorld>, sim: Res<SimState>, mut parts: ResMut<ActorParts>, mut models: ModelCtx| {
+                let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
+                crate::actors::spawn_body(&mut commands, parent, bevy::math::Affine3A::IDENTITY, Vec3::ZERO, reference, OTHER.0, &world, Some(&sim.world), &mut ctx, &mut ActorStats::default(), false)
+            })
+            .unwrap()
+            .expect("drawn at the arrival")
+    }
+
+    /// #9800: after a fast travel a follower's face stood still. Its new body has a face of
+    /// its own, also when it arrives in a closed helmet and takes it off there.
+    #[test]
+    fn a_follower_drawn_again_after_a_trip_has_a_face_that_moves() {
+        let (mut app, home, _files) = faced_fixture(None);
+        assert_face_moves(&app, home);
+        let there = drawn_again(&mut app, home);
+        crate::lips::test_faces::drive_once(&mut app);
+        assert_face_moves(&app, there);
+        // The next trip with a helmet on: no face until it comes off.
+        wear(&mut app, there, Some(HELMET));
+        let next = drawn_again(&mut app, there);
+        crate::lips::test_faces::drive_once(&mut app);
+        assert_no_face(&app, next);
+        wear(&mut app, next, None);
+        crate::lips::test_faces::drive_once(&mut app);
+        assert_face_moves(&app, next);
+    }
+
     #[test]
     fn a_corpses_parts_keep_the_hit_volume_mark_as_it_is_looted() {
         let (mut app, actor, _files) = spawn_fixture(true);

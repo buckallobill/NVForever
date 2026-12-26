@@ -1,0 +1,16 @@
+[[scenario]]
+name = "underwater-sky-fogged"
+source = "#2916 (docs/spec-notes/world.md section 6, Under-water colour, Left (a)): seen from under water the sky takes the camera's under-water fog, where it was drawn as bright as above water (engine/nvforever/src/sky.wesl `under_water`). The original shows it faintly, near the water's colour [observed: The Pitt's river]"
+note = "The viewer's camera 60 units under Lake Mead's surface (2,600), looking 60 degrees up at noon"
+areas = ["water", "render", "weather"]
+paths = ["engine/nvforever/src/underwater.rs", "engine/nvforever/src/sky.wesl", "engine/nvforever/src/water.wesl"]
+args = ["--world", "WastelandNV", "--pos=116736,67584,2420", "--eye-height=120", "--heading", "0", "--pitch", "60", "--hour", "12", "--weather", "NVWastelandClear", "--size", "1280x720", "--screenshot", "underwater-sky.png", "--screenshot-delay", "8"]
+run_seconds = 14
+expect = [
+  { text = "underwater: the camera is under water (surface 2600.0)", label = "the camera is under Lake Mead" },
+]
+forbid = [
+  { text = "Caught rendering error", label = "a rendering (validation) error in the sky's shader" },
+  { text = "failed and will not be tried again", label = "the sky's pipeline compilation" },
+]
+manual = "The picture: the water's green all over with faint paler clouds in it, brightest about (93, 98, 52) against (67, 76, 35) for the clear sky [observed: the original at 60 units]; no bright sky, no sun disc and no round window edge"

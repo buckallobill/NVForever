@@ -1,0 +1,13 @@
+[[scenario]]
+name = "knvse-npc-suffixed-replace"
+source = "#9842: a kNVSE replacement with more in its file name than the clip it stands for plays for that clip (crates/fnv-actor/src/clip_names.rs). Here SetActorAnimationPath names the bloatfly's 1hpattackright_2.kf, a file of the base archives: the people's folder has a 1hpattackright.kf and no 1hpattackright_2.kf, so for Ringo it stands for 1hpattackright.kf, the 9mm Pistol's attack"
+areas = ["scripts", "actors", "combat"]
+paths = ["crates/fnv-actor/src/clip_names.rs", "engine/nvforever/src/attack_anims.rs", "engine/nvforever/src/anim_paths.rs", "crates/fnv-extender/src/nvse_anim.rs"]
+note = "WeapNV9mmPistol is a 1hp weapon whose attack is AttackRight. The clip is a creature's, so his arms do not follow it: the check is which file is read"
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_GOTO = "1:-68375:4800:8600", NVF_PLAY_TEST_CONSOLE = "9:RingoRef.MoveTo player 0 600 0;9.5:RingoRef.AddItem WeapNV9mmPistol 1;RingoRef.AddItem Ammo9mm 200;RingoRef.EquipItem WeapNV9mmPistol;10:PrintC \"nvf set %g\", (RingoRef.SetActorAnimationPath 0 1 \"creatures\\blowfly\\specialanims\\1hpattackright_2.kf\");10.5:close;12:RingoRef.StartCombat player;12.5:close" }
+args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700", "--hour", "12", "--no-voice"]
+run_seconds = 26
+expect = [
+  { re = 'script: print "nvf set 1"', label = "the file is there: the setter gives 1" },
+  { re = 'attack anims: 00104C7D plays meshes.creatures.blowfly.specialanims.1hpattackright_2[.]kf', label = "Ringo's shots play the file that stands for 1hpattackright.kf" },
+]

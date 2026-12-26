@@ -999,7 +999,8 @@ fn frame_generation_after_device(api: &Api, held: &Held, identity: Option<(vk::P
     // again once the window's swapchain is made (`frame_token.rs`, "Reflex and the swapchain").
     let reflex = super::frame_token::set_reflex_options(REFLEX_MODE_LOW_LATENCY, 0).map_or(SlResult::OK, |(_, _, r)| r);
     // DLSS-G stays loaded when the start's choice is DLSS; otherwise it is unloaded now, before
-    // the window's swapchain exists, and loaded when chosen (`frame_gen.rs`).
+    // the window's swapchain exists; chosen later it waits for the next start (#9543,
+    // `crate::frame_gen::dlssg_wanted`).
     let at_start = FG_AT_START.load(std::sync::atomic::Ordering::Relaxed);
     let unloaded = if at_start { None } else { Some(unload(api, FEATURE_DLSS_G)) };
     let loaded = unloaded.is_none_or(|r| !r.is_ok());
@@ -1012,7 +1013,7 @@ fn frame_generation_after_device(api: &Api, held: &Held, identity: Option<(vk::P
             reflex.name(),
             match unloaded {
                 None => "kept loaded: the start's Frame generation choice is DLSS".to_string(),
-                Some(r) => format!("unloaded before the window's swapchain ({}): loaded when DLSS is chosen", r.name()),
+                Some(r) => format!("unloaded before the window's swapchain ({}): loaded at a start with DLSS chosen", r.name()),
             },
             loaded_text(api, FEATURE_DLSS_G),
             loaded_text(api, FEATURE_REFLEX)
@@ -1426,6 +1427,45 @@ mod tests {
         super::super::report_sl();
         // `report_sl` takes the folds; a second call says nothing.
         assert!(super::super::SL_SAID.lock().unwrap().is_empty());
+        super::super::report_sl();
+        super::super::SL_SAID.lock().unwrap().clear();
+    }
+
+    /// `line` as Streamline's log callback passes it, NUL-terminated.
+    fn say_sl(line: &str) {
+        let line = std::ffi::CString::new(line).expect("no NUL inside a log line");
+        // SAFETY: a NUL-terminated message that outlives the call, as Streamline passes.
+        unsafe { sl_log(LOG_TYPE_WARN, line.as_ptr()) };
+    }
+
+    /// #8610 follow-up: past `SL_SAID_CAP` distinct keys, lines are pushed unfolded instead of
+    /// adding more keys, so a line carrying a pointer or handle cannot slow every callback.
+    #[test]
+    fn the_fold_stops_adding_keys_past_the_cap() {
+        let _alone = sl_log_alone();
+        super::super::SL_SAID.lock().unwrap().clear();
+        let pending_before = super::super::PENDING.lock().unwrap().len();
+        // Fill to the cap with lines of different words: `sl_key` drops the digits, so a number
+        // is spelled in letters, base 16 as `a` to `p`.
+        for i in 0..super::super::SL_SAID_CAP {
+            let word: String = [i >> 8, i >> 4, i].iter().map(|n| char::from(b'a' + (n & 15) as u8)).collect();
+            say_sl(&format!("[16-36-15][sl][warn][tid:1][0s:0ms:0us]test.cpp:1[test] line {word}"));
+        }
+        let said = super::super::SL_SAID.lock().unwrap();
+        assert_eq!(said.len(), super::super::SL_SAID_CAP, "filled to the cap: {}", said.len());
+        drop(said);
+        // One more distinct line: past the cap, it is pushed unfolded, not added.
+        let over = "[16-36-19][sl][warn][tid:1][0s:4ms:12us]test.cpp:1[test] line over";
+        say_sl(over);
+        let said = super::super::SL_SAID.lock().unwrap();
+        assert_eq!(said.len(), super::super::SL_SAID_CAP, "the cap holds: {}", said.len());
+        assert!(!said.iter().any(|(k, _)| k.contains("line over")), "the over-cap line is not keyed");
+        drop(said);
+        let pending = super::super::PENDING.lock().unwrap();
+        let sl: Vec<&String> = pending.iter().skip(pending_before).map(|(_, t)| t).filter(|t| t.starts_with("DLSS: sl: ")).collect();
+        assert_eq!(sl.len(), super::super::SL_SAID_CAP + 1, "all lines pushed: {}", sl.len());
+        assert!(sl.last().unwrap().contains("line over"), "the over-cap line is pushed: {:?}", sl.last());
+        drop(pending);
         super::super::report_sl();
         super::super::SL_SAID.lock().unwrap().clear();
     }

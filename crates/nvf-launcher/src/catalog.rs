@@ -14,19 +14,18 @@
 //!   from the game's own table (`nvf_settings_layout::SECTIONS`, the crate the game's pause
 //!   menu draws from), the labels and notes from `docs/settings-reference.md` (a test in the
 //!   game keeps it the same as the table: `settings_layout.rs`,
-//!   `the_reference_has_every_row_where_the_page_shows_it`). What kind of row a key is the
-//!   launcher then goes by the value the INI holds ([`Kind::of_value`]).
+//!   `the_reference_has_every_row_where_the_page_shows_it`). Each row's kind, choices and
+//!   default, and a Tweaks row's words, are the game's own, generated from its registry
+//!   (`nvf_settings_layout::defaults`, #9903), so a row can be set before the first start. A
+//!   row that is not in it goes by the value the INI holds ([`Kind::of_value`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
+pub use nvf_settings_layout::defaults::LAUNCHER_TABS;
+use nvf_settings_layout::defaults::{default_menu, ASKED_BY_THE_GAME};
 use nvf_settings_layout::menu::{self, Menu};
-use nvf_settings_layout::{CONTROL_PREFIX, COOP_TAB, SECTIONS, TAB_ORDER, TWEAKS_TAB};
-
-/// The game's tabs the launcher shows, by their names in the game's table (`TAB_ORDER`), in
-/// the game's order [design: owner 2026-11-16: Audio, Controls, NVF Features and Debug are
-/// set in the game only]. A test fails when the game no longer has one of them.
-pub const LAUNCHER_TABS: [&str; 6] = ["Gameplay", "Display", "Graphics", COOP_TAB, TWEAKS_TAB, "Code Mods"];
+use nvf_settings_layout::{CONTROL_PREFIX, SECTIONS, TAB_ORDER};
 
 const REFERENCE: &str = include_str!("../../../docs/settings-reference.md");
 
@@ -98,16 +97,36 @@ pub struct Row {
     pub note: String,
     /// How it changes, from the game's menu file; `None` (built in): by the INI's value.
     pub kind: Option<menu::Kind>,
-    /// The value the game takes while the INI has none (the game's menu file); `None`: not
-    /// known (built in, or a file written before it had them).
+    /// The value the game takes while the INI has none (the game's menu file or the generated
+    /// table); `None`: not known (this PC decides it, or a file written before it had them).
     pub default: Option<String>,
-    /// Built in, with no words in the reference (a Tweaks row): shown only while the INI
-    /// holds it. The label is words, not the key. The game's menu replaces it.
+    /// With no words in the reference (a Tweaks row) nor in the generated table: shown only
+    /// while the INI holds it. The label is words, not the key. The game's menu replaces it.
     pub unlisted: bool,
     /// Shown only while this holds, greyed while one of `needs` does not: the game's rules
     /// (`nvf_settings_layout::shown_with`, `needs`), the same in both sources.
     pub shown_with: Option<menu::Rule>,
     pub needs: Vec<menu::Rule>,
+}
+
+impl Row {
+    /// The value the row starts at while the INI has none, as the INI would keep it. `None`:
+    /// not known, or the row is a question the game has not asked yet
+    /// (`defaults::ASKED_BY_THE_GAME`).
+    pub fn start_value(&self) -> Option<&str> {
+        self.default.as_deref().filter(|_| self.key != ASKED_BY_THE_GAME)
+    }
+}
+
+/// The player's `value` for row `key` among the page's `edits`: none is kept when it is the
+/// value `stored` in the INI, or `default` for a row the INI does not hold, so only rows the
+/// player changed are written.
+pub(crate) fn take_edit(edits: &mut BTreeMap<String, String>, stored: &BTreeMap<String, String>, default: Option<&str>, key: &str, value: String) {
+    if stored.get(key).map(String::as_str).or(default) == Some(value.as_str()) {
+        edits.remove(key);
+    } else {
+        edits.insert(key.to_string(), value);
+    }
 }
 
 /// The page: its tabs (the table's name, the words shown) and rows, in the page's order.
@@ -152,11 +171,11 @@ impl Catalog {
     fn load_tabs(ini: Option<&Path>, tabs: &[&str], stamp: fn() -> String) -> Catalog {
         let parsed = ini.and_then(|p| std::fs::read_to_string(p.with_file_name(menu::MENU_FILE)).ok()).and_then(|t| Menu::parse(&t));
         let Some(menu) = parsed else {
-            return Catalog::built_in();
+            return Catalog::built_in_for(tabs);
         };
         // The whole build, as the game writes it: a nightly's menu is that nightly's alone
         // (docs/design/nightly-channel.md §3).
-        Catalog::from_menu_tabs(&menu, nvf_build::describe(), tabs, stamp).unwrap_or_else(|| Catalog::built_in().with_game_words(&menu))
+        Catalog::from_menu_tabs(&menu, nvf_build::describe(), tabs, stamp).unwrap_or_else(|| Catalog::built_in_for(tabs).with_game_words(&menu))
     }
 
     /// The game's menu `m`, when it is version `version`'s and of this launcher's table
@@ -207,8 +226,32 @@ impl Catalog {
         Some(Catalog { tabs, rows, from_game: true })
     }
 
-    /// The game's table with the reference's words (module notes).
+    /// [`Catalog::built_in`] for the desktop's `tabs`; for Android's, [`Catalog::table`]: the
+    /// generated kinds and defaults are the desktop game's.
+    fn built_in_for(tabs: &[&str]) -> Catalog {
+        if tabs == LAUNCHER_TABS { Self::built_in() } else { Self::table() }
+    }
+
+    /// The game's table with the reference's words, and each row's kind and default as a fresh
+    /// install of this build has them (module notes).
     pub fn built_in() -> Catalog {
+        let mut c = Self::table();
+        let menu = default_menu();
+        let game: HashMap<&str, &menu::Row> = menu.rows().map(|r| (r.key.as_str(), r)).collect();
+        for row in &mut c.rows {
+            let Some(g) = game.get(row.key.as_str()) else { continue };
+            // No choices: a list this PC decides (the launcher's own shows).
+            row.kind = Some(g.kind.clone()).filter(|k| !matches!(k, menu::Kind::List { choices } if choices.is_empty()));
+            row.default = (!g.default.is_empty()).then(|| g.default.clone());
+            if row.unlisted {
+                (row.label, row.note, row.unlisted) = (g.label.clone(), g.note.clone(), false);
+            }
+        }
+        c
+    }
+
+    /// The game's table with the reference's words (module notes).
+    fn table() -> Catalog {
         let words: HashMap<String, Row> = parse(REFERENCE).into_iter().map(|r| (r.key.clone(), r)).collect();
         let mut rows = Vec::new();
         for s in SECTIONS.iter().filter(|s| LAUNCHER_TABS.contains(&s.placement.tab)) {
@@ -232,8 +275,9 @@ impl Catalog {
         Catalog { tabs, rows, from_game: false }
     }
 
-    /// Keeps this launcher's rows. Copies a label, note, and control from `menu` when the
-    /// key is the same and the label is a real name, not the key.
+    /// Keeps this launcher's rows. Copies a label and note from `menu`, another build's, when
+    /// the key is the same and the label is a real name, not the key; its control and default
+    /// only for a row this build has none of its own for.
     fn with_game_words(mut self, menu: &Menu) -> Self {
         let words: HashMap<&str, &menu::Row> = menu.rows().map(|r| (r.key.as_str(), r)).collect();
         for row in &mut self.rows {
@@ -247,8 +291,10 @@ impl Catalog {
             if !game.note.trim().is_empty() {
                 row.note = game.note.clone();
             }
-            row.kind = game_kind(&row.key, &game.kind);
-            if !game.default.is_empty() {
+            if row.kind.is_none() {
+                row.kind = game_kind(&row.key, &game.kind);
+            }
+            if row.default.is_none() && !game.default.is_empty() {
                 row.default = Some(game.default.clone());
             }
             row.unlisted = false;
@@ -400,6 +446,8 @@ pub fn list_choices() -> HashMap<&'static str, &'static [&'static str]> {
         ("authored-reflections", &["Off", "Sky and room", "Scene"][..]),
         // nvforever flashlight.rs `LightKind::name` (the Tweaks › Flashlight Type row, #3280).
         ("flashlight-type", &["Spot", "Point"][..]),
+        // nvforever room_beam.rs `INTERIOR_BEAMS_CHOICES` (#4698).
+        ("interior-beams", &["Off", "High"][..]),
     ])
 }
 
@@ -473,6 +521,7 @@ pub fn stored_rows(text: &str) -> std::collections::BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nvf_settings_layout::{defaults::why_left_out, TWEAKS_TAB};
 
     #[test]
     fn parses_rows_tabs_headings_and_notes() {
@@ -505,15 +554,69 @@ mod tests {
             let row = at(key);
             assert!(!row.unlisted && !row.note.is_empty() && !row.label.is_empty(), "{row:?}");
         }
-        // A Tweaks row stays unlisted until the game's menu names it. The label is words, not the key.
         assert_eq!(at("dlss-model").shown_with.as_ref().map(|r| r.parent.as_str()), Some("upscaler"), "the game's rules built in too");
         for gone in ["volume-master", "aim-lock", "grass-fire", "light-campfires", "poker-tables", "PipBoyGlance", "god-mode"] {
             assert!(c.rows.iter().all(|r| r.key != gone), "{gone}: its tab is the game's only");
         }
-        if let Some(t) = c.rows.iter().find(|r| r.tab == TWEAKS_TAB) {
-            assert!(t.unlisted && t.heading.as_deref().is_some_and(|h| h.contains(" › ")), "{t:?}");
+        for t in c.rows.iter().filter(|r| r.tab == TWEAKS_TAB) {
+            assert!(!t.unlisted && !t.note.is_empty() && t.heading.as_deref().is_some_and(|h| h.contains(" › ")), "{t:?}");
             assert!(!t.label.contains("tweak-") && t.label != t.key, "{t:?}");
         }
+    }
+
+    /// Every row the launcher shows can be set before the game's first start (#9903): it has
+    /// the game's default and a control the page draws for it, or a reason why not.
+    #[test]
+    fn every_built_in_row_has_a_control_at_its_default_or_a_reason() {
+        for r in Catalog::built_in().rows {
+            let Some(v) = r.start_value() else {
+                assert!(why_left_out(&r.key).is_some(), "{}: no default and no reason", r.key);
+                continue;
+            };
+            match &r.kind {
+                Some(menu::Kind::Switch) => assert!(["0", "1"].contains(&v), "{}: {v}", r.key),
+                Some(menu::Kind::Slider { .. }) => assert!(v.parse::<f32>().is_ok_and(|v| (0.0..=1.0).contains(&v)), "{}: {v}", r.key),
+                // A choice as the page has it, or as the INI keeps it (display.rs's own lists).
+                Some(menu::Kind::List { choices }) => assert!(
+                    choices.iter().any(|c| c.name == v || r.key == "hdr-output" && v.starts_with(&c.name)) || crate::display::common_choices(&r.key).is_some_and(|l| crate::display::chosen(&r.key, &l, v).is_some()) || list_choices().get(r.key.as_str()).is_some_and(|l| l.contains(&v)),
+                    "{}: {v} is none of {choices:?}",
+                    r.key
+                ),
+                None => assert!(["resolution", nvf_settings_layout::gpu::KEY].contains(&r.key.as_str()) || crate::display::common_choices(&r.key).is_some_and(|l| crate::display::chosen(&r.key, &l, v).is_some()), "{}: no control for {v}", r.key),
+            }
+        }
+        // Android's page keeps the table without them: they are the desktop game's.
+        let mobile = Catalog::load_mobile(None, &["Gameplay", "Graphics"]);
+        assert!(mobile.rows.iter().all(|r| r.kind.is_none() && r.default.is_none()));
+    }
+
+    /// The question about reports is the game's: no "off" of the game's menu stands for an
+    /// answer, so the launcher offers no switch before there is one.
+    #[test]
+    fn reports_have_no_start_value() {
+        let mut m = game_menu("1");
+        m.tabs[0].categories[0].rows[0].key = "send-reports".into();
+        m.tabs[0].categories[0].rows[0].default = "0".into();
+        let c = Catalog::from_menu(&m, "1").unwrap();
+        let row = c.rows.iter().find(|r| r.key == "send-reports").unwrap();
+        assert_eq!((row.default.as_deref(), row.start_value()), (Some("0"), None));
+        assert_eq!(Catalog::built_in().rows.iter().find(|r| r.key == "send-reports").unwrap().start_value(), None);
+    }
+
+    /// Only the rows the player changed are written: one put back to the INI's value, or to
+    /// the default of a row the INI does not hold, is no change.
+    #[test]
+    fn an_edit_back_to_the_start_is_none() {
+        let stored = BTreeMap::from([("bloom".to_string(), "0".to_string())]);
+        let mut edits = BTreeMap::new();
+        take_edit(&mut edits, &stored, Some("1"), "bloom", "1".into());
+        take_edit(&mut edits, &stored, Some("0"), "hardcore", "1".into());
+        assert_eq!(edits.len(), 2, "the INI's value counts before the default: {edits:?}");
+        take_edit(&mut edits, &stored, Some("1"), "bloom", "0".into());
+        take_edit(&mut edits, &stored, Some("0"), "hardcore", "0".into());
+        assert!(edits.is_empty(), "{edits:?}");
+        take_edit(&mut edits, &stored, None, "monitor", "one".into());
+        assert_eq!(edits.len(), 1, "no default known: any choice is a change");
     }
 
     /// The launcher's tabs are the game's: each one still in its table, in its order.
@@ -653,8 +756,13 @@ mod tests {
         assert_eq!(kind(&this_build), None, "this build's table");
         assert_eq!(this_build.rows[0].kind, Some(menu::Kind::Switch), "a row with no launcher list keeps the file's switch");
         assert_eq!(kind(&Catalog::from_menu(&with(v, list.clone()), v).unwrap()), Some(list.clone()));
-        assert_eq!(kind(&Catalog::built_in().with_game_words(&with("0.0.1", menu::Kind::Switch))), None, "another build's words");
-        assert_eq!(kind(&Catalog::built_in().with_game_words(&with("0.0.1", list.clone()))), Some(list));
+        // Another build's file: this build's own control where it has one (#9903), else as above.
+        let own = kind(&Catalog::built_in());
+        assert!(matches!(&own, Some(menu::Kind::List { choices }) if choices.len() > 1), "{own:?}");
+        assert_eq!(kind(&Catalog::built_in().with_game_words(&with("0.0.1", menu::Kind::Switch))), own);
+        assert_eq!(kind(&Catalog::built_in().with_game_words(&with("0.0.1", list.clone()))), own);
+        assert_eq!(kind(&Catalog::table().with_game_words(&with("0.0.1", menu::Kind::Switch))), None);
+        assert_eq!(kind(&Catalog::table().with_game_words(&with("0.0.1", list.clone()))), Some(list));
     }
 
     #[test]
@@ -694,6 +802,10 @@ mod tests {
         for (variant, name) in variants {
             assert!(src.contains(&format!("Reflections::{variant} => \"{name}\"")), "authored-reflections: {name} is no longer a choice in graphics.rs");
         }
+        // The Interior light beams row's (room_beam.rs `INTERIOR_BEAMS_CHOICES`).
+        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../engine/nvforever/src/room_beam.rs")).unwrap();
+        let listed = list_choices()["interior-beams"].iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ");
+        assert!(src.contains(&format!("pub const INTERIOR_BEAMS_CHOICES: [&str; 2] = [{listed}];")), "interior-beams: the engine's INTERIOR_BEAMS_CHOICES are no longer {listed}");
         // The Flashlight Type row's (flashlight.rs `LightKind::name`).
         let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../engine/nvforever/src/flashlight.rs")).unwrap();
         for name in list_choices()["flashlight-type"] {

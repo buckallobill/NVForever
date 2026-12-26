@@ -841,7 +841,7 @@ pub fn spawn_parsed_gltf_named_pbr(
         .into_iter()
         .map(|(key, img)| (key, images.add(img)))
         .collect();
-    let root = commands.spawn((root_transform, visibility)).id();
+    let root = commands.spawn((root_transform, visibility, crate::place_layers::InCurrentPlace)).id();
     let mut named = BTreeMap::new();
     for node in asset.roots {
         spawn_node_recursive(
@@ -951,7 +951,7 @@ pub fn spawn_parsed_gltf_skinned_pbr(
         .into_iter()
         .map(|(key, img)| (key, images.add(img)))
         .collect();
-    let root = commands.spawn((root_transform, visibility)).id();
+    let root = commands.spawn((root_transform, visibility, crate::place_layers::InCurrentPlace)).id();
 
     let mut node_entities: BTreeMap<usize, Entity> = BTreeMap::new();
     let mut node_base_transforms: BTreeMap<usize, Transform> = BTreeMap::new();
@@ -1285,7 +1285,7 @@ pub fn spawn_cached_gltf_named(
     root_transform: Transform,
     visibility: Visibility,
 ) -> (Entity, BTreeMap<String, (Entity, Transform)>) {
-    let root = commands.spawn((root_transform, visibility)).id();
+    let root = commands.spawn((root_transform, visibility, crate::place_layers::InCurrentPlace)).id();
     let mut named = BTreeMap::new();
     #[allow(clippy::too_many_arguments)]
     fn spawn_rec(
@@ -1395,7 +1395,7 @@ pub fn spawn_cached_gltf_skinned(
     root_transform: Transform,
     visibility: Visibility,
 ) -> SpawnedGltfRig {
-    let root = commands.spawn((root_transform, visibility)).id();
+    let root = commands.spawn((root_transform, visibility, crate::place_layers::InCurrentPlace)).id();
     let mut node_entities: BTreeMap<usize, Entity> = BTreeMap::new();
     let mut node_base_transforms: BTreeMap<usize, Transform> = BTreeMap::new();
     let mut node_parents: BTreeMap<usize, Option<usize>> = BTreeMap::new();
