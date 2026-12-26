@@ -700,6 +700,9 @@ declare camera: {
     set_time_scale_layer: (key: string, scale: number, blend_secs: number) -> (boolean?, HostError?),
     -- API 0.3.1, game.read. Game coordinates, vertical camera FOV.
     player_view: () -> (PlayerView?, HostError?),
+    -- API 0.3, script.functions. False or nil when the engine or a missing permission says no.
+    set_pov: (view: "first" | "third") -> boolean,
+    get_pov: () -> ("first" | "third")?,
     set_layer: (spec: LayerSpec, patch: CameraLayerPatch) -> (boolean?, HostError?),
     set_layer_with_body: (spec: LayerSpec, patch: CameraLayerPatch, visibility: BodyVisibility) -> (boolean?, HostError?),
     -- The layer's weight only says whether it is on (above 0).
