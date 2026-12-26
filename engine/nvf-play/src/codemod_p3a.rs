@@ -930,6 +930,11 @@ impl Phase3aBridge {
                     existing.seq = seq;
                     existing.since_update = 0.0;
                 } else {
+                    // Only its registration and a joiner's snapshot make one here, and both are
+                    // reliable: an unreliable pose can come after its removal.
+                    if !reliable {
+                        return events;
+                    }
                     if inner.count_mod_entities(&mod_id) >= MAX_REPLICATED_ENTITIES_PER_MOD {
                         return events;
                     }
@@ -2201,6 +2206,16 @@ mod tests {
         send(3, beyond, turned);
         assert_eq!(drawn().pos, beyond);
         assert_eq!(drawn().rot, turned);
+
+        let key = || ("ride".to_string(), "horse".to_string());
+        let (mod_id, entity_key) = key();
+        guest.ingest_wire(0, true, CodemodWireMsg::EntityRemove { mod_id, entity_key });
+        let (mod_id, entity_key) = key();
+        guest.ingest_wire(0, false, CodemodWireMsg::EntityUpdate {
+            mod_id, entity_key, kind: ReplicatedEntityKind::Vehicle.to_wire(),
+            pos: beyond, rot: turned, vel: [0.0; 3], meta: Vec::new(), seq: 4,
+        });
+        assert!(guest.get_replicated_entity("ride", "horse").is_none());
     }
 
     #[test]
