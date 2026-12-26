@@ -507,7 +507,7 @@ const GROUND_PIECE: f32 = 12.0;
 
 /// Whether a body whose ground lies at `ground` lies on another level than the one it
 /// stood on at `stood` ([`ANOTHER_LEVEL`]).
-fn another_level(ground: f32, stood: f32) -> bool {
+pub(crate) fn another_level(ground: f32, stood: f32) -> bool {
     (ground - stood).abs() >= ANOTHER_LEVEL
 }
 

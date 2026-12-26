@@ -507,7 +507,8 @@ const RISE_MAX: f32 = 2.0 * CATCH_UP_MAX;
 /// dragged 124 units was drawn where they had stood for the first half second of getting up
 /// [observed in NVForever, 2026-12-25].
 fn rises_at(laid: [f32; 3], host: [f32; 3], left: f32) -> Option<[f32; 3]> {
-    let near = (laid[0] - host[0]).hypot(laid[1] - host[1]) <= RISE_MAX;
+    let near = (laid[0] - host[0]).hypot(laid[1] - host[1]) <= RISE_MAX
+        && !crate::knockouts::another_level(laid[2], host[2]);
     (left >= 1.0 || near).then(|| std::array::from_fn(|i| host[i] + (laid[i] - host[i]) * left))
 }
 
@@ -5439,6 +5440,10 @@ pub fn drive(
         let rise = rising.get(&r.actor.0).filter(|_| host_pose.is_some()).and_then(|&(laid, heading, left)| Some((rises_at(laid, w.feet, left)?, heading, left)));
         let feet = if let Some((feet, ..)) = rise {
             feet
+        } else if host_pose.is_some() && rising.contains_key(&r.actor.0) {
+            // A different floor or a long move. Even a short horizontal catch-up
+            // would draw the actor through the floor.
+            w.feet
         } else if host_pose.is_some() {
             let top = if core.ai.agents.contains_key(&r.actor) { core.ai.alert_speeds(r.actor).run.max(core.ai.calm_speeds(r.actor).run) } else { CATCH_UP_SPEED };
             if r.spawned && visible && !on {
@@ -7579,6 +7584,10 @@ mod rising_tests {
         assert_eq!(rises_at(laid, host, 1.0), Some(laid));
         assert_eq!(rises_at(laid, host, 0.5), Some([120.0, 15.0, 15.0]));
         assert_eq!(rises_at(laid, host, 0.0), Some(host));
+        let upstairs = [150.0, 30.0, 620.0];
+        assert_eq!(rises_at(upstairs, host, 1.0), Some(upstairs));
+        assert_eq!(rises_at(upstairs, host, 0.5), None);
+        assert_eq!(rises_at(host, upstairs, 0.5), None);
         // Either side of the farthest; the host's place is the old one yet as it begins, so
         // how far off it is counts later.
         for (off, near) in [(124.0, true), (RISE_MAX - 1.0, true), (RISE_MAX + 1.0, false), (7731.0, false)] {
