@@ -15,7 +15,8 @@
 //! a save after going down, sees a black screen in the same style with "Syncing..." (no
 //! other text), until its game holds the host's world as it is now (`nvforever`'s
 //! `coop/syncing.rs` decides; [`SyncingScreen`]). Its black is its own, drawn over the
-//! game and under the loading screen.
+//! game, and over a loading screen that comes up meanwhile: a guest brought to its host saw
+//! "Syncing...", a picture for a second and "Syncing..." again.
 //!
 //! Neither screen is ever up outside co-op: both resources stay at their defaults
 //! (nothing shown) unless `nvforever`'s co-op link writes them.
@@ -34,8 +35,11 @@ use nvf_assets::GameData;
 pub const ICON: &str = r"Interface\Icons\PipboyImages\Perks\perk_life giver.dds";
 /// The syncing screen's one line [design].
 pub const SYNC_TEXT: &str = "Syncing...";
-/// The syncing screen over the game and the HUD, under the loading screen (200).
+/// The syncing screen over the game and the HUD, under the forms (180).
 const SYNC_Z: i32 = 150;
+/// While a loading screen (200) is up: in its layer, over it by its [`ZIndex`], and under what
+/// is meant to be seen over one.
+const SYNC_OVER_LOADING_Z: i32 = 200;
 /// The picture's side, interface units (960 high) [design: mockups 4A-4D].
 const ICON_SIZE: f32 = 128.0;
 /// The picture's strength while the respawn waits [design: mockup 4A, "dimmed"].
@@ -114,7 +118,8 @@ impl Plugin for CoopDownedPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<DownedScreen>().init_resource::<SyncingScreen>().init_resource::<DownedPlayers>().init_resource::<CoopPeerActors>().init_resource::<CoopMeltdown>().init_resource::<CoopSeat>();
         if app.world().contains_resource::<bevy::asset::io::embedded::EmbeddedAssetRegistry>() {
-            app.add_systems(Update, (draw, draw_syncing).in_set(PlaySet::Ui));
+            app.add_systems(Update, (draw, draw_syncing).in_set(PlaySet::Ui))
+                .add_systems(PostUpdate, keep_syncing_over_loading.before(bevy::ui::UiSystems::Stack));
         }
     }
 }
@@ -247,7 +252,7 @@ fn draw_syncing(
     let bright = amber(255.0);
     let (cx, top) = middle(width);
     let full = Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() };
-    commands.spawn((SyncingRoot, full, BackgroundColor(Color::BLACK), GlobalZIndex(SYNC_Z))).with_children(|r| {
+    commands.spawn((SyncingRoot, full, BackgroundColor(Color::BLACK), GlobalZIndex(SYNC_Z), ZIndex(1))).with_children(|r| {
         in_menu_frame(r, MIDDLE, |r| crate::weapon_wheel::draw::text(r, &kit.large, tr(SYNC_TEXT), cx, top + ICON_SIZE + 10.0, 0, bright));
     });
     if !was {
@@ -255,9 +260,35 @@ fn draw_syncing(
     }
 }
 
+/// One screen from the join until the world shows: a loading screen that comes up under the
+/// syncing screen is not seen.
+fn keep_syncing_over_loading(loading: Option<Res<crate::loading::Loading>>, mut roots: Query<&mut GlobalZIndex, With<SyncingRoot>>) {
+    let over = loading.is_some_and(|l| l.covers_view());
+    for mut z in &mut roots {
+        z.set_if_neq(GlobalZIndex(if over { SYNC_OVER_LOADING_Z } else { SYNC_Z }));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_syncing_screen_stays_over_a_loading_screen_and_under_the_forms_otherwise() {
+        use crate::loading::Loading;
+        let mut app = App::new();
+        app.init_resource::<Loading>().add_systems(Update, keep_syncing_over_loading);
+        let root = app.world_mut().spawn((SyncingRoot, GlobalZIndex(SYNC_Z), ZIndex(1))).id();
+        let z = |app: &mut App, loading: Loading| {
+            app.insert_resource(loading);
+            app.update();
+            app.world().get::<GlobalZIndex>(root).unwrap().0
+        };
+        assert!(z(&mut app, Loading::default()) < crate::pause::FORM_Z);
+        assert_eq!(z(&mut app, Loading::starting_for_test(false)), SYNC_OVER_LOADING_Z, "a screen");
+        assert_eq!(z(&mut app, Loading::mods_picture_for_test(false)), SYNC_OVER_LOADING_Z, "its picture");
+        assert!(z(&mut app, Loading::default()) < crate::pause::FORM_Z);
+    }
 
     /// A length as the layout resolves it in a view `view` pixels big: `Percent` of the
     /// parent (`parent` pixels), `Vh` of the view's height.
