@@ -2442,7 +2442,7 @@ impl Phase2dBridge {
             let over = trunk_stacks(inv, &held).saturating_sub(fnv_save::MAX_CODEMOD_TRUNK_ITEMS);
             // Plain units a guest may give more of back stay: their stack is saved either way.
             let mut free: Vec<_> = inv.groups()
-                .filter(|(item, extra, _)| !extra.live && !(extra.is_plain() && held.contains(&item.0)))
+                .filter(|(item, extra, _)| !(extra.live || extra.is_plain() && held.contains(&item.0)))
                 .collect();
             let rest = free.split_off(free.len().saturating_sub(over));
             let mut moved = 0;

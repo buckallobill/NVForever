@@ -1621,11 +1621,14 @@ fn close_view_menu(menu: Option<&mut ActiveMenu>, container: FormId, state: &Sta
     }
 }
 
+type TransferGroups = Vec<(Extra, i32)>;
+type Stores = BTreeMap<u32, TransferGroups>;
+
 /// What the player moved in a view that held the plain units `baseline`: the units taken out
 /// of it, and those stored in it as they are.
-fn view_moves(baseline: &BTreeMap<u32, i32>, inv: &fnv_sim::Inventory) -> (Vec<(u32, i32)>, BTreeMap<u32, Vec<(Extra, i32)>>) {
+fn view_moves(baseline: &BTreeMap<u32, i32>, inv: &fnv_sim::Inventory) -> (Vec<(u32, i32)>, Stores) {
     let mut taken = Vec::new();
-    let mut stored: BTreeMap<u32, Vec<(Extra, i32)>> = BTreeMap::new();
+    let mut stored = Stores::new();
     for (item, extra, n) in inv.groups().filter(|g| g.0 .0 != 0 && !g.1.is_plain()) {
         stored.entry(item.0).or_default().push((extra, n));
     }
@@ -1641,7 +1644,7 @@ fn view_moves(baseline: &BTreeMap<u32, i32>, inv: &fnv_sim::Inventory) -> (Vec<(
 }
 
 /// The units of `groups` one store may carry, and the rest.
-fn one_transfer(groups: Vec<(Extra, i32)>) -> (Vec<(Extra, i32)>, Vec<(Extra, i32)>) {
+fn one_transfer(groups: TransferGroups) -> (TransferGroups, TransferGroups) {
     let (mut go, mut stay) = (Vec::new(), Vec::new());
     let mut room = TRANSFER_MAX;
     for (extra, n) in groups {
@@ -2422,6 +2425,13 @@ mod tests {
         guest.refund_deposits(&mut pack);
         assert!(guest.due(10.0).is_empty());
         assert_eq!(pack.count(7), 1);
+    }
+
+    #[test]
+    fn one_store_leaves_the_excess_in_its_group() {
+        let (sent, left) = one_transfer(vec![(Extra::default(), TRANSFER_MAX + 1)]);
+        assert_eq!(sent, vec![(Extra::default(), TRANSFER_MAX)]);
+        assert_eq!(left, vec![(Extra::default(), 1)]);
     }
 
     #[test]
