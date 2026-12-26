@@ -1129,8 +1129,9 @@ impl Game<'_> {
             self.crimes.notes.push(Note::KillJudged { victim, alignment: judged, murder, karma: change, why });
         }
         // Any kill of a reputation's people while someone other than the victim sees the
-        // player [observed: reputation.md §2, #9873], whoever that is and fighting or not
-        // [hypothesis: observer check 9672-infamy-for-thefts-and-kills].
+        // player [observed: reputation.md §2, #9873], whoever that is [hypothesis: observer
+        // check 9672-infamy-for-thefts-and-kills] and fighting or not [design; the original gave
+        // 2 for a victim that was already fighting, reputation.md §2].
         let seen = self.crime_witnesses().iter().any(|&w| w != victim);
         self.crime_infamy(Kind::Murder, victim, seen);
         if !murder {

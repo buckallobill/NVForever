@@ -68,6 +68,9 @@
 //!   process too, on the route planned when it set off (`Ai::talk_step_far`); one with a
 //!   wait location keeps its actor there [hypothesis: Ringo stays in the gas station].
 //!
+//! An actor's first update of all, out of the loaded area and where it was placed, does not
+//! walk it, whatever its level: it is put at its package's place ([`Ai::start_at_place`]).
+//!
 //! An actor whose base has "No Low Level Processing" gets no update at all out of the
 //! loaded area, not even for hours passed in the Wait menu.
 //!
@@ -149,6 +152,8 @@ pub struct ProcessStats {
     /// GameMode runs of the scripts of actors out of the loaded cells
     /// ([`Game::run_far_frame`]): at their low-process updates and in each hour of a wait.
     pub far_scripts: usize,
+    /// Actors put at their first package's place, out of sight ([`Ai::start_at_place`]).
+    pub started_there: usize,
 }
 
 /// The loaded area, as the engine has it ([`Ai::set_loaded`]): an interior, or the
@@ -421,6 +426,9 @@ impl Ai {
         }
         let mut left = seconds;
         let package = self.agents.get(&actor).and_then(|a| a.package);
+        if self.start_at_place(game, nav, actor) {
+            return;
+        }
         let far = self.far.contains(&actor);
         let walk = self.calm_speeds(actor).walk;
         while left > 0.0 {

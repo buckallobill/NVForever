@@ -328,6 +328,24 @@ private survey]: WEAP 57 Loud / 119 Normal / 85 Silent; PROJ 1 / 90 / 4; EXPL 71
 8; IPCT 11 / 96 / 18; CREA 0 / 1,554 / 24. A level is worth iSoundLevelLoud, Normal or
 Silent (100 / 50 / 10), as a shot's.
 
+- **How loud a shot is in the original** [observed: `p60b_gunfire_at_range_out_9445` and
+  `_in`, `p60d_firing_from_cover_out_9445` and `_in`, `p60e_far_hits_and_wide_shots_9445`,
+  2026-12-26, #9445; the player sneaking, one unaware hostile facing away]: the value of
+  the detection rises by **2** × the weapon's level × fSneakSoundsMult × the falloff of
+  §2 (ratio 1.98 to 2.07 against one level), so a Loud shot counts as 200 and a Normal one
+  as 100. **Ours counts the level once.** Whether the shot and its report are heard as two
+  sounds, or the level is doubled, the readings do not tell.
+  - Outdoors the reach is 5,000 and indoors 2,500: indoors Normal +60 / +7 / 0 and Loud
+    +112 / +12 / 0 at 1,000 / 2,000 / 3,000 units.
+  - Without a line of sight the whole of it counts for a tenth (fSneakSoundLosMult):
+    Normal +13 / +10 / +6 and Loud +26 / +21 / +12 at 500 / 1,000 / 2,000 outdoors,
+    Normal +10 / +6 / +1 and Loud +20 / +11 / +1 indoors. Ten shots do not add up; the
+    value goes back to rest between them. 19 of 20 such trials of ten shots started no
+    fight; one (Normal, 1,000 units, outdoors, the ninth shot, value −61) did, unexplained.
+  - A sound that lifts the value above 0 is a detection like any other: a hostile was in
+    combat after the first shot in 8 of 8 trials with the bullet landing far from it
+    (Normal at 1,000 and 1,500, Loud at 1,000 and 2,000), and stayed calm below 0 (Loud
+    at 3,000, −32; Normal at 2,000, −21, and at 3,000, −59).
 - **Each shot carries its own level** (#7418, #7364): the firing weapon's sound level as
   fired, its unit's mods on (a Silence mod makes it Silent; weapon-mods.md §7), is set on
   the shot when it leaves (`combat::By::sound`, `combat::shot_level`) and travels with its

@@ -39,6 +39,9 @@ pub const ITEMS_PER_MSG: usize = 100;
 /// Item kinds a guest's snapshot holds at most ([`ITEMS_PER_MSG`] times 8) [design: more than
 /// a character carries kinds of].
 pub const ITEMS_MAX: usize = 800;
+/// Real seconds between two blasts of one guest's quest weapon the host takes [design: such a
+/// weapon's procedure takes longer].
+const BLAST_EVERY: f64 = 2.0;
 /// The most lines a [`Msg::Reply`] carries [design: the most one request's answer holds, a chain
 /// of lines being cut at `fnv_game::coop_party::MAX_STEPS`, so this is that many; a longer one
 /// is a malformed message, and 32 lines of 8 bytes stay far under the blob's size].
@@ -75,6 +78,12 @@ pub enum Msg {
     Activate { seq: u32, reference: u32 },
     /// A guest picks button `index` of the box the host sent it.
     Button { seq: u32, index: u8 },
+    /// A guest picks item `item` of menu `base` at terminal `reference` (#10012).
+    Terminal { seq: u32, reference: u32, base: u32, item: u8 },
+    /// A guest's quest weapon sets off `explosion` at `at` in the host's world (#10012); sent
+    /// with Party mode off too. The host sends it back when it cannot, for the guest's game to
+    /// set it off alone.
+    Blast { explosion: u32, at: [f32; 3] },
     /// The host's answer to request `seq`.
     Reply { seq: u32, reply: Reply },
     /// What a result script changed in the guest's character (#8660), sent after the reply it
@@ -98,6 +107,10 @@ const T_GREET: u8 = 5;
 const T_ACTIVATE: u8 = 6;
 /// A guest's button choice on a relayed message box (#8122).
 const T_BUTTON: u8 = 7;
+/// A guest's pick on a terminal's menu that moves a quest (#10012).
+const T_TERMINAL: u8 = 9;
+/// A guest's quest weapon's explosion, and the host's return of it (#10012).
+const T_BLAST: u8 = 10;
 /// Values a [`Msg::Stats`] carries at most [design: S.P.E.C.I.A.L., karma, the skills and the
 /// guest's body (`fnv_game::coop_party::body_codes`) are fewer, so this leaves room for more].
 const STATS_MAX: usize = 40;
@@ -224,6 +237,12 @@ impl Msg {
             }
             Msg::Button { seq, index } => {
                 w.u8(T_BUTTON).u32(*seq).u8(*index);
+            }
+            Msg::Terminal { seq, reference, base, item } => {
+                w.u8(T_TERMINAL).u32(*seq).u32(*reference).u32(*base).u8(*item);
+            }
+            Msg::Blast { explosion, at } => {
+                w.u8(T_BLAST).u32(*explosion).f32(at[0]).f32(at[1]).f32(at[2]);
             }
             Msg::MenuReply { seq, reply } => {
                 w.u8(T_MENU_REPLY).u32(*seq);
@@ -354,6 +373,8 @@ impl Msg {
             T_LEAVE => Msg::Leave { seq: r.u32()? },
             T_ACTIVATE => Msg::Activate { seq: r.u32()?, reference: r.u32()? },
             T_BUTTON => Msg::Button { seq: r.u32()?, index: r.u8()? },
+            T_TERMINAL => Msg::Terminal { seq: r.u32()?, reference: r.u32()?, base: r.u32()?, item: r.u8()? },
+            T_BLAST => Msg::Blast { explosion: r.u32()?, at: [r.f32()?, r.f32()?, r.f32()?] },
             T_MENU_REPLY => {
                 let seq = r.u32()?;
                 let then = match r.u8()? {
@@ -466,6 +487,8 @@ struct Held {
     pending: Option<u32>,
     /// A guest: the object activate or button it waits for the host's menu answer to, by sequence.
     menu_pending: Option<u32>,
+    /// The host: when each guest's quest weapon last set off a blast here (`PartyState::clock`).
+    blasts: HashMap<u8, f64>,
 }
 
 pub struct CoopPartyPlugin;
@@ -497,6 +520,10 @@ fn talks(
         held.menu_pending = None;
         return;
     };
+    // On the host too: how often a guest's quest weapon may go off here is counted on it.
+    if let Some(time) = time.as_deref() {
+        g.party.clock = time.elapsed_secs_f64();
+    }
     if tables.host {
         // Where each actor is drawn in the host's current place (`phys.location()`), for the
         // reach checks: only while a guest's request waits. Keyed by reference, so an actor's
@@ -516,8 +543,6 @@ fn talks(
             g.party.drawn = phys.standing_drawn().map(|(id, f)| (FormId(id), f)).collect();
             g.party.drawn.extend(phys.npcs.keys().filter_map(|&id| phys.npc_drawn_feet(id).map(|f| (FormId(id), f))));
         }
-    } else if let Some(time) = time.as_deref() {
-        g.party.clock = time.elapsed_secs_f64();
     }
     // In the played world: outside it the game holds an empty stand-in, so the items a guest
     // told the host of were none, and what the host's scripts gave or took never reached it.
@@ -594,11 +619,11 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
                 info!("party mode: {} asks to talk to {}{asked}: {}", tables.name(from), g.data.name(FormId(actor)), outcome(&r));
                 tables.send(u32::from(from), game::PARTY, reply(seq, r));
             }
-            Msg::Activate { seq, .. } | Msg::Button { seq, .. } if !party => {
+            Msg::Activate { seq, .. } | Msg::Button { seq, .. } | Msg::Terminal { seq, .. } if !party => {
                 g.party_menu_forget(from);
                 tables.send(u32::from(from), game::PARTY, menu_reply(seq, MenuReply::refused(Refusal::Off)));
             }
-            Msg::Activate { seq, .. } | Msg::Button { seq, .. } if !g.party.traits.contains_key(&from) || held.items.get(&from).is_none_or(|(s, _, whole)| *s != seq || !*whole) => {
+            Msg::Activate { seq, .. } | Msg::Button { seq, .. } | Msg::Terminal { seq, .. } if !g.party.traits.contains_key(&from) || held.items.get(&from).is_none_or(|(s, _, whole)| *s != seq || !*whole) => {
                 tables.send(u32::from(from), game::PARTY, menu_reply(seq, MenuReply::refused(Refusal::Busy)));
             }
             Msg::Activate { seq, reference } => {
@@ -606,6 +631,22 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
                 let r = g.party_activate(from, at, &items, FormId(reference));
                 info!("party mode: {} uses {}: {}", tables.name(from), g.data.name(FormId(reference)), menu_outcome(&r));
                 tables.send(u32::from(from), game::PARTY, menu_reply(seq, r));
+            }
+            Msg::Terminal { seq, reference, base, item } => {
+                let items: std::collections::BTreeMap<FormId, i32> = held.items[&from].1.iter().copied().collect();
+                let r = g.party_terminal(from, at, &items, FormId(reference), FormId(base), usize::from(item));
+                info!("party mode: {} picks item {item} of {}: {}", tables.name(from), g.data.name(FormId(base)), menu_outcome(&r));
+                tables.send(u32::from(from), game::PARTY, menu_reply(seq, r));
+            }
+            Msg::Blast { explosion, at } => {
+                let soon = held.blasts.get(&from).is_some_and(|t| (g.party.clock - t).abs() < BLAST_EVERY);
+                let gone_off = !soon && g.explode_for_guest(from, FormId(explosion), at);
+                info!("co-op: {}'s quest weapon sets off {} at {at:?}: {}", tables.name(from), g.data.name(FormId(explosion)), if gone_off { "in this world" } else { "not here (another place, or refused)" });
+                if gone_off {
+                    held.blasts.insert(from, g.party.clock);
+                } else if !soon {
+                    tables.send(u32::from(from), game::PARTY, Msg::Blast { explosion, at }.encode());
+                }
             }
             Msg::Button { seq, index } => {
                 let items: std::collections::BTreeMap<FormId, i32> = held.items[&from].1.iter().copied().collect();
@@ -691,6 +732,8 @@ fn guest_talks(
                     g.party_reply_late(&reply);
                 }
             }
+            // The host's world could not set it off: seen here alone.
+            Some(Msg::Blast { explosion, at }) => g.explode_alone(FormId(explosion), at),
             // The host ran the line already: taken even when Party mode went off since.
             Some(Msg::Traits { karma, perks, reps, source }) => {
                 let c = fnv_game::coop_party::TraitChange {
@@ -754,7 +797,12 @@ fn guest_talks(
         }
     }
     for req in std::mem::take(&mut g.party.out) {
-        if !on && matches!(req, Request::Activate { .. } | Request::Button { .. }) {
+        if !on && matches!(req, Request::Activate { .. } | Request::Button { .. } | Request::Terminal { .. }) {
+            continue;
+        }
+        // No answer is waited for, and nothing of the guest's is asked.
+        if let Request::Blast { explosion, at } = req {
+            tables.send(0, game::PARTY, Msg::Blast { explosion: explosion.0, at }.encode());
             continue;
         }
         held.seq = held.seq.wrapping_add(1);
@@ -775,12 +823,15 @@ fn guest_talks(
             Request::Leave => Msg::Leave { seq },
             Request::Activate { reference } => Msg::Activate { seq, reference: reference.0 },
             Request::Button { index } => Msg::Button { seq, index: index.min(255) as u8 },
+            Request::Terminal { reference, base, item } => Msg::Terminal { seq, reference: reference.0, base: base.0, item: item.min(255) as u8 },
+            Request::Blast { .. } => continue,
         };
         // The answer waited for; a Leave has none, and drops what was waited for.
         match req {
             Request::Open { .. } | Request::Pick { .. } => held.pending = Some(seq),
             Request::Leave => held.pending = None,
-            Request::Activate { .. } | Request::Button { .. } => held.menu_pending = Some(seq),
+            Request::Activate { .. } | Request::Button { .. } | Request::Terminal { .. } => held.menu_pending = Some(seq),
+            Request::Blast { .. } => {}
         }
         tables.send(0, game::PARTY, m.encode());
     }
@@ -809,6 +860,8 @@ mod tests {
             Msg::Leave { seq: 10 },
             Msg::Activate { seq: 11, reference: 0x000A_CDA3 },
             Msg::Button { seq: 12, index: 2 },
+            Msg::Terminal { seq: 13, reference: 0x0012_0001, base: 0x0012_0002, item: 4 },
+            Msg::Blast { explosion: 0x0012_0003, at: [10.5, -20.0, 300.0] },
             Msg::MenuReply { seq: 11, reply: MenuReply { then: MenuThen::Shown { message: FormId(0x000A_F687), buttons: 3, hidden: vec![1] }, items: vec![] } },
             Msg::MenuReply { seq: 12, reply: MenuReply { then: MenuThen::Done, items: vec![(FormId(0x0F), -5)] } },
             Msg::MenuReply { seq: 12, reply: MenuReply::refused(Refusal::OutOfReach) },
@@ -1012,6 +1065,8 @@ mod tests {
         assert_eq!(Msg::Open { seq: 1, actor: 10, topic: 20 }.encode()[0], T_GREET);
         assert_eq!(Msg::Activate { seq: 1, reference: 10 }.encode()[0], T_ACTIVATE);
         assert_eq!(Msg::Button { seq: 1, index: 2 }.encode()[0], T_BUTTON);
+        let tags = [T_ITEMS, T_OPEN, T_PICK, T_LEAVE, T_STATS, T_GREET, T_ACTIVATE, T_BUTTON, T_TRAITS, T_TERMINAL, T_BLAST, T_REPLY, T_MENU_REPLY];
+        assert_eq!(tags.iter().collect::<std::collections::BTreeSet<_>>().len(), tags.len());
 
         // Over-limit MenuReply bounds and unknown MenuThen tags are rejected.
         let shown = Msg::MenuReply { seq: 1, reply: MenuReply { then: MenuThen::Shown { message: FormId(10), buttons: 3, hidden: vec![1] }, items: vec![] } }.encode();
@@ -1050,6 +1105,15 @@ mod tests {
         tables.actions_in.push((1, 0, game::PARTY, Msg::Button { seq: 2, index: 0 }.encode()));
         host_talks(&mut g, &mut tables, false, &mut held);
         assert_eq!(Msg::decode(&tables.actions_out.remove(0).2), Some(Msg::MenuReply { seq: 2, reply: MenuReply::refused(Refusal::Off) }));
+        // A terminal's pick is refused with Party mode off too; a blast is not Party mode's, and one
+        // this world cannot set off goes back to the guest that asked.
+        tables.actions_in.push((1, 0, game::PARTY, Msg::Terminal { seq: 3, reference: 1, base: 2, item: 0 }.encode()));
+        let blast = Msg::Blast { explosion: 0x123, at: [1.0, 2.0, 3.0] };
+        tables.actions_in.push((1, 0, game::PARTY, blast.encode()));
+        host_talks(&mut g, &mut tables, false, &mut held);
+        assert_eq!(Msg::decode(&tables.actions_out.remove(0).2), Some(Msg::MenuReply { seq: 3, reply: MenuReply::refused(Refusal::Off) }));
+        let (to, _, back) = tables.actions_out.remove(0);
+        assert_eq!((to, Msg::decode(&back)), (1, Some(blast)));
 
         // Guest sends Request::Activate and ignores late MenuReply box (seq mismatch).
         let mut guest_tables = Tables { on: true, host: false, me: Some(1), ..Default::default() };
@@ -1283,6 +1347,22 @@ mod tests {
 
     fn carried(app: &mut App, item: FormId) -> i32 {
         app.world_mut().resource_mut::<SimState>().world.item_count(FormId::PLAYER_REF, item).unwrap()
+    }
+
+    /// A stopped clock would hold back every quest weapon blast of a guest after its first
+    /// ([`BLAST_EVERY`]).
+    #[test]
+    fn the_party_clock_runs_in_the_hosts_game_as_in_a_guests() {
+        for host in [true, false] {
+            let mut app = player_app(host);
+            app.init_resource::<Time<Real>>();
+            app.update();
+            let before = play(&mut app, |g| g.party.clock);
+            app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs_f64(BLAST_EVERY));
+            app.update();
+            let after = play(&mut app, |g| g.party.clock);
+            assert!((after - before - BLAST_EVERY).abs() < 1e-3, "host {host}: {before} then {after}");
+        }
     }
 
     #[test]

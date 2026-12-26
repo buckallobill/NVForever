@@ -210,15 +210,27 @@ each the identity by default. Reading PERK records is a later step.
     reload clips play at 0.5 + 0.1 × Agility (1 at Agility 5, 0.6 at 1, 1.5 at 10)
     times the "Reload Speed" entry point of the player's perks with the weapon's tab
     (Rapid Reload multiplies by 1.25), and the reload, or each part of a round-by-round
-    one, takes 1 ÷ that as long [hypothesis: Agility's part, observer check
-    9672-agility-weapon-handling-times; observed: Rapid
+    one, takes 1 ÷ that as long [observed 2026-12-26: jobs p61g_agility_times_reequipped_9672
+    and p61k_agility_times_at_equip_9672; and Rapid
     Reload's entry, Multiply Value 1.25, as its description's "25% faster"]. Agility is
-    the current value within 1 to 10 [hypothesis: current, as the other derived
-    statistics]. The body sets the reload layer's rate (`WeaponAnim::reload_rate`), so
+    the current value within 1 to 10 [observed: the same]. The body sets the reload layer's rate (`WeaponAnim::reload_rate`), so
     the clip and the cycle end together. Logged `combat: reloads at x<rate> (Agility
     <n>)` when the rate changes. Draws and
     holsters take the same rate (docs/design/player-body.md). NPCs reload at their clips'
     own speed.
+  - **What the original does** [observed 2026-12-26: the two jobs above,
+    p61b_agility_times_pistol_9672 and p61c_agility_times_shotgun_npc_9672, `GetAnimAction` 60 times a
+    second]. A 10mm Pistol's reload took 2.17, 1.66, 1.35, 1.06 and 0.94 s at Agility 1, 3,
+    5, 8 and 10 (14 as 10): 1.23 s ÷ the rate + 0.12 s. Its holster took 0.84, 0.73, 0.66,
+    0.59 and 0.55 s, its draw 1.02, 0.86, 0.77, 0.64 and 0.59 s: about 0.3 s of these does
+    not scale. A Hunting Shotgun's three rounds took 3.21 s at 1 and 1.75 at 10, its draw 1.51 and
+    0.80. **The rate is fixed when the weapon is equipped**: Agility changed with the weapon
+    in hand or put away changes nothing until it is equipped again. **NPCs follow it too**: a
+    Powder Ganger's pistol reload took 2.17 s at Agility 1 and 0.94 at 10. Rapid Reload acts
+    at once and on the reload alone. Quick Draw, once the weapon is equipped again, acts on
+    draws and holsters alone; added with the weapon in hand it sped the reload to 0.94 s
+    and left the draws, until the weapon was equipped again. Ours reads Agility all the
+    time and leaves NPCs out. Engine: see #9672.
 - **Round by round** (`Timing::rounds`, `RoundReload`). Some reloads load one round at
   a time and can be stopped:
   - The clips [observed: the base meshes archive, 2026-10-11]. Three reload

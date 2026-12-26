@@ -1051,7 +1051,12 @@ Not checked: comrades with no sight of the player, and a group indoors.
   steps back from a gunman, and out of its own weapon's blast, where it could not fire.
   A Foolhardy protectron had walked backwards at a crawl from a mutant with a bat until
   it died, which looked like fleeing [observed: player report R-EB9TP39G's log]. The
-  original's rule is not known: observer check 9221-foolhardy-gunman-against-melee. Log:
+  original does step back: a protectron and a rifleman at Confidence 4 and at 2, each with
+  the player kept at 52 to 81 units, walk backwards facing the player and firing, at 37-38
+  units/s (protectron, 88 to 94 % of the time) and 78-111 (the rifleman, without a pause or
+  in bursts, either Confidence), whether the player holds a melee weapon or a rifle; the distance at which it
+  starts and ends was not measured [observed 2026-12-26: jobs
+  p62b_gunman_against_melee_9221, p62b_gunman_against_rifle_9221]. So ours is a departure. Log:
   `stands and fires at … , in melee … units away: no step back`; the battle summary
   counts `stood instead`.
   Accepted as built, Foolhardy people included (owner decision 2026-12-22, #9623): an exception to the

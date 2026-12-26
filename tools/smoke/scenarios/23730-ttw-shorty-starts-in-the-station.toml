@@ -1,0 +1,19 @@
+[[scenario]]
+name = "ttw-shorty-starts-in-the-station"
+source = "[hypothesis] issue #10008, docs/spec-notes/packages.md §8.1: Shorty (ShortyREF 0x0A028029) and Red (RedRef 0x0A025252), placed in houses of Big Town, are at their first package's place in the police station without walking through the town, where Shorty's homecoming package MS01ShortyToBigTown (0x0A02907E) passed and ended his quest"
+note = "Failed at 270c027dd8 (the rule missed the first update, and a locked door closed Red's way); passes at a87a5141c9, which fixes both. Needs Tale of Two Wastelands' masters in the Data folder (skipped otherwise). The player is put at Big Town's marker 0x0A02AB9D by a script's MoveTo, as if walked there: no loading screen's arrival places the residents (packages.md §8). \"all\" without their names, as in a player's game: both lines are expected about 1 s after the player arrives in Big Town (a named actor is handled wherever it is, from the start)"
+areas = ["ai", "packages", "quests"]
+paths = ["crates/fnv-ai/src/arrive.rs", "crates/fnv-ai/src/process.rs"]
+data_files = ["Fallout3.esm", "BrokenSteel.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_SCRIPT = "6:moveto:player:0x0A02AB9D" }
+args = ["--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--world", "Wasteland", "--pos", "54000,-65000,11000", "--hour", "12", "--play", "--no-voice", "--no-messages", "--npc-packages", "all"]
+run_seconds = 200
+timeout = 900
+expect = [
+  { re = 'ShortyREF: starts at the place of MS01\w+, out of sight', label = "Shorty is in the station from the start" },
+  { re = 'RedRef: starts at the place of MS01\w+, out of sight', label = "and so is Red" },
+]
+forbid = [
+  { re = 'ShortyREF: package MS01ShortyToBigTown', label = "Shorty takes up his homecoming before he is freed" },
+  { re = 'RedRef: package MS01RedToBigTown', label = "Red takes up the homecoming before being freed" },
+]
