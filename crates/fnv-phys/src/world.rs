@@ -1091,14 +1091,15 @@ impl PhysWorld {
         n
     }
 
-    /// A fixed body on a layer that stops actors only ([`crate::layers::actor_only`], the
-    /// Actor Zone): no contact pairs, so loose bodies (clutter, debris, ragdolls, vehicles)
+    /// A placed body, fixed or animated, on a layer without contacts
+    /// ([`crate::layers::no_contacts`]). The Actor Zone: no contact pairs, so loose bodies (clutter, debris, ragdolls, vehicles)
     /// pass it, while the character controller, whose moves are queries that test no
     /// groups, still stops at it [documented: GECK wiki "Collision layer", ACTOR ZONE:
     /// "Actors cannot go through this, but everything else can", as quoted in #7227].
+    /// Non Collidable: characters pass it too.
     /// Any other layer gets the default groups back, so a script's layer change
-    /// (`set_script_layer`) works both ways. Fixed bodies only: a dynamic body without
-    /// contacts would fall through the floor.
+    /// (`set_script_layer`) works both ways. Not a dynamic body: without
+    /// contacts it would fall through the floor.
     pub(crate) fn set_actor_only_contacts(&mut self, body: RigidBodyHandle, layer: u8) {
         let Some(b) = self.w.bodies.get(body) else { return };
         if b.is_dynamic() {

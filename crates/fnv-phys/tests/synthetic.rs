@@ -1507,6 +1507,16 @@ fn non_collidable_plants_let_loose_bodies_through_but_not_rays() {
     assert!(z < 20.0, "a Non Collidable slab held the body at z {z}");
     let z = drop_on_slab(layers::NON_COLLIDABLE, Some(layers::STATIC));
     assert!((z - 104.0).abs() < 2.0, "switched to Static, the body rests at z {z}");
+    // An animated one lets them through as well.
+    let mut w = ground();
+    let mut slab = on_layer(boxed([60.0, 60.0, 10.0]), layers::NON_COLLIDABLE);
+    slab.motion = Motion::Keyframed;
+    w.add_ref(&at(1, [0.0, 0.0, 90.0]), &[slab]);
+    w.add_ref(&at(2, [0.0, 0.0, 300.0]), &[object(boxed([4.0, 4.0, 4.0]), Motion::Dynamic)]);
+    for _ in 0..300 {
+        w.step();
+    }
+    assert!(w.ref_bodies(2)[0].translation[2] < 20.0);
     let mut w = ground();
     w.add_ref(&at(1, [110.0, 0.0, 100.0]), &[on_layer(boxed([10.0, 300.0, 100.0]), layers::NON_COLLIDABLE)]);
     let hit = w.queries().ray([0.0, 50.0, 100.0], [1.0, 0.0, 0.0], 1_000.0, &Filter::default()).unwrap();

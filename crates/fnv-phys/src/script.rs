@@ -173,7 +173,7 @@ impl PhysWorld {
                 c.user_data = owner.encode_segment(i as u16);
             }
         }
-        // Into or out of a layer that stops actors only: loose bodies stop or start
+        // Into or out of a layer without contacts: loose bodies stop or start
         // meeting it (#7227).
         let no_contacts = crate::layers::no_contacts();
         if no_contacts.contains(was) != no_contacts.contains(layer) {
