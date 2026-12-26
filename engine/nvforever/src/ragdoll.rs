@@ -811,6 +811,19 @@ pub(crate) fn start(
 }
 
 impl Ragdolls {
+    /// A departed puppet's reference can be reused for a direct death.
+    /// Remove the live body too, before the despawn sweep can cache it again.
+    pub(crate) fn retire_player(&mut self, phys: Option<&mut PhysState>, id: u32) {
+        if let Some(p) = phys {
+            p.world.remove_ragdoll(id);
+        }
+        self.knocked.remove(&id);
+        self.rest.remove(&id);
+        self.falling.remove(&id);
+        self.shoved.remove(&id);
+        self.shoved_at_rest.remove(&id);
+    }
+
     pub(crate) fn push(&mut self, phys: &mut PhysState, p: &ActorPush) -> bool {
         let at_rest = phys.world.ragdoll_asleep(p.form_id);
         if !phys.world.push_ragdoll(p.form_id, p.point, p.dv) {
@@ -1621,6 +1634,27 @@ pub(crate) mod tests {
     pub(crate) fn run_start(world: &mut World) {
         use bevy::ecs::system::RunSystemOnce;
         world.run_system_once(start).expect("start runs");
+    }
+
+    #[test]
+    fn a_retired_player_leaves_no_pose_for_the_next_death() {
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut world, actor) = killed(false, false, false);
+        world.init_resource::<Time>();
+        world.init_resource::<Time<Virtual>>();
+        run_start(&mut world);
+        assert!(world.resource::<PhysState>().world.ragdoll_nodes(KILLED).is_some());
+        world.resource_scope(|world, mut bodies: Mut<Ragdolls>| {
+            bodies.rest.insert(KILLED, vec![Some(Iso::IDENTITY)]);
+            bodies.knocked.insert(KILLED);
+            bodies.falling.insert(KILLED);
+            bodies.retire_player(Some(&mut world.resource_mut::<PhysState>()), KILLED);
+        });
+        world.despawn(actor);
+        world.run_system_once(pose).unwrap();
+        assert!(world.resource::<PhysState>().world.ragdoll_nodes(KILLED).is_none());
+        let bodies = world.resource::<Ragdolls>();
+        assert!(!bodies.knocked.contains(&KILLED) && !bodies.rest.contains_key(&KILLED) && !bodies.falling.contains(&KILLED));
     }
 
     #[test]

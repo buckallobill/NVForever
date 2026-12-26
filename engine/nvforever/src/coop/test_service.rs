@@ -318,7 +318,8 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
                         if lying {
                             state.flags |= nvf_coop::net::flag::LYING;
                             if sent.is_none_or(|(_, _, was)| !was) {
-                                guest.send_own_act(1, nvf_coop::acts::What::PlayerThrow { place: state.place, again: false, velocity: [200, 0, 100] });
+                                let fall = nvf_coop::acts::FallId::local(1);
+                                guest.send_own_act(1, nvf_coop::acts::What::PlayerThrow { fall, place: state.place, again: false, velocity: [200, 0, 100] });
                             }
                         }
                         guest.set_state(state);

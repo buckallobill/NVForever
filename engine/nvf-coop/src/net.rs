@@ -989,7 +989,7 @@ pub enum Event {
     RewardEarly(RewardEarly),
     /// What some actors did, each act taken once: from the host (`from` 0), or on the host
     /// from guest `from`, whose own player's they are (the other guests have been told).
-    Acts { from: u8, acts: Vec<Act> },
+    Acts { from: u8, received: Instant, acts: Vec<Act> },
     /// What the host's NPCs know of this guest's player (guests only; [`Msg::Sneak`]), the
     /// newest taken.
     Sneak(SneakView),
@@ -1227,9 +1227,6 @@ pub struct Session {
     /// The out-cold lane (#9276): the host's snapshot numbers, a guest's order check.
     out_cold_seq: u16,
     out_cold_in: OutColdReceiver,
-    /// Other guests keep hearing this slot through a restart of its game.
-    /// Count accepted pushes and rests separately for them across that restart.
-    fall_counts: [[u16; 2]; MAX_GUESTS + 1],
 }
 
 impl Session {
@@ -1304,7 +1301,6 @@ impl Session {
             stealth_in: StealthReceiver::default(),
             out_cold_seq: 0,
             out_cold_in: OutColdReceiver::default(),
-            fall_counts: [[0; 2]; MAX_GUESTS + 1],
         }
     }
 
@@ -2278,12 +2274,15 @@ impl Session {
     fn heard_acts(&mut self, from: u8, acts: Vec<Act>, now: Instant) {
         let acts = self.acts_in.take(acts, now);
         if !acts.is_empty() {
-            self.push_event(Event::Acts { from, acts });
+            self.push_event(Event::Acts { from, received: now, acts });
         }
     }
 
     /// Note an event for the game (module notes: bounded).
     fn push_event(&mut self, e: Event) {
+        if let Event::Left(id) | Event::Restarted { id } = &e {
+            self.acts_in.vacate(*id);
+        }
         // A player that left starts its voice and item-use runs from the start when it comes back.
         if let Event::Left(id) = &e {
             self.voice_in.forget(*id);
@@ -2670,18 +2669,10 @@ impl Session {
             // state would get there first.
             Msg::Acts(acts) => {
                 if let Some(from) = peer {
-                    let mut acts = self.acts_in.take(acts, now);
-                    if let [a] = acts.as_mut_slice() {
-                        if a.player_fall() {
-                            let rest = matches!(a.what, acts::What::PlayerRest { .. });
-                            let count = &mut self.fall_counts[usize::from(from)][usize::from(rest)];
-                            *count = count.wrapping_add(1);
-                            a.count = *count;
-                        }
-                    }
+                    let acts = self.acts_in.take(acts, now);
                     if !acts.is_empty() {
                         self.relay_from(from, &Msg::Acts(acts.clone()));
-                        self.push_event(Event::Acts { from, acts });
+                        self.push_event(Event::Acts { from, received: now, acts });
                     }
                 }
             }
@@ -4041,7 +4032,7 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
 
 /// A player's knockdown travels alone. Never accept one smuggled over the older lane.
 fn act_feature(acts: &[Act]) -> u32 {
-    if acts.iter().any(Act::player_fall) { features::PLAYER_THROW } else { features::ACTS }
+    if acts.iter().any(|a| a.fall().is_some()) { features::PLAYER_THROW } else { features::ACTS }
 }
 
 /// [design] One optional feature payload per datagram, with no trailing bytes.

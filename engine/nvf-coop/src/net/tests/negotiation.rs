@@ -125,7 +125,7 @@ fn acts_reach_only_the_guests_that_agreed_to_the_lane() {
     let welcomed = |events: &[Event]| events.iter().any(|e| matches!(e, Event::Welcomed(_)));
     run(&mut [&mut host, &mut new, &mut old, &mut other], &mut clock, Duration::from_millis(10), |seen| seen[1..].iter().all(|s| welcomed(s)));
     let ids = [&new, &old, &other].map(|g| g.id().unwrap());
-    let heard = |s: &mut Session| s.take_events().into_iter().filter_map(|e| if let Event::Acts { from, acts } = e { Some((from, acts)) } else { None }).collect::<Vec<_>>();
+    let heard = |s: &mut Session| s.take_events().into_iter().filter_map(|e| if let Event::Acts { from, acts, .. } = e { Some((from, acts)) } else { None }).collect::<Vec<_>>();
     let power = Act { who: Who::Npc(9), count: 4, what: What::Attack(Attack { kind: attack::POWER_FORWARD, ..Attack::default() }) };
     let pose = ActorPose { reference: 9, feet: [0.0; 3], heading: 0.0, pitch: 0.0, flags: 0, attacks: 4, blocks: 0 };
     for id in ids {
@@ -138,7 +138,7 @@ fn acts_reach_only_the_guests_that_agreed_to_the_lane() {
     let first = new.take_events();
     let at = |f: fn(&Event) -> bool| first.iter().position(f);
     assert!(at(|e| matches!(e, Event::Acts { .. })).unwrap() < at(|e| matches!(e, Event::Actors { .. })).unwrap(), "what it was, before its count");
-    assert_eq!(first.iter().filter(|e| matches!(e, Event::Acts { from: 0, acts } if acts == &[power])).count(), 1, "once for its copies");
+    assert_eq!(first.iter().filter(|e| matches!(e, Event::Acts { from: 0, acts, .. } if acts == &[power])).count(), 1, "once for its copies");
     let events = old.take_events();
     assert!(events.iter().any(|e| matches!(e, Event::Actors { .. })) && !events.iter().any(|e| matches!(e, Event::Acts { .. })));
     heard(&mut other);
@@ -158,7 +158,7 @@ fn acts_reach_only_the_guests_that_agreed_to_the_lane() {
     }
     assert_eq!((heard(&mut new), heard(&mut old)), (vec![], vec![]));
     let events = other.take_events();
-    let swung = events.iter().position(|e| matches!(e, Event::Acts { from: 0, acts } if acts == &[told]));
+    let swung = events.iter().position(|e| matches!(e, Event::Acts { from: 0, acts, .. } if acts == &[told]));
     let counted = events.iter().position(|e| matches!(e, Event::State { state, .. } if state.attacks == 7));
     assert!(swung.is_some() && swung < counted, "{swung:?} {counted:?}");
 }
@@ -207,7 +207,8 @@ fn player_throws_use_only_the_agreed_lane_and_relay_once_without_echo() {
     let mut now = Instant::now();
     run(&mut [&mut host, &mut a, &mut b, &mut old], &mut now, Duration::from_millis(10), |seen| seen[1..].iter().all(|s| s.iter().any(|e| matches!(e, Event::Welcomed(_)))));
     let heard = |s: &mut Session| s.take_events().into_iter().filter_map(|e| if let Event::Acts { acts, .. } = e { Some(acts) } else { None }).flatten().collect::<Vec<_>>();
-    let what = acts::player_throw(state(0.0).place, false, [200.0, 0.0, 100.0]).unwrap();
+    let fall = acts::FallId { process: 7, number: 1 };
+    let what = acts::player_throw(fall, state(0.0).place, false, [200.0, 0.0, 100.0]).unwrap();
     let own = |id| Act { who: Who::Player(id), count: 1, what };
     let id = a.id().unwrap();
     let msg = Msg::Acts(vec![own(id)]);
@@ -224,23 +225,50 @@ fn player_throws_use_only_the_agreed_lane_and_relay_once_without_echo() {
     a.send_own_act(1, what);
     host.receive(now);
     assert_eq!(heard(&mut host), [own(id)]);
-    host.send_own_act(1, what);
+    let host_fall = acts::FallId { process: 9, number: 1 };
+    let host_launch = acts::player_throw(host_fall, state(0.0).place, false, [200.0, 0.0, 100.0]).unwrap();
+    host.send_own_act(1, host_launch);
     assert_eq!(host.sent.borrow().get(&addr(4)).copied(), before);
     for g in [&mut a, &mut b, &mut old] {
         g.receive(now);
     }
-    assert_eq!(heard(&mut a), [own(0)]);
-    assert_eq!(heard(&mut b), [own(id), own(0)]);
+    let launched = Act { what: host_launch, ..own(0) };
+    assert_eq!(heard(&mut a), [launched]);
+    assert_eq!(heard(&mut b), [own(id), launched]);
     assert!(heard(&mut old).is_empty());
     old.send_own_act(1, what);
     host.receive(now);
     assert!(heard(&mut host).is_empty());
-    // Its game restarts in the same slot. Only the host knows the sender started over.
-    host.acts_in.forget(id);
-    a.send_own_act(1, what);
+    // A repeated Hello does reset the reliable stream. It cannot make a
+    // further push new, even to a guest hearing the host relay it.
+    let push = acts::player_throw(fall, state(0.0).place, true, [5.0; 3]).unwrap();
+    a.send_own_act(2, push);
     host.receive(now);
     b.receive(now);
-    assert_eq!(heard(&mut b), [Act { count: 2, ..own(id) }]);
+    let pushed = Act { count: 2, what: push, ..own(id) };
+    assert_eq!(heard(&mut host), [pushed]);
+    assert_eq!(heard(&mut b), [pushed]);
+    let Role::Guest { token, .. } = &a.role else { panic!() };
+    let hello = |token| encode(&Msg::Hello { token, lobby: 0, proof: a.admission.hello(), name: String::new(), offer: a.offer.clone() });
+    host.handle(&hello(*token), addr(2), now);
+    a.send_own_act(2, push);
+    host.receive(now);
+    b.receive(now);
+    assert!(heard(&mut host).is_empty() && heard(&mut b).is_empty());
+    // The new game can start counting from one. A late relay from
+    // its predecessor cannot change the active process back.
+    let next = acts::FallId { process: 3, number: 1 };
+    let restarted = Act { what: acts::player_throw(next, state(0.0).place, false, [5.0; 3]).unwrap(), ..own(id) };
+    a.send_own_act(restarted.count, restarted.what);
+    host.receive(now);
+    b.receive(now);
+    assert_eq!(heard(&mut host), [restarted]);
+    assert_eq!(heard(&mut b), [restarted]);
+    b.handle(&encode(&Msg::Acts(vec![Act { count: 3, ..pushed }])), addr(1), now);
+    a.send_own_act(3, push);
+    host.receive(now);
+    b.receive(now);
+    assert!(heard(&mut host).is_empty() && heard(&mut b).is_empty());
     // A late subscriber gets the ordinary lying state and no old impulse.
     let mut late = guest(&hub, 5);
     host.set_state(PlayerState { flags: flag::LYING, ..state(1.0) });
@@ -249,10 +277,35 @@ fn player_throws_use_only_the_agreed_lane_and_relay_once_without_echo() {
         seen[1].iter().any(|e| matches!(e, Event::State { id: 0, state } if state.has(flag::LYING)))
     });
     let lie = acts::Lie { pelvis: crate::repl::PoseBone::new([0.0; 3], [0.0, 0.0, 0.0, 1.0]), chest: None, at_rest: true, face_up: None, left_up: None };
-    let rest = acts::What::PlayerRest { place: state(1.0).place, lie };
+    let rest = acts::What::PlayerRest { fall: host_fall, place: state(1.0).place, lie };
     host.send_own_act(1, rest);
     late.receive(now);
     assert_eq!(heard(&mut late), [Act { what: rest, ..own(0) }]);
+    old.receive(now);
+    assert!(old.take_events().iter().any(|e| matches!(e, Event::State { state, .. } if state.has(flag::LYING))));
+}
+
+#[test]
+fn an_older_guest_or_host_keeps_the_ordinary_lying_state() {
+    for older_host in [false, true] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let (mut sender, mut observer) = (guest(&hub, 2), guest(&hub, 3));
+        if older_host {
+            host.offer.without_feature(features::PLAYER_THROW);
+        } else {
+            sender.offer.without_feature(features::PLAYER_THROW);
+        }
+        let lying = PlayerState { flags: flag::LYING, ..state(1.0) };
+        sender.set_state(lying);
+        host.set_state(lying);
+        let mut now = Instant::now();
+        run(&mut [&mut host, &mut sender, &mut observer], &mut now, Duration::from_millis(10), |seen| {
+            seen[1].contains(&Event::State { id: 0, state: lying })
+                && seen[2].iter().any(|e| matches!(e, Event::State { id, state } if *id != 0 && *state == lying))
+        });
+        assert!(!sender.supports_peer(0, features::PLAYER_THROW));
+    }
 }
 
 #[test]
