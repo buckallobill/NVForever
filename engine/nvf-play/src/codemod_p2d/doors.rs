@@ -169,9 +169,18 @@ impl State {
     pub(super) fn follow_for_test(&mut self, to: Travel) {
         self.followed = Some(to);
     }
-    /// `to` takes a co-op guest after the vehicle they sit in, through the host's door.
-    pub(super) fn follows_vehicle(&self, to: &Travel) -> bool {
-        self.followed.as_ref() == Some(to)
+    /// `to` takes a co-op guest after the vehicle they sit in, through the host's door. The mark
+    /// is used up: the same travel made again later is the guest's own.
+    pub(super) fn take_followed(&mut self, to: &Travel) -> bool {
+        let followed = self.followed.as_ref() == Some(to);
+        if followed {
+            self.followed = None;
+        }
+        followed
+    }
+    /// The session changed: nothing is left to follow.
+    pub(super) fn forget_follow(&mut self) {
+        (self.follow, self.followed) = (None, None);
     }
     /// A trip under way whose travel has gone out, taking `token` to `to`.
     #[cfg(test)]
@@ -1596,22 +1605,24 @@ impl Phase2dBridge {
             st.doors.remote.push_back((t, actor, peer, door));
         }
     }
-    pub fn follow_vehicle_door(&self, t: HandleToken, world: u32, pos: [f32; 3], rot: [f32; 4]) {
+    /// Whether the player sat in it and follows: `false` asks the caller to try again once the
+    /// vehicle and its seats are here.
+    pub fn follow_vehicle_door(&self, t: HandleToken, world: u32, pos: [f32; 3], rot: [f32; 4]) -> bool {
         let mut st = self.lock();
         if !st.coop_guest_mode {
-            return;
+            return false;
         }
         st.doors.worlds.insert(t, world);
         let Some(v) = st.vehicles.get_mut(&t) else {
-            return;
+            return false;
         };
         v.remote_pose_override = Some((pos, rot, 0.));
         v.last_state.pos = pos;
         v.last_state.rot = rot;
         let Some(i) = v.seats.iter().position(|a| *a == Some(PLAYER_REF)) else {
-            return;
+            return false;
         };
-        let Some(s) = v.spec.seats.get(i) else { return };
+        let Some(s) = v.spec.seats.get(i) else { return false };
         let feet = transform_point(pos, rot, s.local_pos);
         let forward = Quat::from_array(rot) * Vec3::Y;
         st.doors.follow = Some(Travel {
@@ -1621,6 +1632,7 @@ impl Phase2dBridge {
             heading_deg: forward.x.atan2(forward.y).to_degrees(),
             pitch_deg: None,
         });
+        true
     }
 }
 

@@ -88,6 +88,8 @@ const BOARD_REACH_U: f32 = 145.0;
 const FOLLOW_STOP_DIST_U: f32 = 240.0;
 const POSE_SYNC_INTERVAL: f32 = 1.0 / 30.0;
 const DRIVE_INPUT_INTERVAL: f32 = 1.0 / 30.0;
+/// Seconds a guest keeps a door placement it could not follow at once.
+const PLACED_KEPT: f32 = 3.0;
 /// The least time between two messages of a guest's weight shift. Each goes in place of a drive
 /// input, so that both stay under the rate the host takes.
 const WEIGHT_INTERVAL: f32 = 0.1;
@@ -550,6 +552,9 @@ pub struct VehiclePassengersState {
     thrown_out: Option<(u32, f32)>,
     /// Guest only: retry leaving this exact seat until the host no longer assigns it.
     travelled_out: Option<TravelLeave>,
+    /// Guest: the host's last door placement this player has not followed yet (vehicle, world,
+    /// pose, seconds left). The car or the seat table can arrive just after it.
+    placed: Option<(u32, u32, [f32; 3], [f32; 4], f32)>,
     /// Guest only: where the scripts saw the local player's seat this frame, and where it is drawn.
     camera_seat: Option<([f32; 3], [f32; 3])>,
     /// Last logged local/host seat assignments so enter/leave logs fire cleanly once.
@@ -718,6 +723,7 @@ impl VehiclePassengersState {
             self.replicas.clear();
             self.newest_pose = None;
             self.travelled_out = None;
+            self.placed = None;
             self.attachment_clock = 0.0;
             self.replica_clock = 0.0;
             self.contact_frame = None;
@@ -882,6 +888,7 @@ impl VehiclePassengersState {
         }
         self.guest_local_seat = None;
         self.travelled_out = Some(TravelLeave { seat, retry_in: 0.0 });
+        self.placed = None;
         Some(from)
     }
 
@@ -2215,10 +2222,13 @@ fn handle_guest_coop_sync(
             continue;
         }
         if let SeatWireMsg::DoorPlaced { vehicle_id, world, pos, rot } = message {
+            state.placed = Some((vehicle_id, world, pos, rot, PLACED_KEPT));
             if let Some(v)=vehicles.iter().find(|v|v.vehicle_id==vehicle_id) {
                 if let (LiveVehicleRef::Car(tok),Some(bridge))=(v.kind,world_p.bridge2d.as_deref()) {
                     state.replicas.remove(&vehicle_id);
-                    bridge.follow_vehicle_door(tok,world,pos,rot);
+                    if bridge.follow_vehicle_door(tok,world,pos,rot) {
+                        state.placed = None;
+                    }
                 }
             }
             continue;
@@ -2500,6 +2510,20 @@ fn handle_guest_coop_sync(
                     ride.set_pillion(root, pillion);
                 }
             }
+        }
+    }
+    if let Some((vehicle_id, world, pos, rot, left)) = state.placed.take() {
+        let seated = state.seats.iter().any(|(&(id, _), &who)| id == vehicle_id && who == VehicleOccupant::Player(my_peer));
+        let car = vehicles.iter().find(|v| v.vehicle_id == vehicle_id).and_then(|v| match v.kind {
+            LiveVehicleRef::Car(tok) => Some(tok),
+            _ => None,
+        });
+        let followed = seated && car.zip(world_p.bridge2d.as_deref()).is_some_and(|(tok, bridge)| {
+            state.replicas.remove(&vehicle_id);
+            bridge.follow_vehicle_door(tok, world, pos, rot)
+        });
+        if !followed && left > dt {
+            state.placed = Some((vehicle_id, world, pos, rot, left - dt));
         }
     }
     if let Some(ride) = world_p.ride.as_deref_mut() {
