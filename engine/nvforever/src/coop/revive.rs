@@ -137,7 +137,17 @@ pub(super) enum Rising {
     Align { pelvis: Vec3, head: Vec3, length: f32 },
     /// The clip plays from `start` for `length` seconds (of `Time`), laid over the body at
     /// `laid` (the puppet's transform), left over the rising part of the clip ([`gap_left`]).
-    Up { start: f32, length: f32, laid: Transform },
+    Up { start: f32, length: f32, laid: Transform, relative: Option<(Quat, Vec3)> },
+}
+
+// Plain get-ups keep the offset from the latest sample, even when that sample moves.
+fn revive_pose(laid: Transform, relative: Option<(Quat, Vec3)>, feet: [f32; 3], yaw: f32, k: f32) -> Transform {
+    let Some((turn, shift)) = relative else { return from_lay(laid, feet, yaw, k) };
+    Transform {
+        translation: Vec3::from_array(feet) + shift * k,
+        rotation: (Quat::IDENTITY.slerp(turn, k) * Quat::from_rotation_z(-yaw)).normalize(),
+        ..laid
+    }
 }
 
 /// Where the puppet is drawn with `k` of the lay-over left ([`gap_left`]): at `laid`, or on the
@@ -232,6 +242,7 @@ pub(super) fn bodies(
                 // The clip's first pose is on the bones: lay it over where the body lay
                 // (`knockouts.rs`, the same turn and shift). They are drawn as they lay
                 // still: where the clip has them is what the easing found.
+                let mut offset = (Quat::IDENTITY, Vec3::ZERO);
                 if let Some((pl, hd)) = ease.and_then(GetUpEase::clip_ends).or_else(|| pelvis_head(rig, &globals)) {
                     let flat = |v: Vec3| Vec2::new(v.x, v.z);
                     let (want, got) = (flat(head - pelvis), flat(hd - pl));
@@ -243,18 +254,20 @@ pub(super) fn bodies(
                         let shift = Vec3::new(pelvis.x - moved.x, 0.0, pelvis.z - moved.z);
                         let to_local = parents.get(e).ok().and_then(|c| globals.get(c.parent()).ok()).map_or(bevy::math::Affine3A::IDENTITY, |g| g.affine().inverse());
                         let axis = to_local.transform_vector3(Vec3::Y).normalize_or(Vec3::Z);
-                        t.rotation = (Quat::from_axis_angle(axis, -angle) * t.rotation).normalize();
-                        t.translation += to_local.transform_vector3(shift);
+                        offset = (Quat::from_axis_angle(axis, -angle), to_local.transform_vector3(shift));
+                        t.rotation = (offset.0 * t.rotation).normalize();
+                        t.translation += offset.1;
                         info!("co-op: {name} laid over its body: turned {:.0}°, moved {:.0} units", angle.to_degrees(), shift.length());
                     }
                 }
-                p.rising = Some(Rising::Up { start: now, length, laid: *t });
+                let careful = phys.as_deref().is_some_and(|p| p.world.careful_falls());
+                p.rising = Some(Rising::Up { start: now, length, laid: *t, relative: (!careful).then_some(offset) });
             }
-            Rising::Up { start, length, laid } => {
+            Rising::Up { start, length, laid, relative } => {
                 // Toward where its player stands now (as the puppet will be drawn when
                 // the clip ends), the lay-over taken off as the body rises.
                 if let Some((_, feet, yaw, _)) = p.pose(now - super::DELAY) {
-                    *t = from_lay(laid, feet, yaw, gap_left(now - start, length));
+                    *t = revive_pose(laid, relative, feet, yaw, gap_left(now - start, length));
                 }
                 if now >= start + length {
                     commands.entity(e).remove::<Dying>();
@@ -269,6 +282,16 @@ pub(super) fn bodies(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_careful_getups_stay_over_the_old_body_when_the_sample_moves() {
+        let laid = Transform::from_xyz(10., 0., 0.);
+        let offset = Some((Quat::IDENTITY, laid.translation));
+        let feet = [100., 0., 0.];
+        let k = gap_left(0.1, 1.);
+        assert_eq!(revive_pose(laid, offset, feet, 0., k).translation, Vec3::X * 110.);
+        assert_eq!(revive_pose(laid, None, feet, 0., k).translation, Vec3::X * 10.);
+    }
 
     mod reviving {
         use super::super::*;
