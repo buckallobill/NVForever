@@ -4950,6 +4950,10 @@ fn follow_falls(g: &mut fnv_game::Game, coop: &mut Coop, now: f32) {
         if down {
             info!("co-op: {} is knocked down in the host's world: down here too", g.data.name(id));
         } else {
+            // Freeze both answers on the knockout before lies_in can retire this fall.
+            if let (Some(t), Some(k)) = (coop.npcs.get(&id.0), g.extra.get_mut(&id).and_then(|e| e.knocked_out.as_mut())) {
+                t.acts.lies.get_up(k, coop.falls.get(&id.0), g.time, now);
+            }
             coop.repl.forget_pose(id.0);
             // A drawn fall keeps its last sample for the get-up log in lies_in.
             if !coop.falls.contains_key(&id.0) {
@@ -7813,6 +7817,41 @@ mod tests {
         t.heard(now, ede_state([0.0, 0.0, 100.0], flags));
         if let Some(count) = count {
             t.acts.told(&nvf_coop::acts::Act { who: nvf_coop::acts::Who::Npc(EDE), count, what: nvf_coop::acts::thrown(THROW) }, now);
+        }
+    }
+
+    #[test]
+    fn the_host_picks_the_getup_side_once_per_npc_fall() {
+        use nvf_coop::acts::Lie;
+        use nvf_coop::repl::PoseBone;
+        let mut g = bare_game();
+        g.coop_guest = true;
+        let mut coop = Coop::new(String::new());
+        let id = FormId(EDE);
+        let lie = |up| Lie { pelvis: PoseBone::new([0.0; 3], Quat::IDENTITY.to_array()), chest: None, at_rest: true, face_up: Some(up), left_up: Some(!up) };
+        // Opposite sides both ways, then no lie, a late one and another fall.
+        for (i, host) in [Some(true), Some(false), None, None, None].into_iter().enumerate() {
+            let now = i as f32;
+            g.time = f64::from(now);
+            hear(&mut coop.npcs, now, npc_flag::KNOCKED, None);
+            follow_falls(&mut g, &mut coop, now);
+            let local = !host.unwrap_or(true);
+            g.set_knocked_side(id, local);
+            g.set_knocked_left_up(id, !local);
+            if let Some(up) = host {
+                coop.npcs.get_mut(&EDE).unwrap().acts.lies.told(&lie(up), i as u16, now + 0.1);
+            }
+            hear(&mut coop.npcs, now + 0.2, 0, None);
+            follow_falls(&mut g, &mut coop, now + 0.2);
+            if i == 3 {
+                coop.npcs.get_mut(&EDE).unwrap().acts.lies.told(&lie(true), 3, now + 0.3);
+                follow_falls(&mut g, &mut coop, now + 0.3);
+            }
+            let k = g.knockout(id).unwrap();
+            let up = host.unwrap_or(local);
+            assert_eq!((k.facing_up, k.left_up), (Some(up), Some(!up)));
+            assert_eq!(crate::knockouts::getup_side(&g, id, Some(local)), usize::from(!up));
+            g.finish_getting_up(id);
         }
     }
 

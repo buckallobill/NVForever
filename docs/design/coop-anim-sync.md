@@ -176,13 +176,15 @@ these go in one.
   poses. After a rise or repeat push, a tracked copy checks an ambiguous whole pose against
   the new resting pelvis within the same 10 units and 15° when the host sends this tag.
   A death has its own whole pose.
-- **Getting up** it starts where it lies here and on the side it lies on here: the clip has to
-  fit the body on the screen. The way to the host's place and heading goes over the last 60 % of
+- **Getting up** [design] the guest takes each known side from the latest fresh lie when
+  the host clears KNOCKED. A missing side stays local. A later packet cannot change the clip.
+  The clip starts over the local pelvis. If the face differs, the pelvis turns from its last
+  drawn orientation into the clip over at most 0.3 s. The move to the host takes the last 60 % of
   the clip, when it rises. The turn continues in the same direction across a half turn.
   More than 256 units away horizontally or at least 48 units away vertically, it goes
   straight to the host's place once that part of the clip starts.
 - The log of a guest says at each get-up how far off the body lay, how it was turned, and which
-  side was up in both games.
+  side was chosen and last reported.
 - **A peer without the tag** skips it. One without the lane is sent no acts. The falling copy
   gets no steering from this tag. Whole resting poses still travel on the reliable stream.
 
@@ -235,5 +237,4 @@ and heading during the rising part of the clip.
 An NPC that fights a guest away from the host (`far_combat.rs`) is not drawn on
 the host, so there is no clip to tell and its copy plays its own; and the timing within an
 automatic weapon's burst. A knocked-down body's limbs lie as they fell in each game until it is
-at rest and out of sight, and one that lies on its other side on a guest stays on it while it
-is seen.
+at rest and out of sight or begins to get up.

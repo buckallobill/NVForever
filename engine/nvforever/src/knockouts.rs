@@ -119,12 +119,12 @@ enum Phase {
     Down,
     /// Its get-up clip starts (`until`: ends) and is to be laid over its ragdoll, whose
     /// pelvis and head were there (world space).
-    Align { lay: (Vec3, Vec3), clip: Arc<BoundClip>, until: f32 },
+    Align { lay: (Vec3, Vec3), clip: Arc<BoundClip>, until: f32, turn_over: bool },
     /// The clip plays until then (`Time::elapsed_secs`); the actor stands where it was
     /// put to start it (`at`, turned to `heading`) and must not be moved by anything until
     /// the end, but for a co-op guest's ([`KnockedOut::rising`]). Its body began `lift` over (or under) the ground its feet come to ([`KnockedOut::lift`]);
     /// the clip takes `length` seconds.
-    Rising { until: f32, at: Vec3, heading: f32, lift: f32, length: f32 },
+    Rising { until: f32, at: Vec3, heading: f32, lift: f32, length: f32, roll: Option<(Entity, Quat)> },
 }
 
 /// What [`show_knockouts`] reads of an actor.
@@ -193,6 +193,24 @@ pub(crate) fn left_up(rig: &ActorRig, globals: &Query<&GlobalTransform>) -> Opti
     let g = |n: &str| bone(rig, globals, n).map(|p| Vec3::from(nvf_play::space::to_game(p)));
     let points: Vec<(Vec3, Vec3)> = side_pairs(rig.skel.by_name.keys().map(String::as_str)).iter().filter_map(|(l, r)| Some((g(l)?, g(r)?))).collect();
     left_side_up(&points)
+}
+
+/// Only a guest's NPC can have a side frozen by follow_falls. The host and solo
+/// games, and players, still use the side seen on the bones.
+pub(crate) fn getup_side(game: &fnv_game::Game, id: fnv_sim::FormId, local: Option<bool>) -> usize {
+    let up = if game.coop_guest && !nvf_play::coop_downed::is_player_actor(id.0, game.coop_actors.contains_key(&id)) {
+        game.knockout(id).and_then(|k| k.facing_up).or(local)
+    } else {
+        local
+    };
+    usize::from(up == Some(false))
+}
+
+/// [design] Ease the initial pelvis correction away before the feet move. Use one
+/// fixed arc even when the turn is close to half a revolution.
+fn rolling(offset: Quat, elapsed: f32, length: f32) -> Quat {
+    let u = (elapsed / (length * GAP_FROM).clamp(0.001, 0.3)).clamp(0.0, 1.0);
+    offset.slerp(Quat::IDENTITY, u * u * (3.0 - 2.0 * u))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -327,7 +345,7 @@ fn show_knockouts(
                 // However it lay: its next fall does not start in this pose.
                 ragdolls.rest.remove(&r.0);
                 ragdolls.falling.remove(&r.0);
-                let side = usize::from(ko.face_up == Some(false));
+                let side = getup_side(&rt.game, id, ko.face_up);
                 let clip: Option<Arc<_>> = lo.and_then(|lo| lo.set.getup[side].clone().or_else(|| lo.set.getup[1 - side].clone()));
                 shows.got_up += 1;
                 match (clip, lying) {
@@ -337,7 +355,8 @@ fn show_knockouts(
                         info!("knockout: {:08X} gets up face {} ({:.1} s clip)", r.0, if side == 0 { "up" } else { "down" }, length);
                         shows.clips += 1;
                         commands.entity(e).insert(Dying { clip: Some(clip.clone()), t: 0.0 });
-                        ko.phase = Phase::Align { lay, clip, until: now + length };
+                        let turn_over = side != usize::from(ko.face_up == Some(false)) && lo.is_some_and(|l| l.set.getup[side].is_some());
+                        ko.phase = Phase::Align { lay, clip, until: now + length, turn_over };
                     }
                     _ => {
                         *t = ko.stood;
@@ -415,13 +434,23 @@ fn lay_over(
     time: Res<Time>,
     mut script: Option<ResMut<ScriptState>>,
     (mut phys, mut residents): (Option<ResMut<PhysState>>, Option<ResMut<crate::residents::Residents>>),
-    mut rising: Query<(Entity, &RefVisual, &ActorRig, &BlendPlayer, &mut KnockedOut)>,
+    mut rising: Query<(Entity, &RefVisual, &ActorRig, &mut BlendPlayer, &mut KnockedOut)>,
     mut transforms: Query<&mut Transform>,
     globals: Query<&GlobalTransform>,
     parents: Query<&ChildOf>,
 ) {
-    for (e, r, rig, player, mut ko) in &mut rising {
-        let Phase::Align { lay, clip, .. } = &ko.phase else { continue };
+    for (e, r, rig, mut player, mut ko) in &mut rising {
+        if let Phase::Rising { roll: Some((bone, offset)), until, length, .. } = ko.phase {
+            let elapsed = time.elapsed_secs() - (until - length);
+            if elapsed < (length * GAP_FROM).min(0.3) {
+                if let Ok(mut t) = transforms.get_mut(bone) {
+                    player.forget_pose(); // Sample a clean pose even on a paused frame.
+                    t.rotation = rolling(offset, elapsed, length) * t.rotation;
+                }
+            }
+            continue;
+        }
+        let Phase::Align { lay, clip, turn_over, .. } = &ko.phase else { continue };
         if !player.layers[0].as_ref().is_some_and(|l| Arc::ptr_eq(&l.clip, clip)) {
             continue;
         }
@@ -485,7 +514,23 @@ fn lay_over(
         if let Ok(mut root) = transforms.get_mut(e) {
             *root = t;
         }
-        ko.phase = Phase::Rising { until: time.elapsed_secs() + length, at: t.translation, heading: crate::nav::tr_heading(&t), lift, length };
+        // Globals still show the last ragdoll. Express its pelvis rotation under
+        // the newly aligned parent, leaving the clip's pelvis position alone.
+        let roll = turn_over.then(|| {
+            let bone = *rig.nodes.get(*rig.skel.by_name.get("Bip01 Pelvis")?)?;
+            let parent = parents.get(bone).ok()?.parent();
+            let base = world * t.compute_affine() * under(parent, e, &transforms, &parents)?;
+            let (_, from, _) = (base.inverse() * globals.get(bone).ok()?.affine()).to_scale_rotation_translation();
+            let mut pelvis = transforms.get_mut(bone).ok()?;
+            let offset = (from * pelvis.rotation.inverse()).normalize();
+            if !offset.is_finite() {
+                return None;
+            }
+            player.forget_pose();
+            pelvis.rotation = offset * pelvis.rotation;
+            Some((bone, offset))
+        }).flatten();
+        ko.phase = Phase::Rising { until: time.elapsed_secs() + length, at: t.translation, heading: crate::nav::tr_heading(&t), lift, length, roll };
     }
 }
 
@@ -609,7 +654,7 @@ mod got_up_tests {
     fn the_height_goes_over_while_the_clip_plays() {
         let length = 2.4;
         let ko = |phase| KnockedOut { stood: Transform::IDENTITY, face_up: None, left_up: None, phase };
-        let rising = ko(Phase::Rising { until: 10.0 + length, at: Vec3::ZERO, heading: 0.0, lift: 20.0, length });
+        let rising = ko(Phase::Rising { until: 10.0 + length, at: Vec3::ZERO, heading: 0.0, lift: 20.0, length, roll: None });
         assert_eq!((rising.lift(10.0), rising.lift(10.0 + length), rising.lift(11.0 + length)), (20.0, 0.0, 0.0));
         let steps: Vec<f32> = (0..=60).map(|i| rising.lift(10.0 + length * i as f32 / 60.0)).collect();
         assert!(steps.windows(2).all(|w| w[0] >= w[1] && w[0] - w[1] < 0.6), "{steps:?}");
@@ -621,7 +666,7 @@ mod got_up_tests {
     #[test]
     fn the_way_to_the_hosts_place_is_gone_when_the_clip_ends() {
         let length = 2.0;
-        let ko = KnockedOut { stood: Transform::IDENTITY, face_up: None, left_up: None, phase: Phase::Rising { until: 10.0 + length, at: Vec3::new(1.0, 2.0, 3.0), heading: 0.5, lift: 0.0, length } };
+        let ko = KnockedOut { stood: Transform::IDENTITY, face_up: None, left_up: None, phase: Phase::Rising { until: 10.0 + length, at: Vec3::new(1.0, 2.0, 3.0), heading: 0.5, lift: 0.0, length, roll: None } };
         let left = |t: f32| ko.rising(10.0 + t).map(|(at, heading, left)| {
             assert_eq!((at, heading), ([1.0, 2.0, 3.0], 0.5));
             left
@@ -688,7 +733,7 @@ mod lay_over_tests {
         let to_world = |v: Vec3| place.transform_point(v);
         let lay = (to_world(Vec3::new(120.0, -160.0, 39.0)), to_world(Vec3::new(175.0, -160.0, 41.0)));
         let player = BlendPlayer::new(vec![e, hips, head], Arc::new(vec![Transform::IDENTITY; 3]));
-        let ko = KnockedOut { stood: Transform::from_xyz(100.0, 40.0, 30.0), face_up: None, left_up: None, phase: Phase::Align { lay, clip: clip.clone(), until: 1.0 } };
+        let ko = KnockedOut { stood: Transform::from_xyz(100.0, 40.0, 30.0), face_up: None, left_up: None, phase: Phase::Align { lay, clip: clip.clone(), until: 1.0, turn_over: false } };
         world.entity_mut(e).insert((RefVisual(7), rig, player, ko));
 
         world.run_system_once(lay_over).unwrap();
@@ -709,6 +754,15 @@ mod lay_over_tests {
 #[cfg(test)]
 mod side_tests {
     use super::*;
+
+    #[test]
+    fn a_turn_over_starts_as_drawn_and_ends_before_the_move() {
+        let offset = Quat::from_rotation_y(3.1);
+        assert!(rolling(offset, 0.0, 2.0).angle_between(offset) < 0.001);
+        assert!((rolling(offset, 0.15, 2.0).angle_between(Quat::IDENTITY) - 1.55).abs() < 0.001);
+        assert!(rolling(offset, 0.3, 2.0).angle_between(Quat::IDENTITY) < 0.001);
+        assert!(rolling(offset, 0.1, 0.25).angle_between(Quat::IDENTITY) < 0.001);
+    }
 
     #[test]
     fn side_pairs_match_left_and_right_bones() {

@@ -9,8 +9,8 @@
 //!   (`fnv_phys::PhysWorld::steer_ragdoll`), the limbs left free. A body that lies in sight
 //!   is left as it lies. One nobody sees, or that lay before this player came, is moved
 //!   there as one piece, unless the host's whole pose comes (`replication::corpses_in`).
-//! - **Getting up** the guest's copy starts where it lies here, on the side it lies on here,
-//!   and the way to the host's place goes while it rises (`KnockedOut::rising`).
+//! - **Getting up** the copy starts where it lies here, with the host's side if known at
+//!   the rise. The way to the host's place goes while it rises (`KnockedOut::rising`).
 //!
 //! Without the act (an older host or guest) a copy lies where its own fall took it, as
 //! before.
@@ -345,6 +345,17 @@ impl Heard {
         (now - at <= STATE_LOST && *at >= since - HOLD).then_some((*at, trunk, lie))
     }
 
+    /// [design] Freeze the side before the rise retires the samples. A moving body's
+    /// side ages as quickly as its steering target. Either check can be unknown.
+    pub(super) fn get_up(&self, k: &mut fnv_game::unconscious::KnockOut, fall: Option<&Fall>, time: f64, now: f32) {
+        let since = fall.filter(|f| f.began == k.at).map_or(now - (time - k.at) as f32, |f| f.since);
+        let Some((at, _, lie)) = self.newest(since, now) else { return };
+        if lie.at_rest || now - at <= HOLD {
+            k.facing_up = lie.face_up.or(k.facing_up);
+            k.left_up = lie.left_up.or(k.left_up);
+        }
+    }
+
     /// Where it lies, once it does: at rest, or hardly moving.
     fn lies(&self, since: f32, now: f32) -> Option<Lie> {
         let (at, trunk, lie) = self.newest(since, now)?;
@@ -505,14 +516,12 @@ pub(super) fn lies_in(mut coop: ResMut<Coop>, mut ragdolls: ResMut<Ragdolls>, mu
         // Getting up (the dead stay as they lie): how well the two fit.
         let up = rt.game.knockout(FormId(r)).filter(|k| !k.lying() && !rt.game.is_dead(FormId(r)));
         if let (Some(k), Some((_, own)), Some((_, there, lie))) = (up, fall.own.back(), npcs.get(&r).and_then(|t| t.acts.lies.newest(fall.since, now))) {
-            let other = k.facing_up.zip(lie.face_up).is_some_and(|(here, there)| here != there);
             info!(
-                "co-op: {r:08X} gets up {:.0} units from where it does on the host, turned {:.0}° from it, face {} here and {} there{}",
+                "co-op: {r:08X} gets up {:.0} units from where it does on the host, turned {:.0}° from it, face {} chosen and {} told",
                 own.at.truncate().distance(there.at.truncate()),
                 heading_gap(own.pelvis, there.pelvis).to_degrees(),
                 side(k.facing_up),
                 side(lie.face_up),
-                if other { ": on its other side" } else { "" }
             );
         }
         // The next fall is not steered to where this one lay.
@@ -734,6 +743,27 @@ mod tests {
         assert_eq!(c.next(2.5, true, true), None, "nothing to play");
         assert!(!c.had_throw(0.0));
         assert!(acts::CopyActs::default().lies.lies(0.0, 2.5).is_none());
+    }
+
+    #[test]
+    fn only_fresh_known_sides_replace_the_local_ones() {
+        use fnv_game::unconscious::{Cause, KnockOut};
+        let local = KnockOut {
+            cause: Cause::KnockedDown, at: 1.0, facing_up: Some(false), left_up: Some(true),
+            held: false, rising: Some(2.0), pushed: false, shove: None,
+        };
+        let mut heard = Heard::default();
+        let rest = Lie { face_up: None, left_up: Some(false), ..lie([0.0; 3], Quat::IDENTITY, true) };
+        heard.told(&rest, 1, 1.5);
+        let mut k = local;
+        heard.get_up(&mut k, None, 2.0, 2.0);
+        assert_eq!((k.facing_up, k.left_up), (Some(false), Some(false)));
+        let mut k = local;
+        heard.get_up(&mut k, None, 6.0, 6.0);
+        assert_eq!(k, local, "expired rest");
+        heard.told(&lie([0.0; 3], Quat::IDENTITY, false), 2, 6.0);
+        heard.get_up(&mut k, None, 6.5, 6.5);
+        assert_eq!(k, local, "old moving sample");
     }
 
     #[test]
