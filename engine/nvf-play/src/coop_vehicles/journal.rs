@@ -42,7 +42,7 @@ pub struct Proposal {
 
 impl Proposal {
     fn valid(&self) -> bool {
-        self.base.0 != 0 && !self.base.is_dynamic() && !fnv_save::is_gone(self.base.0)
+        stable_form(self.base)
             && !self.car.is_empty() && self.car.len() <= 2 * KEY_MAX + 16
             && (1..=TRANSFER_MAX).contains(&self.count) && self.store.is_none_or(valid_extra)
     }
@@ -53,10 +53,15 @@ impl Proposal {
     }
 }
 
+// Runtime bindings are local to a game. A retained row cannot follow a rebind.
+fn stable_form(id: FormId) -> bool {
+    id.0 != 0 && !id.is_dynamic() && !fnv_save::is_gone(id.0) && !fnv_save::is_codemod_runtime_form(id.0)
+}
+
 fn valid_extra(e: Extra) -> bool {
     !e.live && !e.equipped && e.mods <= 7
         && e.condition.is_none_or(|c| c.is_finite() && (0.0..=1.0).contains(&c))
-        && e.owner.is_none_or(|id| id.0 != 0 && !id.is_dynamic() && !fnv_save::is_gone(id.0))
+        && e.owner.is_none_or(stable_form)
 }
 
 fn valid_groups(groups: &[(Extra, i32)]) -> bool {
@@ -1264,6 +1269,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn runtime_items_and_owners_never_enter_a_replayable_transfer() {
+        let runtime = FormId(fnv_save::CODEMOD_RUNTIME_FORM_BASE);
+        let extra = Extra { owner: Some(runtime), ..worn() };
+        for proposal in [
+            Proposal { base: runtime, ..ask(false) },
+            Proposal { store: Some(extra), ..ask(true) },
+        ] {
+            let msg = Msg::Journal(Packet::Ask(ID, proposal.clone()));
+            assert!(Msg::decode(&msg.encode()).is_none());
+            let mut row = Row::new(ID, proposal, None);
+            row.step = Step::Accepted;
+            row.ticket = 1;
+            assert!(restored(&serde_json::json!([row])).rows.is_empty());
+        }
+        let mut trunk = Inventory::new();
+        trunk.add_extra(ITEM, 1, extra);
+        assert!(withdraw(&mut trunk, &ask(false)).is_empty());
+        assert_eq!(trunk.count(ITEM), 1);
+        assert!(ask(true).valid());
     }
 
     #[test]
