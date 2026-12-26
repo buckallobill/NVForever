@@ -90,7 +90,9 @@ impl PhysWorld {
 
     /// A [`Self::set_ref_no_step`] body is within `radius` of the way `from` - `to`.
     pub(crate) fn no_step_near(&self, from: [f32; 3], to: [f32; 3], radius: f32, height: f32) -> bool {
-        self.npc_obstacles.iter().any(|o| o.no_step && o.enabled && o.footprint.blocks(from, to, radius, height))
+        // Beside it already counts on the way out too: that can lead into another part of it.
+        self.npc_obstacles.iter().any(|o| o.no_step && o.enabled
+            && (o.footprint.blocks(from, from, radius, height) || o.footprint.blocks(from, to, radius, height)))
     }
 
     pub(crate) fn no_step_hit(&self, hit: ColliderHandle) -> bool {
@@ -222,6 +224,22 @@ mod tests {
     }
 
     #[test]
+    fn leaving_the_compound_bounds_can_still_meet_a_low_part() {
+        let mut w = PhysWorld::new(PhysParams::default());
+        assert!(w.add_static_box(1, [0., 0., -10.], [500., 500., 10.]));
+        assert!(w.add_kinematic_boxes(2, [0.; 3], &[
+            ([-100., 0., 8.], [30., 200., 8.]),
+            ([100., 0., 8.], [30., 200., 8.]),
+        ]));
+        w.track_npc_obstacle_ref(2);
+        w.set_ref_no_step(2, true);
+        let start = [55., 0., 1.];
+        assert!(w.no_step_near(start, [57., 0., 1.], 44.5, CharacterParams::default().height));
+        let (z, end) = run(&mut w, start, [120., 0.]);
+        assert!(z.iter().all(|&h| h < 5.) && end[0] < 70., "{end:?}");
+    }
+
+    #[test]
     fn nobody_steps_up_a_no_step_body() {
         // Head on and beside the middle, walking and running: from the front it stays down.
         for speed in [90.0, 300.0] {
@@ -231,6 +249,9 @@ mod tests {
                 let (z, feet) = run(&mut w, [0.0, y, 1.0], [speed, 0.0]);
                 assert!(z.iter().all(|&z| z < 5.0), "{speed} {y}: up to {}", z.iter().fold(0.0f32, |a, &b| a.max(b)));
                 assert!(feet[0] > 40.0, "{speed} {y}: it reached the wheel, {feet:?}");
+                if y == 0.0 {
+                    assert!(feet[0] < 73.0, "{speed}: crossed the wheel, {feet:?}");
+                }
             }
         }
         // From either side, slanting along it: it slides past its end and does not climb.
