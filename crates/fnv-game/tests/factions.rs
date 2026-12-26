@@ -93,6 +93,7 @@ const GANGER_B_REF: u32 = 0x32C;
 const COWARD_REF: u32 = 0x32D;
 const LURKER_REF: u32 = 0x32E;
 const NAMELESS_REF: u32 = 0x32F;
+const GUEST_REF: u32 = 0x330;
 /// Sixteen references of the creature whose template list holds a wolf and a rat.
 const MIXED_REFS: std::ops::Range<u32> = 0x340..0x350;
 const PLAYER: u32 = 0x14;
@@ -247,6 +248,7 @@ fn plugin_bytes() -> Vec<u8> {
         placed(b"ACRE", COWARD_REF, COWARD),
         placed(b"ACRE", LURKER_REF, LURKER),
         placed(b"ACRE", NAMELESS_REF, NAMELESS),
+        placed(b"ACHR", GUEST_REF, LOAFER),
         placed(b"ACRE", HOUND_REF, HOUND),
     ]
     .concat();
@@ -570,7 +572,7 @@ fn the_package_list_comes_from_the_same_source() {
 /// Every placed actor of the cell but `keep` stands 50,000 units off: alarms reach the
 /// loaded cells' actors too, not only those measured (`Game::raise_alarms`).
 fn only_near(g: &mut Game, keep: &[u32]) {
-    let all = (LEADER_REF..=NAMELESS_REF).chain(MIXED_REFS);
+    let all = (LEADER_REF..=GUEST_REF).chain(MIXED_REFS);
     for r in all.filter(|r| !keep.contains(r)) {
         g.world.get(FormId(r)).unwrap().pos = [50_000.0, 0.0, 0.0];
     }
@@ -2124,6 +2126,218 @@ fn a_companion_is_not_taken_for_the_attacker_in_a_scripted_fight() {
     assert!(!g.would_attack(helper, mate) && !g.would_attack(helper, FormId::PLAYER_REF));
     g.hurt_by(own, mate, [100.0, 0.0, 0.0]);
     assert!(!g.unprovoked_scripted_fight(own, mate));
+}
+
+#[test]
+fn allies_stay_out_of_a_scripted_fight_against_a_guest_the_guest_did_not_provoke() {
+    let f = fixture();
+    let mut g = game(&f);
+    let (own, helper, guest) = (FormId(OWN_REF), FormId(HELPER_REF), FormId(GUEST_REF));
+    only_near(&mut g, &[OWN_REF, HELPER_REF, GUEST_REF]);
+    g.coop_actors.insert(guest, "P2".into());
+    g.start_combat(own, FormId::PLAYER_REF);
+    g.awareness.actors.get_mut(&own).unwrap().targets.clear();
+    fighting(&mut g, OWN_REF, GUEST_REF);
+    assert!(g.unprovoked_scripted_fight(own, guest));
+    g.detection.pairs.insert((helper, own), (Detection { value: 5.0, band: Band::Detected, ..Default::default() }, g.time));
+    assert_eq!(g.call_allies(), 0);
+    assert!(!g.would_attack(helper, guest));
+
+    g.attacked_by(own, guest);
+    assert!(g.hurt_by(own, guest, [0.0; 3]));
+    assert!(!g.unprovoked_scripted_fight(own, guest));
+    assert_eq!(g.call_allies(), 1);
+    assert!(g.would_attack(helper, guest));
+}
+
+#[test]
+fn allies_stay_out_when_start_combat_targets_the_guest_directly() {
+    let f = fixture();
+    let mut g = game(&f);
+    let (own, helper, guest) = (FormId(OWN_REF), FormId(HELPER_REF), FormId(GUEST_REF));
+    only_near(&mut g, &[OWN_REF, HELPER_REF, GUEST_REF]);
+    g.coop_actors.insert(guest, String::new());
+    assert!(g.start_combat(own, guest));
+    assert!(!g.awareness.forced.contains(&(own, FormId::PLAYER_REF)));
+    assert!(g.would_attack(own, guest));
+    g.detection.pairs.insert((helper, own), (Detection { value: 5.0, band: Band::Detected, ..Default::default() }, g.time));
+
+    assert!(g.unprovoked_scripted_fight(own, guest));
+    assert_eq!(g.call_allies(), 0);
+    assert!(!g.would_attack(helper, guest));
+}
+
+#[test]
+fn a_scripted_fight_uses_the_guests_own_faction_disguise() {
+    let mut f = fixture();
+    let (gear, _, enemy) = fnv_game::coop_disguises::FACTION_OUTFITS[0];
+    let outfit = FormId(0x8800);
+    f.data.form_lists.insert(gear, vec![outfit]);
+    f.data.faction_reactions.entry(FormId(RATS)).or_default().push((enemy, 1));
+
+    let mut g = game(&f);
+    let (own, player, guest) = (FormId(OWN_REF), FormId::PLAYER_REF, FormId(GUEST_REF));
+    const SET_AV: u16 = 0x100F;
+    call(&mut g, SET_AV, OWN_REF, &[ArgValue::Enum(av::AGGRESSION), ArgValue::Value(Value::Num(1.0))]);
+    g.coop_actors.insert(guest, String::new());
+    g.coop_standing.on = true;
+    g.coop_standing.worn.insert(guest, vec![outfit]);
+    assert!(!g.would_attack(own, player));
+    assert!(g.would_attack(own, guest), "the outfit marks the guest as an enemy");
+
+    assert!(g.start_combat(own, player));
+    g.awareness.actors.get_mut(&own).unwrap().targets.clear();
+    fighting(&mut g, OWN_REF, GUEST_REF);
+    assert!(!g.unprovoked_scripted_fight(own, guest));
+    assert!(g.unprovoked_scripted_fight(own, player));
+
+    g.coop_standing.worn.remove(&guest);
+    assert!(g.unprovoked_scripted_fight(own, guest));
+    assert!(g.would_attack(own, guest), "the script order still holds");
+}
+
+/// `own` measured the guest's stand-in once more: detected.
+fn sees_guest(g: &mut Game, own: FormId) {
+    let det = Detection { value: 50.0, band: Band::Detected, ..Default::default() };
+    g.detection.pairs.insert((own, FormId(GUEST_REF)), (det, g.time));
+    g.observe_threat(own, FormId(GUEST_REF), &det, [500.0, 0.0, 0.0]);
+}
+
+/// `own` given StartCombat on the guest's stand-in (`direct`) or on the player, in a co-op
+/// game, its ally watching it or only near it.
+fn scripted_fight_in_coop(g: &mut Game, direct: bool, watched: bool) -> (FormId, FormId, FormId) {
+    let (own, helper, guest) = (FormId(OWN_REF), FormId(HELPER_REF), FormId(GUEST_REF));
+    only_near(g, &[OWN_REF, HELPER_REF, GUEST_REF]);
+    g.coop_actors.insert(guest, String::new());
+    g.start_combat(own, if direct { guest } else { FormId::PLAYER_REF });
+    if watched {
+        g.detection.pairs.insert((helper, own), (Detection { value: 5.0, band: Band::Detected, ..Default::default() }, g.time));
+    }
+    (own, helper, guest)
+}
+
+#[test]
+fn allies_join_a_scripted_fight_against_the_guest_the_fighter_detects() {
+    // #9901's rule for a guest: its own detection counts, whether the order names the
+    // guest or the player, and the player it has not detected is left alone.
+    for (direct, watched) in [(true, true), (true, false), (false, true), (false, false)] {
+        let f = fixture();
+        let mut g = game(&f);
+        let (own, helper, guest) = scripted_fight_in_coop(&mut g, direct, watched);
+        assert_eq!(round(&mut g), 0, "direct {direct}, watched {watched}");
+        g.tick();
+        assert_eq!(round(&mut g), 0);
+        assert!(g.unprovoked_scripted_fight(own, guest) && !g.would_attack(helper, guest));
+        sees_guest(&mut g, own);
+        assert!(!g.unprovoked_scripted_fight(own, guest));
+        assert_eq!(g.unprovoked_scripted_fight(own, FormId::PLAYER_REF), !direct);
+        assert_eq!(round(&mut g), 1, "direct {direct}, watched {watched}");
+        assert!(g.would_attack(helper, guest) && !g.would_attack(helper, FormId::PLAYER_REF));
+        assert_eq!(round(&mut g), 0);
+        // A fight begun anew starts from nothing for the guest too.
+        g.stop_combat(own);
+        g.start_combat(own, if direct { guest } else { FormId::PLAYER_REF });
+        assert!(g.unprovoked_scripted_fight(own, guest));
+    }
+}
+
+#[test]
+fn a_scripted_fighter_sends_an_alarm_for_each_player_it_detects() {
+    // The guest first: the alarm about the player still waits for the player.
+    let f = fixture();
+    let mut g = game(&f);
+    let (own, _, guest) = scripted_fight_in_coop(&mut g, false, false);
+    let player = FormId::PLAYER_REF;
+    g.tick();
+    assert_eq!(round(&mut g), 0);
+    sees_guest(&mut g, own);
+    assert_eq!(round(&mut g), 1);
+    assert_eq!(g.provocations.held_alarms.iter().copied().collect::<Vec<_>>(), [(own, player)]);
+    measured(&mut g, own, Band::Detected);
+    round(&mut g);
+    assert!(g.provocations.held_alarms.is_empty());
+
+    // The player first: the guest has one when it is detected, and only then.
+    let mut g = game(&f);
+    let (own, _, guest_too) = scripted_fight_in_coop(&mut g, false, false);
+    assert_eq!(guest, guest_too);
+    g.tick();
+    assert_eq!(round(&mut g), 0);
+    measured(&mut g, own, Band::Detected);
+    assert_eq!(round(&mut g), 1);
+    assert!(g.provocations.held_alarms.is_empty());
+    sees_guest(&mut g, own);
+    assert!(g.provocations.held_alarms.contains(&(own, guest)));
+    round(&mut g);
+    assert!(g.provocations.held_alarms.is_empty());
+    sees_guest(&mut g, own);
+    assert!(g.provocations.held_alarms.is_empty(), "once for each player");
+}
+
+#[test]
+fn a_new_order_forgets_a_guest_who_left() {
+    let f = fixture();
+    let mut g = game(&f);
+    let (own, _, guest) = scripted_fight_in_coop(&mut g, false, false);
+    g.tick();
+    sees_guest(&mut g, own);
+    assert!(!g.unprovoked_scripted_fight(own, guest));
+    g.coop_actors.remove(&guest);
+    assert!(g.provocations.held_alarms.contains(&(own, guest)));
+    g.provocations.held_alarms.insert((own, FormId::PLAYER_REF));
+    g.forget_guest_detection(guest);
+    assert!(!g.provocations.held_alarms.contains(&(own, guest)));
+    assert!(g.provocations.held_alarms.contains(&(own, FormId::PLAYER_REF)));
+    assert!(!g.awareness.found_out.contains(&(own, guest)));
+    g.stop_combat(own);
+    g.start_combat(own, FormId::PLAYER_REF);
+    g.coop_actors.insert(guest, String::new());
+    assert!(g.unprovoked_scripted_fight(own, guest));
+}
+
+#[test]
+fn a_scripted_fighter_on_the_player_does_not_find_a_guest_out_by_detecting_the_player() {
+    let f = fixture();
+    let mut g = game(&f);
+    let (own, _, guest) = scripted_fight_in_coop(&mut g, false, true);
+    g.tick();
+    measured(&mut g, own, Band::Detected);
+    assert!(!g.unprovoked_scripted_fight(own, FormId::PLAYER_REF));
+    assert!(g.unprovoked_scripted_fight(own, guest));
+}
+
+#[test]
+fn a_scripted_fighter_sent_off_by_its_script_leaves_a_guest_alone_too() {
+    // The Silver Rush intro's customer with a guest in the shop (#8571, #9901).
+    use fnv_game::package::{flags, PackageDef, PackageType};
+    const OUT_PACK: u32 = 0x8F6;
+    for direct in [true, false] {
+        let mut f = fixture();
+        f.data.package_defs.insert(FormId(OUT_PACK), PackageDef { ty: PackageType::Travel, flags: flags::CONTINUE_DURING_COMBAT, ..Default::default() });
+        let mut g = game(&f);
+        let (own, helper, guest) = scripted_fight_in_coop(&mut g, direct, true);
+        g.tick();
+        call(&mut g, ADD_SCRIPT_PACKAGE, OWN_REF, &[form(OUT_PACK)]);
+        sees_guest(&mut g, own);
+        assert_eq!(round(&mut g), 0, "direct {direct}");
+        g.time += 0.11;
+        g.tick();
+        assert_eq!(g.awareness.state(own), State::Normal, "direct {direct}");
+        assert!(!g.would_attack(own, guest) && !g.would_attack(helper, guest));
+
+        // The guest hit it: it stays in its fight.
+        let mut g = game(&f);
+        let (own, helper, guest) = scripted_fight_in_coop(&mut g, direct, true);
+        g.tick();
+        call(&mut g, ADD_SCRIPT_PACKAGE, OWN_REF, &[form(OUT_PACK)]);
+        g.attacked_by(own, guest);
+        assert!(g.hurt_by(own, guest, [500.0, 0.0, 0.0]));
+        g.time += 0.11;
+        g.tick();
+        assert!(g.awareness.state(own).in_combat());
+        assert_eq!(round(&mut g), 1);
+        assert!(g.would_attack(helper, guest));
+    }
 }
 
 #[test]

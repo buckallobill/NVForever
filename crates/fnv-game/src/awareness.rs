@@ -885,7 +885,8 @@ pub struct Awarenesses {
     /// Pairs of `forced` where a measurement had the actor detect its target since the
     /// order: the band StartCombat writes itself does not count
     /// ([`Game::unprovoked_scripted_fight`], #9901). Not saved: the next round of
-    /// measurements after a load finds it again.
+    /// measurements after a load finds it again. An order on the player covers the guests'
+    /// stand-ins, each with an entry of its own [design, #8571].
     pub found_out: std::collections::BTreeSet<(FormId, FormId)>,
     /// Actors that ran out of a fight a script gave them against the player, and when,
     /// until they next detect the player: for the log only
@@ -1151,14 +1152,15 @@ impl Game<'_> {
         if let Some(&h) = self.detection_round.as_ref().and_then(|r| r.hostile.as_ref()?.get(&(actor, other))) {
             return h;
         }
-        let h = self.hostile_to_now(actor, other);
+        let h = self.hostile_to_now(actor, other, true);
         if let Some(kept) = self.detection_round.as_mut().and_then(|r| r.hostile.as_mut()) {
             kept.insert((actor, other), h);
         }
         h
     }
 
-    fn hostile_to_now(&mut self, actor: FormId, other: FormId) -> bool {
+    /// [`Game::hostile_to`] worked out now; `forced` false leaves StartCombat's orders out.
+    fn hostile_to_now(&mut self, actor: FormId, other: FormId, forced: bool) -> bool {
         // What the rule reads that is looked up with `&mut`: both actors' Aggression (the
         // rule asks it of `actor`, and of `other` when it asks how `other` stands towards
         // the player), and in a round their kinship facts, kept for it.
@@ -1166,7 +1168,7 @@ impl Game<'_> {
         self.keep_kin_facts(actor);
         self.keep_kin_facts(other);
         let aggression = |r: FormId| (r == actor).then_some(of_actor).or((r == other).then_some(of_other));
-        self.hostility(actor, other, &aggression).is_some_and(Hostile::is)
+        self.hostility_as(actor, other, &aggression, forced).is_some_and(Hostile::is)
     }
 
     /// Why `actor` would attack `other` now, for the log ([`Hostile`]); `None` when it
@@ -1364,7 +1366,7 @@ impl Game<'_> {
         // (`crate::coop`) [design]; with shared faction standing, through its own
         // disguises (`crate::coop_standing`).
         if self.is_coop_actor(other) {
-            return self.hostility_wearing(actor, FormId::PLAYER_REF, aggression, true, self.standing_lens(other));
+            return self.hostility_wearing(actor, FormId::PLAYER_REF, aggression, forced, self.standing_lens(other));
         }
         // The player's teammates "act and react as if in the player faction for the
         // purposes of combat. Other actors will treat the actor as if he were in the
@@ -1596,7 +1598,7 @@ impl Game<'_> {
     /// detector would attack the target, the measurement feeds its detection state.
     /// What others do is no threat; a target it no longer would attack is forgotten.
     pub fn observe_threat(&mut self, detector: FormId, target: FormId, det: &Detection, at: [f32; 3]) {
-        if target == FormId::PLAYER_REF && det.band == Band::Detected {
+        if self.as_player(target) == FormId::PLAYER_REF && det.band == Band::Detected {
             if let Some(left) = self.awareness.ran_out.remove(&detector) {
                 self.provocations.notes.push(crate::provocation::Note::RunawaySees { actor: detector, after: self.time - left });
             }
@@ -1674,8 +1676,10 @@ impl Game<'_> {
         let a = self.awareness.actors.entry(detector).or_default();
         a.at = me.or(a.at);
         a.observe(target, det, at, now, &t);
-        if det.band == Band::Detected && self.awareness.forced.contains(&(detector, target)) {
-            self.awareness.found_out.insert((detector, target));
+        if det.band == Band::Detected && self.ordered_against(detector, target) && self.awareness.found_out.insert((detector, target)) && self.is_coop_actor(target) {
+            // Each player is found out by itself, so a guest gets an alarm of its own, sent as
+            // one held back is; the one about the player waits on for the player [design, #8571].
+            self.provocations.held_alarms.insert((detector, target));
         }
     }
 
@@ -2688,6 +2692,12 @@ impl Game<'_> {
             // first still holds changes nothing.
             if self.awareness.forced.insert((actor, target)) {
                 self.awareness.found_out.remove(&(actor, target));
+                if target == FormId::PLAYER_REF {
+                    // The order covers the guests' stand-ins too, but for one with an order
+                    // of its own [design, #8571].
+                    let forced = &self.awareness.forced;
+                    self.awareness.found_out.retain(|&(by, of)| by != actor || forced.contains(&(by, of)));
+                }
             }
             a.targets.insert(target, Target { band: Band::Detected, value: STARTED_VALUE, at, detected: Some(now), hidden_since: None });
             a.scripted.insert(target);
@@ -2734,33 +2744,63 @@ impl Game<'_> {
     /// ([`Game::runs_out_of_its_fight`], as they do the Silver Rush customer) [design]. The
     /// player's teammates count as the player here: the actor is after them only because
     /// of its order, unless one of them hit it [design].
+    ///
+    /// Co-op [design, #8571]: a guest's stand-in counts as the player too, as the players
+    /// are one side. The order may name the player or, in a co-op encounter, the stand-in
+    /// itself. A stand-in is found out by itself: the actor's allies join against the one
+    /// player it has detected and not yet against the others.
     pub fn unprovoked_scripted_fight(&mut self, actor: FormId, foe: FormId) -> bool {
         if !self.only_a_script_set_it_on(actor, foe) {
             return false;
         }
-        let met = self.fighting.contains(&actor) && self.awareness.found_out.contains(&(actor, FormId::PLAYER_REF));
+        let met = self.fighting.contains(&actor) && self.awareness.found_out.contains(&(actor, self.player_meant(foe)));
         !met || self.runs_out_of_its_fight(actor)
     }
 
-    /// Whether `actor`'s only reason to fight `foe` (the player, or a teammate of the
-    /// player's) is a StartCombat on the player: [`Game::unprovoked_scripted_fight`]
-    /// without the question whether it has detected the player.
+    /// The player that `foe` stands for in a scripted fight: a guest's stand-in for its own
+    /// player, anybody else (the player, its teammates) for the player.
+    fn player_meant(&self, foe: FormId) -> FormId {
+        if self.is_coop_actor(foe) {
+            foe
+        } else {
+            FormId::PLAYER_REF
+        }
+    }
+
+    /// A departed stand-in can neither be detected nor raise a deferred alarm.
+    pub fn forget_guest_detection(&mut self, guest: FormId) {
+        self.awareness.found_out.retain(|&(_, of)| of != guest);
+        self.provocations.held_alarms.retain(|&(_, of)| of != guest);
+    }
+
+    /// Whether a StartCombat set `actor` on `player`: the player, or a guest's stand-in,
+    /// which an order on the player covers too (`Game::hostility`).
+    fn ordered_against(&self, actor: FormId, player: FormId) -> bool {
+        self.awareness.forced.contains(&(actor, player)) || (self.is_coop_actor(player) && self.awareness.forced.contains(&(actor, FormId::PLAYER_REF)))
+    }
+
+    /// Whether `by` hit or otherwise provoked `actor`.
+    fn provoked_by(&self, actor: FormId, by: FormId) -> bool {
+        self.provocations.holds(actor, by) || self.awareness.get(actor).is_some_and(|a| a.alarms.iter().any(|x| x.cause == Cause::Hurt && x.owner == by))
+    }
+
+    /// Whether `actor`'s only reason to fight `foe` (the player, a guest's stand-in, or a
+    /// teammate of the player's) is a StartCombat on the player or that stand-in:
+    /// [`Game::unprovoked_scripted_fight`] without the question whether it has detected them.
     fn only_a_script_set_it_on(&mut self, actor: FormId, foe: FormId) -> bool {
-        let player = FormId::PLAYER_REF;
-        let provoked = |g: &Self, by: FormId| {
-            g.provocations.holds(actor, by) || g.awareness.get(actor).is_some_and(|a| a.alarms.iter().any(|x| x.cause == Cause::Hurt && x.owner == by))
-        };
+        let host = FormId::PLAYER_REF;
+        let player = self.player_meant(foe);
         // A dead actor's fight is over; it calls no allies either way.
-        if (foe != player && !self.is_teammate(foe)) || self.is_dead(actor) || !self.awareness.forced.contains(&(actor, player)) || provoked(self, player) {
+        if (foe != player && !self.is_teammate(foe)) || self.is_dead(actor) || !self.ordered_against(actor, player) || self.provoked_by(actor, host) || self.provoked_by(actor, foe) {
             return false;
         }
-        if foe != player && (self.awareness.forced.contains(&(actor, foe)) || provoked(self, foe)) {
+        // A teammate an order names itself.
+        if foe != player && self.awareness.forced.contains(&(actor, foe)) {
             return false;
         }
-        self.awareness.forced.remove(&(actor, player));
-        let own = self.hostile_to_now(actor, player);
-        self.awareness.forced.insert((actor, player));
-        !own
+        // What the actor thinks of this very player without the order: a guest is judged by
+        // its own disguise (`crate::coop_standing`).
+        !self.hostile_to_now(actor, player, false)
     }
 
     /// Whether a script gave `actor` a package that takes it out of its fight: the one
@@ -2813,6 +2853,19 @@ impl Game<'_> {
         over.is_some()
     }
 
+    /// The players `actor` fights by a script's order: the player, and in co-op [design,
+    /// #8571] the guests' stand-ins among its targets, that an order names or that provoked
+    /// it, with the player only when an order names the player too.
+    fn players_fought(&self, actor: FormId) -> Vec<FormId> {
+        let forced = &self.awareness.forced;
+        let targets = self.awareness.get(actor).map(|a| &a.targets);
+        let mut out: Vec<FormId> = self.coop_actors.keys().copied().filter(|g| forced.contains(&(actor, *g)) || targets.is_some_and(|t| t.contains_key(g)) || self.provoked_by(actor, *g)).collect();
+        if out.is_empty() || forced.contains(&(actor, FormId::PLAYER_REF)) {
+            out.push(FormId::PLAYER_REF);
+        }
+        out
+    }
+
     /// Actors a script alone set on the player that run out on a script package going on
     /// during combat ([`Game::runs_out_of_its_fight`]) leave the fight [`SCRIPTED_RUNAWAY_SECONDS`] after it began, with
     /// nobody drawn in [observed: #9901, the Silver Rush intro's customer
@@ -2832,8 +2885,8 @@ impl Game<'_> {
             .collect();
         for actor in due {
             // Only where the player is all it fights: a fight with anybody else goes on.
-            let others = self.awareness.get(actor).is_some_and(|a| a.targets.keys().any(|&t| t != FormId::PLAYER_REF && !self.is_teammate(t)));
-            if others || !self.allies_stay_out(actor, FormId::PLAYER_REF) {
+            let others = self.awareness.get(actor).is_some_and(|a| a.targets.keys().any(|&t| self.as_player(t) != FormId::PLAYER_REF && !self.is_teammate(t)));
+            if others || !self.players_fought(actor).into_iter().all(|p| self.allies_stay_out(actor, p)) {
                 continue;
             }
             let after = self.awareness.get(actor).and_then(|a| a.combat_began).map_or(0.0, |t| now - t);
