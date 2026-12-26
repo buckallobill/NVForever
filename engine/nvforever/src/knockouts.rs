@@ -457,13 +457,16 @@ fn lay_over(
                 phys.as_deref_mut().and_then(|p| p.ground_below(lying, GROUND_LOOK_UP, GROUND_LOOK_DOWN))
                     .map(|hit| hit.point[2]).filter(|&z| another_level(z, stood)).map(|z| {
                         let g = StandingGround { bare: z, feet: z, drawn: z };
-                        (g, g)
+                        (g, g, [t.translation.x, t.translation.y])
                     })
             };
             let mut feet = t.translation.to_array();
             let mut elsewhere = false;
             match ground {
-                Some((under, stands)) => {
+                Some((under, stands, xy)) => {
+                    t.translation.x = xy[0];
+                    t.translation.y = xy[1];
+                    feet[..2].copy_from_slice(&xy);
                     elsewhere = !modded || got_up_elsewhere(under.drawn, stood, moved);
                     if another_level(under.drawn, stood) {
                         info!("knockout: {:08X} fell {:.0} units while it lay: it gets up at z {:.0}, not {:.0} (pelvis at z {:.0}, its feet come to z {:.0})", r.0, stood - under.drawn, under.drawn, stood, lying[2], stands.drawn);
@@ -549,21 +552,26 @@ fn got_up_elsewhere(ground: f32, stood: f32, moved: f32) -> bool {
 /// within a distance. From the pelvis to the feet the ground is followed piece by piece
 /// ([`GROUND_PIECE`]): off the edge of a table it goes down to the floor; at a wall, or at
 /// a drop as deep as another level, it is not followed further and the feet come to the
-/// last ground there was. `None` with no ground under the pelvis.
-fn get_up_ground(pelvis: [f32; 3], feet: [f32; 2], mut ground: impl FnMut([f32; 3], f32) -> Option<StandingGround>) -> Option<(StandingGround, StandingGround)> {
+/// last ground there was. Third, where that is (x, y): the actor stands there, not past the edge or in the wall.
+/// `None` with no ground under the pelvis.
+fn get_up_ground(pelvis: [f32; 3], feet: [f32; 2], mut ground: impl FnMut([f32; 3], f32) -> Option<StandingGround>) -> Option<(StandingGround, StandingGround, [f32; 2])> {
     let under = ground([pelvis[0], pelvis[1], pelvis[2] + GROUND_LOOK_UP], GROUND_LOOK_UP + GROUND_LOOK_DOWN)?;
     let from = Vec2::new(pelvis[0], pelvis[1]);
     let way = Vec2::from_array(feet) - from;
     let pieces = (way.length() / GROUND_PIECE).ceil() as usize;
     let mut stands = under;
+    let mut supported = from;
     for i in 1..=pieces {
         let at = from + way * (i as f32 / pieces as f32);
         match ground([at.x, at.y, stands.bare + GROUND_PIECE], GROUND_PIECE + ANOTHER_LEVEL) {
-            Some(next) => stands = next,
+            Some(next) => {
+                stands = next;
+                supported = at;
+            }
             None => break,
         }
     }
-    Some((under, stands))
+    Some((under, stands, supported.to_array()))
 }
 
 fn report(mut exit: MessageReader<AppExit>, shows: Res<KnockoutShows>) {
@@ -601,7 +609,7 @@ mod got_up_tests {
     /// The heights of the ground under a body lying at x 0, its pelvis 9 units over
     /// `lies`, and under its feet 60 units along x.
     fn heights(lies: f32, at: impl Fn(f32) -> Vec<f32>) -> Option<(f32, f32)> {
-        get_up_ground([0.0, 0.0, lies + 9.0], [60.0, 0.0], look(at)).map(|(under, stands)| (under.drawn, stands.drawn))
+        get_up_ground([0.0, 0.0, lies + 9.0], [60.0, 0.0], look(at)).map(|(under, stands, _)| (under.drawn, stands.drawn))
     }
 
     /// However little the ground it lies on differs from where it stood, it gets up on it.
@@ -620,6 +628,14 @@ mod got_up_tests {
             let (under, stands) = heights(0.0, |x| vec![x * slope]).unwrap();
             assert!(under == 0.0 && (stands - 60.0 * slope).abs() < 1e-3, "slope {slope}: {under} {stands}");
         }
+    }
+
+    #[test]
+    fn a_cliff_stops_the_walker_as_well_as_the_height_probe() {
+        let floor = look(|x| if x > 20.0 { vec![-1000.0] } else { vec![0.0] });
+        let (_, stands, xy) = get_up_ground([0.0, 0.0, 9.0], [60.0, 0.0], floor).unwrap();
+        assert_eq!(xy, [12.0, 0.0]);
+        assert_eq!(stands.drawn, 0.0);
     }
 
     #[test]
