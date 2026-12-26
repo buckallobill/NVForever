@@ -3586,6 +3586,14 @@ already talking takes over at once, same topic or another; nothing is queued or 
      the bars (`player.drop` then nudge it in, or one placed there with `PlaceAtMe`), is it
      offered? A screenshot of each prompt answers it; `GetCrosshairRef` printed at the
      bars says which reference the crosshair holds.
+     **Evidence for activators (#8964, 2026-12-19)**: Fallout 3's Harold's Heart
+     (`MS10HaroldsHeartNoDD`, ref 0x00076EE5, `OasisCave01`) is enclosed by `Haroldroots`
+     (ref 0x000AB4EF, one body on layer 3), and MS10 ends by activating the heart, so the
+     original's crosshair reaches at least an activator through layer 3 [hypothesis, from
+     the data; the scene was played through in the original]. Ours now lets activators
+     (ACTI, TACT) through as well as Talk (simulation.md §5). To check: in TTW or Fallout 3,
+     stand against the roots and look at the heart: does the prompt show, and does
+     `GetCrosshairRef` name the heart or the roots?
 
 ## Added 2026-11-21 (GetMapMarkerVisible on a marker authored Visible, #3268)
 

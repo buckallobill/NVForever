@@ -4,10 +4,13 @@ Priority: P3
 Needs: any save; unattended; ITR NVSE 2.3.0 installed (xNVSE 6.4.9).
 Spec: #9041, docs/spec-notes/ext-itr.md "ITR:OnCornerMessage".
 
-NVForever sends six arguments on the frame after a corner message is queued: the text, a
+(Written before the answers below. Since #9310 NVForever follows them, but for the sound of
+an item's notice, which is still not known.)
+
+NVForever sent six arguments on the frame after a corner message was queued: the text, a
 type of 0, the icon path (`""` for none), a sound path of `""`, the seconds, and a meta
 value of 0, with no calling reference [hypothesis; the shape is from ELMO 1.2.0's handler,
-observed]. MessageExAlt's messages are not sent [hypothesis].
+observed]. MessageExAlt's messages were not sent [hypothesis].
 
 In the original, register a handler that prints all six arguments
 (`Begin Function {string_var text, int type, string_var icon, string_var sound, float seconds, int meta}`)

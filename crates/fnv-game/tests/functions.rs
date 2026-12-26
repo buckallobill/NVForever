@@ -553,8 +553,8 @@ fn skip_anim_clears_active_and_pending_animations() {
     call(&mut g, 0x1013, Some(PLAYER), &[ArgValue::Enum(2), n(1.0)]);
     g.set_idle_playing(adult, Some(FormId(0x9999)));
     g.set_idle_playing(player, Some(FormId(0x9998)));
-    g.idle_requests.push(IdleRequest { actor: adult, idle: FormId(0x9999), source: IdleSource::Script, pov: None });
-    g.idle_requests.push(IdleRequest { actor: player, idle: FormId(0x9998), source: IdleSource::Script, pov: None });
+    g.idle_requests.push(IdleRequest { actor: adult, idle: FormId(0x9999), source: IdleSource::Script, pov: None, package: None });
+    g.idle_requests.push(IdleRequest { actor: player, idle: FormId(0x9998), source: IdleSource::Script, pov: None, package: None });
     g.idle_picks.push(adult);
     g.idle_picks.push(player);
 

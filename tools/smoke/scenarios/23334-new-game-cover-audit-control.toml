@@ -1,0 +1,20 @@
+[[scenario]]
+name = "new-game-cover-audit-control"
+source = "#8457: a control of the cover's count itself (engine/nvforever/src/cover_audit.rs `audit`). With the test aid NVF_PLAY_TEST_COVER_NO_WARM=1 the interface pipelines are not asked for at start-up and the main menu does not wait for them, which is what main did before the fix; on a cold driver cache the world camera's interface pipeline then compiles behind the room's, and the count must find the frames in which the film's cover was not drawable over the world's view. Without this, 'uncovered in 0' in the other new-game-cover scenarios could mean a count that sees nothing"
+note = "Expects the fault the aid brings back. A cold driver cache each run (NVF_PLAY_TEST_SPIRV_SALT=run, NVF_PIPELINE_CACHE=0): 5.0 and 6.3 s of uncovered frames on main e50da1877d on the bench (RTX 4070)."
+areas = ["main-menu", "renderer"]
+paths = ["engine/nvforever/src/cover_audit.rs", "engine/nvforever/src/menu_view.rs", "engine/nvf-play/src/intro.rs"]
+env = { NVFOREVER_HOME = "new-game-cover-control-home", NVF_PLAY_TEST_COVER_NO_WARM = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_MAIN_MENU = "6:new", NVF_PLAY_TEST_INTRO_SKIP = "14", NVF_PIPELINE_CACHE = "0", NVF_PLAY_TEST_SPIRV_SALT = "run" }
+args = ["--play", "--menu", "--no-voice"]
+run_seconds = 36
+expect = [
+  { text = "test aid NVF_PLAY_TEST_COVER_NO_WARM: the interface pipelines are not asked for at start-up and the main menu does not wait for them", count = 1, label = "the aid is on" },
+  "main menu: New Game",
+  { text = "cover audit: the world's view was drawn without its cover: the cover is among the view's interface nodes, but their pipeline is not compiled yet", label = "the count sees the world's view drawn while the cover's pipeline still compiles, and says why" },
+  { re = 'intro: cover audit: world view drawn in [1-9]\d* frame\(s\) under the cover, uncovered in [1-9]\d*', count = 1, label = "and counts those frames" },
+]
+order = [["main menu: New Game", "main menu: 3D view on again", "cover audit: the world's view was drawn without its cover", "intro: cover audit:"]]
+forbid = [
+  { text = "cover audit: 3 interface pipelines queued for compiling at start-up", label = "the aid keeps the start-up warm off" },
+  { re = 'ERROR .*(InvalidViewQuery|panic)', label = "no render error" },
+]

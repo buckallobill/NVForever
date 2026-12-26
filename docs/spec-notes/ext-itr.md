@@ -364,20 +364,37 @@ Nexus pages could not be reached from the session that built this.
   challenge, a critical hit, a note, a co-op line), the same set ShowOff's
   `SetShowOffOnCornerMessageEventHandler` hears (ext-showoff.md). A line the corner
   leaves out (the same as the last, or more than 64 waiting) is not sent.
-  MessageExAlt's is not sent, as for ShowOff [design]; the original sends it to both
-  [observed: captures o48a and o49e, 2026-12-20/22].
-- [observed: o48a, o49e] In the original the handlers run in the frame the message is
-  queued. A quest's added and failed notices are not sent; a completion sends only the
-  challenge line it brings. The arguments: type 0 and meta 0 every time, seconds 2
-  (MessageExAlt: its own), `""` for no icon or sound, and an item's notice passes its icon
-  path and a sound (15 characters). Observer check 9041-itr-corner-message-arguments.
-- [hypothesis] The arguments: the text; the type 0; the icon path as the message gives it
-  (`""` for none, not ShowOff's `"<void>"`); the sound path `""` (NVForever's corner
-  messages carry none); the seconds it shows; the meta value 0. No page on hand gives
-  what the type and the meta value mean (observer check
-  9041-itr-corner-message-arguments).
-- [hypothesis] Dispatched on the frame after the message is queued, as ShowOff's, with no
-  calling reference; a load drops the messages not yet sent (ITR's state is the session's).
+- [observed: o48a_itr_corner_and_version_9040_9041, 2026-12-20, ITR NVSE 2.3.0 with
+  xNVSE 6.4.9; observer check 9041-itr-corner-message-arguments, #9310] A counting
+  handler's count rose by one in the same frame as each of `MessageEx "probe"`,
+  `MessageExAlt 5 "alt probe"`, `MessageEx "dup probe"` run twice in a row (two calls,
+  two counts) and `player.AddItem f 7`: the event is sent **in the frame the message is
+  queued, before the call returns**, for MessageExAlt too, for a duplicate and for
+  AddItem's notice. It rose at `SetStage VMS22 90` too, but that was the challenge line
+  completing the quest also shows, not the quest's notice (next point).
+- [observed: o49e_quest_or_challenge_9041, observer batch o49, #9531, 2026-12-21/22,
+  xNVSE 6.4.9, ShowOff 184, ITR 20203] **Quest notices are not sent**: with "Quest added"
+  and "Quest FAILED" on screen (`SetObjectiveDisplayed`, `FailQuest`) neither ITR's nor
+  ShowOff's handler ran. At `SetStage VMS22 90` the text the handler got was 36
+  characters, the length of the challenge line "Questin' Mark", which completing a quest
+  also shows. ShowOff's handler runs in the same frame too and gets MessageExAlt's
+  messages as well: both counts moved together for every message.
+- [observed: o49e] The arguments (text length / type / icon path / sound / seconds /
+  meta): `MessageEx` 5 / 0 / none / none / 2 / 0; `MessageExAlt 5` 9 / 0 / none / none /
+  5 / 0; `player.AddItem f 7` 21 / 0 / 54 characters (the gift box icon) / a 15-character
+  sound / 2 / 0. "None" is `""` for ITR and `"<void>"` for ShowOff.
+- NVForever: every corner message runs ShowOff's and ITR's handlers inside the call
+  that queues it, each duplicate too (`Game::notify_corner_message`: MessageEx,
+  MessageExAlt, ShowMessage of a message without buttons, the engine's own lines). The
+  lines `nvf-play` makes (AddItem's "added" notice, a challenge, a critical hit, a note)
+  run them in the frame they are queued, after the script tick that caused them
+  (`crate::corner_messages::note_notices`), not inside the AddItem call [design: those
+  lines are made from the frame's events]. Quest notices (NVForever's quest display) are
+  not sent. The arguments are as observed: type 0, meta 0, an icon or sound that is none
+  `""` (ShowOff's `"<void>"`). One difference: NVForever's corner lines carry no sound,
+  so an item notice passes `""` where the original passes a sound [design: which sound is
+  not known].
+- [hypothesis] No calling reference.
 
 ## 7. The dialogue menu, speech, gestures (batch 2)
 

@@ -574,7 +574,7 @@ record order; `GetRandomPercent` in percent):
   rifle's about every 40 s.
 - **Replay delay** [hypothesis: seconds]: a leaf is skipped for its replay delay after
   the same actor last started it.
-- **Ends** [design]: a fidget fades out when its actor moves or puts the weapon away
+- **Ends** [design]: a fidget fades out when its actor moves, crouches or puts the weapon away
   (the player also: aims, fires, reloads, goes to first person, or a script package
   starts).
 - **IsWeaponOut and GetWeaponAnimType on NPCs**: the rules are now told each drawn
@@ -661,7 +661,9 @@ nails) and never smoked, a Goodsprings settler (neither) none.
   often [documented: GECK wiki, Idle Animations], with no numbers given; Energy is not
   used here. Observer check 116 asks the original's cadence; `docs/owner-review.md`
   has the choice.
-- **Ends** [design]: the fidget fades out when its actor moves, draws its weapon (or
+- **Ends** [design]: the fidget fades out when its actor moves, crouches (`GeneralIdles`
+  wants `IsSneaking` 0, §11.1; the drawn stance is asked, which on a co-op guest is the one
+  the network gives, and none starts on a crouched actor), draws its weapon (or
   starts to), is alerted, dies, is drawn into a conversation (so it can turn to the
   other and gesture, as a collection's idle does), or something with idles of its own
   takes over: furniture, a package with an idle collection or flagged No Idle Anims, an
@@ -1127,6 +1129,47 @@ combat does not break it off: he walked on 15.7 s after it began, the clip's len
 original lets a package's end idle that *does* pose the legs play on through the combat it
 was asked for in is open: observer check
 [8288-package-end-idle-in-combat](../handoff/observer-checks/8288-package-end-idle-in-combat.md).
+
+### 15.1 A package's end idle plays out before the next package's walk (#9506)
+
+**The case** [observed: player report R-NXC7T555's log, Tale of Two Wastelands]: at
+Project Purity Dad's death package ends with `LooseDadsDeath` (8.00 s, loop 7.67 to
+7.97 s, its legs held). The end script makes the package invalid, so his next package
+takes over and walks him back to his mark: under §15 he broke out of his death 0.57 s in,
+stood, and fell from standing when the timer killed him some 14.65 s after the idle began.
+
+**The rule** (`engine/nvforever/src/end_idles.rs`): a package's **end** idle that poses the
+legs and is at most 15 s long [design] is not broken out of to walk when its clip **ends in
+a pose**: its loop is at most 0.5 s long, closes within 0.1 s of the clip's end and comes
+after a lead-in (`IdleKeys::ends_in_pose`) [design]. It plays to that pose, whatever its
+record's loop count, and holds it for up to 15 s [design], from when the next package takes
+over or wants to walk; then the actor gets up and goes. Only the walk waits, the next
+package is chosen at once as before (#7376 part 5).
+
+So at most 30 s, and nobody is held for good. Every other idle keeps §15's rule: one a
+script, a line or a package's begin or change asks for, an end idle that repeats a movement,
+a longer one, and one that ends in no pose (a Sandbox never ends, so it has none,
+packages.md).
+
+**Not built:** the end idle of a **Must Complete** package. "On End idle will finish playing
+before starting the next package" [documented: GECK wiki, Category:Packages], but ours is
+still broken out of to walk unless it ends in a pose [design: it reaches many more actors
+than the case above; waits for observer check 9506-package-end-idle-walk, part 3].
+
+**What lets it go early** [design]: combat (alerted, fighting, searching), a hit, a
+conversation with the player or another actor (a line the actor says by itself does not),
+a script's move (or a door used after the player), and Disable. §15's rule is then its rule
+too. `StopIdle` and another idle asked for end it as they end any idle.
+
+**Killed in it** by a script (no hit), the actor's ragdoll starts from the pose it is in
+(`deaths.rs`). Any other scripted kill is shown as before: the death pose, or the body
+turned on its back, which would stand a lying body upright.
+
+[hypothesis] that the original plays Dad's death out and he dies on the floor: observer
+check `docs/handoff/observer-checks/9506-package-end-idle-walk.md`.
+
+**Log**: `..., its legs held, played out to its last pose`; let go early,
+`idle hold: <name> (<ref>) does not play its package's end idle out: <why>`.
 
 ## 16. Activating: the drinking idles (issue #2349, 2026-11-14)
 

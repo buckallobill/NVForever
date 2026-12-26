@@ -193,6 +193,9 @@ pub struct IdleRequest {
     /// Optional explicit player rig target (`ForcePlayIdle` arg 2); `None` preserves
     /// vanilla auto-routing by `Camera1st` track presence.
     pub pov: Option<IdlePov>,
+    /// The package whose begin, end or change asked for it: by the time the idle starts
+    /// its actor may be in the next one (#9506). `None` for the other sources.
+    pub package: Option<FormId>,
 }
 
 /// How often an idle's loop plays.
@@ -312,7 +315,7 @@ impl<'a> Game<'a> {
             return false;
         }
         self.emit(EventKind::IdleAsked { actor, idle, source });
-        self.idle_requests.push(IdleRequest { actor, idle, source, pov });
+        self.idle_requests.push(IdleRequest { actor, idle, source, pov, package: None });
         true
     }
 
@@ -916,7 +919,11 @@ impl<'a> Game<'a> {
         let Some(def) = self.package_def(&package) else { return };
         let source = [IdleSource::PackageBegin, IdleSource::PackageEnd, IdleSource::PackageChange][which.min(2)];
         if let Some(idle) = def.events[which.min(2)].idle {
-            self.ask_idle(actor, idle, source);
+            if self.ask_idle(actor, idle, source) {
+                if let Some(r) = self.idle_requests.last_mut() {
+                    r.package = Some(package);
+                }
+            }
         }
     }
 

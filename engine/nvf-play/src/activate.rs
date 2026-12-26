@@ -679,6 +679,10 @@ impl TargetPicker<'_,'_,'_>{
     // name where the template supplies it (playtest list 4, item 20). A destroyed door
     // or activator gives no rollover text (`fnv_game::Game::activation_refused`).
     let mut rt = script.as_deref_mut().and_then(|s| s.rt.as_mut());
+    // What stands behind see-through collision, when it is an activator by its base
+    // (ACTI, TACT, TERM; a terminal's prompt is Access and furniture's base is no
+    // activator, so neither passes `see_through::talk_through` below; #8964).
+    let through_activator = through.filter(|b| !b.is_actor).map(|b| b.actor).filter(|&id| sim.base_of(id).and_then(|b| sim.forms.get(b)).is_some_and(|f| matches!(f.data, BaseData::Activator)));
     let mut describe_once = |id: u32| {
         described
             .entry(id)
@@ -792,7 +796,13 @@ impl TargetPicker<'_,'_,'_>{
     let picked = pick::to_load_twin(picked, plain, twin, |id| describe_once(id).is_some());
     // Nothing offered and the ray stopped on bars: talk to whoever stands behind them
     // (#3233). Only Talk passes; GetCrosshairRef (above) stays the first collision hit.
-    let (picked, through) = see_through::talk_through(picked, through, REACH, |id| matches!(describe_once(id), Some((_, Action::Talk))));
+    // An activator (ACTI, TACT) by its own collision passes too (#8964: Harold's Heart in its
+    // roots); E activates it as usual.
+    let (picked, through) = see_through::talk_through(picked, through, REACH, |id, actor| match describe_once(id) {
+        Some((_, Action::Talk)) => actor,
+        Some((_, Action::Activate)) => !actor && Some(id) == through_activator,
+        _ => false,
+    });
     let chosen = picked.and_then(|p| describe_once(p.form_id).map(|d| (p, d)));
     let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
     let chosen = chosen.map(|(Pick { form_id, distance, source }, (name, action))| {
@@ -1643,9 +1653,10 @@ pub(crate) fn activate(
     let before = sim.world.peek(FormId::PLAYER_REF).map(|p| (p.cell, p.pos, p.rot));
     // The player's Quick Use tweak: Shift held as an item is taken [design: docs/design/tweaks.md].
     let quick = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.quick_use) && input.keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
-    // Picked through bars or a fence (#3233, [`see_through`]): E only opens the
-    // conversation; no OnActivate block, perks' choices, companion wheel or waking.
-    if let Some(bars) = t.through {
+    // Talked to through bars or a fence (#3233, [`see_through`]): E only opens the
+    // conversation; no OnActivate block, perks' choices, companion wheel or waking. An
+    // activator reached through them (#8964) is activated as usual below.
+    if let Some(bars) = t.through.filter(|_| t.action == Action::Talk) {
         match crate::script::talk_by_hand(script.map(|s| s.into_inner()), &mut sim, t.form_id) {
             Ok(crate::script::ByHand::Talk(_)) => info!("activate 0x{:08X} {} (Talk through 0x{bars:08X}): a conversation started", t.form_id, t.name),
             Ok(crate::script::ByHand::Greeted) => info!("activate 0x{:08X} {} (Talk through 0x{bars:08X}): it said its greeting, no conversation", t.form_id, t.name),
