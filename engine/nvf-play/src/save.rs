@@ -910,6 +910,11 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
         _ => None,
     };
     let take = |world: &mut World, phys: Option<&mut crate::phys::PhysState>| world.resource_scope(|world, mut sim: Mut<SimState>| {
+        if world.contains_resource::<LeaveSave>() {
+            if let Some(mut share) = world.get_resource_mut::<crate::coop_vehicles::CoopVehicles>() {
+                share.before_leave_save(&mut sim);
+            }
+        }
         let mut st = world.resource_mut::<ScriptState>();
         let rt = st.rt.as_mut().ok_or("the scripts are not running")?;
         // The extender's SaveGame event, with the save's name [documented: NVSE Event

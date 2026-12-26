@@ -1204,7 +1204,9 @@ impl Coop {
         let Some((at, state)) = self.peers.get(&id).filter(|p| !p.lost).and_then(|p| p.samples.back()) else {
             return false;
         };
-        if !(0.0..=0.5).contains(&(now - *at)) || state.loading() || state.place != place_of(here) {
+        if !(0.0..=0.5).contains(&(now - *at)) || state.loading()
+            || state.has(flag::DOWN) || state.place != place_of(here)
+        {
             return false;
         }
         let local = frame.inverse() * (Vec3::from_array(state.feet) - center);
@@ -2942,6 +2944,11 @@ fn take_events(
     mut opened: MessageReader<LockOpened>,
     (solo, mut knock, creator, player): (Option<Res<nvf_play::save::SoloBase>>, Option<ResMut<crate::player_knockdown::PlayerKnockdown>>, Option<Res<nvf_play::creator::CreatorData>>, Option<Res<Player>>),
     loc: Option<Res<Location>>,
+    (mut vehicles, bridge, mut tables): (
+        Option<ResMut<nvf_play::coop_vehicles::CoopVehicles>>,
+        Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
+        Option<ResMut<nvf_play::coop_tables::Tables>>,
+    ),
 ) {
     let now = time.elapsed_secs();
     let coop = &mut *coop;
@@ -2998,7 +3005,22 @@ fn take_events(
             Event::JoinRejected(err) => {
                 refusal = Some(err);
             }
-            Event::Restarted { id } => coop.restart_peer(id, &mut fighters),
+            // (A guest's restart: `guest_started_over` forgot its sessions above.)
+            Event::Restarted { id } => {
+                coop.restart_peer(id, &mut fighters);
+                use nvf_play::coop_tables::game;
+                if is_host {
+                    coop.actions_in.retain(|(from, bytes)| *from != id ||
+                        nvf_coop::action::Action::decode(bytes).is_none_or(|a| a.game != game::VEHICLES));
+                    if let Some(t) = tables.as_deref_mut() {
+                        t.actions_in.retain(|&(from, _, g, _)| from != id || g != game::VEHICLES);
+                        t.actions_out.retain(|&(to, g, _)| to != u32::from(id) || g != game::VEHICLES);
+                    }
+                    if let (Some(v), Some(b), Some(s)) = (vehicles.as_deref_mut(), bridge.as_deref(), sim.as_deref_mut()) {
+                        v.guest_restarted(id, b, s);
+                    }
+                }
+            }
             Event::Joined { id, name } => {
                 let p = coop.peers.entry(id).or_default();
                 if !name.is_empty() {
@@ -7164,6 +7186,10 @@ mod tests {
         assert!(!can_board(&host, 1.1), "another space");
         host.peers.get_mut(&1).unwrap().samples.push_back(sample(Place::Exterior(7), 5000.));
         assert!(!can_board(&host, 1.1), "a distant guest cannot take even an empty driver seat");
+        let (at, mut down) = sample(Place::Exterior(7), 0.);
+        down.flags |= flag::DOWN;
+        host.peers.get_mut(&1).unwrap().samples.push_back((at, down));
+        assert!(!can_board(&host, 1.1), "an earlier Enter arrived after death");
     }
 
     /// A player who opens their Pip-Boy in a vehicle's seat keeps the pose of that seat here;

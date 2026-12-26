@@ -560,6 +560,18 @@ pub(super) fn host_rules(open: Open) -> Actions {
     a
 }
 
+/// A full stream did not enqueue this unicast. Retry the original request
+/// number, never an accepted send or a partially successful broadcast.
+fn retry_trunk_transfer(tables: &mut Tables, action: Action) {
+    use nvf_play::coop_vehicles::Msg as Vehicle;
+    if action.game == game::VEHICLES && action.table != game::EVERYONE
+        && matches!(Vehicle::decode(&action.blob),
+            Some(Vehicle::Put { .. } | Vehicle::Granted { .. } | Vehicle::Ack { .. }))
+    {
+        tables.send(action.table, action.game, action.blob);
+    }
+}
+
 /// The actions out and in (module notes), and the session [`Tables`] shows.
 pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard: Local<Vec<u8>>, arm: Option<Res<nvf_play::armwrestle_coop::ArmBodies>>) {
     let coop = &mut *coop;
@@ -616,7 +628,8 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
         if g == game::CHAT && !chat {
             continue;
         }
-        let Some(item) = (Action { game: g, from, table, blob }).encode() else {
+        let action = Action { game: g, from, table, blob };
+        let Some(item) = action.encode() else {
             warn!("co-op actions: an action of game {g} is too long to send");
             continue;
         };
@@ -630,6 +643,7 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
         }
         if !link.send_reliable(to, item) {
             warn!("co-op actions: the stream refused an action of game {g} (full)");
+            retry_trunk_transfer(&mut tables, action);
         }
     }
     for (id, item) in inbox {
@@ -678,6 +692,20 @@ mod tests {
     fn check(acts: &Actions, from: u8, g: u8, table: u32, blob: Vec<u8>, now: Instant) -> Verdict {
         let item = Action { game: g, from: ANYONE, table, blob }.encode().unwrap();
         acts.check(&Ctx { from_id: Some(from), kind: Actions::kind(), now, last: None, forms: None }, &Subject::Item(&item))
+    }
+
+    #[test]
+    fn a_full_stream_keeps_the_original_trunk_ack_for_the_next_pump() {
+        use nvf_play::coop_vehicles::Msg as Vehicle;
+        let mut tables = Tables::default();
+        tables.on = true;
+        let refused = |table, msg: Vehicle| Action {
+            game: game::VEHICLES, from: ANYONE, table, blob: msg.encode(),
+        };
+        let ack = Vehicle::Ack { req: 9 };
+        retry_trunk_transfer(&mut tables, refused(0, ack.clone()));
+        retry_trunk_transfer(&mut tables, refused(game::EVERYONE, Vehicle::Gone { net: 7 }));
+        assert_eq!(tables.actions_out, vec![(0, game::VEHICLES, ack.encode())]);
     }
 
     #[test]

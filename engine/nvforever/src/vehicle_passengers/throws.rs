@@ -78,6 +78,11 @@ impl VehiclePassengersState {
         self.seated = None;
     }
 
+    pub(super) fn thrown_before_gate(&self, id: u32) -> bool {
+        self.thrown_out.is_some_and(|(from, _)| from == id)
+            || self.heard_throws.iter().any(|h| h.actor == PLAYER_REF && h.vehicle_id == id)
+    }
+
     pub(super) fn locate_throws(&mut self, find: impl Fn(u32) -> Option<LiveVehicleRef>) {
         for h in &mut self.heard_throws {
             h.from = find(h.vehicle_id);
@@ -358,6 +363,22 @@ pub fn throw_people(mut w: ThrowWorld) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_throw_before_the_crossing_cancels_only_the_local_riders_trip() {
+        let mut guest = VehiclePassengersState::default();
+        guest.set_coop_role::<true>(true, false, 3);
+        guest.put_in_seat((7, 1), VehicleOccupant::Player(3));
+        guest.queue_throw(SeatWireMsg::Throw {
+            vehicle_id: 7, peer: 3, actor: 99, velocity: [500., 0., 50.], spin: [0.; 3], out: [1., 0.],
+        });
+        for id in [7, 8] {
+            guest.remember_placement(id, 2, [0.; 3], Quat::IDENTITY.to_array());
+        }
+        assert!(!guest.placed.contains_key(&7));
+        assert!(guest.placed.contains_key(&8));
+        assert_eq!(guest.heard_throws.len(), 1);
+    }
 
     #[test]
     fn a_throw_waits_for_the_live_vehicle_and_collider_once() {
