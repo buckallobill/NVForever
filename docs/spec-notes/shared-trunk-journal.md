@@ -58,3 +58,7 @@ the line names both.
 
 [design] The characters split screen makes from the newest save are other characters.
 They get neither its open transfers nor the units those put into its saved pack.
+
+[design] Put a skipped trunk's actual cargo into the snapshot before any optional copy,
+also when the row of the store has expired. A source's row without a copy in the pack
+stays with its vehicle's mod off, and returns its units at the same deadline.

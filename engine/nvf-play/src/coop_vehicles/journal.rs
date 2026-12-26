@@ -521,6 +521,7 @@ impl HostStore<'_> {
             return Vec::new();
         }
         *inv = after;
+        self.bridge.note_shared_store(id.net);
         groups
     }
 }
@@ -595,7 +596,8 @@ fn restore_rows(value: &serde_json::Value, mut keep: impl FnMut(&mut Row, Groups
     let Some(rows) = value.as_array().filter(|rows| rows.len() <= CAP) else { return j };
     for value in rows {
         let Ok(mut r) = serde_json::from_value::<Row>(value.clone()) else { continue };
-        let projected = if std::mem::take(&mut r.projected) { r.owed() } else { Vec::new() };
+        let raw = r.clone();
+        r.projected = false;
         let clear_missing = |e: &mut Extra| {
             e.owner = e.owner.filter(|id| !fnv_save::is_gone(id.0));
         };
@@ -625,6 +627,8 @@ fn restore_rows(value: &serde_json::Value, mut keep: impl FnMut(&mut Row, Groups
             _ => continue,
         }
         r.born = r.born.min(now());
+        // Counted only now that its numbers are known to be sound.
+        let projected = if raw.projected { raw.owed() } else { Vec::new() };
         if keep(&mut r, projected) {
             j.rows.insert(r.id, r);
         }
@@ -656,7 +660,15 @@ impl CoopVehicles {
         // Old readers see unacknowledged units in the source player's pack.
         // New readers take them out again before the scripts see the save.
         let mut rows = Vec::new();
-        let mut rescued = BTreeSet::new();
+        // First the skipped trunks' actual contents, once each: they have no other home,
+        // and a row has its units without a copy too. Spent items must never be
+        // reconstructed from receipts.
+        for (base, e, n) in skipped.values().flat_map(|inv| inv.groups()) {
+            if !body.game.sim.refs.get_mut(&FormId::PLAYER_REF).and_then(|p| p.inventory.as_mut())
+                .is_some_and(|pack| give(pack, base, &[(e, n)])) {
+                warn!("vehicle share: no room to rescue {n} units of {base} in this save");
+            }
+        }
         for mut r in self.journal.rows.values().cloned() {
             let owed = r.owed();
             r.projected = !owed.is_empty()
@@ -679,20 +691,6 @@ impl CoopVehicles {
             let skipped_here = r.host && r.local_handle && r.ask.store.is_some()
                 && matches!(&r.step, Step::Done(g) if !g.is_empty()) && skipped.contains_key(&r.id.net);
             r.omitted |= skipped_here || missing_destination(&r, body.codemod_vehicles_v1.as_ref());
-            if skipped_here && rescued.insert(r.id.net) {
-                // Move the skipped trunk's actual contents into the snapshot
-                // once. Spent items must never be reconstructed from receipts.
-                let pack = body.game.sim.refs.get_mut(&FormId::PLAYER_REF).and_then(|p| p.inventory.as_mut());
-                if let Some(pack) = pack {
-                    for (base, e, n) in skipped[&r.id.net].groups() {
-                        if !give(pack, base, &[(e, n)]) {
-                            warn!("vehicle share: no room to rescue {n} units of {base} in this save");
-                        }
-                    }
-                } else {
-                    warn!("vehicle share: no saved pack for the omitted trunk");
-                }
-            }
             rows.push(r);
         }
         match serde_json::to_value(&rows) {
@@ -703,15 +701,15 @@ impl CoopVehicles {
     }
 
     /// The journal out of a loaded save, and the copies it put into the pack. A row whose
-    /// mod does not run (`enabled`) goes and leaves its copy.
+    /// mod does not run (`enabled`) goes and leaves its copy, if it has one.
     pub(crate) fn unproject(body: &mut crate::save::SaveBody, enabled: impl Fn(&str) -> bool) {
         body.engine.extra.remove(KEY);
         let Some(value) = body.shared_trunks_v1.take() else { return };
         let journal = restore_rows(&value, |r, fallback| {
             let Some(provider) = r.provider() else { return false };
             if !enabled(provider) {
-                // There is no fallback to expose for an unprojected local
-                // refund. It needs only pack space, never a vehicle or a poll.
+                // The copy in the pack is what is left of it. Without one the row alone
+                // has the units: it stays, and returns them as it would with the mod on.
                 if !fallback.is_empty() {
                     return false;
                 }
@@ -721,7 +719,7 @@ impl CoopVehicles {
                     r.ticket = 0;
                     r.peer_saved = false;
                 }
-                return r.step == Step::Refund;
+                return !r.recovery().is_empty();
             }
             r.omitted |= missing_destination(r, body.codemod_vehicles_v1.as_ref());
             if fallback.is_empty() {
@@ -917,6 +915,70 @@ mod tests {
         pack.add_extra(ITEM, 4, worn());
         CoopVehicles::unproject(&mut copy, |_| true);
         assert_eq!(review_pack(&copy).count(ITEM), 5);
+    }
+
+    #[test]
+    fn actual_cargo_precedes_a_fallback_and_outlives_the_receipt() {
+        let mut inv = Inventory::new();
+        inv.add(ITEM, i32::MAX - 1);
+        let mut cargo = Inventory::new();
+        cargo.add_extra(ITEM, 1, worn());
+        let skipped = BTreeMap::from([(ID.net + 1, cargo)]);
+        let mut share = CoopVehicles::default();
+        let mut take = Row::new(ID, ask(false), Some(1));
+        take.step = Step::Done(vec![(Extra::default(), 1)]);
+        share.journal.rows.insert(ID, take);
+        let id = Id { net: ID.net + 1, ..ID };
+        let mut store = Row::new(id, ask(true), Some(1));
+        store.step = Step::Done(vec![(worn(), 1)]);
+        share.journal.rows.insert(id, store);
+        for expired in [false, true] {
+            if expired {
+                share.journal.rows.clear();
+            }
+            let mut body = review_body(inv.clone());
+            share.save_trunks(&mut body, &skipped);
+            CoopVehicles::unproject(&mut body, |_| true);
+            assert_eq!(review_pack(&body).count(ITEM), i32::MAX);
+            assert!(review_pack(&body).groups().any(|g| g == (ITEM, worn(), 1)));
+            assert_eq!(body.engine.extra.contains_key(KEY), !expired);
+        }
+    }
+
+    #[test]
+    fn no_projection_and_no_provider_keeps_unanswered_sources_until_expiry() {
+        for store in [true, false] {
+            let mut inv = Inventory::new();
+            inv.add(ITEM, i32::MAX);
+            let (mut h, mut g, ready) = offered(store);
+            let accept = g.guest(ready, &mut inv).unwrap();
+            if !store {
+                h.host(1, accept, |_, _| false, |_, _| vec![(worn(), 5)]).unwrap();
+            }
+            let mut share = CoopVehicles { journal: if store { g } else { h }, ..default() };
+            let mut body = review_body(inv);
+            share.save_trunks(&mut body, &BTreeMap::new());
+            CoopVehicles::unproject(&mut body, |_| false);
+            share.load_trunks(&body.engine);
+            let pack = body.game.sim.refs.get_mut(&FormId::PLAYER_REF).unwrap().inventory.as_mut().unwrap();
+            pack.remove(ITEM, 5);
+            let born = share.journal.rows[&ID].born;
+            for delta in [WEEK - 1, WEEK, WEEK + 1] {
+                share.journal.expire(&mut share.guest, pack, Instant::now(), born + delta, true);
+                assert_eq!(pack.count(ITEM), if delta < WEEK { i32::MAX - 5 } else { i32::MAX });
+            }
+            assert_eq!(pack.take_group(ITEM, worn()), 5);
+        }
+    }
+
+    #[test]
+    fn a_damaged_return_is_bounded_before_projection() {
+        let mut r = Row::new(ID, ask(true), None);
+        r.step = Step::Returning(vec![(worn(), i32::MAX), (worn(), 1)]);
+        r.ticket = 1;
+        r.projected = true;
+        r.peer_saved = true;
+        assert!(restored(&serde_json::json!([r])).rows.is_empty());
     }
 
     fn replay(j: &mut Journal, p: Packet) -> Option<Packet> {

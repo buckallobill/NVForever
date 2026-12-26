@@ -215,6 +215,8 @@ struct LiveVehicle {
     spec: VehicleSpec,
     spawned_in_phys: bool,
     trunk_initialized: bool,
+    /// Another player stored something in it, in this run.
+    shared_store: bool,
     restored_trunk_items: Vec<SavedVehicleTrunkItem>,
     controls: VehicleControls,
     remote_controls: Option<VehicleControls>,
@@ -454,6 +456,7 @@ impl LiveVehicle {
             spec,
             spawned_in_phys: false,
             trunk_initialized: false,
+            shared_store: false,
             restored_trunk_items: Vec::new(),
             controls: VehicleControls::default(),
             remote_controls: None,
@@ -1601,6 +1604,13 @@ impl Phase2dBridge {
         Some(crate::coop_vehicles::trunk_key(&v.owner.mod_id, v.object.as_ref().map(|o| o.persist_id.as_str()), &v.vehicle_key))
     }
 
+    pub(crate) fn note_shared_store(&self, net: u64) {
+        let Some(token) = HandleToken::new(net) else { return };
+        if let Some(v) = self.lock().vehicles.get_mut(&token) {
+            v.shared_store = true;
+        }
+    }
+
     /// Settle an accepted transfer even if the mod has since withdrawn the car.
     /// Never open a view or allocate a new container for a withdrawn vehicle.
     pub(crate) fn settlement_trunk(&self, net: u64, sim: &crate::sim::SimState) -> Option<FormId> {
@@ -2502,7 +2512,7 @@ impl Phase2dBridge {
             if vehicles.len() >= fnv_save::MAX_CODEMOD_SAVED_VEHICLES
                 || !is_valid_saved_vehicle_pose(v.last_state.pos, v.last_state.rot)
             {
-                if !st.coop_guest_mode {
+                if !st.coop_guest_mode && v.shared_store {
                     if let Some(inv) = existing_trunk(v, sim).and_then(|id| sim.world.inspect_inventory(id).ok()) {
                         skipped(v.token.get(), inv);
                     }

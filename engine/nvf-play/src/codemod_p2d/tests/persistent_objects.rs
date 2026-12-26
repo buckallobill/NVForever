@@ -52,6 +52,8 @@ fn trunk_round_trip_keeps_separate_item_groups() {
     assert!(owed.contains(&SavedVehicleTrunkItem { item: 0x4321, count: 1, ..Default::default() }));
     assert_eq!(rows(&[]), kept);
     b.test_set_vehicle_pose(t, [f32::NAN; 3], [0.0, 0.0, 0.0, 1.0]);
+    let _ = b.save_with_omissions(&sim, &[], |_, _| panic!("nobody else put anything in"));
+    b.note_shared_store(t.get());
     let mut skipped = Vec::new();
     let _ = b.save_with_omissions(&sim, &[], |net, inv| skipped.push((net, inv.count(item))));
     assert_eq!(skipped, [(t.get(), 3)]);
