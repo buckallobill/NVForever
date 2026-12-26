@@ -56,6 +56,10 @@
 //!   music (a battle loop, a dungeon set's battle stem) and the music scripts ask for
 //!   keep their level; incidental phrases are not changed [hypothesis: observer check
 //!   266; #3311].
+//! - **Co-op** (`crate::coop_audio`): a marker's set is the one the session's seed picks
+//!   for it, and the place's music starts at the shared clock's point in its files, so
+//!   the players in one place hear the same music at the same point [design]. Battle,
+//!   script, death and incidental music stay each game's own.
 //! - Music goes on in menus and behind loading screens [design].
 //! - Not built: the main menu's music (no main menu yet; `SMainMenuMusicTrack`), the
 //!   controllers' retrigger delay and `NAM1` (not understood), `IsMusicPlaying`-style
@@ -157,6 +161,9 @@ pub struct LayeredMusic {
     /// Where the first playing starts, as a part of the first file's length (a SOUN's
     /// Start at Random Position, audio.md §15.2); later rounds start at the start.
     start: f32,
+    /// In co-op, the shared clock when it was made (`crate::coop_audio`): the first
+    /// playing starts at the clock's point in the first file, the clock modulo its length.
+    shared: Option<(f64, std::time::Instant)>,
 }
 
 impl LayeredMusic {
@@ -165,7 +172,7 @@ impl LayeredMusic {
     pub(crate) fn single(bytes: Arc<[u8]>, looping: bool) -> Option<(LayeredMusic, Arc<[AtomicU32; 3]>)> {
         let d = open(&bytes)?;
         let levels: Arc<[AtomicU32; 3]> = Arc::new([AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)]);
-        Some((LayeredMusic { stems: vec![(0, bytes)], levels: levels.clone(), channels: d.channels(), rate: d.sample_rate(), looping, start: 0.0 }, levels))
+        Some((LayeredMusic { stems: vec![(0, bytes)], levels: levels.clone(), channels: d.channels(), rate: d.sample_rate(), looping, start: 0.0, shared: None }, levels))
     }
 
     /// Start the first playing `part` (0 to 1) of the way into the first file.
@@ -236,7 +243,15 @@ impl Decodable for LayeredMusic {
         let mut stems = LayeredDecoder::open(self);
         // A file whose length is not known starts at its start [design].
         let length = stems.first().and_then(|(_, s)| s.as_ref()).and_then(Source::total_duration);
-        if let Some(at) = length.filter(|_| self.start > 0.0).map(|l| l.mul_f32(self.start)) {
+        let shared = match (self.shared, length) {
+            (Some((t, made)), Some(l)) if l.as_secs_f64() > 0.0 => Duration::try_from_secs_f64((t + made.elapsed().as_secs_f64()).rem_euclid(l.as_secs_f64())).ok(),
+            (Some(_), None) => {
+                warn!("music: a file of unknown length starts at its start, not at the co-op clock");
+                None
+            }
+            _ => None,
+        };
+        if let Some(at) = shared.or_else(|| length.filter(|_| self.start > 0.0).map(|l| l.mul_f32(self.start))) {
             for stem in stems.iter_mut().filter_map(|(_, s)| s.as_mut()) {
                 let _ = stem.try_seek(at);
             }
@@ -464,6 +479,20 @@ struct Track {
     /// The place's music (a set or the cell's or worldspace's type), which the Pip-Boy
     /// radio turns down ([`radio_share`]); false for a battle loop and script music.
     place: bool,
+    /// Clock epoch and actual offset when this track started.
+    synced: Option<(u32, f64)>,
+    /// The co-op clock's reading it was started at, until its files are in.
+    shared_clock: Option<(f64, std::time::Instant)>,
+}
+
+impl Track {
+    fn needs_timeline_change(&self, timeline: Option<(u32, f64)>) -> bool {
+        self.place && match (self.synced, timeline) {
+            (Some((old, start)), Some((epoch, now))) => old != epoch || (now - start).abs() > crate::coop_audio::RESYNC,
+            (None, None) => false,
+            _ => true,
+        }
+    }
 }
 
 #[derive(Component)]
@@ -505,6 +534,11 @@ pub struct Music {
     regions: HashMap<u32, Option<u32>>,
     current: Option<Track>,
     leaving: Vec<Track>,
+    /// Clock reading, timeline and seed for the next place track.
+    next_shared: Option<(f64, (u32, f64), u64)>,
+    /// The co-op seed the marker's set was last picked with (a marker already stood in when
+    /// the session's seed arrived picks again).
+    seed_seen: Option<u64>,
     /// The music a script asked for.
     script: Option<Track>,
     /// The marker the player is in, the faction's standing towards the player there and
@@ -565,6 +599,8 @@ impl Default for Music {
             regions: HashMap::new(),
             current: None,
             leaving: Vec::new(),
+            next_shared: None,
+            seed_seen: None,
             script: None,
             marker: None,
             battle: Battle::default(),
@@ -748,10 +784,17 @@ fn cues(
     });
 }
 
+/// VFS folder listings are sorted. In co-op, choose from that list using the
+/// session's seed, the record and layer [design], independently of local music draws.
+fn folder_pick(rng: &mut SplitMix, shared_seed: Option<u64>, count: usize) -> usize {
+    let draw = shared_seed.map_or_else(|| rng.next_f32(), |seed| SplitMix(seed).next_f32());
+    (draw * count as f32) as usize
+}
+
 impl Music {
     /// The archive path of a music file as a record stores it; a folder stands for one
     /// of the `.mp3` files in it [hypothesis].
-    fn path(&mut self, vfs: &fnv_vfs::Vfs, file: &str) -> Option<String> {
+    fn path(&mut self, vfs: &fnv_vfs::Vfs, file: &str, shared_seed: Option<u64>) -> Option<String> {
         let path = fnv_vfs::normalize(&format!("music\\{}", file.trim_start_matches(['\\', '/'])));
         if !path.ends_with('\\') {
             return Some(path);
@@ -760,15 +803,15 @@ impl Music {
         if files.is_empty() {
             return None;
         }
-        let k = (self.rng.next_f32() * files.len() as f32) as usize;
+        let k = folder_pick(&mut self.rng, shared_seed, files.len());
         Some(files[k.min(files.len() - 1)].clone())
     }
 
     /// The archive path of a music file, saying once when a folder has none: a warning,
     /// or at debug level when the record naming it is the game's own (`own`; the base
     /// game's music types name Fallout 3's folders, #2757).
-    fn file_path(&mut self, vfs: &fnv_vfs::Vfs, file: &str, own: bool) -> Option<String> {
-        let path = self.path(vfs, file);
+    fn file_path(&mut self, vfs: &fnv_vfs::Vfs, file: &str, own: bool, shared_seed: Option<u64>) -> Option<String> {
+        let path = self.path(vfs, file, shared_seed);
         if path.is_none() && self.reported.insert(file.to_string()) {
             crate::game_files::say_missing(own, &format!("music: no files in music\\{file}"));
         }
@@ -779,7 +822,7 @@ impl Music {
     /// have it and it was not found unreadable), without reading it.
     fn playable(&mut self, vfs: &fnv_vfs::Vfs, file: &str) -> bool {
         // Only asked of the default objects' music, which may well not be shipped.
-        self.file_path(vfs, file, true).is_some_and(|p| vfs.exists(&p) && !matches!(self.files.peek(&p), Some(None)))
+        self.file_path(vfs, file, true, None).is_some_and(|p| vfs.exists(&p) && !matches!(self.files.peek(&p), Some(None)))
     }
 
     /// Start what is wanted, silent, with its layers fading in, as the place's music or
@@ -791,13 +834,16 @@ impl Music {
         let levels: Arc<[AtomicU32; 3]> = Arc::new([AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)]);
         let mut paths = Vec::new();
         // Whose record names the files: the set's, the battle's or the type's.
-        let own = crate::game_files::games_own(match w.key {
+        let form = match w.key {
             Key::Set { set, .. } => set,
             Key::Battle(form) | Key::Type(form) => form,
-        });
+        };
+        let own = crate::game_files::games_own(form);
+        let shared = self.next_shared.take();
         for (k, file) in w.files.iter().enumerate() {
             let Some(file) = file else { continue };
-            match self.file_path(vfs, file, own) {
+            let shared_seed = shared.map(|(_, _, seed)| seed ^ (u64::from(form) << 8) ^ k as u64);
+            match self.file_path(vfs, file, own, shared_seed) {
                 Some(p) => paths.push((k, p)),
                 None => self.failed += 1,
             }
@@ -817,6 +863,8 @@ impl Music {
             on_since: [now; 3],
             layer_names: w.layers,
             place: slot == Slot::Place && !matches!(w.key, Key::Battle(_)),
+            synced: shared.map(|(_, timeline, _)| timeline),
+            shared_clock: shared.map(|(time, _, _)| (time, std::time::Instant::now())),
         };
         let layers: Vec<&str> = (0..3).filter(|&k| w.on[k] && w.files[k].is_some()).map(|k| w.layers[k]).collect();
         t.layer_names = w.layers;
@@ -862,7 +910,7 @@ impl Music {
             stems.push((k, bytes));
         }
         t.entity = format.map(|(channels, rate)| {
-            let music = assets.add(LayeredMusic { stems, levels: t.levels.clone(), channels, rate, looping, start: 0.0 });
+            let music = assets.add(LayeredMusic { stems, levels: t.levels.clone(), channels, rate, looping, start: 0.0, shared: t.shared_clock });
             commands.spawn((AudioPlayer::<LayeredMusic>(music), PlaybackSettings::DESPAWN, MusicSound, SoundCategory::Music)).id()
         });
         match t.entity {
@@ -955,7 +1003,7 @@ fn marker_near<'c>(
 /// The world the music reads: where the player is, the clock, the game files.
 type Where<'a> = (Res<'a, PlayWorld>, Res<'a, Location>, Res<'a, SimState>, Option<Res<'a, Player>>, Option<Res<'a, nvf_assets::GameData>>);
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn play(
     mut commands: Commands,
     time: Res<Time<Real>>,
@@ -968,7 +1016,7 @@ fn play(
     state: Res<State<PlayState>>,
     mut assets: ResMut<Assets<LayeredMusic>>,
     (main_menu, intro): (Option<Res<crate::main_menu::MainMenu>>, Option<Res<crate::intro::Intro>>),
-    tweaks: Option<Res<crate::tweaks::TweakSettings>>,
+    (tweaks, shared): (Option<Res<crate::tweaks::TweakSettings>>, Option<Res<crate::coop_audio::SharedAudio>>),
     sfx: Option<Res<crate::sfx::Sfx>>,
     poker: Option<Res<crate::poker::PokerScreen>>,
     sinks: Query<&AudioSink, With<MusicSound>>,
@@ -1055,11 +1103,16 @@ fn play(
     let controller = at.and_then(|(m, _)| places.forms.controllers.get(&m.controller?));
     // A faction not yet measured counts as neutral.
     let relation = controller.and_then(|c| c.faction.map(|f| cues.relations.get(&f).copied().unwrap_or(0)));
-    if music.marker.map(|m| (m.0, m.1)) != at.map(|(m, _)| (m.ref_id, relation)) {
+    let seed_now = shared.as_deref().and_then(|s| s.seed.filter(|_| s.on));
+    let repick = music.seed_seen != seed_now && at.is_some();
+    if repick || music.marker.map(|m| (m.0, m.1)) != at.map(|(m, _)| (m.ref_id, relation)) {
+        music.seed_seen = seed_now;
         let same_marker = music.marker.map(|m| m.0) == at.map(|(m, _)| m.ref_id);
         music.marker = at.map(|(m, _)| {
             let sets = controller.map_or(&[][..], |c| c.sets_for(relation));
-            (m.ref_id, relation, music.pick(sets))
+            // In co-op every game picks the same set for the marker (`crate::coop_audio`).
+            let shared_pick = shared.as_deref().and_then(|s| s.pick(m.ref_id, relation, sets.len())).map(|i| sets[i]);
+            (m.ref_id, relation, shared_pick.or_else(|| music.pick(sets)))
         });
         let standing = |r: Option<i64>| match r {
             Some(1) => "enemy",
@@ -1230,6 +1283,16 @@ fn play(
         place(music)
     };
 
+    // Restart place music when the shared timeline arrives, moves, or goes away.
+    let local = time.elapsed_secs_f64();
+    let shared_now = shared.as_deref().and_then(|s| {
+        let now = s.now(local)?;
+        Some((now, (s.epoch, now - local), s.seed?))
+    });
+    if let Some(mut old) = music.current.take_if(|t| t.needs_timeline_change(shared_now.map(|(_, timeline, _)| timeline))) {
+        old.target = [0.0; 3];
+        music.leaving.push(old);
+    }
     // A change of music: what plays fades out, what is wanted starts. A battle loop
     // takes over within its own fade time.
     if music.current.as_ref().map(|t| t.key) != wanted.as_ref().map(|w| w.key) {
@@ -1244,6 +1307,10 @@ fn play(
         if let Some(w) = &wanted {
             if matches!(w.key, Key::Battle(_)) {
                 music.battle_sets += 1;
+            } else if let Some((t, _, _)) = shared_now {
+                // The place's music at the co-op clock's point (`crate::coop_audio`).
+                info!("music: {} at the co-op clock ({t:.1} s)", w.name);
+                music.next_shared = shared_now;
             }
             let t = music.start(&mut commands, &data.vfs, &mut assets, w, now, Slot::Place);
             music.current = Some(t);
@@ -1791,7 +1858,32 @@ mod tests {
             on_since: [0.0; 3],
             layer_names: ONE_LAYER,
             place,
+            synced: None,
+            shared_clock: None,
         }
+    }
+
+    #[test]
+    fn shared_music_folders_ignore_local_random_draws() {
+        let mut host = SplitMix(1);
+        let mut guest = SplitMix(2);
+        assert_ne!(folder_pick(&mut host, None, 1024), folder_pick(&mut guest, None, 1024));
+        let before = (host, guest);
+        assert_eq!(folder_pick(&mut host, Some(42), 1024), folder_pick(&mut guest, Some(42), 1024));
+        assert_eq!((host, guest), before);
+    }
+
+    #[test]
+    fn only_place_music_restarts_when_the_shared_timeline_changes() {
+        let mut place = track(true);
+        assert!(!place.needs_timeline_change(None), "single-player playback stays local");
+        assert!(place.needs_timeline_change(Some((1, 10.2))), "joined");
+        place.synced = Some((1, 10.2));
+        assert!(!place.needs_timeline_change(Some((1, 10.0))), "within tolerance");
+        assert!(place.needs_timeline_change(Some((1, 9.9))), "drift from track start within one epoch");
+        assert!(place.needs_timeline_change(Some((2, 10.2))), "clock moved");
+        assert!(place.needs_timeline_change(None), "left");
+        assert!(!track(false).needs_timeline_change(Some((1, 10.2))), "other music stays local");
     }
 
     /// What the mixer is told for the first layer of `t`.
@@ -1992,7 +2084,7 @@ mod tests {
         let (a, b) = (wav(&[8192, 16384, -8192, 0]), wav(&[16384, 16384, 16384, 16384]));
         let first = open(&a).expect("the test's WAV decodes");
         let levels: Arc<[AtomicU32; 3]> = Arc::new([AtomicU32::new(1f32.to_bits()), AtomicU32::new(0), AtomicU32::new(0.5f32.to_bits())]);
-        let music = LayeredMusic { stems: vec![(0, a), (2, b)], levels: levels.clone(), channels: first.channels(), rate: first.sample_rate(), looping: true, start: 0.0 };
+        let music = LayeredMusic { stems: vec![(0, a), (2, b)], levels: levels.clone(), channels: first.channels(), rate: first.sample_rate(), looping: true, start: 0.0, shared: None };
         let mut d = music.decoder();
         let got: Vec<f32> = (0..6).map(|_| d.next().unwrap()).collect();
         // The first file at full level and the third at half; then both from the start.
