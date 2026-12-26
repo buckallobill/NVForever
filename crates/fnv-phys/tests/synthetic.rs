@@ -1502,6 +1502,18 @@ fn actor_zones_let_loose_bodies_through() {
 }
 
 #[test]
+fn non_collidable_plants_let_loose_bodies_through_but_not_rays() {
+    let z = drop_on_slab(layers::NON_COLLIDABLE, None);
+    assert!(z < 20.0, "a Non Collidable slab held the body at z {z}");
+    let z = drop_on_slab(layers::NON_COLLIDABLE, Some(layers::STATIC));
+    assert!((z - 104.0).abs() < 2.0, "switched to Static, the body rests at z {z}");
+    let mut w = ground();
+    w.add_ref(&at(1, [110.0, 0.0, 100.0]), &[on_layer(boxed([10.0, 300.0, 100.0]), layers::NON_COLLIDABLE)]);
+    let hit = w.queries().ray([0.0, 50.0, 100.0], [1.0, 0.0, 0.0], 1_000.0, &Filter::default()).unwrap();
+    assert_eq!(hit.owner.key(), Key::Ref(1));
+}
+
+#[test]
 fn actor_zones_stop_characters_but_not_rays() {
     let mut w = ground();
     // A wall across the path, west face at x = 100, in front of a static wall at x = 300.

@@ -175,8 +175,8 @@ impl PhysWorld {
         }
         // Into or out of a layer that stops actors only: loose bodies stop or start
         // meeting it (#7227).
-        let actor_only = crate::layers::actor_only();
-        if actor_only.contains(was) != actor_only.contains(layer) {
+        let no_contacts = crate::layers::no_contacts();
+        if no_contacts.contains(was) != no_contacts.contains(layer) {
             self.set_actor_only_contacts(h, layer);
         }
         self.sync_npc_solid(h);
