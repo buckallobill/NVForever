@@ -1213,11 +1213,6 @@ impl Shadow {
         self.held.remove(&(reference, comp::POSE));
     }
 
-    /// A rise or a new push can end a rest without changing life.
-    pub fn forget_pose(&mut self, reference: u32) {
-        self.held.remove(&(reference, comp::POSE));
-    }
-
     /// The references the guest holds a value of component `comp` for, as sent.
     pub fn refs_with(&self, comp: u8) -> Vec<u32> {
         self.held.keys().filter(|(_, c)| *c == comp).map(|(r, _)| *r).collect()
