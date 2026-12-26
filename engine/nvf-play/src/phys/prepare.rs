@@ -193,6 +193,7 @@ fn read_model_unguarded(data: &GameData, path: &str, times: &mut LoadTimes) -> M
 /// clone (references and `Arc`s).
 #[derive(Clone)]
 pub struct Source {
+    pub wheel_materials: bool,
     pub d: PlayData,
     /// Without archives only terrain and collision primitives load.
     pub data: Option<GameData>,
@@ -405,7 +406,7 @@ pub fn cell(src: &Source, job: &Job) -> Prepared {
             (out.surface, out.terrain) =
                 terrain_guarded(job.cell, s, heights[1][1].as_deref(), |s| PreparedTerrain::from_surface(&src.params, (x, y), s));
         }
-        if let Some(terrain) = &mut out.terrain {
+        if let Some(terrain) = out.terrain.as_mut().filter(|_| src.wheel_materials) {
             use fnv_world::land::{LandParts, load_land};
             let parts = LandParts { heights: false, normals: false, colors: false, layers: true };
             if let Some(layers) = load_land(d.lo, d.schema, land, parts) {

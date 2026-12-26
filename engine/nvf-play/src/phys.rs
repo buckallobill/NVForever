@@ -1850,7 +1850,7 @@ impl PhysState {
     }
 
     fn source(&self, ctx: &LoadCtx) -> Source {
-        Source { d: *ctx.d, data: ctx.data.cloned(), models: self.models.clone(), params: self.world.params }
+        Source { wheel_materials: self.world.mod_physics, d: *ctx.d, data: ctx.data.cloned(), models: self.models.clone(), params: self.world.params }
     }
 
     /// The work of preparing `cell`, to run on any thread.
@@ -3181,7 +3181,9 @@ impl PhysState {
         known.extend(self.loader.pending());
         let mut anchors = self.world.driven_vehicle_anchors();
         anchors.extend_from_slice(&self.bike_anchors);
-        anchors.extend(self.world.thrown_ragdoll_anchors(fnv_sim::FormId::PLAYER_REF.0));
+        if self.world.careful_falls() {
+            anchors.extend(self.world.thrown_ragdoll_anchors(fnv_sim::FormId::PLAYER_REF.0));
+        }
         let plan = cells::plan_around(self.space, &known, feet, &anchors);
         crate::perf_probe::add(crate::perf_probe::K::PhysPlans, 1);
         crate::perf_probe::add(crate::perf_probe::K::PhysNonEmpty, (!plan.load.is_empty() || !plan.unload.is_empty()) as u64);
@@ -3391,6 +3393,7 @@ impl PhysState {
     /// it reads them as door travel does [design, #5771].
     pub fn staged_like(&self, d: &PlayData, to: Location) -> PhysState {
         let mut world = PhysWorld::new(self.world.params);
+        world.mod_physics = self.world.mod_physics;
         world.set_standalone_hit_volumes(self.world.standalone_hit_volumes());
         let mut s = PhysState {
             models: self.models.clone(),
@@ -3605,7 +3608,8 @@ fn sync_land_friction(
     }
 }
 
-fn init_phys(d: Res<PlayWorld>, mut phys: ResMut<PhysState>) {
+fn init_phys(d: Res<PlayWorld>, mut phys: ResMut<PhysState>, mods: Option<Res<crate::codemod_p2d::Phase2dBridge>>) {
+    phys.world.mod_physics = mods.is_some();
     phys.set_world(&d, d.world);
     phys.space = match d.interior {
         Some(id) => Space::Interior(id),

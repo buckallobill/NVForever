@@ -24,6 +24,13 @@ fn ground() -> PhysWorld {
     w
 }
 
+/// [`ground`] in a game with code mods.
+fn modded_ground() -> PhysWorld {
+    let mut w = ground();
+    w.mod_physics = true;
+    w
+}
+
 fn at(p: [f32; 3]) -> Iso {
     Iso { translation: p, rotation: ID }
 }
@@ -643,7 +650,7 @@ fn a_torn_pose_shows_in_its_widest_joint_gap() {
 #[test]
 fn a_fast_throw_is_not_kicked_off_the_ground() {
     for dt in [0.007, 0.016, 0.033] {
-        let mut w = ground();
+        let mut w = modded_ground();
         w.set_step(dt);
         let rag = figure();
         let poses: Vec<Iso> = rag.bodies.iter().map(|b| at([-1500.0, 100.0, 150.0]).compose(&b.rest())).collect();
@@ -667,7 +674,7 @@ fn a_fast_throw_is_not_kicked_off_the_ground() {
 #[test]
 fn a_fast_throw_goes_through_no_thin_wall_or_ground() {
     for dt in [0.007, 0.016, 0.033] {
-        let mut w = ground();
+        let mut w = modded_ground();
         w.set_step(dt);
         assert!(w.add_static_box(0x500, [0.0, 0.0, 200.0], [0.25, 500.0, 200.0]));
         let rag = figure();
@@ -686,7 +693,7 @@ fn a_fast_throw_goes_through_no_thin_wall_or_ground() {
 /// A person's pelvis body is "Bip01 NonAccum": thrown, their thighs come forward all the same.
 #[test]
 fn a_thrown_persons_thighs_are_braced() {
-    let mut w = ground();
+    let mut w = modded_ground();
     let cap = |a: [f32; 3], b: [f32; 3], radius: f32| Shape::Capsule { a, b, radius };
     let down = [0.0, 0.0, -1.0];
     let hip = JointKind::Ragdoll { twist_a: down, plane_a: X, twist_b: down, plane_b: X, cone_max: 1.5, plane_min: -1.2, plane_max: 1.2, twist_min: -0.4, twist_max: 0.4 };
@@ -1981,7 +1988,7 @@ fn folded_leg(w: &mut PhysWorld, rise: f32) -> Arc<Ragdoll> {
 
 #[test]
 fn a_shin_folded_over_a_lying_thigh_falls_back() {
-    let mut w = ground();
+    let mut w = modded_ground();
     folded_leg(&mut w, 0.0);
     for _ in 0..60 {
         w.step();
@@ -1992,7 +1999,7 @@ fn a_shin_folded_over_a_lying_thigh_falls_back() {
 
 #[test]
 fn a_knee_in_the_air_is_left_bent() {
-    let mut w = ground();
+    let mut w = modded_ground();
     let rag = folded_leg(&mut w, 600.0);
     for _ in 0..30 {
         w.step();
@@ -2005,7 +2012,7 @@ fn a_knee_in_the_air_is_left_bent() {
 /// A man's elbows are stored further down the upper arm than his skeleton's: thrown, his arm must not stretch.
 #[test]
 fn a_joint_stored_off_the_skeletons_keeps_the_bones_length() {
-    let mut w = ground();
+    let mut w = modded_ground();
     let rag = Arc::new(Ragdoll {
         bodies: vec![
             body("Bip01 L Forearm", Shape::Capsule { a: [3.0, 0.0, 0.0], b: [15.0, 0.0, 0.0], radius: 2.0 }, 2.0, [17.0, 0.0, 300.0]),
@@ -2027,7 +2034,7 @@ fn a_joint_stored_off_the_skeletons_keeps_the_bones_length() {
 
 /// The share of 0.3 to 1.2 s of a flight a limb thrown flipping, `bend` bent, stays between some 30 and 95 degrees.
 fn thrown_bent(lower: &str, upper: &str, bend: f32) -> f32 {
-    let mut w = ground();
+    let mut w = modded_ground();
     let (sin, cos) = 1.22f32.sin_cos();
     let hinge = JointKind::Hinge { axis_a: Y, perp_a: [cos, 0.0, -sin], axis_b: Y, perp_b: X, limits: Some([-0.87, 1.52]) };
     let rag = Arc::new(Ragdoll {
@@ -2065,6 +2072,7 @@ const RATES: [f32; 3] = [143.0, 60.0, 30.0];
 
 fn ground_at(hz: f32, gravity: f32) -> PhysWorld {
     let mut w = PhysWorld::new(PhysParams { dt: 1.0 / hz, gravity, ..PhysParams::default() });
+    w.mod_physics = true;
     for x in -1..=0 {
         for y in -1..=0 {
             w.add_terrain((x, y), &vec![0.0; SIDE * SIDE]);
@@ -2116,7 +2124,7 @@ fn motion(w: &PhysWorld, id: u32, rag: &Ragdoll) -> ([f32; 3], f32, f32) {
 fn a_body_no_mod_asked_for_falls_as_before() {
     let rag = person();
     let fall = |before: &dyn Fn(&mut PhysWorld), then: &dyn Fn(&mut PhysWorld)| {
-        let mut w = ground();
+        let mut w = modded_ground();
         before(&mut w);
         w.add_ragdoll(&RagdollStart { velocity: [300.0, 0.0, 200.0], ..start(0x10, &rag, &leaning(&rag, 3, 4.0)) });
         then(&mut w);
@@ -2226,6 +2234,7 @@ fn the_pull_loses_to_gravity_and_finds_its_place_without_it() {
             let (mut w, rag) = arm_world(hinge, hz);
             w.set_limp_feel(7, f);
             let mut calm = PhysWorld::new(PhysParams { dt: 1.0 / hz, gravity, ..PhysParams::default() });
+            calm.mod_physics = true;
             if gravity == 0.0 {
                 let rest: Vec<Iso> = rag.bodies.iter().map(|b| b.rest()).collect();
                 calm.add_ragdoll(&start(7, &rag, &rest));
@@ -2361,6 +2370,7 @@ fn a_soft_body_gains_no_energy() {
         for k in 0..4 {
             let run = |f: Option<LimpFeel>| {
                 let mut w = PhysWorld::new(PhysParams { dt: 1.0 / hz, ..PhysParams::default() });
+                w.mod_physics = true;
                 w.set_limp_feel(0x10, f);
                 w.add_ragdoll(&start(0x10, &rag, &leaning(&rag, k, 2000.0)));
                 w.set_ragdoll_rigid_velocity(0x10, [100.0, 100.0, 2096.0], [200.0, 0.0, 0.0], [1.0, 4.0, 0.0]);
@@ -2426,7 +2436,7 @@ fn a_scattered_throw_is_no_bigger_and_never_twice_alike() {
 fn a_soft_body_falls_as_before_until_it_lands() {
     let rag = person();
     let after = |f: Option<LimpFeel>, steps: usize| {
-        let mut w = ground();
+        let mut w = modded_ground();
         w.set_limp_feel(0x10, f);
         w.add_ragdoll(&RagdollStart { velocity: [150.0, 0.0, 200.0], ..start(0x10, &rag, &leaning(&rag, 3, 40.0)) });
         for _ in 0..steps {
@@ -2476,7 +2486,7 @@ fn a_soft_body_drops_as_fast_as_before() {
 fn a_shove_scatters_nobody() {
     let rag = person();
     let spins = |velocity: [f32; 3]| {
-        let mut w = ground();
+        let mut w = modded_ground();
         w.set_limp_feel(0x10, Some(feel(0.25, 0.2, 1.0)));
         w.add_ragdoll(&RagdollStart { velocity, ..start(0x10, &rag, &leaning(&rag, 0, 4.0)) });
         w.ragdoll_spins(0x10).unwrap().into_iter().flatten().map(|s| dot3(s, s).sqrt()).fold(0.0f32, f32::max)
@@ -2491,7 +2501,7 @@ fn a_shove_scatters_nobody() {
 fn a_thrown_body_flies_until_it_lands() {
     let rag = person();
     let flown = |f: Option<LimpFeel>, velocity: [f32; 3]| {
-        let mut w = ground();
+        let mut w = modded_ground();
         w.set_limp_feel(0x10, f);
         w.add_ragdoll(&RagdollStart { velocity, ..start(0x10, &rag, &leaning(&rag, 0, 4.0)) });
         let flies: Vec<bool> = (0..300)
@@ -2522,7 +2532,7 @@ fn a_late_throw_is_the_same_throw() {
         let v: Vec<[f32; 3]> = n.iter().flatten().map(|b| b.linvel).collect();
         v.iter().map(|v| v[0]).sum::<f32>() / v.len() as f32
     };
-    let mut w = ground();
+    let mut w = modded_ground();
     w.set_limp_feel(0x10, Some(feel(0.25, 0.2, 1.0)));
     assert!(!w.throw_ragdoll(0x10, [600.0, 0.0, 150.0]), "no body");
     w.add_ragdoll(&start(0x10, &rag, &leaning(&rag, 0, 4.0)));
@@ -2543,7 +2553,7 @@ fn a_late_throw_is_the_same_throw() {
 #[test]
 fn a_feel_stays_through_cuts_rest_and_a_blast() {
     let rag = person();
-    let mut w = ground();
+    let mut w = modded_ground();
     w.set_limp_feel(0x10, Some(feel(0.25, 0.2, 1.0)));
     w.add_ragdoll(&start(0x10, &rag, &leaning(&rag, 2, 4.0)));
     for _ in 0..120 {
@@ -2599,7 +2609,7 @@ fn a_limp_living_rig_is_soft_and_a_powered_one_is_left_alone() {
 fn eight_soft_bodies_cost() {
     let rag = person();
     let run = |f: Option<LimpFeel>| {
-        let mut w = ground();
+        let mut w = modded_ground();
         for id in 0..8u32 {
             w.set_limp_feel(0x10 + id, f.clone());
             let mut at = leaning(&rag, id as usize, 60.0);
@@ -2623,7 +2633,7 @@ fn eight_soft_bodies_cost() {
 fn the_setting_for_everyone_is_the_same_fall_as_a_mods() {
     let rag = person();
     let fall = |set: &dyn Fn(&mut PhysWorld)| {
-        let mut w = ground();
+        let mut w = modded_ground();
         set(&mut w);
         for id in [0x10, 0x11] {
             let mut at = leaning(&rag, 3, 4.0);
@@ -2658,7 +2668,7 @@ fn the_setting_for_everyone_is_the_same_fall_as_a_mods() {
 fn a_braced_throw_is_not_scattered_as_well() {
     let rag = person();
     let spins = |on: bool| {
-        let mut w = ground();
+        let mut w = modded_ground();
         w.add_ragdoll(&start(0x14, &rag, &leaning(&rag, 0, 40.0)));
         assert!(w.tumble_ragdoll(0x14, [500.0, 0.0, 250.0]));
         w.set_limp_feel_of_all(on.then(LimpFeel::natural));
@@ -2666,4 +2676,24 @@ fn a_braced_throw_is_not_scattered_as_well() {
         w.ragdoll_spins(0x14)
     };
     assert_eq!(spins(false), spins(true));
+}
+
+/// With no code mod and the setting off, a body falls as the physics alone has it: a folded shin stays over its thigh.
+#[test]
+fn without_mods_a_folded_knee_is_left_to_the_physics() {
+    let folded = |mods: bool| {
+        let mut w = ground();
+        w.mod_physics = mods;
+        assert_eq!(w.careful_falls(), mods);
+        folded_leg(&mut w, 0.0);
+        for _ in 0..60 {
+            w.step();
+        }
+        nodes(&w, 9)[0].apply([28.0, 0.0, 0.0])[2]
+    };
+    let (plain, careful) = (folded(false), folded(true));
+    assert!(plain > careful, "{plain} {careful}");
+    let mut w = ground();
+    w.set_limp_feel_of_all(Some(LimpFeel::natural()));
+    assert!(w.careful_falls(), "the setting alone");
 }

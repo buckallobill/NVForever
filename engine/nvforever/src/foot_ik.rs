@@ -372,7 +372,7 @@ pub(crate) fn place(
     // places both feet. Even easing out a previous drop would move the pelvis.
     // A player lying as a ragdoll keeps a grounded capsule too, but the physics places
     // the legs, as an NPC's `Corpse`: feet raised off the ground they lay on stuck up in the air.
-    if seat.as_deref().is_some_and(|s| s.seated && s.on.is_none()) || knock.as_deref().is_some_and(|k| k.ragdolled()) {
+    if seat.as_deref().is_some_and(|s| s.seated && s.on.is_none()) || (bridge.is_some() && knock.as_deref().is_some_and(|k| k.ragdolled())) {
         if let Some(root) = body.as_deref().and_then(PlayerBody::third_person_root) {
             if let Ok(mut st) = states.get_mut(root) {
                 *st = FootIk { legs: st.legs, tilt: [Quat::IDENTITY; 2], ..default() };

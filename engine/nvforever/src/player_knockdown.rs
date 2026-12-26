@@ -736,7 +736,7 @@ impl PlayerKnockdown {
     /// Whether the first-person rig (arms and weapon) must stay hidden for this knockdown,
     /// from the fall through lying and getting up until the player stands again.
     pub fn hides_first_person(&self) -> bool {
-        self.down.is_some() || self.leaving.is_some_and(|l| l.outside)
+        self.down.as_ref().is_some_and(|d| d.modded || d.outside_view) || self.leaving.is_some_and(|l| l.outside)
     }
 
     /// Whether the camera shows the player from outside this frame: the player's own view
@@ -776,6 +776,9 @@ struct Down {
     /// The camera views the player from outside throughout this knockdown (any knockdown
     /// with a body/ragdoll, a co-op revive, or one started in third person).
     outside_view: bool,
+    /// Code mods run in this game: the smooth get-up and its camera, the clear spot to
+    /// stand on, and no first-person arms while down. Off, the get-up is the game's own.
+    modded: bool,
     /// The third-person rig's root and the rig, when its ragdoll took it.
     body: Option<(Entity, ActorRig)>,
     phase: Phase,
@@ -979,7 +982,7 @@ fn tell_throw(tables: &mut Tables, shove: Option<[f32; 3]>) {
 }
 
 /// What the player's body plays, what it rides, and what the other players' games are told.
-type ShownRiddenTold<'w> = (Option<Res<'w, crate::idles::PlayerIdles>>, Option<ResMut<'w, RideToggle>>, Option<ResMut<'w, Tables>>);
+type ShownRiddenTold<'w> = (Option<Res<'w, crate::idles::PlayerIdles>>, Option<ResMut<'w, RideToggle>>, Option<ResMut<'w, Tables>>, Option<Res<'w, nvf_play::codemod_p2d::Phase2dBridge>>);
 
 /// Start, carry on and end the player's knockdown.
 #[allow(clippy::too_many_arguments)]
@@ -996,7 +999,7 @@ pub(crate) fn watch(
     mut kd: ResMut<PlayerKnockdown>,
     mut pushes: MessageWriter<nvf_play::combat::ActorPush>,
     actor_world: Option<Res<crate::actors::ActorWorld>>,
-    (idles, mut ride, mut tables): ShownRiddenTold<'_>,
+    (idles, mut ride, mut tables, mods): ShownRiddenTold<'_>,
 ) {
     let me = FormId::PLAYER_REF;
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
@@ -1064,7 +1067,7 @@ pub(crate) fn watch(
         let mut corpse = body.third_rig().and_then(|(root, rig)| Some((root, data.as_deref().and_then(|d| ragdolls.corpse(d, &rig, &templates))?, rig)));
         let crash = ride.as_deref_mut().and_then(RideToggle::take_crash);
         let shove = rt.game.take_shove(me);
-        if let Some(t) = tables.as_deref_mut().filter(|t| t.on) {
+        if let Some(t) = tables.as_deref_mut().filter(|t| t.on && mods.is_some()) {
             tell_throw(t, shove);
         }
         if let (Some((_, c, _)), Some(v)) = (corpse.as_mut(), shove) {
@@ -1105,13 +1108,19 @@ pub(crate) fn watch(
             info!("player knockdown: a revive: the camera follows the body");
         }
         let crash_cam = crash.filter(|_| body.is_some()).map(|cr| CrashCamera::new(&cr));
-        let outside_view = body.is_some() || chase.is_some() || !was_first;
-        control.knockdown_cam = outside_view;
+        let modded = phys.as_deref().is_some_and(|p| p.world.mod_physics);
+        if !modded && was_first && body.is_some() {
+            control.pov = Pov::Third;
+        }
+        // Without code mods only a revive is followed from outside.
+        let outside_view = chase.is_some() || modded && (body.is_some() || !was_first);
+        control.knockdown_cam = modded && outside_view;
         kd.down = Some(Down {
             fell_from_ride: crash.is_some().then_some(player.feet),
             was_first: was_first && body.is_some(),
             outside: !was_first,
             outside_view,
+            modded,
             slide_hold: crash.is_some() && body.is_some(),
             slide_time: 0.0,
             body,
@@ -1132,7 +1141,7 @@ pub(crate) fn watch(
         return;
     }
     let d = kd.down.as_mut().expect("checked");
-    control.knockdown_cam = d.outside_view;
+    control.knockdown_cam = d.modded && d.outside_view;
     d.real += real.delta_secs();
     match &mut d.phase {
         Phase::Lying if k.lying() => {
@@ -1184,7 +1193,7 @@ pub(crate) fn watch(
                 .as_ref()
                 .and_then(|(_, rig)| pelvis_head(rig, &globals));
             kd.clip = None;
-            kd.hold = d.body.as_ref().map(|(root, rig)| PoseHold::of(*root, rig, &globals));
+            kd.hold = d.body.as_ref().filter(|_| d.modded).map(|(root, rig)| PoseHold::of(*root, rig, &globals));
             kd.off_wall = d.body.as_ref().zip(kd.hold.as_ref()).and_then(|((root, _), hold)| {
                 let (pelvis, head) = hold.ends?;
                 Some(OffWall { root: *root, pelvis, head, shift: Vec3::ZERO, given: None })
@@ -1216,7 +1225,7 @@ pub(crate) fn watch(
                         p.place_player(pelvis, 60.0, 1000.0);
                         player.feet = p.player.as_ref().map_or(pelvis, |c| c.feet);
                         // The body is laid over the clear spot, not back into what it lay in.
-                        if let Some(by) = stand_clear(p, &mut player, d.fell_from_ride) {
+                        if d.modded && let Some(by) = stand_clear(p, &mut player, d.fell_from_ride) {
                             let shift = |a: [f32; 3]| [a[0] + by.x, a[1] + by.y, a[2]];
                             lay = lay.map(|(a, b)| (shift(a), shift(b)));
                         }
@@ -1262,7 +1271,7 @@ pub(crate) fn watch(
             // lay it over where the ragdoll lay.
             if *seen && !*aligned && *frames >= 2 {
                 *aligned = true;
-                kd.clip = *idle;
+                kd.clip = idle.filter(|_| d.modded);
                 // Under the hold the bones show the ragdoll's pose: the hold knows the clip's.
                 let got = kd.hold.as_ref().and_then(|h| h.got).or_else(|| body.third_rig().and_then(|(_, rig)| pelvis_head(&rig, &globals)));
                 if let Some(h) = kd.hold.as_mut() {
@@ -1277,7 +1286,7 @@ pub(crate) fn watch(
                             player.heading = heading;
                             kd.relaid = true;
                             if let Some(p) = phys.as_deref_mut() {
-                                if has_room(p, feet) {
+                                if !d.modded || has_room(p, feet) {
                                     p.place_player(feet, 60.0, 1000.0);
                                     player.feet = p.player.as_ref().map_or(feet, |c| c.feet);
                                 }
@@ -1305,7 +1314,7 @@ pub(crate) fn watch(
                 control.knockdown_cam = false;
                 d.view_back(&mut control);
                 // The view goes back from where it is, not at once.
-                kd.leaving = d.outside_view.then(|| cams.single().ok().map(|&from| Leave { from, age: 0.0, outside: true, lent: 0.0 })).flatten();
+                kd.leaving = (d.modded && d.outside_view).then(|| cams.single().ok().map(|&from| Leave { from, age: 0.0, outside: true, lent: 0.0 })).flatten();
                 kd.down = None;
                 kd.sync_first_rig_log(false);
             }
@@ -1383,6 +1392,9 @@ pub(crate) fn follow(real: Res<Time<Real>>, mut kd: ResMut<PlayerKnockdown>, mut
     if !matches!(d.phase, Phase::Lying) && d.crash_cam.is_none() {
         // Getting up: the third-person camera takes over once the lying pose has become the clip's, in one cut.
         // Eased over from the start of that, it swung round the body, which leaned over and left the picture.
+        if !d.modded {
+            return;
+        }
         if let Some(view) = d.rising_view(holding) {
             *t = view;
         } else if let Some(ease) = ease.as_mut() {
@@ -1894,6 +1906,7 @@ mod tests {
                 was_first: true,
                 outside: false,
                 outside_view,
+                modded: true,
                 body: None,
                 phase,
                 real: 0.0,
@@ -1981,6 +1994,14 @@ mod tests {
         // the first-person rig until up.
         let no_body = down(None, false, Phase::Lying);
         assert!(!no_body.camera_outside() && !no_body.third_person_view(&held) && no_body.hides_first_person());
+        // Without code mods too: a revive is followed, another fall is left at the eye.
+        let plain = |mut kd: PlayerKnockdown| {
+            kd.down.as_mut().unwrap().modded = false;
+            kd
+        };
+        let revived = plain(down(chase, true, Phase::Lying));
+        assert!(revived.camera_outside() && revived.hides_first_person());
+        assert!(!plain(down(None, false, Phase::Lying)).hides_first_person());
         let third = PlayerControl { pov: Pov::Third, ..default() };
         assert!(PlayerKnockdown::default().third_person_view(&third));
     }

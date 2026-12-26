@@ -400,12 +400,13 @@ fn laid_over(stood: Transform, world: Affine3A, pose: (Vec3, Vec3), lay: (Vec3, 
 fn lay_over(
     (time, mut commands): (Res<Time>, Commands),
     mut script: Option<ResMut<ScriptState>>,
-    (mut phys, mut residents): (Option<ResMut<PhysState>>, Option<ResMut<crate::residents::Residents>>),
+    (mut phys, mut residents, mods): (Option<ResMut<PhysState>>, Option<ResMut<crate::residents::Residents>>, Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>),
     mut rising: Query<(Entity, &RefVisual, &ActorRig, &BlendPlayer, &mut KnockedOut)>,
     mut transforms: Query<&mut Transform>,
     globals: Query<&GlobalTransform>,
     parents: Query<&ChildOf>,
 ) {
+    let modded = mods.is_some();
     for (e, r, rig, player, mut ko) in &mut rising {
         let Phase::Align { lay, clip, .. } = &ko.phase else { continue };
         if !player.layers[0].as_ref().is_some_and(|l| Arc::ptr_eq(&l.clip, clip)) {
@@ -434,12 +435,20 @@ fn lay_over(
             // by now, so the rays meet the floor.
             let lying = nvf_play::space::to_game(lay.0);
             let stood = t.translation.z;
-            let ground = phys.as_deref_mut().and_then(|p| get_up_ground(lying, [t.translation.x, t.translation.y], |at, down| p.standing_ground(at, down)));
+            let ground = if modded {
+                phys.as_deref_mut().and_then(|p| get_up_ground(lying, [t.translation.x, t.translation.y], |at, down| p.standing_ground(at, down)))
+            } else {
+                phys.as_deref_mut().and_then(|p| p.ground_below(lying, GROUND_LOOK_UP, GROUND_LOOK_DOWN))
+                    .map(|hit| hit.point[2]).filter(|&z| another_level(z, stood)).map(|z| {
+                        let g = StandingGround { bare: z, feet: z, drawn: z };
+                        (g, g)
+                    })
+            };
             let mut feet = t.translation.to_array();
             let mut elsewhere = false;
             match ground {
                 Some((under, stands)) => {
-                    elsewhere = got_up_elsewhere(under.drawn, stood, moved);
+                    elsewhere = !modded || got_up_elsewhere(under.drawn, stood, moved);
                     if another_level(under.drawn, stood) {
                         info!("knockout: {:08X} fell {:.0} units while it lay: it gets up at z {:.0}, not {:.0} (pelvis at z {:.0}, its feet come to z {:.0})", r.0, stood - under.drawn, under.drawn, stood, lying[2], stands.drawn);
                     } else {
@@ -473,7 +482,9 @@ fn lay_over(
             *root = t;
         }
         // The propagated transforms are still the last picture's: how it lay.
-        commands.entity(e).insert(GetUpEase::of(e, rig, &globals, length));
+        if modded {
+            commands.entity(e).insert(GetUpEase::of(e, rig, &globals, length));
+        }
         ko.phase = Phase::Rising { clip, until: time.elapsed_secs() + length, at: t.translation, heading: crate::nav::tr_heading(&t), lift };
     }
 }
@@ -701,6 +712,7 @@ mod lay_over_tests {
     fn no_frame_shows_it_where_it_stood() {
         let mut world = World::new();
         world.init_resource::<Time>();
+        world.init_resource::<nvf_play::codemod_p2d::Phase2dBridge>();
         let place = world_root();
         let top = world.spawn((place, GlobalTransform::from(place))).id();
         let lies = Transform::from_xyz(120.0, 40.0, 30.0);

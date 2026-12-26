@@ -519,6 +519,9 @@ pub struct PhysWorld {
     pub(crate) roofs: (u32, Vec<crate::ragdoll::RoofBox>),
     /// How actors' bodies fall while they are limp ([`PhysWorld::set_limp_feel`]).
     pub(crate) limp: crate::ragdoll::Limp,
+    /// Code mods run in this game: limp bodies get the extra care of [`PhysWorld::careful_falls`]
+    /// and the terrain knows its materials for wheels. Off, both are the game's own.
+    pub mod_physics: bool,
     /// Gore pieces by their id (`crate::gore`).
     pub(crate) gore: BTreeMap<u32, RigidBodyHandle>,
     /// Code Mods 0.4 dynamic destructible debris chunks by monotonic id.
@@ -648,6 +651,7 @@ impl PhysWorld {
             pass_through: HashMap::new(),
             roofs: (0, Vec::new()),
             limp: Default::default(),
+            mod_physics: false,
             gore: BTreeMap::new(),
             debris_bodies: BTreeMap::new(),
             next_debris_id: 1,
@@ -1946,15 +1950,19 @@ impl PhysWorld {
                     v.before_solve = body.linvel();
                 }
             }
-            self.lift_over_roofs();
-            self.open_knees();
-            self.brace_limbs();
-            self.soften_limbs();
-            let thrown = self.thrown_speeds();
-            let places = self.thrown_places(&thrown);
-            self.step_world();
-            self.stop_crossings(&places);
-            self.calm_kicks(&thrown);
+            if self.careful_falls() {
+                self.lift_over_roofs();
+                self.open_knees();
+                self.brace_limbs();
+                self.soften_limbs();
+                let thrown = self.thrown_speeds();
+                let places = self.thrown_places(&thrown);
+                self.step_world();
+                self.stop_crossings(&places);
+                self.calm_kicks(&thrown);
+            } else {
+                self.step_world();
+            }
             self.collect_vehicle_impacts();
             self.refresh_npc_obstacles();
             crate::step_cores::end(began, &mut self.step_cores);
@@ -2325,6 +2333,7 @@ impl PhysWorld {
             pass_through: self.pass_through.clone(),
             roofs: self.roofs.clone(),
             limp: self.limp.clone(),
+            mod_physics: self.mod_physics,
             gore: self.gore.clone(),
             debris_bodies: self.debris_bodies.clone(),
             next_debris_id: self.next_debris_id,

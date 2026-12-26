@@ -863,7 +863,7 @@ impl PhysWorld {
         let cut = self.kept_cuts.remove(&s.form_id).or_else(|| self.ragdolls.get(&s.form_id).map(|r| r.cut.clone())).unwrap_or_default();
         let cut: Vec<usize> = cut.into_iter().filter(|&j| j < s.ragdoll.joints.len()).collect();
         // Once, from the skeleton: fitted again on every rouse, a corpse's joints would drift by what the solver left open.
-        let data = if s.asleep { s.ragdoll.clone() } else { fit_anchors(s.ragdoll, &nodes, &cut, s.scale.max(1e-3), self.k) };
+        let data = if s.asleep || !self.careful_falls() { s.ragdoll.clone() } else { fit_anchors(s.ragdoll, &nodes, &cut, s.scale.max(1e-3), self.k) };
         let report = self.build_ragdoll(s.form_id, data, s.scale, s.parts.to_vec(), cut, &nodes, s.velocity, s.asleep, false);
         self.limp_falls(s.form_id);
         self.scatter_limbs(s.form_id);
@@ -1497,6 +1497,12 @@ impl PhysWorld {
         let Some(a) = alpha else { return Some(arr3(b.center_of_mass() / self.k)) };
         let pose = self.drawn_pose(h, b, a);
         Some(arr3((pose.rotation * b.local_center_of_mass() + pose.translation) / self.k))
+    }
+
+    /// Whether limp bodies are watched over as they fall: knees opened, thrown bodies kept out of thin walls, joints
+    /// fitted to the skeleton. With code mods, or with the setting for everyone ([`PhysWorld::set_limp_feel_of_all`]).
+    pub fn careful_falls(&self) -> bool {
+        self.mod_physics || self.limp_feel_of_all().is_some()
     }
 
     /// Where the ragdolls that need ground are, and will be a second on, game units: the

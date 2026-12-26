@@ -221,8 +221,11 @@ pub(super) fn bodies(
                 }
                 let length = clip.clip.length();
                 info!("co-op: {name} gets up face {} ({}, {length:.1} s)", if side == 0 { "up" } else { "down" }, clip.clip.name);
-                // The pose it lay in becomes the clip's by degrees, as a knocked-out actor's.
-                commands.entity(e).insert((Dying { clip: Some(clip), t: 0.0 }, GetUpEase::of(e, rig, &globals, length)));
+                commands.entity(e).insert(Dying { clip: Some(clip), t: 0.0 });
+                if phys.as_deref().is_some_and(|p| p.world.mod_physics) {
+                    // The pose it lay in becomes the clip's by degrees, as a knocked-out actor's.
+                    commands.entity(e).insert(GetUpEase::of(e, rig, &globals, length));
+                }
                 p.rising = Some(Rising::Align { pelvis, head, length });
             }
             Rising::Align { pelvis, head, length } => {

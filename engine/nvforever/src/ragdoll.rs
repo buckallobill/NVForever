@@ -869,7 +869,7 @@ fn start(
                 }
             }
             phys.world.set_ragdoll_rigid_velocity(rig.reference, pivot, velocity, angvel);
-        } else if !asleep && rig.reference == 0x14 {
+        } else if !asleep && rig.reference == 0x14 && phys.world.careful_falls() {
             // The player pushed or blown off their feet turns over as they go.
             phys.world.tumble_ragdoll(rig.reference, velocity);
         }
@@ -889,7 +889,7 @@ fn start(
         c.settle = None;
         c.hits = 0;
         c.settle_contacts = None;
-        let launched = velocity != [0.0; 3] || rigid.is_some();
+        let launched = phys.world.careful_falls() && (velocity != [0.0; 3] || rigid.is_some());
         c.capped = if !launched && (lifted || dropped || c.lifts > 0) { LIFTED_TIME } else { 0.0 };
         ragdolls.falling.remove(&rig.reference);
         if let Some(m) = ragdolls.calm.get_mut(&rig.reference) {
@@ -1371,7 +1371,7 @@ pub(crate) fn pose(
             ragdolls.rested += 1;
             ragdolls.rest.insert(id, rest());
             ragdolls.falling.remove(&id);
-            if id == FormId::PLAYER_REF.0 {
+            if ragdolls.probe_on && id == FormId::PLAYER_REF.0 {
                 note_rest_pose(&mut phys, id, &c, &nodes);
             }
             // How high its trunk lies over its lowest bone: a corpse lying down is low, one
