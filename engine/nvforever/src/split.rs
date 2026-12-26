@@ -2636,7 +2636,8 @@ fn process_alive(_pid: u32) -> bool {
 /// let go after `hold` (0.2 s by default), as raw controller input, so they go through
 /// split screen's controller assignment and relay like real ones (no second real
 /// controller needed). An input is a button (`South`, `Start`, ... as in [`BUTTONS`]) or a
-/// stick pushed, `<axis>=<value>` (`LeftStickY=1`, `RightStickX=-0.8`, as in [`AXES`]).
+/// stick pushed, `<axis>=<value>` (`LeftStickY=1`, `RightStickX=-0.8`, as in [`AXES`]), or a
+/// trigger pressed part of the way (`LeftTrigger2=0.5`).
 /// Player 2's game is started without it.
 pub(crate) mod test_pads {
     use super::*;
@@ -2655,12 +2656,19 @@ pub(crate) mod test_pads {
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum Press {
         Button(GamepadButton),
+        /// A trigger, this far down.
+        Trigger(GamepadButton, f32),
         Axis(GamepadAxis, f32),
     }
 
     impl Press {
         fn parse(s: &str) -> Option<Press> {
             if let Some((a, v)) = s.split_once('=') {
+                for b in [GamepadButton::LeftTrigger2, GamepadButton::RightTrigger2] {
+                    if format!("{b:?}").eq_ignore_ascii_case(a.trim()) {
+                        return Some(Press::Trigger(b, v.trim().parse::<f32>().ok()?.clamp(0.0, 1.0)));
+                    }
+                }
                 let axis = AXES.iter().copied().find(|x| format!("{x:?}").eq_ignore_ascii_case(a.trim()))?;
                 return Some(Press::Axis(axis, v.trim().parse::<f32>().ok()?.clamp(-1.0, 1.0)));
             }
@@ -2670,6 +2678,7 @@ pub(crate) mod test_pads {
         fn event(self, pad: Entity, on: bool) -> RawGamepadEvent {
             match self {
                 Press::Button(b) => RawGamepadEvent::Button(RawGamepadButtonChangedEvent::new(pad, b, if on { 1.0 } else { 0.0 })),
+                Press::Trigger(b, v) => RawGamepadEvent::Button(RawGamepadButtonChangedEvent::new(pad, b, if on { v } else { 0.0 })),
                 Press::Axis(a, v) => RawGamepadEvent::Axis(RawGamepadAxisChangedEvent::new(pad, a, if on { v } else { 0.0 })),
             }
         }
@@ -2748,7 +2757,7 @@ pub(crate) mod test_pads {
     #[cfg(test)]
     #[test]
     fn the_aid_reads_its_pads_and_presses() {
-        let t = parse("2, 3:0:South, 80.5:1:start:1, 90:0:LeftStickY=1:5, 91:1:rightstickx=-0.5").unwrap();
+        let t = parse("2, 3:0:South, 80.5:1:start:1, 90:0:LeftStickY=1:5, 91:1:rightstickx=-0.5, 92:0:LeftTrigger2=0.5:2").unwrap();
         assert_eq!(t.count, 2);
         assert_eq!(
             t.due,
@@ -2757,11 +2766,13 @@ pub(crate) mod test_pads {
                 (80.5, 1, Press::Button(GamepadButton::Start), 1.0),
                 (90.0, 0, Press::Axis(GamepadAxis::LeftStickY, 1.0), 5.0),
                 (91.0, 1, Press::Axis(GamepadAxis::RightStickX, -0.5), 0.2),
+                (92.0, 0, Press::Trigger(GamepadButton::LeftTrigger2, 0.5), 2.0),
             ]
         );
         assert!(parse("1,3:1:South").is_err(), "pad out of range");
         assert!(parse("1,3:0:Jump").is_err());
         assert!(parse("1,3:0:Tilt=1").is_err());
+        assert!(parse("1,3:0:South=0.5").is_err(), "only a trigger goes part of the way");
     }
 }
 
