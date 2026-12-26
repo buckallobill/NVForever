@@ -1693,16 +1693,18 @@ impl Radio {
 /// Live consumer connecting `Phase4bBridge` Zero-ESP radio stations into `Radio`
 /// (Pip-Boy station listing, `AnchoredDir`-confined `.ogg`/`.wav` playback, and
 /// transmitter distance/static gain attenuation).
+#[allow(clippy::too_many_arguments)]
 pub fn sync_codemod_radio_stations(
     mut commands: Commands,
     settings: Res<crate::sfx::SfxSettings>,
     mut radio: ResMut<Radio>,
     places: Option<Res<RadioPlaces>>,
     phase4b: Option<Res<crate::codemod_p4b::Phase4bBridge>>,
+    launch: Option<Res<crate::codemods::Launch>>,
     mut layered_assets: ResMut<Assets<crate::music::LayeredMusic>>,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
 ) {
-    let Some(bridge) = phase4b else {
+    let (Some(bridge), Some(_)) = (phase4b, launch) else {
         return;
     };
     radio.mod_sources = bridge.radio_sources();
@@ -2023,6 +2025,20 @@ mod tests {
         assert!(parse_aids("3:louder").is_err());
         assert!(parse_aids("x:next").is_err());
         assert!(parse_aids("3:tune=").is_err());
+    }
+
+    #[test]
+    fn without_mod_launch_skips_station_sync_even_with_a_bridge() {
+        let mut app = App::new();
+        app.init_resource::<Radio>()
+            .init_resource::<crate::sfx::SfxSettings>()
+            .init_resource::<Assets<crate::music::LayeredMusic>>()
+            .init_resource::<crate::codemod_p4b::Phase4bBridge>()
+            .add_systems(Update, sync_codemod_radio_stations);
+        let token = fnv_codemod::owned_handles::HandleToken::new(1).unwrap();
+        app.world_mut().resource_mut::<Radio>().tuned_codemod_station = Some(token);
+        app.update();
+        assert_eq!(app.world().resource::<Radio>().tuned_codemod_station, Some(token));
     }
 
     #[test]

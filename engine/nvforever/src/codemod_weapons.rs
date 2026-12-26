@@ -47,6 +47,7 @@ impl Plugin for CodemodWeaponsPlugin {
             )
                 .after(crate::codemod_devtools::CodemodHotReloadEvictSet)
                 .after(nvf_play::PlaySet::Scripts)
+                .run_if(resource_exists::<nvf_play::codemods::Launch>)
                 .run_if(resource_exists::<Phase2cBridge>),
         );
     }

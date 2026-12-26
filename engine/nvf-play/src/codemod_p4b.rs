@@ -1595,6 +1595,7 @@ impl Plugin for CodemodPhase4bPlugin {
                 Update,
                 (share_players, crate::mod_balance::play_balance, crate::mod_balance::draw_balance)
                     .chain()
+                    .run_if(resource_exists::<crate::codemods::Launch>)
                     .in_set(crate::PlaySet::Ui),
             );
     }
@@ -1732,6 +1733,20 @@ mod tests {
 
     fn owner(id: &str) -> OwnerScope {
         OwnerScope::new(SessionEpoch(1), id, InstanceGeneration(1), TierKind::Gameplay)
+    }
+
+    #[test]
+    fn without_mod_launch_skips_players_and_balance() {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<Time<Real>>()
+            .add_plugins(CodemodPhase4bPlugin);
+        let bridge = app.world().resource::<Phase4bBridge>().clone();
+        bridge.set_players(BTreeMap::from([(1, 42)]), BTreeMap::new(), false);
+        let root = app.world_mut().spawn(crate::mod_balance::BalanceRoot).id();
+        app.update();
+        assert_eq!(bridge.player_actor(1), Some(42));
+        assert!(app.world().get_entity(root).is_ok());
     }
 
     #[test]

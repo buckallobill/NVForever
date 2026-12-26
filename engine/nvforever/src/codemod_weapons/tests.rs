@@ -46,6 +46,21 @@ pub(crate) fn hide(bridge: &Phase2cBridge, actor: u32, weapon: FormId) {
     bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::SetHeldShown { owner: owner(), actor, weapon: weapon.0, shown: false })]);
 }
 
+#[test]
+fn without_mod_launch_skips_held_weapon_expiry() {
+    let mut app = App::new();
+    let bridge = Phase2cBridge::default();
+    let weapon = define(&bridge, "coil", Some(BATON), None);
+    hide(&bridge, 42, weapon);
+    assert!(bridge.held_hidden().contains(&(42, weapon.0)));
+    let mut time = Time::<()>::default();
+    time.advance_by(std::time::Duration::from_secs_f32(TAKING));
+    app.insert_resource(bridge.clone()).insert_resource(time).add_plugins(CodemodWeaponsPlugin);
+    app.update();
+    app.update();
+    assert!(bridge.held_hidden().contains(&(42, weapon.0)));
+}
+
 fn end_mod(bridge: &Phase2cBridge) {
     bridge.apply_actions(&[Phase2cAction::Scope(ScopeEvent::OwnerRetired { owner: owner(), reason: RetireReason::Unload, targets: Vec::new(), released: Vec::new() })]);
 }
