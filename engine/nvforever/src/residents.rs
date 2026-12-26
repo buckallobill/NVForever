@@ -5365,7 +5365,7 @@ pub fn drive(
     // drawn this far over its feet's ground, less and less ([`KnockedOut::lift`]).
     let lifts: HashMap<u32, f32> = knocked_out.iter().map(|(v, k)| (v.0, k.lift(now))).filter(|(_, lift)| *lift != 0.0).collect();
     // A co-op guest's getting up with code mods: from where they lie here ([`rises_at`]).
-    let rising: HashMap<u32, ([f32; 3], f32, f32)> = if remote.is_some() && phys.as_deref().is_some_and(|p| p.world.mod_physics) { knocked_out.iter().filter_map(|(v, k)| Some((v.0, k.rising(now)?))).collect() } else { HashMap::new() };
+    let rising: HashMap<u32, ([f32; 3], f32, f32)> = if remote.is_some() && phys.as_deref().is_some_and(|p| p.world.careful_falls()) { knocked_out.iter().filter_map(|(v, k)| Some((v.0, k.rising(now)?))).collect() } else { HashMap::new() };
     let _span = info_span!("ai::draw_and_place").entered();
     if let Some(p) = phys.as_deref_mut() {
         p.begin_standing_drawn();

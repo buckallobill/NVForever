@@ -359,6 +359,10 @@ fn show_knockouts(
                     rt.game.finish_getting_up(id);
                     let mut ec = commands.entity(e);
                     ec.remove::<(Dying, KnockedOut)>();
+                    // The clip's last pose fades out; the game's own get-up just ends.
+                    if !phys.as_deref().is_some_and(|p| p.world.careful_falls()) {
+                        continue;
+                    }
                     match idle {
                         Some(mut idle) => idle.fade_from(clip.clone()),
                         None => {
@@ -422,7 +426,7 @@ fn lay_over(
     globals: Query<&GlobalTransform>,
     parents: Query<&ChildOf>,
 ) {
-    let modded = mods.is_some();
+    let modded = phys.as_deref().map_or(mods.is_some(), |p| p.world.careful_falls());
     for (e, r, rig, player, mut ko) in &mut rising {
         let Phase::Align { lay, clip, .. } = &ko.phase else { continue };
         if !player.layers[0].as_ref().is_some_and(|l| Arc::ptr_eq(&l.clip, clip)) {

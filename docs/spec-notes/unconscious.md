@@ -448,6 +448,9 @@ rules), `engine/nvforever/src/player_knockdown.rs` (on screen), `engine/nvf-play
    head, which counts as at least 55 units above the feet while the player is down
    [engineering choice]: at the lying head's own dozen units, uneven ground beside the
    shoulder was taken for a wall, and the get-up began with a tenth of a second from above.
+   With Experimental ragdolls on the camera follows the body instead, 170 units off on the side it
+   looked from and 70 up, through the fall and the get-up [design], but for a bike or car crash and
+   a mod that has the view.
 6. **Getting up**: after `PLAYER_KNOCKDOWN_DOWN` = 2.4 s [observed; NPCs'
    `KNOCKDOWN_DOWN` is the same 2.4 s, observed §5.5] (`KnockOut::rising`) the ragdoll
    leaves the world, the character stands on the ground under the ragdoll's pelvis, and the

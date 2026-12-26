@@ -1324,7 +1324,7 @@ fn cancel_inspect(
 }
 
 /// Who lies fallen, whose rig is down, and [`drive`]'s own maps.
-type DownAndScratch<'w, 's> = (Query<'w, 's, (), crate::furniture::Fallen>, Query<'w, 's, (), With<crate::codemod_rig::RigDown>>, Local<'s, DriveScratch>, Option<Res<'w, nvf_play::codemod_p2d::Phase2dBridge>>);
+type DownAndScratch<'w, 's> = (Query<'w, 's, (), crate::furniture::Fallen>, Query<'w, 's, (), With<crate::codemod_rig::RigDown>>, Local<'s, DriveScratch>, Option<Res<'w, nvf_play::codemod_p2d::Phase2dBridge>>, Option<Res<'w, nvf_play::phys::PhysState>>);
 
 /// Take the idles asked for, run the collections, start and advance what plays.
 #[allow(clippy::too_many_arguments)]
@@ -1345,7 +1345,7 @@ pub fn drive(
     mut holds: ResMut<IdleHolds>,
     kill_cam: Option<Res<nvf_play::kill_cam::KillCam>>,
     // One parameter for two: a system takes at most 16.
-    (fallen, rig_down, mut scratch, mods): DownAndScratch,
+    (fallen, rig_down, mut scratch, mods, phys): DownAndScratch,
 ) {
     let dt = time.delta_secs().min(0.1);
     let st = &mut *st;
@@ -2078,7 +2078,9 @@ pub fn drive(
             };
             // The player's get-up clip begins lying where the ragdoll lay. Fading into it
             // from the standing pose the body is given first stood them up for a moment.
-            if mods.is_some() && actor == FormId::PLAYER_REF && game.knockout(actor).is_some_and(|k| !k.lying()) {
+            if actor == FormId::PLAYER_REF && game.knockout(actor).is_some_and(|k| !k.lying())
+                && phys.as_deref().map_or(mods.is_some(), |p| p.world.careful_falls())
+            {
                 play.keys.blend_in = 0.0;
             }
             let rel_path = strip_meshes_prefix(&resolved_path);

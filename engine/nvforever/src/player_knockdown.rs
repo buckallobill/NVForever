@@ -700,8 +700,11 @@ impl PlayerKnockdown {
             return false;
         }
         if let Some(d) = self.down.as_mut() {
-            if d.chase.is_some() || d.crash_cam.is_some() {
+            if d.revive || d.crash_cam.is_some() {
                 return false;
+            }
+            if let Some((_, last)) = d.chase.as_mut() {
+                *last = Some(*t);
             }
             (d.held, d.view, d.lent) = (Some(*t), Some(*t), true);
             return true;
@@ -846,6 +849,12 @@ impl Down {
             control.pov = Pov::Third;
         }
     }
+}
+
+/// Whether the camera goes along with the lying body: in a co-op revive, and in any fall with Experimental ragdolls
+/// on. A crash has a camera of its own.
+fn follow_body(revive: bool, experimental: bool, crash: bool) -> bool {
+    revive || (experimental && !crash)
 }
 
 enum Phase {
@@ -1146,16 +1155,19 @@ pub(crate) fn watch(
             let (c, p) = (space::to_game(held?.translation), space::to_game(pelvis));
             Some(Vec2::new(c[0] - p[0], c[1] - p[1]))
         };
-        let chase = reviving.then(from_camera).flatten().or(reviving.then_some(Vec2::NEG_Y)).filter(|_| body.is_some()).map(|back| (back.try_normalize().unwrap_or(Vec2::NEG_Y), None));
+        let experimental = phys.as_deref().is_some_and(|p| p.world.limp_feel_of_all().is_some());
+        let follow = follow_body(reviving, experimental, crash.is_some());
+        let chase = follow.then(from_camera).flatten().or(follow.then_some(Vec2::NEG_Y))
+            .filter(|_| body.is_some()).map(|back| (back.try_normalize().unwrap_or(Vec2::NEG_Y), None));
         if chase.is_some() {
-            info!("player knockdown: a revive: the camera follows the body");
+            info!("player knockdown: the camera follows the body");
         }
         let crash_cam = crash.filter(|_| body.is_some()).map(|cr| CrashCamera::new(&cr));
-        let modded = phys.as_deref().is_some_and(|p| p.world.mod_physics);
+        let modded = phys.as_deref().is_some_and(|p| p.world.careful_falls());
         if !modded && was_first && body.is_some() {
             control.pov = Pov::Third;
         }
-        // Without code mods only a revive is followed from outside.
+        // Without code mods or Experimental ragdolls only a revive is seen from outside.
         let outside_view = chase.is_some() || modded && (body.is_some() || !was_first);
         control.knockdown_cam = modded && outside_view;
         kd.down = Some(Down {
@@ -1542,6 +1554,20 @@ mod tests {
 
     fn close(a: [f32; 3], b: [f32; 3]) -> bool {
         (0..2).all(|i| (a[i] - b[i]).abs() < 1e-3)
+    }
+
+    #[test]
+    fn an_experimental_fall_follows_unless_the_crash_or_mod_has_the_view() {
+        assert!(!follow_body(false, false, false));
+        assert!(follow_body(false, true, false));
+        assert!(!follow_body(false, true, true));
+        assert!(follow_body(true, false, false));
+        let mut kd = down(None, true, Phase::Lying);
+        kd.down.as_mut().unwrap().chase = Some((Vec2::X, None));
+        kd.lends_view = true;
+        let at = Transform::from_xyz(2.0, 3.0, 4.0);
+        assert!(kd.lend(true, &at, None, 0.01));
+        assert_eq!(kd.down.unwrap().chase.unwrap().1, Some(at));
     }
 
     #[test]
