@@ -79,7 +79,17 @@ pub fn relay(from: u8, mut action: Action) -> Action {
 pub trait GameRule: Send + Sync {
     /// `from` is the guest by its address; `ctx.last` is its last accepted state.
     fn check(&self, ctx: &Ctx, from: u8, table: u32, blob: &[u8]) -> Verdict;
+
+    /// Whether the next message like `blob` makes up for losing it (a steering input). Such
+    /// a one never takes the last [`KEPT`] of a guest's messages: those are for one that is
+    /// said once.
+    fn replaceable(&self, _blob: &[u8]) -> bool {
+        false
+    }
 }
+
+/// See [`GameRule::replaceable`].
+pub const KEPT: f32 = 8.0;
 
 /// A rule that takes every blob (a game with only the rate to keep).
 pub struct AnyBlob;
@@ -114,13 +124,14 @@ impl Actions {
         self.games.insert(game, (rate, rule));
     }
 
-    fn within_rate(&self, from: u8, game: u8, rate: Rate, now: Instant) -> bool {
+    /// Whether one more message is within `rate`, `kept` of it left over.
+    fn within_rate(&self, from: u8, game: u8, rate: Rate, kept: f32, now: Instant) -> bool {
         let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         let b = buckets.entry((from, game)).or_insert(Bucket { tokens: rate.burst, at: now });
         let dt = now.saturating_duration_since(b.at).as_secs_f32();
         b.tokens = (b.tokens + dt * rate.per_sec).min(rate.burst);
         b.at = now;
-        if b.tokens >= 1.0 {
+        if b.tokens >= 1.0 + kept {
             b.tokens -= 1.0;
             true
         } else {
@@ -135,7 +146,8 @@ impl Rule for Actions {
         let Some(a) = Action::decode(item) else { return Verdict::Drop(Reason::Bounds) };
         let Some(from) = ctx.from_id else { return Verdict::Drop(Reason::Rule("action from no guest")) };
         let Some((rate, rule)) = self.games.get(&a.game) else { return Verdict::Drop(Reason::Rule("action of no known game")) };
-        if !self.within_rate(from, a.game, *rate, ctx.now) {
+        let kept = if rule.replaceable(&a.blob) { KEPT } else { 0.0 };
+        if !self.within_rate(from, a.game, *rate, kept, ctx.now) {
             return Verdict::Drop(Reason::Rate);
         }
         rule.check(ctx, from, a.table, &a.blob)
@@ -193,6 +205,27 @@ mod tests {
                 Verdict::Drop(Reason::Rule("long"))
             }
         }
+    }
+
+    /// Blobs starting with 1 are made up for by the next.
+    struct Inputs;
+    impl GameRule for Inputs {
+        fn check(&self, _: &Ctx, _: u8, _: u32, _: &[u8]) -> Verdict {
+            Verdict::Accept
+        }
+        fn replaceable(&self, blob: &[u8]) -> bool {
+            blob.first() == Some(&1)
+        }
+    }
+
+    #[test]
+    fn what_is_said_once_is_heard_after_any_number_of_inputs() {
+        let mut acts = Actions::default();
+        acts.register(7, Rate { burst: 20.0, per_sec: 1.0 }, Box::new(Inputs));
+        let now = Instant::now();
+        let take = |blob: u8| acts.check(&ctx(Some(1), now), &Subject::Item(&Action { game: 7, from: ANYONE, table: 1, blob: vec![blob] }.encode().unwrap()));
+        assert_eq!((0..200).filter(|_| take(1) == Verdict::Accept).count(), 12);
+        assert_eq!((0..200).filter(|_| take(2) == Verdict::Accept).count(), KEPT as usize);
     }
 
     #[test]

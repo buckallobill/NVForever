@@ -467,6 +467,11 @@ impl GameRule for VehicleSeats {
                 | V::Parts { .. }) => Verdict::Drop(Reason::HostOnly),
         }
     }
+
+    fn replaceable(&self, blob: &[u8]) -> bool {
+        use nvf_play::coop_vehicle_seats::Msg as V;
+        matches!(V::decode(blob), Some(V::DriveInput { .. } | V::RiderWeight { .. }))
+    }
 }
 
 /// A guest's request about the host's shared vehicles (`nvf_play::coop_vehicles`): only to
@@ -552,7 +557,8 @@ pub(super) fn host_rules(open: Open) -> Actions {
     a.register(game::CHAT, Rate { burst: 48.0, per_sec: 24.0 }, Box::new(ChatPart));
     // [design: a rider sends 30 controls and up to 10 weight shifts a second. After a dropout
     // they come at once, at most `net::LOST_AFTER` of them, and a leave at their end must
-    // still be heard: the stream does not send it again.]
+    // still be heard: the stream does not send it again, and inputs leave room for it
+    // (`GameRule::replaceable`).]
     a.register(game::VEHICLE_SEATS, Rate { burst: 176.0, per_sec: 48.0 }, Box::new(VehicleSeats));
     // [design: a trunk move is one request per item kind moved and its acknowledgement; a
     // "take all" or "store all" of a full trunk is a burst of up to a hundred or more, which a
@@ -564,9 +570,16 @@ pub(super) fn host_rules(open: Open) -> Actions {
 }
 
 /// A full stream did not enqueue this unicast. Retry the original request
-/// number, never an accepted send or a partially successful broadcast.
+/// number, never an accepted send or a partially successful broadcast. A guest's way out of
+/// its seat is said once too.
 fn retry_trunk_transfer(tables: &mut Tables, action: Action) {
     use nvf_play::coop_vehicles::Msg as Vehicle;
+    if action.game == game::VEHICLE_SEATS && action.table == 0
+        && matches!(nvf_play::coop_vehicle_seats::Msg::decode(&action.blob), Some(nvf_play::coop_vehicle_seats::Msg::Leave { .. }))
+    {
+        tables.send(action.table, action.game, action.blob);
+        return;
+    }
     if action.game == game::VEHICLES && action.table != game::EVERYONE
         && matches!(Vehicle::decode(&action.blob),
             Some(Vehicle::Take { .. } | Vehicle::Put { .. } | Vehicle::Granted { .. } | Vehicle::Ack { .. } | Vehicle::Cancel { .. }))
@@ -759,6 +772,7 @@ mod tests {
 
     #[test]
     fn a_full_stream_keeps_the_original_trunk_ack_for_the_next_pump() {
+        use nvf_play::coop_vehicle_seats::Msg as SeatMsg;
         use nvf_play::coop_vehicles::Msg as Vehicle;
         let mut tables = Tables::default();
         tables.on = true;
@@ -768,7 +782,11 @@ mod tests {
         let ack = Vehicle::Ack { req: 9 };
         retry_trunk_transfer(&mut tables, refused(0, ack.clone()));
         retry_trunk_transfer(&mut tables, refused(game::EVERYONE, Vehicle::Gone { net: 7 }));
-        assert_eq!(tables.actions_out, vec![(0, game::VEHICLES, ack.encode())]);
+        let seat = |msg: SeatMsg| Action { game: game::VEHICLE_SEATS, from: ANYONE, table: 0, blob: msg.encode() };
+        let leave = SeatMsg::Leave { vehicle_id: 7 };
+        retry_trunk_transfer(&mut tables, seat(SeatMsg::RiderWeight { vehicle_id: 7, shift: 1 }));
+        retry_trunk_transfer(&mut tables, seat(leave));
+        assert_eq!(tables.actions_out, vec![(0, game::VEHICLES, ack.encode()), (0, game::VEHICLE_SEATS, leave.encode())]);
     }
 
     #[test]
