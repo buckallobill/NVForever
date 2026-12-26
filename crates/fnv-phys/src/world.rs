@@ -1085,10 +1085,10 @@ impl PhysWorld {
     /// contacts would fall through the floor.
     pub(crate) fn set_actor_only_contacts(&mut self, body: RigidBodyHandle, layer: u8) {
         let Some(b) = self.w.bodies.get(body) else { return };
-        if !b.is_fixed() {
+        if b.is_dynamic() {
             return;
         }
-        let groups = if crate::layers::actor_only().contains(layer) { crate::actors::NO_CONTACTS } else { InteractionGroups::all() };
+        let groups = if crate::layers::no_contacts().contains(layer) { crate::actors::NO_CONTACTS } else { InteractionGroups::all() };
         for c in b.colliders().to_vec() {
             self.w.colliders[c].set_collision_groups(groups);
             self.w.colliders[c].set_solver_groups(groups);

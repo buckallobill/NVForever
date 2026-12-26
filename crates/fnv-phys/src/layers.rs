@@ -150,6 +150,13 @@ pub fn actor_only() -> LayerSet {
     LayerSet::from_layers(&[ACTOR_ZONE])
 }
 
+/// Layers whose placed objects take no contacts: [`actor_only`], and Non Collidable, where
+/// the game keeps its harvestable plants (barrel cactus, maize, agave): a vehicle, a thrown
+/// body or a loose crate passes them, and rays still find them for harvesting.
+pub fn no_contacts() -> LayerSet {
+    actor_only().union(LayerSet::from_layers(&[NON_COLLIDABLE]))
+}
+
 /// Layers the character controller passes through by default: volumes that are not
 /// physical obstacles by their names (triggers, zones, picks, water, the non-collidable
 /// layer, small debris) [hypothesis: the original layer matrix is unknown, physics.md §4],
