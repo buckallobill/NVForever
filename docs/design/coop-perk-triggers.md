@@ -28,8 +28,9 @@ listed the records]
   with the perks its game told the host (item `repl::kind::PERKS` 0x15, guest to host: on
   a change, on a stream start and every 15 s; forms that are PERK records, at most 256),
   and buttonless corner messages without format arguments and sounds go to that player
-  alone (`repl::Effect::Shown`, `Effect::Heard`). Random encounters are unchanged: their
-  trigger admission, `player.HasPerk`, `ShowMessage`, and `PlaySound` stay as before.
+  alone (`repl::Effect::Shown`, `Effect::Heard`). A guest sets off random encounters' triggers
+  too, for all players at once instead of once for each
+  ([coop-guest-first-triggers](../spec-notes/coop-guest-first-triggers.md)).
 - What the script does to the world (enabling props) is the world's, seen by all. Enable-parent
   visibility across distant cells (such as `WildWastelandEnabler`) is left to #7768.
 - Each player gets such a trigger once, as each would in its own game: a guest's run has
@@ -52,8 +53,8 @@ Not covered:
   example `VFSRobotShopDoorSCRIPT`).
 - Messages with buttons, the Message Box flag, or format arguments during a guest-run perk
   trigger: these are dropped rather than forwarded or shown on the host's screen.
-- Random-encounter trigger admission and encounter `player.HasPerk` / `ShowMessage` /
-  `PlaySound` (preserved as before).
+- What a random encounter's GameMode block asks and shows: nobody walks into it, so
+  `player.HasPerk`, `ShowMessage` and `PlaySound` there are the host's.
 - Persistence of guest per-player trigger variables or guest spent sets across sessions
   (session-scoped; only the host's own spent set is saved). Triggers already disabled in
   single player or in an older pre-feature save remain disabled.
