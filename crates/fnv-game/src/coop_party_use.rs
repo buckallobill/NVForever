@@ -212,7 +212,7 @@ impl Game<'_> {
     /// notes), or what one left is given up when the loading is over. Not with Party mode off,
     /// nor when the host has a box of the same object up itself or has used it since.
     pub(crate) fn party_use_holds(&self, reference: FormId) -> bool {
-        if self.party.menu.owed.iter().any(|&(_, r)| r == reference) {
+        if self.party.menu.owed.iter().any(|&(_, r, _)| r == reference) {
             return true;
         }
         self.party.on
@@ -260,18 +260,33 @@ impl Game<'_> {
         if self.party.menu.host_uses.contains(&reference) {
             return;
         }
+        let traits = self.party.traits.get(&guest).cloned().unwrap_or_default();
         if self.loading {
-            if !self.party.menu.owed.contains(&(guest, reference)) {
-                self.party.menu.owed.push((guest, reference));
+            if !self.party.menu.owed.iter().any(|&(id, r, _)| (id, r) == (guest, reference)) {
+                self.party.menu.owed.push((guest, reference, traits));
             }
             return;
         }
+        self.party_discard_frame(guest, reference, traits);
+    }
+
+    // [design] Spend the abandoned activation with its own character.
+    // A replacement may already have submitted stats for this slot.
+    fn party_discard_frame(&mut self, guest: u8, reference: FormId, traits: crate::coop_party::Traits) {
+        let current = self.party.traits.insert(guest, traits);
+        let mark = self.party.changed.len();
         tracing::info!("party mode: what guest {guest}'s use of {} had left to do is given up", self.data.name(reference));
         self.party_box_swap(guest, &BTreeMap::new(), None, |g| {
             let from = g.events.len();
             g.party_use_frame(reference);
             g.party_talk_started(from);
         });
+        self.party.changed.truncate(mark);
+        if let Some(t) = current {
+            self.party.traits.insert(guest, t);
+        } else {
+            self.party.traits.remove(&guest);
+        }
     }
 
     /// Guest `guest`'s box is given up ([`Game::party_use_dropped`]).
@@ -304,8 +319,10 @@ impl Game<'_> {
     /// down) or went out of reach; such a guest is told that its box is gone.
     pub fn party_use_tick(&mut self, here: impl Fn(u8) -> bool, up: impl Fn(u8) -> bool) {
         if !self.loading {
-            for (guest, reference) in std::mem::take(&mut self.party.menu.owed) {
-                self.party_give_up(guest, reference);
+            for (guest, reference, traits) in std::mem::take(&mut self.party.menu.owed) {
+                if !self.party.menu.host_uses.contains(&reference) {
+                    self.party_discard_frame(guest, reference, traits);
+                }
             }
         }
         let off = |g: &Self, guest: u8| !g.party.on || !here(guest);

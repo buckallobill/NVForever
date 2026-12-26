@@ -409,6 +409,26 @@ fn a_guest_that_loaded_or_is_down_or_far_gives_the_object_back() {
     }
 }
 
+#[test]
+fn an_abandoned_use_cannot_change_the_next_occupants_karma() {
+    let f = fixture_with(&SOURCE.replace("begin GameMode", "begin GameMode\nRewardKarma 5"));
+    for loading in [false, true] {
+        let (mut g, _) = in_the_talk(&f);
+        g.party.traits.insert(1, Default::default());
+        g.party.changed.clear();
+        assert!(g.set_stage(FormId(QUEST), ASKED));
+        g.loading = loading;
+        g.party_use_tick(|_| false, |_| true);
+        let next = fnv_game::coop_party::Traits::default();
+        g.party.traits.insert(1, next.clone());
+        g.loading = false;
+        g.party_use_tick(|_| true, |_| true);
+        assert_eq!(var(&g, "iMenu"), 1.0);
+        assert!(g.party.changed.is_empty());
+        assert_eq!(g.party.traits[&1], next);
+    }
+}
+
 /// The host uses the sink while the guest has its box: the host's talk opens, and the guest's
 /// pick still trades the guest's items. The next use of a guest holds the object again.
 #[test]

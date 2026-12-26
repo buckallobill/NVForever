@@ -516,6 +516,9 @@ struct Held {
     talk_shown: Option<ShownTalk>,
     /// After a load, only a reply to a fresh request puts us past the old screens.
     restored: bool,
+    /// [design] Last guest sequence before the save changed. A new reply
+    /// crosses the boundary even if its UI request has since timed out.
+    loaded_after: u32,
     /// The host: how many it opened unasked, for the next one's sequence.
     shows: u32,
     /// The host: the talk each guest was shown last, until a replacement succeeds.
@@ -634,11 +637,10 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
         g.party.menu.boxes.retain(|id, _| tables.names.contains_key(id));
     }
     held.items.retain(|id, _| tables.names.contains_key(id) && !restarted.contains(id));
-    // What is still to be given up runs with its guest's character, not the host's.
-    let owed: Vec<u8> = g.party.menu.owed.iter().map(|&(id, _)| id).collect();
-    g.party.traits.retain(|id, _| tables.names.contains_key(id) || owed.contains(id));
+    // Deferred cleanup owns a copy of the old character.
+    g.party.traits.retain(|id, _| tables.names.contains_key(id) && !restarted.contains(id));
     held.mechanisms.retain(|id, _| tables.mechanism_peers.contains(id) && !restarted.contains(id));
-    g.party.echo.retain(|id, _| tables.names.contains_key(id));
+    g.party.echo.retain(|id, _| tables.names.contains_key(id) && !restarted.contains(id));
     // The lines of the guests' talks, heard in this world (`Game::party_echo_tick`).
     g.party_echo_tick();
     // The guests whose box was given up are told.
@@ -881,6 +883,9 @@ fn guest_talks(
         (held.pending, held.menu_pending, held.box_shown) = (None, None, None);
         held.talk_shown = None;
         held.restored = true;
+        held.loaded_after = held.seq;
+        // Requests still waiting for space have not committed a trade.
+        tables.actions_out.retain(|(_, id, _)| *id != game::PARTY);
         // Even a talk already closed here can have a follow-up in flight.
         info!("party mode: this game was loaded anew: the host is told that nothing of its is open here");
         tables.send(0, game::PARTY, Msg::Leave { seq: SHOWN }.encode());
@@ -902,7 +907,26 @@ fn guest_talks(
         if from != 0 || u8::try_from(table).ok() != tables.me {
             continue;
         }
-        match Msg::decode(&blob) {
+        let msg = Msg::decode(&blob);
+        if held.restored {
+            let seq = match &msg {
+                Some(Msg::Reply { seq, .. } | Msg::MenuReply { seq, .. }) => Some(*seq),
+                _ => None,
+            };
+            if seq.is_some_and(|n| n & SHOWN == 0 && (1..SHOWN / 2).contains(&(n.wrapping_sub(held.loaded_after) & !SHOWN))) {
+                held.restored = false;
+            } else {
+                // Keep standalone grants. Never charge this save for a
+                // previous inventory or give just the credit half of a trade.
+                match &msg {
+                    Some(Msg::Reply { reply, .. }) if reply.items.iter().any(|&(_, n)| n < 0) => continue,
+                    Some(Msg::MenuReply { reply, .. }) if reply.items.iter().any(|&(_, n)| n < 0) => continue,
+                    Some(Msg::Traits { .. }) => continue,
+                    _ => {}
+                }
+            }
+        }
+        match msg {
             Some(Msg::Reply { seq, mut reply }) => {
                 g.party_begin_traits();
                 if held.pending == Some(seq) {
@@ -1818,6 +1842,29 @@ mod tests {
         assert!(!talk_open(&mut host));
         guest.update();
         assert!(guest.world().resource::<Tables>().actions_out.is_empty(), "said once");
+    }
+
+    #[test]
+    fn loading_does_not_pay_for_the_previous_inventory() {
+        let (_, mut guest) = agreed();
+        give(&mut guest, TOKEN, 1);
+        play(&mut guest, |g| g.party.out.push(Request::Button { index: 0 }));
+        guest.update();
+        let seq = guest.world().resource::<Tables>().actions_out.iter().find_map(|(_, _, blob)| match Msg::decode(blob) {
+            Some(Msg::Button { seq, .. }) => Some(seq),
+            _ => None,
+        }).unwrap();
+        play(&mut guest, |g| g.party = Default::default());
+        let trade = |seq| Msg::MenuReply { seq, reply: MenuReply { then: MenuThen::Done, items: vec![(TOKEN, -1), (PAY, 2)] } }.encode();
+        guest.world_mut().resource_mut::<Tables>().actions_in.push((0, 1, game::PARTY, trade(seq)));
+        guest.update();
+        assert_eq!((carried(&mut guest, TOKEN), carried(&mut guest, PAY)), (1, 0));
+        assert_eq!(guest.world().resource::<Tables>().actions_out, vec![(0, game::PARTY, Msg::Leave { seq: SHOWN }.encode())]);
+        play(&mut guest, |g| g.party.out.push(Request::Button { index: 0 }));
+        guest.update();
+        guest.world_mut().resource_mut::<Tables>().actions_in.push((0, 1, game::PARTY, trade(seq + 1)));
+        guest.update();
+        assert_eq!((carried(&mut guest, TOKEN), carried(&mut guest, PAY)), (0, 2));
     }
 
     #[test]

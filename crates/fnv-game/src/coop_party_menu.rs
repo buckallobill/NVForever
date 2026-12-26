@@ -285,7 +285,7 @@ pub struct MenuState {
     pub boxes: BTreeMap<u8, HostBox>,
     /// The host: a guest's use of this object is to be given up once the game does not load
     /// (`Game::party_use_dropped`); its GameMode waits until then.
-    pub owed: Vec<(u8, FormId)>,
+    pub owed: Vec<(u8, FormId, crate::coop_party::Traits)>,
     /// The host: objects its own player used while a guest has their box or talk up
     /// (`Game::party_host_used`).
     pub(crate) host_uses: BTreeSet<FormId>,
