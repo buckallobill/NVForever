@@ -493,6 +493,18 @@ fn catch_up(from: [f32; 3], to: [f32; 3], run: f32, dt: f32) -> [f32; 3] {
     [from[0] + d[0] * k, from[1] + d[1] * k, from[2] + d[2] * k]
 }
 
+/// Keep the same turn across the point opposite the laid heading.
+fn rise_heading(turn: &mut Option<f32>, laid: f32, host: f32, left: f32) -> f32 {
+    if left >= 1.0 {
+        *turn = None;
+        return laid;
+    }
+    let previous = turn.unwrap_or(0.0);
+    let delta = previous + heading_delta(laid + previous, host);
+    *turn = Some(delta);
+    laid + delta * (1.0 - left)
+}
+
 /// The farthest from the host's place a guest's copy gets up from where it lies here, game
 /// units [design: twice [`CATCH_UP_MAX`]; its rise would slide it faster than a run]. Farther,
 /// it is at the host's place once it rises.
@@ -1350,6 +1362,8 @@ struct Resident {
     /// The heading it is drawn with while an idle holds it in place (`Core::posed`): the
     /// one it had when the idle began.
     posed_heading: Option<f32>,
+    /// Unwrapped turn from where this copy lay during its current rise.
+    rise_turn: Option<f32>,
     /// It has been drawn in the loaded area. Going from there through a door into an
     /// interior takes the interior into the cell buffer (`carries_cell`); an actor a
     /// script keeps in a holding cell (Malcolm Holmes in RandomEncounterNPCs) never was,
@@ -2816,6 +2830,7 @@ impl Core {
             aim_heading: None,
             lock_held: None,
             posed_heading: None,
+            rise_turn: None,
             been_loaded: false,
             absent: false,
             first_steps: None,
@@ -5530,7 +5545,12 @@ pub fn drive(
             carried_off: core.carried_off.contains(&r.actor.0),
             instant: core.instant_speaker == Some(r.actor),
         }, dt);
-        let heading = rise.map_or(heading, |(_, lay, left)| heading + heading_delta(heading, lay) * left);
+        let heading = if let Some((_, lay, left)) = rise {
+            rise_heading(&mut r.rise_turn, lay, heading, left)
+        } else {
+            r.rise_turn = None;
+            heading
+        };
         let strafe = r.aim_heading.is_some();
         // How a fighter facing its target moves (the fight summary): forward, sideways or
         // back, by the angle between its step and its heading.
@@ -7575,6 +7595,18 @@ mod moved_seat_tests;
 #[cfg(test)]
 mod rising_tests {
     use super::*;
+
+    #[test]
+    fn a_rising_copy_keeps_turning_across_the_opposite_heading() {
+        let mut turn = None;
+        let a = rise_heading(&mut turn, 0., 179_f32.to_radians(), 0.5);
+        let b = rise_heading(&mut turn, 0., (-179_f32).to_radians(), 0.49);
+        assert!(heading_delta(a, b).abs() < 4_f32.to_radians());
+        let end = rise_heading(&mut turn, 0., (-179_f32).to_radians(), 0.);
+        assert!(heading_delta(end, (-179_f32).to_radians()).abs() < 1e-5);
+        assert_eq!(rise_heading(&mut turn, 0., 0., 1.), 0.);
+        assert!(turn.is_none());
+    }
 
     /// A guest's copy gets up from where it lies here and ends at the host's place; from too
     /// far off, it is there as it rises.
