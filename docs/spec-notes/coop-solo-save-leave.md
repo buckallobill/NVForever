@@ -24,3 +24,9 @@ NVForever's own design: the original has one player [design]. Companion to
    save. A host's quit, single player, and a guest with no game of its own kept go as before. A
    guest that crashes has the save of the last time its game saved (the host's saves reach guests,
    `nvf_coop::progress::SaveForward`).
+5. **Private loot on a return** [design, proposed, #6098]. The guest keeps an optional
+   `engine.extra.guest_loot` map of visits by host in its own save. Each visit lists loose
+   references and, per container, the host day, ceilings on taken forms and the remainder
+   of a fresh roll if needed. A null ceiling protects gear flagged only during the visit.
+   Apply this once after keeping the solo game and hearing that sharing is off. An absent
+   record clears the previous character's history. See `docs/design/coop-save.md` §5.

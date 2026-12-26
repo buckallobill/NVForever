@@ -3,7 +3,7 @@ name = "coop-online-guest-reload-rejoins"
 source = "[design] docs/design/coop-networking.md section 15.2 (join approval): a guest whose load restarts its game goes straight back to the host's address with the same key and is not asked about again (issue #5972: reloading a save as a guest drops the guest from the lobby)"
 note = "Hosts a lobby with the matchmaking service in the game (NVF_COOP_SIGNAL=local) and a test guest with no window. The host lets the guest in once (the last Let In is at 19 s). The guest restarts 12 s after it was let in, as a guest's load does, and goes straight back to the host's address with the same key, not through the matchmaking service: it is welcomed again with no second ask (nobody is there to answer one)"
 areas = ["coop"]
-paths = ["engine/nvf-coop/src/**", "engine/nvforever/src/coop/test_service.rs", "engine/nvforever/src/coop/connect.rs"]
+paths = ["engine/nvf-coop/src/**", "engine/nvforever/src/coop/test_service.rs", "engine/nvforever/src/coop/connect.rs", "engine/nvf-play/src/save/guest_loot.rs", "engine/nvf-play/src/save/coop_guest_items_tests.rs"]
 env = { NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "27996", NVF_COOP_SIGNAL = "local", NVF_COOP_TEST_GUEST = "SmokeGuest", NVF_COOP_TEST_GUEST_RELOAD = "12", NVF_PLAY_TEST_LOBBY = "10:admit,13:admit,16:admit,19:admit" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice"]
 run_seconds = 60

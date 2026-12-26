@@ -924,6 +924,16 @@ impl Plugin for CoopPlugin {
             .add_systems(Update, player_fall::rest_out.after(send).run_if(coop_runs))
             // The drawn pose has become a ragdoll, before its first physics step.
             .add_systems(PostUpdate, player_fall::apply.after(crate::ragdoll::start).run_if(coop_runs))
+            // Always, for the same reason: what a guest takes for itself is kept with its save.
+            .init_resource::<nvf_play::save::GuestLoot>()
+            .add_systems(
+                Update,
+                nvf_play::save::remember_guest_loot
+                    .after(nvf_play::PlaySet::Sync)
+                    .after(games::sync_lobby_settings)
+                    .after(progress::progress)
+                    .before(nvf_play::save::SaveSnapshotSystems),
+            )
             .add_systems(Update, traps::traps.after(replication::replicate).run_if(coop_runs))
             .add_systems(Update, (replication::dismember_out.before(replication::replicate), replication::dismember_in.after(replication::replicate)).run_if(coop_runs))
             .add_systems(Update, ((acts::reactions_out, acts::kills_out).before(replication::replicate).after(share_npcs), (acts::own_shoves, acts::kill_shoves).chain().after(replication::replicate), acts::reactions_in.after(replication::replicate), acts::remote_limps.after(take_events)).run_if(coop_runs))

@@ -294,8 +294,22 @@ pub(super) fn progress(
     };
     p.role = role;
     p.my_id = coop.link.as_ref().and_then(Link::id);
-    // The host's proven key (a join by online code), whose sync choice this guest keeps.
-    p.host_key = if role == Role::Guest { coop.control.as_ref().and_then(|c| c.host_key()).map(|k| k.iter().map(|b| format!("{b:02x}")).collect()) } else { None };
+    // The handshake precedes the welcome. Keep the key for this visit, including
+    // while the host reloads. Only a proven key can remember quest sync.
+    if role != Role::Guest {
+        p.host_key = None;
+        p.loot_peer = None;
+        coop.clock_heard = None;
+    } else if p.my_id.is_some() && p.host_key.is_none() && p.loot_peer.is_none() {
+        if let Some(control) = &coop.control {
+            p.host_key = control.host_key().as_ref().map(nvf_signal::wire::key_hex);
+            if p.host_key.is_none() {
+                p.loot_peer = coop.link.as_ref().and_then(Link::host_addr)
+                    .and_then(|addr| control.key_at(addr)).as_ref().map(nvf_signal::wire::key_hex);
+            }
+        }
+    }
+    p.host_clock = role == Role::Guest && coop.clock_heard.is_some();
     // Who is here, who is heard from now, and their names (the host's catch-up for a
     // player that drops and comes back, `nvf_play::coop_progress::Returns`).
     p.present = coop.peers.keys().copied().collect();
