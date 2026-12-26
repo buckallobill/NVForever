@@ -2230,6 +2230,11 @@ fn is_persistent_actor(refs: &RefTable, id: FormId) -> bool {
 }
 
 impl Residents {
+    /// Includes residents outside high process, still visited by the host's list walks.
+    pub(crate) fn resident_count(&self) -> usize {
+        self.core.list.len()
+    }
+
     /// The residents in the high process now (FormIDs), for the game digest test aid
     /// (game_digest.rs).
     pub fn high_process_ids(&self) -> Vec<u32> {
@@ -4180,7 +4185,7 @@ impl Core {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn think(&mut self, game: &mut Game, own: bool, restored: bool, nav: &NavState, world: &WorldData, streamer: &Streamer, doors: &mut nvf_play::doors::Doors, mut phys: Option<&mut PhysState>, mut blocks: Option<&mut ActorBlocks>, dt: f32, now: f32, waited: u32, picture: (&Time<Virtual>, nvf_play::pause::MenuPause, nvf_play::dialogue_look::LookSettings)) {
+    fn think(&mut self, game: &mut Game, own: bool, restored: bool, nav: &NavState, world: &WorldData, streamer: &Streamer, doors: &mut nvf_play::doors::Doors, mut phys: Option<&mut PhysState>, mut blocks: Option<&mut ActorBlocks>, dt: f32, now: f32, waited: u32, picture: (&Time<Virtual>, nvf_play::pause::MenuPause, nvf_play::dialogue_look::LookSettings), hosting: bool) {
         crate::profile::ai_count(crate::profile::AiCount::Think, 1);
         // Who a walker pushed since the last frame, and (below) who may be pushed in
         // the next: nobody while the game is held.
@@ -4301,6 +4306,7 @@ impl Core {
             // Every high-process actor's update and the low-process ones due (package,
             // goal and walk; path searches are `nav::find_path` inside).
             let _span = info_span!("ai::update_moved").entered();
+            let _timed = hosting.then(|| crate::coop::areas::MOVEMENT.enter());
             self.ai.update_moved(game, &nav.graph, dt, &mut mover);
         }
         if let Some(mut probe) = self.sandbox_interrupt.take() {
@@ -4361,6 +4367,7 @@ impl Core {
         fixed.extend(phys.as_deref().into_iter().flat_map(|p| p.npcs.keys().copied()));
         {
             let _span = info_span!("ai::keep_apart").entered();
+            let _timed = hosting.then(|| crate::coop::areas::APART.enter());
             let no_widths = HashMap::new();
             let widths = phys.as_deref().map_or(&no_widths, |p| &p.actor_block_radii);
             self.ai.keep_apart(game, &nav.graph, dt, &fixed, widths);
@@ -4368,6 +4375,7 @@ impl Core {
         // Hellos to the player and random conversations.
         {
             let _span = info_span!("ai::social").entered();
+            let _timed = hosting.then(|| crate::coop::areas::SOCIAL.enter());
             self.ai.social(game, &nav.graph, dt);
         }
         if let Some(p) = phys.as_deref_mut() {
@@ -5411,6 +5419,7 @@ type DriveTime<'w> = (
     Res<'w, Time<Virtual>>,
     Option<Res<'w, nvf_play::pause::MenuPause>>,
     Option<Res<'w, nvf_play::dialogue_look::LookSettings>>,
+    Option<Res<'w, nvf_play::coop_downed::CoopSeat>>,
 );
 
 /// The two world roots, the staged place's streamer, what the render side reports of it and
@@ -5427,7 +5436,7 @@ type Roots<'w, 's> = (
 #[allow(clippy::too_many_arguments)]
 pub fn drive(
     mut commands: Commands,
-    (time, virtual_time, menu_pause, dialogue_look): DriveTime,
+    (time, virtual_time, menu_pause, dialogue_look, seat): DriveTime,
     mut res: ResMut<Residents>,
     mut nav: ResMut<NavState>,
     world: Res<WorldData>,
@@ -5566,7 +5575,7 @@ pub fn drive(
             res.core.process_levels(game, &world, &streamer, staged);
             res.core.process_arrivals(game, &mut nav, &world, &streamer, staged, staged_render, None);
             let _span = info_span!("ai::think").entered();
-            res.core.think(game, true, false, &nav, &world, &streamer, &mut doors, None, None, dt, now, 0, picture);
+            res.core.think(game, true, false, &nav, &world, &streamer, &mut doors, None, None, dt, now, 0, picture, false);
             // Without `--play` there is no start's screen.
             None
         }
@@ -5579,8 +5588,10 @@ pub fn drive(
                 }
                 return;
             };
+            let hosting = seat.is_some_and(|s| s.host);
             if all {
                 let _span = info_span!("ai::take_cells").entered();
+                let _timed = hosting.then(|| crate::coop::areas::TAKE_CELLS.enter());
                 res.core.take_cells(&world, &streamer, staged, sim.refs);
             }
             let remote = res.remote.as_ref();
@@ -5623,7 +5634,7 @@ pub fn drive(
                 core.process_arrivals(&mut rt.game, &mut nav, world_ref, streamer_ref, staged, staged_render, phys.as_deref_mut());
                 let span = info_span!("ai::think").entered();
                 let restored = rt.restored_from_save;
-                core.think(&mut rt.game, false, restored, &nav, &world, &streamer, &mut doors, phys.as_deref_mut(), blocks, dt, now, waited, picture);
+                core.think(&mut rt.game, false, restored, &nav, &world, &streamer, &mut doors, phys.as_deref_mut(), blocks, dt, now, waited, picture, hosting);
                 *ai_seconds += began.elapsed().as_secs_f64();
                 core.place_scripted(phys);
                 drop(span);

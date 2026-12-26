@@ -676,6 +676,12 @@ impl TriggerShape {
 
     /// Whether an actor's capsule overlaps the volume (touching counts).
     pub fn touches(&self, c: &Capsule) -> bool {
+        self.touches_counted(c, None)
+    }
+
+    /// [design, #9598] A host tests the actors of *both* areas against both sets of
+    /// volumes. Count the box searches we can rule out, even across rotated boxes.
+    pub(crate) fn touches_counted(&self, c: &Capsule, skipped: Option<&mut u64>) -> bool {
         let (a, b) = c.axis();
         let (a, b) = (self.local(a), self.local(b));
         let r = c.radius.max(0.0) / self.scale_or_one();
@@ -692,6 +698,21 @@ impl TriggerShape {
                 d2 <= reach * reach
             }
             TriggerKind::Box { half_extents: h } => {
+                if let Some(skipped) = skipped {
+                    // Each coordinate of at(t) is monotone. Use the very same rounded
+                    // endpoints and tolerance as dist2 below. A single axis outside
+                    // on the same side throughout can rule out the whole segment.
+                    let (lo, hi) = (at(0.0), at(1.0));
+                    for i in 0..3 {
+                        if lo[i].is_sign_positive() == hi[i].is_sign_positive() {
+                            let gap = (lo[i].abs().min(hi[i].abs()) - h[i]).max(0.0);
+                            if gap * gap > r * r + 1e-4 && lo[i].is_finite() && hi[i].is_finite() {
+                                *skipped += 1;
+                                return false;
+                            }
+                        }
+                    }
+                }
                 // The distance from a point of the axis to the box is convex along the
                 // axis: a golden-section search finds its minimum.
                 let dist2 = |t: f32| -> f32 {
@@ -1449,6 +1470,30 @@ mod tests {
         assert_eq!(ch.entered, vec![FormId(3)]);
         assert_eq!(ch.inside, vec![FormId(2), FormId(3)]);
         assert_eq!(ch.left, vec![FormId(1)]);
+    }
+
+    #[test]
+    fn host_trigger_rejection_agrees_with_the_full_search() {
+        let mut skipped = 0;
+        for rot in [[0.0; 3], [0.6, -1.2, 0.7]] {
+            for scale in [0.0, 0.5, 3.0] {
+                let t = TriggerShape {
+                    pos: [0.0; 3],
+                    rot: ref_rotation(rot),
+                    scale,
+                    kind: TriggerKind::Box { half_extents: [4.0, 5.0, 6.0] },
+                };
+                for x in [-20000.0, -5.0, 0.0, 4.005, 5.0, 5.00001, 20000.0] {
+                    for y in [-5.0, 0.0, 5.9] {
+                        for radius in [0.0, 1.0, 15.0] {
+                            let cap = Capsule { feet: [x, y, -10.0], radius, height: 20.0 };
+                            assert_eq!(t.touches_counted(&cap, Some(&mut skipped)), t.touches(&cap));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(skipped >= 2 * 3 * 2 * 3 * 3, "at least the distant pairs");
     }
 
     #[test]

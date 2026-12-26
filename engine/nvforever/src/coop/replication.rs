@@ -203,7 +203,7 @@ pub(super) fn health_value(vitals: Option<&Vitals>, stand_in: Option<FormId>, wa
 /// wiped the shadow). The guest's own copy may then keep the old Health of an actor that
 /// left the list hurt and came back at full health. An actor never sent hurt costs nothing.
 pub(super) fn health_resend(forced: bool, shadow: &Shadow, reference: u32, held: bool) -> bool {
-    held && (forced || shadow.of(reference).next().is_none())
+    held && (forced || !shadow.has_reference(reference))
 }
 
 /// The word that an actor is no longer hurt: a full value of 0.
@@ -216,11 +216,9 @@ fn forget_health() -> Value {
 /// every player), and the guest must not keep showing its old health. Each gets the forget.
 pub(super) fn gone_health(shadow: &Shadow, present: &HashSet<u32>) -> Vec<(u32, Value)> {
     shadow
-        .refs_with(comp::HEALTH)
-        .into_iter()
-        .filter(|r| !present.contains(r))
-        .filter(|r| shadow.of(*r).any(|v| matches!(v, Value::Health { full, .. } if *full > 0.0)))
-        .map(|r| (r, forget_health()))
+        .holding(comp::HEALTH)
+        .filter(|(r, v)| !present.contains(r) && matches!(v, Value::Health { full, .. } if *full > 0.0))
+        .map(|(r, _)| (r, forget_health()))
         .collect()
 }
 
@@ -691,8 +689,7 @@ fn guest_changes(shadow: &mut Shadow, area: &[FormId], forced: &BTreeSet<u32>, v
     let mut consider = |rf: FormId, force: bool| {
         let Some(vals) = values(rf) else { return };
         for v in vals {
-            let new = shadow.of(rf.0).all(|s| s.comp() != v.comp());
-            if !force && new && authored(rf, &v) {
+            if !force && shadow.get(rf.0, v.comp()).is_none() && authored(rf, &v) {
                 continue;
             }
             if shadow.take(rf.0, &v) || force {
@@ -703,9 +700,11 @@ fn guest_changes(shadow: &mut Shadow, area: &[FormId], forced: &BTreeSet<u32>, v
     for &rf in area {
         consider(rf, forced.contains(&rf.0));
     }
-    let named: BTreeSet<u32> = area.iter().map(|r| r.0).collect();
-    for &f in forced.iter().filter(|f| !named.contains(f)) {
-        consider(FormId(f), true);
+    if !forced.is_empty() {
+        let named: BTreeSet<u32> = area.iter().map(|r| r.0).collect();
+        for &f in forced.iter().filter(|f| !named.contains(f)) {
+            consider(FormId(f), true);
+        }
     }
     changes
 }
@@ -789,7 +788,7 @@ fn force_ref(r: &mut Repl, id: u8, reference: u32, mine: &[Value], starting: boo
         info!("replication: player {}'s own game holds {name} {rf} unlike the host: sent", id + 1);
     } else {
         r.desyncs += 1;
-        let what: Vec<String> = mine.iter().filter(|v| !shadow.of(reference).any(|s| s == *v)).map(|v| format!("{v:?}")).collect();
+        let what: Vec<String> = mine.iter().filter(|v| shadow.get(reference, v.comp()) != Some(*v)).map(|v| format!("{v:?}")).collect();
         info!("replication desync: player {} holds {name} {rf} unlike the host ({}): sent again", id + 1, if what.is_empty() { "its own change".to_string() } else { what.join(", ") });
     }
     shadow.forget(reference);
@@ -856,6 +855,7 @@ pub(super) fn replicate(
         return;
     };
     let host = link.is_host();
+    let _timed = host.then(|| super::areas::REPLICATION.enter());
     let Some(sim) = sim.as_deref_mut() else { return };
     // What this game's physics carries goes to the other players: a guest's to the host,
     // the host's to every guest.
@@ -1303,6 +1303,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                         }
                     }
                 } else if let Some(d) = repl::unpack_digest(&item) {
+                    let _digest = super::areas::DIGEST.enter();
                     host_digest(r, host_checks, id, &d, now, |rf| world_values(&sim.world, rf, shared_items), |rf| sim.ref_name(None, rf).as_deref().unwrap_or("?").to_string());
                 }
             }
@@ -1358,6 +1359,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
     r.last_tick = now;
     r.dirty.extend(sim.world.take_touched());
     let sweep = now - r.last_sweep >= SWEEP;
+    let _tick = if sweep { super::areas::SWEEP_TICK.enter() } else { super::areas::DIRTY_TICK.enter() };
     if sweep {
         r.last_sweep = now;
     }
@@ -1368,8 +1370,8 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
     let destroyed = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| shared_destroyed(&sim.world, rt.game.destroyed_refs())).unwrap_or_default();
     let npc_acts = std::mem::take(&mut r.npc_acts);
     let npc_lies = std::mem::take(&mut r.npc_lies);
-    let rolls = aw.and_then(|w| w.rolls.lock().ok().map(|m| m.clone())).unwrap_or_default();
     let children = super::enable_children(sim.world.placed);
+    let drawn: HashSet<u32> = r.host_npcs.iter().map(|n| n.reference).collect();
     for &(id, place, feet, yaw) in &guests {
         r.refresh_actor_area(id, place, feet);
         let shadow = r.shadows.entry(id).or_default();
@@ -1408,7 +1410,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
             let mut vals = vec![Value::Life { dead: is_dead }, Value::Anim { furniture: n.furniture, weapon: n.weapon, hostile: n.hostile, space: n.space }];
             // Its Health, while it is hurt, with whether it fights this guest's player.
             let stand_in = coop.peers.get(&id).and_then(|p| p.actor);
-            if let Some(h) = health_value(r.host_vitals.get(&n.reference), stand_in, shadow.of(n.reference).find(|s| s.comp() == comp::HEALTH), health_resend(forced.contains(&n.reference), shadow, n.reference, held.contains(&n.reference))) {
+            if let Some(h) = health_value(r.host_vitals.get(&n.reference), stand_in, shadow.get(n.reference, comp::HEALTH), health_resend(forced.contains(&n.reference), shadow, n.reference, held.contains(&n.reference))) {
                 if matches!(h, Value::Health { full, .. } if full > 0.0) {
                     held.insert(n.reference);
                 } else {
@@ -1416,10 +1418,11 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                 }
                 vals.push(h);
             }
-            if sweep || forced.contains(&n.reference) || shadow.of(n.reference).all(|s| s.comp() != comp::LOOK) {
+            if sweep || forced.contains(&n.reference) || shadow.get(n.reference, comp::LOOK).is_none() {
                 let worn = sim.world.equipment(rf).unwrap_or_default().into_iter().filter(|&w| !is_clone_alias(w)).map(|w| w.0).collect();
                 let level = aw.map_or(fnv_sim::zones::LevelAt::plain(0), |w| w.level(n.reference));
-                vals.push(Value::Look { base: n.base, level: level.level, all_levels: level.all_levels, rolls: rolls.get(&n.reference).copied().unwrap_or(0).min(127) as u8, worn });
+                let rolls = aw.and_then(|w| w.rolls.lock().ok());
+                vals.push(Value::Look { base: n.base, level: level.level, all_levels: level.all_levels, rolls: super::npc_rolls(rolls.as_deref(), n.reference), worn });
             }
             // A late joiner must not get the old rest of a body roused by a second push.
             if let Some(p) = r.host_rest.get(&n.reference).filter(|_| {
@@ -1436,7 +1439,6 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
             }
         }
         // A hurt actor the host no longer draws: the guest forgets its Health.
-        let drawn: HashSet<u32> = r.host_npcs.iter().map(|n| n.reference).collect();
         for (reference, v) in gone_health(shadow, &drawn) {
             if shadow.take(reference, &v) {
                 changes.push(Change { reference, value: v });
@@ -3422,6 +3424,21 @@ fn set_vitals(g: &mut fnv_game::Game, actor: FormId, (health, full, dt, dr, figh
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyed_changes_keep_authored_values_and_forced_resends_in_wire_order() {
+        let mut shadow = Shadow::default();
+        let area = [FormId(9), FormId(3)];
+        let values = |_: FormId| Some(vec![Value::Open(false), Value::Life { dead: true }]);
+        let authored = |_: FormId, v: &Value| matches!(v, Value::Open(false));
+        let first = guest_changes(&mut shadow, &area, &BTreeSet::new(), values, authored);
+        let life = |reference| Change { reference, value: Value::Life { dead: true } };
+        let open = |reference| Change { reference, value: Value::Open(false) };
+        assert_eq!(repl::pack_changes(&first, ITEM), repl::pack_changes(&[life(9), life(3)], ITEM));
+        assert!(guest_changes(&mut shadow, &area, &BTreeSet::new(), values, authored).is_empty());
+        let again = guest_changes(&mut shadow, &area, &BTreeSet::from([1, 3]), values, authored);
+        assert_eq!(repl::pack_changes(&again, ITEM), repl::pack_changes(&[open(3), life(3), open(1), life(1)], ITEM));
+    }
 
     fn npc(reference: u32, flags: u8, attacks: u8) -> NpcState {
         NpcState { reference, feet: [0.0; 3], heading: 0.0, pitch: 0.0, flags, weapon: 0, attacks, blocks: 0, furniture: 0, base: 0, level: 0, all_levels: false, rolls: 0, hostile: false, space: 7 }
