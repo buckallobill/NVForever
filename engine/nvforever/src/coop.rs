@@ -3065,6 +3065,11 @@ fn take_events(
     coop.progress.awaiting_run.retain(|id| says_run.contains(id));
     let mut left = BTreeMap::new();
     for e in link.events() {
+        if !is_host && matches!(e, Event::HostBack | Event::Welcomed(_) | Event::RelReset { id: 0 }) {
+            if let Some(v) = vehicles.as_deref_mut() {
+                v.host_stream_reset();
+            }
+        }
         if let Some(id) = guest_started_over(&e, is_host) {
             forget_player(&coop.social_open, id);
         }

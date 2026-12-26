@@ -109,6 +109,16 @@ enum Step {
     Done(Groups),
 }
 
+// [design] A loaded row has yet to hear from this host. Keep the previous
+// confirmation for recovery and eviction, independently of this exchange.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Replay {
+    #[default]
+    Query,
+    AwaitEcho,
+    Idle,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Row {
@@ -135,6 +145,8 @@ struct Row {
     /// How often it was asked for on this link.
     #[serde(skip)]
     polls: u32,
+    #[serde(skip)]
+    replay: Replay,
     confirmed: bool,
 }
 
@@ -143,7 +155,7 @@ impl Row {
         let host = peer.is_some();
         Self {
             id, ask, host, peer, born: now(), saved: false, peer_saved: false,
-            local_handle: host,
+            local_handle: host, replay: Replay::Idle,
             ticket: if host { nvf_coop::net::new_token() } else { 0 },
             step: if host { Step::Offered } else { Step::Asking },
             last: Some(Instant::now()), polls: 0, confirmed: false, projected: false, omitted: false,
@@ -210,17 +222,22 @@ impl Row {
 
     // Whether the host may still have something to tell this guest. A confirmed take
     // waits for the guest's own save; a store for the host's save. On a new link each is
-    // asked for once more (`last` is empty then): the host may have gone back to an older save.
+    // asked for again until the exchange completes, in case the host rolled back.
     fn unanswered(&self) -> bool {
         match &self.step {
             Step::Accepted | Step::Returning(_) => true,
-            Step::Done(g) => self.last.is_none() || !self.confirmed || self.ask.store.is_some() && !self.peer_saved && !g.is_empty(),
+            Step::Done(g) => !self.confirmed || !g.is_empty()
+                && (self.replay != Replay::Idle || self.ask.store.is_some() && !self.peer_saved),
             _ => false,
         }
     }
 
     fn poll_wait(&self) -> Duration {
-        if self.confirmed { Duration::from_secs(30) } else { GRANT_AGAIN * (1 << self.polls.saturating_sub(1).min(4)) }
+        if self.confirmed && self.replay == Replay::Idle {
+            Duration::from_secs(30)
+        } else {
+            GRANT_AGAIN * (1 << self.polls.saturating_sub(1).min(4))
+        }
     }
 
     fn apply(&mut self, ticket: u64, groups: Groups, saved: bool, inv: &mut fnv_sim::Inventory) -> Option<Packet> {
@@ -252,6 +269,9 @@ impl Row {
             _ => return None,
         }
         self.peer_saved |= saved;
+        if self.replay == Replay::Query {
+            self.replay = Replay::AwaitEcho;
+        }
         Some(Packet::Receipt(self.id, ticket, self.saved))
     }
 }
@@ -325,6 +345,7 @@ impl Journal {
                 r.step = Step::Done(Vec::new());
             }
             r.peer = None;
+            r.replay = Replay::Query;
             r.last = None;
             r.polls = 0;
         }
@@ -401,7 +422,12 @@ impl Journal {
             Packet::Confirm(id, ticket, saved, echoed) => {
                 let r = self.rows.get_mut(&id).filter(|r| !r.host && r.ticket == ticket && matches!(r.step, Step::Done(_)))?;
                 r.peer_saved |= saved;
-                r.confirmed |= !r.saved || echoed;
+                if !r.saved || echoed {
+                    r.confirmed = true;
+                    if r.replay == Replay::AwaitEcho {
+                        r.replay = Replay::Idle;
+                    }
+                }
                 None
             }
             _ => None,
@@ -1456,6 +1482,45 @@ mod tests {
             let r = Row::new(ID, Proposal { car: car.into(), ..ask(true) }, None);
             assert_eq!(r.provider(), None);
         }
+    }
+
+    #[test]
+    fn a_confirmed_take_retries_a_lost_reconnect_poll_and_echo_then_stops() {
+        let (mut h, mut g, ready) = offered(false);
+        let mut pack = Inventory::new();
+        let accept = g.guest(ready, &mut pack).unwrap();
+        let answer = h.host(1, accept, |_, _| false, |_, _| vec![(worn(), 2)]).unwrap();
+        let mut rollback = reload(&h);
+        let _ = g.guest(answer.clone(), &mut pack).unwrap();
+        let ticket = g.rows[&ID].ticket;
+        let mut share = CoopVehicles { journal: g, ..default() };
+        share.mark_written(&[(ID, ticket)]);
+        let g = &mut share.journal;
+        let receipt = g.guest(answer, &mut pack).unwrap();
+        g.guest(replay(&mut h, receipt).unwrap(), &mut pack);
+        assert!(g.rows[&ID].settled());
+        g.end_link();
+        let at = Instant::now();
+        let mut out = GuestTrunks::default();
+        for i in [0, 1, 3, 7] {
+            g.poll(&mut out, at + GRANT_AGAIN * i);
+            let Some(Msg::Journal(poll)) = out.out.pop_front() else { panic!("missing poll {i}") };
+            if i == 0 {
+                continue; // stream full
+            }
+            let answer = replay(&mut rollback, poll).unwrap();
+            let receipt = g.guest(answer, &mut pack).unwrap();
+            let echo = replay(&mut rollback, receipt).unwrap();
+            if i == 3 {
+                g.guest(Packet::Confirm(ID, ticket, true, false), &mut pack);
+            } else if i == 7 {
+                g.guest(echo, &mut pack);
+            }
+        }
+        g.poll(&mut out, at + Duration::from_secs(600));
+        assert!(out.out.is_empty());
+        assert!(rollback.rows[&ID].recovery().is_empty());
+        assert_eq!(pack.count(ITEM), 2);
     }
 
     #[test]

@@ -1334,6 +1334,11 @@ pub(crate) fn sync(
 }
 
 impl CoopVehicles {
+    /// A guest may get a replacement host stream without spending a frame offline.
+    pub fn host_stream_reset(&mut self) {
+        self.journal.end_link();
+    }
+
     /// A new stream in the same slot may have lost either the grant or its Ack.
     /// Repeat only the unsettled results, even if the view has since closed.
     pub fn replay_grants(&self, peer: u8, tables: &mut Tables) {
