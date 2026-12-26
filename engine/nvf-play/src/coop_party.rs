@@ -525,9 +525,8 @@ struct Held {
     shown: HashMap<u8, u32>,
     /// The host: a numbered Leave for a box may only release that very box.
     shown_boxes: HashMap<u8, u32>,
-    /// A guest: Party mode as this game was last told ([`fnv_game::coop_party::PartyState::remote`]):
-    /// a game that says otherwise is a new one, of a save that was loaded.
-    remote: bool,
+    /// Party was active on this link, possibly before the setting went off.
+    guest_seen: bool,
     /// Guest: identify the newest press for logging only. It never blocks the next one.
     last_mechanism: Option<u32>,
 }
@@ -577,7 +576,7 @@ fn talks(
         held.restored = false;
         held.shown.clear();
         held.shown_boxes.clear();
-        held.remote = false;
+        held.guest_seen = false;
         return;
     };
     let g = &mut rt.game;
@@ -879,7 +878,7 @@ fn guest_talks(
 ) {
     // A save was loaded: the talk or the box this game had open is gone with the game it was,
     // and the host is told (#9950).
-    if held.remote && !g.party.remote {
+    if held.guest_seen && !g.party.guest_seen {
         (held.pending, held.menu_pending, held.box_shown) = (None, None, None);
         held.talk_shown = None;
         held.restored = true;
@@ -890,7 +889,8 @@ fn guest_talks(
         info!("party mode: this game was loaded anew: the host is told that nothing of its is open here");
         tables.send(0, game::PARTY, Msg::Leave { seq: SHOWN }.encode());
     }
-    held.remote = on;
+    held.guest_seen |= on;
+    g.party.guest_seen = held.guest_seen;
     g.party.mechanisms = tables.mechanism_peers.contains(&0);
     if g.party.remote != on {
         info!("party mode: {} for this game", if on { "on" } else { "off" });
@@ -1411,6 +1411,7 @@ mod tests {
         let mut g2 = fnv_extender::new_game(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
         g2.coop_guest = true;
         g2.party.remote = true;
+        g2.party.guest_seen = true;
         g2.cfg.modal_message_boxes = true;
         g2.show_box_buttons(FormId(0x302), 1);
         g2.party_menu_reply(MenuReply { then: MenuThen::Shown { message: FormId(0x300), buttons: 3, hidden: vec![] }, items: vec![] });
@@ -1865,6 +1866,28 @@ mod tests {
         guest.world_mut().resource_mut::<Tables>().actions_in.push((0, 1, game::PARTY, trade(seq + 1)));
         guest.update();
         assert_eq!((carried(&mut guest, TOKEN), carried(&mut guest, PAY)), (0, 2));
+    }
+
+    #[test]
+    fn a_load_after_party_went_off_still_rejects_the_old_trade() {
+        let (_, mut guest) = agreed();
+        give(&mut guest, TOKEN, 1);
+        play(&mut guest, |g| g.party.out.push(Request::Button { index: 0 }));
+        guest.update();
+        let seq = guest.world().resource::<Tables>().actions_out.iter().find_map(|(_, _, blob)| match Msg::decode(blob) {
+            Some(Msg::Button { seq, .. }) => Some(seq),
+            _ => None,
+        }).unwrap();
+        assert!(guest.world_mut().resource_mut::<LobbySettings>().set_own(KEY, "0"));
+        guest.update();
+        play(&mut guest, |g| {
+            assert!(!g.party.remote);
+            g.party = Default::default();
+        });
+        let trade = MenuReply { then: MenuThen::Done, items: vec![(TOKEN, -1), (PAY, 2)] };
+        guest.world_mut().resource_mut::<Tables>().actions_in.push((0, 1, game::PARTY, Msg::MenuReply { seq, reply: trade }.encode()));
+        guest.update();
+        assert_eq!((carried(&mut guest, TOKEN), carried(&mut guest, PAY)), (1, 0));
     }
 
     #[test]

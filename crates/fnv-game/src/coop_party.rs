@@ -455,6 +455,8 @@ pub struct PartyState {
     pub mechanisms: bool,
     /// A guest: party mode is on (the host's setting). Set by the engine (`nvf_play::coop_party`).
     pub remote: bool,
+    /// Transient marker for the engine. Unlike remote, survives a settings change.
+    pub guest_seen: bool,
     /// The host: party mode is on (its own lobby row). Set by the engine
     /// (`nvf_play::coop_party`); an NPC's own greet of the host then waits for every player
     /// ([`Game::story_gate_npc`]), and another player's hit or kill is the player's in a
