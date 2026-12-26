@@ -1190,7 +1190,18 @@ impl Shadow {
     /// The guest no longer has `reference` as sent (a digest said otherwise): every
     /// component goes again.
     pub fn forget(&mut self, reference: u32) {
-        self.held.retain(|(r, _), _| *r != reference);
+        for c in 0..comp::COUNT as u8 {
+            self.held.remove(&(reference, c));
+        }
+    }
+
+    /// One component, without walking every reference sent to this guest (#9598).
+    pub fn get(&self, reference: u32, component: u8) -> Option<&Value> {
+        self.held.get(&(reference, component))
+    }
+
+    pub fn has_reference(&self, reference: u32) -> bool {
+        (0..comp::COUNT as u8).any(|c| self.get(reference, c).is_some())
     }
 
     /// The references the guest holds a value of component `comp` for, as sent.
@@ -1403,6 +1414,27 @@ pub fn fnv1a(b: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn keyed_shadow_reads_and_forget_match_a_full_walk() {
+        let mut shadow = Shadow::default();
+        for r in 1..=200 {
+            shadow.take(r, &Value::Life { dead: r % 2 == 0 });
+            shadow.take(r, &Value::Open(true));
+        }
+        shadow.take(7, &Value::Health { cur: 1.0, full: 2.0, dt: 0.0, dr: 0.0, fighting: true });
+        let mut expected = shadow.held.clone();
+        for r in [0, 7, 9, 200] {
+            assert_eq!(shadow.has_reference(r), shadow.of(r).next().is_some());
+            for c in 0..comp::COUNT as u8 {
+                assert_eq!(shadow.get(r, c), shadow.of(r).find(|v| v.comp() == c));
+            }
+            expected.retain(|(id, _), _| *id != r);
+            shadow.forget(r);
+            assert_eq!(shadow.held, expected);
+            assert!(!shadow.has_reference(r));
+        }
+    }
+
     #[test]
     fn item_kinds_are_unique() {
         // Each reliable item kind byte names one item: two pieces of co-op sharing a byte

@@ -103,6 +103,8 @@ pub struct Triggers {
     /// Actors that entered a trigger so far (each OnTriggerEnter), for the game digest test
     /// aid (nvforever game_digest.rs).
     pub entered: u64,
+    /// Host's cumulative (capsule/volume pairs, box searches avoided), for #9598.
+    pub host_pairs: (u64, u64),
     /// The volumes of each candidate, once read (empty: no usable primitive or model
     /// trigger), with the pose they were built at and the script's primitive they were
     /// built from (`Game::script_primitive`): a reference a script moves, turns or
@@ -618,13 +620,21 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, assets: Opti
     if !shapes.is_empty() {
         // A co-op guest's game: only its own player, in the traps' volumes (above).
         let who = if guest { vec![(FormId::PLAYER_REF, player)] } else { actors(rt, phys, player) };
+        // Replication opens the effects queue only on a host with a live guest.
+        let host = rt.game.coop_effects.is_some();
+        let mut skipped = 0;
+        if host {
+            rt.triggers.host_pairs.0 += (who.len() * shapes.len()) as u64;
+        }
         for (a, cap) in who {
             for (t, s) in &shapes {
-                if s.touches(&cap) && for_this_actor(&rt.game, *t, a) {
+                let touches = if host { s.touches_counted(&cap, Some(&mut skipped)) } else { s.touches(&cap) };
+                if touches && for_this_actor(&rt.game, *t, a) {
                     now.insert((*t, a));
                 }
             }
         }
+        rt.triggers.host_pairs.1 += skipped;
         // Loose objects on the traps' plates ([`objects_on_traps`]).
         if !guest {
             now.extend(objects.iter().copied().filter(|(t, o)| rt.triggers.from_model.contains(t) && rt.game.present(*o)));
