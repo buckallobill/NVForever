@@ -3698,7 +3698,13 @@ fn step_parked(
                 }
             };
             if road == [None; 2] {
-                draw_bars(bars_with_wobble(r.bar_angle, r.wobble));
+                // The bike waits here for collision. Leave no kick to resume on the next road.
+                r.wobble = default();
+                if r.drawn.is_some_and(|(turn, _)| turn == tf.rotation) {
+                    tf.rotation = bike_rotation(yaw, suspension.pitch, r.lean);
+                    r.drawn = Some((tf.rotation, yaw));
+                }
+                draw_bars(r.bar_angle);
                 r.speed = 0.0;
                 r.wheel_speed = [0.0; 2];
                 continue;
@@ -12122,6 +12128,22 @@ mod tests {
     fn guest_steers(world: &mut World, root: Entity, steer: f32, brake: bool) {
         world.resource_mut::<RideToggle>().drive_remote(root, if brake { 0.0 } else { 1.0 }, steer, 0.0, brake);
         tick_riderless(world);
+    }
+
+    #[test]
+    fn a_guests_bike_with_no_road_under_it_waits_without_its_wobble() {
+        let (mut world, root) = bare_bike_world(&[], Vec3::ZERO);
+        let mut ride = world.resource_mut::<RideToggle>();
+        ride.parked.insert(root, Suspension::default());
+        assert!(ride.reserve_driver(root, 42));
+        let mut shaken = Wobble::default();
+        shaken.hit(400.0, [100.0, 400.0], true);
+        shaken.step(0.0, 1.0, 900.0, false, 0.04);
+        assert!(shaken.bars() > 0.04);
+        ride.remote_bikes.get_mut(&root).unwrap().wobble = shaken;
+        guest_steers(&mut world, root, 0.0, false);
+        let bike = &world.resource::<RideToggle>().remote_bikes[&root];
+        assert_eq!((bike.speed, bike.wobble.bars(), bike.wobble.lean()), (0.0, 0.0, 0.0));
     }
 
     #[test]
