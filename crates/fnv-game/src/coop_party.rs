@@ -457,11 +457,19 @@ pub const PERKS_MAX: usize = 64;
 pub struct PartyState {
     /// A guest: party mode is on (the host's setting). Set by the engine (`nvf_play::coop_party`).
     pub remote: bool,
+    /// Transient marker for the engine. Unlike remote, survives a settings change.
+    pub guest_seen: bool,
     /// The host: party mode is on (its own lobby row). Set by the engine
     /// (`nvf_play::coop_party`); an NPC's own greet of the host then waits for every player
     /// ([`Game::story_gate_npc`]), and another player's hit or kill is the player's in a
     /// world actor's own `OnHit player` and `OnDeath player` blocks ([`Game::party_hit_counts`]).
     pub on: bool,
+    /// The host: the guests whose games take a talk or a box they did not ask for (the optional
+    /// wire feature 9950, set by the engine). For the others nothing changes
+    /// (`crate::coop_party_use`).
+    pub shows_to: BTreeSet<u8>,
+    /// The host: what opens on a guest's screen unasked, in order, for the engine to send.
+    pub shows: Vec<(u8, crate::coop_party_use::Shown)>,
     /// The host: a guest's items stand for the player's while this is set.
     pub acting: Option<u8>,
     /// The host: the acting guest's actor in this world, while a request of its runs
@@ -506,11 +514,11 @@ pub struct PartyState {
     /// A guest: the opening asked for is a script's force greet (`Game::open_dialogue`), with
     /// its topic: the host's refusal is not put on the screen (the player asked for nothing).
     pub opening_forced: Option<Option<FormId>>,
-    /// A guest: the talking activator the opening asked for goes through, if one does.
-    pub(crate) opening_through: Option<FormId>,
     /// The host: the placed talking activators of the load order, found once
     /// ([`Game::party_talked_to`]).
     activators: std::sync::OnceLock<Vec<FormId>>,
+    /// A guest: the talking activator the opening asked for goes through, if one does.
+    pub(crate) opening_through: Option<FormId>,
     /// A guest: requests for the engine to send.
     pub out: Vec<Request>,
     /// A guest: the host refused the opening (the engine says so on screen).
@@ -553,6 +561,11 @@ pub struct Echo {
 }
 
 impl GuestTalk {
+    /// The host finished the talk, but its final lines are still playing here.
+    pub fn finishing(&self) -> bool {
+        matches!(self.then, Some(Then::Ended))
+    }
+
     /// The line being said is one this game runs itself.
     pub fn is_local(&self) -> bool {
         self.local.is_some()
@@ -896,7 +909,7 @@ impl Game<'_> {
     /// response is skipped over as the player's click would. The lines said since the
     /// conversation had `before` lines are added to `lines`. Stops at the choices, at an end,
     /// or when a menu or loading screen holds the game or [`MAX_STEPS`] lines are said.
-    fn party_run(&mut self, lines: &mut Vec<(FormId, FormId)>, before: u32) {
+    pub(crate) fn party_run(&mut self, lines: &mut Vec<(FormId, FormId)>, before: u32) {
         let mut done = before;
         for _ in 0..MAX_STEPS * 4 {
             let Some(c) = self.dialogue.as_ref() else { return };
@@ -919,7 +932,7 @@ impl Game<'_> {
     }
 
     /// The reply for a conversation after its lines: the choices, or the end.
-    fn party_then(&mut self, guest: u8, conv: Option<Conversation>, speaker: FormId) -> Then {
+    pub(crate) fn party_then(&mut self, guest: u8, conv: Option<Conversation>, speaker: FormId) -> Then {
         let conv = conv.map(|mut c| {
             let hidden = self.party_host_only();
             c.choices.retain(|ch| !hidden.contains(&ch.info));
@@ -940,7 +953,7 @@ impl Game<'_> {
 
     /// The speakers of every conversation but guest `except`'s: the host's own and the other
     /// guests'.
-    fn party_speakers(&self, except: u8) -> Vec<FormId> {
+    pub(crate) fn party_speakers(&self, except: u8) -> Vec<FormId> {
         let own = self.dialogue.as_ref().map(|c| self.talker(c.actor).0);
         own.into_iter().chain(self.party.talks.iter().filter(|(g, _)| **g != except).map(|(_, t)| t.speaker)).collect()
     }
@@ -1124,6 +1137,12 @@ impl Game<'_> {
     /// names one (StartConversation's topic) [design: the host's world says what the
     /// guest's script asked for, #7518].
     pub fn party_open_topic(&mut self, guest: u8, at: Option<FormId>, items: &BTreeMap<FormId, i32>, actor: FormId, topic: Option<FormId>) -> Reply {
+        self.party_begin_topic(guest, at, items, actor, topic, None)
+    }
+
+    /// A follow-up gets no further end hook. The guest may still be announcing
+    /// its previous speaker while the last line plays.
+    pub(crate) fn party_begin_topic(&mut self, guest: u8, at: Option<FormId>, items: &BTreeMap<FormId, i32>, actor: FormId, topic: Option<FormId>, previous: Option<FormId>) -> Reply {
         let actor = self.party_talked_to(guest, at, actor);
         let (speaker, through) = self.talker(actor);
         let place = through.unwrap_or(speaker);
@@ -1133,12 +1152,14 @@ impl Game<'_> {
         if self.party_held() {
             return Reply::refused(Refusal::HostBusy);
         }
-        let already = self.party.talks.get(&guest).is_some_and(|t| t.speaker == speaker);
+        let already = previous == Some(speaker) || self.party.talks.get(&guest).is_some_and(|t| t.speaker == speaker);
         let heard: Vec<FormId> = self.coop_talking.iter().map(|t| self.talker(*t).0).collect();
         if !talk_free(speaker, &self.party_speakers(guest), &heard, already) {
             return Reply::refused(Refusal::Busy);
         }
-        self.party.talks.remove(&guest);
+        if let Some(old) = self.party.talks.remove(&guest) {
+            self.party_use_dropped(guest, old.conv.through);
+        }
         self.party_echo_stop(guest);
         let mut lines = Vec::new();
         let mut why = None;
@@ -1182,6 +1203,9 @@ impl Game<'_> {
             r if conv.is_some() || (r.is_ok() && !lines.is_empty()) => {
                 let then = self.party_then(guest, conv, speaker);
                 self.party_echo(guest, speaker, through, at, &lines);
+                if previous.is_none() && matches!(then, Then::Ended) {
+                    self.party_after_talk(guest, at, items, &items_after, (speaker, through));
+                }
                 Reply { lines, then, items: items_after }
             }
             r => {
@@ -1233,6 +1257,7 @@ impl Game<'_> {
         let place = through.unwrap_or(talk.speaker);
         if let Err(why) = self.party_reach(guest, at, place, PICK_REACH) {
             self.party.talks.remove(&guest);
+            self.party_use_dropped(guest, talk.conv.through);
             return Reply::refused(why);
         }
         if self.party_held() {
@@ -1258,7 +1283,7 @@ impl Game<'_> {
             tracing::info!("party mode: guest {guest} asked the host to run the service line {info}: refused, its own game runs it");
             return Reply::refused(Refusal::NotAvailable);
         }
-        let before = talk.conv.lines;
+        let (before, through) = (talk.conv.lines, talk.conv.through);
         self.party_echo_stop(guest);
         let mut lines = Vec::new();
         self.party.acting_at = at;
@@ -1281,6 +1306,9 @@ impl Game<'_> {
             Ok(()) => {
                 let then = self.party_then(guest, conv, talk.speaker);
                 self.party_echo(guest, talk.speaker, through, at, &lines);
+                if matches!(then, Then::Ended) {
+                    self.party_after_talk(guest, at, items, &items_after, (talk.speaker, through));
+                }
                 Reply { lines, then, items: items_after }
             }
             Err(why) => Reply::refused(why),
@@ -1340,7 +1368,7 @@ impl Game<'_> {
 
     /// The host's world says guest `guest`'s reply `lines` after it, `speaker` to the guest's
     /// actor `target` (module notes); what was left of the one before is gone.
-    fn party_echo(&mut self, guest: u8, speaker: FormId, through: Option<FormId>, target: Option<FormId>, lines: &[(FormId, FormId)]) {
+    pub(crate) fn party_echo(&mut self, guest: u8, speaker: FormId, through: Option<FormId>, target: Option<FormId>, lines: &[(FormId, FormId)]) {
         self.party_echo_stop(guest);
         if !lines.is_empty() {
             self.party.echo.insert(guest, Echo { speaker, through, target, queue: lines.iter().copied().collect(), saying: None });

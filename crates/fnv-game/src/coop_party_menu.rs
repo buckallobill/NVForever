@@ -20,7 +20,9 @@
 //!   is not shown on the host's screen; it goes back to the guest ([`MenuThen::Shown`]).
 //! - **The guest's game shows that box** and sends the button picked ([`Request::Button`]).
 //! - **The host runs the pick** ([`Game::party_button`]): the button goes to the script that
-//!   showed the box and that script's GameMode block runs at once, in the same swap. What it
+//!   showed the box and that script's GameMode block runs at once, in the same swap; a script
+//!   that reads its button in a MenuMode block instead has that one run first, as if the box
+//!   were still up (`Game::party_button_in_menu`, #9950). What it
 //!   does acts on the host's world and reaches every player as the host's world does; a change
 //!   to the guest's items comes back in the answer ([`MenuReply::items`]). A next box the
 //!   script shows goes back the same way, a box with no choices too (e.g. MESG `0x000AF683`):
@@ -41,19 +43,27 @@
 //!   whose result script changes a story quest is run by the host ([`Request::Terminal`],
 //!   [`Game::party_terminal`]). The guest's screen shows the item's text, note and sub menu.
 //!
+//! A talk the script begins, and a box it shows later than that, are `crate::coop_party_use`'s
+//! (#9950).
+//!
 //! Nothing here runs for a game alone or with Party mode off: single player is unchanged.
 
 use crate::coop_party::{Notice, Refusal, Request, PICK_REACH, TALK_REACH, WAIT};
-use crate::game::{event, ActMode, Game, MessageBox};
+use crate::game::{event, menus, ActMode, Game, MessageBox};
 use crate::trace::EventKind;
 use fnv_script::ir::{Arg, RefIndex, Stmt};
 use fnv_script::unit::RefSlot;
+use fnv_script::vm::Value;
 use fnv_sim::FormId;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// `GetButtonPressed`'s opcode (`crate::functions`): an object whose script calls it reads
 /// the player's button.
 pub(crate) const GET_BUTTON_PRESSED: u16 = 0x101F;
+/// Calls that act on the body of the player of the game that runs them: ResetHealth,
+/// CastImmediateOnSelf and DisablePlayerControls (`crate::functions`). A guest's run on the
+/// host carries its items and character, not its body ([`Game::party_button_in_menu`]).
+const ON_THE_BODY: [u16; 3] = [0x1150, 0x11D9, 0x1061];
 /// SetStage, StartQuest, StopQuest, SetObjectiveDisplayed, SetObjectiveCompleted,
 /// CompleteQuest, CompleteAllObjectives, ResetQuest (`crate::functions`): what changes the
 /// quest they name.
@@ -100,6 +110,14 @@ impl MenuReply {
     }
 }
 
+fn shown(state: &MessageBox) -> MenuThen {
+    MenuThen::Shown {
+        message: state.message,
+        buttons: state.buttons.min(BUTTONS_MAX) as u8,
+        hidden: state.hidden.iter().filter(|&&h| h < BUTTONS_MAX).map(|&h| h as u8).collect(),
+    }
+}
+
 /// The host's record of a box shown for a guest, waiting for its button.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HostBox {
@@ -113,11 +131,20 @@ pub struct HostBox {
 pub struct MenuState {
     /// The host: each guest's box waiting for its button.
     pub boxes: BTreeMap<u8, HostBox>,
+    /// The host: a guest's use of this object is to be given up once the game does not load
+    /// (`Game::party_use_dropped`); its GameMode waits until then.
+    pub owed: Vec<(u8, FormId, crate::coop_party::Traits)>,
+    /// The host: objects its own player used while a guest has their box or talk up
+    /// (`Game::party_host_used`).
+    pub(crate) host_uses: BTreeSet<FormId>,
     /// A guest: a request is out, since this [`PartyState::clock`] time; nothing more is
     /// asked until the answer.
     pub waiting: Option<f64>,
     /// A guest: queue serial of the open host-owned [`HOST_BOX`] message box, if modal.
     pub box_serial: Option<u64>,
+    /// A guest: a box of the host's that waits until this player is free
+    /// ([`Game::party_box_shown`]).
+    pub later: Option<MenuThen>,
 }
 
 impl Game<'_> {
@@ -234,6 +261,29 @@ impl Game<'_> {
         calls.contains_key(&GET_BUTTON_PRESSED) && crate::coop_party::opens_screen_menu(&calls)
     }
 
+    /// Whether the script of `target` takes its box's button in a MenuMode block, and the host
+    /// runs that block for a guest's pick (#9950). Such a script reads the button while the
+    /// message menu is up; its GameMode block never asks for it, so a pick that ran GameMode
+    /// alone did nothing: the button was lost and no item changed hands [observed:
+    /// OldWorldBlues.esm SCPT `0x0100F05D` and `0x0100F077`, the Sink and the Toaster, read
+    /// `GetButtonPressed` in `MenuMode 1001` only, and every item call there names the player
+    /// `0x00000014`; a two-player run, 2026-12-24].
+    ///
+    /// Not where the block would act on the host's own body or place, which a guest's run
+    /// does not carry: a script that calls one of [`ON_THE_BODY`] in MenuMode (the auto-docs,
+    /// e.g. DeadMoney.esm SCPT `0x0100A4EF`), or a load door, whose own activation takes the
+    /// host through it (e.g. LonesomeRoad.esm REFR `0x010039EB`). Those stay as they were
+    /// [design]. Read from the program and the placed reference, never by name.
+    pub(crate) fn party_button_in_menu(&self, target: FormId) -> bool {
+        if self.world.placed.get(target).is_some_and(|p| p.teleport.is_some()) {
+            return false;
+        }
+        let Some(unit) = self.ref_script(target).and_then(|s| self.data.script(s)) else { return false };
+        let mut calls = BTreeMap::new();
+        crate::intro::event_calls(&unit.program, event::MENU_MODE, &mut calls);
+        calls.contains_key(&GET_BUTTON_PRESSED) && !ON_THE_BODY.iter().any(|o| calls.contains_key(o))
+    }
+
     /// This game's player used `target` and the host runs it: the request goes out. A request
     /// already out (the host has not answered) is not repeated.
     pub(crate) fn party_ask_activate(&mut self, target: FormId) -> serde_json::Value {
@@ -249,6 +299,12 @@ impl Game<'_> {
     /// Clear guest-side host-box menu state when party mode stops, preserving unrelated boxes.
     pub fn party_menu_clear(&mut self) {
         self.party.menu.waiting = None;
+        self.party_box_closed();
+    }
+
+    /// The host's box is not this player's to answer any more: up or waiting, it goes.
+    pub(crate) fn party_box_closed(&mut self) {
+        self.party.menu.later = None;
         if self.message_box.as_ref().and_then(|b| b.owner.as_deref()) == Some(HOST_BOX) {
             self.message_box = None;
         }
@@ -267,6 +323,10 @@ impl Game<'_> {
         }
         if !reply.items.is_empty() {
             self.party_apply_items(&reply.items);
+        }
+        // The host ran a newer use or pick: a box of its own from before is not to be answered.
+        if !matches!(reply.then, MenuThen::Refused(_)) {
+            self.party.menu.later = None;
         }
         match reply.then {
             MenuThen::Shown { message, buttons, hidden } => {
@@ -303,6 +363,7 @@ impl Game<'_> {
             self.party_menu_clear();
             return;
         }
+        self.party_box_due();
         let now = self.party.clock;
         if self.party.menu.waiting.is_some_and(|at| (now - at).abs() > WAIT) {
             tracing::info!("party mode: the host did not answer the object's use in {WAIT} s");
@@ -324,7 +385,7 @@ impl Game<'_> {
     /// (`Game::party_swap`), the host's own message box put aside and no box shown on the
     /// host's screen. Returns `f`'s result, the box the script left waiting for the player (one
     /// shown in `f`: a choice, or a box with only OK), and the change to the guest's items.
-    fn party_box_swap<R>(&mut self, guest: u8, items: &BTreeMap<FormId, i32>, mine: Option<MessageBox>, f: impl FnOnce(&mut Self) -> R) -> (R, Option<MessageBox>, Vec<(FormId, i32)>) {
+    pub(crate) fn party_box_swap<R>(&mut self, guest: u8, items: &BTreeMap<FormId, i32>, mine: Option<MessageBox>, f: impl FnOnce(&mut Self) -> R) -> (R, Option<MessageBox>, Vec<(FormId, i32)>) {
         let host_box = std::mem::replace(&mut self.message_box, mine);
         let modal = std::mem::replace(&mut self.cfg.modal_message_boxes, false);
         let mark = self.events.len();
@@ -342,14 +403,10 @@ impl Game<'_> {
 
     /// What goes back to guest `guest` after its use or pick: the box left waiting, kept for
     /// the guest's button, or nothing more.
-    fn party_box_then(&mut self, guest: u8, reference: FormId, left: Option<MessageBox>) -> MenuThen {
+    pub(crate) fn party_box_then(&mut self, guest: u8, reference: FormId, left: Option<MessageBox>) -> MenuThen {
         match left {
             Some(state) => {
-                let then = MenuThen::Shown {
-                    message: state.message,
-                    buttons: state.buttons.min(BUTTONS_MAX) as u8,
-                    hidden: state.hidden.iter().filter(|&&h| h < BUTTONS_MAX).map(|&h| h as u8).collect(),
-                };
+                let then = shown(&state);
                 self.party.menu.boxes.insert(guest, HostBox { reference, state });
                 then
             }
@@ -373,11 +430,37 @@ impl Game<'_> {
         if !self.party_host_object(reference) || self.activation_refused(reference) {
             return MenuReply::refused(Refusal::NotAvailable);
         }
-        self.party.menu.boxes.remove(&guest);
-        let (r, left, changed) = self.party_box_swap(guest, items, None, |g| g.activate(FormId::PLAYER_REF, reference, ActMode::Hand));
+        self.party_box_dropped(guest);
+        let shows = self.party_shows(guest, reference);
+        // A guest that uses an object is in no talk: one it lost (it loaded a save) is over.
+        if shows {
+            self.party_talk_dropped(guest);
+        }
+        let mut started = None;
+        let (r, left, changed) = self.party_box_swap(guest, items, None, |g| {
+            let from = g.events.len();
+            let r = g.activate(FormId::PLAYER_REF, reference, ActMode::Hand);
+            if shows {
+                g.party_use_frame(reference);
+                started = g.party_talk_started(from);
+            }
+            r
+        });
         tracing::info!("party mode: guest {guest} used {}: {r:?}, box {:?}", self.data.name(reference), left.as_ref().map(|b| b.message));
         let then = self.party_box_then(guest, reference, left);
+        if let Some(started) = started {
+            self.party_show_talk(guest, at, items, &changed, started, None);
+        }
         MenuReply { then, items: changed }
+    }
+
+    /// The guest dismissed the box when it sent the button. Offer a held box again
+    /// so its script is not left waiting for a button nobody can press.
+    pub fn party_button_busy(&self, guest: u8) -> MenuReply {
+        match self.party.menu.boxes.get(&guest) {
+            Some(b) if self.party_shows(guest, b.reference) => MenuReply { then: shown(&b.state), items: Vec::new() },
+            _ => MenuReply::refused(Refusal::Busy),
+        }
     }
 
     /// Guest `guest` picks item `item` of the menu `base` at terminal `reference`: the host checks
@@ -393,7 +476,7 @@ impl Game<'_> {
         if !self.terminal_has_menu(reference, base) {
             return MenuReply::refused(Refusal::NotAvailable);
         }
-        self.party.menu.boxes.remove(&guest);
+        self.party_box_dropped(guest);
         let (ran, left, changed) = self.party_box_swap(guest, items, None, |g| {
             if !crate::terminal::items(g, reference, base).contains(&item) {
                 return false;
@@ -432,16 +515,18 @@ impl Game<'_> {
     }
 
     /// Guest `guest` picks button `index` of the box shown for it: the script that showed it
-    /// gets the button and its GameMode block runs now, with the guest in the player's place.
+    /// gets the button and its GameMode block runs now, after its MenuMode block where that is
+    /// the one that reads it (`Game::party_button_in_menu`), with the guest in the player's
+    /// place: the items the script counts, takes and gives are the guest's.
     /// Refused without a box waiting, beyond [`PICK_REACH`], or for a button not on the box.
     pub fn party_button(&mut self, guest: u8, at: Option<FormId>, items: &BTreeMap<FormId, i32>, index: usize) -> MenuReply {
         let Some(hb) = self.party.menu.boxes.get(&guest).cloned() else { return MenuReply::refused(Refusal::NoTalk) };
         if let Err(why) = self.party_reach(guest, at, hb.reference, PICK_REACH) {
-            self.party.menu.boxes.remove(&guest);
+            self.party_box_dropped(guest);
             return MenuReply::refused(why);
         }
         if self.loading {
-            return MenuReply::refused(Refusal::Busy);
+            return self.party_button_busy(guest);
         }
         let Ok(button) = i32::try_from(index) else { return MenuReply::refused(Refusal::NotAvailable) };
         // A box without buttons has OK, button 0.
@@ -450,9 +535,27 @@ impl Game<'_> {
         }
         self.party.menu.boxes.remove(&guest);
         let pressed = MessageBox { pressed: Some(button), ..hb.state.clone() };
-        let (ran, left, changed) = self.party_box_swap(guest, items, Some(pressed), |g| g.ref_blocks(hb.reference, event::GAME_MODE, None, None));
-        tracing::info!("party mode: guest {guest} picked button {index} of {} on {}: GameMode ran {ran}, next box {:?}", self.data.name(hb.state.message), self.data.name(hb.reference), left.as_ref().map(|b| b.message));
+        let in_menu = self.party_button_in_menu(hb.reference);
+        let shows = self.party_shows(guest, hb.reference);
+        let mut started = None;
+        let (ran, left, changed) = self.party_box_swap(guest, items, Some(pressed), |g| {
+            let from = g.events.len();
+            if in_menu {
+                g.ref_blocks(hb.reference, event::MENU_MODE, Some(Value::Num(f64::from(menus::MESSAGE))), None);
+            }
+            // Between the host's activation and its tick, only the trade is the guest's.
+            let host_turn = shows && in_menu && g.party.menu.host_uses.contains(&hb.reference);
+            let ran = !host_turn && !g.message_box.as_ref().is_some_and(MessageBox::waiting) && g.ref_blocks(hb.reference, event::GAME_MODE, None, None);
+            if shows {
+                started = g.party_talk_started(from);
+            }
+            ran
+        });
+        tracing::info!("party mode: guest {guest} picked button {index} of {} on {}: MenuMode ran {in_menu}, GameMode ran {ran}, next box {:?}", self.data.name(hb.state.message), self.data.name(hb.reference), left.as_ref().map(|b| b.message));
         let then = self.party_box_then(guest, hb.reference, left);
+        if let Some(started) = started {
+            self.party_show_talk(guest, at, items, &changed, started, None);
+        }
         MenuReply { then, items: changed }
     }
 

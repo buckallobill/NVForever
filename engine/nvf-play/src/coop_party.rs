@@ -13,6 +13,11 @@
 //!   the host answers a guest alone with [`Msg::Reply`] or [`Msg::MenuReply`]. The host's own
 //!   game applies them with `Game::party_open` and the others; every check is there, and the
 //!   host's guard only checks that a blob parses and is for the host.
+//! - **What the guest did not ask for** (#9950, `fnv_game::coop_party_use`): a talk or a box
+//!   that a guest's use of an object opens later. [`Msg::Show`] says that the next
+//!   [`Msg::Reply`] or [`Msg::MenuReply`] of that sequence is to be opened, and everything
+//!   after is the messages above. Only for a guest that negotiated it
+//!   ([`Tables::party_use_peers`]).
 //!
 //! Log: `party mode: ...`.
 
@@ -25,6 +30,7 @@ use bevy::prelude::*;
 use fnv_game::coop_joint::Source;
 use fnv_game::coop_party::{Notice, Refusal, Reply, Request, Then};
 use fnv_game::coop_party_menu::{MenuReply, MenuThen, BUTTONS_MAX};
+use fnv_game::coop_party_use::Shown;
 use fnv_game::dialogue::{Challenge, Choice};
 use fnv_sim::FormId;
 use fnv_util::words::tr;
@@ -94,7 +100,17 @@ pub enum Msg {
     Traits { karma: f32, perks: Vec<(u32, u8)>, reps: Vec<(u32, f32, f32)>, source: Option<Source> },
     /// The host's answer to an [`Msg::Activate`] or [`Msg::Button`].
     MenuReply { seq: u32, reply: MenuReply },
+    /// The host opens something this guest did not ask for: its answer of sequence `seq`
+    /// ([`SHOWN`]) follows, a [`Msg::Reply`] of a talk with `actor` (`through` an activator, 0
+    /// for none), or with `actor` 0 a [`Msg::MenuReply`]. Never a guest's to send.
+    Show { seq: u32, actor: u32, through: u32 },
 }
+
+/// Set in the sequence of what the host opens unasked, so it is never one of the guest's own
+/// requests (those count up from 1). Alone it is no sequence of the host's: a guest's
+/// [`Msg::Leave`] with it says that nothing of the host's, a box neither, is open in its game
+/// any more (it loaded a save); a host without the feature reads a plain Leave.
+const SHOWN: u32 = 1 << 31;
 
 const T_ITEMS: u8 = 0;
 const T_OPEN: u8 = 1;
@@ -123,6 +139,9 @@ const T_TRAITS: u8 = 8;
 const S_NONE: u8 = 0;
 const S_STAGE: u8 = 1;
 const S_LINE: u8 = 2;
+/// The host's word that an unasked answer follows (#9950, optional feature 9950 revision 1,
+/// `engine/nvf-coop/features/party-use-screen.wire`).
+const T_SHOW: u8 = 11;
 const T_REPLY: u8 = 16;
 const T_MENU_REPLY: u8 = 17;
 const MENU_SHOWN: u8 = 0;
@@ -243,6 +262,9 @@ impl Msg {
             }
             Msg::Blast { explosion, at } => {
                 w.u8(T_BLAST).u32(*explosion).f32(at[0]).f32(at[1]).f32(at[2]);
+            }
+            Msg::Show { seq, actor, through } => {
+                w.u8(T_SHOW).u32(*seq).u32(*actor).u32(*through);
             }
             Msg::MenuReply { seq, reply } => {
                 w.u8(T_MENU_REPLY).u32(*seq);
@@ -375,6 +397,12 @@ impl Msg {
             T_BUTTON => Msg::Button { seq: r.u32()?, index: r.u8()? },
             T_TERMINAL => Msg::Terminal { seq: r.u32()?, reference: r.u32()?, base: r.u32()?, item: r.u8()? },
             T_BLAST => Msg::Blast { explosion: r.u32()?, at: [r.f32()?, r.f32()?, r.f32()?] },
+            T_SHOW => match (r.u32()?, r.u32()?, r.u32()?) {
+                (seq, _, _) if seq & SHOWN == 0 => return None,
+                // A box is through nothing.
+                (_, 0, through) if through != 0 => return None,
+                (seq, actor, through) => Msg::Show { seq, actor, through },
+            },
             T_MENU_REPLY => {
                 let seq = r.u32()?;
                 let then = match r.u8()? {
@@ -475,6 +503,15 @@ fn traits_msgs(c: &fnv_game::coop_party::TraitChange) -> Vec<Msg> {
 /// One guest's items: the request's sequence, the list, and whether it is whole.
 type Snapshot = (u32, Vec<(FormId, i32)>, bool);
 
+/// A Show and its answer can arrive in separate frames, or while the last line
+/// of the preceding conversation is still playing.
+struct ShownTalk {
+    seq: u32,
+    actor: FormId,
+    through: Option<FormId>,
+    reply: Option<Reply>,
+}
+
 /// What the host has of each guest's items (the request's sequence, the list, whole or not).
 #[derive(Default)]
 struct Held {
@@ -487,6 +524,22 @@ struct Held {
     pending: Option<u32>,
     /// A guest: the object activate or button it waits for the host's menu answer to, by sequence.
     menu_pending: Option<u32>,
+    /// A guest: the box the host said follows unasked, by sequence.
+    box_shown: Option<u32>,
+    talk_shown: Option<ShownTalk>,
+    /// After a load, only a reply to a fresh request puts us past the old screens.
+    restored: bool,
+    /// [design] Last guest sequence before the save changed. A new reply
+    /// crosses the boundary even if its UI request has since timed out.
+    loaded_after: u32,
+    /// The host: how many it opened unasked, for the next one's sequence.
+    shows: u32,
+    /// The host: the talk each guest was shown last, until a replacement succeeds.
+    shown: HashMap<u8, u32>,
+    /// The host: a numbered Leave for a box may only release that very box.
+    shown_boxes: HashMap<u8, u32>,
+    /// Party was active on this link, possibly before the setting went off.
+    guest_seen: bool,
     /// The host: when each guest's quest weapon last set off a blast here (`PartyState::clock`).
     blasts: HashMap<u8, f64>,
 }
@@ -511,15 +564,27 @@ fn talks(
     mut held: Local<Held>,
 ) {
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
-    let g = &mut rt.game;
     let Some(tables) = tables.as_deref_mut().filter(|t| t.on) else {
-        g.party_menu_clear();
-        g.party = Default::default();
+        // What a guest's use left open is given up in the played world before it is
+        // forgotten, or its object's script would open it for the host (#9950). Under a
+        // loading screen that waits a frame.
+        let over = !rt.game.party_use_open() || sim.as_deref_mut().is_none_or(|sim| with_world(rt, sim, |rt| rt.game.party_use_end()));
+        rt.game.party_menu_clear();
+        if over {
+            rt.game.party = Default::default();
+        }
         held.items.clear();
         held.pending = None;
         held.menu_pending = None;
+        held.box_shown = None;
+        held.talk_shown = None;
+        held.restored = false;
+        held.shown.clear();
+        held.shown_boxes.clear();
+        held.guest_seen = false;
         return;
     };
+    let g = &mut rt.game;
     if tables.host {
         // Where each actor is drawn in the host's current place (`phys.location()`), for the
         // reach checks: only while a guest's request waits. Keyed by reference, so an actor's
@@ -562,6 +627,12 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
         g.party.on = party;
     }
     g.party.spots = tables.spots.iter().map(|(&id, &(space, feet))| (id, (FormId(space), feet))).collect();
+    // What a guest's use left open is given up before that guest is forgotten (#9950).
+    let restarted = std::mem::take(&mut tables.party_restarted);
+    g.party_use_tick(|id| tables.names.contains_key(&id) && !restarted.contains(&id), |id| !tables.party_down.contains(&id));
+    g.party.shows_to = tables.party_use_peers.iter().copied().collect();
+    held.shown.retain(|id, _| g.party.talks.contains_key(id));
+    held.shown_boxes.retain(|id, _| g.party.menu.boxes.contains_key(id));
     // A guest that left takes its talk with it; turning party mode off clears all open host boxes.
     g.party.talks.retain(|id, _| tables.names.contains_key(id));
     if !party {
@@ -569,11 +640,14 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
     } else {
         g.party.menu.boxes.retain(|id, _| tables.names.contains_key(id));
     }
-    held.items.retain(|id, _| tables.names.contains_key(id));
-    g.party.traits.retain(|id, _| tables.names.contains_key(id));
-    g.party.echo.retain(|id, _| tables.names.contains_key(id));
+    held.items.retain(|id, _| tables.names.contains_key(id) && !restarted.contains(id));
+    // Deferred cleanup owns a copy of the old character.
+    g.party.traits.retain(|id, _| tables.names.contains_key(id) && !restarted.contains(id));
+    g.party.echo.retain(|id, _| tables.names.contains_key(id) && !restarted.contains(id));
     // The lines of the guests' talks, heard in this world (`Game::party_echo_tick`).
     g.party_echo_tick();
+    // The guests whose box was given up are told.
+    send_shows(g, tables, held);
     for (from, table, blob) in tables.take_actions(game::PARTY) {
         let (0, Some(msg)) = (table, Msg::decode(&blob)) else { continue };
         let at = tables.actors.get(&from).map(|r| FormId(*r));
@@ -594,8 +668,30 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
                 let reps = reps.into_iter().map(|(r, i, f)| (FormId(r), [i, f])).collect();
                 g.party_set_traits(from, &fnv_game::coop_party::Told { stats, perks, reps });
             }
+            // Nothing of the host's is open in that guest's game any more: the box too.
+            Msg::Leave { seq: SHOWN } => {
+                held.shown.remove(&from);
+                held.shown_boxes.remove(&from);
+                info!("party mode: {} has nothing of the host's open any more", tables.name(from));
+                g.party_nothing_open(from);
+            }
+            Msg::Leave { seq } if held.shown_boxes.get(&from) == Some(&seq) => {
+                held.shown_boxes.remove(&from);
+                g.party_box_dropped(from);
+            }
+            // A guest that did not take a talk opened for it says so with that talk's
+            // sequence: the one it asked for since stays.
+            Msg::Leave { seq } if seq & SHOWN != 0 => {
+                // A refusal must not start yet another talk on a busy guest.
+                if held.shown.get(&from) == Some(&seq) {
+                    held.shown.remove(&from);
+                    g.party_talk_dropped(from);
+                }
+            }
             Msg::Leave { .. } => {
-                if g.party_leave(from) {
+                held.shown.remove(&from);
+                let items: std::collections::BTreeMap<FormId, i32> = held.items.get(&from).map(|(_, items, _)| items.iter().copied().collect()).unwrap_or_default();
+                if g.party_left(from, &items) {
                     info!("party mode: {} left its conversation", tables.name(from));
                 }
             }
@@ -613,8 +709,12 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
                 let items: std::collections::BTreeMap<FormId, i32> = held.items[&from].1.iter().copied().collect();
                 let topic = (topic != 0).then_some(FormId(topic));
                 let r = g.party_open_topic(from, at, &items, FormId(actor), topic);
+                if !matches!(r.then, Then::Refused(_)) {
+                    held.shown.remove(&from);
+                }
                 let asked = topic.map_or(String::new(), |t| format!(" (its script's force greet, topic {})", g.data.name(t)));
                 info!("party mode: {} asks to talk to {}{asked}: {}", tables.name(from), g.data.name(FormId(actor)), outcome(&r));
+                took(held, from, &r.items);
                 tables.send(u32::from(from), game::PARTY, reply(seq, r));
             }
             Msg::Activate { seq, .. } | Msg::Button { seq, .. } | Msg::Terminal { seq, .. } if !party => {
@@ -622,18 +722,27 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
                 tables.send(u32::from(from), game::PARTY, menu_reply(seq, MenuReply::refused(Refusal::Off)));
             }
             Msg::Activate { seq, .. } | Msg::Button { seq, .. } | Msg::Terminal { seq, .. } if !g.party.traits.contains_key(&from) || held.items.get(&from).is_none_or(|(s, _, whole)| *s != seq || !*whole) => {
-                tables.send(u32::from(from), game::PARTY, menu_reply(seq, MenuReply::refused(Refusal::Busy)));
+                let r = if matches!(msg, Msg::Button { .. }) { g.party_button_busy(from) } else { MenuReply::refused(Refusal::Busy) };
+                tables.send(u32::from(from), game::PARTY, menu_reply(seq, r));
             }
             Msg::Activate { seq, reference } => {
                 let items: std::collections::BTreeMap<FormId, i32> = held.items[&from].1.iter().copied().collect();
                 let r = g.party_activate(from, at, &items, FormId(reference));
+                if !matches!(r.then, MenuThen::Refused(_)) {
+                    held.shown_boxes.remove(&from);
+                }
                 info!("party mode: {} uses {}: {}", tables.name(from), g.data.name(FormId(reference)), menu_outcome(&r));
+                took(held, from, &r.items);
                 tables.send(u32::from(from), game::PARTY, menu_reply(seq, r));
             }
             Msg::Terminal { seq, reference, base, item } => {
                 let items: std::collections::BTreeMap<FormId, i32> = held.items[&from].1.iter().copied().collect();
                 let r = g.party_terminal(from, at, &items, FormId(reference), FormId(base), usize::from(item));
+                if !matches!(r.then, MenuThen::Refused(_)) {
+                    held.shown_boxes.remove(&from);
+                }
                 info!("party mode: {} picks item {item} of {}: {}", tables.name(from), g.data.name(FormId(base)), menu_outcome(&r));
+                took(held, from, &r.items);
                 tables.send(u32::from(from), game::PARTY, menu_reply(seq, r));
             }
             Msg::Blast { explosion, at } => {
@@ -649,20 +758,75 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
             Msg::Button { seq, index } => {
                 let items: std::collections::BTreeMap<FormId, i32> = held.items[&from].1.iter().copied().collect();
                 let r = g.party_button(from, at, &items, usize::from(index));
+                if !matches!(r.then, MenuThen::Refused(_)) {
+                    held.shown_boxes.remove(&from);
+                }
                 info!("party mode: {} picks button {index}: {}", tables.name(from), menu_outcome(&r));
+                took(held, from, &r.items);
                 tables.send(u32::from(from), game::PARTY, menu_reply(seq, r));
             }
             Msg::Pick { seq, index, info } => {
                 let items: std::collections::BTreeMap<FormId, i32> = held.items[&from].1.iter().copied().collect();
                 let r = g.party_pick(from, at, &items, usize::from(index), FormId(info));
                 info!("party mode: {} picks {} ({}): {}", tables.name(from), index, g.data.name(FormId(info)), outcome(&r));
+                took(held, from, &r.items);
                 tables.send(u32::from(from), game::PARTY, reply(seq, r));
             }
-            Msg::Reply { .. } | Msg::MenuReply { .. } | Msg::Traits { .. } => {}
+            Msg::Reply { .. } | Msg::MenuReply { .. } | Msg::Traits { .. } | Msg::Show { .. } => {}
         }
+        send_shows(g, tables, held);
         // Keep each request's changes immediately after its reply on the reliable
         // stream, even when several requests arrive in one frame.
         send_traits(g, tables);
+    }
+}
+
+/// The host's scripts changed `items` of guest `from`: the list it told holds them too, so what
+/// runs before its next one (a talk's end, [`fnv_game::Game::party_left`]) counts what it
+/// carries now.
+fn took(held: &mut Held, from: u8, items: &[(FormId, i32)]) {
+    let Some((_, list, _)) = held.items.get_mut(&from) else { return };
+    for &(item, n) in items {
+        match list.iter_mut().find(|(i, _)| *i == item) {
+            Some((_, have)) => *have = have.saturating_add(n),
+            None => list.push((item, n)),
+        }
+    }
+    list.retain(|(_, n)| *n > 0);
+}
+
+/// What the host opens on a guest's screen unasked ([`Msg::Show`]), after the reply it came
+/// with.
+fn send_shows(g: &mut fnv_game::Game, tables: &mut Tables, held: &mut Held) {
+    for (guest, shown) in std::mem::take(&mut g.party.shows) {
+        if !tables.names.contains_key(&guest) || !tables.party_use_peers.contains(&guest) {
+            continue;
+        }
+        held.shows = (held.shows.wrapping_add(1) & !SHOWN).max(1);
+        let seq = SHOWN | held.shows;
+        let (show, answer) = match shown {
+            Shown::Talk { actor, through, reply } => {
+                info!("party mode: a talk with {} opens for {}: {}", g.data.name(actor), tables.name(guest), outcome(&reply));
+                held.shown.insert(guest, seq);
+                took(held, guest, &reply.items);
+                (Msg::Show { seq, actor: actor.0, through: through.map_or(0, |t| t.0) }, Msg::Reply { seq, reply })
+            }
+            Shown::Box(reply) => {
+                if matches!(reply.then, MenuThen::Shown { .. }) {
+                    held.shown_boxes.insert(guest, seq);
+                } else {
+                    held.shown_boxes.remove(&guest);
+                }
+                match reply.then {
+                    MenuThen::Done => info!("party mode: {} has no box of the host's to answer: {}", tables.name(guest), menu_outcome(&reply)),
+                    _ => info!("party mode: a box opens for {}: {}", tables.name(guest), menu_outcome(&reply)),
+                }
+                took(held, guest, &reply.items);
+                (Msg::Show { seq, actor: 0, through: 0 }, Msg::MenuReply { seq, reply })
+            }
+        };
+        tables.send(u32::from(guest), game::PARTY, show.encode());
+        tables.send(u32::from(guest), game::PARTY, answer.encode());
     }
 }
 
@@ -699,6 +863,23 @@ fn outcome(r: &Reply) -> String {
     }
 }
 
+/// Open a complete announcement once the preceding final line has finished.
+fn open_shown(g: &mut fnv_game::Game, tables: &mut Tables, held: &mut Held) {
+    if g.party.guest.as_ref().is_some_and(|t| t.finishing()) {
+        return;
+    }
+    let Some(ShownTalk { seq, actor, through, reply: Some(reply) }) = held.talk_shown.take_if(|t| t.reply.is_some()) else { return };
+    if g.party.out.contains(&Request::Leave) {
+        return; // The guest broke off the preceding line and is already telling the host.
+    }
+    if held.pending.is_none() && g.party_talk_shown(actor, through) {
+        info!("party mode: the host opens a talk with {} for this player", g.data.name(actor));
+        g.party_reply(reply);
+    } else {
+        tables.send(0, game::PARTY, Msg::Leave { seq }.encode());
+    }
+}
+
 /// The guest's side of a frame; `g` holds the played world ([`with_world`]).
 fn guest_talks(
     g: &mut fnv_game::Game,
@@ -707,6 +888,21 @@ fn guest_talks(
     held: &mut Held,
     corner: &mut Option<ResMut<crate::corner_messages::CornerMessages>>,
 ) {
+    // A save was loaded: the talk or the box this game had open is gone with the game it was,
+    // and the host is told (#9950).
+    if held.guest_seen && !g.party.guest_seen {
+        (held.pending, held.menu_pending, held.box_shown) = (None, None, None);
+        held.talk_shown = None;
+        held.restored = true;
+        held.loaded_after = held.seq;
+        // Requests still waiting for space have not committed a trade.
+        tables.actions_out.retain(|(_, id, _)| *id != game::PARTY);
+        // Even a talk already closed here can have a follow-up in flight.
+        info!("party mode: this game was loaded anew: the host is told that nothing of its is open here");
+        tables.send(0, game::PARTY, Msg::Leave { seq: SHOWN }.encode());
+    }
+    held.guest_seen |= on;
+    g.party.guest_seen = held.guest_seen;
     if g.party.remote != on {
         info!("party mode: {} for this game", if on { "on" } else { "off" });
         g.party.remote = on;
@@ -714,17 +910,45 @@ fn guest_talks(
     if !on {
         g.party_menu_clear();
         held.menu_pending = None;
+        held.box_shown = None;
+        held.talk_shown = None;
     }
+    open_shown(g, tables, held);
     for (from, table, blob) in tables.take_actions(game::PARTY) {
         if from != 0 || u8::try_from(table).ok() != tables.me {
             continue;
         }
-        match Msg::decode(&blob) {
-            Some(Msg::Reply { seq, reply }) => {
+        let msg = Msg::decode(&blob);
+        if held.restored {
+            let seq = match &msg {
+                Some(Msg::Reply { seq, .. } | Msg::MenuReply { seq, .. }) => Some(*seq),
+                _ => None,
+            };
+            if seq.is_some_and(|n| n & SHOWN == 0 && (1..SHOWN / 2).contains(&(n.wrapping_sub(held.loaded_after) & !SHOWN))) {
+                held.restored = false;
+            } else {
+                // Keep standalone grants. Never charge this save for a
+                // previous inventory or give just the credit half of a trade.
+                match &msg {
+                    Some(Msg::Reply { reply, .. }) if reply.items.iter().any(|&(_, n)| n < 0) => continue,
+                    Some(Msg::MenuReply { reply, .. }) if reply.items.iter().any(|&(_, n)| n < 0) => continue,
+                    Some(Msg::Traits { .. }) => continue,
+                    _ => {}
+                }
+            }
+        }
+        match msg {
+            Some(Msg::Reply { seq, mut reply }) => {
                 g.party_begin_traits();
                 if held.pending == Some(seq) {
                     held.pending = None;
+                    held.restored = false;
                     g.party_reply(reply);
+                } else if let Some(talk) = held.talk_shown.as_mut().filter(|t| t.seq == seq) {
+                    g.party_reply_late(&reply);
+                    reply.items.clear();
+                    talk.reply = Some(reply);
+                    open_shown(g, tables, held);
                 } else {
                     info!("party mode: the host's answer to request {seq} came after this game stopped waiting for it ({}): only its item changes are taken", outcome(&reply));
                     g.party_reply_late(&reply);
@@ -732,6 +956,17 @@ fn guest_talks(
             }
             // The host's world could not set it off: seen here alone.
             Some(Msg::Blast { explosion, at }) => g.explode_alone(FormId(explosion), at),
+            // The host sends each request's Shows after its reply. The first
+            // new reply after a load puts all pre-load Shows behind us.
+            Some(Msg::Show { .. }) if held.restored => {}
+            Some(Msg::Show { seq, actor: 0, .. }) => held.box_shown = on.then_some(seq),
+            Some(Msg::Show { seq, actor, through }) => {
+                if on && held.pending.is_none() && held.talk_shown.as_ref().is_none_or(|t| t.reply.is_none()) {
+                    held.talk_shown = Some(ShownTalk { seq, actor: FormId(actor), through: (through != 0).then_some(FormId(through)), reply: None });
+                } else {
+                    tables.send(0, game::PARTY, Msg::Leave { seq }.encode());
+                }
+            }
             // The host ran the line already: taken even when Party mode went off since.
             Some(Msg::Traits { karma, perks, reps, source }) => {
                 let c = fnv_game::coop_party::TraitChange {
@@ -747,7 +982,13 @@ fn guest_talks(
                 g.party_begin_traits();
                 if on && held.menu_pending == Some(seq) {
                     held.menu_pending = None;
+                    held.restored = false;
                     g.party_menu_reply(reply);
+                } else if on && held.box_shown == Some(seq) {
+                    held.box_shown = None;
+                    if !g.party_box_shown(reply) {
+                        tables.send(0, game::PARTY, Msg::Leave { seq }.encode());
+                    }
                 } else {
                     info!("party mode: the host's menu answer to request {seq} came after this game stopped waiting for it ({}): only its item changes are taken", menu_outcome(&reply));
                     g.party_menu_reply_late(&reply);
@@ -803,7 +1044,7 @@ fn guest_talks(
             tables.send(0, game::PARTY, Msg::Blast { explosion: explosion.0, at }.encode());
             continue;
         }
-        held.seq = held.seq.wrapping_add(1);
+        held.seq = (held.seq.wrapping_add(1) & !SHOWN).max(1);
         let seq = held.seq;
         if !matches!(req, Request::Leave) {
             let mut items: Vec<(FormId, i32)> = g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).map(|i| i.iter().filter(|(_, n)| *n > 0).collect()).unwrap_or_default();
@@ -901,6 +1142,21 @@ mod tests {
         let mut long = Msg::Items { seq: 1, last: true, entries: vec![(1, 1)] }.encode();
         long[6] = 101;
         assert!(Msg::decode(&long).is_none());
+    }
+
+    /// #9950: what the host opens unasked is announced by a message of its own, tag 11, which
+    /// no other build's party message uses.
+    #[test]
+    fn a_show_message_round_trips_and_a_malformed_one_is_dropped() {
+        for m in [Msg::Show { seq: SHOWN | 1, actor: 0x320, through: 0 }, Msg::Show { seq: u32::MAX, actor: 0x320, through: 0x340 }, Msg::Show { seq: SHOWN, actor: 0, through: 0 }] {
+            let bytes = m.encode();
+            assert_eq!((bytes[0], bytes.len()), (11, 13));
+            assert_eq!(Msg::decode(&bytes), Some(m));
+            assert!(Msg::decode(&bytes[..12]).is_none(), "short");
+            assert!(Msg::decode(&[bytes, vec![0]].concat()).is_none(), "trailing bytes");
+        }
+        assert!(Msg::decode(&Msg::Show { seq: 1, actor: 0x320, through: 0 }.encode()).is_none(), "a guest's own sequence");
+        assert!(Msg::decode(&Msg::Show { seq: SHOWN, actor: 0, through: 0x340 }.encode()).is_none(), "a box through an activator");
     }
 
     #[test]
@@ -1063,7 +1319,7 @@ mod tests {
         assert_eq!(Msg::Open { seq: 1, actor: 10, topic: 20 }.encode()[0], T_GREET);
         assert_eq!(Msg::Activate { seq: 1, reference: 10 }.encode()[0], T_ACTIVATE);
         assert_eq!(Msg::Button { seq: 1, index: 2 }.encode()[0], T_BUTTON);
-        let tags = [T_ITEMS, T_OPEN, T_PICK, T_LEAVE, T_STATS, T_GREET, T_ACTIVATE, T_BUTTON, T_TRAITS, T_TERMINAL, T_BLAST, T_REPLY, T_MENU_REPLY];
+        let tags = [T_ITEMS, T_OPEN, T_PICK, T_LEAVE, T_STATS, T_GREET, T_ACTIVATE, T_BUTTON, T_TRAITS, T_TERMINAL, T_BLAST, T_SHOW, T_REPLY, T_MENU_REPLY];
         assert_eq!(tags.iter().collect::<std::collections::BTreeSet<_>>().len(), tags.len());
 
         // Over-limit MenuReply bounds and unknown MenuThen tags are rejected.
@@ -1167,6 +1423,7 @@ mod tests {
         let mut g2 = fnv_extender::new_game(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
         g2.coop_guest = true;
         g2.party.remote = true;
+        g2.party.guest_seen = true;
         g2.cfg.modal_message_boxes = true;
         g2.show_box_buttons(FormId(0x302), 1);
         g2.party_menu_reply(MenuReply { then: MenuThen::Shown { message: FormId(0x300), buttons: 3, hidden: vec![] }, items: vec![] });
@@ -1378,5 +1635,321 @@ mod tests {
         deliver_messages(&mut host, 0, &mut guest);
         assert_eq!((carried(&mut guest, TOKEN), carried(&mut guest, PAY)), (1, 5), "one token taken, the pay given");
         assert_eq!((carried(&mut host, TOKEN), carried(&mut host, PAY)), (1, 0), "the host's own items stay");
+    }
+
+    /// The host's game opened a talk with the clerk for the guest unasked, as a guest's use of an
+    /// object does (`fnv_game::coop_party_use`); the host's app sends it with its next answer.
+    fn show_talk(host: &mut App) {
+        play(host, |g| {
+            let reply = g.party_open(1, None, &Default::default(), CLERK);
+            assert!(matches!(reply.then, Then::Choices { .. }), "{reply:?}");
+            g.party.shows.push((1, Shown::Talk { actor: CLERK, through: None, reply }));
+        });
+        host.world_mut().resource_mut::<Tables>().actions_in.push((1, 0, game::PARTY, Msg::Stats { stats: vec![], perks: vec![], reps: vec![] }.encode()));
+        host.update();
+    }
+
+    fn talk_open(host: &mut App) -> bool {
+        play(host, |g| g.party.talks.contains_key(&1))
+    }
+
+    /// Both games agreed to feature 9950.
+    fn agreed() -> (App, App) {
+        let (mut host, guest) = (player_app(true), player_app(false));
+        host.world_mut().resource_mut::<Tables>().party_use_peers = vec![1];
+        host.update();
+        (host, guest)
+    }
+
+    #[test]
+    fn a_talk_opened_unasked_goes_on_over_the_messages_of_any_talk() {
+        let (mut host, mut guest) = agreed();
+        show_talk(&mut host);
+        let sent = deliver_messages(&mut host, 0, &mut guest);
+        assert!(matches!(sent[..], [Msg::Show { seq: a, actor: 0x320, through: 0 }, Msg::Reply { seq: b, .. }] if a == b && a & SHOWN != 0), "{sent:?}");
+        assert!(play(&mut host, |g| g.dialogue.is_none()), "not on the host's screen");
+        play(&mut guest, |g| {
+            for _ in 0..8 {
+                if g.dialogue.as_ref().is_some_and(|c| c.line.is_some()) {
+                    g.skip_response();
+                }
+            }
+            g.party.clock += 1.0;
+        });
+        let at = offered(&mut guest).iter().position(|i| *i == FormId(0xA04)).expect("the chat is offered");
+        play(&mut guest, |g| g.choose(at)).unwrap();
+        guest.update();
+        deliver_messages(&mut guest, 1, &mut host);
+        let sent = deliver_messages(&mut host, 0, &mut guest);
+        assert!(matches!(&sent[..], [Msg::Reply { seq, reply }] if seq & SHOWN == 0 && matches!(reply.then, Then::Choices { .. })), "{sent:?}");
+    }
+
+    #[test]
+    fn a_guest_without_the_feature_is_sent_nothing_unasked() {
+        let mut host = player_app(true);
+        show_talk(&mut host);
+        assert!(host.world().resource::<Tables>().actions_out.is_empty());
+        assert!(play(&mut host, |g| g.party.shows.is_empty() && g.dialogue.is_none()));
+    }
+
+    #[test]
+    fn a_busy_guest_turns_the_talk_down_and_the_host_lets_it_go() {
+        let (mut host, mut guest) = agreed();
+        play(&mut guest, |g| g.menu = Some(fnv_game::game::menus::MESSAGE));
+        show_talk(&mut host);
+        assert!(talk_open(&mut host));
+        deliver_messages(&mut host, 0, &mut guest);
+        assert!(play(&mut guest, |g| g.dialogue.is_none() && g.party.opening.is_none()));
+        let sent = deliver_messages(&mut guest, 1, &mut host);
+        assert!(matches!(sent[..], [Msg::Leave { seq }] if seq & SHOWN != 0), "{sent:?}");
+        assert!(!talk_open(&mut host));
+        // Turned down after the guest asked for a talk of its own: that one stays.
+        show_talk(&mut host);
+        deliver_messages(&mut host, 0, &mut guest);
+        play(&mut guest, |g| g.menu = None);
+        let late = std::mem::take(&mut guest.world_mut().resource_mut::<Tables>().actions_out);
+        open_talk(&mut guest, &mut host);
+        host.world_mut().resource_mut::<Tables>().actions_in.extend(late.into_iter().map(|(table, game, blob)| (1, table, game, blob)));
+        host.update();
+        assert!(talk_open(&mut host), "the talk the guest asked for since");
+    }
+
+    #[test]
+    fn a_refused_open_keeps_the_sequence_of_the_talk_being_declined() {
+        let (mut host, mut guest) = agreed();
+        show_talk(&mut host);
+        play(&mut guest, |g| g.start_dialogue(CLERK, None)).unwrap();
+        guest.update();
+        play(&mut host, |g| g.loading = true);
+        deliver_messages(&mut host, 0, &mut guest);
+        let sent = deliver_messages(&mut guest, 1, &mut host);
+        assert!(matches!(sent.last(), Some(Msg::Leave { seq }) if *seq & SHOWN != 0));
+        assert!(!talk_open(&mut host));
+        assert!(matches!(&deliver_messages(&mut host, 0, &mut guest)[..],
+            [Msg::Reply { reply: Reply { then: Then::Refused(Refusal::HostBusy), .. }, .. }]));
+    }
+
+    #[test]
+    fn a_follow_up_talk_waits_for_the_guests_last_line_and_pays_once() {
+        let (mut host, mut guest) = agreed();
+        let seq = SHOWN | 20;
+        let last = Reply { lines: vec![(FormId(0x931), FormId(0xA02))], then: Then::Ended, items: vec![] };
+        let mut tables = host.world_mut().resource_mut::<Tables>();
+        tables.send(1, game::PARTY, Msg::Show { seq, actor: CLERK.0, through: 0 }.encode());
+        tables.send(1, game::PARTY, Msg::Reply { seq, reply: last }.encode());
+        play(&mut host, |g| {
+            let mut reply = g.party_open(1, None, &Default::default(), CLERK);
+            reply.items.push((PAY, 2));
+            g.party.shows.push((1, Shown::Talk { actor: CLERK, through: None, reply }));
+        });
+        host.update();
+        deliver_messages(&mut host, 0, &mut guest);
+        assert_eq!(carried(&mut guest, PAY), 2);
+        play(&mut guest, |g| {
+            assert!(g.party.guest.as_ref().unwrap().finishing());
+            g.skip_response();
+            assert!(g.dialogue.is_none());
+        });
+        guest.update();
+        play(&mut guest, |g| g.skip_response());
+        assert!(!offered(&mut guest).is_empty());
+        assert_eq!(carried(&mut guest, PAY), 2);
+        assert!(guest.world().resource::<Tables>().actions_out.is_empty());
+    }
+
+    #[test]
+    fn a_guest_that_leaves_in_the_middle_of_a_talk_opened_for_it_frees_the_clerk() {
+        let (mut host, mut guest) = agreed();
+        show_talk(&mut host);
+        deliver_messages(&mut host, 0, &mut guest);
+        let mut tables = host.world_mut().resource_mut::<Tables>();
+        tables.names.remove(&1);
+        tables.party_use_peers.clear();
+        host.update();
+        assert!(!talk_open(&mut host));
+        assert!(play(&mut host, |g| g.party.shows_to.is_empty() && g.dialogue.is_none()));
+    }
+
+    #[test]
+    fn a_guest_that_loads_a_save_tells_the_host_that_its_talk_is_gone() {
+        let (mut host, mut guest) = agreed();
+        show_talk(&mut host);
+        deliver_messages(&mut host, 0, &mut guest);
+        assert!(play(&mut guest, |g| g.party.guest.is_some()) && talk_open(&mut host));
+        // The game of the save knows of no talk.
+        play(&mut guest, |g| {
+            g.dialogue = None;
+            g.party = Default::default();
+        });
+        guest.update();
+        let sent = deliver_messages(&mut guest, 1, &mut host);
+        assert!(matches!(sent[..], [Msg::Leave { seq: SHOWN }]), "{sent:?}");
+        assert!(!talk_open(&mut host));
+        guest.update();
+        assert!(guest.world().resource::<Tables>().actions_out.is_empty(), "said once");
+    }
+
+    #[test]
+    fn loading_does_not_pay_for_the_previous_inventory() {
+        let (_, mut guest) = agreed();
+        give(&mut guest, TOKEN, 1);
+        play(&mut guest, |g| g.party.out.push(Request::Button { index: 0 }));
+        guest.update();
+        let seq = guest.world().resource::<Tables>().actions_out.iter().find_map(|(_, _, blob)| match Msg::decode(blob) {
+            Some(Msg::Button { seq, .. }) => Some(seq),
+            _ => None,
+        }).unwrap();
+        play(&mut guest, |g| g.party = Default::default());
+        let trade = |seq| Msg::MenuReply { seq, reply: MenuReply { then: MenuThen::Done, items: vec![(TOKEN, -1), (PAY, 2)] } }.encode();
+        guest.world_mut().resource_mut::<Tables>().actions_in.push((0, 1, game::PARTY, trade(seq)));
+        guest.update();
+        assert_eq!((carried(&mut guest, TOKEN), carried(&mut guest, PAY)), (1, 0));
+        assert_eq!(guest.world().resource::<Tables>().actions_out, vec![(0, game::PARTY, Msg::Leave { seq: SHOWN }.encode())]);
+        play(&mut guest, |g| g.party.out.push(Request::Button { index: 0 }));
+        guest.update();
+        guest.world_mut().resource_mut::<Tables>().actions_in.push((0, 1, game::PARTY, trade(seq + 1)));
+        guest.update();
+        assert_eq!((carried(&mut guest, TOKEN), carried(&mut guest, PAY)), (0, 2));
+    }
+
+    #[test]
+    fn a_load_after_party_went_off_still_rejects_the_old_trade() {
+        let (_, mut guest) = agreed();
+        give(&mut guest, TOKEN, 1);
+        play(&mut guest, |g| g.party.out.push(Request::Button { index: 0 }));
+        guest.update();
+        let seq = guest.world().resource::<Tables>().actions_out.iter().find_map(|(_, _, blob)| match Msg::decode(blob) {
+            Some(Msg::Button { seq, .. }) => Some(seq),
+            _ => None,
+        }).unwrap();
+        assert!(guest.world_mut().resource_mut::<LobbySettings>().set_own(KEY, "0"));
+        guest.update();
+        play(&mut guest, |g| {
+            assert!(!g.party.remote);
+            g.party = Default::default();
+        });
+        let trade = MenuReply { then: MenuThen::Done, items: vec![(TOKEN, -1), (PAY, 2)] };
+        guest.world_mut().resource_mut::<Tables>().actions_in.push((0, 1, game::PARTY, Msg::MenuReply { seq, reply: trade }.encode()));
+        guest.update();
+        assert_eq!((carried(&mut guest, TOKEN), carried(&mut guest, PAY)), (1, 0));
+    }
+
+    #[test]
+    fn a_load_ignores_in_flight_screens_until_a_new_request_is_answered() {
+        let (mut host, mut guest) = agreed();
+        let ask = |guest: &mut App| {
+            play(guest, |g| {
+                g.party.menu.waiting = Some(g.party.clock);
+                g.party.out.push(Request::Activate { reference: CLERK });
+            });
+            guest.update();
+        };
+        ask(&mut guest);
+        deliver_messages(&mut guest, 1, &mut host);
+        show_talk(&mut host);
+        let stale = MenuReply { then: MenuThen::Done, items: vec![(PAY, 3)] };
+        play(&mut host, |g| g.party.shows.push((1, Shown::Box(stale))));
+        host.update();
+        play(&mut guest, |g| g.party = Default::default());
+        let sent = deliver_messages(&mut host, 0, &mut guest);
+        assert!(matches!(sent[..], [Msg::MenuReply { .. }, Msg::Show { .. }, Msg::Reply { .. }, Msg::Show { .. }, Msg::MenuReply { .. }]));
+        assert_eq!(carried(&mut guest, PAY), 3);
+        assert!(play(&mut guest, |g| g.dialogue.is_none() && g.party.opening.is_none() && g.party.menu.later.is_none()));
+        let reset = deliver_messages(&mut guest, 1, &mut host);
+        assert!(matches!(reset[..], [Msg::Leave { seq: SHOWN }]));
+        assert!(!talk_open(&mut host));
+        ask(&mut guest);
+        deliver_messages(&mut guest, 1, &mut host);
+        show_talk(&mut host);
+        deliver_messages(&mut host, 0, &mut guest);
+        assert!(play(&mut guest, |g| g.dialogue.is_some()));
+    }
+
+    #[test]
+    fn a_guest_whose_game_started_again_is_in_no_talk() {
+        let (mut host, _) = agreed();
+        show_talk(&mut host);
+        // Down, it keeps a talk with someone, which is not an object's.
+        host.world_mut().resource_mut::<Tables>().party_down = vec![1];
+        host.update();
+        assert!(talk_open(&mut host));
+        host.world_mut().resource_mut::<Tables>().party_restarted = vec![1];
+        host.update();
+        assert!(!talk_open(&mut host));
+        assert!(host.world().resource::<Tables>().party_restarted.is_empty());
+    }
+
+    #[test]
+    fn a_guest_is_told_that_the_host_gave_its_box_up() {
+        let (mut host, mut guest) = agreed();
+        play(&mut guest, |g| g.party.menu.later = Some(MenuThen::Shown { message: FormId(0x300), buttons: 2, hidden: vec![] }));
+        play(&mut host, |g| g.party.shows.push((1, Shown::Box(MenuReply { then: MenuThen::Done, items: vec![] }))));
+        host.update();
+        let sent = deliver_messages(&mut host, 0, &mut guest);
+        assert!(matches!(sent[..], [Msg::Show { actor: 0, .. }, Msg::MenuReply { .. }]), "{sent:?}");
+        assert!(play(&mut guest, |g| g.party.menu.later.is_none() && g.message_box.is_none()));
+    }
+
+    /// What the host runs for a guest after its last request (a talk's end) counts what the
+    /// answers before gave and took.
+    #[test]
+    fn the_items_the_host_has_of_a_guest_follow_its_answers() {
+        let mut host = player_app(true);
+        let mut tables = Tables { on: true, host: true, me: Some(0), ..Default::default() };
+        tables.names.insert(1, "Guest".into());
+        tables.spots.insert(1, (SHOP.0, [100.0, 0.0, 0.0]));
+        let mut held = Held::default();
+        let mut hear = |msgs: Vec<Msg>, held: &mut Held| {
+            tables.actions_in.extend(msgs.into_iter().map(|m| (1, 0, game::PARTY, m.encode())));
+            play(&mut host, |g| host_talks(g, &mut tables, true, held));
+        };
+        let told = |seq: u32| Msg::Items { seq, last: true, entries: vec![(TOKEN.0, 1)] };
+        hear(vec![Msg::Stats { stats: vec![], perks: vec![], reps: vec![] }, told(1), Msg::Open { seq: 1, actor: CLERK.0, topic: 0 }], &mut held);
+        assert_eq!(held.items[&1].1, vec![(TOKEN, 1)]);
+        hear(vec![told(2), Msg::Pick { seq: 2, index: 0, info: DELIVER.0 }], &mut held);
+        assert_eq!(held.items[&1].1, vec![(PAY, 5)]);
+    }
+
+    #[test]
+    fn refusing_an_unknown_box_releases_only_the_announced_box() {
+        use fnv_game::coop_party_menu::HostBox;
+        use fnv_game::game::MessageBox;
+        let (mut host, mut guest) = agreed();
+        let show = |host: &mut App, message| {
+            play(host, |g| {
+                let state = MessageBox { message, buttons: 2, pressed: None, owner: Some("fixture".into()), hidden: vec![] };
+                g.party.menu.boxes.insert(1, HostBox { reference: CLERK, state });
+                let then = MenuThen::Shown { message, buttons: 2, hidden: vec![] };
+                g.party.shows.push((1, Shown::Box(MenuReply { then, items: vec![(PAY, 1)] })));
+            });
+            host.update();
+        };
+        show(&mut host, FormId(0x300));
+        let first = deliver_messages(&mut host, 0, &mut guest);
+        show(&mut host, FormId(0x301));
+        let refused = deliver_messages(&mut guest, 1, &mut host);
+        assert!(matches!((&first[..], &refused[..]), ([Msg::Show { seq, .. }, _], [Msg::Leave { seq: left }]) if seq == left));
+        assert_eq!(play(&mut host, |g| g.party.menu.boxes[&1].state.message), FormId(0x301));
+        deliver_messages(&mut host, 0, &mut guest);
+        deliver_messages(&mut guest, 1, &mut host);
+        assert!(play(&mut host, |g| g.party.menu.boxes.is_empty()));
+        assert_eq!(carried(&mut guest, PAY), 2);
+        assert!(play(&mut guest, |g| g.message_box.is_none() && g.party.menu.later.is_none()));
+    }
+
+    #[test]
+    fn a_box_of_an_unknown_message_or_not_announced_gives_its_items_and_opens_nothing() {
+        let mut guest = player_app(false);
+        let answer = |seq: u32| Msg::MenuReply { seq, reply: MenuReply { then: MenuThen::Shown { message: FormId(0x300), buttons: 2, hidden: vec![] }, items: vec![(PAY, 1)] } }.encode();
+        let hear = |guest: &mut App, blobs: Vec<Vec<u8>>| {
+            guest.world_mut().resource_mut::<Tables>().actions_in.extend(blobs.into_iter().map(|b| (0, 1, game::PARTY, b)));
+            guest.update();
+        };
+        hear(&mut guest, vec![answer(SHOWN | 1)]);
+        assert_eq!(carried(&mut guest, PAY), 1, "its items are the guest's in any case");
+        // Announced, but of a message this game does not know.
+        hear(&mut guest, vec![Msg::Show { seq: SHOWN | 2, actor: 0, through: 0 }.encode(), answer(SHOWN | 2)]);
+        assert_eq!(carried(&mut guest, PAY), 2);
+        assert!(play(&mut guest, |g| g.message_box.is_none() && g.party.menu.later.is_none()));
     }
 }

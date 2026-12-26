@@ -350,7 +350,7 @@ impl GameRule for Party {
                 _ => Verdict::Accept,
             },
             Some(Msg::Items { .. } | Msg::Stats { .. } | Msg::Pick { .. } | Msg::Leave { .. } | Msg::Button { .. }) => Verdict::Accept,
-            Some(Msg::Reply { .. } | Msg::MenuReply { .. } | Msg::Traits { .. }) => Verdict::Drop(Reason::HostOnly),
+            Some(Msg::Reply { .. } | Msg::MenuReply { .. } | Msg::Traits { .. } | Msg::Show { .. }) => Verdict::Drop(Reason::HostOnly),
             None => Verdict::Drop(Reason::Rule("party: unreadable")),
         }
     }
@@ -501,6 +501,36 @@ pub(super) fn host_rules(open: Open) -> Actions {
     a
 }
 
+/// Keep refused Party actions at the front of next frame's outbox. Once a peer
+/// is blocked, even a slot freed mid-frame must go to its oldest action first.
+fn send_party(tables: &mut Tables, waiting: &mut BTreeMap<u32, usize>, action: Action, send: impl FnOnce(Vec<u8>) -> bool) {
+    let table = action.table;
+    if tables.host && !u8::try_from(table).is_ok_and(|id| tables.names.contains_key(&id)) {
+        return;
+    }
+    let n = waiting.entry(table).or_default();
+    if *n == 0 {
+        let Some(item) = action.encode() else {
+            warn!("co-op actions: a Party action is too long to send");
+            return;
+        };
+        if send(item) {
+            return;
+        }
+    }
+    // [design] At most one stream's worth per peer. Leave room for the
+    // answer if the last slot would hold only its Show.
+    const LIMIT: usize = nvf_coop::rel::MAX_UNACKED;
+    use nvf_play::coop_party::Msg as PartyMsg;
+    if *n >= LIMIT || (*n == LIMIT - 1 && matches!(PartyMsg::decode(&action.blob), Some(PartyMsg::Show { .. }))) {
+        *n = LIMIT;
+        warn!("co-op actions: Party retry queue full for table {table}");
+        return;
+    }
+    tables.send(table, game::PARTY, action.blob);
+    *n += 1;
+}
+
 /// The actions out and in (module notes), and the session [`Tables`] shows.
 pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard: Local<Vec<u8>>, arm: Option<Res<nvf_play::armwrestle_coop::ArmBodies>>) {
     let coop = &mut *coop;
@@ -527,8 +557,26 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
     };
     chat_peers.sort_unstable();
     chat_peers.dedup();
+    let mut party_use_peers: Vec<u8> =
+        if host { coop.peers.keys().copied().filter(|&id| id != 0 && link.supports_peer(id, nvf_coop::net::PARTY_USE_FEATURE)).collect() } else { Vec::new() };
+    party_use_peers.sort_unstable();
     if tables.on != on || tables.me != me || tables.host != host || tables.names != names || tables.chat != chat || tables.chat_peers != chat_peers {
         (tables.on, tables.me, tables.host, tables.names, tables.chat, tables.chat_peers) = (on, me, host, names, chat, chat_peers);
+    }
+    if tables.party_use_peers != party_use_peers {
+        tables.party_use_peers = party_use_peers;
+    }
+    // Whose talk or box, if one is open for them, nobody will answer (`nvf_play::coop_party`).
+    let party_down: Vec<u8> = if host { coop.peers.iter().filter(|(_, p)| p.newest().is_some_and(|s| s.has(nvf_coop::net::flag::DOWN))).map(|(&id, _)| id).collect() } else { Vec::new() };
+    if tables.party_down != party_down {
+        tables.party_down = party_down;
+    }
+    let started_over = std::mem::take(&mut coop.started_over);
+    if !started_over.is_empty() {
+        tables.actions_in.retain(|(from, _, game_id, _)| *game_id != game::PARTY || !started_over.contains(from));
+        // A replacement guest must never inherit its predecessor's answers.
+        tables.actions_out.retain(|(table, g, _)| *g != game::PARTY || !started_over.iter().any(|&id| u32::from(id) == *table));
+        tables.party_restarted.extend(started_over);
     }
     // The guests' actors in this world, for the host's party-mode reach checks.
     let actors: std::collections::HashMap<u8, u32> = if host { coop.peers.iter().filter_map(|(&id, p)| Some((id, p.actor?.0))).collect() } else { Default::default() };
@@ -545,6 +593,7 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
     }
     // The host's own drinking contest messages, noted for its checks before they go.
     super::drink::note_own(&tables);
+    let mut waiting = BTreeMap::new();
     for (table, g, blob) in std::mem::take(&mut tables.actions_out) {
         // A guest's sender byte is never read: the host stamps it.
         let from = if host { me.unwrap_or(0) } else { ANYONE };
@@ -557,13 +606,18 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
         if g == game::CHAT && !chat {
             continue;
         }
-        let Some(item) = (Action { game: g, from, table, blob }).encode() else {
+        let action = Action { game: g, from, table, blob };
+        if g == game::PARTY {
+            let to = host.then_some(table as u8);
+            send_party(&mut tables, &mut waiting, action, |item| link.send_reliable(to, item));
+            continue;
+        }
+        let Some(item) = action.encode() else {
             warn!("co-op actions: an action of game {g} is too long to send");
             continue;
         };
-        // A party-mode answer is for the one guest it names (its items are its own), and so
-        // is a chat part: the host sends each negotiated player its own copy (`nvf_play::coop_chat`).
-        let to = (host && (g == game::PARTY || g == game::CHAT)).then(|| u8::try_from(table).ok()).flatten();
+        // The host sends each negotiated player its own copy (`nvf_play::coop_chat`).
+        let to = (host && g == game::CHAT).then(|| u8::try_from(table).ok()).flatten();
         if host && g == game::CHAT && !to.is_some_and(|target| link.supports_peer(target, nvf_coop::net::CHAT_FEATURE)) {
             continue;
         }
@@ -1301,6 +1355,9 @@ mod tests {
         // A guest cannot give itself karma, perks or reputation: the report is the host's to send (#8660).
         let traits = Msg::Traits { karma: 500.0, perks: vec![(1, 1)], reps: vec![(2, 0.0, 9.0)], source: None }.encode();
         assert_eq!(check(&acts, 1, game::PARTY, 0, traits, now), Verdict::Drop(Reason::HostOnly));
+        // Nor open a talk on the host's screen (#9950).
+        let show = Msg::Show { seq: (1 << 31) | 1, actor: 0x000A_CDA3, through: 0 }.encode();
+        assert_eq!(check(&acts, 1, game::PARTY, 0, show, now), Verdict::Drop(Reason::HostOnly));
     }
 
     #[test]
@@ -1339,6 +1396,43 @@ mod tests {
     }
 
     #[test]
+    fn a_full_party_stream_retries_the_answer_once_before_later_actions() {
+        use fnv_game::coop_party_menu::{MenuReply, MenuThen};
+        use nvf_coop::rel::{Reliable, MAX_UNACKED};
+        use nvf_play::coop_party::Msg as PartyMsg;
+
+        let mut stream = Reliable::new();
+        for _ in 1..MAX_UNACKED {
+            assert!(stream.push(vec![0]));
+        }
+        let mut tables = Tables::default();
+        (tables.on, tables.host) = (true, true);
+        tables.names.insert(1, String::new());
+        tables.names.insert(2, String::new());
+        let seq = (1 << 31) | 1;
+        let show = PartyMsg::Show { seq, actor: 0, through: 0 };
+        let reply = PartyMsg::MenuReply { seq, reply: MenuReply { then: MenuThen::Done, items: vec![(fnv_sim::FormId(7), 2)] } };
+        let action = |table, msg: &PartyMsg| Action { game: game::PARTY, from: 0, table, blob: msg.encode() };
+        let mut waiting = BTreeMap::new();
+        send_party(&mut tables, &mut waiting, action(1, &show), |item| stream.push(item));
+        send_party(&mut tables, &mut waiting, action(1, &reply), |item| stream.push(item));
+        assert_eq!(stream.pending(), MAX_UNACKED);
+        assert_eq!(tables.actions_out, vec![(1, game::PARTY, reply.encode())]);
+        stream.acked(MAX_UNACKED as u32 - 1);
+        let later = PartyMsg::MenuReply { seq: 2, reply: MenuReply::refused(fnv_game::coop_party::Refusal::Busy) };
+        send_party(&mut tables, &mut waiting, action(1, &later), |_| panic!("overtook the answer"));
+        send_party(&mut tables, &mut waiting, action(2, &later), |_| true);
+        waiting.clear();
+        for (table, game, blob) in std::mem::take(&mut tables.actions_out) {
+            send_party(&mut tables, &mut waiting, Action { table, game, from: 0, blob }, |item| stream.push(item));
+        }
+        let sent: Vec<_> = stream.frames(Instant::now(), 4).into_iter().flat_map(|f| f.items)
+            .map(|item| PartyMsg::decode(&Action::decode(&item).unwrap().blob).unwrap()).collect();
+        assert_eq!(sent, [show, reply, later]);
+        assert!(tables.actions_out.is_empty());
+    }
+
+    #[test]
     fn pump_gates_chat_by_peer_negotiation_and_drops_unsolicited_inbound() {
         use nvf_play::coop_chat::{split, Kind, NO_ONE};
         struct NullTransport;
@@ -1361,12 +1455,14 @@ mod tests {
         app.world_mut().resource_mut::<Coop>().actions_in.push((1, item));
         app.init_resource::<Tables>();
         app.world_mut().resource_mut::<Tables>().actions_out.push((1, game::CHAT, bad_blob));
+        app.world_mut().resource_mut::<Coop>().started_over.push(1);
         app.add_systems(Update, pump);
         app.update();
         let tables = app.world().resource::<Tables>();
         assert!(tables.chat);
         assert_eq!(tables.chat_peers, vec![0]);
         assert!(tables.actions_in.is_empty(), "unsolicited CHAT from unnegotiated peer 1 dropped");
+        assert_eq!(tables.party_restarted, vec![1], "a guest that started over is told to Party mode");
 
         // Unnegotiated guest (no Welcome agreement yet): tables.chat is false, CHAT actions skipped.
         let guest_session = nvf_coop::net::Session::join_on(

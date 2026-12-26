@@ -256,6 +256,12 @@ class Repository(unittest.TestCase):
         self.assertEqual(new, [], f"source files added since {where} ({base[:10]}) that no scenario's "
                          "paths match: name them in the paths of the scenarios that test them")
 
+    def test_party_use_source_and_integration_test_select_the_coop_scenario(self):
+        scenario = next(s for s in self.scen if s.name == "coop-angela-williams-controls")
+        for folder in ("src", "tests"):
+            path = f"crates/fnv-game/{folder}/coop_party_use.rs"
+            self.assertTrue(fallback.matches(path, scenario.paths), path)
+
     def test_fallback_stays_small(self):
         for f in self.cov.sources:
             n = len(fallback.reasons(self.fb, self.scen, f, False))
