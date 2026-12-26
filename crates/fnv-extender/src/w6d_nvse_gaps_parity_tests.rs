@@ -196,6 +196,23 @@ fn calc_weapon_damage_reads_gmsts_unclones_and_applies_weapon_damage_perks() {
     assert!((qn(&mut g, "PlayerREF.GetCalculatedWeaponDamage CalcGun") - 30.0).abs() < 1e-5);
 }
 
+/// A code mod reads a weapon's damage and pellets as the game's scripts do, but cannot change
+/// them this way.
+#[test]
+fn a_code_mod_reads_a_weapons_damage_and_pellets() {
+    let f = calc_weapon_fixture();
+    let mut g = game(&f);
+    q(&mut g, "SetWeaponNumProjectiles 7 CalcGun");
+    let gun = [XVal::Ref(0xA19)];
+    let mut ask = |name: &str, on, args: &[XVal]| crate::nvse::gameplay_call(&mut g, name, on, args);
+    for on in [None, Some(FormId(0x14))] {
+        assert_eq!(ask("getattackdamage", on, &gun), Some(Ok(XVal::Num(20.0))));
+        assert_eq!(ask("getweaponnumprojectiles", on, &gun), Some(Ok(XVal::Num(7.0))));
+    }
+    assert_eq!(ask("getattackdamage", None, &[XVal::Ref(0x7)]), Some(Ok(XVal::Num(0.0))), "no weapon");
+    assert_eq!(ask("setattackdamage", None, &[XVal::Num(99.0), XVal::Ref(0xA19)]), None);
+}
+
 #[test]
 fn calc_weapon_dps_divides_crit_mult_by_fire_rate_for_automatic_weapons() {
     let f = calc_weapon_fixture();

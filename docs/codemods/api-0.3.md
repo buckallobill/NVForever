@@ -328,6 +328,12 @@ See [the choice handler](../../engine/nvf-play/src/codemod_p2c.rs#L2312-L2364).
   `0x14`, too) is knocked down or out until the get-up is over, and for a dead body.
   `GetKnockedState` reads 0 for somebody `PushActorAway` threw, as in the original. A build
   without it raises a Luau error: wrap it in `pcall`.
+- **What a weapon does (`GetAttackDamage`, `GetWeaponNumProjectiles`, Luau, through
+  `script.call`):** `script.call("GetAttackDamage", nil, { { form = weapon } })` returns the
+  damage in the weapon's record, without skill, condition, ammunition or perks, and 0 for a
+  form that is no weapon. All pellets of a shot share it: `GetWeaponNumProjectiles`, called
+  the same way, returns how many there are. A build without them raises a Luau error: wrap
+  it in `pcall`.
 - **End an idle (`StopIdle`, Luau, through `script.call`):**
   `script.call("StopIdle", actor, {})` ends the special idle `actor` plays (a cower, a
   package's or a script's) at the next frame. The game may start another right after: an

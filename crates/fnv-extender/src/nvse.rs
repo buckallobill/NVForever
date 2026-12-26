@@ -701,6 +701,10 @@ pub(crate) fn gameplay_call(g: &mut Game, name: &str, subject: Option<FormId>, a
     if name == "holsterweapon" {
         return crate::nvse_hud::call(g, name, subject, args);
     }
+    // What a weapon's record says, as the game's scripts read it.
+    if matches!(name, "getattackdamage" | "getweaponnumprojectiles") {
+        return call(g, &RunCtx::default(), name, subject, args);
+    }
     crate::nvse_actor_queries::call(g, name, subject, args)
         .or_else(|| crate::nvse_faction_modifiers::call(g, name, args))
         .or_else(|| crate::nvse_refs::call(g, name, subject, args))
