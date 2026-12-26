@@ -231,7 +231,7 @@ pub fn drawn_walk_share(game: &Game, actor: FormId) -> f32 {
     if !stance.is_some_and(|t| DRAWN_WALK_ANIM_TYPES.contains(&t)) || crate::alert::creature(game, actor) || !light() {
         return 1.0;
     }
-    1.0 / game.world.forms.setting_f32("fMoveNoWeaponMult").filter(|m| *m > 0.0).unwrap_or(NO_WEAPON_MULT)
+    1.0 / game.world.setting_f32("fMoveNoWeaponMult").filter(|m| *m > 0.0).unwrap_or(NO_WEAPON_MULT)
 }
 
 /// The WEAP DNAM animation type of the weapon `actor` holds by the rules (none: its
@@ -1244,7 +1244,7 @@ fn gait_of(speed: f32, old: &ActorSpeeds) -> Option<(usize, f32)> {
 /// FalloutNV.esm [observed]) while it sneaks (`Game::sneaks`), 1 otherwise ([`Ai::pace`]).
 fn sneak_share(game: &Game, actor: FormId) -> f32 {
     if game.sneaks(actor) {
-        game.world.forms.setting_f32("fMoveSneakMult").unwrap_or(SNEAK_MULT)
+        game.world.setting_f32("fMoveSneakMult").unwrap_or(SNEAK_MULT)
     } else {
         1.0
     }
@@ -2818,11 +2818,14 @@ impl Ai {
                 // too. The conversation a Say To line to an actor leads on to
                 // (`Game::say_package_line`) is the package's as well: it lasts until
                 // that is over (`Game::package_talks_on`) [hypothesis, #9508].
+                // A speech to itself (the target is the actor) holds nobody
+                // (`Game::in_actor_conversation`), but the package lasts as long [design] (#8646).
                 let speaking = if talk.say_to {
                     says_package_line(game, actor, talk.topic) || game.package_talks_on(actor)
                 } else {
                     let with_actor = talk.target != FormId::PLAYER_REF && game.in_actor_conversation(actor);
-                    game.dialogue.as_ref().is_some_and(|c| c.actor == actor) || greets(game, actor) || with_actor
+                    let to_itself = talk.target == actor && game.speech.iter().any(|s| s.conversation.is_some() && s.speaker == actor);
+                    game.dialogue.as_ref().is_some_and(|c| c.actor == actor) || greets(game, actor) || with_actor || to_itself
                 };
                 if speaking {
                     // It turns to the one it talks to [documented: unless No
@@ -3768,7 +3771,7 @@ impl Ai {
         if !crate::social::allows(def, fallout::AVOID_RADIATION) {
             return false;
         }
-        let level = game.world.forms.setting_f32("fRadiationResistanceAvoidLevel").unwrap_or(RAD_AVOID_LEVEL) as f64;
+        let level = game.world.setting_f32("fRadiationResistanceAvoidLevel").unwrap_or(RAD_AVOID_LEVEL) as f64;
         fnv_game::functions::actor_value_capped(game, actor, fnv_game::actor_values::RAD_RESISTANCE) < level
     }
 
@@ -3792,7 +3795,7 @@ impl Ai {
             // [hypothesis, #2532] An authored drop no higher than the damage threshold
             // is safe without Allow Falls; use the planned takeoff and landing. The
             // threshold/fallback follows nvf-play falls.rs (physics.md §6.10).
-            params.safe_drop_max = Some(game.world.forms.setting_f32("fJumpFallHeightMin").unwrap_or(SAFE_DROP_HEIGHT).max(0.0));
+            params.safe_drop_max = Some(game.world.setting_f32("fJumpFallHeightMin").unwrap_or(SAFE_DROP_HEIGHT).max(0.0));
         }
         // Avoid Radiation: the radiation markers near it cost a way through them more
         // (`avoids_radiation`).
@@ -3869,7 +3872,7 @@ impl Ai {
     /// way, the way the default clearance and no slope limit find is taken
     /// ([`PathParams::fallback`]), as before these were read.
     fn fit_to_body(&self, game: &Game, actor: FormId, body: &NavBody, params: &mut PathParams) {
-        let large_at = game.world.forms.setting_f32("fPathingLargeActorRadius").filter(|r| r.is_finite() && *r > 0.0).unwrap_or(LARGE_ACTOR_RADIUS);
+        let large_at = game.world.setting_f32("fPathingLargeActorRadius").filter(|r| r.is_finite() && *r > 0.0).unwrap_or(LARGE_ACTOR_RADIUS);
         if body.radius >= large_at {
             params.large = true;
         }
@@ -4075,6 +4078,7 @@ impl Ai {
     fn begin(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, package: FormId) {
         let Some(def) = game.package_def(&package) else { return };
         let goal = goal::resolve(game, nav, actor, def);
+        let goal = self.bedside(game, nav, actor, def, goal);
         // A Use Weapon package's weapon use, unless a script's comes first.
         if def.ty == PackageType::UseWeapon && game.weapon_use(actor).is_none_or(|w| w.source != Source::Script) {
             match game.package_weapon_use(actor, package) {
@@ -4127,6 +4131,62 @@ impl Ai {
             }
             Goal::Missing(why) => self.unreachable(game, actor, package, why.to_string()),
         }
+    }
+
+    /// `goal`, or, for a Sleep package whose place is a bed itself with no radius (one
+    /// within [`AiConfig::arrive`] counts as none, as on arrival), the same goal at the
+    /// bed's entry marker the actor has the shortest way to: it walks round the frame to
+    /// where it gets in. The bed's origin is its middle: walked to that, an actor stopped
+    /// at whichever edge of the bed the navmesh came nearest to it, and the last steps, a
+    /// straight line (`nvforever` `furniture.rs`), took it through the frame to the marker
+    /// (#9162) [design; docs/spec-notes/furniture.md §7, the way to a bed].
+    ///
+    /// A marker counts when a path ends within [`goal::SEAT_REACH`] of it; one the path
+    /// gets to (within [`AiConfig::arrive`]) comes before one it only gets near, which may
+    /// be against a wall. The markers of the sleeping places others have are passed over,
+    /// unless they have them all. The goal stays the bed's origin, as before, for an actor
+    /// already there (lying in it after a load), when no marker can be reached, and when
+    /// the markers are not known.
+    fn bedside(&self, game: &mut Game, nav: &NavGraph, actor: FormId, def: &fnv_game::package::PackageDef, goal: Goal) -> Goal {
+        let Goal::Near { place: bed_at, radius, reference: Some(bed) } = goal else { return goal };
+        let named = def.location.and_then(|l| goal::named_reference(game, actor, l.kind));
+        let a = &self.agents[&actor];
+        let feet = Place { space: a.walker.space, pos: a.walker.feet };
+        if def.ty != PackageType::Sleep || a.seat.is_some() || named != Some(bed) || !is_bed(game, bed) || radius > self.cfg.arrive || self.within(feet, bed_at, radius) {
+            return goal;
+        }
+        let mut entries = self.furniture.free_entries(game, bed, &self.at_bed(game, actor, bed, bed_at));
+        if entries.is_empty() {
+            entries = self.furniture.free_entries(game, bed, &[]);
+        }
+        if entries.is_empty() {
+            return goal;
+        }
+        let params = self.path_params(game, actor);
+        let nearest = entries
+            .into_iter()
+            .filter_map(|pos| {
+                let place = Place { space: bed_at.space, pos };
+                let path = nav.find_path(feet, place, &params).ok().filter(|p| p.goal_snap <= goal::SEAT_REACH)?;
+                Some((path.goal_snap > self.cfg.arrive, path.length + path.goal_snap, place))
+            })
+            .min_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        nearest.map_or(goal, |(_, _, place)| Goal::Near { place, radius, reference: Some(bed) })
+    }
+
+    /// Where the others who have the bed `bed` (its origin at `bed_at`) get into it from:
+    /// those using it or about to, the player too ([`Ai::held`]), and those on their way
+    /// to it, by the marker they walk to ([`Ai::bedside`]) or else by where they are.
+    fn at_bed(&self, game: &Game, actor: FormId, bed: FormId, bed_at: Place) -> Vec<[f32; 3]> {
+        let marker = |a: &Agent| match &a.goal {
+            Some(Goal::Near { place, reference: Some(r), .. }) if *r == bed && *place != bed_at => Some(place.pos),
+            _ => None,
+        };
+        let held = self.held(game, actor);
+        let mut at: Vec<[f32; 3]> = held.of(bed).filter_map(|u| self.agents.get(&u).and_then(marker).or_else(|| goal::place_of_ref(game, u).map(|p| p.pos))).collect();
+        let coming = self.agents.iter().filter(|(u, a)| **u != actor && a.activity == Activity::Travelling && !a.rooted && game.present(**u) && !game.is_dead(**u) && !held.of(bed).any(|h| h == **u));
+        at.extend(coming.filter_map(|(_, a)| marker(a)));
+        at
     }
 
     /// The point a patrol taken up begins at: a repeatable patrol starts at the nearest

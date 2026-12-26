@@ -197,7 +197,8 @@
 //!   its first decision an attack; no pursuit beyond its Combat Radius from where its
 //!   fight began or it was last hit; no new target outside its Max Targeting FOV; an
 //!   explosive shot held while it would catch itself, a comrade or a bystander (the
-//!   Ignore Damaging flags); a run out of a live grenade's blast unless Ignore Threats.
+//!   Ignore Damaging flags); a run out of a live grenade's blast unless Ignore Threats,
+//!   where the navmesh has a way out, and for a few seconds at most ([`EVADE_LONGEST`]).
 //!
 //! Whom it fights is the detection states' (its combat target). Not built: throwing
 //! grenades, ammunition use (module notes: reloading), weapon choice among several.
@@ -208,7 +209,7 @@ use crate::combat_stance::{self as stance, Temperament};
 use crate::combat_tactics::{self as tactics, Battle, Phase, Tactic};
 use crate::nav::NavState;
 use fnv_game::combat_group::{Post, PostKind};
-use fnv_nav::Space;
+use fnv_nav::{NavGraph, Place, Space};
 use nvf_play::Location;
 use crate::idles::ActorIdle;
 use crate::limbs::ActorRig;
@@ -691,9 +692,8 @@ struct Fighter {
     anchor: V3,
     anchor_health: f64,
     leashed: bool,
-    /// The live grenade it runs from, and where to (`None` once the AI found no way there)
-    /// (§17.7).
-    evading: Option<(u64, Option<Post>)>,
+    /// Its run from a live grenade (§17.7).
+    evade: Evade,
     /// Whom its explosive shot would catch, last frame (§17.6).
     blast_held: Option<u32>,
     /// A dodge or a grenade run was handed to the AI last frame.
@@ -702,6 +702,91 @@ struct Fighter {
     /// load door) or briefly Lost, so the fighter keeps its combat plan across brief
     /// transitions ([`TARGET_ABSENT_GRACE`], #3224).
     target_absent_since: Option<f32>,
+}
+
+/// A fighter's runs from live grenades (docs/design/combat-ai.md §17.7), kept across
+/// targets. However the grenades come, a run lasts [`EVADE_LONGEST`] seconds at most, and
+/// after every run it fights for [`EVADE_REST`] before the next (#9460).
+#[derive(Debug, Clone, Copy, Default)]
+struct Evade {
+    /// The grenade it last looked for a way out of, and where it runs to: `None` with no
+    /// way out, or once its run has ended.
+    from: Option<(u64, Option<Post>)>,
+    /// Seconds this run has lasted, from one grenade or from several in a row.
+    ran_for: f32,
+    /// It runs from no grenade until (clock).
+    rest_until: f32,
+    /// It looks no sooner than this (clock) for another way out of the same blast.
+    look_at: f32,
+}
+
+/// What [`Evade::look`] found.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum EvadeStep {
+    /// Nothing new.
+    Same,
+    /// A run begins.
+    Runs,
+    /// No way out of the blast: it fights on.
+    Cornered,
+    /// It has run long enough: it fights on, and runs from no grenade for a while.
+    Enough,
+}
+
+impl Evade {
+    /// Where it runs to now.
+    fn post(&self) -> Option<Post> {
+        self.from.and_then(|e| e.1)
+    }
+
+    /// The run it is on, if any, ends (the AI gave it up, say): it fights on.
+    fn stop(&mut self, clock: f32) {
+        if let Some((_, post @ Some(_))) = self.from.as_mut() {
+            *post = None;
+            self.ran_for = 0.0;
+            self.rest_until = clock + EVADE_REST;
+        }
+    }
+
+    /// One frame. `grenade`: the nearest live one that threatens it (its id, where, its
+    /// blast's radius); `way_out`: where it can run to from it ([`evade_point`]), asked once
+    /// a grenade, and again when the grenade has rolled so near the place it runs to that
+    /// the place is in the blast.
+    fn look(&mut self, clock: f32, dt: f32, grenade: Option<(u64, V3, f32)>, way_out: impl FnOnce() -> Option<V3>) -> EvadeStep {
+        if self.post().is_some() {
+            self.ran_for += dt;
+        }
+        let Some((id, at, radius)) = grenade else {
+            self.stop(clock);
+            self.from = None;
+            return EvadeStep::Same;
+        };
+        if self.ran_for >= EVADE_LONGEST {
+            self.stop(clock);
+            self.from = Some((id, None));
+            return EvadeStep::Enough;
+        }
+        let same = self.from.is_some_and(|e| e.0 == id);
+        if same && !self.post().is_some_and(|p| flat(p.at, at) <= radius && clock >= self.look_at) {
+            return EvadeStep::Same;
+        }
+        if clock < self.rest_until {
+            // Not looked at: once it has rested it may still run from this one.
+            self.from = None;
+            return EvadeStep::Same;
+        }
+        let post = way_out().map(|at| Post { at, kind: PostKind::Evade, run: true });
+        if post.is_none() {
+            self.stop(clock);
+        }
+        self.from = Some((id, post));
+        self.look_at = clock + EVADE_LOOK;
+        match post {
+            None => EvadeStep::Cornered,
+            Some(_) if same => EvadeStep::Same,
+            Some(_) => EvadeStep::Runs,
+        }
+    }
 }
 
 /// A fighter's last melee blow (module notes).
@@ -1170,6 +1255,9 @@ struct Stats {
     fov_waits: usize,
     blast_holds: usize,
     evades: usize,
+    /// Grenades with no way out of their blast, and runs cut off at [`EVADE_LONGEST`].
+    evades_cornered: usize,
+    evades_enough: usize,
     /// Grenades thrown, and throws held for a comrade or a bystander (`npc_grenades`).
     grenades: usize,
     grenade_holds: usize,
@@ -1423,6 +1511,24 @@ pub const DODGE_MIN: f32 = 32.0;
 pub const EVADE_MARGIN: f32 = 64.0;
 /// A fighter does not run from its own grenade this soon after it left (§17.7) [design].
 pub const OWN_GRENADE_GRACE: f32 = 0.5;
+/// The ways out of a blast tried, degrees from straight away from the grenade, the least
+/// turn first (§17.7) [design].
+const EVADE_TURNS: [f32; 9] = [0.0, 30.0, -30.0, 60.0, -60.0, 90.0, -90.0, 120.0, -120.0];
+/// A way out no longer than this times the blast's radius and margin (§17.7) [design: a
+/// longer one does not get it out before the grenade goes off].
+const EVADE_DETOUR: f32 = 1.5;
+/// A way out comes no nearer the grenade than this share of the distance now (§17.7)
+/// [design].
+const EVADE_NEARER: f32 = 0.75;
+/// The longest a run from grenades lasts, seconds, and how long a fighter then fights
+/// before it runs from one again (§17.7) [design, #9460: a frag grenade's fuse, 2.5 s
+/// (combat-rules.md §5), fits in one run].
+pub const EVADE_LONGEST: f32 = 3.0;
+pub const EVADE_REST: f32 = 4.0;
+/// Seconds between two looks for a way out of the same grenade's blast (§17.7) [design].
+const EVADE_LOOK: f32 = 0.25;
+/// Triangles a search for a way out may look at: a way out is short (§17.7) [design].
+const EVADE_EXPANDED: usize = 4096;
 
 /// Where a dodge `dist` units long takes a fighter at `feet` fighting a target at `tfeet`
 /// (§17.1): left, right, back or forward of the line to it; forward no nearer than
@@ -1447,13 +1553,42 @@ pub fn dodge_point(feet: V3, tfeet: V3, dir: fnv_game::combat_style::DodgeDir, d
 }
 
 /// Where a fighter at `feet` runs to from a grenade at `at` with blast `radius` (§17.7):
-/// [`EVADE_MARGIN`] beyond the radius, straight away from it (east when on top of it).
-pub fn evade_point(feet: V3, at: V3, radius: f32) -> V3 {
+/// a place on the navmesh about [`EVADE_MARGIN`] beyond the radius that it can reach with
+/// `params` (the AI's own for a post, `fnv_ai::Ai::post_params`), straight away from the
+/// grenade (east when on top of it), else turned from that by the least of [`EVADE_TURNS`]
+/// that has one. `None`: cornered, no way out. A place does not count when it lies in the
+/// blast of another live grenade (`others`: where, radius), when the way there is longer
+/// than [`EVADE_DETOUR`] times the straight run from the grenade, or when it leads past
+/// the grenade (nearer to it than [`EVADE_NEARER`] of the distance now).
+pub fn evade_point(nav: &NavGraph, space: Space, params: &fnv_nav::PathParams, feet: V3, at: V3, radius: f32, others: &[(V3, f32)]) -> Option<V3> {
     let (dx, dy) = (feet[0] - at[0], feet[1] - at[1]);
     let d = dx.hypot(dy);
-    let way = if d < 1e-3 { [1.0, 0.0] } else { [dx / d, dy / d] };
+    let base = if d < 1e-3 { 0.0 } else { dy.atan2(dx) };
     let reach = radius + EVADE_MARGIN;
-    [at[0] + way[0] * reach, at[1] + way[1] * reach, feet[2]]
+    let params = fnv_nav::PathParams { max_expanded: params.max_expanded.min(EVADE_EXPANDED), ..params.clone() };
+    let outside = |p: V3| flat(p, at) > radius && others.iter().all(|(o, r)| vec::len(vec::sub(p, *o)) > *r);
+    EVADE_TURNS.into_iter().find_map(|turn| {
+        let (sin, cos) = (base + turn.to_radians()).sin_cos();
+        // From its feet along the way, to where that leaves the circle of `reach`.
+        let along = dx * cos + dy * sin;
+        let run = (along * along + (reach * reach - d * d).max(0.0)).sqrt() - along;
+        let want = [feet[0] + cos * run, feet[1] + sin * run, feet[2]];
+        let (_, p) = nav.nearest(space, want, EVADE_MARGIN)?;
+        if !outside(p) {
+            return None;
+        }
+        let path = nav.find_path(Place { space, pos: feet }, Place { space, pos: p }, &params).ok()?;
+        let fits = path.length <= reach * EVADE_DETOUR && fnv_ai::alert::post_route_allowed(vec::len(vec::sub(p, feet)), path.length, path.legs.len());
+        let past = path.legs.iter().flat_map(|l| l.points.windows(2)).any(|w| segment_flat(at, w[0], w[1]) < d * EVADE_NEARER);
+        (fits && !past).then_some(p)
+    })
+}
+
+/// The distance on the ground from `p` to the line from `a` to `b`.
+fn segment_flat(p: V3, a: V3, b: V3) -> f32 {
+    let (x, y) = (b[0] - a[0], b[1] - a[1]);
+    let t = (((p[0] - a[0]) * x + (p[1] - a[1]) * y) / (x * x + y * y).max(1e-6)).clamp(0.0, 1.0);
+    (a[0] + x * t - p[0]).hypot(a[1] + y * t - p[1])
 }
 
 /// A number in [0, 1) from the module's own sequence `rng` [design].
@@ -2337,7 +2472,7 @@ pub(crate) fn fight(
                 info!("npc combat: {name} {me} fights {} with {}", if target == FormId::PLAYER_REF { "the player".to_string() } else { g.data.name(target) }, describe(c, &arm));
                 // A new target keeps the fighter's tactics (its cover roll, its flight) and
                 // its temperaments; a new fight draws them (§14.1).
-                let (tactic, temper, approach, anchor) = f.fighters.remove(&id).map(|x| (x.tactic, Some(x.temper), Approach { charging: x.approach.charging, guarded: x.approach.guarded, ..Default::default() }, Some((x.anchor, x.anchor_health)))).unwrap_or_default();
+                let (tactic, evade, temper, approach, anchor) = f.fighters.remove(&id).map(|x| (x.tactic, x.evade, Some(x.temper), Approach { charging: x.approach.charging, guarded: x.approach.guarded, ..Default::default() }, Some((x.anchor, x.anchor_health)))).unwrap_or_default();
                 // Where the fight began (§17.4); a new target keeps it.
                 let (anchor, anchor_health) = anchor.unwrap_or((feet, health));
                 let temper = temper.unwrap_or_else(|| Temperament { crouch: next_unit(&mut f.stance_rng), cover: next_unit(&mut f.stance_rng), guard: next_unit(&mut f.stance_rng) });
@@ -2397,7 +2532,7 @@ pub(crate) fn fight(
                         anchor,
                         anchor_health,
                         leashed: false,
-                        evading: None,
+                        evade,
                         blast_held: None,
                         urgent_posted: None,
                         target_absent_since: None,
@@ -2429,9 +2564,7 @@ pub(crate) fn fight(
             if let Some(k) = fighter.urgent_posted {
                 if g.awareness.tactics.posts.get(&me).map(|p| p.kind) != Some(k) {
                     fighter.dodge = None;
-                    if let Some(e) = fighter.evading.as_mut() {
-                        e.1 = None;
-                    }
+                    fighter.evade.stop(clock);
                     fighter.urgent_posted = None;
                 }
             }
@@ -3006,6 +3139,13 @@ pub(crate) fn fight(
                         want_post = Some(Post { at, kind: PostKind::Shift, run: true });
                     }
                 }
+                // At its flank place with something between it and its target, it leaves the
+                // place and closes in (#9968).
+                let flank = g.awareness.tactics.posts.get(&me).copied().filter(|p| p.kind == PostKind::Flank);
+                if want_post.is_none() && flank.is_some_and(|p| tactics::blind_flank(p.at, feet, sees, || crate::detection::clear_sight(phys.as_deref_mut(), eyes, tchest))) {
+                    t.post_dropped(clock);
+                    info!("npc combat: {name} leaves its flank place: {target_name} is behind something from there ({away:.0} units away)");
+                }
                 // Flank places for a group's gunmen not in cover.
                 // Out of reach it closes in straight, not round to a flank (§16).
                 if want_post.is_none() && !stands && mates.len() >= 2 && range_hold != Some(RangeHold::Far) && !barred(t, PostKind::Flank) {
@@ -3017,10 +3157,8 @@ pub(crate) fn fight(
                     } else if t.flank_in <= 0.0 {
                         t.flank_in = tactics::FLANK_EVERY;
                         let index = mates.iter().position(|m| *m == id).unwrap_or(0);
-                        let n = mates.iter().filter_map(|m| places.get(m)).count().max(1) as f32;
-                        let centre = mates.iter().filter_map(|m| places.get(m)).fold([0.0f32; 3], |a, p| [a[0] + p.0[0] / n, a[1] + p.0[1] / n, a[2] + p.0[2] / n]);
-                        let radius = away.min(want.0);
-                        let at = tactics::flank_point(tfeet, centre, radius, tactics::flank_turn(index));
+                        let group: Vec<V3> = mates.iter().filter_map(|m| places.get(m)).map(|p| p.0).collect();
+                        let at = tactics::flank_place(tfeet, &group, index, away.min(want.0)).unwrap_or(feet);
                         if (at[0] - feet[0]).hypot(at[1] - feet[1]) >= tactics::FLANK_MIN_MOVE {
                             if current.is_none_or(|c| (c.at[0] - at[0]).hypot(c.at[1] - at[1]) >= tactics::FLANK_MIN_MOVE) {
                                 battle.flanks += 1;
@@ -3150,26 +3288,39 @@ pub(crate) fn fight(
                         .iter()
                         .filter(|gr| !(gr.thrower == me && gr.age < OWN_GRENADE_GRACE))
                         .map(|gr| (gr, vec::len(vec::sub(gr.at, feet))))
-                        .filter(|(gr, d)| *d < gr.radius + EVADE_MARGIN || fighter.evading.is_some_and(|e| e.0 == gr.id))
+                        .filter(|(gr, d)| *d < gr.radius + EVADE_MARGIN || fighter.evade.post().is_some() && fighter.evade.from.is_some_and(|e| e.0 == gr.id))
                         .min_by(|a, b| a.1.total_cmp(&b.1))
                 })
                 .flatten();
-            match grenade {
-                Some((gr, _)) if fighter.evading.is_some_and(|e| e.0 == gr.id) => {}
-                Some((gr, d)) => {
-                    let at = evade_point(feet, gr.at, gr.radius);
-                    fighter.evading = Some((gr.id, Some(Post { at, kind: PostKind::Evade, run: true })));
-                    f.stats.evades += 1;
-                    let said = g.combat_line(me, None, "AvoidThreat").is_some();
-                    info!("npc combat: {me_name} runs from a grenade {d:.0} units away (blast radius {:.0}){}", gr.radius, if said { ", saying its AvoidThreat line" } else { "" });
+            let step = fighter.evade.look(clock, dt, grenade.map(|(gr, _)| (gr.id, gr.at, gr.radius)), || {
+                let ((gr, _), nav, space) = (grenade?, nav?, space?);
+                let params = residents.as_deref().filter(|r| r.runs(id)).map_or_else(Default::default, |r| r.post_params(g, me));
+                let others: Vec<(V3, f32)> = grenades.iter().filter(|o| o.id != gr.id && !(o.thrower == me && o.age < OWN_GRENADE_GRACE)).map(|o| (o.at, o.radius)).collect();
+                evade_point(nav, space, &params, feet, gr.at, gr.radius, &others)
+            });
+            if let Some((gr, d)) = grenade {
+                match step {
+                    EvadeStep::Same => {}
+                    EvadeStep::Runs => {
+                        f.stats.evades += 1;
+                        let said = g.combat_line(me, None, "AvoidThreat").is_some();
+                        info!("npc combat: {me_name} runs from a grenade {d:.0} units away (blast radius {:.0}){}", gr.radius, if said { ", saying its AvoidThreat line" } else { "" });
+                    }
+                    EvadeStep::Cornered => {
+                        f.stats.evades_cornered += 1;
+                        info!("npc combat: {me_name} has no way out of the blast of a grenade {d:.0} units away (radius {:.0}): it fights on", gr.radius);
+                    }
+                    EvadeStep::Enough => {
+                        f.stats.evades_enough += 1;
+                        info!("npc combat: {me_name} has run from grenades for {EVADE_LONGEST:.0} s: it fights on for {EVADE_REST:.0} s");
+                    }
                 }
-                None => fighter.evading = None,
             }
             // A dodge ends with its timer (§17.1).
             if fighter.dodge.is_some() && (clock >= fighter.maneuver_until || fleeing || flinch.is_some_and(|fl| staggers(fl.at, fl.clip.clip.length(), clock))) {
                 fighter.dodge = None;
             }
-            let urgent = fighter.evading.and_then(|e| e.1).or(fighter.dodge);
+            let urgent = fighter.evade.post().or(fighter.dodge);
             match urgent {
                 Some(p) => {
                     g.awareness.tactics.posts.insert(me, p);
@@ -3540,6 +3691,10 @@ pub(crate) fn fight(
                 Arm::Gun(w) => {
                     let Some(ws) = c.forms.weapons.get(w) else { continue };
                     let Some((cycle, reload_timed)) = fighter.ranged.as_mut().and_then(RangedAttack::firearm_mut) else { continue };
+                    // A script may change the gun during the fight (#2272).
+                    if cycle.restat(ws) {
+                        *reload_timed = false;
+                    }
                     // Its reload takes as long as its reload clips in its rig, once known
                     // (between reloads, so one under way runs to its end); a semi-automatic
                     // gun's shots follow its attack clip there as the player's do (#2739:
@@ -3564,6 +3719,7 @@ pub(crate) fn fight(
                                 };
                                 let mag = match timed.reload_len.filter(|_| magazine) {
                                     Some(len) => format!("has a magazine of {} and reloads in {len:.2} s", cycle.clip_size),
+                                    None if turns => format!("has no reload clip in its rig: a magazine of {} to take turns with its other body guns", cycle.clip_size),
                                     None => "has no reload clip in its rig: no magazine".to_string(),
                                 };
                                 info!("npc combat: {me_name}'s body gun {} {pace}; {mag}", ws.edid.as_deref().unwrap_or("?"));
@@ -4265,7 +4421,7 @@ fn report(mut exit: MessageReader<AppExit>, fighters: Res<Fighters>, stats: Opti
         s.shots_beyond,
     );
     info!(
-        "npc combat style summary: {} dodges ({} left, {} right, {} forward, {} back), {} idles; {} rushes; {} creature attacks begun on the run ({} lunges); {} pursuits stopped at the combat radius; {} targets outside the targeting field of view; {} explosive shots held for a comrade or a bystander; {} runs from grenades; {} grenades thrown, {} kept for a comrade or a bystander",
+        "npc combat style summary: {} dodges ({} left, {} right, {} forward, {} back), {} idles; {} rushes; {} creature attacks begun on the run ({} lunges); {} pursuits stopped at the combat radius; {} targets outside the targeting field of view; {} explosive shots held for a comrade or a bystander; {} runs from grenades ({} with no way out, {} cut off to fight); {} grenades thrown, {} kept for a comrade or a bystander",
         s.dodges.iter().sum::<usize>(),
         s.dodges[0],
         s.dodges[1],
@@ -4279,6 +4435,8 @@ fn report(mut exit: MessageReader<AppExit>, fighters: Res<Fighters>, stats: Opti
         s.fov_waits,
         s.blast_holds,
         s.evades,
+        s.evades_cornered,
+        s.evades_enough,
         s.grenades,
         s.grenade_holds,
     );
@@ -5261,7 +5419,7 @@ mod tests {
     }
 
     #[test]
-    fn dodges_and_runs_from_grenades() {
+    fn dodges_by_the_line_to_the_target() {
         use fnv_game::combat_style::DodgeDir;
         // Facing north to a target 200 units away: right is east, left west, back south.
         let (feet, tfeet) = ([0.0, 0.0, 10.0], [0.0, 200.0, 10.0]);
@@ -5273,12 +5431,164 @@ mod tests {
         assert!(near(dodge_point(feet, tfeet, DodgeDir::Forward, 90.0, 150.0), [0.0, 50.0, 10.0]));
         assert_eq!(dodge_point(feet, tfeet, DodgeDir::Forward, 90.0, 180.0), None);
         assert_eq!(dodge_point(feet, tfeet, DodgeDir::Back, 20.0, 100.0), None);
-        // From a grenade 100 units south-west, radius 256: 320 units away from it.
-        let g = [-60.0, -80.0, 0.0];
-        let at = evade_point(feet, g, 256.0);
-        assert!(((at[0] - g[0]).hypot(at[1] - g[1]) - 320.0).abs() < 1e-3 && at[0] > 0.0 && at[1] > 0.0 && at[2] == 10.0);
+    }
+
+    const FLOOR: Space = Space::World(0x3C);
+
+    /// A flat navmesh of the 100-unit squares (i, j), 0 to 19 each way, that `walk` lets in,
+    /// two triangles a square.
+    fn floor(walk: impl Fn(i32, i32) -> bool) -> NavGraph {
+        use fnv_nav::record::{NavMeshRecord, Triangle};
+        const N: i32 = 20;
+        let squares: Vec<(i32, i32)> = (0..N).flat_map(|j| (0..N).map(move |i| (i, j))).filter(|&(i, j)| walk(i, j)).collect();
+        let tri = |i: i32, j: i32, half: i16| squares.iter().position(|s| *s == (i, j)).map_or(-1, |k| k as i16 * 2 + half);
+        let v = |i: i32, j: i32| (j * (N + 1) + i) as u16;
+        let vertices = (0..=N).flat_map(|j| (0..=N).map(move |i| [i as f32 * 100.0, j as f32 * 100.0, 0.0])).collect();
+        let triangles = squares
+            .iter()
+            .flat_map(|&(i, j)| {
+                let (a, b, c, d) = (v(i, j), v(i + 1, j), v(i + 1, j + 1), v(i, j + 1));
+                [
+                    Triangle { v: [a, b, c], edges: [tri(i, j - 1, 1), tri(i + 1, j, 1), tri(i, j, 1)], flags: 0, cover: 0 },
+                    Triangle { v: [a, c, d], edges: [tri(i, j, 0), tri(i, j + 1, 0), tri(i - 1, j, 0)], flags: 0, cover: 0 },
+                ]
+            })
+            .collect();
+        let m = NavMeshRecord { form_id: 0x10, vertices, triangles, ..Default::default() };
+        NavGraph::assemble(&[(&m, Some(0), Some(FLOOR))])
+    }
+
+    /// [`evade_point`] on `nav` with the default limits and no other grenade.
+    fn way_out(nav: &NavGraph, feet: V3, at: V3, radius: f32) -> Option<V3> {
+        evade_point(nav, FLOOR, &Default::default(), feet, at, radius, &[])
+    }
+
+    /// In the open: straight away from the grenade, [`EVADE_MARGIN`] beyond its blast, and
+    /// not into another's.
+    #[test]
+    fn a_fighter_in_the_open_runs_straight_from_a_grenade() {
+        let nav = floor(|_, _| true);
+        let (feet, at, radius) = ([1000.0, 1000.0, 0.0], [940.0, 920.0, 0.0], 256.0);
+        let p = way_out(&nav, feet, at, radius).expect("a way out");
+        assert!((flat(p, at) - 320.0).abs() < 1.0 && flat(p, [1132.0, 1176.0, 0.0]) < 1.0, "{p:?}");
         // On top of it: east.
-        assert!(near(Some(evade_point(feet, [0.0, 0.0, 0.0], 100.0)), [164.0, 0.0, 10.0]));
+        let p = way_out(&nav, feet, feet, 100.0).expect("a way out");
+        assert!(flat(p, [1164.0, 1000.0, 0.0]) < 1.0, "{p:?}");
+        // Another live grenade where it would run to: turned from it.
+        let other = ([1132.0, 1176.0, 0.0], 150.0);
+        let p = evade_point(&nav, FLOOR, &Default::default(), feet, at, radius, &[other]).expect("another way");
+        assert!(flat(p, at) > radius && flat(p, other.0) > other.1, "{p:?}");
+    }
+
+    /// #9460: against a wall it runs along the wall to a place it can reach; in a dead end,
+    /// or a corner whose ways out lead past the grenade, there is none.
+    #[test]
+    fn an_escape_from_a_grenade_is_reachable_or_none() {
+        let open = floor(|_, _| true);
+        // Its back to the west edge, the grenade east of it.
+        let (feet, at, radius) = ([30.0, 1000.0, 0.0], [130.0, 1000.0, 0.0], 256.0);
+        let p = way_out(&open, feet, at, radius).expect("along the wall");
+        assert!(open.locate(FLOOR, p, 1.0).is_some(), "on the navmesh: {p:?}");
+        assert!(flat(p, at) > radius && (p[1] - 1000.0).abs() > 200.0, "{p:?}");
+        assert!(open.find_path(Place { space: FLOOR, pos: feet }, Place { space: FLOOR, pos: p }, &Default::default()).is_ok());
+        // A dead end one square wide, the grenade between it and the way out.
+        let dead_end = floor(|i, j| i == 0 || (j == 10 && i < 12));
+        assert_eq!(way_out(&dead_end, [1150.0, 1050.0, 0.0], [1000.0, 1050.0, 0.0], radius), None);
+        // The grenade at the closed end instead: out along it.
+        let p = way_out(&dead_end, [900.0, 1050.0, 0.0], [1100.0, 1050.0, 0.0], radius).expect("the way out");
+        assert!(p[0] < 1100.0 - radius, "{p:?}");
+        // Beyond a wall, ground it can reach only by a long way round, or not at all.
+        let behind = floor(|i, j| (i <= 10 && j == 10) || i >= 12);
+        assert_eq!(way_out(&behind, [1050.0, 1050.0, 0.0], [900.0, 1050.0, 0.0], radius), None);
+        let round = floor(|i, j| (j == 10 && i != 11) || j == 0 || i == 0 || i == 19);
+        assert_eq!(way_out(&round, [1080.0, 1050.0, 0.0], [930.0, 1050.0, 0.0], radius), None);
+    }
+
+    /// A melee fighter at `feet` against a target standing at `target`, a grenade landing at
+    /// its feet every 2 s with a fuse of 2.5 s, for 40 s: it runs where [`Evade`] has it
+    /// run, else closes in and strikes every [`STRIKE_SECONDS`]. The seconds it struck at
+    /// and the grenades it ran from.
+    fn under_grenades(nav: &NavGraph, mut feet: V3, target: V3, radius: f32) -> (Vec<f32>, usize) {
+        let (mut x, dt, reach, speed) = (Evade::default(), 1.0 / 30.0, 100.0, 300.0);
+        let mut grenades: Vec<(u64, V3, f32)> = Vec::new();
+        let (mut blows, mut runs, mut strike_at) = (Vec::new(), 0, 0.0);
+        for frame in 0..(40 * 30u32) {
+            let clock = frame as f32 * dt;
+            if frame % 60 == 0 {
+                grenades.push((u64::from(frame), feet, clock + 2.5));
+            }
+            grenades.retain(|g| clock < g.2);
+            let near = grenades.iter().filter(|g| flat(g.1, feet) < radius + EVADE_MARGIN).min_by(|a, b| flat(a.1, feet).total_cmp(&flat(b.1, feet))).copied();
+            let others: Vec<(V3, f32)> = grenades.iter().filter(|g| near.is_some_and(|n| n.0 != g.0)).map(|g| (g.1, radius)).collect();
+            let step = x.look(clock, dt, near.map(|g| (g.0, g.1, radius)), || evade_point(nav, FLOOR, &Default::default(), feet, near?.1, radius, &others));
+            runs += usize::from(step == EvadeStep::Runs);
+            let goal = x.post().map_or(target, |p| p.at);
+            let left = flat(goal, feet);
+            if x.post().is_none() && left <= reach {
+                if clock >= strike_at {
+                    blows.push(clock);
+                    strike_at = clock + STRIKE_SECONDS;
+                }
+            } else if left > 1.0 {
+                let go = (speed * dt).min(left) / left;
+                feet = [feet[0] + (goal[0] - feet[0]) * go, feet[1] + (goal[1] - feet[1]) * go, 0.0];
+            }
+        }
+        (blows, runs)
+    }
+
+    /// #9460: grenades landing at its feet every 2 s. In a dead end it runs from none and
+    /// strikes as if there were none; in the open it still runs, and is never kept from
+    /// striking for longer than a run of [`EVADE_LONGEST`] and the way back.
+    #[test]
+    fn grenade_after_grenade_does_not_keep_a_fighter_from_attacking() {
+        let dead_end = floor(|i, j| j == 10 && (9..12).contains(&i));
+        let (blows, runs) = under_grenades(&dead_end, [1150.0, 1050.0, 0.0], [1060.0, 1050.0, 0.0], 256.0);
+        assert_eq!(runs, 0);
+        assert!(blows.len() >= 32, "one every {STRIKE_SECONDS} s: {blows:?}");
+        let open = floor(|_, _| true);
+        let (blows, runs) = under_grenades(&open, [1000.0, 1000.0, 0.0], [1000.0, 1090.0, 0.0], 256.0);
+        assert!(runs >= 4, "it still runs: {runs}");
+        let longest = blows.windows(2).map(|w| w[1] - w[0]).fold(blows.first().copied().unwrap_or(f32::MAX), f32::max);
+        assert!(longest <= EVADE_LONGEST + 3.0, "{longest} s without a blow: {blows:?}");
+    }
+
+    /// The rules of [`Evade::look`] one by one.
+    #[test]
+    fn a_run_from_a_grenade_ends_and_begins_by_its_rules() {
+        let (at, to) = ([0.0; 3], [320.0, 0.0, 0.0]);
+        let g = |id: u64| Some((id, at, 256.0));
+        // One look a grenade; the run lasts until it is gone.
+        let mut x = Evade::default();
+        assert_eq!(x.look(0.0, 0.1, g(1), || Some(to)), EvadeStep::Runs);
+        assert_eq!(x.look(1.0, 0.1, g(1), || panic!("looked again")), EvadeStep::Same);
+        assert_eq!(x.post().map(|p| (p.at, p.kind, p.run)), Some((to, PostKind::Evade, true)));
+        x.look(2.5, 0.1, None, || None);
+        assert_eq!(x.post(), None);
+        // That run over, it fights for EVADE_REST, then runs again.
+        assert_eq!(x.look(3.0, 0.1, g(2), || panic!("it rests")), EvadeStep::Same);
+        assert_eq!(x.look(2.6 + EVADE_REST, 0.1, g(2), || Some(to)), EvadeStep::Runs);
+        // It has rolled up to the place it runs to: another place, or none.
+        let mut x = Evade::default();
+        let rolled = Some((2, [200.0, 0.0, 0.0], 256.0));
+        assert_eq!(x.look(3.0, 0.1, g(2), || Some(to)), EvadeStep::Runs);
+        assert_eq!(x.look(3.1, 0.1, rolled, || panic!("too soon")), EvadeStep::Same);
+        assert_eq!(x.look(3.5, 0.1, rolled, || Some([520.0, 0.0, 0.0])), EvadeStep::Same);
+        assert_eq!(x.post().map(|p| p.at), Some([520.0, 0.0, 0.0]));
+        assert_eq!(x.look(4.0, 0.1, Some((2, [500.0, 0.0, 0.0], 256.0)), || None), EvadeStep::Cornered);
+        assert_eq!(x.post(), None);
+        // The AI gave the run up: no other for EVADE_REST, then again.
+        let mut x = Evade::default();
+        x.look(0.0, 0.1, g(1), || Some(to));
+        x.stop(0.1);
+        assert_eq!(x.post(), None);
+        assert_eq!(x.look(1.0, 0.1, g(2), || panic!("it rests")), EvadeStep::Same);
+        assert_eq!(x.look(0.2 + EVADE_REST, 0.1, g(3), || Some(to)), EvadeStep::Runs);
+        // Grenades overlapping, a new one every 2 s: one run, cut off at EVADE_LONGEST.
+        let mut x = Evade::default();
+        let cut = (0..200).find(|i| x.look(*i as f32 * 0.1, 0.1, g(i / 20), || Some(to)) == EvadeStep::Enough).expect("cut off");
+        assert!((cut as f32 * 0.1 - EVADE_LONGEST).abs() < 0.25, "{cut}");
+        assert_eq!(x.post(), None);
     }
 
     #[test]
@@ -5500,7 +5810,7 @@ mod tests {
             anchor: [100.0, 200.0, 0.0],
             anchor_health: 100.0,
             leashed: false,
-            evading: None,
+            evade: Evade::default(),
             blast_held: None,
             urgent_posted: None,
             target_absent_since: None,

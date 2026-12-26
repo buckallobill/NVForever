@@ -766,6 +766,23 @@ impl PhysWorld {
         true
     }
 
+    /// Like [`PhysWorld::add_static_trimesh`], but the mesh makes no contact pairs: queries
+    /// still see it (rays, VATS picks, the character controller), while no body is pushed by
+    /// it. For a target shell around something that has its own physics, such as a vehicle's
+    /// VATS box, which would otherwise push the vehicle it sits around.
+    pub fn add_query_trimesh(&mut self, form_id: u32, vertices: &[[f32; 3]], indices: &[[u32; 3]]) -> bool {
+        if !self.add_static_trimesh(form_id, vertices, indices) {
+            return false;
+        }
+        for &body in self.refs.get(&form_id).into_iter().flatten() {
+            for c in self.w.bodies[body].colliders().to_vec() {
+                self.w.colliders[c].set_collision_groups(crate::actors::NO_CONTACTS);
+                self.w.colliders[c].set_solver_groups(crate::actors::NO_CONTACTS);
+            }
+        }
+        true
+    }
+
     /// Add or replace a static triangle-mesh collider in game-space coordinates (`remove_ref(form_id)` removes it).
     pub fn add_static_trimesh(
         &mut self,

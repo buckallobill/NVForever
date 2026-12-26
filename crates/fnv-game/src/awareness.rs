@@ -1495,8 +1495,14 @@ impl Game<'_> {
     /// the original a melee companion goes after its targets [observed: the owner's
     /// playtest 2026-11-04, #1534]; read as "follow on", Veronica only struck enemies
     /// that came to the player.
+    ///
+    /// Nor for a script package that was not valid as the fight began
+    /// ([`Game::passes_over_script_package`]).
     pub fn continues_during_combat(&mut self, actor: FormId) -> bool {
         let Some(p) = self.current_package(actor) else { return false };
+        if self.passes_over_script_package(actor, p) {
+            return false;
+        }
         let Some((on, follow)) = self.package_def(&p).map(|d| (d.has(flags::CONTINUE_DURING_COMBAT), d.ty == crate::package::PackageType::Follow)) else { return false };
         on && !(follow && self.is_teammate(actor))
     }
@@ -2033,7 +2039,7 @@ impl Game<'_> {
     /// GECK wiki SetActorsAI]; such an actor searches for nobody, [`Game::lose_unmeasured`]),
     /// and neither a fixture nor combat-disabled ([`Game::is_fixture`],
     /// [`Game::combat_disabled`]: they never fight).
-    fn takes_part_against_player(&self, actor: FormId) -> bool {
+    pub(crate) fn takes_part_against_player(&self, actor: FormId) -> bool {
         let out = self.world.is_enabled(actor).is_ok_and(|on| !on) || self.world.peek(actor).is_some_and(|r| r.deleted());
         !self.is_dead(actor) && !out && !self.ai_off(actor) && !self.is_fixture(actor) && !self.combat_disabled(actor)
     }
@@ -2601,6 +2607,11 @@ impl Game<'_> {
         if ambush.is_some() && !self.would_attack(actor, target) {
             self.provocations.grudges.entry((actor, target)).or_insert(crate::provocation::Grudge { why: crate::provocation::Why::Ambush, since: now });
         }
+        // A script package it already has is judged as it is now, before the fight:
+        // a condition may ask whether the actor is in combat (#9952).
+        if ambush.is_none() && !self.awareness.state(actor).in_combat() && self.weigh_script_package(actor) {
+            tracing::info!("provocation: {} {actor} fights on: the script package it had before its StartCombat was not valid then", self.data.name(actor));
+        }
         let a = self.awareness.actors.entry(actor).or_default();
         if let Some(detection) = ambush {
             a.observe(target, &detection, at, now, &t);
@@ -2674,14 +2685,44 @@ impl Game<'_> {
     /// from is a Travel package: the Silver Rush customer's, 0x00124270 [observed: its type
     /// and flag, FalloutNV.esm PACK PKDT, `fnvtool esm decode`]. The actor's ordinary
     /// packages do not count: 399 of the master's set the flag, for actors that fight on
-    /// their way ([`Game::continues_during_combat`]).
+    /// their way ([`Game::continues_during_combat`]). Nor does one the actor passes over
+    /// ([`Game::passes_over_script_package`]).
     fn runs_out_of_its_fight(&self, actor: FormId) -> bool {
+        self.combat_leaving_script_package(actor).is_some_and(|p| !self.passes_over_script_package(actor, p))
+    }
+
+    /// `actor`'s script package, if its type and flag are those that take an actor out of
+    /// a fight ([`Game::runs_out_of_its_fight`]).
+    fn combat_leaving_script_package(&self, actor: FormId) -> Option<FormId> {
         use crate::package::PackageType;
-        self.extra
-            .get(&actor)
-            .and_then(|e| e.script_package)
-            .and_then(|p| self.package_def(&p))
-            .is_some_and(|d| d.has(flags::CONTINUE_DURING_COMBAT) && !matches!(d.ty, PackageType::Ambush | PackageType::UseWeapon | PackageType::Guard))
+        let p = self.extra.get(&actor)?.script_package?;
+        let d = self.package_def(&p)?;
+        (d.has(flags::CONTINUE_DURING_COMBAT) && !matches!(d.ty, PackageType::Ambush | PackageType::UseWeapon | PackageType::Guard)).then_some(p)
+    }
+
+    /// Whether `actor` fights on over its script package `package`: the package's
+    /// conditions failed when it was given, or when the StartCombat came
+    /// ([`Game::weigh_script_package`]) [observed: #9952, captures p55v_rule_*_9901: PACK
+    /// 0x00124270 given before StartCombat never became the actor's package, it fought on
+    /// and its friends joined, 6 of 6 runs; given after it, it became the package and the
+    /// fight was over within about 0.1 s, 6 of 6 runs without a hit]. That the package's
+    /// conditions decide, one of which asks IsInCombat, is [hypothesis].
+    pub fn passes_over_script_package(&self, actor: FormId, package: FormId) -> bool {
+        self.extra.get(&actor).is_some_and(|e| e.script_package == Some(package) && e.script_package_passed_over == Some(package))
+    }
+
+    /// Judge by its conditions whether `actor`'s script package can take it out of a fight,
+    /// and keep the answer ([`Game::passes_over_script_package`]): asked when the package is
+    /// given and again when a StartCombat finds the actor out of combat, not later in the
+    /// fight, where the captures' package stayed out although the actor was in combat by
+    /// then. Returns whether it is passed over. Only for a package that could end a fight,
+    /// so that no other one's conditions are asked here.
+    pub(crate) fn weigh_script_package(&mut self, actor: FormId) -> bool {
+        let over = self.combat_leaving_script_package(actor).filter(|&p| !self.package_conditions_pass(actor, p));
+        if let Some(e) = self.extra.get_mut(&actor) {
+            e.script_package_passed_over = over;
+        }
+        over.is_some()
     }
 
     /// Actors a script alone set on the player that run out on a script package going on

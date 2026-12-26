@@ -230,6 +230,7 @@ pub mod reticle;
 pub mod rumble;
 pub mod safe_zone;
 pub mod save;
+pub mod save_words;
 pub mod seamless;
 pub mod screen_splatter;
 pub mod script;

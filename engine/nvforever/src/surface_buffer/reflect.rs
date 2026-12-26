@@ -1195,7 +1195,7 @@ fn place_panel(world: &mut World, mut done: Local<bool>) {
             let mesh = world.resource_mut::<Assets<Mesh>>().add(mesh);
             let material = world.resource_mut::<Assets<nvf_assets::NifMaterial>>().add(material);
             let transform = Transform::from_translation(at).with_rotation(Quat::from_rotation_arc(Vec3::Z, Vec3::Y)).with_scale(Vec3::new(80.0, 80.0, 1.0));
-            world.spawn((Name::new("Screen-space reflections test panel"), Mesh3d(mesh), MeshMaterial3d(material), transform));
+            world.spawn((Name::new("Screen-space reflections test panel"), Mesh3d(mesh), MeshMaterial3d(material), transform, crate::place_layers::InCurrentPlace));
             info!("screen-space reflections: test panel (developer aid {PANEL_AID}; the generated metal, roughness 0.2) at ({:.0}, {:.0}, {:.0})", at.x, at.y, at.z);
         }
         Err(why) => warn!("screen-space reflections: no test panel: {why}"),

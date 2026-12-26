@@ -637,23 +637,16 @@ impl Game<'_> {
     /// One that searches and detects a cloaked player, which starts no fight, reads as
     /// `Detected` [observed: 2026-12-24, one trial of a shot past a hostile,
     /// GetPCDetectionState 2 with GetDetected 1, #9881].
+    /// On a co-op guest, whose actors' AI is off, the host's word of them
+    /// ([`Game::player_sneak_seen`], #8176).
     pub fn player_sneak_state(&self) -> (SneakState, Option<FormId>) {
-        // The table is ordered by FormID: the first of each is the lowest.
-        let actors = || self.awareness.actors.keys().copied();
-        if let Some(who) = actors().find(|&id| self.fights_player(id)) {
-            return (SneakState::Danger, Some(who));
-        }
-        if let Some(who) = actors().find(|&id| self.searches_for_player(id) && !self.detects_cloaked_player(id)) {
-            return (SneakState::Caution, Some(who));
-        }
-        match self.player_detectors_for_sneak().first() {
-            Some(&who) => (SneakState::Detected, Some(who)),
-            None => (SneakState::Hidden, None),
-        }
+        self.player_sneak_seen().state()
     }
 
-    fn detects_cloaked_player(&self, actor: FormId) -> bool {
-        self.detection.pairs.get(&(actor, FormId::PLAYER_REF)).is_some_and(|(d, _)| d.cloaked && d.band == Band::Detected)
+    /// Whether `actor` detects `target`, a player, that is cloaked: its search is then no
+    /// `Caution` ([`Game::player_sneak_state`], [`Game::sneak_seen`]).
+    pub(crate) fn detects_cloaked(&self, actor: FormId, target: FormId) -> bool {
+        self.detection.pairs.get(&(actor, target)).is_some_and(|(d, _)| d.cloaked && d.band == Band::Detected)
     }
 
     /// Whether an actor not with the player ([`Game::with_player`]) has the player in the

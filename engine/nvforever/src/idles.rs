@@ -1089,6 +1089,17 @@ fn stops_when_fallen(source: IdleSource) -> bool {
     !matches!(source, IdleSource::Script | IdleSource::Picked)
 }
 
+/// Whether an idle stops when its actor is out cold ([`out_cold`]: set unconscious, knocked
+/// out, dead): the fidgets, which never start on one, also end on one that went out cold
+/// while it played. On a co-op guest the host's SetUnconscious comes after the actor was
+/// drawn (`coop::out_cold`, #9276): a Vault 22 Spore Carrier the host's ambush script holds
+/// went on looping its calm idle `STLookleft` [observed: the issue's guest log] [design].
+/// Not its standing look: one only set unconscious keeps that, its powered-down pose
+/// ([`lies_fallen`], #9167); a fall stops it ([`stops_when_fallen`]).
+fn stops_when_out_cold(source: IdleSource) -> bool {
+    matches!(source, IdleSource::Fidget | IdleSource::HolsteredFidget | IdleSource::FurnitureFidget | IdleSource::CombatIdle | IdleSource::CalmIdle)
+}
+
 /// What [`drive`] reads and writes of a drawn actor.
 type Drawn = (Entity, &'static RefVisual, &'static ActorRig, Option<&'static mut ActorIdle>, Option<&'static Locomotion>, Option<&'static WeaponHold>);
 
@@ -1434,6 +1445,10 @@ pub fn drive(
         // for an idle a script asked for (`stops_when_fallen`). Before, a corpse went on
         // with its marker's or package's idle (#7043).
         if let Some(c) = idle.0.cur.as_mut().filter(|c| fallen.contains(e) && stops_when_fallen(c.source)) {
+            c.play.stop();
+        }
+        // Out cold (set unconscious too): its fidget stops ([`stops_when_out_cold`]).
+        if let Some(c) = idle.0.cur.as_mut().filter(|c| stops_when_out_cold(c.source) && out_cold(game, v.0)) {
             c.play.stop();
         }
         if stops.contains(&FormId(v.0)) || pov_stops.iter().any(|(a, _)| a.0 == v.0) {
@@ -2612,6 +2627,19 @@ mod tests {
         assert!(!lies_fallen(&game, ROBOT), "switched off: it stands in its look");
         game.extra.entry(FormId(ROBOT)).or_default().knocked_out = Some(fnv_game::unconscious::KnockOut { cause: fnv_game::unconscious::Cause::KnockedDown, at: 0.0, facing_up: Some(true), left_up: None, held: false, rising: None, pushed: false, shove: None });
         assert!(lies_fallen(&game, ROBOT), "knocked down as well: it lies");
+    }
+
+    /// #9276: an actor set unconscious while it fidgets (a co-op guest's copy of a host's
+    /// Spore Carrier, its calm idle looping) stops the fidget; a script's idle goes on.
+    #[test]
+    fn a_fidget_stops_when_its_actor_goes_out_cold() {
+        for source in [IdleSource::Fidget, IdleSource::HolsteredFidget, IdleSource::FurnitureFidget, IdleSource::CombatIdle, IdleSource::CalmIdle] {
+            assert!(stops_when_out_cold(source), "{source:?}");
+        }
+        // The standing look too: a switched-off robot's is its powered-down pose (#9167).
+        for source in [IdleSource::Standing, IdleSource::Script, IdleSource::Picked, IdleSource::PackageIdles, IdleSource::MarkerIdles, IdleSource::Cower] {
+            assert!(!stops_when_out_cold(source), "{source:?}");
+        }
     }
 
     #[test]

@@ -9,7 +9,8 @@
 //! `progress` shared progress on the reliable stream (quest rewards, stage offers, kill
 //! credit, the host's quest, level and `story`, with the host's checks on what a guest
 //! sends of it), `action` the players' actions for each other (the social layer's
-//! messages) with the host's checks on them, and `seam` what carries the packets
+//! messages) with the host's checks on them, `sneak` what the host's NPCs know of each
+//! guest's player (its sneak word, on an optional lane), and `seam` what carries the packets
 //! ([`seam::Transport`]) and who may join.
 //!
 //! Under the seam, the internet transport: `stack` (the transport the session is given),
@@ -29,16 +30,20 @@ pub mod loot;
 pub mod net;
 pub mod noise;
 pub mod online;
+pub mod out_cold;
 pub mod portmap;
 pub mod prefs;
 pub mod progress;
 pub mod reach;
 pub mod rel;
 pub mod repl;
+pub mod reward_early;
 pub mod seam;
 pub mod signal_io;
+pub mod sneak;
 pub mod sockets;
 pub mod stack;
+pub mod stealth;
 pub mod story;
 pub mod vehicle_net;
 pub mod voice;

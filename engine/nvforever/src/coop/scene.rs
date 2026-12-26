@@ -73,6 +73,7 @@ use super::{place_of, Coop};
 use bevy::prelude::*;
 use fnv_sim::FormId;
 use nvf_coop::net::{self, Place, SceneView};
+use nvf_play::player::beside::{self, Beside, BesideHost};
 use nvf_play::loading::{Loading, TravelRequest};
 use nvf_play::player::Player;
 use nvf_play::{Location, Travel};
@@ -254,6 +255,29 @@ pub(crate) fn beside_slot(feet: [f32; 3], yaw: f32, slot: u8) -> [f32; 3] {
     [feet[0] + right.sin() * r - yaw.sin() * b, feet[1] + right.cos() * r - yaw.cos() * b, feet[2]]
 }
 
+/// The places beside the host for guest `slot`, in the order they are tried
+/// (`nvf_play::player::beside`, #9549): its own ([`beside_slot`]), then the other guests',
+/// and after the free ones those another player stands in (`others`, their feet) [design].
+pub(crate) fn beside_host(host: [f32; 3], yaw: f32, slot: u8, others: &[[f32; 3]]) -> Beside {
+    let slots = net::MAX_GUESTS as u8;
+    let own = slot.max(1);
+    let mut spots: Vec<[f32; 3]> = std::iter::once(own).chain((1..=slots).filter(|&k| k != own)).map(|k| beside_slot(host, yaw, k)).collect();
+    spots.sort_by_key(|&s| others.iter().any(|&o| in_body(s, o)));
+    Beside { host, spots }
+}
+
+/// Put this player's character beside the host in the place it is in already: on the first
+/// of `beside`'s places the host could walk to, else on the host's spot. Returns the feet;
+/// `None` (nothing moved) with no character, or the cell there not loaded.
+pub(super) fn step_beside(phys: &mut nvf_play::phys::PhysState, beside: &Beside) -> Option<[f32; 3]> {
+    if phys.player.is_none() || !phys.ready_at(beside.host) {
+        return None;
+    }
+    let to = beside::choose(phys, beside).feet();
+    phys.place_player(to, 60.0, 200.0);
+    Some(phys.player.as_ref().map_or(to, |c| c.feet))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn share_scene(
     mut coop: ResMut<Coop>,
@@ -265,6 +289,7 @@ pub(super) fn share_scene(
     mut travel: MessageWriter<TravelRequest>,
     solo: Option<Res<nvf_play::save::SoloBase>>,
     mut phys: Option<ResMut<nvf_play::phys::PhysState>>,
+    beside_trip: Option<ResMut<BesideHost>>,
 ) {
     let now = time.elapsed_secs();
     let coop = &mut *coop;
@@ -355,11 +380,15 @@ pub(super) fn share_scene(
     let in_host = !on_slide && !scene_holds_view(held) && place_of(&loc) == host.place && in_body(player.feet, host.feet);
     s.in_host_since = if in_host { s.in_host_since.or(Some(now)) } else { None };
     if s.in_host_since.is_some_and(|t| now - t >= SETTLE) && !loads && coop.downed_at.is_none() {
-        let feet = beside_slot(host.feet, host.yaw, coop.link.as_ref().and_then(|l| l.id()).unwrap_or(1));
-        if let Some(phys) = phys.as_deref_mut().filter(|p| p.player.is_some() && p.ready_at(feet)) {
+        let beside = coop.beside_host(host.place, host.feet, host.yaw);
+        // No free place beside it (a closet): left where it stands, and looked at again
+        // after the next [`SETTLE`].
+        let free = phys.as_deref_mut().filter(|p| p.player.is_some() && p.ready_at(host.feet)).map(|p| matches!(beside::choose(p, &beside), beside::Place::Spot(..)));
+        if free == Some(false) {
+            coop.scene.in_host_since = None;
+        }
+        if let Some(at) = phys.as_deref_mut().filter(|_| free == Some(true)).and_then(|p| step_beside(p, &beside)) {
             let was = player.feet;
-            phys.place_player(feet, 60.0, 200.0);
-            let at = phys.player.as_ref().map_or(feet, |c| c.feet);
             player.feet = at;
             player.placed = Some(at);
             coop.scene.in_host_since = None;
@@ -410,13 +439,18 @@ pub(super) fn share_scene(
     if place_of(&loc) != host.place || dx * dx + dy * dy <= NEAR * NEAR {
         return;
     }
-    let feet = beside_slot(host.feet, host.yaw, coop.link.as_ref().and_then(|l| l.id()).unwrap_or(1));
+    let beside = coop.beside_host(host.place, host.feet, host.yaw);
+    let feet = beside.spots[0];
     let (world, interior) = match host.place {
         Place::Interior(c) => (None, Some(c)),
         Place::Exterior(w) => (Some(w), None),
     };
     info!("co-op: scene: beside the host at {:?} {feet:?}", host.place);
-    travel.write(TravelRequest(Travel { world, interior, feet, heading_deg: host.yaw.to_degrees(), pitch_deg: None }));
+    let to = Travel { world, interior, feet, heading_deg: host.yaw.to_degrees(), pitch_deg: None };
+    if let Some(mut trip) = beside_trip {
+        trip.ask(to, beside);
+    }
+    travel.write(TravelRequest(to));
     coop.last_leash = Some(now);
 }
 
@@ -806,6 +840,61 @@ mod tests {
         // Facing east, the right is south (-Y).
         let f = beside_slot([0.0, 0.0, 0.0], std::f32::consts::FRAC_PI_2, 1);
         assert!(f[0].abs() < 1e-3 && (f[1] + BESIDE).abs() < 1e-3);
+    }
+
+    /// #9549: a host in a corridor narrower than the step, with a room behind each wall or
+    /// nothing at all there. Every guest, whichever way the host looks, stands on the
+    /// corridor's floor; in a closet, on the host's spot.
+    #[test]
+    fn a_guest_joining_in_a_corridor_stays_inside_its_walls() {
+        const HALF: f32 = 50.0;
+        const { assert!(HALF < BESIDE) };
+        let host = [1000.0, 2000.0, 300.0];
+        let build = |floor_half: f32, closet: bool| {
+            let mut phys = nvf_play::phys::PhysState::default();
+            phys.space = nvf_play::phys::cells::Space::Interior(7);
+            phys.cells.insert(nvf_play::phys::cells::PhysCell::Interior(7), Default::default());
+            let mut id = 0x100;
+            let mut add = |x: f32, y: f32, z: f32, half: [f32; 3]| {
+                assert!(phys.world.add_static_box(id, [host[0] + x, host[1] + y, host[2] + z], half));
+                id += 1;
+            };
+            add(0.0, 0.0, -10.0, [floor_half, 1000.0, 10.0]);
+            for side in [-1.0, 1.0] {
+                add(side * (HALF + 2.0), 0.0, 100.0, [2.0, 1000.0, 100.0]);
+                if closet {
+                    add(0.0, side * (HALF + 2.0), 100.0, [HALF, 2.0, 100.0]);
+                }
+            }
+            phys.place_player(host, 60.0, 200.0);
+            phys
+        };
+        for floor_half in [HALF + 4.0, 1000.0] {
+            for slot in 1..=net::MAX_GUESTS as u8 {
+                for turn in 0..16 {
+                    let yaw = turn as f32 * std::f32::consts::TAU / 16.0;
+                    let beside = beside_host(host, yaw, slot, &[]);
+                    let what = format!("guest place {slot}, heading {:.0}, floor {floor_half}", yaw.to_degrees());
+                    let at = step_beside(&mut build(floor_half, false), &beside).expect("put there");
+                    assert!((at[0] - host[0]).abs() < HALF && (at[2] - host[2]).abs() < 2.0, "{what}: {at:?}");
+                    assert!(!in_body(at, host), "{what}: a corridor has room beside the host: {at:?}");
+                    let at = step_beside(&mut build(floor_half, true), &beside).expect("put there");
+                    assert!((at[0] - host[0]).hypot(at[1] - host[1]) < 0.1 && (at[2] - host[2]).abs() < 2.0, "{what}, closet: {at:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_guests_own_place_is_tried_first_and_a_taken_one_last() {
+        let host = [0.0, 0.0, 0.0];
+        let own = |slot, others: &[[f32; 3]]| beside_host(host, 0.0, slot, others).spots;
+        for slot in 1..=net::MAX_GUESTS as u8 {
+            let spots = own(slot, &[]);
+            assert_eq!((spots.len(), spots[0]), (net::MAX_GUESTS, beside_slot(host, 0.0, slot)));
+        }
+        let taken = beside_slot(host, 0.0, 2);
+        assert_eq!(own(2, &[taken]).last(), Some(&taken));
     }
 
     #[test]

@@ -24,7 +24,10 @@
 //! - **Gore** ([`throw_gore`], [`move_pieces`]): at an exploded part's gore bone, its
 //!   explosion and blood, and the pieces of its limb replacement model and its debris
 //!   flying off as small physics bodies (`fnv_phys::gore`) owned by the corpse, so
-//!   activating one searches it.
+//!   activating one searches it. The explosion's and the blood's particle emitters ride
+//!   on the stump's bone from there on ([`stump_node`], `ExplosionFx::stump`,
+//!   `crate::shot_fx`), so the wound keeps bleeding as the body falls (#9455); what they
+//!   gave off, their models and the pieces do not.
 
 use bevy::light::NotShadowCaster;
 use bevy::math::Affine3A;
@@ -426,6 +429,20 @@ fn part_nodes(rig: &ActorRig, data: &BodyPartData, location: i32) -> Vec<usize> 
     data.parts.iter().filter(|p| p.location() == location).filter_map(|p| node(rig, p.node.as_deref()?)).flat_map(|n| subtree(rig, n)).collect()
 }
 
+/// The node the blood of the part gone at `location` keeps coming from: its gore bone
+/// `at`; of a severed part, whose own bones leave with it, the body's first bone above the
+/// cut (`None`: the part is the whole skeleton).
+fn stump_node(at: usize, exploded: bool, part: &[usize], parents: &[Option<usize>]) -> Option<usize> {
+    if exploded {
+        return Some(at);
+    }
+    let mut n = at;
+    while part.contains(&n) {
+        n = (*parents.get(n)?)?;
+    }
+    Some(n)
+}
+
 /// Whether a partition of body part `bp` is drawn, given the exploded and severed
 /// locations: see the module notes.
 pub fn partition_drawn(bp: u16, cap: bool, exploded: &BTreeSet<u16>, severed: &BTreeSet<u16>) -> bool {
@@ -659,11 +676,17 @@ fn throw_gore(
         // `BASE Meshes\creatures\NVgiantrat\skeleton.nif` [observed: FalloutNV.esm BPTD].
         let bone = rig.and_then(|r| {
             let n = part.gore_target_bone.as_deref().and_then(|b| node(r, b)).or_else(|| node(r, part.node.as_deref()?))?;
-            Some((globals.get(r.nodes[n]).ok()?, Mat3::from(r.skel.bind_world.get(n)?.matrix3)))
+            Some((globals.get(r.nodes[n]).ok()?, Mat3::from(r.skel.bind_world.get(n)?.matrix3), n))
+        });
+        // The blood keeps coming from the stump as the body falls (#9455); not from a body
+        // that has lain there since its place loaded (#9164): only the stains are its own.
+        let stump = rig.zip(bone).filter(|_| !e.dressing).and_then(|(r, (.., n))| {
+            let part = if e.exploded { Vec::new() } else { part_nodes(r, data, e.location) };
+            r.nodes.get(stump_node(n, e.exploded, &part, &r.skel.parents)?).copied()
         });
         let upright = rig.and_then(|r| globals.get(r.nodes[0]).ok()).map_or(Mat3::IDENTITY, |g| game_pose(g).1);
         let (origin, at, frame) = match bone {
-            Some((g, bind)) => {
+            Some((g, bind, _)) => {
                 let (p, m) = game_pose(g);
                 let bind = Mat3::from_cols(bind.x_axis.normalize_or_zero(), bind.y_axis.normalize_or_zero(), bind.z_axis.normalize_or_zero());
                 let frame = if bind.determinant().abs() > 0.5 { m * bind.inverse() } else { upright };
@@ -703,7 +726,7 @@ fn throw_gore(
         // place loaded went before anyone looked: no blast, no sound, its blood only the
         // stains under it (dismemberment.md §5 "Dressing a room", #9164).
         if let Some(x) = explosion.filter(|_| !e.dressing) {
-            explosions.write(ExplosionFx { explosion: x, point: at_a, cause: None, normal: None, look: ExplosionLook::Own, gore: true, shared: false, own: false, remote: false });
+            explosions.write(ExplosionFx { explosion: x, point: at_a, cause: None, normal: None, look: ExplosionLook::Own, gore: true, shared: false, own: false, remote: false, stump });
             if let Some(ex) = sfx.as_deref().and_then(|s| s.forms.explosions.get(&x)) {
                 for sound in ex.sound_1.into_iter().chain(ex.sound_2) {
                     sounds.write(PlaySound { sound, at: Some(at_a) });
@@ -721,7 +744,7 @@ fn throw_gore(
                     let along = if e.dressing { Vec3::NEG_Z * 2.0 } else { Vec3::from(e.dir) * 0.5 };
                     let d = (random_dir(&mut gore.rng) + along).normalize_or_zero();
                     let shooter = if e.dressing { FormId(0) } else { FormId(e.form_id) };
-                    impacts.write(ImpactFx { impact, shooter, point: (at + d * 4.0).to_array(), normal: (-d).to_array(), dir: d.to_array(), actor: None, no_spray: false, no_decal: false, splatter: e.dressing, shot: None });
+                    impacts.write(ImpactFx { impact, shooter, point: (at + d * 4.0).to_array(), normal: (-d).to_array(), dir: d.to_array(), actor: None, no_spray: false, no_decal: false, splatter: e.dressing, shot: None, stump });
                     if k == 0 && !e.dressing {
                         if let Some(i) = s.forms.impacts.get(&impact) {
                             for sound in i.sound_1.into_iter().chain(i.sound_2) {
@@ -1075,6 +1098,19 @@ mod tests {
         assert_eq!(thrown.iter().map(|e| (e.form_id, e.location)).collect::<Vec<_>>(), vec![(1, 0), (2, 1), (3, 7)]);
         let alone = gore_thrown(vec![gone(1, 1, true), gone(1, 13, false)]);
         assert_eq!(alone.len(), 2, "a head and its brain, without the torso, throw their gore");
+    }
+
+    /// #9455: an exploded part's blood stays with its gore bone; a severed part's with the
+    /// body's bone above the cut, not with the limb that leaves.
+    #[test]
+    fn the_blood_of_a_severed_part_stays_with_the_body() {
+        // Pelvis 0, spine 1, upper arm 2, forearm 3, neck 4, head 5.
+        let parents = [None, Some(0), Some(1), Some(2), Some(1), Some(4)];
+        assert_eq!(stump_node(2, true, &[], &parents), Some(2), "exploded: the gore bone");
+        assert_eq!(stump_node(2, false, &[2, 3], &parents), Some(1), "a severed arm's: the spine");
+        assert_eq!(stump_node(3, false, &[2, 3], &parents), Some(1));
+        assert_eq!(stump_node(4, false, &[5], &parents), Some(4), "a severed head's gore bone is the neck, the body's");
+        assert_eq!(stump_node(2, false, &[0, 1, 2, 3, 4, 5], &parents), None, "nothing left of the body");
     }
 
     #[test]

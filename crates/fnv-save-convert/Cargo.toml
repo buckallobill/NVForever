@@ -1,0 +1,24 @@
+[package]
+name = "fnv-save-convert"
+description = "Convert classic Fallout saves and NVSE co-saves to native NVForever snapshots"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+autotests = false
+
+[dependencies]
+fnv-extender = { path = "../fnv-extender" }
+fnv-game = { path = "../fnv-game" }
+fnv-save = { path = "../fnv-save" }
+fnv-script = { path = "../fnv-script" }
+fnv-sim = { path = "../fnv-sim" }
+png = "0.18"
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+fnv-esm = { path = "../fnv-esm" }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"

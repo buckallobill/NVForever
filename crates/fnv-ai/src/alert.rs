@@ -1062,6 +1062,15 @@ impl Ai {
         if post.run && !game.awareness.aiming.contains(&actor) { own.run * game.awareness.pace_of(actor) } else { own.walk }
     }
 
+    /// What `actor`'s way to a combat post may use. Combat tactical posts (flank, cover,
+    /// peek, sidestep, back-off, shift, guard, bound) are always in the fighter's current
+    /// space; never route out through a load door into another space to reach them
+    /// [design, #3224]. Public so that the combat AI can ask for a post it can reach
+    /// (a run from a grenade, docs/design/combat-ai.md §17.7).
+    pub fn post_params(&self, game: &mut Game, actor: FormId) -> fnv_nav::PathParams {
+        fnv_nav::PathParams { doors: false, ..self.path_params(game, actor) }
+    }
+
     /// Go to the combat AI's `post`, or stand there facing `target` (at `at`). Returns
     /// false when the post is dropped: there is no way to it, or the walk there ended
     /// [`POST_ARRIVAL`] or more from it. The caller then holds or closes in; there is no
@@ -1113,11 +1122,7 @@ impl Ai {
             }
             _ => {}
         }
-        let mut params = self.path_params(game, actor);
-        // Combat tactical posts (flank, cover, peek, sidestep, back-off, shift, guard,
-        // bound) are always in the fighter's current space; never route out through a load
-        // door into another space to reach them [design, #3224].
-        params.doors = false;
+        let params = self.post_params(game, actor);
         let speed = self.post_speed(game, actor, post);
         // A Ghost's dodge is a step, the Ghost facing its target ([`Ai::sidesteps`]); so is
         // its step back from a target too near. Everyone else turns to its way as before.

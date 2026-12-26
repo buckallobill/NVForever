@@ -34,7 +34,9 @@
 //!   the reference (`world::spawn_emitters`: Gomorrah's roof fires), not while hidden;
 //!   a placed model's own live particles go at once when it is hidden or gone (a taken
 //!   snow globe, #1596; log `particles: <ref> is not drawn any more: its <n> live
-//!   particles go`);
+//!   particles go`); one's particles inside a spherical collider of its own go with it as
+//!   it moves (a snow globe grabbed, thrown or dropped, #9481: [`Live::carry_to`]), which
+//!   is why births come after `PlaySet::Sync` has moved the drawn references;
 //!   a placed model's own systems are that reference's own, and a master system serves
 //!   the add-on nodes nearest the camera first (particles.md §7). References a script
 //!   enables (`nvf_play::script_draw`) emit too.
@@ -97,7 +99,7 @@ use bevy::prelude::*;
 use fnv_combat::rng::SplitMix;
 use nvf_assets::anim_play::Playing;
 use nvf_assets::model::ModelCtx;
-use nvf_assets::particles::{particle_mesh, InitialVelocity, ParticleSystemDef, PreparedParticles};
+use nvf_assets::particles::{particle_mesh, Carry, InitialVelocity, ParticleSystemDef, PreparedParticles};
 use nvf_play::script::ScriptState;
 use nvf_play::script_draw::{ScriptDrawnModel, ScriptDrawnRig, ScriptDrawnRoot};
 use nvf_play::sfx::Sfx;
@@ -110,6 +112,9 @@ use crate::world::WorldRoot;
 /// the flamer's flame, thrown at 2,700 units a second, ends near its projectile's range
 /// of 640 units; docs/spec-notes/particles.md].
 pub const DRAG_STEPS_PER_SECOND: f32 = 30.0;
+
+/// Colliders one particle bounces off in a frame, at most [design].
+const MOST_BOUNCES: usize = 4;
 
 /// An add-on node in the world: it emits the particles of ADDN `index` while it exists.
 #[derive(Component)]
@@ -375,6 +380,42 @@ struct Live {
     /// the point its blended draw is sorted by ([`sort_bounds`]). `None` for shared
     /// systems, sorted by their particles' box.
     sort_at: Option<Vec3>,
+    /// A placed model's own system: its emitter's place when its particles were last
+    /// carried with it ([`Live::carry_to`]).
+    place: Option<Affine3A>,
+}
+
+impl Live {
+    /// The placed model this system is of now stands at `now`: the particles inside a
+    /// spherical collider of its own go with it, place, speed and colliders, as the water
+    /// in a snow globe takes its flakes along [design, #9481; hypothesis for the
+    /// original: observer check 9481-snow-globe-carried]. Before, they stayed where they
+    /// were in the world while the glass was carried off, with no crossing to bounce
+    /// them. Every other particle stays in the world (a carried torch leaves its smoke
+    /// behind).
+    fn carry_to(&mut self, now: Affine3A) {
+        let Some(was) = self.place.replace(now) else { return };
+        if was == now || !self.def.colliders.iter().any(|c| c.sphere.is_some()) {
+            return;
+        }
+        let Some(carry) = Carry::new(was, now) else { return };
+        for q in &mut self.particles {
+            if !self.def.colliders.iter().any(|c| c.holds(&q.frame, q.pos)) {
+                continue;
+            }
+            let (old, from) = (q.frame, q.pos);
+            q.frame = carry.frame(&old);
+            q.pos = carry.point(from);
+            // The planes first: the glass has the last word.
+            for c in self.def.colliders.iter().filter(|c| c.sphere.is_none()).chain(self.def.colliders.iter().filter(|c| c.sphere.is_some())) {
+                q.pos = c.keep_side(&old, &q.frame, from, q.pos);
+            }
+            q.vel = carry.vector(q.vel);
+            for t in &mut q.trail {
+                *t = carry.point(*t);
+            }
+        }
+    }
 }
 
 /// The bounds a system's mesh gives the renderer's sort. Bevy orders blended meshes by the
@@ -694,6 +735,7 @@ pub(crate) fn seed_test_system(
             owed: 0.0,
             camera_local: false,
             sort_at: None,
+            place: None,
         }]),
     );
 }
@@ -774,7 +816,7 @@ impl Plugin for ParticlesPlugin {
     fn build(&self, app: &mut App) {
         configure_draw_set(app);
         app.init_resource::<Particles>()
-            .add_systems(Update, (script_drawn, script_drawn_rig, dropped_addons, staged_addons, emit.after(crate::effect_shaders::sync_player_effects).run_if(nvf_play::photo_mode::view_live), simulate.run_if(nvf_play::photo_mode::view_live), take_basis).chain().after(crate::shot_fx::ShotFxSet))
+            .add_systems(Update, (script_drawn, script_drawn_rig, dropped_addons, staged_addons, emit.after(crate::effect_shaders::sync_player_effects).after(nvf_play::PlaySet::Sync).run_if(nvf_play::photo_mode::view_live), simulate.run_if(nvf_play::photo_mode::view_live), take_basis).chain().after(crate::shot_fx::ShotFxSet))
             .add_systems(PostUpdate, draw.in_set(ParticleDrawSet))
             .add_systems(Last, report);
     }
@@ -924,7 +966,7 @@ fn systems_of<'a>(
                     if let Some(idle) = idle {
                         def.bind_idle(&idle.clip);
                     }
-                    Live { def, particles: Vec::new(), geometry: ParticleGeometry::default(), mesh, entity, served: 0, owed: 0.0, camera_local, sort_at: None }
+                    Live { def, particles: Vec::new(), geometry: ParticleGeometry::default(), mesh, entity, served: 0, owed: 0.0, camera_local, sort_at: None, place: None }
                 })
                 .collect()
         });
@@ -1118,6 +1160,7 @@ fn emit(
         if key.instance.is_some() {
             for live in systems.iter_mut() {
                 live.sort_at = Some(node.translation.into());
+                live.carry_to(node);
             }
         }
         let size = *size * holder;
@@ -1332,13 +1375,24 @@ fn simulate(time: Res<Time>, mut p: ResMut<Particles>) {
                 let along = q.vel.dot(drag.axis);
                 q.vel -= drag.axis * along * (1.0 - keep);
             }
-            let to = q.pos + q.vel * dt;
-            match d.colliders.iter().find_map(|c| c.hit(&q.frame, q.pos, to, q.vel)) {
-                None => q.pos = to,
-                Some(None) => q.life = q.age,
-                Some(Some((at, vel))) => {
-                    q.pos = at;
-                    q.vel = vel;
+            let mut to = q.pos + q.vel * dt;
+            // Where one collider puts it back may be past another (a snow globe's flake in
+            // the corner of glass and base, #9481): looked at again, a few times at most,
+            // and a particle that finds no place stays where it was this frame.
+            for _ in 0..MOST_BOUNCES {
+                match d.colliders.iter().find_map(|c| c.hit(&q.frame, q.pos, to, q.vel)) {
+                    None => {
+                        q.pos = to;
+                        break;
+                    }
+                    Some(None) => {
+                        q.life = q.age;
+                        break;
+                    }
+                    Some(Some((at, vel))) => {
+                        to = at;
+                        q.vel = vel;
+                    }
                 }
             }
             q.angle += q.spin * dt;
@@ -2164,7 +2218,7 @@ mod tests {
             let mesh = world.resource_mut::<Assets<Mesh>>().add(particle_mesh());
             let system = world.spawn((Visibility::Hidden, Transform::IDENTITY, GlobalTransform::from(root_t))).id();
             let mut p = Particles::default();
-            let live = Live { def: test_def(strip), particles, geometry: ParticleGeometry::default(), mesh: mesh.clone(), entity: system, served: 0, owed: 0.0, camera_local: false, sort_at: None };
+            let live = Live { def: test_def(strip), particles, geometry: ParticleGeometry::default(), mesh: mesh.clone(), entity: system, served: 0, owed: 0.0, camera_local: false, sort_at: None, place: None };
             p.systems.insert(Key { source: Source::Model("test.nif".into()), instance: None }, Some(vec![live]));
             world.insert_resource(p);
             Scene { world, system, mesh, main, emits: false }
@@ -2397,6 +2451,119 @@ mod tests {
         }
     }
 
+    /// #9455: an emitter that moves (a wound's, on the bone of a falling body) gives birth
+    /// where it is now; what it gave off before stays in the world where it was.
+    #[test]
+    fn a_moving_emitter_leaves_its_particles_behind() {
+        let mut s = Scene::emitting(None, Quat::IDENTITY);
+        let emitter = s.world.query_filtered::<Entity, With<ModelEmitter>>().single(&s.world).unwrap();
+        // On a bone that is away from the world's root and turned.
+        let root = s.world.query_filtered::<Entity, With<WorldRoot>>().single(&s.world).unwrap();
+        let bone = s.world.spawn((Transform::from_translation(AHEAD).with_rotation(Quat::from_rotation_z(0.8)), ChildOf(root))).id();
+        s.world.entity_mut(emitter).insert((Transform::from_xyz(0.0, 0.0, 5.0), ChildOf(bone)));
+        {
+            let mut p = s.world.resource_mut::<Particles>();
+            let d = &mut p.systems.values_mut().flatten().flatten().next().unwrap().def;
+            (d.emitter.speed, d.emitter.speed_variation) = (0.0, 0.0);
+            (d.emitter.life, d.emitter.life_variation) = (10.0, 0.0);
+        }
+        for _ in 0..10 {
+            s.frame(0.02);
+        }
+        let before: Vec<Vec3> = s.live().particles.iter().map(|q| q.pos).collect();
+        assert!(before.len() > 5 && before.iter().all(|p| p.distance(AHEAD) < 20.0));
+        s.world.get_mut::<Transform>(bone).unwrap().translation.z -= 90.0;
+        for _ in 0..10 {
+            s.frame(0.02);
+        }
+        let after: Vec<Vec3> = s.live().particles.iter().map(|q| q.pos).collect();
+        assert_eq!(after[..before.len()], before[..], "left in the world");
+        let new = &after[before.len()..];
+        assert!(new.len() > 5 && new.iter().all(|p| p.distance(AHEAD - Vec3::Z * 85.0) < 20.0), "from the wound as it lies: {new:?}");
+    }
+
+    /// #9481: the Goodsprings snow globe (its glass and base plane, at its place far from
+    /// the origin, as `a_snow_globe_far_from_the_origin_keeps_its_flakes_at_any_tilt`)
+    /// grabbed, carried about and turned, thrown and dropped: every flake stays in the
+    /// glass as it is drawn, on its side of the base, and goes on falling in it.
+    #[test]
+    fn a_snow_globe_carried_thrown_and_dropped_keeps_its_flakes() {
+        use nvf_assets::particles::Collider;
+        const RADIUS: f32 = 8.894;
+        let glass = Collider { origin: Vec3::new(0.0, 0.0, 6.862), x_axis: Vec3::X, y_axis: Vec3::Y, half_width: 0.0, half_height: 0.0, sphere: Some(RADIUS), bounce: 1.0, die: false };
+        let base = Collider { origin: Vec3::new(0.0, 0.0, 4.005), x_axis: Vec3::X, y_axis: Vec3::Y, half_width: 12.0, half_height: 12.0, sphere: None, bounce: 1.0, die: false };
+        let mut s = Scene::emitting(None, Quat::IDENTITY);
+        let emitter = s.world.query_filtered::<Entity, With<ModelEmitter>>().single(&s.world).unwrap();
+        {
+            let mut p = s.world.resource_mut::<Particles>();
+            let d = &mut p.systems.values_mut().flatten().flatten().next().unwrap().def;
+            d.colliders = vec![glass.clone(), base.clone()];
+            d.emitter.frame = Affine3A::from_translation(Vec3::new(0.0, 0.0, 9.0));
+            d.emitter.size = Vec3::splat(4.0);
+            (d.emitter.speed, d.emitter.speed_variation) = (6.0, 4.0);
+            (d.emitter.life, d.emitter.life_variation) = (4.0, 2.0);
+            d.emitter.declination_variation = 3.0;
+        }
+        let mut at = Transform::from_xyz(-62552.79, 13706.03, 10267.87);
+        let mut moved = 0;
+        let mut most = 0;
+        for k in 0..900 {
+            let t = k as f32 / 60.0;
+            // Standing; carried at a run and turned; still in the hand; thrown, tumbling.
+            let (step, spin) = match k {
+                0..120 => (Vec3::ZERO, Vec3::ZERO),
+                120..420 => (Vec3::new(5.0 * t.cos(), 5.0 * t.sin(), (t * 3.0).sin()), Vec3::new(0.05, 0.02, 0.11)),
+                420..480 => (Vec3::ZERO, Vec3::ZERO),
+                480..780 => (Vec3::new(14.0, -3.0, 6.0 - (k - 480) as f32 * 0.04), Vec3::new(0.3, -0.2, 0.1)),
+                _ => (Vec3::ZERO, Vec3::ZERO),
+            };
+            at.translation += step;
+            at.rotation = (Quat::from_scaled_axis(spin) * at.rotation).normalize();
+            moved += usize::from(step != Vec3::ZERO);
+            *s.world.get_mut::<Transform>(emitter).unwrap() = at;
+            s.frame(1.0 / 60.0);
+            let inv = at.rotation.inverse();
+            most = most.max(s.live().particles.len());
+            for q in &s.live().particles {
+                let local = inv * (q.pos - at.translation);
+                assert!(local.distance(glass.origin) <= RADIUS + 0.05, "frame {k}: out of the glass at {local}");
+                assert!(local.z >= 4.005 - 0.05, "frame {k}: through the base at {local}");
+            }
+        }
+        assert!(moved == 600 && most > 60, "{most} flakes at most");
+    }
+
+    /// A flake at the glass carried for minutes: the rounding of each frame's move never
+    /// takes it through.
+    #[test]
+    fn a_flake_at_the_glass_is_not_rounded_through_it() {
+        use nvf_assets::particles::Collider;
+        let glass = Collider { origin: Vec3::ZERO, x_axis: Vec3::X, y_axis: Vec3::Y, half_width: 0.0, half_height: 0.0, sphere: Some(8.0), bounce: 1.0, die: false };
+        let mut live = Live { def: test_def(None), particles: Vec::new(), geometry: ParticleGeometry::default(), mesh: default(), entity: Entity::PLACEHOLDER, served: 0, owed: 0.0, camera_local: false, sort_at: None, place: None };
+        live.def.colliders = vec![glass];
+        let mut at = Transform::from_xyz(-62552.79, 13706.03, 10267.87);
+        live.carry_to(at.compute_affine());
+        for d in [Vec3::X, Vec3::NEG_Y, Vec3::Z, Vec3::new(0.6, 0.0, -0.8)] {
+            let mut q = test_particle(at.translation + d * 7.95, Vec::new());
+            q.frame = at.compute_affine();
+            live.particles.push(q);
+        }
+        // And one outside it, which stays in the world.
+        let out = at.translation + Vec3::X * 30.0;
+        let mut q = test_particle(out, Vec::new());
+        q.frame = at.compute_affine();
+        live.particles.push(q);
+        for k in 0..20_000 {
+            at.translation += Vec3::new(0.37, 0.11, -0.05) * if k % 400 < 200 { 1.0 } else { -1.0 };
+            at.rotation = (Quat::from_scaled_axis(Vec3::new(0.013, 0.007, -0.021)) * at.rotation).normalize();
+            live.carry_to(at.compute_affine());
+            for q in &live.particles[..4] {
+                assert!(q.pos.distance(at.translation) <= 8.0, "frame {k}: {}", q.pos.distance(at.translation));
+            }
+        }
+        assert_eq!(live.particles[4].pos, out);
+    }
+
     /// Culling changes nothing of the simulation: over many frames of an emitter giving
     /// birth all the time and particles dying, the particles, their trails, the random
     /// state and the counts are the same whether the camera sees the system or not.
@@ -2516,7 +2683,7 @@ mod tests {
             let mesh = world.resource_mut::<Assets<Mesh>>().add(particle_mesh());
             let system = world.spawn((Mesh3d(mesh.clone()), Transform::IDENTITY, Visibility::Hidden, NotShadowCaster, NoFrustumCulling, ChildOf(root))).id();
             let mut p = Particles::default();
-            let live = Live { def: test_def(None), particles: moving_particles(), geometry: ParticleGeometry::default(), mesh: mesh.clone(), entity: system, served: 0, owed: 0.0, camera_local: false, sort_at: None };
+            let live = Live { def: test_def(None), particles: moving_particles(), geometry: ParticleGeometry::default(), mesh: mesh.clone(), entity: system, served: 0, owed: 0.0, camera_local: false, sort_at: None, place: None };
             p.systems.insert(Key { source: Source::Model("test.nif".into()), instance: None }, Some(vec![live]));
             world.insert_resource(p);
             let mut s = Sched { app, system, mesh, main, reflection };

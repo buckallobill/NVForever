@@ -2280,6 +2280,8 @@ pub(crate) mod tests {
             ("volumetric clouds", crate::volumetric_clouds::VOLUME_LAYER),
             ("flat clouds beside the volume", crate::volumetric_clouds::FLAT_CLOUD_LAYER),
             ("photo light markers", crate::photo_lights::MARKER_LAYER),
+            ("Code Mod preview 1", crate::codemod_ui_menus::PREVIEW_3D_LAYERS[0]), ("Code Mod preview 2", crate::codemod_ui_menus::PREVIEW_3D_LAYERS[1]),
+            ("Code Mod preview 3", crate::codemod_ui_menus::PREVIEW_3D_LAYERS[2]), ("Code Mod preview 4", crate::codemod_ui_menus::PREVIEW_3D_LAYERS[3]),
             // A seamless doors place of slot B or C draws on its own place, water and decal
             // layers (#5771).
             ("slot B place", Slot::B.layers().0), ("slot B water", Slot::B.layers().1), ("slot B decal", Slot::B.layers().2),

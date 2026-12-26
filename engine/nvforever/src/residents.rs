@@ -2197,6 +2197,11 @@ impl Residents {
         self.core.ai.alert_speeds(actor)
     }
 
+    /// What `actor`'s way to a combat post may use (`fnv_ai::Ai::post_params`).
+    pub fn post_params(&self, game: &mut fnv_game::Game, actor: FormId) -> fnv_nav::PathParams {
+        self.core.ai.post_params(game, actor)
+    }
+
     /// `actor`'s walk as the AI has it: whether it is on its way, its walker's speed and
     /// its calm run (`walk_probe.rs`).
     pub fn walk_of(&self, actor: FormId) -> Option<(bool, f32, f32)> {

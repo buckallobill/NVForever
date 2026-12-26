@@ -2742,8 +2742,9 @@ fn trace_above_water(submerged: Option<Res<crate::underwater::CameraSubmerged>>,
 /// bevy_pbr asks for a material's pipeline only for a visible entity, so without the hold the
 /// flat layers would go some hundreds of milliseconds before the volume could draw.
 /// The flat layers are hidden ([`CloudVolumeShown`],
-/// [`hide_flat_layers`]) in the frame the hold is released, never before. A new image is never
-/// drawn the frame it is swapped in (the medium's epoch moved with it).
+/// [`hide_flat_layers`]) in the frame the hold is released, never before. A new image is
+/// drawn in the frame it is swapped in only when it is already written whole: after the last one
+/// stood in for it over a new render size (medium.rs `MediumOutput::held`, #9934).
 pub(super) fn show_volume(
     request: Res<MediumRequest>,
     medium: Res<MediumOutput>,
@@ -2759,8 +2760,8 @@ pub(super) fn show_volume(
         }
         return;
     };
-    let far_changed = materials.get(&material.0).is_some_and(|m| m.far != medium.image);
-    let bound = request.trace.is_some() && medium.image.is_some() && !far_changed;
+    let far_changed = materials.get(&material.0).is_some_and(|m| m.far.as_ref() != medium.drawn());
+    let bound = request.trace.is_some() && medium.image.is_some() && (!far_changed || medium.ready);
     let drawing = bound && medium.ready;
     let in_studio = creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
     let curve = crate::lights::active_tone_curve(presets.as_deref(), in_studio);
@@ -2770,7 +2771,7 @@ pub(super) fn show_volume(
     });
     if far_changed || compose_changed {
         if let Some(mut m) = materials.get_mut(&material.0) {
-            m.far = medium.image.clone();
+            m.far = medium.drawn().cloned();
             m.params.flags.x = compose.flags.x;
             m.params.flags.y = compose.flags.y;
             m.params.flags.z = compose.flags.z;
@@ -4444,12 +4445,15 @@ pub(crate) mod tests {
         /// The noise images whose GPU views the stand-in render world has.
         #[derive(Resource, Default)]
         struct GpuViews(Vec<AssetId<Image>>);
-        /// The render world after the frame: it wants 64x36 for the epoch it saw and reports a
+        /// The size the stand-in render world wants (its render size's).
+        #[derive(Resource)]
+        struct RenderSize(UVec2);
+        /// The render world after the frame: it wants [`RenderSize`] for the epoch it saw and reports a
         /// write of the image it was given, whole when the size is right and both noise views are
         /// on the GPU.
-        fn render_stand_in(request: Res<MediumRequest>, output: Res<MediumOutput>, link: Res<MediumLink>, frame: Res<bevy::diagnostic::FrameCount>, views: Res<GpuViews>, cam: Query<Entity, With<FlyCam>>) {
+        fn render_stand_in(request: Res<MediumRequest>, output: Res<MediumOutput>, link: Res<MediumLink>, frame: Res<bevy::diagnostic::FrameCount>, (views, size): (Res<GpuViews>, Res<RenderSize>), cam: Query<Entity, With<FlyCam>>) {
             let Some(trace) = request.trace.as_ref() else { return };
-            let size = UVec2::new(64, 36);
+            let size = size.0;
             link.set_wanted(Wanted { epoch: output.epoch, size });
             if let Some(have) = output.size {
                 let noise = crate::medium::noise_views(trace.noise, |id| views.0.contains(&id).then_some(id)).is_some();
@@ -4475,6 +4479,7 @@ pub(crate) mod tests {
             .init_resource::<MediumActive>()
             .init_resource::<bevy::diagnostic::FrameCount>()
             .init_resource::<GpuViews>()
+            .insert_resource(RenderSize(UVec2::new(64, 36)))
             .init_resource::<crate::underwater::CameraSubmerged>()
             .insert_resource(crate::sky::SkyState::default())
             .insert_resource(CloudCoverPublished(Some(CloudCoverOutput {
@@ -4541,6 +4546,18 @@ pub(crate) mod tests {
         let mut q = app.world_mut().query::<&MeshMaterial3d<CloudVolumeMaterial>>();
         let material = q.single(app.world()).expect("proxy material").0.clone();
         assert_eq!(app.world().resource::<Assets<CloudVolumeMaterial>>().get(&material).expect("material").far, output.image, "the proxy reads the medium's image");
+        // The Pip-Boy raised and lowered with the Sharp Pip-Boy screen row on: another render size
+        // and back, and never a frame of the flat layers (#9934).
+        for size in [UVec2::new(128, 72), UVec2::new(64, 36)] {
+            app.world_mut().resource_mut::<RenderSize>().0 = size;
+            for frame in 0..6 {
+                app.update();
+                assert_eq!(seen(&mut app), (false, true), "render size {size}, frame {frame}: the volume alone");
+            }
+            let output = app.world().resource::<MediumOutput>().clone();
+            assert_eq!((output.size, output.held.is_none()), (Some(size), true));
+            assert_eq!(app.world().resource::<Assets<CloudVolumeMaterial>>().get(&material).expect("material").far, output.image, "the new image in the end");
+        }
         // The camera under water: the flat layers in that very frame, and no trace to wait for;
         // above it again the trace is asked for at once, and the volume comes back with it.
         app.world_mut().resource_mut::<crate::underwater::CameraSubmerged>().0 = true;

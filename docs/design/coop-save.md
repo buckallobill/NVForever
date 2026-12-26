@@ -90,6 +90,11 @@ The new fields are optional like §2's: `fnv.game.state/1` stays, a solo game ne
 writes them, and a load gives it none (test:
 `network_co_ops_save_fields_are_absent_solo_and_round_trip_when_set`, beside §3's).
 
+What a guest loots, buys and wears stays in its own save through the file, after leaving and
+joining again and after hosting from it (`nvf_play::save`,
+`a_guests_loot_purchases_and_worn_gear_survive_leaving_joining_again_and_hosting`, #9521)
+[design].
+
 The map markers' round trip (join, find places beside the host, leave, load the guest's
 own save, join again) is `a_guests_map_markers_survive_joining_leaving_and_joining_again`
 (`nvf_play::save`) [design].

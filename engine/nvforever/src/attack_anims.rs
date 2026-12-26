@@ -1063,6 +1063,12 @@ fn start(
                 })
             };
             let Some((path, clip)) = found else {
+                // A body gun that takes turns with others reloads without a clip, as most
+                // creatures' folders have none (`body_weapon::has_magazine`): no attack
+                // is missing one (#8204).
+                if hold.is_some_and(|h| h.body) && matches!(a.kind, Move::Reload | Move::ReloadRound) {
+                    continue;
+                }
                 *clips.stats.missing.entry(format!("{folder} {}", if creature { "creature attack".to_string() } else { weapon_prefix(a.weapon).to_string() })).or_default() += 1;
                 continue;
             };

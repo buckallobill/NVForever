@@ -1233,7 +1233,11 @@ fn measure(
         g.begin_detection_round();
         let player_unseen = unseen() || g.toggles.detection_off;
         let ai_off: Vec<bool> = people.iter().enumerate().map(|(i, p)| i != 0 && g.ai_off(FormId(p.id))).collect();
-        let ordered: Vec<(usize, usize)> = ordered.filter(|&(i, j)| !(j == 0 && player_unseen) && !ai_off[i]).collect();
+        // Two in different spaces are in no pair: one was moved this frame and its body is
+        // still drawn where it was (`Game::apart`, #8204).
+        let spaces: Vec<Option<FormId>> = people.iter().map(|p| g.space_of(FormId(p.id))).collect();
+        let apart = |i: usize, j: usize| matches!((spaces[i], spaces[j]), (Some(a), Some(b)) if a != b);
+        let ordered: Vec<(usize, usize)> = ordered.filter(|&(i, j)| !(j == 0 && player_unseen) && !ai_off[i] && !apart(i, j)).collect();
         // Who would attack whom, for every pair an NPC measures, worked out at once on the
         // compute pool and kept for the round (`Game::round_hostility`): nothing the pairs
         // do below changes what it reads, so each pair gets the answer it would have
@@ -1444,7 +1448,8 @@ fn measure(
             // friendly fire; `fnv_game::provocation`).
             g.attacked_by(FormId(id), FormId(by));
             let Some(at) = people.iter().find(|p| p.id == by).map(|p| p.feet) else { continue };
-            if g.hurt_by(FormId(id), FormId(by), at) {
+            // A hit just before one of them left for another space starts no search there.
+            if !g.apart(FormId(id), FormId(by)) && g.hurt_by(FormId(id), FormId(by), at) {
                 hurt += 1;
             }
         }

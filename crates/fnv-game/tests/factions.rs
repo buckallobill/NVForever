@@ -1992,6 +1992,91 @@ fn a_scripted_fighter_sent_off_by_its_script_leaves_the_fight_at_once() {
     }
 }
 
+/// A Travel package that goes on during combat, valid only for an actor in combat
+/// (IsInCombat 1), the shape the Silver Rush customer's is taken to have.
+fn combat_only_travel() -> fnv_game::package::PackageDef {
+    use fnv_game::cond::{Cmp, Condition, Operand, RunOn};
+    use fnv_game::package::{flags, PackageDef, PackageType};
+    const IS_IN_COMBAT: u16 = 289;
+    let in_combat = Condition { cmp: Cmp::Eq, or: false, run_on: RunOn::Subject, function: IS_IN_COMBAT, params: vec![], rhs: Operand::Value(1.0) };
+    PackageDef { ty: PackageType::Travel, flags: flags::CONTINUE_DURING_COMBAT, conditions: vec![in_combat], ..Default::default() }
+}
+
+#[test]
+fn a_script_package_ends_a_scripted_fight_only_if_it_was_valid() {
+    // #9952: the same package given after StartCombat ends the fight; given before it, its
+    // condition fails and the actor fights on, with its allies.
+    const OUT_PACK: u32 = 0x8F6;
+    let player = FormId::PLAYER_REF;
+    let mut f = fixture();
+    f.data.package_defs.insert(FormId(OUT_PACK), combat_only_travel());
+
+    // After the order.
+    let mut g = game(&f);
+    let (own, helper) = scripted_fight(&mut g, true);
+    g.tick();
+    call(&mut g, ADD_SCRIPT_PACKAGE, OWN_REF, &[form(OUT_PACK)]);
+    assert!(!g.passes_over_script_package(own, FormId(OUT_PACK)));
+    measured(&mut g, own, Band::Detected);
+    assert_eq!(round(&mut g), 0);
+    g.time += 0.11;
+    g.tick();
+    assert_eq!(g.awareness.state(own), State::Normal);
+    assert_eq!(round(&mut g), 0);
+    assert!(!g.would_attack(helper, player));
+
+    // Before the order.
+    let mut g = game(&f);
+    call(&mut g, ADD_SCRIPT_PACKAGE, OWN_REF, &[form(OUT_PACK)]);
+    let (own, helper) = scripted_fight(&mut g, true);
+    assert!(g.passes_over_script_package(own, FormId(OUT_PACK)));
+    for _ in 0..5 {
+        g.tick();
+        g.time += 0.5;
+    }
+    g.tick();
+    assert!(g.awareness.state(own).in_combat(), "it fights on");
+    assert!(!g.continues_during_combat(own), "and the package does not hold it in the fight");
+    g.detection.pairs.insert((helper, own), (Detection { value: 5.0, band: Band::Detected, ..Default::default() }, g.time));
+    measured(&mut g, own, Band::Detected);
+    assert_eq!(round(&mut g), 1);
+    assert!(g.would_attack(helper, player));
+
+    // Given again in the fight, it is valid now.
+    let mut g = game(&f);
+    call(&mut g, ADD_SCRIPT_PACKAGE, OWN_REF, &[form(OUT_PACK)]);
+    let (own, _) = scripted_fight(&mut g, true);
+    g.tick();
+    call(&mut g, ADD_SCRIPT_PACKAGE, OWN_REF, &[form(OUT_PACK)]);
+    g.time += 0.11;
+    g.tick();
+    assert_eq!(g.awareness.state(own), State::Normal);
+}
+
+#[test]
+fn a_script_package_without_conditions_ends_a_scripted_fight_in_either_order() {
+    // #9952: only the conditions tell the two orders apart. Seen in the original for the
+    // package given after the order (0x0010747C, 2 runs); before it, [hypothesis].
+    use fnv_game::package::PackageDef;
+    const OUT_PACK: u32 = 0x8F6;
+    for before in [false, true] {
+        let mut f = fixture();
+        f.data.package_defs.insert(FormId(OUT_PACK), PackageDef { conditions: vec![], ..combat_only_travel() });
+        let mut g = game(&f);
+        if before {
+            call(&mut g, ADD_SCRIPT_PACKAGE, OWN_REF, &[form(OUT_PACK)]);
+        }
+        let (own, _) = scripted_fight(&mut g, true);
+        g.tick();
+        if !before {
+            call(&mut g, ADD_SCRIPT_PACKAGE, OWN_REF, &[form(OUT_PACK)]);
+        }
+        g.time += 0.11;
+        g.tick();
+        assert_eq!(g.awareness.state(own), State::Normal, "before {before}");
+    }
+}
+
 #[test]
 fn an_ordinary_package_that_goes_on_during_combat_ends_no_scripted_fight() {
     // #9901: only the package a script put on the fighter takes it out of its fight. One of

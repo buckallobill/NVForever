@@ -279,17 +279,18 @@ pub fn snapshot(forms: &mut Forms, sim: &mut SimState, script: Option<&mut Scrip
     // the repository's own string-table label (menu::look::quantity_words).
     s.switch_limbs = match script.as_ref().and_then(|s| s.rt.as_ref()) {
         Some(rt) => fnv_game::ui_loading::game_string(&rt.game, "sSwitchLimbs"),
-        None => fnv_ui::strings::built_in("sSwitchLimbs").unwrap_or_default().to_owned(),
+        None => fnv_ui::strings::shown("sSwitchLimbs").unwrap_or_default().to_owned(),
     };
-    let xp_base = sim.forms.setting_f32("iXPBase").unwrap_or(200.0) as f64;
-    let xp_bump = sim.forms.setting_f32("iXPBumpBase").unwrap_or(150.0) as f64;
+    let xp_base = sim.world.setting_f32("iXPBase").unwrap_or(200.0) as f64;
+    let xp_bump = sim.world.setting_f32("iXPBumpBase").unwrap_or(150.0) as f64;
     // The karma titles the plugins hold (`model::karma_title`).
     let karma_titles: std::collections::HashMap<String, String> = sim
         .forms
         .settings
-        .iter()
-        .filter_map(|(k, v)| match v {
-            fnv_sim::settings::Setting::Str(t) if k.starts_with("skarmictitle") => Some((k.clone(), t.clone())),
+        .keys()
+        .filter(|k| k.starts_with("skarmictitle"))
+        .filter_map(|k| match sim.world.setting_value(k) {
+            Some(fnv_sim::settings::Setting::Str(t)) => Some((k.clone(), t.clone())),
             _ => None,
         })
         .collect();
@@ -413,9 +414,9 @@ pub fn snapshot(forms: &mut Forms, sim: &mut SimState, script: Option<&mut Scrip
             }
             let scale = g.data.reputations.get(&rep).copied().unwrap_or(0.0) as f64;
             let t = forms.text(rep.0).clone();
-            let title = crate::reputation::title_shown(gf::reputation_level(fame, scale), gf::reputation_level(infamy, scale), |n| crate::reputation::string_setting(&sim.forms.settings, n));
+            let title = crate::reputation::title_shown(gf::reputation_level(fame, scale), gf::reputation_level(infamy, scale), |n| crate::reputation::string_setting(&g.world, n));
             // The player's tweak shows fame and infamy [design: docs/design/tweaks.md].
-            let name = if g.tweaks.show_fame_infamy { format!("{} (fame {fame:.0}, infamy {infamy:.0})", t.name) } else { t.name };
+            let name = if g.tweaks.show_fame_infamy { fnv_util::words::trf("{name} (fame {fame}, infamy {infamy})", &[("name", &t.name), ("fame", &format!("{fame:.0}")), ("infamy", &format!("{infamy:.0}"))]) } else { t.name };
             standings.push(Standing { form: rep, name, title, fame, infamy, icon: t.icon });
         }
         standings.sort_by(|a, b| a.name.cmp(&b.name));

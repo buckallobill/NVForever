@@ -91,7 +91,11 @@ Each claimed stage goes at once into the character's claim ledger
 loads (solo or hosting), `Game::replay_claims` applies the ledger before the first frame: each
 stage in order, through the dialogue line that set it on the host when one did (its result
 script carries choices no stage records), else `SetStage`, so the stages' own scripts make the
-world match (the engine runs it on the played world, `script::with_world`). Rewards given live are muted while it runs (`Game::coop_replaying`): RewardXP,
+world match (the engine runs it on the played world, `script::with_world`). A challenge the replay completes (a replayed quest counts as completed) runs
+its reward script muted too, so it pays no XP [design, #8804]. A replayed quest with a GameMode
+script is held until that script's first run after the replay, and this run is muted too, because
+it is the one that would react to the replayed stages; the hold is saved with the game and ends
+when the quest stops or is reset (`Game::coop_replay_hold`) [design, #8804]. Rewards given live are muted while it runs (`Game::coop_replaying`): RewardXP,
 items and caps to the player (AddItem, AddItemHealthPercent), AddAchievement, ShowMessage, StartConversation. A SayTo says
 nothing, but the line the speaker would say (chosen as a SayTo chooses it, its conditions read
 in the guest's world) has its result scripts run at once, and so on through the SayTos they make,
@@ -126,6 +130,60 @@ its own save keeps it only if the character claimed that stage (waiting in the l
 otherwise it is taken back with the rest of the host's story, so the own save never holds the item of a
 stage its own story has not reached. XP and caps are not hand-outs: they stay (experience is never
 lost on leaving) [design].
+
+The guest is told (#9521) [design]: when one of its saves leaves such items, notes or cards out, a
+corner message names them and says that the host's story gave them, each item once per visit and
+not at every autosave. The save made on leaving tells it in the run that follows, once the player
+is in a world (`nvf_play::save` `story_back`). Perks and spells taken back are only logged. Of an
+item the guest also has its own of, the units most like the given ones go
+(`Inventory::take_like`), so its own modded or worn copy stays as it is.
+
+**What the own save leaves out stands as it is** (owner decision 2026-12-22, #9563): a reward from a stage the
+character did not claim, such as Boone's beret, is not kept, worn or not; keeping the items that
+are no quest items was the alternative and was not taken. A known effect of the same rule: the
+count given is taken from what is left, so a guest that used up 5 handed stimpaks and then looted
+5 loses those 5 (`Game::coop_story_to_undo`, `CoopStory::undo_on`).
+
+**Early reward timing (#8652)** [design]: the host's `RewardLedger` holds a completion's
+reliable `Progress::Reward` for `AFTER` (60) frames so late-paying quest scripts are included.
+To avoid a 1.2–1.4 s delay on guests, the host also sends the XP and caps already known at
+completion immediately on the optional kind-32 extension lane (`features/reward-early.wire`,
+feature `8652` revision `2`, optional; host-only `RewardEarly { quest, award, xp, caps }`,
+20-byte little-endian body (`award` is 64-bit), sent in three copies only to guests that negotiated `8652`).
+
+Each completion has an `award` number, the same in the early part, the full reliable
+`Progress::Reward` and a returning player's catch-up; a quest completed again has a new one, and
+so has each script XP award. Each run of a host starts its numbers at a random 64-bit one, so two
+hosts, or two runs of one, do not give the same number. The guest keeps what it was paid per
+award (`CoopAwards`): the early part pays once, the full amount pays the rest once, and nothing
+of the award is paid after that, in whatever order they come. The guest's copy of the host's
+quest stages takes no part in it: story pages travel apart from rewards, so the stage held when
+a reward comes may be an earlier or a later completion's. The fraction of an XP point the early
+part drops after the guest's perks is added to the rest.
+
+`CoopAwards` is saved with the character, as its XP and caps are, so a guest that loads a save
+is paid what that save lacks and no more. It keeps every award whose full amount has not come,
+and the last 4096 that were paid in full.
+
+The award number goes on the reliable stream (`Progress::Reward` tag 13) only to guests with
+`8652` revision `2`. Any other guest joins as before and gets the plain reward (tag 0) once the
+window closes, deduplicated by quest, stage and amount (script XP is not).
+
+**Immediate script XP (#8656)** [design]: XP that the host's scripts give outside an open
+quest completion (loose gains outside any result script, and gains held for a paying quest's
+result script) is paid to guests at once via today's reliable quest-0 `Progress::Reward`
+(`SCRIPT_XP`, `caps: 0`), each with its own award number, so script XP heard live and again in
+a catch-up pays once and two awards of the same amount both pay. The host's `RewardLedger`
+records how much XP was already sent per `recent` / `held` gain so that when a later completion
+claims those gains its `early()` and `due()` amounts exclude the already-sent XP (totals stay
+equal: sent early + completion remainder = host gain) and expired unclaimed loose gains are
+never sent twice. Caps still wait for a completion (a script's caps may be a sale). With Quest
+Sync off a guest still takes quest completion rewards and quest-0 `SCRIPT_XP`
+(`coop-quest-sync.md` §3, with #8636), so sending at once does not mis-route for it. A sharing
+guest that sits out a questline refuses that line's quests but takes quest-0 `SCRIPT_XP`: while
+one is present, or away with a catch-up to come, the host turns `RewardLedger::send_loose_now`
+off in `coop_progress::rewards` to keep the `BEFORE` / `WAIT` hold windows, so a sat-out quest's
+XP is not mis-routed as `SCRIPT_XP`.
 
 ### 4.2 Kill credit
 

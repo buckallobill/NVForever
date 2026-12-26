@@ -1,6 +1,6 @@
 [[scenario]]
 name = "gore-shake-on"
-source = "owner 2026-11-17: the Gore Shake setting turned on brings the shake back for a body part's own blast (engine/nvf-play/src/shake.rs)"
+source = "owner 2026-12-21 (#9442): with the Gore Shake setting on, only a gory kill close to the player shakes the view, one at range never does (engine/nvf-play/src/shake.rs; the close kill is its unit tests')"
 note = "as gore-shake-off, with the settings page's Gore Shake switch flipped on in the pause menu first (its own home, so the stored switch reaches no other scenario)"
 areas = ["combat", "settings"]
 paths = ["engine/nvf-play/src/shake.rs", "crates/nvf-settings-layout/"]
@@ -10,5 +10,8 @@ run_seconds = 16
 order = [[
   { text = "settings: gore-shake on", label = "the switch is turned on" },
   { re = 'dismember: .* 0x00104C79: Head exploded \(overkill', label = "the head is blown apart" },
-  { re = "shake: a body part's blast \\S+ \\d+ units away shakes the view \\(Gore Shake on\\)", label = "its blast shakes the view" },
+  { re = "shake: a body part's blast \\S+ \\d+ units away leaves the view still \\(Gore Shake on, out of its reach of 200\\)", label = "its blast, at range, leaves the view still" },
 ]]
+forbid = [
+  { text = "shakes the view (Gore Shake on)", label = "no gore blast at range shakes the view" },
+]

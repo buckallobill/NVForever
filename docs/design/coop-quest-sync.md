@@ -223,8 +223,9 @@ Off, everything above and the guest's limits are as they were.
    result scripts run in the host's world, so a `SetStage` or `CompleteQuest` moves the quest for
    every player through the quest sync above, as the host's own would. The guest's game says the
    lines (voice, subtitles, its own camera) and shows the host's choices; it runs no result script
-   of them. A line the guest's own game always ran (trade, Caravan, chips) still runs there and
-   brings the same choices back.
+   of them. A line the guest's own game always ran (trade, Caravan, chips) still runs there; its
+   own choices follow (a cashier's chip amounts and payouts), and after a line with none the
+   host's choices come back (#9070).
    A script's force greet of the guest's player (StartConversation, the way a story opens a
    talk: Old World Blues' Think Tank, #7518) is asked of the host the same way, with the topic
    the script named (`Request::Open`'s `topic`, wire message `T_GREET`, declared as the
@@ -293,11 +294,23 @@ scripts on them, read and change the host's character. A story NPC's talk is not
 (`story_gate`), and the NPC does not turn to the guest. The result script of a line runs when the
 line is picked, not when it has been said.
 
-**Service lines are left out for a guest** [design, a first step]: a doctor's heal and cure and the
-repair, recipe, casino, barber and surgeon menus act on, or open on, the screen of the game that runs
-the line, and the host runs a guest's lines. So they are not offered to a guest in Party mode
-(`Game::party_host_only`), and a pick of one is refused; Trade, Caravan and chips stay the guest's own.
-Running them on the guest's game is a follow-up.
+**Menu lines are left out for a guest** [design, a first step]: the repair, recipe, casino, barber and
+surgeon menus open on the screen of the game that runs the line, and the host runs a guest's lines. So
+they are not offered to a guest in Party mode (`Game::party_host_only`), and a pick of one is refused;
+Trade, Caravan and chips stay the guest's own. Running them on the guest's game is a follow-up.
+
+**A doctor's services are the guest's own** [design, #9275]: a heal, a cure, a rad removal and a clinic
+doctor's implant (a line that gives the player a perk, `crate::coop_services`) are offered to a guest
+as the host's world offers them, and picking one runs it on the guest's game, as without Party mode:
+the guest pays, is healed or gets the perk, and the doctor's procedure runs there. One that says
+Goodbye ends the talk there and the host is told. The host refuses to run one itself (it would heal
+the host and run the doctor's procedure on the host's player). Before, `party_host_only` left them all
+out, so a guest asking Doctor Usanagi for an implant was offered no surgery. The same list
+(`Services::lines`) holds a Strip casino's weapon check at the door (the Tops greeter's lines, which
+activate a frisking trigger), so a guest in Party mode is now offered that line too and is frisked in
+its own game, its weapons held by its own checkpoint (`Game::coop_check_in`), as a guest without
+Party mode is; the host refuses to run it, as it would frisk the host's player. Before, Party mode
+left it out with the doctors' lines.
 
 **Karma, reputations and perks a result script changes** [design] (#8660) are changed on the stand-in character;
 the host's own come back with the swap and the change goes to the guest (`Msg::Traits`, after the reply), whose game

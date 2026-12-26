@@ -1,6 +1,7 @@
 //! Turning installed code mods on and off (#8187): the buttons' prompts and writes.
 
 use super::store::permission_list;
+use crate::theme;
 use super::*;
 use crate::codemods::needs::{self, Blocked, TurnOn};
 
@@ -170,7 +171,7 @@ impl Browser {
                     | Blocked::Unusable { id, .. } = blocked
                     {
                         if let Some(key) = self.listing(id) {
-                            if ui.button("Open its card").clicked() {
+                            if ui.add(theme::button(theme::Kind::Regular, "Open its card")).clicked() {
                                 open = Some(key);
                             }
                         }
@@ -188,10 +189,10 @@ impl Browser {
             };
             ui.horizontal(|ui| {
                 if let Some(label) = label {
-                    apply = ui.add_enabled(can_change, egui::Button::new(label)).clicked();
-                    ui.button("Cancel").clicked()
+                    apply = ui.add_enabled(can_change, theme::button(theme::Kind::Regular, label)).clicked();
+                    ui.add(theme::button(theme::Kind::Regular, "Cancel")).clicked()
                 } else {
-                    ui.button("Close").clicked()
+                    ui.add(theme::button(theme::Kind::Regular, "Close")).clicked()
                 }
             })
             .inner

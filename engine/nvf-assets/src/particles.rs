@@ -427,6 +427,72 @@ impl Collider {
     }
 }
 
+impl Collider {
+    /// Whether `p` is inside this spherical collider placed by `frame` (a snow globe's
+    /// glass about its flakes); never for a plane.
+    pub fn holds(&self, frame: &Affine3A, p: Vec3) -> bool {
+        self.sphere.is_some_and(|r| p.distance(frame.transform_point3(self.origin)) <= r * frame.transform_vector3(Vec3::X).length())
+    }
+
+    /// A particle carried with this collider as its model moved ([`Carry`]): `from` and
+    /// `was` before, `to` and `now` after. Its place kept on the side it was on: the
+    /// carry rounds to the steps of an `f32` far from the origin, which over many frames
+    /// takes a flake lying at the glass through it with no crossing for [`Collider::hit`]
+    /// to see (#9481).
+    pub fn keep_side(&self, was: &Affine3A, now: &Affine3A, from: Vec3, to: Vec3) -> Vec3 {
+        if let Some(radius) = self.sphere {
+            if !self.holds(was, from) {
+                return to;
+            }
+            let centre = now.transform_point3(self.origin);
+            let r = radius * now.transform_vector3(Vec3::X).length() - put_back(centre);
+            let out = to - centre;
+            return if out.length() > r { centre + out.normalize_or_zero() * r.max(0.0) } else { to };
+        }
+        let normal = |f: &Affine3A| f.transform_vector3(self.x_axis).cross(f.transform_vector3(self.y_axis)).normalize_or_zero();
+        let side = if (from - was.transform_point3(self.origin)).dot(normal(was)) > 0.0 { 1.0 } else { -1.0 };
+        let (origin, n) = (now.transform_point3(self.origin), normal(now));
+        let (x, y) = (now.transform_vector3(self.x_axis), now.transform_vector3(self.y_axis));
+        let off = to - origin;
+        let over = off.dot(x.normalize_or_zero()).abs() <= self.half_width * x.length() && off.dot(y.normalize_or_zero()).abs() <= self.half_height * y.length();
+        let short = put_back(origin) - off.dot(n) * side;
+        if over && short > 0.0 { to + n * (side * short) } else { to }
+    }
+}
+
+/// The move of something fixed to a frame as the frame goes from one place to another:
+/// worked out about the frame's own origin, so that it stays exact far from the world's.
+#[derive(Debug, Clone, Copy)]
+pub struct Carry {
+    pub was: Affine3A,
+    pub now: Affine3A,
+    turn: Mat3A,
+}
+
+impl Carry {
+    /// `None` when the frame did not move, or its place cannot be undone (scaled to
+    /// nothing).
+    pub fn new(was: Affine3A, now: Affine3A) -> Option<Carry> {
+        let turn = now.matrix3 * was.matrix3.inverse();
+        (was != now && turn.is_finite() && now.is_finite() && was.is_finite()).then_some(Carry { was, now, turn })
+    }
+
+    pub fn point(&self, p: Vec3) -> Vec3 {
+        (self.now.translation + self.turn * (Vec3A::from(p) - self.was.translation)).into()
+    }
+
+    pub fn vector(&self, v: Vec3) -> Vec3 {
+        (self.turn * Vec3A::from(v)).into()
+    }
+
+    pub fn frame(&self, f: &Affine3A) -> Affine3A {
+        if *f == self.was {
+            return self.now;
+        }
+        Affine3A { matrix3: self.turn * f.matrix3, translation: self.now.translation + self.turn * (f.translation - self.was.translation) }
+    }
+}
+
 /// How far a bounced particle is put back from a collider's surface, on the side it came
 /// from: a thousandth of a unit, or four steps of an `f32` at the particle's place when
 /// those are larger. Particles move in world coordinates, and the Goodsprings snow globe
@@ -703,14 +769,12 @@ impl Mover {
 
 /// The nearest node at or above block `anchor` that a sequence of the file moves (the
 /// first sequence with a keyed transform track for it).
-fn mover_of(file: &NifFile, dec: &Decoded, by_block: &HashMap<usize, &SceneObject>, anchor: i32, place: &dyn Fn(i32) -> Affine3A) -> Option<Mover> {
-    let mut seqs = fnv_nif::anim::sequences(file, dec);
-    seqs.sort_by_key(|q| (sequence_rank(&q.name.as_deref().unwrap_or_default().to_ascii_lowercase()), q.block));
+fn mover_of(seqs: &[fnv_nif::anim::Sequence], by_block: &HashMap<usize, &SceneObject>, anchor: i32, place: &dyn Fn(i32) -> Affine3A) -> Option<Mover> {
     let mut at = usize::try_from(anchor).ok().and_then(|b| by_block.get(&b)).copied();
     let mut depth = 0;
     while let Some(o) = at.filter(|o| o.parent.is_some()) {
         if let Some(name) = o.name.as_deref() {
-            for seq in &seqs {
+            for seq in seqs {
                 let track = seq.tracks.iter().find_map(|tr| match &tr.data {
                     TrackData::Transform(t) if tr.node_name.as_deref() == Some(name) && (t.translation.is_animated() || t.rotation.is_animated() || t.euler.is_some() || t.scale.is_animated()) => Some(t),
                     _ => None,
@@ -1313,6 +1377,17 @@ pub fn particle_mesh() -> Mesh {
     m
 }
 
+/// A particle mesh's colours reach the shader linear already: the caller converts each
+/// particle's display colour once as it builds the squares and ribbons
+/// (`nvforever::particles` `display_colour`). An unlit shape's material asks the shader to
+/// convert the stored vertex colours itself (`nif_spawn::unlit_vertex_colors`, #2435);
+/// left on, a particle's colour was converted twice and the dirt dust's display 0.27 drew
+/// as 0.06, a black cloud in daylight. All of a particle's vertices have one colour, so
+/// converting it per fragment would change nothing else.
+fn take_linear_colors(material: &mut NifMaterial) {
+    material.extension.emissive_rule.z = 0.0;
+}
+
 impl ModelCtx<'_> {
     /// The particle systems of the file at `path` (read on first use; a failure is
     /// remembered).
@@ -1337,6 +1412,9 @@ impl ModelCtx<'_> {
         let schema = self.data.schema.clone();
         let file = NifFile::parse(&bytes, Some(&schema)).map_err(|e| e.to_string())?;
         let dec = Decoded::new(&file, &bytes, &schema);
+        // Every emitter searches the same ranked tracks in mover_of. Decode and
+        // sort once, and only for files with a particle system that reaches it.
+        let mut movers = None;
         let objects = scene_objects(&file, &dec);
         let by_block: HashMap<usize, &SceneObject> = objects.iter().map(|o| (o.block, o)).collect();
         // A node's place in the file, the root's own transform left out.
@@ -1380,6 +1458,7 @@ impl ModelCtx<'_> {
             let mut template = particle_mesh();
             // Its soft distance is set once its emitter's radius is read (below).
             let (mut material, _missing) = shape_material(&props, &mut template, &mut self.textures, &self.data, &mut self.images, self.formats.as_deref());
+            take_linear_colors(&mut material);
             let data = ps.block_ref("data").and_then(|r| dec.get(r));
             let mut def = ParticleSystemDef {
                 name: ps.text("name").unwrap_or_default().to_string(),
@@ -1754,7 +1833,12 @@ impl ModelCtx<'_> {
                     def.loops = se.loops;
                 }
             }
-            def.mover = mover_of(&file, &dec, &by_block, anchor, &place);
+            let seqs = movers.get_or_insert_with(|| {
+                let mut seqs = fnv_nif::anim::sequences(&file, &dec);
+                seqs.sort_by_key(|q| (sequence_rank(&q.name.as_deref().unwrap_or_default().to_ascii_lowercase()), q.block));
+                seqs
+            });
+            def.mover = mover_of(seqs, &by_block, anchor, &place);
             // A particle fades out towards the surface behind it over a quarter of its
             // largest width, as an effect shape does over a quarter of its largest side
             // (the template quad is one unit across, so the particle's own size is used):
@@ -1782,6 +1866,26 @@ impl ModelCtx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn particle_colours_are_made_linear_once() {
+        use crate::nif_spawn::{display_to_linear, unlit_vertex_colors};
+        // As the shape builder leaves an unlit material, with the other rules set too.
+        let mut material = NifMaterial::default();
+        material.extension.emissive_rule = Vec4::new(1.0, 1.5, 0.0, 0.0);
+        unlit_vertex_colors(&mut material);
+        assert_eq!(material.extension.emissive_rule.z, 1.0);
+        take_linear_colors(&mut material);
+        assert_eq!(material.extension.emissive_rule, Vec4::new(1.0, 1.5, 0.0, 0.0));
+        // A made-up dark colour, red: the display value shown for the mesh's linear colour
+        // is the stored one; converted again it was a fifth of it.
+        let shown = |linear: f32| Color::linear_rgb(linear, 0.0, 0.0).to_srgba().red;
+        let mesh = display_to_linear(0.25);
+        let shader = |c: f32, m: &NifMaterial| if m.extension.emissive_rule.z > 0.5 { display_to_linear(c) } else { c };
+        assert!((shown(shader(mesh, &material)) - 0.25).abs() < 1e-3);
+        unlit_vertex_colors(&mut material);
+        assert!(shown(shader(mesh, &material)) < 0.07);
+    }
 
     #[test]
     fn external_idle_material_application_preserves_untargeted_members() {
@@ -2174,6 +2278,34 @@ mod tests {
                     assert!(local.z >= 4.005 - 0.05, "through the base at {local} (turn {turn:?}, flake {k})");
                 }
             }
+        }
+    }
+
+    /// #9481: something fixed to a frame goes with it, and a particle carried with a
+    /// collider is put back on the side it was on; one outside a sphere is let be.
+    #[test]
+    fn a_carried_particle_keeps_its_side_of_a_collider() {
+        let was = Affine3A::from_translation(Vec3::new(-62552.0, 13706.0, 10267.0));
+        let now = Affine3A::from_rotation_translation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2), Vec3::new(-62500.0, 13706.0, 10267.0));
+        let c = Carry::new(was, now).unwrap();
+        assert!(Carry::new(was, was).is_none());
+        assert!(c.point(Vec3::new(-62550.0, 13706.0, 10268.0)).distance(Vec3::new(-62500.0, 13708.0, 10268.0)) < 0.01);
+        assert!(c.vector(Vec3::X).distance(Vec3::Y) < 1e-5);
+        assert_eq!(c.frame(&was), now);
+        let glass = Collider { origin: Vec3::ZERO, x_axis: Vec3::X, y_axis: Vec3::Y, half_width: 0.0, half_height: 0.0, sphere: Some(8.0), bounce: 1.0, die: false };
+        let at = |f: &Affine3A, p: Vec3| f.transform_point3(p);
+        let (inside, outside) = (at(&was, Vec3::X * 7.9), at(&was, Vec3::X * 9.0));
+        assert!(glass.holds(&was, inside) && !glass.holds(&was, outside));
+        let kept = glass.keep_side(&was, &now, inside, at(&now, Vec3::Y * 8.1));
+        assert!(glass.holds(&now, kept) && kept.distance(at(&now, Vec3::Y * 8.0)) < 0.1);
+        assert_eq!(glass.keep_side(&was, &now, outside, at(&now, Vec3::Y * 7.0)), at(&now, Vec3::Y * 7.0));
+        let base = Collider { sphere: None, half_width: 12.0, half_height: 12.0, ..glass.clone() };
+        assert!(!base.holds(&was, inside));
+        for side in [1.0, -1.0] {
+            let kept = base.keep_side(&was, &now, at(&was, Vec3::Z * side), at(&now, Vec3::Z * -0.01 * side));
+            assert!((kept.z - now.translation.z) * side > 0.0, "side {side}: {kept}");
+            let far = at(&now, Vec3::new(20.0, 0.0, -side));
+            assert_eq!(base.keep_side(&was, &now, at(&was, Vec3::Z * side), far), far, "past the plane's edge");
         }
     }
 

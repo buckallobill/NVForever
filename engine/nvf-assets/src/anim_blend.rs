@@ -874,6 +874,53 @@ impl Animator {
         self.runtime_write = saved_write;
     }
 
+    /// While several of the layers `one_of` accepts show (one clip crossing over to another): what `read` makes of
+    /// the pose [`Self::pose`] will blend, and of the pose with each of them alone in place of them all, at their
+    /// joint share, with that one's part of the share (the parts add up to 1). The layers above and below take
+    /// what they take in the blend. `None` when fewer than two show. Leaves the animator as it was.
+    pub fn crossing<T>(&mut self, one_of: impl Fn(&Layer) -> bool, read: impl Fn(&Animator) -> T) -> Option<(T, Vec<(f32, T)>)> {
+        let share = |l: &Layer| l.weight * l.shown_ease();
+        let each: Vec<usize> = (0..self.layers.len()).filter(|&i| self.layers[i].additive.is_none() && one_of(&self.layers[i]) && share(&self.layers[i]) > 0.0).collect();
+        if each.len() < 2 {
+            return None;
+        }
+        let sum: f32 = each.iter().map(|&i| share(&self.layers[i])).sum();
+        let joint = each.iter().map(|&i| self.layers[i].shown_ease()).sum::<f32>().min(1.0);
+        let layers = self.layers.clone();
+        let (locals, rotations) = (self.locals.clone(), self.last_rotations.clone());
+        let (driven, write) = (self.runtime_prev_driven.clone(), self.runtime_write.clone());
+        let mut with = |alone: Option<usize>| {
+            for (k, l) in self.layers.iter_mut().enumerate().filter(|(k, _)| alone.is_some() && each.contains(k)) {
+                (l.smooth, l.ease) = (false, if Some(k) == alone { joint } else { 0.0 });
+            }
+            self.blend_layers();
+            let got = read(self);
+            self.layers.clone_from(&layers);
+            self.locals.clone_from(&locals);
+            self.last_rotations.clone_from(&rotations);
+            self.runtime_prev_driven.clone_from(&driven);
+            self.runtime_write.clone_from(&write);
+            got
+        };
+        let blended = with(None);
+        let alone = each.iter().map(|&i| (share(&layers[i]) / sum, with(Some(i)))).collect();
+        Some((blended, alone))
+    }
+
+    /// The pose without the layers `skip` accepts, as the other layers' fades and times are
+    /// now, for looking under a clip. Not smoothed across seams; the pose shown, the layers
+    /// and the smoothing history stay as they were.
+    pub fn locals_without(&mut self, skip: impl Fn(&Layer) -> bool) -> Vec<Transform> {
+        let layers = self.layers.clone();
+        let locals = self.locals.clone();
+        for l in self.layers.iter_mut().filter(|l| skip(l)) {
+            l.ease = 0.0;
+        }
+        self.pose_unsmoothed();
+        self.layers = layers;
+        std::mem::replace(&mut self.locals, locals)
+    }
+
     fn blend_layers(&mut self) {
         let skel = &self.skel;
         self.scratch.clear();
@@ -1212,6 +1259,25 @@ mod tests {
     }
 
     #[test]
+    fn the_pose_under_a_clip_follows_the_fades_below_it() {
+        let mut a = animator();
+        let hip = clip(&[("A", [10.0, 0.0, 0.0], 10)], 1.0);
+        let sights = clip(&[("A", [20.0, 0.0, 0.0], 20)], 1.0);
+        let shot = clip(&[("A", [50.0, 0.0, 0.0], 30)], 1.0);
+        a.want(&hip, 0, 1.0, Mode::Loop, 0.0);
+        a.want(&sights, 1, 1.0, Mode::Loop, 0.0);
+        a.want(&shot, 2, 1.0, Mode::Once, 0.0);
+        for (ease, under) in [(0.3, 13.0), (0.6, 16.0), (1.0, 20.0)] {
+            a.layers[1].ease = ease;
+            a.pose();
+            let below = a.locals_without(|l| l.tag == 2);
+            assert!((below[2].translation.x - under).abs() < 1e-4, "sights in by {ease}: {}", below[2].translation.x);
+            assert_eq!(a.locals[2].translation.x, 50.0, "the pose shown is still the shot's");
+            assert_eq!(a.layers[2].ease, 1.0, "the shot's clip is still in");
+        }
+    }
+
+    #[test]
     fn a_leaving_layer_shown_as_nothing_leaves_the_pose_to_the_others() {
         let mut a = animator();
         let base = clip(&[("A", [10.0, 0.0, 0.0], 10)], 1.0);
@@ -1263,6 +1329,42 @@ mod tests {
                 last = Some(now);
             }
         }
+    }
+
+    #[test]
+    fn a_crossing_reads_each_clip_alone_and_leaves_the_animator_as_it_was() {
+        let base = clip(&[("A", [0.0; 3], 10), ("B", [0.0, 5.0, 0.0], 10)], 1.0);
+        let (from, to) = (clip(&[("A", [10.0, 0.0, 0.0], 30)], 1.0), clip(&[("A", [20.0, 0.0, 0.0], 30)], 1.0));
+        let setup = || {
+            let mut a = animator();
+            a.want(&base, 0, 1.0, Mode::Loop, 0.0);
+            a.want(&from, 1, 1.0, Mode::Loop, 0.0);
+            a.pose();
+            a
+        };
+        let aims = |l: &Layer| l.tag == 1;
+        let x = |a: &Animator| a.locals[2].translation.x;
+        let mut a = setup();
+        assert!(a.crossing(aims, x).is_none(), "one clip crosses over to nothing");
+        // Two of them sharing 0.8 of the bone, 3 to 1, the base showing through under them.
+        let mix = |a: &mut Animator| {
+            a.want(&to, 1, 1.0, Mode::Loop, 0.0);
+            (a.layers[1].ease, a.layers[2].ease) = (0.2, 0.6);
+        };
+        mix(&mut a);
+        let (blended, alone) = a.crossing(aims, x).unwrap();
+        assert!((blended - 14.0).abs() < 1e-4, "{blended}");
+        let [(s0, x0), (s1, x1)] = alone[..] else { panic!("two clips") };
+        assert!((s0 - 0.25).abs() < 1e-5 && (s1 - 0.75).abs() < 1e-5, "{s0} {s1}");
+        assert!((x0 - 8.0).abs() < 1e-4 && (x1 - 16.0).abs() < 1e-4, "each alone at the joint share: {x0} {x1}");
+        // Asked or not, the pose that follows is the same.
+        let mut b = setup();
+        mix(&mut b);
+        assert_eq!(a.locals, b.locals);
+        a.pose();
+        b.pose();
+        assert_eq!(a.locals, b.locals);
+        assert_eq!(x(&a), blended);
     }
 
     #[test]

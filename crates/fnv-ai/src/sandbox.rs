@@ -293,7 +293,7 @@ pub struct Schedule {
 }
 
 fn setting(game: &Game, name: &str, default: f32) -> f32 {
-    game.world.forms.setting_f32(name).unwrap_or(default)
+    game.world.setting_f32(name).unwrap_or(default)
 }
 
 fn sandbox_default(name: &str) -> f64 {
@@ -362,6 +362,9 @@ fn hdist(a: [f32; 3], b: [f32; 3]) -> f32 {
 fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
     hdist(a, b).hypot(a[2] - b[2])
 }
+
+/// An object of a sandbox's area: the reference, its position and its heading.
+type Object = (FormId, [f32; 3], f32);
 
 impl Sandbox {
     /// The sandbox of `actor` under `def`, starting at `at` (where the actor arrived).
@@ -496,30 +499,40 @@ impl Sandbox {
     /// flagged Ignored By Sandbox (XIBS: Nipton's captives' restraint markers, #7351;
     /// `fnv_sim::refs::PlacedRef::ignored_by_sandbox`). None while the actor is in another
     /// space than the area's: the area's coordinates mean nothing there (#5543).
-    fn objects(&self, game: &Game, held: &Held, eligibility: &Eligibility, at: Place) -> Vec<(FormId, [f32; 3], f32)> {
+    /// Second: the pieces of furniture that would have been objects but for XIBS, so the
+    /// log can say why the actor never looked at them (#8893).
+    fn objects(&self, game: &Game, held: &Held, eligibility: &Eligibility, at: Place) -> (Vec<Object>, Vec<FormId>) {
         if at.space != self.centre.space {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let refs = game.world.placed;
         let cells: Vec<FormId> = if self.radius.is_infinite() {
             // The whole cell: the centre's own, as before #5543.
-            let Some(cell) = goal::cell_of_place(refs, &self.centre) else { return Vec::new() };
+            let Some(cell) = goal::cell_of_place(refs, &self.centre) else { return (Vec::new(), Vec::new()) };
             refs.by_cell.get(&cell).into_iter().flatten().copied().collect()
         } else {
             crate::errand::cells_around(game, self.centre, self.radius)
         };
-        cells
+        let mut ignored = Vec::new();
+        let objects = cells
             .into_iter()
             .filter(|r| self.failed_objects.get(r).is_none_or(|f| game.time >= f.retry_at) && held.open(game, eligibility, *r))
             .filter_map(|r| {
                 let p = refs.get(r)?;
-                if p.ignored_by_sandbox {
+                let near = self.radius.is_infinite() || hdist(p.pos, self.centre.pos) <= self.radius;
+                if !(near && goal::on_reachable_floor(self.radius, p.pos[2] - at.pos[2]) && game.present(r)) {
                     return None;
                 }
-                let near = self.radius.is_infinite() || hdist(p.pos, self.centre.pos) <= self.radius;
-                (near && goal::on_reachable_floor(self.radius, p.pos[2] - at.pos[2]) && game.present(r)).then_some((r, p.pos, p.rot[2]))
+                if p.ignored_by_sandbox {
+                    if game.data.furniture.contains_key(&p.base) {
+                        ignored.push(r);
+                    }
+                    return None;
+                }
+                Some((r, p.pos, p.rot[2]))
             })
-            .collect()
+            .collect();
+        (objects, ignored)
     }
 
     /// A spot of the navmesh to wander to: a triangle of the actor's walkable area
@@ -618,7 +631,8 @@ impl Sandbox {
         let (hour, days) = cal.map_or((12.0, 0.0), |c| (c.hour, c.days_passed));
         let data = game.data;
         let refs = game.world.placed;
-        let objects = self.objects(game, held, eligibility, at);
+        let (objects, ignored) = self.objects(game, held, eligibility, at);
+        eligibility.note_ignored_by_sandbox(actor, ignored);
         // Of the seats and beds only: the idle markers are in the same list.
         let excluded = eligibility.excluded_casual(game, actor, objects.iter().map(|o| o.0));
         let flags = |r: FormId| refs.get(r).filter(|_| !excluded.contains(&r)).and_then(|p| data.furniture.get(&p.base)).copied();

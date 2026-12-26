@@ -72,7 +72,9 @@
 //! [hypothesis, docs/spec-notes/explosion-effects.md §7, refraction.md §6]. It is drawn after the opaque pass from Bevy's copy of it (the
 //! view transmission texture, as the water is), writes no depth, so the flames and smoke
 //! inside a fireball's shell still show, and draws nothing into the depth-only passes
-//! (shadows). Particles and other blended shapes are drawn later and are not bent.
+//! (shadows). Particles and other blended shapes are drawn later and are not bent. It is
+//! drawn after the water, from a copy taken once the water is drawn, so it bends the water
+//! instead of taking it away ([`refracts_after_water`], #8959).
 //!
 //! Fire refraction: a refracting shape with the Fire Refraction flag as well
 //! (`nif_spawn::fire_period`) moves its bend: its normal map is read scrolled up its
@@ -630,8 +632,23 @@ pub fn set_rtgi_surface_weather(enabled: bool) {
     let _ = RTGI_WEATHER.set(enabled);
 }
 
+static SURFACE_WEATHER_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Leave the surface weather code out of every pipeline specialized from now on: the run's
+/// graphics driver is known to hang with it (nvforever mesh_blend_rule.rs).
+pub fn refuse_surface_weather() {
+    SURFACE_WEATHER_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Select wet ground independently after the material has chosen its bounce path.
 pub fn surface_weather_opt_in(descriptor: &mut RenderPipelineDescriptor) {
+    surface_weather_def(descriptor, SURFACE_WEATHER_REFUSED.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+fn surface_weather_def(descriptor: &mut RenderPipelineDescriptor, refused: bool) {
+    if refused {
+        return;
+    }
     if descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE")) {
         return;
     }
@@ -946,7 +963,8 @@ pub struct NifSurface {
     pub fire_period: f32,
     /// Unlit emissive rules: x 1 skips the image-space scale; y holds each light channel
     /// to that value on the soft path (0: no hold); z 1: the vertex colours are display
-    /// values, made linear per fragment (`nif_spawn::unlit_vertex_colors`); w 1 marks a lit
+    /// values, made linear per fragment (`nif_spawn::unlit_vertex_colors`), z 2 the same of an
+    /// additive shape, by the power [`add_display`] takes back (#9699); w 1 marks a lit
     /// material shaded from an authored set (`crate::authored::AUTHORED_MARK`, #2981), 0
     /// otherwise.
     /// Zero keeps the default [hypothesis, nif.md §6 "Unlit shapes that are pictures, and
@@ -1106,6 +1124,11 @@ pub struct NifSurface {
     /// True for body/hand skin shapes (`nif_spawn::is_body_skin_shape`), packed into
     /// `NifSurfaceUniform.terrain.w` so body skin keeps anatomical muscle relief and grain.
     pub skin_body: bool,
+    /// The material of [`TransmissionAnchor`]: it reads the frame's copy only to keep it,
+    /// draws nothing, and so is not one of the refracting shapes that read the copy taken
+    /// after the water ([`refracts_after_water`]); nor does it, alone before them, make
+    /// them a copy of their own (`transmission_reader_draws_nothing`).
+    pub transmission_anchor: bool,
 }
 
 /// What a blended shape's solid core ([`NifSurface::solid_core`]) is made from: its base
@@ -1327,6 +1350,7 @@ impl Default for NifSurface {
             hair: false,
             outfit_kind: 0.0,
             skin_body: false,
+            transmission_anchor: false,
         }
     }
 }
@@ -1422,6 +1446,14 @@ fn terrain_layer_def(descriptor: &mut RenderPipelineDescriptor) {
 impl MaterialExtension for NifSurface {
     fn fragment_shader() -> ShaderRef {
         "embedded://nvf_assets/nif_material.wesl".into()
+    }
+
+    fn reads_view_transmission_texture_after_readers(&self) -> bool {
+        refracts_after_water(self)
+    }
+
+    fn transmission_reader_draws_nothing(&self) -> bool {
+        self.transmission_anchor
     }
 
     fn deferred_fragment_shader() -> ShaderRef {
@@ -1592,6 +1624,21 @@ impl MaterialExtension for NifSurface {
         blended_discard(descriptor, key.mesh_key);
         Ok(())
     }
+}
+
+/// Whether a shape reads the copy of the frame taken after the water and the other readers
+/// of the first copy have drawn (module notes, "Refraction", #8959): every refracting shape
+/// but [`TransmissionAnchor`]'s. The water and the refracting shapes are all drawn after the
+/// opaque pass from Bevy's copy of it, back to front; with one copy for all, a refracting
+/// shape drawn after a water surface repainted the pixels in front of it with the frame
+/// without the water (a gas trap's 245-unit blob over Vault 92's flooded corridor took the
+/// water away tile by tile as the camera moved). Drawn last from a second copy, it bends the
+/// water with the rest. The anchor, always in view, draws nothing: it is marked so
+/// (`transmission_reader_draws_nothing`), and the transmissive pass makes the second copy
+/// only when a reader before the refracting shapes draws something (the water). Heat haze
+/// or an explosion without water in view keeps one copy [engineering choice].
+pub fn refracts_after_water(surface: &NifSurface) -> bool {
+    surface.refract && !surface.transmission_anchor
 }
 
 /// The pipeline of a refracting shape (module notes, "Refraction"): in the main pass the
@@ -2038,6 +2085,16 @@ pub struct TransmissionAnchor;
 /// doors places' slot C layers (32, 33; nvforever `place_layers.rs`) [design, #5771].
 const ANCHOR_LAYERS: usize = 34;
 
+/// The material of [`TransmissionAnchor`]: opaque and reading the texture (specular
+/// transmission), so in the transmissive phase; the refraction pipeline writes no depth, and
+/// every fragment would fall below the cut.
+fn anchor_material() -> NifMaterial {
+    NifMaterial {
+        base: StandardMaterial { base_color: Color::NONE, unlit: true, specular_transmission: 1.0, ..default() },
+        extension: NifSurface { refract: true, alpha_cut: 1.0, transmission_anchor: true, ..default() },
+    }
+}
+
 fn spawn_transmission_anchor(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<NifMaterial>>) {
     use bevy::asset::RenderAssetUsages;
     use bevy::mesh::PrimitiveTopology;
@@ -2045,13 +2102,7 @@ fn spawn_transmission_anchor(mut commands: Commands, mut meshes: ResMut<Assets<M
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32; 3]; 3])
         .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0f32, 0.0, 1.0]; 3])
         .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0f32; 2]; 3]);
-    // Opaque and reading the texture (specular transmission), so in the transmissive
-    // phase; the refraction pipeline writes no depth, and every fragment would fall below
-    // the cut.
-    let material = NifMaterial {
-        base: StandardMaterial { base_color: Color::NONE, unlit: true, specular_transmission: 1.0, ..default() },
-        extension: NifSurface { refract: true, alpha_cut: 1.0, ..default() },
-    };
+    let material = anchor_material();
     commands.spawn((
         Name::new("Transmission anchor"),
         TransmissionAnchor,
@@ -2177,6 +2228,39 @@ fn see_through_casts_no_shadow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #8959: the gas of Vault 92's fire gas traps (`trapgasfire01.nif`, `RefractGas:0`:
+    /// BSShaderPPLightingProperty flags 0x82018100, Refraction and Fire Refraction,
+    /// strength 0.03, fire period 10, no NiAlphaProperty) reads the copy taken after the
+    /// water; the water and the anchor read the first copy.
+    #[test]
+    fn refracting_gas_reads_the_copy_taken_after_the_water() {
+        use bevy::pbr::Material;
+        let flags = 0x8201_8100;
+        assert!(crate::nif_spawn::refracts(flags));
+        let mut gas = NifMaterial::default();
+        crate::nif_spawn::refraction_material(&mut gas, 0.03, crate::nif_spawn::fire_period(flags, Some(10)));
+        assert!(gas.extension.fire_period > 0.0);
+        assert!(matches!(gas.base.alpha_mode, AlphaMode::Opaque) && !gas.extension.depth_write);
+        assert!(gas.reads_view_transmission_texture(), "drawn from the frame's copy");
+        assert!(refracts_after_water(&gas.extension));
+        assert!(gas.reads_view_transmission_texture_after_readers(), "from the copy taken after the water");
+        // The anchor reads the copy but draws nothing: with the first readers.
+        let anchor = anchor_material();
+        assert!(anchor.reads_view_transmission_texture());
+        assert!(!anchor.reads_view_transmission_texture_after_readers());
+        // It draws nothing, so with only it before them the refracting shapes share its
+        // copy (heat haze or an explosion without water: no second copy).
+        assert!(anchor.transmission_reader_draws_nothing());
+        assert!(!gas.transmission_reader_draws_nothing());
+        // A reader that is not a NIF refracting shape (the water is a material of its own,
+        // nvforever water.rs, and keeps the trait's default): with the first readers.
+        let water = StandardMaterial { specular_transmission: 1.0, ..default() };
+        assert!(water.reads_view_transmission_texture() && !water.reads_view_transmission_texture_after_readers());
+        assert!(!water.transmission_reader_draws_nothing());
+        // A shape that does not refract reads no copy at all.
+        assert!(!NifMaterial::default().reads_view_transmission_texture_after_readers());
+    }
 
     #[test]
     fn nif_motion_prepass_preserves_targets_alpha_and_first_person_depth() {
@@ -2336,6 +2420,17 @@ mod tests {
         let before = prepass.clone();
         surface_weather_opt_in(&mut prepass);
         assert_eq!(prepass, before);
+    }
+
+    /// On a driver known to hang with it, no pipeline gets the surface weather code.
+    #[test]
+    fn a_refused_driver_gets_no_surface_weather() {
+        let mut d = main_pipeline(1, None);
+        let before = d.clone();
+        surface_weather_def(&mut d, true);
+        assert_eq!(d, before);
+        surface_weather_def(&mut d, false);
+        assert_ne!(d, before);
     }
 
     #[test]

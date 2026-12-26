@@ -290,6 +290,9 @@ pub(crate) struct VehicleBody {
     pending_torques: Vec<[f32; 3]>,
     /// A co-op guest's stand-in for the host's vehicle ([`PhysWorld::set_vehicle_proxy_pose`]).
     proxy: bool,
+    /// Reference colliders that belong to this vehicle (its VATS box): its own wheel and
+    /// height rays pass through them ([`PhysWorld::set_vehicle_own_refs`]).
+    own_refs: BTreeSet<u32>,
 }
 
 fn finite3(v: [f32; 3]) -> bool {
@@ -447,6 +450,7 @@ impl PhysWorld {
                 pending_forces: Vec::new(),
                 pending_torques: Vec::new(),
                 proxy: false,
+                own_refs: BTreeSet::new(),
             },
         );
         Ok(())
@@ -778,6 +782,17 @@ impl PhysWorld {
         }
     }
 
+    /// Mark reference colliders as part of this vehicle, so its wheel and height rays skip
+    /// them (a VATS box around it would otherwise be the "ground" its wheels stand on).
+    /// False: no such vehicle.
+    pub fn set_vehicle_own_refs(&mut self, vehicle_id: u32, refs: impl IntoIterator<Item = u32>) -> bool {
+        let Some(v) = self.vehicles.get_mut(&vehicle_id) else {
+            return false;
+        };
+        v.own_refs = refs.into_iter().collect();
+        true
+    }
+
     pub fn set_vehicle_occupants(&mut self, vehicle_id: u32, occupants: impl IntoIterator<Item = u32>) -> bool {
         let Some(v) = self.vehicles.get_mut(&vehicle_id) else {
             return false;
@@ -1090,6 +1105,7 @@ impl PhysWorld {
                 filter.exclude.push(Key::Character(*occ));
                 filter.exclude.push(Key::Actor(*occ));
             }
+            filter.exclude.extend(self.vehicles.get(&vid).into_iter().flat_map(|v| v.own_refs.iter().map(|r| Key::Ref(*r))));
 
             // Cast wheel rays (read-only borrow of self via Queries).
             let mut wheel_hits: Vec<Option<crate::world::RayHit>> = Vec::with_capacity(wheels.len());
@@ -1857,6 +1873,74 @@ mod tests {
         let anchors = w.vehicle_ground_anchors(&[9, 10]);
         assert_eq!(anchors.len(), 2);
         assert!(anchors.iter().all(|a| (a[0] - 700.0).abs() < 1.0));
+    }
+
+    /// A closed box mesh centred on `c`, as large as the renderer's VATS box.
+    fn box_mesh(c: [f32; 3]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+        let side = |bit: usize, half: f32| if bit == 0 { -half } else { half };
+        let verts = (0..8).map(|i| [c[0] + side(i & 1, 48.0), c[1] + side(i & 2, 90.0), c[2] + side(i & 4, 28.0)]).collect();
+        let faces = vec![
+            [0, 2, 1], [1, 2, 3], [4, 5, 6], [5, 7, 6], [0, 1, 4], [1, 5, 4],
+            [2, 6, 3], [3, 6, 7], [0, 4, 2], [2, 4, 6], [1, 3, 5], [3, 7, 5],
+        ];
+        (verts, faces)
+    }
+
+    #[test]
+    fn a_vats_box_around_a_vehicle_neither_moves_it_nor_hides_from_rays() {
+        // The same buggy bare, and with a box that follows it as the renderer moves it (every
+        // 4 units): it must come to rest at the same place, turned the same way.
+        const BOX: u32 = 0x7E90_0001;
+        let yaw = 0.55f32;
+        let run = |boxed: bool| {
+            let mut w = flat_ground_world();
+            w.add_vehicle(
+                9,
+                VehicleSpawnSpec {
+                    drive_kind: DriveKind::Wheeled,
+                    mass: 900.0,
+                    half_extents: [42.0, 84.0, 14.0],
+                    com_offset: [0.0, 0.0, -10.0],
+                    wheels: buggy_wheels(),
+                    tuning: VehicleTuning::default(),
+                    position: [0.0, 0.0, 60.0],
+                    rotation: [0.0, 0.0, (yaw * 0.5).sin(), (yaw * 0.5).cos()],
+                },
+            )
+            .unwrap();
+            let mut at = [0.0, 0.0, 60.0];
+            let place = |w: &mut PhysWorld, at: [f32; 3]| {
+                let (v, f) = box_mesh(at);
+                assert!(w.add_query_trimesh(BOX, &v, &f));
+                assert!(w.set_vehicle_own_refs(9, [BOX]));
+                w.update_queries();
+            };
+            if boxed {
+                place(&mut w, at);
+            }
+            for _ in 0..300 {
+                w.step();
+                let pos = w.vehicle_state(9).unwrap().pos;
+                if boxed && (0..3).map(|i| (pos[i] - at[i]).powi(2)).sum::<f32>() > 16.0 {
+                    at = pos;
+                    place(&mut w, at);
+                }
+            }
+            let end = w.vehicle_state(9).unwrap();
+            if boxed {
+                let past_it = Filter::excluding(Key::Ref(9));
+                let hit = w.queries().ray([end.pos[0], end.pos[1], end.pos[2] + 300.0], [0.0, 0.0, -1.0], 600.0, &past_it);
+                assert!(matches!(hit.map(|h| h.owner), Some(Owner::Ref { form_id: BOX, .. })), "VATS still finds the box");
+            }
+            end
+        };
+        let (bare, boxed) = (run(false), run(true));
+        for i in 0..3 {
+            assert!((boxed.pos[i] - bare.pos[i]).abs() < 1.0, "the box moved it: {:?}, bare {:?}", boxed.pos, bare.pos);
+        }
+        for i in 0..4 {
+            assert!((boxed.rot[i] - bare.rot[i]).abs() < 0.01, "the box turned it: {:?}, bare {:?}", boxed.rot, bare.rot);
+        }
     }
 
     #[test]

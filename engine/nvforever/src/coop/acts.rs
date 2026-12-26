@@ -34,6 +34,8 @@ pub(super) struct NpcActs {
     limped: u16,
     /// Its hit reactions.
     reacted: u16,
+    /// Its deaths of a blow.
+    died: u16,
 }
 
 impl NpcActs {
@@ -223,7 +225,7 @@ impl CopyActs {
             }
             What::Reload { round } => self.waiting.push_back(Waiting { count: 0, since: now, did: Did::Reload(round) }),
             // States ([`CopyMoves`], [`remote_limps`]), and what is not its combat's to play.
-            What::Moves { .. } | What::Limps { .. } | What::Reacts { .. } => {}
+            What::Moves { .. } | What::Limps { .. } | What::Reacts { .. } | What::Dies { .. } => {}
         }
     }
 
@@ -379,6 +381,112 @@ fn reactions_due(coop: &mut Coop, now: f32, here: impl Fn(u32) -> bool) -> Vec<(
         due.len() == was && now - heard < WAIT
     });
     due
+}
+
+/// The blow one of the host's NPCs died of, as a guest was told it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Killed {
+    /// When it was told (seconds of `Time`).
+    pub at: f32,
+    /// Where it struck, as [`nvf_play::combat::ActorHit::location`].
+    pub location: i32,
+    pub point: [f32; 3],
+    pub dv: [f32; 3],
+}
+
+/// How long the shove waits for the copy's body to fall (seconds) [design: the death itself
+/// goes on the reliable stream, a few packets behind at most].
+const SHOVE_WAIT: f32 = 2.0;
+
+/// How long after a kill was told it is told once more (seconds) [design: past a short burst
+/// of loss, and soon enough for the body still falling]. A guest takes one of the two.
+const KILL_AGAIN: f32 = 0.15;
+
+/// The host's: each of its NPCs a blow killed goes to the guests, with the shove the body took
+/// this frame. A player's stand-in does not: its own game says how that player is.
+pub(super) fn kills_out(time: Res<Time>, mut coop: ResMut<Coop>, mut hits: MessageReader<nvf_play::combat::ActorHit>, mut pushes: MessageReader<nvf_play::combat::ActorPush>) {
+    if !coop.is_host() || coop.peers.is_empty() {
+        hits.clear();
+        pushes.clear();
+        if !coop.kills_again.is_empty() {
+            coop.kills_again.clear();
+        }
+        return;
+    }
+    let coop = &mut *coop;
+    let now = time.elapsed_secs();
+    let again = coop.kills_again.extract_if(.., |(_, at)| now - *at >= KILL_AGAIN).map(|(a, _)| a);
+    coop.repl.npc_acts.extend(again);
+    let mut shoves: HashMap<u32, ([f32; 3], [f32; 3], f32)> = HashMap::new();
+    for p in pushes.read() {
+        // A shotgun's pellets shove together, in the middle of where they struck: the harder
+        // a pellet's shove, the nearer to it.
+        let (point, dv, sum) = shoves.entry(p.form_id).or_insert((p.point, [0.0; 3], 0.0));
+        let hard = Vec3::from_array(p.dv).length();
+        *sum += hard;
+        let share = if *sum > 0.0 { hard / *sum } else { 0.0 };
+        *point = std::array::from_fn(|i| point[i] + (p.point[i] - point[i]) * share);
+        *dv = std::array::from_fn(|i| dv[i] + p.dv[i]);
+    }
+    for h in hits.read().filter(|h| h.died && !h.knocked_out) {
+        if coop.peers.values().any(|p| p.actor.is_some_and(|a| a.0 == h.form_id)) {
+            continue;
+        }
+        // Killed once, whatever hits it again in this frame.
+        let Some((point, dv)) = shoves.remove(&h.form_id).map(|(point, dv, _)| (point, dv)).or_else(|| (h.location >= 0).then_some(([0.0; 3], [0.0; 3]))) else { continue };
+        let n = coop.npc_attacks.entry(h.form_id).or_default();
+        n.died = n.died.wrapping_add(1);
+        let what = What::Dies {
+            location: u8::try_from(h.location).ok().filter(|l| *l <= nvf_coop::acts::LOCATION_LAST),
+            // Whole units; a shove past the wire's range is as good as at its end.
+            point: point.map(|v| v.round() as i32),
+            dv: dv.map(|v| v.round() as i16),
+        };
+        let act = Act { who: Who::Npc(h.form_id), count: n.died, what };
+        coop.repl.npc_acts.push(act);
+        coop.kills_again.push((act, now));
+    }
+}
+
+/// A guest's: which bodies its own shots shove as they lie here (knocked down). The host's
+/// word of the kill has that same shove in it.
+pub(super) fn own_shoves(time: Res<Time>, mut coop: ResMut<Coop>, phys: Option<Res<nvf_play::phys::PhysState>>, mut pushes: MessageReader<nvf_play::combat::ActorPush>) {
+    if coop.is_host() {
+        pushes.clear();
+        return;
+    }
+    let now = time.elapsed_secs();
+    for p in pushes.read() {
+        if phys.as_deref().is_some_and(|w| w.world.ragdoll_nodes(p.form_id).is_some()) {
+            coop.shoved.insert(p.form_id, now);
+        }
+    }
+    if !coop.shoved.is_empty() {
+        coop.shoved.retain(|_, at| now - *at < SHOVE_WAIT);
+    }
+}
+
+/// A guest's: a body the host's blow threw is shoved here too, once it falls as a ragdoll.
+pub(super) fn kill_shoves(time: Res<Time>, mut coop: ResMut<Coop>, script: Option<Res<nvf_play::script::ScriptState>>, phys: Option<Res<nvf_play::phys::PhysState>>, mut out: MessageWriter<nvf_play::combat::ActorPush>) {
+    if coop.killed.is_empty() {
+        return;
+    }
+    let now = time.elapsed_secs();
+    let Coop { killed, shoved, .. } = &mut *coop;
+    let falls = |r: u32| {
+        let dead = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_dead(FormId(r)));
+        dead && phys.as_deref().is_some_and(|p| p.world.ragdoll_nodes(r).is_some())
+    };
+    killed.retain(|&form_id, k| {
+        if !falls(form_id) {
+            return now - k.at < SHOVE_WAIT;
+        }
+        // Not a second time by the shot that shoved it here.
+        if k.dv != [0.0; 3] && !shoved.contains_key(&form_id) {
+            out.write(nvf_play::combat::ActorPush { form_id, point: k.point, dv: k.dv });
+        }
+        false
+    });
 }
 
 /// Who limps here by another game's word (`limping.rs`): on a guest the host's NPCs it told
@@ -857,5 +965,72 @@ mod tests {
         app.update();
         // One that said nothing is left to this game's own limbs.
         assert_eq!(app.world().resource::<RemoteLimps>().0, HashMap::from([(9, true), (11, false), (PUPPET_REF + 3, true)]), "9 was told just now, 11 too long ago");
+    }
+
+    /// #6406: a kill goes out once, with where the blow struck and the shove of all of it; a
+    /// player's stand-in, a knockout and a hit that did not kill do not.
+    #[test]
+    fn the_host_tells_the_blow_that_killed() {
+        use nvf_play::combat::{ActorHit, ActorPush};
+        let mut app = App::new();
+        app.init_resource::<Time>().add_message::<ActorHit>().add_message::<ActorPush>().add_systems(Update, kills_out);
+        let mut coop = Coop::new("Host".into());
+        coop.host_local(None).expect("a loopback lobby");
+        coop.peers.insert(2, Peer { actor: Some(FormId(0x00AB_0001)), ..Default::default() });
+        app.insert_resource(coop);
+        let hit = |form_id, location, died, knocked_out| ActorHit { form_id, died, knocked_out, location, crippled: false, part_crippled: false, torso_crippled: false, by: None, share: 1.0, guard_broken: false, weapon: None };
+        for h in [hit(7, 1, true, false), hit(8, 3, false, false), hit(9, 0, true, true), hit(0x00AB_0001, 0, true, false), hit(10, 20, true, false)] {
+            app.world_mut().write_message(h);
+        }
+        for dv in [[100.4, 0.0, 50.0], [99.8, 0.0, 1.0e9]] {
+            app.world_mut().write_message(ActorPush { form_id: 7, point: [1.2, -2.0, 3.0], dv });
+        }
+        // Two pellets, one three times as hard: a quarter of the way to the weaker one's place.
+        app.world_mut().write_message(ActorPush { form_id: 10, point: [0.0; 3], dv: [30.0, 0.0, 0.0] });
+        app.world_mut().write_message(ActorPush { form_id: 10, point: [40.0, 0.0, 0.0], dv: [10.0, 0.0, 0.0] });
+        app.update();
+        let told: Vec<_> = app.world().resource::<Coop>().repl.npc_acts.iter().map(|a| (a.who, a.count, a.what)).collect();
+        assert_eq!(
+            told,
+            [
+                (Who::Npc(7), 1, What::Dies { location: Some(1), point: [1, -2, 3], dv: [200, 0, i16::MAX] }),
+                (Who::Npc(10), 1, What::Dies { location: None, point: [10, 0, 0], dv: [40, 0, 0] }),
+            ]
+        );
+    }
+
+    /// A kill is told once more a moment later, the same act, and then no more.
+    #[test]
+    fn a_kill_is_told_again_once() {
+        use nvf_play::combat::{ActorHit, ActorPush};
+        let mut app = App::new();
+        app.init_resource::<Time>().add_message::<ActorHit>().add_message::<ActorPush>().add_systems(Update, kills_out);
+        let mut coop = Coop::new("Host".into());
+        coop.host_local(None).expect("a loopback lobby");
+        coop.peers.insert(2, Peer::default());
+        let act = Act { who: Who::Npc(7), count: 1, what: What::Dies { location: Some(1), point: [0; 3], dv: [9, 0, 0] } };
+        coop.kills_again = vec![(act, 0.0)];
+        app.insert_resource(coop);
+        app.update();
+        assert!(app.world().resource::<Coop>().repl.npc_acts.is_empty());
+        app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(KILL_AGAIN * 2.0));
+        app.update();
+        app.update();
+        assert_eq!(app.world().resource::<Coop>().repl.npc_acts, [act]);
+    }
+
+    /// A shove whose body never falls here is let go.
+    #[test]
+    fn a_shove_waits_for_its_body_and_not_for_long() {
+        use nvf_play::combat::ActorPush;
+        let mut app = App::new();
+        app.init_resource::<Time>().add_message::<ActorPush>().add_systems(Update, kill_shoves);
+        let mut coop = Coop::new("Guest".into());
+        let killed = |at| Killed { at, location: 1, point: [0.0; 3], dv: [9.0, 0.0, 0.0] };
+        coop.killed = [(7, killed(0.0)), (8, killed(-SHOVE_WAIT))].into();
+        app.insert_resource(coop);
+        app.update();
+        assert!(app.world().resource::<Coop>().killed.keys().eq([&7]));
+        assert!(app.world().resource::<Messages<ActorPush>>().is_empty());
     }
 }

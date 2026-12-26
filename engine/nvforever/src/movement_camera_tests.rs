@@ -54,6 +54,28 @@ fn node(name: u32, children: &[u32], z: f32) -> Vec<u8> {
 }
 
 fn clip(target: &str) -> Vec<u8> {
+    let mut interpolator = Vec::new();
+    floats(&mut interpolator, &[0.0, 0.0, 70.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+    words(&mut interpolator, &[u32::MAX]); // static transform, no key data
+    nif(&[("NiControllerSequence", sequence()), ("NiTransformInterpolator", interpolator)], &["OwnedOverlay", target])
+}
+
+/// A looping clip that swings the arms' node half a unit aside and back, as the pistol's
+/// walk moves it.
+fn arms_bob_clip() -> Vec<u8> {
+    let mut interpolator = Vec::new();
+    floats(&mut interpolator, &[0.0, 0.0, 60.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+    words(&mut interpolator, &[2]); // the key data's block
+    let mut data = Vec::new();
+    words(&mut data, &[0, 3, 1]); // no rotation keys; three translation keys, linear
+    floats(&mut data, &[0.0, 0.0, 0.0, 60.0, 0.35, 0.5, 0.0, 60.0, 0.7, 0.0, 0.0, 60.0]);
+    words(&mut data, &[0]); // no scale keys
+    nif(&[("NiControllerSequence", sequence()), ("NiTransformInterpolator", interpolator), ("NiTransformData", data)], &["OwnedOverlay", "Bip01 Translate"])
+}
+
+/// A 0.7 s looping sequence with one track, on the node of string 1 by the interpolator of
+/// block 1.
+fn sequence() -> Vec<u8> {
     let mut sequence = Vec::new();
     words(&mut sequence, &[0, 1, 1, 1, u32::MAX]); // name, count, growth, interpolator, controller
     sequence.push(50); // priority
@@ -63,10 +85,7 @@ fn clip(target: &str) -> Vec<u8> {
     floats(&mut sequence, &[1.0, 0.0, 0.7]);
     words(&mut sequence, &[u32::MAX, u32::MAX]); // manager, accumulation root
     sequence.extend(0u16.to_le_bytes());
-    let mut interpolator = Vec::new();
-    floats(&mut interpolator, &[0.0, 0.0, 70.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
-    words(&mut interpolator, &[u32::MAX]); // static transform, no key data
-    nif(&[("NiControllerSequence", sequence), ("NiTransformInterpolator", interpolator)], &["OwnedOverlay", target])
+    sequence
 }
 
 fn plugin() -> Vec<u8> {
@@ -97,6 +116,11 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::walking_on(None)
+    }
+
+    /// The fixture with `walk` as the unarmed forward movement clip, walking and running.
+    fn walking_on(walk: Option<Vec<u8>>) -> Self {
         use crate::outfits::tests::{asset_fixture, empty_world_data, OTHER};
         use crate::residents::{Clock, Residents};
         let (mut app, files) = asset_fixture();
@@ -109,6 +133,12 @@ impl Fixture {
         std::fs::write(dir.join("meshes/OwnedThird.kf"), clip("Root")).unwrap();
         // The standing idle both rigs play by themselves (on the weapon's node only).
         std::fs::write(dir.join("meshes/mtidle.kf"), clip("Weapon")).unwrap();
+        if let Some(walk) = walk {
+            std::fs::create_dir_all(dir.join("meshes/locomotion")).unwrap();
+            for name in ["mtforward.kf", "mtfastforward.kf"] {
+                std::fs::write(dir.join("meshes/locomotion").join(name), &walk).unwrap();
+            }
+        }
         app.insert_resource(nvf_assets::GameData::new(Arc::new(fnv_vfs::Vfs::open(dir, &[]).unwrap()), old.schema.clone()));
 
         let plugins = Box::leak(vec![fnv_esm::Plugin::parse(&plugin(), "OwnedCamera.esm".into()).unwrap()].into_boxed_slice());
@@ -473,4 +503,57 @@ fn advanced_movement_switched_off_leaves_the_arms_and_the_view_to_the_clips() {
     }
     let from = exact_from.expect("switched off, the arms and the view end exactly as the clips put them");
     assert!(from < 300 + 600, "within ten seconds of the switch: frame {from}");
+}
+
+/// Four seconds forward: how far the arms' node goes from side to side and up and down over
+/// the last two, and the plain bob's deepest and widest.
+fn arms_range_walking(f: &mut Fixture) -> (Vec2, Vec2) {
+    let (mut lo, mut hi) = (Vec3::MAX, Vec3::MIN);
+    for k in 0..240 {
+        f.forward();
+        f.frame(1.0 / 60.0);
+        if k >= 120 {
+            let at = arms_and_eye(f).0.translation;
+            (lo, hi) = (lo.min(at), hi.max(at));
+        }
+    }
+    let range = hi - lo;
+    (Vec2::new(range.x, range.z), f.app.world().resource::<PlayerBody>().motion.plain_bob.peak)
+}
+
+#[test]
+fn with_weapon_inertia_off_the_arms_bob_where_the_walk_leaves_them_still() {
+    // #9603: a two-handed weapon's `mt` walk moves the root alone.
+    let mut f = Fixture::walking_on(Some(clip("Root")));
+    advanced_movement(&mut f, false);
+    let (range, _) = arms_range_walking(&mut f);
+    assert!(range.x > 0.4 && range.y > 0.3, "the arms swing and dip: {range}");
+    // Standing again they are exactly the clips'.
+    f.app.world_mut().resource_mut::<MoveIntent>().forward = 0.0;
+    for _ in 0..180 {
+        f.frame(1.0 / 60.0);
+    }
+    assert_eq!(arms_and_eye(&f).0, Transform::from_xyz(0.0, 0.0, 60.0));
+    // The Global Toggle does not reach Weapon Inertia (#9744), so off alone it brings no
+    // plain bob either.
+    let mut f = Fixture::walking_on(Some(clip("Root")));
+    advanced_movement(&mut f, true);
+    f.app.world_mut().resource_mut::<nvf_play::inertia::MovementInertia>().advanced = false;
+    assert_eq!(arms_range_walking(&mut f).1, Vec2::ZERO);
+}
+
+#[test]
+fn the_plain_bob_never_adds_to_a_clips_bob_or_to_weapon_inertia() {
+    // The pistol's walk swings the arms by itself: its half unit, no more.
+    let mut f = Fixture::walking_on(Some(arms_bob_clip()));
+    advanced_movement(&mut f, false);
+    let (range, plain) = arms_range_walking(&mut f);
+    assert!((range.x - 0.5).abs() < 0.05 && range.y < 1e-3, "the clip's own swing once: {range}");
+    assert!(plain.max_element() < 0.02, "nothing on top: {plain}");
+    // With the row on the sway bobs, not this one.
+    let mut f = Fixture::walking_on(Some(clip("Root")));
+    advanced_movement(&mut f, true);
+    let (range, plain) = arms_range_walking(&mut f);
+    assert!(range.y > 0.1, "Weapon Inertia bobs: {range}");
+    assert_eq!(plain, Vec2::ZERO);
 }

@@ -1161,6 +1161,8 @@ pub(crate) fn boundary(game: &mut fnv_game::Game<'_>, written: &mut Written) {
     if game.ui_files.is_none() {
         return;
     }
+    // `screen()` in the menus' units from the first line on: this frame's was written for the HUD (#9909).
+    fnv_game::ui_loading::raise_menu_screen(game, fnv_game::game::menus::DIALOGUE);
     if game.ui_tree.menu(DIALOG_MENU).is_none() && !written.build_asked {
         written.build_asked = true;
         // Scripts run: the pause and main menus are not up.
@@ -2336,6 +2338,30 @@ mod tests {
         game.menu = Some(fnv_game::game::menus::MESSAGE);
         game.dialogue_transition();
         assert_eq!(f(&game.ui_tree, DIALOG_MENU, "_DialogVisible"), 0.0);
+    }
+
+    /// #9909: the conversation starts after the frame's write for the HUD: `screen()` is in the
+    /// menus' units as the menu is built and published, and the HUD's again when it ends at once.
+    #[test]
+    fn a_conversation_starting_in_mid_frame_has_screen_in_the_menus_units() {
+        use fnv_game::ui_loading::{MenuScreen, ScreenView};
+        let mut state = crate::script::ScriptState::over_no_plugins();
+        let game = &mut state.rt.as_mut().unwrap().game;
+        game.ui_files = Some(Box::new(MemSource::default()));
+        game.ui_tree = menu();
+        let hud = ScreenView { width: 2400.0, height: 1350.0, converter: 1.875 };
+        let menu = ScreenView { width: 1706.0, height: 960.0, converter: 1.5 };
+        hud.write(&mut game.ui_tree);
+        game.ui_extra.menu_screen = Some(MenuScreen { menu, hud, menus: vec![fnv_game::game::menus::DIALOGUE], over_hud: false });
+        let mut written = fresh();
+        let height = |game: &fnv_game::Game<'_>| num(&game.ui_tree, game.ui_tree.screen(), "height");
+        boundary(game, &mut written);
+        assert_eq!(height(game), 1350.0, "no conversation: nothing to do");
+        game.dialogue = Some(fnv_game::dialogue::Conversation { actor: fnv_sim::FormId(0x14), through: None, line: None, choices: Vec::new(), topic_list: false, lines: 1, then: None, ending: false });
+        boundary(game, &mut written);
+        assert_eq!(height(game), 960.0);
+        assert!(game.end_dialogue());
+        assert_eq!(height(game), 1350.0);
     }
 
     #[test]

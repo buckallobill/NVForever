@@ -1204,6 +1204,19 @@ every mark's `x` and `visible` under `compass_window/*:k/*:m`.]
   the font (`tiles::draw::FontKit::prompt_name_height`). [hypothesis: that the original
   wraps the name at the tile's `wrapwidth` and writes that height; observer check
   6229-long-prompt-name-height]
+- [observed: Vanilla UI Plus 9.48, `menus\prefabs\vui+\hudcenteredtext.xml` and
+  `orphancontrol.xml`, which Clean Vanilla HUD's `hudtemplates.xml` includes too] A mod may
+  make the centred text template a rect whose name, and a copy of the verb's row over it,
+  are tiles of its own inside. The name's `y` is worked out from its own `height`, the
+  verb's from its row's, and the name's `wrapwidth` from the heights of two hidden copies of
+  the text at different wrap widths. [design, #8916] So a text inside a code-made copy (not
+  the copy itself) gets its measured `height` like an injected one, unless its file gives
+  one or a tile above it clips; the measures are repeated in the same frame, up to six
+  times, until nothing changes, as one text's size sets another's wrap width
+  (`FontKit::settle_copy_texts`). Without it the name stood its whole height too low, the
+  verb on top of it, and a name that fits one line was wrapped in two. The stock templates
+  have no texts inside a text, so nothing changes for them. [hypothesis] That the original
+  writes these heights is read from the file, which could not place its texts otherwise.
 - [design] `engine/nvf-play/src/tiles.rs` supplies the latest `HudView` shares and
   `CompassView` marks, current weapon/ammo, accumulated radiation actor value and
   existing activation prompt. Drawing systems are unchanged; snapshots gathered
@@ -1729,19 +1742,35 @@ width, height, alpha, visible, depth); hud_jip for the strings, §14.2]
   `HUDMainMenu/InfoWrap/Info/visible`) therefore
   persist across steady frames while still updating on resolution or UI-scale changes.
 - [design] **Suppression of hand-built prompt and crosshair**: in `reticle::draw`, the
-  hand-built crosshair prompt is suppressed whenever `hud_info_suppressed` sees `Info` or
+  hand-built crosshair prompt is suppressed whenever `hud_info_hide` sees `Info` or
   `InfoWrap` hidden (`visible == 0` while `HUDMainMenu` is visible, or `alpha <= 0`) or
-  moved outside the virtual viewport (`tile_hidden_or_offscreen`), and the hand-built
-  crosshair is suppressed whenever `hud_reticle_suppressed` sees `ReticleCenter` hidden or
-  offscreen. Unmodded vanilla installs leave both tiles visible and onscreen, so vanilla
+  moved outside the virtual viewport (`tile_hide`), and the hand-built
+  crosshair is suppressed whenever `hud_reticle_hide` sees `ReticleCenter` hidden or
+  offscreen, or the crosshair's picture in it, `ReticleCenter/reticle_center` (#9910): JAM's
+  crosshair hides that copy and not the rect, and stood beside NVForever's own [documented: issue
+  #9910, the reporter's reading of the mod's script and of their screen; not run by us]. The
+  picture's place counts from `ReticleCenter`'s, so a small negative `x` or `y` is still on the
+  screen. The rect's `visible` 0 counts only while the HUD's root shows and not while aiming:
+  the engine writes it itself then (§14.1, #7741). The picture's `visible` the engine never
+  writes, its own hides being the root's and the rect's, so a 0 there is a script's and always
+  counts, while aiming and with the root hidden too. Unmodded vanilla installs leave both tiles visible and onscreen, so vanilla
   rendering is unchanged.
-- [design] **Thresholds in `hud_info_suppressed`**: when screen dimensions are unavailable,
-  both `tile_hidden_or_offscreen` and `hud_info_suppressed` fall back to a `1707 × 960`
+- [design] **Thresholds in `hud_info_hide`**: when screen dimensions are unavailable,
+  both `tile_hide` and `hud_info_hide` fall back to a `1707 × 960`
   virtual viewport (16:9 at 960 interface units high). As defense-in-depth for scripts that
   push `Info`'s caption children (`justify_center_text:2`, `justify_center_hotrect`) far
-  offscreen rather than moving `Info` itself, `hud_info_suppressed` also treats child
+  offscreen rather than moving `Info` itself, `hud_info_hide` also treats child
   positions outside a `±1000` margin (`x <= -1000`, `x >= view_w + 1000`, `y <= -1000`, or
   `y >= 1960` at the 960-unit reference height) as suppressed.
+- [design, #9003, #9933] **What the log says of it.** `prompt: hidden: <tile> has <trait>` and
+  `crosshair: hidden: … <tile> has <trait>` name the tile and the trait that took the
+  prompt or the crosshair away. Each tile a mod puts into the HUD has a line when its state
+  changes, looked at every two seconds while the HUD shows and at most six times a tile:
+  `tiles: HUD mod tile <path>: drawn`, or `…: not drawn:` with the first of these that
+  holds: `visible` 0 on it or a tile above it, nothing shown inside it, `alpha` 0, no size,
+  off the screen (`nvf-play` `tiles::hud_mod_states`). [observed: JIP Companions Command &
+  Control, `menus\prefabs\jazzisparis\ccchud.xml`] A mod's tile may be hidden by its own
+  file until it has something to show, so a count of 0 drawn is not a fault by itself.
 - [design] **Why `HardcoreMode` is the model to follow**: on `main`,
   `crates/fnv-game/src/ui_hud.rs` already writes the `HardcoreMode` need-word `string`
   traits (`Dehydration`, `Hunger`, `Sleep`, `Rads`, `LMBs`) only on change via

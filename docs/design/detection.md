@@ -537,3 +537,42 @@ under the world's C: not heard` and `… is heard again` as it changes, and `sou
 summary: …` at the end. Checks: `fnv_game::detection` test
 `a_louder_world_covers_the_targets_noise`, `nvf_play::sound_cover` tests, smoke
 `sneak-sound-cover`.
+
+## 12. Co-op guests: the host's word (#8176, 2026-12-15)
+
+A co-op guest's game draws the host's actors with their AI off (the host runs the world,
+nvforever `coop::follow_npcs`), and an actor whose AI is off detects no one (§3, SetActorsAI
+[documented: GECK wiki SetActorsAI]). So a guest measured nothing of its own player: its
+sneak word was always `[HIDDEN]`, a foe fighting it included, and every hit it made
+crouched was a sneak critical, which the host then applied [observed: player report
+R-XBCEVNCY, #8176: a guest's log with `hud: sneak [HIDDEN]` on every press, a hostile in
+range, and no `detection:` or `alert:` line]. The host does measure each guest's stand-in
+(its actor, measured as its own player is, the guest's sneaking with it).
+
+Built [design]:
+- **The host** sends each guest, four times a second, what its actors know of that guest's
+  stand-in (`fnv_game::Game::sneak_seen`): the first actor fighting it, the first searching
+  for it, and those with it in their Detected band, by the same rules as the player's own
+  word (`fights_player`, `searches_for_player`, `player_detectors_for_sneak`: companions,
+  the dead and the players themselves left out; one searching for a cloaked player it
+  detects counts as detecting alone, #9881). It goes on the optional sneak lane
+  (`nvf_coop::sneak`, feature 8176; docs/design/coop-net-core.md, "The sneak lane"), to that
+  guest alone. Log: `co-op: player N is [WORD] to the host's actors (...)` when it changes.
+- **The guest** keeps the newest view heard within 1 s (`Game::coop_sneak`, nvforever
+  `coop::sneak`). Its sneak word (`nvf_play::hud::sneak_why`) reads it
+  (`Game::player_sneak_seen`), and so do its sneak attacks
+  (`Game::sees_player_for_sneak_attack`): no sneak attack on an actor that has it
+  Detected, nor on one fighting it, whatever that one's band. Log: `detection: the player is
+  [WORD] (the host's word: ...)` when it changes.
+- **Nothing heard** (before the first view, the host lost, a host without the lane): every
+  one of the host's actors hostile to the players (`Game::coop_hostile`, the compass's mark)
+  counts as searching for the guest and seeing it, so `[CAUTION]` and no sneak attack on
+  them; with none, `[HIDDEN]`. The guest cannot measure, so it does not claim to be hidden
+  from a foe it cannot vouch for.
+- Single player and the host are as before: the same functions read their own measure.
+
+Not built: the other readings of the player's detection on a guest (a script's GetDetected
+on the player, say) still read the guest's own, empty, measure. Checks: `fnv_game` `coop_sneak` tests,
+`nvf_play::combat` test `a_guests_sneak_attacks_go_by_the_hosts_word`, `nvf_coop` `sneak`
+tests and `the_sneak_view_goes_to_its_own_guest_on_the_negotiated_lane_only`, nvforever
+`coop::sneak` tests.

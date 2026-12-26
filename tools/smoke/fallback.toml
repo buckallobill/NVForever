@@ -58,6 +58,17 @@ scenarios = [
 ]
 
 [[rule]]
+name = "launcher-look"
+always = true
+why = "#6949: the launcher's styles and button pictures. No scenario starts the launcher, so none tests these files: the launcher's own tests do. A change selects the crate's baseline, as it would without this rule."
+paths = [
+  "crates/nvf-launcher/src/app/parts.rs", "crates/nvf-launcher/src/app/styles.rs", "crates/nvf-launcher/src/blend.rs",
+  "crates/nvf-launcher/src/button_look.rs", "crates/nvf-launcher/src/skin.rs", "crates/nvf-launcher/src/skin_geometry.rs",
+  "crates/nvf-launcher/src/skin_paint.rs",
+]
+scenarios = ["settings-launcher-menu"]
+
+[[rule]]
 name = "vendored-rapier"
 why = "vendor/rapier3d is the physics engine of crates/fnv-phys (the root [patch.crates-io])."
 paths = ["vendor/rapier3d/"]
@@ -91,6 +102,10 @@ baseline = ["bsa-check-shipped", "damaged-archive-stops-start"]
 
 [[crate]]
 dir = "crates/fnv-codemod"
+baseline = ["codemod-hello"]
+
+[[crate]]
+dir = "crates/fnv-codemod-wit"
 baseline = ["codemod-hello"]
 
 [[crate]]
@@ -148,6 +163,10 @@ baseline = ["nav-walks", "shoot-bottles", "ragdoll-floats"]
 [[crate]]
 dir = "crates/fnv-save"
 baseline = ["save-write", "save-load", "walkthrough-roundtrip"]
+
+[[crate]]
+dir = "crates/fnv-save-convert"
+baseline = ["save-write", "save-load"]
 
 [[crate]]
 dir = "crates/fnv-script"

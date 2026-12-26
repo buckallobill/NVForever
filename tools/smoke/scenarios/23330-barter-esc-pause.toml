@@ -1,0 +1,19 @@
+[[scenario]]
+name = "barter-esc-pause"
+source = "#8995 (owner request): Esc in a barter menu over a conversation opens the pause menu over both; Continue goes back to the barter, the conversation still under it; X still closes the barter and the conversation goes on"
+note = "Chet's barter from his dialogue, as the barter scenario opens it; no barter aid, so the menu stays open for the real keys: Esc pauses, Esc resumes, X exits, then the talk aid leaves. The player is given 100 caps as in barter. Chet's three greeting lines and the \"for sale\" answer take about 22 s, so the barter opens 36-45 s into the run (measured 2026-12-22 with games beside it and alone); the keys come after that"
+areas = ["barter", "menus"]
+paths = ["engine/nvf-play/src/menu.rs", "engine/nvf-play/src/pause.rs", "engine/nvf-play/src/pause/menu_tests.rs", "engine/nvf-play/src/dialogue.rs"]
+env = { NVF_PLAY_TEST_TALK = "10:GSChetRef=for sale|leave", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_GIVE = "0000000F:100", NVF_PLAY_TEST_KEYS = "52:esc,55:esc,58:x" }
+args = ["--cell", "GSGeneralStore", "--play", "--no-voice"]
+run_seconds = 72
+order = [[
+  "menu: a script opens the barter menu with 0x00104C79",
+  { re = 'pause menu: open over the barter menu, ".*" (merchant|player) list, rows \d+\|\d+', label = "Esc pauses over the barter" },
+  { re = 'pause menu: back to the barter menu, ".*" (merchant|player) list, rows \d+\|\d+', label = "Continue goes back to it" },
+  "menu: close",
+  "Goodbye.",
+]]
+expect = [
+  { text = "menu: close", count = 1, label = "only X closed the barter" },
+]

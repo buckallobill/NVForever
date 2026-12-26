@@ -113,7 +113,7 @@ impl<T> PathBox<T> {
                 }
                 ui.horizontal(|ui| {
                     let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if ui.button("OK").clicked() || enter {
+                    if ui.add(theme::button(theme::Kind::Regular, "OK")).clicked() || enter {
                         match check(&self.text, self.kind) {
                             Ok(path) => answer = Answer::Path(path),
                             Err(why) => {
@@ -122,7 +122,7 @@ impl<T> PathBox<T> {
                             }
                         }
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.add(theme::button(theme::Kind::Regular, "Cancel")).clicked() {
                         answer = Answer::Cancel;
                     }
                 });

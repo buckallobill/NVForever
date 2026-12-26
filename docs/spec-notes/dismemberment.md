@@ -609,6 +609,30 @@ The engine (`engine/nvforever/src/dismember.rs`) [design]:
   placed the model in the bone's axes plus the blood offset, and its leg bits started under
   the floor.
 - **Severed blood**: a spurt of the severable impact data set at the cut.
+- **The blood follows the stump (#9455).** In the original's data the offset is the
+  "translation of the blood spurt relative to the Target Bone" [documented: GECK wiki Body
+  Part], and the limb blood spray's emitter is not over in an instant: it gives birth to
+  150 to 210 particles a second until 3 s [observed: `bloodspraylimb01.nif`,
+  particles.md §6.6]. Here the emitters stood still where the part had been, so a super
+  mutant's neck wound spurted in the air while his body fell away [observed: the owner,
+  2026-12-21, NVForever]. Now:
+  - the particle systems and add-on nodes of the explosion's model and of the blood
+    impacts' models emit from the stump's bone, from the spot and at the angle they started
+    at relative to it, for as long as they did before (the explosion's clip, the impact's
+    effect duration) [hypothesis: that the original attaches them, and that the spray turns
+    with the bone: observer check 9455-blood-follows-the-stump];
+  - the particles given off stay in the world, a trail behind a falling wound
+    [hypothesis: as every moving emitter's, particles.md §2; the same check];
+  - the bone is the gore bone of an exploded part (its bodies stay jointed to the
+    body, §6), and for a severed part the body's first bone above the cut, since the
+    part's own bones leave with it [design];
+  - the models themselves (the burst), the sounds, the decals and the thrown pieces are
+    one-off and stay where they went off [design];
+  - a part an OnLoad block takes as its place loads ("Dressing a room", #9164) has no
+    stump to bleed from: that body has lain there, and only its stains show [design].
+
+  Code: `dismember.rs` `stump_node`, `ExplosionFx::stump` / `ImpactFx::stump`, `shot_fx.rs`
+  `bleed_from`.
 
 ## 6. Gore pieces [design]
 

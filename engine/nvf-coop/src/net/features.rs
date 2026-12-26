@@ -10,7 +10,12 @@ pub(super) const GUEST_PLACE: u32 = 5942;
 pub(super) const RESTART: u32 = 5908;
 pub(super) const PARTY_GUEST_MENU: u32 = 8122;
 pub(super) const ITEM_USE: u32 = 7758;
+pub(super) const SNEAK: u32 = 8176;
 pub(super) const CHAT: u32 = 8124;
+/// Early quest completion rewards (#8652): host-only [`super::Msg::RewardEarly`] on the
+/// kind-32 lane, sent in three copies so guests get quest XP/caps at once, and the award
+/// number on the reliable [`crate::progress::Progress::Reward`] that pays the rest.
+pub(super) const REWARD_EARLY: u32 = 8652;
 /// Real-time V.A.T.S. and its co-op style lock (#5257).
 const VATS_STYLE_LOCK: u32 = 5257;
 /// What an attack or a reload was (#6398, [`crate::acts`]). A peer without it plays plain ones.
@@ -18,6 +23,16 @@ pub(super) const ACTS: u32 = 6398;
 /// Code-mod vehicles run by the host (#8855, [`crate::vehicle_net`]). A peer without it keeps
 /// its own copies, as before.
 pub(super) const VEHICLES: u32 = 8855;
+/// The host's actors' stealth fields and script shaders (#9147, [`crate::stealth`]): host to
+/// guest only. A guest without it draws them from its own game, as before.
+pub(super) const STEALTH: u32 = 9147;
+/// A terminal's lockout (#9277): [`super::Msg::Lockout`], a terminal reference on the lane.
+/// Optional: a build without it is told of no lockout and tells none, so its own terminals
+/// stay as they are, as before [design].
+pub(super) const LOCKOUT: u32 = 9277;
+/// The host's out-cold and compass-hidden actors (#9276, [`crate::out_cold`]): host to
+/// guest only. A guest without it draws them from its own game, as before.
+pub(super) const OUT_COLD: u32 = 9276;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
 const _: () = assert!(LOCAL.len() <= LIMIT);
@@ -53,7 +68,12 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         CHAT => Some("Co-op Chat"),
         8167 => Some("Party Host Busy"),
         VEHICLES => Some("Shared Mod Vehicles"),
+        REWARD_EARLY => Some("Early Quest Rewards"),
         VATS_STYLE_LOCK => Some("V.A.T.S. Style Lock"),
+        SNEAK => Some("Guest Sneak"),
+        STEALTH => Some("Stealth Fields"),
+        LOCKOUT => Some("Terminal Lockout"),
+        OUT_COLD => Some("Out-Cold Actors"),
         _ => None,
     }
 }
@@ -98,6 +118,10 @@ impl Offer {
         }
         let features = self.features.iter().copied().filter(|f| guest.features.contains(f)).collect();
         Ok(Self { cores: self.cores, features })
+    }
+
+    pub(super) fn ids(&self) -> Vec<u32> {
+        self.features.iter().map(|f| f.id).collect()
     }
 
     pub(super) fn has(&self, id: u32) -> bool {
@@ -160,6 +184,14 @@ impl Offer {
 
     pub(crate) fn without_item_use(&mut self) {
         self.features.retain(|f| f.id != ITEM_USE);
+    }
+
+    pub(crate) fn without_sneak(&mut self) {
+        self.features.retain(|f| f.id != SNEAK);
+    }
+
+    pub(crate) fn without_reward_early(&mut self) {
+        self.features.retain(|f| f.id != REWARD_EARLY);
     }
 
     pub(crate) fn without_feature(&mut self, id: u32) {

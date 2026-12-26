@@ -24,6 +24,8 @@ struct RenderedVehicle {
     parts: BTreeMap<String, (Entity, Transform)>,
     ref_id: u32,
     last_collider_pos: [f32; 3],
+    /// The body its VATS box was last told to belong to: in co-op a vehicle gets a new one.
+    box_of: Option<u32>,
 }
 
 fn vehicle_collider_box(center: [f32; 3]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
@@ -184,7 +186,13 @@ pub fn drive_vehicles(
                     ..default()
                 });
                 let e = commands
-                    .spawn((Mesh3d(mesh_h), MeshMaterial3d(mat_h), tf, Visibility::Visible))
+                    .spawn((
+                        Mesh3d(mesh_h),
+                        MeshMaterial3d(mat_h),
+                        tf,
+                        Visibility::Visible,
+                        crate::place_layers::InCurrentPlace,
+                    ))
                     .id();
                 (e, BTreeMap::new())
             };
@@ -192,7 +200,10 @@ pub fn drive_vehicles(
             state.next_ref_seq = state.next_ref_seq.wrapping_add(1);
             if let Some(phys) = phys.as_deref_mut() {
                 let (verts, indices) = vehicle_collider_box(item.pos);
-                phys.world.add_static_trimesh(ref_id, &verts, &indices);
+                // For queries only, and not ground to the vehicle's own wheels: it would stand
+                // on the box and rise with it as the box follows.
+                phys.world.add_query_trimesh(ref_id, &verts, &indices);
+                phys.world.set_vehicle_own_refs(item.phys_id, [ref_id]);
                 phys.world.update_queries();
             }
             if let Some(p4b) = p4b.as_deref() {
@@ -207,6 +218,7 @@ pub fn drive_vehicles(
                     parts,
                     ref_id,
                     last_collider_pos: item.pos,
+                    box_of: None,
                 },
             );
         }
@@ -222,10 +234,14 @@ pub fn drive_vehicles(
                 if let Some(phys) = phys.as_deref_mut() {
                     phys.world.remove_ref(rv.ref_id);
                     let (verts, indices) = vehicle_collider_box(item.pos);
-                    phys.world.add_static_trimesh(rv.ref_id, &verts, &indices);
+                    phys.world.add_query_trimesh(rv.ref_id, &verts, &indices);
+                    phys.world.set_vehicle_own_refs(item.phys_id, [rv.ref_id]);
                     phys.world.update_queries();
                 }
                 rv.last_collider_pos = item.pos;
+            }
+            if rv.box_of != Some(item.phys_id) && phys.as_deref_mut().is_some_and(|p| p.world.set_vehicle_own_refs(item.phys_id, [rv.ref_id])) {
+                rv.box_of = Some(item.phys_id);
             }
             if let Ok(mut root_tf) = transforms.get_mut(rv.root) {
                 *root_tf = tf;

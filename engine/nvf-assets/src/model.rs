@@ -4,7 +4,9 @@
 //!
 //! Shapes whose object or ancestors are hidden (flag bit 0), editor markers and helper
 //! geometry (see `Props::is_helper`) are dropped. Skinned shapes are drawn in their bind
-//! pose: their vertices are stored in the shape's own space (docs/spec-notes/nif.md §6).
+//! pose: their vertices are stored in the shape's own space (docs/spec-notes/nif.md §6). A
+//! reference posed from its `XRGD` draws them from its posed bones instead ([`ShapeSkin`],
+//! issue #8961).
 //!
 //! Models with an embedded `Idle` (or, failing that, `SpecialIdle`) sequence also get a
 //! [`Rig`]: their node hierarchy, spawned per reference so the sequence can move nodes
@@ -37,6 +39,8 @@ use std::sync::Arc;
 pub use fnv_world::alt_textures::AltTexture;
 mod attachment;
 pub mod geometry;
+mod posed_skin;
+pub use posed_skin::ShapeSkin;
 pub use attachment::ModelObject;
 
 #[derive(Debug, Clone)]
@@ -75,6 +79,10 @@ pub struct PreparedShape {
     /// The number of its block in the file, the same in every variant of the model
     /// ([`geometry`]).
     pub block: u32,
+    /// A skinned shape's skin and bind-pose mesh, for a reference that poses its bones
+    /// ([`ShapeSkin::posed`], issue #8961); `None` for unskinned shapes and skins whose
+    /// bones are not all nodes of the model.
+    pub skin: Option<Arc<ShapeSkin>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1611,7 +1619,7 @@ const COPLANAR_CELL: f32 = 128.0;
 /// touching more than [`MAX_CELLS`] cells is kept once, by plane alone.
 #[derive(Default)]
 struct CoplanarTriangles {
-    cells: HashMap<(PlaneKey, [i32; 3]), Vec<Extent>>,
+    cells: HashMap<PlaneKey, PlaneCells>,
     large: HashMap<PlaneKey, Vec<Extent>>,
 }
 
@@ -1637,31 +1645,77 @@ fn extents_overlap(a: Extent, b: Extent) -> bool {
     o.min_element() > -0.01 && [o.x, o.y, o.z].iter().filter(|&&v| v > 0.5).count() >= 2
 }
 
+/// Small triangles on one plane. Most planes have only one or a handful.
+/// Keep dense floors and walls indexed by cell, as before.
+enum PlaneCells {
+    One(Extent),
+    Few(Vec<Extent>),
+    Grid(HashMap<[i32; 3], Vec<Extent>>),
+}
+
+impl PlaneCells {
+    fn insert(&mut self, e: Extent) {
+        match self {
+            Self::One(first) => *self = Self::Few(vec![*first, e]),
+            // [design]: up to here a scan is cheaper than a grid. Only speed depends on it.
+            Self::Few(v) if v.len() < 32 => v.push(e),
+            Self::Few(v) => {
+                let mut grid = HashMap::new();
+                for &extent in v.iter().chain(std::iter::once(&e)) {
+                    Self::file(&mut grid, extent);
+                }
+                *self = Self::Grid(grid);
+            }
+            Self::Grid(grid) => Self::file(grid, e),
+        }
+    }
+
+    fn file(grid: &mut HashMap<[i32; 3], Vec<Extent>>, e: Extent) {
+        if let Some(cells) = coplanar_cells(e.0, e.1) {
+            for c in cells {
+                grid.entry(c).or_default().push(e);
+            }
+        }
+    }
+
+    fn overlaps(&self, e: Extent) -> bool {
+        // Overlap tolerates a 0.01 gap. Two small extents just across a cell
+        // boundary still need a common cell. Large queries see the whole plane.
+        let hit = |x: Extent| {
+            extents_overlap(e, x)
+                && ((e.0.max(x.0) / COPLANAR_CELL).floor().as_ivec3().cmple((e.1.min(x.1) / COPLANAR_CELL).floor().as_ivec3()).all()
+                    || coplanar_cells(e.0, e.1).is_none())
+        };
+        match self {
+            Self::One(x) => hit(*x),
+            Self::Few(v) => v.iter().copied().any(hit),
+            Self::Grid(grid) => {
+                let any = |v: &Vec<Extent>| v.iter().any(|&x| extents_overlap(e, x));
+                match coplanar_cells(e.0, e.1) {
+                    Some(mut cells) => cells.any(|c| grid.get(&c).is_some_and(any)),
+                    None => grid.values().any(any),
+                }
+            }
+        }
+    }
+}
+
 impl CoplanarTriangles {
     /// Whether `tri` lies on a triangle taken before: the same plane and extents that
     /// overlap ([`extents_overlap`]).
     fn overlaps(&self, tri: &PlaneTriangle) -> bool {
         let e = (tri.min, tri.max);
-        let hit = |list: Option<&Vec<Extent>>| list.is_some_and(|l| l.iter().any(|&x| extents_overlap(e, x)));
-        if hit(self.large.get(&tri.plane)) {
-            return true;
-        }
-        match coplanar_cells(tri.min, tri.max) {
-            Some(mut cells) => cells.any(|cell| hit(self.cells.get(&(tri.plane, cell)))),
-            // A large triangle: against every filed one of its plane.
-            None => self.cells.iter().any(|((plane, _), l)| *plane == tri.plane && l.iter().any(|&x| extents_overlap(e, x))),
-        }
+        self.large.get(&tri.plane).is_some_and(|v| v.iter().any(|&x| extents_overlap(e, x)))
+            || self.cells.get(&tri.plane).is_some_and(|plane| plane.overlaps(e))
     }
 
     fn extend(&mut self, tris: Vec<PlaneTriangle>) {
         for t in tris {
-            match coplanar_cells(t.min, t.max) {
-                Some(cells) => {
-                    for cell in cells {
-                        self.cells.entry((t.plane, cell)).or_default().push((t.min, t.max));
-                    }
-                }
-                None => self.large.entry(t.plane).or_default().push((t.min, t.max)),
+            let e = (t.min, t.max);
+            if coplanar_cells(t.min, t.max).is_some() {
+                self.cells.entry(t.plane).and_modify(|plane| plane.insert(e)).or_insert(PlaneCells::One(e));
+            } else {
+                self.large.entry(t.plane).or_default().push(e);
             }
         }
     }
@@ -2305,6 +2359,9 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
     out.nodes = nodes;
     out.particles = file.blocks.iter().any(|b| matches!(b.type_name.as_str(), "NiParticleSystem" | "BSStripParticleSystem"));
     let root = objects.iter().find(|o| o.parent.is_none()).map(|r| r.block);
+    // Only a model with Havok bodies can be posed from a reference's `XRGD`
+    // (nvf-play `clutter_pose`): the others keep no CPU copy of their skins (#8961).
+    let has_bodies = file.blocks.iter().any(|b| b.type_name.starts_with("bhkRigidBody"));
     if let Some(r) = root.and_then(|r| by_block.get(&r)) {
         out.root = affine(&r.transform);
     }
@@ -2519,16 +2576,21 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
     let mut swap_of: HashMap<usize, &[Option<String>; 6]> = HashMap::new();
     if !swaps.is_empty() {
         let order = fnv_nif::scene::geometry_order(&objects);
-        let shapes: Vec<(usize, Option<&str>, usize)> =
-            objects.iter().filter(|o| !o.is_node).filter_map(|o| Some((o.block, o.name.as_deref(), *order.get(&o.block)?))).collect();
-        let named: Vec<(Option<&str>, usize)> = shapes.iter().map(|s| (s.1, s.2)).collect();
-        for e in swaps {
-            let to = fnv_world::alt_textures::targets(e, &named);
+        let (blocks, shapes): (Vec<usize>, Vec<fnv_world::alt_textures::ModelShape>) = objects
+            .iter()
+            .filter(|o| !o.is_node)
+            .filter_map(|o| {
+                let props = shape_props(&file, &dec, o, &by_block);
+                let diffuse = props.textures.first().map(String::as_str);
+                Some((o.block, fnv_world::alt_textures::ModelShape::new(o.name.as_deref(), *order.get(&o.block)?, props.skin, diffuse)))
+            })
+            .unzip();
+        for (e, to) in swaps.iter().zip(fnv_world::alt_textures::list_targets(swaps, &shapes)) {
             if to.is_empty() {
                 info!("{path}: texture swap: no shape {:?} (index {}) for texture set {:08X}", e.shape, e.index, e.texture_set);
             }
             for i in to {
-                swap_of.insert(shapes[i].0, &e.textures);
+                swap_of.insert(blocks[i], &e.textures);
             }
         }
     }
@@ -2665,8 +2727,9 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
         }
         if material.extension.env.x > 0.0 && material.extension.env_how.z > 0.5 {
             let over = if matches!(material.base.alpha_mode, AlphaMode::Premultiplied) { "over the blend" } else { "added" };
-            // Glass (blended) is unscaled by default, #2462's line; a window shape drawn
-            // opaque is scaled by the scene light (env_map.rs `EnvAids::light_for`, #6255).
+            // Every window shape is scaled by the scene light by default, glass (#8583) and
+            // opaque ones (#6255); `NVF_PLAY_DEBUG_ENV_LIGHT_WINDOW=off` leaves glass
+            // unscaled, #2462's line (env_map.rs `EnvAids::light_for`).
             let light = match material.extension.env_how.y {
                 y if y > 1.5 => ", by scene light",
                 y if y > 0.5 => ", by received light",
@@ -2694,6 +2757,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
         }
         let material = sink.material(material);
         let cpu = keep_cpu.then(|| Arc::new(mesh.clone()));
+        let posable_skin = skin.as_ref().filter(|_| has_bodies).and_then(|k| ShapeSkin::of(&mesh, &k.bones, &k.inverse_binds, k.weights(), root, &node_index)).map(Arc::new);
         // Ranges into the mesh's triangles: only when `build_mesh` kept every one.
         let drawn = mesh.indices().map_or(0, |i| i.len() / 3);
         let segments = segment_triangles(shape, tris).filter(|_| drawn == tris).unwrap_or_default();
@@ -2757,6 +2821,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
             },
             missing_diffuse,
             block: o.block as u32,
+            skin: posable_skin,
         });
         out.triangles += tris;
     }
@@ -3021,6 +3086,50 @@ mod tests {
         assert_eq!(plane_triangles(&quad(21.6, false), Affine3A::IDENTITY).iter().filter(|tri| large_first.overlaps(tri)).count(), 2, "a small panel on a large one");
     }
 
+    /// Triangles at random on a few planes, few and many to a plane: found where the index
+    /// of every cell of every plane found them, gaps at a cell's edge with them.
+    #[test]
+    fn the_index_by_plane_finds_what_the_index_by_cell_found() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 33) % n
+        };
+        let (mut hits, mut misses, mut grids) = (0, 0, 0);
+        for round in 0..40 {
+            let planes = [1, 3, 40][round % 3];
+            let mut index = CoplanarTriangles::default();
+            let mut cells: HashMap<(PlaneKey, [i32; 3]), Vec<Extent>> = HashMap::new();
+            let mut large: Vec<(PlaneKey, Extent)> = Vec::new();
+            for _ in 0..200 {
+                let size = if below(8) == 0 { 40.0 } else { 1.5 } * COPLANAR_CELL;
+                // Corners near the cells' edges too, some a hair to either side of one.
+                let at = Vec3::new(below(12) as f32, below(12) as f32, 0.0) * 0.5 * COPLANAR_CELL + Vec3::new(below(3) as f32 - 1.0, 0.0, below(3) as f32 - 1.0) * 0.004;
+                let min = at;
+                let max = at + Vec3::new(below(100) as f32 / 100.0 * size, below(100) as f32 / 100.0 * size, 0.0);
+                let tri = PlaneTriangle { plane: [below(planes) as i32, 0, 0, 0], min, max };
+                let e = (min, max);
+                let over = |x: &Extent| extents_overlap(e, *x);
+                let before = large.iter().any(|(p, x)| *p == tri.plane && over(x))
+                    || match coplanar_cells(min, max) {
+                        Some(mut c) => c.any(|c| cells.get(&(tri.plane, c)).is_some_and(|l| l.iter().any(over))),
+                        None => cells.iter().any(|((p, _), l)| *p == tri.plane && l.iter().any(over)),
+                    };
+                assert_eq!(index.overlaps(&tri), before, "{tri:?}");
+                if before { hits += 1 } else { misses += 1 }
+                match coplanar_cells(min, max) {
+                    Some(c) => c.for_each(|c| cells.entry((tri.plane, c)).or_default().push(e)),
+                    None => large.push((tri.plane, e)),
+                }
+                index.extend(vec![tri]);
+            }
+            grids += index.cells.values().filter(|c| matches!(c, PlaneCells::Grid(_))).count();
+        }
+        assert!(hits > 200 && misses > 200 && grids > 5, "{hits} found, {misses} not, {grids} planes by cell");
+    }
+
     /// Only opaque and alpha-tested shapes take the bias (a blended one would move in the
     /// draw order too).
     #[test]
@@ -3152,6 +3261,7 @@ mod tests {
             look: crate::material_anim::Look::stored([0.0; 3], 1.0, 1.0),
             missing_diffuse: None,
             block: 0,
+            skin: None,
         };
         let mut cache = ModelCache::default();
         cache.map.insert("a.nif".into(), Some(Arc::new(PreparedModel { shapes: vec![shape.clone()], ..default() })));
@@ -3189,6 +3299,7 @@ mod tests {
             look: crate::material_anim::Look::stored([0.0; 3], 1.0, 1.0),
             missing_diffuse: None,
             block,
+            skin: None,
         }
     }
 

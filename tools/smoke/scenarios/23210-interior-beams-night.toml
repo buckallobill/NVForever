@@ -1,0 +1,17 @@
+[[scenario]]
+name = "interior-beams-night"
+source = "[design, #4698] High draws no shafts at night in the Saloon"
+areas = ["rendering"]
+paths = ["engine/nvforever/src/room_beam*", "engine/nvforever/src/graphics.rs", "engine/nvforever/src/emittance.rs", "engine/nvforever/src/world.rs", "engine/nvf-assets/src/room_rays.rs"]
+env = { NVF_PLAY_TEST_PIPELINE_LOG = "1", NVF_PLAY_TEST_LOOK = "3:90:0" }
+args = ["--cell", "GSProspectorSaloonInterior", "--play", "--hour", "22", "--pos=100,-480,3456", "--heading", "90", "--no-actors", "--no-voice", "--no-messages", "--size", "1280x720", "--graphics-only", "interior-beams"]
+run_seconds = 14
+expect = [
+  { re = 'loading screen down after .*the start: cells, actors and scripts ready', label = "the interior loaded" },
+  { text = "test aid: look heading 90.0 pitch 0.0", label = "the camera looks toward the daylight test windows" },
+  { re = 'room beam: cell 0x[0-9A-F]+: requested 0 ray cards and 0 shafts', label = "there are no daylight beams at night" },
+]
+forbid = [
+  { re = 'room beam: cell .* requested (?:[1-9]\d* ray cards|\d+ ray cards and [1-9]\d* shafts)', label = "no card or shaft was requested at night" },
+  { re = 'room beam: (both passes drawn|a pipeline failed)|pipeline \d+ asked: room_beam_', label = "no beam pipeline was requested at night" },
+]

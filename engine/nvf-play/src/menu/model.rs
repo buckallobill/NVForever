@@ -902,7 +902,8 @@ pub struct Trade {
     pub hidden: BTreeMap<FormId, i64>,
     /// Other containers whose goods the merchant sells beside its stock ([`owned_stock`],
     /// #6167: owned by an Allow Sell faction of the merchant's, or by the merchant and moved
-    /// there by a script): listed in its column and bought from after the stock. What the player
+    /// there by a script or, #9608, the goods of a shop whose own container is authored
+    /// empty): listed in its column and bought from after the stock. What the player
     /// sells still goes into [`Trade::stock`].
     pub also_from: Vec<FormId>,
     /// One111's value vectors (type 1) of the weapons, by weapon base, as the scripts had
@@ -1335,13 +1336,19 @@ pub fn owned_shop(world: &World<'_>, merchant: FormId) -> Option<FormId> {
 ///   Arsenal moves Mick's chest (`NVDLC05VendorContainerMickAndRalphREF`, owned by
 ///   VFSMick, placed in the holding cell `NVDLC05VendorChestsCell`) to his shop
 ///   [observed: fnvtool on the owner's GunRunnersArsenal.esm, 2026-12-06]. The cell now
-///   is the reference's saved state, so it holds after a save and load.
+///   is the reference's saved state, so it holds after a save and load; or
+/// - owned by the merchant and still where the plugin places them, when the merchant's own
+///   container is authored empty and they respawn ([`stock_authored_empty`], #9608)
+///   [hypothesis: the shop's goods can then only be in what it owns]. So the Sink CIU of Old
+///   World Blues sells `NVDLC03SinkVendorOwnedContainerREF` (0x0100E30D): its merchant
+///   container's base is `Footlocker01Empty` [observed: `fnvtool esm decode` of
+///   OldWorldBlues.esm, #9608].
 ///
-/// A container the merchant owns that is still in its authored cell (Blake's stand
-/// boxes) is not sold from: taking from it stays a theft [hypothesis: maintainer decision
-/// 2026-12-06 on #6193, until question 3 of observer check 6167-allow-sell-containers
-/// answers]. The reach, the merchant's cell, is as for [`owned_loose`] [hypothesis: the
-/// same observer check].
+/// Any other container the merchant owns that is still in its authored cell (Blake's stand
+/// boxes; his merchant container's record lists goods) is not sold from: taking from it
+/// stays a theft [hypothesis: maintainer decision 2026-12-06 on #6193, until question 3 of
+/// observer check 6167-allow-sell-containers answers]. The reach, the merchant's cell, is
+/// as for [`owned_loose`] [hypothesis: the same observer check].
 pub fn owned_stock(world: &World<'_>, merchant: FormId, stock: FormId, factions: &[FormId]) -> Vec<FormId> {
     let placed = world.placed;
     let (cell, base) = match world.peek(merchant) {
@@ -1352,6 +1359,7 @@ pub fn owned_stock(world: &World<'_>, merchant: FormId, stock: FormId, factions:
         },
     };
     let Some(cell) = cell else { return Vec::new() };
+    let empty_stock = stock_authored_empty(world, stock);
     let mut here: Vec<FormId> = placed.by_cell.get(&cell).into_iter().flatten().copied().filter(|&r| world.peek(r).is_none_or(|s| s.cell == Some(cell))).collect();
     world.changed_in_cell(cell, &mut here);
     here.sort();
@@ -1369,10 +1377,20 @@ pub fn owned_stock(world: &World<'_>, merchant: FormId, stock: FormId, factions:
         };
         // Moved: its cell now is not the one the plugin places it in.
         let moved = placed.get(r).is_some_and(|p| p.cell != Some(cell));
-        let sold = owner.is_some_and(|o| factions.contains(&o) || (moved && (o == base || o == merchant)));
+        // In place, but the shop's goods: its merchant container has none of its own (#9608).
+        let shop_goods = empty_stock && world.container_respawns(item);
+        let sold = owner.is_some_and(|o| factions.contains(&o) || ((moved || shop_goods) && (o == base || o == merchant)));
         sold && !gone && world.forms.sig(item) == Some(*b"CONT") && world.is_enabled(r).unwrap_or(false)
     });
     here
+}
+
+/// Whether `stock` is a container whose CONT record lists no items (no CNTO), whatever
+/// scripts or sales have put in the reference since. A merchant without a
+/// merchant container is the other rule's (`owned_shop`, barter-menu.md §5.3).
+fn stock_authored_empty(world: &World<'_>, stock: FormId) -> bool {
+    let base = world.peek(stock).map(|s| s.base).or_else(|| world.placed.get(stock).map(|p| p.base));
+    base.and_then(|b| world.forms.get(b)).is_some_and(|b| matches!(&b.data, BaseData::Container(c) if c.entries.is_empty()))
 }
 
 /// Add `container`'s rows ([`listing`]) to the merchant's column: each to a row of the
@@ -1589,7 +1607,7 @@ impl MenuModel {
             caps,
             discount,
             skill,
-            prices: Prices::from_settings(world.forms),
+            prices: Prices::from_settings(|n| world.setting_f32(n)),
             offered: [BTreeMap::new(), BTreeMap::new()],
             purse: [0, 0],
             balance: 0,
@@ -1641,6 +1659,28 @@ impl MenuModel {
     #[cfg(test)]
     pub(crate) fn test_empty(mode: Mode) -> MenuModel {
         Self::empty(mode, String::new())
+    }
+
+    /// Where the menu stands, for the log of the pause menu opened over it and gone back from
+    /// (`crate::pause::OverMenu`, #8995): the list with the keys, each list's selected and
+    /// first drawn row (merchant or container | player), the "How many?" prompt and the
+    /// barter's units put up. `"Refrigerator" container list, rows 2|0, first 0|0`.
+    pub fn at(&self) -> String {
+        let barter = matches!(self.mode, Mode::Barter(_));
+        let focus = match (self.focus, barter) {
+            (Side::Player, _) => "player",
+            (Side::Container, true) => "merchant",
+            (Side::Container, false) => "container",
+        };
+        let mut out = format!("\"{}\" {focus} list, rows {}|{}, first {}|{}", self.title, self.selected[0], self.selected[1], self.scroll[0], self.scroll[1]);
+        if let Some(q) = &self.quantity {
+            out.push_str(&format!(", How many? {} of {}", q.amount, q.max));
+        }
+        if let Some(t) = &self.trade {
+            let [theirs, ours] = &t.offered;
+            out.push_str(&format!(", offered {}|{}", theirs.values().sum::<i32>(), ours.values().sum::<i32>()));
+        }
+        out
     }
 
     /// Test-only empty inventory model for unit tests without a synthetic player plugin.
@@ -1926,6 +1966,16 @@ impl MenuModel {
         sort_by_tag: bool,
         add_icons: bool,
         mut resolve: impl FnMut(FormId) -> Option<fnv_game::ui_ysi::YsiItemDisplay>,
+    ) {
+        self.apply_ysi_options_dyn(sort_by_tag, add_icons, &mut resolve);
+    }
+
+    #[inline(never)]
+    fn apply_ysi_options_dyn(
+        &mut self,
+        sort_by_tag: bool,
+        add_icons: bool,
+        resolve: &mut dyn FnMut(FormId) -> Option<fnv_game::ui_ysi::YsiItemDisplay>,
     ) {
         self.ysi_icons = add_icons;
         let has_ysi_cats = self.mode == Mode::Inventory && !self.ysi_categories.categories.is_empty();
@@ -3277,7 +3327,7 @@ pub fn report_trade_progress_fixture(step: usize) -> MenuModel {
         caps: FormId(44),
         discount: 0,
         skill: 50.0,
-        prices: Prices::from_settings(&FormStore::default()),
+        prices: Prices::from_settings(|_| None),
         offered: Default::default(),
         purse: [100; 2],
         balance: 0,

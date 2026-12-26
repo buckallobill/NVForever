@@ -1575,7 +1575,7 @@ it adds:
 | run speed | 344 units/s | [observed: §6.3; `fMoveBaseSpeed × fMoveRunMult` would be 308] |
 | run by default, Shift walks | | [observed: Always Run is on in the owner's game and the Run control is bound to left Shift, §6.3] |
 | Caps Lock toggles Always Run (then Shift runs), Ctrl toggles sneaking, Q toggles Auto Move | since 2026-10-09 | [observed: the owner's control map binds Always Run, Crouch/Sneak and Auto Move to these keys; sneaking toggles (mv_values); that Shift runs with Always Run off and that Forward/Back end Auto Move is hypothesis] (docs/design/layer4-play.md §6, input audit) |
-| sneaking speed | 197.7/344 of the speed otherwise | [observed running forward, mv_values §6.3; walking and other directions hypothesis]; the capsule and the eye stay as standing (see capsule height) |
+| sneaking speed | 197.7/344 of the speed otherwise, times `fMoveSneakMult` / 0.57 when a plugin or a script changes it (#9723) | [observed running forward, mv_values §6.3; walking and other directions, and that the speed follows the setting in proportion, hypothesis]; the capsule and the eye stay as standing (see capsule height) |
 | backwards at 0.79 of the forward speed (`BACK_SPEED_FRACTION`); sideways and diagonals at the forward speed, diagonals not faster | | [observed: backwards 272.8 against 344, §6.3; sideways and diagonals hypothesis] |
 | eye height above the feet | 112 units | [hypothesis: placeholder for a standing human at about 70 units per metre] |
 | the player reference's z rotation is its compass heading in radians | written to the simulation each frame | [hypothesis: door teleport markers' rotations are read the same way] |
@@ -1787,6 +1787,11 @@ and back again they rise by 2.8 within a step, which matches the band shift but 
 timing in game is not observed. Open: what places an arrival inside the band (−0.18 …
 +0.35), and the in-game rest band of a standing player over time.
 
+
+Other actors are no floor for a script's arrival: `PhysState::arrive_player` leaves out
+every actor's capsule and hit volume (`no_actors`), so a `SetPos` into a creature's body
+leaves the player at the asked place instead of on top of it, and a ghosted (`SetGhost 1`)
+or `tcl` actor never lifts the player either [design, #9267].
 ### 6.3 The player measured in game (`mv_trial`, unattended)
 
 Capture `tools/capture/jobs/mv_trial.steps.json` (2026-10-08, save `nvfdoc`: a level-1
@@ -2829,7 +2834,8 @@ Rules (`nvf_play::player::safe`) [hypothesis unless tagged otherwise]:
   nothing, the start moves to that spot, with a warning naming both positions (the far
   above ray stays for exterior starts under the terrain; indoors it would land on a roof).
 - **Door destination** with nothing under it (checked once after each `Travel` into an
-  interior): moved the same way.
+  interior): moved the same way. A co-op guest put beside the host goes to the host's spot
+  first, when that has a floor (`player::beside`, #9549) [design].
 - **Fall** (`interior_net`): feet more than **800 units** below the lowest bound of the
   cell's static collision (`PhysWorld::fixed_bounds`) [engineering choice, like the
   exterior's 1,000] → back to where the character last stood (if it can still stand

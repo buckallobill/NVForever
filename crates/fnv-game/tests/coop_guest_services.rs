@@ -76,6 +76,20 @@ const TIMER_SCRIPT: u32 = 0x924;
 /// The talk quest's script: variables only.
 const TALK_SCRIPT: u32 = 0x925;
 const IMPLANT_PERK: u32 = 0x940;
+/// The clinic's topic that asks which implant: a line with no script whose choice is the implant (a
+/// clinic doctor's implant menu, #9275).
+const T_BUY_IMPLANT: u32 = 0x93F;
+const I_BUY_IMPLANT: u32 = 0xA10;
+/// A casino's weapon check at the door (the Tops greeter's lines, `fnv_game::coop_services`): the
+/// line activates a frisking trigger whose script puts the player's weapons into a locker and
+/// gives them back from it. Shaped like the masters' check; written for the test.
+const T_CHECK: u32 = 0x94A;
+const I_CHECK: u32 = 0xA11;
+const FRISK_SCRIPT: u32 = 0x926;
+const FRISK: u32 = 0x950;
+const LOCKER: u32 = 0x951;
+const FRISK_REF: u32 = 0x322;
+const LOCKER_REF: u32 = 0x321;
 
 /// The doctor's own script, shaped like the masters' doctors': a line sets Variable01, and the
 /// script sets the quest's stage that heals. Every script here is written for the test.
@@ -141,6 +155,17 @@ StartQuest TTimerQ
 const START_STORY_SRC: &str = "SetActorValue Variable01 1
 StartQuest TStoryQ
 ";
+const FRISK_SRC: &str = "scn TFriskScript
+begin OnActivate
+  if IsActionRef player == 1
+    player.RemoveAllTypedItems TLockerREF 1 0 40
+  else
+    TLockerREF.RemoveAllItems player
+  endif
+end
+";
+const CHECK_SRC: &str = "TFriskREF.Activate player 1
+";
 const STORY_VAR_SRC: &str = "player.RemoveItem TCash 10
 SetActorValue Variable01 1
 set TStoryQ.seen to 1
@@ -159,6 +184,8 @@ impl Env for Names {
             "tclinictalk" => Some(FormInfo { form: TALK_QUEST, sig: *b"QUST" }),
             "ttimerq" => Some(FormInfo { form: TIMER_QUEST, sig: *b"QUST" }),
             "timplant" => Some(FormInfo { form: IMPLANT_PERK, sig: *b"PERK" }),
+            "tfriskref" => Some(FormInfo { form: FRISK_REF, sig: *b"REFR" }),
+            "tlockerref" => Some(FormInfo { form: LOCKER_REF, sig: *b"REFR" }),
             _ => None,
         }
     }
@@ -167,7 +194,7 @@ impl Env for Names {
             DOC_QUEST | STORY_QUEST | TALK_QUEST | TIMER_QUEST => Some(FormInfo { form, sig: *b"QUST" }),
             IMPLANT_PERK => Some(FormInfo { form, sig: *b"PERK" }),
             CASH => Some(FormInfo { form, sig: *b"MISC" }),
-            0x14 => Some(FormInfo { form, sig: *b"REFR" }),
+            0x14 | FRISK_REF | LOCKER_REF => Some(FormInfo { form, sig: *b"REFR" }),
             _ => None,
         }
     }
@@ -179,6 +206,8 @@ impl Env for Names {
             TIMER_QUEST => Some("TTimerQ".to_string()),
             IMPLANT_PERK => Some("TImplant".to_string()),
             CASH => Some("TCash".to_string()),
+            FRISK_REF => Some("TFriskREF".to_string()),
+            LOCKER_REF => Some("TLockerREF".to_string()),
             _ => None,
         }
     }
@@ -278,6 +307,7 @@ fn plugin(table: &FunctionTable) -> Vec<u8> {
         record(b"SCPT", 0, VARSET_SCRIPT, &[vec![sub(b"EDID", z("TVarSetScript"))], unit(table, 0, VARSET_SRC)].concat()),
         record(b"SCPT", 0, TALK_SCRIPT, &[vec![sub(b"EDID", z("TClinicTalkScript"))], unit(table, 1, TALK_SRC)].concat()),
         record(b"SCPT", 0, TIMER_SCRIPT, &[vec![sub(b"EDID", z("TTimerScript"))], unit(table, 1, TIMER_SRC)].concat()),
+        record(b"SCPT", 0, FRISK_SCRIPT, &[vec![sub(b"EDID", z("TFriskScript"))], unit(table, 0, FRISK_SRC)].concat()),
     ]
     .concat();
     let quests = [
@@ -296,7 +326,7 @@ fn plugin(table: &FunctionTable) -> Vec<u8> {
     ]
     .concat();
     let dial = [
-        topic(GREETING, "GREETING", topic_type::TOPIC, 0, info(table, I_HELLO, 0, "Welcome", &[T_SELL, T_HEAL, T_RADS, T_REPAIR, T_STORY, T_WOUNDED, T_IMPLANT, T_START_STORY, T_STORY_VAR], None)),
+        topic(GREETING, "GREETING", topic_type::TOPIC, 0, info(table, I_HELLO, 0, "Welcome", &[T_SELL, T_HEAL, T_RADS, T_REPAIR, T_STORY, T_WOUNDED, T_IMPLANT, T_START_STORY, T_STORY_VAR, T_BUY_IMPLANT, T_CHECK], None)),
         topic(GOODBYE, "GOODBYE", topic_type::CONVERSATION, 0, info(table, I_BYE, info_flag::GOODBYE, "Take care", &[], None)),
         topic(T_HEAL, "TestHeal", topic_type::TOPIC, 0, info(table, I_HEAL, 0, "Hold still", &[], Some(HEAL_SRC))),
         topic(T_RADS, "TestRads", topic_type::TOPIC, 0, info(table, I_RADS, 0, "Drink this", &[], Some(RADS_SRC))),
@@ -311,13 +341,24 @@ fn plugin(table: &FunctionTable) -> Vec<u8> {
         topic(T_WOUNDED, "TestWounded", topic_type::TOPIC, 0, info(table, I_WOUNDED, 0, "Let me look", &[T_PAY_HEAL], None)),
         topic(T_PAY_HEAL, "TestPayHeal", topic_type::TOPIC, 0, info(table, I_PAY_HEAL, info_flag::GOODBYE, "Lie down", &[], Some(PAY_HEAL_SRC))),
         topic(T_IMPLANT, "TestImplant", topic_type::TOPIC, 0, info(table, I_IMPLANT, info_flag::GOODBYE, "Count back from ten", &[], Some(IMPLANT_SRC))),
+        topic(T_BUY_IMPLANT, "TestBuyImplant", topic_type::TOPIC, 0, info(table, I_BUY_IMPLANT, 0, "Which one", &[T_IMPLANT], None)),
+        // The weapon check at the door.
+        topic(T_CHECK, "TestCheck", topic_type::TOPIC, 0, info(table, I_CHECK, 0, "Your weapons, please", &[], Some(CHECK_SRC))),
         topic(T_START_STORY, "TestStartStory", topic_type::TOPIC, 0, info(table, I_START_STORY, 0, "Follow me", &[], Some(START_STORY_SRC))),
         topic(T_STORY_VAR, "TestStoryVar", topic_type::TOPIC, 0, info(table, I_STORY_VAR, 0, "I heard", &[], Some(STORY_VAR_SRC))),
         // A line of the story, said by the same doctor.
         topic(T_STORY, "TestStory", topic_type::TOPIC, 0, info(table, I_STORY, 0, "About the boss", &[], Some(STORY_SRC))),
     ]
     .concat();
-    let placed = record(b"ACHR", 0, DOCTOR_REF, &[sub(b"EDID", z("TDoctorREF")), sub(b"NAME", u32b(DOCTOR)), sub(b"DATA", vec![0; 24])]);
+    // The frisking trigger and the locker it fills.
+    let acti = record(b"ACTI", 0, FRISK, &[sub(b"EDID", z("TFrisk")), sub(b"SCRI", u32b(FRISK_SCRIPT))]);
+    let cont = record(b"CONT", 0, LOCKER, &[sub(b"EDID", z("TLocker")), sub(b"DATA", [vec![0], 0f32.to_le_bytes().to_vec()].concat())]);
+    let placed = [
+        record(b"ACHR", 0, DOCTOR_REF, &[sub(b"EDID", z("TDoctorREF")), sub(b"NAME", u32b(DOCTOR)), sub(b"DATA", vec![0; 24])]),
+        record(b"REFR", 0, FRISK_REF, &[sub(b"EDID", z("TFriskREF")), sub(b"NAME", u32b(FRISK)), sub(b"DATA", vec![0; 24])]),
+        record(b"REFR", 0, LOCKER_REF, &[sub(b"EDID", z("TLockerREF")), sub(b"NAME", u32b(LOCKER)), sub(b"DATA", vec![0; 24])]),
+    ]
+    .concat();
     let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("TClinic"))]);
     let children = group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &placed));
     [
@@ -325,6 +366,8 @@ fn plugin(table: &FunctionTable) -> Vec<u8> {
         top(b"MISC", &misc),
         top(b"SCPT", &scpt),
         top(b"PERK", &perk),
+        top(b"ACTI", &acti),
+        top(b"CONT", &cont),
         top(b"NPC_", &npc),
         top(b"QUST", &quests),
         top(b"DIAL", &dial),
@@ -436,13 +479,13 @@ fn a_guest_is_offered_the_doctors_services_and_repair_and_no_quest_topic() {
     // The host is offered all of it.
     let mut host = game(&f, false);
     open(&mut host);
-    assert_eq!(sorted(offered(&host)), sorted(vec![T_SELL, T_HEAL, T_RADS, T_REPAIR, T_STORY, T_WOUNDED, T_IMPLANT, T_START_STORY, T_STORY_VAR]));
+    assert_eq!(sorted(offered(&host)), sorted(vec![T_SELL, T_HEAL, T_RADS, T_REPAIR, T_STORY, T_WOUNDED, T_IMPLANT, T_START_STORY, T_STORY_VAR, T_BUY_IMPLANT, T_CHECK]));
     // A guest: the services, repair and Goodbye; not the story's.
     let mut g = game(&f, true);
     assert!(g.guest_can_talk(doctor()));
     open(&mut g);
     let seen: Vec<u32> = offered(&g).into_iter().filter(|t| *t != GOODBYE).collect();
-    assert_eq!(sorted(seen), sorted(vec![T_SELL, T_HEAL, T_RADS, T_REPAIR, T_WOUNDED, T_IMPLANT]));
+    assert_eq!(sorted(seen), sorted(vec![T_SELL, T_HEAL, T_RADS, T_REPAIR, T_WOUNDED, T_IMPLANT, T_BUY_IMPLANT, T_CHECK]));
 }
 
 #[test]
@@ -691,4 +734,200 @@ fn a_guest_buys_a_clinic_doctors_implant() {
     assert_eq!(console(&mut g, "HasPerk", &["TImplant"]), 1.0, "the guest has the implant");
     until_controls_back(&mut g);
     assert_eq!(console(&mut g, "GetPlayerControlsDisabled", &[]), 0.0, "the guest has its controls back");
+}
+
+/// The same implant reached through the clinic's topic that asks which implant, without Party mode: the
+/// lead-in's own choice is the implant, and the guest buys it in its own game.
+#[test]
+fn without_party_mode_a_guest_buys_an_implant_through_the_surgery_topic() {
+    let f = fixture();
+    let mut g = game(&f, true);
+    console(&mut g, "AddItem", &["TCash", "500"]);
+    let before = caps(&mut g);
+    open(&mut g);
+    pick(&mut g, T_BUY_IMPLANT);
+    listen(&mut g);
+    assert!(offered(&g).contains(&T_IMPLANT), "{:X?}", offered(&g));
+    pick(&mut g, T_IMPLANT);
+    for _ in 0..20_000 {
+        if g.dialogue.is_none() {
+            break;
+        }
+        g.tick();
+    }
+    assert_eq!(caps(&mut g), before - 400);
+    assert_eq!(console(&mut g, "HasPerk", &["TImplant"]), 1.0);
+}
+
+// ---- Party mode (#9275) ---------------------------------------------------------------
+
+/// The host's world with a guest's actor beside the doctor.
+fn party_host(f: &Fixture) -> (Game<'_>, FormId) {
+    let mut host = game(f, false);
+    let stand_in = host.world.place(FormId::PLAYER_BASE, Some(FormId(CELL)), [100.0, 0.0, 0.0], [0.0; 3], 1).unwrap();
+    host.coop_actors.insert(stand_in, "Guest".into());
+    (host, stand_in)
+}
+
+fn infos(r: &fnv_game::coop_party::Reply) -> Vec<u32> {
+    match &r.then {
+        fnv_game::coop_party::Then::Choices { choices, .. } => choices.iter().map(|c| c.info.0).collect(),
+        other => panic!("not choices: {other:?}"),
+    }
+}
+
+/// Say the lines being said to their end (the player's clicks).
+fn said(g: &mut Game) {
+    for _ in 0..16 {
+        if !g.dialogue.as_ref().is_some_and(|c| c.line.is_some()) {
+            return;
+        }
+        g.skip_response();
+    }
+}
+
+/// A Party-mode guest's game, carrying `cash`, in a talk with the doctor the host runs: its
+/// greeting said, the host's choices shown.
+fn party_guest<'a>(f: &'a Fixture, host: &mut Game, stand_in: FormId, cash: i32) -> Game<'a> {
+    let mut g = game(f, true);
+    g.party.remote = true;
+    console(&mut g, "AddItem", &["TCash", &cash.to_string()]);
+    g.start_dialogue(doctor(), None).unwrap();
+    let carried = [(FormId(CASH), cash)].into_iter().collect();
+    g.party_reply(host.party_open(1, Some(stand_in), &carried, doctor()));
+    said(&mut g);
+    g.party.out.clear();
+    g.party.clock += 1.0;
+    g
+}
+
+fn party_pick(g: &mut Game, info: u32) {
+    let i = g.dialogue_choices().iter().position(|c| c.info.0 == info).unwrap_or_else(|| panic!("0x{info:X} is not offered: {:X?}", g.dialogue_choices().iter().map(|c| c.info.0).collect::<Vec<_>>()));
+    g.choose(i).unwrap();
+    said(g);
+}
+
+/// Party mode no longer leaves a doctor's services out of the host's list (#9275): they are
+/// offered, and the host refuses to run one itself (it would heal the host and run the
+/// doctor's procedure on the host's player). The repair menu is still the host's screen's.
+#[test]
+fn party_mode_offers_a_guest_the_doctors_services_and_the_host_never_runs_them() {
+    let f = fixture();
+    let (mut host, stand_in) = party_host(&f);
+    for i in [I_HEAL, I_RADS, I_PAY_HEAL, I_IMPLANT] {
+        assert!(!host.party_host_only().contains(&FormId(i)), "0x{i:X} is offered in Party mode");
+    }
+    assert!(host.party_host_only().contains(&FormId(I_REPAIR)), "the repair menu would open on the host's screen");
+    let carried = [(FormId(CASH), 500)].into_iter().collect();
+    let r = host.party_open(1, Some(stand_in), &carried, doctor());
+    let offered = infos(&r);
+    for i in [I_HEAL, I_RADS, I_IMPLANT, I_BUY_IMPLANT, I_WOUNDED] {
+        assert!(offered.contains(&i), "0x{i:X} in {offered:X?}");
+    }
+    assert!(!offered.contains(&I_REPAIR), "{offered:X?}");
+    let host_caps = caps(&mut host);
+    let at = offered.iter().position(|i| *i == I_IMPLANT).unwrap();
+    let r = host.party_pick(1, Some(stand_in), &carried, at, FormId(I_IMPLANT));
+    assert_eq!(r.then, fnv_game::coop_party::Then::Refused(fnv_game::coop_party::Refusal::NotAvailable));
+    assert!(r.items.is_empty(), "nothing taken from the guest: {:?}", r.items);
+    assert_eq!(caps(&mut host), host_caps);
+    assert_eq!(console(&mut host, "HasPerk", &["TImplant"]), 0.0, "the host got no implant");
+}
+
+/// The report's path (#9275): the topic that asks which implant, then the implant. Both run on the guest's own
+/// game: the lead-in offers the implant, and buying it charges the guest and gives the guest the
+/// perk; the talk ends (the line says Goodbye) and the host is told, never asked to run it.
+#[test]
+fn a_party_guest_buys_an_implant_through_the_surgery_topic() {
+    let f = fixture();
+    let (mut host, stand_in) = party_host(&f);
+    let mut g = party_guest(&f, &mut host, stand_in, 500);
+    let before = caps(&mut g);
+    party_pick(&mut g, I_BUY_IMPLANT);
+    let shown: Vec<u32> = g.dialogue_choices().iter().map(|c| c.info.0).collect();
+    assert!(shown.contains(&I_IMPLANT), "the surgery is offered: {shown:X?}");
+    g.party.clock += 1.0;
+    party_pick(&mut g, I_IMPLANT);
+    assert!(g.party.out.iter().all(|r| !matches!(r, fnv_game::coop_party::Request::Pick { .. })), "nothing asked of the host: {:?}", g.party.out);
+    assert!(g.dialogue.is_none(), "the Goodbye line ended the talk");
+    assert!(g.party.out.contains(&fnv_game::coop_party::Request::Leave), "the host is told: {:?}", g.party.out);
+    assert_eq!(caps(&mut g), before - 400, "the guest paid");
+    assert_eq!(console(&mut g, "HasPerk", &["TImplant"]), 1.0, "the guest has the implant");
+    until_controls_back(&mut g);
+    assert_eq!(console(&mut g, "GetPlayerControlsDisabled", &[]), 0.0, "the guest has its controls back");
+    assert_eq!(console(&mut host, "HasPerk", &["TImplant"]), 0.0, "the host has none");
+}
+
+/// A Party-mode guest picks the implant from the host's top list: run on its own game as well.
+#[test]
+fn a_party_guest_buys_an_implant_from_the_hosts_list() {
+    let f = fixture();
+    let (mut host, stand_in) = party_host(&f);
+    let mut g = party_guest(&f, &mut host, stand_in, 500);
+    let before = caps(&mut g);
+    party_pick(&mut g, I_IMPLANT);
+    assert!(g.party.out.iter().all(|r| !matches!(r, fnv_game::coop_party::Request::Pick { .. })), "{:?}", g.party.out);
+    assert_eq!(caps(&mut g), before - 400);
+    assert_eq!(console(&mut g, "HasPerk", &["TImplant"]), 1.0);
+}
+
+/// A Party-mode guest's paid heal through the clinic's wounded topic: the guest pays, the
+/// doctor's script heals the guest in its own game, and the timer gives its controls back.
+#[test]
+fn a_party_guest_is_healed_by_a_clinic_doctor() {
+    let f = fixture();
+    let (mut host, stand_in) = party_host(&f);
+    let mut g = party_guest(&f, &mut host, stand_in, 500);
+    console(&mut g, "SetAV", &["Health", "100"]);
+    let full = console(&mut g, "GetAV", &["Health"]);
+    console(&mut g, "DamageAV", &["Health", "40"]);
+    let before = caps(&mut g);
+    party_pick(&mut g, I_WOUNDED);
+    g.party.clock += 1.0;
+    party_pick(&mut g, I_PAY_HEAL);
+    assert!(g.party.out.iter().all(|r| !matches!(r, fnv_game::coop_party::Request::Pick { .. })), "{:?}", g.party.out);
+    assert!(g.dialogue.is_none());
+    assert_eq!(caps(&mut g), before - 50, "the guest paid from its own caps");
+    for _ in 0..60 * 10 {
+        g.tick();
+        if console(&mut g, "GetAV", &["Health"]) >= full {
+            break;
+        }
+    }
+    assert_eq!(console(&mut g, "GetAV", &["Health"]), full, "the guest is healed");
+    until_controls_back(&mut g);
+    assert_eq!(console(&mut g, "GetPlayerControlsDisabled", &[]), 0.0);
+}
+
+/// The service lines hold a casino's weapon check too (`Services::lines`, the Tops greeter's),
+/// so Party mode offers it to a guest as well (peer review on #9304): it is offered, it runs on
+/// the guest's own game (the guest's checkpoint holds its weapons, `Game::coop_check_in`), and
+/// the host refuses to run it itself, as it would frisk the host's player.
+#[test]
+fn party_mode_runs_a_casino_weapon_check_on_the_guests_own_game() {
+    let f = fixture();
+    let (mut host, stand_in) = party_host(&f);
+    assert!(host.coop_services().lines.contains(&FormId(I_CHECK)), "the check is a service line: {:X?}", host.coop_services().lines);
+    assert!(!host.party_host_only().contains(&FormId(I_CHECK)), "the check is offered in Party mode");
+    let carried = [(FormId(CASH), 500)].into_iter().collect();
+    let r = host.party_open(1, Some(stand_in), &carried, doctor());
+    let offered = infos(&r);
+    let at = offered.iter().position(|i| *i == I_CHECK).unwrap_or_else(|| panic!("the check is offered: {offered:X?}"));
+    let r = host.party_pick(1, Some(stand_in), &carried, at, FormId(I_CHECK));
+    assert_eq!(r.then, fnv_game::coop_party::Then::Refused(fnv_game::coop_party::Refusal::NotAvailable));
+    assert!(host.coop_checkpoints.is_empty(), "the host frisked nobody: {:?}", host.coop_checkpoints);
+    assert!(!host.coop_checked.contains_key(&FormId(LOCKER_REF)));
+    // The guest picks it: its own game runs it, nothing is asked of the host.
+    let mut g = party_guest(&f, &mut host, stand_in, 500);
+    party_pick(&mut g, I_CHECK);
+    assert!(g.party.out.iter().all(|r| !matches!(r, fnv_game::coop_party::Request::Pick { .. })), "nothing asked of the host: {:?}", g.party.out);
+    // The activation the line asks for runs in the guest's next frames.
+    for _ in 0..10 {
+        if g.coop_checked.contains_key(&FormId(LOCKER_REF)) {
+            break;
+        }
+        g.tick();
+    }
+    assert!(g.coop_checked.contains_key(&FormId(LOCKER_REF)), "the guest's own checkpoint holds its weapons");
+    assert!(!host.coop_checked.contains_key(&FormId(LOCKER_REF)), "the host's player was not checked");
 }

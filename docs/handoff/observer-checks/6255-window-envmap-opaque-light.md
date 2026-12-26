@@ -16,8 +16,8 @@ both Environment_Mapping (bit 7) and Window_Environment_Mapping (bit 21), cube
 for glass panes; on this counter it read as a glow in the dim room (player report, 0.9.2).
 Ours since #6255: a window-flagged shape that is not blended is scaled by the scene light
 (the cell's ambient plus directional colour), like the env-mapped shapes without the flag;
-blended glass (the Camp McCarran interrogation window) keeps the unscaled term
-[hypothesis].
+since #8583 blended glass (the Camp McCarran interrogation window) is scaled by it too
+(observer check `8583-blended-window-envmap-light.md`) [hypothesis].
 
 In the original, stand in the casino east of the counter (about x 1260, y 4027) facing west
 at its front, and screenshot it; then do the same from the same spot in NVForever (smoke
@@ -28,5 +28,5 @@ at its front, and screenshot it; then do the same from the same spot in NVForeve
 - whether its streaks stay in place as you step sideways (the reflection) and how bright
   they are next to NVForever's;
 - for contrast, the Camp McCarran interrogation window (`CampMCTermInt02`, reference
-  000FB2F4) from its dark side: whether its pane's streaks show there at all (whether glass
-  is unscaled by light, as NVForever keeps it).
+  000FB2F4) from its dark side: whether its pane's streaks show there at all, and how
+  bright next to the room (NVForever scales glass by the cell's light since #8583).

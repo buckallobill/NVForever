@@ -1,6 +1,6 @@
 [[scenario]]
 name = "sun-shadows-performance"
-source = "docs/design/frame-rate-audit.md §9, §10 and §11 (nvforever shadow_rate.rs, shadow_anchor.rs, #2062, #2063, #2833): the sun's cascades are snapped to a grid anchored near the camera; on Quality the sun's farther cascades keep their maps on a staggered schedule; the settings page's Sun shadows row goes to Performance and back to Quality while the game runs: three cascades (two until #2843), the sun's shadow maps kept on alternate frames, four staggered cascades again (three until #2843), without a rendering error; the cascades' far bounds are logged as each mode lays them out (#2843)"
+source = "docs/design/frame-rate-audit.md §9, §10 and §11 (nvforever shadow_rate.rs, shadow_anchor.rs, #2062, #2063, #2833): the sun's cascades are snapped to a grid anchored near the camera; on Quality the sun's farther cascades keep their maps on a staggered schedule; the settings page's Sun shadows row goes to Performance and back to Quality while the game runs: three cascades (two until #2843), the sun's farther shadow maps kept on alternate frames (the nearest drawn every frame since #9191), four staggered cascades again (three until #2843), without a rendering error; the cascades' far bounds are logged as each mode lays them out (#2843)"
 areas = ["renderer", "graphics", "settings"]
 paths = [
   "engine/nvforever/src/shadow_rate.rs", "engine/nvforever/src/shadow_anchor.rs", "engine/nvforever/src/sky.rs", "engine/nvforever/src/player_body.rs",
@@ -12,14 +12,14 @@ args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hou
 run_seconds = 23
 order = [[
   { text = "sun shadows: a frame kept its farther cascades' maps (staggered schedule", label = "on Quality from the start, the farther cascades are held" },
-  "sun shadows: performance (maps drawn every other frame, the farthest every fourth, trees cast near the camera only, no arms shade light), 3 cascades",
+  "sun shadows: performance (the nearest cascade drawn every frame, the second every other frame, the farthest every fourth, trees cast near the camera only, no arms shade light), 3 cascades",
   "settings: sun-shadows Performance",
-  "sun shadows: a frame kept the shadow maps of the frame before",
+  { text = "sun shadows: a frame kept its farther cascades' maps (performance schedule, held cascades 0b", label = "Performance holds the farther cascades, never the nearest (#9191)" },
   "sun shadows: cascades on a staggered schedule (the nearest every frame, the farther ones less often), 4 cascades",
   { text = "sun shadows: a frame kept its farther cascades' maps (staggered schedule", label = "Quality again: the staggered schedule holds cascades again" },
 ], [
   { text = "sun shadows: cascades far bounds [700, 2000, 5000, 8000] texels […] units", label = "Quality from the start: four cascades, 700, 2,000 and 5,000 of the 8,000 units" },
-  "sun shadows: performance (maps drawn every other frame, the farthest every fourth, trees cast near the camera only, no arms shade light), 3 cascades",
+  "sun shadows: performance (the nearest cascade drawn every frame, the second every other frame, the farthest every fourth, trees cast near the camera only, no arms shade light), 3 cascades",
   { text = "sun shadows: cascades far bounds [1500, 4500, 8000] texels […] units", label = "Performance: three cascades, to 1,500 and 4,500 of the 8,000 units" },
   "sun shadows: cascades on a staggered schedule (the nearest every frame, the farther ones less often), 4 cascades",
   { text = "sun shadows: cascades far bounds [700, 2000, 5000, 8000] texels […] units", label = "Quality again: the four cascades' bounds again" },

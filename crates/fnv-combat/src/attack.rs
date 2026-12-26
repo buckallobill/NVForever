@@ -297,6 +297,13 @@ pub struct Cycle {
     /// An Ammo Swap's reload, waiting for the cycle to be `Ready` ([`Cycle::swap_ammo`]).
     swap_reload: bool,
     pub timing: Timing,
+    /// The weapon's figures `timing` came from ([`pace_of`]).
+    pace: [f32; 4],
+}
+
+/// The figures of a weapon that set how fast it attacks ([`Timing::of`]).
+fn pace_of(w: &WeaponStats) -> [f32; 4] {
+    [w.attack_mult, w.anim_mult, w.fire_rate, w.attack_shots_per_sec]
 }
 
 impl Cycle {
@@ -326,7 +333,25 @@ impl Cycle {
             queued: None,
             swap_reload: false,
             timing,
+            pace: pace_of(w),
         }
+    }
+
+    /// The weapon's figures may have changed while it is in use (a script's
+    /// `SetWeaponClipRounds` and its kin): the magazine's size, the rounds a shot, automatic
+    /// fire and the recharge follow `w`. Rounds past a smaller magazine go back to what is
+    /// carried; a larger one fills at the next reload [design]. True when the attack speed
+    /// or automatic fire changed, so `timing` is due again.
+    pub fn restat(&mut self, w: &WeaponStats) -> bool {
+        let pace = pace_of(w);
+        let retime = self.pace != pace || self.automatic != w.automatic;
+        self.pace = pace;
+        self.automatic = w.automatic;
+        self.clip_size = w.clip_size.max(1);
+        self.magazine = self.magazine.min(self.clip_size);
+        self.ammo_use = w.ammo_use;
+        self.regen = (w.regen_rate > 0.0).then_some(w.regen_rate);
+        retime
     }
 
     /// The loaded ammo changed: the magazine is empty and a reload follows. A shot still

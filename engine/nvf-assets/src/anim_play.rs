@@ -259,6 +259,13 @@ fn cycle_ok(c: &OwnCycle) -> bool {
     [c.start, c.stop, c.phase].iter().all(|v| v.is_finite()) && frequency_ok(c.frequency)
 }
 
+/// [`Clip::moves`]: how many even steps of the cycle are looked at, the least way (units)
+/// and the least turn (1 less the quaternions' dot product, about 0.5 degrees) that count
+/// [design: well under the smallest bob in the files, 0.18 units, animation.md §9.5].
+const MOVES_SAMPLES: u32 = 32;
+const MOVES_UNITS: f32 = 0.02;
+const MOVES_TURN: f32 = 1e-5;
+
 impl Clip {
     pub fn from_sequence(seq: &Sequence) -> Clip {
         let mut tracks = Vec::new();
@@ -425,6 +432,27 @@ impl Clip {
             (Some(a), Some(b)) => b - a,
             _ => Vec2::ZERO,
         }
+    }
+
+    /// Whether the clip moves the named node over its cycle: its track's place or turn
+    /// differs somewhere from where it starts, by more than rounding ([`MOVES_UNITS`],
+    /// [`MOVES_TURN`]). No for a node without a track and for one held still by its keys.
+    pub fn moves(&self, node: &str) -> bool {
+        let Some((_, t)) = self.tracks.iter().find(|(n, _)| n.eq_ignore_ascii_case(node)) else {
+            return false;
+        };
+        let at = |k: u32| {
+            let s = self.start + (self.stop - self.start) * k as f32 / MOVES_SAMPLES as f32;
+            (t.translation.sample(s), t.rotation_at(s))
+        };
+        let (place, turn) = at(0);
+        (1..=MOVES_SAMPLES).any(|k| {
+            let (p, r) = at(k);
+            let moved = matches!((p, place), (Some(a), Some(b)) if Vec3::from(a).distance(Vec3::from(b)) > MOVES_UNITS);
+            // `q` and `-q` are one turn.
+            let turned = matches!((r, turn), (Some(a), Some(b)) if 1.0 - Vec4::from(a).dot(Vec4::from(b)).abs() > MOVES_TURN);
+            moved || turned
+        })
     }
 
     /// The transform track of the accumulation root, if one drives it.
@@ -1813,6 +1841,25 @@ mod tests {
         p.layers[0] = None;
         p.sample(&mut out);
         assert_eq!(out.iter().find(|(i, _)| *i == 4).map(|x| x.1), Some(rest));
+    }
+
+    #[test]
+    fn a_clip_moves_a_node_only_when_its_place_or_turn_changes() {
+        let places = |z: f32| Channel::Keys(Keys { kind: KeyKind::Linear, keys: vec![key3(0.0, [0.0, 0.0, -118.0]), key3(0.5, [0.0, 0.0, z]), key3(1.0, [0.0, 0.0, -118.0])] });
+        let turns = |deg: f32| {
+            let r = Quat::from_rotation_z(deg.to_radians());
+            let key = |time: f32, value: [f32; 4]| Key { time, value, forward: [0.0; 4], backward: [0.0; 4], tbc: [0.0; 3] };
+            Channel::Keys(Keys { kind: KeyKind::Linear, keys: vec![key(0.0, [1.0, 0.0, 0.0, 0.0]), key(0.5, [r.w, r.x, r.y, r.z]), key(1.0, [1.0, 0.0, 0.0, 0.0])] })
+        };
+        let still = || Channel::Static(None);
+        let moves = |t: Arc<TransformTrack>| clip(1.0, vec![("Arms", t)]).moves("Arms");
+        assert!(moves(track(places(-117.8), still())), "a bob of 0.2 units");
+        assert!(moves(track(Channel::Static(None), turns(2.0))), "a turn of 2 degrees");
+        assert!(!moves(track(places(-118.0), turns(0.0))), "keys that hold it still");
+        assert!(!moves(track(Channel::Static(Some([0.0, 0.0, -118.0])), still())), "a static place");
+        let other = clip(1.0, vec![("Camera1st", track(places(-117.8), still()))]);
+        assert!(!other.moves("Arms"), "another node's track");
+        assert!(other.moves("camera1st"), "names match in any case");
     }
 
     #[test]

@@ -792,7 +792,7 @@ pub(crate) fn show_screen(
     // Said on each change, from the glows' visibility as set here (what is drawn from it is
     // for a shot to show). Nothing while no glow is on.
     if pip.warming.is_none() && lit.contains(&true) {
-        let names = Page::ALL.into_iter().filter(|p| lit[p.index()]).map(|p| p.title()).collect::<Vec<_>>().join(", ");
+        let names = Page::ALL.into_iter().filter(|p| lit[p.index()]).map(|p| p.log_title()).collect::<Vec<_>>().join(", ");
         if swapped.lit.as_deref() != Some(names.as_str()) {
             info!("pipboy: buttons lit: {names}");
             swapped.lit = Some(names);
@@ -1061,6 +1061,23 @@ impl DeviceVisibility<'_, '_> {
 type PointerPoseInputs<'w, 's> = (Query<'w, 's, Ref<'static, GlobalTransform>>, DeviceVisibility<'w, 's>);
 type TouchPointerInput<'w> = (Option<Res<'w,nvf_play::pipboy::PointerPresentationChanged>>, Option<Res<'w,nvf_play::pad::pointer::PadPointer>>, Option<ResMut<'w,nvf_play::pipboy::touch_items::TouchItems>>, Option<Res<'w,nvf_play::ui_pointer::TouchUiCapture>>);
 
+/// A node's own transform and what it hangs from.
+type NodePlaces<'w, 's> = Query<'w, 's, (&'static Transform, Option<&'static ChildOf>)>;
+
+/// Where `node` stands under `above`, from the nodes' own transforms between them; `None` when it does not hang there.
+fn place_under(node: Entity, above: Entity, nodes: &NodePlaces) -> Option<Mat4> {
+    let (mut m, mut e) = (Mat4::IDENTITY, node);
+    for _ in 0..256 {
+        if e == above {
+            return Some(m);
+        }
+        let (t, parent) = nodes.get(e).ok()?;
+        m = t.to_matrix() * m;
+        e = parent?.parent();
+    }
+    None
+}
+
 /// The live Pip-Boy's arm is turned until its screen faces the eye (`GlanceFace`): the screen's posed normal
 /// against the ray to the eye, a step each frame, logged now and then. It turns while the arm comes up too,
 /// measured as the whole turn from the screens that face the eye (`glance::face_rising`, #5935), so that the
@@ -1072,6 +1089,11 @@ type TouchPointerInput<'w> = (Option<Res<'w,nvf_play::pipboy::PointerPresentatio
 /// turned all the way each frame on a reading a frame old, swung between the ends of its range: the first
 /// reading up was anywhere from 9 to 56 degrees off, the arm thrown out of the view as it came up
 /// [design: NVForever's smoke pipboy-glance-equip-holds-arm, 2026-12-08, a reading each frame].
+///
+/// The first-person arm's screen is measured in the arms' own frame at the eye (`PlayerBody::arms_lens`), from the
+/// nodes' own transforms, which the last frame's propagation used. Measured from the world places it carried their f32
+/// rounding far from the world's origin, and the turn and the place made from it shook the arm (#8388). A screen that
+/// hangs elsewhere is measured in the world against the camera.
 #[allow(clippy::too_many_arguments)]
 fn face_eye(
     pip: Res<PipBoy>,
@@ -1081,6 +1103,7 @@ fn face_eye(
     cams: Query<&GlobalTransform, With<PlayerCamera>>,
     parts: PointerParts<'_, '_>,
     (globals, visibility): PointerPoseInputs<'_, '_>,
+    (body, nodes): (Option<Res<PlayerBody>>, NodePlaces<'_, '_>),
     binds: Res<Assets<SkinnedMeshInverseBindposes>>,
     mut settle: Local<FaceSettle>,
 ) {
@@ -1094,23 +1117,33 @@ fn face_eye(
     let turning = pip.live && (up || pip.phase == nvf_play::pipboy::Phase::Raising);
     let mask = visibility.mask();
     let screen = parts.iter().find(|(_, p, ..)| **p == PipBoyPart::Screen);
-    let screen_shape = screen.filter(|(.., shape)| !shape.is_some_and(|s| s.hidden(mask))).and_then(|(_, _, mesh, gt, skin, _)| {
+    let lens = body.as_deref().and_then(PlayerBody::arms_lens).filter(|l| screen.is_some_and(|(e, ..)| place_under(e, *l, &nodes).is_some()));
+    let place = |e: Entity| match lens {
+        Some(l) => place_under(e, l, &nodes),
+        None => globals.get(e).ok().map(|g| g.to_matrix()),
+    };
+    let screen_shape = screen.filter(|(.., shape)| !shape.is_some_and(|s| s.hidden(mask))).and_then(|(e, _, mesh, _, skin, _)| {
         let joints: Option<Vec<Mat4>> = skin.and_then(|s| {
             let inv = binds.get(&s.inverse_bindposes)?;
-            s.joints.iter().zip(inv.iter()).map(|(j, ib)| globals.get(*j).ok().map(|g| g.to_matrix() * *ib)).collect()
+            s.joints.iter().zip(inv.iter()).map(|(j, ib)| place(*j).map(|g| g * *ib)).collect()
         });
-        Posed::new(&mesh.0, joints.as_deref(), gt.to_matrix())
+        Posed::new(&mesh.0, joints.as_deref(), place(e)?)
     });
     // A screen spawned since the last look (the arm rebuilt for a change of clothes, `player_body::ensure_body`)
     // has not been placed yet: its transform and its bones' are the identity until the frame's propagation, so
     // its triangles lie about the world's origin. It is not measured until it is posed (`FaceSettle`).
     let fresh = screen.is_some_and(|(_, _, _, gt, skin, ..)| gt.is_added() || skin.is_some_and(|s| s.joints.iter().any(|j| globals.get(*j).is_ok_and(|g| g.is_added()))));
     let admitted = settle.admit(screen.map(|(e, ..)| e), screen_shape.is_some() && !fresh);
+    // The eye the screen is seen from, and the view's axes (x right, y up, z back): the arms' frame has them as its x,
+    // z and -y ([`crate::player_body::look_frame`]).
+    let (eye, axes) = match lens {
+        Some(_) => (Vec3::ZERO, [Vec3::X, Vec3::Z, Vec3::NEG_Y]),
+        None => (at.translation(), [Vec3::X, Vec3::Y, Vec3::Z].map(|a| at.rotation() * a)),
+    };
     match screen_shape.filter(|_| turning && admitted).and_then(|s| Some((s.middle()?, s.normal()))) {
-        Some((centre, normal)) if normal.length_squared() > 1e-12 && centre.distance(at.translation()) < FACE_REACH => {
-            let to_eye = (at.translation() - centre).normalize_or_zero();
-            let rot = at.rotation();
-            let view = |v: Vec3| [v.dot(rot * Vec3::X), v.dot(rot * Vec3::Y), v.dot(rot * Vec3::Z)];
+        Some((centre, normal)) if normal.length_squared() > 1e-12 && centre.distance(eye) < FACE_REACH => {
+            let to_eye = (eye - centre).normalize_or_zero();
+            let view = |v: Vec3| axes.map(|a| v.dot(a));
             // Up, either side of the screen is read (the turn brings it round); coming up, only a screen facing
             // the eye, the rest left as it is (`glance::face_rising`).
             let (mut next, angle) = if up {
@@ -1120,7 +1153,7 @@ fn face_eye(
                 nvf_play::pipboy::glance::face_rising(*face, view(normal), view(to_eye)).unwrap_or((*face, 0.0))
             };
             // The screen's middle in the arm's frame about the eye: x right, y ahead (the view's -z), z up.
-            let c = view(centre - at.translation());
+            let c = view(centre - eye);
             next.centre = [c[0], -c[2], c[1]];
             if next != *face {
                 *face = next;
@@ -1290,12 +1323,12 @@ fn follow_pointer(
             if aid.target.is_some() {
                 // What the hover-only smoke step needs said: the pointer did reach it.
                 if was_over != Some(page) {
-                    info!("test aid: the pointer on the {} button", page.title());
+                    info!("test aid: the pointer on the {} button", page.log_title());
                 }
                 *aid_over = Some(page);
             }
             if clicked {
-                info!("pipboy: the {} button pressed", page.title());
+                info!("pipboy: the {} button pressed", page.log_title());
                 out.write(PipBoyInput::Page(page));
                 if aid.click == 3 {
                     aid.click = 0;
@@ -2023,6 +2056,77 @@ pub(crate) mod tests {
     }
     include!("pipboy_arm/pointer_pose_safety_tests.rs");
     include!("pipboy_arm/map_touch_projection_tests.rs");
+
+    /// The glance's turn and the place it is made about do not depend on where in the world the player stands
+    /// (#8388): the arm breathing, the eye drifting and the turn fed back each frame, far from the world's origin
+    /// they are what they are near it. Measured from the world places, f32's rounding there turned the arm.
+    #[test]
+    fn the_glance_measures_its_screen_the_same_far_from_the_worlds_origin() {
+        use nvf_play::pipboy::glance::GlanceFace;
+        // The faces found over the frames.
+        let run = |world_at: Vec3| -> Vec<GlanceFace> {
+            let (mut app, _) = pointer_app();
+            let world = app.world_mut();
+            world.init_resource::<GlanceFace>();
+            world.resource_mut::<PipBoy>().live = true;
+            world.resource_mut::<PipBoyScreen>().on_model = true;
+            let camera = world.query_filtered::<Entity, With<PlayerCamera>>().single(world).unwrap();
+            // The world's root, the lens nodes, the rig's root and a chain of bones with the screen on it.
+            let mut chain = vec![world.spawn(Transform::from_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2))).id()];
+            for _ in 0..13 {
+                let parent = *chain.last().unwrap();
+                chain.push(world.spawn((Transform::IDENTITY, ChildOf(parent))).id());
+            }
+            let binds = world.resource_mut::<Assets<SkinnedMeshInverseBindposes>>().add(vec![Mat4::IDENTITY]);
+            let mut mesh = (*square()).clone();
+            mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_INDEX, VertexAttributeValues::Uint16x4(vec![[0; 4]; 4]));
+            mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, vec![[1.0f32, 0.0, 0.0, 0.0]; 4]);
+            let skin = SkinnedMesh { inverse_bindposes: binds, joints: vec![*chain.last().unwrap()] };
+            chain.push(world.spawn((PipBoyPart::Screen, PartMesh(Arc::new(mesh)), Transform::IDENTITY, ChildOf(*chain.last().unwrap()), skin)).id());
+            let mut body = PlayerBody::for_extra_camera_test(chain[0], chain[3], true);
+            body.set_arms_lens_for_test([chain[1], chain[2]]);
+            world.insert_resource(body);
+            let forward = Vec3::from_array(nvf_play::space::look_dir(0.8, -0.3));
+            let look = crate::player_body::look_frame(forward);
+            let measure = world.register_system(face_eye);
+            (0..90)
+                .map(|frame| {
+                    let t = frame as f32;
+                    let eye = world_at + Vec3::new(0.007, 0.007, 0.001) * t;
+                    let face = *world.resource::<GlanceFace>();
+                    let turn = Quat::from_rotation_z(face.yaw) * Quat::from_rotation_x(face.pitch);
+                    let middle = Vec3::from_array(face.centre);
+                    let mut set = |e: Entity, t: Transform| *world.get_mut::<Transform>(e).unwrap() = t;
+                    set(chain[1], Transform::from_translation(eye).with_rotation(look));
+                    set(chain[2], Transform::from_translation(turn * -middle + middle).with_rotation(turn));
+                    set(chain[3], Transform::from_xyz(-6.0, 14.0, -12.0).with_rotation(Quat::from_rotation_x(1.3)));
+                    for (i, &bone) in chain[4..14].iter().enumerate() {
+                        let i = i as f32;
+                        set(bone, Transform::from_xyz(0.7, 0.4 * i.sin(), 0.3).with_rotation(Quat::from_rotation_y(0.05 + 0.0008 * (0.07 * t + i).sin())));
+                    }
+                    // As Bevy's propagation: down the chain, each place from its parent's.
+                    let mut at = GlobalTransform::IDENTITY;
+                    for &e in &chain {
+                        at = at.mul_transform(*world.get::<Transform>(e).unwrap());
+                        world.entity_mut(e).insert(at);
+                    }
+                    let view = Transform::from_translation(nvf_play::space::to_bevy(eye.to_array())).with_rotation(nvf_play::space::look_rotation(0.8, -0.3));
+                    world.entity_mut(camera).insert(GlobalTransform::from(view));
+                    world.run_system(measure).unwrap();
+                    // Changes made here are seen next frame only.
+                    world.clear_trackers();
+                    *world.resource::<GlanceFace>()
+                })
+                .collect()
+        };
+        let (near, far) = (run(Vec3::new(100.0, -40.0, 120.0)), run(Vec3::new(-58000.0, -38000.0, 5900.0)));
+        assert!(near[89].yaw.abs() + near[89].pitch.abs() > 0.1, "the screen is measured and the arm turned: {:?}", near[89]);
+        for (frame, (n, f)) in near.iter().zip(&far).enumerate() {
+            let turned = (n.yaw - f.yaw).abs().max((n.pitch - f.pitch).abs());
+            let moved = Vec3::from_array(n.centre).distance(Vec3::from_array(f.centre));
+            assert!(turned < 1e-5 && moved < 1e-4, "frame {frame}: the turn is {turned} radians and the middle {moved} units off");
+        }
+    }
 
     #[test]
     fn requeue_raise_refreshes_while_raising_and_once_when_entering_up() {

@@ -644,6 +644,11 @@ controller type, with the models, bases and references whose sequences have one:
   tapping faster drinks no faster; Activate held on the same water source drinks again
   every 1 s (`nvf_play::activate::SipPace`). A drink shows no "nothing happens" line
   [hypothesis: the pace and the hold; observer check 5896-drinking-pace].
+- A script may take the drink's place (#9280): an OnActivate observer and a
+  `ShowOff:OnPreActivate` handler run for a sink with no script of its own as for any
+  hand activation (preactivation-events.md). When the handler refuses the default action
+  nothing is drunk, and Activate held does not ask again a second later: once a press
+  [design: the repeat is the drinking's, and there was no drink].
 - Not built: a drinking sound (no record names one), NPCs drinking.
 
 ### 9.1 Drinking from open water: placed water and cell water (#8372)

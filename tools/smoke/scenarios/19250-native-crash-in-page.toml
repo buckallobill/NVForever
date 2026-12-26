@@ -1,0 +1,19 @@
+[[scenario]]
+name = "native-crash-in-page"
+source = "#9936, docs/design/player-reports.md section 3.2: a crash because a page of a file could not be read back from the disk (0xC0000006) is named in the run log, and no other program is blamed (engine/nvforever/src/crash.rs)"
+areas = ["crash"]
+paths = ["engine/nvforever/src/native_crash.rs", "engine/nvforever/src/crash.rs", "engine/nvforever/src/exit_watch.rs"]
+# Windows only: the exception is Windows'.
+requires = ["WINDIR"]
+# A thread of its own raises the exception 5 s after the first frame; no file is involved.
+env = { NVFOREVER_HOME = "native-crash-in-page-home", NVF_PLAY_TEST_NATIVE_CRASH = "5,page" }
+args = ["--cell", "Goodsprings"]
+run_seconds = 30
+exit = 3221225478
+# The run ends at the crash: its last line is the crash's, not "run finished".
+ends = "test aid NVF_PLAY_TEST_NATIVE_CRASH: an in-page error now"
+expect = [
+  { re = 'native crash, exception 0xC0000006; dump written to .*crash-\d{8}-\d{6}-\d+\.dmp', label = "the dump beside the run log" },
+  "native crash because a file could not be read back from the disk; check the drive the game and its data are on",
+  { re = 'native crash inside an overlay|native crash on a thread that ran no NVForever code', max = 0, label = "nothing else is blamed" },
+]

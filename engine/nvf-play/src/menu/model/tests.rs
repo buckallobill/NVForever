@@ -987,6 +987,96 @@ fn barter_does_not_sell_from_an_unmoved_personally_owned_container() {
     assert!(!owned_stock(&w, can, stock, &[]).contains(&FormId(MOVED_BOX_REF)));
 }
 
+const EMPTY_BOX: u32 = 0x1A0; // CONT "Test Box": no items (the case of #9608)
+const SHOP_BOX: u32 = 0x1A1; // CONT "Shop Goods": CAN 3, Respawns
+const EMPTY_BOX_REF: u32 = 0x3A0; // the footlocker, owned by no one
+const SHOP_BOX_REF: u32 = 0x3A1; // the shop's goods, owned by CAN, authored in CELL
+
+/// [`fixture`] with the Sink CIU's shop beside the rest (#9608): a merchant container whose
+/// record lists nothing, and a respawning container of goods the merchant owns in place.
+fn fixture_with_shop() -> Fixture {
+    let cont = |fid: u32, edid: &str, full: &str, flags: u8, items: &[Subrecord]| {
+        let [e, f] = named(edid, full);
+        let mut subs = vec![e, f];
+        subs.extend(items.iter().cloned());
+        subs.push(sub(b"DATA", cat(&[&[flags], &0f32.to_le_bytes()])));
+        record(b"CONT", 0, fid, &subs)
+    };
+    // CONT DATA flags bit 1: Respawns.
+    let conts = cat(&[&cont(EMPTY_BOX, "TestEmptyBox", "Test Box", 0, &[]), &cont(SHOP_BOX, "TestShopBox", "Shop Goods", 2, &[cnto(CAN, 3)])]);
+    let bytes = cat(&[&plugin_bytes(), &top(b"CONT", &conts)]);
+    let plugins = vec![Plugin::parse(&bytes, "Test.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let s = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+    let mut refs = RefTable::build(&lo, &s);
+    for (id, base, owner) in [(EMPTY_BOX_REF, EMPTY_BOX, None), (SHOP_BOX_REF, SHOP_BOX, Some(FormId(CAN)))] {
+        let mut r = refs.refs[&FormId(OWNED_BOX_REF)].clone();
+        (r.id, r.base, r.owner) = (FormId(id), FormId(base), owner);
+        refs.refs.insert(FormId(id), r);
+        refs.by_cell.get_mut(&FormId(CELL)).unwrap().push(FormId(id));
+    }
+    Fixture { forms: FormStore::build(&lo, &s), refs }
+}
+
+/// A merchant whose merchant container's record lists nothing sells the goods of the
+/// respawning container it owns in place, as the Sink CIU does (#9608), beside what scripts
+/// put in its stock; bought out, they are back when the container respawns.
+#[test]
+fn barter_sells_a_shops_owned_goods_when_its_merchant_container_is_authored_empty() {
+    let f = fixture_with_shop();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    w.add_item(PLAYER, FormId(CAPS), 1000).unwrap();
+    let (can, stock) = (FormId(CAN_REF), FormId(EMPTY_BOX_REF));
+    assert_eq!(owned_stock(&w, can, stock, &[]), vec![FormId(SHOP_BOX_REF)]);
+    // The upgrade a script adds to the footlocker: still authored empty, both are sold.
+    w.add_item(stock, FormId(ANVIL), 1).unwrap();
+    let also = owned_stock(&w, can, stock, &[]);
+    assert_eq!(also, vec![FormId(SHOP_BOX_REF)]);
+    let open = |w: &mut World<'_>, also: Vec<FormId>| {
+        let mut m = MenuModel::open_barter(w, can, stock, FormId(CAPS), 100.0, 0).unwrap();
+        m.set_also_from(w, also).unwrap();
+        m
+    };
+    let mut m = open(&mut w, also.clone());
+    let rows = names(m.list(Side::Container));
+    assert!(rows.contains(&("anvil", 1)) && rows.contains(&("tin can", 3)), "{rows:?}");
+    select(&mut m, Side::Container, "tin can");
+    for _ in 0..3 {
+        m.apply(&mut w, Command::One);
+    }
+    m.apply(&mut w, Command::Accept);
+    assert_eq!((count(&mut w, 0x14, CAN), count(&mut w, SHOP_BOX_REF, CAN)), (3, 0), "{:?}", m.status);
+    // Bought out, saved and loaded: still sold from, and refilled by the cell's reset.
+    let saved = serde_json::to_string(&w.snapshot()).unwrap();
+    let snap: fnv_sim::Snapshot = serde_json::from_str(&saved).unwrap();
+    let mut back = World::restore(&f.forms, &f.refs, &snap).unwrap();
+    assert_eq!(owned_stock(&back, can, stock, &[]), also);
+    assert_eq!(count(&mut back, SHOP_BOX_REF, CAN), 0);
+    assert_eq!(back.reset_containers(FormId(CELL)), also);
+    assert!(names(open(&mut back, also).list(Side::Container)).contains(&("tin can", 3)), "restocked");
+}
+
+/// The other side of #9608's rule: a merchant whose merchant container's record lists goods
+/// (Blake) sells from no container it owns in place, respawning or not, even once that
+/// stock is bought out; an empty one opens no box that does not respawn, is not its own, or
+/// is disabled; and a merchant with no merchant container has no such goods.
+#[test]
+fn barter_leaves_owned_boxes_in_place_unless_they_are_the_shops_goods() {
+    let f = fixture_with_shop();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let (can, stocked, empty) = (FormId(CAN_REF), FormId(BOX_REF), FormId(EMPTY_BOX_REF));
+    assert!(owned_stock(&w, can, stocked, &[]).is_empty(), "a stocked merchant's boxes stay theft-only");
+    for (item, n) in [(CAPS, 200), (CAN, 2), (RIFLE, 1), (ANVIL, 1)] {
+        w.remove_item(stocked, FormId(item), n).unwrap();
+    }
+    assert!(owned_stock(&w, can, stocked, &[]).is_empty(), "bought out is not authored empty");
+    assert!(!owned_stock(&w, can, empty, &[]).contains(&FormId(OWNED_BOX_REF)), "a box that does not respawn");
+    assert!(owned_stock(&w, FormId(CHIP_LOOSE_REF), empty, &[]).is_empty(), "another's goods");
+    assert!(owned_stock(&w, can, can, &[]).is_empty(), "no merchant container");
+    w.set_enabled(FormId(SHOP_BOX_REF), false).unwrap();
+    assert!(owned_stock(&w, can, empty, &[]).is_empty(), "disabled");
+}
+
 /// A moved chest still counts after a save and load: its cell now is in the saved
 /// reference state, its authored cell in the plugin (#6193).
 #[test]

@@ -2,6 +2,7 @@
 //! with or without its installed mods, and the last saved catalog shown when a fetch fails.
 
 use super::toggle::unless_running;
+use crate::theme;
 use super::*;
 
 /// Shown for a source this launcher won't let go.
@@ -129,12 +130,12 @@ impl Browser {
             let current = panel.input.trim().to_owned();
             ui.horizontal(|ui| {
                 let idle = panel.checking.is_none() && !current.is_empty();
-                pressed.check |= ui.add_enabled(idle, egui::Button::new("Check")).clicked();
+                pressed.check |= ui.add_enabled(idle, theme::button(theme::Kind::Regular, "Check")).clicked();
                 if panel.checking.is_some() {
                     ui.spinner();
                     ui.label("Checking…");
                 }
-                pressed.close = ui.button("Close").clicked();
+                pressed.close = ui.add(theme::button(theme::Kind::Regular, "Close")).clicked();
             });
             match &panel.checked {
                 Some((typed, Ok(found))) if *typed == current => {
@@ -147,7 +148,7 @@ impl Browser {
                     if !found.repo.verified() {
                         ui.colored_label(theme::p().gold, THIRD_PARTY);
                     }
-                    pressed.add = ui.add_enabled(can_change, egui::Button::new("Add")).clicked();
+                    pressed.add = ui.add_enabled(can_change, theme::button(theme::Kind::Regular, "Add")).clicked();
                 }
                 Some((typed, Err(error))) if *typed == current => {
                     ui.colored_label(theme::p().bad, error);
@@ -301,7 +302,7 @@ impl Browser {
             ui.label(&removal.repo.0);
             if ids.is_empty() {
                 ui.label("No code mods are installed from it.");
-                keep = ui.add_enabled(can_change, egui::Button::new("Remove source")).clicked();
+                keep = ui.add_enabled(can_change, theme::button(theme::Kind::Regular, "Remove source")).clicked();
             } else {
                 ui.label("These code mods are installed from it:");
                 for id in &ids {
@@ -315,11 +316,11 @@ impl Browser {
                     }
                 }
                 ui.horizontal_wrapped(|ui| {
-                    keep = ui.add_enabled(can_change, egui::Button::new("Keep mods")).clicked();
-                    both = ui.add_enabled(can_change, egui::Button::new("Remove mods too")).clicked();
+                    keep = ui.add_enabled(can_change, theme::button(theme::Kind::Regular, "Keep mods")).clicked();
+                    both = ui.add_enabled(can_change, theme::button(theme::Kind::Regular, "Remove mods too")).clicked();
                 });
             }
-            cancel = ui.button("Cancel").clicked();
+            cancel = ui.add(theme::button(theme::Kind::Regular, "Cancel")).clicked();
         });
         if keep || both {
             let removal = self.removal.take().expect("removal is open");
@@ -362,7 +363,7 @@ fn source_row(ui: &mut egui::Ui, row: &Row, can_change: bool, can_switch: bool, 
             });
         }
         let label = if row.on { "Switch off" } else { "Switch on" };
-        let switch = ui.add_enabled(can_switch, egui::Button::new(label));
+        let switch = ui.add_enabled(can_switch, theme::button(theme::Kind::Regular, label));
         if can_change && !can_switch {
             switch.clone().on_disabled_hover_text("Sources are being read.");
         }
@@ -370,7 +371,7 @@ fn source_row(ui: &mut egui::Ui, row: &Row, can_change: bool, can_switch: bool, 
             pressed.switch = Some((row.repo.clone(), !row.on));
         }
         let removable = !row.repo.verified();
-        let button = ui.add_enabled(can_change && removable, egui::Button::new("Remove"));
+        let button = ui.add_enabled(can_change && removable, theme::button(theme::Kind::Regular, "Remove"));
         if !removable {
             button.on_disabled_hover_text(STOCK);
         } else if button.clicked() {

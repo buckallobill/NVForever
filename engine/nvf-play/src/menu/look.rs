@@ -1177,7 +1177,7 @@ pub const QUANTITY_BUTTONS: [&str; 2] = ["sOK", "sCancel"];
 pub fn quantity_words(game: Option<&fnv_game::Game<'_>>) -> [String; 2] {
     QUANTITY_BUTTONS.map(|name| match game {
         Some(g) => fnv_game::ui_loading::game_string(g, name),
-        None => fnv_ui::strings::built_in(name).unwrap_or_default().to_owned(),
+        None => fnv_ui::strings::shown(name).unwrap_or_default().to_owned(),
     })
 }
 

@@ -9,19 +9,20 @@
 use fnv_extender::traits::*;
 use crate::limbs::ActorRig;
 use crate::locomotion::{Locomotion, ALERT_STANCE, SNEAK_STANCE, STANCE, SWIM_STANCES};
+use crate::weapons::{Stance, StanceFiles, WeaponHold};
 use bevy::prelude::*;
 use fnv_sim::FormId;
 use nvf_assets::actor::{ActorCtx, ActorParts};
 use nvf_assets::model::ModelCtx;
 use nvf_play::script::ScriptState;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 pub struct AnimPathsPlugin;
 
 impl Plugin for AnimPathsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<ActorAnimFiles>().add_systems(Update, apply.before(crate::locomotion::drive));
+        app.init_resource::<ActorAnimFiles>().add_systems(Update, (apply, apply_stances).chain().before(crate::locomotion::drive));
     }
 }
 
@@ -186,6 +187,99 @@ fn apply(
     }
 }
 
+/// An actor's weapon stance with its replacements: the shared stance it was made from (to
+/// go back to), the files in it, and what the actor holds.
+struct OwnStance {
+    shared: Arc<Stance>,
+    files: StanceFiles,
+    own: Arc<Stance>,
+}
+
+/// The stances made from a shared one (its address) and the files in them: actors with the
+/// same weapon and files share one.
+type Made = HashMap<(usize, StanceFiles), Weak<Stance>>;
+
+/// What [`apply_stances`] keeps between frames.
+#[derive(Default)]
+struct Stances {
+    owned: HashMap<u32, OwnStance>,
+    made: Made,
+    /// The stance (its address) each actor was last decided to hold for its files: asked
+    /// again only for new files, a new weapon, or files still being read.
+    settled: HashMap<u32, usize>,
+}
+
+/// Each frame, after [`apply`]: the draw, aim, holster and armed movement clips of each
+/// drawn actor's weapon stance come from its own replacement files ([`ActorAnimFiles`],
+/// `Stance::with_replacements`, #1461). The stance itself is shared by every actor of a
+/// skeleton and weapon type, so an actor with files takes a stance of its own; it goes
+/// back to the shared one when they are gone. A new weapon brings the shared stance of its
+/// type, replaced in its turn. As in [`apply`], the files are read off the main thread
+/// first and the actor keeps its stance until they are in.
+fn apply_stances(
+    files: Res<ActorAnimFiles>,
+    parts: Option<ResMut<ActorParts>>,
+    mut models: ModelCtx,
+    mut holds: Query<(&ActorRig, &mut WeaponHold)>,
+    mut state: Local<Stances>,
+) {
+    let Stances { owned, made, settled } = &mut *state;
+    if files.0.is_empty() && owned.is_empty() {
+        return;
+    }
+    let Some(mut parts) = parts else { return };
+    let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
+    if files.is_changed() {
+        settled.clear();
+    }
+    let mut seen = HashSet::new();
+    for (rig, mut hold) in &mut holds {
+        let actor = rig.reference;
+        let own = owned.get(&actor).filter(|o| Arc::ptr_eq(&o.own, &hold.stance));
+        if own.is_some() {
+            seen.insert(actor);
+        }
+        let held = Arc::as_ptr(&hold.stance) as usize;
+        if settled.get(&actor) == Some(&held) {
+            continue;
+        }
+        let shared = own.map_or_else(|| hold.stance.clone(), |o| o.shared.clone());
+        let want = files.0.get(&actor).map(|f| shared.replacements(f)).unwrap_or_default();
+        if own.is_some_and(|o| o.files == want) {
+            settled.insert(actor, held);
+            continue;
+        }
+        if want.is_empty() {
+            if own.is_some() {
+                info!("anim paths: {actor:08X} holds its {} in the shared stance again", shared.prefix);
+                hold.set_stance(shared);
+                seen.remove(&actor);
+            }
+            settled.insert(actor, Arc::as_ptr(&hold.stance) as usize);
+            continue;
+        }
+        // Every read is asked for, then the actor waits for all of them.
+        if want.paths().filter(|f| !ctx.clip_ready(f)).count() > 0 {
+            continue;
+        }
+        let key = (Arc::as_ptr(&shared) as usize, want.clone());
+        let stance = made.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let s = Arc::new(shared.with_replacements(&mut ctx, &rig.skel, &want));
+            made.insert(key, Arc::downgrade(&s));
+            s
+        });
+        let cycle: Vec<&String> = stance.replaced.values().collect();
+        info!("anim paths: {actor:08X} holds its {} with {} replaced clip(s) {cycle:?} and {} armed move(s)", shared.prefix, cycle.len(), want.stand.len() + want.sneak.len());
+        settled.insert(actor, Arc::as_ptr(&stance) as usize);
+        hold.set_stance(stance.clone());
+        owned.insert(actor, OwnStance { shared, files: want, own: stance });
+        seen.insert(actor);
+    }
+    owned.retain(|a, _| seen.contains(a));
+    settled.retain(|a, _| files.0.contains_key(a));
+    made.retain(|_, s| s.strong_count() > 0);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,6 +328,48 @@ mod tests {
         app.update();
         app.update();
         assert!(app.world().resource::<ActorAnimFiles>().0.is_empty(), "no replacements left: nothing published");
+    }
+
+    #[test]
+    fn an_actor_with_files_holds_its_own_stance_until_they_are_gone() {
+        let (mut app, _files) = crate::outfits::tests::asset_fixture();
+        let skel = Arc::new(PreparedSkeleton { names: vec![Some("Weapon".into())], parents: vec![None], locals: vec![Transform::IDENTITY], by_name: HashMap::from([("Weapon".to_string(), 0)]), ..Default::default() });
+        let shared = crate::weapons::tests::aim_only(&skel);
+        let mut actor = |reference: u32| {
+            app.world_mut()
+                .spawn((
+                    ActorRig { reference, base: 1, body: 1, skeleton: "skeleton.nif".into(), skel: skel.clone(), nodes: vec![], base_scale: 1.0 },
+                    WeaponHold::new(shared.clone(), true, 0),
+                ))
+                .id()
+        };
+        let (a, b, other) = (actor(0x2000), actor(0x2001), actor(0x2002));
+        let file = vec!["AnimGroupOverride\\M\\_male\\1hpaim.kf".to_string()];
+        app.insert_resource(ActorAnimFiles(HashMap::from([(0x2000, file.clone()), (0x2001, file.clone()), (0x2002, vec!["AnimGroupOverride\\M\\_male\\2hraim.kf".into()])])));
+        app.add_systems(Update, apply_stances);
+        let held = |app: &App, e: Entity| app.world().get::<WeaponHold>(e).unwrap().stance.clone();
+        app.update();
+        assert!(Arc::ptr_eq(&held(&app, a), &shared), "the file is read off the main thread first");
+        for _ in 0..2000 {
+            if !Arc::ptr_eq(&held(&app, a), &shared) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            app.update();
+        }
+        app.update();
+        let own = held(&app, a);
+        assert!(!Arc::ptr_eq(&own, &shared), "the actor holds a stance of its own");
+        assert!(Arc::ptr_eq(&held(&app, b), &own), "two actors with the same files share it");
+        assert!(Arc::ptr_eq(&held(&app, other), &shared), "another weapon type's file changes nothing");
+        // A new weapon of the type brings the shared stance: replaced again at once.
+        app.world_mut().get_mut::<WeaponHold>(a).unwrap().stance = shared.clone();
+        app.update();
+        assert!(!Arc::ptr_eq(&held(&app, a), &shared));
+        app.world_mut().resource_mut::<ActorAnimFiles>().0.remove(&0x2000);
+        app.update();
+        assert!(Arc::ptr_eq(&held(&app, a), &shared), "the files gone: the shared stance");
+        assert!(Arc::ptr_eq(&held(&app, b), &own));
     }
 
     #[test]

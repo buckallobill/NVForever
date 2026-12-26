@@ -473,6 +473,22 @@ impl WeaponMoves {
         (WeaponMoves { prefix: prefix.to_string(), stand, sneak, hurt }, line)
     }
 
+    /// These moves with an actor's replacement files (`meshes\…` paths) in place of the
+    /// standing and crouched ones they name (`weapons::Stance::with_replacements`). The
+    /// limping ones stay: they do not play with a weapon drawn ([`Locomotion::posture_set`]).
+    pub fn with_replacements(&self, ctx: &mut impl ClipSource, skel: &PreparedSkeleton, stand: &[String], sneak: &[String]) -> WeaponMoves {
+        let mut of = |set: &ClipSet, files: &[String], stance: &str| {
+            let files: Vec<String> = files.iter().map(|f| f.strip_prefix("meshes\\").unwrap_or(f).to_string()).collect();
+            set.with_replacements_for_stances(ctx, skel, &files, &[stance]).0
+        };
+        WeaponMoves {
+            prefix: self.prefix.clone(),
+            stand: of(&self.stand, stand, &self.prefix),
+            sneak: of(&self.sneak, sneak, &format!("sneak{}", self.prefix)),
+            hurt: self.hurt.clone(),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.stand.clips.is_empty() && self.sneak.clips.is_empty() && self.hurt.clips.is_empty()
     }

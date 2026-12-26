@@ -234,3 +234,38 @@ and unverified native/persistence limits. Other action labels retain their own r
 - Log: `reticle: gun dot`, `reticle: gun cross and dot`, `reticle: dot`, `reticle: no
   crosshair` and `…, fixed` beside §7's lines when what shows changes; `settings:
   crosshair preview <style>: …` when the preview shows or the look changes.
+
+## 9. Named moveable statics (#7011)
+
+- [observed: FalloutNV.esm, 2026-12-24, `fnvtool esm inventory FalloutNV.esm`, the
+  records whose `type` is MSTT and whose `full` is not blank] 16 of the 241 moveable statics (MSTT) carry a display name
+  (FULL); none of the 6785 statics (STAT) does. The 16, by
+  FormID and Editor ID:
+
+  | FormID | Editor ID | FormID | Editor ID |
+  |---|---|---|---|
+  | 0x000182B8 | RRVertibirdEffects01 | 0x000A48BA | Stool |
+  | 0x0006EE14 | TGVertibird01 | 0x000C8585 | MQ04MilkBottle |
+  | 0x000864A1 | MQ11VertEncountBridge | 0x000C8588 | MQ04GlassPitcher |
+  | 0x0008F8B5 | SubDiningChair | 0x000C8589 | MQ04DrinkingGlass |
+  | 0x00092021 | RepConFXDustMyst | 0x000C858A | MQ04CoffeeMug |
+  | 0x00092126 | DLCPittWeldingGun01 | 0x001375ED | NVTruckTrailer06Door |
+  | 0x00092127 | DLCPittShovel01 | 0x0016192C | WWSkeletonOwen |
+  | 0x0009212F | DLCPittFlint01 | 0x0016192D | WWSkeletonBeru |
+
+  The last two are the Wild Wasteland skeletons outside Nipton, placed as 0x00161989
+  (WWSkeletonOwen) and 0x00161988 (WWSkeletonBeru) under the enable parent 0x0016192E (an
+  XMarker whose own parent is WildWastelandEnabler 0x000ED563). An
+  MSTT's only other field is the "On Local Map" flag (DATA): nothing in it says what
+  activating one does.
+- [hypothesis: the player's report R-XMG6RJ8K, "the Skeletons should have names that
+  light up when looking at them"; not captured] The original shows a named moveable
+  static's name under the crosshair with no action, as it does a creature with nothing to
+  say. Observer check 7011-named-moveable-statics asks.
+- Built: a named MSTT is a base form (`fnv_sim::forms::BaseData::Static`; a nameless one,
+  or one with a blank name, is not, as before) and the crosshair shows its name alone
+  (`Action::Name`); E does nothing (`activate …: nothing to do (name only)`), and a
+  script's Activate on one has no default action (`NoDefault`), as before.
+- [design] Only the collision ray names one: its render box is no candidate, so a dust
+  cloud drawn without collision takes no crosshair, and a stool's box does not take it from
+  an item lying on the stool. Log: `target 0x00161989 Owen () by Collision at …`.

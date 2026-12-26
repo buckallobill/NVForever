@@ -199,6 +199,16 @@ pub fn exit_message(code: Option<i32>, success: bool, logs: Option<&Path>) -> Op
     if success {
         return None;
     }
+    // STATUS_IN_PAGE_ERROR [documented: Microsoft, "NTSTATUS Values"]: a page of a mapped file
+    // could not be read back (#9936; the run log's words: `engine/nvforever/src/crash.rs`
+    // `IN_PAGE_WORDS`).
+    if code.map(|c| c as u32) == Some(0xC000_0006) {
+        let first = "The game stopped because a file could not be read back from the disk (exit code 0xC0000006). Check the drive the game and its data are on: it may be failing, or have been disconnected.";
+        return Some(match logs {
+            Some(l) => format!("{first} The game's logs are in {}.", l.display()),
+            None => first.to_string(),
+        });
+    }
     let how = match code {
         // Windows reports a crash as a large unsigned code (0xC0000005): shown in hex.
         Some(c) if !(-255..=255).contains(&c) => format!("exit code 0x{:08X}", c as u32),
@@ -331,6 +341,9 @@ mod tests {
         assert!(m.starts_with("The game stopped with an error (exit code 1). Its logs are in ") && m.contains("logs"), "{m}");
         assert_eq!(exit_message(Some(-1073741819), false, None).unwrap(), "The game stopped with an error (exit code 0xC0000005).");
         assert_eq!(exit_message(None, false, None).unwrap(), "The game stopped with an error (no exit code).");
+        // #9936: a page of a file that could not be read back is said in words.
+        let m = exit_message(Some(0xC000_0006_u32 as i32), false, Some(&logs)).unwrap();
+        assert!(m.starts_with("The game stopped because a file could not be read back from the disk (exit code 0xC0000006). Check the drive") && m.contains("The game's logs are in "), "{m}");
     }
 
     /// The original game's program set as `[Launcher] Exe` is passed over: Play would start

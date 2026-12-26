@@ -1015,7 +1015,9 @@ not written into `screen()`, because other menus share the tree [design].
   not isolated.
 - 960 / window height (`resolution_converter`) is what the shared tree holds, and the original
   reads the same with the Pip-Boy open, above. So lines differ from the hand-built `THICK` of 2
-  behind the switch.
+  behind the switch. The converter is that while the Pip-Boy is the open menu, and
+  under the live one while its "How many?" prompt is up; otherwise under the live one, and while
+  it goes down, it is the HUD's, divided by the HUD scale (menu-xml.md §4.2, #9909).
 
 **Hand-built value, tile target, what must stay** [design: values come from `Snapshot` and
 `StatsView`; a writer works no figure out again]:
@@ -2248,7 +2250,7 @@ original's code writes there]; ours move by DATA's continuous pane.
   game is paused whatever the menu-pause setting says, and the Pip-Boy's keys and pointer
   take nothing (`crate::pad::PageKeys` reads none). Save, Load and Settings work from it;
   a load or the main menu closes the Pip-Boy, as a load closes any menu
-  (`nvf_play::pause::OverPipBoy`). F1, F2, F3 show STATS, ITEMS, DATA; A/D and
+  (`nvf_play::pause::OverMenu`). F1, F2, F3 show STATS, ITEMS, DATA; A/D and
   Left/Right the tabs [design]. On the controller LT/RT step the pages (round again)
   and the D-pad's left/right the tabs [design: owner 2026-11-02; controller.md §3]. ITEMS: Up/Down (W/S), Page Up/Down, the wheel, Enter or
   Space to equip, unequip or use [design]. A right click on a row drops one (a stack asks

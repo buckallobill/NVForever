@@ -193,6 +193,7 @@ pub fn reset_quest(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let (running, delay) = g.quests.get(&q).map_or((false, None), |s| (s.running, s.delay));
     let start_enabled = g.data.quests.get(&q).is_some_and(crate::quest::QuestDef::start_enabled);
     let running = start_enabled || (running && ctx.quest == Some(q));
+    g.coop_replay_hold.remove(&q);
     g.quests.insert(q, crate::quest::QuestState { running, delay, ..Default::default() });
     g.instances.remove(&InstKey::Quest { quest: q });
     none()

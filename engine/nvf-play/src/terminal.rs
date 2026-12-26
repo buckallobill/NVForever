@@ -149,6 +149,15 @@ pub struct OpenTerminal {
     pub reference: u32,
 }
 
+/// This player lost a terminal's hacking game and the terminal is now locked out for good
+/// (`fnv_game::terminal::Access::LockedOut`; not when the no-lockout tweak kept it as it
+/// was). Co-op tells the other players (#9277), as it does a hacked one
+/// (`crate::lockpick::LockOpened`).
+#[derive(Message, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalLockedOut {
+    pub reference: u32,
+}
+
 /// The picture the screen is drawn into, one logical unit to a unit of the interface: the
 /// canvas is its top left [`screen::CANVAS`] (as the Pip-Boy's, `crate::pipboy`). Its
 /// physical pixel size scales up to match the projected glass pixels (`scale * TARGET`)
@@ -600,6 +609,7 @@ impl Plugin for TerminalPlugin {
             .insert_resource(TerminalAid { steps, science: None })
             .add_message::<OpenTerminal>()
             .add_message::<TerminalInput>()
+            .add_message::<TerminalLockedOut>()
             .add_systems(Startup, (read_words, setup_image, touch::load))
             .add_systems(
                 Update,
@@ -1144,6 +1154,8 @@ type TerminalApplyOut<'w> = (
     ResMut<'w, ReadEntries>,
     Res<'w, MenuRows>,
     Option<ResMut<'w, crate::codemod_p2b::Phase2bEventQueue>>,
+    // Optional: a test app without the plugin's messages still runs `apply`.
+    Option<ResMut<'w, Messages<TerminalLockedOut>>>,
 );
 
 #[allow(clippy::too_many_arguments)]
@@ -1158,7 +1170,7 @@ fn apply(
     mut stats: ResMut<TerminalStats>,
     mut rng: Local<Option<ChaCha8Rng>>,
     touch: Option<Res<touch::TouchState>>,
-    (mut sounds, mut opened, mut read, drawn, mut p2b_hooks): TerminalApplyOut,
+    (mut sounds, mut opened, mut read, drawn, mut p2b_hooks, mut locked_out): TerminalApplyOut,
 ) {
     let now = time.elapsed_secs();
     // The hover sound's gap is real time: the menu's pause and the game's speed do not
@@ -1253,6 +1265,11 @@ fn apply(
                         stats.locked_out += 1;
                         info!("terminal: >{entered}: wrong word, no attempts left: the terminal is locked for good");
                         rules::hacked(&mut rt.game, reference, false);
+                        if rt.game.terminals.access.get(&reference) == Some(&rules::Access::LockedOut) {
+                            if let Some(m) = locked_out.as_deref_mut() {
+                                m.write(TerminalLockedOut { reference: reference.0 });
+                            }
+                        }
                         if let Some(q) = p2b_hooks.as_deref_mut().filter(|q| q.wants(crate::codemod_p2b::Phase2bHook::Hack)) {
                             q.push(crate::codemod_p2b::Phase2bEvent::Hack { reference, granted: false, locked_out: true, guesses: stats.guesses });
                         }

@@ -31,6 +31,9 @@ mod use_weapon_heading;
 #[path = "carry/unconscious_sleep.rs"]
 mod unconscious_sleep;
 
+#[path = "carry/bed_entry.rs"]
+mod bed_entry;
+
 #[path = "carry/door_swing_goal.rs"]
 mod door_swing_goal;
 
@@ -3747,6 +3750,8 @@ fn a_sandboxer_leaves_furniture_flagged_ignored_by_sandbox() {
     assert!(did.iter().any(|d| matches!(d, Doing::AtIdleMarker(m) if m.0 == IDLE_C)), "{did:?}");
     assert!(!did.iter().any(|d| matches!(d, Doing::Sitting(_))), "{did:?}");
     assert!(s.events(R_SB_OBJECTS).iter().all(|e| !matches!(e, AiEvent::Furniture { furniture: Some(_) })));
+    // The log says why, once (#8893); the idle marker, not furniture, is not told.
+    assert_eq!(eligibility(&s, R_SB_OBJECTS), [(CHAIR_C, "excluded", "ignored-by-sandbox")], "told once");
 }
 
 #[test]

@@ -655,7 +655,9 @@ fn add_main_world(app: &mut App) -> AirGate {
                 .after(crate::underwater::underwater_fog),
             crate::medium_air_local::collect_air_local_lights
                 .run_if(air_in_use)
-                .after(follow_air),
+                .after(follow_air)
+                // It reads which lights are seen, and their layers (place_layers.rs).
+                .after(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
             follow_cloud_mean.run_if(|w: Option<Res<AirWanted>>| w.is_some_and(|w| w.0)).run_if(resource_exists::<Assets<Image>>),
             forget_cloud_mean.run_if(|w: Option<Res<AirWanted>>, images: Option<Res<Assets<Image>>>| !(w.is_some_and(|w| w.0) && images.is_some())),
         ),

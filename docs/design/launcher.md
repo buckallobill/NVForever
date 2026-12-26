@@ -339,7 +339,9 @@ Graphics, the launcher on High performance [design].
   the window only polls, never waits. A game that ended for a lost graphics device (the
   engine's own log lines for it, or a crash report it wrote since the start) is said as a
   graphics driver error, in our own words; one that crashed inside an overlay another program
-  put into it (ReShade, RivaTuner) names it and says what to do (#9767). A program the game started that keeps the pipe
+  put into it (ReShade, RivaTuner, GPU Tweak III) names it and says what to do (#9767); one that
+  ended with `0xC0000006` says that a file could not be read back from the disk and to check
+  the drive (#9936). A program the game started that keeps the pipe
   open delays the end by at most 2 s. While only the game runs the window is not woken
   every second; the watch asks for a repaint when the game ends (#6520 [hypothesis]: a
   window drawing through OpenGL while the driver is reset for the game may stop answering).
