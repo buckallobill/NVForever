@@ -429,6 +429,7 @@ impl UnwrittenBody {
 
 /// A save whose snapshot is taken, waiting for its picture.
 struct Unwritten {
+    leave: Option<LeaveReply>,
     path: PathBuf,
     header: SaveHeader,
     body: UnwrittenBody,
@@ -440,6 +441,7 @@ struct Unwritten {
 
 /// A file written on the writer thread: body and thumbnail bytes, or why not.
 struct Written {
+    leave: Option<LeaveReply>,
     trunks: WrittenTrunks,
     path: PathBuf,
     kind: SaveKind,
@@ -704,7 +706,19 @@ fn player_dead(world: &World) -> bool {
 /// (XP, level, perks) reaches its own save [design]. Still refused: a loading screen, a
 /// dead player. Present only while that autosave is asked for.
 #[derive(Resource, Default)]
-pub struct LeaveSave;
+pub struct LeaveSave {
+    started: bool,
+    // One reply per departure, even when another writer has the same rolling slot.
+    reply: LeaveReply,
+}
+
+type LeaveReply = Arc<std::sync::OnceLock<Result<PathBuf, String>>>;
+
+impl LeaveSave {
+    pub fn result(&self) -> Option<&Result<PathBuf, String>> {
+        self.reply.get()
+    }
+}
 
 /// Which of the play states the game is in, for [`refusal`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -803,7 +817,8 @@ pub fn not_now(world: &World) -> Option<String> {
 }
 
 fn write_saves(world: &mut World) {
-    if world.resource::<SaveQueue>().0.is_empty() || world.contains_resource::<PendingEngine>() {
+    let pending = world.get_resource::<LeaveSave>().is_some_and(|leave| !leave.started);
+    if (!pending && world.resource::<SaveQueue>().0.is_empty()) || world.contains_resource::<PendingEngine>() {
         return;
     }
     if let Some(why) = not_now(world) {
@@ -834,7 +849,17 @@ fn write_saves(world: &mut World) {
         }
         return;
     }
-    let reqs = std::mem::take(&mut world.resource_mut::<SaveQueue>().0);
+    let mut reqs = std::mem::take(&mut world.resource_mut::<SaveQueue>().0);
+    let mut reply = None;
+    if let Some(mut leave) = world.get_resource_mut::<LeaveSave>() {
+        // Keep the slot for this snapshot through hand-off. Coalesce other autos.
+        reqs.retain(|r| r.kind != SaveKind::Auto);
+        if !leave.started {
+            leave.started = true;
+            reply = Some(leave.reply.clone());
+            reqs.push(SaveRequest { name: fnv_save::AUTO_NAME.into(), kind: SaveKind::Auto });
+        }
+    }
     // One file per slot and name in a frame.
     let mut done: Vec<(SaveKind, String)> = Vec::new();
     for r in reqs {
@@ -843,7 +868,11 @@ fn write_saves(world: &mut World) {
             continue;
         }
         done.push(key);
-        if let Err(e) = save_now(world, &r) {
+        let leave = if r.kind == SaveKind::Auto { reply.take() } else { None };
+        if let Err(e) = snapshot(world, &r, leave.clone()) {
+            if let Some(reply) = leave {
+                let _ = reply.set(Err(e.clone()));
+            }
             warn!("save: failed: {e}");
             say_in_the_corner(world, failed_note(r.kind, &e));
             world.resource_mut::<SaveLog>().0.push(format!("Save failed: {e}"));
@@ -915,6 +944,10 @@ fn save_file_names(path: &std::path::Path, dir: Option<&std::path::Path>) -> (St
 }
 
 fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
+    snapshot(world, r, None)
+}
+
+fn snapshot(world: &mut World, r: &SaveRequest, leave: Option<LeaveReply>) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let cfg = world.resource::<SaveConfig>().clone();
     let name = match r.kind {
@@ -1025,6 +1058,7 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
     }
     let snapshot_ms = t0.elapsed().as_secs_f64() * 1e3;
     world.resource_mut::<SaveWrites>().waiting.push(Unwritten {
+        leave,
         path,
         header,
         body: UnwrittenBody::Pending(Box::new(body)),
@@ -1384,7 +1418,7 @@ fn start_writer(w: &mut SaveWrites, batch: Vec<Unwritten>, shot: Option<Shot>) {
                     .map(|()| (bytes.len(), png.len()))
                     .map_err(|e| e.to_string())
             });
-            let _ = tx.send(Written { trunks, path: u.path, kind: u.kind, result, refs: u.refs, t0: u.t0, snapshot_ms: u.snapshot_ms });
+            let _ = tx.send(Written { leave: u.leave, trunks, path: u.path, kind: u.kind, result, refs: u.refs, t0: u.t0, snapshot_ms: u.snapshot_ms });
         }
     }));
 }
@@ -1465,6 +1499,9 @@ fn report_written(world: &mut World) {
             }
         };
         world.resource_mut::<SaveLog>().0.push(line);
+        if let Some(reply) = d.leave {
+            let _ = reply.set(d.result.as_ref().map(|_| d.path.clone()).map_err(Clone::clone));
+        }
         world.write_message(SaveDone { path: d.path, result: d.result.map(|_| ()) });
     }
 }
@@ -2808,6 +2845,7 @@ mod tests {
 
         let (mut writes, bridge) = SaveWrites::new_with_bridge();
         writes.waiting.push(Unwritten {
+            leave: None,
             path: path.clone(),
             header: SaveHeader::new(SaveKind::Quick),
             body: UnwrittenBody::Bytes(b"{}".to_vec()),
@@ -2858,6 +2896,7 @@ mod tests {
         // cleared and the save still writes without a thumbnail, still without hiding UI.
         let timeout_path = dir.join("timeout.nvfsave");
         world.resource_mut::<SaveWrites>().waiting.push(Unwritten {
+            leave: None,
             path: timeout_path.clone(),
             header: SaveHeader::new(SaveKind::Quick),
             body: UnwrittenBody::Bytes(b"{}".to_vec()),
@@ -2884,6 +2923,7 @@ mod tests {
         // request 3 is active is discarded and never misattributed to save 3.
         let later_path = dir.join("later.nvfsave");
         world.resource_mut::<SaveWrites>().waiting.push(Unwritten {
+            leave: None,
             path: later_path.clone(),
             header: SaveHeader::new(SaveKind::Quick),
             body: UnwrittenBody::Bytes(b"{}".to_vec()),

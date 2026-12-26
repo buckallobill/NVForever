@@ -183,14 +183,13 @@ pub(super) fn guest_leaves(
     real: Res<Time<Real>>,
     mut coop: ResMut<Coop>,
     (mut to_menu, mut hold): (MessageReader<nvf_play::pause::MainMenuRequest>, ResMut<HoldLeave>),
-    (mut saves, mut done): (MessageWriter<nvf_play::save::SaveRequest>, MessageReader<nvf_play::save::SaveDone>),
+    leave: Option<Res<nvf_play::save::LeaveSave>>,
     solo: Option<Res<nvf_play::save::SoloBase>>,
     (loading, mut loads, mut exit): (Option<Res<nvf_play::loading::Loading>>, ResMut<Messages<nvf_play::save::LoadRequest>>, MessageWriter<AppExit>),
     menu: Option<Res<nvf_play::main_menu::MainMenu>>,
 ) {
     let now = real.elapsed_secs_f64();
     let quit = to_menu.read().last().is_some();
-    let saved = done.read().find(|d| d.result.is_ok()).map(|d| d.path.clone());
     // Only a guest that was in a host's world has a game of its own to keep.
     let in_world = solo.as_deref().is_some_and(|s| s.0.is_some());
     // A load of another save asked while a guest in the host's world: its own game is saved
@@ -233,17 +232,24 @@ pub(super) fn guest_leaves(
     if !*asked {
         *asked = true;
         // The save is not held up by a menu, a conversation or a script (module notes).
-        commands.insert_resource(nvf_play::save::LeaveSave);
-        saves.write(nvf_play::save::SaveRequest { name: String::new(), kind: fnv_save::SaveKind::Auto });
+        commands.insert_resource(nvf_play::save::LeaveSave::default());
         return;
     }
-    if saved.is_none() && !late {
-        return;
-    }
-    match &saved {
-        Some(p) => info!("co-op: autosaved ({}): to the main menu", p.display()),
-        None => warn!("co-op: no autosave after {SAVE_WAIT} s: to the main menu without it"),
-    }
+    let saved = match leave.as_deref().and_then(nvf_play::save::LeaveSave::result) {
+        Some(Ok(path)) => {
+            info!("co-op: autosaved ({}): to the main menu", path.display());
+            Some(path.clone())
+        }
+        Some(Err(e)) => {
+            warn!("co-op: departure autosave failed: {e}");
+            None
+        }
+        None if !late => return,
+        None => {
+            warn!("co-op: no autosave after {SAVE_WAIT} s: to the main menu without it");
+            None
+        }
+    };
     commands.remove_resource::<nvf_play::save::LeaveSave>();
     let ends = ends_lobby(&coop.leaving, coop.joined_code.is_some());
     // Still in the host's world until the main menu is up (`follow_npcs`).
@@ -361,6 +367,26 @@ mod tests {
         ] {
             assert!(ends_lobby(&real, true), "a real leave autosaves and checks out (#5990)");
         }
+    }
+
+    #[test]
+    fn an_earlier_autosave_cannot_finish_a_departure() {
+        use nvf_play::save::{LoadRequest, SaveDone, SaveRequest};
+        let mut app = App::new();
+        let mut coop = Coop::new(String::new());
+        coop.leaving = Leaving::Exit { since: 0.0, asked: false };
+        app.insert_resource(coop)
+            .init_resource::<Time<Real>>()
+            .init_resource::<HoldLeave>()
+            .add_message::<nvf_play::pause::MainMenuRequest>()
+            .add_message::<LoadRequest>()
+            .add_message::<SaveRequest>()
+            .add_message::<SaveDone>()
+            .add_systems(Update, guest_leaves);
+        app.update();
+        app.world_mut().write_message(SaveDone { path: "autosave.nvfsave".into(), result: Ok(()) });
+        app.update();
+        assert!(matches!(app.world().resource::<Coop>().leaving, Leaving::Exit { asked: true, .. }));
     }
 
     #[test]
