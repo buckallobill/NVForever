@@ -1602,6 +1602,12 @@ impl PhysWorld {
         }
         let on_walkable = on_walkable && !launched_up && !tether_lifted;
 
+        // The own player (id zero) and the rigs a mod made solid for it alone. Before the
+        // slope below, so a step held back adds no rise.
+        if c.id == 0 && c.carrier.is_none() && self.has_local_rig_colliders() {
+            self.limit_local_step(c, Pose::from_translation(c.center(k)), &mut desired);
+        }
+
         // Up a walkable slope the character keeps its speed along the surface: the game
         // ran up a 32-degree ramp at 288 units/s horizontally, its run speed times the
         // cosine, where sliding the flat velocity along the slope gives the cosine

@@ -1,6 +1,6 @@
 # Collision on a skinned rig
 
-Use `nvforever:api/rig-collision@0.2.0` with `world.collide`. The extension is imported by the 0.2 and later worlds. Creating a skinned rig also needs API 0.3 or newer and `anim.rig`. Only the world host may change collision. Pass the token of a live skinned rig owned by the calling mod instance. Luau accepts the handle directly.
+Use `nvforever:api/rig-collision@0.2.0` with `world.collide`. The extension is imported by the 0.2 and later worlds. Creating a skinned rig also needs API 0.3 or newer and `anim.rig`. Only the world host may change collision; for a rig only the own player bumps into, on a guest too, see `set_local_rig_colliders` in [the 0.4 API](../codemods/api-0.4.md). Pass the token of a live skinned rig owned by the calling mod instance. Luau accepts the handle directly.
 
 ```lua
 local ok, err = rig_collision.set_rig_colliders(rig, {

@@ -417,7 +417,9 @@ impl Phase2dBridge {
     ) -> bool {
         let mut st = self.lock();
         let guest = st.coop_guest_mode;
-        let Phase2dState { rig_collision, attachments, .. } = &mut *st;
+        let Phase2dState { rig_collision, local_rig_collision, attachments, .. } = &mut *st;
+        // For the own player alone: it does not make the rig a target.
+        local_rig_collision.sample(owner, token, attachments, &mut sample);
         let solid = !guest && rig_collision.sample(owner, token, attachments, &mut sample);
         for a in attachments.live.values_mut() {
             if let ActorAnchor::Rig(id, bone) = &a.spec.anchor {

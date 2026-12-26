@@ -588,7 +588,8 @@ pub struct AttachmentExit {
 pub enum Phase2dCommand {
     /// A write to an object's surface state, checked by [`Phase2dHost::check_surface`].
     Surface { target: crate::surface::SurfaceTarget, op: crate::surface::SurfaceOp },
-    RigColliders { token: HandleToken, spec: Option<RigColliders> },
+    /// `local`: the set that stops only this machine's own player, on a guest too.
+    RigColliders { token: HandleToken, spec: Option<RigColliders>, local: bool },
     AttachActor { token: HandleToken, spec: AttachmentSpec },
     UpdateAttachment { token: HandleToken, patch: AttachmentPatch },
     DetachActor { token: HandleToken, exit: AttachmentExit },
@@ -965,7 +966,7 @@ pub trait Phase2dHost: Send + Sync {
     fn capture_rig(&self, _token: HandleToken, _pos: [f32;3], _rot: [f32;4], _scale: f32) {}
     fn object_kind(&self, _owner: &OwnerScope, _id: &str) -> Option<&'static str> { None }
 
-    fn solid_rigs(&self, _owner: &OwnerScope) -> Vec<HandleToken> { Vec::new() }
+    fn solid_rigs(&self, _owner: &OwnerScope, _local: bool) -> Vec<HandleToken> { Vec::new() }
     fn attachment_authority(&self) -> bool { false }
     fn take_attachment_events(&self, _owner: &OwnerScope) -> Vec<AttachmentEvent> { Vec::new() }
     fn attachment_exit(&self, _owner: &OwnerScope, _token: HandleToken, _exit: AttachmentExit) -> Option<[f32; 3]> { None }

@@ -1537,6 +1537,9 @@ fn advance_skinned_rigs_and_springs(
 ) {
     let dt = time.delta_secs();
     let Some(bridge) = bridge else {
+        if let Some(phys) = phys.as_deref_mut().filter(|p| p.world.has_local_rig_colliders()) {
+            phys.world.sync_local_rig_colliders([]);
+        }
         return;
     };
 
@@ -1590,9 +1593,11 @@ fn advance_skinned_rigs_and_springs(
     let seats = seats.as_deref();
     let solid = seats.is_some_and(|b| b.colliders_active());
     let reconcile = solid || *had_colliders;
-    if runtime.rigs.is_empty() && !reconcile { return; }
-    let sample = seats.filter(|b| solid || b.attachments_active());
-    if let Some(b) = seats.filter(|_| solid) { b.begin_rig_frame(); }
+    let local = seats.is_some_and(|b| b.local_colliders_active());
+    let reconcile_local = local || phys.as_deref().is_some_and(|p| p.world.has_local_rig_colliders());
+    if runtime.rigs.is_empty() && !reconcile && !reconcile_local { return; }
+    let sample = seats.filter(|b| solid || local || b.attachments_active());
+    if let Some(b) = seats.filter(|_| solid || local) { b.begin_rig_frame(); }
 
     // 2. Advance skinned rig clip blend trees and evaluate Rig-targeted IK in the same frame.
     let clock = phys.as_deref().map(|p| p.draw_clock());
@@ -1754,6 +1759,14 @@ fn advance_skinned_rigs_and_springs(
         }
     }
     // Reconcile once more on last release, including when no rigs remain.
+    if reconcile_local {
+        if let Some(phys) = phys.as_deref_mut() {
+            match seats.filter(|_| local) {
+                Some(b) => b.sync_local_rig_colliders(&mut phys.world),
+                None => phys.world.sync_local_rig_colliders([]),
+            }
+        }
+    }
     if reconcile {
         if let Some(mut phys) = phys {
             if let Some(b) = seats {

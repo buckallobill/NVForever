@@ -117,7 +117,8 @@ impl Registry {
 impl Phase2dBridge {
     pub fn begin_rig_frame(&self) {
         let mut st = self.lock();
-        for e in st.rig_collision.local.values_mut() {
+        let st = &mut *st;
+        for e in st.rig_collision.local.values_mut().chain(st.local_rig_collision.local.values_mut()) {
             e.frame.clear();
         }
     }
@@ -130,6 +131,15 @@ impl Phase2dBridge {
             .filter(|e| !e.frame.is_empty())
             .map(|e| (e.wire, e.frame.clone()))
             .collect()
+    }
+
+    /// The rigs only the own player bumps into, each kept whole; not one the player rides.
+    pub fn sync_local_rig_colliders(&self, world: &mut fnv_phys::PhysWorld) {
+        let st = self.lock();
+        let rigs = st.local_rig_collision.local.values()
+            .filter(|e| e.frame.first().is_some_and(|s| !s.ignore.contains(&PLAYER_REF)))
+            .map(|e| e.frame.as_slice());
+        world.sync_local_rig_colliders(rigs);
     }
 
     pub fn sync_rig_colliders(&self, world: &mut fnv_phys::PhysWorld) {

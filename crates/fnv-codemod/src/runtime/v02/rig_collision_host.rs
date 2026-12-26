@@ -2,6 +2,7 @@ use super::*;
 use crate::phase2d::{
     validate_quat, Phase2dCommand, RigColliders, RigGeometry, RigShape, MAX_RIG_SHAPES,
 };
+use crate::runtime::v04::local_rig_colliders;
 use rig_collision as api;
 
 fn length(v: f32) -> Result<f32, types::Error> {
@@ -48,11 +49,18 @@ impl Data {
         &mut self,
         raw: u64,
         request: Option<api::Spec>,
+        local: bool,
     ) -> Result<(), types::Error> {
+        if local && self.api < crate::ApiVersion::V04 {
+            return Err(gameplay::error(
+                ErrorCode::Denied,
+                "local-rig-colliders requires api = \"0.4\"",
+            ));
+        }
         self.v02_stage("rig-collision", "world.collide", request.is_some())?;
         let owner = &self.scope.owner;
         let mut state = self.scope.state();
-        if !state.phase2d().is_some_and(|h| h.attachment_authority()) {
+        if !state.phase2d().is_some_and(|h| local || h.attachment_authority()) {
             return Err(gameplay::error(
                 ErrorCode::Denied,
                 "rig collision requires the world host",
@@ -73,7 +81,7 @@ impl Data {
                     "expected 1..16 shapes and at most 32 nonzero actor IDs".into(),
                 ));
             }
-            if !state.check_rig_budget(owner, token) {
+            if !state.check_rig_budget(owner, token, local) {
                 return Err(invalid_arg("solid rig limit reached".into()));
             }
             Some(RigColliders {
@@ -85,16 +93,26 @@ impl Data {
         } else {
             None
         };
-        state.record_phase2d_command(owner, Phase2dCommand::RigColliders { token, spec });
+        state.record_phase2d_command(owner, Phase2dCommand::RigColliders { token, spec, local });
         Ok(())
     }
 }
 
 impl api::Host for Data {
     fn set_rig_colliders(&mut self, rig: u64, request: api::Spec) -> Result<(), types::Error> {
-        self.edit_rig_collision(rig, Some(request))
+        self.edit_rig_collision(rig, Some(request), false)
     }
     fn clear_rig_colliders(&mut self, rig: u64) -> Result<(), types::Error> {
-        self.edit_rig_collision(rig, None)
+        self.edit_rig_collision(rig, None, false)
+    }
+}
+
+impl local_rig_colliders::Host for Data {
+    fn set_local_rig_colliders(&mut self, rig: u64, shapes: Vec<api::Shape>) -> Result<(), types::Error> {
+        let request = api::Spec { shapes, ignore: Vec::new(), collides_with: api::Mask::Actors };
+        self.edit_rig_collision(rig, Some(request), true)
+    }
+    fn clear_local_rig_colliders(&mut self, rig: u64) -> Result<(), types::Error> {
+        self.edit_rig_collision(rig, None, true)
     }
 }

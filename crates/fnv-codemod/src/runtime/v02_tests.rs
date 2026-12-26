@@ -222,6 +222,9 @@ fn rig_collision_requires_permission_before_handle_lookup() {
     let err = v02::rig_collision::Host::clear_rig_colliders(data, 1).unwrap_err();
     assert_eq!(err.code, ErrorCode::Denied);
     assert!(err.message.contains("world.collide"));
+    let err = crate::runtime::v04::local_rig_colliders::Host::clear_local_rig_colliders(data, 1).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Denied);
+    assert!(err.message.contains("0.4"));
     let wasm = fixture(&import("nvforever:api/rig-collision@0.2.0"), "", "", "", "");
     let denied = host().load(&manifest_v02(), &wasm).unwrap_err();
     assert!(format!("{denied:#}").contains("world.collide"));

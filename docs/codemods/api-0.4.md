@@ -576,6 +576,30 @@ Any other gives `nil` and an error that lists them. `nil` takes the material awa
 - The `projectile-hit` event gives a material code for such a body. Code mod 32 is the
   game's collision material nearest to the name.
 
+## A rig only the own player bumps into
+
+`rig_collision.set_rig_colliders` is the world host's. For a rig that each game draws for
+itself (an animal, a cart), a guest would walk through it. With `world.collide`, on the host
+and on a guest alike (`local-rig-colliders@0.4.0`):
+
+```lua
+if type(rig_collision.set_local_rig_colliders) == "function" then
+    local ok, err = rig_collision.set_local_rig_colliders(rig, {
+        shapes = {{kind="capsule", radius=24, half_height=20, local_offset={x=0,y=0,z=50}}},
+    })
+end
+rig_collision.clear_local_rig_colliders(rig)
+```
+
+- Only this machine's own player is stopped, as they walk. Other people, vehicles, shots,
+  the camera and paths do not meet it, and nothing is sent to other players.
+- Only `shapes` is read, 1 to 16 as `set_rig_colliders` takes them. A second call replaces
+  the first. A mod has eight such rigs, beside its eight shared ones.
+- The shapes follow the rig and go with it. They do not push or carry anybody.
+- A player more than a few units inside (getting off, or the rig walked onto them) walks out
+  through the whole rig, and is stopped again from outside. Somebody seated on the rig does
+  not meet it.
+
 ## How a limp body falls
 
 A corpse, somebody knocked out (`physics.set_ragdoll`) and the limp bodies of a

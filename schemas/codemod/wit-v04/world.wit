@@ -1673,6 +1673,19 @@ interface limp-bodies {
     set-limp-feel: func(actor: u32, feel: option<limp-feel>) -> result<_, error>;
 }
 
+// Gated by `world.collide` (api = "0.4"). A rig the mod owns as an obstacle for this
+// machine's own player and nothing else, on the host and on a guest. `rig-collision` is in
+// the 0.2 package, which stays as it is, and is the world host's.
+interface local-rig-colliders {
+    use nvforever:api/types@0.1.0.{error};
+    use nvforever:api/rig-collision@0.2.0.{shape};
+
+    /// 1 to 16 shapes on a rig, at most eight such rigs a mod; a second call replaces the
+    /// first. They follow the rig and go with it. A player well inside one is not held.
+    set-local-rig-colliders: func(rig: u64, shapes: list<shape>) -> result<_, error>;
+    clear-local-rig-colliders: func(rig: u64) -> result<_, error>;
+}
+
 // Gated by `ui.overlay` (api = "0.4"). No 0.4 interface covered the HUD, and `hud-overlay`
 // belongs to the 0.2 package, which stays as it is. To keep the crosshair off, or to hold
 // the player's shot, a mod calls `input-camera.consume-control` with "crosshair" or
@@ -1766,6 +1779,7 @@ world code-mod-host-v04 {
     import water;
     import container-rules;
     import limp-bodies;
+    import local-rig-colliders;
 }
 
 world code-mod-v04 {
@@ -1802,6 +1816,7 @@ world code-mod-v04 {
     import water;
     import container-rules;
     import limp-bodies;
+    import local-rig-colliders;
     use motion-types.{actor-frame-in, motion-out, actor-post, pose-out};
     use events-v04.{event-v04};
     // Motion tier (docs/design/code-mods-0.4-animation.md §4-5). Only called on

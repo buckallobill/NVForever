@@ -170,7 +170,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     ),
     v02("ai.control", "Direct actors and companions", &["ai-patrols"]),
     v02("dialogue.write", "Add dialogue", &["dialogue-audio"]),
-    v02("world.collide", "Make owned rigs solid", &["rig-collision"]),
+    v02("world.collide", "Make owned rigs solid", &["rig-collision", "local-rig-colliders"]),
     v02("actors.attach", "Attach actors to moving anchors", &["attachments"]),
     v02("vehicles.control", "Spawn and drive vehicles, including exterior door travel", &["vehicles", "ride-crash", "vehicle-motion"]),
     v03(
@@ -454,6 +454,7 @@ const V04_GATED: &[&str] = &[
     "water",
     "container-rules",
     "limp-bodies",
+    "local-rig-colliders",
 ];
 
 /// How preflight treats one `nvforever:api/<interface>@<version>` import.
@@ -583,7 +584,7 @@ pub(crate) fn import_any_permissions(
         }
         "ai-patrols" => &["ai.control"],
         "dialogue-audio" => &["dialogue.write"],
-        "rig-collision" => &["world.collide"],
+        "rig-collision" | "local-rig-colliders" => &["world.collide"],
         "attachments" => &["actors.attach"],
         "vehicles" | "ride-crash" | "vehicle-motion" => &["vehicles.control"],
         "coop-net" | "coop-players" => &["net.sync"],

@@ -29,7 +29,7 @@ fn spec(n: usize) -> RigColliders {
 fn edit(b: &Phase2dBridge, o: &OwnerScope, n: usize, spec: Option<RigColliders>) {
     b.apply_actions(&[Phase2dAction::Command {
         owner: o.clone(),
-        command: Phase2dCommand::RigColliders { token: id(n), spec },
+        command: Phase2dCommand::RigColliders { token: id(n), spec, local: false },
     }]);
 }
 
@@ -39,12 +39,12 @@ fn rig_collision_budget_replacement_clear_and_retirement() {
     let o = owner("shapes");
     assert!(!b.colliders_active() && !b.attachments_active());
     edit(&b, &o, 1, Some(spec(MAX_RIG_SHAPES + 1)));
-    assert!(b.solid_rigs(&o).is_empty());
+    assert!(b.solid_rigs(&o, false).is_empty());
     for i in 1..=MAX_SOLID_RIGS + 1 {
         edit(&b, &o, i, Some(spec(1)));
     }
     assert!(b.colliders_active());
-    assert_eq!(b.solid_rigs(&o).len(), MAX_SOLID_RIGS);
+    assert_eq!(b.solid_rigs(&o, false).len(), MAX_SOLID_RIGS);
     edit(&b, &o, 1, Some(spec(MAX_RIG_SHAPES)));
     b.sample_attachment_rig(&o, id(1), false, |_| {
         Some(([0.; 3], Quat::IDENTITY.to_array()))
@@ -55,21 +55,21 @@ fn rig_collision_budget_replacement_clear_and_retirement() {
     );
     edit(&b, &owner("other"), 1, None);
     assert!(b.colliders_active());
-    assert_eq!(b.solid_rigs(&o).len(), MAX_SOLID_RIGS);
+    assert_eq!(b.solid_rigs(&o, false).len(), MAX_SOLID_RIGS);
     edit(&b, &o, 1, None);
     assert!(b.rig_snapshots().is_empty());
-    assert_eq!(b.solid_rigs(&o).len(), MAX_SOLID_RIGS - 1);
+    assert_eq!(b.solid_rigs(&o, false).len(), MAX_SOLID_RIGS - 1);
     b.apply_actions(&[Phase2dAction::Scope(ScopeEvent::OwnerRetired {
         owner: o.clone(),
         reason: fnv_codemod::RetireReason::Unload,
         targets: vec![],
         released: vec![],
     })]);
-    assert!(b.solid_rigs(&o).is_empty());
+    assert!(b.solid_rigs(&o, false).is_empty());
     assert!(!b.colliders_active());
     b.set_coop_guest_mode(true);
     edit(&b, &o, 1, Some(spec(1)));
-    assert!(b.solid_rigs(&o).is_empty());
+    assert!(b.solid_rigs(&o, false).is_empty());
 }
 
 #[test]
@@ -116,6 +116,51 @@ fn rig_collision_joint_rider_and_handle_drop() {
         owner: o.clone(),
         released: vec![(id(1), OwnedResource::new(HandleKind::SkinnedRig, 0))],
     })]);
-    assert!(b.solid_rigs(&o).is_empty());
+    assert!(b.solid_rigs(&o, false).is_empty());
     assert!(b.rig_snapshots().is_empty());
+}
+
+#[test]
+fn a_local_solid_rig_is_no_target_and_no_shared_body_on_either_side() {
+    for guest in [false, true] {
+        let b = Phase2dBridge::new();
+        b.set_coop_guest_mode(guest);
+        let o = owner("shapes");
+        let local = |owner: &OwnerScope, spec| {
+            b.apply_actions(&[Phase2dAction::Command {
+                owner: owner.clone(),
+                command: Phase2dCommand::RigColliders { token: id(1), spec, local: true },
+            }]);
+        };
+        let pose = |_: Option<&str>| Some(([0.; 3], Quat::IDENTITY.to_array()));
+        let mut world = fnv_phys::PhysWorld::new(Default::default());
+        local(&o, Some(spec(1)));
+        // Neither another mod nor the shared call takes it away.
+        local(&owner("other"), None);
+        edit(&b, &o, 1, None);
+        assert!(b.local_colliders_active() && !b.colliders_active());
+        assert_eq!(b.solid_rigs(&o, true), vec![id(1)]);
+        assert!(b.solid_rigs(&o, false).is_empty());
+
+        b.begin_rig_frame();
+        assert!(!b.sample_attachment_rig(&o, id(1), false, pose), "no target");
+        assert!(b.rig_snapshots().is_empty(), "nothing sent");
+        b.sync_local_rig_colliders(&mut world);
+        assert!(world.has_local_rig_colliders() && !world.has_rig_colliders());
+
+        // A frame without a pose has no obstacle.
+        b.begin_rig_frame();
+        b.sync_local_rig_colliders(&mut world);
+        assert!(!world.has_local_rig_colliders());
+
+        local(&o, None);
+        assert!(!b.local_colliders_active());
+        // It goes with the rig.
+        local(&o, Some(spec(1)));
+        b.apply_actions(&[Phase2dAction::Scope(ScopeEvent::HandlesReleased {
+            owner: o.clone(),
+            released: vec![(id(1), OwnedResource::new(HandleKind::SkinnedRig, 0))],
+        })]);
+        assert!(!b.local_colliders_active());
+    }
 }

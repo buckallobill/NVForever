@@ -1968,16 +1968,18 @@ impl ScopeState {
         })
     }
 
-    pub(super) fn check_rig_budget(&self, owner: &OwnerScope, token: HandleToken) -> bool {
+    pub(super) fn check_rig_budget(&self, owner: &OwnerScope, token: HandleToken, local: bool) -> bool {
         let Some(host) = &self.phase2d else { return false };
-        let mut active = host.solid_rigs(owner);
+        let mut active = host.solid_rigs(owner, local);
         if let Some(tx) = self.open.get(owner) {
             for action in &tx.actions {
                 if let ScopeAction::Phase2d {
-                    command: Phase2dCommand::RigColliders { token, spec }, ..
+                    command: Phase2dCommand::RigColliders { token, spec, local: l }, ..
                 } = action {
-                    active.retain(|id| id != token);
-                    if spec.is_some() { active.push(*token); }
+                    if *l == local {
+                        active.retain(|id| id != token);
+                        if spec.is_some() { active.push(*token); }
+                    }
                 } else if let ScopeAction::Scope(ScopeEvent::HandlesReleased { released, .. }) = action {
                     active.retain(|id| !released.iter().any(|(released, _)| released == id));
                 }

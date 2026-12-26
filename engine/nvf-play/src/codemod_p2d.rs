@@ -574,6 +574,8 @@ type NativeRideView = (bool, [f32; 3], [f32; 4]);
 struct Phase2dState {
     attachments: attachments::Seats,
     rig_collision: rig_collision::Registry,
+    /// The rigs only this machine's own player bumps into, on the host and on a guest.
+    local_rig_collision: rig_collision::Registry,
     native_view: Option<(u32, NativeRideView)>,
     mesh: mesh_mounts::Seats,
     doors: doors::State,
@@ -901,8 +903,12 @@ impl Phase2dState {
                     }
                 }
             }
-            Phase2dCommand::RigColliders { token, spec } => {
-                if !self.coop_guest_mode { self.rig_collision.edit(owner, token, spec); }
+            Phase2dCommand::RigColliders { token, spec, local } => {
+                if local {
+                    self.local_rig_collision.edit(owner, token, spec);
+                } else if !self.coop_guest_mode {
+                    self.rig_collision.edit(owner, token, spec);
+                }
             }
             Phase2dCommand::Surface { target, op } => self.apply_surface(&owner, &target, op),
             Phase2dCommand::AttachActor { token, spec } => self.attach(owner, token, spec),
@@ -1262,6 +1268,7 @@ impl Phase2dState {
                     self.doors.remove(tok);
                     if self.attachments.active() { self.attachments.release(tok); }
                     if self.rig_collision.active() { self.rig_collision.release(tok); }
+                    if self.local_rig_collision.active() { self.local_rig_collision.release(tok); }
                     if self.surfaces.active() { self.surfaces.release(tok); }
                     self.mesh.release(tok);
                     if let Some(b) = self.bindings.remove(&tok) {
@@ -1293,6 +1300,7 @@ impl Phase2dState {
                 self.ride_motions.retain(|_, (scope, _)| scope != &owner);
                 self.attachments.retire(&owner);
                 self.rig_collision.retire(&owner);
+                self.local_rig_collision.retire(&owner);
                 self.surfaces.retire(&owner);
                 self.mesh.retire(&owner);
                 Arc::make_mut(&mut self.body_props).retain(|_, body| body.owner != owner);
@@ -1364,7 +1372,8 @@ impl Phase2dBridge {
         let flags = u8::from(st.attachments.active())
             | (u8::from(!st.coop_guest_mode && st.rig_collision.active()) << 1)
             | (u8::from(st.attachments.smoothing()) << 2)
-            | (u8::from(st.surfaces.active()) << 3);
+            | (u8::from(st.surfaces.active()) << 3)
+            | (u8::from(st.local_rig_collision.active()) << 4);
         if self.inner.active.load(std::sync::atomic::Ordering::Relaxed) != flags {
             self.inner.active.store(flags, std::sync::atomic::Ordering::Release);
         }
@@ -1376,6 +1385,10 @@ impl Phase2dBridge {
 
     pub fn colliders_active(&self) -> bool {
         self.inner.active.load(std::sync::atomic::Ordering::Acquire) & 2 != 0
+    }
+
+    pub fn local_colliders_active(&self) -> bool {
+        self.inner.active.load(std::sync::atomic::Ordering::Acquire) & 16 != 0
     }
 
     pub(crate) fn smoothing_active(&self) -> bool {
@@ -2513,6 +2526,7 @@ impl Phase2dBridge {
         let mut st = self.lock();
         st.attachments.reset();
         st.rig_collision = Default::default();
+        st.local_rig_collision = Default::default();
         self.publish_activity(&st);
         let active_joints: Vec<HandleToken> = st.joints.keys().copied().collect();
         for jtok in active_joints {
@@ -2728,8 +2742,9 @@ impl Phase2dHost for Phase2dBridge {
             .find(|o| o.persist_id == id).map(|o| objects::kind_name(&o.kind))
     }
 
-    fn solid_rigs(&self, owner: &OwnerScope) -> Vec<HandleToken> {
-        self.lock().rig_collision.tokens(owner)
+    fn solid_rigs(&self, owner: &OwnerScope, local: bool) -> Vec<HandleToken> {
+        let st = self.lock();
+        if local { st.local_rig_collision.tokens(owner) } else { st.rig_collision.tokens(owner) }
     }
 
     fn attachment_authority(&self) -> bool { !self.lock().coop_guest_mode }
@@ -2878,7 +2893,9 @@ impl Phase2dHost for Phase2dBridge {
                 }
                 Phase2dAction::Scope(ev) => {
                     st.apply_scope(ev.clone());
-                    if self.colliders_active() || self.surfaces_active() { self.publish_activity(&st); }
+                    if self.colliders_active() || self.local_colliders_active() || self.surfaces_active() {
+                        self.publish_activity(&st);
+                    }
                 }
             }
         }

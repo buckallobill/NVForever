@@ -1324,3 +1324,67 @@ end
         Phase2dCommand::RigColliders { spec: None, .. },
     ]));
 }
+
+#[test]
+fn a_local_solid_rig_is_for_host_and_guest_and_has_its_own_budget() {
+    for guest in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("codemod.toml"), r#"id = "local-rig"
+name = "Local rig"
+version = "1.0.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "A rig solid for the own player"
+permissions = ["anim.rig", "world.collide"]
+script-permissions = ["anim.rig", "world.collide"]
+function-prefix = "LocalRig_"
+"#).unwrap();
+        fs::write(root.join("main.luau"), r#"
+function on_init()
+    local zero = {x=0, y=0, z=0}
+    local function spawn()
+        return assert(anim_ik.spawn_skinned_rig({
+            asset_path="assets/platform.glb", pos=zero, rot={x=0,y=0,z=0,w=1},
+            scale=1, speed=1, looping=true
+        }))
+    end
+    local api, rig = rig_collision, spawn()
+    local shape = {kind="sphere", radius=24, local_offset=zero}
+    local function refused(ok, err) assert(not ok and err) end
+    refused(api.set_local_rig_colliders(rig, {shapes={}}))
+    refused(api.set_local_rig_colliders(rig, {shapes=table.create(17, shape)}))
+    refused(api.set_local_rig_colliders(rig, {shapes={{kind="sphere", radius=-1, local_offset=zero}}}))
+    -- Only the shapes are read.
+    assert(api.set_local_rig_colliders(rig, {shapes={shape}, collides_with="all", ignore={20}}))
+    assert(api.set_local_rig_colliders(rig, {shapes={shape}}))
+    for _ = 2, 8 do assert(api.set_local_rig_colliders(spawn(), {shapes={shape}})) end
+    local ninth = spawn()
+    refused(api.set_local_rig_colliders(ninth, {shapes={shape}}))
+    assert(api.clear_local_rig_colliders(rig))
+    assert(api.set_local_rig_colliders(ninth, {shapes={shape}}))
+end
+"#).unwrap();
+        let pkg = Package::open(root).unwrap();
+        let fixture = WorldFixture::new();
+        let mut game = fixture.game();
+        let mut h = host();
+        let rec = Arc::new(RecordingPhase2dHost { guest, ..Default::default() });
+        h.set_phase2d_host(rec.clone()).unwrap();
+        h.load_package_in_game(&pkg, root, None, &mut game).unwrap();
+        let mut sets = 0;
+        for action in rec.snapshot() {
+            if let Phase2dAction::Command { command: Phase2dCommand::RigColliders { spec, local, .. }, .. } = action {
+                assert!(local, "guest {guest}");
+                if let Some(spec) = spec {
+                    assert!(spec.actors && !spec.world && spec.ignore.is_empty());
+                    sets += 1;
+                }
+            }
+        }
+        assert_eq!(sets, 10, "guest {guest}");
+    }
+}

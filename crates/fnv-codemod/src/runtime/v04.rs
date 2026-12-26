@@ -102,7 +102,7 @@ pub(super) use wit_v04::nvforever::api0_4_0::{
     physical_rig, pose_control, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04,
     world_destruct,
     dust, rig_chains, rig_joints, ride_crash, vehicle_motion, balance_game, coop_players, item_looks, surface,
-    crosshair, water, container_rules, limp_bodies,
+    crosshair, water, container_rules, limp_bodies, local_rig_colliders,
 };
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
 
