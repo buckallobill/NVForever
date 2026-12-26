@@ -87,6 +87,10 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
     oldest deals first. The owner checks a sale as the host's rule does (groups add up, in
     bounds, mods in the weapon's slots, a known owner) before the units leave, so a sale
     the host would drop is refused, not half done.
+  - [design] The host shares loose inventory drops from NPCs and containers,
+    including scripted drops, disarms and broken weapons. Only death drops
+    also appear beside a body in its loot menu. Guests submit their own
+    player's drops only. Ordinary placed loot still follows the lobby setting.
   - A player's pickup of another's dropped item is the host's to decide: the game's own
     pickup puts it in the guest's inventory, the guest takes it out again and holds it, and
     the host's answer (`Loose::Granted` to the one that was first, `Loose::Refused` to any
@@ -95,6 +99,10 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
     a refusal for nothing held takes exactly the units it names, none if there are none; a
     pickup in the frame the host's word that it took the item arrives is asked of the host
     like any other. Negotiated games require feature 7761 revision 1 (see coop-net-core.md).
+  - [design] If a guest has already left a drop's space or walked out of
+    drop range by the time it settles, keep it pending until the guest is
+    back within reach. Picking it back up locally cancels an unsent drop.
+    The host still checks the last state it accepted (#9773).
 
 ## One conversation per NPC (`nvf_play::coop_talk`)
 

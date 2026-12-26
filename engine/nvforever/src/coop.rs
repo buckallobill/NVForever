@@ -3737,6 +3737,9 @@ fn stand_ins(
 ) {
     let coop = &mut *coop;
     let host = coop.link.as_ref().is_some_and(|l| l.is_host());
+    if let Some(sim) = sim.as_deref_mut() {
+        sim.world.share_inventory_drops = host;
+    }
     // This game's seat, for what only the host's world makes (`nvf_play::combat`'s death drops).
     if let Some(seat) = seat.as_deref_mut() {
         let want = nvf_play::coop_downed::CoopSeat { host, guest: coop.link.as_ref().is_some_and(|l| !l.is_host()) };

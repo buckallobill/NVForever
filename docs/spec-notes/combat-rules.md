@@ -1532,6 +1532,10 @@ From the ESM audit (gap 5). Code: `fnv_combat::data::ProjectileStats::lands_as_w
   ran out of range), in the thrower's cell; `crate::dropped` draws it and lets it settle.
   The weapon is the one thrown, else the PROJ's Default Weapon Source. Log lines
   `thrown: … landed at …` and `thrown summary` at the end.
+- [design] A recoverable weapon that lands loose uses the shared drop path.
+  The host shares its own and its NPCs' landings. A guest submits its own
+  player's landing under the usual drop checks. Remote flight visuals make
+  no item. A weapon kept by the actor it hit stays inventory loot (#9773).
 
 ## 12. Limb hits (step C8)
 
