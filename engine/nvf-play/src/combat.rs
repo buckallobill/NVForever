@@ -7229,6 +7229,9 @@ fn aimed_blow<T>(real_time: bool, lands: bool, trace: impl FnOnce() -> Option<T>
     Some(if lands { vec![hit] } else { Vec::new() })
 }
 
+/// What a mod or a tweak has to say about a swing.
+type SwingMods<'w> = (Option<Res<'w, crate::tweaks::TweakSettings>>, Option<ResMut<'w, crate::codemod_p2b::Phase2bEventQueue>>, Option<Res<'w, crate::codemod_p2d::Phase2dBridge>>);
+
 /// Melee and unarmed attacks (see the module notes).
 #[allow(clippy::too_many_arguments)]
 fn melee(
@@ -7247,7 +7250,7 @@ fn melee(
     (parts, limbs): (Res<ActorParts>, Res<PlayerLimbs>),
     (sfx, mut sounds, mut impacts, mut loops): (Option<Res<Sfx>>, MessageWriter<PlaySound>, MessageWriter<ImpactFx>, MessageWriter<LoopSound>),
     (mut vats, mut dm, mut knocks): (Option<ResMut<crate::vats_mode::VatsMode>>, ResMut<crate::dismember::Dismemberment>, MessageWriter<Knockback>),
-    (tweaks, mut p2b_hooks, spaces): (Option<Res<crate::tweaks::TweakSettings>>, Option<ResMut<crate::codemod_p2b::Phase2bEventQueue>>, Option<Res<crate::codemod_p2d::Phase2dBridge>>),
+    (tweaks, mut p2b_hooks, spaces): SwingMods<'_>,
 ) {
     sync_condition_penalty(&mut c, script.as_deref());
     let dt = time.delta_secs();
