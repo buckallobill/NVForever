@@ -292,6 +292,17 @@ on screen).
   first turned and moved so that the clip's first frame lies where the ragdoll lay:
   pelvis on pelvis, the pelvis → head line along the ragdoll's [design]. Without a clip
   the actor simply stands again. After the clip the actor walks and fights as before.
+  **Height**: it gets up on the ground under the ragdoll's pelvis, however little that
+  differs from where it stood when it fell, and while the clip plays its height goes over
+  to that of the ground under its feet, which on a slope is another one
+  (`knockouts::get_up_ground`) [design]. That ground is followed from the pelvis to the
+  feet in short pieces, so a chair or a counter beside the body is not taken for it. Before,
+  a difference under 48 units kept the old height: a person pushed down a slope got up
+  46 units over the ground, one pushed up it 17 to 48 units in the ground, for the whole
+  clip [observed: this engine at ddbd3c1662, 2026-12-24]. From 48 units on it lies on another level and takes up its package afresh
+  (#7421). With no ground found it keeps the height it stood at. A co-op guest's
+  copy gets up from where it lies there and is at the host's place when the clip ends
+  ([coop-anim-sync](../design/coop-anim-sync.md), "Where it lies").
 
 ## 5. Knockdowns: PushActorAway, explosions and SetUnconscious
 

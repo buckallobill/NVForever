@@ -103,13 +103,93 @@ them, as short records on an optional kind 32 lane ([coop-net-core](coop-net-cor
 - The two games' ragdolls still fall by their own physics from slightly different poses, so
   the body lands about the same way and not in the same spot; where it comes to rest is told
   as before (`corpses_out`).
+- A guest moves a body that died in sight to the host's place only while nobody there sees it
+  (`replication::corpses_in`): where it lies and where it goes both out of every camera's view
+  for half a second, and the body not being looted. One the guest carried stays where it was
+  put down until the host's body moves: the host is not told of a carried body, so each game
+  has it in its own place then. A piece shot off on the guest stays where it lies, and a body
+  in other pieces than the host's stays as it fell. One drawn dead, or drawn alive for less
+  than a second, is put in the host's pose at once.
 - A death with no blow on the body (a script's, a poison's, a blast's) is told nothing more
   of. A blast strikes no one part of the body, and this engine does not throw somebody the
   blast itself kills, on the host either, so the body drops where it stood in both games. An
   NPC that a blast knocks down and does not kill is #9904.
 
+## Knockdowns that throw
+
+| Tag | Act | What it says |
+|---|---|---|
+| 7 | thrown | The velocity a knockdown gave the NPC's body, in whole game units a second along each axis |
+
+- Whether an NPC lies is its pose's to say (`npc_flag::KNOCKED`), and each game lets the
+  body fall itself. Without the velocity the copy fell where it stood and slid to the host's
+  place as it got up.
+- The host notes each velocity where the rules lay an actor down (`Game::take_throws`), so a
+  blast, `PushActorAway`, a swinging trap and a perk's knockdown all go the same way, and a
+  push on one that lies already too. It notes nothing without a guest. The players' own bodies
+  are left out.
+- The throw and the lying state come in either order. Told first, the throw waits up to a
+  second for the fall and goes with it. Told after the fall began, it is given to the whole
+  body. A copy whose fall had its throw, or that has lain longer than that second, is pushed
+  as the host pushes a body that lies. A throw still waiting when the NPC is seen to get up
+  is dropped: it was of the fall that is over.
+- A throw knocks nobody down, and is not for the dead: an actor that one script pushes and
+  kills (`PushActorAway`, then `KillActor`) is thrown as it dies on the host only, as before
+  there was a throw to tell. Lost, or told by nobody (a host without
+  the tag), the copy falls where it stands and gets up at the host's place, as before. The two
+  falls may differ a little even so; the next section brings them together.
+- This engine gives no throw to somebody a blast kills, in single player or in co-op, so there
+  is none to tell.
+
+## Where it lies (#9971)
+
+[design] The host sends the pelvis position and rotation and, when available, the chest
+rotation. Both games run their own ragdolls.
+
+| Tag | Act | What it says |
+|---|---|---|
+| 8 | lies | Position of the first ragdoll body, a person's pelvis (three `f32`), pelvis and chest rotations (a quaternion of four `i16` each, as in `repl::PoseBone`), and one byte of flags for rest (1), chest present (2), face up or down (4, 8) and left side up or down (16, 32) |
+
+29 bytes, 38 with the act's head. A place that is not finite or past 4,000,000 units, a turn
+that is no unit quaternion, both sides of a pair, a set bit nobody uses or a chest that is not
+said to be there makes the packet invalid. The extension body holds up to 1,024 bytes, so 26 of
+these go in one.
+
+- **Told.** While the body moves the host aims for 10 Hz, sending one copy with a new count
+  each time. The frame rate and replication ticks can make that 8 Hz at 32 frames/s. The
+  next sample replaces a lost one. At rest it is a state like swimming: one count for as long as
+  nothing changes, told three times at once and again every second, so a guest that comes later
+  has it too. Once more as it gets up, from where. The dead are told by their whole pose
+  (`replication::corpses_out`).
+- **Steered.** A guest pulls its own falling ragdoll there ([ragdoll](../spec-notes/ragdoll.md),
+  "Steering"), from the moment it has its throw, or 0.1 s into a fall without one. What is told
+  is a little old, so it is compared with where the guest's own body was 0.1 s ago, and that gap
+  is added to where the body is now: two equal falls have no gap. Told nothing for 0.2 s, it
+  falls on by itself. A rest sample lasts up to 4 s. Samples arriving together are spaced
+  back in time so the newest is at most 0.1 s ahead. Another shove cancels the old rest
+  target and local comparison history, keeping new movement already heard.
+- **Lying in sight it is left as it lies.** Out of every camera's view for half a second, and
+  not looked through, a body more than 10 units or 15° from the host's is moved there as one
+  piece. One that lay before the guest came can be moved at once. A whole pose takes
+  precedence and has no distance threshold. Both placements wait while the body is looted.
+  A whole pose may precede the first knockdown by up to a second. A rise clears pending
+  poses. After a rise or repeat push, a tracked copy checks an ambiguous whole pose against
+  the new resting pelvis within the same 10 units and 15° when the host sends this tag.
+  A death has its own whole pose.
+- **Getting up** it starts where it lies here and on the side it lies on here: the clip has to
+  fit the body on the screen. The way to the host's place and heading goes over the last 60 % of
+  the clip, when it rises. The turn continues in the same direction across a half turn.
+  More than 256 units away horizontally or at least 48 units away vertically, it goes
+  straight to the host's place once that part of the clip starts.
+- The log of a guest says at each get-up how far off the body lay, how it was turned, and which
+  side was up in both games.
+- **A peer without the tag** skips it. One without the lane is sent no acts. The falling copy
+  gets no steering from this tag. Whole resting poses still travel on the reliable stream.
+
 ## Not covered
 
 An NPC that fights a guest away from the host (`far_combat.rs`) is not drawn on
 the host, so there is no clip to tell and its copy plays its own; and the timing within an
-automatic weapon's burst.
+automatic weapon's burst. A knocked-down body's limbs lie as they fell in each game until it is
+at rest and out of sight, and one that lies on its other side on a guest stays on it while it
+is seen.
