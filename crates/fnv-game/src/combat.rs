@@ -186,6 +186,17 @@ pub struct HitResult {
     pub corpse: bool,
 }
 
+/// Health left as the log shows it: whole points, but two decimals for what is above 0
+/// and under 1. Rounded, an actor with 0.1 left read "health 0" while it still lived, and
+/// the hit that then killed it looked like one on its corpse (#10011).
+pub fn health_text(health: f64) -> String {
+    if health > 0.0 && health < 1.0 {
+        format!("{:.2}", health.max(0.01))
+    } else {
+        format!("{health:.0}")
+    }
+}
+
 /// A hit on a body part (step C8).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LimbHit {

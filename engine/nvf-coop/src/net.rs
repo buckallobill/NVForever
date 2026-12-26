@@ -1176,6 +1176,9 @@ pub struct Session {
     peers: Vec<Peer>,
     state: Option<PlayerState>,
     seq: u32,
+    /// The host said its game starts again ([`Session::restarting`]): this run hears and
+    /// answers nobody any more, so a guest is welcomed by the new run alone.
+    handed_over: bool,
     last_send: Option<Instant>,
     look: Option<Vec<u8>>,
     last_look: Option<Instant>,
@@ -1266,6 +1269,7 @@ impl Session {
             peers: Vec::new(),
             state: None,
             seq: 0,
+            handed_over: false,
             last_send: None,
             look: None,
             last_look: None,
@@ -1482,12 +1486,18 @@ impl Session {
     /// ([`Event::RelReset`]).
     #[must_use = "a full stream refuses the item"]
     pub fn send_reliable(&mut self, to: Option<u8>, item: Vec<u8>) -> bool {
+        // Filter before numbering items, including targeted relays. Skipping a
+        // feature must never leave a hole in another peer's reliable stream.
+        let radio = crate::action::is_audio(&item);
         let spawn = crate::progress::is_spawn(&item);
         if self.is_host() {
             // A guest that did not agree to award numbers gets the reward without one.
             let plain = crate::progress::reward_without_award(&item);
             let mut all = true;
             for p in self.peers.iter_mut().filter(|p| to.is_none_or(|t| t == p.id)) {
+                if radio && !p.agreed.as_ref().is_some_and(|a| a.has(features::RADIO_SYNC)) {
+                    continue;
+                }
                 if spawn && !p.agreed.as_ref().is_some_and(|a| a.has(features::GUEST_PLACE)) {
                     continue;
                 }
@@ -1502,9 +1512,17 @@ impl Session {
                 }
             }
             all
+        } else if radio && !self.radio_sync() {
+            true
         } else {
             !spawn && self.rel.push(item)
         }
+    }
+
+    fn radio_sync(&self) -> bool {
+        // Pre-stream items survive repeated Welcomes. Wait for the agreed
+        // stream so a new host agreement cannot inherit queued radio actions.
+        self.is_host() || (self.host_epoch.is_some() && self.host_agreement.as_ref().is_some_and(|a| a.has(features::RADIO_SYNC)))
     }
 
     /// Send an unreliable code-mod datagram: host to guest `to` (None: every guest),
@@ -1959,6 +1977,9 @@ impl Session {
     /// Read every waiting packet, send this game's state when it is due, say Hello while
     /// a guest has no answer, and mark quiet peers lost or gone.
     pub fn tick(&mut self, now: Instant) {
+        if self.handed_over {
+            return;
+        }
         self.receive(now);
         self.check_peers(now);
         self.send_due_hit_copies(now);
@@ -2558,6 +2579,9 @@ impl Session {
                 p.last_heard = now;
                 let id = p.id;
                 for item in p.rel.receive_at(frame, now) {
+                    if crate::action::is_audio(&item) && !self.supports(from, features::RADIO_SYNC) {
+                        continue;
+                    }
                     // Each item passes the host's rules for its kind before the game has it.
                     match self.guard.admit_item(id, &item, now) {
                         Verdict::Accept => self.push_event(Event::Reliable { id, item }),
@@ -2984,6 +3008,9 @@ impl Session {
                     }
                 }
                 for item in self.rel.receive_at(frame, now) {
+                    if crate::action::is_audio(&item) && !self.supports(from, features::RADIO_SYNC) {
+                        continue;
+                    }
                     if crate::progress::is_spawn(&item) && !self.supports(from, features::GUEST_PLACE) {
                         continue;
                     }
@@ -3221,10 +3248,13 @@ impl Session {
     /// Tell every guest this host's game starts again to load a save
     /// ([`Msg::Restarting`]), [`BYE_COPIES`] times, [`BYE_GAP`] apart, as a goodbye goes.
     /// Nothing on a guest.
-    fn restarting(&self) {
+    fn restarting(&mut self) {
         if !self.is_host() {
             return;
         }
+        // A guest told so says Hello again at once: this run, still up for a moment, would
+        // welcome it back and the guest would set off after a game that is ending (#10056).
+        self.handed_over = true;
         for i in 0..BYE_COPIES {
             if i > 0 {
                 std::thread::sleep(BYE_GAP);
@@ -3342,6 +3372,11 @@ impl Link {
 
     pub fn is_host(&self) -> bool {
         self.with(|s| s.is_host())
+    }
+
+    /// Hosts publish their timeline. Guests follow only an agreed radio stream.
+    pub fn radio_sync(&self) -> bool {
+        self.with(|s| s.radio_sync())
     }
 
     /// [`Session::kick`].
@@ -6174,6 +6209,40 @@ mod tests {
         clock += LOST_AFTER + Duration::from_secs(1);
         a.tick(clock);
         assert!(a.take_events().contains(&Event::HostLost));
+    }
+
+    /// A host that said its game starts again welcomes nobody, however long this run stays up:
+    /// the guest's Hello goes unanswered and the guest is back with the new run only (#10056).
+    #[test]
+    fn a_host_that_said_it_restarts_welcomes_nobody() {
+        let (mut host, mut g, addr) = host_and(1);
+        let mut a = g.pop().unwrap();
+        let mut clock = Instant::now();
+        let step = Duration::from_millis(10);
+        host.set_state(state(5.0));
+        run(&mut [&mut host, &mut a], &mut clock, step, |seen| seen[1].iter().any(|e| matches!(e, Event::State { .. })));
+
+        // The old run goes on ticking for 5 s of the game's clock after its word; a newcomer asks too.
+        host.restarting();
+        host.take_events();
+        let mut late = Session::join(&[addr], 0, secret(), "Late", new_token()).unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..250 {
+            clock += Duration::from_millis(20);
+            host.tick(clock);
+            a.tick(clock);
+            late.tick(clock);
+            seen.extend(a.take_events());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(seen.contains(&Event::HostRestarting), "{seen:?}");
+        assert!(!seen.contains(&Event::HostBack), "welcomed by the run that is ending: {seen:?}");
+        assert_eq!(late.id(), None, "a newcomer waits for the new run too");
+        assert!(host.take_events().is_empty(), "the old run hears nothing more");
+
+        drop(host);
+        let mut host = Session::host(addr.port(), secret()).unwrap();
+        run(&mut [&mut host, &mut a, &mut late], &mut clock, step, |seen| seen[1].contains(&Event::HostBack));
     }
 
     /// A host whose new run never comes (the load failed and nothing hosts again): the guest

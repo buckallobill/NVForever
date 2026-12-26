@@ -34,6 +34,9 @@ mod unconscious_sleep;
 #[path = "carry/bed_entry.rs"]
 mod bed_entry;
 
+#[path = "carry/first_place.rs"]
+mod first_place;
+
 #[path = "carry/door_swing_goal.rs"]
 mod door_swing_goal;
 
@@ -3051,6 +3054,33 @@ fn a_follower_keeps_its_package_while_its_target_is_off_the_navmesh() {
     assert_eq!(s.game.extra[&mate].current_package, Some(FormId(P_WITH_PLAYER)));
 }
 
+/// #10013: the target stands off the navmesh, near enough for a way to end at the edge: the
+/// follower walks there once and stands, however long that lasts, and follows again when
+/// the target moves on.
+#[test]
+fn a_follower_at_the_edge_of_the_navmesh_stands_there() {
+    let f = fixture();
+    let mut s = sim(&f, &[]);
+    let (mate, player) = (FormId(R_COMPANION), FormId::PLAYER_REF);
+    // The player 450 units past the edge of cell C's navmesh (x 11,000).
+    for (r, x) in [(player, 11450.0), (mate, 10500.0)] {
+        let p = s.game.world.get(r).unwrap();
+        (p.cell, p.pos, p.rot) = (Some(FormId(CELL_C)), [x, 10500.0, 0.0], [0.0; 3]);
+    }
+    s.ai.add(&s.game, mate).unwrap();
+    s.run(fnv_ai::carry::FOLLOW_NO_WAY_GIVE_UP + 30.0);
+    let follows = |s: &Sim<'_>| s.events(R_COMPANION).iter().filter(|e| matches!(e, AiEvent::Follow { .. })).count();
+    assert_eq!(follows(&s), 1, "{:?}", s.events(R_COMPANION));
+    assert!(s.feet(R_COMPANION)[0] > 10900.0, "{:?}", s.feet(R_COMPANION));
+    assert_eq!(s.ai.agents[&mate].activity, Activity::There);
+    assert_eq!(s.game.extra[&mate].current_package, Some(FormId(P_WITH_PLAYER)));
+    // The player goes on, back on the navmesh.
+    s.game.world.get(player).unwrap().pos = [10200.0, 10500.0, 0.0];
+    s.run(20.0);
+    assert_eq!(follows(&s), 2, "{:?}", s.events(R_COMPANION));
+    assert!(dist(s.feet(R_COMPANION), [10200.0, 10500.0, 0.0]) <= 256.0 + 64.0 + 1.0, "{:?}", s.feet(R_COMPANION));
+}
+
 /// A follower whose target never comes back within reach does not stand and search for
 /// good: after `FOLLOW_NO_WAY_GIVE_UP` seconds of failures in a row the package is set
 /// aside as any other way not found (review of #7182).
@@ -5343,6 +5373,40 @@ fn a_rooted_actor_in_combat_turns_to_its_target_in_place() {
     assert!(off(heading).abs() < 0.05, "{heading} against {want}");
     assert_eq!(s.feet(R_TRAVEL), start);
     assert_eq!(s.ai.agents[&FormId(R_TRAVEL)].activity, Activity::None);
+}
+
+/// #10064: a seated actor a script sets on a target gets up at once and stands there: it
+/// has its target, and sets off after it, only once it is off its seat, however long the
+/// getting-off clip takes (the test plays the engine's seat).
+#[test]
+fn a_seated_actor_given_startcombat_gets_up_before_it_fights() {
+    use fnv_script::vm::{ArgValue, Value};
+    let f = fixture();
+    let mut s = sim(&f, &[R_TO_CHAIR, R_SB_NOTHING]);
+    let (actor, foe) = (FormId(R_TO_CHAIR), FormId(R_SB_NOTHING));
+    for _ in 0..200 {
+        if s.ai.agents[&actor].using.is_some() {
+            break;
+        }
+        s.run(0.5);
+    }
+    let chair = s.ai.agents[&actor].using.expect("seated");
+    let seat = |state| Some(fnv_game::game::FurnitureUse { reference: chair, marker_id: 11, state });
+    s.game.set_furniture_use(actor, seat(3));
+    let feet = s.feet(R_TO_CHAIR);
+    let opcode = s.game.data.table.by_name("StartCombat").unwrap();
+    let ctx = fnv_game::functions::Ctx { unit: "test".into(), opcode, on: Some(actor), self_ref: Some(actor), action_ref: None, quest: None, inst: None, in_condition: false };
+    s.game.call_function(&ctx, &[ArgValue::Value(Value::Ref(foe.0))]);
+    assert!(s.game.awaits_target(actor));
+    s.run(0.5);
+    assert_eq!(s.ai.agents[&actor].using, None, "it gets up");
+    s.game.set_furniture_use(actor, seat(4));
+    s.run(4.0);
+    assert!(s.game.awareness.state(actor).in_combat() && s.game.combat_target_of(actor).is_none());
+    assert_eq!(s.feet(R_TO_CHAIR), feet, "it stays by its seat");
+    s.game.set_furniture_use(actor, None);
+    s.run(1.0);
+    assert_eq!(s.game.combat_target_of(actor), Some(foe));
 }
 
 /// A rooted actor given a script's UseWeapon (HELIOS One's ARCHIMEDES turret, #2544)

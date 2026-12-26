@@ -230,7 +230,9 @@ plan for a second, or slower than 20 units/s), else 64 units inside it; so do th
 a column (below). Before #2122 every follower used that rule, and a run of main
 (bdd4cb8ba) had GoodspringsSettler01Ref on DefaultFollowPlayerFar stop at 404 of 512
 [observed: issue #2122]. A target that is gone or dead
-is not followed. With no way after the target (it stands on a separate navmesh island,
+is not followed. One that stands where its way ends already, its
+target off the navmesh but nearer than those 512 units, stays there and looks again every
+half second, without that counting as a failure [design, #10013]. With no way after the target (it stands on a separate navmesh island,
 more than 512 units off the navmesh, or behind a locked door) the follower stands and
 keeps the package, trying again after 2 seconds, doubled at each failure in a row up to
 16 (`Ai::follow_no_way`, the waits of `alert::NO_WAY_RETRY_SECONDS`); before #7047 one

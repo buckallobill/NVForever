@@ -109,6 +109,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
             "globals",
             "spatial-query",
             "spatial-query-ext",
+            "forms-v04",
         ],
     ),
     v01(
@@ -426,6 +427,7 @@ const V04_GATED: &[&str] = &[
     "vfx-render-v04",
     "anim-ik-v04",
     "dialogue-v04",
+    "forms-v04",
     "events-v04",
 ];
 
@@ -620,6 +622,7 @@ pub(crate) fn import_any_permissions(
             _ => &["anim.rig"],
         },
         "dialogue-v04" => &["dialogue.scene"],
+        "forms-v04" => &["game.read"],
         "events-v04" => &["events"],
         _ => &[],
     }

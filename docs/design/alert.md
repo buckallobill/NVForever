@@ -42,6 +42,21 @@ Tags as in the spec notes: [documented: source], [observed], [hypothesis], and
   documented re-centring). Normal → **Alert**.
 - A hostile **detected** (above 0) goes on the target list. From any state → **Combat**.
 - **Events** (§4) the actor hears and **hurts** from a hostile are alarms too.
+  **The original goes further** [observed: `p60c_hit_from_range_out_9445` and `_in`,
+  `p60e_far_hits_and_wide_shots_9445`, `p60b_gunfire_at_range_out_9445` and `_in`,
+  2026-12-26, #9445; not built]:
+  - A **hit** puts an unaware hostile in Combat with the shooter in the same moment (21 of
+    21 hits, silent and normal, 1,000 to 3,000 units, indoors and outdoors: in combat
+    0.08 to 0.17 s after the shot, before any detection, the shooter its combat target).
+    GetDetected follows about 1.4 s later at 1,000 units and up to about 5 s later at
+    3,000, sooner when the shot was heard. It draws after about 1.3 to 1.5 s, turns to the
+    shooter and goes straight for it, with a wall put between them after the hit too.
+  - A **shot landing beside** an unaware hostile (150 units to one side) starts Combat as
+    well, however faint its sound: 17 of 17 trials outdoors at 1,000 to 3,000 units, 9 of
+    9 indoors at 1,000 and 2,000; at 3,000 indoors, where the sound does not reach, after
+    1 to 7 shots or not within ten. The value is lifted to −19 (just over
+    fSneakNoticedMin) for it. That the landing is the cause is [hypothesis]: shots that
+    flew on past the hostile did not do it.
 - [design: `Awareness::alarm`] An alarm (noticed, hurt, an ally's call, an event
   heard) runs out `alarm` seconds after refresh. With no alarm left, Alert → Normal.
 - [design, #2010; documented: GECK wiki Combat Search] A previously detected target
@@ -73,8 +88,8 @@ Tags as in the spec notes: [documented: source], [observed], [hypothesis], and
   original: observer check 9215-fighter-that-turns-its-back.
   **In its plain view** (a clear line, within its field of view) it knows where that foe is
   now, follows it there and fires at it (`Awareness::perceives`, `Game::fighter_sees`)
-  [design, #9213]. A cloak takes the whole visual term away (fSneakStealthboyMult 0,
-  detection.md §2), so a standing cloaked gunman is above 0 only in the round its shot is
+  [design, #9213]. A cloak takes the whole visual term away
+  (detection.md §2), so a standing cloaked gunman is above 0 only in the round its shot is
   heard: by the formula's defaults a fighter of Perception 5 has it at about -10 at 400
   units outdoors and -21 at 1,636. Its opponents lost it every quarter of a second, their
   reaction time began again, and they never fired back. Of two such foes a fighter keeps

@@ -3339,8 +3339,7 @@ impl Ui {
             for (dst, &b) in buf.iter_mut().zip(bytes) {
                 *dst = b.to_ascii_lowercase();
             }
-            // SAFETY: ASCII lowercase bytes are valid UTF-8.
-            let lower = unsafe { std::str::from_utf8_unchecked(&buf[..bytes.len()]) };
+            let lower = std::str::from_utf8(&buf[..bytes.len()]).expect("ASCII lowercase bytes are valid UTF-8");
             names.get(lower).copied()
         } else {
             names.get(&name.to_ascii_lowercase()).copied()

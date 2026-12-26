@@ -81,7 +81,7 @@ impl Game<'_> {
     /// enemy firing at it (module notes). Called for each actor while the awareness settles,
     /// after its dead and lost targets are forgotten and before its state changes.
     pub(crate) fn turn_to_shooters(&mut self, actor: FormId, t: &Timers) {
-        if !self.awareness.get(actor).is_some_and(|a| a.state.in_combat() && a.combat_target().is_none()) || self.ai_off(actor) || self.knockout(actor).is_some() {
+        if !self.awareness.get(actor).is_some_and(|a| a.state.in_combat() && a.known_target().is_none()) || self.ai_off(actor) || self.knockout(actor).is_some() {
             return;
         }
         let from = (actor, FormId(0));

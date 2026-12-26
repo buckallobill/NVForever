@@ -56,6 +56,14 @@ the bullet and note the ruling in the spec it links to.
   knew it to be, and goes on firing at one in its plain view that it does not detect (a
   Stealth Boy, the dark; #9213). What the original does with such a hit is observer check
   9215-fighter-that-turns-its-back ([alert](design/alert.md) §2).
+- **Should a cloaked foe who does not sneak start and hold a fight (#10085)?** Ours: being
+  detected under a cloak starts no fight, and a foe that keeps quiet is lost 10 s after its
+  last shot (#9149, #9881, #9213; from player reports and captures with a Stealth Boy).
+  [observed: #9907, det_11 and det_12] In 48 of 48 later trials (Chameleon 75, set on the
+  player or an NPC by script) a hostile attacked such a target, and the cloak alone ended no
+  fight within 28 s; only with sneaking did it hide them. The two sets of captures
+  contradict each other, and why is not known; both sides are on the issue. Until you rule,
+  nothing changes ([detection](design/detection.md) §9).
 - **Automatic device switching (#2200).** [design, #2200] Switch the saved two-device
   choice on fresh use, default ON with a Controls/INI opt-out; ignore only the switching
   press edge, preserve all releases, and require the old device idle at frame start with

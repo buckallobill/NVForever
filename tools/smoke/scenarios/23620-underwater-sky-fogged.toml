@@ -13,4 +13,4 @@ forbid = [
   { text = "Caught rendering error", label = "a rendering (validation) error in the sky's shader" },
   { text = "failed and will not be tried again", label = "the sky's pipeline compilation" },
 ]
-manual = "The picture: the water's green all over, no bright sky and no sun disc through the surface"
+manual = "The picture: the water's green all over with faint paler clouds in it, brightest about (93, 98, 52) against (67, 76, 35) for the clear sky [observed: the original at 60 units]; no bright sky, no sun disc and no round window edge"

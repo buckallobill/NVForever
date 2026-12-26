@@ -549,6 +549,19 @@ screenshots kept privately]:
   held bodies are built anew, and a shove sets velocities with a bounded spin
   (`MAX_PUSH_SPIN`).
 
+**A body a script moves** (MoveTo, SetPos on a dead actor, #6119) goes to the place given
+in the pose it lies in, its first body over the point and its lowest 20 units above it, and
+falls to rest there. The original does the same after MoveTo: a gecko's and a person's corpse
+stood at the new place in the first reading, 20 units up, settled within half a second and
+lay still [observed 2026-12-26: `p62a_moveto_corpse_6119`]. After SetPos Z + 200 its GetPos
+read 200 higher at once and stayed so for the 6 s watched, for both [observed: the same], so
+there ours, which falls, differs. Seen in the air only on bodies killed with their AI off, which
+had never fallen over: they hung for 8.5 s and after a PushActorAway [observed:
+`p62c_setpos_corpse_6119`]; an ordinary corpse's picture after SetPos is still to be taken. Until 2026-12-25 only
+the reference moved: the ragdoll went on lying where the actor had died, and
+`player.GetLineOfSight` looked for the body there [observed: smoke `getlos-dead-body`, runs
+in which the gecko beside it killed the roach before the move].
+
 Ragdoll Templates of worn armour are laid over the skeleton's data when the ragdoll is
 built (§6). Not built: joint motors and `strength`, weapons dropping from dead
 hands, knockdown of living actors (`PushActorAway`, explosions' Knock Down flags),
@@ -658,7 +671,9 @@ Observational (not a lab scenario), like `collide survey`.
 5. Templates (§6): how the original pairs a template's constraints with the skeleton's,
    and what their entities point at. A mod's `.rdt` made in NifSkope, opened next to the
    skeleton, would show it.
-6. Bodies in water (§8): how high the original's items ride (their reference origin
+6. Whether an ordinary corpse is drawn hanging in the air after SetPos, as its position reads
+   (§4, "A body a script moves"): observer check 6119-moveto-on-a-corpse.
+7. Bodies in water (§8): how high the original's items ride (their reference origin
    read 0-2 units under the surface; their tops were not read), the materials not yet
    captured (organic, grass, heavy wood, barrel, rubber ball and the others), why the hot
    plate sank much slower than the toaster, and whether the original's corpse lies on

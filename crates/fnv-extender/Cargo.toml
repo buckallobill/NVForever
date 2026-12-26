@@ -29,3 +29,6 @@ rand_core = "0.9"
 rand_chacha = "0.9"
 tracing = "0.1"
 jiff = "1"
+
+[lints.rust]
+unsafe_code = "forbid"

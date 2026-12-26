@@ -80,7 +80,7 @@ impl Data {
         Ok(())
     }
 
-    async fn inspect<T: Send + 'static>(
+    pub(super) async fn inspect<T: Send + 'static>(
         &mut self,
         call: impl FnOnce(&Game<'_>) -> GuestResult<T> + Send + 'static,
     ) -> GuestResult<T> {

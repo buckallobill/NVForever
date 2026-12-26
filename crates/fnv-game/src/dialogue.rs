@@ -1046,6 +1046,24 @@ impl<'a> Game<'a> {
         }
     }
 
+    /// The line whose result script asked for a companion's inventory (OpenTeammateContainer)
+    /// is over: the container menu opens now, over the conversation, and what follows the line
+    /// waits for the menu, as for a trade ([`Game::open_held_barter`]). The 19 trade lines of
+    /// the masters that call it (topic FollowersTrade) call it as they begin, and none has the
+    /// Goodbye flag: the talk goes back to the companion's topics after them [observed:
+    /// FalloutNV.esm and the add-ons, `fnvtool dialogue lines --topic FollowersTrade`,
+    /// 2026-12-25]. Kept back until the conversation had ended, the menu never came for a
+    /// player who stayed in it (#10060) [design: after the line; the original opens it at once
+    /// with the choice, over the line: docs/design/followers.md §5].
+    pub(crate) fn open_held_container(&mut self) {
+        let mut held = std::mem::take(&mut self.container_after_line);
+        held.retain(|r| !self.is_dead(*r));
+        if let Some(r) = held.pop().filter(|_| self.menu.is_none()) {
+            self.teammate_containers.push(r);
+            self.open_menu(crate::game::menus::CONTAINER);
+        }
+    }
+
     /// One frame of the conversation, in real time: the game is paused behind it but its
     /// own lines go on [owner statement 2026-10-10]; a menu opened on top of it (a
     /// message box from a result script) holds it [hypothesis]. The responses of the
@@ -1201,6 +1219,7 @@ impl<'a> Game<'a> {
             self.run_line_result(actor, def, info, true);
         }
         self.open_held_barter();
+        self.open_held_container();
         self.softlock_seen.complete_line(info);
         for t in self.player.topics.learn(&def.add_topics) {
             self.emit(EventKind::TopicAdded { topic: t, by: Some(info) });
@@ -2142,6 +2161,7 @@ impl<'a> Game<'a> {
         }
         self.line_after_menu = None;
         self.barter_after_line.clear();
+        self.container_after_line.clear();
         self.dead_through = None;
         // A talk the host runs: it is told this one is over unless it ended it itself.
         if self.party.guest.take().is_some() && !self.party.closing_now() {
@@ -2359,8 +2379,15 @@ impl<'a> Game<'a> {
     /// starts her lines to him, and without the hold walked back out under her exit
     /// patrol while they talked. A SayTo line to the player does not hold: Ringo walking
     /// on his package went on walking through one, observer check 218].
+    ///
+    /// Nor while its package has it charge ([`Game::package_charges`]), whichever of the
+    /// two it is: it shouts on the run and is in no talk. The other one still stands
+    /// [design, #9214: MQ01AmbushMutantREF (0x06020777, Tale of Two Wastelands) says one
+    /// line after another to the man it is sent to run at, so it was held for good and the
+    /// scene waited].
     pub fn in_say_to_between_actors(&self, actor: FormId) -> bool {
         self.awareness.state(actor) != crate::awareness::State::Combat
+            && !self.package_charges(actor)
             && self.speech.iter().any(|s| {
                 s.say_to
                     && s.conversation.is_none()

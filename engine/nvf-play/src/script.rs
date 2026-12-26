@@ -709,6 +709,14 @@ pub fn engine_menu_opened_in_world(script: Option<&mut ScriptState>, sim: Option
     }
 }
 
+/// The engine shows a container menu the scripts have open already
+/// (`Game::open_held_container`): only the container's OnOpen is left to queue.
+pub fn container_opened(script: Option<&mut ScriptState>, mode: Mode) {
+    if let (Some(rt), Mode::Container(c)) = (script.and_then(|s| s.rt.as_mut()), mode) {
+        rt.game.queue_ref_event(c, event::ON_OPEN, Some(FormId::PLAYER_REF));
+    }
+}
+
 /// The container or inventory menu closed (menu.rs): `Game::close_menu` when it is still
 /// the runtime's open menu (the Pip-Boy by any of its page codes; a message box shown
 /// meanwhile then opens), or forgotten when it waits under the tutorial menu
@@ -1448,7 +1456,7 @@ impl Runtime {
     /// OnEquip / OnUnequip, OnDrop for items that left as new created references
     /// [hypothesis: the item's script runs on the player's copy, per change, not per
     /// unit; items stored into a container run nothing here].
-    fn observe_inventory(&mut self) {
+    pub(crate) fn observe_inventory(&mut self) {
         let g = &mut self.game;
         let now = InvView::of(g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()));
         let changes = script_events::inventory_changes(&self.inventory, &now);
@@ -4045,7 +4053,7 @@ pub(crate) fn run_scripts(
         rt.game.loading = loading;
         rt.game.player.live_capsule = player_capsule.map(|c| [c.radius, c.height]);
         if !rt.game.paused() {
-            let objects = crate::script_trigger::objects_on_traps(&rt.triggers, &rt.game, &mut phys);
+            let objects = crate::script_trigger::objects_on_traps(&mut rt.triggers, &rt.game, &mut phys);
             crate::script_trigger::update(rt, &play, &phys, assets.as_deref(), player_capsule, joining.is_some(), &objects);
             if let Some(contacts) = crate::phys::itr_contacts::collect(&rt.game, &mut phys, &rt.triggers.inside) {
                 with_ray_caster(&mut phys, &play.0, location.world, || rt.game.update_itr_contacts(contacts));

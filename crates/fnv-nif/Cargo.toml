@@ -19,3 +19,6 @@ path = "../fnv-bsa"
 
 [dev-dependencies.fnv-dds]
 path = "../fnv-dds"
+
+[lints.rust]
+unsafe_code = "forbid"

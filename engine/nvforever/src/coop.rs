@@ -2900,6 +2900,13 @@ pub(super) fn note_bad(coop: &mut Coop) {
     }
 }
 
+fn forget_station(id: u8, host: bool, audio: &mut nvf_play::coop_audio::SharedAudio, tables: &mut nvf_play::coop_tables::Tables, inbox: &mut Vec<(u8, Vec<u8>)>) {
+    use nvf_coop::action::{Action, AUDIO};
+    audio.set_pipboy(id, None);
+    tables.actions_in.retain(|a| a.0 != id || a.2 != AUDIO);
+    inbox.retain(|(from, item)| !Action::decode(item).is_some_and(|a| a.game == AUDIO && (if host { *from } else { a.from }) == id));
+}
+
 /// What the link heard: who joined, left, came back; the others' states and looks; the
 /// host's world for a guest, and a guest's acts in it for the host, checked first.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -2915,6 +2922,7 @@ fn take_events(
     (mut opened, mut locked_out): (MessageReader<LockOpened>, MessageReader<nvf_play::terminal::TerminalLockedOut>),
     (solo, mut knock, creator, player): (Option<Res<nvf_play::save::SoloBase>>, Option<ResMut<crate::player_knockdown::PlayerKnockdown>>, Option<Res<nvf_play::creator::CreatorData>>, Option<Res<Player>>),
     loc: Option<Res<Location>>,
+    (mut audio, mut tables): (Option<ResMut<nvf_play::coop_audio::SharedAudio>>, Option<ResMut<nvf_play::coop_tables::Tables>>),
 ) {
     let now = time.elapsed_secs();
     let coop = &mut *coop;
@@ -2946,6 +2954,11 @@ fn take_events(
     let mut notes = Vec::new();
     let mut refusal: Option<nvf_coop::join_error::JoinError> = None;
     for e in link.events() {
+        if let Event::Left(id) | Event::Restarted { id } = &e {
+            if let (Some(a), Some(t)) = (audio.as_deref_mut(), tables.as_deref_mut()) {
+                forget_station(*id, is_host, a, t, &mut coop.actions_in);
+            }
+        }
         if let Some(id) = guest_started_over(&e, is_host) {
             forget_player(&coop.social_open, id);
             coop.repl.forget_checkpoint_guest(id);
@@ -2982,7 +2995,15 @@ fn take_events(
             Event::JoinRejected(err) => {
                 refusal = Some(err);
             }
-            Event::Restarted { id } => coop.restart_peer(id, &mut fighters),
+            Event::Restarted { id } => {
+                coop.restart_peer(id, &mut fighters);
+                // The same player in its slot, so no "joined": split screen's player 2 after a
+                // pick or a load, a guest whose game started again (#10062).
+                if is_host {
+                    let name = coop.peers.get(&id).map_or_else(|| label(id, ""), |p| label(id, &p.name));
+                    info!("co-op: {name} came back: its game started again, the same player");
+                }
+            }
             Event::Joined { id, name } => {
                 let p = coop.peers.entry(id).or_default();
                 if !name.is_empty() {
@@ -6044,6 +6065,28 @@ fn state_line(id: u8, s: &PlayerState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slot_reused_before_audio_runs_starts_silent() {
+        use nvf_coop::action::{Action, AUDIO};
+        for host in [true, false] {
+            let mut audio = nvf_play::coop_audio::SharedAudio::default();
+            let mut tables = nvf_play::coop_tables::Tables::default();
+            let mut inbox = Vec::new();
+            for id in [1, 2] {
+                audio.set_pipboy(id, Some(42));
+                tables.actions_in.push((id, 0, AUDIO, vec![]));
+                let a = Action { game: AUDIO, from: if host { 255 } else { id }, table: 0, blob: vec![] };
+                inbox.push((if host { id } else { 0 }, a.encode().unwrap()));
+            }
+            forget_station(1, host, &mut audio, &mut tables, &mut inbox);
+            assert!(!audio.pipboys.contains_key(&1));
+            assert_eq!(audio.pipboys.get(&2), Some(&42));
+            assert_eq!(tables.actions_in, vec![(2, 0, AUDIO, vec![])]);
+            assert_eq!(inbox.len(), 1);
+            assert!(audio.set_pipboy(1, Some(43)));
+        }
+    }
 
     #[test]
     fn a_restarted_guests_stand_in_uses_only_the_new_run() {

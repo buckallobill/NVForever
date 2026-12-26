@@ -2,7 +2,7 @@
 name = "music"
 source = "CLAUDE.md: after music, placed sound or background loop changes, the music smoke test"
 areas = ["audio", "music"]
-paths = ["engine/nvf-play/src/music.rs", "engine/nvf-play/src/ambient.rs", "crates/fnv-world/src/audio.rs"]
+paths = ["engine/nvf-play/src/music.rs", "engine/nvf-play/src/coop_audio.rs", "engine/nvf-play/src/ambient.rs", "crates/fnv-world/src/audio.rs"]
 args = ["--cell", "Goodsprings", "--play", "--pos=-69000,3500,8900", "--hour", "12"]
 run_seconds = 40
 expect = [

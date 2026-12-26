@@ -650,7 +650,7 @@ impl Plugin for ReticlePlugin {
         app.init_resource::<DynamicCrosshair>()
             .init_resource::<CrosshairStyle>()
             .init_resource::<look::ArrowPicture>()
-            .add_systems(Update, (draw.in_set(PlaySet::Ui).in_set(crate::test_aid::activation_sweep::Draw), look::update_preview));
+            .add_systems(Update, (draw.in_set(PlaySet::Ui).in_set(crate::test_aid::activation_sweep::Draw).after(crate::menu::MenuCommands), look::update_preview));
         crate::settings::add_setting(
             app,
             crate::settings::Setting {

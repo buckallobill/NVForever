@@ -516,7 +516,10 @@ impl Ai {
     pub(crate) fn alert_step(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, dt: f32) -> bool {
         self.sync_combat_reach_retry(game, actor);
         let state = game.awareness.state(actor);
-        let held = state.in_combat() && self.package_holds(game, actor);
+        // On furniture with its target still to come, it gets up before anything else (#10064).
+        let awaits = game.awaits_target(actor);
+        let gets_up = awaits && self.agents[&actor].using.is_some();
+        let held = state.in_combat() && !gets_up && self.package_holds(game, actor);
         let a = self.agents.get_mut(&actor).expect("listed");
         if !state.in_combat() {
             a.calm_at = Some(Place { space: a.walker.space, pos: a.walker.feet });
@@ -561,6 +564,15 @@ impl Ai {
         // Fleeing comes first, in every combat state.
         if let Some(flight) = game.awareness.tactics.flights.get(&actor).copied() {
             self.flee_step(game, nav, actor, flight, dt);
+            return true;
+        }
+        // The target a script's StartCombat gave it is still to come (#10064): it stands.
+        if awaits {
+            let a = self.agents.get_mut(&actor).expect("listed");
+            if a.activity == Activity::Travelling {
+                a.walker.follower = None;
+                a.activity = Activity::There;
+            }
             return true;
         }
         // Then a better weapon (`crate::rearm`).

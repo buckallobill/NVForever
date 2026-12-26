@@ -500,6 +500,10 @@ fn act(after: &MenuModel, before: &MenuBefore, a: &Applied) -> Option<UiEvent> {
             if let Some(item) = a.used {
                 return Some(UiEvent::Used { item });
             }
+            // Ammo loaded into the weapon in hand sounds as an item put on [design].
+            if let Some(item) = a.load_ammo {
+                return Some(UiEvent::Equipped { item, on: true });
+            }
             let row = before.row.as_ref()?;
             // Put on or taken off when its row says so now; else refused (ammunition, a
             // misc item: "Cannot equip or use").
