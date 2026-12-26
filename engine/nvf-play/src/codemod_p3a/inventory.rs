@@ -177,6 +177,29 @@ impl Phase3aBridge {
         }
     }
 
+    /// The link had no room for this message. A guest's answer goes out again: it has paid. What
+    /// the host asked for never left, so the mod is told so and may ask again.
+    pub fn inventory_not_sent(&self, data: &[u8]) {
+        let mut inner = self.lock();
+        match Msg::decode(data) {
+            Some(Msg::Apply { session, ticket, .. }) if inner.is_host => {
+                if let Some(t) = inner.transactions.tickets.get_mut(&ticket)
+                    .filter(|t| t.session == session && t.result.is_none())
+                {
+                    warn!("inventory ticket {ticket} mod={} peer {} could not be sent", t.owner, t.peer);
+                    t.since = Instant::now();
+                    t.result = Some(Err("inventory request could not be sent".into()));
+                }
+            }
+            Some(msg @ Msg::Receipt { session, .. })
+                if inner.is_client() && inner.transactions.session == Some(session) =>
+            {
+                let _ = inner.inventory_packet(None, msg);
+            }
+            _ => {}
+        }
+    }
+
     pub fn receive_inventory(&self, sender: u8, data: &[u8], sim: &mut crate::sim::SimState) {
         let mut inner = self.lock();
         let peer = u32::from(sender);
@@ -439,6 +462,31 @@ mod tests {
         assert!(matches!(answers.as_slice(), [Msg::Receipt { session: 7, ticket: 4, result: Err(_) }]));
         let inv = world.world.inspect_inventory(FormId::PLAYER_REF).unwrap();
         assert_eq!((inv.count(FormId(0x801)), inv.count(FormId(0x802))), (1, 0));
+    }
+
+    #[test]
+    fn a_full_link_repeats_the_answer_and_fails_the_request() {
+        let guest = Phase3aBridge::new();
+        guest.update_lobby_meta(true, false, 2, vec![]);
+        guest.lock().transactions.session = Some(7);
+        let answer = Msg::Receipt { session: 7, ticket: 1, result: Ok(()) }.encode().unwrap();
+        guest.inventory_not_sent(&answer);
+        assert!(matches!(guest.drain_outbound().as_slice(),
+            [OutboundPacket { reliable: true, wire: CodemodWireMsg::Inventory(data), .. }] if *data == answer));
+        // An answer of a session that is over is nobody's.
+        guest.lock().transactions.session = Some(8);
+        guest.inventory_not_sent(&answer);
+        assert!(guest.drain_outbound().is_empty());
+
+        let host = Phase3aBridge::new();
+        host.update_lobby_meta(true, true, 0, vec![]);
+        host.lock().transactions.tickets.insert(1, Ticket {
+            owner: "test".into(), peer: 2, session: 7, since: Instant::now(), result: None,
+        });
+        let exchange = Exchange { take: vec![(0x801, 1)], give: vec![] };
+        host.inventory_not_sent(&Msg::Apply { session: 7, ticket: 1, owner: "test".into(), exchange }.encode().unwrap());
+        assert!(host.exchange_status("test", 1).unwrap_err().contains("not be sent"));
+        assert!(host.drain_outbound().is_empty(), "never asked twice");
     }
 
     #[test]

@@ -225,8 +225,10 @@ pub(super) fn pump(
                 if pkt.reliable {
                     seq = seq.wrapping_add(1);
                     if let Some(chunks) = encode_reliable_chunks(seq, &pkt.wire) {
-                        for chunk in chunks {
-                            let _ = link.send_reliable(pkt.to, chunk);
+                        // Without one chunk the rest is nothing.
+                        let sent = chunks.into_iter().all(|chunk| link.send_reliable(pkt.to, chunk));
+                        if let (false, CodemodWireMsg::Inventory(data)) = (sent, &pkt.wire) {
+                            bridge.inventory_not_sent(data);
                         }
                     }
                 } else if let Some(raw) = pkt.wire.encode_unreliable() {
