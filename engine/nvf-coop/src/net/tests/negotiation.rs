@@ -568,6 +568,12 @@ fn a_reassigned_slot_waits_for_the_profile_before_host_back_or_state() {
     assert_eq!(g.take_events(), [Event::Welcomed(1)]);
     g.handle(&encode(&Msg::Restarting), addr(1), now);
     assert_eq!(g.take_events(), [Event::HostRestarting]);
+    // [design] An answer and profile from the old run can arrive together.
+    offer_slot(&mut g, 1, now);
+    finish_profile(&mut g, vec![], now);
+    assert!(g.host_agreement.is_none() && g.pending_welcome.is_none());
+    assert!(g.take_events().is_empty());
+    g.tick(now);
     offer_slot(&mut g, 2, now);
     let seq = g.seq;
     g.tick(now);
@@ -580,8 +586,10 @@ fn a_reassigned_slot_waits_for_the_profile_before_host_back_or_state() {
 
     // Two loads in a row: the last one returns the guest to its original slot.
     g.handle(&encode(&Msg::Restarting), addr(1), now);
+    g.tick(now);
     offer_slot(&mut g, 1, now);
     g.handle(&encode(&Msg::Restarting), addr(1), now);
+    g.tick(now);
     offer_slot(&mut g, 2, now);
     assert_eq!(g.take_events(), [Event::HostRestarting]);
     finish_profile(&mut g, vec![], now);
@@ -710,10 +718,12 @@ fn a_restart_in_the_same_slot_checks_the_profile_before_reporting_host_back() {
     finish_profile(&mut g, vec!["one.esp".into()], now);
     assert_eq!(g.take_events(), [Event::Welcomed(1)]);
     g.handle(&encode(&Msg::Restarting), addr(1), now);
+    g.tick(now);
     offer_slot(&mut g, 1, now);
     finish_profile(&mut g, vec!["one.esp".into()], now);
     assert_eq!(g.take_events(), [Event::HostRestarting, Event::HostBack]);
     g.handle(&encode(&Msg::Restarting), addr(1), now);
+    g.tick(now);
     offer_slot(&mut g, 1, now);
     offer_slot(&mut g, 1, now);
     assert!(g.pending_welcome.as_ref().unwrap().same_slot);

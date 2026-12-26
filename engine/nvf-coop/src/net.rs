@@ -2728,7 +2728,7 @@ impl Session {
     }
 
     fn guest_handle(&mut self, msg: Msg, from: SocketAddr, now: Instant) {
-        let Role::Guest { host, token, id, last_heard, host_lost, restarting, asked, gone, .. } = &mut self.role else { return };
+        let Role::Guest { host, token, id, last_heard, last_hello, host_lost, restarting, asked, gone, .. } = &mut self.role else { return };
         if *gone {
             return;
         }
@@ -2801,7 +2801,7 @@ impl Session {
                 self.host_build = Some(build.clone());
                 return;
             }
-            // Who requested a new Hello. Until it goes out, even a valid
+            // Who or a restart requested a new Hello. Until it goes out, even a valid
             // answer must belong to an earlier exchange.
             Msg::Welcome { .. } if *asked => return,
             // A late repeat after we acknowledged part of the stream must not rewind
@@ -2822,6 +2822,8 @@ impl Session {
             // the game need a restart notice; first-time guests simply resume joining.
             if id.is_some() || self.pending_welcome.is_some() {
                 *restarting = true;
+                *asked = true;
+                *last_hello = None;
                 *last_heard = now;
                 self.pending_welcome = None;
                 self.host_agreement = None;
