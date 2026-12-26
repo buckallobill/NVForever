@@ -212,6 +212,13 @@ impl CoopStory {
     /// Take the story's changes back from the player of `s` (a snapshot of the game as
     /// it is now; see the module notes). What was undone.
     pub fn undo_on(&self, s: &mut crate::game::GameSnapshot) -> Undone {
+        self.undo_for_guest(s, None)
+    }
+
+    /// A spent story gift must not be paid for with a differently
+    /// modified weapon the character already brought into this visit.
+    pub fn undo_for_guest(&self, s: &mut crate::game::GameSnapshot, solo: Option<&crate::game::GameSnapshot>) -> Undone {
+        let original = solo.and_then(|old| old.sim.refs.get(&FormId::PLAYER_REF)).and_then(|r| r.inventory.as_ref());
         let p = FormId::PLAYER_REF;
         let mut undone = Undone::default();
         let mut done = Vec::new();
@@ -237,8 +244,19 @@ impl CoopStory {
         if let Some(inv) = s.sim.refs.get_mut(&p).and_then(|r| r.inventory.as_mut()) {
             for &(item, extra, n) in &self.items {
                 if n > 0 {
-                    // Given: take it back, those units first, then any of the item.
-                    let took: i32 = inv.take_like(item, n, extra).iter().map(|g| g.1).sum();
+                    let mut took = 0;
+                    for (unit, count) in inv.take_like(item, n, extra) {
+                        let mut keep = 0;
+                        if unit.mods != extra.mods {
+                            let row = fnv_sim::inventory::Pick::row(None, unit.mods);
+                            let before = original.map_or(0, |old| old.count_at(item, row));
+                            keep = (before - inv.count_at(item, row)).clamp(0, count);
+                            if keep > 0 {
+                                inv.add_extra(item, keep, unit);
+                            }
+                        }
+                        took += count - keep;
+                    }
                     if took > 0 {
                         undone.took(item, took);
                         done.push(format!("{took} x {item} given by the story taken back"));
