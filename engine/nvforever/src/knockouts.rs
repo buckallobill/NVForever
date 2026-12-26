@@ -471,7 +471,8 @@ fn get_up_ground(pelvis: [f32; 3], feet: [f32; 2], mut ground: impl FnMut([f32; 
     let under = ground([pelvis[0], pelvis[1], pelvis[2] + GROUND_LOOK_UP], GROUND_LOOK_UP + GROUND_LOOK_DOWN)?;
     let from = Vec2::new(pelvis[0], pelvis[1]);
     let way = Vec2::from_array(feet) - from;
-    let pieces = (way.length() / GROUND_PIECE).ceil() as usize;
+    // Leave the ray above the surface even on a 45 degree climb (standing_ground).
+    let pieces = (way.length() / (GROUND_PIECE - 0.5)).ceil() as usize;
     let mut stands = under;
     for i in 1..=pieces {
         let at = from + way * (i as f32 / pieces as f32);
@@ -529,7 +530,7 @@ mod got_up_tests {
     /// On a slope its feet come to stand higher or lower than its body lay.
     #[test]
     fn its_feet_follow_a_slope() {
-        for slope in [0.5_f32, -0.5, 0.9, -0.9] {
+        for slope in [0.5_f32, -0.5, 0.9, -0.9, 1.0, -1.0] {
             let (under, stands) = heights(0.0, |x| vec![x * slope]).unwrap();
             assert!(under == 0.0 && (stands - 60.0 * slope).abs() < 1e-3, "slope {slope}: {under} {stands}");
         }
