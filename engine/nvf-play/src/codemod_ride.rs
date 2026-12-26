@@ -3483,6 +3483,12 @@ const STUNT_RESPONSE: f32 = 10.0;
 const STOPPIE_MOST: f32 = 45.0_f32.to_radians();
 const STOPPIE_MOST_FORWARD: f32 = 20.0_f32.to_radians();
 const STOPPIE_LONG_SPEED: f32 = 100.0;
+/// Below this a stoppie comes down to an angle it falls back from, this far short of the balance
+/// point, and it is there by the second speed: stopping throws nobody.
+const STOPPIE_END_SPEED: [f32; 2] = [600.0, 200.0];
+const STOPPIE_END_SHORT: f32 = 8.0_f32.to_radians();
+/// How much of the brake slows the bike while it stands on the front wheel, so that it lasts.
+const STOPPIE_BRAKE: f32 = 0.6;
 /// The spin a plain ramp may hand the bike as it leaves the ground, radians a second.
 const AIR_ENTRY_PITCH_RATE: f32 = 15.0_f32.to_radians();
 /// How fast an untouched lean comes upright in the air.
@@ -4471,6 +4477,21 @@ impl Suspension {
         self.pitch - self.grade
     }
 
+    /// How far off the road a stunt bike's rear is held up at `speed`.
+    fn stoppie_most(&self, weight_shift: f32, speed: f32) -> f32 {
+        let shift = weight_shift.clamp(-1.0, 1.0);
+        let most = STOPPIE_MOST + shift.max(0.0) * STOPPIE_MOST_FORWARD;
+        // Gravity goes by the level, the held angle by the road.
+        let end = (self.stoppie_balance(shift) - STOPPIE_END_SHORT + self.grade).clamp(0.0, most);
+        let [from, to] = STOPPIE_END_SPEED;
+        end + (most - end) * ((speed - to) / (from - to)).clamp(0.0, 1.0)
+    }
+
+    /// The share of the brake that slows the bike now.
+    fn brake_share(&self) -> f32 {
+        if self.handling.lift > 0.0 && self.is_stoppie() { STOPPIE_BRAKE } else { 1.0 }
+    }
+
     fn is_wheelie(&self) -> bool {
         self.pitch_mode == PitchMode::Wheelie && self.rel_pitch() > PITCH_UP_THRESHOLD
     }
@@ -4918,9 +4939,10 @@ impl Suspension {
                     PitchMode::Stoppie => {
                         let ts = stoppie_torque_theta(-self.pitch);
                         let mut alpha = -(ts / i_front) - PITCH_DAMPING * self.pitch_rate;
-                        if stunt && stoppie_brake_force > 0.0 {
-                            // The rear comes well up and stays: the brake alone never tips it over.
-                            let most = STOPPIE_MOST + shift.max(0.0) * STOPPIE_MOST_FORWARD;
+                        if stunt && (stoppie_brake_force > 0.0 || v < STOPPIE_END_SPEED[0]) {
+                            // The rear comes well up and stays: neither the brake nor the stop
+                            // tips it over.
+                            let most = self.stoppie_most(shift, v);
                             let held = 36.0 * (most + self.rel_pitch()) + 12.0 * self.pitch_rate;
                             alpha = alpha.max(-held);
                         } else if shift > 0.0 && stoppie_brake_force > 0.0 {
@@ -7068,6 +7090,7 @@ fn drive(
                 // Rear handbrake locks only the rear wheel: cut throttle, avoid front stoppie.
                 drive_controls.gas = 0.0;
             }
+            drive_controls.brake *= m.suspension.brake_share();
             m.bank.limits = lean_limits;
             m.bank.handling = handling;
             m.bank.integrate_scaled(
@@ -14454,6 +14477,83 @@ mod tests {
             }
         }
         assert!(speed > 0.93 * DEFAULT_TOP_SPEED, "{speed}");
+    }
+
+    /// Brakes full from `speed` with the stick at `weight_shift`, until the bike has stood for a
+    /// second and a half. The highest lift in degrees, the seconds the rear was up, and the lift
+    /// at the end; nobody is thrown.
+    fn full_stoppie(weight_shift: f32, speed: f32, slope: f32) -> (f32, f32, f32) {
+        let dt = 1.0 / 60.0;
+        let mut s = Suspension { comp: SAG, handling: handling(), grade: slope, pitch: slope, ..default() };
+        let rise = s.half_wheelbase_u() * slope.sin();
+        let mut z = 0.0;
+        let mut input = PitchInput { brake: 1.0, weight_shift, speed, top_speed: DEFAULT_TOP_SPEED, ..default() };
+        let (mut most, mut up, mut stood) = (0.0_f32, 0.0, 0.0);
+        while stood < 1.5 {
+            let out = s.step_with_pitch(&mut z, [Some(rise), Some(-rise)], input, 686.0, dt);
+            assert_eq!(out.flip, None, "stick {weight_shift} from {speed} on {slope}: {} u/s", input.speed);
+            assert!(!out.landing_crash, "stick {weight_shift} from {speed} on {slope}");
+            most = most.max(-s.rel_pitch().to_degrees());
+            up += if s.is_stoppie() { dt } else { 0.0 };
+            stood += if input.speed <= 0.0 { dt } else { 0.0 };
+            input.speed = next_speed(input.speed, 0.0, input.brake * s.brake_share(), false, input.top_speed, dt);
+        }
+        (most, up, -s.rel_pitch().to_degrees())
+    }
+
+    #[test]
+    fn a_stoppie_to_a_stop_comes_down_by_itself() {
+        for weight_shift in [0.0, 0.5, 1.0] {
+            for speed in [400.0, 700.0, 1320.0, 2200.0] {
+                for slope in [-0.15, 0.0, 0.15] {
+                    let (_, _, end) = full_stoppie(weight_shift, speed, slope);
+                    assert!(end.abs() < 3.0, "stick {weight_shift} from {speed} on {slope}: {end}");
+                }
+            }
+        }
+        // Letting the brake go on the last metres does not tip it over either.
+        let mut s = Suspension { handling: handling(), pitch_mode: PitchMode::Stoppie, pitch: -60_f32.to_radians(), ..default() };
+        let mut z = s.half_wheelbase_u() * s.pitch.sin().abs();
+        let input = PitchInput { weight_shift: 1.0, speed: 150.0, top_speed: DEFAULT_TOP_SPEED, ..default() };
+        for _ in 0..90 {
+            assert_eq!(s.step_with_pitch(&mut z, [Some(0.0); 2], input, 686.0, 1.0 / 60.0).flip, None);
+        }
+        assert_eq!(s.pitch_mode, PitchMode::Grounded);
+    }
+
+    #[test]
+    fn at_speed_a_stoppie_stands_high_and_the_stick_back_ends_it() {
+        for (weight_shift, high) in [(0.0, 45.0), (1.0, 65.0)] {
+            let mut s = Suspension { comp: SAG, handling: handling(), ..default() };
+            assert!((s.stoppie_most(weight_shift, 700.0).to_degrees() - high).abs() < 0.01);
+            assert!(s.stoppie_most(weight_shift, 200.0) < s.stoppie_balance(weight_shift));
+            let mut z = 0.0;
+            let mut input = PitchInput { brake: 1.0, weight_shift, speed: 1300.0, top_speed: DEFAULT_TOP_SPEED, ..default() };
+            for _ in 0..120 {
+                assert_eq!(s.step_with_pitch(&mut z, [Some(0.0); 2], input, 686.0, 1.0 / 60.0).flip, None);
+            }
+            let lift = -s.rel_pitch().to_degrees();
+            assert!((lift - high).abs() < 3.0, "stick {weight_shift}: {lift}");
+            input.weight_shift = -1.0;
+            for _ in 0..90 {
+                assert_eq!(s.step_with_pitch(&mut z, [Some(0.0); 2], input, 686.0, 1.0 / 60.0).flip, None);
+            }
+            assert!(-s.rel_pitch().to_degrees() < 10.0, "stick back: {}", s.rel_pitch().to_degrees());
+        }
+    }
+
+    #[test]
+    fn a_stoppie_lasts_longer_than_plain_braking() {
+        // From 68 km/h, where the brakes alone stop the bike in 0.9 s.
+        let (high, up, _) = full_stoppie(1.0, 1320.0, 0.0);
+        assert!(up > 1.3 && high > 50.0, "{up} s, {high} degrees");
+        let mut s = Suspension { handling: handling(), pitch_mode: PitchMode::Stoppie, pitch: -0.5, ..default() };
+        assert_eq!(s.brake_share(), STOPPIE_BRAKE);
+        s.handling.lift = 0.0;
+        assert_eq!(s.brake_share(), 1.0, "a bike without a mod's handling brakes as it did");
+        s.handling = handling();
+        s.pitch = 0.0;
+        assert_eq!(s.brake_share(), 1.0, "both wheels down");
     }
 
     #[test]
