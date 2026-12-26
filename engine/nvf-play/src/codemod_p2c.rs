@@ -2460,7 +2460,7 @@ fn apply_spec_to_base_form(base: &mut BaseForm, spec: &RuntimeFormSpec) {
 #[allow(clippy::too_many_arguments)]
 fn codemod_dialogue_input(
     time: Res<Time>,
-    keys: Res<ButtonInput<KeyCode>>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
     gamepads: Query<&Gamepad>,
     bridge: Res<Phase2cBridge>,
     mut sim: ResMut<crate::sim::SimState>,
@@ -2513,6 +2513,9 @@ fn codemod_dialogue_input(
         return;
     };
 
+    // Esc is the conversation's: the pause menu, which looks after this, does not open on it too.
+    let esc = keys.clear_just_pressed(KeyCode::Escape);
+
     // 2. Advance spoken line timer if a voiced response line is playing (allow skip on confirm/cancel).
     if active.line_remaining > 0.0 {
         let skip = keys.just_pressed(KeyCode::Space)
@@ -2520,7 +2523,7 @@ fn codemod_dialogue_input(
             || keys.just_pressed(KeyCode::NumpadEnter)
             || keys.just_pressed(KeyCode::KeyE)
             || keys.just_pressed(KeyCode::Tab)
-            || keys.just_pressed(KeyCode::Escape)
+            || esc
             || pad_south
             || pad_east;
         active.line_remaining = if skip { 0.0 } else { (active.line_remaining - dt).max(0.0) };
@@ -2537,7 +2540,7 @@ fn codemod_dialogue_input(
     }
 
     // 3. Handle Escape / Tab / Pad East to close, Up/Down to navigate, Enter/Space/E/Pad South or click to pick.
-    if keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::Tab) || pad_east {
+    if esc || keys.just_pressed(KeyCode::Tab) || pad_east {
         bridge.set_active_dialogue(None);
         menu.view = None;
         return;
