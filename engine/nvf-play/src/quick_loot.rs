@@ -228,6 +228,17 @@ pub struct QuickLoot {
     closed_on: Option<u32>,
 }
 
+/// Open the same list the crosshair would show, for the engine's co-op tests.
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub fn fixture(sim: &mut SimState, rt: &mut crate::script::Runtime, holder: FormId, kind: Kind) -> QuickLoot {
+    let target = crate::activate::Targeted {
+        form_id: holder.0, name: "Test".into(), action: Action::Open, distance: 50.0,
+        source: crate::activate::pick::Source::Collision, crime: false, empty: false, through: None,
+    };
+    QuickLoot { shown: open(&target, kind, sim, rt), closed_on: None }
+}
+
 /// The rows' words: what [`layout`] lays out.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Spec {
@@ -1033,7 +1044,7 @@ pub(crate) fn follow(
         info!("quick loot: picked up reference {id} lying beside 0x{:08X}", s.target);
         changed.write(RefChanged::picked_up(id.0, FormId::PLAYER_REF.0));
     }
-    if cmd == Command::TakeAll && !a.taken.is_empty() {
+    if cmd == Command::TakeAll && (!a.taken.is_empty() || !a.picked.is_empty()) {
         sounds.write(crate::ui_sounds::UiSound { menu: crate::ui_sounds::UiMenu::Container, event: crate::ui_sounds::UiEvent::TakeAll });
     }
     // No "X added" corner message for a take through the box: the Quick Loot mod shows none

@@ -2862,7 +2862,7 @@ impl MenuModel {
             (Mode::Container(_), Command::TakeAll) if self.steal.is_some() => Ok("Take items one at a time to steal them".into()),
             (Mode::Container(c), Command::TakeAll) => {
                 // The listed stacks only: non-playable and nameless items stay hidden in the container.
-                let mut moved = Vec::new();
+                let mut n = 0i64;
                 let mut vetoed = false;
                 let mut recheck = false;
                 // A live explosive's row stays (`Row::live`).
@@ -2873,20 +2873,19 @@ impl MenuModel {
                         vetoed = true;
                         continue;
                     }
-                    let n = match r.reference {
+                    let moved = match r.reference {
                         Some(at) => take_reference(world, at, &mut out.picked, recheck)?,
                         None => world.transfer_at(c, PLAYER, r.item, r.count, r.pick())?,
                     };
-                    if n > 0 {
-                        moved.push((r.item, n));
+                    n += i64::from(moved);
+                    if moved > 0 && r.reference.is_none() {
+                        out.taken.push((r.item, moved));
                     }
                 }
-                out.changed = !moved.is_empty();
+                out.changed = n > 0;
                 // Taking everything closes the menu (owner, list 5 item 60), unless the
                 // player's tweak keeps it open [design: docs/design/tweaks.md].
                 out.close = out.changed && !self.take_all_stays;
-                let n: i64 = moved.iter().map(|m| m.1 as i64).sum();
-                out.taken.clone_from(&moved);
                 Ok(match (out.changed, vetoed) {
                     (false, false) => "Nothing to take".into(),
                     (false, true) => "Pickup prevented".into(),
@@ -2975,7 +2974,7 @@ impl MenuModel {
                     _ => world.transfer_at(from, to, r.item, want, r.pick())?,
                 };
                 out.changed = n > 0;
-                if self.focus == Side::Container && n > 0 {
+                if self.focus == Side::Container && r.reference.is_none() && n > 0 {
                     out.taken.push((r.item, n));
                 }
                 if self.focus == Side::Player && n > 0 && self.steal.is_some() {

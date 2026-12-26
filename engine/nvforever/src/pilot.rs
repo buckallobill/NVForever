@@ -9168,7 +9168,7 @@ fn story_log(real: Res<Time<Real>>, script: Res<ScriptState>, coop: Option<Res<c
 
 #[cfg(test)]
 #[path = "pilot/collection_loot_tests.rs"]
-mod collection_loot_tests;
+pub(crate) mod collection_loot_tests;
 
 #[cfg(test)]
 mod tests {

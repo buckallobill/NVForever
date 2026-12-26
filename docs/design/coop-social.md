@@ -329,7 +329,8 @@ The host's **Shared loot** row on the Lobby menu's Gameplay tab (`shared-loot`, 
 ends. Issue #7762 (superseding #6567).
 
 - **Off** (the default): each player loots their own copy of the world, as before. Nothing below
-  runs, and the host ignores a guest's shared-loot messages.
+  runs, and the host ignores a guest's shared-loot messages, except that it checks a guest's take of
+  an item whose pickup moves the story and counts it (coop-shared-progress.md §6.1).
 - **On**: loot is no longer per player, for three kinds of thing, and what one player takes is gone
   for everyone while what one player puts in is there for everyone:
   1. **Items lying in the world** (placed items, a player's drops as before): a guest's pickup is
