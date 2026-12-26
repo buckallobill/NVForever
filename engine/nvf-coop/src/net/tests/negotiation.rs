@@ -671,6 +671,38 @@ fn unknown_extensions_are_skipped_but_bad_lengths_count() {
     assert_eq!(host.bad_messages(1), bad + 3);
 }
 
+/// The end of a staked match rides in the table view's stake (revision 2; nvf-play
+/// `coop_tables::StakeView`): a build that reads another layout, or settles by itself, may
+/// not sit at the same table.
+#[test]
+fn the_table_games_are_required_at_one_revision_on_both_sides() {
+    const TABLE_GAMES: u32 = 7767;
+    for (host_has, guest_has, same_revision) in [(true, true, true), (true, false, true), (false, true, true), (true, true, false)] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        if !host_has {
+            host.offer.without_feature(TABLE_GAMES);
+        }
+        if !guest_has {
+            guest.offer.without_feature(TABLE_GAMES);
+        }
+        if !same_revision {
+            guest.offer.bump_revision(TABLE_GAMES);
+        }
+        let now = Instant::now();
+        guest.tick(now);
+        host.tick(now);
+        guest.tick(now);
+        if host_has && guest_has && same_revision {
+            assert_eq!(host.peers.len(), 1);
+        } else {
+            assert_eq!(guest.take_events(), [Event::Incompatible(Mismatch::Required(TABLE_GAMES))]);
+            assert!(host.peers.is_empty());
+        }
+    }
+}
+
 #[test]
 fn quest_log_gaps_negotiates_required_and_rejects_unpatched_or_legacy_peers() {
     const QUEST_LOG_GAPS: u32 = 8120;
