@@ -1191,6 +1191,10 @@ Graphics pass 2026-11-23, four more changes:
   dropped after two unused frames, instead of being made again for every view, phase and
   batch set each frame on the render thread. Its tests need upstream's `wgpu` `noop`
   dev-dependency and are not built here.
+- CPU cluster counts (`src/cluster/mod.rs`, `append_cpu_cluster`, comment starts `NVForever:
+  count only`): each cluster's header counts the entries extracted for it. Upstream copies the
+  assignment's counts, also where an object is then left out (a room's probe whose first cube
+  is not made yet), and the shader reads into the next cluster's entries.
 - Merged scene unpacking (`src/render/unpack_bins.wesl`, `src/render/allocate_uniforms.wesl`
   and the bind groups and dispatches in `src/render/gpu_preprocess.rs`, with bevy_render's
   `SceneUnpackingClassBuffers` below; comments start `NVForever merged scene unpacking`):

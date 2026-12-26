@@ -390,6 +390,44 @@ pub fn gpu_clustering_is_enabled(global_cluster_settings: Res<GlobalClusterSetti
     global_cluster_settings.gpu_clustering.is_some()
 }
 
+// NVForever: count only the entries we actually emit. A visible probe can still be
+// waiting for its first cube. Keep the lights sharing its cluster.
+fn append_cpu_cluster(
+    data: &mut Vec<ExtractedClusterableObjectElement>,
+    objects: &bevy_light::cluster::ObjectsInClusterCpu,
+    mut lookup: impl FnMut(Entity) -> Option<(Option<Entity>, [bool; 6])>,
+) {
+    use self::ExtractedClusterableObjectElement as Item;
+
+    let header = data.len();
+    let mut counts = ClusterableObjectCounts::default();
+    data.push(Item::ClusterHeader(counts));
+    for &entity in objects.iter() {
+        // Flags follow ClusterExtractionMapperQueryFlags. Probes use the main entity.
+        let (count, item) = match lookup(entity) {
+            Some((Some(id), [true, false, false, false, false, false])) =>
+                (&mut counts.point_lights, Item::Light(id)),
+            Some((Some(id), [false, true, false, false, false, false])) =>
+                (&mut counts.spot_lights, Item::Light(id)),
+            Some((Some(id), [false, false, true, false, false, false])) =>
+                (&mut counts.rect_lights, Item::Light(id)),
+            Some((_, [false, false, false, true, false, false])) =>
+                (&mut counts.reflection_probes, Item::ReflectionProbe(entity.into())),
+            Some((_, [false, false, false, false, true, false])) =>
+                (&mut counts.irradiance_volumes, Item::IrradianceVolume(entity.into())),
+            Some((Some(id), [false, false, false, false, false, true])) =>
+                (&mut counts.decals, Item::Decal(id)),
+            _ => {
+                bevy_log::warn_once!("CPU cluster skipped an unresolved or ambiguous object {entity:?}");
+                continue;
+            }
+        };
+        *count += 1;
+        data.push(item);
+    }
+    data[header] = Item::ClusterHeader(counts);
+}
+
 /// Extracts the clusters that the CPU produced into the render world.
 pub fn extract_clusters_for_cpu_clustering(
     mut commands: Commands,
@@ -421,47 +459,10 @@ pub fn extract_clusters_for_cpu_clustering(
 
         let mut data = vec![];
         for cluster_objects in clusterable_objects {
-            data.push(ExtractedClusterableObjectElement::ClusterHeader(
-                cluster_objects.counts,
-            ));
-            for clusterable_entity in cluster_objects.iter() {
-                let Ok((
-                    maybe_render_entity,
-                    (
-                        is_point_light,
-                        is_spot_light,
-                        is_rect_light,
-                        is_reflection_probe,
-                        is_irradiance_volume,
-                        is_clustered_decal,
-                    ),
-                )) = mapper.get(*clusterable_entity)
-                else {
-                    error!(
-                        "Couldn't find clustered object {:?} in the main world",
-                        clusterable_entity
-                    );
-                    continue;
-                };
-
-                if let Some(render_entity) = maybe_render_entity {
-                    if is_clustered_decal {
-                        data.push(ExtractedClusterableObjectElement::Decal(**render_entity));
-                    } else if is_point_light || is_spot_light || is_rect_light {
-                        data.push(ExtractedClusterableObjectElement::Light(**render_entity));
-                    }
-                }
-                if is_reflection_probe {
-                    data.push(ExtractedClusterableObjectElement::ReflectionProbe(
-                        MainEntity::from(*clusterable_entity),
-                    ));
-                }
-                if is_irradiance_volume {
-                    data.push(ExtractedClusterableObjectElement::IrradianceVolume(
-                        MainEntity::from(*clusterable_entity),
-                    ));
-                }
-            }
+            append_cpu_cluster(&mut data, cluster_objects, |entity| {
+                let (render, (point, spot, rect, reflection, volume, decal)) = mapper.get(entity).ok()?;
+                Some((render.map(RenderEntity::id), [point, spot, rect, reflection, volume, decal]))
+            });
         }
 
         entity_commands.insert((
@@ -931,6 +932,46 @@ impl Default for GpuClusterOffsetsAndCountsUniform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_cluster_counts_follow_emitted_indices() {
+        use bevy_light::cluster::ObjectsInClusterCpu;
+        use super::ExtractedClusterableObjectElement as Item;
+
+        let mut world = World::new();
+        let [p, s, r, probe, volume, d] = core::array::from_fn(|_| world.spawn_empty().id());
+        let mut cluster = ObjectsInClusterCpu::default();
+        cluster.add_point_light(p);
+        cluster.add_spot_light(s);
+        cluster.add_rect_light(r);
+        cluster.add_reflection_probe(probe);
+        cluster.add_irradiance_volume(volume);
+        cluster.add_decal(d);
+        let mut data = Vec::new();
+        let ids = [p, s, r, probe, volume, d];
+        for missing in [false, true] {
+            append_cpu_cluster(&mut data, &cluster, |id| {
+                if missing && id == volume {
+                    return None;
+                }
+                let render = (!([probe, volume].contains(&id) || (missing && id == s))).then_some(id);
+                Some((render, ids.map(|candidate| candidate == id)))
+            });
+        }
+        append_cpu_cluster(&mut data, &cluster, |_| None);
+        let Item::ClusterHeader(good) = data[0] else { panic!() };
+        let Item::ClusterHeader(short) = data[7] else { panic!() };
+        let Item::ClusterHeader(empty) = data[12] else { panic!() };
+        let fields = |c: ClusterableObjectCounts| {
+            [c.point_lights, c.spot_lights, c.rect_lights, c.reflection_probes, c.irradiance_volumes, c.decals]
+        };
+        assert_eq!(fields(good), [1; 6]);
+        assert_eq!(fields(short), [1, 0, 1, 1, 0, 1]);
+        assert!(matches!(&data[8..12], [Item::Light(a), Item::Light(b), Item::ReflectionProbe(c), Item::Decal(e)]
+            if (*a, *b, *c, *e) == (p, r, MainEntity::from(probe), d)));
+        assert_eq!(fields(empty), [0; 6]);
+        assert_eq!(data.len(), 13);
+    }
 
     #[test]
     fn storage_cluster_capacity_is_nonzero_power_of_two() {
