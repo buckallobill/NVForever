@@ -382,6 +382,11 @@ pub struct RefExtra {
     /// [`Self::script_package`].
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub script_package_passed_over: Option<FormId>,
+    /// The script package the actor already had when a StartCombat found it out of combat:
+    /// it does not end that fight (`Game::runs_out_of_its_fight`, #10064). Cleared when a
+    /// script gives it a package again.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub script_package_before_fight: Option<FormId>,
     /// A seat the actor is sent to, over what its package says: it walks to that
     /// furniture and sits on it until this is cleared, then takes up its package again
     /// (`fnv_ai`). Set for the arm-wrestling opponent (`crate::armwrestle_table`) [design].

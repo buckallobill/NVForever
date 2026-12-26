@@ -121,6 +121,12 @@ pub fn get_quest_variable(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, St
     }
     let q = quest(g, a, 0)?;
     let i = a.int(1)? as u16;
+    // A guest's talk run by the host: whether the player is addicted is asked of the guest.
+    if ctx.in_condition {
+        if let Some(v) = g.party_guest_addicted(q, i) {
+            return Ok(Value::Num(v));
+        }
+    }
     Ok(g.var(InstKey::Quest { quest: q }, i))
 }
 
