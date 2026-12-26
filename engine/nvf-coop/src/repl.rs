@@ -142,7 +142,11 @@ pub mod comp {
     /// Destroyed (`SetDestroyed`: a door or activator that can no longer be activated).
     pub const DESTROYED: u8 = 10;
     pub const HEALTH: u8 = 11;
-    pub const COUNT: usize = 12;
+    /// 12 and 13 are kept for the scene clones' records (#9593), which this build does not
+    /// read.
+    pub const CRITICAL: u8 = 14;
+    pub const PILE: u8 = 15;
+    pub const COUNT: usize = 16;
 }
 
 /// A component's value.
@@ -180,6 +184,16 @@ pub enum Value {
     /// bodies knelt upright, or fell from the sky one by one, on a guest that came by
     /// after the deaths].
     Pose { bones: Vec<Option<PoseBone>> },
+    /// The critical stage the host's scripts put an actor in (SetCriticalStage: 0 none,
+    /// 1 goo start, 2 goo end, 3 disintegrate start, 4 disintegrate end). The ends cull
+    /// the body (`fnv_game::Game::culled`), so every game must hold it, not only the
+    /// host's: a body the host turned to ash stood on a guest's screen otherwise. This
+    /// and [`Value::Pile`] are the required feature 6000 (`features/ash-piles.wire`).
+    Critical { stage: u16 },
+    /// On an ash or goo pile: the actor it came from, by the host's number (a placed
+    /// actor's own, or a dynamic one made under the host's number on a guest). Searching
+    /// the pile searches that body.
+    Pile { source: u32 },
     /// Destroyed in the host's world: a door or activator the host's scripts (or a
     /// destruction stage) destroyed can no longer be activated, here either. Only the
     /// host's world decides it (`Game::set_destroyed`'s co-op rule: a guest's quest scripts
@@ -192,6 +206,9 @@ pub enum Value {
     /// and once more, with `full` 0, when it no longer is (the guest forgets it).
     Health { cur: f32, full: f32, dt: f32, dr: f32, fighting: bool },
 }
+
+/// The highest critical stage a [`Value::Critical`] carries (DisintegrateEnd).
+pub const MAX_CRITICAL_STAGE: u16 = 4;
 
 /// One ragdoll body of a [`Value::Pose`]: its bone's place (game units, game space) and
 /// turn (a unit quaternion x, y, z, w, each times [`PoseBone::Q`]).
@@ -237,6 +254,8 @@ impl Value {
             Value::Anim { .. } => comp::ANIM,
             Value::Item { .. } => comp::ITEM,
             Value::Pose { .. } => comp::POSE,
+            Value::Critical { .. } => comp::CRITICAL,
+            Value::Pile { .. } => comp::PILE,
             Value::Destroyed(_) => comp::DESTROYED,
             Value::Health { .. } => comp::HEALTH,
         }
@@ -297,6 +316,8 @@ impl Value {
                 }
                 b.push(u8::from(*fighting));
             }
+            Value::Critical { stage } => b.extend_from_slice(&stage.to_le_bytes()),
+            Value::Pile { source } => b.extend_from_slice(&source.to_le_bytes()),
             Value::Pose { bones } => {
                 let n = bones.len().min(MAX_POSE_BONES);
                 b.push(n as u8);
@@ -365,6 +386,8 @@ impl Value {
                 let rot = r.finite3()?;
                 Value::Item { base, count, cell, pos, rot, data: ItemData::read(r)? }
             }
+            comp::CRITICAL => Value::Critical { stage: Some(r.u16()?).filter(|s| *s <= MAX_CRITICAL_STAGE)? },
+            comp::PILE => Value::Pile { source: r.u32()? },
             comp::POSE => {
                 let n = r.u8()? as usize;
                 if n > MAX_POSE_BONES {
@@ -963,6 +986,12 @@ pub enum Effect {
     /// body part data `data`, GetHitLocation's `location`, hit at `point` going `dir`;
     /// each guest takes it off and throws the same gore.
     Dismember { actor: u32, data: u32, part: u16, location: i32, exploded: bool, point: [f32; 3], dir: [f32; 3] },
+    /// An effect shader a script played on `on` (the disintegration and goo shaders of an
+    /// actor in a critical stage) for `millis` ms (0: until stopped); sent to
+    /// the guests that were sent the stage (feature 6000).
+    Shader { on: u32, shader: u32, millis: u32 },
+    /// The script stopped it.
+    ShaderStop { on: u32, shader: u32 },
     /// The syncing screen's hand-shake: a guest that has just joined or come back after
     /// going down asks (`done` false) once it stands in its place; the host sends that
     /// guest its whole area again and then answers (`done` true) with the same
@@ -1064,6 +1093,17 @@ pub fn pack_effects(effects: &[Effect], max: usize) -> Vec<Vec<u8>> {
                     rec.extend_from_slice(&v.to_le_bytes());
                 }
             }
+            Effect::Shader { on, shader, millis } => {
+                rec.push(19);
+                rec.extend_from_slice(&on.to_le_bytes());
+                rec.extend_from_slice(&shader.to_le_bytes());
+                rec.extend_from_slice(&millis.to_le_bytes());
+            }
+            Effect::ShaderStop { on, shader } => {
+                rec.push(20);
+                rec.extend_from_slice(&on.to_le_bytes());
+                rec.extend_from_slice(&shader.to_le_bytes());
+            }
             Effect::Sync { serial, done } => {
                 rec.push(8);
                 rec.extend_from_slice(&serial.to_le_bytes());
@@ -1116,7 +1156,8 @@ pub fn pack_effects(effects: &[Effect], max: usize) -> Vec<Vec<u8>> {
 /// The effects of a [`kind::EFFECTS`] item (None: it does not parse, or a float is not
 /// finite). Codes 9 and 10 are kept for the grass fire's effects, which this build does
 /// not read. Code 11 is the lobby settings, code 12 the extra-games choice, code 13 a
-/// companion and code 18 the shared faction standing.
+/// companion, code 18 the shared faction standing, codes 19 and 20 a critical stage's
+/// shader played and stopped.
 pub fn unpack_effects(item: &[u8]) -> Option<Vec<Effect>> {
     let (&k, rest) = item.split_first()?;
     if k != kind::EFFECTS {
@@ -1135,6 +1176,8 @@ pub fn unpack_effects(item: &[u8]) -> Option<Vec<Effect>> {
             6 => Effect::Checkpoint { container: r.u32()?, code: r.i32()?, except: r.u32()?, back: r.u8()? != 0 },
             7 => Effect::Dismember { actor: r.u32()?, data: r.u32()?, part: r.u16()?, location: r.i32()?, exploded: r.u8()? != 0, point: r.finite3()?, dir: r.finite3()? },
             8 => Effect::Sync { serial: r.u32()?, done: r.u8()? != 0 },
+            19 => Effect::Shader { on: r.u32()?, shader: r.u32()?, millis: Some(r.u32()?).filter(|&ms| ms <= 600_000)? },
+            20 => Effect::ShaderStop { on: r.u32()?, shader: r.u32()? },
             12 => Effect::Games { extra: r.u8()? != 0 },
             13 => Effect::HitCompanion { actor: r.u32()?, last: r.u8()? != 0 },
             18 => {
@@ -1545,6 +1588,8 @@ mod tests {
             Change { reference: 0xA, value: Value::Anim { furniture: 0x44, weapon: 0x55, hostile: true, space: 0x0010_4C00 } },
             Change { reference: 0xFF00_0002, value: Value::Item { base: 0x15169, count: 3, cell: 0x33, pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 1.5], data: ItemData::default() } },
             Change { reference: 0xB, value: Value::Health { cur: 37.5, full: 120.0, dt: 15.0, dr: 0.25, fighting: true } },
+            Change { reference: 0x0010_4C3A, value: Value::Critical { stage: 4 } },
+            Change { reference: 0xFF00_0004, value: Value::Pile { source: 0x0010_4C3A } },
             Change { reference: 0xFF00_0003, value: Value::Pose { bones: vec![Some(PoseBone::new([10.0, -20.5, 300.0], [0.0, 0.0, 0.70710677, 0.70710677])), None, Some(PoseBone { at: [1.0, 2.0, 3.0], turn: [-32767, 0, 0, 1] })] } },
         ]
     }
@@ -1628,6 +1673,47 @@ mod tests {
         ];
         assert_eq!(unpack_changes(&pack_changes(&both, 1100).remove(0)).unwrap(), both);
         assert_ne!(v.hash(), Value::Health { cur: 38.0, full: 120.0, dt: 15.0, dr: 0.25, fighting: true }.hash());
+    }
+
+    /// Pin the feature's records independently of the enum definitions.
+    #[test]
+    fn ash_pile_records_keep_the_rest_of_the_reliable_item_readable() {
+        // Body 1 at DisintegrateEnd, pile FF000002 from body 1, then a door opening.
+        let mut changes = vec![kind::CHANGES, 1, 0, 0, 0, 14, 4, 0, 2, 0, 0, 0xFF, 15, 1, 0, 0, 0];
+        changes.extend_from_slice(&[3, 0, 0, 0, comp::OPEN, 1]);
+        let decoded = unpack_changes(&changes).unwrap();
+        assert_eq!(decoded.len(), 3);
+        assert_eq!(decoded[2].value, Value::Open(true));
+        assert_eq!(pack_changes(&decoded, 1100), [changes]);
+
+        // Shader 2 on body 1 for 1800 ms followed by a stop.
+        let effects = [kind::EFFECTS, 19, 1, 0, 0, 0, 2, 0, 0, 0, 8, 7, 0, 0, 20, 1, 0, 0, 0, 2, 0, 0, 0];
+        let decoded = unpack_effects(&effects).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(pack_effects(&decoded, 1100)[0], effects);
+    }
+
+    /// A critical stage past DisintegrateEnd is not one: the item does not parse, so a
+    /// guest's body is never put in a stage the game has no name for.
+    #[test]
+    fn a_critical_stage_past_the_last_does_not_parse() {
+        for stage in 0..=MAX_CRITICAL_STAGE {
+            let item = pack_changes(&[Change { reference: 1, value: Value::Critical { stage } }], 1100).remove(0);
+            assert_eq!(unpack_changes(&item).unwrap()[0].value, Value::Critical { stage });
+        }
+        let item = pack_changes(&[Change { reference: 1, value: Value::Critical { stage: MAX_CRITICAL_STAGE + 1 } }], 1100).remove(0);
+        assert!(unpack_changes(&item).is_none());
+        // A cut pile does not parse either, and the two are their own components.
+        let item = pack_changes(&[Change { reference: 1, value: Value::Pile { source: 7 } }], 1100).remove(0);
+        assert!(unpack_changes(&item[..item.len() - 1]).is_none());
+        assert_ne!(Value::Critical { stage: 4 }.comp(), Value::Pile { source: 4 }.comp());
+        // Each goes once until it differs.
+        let mut s = Shadow::default();
+        assert!(s.take(1, &Value::Critical { stage: 4 }));
+        assert!(!s.take(1, &Value::Critical { stage: 4 }));
+        assert!(s.take(1, &Value::Critical { stage: 0 }), "a stage back to none (a resurrection) goes too");
+        assert!(s.take(1, &Value::Pile { source: 7 }));
+        assert!(s.take(1, &Value::Pile { source: 8 }));
     }
 
     /// The world components' lists keep to their bounds, and their floats are finite.
@@ -1816,6 +1902,9 @@ mod tests {
             Effect::Checkpoint { container: 0x0012_795C, code: 40, except: 0x0012_9876, back: false },
             Effect::Checkpoint { container: 0x0012_795C, code: -1, except: 0, back: true },
             Effect::Dismember { actor: 0x0008_D74C, data: 0x0001_3F0B, part: 1, location: 1, exploded: true, point: [26574.0, -33489.0, 7043.0], dir: [0.0, -1.0, 0.0] },
+            Effect::Shader { on: 0x0010_4C16, shader: 0x000B_DA31, millis: 1800 },
+            Effect::Shader { on: 0xFF00_0010, shader: 0x0009_2C49, millis: 0 },
+            Effect::ShaderStop { on: 0x0010_4C16, shader: 0x000B_DA31 },
             Effect::Sync { serial: 7, done: false },
             Effect::Sync { serial: 7, done: true },
             Effect::Games { extra: true },
@@ -1835,6 +1924,8 @@ mod tests {
         assert!(unpack_effects(&[kind::EFFECTS, 9, 0, 0, 0, 0]).is_none());
         assert!(unpack_effects(&[kind::EFFECTS, 10, 0, 0, 0, 0]).is_none());
         assert!(unpack_effects(&[kind::EFFECTS, 13, 0, 0, 0, 0]).is_none(), "truncated companion");
+        let long = pack_effects(&[Effect::Shader { on: 1, shader: 2, millis: 600_001 }], 1100).remove(0);
+        assert!(unpack_effects(&long).is_none());
     }
 
     #[test]

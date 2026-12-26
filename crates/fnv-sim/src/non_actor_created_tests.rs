@@ -39,3 +39,37 @@ fn non_actor_created_index_tracks_non_actors_and_ignores_dynamic_actors() {
     assert_ne!(w2.created_epoch(), epoch1);
     assert_eq!(w2.non_actor_created().map(|(id, _)| id).collect::<Vec<_>>(), vec![drop_ref]);
 }
+
+/// A created reference taken out whole leaves nothing in the indices, and its number can be
+/// given to another; a placed reference's number and one never given are left alone.
+#[test]
+fn a_removed_created_reference_frees_its_number() {
+    let mut forms = FormStore::default();
+    let (item, other, cell) = (FormId(0x0001_0001), FormId(0x0001_0003), FormId(0x200));
+    forms.sigs.insert(item, *b"MISC");
+    forms.sigs.insert(other, *b"ACTI");
+    let placed = RefTable::default();
+    let mut w = World::new(&forms, &placed, SimConfig::default());
+    let id = w.place(item, Some(cell), [1.0; 3], [0.0; 3], 3).unwrap();
+    w.set_default_open(id, true).unwrap();
+    let in_cell = |w: &World| {
+        let mut out = Vec::new();
+        w.changed_in_cell(cell, &mut out);
+        out
+    };
+    assert_eq!(in_cell(&w), [id]);
+    let (drawn, serial) = (w.non_actor_created_gen(), w.presence_serial());
+
+    assert!(w.remove_created(id));
+    assert!(w.peek(id).is_none() && w.get(id).is_err());
+    assert_eq!((w.created().count(), w.non_actor_created().count()), (0, 0));
+    assert!(in_cell(&w).is_empty());
+    assert!(w.non_actor_created_gen() != drawn && w.presence_serial() > serial, "the drawing and presence readers see it go");
+    assert!(!w.remove_created(id), "once");
+    assert!(!w.remove_created(FormId::PLAYER_REF));
+
+    w.place_as(id, other, None, [2.0; 3], [0.0; 3]).unwrap();
+    let s = w.peek(id).unwrap();
+    assert_eq!((s.base, s.count, s.pos), (other, 1, [2.0; 3]));
+    assert!(!w.default_open(id), "nothing of the old one is left");
+}
