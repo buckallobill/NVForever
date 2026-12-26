@@ -1540,6 +1540,17 @@ interface rig-joints {
     use nvforever:api/types@0.1.0.{vec3, quat, error};
     use nvforever:api/anim-ik@0.3.0.{owned-handle};
 
+    /// A rigid scene from a mounted meshes/ path or the caller's assets/ folder.
+    record nif-rig-spec {
+        asset-path: string,
+        root-node: option<string>,
+        joints: option<list<string>>,
+        pos: vec3,
+        rot: quat,
+        scale: f32,
+    }
+    spawn-nif-rig: func(spec: nif-rig-spec) -> result<owned-handle, error>;
+
     /// Where the rig is drawn between the mod's writes (its place, joints and IK targets).
     enum rig-drawing {
         /// Between the writes, and on along the last movement for at most two steps while
@@ -1673,6 +1684,17 @@ interface limp-bodies {
     set-limp-feel: func(actor: u32, feel: option<limp-feel>) -> result<_, error>;
 }
 
+// Gated by world.walk. Local player only, on host and guests.
+interface moving-spaces {
+    use nvforever:api/types@0.1.0.{error, vec3};
+    record solid { center: vec3, half: vec3, gate: u8 }
+    record walker { feet: vec3, yaw: f32, grounded: bool, crouched: bool, closed: u8 }
+    enter-space: func(rig: u64, boxes: list<solid>, feet: vec3, yaw: f32) -> result<_, error>;
+    drive-space: func(rig: u64, velocity: vec3, omega: vec3, closed: u8) -> result<_, error>;
+    space-state: func(rig: u64) -> result<option<walker>, error>;
+    leave-space: func(rig: u64, outside: option<vec3>, airborne: bool) -> result<_, error>;
+}
+
 // Gated by `world.collide` (api = "0.4"). A rig the mod owns as an obstacle for this
 // machine's own player and nothing else, on the host and on a guest. `rig-collision` is in
 // the 0.2 package, which stays as it is, and is the world host's.
@@ -1780,6 +1802,7 @@ world code-mod-host-v04 {
     import container-rules;
     import limp-bodies;
     import local-rig-colliders;
+    import moving-spaces;
 }
 
 world code-mod-v04 {
@@ -1817,6 +1840,7 @@ world code-mod-v04 {
     import container-rules;
     import limp-bodies;
     import local-rig-colliders;
+    import moving-spaces;
     use motion-types.{actor-frame-in, motion-out, actor-post, pose-out};
     use events-v04.{event-v04};
     // Motion tier (docs/design/code-mods-0.4-animation.md §4-5). Only called on

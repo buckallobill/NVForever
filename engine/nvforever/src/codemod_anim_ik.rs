@@ -39,6 +39,7 @@ use fnv_codemod::phase3e::{
 };
 
 mod chains;
+mod nif;
 mod ties;
 
 const PLAYER_REF: u32 = FormId::PLAYER_REF.0;
@@ -96,6 +97,16 @@ impl Plugin for CodemodAnimIkPlugin {
                     .after(BoneOverrideSystems::Apply)
                     .before(bevy::transform::TransformSystems::Propagate)
                     .run_if(|runtime: Res<AnimIkRuntime>| !runtime.chains.is_empty()),
+            )
+            .add_systems(
+                PostUpdate,
+                crate::vehicle_passengers::lock_rig_riders
+                    .after(chains::simulate)
+                    .after(crate::nif_mirror::MirrorSystems)
+                    .before(crate::vehicle_passengers::lock_seated_rigs)
+                    .before(bevy::transform::TransformSystems::Propagate)
+                    .run_if(resource_exists::<crate::vehicle_passengers::VehiclePassengersState>)
+                    .run_if(resource_exists::<nvf_play::codemod_p2d::Phase2dBridge>),
             );
         chains::check_new_chains(app.world());
     }
@@ -246,6 +257,8 @@ impl WriteLag {
 
 #[derive(Default)]
 pub(crate) struct RigTracks {
+    /// Interpret joint deltas on the source NIF's Z-up axes.
+    nif_axes: bool,
     drawing: RigDrawing,
     lag: WriteLag,
     root: TickTrack<PoseSample>,
@@ -330,7 +343,7 @@ impl ClipClock {
 }
 
 
-/// Live spawned `.glb`/`.gltf` skinned rig state.
+/// Live owned rig state, shared by glTF skins and rigid NIF scenes.
 pub struct LiveSkinnedRig {
     #[allow(dead_code)]
     pub owner: OwnerScope,
@@ -804,7 +817,10 @@ fn evaluate_rig_blend_tree(rig: &LiveSkinnedRig, clock: Option<TickClock>, autho
     // Apply per-joint procedural overrides on top of blended (or base) poses.
     for (&node_idx, ov) in &rig.joint_overrides {
         if let Some(tf) = out.get_mut(&node_idx) {
-            let ov = rig.tracks.joint(node_idx, *ov, clock);
+            let mut ov = rig.tracks.joint(node_idx, *ov, clock);
+            if rig.tracks.nif_axes {
+                ov = nif::joint_sample(ov);
+            }
             let w = ov.weight.clamp(0.0, 1.0);
             if w > 1e-5 {
                 let target_q = (tf.rotation * ov.rotation).normalize();
@@ -1060,6 +1076,7 @@ fn resolve_actor_entity(
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn drain_anim_ik_ops(
+    mut nif_assets: nif::RigAssets,
     mounts: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
     mut commands: Commands,
     bridge: Option<Res<Phase3eBridge>>,
@@ -1087,28 +1104,39 @@ fn drain_anim_ik_ops(
     };
     for op in bridge.drain_engine_ops() {
         match op {
-            Phase3eEngineOp::SpawnSkinnedRig { owner, token, spec } => {
+            Phase3eEngineOp::SpawnSkinnedRig { owner, token, spec, nif } => {
                 let Some(b2a) = p2a.as_deref() else {
                     warn!("codemod[anim-ik]: Phase2aBridge missing for {}", spec.asset_path);
+                    if nif.is_some() {
+                        nif::failed(mounts.as_deref(), &owner, token);
+                    }
                     bridge.report_finished_handle(owner, token);
                     continue;
                 };
                 let root_tf = game_transform_to_bevy(spec.pos, spec.rot, spec.scale);
-                match load_and_spawn_gltf_skinned(
-                    &mut commands,
-                    b2a,
-                    &owner.mod_id,
-                    &spec.asset_path,
-                    None,
-                    root_tf,
-                    Visibility::Visible,
-                    asset_cache.as_deref_mut(),
-                    &mut meshes,
-                    &mut materials,
-                    pbr_materials.as_deref_mut(),
-                    &mut images,
-                    &mut inverse_bindposes,
-                ) {
+                let result = if let Some(selection) = &nif {
+                    nif_assets.spawn(
+                        &mut commands, b2a, &owner.mod_id, &spec.asset_path, selection,
+                        root_tf, &mut meshes, &mut images,
+                    )
+                } else {
+                    load_and_spawn_gltf_skinned(
+                        &mut commands,
+                        b2a,
+                        &owner.mod_id,
+                        &spec.asset_path,
+                        None,
+                        root_tf,
+                        Visibility::Visible,
+                        asset_cache.as_deref_mut(),
+                        &mut meshes,
+                        &mut materials,
+                        pbr_materials.as_deref_mut(),
+                        &mut images,
+                        &mut inverse_bindposes,
+                    )
+                };
+                match result {
                     Ok(spawned) => {
                         let mut live = LiveSkinnedRig {
                             owner: owner.clone(),
@@ -1121,7 +1149,7 @@ fn drain_anim_ik_ops(
                             animations: spawned.animations,
                             active_clips: Vec::new(),
                             joint_overrides: BTreeMap::new(),
-                            tracks: RigTracks::default(),
+                            tracks: RigTracks { nif_axes: nif.is_some(), ..default() },
                             morphs: spawned.morphs,
                             vats_ref_id: None,
                             hit_material: None,
@@ -1165,10 +1193,14 @@ fn drain_anim_ik_ops(
                         }
                     }
                     Err(e) => {
+                        let kind = if nif.is_some() { "rigid NIF" } else { "skinned glTF" };
                         warn!(
-                            "codemod[anim-ik]: failed to load skinned glTF {} for mod {}: {e}",
+                            "codemod[anim-ik]: failed to load {kind} {} for mod {}: {e}",
                             spec.asset_path, owner.mod_id
                         );
+                        if nif.is_some() {
+                            nif::failed(mounts.as_deref(), &owner, token);
+                        }
                         bridge.report_finished_handle(owner, token);
                     }
                 }
@@ -1469,7 +1501,7 @@ impl SeatTrack {
 #[derive(bevy::ecs::system::SystemParam)]
 struct RigScene<'w, 's> {
     body: Option<Res<'w, crate::player_body::PlayerBody>>,
-    player: Option<Res<'w, nvf_play::player::Player>>,
+    player: Option<ResMut<'w, nvf_play::player::Player>>,
     hooks: Option<Res<'w, nvf_play::codemod_p2b::Phase2bEventQueue>>,
     seat: Local<'s, SeatTrack>,
     claims: Option<Res<'w, nvf_play::codemod_p4a::Phase4aBridge>>,
@@ -1532,7 +1564,7 @@ fn advance_skinned_rigs_and_springs(
     mut runtime: ResMut<AnimIkRuntime>,
     mut transforms: Query<&mut Transform>,
     seats: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
-    RigScene { scene, mut phys, mut faces, mut had_colliders, frame, body, player, hooks, mut seat, claims }: RigScene,
+    RigScene { scene, mut phys, mut faces, mut had_colliders, frame, body, mut player, hooks, mut seat, claims }: RigScene,
     mut trace: Local<InterpTrace>,
 ) {
     let dt = time.delta_secs();
@@ -1596,6 +1628,7 @@ fn advance_skinned_rigs_and_springs(
     let local = seats.is_some_and(|b| b.local_colliders_active());
     let reconcile_local = local || phys.as_deref().is_some_and(|p| p.world.has_local_rig_colliders());
     if runtime.rigs.is_empty() && !reconcile && !reconcile_local { return; }
+    let walking = seats.filter(|b| b.walking_active());
     let sample = seats.filter(|b| solid || local || b.attachments_active());
     if let Some(b) = seats.filter(|_| solid || local) { b.begin_rig_frame(); }
 
@@ -1664,6 +1697,26 @@ fn advance_skinned_rigs_and_springs(
             }
         }
         let drawn = drawn_root(rig, clock);
+        if let Some((b, p)) = walking.and_then(|b| player.as_deref_mut().map(|p| (b, p))) {
+            let pose = |t: Transform| {
+                let basis = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+                (nvf_play::space::to_game(t.translation), (basis * t.rotation * basis.conjugate()).to_array(), t.scale.x)
+            };
+            let old = Vec3::from_array(p.feet);
+            let heading = p.heading;
+            if b.draw_walk(owner, *token, pose(rig.root_transform), pose(drawn), clock.map_or(1., |c| c.alpha), p) {
+                let turn = Quat::from_rotation_z(heading - p.heading);
+                let feet = Vec3::from_array(p.feet);
+                if let Some(eye) = p.body_eye.as_mut() { *eye = (feet + turn * (Vec3::from_array(*eye) - old)).to_array(); }
+                if let Some(view) = p.body_view.as_mut() { *view = turn * *view; }
+                if let Some(root) = body.as_deref().and_then(crate::player_body::PlayerBody::third_person_root) {
+                    if let Ok(mut tf) = transforms.get_mut(root) {
+                        tf.translation = feet + turn * (tf.translation - old);
+                        tf.rotation = turn * tf.rotation;
+                    }
+                }
+            }
+        }
         // Gameplay sockets and colliders must never follow predicted visual targets.
         let evaluate = |root, at, authoritative| {
             let mut poses = evaluate_rig_blend_tree(rig, at, authoritative);

@@ -190,6 +190,7 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                 }
                 Phase2dCommand::SetHitMaterial { vehicle_key, material } => format!("hit:{vehicle_key}:{material:?}"),
                 Phase2dCommand::Surface { .. } => "surface".into(),
+                Phase2dCommand::Space { .. } => "space".into(),
                 Phase2dCommand::RigColliders { .. } => "rig-colliders".into(),
                 Phase2dCommand::AttachActor { .. } => "attach-actor".into(),
                 Phase2dCommand::UpdateAttachment { .. } => "update-attachment".into(),
@@ -1323,6 +1324,115 @@ end
         Phase2dCommand::DetachActor { .. },
         Phase2dCommand::RigColliders { spec: None, .. },
     ]));
+}
+
+#[test]
+fn a_nif_rig_is_an_owned_seat_and_box_anchor() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("codemod.toml"), r#"id = "nif-seat"
+name = "NIF seat"
+version = "1.0.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "NIF seat and box"
+permissions = ["anim.rig", "actors.attach", "world.collide"]
+script-permissions = ["anim.rig", "actors.attach", "world.collide"]
+function-prefix = "NifSeat_"
+"#).unwrap();
+    fs::write(root.join("main.luau"), r#"
+function on_init()
+    local p = {x=0,y=0,z=0}
+    local r = assert(anim_ik.spawn_nif_rig({asset_path="meshes/platform.nif",pos=p,joints={"Seat"}}))
+    assert(rig_collision.set_rig_colliders(r, {
+        shapes={{kind="box",bone="Seat",half_extents={x=2,y=4,z=6},local_offset=p}},
+        collides_with="all"
+    }))
+    assert(attachments.attach_actor({actor=20,anchor={rig=r,bone="Seat"},local_offset=p}))
+end
+"#).unwrap();
+    let pkg = Package::open(root).unwrap();
+    let fixture = WorldFixture::new();
+    let mut game = fixture.game();
+    let mut h = host();
+    let rec = Arc::new(RecordingPhase2dHost::default());
+    h.set_phase2d_host(rec.clone()).unwrap();
+    h.load_package_in_game(&pkg, root, None, &mut game).unwrap();
+    let actions = rec.snapshot();
+    let commands: Vec<_> = actions.iter().filter_map(|action| match action {
+        Phase2dAction::Command { command, .. } => Some(command),
+        _ => None,
+    }).collect();
+    assert!(matches!(commands.as_slice(), [
+        Phase2dCommand::RigColliders { spec: Some(_), .. },
+        Phase2dCommand::AttachActor { .. },
+    ]));
+}
+
+#[test]
+fn moving_space_writes_are_scoped_and_bounded_on_host_and_guest() {
+    use crate::phase2d::SpaceEdit;
+    let component = super::script_host::bundled();
+    for name in ["moving-spaces@0.4.0", "spawn-nif-rig"] {
+        assert!(component.windows(name.len()).any(|w| w == name.as_bytes()), "rebuild the bundled Luau host for {name}");
+    }
+    for guest in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("codemod.toml"), r#"id = "walk-space"
+name = "Walk space"
+version = "1.0.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "A local room on an owned NIF"
+permissions = ["anim.rig", "world.walk"]
+script-permissions = ["anim.rig", "world.walk"]
+function-prefix = "WalkSpace_"
+"#).unwrap();
+        fs::write(root.join("main.luau"), r#"
+function on_init()
+    local p, api = {x=0,y=0,z=0}, rig_collision
+    local r = assert(anim_ik.spawn_nif_rig({asset_path="meshes/platform.nif",pos=p}))
+    local box = {center=p,half={x=10,y=20,z=3},gate=8}
+    local function refused(ok, err) assert(not ok and err) end
+    refused(api.enter_space(r, {}, p, 0))
+    refused(api.enter_space(r, table.create(49, box), p, 0))
+    refused(api.enter_space(r, {{center=p,half=p}}, p, 0))
+    refused(api.enter_space(r, {{center=p,half=box.half,gate=9}}, p, 0))
+    refused(api.enter_space(r, {box}, p, 101))
+    refused(api.drive_space(r, {x=5001,y=0,z=0}, p, 0))
+    refused(api.drive_space(r, p, {x=0,y=0,z=-11}, 0))
+    refused(api.leave_space(r, {x=0,y=4097,z=0}, false))
+    assert(api.enter_space(r, {box}, p, 1))
+    assert(api.drive_space(r, p, p, 128))
+    local w, err = api.space_state(r)
+    assert(w == nil and err == nil)
+    assert(api.leave_space(r, nil, true))
+end
+"#).unwrap();
+        let pkg = Package::open(root).unwrap();
+        let fixture = WorldFixture::new();
+        let mut game = fixture.game();
+        let mut h = host();
+        let rec = Arc::new(RecordingPhase2dHost { guest, ..Default::default() });
+        h.set_phase2d_host(rec.clone()).unwrap();
+        h.load_package_in_game(&pkg, root, None, &mut game).unwrap();
+        let edits: Vec<_> = rec.snapshot().into_iter().filter_map(|a| match a {
+            Phase2dAction::Command { command: Phase2dCommand::Space { token, edit }, .. } => Some((token, edit)),
+            _ => None,
+        }).collect();
+        let [(a, SpaceEdit::Enter(parts, _, yaw)), (b, SpaceEdit::Drive(_, _, 128)), (c, SpaceEdit::Leave(None, true))]
+            = edits.as_slice() else { panic!("guest {guest}: {edits:?}") };
+        assert!(a == b && b == c);
+        assert_eq!(parts[0].gate, 8);
+        assert_eq!(*yaw, 1.);
+    }
 }
 
 #[test]

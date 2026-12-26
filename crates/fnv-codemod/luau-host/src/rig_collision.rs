@@ -99,5 +99,66 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
             }
         })?,
     )?;
+    if crate::api_version_tuple() >= (0, 4, 0) {
+        install_spaces(lua, &lib)?;
+    }
     lua.globals().set("rig_collision", lib)
+}
+
+fn install_spaces(lua: &Lua, lib: &Table) -> Result<()> {
+    use nvforever_codemod::v04::moving_spaces as walk;
+    lib.set("enter_space", lua.create_function(|lua, (rig, boxes, feet, yaw): (Value, Table, Value, f32)| {
+        let token = crate::api_v03::extract_anim_ik_handle(&rig)?.token;
+        let count = boxes.pairs::<Value, Value>().take(49).count();
+        let mut parts = Vec::new();
+        for b in boxes.sequence_values::<Table>().take(49) {
+            let b = b?;
+            parts.push(walk::Solid {
+                center: parse_vec3_value(&b.get::<Value>("center")?, "center")?,
+                half: parse_vec3_value(&b.get::<Value>("half")?, "half")?,
+                gate: b.get::<Option<u8>>("gate")?.unwrap_or(0),
+            });
+        }
+        if count != parts.len() {
+            return Err(Error::runtime("space boxes must be a dense array"));
+        }
+        match walk::enter_space(token, &parts, parse_vec3_value(&feet, "feet")?, yaw) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    lib.set("drive_space", lua.create_function(|lua, (rig, v, w, mask): (Value, Value, Value, u8)| {
+        let token = crate::api_v03::extract_anim_ik_handle(&rig)?.token;
+        match walk::drive_space(token, parse_vec3_value(&v, "velocity")?, parse_vec3_value(&w, "omega")?, mask) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    lib.set("leave_space", lua.create_function(|lua, (rig, at, air): (Value, Value, bool)| {
+        let token = crate::api_v03::extract_anim_ik_handle(&rig)?.token;
+        let pos = match at { Value::Nil => None, v => Some(parse_vec3_value(&v, "outside")?) };
+        match walk::leave_space(token, pos, air) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    lib.set("space_state", lua.create_function(|lua, rig: Value| {
+        let token = crate::api_v03::extract_anim_ik_handle(&rig)?.token;
+        match walk::space_state(token) {
+            Ok(Some(w)) => {
+                let t = lua.create_table()?;
+                t.set("x", w.feet.x)?;
+                t.set("y", w.feet.y)?;
+                t.set("z", w.feet.z)?;
+                t.set("yaw", w.yaw)?;
+                t.set("grounded", w.grounded)?;
+                t.set("crouched", w.crouched)?;
+                t.set("closed", w.closed)?;
+                Ok(MultiValue::from_iter([Value::Table(t)]))
+            }
+            Ok(None) => Ok(MultiValue::from_iter([Value::Nil])),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    Ok(())
 }

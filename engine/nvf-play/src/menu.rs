@@ -1691,6 +1691,18 @@ fn apply_input(
             let before = crate::ui_sounds::MenuBefore::of(m);
             let asking = m.quantity.is_some();
             let quantity_before=m.quantity;
+            // Refuse before the weapon-stack handler or inventory mutation, including
+            // confirmation of a quantity prompt opened before boarding.
+            if drop_takes_rounds(cmd, quantity_before.map(|q| q.cmd), true)
+                && vehicles.as_deref().is_some_and(|b| b.walking_active())
+            {
+                m.quantity = None;
+                m.status = Some("Leave the moving space before dropping items.".into());
+                sounds.write(crate::ui_sounds::UiSound {
+                    menu: crate::ui_sounds::UiMenu::of(m.mode), event: crate::ui_sounds::UiEvent::Refused,
+                });
+                continue;
+            }
             let folder_before = m.folder;
             crate::script::with_itr_weapon_events(script.as_deref_mut(), &mut sim, |game| {
                 if inv_activating {

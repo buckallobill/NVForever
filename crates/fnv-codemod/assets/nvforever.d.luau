@@ -1497,13 +1497,29 @@ type RigCollider = {
 type RigCollisionSpec = {
     shapes: {RigCollider}, ignore: {number}?, collides_with: ("actors" | "all" | "world-only")?,
 }
+type SpaceBox = {center: Vec3, half: Vec3, gate: number?}
+type SpaceWalker = {x: number, y: number, z: number, yaw: number, grounded: boolean, crouched: boolean, closed: number}
 declare rig_collision: {
+    -- 0.4 world.walk. Writes are staged. Poll for confirmed membership.
+    enter_space: (rig: AnimIkOwnedHandle, boxes: {SpaceBox}, feet: Vec3, yaw: number) -> (boolean?, HostError?),
+    drive_space: (rig: AnimIkOwnedHandle, velocity: Vec3, omega: Vec3, closed: number) -> (boolean?, HostError?),
+    space_state: (rig: AnimIkOwnedHandle) -> (SpaceWalker?, HostError?),
+    leave_space: (rig: AnimIkOwnedHandle, outside: Vec3?, airborne: boolean) -> (boolean?, HostError?),
     set_rig_colliders: (rig: AnimIkOwnedHandle, spec: RigCollisionSpec) -> (boolean?, HostError?),
     clear_rig_colliders: (rig: AnimIkOwnedHandle) -> (boolean?, HostError?),
     -- API 0.4, on the host and on a guest: stops only this machine's own player, and nothing
     -- is sent. Reads only the shapes. Older engines lack it: check type(...) == "function".
     set_local_rig_colliders: (rig: AnimIkOwnedHandle, spec: RigCollisionSpec) -> (boolean?, HostError?),
     clear_local_rig_colliders: (rig: AnimIkOwnedHandle) -> (boolean?, HostError?),
+}
+
+type NifRigSpec = {
+    asset_path: string,
+    root_node: string?,
+    joints: {string}?,
+    pos: Vec3,
+    rot: Quat?,
+    scale: number?,
 }
 
 type SkinnedRigSpec = {
@@ -1653,6 +1669,7 @@ declare anim_ik: {
     cancel_motion: (ticket: number) -> (boolean?, HostError?),
     set_rig_morph: (rig: AnimIkOwnedHandle, name: string, weight: number) -> (boolean?, HostError?),
     clear_rig_morph: (rig: AnimIkOwnedHandle, name: string) -> (boolean?, HostError?),
+    spawn_nif_rig: (spec: NifRigSpec) -> (AnimIkOwnedHandle?, HostError?),
     spawn_skinned_rig: (spec: SkinnedRigSpec) -> (AnimIkOwnedHandle?, HostError?),
     set_rig_transform: (handle: AnimIkOwnedHandle, pos: Vec3, rot: Quat, scale: number) -> (boolean?, HostError?),
     play_rig_clip: (handle: AnimIkOwnedHandle, clip_name: string, weight: number, speed: number, looping: boolean, blend_secs: number) -> (boolean?, HostError?),

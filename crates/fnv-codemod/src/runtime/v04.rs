@@ -21,6 +21,7 @@ use crate::phase4c_procedural::{self, Phase4cProceduralCommand, Phase4cProcedura
 use crate::phase4c_world::{self, Phase4cWorldCommand, Phase4cWorldHost, Phase4cWorldResult};
 
 mod surfaces;
+mod moving;
 
 mod wit_v04 {
     wasmtime::component::bindgen!({
@@ -102,7 +103,7 @@ pub(super) use wit_v04::nvforever::api0_4_0::{
     physical_rig, pose_control, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04,
     world_destruct,
     dust, rig_chains, rig_joints, ride_crash, vehicle_motion, balance_game, coop_players, item_looks, surface,
-    crosshair, water, container_rules, limp_bodies, local_rig_colliders,
+    crosshair, water, container_rules, limp_bodies, local_rig_colliders, moving_spaces,
 };
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
 
@@ -3455,6 +3456,25 @@ impl rig_chains::Host for Data {
 }
 
 impl rig_joints::Host for Data {
+    fn spawn_nif_rig(
+        &mut self,
+        spec: rig_joints::NifRigSpec,
+    ) -> Result<super::v03::anim_ik::OwnedHandle, types::Error> {
+        self.v04_claim_stage("rig-joints", "anim.rig")?;
+        let nif = phase3e::NifSelection { root_node: spec.root_node, joints: spec.joints };
+        nif.validate(&spec.asset_path).map_err(invalid_arg)?;
+        let rig = phase3e::validate_rig_pose(&phase3e::SkinnedRigSpec {
+            asset_path: spec.asset_path,
+            pos: from_vec3(spec.pos),
+            rot: from_quat(spec.rot),
+            scale: spec.scale,
+            initial_clip: None,
+            looping: false,
+            speed: 1.,
+        }).map_err(invalid_arg)?;
+        self.queue_rig(rig, Some(nif))
+    }
+
     fn set_rig_drawing(
         &mut self,
         handle: super::v03::anim_ik::OwnedHandle,

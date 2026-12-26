@@ -39,6 +39,8 @@ use nvf_play::codemod_p2b::CameraLayerState;
 use nvf_play::control::{LayerPlacement, PlayerControl};
 use nvf_play::PlayerCamera;
 use nvf_play::coop_tables::{game, Tables};
+use nvf_play::coop_vehicle_seats::{RigSeat, SeatBinding};
+use nvf_play::codemod_p2a::fnv_codemod::modifiers::OwnerScope;
 use nvf_play::coop_vehicle_seats::{Msg as SeatWireMsg, PartsWire, VehicleParts, BARS_MOST, MAX_WHEELS};
 use nvf_play::codemod_p2d::vehicle_contact_aid as contact_aid;
 use nvf_play::furniture::PlayerSeat;
@@ -519,6 +521,22 @@ struct LiveVehicleInfo {
     moves: nvf_play::codemod_p2d::SeatMoves,
 }
 
+#[derive(Default)]
+struct RemoteAttachment {
+    history: crate::vehicle_replica::VehicleReplica,
+    at: f64,
+    sit: bool,
+    source: (u32, Option<u8>),
+    binding: Option<(RigSeat, f64)>,
+}
+
+struct DrawRider {
+    actor: u32,
+    rig: (OwnerScope, HandleToken),
+    socket: RigSeat,
+    posed: bool,
+}
+
 /// Central resource tracking companion seating/following and co-op vehicle seat sync.
 #[derive(Resource, Default)]
 pub struct VehiclePassengersState {
@@ -579,9 +597,10 @@ pub struct VehiclePassengersState {
     /// Guest only: smoothed pose history of host-driven vehicles, and the local clock it runs on.
     replicas: HashMap<u32, crate::vehicle_replica::VehicleReplica>,
     rig_sync: rig_collision::SyncState,
-    sent_attachments: BTreeMap<u32, Option<u8>>,
+    sent_attachments: BTreeMap<u32, SeatBinding>,
     attachment_space: u32,
-    remote_attachments: BTreeMap<u32, (crate::vehicle_replica::VehicleReplica, f64, bool)>,
+    remote_attachments: BTreeMap<u32, RemoteAttachment>,
+    draw_riders: Vec<DrawRider>,
     held_attachment: Option<([f32; 3], [f32; 4])>,
     // Untimestamped rig and attachment samples use local arrival time. Vehicle
     // timestamps can jump on first sync or rewind to present a contact.
@@ -726,6 +745,8 @@ impl VehiclePassengersState {
         self.coop_is_host = is_host;
         self.local_peer_id = local_peer_id;
         if was_guest && (!connected || is_host || changed_peer) {
+            self.remote_attachments.clear();
+            self.draw_riders.clear();
             self.clear_throws();
             self.sent_weight = (0, WEIGHT_INTERVAL);
             self.replicas.clear();
@@ -759,6 +780,17 @@ impl VehiclePassengersState {
 
     pub fn set_peer_refs(&mut self, refs: HashMap<u8, u32>) {
         self.peer_refs = refs;
+        // A puppet can acquire a real actor reference mid-ride. Discard
+        // the old key before the next host sample creates the new one.
+        if !self.remote_attachments.is_empty() {
+            let local = self.local_peer_id;
+            let refs = &self.peer_refs;
+            self.remote_attachments.retain(|&id, seat| match seat.source.1 {
+                Some(peer) if peer != local => refs.get(&peer).copied()
+                    .unwrap_or(nvf_play::coop_downed::PUPPET_BASE + u32::from(peer)) == id,
+                _ => true,
+            });
+        }
     }
 
     pub(crate) fn set_peers_here(&mut self, here: std::collections::BTreeSet<u8>) {
@@ -774,6 +806,10 @@ impl VehiclePassengersState {
     }
 
     pub(crate) fn forget_rider(&mut self, peer: u8, actors: [u32; 2]) {
+        for actor in actors {
+            self.remote_attachments.remove(&actor);
+        }
+        self.draw_riders.retain(|r| !actors.contains(&r.actor));
         self.seats.retain(|_, occ| match *occ {
             VehicleOccupant::Player(id) => id != peer,
             VehicleOccupant::Npc(actor) => !actors.contains(&actor),
@@ -781,6 +817,24 @@ impl VehiclePassengersState {
         self.motion.cancel.remove(&peer);
         self.logged_player_seats.remove(&peer);
         self.peer_refs.remove(&peer);
+    }
+
+    fn attachment_actor(&self, actor: u32, peer: Option<u8>) -> Option<u32> {
+        match peer {
+            Some(pid) if pid == self.local_peer_id => Some(PLAYER_REF),
+            Some(pid) => Some(self.peer_refs.get(&pid).copied()
+                .unwrap_or(nvf_play::coop_downed::PUPPET_BASE + u32::from(pid))),
+            None => (actor != PLAYER_REF).then_some(actor),
+        }
+    }
+
+    fn bind_replica(&mut self, binding: SeatBinding) {
+        if binding.space != self.attachment_space { return; }
+        let Some(id) = self.attachment_actor(binding.actor, binding.peer) else { return };
+        let Some(seat) = self.remote_attachments.get_mut(&id) else { return };
+        if seat.source == (binding.actor, binding.peer) {
+            seat.binding = binding.socket.map(|s| (s, self.attachment_clock));
+        }
     }
 
     /// Which seat of the vehicle `actor` has, by its name in this game.
@@ -2088,13 +2142,20 @@ fn handle_host_coop_messages(
                         let peer = if actor == PLAYER_REF { Some(0) } else {
                             state.peer_refs.iter().find_map(|(&pid, &id)| (id == actor).then_some(pid))
                         };
-                        previous.remove(&actor);
-                        state.sent_attachments.insert(actor, peer);
+                        let old = previous.remove(&actor);
                         let msg = SeatWireMsg::Attachment { space, actor, peer, pos: pose.pos, rot: pose.rot, sit: pose.sit, active: true };
                         tables.send(game::EVERYONE, game::VEHICLE_SEATS, msg.encode());
+                        let socket = bridge.rig_seat(actor).map(|(_, _, s, _)| s);
+                        let binding = SeatBinding { space, actor, peer, socket };
+                        // Send changes immediately. Refresh for late joiners and refused sends.
+                        if (binding.socket.is_some() && (heartbeat || old.as_ref() != Some(&binding)))
+                            || (binding.socket.is_none() && old.is_some_and(|b| b.socket.is_some())) {
+                            tables.send(game::EVERYONE, game::VEHICLE_SEATS, binding.encode());
+                        }
+                        state.sent_attachments.insert(actor, binding);
                     }
                 }
-                for (actor, peer) in previous {
+                for (actor, SeatBinding { peer, space, .. }) in previous {
                     let msg = SeatWireMsg::Attachment { space, actor, peer, pos: [0.; 3], rot: Quat::IDENTITY.to_array(), sit: false, active: false };
                     tables.send(game::EVERYONE, game::VEHICLE_SEATS, msg.encode());
                 }
@@ -2248,6 +2309,10 @@ fn handle_guest_coop_sync(
             state.rig_sync.receive(&blob, now, state.local_peer_id, &state.peer_refs);
             continue;
         }
+        if let Some(binding) = SeatBinding::decode(&blob) {
+            state.bind_replica(binding);
+            continue;
+        }
         let Some(message) = SeatWireMsg::decode(&blob) else { continue };
         if let SeatWireMsg::CancelMotion { peer, vehicle, slot } = message {
             state.motion.cancel.insert(peer, (vehicle, slot));
@@ -2255,19 +2320,20 @@ fn handle_guest_coop_sync(
         }
         if let SeatWireMsg::Attachment { space, actor, peer, pos, rot, sit, active } = message {
             if space != here { continue; }
-            let id = match peer {
-                Some(pid) if pid == state.local_peer_id => PLAYER_REF,
-                Some(pid) => state.peer_refs.get(&pid).copied()
-                    .unwrap_or(nvf_play::coop_downed::PUPPET_BASE + u32::from(pid)),
-                None if actor != PLAYER_REF => actor,
-                None => continue,
-            };
-            if !active { state.remote_attachments.remove(&id); }
+            let Some(id) = state.attachment_actor(actor, peer) else { continue };
+            if !active {
+                if state.remote_attachments.get(&id).is_some_and(|seat| seat.source == (actor, peer)) {
+                    state.remote_attachments.remove(&id);
+                }
+            }
             else if state.remote_attachments.len() < 128 || state.remote_attachments.contains_key(&id) {
                 let entry = state.remote_attachments.entry(id).or_default();
-                entry.0.push(now, pos, rot, 0.);
-                entry.1 = now;
-                entry.2 = sit;
+                if entry.source != (actor, peer) {
+                    *entry = RemoteAttachment { source: (actor, peer), ..default() };
+                }
+                entry.history.push(now, pos, rot, 0.);
+                entry.at = now;
+                entry.sit = sit;
             }
             continue;
         }
@@ -2359,7 +2425,12 @@ fn handle_guest_coop_sync(
         }
     }
     if !state.remote_attachments.is_empty() {
-        state.remote_attachments.retain(|_, (_, at, _)| now - *at < 1.0);
+        state.remote_attachments.retain(|_, seat| {
+            if seat.binding.as_ref().is_some_and(|(_, at)| now - *at >= 1.0) {
+                seat.binding = None;
+            }
+            now - seat.at < 1.0
+        });
     }
     let now = state.replica_clock;
     // Draw every host-driven vehicle from its smoothed history each frame, not only on packets.
@@ -3452,14 +3523,15 @@ fn apply_seated_actor_poses(
         }
     }
 
+    state.draw_riders.clear();
     let local = world_p.bridge2d.as_deref().filter(|b| b.attachments_active());
     if local.is_some() || !state.remote_attachments.is_empty() || state.held_attachment.is_some() {
         let guest = state.coop_connected && !state.coop_is_host;
         let poses = if guest {
-            state.remote_attachments.iter().filter_map(|(&actor, (history, _, sit))| {
-                let sample = history.sample(state.attachment_clock)?;
+            state.remote_attachments.iter().filter_map(|(&actor, seat)| {
+                let sample = seat.history.sample(state.attachment_clock)?;
                 Some(nvf_play::codemod_p2d::AttachmentPose {
-                    actor, pos: sample.pos.to_array(), rot: sample.rot.to_array(), sit: *sit,
+                    actor, pos: sample.pos.to_array(), rot: sample.rot.to_array(), sit: seat.sit,
                 })
             }).collect()
         } else {
@@ -3469,6 +3541,22 @@ fn apply_seated_actor_poses(
         // A guest's own door trip: the host's seat position is of another place until it lands.
         let wait = world_p.bridge2d.as_deref().and_then(|b| b.door_wait(PLAYER_REF));
         for pose in poses {
+            // Only an accepted, live world pose can request a visual lock. Keep it out
+            // of the controller, simulation, network history and dismount calculation.
+            let actor = pose.actor;
+            let draw = world_p.bridge2d.as_deref().and_then(|bridge| {
+                if guest {
+                    let (s, _) = state.remote_attachments.get(&actor)?.binding.as_ref()?;
+                    let rig = bridge.replica_rig(actor, &s.owner)?;
+                    Some((rig, s.clone(), false))
+                } else {
+                    bridge.rig_seat(actor).map(|(owner, token, s, gunner)| ((owner, token), s, gunner))
+                }
+            });
+            if let Some((rig, socket, gunner)) = draw {
+                let posed = actor == PLAYER_REF && (gunner || world_p.vats.as_deref().is_some_and(|v| v.holds_view()));
+                state.draw_riders.push(DrawRider { actor, rig, socket, posed });
+            }
             let rot = Quat::from_array(pose.rot);
             let forward = rot * Vec3::Y;
             let heading = forward.x.atan2(forward.y);
@@ -3540,6 +3628,9 @@ fn apply_seated_actor_poses(
         .filter(|c| c.pose_linked())
         .map(|c| c.riding_poses(now).map(|(id, ..)| c.puppet_reference(*id)).collect())
         .unwrap_or_default();
+    for rider in &mut state.draw_riders {
+        rider.posed |= posed.contains(&rider.actor);
+    }
 
     // Play the chair idle and retain the drawn seat for the post-animation lock.
     let mut ctx = ActorCtx {
@@ -3599,6 +3690,79 @@ fn apply_seated_actor_poses(
     }
 
     state.seated_entities = active_now;
+}
+
+/// Joint offsets are game units, even when the model itself is scaled. Read the
+/// current hierarchy before propagation. GlobalTransform is still one frame old.
+fn drawn_socket(
+    rig: &crate::codemod_anim_ik::LiveSkinnedRig,
+    socket: &RigSeat,
+    transforms: &Query<&mut Transform>,
+    parents: &Query<&ChildOf>,
+) -> Option<(Vec3, Quat)> {
+    let node = match socket.bone.as_deref() {
+        Some(name) => *rig.node_entities.get(&rig.find_node_index(name)?)?,
+        None => rig.root,
+    };
+    // The rigid importer admits 64 levels. Walk them once, including
+    // non-exported ancestors, with a bound even for a broken parent chain.
+    let (mut origin, mut turn) = (Vec3::ZERO, Quat::IDENTITY);
+    let mut current = node;
+    for _ in 0..64 {
+        if current == rig.root { break; }
+        let tf = transforms.get(current).ok()?;
+        origin = tf.transform_point(origin);
+        turn = tf.rotation * turn;
+        current = parents.get(current).ok()?.parent();
+    }
+    if current != rig.root { return None; }
+    let root = transforms.get(rig.root).ok()?;
+    let frame = chassis_frame(root.rotation * turn, Quat::IDENTITY);
+    let pos = Vec3::from_array(space::to_game(root.transform_point(origin))) + frame * Vec3::from_array(socket.offset);
+    let rot = (frame * Quat::from_array(socket.turn)).normalize();
+    (pos.is_finite() && rot.is_normalized()).then_some((pos, rot))
+}
+
+type RigRiderActors<'w, 's> = Query<'w, 's, (Entity, &'static ActorRig, Option<&'static mut VehicleSeatedPose>), Without<crate::ragdoll::Corpse>>;
+
+/// After joint animation and chains, before the chair's pelvis correction.
+/// Consume the list once. No retained draw transform can survive a missing sample.
+pub(crate) fn lock_rig_riders(
+    mut state: ResMut<VehiclePassengersState>,
+    runtime: Res<crate::codemod_anim_ik::AnimIkRuntime>,
+    body: Option<Res<crate::player_body::PlayerBody>>,
+    claims: Option<Res<nvf_play::codemod_p4a::Phase4aBridge>>,
+    mut actors: RigRiderActors,
+    parents: Query<&ChildOf>,
+    mut transforms: Query<&mut Transform>,
+) {
+    if state.draw_riders.is_empty() { return; }
+    let guest = state.coop_connected && !state.coop_is_host;
+    let claims = claims.as_deref().map(|b| b.pose_claims()).unwrap_or_default();
+    for rider in state.draw_riders.drain(..) {
+        let Some(rig) = runtime.rigs.get(&rider.rig) else { continue };
+        let Some((pos, rot)) = drawn_socket(rig, &rider.socket, &transforms, &parents) else { continue };
+        let claimed = claims.iter().any(|c| c.actor == rider.actor);
+        let entity = if rider.actor == PLAYER_REF {
+            // Keep the existing SeatTrack for a locally authored saddle pose. Its
+            // changing offset is sampled with the claimed bones in codemod_anim_ik.
+            if !guest && claimed { continue; }
+            let Some(root) = body.as_deref().and_then(crate::player_body::PlayerBody::third_person_root) else { continue };
+            root
+        } else {
+            let Some((entity, _, chair)) = actors.iter_mut().find(|(_, a, _)| a.reference == rider.actor) else { continue };
+            if let Some(mut pose) = chair {
+                pose.marker = pos;
+                pose.frame = rot;
+                continue;
+            }
+            entity
+        };
+        if let Ok(mut root) = transforms.get_mut(entity) {
+            // A linked pose turns its own pelvis from the sender's heading.
+            lock_attached_root(&mut root, pos.to_array(), rot, rider.posed || claimed);
+        }
+    }
 }
 
 /// Sample the actual pelvis after locomotion has written this frame's chair idle.
@@ -3686,6 +3850,124 @@ mod tests {
             is_child: false,
             race_edid: Some("Caucasian".into()),
         }
+    }
+
+    #[test]
+    fn bike_pillion_keeps_the_drawn_lean_without_a_rig_seat() {
+        let marker = Vec3::new(-18., 52., 0.);
+        let mut bike = Transform::IDENTITY;
+        let from = (Vec3::ZERO, bike_frame_from_rotation(bike.rotation));
+        let rear = space::to_game(bike.transform_point(marker));
+        for hz in [30, 60, 144] {
+            let frame = bike_frame_from_rotation(Quat::from_rotation_x(0.45));
+            let to = Vec3::Y * (4200. / hz as f32);
+            draw_remote_bike(&mut bike, to.to_array(), frame);
+            let seat = Vec3::from_array(carried(rear, from, (to, frame)));
+            let got = Vec3::from_array(space::to_game(bike.transform_point(marker)));
+            assert!(seat.distance(got) < 0.01);
+        }
+    }
+
+    #[test]
+    fn a_binding_needs_a_live_host_seat_in_this_space_for_this_actor() {
+        let mut state = VehiclePassengersState::default();
+        state.set_coop_role::<true>(true, false, 2);
+        state.attachment_space = 51;
+        state.set_peer_refs(HashMap::from([(3, 73)]));
+        for (peer, id) in [(Some(2), PLAYER_REF), (Some(3), 73), (None, 99)] {
+            let binding = SeatBinding {
+                space: 51, actor: 99, peer, socket: Some(RigSeat {
+                    owner: "ride".into(), bone: None, offset: [10., 0., 22.], turn: Quat::IDENTITY.to_array(),
+                }),
+            };
+            state.bind_replica(binding.clone());
+            assert!(!state.remote_attachments.contains_key(&id));
+            state.remote_attachments.insert(id, RemoteAttachment { source: (99, peer), ..default() });
+            state.bind_replica(SeatBinding { space: 52, ..binding.clone() });
+            state.bind_replica(SeatBinding { actor: 100, ..binding.clone() });
+            assert!(state.remote_attachments[&id].binding.is_none());
+            state.bind_replica(binding.clone());
+            assert!(state.remote_attachments[&id].binding.is_some());
+            state.bind_replica(SeatBinding { socket: None, ..binding });
+            assert!(state.remote_attachments[&id].binding.is_none());
+        }
+        state.set_peer_refs(HashMap::from([(3, 74)]));
+        assert!(!state.remote_attachments.contains_key(&73));
+        assert!(state.remote_attachments.contains_key(&PLAYER_REF));
+        state.set_coop_role::<true>(false, false, 0);
+        assert!(state.remote_attachments.is_empty());
+    }
+
+    #[test]
+    fn rider_uses_this_frames_scaled_moving_joint_even_with_a_stale_world_pose() {
+        use bevy::ecs::system::RunSystemOnce;
+        use crate::codemod_anim_ik::{AnimIkRuntime, LiveSkinnedRig};
+        use nvf_play::codemod_p2a::fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
+        let mut world = World::new();
+        let owner = OwnerScope::new(SessionEpoch(1), "ride", InstanceGeneration(2), TierKind::Gameplay);
+        let key = (owner.clone(), HandleToken::new(41).unwrap());
+        let root = world.spawn(Transform::IDENTITY).id();
+        let node = world.spawn((Transform::IDENTITY, ChildOf(root))).id();
+        let mut runtime = AnimIkRuntime::default();
+        runtime.rigs.insert(key.clone(), LiveSkinnedRig {
+            owner, root, root_transform: Transform::from_xyz(-999., 0., 0.),
+            node_entities: BTreeMap::from([(1, node)]), named_nodes: BTreeMap::from([("Seat".into(), 1)]),
+            node_base_transforms: default(), node_parents: default(), animations: default(), active_clips: default(),
+            joint_overrides: default(), morphs: default(), tracks: default(), vats_ref_id: None,
+            bounds: None, hit_material: None,
+        });
+        world.insert_resource(runtime);
+        world.init_resource::<VehiclePassengersState>();
+        let own = world.spawn(Transform::IDENTITY).id();
+        let arms = world.spawn(Transform::IDENTITY).id();
+        world.insert_resource(crate::player_body::PlayerBody::for_extra_camera_test(own, arms, false));
+        let actor = world.spawn((ActorRig {
+            reference: 7, base: 1, body: 1, skeleton: String::new(),
+            skel: Arc::new(nvf_assets::actor::PreparedSkeleton::default()), nodes: Vec::new(), base_scale: 1.,
+        }, Transform::IDENTITY)).id();
+        let offset = Vec3::new(8., -2., 4.);
+        let facing = Quat::from_rotation_z(0.7);
+        for hz in [30, 60, 144] {
+            for i in 0..=hz {
+                let t = i as f32 / hz as f32;
+                let at = Vec3::X * (4200. * t);
+                let bank = Quat::from_rotation_y(0.4 * t);
+                let swivel = Quat::from_rotation_z(-1.3 * t);
+                let joint = Vec3::new(1., 2., t);
+                *world.get_mut::<Transform>(root).unwrap() = Transform {
+                    translation: space::to_bevy(at.to_array()), rotation: space::view_rotation(bank),
+                    scale: Vec3::splat(2.),
+                };
+                *world.get_mut::<Transform>(node).unwrap() = Transform {
+                    translation: space::to_bevy(joint.to_array()), rotation: space::view_rotation(swivel),
+                    ..default()
+                };
+                world.get_mut::<Transform>(actor).unwrap().translation = at - Vec3::X * 231.;
+                {
+                    let mut state = world.resource_mut::<VehiclePassengersState>();
+                    state.coop_connected = true;
+                    state.coop_is_host = i % 2 == 0;
+                    for (id, bone) in [(7, Some("Seat".into())), (PLAYER_REF, None)] {
+                        state.draw_riders.push(DrawRider {
+                            actor: id, rig: key.clone(), posed: false,
+                            socket: RigSeat { owner: "ride".into(), bone,
+                                offset: offset.to_array(), turn: facing.to_array() },
+                        });
+                    }
+                }
+                world.run_system_once(lock_rig_riders).unwrap();
+                let player = world.get::<Transform>(own).unwrap();
+                assert!(player.translation.distance(at + bank * offset) < 0.01);
+                assert!(player.rotation.dot(bank * facing).abs() > 0.99999);
+                assert_eq!(*world.get::<Transform>(arms).unwrap(), Transform::IDENTITY);
+                let got = world.get::<Transform>(actor).unwrap();
+                assert!(got.translation.distance(at + bank * (joint * 2. + swivel * offset)) < 0.01);
+                assert!(got.rotation.dot(bank * swivel * facing).abs() > 0.99999);
+            }
+        }
+        world.get_mut::<Transform>(actor).unwrap().translation = Vec3::ZERO;
+        world.run_system_once(lock_rig_riders).unwrap();
+        assert_eq!(world.get::<Transform>(actor).unwrap().translation, Vec3::ZERO);
     }
 
     #[test]

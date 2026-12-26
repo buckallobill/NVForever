@@ -1233,6 +1233,8 @@ type LookHolds<'w> = (
 );
 /// The seat, landings, code-mod movement hooks and code-mod root motion (Code Mods 0.4).
 type StepHooks<'w> = (
+    Option<Res<'w, crate::codemod_p2d::Phase2dBridge>>,
+    Option<Res<'w, crate::script::ScriptState>>,
     ResMut<'w, crate::furniture::PlayerSeat>,
     MessageWriter<'w, crate::rumble::Landed>,
     Option<ResMut<'w, crate::codemod_p2b::Phase2bEventQueue>>,
@@ -2070,7 +2072,7 @@ fn step(
     mut status: ResMut<Status>,
     (limbs, pace, perk_pace, reload_pace, stat_pace, toddler, sprinting): Paces,
     (turbo, mut load, mut rate): Meters,
-    (mut seat, mut landed, mut p2b_hooks, root_motion): StepHooks,
+    (spaces, script, mut seat, mut landed, mut p2b_hooks, root_motion): StepHooks,
     (mut blocks, noclip, mut inertia, vats, mut watch): StepHolds,
     (mut falls, mut fell, mut lunge): (Option<ResMut<crate::falls::Falls>>, MessageWriter<crate::falls::Fell>, ResMut<Lunge>),
     (tweaks, mut control, hold, off_chain): StepSettings,
@@ -2109,6 +2111,48 @@ fn step(
     // Measuring: the frame's time, always, for the physics rate's guard (`PhysRate`); with
     // `--log-frame-times` each step's time and the counts too, into `PhysLoad`.
     let mut meter = crate::phys_load::Meter::start(load.as_deref_mut(), rate.as_deref_mut());
+    if let Some(b) = spaces.as_deref().filter(|b| b.walking_active()) {
+        let dt = time.delta_secs();
+        let conflict = (seat.hold.is_some() && !seat.attached) || noclip.0
+            || crate::combat::is_dead(script.as_deref(), FormId::PLAYER_REF.0)
+            || vats.as_deref().is_some_and(|v| v.holds_input() || v.real_time_active());
+        if b.begin_walk(&mut phys, &mut player, dt, conflict, seat.attached && seat.hold.is_some()) {
+            let input = if *state.get() != PlayState::Playing || hold.as_deref().is_some_and(|h| h.me_in_menu) {
+                MoveIntent { sneak: intent.sneak, ..Default::default() }
+            } else {
+                *intent
+            };
+            let p = &mut *phys;
+            let n = p.stepper.advance(&p.world.params, dt);
+            let step_dt = p.world.params.dt;
+            let c = p.player.as_mut().expect("walk has a proxy");
+            p.player_script_vel.clear();
+            p.player_lift.reset();
+            if let Some(f) = falls.as_deref_mut() { f.forget(c.id); }
+            inertia.reset();
+            lunge.knock = None;
+            if n > 0 { apply_npc_script_z(&mut p.npcs); }
+            for i in 0..n {
+                let began = meter.now();
+                p.prev_feet = c.feet;
+                if let Some((feet, grounded, low)) = b.walk_step(&input, *speeds, step_dt, i == 0) {
+                    p.world.place_character(c, feet);
+                    c.grounded = grounded;
+                    c.ground_gap = grounded.then_some(0.);
+                    c.swimming = false;
+                    if low { intent.sneak = true; }
+                }
+                let listed = step_npcs_alone(&mut p.world, &mut p.npcs, &p.actor_block_radii, None,
+                    blocks.as_deref_mut(), falls.as_deref_mut(), &mut fell, &mut jump_events);
+                p.world.step();
+                meter.tick(began, p.npcs.len(), listed);
+            }
+            if n > 0 { intent.jump = false; clear_npc_script_vel(&mut p.npcs); }
+            player.feet = c.feet;
+            player.placed = None;
+            return;
+        }
+    }
     if let Some(at) = seat.hold.filter(|_| phys.player.is_some()) {
         // Held by furniture (`crate::furniture`): the world steps on, the character
         // stays where the furniture has it and collides with nothing. Movement asked

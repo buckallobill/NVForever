@@ -104,6 +104,7 @@ mod bindings {
             "nvforever:api/water@0.4.0": nvforever_codemod::v04::water,
             "nvforever:api/container-rules@0.4.0": nvforever_codemod::v04::container_rules,
             "nvforever:api/limp-bodies@0.4.0": nvforever_codemod::v04::limp_bodies,
+            "nvforever:api/moving-spaces@0.4.0": nvforever_codemod::v04::moving_spaces,
             "nvforever:api/local-rig-colliders@0.4.0": nvforever_codemod::v04::local_rig_colliders,
             "nvforever:api/ride-crash@0.4.0": nvforever_codemod::v04::ride_crash,
             "nvforever:api/dust@0.4.0": nvforever_codemod::v04::dust,

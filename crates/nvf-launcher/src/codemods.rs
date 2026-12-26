@@ -77,6 +77,7 @@ const PERMISSIONS: &[(&str, &str)] = &[
     ("net.localhost", "Talks to local services on this computer (off by default)"),
     ("net.http", "Makes web requests to approved hosts (off by default)"),
     ("dialogue.scene", "Opens authored modal dialogue scenes with choices"),
+    ("world.walk", "Carries your player inside a moving model"),
 ];
 
 /// The heading a permission is listed under in a mod's details.
@@ -156,6 +157,7 @@ const PERMISSION_KINDS: &[(&str, Group, bool)] = {
         ("net.localhost", Others, false),
         ("net.http", Others, false),
         ("dialogue.scene", Game, true),
+        ("world.walk", Game, true),
     ]
 };
 

@@ -356,6 +356,90 @@ impl ModelSink for FixtureAssets {
     }
 }
 
+// Use the synthetic strip and container above, with no game, VFS or skin.
+fn rigid_fixture(second_name: u32, scale: f32) -> Vec<u8> {
+    let mut shape = object(4, 4., 1., &ROTATION, &[]);
+    shape.truncate(shape.len() - 8);
+    words(&mut shape, &[3, 6, 8, 9, NONE, 5, NONE, 0, NONE]);
+    shape.push(0);
+    let property = || {
+        let mut block = Vec::new();
+        words(&mut block, &[NONE, 0, NONE]);
+        block
+    };
+    let mut texture = property();
+    block_u16(&mut texture, 0);
+    words(&mut texture, &[1]);
+    texture.push(1);
+    words(&mut texture, &[7]);
+    block_u16(&mut texture, 0);
+    texture.extend([0; 5]);
+    words(&mut texture, &[0]);
+    let mut source = property();
+    source.push(1);
+    words(&mut source, &[5, NONE, 0, 0, 0]);
+    source.extend([1, 1, 0]);
+    let mut alpha = property();
+    block_u16(&mut alpha, 0x12ec);
+    alpha.push(127);
+    let mut stencil = property();
+    block_u16(&mut stencil, 3 << 10);
+    words(&mut stencil, &[0, NONE]);
+    nif(&[
+        ("NiNode", node(0, 100., 1., &[], &[1, 10])),
+        ("NiNode", node(1, 50., 3., &[], &[3])),
+        ("NiNode", node(2, 2., scale, &[], &[4])),
+        ("NiNode", node(second_name, 1., 1., &[], &[2])),
+        ("NiTriStrips", shape),
+        ("NiTriStripsData", cape_geometry()),
+        ("NiTexturingProperty", texture),
+        ("NiSourceTexture", source),
+        ("NiAlphaProperty", alpha),
+        ("NiStencilProperty", stencil),
+        ("NiNode", node(6, 20., 1., &[], &[])),
+    ], &["Track", "Body", "Hinge", "Spacer", "Panel", "textures/panel.dds", "Other"])
+}
+
+#[test]
+fn rigid_nif_drops_only_the_selected_frame_and_preserves_the_material() {
+    use crate::nif_spawn::rig::decode;
+    let schema = Schema::load_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/nif")).unwrap();
+    let bytes = rigid_fixture(3, 2.);
+    let mut sink = FixtureAssets::default();
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    assert!(NifFile::parse_rigid(&trailing).is_err());
+    let oversized = nif(&[("NiNode", node(0, 0., 1., &[], &[]))], &[&"x".repeat(513)]);
+    assert!(NifFile::parse_rigid(&oversized).is_err());
+    let rig = decode(&bytes, Some("Body"), Some(&["Hinge".into()]), &schema, &mut sink).unwrap();
+    assert_eq!(rig.names.len(), 1);
+    assert_eq!(rig.names["Hinge"], 2);
+    assert_eq!(rig.nodes.len(), 3);
+    assert_eq!(rig.nodes[0].local, Transform::IDENTITY);
+    assert_eq!(rig.nodes[0].parent, None);
+    assert_eq!(rig.nodes[2].parent, Some(3));
+    assert_eq!(rig.parts.len(), 1);
+    assert_eq!(rig.parts[0].parent, Some(2));
+    assert_eq!(rig.bounds, (Vec3::new(0., 11., 0.), Vec3::new(2., 13., 0.)));
+    let mat = &rig.parts[0].material.base;
+    assert!(mat.double_sided && mat.cull_mode.is_none());
+    assert!(matches!(mat.alpha_mode, AlphaMode::Mask(c) if (c - 0.5).abs() < 0.001));
+
+    let all = decode(&bytes, None, None, &schema, &mut sink).unwrap();
+    assert_eq!(all.names.len(), 5);
+    assert_eq!(all.bounds.0.y, 183.);
+    let fixed = decode(&bytes, Some("Body"), Some(&[]), &schema, &mut sink).unwrap();
+    assert!(fixed.names.is_empty());
+    assert_eq!(fixed.bounds, rig.bounds);
+    for (root, joint) in [("Missing", "Hinge"), ("Body", "Other"), ("Body", "Panel")] {
+        assert!(decode(&bytes, Some(root), Some(&[joint.into()]), &schema, &mut sink).is_err());
+    }
+    assert!(decode(&rigid_fixture(2, 1.), Some("Hinge"), None, &schema, &mut sink).is_err());
+    assert!(decode(&rigid_fixture(3, f32::NAN), None, None, &schema, &mut sink).is_err());
+    assert!(decode(&bytes[..bytes.len()-1], None, None, &schema, &mut sink).is_err());
+    assert!(decode(&cape_nif(false, 1., &ROTATION), None, None, &schema, &mut sink).is_err());
+}
+
 fn cape() -> (FixtureAssets, PartUse) {
     cape_with(false, 1., &ROTATION)
 }

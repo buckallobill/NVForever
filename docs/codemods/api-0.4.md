@@ -42,6 +42,7 @@ checks.
 | `world.build` *(0.3+)* | `world-builder-v04` | Streaming worldspaces/cells, static chunks, heightfields, lighting volumes, save-only `PlaceKey` |
 | `vfx.draw` / `render.material` / `assets.preload` *(0.2+/0.3+/0.3.1+)* | `vfx-render-v04` | Static prop batches, local reflection probes, GPU texture capability queries |
 | `anim.rig` / `combat.vats` *(0.3+/0.4)* | `anim-ik-v04` | `NavGraph` rig locomotion and joint-bound physics/VATS hit proxies |
+| `world.walk` | `moving-spaces` | Walk inside an owned rig on this machine (experimental) |
 | `dialogue.scene` | `dialogue-v04` | Authored modal dialogue scenes (list/wheel choices, optional voice lip-sync) |
 | `events` *(0.1+)* | `events-v04` | Subscribe to `0.4` events (`on-event-v04`) |
 
@@ -576,6 +577,40 @@ Any other gives `nil` and an error that lists them. `nil` takes the material awa
 - The `projectile-hit` event gives a material code for such a body. Code mod 32 is the
   game's collision material nearest to the name.
 
+## Walking on an owned rig (experimental)
+
+`moving-spaces@0.4.0` requires `world.walk` and `anim.rig` on the gameplay instance. Each peer
+controls only its own player. One active room. No network authority is granted.
+Use an owned, unit-scale glTF or rigid NIF rig, game-space Z up and local +Y forward.
+Check each function on `rig_collision` for availability. These writes return
+`true` when staged, or `nil, error`. Read back after commit and a physics frame.
+
+- `enter_space(rig, boxes, feet, yaw)` uses 1..48 local boxes with Vec3
+  `center`, positive Vec3 half extents `half` and optional `gate` (0 fixed,
+  1..8 switchable). Start inside, within 384 units of your player, on clear
+  support. All panels start closed. Local yaw in radians clockwise from +Y.
+  Use a dense list. The component limits are ±4096 for local positions and
+  0.1–4096 for half extents. The yaw limit is ±100 radians.
+- `drive_space(rig, velocity, omega, closed)` updates world units/s, world
+  right-handed angular velocity in rad/s and closed-panel bits (gate 1 = bit 0).
+  Refresh at least every 250 ms of play. Obstructed panels stay open.
+  Velocity components are limited to ±5000, angular velocity to ±10.
+- `space_state(rig)` returns nil while absent or pending, or local feet
+  `{x,y,z,yaw,grounded,crouched,closed}`. Errors return nil plus the error.
+- `leave_space(rig, outside, airborne)` requests a clear local point within
+  256 units. Ground exits also require support. A refused exit keeps membership.
+  Nil outside is emergency release. Loss of owner, rig or heartbeat also releases.
+
+Release a seat before entering and wait for the room to clear before reseating.
+Loss of the root for 0.5 seconds or of drive for 0.75 seconds of play requests
+emergency release. Travel and load discard the room. A manual save of this
+position is refused while inside or attached to an airborne ride. Autosaves
+wait. A guest saving a preserved solo world can still save it.
+
+Proof scope only. Use on loaded ground. No carrier hull on the proxy, seat
+hold, save restoration, combat filtering, remote rendering or NPC movement is
+provided by these functions. Do not enable on public sessions yet.
+
 ## A rig only the own player bumps into
 
 `rig_collision.set_rig_colliders` is the world host's. For a rig that each game draws for
@@ -640,11 +675,55 @@ physics.set_limp_feel(actor, nil)   -- as the player's setting has it again
 - In co-op each player's game works out the fall itself. Set it in every player's game;
   the `explosion` event comes on the host only, so tell the others.
 
+## Rigid NIFs as owned rigs
+
+Gameplay API 0.4, `anim.rig`, WIT `rig-joints.spawn-nif-rig`. Check for the
+function before calling it on an older installation.
+
+```luau
+local rig, err = anim_ik.spawn_nif_rig({
+    asset_path = "assets/meshes/example.nif",
+    root_node = "Body", joints = {"Arm", "Pin"},
+    pos = p, rot = q, scale = 1,
+})
+if rig then
+    anim_ik.set_rig_joint_override(rig, "Arm", {x=0,y=0,z=20}, {x=0,y=0,z=0}, 1)
+end
+```
+
+Use `meshes/...` for a mounted game NIF (including loose overrides) or
+`assets/...` for your package. Use forward slashes, no drive, leading slash
+or `..`. Package NIFs look first for same-name DDS files under the package's
+`assets/textures/` in lowercase, then use game textures. Nothing is installed.
+Supply a game-space position. Rotation defaults to the identity quaternion
+and scale to 1. Without `root_node`, keep the file roots. With it, keep only
+that node and descendants and reset its local transform to identity. The
+optional `joints` array exports exact node names. Omit it for all named nodes,
+use an empty array for a fixed model. Ambiguous joint names are rejected.
+Unselected ancestors inside the subtree still position their children.
+
+This loads rigid triangles in bind pose. No skin, clip, controller, embedded
+light, particle or Havok simulation runs. Joint rotation deltas are XYZ degrees
+on the NIF's local axes, with offsets in its parent frame. Use the normal
+`set_rig_transform`, joint, tie, attachment, collision and `destroy_skinned_rig`
+calls. The mod must replicate poses and create its own local copy on each peer.
+No persistent binding is created.
+
+A bad request returns the usual host error. File loading happens after commit.
+A handle acknowledges the request. A file, geometry or node selection failure
+logs the owner, path and reason and retires the handle. Missing diffuse maps
+warn and use the ordinary material fallback. Spawn outside the movement loop.
+Shared limits are 16 live rigs per mod, 64 overall. Each NIF must have a valid
+Fallout 20.2.0.7 block table (user 11, Bethesda 14–34) and fit 4 MiB, 4096 blocks, 512 scene
+objects, depth 64, 128 joints of up to 96 bytes, 192 parts, 120000 vertices,
+240000 triangles and 64 texture roles. Private DDS files have a 32 MiB
+combined budget per rig, 4096 pixels per side (1024 for cubes).
+
 ## Rigs drawn between writes, and joints held at a bone
 
 A mod writes its rig once a movement step; the screen draws more often than that,
 or less. `rig-joints@0.4.0` has two options for what happens in between, both for
-any rig from `anim_ik.spawn_skinned_rig`, under `anim.rig`. Neither changes what
+any rig from `anim_ik.spawn_skinned_rig` or `anim_ik.spawn_nif_rig`, under `anim.rig`. Neither changes what
 the mod, the physics or other players read.
 
 **`anim_ik.set_rig_drawing(rig, drawing)`** is for the rig's place, its joints and
@@ -661,6 +740,22 @@ Leave `"ahead"` for whatever keeps moving as it did: a vehicle, a mount. Take
 on from a sudden change draws a shape the mod never wrote. It costs time instead.
 A mod that hears of a frame's steps in the next frame is drawn that many steps
 later, at most two, so beside an `"ahead"` rig it trails a little.
+
+**Drawing a replicated rig seat.** The host calls `attachments.attach_actor` as
+usual. For each confirmed rider, each guest (observers too) calls
+`mounts.set_rider(local_rig, local_actor, {seat_offset = root_offset})` on its
+own copy. Use the local player's 20 or the local actor returned by
+`coop_net.peer_actor`. This requires `anim.rig`. Leave door travel disabled
+unless the mount actually travels through doors. Clear with
+`mounts.set_rider(local_rig, local_actor, nil)` on release, space change or
+replacement, before declaring another copy. Reconcile again on late join.
+
+The declaration identifies the replica only. The host supplies the joint,
+joint-local actor offset and turn. The renderer uses the local drawn joint,
+including scale on the joint ancestry, with offsets in game units. Ambiguous
+declarations, missing joints and old peers retain the world pose. Only a live
+host attachment can hold the rider. Physics, aim and release stay on that
+stream. Keep seat joints independent of post-propagation hand ties.
 
 **`anim_ik.tie_rig_joint(rig, joint, tie)`** holds a joint at the bone of a living
 actor. The bone is taken as this very frame draws it, with animation, IK, the view's
@@ -708,6 +803,14 @@ A player in a vehicle's seat, on a ride or attached to a mount counts as in the 
 that is: a car or bike by its own wheels, a mount the engine only carries the player on by what
 its mod says. Waiting, fast travel, scripts and falls all go by this, so a parked car is on the
 ground and a long drive downhill is no fall.
+
+During gameplay tick, `script.call` (`game.write`) also exposes local collision streaming.
+`script.call("GetCollisionReady", nil, {x, y, margin})` returns 1 if every cell in the
+XY square is installed, 0 otherwise. Margin is the half-width in game units, 0–4096.
+Check support separately, since a loaded cell can be empty.
+`script.call("RequestCollisionAhead", nil, {dx, dy})` returns 1 for an accepted hint,
+0 when unavailable. The last accepted offset across mods (length at most 8192 units
+from local feet) adds an anchor for one exterior streaming pass. Loading is asynchronous.
 
 A mod tells the engine about its own mount with `script.call`, while the player is on it; both are
 forgotten when the player gets off.

@@ -69,6 +69,52 @@ fn sample(world: &mut World, b: &Phase2dBridge, own: &OwnerScope, pos: [f32; 3],
 }
 
 #[test]
+fn car_attachment_keeps_its_vehicle_slot_and_has_no_rig_binding() {
+    let (mut world, b, _) = setup_with(ActorAnchor::Vehicle(token(3), 0));
+    world.run_system_once(attachments::follow).unwrap();
+    assert!(b.rig_seat(PLAYER_REF).is_none());
+    assert_eq!(b.player_seat_info(), Some((token(3), 0)));
+    assert_eq!(world.resource::<Player>().feet, [110., 200., 70.]);
+}
+
+#[test]
+fn horse_saddle_uses_joint_units_and_the_declared_local_copy_only() {
+    let (mut world, b, own) = setup();
+    let turn = Quat::from_rotation_z(std::f32::consts::PI).to_array();
+    b.apply_actions(&[Phase2dAction::Command {
+        owner: own.clone(),
+        command: Phase2dCommand::UpdateAttachment {
+            token: token(2),
+            patch: AttachmentPatch {
+                actor_offset: Some([1., 2., 3.]), local_rot: Some(turn), ..default()
+            },
+        },
+    }]);
+    assert!(b.rig_seat(PLAYER_REF).is_none());
+    sample(&mut world, &b, &own, [4200., 0., 10.], Quat::from_rotation_x(0.2));
+    let (_, _, socket, _) = b.rig_seat(PLAYER_REF).unwrap();
+    assert_eq!(socket.bone.as_deref(), Some("joint"));
+    assert_eq!(socket.offset, [1., 2., 3.]);
+    assert_eq!(socket.turn, turn);
+    let guest = Phase2dBridge::new();
+    guest.set_coop_guest_mode(true);
+    let declare = |id, offset| guest.apply_actions(&[Phase2dAction::Command {
+        owner: own.clone(), command: Phase2dCommand::Rider { token: token(id), actor: 71, offset },
+    }]);
+    declare(9, Some([0.; 3]));
+    assert_eq!(guest.replica_rig(71, &socket.owner), Some((own.clone(), token(9))));
+    assert!(guest.replica_rig(71, "another").is_none());
+    assert!(guest.replica_rig(72, &socket.owner).is_none());
+    declare(10, Some([0.; 3]));
+    assert!(guest.replica_rig(71, &socket.owner).is_none());
+    declare(9, None);
+    assert_eq!(guest.replica_rig(71, &socket.owner), Some((own.clone(), token(10))));
+    declare(10, None);
+    assert!(guest.replica_rig(71, &socket.owner).is_none());
+    assert!(!guest.attachments_active());
+}
+
+#[test]
 fn rotating_rig_locks_capsule_at_both_render_rates() {
     for hz in [30, 120] {
         let (mut world, b, own) = setup();

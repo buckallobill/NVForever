@@ -60,8 +60,7 @@ impl Loader {
         Loader { manual: Some(Mutex::default()), ..Default::default() }
     }
 
-    /// Whether the thread stopped (tests).
-    #[cfg(test)]
+    /// Whether the thread stopped. Skip speculative requests in synchronous fallback.
     pub fn is_dead(&self) -> bool {
         self.dead
     }

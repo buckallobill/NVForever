@@ -112,6 +112,8 @@ pub struct PhysState {
     pub script_move: Option<(String, [f32; 3])>,
     /// Remote riders' bikes, set each frame: collision stays loaded around them too.
     pub(crate) bike_anchors: Vec<[f32; 3]>,
+    /// One local hint shared across mods. Never saved or copied to a staged place.
+    collision_ahead: Option<[f32; 2]>,
     /// Characters of actors another system walks (`nvforever`'s residents), by
     /// reference: each is moved by its velocity at every fixed step, with the player.
     pub npcs: BTreeMap<u32, NpcBody>,
@@ -306,6 +308,7 @@ impl PhysState {
             moved_within: false,
             script_move: None,
             bike_anchors: Vec::new(),
+            collision_ahead: None,
             world: world.into(),
             sinks_owed: false,
             stepper: Stepper::default(),
@@ -1029,6 +1032,7 @@ impl PhysState {
     /// (seamless doors, #5771). What that costs in time and memory is [hypothesis: tens to
     /// hundreds of milliseconds for WastelandNV, not measured yet]; the log line below says.
     pub fn set_world(&mut self, d: &PlayData, world: u32) {
+        self.collision_ahead = None;
         self.worldspace = world;
         let known = self.reach_by_world.lock().unwrap_or_else(|e| e.into_inner()).get(&world).cloned();
         self.reach = match known {
@@ -3139,6 +3143,7 @@ impl PhysState {
     }
 
     pub fn reset(&mut self, space: Space) {
+        self.collision_ahead = None;
         self.player_script_vel.clear();
         for id in self.npcs.keys().copied().collect::<Vec<_>>() {
             self.remove_npc(id);
@@ -3156,6 +3161,17 @@ impl PhysState {
             self.world.leave_exterior_stream();
         }
         self.space = space;
+    }
+
+    /// Last valid request wins. Bound the extra working set to one nearby 3x3.
+    pub(crate) fn request_collision_ahead(&mut self, [dx, dy]: [f32; 2]) -> bool {
+        if self.space != Space::Exterior || self.player.is_none() || self.loader.is_dead()
+            || !(0.0..=2.0 * CELL_SIZE).contains(&dx.hypot(dy))
+        {
+            return false;
+        }
+        self.collision_ahead = Some([dx, dy]);
+        true
     }
 
     /// Unload what is out of range, request the missing cells around `feet` from the
@@ -3183,6 +3199,11 @@ impl PhysState {
         anchors.extend_from_slice(&self.bike_anchors);
         if self.world.careful_falls() {
             anchors.extend(self.world.thrown_ragdoll_anchors(fnv_sim::FormId::PLAYER_REF.0));
+        }
+        if let Some([dx, dy]) = self.collision_ahead.take() {
+            if underfoot_now && self.space == Space::Exterior && !self.loader.is_dead() {
+                anchors.push([feet[0] + dx, feet[1] + dy, feet[2]]);
+            }
         }
         let plan = cells::plan_around(self.space, &known, feet, &anchors);
         crate::perf_probe::add(crate::perf_probe::K::PhysPlans, 1);
@@ -3445,6 +3466,8 @@ impl PhysState {
     /// holding the player is the caller's to let go (`crate::furniture::PlayerSeat::travelled`)
     /// [design, #5771].
     pub fn swap_place(&mut self, staged: &mut PhysState, a: SwapArrival) -> [f32; 3] {
+        self.collision_ahead = None;
+        staged.collision_ahead = None;
         std::mem::swap(self, staged);
         std::mem::swap(&mut self.stepper, &mut staged.stepper);
         std::mem::swap(&mut self.player_sink, &mut staged.player_sink);

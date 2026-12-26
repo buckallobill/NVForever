@@ -1325,6 +1325,12 @@ Asked under #6538 Part 2 (your ruling of 2026-12-22, #9668). Nothing below is bu
   explosion event (grass fires, #9734); premade characters handed over as data
   (#9735). Say which of these you want built and each gets its design first.
 
+- **Code Mods 0.4, moving interiors.** Approve the separate `world.walk` permission for
+  walking inside a moving rig? [documented: `docs/codemods/api-0.4.md`, “Walking on an
+  owned rig”] It lets an approved gameplay mod carry this machine's player, including a
+  guest, and transfer velocity on exit. Recommend keeping this separate from adding
+  obstacles with `world.collide`.
+
 ## Launcher: the mod list on the game's command line (2026-12-10)
 
 Not a gameplay decision. The launcher gives the game its mod list as one `--mod-layer

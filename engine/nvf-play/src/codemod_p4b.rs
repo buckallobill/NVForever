@@ -1616,7 +1616,8 @@ fn share_players(
 ) {
     let mut players = BTreeMap::new();
     if let Some(t) = tables.as_deref().filter(|t| t.on) {
-        for (&peer, _) in t.names.iter().filter(|&(&peer, _)| peer != 0) {
+        // On a guest, peer zero is the host's drawn puppet too.
+        for &peer in t.names.keys().filter(|&&peer| peer != 0 || !t.host) {
             players.insert(peer, crate::coop_downed::PUPPET_BASE + u32::from(peer));
         }
         players.extend(t.actors.iter().map(|(&peer, &actor)| (peer, actor)));
@@ -1732,6 +1733,21 @@ mod tests {
 
     fn owner(id: &str) -> OwnerScope {
         OwnerScope::new(SessionEpoch(1), id, InstanceGeneration(1), TierKind::Gameplay)
+    }
+
+    #[test]
+    fn a_guest_can_declare_the_host_as_a_rider() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.insert_resource(Phase4bBridge::new());
+        let mut tables = crate::coop_tables::Tables { on: true, me: Some(2), ..default() };
+        tables.names.insert(0, "Host".into());
+        world.insert_resource(tables);
+        world.run_system_once(share_players).unwrap();
+        assert_eq!(world.resource::<Phase4bBridge>().player_actor(0), Some(crate::coop_downed::PUPPET_BASE));
+        world.resource_mut::<crate::coop_tables::Tables>().host = true;
+        world.run_system_once(share_players).unwrap();
+        assert_eq!(world.resource::<Phase4bBridge>().player_actor(0), None);
     }
 
     #[test]

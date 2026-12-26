@@ -53,6 +53,33 @@ impl BlockStatus {
 }
 
 impl NifFile {
+    /// Strict, sized container for untrusted rigid assets. Bound strings before
+    /// copying a type name for each block or resolving node string indices.
+    pub fn parse_rigid(data: &[u8]) -> Result<Self, NifError> {
+        let mut c = Cursor::new(data);
+        let header = Header::parse(&mut c)?;
+        if header.version != crate::header::V20_2_0_7 || header.user_version != 11
+            || !(14..=34).contains(&header.bs_version())
+        {
+            return Err(NifError::Invalid("expected Fallout 20.2.0.7 / 11 / 14..34 NIF".into()));
+        }
+        if header.num_blocks > 4096 || header.block_types.len() > 512
+            || header.block_types.iter().any(|s| s.0.len() > 128)
+            || header.strings.iter().flatten().any(|s| s.0.len() > 512)
+            || header.strings.as_ref().is_some_and(|v| v.len() > 8192)
+        {
+            return Err(NifError::Invalid("NIF exceeds rigid block or string limits".into()));
+        }
+        let sizes = header.block_sizes.as_deref().ok_or_else(|| NifError::Invalid("missing block sizes".into()))?;
+        let (blocks, footer, end) = split_by_table(data, &header, c.pos, sizes)?;
+        if !footer_ends_file(&footer, end, data.len(), header.num_blocks)
+            || footer.roots.is_empty() || footer.roots.len() > 512
+        {
+            return Err(NifError::Invalid("invalid NIF roots or size table".into()));
+        }
+        Ok(Self { header, blocks, footer, trailing: 0, header_len: c.pos, size_table_ignored: false })
+    }
+
     /// Parse the container. Files without a block-size table (before 20.2.0.5) can only
     /// be split by decoding every block, so they need a schema. A file whose table does not
     /// end at a footer that ends the file, with roots among its blocks, is split the same

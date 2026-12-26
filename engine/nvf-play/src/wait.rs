@@ -537,7 +537,7 @@ fn open(
     paused: Res<Paused>,
     seat: Res<PlayerSeat>,
     mut sim: ResMut<SimState>,
-    (words, refusals): (Res<Words>, Res<RefusalWords>),
+    (words, refusals, spaces): (Res<Words>, Res<RefusalWords>, Option<Res<crate::codemod_p2d::Phase2dBridge>>),
     mut stats: ResMut<WaitStats>,
     mut script: Option<ResMut<ScriptState>>,
     (locks, crossing, idle_hold): crate::seamless::fade::LockSources,
@@ -546,6 +546,13 @@ fn open(
 ) {
     // One menu a frame: the last request stands.
     let Some(asked) = requests.read().last().copied() else { return };
+    if spaces.as_deref().is_some_and(|b| b.walking_active()) {
+        stats.turned_down[Refusal::InVehicle as usize] += 1;
+        if let Some(c) = corner.as_deref_mut() {
+            c.push(crate::script_events::Note { text: refusals.line(Refusal::InVehicle, false).into(), ..Default::default() });
+        }
+        return;
+    }
     let by_script = asked.sleep.is_some();
     if !by_script && locks.is_some_and(|l| l.pipboy) {
         // The crossing's own hold (`seamless::fade::HELD`) is not a script's lock (#5771).

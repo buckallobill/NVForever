@@ -1552,7 +1552,7 @@ impl ScopeState {
                         }
                         if let Some(host) = &self.phase2d {
                             match &command {
-                                Phase3eCommand::SpawnSkinnedRig {token,spec} => host.capture_rig(*token,spec.pos,spec.rot,spec.scale),
+                                Phase3eCommand::SpawnSkinnedRig {token,spec,..} => host.capture_rig(*token,spec.pos,spec.rot,spec.scale),
                                 Phase3eCommand::DestroySkinnedRig {token} => host.forget_rig(*token),
                                 _ => {}
                             }
@@ -2182,7 +2182,7 @@ impl ScopeState {
             for action in &tx.actions {
                 let ScopeAction::Phase3e { command, .. } = action else { continue };
                 match command {
-                    Phase3eCommand::SpawnSkinnedRig { token: t, spec } if *t == token => {
+                    Phase3eCommand::SpawnSkinnedRig { token: t, spec, .. } if *t == token => {
                         registry = Some(ChainRegistry { path: spec.asset_path.clone(), ..Default::default() });
                     }
                     Phase3eCommand::RigChain { token: t, id, change } if *t == token => {

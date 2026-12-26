@@ -23,6 +23,66 @@ const MAX_SPEED_KMH: f32 = 500.0;
 const PARTS: u8 = 12;
 const RIDER_WEIGHT: u8 = 13;
 const THROW: u8 = 14;
+// Host-only adjunct to ATTACHMENT. Older peers still get the complete world pose.
+const RIG_SEAT: u8 = 15;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RigSeat {
+    pub owner: String,
+    pub bone: Option<String>,
+    pub offset: [f32; 3],
+    pub turn: [f32; 4],
+}
+
+/// Reliable and ordered after the actor's ordinary attachment. Never creates a seat.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeatBinding {
+    pub space: u32,
+    pub actor: u32,
+    pub peer: Option<u8>,
+    pub socket: Option<RigSeat>,
+}
+
+impl SeatBinding {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = W::default();
+        w.u8(RIG_SEAT).u32(self.space).u32(self.actor).u8(self.peer.unwrap_or(NO_PEER));
+        if let Some(s) = &self.socket {
+            // Never truncate an identifier into another mod's name.
+            if !s.owner.is_empty() && s.owner.len() <= 255 && s.bone.as_ref().is_none_or(|b| (1..=128).contains(&b.len())) {
+                w.str(&s.owner).str(s.bone.as_deref().unwrap_or_default());
+                for x in s.offset.into_iter().chain(s.turn) { w.f32(x); }
+            }
+        }
+        w.0
+    }
+
+    pub fn decode(blob: &[u8]) -> Option<Self> {
+        let mut r = R(blob);
+        if r.u8()? != RIG_SEAT { return None; }
+        let space = r.u32()?;
+        let actor = r.u32()?;
+        let peer = r.u8()?;
+        if actor == 0 { return None; }
+        let socket = if r.done() {
+            None
+        } else {
+            let owner = std::str::from_utf8(r.bytes()?).ok()?;
+            let bone = std::str::from_utf8(r.bytes()?).ok()?;
+            let offset = [r.f32()?, r.f32()?, r.f32()?];
+            let turn = [r.f32()?, r.f32()?, r.f32()?, r.f32()?];
+            if !r.done() || owner.is_empty() || bone.len() > 128
+                || offset.iter().any(|x| x.abs() > 100_000.) || !valid_quat(turn) {
+                return None;
+            }
+            Some(RigSeat {
+                owner: owner.into(), bone: (!bone.is_empty()).then(|| bone.into()), offset, turn,
+            })
+        };
+        Some(Self { space, actor, peer: (peer != NO_PEER).then_some(peer), socket })
+    }
+}
+
 /// [`Msg::Throw`]'s `peer` for someone who is no player.
 pub const NO_PEER: u8 = u8::MAX;
 /// The most wheels a vehicle has.
@@ -504,6 +564,30 @@ impl Msg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rig_seat_adds_no_local_handle_and_cannot_grant_a_seat() {
+        let mut binding = SeatBinding {
+            space: 3, actor: 20, peer: Some(0),
+            socket: Some(RigSeat {
+                owner: "mount".into(), bone: Some("Saddle".into()),
+                offset: [0., -11., 26.], turn: [0., 0., 1., 0.],
+            }),
+        };
+        let bytes = binding.encode();
+        assert_eq!(SeatBinding::decode(&bytes), Some(binding.clone()));
+        assert_eq!(Msg::decode(&bytes), None);
+        assert!(SeatBinding::decode(&bytes[..bytes.len() - 1]).is_none());
+        let mut bad = bytes;
+        bad.push(0);
+        assert!(SeatBinding::decode(&bad).is_none());
+        binding.socket.as_mut().unwrap().turn = [0.; 4];
+        assert!(SeatBinding::decode(&binding.encode()).is_none());
+        binding.socket.as_mut().unwrap().bone = Some(String::new());
+        assert!(SeatBinding::decode(&binding.encode()).unwrap().socket.is_none());
+        binding.socket = None;
+        assert_eq!(SeatBinding::decode(&binding.encode()), Some(binding));
+    }
 
     fn car_parts() -> PartsWire {
         PartsWire::new(-1.0, (0..4).map(|i| WheelMotion {

@@ -299,6 +299,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
         "Open authored modal dialogue scenes with choices and voice lip-sync",
         &["dialogue-v04"],
     ),
+    v04("world.walk", "Carry your player in a moving collision space", &["moving-spaces"]),
 ];
 
 /// Whether a permission token belongs to the compiled-Wasm-only 0.4 motion tier.
@@ -455,6 +456,7 @@ const V04_GATED: &[&str] = &[
     "container-rules",
     "limp-bodies",
     "local-rig-colliders",
+    "moving-spaces",
 ];
 
 /// How preflight treats one `nvforever:api/<interface>@<version>` import.
@@ -659,6 +661,7 @@ pub(crate) fn import_any_permissions(
             _ => &["anim.rig"],
         },
         "dialogue-v04" => &["dialogue.scene"],
+        "moving-spaces" => &["world.walk"],
         "events-v04" => &["events"],
         _ => &[],
     }
@@ -697,6 +700,13 @@ mod tests {
             assert_eq!(import_rule(ApiVersion::V04, (0, 4, 0), interface).unwrap(), ImportRule::Gated);
             assert_eq!(import_permission(interface, None), Some("anim.rig"));
         }
+    }
+
+    #[test]
+    fn moving_space_is_a_separate_permission() {
+        assert!(validate_permission(ApiVersion::V031, "world.walk").is_err());
+        validate_permission(ApiVersion::V04, "world.walk").unwrap();
+        assert_eq!(import_permission("moving-spaces", None), Some("world.walk"));
     }
 
     #[test]
@@ -799,6 +809,7 @@ mod tests {
                 "net.localhost",
                 "net.http",
                 "dialogue.scene",
+                "world.walk",
             ]
         );
         let mut unique: Vec<_> = CAPABILITIES.iter().map(|c| c.token).collect();

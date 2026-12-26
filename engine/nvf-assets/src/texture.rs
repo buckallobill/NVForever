@@ -190,6 +190,21 @@ impl TextureCache {
     }
 }
 
+/// A private DDS follows the same role, mip and BC rules as a game texture.
+pub(crate) fn rig_dds(
+    bytes: &[u8], usage: TextureUsage, cube: bool, formats: Option<&CompressedImageFormatSupport>,
+) -> Result<(Image, bool), String> {
+    let dds = Dds::parse(bytes).map_err(|e| e.to_string())?;
+    if !(1..=4096).contains(&dds.header.width) || !(1..=4096).contains(&dds.header.height)
+        || (cube && dds.header.width.max(dds.header.height) > 1024)
+    {
+        return Err("package DDS size out of range".into());
+    }
+    let bc = formats.is_none_or(|f| f.0.contains(CompressedImageFormats::BC));
+    let d = decode(bytes, cube, usage, bc, LevelsOut::Setting(mip_skip()))?;
+    Ok((d.image, d.lacks_alpha))
+}
+
 /// Decode a bounded DDS texture payload into tightly packed RGBA8 pixels for
 /// Code Mods 0.4 `vfx-render-v04` / `codemod_gltf`.
 pub fn decode_dds_rgba8(bytes: &[u8], max_dim: u32) -> Result<(u32, u32, Vec<u8>), String> {
@@ -1139,7 +1154,7 @@ fn texture_failed(failures: &mut Vec<String>, key: &str, error: &str) {
 }
 
 /// A requested path and whether it asks for a cube map ([`cube_path`]).
-fn split_cube(raw_path: &str) -> (&str, bool) {
+pub(crate) fn split_cube(raw_path: &str) -> (&str, bool) {
     raw_path.strip_suffix(CUBE_KEY).map_or((raw_path, false), |p| (p, true))
 }
 
@@ -2909,6 +2924,17 @@ mod tests {
         put(&mut b, 108, 0x1000);
         b.extend_from_slice(payload);
         b
+    }
+
+    #[test]
+    fn private_rig_dds_enforces_dimensions_before_decoding() {
+        let image = dds(b"DXT1", 4, 4, &[0; 8]);
+        assert!(rig_dds(&image, TextureUsage::Color, false, None).is_ok());
+        for (width, cube) in [(4097, false), (1025, true)] {
+            let bytes = dds(b"DXT1", width, 4, &[]);
+            assert!(rig_dds(&bytes, TextureUsage::Color, cube, None).is_err());
+        }
+        assert!(rig_dds(&image[..70], TextureUsage::Normal, false, None).is_err());
     }
 
     /// A DXT5 block with every texel at alpha `a` (endpoints a and a, index 0).

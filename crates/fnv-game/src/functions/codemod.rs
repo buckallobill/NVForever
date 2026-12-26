@@ -237,6 +237,30 @@ impl Game<'_> {
         if let Err(error) = validate_extender_numbers(&self.data.table, &name, args) {
             return Some(Err(error));
         }
+        // A ready square can have no LAND. A script must still check for support.
+        if name == "getcollisionready" {
+            let [XVal::Num(x), XVal::Num(y), XVal::Num(margin)] = args else {
+                return Some(Err("GetCollisionReady takes x y margin".into()));
+            };
+            if subject.is_some() || !(*x as f32).is_finite() || !(*y as f32).is_finite()
+                || !(0.0..=4096.0).contains(margin)
+            {
+                return Some(Err("GetCollisionReady needs finite coordinates, margin 0..4096 and no target".into()));
+            }
+            let ready = crate::phys_ask::collision_ready([*x as f32, *y as f32], *margin as f32);
+            return Some(Ok(XVal::Num(f64::from(u8::from(ready)))));
+        }
+        // Relative to the local player, for one streaming pass. No world or remote target.
+        if name == "requestcollisionahead" {
+            let [XVal::Num(dx), XVal::Num(dy)] = args else {
+                return Some(Err("RequestCollisionAhead takes dx dy".into()));
+            };
+            if subject.is_some() || !(0.0..=8192.0).contains(&dx.hypot(*dy)) {
+                return Some(Err("RequestCollisionAhead needs a finite offset within 8192 units and no target".into()));
+            }
+            let queued = crate::phys_ask::request_collision_ahead([*dx as f32, *dy as f32]);
+            return Some(Ok(XVal::Num(f64::from(u8::from(queued)))));
+        }
         if let Some(result) = self.player_view_call(&name, args) {
             return Some(result);
         }

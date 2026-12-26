@@ -142,6 +142,16 @@ impl State {
             }
         }
     }
+    /// A local mod can name its replica with set_rider even when travel is disabled.
+    /// Two declarations during a handoff are ambiguous. Never guess by distance.
+    pub(super) fn declared_rig(&self, actor: u32, owner: &str) -> Option<(OwnerScope, HandleToken)> {
+        let mut found = self.policies.iter().filter(|(_, p)| {
+            p.owner.mod_id.as_ref() == owner && matches!(p.riders.get(&actor), Some(Attachment::Declared(_)))
+        });
+        let (&token, policy) = found.next()?;
+        (found.next().is_none() && !self.frozen(token)).then(|| (policy.owner.clone(), token))
+    }
+
     pub(super) fn local_rider(&self, t: HandleToken) -> bool {
         self.policies
             .get(&t)

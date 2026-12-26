@@ -319,6 +319,31 @@ fn fixture() -> (fnv_sim::FormStore, fnv_sim::RefTable, GameData) {
     (forms, refs, data)
 }
 
+#[test]
+fn collision_ready_validates_the_footprint_and_fails_closed_without_physics() {
+    use fnv_script::vm::XVal;
+    let (forms, refs, data) = fixture();
+    let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
+    let ctx = crate::functions::Ctx { unit: "t".into(), opcode: 0, on: None, self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+    let mut call = |args: &[XVal]| g.invoke_gameplay_extender("GetCollisionReady", &ctx, args);
+    assert_eq!(call(&[-50.0, 4.0, 4096.0].map(XVal::Num)), Some(Ok(XVal::Num(0.0))));
+    struct Live;
+    impl crate::phys_ask::PhysAsk for Live {
+        fn view(&self, _: fnv_sim::FormId) -> Option<crate::ext_state::nvse_jip13::PhysView> {
+            None
+        }
+        fn collision_ready(&self, xy: [f32; 2], margin: f32) -> bool {
+            xy == [-50., 4.] && margin == 4096.
+        }
+    }
+    let result = crate::phys_ask::with_phys(&Live, || call(&[-50., 4., 4096.].map(XVal::Num)));
+    assert_eq!(result, Some(Ok(XVal::Num(1.0))));
+    assert!(matches!(call(&[]), Some(Err(_))));
+    for bad in [[f64::NAN, 0., 0.], [0., f64::MAX, 0.], [0., 0., -1.], [0., 0., 4097.]] {
+        assert!(matches!(call(&bad.map(XVal::Num)), Some(Err(_))));
+    }
+}
+
 /// A code mod's `camera.set_pov` goes through `script.call`: ToggleFirstPerson files the same
 /// view request the NVSE function does, and a bad argument is an error that files nothing.
 #[test]
@@ -382,6 +407,31 @@ fn a_code_mod_camera_ease_files_the_move() {
     assert_eq!(g.invoke_gameplay_extender("SetRideRider", &ctx, &[XVal::Num(-4.0)]), Some(Ok(XVal::from_value(Value::ZERO))));
     assert_eq!(g.gaps.ride_rider_request, Some([-4.0, 0.0, 1.0]));
     assert!(matches!(g.invoke_gameplay_extender("SetRideRider", &ctx, &[XVal::Num(4.0), XVal::Num(-1.0)]), Some(Err(_))));
+}
+
+#[test]
+fn collision_hint_rejects_remote_points_and_invalid_numbers() {
+    use fnv_script::vm::XVal;
+    let (forms, refs, data) = fixture();
+    let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
+    let ctx = crate::functions::Ctx { unit: "t".into(), opcode: 0, on: None, self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+    let mut call = |args: &[XVal]| g.invoke_gameplay_extender("RequestCollisionAhead", &ctx, args);
+    assert_eq!(call(&[-8192., 0.].map(XVal::Num)), Some(Ok(XVal::Num(0.0))));
+    struct Live;
+    impl crate::phys_ask::PhysAsk for Live {
+        fn view(&self, _: fnv_sim::FormId) -> Option<crate::ext_state::nvse_jip13::PhysView> {
+            None
+        }
+        fn request_collision_ahead(&self, offset: [f32; 2]) -> bool {
+            offset == [-8192., 0.]
+        }
+    }
+    let result = crate::phys_ask::with_phys(&Live, || call(&[-8192., 0.].map(XVal::Num)));
+    assert_eq!(result, Some(Ok(XVal::Num(1.0))));
+    assert!(matches!(call(&[XVal::Num(1.)]), Some(Err(_))));
+    for bad in [[f64::INFINITY, 0.], [0., f64::NAN], [6000., 6000.]] {
+        assert!(matches!(call(&bad.map(XVal::Num)), Some(Err(_))));
+    }
 }
 
 /// A code mod's StopIdle ends the actor's idle and drops one still asked for; without an

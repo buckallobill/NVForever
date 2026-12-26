@@ -29,6 +29,7 @@ pub enum Phase3eEngineOp {
         owner: OwnerScope,
         token: HandleToken,
         spec: SkinnedRigSpec,
+        nif: Option<fnv_codemod::phase3e::NifSelection>,
     },
     SetRigTransform {
         owner: OwnerScope,
@@ -284,12 +285,13 @@ impl Phase3eHost for Phase3eBridge {
         for action in actions {
             match action {
                 Phase3eAction::Command { owner, command } => match command {
-                    Phase3eCommand::SpawnSkinnedRig { token, spec } => {
+                    Phase3eCommand::SpawnSkinnedRig { token, spec, nif } => {
                         inner
                             .rigs
                             .insert((owner.clone(), *token), spec.asset_path.clone());
                         inner.engine_ops.push(Phase3eEngineOp::SpawnSkinnedRig {
                             owner: owner.clone(),
+                            nif: nif.clone(),
                             token: *token,
                             spec: spec.clone(),
                         });

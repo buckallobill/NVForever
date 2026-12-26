@@ -760,6 +760,20 @@ fn refusal(f: Facts, leaving: bool) -> Option<String> {
     }
 }
 
+// Neither a local collision room nor a transient rig is restored with a save.
+// A guest saving their preserved solo world never writes the shared position.
+fn transient_ride(world: &World) -> Option<String> {
+    if world.get_resource::<SoloBase>().is_some_and(|base| base.0.is_some()) {
+        return None;
+    }
+    if world.get_resource::<crate::codemod_p2d::Phase2dBridge>().is_some_and(|b| b.walking_active()) {
+        return Some("leave the moving space first".into());
+    }
+    world.get_resource::<crate::furniture::PlayerSeat>()
+        .filter(|seat| seat.attached && seat.off_ground())
+        .map(|_| "land before saving this ride".into())
+}
+
 /// Why saving is not allowed now, if it is not.
 pub fn not_now(world: &World) -> Option<String> {
     let st = world.get_resource::<ScriptState>()?;
@@ -789,7 +803,7 @@ pub fn not_now(world: &World) -> Option<String> {
         menu: !over_pipboy && world.get_resource::<crate::menu::ActiveMenu>().is_some_and(|m| m.0.is_some()),
     };
     let leaving = world.contains_resource::<LeaveSave>();
-    refusal(facts, leaving).or_else(|| {
+    refusal(facts, leaving).or_else(|| transient_ride(world)).or_else(|| {
         // A leaving guest is not held up: losing its save costs more than the wait saves.
         (!leaving
             && world.get_resource::<crate::coop_vehicles::CoopVehicles>()
@@ -862,6 +876,7 @@ pub fn plugin_list(d: &crate::PlayData) -> Vec<PluginEntry> {
 /// A followed save taken now, at quit or load, for [`flush_on_exit`] to write
 /// (`coop_progress`).
 pub(crate) fn save_now_for_exit(world: &mut World, r: &SaveRequest) -> Result<(), String> {
+    if let Some(why) = transient_ride(world) { return Err(why); }
     save_now(world, r)
 }
 
@@ -2044,6 +2059,19 @@ mod lambda_remap_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saving_an_airborne_attachment_waits_for_landing() {
+        use crate::furniture::PlayerSeat;
+        let mut world = World::new();
+        assert!(transient_ride(&world).is_none());
+        world.insert_resource(PlayerSeat { seated: true, told_aloft: true, ..default() });
+        assert!(transient_ride(&world).is_none());
+        world.resource_mut::<PlayerSeat>().attached = true;
+        assert!(transient_ride(&world).is_some());
+        world.resource_mut::<PlayerSeat>().told_aloft = false;
+        assert!(transient_ride(&world).is_none());
+    }
 
     fn engine_with_found(ids: &[u32]) -> EngineSnapshot {
         let mut e = EngineSnapshot::default();

@@ -79,6 +79,7 @@ impl ObjectBackend for StreamBackend {
                         command: Phase3eCommand::SpawnSkinnedRig {
                             token,
                             spec: spec.clone(),
+                            nif: None,
                         },
                     }]);
                     return Some(token);

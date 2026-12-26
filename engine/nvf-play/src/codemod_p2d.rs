@@ -18,6 +18,7 @@ use fnv_codemod::phase2d::{ObjectBackend, ObjectSpec, StreamAction};
 mod attachments;
 pub mod rig_box;
 mod rig_collision;
+mod moving;
 mod part_draw;
 mod surfaces;
 pub use surfaces::SurfaceBridge;
@@ -576,6 +577,7 @@ struct Phase2dState {
     rig_collision: rig_collision::Registry,
     /// The rigs only this machine's own player bumps into, on the host and on a guest.
     local_rig_collision: rig_collision::Registry,
+    walking: Option<Box<moving::Space>>,
     native_view: Option<(u32, NativeRideView)>,
     mesh: mesh_mounts::Seats,
     doors: doors::State,
@@ -903,6 +905,7 @@ impl Phase2dState {
                     }
                 }
             }
+            Phase2dCommand::Space { token, edit } => moving::edit(&mut self.walking, owner, token, edit),
             Phase2dCommand::RigColliders { token, spec, local } => {
                 if local {
                     self.local_rig_collision.edit(owner, token, spec);
@@ -1269,6 +1272,7 @@ impl Phase2dState {
                     if self.attachments.active() { self.attachments.release(tok); }
                     if self.rig_collision.active() { self.rig_collision.release(tok); }
                     if self.local_rig_collision.active() { self.local_rig_collision.release(tok); }
+                    if let Some(w) = self.walking.as_mut().filter(|w| w.token == tok) { w.abort(); }
                     if self.surfaces.active() { self.surfaces.release(tok); }
                     self.mesh.release(tok);
                     if let Some(b) = self.bindings.remove(&tok) {
@@ -1301,6 +1305,7 @@ impl Phase2dState {
                 self.attachments.retire(&owner);
                 self.rig_collision.retire(&owner);
                 self.local_rig_collision.retire(&owner);
+                if let Some(w) = self.walking.as_mut().filter(|w| w.owner == owner) { w.abort(); }
                 self.surfaces.retire(&owner);
                 self.mesh.retire(&owner);
                 Arc::make_mut(&mut self.body_props).retain(|_, body| body.owner != owner);
@@ -1373,7 +1378,8 @@ impl Phase2dBridge {
             | (u8::from(!st.coop_guest_mode && st.rig_collision.active()) << 1)
             | (u8::from(st.attachments.smoothing()) << 2)
             | (u8::from(st.surfaces.active()) << 3)
-            | (u8::from(st.local_rig_collision.active()) << 4);
+            | (u8::from(st.local_rig_collision.active()) << 4)
+            | (u8::from(st.walking.is_some()) << 5);
         if self.inner.active.load(std::sync::atomic::Ordering::Relaxed) != flags {
             self.inner.active.store(flags, std::sync::atomic::Ordering::Release);
         }
@@ -1772,6 +1778,7 @@ impl Phase2dBridge {
             let own = std::mem::replace(&mut st.own_at_join, next);
             st.coop_guest_mode = guest;
             st.surfaces.set_guest(guest);
+            if let Some(w) = st.walking.as_mut() { w.abort(); }
             self.publish_activity(&st);
             st.mesh = default();
             st.doors.worlds.clear();
@@ -2553,6 +2560,7 @@ impl Phase2dBridge {
         st.attachments.reset();
         st.rig_collision = Default::default();
         st.local_rig_collision = Default::default();
+        st.walking = None;
         self.publish_activity(&st);
         let active_joints: Vec<HandleToken> = st.joints.keys().copied().collect();
         for jtok in active_joints {
@@ -2773,6 +2781,10 @@ impl Phase2dHost for Phase2dBridge {
         if local { st.local_rig_collision.tokens(owner) } else { st.rig_collision.tokens(owner) }
     }
 
+    fn space_state(&self, owner: &OwnerScope, token: HandleToken) -> Option<fnv_codemod::phase2d::Walker> {
+        self.lock().walking.as_ref().filter(|w| &w.owner == owner && w.token == token)?.snapshot()
+    }
+
     fn attachment_authority(&self) -> bool { !self.lock().coop_guest_mode }
 
     fn take_attachment_events(&self, owner: &OwnerScope) -> Vec<AttachmentEvent> {
@@ -2912,6 +2924,7 @@ impl Phase2dHost for Phase2dBridge {
                 Phase2dAction::Command { owner, command } => {
                     st.apply_command(owner.clone(), command.clone());
                     if matches!(command, Phase2dCommand::AttachActor { .. }
+                        | Phase2dCommand::Space { .. }
                         | Phase2dCommand::RigColliders { .. } | Phase2dCommand::Surface { .. })
                     {
                         self.publish_activity(&st);

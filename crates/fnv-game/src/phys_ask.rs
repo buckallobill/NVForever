@@ -13,9 +13,19 @@ use std::cell::Cell;
 
 /// What the engine answers.
 pub trait PhysAsk {
+    /// Offer a local horizontal streaming offset for the next pass only.
+    fn request_collision_ahead(&self, _offset: [f32; 2]) -> bool {
+        false
+    }
+
     /// `r`'s physics now, as the engine tells it each frame (`Game::set_phys_view`);
     /// `None` when it is not in the physics world.
     fn view(&self, r: FormId) -> Option<PhysView>;
+
+    /// All physics cells touching the horizontal square are installed.
+    fn collision_ready(&self, _xy: [f32; 2], _margin: f32) -> bool {
+        false
+    }
 
     /// `r`'s character velocity now (game units per second, world axes, a pending
     /// `SetActorVelocity` override laid over it); `None` when `r` has no character in the
@@ -72,6 +82,15 @@ pub fn view(r: FormId) -> Option<Option<PhysView>> {
     })
 }
 
+/// Fail closed outside a live physics loan. Never request a load.
+pub(crate) fn collision_ready(xy: [f32; 2], margin: f32) -> bool {
+    lent().is_some_and(|p| {
+        // SAFETY: as in `view`, the answerer is used only during the loan.
+        let a = unsafe { &*p };
+        a.collision_ready(xy, margin)
+    })
+}
+
 /// The lent answerer's character velocity of `r`: `None` without an answerer,
 /// `Some(None)` when `r` has no character.
 pub fn velocity(r: FormId) -> Option<Option<[f32; 3]>> {
@@ -79,6 +98,15 @@ pub fn velocity(r: FormId) -> Option<Option<[f32; 3]>> {
         // SAFETY: as in `view`.
         let a = unsafe { &*p };
         a.velocity(r)
+    })
+}
+
+/// Acknowledges the hint, never the presence of collision.
+pub(crate) fn request_collision_ahead(offset: [f32; 2]) -> bool {
+    lent().is_some_and(|p| {
+        // SAFETY: as in `view`, the answerer is used only during the loan.
+        let a = unsafe { &*p };
+        a.request_collision_ahead(offset)
     })
 }
 

@@ -331,6 +331,7 @@ pub fn answer(
     limbs: Option<Res<crate::combat::PlayerLimbs>>,
     mates: Option<Res<crate::coop_mates::SocialMates>>,
     seat: Option<Res<crate::furniture::PlayerSeat>>,
+    spaces: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
 ) {
     let Some(&FastTravelAsk(marker)) = asks.read().last() else { return };
     let Some(mut st) = state else { return };
@@ -392,7 +393,8 @@ pub fn answer(
         place,
         // In water the player is not falling [hypothesis].
         in_air: player.is_some_and(|c| !c.grounded && !c.swimming),
-        moving: seat.as_deref().is_some_and(|s| s.riding() && s.speed > TRAVEL_SPEED),
+        moving: spaces.as_deref().is_some_and(|b| b.walking_active())
+            || seat.as_deref().is_some_and(|s| s.riding() && s.speed > TRAVEL_SPEED),
         combat: cues.is_some_and(|c| c.combat),
         hostiles_near: hostile.is_some(),
         encumbered,

@@ -302,6 +302,9 @@ fn inherited_anim_ik_has_no_chain_or_joint_calls_before_v04() {
             Some(r#"
 function on_init()
     assert(type(anim_ik.spawn_skinned_rig) == "function")
+    assert(anim_ik.spawn_nif_rig == nil)
+    assert(not rig_collision or (not rig_collision.enter_space and not rig_collision.drive_space
+        and not rig_collision.space_state and not rig_collision.leave_space))
     assert(anim_ik.set_rig_chain == nil)
     assert(anim_ik.drive_rig_chain == nil)
     assert(anim_ik.clear_rig_chain == nil)
@@ -473,6 +476,67 @@ function-prefix = "Chains_"
         let msg = format!("{err:#}");
         assert!(!msg.contains("requires api"), "api 0.4 wrongly refused: {msg}");
     }
+}
+
+#[test]
+fn nif_spawn_uses_the_same_owned_token_and_refuses_bad_inputs_before_minting() {
+    let tmp = tempdir().unwrap();
+    let pkg = write_p5_package(tmp.path(), "rigid", "0.4", r#""anim.rig""#, GuestKind::Luau,
+        Some(r#"
+function on_init()
+    local zero = {x=0,y=0,z=0}
+    local function rejected(path, joints, scale)
+        local h, err = anim_ik.spawn_nif_rig({asset_path=path, joints=joints, pos=zero, scale=scale})
+        assert(h == nil and err and err.message)
+    end
+    for _,path in ipairs({"../x.nif","assets/../x.nif","meshes/./x.nif","meshes//x.nif","/meshes/x.nif",
+        "C:/x.nif","assets/x.nif:other.nif","meshes\\x.nif","textures/x.nif","meshes/x.glb"}) do
+        rejected(path)
+    end
+    rejected("meshes/a.nif", {"Arm","arm"})
+    rejected("meshes/a.nif", {""})
+    rejected("meshes/a.nif", nil, 0)
+    local many = {}
+    for i=1,129 do many[i]="J"..i end
+    rejected("meshes/a.nif", many)
+    local r = assert(anim_ik.spawn_nif_rig({
+        asset_path="meshes/demo.nif", root_node="Body", joints={"Arm"}, pos=zero,
+    }))
+    assert(anim_ik.set_rig_transform(r,zero,{x=0,y=0,z=0,w=1},1))
+    assert(anim_ik.set_rig_joint_override(r,"Arm",{x=0,y=0,z=10},zero,1))
+    assert(anim_ik.tie_rig_joint(r,"Arm",{actor=0x14,bone="Hand"}))
+    assert(anim_ik.destroy_skinned_rig(r))
+    assert(anim_ik.spawn_nif_rig({asset_path="assets/room.nif",pos=zero}))
+end
+"#));
+    let (_, rec, _) = run_pkg(tmp.path(), pkg);
+    let cmds = rec.commands();
+    let [Phase3eCommand::SpawnSkinnedRig { token, spec, nif: Some(nif) },
+         Phase3eCommand::SetRigTransform { token: moved, .. },
+         Phase3eCommand::SetRigJointOverride { token: posed, .. },
+         Phase3eCommand::TieRigJoint { token: tied, .. },
+         Phase3eCommand::DestroySkinnedRig { token: gone },
+         Phase3eCommand::SpawnSkinnedRig { spec: room, nif: Some(private), .. }] = cmds.as_slice()
+    else { panic!("{cmds:?}") };
+    assert!([moved, posed, tied, gone].iter().all(|&t| t == token));
+    assert_eq!(spec.asset_path, "meshes/demo.nif");
+    assert_eq!(nif.root_node.as_deref(), Some("Body"));
+    assert_eq!(nif.joints.as_ref().unwrap(), &["Arm"]);
+    assert_eq!(room.asset_path, "assets/room.nif");
+    assert!(private.root_node.is_none() && private.joints.is_none());
+}
+
+#[test]
+fn nif_needs_anim_rig() {
+    let tmp = tempdir().unwrap();
+    let pkg = write_p5_package(tmp.path(), "rigid", "0.4", "", GuestKind::Luau, Some(r#"
+function on_init()
+    local h, e = anim_ik.spawn_nif_rig({asset_path="meshes/demo.nif", pos={x=0,y=0,z=0}})
+    assert(h == nil and e.code == "denied")
+end
+"#));
+    let (_, rec, _) = run_pkg(tmp.path(), pkg);
+    assert!(rec.commands().is_empty());
 }
 
 #[test]

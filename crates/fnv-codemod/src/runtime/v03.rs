@@ -1839,6 +1839,30 @@ pub(super) fn parse_rig_handle(handle: anim_ik::OwnedHandle) -> Result<HandleTok
     HandleToken::new(handle.token).ok_or_else(|| invalid_arg("handle token cannot be 0"))
 }
 
+impl Data {
+    pub(super) fn queue_rig(
+        &self,
+        validated: SkinnedRigSpec,
+        nif: Option<phase3e::NifSelection>,
+    ) -> Result<anim_ik::OwnedHandle, types::Error> {
+        let token = self.mint_rig()?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        state.record_phase3e_command(
+            &owner,
+            Phase3eCommand::SpawnSkinnedRig {
+                token,
+                spec: validated,
+                nif,
+            },
+        );
+        Ok(anim_ik::OwnedHandle {
+            token: token.get(),
+            kind: anim_ik::AnimIkHandleKind::SkinnedRig,
+        })
+    }
+}
+
 impl anim_ik::Host for Data {
     fn spawn_skinned_rig(
         &mut self,
@@ -1855,20 +1879,7 @@ impl anim_ik::Host for Data {
             speed: spec.speed,
         };
         let validated = phase3e::validate_skinned_rig_spec(&domain).map_err(invalid_arg)?;
-        let token = self.mint_rig()?;
-        let owner = self.scope.owner.clone();
-        let mut state = self.scope.state();
-        state.record_phase3e_command(
-            &owner,
-            Phase3eCommand::SpawnSkinnedRig {
-                token,
-                spec: validated,
-            },
-        );
-        Ok(anim_ik::OwnedHandle {
-            token: token.get(),
-            kind: anim_ik::AnimIkHandleKind::SkinnedRig,
-        })
+        self.queue_rig(validated, None)
     }
 
     fn set_rig_transform(

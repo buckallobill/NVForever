@@ -923,6 +923,41 @@ fn install_rig_chains(lua: &Lua, aik: &Table) -> Result<()> {
 fn install_rig_joints(lua: &Lua, aik: &Table) -> Result<()> {
     use nvforever_codemod::v04::rig_joints;
 
+    aik.set("spawn_nif_rig", lua.create_function(|lua, t: Table| {
+        let rot = match t.get::<Value>("rot")? {
+            Value::Nil => Quat { x: 0., y: 0., z: 0., w: 1. },
+            v => parse_quat(&v, "rot")?,
+        };
+        let spec = rig_joints::NifRigSpec {
+            asset_path: t.get("asset_path")?,
+            root_node: opt_string(&t, "root_node")?,
+            joints: match t.get::<Value>("joints")? {
+                Value::Nil => None,
+                Value::Table(list) => {
+                    let count = list.pairs::<Value, Value>().take(129).count();
+                    let names = list.sequence_values::<Value>().take(129).map(|item| match item? {
+                        Value::String(name) => Ok(name.to_str()?.to_string()),
+                        _ => Err(Error::runtime("expected a node name in joints")),
+                    }).collect::<Result<Vec<_>>>()?;
+                    if names.len() != count {
+                        return Err(Error::runtime("joints must be a dense array"));
+                    }
+                    Some(names)
+                }
+                _ => return Err(Error::runtime("joints must be a list of node names")),
+            },
+            pos: parse_vec3(&t.get::<Value>("pos")?, "pos")?,
+            rot: nvforever_codemod::types::Quat { x: rot.x, y: rot.y, z: rot.z, w: rot.w },
+            scale: match t.get::<Value>("scale")? {
+                Value::Nil => 1.,
+                v => checked_f32(&v, "scale")?,
+            },
+        };
+        match rig_joints::spawn_nif_rig(&spec) {
+            Ok(h) => wrap_anim_ik_handle(lua, h),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
     aik.set("set_rig_drawing", lua.create_function(|lua, (handle, drawing): (Value, String)| {
         let drawing = match drawing.as_str() {
             "ahead" => rig_joints::RigDrawing::Ahead,

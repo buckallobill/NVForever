@@ -15,6 +15,12 @@ script-permissions = ["events", "script.functions", "save"]
 ```
 
 Write UTF-8 Luau/Lua (`.luau` / `.lua`) scripts.
+
+For API 0.4, [owned rigs and moving spaces](api-0.4.md#walking-on-an-owned-rig-experimental)
+use the gameplay instance. Include `anim.rig` in both permission lists for
+`anim_ik.spawn_nif_rig`. Add `world.walk` to both for `rig_collision.enter_space`,
+`drive_space`, `space_state` and `leave_space`. A successful write queues work.
+Read back membership after commit. Each peer supplies its own rig handle.
 Set `runtime = "luau"` or `runtime = "script-host"` (both select the bundled
 Luau host). List additional scripts in the order they
 should load. Use forward slashes for paths within the package. A package can list 32 scripts
