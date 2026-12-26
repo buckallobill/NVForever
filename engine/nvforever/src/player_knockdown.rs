@@ -300,6 +300,11 @@ fn watch(
     if rt.game.is_dead(me) || death.down() {
         return;
     }
+    // A second knockdown replaces a rise in Game::knock. The first ragdoll
+    // has already gone. Take the new shove now, under a new number.
+    if rt.game.coop_game && k.lying() && kd.down.as_ref().is_some_and(|d| matches!(d.phase, Phase::Rising { .. })) {
+        kd.down = None;
+    }
     if kd.down.is_none() {
         if !k.lying() {
             // Up already (a save made while getting up): nothing to show.
@@ -563,6 +568,33 @@ mod tests {
     fn down(chase: Option<(Vec2, Option<Transform>)>, phase: Phase) -> PlayerKnockdown {
         let revive = chase.is_some();
         PlayerKnockdown { down: Some(Down { was_first: true, outside: false, body: None, phase, real: 0.0, held: None, chase, face_up: None, revive }), ..default() }
+    }
+
+    #[test]
+    fn a_new_fall_during_the_getup_takes_its_own_shove() {
+        let mut script = ScriptState::over_plugins(&[]);
+        let game = &mut script.rt.as_mut().unwrap().game;
+        game.coop_game = true;
+        let me = FormId::PLAYER_REF;
+        assert!(game.knock_down(me, None, [1.0; 3]));
+        game.extra.get_mut(&me).unwrap().knocked_out.as_mut().unwrap().rising = Some(1.0);
+        assert!(game.knock_down(me, None, [2.0; 3]));
+        let mut kd = down(None, Phase::Rising { idle: None, lay: None, aligned: true, frames: 3, since: 0.0, seen: false });
+        kd.shown = 1;
+        let mut app = App::new();
+        app.insert_resource(kd)
+            .insert_resource(script)
+            .insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 64.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None })
+            .init_resource::<Time<Real>>()
+            .init_resource::<PlayerControl>()
+            .init_resource::<PlayerBody>()
+            .init_resource::<crate::death_cam::DeathCam>()
+            .init_resource::<Ragdolls>()
+            .add_message::<nvf_play::combat::ActorPush>()
+            .add_systems(Update, watch);
+        app.update();
+        assert_eq!(app.world().resource::<PlayerKnockdown>().fall_number(), Some(2));
+        assert_eq!(app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.take_shove(me), None);
     }
 
     /// Only the knockdown the duel noted is followed, from the winner's side.

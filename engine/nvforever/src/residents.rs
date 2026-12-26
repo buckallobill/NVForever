@@ -567,7 +567,7 @@ fn catch_up(from: [f32; 3], to: [f32; 3], run: f32, dt: f32) -> [f32; 3] {
 /// host's is turned from `laid` from frame to frame, so that the copy goes on turning the same
 /// way when the host's heading passes the opposite of `laid`; the short way round, taken anew
 /// each frame, would change sides there and turn it nearly half round in one frame.
-fn rise_heading(turn: &mut Option<f32>, laid: f32, host: f32, left: f32) -> f32 {
+pub(crate) fn rise_heading(turn: &mut Option<f32>, laid: f32, host: f32, left: f32) -> f32 {
     if left >= 1.0 {
         *turn = None;
         return laid;

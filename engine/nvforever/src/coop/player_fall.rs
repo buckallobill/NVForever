@@ -82,6 +82,9 @@ impl Inbox {
             What::PlayerRest { fall, .. } if peer.is_some_and(|p| !p.lost && !p.fall.needs_state && p.newest().is_some_and(|s| s.has(flag::LYING))) => fall,
             _ => return,
         };
+        if peer.is_some_and(|p| p.fall.retired == Some(fall)) {
+            return;
+        }
         self.queued.retain(|&(who, was, _, when)| at - when < acts::WAIT && (who != id || was == fall));
         if self.queued.iter().filter(|e| e.0 == id).count() < 8 {
             self.queued.push_back((id, fall, what, at));
@@ -90,6 +93,17 @@ impl Inbox {
 
     pub fn forget(&mut self, id: u8) {
         self.queued.retain(|e| e.0 != id);
+    }
+
+    /// A launch for the next fall can beat the state that ends this one.
+    /// Keep its original receipt time. A rest or further push never waits across a rise.
+    fn next_launch(current: &Fall, what: What) -> bool {
+        matches!(what, What::PlayerThrow { fall, again: false, .. }
+            if current.id.is_some_and(|old| old.process == fall.process && old.number < fall.number))
+    }
+
+    pub fn stood(&mut self, id: u8, current: &Fall) {
+        self.queued.retain(|&(who, _, what, _)| who != id || Self::next_launch(current, what));
     }
 
     pub fn deliver(&mut self, id: u8, current: &mut Fall, now: f32) {
@@ -103,6 +117,9 @@ impl Inbox {
             if current.since.is_none() {
                 return matches!(what, What::PlayerThrow { .. });
             }
+            if Self::next_launch(current, what) {
+                return true;
+            }
             current.hear(what, at);
             false
         });
@@ -114,6 +131,8 @@ pub(super) struct Fall {
     /// A ping can end loss without replacing the last lying sample.
     pub needs_state: bool,
     id: Option<FallId>,
+    /// A higher count for this fall cannot belong to the next lying spell.
+    retired: Option<FallId>,
     since: Option<(Place, f32)>,
     fell_here: bool,
     launched: bool,
@@ -141,6 +160,15 @@ impl Fall {
 
     fn hear(&mut self, what: What, now: f32) {
         let (What::PlayerThrow { fall, .. } | What::PlayerRest { fall, .. }) = what else { return };
+        if self.retired == Some(fall) {
+            return;
+        }
+        // An act from the next fall can beat the intervening stand. Never
+        // put that fall's rest or follow-up impulse on this known body.
+        if self.launched && self.id.is_some_and(|active| active != fall) {
+            self.clear_pending();
+            return;
+        }
         // A newer act supersedes pending work, never the lying state,
         // its launch deadline or the one-launch limit.
         if self.id != Some(fall) {
@@ -165,11 +193,13 @@ impl Fall {
     /// a revive also says lying, but can never inherit a throw.
     pub fn observe(&mut self, s: &PlayerState, here: Place, lying: bool, drawn: bool, now: f32) {
         if !lying || s.has(flag::DOWN) || s.loading() || s.place != here {
-            *self = default();
+            // Travel alone can hide a continuing fall. A stand or death ends it.
+            let retired = if !s.has(flag::LYING) || s.has(flag::DOWN) { self.id.or(self.retired) } else { self.retired };
+            *self = Self { retired, ..default() };
             return;
         }
         if self.since.is_none_or(|(place, _)| place != here) {
-            *self = Self { since: Some((here, now)), fell_here: drawn, ..default() };
+            *self = Self { since: Some((here, now)), fell_here: drawn, retired: self.retired, ..default() };
         }
         self.expire(s, now);
     }
@@ -214,7 +244,9 @@ impl Fall {
 
 /// After the physics world builds the body from the locally drawn bones. A
 /// further push goes through the ordinary pelvis hit path.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply(
+    real: Res<Time<Real>>,
     mut coop: ResMut<Coop>,
     mut phys: Option<ResMut<PhysState>>,
     mut ragdolls: ResMut<Ragdolls>,
@@ -243,7 +275,9 @@ pub(super) fn apply(
             p.fall.clear_pending();
             continue;
         };
-        p.fall.expire(&s, now);
+        // The rig may have waited through a pause or a long frame. Only the
+        // camera's unseen interval uses game time.
+        p.fall.expire(&s, real.elapsed_secs());
         let r = p.reference(id);
         let Some((v, ko, mut body, vis)) = p.root.and_then(|e| bodies.get_mut(e).ok()) else { continue };
         if v.0 != r || !ko.lies() || !vis.get() || !body.live {
@@ -289,11 +323,13 @@ pub(super) fn apply(
     }
 }
 
-/// The get-up starts in this screen's pose. Follow the shortest turn back.
-pub(super) fn rising(feet: [f32; 3], yaw: f32, rise: Option<([f32; 3], f32, f32)>) -> ([f32; 3], f32) {
-    let Some((laid, heading, left)) = rise else { return (feet, yaw) };
-    let turn = (heading - yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
-    (std::array::from_fn(|i| feet[i] + (laid[i] - feet[i]) * left), yaw + turn * left)
+/// Keep the turn continuous as the player's yaw crosses the opposite heading.
+pub(super) fn rising(turn: &mut Option<f32>, feet: [f32; 3], yaw: f32, rise: Option<([f32; 3], f32, f32)>) -> ([f32; 3], f32) {
+    let Some((laid, heading, left)) = rise.filter(|&(_, _, left)| left > 0.0) else {
+        *turn = None;
+        return (feet, yaw);
+    };
+    (std::array::from_fn(|i| feet[i] + (laid[i] - feet[i]) * left), crate::residents::rise_heading(turn, heading, yaw, left))
 }
 
 #[cfg(test)]
@@ -330,6 +366,7 @@ mod tests {
         let (mut world, e) = killed(false, false, false);
         let r = world.get::<crate::limbs::ActorRig>(e).unwrap().reference;
         world.init_resource::<Time>();
+        world.init_resource::<Time<Real>>();
         world.insert_resource(Location { world: 0, interior: Some(7) });
         world.entity_mut(e).insert((RefVisual(r), KnockedOut::down(Transform::IDENTITY), InheritedVisibility::HIDDEN));
         let mut p = Peer { root: Some(e), actor: Some(FormId(r)), knocked: true, ..default() };
@@ -351,6 +388,11 @@ mod tests {
         assert!(Vec3::from_array(pelvis(&world).linvel).distance(Vec3::from_array(V)) < 0.01);
         world.resource_mut::<Coop>().peers.get_mut(&1).unwrap().fall.hear(shove(true), 0.1);
         world.run_system_once(apply).unwrap();
+        world.run_system_once(apply).unwrap();
+        assert!(Vec3::from_array(pelvis(&world).linvel).distance(2.0 * Vec3::from_array(V)) < 0.01);
+        // A queued shove must time out even if simulation time never advanced.
+        world.resource_mut::<Coop>().peers.get_mut(&1).unwrap().fall.hear(shove(true), 0.2);
+        world.resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs(2));
         world.run_system_once(apply).unwrap();
         assert!(Vec3::from_array(pelvis(&world).linvel).distance(2.0 * Vec3::from_array(V)) < 0.01);
     }
@@ -414,6 +456,29 @@ mod tests {
             f.hear(player_throw(next, HERE, false, V).unwrap(), 0.4);
             assert_eq!(take(&mut f), [(false, V)], "a new fall");
         }
+    }
+
+    #[test]
+    fn the_next_launch_can_beat_the_stand_but_cannot_throw_the_old_body() {
+        let mut f = Fall::default();
+        let mut inbox = Inbox::default();
+        let lying = state(flag::LYING);
+        f.observe(&lying, HERE, true, true, 0.0);
+        f.hear(shove(false), 0.0);
+        assert_eq!(take(&mut f), [(false, V)]);
+        let next = FallId { number: 2, ..FALL };
+        inbox.hear(1, player_throw(next, HERE, false, V).unwrap(), 0.1, None);
+        inbox.deliver(1, &mut f, 0.1);
+        assert_eq!(f.id, Some(FALL));
+        assert!(take(&mut f).is_empty());
+        inbox.stood(1, &f);
+        f.observe(&state(0), HERE, false, true, 0.2);
+        inbox.deliver(1, &mut f, 0.2);
+        f.observe(&lying, HERE, true, true, 0.3);
+        inbox.deliver(1, &mut f, 0.3);
+        assert_eq!(take(&mut f), [(false, V)]);
+        assert_eq!(f.id, Some(next));
+        assert!(take(&mut f).is_empty());
     }
 
     #[test]
@@ -495,6 +560,33 @@ mod tests {
     }
 
     #[test]
+    fn an_ended_falls_late_rest_and_push_cannot_reach_the_next_body() {
+        let mut f = Fall::default();
+        let lying = state(flag::LYING);
+        f.observe(&lying, HERE, true, true, 0.0);
+        f.hear(shove(false), 0.0);
+        assert_eq!(take(&mut f), [(false, V)]);
+        let next = FallId { number: 2, ..FALL };
+        f.hear(player_throw(next, HERE, true, V).unwrap(), 0.05);
+        assert!(take(&mut f).is_empty(), "still on the first body");
+        assert_eq!(f.id, Some(FALL));
+        f.observe(&state(0), HERE, false, true, 0.1);
+        f.observe(&state(0), HERE, false, true, 0.2);
+        f.observe(&lying, HERE, true, true, 0.3);
+        let pelvis = nvf_coop::repl::PoseBone::new(V, Quat::IDENTITY.to_array());
+        let lie = Lie { pelvis, chest: None, at_rest: true, face_up: None, left_up: None };
+        f.hear(What::PlayerRest { fall: FALL, place: HERE, lie }, 0.4);
+        assert!(!f.pending());
+        f.hear(shove(true), 0.5);
+        assert!(take(&mut f).is_empty());
+        f.hear(player_throw(next, HERE, false, V).unwrap(), 0.6);
+        assert_eq!(take(&mut f), [(false, V)]);
+        f.hear(What::PlayerRest { fall: next, place: HERE, lie }, 0.7);
+        assert!(f.rest.is_some());
+        assert_eq!(f.id, Some(next));
+    }
+
+    #[test]
     fn after_loss_a_ping_cannot_release_an_early_throw_on_the_old_sample() {
         let mut inbox = Inbox::default();
         let mut p = Peer { lost: true, ..default() };
@@ -548,6 +640,7 @@ mod tests {
         let (mut world, e) = killed(false, false, false);
         let r = world.get::<crate::limbs::ActorRig>(e).unwrap().reference;
         world.init_resource::<Time>();
+        world.init_resource::<Time<Real>>();
         world.insert_resource(Location { world: 0, interior: Some(7) });
         world.entity_mut(e).insert((RefVisual(r), KnockedOut::down(Transform::IDENTITY)));
         let mut p = Peer { root: Some(e), actor: Some(FormId(r)), knocked: true, ..default() };
@@ -585,11 +678,15 @@ mod tests {
     #[test]
     fn rising_closes_the_gap_to_the_players_feet_and_yaw() {
         let feet = [30.0, 20.0, 10.0];
-        let at = |left| rising(feet, 0.1, Some((V, std::f32::consts::TAU - 0.1, left)));
+        let mut turn = None;
+        let mut at = |left| rising(&mut turn, feet, 0.1, Some((V, std::f32::consts::TAU - 0.1, left)));
         assert_eq!(at(1.0).0, V);
         assert_eq!(at(0.5).0, [65.0, -90.0, 42.5]);
         assert!(at(0.5).1.abs() < 1e-5);
         assert_eq!(at(0.0), (feet, 0.1));
-        assert_eq!(rising(feet, 0.1, None), (feet, 0.1));
+        assert_eq!(rising(&mut turn, feet, 0.1, None), (feet, 0.1));
+        let a = rising(&mut turn, feet, 179_f32.to_radians(), Some((V, 0.0, 0.5)));
+        let b = rising(&mut turn, feet, (-179_f32).to_radians(), Some((V, 0.0, 0.49)));
+        assert!((a.1 - b.1).abs() < 4_f32.to_radians());
     }
 }

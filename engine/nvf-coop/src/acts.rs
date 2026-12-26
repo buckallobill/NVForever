@@ -470,6 +470,10 @@ struct FallCounts {
 
 impl FallCounts {
     fn take(&mut self, fall: FallId, a: &Act) -> bool {
+        // A new count can still be a packet from before the departure.
+        if self.vacant && self.fall == Some(fall) {
+            return false;
+        }
         if self.fall != Some(fall) {
             if let Some(old) = self.fall {
                 if old.process != fall.process {
@@ -879,7 +883,8 @@ mod tests {
         r.vacate(1);
         // A reordered rest for the old fall may still reach another guest.
         let delayed = Act { count: 0, ..rest };
-        let _ = r.take(vec![delayed], now);
+        let delayed_push = Act { count: 0, what: player_throw(fresh, Place::Interior(1), true, [5.0; 3]).unwrap(), ..restarted };
+        assert!(r.take(vec![delayed, delayed_push], now).is_empty());
         assert_eq!(r.take(vec![late, back, back, restarted], now), [back]);
     }
 

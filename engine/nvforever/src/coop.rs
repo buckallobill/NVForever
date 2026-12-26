@@ -2198,6 +2198,7 @@ struct Peer {
     fall: player_fall::Fall,
     /// Keep the alignment through the get-up only for a fall this peer shared.
     shared_fall: bool,
+    rise_turn: Option<f32>,
     /// Until when (seconds of `Time`) a knocked-down body is left to get up (its get-up
     /// clip is not cut short by drawing the player standing).
     getup_until: f32,
@@ -2965,6 +2966,7 @@ pub(super) fn note_bad(coop: &mut Coop) {
 fn take_events(
     mut commands: Commands,
     time: Res<Time>,
+    real: Res<Time<Real>>,
     mut coop: ResMut<Coop>,
     mut fighters: ResMut<Fighters>,
     mut corner: Option<ResMut<nvf_play::corner_messages::CornerMessages>>,
@@ -3429,7 +3431,7 @@ fn take_events(
                             }
                         }
                         (nvf_coop::acts::Who::Player(id), what @ (nvf_coop::acts::What::PlayerThrow { .. } | nvf_coop::acts::What::PlayerRest { .. })) => {
-                            coop.fall_in.receive(id, what, now, received, coop.peers.get(&id));
+                            coop.fall_in.receive(id, what, real.elapsed_secs(), received, coop.peers.get(&id));
                         }
                         // In their place among its poses ([`replication`]).
                         (nvf_coop::acts::Who::Npc(_), _) => npcs_acts.push(*a),
@@ -3715,7 +3717,7 @@ fn draw(
         // Keep the root of the pose the ragdoll took. As the clip rises, close the
         // gap from that body's own alignment to the player's moving pose.
         let ko = p.root.filter(|_| p.shared_fall).and_then(|e| lying.get(e).ok().flatten());
-        let (feet, yaw) = player_fall::rising(feet, yaw, ko.and_then(|k| k.rising(now)));
+        let (feet, yaw) = player_fall::rising(&mut p.rise_turn, feet, yaw, ko.and_then(|k| k.rising(now)));
         let stays = ko.is_some_and(|k| k.stays_put()) || (p.shared_fall && p.knocked);
         let who = Who { reference, base, creature: false, scale: 1.0, strafe: true, air: newest.has(flag::AIR), jumped: false, at_once: false, lying: stays };
         let sim_world = sim.as_deref().map(|s| &s.world);
@@ -5832,6 +5834,7 @@ fn swimmers(coop: Res<Coop>, mut swim: ResMut<crate::swimming::Swimmers>, mut wa
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn downed(
     time: Res<Time>,
+    real: Res<Time<Real>>,
     mut coop: ResMut<Coop>,
     (mut script, mut sim): (Option<ResMut<nvf_play::script::ScriptState>>, Option<ResMut<nvf_play::sim::SimState>>),
     player: Option<Res<Player>>,
@@ -5889,7 +5892,7 @@ fn downed(
     let no_kit = nvf_play::coop_mates::ReviveKit(None);
     // The host's lobby row counts for every player (a guest reads the host's value).
     let wait = lobby.as_deref().map_or(RESPAWN_AFTER, |l| l.number("respawn-wait") as f32);
-    downed_body(coop, &mut rt.game, sim, &player, &loc, &input, (&target, kit.as_deref().unwrap_or(&no_kit)), &mut corner, &mut travel, &mut hits, &mut shown, (now, wait));
+    downed_body(coop, &mut rt.game, sim, &player, &loc, &input, (&target, kit.as_deref().unwrap_or(&no_kit)), &mut corner, &mut travel, &mut hits, &mut shown, (now, wait, real.elapsed_secs()));
     if screen.0 != shown {
         screen.0 = shown;
     }
@@ -5928,7 +5931,7 @@ fn downed_body(
     travel: &mut MessageWriter<TravelRequest>,
     hits: &mut MessageWriter<ActorHit>,
     shown: &mut Option<nvf_play::coop_downed::Downed>,
-    (now, wait): (f32, f32),
+    (now, wait, received_now): (f32, f32, f32),
 ) {
     let here = place_of(loc);
     let mut say = |n: String| {
@@ -5959,12 +5962,14 @@ fn downed_body(
         let lying = s.has(flag::LYING) && !down && !p.down && p.rising.is_none() && !s.loading() && s.place == here;
         let drawn = lying && !p.knocked && p.root.is_some() && p.samples.iter().any(|(_, was)| was.place == here && !was.loading() && !was.has(flag::LYING));
         if !p.lost && !p.fall.needs_state {
-            if down || p.down || p.rising.is_some() || s.loading() || s.place != here || (p.knocked && !lying) {
+            if down || p.down || p.rising.is_some() || s.loading() || s.place != here {
                 coop.fall_in.forget(id);
+            } else if p.knocked && !lying {
+                coop.fall_in.stood(id, &p.fall);
             }
-            p.fall.observe(&s, here, lying, drawn, now);
-            coop.fall_in.deliver(id, &mut p.fall, now);
-            p.fall.expire(&s, now);
+            p.fall.observe(&s, here, lying, drawn, received_now);
+            coop.fall_in.deliver(id, &mut p.fall, received_now);
+            p.fall.expire(&s, received_now);
         }
         if lying {
             p.shared_fall = (p.knocked && p.shared_fall) || p.fall.pending();

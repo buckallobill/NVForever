@@ -236,6 +236,11 @@ fn show_knockouts(
         let id = fnv_sim::FormId(r.0);
         // Lying knocked out; a knockout already getting up waits for its clip here.
         let down = rt.game.knockout(id).is_some_and(|k| k.lying());
+        // On a remote player's next fall, replace the get-up on these very
+        // bones. Waiting for its end can outlast the new launch's deadline.
+        let again = down && ko.as_ref().is_some_and(|k| !k.lies()) && !rt.game.is_dead(id)
+            && (crate::coop::is_puppet(r.0) || rt.game.coop_actors.contains_key(&id));
+        let (ko, dying) = if again { (None, false) } else { (ko, dying) };
         // A co-op guest's: how long it has been drawn here before it went down.
         let drawn = crate::deaths::drawn_alive(drawn_up.get(&r.0).copied(), down && ko.is_none(), now).filter(|_| guest);
         if let Some(d) = drawn {
