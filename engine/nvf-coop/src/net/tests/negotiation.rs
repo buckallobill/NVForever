@@ -600,6 +600,11 @@ fn a_late_welcome_after_a_load_does_not_strand_scene_actors() {
 
     // A second answer to Hello arrives after the host has retired item zero.
     offer_slot(&mut g, 2, now);
+    // A copy from before the load still proves the same token.
+    offer_slot(&mut g, 1, now);
+    assert_eq!(g.id(), Some(2));
+    assert!(g.pending_welcome.is_none());
+    assert!(g.take_events().is_empty());
     let changes = [
         Change { reference: 9, value: Value::Enabled { enabled: true, deleted: false } },
         Change { reference: 9, value: Value::Anim { furniture: 0, weapon: 0, hostile: false, space: 8 } },
