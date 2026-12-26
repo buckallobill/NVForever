@@ -622,12 +622,19 @@ fn on_foot(tables: &mut Tables, from: u8, blob: &[u8]) {
     tables.replica_shoves.insert(target, (velocity, 2.0));
 }
 
+/// Whether this game sends and takes the messages of `game_id`: those of vehicles and painted
+/// surfaces only while a code mod is on (`enabled`). An installed one that is off takes nothing
+/// from the host, which could move this player otherwise.
+fn takes_action(enabled: bool, game_id: u8) -> bool {
+    enabled || !matches!(game_id, game::VEHICLE_SEATS | game::VEHICLES | game::SURFACES)
+}
+
 /// The actions out and in (module notes), and the session [`Tables`] shows.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pump(
     mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard: Local<Vec<u8>>,
     arm: Option<Res<nvf_play::armwrestle_coop::ArmBodies>>,
-    bridge: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
+    (bridge, launch): (Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>, Option<Res<nvf_play::codemods::Launch>>),
     time: Option<Res<Time>>,
     mut script: Option<ResMut<nvf_play::script::ScriptState>>,
     mut phys: Option<ResMut<nvf_play::phys::PhysState>>,
@@ -673,9 +680,21 @@ pub(super) fn pump(
         tables.actions_out.clear();
         return;
     }
+    let enabled = bridge.is_some() && nvf_play::codemods::Launch::mods_on(launch.as_deref(), true);
+    let takes = |g: u8| takes_action(enabled, g);
+    if bridge.is_some() && !enabled {
+        // What came or waited while the last mod was still on.
+        tables.actions_in.retain(|a| takes(a.2));
+        tables.crossings = default();
+    }
     // The host's own drinking contest messages, noted for its checks before they go.
     super::drink::note_own(&tables);
     for (table, g, blob) in std::mem::take(&mut tables.actions_out) {
+        // How a body is thrown goes out without mods too ([`on_foot`]).
+        if !takes(g) && !(g == game::VEHICLE_SEATS && matches!(nvf_play::coop_vehicle_seats::Msg::decode(&blob),
+            Some(nvf_play::coop_vehicle_seats::Msg::Shove { .. }))) {
+            continue;
+        }
         // A guest's sender byte is never read: the host stamps it.
         let from = if host { me.unwrap_or(0) } else { ANYONE };
         // The host's own invitations open a duel or trade its checks know of.
@@ -726,9 +745,7 @@ pub(super) fn pump(
             retry_trunk_transfer(&mut tables, action);
         }
     }
-    // Without a mod's bridge nothing here takes the host's vehicles: they would pile up.
-    let takes = |g: u8| bridge.is_some() || !matches!(g, game::VEHICLE_SEATS | game::VEHICLES | game::SURFACES);
-    if host && bridge.is_some() {
+    if host && enabled {
         send_crossings(&mut tables.crossings, |peer, token, actor| {
             coop.peers.contains_key(&peer) && bridge.as_deref().is_some_and(|b| b.still_riding(token, actor))
         }, |peer, item| {
@@ -803,6 +820,16 @@ pub(super) fn pump(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn without_a_mod_on_only_the_vehicles_messages_are_left() {
+        for game in [game::VEHICLES, game::VEHICLE_SEATS, game::SURFACES] {
+            assert!(!takes_action(false, game));
+            assert!(takes_action(true, game));
+        }
+        assert!(takes_action(false, game::CHAT));
+        assert!(takes_action(false, game::PARTY));
+    }
 
     #[test]
     fn a_throw_without_a_vehicle_bridge_names_the_right_body() {

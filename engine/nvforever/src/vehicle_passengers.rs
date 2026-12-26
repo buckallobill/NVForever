@@ -1656,7 +1656,9 @@ pub fn drive_passengers(
     // exactly once, including when the replica has already started falling.
     if let Some(tables) = world_p.tables.as_deref_mut() {
         let rt = actor_p.script.as_deref_mut().and_then(|s| s.rt.as_mut());
-        deliver_throws(tables, dt, state.coop_connected, rt.map(|rt| &mut rt.game), world_p.phys.as_deref_mut());
+        // In a session with every mod off too, where the seats know of no link.
+        let on = tables.on;
+        deliver_throws(tables, dt, on, rt.map(|rt| &mut rt.game), world_p.phys.as_deref_mut());
     }
 
     // Re-collect if guest applied remote vehicle poses or mounts mutated seat occupancy.

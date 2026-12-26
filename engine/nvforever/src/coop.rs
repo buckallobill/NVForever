@@ -2571,12 +2571,13 @@ type VehicleSends<'w> = (
     Option<Res<'w, crate::vehicle_passengers::VehiclePassengersState>>,
     Option<Res<'w, crate::vehicle_paint::VehiclePaintState>>,
     Option<Res<'w, crate::rider_pose::OutgoingRiderPose>>,
+    Option<Res<'w, nvf_play::codemods::Launch>>,
 );
 
 /// This player's state, for the others: where it is, what it holds and wears, what it
 /// does, and its look.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>, state: Option<Res<State<PlayState>>>, loading: Option<Res<Loading>>, main_menu: Option<Res<nvf_play::main_menu::MainMenu>>, doing: Doing, (vehicle_lights, vehicle_passengers, vehicle_paint, rider_pose): VehicleSends, (mut was_lying, mut was_loading, mut last, mut limp): (Local<bool>, Local<bool>, Local<Option<PlayerState>>, Local<acts::OwnLimp>)) {
+fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>, state: Option<Res<State<PlayState>>>, loading: Option<Res<Loading>>, main_menu: Option<Res<nvf_play::main_menu::MainMenu>>, doing: Doing, (vehicle_lights, vehicle_passengers, vehicle_paint, rider_pose, launch): VehicleSends, (mut was_lying, mut was_loading, mut last, mut limp): (Local<bool>, Local<bool>, Local<Option<PlayerState>>, Local<acts::OwnLimp>)) {
     // No link (none yet, or the session ended): no state of an earlier session is kept to send.
     if coop.link.is_none() {
         *last = None;
@@ -2643,7 +2644,8 @@ fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>
         flags |= flag::LIGHT;
         s.light = doing.flashlight_look.as_deref().copied().unwrap_or_default().wire(nvf_play::interface::pipboy_rgb());
     }
-    if coop.share_poses.is_some() {
+    let mods_on = nvf_play::codemods::Launch::mods_on(launch.as_deref(), coop.share_poses.is_some());
+    if mods_on {
         if let Some(vl) = vehicle_lights.as_deref() {
             let entries = vl.wire_entries(coop.is_host());
             s.set_vehicle_lights(&entries);
@@ -2660,7 +2662,7 @@ fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>
         }
     }
     // A mod holds a pose on this player: the others' copy takes it (sent every other state).
-    if let Some(pose) = rider_pose.as_deref().and_then(|r| r.0) {
+    if let Some(pose) = rider_pose.as_deref().filter(|_| mods_on).and_then(|r| r.0) {
         s.more |= net::more_flag::RIDING;
         s.rider_pose = Some(pose);
     }
@@ -5790,7 +5792,11 @@ fn peer_lights<const MODDED: bool>(
     loc: Option<Res<Location>>,
     scene: PeerLightScene,
     vehicles: PeerVehicleSync,
+    launch: Option<Res<nvf_play::codemods::Launch>>,
 ) {
+    // With every mod off the host's seats, lights and paint are nothing to this game, as
+    // after the session: whoever sat in one is let go.
+    let linked = coop.link.is_some() && nvf_play::codemods::Launch::mods_on(launch.as_deref(), true);
     let PeerLightScene { mut lights, mut lit, mut puppets } = scene;
     let PeerVehicleSync { lights: mut vehicle_lights, passengers: mut vehicle_passengers, paint: mut vehicle_paint } =
         vehicles;
@@ -5804,7 +5810,7 @@ fn peer_lights<const MODDED: bool>(
         .map(|(_, state)| state)
         .filter(|state| !MODDED || (Some(state.place) == here && !state.loading()));
     if let Some(vl) = vehicle_lights.as_deref_mut().filter(|_| MODDED) {
-        let connected = coop.link.is_some();
+        let connected = linked;
         let is_host = coop.is_host();
         vl.set_coop_role::<MODDED>(connected, is_host);
         if connected {
@@ -5827,7 +5833,7 @@ fn peer_lights<const MODDED: bool>(
         }
     }
     if let Some(vp) = vehicle_passengers.as_deref_mut().filter(|_| MODDED) {
-        let connected = coop.link.is_some();
+        let connected = linked;
         let is_host = coop.is_host();
         let local_id = coop.link.as_ref().and_then(Link::id).unwrap_or(0);
         vp.set_coop_role::<MODDED>(connected, is_host, local_id);
@@ -5856,7 +5862,7 @@ fn peer_lights<const MODDED: bool>(
         }
     }
     if let Some(vpaint) = vehicle_paint.as_deref_mut().filter(|_| MODDED) {
-        let connected = coop.link.is_some();
+        let connected = linked;
         let is_host = coop.is_host();
         vpaint.set_coop_role(connected, is_host);
         if connected && !is_host {
