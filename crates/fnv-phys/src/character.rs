@@ -1765,8 +1765,8 @@ impl PhysWorld {
             moved = kcc.move_shape(dt, &q, c.shape.as_ref(), &pos, Vector::new(0.0, 0.0, desired.z) * k, |hit| collisions.push(hit));
             touched_handles.extend(collisions.iter().map(|h| h.handle));
         }
-        // The no-step bodies' sides met so far; the sweeps below forget them.
-        let mut sides = if beside_no_step { self.no_step_sides(collisions, walkable) } else { Vec::new() };
+        // The no-step bodies' sides met in all the sweeps: each one below forgets the last.
+        let mut sides = Vec::new();
         // rapier 0.36 drops the whole remaining horizontal motion when its sweep meets an
         // exactly level surface and the slide's tangent comes out a hair below horizontal
         // (the slope tangent direction is degenerate for a vertical normal): about one step
@@ -1791,6 +1791,9 @@ impl PhysWorld {
             };
             if collisions.is_empty() || want.length() < 1e-9 || missing.dot(want) <= 1e-3 * want.length_squared() {
                 break;
+            }
+            if beside_no_step {
+                sides.extend(self.no_step_sides(collisions, walkable));
             }
             collisions.clear();
             let from = Pose::from_translation(pos.translation + moved.translation);
@@ -1840,7 +1843,7 @@ impl PhysWorld {
             let got = Vector::new(moved.translation.x, moved.translation.y, 0.0);
             want.length() > 1e-6 && got.dot(want) < STEP_BLOCKED * want.length_squared()
         };
-        let no_step = no_step || beside_no_step && collisions.iter().any(|h| self.no_step_hit(h.handle));
+        let no_step = no_step || beside_no_step && touched_handles.iter().any(|&h| self.no_step_hit(h));
         let may_step = !no_step && !c.swimming && !jumping && c.vertical_speed <= 0.0 && (c.grounded || on_walkable) && c.params.step_height > 0.0;
         if may_step && blocked && (wedged_from.is_some() || collisions.iter().any(|h| h.hit.normal1.z < walkable && h.hit.normal1.z > -walkable)) {
             #[cfg(test)]
