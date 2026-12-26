@@ -6,6 +6,11 @@ state on the reliable stream (`repl::Value`), and a player's in its state
 (`net::PlayerState`). This note is about what goes with them so that an animation is the same
 one on every screen. Everything here is [design]: co-op is NVForever's own.
 
+[design] A guest's reliable queue can drain without reconnecting. The host
+keeps refused reference changes for the next tick, replacing a pending
+component when a newer value arrives. The sync reply follows the changes
+and waits if the queue refuses it too.
+
 ## The lane (feature 6398, optional)
 
 `engine/nvf-coop/features/actor-acts.wire`, codec in `engine/nvf-coop/src/acts.rs`. The pose

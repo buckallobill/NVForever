@@ -47,6 +47,10 @@ See [A player's fall](../design/coop-anim-sync.md#a-players-fall).
 host's sent pose and the guest's horizontal drift from its newest host sample,
 with the sample's age. Each new line is limited to once per second per reference.
 
+[design] When the host runs world logic, guests still update local cell
+reset clocks and inventories. Only the host runs the references' reset
+scripts, just as it runs their load scripts.
+
 ## Companion defense while a leader is down
 
 [design] In co-op, while the host or a companion's leader is down, the companion

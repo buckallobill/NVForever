@@ -355,11 +355,23 @@ pub fn drive(
     // they were not, or asked of before (drawn again after a load or streaming). Not
     // `is_added`: rigs drawn before the scripts run (the first frames of a load) were
     // added while this returned early above.
+    // [design] The host's settled group can arrive after the first draw.
+    // Discard older waiting clips, but let a live request play normally below.
+    let mut reshow: std::collections::HashSet<_> = game.anims.reshow.drain(..).collect();
+    if !reshow.is_empty() {
+        for request in &requests {
+            reshow.remove(&request.on);
+        }
+        for &on in &reshow {
+            st.waiting.remove(&on.0);
+            game.anims.set_playing(on, None);
+        }
+    }
     if seen.len() > rigs.iter().count() {
         seen.retain(|e| rigs.contains(*e));
     }
     for (root, mut rig, _, mats, _) in &mut rigs {
-        if !seen.insert(root) {
+        if !seen.insert(root) && !reshow.contains(&FormId(rig.form_id)) {
             continue;
         }
         let Some((r, asked)) = st.waiting.remove(&rig.form_id) else {
@@ -817,6 +829,34 @@ mod tests {
     fn field_shows(app: &App, root: Entity, name: &str, time: f32) {
         let p = app.world().get::<Playing>(root).unwrap();
         assert!(p.name == name && (p.time - time).abs() < 1e-3, "expected {name} at {time}, shows {} at {}", p.name, p.time);
+    }
+
+    #[test]
+    fn a_late_snapshot_updates_a_rig_already_on_screen() {
+        let (mut app, root) = field_app();
+        ask_field(&mut app, &["Forward"], Start::Immediate, 0.1);
+        {
+            let mut script = app.world_mut().resource_mut::<ScriptState>();
+            let game = &mut script.rt.as_mut().unwrap().game;
+            game.anims.set_playing(FormId(FIELD), Some(3));
+            game.anims.show_asked(FormId(FIELD), 4, "Backward".into());
+        }
+        step_app(&mut app, 0.0);
+        field_shows(&app, root, "Backward", 7.0);
+        {
+            let script = app.world().resource::<ScriptState>();
+            let anims = &script.rt.as_ref().unwrap().game.anims;
+            assert_eq!(anims.playing(FormId(FIELD)), None);
+            assert!(anims.reshow.is_empty());
+        }
+        {
+            let mut script = app.world_mut().resource_mut::<ScriptState>();
+            script.rt.as_mut().unwrap().game.anims.show_asked(FormId(FIELD), 4, "Backward".into());
+        }
+        ask_field(&mut app, &["Left"], Start::Immediate, 0.5);
+        field_shows(&app, root, "Left", 0.5);
+        step_app(&mut app, 0.5);
+        field_shows(&app, root, "Left", 1.0);
     }
 
     /// Either flag starts a group at once, over a loop and over another played once, which
