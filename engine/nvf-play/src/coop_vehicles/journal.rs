@@ -547,7 +547,6 @@ impl HostStore<'_> {
             return Vec::new();
         }
         *inv = after;
-        self.bridge.note_shared_store(id.net);
         groups
     }
 }

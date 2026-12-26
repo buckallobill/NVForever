@@ -23,6 +23,13 @@ pub(super) fn trunk_items(v: &LiveVehicle, sim: &crate::sim::SimState) -> Vec<Sa
     saved_stacks(inv)
 }
 
+pub(super) fn trunk_extra(it: &SavedVehicleTrunkItem) -> fnv_sim::inventory::Extra {
+    fnv_sim::inventory::Extra {
+        condition: it.condition.filter(|c| c.is_finite()), owner: it.owner.map(FormId),
+        mods: it.mods, magazine: it.magazine, ..Default::default()
+    }
+}
+
 /// Add `count` units of `item` to a trunk as it is saved.
 pub(super) fn put_back(rows: &mut Vec<SavedVehicleTrunkItem>, item: u32, count: u32) {
     let plain = SavedVehicleTrunkItem { item, count, ..Default::default() };

@@ -52,12 +52,44 @@ fn trunk_round_trip_keeps_separate_item_groups() {
     assert!(owed.contains(&SavedVehicleTrunkItem { item: 0x4321, count: 1, ..Default::default() }));
     assert_eq!(rows(&[]), kept);
     b.test_set_vehicle_pose(t, [f32::NAN; 3], [0.0, 0.0, 0.0, 1.0]);
-    let _ = b.save_with_omissions(&sim, &[], |_, _| panic!("nobody else put anything in"));
-    b.note_shared_store(t.get());
+    // A new deposit is not required after restoring and opening the trunk.
     let mut skipped = Vec::new();
     let _ = b.save_with_omissions(&sim, &[], |net, inv| skipped.push((net, inv.count(item))));
     assert_eq!(skipped, [(t.get(), 3)]);
     assert_eq!(sim.world.inspect_inventory(id).unwrap().count(item), 3);
+}
+
+#[test]
+fn an_omitted_trunk_rescues_unopened_cargo_and_an_unanswered_legacy_take() {
+    let play = crate::script_draw::tests::play_over(&[]);
+    let mut sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+    let item = FormId(0x1234);
+    sim.forms.upsert_runtime_base(misc_item(item));
+    let b = Phase2dBridge::new();
+    let own = owner("objects");
+    define(&b, &own, true);
+    let t = persistent(&b, &own, 1, "cart");
+    let id = ensure_vehicle_trunk(&b, &mut sim, t, None).unwrap();
+    let worn = fnv_sim::inventory::Extra { condition: Some(0.5), ..default() };
+    sim.world.add_item_extra(id, item, 1, worn).unwrap();
+    b.restore_from_save(b.build_save_section(&sim));
+    define(&b, &own, true);
+    let t = persistent(&b, &own, 2, "cart");
+    let omitted = |sim: &crate::sim::SimState, owed: &[(u64, u32, i32)]| {
+        b.test_set_vehicle_pose(t, [f32::NAN; 3], [0., 0., 0., 1.]);
+        let mut rescued = Vec::new();
+        let _ = b.save_with_omissions(sim, owed, |net, inv| {
+            assert_eq!(net, t.get());
+            rescued.extend(inv.groups());
+        });
+        rescued
+    };
+    assert_eq!(omitted(&sim, &[]), [(item, worn, 1)]);
+    b.test_set_vehicle_pose(t, [0.; 3], [0., 0., 0., 1.]);
+    let id = ensure_vehicle_trunk(&b, &mut sim, t, None).unwrap();
+    sim.world.remove_item(id, item, 1).unwrap();
+    assert_eq!(omitted(&sim, &[(t.get(), item.0, 1)]), [(item, default(), 1)]);
+    assert_eq!(sim.world.inspect_inventory(id).unwrap().count(item), 0);
 }
 
 #[test]
