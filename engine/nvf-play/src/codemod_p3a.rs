@@ -73,6 +73,26 @@ impl InterpolatedEntity {
     }
 }
 
+/// What one update says of an entity.
+#[derive(Clone)]
+struct EntityPose {
+    pos: [f32; 3],
+    rot: [f32; 4],
+    vel: [f32; 3],
+    meta: Vec<u8>,
+    seq: u32,
+}
+
+impl EntityPose {
+    /// Whether it was sent after `seq`, the counter's wrap included.
+    fn after(&self, seq: u32) -> bool {
+        (1..1 << 31).contains(&self.seq.wrapping_sub(seq))
+    }
+}
+
+/// Seconds an update waits for its entity's registration.
+const EARLY_KEPT: f32 = 5.0;
+
 #[derive(Default)]
 struct Phase3aInner {
     transactions: inventory::Transactions,
@@ -89,6 +109,9 @@ struct Phase3aInner {
     replicated_state: BTreeMap<(String, String, String), Vec<u8>>,
     /// Replicated entities: `(mod_id, entity_key) -> InterpolatedEntity`.
     entities: BTreeMap<(String, String), InterpolatedEntity>,
+    /// Client: the newest update of an entity whose registration has not come yet (it is sent
+    /// unreliably and can overtake it), with its age in seconds.
+    early: BTreeMap<(String, String), (EntityPose, f32)>,
     /// Handle token -> `(mod_id, entity_key)` for host-owned entities.
     entity_tokens: BTreeMap<HandleToken, (String, String)>,
     /// Handle token -> owning `OwnerScope` for finished-handle reclamation.
@@ -387,6 +410,7 @@ impl Phase3aInner {
         for key in state_keys {
             self.replicated_state.remove(&key);
         }
+        self.early.retain(|(m, _), _| m != mod_id);
         let ent_keys: Vec<_> = self
             .entities
             .keys()
@@ -453,8 +477,22 @@ impl Phase3aBridge {
 
     pub fn set_local_manifests(&self, manifests: Vec<LocalModManifest>) {
         let mut inner = self.lock();
+        if inner.local_manifests == manifests {
+            return;
+        }
+        let had_none = inner.local_manifests.is_empty();
         inner.local_manifests = manifests;
         inner.mod_sync = Default::default();
+        if !inner.connected {
+            return;
+        }
+        // The others hear of it at once, of the last one gone too. A first list goes after an
+        // empty one: the host tells a player whose list changed everything again.
+        let list = inner.handshake_wire();
+        let first = had_none.then(|| CodemodWireMsg::ManifestHandshake { mods: Vec::new() });
+        for wire in first.into_iter().chain([list]) {
+            inner.push_outbound(OutboundPacket { to: None, reliable: true, wire });
+        }
     }
 
     pub fn local_manifests(&self) -> Vec<LocalModManifest> {
@@ -517,6 +555,10 @@ impl Phase3aBridge {
         if !inner.connected {
             return;
         }
+        // The other side says its list again on the new stream, if it still has one.
+        inner.peer_manifests.remove(&u32::from(peer_id));
+        inner.mod_sync = Default::default();
+        inner.early.clear();
         if !inner.local_manifests.is_empty() {
             let wire = inner.handshake_wire();
             let to = if inner.is_host { Some(peer_id) } else { None };
@@ -560,6 +602,7 @@ impl Phase3aBridge {
         inner.mod_sync = Default::default();
         inner.inbound_limiter.clear();
         inner.outbound.clear();
+        inner.early.clear();
         if was_client {
             inner.replicated_state.clear();
             inner.entities.clear();
@@ -581,6 +624,10 @@ impl Phase3aBridge {
         if !inner.is_client() {
             return;
         }
+        inner.early.retain(|_, (_, age)| {
+            *age += dt;
+            *age < EARLY_KEPT
+        });
         let alpha = 1.0 - (-INTERP_SPEED * dt).exp();
         for ent in inner.entities.values_mut() {
             ent.since_update = (ent.since_update + dt).min(MAX_EXTRAP_SECS);
@@ -730,8 +777,13 @@ impl Phase3aBridge {
         match wire {
             CodemodWireMsg::Inventory(_) | CodemodWireMsg::RidePower(_) => return events,
             CodemodWireMsg::ManifestHandshake { mods } => {
+                let changed = inner.peer_manifests.get(&authoritative_sender).is_some_and(|old| *old != mods);
                 inner.peer_manifests.insert(authoritative_sender, mods);
                 inner.mod_sync = Default::default();
+                // What it refused while its mods were others.
+                if let Some(peer) = u8::try_from(authoritative_sender).ok().filter(|_| changed && inner.is_host) {
+                    inner.enqueue_full_snapshot_for(peer);
+                }
             }
             CodemodWireMsg::ChannelMsg {
                 mod_id,
@@ -932,12 +984,25 @@ impl Phase3aBridge {
                 } else {
                     // Only its registration and a joiner's snapshot make one here, and both are
                     // reliable: an unreliable pose can come after its removal.
+                    let mut said = EntityPose { pos, rot, vel, meta, seq };
                     if !reliable {
+                        let waiting = inner.early.keys().filter(|(m, _)| *m == mod_id).count();
+                        let newer = match inner.early.get(&key) {
+                            Some((kept, _)) => said.after(kept.seq),
+                            None => waiting < MAX_REPLICATED_ENTITIES_PER_MOD,
+                        };
+                        if newer {
+                            inner.early.insert(key, (said, 0.0));
+                        }
                         return events;
                     }
                     if inner.count_mod_entities(&mod_id) >= MAX_REPLICATED_ENTITIES_PER_MOD {
                         return events;
                     }
+                    if let Some((early, _)) = inner.early.remove(&key).filter(|(early, _)| early.after(seq)) {
+                        said = early;
+                    }
+                    let EntityPose { pos, rot, vel, meta, seq } = said;
                     inner.entities.insert(
                         key.clone(),
                         InterpolatedEntity {
@@ -972,6 +1037,7 @@ impl Phase3aBridge {
                     return events;
                 }
                 let key = (mod_id.clone(), entity_key.clone());
+                inner.early.remove(&key);
                 if inner.entities.remove(&key).is_some() {
                     events.push(EventV03::ReplicatedEntityUpdated {
                         target_mod_id: mod_id,
@@ -2216,6 +2282,37 @@ mod tests {
             pos: beyond, rot: turned, vel: [0.0; 3], meta: Vec::new(), seq: 4,
         });
         assert!(guest.get_replicated_entity("ride", "horse").is_none());
+
+        // Registered again: a pose that came before that counts if it was sent after it.
+        let update = |reliable: bool, x: f32, seq: u32| {
+            let (mod_id, entity_key) = key();
+            guest.ingest_wire(0, reliable, CodemodWireMsg::EntityUpdate {
+                mod_id, entity_key, kind: ReplicatedEntityKind::Vehicle.to_wire(),
+                pos: [x, 0.0, 0.0], rot: turned, vel: [0.0; 3], meta: Vec::new(), seq,
+            });
+        };
+        let remove = || {
+            let (mod_id, entity_key) = key();
+            guest.ingest_wire(0, true, CodemodWireMsg::EntityRemove { mod_id, entity_key });
+        };
+        update(true, 10.0, 10);
+        assert_eq!(drawn().pos[0], 10.0, "the old pose from before the removal is not it");
+        remove();
+        update(false, 13.0, 13);
+        update(false, 12.0, 12);
+        update(true, 11.0, 11);
+        assert_eq!((drawn().pos[0], drawn().seq), (13.0, 13));
+        remove();
+        update(false, 2.0, 1);
+        update(true, 1.0, u32::MAX);
+        assert_eq!(drawn().pos[0], 2.0, "past the counter's wrap");
+        remove();
+        update(false, 30.0, 30);
+        for _ in 0..30 {
+            guest.tick(0.25);
+        }
+        update(true, 29.0, 29);
+        assert_eq!(drawn().pos[0], 29.0, "one kept too long is dropped");
     }
 
     #[test]
@@ -2241,5 +2338,32 @@ mod tests {
         assert_eq!(status(2), Some(ModSyncStatus::Matching));
         bridge.on_disconnected();
         assert_eq!(status(2), None, "the link is gone");
+    }
+
+    #[test]
+    fn a_mod_switched_on_or_off_in_the_lobby_is_told_and_a_new_stream_starts_without_a_list() {
+        let bridge = Phase3aBridge::new();
+        let mine = || vec![LocalModManifest { mod_id: "ride".into(), version: "1".into(), api: "0.3".into(), sha256: [1; 32] }];
+        let told = || bridge.drain_outbound().into_iter().filter_map(|p| match p.wire {
+            CodemodWireMsg::ManifestHandshake { mods } => Some((p.to, mods.len())),
+            _ => None,
+        }).collect::<Vec<_>>();
+        bridge.set_local_manifests(mine());
+        assert!(told().is_empty(), "nobody is there");
+        bridge.update_lobby_meta(true, true, 0, Vec::new());
+        bridge.set_local_manifests(mine());
+        assert!(told().is_empty(), "nothing changed");
+        bridge.set_local_manifests(Vec::new());
+        assert_eq!(told(), [(None, 0)]);
+        bridge.set_local_manifests(mine());
+        assert_eq!(told(), [(None, 0), (None, 1)]);
+        let theirs = || CodemodWireMsg::ManifestHandshake {
+            mods: vec![ModManifestWire { mod_id: "ride".into(), version: "1".into(), api: "0.3".into(), sha256: [1; 32] }],
+        };
+        bridge.ingest_wire(1, true, theirs());
+        assert_eq!(bridge.lobby_status().mod_sync.len(), 1);
+        bridge.on_rel_reset(1);
+        assert!(bridge.lobby_status().mod_sync.is_empty(), "it may come back with other mods, or none");
+        assert_eq!(told(), [(Some(1), 1)]);
     }
 }

@@ -137,7 +137,7 @@ pub(super) fn pump(
         .difference(&current_peer_ids)
         .copied()
         .collect();
-    for pid in departed {
+    for &pid in &departed {
         coop.codemod.known_peers.remove(&pid);
         if let Ok(pid_u8) = u8::try_from(pid) {
             coop.codemod.reassembler.reset_peer(pid_u8);
@@ -155,7 +155,7 @@ pub(super) fn pump(
         .reassembler
         .prune_stale(now, std::time::Duration::from_secs(15));
 
-    for (sender, item) in inbound_rel {
+    for (sender, item) in inbound_rel.into_iter().filter(|(from, _)| !departed.contains(&u32::from(*from))) {
         if let Some(wire) = coop.codemod.reassembler.push_item_at(sender, &item, now) {
             match wire {
                 CodemodWireMsg::Inventory(data) => {

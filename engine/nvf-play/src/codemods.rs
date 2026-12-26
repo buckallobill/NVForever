@@ -689,6 +689,14 @@ impl Launch {
     }
 
     pub fn set_phase3a_bridge(&mut self, bridge: crate::codemod_p3a::Phase3aBridge) {
+        self.phase3a = Some(bridge);
+        self.tell_net_mods();
+    }
+
+    /// Give the co-op side the mods that are on and what each may do. Again whenever that
+    /// changes: the other players compare their mods with these.
+    fn tell_net_mods(&self) {
+        let Some(bridge) = &self.phase3a else { return };
         let mut manifests = Vec::new();
         let mut inventory_permissions = std::collections::BTreeMap::new();
         for id in &self.plan.order {
@@ -710,7 +718,6 @@ impl Launch {
         }
         bridge.set_inventory_permissions(inventory_permissions);
         bridge.set_local_manifests(manifests);
-        self.phase3a = Some(bridge);
     }
 
     pub fn phase3a_bridge(&self) -> Option<&crate::codemod_p3a::Phase3aBridge> {
@@ -1173,6 +1180,9 @@ pub(crate) fn sync_live_session(world: &mut World) -> bool {
                 });
             }
         });
+        if applied {
+            launch.tell_net_mods();
+        }
     });
     applied
 }
