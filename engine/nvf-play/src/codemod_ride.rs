@@ -2575,11 +2575,14 @@ fn sync_ride_state(
         let root = ride.local_pillion?;
         let pose = ride.local_pillion_pose.unwrap_or_default();
         let (_, asset) = assets.get(root).ok()?;
+        let (_, pitch, bank) = bike_angles(bike_rotation_from_frame(pose.bike_frame));
         Some(fnv_codemod::phase2d::RideStateSnapshot {
             // Use the replicated seat frame for the host-simulated ride.
             wheels: ride.guest_wheels,
             motion: fnv_codemod::phase2d::RideMotion {
                 signed_speed: signed_kmh / 3.6 * UNITS_PER_M,
+                bank,
+                pitch,
                 seat: pose.rider.to_array(),
                 seat_rotation: pose.bike_frame.to_array(),
                 eye: pose.eye.to_array(),
@@ -9069,6 +9072,20 @@ mod tests {
         assert_eq!(state.motion.seat, pose.rider.to_array());
         assert_eq!(state.motion.seat_rotation, pose.bike_frame.to_array());
         assert_eq!(state.motion.eye, pose.eye.to_array());
+
+        // Bank and pitch as the host's own rider has them: the bike is drawn from the same two.
+        for (yaw, pitch, bank) in [(0.7, 0.2, 0.4), (-2.6, -0.3, -0.6), (3.0, 0.0, 0.0)] {
+            let bike_frame = bike_frame_from_rotation(bike_rotation(yaw, pitch, bank));
+            {
+                let mut ride = world.resource_mut::<RideToggle>();
+                ride.set_local_pillion(Some(root), Some(RidePose { bike_frame, ..pose }));
+                ride.set_guest_driver_speed(Some(36.));
+            }
+            world.run_system_cached(sync_ride_state).unwrap();
+            let motion = bridge.get_ride_state().unwrap().motion;
+            assert!((motion.bank - bank).abs() < 2e-3, "bank {} not {bank}", motion.bank);
+            assert!((motion.pitch - pitch).abs() < 2e-3, "pitch {} not {pitch}", motion.pitch);
+        }
     }
 
     #[test]
