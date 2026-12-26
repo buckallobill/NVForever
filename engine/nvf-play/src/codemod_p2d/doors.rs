@@ -1300,8 +1300,15 @@ impl Phase2dState {
         let root = Vec3::from_array(candidate.pos);
         let marker = self.doors.pending.as_ref().map_or(event.pos, |t| t.travel.feet);
         let mut corrected = m.clone();
+        // The callback may have changed the rig's size with its turn.
+        let scale = self.doors.rigs.get(&m.token).map_or(m.scale, |r| r.2);
+        let grown = scale / m.scale;
+        if grown.is_finite() && grown > 1. {
+            corrected.half *= grown;
+            corrected.clearance *= grown;
+        }
         if let Some(&bounds) = self.doors.bounds.get(&m.token) {
-            let body = super::rig_box::rig_box(candidate.rot, m.scale, Some(bounds));
+            let body = super::rig_box::rig_box(candidate.rot, scale, Some(bounds));
             corrected.half = corrected.half.max(body.footing());
         }
         if !q.is_normalized() || !root.is_finite()
@@ -1556,8 +1563,8 @@ impl State {
         if m.mesh.is_some() || m.phys.is_some() {
             return false;
         }
-        let Some(&(pos, rot, _)) = self.rigs.get(&m.token) else { return false };
-        if (pos, rot) == (event.pos, event.rot) {
+        let Some(&(pos, rot, scale)) = self.rigs.get(&m.token) else { return false };
+        if (pos, rot, scale) == (event.pos, event.rot, m.scale) {
             return false;
         }
         event.pos = pos;
@@ -2175,6 +2182,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_rig_only_made_larger_is_a_correction_to_check_too() {
+        let mut state = State::default();
+        let token = HandleToken::new(7).unwrap();
+        state.depart_for_test(token, Travel {
+            world: Some(2), interior: None, feet: [0.; 3], heading_deg: 0., pitch_deg: None,
+        });
+        let mut trip = state.pending.take().unwrap();
+        let (pos, rot, scale) = (trip.event.pos, trip.event.rot, trip.mount.scale);
+        state.rigs.insert(token, (pos, rot, scale));
+        assert!(!state.adopt_pose(&trip.mount, &mut trip.event, PLAYER_REF));
+        state.rigs.insert(token, (pos, rot, scale * 2.));
+        assert!(state.adopt_pose(&trip.mount, &mut trip.event, PLAYER_REF));
+    }
+
+    #[test]
     fn a_placed_turn_needs_room_for_the_rig_and_ground_under_its_corners() {
         use fnv_codemod::phase3e::SkinnedRigSpec;
         struct Backend;
@@ -2187,12 +2209,15 @@ pub(crate) mod tests {
             }
         }
         // The callback stands the rig on its own idea of the ground, a little under ours.
-        for (wall, cliff, sink, accepted) in [
-            (true, false, 0., false),
-            (false, true, 0., false),
-            (false, false, 0., true),
-            (false, false, 12., true),
-            (false, false, 80., false),
+        for (wall, cliff, sink, size, accepted) in [
+            (true, false, 0., 1., false),
+            (false, true, 0., 1., false),
+            (false, false, 0., 1., true),
+            (false, false, 12., 1., true),
+            (false, false, 80., 1., false),
+            // The ground is 200 to each side and the rig 90 long: three times that hangs over.
+            (false, false, 0., 1.5, true),
+            (false, false, 0., 3., false),
         ] {
             let mut phys = PhysState::default();
             let marker = [500., 500., 0.];
@@ -2232,7 +2257,7 @@ pub(crate) mod tests {
             drop(st);
             let turn = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2).to_array();
             let put = [pos[0], pos[1], pos[2] - sink];
-            bridge.capture_rig(token, put, turn, 1.);
+            bridge.capture_rig(token, put, turn, size);
             let mut st = bridge.lock();
             st.doors.landing = false;
             let filter = m.filter(&phys);
