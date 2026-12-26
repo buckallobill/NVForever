@@ -733,6 +733,16 @@ impl GuestTrunks {
         (n > 0).then_some(Msg::Ack { req })
     }
 
+    /// An exit snapshot cannot wait for the host. Refuse only unanswered puts.
+    fn refund_deposits(&mut self, inv: &mut impl GuestInventory) {
+        self.waiting.retain(|_, w| {
+            if w.put {
+                inv.add(w.base, w.count);
+            }
+            !w.put
+        });
+    }
+
     /// The link to the host is gone: held stores come back (the host refuses what it had
     /// not acknowledged), unanswered takes get nothing (the host puts them back). The units
     /// given back.
@@ -813,6 +823,10 @@ pub struct CoopVehicles {
 }
 
 impl CoopVehicles {
+    pub(crate) fn before_leave_save(&mut self, sim: &mut crate::sim::SimState) {
+        self.guest.refund_deposits(&mut PlayerInventory(sim));
+    }
+
     /// A held deposit is in neither inventory until the grant settles.
     pub(crate) fn deposit_pending(&self) -> bool {
         self.trunks.waiting.values().chain(self.guest.waiting.values()).any(|w| w.put)
@@ -1009,6 +1023,14 @@ pub(crate) fn sync(
         Role::Host => host_tick(share, &mut tables, bridge, sim, active_menu.as_deref_mut(), dt),
         Role::Guest => guest_tick(share, &mut tables, (bridge, sim), active_menu.as_deref_mut(), &mut open_container, (&*state, &mut *next_state), dt),
         Role::Off => {}
+    }
+}
+
+impl CoopVehicles {
+    /// A new process in the same slot has no grants from the old one.
+    pub fn guest_restarted(&mut self, peer: u8, bridge: &Phase2dBridge, sim: &mut crate::sim::SimState) {
+        self.synced.remove(&peer);
+        self.trunks.peer_left(&mut HostStore { bridge, sim }, peer);
     }
 }
 
@@ -1733,6 +1755,25 @@ mod tests {
     }
 
     #[test]
+    fn a_restarted_slot_can_reuse_request_one() {
+        let mut share = CoopVehicles::default();
+        let mut store = Trunks::with(NET, &[]);
+        let mut sim = crate::sim::SimState::over_placed([]);
+        share.synced.insert(1);
+        assert!(share.trunks.open(&mut store, 1, NET));
+        assert_eq!(share.trunks.put(&mut store, 1, NET, 1, 7, 1), 1);
+        assert!(share.deposit_pending());
+        share.guest_restarted(1, &Phase2dBridge::new(), &mut sim);
+        assert!(!share.deposit_pending());
+        assert!(!share.synced.contains(&1));
+        assert!(!share.trunks.views(1, NET));
+        assert!(share.trunks.open(&mut store, 1, NET));
+        assert_eq!(share.trunks.put(&mut store, 1, NET, 1, 8, 2), 2);
+        assert_eq!(share.trunks.ack(&mut store, 1, 1), Some(NET));
+        assert_eq!((store.total(7), store.total(8)), (0, 2));
+    }
+
+    #[test]
     fn two_guests_taking_the_last_item_at_once_leave_it_with_exactly_one() {
         let mut trunks = Trunks::with(NET, &[(STIMPAK, 1)]);
         let mut host = HostTrunks::default();
@@ -1762,6 +1803,20 @@ mod tests {
         h.open(&mut again, 1, NET);
         assert_eq!(h.take(&mut again, 1, NET, 5, STIMPAK, 1), 1);
         assert_eq!(h.take(&mut again, 1, NET, 5, STIMPAK, 1), 0);
+    }
+
+    #[test]
+    fn leave_snapshot_refunds_a_pending_put_before_any_late_grant() {
+        let mut guest = GuestTrunks::default();
+        let mut pack = Pack::default();
+        let Msg::Put { req, .. } = guest.put(NET, 7, 2).unwrap() else { unreachable!() };
+        guest.take(NET, 8, 1).unwrap();
+        guest.refund_deposits(&mut pack);
+        assert_eq!(pack.count(7), 2);
+        assert_eq!(guest.waiting(), 1);
+        assert_eq!(guest.granted(&mut pack, req, 2), None);
+        assert_eq!(guest.link_lost(&mut pack), 0);
+        assert_eq!(pack.count(7), 2);
     }
 
     #[test]

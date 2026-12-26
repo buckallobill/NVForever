@@ -103,6 +103,13 @@ struct TravelLeave {
     retry_in: f32,
 }
 
+struct DoorPlacement {
+    world: u32,
+    pos: [f32; 3],
+    rot: [f32; 4],
+    left: f32,
+}
+
 struct ContactTrace {
     id: u32,
     other: u32,
@@ -552,9 +559,8 @@ pub struct VehiclePassengersState {
     thrown_out: Option<(u32, f32)>,
     /// Guest only: retry leaving this exact seat until the host no longer assigns it.
     travelled_out: Option<TravelLeave>,
-    /// Guest: the host's last door placement this player has not followed yet (vehicle, world,
-    /// pose, seconds left). The car or the seat table can arrive just after it.
-    placed: Option<(u32, u32, [f32; 3], [f32; 4], f32)>,
+    /// Guests hear every crossing. A later car must not replace ours.
+    placed: BTreeMap<u32, DoorPlacement>,
     /// Guest only: where the scripts saw the local player's seat this frame, and where it is drawn.
     camera_seat: Option<([f32; 3], [f32; 3])>,
     /// Last logged local/host seat assignments so enter/leave logs fire cleanly once.
@@ -723,7 +729,7 @@ impl VehiclePassengersState {
             self.replicas.clear();
             self.newest_pose = None;
             self.travelled_out = None;
-            self.placed = None;
+            self.placed.clear();
             self.attachment_clock = 0.0;
             self.replica_clock = 0.0;
             self.contact_frame = None;
@@ -849,7 +855,25 @@ impl VehiclePassengersState {
 
     fn enter_requested(&mut self, vehicle_id: u32) {
         self.travelled_out = self.travelled_out.filter(|left| left.seat.0 != vehicle_id);
+        // This boarding started after any placements already heard for the car.
+        self.placed.remove(&vehicle_id);
         self.cancel_local_throw();
+    }
+
+    fn remember_placement(&mut self, id: u32, world: u32, pos: [f32; 3], rot: [f32; 4]) {
+        // The reliable stream put our ejection before this car's crossing.
+        if self.thrown_before_gate(id) {
+            self.placed.remove(&id);
+            return;
+        }
+        self.placed.insert(id, DoorPlacement { world, pos, rot, left: PLACED_KEPT });
+    }
+
+    fn age_placements(&mut self, dt: f32) {
+        self.placed.retain(|_, p| {
+            p.left -= dt;
+            p.left > 0.0
+        });
     }
 
     fn travel_leave_due(&mut self, dt: f32) -> Option<u32> {
@@ -888,7 +912,7 @@ impl VehiclePassengersState {
         }
         self.guest_local_seat = None;
         self.travelled_out = Some(TravelLeave { seat, retry_in: 0.0 });
-        self.placed = None;
+        self.placed.clear();
         Some(from)
     }
 
@@ -1733,7 +1757,11 @@ fn handle_host_coop_messages(
                 if matches!(v.kind, LiveVehicleRef::Bike(_)) {
                     center += v.up_game * v.half_extents.z;
                 }
-                if !coop.guest_can_board(from_peer, here, now, center, v.frame, v.half_extents) {
+                let location = match (v.kind, world_p.bridge2d.as_deref()) {
+                    (LiveVehicleRef::Car(token), Some(bridge)) => bridge.boarding_location(token, *here),
+                    _ => *here,
+                };
+                if !coop.guest_can_board(from_peer, &location, now, center, v.frame, v.half_extents) {
                     continue;
                 }
                 let allow_driver = true;
@@ -2188,13 +2216,12 @@ fn handle_guest_coop_sync(
             continue;
         }
         if let SeatWireMsg::DoorPlaced { vehicle_id, world, pos, rot } = message {
-            state.placed = Some((vehicle_id, world, pos, rot, PLACED_KEPT));
+            state.remember_placement(vehicle_id, world, pos, rot);
             if let Some(v)=vehicles.iter().find(|v|v.vehicle_id==vehicle_id) {
                 if let (LiveVehicleRef::Car(tok),Some(bridge))=(v.kind,world_p.bridge2d.as_deref()) {
                     state.replicas.remove(&vehicle_id);
-                    if bridge.follow_vehicle_door(tok,world,pos,rot) {
-                        state.placed = None;
-                    }
+                    // Move the car now. Decide who goes after this frame's seat mirror.
+                    bridge.follow_vehicle_door(tok, world, pos, rot, None);
                 }
             }
             continue;
@@ -2478,20 +2505,20 @@ fn handle_guest_coop_sync(
             }
         }
     }
-    if let Some((vehicle_id, world, pos, rot, left)) = state.placed.take() {
-        let seated = state.seats.iter().any(|(&(id, _), &who)| id == vehicle_id && who == VehicleOccupant::Player(my_peer));
+    if let Some((vehicle_id, index)) = host_assigned {
         let car = vehicles.iter().find(|v| v.vehicle_id == vehicle_id).and_then(|v| match v.kind {
             LiveVehicleRef::Car(tok) => Some(tok),
             _ => None,
         });
-        let followed = seated && car.zip(world_p.bridge2d.as_deref()).is_some_and(|(tok, bridge)| {
-            state.replicas.remove(&vehicle_id);
-            bridge.follow_vehicle_door(tok, world, pos, rot)
-        });
-        if !followed && left > dt {
-            state.placed = Some((vehicle_id, world, pos, rot, left - dt));
+        if let (Some(p), Some(bridge)) = (state.placed.get(&vehicle_id), world_p.bridge2d.as_deref()) {
+            let token = car.or_else(|| bridge.hidden_moving_car(|net| crate::vehicle_lights::car_id(net) == vehicle_id));
+            if token.is_some_and(|t| bridge.follow_vehicle_door(t, p.world, p.pos, p.rot, Some(index))) {
+                state.replicas.remove(&vehicle_id);
+                state.placed.remove(&vehicle_id);
+            }
         }
     }
+    state.age_placements(dt);
     if let Some(ride) = world_p.ride.as_deref_mut() {
         let bikes: Vec<_> = vehicles.iter().filter_map(|v| match v.kind {
             LiveVehicleRef::Bike(root) => {
@@ -4028,6 +4055,33 @@ mod tests {
         late_joiner.set_coop_role::<true>(true, false, 3);
         late_joiner.guest_apply_host_seats(decoded.vehicle_seats());
         assert_eq!(late_joiner.seat_assignments(), host.seat_assignments());
+    }
+
+    #[test]
+    fn three_crossings_keep_the_first_cars_late_seat_destination() {
+        let mut guest = VehiclePassengersState::default();
+        for id in 7..10 {
+            guest.remember_placement(id, id + 10, [0.; 3], Quat::IDENTITY.to_array());
+            guest.age_placements(0.1);
+        }
+        assert_eq!(guest.placed.remove(&7).unwrap().world, 17);
+        assert!(!guest.placed.contains_key(&7));
+        assert_eq!(guest.placed.len(), 2);
+        guest.age_placements(PLACED_KEPT);
+        assert!(guest.placed.is_empty());
+    }
+
+    #[test]
+    fn boarding_at_the_destination_does_not_replay_the_crossing() {
+        let mut guest = VehiclePassengersState::default();
+        guest.set_coop_role::<true>(true, false, 3);
+        guest.remember_placement(7, 2, [0.; 3], Quat::IDENTITY.to_array());
+        guest.age_placements(0.2);
+        guest.enter_requested(7);
+        guest.put_in_seat((7, 1), VehicleOccupant::Player(3));
+        assert!(!guest.placed.contains_key(&7));
+        guest.remember_placement(7, 1, [0.; 3], Quat::IDENTITY.to_array());
+        assert_eq!(guest.placed[&7].world, 1);
     }
 
     #[test]

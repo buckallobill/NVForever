@@ -1569,9 +1569,11 @@ impl Phase2dBridge {
             st.doors.remote.push_back((t, actor, peer, door));
         }
     }
-    /// Whether the player sat in it and follows: `false` asks the caller to try again once the
-    /// vehicle and its seats are here.
-    pub fn follow_vehicle_door(&self, t: HandleToken, world: u32, pos: [f32; 3], rot: [f32; 4]) -> bool {
+    /// The seat is from the current host table. A destination-space car can be
+    /// hidden before its first local seat mirror, and an old mirror can be stale.
+    pub fn follow_vehicle_door(
+        &self, t: HandleToken, world: u32, pos: [f32; 3], rot: [f32; 4], seat: Option<usize>,
+    ) -> bool {
         let mut st = self.lock();
         if !st.coop_guest_mode {
             return false;
@@ -1583,10 +1585,7 @@ impl Phase2dBridge {
         v.remote_pose_override = Some((pos, rot, 0.));
         v.last_state.pos = pos;
         v.last_state.rot = rot;
-        let Some(i) = v.seats.iter().position(|a| *a == Some(PLAYER_REF)) else {
-            return false;
-        };
-        let Some(s) = v.spec.seats.get(i) else { return false };
+        let Some(s) = seat.and_then(|i| v.spec.seats.get(i)) else { return false };
         let feet = transform_point(pos, rot, s.local_pos);
         let forward = Quat::from_array(rot) * Vec3::Y;
         st.doors.follow = Some(Travel {
@@ -2291,6 +2290,28 @@ pub(crate) mod tests {
         }
         b.engine_mount_actor(t, 1, PLAYER_REF).unwrap();
         (b, t)
+    }
+
+    #[test]
+    fn a_late_seat_follows_a_car_hidden_by_its_placement() {
+        let (b, t) = seated_player();
+        {
+            let mut st = b.lock();
+            st.coop_guest_mode = true;
+            st.doors.here = Some(SavedObjectSpace::Exterior(1));
+            st.vehicles.get_mut(&t).unwrap().coop_net = Some(42);
+        }
+        let rot = Quat::IDENTITY.to_array();
+        let pos = [1000., 200., 50.];
+        assert!(!b.follow_vehicle_door(t, 2, pos, rot, None));
+        assert!(b.lock().doors.follow.is_none(), "ignore the previous seat mirror");
+        b.sync_remote_seats(t, &[]);
+        assert!(b.vehicles_snapshot().is_empty());
+        let hidden = b.hidden_moving_car(|net| net == 42).unwrap();
+        assert!(b.follow_vehicle_door(hidden, 2, pos, rot, Some(1)));
+        let trip = b.lock().doors.follow.take().unwrap();
+        assert_eq!((trip.world, trip.feet), (Some(2), [1020., 200., 75.]));
+        assert!(b.lock().doors.follow.is_none());
     }
 
     #[test]

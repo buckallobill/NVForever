@@ -118,7 +118,7 @@ impl Phase2dBridge {
     }
 
     pub fn vehicle_phys_id(&self, token: HandleToken) -> Option<u32> {
-        self.lock().vehicles.get(&token).map(|v| v.phys_id)
+        self.lock().vehicles.get(&token).filter(|v| v.spawned_in_phys).map(|v| v.phys_id)
     }
 
     pub fn take_throws(&self) -> Vec<Throw> {
@@ -169,6 +169,17 @@ mod tests {
         v.last_state.linear_vel = [0.0, 1000.0, 0.0];
         v.seats = seats;
         v
+    }
+
+    #[test]
+    fn a_reserved_physics_id_is_not_a_throw_collider() {
+        let b = Phase2dBridge::new();
+        let v = car(vec![Some(PLAYER_REF), None]);
+        let token = v.token;
+        b.lock().vehicles.insert(token, v);
+        assert_eq!(b.vehicle_phys_id(token), None);
+        b.lock().vehicles.get_mut(&token).unwrap().spawned_in_phys = true;
+        assert_eq!(b.vehicle_phys_id(token), Some(9));
     }
 
     #[test]

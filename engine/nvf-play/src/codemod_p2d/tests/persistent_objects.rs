@@ -227,6 +227,22 @@ fn collision_cell_removal_and_return_streams_the_same_handle_once() {
 }
 
 #[test]
+fn an_occupied_car_keeps_its_boarding_space_away_from_the_host() {
+    let b = Phase2dBridge::new();
+    let own = owner("objects");
+    define(&b, &own, true);
+    let t = persistent(&b, &own, 1, "slot");
+    b.lock().reconcile_objects(SavedObjectSpace::Exterior(5), |_| true);
+    b.engine_mount_actor(t, 0, 99).unwrap();
+    b.lock().reconcile_objects(SavedObjectSpace::Interior(9), |_| false);
+    let host = crate::Location { world: 5, interior: Some(9) };
+    assert_eq!(b.vehicles_snapshot().len(), 1);
+    assert_eq!(b.boarding_location(t, host), crate::Location { world: 5, interior: None });
+    b.lock().doors.worlds.insert(t, 7);
+    assert_eq!(b.boarding_location(t, host), crate::Location { world: 7, interior: None });
+}
+
+#[test]
 fn a_streamed_trunk_still_checks_reach_after_the_host_returns() {
     let b = Phase2dBridge::new();
     let own = owner("objects");

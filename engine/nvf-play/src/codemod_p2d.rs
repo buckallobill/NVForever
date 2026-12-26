@@ -1624,6 +1624,16 @@ impl Phase2dBridge {
         std::mem::take(&mut self.lock().guest_repair_requests)
     }
 
+    /// A remote driver can take an occupied car out of the host's world.
+    pub fn boarding_location(&self, token: HandleToken, here: crate::Location) -> crate::Location {
+        let st = self.lock();
+        match st.vehicles.get(&token).and_then(|v| st.home_space(v)) {
+            Some(SavedObjectSpace::Exterior(world)) => crate::Location { world, interior: None },
+            Some(SavedObjectSpace::Interior(cell)) => crate::Location { interior: Some(cell), ..here },
+            None => here,
+        }
+    }
+
     pub fn seat_net(&self, token: HandleToken) -> u64 {
         self.lock().vehicles.get(&token).and_then(|v| v.coop_net).unwrap_or(token.get())
     }
