@@ -618,8 +618,10 @@ pub fn drive_codemod_hud(
     mut root_vis_q: Query<&mut Visibility, With<CodemodHudRoot>>,
     mut node_q: Query<(&mut Node, &mut BackgroundColor, &mut BorderColor, &mut ZIndex), Without<CodemodHudRoot>>,
     mut text_q: Query<(&mut Text, &mut TextFont, &mut TextColor, &mut TextLayout)>,
+    cover: nvf_play::mod_overlay::ViewCover,
 ) {
-    let shown = hud_view.as_deref().is_none_or(|v| v.shown);
+    let covered = cover.up();
+    let shown = hud_view.as_deref().is_none_or(|v| v.shown) && !covered;
     if let Some(root) = state.root {
         if let Ok(mut vis) = root_vis_q.get_mut(root) {
             vis.set_if_neq(if shown {
@@ -1034,8 +1036,8 @@ pub fn drive_codemod_hud(
         }
     }
 
-    // Expire timed HUD elements and reclaim their handles.
-    let dt = time.delta_secs().clamp(0.0, 0.25);
+    // Expire timed HUD elements and reclaim their handles. Their time starts once they can be seen.
+    let dt = if covered { 0.0 } else { time.delta_secs().clamp(0.0, 0.25) };
     let mut expired = Vec::new();
     for (key, elem) in &mut state.elements {
         if let HudElementKind::Text {prompt,hidden}=&mut elem.kind {
@@ -1088,6 +1090,35 @@ mod tests {
             .add_systems(Update, (publish_camera_projection, drive_codemod_hud, style_hud_letters).chain());
         app.world_mut().resource_mut::<HudView>().shown = true;
         app
+    }
+
+    #[test]
+    fn behind_a_loads_picture_nothing_shows_and_a_timed_one_keeps_its_time() {
+        let mut app = setup_hud_app();
+        app.insert_resource(nvf_play::loading::Loading::mods_picture_for_test(false));
+        app.world().resource::<Phase2b1Bridge>().apply_action(Phase2b1Action::Command(Phase2b1Command::DrawStroke {
+            owner: test_owner("app"),
+            token: HandleToken::new(1).unwrap(),
+            spec: HudRectSpec {
+                x: 0.1, y: 0.2, w: 0.4, h: 0.5, fill: Rgba::WHITE,
+                border_color: Rgba::WHITE, border_width: 2.0, z_order: 0, ttl_secs: Some(0.5),
+            },
+            radius: None,
+        }));
+        let step = |app: &mut App| {
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(200));
+            app.update();
+            let state = app.world().resource::<CodemodHudState>();
+            let shown = *app.world().get::<Visibility>(state.root.unwrap()).unwrap();
+            (shown, state.elements.len())
+        };
+        for _ in 0..10 {
+            assert_eq!(step(&mut app), (Visibility::Hidden, 1));
+        }
+        app.insert_resource(nvf_play::loading::Loading::default());
+        assert_eq!(step(&mut app), (Visibility::Inherited, 1), "at once");
+        assert_eq!(step(&mut app), (Visibility::Inherited, 1));
+        assert_eq!(step(&mut app).1, 0, "its half second has passed");
     }
 
     #[test]

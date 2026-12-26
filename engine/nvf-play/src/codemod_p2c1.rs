@@ -1586,6 +1586,7 @@ fn codemod_terminal_draw(
     commands
         .spawn((
             CodemodTerminalRoot,
+            crate::mod_overlay::ModOverlay::default(),
             Node {
                 position_type: PositionType::Absolute,
                 left: Val::Px(0.0),

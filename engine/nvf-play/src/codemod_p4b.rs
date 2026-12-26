@@ -1518,6 +1518,7 @@ pub fn sync_cutscene_hud_ui(
         commands
             .spawn((
                 CutsceneHudOverlayRoot,
+                crate::mod_overlay::ModOverlay::default(),
                 Node {
                     position_type: PositionType::Absolute,
                     width: Val::Percent(100.0),

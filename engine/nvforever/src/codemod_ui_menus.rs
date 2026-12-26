@@ -1089,6 +1089,7 @@ fn ensure_ui_root(commands: &mut Commands, state: &mut CodemodUiMenusState) -> E
     let root = commands
         .spawn((
             CodemodUiMenusRoot,
+            nvf_play::mod_overlay::ModOverlay::default(),
             Node {
                 position_type: PositionType::Absolute,
                 left: Val::Px(0.0),
@@ -4508,6 +4509,7 @@ fn sync_dialogue_v04_overlay(
             let root = commands
                 .spawn((
                     DialogueV04RootMarker,
+                    nvf_play::mod_overlay::ModOverlay::default(),
                     GlobalZIndex(DIALOGUE_V04_GLOBAL_Z),
                     Node {
                         position_type: PositionType::Absolute,

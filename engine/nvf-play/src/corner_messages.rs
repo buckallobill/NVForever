@@ -358,7 +358,7 @@ fn draw(
     mut kit: Local<crate::interface::Kept<Kit>>,
     state: Option<Res<State<crate::PlayState>>>,
     driven: Option<Res<crate::player::ViewDriven>>,
-    (kill_cam, vats, photo, phase3f, mut rebuild): (Option<Res<crate::kill_cam::KillCam>>, Option<Res<crate::vats_mode::VatsMode>>, Option<Res<crate::photo_mode::PhotoMode>>, Option<Res<crate::codemod_p3f::Phase3fBridge>>, crate::interface::HudRebuild),
+    (kill_cam, vats, photo, phase3f, loading, mut rebuild): (Option<Res<crate::kill_cam::KillCam>>, Option<Res<crate::vats_mode::VatsMode>>, Option<Res<crate::photo_mode::PhotoMode>>, Option<Res<crate::codemod_p3f::Phase3fBridge>>, Option<Res<crate::loading::Loading>>, crate::interface::HudRebuild),
 ) {
     // The HUD's lengths at the UI scale (`crate::interface::hud_units`, #1631).
     let _hud = crate::interface::hud_units();
@@ -383,7 +383,9 @@ fn draw(
     let photo = photo.is_some_and(|p| p.on);
     // A visible modal code-mod panel holds them as any menu does.
     let modal = crate::codemod_p3f::Phase3fBridge::modal_hides_hud(phase3f.as_deref());
-    let held = held(panel.view.is_some(), state.map(|s| *s.get()), driven.is_some_and(|d| d.0), cut || photo || modal);
+    // Nor does their time run behind a load's picture kept for the code mods' models.
+    let picture = loading.is_some_and(|l| l.mods_picture());
+    let held = held(panel.view.is_some(), state.map(|s| *s.get()), driven.is_some_and(|d| d.0), cut || photo || modal || picture);
     if !despawned {
         for (_, mut v) in &mut roots {
             v.set_if_neq(if held { Visibility::Hidden } else { Visibility::Inherited });
@@ -814,6 +816,22 @@ End)"#;
 
         let _ = app.world_mut().resource_mut::<crate::phys::PhysState>().place_player([0.0; 3], 60.0, 1000.0);
         app
+    }
+
+    #[test]
+    fn a_message_keeps_its_time_behind_a_loads_picture() {
+        let mut app = run_scripts_test_app();
+        app.insert_resource(crate::loading::Loading::mods_picture_for_test(false));
+        app.world_mut().resource_mut::<CornerMessages>().push(note("Horse is down", Some(5.0)));
+        for _ in 0..20 {
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs(1));
+            app.update();
+        }
+        assert!(app.world().resource::<CornerMessages>().showing().is_none(), "not begun");
+        assert_eq!(app.world().resource::<CornerMessages>().total(), 1, "nor lost");
+        app.insert_resource(crate::loading::Loading::default());
+        app.update();
+        assert_eq!(app.world().resource::<CornerMessages>().showing().unwrap().text, "Horse is down");
     }
 
     #[test]

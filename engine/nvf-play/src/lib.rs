@@ -182,6 +182,7 @@ pub mod aim_assist;
 pub mod knockouts;
 pub mod loading;
 pub mod loading_look;
+pub mod mod_overlay;
 pub mod lobby;
 pub mod lobby_settings;
 pub mod split_screen;

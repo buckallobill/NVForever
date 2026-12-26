@@ -934,12 +934,13 @@ fn sync_render_fx(
     mut commands: Commands,
     bridge: Option<Res<Phase3cBridge>>,
     mut state: ResMut<CodemodRenderFxState>,
-    (vfx_state, hud_view, sim, p2c, real): (
+    (vfx_state, hud_view, sim, p2c, real, cover): (
         Option<Res<CodemodVfxState>>,
         Option<Res<HudView>>,
         Option<Res<nvf_play::sim::SimState>>,
         Option<Res<nvf_play::codemod_p2c::Phase2cBridge>>,
         Option<Res<Time<Real>>>,
+        nvf_play::mod_overlay::ViewCover,
     ),
     time: Res<Time>,
     mut shaders: ResMut<Assets<Shader>>,
@@ -974,7 +975,7 @@ fn sync_render_fx(
     let dt = time.delta_secs();
     state.elapsed_secs += dt;
 
-    let shown = hud_view.as_deref().is_none_or(|v| v.shown);
+    let shown = hud_view.as_deref().is_none_or(|v| v.shown) && !cover.up();
     if let Some(root) = state.hud_root {
         if let Ok(mut vis) = hud_roots.get_mut(root) {
             let want = if shown {

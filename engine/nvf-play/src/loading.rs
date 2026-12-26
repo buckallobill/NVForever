@@ -302,6 +302,8 @@ pub struct Loading {
     /// The picture is kept for them ([`ModsWait`]), and the world stands still under it.
     mods_picture: bool,
     mods_still: bool,
+    /// The picture of the screen that came down is still over the game ([`ArrivalPicture`]).
+    arrival: bool,
     /// The last screen that came down, timed (issue #2407): nvforever's reports send it
     /// with a slow load.
     pub last_phases: Option<LoadPhases>,
@@ -416,6 +418,11 @@ impl Loading {
         self.mods_picture
     }
 
+    /// Whether the game's view is covered: a screen is up, or its picture is still there.
+    pub fn covers_view(&self) -> bool {
+        self.active() || self.waiting_click || self.arrival
+    }
+
     /// Whether the world stands still under that picture, as under a screen: the clock
     /// (`crate::pause::freeze_picture`), the scripts and the AI (`crate::script`).
     pub fn holds_world(&self) -> bool {
@@ -509,7 +516,7 @@ impl Loading {
     /// A load's picture kept for the code mods' models, the world standing still or not.
     #[cfg(any(test, feature = "test-support"))]
     pub fn mods_picture_for_test(still: bool) -> Loading {
-        Loading { mods_picture: true, mods_still: still, ..default() }
+        Loading { mods_picture: true, mods_still: still, arrival: true, ..default() }
     }
 
     /// A start's screen that is up, and settling or not, for the tests of who follows it.
@@ -612,9 +619,10 @@ fn picture_stays(frames: u32, waited: f64, busy: bool) -> bool {
 /// Take the screen's nodes down as the game goes on: at once without scripts, else once
 /// the place's OnLoad blocks have had their frames ([`ArrivalPicture`]), and after a `load`
 /// the code mods' first models are there ([`ModsWait`]).
-fn uncover(commands: &mut Commands, roots: &Query<Entity, With<LoadingRoot>>, scripts: Option<&crate::script::ScriptState>, now: f64, load: bool) {
+fn uncover(commands: &mut Commands, loading: &mut Loading, roots: &Query<Entity, With<LoadingRoot>>, scripts: Option<&crate::script::ScriptState>, now: f64, load: bool) {
     for e in roots {
         if scripts.is_some_and(|s| s.rt.is_some()) {
+            loading.arrival = true;
             commands.entity(e).remove::<LoadingRoot>().insert(ArrivalPicture { since: now, frames: 0, laid: false, mods: load.then(ModsWait::default) });
         } else {
             commands.entity(e).despawn();
@@ -641,6 +649,7 @@ fn end_arrival(
     let mods_on = crate::codemods::Launch::mods_on(launch.as_deref(), false) && !loading.active();
     let models = loading.mod_models;
     let mut up = (false, false);
+    let mut arrival = false;
     for (e, mut p) in &mut pictures {
         p.frames += 1;
         let waited = real.elapsed_secs_f64() - p.since;
@@ -651,6 +660,7 @@ fn end_arrival(
             let game = if clock.is_paused() && !loading.mods_still { real.delta_secs_f64() } else { clock.delta_secs_f64() };
             if mods.stays(frames, waited, game, models) {
                 up = (true, mods.still() && !friends);
+                arrival = true;
                 continue;
             }
             if mods.placed {
@@ -661,6 +671,7 @@ fn end_arrival(
         }
         if limbs {
             p.laid |= frames >= ARRIVAL_FRAMES;
+            arrival = true;
             continue;
         }
         if p.laid {
@@ -670,6 +681,9 @@ fn end_arrival(
     }
     if (loading.mods_picture, loading.mods_still) != up {
         (loading.mods_picture, loading.mods_still) = up;
+    }
+    if loading.arrival != arrival {
+        loading.arrival = arrival;
     }
 }
 
@@ -706,6 +720,7 @@ impl Plugin for LoadingPlugin {
                 hold_input.after(bevy::input::InputSystems).after(crate::pad::menu_keys).after(crate::test_aid::real_presses).before(bevy::ui::UiSystems::Focus),
             )
             .add_systems(Update, (send.in_set(PlaySet::Input), (sync_location_load_screens, begin_start, begin, hold, black_fade, look::fit_tip, look::turn_emblem).chain().in_set(PlaySet::Sync)))
+            .add_systems(PostUpdate, crate::mod_overlay::hide_under_cover.before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate))
             .add_systems(Last, (end_arrival, finish).chain().in_set(LoadingFinish));
         crate::settings::add_setting(
             app,
@@ -1314,7 +1329,8 @@ fn finish(
         }
         loading.waiting_click = false;
         info!("loading screen: taken down on a press (tweak)");
-        uncover(&mut commands, &roots, scripts.as_deref(), real.elapsed_secs_f64(), !loading.clicked_after_travel);
+        let load = !loading.clicked_after_travel;
+        uncover(&mut commands, &mut loading, &roots, scripts.as_deref(), real.elapsed_secs_f64(), load);
         clock.unpause();
         next.set(PlayState::Playing);
         return;
@@ -1450,7 +1466,7 @@ fn finish(
         info!("loading screen: all is in, waiting for a press (tweak)");
         return;
     }
-    uncover(&mut commands, &roots, scripts.as_deref(), now, starting);
+    uncover(&mut commands, &mut loading, &roots, scripts.as_deref(), now, starting);
     clock.unpause();
     next.set(PlayState::Playing);
 }
@@ -2213,6 +2229,7 @@ mod tests {
         app.update();
         let l = app.world().resource::<Loading>();
         assert!(l.mods_picture() && !l.holds_world(), "the mods run");
+        assert!(l.covers_view(), "their layers wait");
         app.init_resource::<ButtonInput<KeyCode>>().init_resource::<crate::bindings::ControlHold>();
         app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyW);
         for _ in 0..12 {
@@ -2235,7 +2252,7 @@ mod tests {
         }
         assert_eq!(left(&mut app), 0);
         let l = app.world().resource::<Loading>();
-        assert!(!l.mods_picture() && !l.holds_world(), "the game goes on");
+        assert!(!l.mods_picture() && !l.holds_world() && !l.covers_view(), "the game goes on");
         app.update();
         assert!(!app.world().resource::<crate::bindings::ControlHold>().picture, "and the controls");
     }
