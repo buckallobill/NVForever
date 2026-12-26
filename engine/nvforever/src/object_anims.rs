@@ -109,6 +109,12 @@ pub struct GroupRig {
 }
 
 impl GroupRig {
+    /// Report the model's own loop only before a scripted group has taken its place.
+    pub(crate) fn mechanism_rig(&self, playing: Option<&Playing>) -> fnv_game::coop_party_menu::MechanismRig {
+        let initial_loop = playing.filter(|p| self.selected.is_none() && !p.held && p.cycle_type != CLAMP).map(|p| p.name.clone());
+        fnv_game::coop_party_menu::MechanismRig { initial_loop }
+    }
+
     pub fn new(form_id: u32, model: Arc<PreparedModel>, source: &str, nodes: HashMap<String, Entity>) -> GroupRig {
         GroupRig {
             form_id,
@@ -959,6 +965,20 @@ mod tests {
             step_app(&mut app, 0.5);
             assert_eq!(at(&app), ("Right".to_string(), 0.5, true));
         }
+    }
+
+    #[test]
+    fn mechanism_reports_the_models_initial_loop_but_never_a_held_pose() {
+        let idle = make_clip("Idle", 0.0, 4.0, 1.0, 0);
+        let model = make_model(vec![idle.clone()], Some(idle.clone()));
+        let mut rig = GroupRig::new(75, model, "valve.nif", HashMap::new());
+        let mut playing = Playing::new("valve.nif", &idle, |_| None);
+        assert_eq!(rig.mechanism_rig(Some(&playing)).initial_loop.as_deref(), Some("Idle"));
+        playing.held = true;
+        assert!(rig.mechanism_rig(Some(&playing)).initial_loop.is_none());
+        playing.held = false;
+        rig.selected = Some(0);
+        assert!(rig.mechanism_rig(Some(&playing)).initial_loop.is_none());
     }
 
     #[test]

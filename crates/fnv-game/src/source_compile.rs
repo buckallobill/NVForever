@@ -310,6 +310,7 @@ pub(crate) fn apply(units: &mut [Compiled], recompiled: Recompiled, issues: &mut
                 c.unit.refs = refs;
                 c.unit.variables = variables;
                 c.program = program;
+                c.mechanism = Default::default();
                 c.raw = raw;
                 None
             }

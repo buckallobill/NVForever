@@ -103,6 +103,10 @@ pub struct Tables {
     /// The host: the guests that joined or whose game started again since `crate::coop_party`
     /// last took them: nothing opened for them before is on their screen.
     pub party_restarted: Vec<u8>,
+    /// Links with shared mechanisms (on a guest, the host's id only).
+    pub mechanism_peers: Vec<u8>,
+    /// The host's drawn rigs for pending mechanism requests, keyed by reference.
+    pub mechanism_rigs: HashMap<u32, fnv_game::coop_party_menu::MechanismRig>,
     /// Actions to send: table, game, blob.
     pub actions_out: Vec<(u32, u8, Vec<u8>)>,
     /// Actions from the others: from, table, game, blob.

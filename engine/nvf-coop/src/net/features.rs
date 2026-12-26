@@ -12,6 +12,7 @@ pub(super) const PARTY_GUEST_MENU: u32 = 8122;
 pub(super) const ITEM_USE: u32 = 7758;
 pub(super) const SNEAK: u32 = 8176;
 pub(super) const CHAT: u32 = 8124;
+pub(super) const MECHANISMS: u32 = 9023;
 /// Early quest completion rewards (#8652): host-only [`super::Msg::RewardEarly`] on the
 /// kind-32 lane, sent in three copies so guests get quest XP/caps at once, and the award
 /// number on the reliable [`crate::progress::Progress::Reward`] that pays the rest.
@@ -69,6 +70,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         8120 => Some("Quest Log Sync"),
         PARTY_GUEST_MENU => Some("Party Guest Menu"),
         CHAT => Some("Co-op Chat"),
+        MECHANISMS => Some("Shared Mechanisms"),
         8167 => Some("Party Host Busy"),
         REWARD_EARLY => Some("Early Quest Rewards"),
         VATS_STYLE_LOCK => Some("V.A.T.S. Style Lock"),
@@ -236,6 +238,25 @@ mod tests {
         for agreed in [current.select(&other), other.select(&current)] {
             let agreed = agreed.unwrap();
             assert!(agreed.has(ACTS) && !agreed.has(PLAYER_THROW));
+        }
+    }
+
+    #[test]
+    fn mechanisms_need_both_peers_at_the_same_revision() {
+        let current = Offer::default();
+        assert!(current.select(&current).unwrap().has(MECHANISMS));
+        for mismatch in [false, true] {
+            let mut other = current.clone();
+            if mismatch {
+                other.bump_revision(MECHANISMS);
+            } else {
+                other.without_feature(MECHANISMS);
+            }
+            for (host, guest) in [(&current, &other), (&other, &current)] {
+                let agreed = host.select(guest).unwrap();
+                assert!(!agreed.has(MECHANISMS));
+                assert!(agreed.has(PARTY_GUEST_MENU));
+            }
         }
     }
 

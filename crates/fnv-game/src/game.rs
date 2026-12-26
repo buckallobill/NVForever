@@ -10558,10 +10558,13 @@ impl<'a> Game<'a> {
         if npc_door && self.npc_door_activated(actor, target) {
             return Ok(serde_json::json!({"result": "npc door"}));
         }
-        // Party mode: a guest's use of a story object whose box the host's world reads runs
-        // there (`crate::coop_party_menu`).
-        if mode == ActMode::Hand && actor == FormId::PLAYER_REF && self.party_routes_activation(target) {
-            return Ok(self.party_ask_activate(target));
+        if mode == ActMode::Hand && actor == FormId::PLAYER_REF {
+            if self.ask_mechanism(target) {
+                return Ok(serde_json::json!({"result": "mechanism: asked the host"}));
+            }
+            if self.party_routes_activation(target) {
+                return Ok(self.party_ask_activate(target));
+            }
         }
         let has_block = self.ref_script(target).and_then(|s| self.data.enabled_script(s)).is_some_and(|u| u.has_block(event::ON_ACTIVATE));
         match mode {

@@ -222,7 +222,7 @@ both maps and journal, including completed and failed quests on a late join.
 
 [design] The host's lobby choice "Party mode" (a row on the Social tab of the Lobby menu, `lobby_settings.rs`; off by default; "Everyone plays as
 equals: any player can talk to anyone and move the shared quests on.").
-Off, everything above and the guest's limits are as they were.
+Off, the guest's conversation limits remain. Shared mechanisms below work in either mode.
 
 **What limits a guest today** [observed in the code]:
 
@@ -331,6 +331,40 @@ Off, everything above and the guest's limits are as they were.
    and a guest use one object at once its script has one set of variables, so the first answer to
    its box counts and the other does nothing, and a box a guest's line asks for then may open for
    the host.
+
+   **Which menus reach the host** [observed: `Game::run_activation`, `party_routes_activation`,
+   `party_menu_object`, `guest_panel_activated` and `run_frame_blocks`, #9023]. The menu relay applies
+   only to the guest player's hand use in Party mode. It skips placed actors and references
+   already running for the guest. The script must have an `OnActivate` block, call
+   `GetButtonPressed` somewhere and have no call recognised by `opens_screen_menu`.
+   The guest runs a crafting station's own button and screen menu locally. A linked panel
+   that activates its door with the player also gets local frame time after its local press,
+   so the guest travels. Both grants start **after** the routing decision on the first press.
+
+   **Shared mechanisms with either Party setting** [design, #9023]. Ordinary guest
+   world references get no frame blocks and `HostStory` carries no writes upstream.
+   With optional feature 9023 revision 1 agreed on this link, a hand press on a placed,
+   enabled ACTI can therefore use the same object request and `MenuReply`. A distinct
+   activation tag (`T_MECHANISM = 12`, same sequence and reference as `Activate`)
+   prevents a changed script from turning the request into a menu.
+   Without agreement the old local and Party menu rules stand.
+
+   [design] Cache the decision on the compiled script. Every use block must stay
+   on self, with at least one group play across them. Allow local assignments,
+   conditions on locals or own playback and player identity tests. Another block
+   must read own playback or a local written by the press. Exclude linked travel
+   panels, button and screen menus, and existing guest grants. This is a syntactic
+   test. It does not prove which branch runs or what later world scripts do.
+
+   [design] The host checks the sender, reach, space, current placement, script,
+   availability, loaded cell and drawn rig. It runs only the reference blocks with
+   the player as subject and action reference. Hand callbacks already ran on the
+   guest. There is no character or inventory swap. Later blocks are ordinary world
+   work. The guest waits for replicated playback, with no predicted pose, local
+   latch or automatic retry. A refusal or a late answer cannot close the switch.
+   An undrawn object can report no group even for its idle loop
+   [observed: `object_anims::drive`, `is_anim_playing`]. Refuse it until drawn.
+
 2. **Items are the guest's.** For one request the host's game seats the guest's items in the
    player's place: a condition on the player's items is asked of what that guest carries, a script's
    RemoveItem and AddItem change the guest's items, and the change goes back to the guest in the

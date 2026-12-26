@@ -32,11 +32,15 @@
 //! A talk the script begins, and a box it shows later than that, are `crate::coop_party_use`'s
 //! (#9950).
 //!
-//! Nothing here runs for a game alone or with Party mode off: single player is unchanged.
+//! Shared mechanisms (#9023) use this object route with either Party setting. The guest
+//! waits for the world's animation, so even a lost answer cannot leave a local latch set.
 
 use crate::coop_party::{Notice, Refusal, Request, PICK_REACH, TALK_REACH, WAIT};
-use crate::game::{event, menus, ActMode, Game, MessageBox};
+use crate::data::Compiled;
+use crate::game::{event, menus, ActMode, Game, InstKey, MessageBox};
 use crate::trace::EventKind;
+use fnv_script::ir::{Arg, Call, Expr, Op, RefIndex, Stmt, Token, VarRef, VarSlot};
+use fnv_script::unit::RefSlot;
 use fnv_script::vm::Value;
 use fnv_sim::FormId;
 use std::collections::{BTreeMap, BTreeSet};
@@ -48,11 +52,125 @@ pub(crate) const GET_BUTTON_PRESSED: u16 = 0x101F;
 /// CastImmediateOnSelf and DisablePlayerControls (`crate::functions`). A guest's run on the
 /// host carries its items and character, not its body ([`Game::party_button_in_menu`]).
 const ON_THE_BODY: [u16; 3] = [0x1150, 0x11D9, 0x1061];
+// As in crate::functions and crate::npc_doors.
+const PLAY_GROUP: u16 = 0x1013;
+const IS_ANIM_PLAYING: u16 = 0x1128;
+const IS_ACTION_REF: u16 = 0x1069;
+const GET_ACTION_REF: u16 = 0x10CD;
+
+fn local(v: &VarRef) -> Option<u16> {
+    match v {
+        VarRef { on: None, var: VarSlot::Local { index, .. } } => Some(*index),
+        _ => None,
+    }
+}
+
+fn number(a: &Arg) -> bool {
+    matches!(a, Arg::Int(_) | Arg::Float(_) | Arg::Enum(_)) || matches!(a, Arg::Var(v) if local(v).is_some())
+}
+
+fn own_playback(c: &Call) -> bool {
+    c.on.is_none() && c.opcode == IS_ANIM_PLAYING && c.args.len() <= 1 && c.args.iter().all(number)
+}
+
+/// Only the identity of the user may be tested. Never follow a reference or read
+/// the player's state. Unknown and extended instructions fail closed.
+fn own_expr(unit: &Compiled, expr: &Expr) -> bool {
+    let player = |r: RefIndex| unit.unit.slot(r) == Some(RefSlot::Form(FormId::PLAYER_REF.0));
+    let mut tokens = expr.0.as_slice();
+    while let Some((first, rest)) = tokens.split_first() {
+        match tokens {
+            [Token::Call { call }, Token::Ref { r }, Token::Op { op: Op::Eq | Op::Ne }, tail @ ..]
+            | [Token::Ref { r }, Token::Call { call }, Token::Op { op: Op::Eq | Op::Ne }, tail @ ..]
+                if call.on.is_none() && call.opcode == GET_ACTION_REF && call.args.is_empty() && player(*r) =>
+            {
+                tokens = tail;
+                continue;
+            }
+            _ => {}
+        }
+        match first {
+            Token::Num { .. } | Token::Op { .. } => {}
+            Token::Var { var } if local(var).is_some() => {}
+            Token::Call { call } if own_playback(call) => {}
+            Token::Call { call } if call.on.is_none() && call.opcode == IS_ACTION_REF && matches!(&call.args[..], [Arg::Ref(r)] if player(*r)) => {}
+            _ => return false,
+        }
+        tokens = rest;
+    }
+    true
+}
+
+/// A write by itself is not a read. Check the owner as well as the slot number,
+/// including reads in call arguments and nested branches.
+fn reads_mechanism(body: &[Stmt], writes: &BTreeSet<u16>) -> bool {
+    let reads = |v: &VarRef| local(v).is_some_and(|i| writes.contains(&i));
+    let call_reads = |c: &Call| own_playback(c) || c.args.iter().any(|a| matches!(a, Arg::Var(v) if reads(v)));
+    let expr_reads = |e: &Expr| e.0.iter().any(|t| match t {
+        Token::Call { call } => call_reads(call),
+        Token::Var { var } => reads(var),
+        _ => false,
+    });
+    body.iter().any(|s| match s {
+        Stmt::If { arms, otherwise } => arms.iter().any(|a| expr_reads(&a.cond) || reads_mechanism(&a.body, writes))
+            || otherwise.as_deref().is_some_and(|o| reads_mechanism(o, writes)),
+        Stmt::While { body, .. } | Stmt::ForEach { body, .. } => reads_mechanism(body, writes),
+        Stmt::Set { expr, .. } => expr_reads(expr),
+        Stmt::Call { call } => call_reads(call),
+        _ => false,
+    })
+}
+
+fn mechanism_script(unit: &Compiled) -> bool {
+    *unit.mechanism.get_or_init(|| {
+        let mut plays = false;
+        let mut writes = BTreeSet::new();
+        if unit.raw != 0 || !unit.program.top.is_empty() {
+            return false;
+        }
+        let mut safe = true;
+        for b in unit.program.blocks.iter().filter(|b| b.event == event::ON_ACTIVATE) {
+            match b.params.as_deref().unwrap_or_default() {
+                [] => {}
+                [Arg::Ref(r)] if unit.unit.slot(*r) == Some(RefSlot::Form(FormId::PLAYER_REF.0)) => {}
+                _ => return false,
+            }
+        }
+        unit.program.walk_event(event::ON_ACTIVATE, &mut |s| match s {
+            Stmt::If { arms, .. } => safe &= arms.iter().all(|a| own_expr(unit, &a.cond)),
+            Stmt::Return => {}
+            Stmt::Set { target, expr } => match local(target) {
+                Some(slot) => {
+                    writes.insert(slot);
+                    safe &= own_expr(unit, expr);
+                }
+                None => safe = false,
+            },
+            Stmt::Call { call } if call.on.is_none() && call.opcode == PLAY_GROUP && (1..=2).contains(&call.args.len()) && call.args.iter().all(number) => plays = true,
+            _ => safe = false,
+        });
+        if !safe || !plays || !unit.program.blocks.iter().any(|b| b.event != event::ON_ACTIVATE && reads_mechanism(&b.body, &writes)) {
+            return false;
+        }
+        // The first press precedes the guest's grant of local ticks for a travel panel or menu.
+        let mut calls = BTreeMap::new();
+        crate::intro::calls(&unit.program, &mut calls);
+        !calls.contains_key(&GET_BUTTON_PRESSED) && !crate::coop_party::opens_screen_menu(&calls) && !unit.game_mode_activates_link_with_player()
+    })
+}
+
 /// The owner a box the host sent carries on the guest's game: no local script reads its
 /// button ([`MessageBox::owner`]); [`Game::party_menu_tick`] sends it to the host.
 pub const HOST_BOX: &str = "party:host";
 /// Buttons a message box has at most [design: more than any message of the game has].
 pub const BUTTONS_MAX: usize = 16;
+
+/// A rig the host actually draws. A model can start a loop before any script
+/// has asked for a group, so it may not yet be in `ObjectAnims::playing`.
+#[derive(Debug, Default)]
+pub struct MechanismRig {
+    pub initial_loop: Option<String>,
+}
 
 /// What follows a guest's use of an object or its button.
 #[derive(Debug, Clone, PartialEq)]
@@ -66,7 +184,7 @@ pub enum MenuThen {
     Refused(Refusal),
 }
 
-/// The host's answer to [`Request::Activate`] or [`Request::Button`].
+/// The host's answer to an object use or button.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MenuReply {
     pub then: MenuThen,
@@ -118,6 +236,61 @@ pub struct MenuState {
 }
 
 impl Game<'_> {
+    /// Recheck the live reference on both sides. Only the program decision is cached.
+    fn mechanism_object(&self, reference: FormId) -> bool {
+        let Some(p) = self.world.placed.get(reference) else { return false };
+        let Some(script) = self.ref_script(reference) else { return false };
+        &p.sig == b"REFR" && !p.parent_activate_only
+            && crate::functions::base_of(self, reference).and_then(|b| self.data.sig(b)) == Some(*b"ACTI")
+            && self.present(reference) && !self.activation_refused(reference)
+            && !self.guest_own_refs.contains_key(&reference)
+            && !self.script_blocked(InstKey::Ref { reference }, script, event::ON_ACTIVATE)
+            && self.data.enabled_script(script).is_some_and(mechanism_script)
+    }
+
+    /// The guest has already run the hand callbacks and vetoes. No menu, local
+    /// playback or wait state to undo on refusal, timeout or a late answer.
+    pub(crate) fn ask_mechanism(&mut self, reference: FormId) -> bool {
+        if !self.coop_guest || !self.party.mechanisms || !self.mechanism_object(reference) {
+            return false;
+        }
+        self.party.out.push(Request::Mechanism { reference });
+        true
+    }
+
+    /// A negotiated use in the world's simulation. Only the object's own blocks
+    /// run here. Supply the player identity without swapping either character.
+    pub fn party_mechanism(&mut self, guest: u8, at: Option<FormId>, reference: FormId, rig: Option<&MechanismRig>) -> MenuReply {
+        if self.loading || self.world_logic_off || self.toggles.scripts_off || !self.anims.driven {
+            return MenuReply::refused(Refusal::Busy);
+        }
+        let Some(rig) = rig else { return MenuReply::refused(Refusal::NotAvailable) };
+        if guest == 0 || self.coop_guest || !self.mechanism_object(reference)
+            || !self.cell_of(reference).is_some_and(|c| self.loaded_cells.contains(&c) && self.own_cells.contains(&c))
+        {
+            return MenuReply::refused(Refusal::NotAvailable);
+        }
+        if let Err(why) = self.party_reach(guest, at, reference, TALK_REACH) {
+            return MenuReply::refused(why);
+        }
+        // Never reinstate the initial loop over a group requested earlier this
+        // frame (two guests), or a one-shot already holding its final pose.
+        let initial = self.anims.playing(reference).is_none() && self.anims.asked(reference).is_none();
+        if initial {
+            let group = rig.initial_loop.as_deref().and_then(|name| self.anim_group_code(name));
+            self.anims.set_playing(reference, group);
+        }
+        let player = FormId::PLAYER_REF;
+        let ran = self.ref_blocks(reference, event::ON_ACTIVATE, Some(Value::Ref(player.0)), Some(player));
+        if initial && self.anims.asked(reference).is_none() {
+            self.anims.set_playing(reference, None);
+        }
+        if !ran {
+            return MenuReply::refused(Refusal::NotAvailable);
+        }
+        MenuReply { then: MenuThen::Done, items: Vec::new() }
+    }
+
     // ---- the guest -----------------------------------------------------------------
 
     /// A guest with Party mode on leaves the use of `target` to the host (module notes): an
@@ -411,5 +584,108 @@ impl Game<'_> {
     /// Guest `guest` left: its box is forgotten.
     pub fn party_menu_forget(&mut self, guest: u8) {
         self.party.menu.boxes.remove(&guest);
+    }
+}
+
+#[cfg(test)]
+mod mechanisms {
+    use super::*;
+    use fnv_script::ir::{Arm, Block, Program, VarLetter, XExpr};
+    use fnv_script::unit::{ScriptUnit, UnitOwner};
+
+    fn call(opcode: u16, on: Option<RefIndex>, args: Vec<Arg>) -> Call {
+        Call { opcode, on, has_params: !args.is_empty(), args }
+    }
+
+    fn valve(press: Vec<Stmt>, watch: Vec<Stmt>) -> Compiled {
+        let unit = ScriptUnit {
+            plugin: "Steam.esm".into(), owner: UnitOwner::Script { form: 70 }, kind: fnv_script::ScriptKind::Object,
+            header: Default::default(), variables: Vec::new(), refs: vec![RefSlot::Form(71), RefSlot::Form(FormId::PLAYER_REF.0)],
+            has_scda: true, bytes: Vec::new(), source: None,
+        };
+        let blocks = vec![
+            Block { event: event::ON_ACTIVATE, params: None, body: press },
+            Block { event: event::GAME_MODE, params: None, body: watch },
+        ];
+        Compiled::new(unit, Program { blocks, ..Default::default() }, 0)
+    }
+
+    fn play() -> Stmt {
+        Stmt::Call { call: call(PLAY_GROUP, None, vec![Arg::Enum(3)]) }
+    }
+
+    fn branch(token: Token, body: Vec<Stmt>) -> Stmt {
+        Stmt::If { arms: vec![Arm { cond: Expr(vec![token]), body }], otherwise: None }
+    }
+
+    fn playback(on: Option<RefIndex>) -> Stmt {
+        branch(Token::Call { call: call(IS_ANIM_PLAYING, on, vec![]) }, vec![Stmt::Return])
+    }
+
+    #[test]
+    fn only_another_blocks_own_playback_or_read_of_the_written_slot_counts() {
+        let slot = VarRef { on: None, var: VarSlot::Local { index: 4, letter: VarLetter::Short } };
+        let other = VarRef { on: Some(RefIndex(1)), ..slot };
+        let global = VarRef { on: None, var: VarSlot::Global { global: RefIndex(1) } };
+        let set = |target| Stmt::Set { target, expr: Expr(vec![Token::Num { value: 8.0, text: "8".into() }]) };
+        let read = |var| branch(Token::Var { var }, vec![Stmt::Return]);
+        let press = vec![play(), set(slot)];
+        assert!(mechanism_script(&valve(press.clone(), vec![read(slot)])));
+        assert!(mechanism_script(&valve(vec![play()], vec![playback(None)])));
+        assert!(!mechanism_script(&valve(vec![set(slot)], vec![read(slot)])));
+        assert!(!mechanism_script(&valve(vec![play(), playback(None)], vec![])));
+        for watch in [set(slot), read(other), read(global), playback(Some(RefIndex(1)))] {
+            assert!(!mechanism_script(&valve(press.clone(), vec![watch])));
+        }
+        for bad in [set(other), set(global), read(other), read(global), playback(Some(RefIndex(1))),
+            Stmt::Call { call: call(PLAY_GROUP, Some(RefIndex(1)), vec![Arg::Enum(3)]) },
+            Stmt::Call { call: call(PLAY_GROUP, None, vec![Arg::Enum(3), Arg::Var(other)]) },
+            Stmt::Call { call: call(PLAY_GROUP, None, vec![Arg::Raw(vec![7])]) },
+            Stmt::Raw { opcode: 7, body: vec![] }, Stmt::Eval { expr: XExpr::Ref { r: RefIndex(1) } },
+        ] {
+            assert!(!mechanism_script(&valve(vec![play(), bad], vec![playback(None)])));
+        }
+    }
+
+    #[test]
+    fn a_player_comparison_can_guard_a_press_but_guest_panels_and_menus_keep_it() {
+        let action = Token::Call { call: call(GET_ACTION_REF, None, vec![]) };
+        let cond = Expr(vec![action, Token::Ref { r: RefIndex(2) }, Token::Op { op: Op::Eq }]);
+        let press = vec![Stmt::If { arms: vec![Arm { cond, body: vec![play()] }], otherwise: None }];
+        assert!(mechanism_script(&valve(press.clone(), vec![playback(None)])));
+        for op in [GET_BUTTON_PRESSED, 0x1250] {
+            let watch = vec![playback(None), Stmt::Call { call: call(op, None, vec![]) }];
+            assert!(!mechanism_script(&valve(press.clone(), watch)));
+        }
+        let link = VarRef { on: None, var: VarSlot::Local { index: 3, letter: VarLetter::Float } };
+        let get_link = Expr(vec![Token::Call { call: call(0x116B, None, vec![]) }]);
+        let mut panel = valve(press, vec![
+            playback(None),
+            Stmt::Set { target: link, expr: get_link },
+            Stmt::Call { call: call(0x100D, Some(RefIndex(3)), vec![Arg::Ref(RefIndex(2))]) },
+        ]);
+        panel.unit.refs.push(RefSlot::Local(3));
+        assert!(!mechanism_script(&panel));
+    }
+
+    #[test]
+    fn every_use_block_and_nested_arm_must_be_safe() {
+        // Inventory, speech, movement, messages, sound, menus, activation,
+        // quest, world and character changes, and an unknown command.
+        for op in [0x1002, 0x1052, 0x1033, 0x109E, 0x1059, 0x1026, 0x1250, 0x100D, 0x1039, 0x1022, 0x1025, 0x1181, 0xFFFF] {
+            let mut unit = valve(vec![play()], vec![playback(None)]);
+            let hidden = branch(Token::Call { call: call(IS_ANIM_PLAYING, None, vec![]) }, vec![Stmt::Call { call: call(op, None, vec![]) }]);
+            unit.program.blocks.push(Block { event: event::ON_ACTIVATE, params: None, body: vec![hidden] });
+            assert!(!mechanism_script(&unit), "opcode {op:X}");
+        }
+        // Actor, item, linked reference, quest and button queries are calls too.
+        for op in [0x100E, 0x102F, 0x116B, 0x103A, GET_BUTTON_PRESSED] {
+            let press = branch(Token::Call { call: call(op, None, vec![]) }, vec![play()]);
+            assert!(!mechanism_script(&valve(vec![press], vec![playback(None)])), "query {op:X}");
+        }
+        for (r, expected) in [(1, false), (2, true), (3, false)] {
+            let press = branch(Token::Call { call: call(IS_ACTION_REF, None, vec![Arg::Ref(RefIndex(r))]) }, vec![play()]);
+            assert_eq!(mechanism_script(&valve(vec![press], vec![playback(None)])), expected);
+        }
     }
 }
