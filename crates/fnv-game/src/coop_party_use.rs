@@ -152,7 +152,7 @@ impl Game<'_> {
                     return;
                 }
                 let then = self.party_then(guest, conv.map(|c| *c), actor);
-                self.party_echo(guest, actor, at, &lines);
+                self.party_echo(guest, actor, through, at, &lines);
                 if previous.is_none() && matches!(then, Then::Ended) {
                     self.party_after_talk(guest, at, &now, &[], (actor, through));
                 }
