@@ -3526,6 +3526,7 @@ impl Plugin for PhysPlugin {
             .init_resource::<ObjectPoses>()
             .init_resource::<FrameTimes>()
             .add_systems(Startup, init_phys)
+            .add_systems(PreUpdate, follow_mods)
             .add_systems(Last, (frame_times, report).chain())
             .add_message::<crate::RefRepose>()
             .add_message::<StageEvent>()
@@ -3608,13 +3609,25 @@ fn sync_land_friction(
     }
 }
 
-fn init_phys(d: Res<PlayWorld>, mut phys: ResMut<PhysState>, mods: Option<Res<crate::codemod_p2d::Phase2dBridge>>) {
-    phys.world.mod_physics = mods.is_some();
+fn init_phys(
+    d: Res<PlayWorld>, mut phys: ResMut<PhysState>,
+    mods: Option<Res<crate::codemod_p2d::Phase2dBridge>>, launch: Option<Res<crate::codemods::Launch>>,
+) {
+    phys.world.mod_physics = crate::codemods::Launch::mods_on(launch.as_deref(), mods.is_some());
     phys.set_world(&d, d.world);
     phys.space = match d.interior {
         Some(id) => Space::Interior(id),
         None => Space::Exterior,
     };
+}
+
+/// A code mod switched on or off during the game. The ground that is loaded already keeps
+/// its grip until it is loaded again.
+fn follow_mods(launch: Option<Res<crate::codemods::Launch>>, mut phys: ResMut<PhysState>) {
+    let Some(on) = launch.filter(|l| l.is_changed()).map(|l| l.any_enabled()) else { return };
+    if phys.world.mod_physics != on {
+        phys.world.mod_physics = on;
+    }
 }
 
 /// Door travel: drop every cell, switch worldspace if the destination lies in another,

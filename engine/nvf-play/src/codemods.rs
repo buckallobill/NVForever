@@ -662,6 +662,22 @@ impl Launch {
         self.phase2c1.as_ref()
     }
 
+    /// Whether a code mod is switched on. An installed one that is off changes nothing in
+    /// the game; the bridges are there for the moment it is switched on.
+    pub fn any_enabled(&self) -> bool {
+        !self.plan.order.is_empty()
+    }
+
+    /// [`Self::any_enabled`] of the launch there is; without one (tests) the bridges say it.
+    pub fn mods_on(launch: Option<&Self>, bridges: bool) -> bool {
+        launch.map_or(bridges, Self::any_enabled)
+    }
+
+    /// Whether a package that is installed, on or off, could hold a player's pose.
+    pub fn may_pose(&self) -> bool {
+        self.discovery.packages.values().any(|p| p.manifest.permissions.contains("anim.pose"))
+    }
+
     /// Negotiate claimed animation only for a launch with an enabled pose provider.
     pub fn has_pose_provider(&self) -> bool {
         self.plan.order.iter().any(|id| self.discovery.packages.get(id)

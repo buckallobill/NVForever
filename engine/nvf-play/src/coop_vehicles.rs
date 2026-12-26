@@ -1218,6 +1218,7 @@ type SyncWorld<'w> = (
     Option<ResMut<'w, Tables>>,
     Option<Res<'w, Phase2dBridge>>,
     Option<ResMut<'w, crate::sim::SimState>>,
+    Option<Res<'w, crate::codemods::Launch>>,
 );
 
 /// The open menu and the container-open message [`sync`] drives for a guest.
@@ -1234,13 +1235,13 @@ type SyncPlayState<'w> = (
 
 /// The shared vehicles and trunks, each frame (module notes).
 pub(crate) fn sync(
-    (time, mut share, tables, bridge, mut sim): SyncWorld,
+    (time, mut share, mut tables, bridge, mut sim, launch): SyncWorld,
     (mut active_menu, mut open_container): SyncUi,
     (state, mut next_state): SyncPlayState,
 ) {
     let share = &mut *share;
     let role = match tables.as_deref() {
-        Some(t) if t.on && t.me.is_some() => {
+        Some(t) if t.on && t.me.is_some() && crate::codemods::Launch::mods_on(launch.as_deref(), bridge.is_some()) => {
             if t.host {
                 Role::Host
             } else {
@@ -1249,6 +1250,13 @@ pub(crate) fn sync(
         }
         _ => Role::Off,
     };
+    if role == Role::Off {
+        // No mod here takes these; they would pile up.
+        let waiting = tables.as_deref().is_some_and(|t| t.actions_in.iter().any(|a| a.2 == game::VEHICLES));
+        if let Some(t) = tables.as_deref_mut().filter(|_| waiting) {
+            t.take_actions(game::VEHICLES);
+        }
+    }
     if role != share.role {
         share.props = default();
     }

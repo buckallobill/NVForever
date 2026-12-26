@@ -686,6 +686,8 @@ pub(super) fn pump(
             retry_trunk_transfer(&mut tables, action);
         }
     }
+    // Without a mod's bridge nothing here takes the host's vehicles: they would pile up.
+    let takes = |g: u8| bridge.is_some() || !matches!(g, game::VEHICLE_SEATS | game::VEHICLES | game::SURFACES);
     if host && bridge.is_some() {
         send_crossings(&mut tables.crossings, |peer, token, actor| {
             coop.peers.contains_key(&peer) && bridge.as_deref().is_some_and(|b| b.still_riding(token, actor))
@@ -695,7 +697,7 @@ pub(super) fn pump(
         });
     }
     for (id, item) in inbox {
-        let Some(a) = Action::decode(&item) else { continue };
+        let Some(a) = Action::decode(&item).filter(|a| takes(a.game)) else { continue };
         if a.game == game::VEHICLE_SEATS && !link.supports_peer(if host { id } else { 0 }, nvf_coop::net::SHOVE_FEATURE)
             && matches!(nvf_play::coop_vehicle_seats::Msg::decode(&a.blob), Some(nvf_play::coop_vehicle_seats::Msg::Shove { .. })) {
             continue;

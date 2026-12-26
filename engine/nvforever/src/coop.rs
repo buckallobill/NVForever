@@ -772,6 +772,24 @@ fn coop_runs(coop: Res<Coop>) -> bool {
     coop.runs()
 }
 
+/// What the next lobby is told about code mods: nothing while none is on (`None`), else
+/// whether one of them may hold a player's pose.
+fn pose_offer(launch: Option<&nvf_play::codemods::Launch>) -> Option<bool> {
+    launch.map_or(Some(false), |l| l.any_enabled().then(|| l.has_pose_provider()))
+}
+
+/// Mods switched on or off between lobbies count for the next one. A lobby keeps what its
+/// players agreed on.
+fn follow_mods(
+    launch: Option<Res<nvf_play::codemods::Launch>>, riders: Option<Res<crate::rider_pose::RiderPuppets>>,
+    mut coop: ResMut<Coop>,
+) {
+    let offer = pose_offer(launch.as_deref()).map(|poses| poses && riders.is_some());
+    if coop.link.is_none() && coop.share_poses != offer {
+        coop.share_poses = offer;
+    }
+}
+
 impl Plugin for CoopPlugin {
     fn build(&self, app: &mut App) {
         net_settings::register(app);
@@ -782,13 +800,16 @@ impl Plugin for CoopPlugin {
         let offline = if modded { vehicle_lights_offline::<true> } else { vehicle_lights_offline::<false> };
         let c = &self.0;
         let mut coop = Coop::new(c.name.clone());
-        coop.share_poses = modded.then(|| app.world().get_resource::<nvf_play::codemods::Launch>()
-            .is_some_and(nvf_play::codemods::Launch::has_pose_provider));
-        if coop.share_poses == Some(true) {
+        let launch = app.world().get_resource::<nvf_play::codemods::Launch>();
+        coop.share_poses = modded.then(|| pose_offer(launch)).flatten();
+        if modded && launch.is_some_and(nvf_play::codemods::Launch::may_pose) {
             if !app.is_plugin_added::<nvf_assets::bone_overrides::BoneOverridePlugin>() {
                 app.add_plugins(nvf_assets::bone_overrides::BoneOverridePlugin);
             }
             app.add_plugins(crate::rider_pose::RiderPosePlugin);
+        }
+        if modded {
+            app.add_systems(PreUpdate, follow_mods);
         }
         coop.favourites = browse::load_favourites();
         // A lobby a load restarted, or a scripted run's, takes its choices from the
@@ -3031,6 +3052,8 @@ fn take_events(
     } else {
         Vec::new()
     };
+    // Whoever has a slot now and will not say it is not waited for, whatever its last one owed.
+    coop.progress.awaiting_run.retain(|id| says_run.contains(id));
     let mut left = BTreeMap::new();
     for e in link.events() {
         if let Some(id) = guest_started_over(&e, is_host) {
