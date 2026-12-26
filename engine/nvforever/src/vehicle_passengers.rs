@@ -759,6 +759,16 @@ impl VehiclePassengersState {
         self.peer_refs = refs;
     }
 
+    pub(crate) fn forget_rider(&mut self, peer: u8, actors: [u32; 2]) {
+        self.seats.retain(|_, occ| match *occ {
+            VehicleOccupant::Player(id) => id != peer,
+            VehicleOccupant::Npc(actor) => !actors.contains(&actor),
+        });
+        self.motion.cancel.remove(&peer);
+        self.logged_player_seats.remove(&peer);
+        self.peer_refs.remove(&peer);
+    }
+
     /// Which seat of the vehicle `actor` has, by its name in this game.
     fn seat_in(&self, vehicle_id: u32, actor: u32) -> Option<usize> {
         self.seats.iter().find_map(|(&(vid, seat), occ)| {

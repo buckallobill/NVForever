@@ -1550,6 +1550,42 @@ impl State {
     }
 }
 impl Phase2dBridge {
+    /// Forget a previous run before either door processing or a seat rebuild.
+    pub fn release_guest_rider(&self, peer: u8, actors: [u32; 2]) {
+        let mut st = self.lock();
+        st.doors.remote.retain(|r| r.2 != peer);
+        st.doors.arrivals.retain(|(actor, ..)| !actors.contains(actor));
+        for policy in st.doors.policies.values_mut() {
+            policy.riders.retain(|actor, _| !actors.contains(actor));
+            if policy.driver.is_some_and(|id| actors.contains(&id)) {
+                policy.driver = None;
+            }
+        }
+        if let Some(trip) = &mut st.doors.pending {
+            trip.mount.riders.retain(|actor, _| !actors.contains(actor));
+        }
+        if let Some(ride) = &mut st.doors.ride {
+            if ride.passenger.is_some_and(|(actor, _)| actors.contains(&actor)) {
+                ride.passenger = None;
+            }
+        }
+        st.pending_mount.retain(|r| !actors.contains(&r.3));
+        st.pending_dismount.retain(|r| !actors.contains(&r.2));
+        st.pending_throws.retain(|r| !actors.contains(&r.actor));
+        st.attachments.release_riders(actors);
+        for v in st.vehicles.values_mut() {
+            let bound = v.remote_riders.remove(&peer);
+            for (seat, spec) in v.seats.iter_mut().zip(&v.spec.seats) {
+                if seat.is_some_and(|id| actors.contains(&id) || Some(id) == bound) {
+                    *seat = None;
+                    if spec.role == fnv_codemod::phase2d::SeatRole::Driver {
+                        v.remote_controls = None;
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn take_declared_arrivals(&self) -> Vec<(u32, crate::coop_vehicles::Msg)> {
         std::mem::take(&mut self.lock().doors.arrivals)
     }
@@ -2561,6 +2597,23 @@ pub(crate) mod tests {
         }
         b.engine_mount_actor(t, 1, PLAYER_REF).unwrap();
         (b, t)
+    }
+
+    #[test]
+    fn a_restarted_driver_loses_the_car_and_queued_door_but_the_passenger_stays() {
+        let (bridge, token) = seated_player();
+        bridge.engine_mount_actor(token, 0, 99).unwrap();
+        bridge.bind_remote_rider(token, 1, 99);
+        bridge.set_remote_driver_controls(token, VehicleControls { throttle: 1., ..default() });
+        bridge.queue_driver_door(token, 99, 1, 42);
+        bridge.queue_driver_door(HandleToken::new(8).unwrap(), 100, 2, 43);
+        bridge.release_guest_rider(1, [98, 99]);
+        let st = bridge.lock();
+        let car = &st.vehicles[&token];
+        assert_eq!(&car.seats[..2], &[None, Some(PLAYER_REF)]);
+        assert!(car.remote_controls.is_none());
+        assert!(!car.remote_riders.contains_key(&1));
+        assert_eq!(st.doors.remote.iter().map(|r| r.2).collect::<Vec<_>>(), [2]);
     }
 
     #[test]

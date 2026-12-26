@@ -1260,6 +1260,34 @@ impl Coop {
         }
     }
 
+    /// A new process has to board again, even when the roster slot stayed live.
+    fn restart_vehicle_peer(
+        &mut self, id: u8, tables: Option<&mut nvf_play::coop_tables::Tables>,
+        passengers: Option<&mut crate::vehicle_passengers::VehiclePassengersState>,
+        bridge: Option<&nvf_play::codemod_p2d::Phase2dBridge>,
+        ride: Option<&mut nvf_play::codemod_ride::RideToggle>,
+    ) {
+        use nvf_play::coop_tables::game;
+        let vehicle = |g| matches!(g, game::VEHICLES | game::VEHICLE_SEATS);
+        self.actions_in.retain(|(from, bytes)| *from != id ||
+            nvf_coop::action::Action::decode(bytes).is_none_or(|a| !vehicle(a.game)));
+        if let Some(t) = tables {
+            t.actions_in.retain(|&(from, _, g, _)| from != id || !vehicle(g));
+            t.actions_out.retain(|&(to, g, _)| to != u32::from(id) || !vehicle(g));
+        }
+        let puppet = PUPPET_REF + u32::from(id);
+        let actors = [puppet, self.peers.get(&id).map_or(puppet, |p| p.reference(id))];
+        if let Some(p) = passengers {
+            p.forget_rider(id, actors);
+        }
+        if let Some(b) = bridge {
+            b.release_guest_rider(id, actors);
+        }
+        if let Some(r) = ride {
+            r.release_guest_rider(actors);
+        }
+    }
+
     /// Open a lobby on `port` ([`connect::host_link`]) with the host's choices: an online
     /// code is asked for, else the router, for an address code. `again`: the online code and
     /// secret of the lobby a load restarted, taken back; the address code of one is kept.
@@ -2944,10 +2972,12 @@ fn take_events(
     mut opened: MessageReader<LockOpened>,
     (solo, mut knock, creator, player): (Option<Res<nvf_play::save::SoloBase>>, Option<ResMut<crate::player_knockdown::PlayerKnockdown>>, Option<Res<nvf_play::creator::CreatorData>>, Option<Res<Player>>),
     loc: Option<Res<Location>>,
-    (mut vehicles, bridge, mut tables): (
+    (mut vehicles, bridge, mut tables, mut passengers, mut ride): (
         Option<ResMut<nvf_play::coop_vehicles::CoopVehicles>>,
         Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
         Option<ResMut<nvf_play::coop_tables::Tables>>,
+        Option<ResMut<crate::vehicle_passengers::VehiclePassengersState>>,
+        Option<ResMut<nvf_play::codemod_ride::RideToggle>>,
     ),
 ) {
     let now = time.elapsed_secs();
@@ -3008,14 +3038,11 @@ fn take_events(
             // (A guest's restart: `guest_started_over` forgot its sessions above.)
             Event::Restarted { id } => {
                 coop.restart_peer(id, &mut fighters);
-                use nvf_play::coop_tables::game;
                 if is_host {
-                    coop.actions_in.retain(|(from, bytes)| *from != id ||
-                        nvf_coop::action::Action::decode(bytes).is_none_or(|a| a.game != game::VEHICLES));
-                    if let Some(t) = tables.as_deref_mut() {
-                        t.actions_in.retain(|&(from, _, g, _)| from != id || g != game::VEHICLES);
-                        t.actions_out.retain(|&(to, g, _)| to != u32::from(id) || g != game::VEHICLES);
-                    }
+                    coop.restart_vehicle_peer(
+                        id, tables.as_deref_mut(), passengers.as_deref_mut(),
+                        bridge.as_deref(), ride.as_deref_mut(),
+                    );
                     if let (Some(v), Some(b), Some(s)) = (vehicles.as_deref_mut(), bridge.as_deref(), sim.as_deref_mut()) {
                         v.guest_restarted(id, b, s);
                     }
@@ -6205,6 +6232,32 @@ fn state_line(id: u8, s: &PlayerState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_discards_the_old_seat_and_both_stages_of_driver_input() {
+        use crate::vehicle_passengers::{VehicleOccupant, VehiclePassengersState};
+        use nvf_play::coop_tables::{Tables, game};
+        use nvf_play::coop_vehicle_seats::Msg;
+        let mut coop = Coop::new(String::new());
+        let mut tables = Tables::default();
+        let mut seats = VehiclePassengersState::default();
+        let mut ride = nvf_play::codemod_ride::RideToggle::default();
+        ride.set_pillion(Entity::PLACEHOLDER, Some(99));
+        for id in [1, 2] {
+            coop.peers.entry(id).or_default().actor = Some(FormId(98 + u32::from(id)));
+            seats.put_in_seat((7, usize::from(id) - 1), VehicleOccupant::Player(id));
+            let blob = Msg::DoorIntent { vehicle_id: 7, door: 42 }.encode();
+            let action = nvf_coop::action::Action { table: 0, game: game::VEHICLE_SEATS, from: id, blob: blob.clone() };
+            coop.actions_in.push((id, action.encode().unwrap()));
+            tables.actions_in.push((id, 0, game::VEHICLE_SEATS, blob));
+        }
+        coop.restart_vehicle_peer(1, Some(&mut tables), Some(&mut seats), None, Some(&mut ride));
+        assert!(coop.peers.contains_key(&1));
+        assert!(!seats.has_a_seat(1) && seats.has_a_seat(2));
+        assert_eq!(ride.pillion(Entity::PLACEHOLDER), None);
+        assert_eq!(coop.actions_in.iter().map(|a| a.0).collect::<Vec<_>>(), [2]);
+        assert_eq!(tables.take_actions(game::VEHICLE_SEATS).iter().map(|a| a.0).collect::<Vec<_>>(), [2]);
+    }
 
     #[test]
     fn a_restarted_guests_stand_in_uses_only_the_new_run() {

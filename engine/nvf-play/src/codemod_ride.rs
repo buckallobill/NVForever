@@ -1822,6 +1822,21 @@ impl RideToggle {
         }
     }
 
+    /// Release only this guest's bike seats, including a temporary puppet.
+    pub fn release_guest_rider(&mut self, actors: [u32; 2]) {
+        let drivers: Vec<_> = self.remote_bikes.iter()
+            .filter_map(|(&root, bike)| actors.contains(&bike.actor).then_some(root)).collect();
+        for root in drivers {
+            self.release_driver(root);
+        }
+        let passengers: Vec<_> = self.pillion.iter()
+            .filter_map(|(&root, actor)| actors.contains(actor).then_some(root)).collect();
+        for root in passengers {
+            self.set_pillion(root, None);
+        }
+        self.thrown_guests.retain(|t| !actors.contains(&t.actor));
+    }
+
     pub fn clear_remote_drivers(&mut self) {
         for (root, bike) in self.remote_bikes.drain() {
             if let Some(parked) = self.parked.get_mut(&root) {

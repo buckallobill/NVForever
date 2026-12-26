@@ -194,6 +194,12 @@ impl Seats {
             a.exit = Some(("explicit", exit));
         }
     }
+    pub(super) fn release_riders(&mut self, actors: [u32; 2]) {
+        for a in self.live.values_mut().filter(|a| actors.contains(&a.actor)) {
+            a.stop("released");
+        }
+    }
+
     pub(super) fn release(&mut self, token: HandleToken) {
         if let Some(a) = self.live.get_mut(&token) {
             a.stop("released");
