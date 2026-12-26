@@ -102,10 +102,7 @@ fn choose_use(v: &VehicleSeatSnapshot, player: Vec3) -> Option<(VehicleUse, f32)
         }
     }
     if v.has_trunk {
-        consider(
-            VehicleUse::Trunk,
-            Vec3::new(0.0, -(v.half_extents[1].abs() + TRUNK_BEHIND), 0.0),
-        );
+        consider(VehicleUse::Trunk, trunk_point(v));
     }
     // Keep the mod's nearest-use choice. A disabled seat must not turn into a
     // trunk prompt on the other side of the vehicle.
@@ -148,6 +145,29 @@ pub fn added_lines(action: &str, pad: bool) -> Option<(String, Vec<(String, Stri
     Some((verb.to_string(), lines.collect()))
 }
 
+/// Whether a player at `feet` who looks at `other`, another player, gets the prompt of the
+/// vehicle `other` sits in: while a seat is left there, and at the trunk. With every seat
+/// taken they keep their own prompt anywhere nearer to them than to the trunk, and always
+/// for somebody who sits in a vehicle too.
+pub(crate) fn over_seated(vehicles: &[VehicleSeatSnapshot], feet: Vec3, other: u32) -> bool {
+    !in_a_seat(vehicles) && vehicles.iter().any(|v| {
+        let Some(sat) = v.seats.iter().find(|s| s.occupant == Some(other)) else { return false };
+        choose_use(v, feet).is_some_and(|(u, _)| {
+            let p = local_point(v, feet);
+            u != VehicleUse::Trunk || p.distance(trunk_point(v)) < p.distance(Vec3::from_array(sat.local_pos))
+        })
+    })
+}
+
+/// Whether the local player sits in one of `vehicles`.
+fn in_a_seat(vehicles: &[VehicleSeatSnapshot]) -> bool {
+    vehicles.iter().any(|v| v.seats.iter().any(|s| s.occupant == Some(fnv_sim::FormId::PLAYER_REF.0)))
+}
+
+fn trunk_point(v: &VehicleSeatSnapshot) -> Vec3 {
+    Vec3::new(0.0, -(v.half_extents[1].abs() + TRUNK_BEHIND), 0.0)
+}
+
 fn prompt_for(v: &VehicleSeatSnapshot, u: VehicleUse, distance: f32) -> Targeted {
     let (name, verb) = match (&v.use_prompt, u) {
         (VehicleUsePrompt::Label(label), _) => {
@@ -177,16 +197,20 @@ fn prompt_for(v: &VehicleSeatSnapshot, u: VehicleUse, distance: f32) -> Targeted
     }
 }
 
-/// Shows the vehicle prompt when nothing else is targeted.
-fn show_vehicle_prompt(
+/// Shows the vehicle prompt when nothing else is targeted, or only another player who sits
+/// in a vehicle this one can use ([`over_seated`]).
+pub(crate) fn show_vehicle_prompt(
     bridge: Option<Res<Phase2dBridge>>,
     player: Option<Res<Player>>,
     seat: Option<Res<PlayerSeat>>,
+    mates: Option<Res<crate::coop_social::SocialMates>>,
     mut target: ResMut<Target>,
 ) {
-    if target.0.is_some() {
-        return;
-    }
+    let other = match target.0.as_ref() {
+        None => None,
+        Some(t) if mates.is_some_and(|m| crate::coop_social::is_stand_in_target(t, &m)) => Some(t.form_id),
+        Some(_) => return,
+    };
     let (Some(bridge), Some(player)) = (bridge, player) else {
         return;
     };
@@ -195,11 +219,10 @@ fn show_vehicle_prompt(
     }
     let feet = Vec3::from_array(player.feet);
     let vehicles = bridge.vehicle_snapshots(true);
-    if vehicles.iter().any(|v| {
-        v.seats
-            .iter()
-            .any(|s| s.occupant == Some(fnv_sim::FormId::PLAYER_REF.0))
-    }) {
+    if in_a_seat(&vehicles) {
+        return;
+    }
+    if other.is_some_and(|other| !over_seated(&vehicles, feet, other)) {
         return;
     }
     let best = vehicles
@@ -314,6 +337,30 @@ mod tests {
         assert_eq!(choose_use(&v, feet).unwrap().0, VehicleUse::BackSeat);
         v.seats.truncate(1);
         assert!(choose_use(&v, feet).is_none());
+    }
+
+    #[test]
+    fn a_seated_players_car_keeps_its_prompt_while_a_seat_is_left() {
+        let mut v = car();
+        v.seats[1].occupant = Some(77);
+        let (door, behind) = (Vec3::new(1120., 2024., 0.), Vec3::new(1000., 1760., 0.));
+        let over = |v: &VehicleSeatSnapshot, at, who| over_seated(std::slice::from_ref(v), at, who);
+        assert!(over(&v, door, 77) && over(&v, behind, 77));
+        assert!(!over(&v, door, 78), "somebody beside the car");
+        assert!(!over(&v, Vec3::new(1400., 2024., 0.), 77), "out of reach");
+        v.seats[0].occupant = Some(fnv_sim::FormId::PLAYER_REF.0);
+        assert!(!over(&v, door, 77), "side by side in the car");
+        v.seats[0].occupant = None;
+        for s in &mut v.seats {
+            s.occupant.get_or_insert(5);
+        }
+        assert!(!over(&v, door, 77), "full: they can be spoken to at the door");
+        assert!(over(&v, behind, 77));
+        v.has_trunk = false;
+        assert!(!over(&v, behind, 77));
+        v.use_prompt = VehicleUsePrompt::None;
+        v.seats[0].occupant = None;
+        assert!(!over(&v, door, 77));
     }
 
     #[test]

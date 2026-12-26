@@ -1869,6 +1869,28 @@ impl Phase2dBridge {
         self.vehicle_snapshots(false)
     }
 
+    /// A buggy at the origin with a free driver's seat, and `passenger` beside it.
+    #[cfg(test)]
+    pub(crate) fn car_for_test(passenger: u32) -> Self {
+        let bridge = Self::new();
+        let (own, token) = (tests::owner("cars"), HandleToken::new(1).unwrap());
+        let mut spec = tests::sample_spec(false);
+        spec.seats.push(fnv_codemod::phase2d::SeatSpec {
+            role: fnv_codemod::phase2d::SeatRole::Passenger,
+            local_pos: [16.0, -6.0, 16.0],
+            exit_offset: [98.0, 0.0, 28.0],
+        });
+        bridge.apply_actions(&[
+            Phase2dAction::Command { owner: own.clone(), command: Phase2dCommand::DefineVehicle { spec } },
+            Phase2dAction::Command {
+                owner: own,
+                command: Phase2dCommand::SpawnVehicle { token, vehicle_key: "buggy".into(), pos: [0.0, 0.0, 14.0], rot: [0.0, 0.0, 0.0, 1.0] },
+            },
+        ]);
+        bridge.engine_mount_actor(token, 1, passenger).unwrap();
+        bridge
+    }
+
     pub(crate) fn vehicle_snapshots(&self, for_prompt: bool) -> Vec<VehicleSeatSnapshot> {
         let st = self.lock();
         // Keep an on-board guest connected through DoorPlaced even if the destination

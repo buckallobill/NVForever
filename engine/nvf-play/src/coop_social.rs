@@ -318,7 +318,7 @@ impl Plugin for CoopSocialPlugin {
             .add_systems(Update, social_aid_trigger.in_set(PlaySet::Input).after(crate::control::read_controls))
             .add_systems(Update, input.in_set(PlaySet::Input).after(crate::weapon_wheel::WheelRead).after(crate::flashlight::menu_key).before(crate::control::read_controls))
             .add_systems(Update, hold.in_set(crate::player::MoveStep::SocialHold).after(crate::control::enforce_locks))
-            .add_systems(Update, target.in_set(PlaySet::Activation).after(crate::activate::find_target).after(crate::codemod_ride::RideActivate).before(crate::activate::activate))
+            .add_systems(Update, target.in_set(PlaySet::Activation).after(crate::activate::find_target).after(crate::codemod_ride::RideActivate).after(crate::vehicle_prompt::show_vehicle_prompt).before(crate::activate::activate))
             .add_systems(Update, (talk, duel_step, trade_step, caravan_bridge).chain().in_set(PlaySet::Ui))
             .add_systems(Update, trade_screen.in_set(PlaySet::Ui).after(crate::menu::MenuSystems).after(trade_step))
             .add_systems(Last, report);
@@ -693,7 +693,7 @@ type TargetState<'w> = (ResMut<'w, Social>, Option<Res<'w, crate::combat::Combat
 /// Interact), which the social layer takes over or drops. Not the Revive a downed player's
 /// body gets (`crate::coop_mates`): that is the target, and stays it [observed:
 /// buckallobill, in game: with it dropped here, the revive prompt never appeared].
-fn is_stand_in_target(t: &crate::activate::Targeted, mates: &SocialMates) -> bool {
+pub(crate) fn is_stand_in_target(t: &crate::activate::Targeted, mates: &SocialMates) -> bool {
     !matches!(t.action, crate::activate::outcome::Action::Revive { .. }) && mates.mates.iter().any(|m| m.reference == t.form_id)
 }
 
@@ -742,7 +742,7 @@ fn target(
     (mut social, combat, script, extra): TargetState,
     vats: Option<Res<crate::vats_mode::VatsMode>>,
     (state, menu, weapon_wheel): MenusUp,
-    (seat, mut ride_kept, bikes): (Option<Res<crate::furniture::PlayerSeat>>, Local<bool>, Option<Res<crate::codemod_ride::RideToggle>>),
+    (seat, mut ride_kept, bikes, cars): (Option<Res<crate::furniture::PlayerSeat>>, Local<bool>, Option<Res<crate::codemod_ride::RideToggle>>, Option<Res<crate::codemod_p2d::Phase2dBridge>>),
 ) {
     let on_ride = ride_takes_activate(&mut ride_kept, seat.is_some_and(|s| s.riding()), input.pressed(Control::Activate));
     let Some(player) = player else { return };
@@ -792,8 +792,11 @@ fn target(
         }
         return;
     };
-    // On a bike the player can get on: the prompt and the press are the bike's.
-    if bikes.is_some_and(|b| b.aimed_past(m.reference)) {
+    // On a bike the player can get on, or in a car they can use: the prompt and the press
+    // are the vehicle's.
+    if bikes.is_some_and(|b| b.aimed_past(m.reference))
+        || cars.is_some_and(|b| crate::vehicle_prompt::over_seated(&b.vehicle_snapshots(true), Vec3::from_array(player.feet), m.reference))
+    {
         if found.0.as_ref().is_some_and(|t| is_stand_in_target(t, &mates)) {
             found.0 = None;
         }
@@ -1683,6 +1686,19 @@ mod tests {
         app.insert_resource(RideToggle::aimed_for_test(78));
         press_activate(&mut app);
         assert!(app.world().resource::<Social>().wheel.is_some());
+    }
+
+    #[test]
+    fn a_car_keeps_the_prompt_from_the_player_who_sits_in_it() {
+        use crate::codemod_p2d::Phase2dBridge;
+        for (sits, theirs) in [(77, false), (78, true)] {
+            let mut app = wheel_app(PlayState::Playing);
+            // A car with a free driver's seat within reach, and the other player (77) in front.
+            app.insert_resource(Phase2dBridge::car_for_test(sits));
+            press_activate(&mut app);
+            assert_eq!(app.world().resource::<Social>().wheel.is_some(), theirs, "{sits} sits there");
+            assert_eq!(app.world().resource::<crate::activate::Target>().0.is_some(), theirs);
+        }
     }
 
     #[test]
