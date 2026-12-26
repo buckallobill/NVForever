@@ -1321,14 +1321,15 @@ pub(crate) fn sync(
         Role::Guest => guest_tick(share, &mut tables, (bridge, sim), active_menu.as_deref_mut(), &mut open_container, (&*state, &mut *next_state), dt),
         Role::Off => {}
     }
-    if let Some(line) = share.journal.notice.take() {
+    if let Some((net, n, reason)) = share.journal.notice.take() {
+        let line = format!("{n} refused from one stack. {reason}");
         // In the trunk's own menu, or in the corner once that is closed.
-        let view = share.view.as_ref().map(|v| v.container);
+        let view = share.view.as_ref().filter(|v| v.net == net).map(|v| v.container);
         if let Some(m) = active_menu.as_deref_mut().and_then(|a| a.0.as_mut())
             .filter(|m| matches!(m.mode, Mode::Container(id) if Some(id) == view)) {
-            m.refusal = Some(line.into());
+            m.refusal = Some(line);
         } else if let Some(mut corner) = corner {
-            corner.push(crate::script_events::Note { text: line.into(), ..default() });
+            corner.push(crate::script_events::Note { text: line, ..default() });
         }
     }
 }
@@ -1739,7 +1740,7 @@ fn reconcile_view(share: &mut CoopVehicles, sim: &mut crate::sim::SimState, menu
             // Put on in the menu, say: out all the same, the host still has them.
             let n = if exact { n } else { sim.world.remove_item(FormId::PLAYER_REF, FormId(base), n).unwrap_or(0) };
             if n > 0 {
-                share.journal.begin(&mut share.guest, net, car, base, n, None);
+                share.journal.request(&mut share.guest, net, car, base, n, None);
             }
             continue;
         }
@@ -1751,8 +1752,9 @@ fn reconcile_view(share: &mut CoopVehicles, sim: &mut crate::sim::SimState, menu
     for (base, groups) in stored {
         if let Some(car) = key {
             for (extra, n) in groups {
-                if !share.journal.begin(&mut share.guest, net, car, base, n, Some(extra)) {
-                    PlayerInventory(sim).give(base, extra, n);
+                let held = share.journal.request(&mut share.guest, net, car, base, n, Some(extra));
+                if held < n {
+                    PlayerInventory(sim).give(base, extra, n - held);
                 }
             }
             continue;
@@ -1798,15 +1800,9 @@ fn guest_tick(
                 }
                 // A repeated answer or a proof changes nothing the menu shows.
                 let credits = share.journal.may_credit(&packet);
-                let refused = share.journal.receive_guest(packet, &mut share.guest, sim);
+                share.journal.receive_guest(packet, &mut share.guest, sim);
                 if let Some(view) = share.view.as_ref().filter(|_| credits) {
                     refresh_menu(menu.as_deref_mut(), sim, Some(view.container));
-                    if let Some((_, n)) = refused.filter(|(net, _)| *net == view.net) {
-                        if let Some(m) = menu.as_deref_mut().and_then(|a| a.0.as_mut())
-                            .filter(|m| matches!(m.mode, Mode::Container(id) if id == view.container)) {
-                            m.refusal = Some(if n > 0 { PART_STORED } else { NOT_STORED }.into());
-                        }
-                    }
                 }
             }
             Msg::ObjectOwner { mod_id, id, owner } => {

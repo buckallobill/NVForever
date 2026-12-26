@@ -10,9 +10,13 @@ pub(super) const TAG: u8 = 25;
 type Groups = Vec<(Extra, i32)>;
 
 /// [design] This game's journal is full of transfers that are not in both saves yet.
-const JOURNAL_FULL: &str = "Nothing moved: too much is not saved yet. Both players should save.";
+const JOURNAL_FULL: &str = "Both players should save.";
 /// [design] The host's no before an offer. It does not say which of the two it was.
-const HOST_DECLINED: &str = "Nothing moved: out of reach, or both players should save first.";
+const HOST_DECLINED: &str = "Move closer or save both games.";
+const INVALID_GROUP: &str = "This item cannot be shared.";
+const TOO_MANY: &str = "Try a smaller stack.";
+const SHORT_TAKE: &str = "Check the trunk again.";
+const SHORT_STORE: &str = "Check space and distance.";
 
 fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
@@ -293,7 +297,7 @@ pub(super) struct Journal {
     sweep: Option<Instant>,
     cursor: Option<Id>,
     /// Why the last request came to nothing, for the player to read.
-    pub(super) notice: Option<&'static str>,
+    pub(super) notice: Option<(u64, i32, &'static str)>,
 }
 
 impl Journal {
@@ -308,13 +312,26 @@ impl Journal {
         oldest.is_some_and(|id| self.rows.remove(&id).is_some())
     }
 
-    pub(super) fn begin(&mut self, guest: &mut GuestTrunks, net: u64, car: &str, base: u32, count: i32, store: Option<Extra>) -> bool {
+    // One bounded request per group. The caller keeps any store excess.
+    pub(super) fn request(&mut self, guest: &mut GuestTrunks, net: u64, car: &str, base: u32, count: i32, store: Option<Extra>) -> i32 {
+        let n = count.min(TRANSFER_MAX);
+        if !self.begin(guest, net, car, base, n, store) {
+            return 0;
+        }
+        if n < count {
+            self.notice = Some((net, count - n, TOO_MANY));
+        }
+        n
+    }
+
+    fn begin(&mut self, guest: &mut GuestTrunks, net: u64, car: &str, base: u32, count: i32, store: Option<Extra>) -> bool {
         let ask = Proposal { car: car.to_owned(), base: FormId(base), count, store };
         if !ask.valid() {
+            self.notice = Some((net, count, INVALID_GROUP));
             return false;
         }
         if !self.room() {
-            self.notice = Some(JOURNAL_FULL);
+            self.notice = Some((net, count, JOURNAL_FULL));
             return false;
         }
         if self.run == 0 || guest.next_req == u32::MAX {
@@ -326,6 +343,7 @@ impl Journal {
         let id = Id { net, run: self.run, req: guest.next() };
         let msg = Msg::Journal(Packet::Ask(id, ask.clone()));
         if self.rows.contains_key(&id) || msg.encode().len() > 1024 {
+            self.notice = Some((net, count, INVALID_GROUP));
             return false;
         }
         self.rows.insert(id, Row::new(id, ask, None));
@@ -405,7 +423,7 @@ impl Journal {
                 let r = self.rows.get_mut(&id).filter(|r| !r.host)?;
                 if r.step == Step::Asking && !r.timed_out(Instant::now()) {
                     if ticket == 0 {
-                        self.notice = Some(HOST_DECLINED);
+                        self.notice = Some((id.net, r.ask.count, HOST_DECLINED));
                         if give(inv, r.ask.base, &r.recovery()) {
                             self.rows.remove(&id);
                         }
@@ -417,7 +435,17 @@ impl Journal {
                 (r.step == Step::Accepted && r.ticket == ticket).then_some(Packet::Accept(id, ticket))
             }
             Packet::Decision(id, ticket, groups, saved) => {
-                self.rows.get_mut(&id).filter(|r| !r.host)?.apply(ticket, groups, saved, inv)
+                let r = self.rows.get_mut(&id).filter(|r| !r.host)?;
+                let first = r.step == Step::Accepted;
+                let reply = r.apply(ticket, groups, saved, inv);
+                if let (true, Step::Done(g) | Step::Returning(g)) = (first, &r.step) {
+                    let missed = r.ask.count - total(g);
+                    if missed > 0 {
+                        let reason = if r.ask.store.is_some() { SHORT_STORE } else { SHORT_TAKE };
+                        self.notice = Some((id.net, missed, reason));
+                    }
+                }
+                reply
             }
             Packet::Confirm(id, ticket, saved, echoed) => {
                 let r = self.rows.get_mut(&id).filter(|r| !r.host && r.ticket == ticket && matches!(r.step, Step::Done(_)))?;
@@ -590,20 +618,12 @@ impl Journal {
         }
     }
 
-    pub(super) fn receive_guest(&mut self, packet: Packet, guest: &mut GuestTrunks, sim: &mut crate::sim::SimState) -> Option<(u64, i32)> {
-        let refusal = match &packet {
-            Packet::Decision(id, ticket, g, _) => self.rows.get(id)
-                .filter(|r| !r.host && r.ticket == *ticket && r.step == Step::Accepted && r.ask.store.is_some()
-                    && r.ask.accepts(g) && total(g) < r.ask.count)
-                .map(|_| (id.net, total(g))),
-            _ => None,
-        };
+    pub(super) fn receive_guest(&mut self, packet: Packet, guest: &mut GuestTrunks, sim: &mut crate::sim::SimState) {
         if let Ok(inv) = sim.world.inventory_mut(FormId::PLAYER_REF) {
             if let Some(p) = self.guest(packet, inv) {
                 guest.say(Msg::Journal(p));
             }
         }
-        refusal
     }
 }
 
@@ -912,20 +932,55 @@ mod tests {
     }
 
     #[test]
+    fn a_short_decision_without_a_view_reports_once_for_either_direction() {
+        for store in [false, true] {
+            for n in [0, 2] {
+                let (_, mut g, ready) = offered(store);
+                let mut pack = Inventory::new();
+                let Packet::Accept(_, ticket) = g.guest(ready, &mut pack).unwrap() else { panic!() };
+                let groups = if n == 0 { vec![] } else { vec![(worn(), n)] };
+                let answer = Packet::Decision(ID, ticket, groups, false);
+                g.guest(answer.clone(), &mut pack).unwrap();
+                assert!(g.notice.take().is_some());
+                g.guest(answer, &mut pack).unwrap();
+                assert!(g.notice.is_none());
+                assert_eq!(pack.count(ITEM), if store { 5 - n } else { n });
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_admitted_part_of_a_batch_is_held() {
+        let mut g = Journal::default();
+        for req in 1..CAP as u32 {
+            let id = Id { req, ..ID };
+            g.rows.insert(id, Row::new(id, ask(true), None));
+        }
+        let mut out = GuestTrunks::default();
+        let held = g.request(&mut out, ID.net, "cart", ITEM.0, TRANSFER_MAX + 1, Some(worn()));
+        assert_eq!(held, TRANSFER_MAX);
+        assert_eq!(g.notice.take(), Some((ID.net, 1, TOO_MANY)));
+        assert_eq!(g.request(&mut out, ID.net, "cart", 99, 1, Some(default())), 0);
+        assert_eq!(g.notice.take(), Some((ID.net, 1, JOURNAL_FULL)));
+        assert_eq!(g.rows.len(), CAP);
+        assert_eq!(out.out.len(), 1);
+    }
+
+    #[test]
     fn a_refusal_for_want_of_room_says_what_to_do() {
         for store in [false, true] {
             let (_, mut g, _) = offered(store);
             let mut pack = Inventory::new();
             assert!(g.guest(Packet::Ready(ID, 0), &mut pack).is_none());
             assert_eq!(pack.count(ITEM), if store { 5 } else { 0 });
-            assert_eq!(g.notice.take(), Some(HOST_DECLINED));
+            assert_eq!(g.notice.take(), Some((ID.net, 5, HOST_DECLINED)));
             for req in 1..=CAP as u32 {
                 let id = Id { req, ..ID };
                 g.rows.insert(id, Row::new(id, ask(true), None));
             }
             let mut out = GuestTrunks::default();
             assert!(!g.begin(&mut out, ID.net, "cart", ITEM.0, 1, store.then(worn)));
-            assert_eq!(g.notice.take(), Some(JOURNAL_FULL));
+            assert_eq!(g.notice.take(), Some((ID.net, 1, JOURNAL_FULL)));
             assert!(out.out.is_empty());
         }
     }
