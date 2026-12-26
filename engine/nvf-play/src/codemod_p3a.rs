@@ -12,7 +12,7 @@ use fnv_codemod::phase3a::{
 };
 use fnv_codemod::ScopeEvent;
 use nvf_coop::codemod_net::{CodemodWireMsg, ModManifestWire, CODEMOD_REL_MAX_MSG};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -99,14 +99,13 @@ const EARLY_KEPT: f32 = 5.0;
 /// How long a host has to say again what it has, on a new stream (seconds) [design].
 const SAID_AGAIN: f32 = 5.0;
 
-/// Client: what the host has not said again since its stream broke, and for how long it still
-/// may (seconds). It says everything it has on the new stream; what it took away meanwhile it
-/// cannot say.
+/// Client: what the host has not said again since its stream broke, each with how long it still
+/// may (seconds): another break does not give it longer. It says everything it has on the new
+/// stream; what it took away meanwhile it cannot say.
 #[derive(Default)]
 struct Unsaid {
-    state: BTreeSet<(String, String, String)>,
-    entities: BTreeSet<(String, String)>,
-    left: f32,
+    state: BTreeMap<(String, String, String), f32>,
+    entities: BTreeMap<(String, String), f32>,
 }
 
 #[derive(Default)]
@@ -220,30 +219,64 @@ impl Phase3aInner {
 
     /// Take away what the host had time to say again and did not.
     fn drop_unsaid(&mut self, dt: f32) {
-        if self.unsaid.state.is_empty() && self.unsaid.entities.is_empty() {
-            return;
-        }
-        self.unsaid.left -= dt;
-        if self.unsaid.left > 0.0 {
-            return;
-        }
-        let gone = std::mem::take(&mut self.unsaid);
-        for key in gone.state {
-            // Out of the table already when a snapshot came without it, which tells no mod.
-            self.replicated_state.remove(&key);
-            let (target_mod_id, table_key, entry_key) = key;
-            self.pending_events.push_back(EventV03::ReplicatedStateChanged { target_mod_id, table_key, entry_key, value: None });
-        }
-        for key in gone.entities {
-            if self.entities.remove(&key).is_some() {
-                let (target_mod_id, entity_key) = key;
-                self.pending_events.push_back(EventV03::ReplicatedEntityUpdated { target_mod_id, entity_key, removed: true, state: None });
+        let Self { unsaid, replicated_state, entities, early, pending_events, .. } = self;
+        unsaid.state.retain(|key, left| {
+            *left -= dt;
+            if *left > 0.0 {
+                return true;
             }
-        }
+            replicated_state.remove(key);
+            let (target_mod_id, table_key, entry_key) = key.clone();
+            pending_events.push_back(EventV03::ReplicatedStateChanged { target_mod_id, table_key, entry_key, value: None });
+            false
+        });
+        unsaid.entities.retain(|key, left| {
+            *left -= dt;
+            if *left > 0.0 {
+                return true;
+            }
+            early.remove(key);
+            if entities.remove(key).is_some() {
+                let (target_mod_id, entity_key) = key.clone();
+                pending_events.push_back(EventV03::ReplicatedEntityUpdated { target_mod_id, entity_key, removed: true, state: None });
+            }
+            false
+        });
     }
 
     fn is_client(&self) -> bool {
         self.connected && !self.is_host
+    }
+
+    /// Whether an entity of `mod_id` can be made. A full mod gives up one the host has not said
+    /// again yet, which may be sold.
+    fn room_for_entity(&mut self, mod_id: &str, events: &mut Vec<EventV03>) -> bool {
+        if self.count_mod_entities(mod_id) < MAX_REPLICATED_ENTITIES_PER_MOD {
+            return true;
+        }
+        let Some(old) = self.unsaid.entities.keys().find(|k| k.0 == mod_id).cloned() else { return false };
+        self.unsaid.entities.remove(&old);
+        self.early.remove(&old);
+        if self.entities.remove(&old).is_some() {
+            events.push(EventV03::ReplicatedEntityUpdated {
+                target_mod_id: old.0, entity_key: old.1, removed: true, state: None,
+            });
+        }
+        true
+    }
+
+    /// Whether the table entry `key` can be set, as [`Self::room_for_entity`].
+    fn room_for_replay(&mut self, key: &(String, String, String), events: &mut Vec<EventV03>) -> bool {
+        if self.replicated_state.contains_key(key) || self.count_mod_state(&key.0) < MAX_REPLICATED_ENTRIES_PER_MOD {
+            return true;
+        }
+        let Some(old) = self.unsaid.state.keys().find(|k| k.0 == key.0).cloned() else { return false };
+        self.unsaid.state.remove(&old);
+        self.replicated_state.remove(&old);
+        events.push(EventV03::ReplicatedStateChanged {
+            target_mod_id: old.0, table_key: old.1, entry_key: old.2, value: None,
+        });
+        true
     }
 
     fn count_mod_state(&self, mod_id: &str) -> usize {
@@ -441,7 +474,14 @@ impl Phase3aInner {
         }
     }
 
+    /// `mod_id` is gone here or at the host: nothing of it is waited for.
+    fn forget_unconfirmed(&mut self, mod_id: &str) {
+        self.unsaid.state.retain(|(id, _, _), _| id != mod_id);
+        self.unsaid.entities.retain(|(id, _), _| id != mod_id);
+    }
+
     fn retire_mod(&mut self, mod_id: &str) {
+        self.forget_unconfirmed(mod_id);
         let state_keys: Vec<_> = self
             .replicated_state
             .keys()
@@ -617,11 +657,13 @@ impl Phase3aBridge {
         inner.early.clear();
         // Nothing vanishes for a moment that the host still has: a rider would fall.
         if inner.is_client() && peer_id == 0 {
-            inner.unsaid = Unsaid {
-                state: inner.replicated_state.keys().cloned().collect(),
-                entities: inner.entities.keys().cloned().collect(),
-                left: SAID_AGAIN,
-            };
+            let Phase3aInner { unsaid, replicated_state, entities, .. } = &mut *inner;
+            for key in replicated_state.keys() {
+                unsaid.state.entry(key.clone()).or_insert(SAID_AGAIN);
+            }
+            for key in entities.keys() {
+                unsaid.entities.entry(key.clone()).or_insert(SAID_AGAIN);
+            }
         }
         if !inner.local_manifests.is_empty() {
             let wire = inner.handshake_wire();
@@ -681,19 +723,27 @@ impl Phase3aBridge {
     /// Advance client-side smooth entity interpolation (`lerp` pos + `slerp` quat
     /// + bounded velocity extrapolation). No-op on host or solo.
     pub fn tick(&self, dt: f32) {
-        if !dt.is_finite() || dt <= 0.0 {
-            return;
-        }
-        let dt = dt.min(0.25);
+        self.tick_clocks(dt, dt);
+    }
+
+    /// [`Self::tick`], what the host may still say again aged by `elapsed` real seconds: the
+    /// game's time stops or slows down.
+    pub fn tick_clocks(&self, dt: f32, elapsed: f32) {
         let mut inner = self.lock();
         if !inner.is_client() {
             return;
         }
+        if elapsed.is_finite() && elapsed > 0.0 {
+            inner.drop_unsaid(elapsed);
+        }
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let dt = dt.min(0.25);
         inner.early.retain(|_, (_, age)| {
             *age += dt;
             *age < EARLY_KEPT
         });
-        inner.drop_unsaid(dt);
         let alpha = 1.0 - (-INTERP_SPEED * dt).exp();
         for ent in inner.entities.values_mut() {
             ent.since_update = (ent.since_update + dt).min(MAX_EXTRAP_SECS);
@@ -953,9 +1003,7 @@ impl Phase3aBridge {
                     return events;
                 }
                 let key = (mod_id.clone(), table_key.clone(), entry_key.clone());
-                if !inner.replicated_state.contains_key(&key)
-                    && inner.count_mod_state(&mod_id) >= MAX_REPLICATED_ENTRIES_PER_MOD
-                {
+                if !inner.room_for_replay(&key, &mut events) {
                     return events;
                 }
                 inner.unsaid.state.remove(&key);
@@ -996,11 +1044,17 @@ impl Phase3aBridge {
                 {
                     return events;
                 }
-                inner.replicated_state.retain(|(m, _, _), _| m != &mod_id);
+                // After a break this can be the first page of a longer table: what is not said
+                // again yet stays readable until it is, or its time is up.
+                let Phase3aInner { replicated_state, unsaid, .. } = &mut *inner;
+                replicated_state.retain(|k, _| k.0 != mod_id || unsaid.state.contains_key(k));
                 for (table_key, entry_key, value) in
                     entries.into_iter().take(MAX_REPLICATED_ENTRIES_PER_MOD)
                 {
                     let key = (mod_id.clone(), table_key.clone(), entry_key.clone());
+                    if !inner.room_for_replay(&key, &mut events) {
+                        continue;
+                    }
                     inner.unsaid.state.remove(&key);
                     inner.replicated_state.insert(key, value.clone());
                     events.push(EventV03::ReplicatedStateChanged {
@@ -1032,12 +1086,34 @@ impl Phase3aBridge {
                 };
                 let rot = sanitize_quat(rot);
                 let key = (mod_id.clone(), entity_key.clone());
-                // A pose sent unreliably can be older than its removal.
-                if reliable {
+                // Its registration, or what a host says again on a new stream, is reliable and sets
+                // where it is: a restarted host counts from the start again. An unreliable pose
+                // can come before that, and after its removal: it waits.
+                let recovering = inner.unsaid.entities.contains_key(&key);
+                let mut said = EntityPose { pos, rot, vel, meta, seq };
+                if recovering || !inner.entities.contains_key(&key) {
+                    if !reliable {
+                        let waiting = inner.early.keys().filter(|(m, _)| *m == mod_id).count();
+                        let newer = match inner.early.get(&key) {
+                            Some((kept, _)) => said.after(kept.seq),
+                            None => waiting < MAX_REPLICATED_ENTITIES_PER_MOD,
+                        };
+                        if newer {
+                            inner.early.insert(key, (said, 0.0));
+                        }
+                        return events;
+                    }
+                    if !recovering && !inner.room_for_entity(&mod_id, &mut events) {
+                        return events;
+                    }
                     inner.unsaid.entities.remove(&key);
+                    if let Some((early, _)) = inner.early.remove(&key).filter(|(early, _)| early.after(said.seq)) {
+                        said = early;
+                    }
                 }
+                let EntityPose { pos, rot, vel, meta, seq } = said;
                 if let Some(existing) = inner.entities.get_mut(&key) {
-                    if seq != existing.seq && !EntityPose::newer(seq, existing.seq) {
+                    if !recovering && seq != existing.seq && !EntityPose::newer(seq, existing.seq) {
                         return events;
                     }
                     existing.kind = kind;
@@ -1053,27 +1129,6 @@ impl Phase3aBridge {
                     existing.seq = seq;
                     existing.since_update = 0.0;
                 } else {
-                    // Only its registration and a joiner's snapshot make one here, and both are
-                    // reliable: an unreliable pose can come after its removal.
-                    let mut said = EntityPose { pos, rot, vel, meta, seq };
-                    if !reliable {
-                        let waiting = inner.early.keys().filter(|(m, _)| *m == mod_id).count();
-                        let newer = match inner.early.get(&key) {
-                            Some((kept, _)) => said.after(kept.seq),
-                            None => waiting < MAX_REPLICATED_ENTITIES_PER_MOD,
-                        };
-                        if newer {
-                            inner.early.insert(key, (said, 0.0));
-                        }
-                        return events;
-                    }
-                    if inner.count_mod_entities(&mod_id) >= MAX_REPLICATED_ENTITIES_PER_MOD {
-                        return events;
-                    }
-                    if let Some((early, _)) = inner.early.remove(&key).filter(|(early, _)| early.after(seq)) {
-                        said = early;
-                    }
-                    let EntityPose { pos, rot, vel, meta, seq } = said;
                     inner.entities.insert(
                         key.clone(),
                         InterpolatedEntity {
@@ -1108,6 +1163,7 @@ impl Phase3aBridge {
                     return events;
                 }
                 let key = (mod_id.clone(), entity_key.clone());
+                inner.unsaid.entities.remove(&key);
                 inner.early.remove(&key);
                 if inner.entities.remove(&key).is_some() {
                     events.push(EventV03::ReplicatedEntityUpdated {
@@ -1125,6 +1181,7 @@ impl Phase3aBridge {
                 {
                     return events;
                 }
+                inner.forget_unconfirmed(&mod_id);
                 let removed_state: Vec<_> = inner
                     .replicated_state
                     .keys()
@@ -2298,6 +2355,35 @@ mod tests {
     }
 
     #[test]
+    fn a_full_stable_can_replace_a_sold_horse_on_replay() {
+        let guest = Phase3aBridge::new();
+        guest.set_local_manifests(vec![LocalModManifest {
+            mod_id: "ride".into(), version: "1".into(), api: "0.3".into(), sha256: [1; 32],
+        }]);
+        guest.update_lobby_meta(true, false, 1, Vec::new());
+        let list = guest.lock().handshake_wire();
+        let horse = |key: &str, reliable: bool, seq: u32| {
+            guest.ingest_wire(0, reliable, CodemodWireMsg::EntityUpdate {
+                mod_id: "ride".into(), entity_key: key.into(), kind: ReplicatedEntityKind::Vehicle.to_wire(),
+                pos: [0.; 3], rot: [0., 0., 0., 1.], vel: [0.; 3], meta: Vec::new(), seq,
+            })
+        };
+        let there = |key: &str| guest.get_replicated_entity("ride", key).is_some();
+        guest.ingest_wire(0, true, list.clone());
+        for i in 0..MAX_REPLICATED_ENTITIES_PER_MOD {
+            horse(&format!("old{i}"), true, 1);
+        }
+        guest.on_rel_reset(0);
+        guest.ingest_wire(0, true, list);
+        for i in 1..MAX_REPLICATED_ENTITIES_PER_MOD {
+            horse(&format!("old{i}"), true, 1);
+        }
+        horse("new", true, 2);
+        assert!(there("new") && !there("old0"));
+        assert_eq!(guest.lock().count_mod_entities("ride"), MAX_REPLICATED_ENTITIES_PER_MOD);
+    }
+
+    #[test]
     fn what_the_host_does_not_say_again_after_a_break_goes_and_the_rest_stays() {
         let guest = Phase3aBridge::new();
         guest.set_local_manifests(vec![LocalModManifest {
@@ -2325,7 +2411,11 @@ mod tests {
         guest.on_rel_reset(0);
         guest.ingest_wire(0, true, list);
         horse("kept", true, 1);
-        entry("kept");
+        guest.ingest_wire(0, true, CodemodWireMsg::StateSnapshot {
+            mod_id: "ride".into(), entries: vec![("t".into(), "kept".into(), vec![2])],
+        });
+        assert_eq!(guest.get_replicated_state("ride", "t", "sold"), Some(vec![1]));
+        assert_eq!(guest.get_replicated_state("ride", "t", "kept"), Some(vec![2]));
         horse("sold", false, 2);
         for _ in 0..18 {
             guest.tick(0.25);
@@ -2340,6 +2430,34 @@ mod tests {
         assert_eq!(told.len(), 2);
         assert!(told.iter().any(|e| matches!(e, EventV03::ReplicatedEntityUpdated { entity_key, removed: true, .. } if entity_key == "sold")));
         assert!(told.iter().any(|e| matches!(e, EventV03::ReplicatedStateChanged { entry_key, value: None, .. } if entry_key == "sold")));
+    }
+
+    #[test]
+    fn a_second_reset_does_not_renew_the_first_deadline() {
+        let guest = Phase3aBridge::new();
+        guest.set_local_manifests(vec![LocalModManifest {
+            mod_id: "ride".into(), version: "1".into(), api: "0.3".into(), sha256: [1; 32],
+        }]);
+        guest.update_lobby_meta(true, false, 1, Vec::new());
+        let list = guest.lock().handshake_wire();
+        let horse = |key: &str, reliable: bool, seq: u32| {
+            guest.ingest_wire(0, reliable, CodemodWireMsg::EntityUpdate {
+                mod_id: "ride".into(), entity_key: key.into(), kind: ReplicatedEntityKind::Vehicle.to_wire(),
+                pos: [0.; 3], rot: [0., 0., 0., 1.], vel: [0.; 3], meta: Vec::new(), seq,
+            })
+        };
+        let there = |key: &str| guest.get_replicated_entity("ride", key).is_some();
+        guest.ingest_wire(0, true, list.clone());
+        horse("sold", true, 1);
+        guest.on_rel_reset(0);
+        guest.tick_clocks(0., 4.);
+        guest.ingest_wire(0, true, list);
+        horse("new", true, 2);
+        guest.on_rel_reset(0);
+        guest.tick_clocks(0., 1.);
+        assert!(!there("sold") && there("new"));
+        guest.tick_clocks(0., 4.);
+        assert!(!there("new"));
     }
 
     /// A horse taken through a gate slid to the other side for half a second on a guest,
@@ -2435,6 +2553,34 @@ mod tests {
         }
         update(true, 29.0, 29);
         assert_eq!(drawn().pos[0], 29.0, "one kept too long is dropped");
+    }
+
+    #[test]
+    fn a_restarted_hosts_registration_sets_a_new_baseline() {
+        let guest = Phase3aBridge::new();
+        guest.set_local_manifests(vec![LocalModManifest {
+            mod_id: "ride".into(), version: "1".into(), api: "0.3".into(), sha256: [1; 32],
+        }]);
+        guest.update_lobby_meta(true, false, 1, Vec::new());
+        let list = guest.lock().handshake_wire();
+        let horse = |key: &str, reliable: bool, seq: u32| {
+            guest.ingest_wire(0, reliable, CodemodWireMsg::EntityUpdate {
+                mod_id: "ride".into(), entity_key: key.into(), kind: ReplicatedEntityKind::Vehicle.to_wire(),
+                pos: [0.; 3], rot: [0., 0., 0., 1.], vel: [0.; 3], meta: Vec::new(), seq,
+            })
+        };
+        guest.ingest_wire(0, true, list.clone());
+        horse("same", true, 100);
+        guest.on_rel_reset(0);
+        guest.ingest_wire(0, true, list.clone());
+        horse("same", true, 1);
+        assert_eq!(guest.get_replicated_entity("ride", "same").unwrap().seq, 1);
+        horse("same", false, 100);
+        guest.on_rel_reset(0);
+        guest.ingest_wire(0, true, list);
+        horse("same", false, 2);
+        horse("same", true, 1);
+        assert_eq!(guest.get_replicated_entity("ride", "same").unwrap().seq, 2);
     }
 
     #[test]

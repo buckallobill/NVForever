@@ -24,7 +24,7 @@ pub(super) struct CodemodSync {
 }
 
 pub(super) fn pump(
-    time: Res<Time>,
+    (time, real): (Res<Time>, Res<Time<Real>>),
     mut coop: ResMut<Coop>,
     bridge: Option<Res<Phase3aBridge>>,
     rides: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
@@ -181,7 +181,8 @@ pub(super) fn pump(
     if let Some(sim) = sim.as_deref() {
         bridge.publish_inventory(sim);
     }
-    bridge.tick(time.delta_secs());
+    // One long frame (a load) is not the host's silence.
+    bridge.tick_clocks(time.delta_secs(), real.delta_secs().min(1.0));
     events_to_dispatch.extend(bridge.drain_pending_events());
 
     dispatch_events(
