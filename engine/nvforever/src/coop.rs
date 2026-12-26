@@ -2350,6 +2350,18 @@ impl Peer {
         self.samples.back().map(|&(_, s)| s)
     }
 
+    /// The rise may have no sample of its own. Keep the last side of the
+    /// immediately preceding fall, never one across a load or a change of place.
+    fn getup_side(&self) -> Option<bool> {
+        let (_, now) = self.samples.back()?;
+        if now.loading() || now.has(flag::DOWN) {
+            return None;
+        }
+        now.face_up.or_else(|| self.samples.iter().rev().skip(1)
+            .take_while(|(_, s)| s.has(flag::LYING) && !s.has(flag::DOWN) && !s.loading() && s.place == now.place)
+            .find_map(|(_, s)| s.face_up))
+    }
+
     /// The pose to draw at `t`: blended between the states either side of it. Moving:
     /// its legs walk or run ([`Peer::motion`]).
     fn pose(&self, t: f32) -> Option<(Place, [f32; 3], f32, bool)> {
@@ -6143,11 +6155,12 @@ fn downed_body(
             if lying {
                 p.fallen = default();
             }
-            if knocked(g, FormId(p.reference(id)), lying, s.face_up) {
+            let told = p.getup_side();
+            if knocked(g, FormId(p.reference(id)), lying, told) {
                 if lying {
                     info!("co-op: {} lies knocked down: its body falls here too", label(id, &p.name));
                 } else {
-                    let side = s.face_up.map_or("", |up| if up { ", face up" } else { ", face down" });
+                    let side = told.map_or("", |up| if up { ", face up" } else { ", face down" });
                     info!("co-op: {} gets up from being knocked down{side}: its body gets up here too", label(id, &p.name));
                 }
             }
@@ -7784,6 +7797,21 @@ mod tests {
 
     fn lying(g: &fnv_game::Game, r: u32) -> bool {
         g.knockout(FormId(r)).is_some_and(|k| k.lying())
+    }
+
+    #[test]
+    fn a_missing_rise_sample_keeps_only_this_falls_side() {
+        let mut p = Peer::default();
+        let up = PlayerState::at(Place::Exterior(7), [0.0; 3], 0.0);
+        let down = PlayerState { flags: flag::LYING, face_up: Some(false), ..up };
+        p.samples.push_back((0.0, down));
+        p.samples.push_back((1.0, up));
+        assert_eq!(p.getup_side(), Some(false));
+        p.samples.push_back((2.0, PlayerState { face_up: None, ..down }));
+        assert_eq!(p.getup_side(), None);
+        p.samples.push_back((3.0, down));
+        p.samples.push_back((4.0, PlayerState { place: Place::Interior(8), ..up }));
+        assert_eq!(p.getup_side(), None);
     }
 
     /// Another player's copy whose ragdoll lies face up here gets up face down when its own
