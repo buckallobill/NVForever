@@ -616,6 +616,11 @@ fn on() -> bool {
     ON.load(Ordering::Relaxed)
 }
 
+/// This frame was tagged to be generated and its UI buffer is still to be drawn ([`ui_buffer`]).
+pub(super) fn wants_ui() -> bool {
+    on() && frame_gen().as_ref().is_some_and(|fg| fg.ui_source.is_some())
+}
+
 /// DLSS-G kept loaded (`win.rs` `frame_generation_after_device`): its two functions, fetched with
 /// `slGetFeatureFunction` under `kFeatureDLSS_G`.
 pub(super) fn install(get_state: SlDlssgGetState, set_options: SlDlssgSetOptions, loaded: bool) {
@@ -670,7 +675,7 @@ pub(super) fn add_systems(render_app: &mut SubApp) {
         .add_systems(ExtractSchedule, follow_request.before(toggle_switch).run_if(on))
         .add_systems(ExtractSchedule, exit_watch.before(extract_windows).run_if(active))
         .add_systems(Core3d, tag.after(Core3dSystems::PostProcess).before(ui_pass).run_if(on))
-        .add_systems(Core3d, ui_buffer.after(ui_pass).before(upscaling).run_if(on))
+        .add_systems(Core3d, ui_buffer.after(ui_pass).after(crate::fg_ui_layer::draw_tools).before(upscaling).run_if(on))
         .add_systems(RenderGraph, options.after(RenderGraphSystems::Finish).run_if(active))
         .add_systems(Render, state.in_set(RenderSystems::Render).after(render_system).run_if(active))
         .add_systems(Render, wait_for_inputs.in_set(RenderSystems::ExtractCommands).run_if(active));
@@ -1196,7 +1201,7 @@ fn draw_ui_layer(
         describe(&hal, &ui_texture, &ui_view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
     };
     let Some(mut ui_res) = described else { return Err("the UI colour and alpha has no Vulkan handle".to_string()) };
-    crate::fg_ui_layer::draw(world, ui, camera, ctx, &layer_view)?;
+    crate::fg_ui_layer::draw(world, ui, camera, target, ctx, &layer_view)?;
     let pass = fg.ui_colour_pass.get_or_insert_with(|| Fullscreen::new(&device, "dlssg_ui_color_alpha", UI_COLOUR_WGSL, 3, ENCODED_FORMAT));
     let encoder = ctx.command_encoder();
     pass.draw(&device, encoder, &[main_view, hudless_view, &layer_view], &ui_view);

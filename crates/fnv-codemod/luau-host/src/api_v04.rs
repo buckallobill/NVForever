@@ -2,14 +2,16 @@
 //! Luau API 0.4 bindings (Cut 4A + Cut 4B + Cut 4C non-motion interfaces),
 //! installed strictly when `codemod.api-version() == "0.4"`.
 
+use crate::api;
 use crate::api_v02::{multi_err, multi_ok_unit};
 use mlua::{Error, Lua, LuaString, MultiValue, Result, Table, Value};
 use nvforever_codemod::types::{Error as HostError, Vec3};
+use nvforever_codemod::{forms, ui};
 use nvforever_codemod::v02::weather_sky::Rgb;
 use nvforever_codemod::v031::BodyVisibility;
 use nvforever_codemod::v04::{
     anim_ik_v04, camera_cinematic, combat_vats, dialogue_v04, events_v04, external_bridge,
-    procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04, world_destruct, ActorCue,
+    forms_v04, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04, world_destruct, ActorCue,
     BatchInstance, BlitOp, CameraKeyframe, CanvasOp, CellDefSpec, CircleOp, CutsceneSpec,
     CutsceneState, DebrisSpec, DestructTarget, DestructibleSpec, DialogueChoiceSpec,
     DialogueCloseReason, DialogueLayout, DialogueSceneSpec, DialogueStageSpec, EventV04,
@@ -192,6 +194,8 @@ pub fn install(lua: &Lua) -> Result<()> {
     let globals = lua.globals();
     let nvf: Table = globals.get("nvf")?;
 
+    install_forms_and_ui(lua)?;
+    install_forms_v04(lua, &nvf)?;
     install_radio_audio(lua, &nvf)?;
     install_combat_vats(lua, &nvf)?;
     install_camera_cinematic(lua, &nvf)?;
@@ -1097,6 +1101,111 @@ fn install_dialogue_v04(lua: &Lua, nvf: &Table) -> Result<()> {
         })?,
     )?;
     nvf.set("dialogue_v04", m)?;
+    Ok(())
+}
+
+/// The 0.1 `forms` and `ui` calls that Luau had no name for (#10036). They join the
+/// tables 0.1 made, and raise an error as those tables' other functions do. Only a 0.4
+/// mod gets them: 0.1 is frozen.
+fn install_forms_and_ui(lua: &Lua) -> Result<()> {
+    let globals = lua.globals();
+    let t: Table = globals.get("forms")?;
+    t.set("name", lua.create_function(|_, id: u32| Ok(forms::name(id)))?)?;
+    t.set(
+        "editor_id",
+        lua.create_function(|_, id: u32| Ok(forms::editor_id(id)))?,
+    )?;
+    t.set(
+        "form_type",
+        lua.create_function(|_, id: u32| api::host(forms::form_type(id)))?,
+    )?;
+
+    let t: Table = globals.get("ui")?;
+    t.set(
+        "show_message_box",
+        lua.create_function(|_, (message, buttons): (LuaString, Vec<String>)| {
+            api::host(ui::show_message_box(&api::text(&message)?, &buttons))
+        })?,
+    )?;
+    t.set(
+        "set_text",
+        lua.create_function(|_, (path, value): (LuaString, LuaString)| {
+            api::host(ui::set_text(&api::text(&path)?, &api::text(&value)?))
+        })?,
+    )?;
+    t.set(
+        "set_float",
+        lua.create_function(|_, (path, value): (LuaString, f64)| {
+            api::host(ui::set_float(
+                &api::text(&path)?,
+                checked_f32(value, "value")?,
+            ))
+        })?,
+    )?;
+    t.set(
+        "get_float",
+        lua.create_function(|_, path: LuaString| api::host(ui::get_float(&api::text(&path)?)))?,
+    )?;
+    Ok(())
+}
+
+const BIPED_SLOTS: [(forms_v04::BipedSlots, &str); 20] = [
+    (forms_v04::BipedSlots::HEAD, "head"),
+    (forms_v04::BipedSlots::HAIR, "hair"),
+    (forms_v04::BipedSlots::UPPER_BODY, "upper-body"),
+    (forms_v04::BipedSlots::LEFT_HAND, "left-hand"),
+    (forms_v04::BipedSlots::RIGHT_HAND, "right-hand"),
+    (forms_v04::BipedSlots::WEAPON, "weapon"),
+    (forms_v04::BipedSlots::PIP_BOY, "pip-boy"),
+    (forms_v04::BipedSlots::BACKPACK, "backpack"),
+    (forms_v04::BipedSlots::NECKLACE, "necklace"),
+    (forms_v04::BipedSlots::HEADBAND, "headband"),
+    (forms_v04::BipedSlots::HAT, "hat"),
+    (forms_v04::BipedSlots::EYE_GLASSES, "eye-glasses"),
+    (forms_v04::BipedSlots::NOSE_RING, "nose-ring"),
+    (forms_v04::BipedSlots::EARRINGS, "earrings"),
+    (forms_v04::BipedSlots::MASK, "mask"),
+    (forms_v04::BipedSlots::CHOKER, "choker"),
+    (forms_v04::BipedSlots::MOUTH_OBJECT, "mouth-object"),
+    (forms_v04::BipedSlots::BODY_ADDON1, "body-addon1"),
+    (forms_v04::BipedSlots::BODY_ADDON2, "body-addon2"),
+    (forms_v04::BipedSlots::BODY_ADDON3, "body-addon3"),
+];
+
+fn install_forms_v04(lua: &Lua, nvf: &Table) -> Result<()> {
+    let m = lua.create_table()?;
+    m.set(
+        "apparel",
+        lua.create_function(|lua, id: u32| {
+            let stats = match forms_v04::apparel(id) {
+                Ok(stats) => stats,
+                Err(e) => return multi_err(lua, e),
+            };
+            let t = lua.create_table()?;
+            t.set("damage_threshold", stats.damage_threshold)?;
+            t.set("damage_resistance", stats.damage_resistance)?;
+            t.set("full_condition", stats.full_condition)?;
+            t.set(
+                "slots",
+                BIPED_SLOTS
+                    .iter()
+                    .filter(|(slot, _)| stats.slots.contains(*slot))
+                    .map(|(_, name)| *name)
+                    .collect::<Vec<_>>(),
+            )?;
+            let bonuses = lua.create_table()?;
+            for bonus in stats.bonuses {
+                let b = lua.create_table()?;
+                b.set("actor_value", bonus.actor_value)?;
+                b.set("magnitude", bonus.magnitude)?;
+                b.set("conditional", bonus.conditional)?;
+                bonuses.push(b)?;
+            }
+            t.set("bonuses", bonuses)?;
+            Ok(MultiValue::from_iter([Value::Table(t)]))
+        })?,
+    )?;
+    nvf.set("forms_v04", m)?;
     Ok(())
 }
 

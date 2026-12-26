@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 
 /// Marker component for materialized Code Mods 0.3 A-Life agent root entities.
 #[derive(Component)]
+#[require(crate::place_layers::InCurrentPlace)]
 pub struct CodemodSimAgentRoot;
 
 #[derive(Resource, Default)]

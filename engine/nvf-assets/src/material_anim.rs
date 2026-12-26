@@ -251,6 +251,13 @@ pub struct RigMaterials {
 /// track last left them. A track with its own timing ([`MaterialTrack::cycle`]) is
 /// taken at its own time after `clock` seconds of play instead of at `t`.
 pub fn sample(slots: &[MaterialSlot], tracks: &[MaterialTrack], t: f32, clock: f32, dark: bool) -> Vec<Look> {
+    sample_layers(slots, &[(tracks, t, clock)], dark)
+}
+
+/// [`sample`] for clips laid one over another: each layer's tracks at its own sequence
+/// time and clock, a later layer's value replacing an earlier one's for the member both
+/// drive (a talking activator's `Talking` over its idle, [`MaterialOverlay`]) [design].
+pub fn sample_layers(slots: &[MaterialSlot], layers: &[(&[MaterialTrack], f32, f32)], dark: bool) -> Vec<Look> {
     slots
         .iter()
         .map(|s| {
@@ -258,7 +265,8 @@ pub fn sample(slots: &[MaterialSlot], tracks: &[MaterialTrack], t: f32, clock: f
             if let Some(last) = s.last {
                 (l.uv, l.scale, l.rotate, l.alpha) = (last.uv, last.scale, last.rotate, last.alpha);
             }
-            for tr in tracks.iter().filter(|tr| tr.shape == s.shape) {
+            let tracks = layers.iter().flat_map(|&(tracks, t, clock)| tracks.iter().map(move |tr| (tr, t, clock)));
+            for (tr, t, clock) in tracks.filter(|(tr, ..)| tr.shape == s.shape) {
                 let t = tr.cycle.map_or(t, |c| c.time(clock));
                 match tr.target {
                     MaterialTarget::SelfIllum if dark => l.colour = [0.0; 3],
@@ -284,13 +292,19 @@ impl RigMaterials {
     /// original's go dark [observed: owner 2026-10-30, #1079; activators.md §3]. The
     /// additive notes and bubbles vanish with it.
     pub fn apply(&mut self, tracks: &[MaterialTrack], t: f32, clock: f32, dark: bool, drawing: &mut RigMaterialDrawing) {
-        let values = sample(&self.slots, tracks, t, clock, dark);
+        self.apply_layers(&[(tracks, t, clock)], dark, drawing);
+    }
+
+    /// [`Self::apply`] for clips laid one over another ([`sample_layers`]).
+    pub fn apply_layers(&mut self, layers: &[(&[MaterialTrack], f32, f32)], dark: bool, drawing: &mut RigMaterialDrawing) {
+        let values = sample_layers(&self.slots, layers, dark);
         let fade = self.fade.clamp(0.0, 1.0);
+        let all = || layers.iter().flat_map(|(tracks, ..)| tracks.iter());
         for (slot, v) in self.slots.iter_mut().zip(values) {
-            let unlit_dark = dark && tracks.iter().any(|tr| tr.shape == slot.shape);
+            let unlit_dark = dark && all().any(|tr| tr.shape == slot.shape);
             // [design, #2685] Preserve the builder's values for untouched members.
             // Retain previous membership so replacing a clip can restore its values.
-            let driven = tracks.iter().filter(|tr| tr.shape == slot.shape)
+            let driven = all().filter(|tr| tr.shape == slot.shape)
                 .fold(slot.driven, |d, tr| d.or(Driven::of(tr.target)));
             if !slot.own {
                 continue;
@@ -385,16 +399,44 @@ pub fn bind_rig_materials(
     }
 }
 
-/// Pose the materials of rigs playing their idle clip at its time (or dark), and fade
-/// those that fade.
-pub fn animate_rig_materials(mut rigs: Query<(&Playing, &mut RigMaterials)>, mut drawing: RigMaterialDrawing) {
-    for (p, mut rig) in &mut rigs {
-        if rig.idle.is_empty() && rig.fade >= 1.0 {
+/// A clip's material tracks laid over a rig's own (a talking activator's `Talking`
+/// while it speaks: nvforever `talk_clips.rs`, docs/spec-notes/lipsync.md §6.1), applied
+/// after the playing clip's at their own sequence time `at` (`None`: nothing laid over;
+/// the members it drove go back to their stored values, offsets and alpha stay where
+/// it left them, as when a clip is replaced) [design].
+#[derive(Component, Debug, Clone)]
+pub struct MaterialOverlay {
+    pub tracks: Arc<Vec<MaterialTrack>>,
+    pub at: Option<f32>,
+    /// The overlay's clip starts at this sequence time (its clock is `at - start`).
+    pub start: f32,
+}
+
+/// A rig [`animate_rig_materials`] poses: its playing clip, its materials and the overlay
+/// laid over them (read with its change tick).
+type AnimatedRig = (Option<&'static Playing>, &'static mut RigMaterials, Option<Ref<'static, MaterialOverlay>>);
+
+/// Pose the materials of rigs playing their idle clip at its time (or dark), with a
+/// [`MaterialOverlay`] over it when there is one, and fade those that fade.
+pub fn animate_rig_materials(mut rigs: Query<AnimatedRig>, mut drawing: RigMaterialDrawing) {
+    for (p, mut rig, over) in &mut rigs {
+        // An overlay laid over nothing is passed over once its members are back (the
+        // frame it was put away in posed them).
+        let overlay_idle = over.as_ref().is_none_or(|o| o.at.is_none() && !o.is_changed());
+        if overlay_idle && (p.is_none() || rig.idle.is_empty() && rig.fade >= 1.0) {
             continue;
         }
+        let over = over.as_deref();
         let idle = rig.idle.clone();
         let dark = rig.dark;
-        rig.apply(&idle, p.sequence_time(), p.time - p.start, dark, &mut drawing);
+        let mut layers: Vec<(&[MaterialTrack], f32, f32)> = Vec::with_capacity(2);
+        if let Some(p) = p {
+            layers.push((idle.as_slice(), p.sequence_time(), p.time - p.start));
+        }
+        if let Some((o, at)) = over.and_then(|o| Some((o, o.at?))) {
+            layers.push((o.tracks.as_slice(), at, at - o.start));
+        }
+        rig.apply_layers(&layers, dark, &mut drawing);
     }
 }
 
@@ -539,6 +581,23 @@ mod tests {
         assert_eq!(glow(&[(clip(red, 65), 1), (clip(green, 0), 2)]), red);
         // Alike: the later layer.
         assert_eq!(glow(&[(clip(green, 0), 1), (clip(red, 0), 2)]), red);
+    }
+
+    /// #8963: a talking activator's `Talking` laid over its group: each layer at its own
+    /// time, the later one's value shown for the member both drive, the group's own
+    /// member left to it.
+    #[test]
+    fn a_later_layer_replaces_what_both_drive_at_its_own_time() {
+        let track = |target, pts: &[(f32, [f32; 1])]| MaterialTrack { shape: "Flames:0".into(), target, values: Arc::new(ValueTrack::Float(Channel::Keys(keys(pts)))), cycle: None, priority: 0 };
+        let group = vec![track(MaterialTarget::EmissiveMult, &[(0.0, [1.0]), (10.0, [3.0])]), track(MaterialTarget::Alpha, &[(0.0, [0.5]), (10.0, [0.5])])];
+        let talking = vec![track(MaterialTarget::EmissiveMult, &[(0.0, [0.0]), (1.0, [4.0])])];
+        let slots = [slot("Flames:0")];
+        let alone = sample_layers(&slots, &[(group.as_slice(), 5.0, 5.0)], false);
+        assert!((alone[0].mult - 2.0).abs() < 1e-6);
+        let over = sample_layers(&slots, &[(group.as_slice(), 5.0, 5.0), (talking.as_slice(), 0.25, 0.25)], false);
+        assert!((over[0].mult - 1.0).abs() < 1e-6, "{}", over[0].mult);
+        assert!((over[0].alpha - 0.5).abs() < 1e-6);
+        assert_eq!(sample(&slots, &group, 5.0, 5.0, false), alone);
     }
 
     #[test]

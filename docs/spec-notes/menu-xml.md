@@ -379,7 +379,9 @@ docs/handoff/ui-tile-tree-tasks.md]: `x` `y` `width` `height` `depth` `alpha` `v
   message-menu.md §3, barter-menu.md §7), and the list's highlight box, alpha 40, draws
   its lines at full strength. Until T15a it multiplied through as the other tiles' does,
   which hid those texts. [design] The exception now applies only while a T15 menu is
-  switched on (`tiles::interface_screen`, the same gate as interface `screen()` units).
+  switched on (`tiles::interface_screen`). The switches decide it, not whether such a menu is
+  up as for `screen()`'s units (§4.2, #9909): it is how a file is read, and HUD mods' texts
+  would otherwise go whenever a menu closed.
   With both T15 menus off, including the tile HUD alone, hotrect alpha still multiplies
   through mod HUD tiles and other layouts as before T15a. Applying the exception
   unconditionally is a candidate for its own PR.
@@ -943,7 +945,7 @@ marked]:
 | `me()` | 1798 | the tile itself |
 | `sibling(name)` | 1660 | the tile of that name under the same parent |
 | `sibling()` | 2 | the tile just before it under the same parent |
-| `screen()` | 451 | the view: traits `width`, `height`, `cropx`, `cropy`, `resolutionconverter`, set by the engine. Width is 960 × window width/height, height 960 and `resolutionconverter` 960 / window height [observed: hud_menus capture 2026-10-31, three window sizes] (1280 x 720, 1920 x 1080 and 1280 x 1024). NVForever writes those interface units while `[UI] TileMenus` names a menu drawn from its file (`tiles::interface_screen`); otherwise the HUD's view in its own units, 960 / HUD scale high and as wide by the window's shape, with the converter divided by the scale (`tiles::write_hud_screen`): the units the HUD's mod tiles are drawn in, so a mod window placed by `screen()` keeps its corner and size on any window [design: #5767; before it, window pixels put such a window past the right edge and half as large again at 3440 x 1440]. It writes `cropx` and `cropy` only while `DialogMenu` draws a conversation (dialogue-menu.md §6.2) [design]. `fnvtool ui tree --screen` writes the size it is given [design] |
+| `screen()` | 451 | the view: traits `width`, `height`, `cropx`, `cropy`, `resolutionconverter`, set by the engine. Width is 960 × window width/height, height 960 and `resolutionconverter` 960 / window height [observed: hud_menus capture 2026-10-31, three window sizes] (1280 x 720, 1920 x 1080 and 1280 x 1024). NVForever writes those interface units only while a menu drawn from its file is up (`tiles::interface_menu_up`: the open menu, the one under it, a conversation or the engine's prompt, each by its own `[UI] TileMenus` switch, the Pip-Boy's menus as one, the "How many?" prompt by `InventoryMenu`'s too, and a conversation also with `DialogMenu` off once a script has asked for that menu, whose tree is then written, #6541) or the pause or main menu is [design: #9909; before it the switches alone decided, on all through play by default, so a mod's crosshair centred by `screen()` stood at the HUD scale times the middle]. A menu that opens in the middle of a frame gets them at once, before its open callbacks (`ui_loading::raise_menu_screen`), the HUD keeping its last pieces for that frame (`tiles::hud_held`), and one that closes in the frame it opened in gives the HUD's view back at once. Under the live Pip-Boy and one going down the HUD is on screen and its view stays, so at a HUD scale other than 100 % the pages' `_line_thickness` lines are thicker or thinner then; but while the "How many?" prompt is up over the live Pip-Boy the units are the menus', and the HUD, still on screen, keeps its last pieces until the prompt goes. The classic VATS screen writes its own view, at the menu scale, with the HUD on screen: where the HUD scale is another, a mod's HUD tile placed by `screen()` stands off its place meanwhile, as before #9909. Otherwise it is the HUD's view in its own units, 960 / HUD scale high and as wide by the window's shape, with the converter divided by the scale (`tiles::write_hud_screen`): the units the HUD's mod tiles are drawn in, so a mod window placed by `screen()` keeps its corner and size on any window [design: #5767; before it, window pixels put such a window past the right edge and half as large again at 3440 x 1440]. It writes `cropx` and `cropy` only while `DialogMenu` draws a conversation (dialogue-menu.md §6.2) [design]. `fnvtool ui tree --screen` writes the size it is given [design] |
 | `globals()` | 244 | `globals.xml`'s tile (`gloabls()`, once, read the same) |
 | `io()` | 242 | the menu the tile is in, whose traits the game's code reads and writes (barter reads `io()`'s `_IsContainerListSelected`, which its `<menu>` declares) |
 | `child(name)` | 148 | the child of that name; `child()` the first child |
@@ -1871,8 +1873,15 @@ power of two (`256`, `512`, `1024`, `2048`) [design], driving both the render-ta
 `textureSize`, or specifies a non-finite / `< 1` / invalid value, NVForever defaults to
 `1024` so unmodded vanilla behavior is unchanged [design].
 
+Interiors with rooms [design, #8923]: NVForever hides the rooms the player's eye does not
+see (level-design.md §3) by moving their meshes to a render layer of their own. The
+minimap's camera draws that layer too, as it looks from above: the picture had lost the
+walls and floors of every room but those in the player's view. [observed: Fallout3.esm,
+SpringvaleSchool02, the cell of the report] the cell has 7 room markers and 5 portals.
+[hypothesis] That the original's plugin draws those rooms too was not checked.
+
 Placement on wide windows [design, #5767]: the window is laid out as the HUD's other mod
-tiles, in the HUD's interface units, with `screen()` written in those units
+tiles, in the HUD's interface units, with `screen()` written in those units while no menu is up
 (`tiles::write_hud_screen`, §4.2's `screen()` row), so a window anchored to a corner by
 `screen()` stays in that corner at its size at 21:9 and 32:9 as at 16:9 (tested with a
 synthetic layout, not the mod's file). `nvforever::minimap_render` logs the window's box

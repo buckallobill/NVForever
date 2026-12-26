@@ -1,0 +1,12 @@
+[[scenario]]
+name = "window-envmap-blended-escalator"
+source = "issue #8583 (player reports): blended shapes with Environment_Mapping and Window_Environment_Mapping (the beer bottle beerbottle01.nif, 0x82200181; the Camp McCarran escalator glass nv_mccarran_terminalint02_esc1.nif / esc2.nif, shape Escelator0x:12, 0x82200089, NiAlphaProperty 4333, ShinyBright_e.dds at 1.0) drew their reflection unscaled by light and glowed in dim interiors; docs/spec-notes/nif.md §6 \"Environment maps on other shapes\" (Light)"
+note = "CampMCTermInt02 loads the escalators with the rest of the cell; the model log line is the check. Nobody looked at the screen for this scenario"
+areas = ["rendering"]
+paths = ["engine/nvf-assets/src/env_map.rs", "engine/nvf-assets/src/nif_material.wesl", "engine/nvf-assets/src/nif_spawn.rs", "engine/nvf-assets/src/model.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }
+args = ["--play", "--cell", "CampMCTermInt02", "--no-voice", "--no-messages"]
+run_seconds = 8
+expect = [
+  { re = '(?i)nv_mccarran_terminalint02_esc[12]\.nif: \d+ shape\(s\) with a window environment map \(textures.effects.ShinyBright_e\.dds, scale 1\.00, over the blend, by scene light\)', label = "the escalator glass is added over its blend and scaled by the scene light (#8583)" },
+]

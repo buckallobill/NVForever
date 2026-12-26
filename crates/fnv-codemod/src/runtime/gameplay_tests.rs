@@ -215,6 +215,69 @@ impl WorldFixture {
         fixture
     }
 
+    /// With a coat (0x110, ARMO) whose Apparel enchantment raises Damage Resistance by 5
+    /// and, while a condition passes, lowers Perception by 2.
+    pub(super) fn apparel() -> Self {
+        use fnv_game::cond::{Cmp, Condition, Operand, RunOn};
+        use fnv_game::data::{EffectItem, MagicEffectDef};
+        let (coat, enchantment) = (FormId(0x110), FormId(0x111));
+        let mut fixture = Self::new();
+        let mut base = fixture.forms.bases[&FormId(ITEM)].clone();
+        (base.id, base.sig) = (coat, *b"ARMO");
+        let BaseData::Item(item) = &mut base.data else {
+            unreachable!()
+        };
+        item.kind = ItemKind::Armor;
+        // Upper Body, Left Hand and Body AddOn 3, and a bit that no slot has.
+        item.slots = Some(1 << 2 | 1 << 3 | 1 << 19 | 1 << 25);
+        item.health = Some(150);
+        item.armor_dt = Some(12.5);
+        item.armor_dr = Some(3.0);
+        fixture.forms.sigs.insert(coat, *b"ARMO");
+        fixture.forms.bases.insert(coat, base);
+        fixture.data.sigs.insert(coat, *b"ARMO");
+        fixture.data.edid_of.insert(coat, "SyntheticCoat".into());
+        fixture.data.full_names.insert(coat, "Synthetic coat".into());
+        fixture.data.armor_enchantments.insert(coat, enchantment);
+        fixture.data.enchantment_types.insert(enchantment, 3);
+        let effect = |id, magnitude, actor_value, conditions| EffectItem {
+            effect: FormId(id),
+            magnitude,
+            area: 0,
+            duration: 0,
+            actor_value: Some(actor_value),
+            conditions,
+        };
+        for (id, flags) in [
+            (0x112, MagicEffectDef::RECOVER),
+            (0x113, MagicEffectDef::RECOVER | MagicEffectDef::DETRIMENTAL),
+        ] {
+            fixture.data.magic_effects.insert(
+                FormId(id),
+                MagicEffectDef {
+                    flags,
+                    ..Default::default()
+                },
+            );
+        }
+        let condition = Condition {
+            cmp: Cmp::Eq,
+            or: false,
+            run_on: RunOn::Subject,
+            function: 46,
+            params: vec![],
+            rhs: Operand::Value(1.0),
+        };
+        fixture.data.effect_items.insert(
+            enchantment,
+            vec![
+                effect(0x112, 5, 18, vec![]),
+                effect(0x113, 2, 6, vec![condition]),
+            ],
+        );
+        fixture
+    }
+
     pub(super) fn game(&self) -> Game<'_> {
         let mut world = World::new(&self.forms, &self.placed, SimConfig::default());
         world.get(FormId(PLAYER)).unwrap().cell = Some(CELL);
@@ -593,6 +656,58 @@ fn script_call_enforces_capability_and_numeric_targets() {
             );
         }
     }
+}
+
+/// docs/design/code-mods.md §8.5 lists the extender functions that `script.call` reaches
+/// (#10036): the list is the code's, no more and no less.
+#[test]
+fn script_call_reaches_the_extender_functions_that_the_design_lists() {
+    use fnv_game::functions::codemod::{capability, Capability};
+    use std::collections::{BTreeMap, BTreeSet};
+    let design = include_str!("../../../../docs/design/code-mods.md");
+    let (_, rest) = design
+        .split_once("<!-- script-call-extenders: begin -->")
+        .unwrap();
+    let (table, _) = rest
+        .split_once("<!-- script-call-extenders: end -->")
+        .unwrap();
+    let listed: BTreeSet<String> = table
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_ascii_lowercase)
+        .collect();
+
+    let fixture_game = WorldFixture::new();
+    let host = host();
+    let ctx = fnv_game::functions::Ctx {
+        unit: "test".into(),
+        opcode: 0,
+        on: None,
+        self_ref: None,
+        action_ref: None,
+        quest: None,
+        inst: None,
+        in_condition: false,
+    };
+    let functions = &fixture_game.data.table;
+    let mut reached = BTreeMap::new();
+    let registry = fnv_game::ext_state::nvse::extender_registry()
+        .iter()
+        .map(|(name, owner)| (*name, *owner));
+    let catalogue = functions.unnumbered.keys().map(|n| (n.as_str(), "catalogue"));
+    for (name, owner) in catalogue.chain(registry) {
+        if capability(functions, name) == Capability::Gameplay
+            && host.registry.by_name(functions, name).is_none()
+            && fixture_game
+                .game()
+                .invoke_gameplay_extender(name, &ctx, &[])
+                .is_some()
+        {
+            reached.insert(name.to_owned(), owner);
+        }
+    }
+    assert_eq!(listed, reached.keys().cloned().collect(), "{reached:#?}");
 }
 
 #[test]

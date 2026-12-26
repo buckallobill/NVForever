@@ -1,0 +1,17 @@
+[[scenario]]
+name = "first-person-pistol-bob-without-inertia"
+source = "issue #9603: with Weapon Inertia off the 9mm Pistol bobs from its own movement clips, and the plain bob the rifle gets must not add to it (engine/nvforever/src/view_sway.rs PlainBob, player_body.rs clips_bob_arms; docs/design/player-body.md §1.4a)"
+note = "the rifle scenario's walk with the 9mm Pistol 000E3778: drawn at 4 s, walking at 9 s, running at 14 s, stopping at 18 s"
+areas = ["player-body"]
+paths = ["engine/nvforever/src/view_sway.rs", "engine/nvforever/src/gun_hold.rs", "engine/nvforever/src/player_body.rs", "engine/nvf-assets/src/anim_play.rs", "engine/nvforever/src/main.rs"]
+env = { NVF_PLAY_TEST_EQUIP = "000E3778", NVF_PLAY_TEST_CONTROL = "4:weapon", NVF_PLAY_TEST_MOVE = "9:1:0:walk,14:1:0,18:0:0" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--hour", "12", "--no-weapon-sway"]
+run_seconds = 21
+expect = [
+  { re = 'player First rig: Move\(Stand, \w+, false, Forward, Some\("1hp"\), false, false\) plays meshes.characters._1stperson.locomotion.1hpforward\.kf', label = "the arms walk on the pistol's own clip" },
+  { re = 'player body summary: plain bob .*deepest (?P<n>[\d.]+) units', range = [0, 0.03], label = "nothing on top of the clip's dip" },
+  { re = 'player body summary: plain bob .*widest (?P<n>[\d.]+) units', range = [0, 0.03], label = "... or its swing" },
+]
+forbid = [
+  { re = 'panicked', label = "nothing panics" },
+]

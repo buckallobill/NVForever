@@ -15,3 +15,6 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 
 [dev-dependencies]
 serde_json.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"

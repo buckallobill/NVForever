@@ -34,7 +34,7 @@
 //!   to 2 was removed in the eleventh playtest.)
 //! - **Attributes** ([`MovementInertia::equip_rate`], [`MovementInertia::aim_seconds`]):
 //!   draws and put-aways play at the original's Agility rate, 0.5 + 0.1 × Agility
-//!   [hypothesis: as the reload's; observer check 9672-agility-weapon-handling-times].
+//!   [observed: as the reload's; combat-rules.md §2 "Reload speed", #9672].
 //!   With Weapon Handling, Agility counts most for light weapons and Strength most for heavy
 //!   ones ([`attribute_rate`]), and the aim takes a smaller share of the same ([`aim_rate`])
 //!   [design: the owner, 2026-11-15]. The ground speed itself is the original's: its run

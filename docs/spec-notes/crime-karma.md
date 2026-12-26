@@ -466,7 +466,8 @@ samples (4 frames apart). The player does not lie down first.
   [documented: "A corner message is shown in game indicating the change"].
 - Killing [documented for evil: the setting's name]: an Evil NPC gives
   +`fKarmaModKillingEvilActor` (+100), a Very Evil NPC gives
-  +`fKarmaModKillingVeryEvilActor` (+2 in `FalloutNV.esm`), a Very Good NPC takes −100,
+  +`fKarmaModKillingVeryEvilActor` (+2, the running game's value; no master has the record
+  [observed: 2026-12-23, `fnvtool esm decode --edid` and `esm inventory`]), a Very Good NPC takes −100,
   a Good NPC takes −50 (half of `fKarmaModKillingEvilActor`, hostile or not), Evil
   creatures give 0, and a templated NPC with 0 own ACBS karma (`PrimmRubyNash`) gives 0
   [observed: §4.1 capture o6_02 and 2026-11-25, Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730) + JohnnyGuitarNVSE 528, 10 official base masters, GSDocMitchellHouse (0x00103DF9), isolated clean-room staging (read-only PrintToConsole; zero writes to game install or Saves), committed catalog `tools/capture/nvse/catalogs/wave6d8_ai_crime_followers_pickpocket.json`, `w6d8p2_31_kill_karma_all_alignments`
@@ -522,16 +523,22 @@ highway patrol station; "should be good"). AI observer campaigns `functions_roun
   `RewardKarmaAlt 500` read 1000]. So the two are built-in defaults
   ([builtin-gmst-defaults](builtin-gmst-defaults.md) §2), and a load order's record or a
   script's change of them wins.
-  - **What the probes reach**: RewardKarma at the lower limit and RewardKarmaAlt at the
-    upper one. Kills, thefts, picked pockets, opened locks and a co-op guest's kill credits
-    go through the same change here (`Game::change_karma`) and stop there too [hypothesis].
-  - **SetActorValue, ModActorValue, ForceActorValue** and the like on Karma are not limited
-    [hypothesis: the limits are documented for RewardKarma alone, and no probe set karma
-    another way]. The next change through `Game::change_karma` brings such a karma back
-    within the limits [hypothesis].
+  - **What stops there**: RewardKarma at both limits (−5000 gives −1000, 5000 gives 1000),
+    and a kill: an Evil actor killed gives 100 from −1000 and from 100, 50 from 950 and
+    nothing at 1000 [observed: `p61f_karma_addiction`, 2026-12-26, #9148]. Thefts, picked
+    pockets, opened locks and a co-op guest's kill credits go through the same change here
+    (`Game::change_karma`) and stop there too [hypothesis].
+  - **SetActorValue, ForceActorValue, ModActorValue, DamageActorValue and
+    RestoreActorValue do nothing to the player's karma in the original**, from the console
+    or from a script: it stayed 0 after `SetAV Karma 3000` and 900 after `ModAV Karma 500`,
+    in GetAV and GetPermanentActorValue alike [observed: the same job and
+    `p61d_reads_resist_karma_addiction`]. **Ours lets them change it**, past the limits too;
+    the next change through `Game::change_karma` brings such a karma back within them.
   - **A change cut short** is noted as what it did: at the limit it is 0 and shows no corner
-    message [design]. Whether the original still shows one is not known. All of these are
-    asked in observer check 9148-karma-limits.
+    message [design]. The original shows its message all the same: a kill at 1000 did
+    [observed: `p61f_karma_addiction`, pictures]. Whether a sound plays was not checked.
+    Still open, in observer check 9148-karma-limits: a theft in the game's own
+    cells, and the Speech challenge at 1000.
   - **A save from before this** may hold more (a player's report: 3852.5). It comes to the
     limit once, at the first crime tick after the load (within a quarter second of game
     time, after the scripts ran, so a mod that widens the limits by script keeps it), with

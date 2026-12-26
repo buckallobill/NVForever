@@ -105,6 +105,12 @@ pub enum Kind {
     RewardEarly,
     /// What an actor did (`crate::acts`): unreliable kind-32 lane in both directions.
     Acts,
+    /// The host's sneak view of a guest (`crate::sneak`): optional kind-32 lane, host only.
+    Sneak,
+    /// The host's cloaked actors (`crate::stealth`): optional kind-32 lane, host to guest only.
+    Stealth,
+    /// The host's out-cold actors (`crate::out_cold`): optional kind-32 lane, host to guest only.
+    OutCold,
     /// An item of the reliable stream, by its first byte (its `crate::repl` kind).
     Item(u8),
 }
@@ -148,7 +154,7 @@ pub fn default_rate(kind: Kind) -> Option<Rate> {
         Kind::JoinDiag => r(64.0, 32.0),
         Kind::ItemUse => Some(crate::item_use::RATE),
         Kind::Acts => Some(crate::acts::RATE),
-        Kind::Npcs | Kind::Lines | Kind::Presence | Kind::Wear | Kind::Clock | Kind::Scene | Kind::Actors => r(10.0, 10.0),
+        Kind::Npcs | Kind::Lines | Kind::Presence | Kind::Wear | Kind::Clock | Kind::Scene | Kind::Actors | Kind::Sneak | Kind::Stealth | Kind::OutCold => r(10.0, 10.0),
         Kind::State | Kind::Ping => r(2.0 * SEND_HZ as f32, 3.0 * SEND_HZ as f32),
         Kind::Rel => r(300.0, 1.5 * REL_PACKETS as f32 * TICKS),
         Kind::Hello => r(10.0, 5.0),
@@ -509,14 +515,14 @@ impl Guard {
             Msg::Welcome { .. } | Msg::Full { .. } | Msg::Incompatible { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Restarting | Msg::RewardEarly(_) | Msg::Names { .. } => Err(Reason::HostOnly),
             Msg::JoinDiag(crate::net::DiagPacket::ProfileReq { .. }) => Ok(None),
             Msg::JoinDiag(_) => Err(Reason::HostOnly),
-            Msg::Npcs { .. } | Msg::Lines { .. } | Msg::Presence { .. } | Msg::Wear { .. } | Msg::Clock(_) | Msg::Scene(_) | Msg::Actors { .. } => Err(Reason::HostOnly),
+            Msg::Npcs { .. } | Msg::Lines { .. } | Msg::Presence { .. } | Msg::Wear { .. } | Msg::Clock(_) | Msg::Scene(_) | Msg::StoryWait(_) | Msg::Actors { .. } | Msg::Sneak(_) | Msg::Stealth(_) | Msg::OutCold(_) => Err(Reason::HostOnly),
             Msg::Revive { perks, .. } => {
                 *perks &= revive_perk::KNOWN;
                 Ok(None)
             }
             Msg::ReviveAnswer { answer, .. } => bounded(*answer <= revive_answer::MAX),
             // Their checks are the world's rules (`crate::world`).
-            Msg::Hit { .. } | Msg::Unlock { .. } | Msg::Door { .. } => Ok(None),
+            Msg::Hit { .. } | Msg::Unlock { .. } | Msg::Lockout { .. } | Msg::Door { .. } => Ok(None),
             Msg::Hello { name, .. } => {
                 *name = clean_name(name);
                 Ok(None)
@@ -1126,15 +1132,25 @@ mod tests {
         assert_eq!(check(&mut g, &mut rel(vec![Vec::new(); PACKET_BUDGET]), now), refused(Reason::Bounds));
     }
 
+    /// #9276: the host's out-cold snapshot is the host's alone; a guest's is refused.
+    #[test]
+    fn an_out_cold_snapshot_from_a_guest_is_dropped() {
+        let mut g = Guard::default();
+        let now = Instant::now();
+        let mut msg = Msg::OutCold(Default::default());
+        assert_eq!(check(&mut g, &mut msg, now), refused(Reason::HostOnly));
+        assert_eq!(g.bad(1), 1);
+    }
+
     #[test]
     fn messages_only_the_host_sends_are_dropped() {
         let mut g = Guard::default();
         let now = Instant::now();
-        for mut msg in [Msg::Welcome { id: 1, proof: 0, agreed: Default::default() }, Msg::Full { proof: 0 }, Msg::Who, Msg::Names { names: vec![(0, "Host".into())] }] {
+        for mut msg in [Msg::Welcome { id: 1, proof: 0, agreed: Default::default() }, Msg::Full { proof: 0 }, Msg::Who, Msg::Names { names: vec![(0, "Host".into())] }, Msg::Stealth(Default::default())] {
             assert_eq!(check(&mut g, &mut msg, now), refused(Reason::HostOnly), "{msg:?}");
         }
-        assert_eq!(g.bad(1), 4);
-        assert_eq!(g.stats().dropped.iter().map(|d| d.2).sum::<u64>(), 4);
+        assert_eq!(g.bad(1), 5);
+        assert_eq!(g.stats().dropped.iter().map(|d| d.2).sum::<u64>(), 5);
         for mut msg in [Msg::Ping, Msg::Bye { id: 1 }] {
             assert_eq!(check(&mut g, &mut msg, now), Verdict::Accept);
         }

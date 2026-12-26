@@ -274,6 +274,16 @@ every PACK and IDLM subrecord of the six masters decodes with nothing left over
 - A script package (`AddScriptPackage`) takes precedence over all other packages until
   it is done; an actor has one at a time; without Must Complete / Must Reach Location it
   is removed at the next evaluation; it is saved with the game.
+- Whether AddScriptPackage asks the package's conditions: two packages given while a
+  condition of theirs probably failed never became the actor's package [observed:
+  GSSettlerAmbushPackage, §4; PACK 0x00124270 given before StartCombat, 6 runs of captures
+  p55v_rule_*_9901, #9952; given after it, it did, 6 runs]. One with no
+  conditions, 0x0010747C, given 1 s before StartCombat did become it, 3 runs [observed:
+  `p56g_startcombat_q2_9952`, `p56i_startcombat_ranger_q2_9952`]. That the conditions are what
+  kept the others out is [hypothesis]. Ours makes any script package the current one at once and
+  asks its conditions only for whether it ends or holds a fight (combat-ai.md §10.3,
+  `Game::weigh_script_package`) [design: 2,015 packages are in no list, and what a failing
+  one does out of combat is not known well enough to change them all].
 - A script package that is a Dialogue package talking to another actor goes at once when its
   talk (its conversation, or its Say To line and what that leads on to) is over, and the
   actor chooses again: the 14.4 s a finished script package otherwise stays (§4) and
@@ -283,6 +293,38 @@ every PACK and IDLM subrecord of the six masters decodes with nothing left over
   line to him; the package's goal was marked as the line ended, but no choice followed for
   14.4 to 24.4 s, or while the player stayed near with that flag; observer check
   9161-script-talk-package-end]. A talk with the player is left as it was.
+- A script Dialogue package that talks to the **player**, its end script asking for a new
+  choice (EvaluatePackage): Orris after the ambush (PACK 0x00118AAD, whose end script asks
+  for it; #8343) [observed: captures `p56h_orris_near_8343`
+  and `p56h_orris_far_8343`, tools/capture/jobs/make_observer_o56_jobs.py, 2026-12-25]:
+  - he walks to the package's place and waits there on procedure 43 DIALOGUE_ACTIVATE until
+    the player is near: with the player about 400 units off he had not spoken when the runs
+    ended, 43 to 54 s later; put 90 units in front of him, he spoke by the next sample;
+  - the procedure reads 17 DONE, and the end script has run, from the sample the dialogue
+    menu opens, not from the end of the talk;
+  - his next package (0x00118AB2, an Escort) is current 0.06 to 0.08 s after the menu closes
+    (5 runs), and he takes his first step about 0.65 s after it closes (4 runs). There is no
+    14.4 s on DONE. The menu was closed by script (one run cut his line short), never by a
+    chosen answer;
+  - with the player 1,500 units off as the menu closed he took the same package as soon, and
+    stood still for the 15 s sampled; with the player left where they were he ran on and
+    waited about 650 units from them, as an Escort does.
+  Ours lets such a package go at once (`Game::no_hold_for_asked_choice`): EvaluatePackage
+  called as it is done, as its end script does, takes the next one with no hold; the end
+  script runs as the talk ends in ours, not as the menu opens. Only packages of this kind were
+  measured, so every other finished script package keeps the 14.4 s
+  (`ai::FINISHED_SCRIPT_PACKAGE_HOLD`): one of another type, one that talks to the player
+  without asking for a new choice, one asked for it later. Whether the original holds those is
+  not known.
+- A Dialogue package whose talk was had stays done when its actor is moved while it is still
+  current: taken through a door, put somewhere by a script (MoveTo), or loaded from a save.
+  It is not talked again; a script package goes when its hold is over (`fnv_ai`,
+  `talk_was_had`) [hypothesis, #10009: ED-E's EDEDialoguePackage02 0x0015882D, a script
+  package at the player with the condition GetTalkedToPC is 0, began again at each door the
+  player took within the hold, and his log played again [observed: a player's log];
+  observer check 10009-talked-package-after-a-door]. What asks for the talk again still
+  has it: ResetAI, the package chosen anew, or added again (next). A talk going on as its
+  actor is moved goes on, or is over if the move ended it [design].
 - The same package added again while it is still the actor's current one and its goal
   was met (no choice has dropped it yet) begins afresh: the goal is forgotten and the AI
   takes it up anew, as after ResetAI, and as a newly given package its schedule duration
@@ -1289,7 +1331,7 @@ packages, packages in no list, placed actors whose base lists packages).
   a stool; what Hide While Ambushing does (not sneaking); whether a Flee package runs from
   a target that is an enemy (a neutral one was captured, #7392) and how far; what an Escort's
   target count / distance means; whether AddScriptPackage checks a package's
-  conditions. Captures to make: a Find package for an item in plain sight, watched for
+  conditions (two packages point to yes, §3). Captures to make: a Find package for an item in plain sight, watched for
   longer; an Ambush package given to a creature the player is an enemy of; a Flee
   package whose target is hostile.
 - The re-evaluation interval (the wiki's "seem to be every 10 seconds"; switches were
@@ -1690,6 +1732,35 @@ PLAYERLAYMINE 56; the other PLAYER… topics have none.
   actor exactly at the walk's end or somewhere part-way / within the package's radius;
   whether a short fast travel inside the loaded area moves anybody (ours: nobody,
   [design]); whether the hours a fast travel passes matter beyond choosing the package.
+
+### 8.1 An actor nobody has seen yet (issue #10008)
+
+- **The case**: §8 covers a trip behind a loading screen. A player who walks up to a town, or
+  is moved there by a script, has none. TTW's Shorty (0x06028029) is placed in a house of Big
+  Town, and his packages take him to a police station far off until he is rescued [observed:
+  `fnvtool esm decode`, on the issue]. Ours walked him there, out through the street the
+  player was in. Outdoors he chose again and stood near enough to the town's marker for his
+  homecoming package 0x0602907E, which was done at once, so his quest took him for rescued
+  [hypothesis: the report's log has him outdoors in the town with the quest at its end; the
+  steps between are from the code].
+- **What the original shows** [observed: ai-observer.md §7]: an unloaded actor (EasyPeteRef)
+  was at its new package's place in the sample that package began. An actor that walked out
+  of the loaded area took about an hour, and one called from far away came in hourly jumps
+  (§13 there).
+- **What is built** [hypothesis: that the first package is taken up as Easy Pete's was]: an
+  actor's first update of all, when it is out of the loaded area and stands where it was
+  placed, puts it at its package's place by §8's rules, if neither end of the walk is in the
+  loaded area (`fnv_ai::Ai::start_at_place`; log "starts at the place of ..., out of sight").
+  The way between may cross the loaded area: it is not walked, so a locked door on it does
+  not matter either [design]: Red (0x06025252) belongs behind one, and without this she
+  stayed in her clinic at work [observed in NVForever, TTW run on pull request 10104]. A walk
+  that is really walked finds locked doors closed as ever. The loaded area decides, not the
+  process level, as an actor's first update comes before it is sorted into one. A walk that starts or ends in
+  the loaded area, one of an actor that is somewhere else (a save made on its way, a script's
+  MoveTo) and every later package are walked as before.
+- **What a player may notice**: people indoors whose first package takes them to another
+  building no longer cross the street as the player walks up; they are there already.
+- **Open**: observer check 10008-first-package-of-an-unseen-actor.
 
 ## 9. A script moving the clock (issue #2353)
 

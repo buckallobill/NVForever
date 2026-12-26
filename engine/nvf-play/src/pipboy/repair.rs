@@ -434,7 +434,7 @@ pub fn keys(
                 continue;
             }
             let skill = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map_or(0.0, |rt| crate::script::with_world(rt, &mut sim, |rt| fnv_game::functions::actor_value_capped(&mut rt.game, FormId::PLAYER_REF, fnv_game::actor_values::REPAIR)) as f32);
-            let settings = MergeSettings::from_settings(|n| sim.forms.setting_f32(n));
+            let settings = MergeSettings::from_settings(|n| sim.world.setting_f32(n));
             if let Some(s) = repair.0.as_mut() {
                 if s.skill != skill || s.settings != settings { s.skill = skill; s.settings = settings; continue; }
             }
@@ -469,7 +469,7 @@ pub fn keys(
                     }
                     info!("pipboy repair: preview of {} (tweak): {}", o.name, o.parts.iter().map(|p| p.name.clone()).collect::<Vec<_>>().join(", "));
                     let skill = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map_or(0.0, |rt| crate::script::with_world(rt, &mut sim, |rt| fnv_game::functions::actor_value_capped(&mut rt.game, FormId::PLAYER_REF, fnv_game::actor_values::REPAIR)) as f32);
-                    let settings = MergeSettings::from_settings(|n| sim.forms.setting_f32(n));
+                    let settings = MergeSettings::from_settings(|n| sim.world.setting_f32(n));
                     repair.0 = Some(Session { offer: o, skill, settings, first: 0, selected: 0, preview: true });
                     continue;
                 }
@@ -494,7 +494,7 @@ pub fn keys(
                     skill,
                     o.parts.iter().map(|p| format!("{} {}%", p.name, fnv_combat::condition::percent(p.condition))).collect::<Vec<_>>().join(", ")
                 );
-                let settings = MergeSettings::from_settings(|n| sim.forms.setting_f32(n));
+                let settings = MergeSettings::from_settings(|n| sim.world.setting_f32(n));
                 repair.0 = Some(Session { offer: o, skill, settings, first: 0, selected: 0, preview: false });
             }
             (None, _) => {}

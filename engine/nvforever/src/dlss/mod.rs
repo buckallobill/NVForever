@@ -344,6 +344,19 @@ pub(crate) fn reflex_running() -> bool {
     }
 }
 
+/// DLSS Frame Generation will read the UI drawn alone this frame (`crate::fg_ui_layer`); asked
+/// in the camera's render schedule, between the tags and the UI buffer. Always false off Windows.
+pub(crate) fn frame_generation_wants_ui() -> bool {
+    #[cfg(windows)]
+    {
+        frame_gen::wants_ui()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Reflex's options for the latency reduction switch (`eLowLatency` on, `eOff` off) and the
 /// frame limit frame pacing set ([`set_reflex_frame_limit`]), set only when either changes or a
 /// swapchain was made since they were set, which does not have them (`frame_token.rs`, "Reflex

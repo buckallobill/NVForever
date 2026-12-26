@@ -336,6 +336,68 @@ fn the_engines_vats_screen_builds_while_it_is_up() {
     assert_eq!(ui_loading::sync(&mut g, false, false).changes, ["dropped VATSMenu"]);
 }
 
+/// #9909: `screen()` goes to the menus' units as a menu drawn from its file opens, before its
+/// open callbacks and its tree, and stays the HUD's for any other menu and under the VATS screen.
+#[test]
+fn an_opening_menu_raises_screen_to_the_menus_units() {
+    use fnv_game::{game::menus, ui_loading::{MenuScreen, ScreenView}};
+    let f = fixture();
+    let mut g = fnv_extender::new_game(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
+    let src = lifetime_files().with("menus/added/chest.xml", r#"<menu name="ContainerMenu"><class>&ContainerMenu;</class><rect name="Box"><x><copy src="screen()" trait="width"/><div>2</div></x></rect></menu>"#);
+    let paths = src.files.keys().cloned().collect::<Vec<_>>();
+    ui_loading::load(&mut g, Box::new(src), paths);
+    // The HUD's view at 80 %, as the engine writes it in play.
+    let hud = ScreenView { width: 2000.0, height: 1200.0, converter: 1.5 };
+    let read = |g: &Game| ["width", "height", "resolutionconverter"].map(|n| g.ui_tree.tile(g.ui_tree.screen()).get(n).map(Value::num));
+    let (hud_view, menu_view) = ([Some(2000.0), Some(1200.0), Some(1.5)], [Some(1600.0), Some(960.0), Some(1.2)]);
+    assert!(hud.write(&mut g.ui_tree));
+    assert!(!hud.write(&mut g.ui_tree), "the same again changes nothing");
+    // Headless: nothing kept, nothing written.
+    g.open_menu(menus::CONTAINER);
+    assert_eq!(read(&g), hud_view);
+    assert_eq!(g.ui_tree.get_float("ContainerMenu/Box/x"), Some(1000.0));
+    g.close_menu();
+    ui_loading::sync(&mut g, false, false);
+    let menu = ScreenView { width: 1600.0, height: 960.0, converter: 1.2 };
+    g.ui_extra.menu_screen = Some(MenuScreen { menu, hud, menus: vec![menus::CONTAINER, menus::DIALOGUE], over_hud: false });
+    // Drawn by hand: the HUD's stays.
+    g.open_menu(menus::SLEEP_WAIT);
+    assert_eq!(read(&g), hud_view);
+    g.close_menu();
+    g.ui_vats = true;
+    ui_loading::raise_menu_screen(&mut g, menus::CONTAINER);
+    assert_eq!(read(&g), hud_view, "the VATS screen's view is its own");
+    g.ui_vats = false;
+    g.open_menu(menus::CONTAINER);
+    assert_eq!(read(&g), menu_view);
+    assert_eq!(g.ui_tree.get_float("ContainerMenu/Box/x"), Some(800.0));
+    let over = |g: &Game| g.ui_extra.menu_screen.as_ref().unwrap().over_hud;
+    assert!(over(&g), "the HUD of this frame is still on screen");
+    // Closed in the frame it opened in: the HUD's again, whichever way it closes.
+    assert_eq!(g.close_menu(), Some(menus::CONTAINER));
+    assert_eq!((read(&g), over(&g)), (hud_view, false));
+    assert_eq!(g.ui_tree.get_float("ContainerMenu/Box/x"), Some(1000.0));
+    g.open_menu(menus::CONTAINER);
+    assert_eq!(read(&g), menu_view);
+    assert!(g.engine_menu_closed(menus::CONTAINER));
+    assert_eq!(read(&g), hud_view);
+    // Not while another such menu is up: here the conversation under it.
+    let talk = |g: &mut Game| g.dialogue = Some(fnv_game::dialogue::Conversation { actor: fnv_sim::FormId::PLAYER_REF, through: None, line: None, choices: Vec::new(), topic_list: false, lines: 0, then: None, ending: false });
+    talk(&mut g);
+    ui_loading::raise_menu_screen(&mut g, menus::DIALOGUE);
+    g.open_menu(menus::CONTAINER);
+    g.close_menu();
+    assert_eq!(read(&g), menu_view);
+    assert!(g.end_dialogue());
+    assert_eq!((read(&g), over(&g)), (hud_view, false), "begun and ended in one frame");
+    // A menu up since an earlier frame (the engine's HUD writes came after it) keeps its units
+    // for its last drawing.
+    g.open_menu(menus::CONTAINER);
+    g.ui_extra.menu_screen.as_mut().unwrap().over_hud = false;
+    g.close_menu();
+    assert_eq!(read(&g), menu_view);
+}
+
 #[test]
 fn missing_class_warns_once_and_side_codes_are_ignored() {
     use fnv_game::game::menus;

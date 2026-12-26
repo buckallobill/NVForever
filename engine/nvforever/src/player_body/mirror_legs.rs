@@ -157,6 +157,7 @@ pub(super) fn mirrored_clip(clip: &Clip, skel: &PreparedSkeleton) -> Option<Clip
         materials: clip.materials.clone(),
         free: clip.free.clone(),
         free_visibility: clip.free_visibility.clone(),
+        head_track: clip.head_track.clone(),
         lights: clip.lights.clone(),
     })
 }
@@ -324,6 +325,7 @@ mod tests {
             materials: Vec::new(),
             free: Vec::new(),
             free_visibility: Vec::new(),
+            head_track: None,
             lights: Vec::new(),
         }
     }

@@ -146,6 +146,76 @@ pub fn sync(game: &mut Game<'_>, paused: bool, main_menu: bool) -> LifetimeRepor
     sync_open(game, open, true)
 }
 
+/// `screen()`'s size and `resolutionconverter` for one way of drawing the tree.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScreenView {
+    pub width: f64,
+    pub height: f64,
+    pub converter: f64,
+}
+
+impl ScreenView {
+    /// Write the three traits; whether one changed.
+    pub fn write(&self, ui: &mut Ui) -> bool {
+        let screen = ui.screen();
+        let mut changed = false;
+        for (name, v) in [("width", self.width), ("height", self.height), ("resolutionconverter", self.converter)] {
+            changed |= ui.tile(screen).get(name).map(Value::num) != Some(v);
+            ui.set_trait(screen, name, Value::Num(v));
+        }
+        changed
+    }
+}
+
+/// `screen()`'s two views, kept by the engine at each of its writes: the menus' interface units,
+/// for the menus it draws from their files (`nvf_play::tiles::interface_menu_up`), and the HUD's,
+/// while none of them is up. They differ at a HUD scale other than 100 % [design: menu-xml.md §4.2].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MenuScreen {
+    pub menu: ScreenView,
+    pub hud: ScreenView,
+    /// The codes of the menus `menu` is for.
+    pub menus: Vec<u16>,
+    /// The menus' view was written since this frame's HUD writes, which showed the HUD: it is
+    /// still on screen, laid out for its own view.
+    pub over_hud: bool,
+}
+
+/// The menu `code` opens in the middle of a frame: `screen()` in the menus' units now, not from
+/// the engine's next frame on, so what its open callbacks read and its first drawing are
+/// laid out as the frames after it are [design, #9909]. Nothing for a menu the engine draws by
+/// hand, while the VATS screen holds `screen()`, and headless.
+pub fn raise_menu_screen(game: &mut Game<'_>, code: u16) {
+    if game.ui_vats {
+        return;
+    }
+    let Some(screen) = game.ui_extra.menu_screen.as_mut().filter(|s| s.menus.contains(&code)) else { return };
+    if screen.menu.write(&mut game.ui_tree) {
+        screen.over_hud = true;
+        game.ui_tree.update_values();
+    }
+}
+
+/// A menu or conversation closed: when it opened in this same frame and no other menu of the
+/// kind is up, the HUD never went, so `screen()` is the HUD's again ([`raise_menu_screen`]
+/// taken back) [design, #9909]. A menu that was up when the frame began keeps its units
+/// until the engine's next write, for its last drawing.
+pub(crate) fn lower_menu_screen(game: &mut Game<'_>) {
+    if game.ui_vats || game.ui_lifetime.start_open {
+        return;
+    }
+    let dialogue = game.dialogue.as_ref().map(|_| menus::DIALOGUE);
+    let up = [game.menu, game.menu_under, game.ui_prompt, dialogue];
+    let Some(screen) = game.ui_extra.menu_screen.as_mut().filter(|s| s.over_hud) else { return };
+    if up.into_iter().flatten().any(|code| screen.menus.contains(&code)) {
+        return;
+    }
+    screen.over_hud = false;
+    if screen.hud.write(&mut game.ui_tree) {
+        game.ui_tree.update_values();
+    }
+}
+
 /// [design] Load an item menu before its synchronous open callbacks inspect the tree.
 /// Menu retirement still follows the ordinary frame's lifetime synchronization.
 pub(crate) fn prepare_opening(game: &mut Game<'_>, code: u16) -> LifetimeReport {

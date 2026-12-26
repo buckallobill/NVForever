@@ -288,7 +288,7 @@ impl Popup {
 }
 
 fn setting_str(sim: &SimState, name: &str) -> Option<String> {
-    match sim.forms.settings.get(&name.to_ascii_lowercase()) {
+    match sim.world.setting_value(name) {
         Some(Setting::Str(s)) if !s.trim().is_empty() => Some(s.clone()),
         _ => None,
     }

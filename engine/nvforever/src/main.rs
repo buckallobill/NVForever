@@ -96,6 +96,7 @@ mod anim_paths;
 mod actor_feet;
 mod tumble;
 mod menu_view;
+mod cover_audit;
 mod turret_aim;
 mod actor_jumps;
 mod actor_materials;
@@ -108,6 +109,7 @@ mod attack_anims;
 mod authored_pose;
 mod cell_buffer;
 mod cell_resets;
+mod change_ticks;
 mod cloud_noise;
 mod cloud_ground_carve;
 mod cloud_shadows;
@@ -314,6 +316,7 @@ mod script_look;
 mod script_sequences;
 mod ripples;
 mod settings;
+mod gun_hold;
 mod iron_sights;
 mod head_bob;
 mod view_sway;
@@ -1231,8 +1234,8 @@ struct Args {
     /// page.
     #[arg(long, requires = "play", conflicts_with = "no_weapon_sway")]
     weapon_sway: bool,
-    /// Keep the first-person arms and weapon still while turning and moving: no sway or
-    /// bob (view_sway.rs); a switch of the settings page.
+    /// Weapon Inertia off: the first-person arms and weapon do not lag, dip or breathe; they
+    /// only bob with the footsteps (view_sway.rs); a switch of the settings page.
     #[arg(long, requires = "play")]
     no_weapon_sway: bool,
     /// Camera Motion: in first person the view bobs with each step, breathes and jolts when
@@ -3047,6 +3050,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             codemod_hud::publish_camera_projection,
         )
             .after(bevy::transform::TransformSystems::Propagate)
+            // Its new particles get their place's layer in the same frame.
+            .before(place_layers::tag)
             .run_if(nvf_play::codemods::host_active),
     )
     .add_systems(Update, sky::tell_grade_sources.after(sky::update_sky))
@@ -3365,6 +3370,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             app.add_plugins(texture_streaming::TextureStreamingPlugin { read_ini: play_settings, benchmark: benchmarking });
             // The span profile (NVF_PLAY_TEST_PROFILE; nothing without it; profile.rs).
             app.add_plugins(profile::ProfilePlugin);
+            // One line per change-tick check, not one per idle system (change_ticks.rs).
+            app.add_plugins(change_ticks::ChangeTicksPlugin);
             app.add_plugins(frame_telemetry::FrameTelemetryPlugin(args.data().to_path_buf()));
             app.insert_resource(death_cam::DeathCam::with_imod(death_imod)).add_plugins(death_cam::DeathCamPlugin);
             // The player knocked down (player_knockdown.rs).
@@ -3396,6 +3403,9 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             app.add_plugins(tumble::TumblePlugin);
             // The main menu draws no 3D behind its slideshow (menu_view.rs, #4918).
             app.add_plugins(menu_view::MenuViewPlugin);
+            // The black from New Game until the opening hides the world: its interface
+            // pipelines warmed and its frames counted (cover_audit.rs, #8457).
+            app.add_plugins(cover_audit::CoverAuditPlugin);
             // Alerted actors draw their weapons and look at what alerted them (alert.rs).
             app.add_plugins(alert::AlertPlugin);
             // Fighters look angry (combat_face.rs; lips.rs draws the face).

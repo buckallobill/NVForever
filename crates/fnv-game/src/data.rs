@@ -1411,6 +1411,8 @@ pub struct GameData {
     nif_block_scripts: OnceLock<bool>,
     /// [`GameData::story_reads`], found the first time it is asked.
     story_reads: OnceLock<crate::coop::StoryReads>,
+    /// [`GameData::quest_tools`], found the first time it is asked.
+    quest_tools: OnceLock<crate::coop_quest_tools::QuestTools>,
     /// [`GameData::camera_path_tree`], built once on first use.
     camera_path_tree: OnceLock<crate::camera_paths::CameraPathTree>,
     /// [`GameData::attached_models`], found the first time it is asked.
@@ -2404,6 +2406,7 @@ impl GameData {
             source_units: Vec::new(),
             nif_block_scripts: OnceLock::new(),
             story_reads: OnceLock::new(),
+            quest_tools: OnceLock::new(),
             divided_factions: OnceLock::new(),
             camera_path_tree: OnceLock::new(),
             attached_models: OnceLock::new(),
@@ -2854,6 +2857,12 @@ impl GameData {
     /// first time it is asked.
     pub fn story_reads(&self) -> &crate::coop::StoryReads {
         self.story_reads.get_or_init(|| crate::coop::story_reads(self))
+    }
+
+    /// The quest weapons' procedures and the quests' supplies (`crate::coop_quest_tools`):
+    /// found once, the first time it is asked.
+    pub fn quest_tools(&self) -> &crate::coop_quest_tools::QuestTools {
+        self.quest_tools.get_or_init(|| crate::coop_quest_tools::QuestTools::find(self))
     }
 
     /// Whether `faction` names no reactions and the records put it on actors whose other

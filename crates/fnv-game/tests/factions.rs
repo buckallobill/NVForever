@@ -1992,6 +1992,97 @@ fn a_scripted_fighter_sent_off_by_its_script_leaves_the_fight_at_once() {
     }
 }
 
+/// A Travel package that goes on during combat, valid only for an actor in combat
+/// (IsInCombat 1), the shape the Silver Rush customer's is taken to have.
+fn combat_only_travel() -> fnv_game::package::PackageDef {
+    use fnv_game::cond::{Cmp, Condition, Operand, RunOn};
+    use fnv_game::package::{flags, PackageDef, PackageType};
+    const IS_IN_COMBAT: u16 = 289;
+    let in_combat = Condition { cmp: Cmp::Eq, or: false, run_on: RunOn::Subject, function: IS_IN_COMBAT, params: vec![], rhs: Operand::Value(1.0) };
+    PackageDef { ty: PackageType::Travel, flags: flags::CONTINUE_DURING_COMBAT, conditions: vec![in_combat], ..Default::default() }
+}
+
+#[test]
+fn a_script_package_ends_a_scripted_fight_only_if_it_was_valid() {
+    // #9952: the same package given after StartCombat ends the fight; given before it, its
+    // condition fails and the actor fights on, with its allies.
+    const OUT_PACK: u32 = 0x8F6;
+    let player = FormId::PLAYER_REF;
+    let mut f = fixture();
+    f.data.package_defs.insert(FormId(OUT_PACK), combat_only_travel());
+
+    // After the order.
+    let mut g = game(&f);
+    let (own, helper) = scripted_fight(&mut g, true);
+    g.tick();
+    call(&mut g, ADD_SCRIPT_PACKAGE, OWN_REF, &[form(OUT_PACK)]);
+    assert!(!g.passes_over_script_package(own, FormId(OUT_PACK)));
+    measured(&mut g, own, Band::Detected);
+    assert_eq!(round(&mut g), 0);
+    g.time += 0.11;
+    g.tick();
+    assert_eq!(g.awareness.state(own), State::Normal);
+    assert_eq!(round(&mut g), 0);
+    assert!(!g.would_attack(helper, player));
+
+    // Before the order.
+    let mut g = game(&f);
+    call(&mut g, ADD_SCRIPT_PACKAGE, OWN_REF, &[form(OUT_PACK)]);
+    let (own, helper) = scripted_fight(&mut g, true);
+    assert!(g.passes_over_script_package(own, FormId(OUT_PACK)));
+    for _ in 0..5 {
+        g.tick();
+        g.time += 0.5;
+    }
+    g.tick();
+    assert!(g.awareness.state(own).in_combat(), "it fights on");
+    assert!(!g.continues_during_combat(own), "and the package does not hold it in the fight");
+    g.detection.pairs.insert((helper, own), (Detection { value: 5.0, band: Band::Detected, ..Default::default() }, g.time));
+    measured(&mut g, own, Band::Detected);
+    assert_eq!(round(&mut g), 1);
+    assert!(g.would_attack(helper, player));
+
+    // Given again in the fight, it is valid now.
+    let mut g = game(&f);
+    call(&mut g, ADD_SCRIPT_PACKAGE, OWN_REF, &[form(OUT_PACK)]);
+    let (own, _) = scripted_fight(&mut g, true);
+    g.tick();
+    call(&mut g, ADD_SCRIPT_PACKAGE, OWN_REF, &[form(OUT_PACK)]);
+    g.time += 0.11;
+    g.tick();
+    assert_eq!(g.awareness.state(own), State::Normal);
+}
+
+#[test]
+fn a_script_package_ends_a_scripted_fight_only_given_after_the_order() {
+    // #9952, #10064: one without conditions, too (0x0010747C). It had it before: it stays
+    // the actor's package, and holds it on its way, but the fight goes on.
+    use fnv_game::package::PackageDef;
+    const OUT_PACK: u32 = 0x8F6;
+    let mut f = fixture();
+    f.data.package_defs.insert(FormId(OUT_PACK), PackageDef { conditions: vec![], ..combat_only_travel() });
+    for before in [false, true] {
+        let mut g = game(&f);
+        if before {
+            call(&mut g, ADD_SCRIPT_PACKAGE, OWN_REF, &[form(OUT_PACK)]);
+        }
+        let (own, _) = scripted_fight(&mut g, true);
+        g.tick();
+        if !before {
+            call(&mut g, ADD_SCRIPT_PACKAGE, OWN_REF, &[form(OUT_PACK)]);
+        }
+        for _ in 0..5 {
+            g.time += 0.11;
+            g.tick();
+        }
+        assert_eq!(g.awareness.state(own).in_combat(), before, "before {before}");
+        assert_eq!(g.extra[&own].script_package, Some(FormId(OUT_PACK)));
+        if before {
+            assert!(!g.passes_over_script_package(own, FormId(OUT_PACK)));
+        }
+    }
+}
+
 #[test]
 fn an_ordinary_package_that_goes_on_during_combat_ends_no_scripted_fight() {
     // #9901: only the package a script put on the fighter takes it out of its fight. One of
@@ -3576,6 +3667,12 @@ fn frenzied_actor_attacks_own_faction_and_forms_no_combat_group() {
     assert!(!g2.would_attack(leader, member));
 }
 
+/// A moment on: an actor on its feet has the target a script's StartCombat gave it (#10064).
+fn target_given(g: &mut Game) {
+    g.time += 0.13;
+    g.tick();
+}
+
 /// #5554 (docs/spec-notes/npc-behaviour-compare.md §16.4): the StartCombat script
 /// function does not start combat when the caller is in a faction making it an Ally
 /// or Friend of the target, unless either actor is Frenzied; non-script callers such
@@ -3604,6 +3701,7 @@ fn start_combat_ignores_allies_and_friends_unless_frenzied() {
     // Asymmetric relation: GangB has no Friend/Ally reaction toward GangA, so GangB -> GangA works.
     call(&mut g, START_COMBAT, GANGER_B_REF, &[form(GANGER_A_REF)]);
     assert_eq!(g.awareness.state(ganger_b), State::Combat);
+    target_given(&mut g);
     assert_eq!(g.combat_target_of(ganger_b), Some(ganger_a));
     g.stop_combat(ganger_b);
 
@@ -3611,6 +3709,7 @@ fn start_combat_ignores_allies_and_friends_unless_frenzied() {
     g.forms.faction_reactions.entry(FormId(GANG_A)).or_default().insert(FormId(GANG_B), 0);
     call(&mut g, START_COMBAT, GANGER_A_REF, &[form(GANGER_B_REF)]);
     assert_eq!(g.awareness.state(ganger_a), State::Combat);
+    target_given(&mut g);
     assert_eq!(g.combat_target_of(ganger_a), Some(ganger_b));
 
     // Player allied to GangA: StartCombat player is ignored until the player becomes a crime enemy.
@@ -3621,6 +3720,7 @@ fn start_combat_ignores_allies_and_friends_unless_frenzied() {
     g.player.enemy_of.insert(FormId(GANG_A));
     call(&mut g, START_COMBAT, GANGER_A_REF, &[form(PLAYER)]);
     assert_eq!(g.awareness.state(ganger_a), State::Combat);
+    target_given(&mut g);
     assert_eq!(g.combat_target_of(ganger_a), Some(player));
 
     // Non-script caller: ITR2 ForceCombatTarget still forces combat against an Ally.
@@ -3635,6 +3735,7 @@ fn start_combat_ignores_allies_and_friends_unless_frenzied() {
     .unwrap();
     assert_eq!(res, fnv_script::vm::XVal::Num(1.0));
     assert_eq!(g.awareness.state(leader), State::Combat);
+    target_given(&mut g);
     assert_eq!(g.combat_target_of(leader), Some(member));
     g.stop_combat(leader);
 
@@ -3642,9 +3743,11 @@ fn start_combat_ignores_allies_and_friends_unless_frenzied() {
     call(&mut g, SET_AV, LEADER_REF, &[ArgValue::Enum(av::AGGRESSION), ArgValue::Value(Value::Num(3.0))]);
     call(&mut g, START_COMBAT, LEADER_REF, &[form(MEMBER_REF)]);
     assert_eq!(g.awareness.state(leader), State::Combat);
+    target_given(&mut g);
     assert_eq!(g.combat_target_of(leader), Some(member));
     call(&mut g, START_COMBAT, MEMBER_REF, &[form(LEADER_REF)]);
     assert_eq!(g.awareness.state(member), State::Combat);
+    target_given(&mut g);
     assert_eq!(g.combat_target_of(member), Some(leader));
 }
 
@@ -3670,6 +3773,7 @@ fn start_combat_from_another_space_does_nothing() {
     g.world.get(ganger).unwrap().cell = Some(FormId(CELL));
     call(&mut g, START_COMBAT, GANGER_A_REF, &[form(PLAYER)]);
     assert_eq!(g.awareness.state(ganger), State::Combat, "same space");
+    target_given(&mut g);
     assert_eq!(g.combat_target_of(ganger), Some(player));
 }
 
@@ -3715,4 +3819,71 @@ fn healed_at_its_flee_spot_it_checks_again_without_a_boost() {
     g.start_flight(helper, player, [0.0; 3]);
     let hurt = g.recheck_at_flee_spot(helper, spot_check(5.0, 60.0, false, false).unwrap(), 0.0);
     assert_eq!(hurt.rating, first.rating + 1);
+}
+
+/// `own` given StartCombat on the player by a script, as [`scripted_fight`] otherwise.
+fn ordered_fight(g: &mut Game) -> (FormId, FormId) {
+    let (own, helper) = (FormId(OWN_REF), FormId(HELPER_REF));
+    only_near(g, &[OWN_REF, HELPER_REF]);
+    let start = g.data.table.by_name("StartCombat").unwrap();
+    call(g, start, OWN_REF, &[form(FormId::PLAYER_REF.0)]);
+    g.detection.pairs.insert((helper, own), (Detection { value: 5.0, band: Band::Detected, ..Default::default() }, g.time));
+    (own, helper)
+}
+
+#[test]
+fn a_standing_actors_target_follows_a_scripts_startcombat() {
+    // #10064: in combat at once; the target, the weapon and the allies' help a moment later.
+    let player = FormId::PLAYER_REF;
+    let f = fixture();
+    let mut g = game(&f);
+    let (own, helper) = ordered_fight(&mut g);
+    for _ in 0..2 {
+        assert!(g.awareness.state(own).in_combat());
+        assert!(g.combat_target_of(own).is_none() && g.fighting_target_of(own).is_none());
+        assert!(!g.draws_weapon(own));
+        g.tick();
+        measured(&mut g, own, Band::Detected);
+        assert_eq!(round(&mut g), 0, "nobody joins before it has its target");
+        g.time += 0.05;
+    }
+    g.time += 0.05;
+    g.tick();
+    assert_eq!(g.combat_target_of(own), Some(player));
+    assert!(g.draws_weapon(own));
+    measured(&mut g, own, Band::Detected);
+    assert_eq!(round(&mut g), 1);
+    assert!(g.would_attack(helper, player));
+}
+
+#[test]
+fn a_seated_actors_target_waits_until_it_has_stood_up() {
+    // #10064: however long the getting up takes; a hit ends the wait.
+    let player = FormId::PLAYER_REF;
+    let seat = |state| Some(fnv_game::game::FurnitureUse { reference: FormId(0x8F0), marker_id: 11, state });
+    let f = fixture();
+    for up_after in [1.5, 6.0] {
+        let mut g = game(&f);
+        g.set_furniture_use(FormId(OWN_REF), seat(3));
+        let (own, _) = ordered_fight(&mut g);
+        g.tick();
+        g.set_furniture_use(own, seat(4));
+        g.time += up_after;
+        g.tick();
+        assert!(g.awareness.state(own).in_combat() && g.combat_target_of(own).is_none(), "{up_after}");
+        measured(&mut g, own, Band::Detected);
+        assert_eq!(round(&mut g), 0);
+        g.set_furniture_use(own, None);
+        g.tick();
+        assert_eq!(g.combat_target_of(own), Some(player), "{up_after}");
+        measured(&mut g, own, Band::Detected);
+        assert_eq!(round(&mut g), 1);
+    }
+    let mut g = game(&f);
+    g.set_furniture_use(FormId(OWN_REF), seat(3));
+    let (own, _) = ordered_fight(&mut g);
+    g.tick();
+    g.hurt_by(own, player, [500.0, 0.0, 0.0]);
+    g.tick();
+    assert_eq!(g.combat_target_of(own), Some(player), "hit while seated");
 }

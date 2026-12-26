@@ -705,6 +705,12 @@ this switch says; while the light is under a tenth of its strength in its fade a
 horizon (`SHADOW_FADED`), no shadow maps are drawn. [observed 2026-11-02, i9-14900K, RTX 4070,
 1920 × 1080, 8x MSAA, enhanced] With the day's 3 cascades at 4096² (before #1367) the moon's shadows cost
 about 2.5 ms on the Strip at 22:00 (9.2 ms against 6.7 ms without sun shadows).
+The moon's one cascade fades to unshadowed over its outer fifth (the cascades' overlap share,
+2,400 to 3,000 units) instead of ending in a hard edge across the facades (#8996,
+[engineering choice]; `graphics::ShadowFarFade`, the vendored `shadows.wesl`
+`fetch_directional_shadow`); the day's last cascade keeps its edge, where the terrain's
+shadow-height map takes over (sun_visibility.rs). Whether the original fades its shadows
+out with distance: observer check 8996-night-shadow-far-edge.
 In interiors the sun is the cell's directional light (XCLL) and the clock stands still, so
 it always casts the day's shadows there. The map size (`DirectionalLightShadowMap`) is one
 setting for every directional light, so the first-person arms' shade light (`player_body.rs`
@@ -6503,6 +6509,7 @@ The display-value lighting sum (world.md §8) is replaced by linear lighting:
 | `MACRO_FALLOFF_START`, `MACRO_THIN_RISE`, `MACRO_THIN_DECAY` | 0.35, 0.22, 0.55 | [design] |
 | the macro horizon's bias | §3.1's view-ray `DEPTH_BIAS` (0.15 % of the distance), at most 5 % of `MACRO_RADIUS` | [design] since #5168, in place of `MACRO_HORIZON_BIAS` (a cosine bias of 0.04) |
 | `MACRO_FADE_START`, `MACRO_FADE_END` | 3,200, 6,500 units | [design] |
+| the macro horizon's reach on screen | at most 1.6 × §3.1's `MAX_SCREEN_RADIUS` × the picture's height (128 pixels at 1080 lines); under 4 pixels the sky visibility is 1 | [design] since #5373: before it the cap missed the height (0.12 pixels), so the channel was always 1 and darkened nothing |
 | `CONTACT_STEPS`, `CONTACT_LENGTH`, `CONTACT_FADE_START`, `CONTACT_FADE_END` | 12, 24 units (at most 24 px on screen), 160, 380 units | [design] |
 | sky visibility indoors (ssao.rs) | 0.25 | [design] |
 | bent normal texture (ssao.rs `BENT_NORMAL_FORMAT`) | `Rgba8Snorm`, the occlusion texture's half resolution, three of them (raw, between the stages, denoised); view binding 56 | [design, #6076] cost |
@@ -6691,6 +6698,13 @@ Community Shaders code was read or used (the clean-room rule of #1503).
   them fogged like the rest, up to 23 to 26 of 255 levels apart on the skin [observed].
   Without the split (multisampling, `NVF_SSSS=0`, Subsurface scattering off) the
   material's step is the one line it was and none of this compiles.
+- **A known crash with multisampling** (#9948) [design, a stopgap until the shader that hangs is
+  found]: on the cards and drivers of §3.14's known-crash rule, a multisampled view draws skin,
+  eyes and hair without their scattering, as with the row off; without multisampling nothing
+  changes. The same key, `rt-ignore-known-crash=1`, admits the adapter. [observed: an RX 9070 XT,
+  26.12.1, outdoors, 24 Dec 2026] The device was lost 3 s after the view went to third person
+  with both on, and not lost with either off. [hypothesis] The rule's other cards and versions
+  fail alike; only this one was tried.
 - **Skin, revision of 2026-11-26** (experimental, the owner to tune by eye; the numbers
   are starting values from the owner's skin research notes, [hypothesis] unless the table
   says otherwise): the shadow is read on skin and hair to 30° past the terminator (the

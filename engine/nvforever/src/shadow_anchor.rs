@@ -18,7 +18,8 @@
 //! cascades held on the staggered schedule (shadow_rate.rs) keep the matrices they were
 //! drawn with, so a held cascade does not shimmer, and the shimmer comes as a pulse on the
 //! frames a farther cascade is drawn again: at half the frame rate for the second cascade
-//! on Quality and the first two on Performance, at a quarter for the farther ones.
+//! on both (the nearest is drawn every frame on both since #9191), at a quarter for the
+//! farther ones.
 //!
 //! **What.** [`anchor_cascades`] moves each cascade of the sun and of the first-person
 //! arms' shade light (player_body.rs `ArmsShade`, which turns with the sun) across the
@@ -453,8 +454,9 @@ mod tests {
         // given-back cascade can be told from this frame's.
         let frame = |k: f32| built(view, vec![cascade_of(sun(0.0), FAR, TEXEL, DEPTH + k), cascade_of(sun(0.0), FAR, 4.0 * TEXEL, 4.0 * DEPTH + k)]);
         let stretched_once = |k: f32, depth: f32| 1.0 / (depth + k + crate::sky::SUN_REACH_BACK);
-        // Performance holds both cascades every other frame: the first two frames draw (the
-        // first has nothing kept yet), the third is held.
+        // Performance holds the second cascade every other frame (the nearest is drawn every
+        // frame): the first two frames draw (the first has nothing kept yet), the third holds
+        // the second.
         let mut drawn = Vec::new();
         for k in [1.0, 2.0, 3.0] {
             world.entity_mut(light).insert(frame(k));
@@ -469,13 +471,15 @@ mod tests {
                 }
                 drawn = now;
             } else {
-                assert_eq!(held, 0b11, "frame 3 keeps both maps");
-                for (c, d) in now.iter().zip(&drawn) {
-                    // The cascade of frame 2, stretched once, exactly as it was drawn.
-                    assert_eq!((c.clip_from_world, c.clip_from_cascade, c.world_from_cascade, c.texel_size), (d.clip_from_world, d.clip_from_cascade, d.world_from_cascade, d.texel_size));
-                }
+                assert_eq!(held, 0b10, "frame 3 keeps the second map");
+                // The second: the cascade of frame 2, stretched once, exactly as it was drawn.
+                let (c, d) = (&now[1], &drawn[1]);
+                assert_eq!((c.clip_from_world, c.clip_from_cascade, c.world_from_cascade, c.texel_size), (d.clip_from_world, d.clip_from_cascade, d.world_from_cascade, d.texel_size));
+                let r = c.clip_from_cascade.z_axis.z;
+                assert!((r - stretched_once(2.0, 4.0 * DEPTH)).abs() < 1e-5 * r, "{r}");
+                // The nearest: this frame's, stretched once.
                 let r = now[0].clip_from_cascade.z_axis.z;
-                assert!((r - stretched_once(2.0, DEPTH)).abs() < 1e-5 * r, "{r}");
+                assert!((r - stretched_once(3.0, DEPTH)).abs() < 1e-5 * r, "{r}");
             }
         }
         // Each drawn cascade is on its anchor's grid (the anchoring ran before the hold kept it).
@@ -496,15 +500,16 @@ mod tests {
     fn the_anchors_follow_the_built_cascades_not_the_held_ones() {
         let (mut world, mut schedule, view) = edits_world();
         let light = sun_light(&mut world, true);
-        let key = (light, view, 0);
-        let one = |at: Vec3| built(view, vec![bevy_cascade(sun(0.0), at)]);
-        // Performance, one cascade: frames 1 and 2 draw (the first has nothing kept), 3 holds.
+        // Performance holds only a farther cascade (#9191): two cascades alike, the second
+        // the one held. Frames 1 and 2 draw (the first has nothing kept), 3 holds the second.
+        let key = (light, view, 1);
+        let one = |at: Vec3| built(view, vec![bevy_cascade(sun(0.0), at); 2]);
         for _ in 0..2 {
             world.entity_mut(light).insert(one(FAR));
             schedule.run(&mut world);
         }
         assert_eq!(world.resource::<HoldDirectionalShadowMaps>().0, 0);
-        let drawn = world.get::<Cascades>(light).unwrap().cascades[&view][0].clone();
+        let drawn = world.get::<Cascades>(light).unwrap().cascades[&view][1].clone();
         let before = world.resource::<CascadeAnchors>().0[&key];
         let moved = FAR + Vec3::new(3.0 * (ANCHOR_REACH_TEXELS * f64::from(TEXEL)) as f32, 0.0, 0.0);
         let fresh = bevy_cascade(sun(0.0), moved);
@@ -512,8 +517,8 @@ mod tests {
         assert_ne!(want, before, "the move re-anchors");
         world.entity_mut(light).insert(one(moved));
         schedule.run(&mut world);
-        assert_eq!(world.resource::<HoldDirectionalShadowMaps>().0, 0b1, "frame 3 holds");
-        let now = &world.get::<Cascades>(light).unwrap().cascades[&view][0];
+        assert_eq!(world.resource::<HoldDirectionalShadowMaps>().0, 0b10, "frame 3 holds the second");
+        let now = &world.get::<Cascades>(light).unwrap().cascades[&view][1];
         assert_eq!((now.clip_from_world, now.clip_from_cascade, now.world_from_cascade, now.texel_size), (drawn.clip_from_world, drawn.clip_from_cascade, drawn.world_from_cascade, drawn.texel_size));
         assert_eq!(world.resource::<CascadeAnchors>().0[&key], want, "anchored from the cascade built this frame");
     }

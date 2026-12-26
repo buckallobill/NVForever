@@ -505,3 +505,32 @@ of the models [observed, private scripts, not committed]:
   refused 353 → 10 (all "the model has no bodies"), `root_only` 138.
 - Smoke: `posed-clutter-root-body` (the Sunset Sarsaparilla factory floor, `SSHQ01`:
   the turned globe and the hanging lights posed, no refusal logged).
+
+### 5.5 Skinned shapes of a posed reference [2026-12-19, issue #8961]
+
+A player's screenshot (0.10.0, TTW, Seward Square) showed a headless gory torso standing
+upright in the air above the street [reported: the issue]. `gorycorpseparts.nif` is one
+skinned `NiTriShape` on the root, bound to `Spine01` and `Spine02`, each node carrying a
+dynamic body; its bind pose stands it upright [observed: `fnvtool nif decode`, the issue].
+The drawing posed only the shapes hanging on the body nodes, so a skinned shape on the root
+kept its bind pose while its collision lay where the `XRGD` put it. `fnvtool world
+posed-clutter` finds 328 skinned `posed` references in Fallout3.esm and 178 in
+FalloutNV.esm (teddy bears, flat mops, gore intestines, deathclaw belts, gory corpse
+parts) [observed: the issue].
+
+- **In NVForever** [design, #8961]: a skinned shape of a model with Havok bodies keeps its
+  skin (bones as model nodes, inverse binds, four weights per vertex) and its bind-pose
+  mesh with the prepared model (`nvf_assets::model::ShapeSkin`). A reference drawn posed
+  (§5.1, §5.4) skins each such shape once at spawn from the posed nodes, by the skin rule
+  of nif.md §6 (`posed bone · inverse bind · v`, blended by weight), into a mesh of its own
+  in the model's root space (`clutter_pose::shape_mesh`), in both drawing paths (render
+  streaming and `script_draw`, §5.3). With the bones where the file has them this is the
+  bind pose, so only the pose moves the skin. Unposed references, and a skin bound to a
+  node that is not in the model, keep the shared bind-pose mesh as before.
+- Baked once rather than skinned on the GPU each frame: the pose never changes once drawn
+  (the collision is held where it lies), the shapes are small, and a baked mesh needs no
+  joint entities, skinned copy or skinned bounds; the price is one mesh per posed skinned
+  reference in the loaded cells instead of a shared one.
+- The log says `clutter pose: 0x… <path>: N skinned shape(s) drawn from the posed bones`.
+- Not checked against the original: how it draws these references (no capture; observer
+  check `docs/handoff/observer-checks/8961-posed-skinned-clutter.md`).

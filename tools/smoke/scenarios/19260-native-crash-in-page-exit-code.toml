@@ -1,0 +1,14 @@
+[[scenario]]
+name = "native-crash-in-page-exit-code"
+source = "#9936: the next start names the exit code 0xC0000006 in words (engine/nvforever/src/exit_watch.rs)"
+areas = ["crash"]
+paths = ["engine/nvforever/src/exit_watch.rs", "engine/nvforever/src/native_crash.rs", "engine/nvforever/src/crash.rs"]
+# Windows only, as the watcher is. The run after native-crash-in-page in the same home.
+requires = ["WINDIR"]
+env = { NVFOREVER_HOME = "native-crash-in-page-home" }
+args = ["--cell", "Goodsprings"]
+run_seconds = 5
+expect = [
+  "run log: the previous run's process ended with exit code 0xC0000006 (a file could not be read back from the disk; check the drive the game and its data are on)",
+  "run log: the game exited normally",
+]

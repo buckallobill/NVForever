@@ -31,7 +31,7 @@ exactly as actor-behaviour.md §2.1 gives it [documented: GECK wiki Category:Det
 The doc comment of `fnv_game::detection` spells out every term. Two readings the page
 leaves open:
 
-- A running target also counts as moving in the visual movement multiplier
+- A running target that moves also counts as moving in the visual movement multiplier
   (1 + 0.01 + 0.2) [hypothesis: the page's formula has both terms and does not say
   whether they exclude each other; the difference, a hundredth of the visual term, is too
   small for a capture to show].
@@ -328,6 +328,24 @@ private survey]: WEAP 57 Loud / 119 Normal / 85 Silent; PROJ 1 / 90 / 4; EXPL 71
 8; IPCT 11 / 96 / 18; CREA 0 / 1,554 / 24. A level is worth iSoundLevelLoud, Normal or
 Silent (100 / 50 / 10), as a shot's.
 
+- **How loud a shot is in the original** [observed: `p60b_gunfire_at_range_out_9445` and
+  `_in`, `p60d_firing_from_cover_out_9445` and `_in`, `p60e_far_hits_and_wide_shots_9445`,
+  2026-12-26, #9445; the player sneaking, one unaware hostile facing away]: the value of
+  the detection rises by **2** × the weapon's level × fSneakSoundsMult × the falloff of
+  §2 (ratio 1.98 to 2.07 against one level), so a Loud shot counts as 200 and a Normal one
+  as 100. **Ours counts the level once.** Whether the shot and its report are heard as two
+  sounds, or the level is doubled, the readings do not tell.
+  - Outdoors the reach is 5,000 and indoors 2,500: indoors Normal +60 / +7 / 0 and Loud
+    +112 / +12 / 0 at 1,000 / 2,000 / 3,000 units.
+  - Without a line of sight the whole of it counts for a tenth (fSneakSoundLosMult):
+    Normal +13 / +10 / +6 and Loud +26 / +21 / +12 at 500 / 1,000 / 2,000 outdoors,
+    Normal +10 / +6 / +1 and Loud +20 / +11 / +1 indoors. Ten shots do not add up; the
+    value goes back to rest between them. 19 of 20 such trials of ten shots started no
+    fight; one (Normal, 1,000 units, outdoors, the ninth shot, value −61) did, unexplained.
+  - A sound that lifts the value above 0 is a detection like any other: a hostile was in
+    combat after the first shot in 8 of 8 trials with the bullet landing far from it
+    (Normal at 1,000 and 1,500, Loud at 1,000 and 2,000), and stayed calm below 0 (Loud
+    at 3,000, −32; Normal at 2,000, −21, and at 3,000, −59).
 - **Each shot carries its own level** (#7418, #7364): the firing weapon's sound level as
   fired, its unit's mods on (a Silence mod makes it Silent; weapon-mods.md §7), is set on
   the shot when it leaves (`combat::By::sound`, `combat::shot_level`) and travels with its
@@ -482,6 +500,38 @@ Detected here is `GetDetected` 1 with `GetPCDetectionState` 2; the state was 0 a
 times with the Stealth Boy on. Being detected with it on never began a fight in these runs.
 What the hostile did meanwhile (searching or walking up) was not read.
 
+**Against the measurement of every term** (#10085) [observed: the original, jobs det_01 to
+det_13, three runs each; the numbers are in #9907's last comment].
+
+Matched:
+
+- **Sneak counts to 100 at most.** Built before (`actor_values::capped`), now with a test. The
+  detector's Sneak is not in New Vegas's formula.
+- **The light bonus for running follows the run mode**, standing still too
+  (`Situation::run_mode`: the player's Walk toggle). An NPC's is still whether it runs
+  [design: its run mode standing still is not modelled]. The running sound needs movement.
+- **A cloak removes the whole visual term**, whatever fSneakStealthboyMult says; the setting
+  is no longer read.
+- **A script's CreateDetectionEvent whose owner the detector does not see** is measured at
+  −19, whatever its level and distance, and never detects (`Game::measure_event`). Measured
+  outdoors at 500 to 3,000 units with a sneaking owner; one above fSneakNoticedMin, the whole
+  reach, indoors and an owner that stands are [hypothesis]. A hostile that hears one now
+  searches, also where the formula had it hidden. Shots, impacts and explosions keep the
+  formula: real shots do detect.
+
+Known differences, nothing changed:
+
+- **A detector that fights someone else**: the few trials that do not match are 2 to 8 off.
+  No cause is known, and most trials match.
+- **An NPC target at 5,200 units** reads −50, ours −35. One distance, beyond the reach, no
+  cause known; both are hidden, so nothing follows from it.
+- **What starts and ends a fight with a cloaked target**: cloaked and not sneaking, a fight
+  began in 48 of 48 trials (Chameleon 75), in 19 without a reading of detected; sneaking too,
+  in 7 of 48. A cloak alone ended no fight within 28 s; with sneaking, 11 of 12 ended after
+  about 19 to 25 s. The Stealth Boy captures above say the opposite (no fight began, one under
+  way ended in 1 to 2 s), and the rules of #9149, #9881 and #9213 rest on those and on player
+  reports. They stay until the owner decides (#10085).
+
 ## 10. Light and noise gauges (owner request 2026-10-24)
 
 An optional HUD addition, after the stealth games that show how lit and how loud the
@@ -537,3 +587,42 @@ under the world's C: not heard` and `… is heard again` as it changes, and `sou
 summary: …` at the end. Checks: `fnv_game::detection` test
 `a_louder_world_covers_the_targets_noise`, `nvf_play::sound_cover` tests, smoke
 `sneak-sound-cover`.
+
+## 12. Co-op guests: the host's word (#8176, 2026-12-15)
+
+A co-op guest's game draws the host's actors with their AI off (the host runs the world,
+nvforever `coop::follow_npcs`), and an actor whose AI is off detects no one (§3, SetActorsAI
+[documented: GECK wiki SetActorsAI]). So a guest measured nothing of its own player: its
+sneak word was always `[HIDDEN]`, a foe fighting it included, and every hit it made
+crouched was a sneak critical, which the host then applied [observed: player report
+R-XBCEVNCY, #8176: a guest's log with `hud: sneak [HIDDEN]` on every press, a hostile in
+range, and no `detection:` or `alert:` line]. The host does measure each guest's stand-in
+(its actor, measured as its own player is, the guest's sneaking with it).
+
+Built [design]:
+- **The host** sends each guest, four times a second, what its actors know of that guest's
+  stand-in (`fnv_game::Game::sneak_seen`): the first actor fighting it, the first searching
+  for it, and those with it in their Detected band, by the same rules as the player's own
+  word (`fights_player`, `searches_for_player`, `player_detectors_for_sneak`: companions,
+  the dead and the players themselves left out; one searching for a cloaked player it
+  detects counts as detecting alone, #9881). It goes on the optional sneak lane
+  (`nvf_coop::sneak`, feature 8176; docs/design/coop-net-core.md, "The sneak lane"), to that
+  guest alone. Log: `co-op: player N is [WORD] to the host's actors (...)` when it changes.
+- **The guest** keeps the newest view heard within 1 s (`Game::coop_sneak`, nvforever
+  `coop::sneak`). Its sneak word (`nvf_play::hud::sneak_why`) reads it
+  (`Game::player_sneak_seen`), and so do its sneak attacks
+  (`Game::sees_player_for_sneak_attack`): no sneak attack on an actor that has it
+  Detected, nor on one fighting it, whatever that one's band. Log: `detection: the player is
+  [WORD] (the host's word: ...)` when it changes.
+- **Nothing heard** (before the first view, the host lost, a host without the lane): every
+  one of the host's actors hostile to the players (`Game::coop_hostile`, the compass's mark)
+  counts as searching for the guest and seeing it, so `[CAUTION]` and no sneak attack on
+  them; with none, `[HIDDEN]`. The guest cannot measure, so it does not claim to be hidden
+  from a foe it cannot vouch for.
+- Single player and the host are as before: the same functions read their own measure.
+
+Not built: the other readings of the player's detection on a guest (a script's GetDetected
+on the player, say) still read the guest's own, empty, measure. Checks: `fnv_game` `coop_sneak` tests,
+`nvf_play::combat` test `a_guests_sneak_attacks_go_by_the_hosts_word`, `nvf_coop` `sneak`
+tests and `the_sneak_view_goes_to_its_own_guest_on_the_negotiated_lane_only`, nvforever
+`coop::sneak` tests.

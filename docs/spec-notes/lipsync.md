@@ -604,6 +604,43 @@ moment. What it reads (the sound's amplitude, or the `.lip`) is not known
   shows (`material_anim::actor_material_values`), so `Talking` (85) wins over the
   idle's 0 on the chest light, as bones blend by priority (actors.md §9.4).
 
+### 6.2 Talking activators with a `Talking` sequence in their model (issue #8963)
+
+**The data** [observed: issue #8963, `fnvtool sim activator-models` over Fallout3.esm and
+FalloutNV.esm]: two talking activators' models have a sequence named `Talking`. Harold
+(TACT `Harold`, "Talking Tree", `Creatures\Harold\HaroldAnimated.NIF`): `Talking` is
+0.83 s, clamped, and drives `Bip01 Head`'s transform and flame texture tracks; his
+breathing `Forward` (a 13.3 s loop) is started by `HaroldScript` on load. President
+Eden (`MQ09PresidentEden`, `ecvcontrolroomzaxmonitor01.nif`): `Talking` is 0.5 s and
+drives an emittance multiplier and a texture scale. Both are Fallout 3 records (Tale of
+Two Wastelands); Harold's lines have `.lip` files.
+
+[documented: GECK wiki TalkingActivator, Notes] "Talking Activators will use the Talk
+AnimGroup if it is present in their NIF and their voice lines have accompanying LIP
+files."
+
+**Built** (`engine/nvforever/src/talk_clips.rs`, `ObjectTalk`) [design where not marked]:
+
+- A drawn object with a group rig (`object_anims.rs`) whose model has a sequence named
+  `Talking` plays it while a line is said by that reference or through it (an intercom:
+  `nvf_play::voice::Spoken::through`).
+- Its time is the line's level by the creatures' rule (§6.1): the largest mouth-shape
+  weight of the `.lip` now, 0 to 1 of the sequence [engine choice, as §6.1]. A line
+  whose sound has no `.lip` holds 0.5 as a creature's does [hypothesis: the wiki's note
+  says the sequence is used when the lines have `.lip` files; whether one without plays
+  it at all is observer check 8963-talking-activator-sequence].
+- The object's group (Harold's `Forward`) plays on beneath: `Talking`'s bone tracks are
+  posed over what the group left on the same nodes, its root left out (the root carries
+  the placement); its material tracks are applied after the group's
+  (`nvf_assets::material_anim::MaterialOverlay`), replacing the members both drive. An
+  object's group is one clip, not a blend of layers, so there are no priorities here.
+- Between lines nothing of it plays: the nodes it moved return to the model's rest
+  pose (or the group's pose, where the group drives them), the material members it drove
+  to their stored values; a texture offset, scale or alpha stays where it left them, as
+  when an object's clip is replaced.
+- Whether the original loops `Talking` while the line plays or scrubs it by loudness,
+  as for the creatures, is open (observer-checks.md 59, observer check 8963-talking-activator-sequence).
+
 ## 7. Tools
 
 - `fnvtool voice lip <data> <plugins…> --path <archive path>` or `--info <FormID>

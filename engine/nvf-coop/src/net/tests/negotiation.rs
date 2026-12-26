@@ -113,6 +113,91 @@ fn mixed_builds_share_state_and_only_send_negotiated_voice() {
 }
 
 #[test]
+fn story_waits_need_both_peers_but_the_scene_does_not() {
+    for (host_wait, guest_wait, mismatch) in [(true, true, false), (false, true, false), (true, false, false), (true, true, true)] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        if !host_wait {
+            host.offer.without_feature(features::STORY_WAIT);
+        }
+        if !guest_wait {
+            guest.offer.without_feature(features::STORY_WAIT);
+        }
+        if mismatch {
+            guest.offer.bump_revision(features::STORY_WAIT);
+        }
+        let now = Instant::now();
+        guest.tick(now);
+        host.tick(now);
+        guest.tick(now);
+        assert_eq!(guest.id(), Some(1));
+        guest.take_events();
+        let both = host_wait && guest_wait && !mismatch;
+        assert_eq!(guest.supports_peer(0, features::STORY_WAIT), both);
+        assert_eq!(host.supports_peer(1, features::STORY_WAIT), both);
+        let waiting = Some((7, vec![1]));
+        host.set_scene(SceneView { waiting: waiting.clone(), ..scene() });
+        host.send_world(now);
+        guest.tick(now);
+        let events = guest.take_events();
+        assert!(events.contains(&Event::Scene(scene())));
+        assert_eq!(events.contains(&Event::StoryWait(waiting.clone())), both);
+        if !both {
+            let before = host.sent.borrow().clone();
+            let msg = Msg::StoryWait(waiting);
+            host.to_all(&msg);
+            assert_eq!(*host.sent.borrow(), before);
+            guest.handle(&encode(&msg), addr(1), now);
+            assert!(guest.take_events().is_empty());
+        }
+        host.set_scene(scene());
+        host.send_world(now);
+        guest.tick(now);
+        assert_eq!(guest.take_events().contains(&Event::StoryWait(None)), both);
+    }
+}
+
+/// A host with no story wait sends none with its scene; a wait goes with every scene
+/// while it lasts, and its end once (review on #6240: an idle `StoryWait(None)` went to
+/// every guest with each scene).
+#[test]
+fn a_story_wait_is_sent_while_it_lasts_and_its_end_once() {
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let mut guest = guest(&hub, 2);
+    let mut now = Instant::now();
+    guest.tick(now);
+    host.tick(now);
+    guest.tick(now);
+    assert_eq!(guest.id(), Some(1));
+    guest.take_events();
+    let waits = |host: &mut Session, guest: &mut Session, now: Instant| {
+        host.send_world(now);
+        guest.tick(now);
+        guest.take_events().into_iter().filter(|e| matches!(e, Event::StoryWait(_))).collect::<Vec<_>>()
+    };
+    host.set_scene(scene());
+    for _ in 0..3 {
+        now += SCENE_EVERY;
+        assert_eq!(waits(&mut host, &mut guest, now), Vec::new(), "no wait, none sent");
+    }
+    let waiting = Some((7, vec![1]));
+    host.set_scene(SceneView { waiting: waiting.clone(), ..scene() });
+    for _ in 0..2 {
+        now += SCENE_EVERY;
+        assert_eq!(waits(&mut host, &mut guest, now), vec![Event::StoryWait(waiting.clone())], "while it lasts");
+    }
+    host.set_scene(scene());
+    now += SCENE_EVERY;
+    assert_eq!(waits(&mut host, &mut guest, now), vec![Event::StoryWait(None)], "its end");
+    for _ in 0..3 {
+        now += SCENE_EVERY;
+        assert_eq!(waits(&mut host, &mut guest, now), Vec::new(), "then none");
+    }
+}
+
+#[test]
 fn mixed_builds_share_state_and_negotiate_optional_chat() {
     for (host_chat, guest_chat, rev_mismatch) in [(true, true, false), (false, true, false), (true, false, false), (true, true, true)] {
         let hub = Hub::new();
@@ -278,6 +363,27 @@ fn spawn_only_travels_from_the_host_with_guest_place_selected() {
         });
         assert_eq!(seen[1].contains(&Event::Reliable { id: 0, item }), selected);
     }
+}
+
+/// #10059: a placed blast's angles go to the guest that agreed to them; the other one gets
+/// the same blast as an older build wrote it.
+#[test]
+fn a_placed_blasts_angles_go_only_to_the_guests_that_agreed_to_them() {
+    use crate::repl::{pack_blast, Blast};
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let (mut new, mut old) = (guest(&hub, 2), guest(&hub, 3));
+    old.offer.without_feature(features::BLAST_TURN);
+    let mut clock = Instant::now();
+    let welcomed = |events: &[Event]| events.iter().any(|e| matches!(e, Event::Welcomed(_)));
+    run(&mut [&mut host, &mut new, &mut old], &mut clock, Duration::from_millis(10), |seen| seen[1..].iter().all(|s| welcomed(s)));
+    let turned = Blast { explosion: 0x1234, pos: [1.0, 2.0, 3.0], look: Blast::OWN, turn: Some([0.0, 0.0, 0.5]) };
+    let plain = pack_blast(&Blast { turn: None, ..turned });
+    assert!(host.send_reliable(None, pack_blast(&turned)));
+    let got = |events: &[Event]| events.iter().find_map(|e| if let Event::Reliable { item, .. } = e { Some(item.clone()) } else { None });
+    let seen = run(&mut [&mut host, &mut new, &mut old], &mut clock, Duration::from_millis(10), |seen| seen[1..].iter().all(|s| got(s).is_some()));
+    assert_eq!(got(&seen[1]), Some(pack_blast(&turned)));
+    assert_eq!(got(&seen[2]), Some(plain));
 }
 
 #[test]
@@ -1009,6 +1115,64 @@ fn late_join_and_renegotiation_suppress_stale_item_uses() {
     assert_eq!(item_uses(&host.take_events()), vec![crate::item_use::ItemUse { player: 1, seq: 0, kind: use_kind::DRINK }]);
 }
 
+fn sneak_views(events: &[Event]) -> Vec<crate::sneak::SneakView> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Sneak(v) => Some(v.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The host's sneak view of a guest (#8176) reaches that guest alone, only over the
+/// negotiated lane, the newest once; a guest cannot send one.
+#[test]
+fn the_sneak_view_goes_to_its_own_guest_on_the_negotiated_lane_only() {
+    use crate::sneak::SneakView;
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let mut a = guest(&hub, 2);
+    let mut b = guest(&hub, 3);
+    let mut old = guest(&hub, 4);
+    old.offer.without_sneak();
+    let now = Instant::now();
+    for s in [&mut a, &mut b, &mut old] {
+        s.tick(now);
+    }
+    host.tick(now);
+    for s in [&mut a, &mut b, &mut old] {
+        s.tick(now);
+    }
+    assert_eq!((a.id(), b.id(), old.id()), (Some(1), Some(2), Some(3)));
+    assert!(host.supports(addr(2), features::SNEAK) && !host.supports(addr(4), features::SNEAK));
+    for s in [&mut a, &mut b, &mut old] {
+        s.take_events();
+    }
+    let seen = SneakView { seq: 0, fighting: 0x0010_4F0A, searching: 0, detected_by: vec![0x0010_4F0A] };
+    host.send_sneak(1, seen.clone());
+    host.send_sneak(1, SneakView { detected_by: vec![0x0010_4F0A, 0x0001_0203], ..seen.clone() });
+    let to_old = host.sent.borrow().get(&addr(4)).copied();
+    host.send_sneak(3, seen.clone());
+    assert_eq!(host.sent.borrow().get(&addr(4)).copied(), to_old, "no bytes to a guest without the lane");
+    // Not a guest's to send.
+    assert!(a.supports(addr(1), features::SNEAK));
+    a.send_sneak(0, seen.clone());
+    a.tick(now);
+    b.tick(now);
+    old.tick(now);
+    let got = sneak_views(&a.take_events());
+    assert_eq!(got.len(), 1, "the newer replaces the waiting one: {got:?}");
+    assert_eq!(got[0].detected_by, vec![0x0010_4F0A, 0x0001_0203]);
+    assert!(sneak_views(&b.take_events()).is_empty(), "another guest's view is not this one's");
+    assert!(sneak_views(&old.take_events()).is_empty());
+    // A guest's sneak packet at the host is dropped as the host's own kind.
+    let bad = host.bad_messages(1);
+    host.handle(&encode(&Msg::Sneak(seen)), addr(2), now);
+    assert!(sneak_views(&host.take_events()).is_empty());
+    assert_eq!(host.bad_messages(1), bad + 1);
+}
+
 /// A host's restart for a load goes only to a guest that agreed to it (#5908): one without
 /// the feature hears nothing, and finds the host lost as before.
 #[test]
@@ -1033,6 +1197,97 @@ fn a_restart_is_told_only_to_a_guest_with_the_feature() {
         }
         guest.tick(clock);
         assert_eq!(guest.take_events().contains(&Event::HostRestarting), guest_has);
+    }
+}
+
+/// #9147: the host's stealth-field snapshot reaches a guest that negotiated the lane, once
+/// across its copies and replacing the last; a guest or host without it neither sends nor
+/// hears one, and the rest of the link goes on.
+#[test]
+fn stealth_fields_go_only_on_the_negotiated_lane() {
+    use crate::stealth::Cloaked;
+    let stealth = |events: Vec<Event>| events.into_iter().filter_map(|e| match e {
+        Event::Stealth(f) => Some(f.actors),
+        _ => None,
+    }).collect::<Vec<_>>();
+    for (host_has, guest_has) in [(true, true), (false, true), (true, false)] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        if !host_has {
+            host.offer.without_feature(features::STEALTH);
+        }
+        if !guest_has {
+            guest.offer.without_feature(features::STEALTH);
+        }
+        host.set_state(state(1.0));
+        guest.set_state(state(2.0));
+        let mut clock = Instant::now();
+        let has_state = |events: &[Event]| events.iter().any(|e| matches!(e, Event::State { .. }));
+        run(&mut [&mut host, &mut guest], &mut clock, Duration::from_millis(10), |seen| has_state(&seen[0]) && has_state(&seen[1]));
+        let both = host_has && guest_has;
+        let cloaked = vec![Cloaked { reference: 0x000B_9A2D, chameleon: 75, shaders: vec![0x0015_8A64] }];
+        assert_eq!(host.send_stealth(1, cloaked.clone(), true), both);
+        assert!(!guest.send_stealth(0, cloaked.clone(), true), "a guest sends none");
+        guest.tick(clock);
+        assert_eq!(stealth(guest.take_events()), if both { vec![cloaked.clone()] } else { Vec::new() }, "taken once across its copies");
+        // Two snapshots before the guest reads: only the newest waits.
+        assert_eq!(host.send_stealth(1, Vec::new(), true), both);
+        assert_eq!(host.send_stealth(1, cloaked.clone(), false), both);
+        guest.tick(clock);
+        assert_eq!(stealth(guest.take_events()), if both { vec![cloaked] } else { Vec::new() });
+        host.tick(clock);
+        assert!(!host.take_events().iter().any(|e| matches!(e, Event::Stealth(_))));
+        assert!(host.bad_messages(1) == 0, "the host refused nothing");
+    }
+}
+
+/// #9276: the host's out-cold snapshot reaches a guest that negotiated the lane, once
+/// across its copies and replacing the last; a guest or host without it neither sends nor
+/// hears one, and the rest of the link goes on.
+#[test]
+fn out_cold_actors_go_only_on_the_negotiated_lane() {
+    use crate::out_cold::{flag, Downed};
+    let out_cold = |events: Vec<Event>| {
+        events
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::OutCold(f) => Some(f.actors),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for (host_has, guest_has) in [(true, true), (false, true), (true, false)] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        if !host_has {
+            host.offer.without_feature(features::OUT_COLD);
+        }
+        if !guest_has {
+            guest.offer.without_feature(features::OUT_COLD);
+        }
+        host.set_state(state(1.0));
+        guest.set_state(state(2.0));
+        let mut clock = Instant::now();
+        let has_state = |events: &[Event]| events.iter().any(|e| matches!(e, Event::State { .. }));
+        run(&mut [&mut host, &mut guest], &mut clock, Duration::from_millis(10), |seen| has_state(&seen[0]) && has_state(&seen[1]));
+        let both = host_has && guest_has;
+        // Two Vault 22 Spore Carriers set unconscious by their ambush script, one of them
+        // also off the host's compass.
+        let downed = vec![Downed { reference: 0x000F_3D6D, flags: flag::UNCONSCIOUS }, Downed { reference: 0x000F_3D74, flags: flag::UNCONSCIOUS | flag::OFF_COMPASS }];
+        assert_eq!(host.send_out_cold(1, downed.clone(), true), both);
+        assert!(!guest.send_out_cold(0, downed.clone(), true), "a guest sends none");
+        guest.tick(clock);
+        assert_eq!(out_cold(guest.take_events()), if both { vec![downed.clone()] } else { Vec::new() }, "taken once across its copies");
+        // Two snapshots before the guest reads: only the newest waits (the carriers woke).
+        assert_eq!(host.send_out_cold(1, downed.clone(), true), both);
+        assert_eq!(host.send_out_cold(1, Vec::new(), false), both);
+        guest.tick(clock);
+        assert_eq!(out_cold(guest.take_events()), if both { vec![Vec::new()] } else { Vec::new() });
+        host.tick(clock);
+        assert!(!host.take_events().iter().any(|e| matches!(e, Event::OutCold(_))));
+        assert!(host.bad_messages(1) == 0, "the host refused nothing");
     }
 }
 

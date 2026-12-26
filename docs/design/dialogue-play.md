@@ -634,7 +634,9 @@ From the owner's GECK wiki export unless tagged otherwise; nothing here was capt
   face other actors [documented: "ToggleLookIK"].
 - Skeletons carry a float named `HeadTrack` that a clip can animate
   [documented: "NIF Block Types", "NIF Animation Controllers"]; the human idle has such
-  a track on `Bip01 Head` [observed: actors.md §7.1 and §7.6]. Not read.
+  a track on `Bip01 Head` [observed: actors.md §7.1 and §7.6]. General head tracking
+  reads it (`head_look.rs`, actors.md §12.2); a conversation's own turn does not, because
+  what the original does with a talking person's head was not measured (#9945).
 - An actor's sitting state is told apart by `GetSitting`: not sitting, loading the
   sitting idle, getting ready to sit, sitting, getting ready to stand up [documented:
   "GetSitting"]. Whether a sitting actor turns only its head in the original is not in
@@ -776,7 +778,8 @@ and turned away by `NVF_PLAY_TEST_LOOK`.
   walk him over for) turns the view to him through a wall.
 - Not read: the package flag "HeadTracking Off", the actor flag "No Rotating to
   Head-track", `StartConversation`'s head-track parameter, `Look` and `StopLook`
-  (stubs), `fAIMaxHeadTrackDistance`, the `HeadTrack` track of clips.
+  (stubs), `fAIMaxHeadTrackDistance`. The `HeadTrack` track of clips is read by general
+  head tracking only, not by a conversation's turn (actors.md §12.2).
 - Creatures, robots and talking activators do not turn (the view turns to them).
 - **Hand-over to general turning and head tracking** (other work in progress, not
   merged and not used here: a component that turns a standing actor on the spot with

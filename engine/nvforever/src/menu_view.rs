@@ -15,7 +15,21 @@
 //! so the menu holds them all [design]. Cameras that were already off (the Pip-Boy's, the
 //! terminal's) are left as they are.
 //!
-//! Log: `main menu: 3D view off (<n> cameras)` and `main menu: 3D view on again (<n> cameras)`.
+//! **The handover waits for the interface's pipelines** (#8457). The interface is drawn with
+//! a pipeline of its camera's own format, and the world's camera has another than the
+//! menu's (`cover_audit.rs`); switched on before that pipeline was compiled, the world's
+//! view went to the window with no interface over it, the intro film's black cover among
+//! it: the room was seen before the film. So once the menu has closed, the menu's camera
+//! stays and the 3D cameras stay off until the interface pipelines are ready
+//! (`nvf_play::intro::CoverWatch::interface_ready`; they are asked for at start-up, so this
+//! is the next frame unless New Game is chosen within moments of a first launch), at most
+//! [`INTERFACE_WAIT_SECS`]. The film plays on the menu's camera meanwhile, and the opening's
+//! pipeline gate is told the view is still off (`nvf_play::intro::Intro::view_still_off`).
+//!
+//! Log: `main menu: 3D view off (<n> cameras)`, `main menu: 3D view on again (<n> cameras)`,
+//! and when it has to wait `main menu: the 3D view waits for the interface pipelines`, then
+//! `main menu: interface pipelines ready after <s> s` or the warning `main menu: interface
+//! pipelines not ready after <s> s; the 3D view comes on without them`.
 
 use bevy::prelude::*;
 use bevy::ui::IsDefaultUiCamera;
@@ -33,6 +47,21 @@ pub fn holds_view(menu: Option<&nvf_play::main_menu::MainMenu>) -> bool {
     menu.is_some_and(|m| m.open)
 }
 
+/// The longest the closed menu keeps the 3D view off for the interface pipelines (module
+/// notes) [engineering choice: they are three small pipelines asked for at start-up; a
+/// material pipeline took 0.6 to 0.8 s on a first launch, `pipeline_disk_cache.rs`].
+pub const INTERFACE_WAIT_SECS: f64 = 10.0;
+
+/// The closed menu's handover to the world's cameras: since when it has waited for the
+/// interface pipelines (real seconds), if it has.
+#[derive(Resource, Default)]
+pub struct Handover {
+    waiting_since: Option<f64>,
+}
+
+/// What [`release`] reads to decide the handover.
+type HandoverClock<'w> = (Option<Res<'w, Time<Real>>>, Option<Res<'w, bevy::diagnostic::FrameCount>>, Option<Res<'w, nvf_play::intro::CoverWatch>>, Option<ResMut<'w, nvf_play::intro::Intro>>);
+
 /// The 3D cameras of the window (not the menu's interface camera).
 type WorldCameras<'w, 's> = Query<'w, 's, (Entity, &'static mut Camera, Has<MenuHeld>), (With<Camera3d>, Without<MenuUiCamera>)>;
 /// The 3D cameras the menu switched off.
@@ -44,8 +73,10 @@ fn hold(
     menu: Option<Res<nvf_play::main_menu::MainMenu>>,
     mut cameras: WorldCameras,
     ui: Query<(), With<MenuUiCamera>>,
+    handover: Res<Handover>,
 ) {
-    if !holds_view(menu.as_deref()) {
+    // Open, or closed and still waiting to hand the interface over (`release`).
+    if !holds_view(menu.as_deref()) && handover.waiting_since.is_none() {
         return;
     }
     if ui.is_empty() {
@@ -76,10 +107,31 @@ fn release(
     menu: Option<Res<nvf_play::main_menu::MainMenu>>,
     mut cameras: HeldCameras,
     ui: Query<Entity, With<MenuUiCamera>>,
+    mut handover: ResMut<Handover>,
+    (real, frame, watch, mut intro): HandoverClock,
 ) {
     if holds_view(menu.as_deref()) || ui.is_empty() {
+        handover.waiting_since = None;
         return;
     }
+    // The world's view comes on only once its interface can be drawn over it (module notes).
+    let now = real.map_or(0.0, |t| t.elapsed_secs_f64());
+    if watch.is_some_and(|w| !w.interface_ready()) {
+        let since = *handover.waiting_since.get_or_insert_with(|| {
+            info!("main menu: the 3D view waits for the interface pipelines");
+            now
+        });
+        if now - since < INTERFACE_WAIT_SECS {
+            if let (Some(intro), Some(frame)) = (intro.as_mut(), frame) {
+                intro.view_still_off(frame.0);
+            }
+            return;
+        }
+        warn!("main menu: interface pipelines not ready after {:.1} s; the 3D view comes on without them", now - since);
+    } else if let Some(since) = handover.waiting_since {
+        info!("main menu: interface pipelines ready after {:.2} s", now - since);
+    }
+    handover.waiting_since = None;
     for e in &ui {
         commands.entity(e).despawn();
     }
@@ -98,7 +150,7 @@ impl Plugin for MenuViewPlugin {
     fn build(&self, app: &mut App) {
         // Held in Last: after every system of the frame that switches a camera on (the
         // reflection's in PostUpdate), before the frame is drawn.
-        app.add_systems(First, release).add_systems(Last, hold);
+        app.init_resource::<Handover>().add_systems(First, release).add_systems(Last, hold);
     }
 }
 
@@ -134,6 +186,31 @@ mod tests {
         assert!(app.world().get::<Camera>(world_cam).unwrap().is_active, "on again at the start of the next frame");
         assert!(!app.world().get::<Camera>(off_cam).unwrap().is_active, "a camera that was off stays off");
         assert_eq!(ui.iter(app.world()).count(), 0, "the interface camera is gone");
+    }
+
+    #[test]
+    fn the_closed_menu_keeps_the_view_off_until_the_interface_pipelines_are_ready() {
+        let mut app = app(true);
+        let watch = nvf_play::intro::CoverWatch::default();
+        app.insert_resource(watch.clone());
+        let world_cam = app.world_mut().spawn((Camera3d::default(), Camera::default())).id();
+        app.update();
+        let mut ui = app.world_mut().query_filtered::<Entity, With<MenuUiCamera>>();
+        // New Game with the world camera's interface pipeline still compiling.
+        app.world_mut().resource_mut::<nvf_play::main_menu::MainMenu>().open = false;
+        for _ in 0..5 {
+            app.update();
+            assert!(!app.world().get::<Camera>(world_cam).unwrap().is_active, "the world's view would be drawn with no interface over it");
+            assert_eq!(ui.iter(app.world()).count(), 1, "the menu's camera goes on drawing the interface");
+        }
+        // Something switches the world camera on meanwhile: off again, as under the open menu.
+        app.world_mut().get_mut::<Camera>(world_cam).unwrap().is_active = true;
+        app.update();
+        assert!(!app.world().get::<Camera>(world_cam).unwrap().is_active);
+        watch.set_interface_ready(true);
+        app.update();
+        assert!(app.world().get::<Camera>(world_cam).unwrap().is_active, "ready: on at the start of the next frame");
+        assert_eq!(ui.iter(app.world()).count(), 0);
     }
 
     #[test]

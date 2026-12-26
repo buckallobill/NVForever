@@ -621,6 +621,11 @@ pub struct Blast {
     pub pos: [f32; 3],
     /// How it is drawn: [`Blast::OWN`], [`Blast::HIDDEN`] or [`Blast::SURFACE`].
     pub look: u8,
+    /// The angles (x, y, z in radians) its model takes from the turned reference a script
+    /// placed it at (#10059). After the rest, and only when there are any: an item without
+    /// them is the one of older builds. Only peers that agreed to feature 10059 are sent
+    /// them ([`blast_without_turn`]).
+    pub turn: Option<[f32; 3]>,
 }
 
 impl Blast {
@@ -640,7 +645,16 @@ pub fn pack_blast(b: &Blast) -> Vec<u8> {
         out.extend_from_slice(&v.to_le_bytes());
     }
     out.push(b.look);
+    for v in b.turn.into_iter().flatten() {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
     out
+}
+
+/// `item` as a peer without feature 10059 reads it, when it is a blast with angles.
+pub(crate) fn blast_without_turn(item: &[u8]) -> Option<Vec<u8>> {
+    let b = unpack_blast(item)?;
+    b.turn.is_some().then(|| pack_blast(&Blast { turn: None, ..b }))
 }
 
 /// A [`kind::BLAST`] item (None: it does not parse, or a float is not finite).
@@ -650,7 +664,7 @@ pub fn unpack_blast(item: &[u8]) -> Option<Blast> {
         return None;
     }
     let mut r = Reader(rest);
-    let b = Blast { explosion: r.u32()?, pos: r.finite3()?, look: r.u8().filter(|l| *l <= Blast::SURFACE)? };
+    let b = Blast { explosion: r.u32()?, pos: r.finite3()?, look: r.u8().filter(|l| *l <= Blast::SURFACE)?, turn: if r.0.is_empty() { None } else { Some(r.finite3()?) } };
     r.0.is_empty().then_some(b)
 }
 
@@ -1507,7 +1521,7 @@ mod tests {
 
     #[test]
     fn a_blast_round_trips_and_refuses_what_is_not_one() {
-        let b = Blast { explosion: 0x0001_540D, pos: [-12000.5, 300.0, 64.25], look: Blast::SURFACE };
+        let b = Blast { explosion: 0x0001_540D, pos: [-12000.5, 300.0, 64.25], look: Blast::SURFACE, turn: None };
         assert_eq!(unpack_blast(&pack_blast(&b)), Some(b));
         let mut bad = pack_blast(&b);
         bad.push(0);
@@ -1516,6 +1530,17 @@ mod tests {
         assert_eq!(unpack_blast(&pack_blast(&Blast { pos: [f32::NAN, 0.0, 0.0], ..b })), None, "not finite");
         assert_eq!(unpack_blast(&[kind::LOOSE, 0, 0, 0, 0]), None, "another kind");
         assert_eq!(unpack_blast(&pack_blast(&Blast { look: 3, ..b })), None, "a look there is not");
+        assert_eq!(blast_without_turn(&pack_blast(&b)), None, "nothing to leave out");
+        // A placed one's angles (#10059) come after what an older build wrote.
+        let turned = Blast { look: Blast::OWN, turn: Some([0.0, -0.25, 1.5]), ..b };
+        let item = pack_blast(&turned);
+        assert_eq!(unpack_blast(&item), Some(turned));
+        let old = pack_blast(&Blast { turn: None, ..turned });
+        assert_eq!(item[..old.len()], old[..]);
+        assert_eq!(blast_without_turn(&item), Some(old));
+        assert_eq!(unpack_blast(&item[..item.len() - 4]), None, "two angles of three");
+        assert_eq!(unpack_blast(&[&item[..], &[0]].concat()), None, "trailing bytes");
+        assert_eq!(unpack_blast(&pack_blast(&Blast { turn: Some([0.0, f32::NAN, 0.0]), ..b })), None, "not finite");
     }
 
     #[test]
@@ -1529,7 +1554,7 @@ mod tests {
         assert_eq!(unpack_impact(&pack_impact(&Impact { pos: [f32::NAN, 0.0, 0.0], ..i })), None, "not finite");
         assert_eq!(unpack_impact(&pack_impact(&Impact { normal: [0.0, 0.0, 3.0], ..i })), None, "a normal that is not a unit one");
         assert_eq!(unpack_impact(&pack_impact(&Impact { flags: 0x80, ..i })), None, "a flag there is not");
-        assert_eq!(unpack_impact(&pack_blast(&Blast { explosion: 1, pos: [0.0; 3], look: 0 })), None, "another kind");
+        assert_eq!(unpack_impact(&pack_blast(&Blast { explosion: 1, pos: [0.0; 3], look: 0, turn: None })), None, "another kind");
     }
 
     fn every_kind() -> Vec<Change> {

@@ -1,0 +1,17 @@
+[[scenario]]
+name = "script-talk-had-then-moved"
+source = "issue #10009 (player report): ED-E's log played again at each door: a script Dialogue package whose talk was had began afresh when its actor was moved (docs/spec-notes/packages.md §3)"
+note = "Base game only: ED-E himself (EDE1Ref), enabled, freed from his restraint and brought 200 units off by script calls, is given his package EDEDialoguePackage02 (nobody else has a line of its topic), says the log once, about 15 s, and is moved by MoveTo every 4 s during and after the talk, which the AI takes as it does a door (Ai::relocate). Before the fix the same log began again as soon as it ended, six times in the run."
+areas = ["ai", "packages", "dialogue"]
+paths = ["crates/fnv-ai/src/carry.rs", "crates/fnv-ai/tests/talk/package_talks.rs", "crates/fnv-game/src/ai.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_SCRIPT = "3:enable:EDE1Ref,3.1:call:EDE1Ref:SetRestrained:0,3.2:moveto:EDE1Ref:player:200:0:0,3.3:call:EDE1Ref:AddScriptPackage:EDEDialoguePackage02,9:moveto:EDE1Ref:player:200:0:0,13:moveto:EDE1Ref:player:200:0:0,17:moveto:EDE1Ref:player:200:0:0,21:moveto:EDE1Ref:player:200:0:0,25:moveto:EDE1Ref:player:200:0:0,29:moveto:EDE1Ref:player:200:0:0,33:moveto:EDE1Ref:player:200:0:0,37:moveto:EDE1Ref:player:200:0:0,41:moveto:EDE1Ref:player:200:0:0,45:moveto:EDE1Ref:player:200:0:0,49:moveto:EDE1Ref:player:200:0:0,53:moveto:EDE1Ref:player:200:0:0,57:moveto:EDE1Ref:player:200:0:0,61:moveto:EDE1Ref:player:200:0:0,65:moveto:EDE1Ref:player:200:0:0,69:moveto:EDE1Ref:player:200:0:0,73:moveto:EDE1Ref:player:200:0:0,77:moveto:EDE1Ref:player:200:0:0,81:moveto:EDE1Ref:player:200:0:0,85:moveto:EDE1Ref:player:200:0:0" }
+args = ["--cell", "Goodsprings", "--pos=-71400,3600,8352", "--play", "--hour", "12", "--no-voice", "--no-messages", "--npc-packages", "EDE1Ref"]
+run_seconds = 95
+expect = [
+  { re = 'EDE1Ref: starts a conversation with .*\(EDEDialoguePackage02\)', count = 1, label = "one talk, whatever moves its actor" },
+  { re = 'EDE1Ref: has talked \(EDEDialoguePackage02\)', count = 1, label = "the package's goal is met once" },
+]
+order = [[
+  { re = 'EDE1Ref: has talked \(EDEDialoguePackage02\)', label = "it has talked" },
+  { re = 'EDE1Ref: put at .* by a script \(MoveTo\)', label = "it is moved after the talk" },
+]]

@@ -99,6 +99,41 @@ shipped in `FalloutNV.esm` (such as `fKnockbackForceMax`) are not seeded here.
 | `fHostileActorInteriorDistance` | `Float` | `2000.0` | `[documented: https://geckwiki.com/index.php?title=Complete_List_of_GameSettings, "fHostileActorInteriorDistance, 2000.000000"; observed: probe w6d10_45 below, hosI=2000]` | `fnv_game::rest::hostile_distance` (as above) |
 | `iKarmaMin` | `Int` | `-1000` | `[observed: 2026-11-25, Fallout: New Vegas 1.4.0.525, GetNumericGameSetting in the running game at GSDocMitchellHouse, probe w6d8p3_31b_karma_gmsts_and_npc_karma, min=-1000 max=1000; absent from FalloutNV.esm, crime-karma.md §2, §4]` | `crates/fnv-game/src/crime.rs` (`Game::change_karma`, #9148) |
 | `iKarmaMax` | `Int` | `1000` | `[observed: 2026-11-25, Fallout: New Vegas 1.4.0.525, GetNumericGameSetting in the running game at GSDocMitchellHouse, probe w6d8p3_31b_karma_gmsts_and_npc_karma, min=-1000 max=1000; absent from FalloutNV.esm, crime-karma.md §2, §4]` | `crates/fnv-game/src/crime.rs` (as above) |
+| `fDamageWeaponMult` | `Float` | `1.0` | `[documented: GECK wiki Weapon Damage Formula; page not reopened]` | `fnv_combat::tuning::Rules` (already `1.0`) |
+| `fDamageArmConditionBase` | `Float` | `0.2` | `[documented: GECK wiki Weapon Damage Formula; page not reopened]` | `fnv_combat::tuning::Rules` (already `0.2`) |
+| `fDamageArmConditionMult` | `Float` | `0.8` | `[documented: GECK wiki Weapon Damage Formula; page not reopened]` | `fnv_combat::tuning::Rules` (already `0.8`) |
+| `fCombatDamageBonusMeleeSneakingMult` | `Float` | `5.0` | `[documented: GECK wiki Weapon Damage Formula; page not reopened]` | `fnv_combat::tuning::Rules` (already `5.0`) |
+| `fAVDCritLuckMult` | `Float` | `1.0` | `[documented: GECK wiki Critical Hit Chance Formula; page not reopened]` | `fnv_combat::tuning::Rules` (already `1.0`) |
+| `fCombatDistance` | `Float` | `107.0` | `[observed fit: docs/spec-notes/combat-rules.md §10, Reach; no documented default, the original's value is not known]` | `fnv_combat::tuning::Rules` (already `107.0`) |
+| `fVATSMeleeReachMult` | `Float` | `2.0` | `[documented: GECK wiki VATS Settings; page not reopened]` | `fnv_combat::tuning::Rules` (already `2.0`) |
+| `fVATSMeleeMaxDistance` | `Float` | `300.0` | `[documented: GECK wiki VATS Settings; page not reopened]` | `fnv_combat::tuning::Rules` (already `300.0`) |
+| `fUnaimedSpreadPenalty` | `Float` | `0.2` | `[documented: GECK wiki Gun Spread Formula (New Vegas); page not reopened]` | `fnv_combat::tuning::Rules` (already `0.2`) |
+| `fWalkingSpreadPenalty` | `Float` | `0.1` | `[documented: GECK wiki Gun Spread Formula (New Vegas); page not reopened]` | `fnv_combat::tuning::Rules` (already `0.1`) |
+| `fRunningSpreadPenalty` | `Float` | `0.2` | `[documented: GECK wiki Gun Spread Formula (New Vegas); page not reopened]` | `fnv_combat::tuning::Rules` (already `0.2`) |
+| `fStandingSpreadPenalty` | `Float` | `0.1` | `[documented: GECK wiki Gun Spread Formula (New Vegas); page not reopened]` | `fnv_combat::tuning::Rules` (already `0.1`) |
+| `fCrippledArm1HSpreadPenalty` | `Float` | `0.2` | `[documented: GECK wiki Gun Spread Formula (New Vegas); page not reopened]` | `fnv_combat::tuning::Rules` (already `0.2`) |
+| `fCrippledArm2HSpreadPenalty` | `Float` | `0.4` | `[documented: GECK wiki Gun Spread Formula (New Vegas); page not reopened]` | `fnv_combat::tuning::Rules` (already `0.4`) |
+| `fCrippledArms1HSpreadPenalty` | `Float` | `0.4` | `[documented: GECK wiki Gun Spread Formula (New Vegas); page not reopened]` | `fnv_combat::tuning::Rules` (already `0.4`) |
+| `fCrippledArms2HSpreadPenalty` | `Float` | `0.6` | `[documented: GECK wiki Gun Spread Formula (New Vegas); page not reopened]` | `fnv_combat::tuning::Rules` (already `0.6`) |
+| `fWobbleToSkillConversion` | `Float` | `0.5` | `[documented: GECK wiki Gun Spread Formula (New Vegas); page not reopened]` | `fnv_combat::tuning::Rules` (already `0.5`) |
+| `fMinGunSpreadValue` | `Float` | `0.01` | `[documented: GECK wiki Gun Spread Formula (New Vegas); page not reopened]` | `fnv_combat::tuning::Rules` (already `0.01`) |
+| `fKnockdownDamageMult` | `Float` | `0.3` | `[documented: GECK wiki Explosion Knockdown Formula; page not reopened]` | `fnv_combat::tuning::Rules` (already `0.3`) |
+| `fKnockdownDamageBase` | `Float` | `0.0` | `[documented: GECK wiki Explosion Knockdown Formula; page not reopened]` | `fnv_combat::tuning::Rules` (already `0.0`) |
+| `fKnockdownAgilMult` | `Float` | `1.0` | `[documented: GECK wiki Explosion Knockdown Formula; page not reopened]` | `fnv_combat::tuning::Rules` (already `1.0`) |
+| `fKnockdownAgilBase` | `Float` | `0.0` | `[documented: GECK wiki Explosion Knockdown Formula; page not reopened]` | `fnv_combat::tuning::Rules` (already `0.0`) |
+| `fKnockdownChance` | `Float` | `0.25` | `[documented: GECK wiki Explosion Knockdown Formula; page not reopened]` | `fnv_combat::tuning::Rules` (already `0.25`) |
+| `fKnockdownBaseHealthThreshold` | `Float` | `75.0` | `[documented: GECK wiki Explosion Knockdown Formula; page not reopened]` | `fnv_combat::tuning::Rules` (already `75.0`) |
+| `fKnockbackDamageMult` | `Float` | `10.0` | `[documented: GECK wiki Melee Knockback Formula; page not reopened]` | `fnv_combat::tuning::Rules` (already `10.0`) |
+| `fKnockbackDamageBase` | `Float` | `50.0` | `[documented: GECK wiki Melee Knockback Formula; page not reopened]` | `fnv_combat::tuning::Rules` (already `50.0`) |
+| `fKnockbackAgilMult` | `Float` | `-0.008` | `[documented: GECK wiki Melee Knockback Formula; page not reopened]` | `fnv_combat::tuning::Rules` (already `-0.008`) |
+| `fKnockbackAgilBase` | `Float` | `1.0` | `[documented: GECK wiki Melee Knockback Formula; page not reopened]` | `fnv_combat::tuning::Rules` (already `1.0`) |
+| `fKnockbackTime` | `Float` | `1.0` | `[documented: GECK wiki Melee Knockback Formula; page not reopened]` | `fnv_combat::tuning::Rules` (already `1.0`) |
+| `fGunShellLifetime` | `Float` | `5.0` | `[documented: GECK wiki Gun Shell Settings; page not reopened]` | `fnv_combat::tuning::Rules` (already `5.0`) |
+| `fVATSMaxChance` | `Float` | `95.0` | `[documented: GECK wiki VATS Settings; page not reopened]` | `fnv_combat::tuning::Rules` (already `95.0`) |
+| `fVATSHitChanceMult` | `Float` | `1.0` | `[documented: GECK wiki VATS Settings; page not reopened]` | `fnv_combat::tuning::Rules` (already `1.0`) |
+| `fVATSSkillFactor` | `Float` | `1.0` | `[documented: GECK wiki VATS Settings; page not reopened]` | `fnv_combat::tuning::Rules` (already `1.0`) |
+| `iVATSConcentratedFireBonus` | `Int` | `5` | `[documented: GECK wiki VATS Settings; page not reopened]` | `fnv_combat::tuning::Rules` (already `5`) |
+| `fVATSMaxEngageDistance` | `Float` | `5000.0` | `[observed 2026-11-08: docs/spec-notes/ext-showoff.md, the GetVATSMaxEngageDistance row]` | `fnv_combat::tuning::Rules` (already `5000.0`) |
 
 Presence in `FalloutNV.esm` was checked via `docs/spec-notes/combat-rules.md` §17
 (`[observed, fnvtool esm decode]` for `fWeaponConditionJam1`–`4`) and
@@ -161,6 +196,25 @@ dump.
   a modular INI explicitly overrides a known built-in default via `apply_setting_override`.
 - Unknown setting names continue to fail cleanly (`No game setting <name>` / `0`).
 
+## 4. Combat's settings at run time (#9717)
+
+- Combat keeps its own copy of the settings it reads (`CombatForms::settings`, the numbers
+  in `fnv_combat::tuning::Rules`). `engine/nvf-play/src/combat/live_settings.rs` brings that
+  copy in step with `World::setting_value` whenever `World::settings_generation` changed, and
+  once at the start, so a script's change and a modular INI override reach the next hit,
+  spread, knockdown, VATS chance, mine fuse, dismemberment and grenade bounce `[design]`.
+  What no setting covers (the tweaks, JIP's setters) stays as it was written.
+- With `FalloutNV.esm` and its add-ons loaded, 35 of the 71 settings `Rules` reads refused a
+  `SetNumericGameSetting` in NVForever, as no record and no seeded default had them
+  `[observed: 2026-12-22, each name set from the console]`. They are seeded in §2 at the
+  values `Rules` already used, so nothing changes until a mod sets one.
+- None of the 35 is a GMST record of the ten official masters `[observed: 2026-12-23, fnvtool
+  esm inventory of each]`. The wiki pages their rows name are the ones NVForever's notes and
+  the comments in `tuning.rs` already gave for these values (the owner's export of
+  2026-10-09); they were not opened again for this change.
+- `fnv_combat::tuning`'s tests fail when a setting is added to `Rules` that is neither a
+  master's nor seeded.
+
 ## Wave 6D-9 Live Economy & Lockpick GMST Baseline (2026-11-25)
 
 - **Vanilla barter, repair, lockpick & luck GMSTs and `SetNumericGameSetting` round-trip** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probe `w6d9_45_barter_repair_lock_speech_gmsts_and_mod_roundtrip`: `PROBE|w6d9_45_barter_repair_lock_speech_gmsts_and_mod_roundtrip|barter(1.55,-0.45,0.45,0.45)|rep(-1.00,4.00,10.00)|lock(0,25,50,75,100)|luck=0.50|rt(1.75->1.55)`]: confirms exact vanilla runtime values `fBarterBuyBase=1.55`, `fBarterBuyMult=-0.45`, `fBarterSellBase=0.45`, `fBarterSellMult=0.45`, `fRepairCostMult=-1.00`, `fRepairSkillBase=4.00`, `fRepairSkillMax=10.00`, `iLockLevelMaxVeryEasy..VeryHard=(0,25,50,75,100)`, `fAVDSkillLuckBonusMult=0.50`, and clean `SetNumericGameSetting` round-trip (`1.75->1.55`).
@@ -168,3 +222,52 @@ dump.
 ## Wave 6D-10 Live Clean-Room World, Time, Travel & Lighting GMST Baselines
 
 - Verified live vanilla defaults and `SetNumericGameSetting` round-trip in `GSDocMitchellHouse`: ESM-defined `fSneakLightMult` (`1.40 -> 2.25`), `fSunMinimumGlareScale` (`0.25`), `fSunXExtreme` (`800`), `fExplosionWaterRadiusRatio` (`0.10`), `iXPRewardDiscoverMapMarker` (`10`), and executable-defined `fHostileActorInteriorDistance` (`2000`), `fHostileActorExteriorDistance` (`3000`), `iHoursToRespawnCell` (`72`), `iHoursToRespawnCellCleared` (`-1`), `fFastTravelSpeedMult` (`-1.00`) [observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, read-only console probe `w6d10_45_world_time_travel_lighting_gmsts_and_roundtrip` (`tools/capture/nvse/catalogs/wave6d10_world_weather_water_map.json`): `PROBE|w6d10_45_world_time_travel_lighting_gmsts_and_roundtrip|esm(snk=1.40->2.25,sunG=0.25,sunX=800,expW=0.10,xpM=10)|exe(hosI=2000,hosE=3000,rsp=72,rspC=-1,ftSp=-1.00)`; zero DLL, PDB, or third-party source consulted].
+
+## The other systems' settings at run time (#9723)
+
+- Every system outside combat reads a game setting through `World::setting_f32` or
+  `World::setting_value`, so a script's change reaches its next use: barter, repair, karma and
+  crime, pickpocketing, falls, the compass, combat music, sneak speed, the Pip-Boy, NPC
+  sandboxing and conversations, aim assist, screen blood, the scope and depth of field
+  `[design]`. What is kept between reads is read again when `World::settings_generation`
+  changed. `FormStore::setting_f32` is the load order's value and misses the change;
+  `fnv_game`'s `settings_change_tests` fail where game code reads it.
+- With `FalloutNV.esm` and its add-ons loaded, the settings below refused a
+  `SetNumericGameSetting` `[observed: 2026-12-22, each name set from the console]`. They are
+  seeded at the value the reader already fell back to, so nothing changes until a mod sets one.
+  None is a GMST record of the ten official masters `[observed: 2026-12-23, fnvtool esm
+  inventory of each]`. The wiki pages are the ones the notes named already gave for these
+  values; they were not opened again for this change.
+- `fAISocialRadiusToTriggerConversation` used to follow the indoor setting; it is now its own,
+  with the same 1000 `[hypothesis: the original's default]`.
+- `iKarmaMin` and `iKarmaMax` are not seeded here: they are #9148's.
+
+| Setting | Kind | Default | Source | Note | Read by |
+|---|---|---|---|---|---|
+| `fMoveNoWeaponMult` | `Float` | `1.1` | `[documented: GECK wiki Movement Settings; page not reopened]` | docs/spec-notes/actors.md §8.10 | `fnv_ai::carry` |
+| `fPathingLargeActorRadius` | `Float` | `80.0` | `[hypothesis: #5547 cites the GECK wiki; not checked]` | docs/design/navmesh.md | `fnv_ai::carry` |
+| `fAISocialRadiusToTriggerConversation` | `Float` | `1000.0` | `[hypothesis: the indoor setting's value]` | docs/spec-notes/dialogue.md | `fnv_ai::social` |
+| `fJumpFallHeightMult` | `Float` | `0.0252` | `[observed fit; the original's value is not known]` | docs/spec-notes/physics.md §6.10 | `nvf_play::falls` |
+| `fItemConditionValueExp` | `Float` | `1.5` | `[documented: GECK wiki Item Condition And Value; page not reopened]` | docs/spec-notes/barter-menu.md | `nvf_play::menu::barter` |
+| `fRepairMax` | `Float` | `2.0` | `[documented: GECK wiki Item Repair Formula; page not reopened]` | docs/spec-notes/repair.md | `fnv_game::repair` |
+| `fRepairMin` | `Float` | `0.5` | `[documented: GECK wiki Item Repair Formula; page not reopened]` | docs/spec-notes/repair.md | `fnv_game::repair` |
+| `fRepairScavengeMult` | `Float` | `0.05` | `[documented: GECK wiki Item Repair Formula; page not reopened]` | docs/spec-notes/repair.md | `fnv_game::repair` |
+| `fPickPocketTargetSkillBase` | `Float` | `0.0` | `[documented: GECK wiki Pickpocket; page not reopened]` | docs/spec-notes/pickpocket.md | `fnv_game::pickpocket` |
+| `fPickPocketAmountBase` | `Float` | `0.0` | `[documented: GECK wiki Pickpocket; page not reopened]` | docs/spec-notes/pickpocket.md | `fnv_game::pickpocket` |
+| `fPickPocketMinChance` | `Float` | `5.0` | `[documented: GECK wiki Pickpocket; page not reopened]` | docs/spec-notes/pickpocket.md | `fnv_game::pickpocket` |
+| `fAITrespassWarningTimer` | `Float` | `5.0` | `[documented: GECK wiki Guard Package; page not reopened]` | docs/spec-notes/crime-karma.md | `fnv_game::crime` |
+| `fKarmaModKillingVeryEvilActor` | `Float` | `2.0` | `[observed 2026-11-25: GetNumericGameSetting in the running game, w6d8p4_31c_karma_gmsts_and_extra_kills]` | docs/spec-notes/crime-karma.md | `fnv_game::crime` |
+| `iCoolDownTimerSetting` | `Int` | `3` | `[documented: GECK wiki Category:Crime; Complete List of GameSettings; page not reopened]` | docs/spec-notes/crime-karma.md | `fnv_game::crime` |
+| `iMapMarkerRevealDistance` | `Int` | `1000` | `[documented: GECK wiki Complete List of GameSettings; page not reopened]` | docs/spec-notes/hud.md | `nvf_play::pipboy::data` |
+| `fSandboxSleepStartMin` | `Float` | `19.0` | `[documented: GECK wiki Sandbox Package; page not reopened]` | docs/design/actor-behaviour.md | `fnv_ai::sandbox` |
+| `fSandboxSleepStartMax` | `Float` | `1.0` | `[documented: GECK wiki Sandbox Package; page not reopened]` | docs/design/actor-behaviour.md | `fnv_ai::sandbox` |
+| `fSandboxSleepDurationMin` | `Float` | `6.0` | `[documented: GECK wiki Sandbox Package; page not reopened]` | docs/design/actor-behaviour.md | `fnv_ai::sandbox` |
+| `fSandboxSleepDurationMax` | `Float` | `10.0` | `[documented: GECK wiki Sandbox Package; page not reopened]` | docs/design/actor-behaviour.md | `fnv_ai::sandbox` |
+| `fSandboxBreakfastMin` | `Float` | `6.0` | `[documented: GECK wiki Sandbox Package; page not reopened]` | docs/design/actor-behaviour.md | `fnv_ai::sandbox` |
+| `fSandboxBreakfastMax` | `Float` | `9.0` | `[documented: GECK wiki Sandbox Package; page not reopened]` | docs/design/actor-behaviour.md | `fnv_ai::sandbox` |
+| `fSandboxLunchMin` | `Float` | `11.0` | `[documented: GECK wiki Sandbox Package; page not reopened]` | docs/design/actor-behaviour.md | `fnv_ai::sandbox` |
+| `fSandboxLunchMax` | `Float` | `14.0` | `[documented: GECK wiki Sandbox Package; page not reopened]` | docs/design/actor-behaviour.md | `fnv_ai::sandbox` |
+| `fSandboxDinnerMin` | `Float` | `17.0` | `[documented: GECK wiki Sandbox Package; page not reopened]` | docs/design/actor-behaviour.md | `fnv_ai::sandbox` |
+| `fSandboxDinnerMax` | `Float` | `20.0` | `[documented: GECK wiki Sandbox Package; page not reopened]` | docs/design/actor-behaviour.md | `fnv_ai::sandbox` |
+| `fSandboxMealDurationMin` | `Float` | `0.5` | `[documented: GECK wiki Sandbox Package; page not reopened]` | docs/design/actor-behaviour.md | `fnv_ai::sandbox` |
+| `fSandboxMealDurationMax` | `Float` | `2.0` | `[documented: GECK wiki Sandbox Package; page not reopened]` | docs/design/actor-behaviour.md | `fnv_ai::sandbox` |

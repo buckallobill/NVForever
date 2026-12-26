@@ -115,7 +115,10 @@ Wasm link-time import completeness).
 - Request `hooks` for `hooks.register(kind)`. Hook callbacks can read
   permitted data and return an adjusted value. Mutations and random
   draws are forbidden during hooks.
-- Request `ui` for `ui.show_message(text)`.
+- Request `ui` for `ui.show_message(text)`. With `api = "0.4"` also
+  `ui.show_message_box(text, buttons)`, `ui.set_text(path, value)`,
+  `ui.set_float(path, value)`, and `ui.get_float(path)`
+  ([API 0.4](api-0.4.md#12-forms-and-ui-calls-new-to-luau)).
 - [design] Request `ai.control` for `ai_patrols.set_aggression`. Pass the
   `ref_id` returned by `content.spawn_world_ref` (requires `content.define`).
   The layer follows the alias to the live actor and ends when its owner retires.
@@ -130,7 +133,13 @@ Wasm link-time import completeness).
   `actors.set_av(id, av, value)`, or `inventory.add(holder, item, count)`.
   Member names follow the [WIT interfaces](../../schemas/codemod/wit/world.wit)
   with underscores in place of hyphens. `forms.value(id)` constructs a
-  tagged form value for passing through the script boundary.
+  tagged form value for passing through the script boundary. With
+  `api = "0.4"` also `forms.name(id)`, `forms.editor_id(id)`,
+  `forms.form_type(id)`, and `nvf.forms_v04.apparel(id)`
+  ([API 0.4](api-0.4.md#11-apparel-stats-forms-v04-gameread)).
+- `script.call` reaches vanilla gameplay functions, other code mods' functions,
+  and [a short list of extender functions](../design/code-mods.md#85-script-calling-and-adding-script-functions).
+  Any other extender function answers `NotFound`.
 
 Each mod runs in a separate Wasmtime store. It sees only the script files
 supplied at load and uses its own settings, permissions, storage, and

@@ -731,7 +731,7 @@ pub fn call(g: &mut Game, ctx: &RunCtx, name: &str, on: Option<FormId>, args: &[
     };
     // Setters: `Set… value [form]` (SetBaseItemValue: `form value`) change the field the
     // matching getter reads, for the session [documented: their pages; hypothesis: not
-    // saved, and only the getters see the change, not combat or the menus].
+    // saved]. The weapon stats among them reach combat and the menus (`weapon_stats` in fnv-game).
     if let Some(rest) = name.strip_prefix("set") {
         let get = format!("get{rest}");
         let (value, form_at) = if name == "setbaseitemvalue" { (args.get(1), 0) } else { (args.first(), 1) };

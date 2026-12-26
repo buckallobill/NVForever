@@ -97,7 +97,7 @@ fn hearing_a_hostile_outside_the_trigger_does_not_interrupt_an_ambush() {
     s.run(10.0);
     s.put(R_GUEST, outside);
     assert!(s.game.attacked_by(actor, guest), "make the guest hostile to the ambusher");
-    let noise = DetectionEvent { owner: guest, at: outside, level: 100.0, kind: EventType::Bullet };
+    let noise = DetectionEvent { owner: guest, at: outside, level: 100.0, kind: EventType::Bullet, scripted: false };
     let heard = Detection { band: Band::Noticed, value: -10.0, ..Detection::default() };
     assert!(!s.game.hear_event(actor, &noise, &heard));
     s.game.settle_awareness();

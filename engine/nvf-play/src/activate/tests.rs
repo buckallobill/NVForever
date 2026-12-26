@@ -1,6 +1,7 @@
 //! Targeting, activation and visual sync in a small Bevy app over a hand-built
 //! simulation (forms and references in memory) and physics world (no game data).
 
+mod codemod_companion_tests;
 mod itr_pre_pickup;
 
 use super::*;
@@ -24,6 +25,7 @@ mod crosshair_prompt_tests;
 mod crosshair_sleeper_tests;
 mod crosshair_static_name_tests;
 mod crosshair_water_tests;
+mod handler_activation_tests;
 mod open_water_tests;
 mod perk_choice_tests;
 mod recipe_activation_tests;
