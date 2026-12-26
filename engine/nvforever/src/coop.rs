@@ -172,6 +172,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 mod acts;
+mod player_clock;
 mod browse;
 mod checkpoint;
 mod connect;
@@ -209,8 +210,6 @@ pub use connect::set_load_order;
 pub use edition::LoadOrderEntry;
 pub use leave::HoldLeave;
 
-/// How far behind the newest state the others are drawn, so there are two to blend.
-const DELAY: f32 = 0.1;
 /// After a leash trip, the next waits this long (the trip's loading screen comes first).
 const LEASH_EVERY: f32 = 5.0;
 /// The puppets' references: plugin index FE, which no FNV load order uses.
@@ -2130,6 +2129,8 @@ struct Peer {
     name: String,
     /// States as they came (seconds of `Time`, state), oldest first.
     samples: VecDeque<(f32, PlayerState)>,
+    /// What its states' times count from and how far behind them it is drawn ([`Peer::heard`]).
+    clock: player_clock::PlayerClock,
     lost: bool,
     spawned: bool,
     root: Option<Entity>,
@@ -2176,6 +2177,8 @@ struct Peer {
     purge: bool,
     /// Whether its stand-in was last drawn moving (for the log line when that changes).
     was_moving: bool,
+    /// Whether its stand-in was last drawn in the air (for the log line, as above).
+    was_in_air: bool,
     /// Down: where its puppet's body lies here (pelvis, game space; [`revive`]).
     body: Option<[f32; 3]>,
     /// Revived: its puppet getting up from where the body lay ([`revive`]).
@@ -2264,6 +2267,65 @@ impl Peer {
         self.samples.back().map(|&(_, s)| s)
     }
 
+    /// Its state number `seq` heard at `now`, stamped by its own clock rather than when it
+    /// came (`player_clock`, #6391). `speed`: how fast this game's clock runs (0: stopped).
+    fn heard(&mut self, now: f32, speed: f32, seq: u32, state: PlayerState) {
+        // A loading pose is not a step towards the arrival point, even in one worldspace.
+        if self.newest().is_some_and(|s| s.loading() != state.loading() || s.place != state.place) {
+            self.samples.clear();
+            self.clock = Default::default();
+            self.was_moving = false;
+        }
+        let at = self.clock.stamp(now, speed, seq, self.samples.back().map(|&(last, _)| last), self.way_to(&state));
+        self.samples.push_back((at, state));
+        while self.samples.len() > 16 {
+            self.samples.pop_front();
+        }
+    }
+
+    /// How long the way from its newest state to `state` takes at the pace it had between its
+    /// last two (seconds); `None` when it stood or changed place.
+    fn way_to(&self, state: &PlayerState) -> Option<f32> {
+        let n = self.samples.len();
+        let ((ta, a), (tb, b)) = (*self.samples.get(n.checked_sub(2)?)?, *self.samples.back()?);
+        if tb - ta < MIN_GAP || a.place != b.place || b.place != state.place {
+            return None;
+        }
+        let level = |p: &PlayerState, q: &PlayerState| (q.feet[0] - p.feet[0]).hypot(q.feet[1] - p.feet[1]);
+        let pace = level(&a, &b) / (tb - ta);
+        (pace > MOVING_SPEED).then(|| level(&b, state) / pace)
+    }
+
+    /// The time of its states to draw it at `now` (`t` of [`Peer::pose`]).
+    fn drawn_time(&self, now: f32) -> f32 {
+        now - self.clock.delay()
+    }
+
+    /// Whether its body plays its jump at `t`: its states either side of `t` (past the
+    /// newest, the two newest) both have it in the air, and it does not swim. One state
+    /// alone is a stair or a slope it left for a moment (#6391) [design: a jump on the flat
+    /// is about 0.85 s, 17 states].
+    fn in_air(&self, t: f32) -> bool {
+        let i = self.samples.iter().position(|(at, _)| *at > t).unwrap_or(self.samples.len().saturating_sub(1));
+        let flies = |k: usize| self.samples.get(k).is_some_and(|(_, s)| s.has(flag::AIR) && s.more & net::more_flag::SWIMMING == 0);
+        i > 0 && flies(i - 1) && flies(i)
+    }
+
+    /// Where it is at `t` past its newest state while it moves: on as it went between its
+    /// last two states, for at most [`CARRY_ON`] seconds. `None` when it stood, was put
+    /// somewhere, or something else holds it.
+    fn carried_on(&self, t: f32) -> Option<[f32; 3]> {
+        let n = self.samples.len();
+        let ((ta, a), (tb, b)) = (*self.samples.get(n.checked_sub(2)?)?, *self.samples.back()?);
+        let (span, step) = (tb - ta, [b.feet[0] - a.feet[0], b.feet[1] - a.feet[1], b.feet[2] - a.feet[2]]);
+        let held = b.has(flag::DOWN) || b.has(flag::LYING) || b.loading() || b.furniture != 0;
+        if held || a.place != b.place || span < MIN_GAP || step[0].hypot(step[1]) > HIT_LEAD_SPEED_MAX * span || step[2].abs() > HIT_LEAD_TELEPORT {
+            return None;
+        }
+        let k = (t - tb).clamp(0.0, CARRY_ON) / span;
+        Some(std::array::from_fn(|i| b.feet[i] + step[i] * k))
+    }
+
     /// The pose to draw at `t`: blended between the states either side of it. Moving:
     /// its legs walk or run ([`Peer::motion`]).
     fn pose(&self, t: f32) -> Option<(Place, [f32; 3], f32, bool)> {
@@ -2273,12 +2335,13 @@ impl Peer {
 
     /// Where the stand-in is drawn at `t` (place, feet, yaw): blended between the states
     /// either side of it; before the first state, the first; past the newest (none newer
-    /// came yet), the newest; across a change of place, the new place's.
+    /// came yet), carried on for a moment ([`Peer::carried_on`]), then held; across a
+    /// change of place, the new place's.
     fn drawn_at(&self, t: f32) -> Option<(Place, [f32; 3], f32)> {
         let last = self.samples.back()?.1;
         let i = self.samples.iter().position(|(at, _)| *at > t);
         let (a, b, f) = match i {
-            None => return Some((last.place, last.feet, last.yaw)),
+            None => return Some((last.place, self.carried_on(t).unwrap_or(last.feet), last.yaw)),
             Some(0) => {
                 let s = self.samples[0].1;
                 return Some((s.place, s.feet, s.yaw));
@@ -2299,12 +2362,12 @@ impl Peer {
 
     /// The velocity its legs take at `t` (game units a second, level: x east, y north),
     /// `None` while it stands: how far its drawn feet went over the [`MOTION_WINDOW`] up to
-    /// `t`, moving at more than [`MOVING_SPEED`].
+    /// `t`, moving at more than [`MOVING_SPEED`] (once it moves, [`STILL_SPEED`]).
     ///
     /// Not the step between the two states either side of `t`, nor the drawn step of one
     /// frame (#5532: on the host the guest's stand-in slid with its legs standing). The
-    /// states are stamped when they arrive: online, one comes late and the next with it,
-    /// or none comes for longer than [`DELAY`] and the pose holds on the newest; judged
+    /// states come unevenly: online, one comes late and the next with it,
+    /// or none comes for longer than its delay and the pose holds on the newest; judged
     /// pair by pair or frame by frame, the speed fell to nothing and jumped back, so the
     /// legs were told to stand and to walk in turn and never played their walk
     /// [hypothesis: the reports' logs name walk clips chosen for the stand-in, yet its
@@ -2323,7 +2386,8 @@ impl Peer {
         let v = [(to[0] - from[0]) / MOTION_WINDOW, (to[1] - from[1]) / MOTION_WINDOW];
         let speed = v[0].hypot(v[1]);
         // Put somewhere rather than walked there: no step of its gait (`nav::JUMP_STEP`).
-        (speed > MOVING_SPEED && speed * MOTION_WINDOW <= crate::nav::JUMP_STEP).then_some(v)
+        let least = if self.was_moving { STILL_SPEED } else { MOVING_SPEED };
+        (speed > least && speed * MOTION_WINDOW <= crate::nav::JUMP_STEP).then_some(v)
     }
 }
 
@@ -2350,10 +2414,11 @@ fn mate_of(id: u8, p: &Peer, here: Place) -> Option<Mate> {
 
 impl Peer {
     /// Where the guest's feet are at `now` for the host's hits and collisions, apart from
-    /// where its puppet is drawn (`pose`, [`DELAY`] behind): its newest state carried on by
+    /// where its puppet is drawn (`pose`, a little behind): its newest state carried on by
     /// its velocity (from the two newest states, level only) for the time since the state
-    /// came, at most [`HIT_LEAD_MAX`]. The drawn puppet is smoothed behind the guest, and a
-    /// hit volume left there met a runner 35 to 60 units behind where it was.
+    /// came (not since the time it counts from, which can be earlier), at most
+    /// [`HIT_LEAD_MAX`]. The drawn puppet is smoothed behind the guest, and a hit volume left
+    /// there met a runner 35 to 60 units behind where it was.
     fn hit_feet(&self, now: f32, place: Place) -> Option<[f32; 3]> {
         let &(tn, newest) = self.samples.back()?;
         // The newest state may already be in the next place while the stand-in is still in the
@@ -2374,13 +2439,13 @@ impl Peer {
         if speed > HIT_LEAD_SPEED_MAX {
             vel = vel.map(|v| v * HIT_LEAD_SPEED_MAX / speed);
         }
-        let ahead = (now - tn).clamp(0.0, HIT_LEAD_MAX);
+        let ahead = (now - self.clock.came().unwrap_or(tn)).clamp(0.0, HIT_LEAD_MAX);
         Some([newest.feet[0] + vel[0] * ahead, newest.feet[1] + vel[1] * ahead, newest.feet[2]])
     }
 }
 
 /// The most the host carries a guest's hit position on from its newest state (seconds)
-/// [design: the drawn puppet is [`DELAY`] behind, a state is up to a send interval old and
+/// [design: the drawn puppet is 0.1 s or more behind, a state is up to a send interval old and
 /// the state took a one-way trip; a longer guess overshoots a stop].
 const HIT_LEAD_MAX: f32 = 0.15;
 
@@ -2396,8 +2461,20 @@ const HIT_LEAD_TELEPORT: f32 = 300.0;
 /// States further apart than this (seconds) give no velocity [design: a stall, not a run].
 const HIT_LEAD_GAP_MAX: f32 = 0.5;
 
-/// The speed (units a second) from which a player between two states counts as moving.
-const MOVING_SPEED: f32 = 45.0;
+/// The speed (units a second) from which a standing player counts as moving, over a
+/// [`MOTION_WINDOW`] [design: 4 units in one window, more than a settling body shifts].
+/// It was 45, from when two single states were compared, and a crouched walk backwards
+/// (about 40, `nvf_play::player::velocity`) slid with its legs standing (#6391).
+const MOVING_SPEED: f32 = 20.0;
+
+/// The speed under which a moving player counts as standing [design: half of
+/// [`MOVING_SPEED`], so a walk near one of them does not start and stop].
+const STILL_SPEED: f32 = 10.0;
+
+/// How long (seconds) a moving player is carried on past its newest state while the next
+/// is late ([`Peer::carried_on`]) [design: two send intervals; longer, a player who stopped
+/// is seen to step back].
+const CARRY_ON: f32 = 0.1;
 
 /// The shortest gap between two states a speed is judged over: a hitch can land two
 /// states a frame apart, and a settle of a fraction of a unit over it would read as a run
@@ -2544,7 +2621,7 @@ fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>
     flags |= if out { flag::DRAWN } else { 0 };
     flags |= if aiming { flag::AIMING } else { 0 };
     flags |= if control.is_some_and(|c| c.sneak) { flag::SNEAKING } else { 0 };
-    flags |= if doing.phys.as_ref().and_then(|p| p.player.as_ref()).is_some_and(|c| !c.grounded) { flag::AIR } else { 0 };
+    flags |= if doing.phys.as_ref().and_then(|p| p.player.as_ref()).is_some_and(|c| crate::actor_jumps::off_ground(c, last.is_some_and(|l| l.has(flag::AIR)))) { flag::AIR } else { 0 };
     let sights = match (doing.combat.as_deref(), doing.anim.as_deref()) {
         (Some(c), Some(a)) => c.player_sights_up(a, aiming),
         _ => false,
@@ -2912,7 +2989,7 @@ fn forget_station(id: u8, host: bool, audio: &mut nvf_play::coop_audio::SharedAu
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn take_events(
     mut commands: Commands,
-    time: Res<Time>,
+    (time, virt): (Res<Time>, Res<Time<Virtual>>),
     mut coop: ResMut<Coop>,
     mut fighters: ResMut<Fighters>,
     mut corner: Option<ResMut<nvf_play::corner_messages::CornerMessages>>,
@@ -3016,7 +3093,7 @@ fn take_events(
                     notes.push(trf("{name} joined", &[("name", &label(id, &p.name))]));
                 }
             }
-            Event::State { id, state } => {
+            Event::State { id, seq, state } => {
                 if coop.state_logged.get(&id).is_none_or(|&t| now - t >= STATE_LOG_EVERY) {
                     coop.state_logged.insert(id, now);
                     info!("co-op: {}", state_line(id, &state));
@@ -3035,10 +3112,7 @@ fn take_events(
                     p.reset_reload();
                 }
                 note_loading(p, state.loading(), now);
-                p.samples.push_back((now, state));
-                while p.samples.len() > 16 {
-                    p.samples.pop_front();
-                }
+                p.heard(now, if virt.is_paused() { 0.0 } else { virt.relative_speed() }, seq, state);
             }
             Event::Lost(id) => {
                 let p = coop.peers.entry(id).or_default();
@@ -3613,8 +3687,10 @@ fn draw(
         if p.failed {
             continue;
         }
-        let Some((place, feet, yaw, moving)) = p.pose(now - DELAY) else { continue };
-        let motion = p.motion(now - DELAY);
+        p.clock.ease(dt);
+        let t = p.drawn_time(now);
+        let Some((place, feet, yaw, moving)) = p.pose(t) else { continue };
+        let (motion, in_air) = (p.motion(t), p.in_air(t));
         let Some(&(_, newest)) = p.samples.back() else { continue };
         // Up again after being down: its body was a ragdoll. And whatever the reason, a
         // player who is up is never drawn lying (a body that missed getting up).
@@ -3653,11 +3729,15 @@ fn draw(
         }
         let reference = p.reference(id);
         let base = PLAYER_BASE;
-        let who = Who { reference, base, creature: false, scale: 1.0, strafe: true, air: newest.has(flag::AIR), jumped: false, at_once: false, lying: false };
+        let who = Who { reference, base, creature: false, scale: 1.0, strafe: true, air: in_air, jumped: false, at_once: false, lying: false };
         let sim_world = sim.as_deref().map(|s| &s.world);
         if moving != p.was_moving {
             p.was_moving = moving;
-            info!("co-op: {}'s stand-in {} at ({:.0}, {:.0}, {:.0})", label(id, &p.name), if moving { "moves" } else { "stands" }, feet[0], feet[1], feet[2]);
+            info!("co-op: {}'s stand-in {} at ({:.0}, {:.0}, {:.0}), {:.0} ms behind", label(id, &p.name), if moving { "moves" } else { "stands" }, feet[0], feet[1], feet[2], (now - t) * 1000.0);
+        }
+        if in_air != p.was_in_air {
+            p.was_in_air = in_air;
+            info!("co-op: {}'s stand-in is {} at ({:.0}, {:.0}, {:.0})", label(id, &p.name), if in_air { "in the air" } else { "on the ground" }, feet[0], feet[1], feet[2]);
         }
         if let Err(e) = show_actor(&mut commands, world_root, visible, actor_world.as_deref(), sim_world, &mut ahead, &mut stats, &mut parts, &mut models, &roots, &mut actors, who, (&mut p.spawned, &mut p.root), (feet, yaw), moving, dt) {
             warn!("co-op: {} cannot be drawn as {base:#010X}: {e}", label(id, &p.name));
@@ -3719,7 +3799,7 @@ fn draw(
 
 /// Split screen's player 1 (the host; nvforever `split.rs` sets `NVF_SPLIT_P1=1` and
 /// inserts `SecondListener`): player 2, the guest, hears from its stand-in's place in
-/// this world, as [`stand_ins`] puts it (the peer's feet, `DELAY` behind), while it is in
+/// this world, as [`stand_ins`] puts it (the peer's feet as drawn, a little behind), while it is in
 /// the host's place, in touch and not at the main menu; its game plays only interface
 /// sounds, so this game plays the world's for it (`nvf_play::sfx::SecondListener`).
 /// Without the resource, or without `NVF_SPLIT_P1=1` (solo, online co-op): nothing.
@@ -3739,7 +3819,7 @@ fn split_p1() -> bool {
 fn split_ear(coop: &Coop, loc: Option<&Location>, now: f32) -> Option<Ear> {
     coop.link.as_ref()?;
     let here = place_of(loc?);
-    let here_now = |p: &Peer| p.pose(now - DELAY).filter(|(place, ..)| *place == here);
+    let here_now = |p: &Peer| p.pose(p.drawn_time(now)).filter(|(place, ..)| *place == here);
     let live = || coop.peers.values().filter(|p| !p.lost);
     live().filter(|p| p.name == crate::split::P2_NAME).find_map(here_now).or_else(|| live().find_map(here_now)).map(|(_, feet, yaw, _)| ear_at(feet, yaw))
 }
@@ -3875,7 +3955,7 @@ fn stand_ins(
     let now = time.elapsed_secs();
     let cell = sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.cell);
     for (&id, p) in coop.peers.iter_mut() {
-        let (Some((place, feet, yaw, _)), Some(&(_, newest))) = (p.pose(now - DELAY), p.samples.back()) else { continue };
+        let (Some((place, feet, yaw, _)), Some(&(_, newest))) = (p.pose(p.drawn_time(now)), p.samples.back()) else { continue };
         let r = match p.actor {
             Some(r) => r,
             None => match sim.world.place(FormId(PLAYER_BASE), cell, feet, [0.0, 0.0, yaw], 1) {
@@ -5601,7 +5681,7 @@ fn peer_lights(
     let mut want = HashMap::new();
     let mut refs = std::collections::HashSet::new();
     for (&id, p) in &coop.peers {
-        let (Some((place, feet, yaw, _)), Some(&(_, s))) = (p.pose(now - DELAY), p.samples.back()) else { continue };
+        let (Some((place, feet, yaw, _)), Some(&(_, s))) = (p.pose(p.drawn_time(now)), p.samples.back()) else { continue };
         if Some(place) != here || p.lost || s.loading() || !s.has(flag::LIGHT) || s.has(flag::DOWN) {
             continue;
         }
@@ -6846,14 +6926,183 @@ mod tests {
             .collect()
     }
 
-    /// The peer as the host has it at `now`: the states come by then, the newest 16 kept,
-    /// as [`take_events`] keeps them.
+    /// The peer as the host has it at `now`: the states come by then, heard as
+    /// [`take_events`] hears them.
     fn seen(states: &[(f32, PlayerState)], now: f32) -> Peer {
-        let mut p = Peer { samples: states.iter().copied().filter(|(at, _)| *at <= now).collect(), ..Default::default() };
-        while p.samples.len() > 16 {
-            p.samples.pop_front();
+        let mut p = Peer::default();
+        for (seq, &(at, s)) in (0..).zip(states).filter(|(_, (at, _))| *at <= now) {
+            p.heard(at, 1.0, seq, s);
         }
         p
+    }
+
+    #[test]
+    fn arrival_does_not_continue_the_step_from_a_loading_pose() {
+        let mut p = Peer::default();
+        let place = Place::Exterior(7);
+        let mut loading = PlayerState::at(place, [0.0; 3], 0.0);
+        loading.more |= net::more_flag::LOADING;
+        p.heard(0.0, 1.0, 1, loading);
+        let arrival = PlayerState::at(place, [15.0, 0.0, 0.0], 0.0);
+        p.heard(0.05, 1.0, 2, arrival);
+        assert_eq!(p.drawn_at(0.15).unwrap().1, arrival.feet);
+        assert_eq!(p.hit_feet(0.15, place), Some(arrival.feet));
+        assert!(p.motion(0.15).is_none());
+        p.heard(0.1, 1.0, 3, PlayerState::at(place, [30.0, 0.0, 0.0], 0.0));
+        assert!(p.drawn_at(0.15).unwrap().1[0] > 30.0);
+    }
+
+    /// What is drawn of a player whose states come as `states` says (when, number, state),
+    /// frame by frame at 60 a second up to `until`, as [`draw`] does it: of the states come
+    /// since the last frame only the newest is left. `speed`: how fast this game's clock runs
+    /// at a time. For each frame: when, the feet's x, the legs' speed (`None`: standing), in
+    /// the air.
+    fn frames_of(states: &[(f32, u32, PlayerState)], until: f32, speed: impl Fn(f32) -> f32) -> Vec<(f32, f32, Option<f32>, bool)> {
+        let (mut p, mut next, mut now, mut out) = (Peer::default(), 0, 0.0, Vec::new());
+        for frame in 0..(until * 60.0) as usize {
+            let real = frame as f32 / 60.0;
+            let speed = speed(real);
+            now += speed / 60.0;
+            let come = states[next..].iter().take_while(|(at, ..)| *at <= real).count();
+            next += come;
+            if come > 0 {
+                let (_, seq, s) = states[next - 1];
+                p.heard(now, speed, seq, s);
+            }
+            p.clock.ease(speed / 60.0);
+            let t = p.drawn_time(now);
+            if let Some((_, feet, _, moving)) = p.pose(t) {
+                out.push((real, feet[0], p.motion(t).map(|v| v[0].hypot(v[1])), p.in_air(t)));
+                p.was_moving = moving;
+            }
+        }
+        out
+    }
+
+    /// [`came`] with the states' numbers.
+    fn numbered(states: Vec<(f32, PlayerState)>) -> Vec<(f32, u32, PlayerState)> {
+        (0..).zip(states).map(|(seq, (at, s))| (at, seq, s)).collect()
+    }
+
+    /// #6391: on an uneven link (states late, in bunches, some lost) the drawn body goes on
+    /// every frame at about its player's pace. Stamped as they came, it stood still for
+    /// frames and then made three frames' way in one.
+    #[test]
+    fn a_stand_in_neither_stops_nor_hurries_on_an_uneven_link() {
+        let bunched = |i: usize| ((i * 37 + 11) % 10) as f32 * 0.01;
+        let one_late = |i: usize| if i.is_multiple_of(9) { 0.12 } else { 0.01 };
+        let mut lossy = numbered(came(300.0, 8.0, |_| 0.01));
+        lossy.retain(|(_, seq, _)| seq % 7 != 0);
+        for (name, states) in [("bunched", numbered(came(300.0, 8.0, bunched))), ("one late", numbered(came(300.0, 8.0, one_late))), ("lossy", lossy)] {
+            let frames = frames_of(&states, 7.5, |_| 1.0);
+            for w in frames.windows(2).filter(|w| w[0].0 > 2.0) {
+                let pace = (w[1].1 - w[0].1) * 60.0 / 300.0;
+                assert!(pace > 0.5 && pace < 1.6, "{name}: {pace:.2} of its pace at {:.2}", w[1].0);
+                let legs = w[1].2.unwrap_or_else(|| panic!("{name}: legs standing at {:.2}", w[1].0));
+                assert!(legs > 240.0 && legs < 360.0, "{name}: legs at {legs:.0} at {:.2}", w[1].0);
+                let behind = w[1].0 - w[1].1 / 300.0;
+                assert!(behind < 0.3, "{name}: {behind:.2} s behind at {:.2}", w[1].0);
+            }
+        }
+    }
+
+    /// A loading screen or a menu stops this game's clock for 3 s, or VATS slows it, while the
+    /// states go on coming: afterwards the body keeps its pace again, with no holds and jumps.
+    #[test]
+    fn a_stand_in_runs_on_steadily_after_the_clock_stood_or_slowed() {
+        let states = numbered(came(300.0, 11.0, |_| 0.0));
+        for slowed in [0.0, 0.2] {
+            let frames = frames_of(&states, 10.5, |real| if (4.0..7.0).contains(&real) { slowed } else { 1.0 });
+            for w in frames.windows(2).filter(|w| w[0].0 > 7.4) {
+                let pace = (w[1].1 - w[0].1) * 60.0 / 300.0;
+                assert!(pace > 0.7 && pace < 1.4, "clock at {slowed}: {pace:.2} of its pace at {:.2}", w[1].0);
+            }
+        }
+    }
+
+    /// A runner whose own game stands still for 0.2 s now and then, its states heard through
+    /// the clock: the host's hit position is never far in front of it, and behind only while
+    /// nothing comes. Its body catches up without a leap.
+    #[test]
+    fn a_runners_hit_position_stays_with_it_after_a_hitch_of_its_game() {
+        let (speed, tick) = (300.0, 1.0 / net::SEND_HZ as f32);
+        let (mut states, mut at) = (Vec::new(), 0.0f32);
+        for i in 0..150u32 {
+            states.push((at, i, PlayerState::at(Place::Exterior(0xA001), [speed * at, 0.0, 0.0], 0.0)));
+            at += if i % 40 == 39 { tick + 0.2 } else { tick };
+        }
+        let (mut p, mut next) = (Peer::default(), 0);
+        for frame in 0..420 {
+            let now = frame as f32 / 60.0;
+            while let Some(&(_, seq, s)) = states.get(next).filter(|(at, ..)| *at <= now) {
+                p.heard(now, 1.0, seq, s);
+                next += 1;
+            }
+            if now > 1.0 {
+                let off = p.hit_feet(now, Place::Exterior(0xA001)).unwrap()[0] - speed * now;
+                assert!(off < 10.0 && off > -40.0, "{off:.0} units from the runner at {now:.2}");
+            }
+        }
+        let frames = frames_of(&states, 7.0, |_| 1.0);
+        for w in frames.windows(2).filter(|w| w[0].0 > 1.0) {
+            let pace = (w[1].1 - w[0].1) * 60.0 / speed;
+            assert!(pace > -0.01 && pace < 3.5, "{pace:.2} of its pace at {:.2}", w[1].0);
+        }
+    }
+
+    /// Past its newest state a runner goes on for [`CARRY_ON`] and is then held; one who
+    /// stood stays where it is.
+    #[test]
+    fn a_runner_is_carried_on_for_a_moment_only() {
+        let p = walked(300.0);
+        let x = |t: f32| p.drawn_at(t).unwrap().1[0];
+        assert!((x(1.05) - 315.0).abs() < 0.5, "{}", x(1.05));
+        assert!((x(1.0 + CARRY_ON) - 330.0).abs() < 0.5);
+        assert!((x(3.0) - 330.0).abs() < 0.5, "then held: {}", x(3.0));
+        let mut stopped = walked(300.0);
+        stopped.heard(1.05, 1.0, 21, PlayerState::at(Place::Exterior(0xA001), [300.0, 0.0, 0.0], 0.0));
+        assert!((stopped.drawn_at(1.2).unwrap().1[0] - 300.0).abs() < 1e-3);
+    }
+
+    /// #6391: a slow walk (crouched and backwards, about 40 units a second) has legs, and
+    /// one near the least speed does not start and stop.
+    #[test]
+    fn a_slow_walk_has_legs_and_keeps_them() {
+        let slowest = nvf_play::player::MoveSpeeds::OBSERVED.walk * nvf_play::player::BACK_SPEED_FRACTION * nvf_play::player::SNEAK_SPEED_FRACTION;
+        assert!(slowest < 45.0);
+        let bunched = |i: usize| ((i * 37 + 11) % 10) as f32 * 0.01;
+        for speed in [slowest, 25.0] {
+            let frames = frames_of(&numbered(came(speed, 6.0, bunched)), 5.5, |_| 1.0);
+            assert!(frames.iter().filter(|f| f.0 > 1.0).all(|f| f.2.is_some()), "{speed} units a second");
+        }
+        let mut p = walked(15.0);
+        assert!(p.motion(0.9).is_none(), "standing: not started by 15 units a second");
+        p.was_moving = true;
+        assert!(p.motion(0.9).is_some(), "walking: not stopped by it");
+    }
+
+    /// #6391: one state off the ground (a stair, a slope) is no jump, even when the next
+    /// state is late; a jump is, from its second state to its last but one. A swimmer is
+    /// never in the air.
+    #[test]
+    fn one_state_off_the_ground_is_no_jump() {
+        let tick = 1.0 / net::SEND_HZ as f32;
+        // `late`: the state after number 20 comes 0.2 s late, with the next four.
+        let states = |air: std::ops::Range<u32>, more: u8, late: bool| -> Vec<(f32, u32, PlayerState)> {
+            (0..60)
+                .map(|i| {
+                    let mut s = PlayerState::at(Place::Exterior(0xA001), [i as f32 * 15.0, 0.0, 0.0], 0.0);
+                    s.flags = if air.contains(&i) { flag::AIR } else { 0 };
+                    s.more = more;
+                    (if late && (21..25).contains(&i) { 25.0 * tick } else { i as f32 * tick }, i, s)
+                })
+                .collect()
+        };
+        assert!(frames_of(&states(20..21, 0, true), 2.5, |_| 1.0).iter().all(|f| !f.3), "a stair");
+        let jump = frames_of(&states(30..47, 0, false), 2.9, |_| 1.0);
+        let air = jump.iter().filter(|f| f.3).count() as f32 / 60.0;
+        assert!((air - 0.8).abs() < 0.06, "in the air for {air:.2} s");
+        assert!(frames_of(&states(30..47, net::more_flag::SWIMMING, false), 2.9, |_| 1.0).iter().all(|f| !f.3), "a swimmer");
     }
 
     /// A peer that walked at `speed` for a second over a steady link, as the host has it then.
@@ -6861,18 +7110,22 @@ mod tests {
         seen(&came(speed, 1.0, |_| 0.0), 1.0)
     }
 
-    /// A stand-in moves its legs only for a player who moves: a shift of a unit or two
-    /// between states (at the send rate) is the body settling, a walk or a run is over
+    /// A stand-in moves its legs only for a player who moves: a shift of a unit or two to
+    /// and fro between states is the body settling, a walk or a run is over
     /// [`MOVING_SPEED`].
     #[test]
     fn a_player_standing_still_is_not_moving_but_a_walk_and_a_run_are() {
         let moving = |speed: f32| walked(speed).pose(0.9).unwrap().3;
         assert!(!moving(0.0), "still");
-        assert!(!moving(30.0), "30 units a second at the send rate: settling, not walking");
         assert!(moving(100.0), "100 units a second: a walk");
         assert!(moving(50.0), "50 units a second: a sneaking walk");
         assert!(moving(200.0), "200 units a second: a run");
         let at = |x: f32| PlayerState::at(Place::Exterior(0xA001), [x, 0.0, 0.0], 0.0);
+        let mut settling = Peer::default();
+        for i in 0..20u32 {
+            settling.heard(i as f32 / net::SEND_HZ as f32, 1.0, i, at((i % 2) as f32 * 1.5));
+        }
+        assert!(!settling.pose(0.8).unwrap().3, "1.5 units to and fro: settling, not walking");
         let mut hitch = Peer::default();
         for (t, x) in [(0.0, 0.0), (0.05, 0.0), (0.1, 0.0), (0.105, 0.2), (0.15, 0.2)] {
             hitch.samples.push_back((t, at(x)));
@@ -6884,7 +7137,7 @@ mod tests {
     }
 
     /// #5532: online, states come late and bunched, and now and then none comes for longer
-    /// than [`DELAY`]. Drawn frame by frame at 60 a second, the stand-in's legs still walk
+    /// than its delay. Drawn frame by frame at 60 a second, the stand-in's legs still walk
     /// every frame, at about the guest's speed and along its way, not standing and walking
     /// in turn.
     #[test]
@@ -6895,7 +7148,7 @@ mod tests {
             let states = came(speed, 4.0, late);
             let mut frame = 2.0;
             while frame < 3.8 {
-                let (p, t) = (seen(&states, frame), frame - DELAY);
+                let (p, t) = (seen(&states, frame), frame - 0.1);
                 let v = p.motion(t).unwrap_or_else(|| panic!("{speed} units a second: legs standing at {t:.3}"));
                 let seen = v[0].hypot(v[1]);
                 assert!(seen > speed * 0.6 && seen < speed * 1.5, "{speed} units a second: legs at {seen:.0} at {t:.3}");
@@ -6957,7 +7210,7 @@ mod tests {
     }
 
     /// A runner's hit position is where the guest is, not where its smoothed puppet is
-    /// drawn: the drawn pose ([`DELAY`] behind) trails by tens of units at a run.
+    /// drawn: the drawn pose (0.1 s behind) trails by tens of units at a run.
     #[test]
     fn a_runners_hit_position_leads_its_drawn_pose() {
         let at = |x: f32| PlayerState::at(Place::Exterior(0xA001), [x, 0.0, 0.0], 0.0);
@@ -6967,7 +7220,7 @@ mod tests {
             p.samples.push_back((i as f32 * 0.05, at(i as f32 * 20.0)));
         }
         let now = 1.04;
-        let drawn = p.pose(now - DELAY).unwrap().1[0];
+        let drawn = p.pose(p.drawn_time(now)).unwrap().1[0];
         let hit = p.hit_feet(now, Place::Exterior(0xA001)).unwrap()[0];
         // The guest, by its own velocity, is at 400 * 1.04.
         assert!((hit - 416.0).abs() < 1.0, "hit {hit}");

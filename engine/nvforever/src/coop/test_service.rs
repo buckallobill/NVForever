@@ -267,7 +267,7 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
                 guest.tick(now);
                 for e in guest.take_events() {
                     match e {
-                        nvf_coop::net::Event::State { id: 0, state } => host_at = Some(state),
+                        nvf_coop::net::Event::State { id: 0, state, .. } => host_at = Some(state),
                         nvf_coop::net::Event::Reliable { id: 0, item } => {
                             if let Some(nvf_coop::progress::Item::Progress(nvf_coop::progress::Progress::For { what, .. })) =
                                 nvf_coop::progress::from_host(0, &item)

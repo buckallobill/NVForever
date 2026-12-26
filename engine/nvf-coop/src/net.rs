@@ -900,7 +900,9 @@ pub enum Event {
     JoinRejected(crate::join_error::JoinError),
     /// A peer joined (`name` is empty when only its state has been seen).
     Joined { id: u8, name: String },
-    State { id: u8, state: PlayerState },
+    /// A player's newest state. `seq`: its number in the order that player's game sent them
+    /// (one that is missing was lost, or replaced by this one before the game took it).
+    State { id: u8, seq: u32, state: PlayerState },
     /// A peer went quiet; it keeps its slot for [`GRACE`].
     Lost(u8),
     /// A lost peer is back.
@@ -2538,7 +2540,7 @@ impl Session {
                 for addr in self.peers.iter().filter(|o| o.id != id).filter_map(|o| o.addr) {
                     self.sock_send(&relay, addr);
                 }
-                self.push_event(Event::State { id, state });
+                self.push_event(Event::State { id, seq, state });
             }
             Msg::Ping => {
                 let Some(p) = self.peers.iter_mut().find(|p| Some(p.id) == peer) else {
@@ -2947,7 +2949,7 @@ impl Session {
                     self.push_event(Event::Back(peer));
                 }
                 if !stale {
-                    self.push_event(Event::State { id: peer, state });
+                    self.push_event(Event::State { id: peer, seq, state });
                 }
             }
             Msg::Look { id: peer, look } => {
@@ -5780,8 +5782,8 @@ mod tests {
         clock += Duration::from_millis(10);
         host.tick(clock);
         let events = host.take_events();
-        assert!(events.contains(&Event::State { id: 1, state: state(5.0) }), "{events:?}");
-        assert!(!events.iter().any(|e| matches!(e, Event::State { id, state } if *id == 2 || state.feet[0] > 1000.0)), "{events:?}");
+        assert!(events.contains(&Event::State { id: 1, seq: 1001, state: state(5.0) }), "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, Event::State { id, state, .. } if *id == 2 || state.feet[0] > 1000.0)), "{events:?}");
         assert_eq!(host.bad_messages(1), 6, "{:?}", host.guard_stats());
         assert_eq!(host.bad_messages(2), 0);
         clock += Duration::from_millis(10);
@@ -5887,16 +5889,16 @@ mod tests {
         let (h, _) = pair(addr(1), addr(2));
         let mut s = Session::host_on(Box::new(h), Box::new(secret()));
         s.push_event(Event::Joined { id: 1, name: String::new() });
-        for i in 0..10_000 {
-            s.push_event(Event::State { id: 1, state: state(i as f32) });
+        for i in 0..10_000u32 {
+            s.push_event(Event::State { id: 1, seq: i, state: state(i as f32) });
             s.push_event(Event::Look { id: 1, look: vec![i as u8] });
         }
         assert_eq!(s.events.len(), 3);
-        assert_eq!(s.events[1], Event::State { id: 1, state: state(9_999.0) });
+        assert_eq!(s.events[1], Event::State { id: 1, seq: 9_999, state: state(9_999.0) });
         // After the player left and came back, a new state does not jump ahead of that.
         s.push_event(Event::Left(1));
-        s.push_event(Event::State { id: 1, state: state(1.0) });
-        assert_eq!(s.events.last(), Some(&Event::State { id: 1, state: state(1.0) }));
+        s.push_event(Event::State { id: 1, seq: 10_000, state: state(1.0) });
+        assert_eq!(s.events.last(), Some(&Event::State { id: 1, seq: 10_000, state: state(1.0) }));
         for _ in 0..EVENTS_MAX * 2 {
             s.push_event(Event::Lost(2));
         }
@@ -6040,7 +6042,7 @@ mod tests {
         observer.guest_handle(Msg::State { id: 2, seq: 5000, state: state(1.0) }, addr(1), now);
         observer.take_events();
         observer.guest_handle(Msg::State { id: 2, seq: 1, state: state(2.0) }, addr(1), now);
-        assert_eq!(observer.take_events(), vec![Event::State { id: 2, state: state(2.0) }]);
+        assert_eq!(observer.take_events(), vec![Event::State { id: 2, seq: 1, state: state(2.0) }]);
     }
 
     /// A guest whose packets stop is lost, not dropped, and gets its own id back when it
@@ -6067,7 +6069,7 @@ mod tests {
         let mut back = Session::join(&[addr], 0, secret(), "G0", token).unwrap();
         drop(a);
         back.set_state(state(2.0));
-        let seen = run(&mut [&mut host, &mut back], &mut clock, step, |seen| seen[0].contains(&Event::Back(id)) && seen[0].contains(&Event::State { id, state: state(2.0) }));
+        let seen = run(&mut [&mut host, &mut back], &mut clock, step, |seen| seen[0].contains(&Event::Back(id)) && seen[0].iter().any(|e| matches!(e, Event::State { id: i, state: s, .. } if *i == id && *s == state(2.0))));
         assert_eq!(back.id(), Some(id), "same slot");
         assert!(!seen[0].iter().any(|e| matches!(e, Event::Joined { .. })), "not a new guest: {:?}", seen[0]);
     }
@@ -6091,7 +6093,7 @@ mod tests {
         // The next run says Hello at once: the last run's slot is still held, not lost.
         let mut next = Session::join(&[addr], 0, secret(), "G0", token).unwrap();
         next.set_state(state(2.0));
-        let seen = run(&mut [&mut host, &mut next], &mut clock, step, |seen| seen[0].contains(&Event::State { id, state: state(2.0) }));
+        let seen = run(&mut [&mut host, &mut next], &mut clock, step, |seen| seen[0].iter().any(|e| matches!(e, Event::State { id: i, state: s, .. } if *i == id && *s == state(2.0))));
         assert_eq!(next.id(), Some(id), "the held slot");
         assert!(!seen[0].iter().any(|e| matches!(e, Event::Joined { .. } | Event::Lost(_))), "{:?}", seen[0]);
         assert!(seen[0].contains(&Event::Restarted { id }), "a new run, on a new local port: {:?}", seen[0]);
