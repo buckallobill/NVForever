@@ -98,8 +98,8 @@ const T_GREET: u8 = 5;
 const T_ACTIVATE: u8 = 6;
 /// A guest's button choice on a relayed message box (#8122).
 const T_BUTTON: u8 = 7;
-/// Values a [`Msg::Stats`] carries at most [design: S.P.E.C.I.A.L., karma and the skills are
-/// 21, so this leaves room for more].
+/// Values a [`Msg::Stats`] carries at most [design: S.P.E.C.I.A.L., karma, the skills and the
+/// guest's body (`fnv_game::coop_party::body_codes`) are fewer, so this leaves room for more].
 const STATS_MAX: usize = 40;
 /// Perks and reputations a [`Msg::Stats`] carries at most: the game side's limits (tagged there).
 const PERKS_MAX: usize = fnv_game::coop_party::PERKS_MAX;
@@ -796,6 +796,7 @@ mod tests {
 
     #[test]
     fn every_message_encodes_and_decodes() {
+        assert!(fnv_game::coop_party::trait_codes().len() + fnv_game::coop_party::body_codes().len() <= STATS_MAX);
         let challenge = Choice { challenge: Some(Challenge { form: FormId(0x4BB), difficulty: None, chance: None, needed: Some(40.0), have: Some(35.0), skill: Some(43) }), prompt: true, darkened: true, ..choice(3, 4) };
         let msgs = [
             Msg::Items { seq: 7, last: false, entries: vec![(0x0F, 250), (0x1234, 1)] },

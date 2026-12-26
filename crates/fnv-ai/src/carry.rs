@@ -3567,7 +3567,7 @@ impl Ai {
         if !state.in_combat() {
             return;
         }
-        let Some(aw) = game.awareness.get(actor) else { return };
+        let Some(aw) = game.awareness.get(actor).filter(|a| !a.awaits_target()) else { return };
         let at = if state == fnv_game::awareness::State::Combat {
             let latest = aw.targets.iter().filter(|(_, t)| t.detected.is_some()).max_by(|x, y| x.1.detected.unwrap_or(0.0).total_cmp(&y.1.detected.unwrap_or(0.0)));
             aw.combat_target().or(latest.map(|(id, t)| (*id, t))).map(|(_, t)| t.at)
