@@ -743,6 +743,17 @@ impl<'a> Game<'a> {
         self.open_dialogue(actor, topic, false).map(|(info, _)| info)
     }
 
+    /// Open a player's talk activation. Consume the matching script request once
+    /// so the next hand activation uses the ordinary story gate again.
+    pub fn start_activated_dialogue(&mut self, actor: FormId) -> Result<(FormId, Option<u32>), String> {
+        if let Some(k) = self.script_talks.iter().position(|t| *t == actor) {
+            self.script_talks.remove(k);
+            self.start_script_dialogue(actor, None).map(|info| (info, None))
+        } else {
+            self.start_dialogue_with_serial(actor, None)
+        }
+    }
+
     /// The actor starts the conversation with the player: a force greet, by
     /// StartConversation or by its Dialogue package (not Say To). As
     /// [`Game::start_dialogue`], except that **a greeting with the Goodbye flag opens a
@@ -805,7 +816,7 @@ impl<'a> Game<'a> {
                 // Blues' Think Tank, #7518) goes on from a guest's seat too [design].
                 if self.party.remote {
                     tracing::info!("party mode: {}'s force greet is asked of the host", data.name(actor));
-                    return self.party_ask_open_topic(actor, Some(topic).filter(|t| Some(*t) != data.greeting));
+                    return self.party_ask_open_topic(actor, through, Some(topic).filter(|t| Some(*t) != data.greeting));
                 }
                 // Without it the talk is the host's: the host's game runs the same script
                 // with the host's player. E on the actor says to wait for the host
@@ -815,7 +826,7 @@ impl<'a> Game<'a> {
             }
             // Party mode: the host's world runs the conversation (`crate::coop_party`).
             if self.party.remote {
-                return self.party_ask_open(actor);
+                return self.party_ask_open(actor, through);
             }
             let choices = self.guest_opening(actor, topic);
             if !choices.iter().any(|c| self.guest_offers(c)) {

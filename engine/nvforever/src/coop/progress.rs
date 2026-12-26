@@ -179,7 +179,7 @@ fn host_quest_notices(def: Option<&fnv_game::quest::QuestDef>, old: Option<&Host
 
 /// The items heard, taken: a guest's from the host, the host's from its guests (each
 /// passed the guard's rules).
-fn take_heard(coop: &mut Coop, p: &mut CoopProgress, now: std::time::Instant) {
+pub(super) fn take_heard(coop: &mut Coop, p: &mut CoopProgress, now: std::time::Instant) {
     let is_host = coop.is_host();
     if is_host {
         coop.progress.early_heard.clear();
@@ -228,7 +228,7 @@ fn take_heard(coop: &mut Coop, p: &mut CoopProgress, now: std::time::Instant) {
                 }
                 coop.progress.host_level = Some(l);
             }
-            Item::Story(entries) if !is_host => coop.story.heard.extend(entries),
+            Item::Story(entries) if !is_host => coop.story.heard.push(entries),
             // A host's kind on the host: the guard dropped it already.
             Item::Quest(_) | Item::Level(_) | Item::Story(_) => {}
         }
@@ -345,7 +345,7 @@ pub(super) fn progress(
             }
         }
         // Not a guest (any more): the host's quests and story are this game's no longer.
-        _ if g.coop_host_quest.is_some() || !g.coop_host_ended.is_empty() || g.coop_host_name.is_some() || !g.coop_rewards_taken.is_empty() => {
+        _ if g.coop_holds_host_story() => {
             g.coop_forget_host_quests();
             g.coop_host_story = Default::default();
             g.coop_host_name = None;
