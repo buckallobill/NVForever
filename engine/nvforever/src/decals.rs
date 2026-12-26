@@ -462,7 +462,14 @@ fn place(
                     None => Some(vec![g.to_matrix()]),
                 };
                 let Some(mats) = mats else { continue };
-                let mesh = drawn.filter(|m| m.attribute(Mesh::ATTRIBUTE_POSITION).is_some()).unwrap_or(&shape.cpu);
+                let own;
+                let mesh = match drawn.filter(|m| m.attribute(Mesh::ATTRIBUTE_POSITION).is_some()) {
+                    Some(m) => m,
+                    None => {
+                        own = shape.mesh();
+                        own.as_ref()
+                    }
+                };
                 tried += 1;
                 if st.off_body < MISSES_LOGGED {
                     nearest = nearest.min(nearest_vertex(mesh, skin.is_some(), &mats, at).unwrap_or(f32::INFINITY));
@@ -1053,7 +1060,7 @@ mod tests {
         let handle = world.resource_mut::<Assets<Mesh>>().add(mesh);
         world.spawn((
             RefVisual(actor_id),
-            LimbShape { cap: false, partitions: Arc::new(Vec::new()), cpu, bones: Vec::new(), binds: None },
+            LimbShape { cap: false, partitions: Arc::new(Vec::new()), cpu, shaped: None, bones: Vec::new(), binds: None },
             Mesh3d(handle),
             GlobalTransform::IDENTITY,
             InheritedVisibility::VISIBLE,

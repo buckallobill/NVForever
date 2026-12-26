@@ -714,4 +714,104 @@ mod tests {
         tick(&mut app);
         assert_eq!(pan.muffle(), 0.0, "switched off behind the wall: clear again");
     }
+
+    #[test]
+    fn two_players_exchange_speech_in_both_directions_over_codec_and_jitter() {
+        use bevy::audio::Decodable;
+        // Two independent voice peers speaking simultaneously in opposite directions:
+        // host (player 1, 200 Hz voiced carrier) <-> guest (player 2, 330 Hz voiced carrier),
+        // exercising Encoder -> JitterBuffer -> Decoder -> VoiceLine -> VoiceStreamDecoder,
+        // including single-frame loss (FEC recovery) and two-frame loss (PLC + FEC recovery).
+        let voiced = |freq: f32, frame_no: usize| -> Vec<i16> {
+            (0..codec::FRAME)
+                .map(|i| {
+                    let t = (frame_no * codec::FRAME + i) as f32 / codec::RATE as f32;
+                    ((t * freq * std::f32::consts::TAU).sin() * (0.6 + 0.3 * (t * 5.0 * std::f32::consts::TAU).sin()) * 12000.0) as i16
+                })
+                .collect()
+        };
+        let mut p1_enc = codec::Encoder::new().unwrap();
+        let mut p2_enc = codec::Encoder::new().unwrap();
+        let mut p1_jb = JitterBuffer::new();
+        let mut p2_jb = JitterBuffer::new();
+        let mut p1_dec = codec::Decoder::new().unwrap();
+        let mut p2_dec = codec::Decoder::new().unwrap();
+        let p1_line = VoiceLine::default();
+        let p2_line = VoiceLine::default();
+        p1_line.set_gain(1.0);
+        p2_line.set_gain(1.0);
+        let mut p1_stream = VoiceStream(p1_line.clone()).decoder();
+        let mut p2_stream = VoiceStream(p2_line.clone()).decoder();
+
+        let mut p1_decoded = 0usize;
+        let mut p2_decoded = 0usize;
+        let mut p1_recovered_ok = 0usize;
+        let mut p2_recovered_ok = 0usize;
+        let mut p1_concealed_ok = 0usize;
+        let mut p1_heard = Vec::new();
+        let mut p2_heard = Vec::new();
+        for seq in 0u16..40 {
+            let pkt_1_to_2 = p1_enc.encode(&voiced(200.0, seq as usize)).unwrap();
+            let pkt_2_to_1 = p2_enc.encode(&voiced(330.0, seq as usize)).unwrap();
+            assert!(!pkt_1_to_2.is_empty() && pkt_1_to_2.len() <= VOICE_FRAME_MAX);
+            assert!(!pkt_2_to_1.is_empty() && pkt_2_to_1.len() <= VOICE_FRAME_MAX);
+
+            // Drop seq 15 on P1->P2 (FEC recovery), and seq 20..=21 on P2->P1 (PLC + FEC).
+            if seq != 15 {
+                p2_jb.push(seq, pkt_1_to_2);
+            }
+            if seq != 20 && seq != 21 {
+                p1_jb.push(seq, pkt_2_to_1);
+            }
+
+            let step = |jb: &mut JitterBuffer,
+                        dec: &mut codec::Decoder,
+                        line: &VoiceLine,
+                        stream: &mut stream::VoiceStreamDecoder,
+                        count: &mut usize,
+                        recovered_ok: &mut usize,
+                        concealed_ok: &mut usize,
+                        heard: &mut Vec<f32>| {
+                let samples = match jb.pop() {
+                    Playout::Frame(p) => dec.decode(&p).expect("peer Opus frame must decode cleanly"),
+                    Playout::Recover(p) => {
+                        let s = dec.recover(&p).expect("peer FEC recovery must succeed");
+                        let frame_energy: f64 = s.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / s.len() as f64;
+                        assert!(frame_energy > 100.0, "FEC recovered frame should carry speech energy ({frame_energy})");
+                        *recovered_ok += 1;
+                        s
+                    }
+                    Playout::Conceal => {
+                        let s = dec.conceal().expect("peer PLC concealment must succeed");
+                        let frame_energy: f64 = s.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / s.len() as f64;
+                        assert!(frame_energy > 100.0, "PLC concealed frame should carry speech energy ({frame_energy})");
+                        *concealed_ok += 1;
+                        s
+                    }
+                    Playout::Silence => return,
+                };
+                let f32s: Vec<f32> = samples.iter().map(|&s| s as f32 / 32768.0).collect();
+                line.push(&f32s);
+                *count += 1;
+                for _ in 0..codec::FRAME {
+                    heard.push(stream.next().unwrap_or(0.0));
+                }
+            };
+            step(&mut p2_jb, &mut p2_dec, &p2_line, &mut p2_stream, &mut p2_decoded, &mut p2_recovered_ok, &mut 0usize, &mut p2_heard);
+            step(&mut p1_jb, &mut p1_dec, &p1_line, &mut p1_stream, &mut p1_decoded, &mut p1_recovered_ok, &mut p1_concealed_ok, &mut p1_heard);
+        }
+
+        assert!(p1_decoded >= 30, "player 1 decoded {p1_decoded} frames from player 2");
+        assert!(p2_decoded >= 30, "player 2 decoded {p2_decoded} frames from player 1");
+        assert!(p2_recovered_ok >= 1 && p2_jb.stats.recovered == p2_recovered_ok as u32, "player 2 FEC recovery: ok={p2_recovered_ok} stats={:?}", p2_jb.stats);
+        assert!(
+            p1_concealed_ok >= 1 && p1_recovered_ok >= 1 && p1_jb.stats.concealed == p1_concealed_ok as u32 && p1_jb.stats.recovered == p1_recovered_ok as u32,
+            "player 1 PLC+FEC: concealed_ok={p1_concealed_ok} recovered_ok={p1_recovered_ok} stats={:?}",
+            p1_jb.stats
+        );
+
+        let energy = |samples: &[f32]| -> f64 { samples.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>() / samples.len().max(1) as f64 };
+        assert!(energy(&p1_heard) > 0.005, "player 1 heard non-silent speech from player 2: {}", energy(&p1_heard));
+        assert!(energy(&p2_heard) > 0.005, "player 2 heard non-silent speech from player 1: {}", energy(&p2_heard));
+    }
 }

@@ -4,6 +4,7 @@ use super::Reader;
 
 pub(super) const JOIN_DIAG: u32 = 8016;
 pub(super) const VOICE: u32 = 32;
+pub(super) const RADIO_SYNC: u32 = 5462;
 pub(super) const GUEST_PLACE: u32 = 5942;
 /// The host's restart for a load (#5908): an empty [`super::Msg::Restarting`] on the lane.
 /// A guest without it is never told, and finds the host lost as before.
@@ -19,6 +20,7 @@ pub(super) const MECHANISMS: u32 = 9023;
 pub(super) const REWARD_EARLY: u32 = 8652;
 /// Real-time V.A.T.S. and its co-op style lock (#5257).
 const VATS_STYLE_LOCK: u32 = 5257;
+pub(super) const WEAPON_CHECK: u32 = 5189;
 /// What an attack or a reload was (#6398, [`crate::acts`]). A peer without it plays plain ones.
 pub(super) const ACTS: u32 = 6398;
 /// Party mode: the host opens a talk or a box for the guest whose use of an object led to it
@@ -36,6 +38,10 @@ pub(super) const LOCKOUT: u32 = 9277;
 /// guest only. A guest without it draws them from its own game, as before.
 pub(super) const OUT_COLD: u32 = 9276;
 pub(super) const PLAYER_THROW: u32 = 5983;
+/// The angles of an explosion a script placed at a turned reference (#10059), after the rest
+/// of the reliable [`crate::repl::Blast`]. A peer without it gets the blast without them and
+/// draws it upright, as before.
+pub(super) const BLAST_TURN: u32 = 10059;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
 const _: () = assert!(LOCAL.len() <= LIMIT);
@@ -72,14 +78,17 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         CHAT => Some("Co-op Chat"),
         MECHANISMS => Some("Shared Mechanisms"),
         8167 => Some("Party Host Busy"),
+        RADIO_SYNC => Some("Radio Sync"),
         10012 => Some("Guest Quest Tools"),
         REWARD_EARLY => Some("Early Quest Rewards"),
         VATS_STYLE_LOCK => Some("V.A.T.S. Style Lock"),
         PARTY_USE => Some("Party Talks From Objects"),
+        WEAPON_CHECK => Some("Casino Weapon Check"),
         SNEAK => Some("Guest Sneak"),
         STEALTH => Some("Stealth Fields"),
         LOCKOUT => Some("Terminal Lockout"),
         OUT_COLD => Some("Out-Cold Actors"),
+        BLAST_TURN => Some("Placed Explosion Turn"),
         _ => None,
     }
 }
@@ -180,6 +189,10 @@ impl Offer {
         self.features.retain(|f| f.id != id);
     }
 
+    pub(crate) fn without_radio_sync(&mut self) {
+        self.features.retain(|f| f.id != RADIO_SYNC);
+    }
+
     pub(crate) fn without_join_diag(&mut self) {
         self.features.retain(|f| f.id != JOIN_DIAG);
     }
@@ -223,6 +236,18 @@ impl Offer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_peers_with_the_same_locker_selection_agree() {
+        let current = Offer::default();
+        assert!(current.select(&current).unwrap().has(WEAPON_CHECK));
+        for revision in 1..=3 {
+            let mut old = current.clone();
+            old.features.iter_mut().find(|f| f.id == WEAPON_CHECK).unwrap().revision = revision;
+            assert!(!current.select(&old).unwrap().has(WEAPON_CHECK));
+            assert!(!old.select(&current).unwrap().has(WEAPON_CHECK));
+        }
+    }
 
     #[test]
     fn every_local_feature_has_a_name() {

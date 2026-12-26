@@ -387,7 +387,7 @@ pub const REST_TOLERANCE: f32 = 0.5;
 pub const TERRAIN_STAND_BAND: f32 = 32.0;
 
 /// A downward ray that meets something this close to its start began inside a solid
-/// shape (such a hit is reported at the start itself), game units [engineering choice].
+/// shape (such a hit is reported at the start itself), game units [design].
 const INSIDE_SOLID: f32 = 0.01;
 
 /// The ground a body can stand on ([`PhysState::standing_ground`]), heights in game units.

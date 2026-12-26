@@ -3719,6 +3719,55 @@ fn a_sandbox_that_only_wanders_walks_about_inside_its_radius() {
     assert!(allowed.wandering && !allowed.furniture && !allowed.idle_markers && !allowed.eating && !allowed.sleeping && !allowed.conversation);
 }
 
+/// #9931: a hovering creature sandboxing in a small room with furniture standing in it (the
+/// squares taken out of its navmesh) wanders only to spots with room for its body; with no
+/// size known, as before, it goes to the slivers beside the furniture too.
+#[test]
+fn a_hovering_creature_wanders_to_spots_with_room_for_its_body() {
+    // Eight squares of 50 a side round the middle of its area, the pieces two apart.
+    const FURNITURE: [(usize, usize); 5] = [(2, 2), (2, 6), (6, 2), (6, 6), (7, 6)];
+    let mut f = fixture();
+    let base = f.data.actors.get_mut(&FormId(N_HOUND)).unwrap();
+    base.flies = true;
+    let clear = |at: [f32; 3]| {
+        let gap = |v: f32, lo: f32, hi: f32| (lo - v).max(v - hi).max(0.0);
+        let walls = (at[0] - 20300.0).min(20700.0 - at[0]).min(at[1] - 20300.0).min(20700.0 - at[1]);
+        FURNITURE.iter().map(|&(i, j)| {
+            let (x, y) = (20300.0 + 50.0 * i as f32, 20300.0 + 50.0 * j as f32);
+            gap(at[0], x, x + 50.0).hypot(gap(at[1], y, y + 50.0))
+        }).fold(walls, f32::min)
+    };
+    let least = |radius: Option<f32>| {
+        let mut s = sim(&f, &[R_HOUND]);
+        let mut room = grid_of(9, [20300.0, 20300.0], 8, 50.0, 0.0);
+        for (i, j) in FURNITURE {
+            for h in 0..2 {
+                room.triangles[(j * 8 + i) * 2 + h].flags |= tri_flags::DELETED;
+            }
+        }
+        s.nav = NavGraph::assemble(&[(&room, Some(CELL_D), Some(D))]);
+        if let Some(radius) = radius {
+            s.ai.set_nav_body(FormId(R_HOUND), Some(fnv_ai::carry::NavBody { radius, max_slope_deg: None }));
+        }
+        let (mut least, mut spots) = (f32::INFINITY, 0);
+        let mut was = false;
+        for _ in 0..4800 {
+            s.run(0.5);
+            let sandbox = s.ai.agents[&FormId(R_HOUND)].sandbox.as_ref();
+            let going = sandbox.is_some_and(|s| s.walks_to_wander());
+            if was && !going && sandbox.is_some_and(|s| s.doing == Doing::Wandering) {
+                least = least.min(clear(s.feet(R_HOUND)));
+                spots += 1;
+            }
+            was = going;
+        }
+        assert!(spots >= 8, "{radius:?}: {spots}");
+        least
+    };
+    assert!(least(None) < 20.0, "{}", least(None));
+    assert!(least(Some(35.0)) >= 34.0, "{}", least(Some(35.0)));
+}
+
 #[test]
 fn a_sandbox_with_always_run_runs_between_its_spots() {
     // Freeside's chased rat: a Sandbox package with Always Run (#4487). Without the flag

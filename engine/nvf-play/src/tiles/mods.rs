@@ -159,6 +159,12 @@ pub struct ModsPage {
     /// True while a mod on the Mods page is capturing keyboard text input, so Backspace edits
     /// text instead of closing the Mods page [design, #6376].
     pub text_input: bool,
+    /// The last error MCM's own script stopped with on this page: the log says a repeated
+    /// error less and less often (`crate::script_error_log`), so the failure line repeats it
+    /// (issue #8720).
+    pub mcm_error: Option<String>,
+    /// Why MCM's window did not open was logged on this page (once a page).
+    pub failure_told: bool,
 }
 
 /// Whether the page clicks MCM's trigger on this frame: its first frames done, MCM's
@@ -206,6 +212,11 @@ pub fn close(game: &mut fnv_game::Game<'_>, page: &mut ModsPage) {
         game.page_menu_event(menus::START, false);
         *page = ModsPage::default();
         return;
+    }
+    // Before the start menu goes: a player who leaves a blank page does so before the click's
+    // time is up, and the log then said nothing of why (issue #8720).
+    if let Some(why) = blank_visit(game, page) {
+        bevy::prelude::warn!("{why}");
     }
     if let Some(root) = game.ui_tree.menu(START_MENU) {
         game.ui_tree.unload_tile(root);
@@ -378,6 +389,70 @@ pub(crate) fn mcm_open_failure_details(game: &fnv_game::Game<'_>) -> String {
     )
 }
 
+/// The key MCM's quest script is traced under (`ScriptUnit::key`).
+fn mcm_unit(game: &fnv_game::Game<'_>) -> Option<String> {
+    let script = game.data.quests.get(&game.data.by_edid(MCM_QUEST)?)?.script?;
+    Some(game.data.script(script)?.unit.key())
+}
+
+/// Keep the error MCM's script stopped with in the page's frame whose events begin at `from`.
+fn note_mcm_error(game: &fnv_game::Game<'_>, page: &mut ModsPage, from: usize) {
+    use fnv_game::trace::EventKind;
+    let mut errors = game.events.iter().skip(from).rev().filter_map(|e| match &e.kind {
+        EventKind::ScriptError { unit, error } => Some((unit, error)),
+        _ => None,
+    }).peekable();
+    if errors.peek().is_none() {
+        return;
+    }
+    let Some(mcm) = mcm_unit(game) else { return };
+    if let Some((_, error)) = errors.find(|(unit, _)| **unit == mcm) {
+        page.mcm_error = Some(error.clone());
+    }
+}
+
+/// What the log says of a page with MCM installed whose window never opened, `None` when it
+/// did, when the reason was logged already, in the frames before the click ([`CLICK_AT`]) or
+/// without MCM (another mod's page may stand on its own) [design: issue #8720]. It says how far the page's click came, the state
+/// [`mcm_open_failure_details`] reads, the error MCM's script stopped with, and, where the
+/// trigger is missing, what the start menu and the UIO lists hold of MCM.
+pub(crate) fn blank_visit(game: &fnv_game::Game<'_>, page: &ModsPage) -> Option<String> {
+    let ui = &game.ui_tree;
+    let list = game.data.by_edid(MCM_MODS);
+    let mcm = list.is_some() || ui.find_tile(MCM_TRIGGER).is_some();
+    if page.frames <= CLICK_AT || page.mcm_open || page.failure_told || !mcm {
+        return None;
+    }
+    let frames = page.frames;
+    let click = match page.clicked_at {
+        Some(at) => format!("its trigger was clicked on frame {at}"),
+        None if ui.find_tile(MCM_TRIGGER).is_some() => {
+            format!("its trigger was not clicked ({} mods in its list)", list.map_or(0, |l| fnv_game::functions::list_members(game, l).len()))
+        }
+        None => format!("its trigger is not in the start menu ({})", mcm_tiles(ui)),
+    };
+    let error = page.mcm_error.as_ref().map_or_else(String::new, |e| format!("; its script stopped with: {e}"));
+    Some(format!("{} [after {frames} frames of the page; {click}{error}]", mcm_open_failure_details(game)))
+}
+
+/// Where MCM's tiles are when its trigger is not at [`MCM_TRIGGER`]: the start menu's own
+/// tiles named `MCM` with their children's number, and each UIO entry that names MCM with
+/// what came of it.
+fn mcm_tiles(ui: &Ui) -> String {
+    let rects: Vec<String> = ui.menu(START_MENU).map_or_else(Vec::new, |menu| {
+        let children = ui.tile(menu).children.iter().map(|&c| ui.tile(c));
+        children.filter(|t| t.live && t.name.eq_ignore_ascii_case("MCM")).map(|t| format!("{} children", t.children.len())).collect()
+    });
+    let lists: Vec<String> = ui
+        .uio
+        .decisions
+        .iter()
+        .filter(|d| d.entry.include.starts_with("mcm\\"))
+        .map(|d| format!("{} line {}: {}", d.entry.list, d.entry.line, d.reason))
+        .collect();
+    format!("{} MCM tiles there [{}]; UIO entries for it [{}]", rects.len(), rects.join(", "), lists.join("; "))
+}
+
 /// One frame of the start menu's scripts under the Mods page: the column made ready
 /// ([`prepare_column`]), MCM's trigger clicked at [`CLICK_AT`] if its window is not open,
 /// then only the `MenuMode 1013` blocks run (`Game::page_tick`; no GameMode block, no game
@@ -428,14 +503,27 @@ pub fn tick(game: &mut fnv_game::Game<'_>, page: &mut ModsPage) {
         }
     } else if page.clicking && (open(ui) || page.clicked_at.is_some_and(|at| page.frames >= at + CLICK_FOR)) {
         if !open(ui) {
-            bevy::prelude::warn!("{}", mcm_open_failure_details(game));
+            if let Some(why) = blank_visit(game, page) {
+                bevy::prelude::warn!("{why}");
+                page.failure_told = true;
+            }
         }
         set_trigger_click(&mut game.ui_tree, false);
         page.clicking = false;
     } else if page.clicking {
         set_trigger_click(ui, true);
+    } else if page.frames == CLICK_AT + CLICK_FOR && ui.find_tile(MCM_TRIGGER).is_none() {
+        // No trigger, no click: said once, as late as a click that opens nothing.
+        if let Some(why) = blank_visit(game, page) {
+            bevy::prelude::warn!("{why}");
+            page.failure_told = true;
+        }
     }
+    let before = game.events.len();
     game.page_tick(menus::START);
+    if !page.mcm_open {
+        note_mcm_error(game, page, before);
+    }
     // Let go as soon as the window is open: a click held into the next frame is a second
     // click on the trigger, which closes MCM again (its script: `iMenu` 1 and the trigger
     // closes; the close resets its mod list's quest) [observed: MCM's script source].
@@ -563,7 +651,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut page = ModsPage { frames: 5, mcm_open: true, closed: false, clicking: true, clicked_at: Some(3), text_input: true };
+        let mut page = ModsPage { frames: 5, mcm_open: true, closed: false, clicking: true, clicked_at: Some(3), text_input: true, ..Default::default() };
         close(game, &mut page);
 
         assert!(game.ui_tree.menu(START_MENU).is_none(), "StartMenu must be unloaded on close");

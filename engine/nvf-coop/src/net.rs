@@ -140,6 +140,8 @@ pub const CHAT_FEATURE: u32 = features::CHAT;
 pub const MECHANISMS_FEATURE: u32 = features::MECHANISMS;
 /// Negotiated optional early quest reward lane (`engine/nvf-coop/features/reward-early.wire`).
 pub const REWARD_EARLY_FEATURE: u32 = features::REWARD_EARLY;
+/// The guest and host agreed to casino weapon checks.
+pub const WEAPON_CHECK_FEATURE: u32 = features::WEAPON_CHECK;
 
 /// Negotiated optional Party mode opening of a talk or a box on the screen of the guest whose
 /// use of an object led to it (`engine/nvf-coop/features/party-use-screen.wire`, #9950).
@@ -713,10 +715,16 @@ pub mod more_flag {
     /// The player has the Meltdown perk: the host gives off the Meltdown explosion for this
     /// player's Energy Weapons kills (its stand-in actor holds no perks of its own).
     pub const MELTDOWN: u8 = 0x10;
+    /// A guest not yet in its place in the session: welcomed, its trip beside the host not
+    /// over. Its place is still its own save's (or where it stood before it joined again);
+    /// the host does not take it for a coming in (a casino's door check) until this is off.
+    /// Only from a guest to a host that agreed to weapon checks. Never relayed.
+    /// This is the last free bit of `more`; the next state flag needs a wider field.
+    pub const JOINING: u8 = 0x80;
     /// The player holds a block (Block held with fists or a melee weapon out): the others
     /// draw the block idle, and the host's NPCs' blows meet the guard [design]. Uses 0x40
     /// rather than 0x20 so it stays distinct from the loading-screen bit (`0x20`), while
-    /// leaving `0x80` unassigned.
+    /// leaving `0x80` to the casino weapon check's JOINING.
     pub const BLOCKING: u8 = 0x40;
 }
 
@@ -898,7 +906,9 @@ pub enum Event {
     JoinRejected(crate::join_error::JoinError),
     /// A peer joined (`name` is empty when only its state has been seen).
     Joined { id: u8, name: String },
-    State { id: u8, state: PlayerState },
+    /// A player's newest state. `seq`: its number in the order that player's game sent them
+    /// (one that is missing was lost, or replaced by this one before the game took it).
+    State { id: u8, seq: u32, state: PlayerState },
     /// A peer went quiet; it keeps its slot for [`GRACE`].
     Lost(u8),
     /// A lost peer is back.
@@ -1484,23 +1494,46 @@ impl Session {
     /// ([`Event::RelReset`]).
     #[must_use = "a full stream refuses the item"]
     pub fn send_reliable(&mut self, to: Option<u8>, item: Vec<u8>) -> bool {
+        // Filter before numbering items, including targeted relays. Skipping a
+        // feature must never leave a hole in another peer's reliable stream.
+        let radio = crate::action::is_audio(&item);
         let spawn = crate::progress::is_spawn(&item);
         if self.is_host() {
             // A guest that did not agree to award numbers gets the reward without one.
             let plain = crate::progress::reward_without_award(&item);
+            // One that did not agree to a placed blast's angles gets the blast without them.
+            let unturned = crate::repl::blast_without_turn(&item);
             let mut all = true;
             for p in self.peers.iter_mut().filter(|p| to.is_none_or(|t| t == p.id)) {
+                if radio && !p.agreed.as_ref().is_some_and(|a| a.has(features::RADIO_SYNC)) {
+                    continue;
+                }
                 if spawn && !p.agreed.as_ref().is_some_and(|a| a.has(features::GUEST_PLACE)) {
                     continue;
                 }
                 let numbered = p.agreed.as_ref().is_some_and(|a| a.has(features::REWARD_EARLY));
-                let item = plain.as_ref().filter(|_| !numbered).unwrap_or(&item);
-                all &= p.rel.push(item.clone());
+                let turned = p.agreed.as_ref().is_some_and(|a| a.has(features::BLAST_TURN));
+                let item = plain.as_ref().filter(|_| !numbered).or(unturned.as_ref().filter(|_| !turned)).unwrap_or(&item);
+                if item.first() == Some(&crate::repl::kind::EFFECTS) && !p.agreed.as_ref().is_some_and(|a| a.has(features::WEAPON_CHECK)) {
+                    if let Some(filtered) = crate::repl::without_weapon_checks(item.clone()) {
+                        all &= p.rel.push(filtered);
+                    }
+                } else {
+                    all &= p.rel.push(item.clone());
+                }
             }
             all
+        } else if radio && !self.radio_sync() {
+            true
         } else {
             !spawn && self.rel.push(item)
         }
+    }
+
+    fn radio_sync(&self) -> bool {
+        // Pre-stream items survive repeated Welcomes. Wait for the agreed
+        // stream so a new host agreement cannot inherit queued radio actions.
+        self.is_host() || (self.host_epoch.is_some() && self.host_agreement.as_ref().is_some_and(|a| a.has(features::RADIO_SYNC)))
     }
 
     /// Send an unreliable code-mod datagram: host to guest `to` (None: every guest),
@@ -2034,7 +2067,10 @@ impl Session {
         let due = self.last_send.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1) / SEND_HZ);
         if let (true, Some(id)) = (due, self.id()) {
             let msg = match self.state {
-                Some(state) => {
+                Some(mut state) => {
+                    if self.is_host() || !self.supports_peer(0, features::WEAPON_CHECK) {
+                        state.more &= !more_flag::JOINING;
+                    }
                     self.seq = self.seq.wrapping_add(1);
                     Msg::State { id, seq: self.seq, state }
                 }
@@ -2252,12 +2288,17 @@ impl Session {
         }) {
             return;
         }
-        let Some(msg) = decode(bytes) else {
+        let Some(mut msg) = decode(bytes) else {
             if let (true, Some(id)) = (self.is_host(), self.peer_at(from)) {
                 self.guard.note_bad(id);
             }
             return;
         };
+        if let Msg::State { state, .. } = &mut msg {
+            if !self.is_host() || !self.supports(from, features::WEAPON_CHECK) {
+                state.more &= !more_flag::JOINING;
+            }
+        }
         if self.is_host() {
             self.host_handle(msg, from, now);
         } else {
@@ -2514,11 +2555,11 @@ impl Session {
                 }
                 // The blows its block took are the host's count, not the guest's.
                 let state = PlayerState { blocks: block_hits, ..state };
-                let relay = Msg::State { id, seq, state };
+                let relay = Msg::State { id, seq, state: PlayerState { more: state.more & !more_flag::JOINING, ..state } };
                 for addr in self.peers.iter().filter(|o| o.id != id).filter_map(|o| o.addr) {
                     self.sock_send(&relay, addr);
                 }
-                self.push_event(Event::State { id, state });
+                self.push_event(Event::State { id, seq, state });
             }
             Msg::Ping => {
                 let Some(p) = self.peers.iter_mut().find(|p| Some(p.id) == peer) else {
@@ -2562,6 +2603,9 @@ impl Session {
                 p.last_heard = now;
                 let id = p.id;
                 for item in p.rel.receive_at(frame, now) {
+                    if crate::action::is_audio(&item) && !self.supports(from, features::RADIO_SYNC) {
+                        continue;
+                    }
                     // Each item passes the host's rules for its kind before the game has it.
                     match self.guard.admit_item(id, &item, now) {
                         Verdict::Accept => self.push_event(Event::Reliable { id, item }),
@@ -2932,7 +2976,7 @@ impl Session {
                     self.push_event(Event::Back(peer));
                 }
                 if !stale {
-                    self.push_event(Event::State { id: peer, state });
+                    self.push_event(Event::State { id: peer, seq, state });
                 }
             }
             Msg::Look { id: peer, look } => {
@@ -2996,12 +3040,21 @@ impl Session {
                     }
                 }
                 for item in self.rel.receive_at(frame, now) {
+                    if crate::action::is_audio(&item) && !self.supports(from, features::RADIO_SYNC) {
+                        continue;
+                    }
                     if crate::progress::is_spawn(&item) && !self.supports(from, features::GUEST_PLACE) {
                         continue;
                     }
                     if crate::progress::names_award(&item) && !self.supports(from, features::REWARD_EARLY) {
                         continue;
                     }
+                    let item = if item.first() == Some(&crate::repl::kind::EFFECTS) && !self.supports(from, features::WEAPON_CHECK) {
+                        let Some(filtered) = crate::repl::without_weapon_checks(item) else { continue };
+                        filtered
+                    } else {
+                        item
+                    };
                     self.push_event(Event::Reliable { id: 0, item });
                 }
             }
@@ -3353,6 +3406,11 @@ impl Link {
         self.with(|s| s.is_host())
     }
 
+    /// Hosts publish their timeline. Guests follow only an agreed radio stream.
+    pub fn radio_sync(&self) -> bool {
+        self.with(|s| s.radio_sync())
+    }
+
     /// [`Session::kick`].
     pub fn kick(&self, id: u8, ban: bool) -> bool {
         self.with(|s| s.kick(id, ban))
@@ -3445,6 +3503,11 @@ impl Link {
     /// [design] A guest waits for a place only when the host selected it.
     pub fn guest_place_selected(&self) -> bool {
         self.with(|s| s.host_agreement.as_ref().is_some_and(|a| a.has(features::GUEST_PLACE)))
+    }
+
+    /// None while waiting for the host, including a reconnect. Keep existing holds until it answers.
+    pub fn guest_weapon_checks(&self) -> Option<bool> {
+        self.with(|s| s.host_agreement.as_ref().filter(|_| s.pending_welcome.is_none()).map(|a| a.has(features::WEAPON_CHECK)))
     }
 
     /// [`Session::send_reliable`].
@@ -4524,7 +4587,7 @@ mod tests {
     #[test]
     fn every_more_flag_is_a_bit_of_its_own() {
         // Two states on one bit are read as each other (a held block as a loading screen).
-        let bits = [more_flag::SWIMMING, more_flag::COMBAT, more_flag::NO_TRAVEL, more_flag::IN_MENU, more_flag::MELTDOWN, more_flag::BLOCKING];
+        let bits = [more_flag::SWIMMING, more_flag::COMBAT, more_flag::NO_TRAVEL, more_flag::IN_MENU, more_flag::MELTDOWN, more_flag::BLOCKING, more_flag::JOINING];
         let mut seen = 0u8;
         for b in bits {
             assert_eq!(b.count_ones(), 1, "{b:#04x} is one bit");
@@ -4532,7 +4595,7 @@ mod tests {
             seen |= b;
         }
         assert_eq!(more_flag::BLOCKING, 0x40, "BLOCKING stays on 0x40, leaving 0x20 for LOADING");
-        assert_eq!(seen & 0x80, 0, "0x80 remains unassigned");
+        assert_eq!(more_flag::JOINING, 0x80, "JOINING takes 0x80, the casino weapon check's");
     }
 
     #[test]
@@ -5763,8 +5826,8 @@ mod tests {
         clock += Duration::from_millis(10);
         host.tick(clock);
         let events = host.take_events();
-        assert!(events.contains(&Event::State { id: 1, state: state(5.0) }), "{events:?}");
-        assert!(!events.iter().any(|e| matches!(e, Event::State { id, state } if *id == 2 || state.feet[0] > 1000.0)), "{events:?}");
+        assert!(events.contains(&Event::State { id: 1, seq: 1001, state: state(5.0) }), "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, Event::State { id, state, .. } if *id == 2 || state.feet[0] > 1000.0)), "{events:?}");
         assert_eq!(host.bad_messages(1), 6, "{:?}", host.guard_stats());
         assert_eq!(host.bad_messages(2), 0);
         clock += Duration::from_millis(10);
@@ -5870,16 +5933,16 @@ mod tests {
         let (h, _) = pair(addr(1), addr(2));
         let mut s = Session::host_on(Box::new(h), Box::new(secret()));
         s.push_event(Event::Joined { id: 1, name: String::new() });
-        for i in 0..10_000 {
-            s.push_event(Event::State { id: 1, state: state(i as f32) });
+        for i in 0..10_000u32 {
+            s.push_event(Event::State { id: 1, seq: i, state: state(i as f32) });
             s.push_event(Event::Look { id: 1, look: vec![i as u8] });
         }
         assert_eq!(s.events.len(), 3);
-        assert_eq!(s.events[1], Event::State { id: 1, state: state(9_999.0) });
+        assert_eq!(s.events[1], Event::State { id: 1, seq: 9_999, state: state(9_999.0) });
         // After the player left and came back, a new state does not jump ahead of that.
         s.push_event(Event::Left(1));
-        s.push_event(Event::State { id: 1, state: state(1.0) });
-        assert_eq!(s.events.last(), Some(&Event::State { id: 1, state: state(1.0) }));
+        s.push_event(Event::State { id: 1, seq: 10_000, state: state(1.0) });
+        assert_eq!(s.events.last(), Some(&Event::State { id: 1, seq: 10_000, state: state(1.0) }));
         for _ in 0..EVENTS_MAX * 2 {
             s.push_event(Event::Lost(2));
         }
@@ -6023,7 +6086,7 @@ mod tests {
         observer.guest_handle(Msg::State { id: 2, seq: 5000, state: state(1.0) }, addr(1), now);
         observer.take_events();
         observer.guest_handle(Msg::State { id: 2, seq: 1, state: state(2.0) }, addr(1), now);
-        assert_eq!(observer.take_events(), vec![Event::State { id: 2, state: state(2.0) }]);
+        assert_eq!(observer.take_events(), vec![Event::State { id: 2, seq: 1, state: state(2.0) }]);
     }
 
     /// A guest whose packets stop is lost, not dropped, and gets its own id back when it
@@ -6050,7 +6113,7 @@ mod tests {
         let mut back = Session::join(&[addr], 0, secret(), "G0", token).unwrap();
         drop(a);
         back.set_state(state(2.0));
-        let seen = run(&mut [&mut host, &mut back], &mut clock, step, |seen| seen[0].contains(&Event::Back(id)) && seen[0].contains(&Event::State { id, state: state(2.0) }));
+        let seen = run(&mut [&mut host, &mut back], &mut clock, step, |seen| seen[0].contains(&Event::Back(id)) && seen[0].iter().any(|e| matches!(e, Event::State { id: i, state: s, .. } if *i == id && *s == state(2.0))));
         assert_eq!(back.id(), Some(id), "same slot");
         assert!(!seen[0].iter().any(|e| matches!(e, Event::Joined { .. })), "not a new guest: {:?}", seen[0]);
     }
@@ -6074,7 +6137,7 @@ mod tests {
         // The next run says Hello at once: the last run's slot is still held, not lost.
         let mut next = Session::join(&[addr], 0, secret(), "G0", token).unwrap();
         next.set_state(state(2.0));
-        let seen = run(&mut [&mut host, &mut next], &mut clock, step, |seen| seen[0].contains(&Event::State { id, state: state(2.0) }));
+        let seen = run(&mut [&mut host, &mut next], &mut clock, step, |seen| seen[0].iter().any(|e| matches!(e, Event::State { id: i, state: s, .. } if *i == id && *s == state(2.0))));
         assert_eq!(next.id(), Some(id), "the held slot");
         assert!(!seen[0].iter().any(|e| matches!(e, Event::Joined { .. } | Event::Lost(_))), "{:?}", seen[0]);
         assert!(seen[0].contains(&Event::Restarted { id }), "a new run, on a new local port: {:?}", seen[0]);

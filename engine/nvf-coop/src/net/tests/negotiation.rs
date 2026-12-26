@@ -9,6 +9,76 @@ fn voice(events: &[Event]) -> bool {
 }
 
 #[test]
+fn radio_actions_follow_each_links_agreement() {
+    use crate::action::{Action, ANYONE, AUDIO};
+    let radio = |from, blob| Action { game: AUDIO, from, table: 0, blob }.encode().unwrap();
+    let stations = radio(0, vec![4, 1, 0, 42, 0, 0, 0]);
+    let pipboy = radio(ANYONE, vec![3, 42, 0, 0, 0]);
+    let delivered = |events: &[Event], bytes: &[u8]| events.iter().any(|e| matches!(e, Event::Reliable { item, .. } if item.as_slice() == bytes));
+    for (host_has, guest_has, mismatch) in [(true, true, false), (false, true, false), (true, false, false), (true, true, true)] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut g = guest(&hub, 2);
+        if !host_has {
+            host.offer.without_radio_sync();
+        }
+        if !guest_has {
+            g.offer.without_radio_sync();
+        }
+        if mismatch {
+            g.offer.bump_revision(features::RADIO_SYNC);
+        }
+        let mut clock = Instant::now();
+        let step = Duration::from_millis(10);
+        run(&mut [&mut host, &mut g], &mut clock, step, |seen| welcomed(&seen[1]));
+        let agreed = host_has && guest_has && !mismatch;
+        assert_eq!(host.supports(addr(2), features::RADIO_SYNC), agreed);
+        assert_eq!(g.supports(addr(1), features::RADIO_SYNC), agreed);
+        assert!(host.send_reliable(None, stations.clone()));
+        assert_eq!(host.peers[0].rel.pending(), usize::from(agreed));
+        assert!(host.send_reliable(None, vec![1]));
+        let seen = run(&mut [&mut host, &mut g], &mut clock, step, |s| delivered(&s[1], &[1]));
+        assert_eq!(delivered(&seen[1], &stations), agreed);
+        assert_eq!(g.radio_sync(), agreed);
+        assert!(g.send_reliable(None, pipboy.clone()));
+        assert_eq!(g.rel.pending(), usize::from(agreed));
+        assert!(g.send_reliable(None, vec![2]));
+        let seen = run(&mut [&mut host, &mut g], &mut clock, step, |s| delivered(&s[0], &[2]));
+        assert_eq!(delivered(&seen[0], &pipboy), agreed);
+        if !agreed {
+            // Bypass both send gates. Ignore unsolicited items but acknowledge
+            // their sequence numbers so the following ordinary items arrive.
+            assert!(host.peers[0].rel.push(stations.clone()));
+            assert!(g.rel.push(pipboy.clone()));
+            assert!(host.send_reliable(None, vec![3]));
+            assert!(g.send_reliable(None, vec![4]));
+            let seen = run(&mut [&mut host, &mut g], &mut clock, step, |s| delivered(&s[0], &[4]) && delivered(&s[1], &[3]));
+            assert!(!delivered(&seen[1], &stations));
+            assert!(!delivered(&seen[0], &pipboy));
+        }
+    }
+}
+
+#[test]
+fn targeted_radio_relay_skips_only_the_unsupported_link() {
+    use crate::action::{Action, AUDIO};
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let mut a = guest(&hub, 2);
+    let mut b = guest(&hub, 3);
+    b.offer.without_radio_sync();
+    let mut clock = Instant::now();
+    run(&mut [&mut host, &mut a, &mut b], &mut clock, Duration::from_millis(10), |s| welcomed(&s[1]) && welcomed(&s[2]));
+    let relay = Action { game: AUDIO, from: 3, table: 0, blob: vec![3, 42, 0, 0, 0] }.encode().unwrap();
+    for id in [a.id().unwrap(), b.id().unwrap()] {
+        assert!(host.send_reliable(Some(id), relay.clone()));
+    }
+    for p in &host.peers {
+        assert_eq!(p.rel.pending(), usize::from(Some(p.id) == a.id()));
+    }
+}
+
+#[test]
 fn mixed_builds_share_state_and_only_send_negotiated_voice() {
     for (host_voice, guest_voice) in [(true, true), (false, true), (true, false)] {
         let hub = Hub::new();
@@ -383,6 +453,27 @@ fn spawn_only_travels_from_the_host_with_guest_place_selected() {
     }
 }
 
+/// #10059: a placed blast's angles go to the guest that agreed to them; the other one gets
+/// the same blast as an older build wrote it.
+#[test]
+fn a_placed_blasts_angles_go_only_to_the_guests_that_agreed_to_them() {
+    use crate::repl::{pack_blast, Blast};
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let (mut new, mut old) = (guest(&hub, 2), guest(&hub, 3));
+    old.offer.without_feature(features::BLAST_TURN);
+    let mut clock = Instant::now();
+    let welcomed = |events: &[Event]| events.iter().any(|e| matches!(e, Event::Welcomed(_)));
+    run(&mut [&mut host, &mut new, &mut old], &mut clock, Duration::from_millis(10), |seen| seen[1..].iter().all(|s| welcomed(s)));
+    let turned = Blast { explosion: 0x1234, pos: [1.0, 2.0, 3.0], look: Blast::OWN, turn: Some([0.0, 0.0, 0.5]) };
+    let plain = pack_blast(&Blast { turn: None, ..turned });
+    assert!(host.send_reliable(None, pack_blast(&turned)));
+    let got = |events: &[Event]| events.iter().find_map(|e| if let Event::Reliable { item, .. } = e { Some(item.clone()) } else { None });
+    let seen = run(&mut [&mut host, &mut new, &mut old], &mut clock, Duration::from_millis(10), |seen| seen[1..].iter().all(|s| got(s).is_some()));
+    assert_eq!(got(&seen[1]), Some(pack_blast(&turned)));
+    assert_eq!(got(&seen[2]), Some(plain));
+}
+
 #[test]
 fn incompatible_rules_and_cores_never_allocate_a_slot() {
     for (side, reason) in [(0, Mismatch::Required(100001)), (1, Mismatch::Required(100001)), (1, Mismatch::Core)] {
@@ -402,6 +493,90 @@ fn incompatible_rules_and_cores_never_allocate_a_slot() {
         assert_eq!(guest.id(), None);
         assert!(host.peers.is_empty() && host.take_events().is_empty());
     }
+}
+
+/// Read the bytes before a new receiver could hide a bad send from the test.
+fn next_state(session: &mut Session) -> PlayerState {
+    let mut buf = [0; 1500];
+    while let Some((n, _)) = session.transport.recv_from(&mut buf).unwrap() {
+        if let Some(Msg::State { state, .. }) = decode(&buf[..n]) {
+            return state;
+        }
+    }
+    panic!("expected a state packet");
+}
+
+#[test]
+fn mixed_weapon_check_builds_join_and_omit_joining() {
+    for (host_has_it, guest_has_it) in [(false, true), (true, false), (true, true)] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        if !host_has_it {
+            host.offer.without(WEAPON_CHECK_FEATURE);
+        } else if !guest_has_it {
+            guest.offer.without(WEAPON_CHECK_FEATURE);
+        } else {
+            guest.offer.bump_revision(WEAPON_CHECK_FEATURE);
+        }
+        let now = Instant::now();
+        guest.tick(now);
+        host.tick(now);
+        let joining = PlayerState { more: more_flag::JOINING | more_flag::IN_MENU, ..state(1.0) };
+        guest.set_state(joining);
+        guest.tick(now);
+        assert_eq!(guest.id(), Some(1));
+        assert!(!guest.supports_peer(0, WEAPON_CHECK_FEATURE));
+        assert!(!host.supports_peer(1, WEAPON_CHECK_FEATURE));
+        assert_eq!(next_state(&mut host).more, more_flag::IN_MENU);
+        // A peer that sets the bit anyway cannot influence the host's door checks.
+        host.handle(&encode(&Msg::State { id: 1, seq: 10, state: joining }), addr(2), now);
+        assert!(host.take_events().iter().any(|e| matches!(e, Event::State { id: 1, state, .. } if state.more == more_flag::IN_MENU)));
+        guest.handle(&encode(&Msg::State { id: 0, seq: 10, state: joining }), addr(1), now);
+        assert!(guest.take_events().iter().any(|e| matches!(e, Event::State { id: 0, state, .. } if state.more == more_flag::IN_MENU)));
+    }
+}
+
+#[test]
+fn only_the_agreeing_guest_gets_weapon_checks_and_only_the_host_sees_joining() {
+    use crate::repl::{pack_effects, Effect};
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let mut new = guest(&hub, 2);
+    let mut old = guest(&hub, 3);
+    old.offer.without(WEAPON_CHECK_FEATURE);
+    let mut now = Instant::now();
+    new.tick(now);
+    old.tick(now);
+    host.tick(now);
+    new.set_state(PlayerState { more: more_flag::JOINING, ..state(1.0) });
+    new.tick(now);
+    old.tick(now);
+    host.tick(now);
+    assert!(host.take_events().iter().any(|e| matches!(e, Event::State { id: 1, state, .. } if state.more == more_flag::JOINING)));
+    assert_eq!(next_state(&mut old).more, 0);
+
+    let checks = [
+        Effect::DoorCheck { container: 3, cell: 4 },
+        Effect::Checkpoint { cell: 4, container: 3, code: 40, except: 0, back: false },
+        Effect::Checkpoint { cell: 4, container: 3, code: -1, except: 0, back: true },
+    ];
+    let item = pack_effects(&checks, crate::rel::ITEM_MAX).remove(0);
+    assert!(host.send_reliable(None, item.clone()));
+    assert_eq!(host.peers[0].rel.pending(), 1);
+    assert_eq!(host.peers[1].rel.pending(), 0);
+    // Bypass the sender. An unsolicited check must not swallow the music beside it.
+    let music = Effect::Music { music: 7 };
+    let mut mixed = checks.to_vec();
+    mixed.push(music.clone());
+    assert!(host.peers[1].rel.push(pack_effects(&mixed, crate::rel::ITEM_MAX).remove(0)));
+    let seen = settle(&mut [&mut host, &mut new, &mut old], &mut now, Duration::from_millis(10));
+    assert!(seen[1].contains(&Event::Reliable { id: 0, item }));
+    let heard: Vec<_> = seen[2].iter().filter_map(|e| match e {
+        Event::Reliable { item, .. } => crate::repl::unpack_effects(item),
+        _ => None,
+    }).flatten().collect();
+    assert_eq!(heard, [music]);
 }
 
 #[test]

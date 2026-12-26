@@ -1589,8 +1589,8 @@ in `engine/nvf-play/src/pause.rs` (`row_note`, `AUTOMATIC_INPUT_NOTE`) and
 
 ### Match Hip-Fire Speed
 
-- On the page: Enter or a click: match dead-center pixel velocity while aiming using Monitor Distance 0% (scales with weapon and scope wheel zoom). Disables Aim Sensitivity.
-- In full: each device's own On/Off switch above Aim Sensitivity. When on, angular look while aiming scales by `tan(current_vfov / 2) / tan(base_vfov / 2)` (tracking iron sights, scopes, and `Wheel Zooms Scopes` notches) and greys out the Aim Sensitivity slider while preserving its percentage. Kept as "Mouse Aim Pixel Velocity Match" in [Controls] and "Stick Aim Pixel Velocity Match" in [Controller] of NVForever.ini.
+- On the page: Enter or a click: while you aim, the picture moves with the mouse (or the stick) as far as it does unzoomed, so a scope turns in smaller steps (Monitor Distance 0%, follows the zoom). Disables Aim Sensitivity.
+- In full: each device's own On/Off switch above Aim Sensitivity. When on, angular look while aiming scales by `tan(current_vfov / 2) / tan(base_vfov / 2)` (tracking iron sights, scopes, and `Wheel Zooms Scopes` notches; worth turning on if the mouse feels jumpy through a scope, #8269) and greys out the Aim Sensitivity slider while preserving its percentage. Kept as "Mouse Aim Pixel Velocity Match" in [Controls] and "Stick Aim Pixel Velocity Match" in [Controller] of NVForever.ini.
 
 ### Aim Sensitivity
 

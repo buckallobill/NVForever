@@ -1435,6 +1435,10 @@ All rules here are engine choices unless tagged otherwise. Layer 6 replaces the 
   (`fnv_actor::locomotion::clip_candidates`; a missing file falls back to `male\`).
   Children (`child\`) need the race's child flag, which the records reader does not take
   yet [open].
+- **A child's pace** (#9312) [design]: a person's, 85.3 and 344 units/s × Speed Mult × the
+  armour's share, whatever the race's or its own height; its clips are played faster to
+  match, as its drawn steps are shorter. No child's speed has been measured in the original
+  [open: observer check 9312-child-follower-far-behind].
 
 ### 8.4 Test aid `--actor-walk-test <speed>`
 

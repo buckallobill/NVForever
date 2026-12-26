@@ -590,11 +590,12 @@ End"#,
     assert_eq!(value(&restored, RAGDOLL_HITS), 0.0, "SetOnRagdollEventHandler is flushed on load");
     assert_eq!(value(&restored, LAMBDA_HITS), 0.0, "lambda JIP handlers are flushed on load");
 
-    // 4. Temporary `*_NumFiles` AuxVar clears on load (ext-save.md §7), while SetValueAlt base-form override survives.
+    // 4. The temporary `*_NumFiles` AuxVar set in the start menu lasts for the session
+    //    (jip-variable-stores.md §1, #9324), and so does the SetValueAlt base-form override.
     let num_files = restored
         .run_query("Begin Function {}\nSetFunctionValue (Player.AuxVarGetFlt \"*_NumFiles\")\nEnd\n", RunCtx::default())
         .unwrap();
-    assert_eq!(num_files, XVal::Num(0.0), "temporary *_NumFiles AuxVar does not carry across load");
+    assert_eq!(num_files, XVal::Num(42.0), "a temporary AuxVar set in the start menu is there after the load");
 
     let item_val = restored
         .run_query("Begin Function {}\nSetFunctionValue (GetValueAlt SessionTestItem)\nEnd\n", RunCtx::default())

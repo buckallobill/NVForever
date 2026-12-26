@@ -231,6 +231,7 @@ fn spawn_rig(
         )))
         .id();
     let uses = [PartUse {
+        shaped: Vec::new(),
         part,
         materials: vec![],
         layers: vec![],

@@ -780,6 +780,7 @@ mod tests {
         assert_eq!(check_effects(&[Effect::Lobby { rows: vec![("friendly-fire".into(), "1".into())] }]), Verdict::Drop(Reason::HostOnly), "a guest cannot set the party's lobby settings");
         assert_eq!(check_effects(&[Effect::Standing { shared: true, reps: vec![(0x0011_E662, [0.0, 0.0])] }]), Verdict::Drop(Reason::HostOnly), "a guest cannot set the party's faction standing");
         assert_eq!(check_effects(&[Effect::Summon { interior: 1, world: 0, pos: [0.0; 3], yaw: 0.0 }]), Verdict::Drop(Reason::HostOnly));
+        assert_eq!(check_effects(&[Effect::DoorCheck { container: 1, cell: 2 }]), Verdict::Drop(Reason::HostOnly), "a guest cannot disarm another at a door");
         // What a host's script shows or plays for one player alone is the host's to send.
         assert_eq!(check_effects(&[Effect::Shown { message: 0x0017_4AC6 }]), Verdict::Drop(Reason::HostOnly));
         assert_eq!(check_effects(&[Effect::Heard { sound: 0x0016_1FC6, system: false }]), Verdict::Drop(Reason::HostOnly));
@@ -804,7 +805,7 @@ mod tests {
     fn a_guests_blast_goes_off_near_it() {
         let now = Instant::now();
         let c = ctx(Kind::Item(kind::BLAST), Some(last(0, now)), now, Some(&Forms));
-        let at = |pos| Blast { explosion: 0x0001_540D, pos, look: Blast::OWN };
+        let at = |pos| Blast { explosion: 0x0001_540D, pos, look: Blast::OWN, turn: None };
         assert_eq!(check_blast(&c, &at([500.0, 0.0, 100.0])), Verdict::Accept);
         assert_eq!(check_blast(&c, &at([50_000.0, 0.0, 100.0])), refused(why::BLAST_REACH));
         assert_eq!(check_blast(&c, &at([20_000.0, 0.0, 100.0])), Verdict::Accept, "a long rocket flight is no one's fault");

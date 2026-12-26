@@ -276,7 +276,12 @@ speed boost to close the distance, faster than their top speed). A follower more
 the length of its way) goes faster than its own pace, by up to half again (`CATCH_UP_BOOST`), rising
 evenly over the next 1024 units (`CATCH_UP_SPAN`) [our choice]. The boost is worked out
 again at every update while it walks, so it eases off as the gap closes; nearer, in
-step with a moving target, the pace is the target's (Follow, above). The engine
+step with a moving target, the pace is the target's (Follow, above). A person whose way
+leads through a door with more than about 1,400 units to go beyond its distance so comes out of the
+door at 516 units/s (1.5 × 344), a child too (#9312; whether the original does this for
+people is observer check 9312-child-follower-far-behind). Log: the speed ends the `runs after`
+line, and `first second drawn after its way through a load door` (with `(a child)`) gives
+the clips and speeds it was drawn with. The engine
 plays the run clip faster to match (up to its 2.5 rate limit), so the feet do not slide.
 
 ### 5.2 Getting there

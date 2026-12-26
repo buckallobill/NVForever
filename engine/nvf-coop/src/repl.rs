@@ -621,6 +621,11 @@ pub struct Blast {
     pub pos: [f32; 3],
     /// How it is drawn: [`Blast::OWN`], [`Blast::HIDDEN`] or [`Blast::SURFACE`].
     pub look: u8,
+    /// The angles (x, y, z in radians) its model takes from the turned reference a script
+    /// placed it at (#10059). After the rest, and only when there are any: an item without
+    /// them is the one of older builds. Only peers that agreed to feature 10059 are sent
+    /// them ([`blast_without_turn`]).
+    pub turn: Option<[f32; 3]>,
 }
 
 impl Blast {
@@ -640,7 +645,16 @@ pub fn pack_blast(b: &Blast) -> Vec<u8> {
         out.extend_from_slice(&v.to_le_bytes());
     }
     out.push(b.look);
+    for v in b.turn.into_iter().flatten() {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
     out
+}
+
+/// `item` as a peer without feature 10059 reads it, when it is a blast with angles.
+pub(crate) fn blast_without_turn(item: &[u8]) -> Option<Vec<u8>> {
+    let b = unpack_blast(item)?;
+    b.turn.is_some().then(|| pack_blast(&Blast { turn: None, ..b }))
 }
 
 /// A [`kind::BLAST`] item (None: it does not parse, or a float is not finite).
@@ -650,7 +664,7 @@ pub fn unpack_blast(item: &[u8]) -> Option<Blast> {
         return None;
     }
     let mut r = Reader(rest);
-    let b = Blast { explosion: r.u32()?, pos: r.finite3()?, look: r.u8().filter(|l| *l <= Blast::SURFACE)? };
+    let b = Blast { explosion: r.u32()?, pos: r.finite3()?, look: r.u8().filter(|l| *l <= Blast::SURFACE)?, turn: if r.0.is_empty() { None } else { Some(r.finite3()?) } };
     r.0.is_empty().then_some(b)
 }
 
@@ -956,9 +970,14 @@ pub enum Effect {
     AnimReset { on: u32 },
     /// A checkpoint took the host's player's items of form type `code` (40: weapons) into
     /// `container`, all but those in form list `except` (0: none) (a Strip casino's
-    /// weapon check): each guest hands over its own the same; `back`: the container gave
-    /// them back to the host's player, and each guest gets its own back.
-    Checkpoint { container: u32, code: i32, except: u32, back: bool },
+    /// weapon check). Only guests that agreed to checks take part. `back` ends the party.
+    Checkpoint { cell: u32, container: u32, code: i32, except: u32, back: bool },
+    /// The host's verdict at a door: this guest was heard coming into interior `cell`, whose
+    /// weapon check keeps its takings in `container`, while the host's player was not there nor
+    /// on its way: the guest's game hands over its own weapons as that check's guard would
+    /// have it (its own Sneak picks the list). To that guest alone; a guest no longer in
+    /// `cell` when it arrives hands over nothing.
+    DoorCheck { container: u32, cell: u32 },
     /// A body part of `actor` went on the host (severed, or `exploded`): part `part` of
     /// body part data `data`, GetHitLocation's `location`, hit at `point` going `dir`;
     /// each guest takes it off and throws the same gore.
@@ -1037,12 +1056,18 @@ pub fn pack_effects(effects: &[Effect], max: usize) -> Vec<Vec<u8>> {
                 rec.push(5);
                 rec.extend_from_slice(&on.to_le_bytes());
             }
-            Effect::Checkpoint { container, code, except, back } => {
+            Effect::Checkpoint { cell, container, code, except, back } => {
                 rec.push(6);
+                rec.extend_from_slice(&cell.to_le_bytes());
                 rec.extend_from_slice(&container.to_le_bytes());
                 rec.extend_from_slice(&code.to_le_bytes());
                 rec.extend_from_slice(&except.to_le_bytes());
                 rec.push(u8::from(*back));
+            }
+            Effect::DoorCheck { container, cell } => {
+                rec.push(15);
+                rec.extend_from_slice(&container.to_le_bytes());
+                rec.extend_from_slice(&cell.to_le_bytes());
             }
             Effect::Shown { message } => {
                 rec.push(16);
@@ -1113,10 +1138,21 @@ pub fn pack_effects(effects: &[Effect], max: usize) -> Vec<Vec<u8>> {
     out
 }
 
+/// Keep unrelated effects in the same reliable item on a link without weapon checks.
+pub(crate) fn without_weapon_checks(item: Vec<u8>) -> Option<Vec<u8>> {
+    let mut effects = unpack_effects(&item)?;
+    let count = effects.len();
+    effects.retain(|e| !matches!(e, Effect::Checkpoint { .. } | Effect::DoorCheck { .. }));
+    if effects.len() == count {
+        return Some(item);
+    }
+    pack_effects(&effects, item.len()).pop()
+}
+
 /// The effects of a [`kind::EFFECTS`] item (None: it does not parse, or a float is not
 /// finite). Codes 9 and 10 are kept for the grass fire's effects, which this build does
 /// not read. Code 11 is the lobby settings, code 12 the extra-games choice, code 13 a
-/// companion and code 18 the shared faction standing.
+/// companion, code 15 a door check and code 18 the shared faction standing.
 pub fn unpack_effects(item: &[u8]) -> Option<Vec<Effect>> {
     let (&k, rest) = item.split_first()?;
     if k != kind::EFFECTS {
@@ -1132,11 +1168,12 @@ pub fn unpack_effects(item: &[u8]) -> Option<Vec<Effect>> {
             3 => Effect::Rules { friendly_fire: r.u8()? != 0 },
             4 => Effect::Anim { on: r.u32()?, group: r.u16()?, flag: r.u8()?, settled: r.u8()? != 0 },
             5 => Effect::AnimReset { on: r.u32()? },
-            6 => Effect::Checkpoint { container: r.u32()?, code: r.i32()?, except: r.u32()?, back: r.u8()? != 0 },
+            6 => Effect::Checkpoint { cell: r.u32()?, container: r.u32()?, code: r.i32()?, except: r.u32()?, back: r.u8()? != 0 },
             7 => Effect::Dismember { actor: r.u32()?, data: r.u32()?, part: r.u16()?, location: r.i32()?, exploded: r.u8()? != 0, point: r.finite3()?, dir: r.finite3()? },
             8 => Effect::Sync { serial: r.u32()?, done: r.u8()? != 0 },
             12 => Effect::Games { extra: r.u8()? != 0 },
             13 => Effect::HitCompanion { actor: r.u32()?, last: r.u8()? != 0 },
+            15 => Effect::DoorCheck { container: r.u32()?, cell: r.u32()? },
             18 => {
                 let shared = r.u8()? != 0;
                 let n = r.u8()? as usize;
@@ -1564,7 +1601,7 @@ mod tests {
 
     #[test]
     fn a_blast_round_trips_and_refuses_what_is_not_one() {
-        let b = Blast { explosion: 0x0001_540D, pos: [-12000.5, 300.0, 64.25], look: Blast::SURFACE };
+        let b = Blast { explosion: 0x0001_540D, pos: [-12000.5, 300.0, 64.25], look: Blast::SURFACE, turn: None };
         assert_eq!(unpack_blast(&pack_blast(&b)), Some(b));
         let mut bad = pack_blast(&b);
         bad.push(0);
@@ -1573,6 +1610,17 @@ mod tests {
         assert_eq!(unpack_blast(&pack_blast(&Blast { pos: [f32::NAN, 0.0, 0.0], ..b })), None, "not finite");
         assert_eq!(unpack_blast(&[kind::LOOSE, 0, 0, 0, 0]), None, "another kind");
         assert_eq!(unpack_blast(&pack_blast(&Blast { look: 3, ..b })), None, "a look there is not");
+        assert_eq!(blast_without_turn(&pack_blast(&b)), None, "nothing to leave out");
+        // A placed one's angles (#10059) come after what an older build wrote.
+        let turned = Blast { look: Blast::OWN, turn: Some([0.0, -0.25, 1.5]), ..b };
+        let item = pack_blast(&turned);
+        assert_eq!(unpack_blast(&item), Some(turned));
+        let old = pack_blast(&Blast { turn: None, ..turned });
+        assert_eq!(item[..old.len()], old[..]);
+        assert_eq!(blast_without_turn(&item), Some(old));
+        assert_eq!(unpack_blast(&item[..item.len() - 4]), None, "two angles of three");
+        assert_eq!(unpack_blast(&[&item[..], &[0]].concat()), None, "trailing bytes");
+        assert_eq!(unpack_blast(&pack_blast(&Blast { turn: Some([0.0, f32::NAN, 0.0]), ..b })), None, "not finite");
     }
 
     #[test]
@@ -1586,7 +1634,7 @@ mod tests {
         assert_eq!(unpack_impact(&pack_impact(&Impact { pos: [f32::NAN, 0.0, 0.0], ..i })), None, "not finite");
         assert_eq!(unpack_impact(&pack_impact(&Impact { normal: [0.0, 0.0, 3.0], ..i })), None, "a normal that is not a unit one");
         assert_eq!(unpack_impact(&pack_impact(&Impact { flags: 0x80, ..i })), None, "a flag there is not");
-        assert_eq!(unpack_impact(&pack_blast(&Blast { explosion: 1, pos: [0.0; 3], look: 0 })), None, "another kind");
+        assert_eq!(unpack_impact(&pack_blast(&Blast { explosion: 1, pos: [0.0; 3], look: 0, turn: None })), None, "another kind");
     }
 
     fn every_kind() -> Vec<Change> {
@@ -1870,8 +1918,9 @@ mod tests {
             Effect::Anim { on: 0x00AB_C002, group: 0x10, flag: 1, settled: false },
             Effect::Anim { on: 0xFF00_0001, group: 0x2A, flag: 0, settled: true },
             Effect::AnimReset { on: 0x0010_4C16 },
-            Effect::Checkpoint { container: 0x0012_795C, code: 40, except: 0x0012_9876, back: false },
-            Effect::Checkpoint { container: 0x0012_795C, code: -1, except: 0, back: true },
+            Effect::Checkpoint { cell: 0x10, container: 0x0012_795C, code: 40, except: 0x0012_9876, back: false },
+            Effect::Checkpoint { cell: 0x10, container: 0x0012_795C, code: -1, except: 0, back: true },
+            Effect::DoorCheck { container: 0x0012_7D84, cell: 0x0010_D2D4 },
             Effect::Dismember { actor: 0x0008_D74C, data: 0x0001_3F0B, part: 1, location: 1, exploded: true, point: [26574.0, -33489.0, 7043.0], dir: [0.0, -1.0, 0.0] },
             Effect::Sync { serial: 7, done: false },
             Effect::Sync { serial: 7, done: true },
@@ -1892,6 +1941,11 @@ mod tests {
         assert!(unpack_effects(&[kind::EFFECTS, 9, 0, 0, 0, 0]).is_none());
         assert!(unpack_effects(&[kind::EFFECTS, 10, 0, 0, 0, 0]).is_none());
         assert!(unpack_effects(&[kind::EFFECTS, 13, 0, 0, 0, 0]).is_none(), "truncated companion");
+        assert!(unpack_effects(&[kind::EFFECTS, 14, 0, 0, 0, 0]).is_none());
+        // The door verdict is its tag, the container and the cell, nine bytes; a short one does not parse.
+        let door = pack_effects(&[Effect::DoorCheck { container: 0x0012_7D84, cell: 0x0010_D2D4 }], 1100).remove(0);
+        assert_eq!(door, [kind::EFFECTS, 15, 0x84, 0x7D, 0x12, 0x00, 0xD4, 0xD2, 0x10, 0x00]);
+        assert!(unpack_effects(&[kind::EFFECTS, 15, 0, 0, 0, 0]).is_none());
     }
 
     #[test]

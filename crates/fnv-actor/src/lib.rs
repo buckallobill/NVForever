@@ -18,6 +18,8 @@
 //!   and blending between them
 //! - [`jump`]: an NPC's body in the air: when its jump loop and landing play, which clip
 //! - [`weapon`]: the weapon an actor draws, its stance clips and the draw cycle
+//! - [`clip_names`]: which of the game's clips a replacement file with a longer name stands
+//!   for
 //! - [`player_clips`]: which clips the player's body plays under direct control (moving,
 //!   sneaking, drawing, aiming and holstering a weapon), and the draw/holster sequence
 //! - [`first_person`]: what the player's first-person rig draws (arms and hands)
@@ -34,6 +36,7 @@
 
 pub mod anim_sounds;
 pub mod anims;
+pub mod clip_names;
 pub mod creator;
 pub mod facegen;
 pub mod first_person;

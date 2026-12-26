@@ -87,15 +87,34 @@ impl Decoder {
         Ok(Decoder { st })
     }
 
-    fn run(&mut self, packet: Option<&[u8]>, fec: bool) -> Result<[i16; FRAME], CodecError> {
+    fn decode_inner(st: &mut OpusDecoder, packet: Option<&[u8]>, fec: bool) -> Result<[i16; FRAME], CodecError> {
         let mut pcm = [0i16; FRAME];
         let res = match (packet, fec) {
-            (Some(p), false) => self.st.decode_i16(p, FRAME, &mut pcm),
-            (Some(p), true) => self.st.decode_fec_i16(p, FRAME, &mut pcm),
-            (None, _) => self.st.decode_i16(&[], FRAME, &mut pcm),
+            (Some(p), false) => st.decode_i16(p, FRAME, &mut pcm),
+            (Some(p), true) => st.decode_fec_i16(p, FRAME, &mut pcm),
+            (None, _) => st.decode_i16(&[], FRAME, &mut pcm),
         };
         res.map_err(|e| CodecError::Opus(opus_code(e)))?;
         Ok(pcm)
+    }
+
+    fn run_guarded(&mut self, f: impl FnOnce(&mut OpusDecoder) -> Result<[i16; FRAME], CodecError>) -> Result<[i16; FRAME], CodecError> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut self.st))) {
+            Ok(res) => res,
+            Err(_) => {
+                bevy::log::warn!("co-op voice: opus decoder panicked on peer packet; resetting decoder");
+                if let Ok(fresh) = OpusDecoder::new(RATE as i32, 1) {
+                    self.st = fresh;
+                } else {
+                    self.st.reset();
+                }
+                Err(CodecError::Opus(-3))
+            }
+        }
+    }
+
+    fn run(&mut self, packet: Option<&[u8]>, fec: bool) -> Result<[i16; FRAME], CodecError> {
+        self.run_guarded(|st| Self::decode_inner(st, packet, fec))
     }
 
     /// A received packet to its frame.
@@ -251,19 +270,39 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn decoder_recovers_cleanly_from_inner_panic() {
+        let mut d = Decoder::new().unwrap();
+        let err = d.run_guarded(|_| panic!("synthetic decoder panic")).unwrap_err();
+        assert_eq!(err, CodecError::Opus(-3));
+        // After resetting from the panic, subsequent valid peer frames still decode cleanly.
+        let mut last = [0i16; FRAME];
+        for p in &LEGACY_LIBOPUS_TONE_PACKETS[..6] {
+            last = d.decode(p).unwrap();
+        }
+        assert!(energy(&last) > 1000.0, "decoder kept working after panic reset");
+    }
+
+    fn fuzz_config() -> ProptestConfig {
+        let cases = std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(128);
+        ProptestConfig { cases, ..ProptestConfig::default() }
+    }
+
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(128))]
+        #![proptest_config(fuzz_config())]
 
         #[test]
         fn arbitrary_peer_packet_sequences_never_panic(
             ops in prop::collection::vec((0u8..3, prop::collection::vec(any::<u8>(), 0..=MAX_PACKET + 16)), 1..8)
         ) {
-            let mut d = Decoder::new().unwrap();
+            // Exercise the unguarded inner decoder directly so any internal opus-rs panic
+            // fails this property test rather than being masked by `run_guarded`.
+            let mut st = OpusDecoder::new(RATE as i32, 1).unwrap();
             for (kind, pkt) in ops {
                 match kind {
-                    0 => { let _ = d.decode(&pkt); }
-                    1 => { let _ = d.recover(&pkt); }
-                    _ => { let _ = d.conceal(); }
+                    0 => { let _ = Decoder::decode_inner(&mut st, Some(&pkt), false); }
+                    1 => { let _ = Decoder::decode_inner(&mut st, Some(&pkt), true); }
+                    _ => { let _ = Decoder::decode_inner(&mut st, None, false); }
                 }
             }
         }

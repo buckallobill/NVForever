@@ -235,3 +235,25 @@ the surface's, the audit's reading of the flag, and that the ground below stands
 the surface hit; a wall hit still gives the floor's normal]. Log at exit: `shot fx: N
 explosions turned to the ground under them, M upright` (smoke
 `explosion-ground-orientation`, `missile-explosion`).
+
+**Placed by a script** (`ref.PlaceAtMe <EXPL>`, #10059): the model takes the rotation of the
+reference it is placed at, as any other object placed that way does, and not the ground's
+normal [hypothesis: nothing documents it for explosions; one marker's angle fits only
+that]. The case: Megaton's explosion, seen from Tenpenny Tower's balcony.
+`fxmegatonnuke01.nif` is nearly flat, up to 12,000 units wide along x and mostly under
+4,000 along y; its marker `DemoNukeMarker` is turned 55.9° and the direction from the
+balcony to it is 55.8°, so the marker turns the cloud's face to the player [observed: TTW's
+records and the model, fnvtool]. "Always Uses World Orientation" still stands upright, with
+no turn [documented: the flag's name; hypothesis: that it also overrides the marker].
+
+- A reference with all three angles 0 has no rotation to give: its blast follows the
+  ground as before [design].
+- At the player only the heading counts, as for everything placed at it.
+- A blast of a hit, a mine, a charge or a destructible's stage has no such reference and
+  is unchanged. So is a co-op guest's quest weapon's, which the host places by itself (the
+  request carries a point only) [design].
+- Co-op: the angles go with the blast to the other games (optional wire feature 10059). A
+  game without the feature gets the blast without them and draws it upright, as before.
+
+Log: `shot fx: explosion <name> turned (x, y, z) deg as the reference it was placed at`
+(smoke `ttw-megaton-explosion-turn`; observer check 10059-placed-explosion-turn).
