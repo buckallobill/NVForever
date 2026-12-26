@@ -350,8 +350,13 @@ impl Phase2dState {
                     && self.guest_data.contains_key(&(b.owner.mod_id.to_string(), b.object.persist_id.clone())),
                 ObjectSpec::WorldRef { .. } => false,
             };
-            let resident = self.guest_positions.get(&token).map_or_else(
-                || b.spec.resident(home, space, ready), |&pos| home == space && ready(pos));
+            // A guest's copy of the host's mount is posed by the host and has no collider of its
+            // own: it is drawn wherever its rider is, with or without physics loaded there.
+            let resident = if self.guest_positions.contains_key(&token) {
+                home == space
+            } else {
+                b.spec.resident(home, space, ready)
+            };
             let wanted = (!self.coop_guest_mode || guest_mount) && !b.object.held && resident;
             let mut next = token;
             if b.loaded && (!wanted || b.replace) {

@@ -242,3 +242,30 @@ fn persistent_world_ref() {
         "42",
     );
 }
+
+#[test]
+fn a_hosts_mount_stays_on_a_guest_with_no_physics_under_it() {
+    let b = Phase2dBridge::new();
+    b.set_object_backend(Arc::new(TestBackend));
+    let own = owner("sample");
+    b.set_coop_guest_mode(true);
+    b.receive_object_data("sample".into(), "ride".into(), Some("host".into()));
+    let token = HandleToken::new(1).unwrap();
+    let spec = ObjectSpec::Mesh(MeshInstanceSpec {
+        asset: "assets/ride.glb".into(),
+        transform: MeshTransform { translation: [0.; 3], rotation: [0., 0., 0., 1.], scale: 1.0 },
+        tint: None,
+        visible: true,
+    });
+    b.lock().apply_command(
+        own.clone(),
+        Phase2dCommand::BindObject { token, persist_id: "ride".into(), data: None, spec },
+    );
+    b.lock().doors.configure(own, token, true, 4.0);
+    b.receive_mount_position(|key| key == "object:sample/ride", [30_000.0, 0.0, 0.0]);
+    let outside = SavedObjectSpace::Exterior(5);
+    b.lock().reconcile_objects(outside, |_| false);
+    assert!(b.lock().bindings[&token].loaded, "no physics there, still drawn");
+    b.lock().reconcile_objects(SavedObjectSpace::Interior(9), |_| false);
+    assert!(!b.lock().bindings[&token].loaded, "not in another space");
+}
