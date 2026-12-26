@@ -2666,7 +2666,8 @@ pub(crate) mod test_pads {
             if let Some((a, v)) = s.split_once('=') {
                 for b in [GamepadButton::LeftTrigger2, GamepadButton::RightTrigger2] {
                     if format!("{b:?}").eq_ignore_ascii_case(a.trim()) {
-                        return Some(Press::Trigger(b, v.trim().parse::<f32>().ok()?.clamp(0.0, 1.0)));
+                        let value = v.trim().parse::<f32>().ok().filter(|v| v.is_finite())?;
+                        return Some(Press::Trigger(b, value.clamp(0.0, 1.0)));
                     }
                 }
                 let axis = AXES.iter().copied().find(|x| format!("{x:?}").eq_ignore_ascii_case(a.trim()))?;
@@ -2772,6 +2773,7 @@ pub(crate) mod test_pads {
         assert!(parse("1,3:1:South").is_err(), "pad out of range");
         assert!(parse("1,3:0:Jump").is_err());
         assert!(parse("1,3:0:Tilt=1").is_err());
+        assert!(parse("1,3:0:LeftTrigger2=NaN").is_err());
         assert!(parse("1,3:0:South=0.5").is_err(), "only a trigger goes part of the way");
     }
 }
