@@ -11,6 +11,12 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 /// takes its payment for nothing. An answer nobody asked for is kept this long and [`TIMEOUT`].
 const RECEIPT_WAIT: Duration = Duration::from_secs(60);
 
+/// Whether this packet asks a guest for an exchange of the mod `id`.
+fn asks(wire: &CodemodWireMsg, id: &str) -> bool {
+    let CodemodWireMsg::Inventory(bytes) = wire else { return false };
+    matches!(Msg::decode(bytes), Some(Msg::Apply { owner, .. }) if owner == id)
+}
+
 struct Ticket {
     owner: String,
     peer: u32,
@@ -36,7 +42,7 @@ pub(super) struct Transactions {
 
 impl Transactions {
     /// A mod gone: nobody asks for its exchanges any more.
-    pub(super) fn retire(&mut self, owner: &str) {
+    fn retire(&mut self, owner: &str) {
         self.tickets.retain(|ticket, t| {
             if t.owner == owner && t.result.is_none() {
                 warn!("inventory ticket {ticket} mod={owner} gone before the answer, outcome unknown");
@@ -101,6 +107,12 @@ impl Phase3aInner {
         }
         self.transactions.guests.get(&peer).filter(|g| g.1.elapsed() < TIMEOUT)
             .ok_or_else(|| "waiting for inventory snapshot".into())
+    }
+
+    /// A mod gone: what it asked of a guest and is not sent yet stays unsent.
+    pub(super) fn retire_exchanges(&mut self, owner: &str) {
+        self.outbound.retain(|p| !asks(&p.wire, owner));
+        self.transactions.retire(owner);
     }
 
     pub(super) fn count_for(&self, owner: &str, peer: u32, item: u32) -> Result<i32, String> {
@@ -387,8 +399,20 @@ mod tests {
         let ticket = buy().unwrap();
         host.lock().transactions.retire("other");
         assert_eq!(host.exchange_status("test", ticket), Ok(false));
-        host.lock().transactions.retire("test");
+        // Only the part of the mod that asked takes its exchanges along, and the unsent ask.
+        use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
+        let retire = |tier, reason| host.apply_actions(&[Phase3aAction::Scope(ScopeEvent::OwnerRetired {
+            owner: OwnerScope::new(SessionEpoch(1), "test", InstanceGeneration(1), tier),
+            reason, targets: vec![], released: vec![],
+        })]);
+        let waits = || host.lock().outbound.iter().any(|p| asks(&p.wire, "test"));
+        retire(TierKind::Visual, fnv_codemod::RetireReason::VisualFault);
+        retire(TierKind::Motion, fnv_codemod::RetireReason::MotionFault);
+        assert_eq!(host.exchange_status("test", ticket), Ok(false));
+        assert!(waits());
+        retire(TierKind::Gameplay, fnv_codemod::RetireReason::Unload);
         assert!(host.exchange_status("test", ticket).is_err());
+        assert!(!waits());
         assert!(buy().is_ok());
     }
 

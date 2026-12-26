@@ -485,7 +485,6 @@ impl Phase3aInner {
     }
 
     fn retire_mod(&mut self, mod_id: &str) {
-        self.transactions.retire(mod_id);
         self.forget_unconfirmed(mod_id);
         let state_keys: Vec<_> = self
             .replicated_state
@@ -1516,6 +1515,11 @@ impl Phase3aHost for Phase3aBridge {
                         }
                     }
                     ScopeEvent::OwnerRetired { owner, .. } => {
+                        // The picture or motion part of a mod can go while the part that asked
+                        // for a payment still waits for the answer.
+                        if owner.tier == fnv_codemod::modifiers::TierKind::Gameplay {
+                            inner.retire_exchanges(&owner.mod_id);
+                        }
                         inner.retire_mod(&owner.mod_id);
                     }
                     ScopeEvent::LayersCleared { .. } => {}
