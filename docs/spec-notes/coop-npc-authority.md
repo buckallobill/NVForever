@@ -12,6 +12,18 @@ from the host's world, including placed actors. The guest ignores a pose until
 it has the actor's Look/Anim (`Slow`); because Look is forced on entry in the
 same tick, this only delays the first frame.
 
+[design] A placed actor that follows an enable parent can have its own flag
+off even while the host draws it. Keep the actor's poses when that flag arrives,
+including before the parent's update. The guest can then move it from its
+holding cell and let the parent decide when it appears. Keep the child's own
+flag for the world digest. Deletion and a disable on an actor that controls
+its own enable state still block old poses (#10016).
+
+[design] A placed actor based on a leveled list can receive a reliable
+placement before its first pose. When that placement changes in a loaded
+cell and the actor has no walker, hand it to the residents as a script move.
+An existing walker continues following the pose stream (#10016).
+
 [documented in `engine/nvforever/src/coop.rs` and `engine/nvforever/src/coop/replication.rs`]
 `NVF_COOP_NPC_TRACE` takes comma-separated hex reference IDs. It also logs the
 host's sent pose and the guest's horizontal drift from its newest host sample,
