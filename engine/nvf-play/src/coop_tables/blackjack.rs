@@ -449,7 +449,15 @@ impl BlackjackNet {
 
     /// The menu leaves its table.
     pub fn leave(&mut self) {
-        self.ask(Intent::Leave);
+        if let Some(t) = self.at {
+            // No seat was taken if the Arrive has not gone out yet: nothing to give up, and
+            // nothing more to send for this table.
+            if self.out.iter().any(|(tb, i)| *tb == t && matches!(i, Intent::Arrive { .. })) {
+                self.out.retain(|(tb, _)| *tb != t);
+            } else {
+                self.ask(Intent::Leave);
+            }
+        }
         self.detach();
     }
 
@@ -979,5 +987,13 @@ mod tests {
         host.app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs_f32(TURN_SECONDS + 1.0));
         link(&mut host, &mut [(1, &mut guest)]);
         assert_eq!(guest.view().unwrap().phase, Phase::Over, "the table stood for it");
+    }
+
+    #[test]
+    fn leaving_before_the_arrive_went_out_tells_nothing() {
+        let mut n = BlackjackNet::default();
+        n.arrive(T, 7, 5, 100, 200);
+        n.leave();
+        assert!(n.out.is_empty(), "{:?}", n.out);
     }
 }

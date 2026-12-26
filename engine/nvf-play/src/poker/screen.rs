@@ -133,7 +133,7 @@ pub fn choices(s: &Session) -> Vec<(String, PokerInput, bool)> {
         let can_all_in = legal.raise.is_some() || (legal.to_call > 0 && s.player().stack <= legal.to_call);
         out.push((format!("{} ALL IN", h(KeyCode::KeyA)), PokerInput::AllIn, turn && can_all_in));
         out.push((format!("{} FOLD", h(KeyCode::KeyF)), PokerInput::Fold, turn));
-    } else if s.ended.is_none() {
+    } else if s.ended.is_none() && s.coop.is_none() {
         out.push((format!("{} NEXT HAND", upper_unless_glyph(h(KeyCode::Space))), PokerInput::Next, s.leaving.is_none()));
     }
     out.push((format!("{} LEAVE", upper_unless_glyph(crate::pad::hint(&[KeyCode::Tab, KeyCode::Escape], at))), PokerInput::Exit, s.leaving.is_none()));

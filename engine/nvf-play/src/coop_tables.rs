@@ -15,6 +15,9 @@ use bevy::prelude::*;
 use std::collections::HashMap;
 
 pub mod blackjack;
+pub mod poker;
+pub mod roulette;
+pub mod slots;
 pub mod matches;
 pub use matches::*;
 
@@ -23,6 +26,13 @@ pub mod game {
     /// A blackjack table shared by the players at it (`crate::coop_tables::blackjack`;
     /// the table is the one in the world, its reference).
     pub const BLACKJACK: u8 = 1;
+    /// A roulette wheel shared by the players at it (`crate::coop_tables::roulette`).
+    pub const ROULETTE: u8 = 2;
+    /// The slot machines in use by the players (`crate::coop_tables::slots`; the table the
+    /// machine in the world).
+    pub const SLOTS: u8 = 3;
+    /// A poker table shared by the players at it (`crate::coop_tables::poker`).
+    pub const POKER: u8 = 6;
     /// A darts board (`crate::coop_tables::matches::DartsView`; the table the board).
     pub const DARTS: u8 = 20;
     /// A Five Finger Fillet knife (`FilletView`; the table the knife).
