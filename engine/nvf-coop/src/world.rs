@@ -55,8 +55,9 @@
 //!   pose finite and within [`DROP_REACH`] of the guest's feet) and its disarm requests.
 //!   Only the host can confirm a disarm, return an item or start a fuse.
 //! - **Effects**: a guest's effects item holds the syncing screen's ask
-//!   (`Effect::Sync { done: false }`) alone; any other effect is the host's only. The
-//!   ask's rate is the guard's (one per 5 seconds).
+//!   (`Effect::Sync { done: false }`) or the end of a loading screen (the same with serial
+//!   0) alone; any other effect is the host's only. The rates are the guard's (an ask per
+//!   5 seconds; loading screens' ends apart, a burst of 4, one a second).
 //! - **Digest**: at most [`DIGEST_REFS_MAX`] references an item.
 //! - **Revive**: `by` is the sender (the session takes the sender as the reviver either
 //!   way; one that names another is a bad message). Another guest's revive is the host
@@ -1010,6 +1011,27 @@ mod tests {
         assert_eq!(g.admit_item(1, &ask(1), now + Duration::from_secs(31)), Verdict::Accept);
         // Another guest has its own.
         assert_eq!(g.admit_item(2, &ask(1), now + Duration::from_secs(31)), Verdict::Accept);
+    }
+
+    /// A joining guest's loading screen ends and half a second later it asks for the host's
+    /// world: both reach the host, whichever came first and after several screens.
+    #[test]
+    fn a_loading_screens_end_does_not_use_up_the_syncing_ask() {
+        let now = Instant::now();
+        let mut g = guard(0, now);
+        let sync = |serial: u32| repl::pack_effects(&[Effect::Sync { serial, done: false }], 1100).remove(0);
+        let at = |s: f32| now + Duration::from_secs_f32(s);
+        // Its own save's screen, the trip beside the host, then the ask.
+        assert_eq!(g.admit_item(1, &sync(0), at(0.0)), Verdict::Accept);
+        assert_eq!(g.admit_item(1, &sync(0), at(2.5)), Verdict::Accept);
+        assert_eq!(g.admit_item(1, &sync(1), at(3.0)), Verdict::Accept);
+        // A door right after the ask.
+        assert_eq!(g.admit_item(1, &sync(0), at(4.0)), Verdict::Accept);
+        // The ask keeps its own cooldown, and the ends have a limit too.
+        assert_eq!(g.admit_item(1, &sync(2), at(5.0)), Verdict::Drop(Reason::Rate));
+        let passed = (0..100).filter(|_| g.admit_item(1, &sync(0), at(60.0)) == Verdict::Accept).count();
+        assert_eq!(passed, crate::guard::default_rate(Kind::LoadingEnded).unwrap().burst as usize);
+        assert_eq!(g.admit_item(1, &sync(3), at(60.0)), Verdict::Accept);
     }
 
     // ---- through the session -----------------------------------------------------
