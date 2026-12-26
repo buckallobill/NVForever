@@ -386,14 +386,6 @@ impl Phase2dState {
 }
 
 impl Phase2dBridge {
-    /// The third-person body follows its rig's first draw only while seated on that rig.
-    pub fn player_attached_to_rig(&self, owner: &OwnerScope, token: HandleToken) -> bool {
-        self.lock().attachments.live.values().any(|a| {
-            a.actor == PLAYER_REF && &a.owner == owner && a.exit.is_none()
-                && matches!(a.spec.anchor, ActorAnchor::Rig(id, _) if id == token)
-        })
-    }
-
     /// Visual seat in game space. `offset` gets the socket-space offset the player's `feet`
     /// stand at, not the one set last: a mod that moves its offset this frame has not moved
     /// the feet yet, and its pose is laid from them. It returns the offset to draw. Physics
