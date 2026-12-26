@@ -1426,13 +1426,11 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                 is_dead || n.has(npc_flag::KNOCKED) && phys.is_none_or(|p| !p.world.has_ragdoll(n.reference) || p.world.ragdoll_asleep(n.reference))
             }) {
                 vals.push(p.clone());
+            } else {
+                shadow.forget_pose(n.reference);
             }
-            // Life precedes Pose. A new life can rest in the very same pose.
-            let mut life_changed = false;
             for v in vals {
-                let changed = shadow.take(n.reference, &v);
-                life_changed |= changed && matches!(v, Value::Life { .. });
-                if changed || forced.contains(&n.reference) || (life_changed && matches!(v, Value::Pose { .. })) {
+                if shadow.take(n.reference, &v) || forced.contains(&n.reference) {
                     changes.push(Change { reference: n.reference, value: v });
                 }
             }
@@ -3081,7 +3079,10 @@ pub(super) fn corpses_in(
             let down = about.knocked_down(id);
             // The reliable stream can lead the first knockdown or trail an entire fall.
             // An unmatched pose must never be a starting pose for ragdoll::start.
-            if now - at >= acts::WAIT || (!down && heard.is_some_and(|h| !h.may_arrive_early())) {
+            // A second fall can need the next one-second compact resend.
+            // Keep its pose through jitter, still requiring a matching pelvis.
+            let wait = if down && heard.is_some_and(|h| !h.may_arrive_early()) { acts::STATE_LOST } else { acts::WAIT };
+            if now - at >= wait || (!down && heard.is_some_and(|h| !h.may_arrive_early())) {
                 continue;
             }
             if !down || heard.is_some_and(|h| !h.accepts(bones.first().and_then(Option::as_ref), now)) {
@@ -5243,6 +5244,25 @@ mod tests {
         tell_pose(&mut w, vec![Some(new)]);
         assert!(corpses_frame(&mut w, 0.1));
         assert_eq!(w.resource::<crate::ragdoll::Ragdolls>().rest[&BODY][0].unwrap().translation, new.at);
+    }
+
+    #[test]
+    fn a_second_pose_waits_for_the_periodic_confirmation() {
+        use nvf_coop::acts::Lie;
+        let (mut w, body) = guest_by_a_body(false, 1, -300.0);
+        w.insert_resource(nvf_play::script::ScriptState::over_plugins(&[]));
+        w.despawn(body);
+        let bone = pose_bone(&fnv_collide::Iso::IDENTITY);
+        let rest = Lie { pelvis: bone, chest: None, at_rest: true, face_up: None, left_up: None };
+        tell_down(&mut w, true);
+        tell_down(&mut w, false);
+        w.resource_mut::<Coop>().npcs.get_mut(&BODY).unwrap().acts.lies.told(&rest, 2, 0.0);
+        assert!(!corpses_frame(&mut w, 0.1));
+        tell_down(&mut w, true);
+        tell_pose(&mut w, vec![Some(bone)]);
+        assert!(!corpses_frame(&mut w, 0.9));
+        w.resource_mut::<Coop>().npcs.get_mut(&BODY).unwrap().acts.lies.told(&rest, 2, 1.2);
+        assert!(corpses_frame(&mut w, 0.2));
     }
 
     #[test]
