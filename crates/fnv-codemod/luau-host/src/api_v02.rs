@@ -1329,6 +1329,22 @@ fn install_input(lua: &Lua) -> Result<()> {
     )?;
     lib.set("pad_active", lua.create_function(|_, ()| Ok(pad_input::pad_active()))?)?;
     lib.set(
+        "pad_axis",
+        lua.create_function(|_, name: LuaString| {
+            use pad_input::PadAxisKind::*;
+            let axis = match text(&name)?.as_str() {
+                "left-x" => LeftX,
+                "left-y" => LeftY,
+                "right-x" => RightX,
+                "right-y" => RightY,
+                "left-trigger" => LeftTrigger,
+                "right-trigger" => RightTrigger,
+                _ => return Err(Error::runtime("unknown pad axis")),
+            };
+            Ok(pad_input::pad_axis(axis))
+        })?,
+    )?;
+    lib.set(
         "consume_control",
         lua.create_function(|lua, name: LuaString| {
             match input_camera::consume_control(&text(&name)?) {

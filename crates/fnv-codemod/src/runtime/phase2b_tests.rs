@@ -471,6 +471,10 @@ function on_init()
 end
 
 function on_event()
+    if input.pad_active() then
+        assert(input.pad_axis("left-trigger") == 0.25)
+        assert(input.pad_axis("right-trigger") == 0.75)
+    end
     storage.set("seen", tostring(input.pad_active()))
 end
 "#;
@@ -504,6 +508,7 @@ function-prefix = "PadActive_"
     let seen = [false, true].map(|active| {
         p2b.set_pad_snapshot(crate::phase2b::PadSnapshot {
             active,
+            axes: [0.0, 0.0, 0.0, 0.0, 0.25, 0.75],
             ..Default::default()
         });
         h.gameplay_stage(&mut game, Some(0.016));

@@ -638,6 +638,8 @@ declare input: {
     -- and "look-y" differ by device: the right stick, -1..1 with up positive, or the mouse's
     -- motion with down positive. False while the mod has no input (a menu, an unfocused window).
     pad_active: () -> boolean,
+    -- Dead-zoned sticks (up positive) and analog triggers (0..1).
+    pad_axis: (name: "left-x" | "left-y" | "right-x" | "right-y" | "left-trigger" | "right-trigger") -> number,
     -- For one frame: ask again every frame. Besides the game's controls, some names are no key:
     -- "gunfire" holds the player's shot (see hold_fire), "prompt" keeps the activation prompt
     -- off (the key still works), "crosshair" keeps the crosshair off
