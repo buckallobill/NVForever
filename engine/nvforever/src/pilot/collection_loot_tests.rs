@@ -3,14 +3,14 @@ use bevy::ecs::system::SystemState;
 use fnv_esm::raw::{write_subrecords, Subrecord};
 use fnv_game::trace::EventKind;
 
-const ITEM: FormId = FormId(0x800);
+pub(crate) const ITEM: FormId = FormId(0x800);
 const SCRIPT: FormId = FormId(0x801);
 const BODY: FormId = FormId(0x802);
-const CONTAINER: FormId = FormId(0x803);
-const QUEST: FormId = FormId(0x804);
+pub(crate) const CONTAINER: FormId = FormId(0x803);
+pub(crate) const QUEST: FormId = FormId(0x804);
 const QUEST_SCRIPT: FormId = FormId(0x808);
 const COLLECTIBLE: &str = "ModCollectionToken";
-const CELL: FormId = FormId(0x805);
+pub(crate) const CELL: FormId = FormId(0x805);
 const PLAYER: FormId = FormId::PLAYER_REF;
 
 fn sub(sig: [u8; 4], data: impl Into<Vec<u8>>) -> Subrecord {
@@ -48,7 +48,7 @@ fn group(label: [u8; 4], kind: u32, body: &[u8]) -> Vec<u8> {
     .concat()
 }
 
-fn loot_plugin() -> fnv_esm::Plugin {
+pub(crate) fn loot_plugin() -> fnv_esm::Plugin {
     let actor = FormId(0x806);
     let container = FormId(0x807);
     let header = record(

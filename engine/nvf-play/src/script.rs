@@ -1225,6 +1225,11 @@ impl Runtime {
         rt
     }
 
+    /// Identifies this runtime even when a new game starts with the same load order.
+    pub fn runtime_id(&self) -> u64 {
+        self.runtime_id
+    }
+
     /// Monotonic counter incremented when a save restore commits (unchanged on failed loads).
     pub fn session_epoch(&self) -> u64 {
         self.session_epoch

@@ -299,6 +299,7 @@ mod coop_replay_xp_data;
 mod coop_companions_reach;
 mod coop_sink_data;
 mod coop_story_gate;
+mod coop_story_items;
 mod coop_uniques;
 mod stand_in_on_death;
 mod story_guards;
