@@ -211,6 +211,11 @@ const RESTARTED: u32 = 200;
 /// A reliable frame of a stream this few behind the guest's is one late on the way (each
 /// Hello the host hears starts one more); any other number is a new stream [design].
 const EPOCHS_LATE: u16 = 8;
+/// How far apart two numbers of a running host's streams with a guest can be: it counts up by
+/// one for each Hello, at most 240 in a whole [`GRACE`], and a frame of an old stream can come
+/// late. A host game started again begins at a random number; about one in 32 of those falls
+/// this near the old one, either way, and is not told from a running host.
+const EPOCHS_SAME_RUN: u16 = 1024;
 /// Worn items sent with a state, at most.
 pub const MAX_WORN: usize = 10;
 
@@ -935,9 +940,14 @@ pub enum Event {
     /// a new stream from the host on a guest, id 0): what was sent on it before may be
     /// lost, so the layer above sends its whole state again.
     RelReset { id: u8 },
-    /// The host recognized a new run for guest `id` by a new token or a local
-    /// port handoff. The guest's counters start over.
+    /// The host recognized a new run for guest `id`: by a new token, by a local port handoff,
+    /// or by a known token whose states then count from the start, or that has no state yet.
+    /// The guest's counters start over. A known token coming back that counts on (the host
+    /// was silent a while) is not this: nothing of its was lost.
     Restarted { id: u8 },
+    /// The host's game started again (guests only): its stream with this guest has a number
+    /// a running host would not have come to. Before anything of the new stream.
+    HostNewRun,
     /// Some of the host's NPCs, as it draws them (guests only).
     Npcs(Vec<NpcState>),
     /// Player `id` hit something: on the host, guest `id`'s hit on its world (`by` 0);
@@ -1018,7 +1028,7 @@ impl Event {
         match self {
             Event::Welcomed(id) | Event::Lost(id) | Event::Back(id) | Event::Left(id) => Some(*id),
             Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } | Event::Restarted { id } | Event::CodemodUnreliable { id, .. } => Some(*id),
-            Event::Incompatible(_) | Event::JoinRejected(_) | Event::Refused | Event::HostLost | Event::HostRestarting | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
+            Event::Incompatible(_) | Event::JoinRejected(_) | Event::Refused | Event::HostLost | Event::HostRestarting | Event::HostNewRun | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
             Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::StoryWait(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::ReviveAnswered { .. } | Event::Actors { .. } | Event::Voice(_) | Event::ItemUse(_) | Event::Acts { .. } | Event::Sneak(_) | Event::Stealth(_) | Event::LockedOut { .. } | Event::OutCold(_) | Event::RewardEarly(_) => None,
         }
     }
@@ -1048,6 +1058,9 @@ struct Peer {
     token: u64,
     last_heard: Instant,
     last_seq: Option<u32>,
+    /// The newest state's number before its last Hello, until the next state (host only): a
+    /// game that started again counts from the start, one that only lost touch counts on.
+    seq_before: Option<u32>,
     lost: bool,
     look: Option<Vec<u8>>,
     /// Its name: the host's record of a guest's (its Hello), a guest's of another player's
@@ -1067,7 +1080,7 @@ struct Peer {
 
 impl Peer {
     fn new(id: u8, now: Instant) -> Self {
-        Self { agreed: None, id, addr: None, token: 0, last_heard: now, last_seq: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default(), block_hits: 0 }
+        Self { agreed: None, id, addr: None, token: 0, last_heard: now, last_seq: None, seq_before: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default(), block_hits: 0 }
     }
 
     /// Keep `look`; whether it is new.
@@ -1200,6 +1213,8 @@ pub struct Session {
     /// A guest's reliable stream with the host, and the host's number for it once heard.
     rel: Reliable,
     host_epoch: Option<u16>,
+    /// The host's number for the stream before a Welcome, until the new stream is heard.
+    host_epoch_before: Option<u16>,
     /// Bytes sent to and heard from each address (the perf lines), at most
     /// [`TRAFFIC_ADDRS`] addresses.
     sent: RefCell<HashMap<SocketAddr, u64>>,
@@ -1287,6 +1302,7 @@ impl Session {
             events_dropped: 0,
             rel: Reliable::new(),
             host_epoch: None,
+            host_epoch_before: None,
             sent: RefCell::new(HashMap::new()),
             heard: HashMap::new(),
             guard: Guard::default(),
@@ -2471,7 +2487,9 @@ impl Session {
                     p.addr = Some(from);
                     p.last_heard = now;
                     // A game started again counts its states from the start.
-                    p.last_seq = None;
+                    // Its next state tells whether it did, when the token does not.
+                    let before = p.last_seq.take().or(p.seq_before);
+                    p.seq_before = before.filter(|_| !restarted);
                     p.name = name;
                     let id = p.id;
                     // A Hello starts the reliable stream again (the guest may have started
@@ -2550,12 +2568,16 @@ impl Session {
                 let id = p.id;
                 let block_hits = p.block_hits;
                 let back = std::mem::take(&mut p.lost);
+                let new_run = p.seq_before.take().is_some_and(|s| s.checked_sub(seq).is_some_and(|d| d > RESTARTED));
                 let stale = p.last_seq.is_some_and(|s| !fresh(seq, s));
                 if !stale {
                     p.last_seq = Some(seq);
                 }
                 if back {
                     self.push_event(Event::Back(id));
+                }
+                if new_run {
+                    self.push_event(Event::Restarted { id });
                 }
                 if stale {
                     return;
@@ -2575,8 +2597,13 @@ impl Session {
                 };
                 p.last_heard = now;
                 let id = p.id;
+                // A game in its world always has a state to send.
+                let new_run = p.seq_before.take().is_some();
                 if std::mem::take(&mut p.lost) {
                     self.push_event(Event::Back(id));
+                }
+                if new_run {
+                    self.push_event(Event::Restarted { id });
                 }
             }
             Msg::Look { look, .. } => {
@@ -2767,7 +2794,8 @@ impl Session {
     fn hear_anew(&mut self) {
         // Before any stream was heard (the first Welcome), what is queued keeps (as the
         // first stream keeps it, `Msg::Rel`).
-        if self.host_epoch.take().is_some() {
+        if let Some(e) = self.host_epoch.take() {
+            self.host_epoch_before = Some(e);
             self.rel = Reliable::new();
         }
         // A host started again numbers its rounds from 1; its hits from a new random
@@ -3034,7 +3062,12 @@ impl Session {
                             // A host started again counts its NPCs' acts from the start.
                             self.acts_in.forget_npcs(now);
                         }
+                        let before = was.or(self.host_epoch_before);
+                        self.host_epoch_before = None;
                         self.host_epoch = Some(epoch);
+                        if before.is_some_and(|b| new_host_run(b, epoch)) {
+                            self.push_event(Event::HostNewRun);
+                        }
                         self.push_event(Event::RelReset { id: 0 });
                     }
                 }
@@ -3748,6 +3781,13 @@ impl Drop for Link {
 /// `a` is newer than `b`, allowing for the counter wrapping.
 fn newer(a: u32, b: u32) -> bool {
     a != b && a.wrapping_sub(b) < u32::MAX / 2
+}
+
+/// Whether the host's stream `epoch`, after `before`, is a host game started again: one still
+/// running counts up by one for each Hello it hears, and a frame of a stream before is only
+/// late, so the number is far from the last one both ways ([`EPOCHS_SAME_RUN`]).
+fn new_host_run(before: u16, epoch: u16) -> bool {
+    epoch.wrapping_sub(before) > EPOCHS_SAME_RUN && before.wrapping_sub(epoch) > EPOCHS_SAME_RUN
 }
 
 /// A state to take after `last`: newer, or so much older that its game started again
@@ -6218,6 +6258,78 @@ mod tests {
         let items: Vec<Vec<u8>> = seen[1].iter().filter_map(|e| if let Event::Reliable { item, .. } = e { Some(item.clone()) } else { None }).collect();
         assert_eq!(items, (0..5u8).map(|i| vec![2, i]).collect::<Vec<_>>(), "the new host's items, once and in order");
         assert!(seen[1].iter().any(|e| matches!(e, Event::RelReset { id: 0 })), "the guest starts the host's stream again");
+    }
+
+    /// The same with the host's game really gone and hosting again: the guest finds the new run
+    /// by the stream's number, ahead of the stream's items. A host that was only quiet for a
+    /// while is the same run.
+    #[test]
+    fn a_guest_tells_a_new_host_run_from_a_quiet_host() {
+        assert!(!new_host_run(9, 9) && !new_host_run(9, 10) && !new_host_run(u16::MAX, 2) && !new_host_run(9, 249), "it went on");
+        assert!(!new_host_run(9, 8) && !new_host_run(2, u16::MAX), "a late frame of the stream before");
+        for now in [5_000u16, 3] {
+            for behind in [9, 300, 1_000] {
+                assert!(!new_host_run(now, now.wrapping_sub(behind)), "a late frame {behind} streams behind {now}");
+            }
+            assert!(!new_host_run(now, now.wrapping_add(240)), "a Hello every half second of a whole wait");
+        }
+        assert!(new_host_run(9, 5_000) && new_host_run(5_000, 9) && new_host_run(9, 1_034) && new_host_run(1_034, 9));
+        for restart in [false, true] {
+            let (mut host, mut g, addr) = host_and(1);
+            let mut a = g.pop().unwrap();
+            let mut clock = Instant::now();
+            let step = Duration::from_millis(10);
+            run(&mut [&mut host, &mut a], &mut clock, step, |seen| welcomed(&seen[1]));
+            let id = a.id().unwrap();
+            assert!(host.send_reliable(Some(id), vec![1]));
+            run(&mut [&mut host, &mut a], &mut clock, step, |seen| seen[1].iter().any(|e| matches!(e, Event::Reliable { .. })));
+            clock += LOST_AFTER + Duration::from_secs(1);
+            a.tick(clock);
+            assert!(a.take_events().contains(&Event::HostLost));
+            if restart {
+                drop(host);
+                host = Session::host(addr.port(), secret()).unwrap();
+            }
+            // Two runs' random numbers can be near each other: this one's is not.
+            let old = a.host_epoch.unwrap();
+            run(&mut [&mut host, &mut a], &mut clock, step, |seen| seen[1].contains(&Event::HostBack));
+            if restart {
+                host.peers[0].epoch = old.wrapping_add(20_000);
+            }
+            assert!(host.send_reliable(Some(id), vec![2]));
+            let seen = run(&mut [&mut host, &mut a], &mut clock, step, |seen| seen[1].contains(&Event::Reliable { id: 0, item: vec![2] }));
+            let new = seen[1].iter().position(|e| *e == Event::HostNewRun);
+            let item = seen[1].iter().position(|e| *e == Event::Reliable { id: 0, item: vec![2] });
+            assert_eq!(new.is_some(), restart, "{:?}", seen[1]);
+            assert!(new.is_none() || new < item, "ahead of what the new run says");
+        }
+    }
+
+    /// A network guest keeps its key, so its token, over a restart of its game, and may come
+    /// from the same address: its states tell. One that only lost touch counts on; one that
+    /// started again counts from the start, or has no state yet.
+    #[test]
+    fn a_guests_states_tell_a_new_run_with_its_old_token() {
+        let (hub, mut host, a, mut clock) = host_with_raw_guest();
+        let raw = hub.endpoint(addr(2));
+        let Role::Guest { token, .. } = &a.role else { panic!("a guest") };
+        let hello = encode(&Msg::Hello { token: *token, lobby: 0, proof: a.admission.hello(), name: "A".into(), offer: Default::default() });
+        let mut say = |msgs: &[Vec<u8>]| {
+            for m in msgs {
+                raw.send_to(m, addr(1)).unwrap();
+            }
+            clock += Duration::from_millis(10);
+            host.tick(clock);
+            host.take_events().iter().filter(|e| matches!(e, Event::Restarted { id: 1 })).count()
+        };
+        let at = |seq| encode(&Msg::State { id: 1, seq, state: state(1.0) });
+        assert_eq!(say(&[at(5_000)]), 0);
+        assert_eq!(say(&[hello.clone(), at(5_001)]), 0, "it lost touch and counts on");
+        assert_eq!(say(&[hello.clone(), hello.clone(), at(1)]), 1, "a new run, told once");
+        assert_eq!(say(&[at(2)]), 0);
+        assert_eq!(say(&[at(6_000)]), 0);
+        assert_eq!(say(&[hello, encode(&Msg::Ping)]), 1, "a new run still choosing its save");
+        assert_eq!(say(&[at(1)]), 0, "already told");
     }
 
     /// A host link set quiet (its game restarting for a load, split screen's lobby) goes
