@@ -2760,13 +2760,36 @@ fn hit_view(h: &RelayedHit) -> HitView {
         critical: h.critical,
         power: h.power,
         limb: h.limb.map(|l| LimbView { condition: l.condition, health_percent: l.health_percent, damage: l.damage, points: l.points }),
-        flags: if h.more.sneak_attack { hit_flag::SNEAK } else { 0 },
+        flags: if h.more.sneak_attack { hit_flag::SNEAK } else { 0 }
+            | match h.more.gas {
+                Some(gas) if gas.spark => hit_flag::GAS | hit_flag::SPARK,
+                Some(_) => hit_flag::GAS,
+                None => 0,
+            },
         ammo: h.more.ammo.map_or(0, |a| a.0),
         blast: h.more.blast.map_or(0, |b| b.0),
         poison: h.more.poison.map_or(0, |p| p.0),
         // Both or neither: a point alone gives no push, a way alone no place on the body.
         at: h.more.hit_pos.zip(h.more.hit_dir.and_then(fnv_game::combat::unit_hit_dir)).map(|(point, dir)| HitAt { point, dir }),
     }
+}
+
+/// Whether a guest's hit is one to send to the host. `actor`: its target is an actor here;
+/// `kind`: what the target is here, when it is loaded; `destructible`: it has destruction
+/// stages.
+fn host_takes_hit(h: &RelayedHit, actor: bool, kind: Option<checks::ThingKind>, destructible: bool) -> bool {
+    if h.location != HitView::OBJECT {
+        // A shot that struck scenery is no hit on anyone: sent as one, the host refused
+        // it as a hit on a thing that takes no hits (the Ultra-Luxe's bar counter, 47
+        // times in one Beyond the Beef run, 2026-12-01 [observed]).
+        return actor || is_puppet(h.target.0);
+    }
+    // Nor is a shot into a static (a wall, a rock): the host takes object hits only
+    // on what can be moved, opened or used (`checks::hit`); 889 were refused in 55
+    // co-op pilot chains, 2026-12-01 [observed]. A car is a static by its record, and one
+    // the host damages (#5574). One this game made itself is not in the host's world.
+    let fixed = matches!(kind, Some(checks::ThingKind::Actor | checks::ThingKind::Other));
+    h.target.0 < GUEST_CREATED && (!fixed || destructible)
 }
 
 /// [`hit_view`] back.
@@ -2786,6 +2809,7 @@ fn relayed_hit(h: &HitView) -> RelayedHit {
             sneak_attack: h.flags & hit_flag::SNEAK != 0,
             hit_pos: h.at.map(|at| at.point),
             hit_dir: h.at.map(|at| at.dir),
+            gas: (h.flags & hit_flag::GAS != 0).then_some(nvf_play::combat::GasHit { spark: h.flags & hit_flag::SPARK != 0 }),
         },
     }
 }
@@ -3163,7 +3187,12 @@ fn take_events(
                 let verdict = match (sim.as_deref(), guest_at(coop, id)) {
                     (Some(sim), Some(g)) => {
                         let w = checks::SimWorld { sim, combat: combat.as_deref(), phys: phys.as_deref() };
-                        checks::hit(&w, &g, &hit_view(&h))
+                        let base = sim.base_of(h.target.0);
+                        let struck = checks::Struck {
+                            destructible: base.is_some_and(|b| rt.as_deref().is_some_and(|rt| rt.game.destruction(b).is_some())),
+                            blast: h.more.blast.and_then(|b| combat.as_deref()?.forms.explosions.get(&b)).map(|x| checks::BlastOf { damage: x.damage, radius: x.radius }),
+                        };
+                        checks::hit(&w, &g, &hit_view(&h), &struck)
                     }
                     _ => Err(nvf_coop::world::why::NO_STATE),
                 };
@@ -4496,6 +4525,7 @@ fn follow_npcs(
             if let Some(g) = game {
                 g.toggles.actors_ai_off = was;
                 g.coop_guest = false;
+                g.coop_host_destruction = false;
                 g.coop_disarms.clear();
                 g.world_logic_off = false;
                 g.coop_standing.host_reputation = None;
@@ -4647,19 +4677,13 @@ fn follow_npcs(
     }
     if let (Some(out), Some(link)) = (stats.relay.as_mut(), coop.link.as_ref()) {
         for h in out.drain(..) {
-            // A shot that struck scenery is no hit on anyone: sent as one, the host refused
-            // it as a hit on a thing that takes no hits (the Ultra-Luxe's bar counter, 47
-            // times in one Beyond the Beef run, 2026-12-01 [observed]).
-            let scenery = h.location != HitView::OBJECT && !is_puppet(h.target.0) && sim.as_deref().is_some_and(|s| !s.is_actor(h.target.0));
-            // Nor is a shot into a static (a wall, a rock): the host takes object hits only
-            // on what can be moved, opened or used (`checks::hit`); 889 were refused in 55
-            // co-op pilot chains, 2026-12-01 [observed].
-            let static_thing = h.location == HitView::OBJECT
-                && sim.as_deref().is_some_and(|s| {
-                    use checks::HostWorld as _;
-                    checks::SimWorld { sim: s, combat: None, phys: None }.thing(h.target.0).is_some_and(|t| matches!(t.kind, checks::ThingKind::Actor | checks::ThingKind::Other))
-                });
-            if scenery || static_thing {
+            let actor = sim.as_deref().is_none_or(|s| s.is_actor(h.target.0));
+            let kind = sim.as_deref().and_then(|s| {
+                use checks::HostWorld as _;
+                checks::SimWorld { sim: s, combat: None, phys: None }.thing(h.target.0).map(|t| t.kind)
+            });
+            let destructible = sim.as_deref().and_then(|s| s.base_of(h.target.0)).is_some_and(|b| g.destruction(b).is_some());
+            if !host_takes_hit(&h, actor, kind, destructible) {
                 continue;
             }
             info!("co-op: the host gets this game's hit on {} for {:.1}", h.target, h.dealt);
@@ -6114,6 +6138,24 @@ mod tests {
         assert!(puppet_fights(true, false, false, true, None, None));
         assert!(puppet_fights(true, false, false, false, Some(0.0), None));
         assert!(!puppet_fights(true, false, false, false, Some(AIM_AFTER_ATTACK), None));
+    }
+
+    /// #5574: a guest's hit on a car goes to the host, though its record is a static's; one
+    /// on a wall does not, nor one on what this game made itself.
+    #[test]
+    fn a_guests_hit_on_a_car_goes_to_the_host_and_one_on_a_wall_does_not() {
+        use checks::ThingKind;
+        let on = |target: u32, location: i32| relayed_hit(&HitView { target, dealt: 20.0, weapon: 7, location, critical: false, power: false, limb: None, flags: 0, ammo: 0, blast: 0, poison: 0, at: None });
+        let object = |target: u32| on(target, HitView::OBJECT);
+        assert!(host_takes_hit(&object(0x0013_DA2F), false, Some(ThingKind::Other), true), "a car");
+        assert!(!host_takes_hit(&object(0x0013_DA2F), false, Some(ThingKind::Other), false), "a wall");
+        assert!(host_takes_hit(&object(0x0013_DA2F), false, Some(ThingKind::Door), false));
+        assert!(host_takes_hit(&object(0xFF00_0801), false, Some(ThingKind::Other), true), "one the host made");
+        assert!(!host_takes_hit(&object(GUEST_CREATED + 1), false, Some(ThingKind::Other), true), "one made here");
+        // Not an object's hit: on an actor or another player alone.
+        assert!(host_takes_hit(&on(0x0010_4C80, 0), true, Some(ThingKind::Actor), false));
+        assert!(host_takes_hit(&on(PUPPET_REF + 1, 0), false, None, false));
+        assert!(!host_takes_hit(&on(0x0013_DA2F, HitView::NO_PART), false, Some(ThingKind::Other), false));
     }
 
     /// An empty Username joins as "Courier" (#7301): messages about a player name its character.
@@ -8111,9 +8153,10 @@ mod tests {
                 critical: true,
                 power: true,
                 limb: Some(limb),
-                more: HitMore { ammo: Some(FormId(0x210)), blast: Some(FormId(0x230)), poison: Some(FormId(0x220)), sneak_attack: true, hit_pos: Some([10.0, -20.5, 64.0]), hit_dir: Some([0.0, 1.0, 0.0]) },
+                more: HitMore { ammo: Some(FormId(0x210)), blast: Some(FormId(0x230)), poison: Some(FormId(0x220)), sneak_attack: true, hit_pos: Some([10.0, -20.5, 64.0]), hit_dir: Some([0.0, 1.0, 0.0]), gas: Some(nvf_play::combat::GasHit { spark: true }) },
             },
             RelayedHit { target: FormId(7), dealt: 0.0, weapon: None, location: -1, critical: false, power: false, limb: None, more: HitMore { blast: Some(FormId(0x230)), ..HitMore::default() } },
+            RelayedHit { target: FormId(7), dealt: 0.0, weapon: None, location: nvf_play::combat::OBJECT_LOCATION, critical: false, power: false, limb: None, more: HitMore { gas: Some(nvf_play::combat::GasHit { spark: false }), ..HitMore::default() } },
             RelayedHit { target: FormId(7), dealt: 0.0, weapon: None, location: -1, critical: false, power: false, limb: None, more: HitMore::default() },
         ] {
             let v = hit_view(&h);
