@@ -128,6 +128,10 @@ pub const FAMILY: u32 = 256;
 
 /// Negotiated optional text chat lane (`engine/nvf-coop/features/coop-chat.wire`).
 pub const CHAT_FEATURE: u32 = features::CHAT;
+/// Negotiated optional word of which character and which run a guest is
+/// (`engine/nvf-coop/features/peer-character.wire`): on every new stream of a guest that has
+/// it, an [`Event::Run`] comes once that guest's game is loaded.
+pub const CHARACTER_FEATURE: u32 = features::PEER_CHARACTER;
 /// Negotiated optional claimed-pose block on `Msg::State` (`engine/nvf-coop/features/rider-pose.wire`).
 pub const RIDER_POSE_FEATURE: u32 = features::RIDER_POSE;
 
@@ -1358,6 +1362,11 @@ pub enum Event {
     /// The host recognized a new run for guest `id` by a new token or a local
     /// port handoff. The guest's counters start over.
     Restarted { id: u8 },
+    /// Guest `id` said who it is on its new stream (host only, [`CHARACTER_FEATURE`]).
+    /// `new`: it is another game process than the one that last said so in this slot. A
+    /// guest that loads a save over a network comes back with its own token, which
+    /// [`Event::Restarted`] cannot tell from a connection that dropped.
+    Run { id: u8, new: bool },
     /// Some of the host's NPCs, as it draws them (guests only).
     Npcs(Vec<NpcState>),
     /// Player `id` hit something: on the host, guest `id`'s hit on its world (`by` 0);
@@ -1418,7 +1427,7 @@ impl Event {
     fn about(&self) -> Option<u8> {
         match self {
             Event::Welcomed(id) | Event::Lost(id) | Event::Back(id) | Event::Left(id) => Some(*id),
-            Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } | Event::Restarted { id } | Event::CodemodUnreliable { id, .. } => Some(*id),
+            Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } | Event::Restarted { id } | Event::Run { id, .. } | Event::CodemodUnreliable { id, .. } => Some(*id),
             Event::Incompatible(_) | Event::JoinRejected(_) | Event::Refused | Event::HostLost | Event::HostRestarting | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
             Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::ReviveAnswered { .. } | Event::Actors { .. } | Event::Voice(_) | Event::ItemUse(_) | Event::Acts { .. } => None,
         }
@@ -1457,6 +1466,9 @@ struct Peer {
     /// The host's reliable stream with this guest, and its number (host only).
     rel: Reliable,
     epoch: u16,
+    /// The run a guest last said it is, and whether it did on this stream (host only).
+    run: Option<u64>,
+    run_said: bool,
     /// The ids of a guest's newest hits, at most [`HITS_KEPT`] (host only).
     hits: VecDeque<u16>,
     /// A guest's unlocks, doors and revives lately (host only).
@@ -1468,7 +1480,7 @@ struct Peer {
 
 impl Peer {
     fn new(id: u8, now: Instant) -> Self {
-        Self { agreed: None, id, addr: None, token: 0, last_heard: now, last_seq: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default(), block_hits: 0 }
+        Self { agreed: None, id, addr: None, token: 0, last_heard: now, last_seq: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, run: None, run_said: false, hits: VecDeque::new(), copies: Copies::default(), block_hits: 0 }
     }
 
     /// Keep `look`; whether it is new.
@@ -1605,6 +1617,8 @@ pub struct Session {
     host_epoch: Option<u16>,
     /// A guest announces once per reliable stream, independently of quest sync.
     character_sent: bool,
+    /// Names this session to the host, unlike the token, which a loaded save keeps.
+    run: u64,
     /// Bytes sent to and heard from each address (the perf lines), at most
     /// [`TRAFFIC_ADDRS`] addresses.
     sent: RefCell<HashMap<SocketAddr, u64>>,
@@ -1689,6 +1703,7 @@ impl Session {
             rel: Reliable::new(),
             host_epoch: None,
             character_sent: false,
+            run: new_token(),
             sent: RefCell::new(HashMap::new()),
             heard: HashMap::new(),
             guard: Guard::default(),
@@ -1886,6 +1901,7 @@ impl Session {
         }
         let mut item = vec![crate::progress::kind::CHARACTER];
         item.extend_from_slice(&character().to_le_bytes());
+        item.extend_from_slice(&self.run.to_le_bytes());
         // A full queue leaves the announcement due next frame.
         self.character_sent = self.rel.push(item);
     }
@@ -2720,6 +2736,10 @@ impl Session {
                     // again, or lost what was on the way).
                     p.epoch = p.epoch.wrapping_add(1);
                     p.rel = Reliable::new();
+                    p.run_said = false;
+                    if restarted {
+                        p.run = None;
+                    }
                     // Its newest hits' ids are kept, so a late copy is not taken twice: a
                     // game started again numbers from a new random start, not likely
                     // among them [design].
@@ -2855,12 +2875,33 @@ impl Session {
                 }
                 p.last_heard = now;
                 let id = p.id;
-                let character_lane = p.agreed.as_ref().is_some_and(|a| a.has(features::PEER_CHARACTER));
+                let mut hears_run = p.agreed.as_ref().is_some_and(|a| a.has(features::PEER_CHARACTER)) && !p.run_said;
+                let last_run = p.run;
                 for item in p.rel.receive_at(frame, now) {
-                    // The guard records the id. No quest or spawn event reaches the game.
+                    // The guard records the character. No quest or spawn event reaches the game.
                     if item.first() == Some(&crate::progress::kind::CHARACTER) {
-                        if character_lane {
-                            let _ = self.guard.admit_item(id, &item, now);
+                        if hears_run {
+                            // The guard judges the character; what is not one and a run is cut short for it.
+                            let (character, run) = item.split_at(item.len().min(9));
+                            let Ok(run) = <[u8; 8]>::try_from(run).map(u64::from_le_bytes) else {
+                                let _ = self.guard.admit_item(id, &item[..1], now);
+                                continue;
+                            };
+                            let new = last_run.is_some_and(|last| last != run);
+                            if new {
+                                // Another character may come with it.
+                                self.guard.release_slot(id);
+                            }
+                            // The same run on one stream after another is not kept out by the rate:
+                            // it says so only once on each.
+                            let verdict = self.guard.admit_item(id, character, now);
+                            if verdict == Verdict::Accept || last_run == Some(run) && verdict == Verdict::Drop(Reason::Rate) {
+                                hears_run = false;
+                                if let Some(p) = self.peers.iter_mut().find(|p| p.id == id) {
+                                    (p.run, p.run_said) = (Some(run), true);
+                                }
+                                self.push_event(Event::Run { id, new });
+                            }
                         }
                         continue;
                     }

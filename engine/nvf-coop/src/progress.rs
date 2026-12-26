@@ -46,7 +46,8 @@ pub mod kind {
     pub const LEVEL: u8 = 0x35;
     /// Host to guest: a page of the host's story ([`crate::story`]).
     pub const STORY: u8 = 0x36;
-    /// Guest to host: just the character (little-endian u64), consumed by HostChecks.
+    /// Guest to host: its character and its run (little-endian u64s). The session keeps the
+    /// run (`net::Event::Run`); HostChecks judges the item cut after the character.
     pub const CHARACTER: u8 = 0x37;
     /// The range this module holds (0x38-0x3F not in use yet).
     pub const FIRST: u8 = 0x30;

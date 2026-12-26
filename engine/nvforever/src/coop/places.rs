@@ -102,6 +102,16 @@ impl Places {
             self.again.push(id);
         }
     }
+
+    /// The host: guest `id` said which character it is now. A place followed for another one
+    /// stays as it was kept: this one's steps are not that one's.
+    pub(super) fn is_character(&mut self, id: u8, character: Option<CharacterId>) {
+        if self.follow.get(&id).is_some_and(|f| Some(f.character) != character) {
+            self.follow.remove(&id);
+            self.again.retain(|&g| g != id);
+        }
+        self.asks.retain(|&(g, asked, _)| g != id || Some(asked) == character);
+    }
 }
 
 /// What the host answered a joining guest.
@@ -272,7 +282,8 @@ pub(super) fn host_places(coop: &mut Coop, g: &mut fnv_game::Game, sim: Option<&
         .peers
         .iter()
         .map(|(&id, q)| match q.samples.back() {
-            Some((_, s)) => Seen { id, heard: !q.lost, place: s.place, feet: s.feet, yaw: s.yaw },
+            // Nor from one that has not said yet which character it is.
+            Some((_, s)) => Seen { id, heard: !q.lost && !coop.progress.awaiting_run.contains(&id), place: s.place, feet: s.feet, yaw: s.yaw },
             // Connected, nothing heard yet: kept as followed, never recorded from.
             None => Seen { id, heard: false, place: Place::Exterior(0), feet: [0.0; 3], yaw: 0.0 },
         })
@@ -411,6 +422,29 @@ mod tests {
         assert_eq!(saved.get(77), Some(kept));
         host_step(&mut pl, &mut saved, &[seen(1, HOUSE, 55.0)], host, &ok, 66.0);
         assert_eq!(saved.get(77).map(|s| s.feet), Some([55.0, 0.0, 10.0]));
+    }
+
+    #[test]
+    fn another_characters_steps_are_not_kept_as_the_last_ones() {
+        let (mut pl, mut saved) = (Places::default(), SavedPlaces::default());
+        let host = Some((HOUSE, [0.0, 0.0, 0.0]));
+        pl.asks.push((1, 77, true));
+        host_step(&mut pl, &mut saved, &[seen(1, HOUSE, 40.0)], host, &ok, 0.0);
+        let kept = saved.get(77).expect("kept in the house");
+        // The same connection comes back with another character and makes no choice.
+        pl.started_again(1);
+        pl.is_character(1, Some(78));
+        host_step(&mut pl, &mut saved, &[seen(1, STRIP, 5000.0)], host, &ok, 100.0);
+        host_step(&mut pl, &mut saved, &[seen(1, STRIP, 5000.0)], host, &ok, 200.0);
+        assert_eq!((saved.get(77), saved.get(78)), (Some(kept), None));
+        // With one it is kept as itself, and saying so again changes nothing.
+        pl.asks.push((1, 78, true));
+        pl.is_character(1, Some(78));
+        host_step(&mut pl, &mut saved, &[seen(1, HOUSE, 9.0)], host, &ok, 201.0);
+        pl.is_character(1, Some(78));
+        host_step(&mut pl, &mut saved, &[seen(1, HOUSE, 12.0)], host, &ok, 202.0);
+        assert_eq!(saved.get(78).map(|s| s.feet[0]), Some(12.0));
+        assert_eq!(saved.get(77), Some(kept));
     }
 
     #[test]

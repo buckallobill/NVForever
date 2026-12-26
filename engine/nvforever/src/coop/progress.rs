@@ -48,6 +48,9 @@ pub(super) struct Shared {
     quest_untold: Option<Option<HostQuest>>,
     /// Guests' places kept in the host's save and given back on joining (`super::places`).
     pub(super) places: super::places::Places,
+    /// The host: guests on a new stream that have not said yet which run they are. No trip or
+    /// trunk grant is told again to them, and their character is not known.
+    pub(super) awaiting_run: std::collections::BTreeSet<u8>,
 }
 
 impl Shared {
@@ -286,9 +289,14 @@ pub(super) fn progress(
     p.connected = coop.peers.iter().filter(|(_, q)| !q.lost).map(|(id, _)| *id).collect();
     p.peer_characters.clear();
     if role == Role::Host {
-        for &id in &p.connected {
+        for &id in p.connected.iter().filter(|&id| !coop.progress.awaiting_run.contains(id)) {
             if let Some(character) = coop.progress.checks.character(id) {
                 p.peer_characters.insert(id, character);
+                // The last character's sharing is not this one's: it sends its own choice.
+                if p.joint_peers.get(&id).is_some_and(|&(shares, _)| shares != character) {
+                    p.joint_peers.remove(&id);
+                    p.joint_sat_out.remove(&id);
+                }
             }
         }
     }
@@ -301,6 +309,13 @@ pub(super) fn progress(
     let names: Vec<(u8, String)> = coop.peers.iter().map(|(id, q)| (*id, q.shown_name(*id))).collect();
     p.peer_names.extend(names);
     let now = std::time::Instant::now();
+    // Who this guest is goes before its join choice, and not while the player is deciding.
+    let decided = !main_menu.as_deref().is_some_and(|m| m.open) || p.outbox.iter().any(|o| matches!(o, Out::JointChoice { .. }));
+    if let (Role::Guest, true, Some(link), Some(rt)) =
+        (role, decided, coop.link.as_ref(), script.as_deref_mut().and_then(|s| s.rt.as_mut()))
+    {
+        link.announce_character(|| rt.game.ensure_character_id());
+    }
     take_heard(coop, p, now);
     send_out(coop, p);
     let g = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &mut rt.game);
@@ -317,10 +332,6 @@ pub(super) fn progress(
             }
         }
         Role::Guest => {
-            // No implicit quest answer or spawn request while the player is deciding.
-            if let Some(link) = coop.link.as_ref().filter(|_| !main_menu.as_deref().is_some_and(|m| m.open)) {
-                link.announce_character(|| g.ensure_character_id());
-            }
             // The host's quest messages, once this game's scripts are there to name them.
             if let Some(told) = coop.progress.quest_untold.take() {
                 let new = coop.progress.host_quest.as_ref();

@@ -1260,9 +1260,30 @@ impl Coop {
         }
     }
 
+    /// The references a guest rides by here: its puppet's and its actor's.
+    fn rider_actors(&self, id: u8) -> [u32; 2] {
+        let puppet = PUPPET_REF + u32::from(id);
+        [puppet, self.peers.get(&id).map_or(puppet, |p| p.reference(id))]
+    }
+
+    /// The guest (its id and actors) that a new game process stands for from this event on,
+    /// so that what the last one rode and was owed goes. `left`: who left since the last look.
+    fn next_run(&self, e: &Event, left: &mut BTreeMap<u8, [u32; 2]>) -> Option<(u8, [u32; 2])> {
+        match *e {
+            Event::Restarted { id } | Event::Run { id, new: true } => Some((id, self.rider_actors(id))),
+            Event::Left(id) => {
+                left.insert(id, self.rider_actors(id));
+                None
+            }
+            // The slot was never seen empty: no roster says that its last guest is gone.
+            Event::Joined { id, .. } => left.remove(&id).map(|actors| (id, actors)),
+            _ => None,
+        }
+    }
+
     /// A new process has to board again, even when the roster slot stayed live.
     fn restart_vehicle_peer(
-        &mut self, id: u8, tables: Option<&mut nvf_play::coop_tables::Tables>,
+        &mut self, (id, actors): (u8, [u32; 2]), tables: Option<&mut nvf_play::coop_tables::Tables>,
         passengers: Option<&mut crate::vehicle_passengers::VehiclePassengersState>,
         bridge: Option<&nvf_play::codemod_p2d::Phase2dBridge>,
         ride: Option<&mut nvf_play::codemod_ride::RideToggle>,
@@ -1275,8 +1296,6 @@ impl Coop {
             t.actions_in.retain(|&(from, _, g, _)| from != id || !vehicle(g));
             t.actions_out.retain(|&(to, g, _)| to != u32::from(id) || !vehicle(g));
         }
-        let puppet = PUPPET_REF + u32::from(id);
-        let actors = [puppet, self.peers.get(&id).map_or(puppet, |p| p.reference(id))];
         if let Some(p) = passengers {
             p.forget_rider(id, actors);
         }
@@ -3003,9 +3022,28 @@ fn take_events(
     let is_host = link.is_host();
     let mut notes = Vec::new();
     let mut refusal: Option<nvf_coop::join_error::JoinError> = None;
+    // The guests that will say which run they are on a new stream ([`Event::Run`]).
+    let says_run: Vec<u8> = if is_host {
+        (1..=net::MAX_GUESTS as u8).filter(|&id| link.supports_peer(id, net::CHARACTER_FEATURE)).collect()
+    } else {
+        Vec::new()
+    };
+    let mut left = BTreeMap::new();
     for e in link.events() {
         if let Some(id) = guest_started_over(&e, is_host) {
             forget_player(&coop.social_open, id);
+        }
+        if let Some(rider) = is_host.then(|| coop.next_run(&e, &mut left)).flatten() {
+            coop.restart_vehicle_peer(
+                rider, tables.as_deref_mut(), passengers.as_deref_mut(),
+                bridge.as_deref(), ride.as_deref_mut(),
+            );
+            if let Some(t) = tables.as_deref_mut() {
+                t.crossings.forget(rider.0);
+            }
+            if let (Some(v), Some(b), Some(s)) = (vehicles.as_deref_mut(), bridge.as_deref(), sim.as_deref_mut()) {
+                v.guest_restarted(rider.0, b, s);
+            }
         }
         match e {
             Event::Welcomed(id) => {
@@ -3038,18 +3076,18 @@ fn take_events(
             // (A guest's restart: `guest_started_over` forgot its sessions above.)
             Event::Restarted { id } => {
                 coop.restart_peer(id, &mut fighters);
-                if is_host {
-                    coop.restart_vehicle_peer(
-                        id, tables.as_deref_mut(), passengers.as_deref_mut(),
-                        bridge.as_deref(), ride.as_deref_mut(),
-                    );
-                    if let Some(t) = tables.as_deref_mut() {
-                        t.crossings.forget(id);
-                    }
-                    if let (Some(v), Some(b), Some(s)) = (vehicles.as_deref_mut(), bridge.as_deref(), sim.as_deref_mut()) {
-                        v.guest_restarted(id, b, s);
-                    }
+            }
+            // Its game is loaded and says who it is. The same run takes up what it missed;
+            // what another run had went above.
+            Event::Run { id, new } => {
+                coop.progress.awaiting_run.remove(&id);
+                if new {
+                    info!("co-op: {} is a game started again", label(id, &coop.peers.get(&id).map_or(String::new(), |p| p.name.clone())));
+                } else if let (Some(v), Some(t)) = (vehicles.as_deref(), tables.as_deref_mut()) {
+                    v.replay_grants(id, t);
                 }
+                let character = coop.progress.checks.character(id);
+                coop.progress.places.is_character(id, character);
             }
             Event::Joined { id, name } => {
                 let p = coop.peers.entry(id).or_default();
@@ -3148,6 +3186,7 @@ fn take_events(
                 }
             }
             Event::Left(id) => {
+                coop.progress.awaiting_run.remove(&id);
                 if let Some(t) = tables.as_deref_mut() {
                     t.crossings.forget(id);
                 }
@@ -3500,7 +3539,10 @@ fn take_events(
                     coop.codemod.rel_resets.push(*id);
                     // A guest's game started again in its slot: its place waits (places.rs).
                     if is_host {
-                        if let (Some(v), Some(t)) = (vehicles.as_deref(), tables.as_deref_mut()) {
+                        if says_run.contains(id) {
+                            // Its old game or another one: what waits for it waits for its word.
+                            coop.progress.awaiting_run.insert(*id);
+                        } else if let (Some(v), Some(t)) = (vehicles.as_deref(), tables.as_deref_mut()) {
                             v.replay_grants(*id, t);
                         }
                         coop.progress.places.started_again(*id);
@@ -6259,12 +6301,33 @@ mod tests {
             coop.actions_in.push((id, action.encode().unwrap()));
             tables.actions_in.push((id, 0, game::VEHICLE_SEATS, blob));
         }
-        coop.restart_vehicle_peer(1, Some(&mut tables), Some(&mut seats), None, Some(&mut ride));
+        let rider = (1, coop.rider_actors(1));
+        coop.restart_vehicle_peer(rider, Some(&mut tables), Some(&mut seats), None, Some(&mut ride));
         assert!(coop.peers.contains_key(&1));
         assert!(!seats.has_a_seat(1) && seats.has_a_seat(2));
         assert_eq!(ride.pillion(Entity::PLACEHOLDER), None);
         assert_eq!(coop.actions_in.iter().map(|a| a.0).collect::<Vec<_>>(), [2]);
         assert_eq!(tables.take_actions(game::VEHICLE_SEATS).iter().map(|a| a.0).collect::<Vec<_>>(), [2]);
+    }
+
+    #[test]
+    fn a_new_run_is_told_from_a_dropped_link_and_from_a_slot_refilled_at_once() {
+        let mut coop = Coop::new(String::new());
+        coop.peers.entry(1).or_default().actor = Some(FormId(99));
+        let old = (1, [PUPPET_REF + 1, 99]);
+        let mut left = BTreeMap::new();
+        let joined = |id| Event::Joined { id, name: String::new() };
+        assert_eq!(coop.next_run(&Event::RelReset { id: 1 }, &mut left), None);
+        assert_eq!(coop.next_run(&Event::Run { id: 1, new: false }, &mut left), None);
+        assert_eq!(coop.next_run(&Event::Run { id: 1, new: true }, &mut left), Some(old));
+        assert_eq!(coop.next_run(&Event::Restarted { id: 1 }, &mut left), Some(old));
+        assert_eq!(coop.next_run(&joined(1), &mut left), None, "nobody was there");
+        // It leaves and another guest takes its slot before the next look.
+        assert_eq!(coop.next_run(&Event::Left(1), &mut left), None);
+        coop.peers.remove(&1);
+        assert_eq!(coop.next_run(&joined(2), &mut left), None);
+        assert_eq!(coop.next_run(&joined(1), &mut left), Some(old), "the actor of the one that left");
+        assert_eq!(coop.next_run(&joined(1), &mut left), None);
     }
 
     #[test]

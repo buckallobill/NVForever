@@ -217,6 +217,70 @@ fn character_is_optional_and_reannounced_on_a_new_stream() {
     }
 }
 
+/// A guest that loads a save comes back with its token, as one whose link dropped does. Its
+/// run tells them apart, and only another run may be another character.
+#[test]
+fn a_known_token_with_another_run_may_bring_another_character() {
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let checks = crate::progress::HostChecks::default();
+    for (kind, rule) in checks.rules() {
+        host.add_rule(kind, rule);
+    }
+    let mut clock = Instant::now();
+    let mut first = guest(&hub, 2);
+    let runs = |seen: &[Event]| seen.iter().filter_map(|e| if let Event::Run { id: 1, new } = e { Some(*new) } else { None }).collect::<Vec<_>>();
+    let said = |host: &mut Session, guest: &mut Session, clock: &mut Instant, character: u64| {
+        let seen = run(&mut [host, guest], clock, Duration::from_millis(10), |seen| {
+            seen[0].iter().any(|e| matches!(e, Event::Run { .. }))
+        });
+        assert_eq!(checks.character(1), Some(character));
+        assert!(!seen[0].iter().any(|e| matches!(e, Event::Restarted { .. })));
+        runs(&seen[0])
+    };
+    first.tick(clock);
+    host.tick(clock);
+    first.tick(clock);
+    first.announce_character(|| 42);
+    assert_eq!(said(&mut host, &mut first, &mut clock, 42), [false]);
+    // The same process says Hello again, and again at once.
+    let Role::Guest { token, .. } = &first.role else { panic!("a guest") };
+    let hello = encode(&Msg::Hello { token: *token, lobby: 0, proof: first.admission.hello(), name: "Guest".into(), offer: first.offer.clone() });
+    for _ in 0..3 {
+        first.sock_send(&hello, addr(1));
+        clock += Duration::from_millis(10);
+        host.tick(clock);
+        first.tick(clock);
+        assert!(host.take_events().contains(&Event::RelReset { id: 1 }));
+        first.announce_character(|| 42);
+        assert_eq!(said(&mut host, &mut first, &mut clock, 42), [false]);
+    }
+    // Another process with the same token, which did not say goodbye.
+    let mut second = Session::join_on(Box::new(hub.endpoint(addr(3))), Box::new(secret()), &[addr(1)], 0, "Guest", 2);
+    second.tick(clock);
+    host.tick(clock);
+    second.tick(clock);
+    assert_eq!(second.id(), Some(1));
+    second.announce_character(|| 43);
+    let choice = crate::progress::Progress::JointChoice { character: 43, on: true, sat_out: 0 }.encode();
+    assert!(second.send_reliable(None, choice.clone()));
+    let seen = run(&mut [&mut host, &mut second], &mut clock, Duration::from_millis(10), |seen| {
+        seen[0].iter().any(|e| matches!(e, Event::Reliable { item, .. } if item == &choice))
+    });
+    assert_eq!(runs(&seen[0]), [true]);
+    assert_eq!(checks.character(1), Some(43));
+    // Only the first word on a stream counts.
+    second.character_sent = false;
+    second.announce_character(|| 44);
+    for _ in 0..5 {
+        clock += Duration::from_millis(100);
+        second.tick(clock);
+        host.tick(clock);
+    }
+    assert!(runs(&host.take_events()).is_empty());
+    assert_eq!(checks.character(1), Some(43));
+}
+
 #[test]
 fn spawn_only_travels_from_the_host_with_guest_place_selected() {
     use crate::progress::Progress;

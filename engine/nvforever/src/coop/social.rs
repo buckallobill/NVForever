@@ -672,7 +672,10 @@ pub(super) fn pump(
     if host && bridge.is_some() {
         send_crossings(&mut tables.crossings, |peer, token, actor| {
             coop.peers.contains_key(&peer) && bridge.as_deref().is_some_and(|b| b.still_riding(token, actor))
-        }, |peer, item| link.send_reliable(Some(peer), item));
+        }, |peer, item| {
+            // A game loaded anew must not make a trip of the last one: kept until it says.
+            !coop.progress.awaiting_run.contains(&peer) && link.send_reliable(Some(peer), item)
+        });
     }
     for (id, item) in inbox {
         let Some(a) = Action::decode(&item) else { continue };
