@@ -70,6 +70,9 @@ pub const DOWN_HOLD: f64 = 3.0;
 pub const RELOAD_DELAY: f64 = 0.5;
 /// A guest down with nobody near loads its last save after this long (seconds).
 pub const ALONE_HOLD: f64 = 5.0;
+/// A guest told to load the last shared save is taken to be loading it for this long
+/// (seconds): past it, the load failed, and a guest down alone goes back to its own [design].
+pub const RELOAD_UNDER_WAY: f64 = 30.0;
 /// The last shared save's path, kept across the restart a load makes.
 pub const SHARED_ENV: &str = "NVF_COOP_SHARED_SAVE";
 /// Set on a guest that loads for everyone being down: its new run goes beside the host
@@ -403,12 +406,16 @@ pub struct SharedSaves {
     last_at: Option<f64>,
     /// The host's all-down watch: since when everyone is down, and when the reload was told.
     down_since: Option<f64>,
-    told_at: Option<f64>,
+    told_at: Option<(f64, PathBuf)>,
     loaded: bool,
     told_no_save: bool,
     /// A guest's watch while down alone: since when, and whether it loaded or said so.
     alone_since: Option<f64>,
     alone_done: bool,
+    /// A guest told to load the last shared save: heard, and since when it is loading
+    /// ([`RELOAD_UNDER_WAY`]).
+    reload_heard: bool,
+    reload_at: Option<f64>,
 }
 
 impl SharedSaves {
@@ -473,6 +480,17 @@ impl SharedSaves {
 
     /// The host's watch, each frame: `all_down` now, at `now` (seconds).
     pub fn down(&mut self, all_down: bool, now: f64) -> DownStep {
+        // Guests can disappear or respawn as soon as they hear the order.
+        // Finish that same reload before considering a change of roster.
+        if let Some((t, path)) = &self.told_at {
+            if now - t < RELOAD_DELAY {
+                return DownStep::Wait;
+            }
+            let path = path.clone();
+            self.told_at = None;
+            self.loaded = true;
+            return DownStep::Load(path);
+        }
         if !all_down {
             self.down_since = None;
             self.told_at = None;
@@ -491,24 +509,21 @@ impl SharedSaves {
             self.told_no_save = true;
             return DownStep::NoSave;
         };
-        match self.told_at {
-            None => {
-                self.told_at = Some(now);
-                DownStep::TellReload
-            }
-            Some(t) if now - t >= RELOAD_DELAY => {
-                self.loaded = true;
-                DownStep::Load(path)
-            }
-            Some(_) => DownStep::Wait,
-        }
+        self.told_at = Some((now, path));
+        DownStep::TellReload
     }
 }
 
 impl SharedSaves {
     /// A guest's watch, each frame: down with nobody near (`alone`) at `now`.
     pub fn alone(&mut self, alone: bool, now: f64) -> DownStep {
-        if !alone {
+        if std::mem::take(&mut self.reload_heard) {
+            self.reload_at = Some(now);
+        }
+        // Everyone's reload is on its way (the host, loading too, is gone for a while):
+        // this game's own save is not loaded over it.
+        let reloading = self.reload_at.is_some_and(|t| now - t < RELOAD_UNDER_WAY);
+        if !alone || reloading {
             self.alone_since = None;
             self.alone_done = false;
             return DownStep::Wait;
@@ -803,6 +818,7 @@ fn take_inbox(
                     // (nvforever `coop::rejoin`).
                     std::env::set_var(REJOIN_ENV, "1");
                     std::env::set_var(SYNC_ENV, "1");
+                    p.saves.reload_heard = true;
                     load.write(LoadRequest { path });
                 }
                 None => say(&mut corner, tr("Everyone is down, and this game has no shared save to go back to").into()),
@@ -1682,6 +1698,18 @@ mod tests {
     }
 
     #[test]
+    fn a_guest_loading_for_everyone_does_not_also_load_as_if_alone() {
+        let mut s = SharedSaves { last: Some(path("q.nvs")), reload_heard: true, ..Default::default() };
+        // The host has left for its own load: the guest is alone, but already loading.
+        assert_eq!(s.alone(true, 100.0), DownStep::Wait);
+        assert_eq!(s.alone(true, 100.0 + ALONE_HOLD), DownStep::Wait);
+        // The load never happened: down alone counts again, from the start.
+        let after = 100.0 + RELOAD_UNDER_WAY;
+        assert_eq!(s.alone(true, after), DownStep::Wait);
+        assert_eq!(s.alone(true, after + ALONE_HOLD), DownStep::Load(path("q.nvs")));
+    }
+
+    #[test]
     fn everyone_down_needs_every_player() {
         assert!(everyone_down(true, [(true, false), (false, true)]), "a lost player cannot revive");
         assert!(!everyone_down(true, [(true, false), (false, false)]));
@@ -1708,6 +1736,18 @@ mod tests {
         assert_eq!(s.down(true, 20.0 + DOWN_HOLD + 0.1), DownStep::Wait, "the message goes out first");
         assert_eq!(s.down(true, 20.0 + DOWN_HOLD + RELOAD_DELAY), DownStep::Load(path("shared.nvs")));
         assert_eq!(s.down(true, 30.0), DownStep::Wait, "once");
+    }
+
+    #[test]
+    fn the_host_finishes_the_reload_it_announced_even_if_the_last_guest_leaves() {
+        let mut s = SharedSaves::default();
+        s.saved(&path("shared.nvs"), false, 0.0);
+        assert_eq!(s.down(true, 0.0), DownStep::Wait);
+        assert_eq!(s.down(true, DOWN_HOLD), DownStep::TellReload);
+        assert_eq!(s.down(false, DOWN_HOLD + 0.1), DownStep::Wait);
+        s.saved(&path("later.nvs"), false, DOWN_HOLD + 0.2);
+        assert_eq!(s.down(false, DOWN_HOLD + RELOAD_DELAY), DownStep::Load(path("shared.nvs")));
+        assert_eq!(s.down(false, DOWN_HOLD + 1.0), DownStep::Wait);
     }
 
     #[test]
