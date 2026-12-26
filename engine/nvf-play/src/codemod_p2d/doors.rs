@@ -1415,10 +1415,6 @@ impl Phase2dBridge {
         }
         {
             let mut st = self.lock();
-            if !st.coop_guest_mode {
-                st.doors
-                    .replicate(m, trip.event.door, trip.event.to_worldspace, pos, rot);
-            }
             st.doors.pending = Some(trip.clone());
             st.attachments.mount_moved(m.token, |actor| {
                 if actor == PLAYER_REF && replica {
@@ -1429,6 +1425,32 @@ impl Phase2dBridge {
             });
         }
         self.notify_placed(script, sim, &trip);
+        let mut st = self.lock();
+        if !st.doors.frozen(m.token) {
+            return None;
+        }
+        if !replica && st.doors.adopt_pose(m, &mut trip.event, PLAYER_REF) {
+            let (pos, rot) = (trip.event.pos, trip.event.rot);
+            for (&actor, &seat) in &m.riders {
+                let feet = seat.world(pos, rot);
+                if actor == PLAYER_REF {
+                    place_dismounted_player(phys, player, feet);
+                } else if let Some(n) = phys.npcs.get_mut(&actor) {
+                    phys.world.place_character(&mut n.ch, feet);
+                }
+                if let Ok(r) = sim.world.get(FormId(actor)) {
+                    r.pos = feet;
+                }
+            }
+            st.attachments.mount_moved(m.token, |actor| {
+                m.riders.get(&actor).map_or(pos, |r| r.world(pos, rot))
+            });
+            st.doors.pending = Some(trip.clone());
+        }
+        if !st.coop_guest_mode {
+            let e = &trip.event;
+            st.doors.replicate(m, e.door, e.to_worldspace, e.pos, e.rot);
+        }
         None
     }
     fn notify_placed(&self, script: Option<&mut crate::script::ScriptState>, sim: &mut SimState, trip: &Trip) {
@@ -1439,6 +1461,23 @@ impl Phase2dBridge {
 }
 
 impl State {
+    /// A rig's placed callback may have changed the frame its seat offsets use.
+    fn adopt_pose(&self, m: &Mount, event: &mut DoorEvent, rider: u32) -> bool {
+        if m.mesh.is_some() || m.phys.is_some() {
+            return false;
+        }
+        let Some(&(pos, rot, _)) = self.rigs.get(&m.token) else { return false };
+        if (pos, rot) == (event.pos, event.rot) {
+            return false;
+        }
+        event.pos = pos;
+        event.rot = rot;
+        if let Some(a) = m.riders.get(&rider) {
+            event.seat_pos = a.world(pos, rot);
+        }
+        true
+    }
+
     fn replicate(&mut self, m: &Mount, door: u32, world: u32, pos: [f32; 3], rot: [f32; 4]) {
         if m.phys.is_some() {
             self.outgoing = Some((m.token, world, pos, rot));
@@ -1826,10 +1865,22 @@ pub(crate) fn remote_doors(
                     trip.event.seat_pos = feet;
                 }
             }
-            b.lock()
-                .doors
-                .replicate(&trip.mount, trip.event.door, world, pos, rot);
             b.notify_placed(script.as_deref_mut(), sim, &trip);
+            {
+                let mut st = b.lock();
+                if !st.doors.frozen(trip.mount.token) {
+                    return;
+                }
+                if st.doors.adopt_pose(&trip.mount, &mut trip.event, driver_actor) {
+                    for (&actor, &seat) in &trip.mount.riders {
+                        if let Ok(r) = sim.world.get(FormId(actor)) {
+                            r.pos = seat.world(trip.event.pos, trip.event.rot);
+                        }
+                    }
+                }
+                let e = &trip.event;
+                st.doors.replicate(&trip.mount, e.door, world, e.pos, e.rot);
+            }
             notify(script.as_deref_mut(), sim, &trip, "done");
         }
     }
@@ -1898,6 +1949,27 @@ pub(crate) mod tests {
         state.landing = true;
         assert!(!state.pose_frozen(token), "the pose written while it is told counts");
         assert!(state.frozen(token), "and nothing else");
+    }
+
+    #[test]
+    fn a_placed_rigs_turn_reaches_the_rider_and_passenger() {
+        let mut state = State::default();
+        let token = HandleToken::new(7).unwrap();
+        state.depart_for_test(token, Travel {
+            world: Some(2), interior: None, feet: [0.; 3], heading_deg: 0., pitch_deg: None,
+        });
+        let mut trip = state.pending.take().unwrap();
+        trip.mount.riders.insert(PLAYER_REF, Attachment::Declared([0., 12., 40.]));
+        trip.mount.riders.insert(99, Attachment::Declared([0., -40., 40.]));
+        let pos = [10., 20., 30.];
+        let rot = [0., 0., 1., 0.];
+        state.rigs.insert(token, (pos, rot, 1.));
+        assert!(state.adopt_pose(&trip.mount, &mut trip.event, PLAYER_REF));
+        let e = trip.event;
+        assert_eq!(e.seat_pos, [10., 8., 70.]);
+        state.replicate(&trip.mount, e.door, 2, e.pos, e.rot);
+        let crate::coop_vehicles::Msg::RiderArrival { feet, rot: sent, .. } = &state.arrivals[0].1 else { panic!() };
+        assert_eq!((*feet, *sent), ([10., 60., 70.], rot));
     }
 
     #[test]
