@@ -954,6 +954,7 @@ pub trait Phase2dHost: Send + Sync {
     }
     fn door_policy(&self, _token: HandleToken) -> (bool, f32) { (false, 4.0) }
     fn frozen(&self, _token: HandleToken) -> bool { false }
+    fn pose_frozen(&self, token: HandleToken) -> bool { self.frozen(token) }
     fn rider_frozen(&self, _actor: u32) -> bool { false }
     fn forget_rig(&self, _token: HandleToken) {}
     /// Keep the reservation if a persistent asset failed to materialize.

@@ -1496,7 +1496,7 @@ impl ScopeState {
                 match action {
                     ScopeAction::Phase2a(command) => {
                         if let (Some(host), Phase2aCommand::UpdateMeshInstance { token, transform, visible, .. }) = (&self.phase2d, &command) {
-                            if host.frozen(*token) {
+                            if host.pose_frozen(*token) {
                                 continue;
                             }
                             host.capture_mesh(*token, *transform, *visible);
@@ -1547,7 +1547,7 @@ impl ScopeState {
                     }
                     ScopeAction::Phase3e { owner, command } => {
                         if let (Some(host), Phase3eCommand::SetRigTransform { token, pos, rot, scale }) = (&self.phase2d, &command) {
-                            if host.frozen(*token) { continue; }
+                            if host.pose_frozen(*token) { continue; }
                             host.capture_rig(*token, *pos, *rot, *scale);
                         }
                         if let Some(host) = &self.phase2d {

@@ -1879,7 +1879,7 @@ impl anim_ik::Host for Data {
             .handles()
             .get(&owner, token, owned_handles::HandleKind::SkinnedRig)
             .map_err(|e| scope_error(ScopeError::Handle(e)))?;
-        if state.phase2d().is_some_and(|host| host.frozen(token)) {
+        if state.phase2d().is_some_and(|host| host.pose_frozen(token)) {
             return Ok(());
         }
         // Motion tickets are synchronous; the engine applies this pose later.
