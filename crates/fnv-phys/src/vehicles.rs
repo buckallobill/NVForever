@@ -5087,7 +5087,6 @@ mod tests {
     #[test]
     fn a_shot_box_does_not_shield_who_sits_in_the_car() {
         let (id, driver, other) = (VEHICLE_PHYS_ID_BASE + 81, 0x1234, 0x4321);
-        let any = Filter::default();
         let mut w = PhysWorld::new(crate::PhysParams::default());
         w.add_vehicle(id, highwayman_spec([0.0, 0.0, 200.0])).unwrap();
         // The cabin, and the roof over it.
