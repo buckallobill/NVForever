@@ -1862,6 +1862,17 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
     body.codemod_world_v1 = codemod_world_v1;
     body.codemod_vehicles_v1 = codemod_vehicles_v1;
     body.surfaces_v1 = surfaces_v1;
+    // These stacks live outside the ordinary inventory walker.
+    if let Some(section) = &mut body.codemod_vehicles_v1 {
+        for v in &mut section.vehicles {
+            v.trunk_items.retain_mut(|stack| {
+                let Some(id) = remap.map(stack.item) else { return false };
+                stack.item = id;
+                stack.owner = stack.owner.and_then(|owner| remap.map(owner));
+                true
+            });
+        }
+    }
     let gone = |id: fnv_sim::FormId| fnv_save::is_gone(id.0);
     let dropped_game = body.game.drop_gone(gone);
     let retired_note = retired.map(|r| {

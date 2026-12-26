@@ -290,6 +290,31 @@ fn hello_console_reload_and_save_load_keep_storage_and_reset_instance_state() {
 }
 
 #[test]
+fn reordered_trunk_stacks_follow_their_plugins() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = play_world(dir.path());
+    let mut header = SaveHeader::new(SaveKind::Manual);
+    header.plugins = ["base.esm", "one.esp", "two.esp"]
+        .map(|name| PluginEntry { name: name.into(), size: 5 }).into();
+    let game = &world.resource::<ScriptState>().rt.as_ref().unwrap().game;
+    let mut body = SaveBody::new(game.snapshot(), EngineSnapshot::new());
+    let mut objects = guests_objects("carts");
+    let stack = &mut objects.vehicles[0].trunk_items[0];
+    stack.item = 0x0100_1234;
+    stack.owner = Some(0x0200_0007);
+    body.codemod_vehicles_v1 = Some(objects);
+    let file = dir.path().join("reordered.nvfsave");
+    fnv_save::write(&file, &header, &[], &serde_json::to_vec(&body).unwrap(), false).unwrap();
+    let mut plugins = header.plugins.clone();
+    plugins.swap(1, 2);
+    let (_, loaded, _) = read_for_load(&file, &plugins).unwrap();
+    let rows = loaded.codemod_vehicles_v1.unwrap().vehicles;
+    let stack = &rows[0].trunk_items[0];
+    assert_eq!((stack.item, stack.owner, stack.count), (0x0200_1234, Some(0x0100_0007), 7));
+    assert_eq!(rows[1].trunk_items[0].item, 0x1234);
+}
+
+#[test]
 fn engine_save_writer_omits_non_finite_vehicle_pose_and_reader_recovers_corrupt_optional_sections() {
     use fnv_codemod::modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind};
     use fnv_codemod::owned_handles::HandleToken;
