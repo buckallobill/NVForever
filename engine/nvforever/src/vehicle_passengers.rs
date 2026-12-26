@@ -1292,6 +1292,7 @@ pub struct PassengerActorParams<'w> {
     pub actor_world: Option<Res<'w, ActorWorld>>,
     pub sim: Option<ResMut<'w, SimState>>,
     pub script: Option<ResMut<'w, ScriptState>>,
+    launch: Option<Res<'w, nvf_play::codemods::Launch>>,
     pub furnishings: Option<Res<'w, Furnishings>>,
     pub parts: ResMut<'w, ActorParts>,
     pub models: ModelCtx<'w>,
@@ -3466,6 +3467,12 @@ fn apply_seated_actor_poses(
     let local = world_p.bridge2d.as_deref().filter(|b| b.attachments_active());
     if local.is_some() || !state.remote_attachments.is_empty() || state.held_attachment.is_some() {
         let guest = state.coop_connected && !state.coop_is_host;
+        // The host can keep sending while a guest turns off just the attachment provider.
+        if guest && state.remote_attachments.contains_key(&PLAYER_REF)
+            && actor_p.launch.as_deref().is_some_and(|l| !l.accepts_local_attachment(actor_p.script.as_deref()))
+        {
+            state.remote_attachments.remove(&PLAYER_REF);
+        }
         let poses = if guest {
             state.remote_attachments.iter().filter_map(|(&actor, (history, _, sit))| {
                 let sample = history.sample(state.attachment_clock)?;

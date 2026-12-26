@@ -701,6 +701,17 @@ impl Launch {
         launch.plan.order.iter().any(|id| host.gameplay_active(id))
     }
 
+    /// A queued pose may take the local player only once a provider has started.
+    pub fn accepts_local_attachment(&self, script: Option<&crate::script::ScriptState>) -> bool {
+        let Some(session) = script.and_then(|s| s.rt.as_ref()).and_then(|rt| rt.codemods.as_ref()) else {
+            return false;
+        };
+        self.plan.order.iter().any(|id| {
+            self.discovery.packages.get(id).is_some_and(|p| p.manifest.permissions.contains("actors.attach"))
+                && session.loaded_version(id).is_some()
+        })
+    }
+
     /// Whether a package that is installed, on or off, could hold a player's pose.
     pub fn may_pose(&self) -> bool {
         self.discovery.packages.values().any(|p| p.manifest.permissions.contains("anim.pose"))

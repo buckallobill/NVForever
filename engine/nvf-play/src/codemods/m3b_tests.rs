@@ -320,6 +320,10 @@ fn codemod_live_toggle_syncs_session_without_save_reload() {
                 .is_some(),
             "enabled mod must be active immediately after live sync"
         );
+        let launch = world.resource::<Launch>();
+        assert!(Launch::vehicle_mods_on(Some(launch), Some(script), false));
+        assert!(!launch.accepts_local_attachment(Some(script)));
+        assert!(!launch.accepts_local_attachment(None));
         assert_eq!(rt.game.ui_tree.get_float("globals()/x"), Some(3.0));
     }
 
