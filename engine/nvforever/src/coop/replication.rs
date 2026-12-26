@@ -1565,6 +1565,16 @@ fn snapshot_lag(floor: &mut Option<i64>, here_ms: u32, host_ms: u32) -> f32 {
     (off - low) as f32
 }
 
+/// [design] A scripted activator also uses two fixed group codes
+/// outside the animation table (Game::set_ref_open).
+fn received_group(game: &fnv_game::Game, group: u16) -> Option<String> {
+    match group {
+        fnv_game::anims::OPEN_GROUP => Some("Open".into()),
+        fnv_game::anims::CLOSE_GROUP => Some("Close".into()),
+        _ => game.anim_group_name(group),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Option<&mut nvf_play::script::ScriptState>, mut residents: Option<&mut Residents>, (loc, player, phys): (Option<&Location>, Option<&Player>, Option<&nvf_play::phys::PhysState>), now: f32) -> Vec<u32> {
     // The references whose place changed here (their collision follows).
@@ -1748,7 +1758,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                                     r.summon = Some((interior, world, pos, yaw));
                                 }
                                 Effect::Anim { on, group, flag, settled } => {
-                                    let name = g.anim_group_name(group);
+                                    let name = received_group(g, group);
                                     if settled {
                                         if let Some(name) = name {
                                             g.anims.show_asked(FormId(on), group, name);
@@ -3158,6 +3168,16 @@ mod tests {
 
     fn npc(reference: u32, flags: u8, attacks: u8) -> NpcState {
         NpcState { reference, feet: [0.0; 3], heading: 0.0, pitch: 0.0, flags, weapon: 0, attacks, blocks: 0, furniture: 0, base: 0, level: 0, all_levels: false, rolls: 0, hostile: false, space: 7 }
+    }
+
+    #[test]
+    fn activator_snapshots_resolve_both_reserved_groups() {
+        let script = nvf_play::script::ScriptState::over_plugins(&[]);
+        let g = &script.rt.as_ref().unwrap().game;
+        assert_eq!(received_group(g, fnv_game::anims::OPEN_GROUP).as_deref(), Some("Open"));
+        assert_eq!(received_group(g, fnv_game::anims::CLOSE_GROUP).as_deref(), Some("Close"));
+        assert_eq!(received_group(g, 3), g.anim_group_name(3));
+        assert_eq!(received_group(g, fnv_game::anims::SEQUENCE), None);
     }
 
     /// A fighter standing still is told as often as one on the move, so the guest does not
