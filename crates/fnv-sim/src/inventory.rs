@@ -405,6 +405,30 @@ impl Inventory {
         out
     }
 
+    /// Remove these unequipped groups together, preserving the order of
+    /// any remaining units. A missing group leaves the whole stack alone.
+    pub fn try_remove_groups(&mut self, item: FormId, groups: &[(Extra, i32)]) -> bool {
+        if groups.is_empty() {
+            return true;
+        }
+        let Some(stack) = self.items.get_mut(&item) else { return false };
+        let mut next = stack.groups.clone();
+        for &(extra, n) in groups {
+            if n <= 0 || extra.live || extra.equipped {
+                return false;
+            }
+            let Some(g) = next.iter_mut().find(|g| g.0 == extra && g.1 >= n) else { return false };
+            g.1 -= n;
+        }
+        next.retain(|g| g.1 > 0);
+        if next.is_empty() {
+            self.items.remove(&item);
+        } else {
+            stack.groups = next;
+        }
+        true
+    }
+
     /// Remove the whole group of `item` with exactly this extra data (never a live one,
     /// [`Extra::live`]); returns its count, 0 when there is none.
     pub fn take_group(&mut self, item: FormId, extra: Extra) -> i32 {

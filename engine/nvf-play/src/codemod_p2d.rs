@@ -1595,6 +1595,12 @@ impl Phase2dBridge {
         }
     }
 
+    pub(crate) fn trunk_identity(&self, net: u64) -> Option<String> {
+        let st = self.lock();
+        let v = st.vehicles.get(&HandleToken::new(net)?)?;
+        Some(crate::coop_vehicles::trunk_key(&v.owner.mod_id, v.object.as_ref().map(|o| o.persist_id.as_str()), &v.vehicle_key))
+    }
+
     /// Settle an accepted transfer even if the mod has since withdrawn the car.
     /// Never open a view or allocate a new container for a withdrawn vehicle.
     pub(crate) fn settlement_trunk(&self, net: u64, sim: &crate::sim::SimState) -> Option<FormId> {
@@ -2466,6 +2472,13 @@ impl Phase2dBridge {
     /// As [`Self::build_save_section`], with the units guests took and never said they had
     /// still in their trunks (`CoopVehicles::unanswered_takes`).
     pub(crate) fn save_section_with(&self, sim: &crate::sim::SimState, owed: &[(u64, u32, i32)]) -> Option<CodemodVehiclesSection> {
+        self.save_with_omissions(sim, owed, |_, _| {})
+    }
+
+    pub(crate) fn save_with_omissions(
+        &self, sim: &crate::sim::SimState, owed: &[(u64, u32, i32)],
+        mut skipped: impl FnMut(u64, &fnv_sim::Inventory),
+    ) -> Option<CodemodVehiclesSection> {
         let st = self.lock();
         let (saved_records, bound, mut live): (_, _, Vec<&LiveVehicle>) = if st.coop_guest_mode {
             let own = st.own_at_join.as_ref()?;
@@ -2483,23 +2496,36 @@ impl Phase2dBridge {
         vehicles.extend(bound);
         live.sort_by_key(|v| v.object.is_none());
         for v in live {
-            if vehicles.len() >= fnv_save::MAX_CODEMOD_SAVED_VEHICLES {
-                break;
-            }
             // The host's vehicle, kept in the host's save.
             if v.coop_proxy {
                 continue;
             }
-            if !is_valid_saved_vehicle_pose(v.last_state.pos, v.last_state.rot) {
+            // A reloaded trunk may still be unopened. Use the same saved stacks
+            // and outstanding legacy takes whether the vehicle fits or not.
+            let mut items = persistence::trunk_items(v, sim);
+            for &(_, item, count) in owed.iter().filter(|o| o.0 == v.token.get() && o.1 != 0 && o.2 > 0) {
+                persistence::put_back(&mut items, item, count as u32);
+            }
+            if vehicles.len() >= fnv_save::MAX_CODEMOD_SAVED_VEHICLES
+                || !is_valid_saved_vehicle_pose(v.last_state.pos, v.last_state.rot)
+            {
+                if !st.coop_guest_mode && v.trunk_base.is_some() {
+                    let mut cargo = fnv_sim::Inventory::new();
+                    for it in items {
+                        let count = i32::try_from(it.count).unwrap_or(i32::MAX);
+                        cargo.add_extra(FormId(it.item), count, persistence::trunk_extra(&it));
+                    }
+                    // Even an empty skipped trunk must not be proved by a sibling.
+                    skipped(v.token.get(), &cargo);
+                }
+                if vehicles.len() >= fnv_save::MAX_CODEMOD_SAVED_VEHICLES {
+                    continue;
+                }
                 warn!(
                     "codemod[vehicles]: omitting vehicle {}:{} from save due to non-finite or overflowing pose (pos={:?}, rot={:?})",
                     v.owner.mod_id, v.vehicle_key, v.last_state.pos, v.last_state.rot
                 );
                 continue;
-            }
-            let mut items = persistence::trunk_items(v, sim);
-            for &(_, item, count) in owed.iter().filter(|o| o.0 == v.token.get() && o.1 != 0 && o.2 > 0) {
-                persistence::put_back(&mut items, item, count as u32);
             }
             vehicles.push(objects::vehicle_snapshot(v, items));
         }
@@ -3254,11 +3280,16 @@ pub(crate) fn trunk_refuses(
 }
 
 /// How many of `count` of `item` go into `trunk` under `limit` beside what it holds and
-/// `held`, the (item, count) on their way into it. What weighs nothing always does.
+/// `held`, the (item, count) on their way into it. Weightless units still need count space.
 pub(crate) fn trunk_fits(
     world: &fnv_sim::World<'_>, trunk: FormId, limit: f32, held: &[(u32, i32)], item: u32, mods: u8, count: i32,
 ) -> i32 {
     use crate::menu::model::{item_unit_weight, weight_fits};
+    // A later legacy Ack or cancelled take must still fit in this stack.
+    let Ok(inv) = world.inspect_inventory(trunk) else { return 0 };
+    let room = i32::MAX.saturating_sub(inv.count(FormId(item)));
+    let room = held.iter().filter(|h| h.0 == item).fold(room, |n, h| n.saturating_sub(h.1));
+    let count = count.min(room.max(0));
     let unit = item_unit_weight(world, trunk, FormId(item), mods);
     if unit <= 0.0 {
         return count;
@@ -3333,10 +3364,7 @@ pub fn ensure_vehicle_trunk(
     let mut success = true;
     for it in &vehicle.restored_trunk_items {
         let count = i32::try_from(it.count).unwrap_or(i32::MAX);
-        let extra = fnv_sim::inventory::Extra {
-            condition: it.condition.filter(|c| c.is_finite()), owner: it.owner.map(FormId),
-            mods: it.mods, magazine: it.magazine, ..Default::default()
-        };
+        let extra = persistence::trunk_extra(it);
         // It answers with how many of the item there are now, every group of it together.
         if let Err(error) = sim.world.add_item_extra(fid, FormId(it.item), count, extra) {
             warn!("codemod vehicle trunk restore failed: {error}");

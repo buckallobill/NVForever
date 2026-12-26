@@ -1933,7 +1933,8 @@ fn premade_saves(host_saves: &Path, p2_home: &Path, game: Option<&PremadeData>) 
     let saves = p2_home.join("saves");
     let Some(game) = game else { return Err("the game's data is not loaded yet".to_string().into()) };
     // The base of them all: this game's newest save, read once.
-    let b = read_base(host_saves, &game.plugins)?;
+    let mut b = read_base(host_saves, &game.plugins)?;
+    nvf_play::coop_vehicles::CoopVehicles::detach_trunks(&mut b.body);
     let mut made = Vec::new();
     let mut out = Vec::new();
     for (n, p) in PREMADES.iter().enumerate() {

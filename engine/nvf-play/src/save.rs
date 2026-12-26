@@ -185,6 +185,7 @@ pub fn add_save_hook(app: &mut App, h: SaveHook) {
     app.world_mut().resource_mut::<SaveHooks>().0.push(h);
 }
 
+use crate::coop_vehicles::{CoopVehicles, WrittenTrunks};
 pub use fnv_save::{CoopEngine, EngineSnapshot};
 
 /// Players 2–4's engine part: kept from the save loaded and written into the next one
@@ -243,6 +244,9 @@ struct PilotReload;
 /// Begin an independent Pilot run in the same app. The caller starts a covered travel
 /// to the save's place; the normal script and engine load stages apply the snapshots.
 pub fn reload_for_pilot(world: &mut World, load: PendingLoad, start: crate::PlayData) -> Result<(), String> {
+    let mut load = load;
+    let launch = world.get_resource::<crate::codemods::Launch>();
+    CoopVehicles::unproject(&mut load.body, |id| launch.is_some_and(|l| l.provides_vehicles(id)));
     let (engine, scripts) = load.into_parts();
     world.resource_mut::<ScriptState>().queue_pilot_reload(scripts)?;
     crate::codemod_ride::forget_host_pillion(world);
@@ -346,6 +350,10 @@ pub struct OwnedObjects {
 
 impl OwnedObjects {
     fn take(world: &World) -> Self {
+        Self::take_with_omissions(world, |_, _| {})
+    }
+
+    fn take_with_omissions(world: &World, skipped: impl FnMut(u64, &fnv_sim::Inventory)) -> Self {
         // With code mods switched off there is no bridge to hydrate or snapshot.
         if let Some(parked) = world.get_resource::<ScriptState>()
             .and_then(|st| st.rt.as_ref()?.codemods.as_deref()?.parked_objects.as_ref())
@@ -356,7 +364,7 @@ impl OwnedObjects {
         Self {
             vehicles: world.get_resource::<SimState>().and_then(|sim| {
                 let owed = world.get_resource::<crate::coop_vehicles::CoopVehicles>().map(|c| c.unanswered_takes());
-                bridge.save_section_with(sim, &owed.unwrap_or_default())
+                bridge.save_with_omissions(sim, &owed.unwrap_or_default(), skipped)
             }),
             surfaces: bridge.build_surfaces_section(),
         }
@@ -409,11 +417,53 @@ enum UnwrittenBody {
     Bytes(Vec<u8>),
 }
 
+struct WrittenBody {
+    bytes: usize,
+    shot: usize,
+    trunks: WrittenTrunks,
+    // Some only when history was dropped. The count has no pack fallback.
+    unprojected: Option<u64>,
+}
+
 impl UnwrittenBody {
+    fn write_with(self, mut shot: &[u8], mut write: impl FnMut(&[u8], &[u8]) -> Result<(), fnv_save::SaveError>) -> Result<WrittenBody, String> {
+        use fnv_save::SaveError::TooLarge;
+        match self {
+            Self::Pending(mut body) => {
+                let mut bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+                let mut result = write(shot, &bytes);
+                let mut unprojected = None;
+                // Only the whole-file limit, checked before touching the old slot.
+                // Prefer losing the thumbnail to losing any claim.
+                if body.shared_trunks_v1.is_some() && matches!(result, Err(TooLarge(_, "save file", _))) {
+                    if !shot.is_empty() {
+                        shot = &[];
+                        result = write(shot, &bytes);
+                    }
+                    if matches!(result, Err(TooLarge(_, "save file", _))) {
+                        unprojected = CoopVehicles::discard_trunks(&mut body);
+                        bytes.clear();
+                        serde_json::to_writer(&mut bytes, &body).map_err(|e| e.to_string())?;
+                        result = write(shot, &bytes);
+                    }
+                }
+                result.map_err(|e| e.to_string())?;
+                // Proof comes only from the body that actually reached disk.
+                let trunks = CoopVehicles::written_trunks(&body);
+                Ok(WrittenBody { bytes: bytes.len(), shot: shot.len(), trunks, unprojected })
+            }
+            #[cfg(test)]
+            Self::Bytes(bytes) => {
+                write(shot, &bytes).map_err(|e| e.to_string())?;
+                Ok(WrittenBody { bytes: bytes.len(), shot: shot.len(), trunks: Vec::new(), unprojected: None })
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn into_bytes(self) -> Result<Vec<u8>, String> {
         match self {
             Self::Pending(body) => serde_json::to_vec(&body).map_err(|e| e.to_string()),
-            #[cfg(test)]
             Self::Bytes(bytes) => Ok(bytes),
         }
     }
@@ -429,6 +479,7 @@ impl UnwrittenBody {
 
 /// A save whose snapshot is taken, waiting for its picture.
 struct Unwritten {
+    leave: Option<LeaveReply>,
     path: PathBuf,
     header: SaveHeader,
     body: UnwrittenBody,
@@ -440,9 +491,10 @@ struct Unwritten {
 
 /// A file written on the writer thread: body and thumbnail bytes, or why not.
 struct Written {
+    leave: Option<LeaveReply>,
     path: PathBuf,
     kind: SaveKind,
-    result: Result<(usize, usize), String>,
+    result: Result<WrittenBody, String>,
     refs: usize,
     t0: std::time::Instant,
     snapshot_ms: f64,
@@ -561,6 +613,9 @@ impl Plugin for SavePlugin {
                 .add_systems(RenderGraph, finish_save_shot.in_set(RenderGraphSystems::Finish));
         }
         if let Some(load) = app.world_mut().remove_resource::<PendingLoad>() {
+            let mut load = load;
+            let launch = app.world().get_resource::<crate::codemods::Launch>();
+            CoopVehicles::unproject(&mut load.body, |id| launch.is_some_and(|l| l.provides_vehicles(id)));
             let (engine, scripts) = load.into_parts();
             app.insert_resource(engine);
             app.insert_resource(scripts);
@@ -700,7 +755,19 @@ fn player_dead(world: &World) -> bool {
 /// (XP, level, perks) reaches its own save [design]. Still refused: a loading screen, a
 /// dead player. Present only while that autosave is asked for.
 #[derive(Resource, Default)]
-pub struct LeaveSave;
+pub struct LeaveSave {
+    started: bool,
+    // One reply per departure, even when another writer has the same rolling slot.
+    reply: LeaveReply,
+}
+
+type LeaveReply = Arc<std::sync::OnceLock<Result<PathBuf, String>>>;
+
+impl LeaveSave {
+    pub fn result(&self) -> Option<&Result<PathBuf, String>> {
+        self.reply.get()
+    }
+}
 
 /// Which of the play states the game is in, for [`refusal`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -799,7 +866,8 @@ pub fn not_now(world: &World) -> Option<String> {
 }
 
 fn write_saves(world: &mut World) {
-    if world.resource::<SaveQueue>().0.is_empty() || world.contains_resource::<PendingEngine>() {
+    let pending = world.get_resource::<LeaveSave>().is_some_and(|leave| !leave.started);
+    if (!pending && world.resource::<SaveQueue>().0.is_empty()) || world.contains_resource::<PendingEngine>() {
         return;
     }
     if let Some(why) = not_now(world) {
@@ -830,7 +898,17 @@ fn write_saves(world: &mut World) {
         }
         return;
     }
-    let reqs = std::mem::take(&mut world.resource_mut::<SaveQueue>().0);
+    let mut reqs = std::mem::take(&mut world.resource_mut::<SaveQueue>().0);
+    let mut reply = None;
+    if let Some(mut leave) = world.get_resource_mut::<LeaveSave>() {
+        // Keep the slot for this snapshot through hand-off. Coalesce other autos.
+        reqs.retain(|r| r.kind != SaveKind::Auto);
+        if !leave.started {
+            leave.started = true;
+            reply = Some(leave.reply.clone());
+            reqs.push(SaveRequest { name: fnv_save::AUTO_NAME.into(), kind: SaveKind::Auto });
+        }
+    }
     // One file per slot and name in a frame.
     let mut done: Vec<(SaveKind, String)> = Vec::new();
     for r in reqs {
@@ -839,7 +917,11 @@ fn write_saves(world: &mut World) {
             continue;
         }
         done.push(key);
-        if let Err(e) = save_now(world, &r) {
+        let leave = if r.kind == SaveKind::Auto { reply.take() } else { None };
+        if let Err(e) = snapshot(world, &r, leave.clone()) {
+            if let Some(reply) = leave {
+                let _ = reply.set(Err(e.clone()));
+            }
             warn!("save: failed: {e}");
             say_in_the_corner(world, failed_note(r.kind, &e));
             world.resource_mut::<SaveLog>().0.push(format!("Save failed: {e}"));
@@ -911,6 +993,10 @@ fn save_file_names(path: &std::path::Path, dir: Option<&std::path::Path>) -> (St
 }
 
 fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
+    snapshot(world, r, None)
+}
+
+fn snapshot(world: &mut World, r: &SaveRequest, leave: Option<LeaveReply>) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let cfg = world.resource::<SaveConfig>().clone();
     let name = match r.kind {
@@ -928,6 +1014,8 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
     };
     let take = |world: &mut World, phys: Option<&mut crate::phys::PhysState>| world.resource_scope(|world, mut sim: Mut<SimState>| {
         if let Some(mut share) = world.get_resource_mut::<crate::coop_vehicles::CoopVehicles>() {
+            // Sync may already have run before this frame's departure request.
+            share.departing |= leave.is_some();
             share.before_save(&mut sim);
         }
         // Before the player is written: what a trunk cannot keep in a save goes to them.
@@ -1007,13 +1095,21 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
         .get_resource::<crate::codemod_p2c1::Phase2c1Bridge>()
         .and_then(|b| b.export_world_section());
     // A co-op guest's are its own game's, as the world around them is.
+    let mut skipped = BTreeMap::new();
     let objects = match world.get_resource::<SoloBase>().and_then(|s| s.0.as_deref()) {
         Some(solo) => solo.objects.clone(),
-        None => OwnedObjects::take(world),
+        None => OwnedObjects::take_with_omissions(world, |net, inv| {
+            skipped.insert(net, inv.clone());
+        }),
     };
     (body.codemod_vehicles_v1, body.surfaces_v1) = (objects.vehicles, objects.surfaces);
+    // Even a visiting player's journal belongs to the live character.
+    if let Some(share) = world.get_resource::<CoopVehicles>() {
+        share.save_trunks(&mut body, &skipped);
+    }
     let snapshot_ms = t0.elapsed().as_secs_f64() * 1e3;
     world.resource_mut::<SaveWrites>().waiting.push(Unwritten {
+        leave,
         path,
         header,
         body: UnwrittenBody::Pending(Box::new(body)),
@@ -1363,12 +1459,10 @@ fn start_writer(w: &mut SaveWrites, batch: Vec<Unwritten>, shot: Option<Shot>) {
         let _inside = crate::waits::SAVE_FILE.enter();
         let png = shot.and_then(|s| thumbnail_rgb(s.w, s.h, &s.px, s.bgra)).and_then(|rgb| encode_png(&rgb, THUMB_W, THUMB_H)).unwrap_or_default();
         for u in batch {
-            let result = u.body.into_bytes().and_then(|bytes| {
-                fnv_save::write(&u.path, &u.header, &png, &bytes, u.kind != SaveKind::Manual)
-                    .map(|()| (bytes.len(), png.len()))
-                    .map_err(|e| e.to_string())
+            let result = u.body.write_with(&png, |shot, bytes| {
+                fnv_save::write(&u.path, &u.header, shot, bytes, u.kind != SaveKind::Manual)
             });
-            let _ = tx.send(Written { path: u.path, kind: u.kind, result, refs: u.refs, t0: u.t0, snapshot_ms: u.snapshot_ms });
+            let _ = tx.send(Written { leave: u.leave, path: u.path, kind: u.kind, result, refs: u.refs, t0: u.t0, snapshot_ms: u.snapshot_ms });
         }
     }));
 }
@@ -1417,7 +1511,16 @@ fn report_written(world: &mut World) {
     for d in done {
         world.resource_mut::<SaveWrites>().in_flight -= 1;
         let line = match &d.result {
-            Ok((bytes, shot)) => {
+            Ok(WrittenBody { bytes, shot, trunks, unprojected }) => {
+                if let Some(n) = unprojected {
+                    warn!("save: over the size limit: written without the shared trunk history ({n} units were in it alone)");
+                    say_in_the_corner(world, "The save was too big to keep the shared trunk history.".into());
+                }
+                if !trunks.is_empty() {
+                    if let Some(mut share) = world.get_resource_mut::<CoopVehicles>() {
+                        share.mark_written(trunks);
+                    }
+                }
                 let kind = format!("{:?}", d.kind).to_lowercase();
                 let thumb = if *shot > 0 { format!("thumbnail {THUMB_W}x{THUMB_H} ({shot} bytes PNG)") } else { "no thumbnail".into() };
                 info!("save: wrote {} ({kind}, {bytes} bytes, {} changed references), {thumb} in {:.0} ms (snapshot {:.0} ms)", d.path.display(), d.refs, d.t0.elapsed().as_secs_f64() * 1e3, d.snapshot_ms);
@@ -1444,6 +1547,9 @@ fn report_written(world: &mut World) {
             }
         };
         world.resource_mut::<SaveLog>().0.push(line);
+        if let Some(reply) = d.leave {
+            let _ = reply.set(d.result.as_ref().map(|_| d.path.clone()).map_err(Clone::clone));
+        }
         world.write_message(SaveDone { path: d.path, result: d.result.map(|_| ()) });
     }
 }
@@ -1705,6 +1811,9 @@ fn apply_engine(world: &mut World) {
         rt.game.set_load_order_changed(order.is_some());
         rt.game.senses.first_person = !e.third_person;
     }
+    if let Some(mut share) = world.get_resource_mut::<CoopVehicles>() {
+        share.load_trunks(&e);
+    }
     world.insert_resource(CoopEngineState(e.coop.clone()));
     // An act under way does not go on in the loaded game, and the save's view stands (#9523).
     // What it froze goes too: `enforce_locks` would put the act's view back first.
@@ -1800,6 +1909,51 @@ struct RemappableGame {
     fields: serde_json::Map<String, serde_json::Value>,
 }
 
+// Serde rejects a duplicate struct field before its optional decoder runs.
+// On this error alone retry without either journal, preserving raw sibling
+// values (including large RNG positions) and rejecting other duplicates.
+fn read_snapshot<T: serde::de::DeserializeOwned>(bytes: &mut [u8], repaired: &mut Vec<String>) -> Result<T, String> {
+    use serde::de::{Error, MapAccess, Visitor};
+    use serde::Deserializer;
+
+    struct WithoutJournal;
+    impl<'de> Visitor<'de> for WithoutJournal {
+        type Value = BTreeMap<String, &'de serde_json::value::RawValue>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a save body")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut fields = BTreeMap::new();
+            let mut journals = 0;
+            while let Some((key, raw)) = map.next_entry::<String, &'de serde_json::value::RawValue>()? {
+                if key == "shared_trunks_v1" {
+                    journals += 1;
+                } else if fields.insert(key, raw).is_some() {
+                    return Err(A::Error::custom("duplicate save field"));
+                }
+            }
+            if journals < 2 {
+                return Err(A::Error::custom("no duplicate journal"));
+            }
+            Ok(fields)
+        }
+    }
+
+    match null_floats::from_slice(bytes, repaired) {
+        Err(e) if e.contains("duplicate field `shared_trunks_v1`") => {
+            let mut de = serde_json::Deserializer::from_slice(bytes);
+            let fields = de.deserialize_map(WithoutJournal).map_err(|_| e.clone())?;
+            de.end().map_err(|_| e)?;
+            let mut clean = serde_json::to_vec(&fields).map_err(|err| err.to_string())?;
+            warn!("save: discarded duplicate shared trunk journals");
+            null_floats::from_slice(&mut clean, repaired)
+        }
+        other => other,
+    }
+}
+
 /// Read a save for `--load`: its header (to start the world at its place) and its body,
 /// refused here when the runtime could not restore it ([`check_body`]), before anything
 /// starts from it. A save made with another load order is remapped by plugin name (design §4.1): every
@@ -1832,13 +1986,13 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
         if let fnv_save::PluginCheck::Appended { added } = fnv_save::check_plugins(&f.header.plugins, current) {
             eprintln!("load: plugins added since the save, after its own: {}", added.join(", "));
         }
-        let body: SaveBody = null_floats::from_slice(&mut f.body, &mut repaired).map_err(with_path)?;
+        let body: SaveBody = read_snapshot(&mut f.body, &mut repaired).map_err(with_path)?;
         said(&repaired);
         extender_gaps_said(path, &body.game.extender_gaps());
         return Ok((f.header, checked(body)?, None));
     }
     let mut split: fnv_save::RemappableSaveBody<RemappableGame> =
-        null_floats::from_slice(&mut f.body, &mut repaired).map_err(with_path)?;
+        read_snapshot(&mut f.body, &mut repaired).map_err(with_path)?;
     let game = serde_json::Value::Object(std::mem::take(&mut split.game.fields));
     let aid_ingestions =
         fnv_game::game::aid_ingestions_before_remap(&game, &split.game.aid_ingestions_v1);
@@ -1889,6 +2043,10 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
     body.codemod_world_v1 = codemod_world_v1;
     body.codemod_vehicles_v1 = codemod_vehicles_v1;
     body.surfaces_v1 = surfaces_v1;
+    body.shared_trunks_v1 = split.shared_trunks_v1;
+    if let Some(rows) = &mut body.shared_trunks_v1 {
+        fnv_save::remap_json(rows, &remap);
+    }
     // These stacks live outside the ordinary inventory walker.
     if let Some(section) = &mut body.codemod_vehicles_v1 {
         for v in &mut section.vehicles {
@@ -2066,6 +2224,57 @@ mod tests {
         assert_eq!(found_of(&e), vec![0x10, 0x30], "the host's 0x20 is not the guest's");
         // Carried once: not left in the character for the next load to replay too.
         assert!(now.claims.markers.is_empty());
+    }
+
+    #[test]
+    fn only_whole_file_pressure_can_drop_history_and_that_write_proves_nothing() {
+        use fnv_save::SaveError::TooLarge;
+        let st = ScriptState::over_no_plugins();
+        let mut body = SaveBody::new(st.rt.as_ref().unwrap().game.snapshot(), EngineSnapshot::new());
+        let item = fnv_sim::FormId(42);
+        let extra = fnv_sim::inventory::Extra::default();
+        body.shared_trunks_v1 = Some(serde_json::json!([{
+            "id": {"net": 1, "run": 2, "req": 3},
+            "ask": {"car": "3:mod:1:slot", "base": item, "count": 2, "store": null},
+            "host": true, "ticket": 4, "born": 1, "step": {"Done": [[extra, 2]]},
+            "projected": false, "omitted": false, "peer_saved": false, "confirmed": false
+        }]));
+        assert_eq!(CoopVehicles::written_trunks(&body).len(), 1);
+        let queued = || UnwrittenBody::Pending(Box::new(body.clone()));
+        let mut plain = body.clone();
+        plain.shared_trunks_v1 = None;
+        let plain = serde_json::to_vec(&plain).unwrap();
+        let limit = plain.len() + 1;
+        let saved = queued().write_with(&[], |_, bytes| {
+            if bytes.len() > limit {
+                return Err(TooLarge(PathBuf::new(), "save file", limit as u64));
+            }
+            assert_eq!(bytes, plain.as_slice());
+            Ok(())
+        }).unwrap();
+        assert_eq!(saved.bytes, plain.len());
+        assert_eq!(saved.unprojected, Some(2));
+        assert!(saved.trunks.is_empty());
+
+        let saved = queued().write_with(&[1], |shot, _| {
+            if shot.is_empty() { Ok(()) } else { Err(TooLarge(PathBuf::new(), "save file", 1)) }
+        }).unwrap();
+        assert_eq!(saved.shot, 0);
+        assert_eq!(saved.trunks.len(), 1);
+        assert_eq!(saved.unprojected, None);
+        let mut calls = 0;
+        let failed = queued().write_with(&[1], |_, _| {
+            calls += 1;
+            Err(TooLarge(PathBuf::new(), "save header", 1))
+        });
+        assert!(failed.is_err());
+        assert_eq!(calls, 1);
+        let failed = queued().write_with(&[], |_, _| {
+            calls += 1;
+            Err(fnv_save::SaveError::Io(PathBuf::new(), std::io::Error::other("disk full")))
+        });
+        assert!(failed.is_err());
+        assert_eq!(calls, 2);
     }
 
     /// A failed save says so in the corner, by kind, with a short reason (#3147).
@@ -2736,6 +2945,7 @@ mod tests {
 
         let (mut writes, bridge) = SaveWrites::new_with_bridge();
         writes.waiting.push(Unwritten {
+            leave: None,
             path: path.clone(),
             header: SaveHeader::new(SaveKind::Quick),
             body: UnwrittenBody::Bytes(b"{}".to_vec()),
@@ -2786,6 +2996,7 @@ mod tests {
         // cleared and the save still writes without a thumbnail, still without hiding UI.
         let timeout_path = dir.join("timeout.nvfsave");
         world.resource_mut::<SaveWrites>().waiting.push(Unwritten {
+            leave: None,
             path: timeout_path.clone(),
             header: SaveHeader::new(SaveKind::Quick),
             body: UnwrittenBody::Bytes(b"{}".to_vec()),
@@ -2812,6 +3023,7 @@ mod tests {
         // request 3 is active is discarded and never misattributed to save 3.
         let later_path = dir.join("later.nvfsave");
         world.resource_mut::<SaveWrites>().waiting.push(Unwritten {
+            leave: None,
             path: later_path.clone(),
             header: SaveHeader::new(SaveKind::Quick),
             body: UnwrittenBody::Bytes(b"{}".to_vec()),

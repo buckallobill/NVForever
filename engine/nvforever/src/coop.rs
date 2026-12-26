@@ -413,6 +413,7 @@ pub(crate) struct Coop {
     session_seen: bool,
     /// `None` without code mods, else whether a mod gives riders poses ([`Session::with_game_mods`]).
     share_poses: Option<bool>,
+    share_trunks: bool,
     /// Item uses taken from other players on the optional lane, waiting for `peer_uses`.
     uses_heard: Vec<nvf_coop::item_use::ItemUse>,
     /// The loopback port and secret of the lobby this game opened for split screen's player 2
@@ -635,6 +636,7 @@ impl Coop {
             voice_heard: Vec::new(),
             session_seen: false,
             share_poses: None,
+            share_trunks: false,
             uses_heard: Vec::new(),
             local: None,
             name,
@@ -790,6 +792,10 @@ fn follow_mods(
     if coop.link.is_none() && coop.share_poses != offer {
         coop.share_poses = offer;
     }
+    let trunks = launch.as_deref().is_some_and(nvf_play::codemods::Launch::has_vehicle_provider);
+    if coop.link.is_none() && coop.share_trunks != trunks {
+        coop.share_trunks = trunks;
+    }
 }
 
 impl Plugin for CoopPlugin {
@@ -804,6 +810,7 @@ impl Plugin for CoopPlugin {
         let mut coop = Coop::new(c.name.clone());
         let launch = app.world().get_resource::<nvf_play::codemods::Launch>();
         coop.share_poses = modded.then(|| pose_offer(launch)).flatten();
+        coop.share_trunks = modded && launch.is_some_and(nvf_play::codemods::Launch::has_vehicle_provider);
         if modded && launch.is_some_and(nvf_play::codemods::Launch::may_pose) {
             if !app.is_plugin_added::<nvf_assets::bone_overrides::BoneOverridePlugin>() {
                 app.add_plugins(nvf_assets::bone_overrides::BoneOverridePlugin);
@@ -849,6 +856,7 @@ impl Plugin for CoopPlugin {
         app.insert_resource(coop)
             .init_resource::<HoldLeave>()
             .add_message::<PuppetShot>()
+            .add_message::<nvf_play::loading::Uncover>()
             .add_message::<nvf_play::coop_voice::VoiceOut>()
             .add_message::<nvf_play::coop_voice::VoiceIn>()
             .add_plugins(nvf_play::coop_progress::CoopProgressPlugin)
@@ -1382,7 +1390,7 @@ impl Coop {
     }
 
     fn start_hosting(&mut self, port: u16, again: Option<(String, String)>) {
-        match connect::host_link(port, &self.name, &self.host_options, &self.place, self.friendly_fire, again.as_ref(), self.share_poses) {
+        match connect::host_link(port, &self.name, &self.host_options, &self.place, self.friendly_fire, again.as_ref(), (self.share_poses, self.share_trunks)) {
             Ok((link, control)) => {
                 self.link = Some(link);
                 self.session_seen = true;
@@ -1451,7 +1459,7 @@ impl Coop {
         let port = transport.local_addr().map_err(|e| e.to_string())?.port();
         // Together: the network's side can be opened beside it later ([`Coop::open_online`]).
         let session = Session::host_on(Box::new(nvf_coop::seam::Together::new(Box::new(transport))), Box::new(nvf_coop::seam::TogetherAdmission::new(Box::new(secret))));
-        let link = Link::new(session.with_game_mods(self.share_poses)).map_err(|e| format!("no network thread: {e}"))?;
+        let link = Link::new(session.with_game_mods(self.share_poses).with_trunks(self.share_trunks)).map_err(|e| format!("no network thread: {e}"))?;
         link.set_name(&self.name);
         link.set_join_profile(nvf_build::describe(), &connect::plugins());
         self.link = Some(link);
@@ -1562,7 +1570,7 @@ impl Coop {
                 self.fail("No loopback port to join from.");
                 return;
             };
-            match Link::new(Session::join_on(Box::new(transport), Box::new(secret), &[addr], 0, &self.name, token).with_game_mods(self.share_poses)) {
+            match Link::new(Session::join_on(Box::new(transport), Box::new(secret), &[addr], 0, &self.name, token).with_game_mods(self.share_poses).with_trunks(self.share_trunks)) {
                 Ok(link) => {
                     info!("co-op: joining the lobby on this PC at {addr} (split screen)");
                     link.set_join_profile(nvf_build::describe(), &connect::plugins());
@@ -1579,7 +1587,7 @@ impl Coop {
             }
             return;
         }
-        match connect::guest_link(at, &self.name, &self.join_password, self.share_poses) {
+        match connect::guest_link(at, &self.name, &self.join_password, (self.share_poses, self.share_trunks)) {
             Ok((link, control, lan_port)) => {
                 self.join_lan_port = lan_port;
                 self.joined_code = Some(at.to_string());
@@ -1601,7 +1609,7 @@ impl Coop {
     /// host does not answer there ([`GoBack`]).
     fn start_going_back(&mut self, code: &str, r: &nvf_coop::stack::Resume) {
         self.carried = Some((code.to_string(), *r));
-        match connect::guest_link_again(r, &self.name, self.share_poses) {
+        match connect::guest_link_again(r, &self.name, (self.share_poses, self.share_trunks)) {
             Ok((link, control)) => {
                 self.joined_code = Some(code.to_string());
                 self.link = Some(link);
@@ -3072,6 +3080,11 @@ fn take_events(
     coop.progress.awaiting_run.retain(|id| says_run.contains(id));
     let mut left = BTreeMap::new();
     for e in link.events() {
+        if !is_host && matches!(e, Event::HostBack | Event::Welcomed(_) | Event::RelReset { id: 0 }) {
+            if let Some(v) = vehicles.as_deref_mut() {
+                v.host_stream_reset();
+            }
+        }
         if let Some(id) = guest_started_over(&e, is_host) {
             forget_player(&coop.social_open, id);
             // A guest may leave and be replaced before the UI runs even once.

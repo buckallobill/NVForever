@@ -2885,6 +2885,15 @@ impl MenuModel {
         self.amount.take().unwrap_or(if single { 1 } else { r.count })
     }
 
+    // The guest's menu puts plain units in the pack before reconciliation.
+    // Saturating that temporary credit would debit real units on reversal.
+    fn trunk_take_overflows(&self, world: &World<'_>, c: FormId, item: FormId, n: i32) -> bool {
+        use fnv_codemod::phase2d::{CODEMOD_VEHICLE_TRUNK_FORM_BASE, CODEMOD_VEHICLE_TRUNK_FORM_END};
+        let bases = CODEMOD_VEHICLE_TRUNK_FORM_BASE..CODEMOD_VEHICLE_TRUNK_FORM_END;
+        (self.trunk_limit.is_some() || world.peek(c).is_some_and(|s| bases.contains(&s.base.0)))
+            && world.inspect_inventory(PLAYER).is_ok_and(|inv| inv.count(item).checked_add(n).is_none())
+    }
+
     /// The commands that change inventories; returns the status message.
     fn act<'w>(&mut self, world: &mut World<'w>, cmd: Command, out: &mut Applied, allow_take: &mut PickupGuard<'_, 'w>) -> Result<String, SimError> {
         let sel = self.selected_row(self.focus).cloned();
@@ -2900,7 +2909,7 @@ impl MenuModel {
                 for r in self.lists[Side::Container as usize].rows.iter().filter(|r| !r.live) {
                     let decision = allow_take(world, r.item, r.reference);
                     recheck |= decision.is_some();
-                    if decision == Some(false) {
+                    if decision == Some(false) || (r.reference.is_none() && self.trunk_take_overflows(world, c, r.item, r.count)) {
                         vetoed = true;
                         continue;
                     }
@@ -3008,6 +3017,9 @@ impl MenuModel {
                 let decision = if self.focus == Side::Container { allow_take(world, r.item, r.reference) } else { None };
                 if decision == Some(false) {
                     return Ok(format!("Pickup prevented: {}", r.name));
+                }
+                if self.focus == Side::Container && r.reference.is_none() && self.trunk_take_overflows(world, c, r.item, want) {
+                    return Ok(self.refuse("No room for that many items.".into(), out));
                 }
                 if let Some(st) = self.steal.as_mut() {
                     let chance = st.chance(&r, want);

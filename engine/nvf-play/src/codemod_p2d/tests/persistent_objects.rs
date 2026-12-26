@@ -51,6 +51,45 @@ fn trunk_round_trip_keeps_separate_item_groups() {
     assert_eq!(owed.iter().filter(|r| r.item == item.0 && r.condition.is_none()).map(|r| r.count).collect::<Vec<_>>(), [6]);
     assert!(owed.contains(&SavedVehicleTrunkItem { item: 0x4321, count: 1, ..Default::default() }));
     assert_eq!(rows(&[]), kept);
+    b.test_set_vehicle_pose(t, [f32::NAN; 3], [0.0, 0.0, 0.0, 1.0]);
+    // A new deposit is not required after restoring and opening the trunk.
+    let mut skipped = Vec::new();
+    let _ = b.save_with_omissions(&sim, &[], |net, inv| skipped.push((net, inv.count(item))));
+    assert_eq!(skipped, [(t.get(), 3)]);
+    assert_eq!(sim.world.inspect_inventory(id).unwrap().count(item), 3);
+}
+
+#[test]
+fn an_omitted_trunk_rescues_unopened_cargo_and_an_unanswered_legacy_take() {
+    let play = crate::script_draw::tests::play_over(&[]);
+    let mut sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+    let item = FormId(0x1234);
+    sim.forms.upsert_runtime_base(misc_item(item));
+    let b = Phase2dBridge::new();
+    let own = owner("objects");
+    define(&b, &own, true);
+    let t = persistent(&b, &own, 1, "cart");
+    let id = ensure_vehicle_trunk(&b, &mut sim, t, None).unwrap();
+    let worn = fnv_sim::inventory::Extra { condition: Some(0.5), ..default() };
+    sim.world.add_item_extra(id, item, 1, worn).unwrap();
+    b.restore_from_save(b.build_save_section(&sim));
+    define(&b, &own, true);
+    let t = persistent(&b, &own, 2, "cart");
+    let omitted = |sim: &crate::sim::SimState, owed: &[(u64, u32, i32)]| {
+        b.test_set_vehicle_pose(t, [f32::NAN; 3], [0., 0., 0., 1.]);
+        let mut rescued = Vec::new();
+        let _ = b.save_with_omissions(sim, owed, |net, inv| {
+            assert_eq!(net, t.get());
+            rescued.extend(inv.groups());
+        });
+        rescued
+    };
+    assert_eq!(omitted(&sim, &[]), [(item, worn, 1)]);
+    b.test_set_vehicle_pose(t, [0.; 3], [0., 0., 0., 1.]);
+    let id = ensure_vehicle_trunk(&b, &mut sim, t, None).unwrap();
+    sim.world.remove_item(id, item, 1).unwrap();
+    assert_eq!(omitted(&sim, &[(t.get(), item.0, 1)]), [(item, default(), 1)]);
+    assert_eq!(sim.world.inspect_inventory(id).unwrap().count(item), 0);
 }
 
 #[test]
@@ -605,8 +644,25 @@ fn parking_keeps_the_host_record_and_trunk_until_actual_despawn() {
     let reopened = send(&mut world, &[Msg::Open { net }]);
     assert!(reopened.contains(&(1, Msg::Trunk { net, items: vec![(item.0, 3)] })));
     assert_eq!(host.test_trunk_id(t), Some(trunk));
+    // A journal offer made while the trunk exists is still reversible.
+    // Despawn after the menu closes but before the acceptance arrives.
+    use crate::coop_vehicles::TrunkPacket;
+    world.resource_mut::<Tables>().trunk_peers.push(1);
+    let extra = fnv_sim::inventory::Extra { mods: 3, condition: Some(0.4), magazine: Some(5), ..default() };
+    let ask = CoopVehicles::test_store(net, host.trunk_identity(net).unwrap(), item, extra);
+    let offer = send(&mut world, &[ask, Msg::Close { net }]);
+    let accept = offer.into_iter().find_map(|(to, m)| match m {
+        Msg::Journal(TrunkPacket::Ready(id, ticket)) if to == 1 && ticket != 0 =>
+            Some(Msg::Journal(TrunkPacket::Accept(id, ticket))),
+        _ => None,
+    }).unwrap();
     host.lock().retire_vehicle(t);
-    assert!(send(&mut world, &[]).contains(&(game::EVERYONE, Msg::Gone { net })));
+    let retired = send(&mut world, std::slice::from_ref(&accept));
+    assert!(retired.contains(&(game::EVERYONE, Msg::Gone { net })));
+    for replies in [retired, send(&mut world, &[accept])] {
+        assert!(replies.iter().any(|(to, m)| *to == 1
+            && matches!(m, Msg::Journal(TrunkPacket::Decision(_, _, groups, _)) if groups.is_empty())));
+    }
     assert!(!send(&mut world, &[]).contains(&(game::EVERYONE, Msg::Gone { net })));
 }
 

@@ -36,17 +36,9 @@
 //! - **Repairs.** A guest's mechanic repair goes to the host ([`Msg::Repair`]); the dents
 //!   come back from there.
 //!
-//! Items cross as (item, count): a weapon's condition and mods do not ride a trunk move yet
-//! (the trunk's save keeps them). What the host refuses comes back as it was: the guest
-//! keeps the exact units of each store until it is answered.
-//!
-//! **Answers that go missing.** The host says each grant again every [`GRANT_AGAIN`] until it
-//! is acknowledged, and a new stream says all of them ([`CoopVehicles::replay_grants`]). The
-//! guest answers one it has applied with the same [`Msg::Ack`], and one it no longer waits
-//! for (a save gave the units back) with [`Msg::Cancel`]. Still open: two games that save
-//! while the link between them is down for longer than [`ANSWER_WAIT`] each save what they
-//! know, so a transfer applied by the guest whose acknowledgement never arrived is in both
-//! saves (a take) or in neither (a store). Closing that needs a journal in both saves.
+//! The exchange above is for old links. With the optional trunk journal the
+//! host moves exact groups once on acceptance. See `journal` for replay,
+//! cancellation, durable receipts and recovery after a partition.
 
 use bevy::prelude::*;
 use fnv_save::SavedObjectSpace;
@@ -90,12 +82,22 @@ const REQUESTS_PER_SEC: f32 = 30.0;
 /// How long a trunk view waits for its menu to show before it is given up (seconds).
 const VIEW_OPEN_WAIT: f32 = 3.0;
 
+mod journal;
+pub(crate) use journal::{key as trunk_key, WrittenTrunks};
+pub use journal::Packet as TrunkPacket;
+
+/// For the transport's per-link send and receive gates.
+pub fn is_journal(blob: &[u8]) -> bool {
+    blob.first() == Some(&journal::TAG)
+}
+
 mod props;
 pub use props::PropReplica;
 
 /// The messages of [`game::VEHICLES`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Msg {
+    Journal(TrunkPacket),
     /// Separate when the vehicle's optional fields leave too little room.
     Pivots { net: u64, nodes: Vec<(String, [f32; 4])> },
     Prop { net: u64, spec: Option<PropReplica> },
@@ -233,12 +235,19 @@ fn owner_of(kind: u8, id: u32) -> Option<VehicleOwner> {
 impl Msg {
     /// Whether only the host sends it.
     pub fn from_host(&self) -> bool {
+        if let Msg::Journal(p) = self {
+            return p.is_from_host();
+        }
         matches!(self, Msg::Pivots { .. } | Msg::Prop { .. } | Msg::Mount { .. } | Msg::ObjectOwner { .. } | Msg::RefOwner { .. } | Msg::RiderArrival { .. } | Msg::ObjectData { .. } | Msg::ActorMotion { .. } | Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. })
     }
 
     pub fn encode(&self) -> Vec<u8> {
         let mut w = W::default();
         match self {
+            Msg::Journal(p) => {
+                w.u8(journal::TAG);
+                w.0.extend(serde_json::to_vec(p).expect("finite trunk packet"));
+            }
             Msg::RigDoorIntent {door} => {w.u8(TAG_RIG_DOOR_INTENT).u32(*door);}
             Msg::RiderArrival{mod_id,id,door,world,pos,rot,feet}=>{
                 w.u8(9).str(mod_id).str(id).u32(*door).u32(*world);
@@ -366,6 +375,7 @@ impl Msg {
     pub fn decode(blob: &[u8]) -> Option<Msg> {
         let mut r = R(blob);
         let msg = match r.u8()? {
+            journal::TAG => return journal::Packet::decode(r.0).map(Msg::Journal),
             23 => Msg::Pivots { net: r_net(&mut r)?, nodes: read_pivots(&mut r)? },
             props::PROP => props::read_prop(&mut r)?,
             props::MOUNT => props::read_mount(&mut r)?,
@@ -992,6 +1002,7 @@ enum Role {
 /// A guest's open view of a host trunk.
 struct View {
     net: u64,
+    journal_key: Option<String>,
     container: FormId,
     /// What the host last said the trunk holds (what the view is put back to).
     baseline: BTreeMap<u32, i32>,
@@ -1002,6 +1013,7 @@ struct View {
 /// The co-op side of the shared vehicles (module notes).
 #[derive(Resource, Default)]
 pub struct CoopVehicles {
+    journal: journal::Journal,
     pub(crate) motions: Vec<Msg>,
     props: props::PropShare,
     role: Role,
@@ -1022,6 +1034,8 @@ pub struct CoopVehicles {
     // Guest.
     heard: BTreeMap<u64, CoopVehicle>,
     heard_dents: BTreeMap<u64, Vec<Dent>>,
+    // Stay off through hand-off, even if the lobby tables lag the disconnect.
+    pub(crate) departing: bool,
     guest: GuestTrunks,
     view: Option<View>,
     missing: BTreeSet<u64>,
@@ -1035,6 +1049,10 @@ impl CoopVehicles {
 
     /// A guest's save is taken now: what it holds for the host goes back to its character.
     pub(crate) fn before_save(&mut self, sim: &mut crate::sim::SimState) {
+        if self.view.as_ref().is_some_and(|v| v.journal_key.is_some()) {
+            reconcile_view(self, sim, None);
+        }
+        self.journal.sweep(&mut self.guest, sim, true);
         let back = self.guest.refund_deposits(&mut PlayerInventory(sim));
         if back > 0 {
             info!("vehicle share: the host did not answer before the save: {back} stored units are back in the inventory");
@@ -1233,12 +1251,14 @@ type SyncWorld<'w> = (
     Option<ResMut<'w, crate::sim::SimState>>,
     Option<Res<'w, crate::codemods::Launch>>,
     Option<Res<'w, crate::script::ScriptState>>,
+    Option<Res<'w, crate::save::LeaveSave>>,
 );
 
-/// The open menu and the container-open message [`sync`] drives for a guest.
+/// The open menu, the container-open message and the corner lines [`sync`] drives for a guest.
 type SyncUi<'w> = (
     Option<ResMut<'w, ActiveMenu>>,
     MessageWriter<'w, crate::OpenContainer>,
+    Option<ResMut<'w, crate::corner_messages::CornerMessages>>,
 );
 
 /// The current and next play state, which [`sync`] reads and may change for a guest.
@@ -1249,8 +1269,8 @@ type SyncPlayState<'w> = (
 
 /// The shared vehicles and trunks, each frame (module notes).
 pub(crate) fn sync(
-    (time, mut share, mut tables, bridge, mut sim, launch, script): SyncWorld,
-    (mut active_menu, mut open_container): SyncUi,
+    (time, mut share, mut tables, bridge, mut sim, launch, script, leave): SyncWorld,
+    (mut active_menu, mut open_container, corner): SyncUi,
     (state, mut next_state): SyncPlayState,
 ) {
     let share = &mut *share;
@@ -1264,6 +1284,10 @@ pub(crate) fn sync(
         }
         _ => Role::Off,
     };
+    // [design] Close the view and drop late answers exactly as on disconnect.
+    // A receipt for a credit after the final snapshot could cancel the only refund.
+    share.departing = role == Role::Guest && (share.departing || leave.is_some());
+    let role = if share.departing { Role::Off } else { role };
     if role == Role::Off {
         // No mod here takes these; they would pile up.
         let waiting = tables.as_deref().is_some_and(|t| t.actions_in.iter().any(|a| a.2 == game::VEHICLES));
@@ -1278,6 +1302,7 @@ pub(crate) fn sync(
         share.role = role;
         return;
     };
+    share.journal.sweep(&mut share.guest, sim, false);
     if role != share.role {
         match share.role {
             Role::Guest => leave_guest(share, sim, active_menu.as_deref_mut(), &state, &mut next_state),
@@ -1289,6 +1314,7 @@ pub(crate) fn sync(
             }
             Role::Off => {}
         }
+        share.journal.end_link();
         share.role = role;
         share.since = 0.0;
     }
@@ -1301,9 +1327,31 @@ pub(crate) fn sync(
         Role::Guest => guest_tick(share, &mut tables, (bridge, sim), active_menu.as_deref_mut(), &mut open_container, (&*state, &mut *next_state), dt),
         Role::Off => {}
     }
+    if let Some((net, n, reason)) = share.journal.notice.take() {
+        let line = format!("{n} not moved: {reason}");
+        // In the trunk's own menu, or in the corner once that is closed.
+        let view = share.view.as_ref().filter(|v| v.net == net).map(|v| v.container);
+        if let Some(m) = active_menu.as_deref_mut().and_then(|a| a.0.as_mut())
+            .filter(|m| matches!(m.mode, Mode::Container(id) if Some(id) == view)) {
+            m.refusal = Some(line);
+        } else if let Some(mut corner) = corner {
+            corner.push(crate::script_events::Note { text: line, ..default() });
+        }
+    }
 }
 
 impl CoopVehicles {
+    /// The load a guest left for did not happen: it is still in the host's world, and its
+    /// shared vehicles and trunks go on.
+    pub fn stayed(&mut self) {
+        self.departing = false;
+    }
+
+    /// A guest may get a replacement host stream without spending a frame offline.
+    pub fn host_stream_reset(&mut self) {
+        self.journal.end_link();
+    }
+
     /// A new stream in the same slot may have lost either the grant or its Ack.
     /// Repeat only the unsettled results, even if the view has since closed.
     pub fn replay_grants(&self, peer: u8, tables: &mut Tables) {
@@ -1315,6 +1363,7 @@ impl CoopVehicles {
     /// A new process in the same slot has no grants from the old one.
     pub fn guest_restarted(&mut self, peer: u8, bridge: &Phase2dBridge, sim: &mut crate::sim::SimState) {
         self.synced.remove(&peer);
+        self.journal.left(peer);
         self.trunks.peer_left(&mut HostStore { bridge, sim }, peer);
     }
 }
@@ -1328,6 +1377,7 @@ fn withdraw_vehicles(share: &CoopVehicles, tables: &mut Tables) {
 fn leave_host(share: &mut CoopVehicles, bridge: &Phase2dBridge, sim: &mut crate::sim::SimState) {
     let mut store = HostStore { bridge, sim };
     for peer in share.trunks.peers() {
+        share.journal.left(peer);
         let back = share.trunks.peer_left(&mut store, peer);
         if back > 0 {
             info!("vehicle share: co-op ended: {back} units player {} had not received went back into the trunks", peer + 1);
@@ -1350,6 +1400,10 @@ fn leave_guest(
     state: &State<crate::PlayState>,
     next: &mut NextState<crate::PlayState>,
 ) {
+    if share.view.as_ref().is_some_and(|v| v.journal_key.is_some()) {
+        reconcile_view(share, sim, None);
+    }
+    share.journal.sweep(&mut share.guest, sim, true);
     let back = share.guest.link_lost(&mut PlayerInventory(sim));
     if back > 0 {
         info!("vehicle share: the link to the host is gone: {back} stored units the host had not taken are back in the inventory");
@@ -1392,6 +1446,7 @@ fn host_tick(
         let known: BTreeSet<u8> = share.synced.iter().copied().chain(share.trunks.peers()).collect();
         for peer in known.difference(&guests).copied().collect::<Vec<_>>() {
             share.synced.remove(&peer);
+            share.journal.left(peer);
             let back = share.trunks.peer_left(&mut store, peer);
             if back > 0 {
                 touched = true;
@@ -1417,6 +1472,14 @@ fn host_tick(
             }
             let Some(msg) = Msg::decode(&blob) else { continue };
             match msg {
+                Msg::Journal(packet) => {
+                    if tables.trunk_peers.contains(&from) {
+                        if let Some((reply, changed)) = share.journal.receive_host(from, packet, &share.trunks, &mut store) {
+                            touched |= changed;
+                            send_to(tables, from, &Msg::Journal(reply));
+                        }
+                    }
+                }
                 Msg::RigDoorIntent{door}=>{
                     if let Some(&actor)=tables.actors.get(&from){bridge.queue_rig_door(actor,from,door);}
                 }
@@ -1448,6 +1511,7 @@ fn host_tick(
                     touched |= share.trunks.ack(&mut store, from, req).is_some();
                 }
                 Msg::Cancel { req } => {
+                    share.journal.cancel(from, req);
                     touched |= share.trunks.cancel(&mut store, from, req);
                 }
                 Msg::Repair { net } => {
@@ -1683,14 +1747,36 @@ fn reconcile_view(share: &mut CoopVehicles, sim: &mut crate::sim::SimState, menu
         return;
     }
     let baseline = v.baseline.clone();
+    let key = v.journal_key.as_deref();
     for (base, n) in taken {
         // The menu put the units in the inventory; out again until the host grants them.
+        if let Some(car) = key {
+            // The temporary view added plain units, never another group of
+            // the same base already in the character's inventory.
+            let exact = sim.world.inventory_mut(FormId::PLAYER_REF)
+                .is_ok_and(|inv| inv.try_remove_groups(FormId(base), &[(Extra::default(), n)]));
+            // Put on in the menu, say: out all the same, the host still has them.
+            let n = if exact { n } else { sim.world.remove_item(FormId::PLAYER_REF, FormId(base), n).unwrap_or(0) };
+            if n > 0 {
+                share.journal.request(&mut share.guest, net, car, base, n, None);
+            }
+            continue;
+        }
         let n = sim.world.remove_item(FormId::PLAYER_REF, FormId(base), n).unwrap_or(0);
         if let Some(req) = share.guest.take(net, base, n) {
             share.guest.say(req);
         }
     }
     for (base, groups) in stored {
+        if let Some(car) = key {
+            for (extra, n) in groups {
+                let held = share.journal.request(&mut share.guest, net, car, base, n, Some(extra));
+                if held < n {
+                    PlayerInventory(sim).give(base, extra, n - held);
+                }
+            }
+            continue;
+        }
         // Held out of the world until the host takes them.
         let (go, stay) = one_transfer(groups);
         for (extra, n) in stay {
@@ -1726,6 +1812,17 @@ fn guest_tick(
         }
         let Some(msg) = Msg::decode(&blob) else { continue };
         match msg {
+            Msg::Journal(packet) => {
+                if !tables.trunk_peers.contains(&0) {
+                    continue;
+                }
+                // A repeated answer or a proof changes nothing the menu shows.
+                let credits = share.journal.may_credit(&packet);
+                share.journal.receive_guest(packet, &mut share.guest, sim);
+                if let Some(view) = share.view.as_ref().filter(|_| credits) {
+                    refresh_menu(menu.as_deref_mut(), sim, Some(view.container));
+                }
+            }
             Msg::ObjectOwner { mod_id, id, owner } => {
                 let owner = if owner == VehicleOwner::CoopPlayer(me) { VehicleOwner::Player } else { owner };
                 bridge.receive_object_owner(mod_id, id, owner);
@@ -1833,9 +1930,15 @@ fn guest_tick(
             drop_view(sim, v.container);
         }
         let Some((base, name, pos)) = bridge.coop_trunk_view(net) else { continue };
+        let journal_key = if tables.trunk_peers.contains(&0) {
+            let Some(rec) = share.heard.get(&net) else { continue };
+            Some(trunk_key(&rec.mod_id, rec.object.as_ref().map(|o| o.0.as_str()), &rec.vehicle_key))
+        } else {
+            None
+        };
         let Some(container) = place_view(sim, base, &name, pos) else { continue };
         info!("vehicle share: opening the host's trunk of vehicle {net}");
-        share.view = Some(View { net, container, baseline: BTreeMap::new(), shown: false, age: 0.0 });
+        share.view = Some(View { journal_key, net, container, baseline: BTreeMap::new(), shown: false, age: 0.0 });
         share.guest.say(Msg::Open { net });
         if *state.get() == crate::PlayState::Playing {
             open.write(crate::OpenContainer { container: container.0 });
@@ -1868,6 +1971,9 @@ fn guest_tick(
     }
 
     // 6. The trunk messages in their order, no faster than the host takes them.
+    if tables.trunk_peers.contains(&0) {
+        share.journal.poll(&mut share.guest, Instant::now());
+    }
     for msg in share.guest.due(share.passed.as_secs_f32()) {
         send_to(tables, 0, &msg);
     }

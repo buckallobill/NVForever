@@ -21,6 +21,7 @@ pub(super) const RIDER_POSE: u32 = 8201;
 pub(super) const PEER_CHARACTER: u32 = 10037;
 /// The push that threw a player down, for the others' picture of the fall.
 pub(super) const SHOVE: u32 = 10038;
+pub(super) const TRUNK_JOURNAL: u32 = 10039;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
 const _: () = assert!(LOCAL.len() <= LIMIT);
@@ -60,6 +61,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         PEER_CHARACTER => Some("Guest Character"),
         SHOVE => Some("Ragdoll Shove"),
         TERMINAL_CHOICE => Some("Guest Terminal Choices"),
+        TRUNK_JOURNAL => Some("Shared Trunk Journal"),
         _ => None,
     }
 }
@@ -80,7 +82,7 @@ pub struct Offer {
 
 impl Default for Offer {
     fn default() -> Self {
-        Self { cores: 1, features: LOCAL.iter().copied().filter(|f| !matches!(f.id, RIDER_POSE | SHOVE)).collect() }
+        Self { cores: 1, features: LOCAL.iter().copied().filter(|f| !matches!(f.id, RIDER_POSE | SHOVE | TRUNK_JOURNAL)).collect() }
     }
 }
 
@@ -96,10 +98,19 @@ impl Offer {
     pub(super) fn game_mods(&mut self, poses: Option<bool>) {
         self.features = LOCAL.iter().copied().filter(|f| match f.id {
             RIDER_POSE => poses == Some(true),
+            TRUNK_JOURNAL => false,
             PEER_CHARACTER => poses.is_some(),
             // SHOVE is offered without mods too: the host can turn Experimental ragdolls on at any time.
             _ => true,
         }).collect();
+    }
+
+    pub(super) fn trunks(&mut self, enabled: bool) {
+        self.features.retain(|f| f.id != TRUNK_JOURNAL);
+        if enabled {
+            self.features.extend(LOCAL.iter().filter(|f| f.id == TRUNK_JOURNAL).copied());
+            self.features.sort_by_key(|f| f.id);
+        }
     }
 
     pub(super) fn select(&self, guest: &Self) -> Result<Self, Mismatch> {
@@ -202,6 +213,21 @@ impl Offer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trunks_require_two_vehicle_offers_of_the_same_revision() {
+        let mut a = Offer::default();
+        a.game_mods(Some(true));
+        let mut b = a.clone();
+        assert!(!a.has(TRUNK_JOURNAL));
+        a.trunks(true);
+        assert!(!a.select(&b).unwrap().has(TRUNK_JOURNAL));
+        assert!(!b.select(&a).unwrap().has(TRUNK_JOURNAL));
+        b.trunks(true);
+        assert!(a.select(&b).unwrap().has(TRUNK_JOURNAL));
+        b.bump_revision(TRUNK_JOURNAL);
+        assert!(!a.select(&b).unwrap().has(TRUNK_JOURNAL));
+    }
 
     #[test]
     fn every_local_feature_has_a_name() {
