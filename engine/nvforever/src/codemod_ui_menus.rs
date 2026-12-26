@@ -2230,7 +2230,7 @@ fn rebuild_panel_ui(
             ))
             .id();
         commands.spawn((
-            Text::new("ESC [X]"),
+            Text::new(if panel.pad { "B close" } else { "ESC [X]" }),
             ui_text_font(font_handle, 12.0),
             TextColor(Color::srgba(1.0, 0.85, 0.75, 1.0)),
             ChildOf(close_btn),
