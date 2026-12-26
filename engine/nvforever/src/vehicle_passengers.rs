@@ -824,6 +824,17 @@ impl VehiclePassengersState {
             })
     }
 
+    /// A live, present guest in front. Reserve room for both riders on the wire.
+    fn pillion_driver(&self, id: u32, actor: u32) -> bool {
+        let Some(&VehicleOccupant::Player(peer)) = self.seats.get(&(id, 0)) else { return false };
+        let rear = self.seats.get(&(id, 1));
+        self.coop_connected && self.remote_driver(id, peer)
+            && self.peers_here.contains(&peer) && self.peer_refs.get(&peer) == Some(&actor)
+            && actor != 0 && actor != PLAYER_REF && id != 0
+            && rear.is_none_or(|who| *who == VehicleOccupant::Player(0))
+            && self.seats.len() + usize::from(rear.is_none()) <= MAX_VEHICLE_SEATS
+    }
+
     /// Build the bounded `VehicleSeatSync` slice carried on `PlayerState` by the host.
     pub fn wire_seat_entries(&self) -> Vec<VehicleSeatSync> {
         let mut out = Vec::with_capacity(self.seats.len().min(MAX_VEHICLE_SEATS));
@@ -1609,7 +1620,13 @@ pub fn drive_passengers(
         }
     }
     if let Some(ride) = world_p.ride.as_deref_mut() {
-        if !is_guest && ride.local_pillion_root().is_some() {
+        if !is_host && ride.host_pillion_root().is_some() {
+            ride.leave_host_pillion(
+                world_p.player_seat.as_deref_mut(), world_p.player.as_deref_mut(),
+                world_p.phys.as_deref_mut(), world_p.bridge2d.as_deref(),
+            );
+        }
+        if !is_guest && ride.host_pillion_root().is_none() && ride.local_pillion_root().is_some() {
             if let Some(ps) = world_p.player_seat.as_deref_mut() {
                 ps.hold = None;
                 ps.seated = false;
@@ -1719,6 +1736,32 @@ pub fn drive_passengers(
         drive_companions(&mut state, &mut world_p, &mut actor_p, &q, &vehicles, dt);
         vehicles = collect_live_vehicles(&world_p, &q.transforms, &q.parents);
         rebuild_authoritative_seat_table(&mut state, &vehicles);
+        if let Some(ride) = world_p.ride.as_deref_mut().filter(|_| is_host) {
+            ride.confirm_pillion_drivers(|root, actor| {
+                let v = vehicles.iter().find(|v| matches!(v.kind, LiveVehicleRef::Bike(r) if r == root))?;
+                let token = world_p.handle_tokens.get(root).ok()?;
+                state.pillion_driver(v.vehicle_id, actor).then_some(token.0)
+            });
+        }
+    }
+    // A leave and re-entry can arrive together. Reconcile the reservation
+    // before publishing the table, even when the driver actor is unchanged.
+    if let Some(ride) = world_p.ride.as_deref_mut() {
+        if let Some(root) = ride.host_pillion_root().filter(|_| !ride.host_pillion_live()) {
+            ride.leave_host_pillion(
+                world_p.player_seat.as_deref_mut(), world_p.player.as_deref_mut(),
+                world_p.phys.as_deref_mut(), world_p.bridge2d.as_deref(),
+            );
+            for v in &mut vehicles {
+                if !matches!(v.kind, LiveVehicleRef::Bike(r) if r == root) {
+                    continue;
+                }
+                if let Some(seat) = v.seats.get_mut(1).filter(|s| s.occupant == Some(PLAYER_REF)) {
+                    seat.occupant = None;
+                    state.seats.remove(&(v.vehicle_id, 1));
+                }
+            }
+        }
     }
 
     // 3. Lock all seated NPCs and remote co-op puppets to their exact same-frame chassis
@@ -3154,6 +3197,10 @@ fn drive_companions(
                             .is_some_and(|b| b.engine_mount_actor(tok, sidx, cid).is_ok()),
                         LiveVehicleRef::Bike(root) => {
                             if let Some(ride) = world_p.ride.as_deref_mut() {
+                                // A player may have taken the seat during the approach.
+                                if ride.pillion(root) == Some(PLAYER_REF) {
+                                    continue;
+                                }
                                 ride.set_pillion(root, Some(cid));
                                 true
                             } else {
@@ -3354,7 +3401,7 @@ fn release_mesh_passengers(
         }
         let Some(seat) = v.seats.get_mut(1) else { continue };
         let key = (v.vehicle_id, seat.index);
-        if !matches!(state.seats.get(&key), Some(VehicleOccupant::Player(_))) {
+        if actor != PLAYER_REF && !matches!(state.seats.get(&key), Some(VehicleOccupant::Player(_))) {
             // Seated NPCs have no character controller. Restore it before publishing
             // the unmount so next tick's physics writes have a live target.
             let Some(phys) = world.phys.as_deref_mut() else { continue };
@@ -4224,6 +4271,48 @@ mod tests {
         assert!(!host.remote_driver(7, 2));
         host.set_coop_role::<true>(true, true, 0);
         assert!(host.seats.is_empty());
+    }
+
+    #[test]
+    fn only_a_live_guest_at_the_bars_can_carry_the_host() {
+        let mut host = VehiclePassengersState::default();
+        host.set_coop_role::<true>(true, true, 0);
+        host.driver_slots.insert(7, 0);
+        host.set_peer_refs(HashMap::from([(2, 42)]));
+        host.put_in_seat((7, 0), VehicleOccupant::Player(2));
+        assert!(!host.pillion_driver(7, 42));
+        host.set_peers_here(BTreeSet::from([2]));
+        assert!(host.pillion_driver(7, 42));
+        assert!(!host.pillion_driver(7, 43));
+        host.put_in_seat((7, 1), VehicleOccupant::Npc(44));
+        assert!(!host.pillion_driver(7, 42));
+        let seat = |index, role, actor| LiveSeatInfo {
+            index, role, occupant: Some(actor), seat_world_game: [0.0; 3],
+            door_world_game: [0.0; 3], exit_offset: [0.0; 3], facing: None, grips: None,
+        };
+        let bike = LiveVehicleInfo {
+            vehicle_id: 7, kind: LiveVehicleRef::Bike(Entity::PLACEHOLDER), label: String::new(),
+            half_extents: Vec3::ONE, pos_game: [0.0; 3], rot_game: Quat::IDENTITY.to_array(),
+            frame: Quat::IDENTITY, fwd_game: Vec3::Y, up_game: Vec3::Z, heading: 0.0,
+            speed_kmh: 0.0, velocity: [0.0; 3], motions: Default::default(),
+            exits: Default::default(), moves: Default::default(),
+            seats: vec![seat(0, SeatRole::Driver, 42), seat(1, SeatRole::Passenger, PLAYER_REF)],
+        };
+        rebuild_authoritative_seat_table(&mut host, &[bike]);
+        assert_eq!(host.seats[&(7, 1)], VehicleOccupant::Player(0));
+        assert!(host.pillion_driver(7, 42));
+        let mut guest = VehiclePassengersState::default();
+        guest.set_coop_role::<true>(true, false, 2);
+        let mut packet = PlayerState::at(Place::Exterior(1), [0.0; 3], 0.0);
+        packet.set_vehicle_seats(&host.wire_seat_entries());
+        guest.guest_apply_host_seats(packet.vehicle_seats());
+        assert_eq!(guest.seat_assignments(), host.seat_assignments());
+        host.seats.remove(&(7, 1));
+        guest.guest_apply_host_seats(&host.wire_seat_entries());
+        assert!(!guest.has_a_seat(0));
+        assert!(guest.has_a_seat(2));
+        host.forget_rider(2, [42, 43]);
+        assert!(!host.pillion_driver(7, 42));
     }
 
     #[test]

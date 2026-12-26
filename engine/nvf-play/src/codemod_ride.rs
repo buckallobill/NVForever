@@ -884,6 +884,8 @@ impl WheelMode {
 struct RemoteBike {
     generation: u32,
     actor: u32,
+    /// Handle of this ride while the host's seat table confirms this live guest.
+    pillion_token: Option<u64>,
     controls: RideControls,
     /// How far the rider leans forward (1) or back (-1).
     weight: f32,
@@ -1032,6 +1034,16 @@ fn guest_crash(bike: &Suspension, lean: f32, limits: Option<CrashTolerance>, ste
     .map(|lost| (CrashKind::Impact, lost))
 }
 
+/// [design] The host follows one particular driver's reservation, even if the
+/// same guest gets straight back on. A replacement mesh is a different ride.
+struct HostPillion {
+    root: Entity,
+    token: HandleToken,
+    driver_generation: u32,
+    markers: (Entity, Option<Entity>),
+    chase: Chase,
+}
+
 #[derive(Resource, Default)]
 pub struct RideToggle {
     /// Other players thrown off since [`RideToggle::take_thrown_guests`].
@@ -1071,7 +1083,7 @@ pub struct RideToggle {
     downed: std::collections::HashMap<Entity, DownedBike>,
     pending_crash: Option<RideCrash>,
     crash_monitor: Option<CrashMonitor>,
-    /// Bike root -> seated pillion actor FormID (companion or co-op guest stand-in).
+    /// Bike root -> seated actor, including PLAYER_REF for the host on the back.
     pillion: std::collections::HashMap<Entity, u32>,
     /// True while this client is a co-op guest (Activating a bike requests pillion seat on host).
     coop_guest: bool,
@@ -1079,7 +1091,8 @@ pub struct RideToggle {
     leaving: bool,
     /// Pending co-op guest bike activate toggle (root entity) captured by `activate()`.
     guest_bike_toggle: Option<Entity>,
-    /// Bike root this local player is riding as a pillion passenger (co-op guest).
+    host_pillion: Option<HostPillion>,
+    /// Local rear seat, or the shared pose path for a guest at the bars.
     local_pillion: Option<Entity>,
     guest_foot: GuestFoot,
     /// Who drives the bike the player sits behind, as an actor on this screen.
@@ -1725,6 +1738,23 @@ impl RideToggle {
         t: &mut Transform,
         projection: Option<&mut Projection>,
     ) {
+        if let (Some(rear), Some(pose)) = (&mut self.host_pillion, self.local_pillion_pose) {
+            if third {
+                let orbit = CameraOrbit {
+                    at: pose.eye,
+                    center: pose.bike_origin + pose.bike_frame * Vec3::Z * HALF[2],
+                    yaw: FRAC_PI_2 - pose.heading,
+                    offset: pose.heading - player.heading,
+                    distance: 4.0 * UNITS_PER_M,
+                };
+                let eye = rear.chase.clip_camera(phys, self.chassis.get(&rear.root).copied(), &orbit, dt);
+                orbit.aim(eye, t);
+            } else {
+                t.translation = space::to_bevy(pose.eye.to_array());
+                t.rotation = space::look_rotation(player.heading, player.pitch);
+            }
+            return;
+        }
         let Some(m) = self.mounted.as_mut() else {
             return;
         };
@@ -1862,6 +1892,13 @@ impl RideToggle {
 
     pub fn remote_driver(&self, root: Entity) -> Option<u32> {
         self.remote_bikes.get(&root).map(|r| r.actor)
+    }
+
+    /// A mesh mount alone does not identify a live player or their seat.
+    pub fn confirm_pillion_drivers(&mut self, mut confirmed: impl FnMut(Entity, u32) -> Option<u64>) {
+        for (&root, bike) in &mut self.remote_bikes {
+            bike.pillion_token = confirmed(root, bike.actor);
+        }
     }
 
     /// Seat another player on a bike that lies on the ground, turned as `rotation` (Bevy space): it
@@ -2201,6 +2238,65 @@ impl RideToggle {
         self.pillion.get(&root).copied()
     }
 
+    /// Called after the seat table and guest liveness have been refreshed.
+    pub fn host_pillion_live(&self) -> bool {
+        let Some(rear) = &self.host_pillion else { return false };
+        self.enabled && !self.coop_guest && self.local_pillion == Some(rear.root)
+            && self.pillion(rear.root) == Some(FormId::PLAYER_REF.0)
+            && self.remote_bikes.get(&rear.root).is_some_and(|driver| {
+                driver.generation == rear.driver_generation
+                    && driver.pillion_token == Some(rear.token.get())
+                    && Some(driver.actor) == self.pillion_driver
+            })
+    }
+
+    pub fn host_pillion_root(&self) -> Option<Entity> {
+        self.host_pillion.as_ref().map(|rear| rear.root)
+    }
+
+    /// Leave only our own reservation. A load or travel already chose the new feet.
+    pub fn leave_host_pillion(
+        &mut self,
+        seat: Option<&mut PlayerSeat>,
+        mut player: Option<&mut Player>,
+        phys: Option<&mut PhysState>,
+        bridge: Option<&crate::codemod_p2d::Phase2dBridge>,
+    ) {
+        let Some(rear) = self.host_pillion.take() else { return };
+        let pose = self.local_pillion_pose;
+        if self.pillion(rear.root) == Some(FormId::PLAYER_REF.0) {
+            self.set_pillion(rear.root, None);
+        }
+        self.set_local_pillion(None, None);
+        self.leaving = false;
+        if let Some(bridge) = bridge {
+            bridge.answer_use(rear.token, UseState::Idle);
+        }
+        let Some(seat) = seat else { return };
+        if seat.on.is_some() || seat.attached || bridge.is_some_and(|b| b.holds_player()) {
+            return;
+        }
+        if let Some(p) = player.as_deref_mut() {
+            p.body_eye = None;
+        }
+        let step_off = seat.hold.take().is_some() && !seat.moved_away;
+        seat.seated = false;
+        seat.game = false;
+        seat.leave = false;
+        seat.look = [0.0; 2];
+        seat.aloft = false;
+        seat.speed = 0.0;
+        let Some(phys) = phys else { return };
+        if let Some(c) = phys.player.as_mut() {
+            c.carrier = None;
+        }
+        if let (true, Some(pose), Some(player)) = (step_off, pose, player) {
+            let rot = Quat::from_rotation_z(-pose.heading);
+            let spot = find_safe_dismount_spot(phys, pose.bike_origin.to_array(), rot.to_array(), [GET_OFF_SIDE, 0.0, 24.0]);
+            place_dismounted_player(phys, player, spot);
+        }
+    }
+
     /// Mark whether this client is a co-op guest so bike activation routes through the host.
     pub fn set_coop_guest(&mut self, guest: bool) {
         self.coop_guest = guest;
@@ -2208,8 +2304,9 @@ impl RideToggle {
             self.guest_bike_toggle = None;
             self.guest_driver_speed = None;
             self.guest_controls = default();
-            self.local_pillion = None;
-            self.local_pillion_pose = None;
+            if self.host_pillion.is_none() {
+                self.set_local_pillion(None, None);
+            }
         }
     }
 
@@ -2710,6 +2807,10 @@ fn sync_ride_state(
 fn read_controls(input: ControlInput, mut ride: ResMut<RideToggle>, mut seat: ResMut<PlayerSeat>) {
     let burns = ride.handling.burn > 0.0;
     let own_keys = ride.handling.lift > 0.0;
+    if ride.host_pillion.is_some() && seat.hold.is_some() && seat.on.is_none() {
+        seat.game = true;
+        return;
+    }
     if ride.coop_guest && ride.local_pillion.is_some() {
         let controls = RideControls::read(&input);
         let controls = if own_keys { controls.with_own_keys(&input, ride.guest_airborne) } else { controls };
@@ -3658,7 +3759,9 @@ fn step_parked(
     for (&root, suspension) in parked.iter_mut() {
         // Another game moves these, or has them lie there: standing them on their stand here
         // would turn them away from the host's pose until it is drawn again.
-        if *local_pillion == Some(root) || stand_up_elsewhere.contains(&root) {
+        if (*local_pillion == Some(root) && !remote_bikes.contains_key(&root))
+            || stand_up_elsewhere.contains(&root)
+        {
             continue;
         }
         let Ok((mut tf, vis, mesh, profile)) = roots.get_mut(root) else {
@@ -7844,6 +7947,9 @@ struct Rider<'w, 's> {
     fell: Option<ResMut<'w, Messages<Fell>>>,
     ease: Option<ResMut<'w, crate::view_ease::ViewEase>>,
     get_off: Query<'w, 's, &'static RideGetOff>,
+    down: Option<Res<'w, crate::coop_downed::DownedScreen>>,
+    coop: Option<Res<'w, crate::coop_downed::CoopSeat>>,
+    owners: Query<'w, 's, &'static RideOwner>,
 }
 
 /// Seconds the view takes from the player on foot to the ride and back.
@@ -7864,9 +7970,10 @@ impl Rider<'_, '_> {
     }
 
     fn player_blocked(&self) -> bool {
-        if self.locks.as_deref().is_some_and(|l| l.movement) {
-            return true;
-        }
+        self.locks.as_deref().is_some_and(|l| l.movement) || self.player_fallen()
+    }
+
+    fn player_fallen(&self) -> bool {
         self.script
             .as_deref()
             .and_then(|s| s.rt.as_ref())
@@ -7874,6 +7981,72 @@ impl Rider<'_, '_> {
                 rt.game.knockout(FormId::PLAYER_REF).is_some()
                     || rt.game.is_dead(FormId::PLAYER_REF)
             })
+    }
+
+    fn leave_pillion(&mut self, ride: &mut RideToggle) {
+        if ride.host_pillion.is_some() {
+            self.ease_seat();
+        }
+        ride.leave_host_pillion(
+            Some(&mut self.seat), self.player.as_deref_mut(), self.phys.as_deref_mut(), self.vehicles.as_deref(),
+        );
+    }
+
+    fn snap_pillion(&mut self, ride: &mut RideToggle, bikes: &Bikes) -> bool {
+        let Some(rear) = &ride.host_pillion else { return false };
+        let root = rear.root;
+        let Ok((_, mesh, tf, vis)) = bikes.roots.get(root) else { return false };
+        if !ride.host_pillion_live() || *vis == Visibility::Hidden
+            || bikes.handle_tokens.get(root).map(|t| t.0).ok() != Some(rear.token.get())
+            || rear.markers != (mesh.rider, mesh.seat_rear)
+            || self.seat.moved_away || self.seat.on.is_some() || self.seat.attached
+            // Locked controls keep a rider in the seat, as they do at the bars.
+            || self.vehicle_took_seat() || self.player_fallen() || !self.owners.contains(root)
+            || !self.coop.as_deref().is_some_and(|seat| seat.host && !seat.guest)
+            || self.down.as_deref().is_some_and(|down| down.0.is_some())
+            || self.script.as_deref().and_then(|s| s.rt.as_ref())
+                .is_some_and(|rt| ride.pillion_driver.is_some_and(|id| rt.game.is_dead(FormId(id))))
+        {
+            return false;
+        }
+        let Some(player) = self.player.as_deref_mut() else { return false };
+        let Some(front) = bikes.marker(root, mesh.rider, tf) else { return false };
+        let back = match mesh.seat_rear {
+            Some(node) => {
+                let Some(at) = bikes.marker(root, node, tf) else { return false };
+                Some(at)
+            }
+            None => None,
+        };
+        let at = Vec3::from_array(space::to_game(pillion_world_pos_bevy(tf, front, back)));
+        let frame = bike_frame_from_rotation(tf.rotation);
+        let forward = frame * Vec3::Y;
+        let heading = forward.x.atan2(forward.y).rem_euclid(std::f32::consts::TAU);
+        let eye = at + frame * Vec3::Z * 49.0;
+        let eye = self.phys.as_deref().map_or(eye, |p| over_ground(p, eye));
+        player.heading = ride.local_pillion_pose.map_or(heading, |last| {
+            (player.heading + heading - last.heading).rem_euclid(std::f32::consts::TAU)
+        });
+        if ride.local_pillion_pose.is_none() {
+            player.pitch = 0.0;
+        }
+        player.feet = at.to_array();
+        player.body_eye = (!self.view.third_person_view()).then_some(eye.to_array());
+        ride.local_pillion_pose = Some(RidePose {
+            bike_origin: Vec3::from_array(space::to_game(tf.translation)),
+            rider: at, eye, heading, bike_frame: frame, ..default()
+        });
+        self.seat.hold = Some(player.feet);
+        self.seat.seated = true;
+        self.seat.game = true;
+        self.seat.leave = false;
+        self.seat.look = [0.0; 2];
+        self.seat.speed = ride.remote_forward_speed(root).unwrap_or_default().abs();
+        self.seat.aloft = ride.parked.get(&root).is_some_and(Suspension::airborne);
+        if let Some(c) = self.phys.as_deref_mut().and_then(|p| p.player.as_mut()) {
+            c.carrier = ride.chassis_ref(root).map(fnv_phys::Key::Ref);
+        }
+        true
     }
 
     fn dismount(&mut self, ride: &mut RideToggle) {
@@ -7953,7 +8126,26 @@ impl Rider<'_, '_> {
     }
 }
 
+/// Never place a passenger from the previous world beside the old bike.
+pub(crate) fn forget_host_pillion(world: &mut World) {
+    if world.get_resource::<RideToggle>().is_none_or(|r| r.host_pillion.is_none()) {
+        return;
+    }
+    let bridge = world.get_resource::<crate::codemod_p2d::Phase2dBridge>().cloned();
+    world.resource_scope(|world, mut ride: Mut<RideToggle>| {
+        let seat = world.get_resource_mut::<PlayerSeat>().map(Mut::into_inner);
+        ride.leave_host_pillion(seat, None, None, bridge.as_ref());
+    });
+    if let Some(mut player) = world.get_resource_mut::<Player>() {
+        player.body_eye = None;
+    }
+    if let Some(c) = world.get_resource_mut::<PhysState>().and_then(|p| p.into_inner().player.as_mut()) {
+        c.carrier = None;
+    }
+}
+
 fn release(mut ride: ResMut<RideToggle>, mut rider: Rider) {
+    rider.leave_pillion(&mut ride);
     rider.dismount(&mut ride);
     ride.pending_crash = None;
     ride.crash_monitor = None;
@@ -8112,6 +8304,12 @@ fn sync_seat(
     mut rider: Rider,
     time: Option<Res<Time>>,
 ) {
+    if ride.host_pillion.is_some() {
+        if rider.seat.hold.is_none() || !rider.snap_pillion(&mut ride, &bikes) {
+            rider.leave_pillion(&mut ride);
+        }
+        return;
+    }
     let Some(m) = &mut ride.mounted else { return };
     if rider.vehicles.as_deref().is_some_and(|b| b.ride_in_transit()) {
         return;
@@ -8178,6 +8376,12 @@ fn activate(
         input.just_pressed(Control::Activate)
     };
     if let Some(pillion_root) = ride.local_pillion {
+        if ride.host_pillion.is_some() {
+            if pressed {
+                rider.leave_pillion(&mut ride);
+            }
+            return pressed;
+        }
         // Behind somebody there is no brake to pull.
         let rolls = ride.guest_driver_speed.is_some_and(|kmh| kmh.abs() / 3.6 * UNITS_PER_M > LEAVE_SPEED);
         if !ride.gets_off(pressed, rolls) {
@@ -8296,7 +8500,7 @@ fn seat_for_mod(
     token: HandleToken,
     seat: Option<u8>,
 ) -> UseState {
-    let Some((root, _, at, _)) = bikes.roots.iter().find(|&(root, _, _, vis)| {
+    let Some((root, mesh, at, _)) = bikes.roots.iter().find(|&(root, _, _, vis)| {
         *vis != Visibility::Hidden && bikes.handle_tokens.get(root).is_ok_and(|t| t.0 == token.get())
     }) else {
         return UseState::Refused;
@@ -8322,6 +8526,27 @@ fn seat_for_mod(
         }
         ride.guest_bike_toggle = Some(root);
         return UseState::Asked;
+    }
+    if seat == Some(1) {
+        let Some(driver) = ride.remote_bikes.get(&root) else { return UseState::Refused };
+        if driver.pillion_token != Some(token.get()) || ride.pillion(root).is_some()
+            || rider.phys.is_none() || driver.stand.as_ref().is_some_and(Settle::lying)
+        {
+            return UseState::Refused;
+        }
+        let (actor, driver_generation) = (driver.actor, driver.generation);
+        ride.host_pillion = Some(HostPillion {
+            root, token, driver_generation, markers: (mesh.rider, mesh.seat_rear), chase: default(),
+        });
+        ride.set_pillion(root, Some(FormId::PLAYER_REF.0));
+        ride.set_local_pillion(Some(root), None);
+        ride.set_pillion_driver(Some(actor));
+        if !rider.snap_pillion(ride, bikes) {
+            rider.leave_pillion(ride);
+            return UseState::Refused;
+        }
+        rider.ease_seat();
+        return UseState::Seated;
     }
     if seat.unwrap_or(0) != 0 || !take_bike(ride, bikes, rider, root, RideControls::read(input)) {
         return UseState::Refused;
@@ -9577,10 +9802,93 @@ mod tests {
         assert!(!ride.riding_pillion());
     }
 
+    fn guest_at_bars() -> (App, Entity, crate::codemod_p2d::Phase2dBridge) {
+        let (mut app, root, bridge) = held_bike();
+        let world = app.world_mut();
+        world.insert_resource(crate::coop_downed::CoopSeat { host: true, guest: false });
+        world.entity_mut(root).insert(RideOwner(ride_mod()));
+        let mut ride = world.resource_mut::<RideToggle>();
+        assert!(ride.reserve_driver(root, 42));
+        ride.confirm_pillion_drivers(|_, _| Some(7));
+        (app, root, bridge)
+    }
+
+    #[test]
+    fn the_host_asks_for_the_back_explicitly_and_leaves_the_guest_driving() {
+        use fnv_codemod::phase2d::Phase2dHost;
+        let (mut app, root, bridge) = guest_at_bars();
+        assert_eq!(seat_now(&mut app, &bridge, None), UseState::Refused);
+        app.world_mut().resource_mut::<RideToggle>().set_pillion(root, Some(43));
+        assert_eq!(seat_now(&mut app, &bridge, Some(1)), UseState::Refused);
+        let mut ride = app.world_mut().resource_mut::<RideToggle>();
+        assert_eq!(ride.pillion(root), Some(43));
+        ride.set_pillion(root, None);
+        ride.confirm_pillion_drivers(|_, _| None);
+        assert_eq!(seat_now(&mut app, &bridge, Some(1)), UseState::Refused);
+        app.world_mut().resource_mut::<RideToggle>().confirm_pillion_drivers(|_, _| Some(7));
+        assert_eq!(seat_now(&mut app, &bridge, Some(1)), UseState::Seated);
+        let mut ride = app.world_mut().resource_mut::<RideToggle>();
+        ride.set_coop_guest(false);
+        assert!(ride.host_pillion_live() && ride.riding_pillion());
+        assert_eq!(ride.pillion(root), Some(FormId::PLAYER_REF.0));
+        assert!(ride.mounted_root().is_none() && ride.lamp_driver_root().is_none());
+        assert!(bridge.get_ride_state().is_none());
+        let guest = bridge.actor_ride(&ride_mod(), 42).unwrap();
+        assert!(bridge.actor_ride(&ride_mod(), FormId::PLAYER_REF.0).is_some());
+        ride.drive_remote(root, 0.75, 0.5, 0.0, false);
+        use_frame(&mut app, true);
+        let mut ride = app.world_mut().resource_mut::<RideToggle>();
+        assert_eq!(ride.take_guest_bike_toggle(), None);
+        assert_eq!(ride.pillion(root), None);
+        assert_eq!(ride.remote_driver(root), Some(42));
+        assert_eq!(ride.remote_bikes[&root].controls.gas, 0.75);
+        assert!(!ride.carries_player() && ride.pose().is_none());
+        assert_eq!(bridge.actor_ride(&ride_mod(), 42), Some(guest));
+        assert!(bridge.actor_ride(&ride_mod(), FormId::PLAYER_REF.0).is_none());
+        assert!(app.world().resource::<PlayerSeat>().hold.is_none());
+        // Beside the bike and from its own height, not from the seat's.
+        let bike = bike_game_pos(app.world(), root);
+        let feet = Vec3::from_array(app.world().resource::<Player>().feet);
+        assert!((feet.z - bike.z - 24.0).abs() < 0.01, "{feet} beside {bike}");
+        assert!((feet.truncate().distance(bike.truncate()) - GET_OFF_SIDE).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_hosts_eye_and_free_look_follow_the_rear_marker() {
+        let (mut app, root, bridge) = guest_at_bars();
+        let local = Vec3::new(-0.5, 0.75, 0.0);
+        let rear = app.world_mut().spawn((Transform::from_translation(local), ChildOf(root))).id();
+        app.world_mut().get_mut::<RideMesh>(root).unwrap().seat_rear = Some(rear);
+        assert_eq!(seat_now(&mut app, &bridge, Some(1)), UseState::Seated);
+        let world = app.world_mut();
+        let before = world.resource::<RideToggle>().pose().unwrap();
+        world.resource_mut::<Player>().heading = before.heading + 0.3;
+        let mut tf = world.get_mut::<Transform>(root).unwrap();
+        tf.translation.x += 120.0;
+        tf.rotation = bike_rotation(0.6, 0.1, 0.2);
+        let back = Vec3::from_array(space::to_game(tf.transform_point(local)));
+        // A script that locks the controls does not drop a passenger on the road.
+        world.insert_resource(ControlLocks { movement: true, ..default() });
+        world.run_system_cached(sync_seat).unwrap();
+        let pose = world.resource::<RideToggle>().pose().unwrap();
+        assert!(pose.rider.distance(back) < 0.001);
+        assert_eq!(world.resource::<PlayerSeat>().hold, Some(back.to_array()));
+        let player = world.remove_resource::<Player>().unwrap();
+        assert!(wrap_angle(player.heading - pose.heading - 0.3).abs() < 0.001);
+        let mut ride = world.resource_mut::<RideToggle>();
+        let mut view = Transform::default();
+        let mut phys = PhysState::default();
+        ride.camera(&mut phys, &player, false, 0.016, &mut view, None);
+        assert_eq!(view.translation, space::to_bevy(pose.eye.to_array()));
+        ride.camera(&mut phys, &player, true, 0.016, &mut view, None);
+        let target = space::to_bevy(pose.eye.to_array()) - view.translation;
+        assert!(target.length() > MIN_ARM && view.forward().dot(target.normalize()) > 0.999);
+    }
+
     #[test]
     fn a_mod_cannot_seat_the_player_where_activate_could_not() {
         let (mut app, root, bridge) = held_bike();
-        // The host rides in front only, and never where another player sits.
+        // The rear needs a confirmed guest. A guest at the bars keeps them.
         assert_eq!(seat_now(&mut app, &bridge, Some(1)), UseState::Refused);
         assert!(app.world_mut().resource_mut::<RideToggle>().reserve_driver(root, 42));
         assert_eq!(seat_now(&mut app, &bridge, Some(0)), UseState::Refused);
@@ -9598,6 +9906,59 @@ mod tests {
         app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.kill(FormId::PLAYER_REF, None);
         assert_eq!(seat_now(&mut app, &bridge, None), UseState::Refused);
         assert!(app.world().resource::<RideToggle>().mounted.is_none());
+    }
+
+    #[test]
+    fn the_rear_does_not_survive_a_new_driver_mesh_world_or_role() {
+        for cause in ["leave", "replacement", "disconnect", "wreck", "down", "hidden", "handle", "marker", "role", "death", "travel", "load"] {
+            let (mut app, root, bridge) = guest_at_bars();
+            assert_eq!(seat_now(&mut app, &bridge, Some(1)), UseState::Seated);
+            let world = app.world_mut();
+            let mut ride = world.resource_mut::<RideToggle>();
+            match cause {
+                "leave" => ride.release_driver(root),
+                "replacement" => {
+                    ride.release_driver(root);
+                    assert!(ride.reserve_driver(root, 42));
+                    ride.confirm_pillion_drivers(|_, _| Some(7));
+                }
+                "disconnect" => ride.release_guest_rider([42, 43]),
+                "wreck" => ride.set_pillion(root, None),
+                "down" => ride.confirm_pillion_drivers(|_, _| None),
+                "hidden" => *world.get_mut::<Visibility>(root).unwrap() = Visibility::Hidden,
+                "handle" => world.get_mut::<crate::vehicle_custom::VehicleHandleToken>(root).unwrap().0 = 8,
+                "marker" => world.get_mut::<RideMesh>(root).unwrap().seat_rear = Some(root),
+                "role" => world.resource_mut::<crate::coop_downed::CoopSeat>().host = false,
+                "death" => {
+                    world.insert_resource(ScriptState::over_no_plugins());
+                    world.resource_mut::<ScriptState>().rt.as_mut().unwrap().game.kill(FormId::PLAYER_REF, None);
+                }
+                "travel" => {
+                    world.resource_mut::<PlayerSeat>().moved_away = true;
+                    world.resource_mut::<Player>().feet = [77.0; 3];
+                }
+                "load" => {
+                    world.insert_resource(ScriptState::over_no_plugins());
+                    world.resource_mut::<Player>().feet = [88.0; 3];
+                    crate::save::restore_engine_for_test(world);
+                    assert_eq!(world.resource::<Player>().feet, [88.0; 3]);
+                    // The load takes the host's own seat only.
+                    assert_eq!(world.resource::<RideToggle>().remote_driver(root), Some(42));
+                }
+                _ => unreachable!(),
+            }
+            world.run_system_cached(sync_seat).unwrap();
+            if cause == "travel" {
+                assert_eq!(world.resource::<Player>().feet, [77.0; 3]);
+            }
+            let ride = world.resource::<RideToggle>();
+            assert!(!ride.carries_player() && ride.pose().is_none(), "{cause}");
+            assert_eq!(ride.pillion(root), None, "{cause}");
+            assert_eq!(ride.passenger_generation(root), None, "{cause}");
+            assert!(world.resource::<Player>().body_eye.is_none(), "{cause}");
+            let seat = world.resource::<PlayerSeat>();
+            assert!(seat.hold.is_none() && !seat.seated && !seat.game && !seat.leave, "{cause}");
+        }
     }
 
     #[test]
@@ -12452,6 +12813,29 @@ mod tests {
         assert!(ride.guest_airborne && ride.guest_wheels.iter().all(|w| !w.grounded));
         ride.set_local_pillion(None, None);
         assert!(!ride.guest_airborne);
+    }
+
+    #[test]
+    fn a_guest_still_moves_the_bike_when_the_host_sits_behind() {
+        let floor = [(900, [0.0, 0.0, -5.0], [40000.0, 40000.0, 5.0])];
+        let (mut world, root) = bare_bike_world(&floor, Vec3::ZERO);
+        let mut ride = world.resource_mut::<RideToggle>();
+        ride.parked.insert(root, Suspension::default());
+        assert!(ride.reserve_driver(root, 42));
+        ride.confirm_pillion_drivers(|bike, actor| (bike == root && actor == 42).then_some(7));
+        assert_eq!(ride.remote_bikes[&root].pillion_token, Some(7));
+        ride.set_pillion(root, Some(FormId::PLAYER_REF.0));
+        ride.set_local_pillion(Some(root), None);
+        for _ in 0..60 {
+            guest_steers(&mut world, root, 0.0, false);
+        }
+        assert!(bike_game_pos(&world, root).x > 10.0);
+        let mut ride = world.resource_mut::<RideToggle>();
+        assert_eq!(ride.remote_driver(root), Some(42));
+        assert!(ride.riding_pillion() && ride.lamp_driver_root().is_none());
+        ride.release_driver(root);
+        assert!(ride.reserve_driver(root, 43));
+        assert_eq!(ride.remote_bikes[&root].pillion_token, None);
     }
 
     #[test]

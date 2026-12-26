@@ -1768,6 +1768,7 @@ impl Phase2dBridge {
             st.surfaces.set_guest(guest);
             self.publish_activity(&st);
             st.mesh = default();
+            st.cancel_rear_request();
             st.doors.worlds.clear();
             st.doors.forget_follow();
             if !guest {

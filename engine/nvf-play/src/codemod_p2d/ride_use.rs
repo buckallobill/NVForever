@@ -95,6 +95,15 @@ impl Phase2dState {
         }
     }
 
+    /// An explicit rear request must never become a guest's generic Enter.
+    pub(super) fn cancel_rear_request(&mut self) {
+        let Some((token, Some(1))) = self.seat_player else { return };
+        self.seat_player = None;
+        if let Some(held) = self.uses.get_mut(&token) {
+            held.state = UseState::Refused;
+        }
+    }
+
     pub(super) fn ask_seat(&mut self, owner: OwnerScope, token: HandleToken, seat: Option<u8>) {
         let waiting = self.seat_player.is_some_and(|(t, _)| t == token);
         let held = self.uses.entry(token).or_insert_with(|| HeldUse::new(owner, false));
@@ -220,6 +229,17 @@ mod tests {
 
     fn tell(bridge: &Phase2dBridge, own: &OwnerScope, command: Phase2dCommand) {
         bridge.apply_actions(&[Phase2dAction::Command { owner: own.clone(), command }]);
+    }
+
+    #[test]
+    fn a_rear_request_cannot_follow_the_player_into_a_guest_session() {
+        let (bridge, own, token) = held();
+        assert!(bridge.press_use(token.get()));
+        tell(&bridge, &own, Phase2dCommand::SeatPlayer { token, seat: Some(1) });
+        bridge.set_coop_guest_mode(true);
+        assert_eq!(bridge.use_state(&own, token), UseState::Refused);
+        assert_eq!(bridge.step_uses(0.1, None), None);
+        assert!(bridge.press_use(token.get()));
     }
 
     #[test]
