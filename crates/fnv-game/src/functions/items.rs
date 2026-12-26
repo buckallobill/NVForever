@@ -173,6 +173,10 @@ pub fn get_item_count(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String
 /// player with RemoveAllItems and each card's OnAdd runs AddCardToPlayer, caravan.md §2].
 pub fn remove_all_items(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let to_player = a.opt_form(0) == Some(FormId::PLAYER_REF);
+    // A personal hold has its own save record. Story undo must not debit the return.
+    if g.coop_guest && to_player && ctx.subject().is_ok_and(|from| g.coop_checked.contains_key(&from)) {
+        return remove_all_items_now(g, ctx, a);
+    }
     no_hand_out(g, to_player, |g| story_items(g, ctx, |g| remove_all_items_now(g, ctx, a)))
 }
 
@@ -219,14 +223,9 @@ fn remove_all_items_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, Stri
             if to == FormId::PLAYER_REF && !g.coop_guest && g.coop_checkpoint_holds.remove(&from) {
                 g.coop_checkpoints.push((from, -1, None, true));
             }
-            // Co-op: the player's whole gear put away (Dead Money's bunker trap, SCPT
-            // 0x0100C59E `player.RemoveAllItems` into 0x0100EFCC): every guest
-            // hands over its own the same, and gets it back when the container gives the
-            // host's back (above) [design: the script names the player only; each player].
-            if from == FormId::PLAYER_REF && to != FormId::PLAYER_REF && !g.coop_guest && g.coop_effects.is_some() {
-                g.coop_checkpoints.push((to, -1, None, false));
-                g.coop_checkpoint_holds.insert(to);
-            }
+            // Dead Money's whole-gear strip (the bunker trap's script, `player.RemoveAllItems`
+            // into a container found by scanning the data) is not a weapon check: it makes no party and no
+            // guest hand-over (`fnv_game::coop::is_typed_weapon_check`); the guests' gear is their own story's.
             let moved = g.world.transfer_all_owned(from, to, keep_owner).map_err(|e| e.to_string())?;
             for &(item, count) in &moved {
                 g.emit(EventKind::ItemAdded { to, item, count, silent });
@@ -480,6 +479,9 @@ pub fn form_type_code(sig: &[u8; 4]) -> Option<i32> {
 /// the retain flag, otherwise the owner is cleared); without one they are destroyed.
 pub fn remove_all_typed_items(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let to_player = a.opt_form(0) == Some(FormId::PLAYER_REF);
+    if g.coop_guest && a.opt_form(0).is_some() && ctx.subject().is_ok_and(|from| from == FormId::PLAYER_REF || (to_player && g.coop_checked.contains_key(&from))) {
+        return remove_all_typed_items_now(g, ctx, a);
+    }
     no_hand_out(g, to_player, |g| story_items(g, ctx, |g| remove_all_typed_items_now(g, ctx, a)))
 }
 
@@ -506,6 +508,9 @@ fn remove_all_typed_items_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value
     let except_list = a.opt_form(4);
     if g.coop_guest {
         if let Some(container) = to.filter(|_| from == FormId::PLAYER_REF && code != 0) {
+            if g.coop_skip_weapon_checks {
+                return none();
+            }
             g.coop_check_in(container, code, except_list);
             return none();
         }
@@ -799,6 +804,19 @@ mod add_item_to_leveled_list_tests {
     const ITEM_B: u32 = 0x802;
     const LIST_ID: u32 = 0x810;
 
+    #[test]
+    fn no_type_on_a_link_without_weapon_checks_keeps_everything() {
+        use fnv_script::vm::ArgValue;
+        let f = fixture();
+        let mut g = game(&f);
+        g.coop_guest = true;
+        g.coop_skip_weapon_checks = true;
+        let ctx = Ctx { unit: "test".into(), opcode: 0, on: Some(FormId::PLAYER_REF), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+        let args = [ArgValue::Value(Value::Ref(0x915))];
+        remove_all_typed_items(&mut g, &ctx, &Args(&args)).unwrap();
+        assert!(g.coop_checked.is_empty());
+    }
+
     struct Fixture {
         data: GameData,
         forms: FormStore,
@@ -813,7 +831,8 @@ mod add_item_to_leveled_list_tests {
         .concat();
         let lvlo = [1u16.to_le_bytes().to_vec(), vec![0; 2], ITEM_A.to_le_bytes().to_vec(), 1u16.to_le_bytes().to_vec(), vec![0; 2]].concat();
         let lvli = record(b"LVLI", 0, LIST_ID, &[sub(b"EDID", z("OwnedLootList")), sub(b"LVLD", vec![0]), sub(b"LVLF", vec![0]), sub(b"LVLO", lvlo)]);
-        let bytes = [tes4(), top(b"MISC", &misc), top(b"LVLI", &lvli)].concat();
+        let player = record(b"NPC_", 0, FormId::PLAYER_BASE.0, &[sub(b"EDID", z("Player"))]);
+        let bytes = [tes4(), top(b"NPC_", &player), top(b"MISC", &misc), top(b"LVLI", &lvli)].concat();
         let plugins = [Plugin::parse(&bytes, "OwnedLvli.esm".into()).unwrap()];
         let lo = LoadOrder::new(&plugins).unwrap();
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
@@ -828,6 +847,37 @@ mod add_item_to_leveled_list_tests {
 
     fn game(f: &Fixture) -> Game<'_> {
         Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig { strict: true, ..Default::default() })
+    }
+
+    #[test]
+    fn a_personal_check_is_never_undone_as_story_loot() {
+        use fnv_script::vm::ArgValue;
+        let f = fixture();
+        let (me, locker, item) = (FormId::PLAYER_REF, FormId(0x915), FormId(ITEM_A));
+        let ctx = |on| Ctx { unit: "test".into(), opcode: 0, on: Some(on), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+        let target = |id: FormId| ArgValue::Value(Value::Ref(id.0));
+        let num = |v| ArgValue::Value(Value::Num(v));
+        for mode in 0..3 {
+            let mut g = game(&f);
+            g.coop_guest = true;
+            g.world.add_item(me, item, 3).unwrap();
+            if mode == 0 {
+                remove_all_typed_items(&mut g, &ctx(me), &Args(&[target(locker), num(0.0), num(1.0), num(31.0)])).unwrap();
+                assert_eq!(g.coop_check_out(locker), 3);
+            } else {
+                assert_eq!(g.coop_check_in(locker, 31, None), 3);
+                let args = [target(me)];
+                if mode == 1 {
+                    remove_all_items(&mut g, &ctx(locker), &Args(&args)).unwrap();
+                } else {
+                    remove_all_typed_items(&mut g, &ctx(locker), &Args(&args)).unwrap();
+                }
+            }
+            assert_eq!(g.world.item_count(me, item).unwrap(), 3);
+            let mut save = g.snapshot();
+            g.coop_story_to_undo().undo_on(&mut save);
+            assert_eq!(save.sim.refs[&me].inventory.as_ref().unwrap().count(item), 3);
+        }
     }
 
     #[test]
