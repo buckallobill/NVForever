@@ -11,10 +11,10 @@
 //!   (IsFacingUp).
 //! - **Getting up**: the ragdoll leaves the physics world, the actor stands where it was
 //!   again and plays the get-up clip of its side ([`crate::locomotion::ClipSet::getup`])
-//!   once, as a [`Dying`] clip from its first frame. The frame after, once the clip's
-//!   first pose is on the bones, the actor is turned and moved so that the clip's pelvis
-//!   and pelvis → head line lie where the ragdoll's did. When the clip is over the actor
-//!   is itself again.
+//!   once, as a [`Dying`] clip from its first frame. In the frame the clip's first pose is
+//!   on the bones, before it is drawn, the actor is turned and moved so that the clip's
+//!   pelvis and pelvis → head line lie where the ragdoll's did ([`lay_over`]). When the
+//!   clip is over the actor is itself again.
 //! - **Knockdowns** (PushActorAway, explosions; unconscious.md §5) fall the same way,
 //!   the ragdoll thrown with the knockdown's velocity (`Game::take_shove`); a body
 //!   already lying that is pushed again is shoved as a hit shoves a corpse.
@@ -24,9 +24,11 @@
 use crate::limbs::ActorRig;
 use crate::locomotion::{Dying, Flinch, Locomotion};
 use crate::ragdoll::{Corpse, Ragdolls};
+use bevy::math::Affine3A;
 use bevy::prelude::*;
+use nvf_assets::anim_play::{BlendPlayer, BoundClip};
 use nvf_assets::data::GameData;
-use nvf_play::phys::PhysState;
+use nvf_play::phys::{PhysState, StandingGround};
 use nvf_play::script::ScriptState;
 use nvf_play::RefVisual;
 use std::sync::Arc;
@@ -35,7 +37,10 @@ pub struct KnockoutsPlugin;
 
 impl Plugin for KnockoutsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<KnockoutShows>().add_systems(Update, show_knockouts.after(nvf_play::PlaySet::Activation)).add_systems(Last, report);
+        app.init_resource::<KnockoutShows>()
+            .add_systems(Update, show_knockouts.after(nvf_play::PlaySet::Activation))
+            .add_systems(PostUpdate, lay_over.before(bevy::transform::TransformSystems::Propagate))
+            .add_systems(Last, report);
     }
 }
 
@@ -60,13 +65,34 @@ pub struct KnockedOut {
     phase: Phase,
 }
 
+impl KnockedOut {
+    /// It lies, or is not yet laid over its ragdoll to get up: nothing but a script's move
+    /// may put its root elsewhere, or turn it.
+    pub(crate) fn stays_put(&self) -> bool {
+        !matches!(self.phase, Phase::Rising { .. })
+    }
+
+    /// How far over the ground its feet come to stand on its body is drawn at `now`
+    /// (`Time::elapsed_secs`): getting up it goes from the height of the ground it lay on
+    /// to that of the ground it stands on, which on a slope are not the same. 0 otherwise.
+    pub(crate) fn lift(&self, now: f32) -> f32 {
+        let Phase::Rising { until, lift, length, .. } = self.phase else { return 0.0 };
+        let left = (until - now) / length.max(1e-3);
+        let left = left.clamp(0.0, 1.0);
+        lift * left * left * (3.0 - 2.0 * left)
+    }
+}
+
 enum Phase {
     Down,
-    /// Its get-up clip starts this frame: the ragdoll's pelvis and head (world space).
-    Align { pelvis: Vec3, head: Vec3, length: f32 },
+    /// Its get-up clip starts (`until`: ends) and is to be laid over its ragdoll, whose
+    /// pelvis and head were there (world space).
+    Align { lay: (Vec3, Vec3), clip: Arc<BoundClip>, until: f32 },
     /// The clip plays until then (`Time::elapsed_secs`); the actor stands where it was
-    /// put to start it (`at`) and must not be moved by anything until the end.
-    Rising { until: f32, at: Vec3 },
+    /// put to start it (`at`) and must not be moved by anything until the end. Its body
+    /// began `lift` over (or under) the ground its feet come to ([`KnockedOut::lift`]);
+    /// the clip takes `length` seconds.
+    Rising { until: f32, at: Vec3, lift: f32, length: f32 },
 }
 
 /// What [`show_knockouts`] reads of an actor.
@@ -148,8 +174,6 @@ fn show_knockouts(
     mut shows: ResMut<KnockoutShows>,
     mut actors: Query<Shown>,
     globals: Query<&GlobalTransform>,
-    parents: Query<&ChildOf>,
-    mut residents: Option<ResMut<crate::residents::Residents>>,
     mut pushes: MessageWriter<nvf_play::combat::ActorPush>,
     actor_world: Option<Res<crate::actors::ActorWorld>>,
 ) {
@@ -223,6 +247,8 @@ fn show_knockouts(
                         pushes.write(nvf_play::combat::ActorPush { form_id: r.0, point: nvf_play::space::to_game(pelvis), dv });
                     }
                 }
+                // A script moved it: it gets up there.
+                ko.stood.translation = t.translation;
                 // The side it lies on, for IsFacingUp.
                 if let Some(up) = face_up(rig, &globals) {
                     if ko.face_up != Some(up) {
@@ -247,84 +273,36 @@ fn show_knockouts(
                     ragdolls.rest.remove(&r.0);
                     commands.entity(e).remove::<Corpse>();
                 }
-                *t = ko.stood;
                 let side = usize::from(ko.face_up == Some(false));
                 let clip: Option<Arc<_>> = lo.and_then(|lo| lo.set.getup[side].clone().or_else(|| lo.set.getup[1 - side].clone()));
                 shows.got_up += 1;
                 match (clip, lying) {
-                    (Some(clip), Some((pelvis, head))) => {
+                    // Its root stays until the clip is on the bones: they still lie.
+                    (Some(clip), Some(lay)) => {
                         let length = clip.clip.length();
                         info!("knockout: {:08X} gets up face {} ({:.1} s clip)", r.0, if side == 0 { "up" } else { "down" }, length);
                         shows.clips += 1;
-                        commands.entity(e).insert(Dying { clip: Some(clip), t: 0.0 });
-                        ko.phase = Phase::Align { pelvis, head, length };
+                        commands.entity(e).insert(Dying { clip: Some(clip.clone()), t: 0.0 });
+                        ko.phase = Phase::Align { lay, clip, until: now + length };
                     }
                     _ => {
+                        *t = ko.stood;
                         info!("knockout: {:08X} stands up (no get-up clip)", r.0);
                         rt.game.finish_getting_up(id);
                         commands.entity(e).remove::<(Dying, KnockedOut)>();
                     }
                 }
             }
-            Phase::Align { pelvis, head, length } => {
-                // The clip's first pose is on the bones: lay it over where the body lay.
-                if let Some((p, h)) = pelvis_head(rig, &globals) {
-                    let flat = |v: Vec3| Vec2::new(v.x, v.z);
-                    let (want, got) = (flat(head - pelvis), flat(h - p));
-                    if want.length() > 1.0 && got.length() > 1.0 {
-                        // Bevy y is up; a turn about it by `angle` takes `got` onto `want`.
-                        // Worked out in world space about the actor's own origin, then
-                        // brought into its parent's space (the world root: game space, z
-                        // up), where its transform lives.
-                        let angle = got.angle_to(want);
-                        let turn = Quat::from_rotation_y(-angle);
-                        let origin = gt.translation();
-                        let moved = origin + turn * (p - origin);
-                        let shift = Vec3::new(pelvis.x - moved.x, 0.0, pelvis.z - moved.z);
-                        let to_local = parents.get(e).ok().and_then(|c| globals.get(c.parent()).ok()).map_or(bevy::math::Affine3A::IDENTITY, |g| g.affine().inverse());
-                        let axis = to_local.transform_vector3(Vec3::Y).normalize_or(Vec3::Z);
-                        t.rotation = (Quat::from_axis_angle(axis, -angle) * t.rotation).normalize();
-                        t.translation += to_local.transform_vector3(shift);
-                        info!("knockout: {:08X} laid over its ragdoll: turned {:.0}°, moved {:.0} units", r.0, angle.to_degrees(), shift.length());
-                        // The body may have fallen to another level while limp: it gets up
-                        // on the ground under where it lies, not at the height it stood at
-                        // (#5331: Calvert Mansion's last wave is knocked out above the hole
-                        // in the ceiling for 3 seconds, to drop into the room; they stood
-                        // up again in the ceiling). Its ragdoll has left the physics world
-                        // by now, so the ray meets the floor. A body still on its way down
-                        // when its time is up (pushed over a cliff, it can be hundreds of
-                        // units above the slope) gets up at the ground under it too
-                        // ([`GROUND_LOOK_DOWN`]).
-                        let lying = nvf_play::space::to_game(pelvis);
-                        let ground = phys.as_deref_mut().and_then(|p| p.ground_below(lying, GROUND_LOOK_UP, GROUND_LOOK_DOWN)).map(|h| h.point[2]);
-                        let mut elsewhere = false;
-                        match ground {
-                            Some(z) if got_up_elsewhere(z, t.translation.z) => {
-                                info!("knockout: {:08X} fell {:.0} units while it lay: it gets up at z {:.0}, not {:.0}", r.0, t.translation.z - z, z, t.translation.z);
-                                t.translation.z = z;
-                                elsewhere = true;
-                            }
-                            _ => info!("knockout: {:08X} gets up at the height it stood at, z {:.0} (pelvis at z {:.0}, ground under it {})", r.0, t.translation.z, lying[2], ground.map_or("not found".to_string(), |z| format!("at z {z:.0}"))),
-                        }
-                        // A resident is drawn where its walker is, or its physics character
-                        // when it has one: the walker comes along, and the character is made
-                        // again where it stands when it next walks.
-                        if let Some(res) = residents.as_deref_mut() {
-                            res.put_walker(id, t.translation.to_array(), crate::nav::tr_heading(&t));
-                            // On another level the way it was on is gone: it takes up its
-                            // package afresh from where it stands (#7421).
-                            if elsewhere && res.got_up_elsewhere(&mut rt.game, id, t.translation.to_array(), crate::nav::tr_heading(&t)) {
-                                info!("knockout: {:08X} takes up its package afresh where it gets up", r.0);
-                            }
-                        }
-                        if let Some(p) = phys.as_deref_mut() {
-                            p.remove_npc(r.0);
-                        }
-                    }
+            // [`lay_over`] does it once the clip is on the bones. A body the clips do not
+            // reach stands up where it stood.
+            Phase::Align { until, .. } => {
+                if now >= until {
+                    *t = ko.stood;
+                    rt.game.finish_getting_up(id);
+                    commands.entity(e).remove::<(Dying, KnockedOut)>();
                 }
-                ko.phase = Phase::Rising { until: now + length, at: t.translation };
             }
-            Phase::Rising { until, at } => {
+            Phase::Rising { until, at, .. } => {
                 if now >= until {
                     // How far anything moved it along the ground during the clip (0: it
                     // stayed put); its transform is in game space (z up).
@@ -338,9 +316,127 @@ fn show_knockouts(
     }
 }
 
-/// A body lying this far, or further, from the height it stood at gets up at the height
-/// of the ground under it, game units [engineering choice: well over what a pose on a
-/// slope or a step differs by, under a storey].
+/// `bone`'s place under `root`, as its transforms have it now.
+fn under(bone: Entity, root: Entity, transforms: &Query<&mut Transform>, parents: &Query<&ChildOf>) -> Option<Affine3A> {
+    let (mut at, mut e) = (Affine3A::IDENTITY, bone);
+    while e != root {
+        at = transforms.get(e).ok()?.compute_affine() * at;
+        e = parents.get(e).ok()?.parent();
+    }
+    Some(at)
+}
+
+/// The place of an actor standing at `stood` (in its parent's space, `world` the parent's
+/// place) from which its pelvis and head, `pose` in its own space, lie along the ground
+/// where `lay` has them (world space), with the turn (radians) and the way there.
+/// `None` when either has no direction along the ground.
+fn laid_over(stood: Transform, world: Affine3A, pose: (Vec3, Vec3), lay: (Vec3, Vec3)) -> Option<(Transform, f32, f32)> {
+    let flat = |v: Vec3| Vec2::new(v.x, v.z);
+    let root = world * stood.compute_affine();
+    let (p, h) = (root.transform_point3(pose.0), root.transform_point3(pose.1));
+    let (want, got) = (flat(lay.1 - lay.0), flat(h - p));
+    if want.length() <= 1.0 || got.length() <= 1.0 {
+        return None;
+    }
+    // Bevy y is up; a turn about it by `angle` takes `got` onto `want`. Worked out in
+    // world space about the actor's own origin, then brought into its parent's space (the
+    // world root: game space, z up), where its transform lives.
+    let angle = got.angle_to(want);
+    let origin = Vec3::from(root.translation);
+    let moved = origin + Quat::from_rotation_y(-angle) * (p - origin);
+    let shift = Vec3::new(lay.0.x - moved.x, 0.0, lay.0.z - moved.z);
+    let to_local = world.inverse();
+    let axis = to_local.transform_vector3(Vec3::Y).normalize_or(Vec3::Z);
+    let mut t = stood;
+    t.rotation = (Quat::from_axis_angle(axis, -angle) * t.rotation).normalize();
+    t.translation += to_local.transform_vector3(shift);
+    Some((t, angle, shift.length()))
+}
+
+/// An actor about to get up, in the frame its clip's first pose is on its bones: laid over
+/// where its ragdoll lay before that frame is drawn. Until then root and bones lie as they
+/// did, whichever of [`show_knockouts`] and `locomotion::drive` ran first.
+fn lay_over(
+    time: Res<Time>,
+    mut script: Option<ResMut<ScriptState>>,
+    (mut phys, mut residents): (Option<ResMut<PhysState>>, Option<ResMut<crate::residents::Residents>>),
+    mut rising: Query<(Entity, &RefVisual, &ActorRig, &BlendPlayer, &mut KnockedOut)>,
+    mut transforms: Query<&mut Transform>,
+    globals: Query<&GlobalTransform>,
+    parents: Query<&ChildOf>,
+) {
+    for (e, r, rig, player, mut ko) in &mut rising {
+        let Phase::Align { lay, clip, .. } = &ko.phase else { continue };
+        if !player.layers[0].as_ref().is_some_and(|l| Arc::ptr_eq(&l.clip, clip)) {
+            continue;
+        }
+        let (lay, length) = (*lay, clip.clip.length());
+        let world = parents.get(e).ok().and_then(|c| globals.get(c.parent()).ok()).map_or(Affine3A::IDENTITY, |g| g.affine());
+        let at = |name: &str| {
+            let node = *rig.nodes.get(*rig.skel.by_name.get(name)?)?;
+            under(node, e, &transforms, &parents).map(|a| Vec3::from(a.translation))
+        };
+        let laid = at("Bip01 Pelvis").zip(at("Bip01 Head")).and_then(|pose| laid_over(ko.stood, world, pose, lay));
+        let mut t = ko.stood;
+        let mut lift = 0.0;
+        if let Some((there, angle, moved)) = laid {
+            t = there;
+            let id = fnv_sim::FormId(r.0);
+            info!("knockout: {:08X} laid over its ragdoll: turned {:.0}°, moved {:.0} units", r.0, angle.to_degrees(), moved);
+            // The body may lie higher or lower than where it stood when it fell: pushed
+            // or thrown along a slope, or fallen to another level (#5331: Calvert
+            // Mansion's last wave is knocked out above the hole in the ceiling for 3
+            // seconds, to drop into the room; they stood up again in the ceiling). It
+            // gets up on the ground under where it lies, and comes to stand on the ground
+            // under its feet ([`get_up_ground`]). Its ragdoll has left the physics world
+            // by now, so the rays meet the floor.
+            let lying = nvf_play::space::to_game(lay.0);
+            let stood = t.translation.z;
+            let ground = phys.as_deref_mut().and_then(|p| get_up_ground(lying, [t.translation.x, t.translation.y], |at, down| p.standing_ground(at, down)));
+            let mut feet = t.translation.to_array();
+            let mut elsewhere = false;
+            match ground {
+                Some((under, stands)) => {
+                    elsewhere = got_up_elsewhere(under.drawn, stood);
+                    if elsewhere {
+                        info!("knockout: {:08X} fell {:.0} units while it lay: it gets up at z {:.0}, not {:.0}", r.0, stood - under.drawn, under.drawn, stood);
+                    } else {
+                        info!("knockout: {:08X} gets up on the ground it lies on, z {:.0} (stood at z {:.0}, pelvis at z {:.0}, its feet come to z {:.0})", r.0, under.drawn, stood, lying[2], stands.drawn);
+                    }
+                    lift = under.drawn - stands.drawn;
+                    t.translation.z = under.drawn;
+                    feet[2] = stands.feet;
+                }
+                None => info!("knockout: {:08X} gets up at the height it stood at, z {:.0} (pelvis at z {:.0}, no ground found under it)", r.0, stood, lying[2]),
+            }
+            // A resident is drawn where its walker is, or its physics character
+            // when it has one: the walker comes along, and the character is made
+            // again where it stands when it next walks.
+            if let Some(res) = residents.as_deref_mut() {
+                // Only a resident's height goes over to its feet's while it gets up.
+                if !res.put_walker(id, feet, crate::nav::tr_heading(&t)) {
+                    lift = 0.0;
+                }
+                // On another level the way it was on is gone: it takes up its
+                // package afresh from where it stands (#7421).
+                if elsewhere && script.as_deref_mut().and_then(|s| s.rt.as_mut()).is_some_and(|rt| res.got_up_elsewhere(&mut rt.game, id, feet, crate::nav::tr_heading(&t))) {
+                    info!("knockout: {:08X} takes up its package afresh where it gets up", r.0);
+                }
+            }
+            if let Some(p) = phys.as_deref_mut() {
+                p.remove_npc(r.0);
+            }
+        }
+        if let Ok(mut root) = transforms.get_mut(e) {
+            *root = t;
+        }
+        ko.phase = Phase::Rising { until: time.elapsed_secs() + length, at: t.translation, lift, length };
+    }
+}
+
+/// A body lying this far, or further, from the height it stood at lies on another level,
+/// game units [engineering choice: well over what a pose on a slope or a step differs by,
+/// under a storey]: the way it was on is gone.
 const GOT_UP_ELSEWHERE: f32 = 48.0;
 
 /// How far above and below the lying pelvis the ground under a body getting up is looked
@@ -353,10 +449,39 @@ const GOT_UP_ELSEWHERE: f32 = 48.0;
 const GROUND_LOOK_UP: f32 = 8.0;
 const GROUND_LOOK_DOWN: f32 = 4096.0;
 
-/// Whether a body whose ground lies at `ground` gets up there rather than at the height
-/// it stood at, `stood`: when that is another level ([`GOT_UP_ELSEWHERE`]).
+/// The ground is followed from under the pelvis to where the actor comes to stand in
+/// pieces of at most this length, rising at most as much in each, game units [design:
+/// a slope of 45 degrees and a stair, and not the seat of a chair, which one look
+/// from high enough for the slope would take for the ground].
+const GROUND_PIECE: f32 = 12.0;
+
+/// Whether a body whose ground lies at `ground` lies on another level than the one it
+/// stood on at `stood` ([`GOT_UP_ELSEWHERE`]).
 fn got_up_elsewhere(ground: f32, stood: f32) -> bool {
     (ground - stood).abs() >= GOT_UP_ELSEWHERE
+}
+
+/// The ground under a body whose pelvis lies at `pelvis` (game space), and the ground at
+/// `feet`, where the actor stands once it is up. `ground` finds the ground under a place
+/// within a distance. From the pelvis to the feet the ground is followed piece by piece
+/// ([`GROUND_PIECE`]): off the edge of a table it goes down to the floor; at a wall, or at
+/// a drop as deep as another level, it is not followed further and the feet come to the
+/// last ground there was. `None` with no ground under the pelvis.
+fn get_up_ground(pelvis: [f32; 3], feet: [f32; 2], mut ground: impl FnMut([f32; 3], f32) -> Option<StandingGround>) -> Option<(StandingGround, StandingGround)> {
+    let under = ground([pelvis[0], pelvis[1], pelvis[2] + GROUND_LOOK_UP], GROUND_LOOK_UP + GROUND_LOOK_DOWN)?;
+    let from = Vec2::new(pelvis[0], pelvis[1]);
+    let way = Vec2::from_array(feet) - from;
+    // Leave the ray above the surface even on a 45 degree climb (standing_ground).
+    let pieces = (way.length() / (GROUND_PIECE - 0.5)).ceil() as usize;
+    let mut stands = under;
+    for i in 1..=pieces {
+        let at = from + way * (i as f32 / pieces as f32);
+        match ground([at.x, at.y, stands.bare + GROUND_PIECE], GROUND_PIECE + GOT_UP_ELSEWHERE) {
+            Some(next) => stands = next,
+            None => break,
+        }
+    }
+    Some((under, stands))
 }
 
 fn report(mut exit: MessageReader<AppExit>, shows: Res<KnockoutShows>) {
@@ -371,12 +496,141 @@ mod got_up_tests {
     use super::*;
 
     #[test]
-    fn only_another_level_moves_the_height() {
+    fn only_another_level_is_elsewhere() {
         assert!(!got_up_elsewhere(100.0, 100.0));
         assert!(!got_up_elsewhere(80.0, 100.0));
         assert!(!got_up_elsewhere(130.0, 100.0));
         assert!(got_up_elsewhere(-150.0, 100.0));
         assert!(got_up_elsewhere(160.0, 100.0));
+    }
+
+    /// The first surface under a place among those `at` has there, as a ray down finds it.
+    fn look(at: impl Fn(f32) -> Vec<f32>) -> impl FnMut([f32; 3], f32) -> Option<StandingGround> {
+        move |p, down| {
+            let z = at(p[0]).into_iter().filter(|z| *z < p[2] && *z >= p[2] - down).fold(f32::NEG_INFINITY, f32::max);
+            z.is_finite().then_some(StandingGround { bare: z, feet: z + 3.5, drawn: z })
+        }
+    }
+
+    /// The heights of the ground under a body lying at x 0, its pelvis 9 units over
+    /// `lies`, and under its feet 60 units along x.
+    fn heights(lies: f32, at: impl Fn(f32) -> Vec<f32>) -> Option<(f32, f32)> {
+        get_up_ground([0.0, 0.0, lies + 9.0], [60.0, 0.0], look(at)).map(|(under, stands)| (under.drawn, stands.drawn))
+    }
+
+    /// However little the ground it lies on differs from where it stood, it gets up on it.
+    #[test]
+    fn it_gets_up_on_the_ground_it_lies_on() {
+        for (stood, lies) in [(4269.0, 4223.0), (4200.0, 4220.0), (4240.0, 4240.0), (8315.0, 7242.0)] {
+            assert_eq!(heights(lies, |_| vec![lies]), Some((lies, lies)), "stood at {stood}");
+        }
+        assert_eq!(heights(100.0, |_| Vec::new()), None, "no ground: it keeps its height");
+    }
+
+    /// On a slope its feet come to stand higher or lower than its body lay.
+    #[test]
+    fn its_feet_follow_a_slope() {
+        for slope in [0.5_f32, -0.5, 0.9, -0.9, 1.0, -1.0] {
+            let (under, stands) = heights(0.0, |x| vec![x * slope]).unwrap();
+            assert!(under == 0.0 && (stands - 60.0 * slope).abs() < 1e-3, "slope {slope}: {under} {stands}");
+        }
+    }
+
+    #[test]
+    fn furniture_and_ledges_are_not_the_ground() {
+        // Lying on a table, its feet over the edge: from the table down to the floor.
+        assert_eq!(heights(36.0, |x| if x < 20.0 { vec![36.0, 0.0] } else { vec![0.0] }), Some((36.0, 0.0)));
+        // Lying before a chair or a counter: not up onto it.
+        for top in [30.0, 78.0] {
+            assert_eq!(heights(0.0, |x| if x > 20.0 { vec![top, 0.0] } else { vec![0.0] }), Some((0.0, 0.0)));
+        }
+        // Lying at the edge of a cliff: its feet stay at the edge's height.
+        assert_eq!(heights(0.0, |x| if x > 20.0 { vec![-1000.0] } else { vec![0.0] }), Some((0.0, 0.0)));
+        // Still falling when its time is up: the ground far below.
+        assert_eq!(get_up_ground([0.0, 0.0, 600.0], [0.0, 0.0], look(|_| vec![0.0])).map(|g| g.0.drawn), Some(0.0));
+    }
+
+    /// Getting up it goes from the ground it lay on to the one it stands on, without a jump.
+    #[test]
+    fn the_height_goes_over_while_the_clip_plays() {
+        let length = 2.4;
+        let ko = |phase| KnockedOut { stood: Transform::IDENTITY, face_up: None, left_up: None, phase };
+        let rising = ko(Phase::Rising { until: 10.0 + length, at: Vec3::ZERO, lift: 20.0, length });
+        assert_eq!((rising.lift(10.0), rising.lift(10.0 + length), rising.lift(11.0 + length)), (20.0, 0.0, 0.0));
+        let steps: Vec<f32> = (0..=60).map(|i| rising.lift(10.0 + length * i as f32 / 60.0)).collect();
+        assert!(steps.windows(2).all(|w| w[0] >= w[1] && w[0] - w[1] < 0.6), "{steps:?}");
+        assert_eq!(ko(Phase::Down).lift(10.0), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod lay_over_tests {
+    use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+    use nvf_assets::actor::PreparedSkeleton;
+    use nvf_assets::anim_play::Layer;
+    use std::collections::HashMap;
+
+    /// The world root: game space, z up, in Bevy's.
+    fn world_root() -> Transform {
+        Transform::from_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2))
+    }
+
+    /// Thrown 200 units off and swung round since it stood: its pelvis is put back over the
+    /// ragdoll's, its head in the ragdoll's direction, its feet at the height they were.
+    #[test]
+    fn it_gets_up_over_its_ragdoll() {
+        let world = world_root().compute_affine();
+        let stood = Transform::from_xyz(-69000.0, 49000.0, 4240.0).with_rotation(Quat::from_rotation_z(2.1)).with_scale(Vec3::splat(1.1));
+        let pose = (Vec3::new(3.0, -10.0, 8.0), Vec3::new(5.0, 50.0, 12.0));
+        for heading in [0.3_f32, 1.9, -2.6] {
+            let pelvis = world.transform_point3(Vec3::new(-69120.0, 49160.0, 4249.0));
+            let along = world.transform_vector3(Vec3::new(heading.cos(), heading.sin(), 0.05));
+            let (t, _, moved) = laid_over(stood, world, pose, (pelvis, pelvis + along * 55.0)).unwrap();
+            let root = world * t.compute_affine();
+            let (p, h) = (root.transform_point3(pose.0), root.transform_point3(pose.1));
+            assert!((p - pelvis).xz().length() < 0.1, "{p} {pelvis}");
+            assert!((h - p).xz().angle_to(along.xz()).abs() < 2e-3);
+            assert!((t.translation.z - 4240.0).abs() < 0.01 && t.scale == stood.scale && moved > 100.0);
+            assert!((t.rotation * Vec3::Z).distance(Vec3::Z) < 1e-4, "upright");
+        }
+        let up = (pose.0, pose.0 + Vec3::Z * 60.0);
+        assert!(laid_over(stood, world, up, (Vec3::ZERO, Vec3::X * 50.0)).is_none(), "a standing pose has no direction");
+    }
+
+    /// Its body is never drawn where it stood: root and bones lie as they did until the
+    /// clip is on the bones, and in that frame the root is moved with them.
+    #[test]
+    fn no_frame_shows_it_where_it_stood() {
+        let mut world = World::new();
+        world.init_resource::<Time>();
+        let place = world_root();
+        let top = world.spawn((place, GlobalTransform::from(place))).id();
+        let lies = Transform::from_xyz(120.0, 40.0, 30.0);
+        let e = world.spawn((lies, ChildOf(top))).id();
+        let hips = world.spawn((Transform::from_xyz(0.0, -200.0, 9.0), ChildOf(e))).id();
+        let head = world.spawn((Transform::from_xyz(0.0, 55.0, 2.0), ChildOf(hips))).id();
+        let skel = PreparedSkeleton { parents: vec![None, Some(0), Some(1)], by_name: HashMap::from([("Bip01 Pelvis".to_string(), 1), ("Bip01 Head".to_string(), 2)]), ..Default::default() };
+        let rig = ActorRig { reference: 7, base: 1, body: 1, skeleton: String::new(), skel: Arc::new(skel), nodes: vec![e, hips, head], base_scale: 1.0 };
+        let clip = crate::ragdoll::tests::clip();
+        let to_world = |v: Vec3| place.transform_point(v);
+        let lay = (to_world(Vec3::new(120.0, -160.0, 39.0)), to_world(Vec3::new(175.0, -160.0, 41.0)));
+        let player = BlendPlayer::new(vec![e, hips, head], Arc::new(vec![Transform::IDENTITY; 3]));
+        let ko = KnockedOut { stood: Transform::from_xyz(100.0, 40.0, 30.0), face_up: None, left_up: None, phase: Phase::Align { lay, clip: clip.clone(), until: 1.0 } };
+        world.entity_mut(e).insert((RefVisual(7), rig, player, ko));
+
+        world.run_system_once(lay_over).unwrap();
+        assert_eq!(*world.get::<Transform>(e).unwrap(), lies, "the clip is not on the bones yet");
+        assert!(world.get::<KnockedOut>(e).unwrap().stays_put());
+
+        // The clip's first pose, about the actor's own place.
+        world.get_mut::<Transform>(hips).unwrap().translation = Vec3::new(0.0, -6.0, 9.0);
+        world.get_mut::<BlendPlayer>(e).unwrap().layers[0] = Some(Layer { clip, phase: 0.0, weight: 1.0 });
+        world.run_system_once(lay_over).unwrap();
+        let root = place.compute_affine() * world.get::<Transform>(e).unwrap().compute_affine();
+        let drawn = root.transform_point3(Vec3::new(0.0, -6.0, 9.0));
+        assert!((drawn - lay.0).xz().length() < 0.01, "{drawn} {}", lay.0);
+        assert!(!world.get::<KnockedOut>(e).unwrap().stays_put(), "laid over: its walker has it");
     }
 }
 
