@@ -3042,6 +3042,7 @@ type SeamlessScripts<'w> = (Option<ResMut<'w, crate::seamless::Staged>>, Option<
 type HoldAndPlayer<'w> = (
     Res<'w, crate::pause::Paused>,
     Option<Res<'w, crate::coop_hold::CoopHold>>,
+    Option<Res<'w, crate::coop_downed::CoopSeat>>,
     SeamlessScripts<'w>,
     (Option<ResMut<'w, crate::player::Player>>, Option<ResMut<'w, crate::furniture::PlayerSeat>>),
 );
@@ -3527,7 +3528,7 @@ pub(crate) fn run_scripts(
     mut open: MessageWriter<OpenContainer>,
     mut used: MessageReader<ItemUsed>,
     (mut sit, mut terminals, mut lockpicks, mut doors, mut refused, pending_engine, joining, tweak_settings, new_game_clock, code_mods, frame, assets): UsesAndLoads,
-    (paused, hold, (mut seamless, staged_phys, real), (mut player, mut seat)): HoldAndPlayer,
+    (paused, hold, coop_seat, (mut seamless, staged_phys, real), (mut player, mut seat)): HoldAndPlayer,
     (cover, mut screen, bindings, tiles, page, mut mods_ticks, menu_to_open, voice, mut active, native_mcm_cfg): ScreenAndMenus,
 ) {
     let _timed = crate::waits::SCRIPTS.enter();
@@ -4044,7 +4045,9 @@ pub(crate) fn run_scripts(
         // `script_trigger::update`, #2571).
         rt.game.loading = loading;
         rt.game.player.live_capsule = player_capsule.map(|c| [c.radius, c.height]);
+        let hosting = coop_seat.as_deref().is_some_and(|seat| seat.host);
         if !rt.game.paused() {
+            let _triggers = hosting.then(|| crate::waits::TRIGGERS.enter());
             let objects = crate::script_trigger::objects_on_traps(&rt.triggers, &rt.game, &mut phys);
             crate::script_trigger::update(rt, &play, &phys, assets.as_deref(), player_capsule, joining.is_some(), &objects);
             if let Some(contacts) = crate::phys::itr_contacts::collect(&rt.game, &mut phys, &rt.triggers.inside) {
@@ -4063,6 +4066,7 @@ pub(crate) fn run_scripts(
             .filter(|(_, t)| *t > 0.0)
             .collect();
         with_ray_and_p2b(&mut phys, &play.0, location.world, &p2b_candidates, p2b_data.map(|d| &d.regions), || {
+            let _tick = hosting.then(|| crate::waits::GAME_TICK.enter());
             rt.game.tick();
             if let Some(mods) = rt.codemods.as_deref_mut() {
                 mods.tick(&mut rt.game);

@@ -18,7 +18,9 @@
 
 use super::*;
 use fnv_nav::Space;
+use nvf_play::waits::{self, Spot};
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 /// Exterior cells searched each way from a guest's cell: three cells cover the actor
 /// stream's [`super::replication::REACH`] (9000 units) even when the guest stands at the
@@ -26,6 +28,71 @@ use std::collections::BTreeSet;
 const AROUND: i32 = 3;
 /// How often the areas' cost is logged, seconds.
 const LOG_EVERY: f32 = 10.0;
+
+pub(crate) static DETECTION: Spot = Spot::new("detection");
+pub(crate) static COMBAT: Spot = Spot::new("drawn combat");
+pub(crate) static TAKE_CELLS: Spot = Spot::new("take cells");
+pub(crate) static MOVEMENT: Spot = Spot::new("packages and walks");
+pub(crate) static APART: Spot = Spot::new("separation");
+pub(crate) static SOCIAL: Spot = Spot::new("AI social");
+pub(super) static SEND: Spot = Spot::new("player state");
+pub(super) static EVENTS: Spot = Spot::new("events");
+pub(super) static DOORS: Spot = Spot::new("doors");
+pub(super) static STAND_INS: Spot = Spot::new("stand-ins");
+pub(super) static PUPPETS: Spot = Spot::new("puppets");
+pub(super) static FACTS: Spot = Spot::new("NPC hostility and vitals");
+pub(super) static STORY: Spot = Spot::new("story");
+pub(super) static PROGRESS: Spot = Spot::new("progress");
+pub(super) static FIELDS: Spot = Spot::new("stealth");
+pub(super) static COLD: Spot = Spot::new("out cold");
+pub(super) static REPLICATION: Spot = Spot::new("replication");
+pub(super) static DIRTY_TICK: Spot = Spot::new("dirty ticks");
+pub(super) static SWEEP_TICK: Spot = Spot::new("sweep ticks");
+pub(super) static DIGEST: Spot = Spot::new("digests");
+static AREAS: Spot = Spot::new("areas");
+
+/// [design] As in frame_parts, read the existing clocks without resetting them.
+/// These overlap (e.g. pathfinding inside AI, sweep ticks inside replication).
+const PARTS: &[&Spot] = &[
+    &AREAS, &waits::ACTORS, &TAKE_CELLS, &MOVEMENT, &APART, &SOCIAL,
+    &waits::SCRIPTS, &waits::TRIGGERS, &waits::GAME_TICK,
+    &DETECTION, &COMBAT, &waits::PHYSICS, &waits::AUDIO, &SEND, &EVENTS, &DOORS,
+    &STAND_INS, &PUPPETS, &FACTS, &PROGRESS, &STORY, &FIELDS, &COLD, &REPLICATION, &DIRTY_TICK,
+    &SWEEP_TICK, &DIGEST, &bevy::render::nvf_waits::PRESENT,
+];
+
+struct Reading {
+    times: Vec<(&'static str, Duration)>,
+    paths: u64,
+    pairs: (u64, u64),
+}
+
+impl Reading {
+    fn now(pairs: (u64, u64)) -> Self {
+        use bevy::render::nvf_waits::{main_stage, MAIN};
+        let main = MAIN.spent();
+        let mut times = vec![
+            ("update", main[main_stage::UPDATE as usize]),
+            ("post update", main[main_stage::POST_UPDATE as usize]),
+            ("render wait", main[main_stage::RENDER_WAIT as usize]),
+            ("paths", fnv_nav::path::probe::time()),
+        ];
+        times.extend(PARTS.iter().map(|s| (s.name(), s.spent())));
+        Self { times, paths: fnv_nav::path::probe::searches().0, pairs }
+    }
+
+    fn since(&self, before: &Self, frames: u32) -> String {
+        let per = 1.0 / f64::from(frames.max(1));
+        let parts: Vec<_> = self.times.iter().zip(&before.times).map(|((name, now), (_, was))| {
+            let ms = now.saturating_sub(*was).as_secs_f64() * 1000.0 * per;
+            format!("{name} {ms:.3}")
+        }).collect();
+        let paths = self.paths.saturating_sub(before.paths);
+        let pairs = self.pairs.0.saturating_sub(before.pairs) as f64 * per;
+        let skipped = self.pairs.1.saturating_sub(before.pairs.1) as f64 * per;
+        format!("{} ms/frame (overlapping), {paths} path searches in window, {pairs:.0} trigger pairs/frame, {skipped:.0} box searches skipped/frame", parts.join(", "))
+    }
+}
 
 /// The host's record of its guests' areas.
 #[derive(Default)]
@@ -42,6 +109,7 @@ pub(super) struct Areas {
     pub(super) far_secs: f64,
     /// `Residents::ai_seconds` at the last cost line.
     ai_secs: f64,
+    before: Option<Reading>,
 }
 
 /// The host's side, each frame: the guests' surroundings join what it simulates.
@@ -51,16 +119,31 @@ pub(super) fn coop_areas(
     mut coop: ResMut<Coop>,
     mut streamer: ResMut<Streamer>,
     (mut script, residents, world, loc): (Option<ResMut<nvf_play::script::ScriptState>>, Option<Res<Residents>>, Option<Res<WorldData>>, Option<Res<Location>>),
+    sim: Option<Res<nvf_play::sim::SimState>>,
+    phys: Option<Res<nvf_play::phys::PhysState>>,
 ) {
     let coop = &mut *coop;
     let hosting = coop.link.as_ref().is_some_and(|l| l.is_host());
-    let game = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &mut rt.game);
-    let (Some(game), Some(world), Some(loc), true) = (game, world, loc, hosting) else {
+    let rt = script.as_deref_mut().and_then(|s| s.rt.as_mut());
+    let (Some(rt), Some(world), Some(loc), true) = (rt, world, loc, hosting) else {
+        coop.areas.before = None;
         if !streamer.coop_areas.is_empty() {
             streamer.coop_areas.clear();
         }
         return;
     };
+    let game = &mut rt.game;
+    let now = time.elapsed_secs();
+    if coop.areas.before.is_none() {
+        coop.areas = Areas {
+            last: std::mem::take(&mut coop.areas.last),
+            last_log: now,
+            before: Some(Reading::now(rt.triggers.host_pairs)),
+            ai_secs: residents.as_deref().map_or(0.0, |r| r.ai_seconds),
+            ..Default::default()
+        };
+    }
+    let timed = AREAS.enter();
     let here = place_of(&loc);
     let mut areas = Vec::new();
     let mut now_list = Vec::new();
@@ -82,10 +165,7 @@ pub(super) fn coop_areas(
                 if same_world && streamer.loaded.contains_key(&centre) {
                     continue;
                 }
-                let around: BTreeSet<_> = exterior_cells_within_reach(s.feet, super::replication::REACH)
-                    .into_iter()
-                    .filter(|c| !same_world || !streamer.loaded.contains_key(c))
-                    .collect();
+                let around = guest_cells(s.feet, same_world, |c| streamer.loaded.contains_key(c));
                 if around.is_empty() {
                     continue;
                 }
@@ -112,11 +192,11 @@ pub(super) fn coop_areas(
         streamer.coop_areas = areas;
     }
     game.set_coop_cells(cells);
+    drop(timed);
     // The cost: frame time, the process's memory and each area's actors, now and then.
     let a = &mut coop.areas;
     a.frames += 1;
     a.frame_secs += time.delta_secs();
-    let now = time.elapsed_secs();
     if now - a.last_log >= LOG_EVERY {
         let undrawn = residents.as_deref().map(|r| r.simulated_undrawn(&world, &streamer)).unwrap_or_default();
         let per: Vec<String> = streamer
@@ -141,19 +221,37 @@ pub(super) fn coop_areas(
         // What of it these actors cost, for a before and after (#9598).
         let ms = |s: f64| 1000.0 * s / f64::from(a.frames.max(1));
         let ai = residents.as_deref().map_or(0.0, |r| r.ai_seconds);
+        let reading = Reading::now(rt.triggers.host_pairs);
+        let parts = reading.since(a.before.as_ref().expect("host window started"), a.frames);
+        a.before = Some(reading);
+        let cells: usize = streamer.coop_areas.iter().map(|area| area.cells.len().max(1)).sum();
         info!(
-            "co-op cost: per frame: residents' AI {:.3} ms, their poses {:.3} ms, NPC states {:.3} ms (poses included), far fights {:.3} ms; {} actors simulated undrawn",
+            "co-op cost: per frame: residents' AI {:.3} ms, their poses {:.3} ms, NPC states {:.3} ms (poses included), far fights {:.3} ms; {} actors simulated undrawn, {} guest slots, {cells} guest AI cells, {} residents, {} NPC states, {} NPC bodies, {} materialised refs; {parts}",
             ms((ai - a.ai_secs).max(0.0)),
             ms(a.poses_secs),
             ms(a.share_secs),
             ms(a.far_secs),
-            undrawn.len()
+            undrawn.len(),
+            coop.peers.len(),
+            residents.as_deref().map_or(0, Residents::resident_count),
+            coop.repl.host_npcs.len(),
+            phys.as_deref().map_or(0, |p| p.npcs.len()),
+            sim.as_deref().map_or(0, |s| s.world.changed().len())
         );
         (a.ai_secs, a.poses_secs, a.share_secs, a.far_secs) = (ai, 0.0, 0.0, 0.0);
         a.last_log = now;
         a.frames = 0;
         a.frame_secs = 0.0;
     }
+}
+
+/// [design] Filter the reach set in place. The host's grid matters only in its own world.
+fn guest_cells(feet: [f32; 3], same_world: bool, drawn: impl Fn(&(i32, i32)) -> bool) -> BTreeSet<(i32, i32)> {
+    let mut around = exterior_cells_within_reach(feet, super::replication::REACH);
+    if same_world {
+        around.retain(|c| !drawn(c));
+    }
+    around
 }
 
 /// Exterior grid cells around `feet` whose nearest horizontal point lies within `reach`
@@ -210,6 +308,25 @@ pub(crate) fn private_mb() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cost_counts_only_the_window_and_amortises_intermittent_work() {
+        let reading = |ms, paths, pairs| Reading { times: vec![("work", Duration::from_millis(ms))], paths, pairs };
+        let before = reading(100, 99, (200, 70));
+        let after = reading(105, 102, (280, 130));
+        assert_eq!(after.since(&before, 4), "work 1.250 ms/frame (overlapping), 3 path searches in window, 20 trigger pairs/frame, 15 box searches skipped/frame");
+    }
+
+    #[test]
+    fn guest_cells_match_filtering_the_full_reach_set() {
+        let drawn = |c: &(i32, i32)| c.0 < -1;
+        for feet in [[0.0; 3], [-1.0, 2048.0, 0.0], [-4097.0, -4097.0, 0.0]] {
+            for same in [true, false] {
+                let old: BTreeSet<_> = exterior_cells_within_reach(feet, replication::REACH).into_iter().filter(|c| !same || !drawn(c)).collect();
+                assert_eq!(guest_cells(feet, same, drawn), old);
+            }
+        }
+    }
 
     #[test]
     fn guest_at_cell_center_includes_only_25_cells_within_reach() {

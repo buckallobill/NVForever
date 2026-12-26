@@ -104,6 +104,7 @@ pub(super) fn actors(time: Res<Time>, mut coop: ResMut<Coop>, sim: Option<ResMut
         return;
     }
     state.looked = Some(now);
+    let _timed = super::areas::COLD.enter();
     let (Some(mut sim), Some(rt)) = (sim, script.as_deref_mut().and_then(|s| s.rt.as_mut())) else { return };
     let players: Vec<FormId> = coop.peers.values().filter_map(|p| p.actor).collect();
     let guests: Vec<(u8, Place, [f32; 3])> = coop.peers.iter().filter(|(_, p)| !p.lost).filter_map(|(&id, p)| p.samples.back().map(|(_, s)| (id, s.place, s.feet))).collect();
