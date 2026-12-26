@@ -827,6 +827,12 @@ mod player_grab_event_tests {
         assert_eq!(q(&mut g, "SetFunctionValue (GetIsActivationPromptShown)"), XVal::Num(0.0));
         g.menu = None;
         assert_eq!(q(&mut g, "SetFunctionValue (GetIsActivationPromptShown)"), XVal::Num(1.0));
+
+        // A code mod's script.call asks the same.
+        let ctx = crate::functions::Ctx { unit: "t".into(), opcode: 0, on: None, self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+        assert_eq!(g.invoke_gameplay_extender("GetIsActivationPromptShown", &ctx, &[]), Some(Ok(XVal::Num(1.0))));
+        g.menu = Some(1002);
+        assert_eq!(g.invoke_gameplay_extender("GetIsActivationPromptShown", &ctx, &[]), Some(Ok(XVal::Num(0.0))));
     }
 }
 

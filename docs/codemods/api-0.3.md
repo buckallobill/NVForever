@@ -317,6 +317,10 @@ See [the choice handler](../../engine/nvf-play/src/codemod_p2c.rs#L2312-L2364).
   `script.call("IsAiming", nil, {})` returns 1 while this machine's own player aims with a
   gun out, whether aiming is set to hold or to toggle. It answers for the player only;
   another actor is an error. On a co-op guest it answers for the guest.
+- **Is a use prompt on screen (`GetIsActivationPromptShown`, Luau, through `script.call`):**
+  `script.call("GetIsActivationPromptShown", nil, {})` returns 1 while the thing under this
+  machine's crosshair shows its prompt and no menu is open. On a co-op guest it answers for
+  the guest.
 - **Is somebody knocked down (`GetIsRagdolled`, Luau, through `script.call`):**
   `script.call("GetIsRagdolled", actor, {})` returns 1 from the moment `actor` (the player,
   `0x14`, too) is knocked down or out until the get-up is over, and for a dead body.
