@@ -3705,9 +3705,10 @@ mod tests {
         const PARENT: u32 = 0x1300;
         const CHILD: u32 = 0x1301;
         const OFF: u32 = 0x1302;
+        const EDITED: u32 = 0x1303;
         let mut table = fnv_sim::RefTable::default();
         table.refs.insert(FormId(PARENT), placed_in(PARENT, HOLDING, true, None));
-        for (id, parent) in [(CHILD, Some(PARENT)), (OFF, None)] {
+        for (id, parent) in [(CHILD, Some(PARENT)), (OFF, None), (EDITED, None)] {
             let mut actor = placed_in(id, HOLDING, true, parent);
             actor.sig = *b"ACHR";
             table.refs.insert(actor.id, actor);
@@ -3716,13 +3717,14 @@ mod tests {
         let forms: &'static fnv_sim::FormStore = Box::leak(Box::default());
         let mut sim = nvf_play::sim::SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) };
         sim.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(HERE));
+        sim.world.set_enable_parent(FormId(EDITED), Some(FormId(PARENT)));
         let mut game = crate::outfits::tests::game(fnv_sim::World::new(forms, refs, Default::default()));
         let mut coop = Coop::new(String::new());
         let flag = |reference, enabled, deleted| Change { reference, value: Value::Enabled { enabled, deleted } };
         let feet = [10.0, 20.0, 30.0];
         let mut changes = Vec::new();
         let mut poses = Vec::new();
-        for reference in [CHILD, OFF] {
+        for reference in [CHILD, OFF, EDITED] {
             changes.push(flag(reference, false, false));
             changes.push(Change { reference, value: Value::Anim { furniture: 0, weapon: 0, hostile: false, space: HERE } });
             poses.push(ActorPose { reference, feet, heading: 0.0, pitch: 0.0, flags: 0, attacks: 0, blocks: 0 });
@@ -3734,9 +3736,14 @@ mod tests {
         assert_eq!(sim.world.peek(child).map(|s| (s.cell, s.pos)), Some((Some(FormId(HERE)), feet)));
         assert!(game.take_teleported().contains(&child));
         assert!(!sim.world.present(child), "still waiting for its parent");
+        let edited = FormId(EDITED);
+        assert_eq!(sim.world.peek(edited).unwrap().cell, Some(FormId(HERE)));
+        assert!(!sim.world.peek(edited).unwrap().enabled());
 
         receive(&mut coop, &mut sim, None, &[flag(PARENT, true, false)], vec![], 1.2);
         assert!(sim.world.present(child));
+        assert!(sim.world.present(edited));
+        assert!(!sim.world.peek(edited).unwrap().enabled());
         assert!(!sim.world.peek(child).unwrap().enabled(), "its own flag stays off");
         receive(&mut coop, &mut sim, None, &[flag(CHILD, false, true)], vec![], 1.3);
         assert!(!coop.npcs.contains_key(&CHILD) && !sim.world.present(child), "deletion still wins");
