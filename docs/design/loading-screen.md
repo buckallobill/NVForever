@@ -119,6 +119,17 @@ A travel asked for under it goes out behind it and is waited for too.
   14 s comes 14 s after the world can be played, with the world and the scripts run for
   14 s; the world aids' late-start rule (`pause::WorldAidClock`, `SCRIPTS_START_SECONDS`)
   then never holds them back. A run lasts its seconds plus its start.
+- **The code mods' first models** (`loading::ModsWait`; only with a code mod on, only after a
+  load or a start). A mod runs once the game does, so the screen cannot wait for what it puts
+  in the world. Its picture can: it stays over the mods' first frames (`MODS_FRAMES`), and
+  when a model came, for at least half a second of the game (`MODS_SETTLE_SECS`: a mod sits the
+  player on it) and until its looks are read and every pipeline asked for by then is ready, 8 s
+  at most (`MODS_CAP_SECS`). After the first second the world stands still under it, and no
+  input gets through. That stillness counts on no clock either; the second before it does, so
+  a test aid's step in the first second of a run is behind the picture. Log: `loading screen:
+  its picture stayed <s> s more for the code mods' models (<why>)`. [observed 2026-12-26, a
+  laptop with nothing kept from an earlier run: a horse whole 3.85 s after the screen, its last
+  pipeline ready after 4.1 s.]
 - **The picture first.** The first render frame blocks on a blit pipeline [design:
   bevy_core_pipeline 0.20.1 `prepare_view_upscaling_pipelines`], compiled on the pool that
   also reads models and cells, so the world's reads delayed the screen: its picture showed

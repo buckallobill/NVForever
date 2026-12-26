@@ -2598,7 +2598,8 @@ fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>
     // Behind a loading screen the place is the one being left: the last state sent goes on,
     // marked as loading, so the others' copies of this player leave that place at once
     // (a fast travel's trip, a door's) and do not stand there while the load lasts.
-    let in_state = state.as_ref().is_some_and(|s| *s.get() == PlayState::Loading);
+    // A load's picture kept for the code mods' models is the same screen going on.
+    let in_state = state.as_ref().is_some_and(|s| *s.get() == PlayState::Loading) || loading.as_deref().is_some_and(Loading::mods_picture);
     if in_state || loading.as_deref().is_some_and(|l| l.travelling() && last.is_some()) {
         if let Some(mut s) = last.take() {
             if !s.loading() {

@@ -44,6 +44,11 @@
 //! - A script's EnableLoadingMenu before it moves the player makes that travel's screen
 //!   one for anywhere ([`Loading::generic_next`]). The original's few seconds of screen
 //!   for the call alone, with no travel, are not built (no shipped call is alone).
+//! - After a load with code mods on, the picture stays over the first frames of the game a
+//!   little longer: the mods get their first ticks, and what they put in the world then (the
+//!   horse a save was made on) is drawn whole before anyone sees it ([`ModsWait`], for at most
+//!   [`MODS_CAP_SECS`]). The game goes on under it for [`MODS_RUN_SECS`] and then stands still
+//!   ([`Loading::holds_world`]); no input gets through.
 //! - While it is up the player's keys, mouse buttons and controller do nothing
 //!   ([`hold_input`]): a menu still open behind it (the main menu while a save loads)
 //!   takes no clicks, hovers or arrow keys, and a key held through the screen counts
@@ -291,9 +296,26 @@ pub struct Loading {
     picture_hold: Option<std::time::Instant>,
     /// The screen that is up so far, timed as [`LoadPhases`].
     phases: LoadPhases,
+    /// What the code mods have put in the world, set by nvforever every frame
+    /// (`surface_draw`); stays empty without it.
+    pub mod_models: ModModels,
+    /// The picture is kept for them ([`ModsWait`]), and the world stands still under it.
+    mods_picture: bool,
+    mods_still: bool,
     /// The last screen that came down, timed (issue #2407): nvforever's reports send it
     /// with a slow load.
     pub last_phases: Option<LoadPhases>,
+}
+
+/// What the code mods' models need before they can be seen ([`Loading::mod_models`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModModels {
+    /// One was put in the world this frame.
+    pub placed: bool,
+    /// Pipelines the view still needs.
+    pub pipelines: u32,
+    /// The looks of one are still being read.
+    pub dressing: bool,
 }
 
 /// The residents (nvforever `residents.rs`) under the start's screen: drawn behind it,
@@ -389,6 +411,17 @@ impl Loading {
         self.trip.is_some() || self.cover || self.start.is_some()
     }
 
+    /// Whether a load's picture is kept over the game for the code mods' models ([`ModsWait`]).
+    pub fn mods_picture(&self) -> bool {
+        self.mods_picture
+    }
+
+    /// Whether the world stands still under that picture, as under a screen: the clock
+    /// (`crate::pause::freeze_picture`), the scripts and the AI (`crate::script`).
+    pub fn holds_world(&self) -> bool {
+        self.mods_still
+    }
+
     /// Fewer pipelines are waited for than the frame before (one was made): the cap's
     /// clock starts again, so the cap ends a screen only after [`PIPELINE_CAP_SECS`] without
     /// progress. A steadily shrinking queue is not stuck: on a cold driver cache a start can
@@ -473,6 +506,12 @@ impl Loading {
         self.placing_capped
     }
 
+    /// A load's picture kept for the code mods' models, the world standing still or not.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn mods_picture_for_test(still: bool) -> Loading {
+        Loading { mods_picture: true, mods_still: still, ..default() }
+    }
+
     /// A start's screen that is up, and settling or not, for the tests of who follows it.
     #[cfg(any(test, feature = "test-support"))]
     pub fn starting_for_test(settling: bool) -> Loading {
@@ -496,6 +535,63 @@ struct LoadingRoot;
 struct ArrivalPicture {
     since: f64,
     frames: u32,
+    /// Limbs were still being laid after those frames.
+    laid: bool,
+    /// A load's, not a travel's: the code mods begin under it.
+    mods: Option<ModsWait>,
+}
+
+/// The game's frames in which the code mods may put their first models in the world: their
+/// first ticks and the frame that spawns what they asked for [design].
+const MODS_FRAMES: u32 = 6;
+
+/// Once they did, the game's seconds they have for the rest, such as sitting the player on
+/// one [design: the horse test mod mounts 0.25 s after its horse is there].
+const MODS_SETTLE_SECS: f64 = 0.5;
+
+/// The game's seconds after which the world stands still under the picture [design].
+const MODS_RUN_SECS: f64 = 1.0;
+
+/// Frames in a row with nothing left to prepare: a new model asks for its pipelines a frame or
+/// two after it is there [engineering choice].
+const MODS_QUIET_FRAMES: u32 = 4;
+
+/// The longest the picture waits for them, seconds [design: 4.1 s observed on a laptop with
+/// nothing kept from an earlier run, 2026-12-26].
+const MODS_CAP_SECS: f64 = 8.0;
+
+/// The code mods' first models under a load's picture. A mod runs only once the game does, so
+/// the screen itself cannot wait for them; without this the first seconds showed the player
+/// standing, then sitting on nothing.
+#[derive(Debug, Default)]
+struct ModsWait {
+    /// The game's seconds so far.
+    game: f64,
+    /// A model came.
+    placed: bool,
+    /// Frames since something was still to be prepared.
+    quiet: u32,
+}
+
+impl ModsWait {
+    /// Count a frame, the picture's `frames`th, `waited` seconds after it came: whether it stays.
+    fn stays(&mut self, frames: u32, waited: f64, game: f64, models: ModModels) -> bool {
+        self.game += game;
+        self.placed |= models.placed;
+        self.quiet = if models.placed || models.dressing || models.pipelines > 0 { 0 } else { self.quiet + 1 };
+        if waited >= MODS_CAP_SECS {
+            return false;
+        }
+        if !self.placed {
+            return frames < MODS_FRAMES;
+        }
+        self.game < MODS_SETTLE_SECS || self.quiet < MODS_QUIET_FRAMES
+    }
+
+    /// Whether the world stands still while it stays.
+    fn still(&self) -> bool {
+        self.game >= MODS_RUN_SECS
+    }
 }
 
 /// The game's frames the picture stays over: the OnLoad blocks' and the one that draws what
@@ -514,11 +610,12 @@ fn picture_stays(frames: u32, waited: f64, busy: bool) -> bool {
 }
 
 /// Take the screen's nodes down as the game goes on: at once without scripts, else once
-/// the place's OnLoad blocks have had their frames ([`ArrivalPicture`]).
-fn uncover(commands: &mut Commands, roots: &Query<Entity, With<LoadingRoot>>, scripts: Option<&crate::script::ScriptState>, now: f64) {
+/// the place's OnLoad blocks have had their frames ([`ArrivalPicture`]), and after a `load`
+/// the code mods' first models are there ([`ModsWait`]).
+fn uncover(commands: &mut Commands, roots: &Query<Entity, With<LoadingRoot>>, scripts: Option<&crate::script::ScriptState>, now: f64, load: bool) {
     for e in roots {
         if scripts.is_some_and(|s| s.rt.is_some()) {
-            commands.entity(e).remove::<LoadingRoot>().insert(ArrivalPicture { since: now, frames: 0 });
+            commands.entity(e).remove::<LoadingRoot>().insert(ArrivalPicture { since: now, frames: 0, laid: false, mods: load.then(ModsWait::default) });
         } else {
             commands.entity(e).despawn();
         }
@@ -526,18 +623,49 @@ fn uncover(commands: &mut Commands, roots: &Query<Entity, With<LoadingRoot>>, sc
 }
 
 /// Count the frames under an [`ArrivalPicture`] and take it away.
-fn end_arrival(mut commands: Commands, real: Res<Time<Real>>, dressing: Option<Res<crate::dismember::Dressing>>, mut pictures: Query<(Entity, &mut ArrivalPicture)>) {
+fn end_arrival(
+    mut commands: Commands,
+    real: Res<Time<Real>>,
+    clock: Res<Time<Virtual>>,
+    mut loading: ResMut<Loading>,
+    launch: Option<Res<crate::codemods::Launch>>,
+    dressing: Option<Res<crate::dismember::Dressing>>,
+    mut pictures: Query<(Entity, &mut ArrivalPicture)>,
+) {
     let busy = dressing.is_some_and(|d| d.busy);
+    // (Another screen came up over it: that one does the waiting.)
+    let mods_on = crate::codemods::Launch::mods_on(launch.as_deref(), false) && !loading.active();
+    let models = loading.mod_models;
+    let mut up = (false, false);
     for (e, mut p) in &mut pictures {
         p.frames += 1;
         let waited = real.elapsed_secs_f64() - p.since;
-        if picture_stays(p.frames, waited, busy) {
+        let frames = p.frames;
+        let limbs = picture_stays(frames, waited, busy);
+        if let Some(mods) = p.mods.as_mut().filter(|_| mods_on) {
+            // (Another hold, as the pause menu a load may open into, does not keep it up.)
+            let game = if clock.is_paused() && !mods.still() { real.delta_secs_f64() } else { clock.delta_secs_f64() };
+            if mods.stays(frames, waited, game, models) {
+                up = (true, mods.still());
+                continue;
+            }
+            if mods.placed {
+                let end = if waited < MODS_CAP_SECS { "all can be drawn".to_string() } else { format!("its limit: {} pipelines still to be ready", models.pipelines) };
+                info!("loading screen: its picture stayed {waited:.2} s more for the code mods' models ({end})");
+            }
+            p.mods = None;
+        }
+        if limbs {
+            p.laid |= frames >= ARRIVAL_FRAMES;
             continue;
         }
-        if p.frames > ARRIVAL_FRAMES {
+        if p.laid {
             info!("loading screen: its picture stayed {waited:.2} s more while OnLoad scripts' limbs were laid{}", if busy { " (its cap: not all lie still)" } else { "" });
         }
         commands.entity(e).despawn();
+    }
+    if (loading.mods_picture, loading.mods_still) != up {
+        (loading.mods_picture, loading.mods_still) = up;
     }
 }
 
@@ -600,9 +728,9 @@ pub struct LoadingFinish;
 /// buttons are let go before any system or the interface reads them (the controller's
 /// menu keys too, which `crate::pad` presses as keys). Test aids' presses are held the
 /// same way. In a benchmark's play mode (#5421) always: a key pressed mid-run opens no
-/// menu, Pip-Boy or console.
+/// menu, Pip-Boy or console. The picture kept for the code mods' models counts as a screen.
 pub(crate) fn hold_input(loading: Res<Loading>, keys: Option<ResMut<ButtonInput<KeyCode>>>, mouse: Option<ResMut<ButtonInput<MouseButton>>>) {
-    if loading.active() || crate::benchmark_run() {
+    if loading.active() || loading.mods_picture() || crate::benchmark_run() {
         if let Some(mut k) = keys {
             k.reset_all();
         }
@@ -1167,7 +1295,7 @@ fn finish(
         }
         loading.waiting_click = false;
         info!("loading screen: taken down on a press (tweak)");
-        uncover(&mut commands, &roots, scripts.as_deref(), real.elapsed_secs_f64());
+        uncover(&mut commands, &roots, scripts.as_deref(), real.elapsed_secs_f64(), !loading.clicked_after_travel);
         clock.unpause();
         next.set(PlayState::Playing);
         return;
@@ -1303,7 +1431,7 @@ fn finish(
         info!("loading screen: all is in, waiting for a press (tweak)");
         return;
     }
-    uncover(&mut commands, &roots, scripts.as_deref(), now);
+    uncover(&mut commands, &roots, scripts.as_deref(), now, starting);
     clock.unpause();
     next.set(PlayState::Playing);
 }
@@ -2011,6 +2139,75 @@ mod tests {
         app.update();
         assert_eq!(pictures(&mut app), 0);
         assert_eq!(app.world_mut().query::<&LoadingRoot>().iter(app.world()).count(), 0);
+    }
+
+    /// The mods' first frames, then what they put there, and never past the limit.
+    #[test]
+    fn a_loads_picture_waits_for_the_code_mods_models() {
+        let none = ModModels::default();
+        let (new, busy, look) = (ModModels { placed: true, ..none }, ModModels { pipelines: 3, ..none }, ModModels { dressing: true, ..none });
+        // Mods that place nothing: a few frames, whatever else is still being built.
+        let mut w = ModsWait::default();
+        assert!((1..MODS_FRAMES).all(|f| w.stays(f, 0.01 * f64::from(f), 0.01, busy)));
+        assert!(!w.stays(MODS_FRAMES, 0.1, 0.01, busy));
+        // A model with everything kept from an earlier run: the time to sit on it.
+        let mut w = ModsWait::default();
+        assert!(w.stays(1, 0.0, 0.0, new));
+        let frames = (2..).take_while(|&f| w.stays(f, 0.1 * f64::from(f), 0.1, none)).count();
+        assert!((4..=5).contains(&frames) && !w.still(), "{frames}");
+        // Its looks still read, then its pipelines, the last one's quiet frames too.
+        let mut w = ModsWait::default();
+        assert!(w.stays(1, 0.0, 2.0, new) && w.still());
+        assert!(w.stays(2, 2.0, 0.0, look) && w.stays(3, 3.0, 0.0, busy));
+        assert!((1..MODS_QUIET_FRAMES).all(|f| w.stays(3 + f, 3.1, 0.0, none)));
+        assert!(!w.stays(9, 3.2, 0.0, none));
+        // Never ready.
+        let mut w = ModsWait::default();
+        assert!(w.stays(1, 0.0, 0.0, new) && w.stays(2, MODS_CAP_SECS - 0.1, 0.1, busy));
+        assert!(!w.stays(3, MODS_CAP_SECS, 0.1, busy));
+    }
+
+    #[test]
+    fn the_world_stands_still_under_a_loads_picture_and_only_with_code_mods() {
+        use bevy::time::TimeUpdateStrategy;
+        let picture = |app: &mut App, load: bool| app.world_mut().spawn(ArrivalPicture { since: 0.0, frames: 0, laid: false, mods: load.then(ModsWait::default) }).id();
+        let left = |app: &mut App| app.world_mut().query::<&ArrivalPicture>().iter(app.world()).count();
+        let mut app = app();
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(std::time::Duration::from_millis(100)));
+        app.update();
+        app.world_mut().resource_mut::<Loading>().mod_models = ModModels { placed: true, pipelines: 1, dressing: false };
+        // Without code mods, as before.
+        picture(&mut app, true);
+        app.update();
+        assert!(!app.world().resource::<Loading>().mods_picture());
+        app.update();
+        assert_eq!(left(&mut app), 0);
+        let (_folder, launch) = crate::codemods::m3b_tests::hooks_on();
+        app.insert_resource(launch);
+        // A travel's: the mods have long begun.
+        picture(&mut app, false);
+        app.update();
+        app.update();
+        assert_eq!(left(&mut app), 0);
+        // A load's.
+        picture(&mut app, true);
+        app.update();
+        let l = app.world().resource::<Loading>();
+        assert!(l.mods_picture() && !l.holds_world(), "the mods run");
+        app.init_resource::<ButtonInput<KeyCode>>();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyW);
+        for _ in 0..12 {
+            app.update();
+        }
+        assert!(app.world().resource::<Loading>().holds_world());
+        assert!(!app.world().resource::<ButtonInput<KeyCode>>().pressed(KeyCode::KeyW), "no input gets through");
+        app.world_mut().resource_mut::<Loading>().mod_models = ModModels::default();
+        for _ in 0..MODS_QUIET_FRAMES {
+            app.update();
+        }
+        assert_eq!(left(&mut app), 0);
+        let l = app.world().resource::<Loading>();
+        assert!(!l.mods_picture() && !l.holds_world(), "the game goes on");
     }
 
     #[test]

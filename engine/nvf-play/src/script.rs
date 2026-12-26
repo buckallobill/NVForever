@@ -3748,7 +3748,7 @@ pub(crate) fn run_scripts(
     // so a mod's script fills in its page; nothing else of the frame runs [design].
     // Scripts precede begin_start in Sync. Finish installing the runtime above
     // so the cover can become ready, but hold gameplay from the first frame [design].
-    let covered = cover.is_some() || screen.active();
+    let covered = cover.is_some() || screen.active() || screen.holds_world();
     if crate::pause::mods_open(&paused, &page) && !covered {
         if let Some(rt) = st.rt.as_mut() {
             rt.game.cfg.frame_seconds = time.delta_secs_f64();

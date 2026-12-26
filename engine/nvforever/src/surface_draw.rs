@@ -101,7 +101,7 @@ impl Plugin for SurfaceDrawPlugin {
         }
         app.init_resource::<FirstDraw>().add_systems(
             PostUpdate,
-            first_draw.before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
+            (first_draw, tell_loading).chain().before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
         );
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app
@@ -1096,6 +1096,21 @@ fn first_draw(
     first.pending = next;
 }
 
+/// Tell the picture kept over a load's first frames what the code mods put in the world and
+/// what it still needs ([`nvf_play::loading::ModModels`]): every pipeline asked for by then,
+/// a rig's looks still being read too.
+fn tell_loading(loading: Option<ResMut<nvf_play::loading::Loading>>, new: Query<(), Added<ModelRoot>>, first: Res<FirstDraw>, gate: Option<Res<PipelineGate>>) {
+    let Some(mut loading) = loading else { return };
+    let now = nvf_play::loading::ModModels {
+        placed: !new.is_empty(),
+        pipelines: gate.map_or(0, |g| g.busy_for_travel()),
+        dressing: first.pending.values().any(|a| a.dressing),
+    };
+    if loading.mod_models != now {
+        loading.mod_models = now;
+    }
+}
+
 use bevy::render::sync_world::MainEntity;
 
 #[derive(Resource, Default)]
@@ -1200,6 +1215,24 @@ mod tests {
         assert!(!rig.release(10.1, true));
         assert!(rig.release(10.1, false));
         assert!(!Arrival::new(10.1).release(10.2, false));
+    }
+
+    #[test]
+    fn the_loading_picture_is_told_of_a_new_model_and_what_it_still_needs() {
+        let mut app = App::new();
+        let gate = PipelineGate::default();
+        gate.set_busy_for_test(2);
+        app.init_resource::<nvf_play::loading::Loading>().init_resource::<FirstDraw>().insert_resource(gate.clone()).add_systems(Update, tell_loading);
+        let told = |app: &mut App| {
+            app.update();
+            app.world().resource::<nvf_play::loading::Loading>().mod_models
+        };
+        let root = app.world_mut().spawn(ModelRoot).id();
+        app.world_mut().resource_mut::<FirstDraw>().pending.insert(root, Arrival { dressing: true, ..Arrival::new(0.0) });
+        assert_eq!(told(&mut app), nvf_play::loading::ModModels { placed: true, pipelines: 2, dressing: true });
+        app.world_mut().resource_mut::<FirstDraw>().pending.clear();
+        gate.set_busy_for_test(0);
+        assert_eq!(told(&mut app), nvf_play::loading::ModModels::default());
     }
 
     fn panel(corners: [[f32; 3]; 3]) -> Mesh {

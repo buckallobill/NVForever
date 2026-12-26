@@ -662,10 +662,11 @@ pub fn stands_still(paused: bool, relative_speed: f32) -> bool {
 }
 
 /// The start's loading screen (`crate::loading::StartCover`) counts on neither clock: the
-/// test aids count from when it comes down, as if the run began then.
+/// test aids count from when it comes down, as if the run began then. Nor does the time the
+/// world stands still after it for the code mods' models.
 pub(crate) fn tick_play_clock(virt: Res<Time<Virtual>>, real: Res<Time<Real>>, loading: Option<Res<crate::loading::Loading>>, mut clock: ResMut<PlayClock>) {
     clock.frame = virt.is_paused().then(|| real.delta_secs().min(0.25));
-    if loading.is_some_and(|l| l.starting()) {
+    if loading.is_some_and(|l| l.starting() || l.holds_world()) {
         return;
     }
     clock.stopped += clock.frame.unwrap_or(0.0);
@@ -681,6 +682,7 @@ pub(crate) fn tick_play_clock(virt: Res<Time<Virtual>>, real: Res<Time<Real>>, l
 /// console's free camera holds the world (`crate::free_cam`, mode 1), while photo mode
 /// does (`crate::photo_mode`, which stands the picture still), or while a seamless door's
 /// black holds the game as a loading screen does (`crate::seamless::Staged::holds_world`),
+/// or a load's picture does for the code mods' models (`crate::loading::Loading::holds_world`),
 /// and let it run again after. Nothing else pauses it.
 #[allow(clippy::too_many_arguments)]
 fn freeze_picture(
@@ -691,13 +693,15 @@ fn freeze_picture(
     photo: Option<Res<crate::photo_mode::PhotoMode>>,
     hold: Res<crate::coop_hold::CoopHold>,
     seamless: Option<Res<crate::seamless::Staged>>,
+    loading: Option<Res<crate::loading::Loading>>,
     mut clock: ResMut<Time<Virtual>>,
 ) {
     let held_by_photo = photo.is_some_and(|p| p.holds_world());
     // In co-op the console's free camera cannot stop the shared world either.
     let held_by_cam = (free_cam.is_some_and(|f| f.holds_world()) && !hold.active) || held_by_photo;
     let held_by_door = seamless.is_some_and(|s| s.holds_world());
-    let stop = picture_held_in_coop(*mode, paused.0, *state.get(), hold.world_runs()) || held_by_cam || held_by_door;
+    let held_by_load = loading.is_some_and(|l| l.holds_world());
+    let stop = picture_held_in_coop(*mode, paused.0, *state.get(), hold.world_runs()) || held_by_cam || held_by_door || held_by_load;
     if clock.is_paused() != stop {
         let why = if paused.0 {
             "the pause menu"
@@ -705,6 +709,8 @@ fn freeze_picture(
             "a loading screen"
         } else if held_by_door {
             "a seamless door's black"
+        } else if held_by_load {
+            "a load's picture"
         } else if held_by_photo {
             "photo mode"
         } else if held_by_cam {
@@ -11330,5 +11336,36 @@ mod game_hold_tests {
         world.insert_resource(Paused(true));
         world.insert_resource(CoopHold { active: true, others_in_play: true, me_in_menu: true });
         assert!(!holds(&mut world));
+    }
+}
+
+#[cfg(test)]
+mod load_picture_tests {
+    use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+
+    /// Under the picture a load keeps for the code mods' models the world stands still, and
+    /// that time counts on no test aid's clock.
+    #[test]
+    fn a_loads_picture_stops_the_clock_and_lets_it_go() {
+        let mut world = World::new();
+        world.init_resource::<MenuPause>();
+        world.init_resource::<Paused>();
+        world.init_resource::<PlayClock>();
+        world.init_resource::<crate::coop_hold::CoopHold>();
+        world.init_resource::<Time<Virtual>>();
+        world.init_resource::<Time<Real>>();
+        world.insert_resource(State::new(PlayState::Playing));
+        for still in [false, true] {
+            world.insert_resource(crate::loading::Loading::mods_picture_for_test(still));
+            world.run_system_once(freeze_picture).unwrap();
+            assert_eq!(world.resource::<Time<Virtual>>().is_paused(), still);
+            world.resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_millis(100));
+            world.run_system_once(tick_play_clock).unwrap();
+            assert_eq!(world.resource::<PlayClock>().stopped_secs(), 0.0);
+        }
+        world.insert_resource(crate::loading::Loading::default());
+        world.run_system_once(freeze_picture).unwrap();
+        assert!(!world.resource::<Time<Virtual>>().is_paused());
     }
 }
