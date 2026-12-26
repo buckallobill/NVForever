@@ -2728,7 +2728,7 @@ impl Session {
     }
 
     fn guest_handle(&mut self, msg: Msg, from: SocketAddr, now: Instant) {
-        let Role::Guest { host, token, id, last_heard, host_lost, restarting, gone, .. } = &mut self.role else { return };
+        let Role::Guest { host, token, id, last_heard, host_lost, restarting, asked, gone, .. } = &mut self.role else { return };
         if *gone {
             return;
         }
@@ -2801,6 +2801,9 @@ impl Session {
                 self.host_build = Some(build.clone());
                 return;
             }
+            // Who requested a new Hello. Until it goes out, even a valid
+            // answer must belong to an earlier exchange.
+            Msg::Welcome { .. } if *asked => return,
             // A late repeat after we acknowledged part of the stream must not rewind
             // it to an item the host has discarded (#10015). A fresh handshake clears
             // the agreement, and a new Rel epoch resets the stream independently.

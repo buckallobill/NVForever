@@ -621,6 +621,26 @@ fn an_incompatible_restarting_host_can_still_explain_the_refusal() {
 }
 
 #[test]
+fn an_answer_before_the_requested_hello_cannot_settle_the_old_slot() {
+    let hub = Hub::new();
+    let mut g = guest(&hub, 2);
+    let now = Instant::now();
+    g.set_join_profile("0.9.2", &[]);
+    offer_slot(&mut g, 1, now);
+    finish_profile(&mut g, vec![], now);
+    assert_eq!(g.id(), Some(1));
+    g.handle(&encode(&Msg::Who), addr(1), now);
+    offer_slot(&mut g, 1, now);
+    assert!(g.host_agreement.is_none());
+    g.tick(now);
+    offer_slot(&mut g, 2, now);
+    finish_profile(&mut g, vec![], now);
+    assert_eq!(g.id(), Some(2));
+    offer_slot(&mut g, 1, now);
+    assert_eq!(g.id(), Some(2));
+}
+
+#[test]
 fn a_late_welcome_after_a_load_does_not_strand_scene_actors() {
     use crate::repl::{pack_changes, Change, Value};
     let hub = Hub::new();
