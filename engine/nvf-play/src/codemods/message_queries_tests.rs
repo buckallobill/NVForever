@@ -1,20 +1,25 @@
-//! A message handler reads the world as the mod's tick does.
+//! A message handler, and the movement tick in a seat, read the world as the mod's tick does.
 use super::*;
 use crate::codemod_p2b::Phase2bBridge;
 use crate::codemod_p3a::Phase3aBridge;
 use crate::script::{world_reach_tests::{scripts, walled}, with_world, WorldReach};
 use fnv_codemod::phase3a::EventV03;
 
-/// Answers a message with what a ray past the player meets and how many actors stand near.
+/// Answers a message, and each movement tick, with what a ray past the player meets and how
+/// many actors stand near.
 const ASKED: &str = r#"
-function on_init() events_v03.subscribe("net-message") end
-function on_event_v03(ev)
-    if ev.kind ~= "net-message" or ev.channel ~= "ask" then return end
+local function look()
     local hit = spatial.raycast({ x = 0, y = 60, z = 64 }, { x = 100, y = 60, z = 64 })
     local near = spatial.actors_in_radius({ x = 0, y = 0, z = 0 }, 50, 8)
     local text = (hit and string.format("%.0f", hit.distance) or "none") .. " " .. tostring(near and #near)
     assert(coop_net.send_to_host("answer", text, true))
 end
+function on_init()
+    events_v03.subscribe("net-message")
+    events_v02.subscribe("movement-tick")
+end
+function on_event_v03(ev) if ev.kind == "net-message" and ev.channel == "ask" then look() end end
+function on_event_v02(ev) if ev.kind == "movement-tick" then look() end end
 "#;
 
 fn ask() -> EventV03 {
@@ -29,7 +34,7 @@ fn answers(bridge: &Phase3aBridge) -> Vec<String> {
 }
 
 #[test]
-fn a_message_handler_finds_walls_and_actors() {
+fn a_message_handler_and_a_seated_tick_find_walls_and_actors() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("asker");
     std::fs::create_dir_all(&path).unwrap();
@@ -76,6 +81,11 @@ function-prefix = "Asker_"
     dispatch_events_v03_at(rt, &mut sim, WorldReach::new(Some(&mut phys), Some(place)), &[ask(), ask()]);
     assert_eq!(answers(&net), ["30 1", "30 1"], "the wall ahead and the player, for each message");
     assert!(!crate::codemod_p2b::live_phase2b_queries_lent(), "taken back afterwards");
+    let tick = fnv_codemod::phase2b::EventV02::MovementTick {
+        actor: 0x14, dt: 0.016, feet: [0.0; 3], velocity: [0.0; 3], grounded: true, swimming: false, sliding: false, wall_normal: None,
+    };
+    dispatch_events_v02(rt, &mut sim, WorldReach::new(Some(&mut phys), Some(place)), vec![tick]);
+    assert_eq!(answers(&net), ["30 1"], "in a seat too");
     dispatch_events_v03_at(rt, &mut sim, None, &[ask()]);
     assert_eq!(answers(&net), ["none 0"], "no physics world: the message still arrives");
 }

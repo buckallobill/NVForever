@@ -150,17 +150,40 @@ fn dispatch_events_v03_at(
     reach: Option<crate::script::WorldReach<'_>>,
     events: &[fnv_codemod::phase3a::EventV03],
 ) {
+    dispatch_with_queries(rt, sim, reach, |host, game| {
+        for event in events {
+            host.dispatch_event_v03(Some(&mut *game), event.clone());
+        }
+    });
+}
+
+/// As [`dispatch_events_v03`], a frame's API 0.2 events.
+pub(crate) fn dispatch_events_v02(
+    rt: &mut crate::script::Runtime,
+    sim: &mut crate::sim::SimState,
+    reach: Option<crate::script::WorldReach<'_>>,
+    events: Vec<fnv_codemod::phase2b::EventV02>,
+) {
+    dispatch_with_queries(rt, sim, reach, |host, game| {
+        for event in events {
+            host.dispatch_event_v02(Some(&mut *game), event);
+        }
+    });
+}
+
+fn dispatch_with_queries(
+    rt: &mut crate::script::Runtime,
+    sim: &mut crate::sim::SimState,
+    reach: Option<crate::script::WorldReach<'_>>,
+    f: impl FnOnce(&mut Host, &mut Game<'_>),
+) {
     let Some(host) = rt.codemods.as_deref().and_then(|s| s.host.as_ref()).cloned() else {
         return;
     };
     let Ok(mut guard) = host.try_lock() else {
         return;
     };
-    crate::script::with_script_world(rt, sim, reach, |rt| {
-        for event in events {
-            guard.dispatch_event_v03(Some(&mut rt.game), event.clone());
-        }
-    });
+    crate::script::with_script_world(rt, sim, reach, |rt| f(&mut guard, &mut rt.game));
 }
 
 /// Dispatch an API 0.3.1 extension event (`events-v031`) to loaded API 0.3.1 mods.

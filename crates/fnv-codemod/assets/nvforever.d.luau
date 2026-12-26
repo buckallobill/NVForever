@@ -736,6 +736,11 @@ declare movement: {
     stop_walk: (claim: MovementClaim) -> (boolean?, HostError?),
 }
 
+-- Rays, heights and searches answer in the mod's tick, in input and movement events, while a
+-- message, shared state or object, or a joining or leaving player is handled, and in the
+-- vehicle events "vehicle-impact", "vehicle-ai-arrived" and "vehicle-joint-broken". In every
+-- other event, and while no world is loaded, they find nothing and say no error: remember
+-- what happened and look in the next tick.
 declare spatial: {
     aim_target: () -> (AimTarget?, HostError?),
     actors_in_radius: (pos: Vec3, radius: number, max_count: number?) -> ({ FormId }?, HostError?),

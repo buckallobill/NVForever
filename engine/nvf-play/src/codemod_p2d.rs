@@ -3720,6 +3720,7 @@ pub(crate) fn post_physics_vehicles(
     state: Res<State<crate::PlayState>>,
     mut next_state: ResMut<NextState<crate::PlayState>>,
     mut car_log_timer: Local<f32>,
+    place: crate::script::ScriptPlace,
 ) {
     let Some(bridge) = bridge else { return };
     let mut impacts_to_dispatch: Vec<EventV02> = Vec::new();
@@ -4093,30 +4094,27 @@ pub(crate) fn post_physics_vehicles(
             script.as_deref_mut().and_then(|s| s.rt.as_mut()),
             sim.as_deref_mut(),
         ) {
-            for ev in impacts_to_dispatch {
-                crate::codemods::dispatch_event_v02(rt, sim, ev);
-            }
+            let mut events = impacts_to_dispatch;
             if playing {
                 if let Some((feet, velocity, grounded)) = seated_player_tick {
                     if let Some(hooks) = hooks.as_mut() {
                         hooks.answer_directly();
                     }
-                    crate::codemods::dispatch_event_v02(
-                        rt,
-                        sim,
-                        EventV02::MovementTick {
-                            actor: PLAYER_REF,
-                            dt,
-                            feet,
-                            velocity,
-                            grounded,
-                            swimming: false,
-                            sliding: false,
-                            wall_normal: None,
-                        },
-                    );
+                    events.push(EventV02::MovementTick {
+                        actor: PLAYER_REF,
+                        dt,
+                        feet,
+                        velocity,
+                        grounded,
+                        swimming: false,
+                        sliding: false,
+                        wall_normal: None,
+                    });
                 }
             }
+            // The mods' rays and searches answer here as in the tick on foot.
+            let reach = phys.as_deref_mut().and_then(|phys| place.reach(phys));
+            crate::codemods::dispatch_events_v02(rt, sim, reach, events);
         }
     }
 }
