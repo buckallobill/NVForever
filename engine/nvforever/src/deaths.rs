@@ -110,6 +110,22 @@ fn rig_velocity(phys: &PhysState, id: u32) -> Option<[f32; 3]> {
     })
 }
 
+/// How long an actor must have been drawn alive on a co-op guest for its death to count as
+/// seen, seconds: one just come into view may be dead in the host's world, its state still on
+/// the way, and dies here as that arrives, before this player's eyes too [design].
+const SEEN_ALIVE: f32 = 1.0;
+
+/// Since when an actor has been drawn alive, and until when, as of this frame (seconds): a dead
+/// one keeps what it had until its body falls (a code mod may play its death first).
+fn drawn_alive(before: Option<(f32, f32)>, dead: bool, now: f32) -> Option<(f32, f32)> {
+    if dead { before } else { Some((before.map_or(now, |(since, _)| since), now)) }
+}
+
+/// Whether it was drawn alive long enough ([`SEEN_ALIVE`]) for its death to count as seen.
+fn death_seen(alive: Option<(f32, f32)>) -> bool {
+    alive.is_some_and(|(since, until)| until - since >= SEEN_ALIVE)
+}
+
 /// What [`show_hits_and_deaths`] reads of an actor that is not yet shown dead.
 type Living = (
     Entity,
@@ -138,6 +154,7 @@ fn show_hits_and_deaths(
     actor_world: Option<Res<crate::actors::ActorWorld>>,
     mut motion: Option<ResMut<nvf_play::codemod_p4a::MotionFrame>>,
     (vats, kill_cam, mut dismembered): (Option<Res<nvf_play::vats_mode::VatsMode>>, Option<Res<nvf_play::kill_cam::KillCam>>, MessageReader<nvf_play::dismember::Dismembered>),
+    mut alive: Local<std::collections::HashMap<u32, (f32, f32)>>,
 ) {
     // Actors whose code mod's rig reacts to hits in place of the engine (`codemod_rig.rs`),
     // and those whose mod plays their deaths on it, for how long.
@@ -150,9 +167,16 @@ fn show_hits_and_deaths(
     let fresh: Vec<ActorHit> = hits.read().copied().collect();
     let forcing: Vec<ForcedHitReaction> = forced.read().copied().collect();
     let now = time.elapsed_secs();
+    let guest = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.coop_guest);
+    let mut alive_now: std::collections::HashMap<u32, (f32, f32)> = std::collections::HashMap::new();
     let tuning = combat.map(|c| c.tuning.clone()).unwrap_or_default();
     for (e, r, rig, lo, flinch, mut t, gt, dressed, held) in &mut actors {
         let dead = is_dead(script.as_deref(), r.0);
+        // A co-op guest's: how long it has been drawn alive here.
+        let drawn = drawn_alive(alive.get(&r.0).copied(), dead, now).filter(|_| guest);
+        if let Some(d) = drawn {
+            alive_now.insert(r.0, d);
+        }
         if dead {
             // Held: the mod's until the hold ends, then a corpse falling as the rig moved.
             let mut released = None;
@@ -223,6 +247,10 @@ fn show_hits_and_deaths(
                 // Not falling, it is shown dead without its ragdoll already: a build that
                 // fails later leaves it so (`ragdoll::unbuilt`).
                 c.laid_out = !falls;
+                // It died before this player's eyes: a co-op guest does not move it to the
+                // host's place there and then (`coop::replication::corpses_in`). That it falls
+                // is not enough: so does one just come into view and dead on the host.
+                c.fell_here = death_seen(drawn);
                 ec.insert(c);
             }
         } else if let Some(lo) = lo.filter(|_| !mod_reacts(r.0)) {
@@ -266,6 +294,7 @@ fn show_hits_and_deaths(
             }
         }
     }
+    *alive = alive_now;
     if let Some(m) = motion.as_deref_mut() {
         m.death_held = held_now;
     }
@@ -356,6 +385,25 @@ mod tests {
         let mut post = app.world_mut().resource_mut::<Schedules>().remove(PostUpdate).unwrap();
         post.initialize(app.world_mut()).unwrap();
         assert!(post.systems().unwrap().any(|(_, s)| s.name().ends_with("ragdoll::start")));
+    }
+
+    /// An NPC that has just come into view and is dead in the host's world is not seen dying,
+    /// though its body falls here; how long its body then waits to be drawn does not count.
+    #[test]
+    fn a_death_is_seen_only_after_a_second_alive_in_view() {
+        let after = |alive_until: f32, dead_until: f32| {
+            let mut a = None;
+            for i in 0..=(dead_until * 10.0) as i32 {
+                let now = i as f32 / 10.0;
+                a = drawn_alive(a, now > alive_until, now);
+            }
+            a
+        };
+        assert!(!death_seen(None), "drawn dead");
+        assert!(!death_seen(after(0.3, 0.4)), "just come into view");
+        assert!(!death_seen(after(0.3, 5.0)), "its body made later");
+        assert!(death_seen(after(1.5, 1.6)));
+        assert!(death_seen(after(1.5, 4.0)), "its death played by a code mod first");
     }
 
     fn hit(form_id: u32, died: bool) -> ActorHit {
