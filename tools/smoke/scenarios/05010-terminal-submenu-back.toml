@@ -3,7 +3,7 @@ name = "terminal-submenu-back"
 source = "[design] #1328 review: Back from a terminal's sub menu lists the parent's own items again, with their lines (MenuView.labels, engine/nvf-play/src/terminal.rs `list`)"
 note = "V21SheldonTerminal (0011E3BF, unlocked) placed as 0011E3C3 in 2EOMichaelAngelo: one item, Sheldon Weintraub's Mail, opening V21SheldonTerminalMail (two entries: his inbox and his sent mail) [observed: FalloutNV.esm TERM records]"
 areas = ["terminal"]
-paths = ["crates/fnv-game/src/terminal.rs", "engine/nvf-play/src/terminal*", "engine/nvf-play/src/terminal/**"]
+paths = ["crates/fnv-game/src/terminal.rs", "crates/fnv-game/src/coop_terminal.rs", "engine/nvf-play/src/terminal*", "engine/nvf-play/src/terminal/**"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_TERMINAL = "20:open:0011E3C3,22:item:0,24:back,26:exit" }
 args = ["--cell", "2EOMichaelAngelo", "--play", "--no-voice"]
 run_seconds = 30

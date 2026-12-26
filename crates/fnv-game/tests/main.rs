@@ -304,6 +304,7 @@ mod coop_replay_xp_data;
 mod coop_companions_reach;
 mod coop_sink_data;
 mod coop_story_gate;
+mod coop_terminal;
 mod coop_story_items;
 mod coop_uniques;
 mod coop_weapon_check_data;

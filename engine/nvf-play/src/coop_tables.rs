@@ -112,6 +112,11 @@ pub struct Tables {
     pub mechanism_peers: Vec<u8>,
     /// The host's drawn rigs for pending mechanism requests, keyed by reference.
     pub mechanism_rigs: HashMap<u32, fnv_game::coop_party_menu::MechanismRig>,
+    /// A guest: the host runs what a terminal's item does in its world when told of the choice
+    /// (`nvf_coop::net::TERMINAL_CHOICE_FEATURE`, `fnv_game::coop_terminal`).
+    pub terminals: bool,
+    pub terminal_peers: Vec<u8>,
+    pub party_resets: std::collections::BTreeSet<u8>,
     /// Actions to send: table, game, blob.
     pub actions_out: Vec<(u32, u8, Vec<u8>)>,
     /// Actions from the others: from, table, game, blob.

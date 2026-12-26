@@ -138,6 +138,9 @@ pub const FAMILY: u32 = 256;
 pub const CHAT_FEATURE: u32 = features::CHAT;
 /// Optional self-animating object requests on the Party action stream.
 pub const MECHANISMS_FEATURE: u32 = features::MECHANISMS;
+/// Negotiated: a guest tells the host which terminal item it chose
+/// (`engine/nvf-coop/features/guest-terminal-choice.wire`).
+pub const TERMINAL_CHOICE_FEATURE: u32 = features::TERMINAL_CHOICE;
 /// Negotiated optional early quest reward lane (`engine/nvf-coop/features/reward-early.wire`).
 pub const REWARD_EARLY_FEATURE: u32 = features::REWARD_EARLY;
 /// The guest and host agreed to casino weapon checks.
