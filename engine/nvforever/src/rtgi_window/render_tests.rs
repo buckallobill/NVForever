@@ -237,6 +237,26 @@ fn the_install_is_decided_on_and_taken_at_once() {
     assert_eq!(take_shared(&mut none, |_| unreachable!("nothing to decide on")), (None, None));
 }
 
+#[test]
+fn a_changed_window_defers_cleanup_selection_and_retry() {
+    let here = (Some(HERE), 4);
+    let next = (Some(OTHER), 5);
+    for (before, after) in [((None, 4), here), (here, (Some(OTHER), 4)), (here, (Some(HERE), 5)), (here, next)] {
+        let mut slot = Some(7);
+        assert_eq!(slot.replace(8), Some(7));
+        assert_eq!(take_for_snapshot(&mut slot, before, after, |_| panic!("stale decision")), None);
+        assert_eq!(slot, Some(8));
+        assert_eq!(take_for_snapshot(&mut slot, after, after, |_| Decide::Take), Some((Some(Decide::Take), Some(8))));
+        assert_eq!(slot, None);
+        assert_eq!(take_for_snapshot(&mut slot, before, after, |_| unreachable!()), None);
+        assert_eq!(take_for_snapshot(&mut slot, after, after, |_| unreachable!()), Some((None, None)));
+    }
+    let mut left = Some(9);
+    let away = (None, 5);
+    assert_eq!(take_for_snapshot(&mut left, away, away, |_| Decide::Drop), Some((Some(Decide::Drop), Some(9))));
+    assert_eq!(left, None);
+}
+
 /// Refused points are tried again after a few frames where the last points' buffers were let go
 /// in the same frame (their bytes still on the queue), after the full wait otherwise (#8341).
 #[test]

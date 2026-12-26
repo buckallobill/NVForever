@@ -321,9 +321,23 @@ fn run(mut gpu: ResMut<WindowGpu>, link: Res<Link>, aids: Res<Aids>, state: Opti
         g.reset();
         g.visit = visit;
     }
+    // Recheck the visit and retirement threshold before cleanup or selection.
+    // A scene's last reference must be dropped outside the link lock.
+    let held = state.as_deref().and_then(RtgiGpu::bound).filter(|h| Some(h.of().0) == visit);
+    let bound = held.map(|h| (h.of(), h.live()));
+    let (shared, taken) = {
+        let mut s = link.lock();
+        let current = (s.visit, s.retire_below);
+        let Some(result) = take_for_snapshot(&mut s.install, (visit, retire_below), current, |i| match visit {
+            Some(place) => decide((i.place, i.revision, i.scene.gen), place, retire_below, bound, kernel.is_some()),
+            None => Decide::Drop,
+        }) else {
+            return;
+        };
+        result
+    };
     let Some(place) = visit else {
-        let left = link.lock().install.take();
-        drop(left);
+        drop(taken);
         return;
     };
     // A new scene is being built: solving pauses, the texture keeps its values.
@@ -333,11 +347,6 @@ fn run(mut gpu: ResMut<WindowGpu>, link: Res<Link>, aids: Res<Aids>, state: Opti
     if g.light.as_ref().is_some_and(|l| l.lamps.gen < retire_below) {
         (g.light, g.light_retry) = (None, None);
     }
-    let held = state.as_deref().and_then(RtgiGpu::bound).filter(|h| h.of().0 == place);
-    let bound = held.map(|h| (h.of(), h.live()));
-    // The points handed on: newer ones in the link replace any refused ones. One lock for the
-    // decision and the take (#8341): the main world may hand on a newer install between two.
-    let (shared, taken) = take_shared(&mut link.lock().install, |i| decide((i.place, i.revision, i.scene.gen), place, retire_below, bound, kernel.is_some()));
     let install = match shared {
         Some(Decide::Take) => {
             g.retry = None;
@@ -570,6 +579,16 @@ fn carry_over(g: &mut WindowGpu, i: &Install, raw: &Texture, dims: [u32; 3], ctx
 /// be theirs alone), [`RETRY_FRAMES`] otherwise (#8341).
 pub(super) fn retry_frames(draining: bool) -> u32 {
     if draining { DRAIN_FRAMES } else { RETRY_FRAMES }
+}
+
+/// A changed visit or retirement threshold defers the whole handoff, including retries.
+fn take_for_snapshot<T>(
+    install: &mut Option<T>,
+    snapshot: (Option<Place>, u64),
+    current: (Option<Place>, u64),
+    decide: impl FnOnce(&T) -> Decide,
+) -> Option<(Option<Decide>, Option<T>)> {
+    (snapshot == current).then(|| take_shared(install, decide))
 }
 
 /// One lock's work on the install handed on (#8341): `decide` asked of it and, where it says take
