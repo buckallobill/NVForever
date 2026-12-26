@@ -161,9 +161,8 @@ The [Android settings supplement](settings-reference-android.md) covers the mobi
 
 ### `vats-style`: V.A.T.S. style
 
-- On the page: What the V.A.T.S. key starts. Classic: the world stops while you pick body
-  parts. Mark and Fire: time runs very slowly while you mark. Real Time: you move and your
-  attacks auto-aim at the lit part.
+- On the page: Classic: the world stops while you pick body parts. Mark and Fire: time
+  crawls while you mark. Real Time: you move, and your attacks auto-aim at the lit part.
 - In full: What the V.A.T.S. key starts. Classic (the default): the world stops, you pick a
   target and its body parts from their chances to hit, then the queued attacks play. Mark and Fire:
   time runs very slowly while you mark targets under the crosshair. Real Time: the
@@ -2851,7 +2850,7 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 
 ### `advanced-movement`: Global Toggle
 
-- On the page: On: the movement switches below act. Off: they don't, as in the original, and each keeps its own choice. Weapon Inertia and Advanced Recoil go by their own switches alone.
+- On the page: On: the movement switches below act. Off: they don't, as in the original, but keep their choices. Weapon Inertia and Advanced Recoil are separate.
 - Command-line switches: `--no-advanced-movement`
 - On by default; with the parts' own defaults none of those under it acts.
 - Until 2026-12-23 it switched Weapon Inertia and Advanced Recoil off too (#9744). An INI saved
@@ -3126,9 +3125,8 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 
 ### `seamless-door-transition`: Door transition
 
-- On the page: Instant: a ready door cuts at once; an unready one fades to black. Fade:
-  every door fades to black and back. Fade, door opens a little: the door opens a little
-  as it fades.
+- On the page: Instant: a ready door cuts at once, others fade to black. Fade: every door
+  fades. Fade, door opens a little: it also opens a little as it fades.
 - In full: How a seamless door crossing looks, in three choices. Instant (the default):
   as before the row — a door whose far side is loaded ahead and drawn before takes you
   there at once in the next frame, and any other door fades to black over 0.18 s, stays

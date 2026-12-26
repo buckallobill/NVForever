@@ -4,6 +4,7 @@ use super::Reader;
 
 pub(super) const JOIN_DIAG: u32 = 8016;
 pub(super) const VOICE: u32 = 32;
+pub(super) const STORY_WAIT: u32 = 6240;
 pub(super) const GUEST_PLACE: u32 = 5942;
 /// The host's restart for a load (#5908): an empty [`super::Msg::Restarting`] on the lane.
 /// A guest without it is never told, and finds the host lost as before.
@@ -46,6 +47,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         RESTART => Some("Host Restart Notice"),
         GUEST_PLACE => Some("Guest Placement"),
         6009 => Some("Shared Scene Skip"),
+        STORY_WAIT => Some("Story Wait"),
         6382 => Some("Destroyed Doors"),
         ACTS => Some("Attack and Reload Animations"),
         6661 => Some("Code Mod Sync"),
