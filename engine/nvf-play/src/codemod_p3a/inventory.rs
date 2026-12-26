@@ -193,10 +193,10 @@ impl Phase3aBridge {
                     t.result = Some(Err("inventory request could not be sent".into()));
                 }
             }
-            Some(msg @ Msg::Receipt { session, .. })
+            Some(Msg::Receipt { session, ticket, result })
                 if inner.is_client() && inner.transactions.session == Some(session) =>
             {
-                let _ = inner.inventory_packet(None, msg);
+                let _ = inner.inventory_packet(None, Msg::Receipt { session, ticket, result });
             }
             _ => {}
         }

@@ -10690,7 +10690,7 @@ mod tests {
             ignore: std::sync::Arc::from([0u32; 0]),
         };
         assert_eq!(side(&[])[0], 100.0);
-        assert_eq!(side(&[horse.clone()])[0], -100.0);
+        assert_eq!(side(std::slice::from_ref(&horse))[0], -100.0);
         let other = Primitive { rig: 2, pos: [-100.0, 0.0, 60.0], ..horse.clone() };
         assert_eq!(side(&[horse.clone(), other])[..2], [0.0, -140.0], "behind it");
         assert_eq!(side(&[Primitive { ignore: std::sync::Arc::from([0]), ..horse.clone() }])[0], 100.0);
