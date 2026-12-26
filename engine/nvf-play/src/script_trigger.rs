@@ -38,7 +38,10 @@
 //!   a gas cloud) are fired by loose objects too: a dynamic body overlapping the volume
 //!   enters it, the object the subject and action reference ([`objects_on_traps`])
 //!   [hypothesis, #9035: TTW's Jury Street grocery chains its traps through drums falling
-//!   on its second plate].
+//!   on its second plate]. One that crosses the volume or bounces out of it between two
+//!   frames enters it on the next frame and leaves it on the one after
+//!   ([`fnv_phys::trap_zones`]); one that was lying there before does not enter [design,
+//!   #10030].
 //! - **How**: the actor's collision capsule against the volume ([`Capsule`],
 //!   [`crate::script_events::TriggerShape::touches`]) [documented: a collision check of
 //!   the object against the volume, T2; hypothesis: the capsule sizes, the player's
@@ -142,6 +145,8 @@ pub struct Triggers {
     /// Candidates whose volumes come from their model's trigger shapes (traps: bear
     /// traps, tripwires, pressure plates), not from a placed primitive.
     from_model: std::collections::HashSet<FormId>,
+    /// The loose objects that were on a trap before the player came ([`objects_on_traps`]).
+    lying: Lying,
     /// Number of `XPRM` decodes performed for `projectile_zones` (test aid).
     #[cfg(test)]
     projectile_zone_decodes: u64,
@@ -450,10 +455,6 @@ pub fn crossed_projectile_zones(vols: &[(FormId, TriggerShape)], from: [f32; 3],
     out
 }
 
-/// Test the actors against the triggers of the loaded cells and run the blocks. `player`
-/// is the player's capsule; `None` when the player has no position yet: the volumes are
-/// looked up but nobody enters or leaves. `assets`: the archives a model not read yet
-/// is read from (none: such a model has no volumes).
 /// Loose objects (dynamic bodies of references) in a trap's trigger volumes from its model
 /// (pressure plates, tripwires, bear traps; not the gas clouds, nor the placed primitives,
 /// the level designers' story triggers): (trigger, object) pairs, from the volumes built
@@ -462,41 +463,101 @@ pub fn crossed_projectile_zones(vols: &[(FormId, TriggerShape)], from: [f32; 3],
 /// `TrapGenericPressurePlateSCRIPT`, whose OnTriggerEnter turns away only creatures with
 /// base flag 5, a Light Step perk and the owner) beside drums its swing trap knocks over;
 /// drums carried there and dropped did not set it off].
-pub fn objects_on_traps(t: &Triggers, game: &fnv_game::Game, phys: &mut PhysState) -> Vec<(FormId, FormId)> {
-    if t.guest {
-        return Vec::new();
-    }
-    let traps: Vec<(FormId, TriggerShape)> = t
-        .shapes
-        .iter()
-        .filter(|(r, _)| t.from_model.contains(r) && !t.gas.contains_key(r) && game.present(**r))
-        .flat_map(|(r, (_, _, v))| v.iter().map(move |s| (*r, *s)))
+///
+/// An object that came into a volume and out of it again since the last look is one of
+/// them for this frame ([`fnv_phys::trap_zones`], #10030). One already lying in a volume
+/// when the trap or the object came into the world is not, until it has been out of it
+/// ([`Lying`]).
+pub fn objects_on_traps(t: &mut Triggers, game: &fnv_game::Game, phys: &mut PhysState) -> Vec<(FormId, FormId)> {
+    let traps: Vec<(FormId, TriggerShape)> = if t.guest {
+        Vec::new()
+    } else {
+        t.shapes
+            .iter()
+            .filter(|(r, _)| t.from_model.contains(r) && !t.gas.contains_key(r) && game.present(**r) && trigger_cell_loaded(game, **r))
+            .flat_map(|(r, (_, _, v))| v.iter().map(move |s| (*r, *s)))
+            .collect()
+    };
+    let mut zones: Vec<(u32, fnv_collide::Shape, fnv_collide::Iso)> = traps
+        .into_iter()
+        .map(|(trap, s)| {
+            let k = s.scale_or_one();
+            let shape = match s.kind {
+                TriggerKind::Box { half_extents: h } => fnv_collide::Shape::Box { half_extents: h.map(|v| v * k) },
+                TriggerKind::Sphere { radius } => fnv_collide::Shape::Sphere { radius: radius * k },
+            };
+            (trap.0, shape, fnv_collide::Iso { translation: s.pos, rotation: s.rot })
+        })
         .collect();
+    // In one order from frame to frame, so the same volumes read as the same.
+    zones.sort_by_key(|z| z.0);
+    let events = phys.world.take_zone_events();
+    phys.world.set_zones(zones.clone());
+    let traps: BTreeSet<FormId> = zones.iter().map(|z| FormId(z.0)).collect();
     if traps.is_empty() {
+        t.lying = Lying::default();
         return Vec::new();
     }
     let filter = fnv_phys::world::Filter { no_actors: true, only_dynamic: true, ..Default::default() };
     let q = phys.world.queries();
-    let mut out = Vec::new();
-    for (trap, s) in traps {
-        let k = s.scale_or_one();
-        let shape = match s.kind {
-            TriggerKind::Box { half_extents: h } => fnv_collide::Shape::Box { half_extents: h.map(|v| v * k) },
-            TriggerKind::Sphere { radius } => fnv_collide::Shape::Sphere { radius: radius * k },
-        };
-        let at = fnv_collide::Iso { translation: s.pos, rotation: s.rot };
-        for o in q.overlap(&shape, &at, &filter).unwrap_or_default() {
+    let mut on = BTreeSet::new();
+    for (trap, shape, at) in &zones {
+        for o in q.overlap(shape, at, &filter).unwrap_or_default() {
             if let fnv_phys::world::Owner::Ref { form_id, .. } = o {
-                let r = FormId(form_id);
-                if r != trap && !out.contains(&(trap, r)) {
-                    out.push((trap, r));
+                if form_id != *trap {
+                    on.insert((FormId(*trap), FormId(form_id)));
                 }
             }
         }
     }
-    out
+    let crossed: BTreeSet<(FormId, FormId)> = events.crossed.iter().map(|&(t, o)| (FormId(t), FormId(o))).filter(|(t, _)| traps.contains(t)).collect();
+    t.lying.entering(&traps, &t.inside, on, crossed, |o| events.arrived.contains(&o.0))
 }
 
+/// The objects lying on a trap that did not come onto it while the player was there: they
+/// were there when its cell loaded, or were made there. They do not set it off [design,
+/// #10030: every trap with clutter beside it would go off as its cell loads].
+#[derive(Default)]
+struct Lying {
+    /// The traps looked at on the last frame.
+    traps: BTreeSet<FormId>,
+    /// (trap, object) pairs.
+    pairs: BTreeSet<(FormId, FormId)>,
+}
+
+impl Lying {
+    /// The (trap, object) pairs that count as in the traps' volumes this frame: of those
+    /// overlapping now (`on`) and those that came in and may be out again (`crossed`),
+    /// all but the ones that were lying there. `inside`: the pairs that counted before
+    /// (a loaded save's too), which go on counting. `arrived`: the object came into the
+    /// world since the last look.
+    fn entering(
+        &mut self,
+        traps: &BTreeSet<FormId>,
+        inside: &BTreeSet<(FormId, FormId)>,
+        on: BTreeSet<(FormId, FormId)>,
+        crossed: BTreeSet<(FormId, FormId)>,
+        arrived: impl Fn(FormId) -> bool,
+    ) -> Vec<(FormId, FormId)> {
+        let was = std::mem::take(&mut self.pairs);
+        for p in &on {
+            let there = was.contains(p) || arrived(p.1) || !self.traps.contains(&p.0);
+            if there && !inside.contains(p) && !crossed.contains(p) {
+                if !was.contains(p) {
+                    bevy::log::info!("script: {} was already lying in trigger {}: it does not enter it", p.1, p.0);
+                }
+                self.pairs.insert(*p);
+            }
+        }
+        self.traps.clone_from(traps);
+        on.union(&crossed).filter(|p| !self.pairs.contains(p)).copied().collect()
+    }
+}
+
+/// Test the actors against the triggers of the loaded cells and run the blocks. `player`
+/// is the player's capsule; `None` when the player has no position yet: the volumes are
+/// looked up but nobody enters or leaves. `assets`: the archives a model not read yet
+/// is read from (none: such a model has no volumes).
 pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, assets: Option<&nvf_assets::GameData>, player: Option<Capsule>, joining: bool, objects: &[(FormId, FormId)]) {
     rt.game.player.live_capsule = player.map(|c| [c.radius, c.height]);
     let guest = rt.triggers.held_for_guest(rt.game.coop_guest, joining);
@@ -767,6 +828,7 @@ pub fn loading(w: &mut bevy::prelude::World) {
     if let Some(rt) = w.get_resource_mut::<crate::script::ScriptState>().and_then(|s| s.into_inner().rt.as_mut()) {
         rt.triggers.inside.clear();
         rt.triggers.away.clear();
+        rt.triggers.lying = Lying::default();
         rt.triggers.rewear_pending = true;
     }
 }
@@ -832,6 +894,32 @@ fn kept_away(actor: FormId, present: bool, loaded: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #10030: an object that crosses a trap's volume between two frames enters it, one
+    /// that was lying there as the trap or the object came does not until it has been out.
+    #[test]
+    fn objects_lying_on_a_trap_before_do_not_enter_it() {
+        let (trap, item, other) = (FormId(0x10), FormId(0x20), FormId(0x21));
+        let traps = BTreeSet::from([trap]);
+        let none = BTreeSet::new;
+        let one = |o| BTreeSet::from([(trap, o)]);
+        let mut l = Lying::default();
+        assert!(l.entering(&traps, &none(), one(item), none(), |_| false).is_empty(), "on it on the trap's first frame");
+        assert!(l.entering(&traps, &none(), one(item), none(), |_| false).is_empty(), "and it stays so");
+        assert_eq!(l.entering(&traps, &none(), BTreeSet::from([(trap, item), (trap, other)]), none(), |_| false), [(trap, other)], "another comes onto it");
+        assert!(l.entering(&traps, &none(), none(), none(), |_| false).is_empty(), "taken off");
+        assert_eq!(l.entering(&traps, &none(), one(item), none(), |_| false), [(trap, item)], "and dropped on it again");
+        // The object's body comes a while after the trap's, as the cell loads.
+        let mut l = Lying { traps: traps.clone(), ..Default::default() };
+        assert!(l.entering(&traps, &none(), one(item), none(), |o| o == item).is_empty());
+        // Lifted off and back between two looks, or fallen in from above since it came.
+        assert_eq!(l.entering(&traps, &none(), one(item), one(item), |o| o == item), [(trap, item)]);
+        // Through it and out again.
+        assert_eq!(l.entering(&traps, &none(), none(), one(other), |_| false), [(trap, other)]);
+        // In it already when the game was saved: still inside, no Leave.
+        let mut l = Lying::default();
+        assert_eq!(l.entering(&traps, &one(item), one(item), none(), |_| true), [(trap, item)]);
+    }
 
     /// A co-op guest's game runs no trigger blocks: held while a guest, with
     /// what was inside forgotten, and run again once it is not.
@@ -1306,6 +1394,59 @@ mod tests {
             match rt.triggers.shapes_of(TRIG_REF).expect("the trigger's volumes are built") {
                 [TriggerShape { kind: TriggerKind::Box { half_extents }, .. }] => half_extents[0],
                 v => panic!("one box expected: {v:?}"),
+            }
+        }
+
+        /// #10030: a small item thrown through a trap's volume between two frames, so that
+        /// neither finds it inside, enters the trap and leaves it a frame later, once; the
+        /// same volume as a placed primitive (a story trigger) sees nothing.
+        #[test]
+        fn a_fast_item_through_a_traps_volume_enters_and_leaves_it() {
+            for trap in [true, false] {
+                let (mut state, mut sim, play, mut phys) = build_harness();
+                let rt = state.rt.as_mut().unwrap();
+                assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 0), "the volumes are built");
+                if trap {
+                    rt.triggers.from_model.insert(TRIG_REF);
+                }
+                let mut look = |rt: &mut Runtime, phys: &mut PhysState| {
+                    let (e, l) = (rt.triggers.entered, rt.triggers.left);
+                    let away = Capsule { feet: [TRIG_AT[0] + 900.0, TRIG_AT[1], TRIG_AT[2]], ..still_player() };
+                    with_world(rt, &mut sim, |rt| {
+                        let objects = objects_on_traps(&mut rt.triggers, &rt.game, phys);
+                        update(rt, &play, phys, None, Some(away), false, &objects);
+                    });
+                    (rt.triggers.entered - e, rt.triggers.left - l)
+                };
+                assert_eq!(look(rt, &mut phys), (0, 0));
+                let item = fnv_collide::CollisionObject {
+                    node: None,
+                    node_block: 0,
+                    node_transform: fnv_collide::Iso::IDENTITY,
+                    body_transform: fnv_collide::Iso::IDENTITY,
+                    motion: fnv_collide::Motion::Dynamic,
+                    layer: 4,
+                    mass: 1.0,
+                    friction: 0.5,
+                    restitution: 0.0,
+                    shape: fnv_collide::Shape::Box { half_extents: [2.0; 3] }.into(),
+                    shell: 0.0,
+                    material: None,
+                    wind: false,
+                };
+                let at = fnv_phys::RefPose { form_id: PLAIN_REFR.0, position: [TRIG_AT[0] - 70.0, TRIG_AT[1], TRIG_AT[2]], rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], scale: 1.0 };
+                phys.world.add_ref(&at, &[item]);
+                assert_eq!(look(rt, &mut phys), (0, 0), "beside it");
+                phys.world.set_ref_velocity_vec(PLAIN_REFR.0, [1500.0, 0.0, 0.0]);
+                for _ in 0..6 {
+                    phys.world.step();
+                }
+                assert!(phys.world.ref_center(PLAIN_REFR.0).unwrap()[0] > TRIG_AT[0] + 55.0, "past it on the next frame");
+                assert_eq!(look(rt, &mut phys), if trap { (1, 0) } else { (0, 0) }, "trap: {trap}");
+                phys.world.step();
+                assert_eq!(look(rt, &mut phys), if trap { (0, 1) } else { (0, 0) });
+                phys.world.step();
+                assert_eq!(look(rt, &mut phys), (0, 0));
             }
         }
 

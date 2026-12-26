@@ -513,7 +513,11 @@ impl WorldAidClock {
     }
 
     pub fn from_env() -> WorldAidClock {
-        let set = |name: &str| std::env::var(name).is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off" | "false"));
+        Self::from_env_with(|name| std::env::var(name).ok())
+    }
+
+    fn from_env_with(get: impl Fn(&str) -> Option<String>) -> WorldAidClock {
+        let set = |name: &str| get(name).is_some_and(|v| !matches!(v.trim(), "" | "0" | "off" | "false"));
         let clock = if set("NVF_PLAY_TEST_WAIT_READY") { WorldAidClock::waiting_ready() } else { WorldAidClock::new(set("NVF_PLAY_AIDS_FROM_SCRIPTS")) };
         clock.waiting_crossings(set("NVF_PLAY_TEST_WAIT_CROSSING"))
     }
@@ -751,9 +755,10 @@ pub struct Paused(pub bool);
 /// - `Live`: the live Pip-Boy (`crate::pipboy::glance`), up while the game goes on: the pause
 ///   menu holds the game (`Menu`) and it waits up meanwhile; `BackToLive` while Continue
 ///   goes back to `Playing`, so the inventory it shows is kept (`crate::menu::close_menu`).
-/// - `BarterTalk`: a barter menu over a conversation (`PlayState::Dialogue`, `crate::menu`'s
-///   notes): the pause menu holds `Menu` as over any conversation; `BackToTalk` while
-///   Continue goes back to `Dialogue`, so the barter is kept (`crate::menu::close_menu`).
+/// - `BarterTalk`, `ContainerTalk`: a barter menu or a companion's inventory over a
+///   conversation (`PlayState::Dialogue`, `crate::menu`'s notes): the pause menu holds `Menu`
+///   as over any conversation; `BackToTalk` while Continue goes back to `Dialogue`, so the
+///   menu is kept (`crate::menu::close_menu`).
 ///
 /// Anything else leaving the pause menu (a load, the main menu) closes the menu with it, as
 /// a load closes any menu. Logged: `pause menu: open over the Pip-Boy (full|live), <page>
@@ -770,6 +775,7 @@ pub enum OverMenu {
     Container,
     Barter,
     BarterTalk,
+    ContainerTalk,
     BackToTalk,
 }
 
@@ -785,16 +791,17 @@ impl OverMenu {
         match self {
             OverMenu::No => false,
             OverMenu::Full | OverMenu::Live | OverMenu::BackToLive => fnv_game::game::menus::is_pipboy(code),
-            OverMenu::Container => code == crate::script::MENU_CONTAINER,
-            OverMenu::Barter | OverMenu::BarterTalk | OverMenu::BackToTalk => code == crate::script::MENU_BARTER,
+            OverMenu::Container | OverMenu::ContainerTalk => code == crate::script::MENU_CONTAINER,
+            OverMenu::Barter | OverMenu::BarterTalk => code == crate::script::MENU_BARTER,
+            OverMenu::BackToTalk => matches!(code, crate::script::MENU_CONTAINER | crate::script::MENU_BARTER),
         }
     }
 
     /// The item menu's name for the log, `None` for the Pip-Boy and nothing.
     fn item_menu(self) -> Option<&'static str> {
         match self {
-            OverMenu::Container => Some("container"),
-            OverMenu::Barter | OverMenu::BarterTalk | OverMenu::BackToTalk => Some("barter"),
+            OverMenu::Container | OverMenu::ContainerTalk => Some("container"),
+            OverMenu::Barter | OverMenu::BarterTalk => Some("barter"),
             _ => None,
         }
     }
@@ -3364,8 +3371,8 @@ fn row_note(list: &[Setting], id: RowId, d: &Drawn) -> String {
             crate::bindings::sensitivity_text(crate::bindings::SENSITIVITY_LEAST),
             crate::bindings::sensitivity_text(crate::bindings::SENSITIVITY_MOST)
         ),
-        ControlRow::AimPixelVelocity(_) if controller => "A or a click: match dead-center pixel velocity while aiming using Monitor Distance 0% (scales with weapon and scope wheel zoom). Disables Aim Sensitivity.".into(),
-        ControlRow::AimPixelVelocity(_) => "Enter or a click: match dead-center pixel velocity while aiming using Monitor Distance 0% (scales with weapon and scope wheel zoom). Disables Aim Sensitivity.".into(),
+        ControlRow::AimPixelVelocity(_) if controller => "A or a click: while you aim, the picture moves with the stick as fast as it does unzoomed, so a scope turns in smaller steps (Monitor Distance 0%, follows the zoom). Disables Aim Sensitivity.".into(),
+        ControlRow::AimPixelVelocity(_) => "Enter or a click: while you aim, the picture moves with the mouse as far as it does unzoomed, so a scope turns in smaller steps (Monitor Distance 0%, follows the zoom). Disables Aim Sensitivity.".into(),
         ControlRow::AimSensitivity(_) if controller => format!(
             "Left/Right or a click on the meter: how fast the right stick turns the view while you aim down the sights or through a scope ({} to {}). 100%: as without aiming.",
             crate::bindings::sensitivity_text(crate::bindings::SENSITIVITY_LEAST),
@@ -4348,11 +4355,12 @@ struct MenuUnder<'w> {
 
 impl MenuUnder<'_> {
     /// `talking`: the game is in a conversation (`PlayState::Dialogue`), which a barter menu
-    /// can be open over.
+    /// or a companion's inventory can be open over.
     fn over(&self, talking: bool) -> OverMenu {
         use crate::menu::model::Mode;
         match (self.active.as_ref().and_then(|a| a.0.as_ref()).map(|m| m.mode), self.pip.as_deref()) {
             (Some(Mode::Inventory), Some(pip)) if pip.opening() => if pip.live { OverMenu::Live } else { OverMenu::Full },
+            (Some(Mode::Container(_)), _) if talking => OverMenu::ContainerTalk,
             (Some(Mode::Container(_)), _) => OverMenu::Container,
             (Some(Mode::Barter(_)), _) if talking => OverMenu::BarterTalk,
             (Some(Mode::Barter(_)), _) => OverMenu::Barter,
@@ -7924,10 +7932,10 @@ fn release_resume(world: &mut World) {
             }
             return;
         }
-        // A barter over a conversation: back to `Dialogue`, the barter kept on the way.
-        OverMenu::BarterTalk if menu_open => {
+        // Either over a conversation: back to `Dialogue`, the menu kept on the way.
+        OverMenu::BarterTalk | OverMenu::ContainerTalk if menu_open => {
             let at = world.resource::<crate::menu::ActiveMenu>().0.as_ref().map(|m| m.at()).unwrap_or_default();
-            info!("pause menu: back to the barter menu, {at}");
+            info!("pause menu: back to the {} menu, {at}", over.item_menu().unwrap_or_default());
             *world.resource_mut::<OverMenu>() = OverMenu::BackToTalk;
             world.resource_mut::<NextState<PlayState>>().set(PlayState::Dialogue);
             return;
@@ -8547,10 +8555,8 @@ mod tests {
     /// whatever NVF_PLAY_AIDS_FROM_SCRIPTS says; it is set as the smoke runner sets it.
     #[test]
     fn the_world_aids_clock_systems_build_into_a_schedule() {
-        // SAFETY: this test's own variable; no other test reads it.
-        unsafe { std::env::set_var("NVF_PLAY_AIDS_FROM_SCRIPTS", "1") };
         let mut world = World::new();
-        world.insert_resource(WorldAidClock::from_env());
+        world.insert_resource(WorldAidClock::from_env_with(|name| (name == "NVF_PLAY_AIDS_FROM_SCRIPTS").then(|| "1".to_string())));
         let mut schedule = Schedule::default();
         schedule.add_systems((crate::script::run_scripts, crate::script::start_world_aids, crate::test_aid::wait_ready, crate::test_aid::wait_crossings, tick_play_clock).chain());
         schedule.initialize(&mut world).expect("the schedule builds");

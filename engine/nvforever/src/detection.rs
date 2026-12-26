@@ -106,8 +106,8 @@
 //! **Detection states** (docs/design/alert.md): each measurement goes to
 //! `Game::observe_threat`, which keeps those of actors the detector would attack; the
 //! impacts of shots and CreateDetectionEvent are detection events, owned by the shooter,
-//! measured like a target that makes the event's sound and cannot be seen
-//! (`Game::hear_event`); an actor that is hit is alarmed about whoever hit it
+//! measured like a target that makes the event's sound and cannot be seen, a script's from
+//! an unseen owner as only just noticed (`Game::measure_event`, `Game::hear_event`); an actor that is hit is alarmed about whoever hit it
 //! (`Game::hurt_by`); then `Game::settle_awareness` changes states. Changes and
 //! Detection topic lines are logged here (`alert:` lines); how alerted actors look is
 //! `alert.rs`.
@@ -262,6 +262,8 @@ pub struct DetectionState {
     flying: HashMap<u64, ([f32; 3], u32, f64, bool)>,
     /// The player's highest band at the last measurement (the meter).
     meter: Option<Band>,
+    /// Who kept the player in combat at the last measurement, and in which state.
+    combat_holders: Vec<(FormId, State)>,
     /// Landscape heights of the exterior cells, for sight out of the collision world.
     land: LandCache,
     /// The pairs' lines of sight at the last measurement, for still pairs.
@@ -1198,6 +1200,7 @@ fn measure(
     let mut player_noise = 0.0;
     let mut player_cover = 0.0;
     let first_fighter = &mut state.first_fighter;
+    let combat_holders = &mut state.combat_holders;
     let (alert_changes, barks, held, companions) = with_world(rt, sim, |rt| {
         let g = &mut rt.game;
         // The player's own noise, for the sneak gauges (nvf_play::sneak_gauges).
@@ -1351,6 +1354,9 @@ fn measure(
                 light: light[j],
                 moving: t.moving,
                 running: t.running,
+                // The player's Walk toggle; an NPC's mode standing still is not modelled
+                // [design, #10085].
+                run_mode: if j == 0 { player_run_mode } else { t.running },
                 sneaking: t.sneaking,
                 action_sound: shots.get(&t.id).copied().unwrap_or(0.0),
                 sound_cover: if j == 0 { player_cover } else { 0.0 },
@@ -1392,15 +1398,15 @@ fn measure(
         // Detection events: impacts, projectiles in flight, explosions (the module
         // notes), CreateDetectionEvent.
         for (at, by, level) in impacts {
-            g.queue_detection_event(DetectionEvent { owner: FormId(by), at, level, kind: EventType::Bullet });
+            g.queue_detection_event(DetectionEvent { owner: FormId(by), at, level, kind: EventType::Bullet, scripted: false });
             raised[0] += 1;
         }
         for (at, by, level, beam) in flying {
-            g.queue_detection_event(DetectionEvent { owner: FormId(by), at, level, kind: if beam { EventType::Beam } else { EventType::Bullet } });
+            g.queue_detection_event(DetectionEvent { owner: FormId(by), at, level, kind: if beam { EventType::Beam } else { EventType::Bullet }, scripted: false });
             raised[1] += 1;
         }
         for (at, by, level) in explosions {
-            g.queue_detection_event(DetectionEvent { owner: FormId(by), at, level, kind: EventType::Explosion });
+            g.queue_detection_event(DetectionEvent { owner: FormId(by), at, level, kind: EventType::Explosion, scripted: false });
             raised[2] += 1;
         }
         let evs: Vec<DetectionEvent> = g.take_detection_events().into_iter().filter(|ev| !((unseen() || g.toggles.detection_off) && ev.owner == FormId::PLAYER_REF)).collect();
@@ -1434,8 +1440,7 @@ fn measure(
                     detector_asleep: g.asleep(FormId(d.id)),
                     ..Default::default()
                 };
-                let pair = g.detection_pair(FormId(d.id), ev.owner);
-                let det = settings.evaluate(&pair, &sit);
+                let det = g.measure_event(&settings, FormId(d.id), &ev, &sit);
                 if g.hear_event(FormId(d.id), &ev, &det) {
                     heard.push((d.label.clone(), ev, det.value, dist));
                 }
@@ -1464,6 +1469,11 @@ fn measure(
         let held = std::mem::take(&mut g.awareness.held_back);
         for (topic, who, by) in &held {
             debug!("alert: {} does not say {topic}: {} said a line of that kind {:.0} s ago (group cooldown)", g.data.name(*who), g.data.name(*by), g.awareness.said.iter().rev().find(|s| s.speaker == *by).map_or(0.0, |s| g.time - s.time));
+        }
+        let holders: Vec<(FormId, State)> = g.player_combat_holders().map(|(id, a)| (id, a.state)).collect();
+        if holders != *combat_holders {
+            info!("player combat: {}", combat_holders_text(g));
+            *combat_holders = holders;
         }
         let changes = g.awareness.take_changes();
         if let Some(after) = kill_first_after() {
@@ -1582,6 +1592,23 @@ fn measure(
         }
         state.meter = Some(meter);
     }
+}
+
+/// Who keeps the player in combat (`IsInCombat`), for the log (#9141): each one's state,
+/// how long ago it last detected the player, and what its alarm about the player is.
+fn combat_holders_text(g: &fnv_game::Game) -> String {
+    let player = FormId::PLAYER_REF;
+    let who: Vec<String> = g
+        .player_combat_holders()
+        .map(|(id, a)| {
+            let seen = a.targets.get(&player).map_or("not a target".to_string(), |t| t.detected.map_or("never detected".to_string(), |d| format!("detected {:.1} s ago", g.time - d)));
+            let alarm = a.alarms.iter().filter(|x| x.owner == player).max_by(|x, y| x.refreshed.total_cmp(&y.refreshed));
+            let alarm = alarm.map_or(String::new(), |x| format!(", alarm: {}, {:.1} s left", x.cause.describe(), x.expires - g.time));
+            let calm = if g.hunts_player(id) { "" } else { ", does not hunt the player" };
+            format!("{} {id} ({}, {seen}{alarm}{calm})", g.data.name(id), a.state.name())
+        })
+        .collect();
+    if who.is_empty() { "over, nobody holds it".into() } else { format!("held by {}", who.join("; ")) }
 }
 
 type Bark = (&'static str, FormId, Option<FormId>);

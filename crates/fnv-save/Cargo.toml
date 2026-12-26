@@ -12,3 +12,6 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true
 fnv-install = { path = "../fnv-install" }
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -28,3 +28,10 @@ Companion perks and difficulty stay the same in every run. For each of Charisma 
 
 Report the mean loss per torso hit for each run. Ours gives 1.05, 1.25 and 1.5 times the plain
 hit in step 1, no change in step 4.
+
+Tried 2026-12-26 without a result (jobs p61a1_companion_damage_dealt_9672,
+p61a2_companion_damage_taken_9672, p63a_companion_stray_hits_6310, on the save nvfBoone): set
+on a target by `StartCombat` Boone read IsInCombat 1 but never fired, restrained or not, and a
+Powder Ganger set on him did him no harm. `FireWeapon` by script spent his ammunition and hit
+nothing, as the package meant to hold him (0x0012A22B) made him walk off. Try a natural fight
+with him as a hired follower, or another gun companion.

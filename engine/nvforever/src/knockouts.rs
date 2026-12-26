@@ -505,8 +505,8 @@ const GROUND_LOOK_UP: f32 = 8.0;
 const GROUND_LOOK_DOWN: f32 = 4096.0;
 
 /// The ground is followed from under the pelvis to where the actor comes to stand in
-/// pieces of at most this length, rising at most as much in each, game units [engineering
-/// choice: a slope of 45 degrees and a stair, and not the seat of a chair, which one look
+/// pieces of at most this length, rising at most as much in each, game units [design:
+/// a slope of 45 degrees and a stair, and not the seat of a chair, which one look
 /// from high enough for the slope would take for the ground].
 const GROUND_PIECE: f32 = 12.0;
 

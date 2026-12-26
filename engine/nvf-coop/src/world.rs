@@ -804,7 +804,7 @@ mod tests {
     fn a_guests_blast_goes_off_near_it() {
         let now = Instant::now();
         let c = ctx(Kind::Item(kind::BLAST), Some(last(0, now)), now, Some(&Forms));
-        let at = |pos| Blast { explosion: 0x0001_540D, pos, look: Blast::OWN };
+        let at = |pos| Blast { explosion: 0x0001_540D, pos, look: Blast::OWN, turn: None };
         assert_eq!(check_blast(&c, &at([500.0, 0.0, 100.0])), Verdict::Accept);
         assert_eq!(check_blast(&c, &at([50_000.0, 0.0, 100.0])), refused(why::BLAST_REACH));
         assert_eq!(check_blast(&c, &at([20_000.0, 0.0, 100.0])), Verdict::Accept, "a long rocket flight is no one's fault");

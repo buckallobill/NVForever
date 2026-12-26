@@ -316,6 +316,15 @@ every PACK and IDLM subrecord of the six masters decodes with nothing left over
   (`ai::FINISHED_SCRIPT_PACKAGE_HOLD`): one of another type, one that talks to the player
   without asking for a new choice, one asked for it later. Whether the original holds those is
   not known.
+- A Dialogue package whose talk was had stays done when its actor is moved while it is still
+  current: taken through a door, put somewhere by a script (MoveTo), or loaded from a save.
+  It is not talked again; a script package goes when its hold is over (`fnv_ai`,
+  `talk_was_had`) [hypothesis, #10009: ED-E's EDEDialoguePackage02 0x0015882D, a script
+  package at the player with the condition GetTalkedToPC is 0, began again at each door the
+  player took within the hold, and his log played again [observed: a player's log];
+  observer check 10009-talked-package-after-a-door]. What asks for the talk again still
+  has it: ResetAI, the package chosen anew, or added again (next). A talk going on as its
+  actor is moved goes on, or is over if the move ended it [design].
 - The same package added again while it is still the actor's current one and its goal
   was met (no choice has dropped it yet) begins afresh: the goal is forgotten and the AI
   takes it up anew, as after ResetAI, and as a newly given package its schedule duration
@@ -1723,6 +1732,35 @@ PLAYERLAYMINE 56; the other PLAYER… topics have none.
   actor exactly at the walk's end or somewhere part-way / within the package's radius;
   whether a short fast travel inside the loaded area moves anybody (ours: nobody,
   [design]); whether the hours a fast travel passes matter beyond choosing the package.
+
+### 8.1 An actor nobody has seen yet (issue #10008)
+
+- **The case**: §8 covers a trip behind a loading screen. A player who walks up to a town, or
+  is moved there by a script, has none. TTW's Shorty (0x06028029) is placed in a house of Big
+  Town, and his packages take him to a police station far off until he is rescued [observed:
+  `fnvtool esm decode`, on the issue]. Ours walked him there, out through the street the
+  player was in. Outdoors he chose again and stood near enough to the town's marker for his
+  homecoming package 0x0602907E, which was done at once, so his quest took him for rescued
+  [hypothesis: the report's log has him outdoors in the town with the quest at its end; the
+  steps between are from the code].
+- **What the original shows** [observed: ai-observer.md §7]: an unloaded actor (EasyPeteRef)
+  was at its new package's place in the sample that package began. An actor that walked out
+  of the loaded area took about an hour, and one called from far away came in hourly jumps
+  (§13 there).
+- **What is built** [hypothesis: that the first package is taken up as Easy Pete's was]: an
+  actor's first update of all, when it is out of the loaded area and stands where it was
+  placed, puts it at its package's place by §8's rules, if neither end of the walk is in the
+  loaded area (`fnv_ai::Ai::start_at_place`; log "starts at the place of ..., out of sight").
+  The way between may cross the loaded area: it is not walked, so a locked door on it does
+  not matter either [design]: Red (0x06025252) belongs behind one, and without this she
+  stayed in her clinic at work [observed in NVForever, TTW run on pull request 10104]. A walk
+  that is really walked finds locked doors closed as ever. The loaded area decides, not the
+  process level, as an actor's first update comes before it is sorted into one. A walk that starts or ends in
+  the loaded area, one of an actor that is somewhere else (a save made on its way, a script's
+  MoveTo) and every later package are walked as before.
+- **What a player may notice**: people indoors whose first package takes them to another
+  building no longer cross the street as the player walks up; they are there already.
+- **Open**: observer check 10008-first-package-of-an-unseen-actor.
 
 ## 9. A script moving the clock (issue #2353)
 

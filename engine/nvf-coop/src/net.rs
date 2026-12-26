@@ -1482,13 +1482,16 @@ impl Session {
         if self.is_host() {
             // A guest that did not agree to award numbers gets the reward without one.
             let plain = crate::progress::reward_without_award(&item);
+            // One that did not agree to a placed blast's angles gets the blast without them.
+            let unturned = crate::repl::blast_without_turn(&item);
             let mut all = true;
             for p in self.peers.iter_mut().filter(|p| to.is_none_or(|t| t == p.id)) {
                 if spawn && !p.agreed.as_ref().is_some_and(|a| a.has(features::GUEST_PLACE)) {
                     continue;
                 }
                 let numbered = p.agreed.as_ref().is_some_and(|a| a.has(features::REWARD_EARLY));
-                let item = plain.as_ref().filter(|_| !numbered).unwrap_or(&item);
+                let turned = p.agreed.as_ref().is_some_and(|a| a.has(features::BLAST_TURN));
+                let item = plain.as_ref().filter(|_| !numbered).or(unturned.as_ref().filter(|_| !turned)).unwrap_or(&item);
                 all &= p.rel.push(item.clone());
             }
             all

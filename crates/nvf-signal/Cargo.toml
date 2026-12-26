@@ -17,3 +17,6 @@ nvf-nat = { path = "../nvf-nat", features = ["natsim"] }
 # Arbitrary and mutated frames against the clients and the stand-in (tests/fuzz.rs,
 # #4948). MIT/Apache.
 proptest = "1"
+
+[lints.rust]
+unsafe_code = "forbid"

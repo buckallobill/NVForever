@@ -18,6 +18,10 @@
 //! shaders ([`hear`]), under the same key. It is compiled into the ground's and the models'
 //! shaders by default, whether or not a mod sets any weather, and an RX 9070 XT lost its device
 //! with it seconds after loading outdoors (graphics-enhanced.md §3.14).
+//!
+//! **Subsurface scattering with multisampling** (#9948) [design]: the same adapters, under the same
+//! key, get no skin, eye or hair scattering in a multisampled view: an RX 9070 XT lost its device
+//! seconds after a body came into view with both on (graphics-enhanced.md §3.26).
 
 use crate::rt_settings::{refused_note, refused_status, Answer};
 use crate::rtgi_volume::{known_crash_key, DriverRule, Override, KNOWN_CRASH_KEY};
@@ -79,6 +83,10 @@ pub(crate) fn hear(mut commands: Commands, info: Option<Res<RenderAdapterInfo>>)
         // Heard in the run's first Update, before the renderer specializes its first pipeline.
         nvf_assets::nif_material::refuse_surface_weather();
         info!("surface weather: left out of the shaders on this graphics driver for a known crash; a mod's wet ground, snow and dust are not drawn");
+        nvf_assets::nif_material::refuse_multisampled_scattering();
+        if nvf_assets::authored::sss_enabled() {
+            info!("subsurface scattering: left out with 2x, 4x or 8x anti-aliasing on this graphics driver for a known crash (issue #9948); with another anti-aliasing it is drawn");
+        }
     }
     commands.insert_resource(rule);
 }

@@ -430,7 +430,11 @@ pub(super) fn frame(
     let (from, dir) = Crosshair::ray(control.crosshair.as_ref(), player.eye(), player.look_dir());
     let points: Vec<[f32; 3]> = v.preview.parts.iter().map(|p| p.spot.point).collect();
     let under = v.preview.parts.iter().position(|p| p.under);
-    let lit = v.preview.target.and_then(ClassicTarget::actor).and_then(|actor| lit_part(under, from, dir, &points).map(|i| (actor, i)));
+    // The part is looked for only with an actor targeted.
+    let lit = match v.preview.target.and_then(ClassicTarget::actor) {
+        Some(actor) => lit_part(under, from, dir, &points).map(|i| (actor, i)),
+        None => None,
+    };
     for (i, p) in v.preview.parts.iter_mut().enumerate() {
         let on = lit.is_some_and(|(_, l)| l == i);
         (p.under, p.shown) = (on, on);

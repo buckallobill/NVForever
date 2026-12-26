@@ -387,7 +387,7 @@ pub const REST_TOLERANCE: f32 = 0.5;
 pub const TERRAIN_STAND_BAND: f32 = 32.0;
 
 /// A downward ray that meets something this close to its start began inside a solid
-/// shape (such a hit is reported at the start itself), game units [engineering choice].
+/// shape (such a hit is reported at the start itself), game units [design].
 const INSIDE_SOLID: f32 = 0.01;
 
 /// The ground a body can stand on ([`PhysState::standing_ground`]), heights in game units.
@@ -2115,7 +2115,9 @@ impl PhysState {
             self.animated.remove(&form_id);
             self.drawn.remove(&form_id);
             self.world.remove_ref(form_id);
-            if self.add_ref(ctx, form_id) {
+            let built = self.add_ref(ctx, form_id);
+            self.world.not_arrived(form_id);
+            if built {
                 debug!("collision of {form_id:08X} built at scale {}", ctx.sim.ref_scale(form_id));
             }
         } else if self.ref_cell.contains_key(&form_id) && !self.has_collision(form_id) && self.add_ref(ctx, form_id) {
@@ -2275,6 +2277,7 @@ impl PhysState {
         if built && off {
             self.world.set_ref_keyframed_solid(id, false);
         }
+        self.world.not_arrived(id);
         self.reposes += 1;
         // At info: the smoke scenario `script-move-dynamic-clutter` reads this line, and
         // rebuilds are few now (a held-back move waits for the reference to rest).
@@ -2319,6 +2322,7 @@ impl PhysState {
             self.drawn.remove(&r);
             self.world.remove_ref(r);
             let built = self.add_ref(ctx, r);
+            self.world.not_arrived(r);
             match self.built_model(r) {
                 Some(m) => info!("phys: 0x{r:08X} collides as its destruction model {m}{}", if built { "" } else { ": none now" }),
                 None => info!("phys: 0x{r:08X} collides as its base model again{}", if built { "" } else { ": none now" }),
@@ -2855,10 +2859,18 @@ impl PhysState {
     pub fn npc_beside(&mut self, id: u32, from: [f32; 3], spots: &[[f32; 3]]) -> Option<(usize, [f32; 3])> {
         let spots: Vec<(usize, [f32; 3])> = spots.iter().copied().enumerate().filter(|(_, s)| self.ready_near(*s, NPC_SPOT_MARGIN)).collect();
         let &(_, first) = spots.first()?;
-        self.with_npc_character(id, first, |world, c| {
-            let walked = spots.iter().find_map(|&(i, s)| Some((i, world.character_way(c, from, s).ok()?)));
-            walked.or_else(|| spots.iter().find_map(|&(i, s)| Some((i, world.character_spot(c, s).ok()?))))
-        })
+        self.npc_reach(id, from, &spots.iter().map(|s| s.1).collect::<Vec<_>>())
+            .map(|(i, feet)| (spots[i].0, feet))
+            .or_else(|| self.with_npc_character(id, first, |world, c| spots.iter().find_map(|&(i, s)| Some((i, world.character_spot(c, s).ok()?)))))
+    }
+
+    /// The first of `spots` actor `id`'s body could walk straight to from `from`
+    /// ([`PhysWorld::character_way`]), as [`PhysState::npc_beside`] tries them: its index
+    /// and the feet there. None when it could walk to none of them.
+    pub fn npc_reach(&mut self, id: u32, from: [f32; 3], spots: &[[f32; 3]]) -> Option<(usize, [f32; 3])> {
+        let spots: Vec<(usize, [f32; 3])> = spots.iter().copied().enumerate().filter(|(_, s)| self.ready_near(*s, NPC_SPOT_MARGIN)).collect();
+        let &(_, first) = spots.first()?;
+        self.with_npc_character(id, first, |world, c| spots.iter().find_map(|&(i, s)| Some((i, world.character_way(c, from, s).ok()?))))
     }
 
     /// [`PhysWorld::character_way`] for actor `id`'s character; `Err` with nothing in the way

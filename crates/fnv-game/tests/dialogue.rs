@@ -2093,6 +2093,67 @@ fn a_barter_menu_a_lines_begin_script_opens_comes_after_the_line() {
     assert_eq!((g.menu, g.barter_requests.len()), (None, 0), "no trade after it either");
 }
 
+/// A companion's trade line (#10060) opens its inventory when the line is over, heard out or
+/// skipped, asked for by its begin or its end script: once, over the conversation, whose
+/// topics come back when the menu closes. Kept until the talk had ended, it never came for a
+/// player who stayed. Left, or the companion dead, while the line is said: no menu.
+#[test]
+fn a_companions_inventory_opens_over_the_conversation_after_its_line() {
+    use fnv_game::game::menus;
+    let extra = topic(0x982, "MenuTopic", "Menu", topic_type::TOPIC, 0, 50.0, vec![L {
+        id: 0xF82, quest: QA, end_raw: Some(unit(0, &st(0x11C8, &le16(0)), &[], &[])), ..L::default()
+    }]);
+    let mut f = fixture_bytes(&[plugin_bytes(), top(b"DIAL", &extra)].concat());
+    let open = f.data.infos[&FormId(0xF82)].end;
+    f.data.infos.get_mut(&FormId(B_ASK)).unwrap().follow_ups.clear();
+    let speaking = |g: &Game| g.dialogue.as_ref().is_some_and(|c| c.line.as_ref().is_some_and(|l| l.info == FormId(B_ASK)));
+    fn asked(f: &Fixture) -> Game<'_> {
+        let mut g = game(f);
+        g.extra.entry(actor()).or_default().teammate = true;
+        g.start_dialogue(actor(), None).unwrap();
+        listen(&mut g);
+        pick(&mut g, T_ASK);
+        g
+    }
+    for (at_begin, skip) in [(true, false), (true, true), (false, false), (false, true)] {
+        let ask = f.data.infos.get_mut(&FormId(B_ASK)).unwrap();
+        (ask.begin, ask.end) = if at_begin { (open, None) } else { (None, open) };
+        let mut g = asked(&f);
+        assert!(speaking(&g), "the line is said first");
+        for _ in 0..20_000 {
+            if !speaking(&g) {
+                break;
+            }
+            assert!(g.menu.is_none() && g.teammate_containers.is_empty(), "the menu opened over the line");
+            if skip {
+                g.skip_response();
+            }
+            g.tick();
+        }
+        let case = format!("begin script {at_begin}, skipped {skip}");
+        assert_eq!((g.menu, &g.teammate_containers), (Some(menus::CONTAINER), &vec![actor()]), "{case}");
+        g.teammate_containers.clear(); // The engine took it.
+        g.frames(2000);
+        assert_eq!((g.dialogue_actor(), g.menu), (Some(actor()), Some(menus::CONTAINER)), "{case}: the talk waits");
+        assert!(g.dialogue_choices().is_empty(), "{case}");
+        assert_eq!(g.close_menu(), Some(menus::CONTAINER));
+        let before = g.events.len();
+        g.frames(2000);
+        assert_eq!(g.events[before..].iter().filter(|e| matches!(e.kind, EventKind::ChoicesOffered { .. })).count(), 1, "{case}: the topics come back");
+        assert!(g.menu.is_none() && g.teammate_containers.is_empty(), "{case}: no second menu");
+    }
+    let ask = f.data.infos.get_mut(&FormId(B_ASK)).unwrap();
+    (ask.begin, ask.end) = (open, None);
+    let mut g = asked(&f);
+    g.end_dialogue();
+    g.frames(2000);
+    assert!(g.menu.is_none() && g.teammate_containers.is_empty(), "left while it is said");
+    let mut g = asked(&f);
+    assert!(g.kill(actor(), None));
+    g.frames(2000);
+    assert!(g.menu.is_none() && g.teammate_containers.is_empty(), "dead while it is said");
+}
+
 /// The end script of a Run Immediately line runs as the line begins: the trade it asks for
 /// waits for the line as well (#9764).
 #[test]
@@ -3902,6 +3963,42 @@ fn a_say_to_line_between_actors_holds_the_two() {
     set_global(&mut g, G_GATE, 5.0);
     call(&mut g, 0x1033, NPC1_REF, &[r(GREETING)]);
     assert!(g.is_talking(a) && !g.in_say_to_between_actors(a));
+}
+
+/// The hold leaves out the one whose package has it run with its weapon out, speaker or
+/// listener, and only that one (`Game::package_charges`, #9214).
+#[test]
+fn a_say_to_line_does_not_hold_one_that_charges() {
+    const FIRST: u32 = 0xD70;
+    use fnv_game::package::flags;
+    let cases = [
+        (flags::ALWAYS_RUN | flags::WEAPON_DRAWN, true),
+        (flags::ALWAYS_RUN | flags::WEAPON_DRAWN | flags::CONTINUE_DURING_COMBAT | flags::MUST_COMPLETE, true),
+        (flags::PRETEND_IN_COMBAT, true),
+        (flags::ALWAYS_RUN, false),
+        (flags::WEAPON_DRAWN, false),
+        (flags::CONTINUE_DURING_COMBAT | flags::MUST_COMPLETE, false),
+    ];
+    // Travel packages (type 6), made up.
+    let packs: Vec<u8> = cases
+        .iter()
+        .enumerate()
+        .flat_map(|(i, (bits, _))| record(b"PACK", 0, FIRST + i as u32, &[sub(b"EDID", z(&format!("TestTravel{i}"))), sub(b"PKDT", [&bits.to_le_bytes()[..], &[6, 0], &[0; 6]].concat())]))
+        .collect();
+    let f = fixture_bytes(&[plugin_bytes(), top(b"PACK", &packs)].concat());
+    let (a, b) = (FormId(NPC1_REF), FormId(NPC2_REF));
+    let r = |id: u32| ArgValue::Value(Value::Ref(id));
+    for (i, (_, charges)) in cases.into_iter().enumerate() {
+        for (who, other) in [(a, b), (b, a)] {
+            let mut g = game(&f);
+            set_global(&mut g, G_GATE, 5.0);
+            g.set_package(who, Some(FormId(FIRST + i as u32)));
+            call(&mut g, 0x1034, NPC1_REF, &[r(NPC2_REF), r(GREETING)]);
+            assert!(g.is_talking(a));
+            assert_eq!(g.in_say_to_between_actors(who), !charges, "case {i}, {who}");
+            assert!(g.in_say_to_between_actors(other), "case {i}: the other one stands");
+        }
+    }
 }
 
 #[test]

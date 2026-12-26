@@ -111,6 +111,7 @@ mod bindings {
             "nvforever:api/vfx-render-v04@0.4.0": nvforever_codemod::v04::vfx_render_v04,
             "nvforever:api/anim-ik-v04@0.4.0": nvforever_codemod::v04::anim_ik_v04,
             "nvforever:api/dialogue-v04@0.4.0": nvforever_codemod::v04::dialogue_v04,
+            "nvforever:api/forms-v04@0.4.0": nvforever_codemod::v04::forms_v04,
             "nvforever:api/events-v04@0.4.0": nvforever_codemod::v04::events_v04,
         },
     });

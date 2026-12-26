@@ -169,12 +169,14 @@ visual term, and the detector's skill minus the target's skill times a factor
   removes the running factor. `act` = the weapon's action sound times fSneakActionMult
   (2); firing is 100 loud, 50 normal, 10 silent (iSoundLevelLoud/Normal/Silent).
 - **Visual**: `V = a · seen · L · M · B · I`, where `seen` is 0 if the detector cannot see
-  the target and 1 otherwise; `M = 1 + 0.01·moving + 0.2·running`
-  (fSneakLightMoveMult, fSneakLightRunMult); `L = (fDetectionSneakLightMod (0) + light ·
+  the target and 1 otherwise; `M = 1 + 0.01·moving + 0.2·run mode`
+  (fSneakLightMoveMult, fSneakLightRunMult; the run mode, standing still too [observed:
+  #9907, det_13]); `L = (fDetectionSneakLightMod (0) + light ·
   n) · fSneakLightMult (1.4)`, with `n` = fDetectionNightEyeBonus (3, the product capped at
   100) when the detector has a non-zero NightEye value and 1 otherwise; `B` (blindness) is
-  always 1 in New Vegas; `I` = fSneakStealthboyMult (0) when the target's Invisibility or
-  Chameleon is at least 1, else 1.
+  always 1 in New Vegas; `I` = 0 when the target's Invisibility or
+  Chameleon is at least 1, else 1; the page's fSneakStealthboyMult there changes nothing
+  [observed: #9907, det_10].
 - **Detector skill** comes from Perception, not Sneak: `P = 10 + 80 · PER / 10`
   (fSneakPerceptionSkillMin 10, Max 90), then `Kd = a · P · (1 + 0.2·inCombat −
   0.2·asleep − 0.4·inCombatWithSomeoneElse)` (fSneakAlertMod, fSneakSleepBonus,

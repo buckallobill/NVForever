@@ -242,8 +242,23 @@ impl Aim {
 /// `2hrattackleftisdown.kf`) [observed: file names, animation.md §9.6]. Aims and attacks
 /// have them; whether a given clip does is for the caller to look up.
 pub fn aim_variant(path: &str, aim: Aim) -> String {
-    let stem = path.strip_suffix(".kf").unwrap_or(path);
-    format!("{stem}{}.kf", aim.ending())
+    format!("{}{}.kf", &path[..crate::clip_names::stem_range(path).end], aim.ending())
+}
+
+/// The files beside the replacement clip at `path` that could be its up or down form, best
+/// first: [`aim_variant`]; for one with more in its name than the clip it stands for
+/// ([`crate::clip_names`], which says what `is_stock` tells) `up` or `down` goes after the
+/// clip's name instead, with the rest of the name and then without it
+/// (`2hrAttack3 v1.9.kf` → `2hrAttack3up v1.9.kf`, `2hrAttack3up.kf`) (#9842). The last
+/// names the clip's own form.
+pub fn aim_variants(path: &str, aim: Aim, is_stock: impl Fn(&str) -> bool) -> Vec<String> {
+    let name = crate::clip_names::stem_range(path);
+    let clip = crate::clip_names::clip_of(path, is_stock);
+    if clip.len() == name.len() {
+        return vec![aim_variant(path, aim)];
+    }
+    let (clip, rest) = path.split_at(name.start + clip.len());
+    vec![format!("{clip}{}{rest}", aim.ending()), format!("{clip}{}.kf", aim.ending())]
 }
 
 /// The pose of holding weapon `prefix` out (its `Aim` group: `1hpaim.kf`, `aimup`,
@@ -698,6 +713,13 @@ mod tests {
         assert_eq!(aim_variant(r"meshes\characters\_male\2hrattackleftis.kf", Aim::Down), r"meshes\characters\_male\2hrattackleftisdown.kf");
         assert_eq!(aim_variant("2hrattackleft.kf", Aim::Up), "2hrattackleftup.kf");
         assert_eq!(aim_variant("2hraim.kf", Aim::Level), "2hraim.kf");
+        // A replacement with more in its name than the clip's (#9842).
+        let stock = |n: &str| ["2hrattack3", "2hrattack3is", "1hmattackright_a"].contains(&n);
+        assert_eq!(aim_variants(r"meshes\X\_male\2hrAttack3 v1.9.kf", Aim::Up, stock), [r"meshes\X\_male\2hrAttack3up v1.9.kf", r"meshes\X\_male\2hrAttack3up.kf"]);
+        assert_eq!(aim_variants("a/2hrAttack3IS_b.KF", Aim::Down, stock), ["a/2hrAttack3ISdown_b.KF", "a/2hrAttack3ISdown.kf"]);
+        assert_eq!(aim_variants(r"X.v2\2hrAttack3.KF", Aim::Up, stock), [r"X.v2\2hrAttack3up.kf"]);
+        assert_eq!(aim_variant(r"X.kf\2hrAttack3.Kf", Aim::Down), r"X.kf\2hrAttack3down.kf");
+        assert_eq!(aim_variants("1hmattackright_a.kf", Aim::Up, stock), ["1hmattackright_aup.kf"], "a clip's own name is whole");
         assert_eq!(holster_clips(Stance::Stand, "2hr"), ["2hrholster.kf"]);
         assert_eq!(equip_clips(Stance::Sneak, "h2h", false), ["sneakh2hunequip.kf", "h2hunequip.kf"]);
         assert_eq!(

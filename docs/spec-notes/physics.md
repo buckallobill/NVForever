@@ -3433,6 +3433,20 @@ sideways where the original walks straight.
 - **Open**: a creature that passes under something lower than itself on its way (129 to its
   own height) still sticks through it as it passes. What the original does is not known
   [hypothesis: a larger shape, or its pathing].
+- **Also** (#9931, 2026-12-26: Wadsworth, a hovering Mr. Handy, stood in a cabinet of the
+  Megaton house [observed: player report R-59LTAVA8, 0.10.2, which was released before the
+  rule above]) [design]: a creature whose size the engine measured (`fnv_ai::NavBody`) picks its wander spots where
+  its radius (10..40) is clear of the navmesh's edge (`Sandbox::set_body`,
+  `NavGraph::room_at`), and with no such spot the one with the most room: its paths kept
+  clear of the outline but ended at a triangle's centre, however thin the triangle. One
+  stuck on its way to a wander spot ends its walk there; it was put past what held it, or
+  left for 8 s to the navmesh walker, which could take it through furniture the navmesh does
+  not know (theme pieces enabled later [hypothesis]). Held up again within 64 units
+  of that place, it is moved on as before, so that a boxed-in one gets out. Hovering changes
+  nothing here: its character collides as a walking creature's does. Log lines
+  `sandbox: wanders, N units away, R of the B units of room its body wants there` and
+  `actor <id> stuck at .. as it wanders, .. its walk ends there`. That this was what
+  held Wadsworth is a hypothesis: the report does not show how he got in.
 - **Checked**: `crates/fnv-phys/tests/drawn_room.rs` and nvf-play's
   `a_body_drawn_larger_than_its_character_needs_room_of_its_own`, on synthetic shapes. Not
   run in the reported cell (no game data).

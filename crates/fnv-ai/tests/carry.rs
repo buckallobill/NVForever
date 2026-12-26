@@ -34,6 +34,9 @@ mod unconscious_sleep;
 #[path = "carry/bed_entry.rs"]
 mod bed_entry;
 
+#[path = "carry/first_place.rs"]
+mod first_place;
+
 #[path = "carry/door_swing_goal.rs"]
 mod door_swing_goal;
 
@@ -3051,6 +3054,33 @@ fn a_follower_keeps_its_package_while_its_target_is_off_the_navmesh() {
     assert_eq!(s.game.extra[&mate].current_package, Some(FormId(P_WITH_PLAYER)));
 }
 
+/// #10013: the target stands off the navmesh, near enough for a way to end at the edge: the
+/// follower walks there once and stands, however long that lasts, and follows again when
+/// the target moves on.
+#[test]
+fn a_follower_at_the_edge_of_the_navmesh_stands_there() {
+    let f = fixture();
+    let mut s = sim(&f, &[]);
+    let (mate, player) = (FormId(R_COMPANION), FormId::PLAYER_REF);
+    // The player 450 units past the edge of cell C's navmesh (x 11,000).
+    for (r, x) in [(player, 11450.0), (mate, 10500.0)] {
+        let p = s.game.world.get(r).unwrap();
+        (p.cell, p.pos, p.rot) = (Some(FormId(CELL_C)), [x, 10500.0, 0.0], [0.0; 3]);
+    }
+    s.ai.add(&s.game, mate).unwrap();
+    s.run(fnv_ai::carry::FOLLOW_NO_WAY_GIVE_UP + 30.0);
+    let follows = |s: &Sim<'_>| s.events(R_COMPANION).iter().filter(|e| matches!(e, AiEvent::Follow { .. })).count();
+    assert_eq!(follows(&s), 1, "{:?}", s.events(R_COMPANION));
+    assert!(s.feet(R_COMPANION)[0] > 10900.0, "{:?}", s.feet(R_COMPANION));
+    assert_eq!(s.ai.agents[&mate].activity, Activity::There);
+    assert_eq!(s.game.extra[&mate].current_package, Some(FormId(P_WITH_PLAYER)));
+    // The player goes on, back on the navmesh.
+    s.game.world.get(player).unwrap().pos = [10200.0, 10500.0, 0.0];
+    s.run(20.0);
+    assert_eq!(follows(&s), 2, "{:?}", s.events(R_COMPANION));
+    assert!(dist(s.feet(R_COMPANION), [10200.0, 10500.0, 0.0]) <= 256.0 + 64.0 + 1.0, "{:?}", s.feet(R_COMPANION));
+}
+
 /// A follower whose target never comes back within reach does not stand and search for
 /// good: after `FOLLOW_NO_WAY_GIVE_UP` seconds of failures in a row the package is set
 /// aside as any other way not found (review of #7182).
@@ -3687,6 +3717,55 @@ fn a_sandbox_that_only_wanders_walks_about_inside_its_radius() {
     assert_eq!(agent.using, None);
     let allowed = agent.sandbox.as_ref().unwrap().allowed;
     assert!(allowed.wandering && !allowed.furniture && !allowed.idle_markers && !allowed.eating && !allowed.sleeping && !allowed.conversation);
+}
+
+/// #9931: a hovering creature sandboxing in a small room with furniture standing in it (the
+/// squares taken out of its navmesh) wanders only to spots with room for its body; with no
+/// size known, as before, it goes to the slivers beside the furniture too.
+#[test]
+fn a_hovering_creature_wanders_to_spots_with_room_for_its_body() {
+    // Eight squares of 50 a side round the middle of its area, the pieces two apart.
+    const FURNITURE: [(usize, usize); 5] = [(2, 2), (2, 6), (6, 2), (6, 6), (7, 6)];
+    let mut f = fixture();
+    let base = f.data.actors.get_mut(&FormId(N_HOUND)).unwrap();
+    base.flies = true;
+    let clear = |at: [f32; 3]| {
+        let gap = |v: f32, lo: f32, hi: f32| (lo - v).max(v - hi).max(0.0);
+        let walls = (at[0] - 20300.0).min(20700.0 - at[0]).min(at[1] - 20300.0).min(20700.0 - at[1]);
+        FURNITURE.iter().map(|&(i, j)| {
+            let (x, y) = (20300.0 + 50.0 * i as f32, 20300.0 + 50.0 * j as f32);
+            gap(at[0], x, x + 50.0).hypot(gap(at[1], y, y + 50.0))
+        }).fold(walls, f32::min)
+    };
+    let least = |radius: Option<f32>| {
+        let mut s = sim(&f, &[R_HOUND]);
+        let mut room = grid_of(9, [20300.0, 20300.0], 8, 50.0, 0.0);
+        for (i, j) in FURNITURE {
+            for h in 0..2 {
+                room.triangles[(j * 8 + i) * 2 + h].flags |= tri_flags::DELETED;
+            }
+        }
+        s.nav = NavGraph::assemble(&[(&room, Some(CELL_D), Some(D))]);
+        if let Some(radius) = radius {
+            s.ai.set_nav_body(FormId(R_HOUND), Some(fnv_ai::carry::NavBody { radius, max_slope_deg: None }));
+        }
+        let (mut least, mut spots) = (f32::INFINITY, 0);
+        let mut was = false;
+        for _ in 0..4800 {
+            s.run(0.5);
+            let sandbox = s.ai.agents[&FormId(R_HOUND)].sandbox.as_ref();
+            let going = sandbox.is_some_and(|s| s.walks_to_wander());
+            if was && !going && sandbox.is_some_and(|s| s.doing == Doing::Wandering) {
+                least = least.min(clear(s.feet(R_HOUND)));
+                spots += 1;
+            }
+            was = going;
+        }
+        assert!(spots >= 8, "{radius:?}: {spots}");
+        least
+    };
+    assert!(least(None) < 20.0, "{}", least(None));
+    assert!(least(Some(35.0)) >= 34.0, "{}", least(Some(35.0)));
 }
 
 #[test]

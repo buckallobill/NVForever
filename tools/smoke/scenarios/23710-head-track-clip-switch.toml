@@ -1,0 +1,20 @@
+[[scenario]]
+name = "head-track-clip-switch"
+source = "docs/spec-notes/actors.md §12.1 and §12.2 (#9945): a clip's HeadTrack float switches head tracking off while it is high, a script's Look included, and on again when it falls"
+note = "Sunny in the saloon with a script's Look at the player; at 8 s she plays an idle whose float rises, holds and falls again (one of the issue's)"
+areas = ["actors", "idles", "speech-look"]
+paths = ["engine/nvforever/src/head_look.rs", "crates/fnv-actor/src/head_look.rs", "engine/nvf-assets/src/anim_play.rs", "engine/nvforever/src/script_look.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SCRIPT = "4:call:SunnyRef:Look:player,8:call:SunnyRef:PlayIdle:0x00137B98" }
+args = ["--cell", "GSProspectorSaloonInterior", "--play", "--no-voice", "--no-messages"]
+run_seconds = 28
+order = [
+  [
+    { re = 'script look: SunnyRef looks at ', label = "the script's Look holds her head" },
+    { re = 'script: test aid calls PlayIdle on SunnyRef', label = "she plays the idle" },
+    { re = 'head tracking: Actor [0-9A-F]{8} GSSunnySmiles: its clip keeps the head \(HeadTrack 9\d\)', label = "the clip takes the head, Look or not" },
+    { re = 'head tracking: Actor [0-9A-F]{8} GSSunnySmiles: its clip gives the head back \(HeadTrack [0-8]?\d\)', label = "and gives it back when the float falls" },
+  ],
+]
+expect = [
+  { re = 'head tracking and clips: a clip took a head (?P<n>\d+) times', range = [1, 200], label = "counted at the end" },
+]

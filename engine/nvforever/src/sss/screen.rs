@@ -67,7 +67,7 @@ use bevy::render::render_resource::{
     BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BindGroupLayoutId, Buffer,
     BufferId, CachedPipelineState, CachedRenderPipelineId, ColorTargetState, ColorWrites, Extent3d,
     FragmentState, LoadOp, Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor,
-    RenderPipelineDescriptor, ShaderStages, ShaderType, StoreOp, TextureDescriptor, TextureDimension,
+    RenderPipelineDescriptor, ShaderStages, StoreOp, TextureDescriptor, TextureDimension,
     TextureFormat, TextureSampleType, TextureUsages, TextureViewId, UniformBuffer,
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
@@ -81,7 +81,7 @@ use crate::fly::FlyCam;
 use bevy::shader::ShaderCacheError;
 
 /// The kernel's taps (`sss_screen.wesl` `TAPS`): the centre and 8 on each side.
-pub const TAPS: usize = 17;
+pub use nvf_shader_types::TAPS;
 /// The kernel's widest offset (mm): three standard deviations of the profile's widest
 /// Gaussian (variance 7.41 mm², σ ≈ 2.72 mm) is 8.2 mm; past 8 mm the red weight left is
 /// under 1% of the channel [checked: tests, `the_reach_leaves_under_one_percent_of_red_beyond_it`].
@@ -167,12 +167,7 @@ pub fn kernel() -> [Vec4; TAPS] {
     std::array::from_fn(|i| Vec4::new(w[i][0] / sum[0], w[i][1] / sum[1], w[i][2] / sum[2], o[i]))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, ShaderType)]
-struct SsssUniform {
-    params: Vec4,
-    rect: Vec4,
-    kernel: [Vec4; TAPS],
-}
+use nvf_shader_types::SsssUniform;
 
 #[derive(Resource, Default)]
 struct SsssUniformBuffers(HashMap<Entity, (UniformBuffer<SsssUniform>, SsssUniform)>);
@@ -928,7 +923,7 @@ mod tests {
         assert!(at.windows(2).all(|w| w[0] < w[1]), "uniform fields in Rust order");
         assert!(source.contains(&format!("const TAPS: u32 = {TAPS}u;")));
         assert!(source.contains(&format!("const MM_PER_UNIT: f32 = {MM_PER_UNIT};")));
-        assert_eq!(<SsssUniform as ShaderType>::min_size().get(), (2 + TAPS as u64) * 16);
+        assert_eq!(<SsssUniform as bevy::render::render_resource::ShaderType>::min_size().get(), (2 + TAPS as u64) * 16);
     }
 
     #[test]

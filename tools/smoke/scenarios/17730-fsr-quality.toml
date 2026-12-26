@@ -2,7 +2,7 @@
 name = "fsr-quality"
 source = "docs/design/fsr-upscaling.md: real FSR dispatch with skinned/alpha-tested inputs, full-resolution postprocessing and HUD"
 areas = ["graphics"]
-paths = ["engine/nvforever/src/fsr*", "engine/nvforever/src/upscaler*", "engine/nvforever/src/upscaler/**", "engine/nvforever/src/dlss/**", "crates/nvf-dlss-files/**", "engine/nvf-assets/src/nif_prepass.wesl", "engine/nvforever/src/grass*", "engine/nvforever/src/tree*", "engine/vendor/wgpu-ffx/**"]
+paths = ["engine/nvf-shader-types/src/lib.rs", "engine/nvforever/src/fsr*", "engine/nvforever/src/upscaler*", "engine/nvforever/src/upscaler/**", "engine/nvforever/src/dlss/**", "crates/nvf-dlss-files/**", "engine/nvf-assets/src/nif_prepass.wesl", "engine/nvforever/src/grass*", "engine/nvforever/src/tree*", "engine/vendor/wgpu-ffx/**"]
 env = { WGPU_BACKEND = "vulkan" }
 args = ["--cell", "Goodsprings", "--size", "1280x720", "--fsr", "quality", "--graphics", "enhanced", "--no-voice", "--no-lodgen"]
 run_seconds = 18
