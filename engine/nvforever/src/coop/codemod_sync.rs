@@ -12,7 +12,8 @@ use std::collections::BTreeSet;
 
 #[derive(Default)]
 pub(super) struct CodemodSync {
-    pub inbound_rel: Vec<(u8, Vec<u8>)>,
+    // None separates the old stream's last chunks from the new stream's first.
+    inbound_rel: Vec<(u8, Option<Vec<u8>>)>,
     pub inbound_unrel: Vec<(u8, Vec<u8>)>,
     pub rel_resets: Vec<u8>,
     reassembler: ChunkReassembler,
@@ -21,6 +22,18 @@ pub(super) struct CodemodSync {
     handshake_sent: bool,
     known_peers: BTreeSet<u32>,
     ride_power: Vec<(String, f32)>,
+}
+
+impl CodemodSync {
+    pub(super) fn reset_stream(&mut self, peer: u8) {
+        self.rel_resets.push(peer);
+        self.inbound_rel.push((peer, None));
+        self.inbound_unrel.retain(|(sender, _)| *sender != peer);
+    }
+
+    pub(super) fn reliable(&mut self, peer: u8, item: Vec<u8>) {
+        self.inbound_rel.push((peer, Some(item)));
+    }
 }
 
 pub(super) fn pump(
@@ -145,17 +158,17 @@ pub(super) fn pump(
         events_to_dispatch.push(bridge.on_peer_left(pid));
     }
 
-    for peer_id in rel_resets {
-        coop.codemod.reassembler.reset_peer(peer_id);
-        bridge.on_rel_reset(peer_id);
-    }
-
     let now = std::time::Instant::now();
     coop.codemod
         .reassembler
         .prune_stale(now, std::time::Duration::from_secs(15));
 
     for (sender, item) in inbound_rel.into_iter().filter(|(from, _)| !departed.contains(&u32::from(*from))) {
+        let Some(item) = item else {
+            coop.codemod.reassembler.reset_peer(sender);
+            bridge.on_rel_reset(sender);
+            continue;
+        };
         if let Some(wire) = coop.codemod.reassembler.push_item_at(sender, &item, now) {
             match wire {
                 CodemodWireMsg::Inventory(data) => {
@@ -241,4 +254,21 @@ fn dispatch_events(
         return;
     };
     nvf_play::codemods::dispatch_events_v03(rt, sim, reach, events);
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    #[test]
+    fn a_reset_splits_chunks_and_forgets_only_that_senders_old_datagrams() {
+        let mut sync = CodemodSync::default();
+        sync.reliable(0, vec![1]);
+        sync.inbound_unrel.extend([(0, vec![100]), (2, vec![3])]);
+        sync.reset_stream(0);
+        sync.reliable(0, vec![2]);
+        sync.inbound_unrel.push((0, vec![4]));
+        assert_eq!(sync.inbound_rel, [(0, Some(vec![1])), (0, None), (0, Some(vec![2]))]);
+        assert_eq!(sync.inbound_unrel, [(2, vec![3]), (0, vec![4])]);
+    }
 }

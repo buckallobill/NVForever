@@ -3554,7 +3554,7 @@ fn take_events(
             // Shared progress (`progress`).
             Event::Reliable { id, item } if nvf_coop::progress::is_progress_item(&item) => coop.progress.heard.push((id, item)),
             // Code Mods 0.3 Pillar 1 (`coop-net`).
-            Event::Reliable { id, item } if nvf_coop::codemod_net::is_codemod_item(&item) => coop.codemod.inbound_rel.push((id, item)),
+            Event::Reliable { id, item } if nvf_coop::codemod_net::is_codemod_item(&item) => coop.codemod.reliable(id, item),
             Event::CodemodUnreliable { id, payload } => coop.codemod.inbound_unrel.push((id, payload)),
             // For `replication::replicate`; a stream started again also sends the host's
             // progress views again from the start.
@@ -3564,7 +3564,7 @@ fn take_events(
                         t.crossings.stream_reset(*id);
                     }
                     coop.progress.views.again();
-                    coop.codemod.rel_resets.push(*id);
+                    coop.codemod.reset_stream(*id);
                     // A guest's game started again in its slot: its place waits (places.rs).
                     if is_host {
                         if says_run.contains(id) {
