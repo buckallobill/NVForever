@@ -1734,6 +1734,7 @@ impl Phase2dBridge {
             self.publish_activity(&st);
             st.mesh = default();
             st.doors.worlds.clear();
+            st.doors.forget_follow();
             if !guest {
                 st.remote_ride_power.clear();
             }
@@ -1954,6 +1955,7 @@ impl Phase2dBridge {
             let at_seat = |v: &LiveVehicle| {
                 v.seats.contains(&Some(PLAYER_REF)) && attachments::arrives_at(v.last_state.pos, to.feet)
             };
+            let followed = st.doors.take_followed(to);
             let trip = st.doors.carries_player(to);
             if trip || st.vehicles.values().any(at_seat) {
                 if trip {
@@ -1961,7 +1963,7 @@ impl Phase2dBridge {
                 }
                 return false;
             }
-            if st.coop_guest_mode && !st.doors.follows_vehicle(to) {
+            if st.coop_guest_mode && !followed {
                 st.guest_travel = Some(to.feet);
             }
             st.attachments.player_travels(to.feet)

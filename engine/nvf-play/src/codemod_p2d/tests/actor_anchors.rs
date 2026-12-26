@@ -428,6 +428,8 @@ fn a_guests_own_travel_is_kept_for_the_host() {
         b.lock().doors.follow_for_test(to(5000.));
         b.player_travels(&to(5000.));
         assert_eq!(b.take_guest_travel(), None, "seat {seat}: with the car through a door");
+        b.player_travels(&to(5000.));
+        assert_eq!(b.take_guest_travel(), Some(to(5000.).feet), "seat {seat}: the same trip again is their own");
         b.sync_remote_seats(car, &taken);
         assert!(b.player_travels(&to(9000.)));
         assert_eq!(b.take_guest_travel(), Some(to(9000.).feet), "seat {seat}");
