@@ -16,7 +16,8 @@
 //! other text), until its game holds the host's world as it is now (`nvforever`'s
 //! `coop/syncing.rs` decides; [`SyncingScreen`]). Its black is its own, drawn over the
 //! game, and over a loading screen that comes up meanwhile: a guest brought to its host saw
-//! "Syncing...", a picture for a second and "Syncing..." again.
+//! "Syncing...", a picture for a second and "Syncing..." again. A loading screen that waits
+//! for a press (the Click to Exit tweak) is seen, so its line can be read.
 //!
 //! Neither screen is ever up outside co-op: both resources stay at their defaults
 //! (nothing shown) unless `nvforever`'s co-op link writes them.
@@ -261,9 +262,9 @@ fn draw_syncing(
 }
 
 /// One screen from the join until the world shows: a loading screen that comes up under the
-/// syncing screen is not seen.
+/// syncing screen is not seen, unless it asks for a press.
 fn keep_syncing_over_loading(loading: Option<Res<crate::loading::Loading>>, mut roots: Query<&mut GlobalZIndex, With<SyncingRoot>>) {
-    let over = loading.is_some_and(|l| l.covers_view());
+    let over = loading.is_some_and(|l| l.covers_view() && !l.waits_for_press());
     for mut z in &mut roots {
         z.set_if_neq(GlobalZIndex(if over { SYNC_OVER_LOADING_Z } else { SYNC_Z }));
     }
@@ -287,6 +288,7 @@ mod tests {
         assert!(z(&mut app, Loading::default()) < crate::pause::FORM_Z);
         assert_eq!(z(&mut app, Loading::starting_for_test(false)), SYNC_OVER_LOADING_Z, "a screen");
         assert_eq!(z(&mut app, Loading::mods_picture_for_test(false)), SYNC_OVER_LOADING_Z, "its picture");
+        assert!(z(&mut app, Loading::waiting_for_press_for_test()) < SYNC_OVER_LOADING_Z, "the line that asks for a press is read");
         assert!(z(&mut app, Loading::default()) < crate::pause::FORM_Z);
     }
 

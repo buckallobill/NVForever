@@ -418,6 +418,11 @@ impl Loading {
         self.mods_picture
     }
 
+    /// Whether a finished screen waits for a press ([`Loading::click_to_exit`]), which it says.
+    pub fn waits_for_press(&self) -> bool {
+        self.waiting_click
+    }
+
     /// Whether the game's view is covered: a screen is up, or its picture is still there.
     pub fn covers_view(&self) -> bool {
         self.active() || self.waiting_click || self.arrival
@@ -517,6 +522,12 @@ impl Loading {
     #[cfg(any(test, feature = "test-support"))]
     pub fn mods_picture_for_test(still: bool) -> Loading {
         Loading { mods_picture: true, mods_still: still, arrival: true, ..default() }
+    }
+
+    /// A finished screen that waits for a press, for the tests of who follows it.
+    #[cfg(test)]
+    pub(crate) fn waiting_for_press_for_test() -> Loading {
+        Loading { waiting_click: true, ..default() }
     }
 
     /// A start's screen that is up, and settling or not, for the tests of who follows it.
