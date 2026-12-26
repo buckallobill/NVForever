@@ -12,7 +12,7 @@
 
 use fnv_util::words::{tr, trf};
 use bevy::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub mod blackjack;
 pub mod matches;
@@ -95,6 +95,12 @@ pub struct Tables {
     pub chat: bool,
     /// The host: players in the session that negotiated text chat (the host too).
     pub chat_peers: Vec<u8>,
+    /// Links with shared mechanisms (on a guest, the host's id only).
+    pub mechanism_peers: Vec<u8>,
+    /// The host: the objects of pending mechanism requests that it draws.
+    pub mechanisms_drawn: HashSet<u32>,
+    /// The host: guests whose game joined, left or started again since this was last read.
+    pub started_over: Vec<u8>,
     /// Actions to send: table, game, blob.
     pub actions_out: Vec<(u32, u8, Vec<u8>)>,
     /// Actions from the others: from, table, game, blob.

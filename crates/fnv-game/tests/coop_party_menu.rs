@@ -33,6 +33,12 @@ const S_BENCH: u32 = 0x902;
 const B_BENCH: u32 = 0xA02;
 const R_BENCH: u32 = 0xB02;
 const CATEGORY: u32 = 0x310;
+const S_VALVE: u32 = 0x940;
+const S_BOILER: u32 = 0x941;
+const B_VALVE: u32 = 0xA40;
+const B_BOILER: u32 = 0xA41;
+const VALVES: [u32; 3] = [0xB40, 0xB41, 0xB42];
+const BOILER: u32 = 0xB50;
 
 /// A script compiled from its source at load, its record listing its variables (index, name,
 /// type: 1 integer) so a test reads them by name.
@@ -55,6 +61,23 @@ const RADIO_VARS: &[(u32, &str, u8)] = &[(1, "sSource", 0), (2, "iBox", 1), (3, 
 
 fn plugin_bytes() -> Vec<u8> {
     let scripts = [
+        // Three steam valves. Each starts its own ready loop (Right) in its first frame and
+        // turns only while that plays. It contributes seven units of pressure when the
+        // wheel stops. Only the boiler can lift the safety catch.
+        source_script(
+            S_VALVE,
+            "SteamValveScript",
+            "short iTurn\nshort iReady\nbegin OnActivate player\nif IsActionRef player\nif IsAnimPlaying Right\nPlayGroup Left 1\nendif\nendif\nend\n\
+             begin GameMode\nif iReady == 0\nPlayGroup Right 1\nset iReady to 1\nendif\nif IsAnimPlaying Left\nset iTurn to 5\nelseif iTurn == 5\nset iTurn to 9\n\
+             set SteamBoilerRef.iPressure to SteamBoilerRef.iPressure + 7\nendif\nend\n",
+            &[(1, "sSource", 0), (2, "iTurn", 1), (3, "iReady", 1)],
+        ),
+        source_script(
+            S_BOILER,
+            "SteamBoilerScript",
+            "short iPressure\nshort iReleased\nbegin GameMode\nif iPressure >= 21\nset iReleased to 1\nendif\nend\n",
+            &[(1, "sSource", 0), (2, "iPressure", 1), (3, "iReleased", 1)],
+        ),
         source_script(
             S_RADIO,
             "TestRadioScript",
@@ -86,9 +109,16 @@ fn plugin_bytes() -> Vec<u8> {
     let misc = record(b"MISC", 0, SCRAP, &[sub(b"EDID", z("TestScrap"))]);
     // The player's base: the player's inventory (`World::inventory`).
     let npc = record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player"))]);
-    let actis = [acti(B_RADIO, "TestRadio", S_RADIO), acti(B_SIGN, "TestSign", S_SIGN), acti(B_BENCH, "TestBench", S_BENCH)].concat();
+    let actis = [
+        acti(B_RADIO, "TestRadio", S_RADIO), acti(B_SIGN, "TestSign", S_SIGN), acti(B_BENCH, "TestBench", S_BENCH),
+        acti(B_VALVE, "SteamValve", S_VALVE), acti(B_BOILER, "SteamBoiler", S_BOILER),
+    ].concat();
     let category = record(b"RCCT", 0, CATEGORY, &[sub(b"EDID", z("TestBenchRecipes")), sub(b"FULL", z("Bench")), sub(b"DATA", vec![0])]);
-    let refs = [placed(R_RADIO, "TestRadioRef", B_RADIO, 0.0), placed(R_SIGN, "TestSignRef", B_SIGN, 100.0), placed(R_BENCH, "TestBenchRef", B_BENCH, 200.0)].concat();
+    let mut refs = [placed(R_RADIO, "TestRadioRef", B_RADIO, 0.0), placed(R_SIGN, "TestSignRef", B_SIGN, 100.0), placed(R_BENCH, "TestBenchRef", B_BENCH, 200.0)].concat();
+    for (i, id) in VALVES.into_iter().enumerate() {
+        refs.extend(placed(id, &format!("SteamWheel{i}"), B_VALVE, 35.0 * i as f32));
+    }
+    refs.extend(placed(BOILER, "SteamBoilerRef", B_BOILER, 90.0));
     let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("TestCell"))]);
     let cells = [cell, group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &refs))].concat();
     [
@@ -140,12 +170,165 @@ fn host(f: &Fixture, x: f32) -> Game<'_> {
     g
 }
 
+/// The engine animates objects, and the valves have started their ready loops.
+fn ready_valves(g: &mut Game) {
+    g.anims.driven = true;
+    g.tick();
+    for id in VALVES {
+        assert_eq!(g.anims.playing(FormId(id)), g.anim_group_code("Right"));
+    }
+    g.anims.requests.clear();
+}
+
 fn var(g: &Game, r: u32, name: &str) -> f64 {
     g.ref_var_named(FormId(r), name).unwrap_or(0.0)
 }
 
 fn count(g: &mut Game, item: u32) -> i32 {
     g.world.item_count(FormId::PLAYER_REF, FormId(item)).unwrap()
+}
+
+#[test]
+fn shared_valves_run_once_in_the_world_with_either_party_setting() {
+    let f = fixture();
+    for party in [false, true] {
+        let mut guest = game(&f);
+        guest.coop_guest = true;
+        guest.world_logic_off = true;
+        guest.party.remote = party;
+        guest.party.mechanisms = true;
+        let mut g = host(&f, 20.0);
+        g.party.on = party;
+        g.party.spots.insert(2, g.party.spots[&1]);
+        ready_valves(&mut g);
+        g.coop_effects = Some(Vec::new());
+        let left = g.anim_group_code("Left").unwrap();
+        for (i, id) in VALVES.into_iter().enumerate() {
+            let reference = FormId(id);
+            guest.activate(FormId::PLAYER_REF, reference, ActMode::Hand).unwrap();
+            assert_eq!(std::mem::take(&mut guest.party.out), [Request::Mechanism { reference }]);
+            assert!(guest.anims.requests.is_empty() && guest.party.menu.waiting.is_none());
+            let done = MenuReply { then: MenuThen::Done, items: Vec::new() };
+            assert_eq!(g.party_mechanism(1, None, reference, true), done);
+            // A second guest on the same frame sees the first one's new group.
+            assert_eq!(g.party_mechanism(2, None, reference, true), done);
+            assert_eq!(g.anims.playing(reference), Some(left));
+            let effects = std::mem::take(g.coop_effects.as_mut().unwrap());
+            assert_eq!(effects, [fnv_game::sound::CoopEffect::Anim { on: reference, group: left, flag: 1 }]);
+            g.tick();
+            assert_eq!(var(&g, id, "iTurn"), 5.0);
+            assert_eq!(var(&g, BOILER, "iPressure"), 7.0 * i as f64);
+            g.anims.set_playing(reference, None);
+            g.tick();
+            // The ready loop is over: a fresh press after the end turns nothing.
+            assert_eq!(g.party_mechanism(1, None, reference, true), done);
+            g.tick();
+            assert_eq!(g.anims.playing(reference), None);
+            assert_eq!(var(&g, BOILER, "iPressure"), 7.0 * (i + 1) as f64);
+            assert_eq!(var(&g, BOILER, "iReleased"), if i == 2 { 1.0 } else { 0.0 });
+            guest.tick();
+            assert_eq!(var(&guest, BOILER, "iPressure"), 0.0);
+        }
+        assert_eq!(g.anims.requests.len(), VALVES.len());
+        assert!(g.party.changed.is_empty() && g.party.acting.is_none() && g.party.menu.boxes.is_empty());
+        assert_eq!((count(&mut g, SCRAP), count(&mut guest, SCRAP)), (0, 0));
+    }
+}
+
+/// The host's own press and a guest's read the same playback: nothing before the valve's
+/// script has started its ready loop, one turn while that plays, nothing afterwards.
+#[test]
+fn a_valve_answers_the_hosts_own_press_and_a_guests_alike() {
+    let f = fixture();
+    let v = FormId(VALVES[0]);
+    for by_guest in [false, true] {
+        let mut g = host(&f, 0.0);
+        g.anims.driven = true;
+        let (ready, left) = (g.anim_group_code("Right"), g.anim_group_code("Left"));
+        let press = |g: &mut Game| {
+            if by_guest {
+                assert_eq!(g.party_mechanism(1, None, v, true).then, MenuThen::Done);
+            } else {
+                g.activate(FormId::PLAYER_REF, v, ActMode::Hand).unwrap();
+            }
+        };
+        let asked = |g: &Game| g.anims.requests.iter().filter(|r| r.on == v).count();
+        press(&mut g);
+        assert_eq!((g.anims.playing(v), asked(&g)), (None, 0), "guest: {by_guest}");
+        g.tick();
+        assert_eq!((g.anims.playing(v), asked(&g)), (ready, 1), "guest: {by_guest}");
+        for _ in 0..2 {
+            press(&mut g);
+            assert_eq!((g.anims.playing(v), asked(&g)), (left, 2), "guest: {by_guest}");
+        }
+        g.tick();
+        // The engine: the wheel has stopped.
+        g.anims.set_playing(v, None);
+        g.tick();
+        press(&mut g);
+        g.tick();
+        assert_eq!((g.anims.playing(v), asked(&g)), (None, 2), "guest: {by_guest}");
+        assert_eq!(var(&g, BOILER, "iPressure"), 7.0, "guest: {by_guest}");
+    }
+}
+
+#[test]
+fn undrawn_unavailable_or_distant_valves_refuse_without_spending_the_press() {
+    let f = fixture();
+    let mut g = host(&f, 0.0);
+    ready_valves(&mut g);
+    let v = FormId(VALVES[0]);
+    let unavailable = MenuReply::refused(Refusal::NotAvailable);
+    g.set_coop_cells([FormId(CELL)].into());
+    g.player_entered(Some(FormId(CELL + 1)));
+    assert!(g.loaded_cells.contains(&FormId(CELL)));
+    assert_eq!(g.party_mechanism(1, None, v, false), unavailable);
+    assert_eq!(g.party_mechanism(1, None, v, true), unavailable);
+    g.player_entered(Some(FormId(CELL)));
+    g.set_loaded(Default::default());
+    assert_eq!(g.party_mechanism(1, None, v, true), unavailable);
+    g.player_entered(Some(FormId(CELL)));
+    g.loading = true;
+    assert_eq!(g.party_mechanism(1, None, v, true), MenuReply::refused(Refusal::Busy));
+    g.loading = false;
+    assert_eq!(g.party_mechanism(1, None, v, false), unavailable);
+    g.other.jip10.disabled_scripts.insert(FormId(S_VALVE));
+    assert_eq!(g.party_mechanism(1, None, v, true), unavailable);
+    g.other.jip10.disabled_scripts.clear();
+    g.world.set_enabled(v, false).unwrap();
+    assert_eq!(g.party_mechanism(1, None, v, true), unavailable);
+    g.world.set_enabled(v, true).unwrap();
+    g.follow_host_destroyed(v, true);
+    assert_eq!(g.party_mechanism(1, None, v, true), unavailable);
+    g.follow_host_destroyed(v, false);
+    assert_eq!(g.party_mechanism(1, None, FormId(R_RADIO), true), unavailable);
+    assert_eq!(g.party_mechanism(2, None, v, true), MenuReply::refused(Refusal::NoPlace));
+    for spot in [(FormId(CELL + 1), [0.0; 3]), (FormId(CELL), [900.0; 3])] {
+        g.party.spots.insert(2, spot);
+        assert_eq!(g.party_mechanism(2, None, v, true), MenuReply::refused(Refusal::OutOfReach));
+    }
+    assert!(g.anims.requests.is_empty());
+    assert_eq!(g.anims.playing(v), g.anim_group_code("Right"), "still ready");
+    assert_eq!(g.party_mechanism(1, None, v, true).then, MenuThen::Done);
+    assert_eq!(g.anims.requests.len(), 1);
+}
+
+#[test]
+fn without_agreement_or_outside_a_guest_hand_press_a_valve_stays_local() {
+    let f = fixture();
+    let v = FormId(VALVES[0]);
+    for (guest, agreed, mode) in [(true, false, ActMode::Hand), (false, true, ActMode::Hand), (true, true, ActMode::Block)] {
+        let mut g = game(&f);
+        g.coop_guest = guest;
+        g.party.remote = true;
+        g.party.mechanisms = agreed;
+        g.anims.driven = true;
+        let ready = g.anim_group_code("Right").unwrap();
+        g.anims.set_playing(v, Some(ready));
+        g.activate(FormId::PLAYER_REF, v, mode).unwrap();
+        assert!(g.party.out.is_empty());
+        assert_eq!(g.anims.playing(v), g.anim_group_code("Left"));
+    }
 }
 
 #[test]
