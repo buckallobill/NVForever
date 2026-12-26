@@ -245,7 +245,7 @@ fn a_known_token_with_another_run_may_bring_another_character() {
     assert_eq!(said(&mut host, &mut first, &mut clock, 42), [false]);
     // The same process says Hello again, and again at once.
     let Role::Guest { token, .. } = &first.role else { panic!("a guest") };
-    let hello = encode(&Msg::Hello { token: *token, lobby: 0, proof: first.admission.hello(), name: "Guest".into(), offer: first.offer.clone() });
+    let hello = Msg::Hello { token: *token, lobby: 0, proof: first.admission.hello(), name: "Guest".into(), offer: first.offer.clone() };
     for _ in 0..3 {
         first.sock_send(&hello, addr(1));
         clock += Duration::from_millis(10);
