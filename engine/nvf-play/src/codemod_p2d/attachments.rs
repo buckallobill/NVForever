@@ -401,6 +401,15 @@ impl Phase2dBridge {
         }, a.spec.gunner))
     }
 
+    /// The rig `owner` carries `actor` on, on the host or as a guest's own copy of it.
+    pub fn rig_under(&self, actor: u32, owner: &OwnerScope) -> Option<HandleToken> {
+        let held = self.lock().attachments.live.values().find_map(|a| match &a.spec.anchor {
+            ActorAnchor::Rig(token, _) if a.actor == actor && &a.owner == owner && a.exit.is_none() => Some(*token),
+            _ => None,
+        });
+        held.or_else(|| self.replica_rig(actor, &owner.mod_id.to_string()).filter(|(o, _)| o == owner).map(|(_, t)| t))
+    }
+
     /// Only the corresponding mod on this machine may identify its local copy.
     pub fn replica_rig(&self, actor: u32, owner: &str) -> Option<(OwnerScope, HandleToken)> {
         let st = self.lock();

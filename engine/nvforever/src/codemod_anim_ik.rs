@@ -1931,6 +1931,12 @@ fn prepare_anim_ik_actors(
     runtime.tracked_actors = needed_actors;
 }
 
+/// A point held on a rig, moved from where the rig was written to where this frame draws it.
+/// Between two steps the two differ, by another amount every frame.
+fn carried(written: Transform, drawn: Transform, point: Vec3) -> Vec3 {
+    drawn.translation + drawn.rotation * (written.rotation.inverse() * (point - written.translation))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_anim_ik_actor_overrides(
     bridge: Option<Res<Phase3eBridge>>,
@@ -1941,6 +1947,8 @@ fn apply_anim_ik_actor_overrides(
     live_skels: Query<&LiveSkeleton, Without<Corpse>>,
     skeletons_flag: Query<(), (With<LiveSkeleton>, Without<Corpse>)>,
     mut overrides: ResMut<BoneOverrides>,
+    seats: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
+    roots: Query<&Transform>,
 ) {
     let Some(bridge) = bridge else {
         return;
@@ -2004,8 +2012,16 @@ fn apply_anim_ik_actor_overrides(
             continue;
         }
         let orig_pos: Vec<Vec3> = world_tfs.iter().map(|t| t.translation).collect();
-        let target_bevy = nvf_play::space::to_bevy(layer.spec.target_pos);
-        let pole_bevy = layer.spec.pole_vec.map(nvf_play::space::to_bevy);
+        // A rider's targets were written against the rig as its mod wrote it.
+        let ride = seats.as_deref().and_then(|b| b.rig_under(actor_ref, &layer.owner))
+            .and_then(|token| runtime.rigs.get(&(layer.owner.clone(), token)))
+            .and_then(|rig| Some((rig.root_transform, *roots.get(rig.root).ok()?)));
+        let place = |p| {
+            let p = nvf_play::space::to_bevy(p);
+            ride.map_or(p, |(written, drawn)| carried(written, drawn, p))
+        };
+        let target_bevy = place(layer.spec.target_pos);
+        let pole_bevy = layer.spec.pole_vec.map(place);
         let weight = layer.spec.weight.clamp(0.0, 1.0);
         if weight <= 1e-5 {
             continue;
@@ -2490,6 +2506,17 @@ fn drive_anim_ik_v04(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_riders_target_keeps_its_place_on_the_drawn_rig() {
+        let written = Transform::from_xyz(100.0, 20.0, -40.0).with_rotation(Quat::from_rotation_y(0.4));
+        let drawn = Transform::from_xyz(108.0, 21.0, -43.0).with_rotation(Quat::from_rotation_y(0.45));
+        let grip = Vec3::new(12.0, 30.0, -7.0);
+        let point = written.translation + written.rotation * grip;
+        let held = drawn.rotation.inverse() * (carried(written, drawn, point) - drawn.translation);
+        assert!(held.abs_diff_eq(grip, 1e-4), "{held}");
+        assert!(carried(written, written, point).abs_diff_eq(point, 1e-4));
+    }
 
     #[test]
     fn fast_circular_foot_path_preserves_radius_between_and_beyond_ticks() {
