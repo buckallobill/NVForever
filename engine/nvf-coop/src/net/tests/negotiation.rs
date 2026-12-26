@@ -231,6 +231,8 @@ fn a_known_token_with_another_run_may_bring_another_character() {
     let mut first = guest(&hub, 2);
     let runs = |seen: &[Event]| seen.iter().filter_map(|e| if let Event::Run { id: 1, new } = e { Some(*new) } else { None }).collect::<Vec<_>>();
     let said = |host: &mut Session, guest: &mut Session, clock: &mut Instant, character: u64| {
+        // A guest says nothing on a stream before it hears the host there.
+        assert!(host.send_reliable(Some(1), vec![1]));
         let seen = run(&mut [host, guest], clock, Duration::from_millis(10), |seen| {
             seen[0].iter().any(|e| matches!(e, Event::Run { .. }))
         });
@@ -264,6 +266,7 @@ fn a_known_token_with_another_run_may_bring_another_character() {
     second.announce_character(|| 43);
     let choice = crate::progress::Progress::JointChoice { character: 43, on: true, sat_out: 0 }.encode();
     assert!(second.send_reliable(None, choice.clone()));
+    assert!(host.send_reliable(Some(1), vec![1]));
     let seen = run(&mut [&mut host, &mut second], &mut clock, Duration::from_millis(10), |seen| {
         seen[0].iter().any(|e| matches!(e, Event::Reliable { item, .. } if item == &choice))
     });
