@@ -45,3 +45,9 @@ A same-definition sibling cannot prove the skipped destination was written.
 
 [design] Ignore repeated top-level journal fields together. A v1 row requires
 its projection, omission and confirmation flags and nothing it does not know.
+
+[design] A full journal may give up any row that moved nothing, confirmed or not: no
+units depend on it. A guest that never heard such an answer gets a held store back
+after the week. A row that moved units goes only once both sides have said they saved
+it. That stays true when the link ends. On a new link the guest asks for each decision
+once more, in case the host went back to an older save, and lets go of none for that.

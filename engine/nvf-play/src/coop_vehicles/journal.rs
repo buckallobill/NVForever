@@ -194,19 +194,22 @@ impl Row {
         rest.get(..n).filter(|id| !id.is_empty() && !name.is_empty())
     }
 
-    // Every answer that could change anything has been given, and what arrived is in
-    // both games' saves. A take's guest needs its own alone: nothing is owed to it.
+    // Whether a full journal may give this row up. One that moved nothing always: at
+    // worst the other side waits out the week for a store it still holds. Else what
+    // arrived has to be in both games' saves, and both have to have said so. A take's
+    // guest needs its own save alone: nothing is owed to it.
     fn settled(&self) -> bool {
-        self.confirmed && matches!(&self.step, Step::Done(g)
-            if g.is_empty() || self.saved && (self.peer_saved || !self.host && self.ask.store.is_none()))
+        matches!(&self.step, Step::Done(g) if g.is_empty()
+            || self.confirmed && self.saved && (self.peer_saved || !self.host && self.ask.store.is_none()))
     }
 
     // Whether the host may still have something to tell this guest. A confirmed take
-    // waits for the guest's own save, or a new link; a store for the host's save.
+    // waits for the guest's own save; a store for the host's save. On a new link each is
+    // asked for once more (`last` is empty then): the host may have gone back to an older save.
     fn unanswered(&self) -> bool {
         match &self.step {
             Step::Accepted | Step::Returning(_) => true,
-            Step::Done(g) => !self.confirmed || self.ask.store.is_some() && !self.peer_saved && !g.is_empty(),
+            Step::Done(g) => self.last.is_none() || !self.confirmed || self.ask.store.is_some() && !self.peer_saved && !g.is_empty(),
             _ => false,
         }
     }
@@ -313,9 +316,6 @@ impl Journal {
             r.peer = None;
             r.last = None;
             r.polls = 0;
-            if !r.host {
-                r.confirmed = false;
-            }
         }
     }
 
@@ -613,9 +613,6 @@ fn restore_rows(value: &serde_json::Value, mut keep: impl FnMut(&mut Row, Groups
             Step::Accepted if !r.host && !r.peer_saved => {}
             _ => continue,
         }
-        if !r.host {
-            r.confirmed = false;
-        }
         r.born = r.born.min(now());
         if keep(&mut r, projected) {
             j.rows.insert(r.id, r);
@@ -664,6 +661,8 @@ impl CoopVehicles {
                 Step::Asking => r.step = Step::Refund,
                 _ => {}
             }
+            // As in `mark_written`: the host cannot have heard of this save yet.
+            r.confirmed &= r.host || r.saved;
             // A definition can name several anonymous vehicles. Only compare
             // handles from this run. A restored handle can belong to another car.
             let skipped_here = r.host && r.local_handle && r.ask.store.is_some()
@@ -784,6 +783,83 @@ mod tests {
     fn reload(j: &Journal) -> Journal {
         let data = serde_json::to_vec(&j.rows.values().collect::<Vec<_>>()).unwrap();
         restored(&serde_json::from_slice(&data).unwrap())
+    }
+
+    fn review_body(inv: Inventory) -> crate::save::SaveBody {
+        let mut scripts = crate::script::ScriptState::over_no_plugins();
+        let game = &mut scripts.rt.as_mut().unwrap().game;
+        game.world.get(FormId::PLAYER_REF).unwrap().inventory = Some(inv);
+        crate::save::SaveBody::new(game.snapshot(), fnv_save::EngineSnapshot::new())
+    }
+
+    fn review_pack(body: &crate::save::SaveBody) -> &Inventory {
+        body.game.sim.refs[&FormId::PLAYER_REF].inventory.as_ref().unwrap()
+    }
+
+    #[test]
+    fn what_moved_nothing_frees_a_full_host_and_a_positive_answer_stays() {
+        let mut h = Journal::default();
+        for req in 1..=CAP as u32 {
+            let id = Id { req, ..ID };
+            let mut r = Row::new(id, ask(false), Some(1));
+            if req == 1 {
+                r.step = Step::Done(vec![(worn(), 1)]);
+            }
+            h.rows.insert(id, r);
+        }
+        assert!(!h.room(), "open offers stay");
+        h.cancel(1, 2);
+        assert!(h.room() && !h.rows.contains_key(&Id { req: 2, ..ID }));
+        // A guest that left without a word to its offers blocks nobody either.
+        h.left(1);
+        for n in 1..CAP - 1 {
+            let id = Id { req: (CAP + n) as u32, ..ID };
+            h.rows.insert(id, Row::new(id, ask(false), Some(1)));
+            assert!(h.room());
+        }
+        assert_eq!(total(&h.rows[&ID].recovery()), 1);
+    }
+
+    #[test]
+    fn a_new_link_asks_once_more_and_keeps_settled_rows_free() {
+        let mut guest = Journal::default();
+        for req in 1..=CAP as u32 {
+            let id = Id { req, ..ID };
+            let mut r = Row::new(id, ask(true), None);
+            r.ticket = 1;
+            r.step = Step::Done(vec![(worn(), 5)]);
+            (r.confirmed, r.saved, r.peer_saved) = (true, true, true);
+            guest.rows.insert(id, r);
+        }
+        let mut out = GuestTrunks::default();
+        guest.poll(&mut out, Instant::now() + Duration::from_secs(600));
+        assert!(out.out.is_empty(), "nothing to ask on the same link");
+        guest.end_link();
+        for mut g in [reload(&guest), guest] {
+            let mut out = GuestTrunks::default();
+            g.poll(&mut out, Instant::now());
+            assert_eq!(out.out.len(), 8);
+            assert!(g.room());
+            assert_eq!(g.rows.len(), CAP - 1);
+        }
+    }
+
+    #[test]
+    fn a_confirmation_from_before_the_save_frees_nothing_after_a_load() {
+        let (mut h, mut g, ready) = offered(false);
+        let mut pack = Inventory::new();
+        let accept = g.guest(ready, &mut pack).unwrap();
+        let answer = h.host(1, accept, |_, _| false, |_, _| vec![(worn(), 2)]).unwrap();
+        let receipt = g.guest(answer, &mut pack).unwrap();
+        g.guest(replay(&mut h, receipt).unwrap(), &mut pack);
+        assert!(g.rows[&ID].confirmed);
+        let mut share = CoopVehicles { journal: g, ..default() };
+        let mut body = review_body(pack);
+        share.save_trunks(&mut body, &BTreeMap::new());
+        CoopVehicles::unproject(&mut body, |_| true);
+        share.load_trunks(&body.engine);
+        let r = &share.journal.rows[&ID];
+        assert!(r.saved && !r.settled(), "the host does not know of this save yet");
     }
 
     fn replay(j: &mut Journal, p: Packet) -> Option<Packet> {
