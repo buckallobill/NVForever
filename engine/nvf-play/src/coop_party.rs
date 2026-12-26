@@ -838,7 +838,7 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
                     continue;
                 }
                 held.mechanisms.insert(from, seq);
-                let r = g.party_mechanism(from, at, FormId(reference), tables.mechanism_rigs.get(&reference));
+                let r = g.party_mechanism(from, at, FormId(reference), tables.mechanisms_drawn.contains(&reference));
                 info!("co-op: guest {from} uses mechanism {reference:08X}: {}", menu_outcome(&r));
                 tables.send(u32::from(from), game::PARTY, menu_reply(seq, r));
             }
@@ -1953,9 +1953,9 @@ mod tests {
         host.world_mut().resource_mut::<Tables>().mechanism_peers.push(1);
         press(&mut guest);
         deliver_messages(&mut guest, 1, &mut host);
-        // No rig. Leave the refusal in flight and press again after the host draws it.
+        // Not drawn. Leave the refusal in flight and press again after the host draws it.
         assert_eq!(play(&mut host, |g| g.anims.requests.len()), 0);
-        host.world_mut().resource_mut::<Tables>().mechanism_rigs.insert(VALVE.0, Default::default());
+        host.world_mut().resource_mut::<Tables>().mechanisms_drawn.insert(VALVE.0);
         press(&mut guest);
         let sent = deliver_messages(&mut guest, 1, &mut host);
         let [Msg::Mechanism { seq, .. }] = &sent[..] else { panic!("unexpected snapshot or request: {sent:?}") };

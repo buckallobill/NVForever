@@ -258,13 +258,6 @@ pub const HOST_BOX: &str = "party:host";
 /// Buttons a message box has at most [design: more than any message of the game has].
 pub const BUTTONS_MAX: usize = 16;
 
-/// A rig the host actually draws. A model can start a loop before any script
-/// has asked for a group, so it may not yet be in `ObjectAnims::playing`.
-#[derive(Debug, Default)]
-pub struct MechanismRig {
-    pub initial_loop: Option<String>,
-}
-
 /// What follows a guest's use of an object or its button.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MenuThen {
@@ -353,12 +346,13 @@ impl Game<'_> {
 
     /// A negotiated use in the world's simulation. Only the object's own blocks
     /// run here. Supply the player identity without swapping either character.
-    pub fn party_mechanism(&mut self, guest: u8, at: Option<FormId>, reference: FormId, rig: Option<&MechanismRig>) -> MenuReply {
+    /// `drawn`: the host draws the object, so its groups can play. The blocks read the
+    /// same playback as at the host's own press.
+    pub fn party_mechanism(&mut self, guest: u8, at: Option<FormId>, reference: FormId, drawn: bool) -> MenuReply {
         if self.loading || self.world_logic_off || self.toggles.scripts_off || !self.anims.driven {
             return MenuReply::refused(Refusal::Busy);
         }
-        let Some(rig) = rig else { return MenuReply::refused(Refusal::NotAvailable) };
-        if guest == 0 || self.coop_guest || !self.mechanism_object(reference)
+        if !drawn || guest == 0 || self.coop_guest || !self.mechanism_object(reference)
             || !self.cell_of(reference).is_some_and(|c| self.loaded_cells.contains(&c) && self.own_cells.contains(&c))
         {
             return MenuReply::refused(Refusal::NotAvailable);
@@ -366,19 +360,8 @@ impl Game<'_> {
         if let Err(why) = self.party_reach(guest, at, reference, TALK_REACH) {
             return MenuReply::refused(why);
         }
-        // Never reinstate the initial loop over a group requested earlier this
-        // frame (two guests), or a one-shot already holding its final pose.
-        let initial = self.anims.playing(reference).is_none() && self.anims.asked(reference).is_none();
-        if initial {
-            let group = rig.initial_loop.as_deref().and_then(|name| self.anim_group_code(name));
-            self.anims.set_playing(reference, group);
-        }
         let player = FormId::PLAYER_REF;
-        let ran = self.ref_blocks(reference, event::ON_ACTIVATE, Some(Value::Ref(player.0)), Some(player));
-        if initial && self.anims.asked(reference).is_none() {
-            self.anims.set_playing(reference, None);
-        }
-        if !ran {
+        if !self.ref_blocks(reference, event::ON_ACTIVATE, Some(Value::Ref(player.0)), Some(player)) {
             return MenuReply::refused(Refusal::NotAvailable);
         }
         MenuReply { then: MenuThen::Done, items: Vec::new() }

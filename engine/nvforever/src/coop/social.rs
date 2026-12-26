@@ -676,7 +676,7 @@ pub(super) fn pump(
     mut tables: ResMut<Tables>,
     mut heard: Local<Vec<u8>>,
     arm: Option<Res<nvf_play::armwrestle_coop::ArmBodies>>,
-    rigs: Query<(&crate::object_anims::GroupRig, Option<&nvf_assets::anim_play::Playing>)>,
+    rigs: Query<&crate::object_anims::GroupRig>,
 ) {
     use nvf_coop::net::MECHANISMS_FEATURE;
     use nvf_play::coop_party::Msg as PartyMsg;
@@ -880,14 +880,14 @@ pub(super) fn pump(
             }
             agreed.contains(from) && mechanism_sender(coop, *from)
         });
-        tables.mechanism_rigs.clear();
+        tables.mechanisms_drawn.clear();
         for (from, _, game_id, blob) in &tables.actions_in {
             if *game_id != game::PARTY || !tables.mechanism_peers.contains(from) {
                 continue;
             }
             if let Some(PartyMsg::Mechanism { reference, .. }) = PartyMsg::decode(blob) {
-                if let Some((rig, playing)) = rigs.iter().find(|(r, _)| r.form_id == reference) {
-                    tables.mechanism_rigs.insert(reference, rig.mechanism_rig(playing));
+                if rigs.iter().any(|r| r.form_id == reference) {
+                    tables.mechanisms_drawn.insert(reference);
                 }
             }
         }

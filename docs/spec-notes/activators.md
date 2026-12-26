@@ -434,9 +434,11 @@ Not checked: flag 2, a loop asked for again while it plays, and actors (§7). On
 **In co-op (#9023) [design].** An object whose use block plays its own group, and whose other
 blocks read that playback or a local the press wrote, is a shared mechanism: a guest's hand
 press runs on the host, with feature 9023 agreed, and the guest shows the host's playback.
-An object the host does not draw has no playback and answers `IsAnimPlaying` with 0, also for
-its idle loop, so the host refuses the press until it draws it [observed in this engine:
-`object_anims::drive`, `is_anim_playing`]. The rules are in
+The press reads the same playback as the host's own press: a switch that acts only while a
+group its own script started plays does so for a guest too, and does nothing before or after.
+An object the host does not draw has no playback, so the host refuses the press until it
+draws it [observed in this engine: `object_anims::drive`, `is_anim_playing`]. The guest is
+shown nothing for a refused press. The rules are in
 [coop-quest-sync.md](../design/coop-quest-sync.md), section 8.
 
 ### 5.4 Not built, and questions for captures

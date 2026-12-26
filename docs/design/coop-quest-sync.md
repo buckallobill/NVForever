@@ -370,8 +370,10 @@ Off, the guest's conversation limits remain. Shared mechanisms below work in eit
    guest. There is no character or inventory swap. Later blocks are ordinary world
    work. The guest waits for replicated playback, with no predicted pose, local
    latch or automatic retry. A refusal or a late answer cannot close the switch.
-   An undrawn object can report no group even for its idle loop
+   The blocks read the playback the host's own press reads. A switch may act only
+   while a group its own script started plays. An undrawn object reports no group
    [observed: `object_anims::drive`, `is_anim_playing`]. Refuse it until drawn.
+   A refused press shows the guest nothing.
 
 2. **Items are the guest's.** For one request the host's game seats the guest's items in the
    player's place: a condition on the player's items is asked of what that guest carries, a script's
