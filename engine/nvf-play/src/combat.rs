@@ -107,6 +107,10 @@
 //!   scripts' hit blocks read (where, which way, a sneak attack). The message names the
 //!   forms ([`HitMore`]: ammunition, explosion, poison); what they do is read from this
 //!   game's records, and only for a weapon that can give it ([`remote_hit_items`]).
+//! - **Destructibles in co-op** (#5574, docs/spec-notes/destruction-stages.md §5): a guest
+//!   whose host sends its destruction stages damages none here. Its shots, blows and blasts
+//!   on them, and its shots and blasts on gas clouds, are relayed one object at a time; the
+//!   host's stage, and the stage's blast, come back ([`ExplosionFx::emitter`]).
 //! - **Impacts from another game** (docs/design/coop-social.md, "Impacts"): the impacts this
 //!   game shows are kept for the other players' games ([`CombatStats::shared_impacts`], only
 //!   in a co-op session, bounded), and those another game sent are shown and sounded here
@@ -489,7 +493,9 @@ pub struct ObjectDebris {
 /// Who set an explosion off: the actor whose shot (or thrown or placed explosive) it came
 /// from and that weapon. Its blast hits are that actor's hits with that weapon, as a
 /// bullet's are (OnHit's attacker, kill credit and XP, combat-rules.md §11); `None` for
-/// one nobody set off this frame (a destruction stage burning down) [design].
+/// one nobody set off this frame (a destruction stage burning down) [design]. In a co-op
+/// game a destructible that burns down is the doing of the hit that set it burning
+/// ([`Combat::set_burning`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Cause {
     actor: FormId,
@@ -763,9 +769,12 @@ pub struct ExplosionFx {
     pub look: ExplosionLook,
     /// Co-op sends it to the other players' games: any blast this game's simulation makes,
     /// a script's (no cause) included, and a placed mine's, which goes off in the host's
-    /// world alone. Each game keeps its own destructibles' stage blasts (see
+    /// world alone. A destructible's stage blast goes by `emitter` instead (see
     /// `blast_is_shared`). The water's splash follows its blast.
     pub shared: bool,
+    /// The destructible whose stage set it off: the host sends it to the guests, whose games
+    /// follow the host's stages (`Game::coop_host_destruction`) and set off none themselves.
+    pub emitter: Option<FormId>,
     /// Its cause is this game's player (a splash takes its blast's).
     pub own: bool,
     /// Another co-op player's game set it off and this one only shows it
@@ -1312,6 +1321,16 @@ pub struct HitMore {
     /// Where it struck and the way it was travelling there (game space, a unit vector).
     pub hit_pos: Option<V3>,
     pub hit_dir: Option<V3>,
+    /// The target is a gas cloud reached by a shot or a blast (`crate::gas_traps`), and
+    /// whether that sets it alight.
+    pub gas: Option<GasHit>,
+}
+
+/// How a relayed hit meets a gas cloud ([`gas_hit`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GasHit {
+    /// A blast, or a gun fired inside the cloud.
+    pub spark: bool,
 }
 
 impl RelayedHit {
@@ -1326,8 +1345,14 @@ impl RelayedHit {
             critical: info.critical,
             power,
             limb: info.limb,
-            more: HitMore { ammo: info.ammo, blast: info.blast, poison, sneak_attack: info.sneak_attack, hit_pos: info.hit_pos, hit_dir: info.hit_dir },
+            more: HitMore { ammo: info.ammo, blast: info.blast, poison, sneak_attack: info.sneak_attack, hit_pos: info.hit_pos, hit_dir: info.hit_dir, gas: None },
         }
+    }
+
+    /// This player's `cause` on the object `target`, not a shot of its own (a blow, a blast,
+    /// a gas cloud reached), for a host whose world alone destroys things.
+    fn on_object(target: FormId, dealt: f32, cause: Cause, more: HitMore) -> RelayedHit {
+        RelayedHit { target, dealt, weapon: Some(cause.weapon).filter(|w| *w != FormId(0)), location: OBJECT_LOCATION, critical: false, power: false, limb: None, more }
     }
 }
 
@@ -1760,6 +1785,12 @@ pub struct Combat {
     /// who set each off, an optional impact normal for blast visibility, and an optional
     /// script caller source actor (for `PlaceAtMe` blasts without a weapon `Cause`).
     boom: Vec<QueuedBlast>,
+    /// The destructibles burning down (a car on fire, a gas cloud alight), each with the hit
+    /// that took it to the stage it burns in: in a co-op game (`Game::coop_game`) the blasts
+    /// it goes on to set off are that hit's, for the friendly fire setting and the kill's
+    /// owner [design: co-op only, docs/spec-notes/combat-rules.md §11]; in single player
+    /// they are nobody's. Not saved: one still burning in a loaded game is nobody's.
+    set_burning: HashMap<FormId, Cause>,
     /// The explosions Meltdown gives off, for the No Self Meltdown Damage tweak [design: docs/design/tweaks.md].
     meltdowns: HashSet<FormId>,
     /// The mines that went off and whose blast has not been queued for showing yet: its
@@ -1964,6 +1995,7 @@ impl Combat {
             swings: Melee::default(),
             blows: 0,
             boom: Vec::new(),
+            set_burning: HashMap::new(),
             meltdowns: HashSet::new(),
             mine_blasts: Vec::new(),
             debris: Vec::new(),
@@ -6383,11 +6415,34 @@ fn remote_hits(
         // A shot on a placed object (not an actor): its hit blocks run, as `by`'s, and it
         // takes the damage, as a shot of this game's own does (the projectile branch).
         if hit.location == OBJECT_LOCATION && !sim.is_actor(hit.target.0) {
+            let cause = Cause { actor: by, weapon: hit.weapon.unwrap_or(FormId(0)), vats: false };
+            // A guest's shot through a gas cloud, or its blast on one.
+            if let Some(gas) = hit.more.gas {
+                // One set off already takes no more, as here (`crate::gas_traps::volumes`):
+                // the guest's game may not have heard yet.
+                let gone = script.as_deref_mut().and_then(|s| s.rt.as_mut()).is_none_or(|rt| with_world(rt, &mut sim, |rt| !rt.game.present(hit.target) || rt.game.extra.get(&hit.target).is_some_and(|e| e.destroyed)));
+                if let Some(c) = combat.as_deref_mut().filter(|_| !gone) {
+                    let what = if hit.more.blast.is_some() { "another game's blast" } else { "another game's shot" };
+                    gas_hit(c, &mut sim, script.as_deref_mut(), hit.target, Some(cause), gas.spark, what);
+                }
+                continue;
+            }
+            // A guest's blast on a destructible: its damage alone, as this game's own blast
+            // (no hit block runs for one, `fly`).
+            if let Some(blast) = hit.more.blast {
+                if let Some(c) = combat.as_deref_mut() {
+                    info!("combat: {by}'s blast {blast} (another game's) reaches {} for {:.1}", hit.target, hit.dealt);
+                    damage_destructible(c, &mut sim, script.as_deref_mut(), hit.target, hit.dealt, Some(cause));
+                }
+                continue;
+            }
             let info = HitInfo { attacker: Some(by), weapon: hit.weapon, location: -1, ..HitInfo::default() };
             let r = hit.target;
+            let before = scripted_changes(script.as_deref());
             let ran = script.as_deref_mut().and_then(|s| s.rt.as_mut()).is_some_and(|rt| with_world(rt, &mut sim, |rt| rt.game.hit_object(r, info)));
             if let Some(c) = combat.as_deref_mut() {
-                damage_destructible(c, &mut sim, script.as_deref_mut(), r, hit.dealt, None);
+                credit_scripted_changes(c, &sim, script.as_deref_mut(), before, cause);
+                damage_destructible(c, &mut sim, script.as_deref_mut(), r, hit.dealt, Some(cause));
             }
             // Knocked here too: the other players' copies of a loose object follow this
             // world's (a guest's physics does not write back what the host moves), so
@@ -7466,7 +7521,9 @@ fn melee(
         if let Some((obj, point)) = struck_world.as_ref().and_then(|h| h.object.map(|o| (o, h.point))).filter(|_| hits.is_empty()) {
             let r = FormId(obj as u32);
             if !sim.is_actor(r.0) && sim.present(r.0) {
+                let follows = follows_host_destruction(script.as_deref(), &sim, r);
                 let info = HitInfo { attacker: Some(FormId::PLAYER_REF), weapon: Some(id), location: -1, ..HitInfo::default() };
+                let before = scripted_changes(script.as_deref());
                 let ran = script.as_deref_mut().and_then(|s| s.rt.as_mut()).is_some_and(|rt| with_world(rt, &mut sim, |rt| rt.game.hit_object(r, info)));
                 let items: Vec<FormId> = c.forms.weapons.get(&id).and_then(|w| w.enchantment).into_iter().collect();
                 let ran = ran | script.as_deref_mut().and_then(|s| s.rt.as_mut()).is_some_and(|rt| with_world(rt, &mut sim, |rt| rt.game.magic_effect_hits(r, &items, Some(FormId::PLAYER_REF))));
@@ -7482,7 +7539,13 @@ fn melee(
                     r,
                     d.dealt,
                 );
-                damage_destructible(c, &mut sim, script.as_deref_mut(), r, dealt, Some(Cause { actor: FormId::PLAYER_REF, weapon: id, vats: vats_mark.is_some() }));
+                let cause = Cause { actor: FormId::PLAYER_REF, weapon: id, vats: vats_mark.is_some() };
+                credit_scripted_changes(c, &sim, script.as_deref_mut(), before, cause);
+                match stats.relay.as_mut().filter(|_| follows) {
+                    // A co-op guest's blow on a destructible: the host's world takes it.
+                    Some(out) => out.push(RelayedHit::on_object(r, dealt, cause, HitMore::default())),
+                    None => damage_destructible(c, &mut sim, script.as_deref_mut(), r, dealt, Some(cause)),
+                }
                 stats.object_scripts += ran as u32;
                 info!(
                     "combat: blow hits {} {r} at ({:.0}, {:.0}, {:.0}){}",
@@ -7660,9 +7723,10 @@ pub(crate) fn friendly_fire_spares(friendly_fire_off: bool, attacker_is_other_pl
 /// Whether a blast goes to the other games: every blast this game's simulation makes,
 /// caused or not (a script's `PlaceAtMe` of an explosion has no cause), except a
 /// destructible's stage blast. A guest runs no world scripts, so the host's scripted blasts
-/// (an artillery barrage) exist only there and reach the guests this way. Each game still
-/// runs the destructible stages it damages by itself, so a stage blast stays in its game, or
-/// a guest would see it twice [design]. A placed mine goes off in the host's world alone (a
+/// (an artillery barrage) exist only there and reach the guests this way. A guest that does
+/// not follow the host's destruction stages runs the ones it damages by itself, so a stage
+/// blast is not for everyone, or that guest would see it twice; it names its emitter
+/// instead ([`ExplosionFx::emitter`]) [design]. A placed mine goes off in the host's world alone (a
 /// guest's game only shows its fuse, `crate::mines`), whoever put it down and with or
 /// without an owner, so its blast is the one the others see [design].
 fn blast_is_shared(has_emitter: bool) -> bool {
@@ -7742,20 +7806,86 @@ fn damage_destructible(c: &mut Combat, sim: &mut SimState, script: Option<&mut S
     let Some(rt) = script.and_then(|s| s.rt.as_mut()) else { return };
     let ch = with_world(rt, sim, |rt| rt.game.damage_object(r, amount as f64));
     if let Some(ch) = ch {
+        note_burning(c, r, &ch, cause);
         queue_destruction(c, sim, r, &ch, cause);
     }
+}
+
+/// `r` changed as `ch` by `cause`'s doing: when that took it to a new stage, what burns down
+/// from there is `cause`'s ([`Combat::set_burning`]). A hit that leaves the stage as it is
+/// takes nothing from the one that set it burning.
+fn note_burning(c: &mut Combat, r: FormId, ch: &DestructionChange, cause: Option<Cause>) {
+    if ch.after == ch.before {
+        return;
+    }
+    match cause {
+        Some(cause) => c.set_burning.insert(r, cause),
+        None => c.set_burning.remove(&r),
+    };
+}
+
+/// How many stage changes scripts have made that wait for [`fly`]
+/// (`Game::destruction_changes`).
+fn scripted_changes(script: Option<&ScriptState>) -> usize {
+    script.and_then(|s| s.rt.as_ref()).map_or(0, |rt| rt.game.destruction_changes.len())
+}
+
+/// The stage changes the scripts of a hit made (a gas cloud's OnHitWith block damages the
+/// cloud): in a co-op game those after the first `before` are `cause`'s, as if the hit had
+/// made them; in single player they wait for [`fly`], nobody's.
+fn credit_scripted_changes(c: &mut Combat, sim: &SimState, script: Option<&mut ScriptState>, before: usize, cause: Cause) {
+    let Some(rt) = script.and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.coop_game) else { return };
+    let all = &mut rt.game.destruction_changes;
+    for (r, ch) in all.split_off(before.min(all.len())) {
+        note_burning(c, r, &ch, Some(cause));
+        queue_destruction(c, sim, r, &ch, Some(cause));
+    }
+}
+
+/// Whether `r` is a destructible this game leaves to the co-op host's world
+/// (`Game::coop_host_destruction`): this player's damage to it goes there.
+fn follows_host_destruction(script: Option<&ScriptState>, sim: &SimState, r: FormId) -> bool {
+    script.and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.coop_host_destruction && sim.base_of(r.0).is_some_and(|b| rt.game.destruction(b).is_some()))
+}
+
+/// A gas cloud reached here by `cause` (a shot through it, `blast` or a gun fired inside
+/// it): in this game, or, for a co-op guest that follows the host's destruction, in the
+/// host's when it is this player's doing (what others do to one happens there already).
+#[allow(clippy::too_many_arguments)]
+fn gas_reached(c: &mut Combat, sim: &mut SimState, script: Option<&mut ScriptState>, stats: &mut CombatStats, r: FormId, cause: Option<Cause>, blast: Option<(FormId, V3)>, spark: bool, what: &str) {
+    let host = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.coop_host_destruction);
+    match stats.relay.as_mut().filter(|_| host) {
+        Some(out) => {
+            if let Some(cause) = cause.filter(|k| k.actor == FormId::PLAYER_REF) {
+                let more = blast.map_or_else(HitMore::default, |(id, at)| blast_reaching(sim, id, at, r));
+                let more = HitMore { gas: Some(GasHit { spark }), ..more };
+                out.push(RelayedHit::on_object(r, 0.0, cause, more));
+                info!("combat: {what} reaches gas cloud {r}: the host's world is told");
+            }
+        }
+        None => gas_hit(c, sim, script, r, cause, spark, what),
+    }
+}
+
+/// The blast `id` at `at` as a hit of a co-op guest's on the object `r` carries it: which
+/// explosion, where it went off and the way from there to the object (up, from its very
+/// place), so the host can tell how far the object is from it.
+fn blast_reaching(sim: &SimState, id: FormId, at: V3, r: FormId) -> HitMore {
+    let way = ref_pos(sim, r).and_then(|p| fnv_game::combat::unit_hit_dir(vec::sub(p, at))).unwrap_or([0.0, 0.0, 1.0]);
+    HitMore { blast: Some(id), hit_pos: Some(at), hit_dir: Some(way), ..HitMore::default() }
 }
 
 /// A gas cloud `r` reached by `attacker`'s `weapon` (`crate::gas_traps`, #2687): its
 /// OnHit and OnHitWith blocks, then OnMagicEffectHit for the weapon's object effect, as
 /// for a shot on any object; with `spark` (a gun fired inside it, a blast), a hit with
 /// `GasTrapDummy` too when none of those ran a block. Its scripts damage it, and its
-/// destruction stages burn it and set off its explosion (`Game::destruction_changes`).
-#[allow(clippy::too_many_arguments)]
-fn gas_hit(c: &Combat, sim: &mut SimState, script: Option<&mut ScriptState>, r: FormId, attacker: Option<FormId>, weapon: Option<FormId>, spark: bool, what: &str) {
-    let Some(rt) = script.and_then(|s| s.rt.as_mut()) else { return };
-    let attacker = attacker.filter(|a| *a != FormId(0));
-    let weapon = weapon.filter(|w| *w != FormId(0));
+/// destruction stages burn it and set off its explosion, in a co-op game `cause`'s as the
+/// hit is ([`credit_scripted_changes`]).
+fn gas_hit(c: &mut Combat, sim: &mut SimState, mut script: Option<&mut ScriptState>, r: FormId, cause: Option<Cause>, spark: bool, what: &str) {
+    let before = scripted_changes(script.as_deref());
+    let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
+    let attacker = cause.map(|k| k.actor).filter(|a| *a != FormId(0));
+    let weapon = cause.map(|k| k.weapon).filter(|w| *w != FormId(0));
     let items: Vec<FormId> = weapon.and_then(|w| c.forms.weapons.get(&w)).and_then(|w| w.enchantment).into_iter().collect();
     let (ran, dummy) = with_world(rt, sim, |rt| {
         let info = HitInfo { attacker, weapon, location: -1, ..HitInfo::default() };
@@ -7771,6 +7901,9 @@ fn gas_hit(c: &Combat, sim: &mut SimState, script: Option<&mut ScriptState>, r: 
         if dummy { ", hit with GasTrapDummy" } else { "" },
         if ran { ": its hit blocks ran" } else { ": no hit block ran" }
     );
+    if let Some(cause) = cause {
+        credit_scripted_changes(c, sim, script, before, cause);
+    }
 }
 
 /// A scripted Projectile Zone primitive (`XTRI 23`) crossed by a shot (#3662): runs its
@@ -8417,10 +8550,10 @@ fn fly(
         for r in rt.game.take_removed_explosions() {
             effects.5.write(crate::RefChanged::new(r.0));
         }
-        let (requests, burning) = with_world(rt, &mut sim, |rt| {
-            let mut changes = std::mem::take(&mut rt.game.destruction_changes);
-            changes.extend(rt.game.destruction_tick(dt as f64));
-            (std::mem::take(&mut rt.game.combat_requests), changes)
+        let (requests, scripted, burning) = with_world(rt, &mut sim, |rt| {
+            let scripted = std::mem::take(&mut rt.game.destruction_changes);
+            let burning = rt.game.destruction_tick(dt as f64);
+            (std::mem::take(&mut rt.game.combat_requests), scripted, burning)
         });
         for req in requests {
             let actor = match req {
@@ -8487,9 +8620,15 @@ fn fly(
             }
             info!("combat: {actor} detonates placed explosives: {n}");
         }
-        for (r, ch) in burning {
+        for (r, ch) in scripted {
+            note_burning(c, r, &ch, None);
             queue_destruction(c, &sim, r, &ch, None);
         }
+        for (r, ch) in burning {
+            let cause = c.set_burning.get(&r).copied().filter(|_| rt.game.coop_game);
+            queue_destruction(c, &sim, r, &ch, cause);
+        }
+        c.set_burning.retain(|r, _| rt.game.extra.get(r).is_some_and(|e| e.burning.is_some()));
     }
     // Each shot is a temporary reference of its PROJ for scripts (`fnv_extender::nvse_proj`):
     // made the frame it is fired, moved as it flies; a speed multiplier a script set
@@ -8856,7 +8995,7 @@ fn fly(
     }
     for (r, by, inside) in gas_hits {
         let what = if inside { "a shot fired inside it" } else { "a shot through it" };
-        gas_hit(c, &mut sim, script.as_deref_mut(), r, Some(by.actor), Some(by.weapon), inside, what);
+        gas_reached(c, &mut sim, script.as_deref_mut(), &mut stats, r, Some(Cause::of(&by)), None, inside, what);
     }
     for (r, by, rref) in proj_zone_hits {
         projectile_zone_hit(&mut sim, script.as_deref_mut(), r, by, rref);
@@ -8995,7 +9134,7 @@ fn fly(
         let own = cause.is_some_and(|c| c.actor == FormId::PLAYER_REF);
         // A script may set off a body part's own blast.
         let gore = c.forms.body_part_blast(id);
-        effects.2.write(ExplosionFx { explosion: id, point: at, cause: cause.map(|c| c.actor), normal: ground.as_ref().map(|g| g.normal), turn, look, gore, shared, own, remote: false, stump: None });
+        effects.2.write(ExplosionFx { explosion: id, point: at, cause: cause.map(|c| c.actor), normal: ground.as_ref().map(|g| g.normal), turn, look, gore, shared, emitter, own, remote: false, stump: None });
         if let Some((surface, receiver)) = water {
             let point = [at[0], at[1], surface];
             let blast = SurfaceBlast { radius: x.radius, depth: surface - at[2], reach };
@@ -9003,7 +9142,7 @@ fn fly(
             stats.water_blasts += 1;
             info!("combat: explosion {} throws up water at ({:.0}, {:.0}, {:.0}), {:.0} units from the surface", x.edid.as_deref().unwrap_or("?"), point[0], point[1], point[2], (at[2] - surface).abs());
             // No one's: it is not heard as a second blast (detection hears the blast's).
-            effects.2.write(ExplosionFx { explosion: WATER_EXPLOSION, point, cause: None, normal: None, turn: None, look: ExplosionLook::WaterSurface, gore: false, shared, own, remote: false, stump: None });
+            effects.2.write(ExplosionFx { explosion: WATER_EXPLOSION, point, cause: None, normal: None, turn: None, look: ExplosionLook::WaterSurface, gore: false, shared, emitter, own, remote: false, stump: None });
             if let Some(splash) = sfx.as_deref().and_then(|s| s.forms.explosions.get(&WATER_EXPLOSION)) {
                 for sound in splash.sound_1.into_iter().chain(splash.sound_2) {
                     effects.0.write(PlaySound { sound, at: Some(point) });
@@ -9220,13 +9359,21 @@ fn fly(
             .collect::<Vec<_>>()
         {
             let dmg = any_ref_damage.iter().find(|(k, _)| *k == r).map_or_else(|| damage::explosion_damage(&c.tuning, x.damage, x.radius, d), |&(_, v)| v);
+            if follows_host_destruction(script.as_deref(), &sim, r) {
+                // A co-op guest's own blast: the host's world takes the damage and tells the
+                // stage. Any other blast here is one the host's world has had already.
+                if let (Some(out), Some(cause)) = (stats.relay.as_mut(), cause.filter(|k| k.actor == FormId::PLAYER_REF)) {
+                    out.push(RelayedHit::on_object(r, dmg, cause, blast_reaching(&sim, id, at, r)));
+                }
+                continue;
+            }
             damage_destructible(c, &mut sim, script.as_deref_mut(), r, dmg, cause);
         }
         // The gas clouds it reaches go off (`crate::gas_traps`, #2687): a gas cloud's own
         // explosion sets off the clouds beside it this way.
         let gas = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| with_world(rt, &mut sim, |rt| crate::gas_traps::in_blast(&crate::gas_traps::volumes(rt), at, x.radius))).unwrap_or_default();
         for r in gas {
-            gas_hit(c, &mut sim, script.as_deref_mut(), r, cause.map(|c| c.actor), cause.map(|c| c.weapon), true, "a blast");
+            gas_reached(c, &mut sim, script.as_deref_mut(), &mut stats, r, cause, Some((id, at)), true, "a blast");
         }
         // The player's tweak: things that can be taken stay where they lie [design: docs/design/tweaks.md].
         let keep_items = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.blasts_spare_items);
@@ -9432,7 +9579,9 @@ fn fly(
                 // [observed: buckallobill, in game, NVForever co-op]); what that changes
                 // comes back as the host's world does. The object is still knocked here,
                 // where it is seen.
-                if shooter == FormId::PLAYER_REF && !r.is_dynamic() {
+                // One a script made (a dynamic reference) goes only when it is a destructible
+                // the host's world alone damages.
+                if shooter == FormId::PLAYER_REF && (!r.is_dynamic() || follows_host_destruction(script.as_deref(), &sim, r)) {
                     if let Some(out) = stats.relay.as_mut() {
                         let (ap, _) = hit_perks(script.as_deref_mut(), &mut sim, shooter, id, None);
                         let d = damage::hit(&c.rules, &c.tuning, &h, &a, &Target::default(), &ap, &NoPerks, roll);
@@ -9446,6 +9595,7 @@ fn fly(
                 // The object's OnHit and OnHitWith blocks, before any damage
                 // [documented: GECK wiki Event Handling] (combat-rules.md §14).
                 let info = HitInfo { attacker: Some(shooter), weapon: Some(id), projectile: p.rref, location: -1, ..HitInfo::default() };
+                let before = scripted_changes(script.as_deref());
                 let ran = script.as_deref_mut().and_then(|s| s.rt.as_mut()).is_some_and(|rt| with_world(rt, &mut sim, |rt| rt.game.hit_object(r, info)));
                 // The weapon's object effect reaches the object: its OnMagicEffectHit
                 // blocks (the Vault 22 traps catch the flamer's burn this way).
@@ -9462,6 +9612,7 @@ fn fly(
                 {
                     dealt = scaled;
                 }
+                credit_scripted_changes(c, &sim, script.as_deref_mut(), before, Cause::of(&p.by));
                 damage_destructible(c, &mut sim, script.as_deref_mut(), r, dealt, Some(Cause::of(&p.by)));
                 // A loose object is knocked away.
                 let impulse = vec::scale(p.dir, p.force * OBJECT_PUSH * phys.world.params.units_per_metre);
@@ -11284,6 +11435,7 @@ mod tests {
                 swings: Melee::default(),
                 blows: 0,
                 boom: Vec::new(),
+                set_burning: HashMap::new(),
                 meltdowns: HashSet::new(),
                 mine_blasts: Vec::new(),
                 debris: Vec::new(),
@@ -11576,6 +11728,7 @@ mod tests {
                 swings: Melee::default(),
                 blows: 0,
                 boom: Vec::new(),
+                set_burning: HashMap::new(),
                 meltdowns: HashSet::new(),
                 mine_blasts: Vec::new(),
                 debris: Vec::new(),
@@ -12017,6 +12170,7 @@ mod tests {
                 swings: Melee::default(),
                 blows: 0,
                 boom: Vec::new(),
+                set_burning: HashMap::new(),
                 meltdowns: HashSet::new(),
                 mine_blasts: Vec::new(),
                 debris: Vec::new(),
@@ -12370,6 +12524,7 @@ mod tests {
                 swings: Melee::default(),
                 blows: 0,
                 boom: Vec::new(),
+                set_burning: HashMap::new(),
                 meltdowns: HashSet::new(),
                 mine_blasts: Vec::new(),
                 debris: Vec::new(),

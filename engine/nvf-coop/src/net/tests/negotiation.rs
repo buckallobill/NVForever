@@ -423,6 +423,30 @@ fn mixed_lobby_supports_peer_distinguishes_patched_and_unpatched_guests() {
     assert!(!unpatched.supports_peer(0, CHAT_FEATURE));
 }
 
+/// Who damages the host's cars must be the same for the whole lobby (#5574): a build
+/// without the destruction stages, or with another revision, is refused on either side.
+#[test]
+fn a_lobby_without_the_destruction_stages_admits_no_mixed_pair() {
+    for (missing_on_host, other_revision) in [(false, false), (true, false), (false, true)] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        if other_revision {
+            guest.offer.bump_revision(5574);
+        } else {
+            let older = if missing_on_host { &mut host.offer } else { &mut guest.offer };
+            older.without_feature(5574);
+        }
+        let now = Instant::now();
+        guest.tick(now);
+        host.tick(now);
+        guest.tick(now);
+        assert_eq!(guest.take_events(), [Event::Incompatible(Mismatch::Required(5574))]);
+        assert_eq!(guest.id(), None);
+        assert!(host.peers.is_empty());
+    }
+}
+
 #[test]
 fn terminal_choices_are_optional_and_need_both_sides() {
     for (on_host, on_guest) in [(true, true), (false, true), (true, false)] {

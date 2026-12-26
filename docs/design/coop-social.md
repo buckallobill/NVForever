@@ -204,9 +204,9 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
 - Limits: a guest's blasts are rate-limited by the host's guard to a burst of 24 and
   12 a second (a volley or a thrown handful, each with a water splash beside it).
 - A placed mine goes off in the host's world alone, so its blast is sent like any other. For a guest's stand-in, the host trusts the guest's own clamped Explosives skill and Light Step flag (`Trap::Skills`, `CoopSkills::clamped`) rather than verifying them as a cheat check, since a guest's character is its own [design].
-- Known limits: destructibles' stage blasts and gas clouds' blasts stay in their own
-  game, as they do outside co-op: each game runs the destructible stages its own shots and
-  fires cause (nothing replays them), so sharing a stage blast would show it twice. The missile and Meltdown legs are covered by unit tests only.
+- A destructible's stage blast goes from the host to the guests, whose games follow the
+  host's destruction stages and set off none themselves (required feature 5574,
+  docs/spec-notes/destruction-stages.md §5). The missile and Meltdown legs are covered by unit tests only.
 - A guest's Meltdown: the guest's stand-in holds no perks, so the guest's state carries
   `more_flag::MELTDOWN` (0x10, net `VERSION` 162) while its player has the perk. For an
   Energy Weapons kill by that guest the host gives off one Meltdown explosion at the killer's
@@ -221,7 +221,8 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
 
 - [design] A guest's game decides its player's hits and sends each to the host, which applies
   it to the one world's actor. A hit carries what it was beyond its damage (required
-  feature 7765 revision 1): a flag byte (a sneak attack), the ammunition of a shot, the
+  feature 7765 revision 1): a flag byte (a sneak attack; with
+  required feature 5574, a gas cloud and whether it is set alight), the ammunition of a shot, the
   explosion a blast's hit is, the weapon poison the hit gave, and where it struck with the way
   it was going. Nothing is carried that the host can read from its own records.
 - What the host does with it, as its own hit would: the weapon's object effect (or, for a blow

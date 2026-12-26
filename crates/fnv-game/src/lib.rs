@@ -129,6 +129,7 @@ pub mod plugin_questions;
 pub mod sweep;
 pub mod death_items;
 pub mod debugger;
+pub mod destruction_sync;
 pub mod detection;
 pub mod drivables_encounters;
 pub mod fast_travel;
