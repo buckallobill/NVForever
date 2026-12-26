@@ -2401,25 +2401,34 @@ impl Phase2dBridge {
         }
     }
 
-    /// The vehicle whose trunk has more stacks than a save keeps, `owed` as in
-    /// [`Self::save_section_with`].
-    pub(crate) fn overfull_trunk(&self, sim: &crate::sim::SimState, owed: &[(u64, u32, i32)]) -> Option<String> {
+    /// Before a save: a trunk with more stacks than a save keeps (a mod's script filled it)
+    /// gives the rest to the player, `owed` as in [`Self::save_section_with`]. A line for the
+    /// player for each such trunk.
+    pub(crate) fn spill_trunks(&self, sim: &mut crate::sim::SimState, owed: &[(u64, u32, i32)]) -> Vec<String> {
+        use fnv_sim::inventory::Pick;
         let st = self.lock();
+        let mut lines = Vec::new();
         if st.coop_guest_mode {
-            return None;
+            return lines;
         }
         for v in st.vehicles.values().chain(&st.returning).filter(|v| v.trunk_initialized) {
             let Some(id) = existing_trunk(v, sim) else { continue };
-            if let Ok(inv) = sim.world.inspect_inventory(id) {
-                let plain = |item: u32| inv.groups().any(|(id, e, _)| id.0 == item && e == fnv_sim::inventory::Extra::default());
-                let new: std::collections::BTreeSet<u32> = owed.iter()
-                    .filter(|o| o.0 == v.token.get() && !plain(o.1)).map(|o| o.1).collect();
-                if inv.groups().count() + new.len() > fnv_save::MAX_CODEMOD_TRUNK_ITEMS {
-                    return Some(v.spec.name.clone());
-                }
+            let Ok(inv) = sim.world.inspect_inventory(id) else { continue };
+            let held = owed.iter().filter(|o| o.0 == v.token.get()).map(|o| o.1).collect();
+            let over = trunk_stacks(inv, &held).saturating_sub(fnv_save::MAX_CODEMOD_TRUNK_ITEMS);
+            let kept = inv.groups().count().saturating_sub(over);
+            let rest: Vec<_> = inv.groups().skip(kept).collect();
+            let mut moved = 0;
+            for (item, extra, _) in rest {
+                // One look and one set of mods at a time: stacks alike but for owner or rounds go together.
+                let pick = Pick::row(Some(extra.condition_or_whole()), extra.mods);
+                moved += sim.world.transfer_at(id, FormId(PLAYER_REF), item, i32::MAX, pick).unwrap_or(0);
+            }
+            if moved > 0 {
+                lines.push(format!("The {} trunk was too full to save: you now carry {moved} of its items.", v.spec.name));
             }
         }
-        None
+        lines
     }
 
     /// This game's own objects. A co-op guest's are those it had when it joined, never the
@@ -3167,6 +3176,32 @@ pub fn place_dismounted_player(
         c.ground_gap = Some(0.0);
     }
     phys.prev_feet = spot;
+}
+
+/// The stacks of a trunk once the items in `held`, on their way into it, are there too.
+pub(crate) fn trunk_stacks(inv: &fnv_sim::Inventory, held: &std::collections::BTreeSet<u32>) -> usize {
+    let plain = |item: u32| inv.groups().any(|(id, e, _)| id.0 == item && e == fnv_sim::inventory::Extra::default());
+    inv.groups().count() + held.iter().filter(|&&item| !plain(item)).count()
+}
+
+/// Why the player's units of `item` that `pick` names do not go into the trunk `to`: it
+/// would hold more stacks than a save keeps. `None` when they do, or `to` is no trunk.
+pub(crate) fn trunk_refuses(
+    world: &fnv_sim::World<'_>, to: FormId, item: FormId, pick: fnv_sim::inventory::Pick,
+) -> Option<String> {
+    use fnv_sim::inventory::Extra;
+    let trunk = CODEMOD_VEHICLE_TRUNK_FORM_BASE..CODEMOD_VEHICLE_TRUNK_FORM_END;
+    if !world.peek(to).is_some_and(|r| trunk.contains(&r.base.0)) {
+        return None;
+    }
+    let inv = world.inspect_inventory(to).ok()?;
+    let new = world.inspect_inventory(FormId(PLAYER_REF)).ok()?.groups()
+        .filter(|g| g.0 == item && g.1.picked(pick))
+        .map(|g| Extra { equipped: false, ..g.1 })
+        .filter(|e| !inv.groups().any(|h| h.0 == item && h.1 == *e))
+        .count();
+    let most = fnv_save::MAX_CODEMOD_TRUNK_ITEMS;
+    (new > 0 && inv.groups().count() + new > most).then(|| format!("This trunk holds {most} different stacks at most."))
 }
 
 fn existing_trunk(v: &LiveVehicle, sim: &crate::sim::SimState) -> Option<FormId> {

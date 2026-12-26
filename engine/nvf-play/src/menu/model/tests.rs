@@ -1966,6 +1966,40 @@ fn ruled(only: Option<&[ItemRule]>) -> ContainerRules {
     }
 }
 
+/// A vehicle's trunk takes no more stacks than a save keeps, but more of a stack it has.
+#[test]
+fn a_full_trunk_refuses_one_more_stack() {
+    use fnv_sim::inventory::Extra;
+    let f = fixture();
+    let base = FormId(fnv_codemod::phase2d::CODEMOD_VEHICLE_TRUNK_FORM_BASE);
+    f.forms.upsert_runtime_base(fnv_sim::forms::BaseForm {
+        id: base, sig: *b"CONT", edid: None, name: Some("Trunk".into()), script: None, prompt: None, voice_filter: false,
+        data: fnv_sim::forms::BaseData::Container(fnv_sim::forms::Container { respawns: false, entries: Vec::new() }),
+    });
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let trunk = w.place(base, None, [0.0; 3], [0.0; 3], 1).unwrap();
+    for i in 0..fnv_save::MAX_CODEMOD_TRUNK_ITEMS {
+        w.add_item_extra(trunk, FormId(VEST), 1, Extra { condition: Some((i + 1) as f32 / 1000.0), ..Default::default() }).unwrap();
+    }
+    let mut m = MenuModel::open_container(&mut w, trunk).unwrap();
+    let mine = count(&mut w, 0x14, AID);
+    for cmd in [Command::One, Command::Stack, Command::StoreAll] {
+        select(&mut m, Side::Player, "Aid");
+        let a = m.apply(&mut w, cmd);
+        assert!(a.refused && !a.changed, "{cmd:?}");
+        assert!(m.refusal.as_deref().unwrap().contains("256"));
+    }
+    assert_eq!((count(&mut w, 0x14, AID), count(&mut w, trunk.0, AID)), (mine, 0));
+    // One stack out makes room for one, and that one grows on.
+    w.transfer(trunk, PLAYER, FormId(VEST), 1).unwrap();
+    m.refresh(&mut w).unwrap();
+    for left in (0..mine).rev() {
+        select(&mut m, Side::Player, "Aid");
+        assert!(m.apply(&mut w, Command::OneSingle).changed);
+        assert_eq!(count(&mut w, 0x14, AID), left);
+    }
+}
+
 /// A mod's container takes only what its rules name: the rest never leaves the player, with
 /// the mod's line in the menu until the next command.
 #[test]

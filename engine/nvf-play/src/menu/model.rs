@@ -2698,6 +2698,9 @@ impl MenuModel {
     /// How many of `want` units of `r` the container's rules let in, with the line for the
     /// rest.
     fn rules_fit(&self, world: &World<'_>, c: FormId, r: &Row, want: i32) -> (i32, Option<String>) {
+        if let Some(line) = crate::codemod_p2d::trunk_refuses(world, c, r.item, r.pick()) {
+            return (0, Some(line));
+        }
         let Some(rules) = self.container_rules.as_deref() else { return (want, None) };
         let line = |own: &Option<String>, other: &Option<String>| {
             // [design: our own words, for a mod that gives none]
@@ -2764,7 +2767,7 @@ impl MenuModel {
         // What the container's rules let in; with room for one or none there is nothing to
         // ask.
         let ruled = match (self.mode, self.focus) {
-            (Mode::Container(c), Side::Player) if self.container_rules.is_some() => self.rules_fit(world, c, r, r.count).0,
+            (Mode::Container(c), Side::Player) => self.rules_fit(world, c, r, r.count).0,
             _ => r.count,
         };
         if ruled < r.count && ruled <= 1 {

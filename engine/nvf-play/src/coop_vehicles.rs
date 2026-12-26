@@ -553,6 +553,9 @@ pub trait TrunkStore {
     fn remove(&mut self, net: u64, base: u32, n: i32) -> i32;
     /// Put `n` of `base` in; how many went in.
     fn add(&mut self, net: u64, base: u32, n: i32) -> i32;
+    /// Whether it can hold all of `held` (each a stack of its own unless it has one) and
+    /// still be saved.
+    fn room(&mut self, net: u64, held: &BTreeSet<u32>) -> bool;
 }
 
 /// One transfer granted and not yet acknowledged.
@@ -644,6 +647,11 @@ impl HostTrunks {
     /// its world): what the host takes; it goes in on the acknowledgement.
     pub fn put(&mut self, store: &mut impl TrunkStore, peer: u8, net: u64, req: u32, base: u32, count: i32) -> i32 {
         if count <= 0 || count > TRANSFER_MAX || self.waiting.contains_key(&(peer, req)) || !self.views(peer, net) || !store.has(net) {
+            return 0;
+        }
+        // What is on its way in, or may come back, needs its room too.
+        let mut held: BTreeSet<u32> = self.waiting.values().filter(|w| w.net == net).map(|w| w.base).collect();
+        if held.insert(base) && !store.room(net, &held) {
             return 0;
         }
         self.waiting.insert((peer, req), Waiting::new(net, base, count, true));
@@ -990,7 +998,16 @@ impl TrunkStore for HostStore<'_> {
         let Some(fid) = self.bridge.settlement_trunk(net, self.sim) else { return 0 };
         self.sim.world.add_item(fid, FormId(base), n).map_or(0, |added| added.iter().map(|&(_, c)| c).sum())
     }
+
+    fn room(&mut self, net: u64, held: &BTreeSet<u32>) -> bool {
+        let Some(fid) = self.trunk(net) else { return false };
+        self.sim.world.inspect_inventory(fid)
+            .is_ok_and(|inv| crate::codemod_p2d::trunk_stacks(inv, held) <= fnv_save::MAX_CODEMOD_TRUNK_ITEMS)
+    }
 }
+
+/// Shown to a guest whose items the host did not take.
+const NOT_STORED: &str = "Not stored: the trunk is full or out of reach.";
 
 struct PlayerInventory<'a>(&'a mut crate::sim::SimState);
 
@@ -1565,11 +1582,16 @@ fn guest_tick(
                 refresh_menu(menu.as_deref_mut(), sim, Some(container));
             }
             Msg::Granted { req, count } => {
+                let refused = share.guest.waiting.get(&req).is_some_and(|w| w.put && count < w.count);
                 if let Some(ack) = share.guest.granted(&mut PlayerInventory(sim), req, count) {
                     send_to(tables, 0, &ack);
                 }
                 info!("vehicle share: the host answered request {req}: {count} granted");
                 refresh_menu(menu.as_deref_mut(), sim, share.view.as_ref().map(|v| v.container));
+                // The trunk's menu says it, as one of the player's own trunks would.
+                if let Some(m) = menu.as_deref_mut().and_then(|a| a.0.as_mut()).filter(|m| refused && matches!(m.mode, Mode::Container(_))) {
+                    m.refusal = Some(NOT_STORED.into());
+                }
             }
             Msg::Open { .. } | Msg::Close { .. } | Msg::Take { .. } | Msg::Put { .. } | Msg::Ack { .. } | Msg::Repair { .. } => {}
         }
@@ -1675,6 +1697,10 @@ mod tests {
             }
             *self.0.entry((net, base)).or_insert(0) += n;
             n
+        }
+        fn room(&mut self, net: u64, held: &BTreeSet<u32>) -> bool {
+            let new = held.iter().filter(|&&b| self.count(net, b) == 0).count();
+            self.0.iter().filter(|((n, _), &c)| *n == net && c > 0).count() + new <= 3
         }
     }
 
@@ -1915,6 +1941,31 @@ mod tests {
         assert_eq!(guest.granted(&mut pack, req, n), None, "nothing to acknowledge");
         assert_eq!((trunks.count(NET, STIMPAK), pack.count(STIMPAK)), (3, 2));
         assert_eq!(guest.waiting(), 0);
+    }
+
+    #[test]
+    fn a_full_trunk_refuses_a_guests_new_stack_and_counts_what_is_on_its_way() {
+        let mut store = Trunks::with(NET, &[(7, 1), (8, 1)]);
+        let mut host = HostTrunks::default();
+        host.open(&mut store, 1, NET);
+        host.open(&mut store, 2, NET);
+        assert_eq!(host.put(&mut store, 1, NET, 1, 9, 5), 5, "the last stack");
+        assert_eq!(host.put(&mut store, 2, NET, 1, 10, 1), 0, "player 1's is on its way");
+        assert_eq!(host.put(&mut store, 2, NET, 2, 9, 1), 1, "more of the same");
+        assert_eq!(host.put(&mut store, 2, NET, 3, 7, 1), 1);
+        for (peer, req) in [(1, 1), (2, 2), (2, 3)] {
+            assert_eq!(host.ack(&mut store, peer, req), Some(NET));
+        }
+        // All of a stack taken and not acknowledged may still come back.
+        assert_eq!(host.take(&mut store, 1, NET, 2, 8, 1), 1);
+        assert_eq!(host.put(&mut store, 2, NET, 4, 10, 1), 0);
+        host.ack(&mut store, 1, 2);
+        assert_eq!(host.put(&mut store, 2, NET, 5, 10, 1), 1);
+        // It gets back what was refused.
+        let (mut guest, mut pack) = (GuestTrunks::default(), Pack::default());
+        let Some(Msg::Put { req, .. }) = guest.put(NET, 10, 4) else { panic!() };
+        assert_eq!(guest.granted(&mut pack, req, 0), None);
+        assert_eq!(pack.count(10), 4);
     }
 
     #[test]

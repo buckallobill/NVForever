@@ -149,7 +149,7 @@ fn reverse_claim_preserves_identity_parked_inventory_damage_and_legacy_matching(
 }
 
 #[test]
-fn trunk_overflow_is_detected_before_the_snapshot_is_queued() {
+fn a_save_gives_the_player_what_a_trunk_has_over_its_limit() {
     let play = crate::script_draw::tests::play_over(&[]);
     let mut sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
     let b = Phase2dBridge::new();
@@ -157,18 +157,32 @@ fn trunk_overflow_is_detected_before_the_snapshot_is_queued() {
     define(&b, &own, true);
     let t = persistent(&b, &own, 1, "cart");
     let id = ensure_vehicle_trunk(&b, &mut sim, t, None).unwrap();
-    for i in 0..=fnv_save::MAX_CODEMOD_TRUNK_ITEMS {
-        assert!(b.overfull_trunk(&sim, &[]).is_none());
-        let item = FormId(0x1000 + i as u32);
-        sim.forms.upsert_runtime_base(misc_item(item));
-        sim.world.add_item(id, item, 1).unwrap();
+    // The player starts from a base form, which this empty load order does not have.
+    sim.forms.upsert_runtime_base(BaseForm {
+        id: FormId::PLAYER_BASE, sig: *b"CONT", edid: None, name: None, script: None, prompt: None, voice_filter: false,
+        data: BaseData::Container(fnv_sim::forms::Container { respawns: false, entries: Vec::new() }),
+    });
+    let most = fnv_save::MAX_CODEMOD_TRUNK_ITEMS;
+    let item = |i: usize| FormId(0x1000 + i as u32);
+    for i in 0..most + 3 {
+        sim.forms.upsert_runtime_base(misc_item(item(i)));
+        sim.world.add_item(id, item(i), 2).unwrap();
+        if i < most {
+            assert!(b.spill_trunks(&mut sim, &[]).is_empty());
+        }
     }
-    assert!(b.overfull_trunk(&sim, &[]).is_some());
-    sim.world.remove_item(id, FormId(0x1000), 1).unwrap();
-    assert!(b.overfull_trunk(&sim, &[]).is_none());
-    // One the save would add for a guest that has not answered counts; more of a stack does not.
-    assert!(b.overfull_trunk(&sim, &[(t.get(), 0x1000, 1)]).is_some());
-    assert!(b.overfull_trunk(&sim, &[(t.get(), 0x1001, 1), (t.get() + 1, 0x1000, 1)]).is_none());
+    let stacks = |sim: &crate::sim::SimState| sim.world.inspect_inventory(id).unwrap().groups().count();
+    let carried = |sim: &mut crate::sim::SimState, i| sim.world.item_count(FormId(PLAYER_REF), item(i)).unwrap();
+    let lines = b.spill_trunks(&mut sim, &[]);
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains(" 6 "), "{lines:?}");
+    assert_eq!(stacks(&sim), most);
+    assert_eq!((carried(&mut sim, most - 1), carried(&mut sim, most), carried(&mut sim, most + 2)), (0, 2, 2));
+    // More of a stack a guest may still give back needs no room; a stack of its own does.
+    assert!(b.spill_trunks(&mut sim, &[(t.get(), item(1).0, 1), (t.get() + 1, item(most).0, 1)]).is_empty());
+    assert_eq!(b.spill_trunks(&mut sim, &[(t.get(), item(most).0, 1)]).len(), 1);
+    assert_eq!((stacks(&sim), carried(&mut sim, most - 1)), (most - 1, 2));
+    assert_eq!(b.build_save_section(&sim).unwrap().vehicles[0].trunk_items.len(), most - 1);
 }
 
 #[test]

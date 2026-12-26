@@ -922,6 +922,15 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
         if let Some(mut share) = world.get_resource_mut::<crate::coop_vehicles::CoopVehicles>() {
             share.before_save(&mut sim);
         }
+        // Before the player is written: what a trunk cannot keep in a save goes to them.
+        let owed = world.get_resource::<crate::coop_vehicles::CoopVehicles>().map(|c| c.unanswered_takes()).unwrap_or_default();
+        let spilled = world.get_resource::<crate::codemod_p2d::Phase2dBridge>().map(|b| b.spill_trunks(&mut sim, &owed)).unwrap_or_default();
+        for line in spilled {
+            info!("save: {line}");
+            if let Some(mut c) = world.get_resource_mut::<crate::corner_messages::CornerMessages>() {
+                c.push(line.into());
+            }
+        }
         let mut st = world.resource_mut::<ScriptState>();
         let rt = st.rt.as_mut().ok_or("the scripts are not running")?;
         // The extender's SaveGame event, with the save's name [documented: NVSE Event
@@ -992,15 +1001,7 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
     // A co-op guest's are its own game's, as the world around them is.
     let objects = match world.get_resource::<SoloBase>().and_then(|s| s.0.as_deref()) {
         Some(solo) => solo.objects.clone(),
-        None => {
-            let owed = world.get_resource::<crate::coop_vehicles::CoopVehicles>().map(|c| c.unanswered_takes()).unwrap_or_default();
-            if let Some(name) = world.get_resource::<crate::codemod_p2d::Phase2dBridge>()
-                .and_then(|bridge| bridge.overfull_trunk(world.resource::<SimState>(), &owed))
-            {
-                return Err(format!("Reduce the {name} trunk to {} stacks", fnv_save::MAX_CODEMOD_TRUNK_ITEMS));
-            }
-            OwnedObjects::take(world)
-        }
+        None => OwnedObjects::take(world),
     };
     (body.codemod_vehicles_v1, body.surfaces_v1) = (objects.vehicles, objects.surfaces);
     let snapshot_ms = t0.elapsed().as_secs_f64() * 1e3;
