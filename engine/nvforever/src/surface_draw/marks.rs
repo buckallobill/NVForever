@@ -96,6 +96,70 @@ impl MaterialExtension for MarkExt {
 
 pub(super) fn plugin(app: &mut App) {
     app.add_plugins(MaterialPlugin::<MarkMaterial>::default());
+    app.add_systems(Update, warm_marks);
+}
+
+// [design] Keep these tiny stand-ins alive for the ID-only specialization queue.
+// No entity, mark, mod file or save state is created.
+struct Samples {
+    meshes: [Handle<Mesh>; 2],
+    materials: Vec<Handle<MarkMaterial>>,
+    queued: bool,
+}
+
+fn warm_marks(
+    launch: Option<Res<nvf_play::codemods::Launch>>,
+    cache: Option<ResMut<crate::codemod_gltf_pbr::CodemodAssetCache>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<MarkMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    room: Res<super::Room>,
+    (mut samples, mut wanted): (Local<Option<Samples>>, Local<bool>),
+) {
+    if samples.as_ref().is_some_and(|s| s.queued) {
+        return;
+    }
+    if let Some(launch) = launch.filter(|l| l.is_changed()) {
+        *wanted = launch.uses_surface_materials();
+    }
+    let Some(mut cache) = cache.filter(|_| *wanted) else { return };
+    // Not before the first model of a mod is there: the shaders depend on how the player's view
+    // is drawn, and the main menu's can differ from the game's.
+    if cache.entries.is_empty() {
+        return;
+    }
+    let Some(queue) = cache.bypass_change_detection().prewarm.as_mut() else { return };
+    let set = samples.get_or_insert_with(|| {
+        if room.get() == 0 {
+            room.set(super::Room::ASKED);
+        }
+        let pixel = images.add(Image::default());
+        let mut variants = Vec::new();
+        for relief in [false, true] {
+            for orm in [false, true] {
+                variants.push(materials.add(material(pixel.clone(), relief.then(|| pixel.clone()), orm.then(|| pixel.clone()))));
+            }
+        }
+        Samples { meshes: [false, true].map(|skin| meshes.add(sample_mesh(skin))), materials: variants, queued: false }
+    });
+    let ids: Vec<_> = set.materials.iter().map(|m| m.id().untyped()).collect();
+    set.queued = queue.marks(set.meshes.each_ref().map(Handle::id), &ids);
+}
+
+/// The vertex layout of a non-painted patch. Painted ink uses the underlying part's shader.
+fn sample_mesh(skin: bool) -> Mesh {
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0; 3]; 3])
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 0.0, 1.0]; 3])
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, vec![[1.0; 4]; 3])
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0; 2]; 3])
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, vec![[1.0; 2]; 3])
+        .with_inserted_indices(Indices::U32(vec![0, 1, 2]));
+    if skin {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_INDEX, VertexAttributeValues::Uint16x4(vec![[0; 4]; 3]));
+        mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, vec![[1.0, 0.0, 0.0, 0.0]; 3]);
+    }
+    mesh
 }
 
 pub(super) fn material(sheet: Handle<Image>, relief: Option<Handle<Image>>, orm: Option<Handle<Image>>) -> MarkMaterial {
@@ -222,6 +286,21 @@ mod tests {
 
     fn of(mark: &Mark, rest: Mat4, lift: f32) -> Option<Mesh> {
         patch(&sheet(8), rest, &Art::from(mark), std::iter::once(mark), lift)
+    }
+
+    #[test]
+    fn warm_layouts_match_real_marks_with_and_without_joints() {
+        for skin in [false, true] {
+            let mut part = sheet(3);
+            if !skin {
+                part.remove_attribute(Mesh::ATTRIBUTE_JOINT_INDEX);
+                part.remove_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT);
+            }
+            let m = mark(1.5, 1.5, 1.0);
+            let real = patch(&part, Mat4::IDENTITY, &Art::from(&m), std::iter::once(&m), 0.0).unwrap();
+            let layout = |mesh: &Mesh| mesh.attributes().map(|(a, _)| (a.id, a.format)).collect::<Vec<_>>();
+            assert_eq!(layout(&sample_mesh(skin)), layout(&real));
+        }
     }
 
     #[test]

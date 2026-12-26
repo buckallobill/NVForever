@@ -48,6 +48,21 @@ impl Requests {
         }
     }
 
+    /// Admit the complete set together. Retry next frame if ordinary models filled the queue.
+    pub(crate) fn marks(&mut self, layouts: [AssetId<Mesh>; 2], materials: &[UntypedAssetId]) -> bool {
+        if CAPACITY - self.0.len() < 3 * materials.len() {
+            return false;
+        }
+        let [plain, skin] = layouts;
+        for &material in materials {
+            // The first frame of a skin may not yet have previous joint matrices.
+            for (mesh, skinned) in [(plain, false), (skin, false), (skin, true)] {
+                self.0.push_back(Request { mesh, material, skinned, attempts: 0 });
+            }
+        }
+        true
+    }
+
     fn discard_evicted(&mut self, meshes: &Assets<Mesh>) {
         // Code-mod meshes retain MAIN_WORLD usage while upload is pending.
         self.0.retain(|r| meshes.contains(r.mesh));
@@ -155,6 +170,21 @@ mod tests {
             }],
             children: vec![],
         }
+    }
+
+    #[test]
+    fn mark_requests_cover_both_skin_states_and_wait_for_room_as_a_group() {
+        let mut meshes = Assets::<Mesh>::default();
+        let ids = [0, 1].map(|_| meshes.add(Mesh::from(Cuboid::default())).id());
+        let material = Handle::<StandardMaterial>::default().id().untyped();
+        let mut queue = Requests::default();
+        queue.add(&vec![node(); CAPACITY - 2]);
+        assert!(!queue.marks(ids, &[material]));
+        assert_eq!(queue.0.len(), CAPACITY - 2);
+        queue.0.clear();
+        assert!(queue.marks(ids, &[material]));
+        let keys: Vec<_> = queue.0.iter().map(|r| (r.mesh, r.skinned)).collect();
+        assert_eq!(keys, [(ids[0], false), (ids[1], false), (ids[1], true)]);
     }
 
     #[test]

@@ -489,6 +489,11 @@ impl Launch {
         self.plan.order.iter().any(|id| self.discovery.packages[id].manifest.permissions.contains("render.rtt"))
     }
 
+    /// Only selected packages can ask for a surface mark.
+    pub fn uses_surface_materials(&self) -> bool {
+        self.plan.order.iter().any(|id| self.discovery.packages[id].manifest.permissions.contains("render.material"))
+    }
+
     /// Load order and frame budget when the plan includes a visual guest.
     pub fn visual_plan(&self) -> Option<(&[String], Duration)> {
         // Developer mode may switch a visual mod on later (#8186).
