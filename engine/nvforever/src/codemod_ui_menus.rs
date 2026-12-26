@@ -258,6 +258,9 @@ pub struct CodemodUiMenusState {
     used_preview_slots: [bool; MAX_GLOBAL_PREVIEW_3D],
     icon_cache: BTreeMap<(String, String), Handle<Image>>,
     focused: Option<FocusTarget>,
+    /// The controller rests on the focused text field: its directions move on, and South
+    /// starts to edit.
+    pad_rests: bool,
     grid_drag: Option<GridDragState>,
     orbit_drag: Option<PreviewOrbitDrag>,
     slider_drag: Option<SliderDragState>,
@@ -3662,6 +3665,7 @@ fn ui_menus_keyboard_gamepad_system(
             if let Some(widget_id) = panel.first_hud_text_input() {
                 panel.dirty = true;
                 state.focused = Some(FocusTarget { owner: panel_key.0.clone(), token: panel_key.1, widget_id, grid_slot: 0 });
+                state.pad_rests = false;
             }
             return;
         }
@@ -3750,11 +3754,13 @@ fn ui_menus_keyboard_gamepad_system(
 
     // Drop stale focus if its panel is hidden or its widget is not visible in the active tab.
     if let Some(ref f) = state.focused {
+        // Under a menu that opened over it, a field is not for typing.
+        let covered = state.panels.get(&panel_key).is_some_and(|p| p.spec.modal) && (&f.owner, f.token) != (&panel_key.0, panel_key.1);
         let still_visible = state
             .panels
             .get(&(f.owner.clone(), f.token))
             .is_some_and(|p| {
-                p.visible
+                !covered && p.visible
                     && p.widgets
                         .get(&f.widget_id)
                         .is_some_and(|w| p.is_widget_visible_in_tab(w))
@@ -3777,6 +3783,7 @@ fn ui_menus_keyboard_gamepad_system(
         state.focused = (!editing).then(|| FocusTarget {
             owner: panel_key.0.clone(), token: panel_key.1, widget_id: "hex_input".into(), grid_slot: 0,
         });
+        state.pad_rests = false;
         state.panels.get_mut(&panel_key).unwrap().dirty = true;
         key_events.clear();
         return;
@@ -3787,6 +3794,15 @@ fn ui_menus_keyboard_gamepad_system(
 
     if focused_is_text {
         let focus = state.focused.clone().unwrap();
+        let pad_form = focus.owner == panel_key.0 && focus.token == panel_key.1
+            && state.panels.get(&panel_key).is_some_and(|p| p.spec.modal);
+        if pad_form && pad_south && state.pad_rests {
+            state.pad_rests = false;
+            key_events.clear();
+            return;
+        }
+        let pad_edits = pad_form && !state.pad_rests;
+        let pad_done = pad_edits && (pad_south || gamepads.iter().any(|g| g.just_pressed(GamepadButton::West)));
         let mut submitted = false;
         let mut changed_text: Option<String> = None;
         for ev in key_events.read() {
@@ -3827,9 +3843,7 @@ fn ui_menus_keyboard_gamepad_system(
             }
         }
         // Edit the last character and reuse the keyboard's event path [design].
-        if (pad_left || pad_right || pad_up || pad_down || pad_south)
-            && focus.owner == panel_key.0 && focus.token == panel_key.1
-        {
+        if (pad_left || pad_right || pad_up || pad_down || pad_south) && pad_edits {
             if let Some(panel) = state.panels.get_mut(&panel_key).filter(|p| p.spec.modal) {
                 if let Some(UiWidgetKind::TextInput(ti)) = panel.widgets.get_mut(&focus.widget_id).map(|w| &mut w.kind) {
                     let old = ti.text.clone();
@@ -3876,7 +3890,12 @@ fn ui_menus_keyboard_gamepad_system(
                 );
             }
         }
-        if !keys.just_pressed(KeyCode::Tab) {
+        // South and West end the controller's editing: it can move on through the form.
+        if pad_done {
+            state.pad_rests = true;
+        }
+        let moves_on = keys.just_pressed(KeyCode::Tab) || (pad_form && !pad_edits && (pad_up || pad_down));
+        if !moves_on && !pad_done {
             return;
         }
         if state
@@ -3888,6 +3907,9 @@ fn ui_menus_keyboard_gamepad_system(
             if let Some(panel) = state.panels.get_mut(&panel_key) {
                 panel.dirty = true;
             }
+            return;
+        }
+        if !moves_on {
             return;
         }
     } else {
@@ -4026,6 +4048,7 @@ fn ui_menus_keyboard_gamepad_system(
                 widget_id: focusables[next_idx].clone(),
                 grid_slot: 0,
             });
+            state.pad_rests = pad_up || pad_down;
             if let Some(panel) = state.panels.get_mut(&panel_key) {
                 panel.dirty = true;
             }
@@ -4675,6 +4698,27 @@ mod tests {
         assert!(events.iter().any(|e| e.kind == UiMenuEventKind::TextChanged && e.text_value == "BA"));
         assert!(events.iter().any(|e| e.kind == UiMenuEventKind::TextSubmitted && e.text_value == "B"));
         assert_eq!(events.last().unwrap().kind, UiMenuEventKind::PanelClosed);
+    }
+
+    #[test]
+    fn the_pad_moves_through_a_form_of_two_fields() {
+        use GamepadButton::*;
+        let mut state = CodemodUiMenusState::default();
+        state.focus_text_input_for_test();
+        state.focused = None;
+        let panel = state.panels.values_mut().next().unwrap();
+        let mut second = panel.widgets["text"].clone();
+        second.widget_id = "text2".into();
+        panel.widgets.insert(second.widget_id.clone(), second);
+        // To the first field, edit it, submit, on to the second, edit it and leave it with X.
+        let events = pad_panel(state, &[DPadDown, DPadRight, South, DPadRight, South, DPadDown, South, DPadRight, West, DPadDown, South, DPadRight]);
+        let seen: Vec<_> = events.iter().map(|e| (e.widget_id.as_str(), e.kind, e.text_value.as_str())).collect();
+        assert_eq!(seen, [
+            ("text", UiMenuEventKind::TextChanged, "A"),
+            ("text", UiMenuEventKind::TextSubmitted, "A"),
+            ("text2", UiMenuEventKind::TextChanged, "A"),
+            ("text", UiMenuEventKind::TextChanged, "AA"),
+        ]);
     }
 
     #[test]
