@@ -13,7 +13,8 @@
 //!   host's actors there where the host's AI has them (`Residents::simulated_undrawn`,
 //!   sent on the actor stream as the drawn ones are, `share_npcs`).
 //!
-//! A guest in the host's drawn cells adds nothing. Doors and fast travel move only the
+//! A guest near the edge of the host's drawn cells can see into undrawn cells.
+//! Doors and fast travel move only the
 //! one who uses them; a script moving the host's player takes everyone (`leash`).
 
 use super::*;
@@ -78,11 +79,10 @@ pub(super) fn coop_areas(
             }
             Place::Exterior(w) => {
                 let same_world = here == s.place && w == world.world && streamer.interior.is_none();
-                // In the host's drawn cells: simulated there already.
-                if same_world && streamer.loaded.contains_key(&centre) {
-                    continue;
-                }
-                let around: BTreeSet<_> = exterior_cells_within_reach(s.feet, super::replication::REACH)
+                // Even a guest standing in a drawn cell can see across its edge.
+                let drawn = same_world && streamer.loaded.contains_key(&centre);
+                let reach = if drawn { super::HIDE_REACH } else { super::replication::REACH };
+                let around: BTreeSet<_> = exterior_cells_within_reach(s.feet, reach)
                     .into_iter()
                     .filter(|c| !same_world || !streamer.loaded.contains_key(c))
                     .collect();
@@ -90,6 +90,10 @@ pub(super) fn coop_areas(
                     continue;
                 }
                 areas.push(fnv_ai::LoadedArea { space: Space::World(w), cells: around });
+                if drawn {
+                    // Still in the host's area: nothing new for its scripts or the log.
+                    continue;
+                }
                 if let Some(c) = game.world.placed.world_grid.get(&FormId(w)).and_then(|g| g.get(&centre)) {
                     cells.insert(*c);
                 }
