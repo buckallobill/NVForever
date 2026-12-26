@@ -1739,6 +1739,7 @@ impl PhysWorld {
         {
             let _span = tracing::info_span!("phys::grip_buoy").entered();
             self.drive_grip();
+            self.drive_steering();
             self.drive_mod_grabs();
             self.drive_vehicles();
             self.drive_vehicle_joints();

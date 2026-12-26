@@ -161,6 +161,8 @@ pub struct Ragdolls {
     /// just after they died were set at rest knelt upright, "after 0.0 s of physics",
     /// otherwise) [observed: buckallobill, in game, FNV 1.4.0.525].
     pub falling: HashSet<u32>,
+    /// NPC ragdolls that belong to a live knockout, including ones set aside.
+    pub(crate) knocked: HashSet<u32>,
     /// The dead a script moved, and where to, until [`move_bodies`] has taken them there.
     pub(crate) moved: Vec<(u32, [f32; 3])>,
     /// Those [`move_bodies`] took along this frame: [`start`] leaves them until the next,
@@ -406,8 +408,8 @@ pub struct Corpse {
     pub(crate) body_of: Vec<Option<usize>>,
     /// The ragdoll is in the physics world.
     pub live: bool,
-    /// It died in sight here and its ragdoll took the pose as it was (`deaths.rs`): a co-op
-    /// guest keeps its own fall, not the host's resting pose (`coop::replication`).
+    /// It died in sight here (`deaths.rs`): a co-op guest moves it to where the host's lies
+    /// only while nobody here sees it (`coop::replication::corpses_in`).
     pub fell_here: bool,
     /// The velocity its bodies start with (game units a second, game space): a knockdown's
     /// shove (`knockouts.rs`); used once.
@@ -509,6 +511,12 @@ impl Corpse {
     /// Per ragdoll body, its bone's index in the skeleton (`crate::dismember` cuts by it).
     pub fn body_bones(&self) -> &[usize] {
         &self.bones
+    }
+
+    /// One of `n` ragdoll bodies, not in the physics world.
+    #[cfg(test)]
+    pub(crate) fn with_bones(n: usize) -> Corpse {
+        Corpse { bones: vec![0; n], ..Default::default() }
     }
 
     /// Its ragdoll is not built again, and it is shown dead without it: it fell through the
@@ -997,7 +1005,7 @@ pub(crate) fn pose(
     mut ragdolls: ResMut<Ragdolls>,
     mut corpses: Query<(AnyRig, &mut Corpse, &InheritedVisibility)>,
     globals: Query<&GlobalTransform>,
-    (mut transforms, living): (Query<&mut Transform>, Option<Res<crate::codemod_rig::PoweredRigs>>),
+    (mut transforms, living, script): (Query<&mut Transform>, Option<Res<crate::codemod_rig::PoweredRigs>>, Option<Res<nvf_play::script::ScriptState>>),
 ) {
     // The physics time stepped since the last frame: none while a menu or a message box
     // holds the world. Counting the frame's time instead, a body killed just before a
@@ -1315,6 +1323,21 @@ pub(crate) fn pose(
         }
         phys.world.set_ragdoll_aside(id);
     }
+    // After setting bodies aside, even if the visual went away on the very frame it rose.
+    if let Some(rt) = script.as_deref().and_then(|s| s.rt.as_ref()) {
+        let Ragdolls { knocked, rest, falling, .. } = &mut *ragdolls;
+        knocked.retain(|&id| {
+            if rt.game.is_dead(FormId(id)) {
+                return false; // The corpse keeps its pose.
+            }
+            if rt.game.knockout(FormId(id)).is_some_and(|k| k.lying()) {
+                return true;
+            }
+            rest.remove(&id);
+            falling.remove(&id);
+            false
+        });
+    }
     ragdolls.shoved_at_rest.clear();
     ragdolls.shoved.clear();
 }
@@ -1612,6 +1635,46 @@ pub(crate) mod tests {
     fn run_start(world: &mut World) {
         use bevy::ecs::system::RunSystemOnce;
         world.run_system_once(start).expect("start runs");
+    }
+
+    #[test]
+    fn an_undrawn_knockout_loses_its_pose_on_recovery_but_not_on_death() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_game::unconscious::{Cause, KnockOut};
+        use nvf_play::script::ScriptState;
+        let (mut world, actor) = killed(false, false, false);
+        let mut script = ScriptState::over_plugins(&[]);
+        let id = FormId(KILLED);
+        script.rt.as_mut().unwrap().game.extra.entry(id).or_default().knocked_out = Some(KnockOut {
+            cause: Cause::KnockedDown, at: 0.0, facing_up: None, left_up: None, held: false, rising: None, pushed: false, shove: None,
+        });
+        world.insert_resource(script);
+        world.init_resource::<Time>();
+        world.init_resource::<Time<Virtual>>();
+        world.resource_mut::<Ragdolls>().knocked.insert(KILLED);
+        run_start(&mut world);
+        world.despawn(actor);
+        world.run_system_once(pose).unwrap();
+        let bodies = world.resource::<Ragdolls>();
+        assert!(bodies.rest.contains_key(&KILLED) && bodies.falling.contains(&KILLED));
+        // A second body died before its knockout ended.
+        let dead = KILLED + 1;
+        let mut bodies = world.resource_mut::<Ragdolls>();
+        bodies.knocked.insert(dead);
+        bodies.rest.insert(dead, vec![Some(Iso::IDENTITY)]);
+        // A settled one whose knockout timed out completely while away.
+        let recovered = KILLED + 2;
+        bodies.knocked.insert(recovered);
+        bodies.rest.insert(recovered, vec![Some(Iso::IDENTITY)]);
+        let mut script = world.resource_mut::<ScriptState>();
+        let game = &mut script.rt.as_mut().unwrap().game;
+        game.extra.entry(FormId(dead)).or_default().dead = true;
+        game.extra.get_mut(&id).unwrap().knocked_out.as_mut().unwrap().rising = Some(2.0);
+        world.run_system_once(pose).unwrap();
+        let bodies = world.resource::<Ragdolls>();
+        assert!(!bodies.rest.contains_key(&KILLED) && !bodies.falling.contains(&KILLED));
+        assert!(!bodies.rest.contains_key(&recovered));
+        assert!(bodies.rest.contains_key(&dead) && bodies.knocked.is_empty());
     }
 
     /// Its root's up axis (game z: the actor's root is in game space) after `start`.
