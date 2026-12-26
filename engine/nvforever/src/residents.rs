@@ -524,7 +524,7 @@ const RISE_MAX: f32 = 2.0 * CATCH_UP_MAX;
 /// told so. One that lay still is told of once a second and drawn up to 0.6 s behind: somebody
 /// dragged 124 units was drawn where they had stood for the first half second of getting up
 /// [observed in NVForever, 2026-12-25].
-fn rises_at(laid: [f32; 3], host: [f32; 3], left: f32) -> Option<[f32; 3]> {
+pub(crate) fn rises_at(laid: [f32; 3], host: [f32; 3], left: f32) -> Option<[f32; 3]> {
     let near = (laid[0] - host[0]).hypot(laid[1] - host[1]) <= RISE_MAX
         && !crate::knockouts::another_level(laid[2], host[2]);
     (left >= 1.0 || near).then(|| std::array::from_fn(|i| host[i] + (laid[i] - host[i]) * left))

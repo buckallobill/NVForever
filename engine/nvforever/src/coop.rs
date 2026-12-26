@@ -3662,7 +3662,7 @@ fn draw(
     mut holds: Query<&mut WeaponHold>,
     dressed: Query<(Option<&PuppetEquipment>, Has<Puppet>)>,
     (mut fighters, mut attacks, main_menu, mut shots, mut fired, combat): (ResMut<Fighters>, MessageWriter<PlayAttack>, Option<Res<nvf_play::main_menu::MainMenu>>, MessageWriter<PuppetShot>, MessageWriter<nvf_play::combat::ShotFired>, Option<Res<nvf_play::combat::Combat>>),
-    (sfx, listener, mut sounds, lying, seats, arm, second): (Option<Res<Sfx>>, Option<Res<Player>>, MessageWriter<PlaySound>, Query<(), Or<(With<Dying>, With<crate::ragdoll::Corpse>)>>, Query<(Has<crate::furniture::SitOn>, Has<crate::furniture::OnFurniture>, Has<crate::furniture::GetUp>)>, Option<Res<nvf_play::armwrestle_coop::ArmBodies>>, Option<Res<SecondListener>>),
+    (sfx, listener, mut sounds, lying, seats, arm, second, phys): (Option<Res<Sfx>>, Option<Res<Player>>, MessageWriter<PlaySound>, Query<Option<&crate::knockouts::KnockedOut>, Or<(With<Dying>, With<crate::ragdoll::Corpse>)>>, Query<(Has<crate::furniture::SitOn>, Has<crate::furniture::OnFurniture>, Has<crate::furniture::GetUp>)>, Option<Res<nvf_play::armwrestle_coop::ArmBodies>>, Option<Res<SecondListener>>, Option<Res<nvf_play::phys::PhysState>>),
 ) {
     let (Ok(world_root), Some(loc)) = (root.single(), loc) else { return };
     if at_main_menu(main_menu.as_deref()) {
@@ -3694,6 +3694,7 @@ fn draw(
     let here = place_of(&loc);
     let dt = time.delta_secs().min(0.1);
     let mut stats = crate::actors::ActorStats::default();
+    let careful = phys.as_deref().is_some_and(|p| p.world.careful_falls());
     for (&id, p) in coop.peers.iter_mut() {
         if p.failed {
             continue;
@@ -3741,7 +3742,18 @@ fn draw(
         // A player a mod poses (riding, driving) is carried, not walking or falling: its copy
         // takes the pose, not locomotion legs ([`crate::rider_pose`]).
         let riding = newest.more & net::more_flag::RIDING != 0 && p.rider.as_deref().and_then(|b| b.sample(now - DELAY, now)).is_some_and(|pose| pose.controls_legs());
-        let who = Who { reference, base, creature: false, scale: 1.0, strafe: true, air: newest.has(flag::AIR) && !riding, jumped: false, at_once: false, lying: false };
+        // With code mods, one knocked down stays where its body fell here and gets up on the way
+        // to where its own game has it, as a guest's copies of the host's NPCs do.
+        let ko = p.root.filter(|_| careful).and_then(|e| lying.get(e).ok().flatten());
+        let (feet, yaw) = match ko.and_then(|k| k.rising(now)) {
+            Some((at, heading, left)) => {
+                let laid = Transform::from_translation(Vec3::from_array(at)).with_rotation(Quat::from_rotation_z(-heading));
+                let t = revive::from_lay(laid, feet, yaw, left);
+                (crate::residents::rises_at(at, feet, left).unwrap_or(feet), crate::nav::tr_heading(&t))
+            }
+            None => (feet, yaw),
+        };
+        let who = Who { reference, base, creature: false, scale: 1.0, strafe: true, air: newest.has(flag::AIR) && !riding, jumped: false, at_once: false, lying: ko.is_some_and(|k| k.stays_put()) };
         let sim_world = sim.as_deref().map(|s| &s.world);
         if moving != p.was_moving {
             p.was_moving = moving;

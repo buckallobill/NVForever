@@ -154,7 +154,7 @@ fn revive_pose(laid: Transform, relative: Option<(Quat, Vec3)>, feet: [f32; 3], 
 /// way from there to its player, who stands at `feet` turned `yaw`. The place itself is kept,
 /// not its way from the player's: that one's told place can change as they get up (they fell
 /// elsewhere than their body came to lie), and the body went along with it.
-fn from_lay(laid: Transform, feet: [f32; 3], yaw: f32, k: f32) -> Transform {
+pub(super) fn from_lay(laid: Transform, feet: [f32; 3], yaw: f32, k: f32) -> Transform {
     Transform {
         translation: Vec3::from_array(feet).lerp(laid.translation, k),
         rotation: Quat::from_rotation_z(-yaw).slerp(laid.rotation, k).normalize(),
@@ -426,6 +426,21 @@ mod tests {
             assert!(last - k < 0.1, "no step larger than a tenth in 0.05 s");
             last = k;
         }
+    }
+
+    #[test]
+    fn a_thrown_puppet_closes_a_body_length_during_the_rise() {
+        let laid = Transform::from_xyz(0.0, 0.0, 5.0).with_rotation(Quat::from_rotation_z(3.12));
+        let mut prev = laid;
+        for i in 0..=120 {
+            let t = from_lay(laid, [119.0, 0.0, 9.0], 3.12, gap_left(i as f32 / 60.0, 2.0));
+            if i <= 48 { assert_eq!(t.translation, laid.translation); }
+            assert!(t.translation.x >= prev.translation.x);
+            assert!(t.translation.distance(prev.translation) < 2.6);
+            assert!(t.rotation.angle_between(prev.rotation) < 0.01);
+            prev = t;
+        }
+        assert_eq!(prev.translation, Vec3::new(119.0, 0.0, 9.0));
     }
 
     /// A player's told place changes as they get up: the puppet stays where it was laid,
