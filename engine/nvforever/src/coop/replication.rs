@@ -1555,6 +1555,19 @@ fn note_attacks(seen: &mut HashMap<u32, (u8, f32)>, npcs: &[NpcState], now: f32)
     seen.retain(|r, _| here.contains(r));
 }
 
+/// A delayed appearance update must not put a just-taken unit back
+/// into the inventory picture before the companion exchange reads it.
+fn protect_inventory(sim: &nvf_play::sim::SimState, open: Option<FormId>, change: &mut Change) {
+    let actor = FormId(change.reference);
+    if open != Some(actor) {
+        return;
+    }
+    if let Value::Look { worn, .. } = &mut change.value {
+        let inv = sim.world.peek(actor).and_then(|s| s.inventory.as_ref());
+        worn.retain(|&id| inv.is_some_and(|i| i.count(FormId(id)) > 0));
+    }
+}
+
 /// A round's snapshot lag (ms) for the perf line: the (here - host) clock difference over
 /// the lowest seen (`floor`), which it lowers. A host started again resets `floor`
 /// (`Event::RelReset`).
@@ -1620,7 +1633,11 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
             }
             Event::Reliable { item, .. } => {
                 if let Some(changes) = repl::unpack_changes(&item) {
-                    for c in changes {
+                    for mut c in changes {
+                        if matches!(c.value, Value::Look { .. }) {
+                            let open = script.as_deref().and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.coop_view.inventory_actor);
+                            protect_inventory(sim, open, &mut c);
+                        }
                         if local_clone_ref(&sim.world, c.reference) && !takes_retired_number(&sim.world, &c) {
                             continue;
                         }
@@ -5280,6 +5297,10 @@ mod tests {
         // A living actor's Look still adds and equips the worn item.
         assert_eq!(guest.world.item_count(alive, armor).unwrap(), 0);
         let live_look = Change { reference: alive.0, value: Value::Look { base: bare_base.0, level: 5, all_levels: false, rolls: 1, worn: vec![armor.0] } };
+        let mut pending = live_look.clone();
+        super::protect_inventory(&guest, Some(alive), &mut pending);
+        super::apply(&mut guest, &mut slow, &pending, None, &mut commands, false);
+        assert_eq!(guest.world.item_count(alive, armor).unwrap(), 0, "a pending take stays visible to the exchange");
         assert!(super::apply(&mut guest, &mut slow, &live_look, None, &mut commands, false));
         assert_eq!(guest.world.item_count(alive, armor).unwrap(), 1);
         assert_eq!(guest.world.equipment(alive), Some(vec![armor]));
