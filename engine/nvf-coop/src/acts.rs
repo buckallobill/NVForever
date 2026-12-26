@@ -13,14 +13,14 @@
 //! - [`Receiver`]: each act once. The packets are unreliable and each goes
 //!   [`crate::net::COPIES`] times.
 //! - [`check`]: the host's check on a guest's packet. A guest tells only its own player's
-//!   attacks; the NPCs are the host's.
+//!   attacks, limp and knockdowns. Player knockdowns travel separately on feature 5983.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::guard::Rate;
 use crate::item_use::{newer, RESYNC};
-use crate::net::{attack, COPIES};
+use crate::net::{attack, Place, COPIES, MAX_GUESTS};
 use crate::repl::PoseBone;
 
 /// Whose act it is.
@@ -171,6 +171,21 @@ pub enum What {
     /// Where its knocked-down body is now, falling or at rest; told as it gets up too, where
     /// it got up from. Whether it lies is its pose's to say.
     Lies(Lie),
+    /// The player's own knockdown. A further shove is applied at the pelvis.
+    PlayerThrow { place: Place, again: bool, velocity: [i16; 3] },
+    /// For a player first seen lying, or out of sight.
+    PlayerRest { place: Place, lie: Lie },
+}
+
+/// [design] Well above a duel's throw, finite even for an unbounded script push.
+pub const PUSH_MAX: i16 = 4096;
+
+pub fn player_throw(place: Place, again: bool, v: [f32; 3]) -> Option<What> {
+    if !v.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    let velocity = v.map(|x| (x.round() as i16).clamp(-PUSH_MAX, PUSH_MAX));
+    (velocity != [0; 3]).then_some(What::PlayerThrow { place, again, velocity })
 }
 
 /// A knockdown's velocity as an act: whole units, held within what the wire carries (a
@@ -198,6 +213,8 @@ impl What {
             What::Dies { .. } => 6,
             What::Thrown { .. } => 7,
             What::Lies(_) => 8,
+            What::PlayerThrow { .. } => 9,
+            What::PlayerRest { .. } => 10,
         }
     }
 
@@ -209,6 +226,8 @@ impl What {
             What::Dies { .. } => 19,
             What::Thrown { .. } => 6,
             What::Lies(_) => Lie::LEN,
+            What::PlayerThrow { .. } => 12,
+            What::PlayerRest { .. } => 5 + Lie::LEN,
         }
     }
 }
@@ -219,6 +238,21 @@ pub struct Act {
     pub who: Who,
     pub count: u16,
     pub what: What,
+}
+
+impl Act {
+    pub(crate) fn player_fall(&self) -> bool {
+        matches!(self.what, What::PlayerThrow { .. } | What::PlayerRest { .. })
+    }
+
+    fn valid_fall(&self) -> bool {
+        matches!(self.who, Who::Player(p) if usize::from(p) <= MAX_GUESTS)
+            && match self.what {
+                What::PlayerThrow { velocity, .. } => velocity != [0; 3] && velocity.iter().all(|v| (-PUSH_MAX..=PUSH_MAX).contains(v)),
+                What::PlayerRest { lie, .. } => lie.at_rest && lie.valid(),
+                _ => false,
+            }
+    }
 }
 
 /// Acts in one packet at most [design].
@@ -289,6 +323,23 @@ pub fn encode(acts: &[Act]) -> Option<Vec<u8>> {
             What::Thrown { velocity } => b.extend(velocity.iter().flat_map(|v| v.to_le_bytes())),
             What::Lies(lie) if !lie.valid() => return None,
             What::Lies(lie) => lie.write(&mut b),
+            What::PlayerThrow { place, .. } | What::PlayerRest { place, .. } => {
+                if acts.len() != 1 || !a.valid_fall() {
+                    return None;
+                }
+                let (kind, form) = match place {
+                    Place::Interior(f) => (0, f),
+                    Place::Exterior(f) => (1, f),
+                };
+                b.push(kind);
+                b.extend_from_slice(&form.to_le_bytes());
+                if let What::PlayerThrow { again, velocity, .. } = a.what {
+                    b.push(u8::from(again));
+                    b.extend(velocity.iter().flat_map(|v| v.to_le_bytes()));
+                } else if let What::PlayerRest { lie, .. } = a.what {
+                    lie.write(&mut b);
+                }
+            }
         }
         b[at + 1] = (b.len() - at - 2) as u8;
     }
@@ -308,7 +359,7 @@ pub fn decode(b: &[u8]) -> Option<Vec<Act>> {
         let (&[tag, len], rest) = b.split_first_chunk::<2>()?;
         let (body, rest) = rest.split_at_checked(usize::from(len))?;
         b = rest;
-        if !matches!(tag, 1..=8) {
+        if !matches!(tag, 1..=10) {
             continue;
         }
         let (&[class, i0, i1, i2, i3, c0, c1], what) = body.split_first_chunk::<7>()?;
@@ -335,18 +386,36 @@ pub fn decode(b: &[u8]) -> Option<Vec<Act>> {
             }
             (7, &[x0, x1, y0, y1, z0, z1]) => What::Thrown { velocity: [[x0, x1], [y0, y1], [z0, z1]].map(i16::from_le_bytes) },
             (8, lie) => What::Lies(Lie::read(lie.try_into().ok()?)?),
+            (9 | 10, bytes) if n == 1 => {
+                let (&[kind, f0, f1, f2, f3], rest) = bytes.split_first_chunk::<5>()?;
+                let form = u32::from_le_bytes([f0, f1, f2, f3]);
+                let place = match kind {
+                    0 => Place::Interior(form),
+                    1 => Place::Exterior(form),
+                    _ => return None,
+                };
+                match (tag, rest) {
+                    (9, &[again @ (0 | 1), x0, x1, y0, y1, z0, z1]) => What::PlayerThrow { place, again: again == 1, velocity: [[x0, x1], [y0, y1], [z0, z1]].map(i16::from_le_bytes) },
+                    (10, lie) => What::PlayerRest { place, lie: Lie::read(lie.try_into().ok()?)? },
+                    _ => return None,
+                }
+            }
             _ => return None,
         };
-        acts.push(Act { who, count: u16::from_le_bytes([c0, c1]), what });
+        let a = Act { who, count: u16::from_le_bytes([c0, c1]), what };
+        if a.player_fall() && !a.valid_fall() {
+            return None;
+        }
+        acts.push(a);
     }
     b.is_empty().then_some(acts)
 }
 
-/// The host's check on a guest's packet: its own player's attacks and whether it limps, and
+/// The host's check on a guest's packet: its own player's attacks, limp or fall, and
 /// nothing else (its reloads are counted in its state, which says too whether it swims or is
 /// in the air; how a hit staggers it is the host's to say).
 pub fn check(sender: u8, acts: &[Act]) -> bool {
-    acts.iter().all(|a| a.who == Who::Player(sender) && matches!(a.what, What::Attack(_) | What::Limps { .. }))
+    acts.iter().all(|a| a.who == Who::Player(sender) && (matches!(a.what, What::Attack(_) | What::Limps { .. }) || (acts.len() == 1 && a.valid_fall())))
 }
 
 /// A state heard again this long after is no copy of the packet before [design: half the
@@ -365,17 +434,23 @@ pub struct Receiver {
 
 impl Receiver {
     /// The acts not heard before: newer than the newest heard of that actor and tag, or the
-    /// first in [`RESYNC`] (an actor's counts start again with its game). A state told again
+    /// first in [`RESYNC`] except for player falls, counted until the player leaves.
+    /// A state told again
     /// ([`What::Moves`], [`What::Limps`], [`What::Lies`] at rest) is taken too, that it still
     /// lasts being news, but not its copies.
     pub fn take(&mut self, mut acts: Vec<Act>, now: Instant) -> Vec<Act> {
         let quiet = |at: Instant| now.saturating_duration_since(at) >= RESYNC;
         if self.last.len() > KEPT {
-            self.last.retain(|_, (_, at)| !quiet(*at));
+            // Keep the bounded player fall counts until their player leaves. A
+            // delayed copy cannot become a new throw after a quiet spell.
+            self.last.retain(|&(who, tag), (_, at)| matches!((who, tag), (Who::Player(_), 9 | 10)) || !quiet(*at));
         }
         acts.retain(|a| {
             let key = (a.who, a.what.tag());
-            let new = self.last.get(&key).is_none_or(|&(last, at)| quiet(at) || newer(a.count, last) || (a.count == last && matches!(a.what, What::Moves { .. } | What::Limps { .. } | What::Lies(_)) && now.saturating_duration_since(at) >= TOLD_AGAIN));
+            let new = self.last.get(&key).is_none_or(|&(last, at)| {
+                newer(a.count, last) || (!a.player_fall() && quiet(at))
+                    || (a.count == last && matches!(a.what, What::Moves { .. } | What::Limps { .. } | What::Lies(_)) && now.saturating_duration_since(at) >= TOLD_AGAIN)
+            });
             if new {
                 self.last.insert(key, (a.count, now));
             }
@@ -639,6 +714,65 @@ mod tests {
             b[at] = v;
             assert!(decode(&b).is_none(), "at {at}");
         }
+    }
+
+    #[test]
+    fn player_falls_are_bounded_and_only_the_players_own() {
+        let place = Place::Exterior(12);
+        let push = |velocity| What::PlayerThrow { place, again: true, velocity };
+        let act = |what| Act { who: Who::Player(2), count: 9, what };
+        let rest = What::PlayerRest { place: Place::Interior(2), lie: Lie { at_rest: true, ..lie() } };
+        assert_eq!(player_throw(place, true, [1.0e9, -1.0e9, 75.6]), Some(push([PUSH_MAX, -PUSH_MAX, 76])));
+        assert_eq!(player_throw(place, false, [0.0; 3]), None);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(player_throw(place, false, [1.0, bad, 2.0]), None);
+            let mut bytes = encode(&[act(rest)]).unwrap();
+            bytes[1 + HEAD + 5..][..4].copy_from_slice(&bad.to_le_bytes());
+            assert!(decode(&bytes).is_none());
+        }
+        for a in [act(push([1, -2, 3])), act(rest)] {
+            let b = encode(&[a]).unwrap();
+            assert_eq!(decode(&b), Some(vec![a]));
+            assert_eq!(b.len(), 1 + HEAD + a.what.bytes());
+            assert!((0..b.len()).all(|end| decode(&b[..end]).is_none()));
+            assert!(decode(&[b.as_slice(), &[0]].concat()).is_none());
+            assert!(check(2, &[a]) && !check(1, &[a]) && !check(2, &[a, a]));
+            assert!(encode(&[a, a]).is_none());
+            for who in [Who::Npc(2), Who::Player(u8::MAX)] {
+                assert!(encode(&[Act { who, ..a }]).is_none());
+            }
+            for (at, value) in [(3, 0), (4, u8::MAX), (1 + HEAD, 2)] {
+                let mut bad = b.clone();
+                bad[at] = value;
+                assert!(decode(&bad).is_none());
+            }
+        }
+        let good = encode(&[act(push([1, 0, 0]))]).unwrap();
+        for v in [i16::MIN, -PUSH_MAX - 1, 0, PUSH_MAX + 1, i16::MAX] {
+            assert!(encode(&[act(push([v, 0, 0]))]).is_none());
+            let mut bad = good.clone();
+            bad[1 + HEAD + 6..][..2].copy_from_slice(&v.to_le_bytes());
+            assert!(decode(&bad).is_none());
+        }
+        let mut bad = good;
+        bad[1 + HEAD + 5] = 2;
+        assert!(decode(&bad).is_none());
+        assert!(encode(&[act(What::PlayerRest { place, lie: lie() })]).is_none());
+    }
+
+    #[test]
+    fn a_player_launch_and_push_are_each_taken_once_until_disconnect() {
+        let now = Instant::now();
+        let mut r = Receiver::default();
+        let launch = Act { who: Who::Player(1), count: u16::MAX, what: player_throw(Place::Interior(1), false, [5.0; 3]).unwrap() };
+        let push = Act { count: 0, what: player_throw(Place::Interior(1), true, [5.0; 3]).unwrap(), ..launch };
+        for a in [launch, push] {
+            assert_eq!(r.take(vec![a], now), [a]);
+            assert!(r.take(vec![a], now).is_empty());
+        }
+        assert!(r.take(vec![launch, push], now + RESYNC).is_empty());
+        r.forget(1);
+        assert_eq!(r.take(vec![launch], now + RESYNC), [launch]);
     }
 
     #[test]
