@@ -49,7 +49,9 @@ struct SneakStats {
     no_clips: std::collections::BTreeSet<u32>,
 }
 
-fn crouch(script: Option<Res<ScriptState>>, mut actors: Query<(&ActorRig, &mut Locomotion)>, mut stats: ResMut<SneakStats>) {
+// [design, #9588] follow_npcs sets a Remote's posture from the host.
+// The guest's own packages can ask for the opposite stance every frame.
+fn crouch(script: Option<Res<ScriptState>>, mut actors: Query<(&ActorRig, &mut Locomotion), Without<crate::coop::Remote>>, mut stats: ResMut<SneakStats>) {
     let Some(game) = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game) else { return };
     for (rig, mut lo) in &mut actors {
         let id = FormId(rig.reference);
