@@ -573,6 +573,26 @@ fn resolve(
     }
 }
 
+/// Whether the seat holds the look within its limits: not while a player waits for a place,
+/// and not while the classic VATS turns it onto its target, or a narrow saddle would undo
+/// each frame's turn.
+fn seat_controls_aim(waiting: bool, vats: Option<&crate::vats_mode::VatsMode>) -> bool {
+    !waiting && !vats.is_some_and(crate::vats_mode::VatsMode::holds_view)
+}
+
+#[test]
+fn the_seat_yields_the_turn_to_classic_vats_only() {
+    use crate::vats_mode::{Phase, VatsMode};
+    assert!(seat_controls_aim(false, None));
+    assert!(!seat_controls_aim(true, None));
+    for phase in [Phase::Marking, Phase::Firing] {
+        let classic = VatsMode::for_test_classic(phase, None);
+        assert!(!seat_controls_aim(false, Some(&classic)));
+        let dead_eye = VatsMode::for_test_dead_eye(phase);
+        assert!(seat_controls_aim(false, Some(&dead_eye)));
+    }
+}
+
 fn aim(player: &mut Player, rot: [f32; 4], spec: &AttachmentSpec) {
     let forward = Quat::from_array(rot) * Vec3::Y;
     let heading = forward.x.atan2(forward.y);
@@ -594,6 +614,7 @@ pub(super) fn follow(
     mut player: ResMut<Player>,
     mut seat: ResMut<PlayerSeat>,
     mut control: Option<ResMut<PlayerControl>>,
+    vats: Option<Res<crate::vats_mode::VatsMode>>,
 ) {
     let (Some(bridge), Some(mut phys)) = (bridge, phys) else {
         return;
@@ -789,7 +810,7 @@ pub(super) fn follow(
             seat.seated = true;
             seat.leave = false;
             seat.look = [0.; 2];
-            if wait.is_none() {
+            if seat_controls_aim(wait.is_some(), vats.as_deref()) {
                 aim(&mut player, pose.rot, &a.spec);
             }
             if let Some(c) = control.as_deref_mut() {
