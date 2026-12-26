@@ -736,6 +736,13 @@ impl CoopVehicles {
         body.engine.extra.insert(KEY.into(), serde_json::to_value(journal.rows.values().collect::<Vec<_>>()).unwrap_or_default());
     }
 
+    /// A character made from this save is another one: it gets neither the open transfers
+    /// nor the units they put into the saved pack.
+    pub fn detach_trunks(body: &mut crate::save::SaveBody) {
+        Self::unproject(body, |_| true);
+        body.engine.extra.remove(KEY);
+    }
+
     pub(crate) fn load_trunks(&mut self, engine: &fnv_save::EngineSnapshot) {
         if self.journal.rows.is_empty() && self.journal.run == 0 && !engine.extra.contains_key(KEY) {
             return;
@@ -890,6 +897,26 @@ mod tests {
             assert_eq!(g.notice.take(), Some(JOURNAL_FULL));
             assert!(out.out.is_empty());
         }
+    }
+
+    #[test]
+    fn a_template_has_neither_a_claim_nor_a_pack_copy() {
+        let mut inv = Inventory::new();
+        inv.add_extra(ITEM, 1, worn());
+        let (_, mut g, ready) = offered(true);
+        g.guest(ready, &mut inv).unwrap();
+        let mut source = review_body(inv);
+        CoopVehicles { journal: g, ..default() }.save_trunks(&mut source, &BTreeMap::new());
+        let mut copy = source.clone();
+        CoopVehicles::detach_trunks(&mut copy);
+        assert_eq!(review_pack(&source).count(ITEM), 6);
+        assert_eq!(review_pack(&copy).count(ITEM), 1);
+        assert!(copy.shared_trunks_v1.is_none() && !copy.engine.extra.contains_key(KEY));
+        // Simulate the premade replacing the pack with five matching units.
+        let pack = copy.game.sim.refs.get_mut(&FormId::PLAYER_REF).unwrap().inventory.as_mut().unwrap();
+        pack.add_extra(ITEM, 4, worn());
+        CoopVehicles::unproject(&mut copy, |_| true);
+        assert_eq!(review_pack(&copy).count(ITEM), 5);
     }
 
     fn replay(j: &mut Journal, p: Packet) -> Option<Packet> {

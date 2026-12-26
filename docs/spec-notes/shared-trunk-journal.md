@@ -55,3 +55,6 @@ once more, in case the host went back to an older save, and lets go of none for 
 [design] A refused request says so in the trunk's menu, or in the corner once that is
 closed. The host's refusal does not tell a full journal from a trunk out of reach, so
 the line names both.
+
+[design] The characters split screen makes from the newest save are other characters.
+They get neither its open transfers nor the units those put into its saved pack.
