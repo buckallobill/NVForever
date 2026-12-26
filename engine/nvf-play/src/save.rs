@@ -665,7 +665,18 @@ fn player_dead(world: &World) -> bool {
 /// (XP, level, perks) reaches its own save [design]. Still refused: a loading screen, a
 /// dead player. Present only while that autosave is asked for.
 #[derive(Resource, Default)]
-pub struct LeaveSave;
+pub struct LeaveSave {
+    snapshot: Option<std::time::Instant>,
+    pub written: Option<PathBuf>,
+}
+
+impl LeaveSave {
+    fn complete(&mut self, kind: SaveKind, start: std::time::Instant, path: &std::path::Path) {
+        if kind == SaveKind::Auto && self.snapshot == Some(start) {
+            self.written = Some(path.to_owned());
+        }
+    }
+}
 
 /// Which of the play states the game is in, for [`refusal`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -990,6 +1001,11 @@ fn save_as(world: &mut World, r: &SaveRequest, ends: bool) -> Result<(), String>
                 .and_then(|sim| b.build_save_section(sim))
         });
     let snapshot_ms = t0.elapsed().as_secs_f64() * 1e3;
+    if r.kind == SaveKind::Auto {
+        if let Some(mut leave) = world.get_resource_mut::<LeaveSave>() {
+            leave.snapshot.get_or_insert(t0);
+        }
+    }
     world.resource_mut::<SaveWrites>().waiting.push(Unwritten {
         path,
         header,
@@ -1397,6 +1413,9 @@ fn report_written(world: &mut World) {
         world.resource_mut::<SaveWrites>().in_flight -= 1;
         let line = match &d.result {
             Ok((bytes, shot)) => {
+                if let Some(mut leave) = world.get_resource_mut::<LeaveSave>() {
+                    leave.complete(d.kind, d.t0, &d.path);
+                }
                 let kind = format!("{:?}", d.kind).to_lowercase();
                 let thumb = if *shot > 0 { format!("thumbnail {THUMB_W}x{THUMB_H} ({shot} bytes PNG)") } else { "no thumbnail".into() };
                 info!("save: wrote {} ({kind}, {bytes} bytes, {} changed references), {thumb} in {:.0} ms (snapshot {:.0} ms)", d.path.display(), d.refs, d.t0.elapsed().as_secs_f64() * 1e3, d.snapshot_ms);
@@ -2012,6 +2031,19 @@ mod lambda_remap_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_requested_exit_snapshot_completes_a_leave() {
+        let old = std::time::Instant::now();
+        let new = old + std::time::Duration::from_secs(1);
+        let mut leave = LeaveSave { snapshot: Some(new), written: None };
+        let slot = std::path::Path::new("auto");
+        leave.complete(SaveKind::Auto, old, slot);
+        leave.complete(SaveKind::Manual, new, slot);
+        assert!(leave.written.is_none());
+        leave.complete(SaveKind::Auto, new, slot);
+        assert_eq!(leave.written.as_deref(), Some(slot));
+    }
 
     fn engine_with_found(ids: &[u32]) -> EngineSnapshot {
         let mut e = EngineSnapshot::default();
