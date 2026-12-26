@@ -106,11 +106,13 @@
 //! so the next start empties it again; the file's trailer shows its body is whole, not which
 //! build wrote it (#7549). ([`prepare_dir`].)
 //!
-//! **When they are saved:** once every pipeline asked for has been ready for
+//! **When they are saved:** never while the game is being played: a save made a frame wait
+//! as long as the write took, in the open and standing still [observed 2026-12-23, 144 ms
+//! and 147 ms frames]. Behind a loading screen, or with a menu, the pause menu or the main
+//! menu open for [`MENU_SETTLE_SECS`], once every pipeline asked for has been ready for
 //! [`QUIET_SECS`], at most every [`MIN_GAP_SECS`], when more were asked for since the last
-//! save (`pipeline_gate::PipelineGate`),
-//! so a loading screen's and a new place's compiles are kept soon after they finish and a
-//! quiet game writes nothing. On AppExit we share SAVE_LIMIT across joining any worker and flushing dirty
+//! save (`pipeline_gate::PipelineGate`). A crash loses what was built since the last save,
+//! which costs only the next run's compiles [design]. On AppExit we share SAVE_LIMIT across joining any worker and flushing dirty
 //! caches without waiting for quiet or a minimum interval. A dedicated worker normally serializes and writes each cache to a
 //! temporary file of this
 //! process's own (its PID and a count in the name, so two instances on one home never write
@@ -262,6 +264,8 @@ struct DiskCache {
     last_save: Option<Instant>,
     last_composed_save: Option<Instant>,
     quiet_since: Option<Instant>,
+    /// Since when a menu has been open.
+    menu_since: Option<Instant>,
     writer: Arc<SaveSlot>,
     /// The hash of the driver cache's contents last written.
     driver_saved: Arc<AtomicU64>,
@@ -684,9 +688,33 @@ fn composed_save_due(changed: bool, pending_new: u32, since_composed: Option<f64
     changed && (since_composed.is_none_or(|s| s >= COMPOSED_MIN_GAP_SECS) || pending_new >= COMPOSED_NEW_BATCH)
 }
 
-fn save_when_quiet(mut exit: MessageReader<AppExit>, gate: Option<Res<PipelineGate>>, mut disk: ResMut<DiskCache>) {
+/// How long a menu must have been open before a save [our choice: a menu opened and closed
+/// at once must not leave the write running into play].
+const MENU_SETTLE_SECS: f64 = 1.0;
+
+/// Whether the frames now may carry a save: a loading screen is up, or a menu has been open
+/// for [`MENU_SETTLE_SECS`]. Never in play (module notes).
+fn may_save(loading_screen: bool, menu_for: Option<f64>) -> bool {
+    loading_screen || menu_for.is_some_and(|s| s >= MENU_SETTLE_SECS)
+}
+
+fn save_when_quiet(
+    mut exit: MessageReader<AppExit>,
+    gate: Option<Res<PipelineGate>>,
+    state: Option<Res<State<nvf_play::PlayState>>>,
+    paused: Option<Res<nvf_play::pause::Paused>>,
+    main_menu: Option<Res<nvf_play::main_menu::MainMenu>>,
+    mut disk: ResMut<DiskCache>,
+) {
     let exiting = exit.read().count() > 0;
     let now = Instant::now();
+    // A conversation is play: its camera and faces are being watched.
+    let state = state.map(|s| *s.get()).filter(|s| *s != nvf_play::PlayState::Dialogue);
+    if crate::menu_pace::in_menu(state, paused.is_some_and(|p| p.0), main_menu.is_some_and(|m| m.open)) {
+        disk.menu_since.get_or_insert(now);
+    } else {
+        disk.menu_since = None;
+    }
     let asked = gate.as_ref().map_or(0, |g| g.asked()).saturating_add(OUTSIDE.load(Relaxed));
     if !exiting {
         if gate.is_none_or(|g| g.busy() > 0) {
@@ -694,8 +722,9 @@ fn save_when_quiet(mut exit: MessageReader<AppExit>, gate: Option<Res<PipelineGa
             return;
         }
         let quiet_since = *disk.quiet_since.get_or_insert(now);
+        let menu_for = disk.menu_since.map(|t| now.duration_since(t).as_secs_f64());
         let since_save = disk.last_save.map(|t| now.duration_since(t).as_secs_f64());
-        if !due(asked, disk.saved_asked, Some(now.duration_since(quiet_since).as_secs_f64()), since_save) {
+        if !may_save(disk.screen_up, menu_for) || !due(asked, disk.saved_asked, Some(now.duration_since(quiet_since).as_secs_f64()), since_save) {
             return;
         }
     }
@@ -1210,6 +1239,48 @@ mod tests {
         app.update();
         assert!(store.changed());
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn nothing_is_saved_while_the_game_is_played() {
+        assert!(!may_save(false, None), "in play");
+        assert!(!may_save(false, Some(0.1)), "a menu just opened");
+        assert!(may_save(false, Some(MENU_SETTLE_SECS)));
+        assert!(may_save(true, None), "behind a loading screen");
+
+        let dir = scratch("not-in-play");
+        let file = dir.join(COMPOSED_FILE);
+        let store = Arc::new(ComposedStore::from_bytes(&[]));
+        store.put("k".into(), "fn main() {}".into(), default());
+        outside_pipelines_made();
+        let long_ago = Instant::now().checked_sub(std::time::Duration::from_secs(60));
+        let mut app = App::new();
+        app.init_resource::<PipelineGate>()
+            .insert_resource(DiskCache { composed: Some((store.clone(), file.clone())), quiet_since: long_ago, ..default() })
+            .add_systems(Last, save_when_quiet);
+        let started = |app: &App| app.world().resource::<DiskCache>().writer.lock().unwrap().is_some();
+
+        app.update();
+        assert!(!started(&app) && !file.exists(), "quiet and due, but in play");
+
+        app.insert_resource(nvf_play::pause::Paused(true));
+        app.update();
+        assert!(!started(&app), "the pause menu only just opened");
+        app.world_mut().resource_mut::<DiskCache>().menu_since = long_ago;
+        app.update();
+        assert!(started(&app), "saved in the pause menu");
+        assert!(wait_for(&app.world().resource::<DiskCache>().writer, SAVE_LIMIT));
+        assert_eq!(read_composed(file.clone()).0.len(), 1);
+
+        // Back in play with something new: kept for the exit, which saves it at once.
+        app.insert_resource(nvf_play::pause::Paused(false));
+        store.put("l".into(), "fn main() {}".into(), default());
+        app.update();
+        assert!(!started(&app));
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+        assert_eq!(read_composed(file).0.len(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
