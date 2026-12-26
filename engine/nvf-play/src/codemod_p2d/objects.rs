@@ -351,7 +351,7 @@ impl Phase2dState {
                 ObjectSpec::WorldRef { .. } => false,
             };
             let resident = self.guest_positions.get(&token).map_or_else(
-                || b.spec.resident(home, space, ready), |&pos| home == space && ready(pos));
+                || b.spec.resident(home, space, ready), |&pos| home == space && in_sight(pos, ready));
             let wanted = (!self.coop_guest_mode || guest_mount) && !b.object.held && resident;
             let mut next = token;
             if b.loaded && (!wanted || b.replace) {
@@ -466,5 +466,24 @@ pub(super) fn vehicle_snapshot(
         paint_material: v.paint.as_ref().map(|p| p.material.clone()),
         paint_dir: v.paint.as_ref().map(|p| p.dir.clone()),
         dents: saved_dents(&v.damage),
+    }
+}
+
+/// A guest's copy of the host's mount is posed by the host and needs no physics under it, so it
+/// stays one square past the loaded ones: as far as the world is drawn.
+fn in_sight(pos: [f32; 3], ready: &impl Fn([f32; 3]) -> bool) -> bool {
+    const SQUARE: [f32; 3] = [-4096.0, 0.0, 4096.0];
+    SQUARE.iter().any(|x| SQUARE.iter().any(|y| ready([pos[0] + x, pos[1] + y, pos[2]])))
+}
+
+#[cfg(test)]
+mod sight_tests {
+    #[test]
+    fn a_hosts_mount_stays_two_squares_from_the_guest() {
+        // The guest stands in square 8: squares 7 to 9 are loaded.
+        let ready = |p: [f32; 3]| (7.0 * 4096.0..10.0 * 4096.0).contains(&p[0]);
+        let at = |square: f32| super::in_sight([square * 4096.0 + 100.0, 0.0, 0.0], &ready);
+        assert!(at(6.0) && at(8.0) && at(10.0));
+        assert!(!at(5.0) && !at(11.0));
     }
 }
