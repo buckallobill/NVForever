@@ -171,9 +171,9 @@ pub enum Msg {
     Throw { vehicle_id: u32, peer: u8, actor: u32, velocity: [f32; 3], spin: [f32; 3], out: [f32; 2] },
     DoorIntent {vehicle_id:u32,door:u32},
     DoorPlaced {vehicle_id:u32,world:u32,pos:[f32;3],rot:[f32;4]},
-    /// Guest -> Host: request to enter the nearest free seat of `vehicle_id` from `pos`.
+    /// Guest -> Host: `pos` ranks seats. The host checks reach against the guest's recent player state.
     Enter { vehicle_id: u32, pos: [f32; 3] },
-    /// Guest -> Host: request to exit `vehicle_id`.
+    /// Guest -> Host: request to exit `vehicle_id`. A guest who travelled retries until the seat clears.
     Leave { vehicle_id: u32 },
     /// Guest -> Host: driving controls while the guest occupies the driver seat of `vehicle_id`.
     DriveInput {
@@ -196,7 +196,7 @@ pub enum Msg {
     /// Host -> Everyone: a vehicle's steering and wheels at the `stamp_ms` of its pose. Sent
     /// while a wheel turns or something moved, and now and then for a player who came late.
     Parts { vehicle_id: u32, stamp_ms: u32, parts: PartsWire },
-    /// Guest -> Host: how far a bike's rider leans forward (127) or back (-127), when it changes.
+    /// Guest -> Host: current lean, forward (127) to back (-127). Refreshed even at zero.
     RiderWeight { vehicle_id: u32, shift: i8 },
 }
 

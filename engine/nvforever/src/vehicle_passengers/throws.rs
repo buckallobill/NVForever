@@ -20,18 +20,86 @@ const POSE_KEEPS: f32 = 0.5;
 /// [design] How far beside the seat the player's own place goes, clear of the vehicle.
 const BESIDE_SEAT: f32 = 130.0;
 
-/// A throw the host sent.
+/// A throw can beat both the vehicle and its collider to a guest.
+const WAIT_FOR_VEHICLE: f32 = 1.0;
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Heard {
-    pub(super) from: LiveVehicleRef,
-    pub(super) vehicle_id: u32,
-    /// Who it is in this game.
-    pub(super) actor: u32,
-    pub(super) velocity: [f32; 3],
-    pub(super) spin: [f32; 3],
-    pub(super) out: [f32; 2],
-    /// Where they sat, for the door.
-    pub(super) seat: Option<usize>,
+    vehicle_id: u32,
+    who: VehicleOccupant,
+    actor: u32,
+    velocity: [f32; 3],
+    spin: [f32; 3],
+    out: [f32; 2],
+    seat: Option<usize>,
+    left: f32,
+    /// Refreshed from the live vehicles on each pass, never reused after a failed lookup.
+    from: Option<LiveVehicleRef>,
+}
+
+impl VehiclePassengersState {
+    pub(super) fn queue_throw(&mut self, message: SeatWireMsg) {
+        let SeatWireMsg::Throw { vehicle_id, peer, actor, velocity, spin, out } = message else { return };
+        let (who, actor) = match peer {
+            NO_PEER => (VehicleOccupant::Npc(actor), actor),
+            id if id == self.local_peer_id => (VehicleOccupant::Player(id), PLAYER_REF),
+            id => (VehicleOccupant::Player(id), nvf_play::coop_downed::PUPPET_BASE + u32::from(id)),
+        };
+        let current = self.seats.iter().find_map(|(&key, &occ)| (occ == who).then_some(key));
+        if current.is_some_and(|(id, _)| id != vehicle_id)
+            || (actor == PLAYER_REF && self.travelled_out.is_some())
+            || self.heard_throws.len() >= 32
+            || self.heard_throws.iter().any(|h| h.vehicle_id == vehicle_id && h.actor == actor)
+        {
+            return;
+        }
+        self.heard_throws.push(Heard {
+            vehicle_id, who, actor, velocity, spin, out, seat: current.map(|(_, seat)| seat),
+            left: WAIT_FOR_VEHICLE, from: None,
+        });
+    }
+
+    /// An empty seat can arrive before the throw. Any new assignment ends the old
+    /// ride, including a return to the same seat after an empty snapshot.
+    pub(super) fn discard_reseated_throws(&mut self, next: &BTreeMap<(u32, usize), VehicleOccupant>) {
+        self.heard_throws.retain(|h| {
+            !next.iter().any(|(key, who)| *who == h.who && self.seats.get(key) != Some(who))
+        });
+    }
+
+    pub(super) fn clear_throws(&mut self) {
+        self.heard_throws.clear();
+        self.seated = None;
+        self.thrown_out = None;
+    }
+
+    pub(super) fn cancel_local_throw(&mut self) {
+        self.heard_throws.retain(|h| h.actor != PLAYER_REF);
+        self.seated = None;
+    }
+
+    pub(super) fn locate_throws(&mut self, find: impl Fn(u32) -> Option<LiveVehicleRef>) {
+        for h in &mut self.heard_throws {
+            h.from = find(h.vehicle_id);
+        }
+    }
+
+    fn ready_throws(
+        &mut self, dt: f32, collider: impl Fn(LiveVehicleRef) -> Option<u32>,
+    ) -> Vec<(Heard, LiveVehicleRef, u32)> {
+        let mut ready = Vec::new();
+        self.heard_throws.retain_mut(|h| {
+            h.left -= dt;
+            if h.left <= 0.0 {
+                return false;
+            }
+            let Some(from) = h.from.take() else { return true };
+            let Some(vehicle) = collider(from) else { return true };
+            ready.push((*h, from, vehicle));
+            false
+        });
+        ready
+    }
 }
 
 /// How the player sat, for a fall that starts when the seat may be gone already.
@@ -60,6 +128,7 @@ impl Seated {
 #[derive(SystemParam)]
 pub struct ThrowWorld<'w, 's> {
     time: Res<'w, Time>,
+    location: Option<Res<'w, nvf_play::Location>>,
     bridge: Option<Res<'w, Phase2dBridge>>,
     drawn: Option<Res<'w, CodemodVehiclesRenderState>>,
     state: ResMut<'w, VehiclePassengersState>,
@@ -195,13 +264,8 @@ impl ThrowWorld<'_, '_> {
     }
 
     /// On a guest, what the host threw.
-    fn hear(&mut self, bridge: &Phase2dBridge, heard: Heard) {
-        let Heard { from, vehicle_id, actor, velocity, spin, out, seat } = heard;
-        let vehicle = match from {
-            LiveVehicleRef::Car(token) => bridge.vehicle_phys_id(token),
-            LiveVehicleRef::Bike(root) => self.ride.as_deref().and_then(|r| r.chassis_ref(root)),
-        };
-        let Some(vehicle) = vehicle else { return };
+    fn hear(&mut self, bridge: &Phase2dBridge, heard: Heard, from: LiveVehicleRef, vehicle: u32) {
+        let Heard { vehicle_id, actor, velocity, spin, out, seat, .. } = heard;
         if let Some(seat) = seat {
             self.state.motion.flung.insert((vehicle_id, seat), 0.0);
         }
@@ -219,10 +283,12 @@ impl ThrowWorld<'_, '_> {
         let seated = match from {
             LiveVehicleRef::Car(token) => {
                 bridge.engine_dismount_actor(token, PLAYER_REF);
-                self.state.seated.take()
+                self.state.seated.take().filter(|s| {
+                    self.drawn.as_deref().and_then(|d| d.get_rendered(token)).is_some_and(|v| v.root == s.root)
+                })
             }
             LiveVehicleRef::Bike(root) => self.ride.as_deref_mut().and_then(|ride| {
-                let pose = ride.pose();
+                let pose = ride.pose().filter(|_| ride.local_pillion_root() == Some(root));
                 ride.set_local_pillion(None, None);
                 Some(Seated { pose: pose?, root, age: 0.0 })
             }),
@@ -241,14 +307,23 @@ pub fn throw_people(mut w: ThrowWorld) {
         t.left > 0.0
     });
     w.state.thrown_out = w.state.thrown_out.map(|(v, left)| (v, left - dt)).filter(|t| t.1 > 0.0);
-    let Some(bridge) = w.bridge.as_ref().map(Res::clone) else { return };
     let guest = w.state.coop_connected && !w.state.coop_is_host;
+    let here = w.location.as_deref().map_or(0, |l| l.interior.unwrap_or(l.world));
+    if !guest || here != w.state.attachment_space {
+        w.state.clear_throws();
+    }
+    let bridge = w.bridge.as_ref().map(Res::clone);
+    let ready = w.state.ready_throws(w.time.delta_secs(), |from| {
+        let bridge = bridge.as_deref()?;
+        match from {
+            LiveVehicleRef::Car(token) => bridge.vehicle_phys_id(token),
+            LiveVehicleRef::Bike(root) => w.ride.as_deref()?.chassis_ref(root),
+        }
+    });
+    let Some(bridge) = bridge else { return };
     if guest {
         let last = w.state.seated.map(|s| Seated { age: s.age + dt, ..s }).filter(|s| s.age < POSE_KEEPS);
         w.state.seated = w.seated(&bridge).or(last);
-    } else {
-        w.state.seated = None;
-        w.state.heard_throws.clear();
     }
     if w.ride.as_deref().is_some_and(RideToggle::has_thrown_guests) {
         let off = w.ride.as_deref_mut().map(RideToggle::take_thrown_guests);
@@ -271,14 +346,54 @@ pub fn throw_people(mut w: ThrowWorld) {
             t.send(0, game::VEHICLE_SEATS, msg.encode());
         }
     }
-    for heard in std::mem::take(&mut w.state.heard_throws) {
-        w.hear(&bridge, heard);
+    for (heard, from, vehicle) in ready {
+        w.hear(&bridge, heard, from, vehicle);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_throw_waits_for_the_live_vehicle_and_collider_once() {
+        let mut guest = VehiclePassengersState::default();
+        guest.set_coop_role::<true>(true, false, 3);
+        let mut host = VehiclePassengersState::default();
+        host.put_in_seat((7, 1), VehicleOccupant::Player(3));
+        let seated = host.wire_seat_entries();
+        guest.guest_apply_host_seats(&seated);
+        let throw = SeatWireMsg::Throw {
+            vehicle_id: 7, peer: 3, actor: 99, velocity: [500., 0., 50.], spin: [0., 1., 0.], out: [1., 0.],
+        };
+        guest.queue_throw(throw);
+        guest.queue_throw(throw);
+        guest.locate_throws(|_| None);
+        assert!(guest.ready_throws(0.1, |_| Some(11)).is_empty());
+        guest.guest_apply_host_seats(&[]);
+        let car = |id| LiveVehicleRef::Car(HandleToken::new(id).unwrap());
+        guest.locate_throws(|_| Some(car(1)));
+        assert!(guest.ready_throws(0.1, |_| None).is_empty());
+        guest.locate_throws(|id| (id == 7).then(|| car(2)));
+        let ready = guest.ready_throws(0.1, |from| match from {
+            LiveVehicleRef::Car(token) if token.get() == 2 => Some(22),
+            _ => None,
+        });
+        assert_eq!(ready.len(), 1);
+        let (heard, _, collider) = ready[0];
+        assert_eq!((heard.actor, heard.seat, collider), (PLAYER_REF, Some(1), 22));
+        assert_eq!(heard.velocity, [500., 0., 50.]);
+        guest.locate_throws(|_| Some(car(2)));
+        assert!(guest.ready_throws(0.1, |_| Some(22)).is_empty());
+
+        guest.queue_throw(throw);
+        guest.guest_apply_host_seats(&seated);
+        assert!(guest.heard_throws.is_empty(), "the same seat on a new ride");
+        guest.queue_throw(throw);
+        guest.locate_throws(|_| Some(LiveVehicleRef::Bike(Entity::PLACEHOLDER)));
+        assert!(guest.ready_throws(WAIT_FOR_VEHICLE, |_| Some(33)).is_empty());
+        assert!(guest.heard_throws.is_empty(), "expired");
+    }
 
     #[test]
     fn a_kept_pose_goes_on_with_the_vehicle() {

@@ -91,6 +91,15 @@ const DRIVE_INPUT_INTERVAL: f32 = 1.0 / 30.0;
 /// The least time between two messages of a guest's weight shift. Each goes in place of a drive
 /// input, so that both stay under the rate the host takes.
 const WEIGHT_INTERVAL: f32 = 0.1;
+/// Refresh even a steady lean or release in case the reliable stream refused it.
+const WEIGHT_REFRESH: f32 = 0.5;
+const LEAVE_RETRY: f32 = 0.5;
+
+#[derive(Clone, Copy)]
+struct TravelLeave {
+    seat: (u32, usize),
+    retry_in: f32,
+}
 
 struct ContactTrace {
     id: u32,
@@ -486,6 +495,7 @@ struct LiveVehicleInfo {
     vehicle_id: u32,
     label: String,
     kind: LiveVehicleRef,
+    half_extents: Vec3,
     pos_game: [f32; 3],
     rot_game: [f32; 4],
     frame: Quat,
@@ -538,9 +548,8 @@ pub struct VehiclePassengersState {
     /// Guest only: the vehicle the player was just thrown from, and how long the host's seat table
     /// may still show them in it.
     thrown_out: Option<(u32, f32)>,
-    /// Guest only: the vehicle the player travelled out of, until the host's seat table has them
-    /// out of it too.
-    travelled_out: Option<u32>,
+    /// Guest only: retry leaving this exact seat until the host no longer assigns it.
+    travelled_out: Option<TravelLeave>,
     /// Guest only: where the scripts saw the local player's seat this frame, and where it is drawn.
     camera_seat: Option<([f32; 3], [f32; 3])>,
     /// Last logged local/host seat assignments so enter/leave logs fire cleanly once.
@@ -699,10 +708,13 @@ impl VehiclePassengersState {
             self.sent_attachments.clear();
             self.rig_sync.reset();
         }
+        let changed_peer = self.local_peer_id != local_peer_id;
         self.coop_connected = connected;
         self.coop_is_host = is_host;
         self.local_peer_id = local_peer_id;
-        if was_guest && (!connected || is_host) {
+        if was_guest && (!connected || is_host || changed_peer) {
+            self.clear_throws();
+            self.sent_weight = (0, WEIGHT_INTERVAL);
             self.replicas.clear();
             self.newest_pose = None;
             self.travelled_out = None;
@@ -803,9 +815,14 @@ impl VehiclePassengersState {
                 next.insert((e.vehicle_id, usize::from(e.seat_index)), occ);
             }
         }
+        self.discard_reseated_throws(&next);
         self.seats = next;
-        if self.travelled_out.is_some_and(|from| !self.keep_out_of(from)) {
-            self.travelled_out = None;
+        if let Some(left) = self.travelled_out {
+            if self.seats.get(&left.seat) == Some(&VehicleOccupant::Player(self.local_peer_id)) {
+                self.seats.remove(&left.seat);
+            } else {
+                self.travelled_out = None;
+            }
         }
     }
 
@@ -819,26 +836,52 @@ impl VehiclePassengersState {
         self.guest_apply_host_seats(if seats_me { entries } else { &[] });
     }
 
-    /// Take the local player out of `vehicle` in this copy of the seat table. Whether it had them there.
-    fn keep_out_of(&mut self, vehicle: u32) -> bool {
-        let me = VehicleOccupant::Player(self.local_peer_id);
-        let before = self.seats.len();
-        self.seats.retain(|&(vid, _), occ| vid != vehicle || *occ != me);
-        self.seats.len() != before
+    /// Losing sight of the host clears the mirror but cannot acknowledge a Leave.
+    pub(crate) fn guest_no_host_snapshot(&mut self) {
+        self.seats.clear();
+    }
+
+    fn enter_requested(&mut self, vehicle_id: u32) {
+        self.travelled_out = self.travelled_out.filter(|left| left.seat.0 != vehicle_id);
+        self.cancel_local_throw();
+    }
+
+    fn travel_leave_due(&mut self, dt: f32) -> Option<u32> {
+        let left = self.travelled_out.as_mut()?;
+        left.retry_in -= dt;
+        if left.retry_in > 0.0 {
+            return None;
+        }
+        left.retry_in = LEAVE_RETRY;
+        Some(left.seat.0)
+    }
+
+    /// Use one ordinary input slot for a change or a periodic refresh.
+    fn weight_message(&mut self, vehicle_id: u32, shift: i8) -> Option<SeatWireMsg> {
+        let (last, age) = self.sent_weight;
+        if age < WEIGHT_INTERVAL || (shift == last && age < WEIGHT_REFRESH) {
+            return None;
+        }
+        self.sent_weight = (shift, 0.0);
+        Some(SeatWireMsg::RiderWeight { vehicle_id, shift })
     }
 
     /// Guest: a travel put the player down at `feet`. The vehicle they left by it, for the host to
     /// hear; `None` when they sat in none or arrive at it. `place` is where a vehicle is.
     fn travel_out(&mut self, feet: [f32; 3], place: impl Fn(u32) -> Option<[f32; 3]>) -> Option<u32> {
         let me = VehicleOccupant::Player(self.local_peer_id);
-        let seated = self.seats.iter().find_map(|(&(vid, _), &occ)| (occ == me).then_some(vid));
-        let from = seated.or(self.guest_local_seat.map(|(vid, _)| vid))?;
+        let seated = self.seats.iter().find_map(|(&seat, &occ)| (occ == me).then_some(seat));
+        let seat = seated.or(self.guest_local_seat)?;
+        let from = seat.0;
         if place(from).is_some_and(|at| Phase2dBridge::travel_arrives_at(at, feet)) {
             return None;
         }
-        self.keep_out_of(from);
+        self.cancel_local_throw();
+        if seated.is_some() {
+            self.seats.remove(&seat);
+        }
         self.guest_local_seat = None;
-        self.travelled_out = Some(from);
+        self.travelled_out = Some(TravelLeave { seat, retry_in: 0.0 });
         Some(from)
     }
 
@@ -1283,6 +1326,7 @@ fn collect_live_vehicles(
                 vehicle_id,
                 label,
                 kind: LiveVehicleRef::Car(snap.token),
+                half_extents: Vec3::from_array(snap.half_extents),
                 pos_game: snap.pos,
                 rot_game: snap.rot,
                 frame,
@@ -1357,6 +1401,7 @@ fn collect_live_vehicles(
             vehicle_id,
             label,
             kind: LiveVehicleRef::Bike(root),
+            half_extents: nvf_play::codemod_ride::RIDE_HALF_EXTENTS,
             pos_game,
             rot_game,
             frame,
@@ -1516,7 +1561,7 @@ pub fn drive_passengers(
                 seat.occupant = Some(actor);
             }
         }
-        handle_host_coop_messages(&mut state, &mut world_p, &mut actor_p, &mut vehicles, dt);
+        handle_host_coop_messages(&mut state, &mut world_p, &mut actor_p, &mut vehicles, dt, time.elapsed_secs());
     } else if is_guest {
         handle_guest_coop_sync(&mut state, &mut world_p, (&mut q.transforms, &q.parents), &mut vehicles, dt);
         if state.rig_sync.needs_sync() {
@@ -1595,6 +1640,7 @@ fn handle_host_coop_messages(
     actor_p: &mut PassengerActorParams,
     vehicles: &mut [LiveVehicleInfo],
     dt: f32,
+    now: f32,
 ) {
     // Drop any seated guest that disconnected from the lobby.
     if let Some(tables) = world_p.tables.as_deref() {
@@ -1673,6 +1719,16 @@ fn handle_host_coop_messages(
                 let Some(v) = vehicles.iter_mut().find(|v| v.vehicle_id == vehicle_id) else {
                     continue;
                 };
+                let (Some(coop), Some(here)) = (actor_p.coop.as_deref(), world_p.rig_location.as_deref()) else {
+                    continue;
+                };
+                let mut center = Vec3::from_array(v.pos_game);
+                if matches!(v.kind, LiveVehicleRef::Bike(_)) {
+                    center += v.up_game * v.half_extents.z;
+                }
+                if !coop.guest_can_board(from_peer, here, now, center, v.frame, v.half_extents) {
+                    continue;
+                }
                 let allow_driver = true;
                 let candidates: Vec<SeatCandidate> = v
                     .seats
@@ -2053,6 +2109,7 @@ fn handle_guest_coop_sync(
     let here = world_p.rig_location.as_deref().map_or(0, |l| l.interior.unwrap_or(l.world));
     if state.attachment_space != here {
         state.attachment_space = here;
+        state.clear_throws();
         state.remote_attachments.clear();
         // Travel already placed the player. Never search for a landing in the old space.
         if let Some((pos, _)) = state.held_attachment.take() {
@@ -2119,17 +2176,8 @@ fn handle_guest_coop_sync(
             }
             continue;
         }
-        if let SeatWireMsg::Throw { vehicle_id, peer, actor, velocity, spin, out } = message {
-            let car = vehicles.iter().find(|v| v.vehicle_id == vehicle_id);
-            if let Some(from) = car.map(|v| v.kind).filter(|_| state.heard_throws.len() < 32) {
-                let actor = match peer {
-                    nvf_play::coop_vehicle_seats::NO_PEER => actor,
-                    id if id == state.local_peer_id => PLAYER_REF,
-                    id => nvf_play::coop_downed::PUPPET_BASE + u32::from(id),
-                };
-                let seat = state.seat_in(vehicle_id, actor);
-                state.heard_throws.push(throws::Heard { from, vehicle_id, actor, velocity, spin, out, seat });
-            }
+        if matches!(message, SeatWireMsg::Throw { .. }) {
+            state.queue_throw(message);
             continue;
         }
         if let SeatWireMsg::DoorPlaced { vehicle_id, world, pos, rot } = message {
@@ -2277,6 +2325,8 @@ fn handle_guest_coop_sync(
             tables.send(0,game::VEHICLE_SEATS,SeatWireMsg::DoorIntent{vehicle_id:v.vehicle_id,door}.encode());
         }
     }
+    state.locate_throws(|id| vehicles.iter().find(|v| v.vehicle_id == id).map(|v| v.kind));
+
     // 2. Forward guest local Enter / Leave requests (cars via Phase2dBridge, bikes via RideToggle).
     let player_feet = world_p
         .player
@@ -2304,7 +2354,7 @@ fn handle_guest_coop_sync(
                         }
                         .encode();
                         tables.send(0, game::VEHICLE_SEATS, blob);
-                        state.travelled_out = state.travelled_out.filter(|&from| from != v.vehicle_id);
+                        state.enter_requested(v.vehicle_id);
                     }
                 }
             }
@@ -2344,7 +2394,7 @@ fn handle_guest_coop_sync(
                     }
                     .encode()
                 } else {
-                    state.travelled_out = state.travelled_out.filter(|&from| from != v.vehicle_id);
+                    state.enter_requested(v.vehicle_id);
                     SeatWireMsg::Enter {
                         vehicle_id: v.vehicle_id,
                         pos: player_feet,
@@ -2360,11 +2410,8 @@ fn handle_guest_coop_sync(
     // placed beside the vehicle, as when they get off.
     let travelled = world_p.bridge2d.as_deref().and_then(Phase2dBridge::take_guest_travel);
     let place = |id: u32| vehicles.iter().find(|v| v.vehicle_id == id).map(|v| v.pos_game);
-    if let Some(vehicle_id) = travelled.and_then(|feet| state.travel_out(feet, place)) {
+    if travelled.and_then(|feet| state.travel_out(feet, place)).is_some() {
         info!("vehicle seat: Player {} left by a travel", state.local_peer_id + 1);
-        if let Some(tables) = world_p.tables.as_deref_mut() {
-            tables.send(0, game::VEHICLE_SEATS, SeatWireMsg::Leave { vehicle_id }.encode());
-        }
         if let Some(ride) = world_p.ride.as_deref_mut() {
             ride.set_local_pillion(None, None);
         }
@@ -2372,6 +2419,10 @@ fn handle_guest_coop_sync(
             ps.hold = None;
             ps.seated = false;
         }
+    }
+
+    if let (Some(tables), Some(vehicle_id)) = (world_p.tables.as_deref_mut(), state.travel_leave_due(dt)) {
+        tables.send(0, game::VEHICLE_SEATS, SeatWireMsg::Leave { vehicle_id }.encode());
     }
 
     // 3. Mirror host's authoritative seat table onto local vehicles (cars & bikes) so
@@ -2484,9 +2535,8 @@ fn handle_guest_coop_sync(
                             state.drive_input_accum %= DRIVE_INPUT_INTERVAL;
                             if let (Some(ride), Some(tables)) = (world_p.ride.as_deref(), world_p.tables.as_deref_mut()) {
                                 let shift = (ride.rider_weight() * 127.0).round() as i8;
-                                let msg = if shift != state.sent_weight.0 && state.sent_weight.1 >= WEIGHT_INTERVAL {
-                                    state.sent_weight = (shift, 0.0);
-                                    SeatWireMsg::RiderWeight { vehicle_id: vid, shift }
+                                let msg = if let Some(weight) = state.weight_message(vid, shift) {
+                                    weight
                                 } else {
                                     let (throttle, steer, brake, handbrake) = ride.bike_input();
                                     SeatWireMsg::DriveInput { vehicle_id: vid, throttle, steer, brake, handbrake }
@@ -3954,6 +4004,54 @@ mod tests {
         late_joiner.set_coop_role::<true>(true, false, 3);
         late_joiner.guest_apply_host_seats(decoded.vehicle_seats());
         assert_eq!(late_joiner.seat_assignments(), host.seat_assignments());
+    }
+
+    #[test]
+    fn a_refused_lean_and_release_are_refreshed_in_drive_slots() {
+        let mut guest = VehiclePassengersState::default();
+        for shift in [-95, 0] {
+            let expected = SeatWireMsg::RiderWeight { vehicle_id: 7, shift };
+            guest.sent_weight.1 += WEIGHT_INTERVAL;
+            assert_eq!(guest.weight_message(7, shift), Some(expected)); // refused
+            guest.sent_weight.1 += WEIGHT_INTERVAL;
+            assert_eq!(guest.weight_message(7, shift), None, "ordinary drive slot");
+            guest.sent_weight.1 += WEIGHT_REFRESH - WEIGHT_INTERVAL;
+            assert_eq!(guest.weight_message(7, shift), Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_refused_travel_leave_retries_only_for_the_old_seat() {
+        let mut guest = VehiclePassengersState::default();
+        guest.set_coop_role::<true>(true, false, 3);
+        let mut host = VehiclePassengersState::default();
+        host.put_in_seat((7, 1), VehicleOccupant::Player(3));
+        let old = host.wire_seat_entries();
+        guest.guest_apply_host_seats(&old);
+        assert_eq!(guest.travel_out([0.; 3], |_| None), Some(7));
+        assert_eq!(guest.travel_leave_due(0.0), Some(7)); // refused
+        guest.guest_apply_host_seats(&old);
+        assert_eq!(guest.travel_leave_due(0.1), None);
+        guest.guest_no_host_snapshot();
+        assert_eq!(guest.travel_leave_due(LEAVE_RETRY), Some(7));
+        guest.guest_apply_host_seats(&[]);
+        assert_eq!(guest.travel_leave_due(LEAVE_RETRY), None);
+
+        guest.guest_apply_host_seats(&old);
+        assert_eq!(guest.travel_out([0.; 3], |_| None), Some(7));
+        host.seats.clear();
+        host.put_in_seat((7, 0), VehicleOccupant::Player(3));
+        guest.guest_apply_host_seats(&host.wire_seat_entries());
+        assert!(guest.has_a_seat(3));
+        assert_eq!(guest.travel_leave_due(LEAVE_RETRY), None);
+
+        assert_eq!(guest.travel_out([0.; 3], |_| None), Some(7));
+        guest.enter_requested(7);
+        assert_eq!(guest.travel_leave_due(LEAVE_RETRY), None);
+        guest.guest_apply_host_seats(&old);
+        assert_eq!(guest.travel_out([0.; 3], |_| None), Some(7));
+        guest.set_coop_role::<true>(false, false, 0);
+        assert_eq!(guest.travel_leave_due(LEAVE_RETRY), None);
     }
 
     #[test]

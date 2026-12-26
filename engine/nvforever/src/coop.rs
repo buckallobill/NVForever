@@ -1060,6 +1060,21 @@ impl Coop {
         self.link.as_ref().is_some_and(|l| !l.is_host())
     }
 
+    /// Host: the last half second of player states can establish reach. The seat
+    /// request itself carries a preferred marker, which can be anywhere on the vehicle.
+    pub(crate) fn guest_can_board(
+        &self, id: u8, here: &Location, now: f32, center: Vec3, frame: Quat, half: Vec3,
+    ) -> bool {
+        let Some((at, state)) = self.peers.get(&id).filter(|p| !p.lost).and_then(|p| p.samples.back()) else {
+            return false;
+        };
+        if !(0.0..=0.5).contains(&(now - *at)) || state.loading() || state.place != place_of(here) {
+            return false;
+        }
+        let local = frame.inverse() * (Vec3::from_array(state.feet) - center);
+        local.distance(local.clamp(-half, half)) <= nvf_play::vehicle_prompt::USE_RANGE
+    }
+
     /// A guest's: where the host's player is, as last heard (the quest pilot's follower,
     /// `pilot.rs`). None while not joined, or the host is lost.
     pub(crate) fn host_spot(&self) -> Option<(Place, [f32; 3])> {
@@ -5223,7 +5238,11 @@ fn peer_lights<const MODDED: bool>(
                     vp.guest_apply_host_seats(host.vehicle_seats());
                 } else if MODDED {
                     let away = coop.peers.get(&0).filter(|p| !p.lost).and_then(|p| p.samples.back());
-                    vp.guest_apply_away_host_seats(away.map_or(&[][..], |(_, state)| state.vehicle_seats()));
+                    if let Some((_, state)) = away {
+                        vp.guest_apply_away_host_seats(state.vehicle_seats());
+                    } else {
+                        vp.guest_no_host_snapshot();
+                    }
                 }
             }
         }
@@ -6492,6 +6511,25 @@ mod tests {
         app.world_mut().resource_mut::<Coop>().peers.get_mut(&1).unwrap().lost = true;
         app.update();
         assert!(wants(&app).is_empty(), "lost");
+    }
+
+    #[test]
+    fn boarding_needs_recent_guest_feet_within_reach_in_this_space() {
+        let mut host = Coop::new("Host".into());
+        let here = Location { world: 7, interior: None };
+        let can_board = |host: &Coop, now| {
+            let turned = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+            host.guest_can_board(1, &here, now, Vec3::ZERO, turned, Vec3::new(20., 90., 30.))
+        };
+        assert!(!can_board(&host, 1.0));
+        let sample = |place, x| (1.0, PlayerState::at(place, [x, 0., 0.], 0.0));
+        host.peers.entry(1).or_default().samples.push_back(sample(Place::Exterior(7), 220.));
+        assert!(can_board(&host, 1.1), "beside the rotated chassis");
+        assert!(!can_board(&host, 1.6), "stale");
+        host.peers.get_mut(&1).unwrap().samples.push_back(sample(Place::Interior(7), 0.));
+        assert!(!can_board(&host, 1.1), "another space");
+        host.peers.get_mut(&1).unwrap().samples.push_back(sample(Place::Exterior(7), 5000.));
+        assert!(!can_board(&host, 1.1), "a distant guest cannot take even an empty driver seat");
     }
 
     /// A player who opens their Pip-Boy in a vehicle's seat keeps the pose of that seat here;
