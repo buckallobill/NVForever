@@ -37,6 +37,31 @@ impl JipStores {
     pub fn is_empty(&self) -> bool {
         self.aux.is_empty() && self.refmaps.is_empty() && self.strmaps.is_empty()
     }
+
+    /// What of the temporary (`*`) names a load in the same session keeps
+    /// (jip-variable-stores.md §1): all of it but what belongs to the game left behind,
+    /// which is array values and the references that game made (0xFF ids, which the loaded
+    /// game gives out again) as owner, key or value [design].
+    pub fn for_session(mut self) -> Self {
+        let made = |id: u32| id >> 24 == 0xFF;
+        let stays = |v: &XVal| !matches!(v, XVal::Array(_)) && !matches!(v, XVal::Ref(id) if made(*id));
+        self.aux.retain(|owner, names| {
+            // An element's place in its variable counts, so one bad element drops them all.
+            names.retain(|_, values| values.iter().all(stays));
+            !made(*owner) && !names.is_empty()
+        });
+        self.refmaps.retain(|_, pairs| {
+            pairs.retain(|(key, v)| !made(*key) && stays(v));
+            !pairs.is_empty()
+        });
+        self.strmaps.retain(|_, pairs| {
+            pairs.retain(|_, (_, v)| stays(v));
+            !pairs.is_empty()
+        });
+        self.cursor.clear();
+        self.strmap_cursor.clear();
+        self
+    }
 }
 
 /// Between a private name and its plugin in a store's key.
@@ -1386,6 +1411,33 @@ fn fast_atan2(y: f64, x: f64) -> f64 {
         a = -a;
     }
     f64::from(a).to_degrees()
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::{JipStores, XVal};
+
+    /// A load in the same session keeps the temporary names but what the old game made.
+    #[test]
+    fn a_session_keeps_all_but_what_the_old_game_made() {
+        let (player, made) = (0x14, 0xFF00_0801);
+        let mut s = JipStores::default();
+        let names = s.aux.entry(player).or_default();
+        names.insert("*num".into(), vec![XVal::Num(2.5), XVal::Str("x".into())]);
+        names.insert("*made".into(), vec![XVal::Num(1.0), XVal::Ref(made)]);
+        s.aux.entry(made).or_default().insert("*num".into(), vec![XVal::Num(1.0)]);
+        s.refmaps.insert("*map".into(), vec![(made, XVal::Num(1.0)), (0x0100_0800, XVal::Ref(player))]);
+        s.refmaps.insert("*gone".into(), vec![(player, XVal::Ref(made))]);
+        s.strmaps.entry("*str".into()).or_default().insert("k".into(), ("K".into(), XVal::Num(3.0)));
+
+        let kept = s.for_session();
+        assert_eq!(kept.aux.len(), 1);
+        assert_eq!(kept.aux[&player].len(), 1);
+        assert_eq!(kept.aux[&player]["*num"], [XVal::Num(2.5), XVal::Str("x".into())]);
+        assert_eq!(kept.refmaps.len(), 1);
+        assert_eq!(kept.refmaps["*map"], [(0x0100_0800, XVal::Ref(player))]);
+        assert_eq!(kept.strmaps["*str"]["k"].1, XVal::Num(3.0));
+    }
 }
 
 #[cfg(test)]

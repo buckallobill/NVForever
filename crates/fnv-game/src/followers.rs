@@ -438,11 +438,19 @@ impl Game<'_> {
 /// `actor.OpenTeammateContainer [ignoreTeammate]`: the container menu on the actor's
 /// inventory, "which allows the player to freely swap inventory with the actor"; without
 /// the flag only for the player's teammates [documented: GECK wiki
-/// OpenTeammateContainer]. The engine shows it (`Game::teammate_containers`) once no
-/// conversation is open [design: the calls are in result scripts of companions' lines].
+/// OpenTeammateContainer]. The engine shows it (`Game::teammate_containers`). From a result
+/// script of a line of the player's conversation it opens when the line is over, over the
+/// conversation, which goes on once it is closed ([`Game::open_held_container`], #10060).
 pub fn open_teammate_container(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     if a.num_or(0, 0.0) == 0.0 && !g.is_teammate(r) {
+        return Ok(Value::NONE);
+    }
+    // A line that ends the conversation leaves the menu to open after it, over the world. A
+    // talk the host runs for a guest (party mode) holds nothing: its lines are said at once.
+    let ending = g.dialogue.as_ref().is_some_and(|c| c.ending);
+    if (g.line_beginning || ending) && g.party.acting.is_none() {
+        g.container_after_line.push(r);
         return Ok(Value::NONE);
     }
     g.teammate_containers.push(r);

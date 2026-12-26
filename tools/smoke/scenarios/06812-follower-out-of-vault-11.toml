@@ -1,0 +1,26 @@
+[[scenario]]
+name = "follower-out-of-vault-11"
+source = "issue #10013 (player report R-Y955VW74): leaving Vault 11 by its door (0x000E5F86), the player arrives at (25396, 22204, 5168), 504 units from the nearest navmesh (fnvtool nav near); followers were put 160 units to each side of there, in the rock, and stayed stuck. They are put on the navmesh down the way out instead (engine/nvforever/src/residents.rs Beside)"
+note = "Boone is moved to the player at 2 s and hired by his recruit line (INFO 0x0015F30D, as follower-boone) at 3 s; the player goes out by the door at 10 s and is put 1,900 units down the way out at 60 s (the arrival's loading screen took 28 s on a busy machine), for him to follow. At 85 s he is put where the report's follower stood stuck, (25273, 22101, 5168), over 512 units from the navmesh with the player on it: he is put beside the player again"
+areas = ["followers", "ai"]
+paths = ["crates/fnv-game/src/followers.rs", "engine/nvforever/src/residents.rs"]
+env = { RUST_LOG = "info", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_SCRIPT = "2:moveto:CraigBooneREF:player:0:100:0,3:info:0x0015F30D:CraigBooneREF,10:activate:0x000E5F86,85:moveto:CraigBooneREF:0x000E6485:-40:-189:-20", NVF_PLAY_TEST_GOTO = "60:26900:21100:5030" }
+args = ["--cell", "Vault11a", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 125
+expect = [
+  { re = 'CraigBooneREF: package FollowersBooneFollowPlayerDEFAULT', label = "hired by his recruit line: his Follow package" },
+  { re = 'followers: CraigBooneREF \S+ brought along to \(-?\d+, -?\d+, 5168\), off the navmesh beside the player: put at \(-?\d+, -?\d+, \d+\) instead', label = "his place beside the player, in the rock, is left for one on the navmesh" },
+  { re = 'CraigBooneREF: put at .* with the player \(teammate\)', label = "brought along through the door" },
+]
+forbid = [
+  { re = 'CraigBooneREF: (runs|walks) after .* 0 units to go', label = "sets off anew though it stands where its way ends" },
+]
+order = [[
+  { re = 'CraigBooneREF: put at \(25273, 22101, 5168\) .* by a script', label = "put where the report's follower stuck" },
+  { re = 'followers: CraigBooneREF \S+ at \(.*\) is cut off, .*: put beside the player again', label = "freed: put beside the player again" },
+  { re = 'CraigBooneREF: put at .* with the player \(teammate\)', label = "back beside the player" },
+], [
+  { re = 'CraigBooneREF: put at .* with the player \(teammate\)', label = "out of the vault with the player" },
+  { re = 'test aid: go to \(26900, 21100', label = "the player is down the way out" },
+  { re = 'CraigBooneREF: (runs|walks) after ', label = "follows the player away" },
+]]

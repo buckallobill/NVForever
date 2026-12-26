@@ -10,11 +10,12 @@
 use fnv_extender::traits::*;
 use bevy::prelude::*;
 use bevy::tasks::{ComputeTaskPool, ParallelSliceMut};
+use fnv_actor::clip_names::{self, Fit};
 use fnv_actor::locomotion::{choose_with_speed, hurt_move_in, wrap01, Blend, Body, Choice, ClipInfo, Dir, LocomotionSet, Move, Slot, HURT_FOLDER, RATE_MAX, RATE_MIN};
 use fnv_nav::follow::{heading_delta, SPOT_TURN_RATE, SPOT_TURN_START};
 use nvf_assets::actor::{bind_clip, clip_binding, ClipSource, PreparedSkeleton};
 use nvf_assets::anim_play::{BlendPlayer, BoundClip, Layer, PoseMask, MAX_LAYERS};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::sync::Arc;
 
@@ -216,10 +217,10 @@ impl ClipSet {
     }
 
     /// This set with script replacements (kNVSE's SetActorAnimationPath): a file whose
-    /// stem is the standing stance's name of a move (`mtidle.kf` for Idle) takes that
-    /// move [hypothesis: the move by the file's name; observed: `h2hidle.kf`, group
-    /// H2HIdle, did not change Idle]. Paths are under meshes. Also returns how many moves
-    /// were replaced.
+    /// stem is the standing stance's name of a move (`mtidle.kf` for Idle), or that name
+    /// with more after it ([`replacement_files`]), takes that move [hypothesis: the move by
+    /// the file's name; observed: `h2hidle.kf`, group H2HIdle, did not change Idle]. Paths
+    /// are under meshes. Also returns how many moves were replaced.
     pub fn with_replacements(&self, ctx: &mut impl ClipSource, skel: &PreparedSkeleton, paths: &[String]) -> (ClipSet, usize) {
         self.with_replacements_for_stances(ctx, skel, paths, &[STANCE])
     }
@@ -414,22 +415,29 @@ impl ClipSet {
 
 /// The files among `paths` (script replacements, under meshes) that take a move of one of
 /// `stances` in [`ClipSet::with_replacements_for_stances`], with that move, as `meshes\…`
-/// paths: those it reads.
+/// paths: those it reads. In the order they apply, a later one over an earlier: the stack's,
+/// except that beside the last file of a folder for a move those with more in their name than
+/// the move's (`mtForward v2.kf`, #9842) come before one of its name
+/// (`fnv_actor::clip_names::replacement`, in the form of a list so that a file that does not
+/// load leaves the one under it). The game's own longer names of moves are the limping and
+/// toddler clips, which `clip_names` knows [observed: `fnvtool bsa list` of `Fallout - Meshes.bsa`],
+/// so no file list is asked.
 pub fn replacement_files(paths: &[String], stances: &[&str]) -> Vec<(Move, String)> {
-    let stances: Vec<String> = stances.iter().map(|s| s.to_ascii_lowercase()).collect();
-    paths
+    let moves: HashMap<String, Move> = stances.iter().flat_map(|s| Move::ALL.into_iter().map(move |m| (format!("{s}{}", m.group()).to_ascii_lowercase(), m))).collect();
+    let found: Vec<(Move, String, bool, &String)> = paths
         .iter()
-        .filter_map(|p| {
-            let p = p.replace('/', "\\");
-            let stem = p.rsplit('\\').next().unwrap_or("").to_ascii_lowercase();
-            let stem = stem.strip_suffix(".kf").unwrap_or(&stem);
-            let m = Move::ALL.into_iter().find(|m| {
-                let group = m.group().to_ascii_lowercase();
-                stances.iter().any(|stance| stem == format!("{stance}{group}"))
-            })?;
-            Some((m, format!("meshes\\{p}")))
-        })
-        .collect()
+        .filter_map(|p| clip_names::find(p, |n| moves.get(n).copied(), |_| false).map(|(fit, m)| (m, clip_names::folder(p), fit == Fit::Exact, p)))
+        .collect();
+    // Each file at the place of the last one of its folder for the move.
+    let mut order: Vec<usize> = (0..found.len()).collect();
+    order.sort_by_cached_key(|&i| (found.iter().rposition(|f| (f.0, &f.1) == (found[i].0, &found[i].1)), found[i].2));
+    let meshes = |p: &str| {
+        let p = p.replace('/', "\\");
+        let p = p.trim_start_matches('\\');
+        // A script may name the file from `meshes\` on.
+        if p.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("meshes\\")) { p.to_string() } else { format!("meshes\\{p}") }
+    };
+    order.into_iter().map(|i| (found[i].0, meshes(found[i].3))).collect()
 }
 
 /// Apply the in-place policy for the selected move, including script replacements
@@ -612,7 +620,7 @@ fn under_clip(idle: &BoundClip) -> BoundClip {
             cycle_type: c.cycle_type, tracks: Vec::new(), priorities: Vec::new(),
             skipped: 0, accum_root: None, text_keys: Vec::new(), visibility: Vec::new(),
             emitters: Vec::new(), materials: c.materials.clone(), free: Vec::new(),
-            free_visibility: Vec::new(), lights: Vec::new(),
+            head_track: None, free_visibility: Vec::new(), lights: Vec::new(),
         }),
         tracks: idle.tracks.iter().filter(|(i, _, _)| Some(*i) != idle.root).map(|(i, t, _)| (*i, t.clone(), UNDER_PRIORITY)).collect(),
         root: None,
@@ -2047,7 +2055,7 @@ mod tests {
         use fnv_nif::anim::{Channel, TransformTrack};
         let track = Arc::new(TransformTrack { translation: Channel::Static(Some([x, 0.0, 0.0])), rotation: Channel::Static(None), euler: None, scale: Channel::Static(None), per_cycle: None });
         let clip = nvf_assets::anim_play::Clip {
-            name: String::new(), start: 0.0, stop: 1.0, frequency: 1.0, cycle_type: 0, tracks: Vec::new(), priorities: Vec::new(), skipped: 0, accum_root: None, text_keys: Vec::new(), visibility: Vec::new(), emitters: Vec::new(), materials: Vec::new(), free: Vec::new(), free_visibility: Vec::new(), lights: Vec::new(),
+            name: String::new(), start: 0.0, stop: 1.0, frequency: 1.0, cycle_type: 0, tracks: Vec::new(), priorities: Vec::new(), skipped: 0, accum_root: None, text_keys: Vec::new(), visibility: Vec::new(), emitters: Vec::new(), materials: Vec::new(), free: Vec::new(), head_track: None, free_visibility: Vec::new(), lights: Vec::new(),
         };
         Arc::new(BoundClip { clip: Arc::new(clip), tracks: vec![(0, track, 30)], root: None, root_track: None, carried: None, hold_xy: None, unbound: Default::default() })
     }
@@ -2156,7 +2164,7 @@ mod tests {
     fn set() -> Arc<ClipSet> {
         // Infos only (no bound tracks are needed to choose and blend).
         let bound = Arc::new(BoundClip { clip: Arc::new(nvf_assets::anim_play::Clip {
-            name: String::new(), start: 0.0, stop: 1.0, frequency: 1.0, cycle_type: 0, tracks: Vec::new(), priorities: Vec::new(), skipped: 0, accum_root: None, text_keys: Vec::new(), visibility: Vec::new(), emitters: Vec::new(), materials: Vec::new(), free: Vec::new(), free_visibility: Vec::new(), lights: Vec::new(),
+            name: String::new(), start: 0.0, stop: 1.0, frequency: 1.0, cycle_type: 0, tracks: Vec::new(), priorities: Vec::new(), skipped: 0, accum_root: None, text_keys: Vec::new(), visibility: Vec::new(), emitters: Vec::new(), materials: Vec::new(), free: Vec::new(), head_track: None, free_visibility: Vec::new(), lights: Vec::new(),
         }), tracks: Vec::new(), root: None, root_track: None, carried: None, hold_xy: None, unbound: Default::default() });
         let mut s = ClipSet::default();
         for (m, duration, speed) in [(Move::Idle, 4.0, 0.0), (Move::Forward, 1.2, 85.26), (Move::Backward, 1.133, 67.44), (Move::TurnLeft, 1.0, 0.0), (Move::TurnRight, 1.0, 0.0)] {
@@ -2593,6 +2601,7 @@ mod tests {
             materials: vec![],
             free: vec![],
             free_visibility: vec![],
+            head_track: None,
             lights: vec![],
         })
     }
@@ -2664,5 +2673,39 @@ mod tests {
         assert_eq!(replaced.clips[&Move::Forward].path, "meshes\\custom\\swimmtforward.kf");
         assert_eq!(replaced.clips[&Move::Idle].path, "meshes\\custom\\swimidle.kf");
         assert!(!replaced.clips.contains_key(&Move::Backward));
+    }
+
+    /// #9842: `mtForward v2.kf` stands for `mtforward.kf`, a limping clip does not; beside it a
+    /// file of the move's own name wins, over another folder's the later one.
+    #[test]
+    fn a_move_takes_a_replacement_with_more_in_its_name() {
+        let paths: Vec<String> = [
+            "x\\mtForward.kf", "x/mtForward v2.kf", "x\\mtBackward_a.kf", "x\\mtBackward_b.KF", "x\\mtLeft_hurt.kf", "x\\mtFastForward_partial.kf", "x\\mtForwardWalk.kf", "x\\mtRight.kf",
+            "y\\mtRight v2.kf",
+        ]
+        .map(String::from)
+        .to_vec();
+        let found = replacement_files(&paths, &[STANCE]);
+        assert_eq!(
+            found,
+            [
+                (Move::Forward, "meshes\\x\\mtForward v2.kf".to_string()),
+                (Move::Forward, "meshes\\x\\mtForward.kf".to_string()),
+                (Move::Backward, "meshes\\x\\mtBackward_a.kf".to_string()),
+                (Move::Backward, "meshes\\x\\mtBackward_b.KF".to_string()),
+                (Move::Right, "meshes\\x\\mtRight.kf".to_string()),
+                (Move::Right, "meshes\\y\\mtRight v2.kf".to_string()),
+            ]
+        );
+        for named in ["Meshes/x/mtForward v2.kf", "\\Meshes\\x\\mtForward v2.kf"] {
+            let found = replacement_files(&[named.to_string()], &[STANCE]);
+            assert_eq!(found, [(Move::Forward, "Meshes\\x\\mtForward v2.kf".to_string())], "named from `meshes\\` on: not put before it twice");
+        }
+        let mut src = MockClips { clips: found.iter().map(|(_, p)| (p.to_ascii_lowercase(), dummy_clip("x"))).collect() };
+        let (set, _) = ClipSet::default().with_replacements(&mut src, &PreparedSkeleton::default(), &paths);
+        assert_eq!(set.clips[&Move::Forward].path, "meshes\\x\\mtForward.kf");
+        assert_eq!(set.clips[&Move::Backward].path, "meshes\\x\\mtBackward_b.KF");
+        assert_eq!(set.clips[&Move::Right].path, "meshes\\y\\mtRight v2.kf");
+        assert_eq!(set.clips.len(), 3);
     }
 }

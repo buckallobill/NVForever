@@ -30,6 +30,10 @@ pub(super) const LOCKOUT: u32 = 9277;
 /// The host's out-cold and compass-hidden actors (#9276, [`crate::out_cold`]): host to
 /// guest only. A guest without it draws them from its own game, as before.
 pub(super) const OUT_COLD: u32 = 9276;
+/// The angles of an explosion a script placed at a turned reference (#10059), after the rest
+/// of the reliable [`crate::repl::Blast`]. A peer without it gets the blast without them and
+/// draws it upright, as before.
+pub(super) const BLAST_TURN: u32 = 10059;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
 const _: () = assert!(LOCAL.len() <= LIMIT);
@@ -64,12 +68,14 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         PARTY_GUEST_MENU => Some("Party Guest Menu"),
         CHAT => Some("Co-op Chat"),
         8167 => Some("Party Host Busy"),
+        10012 => Some("Guest Quest Tools"),
         REWARD_EARLY => Some("Early Quest Rewards"),
         VATS_STYLE_LOCK => Some("V.A.T.S. Style Lock"),
         SNEAK => Some("Guest Sneak"),
         STEALTH => Some("Stealth Fields"),
         LOCKOUT => Some("Terminal Lockout"),
         OUT_COLD => Some("Out-Cold Actors"),
+        BLAST_TURN => Some("Placed Explosion Turn"),
         _ => None,
     }
 }

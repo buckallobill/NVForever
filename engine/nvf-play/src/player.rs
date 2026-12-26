@@ -3799,11 +3799,47 @@ mod tests {
             assert!((turn.1 / (sight * 0.5).tan() - hip_vel_y).abs() < 1e-5);
         }
 
+        // One mouse count at the default sensitivity, on a picture 1,000 pixels high: through a
+        // scope it moves the picture several pixels, the smallest step there is, with the match
+        // on no further than unzoomed (#8269; docs/spec-notes/weapon-scopes.md §5a).
+        let sight = vertical_fov(20.0);
+        let pixels = |turn: f32, fov: f32| turn / 80.0 * 500.0 / (fov * 0.5).tan();
+        let scope = crate::aim_zoom::AimZoom::down_the_sights(base, sight);
+        let unzoomed = pixels(hip.0, base);
+        assert!(unzoomed < 2.0, "{unzoomed}");
+        assert!(pixels(turned(false, 1.0, scope).0, sight) > 4.0 * unzoomed);
+        assert!((pixels(turned(true, 1.0, scope).0, sight) - unzoomed).abs() < 1e-3);
+
         // Turning Pixel Velocity Match off reverts to manual Aim Sensitivity (2.5x).
         let sight = vertical_fov(20.0);
         let manual = turned(false, 2.5, crate::aim_zoom::AimZoom::down_the_sights(base, sight));
         assert!((manual.0 - hip.0 * 2.5).abs() < 1e-6);
         assert!((manual.1 - hip.1 * 2.5).abs() < 1e-6);
+    }
+
+    /// Through a scope the view turns by the same angle for every mouse count, whatever the
+    /// frame's length and however many counts it got, all of them in that frame: the look adds
+    /// no uneven steps to the frame pacing's own (#8269).
+    #[test]
+    fn a_scoped_look_follows_the_mouse_evenly_at_uneven_frame_times() {
+        let zoom = crate::aim_zoom::AimZoom::down_the_sights(crate::free_cam::vertical_fov(75.0), crate::free_cam::vertical_fov(20.0));
+        for matched in [false, true] {
+            let mut app = gyro_look_app();
+            app.world_mut().remove_resource::<GyroLook>();
+            app.world_mut().resource_mut::<Bindings>().aim_pixel_velocity = [matched, false];
+            app.insert_resource(zoom);
+            let per_count = crate::bindings::MOUSE_SENSITIVITY * if matched { zoom.pixel_velocity_scale() } else { 1.0 };
+            // A mouse moved at a steady 1,000 counts a second, frames of one to three refreshes.
+            for ms in [17_u64, 33, 17, 50, 33, 17, 0, 50] {
+                let counts = ms as f32;
+                app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(ms));
+                app.world_mut().resource_mut::<AccumulatedMouseMotion>().delta = Vec2::new(counts, 0.0);
+                let before = app.world().resource::<Player>().heading;
+                app.update();
+                let turned = app.world().resource::<Player>().heading - before;
+                assert!((turned - counts * per_count).abs() < 1e-6, "match {matched}, {ms} ms: {turned}");
+            }
+        }
     }
 
     fn close(a: [f32; 2], b: [f32; 2]) -> bool {

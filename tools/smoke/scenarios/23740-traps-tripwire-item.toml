@@ -1,0 +1,15 @@
+[[scenario]]
+name = "traps-tripwire-item"
+source = "#10030, #10031: a loose item falling through a tripwire sets off what it is rigged to (docs/spec-notes/traps.md §1.1)"
+note = "The Nipton house of traps-tripwire. A bottle (0x0010A1F6) made at the player is moved 60 units over the wire 0x00139522 and falls through it; the wire's shotgun 0x0013951E fires. The player stays at the door"
+areas = ["traps", "scripts", "physics"]
+paths = ["engine/nvf-play/src/script_trigger.rs", "crates/fnv-phys/src/trap_zones.rs", "crates/fnv-game/src/traps.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "8:player.placeatme 0010A1F6 1;9:ff000000.moveto 00139522 0 0 60;9.5:close" }
+args = ["--cell", "NiptonHouse8Paranoid", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 16
+order = [[
+  { re = 'script: .*FF000000\S* entered trigger .*00139522' },
+  { re = 'script: activate parent 0x00139522 sets off 0x0013951E after 0\.00 s' },
+  { re = 'combat: FireWeapon: 0x0013951E fires ' },
+]]
+forbid = [{ re = 'script: player entered trigger 0x00139522', label = "the player stays clear" }]

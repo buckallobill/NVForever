@@ -157,6 +157,7 @@ use crate::sim::SimState;
 use crate::{space, PlaySet, PlayState, PlayWorld};
 
 pub(crate) mod hit_effects;
+mod live_settings;
 pub mod held_grenade_probe;
 mod projectile_launch;
 mod script_weapon_stats;
@@ -754,6 +755,10 @@ pub struct ExplosionFx {
     /// (`nvforever::shot_fx` aligns the model with it unless the EXPL always uses the
     /// world's orientation).
     pub normal: Option<V3>,
+    /// The angles (x, y, z in radians, as a reference's) of the turned reference a script
+    /// placed it at: its model takes them instead of the ground's normal (#10059). `None`
+    /// for a blast of a hit, a mine, a destructible, and one with no angles to take.
+    pub turn: Option<V3>,
     /// How it is drawn.
     pub look: ExplosionLook,
     /// Co-op sends it to the other players' games: any blast this game's simulation makes,
@@ -1721,6 +1726,11 @@ const AIM_REACH: f32 = 100_000.0;
 pub struct Combat {
     pub forms: CombatForms,
     pub rules: Rules,
+    /// The `World::settings_generation` `forms.settings` were read at (`live_settings`).
+    settings_at: Option<u64>,
+    /// Goes up when a game setting combat reads changed: what is kept from `forms.settings`
+    /// elsewhere (mines, dismemberment) is read again.
+    pub(crate) settings_revision: u64,
     pub tuning: CombatTuning,
     /// The weapon in use: the equipped one, else the Fists.
     weapon: Option<FormId>,
@@ -1931,11 +1941,13 @@ impl Combat {
     pub(crate) fn from_forms(forms: CombatForms) -> Self {
         let rules = Rules::from_forms(&forms);
         // A thrown grenade's restitution (combat-rules.md §5).
-        let grenade_restitution = forms.setting("fGrenadeRestitution").unwrap_or(CombatTuning::default().grenade_restitution);
+        let grenade_restitution = forms.setting(live_settings::GRENADE_RESTITUTION).unwrap_or(CombatTuning::default().grenade_restitution);
         let fists = forms.by_edid("Fists");
         Combat {
             forms,
             rules,
+            settings_at: None,
+            settings_revision: 0,
             tuning: CombatTuning {
                 grenade_restitution,
                 ..CombatTuning::default()
@@ -2257,7 +2269,7 @@ impl Combat {
         f.p.alive = false;
         let (explosion, at) = (f.p.explosion, f.p.pos);
         if let Some(x) = explosion {
-            self.boom.push(QueuedBlast { id: x, at, cause: Some(Cause { actor: by.0, weapon: by.1, vats: true }), normal: None, source: None, emitter: None, placed: None });
+            self.boom.push(QueuedBlast { id: x, at, cause: Some(Cause { actor: by.0, weapon: by.1, vats: true }), normal: None, source: None, emitter: None, placed: None, turn: None });
         }
         Some(explosion.is_some())
     }
@@ -2281,7 +2293,7 @@ impl Combat {
     /// A blast with no projectile (a Meltdown, a reverse pickpocket's): its explosion at
     /// `at`, the hits of `by` (an actor and that weapon), when someone. Shared as any blast.
     pub(crate) fn mine_explodes(&mut self, explosion: FormId, at: V3, by: Option<(FormId, FormId)>) {
-        self.boom.push(QueuedBlast { id: explosion, at, cause: by.map(|(actor, weapon)| Cause { actor, weapon, vats: false }), normal: None, source: None, emitter: None, placed: None });
+        self.boom.push(QueuedBlast { id: explosion, at, cause: by.map(|(actor, weapon)| Cause { actor, weapon, vats: false }), normal: None, source: None, emitter: None, placed: None, turn: None });
     }
 
     /// A placed mine goes off (`crate::mines`): as [`Self::mine_explodes`], and marked a
@@ -2306,6 +2318,8 @@ struct QueuedBlast {
     /// The reference a script's PlaceAtMe made for it, which is the blast's own and goes
     /// with it (`Game::placed_explosion_goes_off`, #9550).
     placed: Option<FormId>,
+    /// The angles of the reference a script placed it at ([`ExplosionFx::turn`]).
+    turn: Option<V3>,
 }
 
 /// A thrown weapon whose projectile ended (`crate::thrown`): the weapon it was, its PROJ,
@@ -2546,6 +2560,33 @@ impl Combat {
             self.remember_chosen_ammo(id, next);
         }
         Some(next)
+    }
+
+    /// The player chose `ammo` for the weapon in hand (the Pip-Boy's Ammo tab, #10053), the
+    /// type already loaded too: the magazine's rounds go back to the reserve, and with the
+    /// weapon `out` a reload follows once the game runs on; put away, none does, not on
+    /// drawing it either [observed: capture p58f_ammo_tab_10053, 2026-12-26]. In god mode
+    /// (`god`) the magazine stays full [design]. Remembered with `keep_chosen`. `false`, and
+    /// nothing done, for a type the weapon does not fire or one not `carried`.
+    pub fn load_chosen(&mut self, ammo: FormId, out: bool, keep_chosen: bool, god: bool, carried: impl Fn(FormId) -> bool) -> bool {
+        let Some(id) = self.weapon else { return false };
+        let fires = self.forms.weapons.get(&id).is_some_and(|w| self.forms.ammo_choices(w).contains(&ammo));
+        if !fires || !carried(ammo) {
+            return false;
+        }
+        self.ammo = Some(ammo);
+        if keep_chosen {
+            self.remember_chosen_ammo(id, ammo);
+        }
+        if let Some(cycle) = self.cycle.as_mut().filter(|_| !god) {
+            if out {
+                cycle.swap_ammo();
+            } else {
+                cycle.empty_put_away();
+            }
+        }
+        info!("combat: ammo {} chosen in the Pip-Boy{}", self.forms.ammo.get(&ammo).and_then(|a| a.edid.clone()).unwrap_or_default(), if out { "" } else { ", the weapon put away" });
+        true
     }
 
     /// The weapon in use and its Sight FOV (degrees), when it is a gun with sights (Sight
@@ -2997,6 +3038,10 @@ impl Plugin for CombatPlugin {
             // Last in the frame's play: the marks of this frame's shots, the hit effects the
             // scripts ended (#7899).
             .add_systems(Update, (draw_marks, watch_hit_effects).after(PlaySet::Sync).run_if(resource_exists::<Combat>))
+            // Before Activation, so the hits see what the console, a load or the last frame's
+            // scripts set; after Scripts, so the menus show this frame's.
+            .add_systems(Update, live_settings::sync.in_set(TakeScriptChanges::BeforeAttacks(Taken::Settings)).run_if(resource_exists::<Combat>))
+            .add_systems(Update, live_settings::sync.in_set(TakeScriptChanges::BeforeMenus(Taken::Settings)).run_if(resource_exists::<Combat>))
             // The frame a crossing's swap trades the physics worlds (end of PlaySet::Physics),
             // before the shots step in PlaySet::Activation (#5771). Its message registered here
             // too: apps built without the seamless plugin (tests) still run the system.
@@ -7013,7 +7058,7 @@ fn hit_player(rt: &mut crate::script::Runtime, sim: &mut SimState, dealt: f32, i
     }
     r.crippled |= !blast_limbs(rt, sim, FormId::PLAYER_REF, info, blast, &r).is_empty();
     stats.player_damage += r.dealt as f32;
-    info!("combat: {by} hits the player for {:.1}, health {:.0}/{:.0}", r.dealt, r.health, r.max_health);
+    info!("combat: {by} hits the player for {:.1}, health {}/{:.0}", r.dealt, fnv_game::combat::health_text(r.health), r.max_health);
     if !r.immune && r.dealt > 0.0 {
         feedback.player_hurt.push((r.dealt as f32, r.max_health as f32));
     }
@@ -7577,14 +7622,14 @@ fn melee(
             }
             match r {
                 Some(r) => info!(
-                    "combat: {}{} hits {target} on {} for {:.1} (DT {:.0}{}), health {:.0}/{:.0}, knockback {push:.0}",
+                    "combat: {}{} hits {target} on {} for {:.1} (DT {:.0}{}), health {}/{:.0}, knockback {push:.0}",
                     w.edid.as_deref().unwrap_or("?"),
                     if power.is_some() { " power attack" } else { "" },
                     bp.as_ref().and_then(|b| b.name.as_deref()).unwrap_or("the body"),
                     r.dealt,
                     d.dt,
                     crit_note(&a, &d),
-                    r.health,
+                    fnv_game::combat::health_text(r.health),
                     r.max_health
                 ),
                 None => info!("combat: melee hit {target} for {:.1} (no script runtime: not applied)", d.dealt),
@@ -7681,7 +7726,7 @@ fn queue_destruction(c: &mut Combat, sim: &SimState, r: FormId, ch: &Destruction
         if ch.explosions.is_empty() { String::new() } else { format!(", {} explosion(s)", ch.explosions.len()) }
     );
     if let Some(at) = at {
-        c.boom.extend(ch.explosions.iter().map(|&id| QueuedBlast { id, at, cause, normal: None, source: None, emitter: Some(r), placed: None }));
+        c.boom.extend(ch.explosions.iter().map(|&id| QueuedBlast { id, at, cause, normal: None, source: None, emitter: Some(r), placed: None, turn: None }));
         // Its stages' debris, thrown by the engine (nvforever `dismember.rs`).
         c.debris.extend(ch.debris.iter().map(|&(d, n)| ObjectDebris { reference: r, at, debris: d, count: n, outlives: false }));
     }
@@ -8118,7 +8163,7 @@ fn actor_attacks(
         }
         if b.target != FormId::PLAYER_REF {
             if let Some(r) = r {
-                info!("combat: {} strikes {} with {} for {:.1}, health {:.0}/{:.0}", b.attacker, b.target, w.edid.as_deref().unwrap_or("?"), r.dealt, r.health, r.max_health);
+                info!("combat: {} strikes {} with {} for {:.1}, health {}/{:.0}", b.attacker, b.target, w.edid.as_deref().unwrap_or("?"), r.dealt, fnv_game::combat::health_text(r.health), r.max_health);
             }
         }
     }
@@ -8387,8 +8432,8 @@ fn fly(
                     }
                     continue;
                 }
-                CombatRequest::Explode { explosion, at, source, placed } => {
-                    c.boom.push(QueuedBlast { id: explosion, at, cause: None, normal: None, source, emitter: None, placed: Some(placed) });
+                CombatRequest::Explode { explosion, at, source, placed, turn } => {
+                    c.boom.push(QueuedBlast { id: explosion, at, cause: None, normal: None, source, emitter: None, placed: Some(placed), turn });
                     continue;
                 }
                 // A creature shot dead sets off its destruction stage (#8149, #9129); a
@@ -8418,7 +8463,7 @@ fn fly(
                             continue;
                         }
                     }
-                    c.boom.push(QueuedBlast { id: explosion, at: point, cause: Some(Cause::of(&f.by)), normal, source: None, emitter: None, placed: None });
+                    c.boom.push(QueuedBlast { id: explosion, at: point, cause: Some(Cause::of(&f.by)), normal, source: None, emitter: None, placed: None, turn: None });
                     n += 1;
                 }
             }
@@ -8437,7 +8482,7 @@ fn fly(
                     continue;
                 }
                 effects.5.write(crate::RefChanged::new(id.0));
-                c.boom.push(QueuedBlast { id: explosion, at: pos, cause: Some(Cause { actor, weapon, vats: false }), normal: None, source: None, emitter: None, placed: None });
+                c.boom.push(QueuedBlast { id: explosion, at: pos, cause: Some(Cause { actor, weapon, vats: false }), normal: None, source: None, emitter: None, placed: None, turn: None });
                 n += 1;
             }
             info!("combat: {actor} detonates placed explosives: {n}");
@@ -8730,7 +8775,7 @@ fn fly(
                         if let Some(r) = shot_ref {
                             pre_explode.push((c.boom.len(), r, f.by.actor));
                         }
-                        c.boom.push(QueuedBlast { id: explosion, at: point, cause: Some(Cause::of(&f.by)), normal, source: None, emitter: None, placed: None });
+                        c.boom.push(QueuedBlast { id: explosion, at: point, cause: Some(Cause::of(&f.by)), normal, source: None, emitter: None, placed: None, turn: None });
                     }
                     ProjEvent::Explode { .. } => {}
                     ProjEvent::Settled { point, .. } => c.settled.push(SettledMine { proj: f.proj, point, dir: f.dir, actor: f.by.actor }),
@@ -8910,7 +8955,7 @@ fn fly(
     // Explosions, with those they set off, a bounded number per frame.
     let mut n = 0;
     while let Some(blast_req) = c.boom.pop() {
-        let QueuedBlast { id, at, cause, normal, source, emitter, placed } = blast_req;
+        let QueuedBlast { id, at, cause, normal, source, emitter, placed, turn } = blast_req;
         n += 1;
         if n > MAX_EXPLOSIONS_PER_FRAME {
             warn!("combat: more than {MAX_EXPLOSIONS_PER_FRAME} explosions in one frame; {} left for the next", c.boom.len() + 1);
@@ -8950,7 +8995,7 @@ fn fly(
         let own = cause.is_some_and(|c| c.actor == FormId::PLAYER_REF);
         // A script may set off a body part's own blast.
         let gore = c.forms.body_part_blast(id);
-        effects.2.write(ExplosionFx { explosion: id, point: at, cause: cause.map(|c| c.actor), normal: ground.as_ref().map(|g| g.normal), look, gore, shared, own, remote: false, stump: None });
+        effects.2.write(ExplosionFx { explosion: id, point: at, cause: cause.map(|c| c.actor), normal: ground.as_ref().map(|g| g.normal), turn, look, gore, shared, own, remote: false, stump: None });
         if let Some((surface, receiver)) = water {
             let point = [at[0], at[1], surface];
             let blast = SurfaceBlast { radius: x.radius, depth: surface - at[2], reach };
@@ -8958,7 +9003,7 @@ fn fly(
             stats.water_blasts += 1;
             info!("combat: explosion {} throws up water at ({:.0}, {:.0}, {:.0}), {:.0} units from the surface", x.edid.as_deref().unwrap_or("?"), point[0], point[1], point[2], (at[2] - surface).abs());
             // No one's: it is not heard as a second blast (detection hears the blast's).
-            effects.2.write(ExplosionFx { explosion: WATER_EXPLOSION, point, cause: None, normal: None, look: ExplosionLook::WaterSurface, gore: false, shared, own, remote: false, stump: None });
+            effects.2.write(ExplosionFx { explosion: WATER_EXPLOSION, point, cause: None, normal: None, turn: None, look: ExplosionLook::WaterSurface, gore: false, shared, own, remote: false, stump: None });
             if let Some(splash) = sfx.as_deref().and_then(|s| s.forms.explosions.get(&WATER_EXPLOSION)) {
                 for sound in splash.sound_1.into_iter().chain(splash.sound_2) {
                     effects.0.write(PlaySound { sound, at: Some(point) });
@@ -9133,11 +9178,11 @@ fn fly(
                     }
                 }
                 info!(
-                    "combat: blast {} on {target} at {:.0}: {:.1} health damage, health {:.0}/{:.0}{}",
+                    "combat: blast {} on {target} at {:.0}: {:.1} health damage, health {}/{:.0}{}",
                     x.edid.as_deref().unwrap_or("?"),
                     b.distance,
                     r.dealt,
-                    r.health,
+                    fnv_game::combat::health_text(r.health),
                     r.max_health,
                     if down { ", knocked down" } else if rolled { ", knockdown refused (No Knockdowns, or the player seated or talking)" } else { "" }
                 );
@@ -9550,12 +9595,12 @@ fn fly(
         }
         match r {
             Some(r) => info!(
-                "combat: hit {target} on {} for {:.1} (DT {:.0}{}), health {:.0}/{:.0}{}",
+                "combat: hit {target} on {} for {:.1} (DT {:.0}{}), health {}/{:.0}{}",
                 bp.as_ref().and_then(|b| b.name.as_deref()).unwrap_or("the body"),
                 r.dealt,
                 d.dt,
                 crit_note(&a, &d),
-                r.health,
+                fnv_game::combat::health_text(r.health),
                 r.max_health,
                 if r.immune { ", takes no damage" } else { "" }
             ),
@@ -11222,6 +11267,8 @@ mod tests {
             let mut combat = Combat {
                 forms: CombatForms::default(),
                 rules: Rules::defaults(),
+                settings_at: None,
+                settings_revision: 0,
                 tuning: CombatTuning::default(),
                 blood_rng: SplitMix(6),
                 blood_chance_logged: false,
@@ -11512,6 +11559,8 @@ mod tests {
             let combat = Combat {
                 forms,
                 rules: Rules::defaults(),
+                settings_at: None,
+                settings_revision: 0,
                 tuning: CombatTuning::default(),
                 blood_rng: SplitMix(6),
                 blood_chance_logged: false,
@@ -11693,6 +11742,49 @@ mod tests {
             // Legacy save with empty chosen_ammo clears remembered picks.
             combat2.restore_chosen_ammo(&std::collections::BTreeMap::new());
             assert_eq!(combat2.chosen_ammo_of(PISTOL), None);
+        }
+
+        /// The Pip-Boy's Ammo tab loads the chosen type, the loaded one again too (#10053):
+        /// the magazine is empty (in god mode it is not) and reloads by itself only with the
+        /// weapon out; the choice is remembered only under Keep Chosen Ammo.
+        #[test]
+        fn the_ammo_tab_loads_the_chosen_type() {
+            let (mut sim, mut combat) = make_sim_and_combat();
+            let mut anim = WeaponAnim::default();
+            let load = |c: &mut Combat, sim: &SimState, a, keep, god| c.load_chosen(a, true, keep, god, |x| player_count(sim, Some(x)) > 0);
+            assert!(!load(&mut combat, &sim, AMMO_JHP, false, false), "no weapon in hand");
+            sim.world.equip(FormId::PLAYER_REF, PISTOL).unwrap();
+            equip_sync_step(&mut combat, &mut sim, &mut anim, false);
+            let magazine = |c: &Combat| c.cycle.as_ref().unwrap().magazine;
+            assert_eq!((combat.player_ammo(), magazine(&combat)), (Some(AMMO_PLAIN), 12));
+            assert!(!load(&mut combat, &sim, PROJ, true, false), "the pistol does not fire it");
+            assert_eq!((magazine(&combat), combat.chosen_ammo_of(PISTOL)), (12, None), "nothing done");
+            // The loaded type again: the magazine is emptied all the same. One reload follows
+            // with the weapon out, none by itself with it put away.
+            let step = |c: &mut Combat| c.cycle.as_mut().unwrap().step(&CombatTuning::default(), Input { trigger: false, reload: false, dt: 0.01, carried: 20 });
+            for out in [true, false] {
+                combat.cycle.as_mut().unwrap().magazine = 12;
+                for _ in 0..2 {
+                    assert!(combat.load_chosen(AMMO_PLAIN, out, false, false, |_| true));
+                }
+                assert_eq!((combat.player_ammo(), magazine(&combat)), (Some(AMMO_PLAIN), 0));
+                assert_eq!(step(&mut combat), if out { vec![Event::ReloadStarted] } else { vec![] }, "out {out}");
+                combat.cycle.as_mut().unwrap().phase = Phase::Ready;
+                assert_eq!(step(&mut combat), vec![], "once");
+            }
+            // The last of the list, not the next one Ammo Swap would take.
+            assert!(load(&mut combat, &sim, AMMO_AP, false, false));
+            assert_eq!((combat.player_ammo(), magazine(&combat), combat.chosen_ammo_of(PISTOL)), (Some(AMMO_AP), 0, None));
+            equip_sync_step(&mut combat, &mut sim, &mut anim, false);
+            assert_eq!(combat.player_ammo(), Some(AMMO_AP), "kept while the weapon is in hand");
+            combat.cycle.as_mut().unwrap().magazine = 12;
+            assert!(load(&mut combat, &sim, AMMO_JHP, true, true));
+            assert_eq!((combat.player_ammo(), magazine(&combat), combat.chosen_ammo_of(PISTOL)), (Some(AMMO_JHP), 12, Some(AMMO_JHP)));
+            sim.world.remove_item(FormId::PLAYER_REF, AMMO_AP, 10).unwrap();
+            assert!(!load(&mut combat, &sim, AMMO_AP, true, false), "none carried");
+            sim.world.equip(FormId::PLAYER_REF, KNIFE).unwrap();
+            equip_sync_step(&mut combat, &mut sim, &mut anim, false);
+            assert!(!load(&mut combat, &sim, AMMO_JHP, false, false), "the knife fires nothing");
         }
 
         #[test]
@@ -11908,6 +12000,8 @@ mod tests {
             Combat {
                 forms,
                 rules: Rules::defaults(),
+                settings_at: None,
+                settings_revision: 0,
                 tuning: CombatTuning::default(),
                 blood_rng: SplitMix(6),
                 blood_chance_logged: false,
@@ -12259,6 +12353,8 @@ mod tests {
             let combat = Combat {
                 forms: cforms,
                 rules: Rules::defaults(),
+                settings_at: None,
+                settings_revision: 0,
                 tuning: CombatTuning::default(),
                 blood_rng: SplitMix(6),
                 blood_chance_logged: false,

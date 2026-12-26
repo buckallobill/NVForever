@@ -29,6 +29,30 @@ trap models read with `fnvtool nif decode`, the placed references read from the 
 - The perk `0x00031DB7` (Light Step) stops all three: their OnTriggerEnter checks
   `actionref.HasPerk` [observed: decompiled].
 
+### 1.1 Loose items (#9035, #10030)
+
+- A loose object (a body that physics moves: clutter, a dropped or thrown item) sets off
+  these model volumes as an actor does, with itself as the action reference [hypothesis:
+  not checked in the original, observer check 10030-items-on-traps; wanted either way by
+  the owner, 2026-12-25]. The three kinds go by one rule. Gas clouds and placed primitives
+  are not set off by objects.
+- **Between two frames.** Each physics step also tests the way every moving body went in
+  it against the volumes, so an item that flies through a tripwire's box, or touches a
+  plate's volume and bounces off, enters on the next frame and leaves on the one after
+  [design] (`crates/fnv-phys/src/trap_zones.rs`). The turn a body makes within the step is
+  left out.
+- **Already lying there.** An object in a volume when the trap's cell loads, or when the
+  object itself comes into the world there, does not enter it until it has been out of it
+  [design: a trap must not go off by itself as its cell loads]. One that was inside when
+  the game was saved stays inside.
+- A disarmed or sprung trap is its script's own business: the item enters the volume and
+  the script does nothing.
+- A guest in co-op runs none of this: the host's world does, once for both.
+- A drum made by script and dropped from 40 and from 120 units on the Jury Street plate
+  sets it off [observed: NVForever, #10101, 2026-12-26, smoke `ttw-jury-plate-drum-high`].
+  Before the step test a drop from 40 units set nothing off [observed: #9120]; that a touch
+  between two frames was the cause is not shown.
+
 ## 2. Activate parents
 
 - A trap "that gets activated" (swinging traps, pitching machine, grenade bouquet, rigged

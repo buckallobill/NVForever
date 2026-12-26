@@ -6872,6 +6872,51 @@ mod tests {
         assert!(!app.world().resource::<VatsMode>().classic_holds_aim());
     }
 
+    /// #10011: seven shots queued, the third kills. The second left the target barely
+    /// alive, so the third still goes to it; on the first look after the kill the other
+    /// four are dropped, before any of them can leave, and a mark on somebody else in the
+    /// queue plays on.
+    #[test]
+    fn a_kill_partway_through_a_queue_drops_the_rest_before_the_next_shot() {
+        const TARGET: FormId = FormId(0x500);
+        const OTHER: FormId = FormId(0x501);
+        for other_last in [false, true] {
+            let mut script = ScriptState::over_no_plugins();
+            let (forms, refs) = {
+                let game = &script.rt.as_ref().unwrap().game;
+                (game.world.forms, game.world.placed)
+            };
+            let sim = SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) };
+            let (combat, parts) = (Combat::from_forms(Default::default()), ActorParts::default());
+            let n = if other_last { 8 } else { 7 };
+            let mut v = VatsMode { phase: Phase::Firing, queue: MarkQueue::new(20.0, 1, 100), run: Some(Run::Volley(Volley::new(n, SHOT_INTERVAL, AFTER_LAST))), ..Default::default() };
+            for k in 0..n {
+                v.queue.push(if k == 7 { OTHER } else { TARGET }, None, f32::INFINITY).unwrap();
+                v.spots.push(Spot { point: [200.0, 0.0, 60.0], ..Default::default() });
+            }
+            let shot = |v: &mut VatsMode| match v.run.as_mut() {
+                Some(Run::Volley(vo)) => {
+                    vo.release();
+                    vo.step(0.0)
+                }
+                _ => None,
+            };
+            for k in 0..3 {
+                drop_dead_marks(&mut v, &combat, Some(&script), &sim, None, &parts);
+                assert!(v.kill_end.is_none());
+                assert_eq!(shot(&mut v), Some(VolleyEvent::Shot { mark: k, round: 0 }), "alive: shot {k} is played");
+            }
+            script.rt.as_mut().unwrap().game.extra.entry(TARGET).or_default().dead = true;
+            drop_dead_marks(&mut v, &combat, Some(&script), &sim, None, &parts);
+            if other_last {
+                assert!(v.kill_end.is_none(), "one is left to play");
+                assert_eq!(shot(&mut v), Some(VolleyEvent::Shot { mark: 7, round: 0 }), "the next shot is the other target's");
+            } else {
+                assert!(v.kill_end.is_some() && v.run.as_ref().is_some_and(Run::all_fired), "none is left to play");
+            }
+        }
+    }
+
     #[test]
     fn early_mark_kill_keeps_watched_shot_exposed_when_later_marks_are_dropped() {
         const WEAPON: FormId = FormId(0x600);

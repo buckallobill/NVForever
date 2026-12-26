@@ -481,6 +481,17 @@ root's ECS `Visibility` synchronized with `Rig::shown`.
     and 128 in the list drawn from the menu file; only in the player's inventory, not in a
     container's or a trade's columns [design]. Not observed: a holstered weapon (ours
     treats it as equipped), dropping a dim row or putting it on a hotkey (ours allows both).
+  - **Choosing an ammo row** that the weapon in hand fires loads it, the row already loaded
+    too (#10053): the loaded mark is on it at once, the magazine reads 0 and its rounds are
+    back in the reserve. With the weapon out one reload plays when the Pip-Boy closes, with
+    the last row chosen; put away, none plays, and none within about 5 s of drawing it. A
+    dim row does nothing and shows no message [observed: capture `p58f_ammo_tab_10053`,
+    2026-12-26, base game, .357 Magnum Revolver; results on #10053]. What starts the reload
+    of a weapon emptied while put away was not tried: ours is firing or the reload key
+    [design]. The sound was not heard either: ours is the item's own as it is put on
+    [design]. It is remembered over a weapon switch only under Keep Chosen Ammo [design]
+    (`Combat::load_chosen`, `Cycle::empty_put_away`). Ammo Swap with the weapon put away
+    (a tweak of ours) still reloads once it is out.
   - Added 2026-10-23 (owner's playtest list 7, items 5, 6, 15, 20, 33):
     - **HP** is the STATS page's health out of its whole; **DT** the threshold a hit on
       the player meets (worn armour at its condition plus the Damage Threshold actor
@@ -593,7 +604,9 @@ root's ECS `Visibility` synchronized with `Rig::shown`.
 
     Dim also: the equip action when Enter would do nothing,
     by the game's own checks (`menu::model::enter_acts`: `World::equip_check`, which
-    `World::equip_at` runs, and `World::unequip_check`): misc and ammo, a book that
+    `World::equip_at` runs, and `World::unequip_check`): misc, ammo the weapon in hand
+    cannot fire (bright on the loaded kind, which can be chosen again, #10053 [hypothesis:
+    the original's hint there was not looked at]), a book that
     teaches nothing, a broken weapon not worn, what a script locked; the hotkey on what a
     hotkey cannot hold (misc, ammo; weapon-wheel.md); drop on a quest item or a folder
     row; every hint on an empty tab [design]. [documented: `IM_DropButton`'s X; observed:
@@ -1490,7 +1503,12 @@ fonts) and the owner's five DATA screenshots (§1), compared at 1280 × 720 with
   without it lists all its quests as first seen together [design]. Done quests are drawn at
   half strength [hypothesis: greyed on the
   screenshot]. The active quest's square is filled; a click or Enter on a running quest
-  makes it active [hypothesis: the PC's form of "Make Active Quest"]; until the player
+  makes it active [observed for the click: capture `p58d_active_quest_9935`, 2026-12-26;
+  hypothesis for Enter], and the active one used again stays active, its square filled
+  [observed: the same capture, three quests]. In the original only a script leaves no quest
+  active (`ClearActiveQuest`): then no row has a square, also after a save and a load, until
+  a quest starts or shows an objective, which makes it active [observed: the same and
+  `p58e_no_active_quest_loaded_9935`]. In ours, until the player
   picks one, the newest running quest is active [design]. When the page comes up the
   active quest is selected [hypothesis: the screenshot shows its objectives with the
   pointer elsewhere].

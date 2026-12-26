@@ -84,12 +84,21 @@ mod native {
         name: *const c_char,
         sample: *const Sample,
     ) {
-        // The C poll owns the string and sample until this synchronous callback returns.
-        let snapshot = unsafe { &mut *context.cast::<Snapshot>() };
-        let name = unsafe { CStr::from_ptr(name) }
-            .to_string_lossy()
-            .into_owned();
-        snapshot.insert(id, (name, unsafe { *sample }));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if context.is_null() || sample.is_null() {
+                return;
+            }
+            // The C poll owns the string and sample until this synchronous callback returns.
+            let snapshot = unsafe { &mut *context.cast::<Snapshot>() };
+            let name = if name.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(name) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            snapshot.insert(id, (name, unsafe { *sample }));
+        }));
     }
 
     unsafe extern "C" {

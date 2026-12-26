@@ -643,7 +643,12 @@ controller type, with the models, bases and references whose sequences have one:
 - The pace (#5896): a press drinks once, and no sooner than 1 s after the last sip, so
   tapping faster drinks no faster; Activate held on the same water source drinks again
   every 1 s (`nvf_play::activate::SipPace`). A drink shows no "nothing happens" line
-  [hypothesis: the pace and the hold; observer check 5896-drinking-pace].
+  [hypothesis: the pace and the hold; observer check 5896-drinking-pace]. Where the
+  drinking animation plays, it sets the pace: it holds the player until it ends, about
+  2.4 s as built, so nothing can be activated (idles.md §16) [observed: 2026-12-19, that
+  the player is held until the drink is over]. A held Activate asks for no sip meanwhile
+  and drinks again when the animation lets go; a tap is turned down (#10051). The 1 s is
+  left for a drink with no animation.
 - A script may take the drink's place (#9280): an OnActivate observer and a
   `ShowOff:OnPreActivate` handler run for a sink with no script of its own as for any
   hand activation (preactivation-events.md). When the handler refuses the default action

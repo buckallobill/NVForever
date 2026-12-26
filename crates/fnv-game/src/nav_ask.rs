@@ -6,8 +6,9 @@
 
 use std::cell::Cell;
 
-/// What the engine answers.
-pub trait NavAsk {
+/// What the engine answers. Must be `Sync` because [`crate::Game::nested`] may lend the
+/// reference across an OS thread hop while the calling thread waits.
+pub trait NavAsk: Sync {
     /// A complete path on the navmeshes from one game-space point to another, its points
     /// in order from `from` to `to` (both included); `None` when there is none.
     fn path(&self, from: [f32; 3], to: [f32; 3]) -> Option<Vec<[f32; 3]>>;
@@ -34,10 +35,9 @@ thread_local! {
 
 /// Run `body` with `nav` answering on this thread.
 pub fn with_nav<R>(nav: &dyn NavAsk, body: impl FnOnce() -> R) -> R {
-    // SAFETY: the pointer is only read by `ask` while `body` runs on this thread (or on a
-    // thread a nested script run moved to while this one waits, `Game::nested`), and
-    // `lend` takes it back out when `body` returns or unwinds, so it never outlives the
-    // borrow of `nav`.
+    // SAFETY: `NavAsk: Sync` so sharing `&dyn NavAsk` across a thread hop in
+    // `Game::nested` (while this thread blocks in `join`) is sound, and `lend` restores the
+    // previous TLS slot on return or unwind so the pointer never outlives the borrow.
     let p = unsafe { std::mem::transmute::<*const (dyn NavAsk + '_), *const (dyn NavAsk + 'static)>(nav as *const dyn NavAsk) };
     unsafe { lend(Some(p), body) }
 }

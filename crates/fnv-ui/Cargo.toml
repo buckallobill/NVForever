@@ -7,3 +7,6 @@ license.workspace = true
 
 [dependencies]
 fnv-util = { path = "../fnv-util" }
+
+[lints.rust]
+unsafe_code = "forbid"

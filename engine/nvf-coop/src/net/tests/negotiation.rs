@@ -210,6 +210,27 @@ fn spawn_only_travels_from_the_host_with_guest_place_selected() {
     }
 }
 
+/// #10059: a placed blast's angles go to the guest that agreed to them; the other one gets
+/// the same blast as an older build wrote it.
+#[test]
+fn a_placed_blasts_angles_go_only_to_the_guests_that_agreed_to_them() {
+    use crate::repl::{pack_blast, Blast};
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let (mut new, mut old) = (guest(&hub, 2), guest(&hub, 3));
+    old.offer.without_feature(features::BLAST_TURN);
+    let mut clock = Instant::now();
+    let welcomed = |events: &[Event]| events.iter().any(|e| matches!(e, Event::Welcomed(_)));
+    run(&mut [&mut host, &mut new, &mut old], &mut clock, Duration::from_millis(10), |seen| seen[1..].iter().all(|s| welcomed(s)));
+    let turned = Blast { explosion: 0x1234, pos: [1.0, 2.0, 3.0], look: Blast::OWN, turn: Some([0.0, 0.0, 0.5]) };
+    let plain = pack_blast(&Blast { turn: None, ..turned });
+    assert!(host.send_reliable(None, pack_blast(&turned)));
+    let got = |events: &[Event]| events.iter().find_map(|e| if let Event::Reliable { item, .. } = e { Some(item.clone()) } else { None });
+    let seen = run(&mut [&mut host, &mut new, &mut old], &mut clock, Duration::from_millis(10), |seen| seen[1..].iter().all(|s| got(s).is_some()));
+    assert_eq!(got(&seen[1]), Some(pack_blast(&turned)));
+    assert_eq!(got(&seen[2]), Some(plain));
+}
+
 #[test]
 fn incompatible_rules_and_cores_never_allocate_a_slot() {
     for (side, reason) in [(0, Mismatch::Required(100001)), (1, Mismatch::Required(100001)), (1, Mismatch::Core)] {

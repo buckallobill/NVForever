@@ -180,6 +180,9 @@ pub mod v04 {
     wasmtime::component::bindgen!({
         path: "../../schemas/codemod/wit-v04",
         world: "code-mod-host-v04",
+        imports: {
+            "nvforever:api/forms-v04@0.4.0": async | trappable,
+        },
         exports: { default: async },
         with: {
             "nvforever:api/types@0.1.0": crate::v01::nvforever::api::types,

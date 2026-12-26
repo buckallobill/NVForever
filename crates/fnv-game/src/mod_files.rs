@@ -366,7 +366,7 @@ pub(crate) fn on_disk(base: &Path, rel: &str) -> Option<PathBuf> {
 /// so that the name means another file [documented: Microsoft Learn, "Naming Files,
 /// Paths, and Namespaces"]. Checked on every system, so a script's path means the same
 /// file everywhere.
-fn windows_safe_part(part: &str) -> bool {
+pub fn windows_safe_part(part: &str) -> bool {
     if part.ends_with(['.', ' ']) {
         return false;
     }
@@ -608,15 +608,56 @@ fn may_write(path: &Path) -> bool {
     !game.is_some_and(|g| path.starts_with(g))
 }
 
-/// Write `text` at `path` (its folders made), when [`may_write`] allows; whether it did.
-fn write_disk_bytes(path: &Path, bytes: &[u8]) -> bool {
-    if !may_write(path) {
+/// Whether `path` is a symbolic link or Windows NTFS junction (`is_symlink()` covers both
+/// on Windows without flagging OneDrive cloud-sync reparse points), failing closed on
+/// metadata errors other than `NotFound` [design].
+fn is_link_or_junction(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.file_type().is_symlink(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
+/// True when `target` is outside `base` or any component below `base` (including `target`)
+/// is a symbolic link or Windows NTFS junction [design].
+fn has_link_under(base: &Path, target: &Path) -> bool {
+    let Ok(rel) = target.strip_prefix(base) else {
+        return true;
+    };
+    let mut cur = base.to_path_buf();
+    for part in rel.components() {
+        let Component::Normal(name) = part else {
+            return true;
+        };
+        cur.push(name);
+        if is_link_or_junction(&cur) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Write `bytes` at `path` under `base` (its folders made), when [`may_write`] allows and
+/// no component under `base` is a symlink or junction; logs a warning when refused and
+/// returns whether it wrote.
+fn write_disk_bytes(base: &Path, path: &Path, bytes: &[u8]) -> bool {
+    if !may_write(path) || has_link_under(base, path) {
+        tracing::warn!("mod_files: refusing write to {} (outside write root or through a link)", path.display());
         return false;
     }
     if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    std::fs::write(path, bytes).is_ok()
+    if has_link_under(base, path) {
+        tracing::warn!("mod_files: refusing write to {} (through a link)", path.display());
+        return false;
+    }
+    if let Err(e) = std::fs::write(path, bytes) {
+        tracing::warn!("mod_files: failed to write {}: {e}", path.display());
+        return false;
+    }
+    true
 }
 
 /// Bytes as the one-byte-a-character text the readers give a disk file as.
@@ -786,8 +827,10 @@ impl ModFiles {
             return false;
         }
         if let Some(w) = roots().write.clone() {
-            let Some(p) = on_disk(&w.join(GAME_ROOT), rel) else { return false };
-            if !may_write(&p) {
+            let base = w.join(GAME_ROOT);
+            let Some(p) = on_disk(&base, rel) else { return false };
+            if !may_write(&p) || has_link_under(&w, &p) {
+                tracing::warn!("mod_files: refusing folder creation at {} (outside write root or through a link)", p.display());
                 return false;
             }
             let made = std::fs::create_dir_all(&p).is_ok();
@@ -815,7 +858,7 @@ impl ModFiles {
         if let Some(w) = roots().write.clone() {
             let base = sub.map_or_else(|| w.clone(), |s| w.join(s));
             let Some(p) = on_disk(&base, rel) else { return false };
-            let wrote = write_disk_bytes(&p, bytes);
+            let wrote = write_disk_bytes(&w, &p, bytes);
             // Folders may have been made even when the write failed.
             forget_write_root();
             if !wrote {
@@ -929,8 +972,10 @@ impl ModFiles {
         self.invalidate_plugin_ini_cache(&key);
         let mut gone = self.written.remove(&key).is_some();
         gone |= self.written_bytes.remove(&key).is_some();
-        if let Some(p) = roots().write.as_ref().and_then(|w| find_file(w, rel)) {
-            if may_write(&p) && std::fs::remove_file(&p).is_ok() {
+        if let Some((w, p)) = roots().write.as_ref().and_then(|w| Some((w.clone(), find_file(w, rel)?))) {
+            if has_link_under(&w, &p) || !may_write(&p) {
+                tracing::warn!("mod_files: refusing delete of {} (outside write root or through a link)", p.display());
+            } else if std::fs::remove_file(&p).is_ok() {
                 gone = true;
                 forget_write_root();
             }
@@ -2894,5 +2939,57 @@ mod on_disk_tests {
         for good in ["Sound\\x.wav", "COM10.txt", "console.txt", "NULL", "LPT0", "a.b.c", "Config/My Mod.ini"] {
             assert!(on_disk(base, good).is_some(), "{good}");
         }
+    }
+
+    #[test]
+    fn write_disk_bytes_refuses_symlinks_and_junctions() {
+        let root = std::env::temp_dir().join(format!("nvf-modfiles-nofollow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let base = root.join("layer");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let link = base.join("escape");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&outside, &link).is_ok();
+        #[cfg(windows)]
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        #[cfg(not(any(unix, windows)))]
+        let made = false;
+
+        let normal = base.join("Config").join("ok.ini");
+        assert!(super::write_disk_bytes(&base, &normal, b"ok"));
+        assert_eq!(std::fs::read(&normal).unwrap(), b"ok");
+        if made {
+            assert!(super::has_link_under(&base, &link.join("victim.txt")));
+            assert!(!super::write_disk_bytes(&base, &link.join("victim.txt"), b"nope"));
+            assert!(!outside.join("victim.txt").exists());
+            let _ = std::fs::remove_dir(&link);
+        }
+        // Also verify a linked GameRoot directory under the write root is rejected.
+        let gr_link = base.join(super::GAME_ROOT);
+        #[cfg(unix)]
+        let made_gr = std::os::unix::fs::symlink(&outside, &gr_link).is_ok();
+        #[cfg(windows)]
+        let made_gr = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&gr_link)
+            .arg(&outside)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        #[cfg(not(any(unix, windows)))]
+        let made_gr = false;
+        if made_gr {
+            assert!(super::has_link_under(&base, &gr_link.join("victim_root.txt")));
+            assert!(!super::write_disk_bytes(&base, &gr_link.join("victim_root.txt"), b"nope"));
+            assert!(!outside.join("victim_root.txt").exists());
+            let _ = std::fs::remove_dir(&gr_link);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -44,7 +44,9 @@
 //! simulation and the status line says so [documented: GECK wiki Category:Items, the
 //! player cannot drop one]. Storing one in a container is allowed [hypothesis: the page
 //! does not mention containers]. They cannot be sold [documented: the same page], so the
-//! barter menu does not list them [hypothesis: hidden rather than refused]. Keys
+//! barter menu does not list the player's [hypothesis: hidden rather than refused]; a
+//! merchant's are offered like its other goods [hypothesis, #10010: the shipped data
+//! stocks one for sale; observed for its owned loose items, #3350]. Keys
 //! (`ItemKind::Key`, `KEYM`) are also excluded from both sides of the barter menu (#3432)
 //! [hypothesis: issue #3432 reports that keys do not appear in barter in the original
 //! engine], while remaining listed in the inventory (`Keyring` folder) and in containers.
@@ -1212,6 +1214,9 @@ pub struct Applied {
     /// An item the player used up (an aid item "equipped" from the inventory): its
     /// effects (and effect scripts) are the script runtime's (`crate::ItemUsed`).
     pub used: Option<FormId>,
+    /// The ammo the player chose for the weapon in hand (`crate::combat::Combat::load_chosen`,
+    /// #10053).
+    pub load_ammo: Option<FormId>,
     /// Items the player took out of the container, with their counts (`crate::crime`:
     /// taking owned items is theft).
     pub taken: Vec<(FormId, i32)>,
@@ -1629,6 +1634,14 @@ impl MenuModel {
             t.also_from = containers;
         }
         self.refresh(world)
+    }
+
+    /// What the merchant's stock holds that no barter list shows, whatever the merchant
+    /// sells: its keys ([`MenuModel::refresh_trade`]). For the log (#10010).
+    pub fn unlisted_stock(&self, world: &mut World<'_>) -> Vec<FormId> {
+        let Some(l) = self.trade.as_ref().and_then(|t| listing(world, t.stock).ok()) else { return Vec::new() };
+        let key = |r: &Row| r.kind == Some(ItemKind::Key) || world.resolve_item(r.item).is_some_and(|i| i.kind == ItemKind::Key);
+        l.rows.iter().filter(|r| key(r)).map(|r| r.item).collect()
     }
 
     /// Limit the merchant's rows to what it sells, and list the trade again.
@@ -2249,14 +2262,15 @@ impl MenuModel {
             own[i] = l
                 .rows
                 .into_iter()
-                // Caps, quest items, keys (`ItemKind::Key`, #3432), and live explosives
+                // Caps, the player's quest items, keys (`ItemKind::Key`, #3432), and live explosives
                 // (`Row::live`, #1640) are not for trade; items hidden by
                 // `HideItemBarterEx` (`t.is_hidden`) stay off the requested side(s).
                 .filter(|r| {
                     r.item != t.caps
-                        // A merchant's owned loose item is offered though it is a quest
-                        // item (observer check 256: Blake's two books, `owned_loose`).
-                        && (!r.quest || r.reference.is_some())
+                        // The player cannot sell a quest item; a merchant offers its own,
+                        // from its stock (#10010) as from what lies loose (observer check
+                        // 256: Blake's two books, `owned_loose`).
+                        && !(side == Side::Player && r.quest)
                         && !r.live
                         && r.kind != Some(ItemKind::Key)
                         && world.resolve_item(r.item).is_none_or(|i| i.kind != ItemKind::Key)
@@ -3028,6 +3042,18 @@ impl MenuModel {
                 if r.kind == Some(ItemKind::CaravanCard) {
                     return Ok(format!("{} is played at a Caravan table", name(&r)));
                 }
+                // Ammo the weapon in hand fires is loaded into it, the type already loaded
+                // too; a dim row does nothing [observed: capture p58f_ammo_tab_10053,
+                // 2026-12-26].
+                if let (Some(ItemKind::Ammo), Some(firable)) = (r.kind, self.firable_ammo.as_ref()) {
+                    if !firable.contains(&r.item) {
+                        return Ok(format!("{} doesn't fit the weapon in hand", name(&r)));
+                    }
+                    self.current_ammo = Some(r.item);
+                    out.load_ammo = Some(r.item);
+                    out.changed = true;
+                    return Ok(format!("Loaded {}", name(&r)));
+                }
                 out.changed = true;
                 // An item a script locked on or off stays as it is (EquipItem's
                 // NoUnequipFlag, UnequipItem's NoEquipFlag, `fnv_sim::world::EquipLock`)
@@ -3196,11 +3222,16 @@ pub fn nearest_container(
 /// Whether the inventory's Enter (`Command::One` on the row `r`, an item row) does
 /// anything: the game takes off what is worn ([`World::unequip_check`]) and puts on or uses
 /// the rest ([`World::equip_check`], the checks `World::equip_at` runs: a book that teaches
-/// nothing, a broken weapon, misc and ammo are refused); a Caravan card is for the table.
+/// nothing, a broken weapon and misc are refused); a Caravan card is for the table. Ammo is
+/// loaded when the weapon in hand fires it, the kind in it too ([`Row::dim`]; #10053)
+/// [hypothesis: the original's hint on the loaded row was not looked at].
 /// The Pip-Boy's equip hint reads it (#1896). `false` for a folder row (Enter opens it).
 pub fn enter_acts(world: &World<'_>, r: &Row) -> bool {
     if r.folder.is_some() || r.kind == Some(ItemKind::CaravanCard) {
         return false;
+    }
+    if r.kind == Some(ItemKind::Ammo) {
+        return !r.dim;
     }
     if r.equipped {
         world.unequip_check(PLAYER, r.item).is_ok()

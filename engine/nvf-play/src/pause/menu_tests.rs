@@ -163,16 +163,26 @@ fn esc_in_the_barter_menu_pauses_over_it_and_continue_goes_back() {
 
 #[test]
 fn esc_in_a_barter_over_a_conversation_pauses_and_continue_goes_back_to_both() {
-    let mut app = menu_app(left(barter()), PlayState::Dialogue);
+    pause_over_a_talk(barter(), OverMenu::BarterTalk, KeyCode::KeyX);
+}
+
+/// A companion's inventory over the conversation (#10060): as the barter.
+#[test]
+fn esc_in_a_container_over_a_conversation_pauses_and_continue_goes_back_to_both() {
+    pause_over_a_talk(container(), OverMenu::ContainerTalk, KeyCode::KeyE);
+}
+
+fn pause_over_a_talk(mode: Mode, want: OverMenu, close: KeyCode) {
+    let mut app = menu_app(left(mode), PlayState::Dialogue);
     let before = as_left(&app);
     press(&mut app, KeyCode::Escape);
     app.update();
     assert!(paused(&app));
-    assert_eq!(over(&app), OverMenu::BarterTalk);
+    assert_eq!(over(&app), want);
     assert_eq!(commands(&mut app), []);
     idle(&mut app);
     assert_eq!(state(&app), PlayState::Menu, "the pause menu holds the game, as over any conversation");
-    assert_eq!(as_left(&app), before, "the barter waits under it");
+    assert_eq!(as_left(&app), before, "the menu waits under it");
     press(&mut app, KeyCode::Escape);
     app.update();
     assert_eq!(over(&app), OverMenu::BackToTalk);
@@ -180,11 +190,11 @@ fn esc_in_a_barter_over_a_conversation_pauses_and_continue_goes_back_to_both() {
     assert_eq!(state(&app), PlayState::Dialogue, "back to the conversation");
     assert!(!paused(&app));
     assert_eq!(over(&app), OverMenu::No);
-    assert_eq!(as_left(&app), before, "the barter kept on the way, as left");
+    assert_eq!(as_left(&app), before, "the menu kept on the way, as left");
     assert_eq!(commands(&mut app), []);
-    press(&mut app, KeyCode::KeyX);
+    press(&mut app, close);
     app.update();
-    assert_eq!(commands(&mut app), [Command::Close], "X still closes it");
+    assert_eq!(commands(&mut app), [Command::Close], "its key still closes it");
 }
 
 #[test]

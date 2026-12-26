@@ -136,6 +136,16 @@ declare hooks: {
 
 declare ui: {
     show_message: (message: string) -> (),
+    --- API 0.4. 1 to 8 buttons. Returns the box's id at once; the press comes to
+    --- on_event as "message-box-answer" with that `id` and `answer`, the button counted
+    --- from 0. It needs no subscription and no `events` permission.
+    show_message_box: (message: string, buttons: { string }) -> number,
+    --- API 0.4. A menu tile's trait by its path, such as "HUDMainMenu/Box/text".
+    set_text: (path: string, value: string) -> (),
+    --- API 0.4.
+    set_float: (path: string, value: number) -> (),
+    --- API 0.4.
+    get_float: (path: string) -> number,
 }
 
 declare globals: {
@@ -189,6 +199,12 @@ declare forms: {
     resolve: (plugin: string, local_id: number) -> FormId,
     by_editor_id: (name: string) -> FormId?,
     value: (id: FormId) -> { form: FormId },
+    --- API 0.4. The form's displayed name.
+    name: (id: FormId) -> string?,
+    --- API 0.4.
+    editor_id: (id: FormId) -> string?,
+    --- API 0.4. The record's four letters, such as "ARMO". Raises for an unknown form.
+    form_type: (id: FormId) -> string,
 }
 
 export type BlendMode = "add" | "multiply" | "override"
@@ -1696,6 +1712,26 @@ export type DialogueSceneSpec = {
     allow_escape: boolean?,
 }
 
+export type BipedSlot =
+    "head" | "hair" | "upper-body" | "left-hand" | "right-hand" | "weapon" | "pip-boy"
+    | "backpack" | "necklace" | "headband" | "hat" | "eye-glasses" | "nose-ring"
+    | "earrings" | "mask" | "choker" | "mouth-object" | "body-addon1" | "body-addon2"
+    | "body-addon3"
+
+export type ApparelBonus = {
+    actor_value: string,
+    magnitude: number,
+    conditional: boolean,
+}
+
+export type ApparelStats = {
+    damage_threshold: number,
+    damage_resistance: number,
+    slots: { BipedSlot },
+    full_condition: number,
+    bonuses: { ApparelBonus },
+}
+
 declare nvf: {
     hud_overlay: typeof(hud_overlay),
     combat: typeof(combat),
@@ -1770,6 +1806,11 @@ declare nvf: {
         open_dialogue_scene: (spec: DialogueSceneSpec) -> (number?, HostError?),
         set_dialogue_stage: (scene: number, stage: DialogueStageSpec) -> (boolean?, HostError?),
         close_dialogue_scene: (scene: number) -> (boolean?, HostError?),
+    },
+
+    forms_v04: {
+        --- Requires `game.read`. The figures as the game uses them now.
+        apparel: (id: FormId) -> (ApparelStats?, HostError?),
     },
 
     events_v04: {
