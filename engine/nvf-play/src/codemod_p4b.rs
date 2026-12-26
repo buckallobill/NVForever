@@ -726,6 +726,11 @@ impl Phase4bBridge {
         None
     }
 
+    /// Whether a cutscene plays that `Esc` skips.
+    fn plays_skippable_cutscene(&self) -> bool {
+        self.state.lock().unwrap().cutscenes.values().any(|cs| cs.state == CutsceneState::Playing && cs.spec.skippable)
+    }
+
     /// Step active cutscenes, handling `Esc` skip and guaranteeing full state restore
     /// when a cutscene completes, is skipped, is stopped, or its owner is retired.
     pub fn step_cutscenes(&self, dt: f32, esc_pressed: bool) -> CutsceneFrameState {
@@ -1628,7 +1633,9 @@ fn share_players(
 #[allow(clippy::too_many_arguments)]
 fn step_phase4b_runtime(
     time: Res<Time>,
-    keys: Option<Res<ButtonInput<KeyCode>>>,
+    mut keys: Option<ResMut<ButtonInput<KeyCode>>>,
+    state: Option<Res<State<crate::PlayState>>>,
+    panels: Option<Res<crate::codemod_p3f::Phase3fBridge>>,
     player: Option<Res<crate::player::Player>>,
     loc: Option<Res<crate::Location>>,
     bridge: Res<Phase4bBridge>,
@@ -1666,9 +1673,12 @@ fn step_phase4b_runtime(
         _ => (0, [0.0; 3]),
     };
     bridge.step_radio_and_stems(dt, world_id, pos);
-    let esc_pressed = keys
-        .as_deref()
-        .is_some_and(|k| k.just_pressed(KeyCode::Escape));
+    // Esc does one thing: it skips the cutscene, and the pause menu, which looks after this,
+    // does not open on it too. In a menu or a mod's panel over the cutscene it is theirs.
+    let covered = state.is_some_and(|s| *s.get() == crate::PlayState::Menu) || panels.is_some_and(|p| p.has_modal_open());
+    let esc_pressed = !covered
+        && bridge.plays_skippable_cutscene()
+        && keys.as_deref_mut().is_some_and(|k| k.clear_just_pressed(KeyCode::Escape));
     let frame = bridge.step_cutscenes(dt, esc_pressed);
     apply_cutscene_frame_to_engine(
         &frame,
@@ -2059,6 +2069,76 @@ mod tests {
         assert_eq!(bridge.read_package_asset("mod.dj", "audio/ok.wav").unwrap(), b"RIFF");
         assert!(bridge.read_package_asset("mod.dj", "../escape.wav").is_err());
         assert!(bridge.read_package_asset("unknown.mod", "audio/ok.wav").is_err());
+    }
+
+    /// One Esc skips a cutscene, the next one pauses. One that cannot be skipped is paused at
+    /// once, and a menu or a mod's panel over a cutscene has its own Esc.
+    #[test]
+    fn the_esc_that_skips_a_cutscene_opens_no_pause_menu() {
+        use crate::{pause::Paused, PlaySet, PlayState};
+        fn scene(skippable: bool) -> (App, Phase4bBridge) {
+            let bridge = Phase4bBridge::new();
+            bridge
+                .execute(Phase4bCommand::PlayCutscene {
+                    owner: owner("mod.scene"),
+                    token: HandleToken::new(42).unwrap(),
+                    spec: CutsceneSpec {
+                        key: "scene".into(),
+                        duration_secs: 60.0,
+                        camera_track: vec![CameraKeyframe {
+                            time_secs: 0.0,
+                            position: [0.0; 3],
+                            look_at: [100.0, 0.0, 0.0],
+                            fov_deg: 55.0,
+                            roll_deg: 0.0,
+                        }],
+                        actor_cues: vec![],
+                        subtitles: vec![],
+                        letterbox: true,
+                        body_visibility: BodyVisibility::HideAll,
+                        skippable,
+                        lock_movement: true,
+                        priority: 50,
+                    },
+                })
+                .unwrap();
+            let mut app = App::new();
+            app.init_resource::<Time>().init_resource::<ButtonInput<KeyCode>>();
+            app.configure_sets(Update, (PlaySet::Scripts, PlaySet::Ui).chain());
+            crate::pause::use_open_fixture(&mut app);
+            app.add_plugins(CodemodPhase4bPlugin).insert_resource(bridge.clone());
+            app.update();
+            (app, bridge)
+        }
+        let esc = |app: &mut App| {
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Escape);
+            app.update();
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.release(KeyCode::Escape);
+            keys.clear();
+            app.world().resource::<Paused>().0
+        };
+        let plays = |bridge: &Phase4bBridge| bridge.step_cutscenes(0.0, false).active_handle.is_some();
+
+        let (mut app, bridge) = scene(true);
+        assert!(plays(&bridge));
+        assert!(!esc(&mut app), "the first only skips");
+        assert!(!plays(&bridge));
+        assert!(esc(&mut app), "the next one pauses");
+
+        let (mut app, bridge) = scene(false);
+        assert!(esc(&mut app) && plays(&bridge), "one that cannot be skipped");
+
+        let (mut app, bridge) = scene(true);
+        app.insert_resource(State::new(PlayState::Menu));
+        esc(&mut app);
+        assert!(plays(&bridge), "a menu's Esc");
+
+        let (mut app, bridge) = scene(true);
+        let panels = crate::codemod_p3f::Phase3fBridge::new();
+        panels.set_modal_open(true);
+        app.insert_resource(panels);
+        assert!(!esc(&mut app) && plays(&bridge), "a panel's Esc");
     }
 
     #[test]

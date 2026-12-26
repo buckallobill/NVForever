@@ -2602,7 +2602,7 @@ pub fn use_touch_fixture(app: &mut App, tab: &'static str) {
 
 /// The pause menu's opening alone, where [`PausePlugin`] has it, with a controller's Start as
 /// Esc: for tests of screens that close on the same press.
-#[cfg(feature = "test-fixtures")]
+#[cfg(any(test, feature = "test-fixtures"))]
 pub fn use_open_fixture(app: &mut App) {
     app.init_resource::<PlayClock>()
         .init_resource::<PauseAid>()
