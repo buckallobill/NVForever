@@ -2272,9 +2272,16 @@ fn handle_guest_coop_sync(
         }
         if let SeatWireMsg::DoorPlaced { vehicle_id, world, pos, rot } = message {
             state.remember_placement(vehicle_id, world, pos, rot);
-            if let Some(v)=vehicles.iter().find(|v|v.vehicle_id==vehicle_id) {
-                if let (LiveVehicleRef::Car(tok),Some(bridge))=(v.kind,world_p.bridge2d.as_deref()) {
+            if let Some(bridge) = world_p.bridge2d.as_deref() {
+                let car = vehicles.iter().find_map(|v| match v.kind {
+                    LiveVehicleRef::Car(t) if v.vehicle_id == vehicle_id => Some(t),
+                    _ => None,
+                }).or_else(|| bridge.hidden_moving_car(|net| crate::vehicle_lights::car_id(net) == vehicle_id));
+                if let Some(tok) = car {
                     state.replicas.remove(&vehicle_id);
+                    if let Some(player) = world_p.player.as_deref() {
+                        state.car_left_after_throw(vehicle_id, tok, player.feet);
+                    }
                     // Move the car now. Decide who goes after this frame's seat mirror.
                     bridge.follow_vehicle_door(tok, world, pos, rot, None);
                 }

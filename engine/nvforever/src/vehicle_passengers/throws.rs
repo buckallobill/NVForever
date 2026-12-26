@@ -35,6 +35,8 @@ pub(super) struct Heard {
     left: f32,
     /// Refreshed from the live vehicles on each pass, never reused after a failed lookup.
     from: Option<LiveVehicleRef>,
+    /// Our feet before the proxy crossed. No chassis remains to push clear of.
+    departed: Option<(HandleToken, [f32; 3])>,
 }
 
 impl VehiclePassengersState {
@@ -55,7 +57,7 @@ impl VehiclePassengersState {
         }
         self.heard_throws.push(Heard {
             vehicle_id, who, actor, velocity, spin, out, seat: current.map(|(_, seat)| seat),
-            left: WAIT_FOR_VEHICLE, from: None,
+            left: WAIT_FOR_VEHICLE, from: None, departed: None,
         });
     }
 
@@ -83,6 +85,14 @@ impl VehiclePassengersState {
             || self.heard_throws.iter().any(|h| h.actor == PLAYER_REF && h.vehicle_id == id)
     }
 
+    pub(super) fn car_left_after_throw(&mut self, id: u32, token: HandleToken, feet: [f32; 3]) {
+        for h in &mut self.heard_throws {
+            if h.actor == PLAYER_REF && h.vehicle_id == id {
+                h.departed.get_or_insert((token, feet));
+            }
+        }
+    }
+
     pub(super) fn locate_throws(&mut self, find: impl Fn(u32) -> Option<LiveVehicleRef>) {
         for h in &mut self.heard_throws {
             h.from = find(h.vehicle_id);
@@ -91,16 +101,20 @@ impl VehiclePassengersState {
 
     fn ready_throws(
         &mut self, dt: f32, collider: impl Fn(LiveVehicleRef) -> Option<u32>,
-    ) -> Vec<(Heard, LiveVehicleRef, u32)> {
+    ) -> Vec<(Heard, LiveVehicleRef, Option<u32>)> {
         let mut ready = Vec::new();
         self.heard_throws.retain_mut(|h| {
+            if let Some((token, _)) = h.departed {
+                ready.push((*h, LiveVehicleRef::Car(token), None));
+                return false;
+            }
             h.left -= dt;
             if h.left <= 0.0 {
                 return false;
             }
             let Some(from) = h.from.take() else { return true };
             let Some(vehicle) = collider(from) else { return true };
-            ready.push((*h, from, vehicle));
+            ready.push((*h, from, Some(vehicle)));
             false
         });
         ready
@@ -167,7 +181,7 @@ impl ThrowWorld<'_, '_> {
     }
 
     /// Have the ragdoll `actor` becomes start clear of `vehicle` and turning.
-    fn mark(&mut self, actor: u32, vehicle: u32, out: [f32; 2], spin: [f32; 3]) {
+    fn mark(&mut self, actor: u32, vehicle: Option<u32>, out: [f32; 2], spin: [f32; 3]) {
         self.ragdolls.thrown.insert(
             actor,
             crate::ragdoll::Thrown { vehicle, out: [out[0], out[1], 0.0], spin, left: FALLS_WITHIN },
@@ -175,7 +189,10 @@ impl ThrowWorld<'_, '_> {
     }
 
     /// The player, knocked down already, leaves the seat for the ragdoll.
-    fn player_falls(&mut self, seated: Option<Seated>, vehicle: u32, out: [f32; 2], (velocity, spin): ([f32; 3], [f32; 3])) {
+    fn player_falls(
+        &mut self, seated: Option<Seated>, vehicle: Option<u32>, out: [f32; 2],
+        (velocity, spin): ([f32; 3], [f32; 3]), source: Option<[f32; 3]>,
+    ) {
         if let Some(seat) = self.seat.as_deref_mut() {
             seat.hold = None;
             seat.seated = false;
@@ -185,7 +202,7 @@ impl ThrowWorld<'_, '_> {
         let pose = seated.map(|s| (s.now(Vec3::from(velocity)), s.root));
         if let (Some(phys), Some(player)) = (self.phys.as_deref_mut(), self.player.as_deref_mut()) {
             player.body_eye = None;
-            let from = pose.map_or(player.feet, |(p, _)| p.rider.to_array());
+            let from = pose.map_or(source.unwrap_or(player.feet), |(p, _)| p.rider.to_array());
             let beside = [from[0] + out[0] * BESIDE_SEAT, from[1] + out[1] * BESIDE_SEAT, from[2]];
             let spot = phys.player.as_ref().and_then(|c| phys.world.character_spot(c, beside).ok());
             place_dismounted_player(phys, player, spot.unwrap_or(beside));
@@ -196,7 +213,7 @@ impl ThrowWorld<'_, '_> {
                 root,
                 pivot: pose.rider.to_array(),
                 angvel: spin,
-                chassis: Some(vehicle),
+                chassis: vehicle,
                 push_dir: [out[0], out[1], 0.0],
                 throw_dir: Vec2::new(velocity[0], velocity[1]).try_normalize().unwrap_or(Vec2::from(out)).to_array(),
             }),
@@ -233,9 +250,9 @@ impl ThrowWorld<'_, '_> {
             bridge.engine_dismount_actor(token, actor);
         }
         if actor == PLAYER_REF {
-            self.player_falls(seated, lane.vehicle, out, (lane.velocity, spin));
+            self.player_falls(seated, Some(lane.vehicle), out, (lane.velocity, spin), None);
         } else {
-            self.mark(actor, lane.vehicle, out, spin);
+            self.mark(actor, Some(lane.vehicle), out, spin);
         }
         if let Some(t) = self.tables.as_deref_mut().filter(|t| t.on && t.host) {
             if peer.is_some() {
@@ -260,7 +277,7 @@ impl ThrowWorld<'_, '_> {
         self.state.seats.retain(|&(vid, _), occ| vid != vehicle_id || *occ != seat);
         info!("vehicle seat: {actor:08X} thrown off their bike at ({:.0}, {:.0}, {:.0}) units/s", velocity[0], velocity[1], velocity[2]);
         if let Some(chassis) = self.ride.as_deref().and_then(|r| r.chassis_ref(root)) {
-            self.mark(actor, chassis, out, spin);
+            self.mark(actor, Some(chassis), out, spin);
         }
         if let Some(t) = self.tables.as_deref_mut().filter(|t| t.on && t.host) {
             t.replica_shoves.insert(actor, (velocity, 2.0));
@@ -270,7 +287,7 @@ impl ThrowWorld<'_, '_> {
     }
 
     /// On a guest, what the host threw.
-    fn hear(&mut self, bridge: &Phase2dBridge, heard: Heard, from: LiveVehicleRef, vehicle: u32) {
+    fn hear(&mut self, bridge: &Phase2dBridge, heard: Heard, from: LiveVehicleRef, vehicle: Option<u32>) {
         let Heard { vehicle_id, actor, velocity, spin, out, seat, .. } = heard;
         if let Some(seat) = seat {
             self.state.motion.flung.insert((vehicle_id, seat), 0.0);
@@ -304,7 +321,7 @@ impl ThrowWorld<'_, '_> {
         };
         self.state.guest_local_seat = None;
         self.state.thrown_out = Some((vehicle_id, TABLE_LATE));
-        self.player_falls(seated, vehicle, out, (velocity, spin));
+        self.player_falls(seated, vehicle, out, (velocity, spin), heard.departed.map(|(_, feet)| feet));
     }
 }
 
@@ -332,7 +349,11 @@ pub fn throw_people(mut w: ThrowWorld) {
     let Some(bridge) = bridge else { return };
     if guest {
         let last = w.state.seated.map(|s| Seated { age: s.age + dt, ..s }).filter(|s| s.age < POSE_KEEPS);
-        w.state.seated = w.seated(&bridge).or(last);
+        w.state.seated = if ready.iter().any(|(h, _, _)| h.departed.is_some()) {
+            last
+        } else {
+            w.seated(&bridge).or(last)
+        };
     }
     if w.ride.as_deref().is_some_and(RideToggle::has_thrown_guests) {
         let off = w.ride.as_deref_mut().map(RideToggle::take_thrown_guests);
@@ -381,6 +402,81 @@ mod tests {
     }
 
     #[test]
+    fn a_throw_then_a_gate_before_the_first_body_falls_once_at_the_source() {
+        use bevy::ecs::system::RunSystemOnce;
+        use nvf_play::codemod_p2a::fnv_codemod::{
+            modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind},
+            phase2d::{DriveKind, Phase2dAction, Phase2dCommand, Phase2dHost, SeatSpec, VehicleSpec},
+        };
+        fn receive(mut state: ResMut<VehiclePassengersState>, mut world: PassengerWorldParams,
+            mut transforms: Query<&mut Transform>, parents: Query<&ChildOf>) {
+            let mut cars = collect_live_vehicles(&world, &transforms, &parents);
+            handle_guest_coop_sync(&mut state, &mut world, (&mut transforms, &parents), &mut cars, 0.01);
+        }
+        let bridge = Phase2dBridge::new();
+        let owner = OwnerScope::new(SessionEpoch(1), "test", InstanceGeneration(1), TierKind::Gameplay);
+        let command = |command| Phase2dAction::Command { owner: owner.clone(), command };
+        let token = HandleToken::new(7).unwrap();
+        let rot = Quat::IDENTITY.to_array();
+        let feet = [100., 200., 50.];
+        bridge.apply_actions(&[
+            command(Phase2dCommand::DefineVehicle { spec: VehicleSpec {
+                vehicle_key: "car".into(), name: "Car".into(), asset: "procedural:box".into(),
+                drive_kind: DriveKind::Wheeled, mass: 900., half_extents: [20.; 3],
+                com_offset: [0.; 3], wheels: vec![], trunk_capacity: None, tuning: None,
+                seats: vec![SeatSpec {
+                    role: SeatRole::Driver, local_pos: [0.; 3], exit_offset: [-90., 0., 0.],
+                }],
+            }}),
+            command(Phase2dCommand::SpawnVehicle { token, vehicle_key: "car".into(), pos: feet, rot }),
+        ]);
+        let record = bridge.coop_host_vehicles().remove(0).0;
+        bridge.set_coop_guest_mode(true);
+        bridge.coop_apply_host_vehicle(&record);
+        bridge.sync_remote_seats(token, &[Some(PLAYER_REF)]);
+        let vehicle_id = crate::vehicle_lights::car_id(record.net);
+        assert_eq!(bridge.vehicle_phys_id(token), None);
+        let velocity = [500., 0., 50.];
+        let mut tables = Tables::default();
+        for msg in [
+            SeatWireMsg::Throw { vehicle_id, peer: 3, actor: 99, velocity, spin: [0., 1., 0.], out: [1., 0.] },
+            SeatWireMsg::DoorPlaced { vehicle_id, world: 2, pos: [8000., 0., 0.], rot },
+        ] {
+            tables.actions_in.push((0, game::EVERYONE, game::VEHICLE_SEATS, msg.encode()));
+        }
+        let mut state = VehiclePassengersState::default();
+        state.set_coop_role::<true>(true, false, 3);
+        state.put_in_seat((vehicle_id, 0), VehicleOccupant::Player(3));
+        state.guest_apply_host_seats(&[]);
+        let mut world = World::new();
+        world.insert_resource(bridge.clone());
+        world.insert_resource(state);
+        world.insert_resource(tables);
+        world.insert_resource(ScriptState::over_plugins(&[]));
+        world.insert_resource(Player { feet, heading: 0., pitch: 0., eye_height: 60.,
+            body_eye: None, body_view: None, placed: None });
+        world.init_resource::<Time>();
+        world.init_resource::<PhysState>();
+        world.init_resource::<PlayerSeat>();
+        world.init_resource::<CodemodVehiclesRenderState>();
+        world.init_resource::<crate::ragdoll::Ragdolls>();
+        world.run_system_once(receive).unwrap();
+        assert!(Phase2dBridge::vehicle_step_for_test(&mut world).is_none());
+        assert!(bridge.vehicles_snapshot().is_empty());
+        assert_eq!(bridge.vehicle_phys_id(token), None);
+        world.run_system_once(throw_people).unwrap();
+        assert_eq!(world.resource::<Player>().feet, [230., 200., 50.]);
+        assert!(world.resource::<VehiclePassengersState>().placed.is_empty());
+        let fall = world.resource_mut::<crate::ragdoll::Ragdolls>().thrown.remove(&PLAYER_REF).unwrap();
+        assert_eq!((fall.vehicle, fall.spin), (None, [0., 1., 0.]));
+        let shove = |w: &mut World| w.resource_mut::<ScriptState>().rt.as_mut().unwrap().game.take_shove(FormId::PLAYER_REF);
+        assert_eq!(shove(&mut world), Some(velocity));
+        world.run_system_once(throw_people).unwrap();
+        assert_eq!(shove(&mut world), None);
+        assert!(world.resource::<crate::ragdoll::Ragdolls>().thrown.is_empty());
+    }
+
+    #[test]
     fn a_throw_waits_for_the_live_vehicle_and_collider_once() {
         let mut guest = VehiclePassengersState::default();
         guest.set_coop_role::<true>(true, false, 3);
@@ -406,7 +502,7 @@ mod tests {
         });
         assert_eq!(ready.len(), 1);
         let (heard, _, collider) = ready[0];
-        assert_eq!((heard.actor, heard.seat, collider), (PLAYER_REF, Some(1), 22));
+        assert_eq!((heard.actor, heard.seat, collider), (PLAYER_REF, Some(1), Some(22)));
         assert_eq!(heard.velocity, [500., 0., 50.]);
         guest.locate_throws(|_| Some(car(2)));
         assert!(guest.ready_throws(0.1, |_| Some(22)).is_empty());

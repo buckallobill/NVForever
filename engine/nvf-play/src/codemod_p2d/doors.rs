@@ -1735,6 +1735,13 @@ impl Phase2dBridge {
         }
         true
     }
+    #[cfg(feature = "test-support")]
+    pub fn vehicle_step_for_test(world: &mut World) -> Option<Travel> {
+        use bevy::ecs::system::RunSystemOnce;
+        world.run_system_once(super::pre_physics_vehicles).unwrap();
+        world.resource::<Self>().lock().doors.follow.as_ref().map(|f| f.travel)
+    }
+
     pub fn take_door_intent(&self) -> Option<(HandleToken, u32)> {
         self.lock().doors.intent.take()
     }
