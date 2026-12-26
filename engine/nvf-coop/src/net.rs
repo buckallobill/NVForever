@@ -2274,6 +2274,9 @@ impl Session {
 
     /// Note an event for the game (module notes: bounded).
     fn push_event(&mut self, e: Event) {
+        if let Event::Left(id) | Event::Restarted { id } = &e {
+            self.acts_in.vacate(*id);
+        }
         // A player that left starts its voice and item-use runs from the start when it comes back.
         if let Event::Left(id) = &e {
             self.voice_in.forget(*id);

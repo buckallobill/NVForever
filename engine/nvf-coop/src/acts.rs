@@ -463,7 +463,8 @@ const JUST_NOW: Duration = Duration::from_secs(1);
 #[derive(Default)]
 struct FallCounts {
     fall: Option<FallId>,
-    previous_process: Option<u64>,
+    previous: Option<FallId>,
+    vacant: bool,
     last: [Option<u16>; 2],
 }
 
@@ -472,10 +473,12 @@ impl FallCounts {
         if self.fall != Some(fall) {
             if let Some(old) = self.fall {
                 if old.process != fall.process {
-                    if self.previous_process == Some(fall.process) {
+                    // [design] A former occupant may rejoin the same slot.
+                    // Require both a roster break and a new fall from that process.
+                    if self.previous.is_some_and(|p| p.process == fall.process && (!self.vacant || fall.number <= p.number)) {
                         return false;
                     }
-                    self.previous_process = Some(old.process);
+                    self.previous = Some(old);
                 } else if fall.number < old.number {
                     return false;
                 }
@@ -487,6 +490,7 @@ impl FallCounts {
         if last.is_some_and(|was| !newer(a.count, was)) {
             return false;
         }
+        self.vacant = false;
         *last = Some(a.count);
         true
     }
@@ -532,6 +536,13 @@ impl Receiver {
     /// when a repeated Hello resets the other streams.
     pub fn forget(&mut self, player: u8) {
         self.last.retain(|(who, _), _| *who != Who::Player(player));
+    }
+
+    /// A real departure or replacement, distinct from a repeated Hello.
+    pub(crate) fn vacate(&mut self, player: u8) {
+        if let Some(slot) = self.falls.get_mut(usize::from(player)) {
+            slot.vacant = true;
+        }
     }
 
     /// Forget the host's NPCs (its stream started again, and their counts may have). Not one
@@ -862,6 +873,10 @@ mod tests {
         let late = Act { count: 1, ..next };
         let other = Act { who: Who::Player(2), ..late };
         assert_eq!(r.take(vec![late, rest, restarted, other], now), [other]);
+        let back = Act { what: player_throw(FallId { number: 3, ..fall }, Place::Interior(1), false, [5.0; 3]).unwrap(), ..launch };
+        assert!(r.take(vec![back], now).is_empty(), "a Hello is not a departure");
+        r.vacate(1);
+        assert_eq!(r.take(vec![late, back, back, restarted], now), [back]);
     }
 
     #[test]
