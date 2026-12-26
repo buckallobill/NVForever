@@ -623,6 +623,7 @@ fn uncover(commands: &mut Commands, roots: &Query<Entity, With<LoadingRoot>>, sc
 }
 
 /// Count the frames under an [`ArrivalPicture`] and take it away.
+#[allow(clippy::too_many_arguments)]
 fn end_arrival(
     mut commands: Commands,
     real: Res<Time<Real>>,
@@ -630,8 +631,11 @@ fn end_arrival(
     mut loading: ResMut<Loading>,
     launch: Option<Res<crate::codemods::Launch>>,
     dressing: Option<Res<crate::dismember::Dressing>>,
+    friends: Option<Res<crate::coop_hold::CoopHold>>,
     mut pictures: Query<(Entity, &mut ArrivalPicture)>,
 ) {
+    // (The world is the friends' too: it goes on for them behind this player's picture.)
+    let friends = friends.is_some_and(|h| h.active);
     let busy = dressing.is_some_and(|d| d.busy);
     // (Another screen came up over it: that one does the waiting.)
     let mods_on = crate::codemods::Launch::mods_on(launch.as_deref(), false) && !loading.active();
@@ -644,9 +648,9 @@ fn end_arrival(
         let limbs = picture_stays(frames, waited, busy);
         if let Some(mods) = p.mods.as_mut().filter(|_| mods_on) {
             // (Another hold, as the pause menu a load may open into, does not keep it up.)
-            let game = if clock.is_paused() && !mods.still() { real.delta_secs_f64() } else { clock.delta_secs_f64() };
+            let game = if clock.is_paused() && !loading.mods_still { real.delta_secs_f64() } else { clock.delta_secs_f64() };
             if mods.stays(frames, waited, game, models) {
-                up = (true, mods.still());
+                up = (true, mods.still() && !friends);
                 continue;
             }
             if mods.placed {
@@ -728,8 +732,23 @@ pub struct LoadingFinish;
 /// buttons are let go before any system or the interface reads them (the controller's
 /// menu keys too, which `crate::pad` presses as keys). Test aids' presses are held the
 /// same way. In a benchmark's play mode (#5421) always: a key pressed mid-run opens no
-/// menu, Pip-Boy or console. The picture kept for the code mods' models counts as a screen.
-pub(crate) fn hold_input(loading: Res<Loading>, keys: Option<ResMut<ButtonInput<KeyCode>>>, mouse: Option<ResMut<ButtonInput<MouseButton>>>) {
+/// menu, Pip-Boy or console. The picture kept for the code mods' models counts as a screen;
+/// the game is in play under it, so the controller's play controls
+/// ([`crate::bindings::ControlHold::picture`]) and the mouse's look are held as well.
+pub(crate) fn hold_input(
+    loading: Res<Loading>,
+    keys: Option<ResMut<ButtonInput<KeyCode>>>,
+    mouse: Option<ResMut<ButtonInput<MouseButton>>>,
+    look: Option<ResMut<bevy::input::mouse::AccumulatedMouseMotion>>,
+    controls: Option<ResMut<crate::bindings::ControlHold>>,
+) {
+    let picture = loading.mods_picture();
+    if let Some(mut c) = controls.filter(|c| c.picture != picture) {
+        c.picture = picture;
+    }
+    if let Some(mut l) = look.filter(|_| picture) {
+        l.delta = Vec2::ZERO;
+    }
     if loading.active() || loading.mods_picture() || crate::benchmark_run() {
         if let Some(mut k) = keys {
             k.reset_all();
@@ -2194,13 +2213,22 @@ mod tests {
         app.update();
         let l = app.world().resource::<Loading>();
         assert!(l.mods_picture() && !l.holds_world(), "the mods run");
-        app.init_resource::<ButtonInput<KeyCode>>();
+        app.init_resource::<ButtonInput<KeyCode>>().init_resource::<crate::bindings::ControlHold>();
         app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyW);
         for _ in 0..12 {
             app.update();
         }
         assert!(app.world().resource::<Loading>().holds_world());
         assert!(!app.world().resource::<ButtonInput<KeyCode>>().pressed(KeyCode::KeyW), "no input gets through");
+        assert!(app.world().resource::<crate::bindings::ControlHold>().picture, "nor a controller's");
+        // A friend in the game: the world goes on for them, the picture stays.
+        app.insert_resource(crate::coop_hold::CoopHold { active: true, others_in_play: true, me_in_menu: false });
+        app.update();
+        let l = app.world().resource::<Loading>();
+        assert!(l.mods_picture() && !l.holds_world());
+        app.insert_resource(crate::coop_hold::CoopHold::default());
+        app.update();
+        assert!(app.world().resource::<Loading>().holds_world());
         app.world_mut().resource_mut::<Loading>().mod_models = ModModels::default();
         for _ in 0..MODS_QUIET_FRAMES {
             app.update();
@@ -2208,6 +2236,8 @@ mod tests {
         assert_eq!(left(&mut app), 0);
         let l = app.world().resource::<Loading>();
         assert!(!l.mods_picture() && !l.holds_world(), "the game goes on");
+        app.update();
+        assert!(!app.world().resource::<crate::bindings::ControlHold>().picture, "and the controls");
     }
 
     #[test]

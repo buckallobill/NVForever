@@ -2173,6 +2173,9 @@ pub struct ControlHold {
     /// it, so the controls bound to B are held back meanwhile ([`on_button`]) [design: the
     /// fork owner 2026-12-11, "B just leaves VATS"].
     pub pad_back: bool,
+    /// A load's picture is up over the game (`crate::loading::Loading::mods_picture`): every
+    /// control is held, as under a loading screen.
+    pub picture: bool,
 }
 
 /// Whether a controller binding acts on `button`: pressed, held, tapped twice, or as a
@@ -2189,7 +2192,8 @@ impl ControlHold {
     /// Whether `c` is held back now; `controller` says a controller works the controls.
     pub fn holds(&self, c: Control, controller: bool) -> bool {
         use Control::*;
-        (self.glance_pad && controller && matches!(c, Hotkey1 | AmmoSwap | Hotkey3 | Hotkey4 | ReadyItem | Jump))
+        self.picture
+            || (self.glance_pad && controller && matches!(c, Hotkey1 | AmmoSwap | Hotkey3 | Hotkey4 | ReadyItem | Jump))
             || (self.glance && !Self::glance_keeps(c))
     }
 
@@ -2779,6 +2783,8 @@ mod tests {
     fn pipboy_hold() {
         let none = ControlHold::default();
         assert!(!none.holds(Control::Forward, false) && !none.holds(Control::Hotkey1, true));
+        let picture = ControlHold { picture: true, ..default() };
+        assert!([Control::Forward, Control::Use, Control::MenuMode].into_iter().all(|c| picture.holds(c, true) && picture.holds(c, false)));
         let pad = ControlHold { glance_pad: true, ..default() };
         assert!(pad.holds(Control::Hotkey1, true) && pad.holds(Control::Jump, true));
         assert!(!pad.holds(Control::Hotkey1, false), "the keyboard keeps its hotkeys");

@@ -7075,6 +7075,13 @@ pub fn set_god_mode(on: bool) {
 #[allow(clippy::too_many_arguments)]
 fn hit_player(rt: &mut crate::script::Runtime, sim: &mut SimState, dealt: f32, info: HitInfo, stats: &mut CombatStats, hud: Option<&mut HudMessage>, effects: &[FormId], feedback: &mut HitFeedback, blast: &[LimbHit]) -> Option<HitResult> {
     let by = info.attacker.map_or("?".to_string(), |a| sim.ref_name(Some(&rt.game), a.0).map_or_else(|| a.to_string(), std::borrow::Cow::into_owned));
+    // Behind a load's picture nobody could see it or get out of the way: as under a loading
+    // screen, nothing hurts the player.
+    if rt.behind_picture && !rt.game.is_dead(FormId::PLAYER_REF) {
+        info!("combat: {by} hits the player for {dealt:.1} (behind a load's picture: no damage taken)");
+        let health = with_world(rt, sim, |rt| fnv_game::functions::actor_value(&mut rt.game, FormId::PLAYER_REF, fnv_game::actor_values::HEALTH).unwrap_or(0.0));
+        return Some(HitResult { health, immune: true, ..HitResult::default() });
+    }
     stats.player_hits += 1;
     if god_mode() {
         info!("combat: {by} hits the player for {dealt:.1} (god mode: no damage taken)");

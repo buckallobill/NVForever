@@ -124,8 +124,11 @@ A travel asked for under it goes out behind it and is waited for too.
   in the world. Its picture can: it stays over the mods' first frames (`MODS_FRAMES`), and
   when a model came, for at least half a second of the game (`MODS_SETTLE_SECS`: a mod sits the
   player on it) and until its looks are read and every pipeline asked for by then is ready, 8 s
-  at most (`MODS_CAP_SECS`). After the first second the world stands still under it, and no
-  input gets through. That stillness counts on no clock either; the second before it does, so
+  at most (`MODS_CAP_SECS`). After the first second the world stands still under it, but not
+  with another player in the game: the world is theirs too and goes on. No input gets through
+  (keys, a controller's controls, looking round), and nothing that hits the player hurts
+  (`Runtime::behind_picture`). A key held through it counts once it is pressed again, as under
+  the screen; a controller's button or stick goes on as it is held. That stillness counts on no clock either; the second before it does, so
   a test aid's step in the first second of a run is behind the picture. Log: `loading screen:
   its picture stayed <s> s more for the code mods' models (<why>)`. [observed 2026-12-26, a
   laptop with nothing kept from an earlier run: a horse whole 3.85 s after the screen, its last

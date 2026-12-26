@@ -175,6 +175,9 @@ fn breathe(
             info!("drowning: {hit:.1} damage (immune: god mode)");
             continue;
         }
+        if rt.behind_picture {
+            continue;
+        }
         // The player's tweak: Action Points go before health [design: docs/design/tweaks.md].
         if rt.game.tweaks.drowning_drains_ap {
             let ap = with_world(rt, &mut sim, |rt| fnv_game::functions::actor_value(&mut rt.game, FormId::PLAYER_REF, fnv_game::actor_values::ACTION_POINTS).unwrap_or(0.0));

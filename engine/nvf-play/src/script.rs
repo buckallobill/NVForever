@@ -540,6 +540,9 @@ pub struct Runtime {
     /// runtime is made but holds its first frame, so OnLoad has not run and the state
     /// read from it is the stored one, not yet the scripts' (`crate::loading`).
     pub ticked: bool,
+    /// A load's picture is up over the game (`crate::loading::Loading::mods_picture`): the
+    /// player, who sees nothing and can do nothing, takes no damage (`crate::combat`).
+    pub behind_picture: bool,
     pub stats: TickStats,
     /// What the player's aid items did (`crate::aid`).
     pub aid: crate::aid::AidStats,
@@ -1160,6 +1163,7 @@ impl Runtime {
             children,
             started: Instant::now(),
             ticked: false,
+            behind_picture: false,
             stats: TickStats::default(),
             aid: crate::aid::AidStats::default(),
             activate_again: None,
@@ -3749,6 +3753,9 @@ pub(crate) fn run_scripts(
     // Scripts precede begin_start in Sync. Finish installing the runtime above
     // so the cover can become ready, but hold gameplay from the first frame [design].
     let covered = cover.is_some() || screen.active() || screen.holds_world();
+    if let Some(rt) = st.rt.as_mut() {
+        rt.behind_picture = screen.mods_picture();
+    }
     if crate::pause::mods_open(&paused, &page) && !covered {
         if let Some(rt) = st.rt.as_mut() {
             rt.game.cfg.frame_seconds = time.delta_secs_f64();
@@ -4657,6 +4664,7 @@ impl ScriptState {
             children: HashMap::new(),
             started: Instant::now(),
             ticked: false,
+            behind_picture: false,
             stats: TickStats::default(),
             aid: crate::aid::AidStats::default(),
             activate_again: None,
