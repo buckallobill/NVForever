@@ -3800,6 +3800,8 @@ fn stand_ins(
             rt.game.coop_player_perks.remove(&r);
             rt.game.coop_player_vars.retain(|(_, p), _| *p != r);
             rt.game.coop_trigger_spent.retain(|(_, p)| *p != r);
+            // Who had detected it: it may come back under the same number, not seen yet.
+            rt.game.forget_guest_detection(r);
             rt.game.extra.remove(&r);
             info!("co-op: {r}, a player's actor, is gone");
         }

@@ -421,6 +421,8 @@ In ours:
 - **The player's companions** stand for the player here: the actor is after them by its
   order alone, so its allies do not take a companion for its attacker, unless the companion
   hit it [design].
+- **In co-op** a guest's stand-in counts as the player, and is detected or not by itself:
+  spec-notes/combat-groups.md, "Scripted fights in co-op" [design, #8571].
 
 Before #2520 Jean-Baptiste took up the customer's fight and his own OnStartCombat failed
 Birds of a Feather (VMS29a stage 200) on every first visit.
