@@ -32,8 +32,11 @@
 //!   skills, karma, perks, reputations: [`Traits`], [`Game::party_set_traits`]) stands for the
 //!   player's the same way, within the game's ranges: a skill check reads the guest's, not the
 //!   host's. A condition on where the player is (its cell, its distance) reads the guest's
-//!   actor ([`Game::party_place_of`], #8918). Everything else of the host's character (level,
-//!   equipment, health) is the host's and is not swapped: a condition on it reads the host's.
+//!   actor ([`Game::party_place_of`], #8918). One on its health, limbs, radiation or addiction,
+//!   which a doctor's lines ask before they offer a service and to choose its price, reads what
+//!   the guest told of its body ([`body_codes`], [`Game::party_guest_body`], #10055); a result
+//!   script's own call still reads the host's. Everything else of the host's character (level,
+//!   equipment) is the host's and is not swapped: a condition on it reads the host's.
 //!   A refused opening (`NothingToSay`) is logged with the conditions that held each greeting
 //!   back (`Game::why_nothing_to_say`). A result
 //!   script's change to the guest's karma, reputations or perks is made on the stand-in; the
@@ -211,6 +214,12 @@ pub enum Request {
     Activate { reference: FormId },
     /// The button picked on the box the host sent (`crate::coop_party_menu`).
     Button { index: usize },
+    /// Item `item` of terminal `base` picked, `base` the terminal `reference` is or one of its
+    /// sub menus (`crate::coop_party_menu`).
+    Terminal { reference: FormId, base: FormId, item: usize },
+    /// This player's quest weapon sets off `explosion` at `at` in the host's world, Party mode
+    /// or not (`crate::coop_quest_tools`).
+    Blast { explosion: FormId, at: [f32; 3] },
 }
 
 /// The host's record of one guest's conversation.
@@ -278,6 +287,9 @@ pub enum Notice {
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Traits {
     pub stats: BTreeMap<u16, f64>,
+    /// Its body ([`body_codes`]), for conditions only. Empty from a guest of an older game: the
+    /// host's is read then.
+    pub body: BTreeMap<u16, f64>,
     pub perks: BTreeMap<FormId, u8>,
     /// Infamy (0) and fame (1) per reputation.
     pub reps: BTreeMap<FormId, [f64; 2]>,
@@ -411,6 +423,22 @@ pub fn trait_codes() -> Vec<u16> {
     SPECIALS.chain(std::iter::once(KARMA)).chain(SKILLS).collect()
 }
 
+/// A guest's Health over its base, as `GetHealthPercentage` gives it: told beside the actor
+/// values under a number no actor value has, so a host that does not know it leaves it out
+/// [design].
+pub const HEALTH_SHARE: u16 = 0x1000;
+/// 1 when a guest has an addiction, else 0; as [`HEALTH_SHARE`] [design].
+pub const ADDICTED: u16 = 0x1001;
+/// The most a value of [`body_codes`] is taken as [design: above anything play reaches].
+const BODY_LIMIT: f64 = 100_000.0;
+
+/// What a guest tells of its body: Health, the limbs' conditions, the radiation level, and
+/// [`HEALTH_SHARE`] and [`ADDICTED`].
+pub fn body_codes() -> Vec<u16> {
+    use crate::actor_values::{HEALTH, LIMB_CONDITIONS};
+    std::iter::once(HEALTH).chain(LIMB_CONDITIONS).chain([crate::aid::RAD_LEVEL, HEALTH_SHARE, ADDICTED]).collect()
+}
+
 /// Perks a guest tells the host at most [design: more than the game's perk list holds a
 /// character at once].
 pub const PERKS_MAX: usize = 64;
@@ -451,6 +479,8 @@ pub struct PartyState {
     pub undrawn: BTreeMap<FormId, (FormId, [f32; 3])>,
     /// The host: while a guest acts, its values that stand for the player's (`functions::actor`).
     pub stats: Option<BTreeMap<u16, f64>>,
+    /// The host: while a guest acts, its body ([`Traits::body`]).
+    pub body: BTreeMap<u16, f64>,
     /// The host: what scripts changed in a guest's character, for the engine to send it
     /// (`nvf_play::coop_party`).
     pub changed: Vec<(u8, TraitChange)>,
@@ -711,13 +741,14 @@ impl Game<'_> {
         // Shared faction standing: the host's reputations stay in place, read and changed as the
         // party's.
         let host_reps = traits.as_ref().filter(|_| !self.coop_standing.on).map(|t| (std::mem::replace(&mut self.player.reputation, t.reps.clone()), std::mem::take(&mut self.player.reputation_hidden)));
-        self.party.stats = traits.map(|t| t.stats);
+        (self.party.stats, self.party.body) = traits.map_or_else(Default::default, |t| (Some(t.stats), t.body));
         self.party.acting = Some(guest);
         self.party.sourced = Sourced::default();
         let r = f(self);
         self.party.acting = None;
         let mut sourced = std::mem::take(&mut self.party.sourced);
         let stats = self.party.stats.take();
+        self.party.body.clear();
         let mut host_gains: Vec<(FormId, u8)> = Vec::new();
         // What the script changed in the guest's character (#8660): `Game::change_karma` moved
         // the guest's karma in `stats`; any other function that moved the player's moved the
@@ -920,14 +951,18 @@ impl Game<'_> {
     /// Take what guest `guest` says of its character: values within the game's ranges
     /// (S.P.E.C.I.A.L. 1-10, skills 0-100, karma within iKarmaMin and iKarmaMax, else -1000 to
     /// 1000) for the codes of
-    /// [`trait_codes`], and perks the game's data knows, at a rank it allows. Anything else is
+    /// [`trait_codes`], its body's numbers ([`body_codes`]; none below 0), and perks the game's data knows, at a rank it allows. Anything else is
     /// left out.
     pub fn party_set_traits(&mut self, guest: u8, told: &Told) {
         let (stats, perks) = (&told.stats, &told.perks);
         use crate::actor_values::{KARMA, SKILLS, SPECIALS};
-        let codes = trait_codes();
+        let (codes, body) = (trait_codes(), body_codes());
         let mut t = Traits::default();
         for &(code, v) in stats {
+            if body.contains(&code) && v.is_finite() {
+                t.body.insert(code, f64::from(v).clamp(0.0, BODY_LIMIT));
+                continue;
+            }
             if !codes.contains(&code) || !v.is_finite() {
                 continue;
             }
@@ -965,9 +1000,18 @@ impl Game<'_> {
 
     /// A guest: what this game's player is, for [`Game::party_set_traits`] on the host.
     pub fn party_my_traits(&mut self) -> Told {
+        self.sync_actor_effects(FormId::PLAYER_REF);
         let stats = trait_codes()
             .into_iter()
-            .filter_map(|c| crate::functions::actor::actor_value(self, FormId::PLAYER_REF, c).ok().map(|v| (c, v as f32)))
+            .chain(body_codes())
+            .filter_map(|c| {
+                let v = match c {
+                    HEALTH_SHARE => crate::functions::actor::health_share(self, FormId::PLAYER_REF),
+                    ADDICTED => Ok(f64::from(u8::from(!self.addictions(FormId::PLAYER_REF).is_empty()))),
+                    _ => crate::functions::actor::actor_value(self, FormId::PLAYER_REF, c),
+                };
+                v.ok().map(|v| (c, v as f32))
+            })
             .collect();
         let perks = self.player.perks.iter().take(PERKS_MAX).map(|(p, r)| (*p, *r)).collect();
         let held: Vec<FormId> = self.player.reputation.keys().chain(self.player.reputation_hidden.keys()).copied().collect::<std::collections::BTreeSet<_>>().into_iter().take(REPS_MAX).collect();
@@ -979,6 +1023,21 @@ impl Game<'_> {
             })
             .collect();
         Told { stats, perks, reps }
+    }
+
+    /// While the host runs a guest's talk: what the guest told of its body under `code`
+    /// ([`body_codes`]), for a condition asked of the player [design: the guest is the player of
+    /// that talk]. A script's own call reads the host's: it changes the host's body too, and must
+    /// read what it changed.
+    pub(crate) fn party_guest_body(&self, ctx: &crate::functions::Ctx, r: FormId, code: u16) -> Option<f64> {
+        (ctx.in_condition && r == FormId::PLAYER_REF).then(|| self.party.body.get(&code).copied()).flatten()
+    }
+
+    /// While the host runs a guest's talk: whether the guest is addicted, when variable `index`
+    /// of `quest` is one the lines ask it of ([`crate::coop_services::Services::addicted`]).
+    pub(crate) fn party_guest_addicted(&self, quest: FormId, index: u16) -> Option<f64> {
+        let told = self.party.body.get(&ADDICTED).copied()?;
+        self.coop_services().addicted.contains(&(quest, index)).then_some(told)
     }
 
     /// Where guest `guest` is: the pose the host heard of it (`party.spots`), else where its actor

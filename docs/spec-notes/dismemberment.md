@@ -584,6 +584,27 @@ The engine (`engine/nvforever/src/dismember.rs`) [design]:
   with the pieces`.
 - **Severing.** The ragdoll joints between the part's bones and the rest are cut. The limb
   falls away with its own skin. The cut survives the ragdoll's rest and rouse rebuilds.
+- **Severed with no ragdoll (#10048).** A corpse whose ragdoll was given up (it fell through
+  the ground too often, its pose was torn, it could not be built), or that has none, is shown
+  dead without it, in its death pose for the most part, and nothing carries a severed part
+  away: cut and drawn, the head stood on the neck with the cut showing [observed: NVForever,
+  Chet with `NVF_PLAY_TEST_RAGDOLL_FAIL`, 2026-12-25; the same in the player report of #9270].
+  Its severed parts and their section caps are not drawn on it, nor what hangs on their bones
+  alone (hair, eyes, a hat); the stump and its torso cap stay. The part falls as a body of its
+  own (§6) [design: what the original does with such a corpse is not known]. One first met gone
+  (a loaded game, a cell come back) is only left out. A corpse whose ragdoll only waits for the
+  ground under it keeps the part until it starts and the part falls away. Parts that come back
+  (a reset actor), or get a ragdoll after all, are drawn as before. Log: `dismember: <ref> has
+  no ragdoll for its severed parts to fall away with: not drawn on the body: <location> (<n>
+  triangles), …`, the triangles of the shapes cut apart; then the part's own lines, `… falls as
+  a body of its own from …` and `… came to rest at …`.
+- **What a part is cut from.** The shape as the actor wears it: an NPC's head and hair have the
+  vertex places FaceGen gave them (actors.md), not the model's. Cut from the model, Chet's jaw
+  and chin changed as his head came off [observed: NVForever, 2026-12-25]. A shape hung whole
+  from a bone goes with the part that bone is on: a creature's with the node it hangs from,
+  which is not always its model's `Prn` [observed: `fnvtool nif decode` of the 368 creature
+  models of the game's and the add-ons' archives, 2026-12-25: 78 of 314 such shapes hang from a
+  node below the bone `Prn` names, or below `Bip01 Head` with no `Prn`, none from another limb].
 - **Exploding.** The part's skin goes. `fExplodeLimbRemovalDelay` (0.03 s) is not applied: the
   skin goes in the frame the explosion appears. At the gore bone (`NAM4` + the gore offset)
   appear:
@@ -649,6 +670,13 @@ The engine (`engine/nvforever/src/dismember.rs`) [design]:
 - The pieces of a replacement model are the nodes right below its root, each with the shapes
   under it. Each box is the bounds of its shapes. Debris models are picked in proportion to
   their percentages [hypothesis].
+- A severed part with no ragdoll to fall away with (§5, #10048) is one piece too: its shapes on
+  copies of its bones as they stand when it falls, one box around their posed vertices, the mass
+  of its bodies in the ragdoll data, else 5 kg. It waits for the ground under it to be loaded. One
+  that falls within 30 frames of a blow gets 60 units/s along it and 30 up; any other, as one cut
+  while its place loads, starts still. It does not bend. A part within another (a forearm of an arm)
+  falls by itself if it went before or with that, else with it. It is searched and goes with its
+  actor like the rest, and is the last to go past the 64.
 - Exploding the **torso** draws none of the body. The invisible ragdoll stays, so the corpse is
   still searched where it lies. The head and limbs are gone with it (§4.2 step 6, #7231),
   and only the torso's gore is thrown.

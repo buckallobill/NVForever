@@ -114,6 +114,16 @@ pub const ENCHANTMENT_WEAPON: u32 = 2;
 /// ENCH ENIT type "Apparel" [documented: schema `combat.json`; observed: all 186 ARMO EITM of
 /// FalloutNV.esm name one of this type, all 59 WEAP EITM one of type 2 Weapon].
 pub const ENCHANTMENT_APPAREL: u32 = 3;
+
+/// One actor value a worn item's enchantment holds changed ([`Game::apparel_bonuses`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ApparelBonus {
+    pub code: u16,
+    /// Signed: negative for a Detrimental effect.
+    pub amount: f64,
+    /// The effect has conditions: it holds only while they pass for the wearer.
+    pub conditional: bool,
+}
 /// Seconds between checks of an ability's or a worn enchantment's conditions
 /// [hypothesis: no source gives the interval].
 pub const CONDITION_INTERVAL: f64 = 1.0;
@@ -677,6 +687,30 @@ impl Game<'_> {
         out.sort();
         out.dedup();
         out
+    }
+
+    /// The actor values that wearing `item` holds changed, from its Apparel enchantment as
+    /// [`Game::sync_worn`] applies it: one entry for each effect that is a modifier while
+    /// it lasts ([`crate::aid::ChangeKind::Modifier`]). An effect that restores or damages
+    /// (once, or by the second) or runs a script is no constant change and is left out.
+    pub fn apparel_bonuses(&self, item: FormId) -> Vec<ApparelBonus> {
+        let Some(ench) = self.object_effect(item).filter(|e| self.data.enchantment_types.get(e) == Some(&ENCHANTMENT_APPAREL)) else {
+            return Vec::new();
+        };
+        self.applied_effects(ench)
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !self.effect_removed(ench, *index))
+            .filter_map(|(index, e)| {
+                let change = crate::aid::value_change(&self.magic_effect_def(e.effect)?, e, 1.0, true)?;
+                let key = crate::ext_state::nvse_one111::ListKey::Two(ench, index as i32);
+                (change.kind == crate::aid::ChangeKind::Modifier).then(|| ApparelBonus {
+                    code: change.code,
+                    amount: change.amount,
+                    conditional: !self.condition_list(key, &e.conditions).is_empty(),
+                })
+            })
+            .collect()
     }
 
     /// The worn enchantments' effects follow what the actor has equipped: an item's

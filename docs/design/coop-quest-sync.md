@@ -274,6 +274,46 @@ Off, everything above and the guest's limits are as they were.
    own save keeps of it follows that guest's Quest sync choice, as today (a guest with it off talks
    to anyone and moves the host's quests, and its own save takes none of the stages).
 
+**Quest panels and terminals** [design, #10012] (`fnv_game::coop_party_menu`). With Party mode on:
+
+- An object whose OnActivate block changes a story quest (a Set of its variable, SetStage,
+  StartQuest, an objective) runs on the host as the message-box objects above do, the using guest in
+  the player's place: its corner message or box goes to that guest, the items it takes are that
+  guest's. HELIOS One's Reflector Control Panel (REFR `0x000E07DF`) is one of about 20 kinds in
+  FalloutNV.esm [observed]. Doors, and objects whose block does what only the user's own game can
+  (Activate, a conversation, the controls, a menu on the screen), stay the guest's own.
+- A terminal's list is asked of the host's quests, and is asked again twice a second while it is
+  open. A picked item whose result script changes a story quest is run by the host (`Terminal`,
+  `T_TERMINAL = 9`), which checks the reach, that the terminal has that menu and that it lists the
+  item; the guest's screen shows the item's text, note and sub menu.
+
+Off, both are as they were: a guest's use changes only its own game.
+
+Before, the panel ran in the guest's game on the guest's quests: it said that the console is
+unresponsive while the host's satellites were configured [observed: two games on one build].
+
+**Quest weapons and what a quest supplies** [design, #10012] (`fnv_game::coop_quest_tools`), Party
+mode or not, found in the scripts and never by name; in FalloutNV.esm Euclid's C-Finder is the only
+one of each [observed]:
+
+- A weapon whose OnFire block starts a quest: that quest and the objects its scripts place run in the
+  game of the player who fired, reading the other story quests as the host has them. The explosion
+  goes off in the host's world (`Blast`, `T_BLAST = 10`: only one such a weapon makes, near the guest,
+  at most one every 2 s), so it hits the host's world's actors. With the host's player in another
+  space the host sends it back and the guest sees it alone: it hurts nobody.
+- A quest whose GameMode gives the player an item once the player has none: each guest asks that of
+  its own items and the host's quest variables, and the host's supply is no longer handed out to
+  everyone. **One charge a day, and none while one is held, is the original's own rule** [observed:
+  SCPT `0x000E282C`, single player too]: the day of a strike is each player's own.
+
+Known limits of the strike [observed: two games on one build]: it has no attacker, as any explosion a
+script places, so it hurts the host's player whatever Friendly fire is set to; and it does not hurt the
+guest who called it, who stands in its range in single player at their own risk.
+
+Both parts' messages are the required wire feature 10012
+(`engine/nvf-coop/features/guest-quest-tools.wire`). Not covered: weapons whose OnFire block itself
+changes the world or a quest (the detonators, SCPT `0x0014F50C` and `0x00130042`).
+
 **Where the player is, in a guest's talk** [design, #8918]: a line's condition on the player's
 place (GetInCell, GetInSameCell, GetDistance, GetInWorldspace, IsInInterior, GetInZone, with the
 player as the reference run on or as the parameter) reads the guest's actor in the host's world
@@ -289,7 +329,7 @@ Ghost Town Gunfight was answered `NothingToSay`; which of her conditions refused
 yet: the next report's log names it.]
 
 **What stays the host's** [design, a first step]: what is not an item, a stage, the character values
-a guest tells (below) or the player's place in a condition (above). Conditions on the player's level, equipment, health and factions, and result
+a guest tells (below) or the player's place in a condition (above). Conditions on the player's level, equipment and factions, and result
 scripts on them, read and change the host's character. A story NPC's talk is not held for the other players to come near
 (`story_gate`), and the NPC does not turn to the guest. The result script of a line runs when the
 line is picked, not when it has been said.
@@ -334,5 +374,7 @@ Unit tests: `crates/fnv-game/tests/coop_party.rs`, `engine/nvf-play/src/coop_par
 Needs a two-player run to prove: see the pull request.
 
 Skill, S.P.E.C.I.A.L., karma, perk and fame and infamy conditions in a guest's talk read the guest, not the host: the guest tells its values (`Msg::Stats`) before each request and the host seats them for the player while it runs the guest's line (`Game::party_set_traits`, `party.stats`). The host keeps the values within the game's ranges and the perks the data knows; it cannot see the guest's save, so the guest's word stands within them. Fame and infamy (per reputation, within 0 to 100000) are told with them.
+
+So is the guest's body (#10055): Health and its share of the base, the limbs' conditions, the radiation level and whether it has an addiction (`coop_party::body_codes`). Only conditions read it (`GetHealthPercentage`, `GetActorValue`, and `GetQuestVariable` on a variable a doctor quest's cure stage clears): a doctor offers the guest a heal, a limb repair, rad removal or a cure by the guest's own state, and the heal at the price for the guest's own health [observed: FalloutNV.esm, the doctors' lines ask these of their target, the addiction of the quest Generic's variable]. A result script's own call still reads the host's body, which is the one it would change. A guest of an older game says nothing of its body, and the host's is read as before; an older host leaves the new numbers out. Test: `coop_guest_services.rs`.
 
 The guest's perks stand for the player's only as conditions read them: while a guest's line runs (`party_swap`, and a companion leader's turn, `coop_with_leader`) the player's perk abilities and perk weights are not brought up to date (`Game::guest_acting`), so the host's own trait abilities stay on and no guest trait's ability is cast on the host's player (#8166). [documented: #6142] Old World Blues' Skilled's ability runs `player.ModActorValue` +5 on every skill in its ScriptEffectStart and never takes it back, so before this each guest open or pick that swapped left the host another +5 on every skill [observed: report R-ZTLSEJES, `perks: 0x00000014: NVDLC03TraitSkilled's ability NVDLC03TraitSkilledAE on` around a guest's `party mode: … asks to talk`]. Tests: `coop_party_perk_tests.rs`.

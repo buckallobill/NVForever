@@ -1481,6 +1481,34 @@ impl NavGraph {
         self.on_level(cur, b).then_some(cur)
     }
 
+    /// How far, seen from above, `at` on triangle `t` is from the nearest edge a path of `p`
+    /// may not cross (the outline, a switched-off or cut triangle, a closed door), at most
+    /// `within`: the room a body standing there has as far as the navmesh knows. Only the
+    /// surface joined to `t` counts, so a floor above or below does not [design, #9931].
+    pub fn room_at(&self, t: u32, at: [f32; 3], within: f32, p: &PathParams) -> f32 {
+        let mut room = within;
+        let mut seen = std::collections::HashSet::from([t]);
+        let mut todo = vec![t];
+        while let Some(t) = todo.pop() {
+            let c = self.corners(t);
+            for e in 0..3 {
+                let off = seg_seg_dist2d(at, at, c[e], c[(e + 1) % 3]);
+                if off >= room {
+                    continue;
+                }
+                match self.passable(t, e, p) {
+                    None => room = off,
+                    Some(n) => {
+                        if seen.insert(n) {
+                            todo.push(n);
+                        }
+                    }
+                }
+            }
+        }
+        room
+    }
+
     /// The surface walk of [`NavGraph::walkable_line`]: the triangle under `b`'s spot
     /// seen from above reached along the line from `a` on triangle `t`, whatever height
     /// `b` gives.

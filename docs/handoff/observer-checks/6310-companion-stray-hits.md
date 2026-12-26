@@ -28,3 +28,9 @@ In the original, with Boone fighting the spawned enemy while a trooper stands be
 If the original turns a Neutral at the first stray hit, give Neutral the player's own rule
 in `Game::teammate_stray_allowance`; if Boone fires through allies, drop the teammate
 branch of `Game::holds_fire_for`.
+
+Tried 2026-12-26 without a result (job p63a_companion_stray_hits_6310, save nvfBoone): Boone,
+set on an enemy by `StartCombat`, never fired, and the enemy's losses were the trooper's hits (none with a
+settler between them). Keep the bystander still with SetRestrained: the package 0x0012A22B does
+not hold it. `GetFriendHit` with an actor as argument did not compile in a script. A person playing with a hired
+Boone is the surest way.

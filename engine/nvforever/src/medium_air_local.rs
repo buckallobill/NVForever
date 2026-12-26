@@ -120,18 +120,7 @@ impl HazeDrift {
     }
 }
 
-/// One local point or spot light in `medium_air_local.wesl`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
-pub struct AirLocalLight {
-    /// xyz: world position; w: 1 / range^2.
-    pub pos_inv_r2: Vec4,
-    /// rgb: Physical linear HDR radiance; w: range (world units).
-    pub color_range: Vec4,
-    /// xyz: unit forward direction for spot lights; w: cos(outer_angle), or -2.0 for point lights.
-    pub dir_outer: Vec4,
-    /// x: cos(inner_angle) for spot lights; yzw: unused.
-    pub spot: Vec4,
-}
+pub use nvf_shader_types::AirLocalLight;
 
 /// Uniform buffer payload matching `AirLocalLights` in `medium_air_local.wesl`.
 #[derive(Clone, Copy, Debug, PartialEq, ShaderType)]

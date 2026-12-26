@@ -58,6 +58,7 @@ pub const TAB_ORDER: [&str; 10] = ["Gameplay", "Display", "Audio", "Controls", "
 /// launcher and read by the game (#8186). Their `_` keeps them apart from mod IDs, which
 /// are `[a-z0-9-]` [design].
 pub mod codemod_dev;
+pub mod defaults;
 
 /// The tab whose own rows (the game's `crate::bindings`) the table names by [`CONTROL_PREFIX`].
 pub const CONTROLS_TAB: &str = "Controls";

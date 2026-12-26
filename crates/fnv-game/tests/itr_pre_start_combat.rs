@@ -43,7 +43,10 @@ fn with_game(test: impl FnOnce(&mut Game<'_>)) {
     test(&mut g);
 }
 
-fn fighting(g: &Game<'_>, actor: FormId) -> Option<FormId> {
+/// Whom it fights, once a script's StartCombat has given it its target (#10064).
+fn fighting(g: &mut Game<'_>, actor: FormId) -> Option<FormId> {
+    g.time += 0.2;
+    g.tick();
     g.combat_target_of(actor)
 }
 

@@ -42,7 +42,8 @@ const GET_RANDOM_PERCENT: u16 = 77;
 /// was given, walk included, which 14.4 s fits; neither package has a schedule duration.
 /// design: counted on the running clock rather than the calendar, which only the engine
 /// moves]. Dropping it at the very next choice (0 to 10 s after the goal) could undercut
-/// Ringo's 600 loops (issue #5175).
+/// Ringo's 600 loops (issue #5175). Not for a talk with the player whose end script asks for
+/// a new choice (`Game::no_hold_for_asked_choice`, #8343).
 pub const FINISHED_SCRIPT_PACKAGE_HOLD: f64 = 14.4;
 
 /// How far apart two hours of the day are on the clock face, 0 to 12: 23:00 and 01:00

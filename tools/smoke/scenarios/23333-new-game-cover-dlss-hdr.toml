@@ -1,0 +1,33 @@
+[[scenario]]
+name = "new-game-cover-dlss-hdr"
+source = "#8457 (player report R-EDVDDB8N, DLSS DLAA with HDR on Vulkan): the cover from New Game to the opening under the upscaler and with HDR output asked for. The interface is drawn by `ui_pass` after the upscaler's and HDR's passes in both (engine/nvforever/src/cover_audit.rs module notes), so the cover covers the view as in the plain path once its pipeline is compiled; this run counts it"
+note = "needs NVF_DLSS_DIR (NVIDIA's files). NVF_HDR=1 asks for HDR output; on a screen that offers none the surface stays SDR and the run still checks the cover under DLSS Native AA (the log's `hdr:` lines say which it was). A cold driver cache each run, as new-game-cover-cold-pipelines."
+areas = ["main-menu", "renderer", "graphics"]
+requires = ["NVF_DLSS_DIR"]
+platforms = ["windows"]
+paths = ["engine/nvf-play/src/intro.rs", "engine/nvforever/src/cover_audit.rs", "engine/nvforever/src/menu_view.rs", "engine/nvforever/src/imagespace.rs", "engine/nvforever/src/hdr.rs", "engine/nvforever/src/dlss/**", "engine/nvforever/src/upscaler*", "engine/nvforever/src/upscaler/**"]
+env = { WGPU_BACKEND = "vulkan", NVF_HDR = "1", NVFOREVER_HOME = "new-game-cover-dlss-hdr-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_MAIN_MENU = "6:new", NVF_PLAY_TEST_INTRO_SKIP = "14", NVF_PIPELINE_CACHE = "0", NVF_PLAY_TEST_SPIRV_SALT = "run" }
+args = ["--play", "--menu", "--no-voice", "--upscaler", "dlss", "--upscaler-quality", "native-aa"]
+run_seconds = 40
+expect = [
+  { text = "cover audit: 3 interface pipelines queued for compiling at start-up", count = 1, label = "the interface pipelines of every view format are asked for at start-up" },
+  { re = 'cover audit: the interface pipelines are ready \(\d+\.\d\d s after they were asked for\)', count = 1, label = "and compiled" },
+  { re = 'graphics: DLSS \w+ active', label = "DLSS is on the camera" },
+  "main menu: New Game",
+  { text = "intro: black cover up 0 frame(s) after New Game", count = 1, label = "the film's black is up in the frame the menu came down" },
+  { re = 'intro: first picture \d+\.\d\d s after New Game: black until then; world view drawn in \d+ frame\(s\), uncovered in 0', count = 1, label = "from New Game to the film's first picture the screen was the film's black: no frame of the world uncovered (#8457)" },
+  { re = 'intro: skipped at 14\.\d s', label = "the film is skipped (test aid)" },
+  { text = "intro: the opening begins", count = 1, label = "the opening begins" },
+  { text = "image space modifiers on the screen: WhiteISFX, MQ08AllBlackedOutISFX", label = "the opening's own white over black" },
+  { re = 'intro: black cover down \d+\.\d\d s after the opening began: the world is hidden by a fade over the whole picture \(WhiteISFX, MQ08AllBlackedOutISFX\); world view drawn in [1-9]\d* frame\(s\) since New Game, uncovered in 0', count = 1, label = "the black comes down only on the evidence that the opening's own white-over-black hides the world, with no frame of the world drawn uncovered since New Game (#8457)" },
+  { re = 'intro: cover audit: world view drawn in [1-9]\d* frame\(s\) under the cover, uncovered in 0', count = 1, label = "the render world's last count: the world's view was drawn under the cover, never without it (#8457)" },
+]
+order = [["main menu: New Game", "intro: first picture", "intro: skipped at", "intro: the opening begins", "image space modifiers on the screen: WhiteISFX, MQ08AllBlackedOutISFX", "intro: black cover down", "intro: cover audit:"]]
+forbid = [
+  { re = 'uncovered in [1-9]', label = "a frame of the world drawn with the cover not drawable over it (#8457)" },
+  { text = "cover audit: the world's view was drawn without its cover", label = "the render world saw the world's view without its cover (#8457)" },
+  { text = "intro: nothing hid the world", label = "the black came down by its fallback: the base game's opening hides the world itself (#8457)" },
+  { re = 'main menu: interface pipelines not ready after', label = "the 3D view came on without its interface pipelines (#8457)" },
+  { re = 'ERROR .*(InvalidViewQuery|panic)', label = "no render error" },
+  { text = "Caught rendering error", label = "a rendering (validation) error" },
+]

@@ -21,9 +21,11 @@
 //! - **Visual** = falloff · seen · light · movement multiplier · blindness · stealth boy:
 //!   light = (fDetectionSneakLightMod + light level × night eye) · fSneakLightMult, night
 //!   eye = fDetectionNightEyeBonus (the product capped at 100) when the detector has Night
-//!   Eye; movement multiplier = 1 + moving · fSneakLightMoveMult + running ·
-//!   fSneakLightRunMult; blindness is always 1 in New Vegas; stealth boy =
-//!   fSneakStealthboyMult when the target's Invisibility or Chameleon is at least 1;
+//!   Eye; movement multiplier = 1 + moving · fSneakLightMoveMult + run mode ·
+//!   fSneakLightRunMult, the run mode counting standing still too
+//!   ([`Situation::run_mode`]); blindness is always 1 in New Vegas; stealth boy = 0 when the
+//!   target's Invisibility or Chameleon is at least 1, whatever fSneakStealthboyMult says
+//!   [observed: #9907, jobs det_08 and det_10, three runs each];
 //! - **Detector skill** = falloff · Perception skill · (1 + alert · fSneakAlertMod + asleep
 //!   · fSneakSleepBonus + in combat with someone else · fSneakCombatMod), Perception skill =
 //!   fSneakPerceptionSkillMin + (Max − Min) · Perception / 10. A fighter perceives its own
@@ -85,7 +87,6 @@ pub struct Settings {
     pub light_run_mult: f64,
     pub light_mod: f64,
     pub light_mult: f64,
-    pub stealthboy_mult: f64,
     pub night_eye_bonus: f64,
     pub perception_skill_min: f64,
     pub perception_skill_max: f64,
@@ -128,7 +129,6 @@ impl Default for Settings {
             light_run_mult: 0.2,
             light_mod: 0.0,
             light_mult: 1.4,
-            stealthboy_mult: 0.0,
             night_eye_bonus: 3.0,
             perception_skill_min: 10.0,
             perception_skill_max: 90.0,
@@ -172,7 +172,6 @@ impl Settings {
             light_run_mult: s("fSneakLightRunMult", d.light_run_mult),
             light_mod: s("fDetectionSneakLightMod", d.light_mod),
             light_mult: s("fSneakLightMult", d.light_mult),
-            stealthboy_mult: s("fSneakStealthboyMult", d.stealthboy_mult),
             night_eye_bonus: s("fDetectionNightEyeBonus", d.night_eye_bonus),
             perception_skill_min: s("fSneakPerceptionSkillMin", d.perception_skill_min),
             perception_skill_max: s("fSneakPerceptionSkillMax", d.perception_skill_max),
@@ -267,9 +266,10 @@ impl Settings {
         let seen = s.line_of_sight && s.in_view;
         let light_level = if p.detector_night_eye { (s.light * self.night_eye_bonus).min(100.0) } else { s.light };
         let light = (self.light_mod + light_level) * self.light_mult;
-        let motion = 1.0 + if moving { self.light_move_mult } else { 0.0 } + if s.running { self.light_run_mult } else { 0.0 };
-        let stealth_boy = if p.target_invisible { self.stealthboy_mult } else { 1.0 };
-        let visual = if seen { a * light * motion * stealth_boy } else { 0.0 };
+        let motion = 1.0 + if moving { self.light_move_mult } else { 0.0 } + if s.running || s.run_mode { self.light_run_mult } else { 0.0 };
+        // A cloak takes all of it: with fSneakStealthboyMult at 0.5 the original still read 64
+        // to 65 under the page's formula [observed: #9907, job det_10, three runs].
+        let visual = if seen && !p.target_invisible { a * light * motion } else { 0.0 };
 
         // Skills.
         let perception_skill =
@@ -303,7 +303,7 @@ impl Settings {
         };
 
         let value = self.base_value + sound + visual + self.skill_mult * (detector_skill - target_skill);
-        let cloaked = p.target_invisible && self.stealthboy_mult <= 0.0;
+        let cloaked = p.target_invisible;
         Detection { cloaked, loud: s.action_sound > 0.0, target_sneaking: s.sneaking, value, band: self.band(value), attenuation: a, sound, visual, detector_skill, target_skill, seen: s.camera_sight.unwrap_or(seen), clear: s.line_of_sight, ambush_sighting: None }
     }
 }
@@ -426,6 +426,10 @@ pub struct Situation {
     pub light: f64,
     pub moving: bool,
     pub running: bool,
+    /// The target is in run mode, moving or not: the light bonus for running goes by it
+    /// [observed: #9907, job det_13, a target standing still in run and in walk mode,
+    /// 16 of 16 trials in each of three runs]. The running sound goes by [`Self::running`].
+    pub run_mode: bool,
     pub sneaking: bool,
     /// The loudest action sound the target made this moment (a shot: 100, 50 or 10).
     pub action_sound: f64,
@@ -1134,8 +1138,7 @@ mod tests {
     }
 
     /// #9149: a cloak that takes the whole visual term away leaves the steps and the
-    /// detector's own skill, and a shot, which is marked; a cloak that a load order's
-    /// fSneakStealthboyMult makes a partial one is none.
+    /// detector's own skill, and a shot, which is marked.
     #[test]
     fn a_cloaked_target_is_marked_and_keeps_the_formulas_value() {
         let s = Settings::default();
@@ -1147,7 +1150,24 @@ mod tests {
         let shot = s.evaluate(&boy, &Situation { action_sound: 10.0, ..near_by });
         assert!(shot.cloaked && shot.loud);
         assert!(!s.evaluate(&Pair::default(), &near_by).cloaked);
-        assert!(!Settings { stealthboy_mult: 0.5, ..s }.evaluate(&boy, &near_by).cloaked);
+    }
+
+    /// #10085: the light bonus for running goes by the run mode, standing still too; the
+    /// sound goes by the movement. Made-up settings.
+    #[test]
+    fn the_run_mode_counts_in_the_light_term_standing_still() {
+        let s = Settings { light_mult: 2.0, light_run_mult: 0.5, light_move_mult: 0.25, ..Settings::default() };
+        let p = Pair::default();
+        let still = outdoors(10.0);
+        let term = 0.81 * 10.0 * 2.0;
+        let mode = s.evaluate(&p, &Situation { run_mode: true, ..still });
+        assert!(near(s.evaluate(&p, &still).visual, term));
+        assert!(near(mode.visual, term * 1.5) && mode.sound == 0.0);
+        let running = Situation { moving: true, running: true, run_mode: true, ..still };
+        assert!(near(s.evaluate(&p, &running).visual, term * 1.75), "once, not twice");
+        // Unseen or cloaked, there is no light term for it to raise.
+        assert_eq!(s.evaluate(&p, &Situation { in_view: false, run_mode: true, ..still }).visual, 0.0);
+        assert_eq!(s.evaluate(&Pair { target_invisible: true, ..p }, &running).visual, 0.0);
     }
 
     #[test]

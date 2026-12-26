@@ -1069,3 +1069,174 @@ end
     assert!(h.gameplay_active("v04-v031"));
     assert_eq!(h.snapshot()["v04-v031"].storage["v031"], b"1");
 }
+
+/// A Luau package for the #10036 calls.
+fn forms_package(dir: &Path, api: &str, permissions: &str, script: &str) -> Package {
+    package(
+        dir,
+        &format!(
+            r#"id = "forms-ui"
+name = "Forms UI"
+version = "0.1.0"
+api = "{api}"
+runtime = "luau"
+scripts = ["main.lua"]
+authors = ["Test"]
+license = "MIT"
+description = "The forms and ui calls of 0.4"
+permissions = [{permissions}]
+function-prefix = "FormsUi_"
+"#
+        ),
+        script,
+    )
+}
+
+#[test]
+fn luau_v04_reads_forms_and_drives_boxes_and_tiles() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = forms_package(
+        dir.path(),
+        "0.4",
+        r#""game.read", "ui", "save""#,
+        r#"
+function on_init()
+    assert(forms.name(0x110) == "Synthetic coat")
+    assert(forms.editor_id(0x110) == "SyntheticCoat")
+    assert(forms.form_type(0x110) == "ARMO")
+    assert(forms.name(0x999) == nil and forms.editor_id(0x999) == nil)
+    local ok, why = pcall(forms.form_type, 0x999)
+    assert(not ok and string.find(tostring(why), "NotFound"), tostring(why))
+
+    ui.set_text("globals()/string", "changed")
+    ui.set_float("globals()/x", 2.5)
+    assert(ui.get_float("globals()/x") == 2.5)
+    assert(not pcall(ui.get_float, "globals()/missing"))
+    assert(not pcall(ui.set_float, "globals()/x", 0 / 0))
+
+    assert(not pcall(ui.show_message_box, "No buttons", {}))
+    box = ui.show_message_box("Which one?", { "First", "Second" })
+end
+
+function on_event(kind, event)
+    if kind == "message-box-answer" and event.id == box then
+        storage.set("answer", tostring(event.answer))
+    end
+end
+"#,
+    );
+    let world = WorldFixture::apparel();
+    let mut game = world.game();
+    let globals = game.ui_tree.globals();
+    game.ui_tree.set_trait(globals, "x", Default::default());
+    game.ui_tree.set_trait_str(globals, "string", "original");
+    let shared = Arc::new(Mutex::new(host()));
+    Host::attach_to_game(Arc::clone(&shared), &mut game);
+    shared
+        .lock()
+        .unwrap()
+        .load_package_in_game(&pkg, dir.path(), None, &mut game)
+        .unwrap();
+    assert_eq!(
+        game.ui_tree.get_string("globals()/string").as_deref(),
+        Some("changed")
+    );
+    game.press_button(1).unwrap();
+    game.run_code_mod_stage(None);
+    assert_eq!(
+        shared.lock().unwrap().snapshot()["forms-ui"].storage["answer"],
+        b"1"
+    );
+}
+
+#[test]
+fn luau_v04_reads_apparel_as_the_game_uses_it_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = forms_package(
+        dir.path(),
+        "0.4",
+        r#""game.read", "save""#,
+        r#"
+function on_init()
+    local coat, err = nvf.forms_v04.apparel(0x110)
+    assert(coat, err and err.message)
+    assert(coat.damage_threshold == 20 and coat.damage_resistance == 3)
+    assert(coat.full_condition == 150)
+    assert(table.concat(coat.slots, " ") == "upper-body left-hand body-addon3")
+    assert(#coat.bonuses == 2)
+    local dr, perception = coat.bonuses[1], coat.bonuses[2]
+    assert(dr.actor_value == "Damage Resistance" and dr.magnitude == 5 and dr.conditional == false)
+    assert(perception.actor_value == "Perception" and perception.magnitude == -2 and perception.conditional)
+    -- The name is one that the actor calls take.
+    assert(type(actors.get_av(0x14, perception.actor_value)) == "number")
+
+    local none, wrong = nvf.forms_v04.apparel(0x104)
+    assert(none == nil and wrong.code == "wrong-type", wrong.code)
+    none, wrong = nvf.forms_v04.apparel(0x999)
+    assert(none == nil and wrong.code == "not-found", wrong.code)
+    storage.set("done", "1")
+end
+"#,
+    );
+    let world = WorldFixture::apparel();
+    let mut game = world.game();
+    // A DT that a script gave the form this session (the record says 12.5).
+    game.world
+        .mutate_item_override(fnv_sim::FormId(0x110), |o| o.armor_dt = Some(20.0));
+    let mut h = host();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game)
+        .unwrap();
+    assert_eq!(h.snapshot()["forms-ui"].storage["done"], b"1");
+}
+
+#[test]
+fn luau_apparel_read_needs_game_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = forms_package(
+        dir.path(),
+        "0.4",
+        r#""save""#,
+        r#"
+function on_init()
+    local stats, err = nvf.forms_v04.apparel(0x110)
+    assert(stats == nil and err.code == "denied", err.code)
+    storage.set("denied", "1")
+end
+"#,
+    );
+    let world = WorldFixture::apparel();
+    let mut h = host();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut world.game())
+        .unwrap();
+    assert_eq!(h.snapshot()["forms-ui"].storage["denied"], b"1");
+}
+
+#[test]
+fn luau_before_v04_keeps_its_forms_and_ui_tables() {
+    for api in ["0.1", "0.3.1"] {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = forms_package(
+            dir.path(),
+            api,
+            r#""save""#,
+            r#"
+function on_init()
+    for _, name in { "name", "editor_id", "form_type" } do
+        assert(forms[name] == nil, name)
+    end
+    for _, name in { "show_message_box", "set_text", "set_float", "get_float" } do
+        assert(ui[name] == nil, name)
+    end
+    assert(type(forms.resolve) == "function" and type(ui.show_message) == "function")
+    assert(nvf == nil or nvf.forms_v04 == nil)
+    storage.set("done", "1")
+end
+"#,
+        );
+        let world = WorldFixture::new();
+        let mut h = host();
+        h.load_package_in_game(&pkg, dir.path(), None, &mut world.game())
+            .unwrap();
+        assert_eq!(h.snapshot()["forms-ui"].storage["done"], b"1", "{api}");
+    }
+}

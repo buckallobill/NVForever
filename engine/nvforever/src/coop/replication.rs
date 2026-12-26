@@ -2706,7 +2706,7 @@ pub(super) fn blasts_out(mut coop: ResMut<Coop>, mut booms: MessageReader<nvf_pl
     let sent: Vec<(Option<u8>, Blast)> = booms
         .read()
         .filter(|b| blast_goes(host, b.remote, b.shared, b.own))
-        .map(|b| (b.cause.and_then(|c| coop.peers.iter().find(|(_, p)| p.actor == Some(c)).map(|(&id, _)| id)), Blast { explosion: b.explosion.0, pos: b.point, look: wire_look(b.look) }))
+        .map(|b| (b.cause.and_then(|c| coop.peers.iter().find(|(_, p)| p.actor == Some(c)).map(|(&id, _)| id)), Blast { explosion: b.explosion.0, pos: b.point, look: wire_look(b.look), turn: b.turn }))
         .collect();
     if sent.is_empty() {
         return;
@@ -2860,7 +2860,7 @@ fn shown_blast(b: &Blast, forms: Option<&fnv_combat::CombatForms>) -> nvf_play::
     };
     let id = FormId(b.explosion);
     let gore = forms.is_some_and(|f| f.body_part_blast(id));
-    nvf_play::combat::ExplosionFx { explosion: id, point: b.pos, cause: None, normal: None, look, gore, shared: false, own: false, remote: true, stump: None }
+    nvf_play::combat::ExplosionFx { explosion: id, point: b.pos, cause: None, normal: None, turn: b.turn, look, gore, shared: false, own: false, remote: true, stump: None }
 }
 
 /// Shots waiting to be drawn here at most (a guest's); the rest are not kept [design].
@@ -3899,7 +3899,7 @@ mod tests {
     /// shows on the ground under it here too (#6477).
     #[test]
     fn another_players_blast_strikes_the_ground_under_it() {
-        let hits = received_ground_impacts(&[Blast { explosion: 0x700, pos: [100.0, 200.0, 40.0], look: Blast::OWN }]);
+        let hits = received_ground_impacts(&[Blast { explosion: 0x700, pos: [100.0, 200.0, 40.0], look: Blast::OWN, turn: None }]);
         assert_eq!(hits.len(), 1);
         let h = hits[0];
         assert_eq!((h.impact, h.actor, h.no_spray, h.no_decal), (FormId(0x711), None, false, false));
@@ -3910,7 +3910,7 @@ mod tests {
     /// None for a blast that throws up water, one without a data set, or one high up.
     #[test]
     fn a_blast_over_water_or_far_above_the_ground_strikes_none() {
-        let b = Blast { explosion: 0x700, pos: [100.0, 200.0, 5.0], look: Blast::OWN };
+        let b = Blast { explosion: 0x700, pos: [100.0, 200.0, 5.0], look: Blast::OWN, turn: None };
         let hits = received_ground_impacts(&[
             Blast { look: Blast::HIDDEN, ..b },
             Blast { look: Blast::SURFACE, ..b },
@@ -3924,7 +3924,7 @@ mod tests {
 
     #[test]
     fn a_blast_goes_to_the_guests_in_its_place_and_in_sight_not_back_to_its_sender() {
-        let b = Blast { explosion: 0x0001_540D, pos: [0.0, 0.0, 0.0], look: Blast::OWN };
+        let b = Blast { explosion: 0x0001_540D, pos: [0.0, 0.0, 0.0], look: Blast::OWN, turn: None };
         let here = Place::Exterior(0xDA726);
         let guests: Vec<GuestAt> = vec![
             (0, here, [100.0, 0.0, 0.0], 0.0),
@@ -3959,7 +3959,7 @@ mod tests {
 
     #[test]
     fn a_guests_meltdown_follows_the_guests_place_and_reaches_the_guest_itself() {
-        let b = Blast { explosion: 0x0001_540D, pos: [0.0, 0.0, 0.0], look: Blast::OWN };
+        let b = Blast { explosion: 0x0001_540D, pos: [0.0, 0.0, 0.0], look: Blast::OWN, turn: None };
         let (hosts, elsewhere) = (Place::Exterior(0xDA726), Place::Interior(0x1555FD));
         let guests: Vec<GuestAt> = vec![
             (0, elsewhere, [100.0, 0.0, 0.0], 0.0), // the killer, away from the host
@@ -3987,6 +3987,14 @@ mod tests {
         assert!(!impact_goes(false, npc, false, &[]), "...and not another actor's");
     }
 
+    /// #10059: a guest sees a placed explosion turned as the host does.
+    #[test]
+    fn a_placed_blast_keeps_its_angles_in_the_other_games() {
+        let b = Blast { explosion: 0x2222, pos: [1.0, 2.0, 3.0], look: Blast::OWN, turn: Some([0.0, 0.0, 0.9]) };
+        assert_eq!(shown_blast(&repl::unpack_blast(&repl::pack_blast(&b)).unwrap(), None).turn, b.turn);
+        assert_eq!(shown_blast(&Blast { turn: None, ..b }, None).turn, None);
+    }
+
     /// #9442: a body part's blast that came from another game is shown as one, so Gore
     /// Shake covers it; a real explosion's, and one with no forms loaded, is not.
     #[test]
@@ -3996,7 +4004,7 @@ mod tests {
         forms.body_parts.insert(FormId(0x900), BodyPartData { parts: vec![BodyPart { explodable_explosion: Some(FormId(0x1111)), ..Default::default() }], edid: None, model: None, ragdoll: None });
         forms.explosions.insert(FormId(0x2222), ExplosionStats::default());
         // Over the wire as it is: nothing in the item says so.
-        let sent = |explosion| repl::unpack_blast(&repl::pack_blast(&Blast { explosion, pos: [1.0, 2.0, 3.0], look: Blast::OWN })).unwrap();
+        let sent = |explosion| repl::unpack_blast(&repl::pack_blast(&Blast { explosion, pos: [1.0, 2.0, 3.0], look: Blast::OWN, turn: None })).unwrap();
         let gore = shown_blast(&sent(0x1111), Some(&forms));
         assert!(gore.gore && gore.remote && !gore.shared, "{gore:?}");
         assert!(!shown_blast(&sent(0x2222), Some(&forms)).gore, "a grenade's");

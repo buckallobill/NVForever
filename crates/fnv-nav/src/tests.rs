@@ -2408,3 +2408,19 @@ fn a_goal_inside_a_locked_doors_swing_is_held_by_the_door() {
     assert!(near[0].abs() < 1e-3 && (near[1] - 152.0).abs() < 1e-3, "{near:?}");
     assert!(far[0].abs() < 1e-3 && (far[1] + 38.0).abs() < 1e-3, "{far:?}");
 }
+
+/// #9931: the room round a spot is how far it is from the nearest edge no path crosses, up
+/// to what is asked for; edges between open triangles do not count.
+#[test]
+fn room_at_a_spot_reaches_to_the_nearest_closed_edge() {
+    let g = graph(&[(grid(1, [0.0, 0.0], 5, 5, 100.0, &[(2, 2)], flat), W)]);
+    let room = |x: f32, y: f32, p: &PathParams| {
+        let at = [x, y, 0.0];
+        g.room_at(g.locate(W, at, 10.0).unwrap(), at, 40.0, p)
+    };
+    let p = PathParams::default();
+    assert!((room(10.0, 150.0, &p) - 10.0).abs() < 1e-3, "by the outline");
+    assert!((room(175.0, 250.0, &p) - 25.0).abs() < 1e-3, "by the hole");
+    assert!((room(190.0, 190.0, &p) - 200f32.sqrt()).abs() < 1e-3, "by its corner");
+    assert_eq!(room(100.0, 100.0, &p), 40.0, "in the open, on the edges of open triangles");
+}

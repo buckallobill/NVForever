@@ -9,24 +9,21 @@ Tex", and holds the result to the display range before the grade [hypothesis, fi
 noon]. Two trials (#2915, comment of 2026-11-17) did not settle it: letting the sky reach
 the grade unclipped changed no frame, as nothing in the sky was over 1; scaling the display
 value instead brought dawn and night right in two worldspaces and helped the dark-sky ones,
-but made the Capital Wasteland's noon too bright and the Mojave's too dark. That looks like
-an exposure which follows the picture [hypothesis]. One place at many hours, and the same
-sky in a bright and in a dark frame, would tell the two apart.
+but made the Capital Wasteland's noon too bright and the Mojave's too dark.
+
+Goodsprings by the hour and the exposure test there are recorded (world.md §6, the table after
+"Left open"): no slow exposure sets the sky. Left: the four Tale of Two Wastelands places and
+the fog test.
 
 In the original, with the clock stopped, the weather forced and settled, HUD off, 1280x720:
 
 - **By the hour**, one spot each, at 05:00, 07:00, 09:00, 12:00, 16:00, 19:00 and 23:00:
-  - WastelandNV, Goodsprings (the cemetery hill), `NVWastelandClear`;
   - the Capital Wasteland, open ground near Megaton, `WastelandClear`;
   - Point Lookout, the boardwalk, `DLC04PointLookoutBoardwalkWthr`;
   - Anchorage, open snow, `DLC02AnchWthrClear01`;
   - The Pitt, uptown in the open, the climate's own weather (write its name down).
 - **Views** at each: level to the north, level to the south, 45 degrees up to the north, 80
   degrees up. Note the position and both angles, so ours can be drawn from the same camera.
-- **Exposure**, at Goodsprings and Point Lookout, 12:00 only: hold the 45 degrees up view for
-  10 s after 10 s of looking at the ground, and again after 10 s of looking at the sky near
-  the sun: a frame every half second. A sky that drifts means that the picture's brightness
-  sets it.
 - **Fog**, at Point Lookout, 12:00: a level view with a far treeline against the sky's foot.
   Report the fog's colour on the farthest trees and the sky's right above them. If they are
   the same, the fog takes the sky's factor; ours gives it none.

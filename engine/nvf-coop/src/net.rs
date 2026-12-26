@@ -508,13 +508,16 @@ pub struct ClockView {
 /// [`SCENE_MODS_MAX`]; and, while a group is held, the textures its scripts swapped on
 /// references' shapes (`swaps`: reference FormID, shape name, texture path; a
 /// slideshow's slides), at most [`SCENE_SWAPS_MAX`], each string at most
-/// [`SWAP_TEXT_MAX`] bytes.
+/// [`SWAP_TEXT_MAX`] bytes. The host sends `waiting` separately to guests that agreed
+/// ([`Event::StoryWait`]): the story NPC and the ids of the players still far from it
+/// (at most [`MAX_GUESTS`]). Each of those is offered a teleport to the host.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SceneView {
     pub locks: u8,
     pub mods: Vec<(u32, f32)>,
     pub worn: Vec<(u32, bool)>,
     pub swaps: Vec<(u32, String, String)>,
+    pub waiting: Option<(u32, Vec<u8>)>,
 }
 
 /// A line one of the host's NPCs is saying, as the host's game has it: the guests say it
@@ -786,6 +789,8 @@ pub enum Msg {
     Clock(ClockView),
     /// What the host's scripts do to the host's player now ([`SceneView`]).
     Scene(SceneView),
+    /// The host's story NPC and the guests still far from it, or no wait.
+    StoryWait(Option<(u32, Vec<u8>)>),
     /// The lines the host's NPCs are saying now (the newest `seq` wins).
     Lines { seq: u32, lines: Vec<LineView> },
     /// Page `page` of `pages` of one of the host's lists (`list`: [`LIST_ENABLED`], each
@@ -859,7 +864,7 @@ impl Msg {
             // A lockout ends a terminal's hacking the other way: the same rate as an unlock.
             Msg::Unlock { .. } | Msg::Lockout { .. } => Kind::Unlock,
             Msg::Clock(_) => Kind::Clock,
-            Msg::Scene(_) => Kind::Scene,
+            Msg::Scene(_) | Msg::StoryWait(_) => Kind::Scene,
             Msg::Lines { .. } => Kind::Lines,
             Msg::Presence { .. } => Kind::Presence,
             Msg::Wear { .. } => Kind::Wear,
@@ -942,6 +947,8 @@ pub enum Event {
     Clock(ClockView),
     /// The host's [`SceneView`], each time it comes (guests only).
     Scene(SceneView),
+    /// The host's story NPC and the guests still far from it, or no wait.
+    StoryWait(Option<(u32, Vec<u8>)>),
     /// The lines the host's NPCs are saying now, each time they come (guests only).
     Lines(Vec<LineView>),
     /// A page of one of the host's lists, each time it comes (guests only;
@@ -1004,13 +1011,13 @@ impl Event {
             Event::Welcomed(id) | Event::Lost(id) | Event::Back(id) | Event::Left(id) => Some(*id),
             Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } | Event::Restarted { id } | Event::CodemodUnreliable { id, .. } => Some(*id),
             Event::Incompatible(_) | Event::JoinRejected(_) | Event::Refused | Event::HostLost | Event::HostRestarting | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
-            Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::ReviveAnswered { .. } | Event::Actors { .. } | Event::Voice(_) | Event::ItemUse(_) | Event::Acts { .. } | Event::Sneak(_) | Event::Stealth(_) | Event::LockedOut { .. } | Event::OutCold(_) | Event::RewardEarly(_) => None,
+            Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::StoryWait(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::ReviveAnswered { .. } | Event::Actors { .. } | Event::Voice(_) | Event::ItemUse(_) | Event::Acts { .. } | Event::Sneak(_) | Event::Stealth(_) | Event::LockedOut { .. } | Event::OutCold(_) | Event::RewardEarly(_) => None,
         }
     }
 
     /// One the game needs only the newest of: a newer replaces the one still waiting.
     fn newest_only(&self) -> bool {
-        matches!(self, Event::Clock(_) | Event::Scene(_) | Event::Lines(_) | Event::Sneak(_) | Event::Stealth(_) | Event::OutCold(_))
+        matches!(self, Event::Clock(_) | Event::Scene(_) | Event::StoryWait(_) | Event::Lines(_) | Event::Sneak(_) | Event::Stealth(_) | Event::OutCold(_))
     }
 }
 
@@ -1168,6 +1175,9 @@ pub struct Session {
     peers: Vec<Peer>,
     state: Option<PlayerState>,
     seq: u32,
+    /// The host said its game starts again ([`Session::restarting`]): this run hears and
+    /// answers nobody any more, so a guest is welcomed by the new run alone.
+    handed_over: bool,
     last_send: Option<Instant>,
     look: Option<Vec<u8>>,
     last_look: Option<Instant>,
@@ -1258,6 +1268,7 @@ impl Session {
             peers: Vec::new(),
             state: None,
             seq: 0,
+            handed_over: false,
             last_send: None,
             look: None,
             last_look: None,
@@ -1478,13 +1489,16 @@ impl Session {
         if self.is_host() {
             // A guest that did not agree to award numbers gets the reward without one.
             let plain = crate::progress::reward_without_award(&item);
+            // One that did not agree to a placed blast's angles gets the blast without them.
+            let unturned = crate::repl::blast_without_turn(&item);
             let mut all = true;
             for p in self.peers.iter_mut().filter(|p| to.is_none_or(|t| t == p.id)) {
                 if spawn && !p.agreed.as_ref().is_some_and(|a| a.has(features::GUEST_PLACE)) {
                     continue;
                 }
                 let numbered = p.agreed.as_ref().is_some_and(|a| a.has(features::REWARD_EARLY));
-                let item = plain.as_ref().filter(|_| !numbered).unwrap_or(&item);
+                let turned = p.agreed.as_ref().is_some_and(|a| a.has(features::BLAST_TURN));
+                let item = plain.as_ref().filter(|_| !numbered).or(unturned.as_ref().filter(|_| !turned)).unwrap_or(&item);
                 all &= p.rel.push(item.clone());
             }
             all
@@ -1945,6 +1959,9 @@ impl Session {
     /// Read every waiting packet, send this game's state when it is due, say Hello while
     /// a guest has no answer, and mark quiet peers lost or gone.
     pub fn tick(&mut self, now: Instant) {
+        if self.handed_over {
+            return;
+        }
         self.receive(now);
         self.check_peers(now);
         self.send_due_hit_copies(now);
@@ -2069,7 +2086,15 @@ impl Session {
             w.last_clock = Some(now);
         }
         if w.last_scene.as_ref().is_none_or(|(t, sent)| *sent != w.scene || since(*t) >= SCENE_EVERY) {
-            out.push(Msg::Scene(w.scene.clone()));
+            let mut scene = w.scene.clone();
+            let waiting = scene.waiting.take();
+            // A wait goes with every scene while it lasts; its end once (a lost end goes
+            // stale on the guest's side); no wait, nothing (review on #6240).
+            let ended = w.last_scene.as_ref().is_some_and(|(_, s)| s.waiting.is_some());
+            out.push(Msg::Scene(scene));
+            if waiting.is_some() || ended {
+                out.push(Msg::StoryWait(waiting));
+            }
             w.last_scene = Some((now, w.scene.clone()));
         }
         if w.last_presence.is_none_or(|t| since(t) >= PRESENCE_EVERY) {
@@ -2187,6 +2212,9 @@ impl Session {
             return;
         }
         if matches!(msg, Msg::RewardEarly(_)) && !self.supports(to, features::REWARD_EARLY) {
+            return;
+        }
+        if matches!(msg, Msg::StoryWait(_)) && !self.supports(to, features::STORY_WAIT) {
             return;
         }
         if matches!(msg, Msg::Acts(_)) && !self.supports(to, features::ACTS) {
@@ -2623,7 +2651,7 @@ impl Session {
             }
             // Dropped by the guard: only the host sends these.
             Msg::Welcome { .. } | Msg::Full { .. } | Msg::Incompatible { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Names { .. } | Msg::Restarting | Msg::RewardEarly(_) => {}
-            Msg::Npcs { .. } | Msg::Lines { .. } | Msg::Presence { .. } | Msg::Wear { .. } | Msg::Clock(_) | Msg::Scene(_) | Msg::Actors { .. } | Msg::Sneak(_) | Msg::Stealth(_) | Msg::OutCold(_) => {}
+            Msg::Npcs { .. } | Msg::Lines { .. } | Msg::Presence { .. } | Msg::Wear { .. } | Msg::Clock(_) | Msg::Scene(_) | Msg::StoryWait(_) | Msg::Actors { .. } | Msg::Sneak(_) | Msg::Stealth(_) | Msg::OutCold(_) => {}
             // Checked by the guard (size, the sender's own id, rate); late and repeated
             // frames end here, the rest wait for [`Session::relay_voice`].
             Msg::Voice(f) => {
@@ -3028,6 +3056,7 @@ impl Session {
             }
             Msg::Clock(c) => self.push_event(Event::Clock(c)),
             Msg::Scene(v) => self.push_event(Event::Scene(v)),
+            Msg::StoryWait(waiting) => self.push_event(Event::StoryWait(waiting)),
             Msg::Presence { list, serial, page, pages, refs } => self.push_event(Event::Presence { list, serial, page, pages, refs }),
             Msg::Wear { npcs } => self.push_event(Event::Wear(npcs)),
             Msg::Revive { target, by, perks } => {
@@ -3193,10 +3222,13 @@ impl Session {
     /// Tell every guest this host's game starts again to load a save
     /// ([`Msg::Restarting`]), [`BYE_COPIES`] times, [`BYE_GAP`] apart, as a goodbye goes.
     /// Nothing on a guest.
-    fn restarting(&self) {
+    fn restarting(&mut self) {
         if !self.is_host() {
             return;
         }
+        // A guest told so says Hello again at once: this run, still up for a moment, would
+        // welcome it back and the guest would set off after a game that is ending (#10056).
+        self.handed_over = true;
         for i in 0..BYE_COPIES {
             if i > 0 {
                 std::thread::sleep(BYE_GAP);
@@ -3323,6 +3355,11 @@ impl Link {
 
     pub fn id(&self) -> Option<u8> {
         self.with(|s| s.id())
+    }
+
+    /// This guest's id only while the current host and guest agree on story waits.
+    pub fn story_guest(&self) -> Option<u8> {
+        self.with(|s| s.id().filter(|&id| id != 0 && s.supports_peer(0, features::STORY_WAIT)))
     }
 
     /// [`Session::supports_peer`].
@@ -3904,6 +3941,18 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
                 }
             }
         }
+        Msg::StoryWait(waiting) => {
+            b.push(32);
+            b.extend_from_slice(&features::STORY_WAIT.to_le_bytes());
+            if let Some((npc, far)) = waiting {
+                let far = &far[..far.len().min(MAX_GUESTS)];
+                b.extend_from_slice(&((4 + far.len()) as u16).to_le_bytes());
+                b.extend_from_slice(&npc.to_le_bytes());
+                b.extend_from_slice(far);
+            } else {
+                b.extend_from_slice(&0u16.to_le_bytes());
+            }
+        }
         Msg::Voice(f) => {
             if let Some(body) = voice::encode(f) {
                 b.push(32);
@@ -4220,7 +4269,7 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
                 let (shape, texture) = (r.text(SWAP_TEXT_MAX)?, r.text(SWAP_TEXT_MAX)?);
                 swaps.push((on, shape, texture));
             }
-            Msg::Scene(SceneView { locks, mods, worn, swaps })
+            Msg::Scene(SceneView { locks, mods, worn, swaps, waiting: None })
         }
         31 => {
             let (seq, ms) = (r.u32()?, r.u32()?);
@@ -4237,6 +4286,15 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
                 (features::VOICE, body) => Msg::Voice(voice::decode(body)?),
                 (features::JOIN_DIAG, body) => Msg::JoinDiag(join_diag::decode(body)?),
                 (features::RESTART, []) => Msg::Restarting,
+                (features::STORY_WAIT, []) => Msg::StoryWait(None),
+                (features::STORY_WAIT, body) => {
+                    let mut r = Reader(body);
+                    let npc = r.u32()?;
+                    if npc == 0 || r.0.is_empty() || r.0.len() > MAX_GUESTS || r.0.iter().any(|&id| id == 0 || id as usize > MAX_GUESTS) {
+                        return None;
+                    }
+                    Msg::StoryWait(Some((npc, r.0.to_vec())))
+                }
                 (features::ITEM_USE, body) => Msg::ItemUse(item_use::decode(body)?),
                 (features::REWARD_EARLY, body) => Msg::RewardEarly(reward_early::decode(body)?),
                 (features::ACTS, body) => Msg::Acts(acts::decode(body)?),
@@ -4549,7 +4607,7 @@ mod tests {
     }
 
     fn scene() -> SceneView {
-        SceneView { locks: 0x7F, mods: vec![(0x0101_013B, 0.25), (0x00AB_C101, 3.5)], worn: vec![(0x0100_F3A4, true), (0x0100_6E8F, false)], swaps: vec![(0x0101_38B2, "screen01:0".into(), "textures/slide03.dds".into())] }
+        SceneView { locks: 0x7F, mods: vec![(0x0101_013B, 0.25), (0x00AB_C101, 3.5)], worn: vec![(0x0100_F3A4, true), (0x0100_6E8F, false)], swaps: vec![(0x0101_38B2, "screen01:0".into(), "textures/slide03.dds".into())], waiting: None }
     }
 
     fn pose(reference: u32) -> ActorPose {
@@ -4569,6 +4627,8 @@ mod tests {
             Msg::Clock(ClockView { year: 2281.0, month: 9.0, day: 19.0, hour: 13.25, days_passed: 6.05 }),
             Msg::Scene(SceneView::default()),
             Msg::Scene(scene()),
+            Msg::StoryWait(Some((0x0100_9E7C, vec![1, 3]))),
+            Msg::StoryWait(None),
             Msg::Lines { seq: 3, lines: Vec::new() },
             Msg::Lines { seq: u32::MAX, lines: vec![line(); LINES_MAX] },
             Msg::Presence { list: LIST_ENABLED, serial: 7, page: 0, pages: 1, refs: Vec::new() },
@@ -4586,6 +4646,18 @@ mod tests {
             let bytes = encode(&msg);
             assert!(bytes.len() <= 1500, "{} bytes: {msg:?}", bytes.len());
             assert_eq!(decode(&bytes), Some(msg));
+        }
+    }
+
+    #[test]
+    fn the_story_wait_is_bounded_by_the_lobby() {
+        let mut bytes = encode(&Msg::StoryWait(Some((7, vec![1; MAX_GUESTS + 1]))));
+        assert_eq!(decode(&bytes), Some(Msg::StoryWait(Some((7, vec![1; MAX_GUESTS])))));
+        bytes.push(1);
+        bytes[10] += 1;
+        assert!(decode(&bytes).is_none());
+        for wait in [(0, vec![1]), (7, vec![]), (7, vec![0]), (7, vec![MAX_GUESTS as u8 + 1])] {
+            assert!(decode(&encode(&Msg::StoryWait(Some(wait)))).is_none());
         }
     }
 
@@ -4739,6 +4811,7 @@ mod tests {
             Msg::Wear { npcs: vec![(1, vec![2])] },
             Msg::Clock(ClockView::default()),
             Msg::Scene(scene()),
+            Msg::StoryWait(Some((7, vec![1]))),
             Msg::Actors { seq: 1, ms: 0, poses: vec![pose(1)] },
         ];
         for msg in &msgs {
@@ -4747,11 +4820,12 @@ mod tests {
         clock += Duration::from_millis(10);
         host.tick(clock);
         let events = host.take_events();
-        assert!(!events.iter().any(|e| matches!(e, Event::Npcs(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Clock(_) | Event::Scene(_) | Event::Actors { .. })), "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, Event::Npcs(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Clock(_) | Event::Scene(_) | Event::StoryWait(_) | Event::Actors { .. })), "{events:?}");
         let stats = host.guard_stats();
-        for kind in [Kind::Npcs, Kind::Lines, Kind::Presence, Kind::Wear, Kind::Clock, Kind::Scene, Kind::Actors] {
+        for kind in [Kind::Npcs, Kind::Lines, Kind::Presence, Kind::Wear, Kind::Clock, Kind::Actors] {
             assert!(stats.dropped.contains(&(kind, Reason::HostOnly, 1)), "{kind:?}: {stats:?}");
         }
+        assert!(stats.dropped.contains(&(Kind::Scene, Reason::HostOnly, 2)), "{stats:?}");
         assert_eq!(host.bad_messages(1), msgs.len() as u64);
     }
 
@@ -6141,6 +6215,40 @@ mod tests {
         clock += LOST_AFTER + Duration::from_secs(1);
         a.tick(clock);
         assert!(a.take_events().contains(&Event::HostLost));
+    }
+
+    /// A host that said its game starts again welcomes nobody, however long this run stays up:
+    /// the guest's Hello goes unanswered and the guest is back with the new run only (#10056).
+    #[test]
+    fn a_host_that_said_it_restarts_welcomes_nobody() {
+        let (mut host, mut g, addr) = host_and(1);
+        let mut a = g.pop().unwrap();
+        let mut clock = Instant::now();
+        let step = Duration::from_millis(10);
+        host.set_state(state(5.0));
+        run(&mut [&mut host, &mut a], &mut clock, step, |seen| seen[1].iter().any(|e| matches!(e, Event::State { .. })));
+
+        // The old run goes on ticking for 5 s of the game's clock after its word; a newcomer asks too.
+        host.restarting();
+        host.take_events();
+        let mut late = Session::join(&[addr], 0, secret(), "Late", new_token()).unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..250 {
+            clock += Duration::from_millis(20);
+            host.tick(clock);
+            a.tick(clock);
+            late.tick(clock);
+            seen.extend(a.take_events());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(seen.contains(&Event::HostRestarting), "{seen:?}");
+        assert!(!seen.contains(&Event::HostBack), "welcomed by the run that is ending: {seen:?}");
+        assert_eq!(late.id(), None, "a newcomer waits for the new run too");
+        assert!(host.take_events().is_empty(), "the old run hears nothing more");
+
+        drop(host);
+        let mut host = Session::host(addr.port(), secret()).unwrap();
+        run(&mut [&mut host, &mut a, &mut late], &mut clock, step, |seen| seen[1].contains(&Event::HostBack));
     }
 
     /// A host whose new run never comes (the load failed and nothing hosts again): the guest

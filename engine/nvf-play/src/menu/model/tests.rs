@@ -1522,6 +1522,42 @@ fn misc_folders_and_skill_books() {
     assert_eq!(count(&mut w, 0x14, KEY_A), 1);
 }
 
+/// Enter on ammo (#10053): the type the weapon in hand fires is loaded and marked at once;
+/// the loaded one is loaded again, one it cannot fire is left alone, and the equip hint
+/// says so.
+#[test]
+fn enter_on_ammo_loads_it_into_the_weapon_in_hand() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut m = MenuModel::open_inventory(&mut w).unwrap();
+    m.apply(&mut w, Command::SetCategory(Side::Player, Category::Ammo));
+    let row = |m: &MenuModel| m.list(Side::Player).rows.iter().find(|r| r.item == FormId(BULLETS)).unwrap().clone();
+    // The weapon in hand fires it and has another type in: loaded, and marked.
+    m.firable_ammo = Some(vec![FormId(BULLETS), FormId(0x9F0)]);
+    m.current_ammo = Some(FormId(0x9F0));
+    m.refresh(&mut w).unwrap();
+    select(&mut m, Side::Player, "Ammo");
+    assert!(enter_acts(&w, &row(&m)) && !row(&m).loaded);
+    let before = crate::ui_sounds::MenuBefore::of(&m);
+    let a = m.apply(&mut w, Command::One);
+    assert_eq!((a.load_ammo, a.used, a.changed), (Some(FormId(BULLETS)), None, true));
+    assert_eq!(crate::ui_sounds::menu_event(Command::One, &before, &m, &a), Some(crate::ui_sounds::UiEvent::Equipped { item: FormId(BULLETS), on: true }));
+    assert!(row(&m).loaded && enter_acts(&w, &row(&m)));
+    // The loaded one again.
+    let a = m.apply(&mut w, Command::One);
+    assert_eq!((a.load_ammo, a.changed), (Some(FormId(BULLETS)), true));
+    // Fists or a weapon that does not fire it: dim, refused.
+    for firable in [vec![], vec![FormId(0x9F0)]] {
+        (m.firable_ammo, m.current_ammo) = (Some(firable), None);
+        m.refresh(&mut w).unwrap();
+        select(&mut m, Side::Player, "Ammo");
+        assert!(row(&m).dim && !enter_acts(&w, &row(&m)));
+        let a = m.apply(&mut w, Command::One);
+        assert_eq!((a.load_ammo, a.changed), (None, false));
+    }
+    assert_eq!(count(&mut w, 0x14, BULLETS), 10, "no round is used up");
+}
+
 /// The Pip-Boy's equip hint is bright exactly when Enter does something (#1896): it reads
 /// the game's own checks (`enter_acts`: `World::equip_check`, which `World::equip_at` runs),
 /// not what a hotkey can hold. A book that teaches nothing and a broken weapon are dim and

@@ -399,6 +399,7 @@ fn cape_from(bytes: Vec<u8>, missing: &[&str]) -> (FixtureAssets, PartUse) {
     );
     assert_eq!(weights, &[[1., 0., 0., 0.]; 4]);
     let use_part = PartUse {
+        shaped: Vec::new(),
         layers: vec![Some(part.shapes[0].material.clone())],
         part: Arc::new(part),
         materials: Vec::new(),

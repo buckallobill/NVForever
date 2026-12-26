@@ -11,6 +11,8 @@ expect = [
   { re = 'intro: skipped at 0\.\d s', label = "the film is skipped at once (test aid)" },
   { re = 'intro: pipeline gate passed', count = 1, label = "the opening waits for the world's pipelines" },
   { text = "intro: the opening begins", count = 1, label = "then it begins" },
+  { re = 'intro: black cover down \d+\.\d\d s after the opening began: the world is hidden by a fade over the whole picture \(WhiteISFX, MQ08AllBlackedOutISFX\); world view drawn in [1-9]\d* frame\(s\) since New Game, uncovered in 0', count = 1, label = "the film's black stays over the running opening until the opening's own white over black hides the world, no frame of the world uncovered since New Game (#8457)" },
+  { re = 'intro: cover audit: world view drawn in [1-9]\d* frame\(s\) under the cover, uncovered in 0', count = 1, label = "the render world's last count of the cover (#8457)" },
   "new game: VCG00 started at stage 0",
 ]
 order = [["main menu: New Game", "intro: skipped at", "intro: pipeline gate passed", "intro: the opening begins", "new game: VCG00 started at stage 0"]]
