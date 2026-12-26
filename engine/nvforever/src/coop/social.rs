@@ -550,8 +550,10 @@ pub(super) fn host_rules(open: Open) -> Actions {
     // [design: a message is one part, or up to 45 for the longest; the host's game keeps the
     // message budget (`nvf_play::coop_chat::SPAM_BURST`), this bounds the parts.]
     a.register(game::CHAT, Rate { burst: 48.0, per_sec: 24.0 }, Box::new(ChatPart));
-    // [design: guest enter/leave requests plus continuous driving controls at ~20-30 Hz.]
-    a.register(game::VEHICLE_SEATS, Rate { burst: 48.0, per_sec: 36.0 }, Box::new(VehicleSeats));
+    // [design: a rider sends 30 controls and up to 10 weight shifts a second. After a dropout
+    // they come at once, at most `net::LOST_AFTER` of them, and a leave at their end must
+    // still be heard: the stream does not send it again.]
+    a.register(game::VEHICLE_SEATS, Rate { burst: 176.0, per_sec: 48.0 }, Box::new(VehicleSeats));
     // [design: a trunk move is one request per item kind moved and its acknowledgement; a
     // "take all" or "store all" of a full trunk is a burst of up to a hundred or more.]
     a.register(game::VEHICLES, Rate { burst: 320.0, per_sec: 80.0 }, Box::new(VehicleShare));
@@ -1672,6 +1674,12 @@ mod tests {
             Verdict::Drop(Reason::Rule("vehicle seats: unreadable"))
         );
         assert_eq!(check_forms(&acts, 1, game::VEHICLE_SEATS, 0, enter.clone(), now), Verdict::Accept);
+        let recovered = now + Duration::from_secs(1);
+        // All that piles up until a silent player counts as lost, then the way out.
+        for _ in 0..40 * nvf_coop::net::LOST_AFTER.as_secs() {
+            assert_eq!(check_forms(&acts, 1, game::VEHICLE_SEATS, 0, drive.clone(), recovered), Verdict::Accept);
+        }
+        assert_eq!(check_forms(&acts, 1, game::VEHICLE_SEATS, 0, leave.clone(), recovered), Verdict::Accept);
         assert_eq!(check_forms(&acts, 1, game::VEHICLE_SEATS, 0, drive, now + Duration::from_secs(1)), Verdict::Accept);
         assert_eq!(check_forms(&acts, 1, game::VEHICLE_SEATS, 0, leave, now + Duration::from_secs(2)), Verdict::Accept);
         assert_eq!(
