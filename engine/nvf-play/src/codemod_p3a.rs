@@ -481,17 +481,32 @@ impl Phase3aBridge {
             return;
         }
         let had_none = inner.local_manifests.is_empty();
+        // Keep retirements ahead of the list, and new registrations behind it.
+        let first_new = inner.outbound.iter().position(|packet| {
+            let id = match &packet.wire {
+                CodemodWireMsg::EntityUpdate { mod_id, .. }
+                | CodemodWireMsg::StateSet { mod_id, .. }
+                | CodemodWireMsg::StateSnapshot { mod_id, .. }
+                | CodemodWireMsg::ChannelMsg { mod_id, .. } => mod_id,
+                _ => return false,
+            };
+            manifests.iter().any(|m| &m.mod_id == id && !inner.local_manifests.contains(m))
+        });
         inner.local_manifests = manifests;
         inner.mod_sync = Default::default();
         if !inner.connected {
             return;
         }
+        let pending = first_new.map(|i| inner.outbound.split_off(i)).unwrap_or_default();
         // The others hear of it at once, of the last one gone too. A first list goes after an
         // empty one: the host tells a player whose list changed everything again.
         let list = inner.handshake_wire();
         let first = had_none.then(|| CodemodWireMsg::ManifestHandshake { mods: Vec::new() });
         for wire in first.into_iter().chain([list]) {
             inner.push_outbound(OutboundPacket { to: None, reliable: true, wire });
+        }
+        for packet in pending {
+            inner.push_outbound(packet);
         }
     }
 
@@ -2313,6 +2328,31 @@ mod tests {
         }
         update(true, 29.0, 29);
         assert_eq!(drawn().pos[0], 29.0, "one kept too long is dropped");
+    }
+
+    #[test]
+    fn first_registration_on_live_enable_follows_the_new_host_list() {
+        let host = Phase3aBridge::new();
+        let guest = Phase3aBridge::new();
+        let list = vec![LocalModManifest {
+            mod_id: "ride".into(), version: "1".into(), api: "0.3".into(), sha256: [1; 32],
+        }];
+        guest.set_local_manifests(list.clone());
+        guest.update_lobby_meta(true, false, 1, Vec::new());
+        host.update_lobby_meta(true, true, 0, Vec::new());
+        host.lock().push_outbound(OutboundPacket {
+            to: None, reliable: true,
+            wire: CodemodWireMsg::EntityUpdate {
+                mod_id: "ride".into(), entity_key: "horse".into(),
+                kind: ReplicatedEntityKind::Vehicle.to_wire(),
+                pos: [0.0; 3], rot: [0.0, 0.0, 0.0, 1.0], vel: [0.0; 3], meta: vec![], seq: 1,
+            },
+        });
+        host.set_local_manifests(list);
+        for packet in host.drain_outbound() {
+            guest.ingest_wire(0, packet.reliable, packet.wire);
+        }
+        assert!(guest.get_replicated_entity("ride", "horse").is_some());
     }
 
     #[test]
