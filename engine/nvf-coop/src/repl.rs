@@ -411,22 +411,36 @@ pub struct Change {
 /// Pack changes into reliable items of at most `max` bytes each.
 pub fn pack_changes(changes: &[Change], max: usize) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
+    send_changes(changes, max, |item| {
+        out.push(item);
+        true
+    });
+    out
+}
+
+/// Queue whole items in order. Return the number of changes accepted before
+/// the first refusal, so that even a partial batch can resume without repeats.
+pub fn send_changes(changes: &[Change], max: usize, mut send: impl FnMut(Vec<u8>) -> bool) -> usize {
+    let mut accepted = 0;
     let mut cur = vec![kind::CHANGES];
     let mut rec = Vec::with_capacity(64);
-    for c in changes {
+    for (i, c) in changes.iter().enumerate() {
         rec.clear();
         rec.extend_from_slice(&c.reference.to_le_bytes());
         rec.push(c.value.comp());
         c.value.write(&mut rec);
         if cur.len() + rec.len() > max && cur.len() > 1 {
-            out.push(std::mem::replace(&mut cur, vec![kind::CHANGES]));
+            if !send(std::mem::replace(&mut cur, vec![kind::CHANGES])) {
+                return accepted;
+            }
+            accepted = i;
         }
         cur.extend_from_slice(&rec);
     }
-    if cur.len() > 1 {
-        out.push(cur);
+    if cur.len() > 1 && !send(cur) {
+        return accepted;
     }
-    out
+    changes.len()
 }
 
 /// The changes of a [`kind::CHANGES`] item (None: it does not parse).

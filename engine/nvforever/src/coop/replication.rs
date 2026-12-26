@@ -327,6 +327,8 @@ pub(super) struct Repl {
     refreshed: Vec<u32>,
     // The host's.
     shadows: HashMap<u8, Shadow>,
+    /// [design] The shadow includes these components even if the stream refused them.
+    unsent: HashMap<u8, Vec<Change>>,
     /// References to send whole to a guest (a digest differed, or the stream started again).
     forced: HashMap<u8, BTreeSet<u32>>,
     /// The host's: when each reference's last change went to each guest. A digest is
@@ -697,6 +699,27 @@ fn guest_changes(shadow: &mut Shadow, area: &[FormId], forced: &BTreeSet<u32>, v
         consider(FormId(f), true);
     }
     changes
+}
+
+/// Retain only the newest value of a pending component, in its original
+/// position (creation precedes changes to a created reference). No index
+/// on the normal path. The caller records only the accepted prefix as sent.
+fn queue_changes(pending: &mut Vec<Change>, changes: Vec<Change>, send: impl FnMut(Vec<u8>) -> bool) -> usize {
+    if pending.is_empty() {
+        *pending = changes;
+    } else if !changes.is_empty() {
+        let mut slots: HashMap<_, _> = pending.iter().enumerate().map(|(i, c)| ((c.reference, c.value.comp()), i)).collect();
+        for change in changes {
+            let key = (change.reference, change.value.comp());
+            if let Some(&i) = slots.get(&key) {
+                pending[i] = change;
+            } else {
+                slots.insert(key, pending.len());
+                pending.push(change);
+            }
+        }
+    }
+    repl::send_changes(pending, ITEM, send)
 }
 
 /// One reference's digest, as host and guest both take it. Where a made reference (a thrown
@@ -1186,6 +1209,8 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                     r.anims_for.push(id);
                 }
                 r.shadows.remove(&id);
+                r.unsent.remove(&id);
+                r.sync_asked.retain(|(guest, _)| *guest != id);
                 r.sent_at.remove(&id);
                 r.poses.remove(&id);
                 r.states_sent.remove(&id);
@@ -1283,6 +1308,8 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                             }
                             info!("replication: player {} asks to be synced ({serial}): its whole area goes again", id + 1);
                             r.shadows.remove(&id);
+                            // Its whole area goes from the values now: an older refused one would arrive after them.
+                            r.unsent.remove(&id);
                             r.sent_at.remove(&id);
                             r.poses.remove(&id);
                             r.sync_asked.retain(|(g, _)| *g != id);
@@ -1424,26 +1451,28 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                 changes.push(Change { reference, value: v });
             }
         }
-        if !changes.is_empty() {
+        let pending = r.unsent.entry(id).or_default();
+        let queued = if changes.is_empty() && pending.is_empty() {
+            0
+        } else {
+            queue_changes(pending, changes, |item| link.send_reliable(Some(id), item))
+        };
+        if queued > 0 {
             let sent_at = r.sent_at.entry(id).or_default();
             sent_at.retain(|_, t| now - *t < SETTLE);
-            for c in &changes {
+            for c in pending.drain(..queued) {
                 sent_at.insert(c.reference, now);
             }
-            *r.changes_sent.entry(id).or_default() += changes.len() as u64;
-            for item in repl::pack_changes(&changes, ITEM) {
-                // A full stream refuses it; the stream starts again and resends the whole state.
-                let _ = link.send_reliable(Some(id), item);
-            }
+            *r.changes_sent.entry(id).or_default() += queued as u64;
         }
-        // The syncing screen's answer, after the sweep's changes on the same stream.
-        if sweep {
+        // A full queue can also refuse the answer itself. Keep it for a later sweep.
+        if sweep && pending.is_empty() {
             if let Some(i) = r.sync_asked.iter().position(|(g, _)| *g == id) {
-                let (_, serial) = r.sync_asked.remove(i);
-                info!("replication: player {} is synced ({serial}): {} changes of its area sent before the answer", id + 1, changes.len());
-                for item in repl::pack_effects(&[Effect::Sync { serial, done: true }], ITEM) {
-                    // A full stream refuses it; the stream starts again and resends the whole state.
-                    let _ = link.send_reliable(Some(id), item);
+                let serial = r.sync_asked[i].1;
+                let answer = repl::pack_effects(&[Effect::Sync { serial, done: true }], ITEM);
+                if answer.into_iter().all(|item| link.send_reliable(Some(id), item)) {
+                    r.sync_asked.remove(i);
+                    info!("replication: player {} is synced ({serial}): {queued} changes of its area sent before the answer", id + 1);
                 }
             }
         }
@@ -3167,6 +3196,36 @@ mod tests {
         assert_eq!(sent_again(true, 500.0), 1.0 / repl::FIGHT_HZ);
         assert_eq!(sent_again(true, repl::FIGHT_REACH + 1.0), KEEP_ALIVE);
         assert_eq!(sent_again(false, 500.0), KEEP_ALIVE);
+    }
+
+    #[test]
+    fn a_refused_suffix_retries_after_an_ack_without_a_new_stream() {
+        use nvf_coop::rel::{MAX_UNACKED, Reliable};
+
+        let mut link = Reliable::new();
+        for _ in 1..MAX_UNACKED {
+            assert!(link.push(vec![1]));
+        }
+        let mut pending = Vec::new();
+        let changes: Vec<_> = (1..=200).map(|reference| Change { reference, value: Value::Enabled { enabled: true, deleted: false } }).collect();
+        let queued = queue_changes(&mut pending, changes.clone(), |item| link.push(item));
+        assert!(queued > 0 && queued < changes.len());
+        drop(pending.drain(..queued));
+        assert_eq!(pending, changes[queued..]);
+
+        // Still full. A newer value supersedes the refused one.
+        let last = Change { reference: 200, value: Value::Enabled { enabled: false, deleted: false } };
+        assert_eq!(queue_changes(&mut pending, vec![last.clone()], |item| link.push(item)), 0);
+        let mut expected = changes[queued..].to_vec();
+        *expected.last_mut().unwrap() = last;
+        link.acked(MAX_UNACKED as u32);
+        let mut heard = Vec::new();
+        let sent = queue_changes(&mut pending, Vec::new(), |item| {
+            heard.extend(repl::unpack_changes(&item).unwrap());
+            link.push(item)
+        });
+        assert_eq!(sent, expected.len());
+        assert_eq!(heard, expected);
     }
 
     /// An NPC is in a fight while it aims, and for a moment after its attack counter
