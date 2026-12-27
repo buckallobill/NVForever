@@ -318,6 +318,7 @@ struct HudTiles<'w> {
     driven: Option<Res<'w, crate::player::ViewDriven>>,
     wheel: Option<Res<'w, crate::weapon_wheel::WeaponWheel>>,
     creator: Option<Res<'w, crate::creator::CreatorMenu>>,
+    aim: crate::reticle::AimView<'w>,
     zoom: Option<Res<'w, crate::aim_zoom::AimZoom>>,
     sights: Option<Res<'w, crate::aim_zoom::TrueSights>>,
     scope: Option<Res<'w, crate::aim_zoom::Scope>>,
@@ -422,7 +423,7 @@ impl HudTiles<'_> {
             aiming: playing && self.zoom.as_ref().is_some_and(|z| z.aimed),
             corners,
             sneak: corners && self.control.as_ref().is_some_and(|c| c.sneak) && !self.tweaks.as_ref().is_some_and(|t| t.no_sneak_label),
-            reticle: reticle && !locks.movement && !pip_up && !self.tweaks.as_ref().is_some_and(|t| t.crosshair_hidden),
+            reticle: reticle && !locks.movement && !pip_up && !self.aim.hides_prompt(),
             enemy: (corners || (classic && self.bars.as_ref().is_some_and(|b| b.enemy_shown))) && enemy.is_some(),
             quests: notices && quest.is_some() && !location,
             messages: notices && self.corner.as_ref().is_some_and(|c| c.showing().is_some()),
@@ -1160,6 +1161,71 @@ fn write_container(
     }
 }
 
+/// The initial HUD write precedes mod callbacks. Publish just the prompt after those
+/// callbacks, before tile evaluation. The same winner drives the native draw pass.
+#[derive(SystemParam)]
+pub(crate) struct PromptView<'w> {
+    state: Res<'w, State<PlayState>>,
+    paused: Option<Res<'w, crate::pause::Paused>>,
+    main: Option<Res<'w, crate::main_menu::MainMenu>>,
+    photo: Option<Res<'w, crate::photo_mode::PhotoMode>>,
+    hidden: Option<Res<'w, crate::free_cam::MenusHidden>>,
+    hud: Option<Res<'w, crate::hud::HudHidden>>,
+    vats: Option<Res<'w, crate::vats_mode::VatsMode>>,
+    locks: Option<Res<'w, crate::control::ControlLocks>>,
+    creator: Option<Res<'w, crate::creator::CreatorMenu>>,
+    driven: Option<Res<'w, crate::player::ViewDriven>>,
+    kill: Option<Res<'w, crate::kill_cam::KillCam>>,
+    wheel: Option<Res<'w, crate::weapon_wheel::WeaponWheel>>,
+    panels: Option<Res<'w, crate::codemod_p3f::Phase3fBridge>>,
+    aim: crate::reticle::AimView<'w>,
+    arm: Option<Res<'w, crate::armwrestle::ArmScreen>>,
+    loading: Option<Res<'w, crate::loading::Loading>>,
+}
+
+impl PromptView<'_> {
+    pub(crate) fn allows_prompt(&self) -> bool {
+        *self.state.get() == PlayState::Playing
+            && !self.paused.as_ref().is_some_and(|p| p.0)
+            && !self.main.as_ref().is_some_and(|m| m.open)
+            && !self.photo.as_ref().is_some_and(|p| p.holds_world() || p.holds_view())
+            && !self.hidden.as_ref().is_some_and(|h| h.0)
+            && !self.hud.as_ref().is_some_and(|h| h.on)
+            && !self.vats.as_ref().is_some_and(|v| v.active() || v.playing_back())
+            && !self.locks.as_ref().is_some_and(|l| l.rollover)
+            && !self.creator.as_ref().is_some_and(|c| c.is_open())
+            && !self.driven.as_ref().is_some_and(|d| d.0)
+            && !self.kill.as_ref().is_some_and(|k| k.active())
+            && !self.wheel.as_ref().is_some_and(|w| w.is_open())
+            && !crate::codemod_p3f::Phase3fBridge::modal_hides_hud(self.panels.as_deref())
+            && !self.aim.hides_prompt()
+            && !self.arm.as_ref().is_some_and(|a| a.0.is_some())
+            && !self.loading.as_ref().is_some_and(|l| l.active())
+            && !crate::quick_loot::holds_input()
+    }
+}
+
+pub(crate) fn publish_mod_prompt(
+    mut held: ResMut<crate::codemod_p2b::ControlConsumeState>,
+    view: PromptView,
+    mut script: Option<ResMut<ScriptState>>,
+) {
+    let game = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &mut rt.game);
+    held.show_prompt(view.allows_prompt() && game.as_deref().is_none_or(|g| {
+        !g.in_menu() && !crate::reticle::hud_info_suppressed(&g.ui_tree)
+    }));
+    let Some(game) = game else { return };
+    let prompt = held.visible_prompt().map(|p| fnv_game::ui_hud::CrosshairPromptPreview {
+        name: p.name.clone(), verb: p.action.clone(), key: p.key_text().into(),
+        figures: p.figures.clone(), ..default()
+    });
+    fnv_game::ui_hud::write_mod_prompt(game, prompt.as_ref(), held.visible_prompt().and_then(|p| p.note.as_deref()), f64::from(crate::interface::ui_scale()));
+}
+
+pub(crate) fn has_mod_prompt(held: Option<Res<crate::codemod_p2b::ControlConsumeState>>) -> bool {
+    held.is_some_and(|m| m.requested_prompt().is_some())
+}
+
 /// Works the tree out after the scripts; nothing to do on a frame where nothing changed
 /// it (`fnv_ui::Ui::update`). The scripts' gradual changes step first, on real time
 /// (`fnv_game::ui_gradients`, task T9).
@@ -1254,7 +1320,7 @@ impl Plugin for TilesPlugin {
             .add_systems(Update, input::feed.after(write).after(crate::menu::WheelHoldSet).before(PlaySet::Activation))
             .add_systems(Update, global_image_metrics::update_globals.after(PlaySet::Scripts).before(update))
             .add_systems(Update, local_map_service::system.after(PlaySet::Scripts).before(update))
-            .add_systems(Update, update.after(PlaySet::Scripts).before(PlaySet::Ui))
+            .add_systems(Update, update.after(PlaySet::Scripts).after(publish_mod_prompt).before(PlaySet::Ui))
             .add_systems(Update, projected_ui::reconcile.after(update).before(PlaySet::Ui))
             .add_systems(Update, repair_services_menu::after_update.after(update).before(PlaySet::Ui))
             // The Pip-Boy's STATS page: written after the tile input and before the scripts;

@@ -1290,6 +1290,15 @@ pub(crate) fn activate(
     // that E came up before the hold picked it up.
     let tapped = grab.as_mut().and_then(|g| g.released_tap(input.pressed(crate::bindings::Control::Activate)));
     let queued = queued.or(tapped);
+    // A mod's grey prompt covers what is behind it: drain deferred taps and menu answers too,
+    // so none reaches that later.
+    if input.ask.1.as_deref().and_then(|m| m.visible_prompt()).is_some_and(|p| p.grey) {
+        *hold = None;
+        sips.release();
+        end_drink_hold(&mut script);
+        crate::quick_loot::take_full_request();
+        return;
+    }
     let hold_dt = time.as_ref().map_or(0.0, |t| t.delta_secs());
     let elapsed = time.as_ref().map_or(0.0, |t| t.elapsed_secs());
     let fired = match (auto, time.as_ref()) {

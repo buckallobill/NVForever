@@ -256,11 +256,7 @@ pub fn write(ui: &mut Ui, shown: Shown, texts: &Texts) {
         // prompt [design, #9093].
         if texts.prompt_verb.is_some() {
             let colour = if texts.target_crime { 2.0 } else { 1.0 };
-            for path in ["justify_center_hotrect", "justify_center_hotrect/button_text", "justify_center_hotrect/PCShortcutLabel"] {
-                if let Some(tile) = ui.find_child_path(info, path) {
-                    ui.set_trait(tile, "systemcolor", Value::Num(colour));
-                }
-            }
+            colour_hotrect(ui, info, colour);
         }
     }
     // The need words are written when their text changes, not every frame: a script's
@@ -282,20 +278,7 @@ pub fn write(ui: &mut Ui, shown: Shown, texts: &Texts) {
     if texts.prompt_verb.is_some() {
         if let Some(info) = find_info(ui, root) {
             let colour = if texts.target_crime { 2.0 } else { 1.0 };
-            for path in [
-                "info_seperator",
-                "justify_left_text:0",
-                "justify_right_text:0",
-                "justify_left_text:1",
-                "justify_right_text:1",
-                "justify_center_text:0",
-                "justify_center_text:1",
-                "justify_center_text:2",
-            ] {
-                if let Some(tile) = copies::find_under(ui, info, path) {
-                    ui.set_trait(tile, "systemcolor", Value::Num(colour));
-                }
-            }
+            colour_prompt_copies(ui, info, colour);
         }
     }
 }
@@ -382,7 +365,7 @@ struct ItemString {
 }
 
 #[derive(Default)]
-pub(crate) struct ItemPreview([Option<ItemString>; 7]);
+pub(crate) struct ItemPreview([Option<ItemString>; 8]);
 
 impl ItemPreview {
     fn restore(self, ui: &mut Ui) {
@@ -404,6 +387,65 @@ impl ItemPreview {
 /// prompt caption strings onto `HUDMainMenu/Info` (or `InfoWrap/Info`).
 pub(crate) fn publish_prompt_preview(game: &mut Game, preview: &CrosshairPromptPreview) {
     flush(game);
+    preview_strings(game, preview, None);
+}
+
+fn colour_hotrect(ui: &mut Ui, info: TileId, colour: f64) {
+    for path in ["justify_center_hotrect", "justify_center_hotrect/button_text", "justify_center_hotrect/PCShortcutLabel"] {
+        if let Some(tile) = ui.find_child_path(info, path) {
+            ui.set_trait(tile, "systemcolor", Value::Num(colour));
+        }
+    }
+}
+
+fn colour_prompt_copies(ui: &mut Ui, info: TileId, colour: f64) {
+    for path in [
+        "info_seperator",
+        "justify_left_text:0",
+        "justify_right_text:0",
+        "justify_left_text:1",
+        "justify_right_text:1",
+        "justify_center_text:0",
+        "justify_center_text:1",
+        "justify_center_text:2",
+    ] {
+        if let Some(tile) = copies::find_under(ui, info, path) {
+            ui.set_trait(tile, "systemcolor", Value::Num(colour));
+        }
+    }
+}
+
+/// Only the prompt changes after a code mod's tick. Do not replay the whole HUD
+/// write over unrelated traits modified by scripts. The native renderer owns the
+/// action rows and glyphs even when the rest of the HUD is drawn from tiles.
+pub fn write_mod_prompt(game: &mut Game, preview: Option<&CrosshairPromptPreview>, note: Option<&str>, scale: f64) {
+    flush(game);
+    let prompt = preview.map(|p| {
+        preview_strings(game, p, note);
+        let [weight, value] = p.figures.clone().unwrap_or_default();
+        Prompt {
+            name: p.name.clone(), weight, value, item: p.figures.is_some(),
+            empty: note.is_some(), locked: false, lock_text: String::new(), height: 42.0,
+        }
+    });
+    let ui = &mut game.ui_tree;
+    let Some(root) = ui.find_tile("HUDMainMenu") else { return };
+    copies::write_prompt(ui, root, prompt.as_ref(), scale);
+    if prompt.is_some() {
+        if let Some(tile) = copies::find_under(ui, root, "ReticleCenter/reticle_center") {
+            if let Some(picture) = ui.tile(tile).get("user1").cloned() {
+                ui.set_trait(tile, "filename", picture);
+            }
+            ui.set_trait(tile, "systemcolor", Value::Num(1.0));
+        }
+        if let Some(info) = find_info(ui, root) {
+            colour_hotrect(ui, info, 1.0);
+            colour_prompt_copies(ui, info, 1.0);
+        }
+    }
+}
+
+fn preview_strings(game: &mut Game, preview: &CrosshairPromptPreview, note: Option<&str>) {
     let ui = &mut game.ui_tree;
     std::mem::take(&mut game.ui_hud_item_preview).restore(ui);
     let Some(root) = ui.find_tile("HUDMainMenu") else { return };
@@ -418,6 +460,7 @@ pub(crate) fn publish_prompt_preview(game: &mut Game, preview: &CrosshairPromptP
         ui.find_child_path(info, "justify_center_hotrect/button_text"),
         ui.find_child_path(info, "justify_center_hotrect/PCShortcutLabel"),
     ];
+    let note_tile = note.and_then(|_| copies::find_under(ui, info, "justify_center_text:0"));
     let mut preview_one = |tile: Option<TileId>, text: Option<&str>| -> Option<ItemString> {
         let tile = tile?;
         let text = text?;
@@ -444,6 +487,7 @@ pub(crate) fn publish_prompt_preview(game: &mut Game, preview: &CrosshairPromptP
         preview_one(tiles[4], verb),
         preview_one(tiles[5], verb),
         preview_one(tiles[6], key),
+        preview_one(note_tile, note),
     ]);
 }
 

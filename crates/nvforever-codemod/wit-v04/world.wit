@@ -1703,6 +1703,25 @@ interface crosshair {
     /// The colour the player has the HUD and the menus in now, at full brightness. The
     /// player may change it at any time: ask again when drawing.
     hud-color: func() -> result<rgb, error>;
+
+    record prompt-line {
+        key: option<string>,
+        hold: bool,
+        action: string,
+    }
+    record prompt-spec {
+        action: string,
+        name: option<string>,
+        key: option<string>,
+        form: option<u32>,
+        weight: option<f32>,
+        value: option<f32>,
+        note: option<string>,
+        grey: bool,
+        lines: list<prompt-line>,
+    }
+    /// Request the local activation prompt for this frame. Lowest load ordinal wins.
+    prompt: func(spec: prompt-spec) -> result<_, error>;
 }
 
 // Gated by `game.read` (api = "0.4"). `spatial-query` belongs to the 0.2 package, which stays

@@ -29,7 +29,7 @@ checks.
 | `ui.menus` *(0.3+)* | `balance-game` | A balance ring the player steers (`ui_menus.balance_start`) |
 | `render.material` *(0.3+)* | `surface` | Layers, wiping and marks on a mod's own rigs, meshes and vehicles |
 | `net.sync` *(0.3+)* | `coop-players` | Other players' actors and the friendly-fire setting |
-| `ui.overlay` *(0.2+)* | `crosshair` | Whether the crosshair shows; the player's HUD colour |
+| `ui.overlay` *(0.2+)* | `crosshair` | Crosshair visibility, HUD colour and the native activation prompt |
 | `game.read` *(0.1+)* | `water` | How high the water stands at a point |
 | `game.write` *(0.1+)* | `container-rules` | What the player may put into a mod's own container, and what the menu says when not |
 | `content.define` *(0.2+)* | `item-looks` | Menu pictures of the mod's own items; hide or show its weapon's held model |
@@ -302,6 +302,39 @@ frame (`input.bind`) and a gun is drawn, the first-person arms and gun are drawn
 and the body's own arms and weapon are not, so the hip hold and the sights are the usual ones.
 Holstered, with a melee or thrown weapon, and without the call, the view shows the body's arms.
 Only this screen's picture changes: other players see the whole body as before.
+
+## Replacing the activation prompt for one frame
+
+In 0.4, `nvf.hud_overlay.prompt(spec)` (`ui.overlay`) returns `true` or
+`nil, err`. Call it each tick while the interaction is available.
+
+```luau
+nvf.hud_overlay.prompt({
+    action = "Take", name = "Coolant Pump", form = pump.form_id,
+    note = "Auxiliary unit", lines = {{key = "inspect", hold = true, action = "Inspect"}},
+})
+```
+
+Only `action` is required (1–64 UTF-8 bytes). `name` allows 0–96 bytes
+and `note` up to 64 bytes below the name. Text cannot contain control
+characters. `key` names your registered input action. Its current binding
+follows the input device, with `?` for an unavailable binding. Omit it to
+show Activate. `lines` accepts up to four more rows, each with `action`
+under the same limit, optional `key` and optional `hold` (default false).
+
+Supply an item base `form` for the game's WG/VAL figures. These take priority
+over optional finite, nonnegative `weight` and `value`. Omit all three for
+a prompt without the divider. `grey` defaults to false. When true the prompt
+is dimmed and blocks normal activation. The call only presents an interaction.
+Handle your own input, including disabled actions and hold timing, and consume
+Activate separately if the world should not receive it.
+
+The prompt and picked-object brackets replace the world's display this frame.
+The lowest load order wins, with the last call from that instance used.
+`input.consume_control("prompt")` still hides the world prompt and leaves this
+one visible. Normal HUD restrictions apply, including menus, dialogue, photo
+mode, VATS and HUD off. Requests expire each frame and on unload. They are
+local to the display and never saved or replicated.
 
 ## Added lines on the game's prompt
 

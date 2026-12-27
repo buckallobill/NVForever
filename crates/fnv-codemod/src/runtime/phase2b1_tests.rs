@@ -439,6 +439,61 @@ end
 }
 
 #[test]
+fn prompt_is_gated_and_invalid_specs_never_reach_the_engine() {
+    use crate::phase2b::{Phase2bCommand, Phase2bHost, RecordingPhase2bHost};
+    const SRC: &str = r#"
+function on_init()
+    events.subscribe("tick")
+end
+function on_event()
+    local ok, err = nvf.hud_overlay.prompt({
+        action = "Take", name = "Pump", form = 0x100, weight = 1.5, value = 7,
+        note = "Spare", grey = true, lines = {{action = "Fly", hold = true}},
+    })
+    if not ok then storage.set("seen", err.code) return end
+    for _, spec in ipairs({
+        {}, {action = ""}, {action = string.rep("x", 65)},
+        {action = "A", name = string.rep("x", 97)}, {action = "A", note = string.rep("x", 65)},
+        {action = "A\n"}, {action = "A", note = "\u{85}"}, {action = "A", key = "bad key"},
+        {action = "A", weight = 0/0}, {action = "A", value = math.huge},
+        {action = "A", form = 1.5}, {action = "A", form = 0},
+        {action = "A", grey = 1}, {action = "A", lines = {{action = ""}}},
+        {action = "A", lines = {{action = "Fly", key = "a\t"}}},
+        {action = "A", lines = {[2] = {action = "Skip"}}},
+        {action = "A", lines = {{}, {}, {}, {}, {}}},
+    }) do
+        local yes, why = nvf.hud_overlay.prompt(spec)
+        assert(yes == nil and why.code == "invalid-arg")
+    end
+    storage.set("seen", "ok")
+end
+"#;
+    for (id, perms, expected) in [
+        ("prompt-ok", r#""ui.overlay", "events", "save""#, "ok"),
+        ("prompt-denied", r#""events", "save""#, "denied"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = script_pkg(tmp.path(), id, "0.4", "luau", "luau", perms, SRC);
+        let bridge = Arc::new(RecordingPhase2bHost::default());
+        let mut h = host();
+        h.set_phase2b_host(Arc::clone(&bridge) as Arc<dyn Phase2bHost>).unwrap();
+        let world = WorldFixture::combat();
+        let mut game = world.game();
+        h.load_package_in_game(&pkg, tmp.path(), None, &mut game).unwrap();
+        h.gameplay_stage(&mut game, Some(0.016));
+        assert_eq!(h.snapshot()[id].storage["seen"].as_slice(), expected.as_bytes());
+        let commands = bridge.commands();
+        if expected == "ok" {
+            let [Phase2bCommand::Prompt { spec, .. }] = commands.as_slice() else { panic!("{commands:?}") };
+            assert!(spec.grey && spec.lines[0].hold);
+            assert_eq!(spec.form, Some(0x100));
+        } else {
+            assert!(commands.is_empty());
+        }
+    }
+}
+
+#[test]
 fn a_mod_reads_the_hud_colour_as_it_is_now() {
     const SRC: &str = r#"
 function on_init()

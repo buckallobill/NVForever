@@ -397,7 +397,7 @@ pub(super) fn write_under(ui: &mut Ui, root: TileId, shown: Shown, texts: &Texts
             ui.set_trait(tile, "filename", picture);
         }
     }
-    write_prompt(ui, root, shown, input);
+    write_prompt(ui, root, input.prompt.as_ref().filter(|_| shown.info), input.ui_scale);
     if shown.radiation {
         if let Some(tile) = ui.find_child_path(root, "RadiationMeter/radiation_pointer") {
             num(ui, tile, "x", radiation_pointer_x(input.radiation));
@@ -417,8 +417,7 @@ pub(super) fn radiation_pointer_x(rads: f64) -> f64 {
     15.0 + 0.3 * rads
 }
 
-fn write_prompt(ui: &mut Ui, root: TileId, shown: Shown, input: &Frame) {
-    let prompt = input.prompt.as_ref().filter(|_| shown.info);
+pub(super) fn write_prompt(ui: &mut Ui, root: TileId, prompt: Option<&Prompt>, ui_scale: f64) {
     let on = prompt.is_some();
     if let Some(info) = super::find_info(ui, root) {
         if let Some(prompt) = prompt {
@@ -471,7 +470,7 @@ fn write_prompt(ui: &mut Ui, root: TileId, shown: Shown, input: &Frame) {
         num(ui, tile, "_NVFSubtitleY", y);
         // Kept to the view's middle as the prompt it rises over (`Info`) at a UI scale
         // other than 1 (`super::write`), as the hand-built subtitles [design: #1631].
-        let scale = if input.ui_scale.is_finite() { input.ui_scale.max(0.1) } else { 1.0 };
+        let scale = if ui_scale.is_finite() { ui_scale.max(0.1) } else { 1.0 };
         num(ui, tile, "y", y + 0.5 * (960.0 / scale - 960.0));
     }
 }

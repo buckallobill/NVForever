@@ -2538,6 +2538,9 @@ pub struct ControlConsumeState {
     crosshair: Vec<String>,
     /// The mods keeping the activation prompt off this frame ([`Self::holds_prompt_off`]).
     prompt: Vec<String>,
+    // One candidate per instance. Keep the runners-up until retirement has been drained.
+    prompts: BTreeMap<(u32, String), crate::reticle::Prompt>,
+    prompt_visible: bool,
     /// The mods keeping the player's gun from being aimed this frame ([`Self::holds_sights`]).
     sights: Vec<String>,
     /// The mods asking for the first-person arms at their camera this frame ([`Self::holds_first_person_arms`]).
@@ -2568,7 +2571,7 @@ pub const PAUSE_PRESS_WINDOW_SECS: f64 = 3.0;
 
 impl ControlConsumeState {
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.stance.is_empty() && self.turn.is_empty() && self.ride.is_empty() && self.gunfire.is_empty() && self.crosshair.is_empty() && self.prompt.is_empty() && self.sights.is_empty() && self.arms.is_empty() && self.pause.asked.is_empty() && self.pause.held.is_empty() && !self.wheel.contains(&true)
+        self.entries.is_empty() && self.stance.is_empty() && self.turn.is_empty() && self.ride.is_empty() && self.gunfire.is_empty() && self.crosshair.is_empty() && self.prompt.is_empty() && self.prompts.is_empty() && self.sights.is_empty() && self.arms.is_empty() && self.pause.asked.is_empty() && self.pause.held.is_empty() && !self.wheel.contains(&true)
     }
 
     pub fn wheel_consumed(&self, delta: f32) -> bool {
@@ -2690,6 +2693,22 @@ impl ControlConsumeState {
         !self.crosshair.is_empty()
     }
 
+    pub(crate) fn request_prompt(&mut self, order: u32, owner: String, prompt: crate::reticle::Prompt) {
+        self.prompts.insert((order, owner), prompt);
+    }
+
+    pub(crate) fn requested_prompt(&self) -> Option<&crate::reticle::Prompt> {
+        self.prompts.first_key_value().map(|(_, prompt)| prompt)
+    }
+
+    pub(crate) fn show_prompt(&mut self, visible: bool) {
+        self.prompt_visible = visible;
+    }
+
+    pub(crate) fn visible_prompt(&self) -> Option<&crate::reticle::Prompt> {
+        if self.prompt_visible { self.requested_prompt() } else { None }
+    }
+
     /// A mod keeps the activation prompt off this frame (`prompt`). The key still works.
     pub fn holds_prompt_off(&self) -> bool {
         !self.prompt.is_empty()
@@ -2716,6 +2735,8 @@ impl ControlConsumeState {
         self.gunfire.clear();
         self.crosshair.clear();
         self.prompt.clear();
+        self.prompts.clear();
+        self.prompt_visible = false;
         self.sights.clear();
         self.arms.clear();
         self.pause.held = std::mem::take(&mut self.pause.asked);
@@ -2734,6 +2755,7 @@ impl ControlConsumeState {
         for holders in [&mut self.stance, &mut self.turn, &mut self.ride, &mut self.gunfire, &mut self.crosshair, &mut self.prompt, &mut self.sights, &mut self.arms] {
             holders.retain(|o| o != owner);
         }
+        self.prompts.retain(|(_, key), _| key != owner);
         self.pause.asked.retain(|o| o != owner);
         self.pause.held.retain(|o| o != owner);
         before - self.entries.len()
@@ -2764,8 +2786,14 @@ fn drop_consumed_controls(mut consumed: ResMut<ControlConsumeState>, hold: crate
 }
 
 fn clear_consumed_controls(mut consumed: ResMut<ControlConsumeState>, hold: crate::pause::GameHold) {
-    if !consumed.is_empty() && !hold.by_photo() {
-        consumed.clear_frame();
+    if !consumed.is_empty() {
+        if hold.by_photo() {
+            // Photo mode retains key holds, never a frame's drawing.
+            consumed.prompts.clear();
+            consumed.prompt_visible = false;
+        } else {
+            consumed.clear_frame();
+        }
     }
 }
 
@@ -2890,10 +2918,12 @@ impl Plugin for CodemodPhase2bPlugin {
             )
             .add_systems(
                 Update,
-                (observe_weapon_fire, clear_consumed_controls)
+                (
+                    observe_weapon_fire.run_if(crate::codemods::host_active_or_standalone),
+                    clear_consumed_controls.run_if(crate::codemods::host_active_or_standalone.or_else(crate::tiles::has_mod_prompt)),
+                )
                     .after(PlaySet::Activation)
-                    .before(PlaySet::Scripts)
-                    .run_if(crate::codemods::host_active_or_standalone),
+                    .before(PlaySet::Scripts),
             )
             .add_systems(
                 Update,
@@ -4684,6 +4714,15 @@ fn drive_phase2b_play(
                         ramp.2 = duration;
                     }
                 }
+                Phase2bCommand::Prompt { owner, load_ordinal, spec } => {
+                    let resolve = |name: &str| {
+                        input.actions.get(&namespaced_action_key(&owner.mod_id, name))
+                            .filter(|a| a.owner == owner.mod_id.as_ref() && a.name == name)
+                            .map(|a| a.active_bind)
+                    };
+                    let prompt = crate::reticle::Prompt::from_mod(*spec, sim.as_deref(), bindings.as_deref(), resolve);
+                    consumed.request_prompt(load_ordinal, owner_scope_key(&owner), prompt);
+                }
                 Phase2bCommand::ConsumeControl {
                     owner,
                     control_name,
@@ -5602,6 +5641,72 @@ mod tests {
         assert!(c.consume_control("horse", "First-Person-Arms"));
         c.retire_owner("horse");
         assert!(!c.holds_first_person_arms());
+    }
+
+    #[test]
+    fn prompt_order_retirement_and_expiry_follow_the_control_frame() {
+        use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
+        use fnv_codemod::phase2b::PromptSpec;
+        use bevy::ecs::system::RunSystemOnce;
+        let mut app = App::new();
+        app.init_resource::<Phase2bBridge>()
+            .init_resource::<Phase2bPlayRuntime>()
+            .init_resource::<DynamicInputRegistry>()
+            .init_resource::<ControlConsumeState>()
+            .init_resource::<CameraLayerState>()
+            .init_resource::<TimeScaleLayerState>()
+            .init_resource::<Phase2bEventQueue>()
+            .insert_resource(State::new(crate::PlayState::Playing))
+            .insert_resource(Bindings::game_defaults())
+            .add_systems(Update, (drive_phase2b_play, crate::tiles::publish_mod_prompt).chain());
+        let owner = |id: &str| OwnerScope::new(SessionEpoch(1), id.to_owned(), InstanceGeneration(1), TierKind::Gameplay);
+        let first = owner("z-first");
+        let later = owner("a-later");
+        let bridge = app.world().resource::<Phase2bBridge>().clone();
+        let submit = |owner: &OwnerScope, load_ordinal, action: &str| {
+            bridge.apply_action(Phase2bAction::Command(Phase2bCommand::Prompt {
+                owner: owner.clone(), load_ordinal,
+                spec: Box::new(PromptSpec { action: action.into(), ..default() }),
+            }));
+        };
+        submit(&later, 2, "Later");
+        submit(&first, 0, "Old");
+        submit(&first, 0, "First");
+        bridge.apply_action(Phase2bAction::Command(Phase2bCommand::ConsumeControl {
+            owner: first.clone(), control_name: "prompt".into(),
+        }));
+        app.update();
+        let held = app.world().resource::<ControlConsumeState>();
+        assert!(held.holds_prompt_off());
+        assert_eq!(held.visible_prompt().unwrap().action, "First");
+        bridge.apply_action(Phase2bAction::Scope(ScopeEvent::OwnerRetired {
+            owner: first, reason: fnv_codemod::RetireReason::Unload,
+            targets: vec![], released: vec![],
+        }));
+        app.update();
+        let held = app.world().resource::<ControlConsumeState>();
+        assert!(!held.holds_prompt_off());
+        assert_eq!(held.visible_prompt().unwrap().action, "Later");
+        for state in [crate::PlayState::Menu, crate::PlayState::Dialogue, crate::PlayState::Loading] {
+            app.insert_resource(State::new(state));
+            app.update();
+            assert!(app.world().resource::<ControlConsumeState>().visible_prompt().is_none());
+        }
+        app.insert_resource(State::new(crate::PlayState::Playing));
+        app.insert_resource(crate::photo_mode::open_for_test(true));
+        app.update();
+        assert!(app.world().resource::<ControlConsumeState>().visible_prompt().is_none());
+        app.world_mut().remove_resource::<crate::photo_mode::PhotoMode>();
+        app.insert_resource(crate::hud::HudHidden { on: true, ..default() });
+        app.update();
+        assert!(app.world().resource::<ControlConsumeState>().visible_prompt().is_none());
+        app.world_mut().remove_resource::<crate::hud::HudHidden>();
+        app.update();
+        assert!(app.world().resource::<ControlConsumeState>().visible_prompt().is_some());
+        app.world_mut().run_system_once(clear_consumed_controls).unwrap();
+        app.update();
+        let held = app.world().resource::<ControlConsumeState>();
+        assert!(held.is_empty() && held.visible_prompt().is_none());
     }
 
     #[test]
