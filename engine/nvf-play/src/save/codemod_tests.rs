@@ -224,6 +224,35 @@ fn disabled_saddlebags_keep_item_extras() {
     assert_eq!((kept.base, &kept.inventory), (FormId(base + 1), &bag.inventory));
     let ids: Vec<u32> = body.runtime_forms_v1.as_ref().unwrap().bindings.iter().map(|b| b.form_id).collect();
     assert_eq!(ids, [base, base + 1]);
+
+    // The same for the number of an item in it, and of the item's owner, though the box's own
+    // is free: each gets another, and one that moves into another's old number is not mixed up.
+    let binding = |mod_id: &str, key: &str, kind: &str, form_id| fnv_save::RuntimeFormBinding {
+        mod_id: mod_id.into(), content_key: key.into(),
+        kind: kind.into(), form_id, fallback_name: None, fallback_base: None,
+    };
+    let forms = fnv_save::RuntimeFormsSection::new(vec![
+        binding("horse-test", "horse_bags_box", "container", base),
+        binding("horse-test", "brush", "misc", base + 1),
+        binding("horse-test", "riders", "faction", base + 2),
+        binding("horse-test", "elsewhere", "misc", base + 3),
+    ]);
+    let filled = |item, owner| {
+        let mut inv = fnv_sim::Inventory::new();
+        inv.add_extra(FormId(item), 1, fnv_sim::inventory::Extra {
+            owner: Some(FormId(owner)), condition: Some(0.25), ..Default::default()
+        });
+        Some(inv)
+    };
+    bag.inventory = filled(base + 1, base + 2);
+    body.game.sim.refs.insert(id, bag);
+    let parked = ParkedContainers::capture(&body.game, &forms, &(base..base + 4).collect());
+    body.game.sim.refs.remove(&id);
+    body.runtime_forms_v1 = Some(fnv_save::RuntimeFormsSection::new(vec![binding("other", "gun", "weapon", base + 1)]));
+    parked.merge(&mut body);
+    let kept = &body.game.sim.refs[&id];
+    assert_eq!((kept.base, &kept.inventory), (FormId(base), &filled(base + 2, base + 3)));
+    assert_eq!(body.runtime_forms_v1.as_ref().unwrap().bindings.len(), 4);
 }
 
 #[derive(Clone, Default)]

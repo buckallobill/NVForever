@@ -343,19 +343,16 @@ impl ParkedContainers {
         if bases.is_empty() {
             return parked;
         }
-        let mut needed = std::collections::BTreeSet::new();
         for (&id, r) in game.sim.refs.range(fnv_sim::FormId::FIRST_DYNAMIC..) {
             if r.deleted() || !bases.contains(&r.base.0) {
                 continue;
             }
-            needed.insert(r.base.0);
-            if let Some(inv) = &r.inventory {
-                needed.extend(inv.iter().map(|(item, _)| item.0));
-            }
             parked.refs.insert(id, r.clone());
         }
+        // Every form they name: what is in them, but also an owner or a key.
+        let named = serde_json::to_string(&parked.refs).unwrap_or_default();
         parked.bindings = forms.bindings.iter()
-            .filter(|b| needed.contains(&b.form_id)).cloned().collect();
+            .filter(|b| named.contains(&format!("0x{:08X}", b.form_id))).cloned().collect();
         parked
     }
 
