@@ -482,7 +482,8 @@ fn guest_hears(st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Op
 /// A guest: what its player did at `reference` since the last read, as requests.
 fn guest_asks(st: &mut State, sim: &mut nvf_play::sim::SimState, reference: u32) -> Vec<Loot> {
     let mut groups = local_groups(&mut sim.world, reference);
-    let put_back = st.guest.unconfirmed_puts(reference, &groups, || local_groups(&mut sim.world, FormId::PLAYER_REF.0));
+    let mut put_back = st.guest.unconfirmed_puts(reference, &groups, || local_groups(&mut sim.world, FormId::PLAYER_REF.0));
+    put_back.extend(st.guest.unconfirmed_takes(reference, &groups));
     if !put_back.is_empty() {
         // A take the host still refuses must never be paid for with a different weapon.
         for (base, worn, n) in put_back {
@@ -912,6 +913,33 @@ mod tests {
         let out = decide(&mut st, &mut sim, true, vec![(0, Loot::Open { reference: CAN })]);
         let stock = out.iter().find_map(|(to, l)| match l { Loot::Stock { items, .. } if *to == 0 => Some(items.clone()), _ => None });
         assert_eq!(stock, Some(vec![(CAPS, 100), (STIMPAK, 1)]));
+    }
+
+    #[test]
+    fn a_reopen_cannot_spend_a_deposit_the_first_visit_must_return() {
+        let (mut host, mut guest) = (host_world(), host_world());
+        guest.forms.upsert_runtime_base(base(FormId::PLAYER_BASE.0, b"NPC_",
+            BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })));
+        let (player, can, item) = (FormId::PLAYER_REF, FormId(CAN), FormId(STIMPAK));
+        let own = Extra { condition: Some(0.3), mods: 2, magazine: Some(7), ..Default::default() };
+        guest.world.add_item_extra(player, item, 1, own).unwrap();
+        let (mut h, mut g) = (State::default(), State::default());
+        g.guest.set_early_groups(true);
+        guest_reads(&mut g, &mut guest, Some(CAN));
+        assert_eq!(guest.world.transfer(player, can, item, 1).unwrap(), 1);
+        let first = guest_reads(&mut g, &mut guest, None);
+        let mut second = guest_reads(&mut g, &mut guest, Some(CAN));
+        let pick = fnv_sim::inventory::Pick::row(own.condition, own.mods);
+        assert_eq!(guest.world.transfer_at(can, player, item, 1, pick).unwrap(), 1);
+        second.extend(guest_reads(&mut g, &mut guest, Some(CAN)));
+        // The guard refused the first open. The host admits the second one.
+        let inbox = std::iter::once(Loot::Refused { reference: CAN }).chain(first).chain(second);
+        for (_, l) in decide(&mut h, &mut host, true, inbox.map(|l| (1, l)).collect()) {
+            guest_hears(&mut g, &mut guest, None, &l);
+        }
+        assert_eq!(guest.world.inspect_inventory(player).unwrap().groups().collect::<Vec<_>>(), [(item, own, 1)]);
+        assert_eq!(local_groups(&mut guest.world, CAN), local_groups(&mut host.world, CAN));
+        assert!(guest_reads(&mut g, &mut guest, Some(CAN)).is_empty());
     }
 
     #[test]

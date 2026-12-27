@@ -826,6 +826,26 @@ impl Guest {
         }
     }
 
+    /// A prior visit may still need to return a refused deposit from this
+    /// container. A new visit cannot borrow those units for another request.
+    pub fn unconfirmed_takes(&self, reference: u32, now: &Groups) -> Vec<GroupMove> {
+        let Some(s) = self.seen.get(&reference).filter(|s| !s.closed && !s.refused) else { return Vec::new() };
+        if s.prior.is_empty() || now == &s.copy_groups { return Vec::new() }
+        let mut held = Groups::new();
+        for &(base, worn, d) in s.prior.iter().skip(s.restored) {
+            if let Some(worn) = worn.filter(|_| d > 0) {
+                let n = held.entry((base, worn)).or_default();
+                *n = n.saturating_add(d);
+            }
+        }
+        held.into_iter().filter_map(|(key, reserved)| {
+            let left = now.get(&key).copied().unwrap_or(0);
+            let taken = s.copy_groups.get(&key).copied().unwrap_or(0) - left;
+            let back = taken.min(reserved - left);
+            (back > 0).then_some((key.0, key.1, -back))
+        }).collect()
+    }
+
     /// Which deposits would spend units that may still have to be given back?
     /// Keep enough in the pack for named takes, even from a just-closed menu.
     pub fn unconfirmed_puts(&self, reference: u32, now: &Groups, pack: impl FnOnce() -> Groups) -> Vec<GroupMove> {
