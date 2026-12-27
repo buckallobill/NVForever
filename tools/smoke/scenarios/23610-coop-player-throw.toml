@@ -1,0 +1,22 @@
+[[scenario]]
+name = "coop-player-throw"
+source = "[design] A guest's knockdown throws its puppet once on the host. The lying flag alone controls getting up."
+note = "The local guest sends one launch with its lying state, holds the state for three seconds, then stands. Check the actual trajectory and both views with two games."
+areas = ["coop", "knockouts"]
+paths = [
+  "engine/nvforever/src/coop/player_fall.rs", "engine/nvforever/src/coop.rs", "engine/nvforever/src/coop/test_service.rs",
+  "engine/nvforever/src/player_knockdown.rs", "engine/nvf-coop/src/acts.rs", "engine/nvf-coop/src/net.rs", "engine/nvf-coop/features/player-throw.wire",
+]
+env = { NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "27991", NVF_COOP_SIGNAL = "local", NVF_COOP_TEST_GUEST_AT = "000DA726:-68375:5000:8700", NVF_COOP_TEST_GUEST_THROW = "12:15", NVF_PLAY_TEST_LOBBY = "10:admit,13:admit,16:admit" }
+args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700", "--heading", "0", "--no-voice"]
+run_seconds = 48
+order = [[
+  "lies knocked down: its body falls here too",
+  "co-op: player knockdown: thrown",
+  "gets up from being knocked down: its body gets up here too",
+  { re = 'knockout: [0-9A-F]{8} is up: it may move again', label = "the get-up clip finishes" },
+]]
+expect = [
+  { re = 'co-op: player knockdown: thrown [0-9A-F]{8} at \[200\.0, 0\.0, 100\.0\]', count = 1, label = "one launch" },
+]
+forbid = ["panicked", "co-op: player knockdown: pushed again"]

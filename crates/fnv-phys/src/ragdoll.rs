@@ -21,6 +21,8 @@
 //!   pose (so an arm rests on the chest instead of inside it, and overlapping neighbours
 //!   do not fight their joints).
 //!
+//! - **Steering** [design]: a falling ragdoll can be drawn towards where the same fall went
+//!   in another game ([`PhysWorld::steer_ragdoll`]).
 //! - **Rest** [design]: a ragdoll that has come to rest is held with fixed bodies until a
 //!   hit or a blast ([`PhysWorld::set_ragdoll_at_rest`]). Before that the game settles it
 //!   ([`PhysWorld::settle_ragdoll`]: damping raised over a fraction of a second or two), so
@@ -41,7 +43,9 @@ use std::sync::Arc;
 
 pub mod calm;
 mod motors;
+mod steer;
 pub use motors::{axis_angles, BodyMode, MotorTarget, RigTouch};
+pub use steer::{RagdollSteer, SteerParams};
 
 /// Largest friction given to a ragdoll collider [design: some stored values (10 on the
 /// human pelvis) would glue a body to a slope].
@@ -235,6 +239,9 @@ pub(crate) struct RagdollBodies {
     through: Vec<(u16, u32)>,
     /// The joints it last found parted (by stored index).
     parted: Vec<usize>,
+    /// Where it is steered to as it falls ([`PhysWorld::steer_ragdoll`]); forgotten when it is
+    /// built again.
+    steer: Option<steer::Steering>,
 }
 
 /// A joint whose two pivots are farther apart than this, game units, is held open by what
@@ -583,7 +590,7 @@ impl PhysWorld {
         let start_velocity = Some(vec3(velocity) * k).filter(|v| v.is_finite()).unwrap_or_default();
         let n = data.bodies.len();
         let joints = vec![Vec::new(); data.joints.len()];
-        let mut rag = RagdollBodies { bodies: vec![None; n], local: Vec::with_capacity(n), collide: vec![0; n], at_rest, data: data.clone(), scale, parts, joints, cut, small: false, object, settle: None, living: false, through: Vec::new(), parted: Vec::new() };
+        let mut rag = RagdollBodies { bodies: vec![None; n], local: Vec::with_capacity(n), collide: vec![0; n], at_rest, data: data.clone(), scale, parts, joints, cut, small: false, object, settle: None, living: false, through: Vec::new(), parted: Vec::new(), steer: None };
         // The bodies' shapes in the bind pose, for the self-collision pairs.
         let mut rest: Vec<Vec<(Pose, SharedShape)>> = Vec::with_capacity(n);
         for (i, b) in data.bodies.iter().enumerate() {
@@ -1192,6 +1199,27 @@ impl PhysWorld {
     fn body_extent(&self, b: RigidBodyHandle) -> Option<(Vector, Vector)> {
         let body = self.w.bodies.get(b)?;
         body.colliders().iter().filter_map(|&h| self.w.colliders.get(h)).map(|co| co.compute_aabb()).map(|a| (a.mins, a.maxs)).reduce(|x, y| (x.0.min(y.0), x.1.max(y.1)))
+    }
+
+    /// Throw a ragdoll that fell already: every body gets `velocity` (game units per second),
+    /// as [`RagdollStart::velocity`] gives a fresh one. Returns false without an actor's
+    /// fallen ragdoll.
+    pub fn launch_ragdoll(&mut self, form_id: u32, velocity: [f32; 3]) -> bool {
+        if self.ragdolls.get(&form_id).is_none_or(|r| r.object || r.living) {
+            return false;
+        }
+        self.rouse_ragdoll(form_id);
+        self.unsettle_ragdoll(form_id);
+        let Some(r) = self.ragdolls.get(&form_id) else { return false };
+        let velocity = vec3(velocity) * self.k;
+        let mut launched = false;
+        for &h in r.bodies.iter().flatten() {
+            if let Some(body) = self.w.bodies.get_mut(h) {
+                body.set_linvel(velocity, true);
+                launched = true;
+            }
+        }
+        launched
     }
 
     /// Change the velocity of the ragdoll body nearest to `at` by `dv` (game units per

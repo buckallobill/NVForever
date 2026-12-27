@@ -998,7 +998,7 @@ pub enum Event {
     RewardEarly(RewardEarly),
     /// What some actors did, each act taken once: from the host (`from` 0), or on the host
     /// from guest `from`, whose own player's they are (the other guests have been told).
-    Acts { from: u8, acts: Vec<Act> },
+    Acts { from: u8, received: Instant, acts: Vec<Act> },
     /// What the host's NPCs know of this guest's player (guests only; [`Msg::Sneak`]), the
     /// newest taken.
     Sneak(SneakView),
@@ -1813,13 +1813,23 @@ impl Session {
     /// What some of the host's NPCs did, to guest `to` if it negotiated the lane ([`COPIES`]
     /// times; host only). Sent before the poses that count them.
     pub fn send_npc_acts(&self, to: u8, acts: &[Act]) {
+        self.send_acts(to, acts, COPIES);
+    }
+
+    /// [`Session::send_npc_acts`] of what the next one replaces a moment later (where a
+    /// falling body is): one copy each.
+    pub fn send_npc_acts_once(&self, to: u8, acts: &[Act]) {
+        self.send_acts(to, acts, 1);
+    }
+
+    fn send_acts(&self, to: u8, acts: &[Act], copies: usize) {
         if !self.is_host() {
             return;
         }
         let Some(addr) = self.peers.iter().find(|p| p.id == to).and_then(|p| p.addr) else { return };
-        for chunk in acts.chunks(acts::SENT) {
-            let msg = Msg::Acts(chunk.to_vec());
-            for _ in 0..COPIES {
+        for packet in acts::packets(acts) {
+            let msg = Msg::Acts(packet.to_vec());
+            for _ in 0..copies {
                 self.sock_send(&msg, addr);
             }
         }
@@ -2234,7 +2244,7 @@ impl Session {
         if matches!(msg, Msg::StoryWait(_)) && !self.supports(to, features::STORY_WAIT) {
             return;
         }
-        if matches!(msg, Msg::Acts(_)) && !self.supports(to, features::ACTS) {
+        if matches!(msg, Msg::Acts(a) if !self.supports(to, act_feature(a))) {
             return;
         }
         if matches!(msg, Msg::Sneak(_)) && !self.supports(to, features::SNEAK) {
@@ -2301,12 +2311,17 @@ impl Session {
     fn heard_acts(&mut self, from: u8, acts: Vec<Act>, now: Instant) {
         let acts = self.acts_in.take(acts, now);
         if !acts.is_empty() {
-            self.push_event(Event::Acts { from, acts });
+            self.push_event(Event::Acts { from, received: now, acts });
         }
     }
 
     /// Note an event for the game (module notes: bounded).
     fn push_event(&mut self, e: Event) {
+        match &e {
+            Event::Left(id) | Event::Restarted { id } => self.acts_in.vacate(*id),
+            Event::HostRestarting => self.acts_in.vacate(0),
+            _ => {}
+        }
         // A player that left starts its voice and item-use runs from the start when it comes back.
         if let Event::Left(id) = &e {
             self.voice_in.forget(*id);
@@ -2696,7 +2711,7 @@ impl Session {
                     let acts = self.acts_in.take(acts, now);
                     if !acts.is_empty() {
                         self.relay_from(from, &Msg::Acts(acts.clone()));
-                        self.push_event(Event::Acts { from, acts });
+                        self.push_event(Event::Acts { from, received: now, acts });
                     }
                 }
             }
@@ -3604,6 +3619,11 @@ impl Link {
         self.with(|s| s.send_npc_acts(to, acts));
     }
 
+    /// [`Session::send_npc_acts_once`].
+    pub fn send_npc_acts_once(&self, to: u8, acts: &[Act]) {
+        self.with(|s| s.send_npc_acts_once(to, acts));
+    }
+
     /// [`Session::send_own_act`].
     pub fn send_own_act(&self, count: u16, what: acts::What) {
         self.with(|s| s.send_own_act(count, what));
@@ -4027,7 +4047,7 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
         Msg::Acts(acts) => {
             if let Some(body) = acts::encode(acts) {
                 b.push(32);
-                b.extend_from_slice(&features::ACTS.to_le_bytes());
+                b.extend_from_slice(&act_feature(acts).to_le_bytes());
                 b.extend_from_slice(&(body.len() as u16).to_le_bytes());
                 b.extend_from_slice(&body);
             }
@@ -4075,12 +4095,17 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
     b
 }
 
+/// A player's knockdown travels alone. Never accept one smuggled over the older lane.
+fn act_feature(acts: &[Act]) -> u32 {
+    if acts.iter().any(|a| a.fall().is_some()) { features::PLAYER_THROW } else { features::ACTS }
+}
+
 /// [design] One optional feature payload per datagram, with no trailing bytes.
 fn extension(bytes: &[u8]) -> Option<(u32, &[u8])> {
     let mut r = Reader(bytes.strip_prefix(&MAGIC)?.strip_prefix(&[32])?);
     let id = r.u32()?;
     let len = usize::from(r.u16()?);
-    (id != 0 && len <= 1024 && r.0.len() == len).then_some((id, r.0))
+    (id != 0 && len <= acts::BODY_MAX && r.0.len() == len).then_some((id, r.0))
 }
 
 /// A message as [`encode`] wrote it; None for anything else. Every list has its bound,
@@ -4330,11 +4355,17 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
                 }
                 (features::ITEM_USE, body) => Msg::ItemUse(item_use::decode(body)?),
                 (features::REWARD_EARLY, body) => Msg::RewardEarly(reward_early::decode(body)?),
-                (features::ACTS, body) => Msg::Acts(acts::decode(body)?),
                 (features::SNEAK, body) => Msg::Sneak(sneak::decode(body)?),
                 (features::STEALTH, body) => Msg::Stealth(stealth::decode(body)?),
                 (features::LOCKOUT, &[a, b, c, d]) => Msg::Lockout { reference: u32::from_le_bytes([a, b, c, d]) },
                 (features::OUT_COLD, body) => Msg::OutCold(out_cold::decode(body)?),
+                (id @ (features::ACTS | features::PLAYER_THROW), body) => {
+                    let acts = acts::decode(body)?;
+                    if act_feature(&acts) != id {
+                        return None;
+                    }
+                    Msg::Acts(acts)
+                }
                 _ => return None,
             };
             r.0 = &[];
@@ -4542,6 +4573,7 @@ mod tests {
             Msg::RewardEarly(RewardEarly { quest: 0x0010_4C1D, award: 100, xp: 250, caps: 50 }),
             Msg::RewardEarly(RewardEarly { quest: 0x0010_4C1E, award: 101, xp: 0, caps: 10 }),
             Msg::Acts(vec![Act { who: Who::Npc(0x0010_A2B3), count: 300, what: acts::What::Reload { round: true } }]),
+            Msg::Acts(vec![Act { who: Who::Npc(0x0010_A2B3), count: 7, what: acts::What::Lies(acts::Lie { pelvis: crate::repl::PoseBone::new([1.0, -2.0, 3.0], [0.0, 0.0, 0.0, 1.0]), chest: None, at_rest: true, face_up: Some(true), left_up: None }) }]),
             Msg::Sneak(SneakView { seq: 4, fighting: 0x0010_4F0A, searching: 0x0001_0203, detected_by: vec![0x0010_4F0A, 7] }),
             Msg::Stealth(StealthFields { seq: 9, actors: vec![Cloaked { reference: 0x000B_9A2D, chameleon: 75, shaders: vec![0x0015_8A64] }, Cloaked { reference: 0x000B_9A40, chameleon: 0, shaders: Vec::new() }] }),
             Msg::Stealth(StealthFields { seq: u16::MAX, actors: Vec::new() }),
@@ -6204,6 +6236,25 @@ mod tests {
             }
             assert_eq!(seen.contains(&Event::HostGone), !quiet, "quiet {quiet}: {seen:?}");
         }
+    }
+
+    #[test]
+    fn a_host_load_retires_the_hosts_fall_before_the_next_act() {
+        let (_, mut guests, _) = host_and(1);
+        let guest = &mut guests[0];
+        let now = Instant::now();
+        let act = |process, count, again| Act {
+            who: Who::Player(0),
+            count,
+            what: acts::player_throw(acts::FallId { process, number: 1 }, state(0.0).place, again, [5.0; 3]).unwrap(),
+        };
+        let first = act(1, 1, false);
+        assert_eq!(guest.acts_in.take(vec![first], now), [first]);
+        guest.acts_in.clear();
+        guest.push_event(Event::HostRestarting);
+        guest.push_event(Event::HostBack);
+        let fresh = act(2, 1, false);
+        assert_eq!(guest.acts_in.take(vec![act(1, 2, true), fresh], now), [fresh]);
     }
 
     /// A host whose game starts again to load a save says so before it goes (#5908): its
