@@ -124,9 +124,6 @@ pub struct CodemodVoiceRequest {
     pub duration_secs: f32,
 }
 
-/// The loudness that opens a mouth fully: ordinary speech, not a shout [design].
-const FULL_VOICE: f32 = 0.35;
-
 /// Active subtitle + PCM jaw-motion state for a spoken `say-line` or dialogue response.
 #[derive(Clone, Debug)]
 pub struct ActiveCodemodVoice {
@@ -150,8 +147,8 @@ impl ActiveCodemodVoice {
         }
         let mut mouth = self.mouth.at(self.elapsed);
         if !self.envelope.is_empty() {
-            let loud = (self.jaw_open() / FULL_VOICE).min(1.0);
-            mouth.iter_mut().for_each(|x| *x *= loud);
+            let open = crate::codemod_mouth::opening(&self.envelope, self.elapsed, self.duration);
+            mouth.iter_mut().for_each(|x| *x *= open);
         }
         mouth
     }
@@ -1045,7 +1042,7 @@ impl Phase2cBridge {
                 mouth: if envelope.is_empty() {
                     crate::codemod_mouth::MouthTrack::silent(&text, duration)
                 } else {
-                    crate::codemod_mouth::MouthTrack::voiced(&text, duration)
+                    crate::codemod_mouth::MouthTrack::voiced(&text, duration.max(0.25), &envelope)
                 },
                 serial,
                 text,
