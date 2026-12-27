@@ -1965,10 +1965,11 @@ impl Phase2dBridge {
 
     pub fn replace_seat_actor(&self, token: HandleToken, index: usize, old: u32, actor: u32) {
         let mut st = self.lock();
-        if let Some(slot) = st.vehicles.get_mut(&token).and_then(|v| v.seats.get_mut(index)) {
-            if *slot == Some(old) {
-                *slot = Some(actor);
-            }
+        let Some(v) = st.vehicles.get_mut(&token) else { return };
+        let Some(slot) = v.seats.get_mut(index).filter(|s| **s == Some(old)) else { return };
+        *slot = Some(actor);
+        for id in v.remote_riders.values_mut().filter(|id| **id == old) {
+            *id = actor;
         }
     }
 
@@ -5687,9 +5688,21 @@ mod tests {
         b.bind_remote_rider(t, 2, 42);
         assert_eq!(b.remote_pedals(&owner("other"), t), None);
         assert_eq!(b.remote_pedals(&own, t), Some((-0.5, 0.25, true)));
-        b.engine_dismount_actor(t, 42).unwrap();
+        b.replace_seat_actor(t, 0, 42, 99);
+        assert_eq!(b.remote_seat(&own, t, 2), Some(0));
+        assert_eq!(b.remote_pedals(&own, t), Some((-0.5, 0.25, true)));
+        b.engine_dismount_actor(t, 99).unwrap();
         assert_eq!(b.remote_pedals(&own, t), None);
         b.set_coop_guest_mode(true);
+        // Joining clears seats and bindings. Supply all the other prerequisites
+        // again so that guest mode is the only reason for refusal.
+        {
+            let mut st = b.lock();
+            let v = st.vehicles.get_mut(&t).unwrap();
+            v.seats[0] = Some(99);
+            v.remote_riders.insert(2, 99);
+            v.remote_controls = Some(VehicleControls::default());
+        }
         assert_eq!(b.remote_pedals(&own, t), None);
     }
 
