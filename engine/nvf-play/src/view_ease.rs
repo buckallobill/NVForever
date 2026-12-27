@@ -291,6 +291,8 @@ pub struct ViewEase {
     /// The player's chest this frame, and when the last picture was drawn.
     chest: Option<Vec3>,
     drawn_chest: Option<Vec3>,
+    /// The view the move under way left, from the player's chest in that picture.
+    left_from: Option<Vec3>,
     moving: bool,
     /// Asked, and no change of view seen since.
     pending: bool,
@@ -301,6 +303,9 @@ pub struct ViewEase {
     carry: Vec3,
     carry_turn: Quat,
     carry_dt: f32,
+    /// How fast the view the last jump left was going, units a second. While another may come, the new view may
+    /// stand (a chase camera taking over from a fast seat), go on as fast, or anything between.
+    pace: Vec3,
     /// What was drawn last frame.
     drawn: Option<Pose>,
     shift: Option<Affine3A>,
@@ -386,6 +391,13 @@ impl ViewEase {
         Some((if self.moving { to + self.offset } else { to }, to))
     }
 
+    /// Where the view the move under way left is now, carried along with the player and not, as in [`Self::ends`],
+    /// with the view it goes to: a chase camera falls back as it takes over from a fast seat, a picture's way in
+    /// every picture, and that end with it.
+    pub fn left_view(&self) -> Option<Vec3> {
+        self.left_from.zip(self.chest).filter(|_| self.moving).map(|(from, chest)| chest + from)
+    }
+
     #[cfg(test)]
     pub(crate) fn asked(&self) -> bool {
         self.armed > 0.0
@@ -428,9 +440,13 @@ impl ViewEase {
         } else {
             (JUMP_UNITS, JUMP_RADIANS)
         };
+        // By its last step alone a fast vehicle's view jumped again in every picture, and its move began anew.
+        let onward = self.pace * dt;
         let jumped = self.armed > 0.0
             && self.asked.is_some_and(|last| {
-                target.at.distance(last.at + step) > units
+                let by = target.at - last.at;
+                let along = (by.dot(onward) / onward.length_squared().max(1e-6)).clamp(0.0, 1.0);
+                by.distance(step).min(by.distance(onward * along)) > units
                     || target.turn.angle_between(spin * last.turn) > radians
             });
         self.pending &= !jumped;
@@ -438,6 +454,7 @@ impl ViewEase {
             (true, Some(from)) if from.at.distance(target.at) <= TRAVEL_UNITS => {
                 // From where the view on screen was heading, so a moving view does not stand a frame.
                 self.offset = from.at + step - target.at;
+                self.left_from = self.drawn_chest.map(|was| from.at - was);
                 self.swing = spin * from.turn * target.turn.inverse();
                 let from = Pose {
                     at: from.at + step,
@@ -465,6 +482,9 @@ impl ViewEase {
             round.chest -= by;
         }
         self.drawn_chest = self.chest;
+        if jumped {
+            self.pace = if dt > 0.0 { step / dt } else { Vec3::ZERO };
+        }
         // A jump's own size says nothing about where the view goes next.
         let last = self.asked.filter(|_| !jumped);
         self.carry = last.map_or(Vec3::ZERO, |last| target.at - last.at);
@@ -472,6 +492,9 @@ impl ViewEase {
         self.carry_dt = dt;
         self.asked = Some(target);
         self.armed = (self.armed - dt).max(0.0);
+        if self.armed <= 0.0 {
+            self.pace = Vec3::ZERO;
+        }
         if !self.moving {
             return target;
         }
@@ -648,6 +671,46 @@ mod tests {
         ease.drawn = Some(ease.step(pose(Vec3::ZERO, 0.0), 0.016));
         let far = pose(Vec3::X * 500.0, 1.0);
         assert_eq!(ease.step(far, 0.016), far);
+    }
+
+    /// Out of a seat at 43 mph and back in, the chase camera falling back as it takes over: the seat's view is where
+    /// it is on the vehicle all the way.
+    #[test]
+    fn the_view_a_move_left_stays_with_a_fast_rider() {
+        const PACE: f32 = 1345.0;
+        for rate in [30.0f32, 60.0, 143.0] {
+            let mut ease = ViewEase::default();
+            ease.keep(0.35);
+            let (mut out, mut drift, mut back_in) = (0, 0.0f32, 0);
+            for i in 0..(1.6 * rate) as i32 {
+                let t = i as f32 / rate;
+                let eye = Vec3::NEG_Z * PACE * t;
+                let seat = eye + Vec3::new(0.0, -4.0, 2.0);
+                let third = (0.4..1.0).contains(&t);
+                let fallen = (PACE * (t - 0.4)).clamp(0.0, 120.0);
+                let chase = eye + Vec3::new(0.0, 40.0, 180.0 + fallen);
+                ease.saw(if third { Pov::Third } else { Pov::First });
+                ease.chest = Some(eye - Vec3::Y * CHEST_BELOW_EYE);
+                ease.drawn = Some(ease.step(pose(if third { chase } else { seat }, 0.0), 1.0 / rate));
+                match (ease.left_view(), ease.ends()) {
+                    (Some(left), Some((from, _))) if third => {
+                        assert!(left.distance(seat) < 0.5, "{rate} at {t}: {left} for {seat}");
+                        drift = drift.max(from.distance(seat));
+                        out += 1;
+                    }
+                    (Some(_), Some((_, to))) => {
+                        assert!(to.distance(seat) < 0.5, "{rate} at {t}: {to} for {seat}");
+                        back_in += 1;
+                    }
+                    _ => {}
+                }
+            }
+            // Each is one move of its own length: it does not begin anew while the vehicle covers the ground.
+            let most = (0.35 * rate) as i32 + 1;
+            assert!((6..=most).contains(&out) && (6..=most).contains(&back_in), "{rate}: {out} out, {back_in} in");
+            assert!(drift > NEAR_EYE, "{rate}: the other end fell back by {drift}");
+            assert_eq!(ease.left_view(), None, "arrived");
+        }
     }
 
     #[test]

@@ -6362,7 +6362,10 @@ fn fade_own_body(
         let head = head();
         let ends = ease.as_ref().and_then(|e| e.ends());
         if crossing.is_some() {
-            beside_arms = arms_body_step(at, eye, head, ends);
+            // The seat's view as it is on the vehicle now: a chase camera falling back at speed took the move's
+            // other end along, and the arms hung on the bars with nobody to them (exe 0184, pictures 4979, 4980).
+            let left = ease.as_ref().and_then(|e| e.left_view());
+            beside_arms = arms_body_step(at, eye, head, ends.map(|(from, to)| (left.unwrap_or(from), to)));
             if window { window_body_step(at, eye, head) } else { beside_arms }
         } else {
             let own_view = !control.third_person_view() && control.ease_body != Some(true);
@@ -10012,6 +10015,29 @@ mod tests {
         // And out again.
         let leaving = |by: f32| arms_body_step(seat + Vec3::Z * by, seat, Some(head), Some((seat, chase)));
         assert_eq!((leaving(0.0), leaving(3.0), leaving(18.0)), (0, 0, whole));
+        // At 43 mph, the chase camera falling back 22 units a picture as it takes over: the two change places once,
+        // in the first picture from behind the arms' cut ends, and on the way in as near.
+        for out in [true, false] {
+            let mut swaps = 0;
+            let mut last = if out { 0 } else { whole };
+            for i in 0..=21 {
+                let u = quintic(i as f32 / 21.0);
+                let chase = chase + Vec3::Z * if out { (22.0 * i as f32).min(120.0) } else { 120.0 };
+                let (at, ends) = if out {
+                    let fallen = Vec3::Z * (22.0 * i as f32).min(120.0) * (1.0 - u);
+                    (seat.lerp(chase, u) + fallen, (seat, chase))
+                } else {
+                    (chase.lerp(seat, u), (chase, seat))
+                };
+                let body = arms_body_step(at, seat, Some(head), Some(ends));
+                let behind = at.distance(seat);
+                assert!(behind < 18.0 || body == whole, "{out} {i}: the arms from {behind} behind their view");
+                assert!(behind > 3.0 || body == 0, "{out} {i}: the body {behind} from the view");
+                swaps += usize::from(body != last);
+                last = body;
+            }
+            assert_eq!((swaps, last), (1, if out { whole } else { 0 }), "{out}");
+        }
         // A move that stays at the eyes, and one into a view set far back, keep the arms whole.
         assert_eq!(arms_body_step(saddle, head, Some(head), Some((saddle, saddle))), 0);
         let back = Vec3::Z * 45.0;
