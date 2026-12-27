@@ -65,25 +65,35 @@ struct RenderedVehicle {
     /// How fast the car was drawn moving last frame, in Bevy units a second.
     velocity: Vec3,
     last_collider_pos: [f32; 3],
+    last_collider_rot: Quat,
     track_speeds: Option<[f32; 2]>,
     /// What its mod says of the driver's hands, and how they hold the grips now ([`turn_grips`]).
     hold: Option<AskedHold>,
     hands: [GripHold; 2],
 }
 
-fn vehicle_collider_box(center: [f32; 3]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
-    let [cx, cy, cz] = center;
+/// A vehicle's rotation (game axes, xyzw), none where it is no rotation.
+fn game_rotation(q: [f32; 4]) -> Quat {
+    let raw = Quat::from_array(q);
+    if raw.is_finite() && raw.length_squared() > 1e-8 { raw.normalize() } else { Quat::IDENTITY }
+}
+
+/// The target box round a vehicle, turned and tilted with it: one that kept to the world's
+/// axes would stop shots in the air beside a car that stands across them.
+fn vehicle_collider_box(center: [f32; 3], rot: Quat) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
     let (hx, hy, hz) = (48.0, 90.0, 28.0);
-    let verts = vec![
-        [cx - hx, cy - hy, cz - hz],
-        [cx + hx, cy - hy, cz - hz],
-        [cx + hx, cy + hy, cz - hz],
-        [cx - hx, cy + hy, cz - hz],
-        [cx - hx, cy - hy, cz + hz],
-        [cx + hx, cy - hy, cz + hz],
-        [cx + hx, cy + hy, cz + hz],
-        [cx - hx, cy + hy, cz + hz],
-    ];
+    let verts = [
+        [-hx, -hy, -hz],
+        [hx, -hy, -hz],
+        [hx, hy, -hz],
+        [-hx, hy, -hz],
+        [-hx, -hy, hz],
+        [hx, -hy, hz],
+        [hx, hy, hz],
+        [-hx, hy, hz],
+    ]
+    .map(|corner| (Vec3::from_array(center) + rot * Vec3::from_array(corner)).to_array())
+    .to_vec();
     let indices = vec![
         [0, 1, 2], [0, 2, 3], [4, 6, 5], [4, 7, 6],
         [0, 5, 1], [0, 4, 5], [2, 7, 3], [2, 6, 7],
@@ -234,12 +244,7 @@ fn model_convention(
 }
 
 fn view_rotation(q: [f32; 4]) -> Quat {
-    let raw = Quat::from_xyzw(q[0], q[1], q[2], q[3]);
-    let game_q = if raw.length_squared() > 1e-8 {
-        raw.normalize()
-    } else {
-        Quat::IDENTITY
-    };
+    let game_q = game_rotation(q);
     let z_to_y = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
     (z_to_y * game_q * z_to_y.conjugate()).normalize()
 }
@@ -779,7 +784,7 @@ pub fn drive_vehicles(
             let ref_id = VEHICLE_VATS_REF_BASE.wrapping_add(state.next_ref_seq);
             state.next_ref_seq = state.next_ref_seq.wrapping_add(1);
             if let Some(phys) = phys.as_deref_mut() {
-                let (verts, indices) = vehicle_collider_box(item.pos);
+                let (verts, indices) = vehicle_collider_box(item.pos, game_rotation(item.rot));
                 // Query-only and skipped by the car's own rays: otherwise the box lifts the car
                 // (its wheels stand on it, and it is re-placed under the car as it rises).
                 phys.world.add_query_trimesh(ref_id, &verts, &indices);
@@ -805,6 +810,7 @@ pub fn drive_vehicles(
                     phys_id: item.phys_id,
                     velocity: Vec3::ZERO,
                     last_collider_pos: item.pos,
+                    last_collider_rot: game_rotation(item.rot),
                     track_speeds: None,
                     hold: None,
                     hands: Default::default(),
@@ -823,15 +829,18 @@ pub fn drive_vehicles(
             let dx = item.pos[0] - rv.last_collider_pos[0];
             let dy = item.pos[1] - rv.last_collider_pos[1];
             let dz = item.pos[2] - rv.last_collider_pos[2];
-            if dx * dx + dy * dy + dz * dz > 16.0 {
+            // Two degrees move the box's far corners by about as much as the four units.
+            let rot = game_rotation(item.rot);
+            if dx * dx + dy * dy + dz * dz > 16.0 || rot.angle_between(rv.last_collider_rot) > 0.035 {
                 if let Some(phys) = phys.as_deref_mut() {
                     phys.world.remove_ref(rv.ref_id);
-                    let (verts, indices) = vehicle_collider_box(item.pos);
+                    let (verts, indices) = vehicle_collider_box(item.pos, rot);
                     phys.world.add_query_trimesh(rv.ref_id, &verts, &indices);
                     phys.world.set_vehicle_own_refs(item.phys_id, [rv.ref_id]);
                     phys.world.update_queries();
                 }
                 rv.last_collider_pos = item.pos;
+                rv.last_collider_rot = rot;
             }
             if let Ok(mut root_tf) = transforms.get_mut(rv.root) {
                 // A car put somewhere else is not driving there.
@@ -1136,7 +1145,7 @@ mod tests {
             props: BTreeMap::new(), root, asset: String::new(),
             parts: BTreeMap::from([("wheel".to_owned(), (wheel, column)), ("grip_l".to_owned(), (marker, grip))]),
             model_rot, model_scale: 1.0, bobble: None, ref_id: 0, phys_id: 0, velocity: Vec3::ZERO,
-            last_collider_pos: [0.0; 3], track_speeds: None, hold: None, hands: Default::default(),
+            last_collider_pos: [0.0; 3], last_collider_rot: Quat::IDENTITY, track_speeds: None, hold: None, hands: Default::default(),
         });
         world.insert_resource(state);
         let hands = |world: &World| world.resource::<CodemodVehiclesRenderState>().vehicles[&token].hands;
@@ -1187,6 +1196,24 @@ mod tests {
             assert!((left * Vec3::Y).distance(frame * Vec3::NEG_X) < 1e-4);
             assert!((left * Vec3::Z).distance(frame * Vec3::Z) < 1e-4);
         }
+    }
+
+    #[test]
+    fn the_target_box_turns_and_tilts_with_its_vehicle() {
+        use std::f32::consts::FRAC_PI_2;
+        // How far a turned box reaches from its centre along each game axis.
+        let reach = |rot: Quat| {
+            let (verts, _) = vehicle_collider_box([1000.0, 2000.0, 300.0], rot);
+            verts.iter().fold(Vec3::ZERO, |far, v| far.max((Vec3::from_array(*v) - Vec3::new(1000.0, 2000.0, 300.0)).abs()))
+        };
+        assert!(reach(Quat::IDENTITY).abs_diff_eq(Vec3::new(48.0, 90.0, 28.0), 1e-2));
+        assert!(reach(Quat::from_rotation_z(FRAC_PI_2)).abs_diff_eq(Vec3::new(90.0, 48.0, 28.0), 1e-2));
+        assert!(reach(Quat::from_rotation_y(FRAC_PI_2)).abs_diff_eq(Vec3::new(28.0, 90.0, 48.0), 1e-2));
+        // Nose up on a slope: the front end is higher than the rear one.
+        let (verts, _) = vehicle_collider_box([0.0; 3], Quat::from_rotation_x(0.3));
+        assert!(verts[2][2] > verts[1][2] + 40.0);
+        assert_eq!(game_rotation([0.0; 4]), Quat::IDENTITY);
+        assert_eq!(game_rotation([f32::NAN, 0.0, 0.0, 1.0]), Quat::IDENTITY);
     }
 
     #[test]
