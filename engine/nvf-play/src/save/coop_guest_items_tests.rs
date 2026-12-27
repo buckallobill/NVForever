@@ -97,6 +97,14 @@ fn told(world: &mut World) -> Vec<String> {
     world.resource_mut::<crate::corner_messages::CornerMessages>().take_announced().into_iter().map(|(t, _, _)| t).collect()
 }
 
+fn script_gift(g: &mut fnv_game::Game, health: f64) {
+    use fnv_game::functions::{items, Args, Ctx};
+    use fnv_script::vm::{ArgValue, Value};
+    let ctx = Ctx { unit: "test".into(), opcode: 0, on: Some(ME), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+    let args = [ArgValue::Value(Value::Ref(RIFLE.0)), ArgValue::Value(Value::Num(1.0)), ArgValue::Value(Value::Num(health))];
+    items::add_item_health_percent(g, &ctx, &Args(&args)).unwrap();
+}
+
 /// The story's plain rifle was put away in the host's world. Taking the gift back must not
 /// take the modded one the character brought from its own game.
 #[test]
@@ -113,12 +121,13 @@ fn spending_a_plain_gift_keeps_the_modded_weapon_brought_from_home() {
     join(&mut world);
     on_game(&mut world, |g| {
         let crate_ref = g.world.place(CRATE, None, [0.0; 3], [0.0; 3], 1).unwrap();
-        g.world.add_item(ME, RIFLE, 1).unwrap();
-        g.coop_story.record_items(&[], &[(RIFLE, Extra::default(), 1)]);
+        script_gift(g, 1.0);
         assert_eq!(g.world.transfer(ME, crate_ref, RIFLE, 1), Ok(1));
     });
     assert_eq!(carried(&mut world), own);
     let path = save(&mut world, "spent");
+    assert!(told(&mut world).is_empty());
+    assert_eq!(carried(&mut world), own);
     drop(world);
     assert_eq!(carried(&mut run(&dir, Some(&path))), own);
     let _ = std::fs::remove_dir_all(dir);
@@ -137,11 +146,10 @@ fn spending_a_gift_then_refitting_the_second_own_weapon_keeps_both() {
     });
     join(&mut world);
     on_game(&mut world, |g| {
-        // The plain gift was spent. Only the originals remain.
-        g.coop_story.record_items(&[], &[(RIFLE, Extra::default(), 1)]);
+        script_gift(g, 1.0);
+        assert_eq!(g.world.remove_item(ME, RIFLE, 1), Ok(1));
         let inv = g.world.inventory_mut(ME).unwrap();
-        assert_eq!(inv.take_at(RIFLE, 1, fnv_sim::inventory::Pick::row(None, 2)), [(rifle(2), 1)]);
-        inv.add_extra(RIFLE, 1, rifle(6));
+        assert!(inv.set_mods_one(RIFLE, rifle(2), 6));
     });
     let path = save(&mut world, "refitted");
     drop(world);
@@ -162,12 +170,79 @@ fn a_story_gift_fitted_with_mods_is_taken_back_and_the_own_weapon_stays() {
     on_game(&mut world, |g| g.world.add_item_extra(ME, RIFLE, 1, own).unwrap());
     join(&mut world);
     on_game(&mut world, |g| {
-        g.world.add_item_extra(ME, RIFLE, 1, Extra { mods: 4, equipped: true, ..Extra::default() }).unwrap();
-        g.coop_story.record_items(&[], &[(RIFLE, Extra::default(), 1)]);
+        script_gift(g, 1.0);
+        let inv = g.world.inventory_mut(ME).unwrap();
+        let gift = inv.groups().find(|(_, e, _)| e.mods == 0).unwrap().1;
+        assert!(inv.set_mods_one(RIFLE, gift, 4));
+        assert!(inv.set_equipped_at(RIFLE, fnv_sim::inventory::Pick::row(None, 4)));
     });
     let path = save(&mut world, "fitted");
+    assert_eq!(carried(&mut world).len(), 2);
+    assert_eq!(told(&mut world).len(), 1);
+    save(&mut world, "again");
+    assert!(told(&mut world).is_empty());
     drop(world);
     assert_eq!(carried(&mut run(&dir, Some(&path))), [(RIFLE, own, 1)]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_spent_script_gift_does_not_cost_a_plain_copy_or_a_later_pickup() {
+    let dir = std::env::temp_dir().join(format!("nvf-spent-script-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut world = run(&dir, None);
+    on_game(&mut world, |g| g.world.add_item(ME, RIFLE, 1).unwrap());
+    join(&mut world);
+    on_game(&mut world, |g| {
+        script_gift(g, 1.0);
+        assert_eq!(g.world.remove_item(ME, RIFLE, 1), Ok(1));
+        g.world.add_item(ME, RIFLE, 1).unwrap();
+    });
+    let path = save(&mut world, "picked-up");
+    assert_eq!(carried(&mut run(&dir, Some(&path))), [(RIFLE, Extra::default(), 2)]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn spending_one_of_two_identically_worn_rifles_keeps_the_guests_copy() {
+    let dir = std::env::temp_dir().join(format!("nvf-identical-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut world = run(&dir, None);
+    let own = Extra { condition: Some(0.5), ..Extra::default() };
+    on_game(&mut world, |g| g.world.add_item_extra(ME, RIFLE, 1, own).unwrap());
+    join(&mut world);
+    on_game(&mut world, |g| {
+        script_gift(g, 0.5);
+        assert_eq!(g.world.remove_item(ME, RIFLE, 1), Ok(1));
+    });
+    let path = save(&mut world, "identical");
+    assert_eq!(carried(&mut run(&dir, Some(&path))), [(RIFLE, own, 1)]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn only_the_unclaimed_weapon_leaves_even_after_the_guest_spends_its_original() {
+    let dir = std::env::temp_dir().join(format!("nvf-claimed-weapon-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut world = run(&dir, None);
+    on_game(&mut world, |g| g.world.add_item(ME, RIFLE, 1).unwrap());
+    join(&mut world);
+    on_game(&mut world, |g| {
+        assert_eq!(g.world.remove_item(ME, RIFLE, 1), Ok(1));
+        let gift = |stage| Gift { batch: stage as u32, item: RIFLE, count: 1, quest: Some(QUEST), stage: Some(stage) };
+        assert_eq!(g.take_coop_gift(&gift(10), &mut None), Ok(1));
+        let inv = g.world.inventory_mut(ME).unwrap();
+        let first = inv.groups().next().unwrap().1;
+        assert!(inv.set_mods_one(RIFLE, first, 4));
+        // The ordinary guest accepts a second hand-out only while the first is stored.
+        let stash = g.world.place(CRATE, None, [0.0; 3], [0.0; 3], 1).unwrap();
+        assert_eq!(g.world.transfer(ME, stash, RIFLE, 1), Ok(1));
+        assert_eq!(g.take_coop_gift(&gift(20), &mut None), Ok(1));
+        assert_eq!(g.world.transfer(stash, ME, RIFLE, 1), Ok(1));
+        g.player.claims.done.entry(QUEST).or_default().insert(20);
+    });
+    let path = save(&mut world, "claimed");
+    assert_eq!(carried(&mut run(&dir, Some(&path))), [(RIFLE, Extra::default(), 1)]);
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -1279,6 +1279,7 @@ impl<'a> World<'a> {
                 mods: 0,
                 live: false,
                 magazine: None,
+                story_gift: 0,
             },
             actor_values: BTreeMap::new(),
             last_restock: None,

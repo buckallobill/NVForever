@@ -23,7 +23,11 @@ NVForever's own design: the original has one player [design]. Companion to
    in either order.
 5. **Not claimed means taken back, even if used.** What the guest used up in the session
    (rounds fired) is not given back; of the rest, up to the handed count is taken [design].
-   Which units: those most like the handed ones first, so the guest's own modded or worn copy
-   is not taken for the handed one nor taken off (#9521) [design].
+   A weapon carries a mark for this visit from the time the story gives it. Fitting a mod,
+   wear and equipping keep the mark. Only matching units can pay for that gift, even if a
+   different weapon looks identical. When the two are identical, spend the gift first.
+   A spent gift costs nothing more. Each hand-out has
+   its own mark so a later claim can keep just that stage's weapon. Marks stay out of
+   files and network messages. Other items still use the closest match (#9521) [design].
 6. **The guest is told** which items a save left out, once per item and visit
    (coop-shared-progress.md §4.1) [design].

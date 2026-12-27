@@ -772,9 +772,21 @@ impl Game<'_> {
         // Stacks come whole: Doc Mitchell's 6 bobby pins (a misc item, given only when this
         // player has none) were 1 [design: a found bug]. A weapon or an armour piece is one.
         let n = if matches!(kind, Some(ItemKind::Weapon | ItemKind::Armor)) { 1 } else { count.max(1) };
+        let before = (kind == Some(ItemKind::Weapon) || self.world.forms.leveled(item).is_some()).then(|| crate::coop_story::player_groups(self));
         let added = self.world.add_item(FormId::PLAYER_REF, item, n).map_err(|e| e.to_string())?;
+        let mark = self.coop_story.hand_outs.len() as u32 + 1;
+        if let Some(before) = before {
+            let mut delta = crate::coop_story::CoopStory::default();
+            delta.record_items(&before, &crate::coop_story::player_groups(self));
+            crate::coop_story::mark_weapons(&mut self.world, &mut delta.items, mark);
+        }
         for (item, count) in added {
-            record(&mut self.coop_story, item, count, crate::coop_story::HandOutKind::Item);
+            let kind = if self.world.forms.item(item).is_some_and(|f| f.kind == ItemKind::Weapon) {
+                crate::coop_story::HandOutKind::Weapon(mark)
+            } else {
+                crate::coop_story::HandOutKind::Item
+            };
+            record(&mut self.coop_story, item, count, kind);
             self.emit(crate::trace::EventKind::ItemAdded { to: FormId::PLAYER_REF, item, count, silent: false });
         }
         if let Some(c) = held_in {

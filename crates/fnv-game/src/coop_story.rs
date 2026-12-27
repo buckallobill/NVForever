@@ -44,6 +44,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub enum HandOutKind {
     /// An item in the inventory.
     Item,
+    /// A weapon marked with this hand-out's number for the visit.
+    Weapon(u32),
     /// A note filed with the player's notes.
     Note,
     /// A Caravan card joined to the player's cards.
@@ -99,11 +101,13 @@ impl Undone {
     }
 }
 
-/// The player's items now, by base form and extra data (not equipped).
+/// The player's items without marked gifts, by base form and extra data (not equipped).
 pub fn player_groups(g: &Game) -> Vec<(FormId, Extra, i32)> {
     let mut out: Vec<(FormId, Extra, i32)> = Vec::new();
     if let Some(inv) = g.world.peek(FormId::PLAYER_REF).and_then(|r| r.inventory.as_ref()) {
-        for (item, extra, n) in inv.groups() {
+        // A marked gift is already accounted for. Moving or refitting it cannot
+        // turn it into something the story took from the guest and must repay.
+        for (item, extra, n) in inv.groups().filter(|(_, e, _)| e.story_gift == 0) {
             add_group(&mut out, item, Extra { equipped: false, ..extra }, n);
         }
     }
@@ -147,6 +151,7 @@ impl CoopStory {
             }
             match h.kind {
                 HandOutKind::Item => add_group(&mut s.items, h.item, Extra::default(), h.count),
+                HandOutKind::Weapon(mark) => add_group(&mut s.items, h.item, Extra { story_gift: mark, ..Extra::default() }, h.count),
                 HandOutKind::Note | HandOutKind::Card => s.hand_outs.push(*h),
             }
         }
@@ -212,13 +217,6 @@ impl CoopStory {
     /// Take the story's changes back from the player of `s` (a snapshot of the game as
     /// it is now; see the module notes). What was undone.
     pub fn undo_on(&self, s: &mut crate::game::GameSnapshot) -> Undone {
-        self.undo_for_guest(s, None)
-    }
-
-    /// A spent story gift must not be paid for with a differently
-    /// modified weapon the character already brought into this visit.
-    pub fn undo_for_guest(&self, s: &mut crate::game::GameSnapshot, solo: Option<&crate::game::GameSnapshot>) -> Undone {
-        let original = solo.and_then(|old| old.sim.refs.get(&FormId::PLAYER_REF)).and_then(|r| r.inventory.as_ref());
         let p = FormId::PLAYER_REF;
         let mut undone = Undone::default();
         let mut done = Vec::new();
@@ -244,37 +242,8 @@ impl CoopStory {
         if let Some(inv) = s.sim.refs.get_mut(&p).and_then(|r| r.inventory.as_mut()) {
             for &(item, extra, n) in &self.items {
                 if n > 0 {
-                    // Set the character's own units aside first, so that one of them
-                    // does not end the search while another unit is still there.
-                    let mut took = 0;
-                    // [design] Fitting another mod can move an original unit to a
-                    // new row. Only a surplus can pay for a differently fitted gift.
-                    let mut surplus = (inv.free_count(item) - original.map_or(0, |old| old.free_count(item))).max(0);
-                    let mut own: Vec<(Extra, i32)> = Vec::new();
-                    while took < n {
-                        let units = inv.take_like(item, n - took, extra);
-                        if units.is_empty() {
-                            break;
-                        }
-                        for (unit, count) in units {
-                            let mut keep = 0;
-                            if unit.mods != extra.mods {
-                                let row = fnv_sim::inventory::Pick::row(None, unit.mods);
-                                let before = original.map_or(0, |old| old.count_at(item, row));
-                                let aside: i32 = own.iter().filter(|(u, _)| u.mods == unit.mods).map(|&(_, c)| c).sum();
-                                keep = (before - inv.count_at(item, row) - aside).clamp(0, count);
-                                keep = keep.max(count - surplus);
-                                if keep > 0 {
-                                    own.push((unit, keep));
-                                }
-                            }
-                            took += count - keep;
-                            surplus = (surplus - (count - keep)).max(0);
-                        }
-                    }
-                    for (unit, count) in own {
-                        inv.add_extra(item, count, unit);
-                    }
+                    // Given: take it back, only units with the same story mark.
+                    let took: i32 = inv.take_like(item, n, extra).iter().map(|g| g.1).sum();
                     if took > 0 {
                         undone.took(item, took);
                         done.push(format!("{took} x {item} given by the story taken back"));
@@ -302,7 +271,7 @@ impl CoopStory {
                         }
                     }
                 }
-                HandOutKind::Item => {}
+                HandOutKind::Item | HandOutKind::Weapon(_) => {}
             }
         }
         for (&perk, &before) in &self.perks {
@@ -342,6 +311,21 @@ impl CoopStory {
         }
         undone.log = done;
         undone
+    }
+}
+
+/// Mark weapon gains while we still know which groups grew. A count at join
+/// cannot tell a spent gift followed by a purchase from a gift still carried.
+/// Script changes are netted first, so returning the guest's gear is no gift.
+pub(crate) fn mark_weapons(world: &mut fnv_sim::World, items: &mut [(FormId, Extra, i32)], mark: u32) {
+    for (item, extra, n) in items {
+        if *n <= 0 || extra.live || extra.story_gift != 0 || world.forms.item(*item).is_none_or(|f| f.kind != fnv_sim::forms::ItemKind::Weapon) {
+            continue;
+        }
+        if let Ok(inv) = world.inventory_mut(FormId::PLAYER_REF) {
+            inv.mark_story_gift(*item, *extra, *n, mark);
+            extra.story_gift = mark;
+        }
     }
 }
 

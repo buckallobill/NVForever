@@ -779,6 +779,8 @@ fn story_items(g: &mut Game, ctx: &Ctx, f: impl FnOnce(&mut Game) -> Result<Valu
     let after = crate::coop_story::player_groups(g);
     if before != after {
         g.coop_story.record_items(&before, &after);
+        // Hand-outs count up from one. Local script gifts all leave together.
+        crate::coop_story::mark_weapons(&mut g.world, &mut g.coop_story.items, u32::MAX);
         tracing::info!("co-op story: {} changed the player's items: {} kinds now recorded", ctx.unit, g.coop_story.items.len());
     }
     r

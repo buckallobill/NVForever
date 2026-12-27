@@ -51,6 +51,10 @@ pub struct Extra {
     /// Absent from saves when `None`.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub magazine: Option<u32>,
+    /// Local to a co-op visit. A weapon given by the story keeps its mark through
+    /// wear, equipment and mod changes. Zero for ordinary items [design].
+    #[serde(skip)]
+    pub story_gift: u32,
 }
 
 fn is_zero(m: &u8) -> bool {
@@ -83,7 +87,7 @@ pub const ARMOR_CONDITION_SLOPE: f32 = 0.8;
 
 impl Extra {
     pub fn is_plain(&self) -> bool {
-        *self == Extra::default()
+        Extra { story_gift: 0, ..*self } == Extra::default()
     }
 
     fn unequipped(self) -> Extra {
@@ -153,19 +157,29 @@ impl Stack {
     fn add(&mut self, extra: Extra, n: i32) {
         match self.groups.iter_mut().find(|g| g.0 == extra) {
             Some(g) => g.1 = g.1.saturating_add(n),
-            None if extra.is_plain() => self.groups.insert(0, (extra, n)),
+            // When a row cannot distinguish the gift from the guest's own unit,
+            // spend the gift first, whichever arrived first [design].
+            None if extra.story_gift != 0 => {
+                let own = Extra { story_gift: 0, ..extra };
+                let i = if own.is_plain() { 0 } else { self.groups.iter().position(|g| g.0 == own).unwrap_or(self.groups.len()) };
+                self.groups.insert(i, (extra, n));
+            }
+            None if extra.is_plain() => {
+                let i = self.groups.partition_point(|g| g.0.is_plain());
+                self.groups.insert(i, (extra, n));
+            }
             None => self.groups.push((extra, n)),
         }
     }
 
     /// Take up to `n` of the units `pick` names, in removal order; returns what was taken.
     fn take(&mut self, n: i32, pick: Pick) -> Vec<(Extra, i32)> {
-        self.take_in_order(n, pick, |e| (e.equipped, !e.is_plain()))
+        self.take_in_order(n, |e| e.picked(pick), |e| (e.equipped, !e.is_plain()))
     }
 
     /// [`Stack::take`] in the order `key` gives, the lowest first.
-    fn take_in_order<K: Ord>(&mut self, mut n: i32, pick: Pick, key: impl Fn(&Extra) -> K) -> Vec<(Extra, i32)> {
-        let mut order: Vec<usize> = (0..self.groups.len()).filter(|&i| self.groups[i].0.picked(pick)).collect();
+    fn take_in_order<K: Ord>(&mut self, mut n: i32, pick: impl Fn(&Extra) -> bool, key: impl Fn(&Extra) -> K) -> Vec<(Extra, i32)> {
+        let mut order: Vec<usize> = (0..self.groups.len()).filter(|&i| pick(&self.groups[i].0)).collect();
         order.sort_by_key(|&i| key(&self.groups[i].0));
         let mut out = Vec::new();
         for i in order {
@@ -410,7 +424,18 @@ impl Inventory {
         out
     }
 
-    /// Remove up to `n` of `item`, the units most like `like` first; returns the groups
+    /// Mark just the new units of a weapon, even when they joined an existing group.
+    /// The story counts worn and unworn together. Prefer to leave a worn copy alone.
+    pub fn mark_story_gift(&mut self, item: FormId, like: Extra, n: i32, mark: u32) {
+        let Some(s) = self.items.get_mut(&item) else { return };
+        let given = s.take_in_order(n, |e| !e.live && e.unequipped() == like, |e| e.equipped);
+        for (e, count) in given {
+            s.add(Extra { story_gift: mark, ..e }, count);
+        }
+        self.sync_equipped(item);
+    }
+
+    /// Remove up to `n` of `item` with the same story mark, the most like `like` first. Returns the groups
     /// removed. First those that are `like` itself (worn or not, whatever rounds a stowed
     /// weapon holds), then those with its mods and owner (its condition changed in use),
     /// then any other; among equals the unworn ones first, as [`Inventory::take`] does
@@ -419,7 +444,7 @@ impl Inventory {
     pub fn take_like(&mut self, item: FormId, n: i32, like: Extra) -> Vec<(Extra, i32)> {
         let Some(s) = self.items.get_mut(&item) else { return Vec::new() };
         let bare = |e: &Extra| Extra { equipped: false, magazine: None, ..*e };
-        let out = s.take_in_order(n.max(0), Pick::ANY, |e| {
+        let out = s.take_in_order(n.max(0), |e| !e.live && e.story_gift == like.story_gift, |e| {
             let unlike = if bare(e) == bare(&like) {
                 0
             } else if e.mods == like.mods && e.owner == like.owner {
