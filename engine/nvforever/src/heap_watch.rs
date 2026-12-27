@@ -84,7 +84,7 @@ fn stands_for(at: usize, size: usize) -> Option<usize> {
     }
     // Fibonacci hashing: the low bits of an address are its alignment.
     let mixed = ((at as u64) >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    ((mixed >> 32) as usize % SAMPLE == 0).then_some(SAMPLE)
+    ((mixed >> 32) as usize).is_multiple_of(SAMPLE).then_some(SAMPLE)
 }
 
 impl Watch {
