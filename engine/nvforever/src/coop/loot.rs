@@ -46,6 +46,8 @@ pub(super) struct State {
     pub shared: wire::Shared,
     /// A guest's: what the host confirmed and what it asked for.
     pub guest: wire::Guest,
+    /// The open menu shows units that were moved back since it was listed.
+    relist: bool,
     /// Takes and puts applied by the host, and refused (both whole: a move applied in part
     /// counts in the first).
     applied: u64,
@@ -500,10 +502,10 @@ fn restore_units(sim: &mut nvf_play::sim::SimState, reference: u32, base: u32, w
 }
 
 /// A refused container is still the player's own local copy. Undo each menu
-/// transfer with the same row selection, keeping extras on the moving units.
-fn undo_refused(st: &mut State, sim: &mut nvf_play::sim::SimState, active: Option<&mut ActiveMenu>, reference: u32) {
+/// transfer with the same row selection, keeping extras on the moving units. Whether there was any.
+fn undo_refused(st: &mut State, sim: &mut nvf_play::sim::SimState, active: Option<&mut ActiveMenu>, reference: u32) -> bool {
     let changes = st.guest.refused_edits(reference, || local_groups(&mut sim.world, reference));
-    if changes.is_empty() { return }
+    if changes.is_empty() { return false }
     let container = FormId(reference);
     for (base, worn, delta) in changes {
         restore_units(sim, reference, base, worn, delta);
@@ -516,6 +518,7 @@ fn undo_refused(st: &mut State, sim: &mut nvf_play::sim::SimState, active: Optio
             warn!("replication: the open container {reference:#010X} cannot be listed again: {e}");
         }
     }
+    true
 }
 
 /// A guest: the host's switch and words, what its player did at the containers it has open.
@@ -551,6 +554,13 @@ fn guest_tick(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, mu
     }
     for l in guest_reads(st, sim, current) {
         send(link, None, &l);
+    }
+    if std::mem::take(&mut st.relist) {
+        if let Some(m) = active.and_then(|a| a.0.as_mut()).filter(|m| matches!(m.mode, Mode::Container(_))) {
+            if let Err(e) = m.refresh(&mut sim.world) {
+                warn!("replication: the open container cannot be listed again: {e}");
+            }
+        }
     }
 }
 
@@ -588,12 +598,19 @@ fn guest_reads(st: &mut State, sim: &mut nvf_play::sim::SimState, current: Optio
 /// A guest, about to dress `reference` as the host has it: what its player did at the
 /// container (if it is open) goes to the host first.
 pub(super) fn flush(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, reference: u32) {
-    if !st.watching(reference) {
-        return;
-    }
-    for l in guest_asks(st, sim, reference) {
+    for l in before_look(st, sim, reference) {
         send(link, None, &l);
     }
+}
+
+fn before_look(st: &mut State, sim: &mut nvf_play::sim::SimState, reference: u32) -> Vec<Loot> {
+    if !st.watching(reference) {
+        return Vec::new();
+    }
+    // resync adopts the whole inventory after dressing. A refused view sends
+    // no requests, so undo its edits before that new baseline can hide them.
+    st.relist |= undo_refused(st, sim, None, reference);
+    guest_asks(st, sim, reference)
 }
 
 /// A guest, having dressed `reference`: the copy is taken as it is (a worn item added to it is
@@ -934,6 +951,26 @@ mod tests {
         assert!(of(&mut guest, FormId::PLAYER_REF.0).is_empty());
         assert_eq!(of(&mut guest, CAN), [(worn_of(&worn), 1)]);
         assert_eq!(of(&mut host, CAN), [(worn_of(&worn), 1)]);
+    }
+
+    #[test]
+    fn a_look_cannot_absorb_a_store_on_a_refused_body() {
+        let mut sim = host_world();
+        sim.forms.upsert_runtime_base(base(FormId::PLAYER_BASE.0, b"NPC_",
+            BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })));
+        let mut st = State::default();
+        let (player, body, item) = (FormId::PLAYER_REF, FormId(NPC_BODY), FormId(STIMPAK));
+        let extra = Extra { condition: Some(0.4), mods: 1, ..Default::default() };
+        sim.world.add_item_extra(player, item, 1, extra).unwrap();
+        guest_reads(&mut st, &mut sim, Some(NPC_BODY));
+        guest_hears(&mut st, &mut sim, None, &Loot::Refused { reference: NPC_BODY });
+        assert_eq!(sim.world.transfer(player, body, item, 1).unwrap(), 1);
+        assert!(before_look(&mut st, &mut sim, NPC_BODY).is_empty());
+        // Even an ignored look on a dead actor is followed by resync.
+        resync(&mut st, &mut sim, NPC_BODY);
+        undo_refused(&mut st, &mut sim, None, NPC_BODY);
+        assert_eq!(sim.world.item_count(body, item).unwrap(), 2);
+        assert_eq!(sim.world.inspect_inventory(player).unwrap().groups().collect::<Vec<_>>(), [(item, extra, 1)]);
     }
 
     /// The setting crosses the wire: the host's row goes out with its other lobby rows
