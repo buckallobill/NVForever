@@ -1115,6 +1115,33 @@ mod tests {
     }
 
     #[test]
+    fn old_stock_cannot_erase_an_exchange_before_a_reopen_is_refused() {
+        let (mut host, mut guest) = (host_world(), host_world());
+        guest.forms.upsert_runtime_base(base(FormId::PLAYER_BASE.0, b"NPC_",
+            BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })));
+        let (player, can, item) = (FormId::PLAYER_REF, FormId(CAN), FormId(STIMPAK));
+        let own = Extra { condition: Some(0.3), mods: 2, magazine: Some(7), ..Default::default() };
+        guest.world.add_item_extra(player, item, 1, own).unwrap();
+        host.world.remove_item(can, item, 2).unwrap();
+        let before = local_groups(&mut guest.world, CAN);
+        let (mut h, mut g) = (State::default(), State::default());
+        g.guest.set_early_groups(true);
+        let mut inbox = guest_reads(&mut g, &mut guest, Some(CAN));
+        inbox.extend(guest_reads(&mut g, &mut guest, None));
+        guest_reads(&mut g, &mut guest, Some(CAN));
+        assert_eq!(guest.world.transfer(can, player, item, 1).unwrap(), 1);
+        let pick = fnv_sim::inventory::Pick::row(own.condition, own.mods);
+        assert_eq!(guest.world.transfer_at(player, can, item, 1, pick).unwrap(), 1);
+        inbox.push(Loot::Refused { reference: CAN });
+        inbox.extend(guest_reads(&mut g, &mut guest, Some(CAN)));
+        for (_, l) in decide(&mut h, &mut host, true, inbox.into_iter().map(|l| (1, l)).collect()) {
+            guest_hears(&mut g, &mut guest, None, &l);
+        }
+        assert_eq!(guest.world.inspect_inventory(player).unwrap().groups().collect::<Vec<_>>(), [(item, own, 1)]);
+        assert_eq!(local_groups(&mut guest.world, CAN), before);
+    }
+
+    #[test]
     fn an_exchange_before_refusal_restores_the_actual_units_once_even_after_close() {
         for closed in [false, true] {
             let mut sim = host_world();

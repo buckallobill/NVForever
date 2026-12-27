@@ -919,6 +919,11 @@ impl Guest {
         match l {
             Loot::Open { .. } | Loot::Close { .. } | Loot::Request { .. } | Loot::RequestGroups { .. } => Vec::new(),
             Loot::Groups { reference, last, items } => {
+                // Groups follow Stock. Until this visit's own stock is complete,
+                // an earlier visit cannot relabel units needed for a rollback.
+                if self.early_groups && self.opening.contains_key(reference) {
+                    return Vec::new();
+                }
                 let Some(s) = self.seen.get_mut(reference).filter(|s| !s.closed && !s.refused) else { return Vec::new() };
                 for &(base, worn, n) in items {
                     if worn != Worn::PLAIN {
@@ -933,9 +938,14 @@ impl Guest {
                 Vec::new()
             }
             Loot::Stock { reference, last, items } => {
+                // A later visit may already have exchanged two named units
+                // with no change in the base count. Do not settle it against
+                // an older snapshot, even if that snapshot spans packets.
+                let superseded = self.early_groups && self.opening.get(reference).is_some_and(|q| q.len() > 1);
                 if *last {
                     self.answered_open(*reference);
                 }
+                if superseded { return Vec::new() }
                 let Some(s) = self.seen.get_mut(reference).filter(|s| !s.closed && !s.refused) else { return Vec::new() };
                 for &(base, n) in items {
                     *s.building.entry(base).or_insert(0) += n.max(0);
