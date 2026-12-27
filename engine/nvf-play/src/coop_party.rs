@@ -685,13 +685,37 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
 /// penalty to a new occupant of the same peer slot.
 pub fn send_vehicle_karma(tables: &mut Tables, peer: u8, thief: FormId, karma: f64) {
     let karma = karma as f32;
-    if !tables.host || peer == 0 || !tables.names.contains_key(&peer)
-        || tables.actors.get(&peer) != Some(&thief.0) || !karma.is_finite() || karma == 0.0
+    if !tables.on || !tables.host || peer == 0 || !tables.names.contains_key(&peer)
+        || tables.actors.get(&peer).is_some_and(|&id| id != thief.0) || !karma.is_finite() || karma == 0.0
     {
         return;
     }
-    let msg = Msg::Traits { karma, perks: Vec::new(), reps: Vec::new(), source: None };
-    tables.send(u32::from(peer), game::PARTY, msg.encode());
+    // The host caches the theft setting for the game. Keep one counter per peer
+    // even if its reliable stream stays full while it leaves and boards again.
+    let pending = tables.vehicle_karma.entry(peer).or_insert((thief.0, karma, 0));
+    if pending.0 != thief.0 {
+        *pending = (thief.0, karma, 0);
+    }
+    pending.2 = pending.2.saturating_add(1);
+}
+
+/// Called with the refreshed roster. A stand-in can first appear after the
+/// previous pump. Only a refused enqueue remains due on the next pump.
+pub fn flush_vehicle_karma(tables: &mut Tables, mut send: impl FnMut(u8, Vec<u8>) -> bool) {
+    let Tables { on, host, actors, names, vehicle_karma, .. } = tables;
+    vehicle_karma.retain(|&peer, (actor, karma, count)| {
+        if !*on || !*host || !names.contains_key(&peer) || actors.get(&peer) != Some(&*actor) {
+            return false;
+        }
+        let msg = Msg::Traits { karma: *karma, perks: Vec::new(), reps: Vec::new(), source: None };
+        while *count > 0 {
+            if !send(peer, msg.encode()) {
+                return true;
+            }
+            *count -= 1;
+        }
+        false
+    });
 }
 
 fn send_traits(g: &mut fnv_game::Game, tables: &mut Tables) {
@@ -1436,6 +1460,17 @@ mod tests {
             send_vehicle_karma(&mut tables, 1, thief, 0.0);
             send_vehicle_karma(&mut tables, 1, thief, f64::NAN);
             send_vehicle_karma(&mut tables, 1, thief, -5.0);
+            let mut sent = Vec::new();
+            flush_vehicle_karma(&mut tables, |_, _| false);
+            flush_vehicle_karma(&mut tables, |peer, blob| {
+                sent.push((u32::from(peer), game::PARTY, blob));
+                true
+            });
+            flush_vehicle_karma(&mut tables, |_, _| panic!("already queued"));
+            send_vehicle_karma(&mut tables, 1, thief, -5.0);
+            tables.actors.insert(1, 99);
+            flush_vehicle_karma(&mut tables, |_, _| panic!("different actor"));
+            tables.actions_out = sent;
             assert_eq!(tables.actions_out.len(), 1);
             let (table, channel, blob) = tables.actions_out[0].clone();
             assert_eq!((table, channel), (1, game::PARTY));

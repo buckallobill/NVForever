@@ -714,6 +714,7 @@ pub(super) fn pump(
         tables.spots = spots;
     }
     if !on {
+        tables.vehicle_karma.clear();
         tables.crossings = default();
         tables.actions_out.clear();
         return;
@@ -727,6 +728,13 @@ pub(super) fn pump(
     }
     if !enabled && !phys.as_deref().is_some_and(|p| p.world.limp_feel_of_all().is_some()) {
         discard_disabled_throws(&mut tables);
+    }
+    if !tables.vehicle_karma.is_empty() {
+        nvf_play::coop_party::flush_vehicle_karma(&mut tables, |peer, blob| {
+            !coop.progress.awaiting_run.contains(&peer)
+                && (Action { game: game::PARTY, from: 0, table: u32::from(peer), blob })
+                    .encode().is_some_and(|item| link.send_reliable(Some(peer), item))
+        });
     }
     // The host's own drinking contest messages, noted for its checks before they go.
     super::drink::note_own(&tables);

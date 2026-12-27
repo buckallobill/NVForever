@@ -1336,6 +1336,7 @@ impl Coop {
             nvf_coop::action::Action::decode(bytes).is_none_or(|a| !vehicle(a.game)));
         if let Some(t) = tables {
             t.actions_in.retain(|&(from, _, g, _)| from != id || !vehicle(g));
+            t.vehicle_karma.remove(&id);
             t.actions_out.retain(|&(to, g, _)| to != u32::from(id) || !vehicle(g));
         }
         if let Some(p) = passengers {
@@ -3121,6 +3122,7 @@ fn take_events(
             // A guest may leave and be replaced before the UI runs even once.
             if let Some(t) = tables.as_deref_mut() {
                 t.party_resets.insert(id);
+                t.vehicle_karma.remove(&id);
                 t.actions_in.retain(|a| a.0 != id || a.2 != nvf_play::coop_tables::game::PARTY);
             }
             coop.actions_in.retain(|(from, item)| *from != id || !item.starts_with(&[nvf_coop::action::ACTION, nvf_play::coop_tables::game::PARTY]));
@@ -6429,9 +6431,11 @@ mod tests {
             let action = nvf_coop::action::Action { table: 0, game: game::VEHICLE_SEATS, from: id, blob: blob.clone() };
             coop.actions_in.push((id, action.encode().unwrap()));
             tables.actions_in.push((id, 0, game::VEHICLE_SEATS, blob));
+            tables.vehicle_karma.insert(id, (98 + u32::from(id), -5.0, 1));
         }
         let rider = (1, coop.rider_actors(1));
         coop.restart_vehicle_peer(rider, Some(&mut tables), Some(&mut seats), None, Some(&mut ride));
+        assert!(!tables.vehicle_karma.contains_key(&1) && tables.vehicle_karma.contains_key(&2));
         assert!(coop.peers.contains_key(&1));
         assert!(!seats.has_a_seat(1) && seats.has_a_seat(2));
         assert_eq!(ride.pillion(Entity::PLACEHOLDER), None);

@@ -99,6 +99,8 @@ pub struct Tables {
     pub names: HashMap<u8, String>,
     /// The host: each guest's actor in this world (the reference), when it has one.
     pub actors: HashMap<u8, u32>,
+    /// Pending thefts by peer, bound to the host's actor (actor, cached theft delta, count).
+    pub vehicle_karma: HashMap<u8, (u32, f32, u64)>,
     /// One-shot velocities awaiting a replicated lying pose, or a body the host's blast
     /// killed (actor -> velocity, seconds left).
     pub replica_shoves: HashMap<u32, ([f32; 3], f32)>,
