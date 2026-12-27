@@ -407,7 +407,7 @@ impl Phase2dBridge {
             ActorAnchor::Rig(token, _) if a.actor == actor && &a.owner == owner && a.exit.is_none() => Some(*token),
             _ => None,
         });
-        held.or_else(|| self.replica_rig(actor, &owner.mod_id.to_string()).filter(|(o, _)| o == owner).map(|(_, t)| t))
+        held.or_else(|| self.replica_rig(actor, owner.mod_id.as_ref()).filter(|(o, _)| o == owner).map(|(_, t)| t))
     }
 
     /// Only the corresponding mod on this machine may identify its local copy.
