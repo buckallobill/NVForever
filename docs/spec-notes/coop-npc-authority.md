@@ -17,6 +17,18 @@ own knockdown. The host relays that player's pushes and resting place to
 peers that agreed to them. The NPC throw and lying acts stay separate.
 See [A player's fall](../design/coop-anim-sync.md#a-players-fall).
 
+[design] A placed actor that follows an enable parent can have its own flag
+off even while the host draws it. Keep the actor's poses when that flag arrives,
+including before the parent's update. The guest can then move it from its
+holding cell and let the parent decide when it appears. Keep the child's own
+flag for the world digest. Deletion and a disable on an actor that controls
+its own enable state still block old poses (#10016).
+
+[design] A placed actor based on a leveled list can receive a reliable
+placement before its first pose. When that placement changes in a loaded
+cell and the actor has no walker, hand it to the residents as a script move.
+An existing walker continues following the pose stream (#10016).
+
 [design] Within one exterior worldspace, a guest brings a placed actor without
 a walker from an unloaded cell to the host's position only if the grid maps
 that position to a loaded cell. It reports the move so the resident system can
