@@ -690,14 +690,18 @@ impl Game<'_> {
     /// Detected, measured within the last second), live, are present, are not the
     /// player's teammates and do not ignore crime.
     pub fn crime_witnesses(&self) -> Vec<FormId> {
+        self.crime_witnesses_of(FormId::PLAYER_REF)
+    }
+
+    fn crime_witnesses_of(&self, suspect: FormId) -> Vec<FormId> {
         let now = self.time;
         // Those who saw the player while a planted explosive was live, when its kill is
         // judged (`crate::pickpocket`).
-        let planted = self.pickpocket.blast_witnesses.iter().copied().filter(|w| !self.detection.pairs.get(&(*w, FormId::PLAYER_REF)).is_some_and(|(d, at)| d.band == Band::Detected && now - at <= 1.0));
+        let planted = self.pickpocket.blast_witnesses.iter().copied().filter(|w| suspect == FormId::PLAYER_REF && !self.detection.pairs.get(&(*w, FormId::PLAYER_REF)).is_some_and(|(d, at)| d.band == Band::Detected && now - at <= 1.0));
         self.detection
             .pairs
             .iter()
-            .filter(|((w, t), (d, at))| *t == FormId::PLAYER_REF && *w != FormId::PLAYER_REF && d.band == Band::Detected && now - at <= 1.0)
+            .filter(|((w, t), (d, at))| *t == suspect && *w != suspect && *w != FormId::PLAYER_REF && d.band == Band::Detected && now - at <= 1.0)
             .map(|((w, _), _)| *w)
             .chain(planted)
             .filter(|&w| {
@@ -847,6 +851,27 @@ impl Game<'_> {
             self.witnessed(Kind::Theft, &o);
         }
         count
+    }
+
+    /// Resolve a guest's vehicle theft in the shared world. Player karma, crime
+    /// counts, disguise and the player-specific witness scripts belong to the host.
+    pub fn guest_stole_vehicle(&mut self, thief: FormId, owner: FormId) -> usize {
+        let o = Ownership { owner, rank: None, from_cell: false };
+        if owner.0 == 0 || thief.0 == 0 || thief == FormId::PLAYER_REF || self.counts_as_owner(thief, &o) {
+            return 0;
+        }
+        let seen_by = self.crime_witnesses_of(thief);
+        let tracks = !self.is_faction(owner) || self.faction_flags(owner) & faction_flags::TRACK_CRIME != 0;
+        if tracks && !self.tweaks.stealing_no_alarm {
+            for &w in &seen_by {
+                if self.speaks_for(w, &o) && self.start_combat(w, thief) {
+                    if let Some(topic) = Kind::Theft.topic() {
+                        self.detection_bark(w, Some(thief), topic);
+                    }
+                }
+            }
+        }
+        seen_by.len()
     }
 
     /// Non-inventory theft uses ordinary alarms without an inventory item to reclaim.

@@ -439,6 +439,25 @@ fn reference_peer_ownership_clears_with_the_vanilla_owner() {
 }
 
 #[test]
+fn guest_vehicle_theft_uses_the_guests_witnesses_and_leaves_host_karma_alone() {
+    let f = fixture();
+    let mut g = game(&f);
+    let guest = FormId(STRANGER_REF);
+    let owner = FormId(SHOPKEEPER);
+    let witness = FormId(SHOPKEEPER_REF);
+    g.coop_actors.insert(guest, "B".into());
+    sees(&mut g, SHOPKEEPER_REF);
+    assert_eq!(g.guest_stole_vehicle(guest, owner), 0);
+    let pair = g.detection.pairs.remove(&(witness, FormId::PLAYER_REF)).unwrap();
+    g.detection.pairs.insert((witness, guest), pair);
+    assert_eq!(g.guest_stole_vehicle(guest, owner), 1);
+    assert_eq!(g.combat_target_of(witness), Some(guest));
+    assert_eq!(karma(&mut g), 0.0);
+    assert_eq!(call(&mut g, GET_MINOR_CRIME_COUNT, Some(SHOPKEEPER), &[]), 0.0);
+    assert!(!g.would_attack(witness, FormId::PLAYER_REF));
+}
+
+#[test]
 fn object_theft_uses_item_karma_and_reports_detecting_witnesses() {
     let f = fixture();
     let mut g = game(&f);

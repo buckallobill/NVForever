@@ -2218,7 +2218,7 @@ fn handle_host_coop_messages(
                             actor_p.sim.as_deref_mut(),
                         ) {
                             nvf_play::script::with_world(rt, sim, |rt| {
-                                rt.game.player_stole_from_owner(FormId(victim), &v.label)
+                                rt.game.guest_stole_vehicle(FormId(guest_actor), FormId(victim))
                             })
                         } else {
                             0
