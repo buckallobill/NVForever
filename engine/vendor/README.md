@@ -509,6 +509,14 @@ colour, prepass and shadow queues during their first draw. Specialization still
 runs. Each queue discards pending pairs that have left its view. Remove this
 change when the renderer supports deferring a group of draws independently.
 
+First frame of a morphed mesh ([design]), in `src/render/morph.rs`, marked `NVForever first
+morph frame`: `extract_morphs` keeps the mesh of each entity beside its weights and
+`prepare_morph_descriptors` reads it there. It asked `RenderMeshInstances`, which holds a mesh
+that came into view only later in the same frame, so such a mesh was written without a
+descriptor and drawn with no morph at all until it was next extracted. nvforever
+`surface_draw`'s test `a_shape_is_there_in_the_first_picture_back_in_view` guards it. Drop
+this when upstream prepares the descriptor in the frame the mesh comes into view.
+
 Another change (#5340), in `src/material.rs`, marked `NVForever moving transparent sort`:
 `queue_material_meshes` takes the sort centre of every retained transparent and
 transmissive item again each frame from its mesh's current transform

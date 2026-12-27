@@ -1370,6 +1370,79 @@ mod tests {
         assert!(object.waiting.is_empty());
     }
 
+    /// A part that shows its shape by weights (a horse's gear, a face) and comes back into view:
+    /// the renderer has its weights ready in that same frame, not from the next one on.
+    #[test]
+    fn a_shape_is_there_in_the_first_picture_back_in_view() {
+        use bevy::asset::RenderAssetUsages;
+        use bevy::mesh::morph::MorphAttributes;
+        use bevy::mesh::{BaseMeshPipelineKey, MeshVertexBufferLayouts, PrimitiveTopology};
+        use bevy::pbr::{extract_morphs, prepare_morph_descriptors, MorphIndices, MorphUniforms};
+        use bevy::render::mesh::allocator::{allocate_and_free_meshes, MeshAllocator, MeshAllocatorSettings};
+        use bevy::render::mesh::{RenderMesh, RenderMeshBufferInfo};
+        use bevy::render::render_asset::{ExtractedAssets, RenderAssets};
+        use bevy::render::renderer::{RenderAdapter, RenderQueue};
+        use bevy::render::sync_world::MainEntity;
+        use bevy::render::MainWorld;
+        use bevy::tasks::block_on;
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::NOOP,
+            flags: default(),
+            memory_budget_thresholds: default(),
+            display: None,
+            backend_options: wgpu::BackendOptions { noop: wgpu::NoopBackendOptions { enable: true, ..default() }, ..default() },
+        });
+        let adapter = block_on(instance.request_adapter(&default())).expect("adapter");
+        let (device, queue) = block_on(adapter.request_device(&default())).expect("device");
+        let mut render = World::new();
+        render.insert_resource(RenderDevice::from(device));
+        render.insert_resource(RenderQueue::new(queue));
+        render.insert_resource(RenderAdapter::new(adapter));
+        render.init_resource::<MeshAllocatorSettings>();
+        render.init_resource::<MeshAllocator>();
+        render.init_resource::<MeshVertexBufferLayouts>();
+        render.init_resource::<MorphIndices>();
+        render.init_resource::<MorphUniforms>();
+        assert!(matches!(render.resource::<MorphIndices>(), MorphIndices::Storage { .. }));
+
+        let mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0_f32; 3]; 3])
+            .with_morph_targets(vec![MorphAttributes::default(); 3]);
+        let handle = Assets::<Mesh>::default().add(mesh.clone());
+        let layout = mesh.get_mesh_vertex_buffer_layout(&mut render.resource_mut::<MeshVertexBufferLayouts>());
+        let mut drawn = RenderAssets::<RenderMesh>::default();
+        drawn.insert(handle.id(), RenderMesh { vertex_count: 3, aabb_center: Vec3::ZERO, buffer_info: RenderMeshBufferInfo::NonIndexed, key_bits: BaseMeshPipelineKey::MORPH_TARGETS, layout });
+        render.insert_resource(drawn);
+        let mut new = ExtractedAssets::<RenderMesh>::default();
+        new.extracted.push((handle.id(), mesh));
+        new.added.insert(handle.id());
+        render.insert_resource(new);
+        render.run_system_once(allocate_and_free_meshes).expect("system");
+
+        let mut main = MainWorld::default();
+        let part = main.spawn((Mesh3d(handle), MeshMorphWeights::Value { weights: vec![0.0] }, ViewVisibility::HIDDEN)).id();
+        render.insert_resource(main);
+
+        // What the renderer has for the part after a frame: the weight it is drawn with.
+        let frame = |render: &mut World, seen: ViewVisibility, weight: f32| {
+            let mut main = render.resource_mut::<MainWorld>();
+            main.entity_mut(part).insert((seen, MeshMorphWeights::Value { weights: vec![weight] }));
+            render.run_system_once(extract_morphs).expect("system");
+            render.run_system_once(prepare_morph_descriptors).expect("system");
+            let index = render.resource::<MorphIndices>().morph_descriptor_index(MainEntity::from(part))?;
+            let uniforms = render.resource::<MorphUniforms>();
+            let descriptor = uniforms.descriptors_buffer.as_ref()?.values()[index.0 as usize];
+            assert_eq!((descriptor.weight_count, descriptor.vertex_count), (1, 3));
+            Some(uniforms.current_buffer.values()[descriptor.current_weights_offset as usize])
+        };
+        assert_eq!(frame(&mut render, ViewVisibility::HIDDEN, 1.0), None);
+        assert_eq!(frame(&mut render, ViewVisibility::VISIBLE, 1.0), Some(1.0), "the first time in view");
+        assert_eq!(frame(&mut render, ViewVisibility::VISIBLE, 0.75), Some(0.75));
+        assert_eq!(frame(&mut render, ViewVisibility::HIDDEN, 0.5), None);
+        assert_eq!(frame(&mut render, ViewVisibility::VISIBLE, 0.25), Some(0.25), "back in view");
+    }
+
     #[test]
     fn a_door_hit_while_open_is_marked_where_it_was_hit_and_the_mark_turns_with_it() {
         let on_door = Vec3::new(0.3, 0.3, 0.0);
