@@ -406,6 +406,12 @@ fn apply_fixes(st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Op
     for f in fixes {
         match *f {
             Fix::Container { base, .. } | Fix::Player { base, .. } | Fix::PlayerGroup { base, .. } if is_clone_alias(FormId(base)) => continue,
+            Fix::RestoreGroup { reference, base, worn, delta } => {
+                restore_units(sim, reference, base, worn, delta);
+                if !touched.contains(&reference) {
+                    touched.push(reference);
+                }
+            }
             Fix::Container { reference, base, to } => {
                 let (rf, b) = (FormId(reference), FormId(base));
                 let have = sim.world.item_count(rf, b).unwrap_or(0);
@@ -478,24 +484,29 @@ fn guest_asks(st: &mut State, sim: &mut nvf_play::sim::SimState, reference: u32)
     st.guest.frame_groups(reference, &local, &groups)
 }
 
+/// Reverse one local transfer, including any extras the wire does not name.
+fn restore_units(sim: &mut nvf_play::sim::SimState, reference: u32, base: u32, worn: Worn, delta: i32) {
+    let (container, player) = (FormId(reference), FormId::PLAYER_REF);
+    let (from, to) = if delta > 0 { (container, player) } else { (player, container) };
+    if sim.world.inventory_mut(to).is_err() { return }
+    let Ok(inv) = sim.world.inventory_mut(from) else { return };
+    let units = take_units(inv, FormId(base), worn, delta.abs());
+    sim.world.prune_equip_locks(from);
+    if let Ok(dest) = sim.world.inventory_mut(to) {
+        for (extra, count) in units {
+            dest.add_extra(FormId(base), count, Extra { equipped: false, ..extra });
+        }
+    }
+}
+
 /// A refused container is still the player's own local copy. Undo each menu
 /// transfer with the same row selection, keeping extras on the moving units.
 fn undo_refused(st: &mut State, sim: &mut nvf_play::sim::SimState, active: Option<&mut ActiveMenu>, reference: u32) {
     let changes = st.guest.refused_edits(reference, || local_groups(&mut sim.world, reference));
     if changes.is_empty() { return }
-    let (container, player) = (FormId(reference), FormId::PLAYER_REF);
+    let container = FormId(reference);
     for (base, worn, delta) in changes {
-        let (from, to) = if delta > 0 { (container, player) } else { (player, container) };
-        // Pick::row(None, ...) accepts any condition. Here None must mean plain.
-        if sim.world.inventory_mut(to).is_err() { continue }
-        let Ok(inv) = sim.world.inventory_mut(from) else { continue };
-        let units = take_units(inv, FormId(base), worn, delta.abs());
-        sim.world.prune_equip_locks(from);
-        if let Ok(dest) = sim.world.inventory_mut(to) {
-            for (extra, count) in units {
-                dest.add_extra(FormId(base), count, Extra { equipped: false, ..extra });
-            }
-        }
+        restore_units(sim, reference, base, worn, delta);
     }
     // A unit used up meanwhile is not looked for again.
     st.guest.wrote(reference, &local_items(&mut sim.world, reference));
@@ -1000,6 +1011,36 @@ mod tests {
         st.reset();
         assert!(!st.watching(0x10), "a stream that starts again forgets the views");
         assert_eq!(counts(&st), (0, 0));
+    }
+
+    #[test]
+    fn an_exchange_before_refusal_restores_the_actual_units_once_even_after_close() {
+        for closed in [false, true] {
+            let mut sim = host_world();
+            sim.forms.upsert_runtime_base(base(FormId::PLAYER_BASE.0, b"NPC_",
+                BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })));
+            let mut st = State::default();
+            st.guest.set_early_groups(true);
+            let (player, can, item) = (FormId::PLAYER_REF, FormId(CAN), FormId(STIMPAK));
+            let extra = Extra { condition: Some(0.3), mods: 2, magazine: Some(7), ..Default::default() };
+            sim.world.add_item_extra(player, item, 1, extra).unwrap();
+            let before = local_groups(&mut sim.world, CAN);
+            guest_reads(&mut st, &mut sim, Some(CAN));
+            assert_eq!(sim.world.transfer(can, player, item, 1).unwrap(), 1);
+            let pick = fnv_sim::inventory::Pick::row(extra.condition, extra.mods);
+            assert_eq!(sim.world.transfer_at(player, can, item, 1, pick).unwrap(), 1);
+            let asks = guest_reads(&mut st, &mut sim, (!closed).then_some(CAN));
+            let Loot::RequestGroups { moves, .. } = &asks[0] else { panic!() };
+            assert_eq!(moves.len(), 2);
+            guest_hears(&mut st, &mut sim, None, &Loot::Refused { reference: CAN });
+            for &(base, _, n) in moves {
+                guest_hears(&mut st, &mut sim, None, &Loot::Result { reference: CAN, moves: vec![(base, n, 0)] });
+            }
+            undo_refused(&mut st, &mut sim, None, CAN);
+            assert_eq!(local_groups(&mut sim.world, CAN), before);
+            assert_eq!(sim.world.inspect_inventory(player).unwrap().groups().collect::<Vec<_>>(), [(item, extra, 1)]);
+            assert_eq!(st.guest.knows(CAN), !closed);
+        }
     }
 
     #[test]

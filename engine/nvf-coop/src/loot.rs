@@ -607,6 +607,8 @@ pub enum Fix {
     Player { base: u32, delta: i32 },
     /// The same for units that are so worn.
     PlayerGroup { base: u32, worn: Worn, delta: i32 },
+    /// A named move made before a refused open. Move the original units back locally.
+    RestoreGroup { reference: u32, base: u32, worn: Worn, delta: i32 },
 }
 
 /// What a guest keeps of one container it looks at.
@@ -632,6 +634,8 @@ struct Seen {
     asked: VecDeque<(u32, Option<Worn>, i32)>,
     /// Unanswered moves from earlier visits. Only the player's corrections survive a reopen.
     prior: VecDeque<(u32, Option<Worn>, i32)>,
+    /// Leading answers still due for moves already undone on Refused.
+    restored: usize,
     /// The menu is closed: kept until every ask is answered.
     closed: bool,
     /// The host refused this open: keep the guest's local copy intact and read-only.
@@ -643,6 +647,9 @@ struct Seen {
 #[derive(Default)]
 pub struct Guest {
     early_groups: bool,
+    /// In wire order, how many moves preceded each outstanding open's reply.
+    /// Even a visit closed without moving anything can still receive Refused.
+    opening: BTreeMap<u32, VecDeque<usize>>,
     seen: BTreeMap<u32, Seen>,
 }
 
@@ -700,8 +707,10 @@ impl Guest {
 
     /// The menu of `reference` opened here, its copy holding `copy`: the message to send.
     pub fn open(&mut self, reference: u32, copy: BTreeMap<u32, i32>) -> Loot {
+        self.opening.entry(reference).or_default().push_back(0);
         let mut next = Seen { copy, ..Seen::default() };
         if let Some(old) = self.seen.remove(&reference) {
+            next.restored = old.restored;
             next.prior = old.prior;
             next.prior.extend(old.asked);
         }
@@ -724,6 +733,7 @@ impl Guest {
     /// Everything forgotten (the session ended, or the host's stream started again).
     pub fn clear(&mut self) {
         self.seen.clear();
+        self.opening.clear();
         self.early_groups = false;
     }
 
@@ -765,6 +775,9 @@ impl Guest {
         }
         let moves = if named { Vec::new() } else { steps(changes(&s.copy, copy)) };
         s.copy = copy.clone();
+        if let Some(n) = self.opening.get_mut(&reference).and_then(|q| q.back_mut()) {
+            *n += moves.len() + exact.len();
+        }
         s.asked.extend(moves.iter().map(|&(base, d)| (base, None, d)));
         s.asked.extend(exact.iter().map(|&(base, worn, d)| (base, Some(worn), d)));
         for (base, d) in moves.iter().copied().chain(exact.iter().map(|&(base, _, d)| (base, d))) {
@@ -840,6 +853,17 @@ impl Guest {
         }
     }
 
+    /// The first complete stock or refusal answers one open, oldest visit first.
+    fn answered_open(&mut self, reference: u32) -> (usize, bool) {
+        let Some(q) = self.opening.get_mut(&reference) else { return (0, false) };
+        let n = q.pop_front().unwrap_or(0);
+        let previous = !q.is_empty();
+        if !previous {
+            self.opening.remove(&reference);
+        }
+        (n, previous)
+    }
+
     /// A message from the host: what the guest's copies must do.
     pub fn hear(&mut self, l: &Loot) -> Vec<Fix> {
         match l {
@@ -854,6 +878,9 @@ impl Guest {
                 Vec::new()
             }
             Loot::Stock { reference, last, items } => {
+                if *last {
+                    self.answered_open(*reference);
+                }
                 let Some(s) = self.seen.get_mut(reference).filter(|s| !s.closed && !s.refused) else { return Vec::new() };
                 for &(base, n) in items {
                     *s.building.entry(base).or_insert(0) += n.max(0);
@@ -877,9 +904,34 @@ impl Guest {
                 s.settle(*reference)
             }
             Loot::Refused { reference } => {
-                let Some(s) = self.seen.get_mut(reference).filter(|s| !s.closed) else { return Vec::new() };
-                s.refused = true;
+                let (n, previous) = self.answered_open(*reference);
+                let Some(s) = self.seen.get_mut(reference) else { return Vec::new() };
+                // A refusal belongs to one visit. A later open may already be in flight.
+                s.host = None;
                 s.building.clear();
+                s.building_groups.clear();
+                s.host_groups.clear();
+                s.exact = false;
+                s.refused = !previous;
+                let queue = if previous { &s.prior } else { &s.asked };
+                if n > 0 && queue.len() >= n && queue.iter().take(n).all(|a| a.1.is_some()) {
+                    // The host will reject every move from this visit. Undo the net
+                    // transfers now, including opposite moves split over several results.
+                    let mut net = Groups::new();
+                    for &(base, worn, delta) in queue.iter().take(n) {
+                        if let Some(worn) = worn {
+                            *net.entry((base, worn)).or_default() += delta;
+                        }
+                    }
+                    s.restored = n;
+                    if !previous {
+                        s.pending.clear();
+                    }
+                    return net.into_iter().filter(|(_, d)| *d != 0).map(|((base, worn), delta)| {
+                        Fix::RestoreGroup { reference: *reference, base, worn, delta }
+                    }).collect();
+                }
+                if previous || s.closed { return Vec::new() }
                 // Keep the guest's intact pre-open local inventory (copy - pending) as the
                 // read-only baseline so any in-flight request the host refuses settles back
                 // to it without wiping the container.
@@ -904,6 +956,10 @@ impl Guest {
                     let queue = if previous { &mut s.prior } else { &mut s.asked };
                     let Some(i) = queue.iter().position(|a| a.0 == base && a.2 == asked) else { continue };
                     let worn = queue.remove(i).and_then(|a| a.1);
+                    if s.restored != 0 {
+                        s.restored -= 1;
+                        continue;
+                    }
                     if asked != applied {
                         let delta = asked - applied;
                         fixes.push(worn.map_or(Fix::Player { base, delta }, |worn| Fix::PlayerGroup { base, worn, delta }));
@@ -1395,6 +1451,38 @@ mod tests {
         assert!(!g.knows(SAFE));
     }
 
+    #[test]
+    fn a_late_refused_open_does_not_silence_the_next_visit() {
+        for moved in [false, true] {
+            let mut g = Guest::default();
+            g.set_early_groups(true);
+            let worn = Worn::new(Some(0.4), 1);
+            let one = Groups::from([((PISTOL, worn), 1)]);
+            g.open(SAFE, counts(&one));
+            g.wrote_groups(SAFE, one.clone());
+            if moved {
+                assert_eq!(g.frame_groups(SAFE, &BTreeMap::new(), &Groups::new()).len(), 1);
+            }
+            g.close(SAFE);
+            g.open(SAFE, BTreeMap::new());
+            let fixes = g.hear(&Loot::Refused { reference: SAFE });
+            if moved {
+                assert_eq!(fixes, [Fix::RestoreGroup { reference: SAFE, base: PISTOL, worn, delta: -1 }]);
+                assert!(g.hear(&Loot::Result { reference: SAFE, moves: vec![(PISTOL, -1, 0)] }).is_empty());
+            } else {
+                assert!(fixes.is_empty());
+            }
+            g.hear(&Loot::Stock { reference: SAFE, last: true, items: vec![(PISTOL, 1)] });
+            g.hear(&Loot::Groups { reference: SAFE, last: true, items: vec![(PISTOL, worn, 1)] });
+            assert_eq!(g.groups(SAFE), Some(one.clone()));
+            g.wrote_groups(SAFE, one);
+            assert_eq!(g.frame_groups(SAFE, &BTreeMap::new(), &Groups::new()),
+                [Loot::RequestGroups { reference: SAFE, moves: vec![(PISTOL, worn, -1)] }]);
+            assert_eq!(g.close(SAFE), Some(Loot::Close { reference: SAFE }));
+            assert!(g.opening.is_empty());
+        }
+    }
+
     /// Take, close and open again before the host's first word: that word is from before the take.
     #[test]
     fn a_reopened_view_that_hears_the_older_stock_loses_what_was_taken_since() {
@@ -1450,7 +1538,7 @@ mod tests {
                             self.player.remove(&base);
                         }
                     }
-                    Fix::PlayerGroup { .. } => panic!("this host tells the counts alone"),
+                    Fix::PlayerGroup { .. } | Fix::RestoreGroup { .. } => panic!("this host tells the counts alone"),
                 }
             }
         }
