@@ -155,12 +155,73 @@ impl Default for DlssgFrames {
 }
 
 /// What the row asks of DLSS Frame Generation this frame, for the render world
-/// (`dlss/frame_gen.rs` `follow_request`): on when DLSS is chosen and can run
-/// ([`dlss_unavailable_reason`]), and the frames to generate.
+/// (`dlss/frame_gen.rs` `follow_request`): whether DLSS-G is to be loaded ([`dlssg_wanted`]),
+/// whether it is only held (loaded with its mode off, as in menus: no upscaler draws), and the
+/// frames to generate.
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DlssgRequest {
     pub on: bool,
+    pub held: bool,
     pub frames: u32,
+}
+
+/// `NVF_DLSSG_LIVE_LOAD=1`: DLSS-G is loaded in play as soon as it is chosen, as before #9543,
+/// to look for the cause of that freeze on a card that can run it.
+static LIVE_LOAD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("NVF_DLSSG_LIVE_LOAD").is_ok_and(|v| v.trim() == "1"));
+
+/// What stands between a DLSS choice and generated frames, for [`dlssg_wanted`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DlssgBar {
+    None,
+    /// No upscaler DLSS-G can work with draws: its mode goes off, it may stay loaded.
+    Upscaler,
+    /// Anything else (the files, the GPU, vsync): it must not be loaded.
+    Other,
+}
+
+/// Whether DLSS-G is to be loaded, and whether it is only held with its mode off (#9543).
+///
+/// Loading it in play (`slSetFeatureLoaded(true)` and a new swapchain) froze two players' games
+/// as play resumed, one of them after minutes of generated frames before it was unloaded
+/// [observed: the logs of #9543]; what is waited for there is not known. So [design]:
+/// - it is loaded only at the start of the game, for a DLSS choice saved by then; chosen later
+///   it waits for the next start ([`dlssg_waits`]). `live` (`NVF_DLSSG_LIVE_LOAD=1`) loads it
+///   at once;
+/// - the upscaler going off no longer unloads it: its mode goes off, as in every menu, so it
+///   generates again when an upscaler draws again, with nothing loaded in between.
+fn dlssg_wanted(chosen: bool, bar: DlssgBar, loaded: bool, live: bool) -> (bool, bool) {
+    if !chosen {
+        return (false, false);
+    }
+    match bar {
+        DlssgBar::None => (loaded || live, false),
+        DlssgBar::Upscaler => (loaded, loaded),
+        DlssgBar::Other => (false, false),
+    }
+}
+
+/// Why a DLSS choice that could run does not yet, in the log's words.
+const DLSSG_WAITS: &str = "it starts at the next start of the game: loading it in play can freeze the game, #9543";
+
+/// The Frame generation row's note while its DLSS choice waits for the next start.
+pub(crate) const DLSSG_WAITS_NOTE: &str = "DLSS frame generation starts the next time the game starts; no frames are generated until then.";
+
+/// Whether DLSS is chosen and could run, but was not loaded at this start ([`dlssg_wanted`]).
+fn dlssg_waits(world: &World) -> bool {
+    waits(chosen_dlss(world), || dlss_unavailable_reason(world).is_none(), crate::dlss::frame_generation_loaded(), *LIVE_LOAD)
+}
+
+fn waits(chosen: bool, can_run: impl FnOnce() -> bool, loaded: bool, live: bool) -> bool {
+    chosen && !loaded && !live && can_run()
+}
+
+fn chosen_dlss(world: &World) -> bool {
+    world.get_resource::<FrameGeneration>().is_some_and(|f| f.kind == FrameGenKind::Dlss)
+}
+
+/// The Frame generation row's note now: [`DLSSG_WAITS_NOTE`] while it is true.
+pub(crate) fn note_now(world: &World) -> Option<String> {
+    dlssg_waits(world).then(|| fnv_util::words::tr(DLSSG_WAITS_NOTE).to_string())
 }
 
 /// Why the row's DLSS choice cannot run now, in the settings page's words: the loader's reason
@@ -174,14 +235,33 @@ pub struct DlssgRequest {
 pub fn dlss_unavailable_reason(world: &World) -> Option<&'static str> {
     if let Some(why) = crate::dlss::frame_generation_unavailable(|| crate::settings::dlss_download_offered(world)) {
         Some(why)
-    } else if crate::upscaler::effective(world).sgsr2().is_some() || crate::upscaler::effective(world).bilinear().is_some() {
-        Some("Needs FSR 3.1 or DLSS")
-    } else if !crate::upscaler::temporal_active(world) {
-        Some("Needs an upscaler")
+    } else if let Some(why) = dlssg_upscaler_reason(world) {
+        Some(why)
     } else if world.resource::<crate::frame_pace::FramePace>().sync == crate::frame_pace::DisplaySync::Vsync {
         Some("Needs vsync off")
     } else {
         None
+    }
+}
+
+/// Why DLSS-G cannot work with what draws the world now: it takes an upscaler's depth and motion.
+fn dlssg_upscaler_reason(world: &World) -> Option<&'static str> {
+    let effective = crate::upscaler::effective(world);
+    if effective.sgsr2().is_some() || effective.bilinear().is_some() {
+        Some("Needs FSR 3.1 or DLSS")
+    } else if !effective.is_temporal() {
+        Some("Needs an upscaler")
+    } else {
+        None
+    }
+}
+
+/// [`dlss_unavailable_reason`] for [`dlssg_wanted`]. Vertical sync bars DLSS-G whatever draws.
+fn dlssg_bar(world: &World) -> DlssgBar {
+    match dlss_unavailable_reason(world) {
+        None => DlssgBar::None,
+        Some(why) if dlssg_upscaler_reason(world) == Some(why) && world.resource::<crate::frame_pace::FramePace>().sync != crate::frame_pace::DisplaySync::Vsync => DlssgBar::Upscaler,
+        Some(_) => DlssgBar::Other,
     }
 }
 
@@ -287,7 +367,10 @@ impl Plugin for FrameGenPlugin {
             .add_systems(Render, render_stall.in_set(RenderSystems::PrepareResources).after(prepare_windows))
             .add_systems(Core3d, prepare_pass.in_set(Core3dSystems::EarlyPostProcess).after(crate::fsr::fsr_pass).after(crate::dlss::dlss_pass))
             .add_systems(Core3d, capture_hudless.after(Core3dSystems::PostProcess).before(ui_pass))
-            .add_systems(Core3d, generate.after(ui_pass).before(upscaling))
+            .init_resource::<crate::fg_ui_layer::ToolLayer>()
+            .add_systems(Core3d, crate::fg_ui_layer::tool_systems())
+            // After an open tool's panel too: it is part of the frame's UI (#8789).
+            .add_systems(Core3d, generate.after(ui_pass).after(crate::fg_ui_layer::draw_tools).before(upscaling))
             .init_resource::<Blit>()
             .init_resource::<Presenters>()
             .add_systems(
@@ -378,10 +461,14 @@ fn add_switch_systems(app: &mut App) {
 
 /// DLSS Frame Generation's request for the render world, before the frame pacing: with Variable
 /// refresh, the window's present mode follows it (`frame_pace::apply_vsync`), so the swapchain
-/// DLSS-G's load makes in this frame's extraction is already made with vsync off.
+/// DLSS-G's load makes in this frame's extraction is already made with vsync off. DLSS-G is
+/// loaded or unloaded only in an extraction, while this world waits, so whether it is loaded
+/// does not change under this system.
 fn request_dlssg(world: &mut World) {
+    let (on, held) = dlssg_wanted(chosen_dlss(world), dlssg_bar(world), crate::dlss::frame_generation_loaded(), *LIVE_LOAD);
     let request = DlssgRequest {
-        on: world.resource::<FrameGeneration>().kind == FrameGenKind::Dlss && dlss_unavailable_reason(world).is_none(),
+        on,
+        held,
         // At most what the GPU allows once it is known (`DLSSGState::numFramesToGenerateMax`).
         frames: world.resource::<DlssgFrames>().0.clamp(1, match crate::dlss::frame_generation_max() {
             0 => 3,
@@ -423,12 +510,17 @@ fn follow_switch(world: &mut World) {
 /// What [`log_switch`] last said: the choice, why it cannot run, the refresh rate.
 type SwitchState = (FrameGenKind, Option<&'static str>, Option<u32>);
 
+/// What [`log_switch`] says of a DLSS choice that could run but waits for the next start.
+fn dlss_waits_line() -> String {
+    format!("frame generation: DLSS chosen: {DLSSG_WAITS}")
+}
+
 fn log_switch(world: &World, mut said: Local<Option<SwitchState>>) {
     let kind = world.resource::<FrameGeneration>().kind;
     let reason = match kind {
         FrameGenKind::Off => None,
         FrameGenKind::Fsr => unavailable_reason(world),
-        FrameGenKind::Dlss => dlss_unavailable_reason(world),
+        FrameGenKind::Dlss => dlss_unavailable_reason(world).or_else(|| dlssg_waits(world).then_some(DLSSG_WAITS)),
     };
     let refresh = world.resource::<crate::frame_pace::Refresh>().millihertz;
     let now = (kind, reason, refresh);
@@ -439,6 +531,7 @@ fn log_switch(world: &World, mut said: Local<Option<SwitchState>>) {
     *said = Some(now);
     let on = kind == FrameGenKind::Fsr;
     match (kind, reason) {
+        (FrameGenKind::Dlss, Some(DLSSG_WAITS)) => return info!("{}", dlss_waits_line()),
         (FrameGenKind::Dlss, Some(why)) => return warn!("frame generation: DLSS chosen but not running ({why})"),
         (FrameGenKind::Dlss, None) => {
             return info!("frame generation: DLSS Frame Generation (NVIDIA, through Streamline; the generated frames per real frame on the Generated frames row; latency reduction on)")
@@ -648,6 +741,11 @@ pub(crate) struct PreparedFrameGen {
 }
 
 impl PreparedFrameGen {
+    /// This frame goes through the passes and has a UI layer to fill.
+    pub(crate) fn wants_ui_layer(&self) -> bool {
+        self.playing && self.ui_layer.is_some() && self.prepared.load(Ordering::Relaxed)
+    }
+
     fn new(renderer: &(OpticalFlowContext, FrameInterpolationContext), device: &wgpu::Device, queue: &wgpu::Queue, render_size: UVec2, output_size: UVec2, playing: bool) -> Self {
         let texture = |label, usage| frame_texture(device, output_size, label, usage);
         use wgpu::TextureUsages as U;
@@ -835,7 +933,7 @@ fn generate(
     // The UI alone, for a frame that gets a generated one; it must match the main texture,
     // which the UI's pipelines are made for.
     let ui_layer = fg.ui_layer.as_ref().filter(|(layer, _)| !reset && layer.format() == main.format() && layer.size() == main.size()).and_then(|(_, view)| {
-        match crate::fg_ui_layer::draw(world, ui, camera, &mut ctx, view) {
+        match crate::fg_ui_layer::draw(world, ui, camera, target, &mut ctx, view) {
             Ok(()) => Some(view),
             Err(why) => {
                 if !fg.ui_said.swap(true, Ordering::Relaxed) {
@@ -1561,6 +1659,33 @@ mod tests {
         app.world_mut().resource_mut::<DlssgFrames>().0 = 2;
         app.update();
         assert_eq!(app.world().resource::<Seen>().0, 2, "the frame pacing sees this frame's request");
+    }
+
+    /// #9543: DLSS-G is loaded in play only with the comparison aid; the upscaler going off
+    /// keeps it loaded with its mode off, anything else unloads it.
+    #[test]
+    fn dlssg_is_not_loaded_in_play() {
+        use DlssgBar::{None as Free, Other, Upscaler};
+        for live in [false, true] {
+            assert_eq!(dlssg_wanted(true, Free, true, live), (true, false), "loaded at the start: runs");
+            assert_eq!(dlssg_wanted(true, Upscaler, true, live), (true, true), "the upscaler off: held, not unloaded");
+            assert_eq!(dlssg_wanted(true, Other, true, live), (false, false), "Vertical sync: unloaded");
+            assert_eq!(dlssg_wanted(false, Free, true, live), (false, false), "the row off: unloaded");
+            assert_eq!(dlssg_wanted(true, Upscaler, false, live), (false, false), "nothing to hold");
+        }
+        assert_eq!(dlssg_wanted(true, Free, false, false), (false, false), "chosen in play: not loaded");
+        assert_eq!(dlssg_wanted(true, Free, false, true), (true, false), "the aid loads it at once");
+    }
+
+    /// The row says so exactly while the choice waits for the next start.
+    #[test]
+    fn a_dlss_choice_made_in_play_waits_for_the_next_start() {
+        assert!(waits(true, || true, false, false));
+        assert!(!waits(true, || true, true, false), "loaded at the start");
+        assert!(!waits(true, || true, false, true), "the aid loads it at once");
+        assert!(!waits(true, || false, false, false), "it cannot run: the row gives that reason");
+        assert!(!waits(false, || true, false, false), "not chosen");
+        assert!(DLSSG_WAITS_NOTE.chars().count() <= 200);
     }
 
     #[test]

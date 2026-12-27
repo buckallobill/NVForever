@@ -458,7 +458,8 @@ whose file is still being read waits for it, so two asked 70 ms apart can start 
 (`nvf_play::sfx`). Leaving the dump does not start the wait again; a new
 hacking game starts without it. Keys (one move a press) and the menu's rows are not held
 here; every menu's hover sound, these included, is held to the same 70 ms by `nvf_play::ui_sounds`
-(audio.md §12.2, #8383) [design], so only keys pressed faster than that lose a sound.
+(audio.md §12.2, #8383; 92.9 ms on Linux, where a sweep's sounds, asked for every 70 ms,
+then come every 140 ms, #8618) [design], so only keys pressed faster than that lose a sound.
 Without it a sweep started a copy every frame the pointer reached another character, a
 run of pops at the frame rate. Check: `NVF_PLAY_TEST_TERMINAL=…,point:<index>,…` and the
 exit line "terminal hover: P changed points, F focus sounds, S suppressed" (smoke

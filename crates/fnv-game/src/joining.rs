@@ -188,7 +188,7 @@ impl Game<'_> {
         let a = self.awareness.actors.entry(actor).or_default();
         a.alarm(about, at, 0.0, Cause::Ally, now, &t);
         if fight && !detects {
-            let change = a.join(actor, about, at, now);
+            let change = a.join(actor, about, at, Cause::Ally, now);
             self.note_change(change);
         }
     }

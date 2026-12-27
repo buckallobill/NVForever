@@ -29,6 +29,7 @@ use crate::nav::NavState;
 use crate::npc_diagonal::NpcDiagonalSettings;
 use crate::perf_overlay::{FpsCounter, Low};
 use crate::player_body::PlayerBody;
+use crate::room_beam::INTERIOR_BEAMS_CHOICES;
 use crate::sky::SkyState;
 use crate::ssao::{AoLevel, AO_CHOICES};
 use crate::upscaler::{DlssModel, UpscaleQuality, Upscaler, UpscalerChoice};
@@ -40,6 +41,8 @@ use bevy::prelude::*;
 use nvf_play::pause::GROUP_MENUS;
 use nvf_play::settings::{add_choice_list, add_setting, choice_index, ChoiceList, Setting, Slider};
 
+#[cfg(test)]
+mod default_menu;
 mod motion_budget;
 mod shader_budget;
 
@@ -174,7 +177,7 @@ pub fn register(app: &mut App) {
                 key: "weapon-inertia",
                 group: GROUP_PICTURE,
                 label: "Weapon Inertia",
-                note: "On: in first person the arms and weapon lag behind turns and steps, bob, dip, breathe and recoil, heavier weapons more. Off: they stay still.",
+                note: "On: in first person the arms and weapon lag behind turns and steps, bob, dip, breathe and recoil, heavier weapons more. Off: they only bob with your steps.",
                 switches: "--weapon-sway --no-weapon-sway",
                 get: |w| w.resource::<PlayerBody>().weapon_sway,
                 set: |w, on| w.resource_mut::<PlayerBody>().weapon_sway = on,
@@ -323,7 +326,7 @@ fn register_picture_rows(app: &mut App) {
                 key: "sun-shadows",
                 group: GROUP_PICTURE,
                 label: "Sun shadows",
-                note: "The sun's shadows: Off, Performance (cheaper outdoors; moving shadows update at half the frame rate) or Quality. The original casts none from the world.",
+                note: "The sun's shadows: Off, Performance (cheaper outdoors; far moving shadows update less often) or Quality. The original casts none from the world.",
                 // `--shadow-distance` as the note named it ("out to"), not a part of it: kept so a
                 // test run's switches keep the row as before [design].
                 switches: "--shadow-distance, --sun-shadows, --no-sun-shadows",
@@ -1744,6 +1747,8 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
         );
         nvf_play::settings::set_choice_labels(app, FRAME_GENERATION_KEY, |_, name| fnv_util::words::tr_str(name).to_string());
         nvf_play::settings::set_choice_unavailable(app, FRAME_GENERATION_KEY, frame_generation_unavailable);
+        // A DLSS choice made in play waits for the next start (#9543).
+        nvf_play::settings::set_note_now(app, FRAME_GENERATION_KEY, crate::frame_gen::note_now);
         add_choice_list(
             app,
             Setting { key: FRAMES_KEY, group: GROUP_GRAPHICS, label: "Generated frames", note: FRAMES_NOTE, switches: "", get: |_| false, set: |_, _| {}, slider: None },
@@ -1829,6 +1834,19 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
         let g = w.get_resource::<Graphics>();
         cloud_height_status(g.is_some_and(|g| g.volumetric_clouds), g.is_some_and(|g| g.physical_pbr), nvf_assets::authored::physical_pbr())
     });
+    add_choice_list(
+        app,
+        Setting {
+            key: "interior-beams", group: GROUP_GRAPHICS, label: "Interior light beams (experimental)",
+            note: "Daylight through windows shows as soft beams in the air indoors, in place of the flat ray cards. Not in the original.",
+            switches: "--graphics-only", get: |_| false, set: |_, _| {}, slider: None,
+        },
+        ChoiceList {
+            names: |_| INTERIOR_BEAMS_CHOICES.map(str::to_owned).into(),
+            chosen: interior_beams_chosen, pick: take_interior_beams,
+            save: interior_beams_chosen, load: take_interior_beams, ask_keep: false,
+        },
+    );
     let switches: [Switch; 29] = [
         (
             "fine-shadows",
@@ -2582,6 +2600,26 @@ fn take_ao(world: &mut World, text: &str) -> bool {
     true
 }
 
+/// The Interior light beams row's choice: High or Off ([`INTERIOR_BEAMS_CHOICES`];
+/// `Graphics::interior_beams`, #4698).
+fn interior_beams_chosen(world: &World) -> String {
+    let [off, high] = INTERIOR_BEAMS_CHOICES;
+    if world.resource::<Graphics>().interior_beams { high } else { off }.into()
+}
+
+/// Take the Interior light beams row's choice by its name ([`INTERIOR_BEAMS_CHOICES`]), in any
+/// case; another name is refused.
+fn take_interior_beams(world: &mut World, text: &str) -> bool {
+    let [off, high] = INTERIOR_BEAMS_CHOICES;
+    let want = match text.trim() {
+        text if text.eq_ignore_ascii_case(high) => true,
+        text if text.eq_ignore_ascii_case(off) => false,
+        _ => return false,
+    };
+    world.resource_mut::<Graphics>().interior_beams = want;
+    true
+}
+
 /// The Volumetric clouds row's key and note (volumetric_clouds.rs `CloudLevel`).
 const CLOUDS_KEY: &str = "volumetric-clouds";
 const CLOUDS_NOTE: &str = "The weather's clouds drawn with depth and lit by the sun: Off, or Performance, Normal or High. A prototype. Not in the original.";
@@ -2637,6 +2675,9 @@ fn register_pipeline_waits(app: &mut App) {
         "terrain-height-blend", "terrain-anti-tiling", "terrain-parallax", "cloud-shadows", "terrain-shadows", "heat-haze", CLOUDS_KEY, VOLUMETRIC_LIGHT_KEY, MESH_BLEND_KEY, "distant-lights",
         // ALC shadows' first point and spot light shadow views specialize their passes.
         "light-shadows",
+        // Interior light beams' High keeps the world views HDR (graphics.rs), a bit in every
+        // material pipeline's view key.
+        "interior-beams",
     ] {
         nvf_play::settings::wait_for_pipelines(app, key);
     }
@@ -4421,6 +4462,7 @@ dlss-model=Preset K
             ("distant-lights", &["--graphics", "--graphics-only"]),
             (VOLUMETRIC_LIGHT_KEY, &["--graphics-only"]),
             (VOLUMETRIC_LIGHT_STRENGTH_KEY, &[]),
+            ("interior-beams", &["--graphics-only"]),
             ("water-reflections", &["--graphics", "--graphics-only"]),
             ("water-effects", &["--graphics", "--graphics-only"]),
             ("water-mirror", &["--graphics-only"]),

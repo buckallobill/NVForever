@@ -289,12 +289,14 @@ impl Phase4aHost for PackageFiles {
 
     fn read_package_file(&self, _mod_id: &str, path: &str) -> Result<Vec<u8>, String> {
         crate::phase4a::validate_package_path(path)?;
-        let full = self.root.join(path.replace('\\', "/"));
-        let meta = std::fs::metadata(&full).map_err(|e| e.to_string())?;
-        if meta.len() > crate::phase4a::MAX_PACKAGE_FILE_BYTES as u64 {
-            return Err("file too large".into());
-        }
-        std::fs::read(&full).map_err(|e| e.to_string())
+        let normalized = path.replace('\\', "/");
+        let root = self.root.canonicalize().map_err(|e| e.to_string())?;
+        let dir = fnv_vfs::anchored::AnchoredDir::open(&root).map_err(|e| e.to_string())?;
+        let (file, meta) = dir
+            .open_relative_file(std::path::Path::new(&normalized))
+            .map_err(|e| e.to_string())?;
+        crate::files::read_bounded_handle(file, meta, crate::phase4a::MAX_PACKAGE_FILE_BYTES)
+            .map_err(|e| e.to_string())
     }
 
     fn read_cache_file(&self, mod_id: &str, name: &str) -> Result<Option<Vec<u8>>, String> {
@@ -386,5 +388,30 @@ mod tests {
         old.version = 0;
         assert!(Capture::from_bytes(&old.to_bytes().unwrap()).is_err());
         assert_ne!(digest(&1.0f32), digest(&1.000_000_1f32));
+    }
+
+    #[test]
+    fn package_files_read_uses_anchored_no_follow() {
+        let root = std::env::temp_dir().join(format!("nvf-mocap-nofollow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let pkg = root.join("pkg");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(pkg.join("assets")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(pkg.join("assets/clip.bin"), b"clip").unwrap();
+        std::fs::write(outside.join("secret.bin"), b"secret").unwrap();
+        crate::files::link_dir(&outside, &pkg.join("assets/link"));
+
+        let host = PackageFiles { root: pkg.clone(), cache: None };
+        assert_eq!(host.read_package_file("m", "assets/clip.bin").unwrap(), b"clip");
+        assert!(host.read_package_file("m", "assets/link/secret.bin").is_err());
+
+        // Canonicalized package root also works under symlinked parent paths.
+        let canon_pkg = pkg.canonicalize().unwrap();
+        let host_canon = PackageFiles { root: canon_pkg, cache: None };
+        assert_eq!(host_canon.read_package_file("m", "assets/clip.bin").unwrap(), b"clip");
+
+        let _ = std::fs::remove_dir(pkg.join("assets/link"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

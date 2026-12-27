@@ -173,6 +173,16 @@ impl<'a> Nav<'a> {
         Nav { lo, schema, ix, refs, graph, timings }
     }
 
+    /// Cut by what is solid of the obstacles' models, as the game does
+    /// (`NavGraph::fit_obstacles`); the models come from the archives
+    /// of the plugins loaded.
+    fn fit_obstacles(&mut self, w: &crate::WorldArgs) -> anyhow::Result<()> {
+        if let Some(m) = Meshes::open_for(&w.lo.data_dir, &w.schema, None, &w.lo.resolved()?)? {
+            self.graph.fit_obstacles_to_models(self.lo, self.schema, |path| fnv_collide::nif::still_parts(&m.vfs.read(path)?.ok()?, &m.schema));
+        }
+        Ok(())
+    }
+
     fn space_of_cell(&self, cell: u32) -> Option<Space> {
         let c = self.ix.cells.get(&cell)?;
         Some(match c.world {
@@ -330,8 +340,10 @@ pub fn graph_cmd(lo: &LoadOrder, schema: &Schema, only: Option<&str>) -> anyhow:
 /// of its footprint's middle over the navmesh (`Obstacle::cover`), the triangles under it
 /// and their area over its footprint's (`ObstacleCut::spread`), whether
 /// it ever cuts and whether it cuts at the start; sorted by space and reference.
-pub fn obstacles_cmd(lo: &LoadOrder, schema: &Schema, only: Option<&str>) -> anyhow::Result<Value> {
-    let nav = Nav::open(lo, schema, false);
+pub fn obstacles_cmd(lo: &LoadOrder, schema: &Schema, only: Option<&str>, w: &crate::WorldArgs) -> anyhow::Result<Value> {
+    let mut nav = Nav::open(lo, schema, false);
+    let by_bounds: BTreeMap<u32, usize> = nav.graph.obstacles.iter().map(|(&r, c)| (r, c.tris.len())).collect();
+    nav.fit_obstacles(w)?;
     let g = &nav.graph;
     let only = only.map(|s| nav.space_by_name(s)).transpose()?;
     let edid = |id: u32| fnv_world::fields::winner(lo, id).and_then(|(pi, r)| fnv_world::fields::Fields::new(r, pi, schema).ok()?.string(b"EDID"));
@@ -354,6 +366,8 @@ pub fn obstacles_cmd(lo: &LoadOrder, schema: &Schema, only: Option<&str>) -> any
                 "enable_parent": parent.map(|(r, opposite)| json!({"reference": fid(r), "edid": edid(r), "opposite": opposite})),
                 "enabled_at_start": c.enabled,
                 "triangles": c.tris.len(),
+                "triangles_by_bounds": by_bounds.get(&o.reference),
+                "triangles_closed_to_large_only": c.overhead.len(),
                 "cover": (c.cover * 1000.0).round() / 1000.0,
                 "ever_cuts": c.ever_cuts(),
                 "cuts_at_start": c.cuts_now(),
@@ -451,8 +465,9 @@ pub fn near_cmd(lo: &LoadOrder, schema: &Schema, at: &str, space: &str, radius: 
     }))
 }
 
-pub fn path_cmd(lo: &LoadOrder, schema: &Schema, ends: &Ends, opts: &PathOpts) -> anyhow::Result<Value> {
+pub fn path_cmd(lo: &LoadOrder, schema: &Schema, ends: &Ends, opts: &PathOpts, w: &crate::WorldArgs) -> anyhow::Result<Value> {
     let mut nav = Nav::open(lo, schema, true);
+    nav.fit_obstacles(w)?;
     if let Some(&o) = opts.obstacles.iter().find(|o| !nav.graph.obstacles.contains_key(o)) {
         return Err(anyhow!("{} is no obstacle on the navmesh that can be enabled or disabled", fid(o)));
     }

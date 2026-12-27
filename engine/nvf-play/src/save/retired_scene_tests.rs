@@ -89,8 +89,8 @@ fn deleted_scene_save_runs_callback_and_roundtrips_real_container_without_reviva
     assert_eq!(restored.world.deleted_base(reference), Some(alias));
     assert!(restored.world.peek(reference).is_none());
     assert_eq!(restored.unclone(alias), alias, "load must not make the temporary base valid");
-    assert_eq!(serde_json::to_value(restored.checked_snapshot().unwrap()).unwrap()["retired_scene_bases"],
-        serde_json::to_value(&body.game).unwrap()["retired_scene_bases"]);
+    assert_eq!(fnv_game::snapshot_serde::snapshot_to_value(&restored.checked_snapshot().unwrap()).unwrap()["retired_scene_bases"],
+        fnv_game::snapshot_serde::snapshot_to_value(&body.game).unwrap()["retired_scene_bases"]);
 }
 
 #[test]
@@ -107,7 +107,7 @@ fn retired_scene_container_loads_appended_reordered_and_missing_plugin_lists() {
     assert_eq!(body.game.format, "fnv.game.state/2-retired-scenes");
     assert!(body.game.lambdas.is_empty());
     assert_eq!(body.game.sim.deleted_created.get(&reference), Some(&alias));
-    let saved: SaveBody = serde_json::from_slice(&write.body.to_bytes()).unwrap();
+    let saved: SaveBody = fnv_game::snapshot_serde::save_body_from_slice(&write.body.to_bytes()).unwrap();
     let (&saved_alias, record) = saved.game.retired_scene_bases.iter().next().unwrap();
     assert_eq!(saved_alias, alias);
     assert_eq!(record.original, FormId(0xD10));
@@ -238,7 +238,7 @@ fn retired_scene_and_aid_membership_remap_independently() {
             &again,
             &next,
             &[],
-            &serde_json::to_vec(&loaded).unwrap(),
+            &fnv_game::snapshot_serde::save_body_to_vec(&loaded).unwrap(),
             false,
         )
         .unwrap();
@@ -336,7 +336,7 @@ fn ordinary_deleted_reference_still_uses_real_plugin_remapping() {
     assert_eq!(query(&mut world, "SetFunctionValue (GetModLocalData \"owned.save.callback\")"), XVal::Num(1.0));
     let writes = world.resource::<SaveWrites>(); let write = &writes.waiting[0];
     assert_eq!(write.header.plugins.len(), 1);
-    let saved: SaveBody = serde_json::from_slice(&write.body.to_bytes()).unwrap();
+    let saved: SaveBody = fnv_game::snapshot_serde::save_body_from_slice(&write.body.to_bytes()).unwrap();
     assert_eq!(saved.game.format, "fnv.game.state/2-lambda-handles");
     assert_eq!(saved.game.lambdas.len(), 1, "the SaveGame callback contributes a lambda definition");
     assert_eq!(saved.game.lambdas[0].handle, Some(fnv_game::game::LAMBDA_BASE));

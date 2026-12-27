@@ -928,6 +928,25 @@ mod tests {
     }
 
     #[test]
+    fn direct_ip_checks_the_lobby_password_over_noise() {
+        for (required, entered, expected) in [
+            ("secret", "secret", Event::Welcomed(1)),
+            ("secret", "wrong", Event::WrongPassword),
+            ("secret", "", Event::WrongPassword),
+            ("", "", Event::Welcomed(1)),
+        ] {
+            let (mut host, _ctl, at) = host_session();
+            host.set_password(required);
+            let me = Identity::generate();
+            let mut guest = guest_session(at, &me, token_of(&me.public()));
+            guest.set_password(entered);
+            let (he, ge) = run(&mut host, &mut guest, |events| events.contains(&expected));
+            assert!(ge.contains(&expected), "expected {expected:?}, got {ge:?}");
+            assert_eq!(he.iter().any(|e| matches!(e, Event::Joined { .. })), expected == Event::Welcomed(1));
+        }
+    }
+
+    #[test]
     fn a_guest_joins_over_noise_and_the_host_knows_its_key() {
         let (mut host, ctl, at) = host_session();
         let me = Identity::generate();

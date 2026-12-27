@@ -17,6 +17,10 @@ pub struct FieldOverrides {
     pub weapon_model_stamp_cache: std::sync::atomic::AtomicU64,
     /// [`next_revision`] at the last insert or removal of a weapon-model key; 0 before any.
     pub weapon_model_rev: u64,
+    /// The weapon-stat keys set (`weapon_stats::is_weapon_stat_key`) and a
+    /// [`next_revision`] taken when one last changed value; 0 before any.
+    pub(crate) weapon_stat_keys: std::collections::BTreeSet<(FormId, String)>,
+    pub(crate) weapon_stat_rev: u64,
     /// The icon keys (`ICON/`, `ICO2/`) set, for [`Game::sync_world_icons`] (#9643).
     pub icon_keys: std::collections::HashSet<(FormId, String)>,
     /// [`next_revision`] at the last change of an icon key; 0 before any.
@@ -93,6 +97,8 @@ impl Default for FieldOverrides {
             weapon_model_stamp_dirty: std::sync::atomic::AtomicBool::new(false),
             weapon_model_stamp_cache: std::sync::atomic::AtomicU64::new(0),
             weapon_model_rev: 0,
+            weapon_stat_keys: std::collections::BTreeSet::new(),
+            weapon_stat_rev: 0,
             icon_keys: std::collections::HashSet::new(),
             icon_rev: 0,
         }
@@ -125,6 +131,10 @@ impl FieldOverrides {
         if is_wm {
             self.weapon_model_keys.insert(k.clone());
         }
+        if crate::weapon_stats::is_weapon_stat_key(&k.1) && self.map.get(&k) != Some(&v) {
+            self.weapon_stat_keys.insert(k.clone());
+            self.weapon_stat_rev = next_revision();
+        }
         // The same path again changes nothing: a script that sets its icons over and over
         // costs no copy to the world.
         if Self::is_icon_key(&k.1) && self.map.get(&k) != Some(&v) {
@@ -141,6 +151,9 @@ impl FieldOverrides {
 
     pub fn remove(&mut self, k: &(FormId, String)) -> Option<XVal> {
         let prev = self.map.remove(k);
+        if self.weapon_stat_keys.remove(k) {
+            self.weapon_stat_rev = next_revision();
+        }
         if prev.is_some() && Self::is_weapon_model_key(&k.1) {
             self.weapon_model_keys.remove(k);
             self.weapon_model_stamp_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -150,6 +163,17 @@ impl FieldOverrides {
             self.icon_rev = next_revision();
         }
         prev
+    }
+
+    /// A number that changes when a weapon-stat key changes value, not when a script sets
+    /// the same value again: 0 while none was ever set.
+    #[inline]
+    pub(crate) fn weapon_stat_rev(&self) -> u64 {
+        self.weapon_stat_rev
+    }
+
+    pub(crate) fn weapon_stat_keys(&self) -> impl Iterator<Item = &(FormId, String)> {
+        self.weapon_stat_keys.iter()
     }
 
     /// The revision of the weapon-model keys (`MODL/` among them): 0 while none was ever

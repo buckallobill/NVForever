@@ -9,6 +9,6 @@ args = ["--play", "--cell", "Vault22b", "--pos=1349,1020,8049", "--heading", "27
 run_seconds = 10
 manual = "glass_vault22_oxygen.png: the window ahead shows grimy brown glass with a smooth, faint sheen over the plant room beyond, not a pattern of pale, hard-edged blotches"
 expect = [
-  { re = 'vrmwallwindowr01\.nif: 1 shape\(s\) with a window environment map \(textures.effects.ShinyDull_e\.dds, scale 1\.00, over the blend\): window', label = "the pane is drawn with its environment map, added over its blend" },
+  { re = 'vrmwallwindowr01\.nif: 1 shape\(s\) with a window environment map \(textures.effects.ShinyDull_e\.dds, scale 1\.00, over the blend, by scene light\): window', label = "the pane is drawn with its environment map, added over its blend" },
   { re = 'test aid: screenshot .*glass_vault22_oxygen\.png', label = "the pane frame is saved" },
 ]

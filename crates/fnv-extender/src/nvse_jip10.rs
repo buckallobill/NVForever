@@ -331,6 +331,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             }
             if num(args, 1).is_some_and(|x| x != 0.0) {
                 g.jip2.links.clear();
+                g.trigger_links_changed();
             }
             let plugin = g.other.plugin.clone();
             let private = |k: &str| k.split_once('\u{1}').is_some_and(|(_, p)| p == plugin);

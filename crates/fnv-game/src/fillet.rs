@@ -25,11 +25,12 @@
 use rand_core::RngCore;
 
 /// A miss's damage on the player (DamageActorValue Health, as the mod's does); the health
-/// left after it.
+/// left after it. Out of Health the player dies of it, as of any DamageActorValue.
 pub fn hurt_player(g: &mut crate::game::Game<'_>, amount: f32) -> f64 {
     let code = crate::actor_values::HEALTH;
     let player = fnv_sim::FormId::PLAYER_REF;
     crate::functions::actor::add_damage(g, player, code, amount as f64);
+    g.health_lowered(player);
     crate::functions::actor::actor_value(g, player, code).unwrap_or(0.0)
 }
 

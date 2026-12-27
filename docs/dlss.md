@@ -264,8 +264,10 @@ With the four frame generation files in the `dlss` folder as well (above), **Set
 Graphics > Frame generation** offers **DLSS**: NVIDIA's DLSS Frame Generation makes frames
 between the real ones, and **Generated frames** below it chooses how many: 2x (one per real
 frame), 3x or 4x (two or three, where the graphics card offers them: the RTX 50 series). On the
-command line: `--frame-generation dlss`. Switching it on or off takes effect at once (the screen
-may blink once as the game remakes its swapchain).
+command line: `--frame-generation dlss`. Switching it off takes effect at once (the screen may
+blink once as the game remakes its swapchain). DLSS chosen while the game runs starts the next
+time the game starts, and the row says so: started in play it froze some players' games (#9543).
+When the game started with it on, switching the upscaler off and on again needs no restart.
 
 It needs:
 

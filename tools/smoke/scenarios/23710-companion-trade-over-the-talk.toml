@@ -1,0 +1,20 @@
+[[scenario]]
+name = "companion-trade-over-the-talk"
+source = "#10060 (player report): Arcade's trade line played and his inventory never opened, as the engine kept it until the conversation had ended. It opens when the line is over, over the conversation, and closing it brings his topics back [design: docs/design/followers.md §5]"
+note = "Boone hired as in companion-talk-tab-leaves; Talk on the wheel starts his conversation at 20 s, the talk aid picks the trade topic; E at 36 s closes his inventory, and the aid, out of steps, leaves once his topics are back"
+areas = ["followers", "dialogue", "menus"]
+paths = ["engine/nvf-play/src/dialogue.rs", "engine/nvf-play/src/menu.rs", "crates/fnv-game/src/dialogue.rs", "crates/fnv-game/src/followers.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT = "2.5:var:VFreeformNovac:nSnipersRevengeStage:30,3:info:0x0015F30D:CraigBooneREF", NVF_PLAY_TEST_WHEEL = "19:open:CraigBooneREF,20:talk", NVF_PLAY_TEST_TALK = "0:*=FollowersTrade", NVF_PLAY_TEST_KEYS = "36:e" }
+args = ["--cell", "NovacBoonesRoom", "--play", "--hour", "12", "--no-voice"]
+run_seconds = 45
+expect = [
+  { re = "menu: a script opens CraigBooneREF's inventory", count = 1, label = "the trade line asks for his inventory once" },
+  { re = 'menu: open Container\(', count = 1, label = "his inventory opens" },
+]
+order = [[
+  { re = 'CraigBooneREF says \[FollowersTrade\]' },
+  { re = 'menu: open Container\(' },
+  { re = 'script: menu 1008 closed' },
+  { re = 'dialogue: .*\) ".*\[FollowersTrade\]' },
+  { re = 'dialogue: conversation with CraigBooneREF ended' },
+]]

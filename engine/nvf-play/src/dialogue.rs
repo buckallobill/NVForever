@@ -112,6 +112,7 @@
 //! (`NVF_PLAY_SCRIPT_TRACE`) has the same as trace events, and a `talk_input` line for
 //! each thing the player or the aid did.
 
+use crate::sim::RefNames as _;
 use fnv_extender::traits::*;
 use crate::bindings::{Control, ControlInput};
 use crate::dialogue_menu::{ChoiceRow, DialogueMenu, MenuView, TAG_GAP};

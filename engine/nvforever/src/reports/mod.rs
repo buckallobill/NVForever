@@ -469,11 +469,12 @@ pub fn folders() -> Option<(PathBuf, PathBuf)> {
 pub fn log_filter() -> String {
     let ini = EngineHome::user().and_then(|h| std::fs::read_to_string(h.config_file()).ok()).unwrap_or_default();
     let extra = log_directives(&ini);
+    let base = format!("{},{}", bevy::log::DEFAULT_FILTER.trim_end_matches(','), crate::change_ticks::LOG_DIRECTIVE);
     if extra.is_empty() {
-        return bevy::log::DEFAULT_FILTER.to_string();
+        return base;
     }
     eprintln!("setup: log levels from [Log]: {extra}");
-    format!("{},{extra}", bevy::log::DEFAULT_FILTER)
+    format!("{base},{extra}")
 }
 
 /// `[Log]` names and the modules they turn up.

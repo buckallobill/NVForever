@@ -22,6 +22,12 @@
 //!   and direction (the limits of the turn still hold), before the proximity choice.
 //!   [`NoHeadLook`] on the root switches an actor's tracking off (in a scene), and
 //!   so does its current package's "HeadTracking Off" flag unless a look is forced.
+//! - **The clip's word.** A person whose playing clips have the `HeadTrack` float at 90 or
+//!   more (`fnv_actor::head_look::HEAD_TRACK_OFF`, `BlendPlayer::head_track`) keeps the
+//!   head to its clip: walking, in idles made so, and under a script's `Look` too; the
+//!   head eases back to the animation and out again at its usual rate [observed: actors.md
+//!   §12.1, #9945]. Not asked where the original was not measured ([`clip_decides`]):
+//!   creatures, people on furniture, and a look a spoken line set (`speech_look.rs`).
 //! - **Lying down.** An actor whose chest leans past `dialogue_look::LYING_TILT` from
 //!   upright (in bed, on a bedroll, on the ground) tracks nothing, not even a forced
 //!   look: its head eases back to the animation and turns again once it sits or stands
@@ -48,8 +54,9 @@ use crate::limbs::ActorRig;
 use crate::locomotion::Dying;
 use crate::ragdoll::Corpse;
 use bevy::prelude::*;
-use fnv_actor::head_look::{choose, leaning_yaw_limit, limited_leaning, shares, sided, wrap, yaw_limit, yaw_pitch, Ease, Seen, Target, KEEP_RADIUS};
+use fnv_actor::head_look::{choose, clip_keeps_head, leaning_yaw_limit, limited_leaning, shares, sided, wrap, yaw_limit, yaw_pitch, Ease, Seen, Target, KEEP_RADIUS};
 use fnv_sim::FormId;
+use nvf_assets::anim_play::BlendPlayer;
 use nvf_play::combat::{is_dead, Combat};
 use nvf_play::player::Player;
 use nvf_play::script::ScriptState;
@@ -67,6 +74,8 @@ pub const EYES_UP: f32 = 7.0;
 /// At most this many neck bones above the head share the turn.
 const MAX_NECKS: usize = 2;
 const MAX_CHAIN: usize = MAX_NECKS + 1;
+/// The log tells at most this many times per actor that a clip took or gave back its head.
+const CLIP_LINES: u8 = 6;
 
 /// The body part flag that marks the head-tracking part, and the head bone's name when
 /// no data names one [observed: schemas/fnv/combat.json BPND flags; the human
@@ -152,6 +161,10 @@ pub struct HeadLook {
     /// Per bone of the chain: the local rotation the animation gave it and the one
     /// written over it last frame ([`animated_rotation`]).
     written: [Option<(Quat, Quat)>; MAX_CHAIN],
+    /// The clips kept the head last frame ([`clip_decides`]), and how many changes of it
+    /// the log has told ([`CLIP_LINES`]).
+    clip_keeps: bool,
+    clip_told: u8,
     /// The deepest lean the log has said narrows this actor's turn, radians (a line
     /// each time it leans 10° deeper).
     lean_noted: f32,
@@ -205,6 +218,11 @@ pub struct HeadLookStats {
     pub at_player: HashSet<u32>,
     pub at_actor: HashSet<u32>,
     pub forced: HashSet<u32>,
+    /// How often a clip took a head from tracking and gave one back, and how many heads
+    /// it had in one frame at most.
+    pub clip_took: usize,
+    pub clip_gave: usize,
+    pub clip_peak: usize,
     /// Heads turned this frame, and the most in one frame.
     pub now: usize,
     pub peak: usize,
@@ -469,6 +487,8 @@ fn attach(
             distance: 0.0,
             aim: None,
             written: [None; MAX_CHAIN],
+            clip_keeps: false,
+            clip_told: 0,
             lean_noted: 0.0,
         });
     }
@@ -493,7 +513,22 @@ type Looker = (
     Option<&'static LookOverride>,
     Option<&'static Name>,
     &'static mut HeadLook,
+    Option<&'static BlendPlayer>,
+    Has<crate::furniture::OnFurniture>,
 );
+
+/// The `HeadTrack` value as the log gives it, rounded down: a value just under the
+/// threshold must not read as one that reached it.
+fn clip_value_text(value: Option<f32>) -> String {
+    value.map_or("none".to_string(), |v| format!("{:.0}", v.floor()))
+}
+
+/// Whether the playing clips' `HeadTrack` float decides if this actor's head tracks: a
+/// person, not on furniture, whose look was not set by a line being spoken. The others
+/// were not measured in the original and track as before [design: #9945].
+fn clip_decides(npc: bool, seated: bool, speaking: bool) -> bool {
+    npc && !seated && !speaking
+}
 
 fn describe(t: LookAt) -> String {
     match t {
@@ -521,6 +556,7 @@ pub(crate) fn track(
     mut seen: Local<Vec<Seen>>,
     bridge: Option<Res<nvf_play::codemod_p4a::Phase4aBridge>>,
     mut frame: Option<ResMut<nvf_play::codemod_p4a::MotionFrame>>,
+    speech: Option<Res<crate::speech_look::SpeechLooks>>,
 ) {
     let t0 = std::time::Instant::now();
     let dt = time.delta_secs();
@@ -534,7 +570,7 @@ pub(crate) fn track(
 
     // The actors that can be looked at, and where their eyes are (as drawn last frame).
     people.clear();
-    for (rig, g, vis, dying, corpse, _, _, _, look) in &actors {
+    for (rig, g, vis, dying, corpse, _, _, _, look, _, _) in &actors {
         if !alive(rig, vis, dying, corpse) || !near(g.translation(), ACTIVE_RADIUS + KEEP_RADIUS) {
             continue;
         }
@@ -552,8 +588,8 @@ pub(crate) fn track(
     if let Some(f) = frame.as_deref_mut() {
         f.npc_looks.clear();
     }
-    let mut now = 0;
-    for (rig, g, vis, dying, corpse, off, forced, name, mut look) in &mut actors {
+    let (mut now, mut kept) = (0, 0);
+    for (rig, g, vis, dying, corpse, off, forced, name, mut look, clips, seated) in &mut actors {
         let look = &mut *look;
         if !alive(rig, vis, dying, corpse) {
             // Dead or hidden: the death pose or the ragdoll owns the bones now.
@@ -586,6 +622,25 @@ pub(crate) fn track(
             rt.game.runtime_minor_flags(FormId(rig.base), seed, at).no_head_track
         }));
         let active = settings.enabled && !off && !package_off && (forced.is_some() || near(g.translation(), ACTIVE_RADIUS));
+        // The playing clips' `HeadTrack` float (the module notes).
+        let speaking = forced.is_some_and(|f| speech.as_ref().is_some_and(|s| s.turns_head(rig.reference, f.0)));
+        let value = clips.filter(|_| active && clip_decides(look.npc, seated, speaking)).and_then(BlendPlayer::head_track);
+        let keeps = clip_keeps_head(value);
+        if active && keeps != look.clip_keeps {
+            *(if keeps { &mut stats.clip_took } else { &mut stats.clip_gave }) += 1;
+            if look.clip_told < CLIP_LINES {
+                look.clip_told += 1;
+                info!(
+                    "head tracking: {}: its clip {} (HeadTrack {})",
+                    name.map_or("an actor", |n| n.as_str()),
+                    if keeps { "keeps the head" } else { "gives the head back" },
+                    clip_value_text(value)
+                );
+            }
+        }
+        look.clip_keeps = keeps;
+        kept += usize::from(keeps);
+        let active = active && !keeps;
         if !active && look.ease.at_rest() && !look.holds_bones() {
             (look.target, look.chosen, look.side) = (None, None, None);
             continue;
@@ -752,6 +807,7 @@ pub(crate) fn track(
         }
     }
     stats.now = now;
+    stats.clip_peak = stats.clip_peak.max(kept);
     stats.peak = stats.peak.max(now);
     stats.total += t0.elapsed();
     stats.frames += 1;
@@ -778,6 +834,7 @@ fn report(mut exit: MessageReader<AppExit>, stats: Res<HeadLookStats>, settings:
         stats.largest.to_degrees(),
         stats.total.as_secs_f64() * 1e6 / f64::from(stats.frames.max(1))
     );
+    info!("head tracking and clips: a clip took a head {} times and gave one back {} times, up to {} heads at once", stats.clip_took, stats.clip_gave, stats.clip_peak);
     let name = |r: u32| actors.iter().find(|a| a.0.reference == r).and_then(|a| a.2).map(|n| n.as_str().to_string());
     let mut looking: Vec<_> = actors.iter().filter_map(|(rig, g, n, look)| look.target().map(|t| (rig.reference, g, n, look, t))).collect();
     looking.sort_by_key(|l| l.0);
@@ -842,6 +899,23 @@ mod tests {
     fn angles(pose: &ChainPose, locals: &[Quat], k: usize, bind: Quat) -> (f32, f32) {
         let q = locals[..=k].iter().fold(pose.parent, |q, l| q * *l);
         yaw_pitch((pose.frame.inverse() * (q * bind.inverse() * Vec3::Y)).to_array())
+    }
+
+    #[test]
+    fn the_clip_decides_for_people_on_their_feet_who_say_nothing() {
+        assert!(clip_decides(true, false, false));
+        assert!(!clip_decides(false, false, false), "a creature");
+        assert!(!clip_decides(true, true, false), "on furniture");
+        assert!(!clip_decides(true, false, true), "turned to whom it talks");
+    }
+
+    #[test]
+    fn a_clip_value_under_the_threshold_never_reads_as_it() {
+        use fnv_actor::head_look::HEAD_TRACK_OFF;
+        let off = format!("{HEAD_TRACK_OFF:.0}");
+        assert_eq!(clip_value_text(Some(HEAD_TRACK_OFF)), off);
+        assert_ne!(clip_value_text(Some(HEAD_TRACK_OFF - 0.01)), off);
+        assert_eq!(clip_value_text(None), "none");
     }
 
     #[test]

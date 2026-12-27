@@ -1,0 +1,13 @@
+[[scenario]]
+name = "named-static-crosshair"
+source = "issue #7011 (player report R-XMG6RJ8K; docs/spec-notes/reticle.md §9): the Wild Wasteland skeleton Owen (REFR 0x00161989 of the moveable static WWSkeletonOwen 0x0016192C) is named under the crosshair, its name alone, and E on it does nothing [hypothesis: the original's behaviour, observer check 7011-named-moveable-statics]"
+note = "FalloutNV.esm: Owen lies at (-29646, -92519, 6837) outside Nipton, enabled under the XMarker 0x0016192E whose parent is WildWastelandEnabler 0x000ED563 (initially disabled; the trait's script enables it), so the console enables the enabler at 3 s. At 8 s the player's feet go 80 units south of Owen, at 10 s the view looks 8 degrees west of north, 55 degrees down, onto his ribs (the ray meets his collision at 125 units, the run of 2026-12-10; at 0 and 45 degrees it passed just over his hip); a shot at 11 s (named_static_owen.png) to check the aim; E at 13 s. NVF_PLAY_TEST_PICK_LOG logs, with each new target, the raw first hit and each box the ray enters: read it before changing the pose. On main Owen is no target (`target none`, or the ground)"
+areas = ["activate"]
+paths = ["engine/nvf-play/src/activate.rs", "engine/nvf-play/src/activate/pick.rs", "crates/fnv-sim/src/forms.rs"]
+env = { NVF_PLAY_TEST_CONSOLE = "3:WildWastelandEnabler.enable;3.3:close", NVF_PLAY_TEST_GOTO = "8:-29646:-92600:6900", NVF_PLAY_TEST_LOOK = "10:-8:-55", NVF_PLAY_TEST_PICK_LOG = "1", NVF_PLAY_TEST_SHOTS = "11:named_static_owen.png", NVF_PLAY_TEST_ACTIVATE = "13" }
+args = ["--play", "--pos=-29646,-92600,6900", "--heading", "0", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 18
+order = [[
+  { re = 'target 0x00161989 Owen \(\) by Collision', label = "the crosshair names Owen, no action, by his collision" },
+  { text = 'activate 0x00161989 Owen: nothing to do (name only)', label = "E on him does nothing" },
+]]

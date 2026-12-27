@@ -1,0 +1,15 @@
+[[scenario]]
+name = "ttw-harold-talking-sequence"
+source = "[design] issue #8963, docs/spec-notes/lipsync.md §6.2: a talking activator whose model has a Talking sequence plays it while a line is said by it. Harold (0x0A031497, Tale of Two Wastelands' data) before his quest says one line when he is activated"
+note = "NVF_TTW_DATA: a Data folder holding Tale of Two Wastelands' masters beside the New Vegas ones (the owner's merged folder). Voices on, so that the line lasts as long as its sound"
+areas = ["dialogue", "animation", "mods"]
+paths = ["engine/nvforever/src/talk_clips.rs", "engine/nvf-assets/src/material_anim.rs"]
+requires = ["NVF_TTW_DATA"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_MUTE = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SCRIPT = "12:activate:0x0A031497", NVF_PLAY_TEST_SHOTS = "13.5:ttw_harold_talking.png" }
+args = ["--play", "--data", "{env:NVF_TTW_DATA}", "--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--world", "OasisHarold", "--pos=-5200,115130,17990", "--heading", "278", "--hour", "12", "--no-messages"]
+run_seconds = 24
+expect = [
+  { re = 'talk clip: .* 0A031497 \(talking activator\) has Talking in ', label = "his model's Talking sequence is found" },
+  { re = 'talk clip: .* 0A031497 says .*: Talking from its \.lip', label = "it plays from the line's lip file while he speaks" },
+  { re = 'talk clip: .* 0A031497 line over: (?P<n>\d+) frames', range = [30, 100000], label = "over the length of the line" },
+]

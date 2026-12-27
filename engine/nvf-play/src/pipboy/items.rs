@@ -520,19 +520,20 @@ pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimSta
                 if let Some(skill) = rt.game.book_skill(r.item) {
                     let base = rt.game.world.setting_f32("fBookPerkBonus").map_or(fnv_game::books::DEFAULT_BOOK_POINTS, f64::from);
                     let (worth, _) = rt.game.entry_point(FormId::PLAYER_REF, fnv_game::perks::ADJUST_BOOK_SKILL_POINTS, base);
-                    i.effects = Some(format!("Permanent {} +{}", fnv_game::chargen::skill_name(&rt.game, skill), worth.trunc()));
+                    i.effects = Some(fnv_util::words::trf("Permanent {skill} +{n}", &[("skill", &fnv_game::chargen::skill_name(&rt.game, skill)), ("n", &worth.trunc())]));
                     return i;
                 }
             }
         }
         // Aid items carry their effects; apparel and weapons their enchantment's.
-        let ench = if r.kind == Some(ItemKind::Aid) { Some(r.item.0) } else { forms.item_ench(r.item.0) };
+        let game = script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
+        let ench = if r.kind == Some(ItemKind::Aid) { Some(r.item.0) } else { forms.live_item_ench(game, r.item.0) };
         // An apparel enchantment's effect whose conditions fail for the player now is left
         // out, by the game's own check (`fnv_game::Game::effects_holding`), as the EFF list
         // leaves out an inactive one (#2495): plain glasses show no Perception +2 without
         // Four Eyes [hypothesis: the original's card hides them, #8387;
         // docs/spec-notes/pipboy.md §5]. Without the scripts' game every effect shows.
-        if let Some((id, e)) = ench.map(|id| (id, forms.ench(id))).filter(|(_, e)| !e.changes.is_empty()) {
+        if let Some((id, e)) = ench.map(|id| (id, forms.live_ench(game, id))).filter(|(_, e)| !e.changes.is_empty()) {
             let holding = script
                 .as_mut()
                 .and_then(|s| s.rt.as_mut())
@@ -553,9 +554,10 @@ pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimSta
         // docs/design/tweaks.md, our own words].
         let poison = script.as_ref().and_then(|s| s.rt.as_ref()).filter(|rt| rt.game.tweaks.show_poison_effects && r.kind == Some(ItemKind::Weapon)).and_then(|rt| rt.game.poison_on(r.item).map(|(p, hits)| (rt.game.data.name(p), p, hits)));
         if let Some((name, p, hits)) = poison {
-            let e = forms.ench(p.0);
+            let e = forms.live_ench(script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game), p.0);
             let changes: Vec<super::stats::model::Change> = e.changes.iter().map(|&(code, amount, detrimental)| super::stats::model::Change { value: forms.short_name(code), amount, detrimental }).collect();
-            let line = if changes.is_empty() { format!("{name} ({hits} hits)") } else { format!("{name} ({hits} hits): {}", super::stats::model::changes_text(&changes)) };
+            let hits = fnv_util::words::trf("{name} ({n} hits)", &[("name", &name), ("n", &hits)]);
+            let line = if changes.is_empty() { hits } else { format!("{hits}: {}", super::stats::model::changes_text(&changes)) };
             i.effects = Some(match i.effects.take() {
                 Some(own) => format!("{own}, {line}"),
                 None => line,
@@ -917,8 +919,8 @@ pub(crate) fn equip_drop_hints(row: Option<&Row>, enter: bool) -> [Hint; 2] {
     use fnv_sim::forms::ItemKind;
     let item = row.filter(|r| r.folder.is_none());
     let equip = match item {
-        Some(r) if matches!(r.kind, Some(ItemKind::Aid | ItemKind::Book)) => USE,
-        Some(r) if r.equipped => UNEQUIP,
+        Some(r) if matches!(r.kind, Some(ItemKind::Aid | ItemKind::Book)) => fnv_util::words::tr(USE),
+        Some(r) if r.equipped => fnv_util::words::tr(UNEQUIP),
         _ => built_in_label("sInventoryEquip"),
     };
     let droppable = item.is_some_and(|r| !r.quest && r.kind != Some(ItemKind::CaravanCard));

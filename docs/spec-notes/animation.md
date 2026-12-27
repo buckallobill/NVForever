@@ -1217,7 +1217,8 @@ ipper.nif`), each link's
   | Left leg crippled, forward | 1.95–2.21 | 2.01–2.12 | – |
 
   With the leg crippled, no long-short limp rhythm shows on screen. Ours with Weapon
-  Inertia off: a rifle, fists and a limping pistol don't bob (#4682, #4940); the pistol
+  Inertia off: a rifle and fists bob by code since #9603 (player-body.md §1.4a, the plain
+  bob); the pistol
   bobs from its clips, 1.68 steps a second walking and 2.38 running (#4941). Weapon
   Inertia is on by default since 2026-11-30 (the owner's decision on #4682 and #4940:
   the clips stay as they are, and its bob is the one these show; player-body.md §1.4a.3).

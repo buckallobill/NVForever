@@ -26,6 +26,13 @@
 //! get their own materials back from `pipboy_arm.rs`, which swaps them for the menus'; the
 //! glows, which nothing else swaps, get theirs back here.
 //!
+//! In co-op a guest's game runs neither the host's actors' scripts nor the spells they add,
+//! so the guest draws the host's actors with the Chameleon the host's game holds
+//! ([`HostFields`], sent by `coop::stealth` on the optional lane of #9147): every actor but
+//! the players' (the player and the puppets, `nvf_play::coop_downed::is_player_actor`),
+//! 0 for one the host did not list. Without a snapshot from the host (single player, the
+//! host, an older host) the game's own values are drawn [design].
+//!
 //! Log lines: `stealth field: on (Chameleon 75): <n> meshes see-through (refracting,
 //! strength 0.030)`, `stealth field: <n> Pip-Boy button glows drawn plain while the menus
 //! are up` and `stealth field: off`; for an NPC, `stealth field: <name> <ref> on
@@ -58,6 +65,21 @@ pub const PERIOD: f32 = 2.0;
 /// The cut of a blended part (hair, eyelashes) drawn refracting [hypothesis].
 const BLEND_CUT: f32 = 0.5;
 
+/// A co-op guest's: the host's actors' Chameleon from the host's newest snapshot (#9147),
+/// by reference. `None` everywhere else: the game's own values are drawn.
+#[derive(Resource, Default)]
+pub struct HostFields(pub Option<HashMap<u32, f64>>);
+
+/// The Chameleon an actor's field is drawn with: the host's when this is a guest that has
+/// the host's snapshot (0 for an actor not in it), else this game's own. The players'
+/// actors always draw their own [design, #9147].
+fn chameleon_of(own: impl FnOnce() -> f64, host: Option<&HashMap<u32, f64>>, reference: u32) -> f64 {
+    match host {
+        Some(h) if !nvf_play::coop_downed::is_player_actor(reference, false) => h.get(&reference).copied().unwrap_or(0.0),
+        _ => own(),
+    }
+}
+
 /// The meshes made see-through and their own materials.
 #[derive(Resource, Default)]
 pub struct StealthField {
@@ -73,6 +95,7 @@ impl Plugin for StealthFieldPlugin {
         // screen is skipped exactly while the menus are on it.
         app.init_resource::<StealthField>()
             .init_resource::<ActorFields>()
+            .init_resource::<HostFields>()
             .add_systems(Update, apply.after(nvf_play::player::BodySet).after(crate::pipboy_arm::show_screen))
             .add_systems(PostUpdate, apply_actors);
     }
@@ -420,15 +443,20 @@ impl ActorDrawing<'_, '_> {
 
 /// [design, #2557; actors.rs] ActorRig + RefVisual identifies loaded actor visual roots,
 /// including bind-pose actors. PostUpdate sees scripts and newly attached outfits/weapons.
-fn apply_actors(script: Option<Res<ScriptState>>, actors: Query<(Entity, &ActorRig), With<RefVisual>>, mut drawing: ActorDrawing) {
+fn apply_actors(script: Option<Res<ScriptState>>, host: Option<Res<HostFields>>, actors: Query<(Entity, &ActorRig), With<RefVisual>>, mut drawing: ActorDrawing) {
     let game = script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
+    let host = host.as_deref().and_then(|h| h.0.as_ref());
     drawing.sync(actors.iter().filter(|(_, rig)| rig.reference != FormId::PLAYER_REF.0).map(|(root, rig)| {
         let reference = FormId(rig.reference);
         let dead = game.is_some_and(|g| g.is_dead(reference));
-        let chameleon = if dead { 0.0 } else { game.map_or(0.0, |g| fnv_game::functions::actor_value_temporary(g, reference, CHAMELEON)) };
+        let own = || game.map_or(0.0, |g| fnv_game::functions::actor_value_temporary(g, reference, CHAMELEON));
+        let chameleon = if dead { 0.0 } else { chameleon_of(own, host, rig.reference) };
         let (name, from) = if !dead && chameleon >= 1.0 {
             let name = game.map_or_else(|| format!("0x{:08X}", rig.base), |g| g.data.name(FormId(rig.base)));
-            (name, game.map(|g| chameleon_sources(g, reference, chameleon)).unwrap_or_default())
+            // A guest drawing the host's value has no sources of its own to name (#9147).
+            let from_host = host.is_some() && !nvf_play::coop_downed::is_player_actor(rig.reference, false);
+            let from = if from_host { ": from the host's game".to_string() } else { game.map(|g| chameleon_sources(g, reference, chameleon)).unwrap_or_default() };
+            (name, from)
         } else {
             (String::new(), String::new())
         };
@@ -561,6 +589,49 @@ mod tests {
         app.world_mut().resource_mut::<Targets>().0[0].dead = false;
         app.update();
         assert!(refracts(&app, body));
+    }
+
+    /// #9147: on a co-op guest the host's actors cloak and uncloak with the host's
+    /// snapshot, whatever the guest's own game holds; the player keeps its own; without a
+    /// snapshot the game's own values are drawn again.
+    #[test]
+    fn a_guest_draws_the_hosts_fields_on_and_off_with_the_host() {
+        const NIGHTKIN: u32 = 0x000B_9A2D;
+        let mut app = App::new();
+        app.init_resource::<ActorFields>().init_resource::<Assets<NifMaterial>>().init_resource::<HostFields>().add_systems(PostUpdate, apply_actors);
+        let rig = |reference: u32| ActorRig { reference, base: 1, body: 1, skeleton: String::new(), skel: std::sync::Arc::new(nvf_assets::actor::PreparedSkeleton::default()), nodes: Vec::new(), base_scale: 1.0 };
+        let nightkin = app.world_mut().spawn((rig(NIGHTKIN), RefVisual(NIGHTKIN))).id();
+        let puppet = nvf_play::coop_downed::PUPPET_BASE;
+        let player = app.world_mut().spawn((rig(puppet), RefVisual(puppet))).id();
+        let (body, original) = mesh(&mut app, nightkin);
+        let (puppet_body, puppet_original) = mesh(&mut app, player);
+        let host = |app: &mut App, fields: Option<&[(u32, f64)]>| app.world_mut().resource_mut::<HostFields>().0 = fields.map(|f| f.iter().copied().collect());
+
+        app.update();
+        assert_eq!(worn(&app, body), original, "single player, no own Chameleon: plain");
+        host(&mut app, Some(&[(NIGHTKIN, 75.0), (puppet, 75.0)]));
+        app.update();
+        assert!(refracts(&app, body), "the host cloaks it: the guest draws it cloaked");
+        assert_eq!(worn(&app, puppet_body), puppet_original, "a player's puppet keeps its own");
+        host(&mut app, Some(&[]));
+        app.update();
+        assert_eq!(worn(&app, body), original, "the host uncloaks it in combat");
+        host(&mut app, Some(&[(NIGHTKIN, 100.0)]));
+        app.update();
+        assert!(refracts(&app, body), "and cloaks it again");
+        host(&mut app, None);
+        app.update();
+        assert_eq!(worn(&app, body), original, "no snapshot: the guest's own game (none here)");
+    }
+
+    #[test]
+    fn the_hosts_value_stands_for_every_actor_but_the_players() {
+        let host: HashMap<u32, f64> = [(0x10, 75.0)].into();
+        assert_eq!(chameleon_of(|| 5.0, None, 0x10), 5.0);
+        assert_eq!(chameleon_of(|| 5.0, Some(&host), 0x10), 75.0);
+        assert_eq!(chameleon_of(|| 5.0, Some(&host), 0x11), 0.0, "not listed: not cloaked on the host");
+        assert_eq!(chameleon_of(|| 5.0, Some(&host), FormId::PLAYER_REF.0), 5.0);
+        assert_eq!(chameleon_of(|| 5.0, Some(&host), nvf_play::coop_downed::PUPPET_BASE + 1), 5.0);
     }
 
     #[test]

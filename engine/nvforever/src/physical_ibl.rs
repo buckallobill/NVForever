@@ -32,7 +32,7 @@ use bevy::render::render_resource::{
     AddressMode, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries,
     CachedComputePipelineId, ComputePassDescriptor, ComputePipelineDescriptor, Extent3d,
     FilterMode, Origin3d, PipelineCache, Sampler, SamplerBindingType, SamplerDescriptor,
-    ShaderStages, ShaderType, StorageTextureAccess, TexelCopyBufferLayout, TexelCopyTextureInfo,
+    ShaderStages, StorageTextureAccess, TexelCopyBufferLayout, TexelCopyTextureInfo,
     TextureAspect, TextureDataOrder, TextureDescriptor, TextureDimension, TextureFormat,
     TextureId, TextureSampleType, TextureUsages, TextureView, TextureViewDescriptor,
     TextureViewDimension, UniformBuffer,
@@ -886,12 +886,7 @@ fn write_cubemap_texture(queue: &RenderQueue, gpu: &GpuImage, bytes: &[u8], size
     write_raw_cubemap_texture(queue, &gpu.texture, bytes, size, mips);
 }
 
-#[derive(ShaderType, Clone, Copy, Debug, Default)]
-struct CloudIblUniform {
-    sun_color: Vec4,
-    sun_dir: Vec4,
-    cam_mip: Vec4,
-}
+use nvf_shader_types::CloudIblUniform;
 
 #[derive(Resource)]
 struct CloudIblGpu {

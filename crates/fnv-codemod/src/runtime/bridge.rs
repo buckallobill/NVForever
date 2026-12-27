@@ -228,6 +228,8 @@ pub(super) enum GuestCall<'a> {
     PipboyInput(String),
     EventV031(super::v031::events_v031::ExtensionEvent),
     EventV04(super::v04::events_v04::EventV04),
+    CoopReviveEvent(super::v04::coop_revive_v04::CoopReviveEvent),
+    SecondAction(u32),
     PreDamage(super::v02::combat_pipeline::PreDamageEvent),
     DialogueChoice(super::v02::dialogue_audio::DialogueChoiceEvent),
     Hook(hooks::Hook, Vec<u8>),
@@ -300,6 +302,16 @@ impl GuestCall<'_> {
             Self::EventV04(event) => {
                 if let Some(f) = tier.on_event_v04 {
                     f.call_async(&mut tier.store, (event,)).await?;
+                }
+            }
+            Self::CoopReviveEvent(event) => {
+                if let Some(f) = tier.on_coop_revive_event {
+                    f.call_async(&mut tier.store, (event,)).await?;
+                }
+            }
+            Self::SecondAction(target) => {
+                if let Some(f) = tier.on_second_action {
+                    f.call_async(&mut tier.store, (target,)).await?;
                 }
             }
             Self::PreDamage(event) => {

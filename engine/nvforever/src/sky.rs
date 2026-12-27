@@ -43,9 +43,9 @@ use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::RenderLayers;
 use bevy::light::{CascadeShadowConfig, CascadeShadowConfigBuilder, NotShadowCaster, NotShadowReceiver};
 use bevy::math::Affine2;
-use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
-use bevy::pbr::{DistanceFog, ExtendedMaterial, FogFalloff, MaterialExtension};
-use bevy::render::render_resource::{AsBindGroup, ShaderType};
+use bevy::mesh::{Indices, MeshVertexBufferLayoutRef, PrimitiveTopology, VertexAttributeValues};
+use bevy::pbr::{DistanceFog, ExtendedMaterial, FogFalloff, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline};
+use bevy::render::render_resource::{AsBindGroup, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError};
 use bevy::render::storage::ShaderBuffer;
 use bevy::shader::ShaderRef;
 use bevy::prelude::*;
@@ -321,21 +321,28 @@ fn fade_length_words(length: f32, time_scale: f32) -> String {
 /// by view-space z plus depth bias, ascending, and that value grows towards the camera
 /// [documented: bevy_core_pipeline 0.19 Transparent3d], so a large negative bias draws the
 /// sky (centred on the camera) first; blended world meshes write no depth and would
-/// otherwise be painted over. Within the sky, lower biases are drawn first.
+/// otherwise be painted over. Within the sky, lower biases are drawn first. Sort only: the
+/// pipeline's depth bias, which `StandardMaterial` sets from the same number, is taken out
+/// again (`SkyDisplay::specialize`, #8371).
 pub(crate) const SKY_SORT_BIAS: f32 = -1.0e6;
 /// The cloud shapes' size against the atmosphere dome's. The dome is opaque and writes
-/// depth, and the blended sky parts carry [`SKY_SORT_BIAS`], which Bevy also applies as the
-/// pipeline's depth bias: with reversed depth that moves a part about 14 % farther off
-/// (10^6 steps of a 2^-23 mantissa, a factor 0.88 on its depth) [hypothesis from the
-/// figures below]. `clouds.nif`'s low shape (100 to 320 units from the centre) and its
-/// horizon shapes (411 to 445) are well inside the dome (250 to 490) and passed; its first
-/// shape, `CloudDome`, is 0 to 6 % *outside* the dome (461 to 446 units at 10 degrees up,
-/// 300 to 284 at 50, 250 to 250 at the top) [observed: `fnvtool nif decode`] and was never
-/// drawn, at 0.97 and 0.9 of its size either. So the urban weathers' clouds (NVUrbanClear,
-/// NVTheStripWeather: cloud layer 0, `NV_WastelandUpperSky2.dds`) were missing, while the
-/// same texture on layer 3 (NVWastelandHazy) showed [observed 2026-11-16/17 against the
-/// original in Freeside]. At 0.75 every cloud shape is under 0.8 of the dome's distance.
-/// The sky is centred on the camera, so the size changes nothing else.
+/// depth, and the clouds pass the depth test in front of it by their place alone: they have
+/// no depth bias (`SkyDisplay::specialize`). `clouds.nif`'s low shape (100 to 320 units from
+/// the centre) and its horizon shapes (411 to 445) are well inside the dome (250 to 490); its
+/// first shape, `CloudDome`, is 0 to 6 % *outside* the dome (461 to 446 units at 10 degrees
+/// up, 300 to 284 at 50, 250 to 250 at the top) [observed: `fnvtool nif decode`], so at its
+/// own size it would be behind it. At 0.75 every cloud shape is under 0.8 of the dome's
+/// distance. The sky is centred on the camera, so the size changes nothing else on the sky.
+///
+/// The figure was chosen while [`SKY_SORT_BIAS`] was also the pipeline's depth bias: with
+/// reversed depth that moved a part 6 to 14 % farther off where its triangles' corners are
+/// about equally deep (10^6 steps of a 2^-23 mantissa), and `CloudDome` was not drawn at 0.97
+/// or 0.9 either, so the urban weathers' clouds (NVUrbanClear, NVTheStripWeather: cloud layer
+/// 0, `NV_WastelandUpperSky2.dds`) were missing [observed 2026-11-16/17 against the original
+/// in Freeside]. The step's size comes from the largest depth in the triangle [documented:
+/// Vulkan specification, Depth Bias], so no size was enough for the triangles that reach from
+/// overhead, almost beside the camera's plane, to far in front of it: they went behind the
+/// dome at a high field of view (#8371) [hypothesis: from the models and the bias rule].
 const CLOUD_INSET: f32 = 0.75;
 
 /// Whether a transparent item's sort key (view distance plus depth bias, as Bevy sorts
@@ -775,6 +782,32 @@ pub struct SkyDisplay {
     /// Live per-frame sun direction (`xyz`, `w > 0.5` when active; [`SmoothSkySun`]).
     #[storage(107, read_only, visibility(fragment))]
     pub smooth_sun: Handle<ShaderBuffer>,
+    /// Draw this part before the water copies the scene, so that the surface seen from below
+    /// shows it (#2916): the clouds, stars and moon while the camera is under water
+    /// ([`sky_behind_the_surface`]). Off, a blended part is drawn after the water and loses
+    /// the depth test to it. Not in the bind group.
+    pub before_water: bool,
+}
+
+/// The sky's blended and additive parts.
+type OverTheDome = Or<(With<CloudLayer>, With<Stars>, With<MoonDisc>)>;
+
+/// Set [`SkyDisplay::before_water`] on the sky's blended and additive parts (the clouds, stars
+/// and moon) while the camera is under water, and clear it again above. A material is touched only when its value changes.
+pub(crate) fn sky_behind_the_surface(
+    submerged: Option<Res<crate::underwater::CameraSubmerged>>,
+    parts: Query<&MeshMaterial3d<SkyMaterial>, OverTheDome>,
+    materials: Option<ResMut<Assets<SkyMaterial>>>,
+) {
+    let Some(mut materials) = materials else { return };
+    let under = submerged.is_some_and(|s| s.0);
+    for part in &parts {
+        if materials.get(&part.0).is_some_and(|m| m.extension.before_water != under) {
+            if let Some(mut m) = materials.get_mut(&part.0) {
+                m.extension.before_water = under;
+            }
+        }
+    }
 }
 
 /// What the sky's parts take besides their own colour (sky.wesl): the sky level, linear
@@ -852,6 +885,28 @@ impl Default for SkyLight {
 impl MaterialExtension for SkyDisplay {
     fn fragment_shader() -> ShaderRef {
         "embedded://nvforever/sky.wesl".into()
+    }
+
+    fn render_before_transmission(&self) -> bool {
+        self.before_water
+    }
+
+    /// [`SKY_SORT_BIAS`] orders the draws only: `StandardMaterial`, whose `specialize` runs
+    /// first, has made the material's depth bias the rasteriser's too, and that is taken out
+    /// here (as `nif_material::raster_bias` does for the terrain layers). Every sky part stands
+    /// in front of the dome without it: the clouds by [`CLOUD_INSET`], the stars at 0.9 and the
+    /// moon at 0.8 ([`SUN_DISTANCE`]) of [`SKY_INNER`], the dome's height overhead, where it is
+    /// nearest. The dome itself has no bias.
+    fn specialize(
+        _: &MaterialExtensionPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        _: &MeshVertexBufferLayoutRef,
+        _: MaterialExtensionKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        if let Some(depth_stencil) = descriptor.depth_stencil.as_mut() {
+            depth_stencil.bias.constant = 0;
+        }
+        Ok(())
     }
 }
 
@@ -5006,6 +5061,71 @@ mod tests {
         // The bounds still hold the whole shape.
         let aabb = sorted_sky_mesh(&ring, vec![[1.0; 4]; 4]).get_aabb().unwrap();
         assert!(ring.positions.iter().all(|p| Vec3::from_array(*p).abs().cmple(Vec3::from(aabb.half_extents) + 1e-3).all()));
+    }
+
+    /// Issue #8371: the sky's sort bias orders the draws and stays out of the depth buffer. The
+    /// pipelines are the ones the renderer builds (the mesh pipeline, then the whole sky
+    /// material's `specialize`), on wgpu's no-op device.
+    #[test]
+    fn the_sky_sort_bias_is_not_a_depth_bias() {
+        use bevy::mesh::MeshVertexBufferLayouts;
+        use bevy::pbr::{MaterialPipeline, MaterialPipelineKey, MeshLayouts, MeshPipeline, MeshPipelineKey, MeshPipelineViewLayouts};
+        use bevy::render::render_resource::{BufferBindingType, CompareFunction, SpecializedMeshPipeline};
+        use bevy::render::renderer::{RenderAdapter, RenderDevice};
+        use bevy::tasks::block_on;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::NOOP,
+            flags: wgpu::InstanceFlags::default(),
+            memory_budget_thresholds: default(),
+            display: None,
+            backend_options: wgpu::BackendOptions { noop: wgpu::NoopBackendOptions { enable: true, ..default() }, ..default() },
+        });
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).expect("the no-op adapter");
+        let (device, _queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..default() })).expect("the no-op device");
+        let mut world = World::new();
+        world.insert_resource(RenderDevice::from(device));
+        world.insert_resource(RenderAdapter::new(adapter));
+        world.run_system_cached(bevy::pbr::init_mesh_pipeline_view_layouts).expect("the layouts");
+        let mesh_pipeline = MeshPipeline {
+            view_layouts: world.resource::<MeshPipelineViewLayouts>().clone(),
+            clustered_forward_buffer_binding_type: BufferBindingType::Storage { read_only: true },
+            mesh_layouts: MeshLayouts::new(world.resource::<RenderDevice>(), world.resource::<RenderAdapter>()),
+            shader: Handle::default(),
+            per_object_buffer_batch_size: None,
+            binding_arrays_are_usable: false,
+            clustered_decals_are_usable: false,
+            skins_use_uniform_buffers: false,
+            metadata_use_uniform_buffers: false,
+        };
+        let quad = Mesh::from(Rectangle::new(1.0, 1.0));
+        let layout = quad.get_mesh_vertex_buffer_layout(&mut MeshVertexBufferLayouts::default());
+        let mesh_key = MeshPipelineKey::BLEND_ALPHA | MeshPipelineKey::from_primitive_topology_and_strip_index(PrimitiveTopology::TriangleList, None);
+        let pipeline = MaterialPipeline { mesh_pipeline };
+        let new = || pipeline.mesh_pipeline.specialize(mesh_key, &layout).expect("the mesh pipeline");
+
+        let part = |alpha_mode, bias: f32| sky_material(StandardMaterial { alpha_mode, depth_bias: SKY_SORT_BIAS + bias, ..default() }, 0.0);
+        // The stars, the moon, then the cloud layers in both sets.
+        let mut parts = vec![(part(AlphaMode::Add, -30.0), -30.0), (moon_material(), -20.0)];
+        parts.extend((0..8).map(|i| (part(AlphaMode::Blend, i as f32), i as f32)));
+        for (m, bias) in parts {
+            // What the plain material would give: the sort bias as the depth bias.
+            let mut plain = new();
+            let key = MaterialPipelineKey { mesh_key, bind_group_data: m.base.bind_group_data() };
+            <StandardMaterial as Material>::specialize(&pipeline, &mut plain, &layout, key).expect("the plain material");
+            assert_eq!(plain.depth_stencil.expect("a depth state").bias.constant, (SKY_SORT_BIAS + bias) as i32);
+
+            let mut sky = new();
+            let key = MaterialPipelineKey { mesh_key, bind_group_data: m.bind_group_data() };
+            <SkyMaterial as Material>::specialize(&pipeline, &mut sky, &layout, key).expect("the sky material");
+            let depth = sky.depth_stencil.expect("a depth state");
+            assert_eq!(depth.bias, default(), "sky part at {bias}");
+            assert_eq!(depth.depth_compare, Some(CompareFunction::GreaterEqual), "nearer than the dome still passes");
+            assert_eq!(depth.depth_write_enabled, Some(false));
+
+            // The sort key keeps it, and with it the sky's place before the world.
+            assert_eq!(Material::depth_bias(&m), SKY_SORT_BIAS + bias);
+            assert!(sorts_with_sky(Material::depth_bias(&m)));
+        }
     }
 
     /// Issue #2408: the base game's and its add-ons' weathers may name a cloud texture

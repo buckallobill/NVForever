@@ -96,6 +96,10 @@ During Combat, read from the use's own package as `Game::package_def` gives it):
   gunmen: automatic weapons hold the trigger, others wait their semi-auto delay; aimed
   from the eyes at the chest, drawn from the muzzle. Each shot is counted on the use
   (`WeaponUse::shot`): more, a pause, or done.
+  A semi-automatic gun's next pull also waits until its shot leaves no sooner than the
+  gun's time between shots after the last one, counted over the frames its cycle runs (`Shooter::spaced`,
+  #8343) [design]: the cycle alone counts from within the frame, so after a shot in a long
+  frame the next could leave that much early.
 - **Targets** [design, #2652; `use_weapon::target_place`]: drawn actors keep their posed
   chest aim point. Any other present reference uses its current position
   (`fnv_ai::goal::place_of_ref`) plus the base OBND centre, or the position itself

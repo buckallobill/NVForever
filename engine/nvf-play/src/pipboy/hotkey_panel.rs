@@ -35,6 +35,7 @@ use crate::sim::SimState;
 use bevy::prelude::*;
 use fnv_sim::forms::ItemKind;
 use fnv_sim::FormId;
+use fnv_util::words::{tr, trf};
 
 /// The panel inside the menus' rectangle: 290 × 250 at 52 down [documented:
 /// `IM_HotKeyWheel`], but 420 in rather than the file's 380, 10 clear of the list's rows
@@ -275,11 +276,11 @@ pub fn assign_row(hotkeys: &mut Hotkeys, slot: usize, r: &Row, deselect: bool) -
         }
         Err(Refused::AmmoSwap) => {
             info!("hotkeys: slot 2 is Ammo Swap: {} not assigned", r.name);
-            "Key 2 is Ammo Swap".into()
+            tr("Key 2 is Ammo Swap").into()
         }
         Err(Refused::NotUsable) => {
             info!("hotkeys: {} cannot be hotkeyed", r.name);
-            format!("Can't hotkey {}", r.name)
+            trf("Can't hotkey {name}", &[("name", &r.name)])
         }
     }
 }
@@ -377,9 +378,9 @@ pub fn panel_line(hotkeys: &Hotkeys, hold: &HotkeyHold, sim: &SimState) -> Optio
     hold.said.clone().or_else(|| {
         let slot = hold.slot?;
         if hotkeys.is_ammo_swap(slot) {
-            return Some("Ammo Swap".into());
+            return Some(tr("Ammo Swap").into());
         }
-        Some(hotkeys.0[slot].map_or_else(|| "Empty".into(), |s| sim.name(FormId(s.item)).as_deref().unwrap_or("?").to_string()))
+        Some(hotkeys.0[slot].map_or_else(|| tr("Empty").into(), |s| sim.name(FormId(s.item)).as_deref().unwrap_or("?").to_string()))
     })
 }
 

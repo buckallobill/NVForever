@@ -1,0 +1,14 @@
+[[scenario]]
+name = "script-game-settings"
+source = "#9723 (docs/spec-notes/builtin-gmst-defaults.md, \"The other systems' settings\"): a game setting a script changes reaches the systems outside combat, one no master sets too"
+note = "In Goodsprings the console sets the repair cost factor to 10, the inventory repair's fRepairMin and fRepairMax (which no master sets) to 9, and the karma for an evil kill to 7; the repair menu asks 550 caps for the 9mm pistol at 35%, five times what it asks without the change; the Pip-Boy mends the 10mm pistol at 40% with the one at 30% to full, not part of the way; killing Violet gives 7 karma"
+areas = ["script", "items", "pipboy"]
+paths = ["engine/nvf-play/src/repair.rs", "engine/nvf-play/src/pipboy/repair.rs", "crates/fnv-game/src/crime.rs", "crates/fnv-sim/src/settings.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_TILE_MENUS = "", NVFOREVER_HOME = "script-settings-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_CONSOLE = "7:SetNumericGameSetting \"fItemRepairCostMult\" 10;SetNumericGameSetting \"fRepairMin\" 9;SetNumericGameSetting \"fRepairMax\" 9;SetNumericGameSetting \"fKarmaModKillingEvilActor\" 7;8:close", NVF_PLAY_TEST_SCRIPT = "9:call:player:AddItemHealthPercent:Weap10mmPistol:1:0.4,9.5:call:player:AddItemHealthPercent:Weap10mmPistol:1:0.3,21.2:call:player:AddItemHealthPercent:WeapNV9mmPistol:1:0.35,22:call:RaulREF:ShowRepairMenu,26:kill:FiendVioletRef", NVF_PLAY_TEST_PIPBOY = "12:open,13:page=items,13.5:tab=0,15:repair=open,16:repair=down,18:repair=use,20:close", NVF_PLAY_TEST_REPAIR = "24.5:done" }
+args = ["--cell", "Goodsprings", "--pos=-46800,65000,4600", "--play", "--hour", "12", "--no-voice", "--npc-packages", "FiendVioletRef"]
+run_seconds = 30
+expect = [
+  { re = 'pipboy repair: 10mm Pistol [34]0% with 10mm Pistol [34]0% -> 100%', label = "the inventory repair uses the settings no master sets" },
+  { re = 'repair menu: open, .*9mm Pistol 35% 550 caps', label = "the repair menu asks five times the caps" },
+  { re = 'crime: karma \+7 for killing .*\(Evil\)', label = "the kill gives the karma the script set" },
+]

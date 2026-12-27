@@ -169,12 +169,14 @@ visual term, and the detector's skill minus the target's skill times a factor
   removes the running factor. `act` = the weapon's action sound times fSneakActionMult
   (2); firing is 100 loud, 50 normal, 10 silent (iSoundLevelLoud/Normal/Silent).
 - **Visual**: `V = a · seen · L · M · B · I`, where `seen` is 0 if the detector cannot see
-  the target and 1 otherwise; `M = 1 + 0.01·moving + 0.2·running`
-  (fSneakLightMoveMult, fSneakLightRunMult); `L = (fDetectionSneakLightMod (0) + light ·
+  the target and 1 otherwise; `M = 1 + 0.01·moving + 0.2·run mode`
+  (fSneakLightMoveMult, fSneakLightRunMult; the run mode, standing still too [observed:
+  #9907, det_13]); `L = (fDetectionSneakLightMod (0) + light ·
   n) · fSneakLightMult (1.4)`, with `n` = fDetectionNightEyeBonus (3, the product capped at
   100) when the detector has a non-zero NightEye value and 1 otherwise; `B` (blindness) is
-  always 1 in New Vegas; `I` = fSneakStealthboyMult (0) when the target's Invisibility or
-  Chameleon is at least 1, else 1.
+  always 1 in New Vegas; `I` = 0 when the target's Invisibility or
+  Chameleon is at least 1, else 1; the page's fSneakStealthboyMult there changes nothing
+  [observed: #9907, det_10].
 - **Detector skill** comes from Perception, not Sneak: `P = 10 + 80 · PER / 10`
   (fSneakPerceptionSkillMin 10, Max 90), then `Kd = a · P · (1 + 0.2·inCombat −
   0.2·asleep − 0.4·inCombatWithSomeoneElse)` (fSneakAlertMod, fSneakSleepBonus,
@@ -326,7 +328,19 @@ watcher 91 in all five pairs (FAIL).
     an ally or was set on it by a script fights it as before [hypothesis for the hit and the
     call: not tried].
   - Applies to every target, not the player alone [hypothesis: only the player was tried].
-  - Different here: a cloak put on in a fight ended it 1 to 2 s later in the original; ours
+  - **Against these trials** [observed: p68a, p68c, p68d, p68f, p68h_0 and _2 to _5, p68i_0 to
+    _6, all `_10085`, 2026-12-27]: a Powder Ganger whose faction a script made the player's
+    enemy does fight a cloaked player who stands still. From 500 units it fought in 30 of 30
+    trials within 1 s, whichever cloak (Stealth Boy, Chameleon 75 or 100, Invisibility 100),
+    before the player read as detected. From 1,500 units it fought in 8 of 24, in none of the
+    five with Chameleon 100. Put on in a fight, no cloak ended it within 25 s (0 of 41), though
+    the player was then undetected most of the time. The item and `SetAV Chameleon 75` read and
+    act the same. A ganger that is not the player's enemy never fought, cloaked or not; the
+    trials above did not record how theirs stood to the player, so that may be the difference
+    [hypothesis]. The rule here is unchanged; #10085 decides.
+  - Different here: a cloak put on in a fight ended it 1 to 2 s later in the original (one
+    capture; not seen again in the 41 trials above, but in 4 of 11 with a Stealth Boy the enemy
+    read as out of combat for one reading, 2 to 3 s in); ours
     keeps the target for 10 s (alert.md §2, #9213). After the shot GetPCDetectionState was 0
     once the player was no longer detected; ours reads 1 while the hostile searches.
   - Not known: a walk (observer check 9149-stealth-boy-walk-and-distance).

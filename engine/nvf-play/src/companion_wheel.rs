@@ -418,6 +418,33 @@ fn keys(
     }
 }
 
+/// A teammate keeps the authored companion wheel; its Talk opens the Code Mods 0.2
+/// programmatic dialogue root registered for the companion when there is one
+/// (`Phase2cBridge::find_dialogue_root`, ref or base), in the shape activation opens it
+/// (`activate.rs`), instead of the authored GREETING topic (#9728). False when no root is
+/// registered for it.
+fn codemod_talk(rt: &mut crate::script::Runtime, sim: &mut SimState, bridge: &crate::codemod_p2c::Phase2cBridge, companion: FormId, name: &str) -> bool {
+    let Some(root) = bridge.find_dialogue_root(companion.0, sim.base_of(companion.0).map(|f| f.0), None) else { return false };
+    let speaker_name = sim.base_of(companion.0).and_then(|b| sim.name(b)).map(|n| n.to_string()).unwrap_or_else(|| name.to_string());
+    let evaluated = with_world(rt, sim, |rt| {
+        root.choices.iter().map(|c| crate::codemod_p2c::evaluate_dialogue_choice(c, &mut rt.game)).collect::<Vec<_>>()
+    });
+    rt.game.close_companion_wheel();
+    bridge.set_active_dialogue(Some(crate::codemod_p2c::ActiveCodemodDialogue {
+        owner_mod_id: root.owner.mod_id.to_string(),
+        root_token: Some(root.token.get()),
+        npc: bridge.resolve_bridge_ref(companion.0),
+        speaker_name,
+        node_id: root.node_id,
+        line_text: Some(root.greeting),
+        line_remaining: 0.0,
+        choices: evaluated,
+        selected: 0,
+        close_after_line: false,
+    }));
+    true
+}
+
 /// Carry out what the player did.
 #[allow(clippy::too_many_arguments)]
 fn apply(
@@ -428,6 +455,7 @@ fn apply(
     mut next: ResMut<NextState<PlayState>>,
     time: AidTime,
     mut stats: ResMut<WheelStats>,
+    p2c: Option<Res<crate::codemod_p2c::Phase2cBridge>>,
 ) {
     let inputs: Vec<WheelInput> = input.read().copied().collect();
     let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) else { return };
@@ -443,6 +471,18 @@ fn apply(
             WheelInput::Use(command) => {
                 let label = s.buttons.iter().find(|b| b.command == command).map_or("?", |b| b.label);
                 let c = s.companion;
+                // A Code Mod companion's Talk opens its programmatic dialogue root, not the
+                // authored GREETING topic (#9728); every other command is the authored one.
+                if command == Command::Talk && s.buttons.iter().any(|b| b.command == command && b.enabled) {
+                    let name = s.name.clone();
+                    if p2c.as_deref().is_some_and(|bridge| codemod_talk(rt, &mut sim, bridge, c, &name)) {
+                        info!("companion wheel: {} ({label}): the Code Mod dialogue starts with {name}", command.name());
+                        stats.commands.push(command.name().to_string());
+                        screen.0 = None;
+                        next.set(PlayState::Playing);
+                        return;
+                    }
+                }
                 let r = with_world(rt, &mut sim, |rt| rt.game.wheel_command(command));
                 let g = &rt.game;
                 let said = |info: FormId| format!("{} says {}", g.data.name(c), g.data.name(info));
@@ -774,5 +814,99 @@ mod tests {
             n += 1;
         }
         assert!(n > 0, "the scenario uses the aid");
+    }
+
+    /// A wheel open on a teammate whose Code Mod registered a programmatic dialogue root
+    /// for it: the fixture shared by the two tests below (#9728).
+    fn teammate_wheel_app() -> App {
+        use fnv_codemod::modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind};
+        use fnv_codemod::owned_handles::HandleToken;
+        use fnv_codemod::phase2c::{DialogueChoice, DialogueTarget, Phase2cAction, Phase2cCommand, Phase2cHost};
+        use fnv_sim::forms::{ActorBase, BaseData, BaseForm};
+
+        const BASE: u32 = 0x7700;
+        const COMPANION: u32 = 0x7701;
+        let actor = BaseForm {
+            id: FormId(BASE),
+            sig: *b"NPC_",
+            edid: Some("TestCompanion".into()),
+            name: Some("Test Companion".into()),
+            script: None,
+            prompt: None,
+            voice_filter: false,
+            data: BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None }),
+        };
+        let mut placed = crate::sim::test_world::placed(COMPANION, BASE);
+        placed.sig = *b"ACHR";
+        let sim = crate::sim::test_world::sim(vec![actor], vec![placed]);
+        let bridge = crate::codemod_p2c::Phase2cBridge::default();
+        bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::RegisterDialogueRoot {
+            owner: OwnerScope::new(SessionEpoch(1), "test-mod".to_owned(), InstanceGeneration(1), TierKind::Gameplay),
+            token: HandleToken::new(1).unwrap(),
+            target: DialogueTarget::ActorRef(COMPANION),
+            node_id: "root".into(),
+            greeting: "Hello from the mod".into(),
+            choices: vec![DialogueChoice { id: "bye".into(), text: "Bye".into(), check: None, goodbye: true }],
+        })]);
+        let mut script = ScriptState::over_no_plugins();
+        {
+            let rt = script.rt.as_mut().unwrap();
+            rt.game.extra.entry(FormId(COMPANION)).or_default().teammate = true;
+            assert!(rt.game.open_companion_wheel(FormId(COMPANION)), "a teammate has the companion wheel");
+        }
+        let session = Session {
+            companion: FormId(COMPANION),
+            name: "Test Companion".into(),
+            buttons: Command::ALL.iter().map(|&c| WheelButton { command: c, alt: false, enabled: true, label: c.label(false), context: None }).collect(),
+            unavailable: vec![None; Command::ALL.len()],
+            selected: None,
+            exit_hover: false,
+            fresh: false,
+            refreshed: 0.0,
+        };
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<crate::pause::PlayClock>()
+            .init_resource::<NextState<PlayState>>()
+            .init_resource::<WheelStats>()
+            .insert_resource(WheelScreen(Some(session)))
+            .insert_resource(sim)
+            .insert_resource(script)
+            .insert_resource(bridge)
+            .add_message::<WheelInput>()
+            .add_systems(Update, apply);
+        app
+    }
+
+    #[test]
+    fn talk_on_a_teammates_wheel_opens_its_code_mod_dialogue_root() {
+        let mut app = teammate_wheel_app();
+        app.world_mut().resource_mut::<bevy::ecs::message::Messages<WheelInput>>().write(WheelInput::Use(Command::Talk));
+        app.update();
+        let bridge = app.world().resource::<crate::codemod_p2c::Phase2cBridge>();
+        let active = bridge.active_dialogue().expect("Talk opens the Code Mod dialogue root");
+        assert_eq!(active.node_id, "root");
+        assert_eq!(active.line_text.as_deref(), Some("Hello from the mod"));
+        assert_eq!(active.speaker_name, "Test Companion");
+        assert_eq!(active.choices.len(), 1);
+        assert!(active.choices[0].goodbye, "a choice without a check is offered");
+        assert!(app.world().resource::<WheelScreen>().0.is_none(), "the wheel closes for the dialogue");
+        assert!(matches!(app.world().resource::<NextState<PlayState>>(), NextState::Pending(PlayState::Playing)));
+        let script = app.world().resource::<ScriptState>();
+        let game = &script.rt.as_ref().unwrap().game;
+        assert!(game.dialogue.is_none(), "no authored GREETING conversation starts");
+        assert_eq!(game.companions.wheel, None);
+    }
+
+    #[test]
+    fn a_wheels_other_commands_stay_the_authored_ones_with_a_root_registered() {
+        let mut app = teammate_wheel_app();
+        app.world_mut().resource_mut::<bevy::ecs::message::Messages<WheelInput>>().write(WheelInput::Use(Command::BackUp));
+        app.update();
+        assert!(app.world().resource::<crate::codemod_p2c::Phase2cBridge>().active_dialogue().is_none(), "Back Up is not Talk");
+        let script = app.world().resource::<ScriptState>();
+        let game = &script.rt.as_ref().unwrap().game;
+        assert!(game.companions.back_ups.contains_key(&FormId(0x7701)), "the authored Back Up command ran");
+        assert!(app.world().resource::<WheelScreen>().0.is_some(), "the wheel stays open as before");
     }
 }

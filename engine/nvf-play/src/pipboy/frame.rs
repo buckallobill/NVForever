@@ -55,6 +55,8 @@ pub const FADE: f32 = 60.0;
 /// it up to the first card.
 const TITLE_X: f32 = 70.0;
 const TITLE_GAP: f32 = 20.0;
+/// The least part of its size a title is drawn at ([`heading_title`]).
+const TITLE_LEAST: f32 = 0.5;
 const LEAD_LINE: f32 = 50.0;
 /// A card of figures: its title 5 in, its value right-aligned 10 from its right end,
 /// both 20 down, in font 2.
@@ -363,8 +365,8 @@ pub fn heading(p: &mut ChildSpawnerCommands, c: &mut Ctx, title: &str, cards: &[
     let line = amber(LINE);
     c.fade(p, x0, y0, FADE, false, line);
     c.line(p, x0, y0, LEAD_LINE, THICK, line);
-    let after = heading_title(p, c, title);
     let first = cards.first().map_or(MAIN.width(), |k| k.x);
+    let after = heading_title(p, c, title, first);
     if x0 + first > after {
         c.line(p, after, y0, x0 + first - after, THICK, line);
     }
@@ -384,13 +386,23 @@ pub fn lead_line_end() -> f32 {
 /// standing on the line in its place ([`header`], lifting above it only when heading text
 /// runs into the boxes), and the line runs on from the lead line
 /// [design: the owner, 2026-10-31, not the page's name twice].
-pub fn heading_title(p: &mut ChildSpawnerCommands, c: &mut Ctx, title: &str) -> f32 {
+/// A title too long to end [`TITLE_GAP`] short of `first`, where the first card starts from the
+/// menus' left edge, is drawn smaller on the same line [design: a language's longer word, #9920].
+pub fn heading_title(p: &mut ChildSpawnerCommands, c: &mut Ctx, title: &str, first: f32) -> f32 {
     let (x0, y0) = (MAIN.min.x, MAIN.min.y);
     if c.kit.screen {
         return x0 + LEAD_LINE;
     }
     let top=y0-base(&c.kit.face(4).font)+THICK;
-    let w = c.text(p, 4, title, x0 + TITLE_X, top, Align::Left, c.bright());
+    let full = c.width(4, title);
+    let fit = ((first - TITLE_X - TITLE_GAP) / full.max(1.0)).clamp(TITLE_LEAST, 1.0);
+    let w = full * fit;
+    {
+        let _units = crate::interface::units_at(crate::interface::unit_scale() * fit);
+        // The letters keep standing where the full size's do.
+        let baseline = top + base(&c.kit.face(4).font);
+        c.text(p, 4, title, (x0 + TITLE_X) / fit, baseline / fit - base(&c.kit.face(4).font), Align::Left, c.bright());
+    }
     p.spawn((at(x0+TITLE_X,top,w,c.line_height(4)),super::tab_swipe::Strip(super::tab_swipe::Kind::Sections),Pickable::IGNORE));
     x0 + TITLE_X + w + TITLE_GAP
 }
@@ -405,8 +417,8 @@ pub fn heading_named(p: &mut ChildSpawnerCommands, c: &mut Ctx, title: &str, nam
     c.fade(p, x0, y0, FADE, false, line);
     c.line(p, x0, y0, LEAD_LINE, THICK, line);
     let top = y0 - base(&c.kit.face(4).font) + THICK;
-    let after = heading_title(p, c, title);
     let right = MAIN.max.x - right_in;
+    let after = heading_title(p, c, title, MAIN.width());
     let name_w = c.text(p, 4, name, right, top, Align::Right, bright);
     let stop = right - name_w - TITLE_GAP;
     if stop > after {
@@ -530,11 +542,13 @@ pub fn tab_boxes(widths: &[f32]) -> (Vec<Rect>, f32) {
 }
 
 /// The tab line along the foot: a vertical line rising at each end, the tabs' names in
-/// font 2 joined by lines at their middle, the tab shown boxed and filled.
-fn tab_line(p: &mut ChildSpawnerCommands, c: &mut Ctx, page: Page, current: usize) {
+/// font 2 joined by lines at their middle, the tab shown boxed and filled; the tabs as the
+/// page shows them (the DATA page's Social tab in a co-op session, [`Page::order`]).
+fn tab_line(p: &mut ChildSpawnerCommands, c: &mut Ctx, page: Page, current: usize, social: bool) {
     let line = amber(LINE);
     let bright = c.bright();
-    let names = page.tabs();
+    let order = page.order(social);
+    let names: Vec<&str> = order.iter().map(|&t| page.tab_name(t)).collect();
     let text_h = c.line_height(2);
     let widths: Vec<f32> = names.iter().map(|n| c.width(2, n)).collect();
     let (boxes, gap) = tab_boxes(&widths);
@@ -542,7 +556,7 @@ fn tab_line(p: &mut ChildSpawnerCommands, c: &mut Ctx, page: Page, current: usiz
     c.fade(p, MAIN.min.x, TABLINE_Y + THICK / 2.0, FADE, true, line);
     c.fade(p, MAIN.max.x - THICK, TABLINE_Y + THICK / 2.0, FADE, true, line);
     let mut x = MAIN.min.x;
-    for (i, (name, r)) in names.iter().zip(&boxes).enumerate() {
+    for ((&i, name), r) in order.iter().zip(&names).zip(&boxes) {
         c.line(p, x, TABLINE_Y - THICK / 2.0, gap, THICK, line);
         x = r.max.x;
         let r = Rect::new(r.min.x, TABLINE_Y - half, r.max.x, TABLINE_Y + half);
@@ -600,7 +614,7 @@ pub fn hover_boxes(mut pip: ResMut<PipBoy>, mut boxes: Query<(&TabHoverBox, &mut
     }
 }
 
-type ShownFrame = (Page, usize, Frame, bool, bool, u32);
+type ShownFrame = (Page, usize, Frame, bool, bool, u32, u32, bool);
 
 /// Rebuild the frame (and with it every page's body) when the Pip-Boy's page or tab
 /// changed, or it came up, or a page went over to its tiles or back, or the screen
@@ -655,7 +669,7 @@ pub fn draw(
     } else {
         false
     };
-    let want = pip.shown().then(|| (pip.page, pip.tab(), pip.frame, tiled, lifted, crate::cjk_font::revision()));
+    let want = pip.shown().then(|| (pip.page, pip.tab(), pip.frame, tiled, lifted, crate::cjk_font::revision(), fnv_util::words::generation(), pip.social));
     if want == *shown && (want.is_none() || !roots.is_empty()) {
         return;
     }
@@ -663,7 +677,7 @@ pub fn draw(
     for e in &roots {
         commands.entity(e).despawn();
     }
-    let Some((page, tab, frame, tiled, lifted, _)) = want else { return };
+    let Some((page, tab, frame, tiled, lifted, .., social)) = want else { return };
     // The screen menu is plain, as the barter menu is: the device's own screen around the
     // pages is `device_screen.rs`'s, on the device only (docs/design/screen-menu.md §2).
     let device = frame == Frame::Device;
@@ -676,14 +690,14 @@ pub fn draw(
             header(r, &mut c, page, lifted);
         }
         if !tiled {
-            hand_built_page(r, &mut c, page, tab);
+            hand_built_page(r, &mut c, page, tab, social);
         }
     });
 }
 
 /// What a hand-built page has inside the shell: the tab line and the body its module fills.
-fn hand_built_page(r: &mut ChildSpawnerCommands, c: &mut Ctx, page: Page, tab: usize) {
-    tab_line(r, c, page, tab);
+fn hand_built_page(r: &mut ChildSpawnerCommands, c: &mut Ctx, page: Page, tab: usize, social: bool) {
+    tab_line(r, c, page, tab, social);
     r.spawn((at(0.0, 0.0, CANVAS.x, CANVAS.y), PageBody { page, tab }, Pickable::IGNORE));
 }
 

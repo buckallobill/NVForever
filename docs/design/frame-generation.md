@@ -93,6 +93,14 @@ this real frame's HUD exactly, its see-through and faint parts included. Cost: t
 twice and one full-screen blend a real frame. `NVF_FG_UI_LAYER=0` keeps the mode below, for
 comparisons.
 
+*A tool's panel* (2026-12-26, #8789): the visual preset editor and the Code Mod DevTools are
+drawn by egui in a pass of its own after `ui_pass`, not in the UI phase, so the layer had no
+panel and the panel was on the real frames only: it flashed at the real frame rate. While a
+panel is open egui's pass is now drawn a second time, alone, into the camera's second main
+texture, and put over the layer; DLSS's UI colour and alpha is made from the same layer. The
+order of egui's pass and the generated frame was also not fixed; it is now (the panel first).
+Nothing of it runs with frame generation off or no panel open.
+
 *Why it was needed* [observed: #3595, the HP bar's ticks doubled or
 smeared in motion]: the HUD-less mode below takes the HUD's pixel in proportion to how much the
 two frames differ, saturating at about 10% (`CalculateStaticContentFactor`), so the HUD's

@@ -1,5 +1,6 @@
 //! [design] First entry to Mods. See docs/spec-notes/mod-manager.md.
 use super::*;
+use crate::theme;
 
 pub(super) fn mo2_start(
     usvfs_loaded: bool,
@@ -233,8 +234,8 @@ impl App {
                             Step::Ask => ("Skip for good", "Cancel"),
                             Step::Confirm => ("Yes, skip it", "Cancel"),
                         };
-                        let first = ui.button(a);
-                        let second = ui.button(b);
+                        let first = ui.add(theme::button(theme::Kind::Regular, a));
+                        let second = ui.add(theme::button(theme::Kind::Regular, b));
                         if std::mem::take(&mut self.warning.focus) {
                             if main { first.request_focus(); } else { second.request_focus(); }
                         }

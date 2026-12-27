@@ -55,6 +55,7 @@ pub mod step_cores;
 pub mod swim;
 mod tapered_cylinder;
 pub mod terrain;
+pub mod trap_zones;
 pub mod vehicles;
 pub mod water;
 pub mod world;

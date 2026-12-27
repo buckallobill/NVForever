@@ -2,7 +2,7 @@
 name = "pipboy-first-open"
 source = "issue #1803; docs/spec-notes/pipboy.md section 8: hidden start warm-up and the first visible raise"
 areas = ["pipboy", "loading", "pipelines"]
-paths = ["engine/nvforever/src/pipboy_ready.rs", "engine/vendor/bevy_pbr/src/material.rs", "engine/nvforever/src/pipboy_arm.rs", "engine/nvforever/src/player_body.rs", "engine/nvforever/src/pipeline_gate.rs", "engine/nvf-play/src/pipboy.rs", "engine/nvf-play/src/loading.rs"]
+paths = ["engine/nvforever/src/pipboy_ready.rs", "engine/vendor/bevy_pbr/src/material.rs", "engine/nvforever/src/pipboy_arm.rs", "engine/nvforever/src/player_body.rs", "engine/nvforever/src/pipeline_gate.rs", "engine/nvf-play/src/pipboy.rs", "engine/nvf-play/src/loading.rs", "engine/nvf-base/src/loading.rs"]
 env = { NVF_PLAY_TEST_TILE_MENUS = "", NVF_PLAY_TEST_SCRIPT_MENUS = "0.25", NVF_PLAY_TEST_PIPELINE_LOG = "1", NVF_PLAY_TEST_PIPELINE_DEFS = "1", NVF_PLAY_TEST_PIPBOY_DRAW = "1", NVF_PLAY_TEST_PIPBOY = "5:open,8:page=stats,10:close", NVF_PLAY_TEST_SHOTS = "4.9:first_down.png,5.3:first_a.png,5.8:first_b.png,6.5:first_c.png,8.5:first_d.png,10.8:first_closed.png" }
 args = ["--play", "--cell", "Goodsprings", "--no-voice", "--hour", "12", "--size", "1280x720"]
 run_seconds = 11

@@ -4,7 +4,7 @@ name = "doc-windows-day-staged"
 source = "#8580 (docs/spec-notes/world.md §8 \"External emittance\", \"A place loaded ahead\"): Doc Mitchell's house at 12:00 with the Seamless doors row on: the window panes and rays (XEMI NVInteriorRegion 0x00169BD1) and the lamps by the windows (NewVegasRegion 0x00104160) get the day sunlight (255, 227, 170) once and keep it through the staging of the Mojave; Goodsprings' lamps outside are black by day"
 note = "as doc-windows-night-staged, at noon. Nobody looked at the screen for this scenario: the log lines are the check"
 areas = ["renderer", "lights"]
-paths = ["engine/nvforever/src/emittance.rs", "engine/nvforever/src/physical_ibl.rs", "crates/fnv-world/src/lighting.rs", "engine/nvf-play/src/seamless/stage.rs"]
+paths = ["engine/nvf-shader-types/src/lib.rs", "engine/nvforever/src/emittance.rs", "engine/nvforever/src/physical_ibl.rs", "crates/fnv-world/src/lighting.rs", "engine/nvf-play/src/seamless/stage.rs"]
 env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_START_SETTINGS = "seamless-doors", NVF_PLAY_TEST_WAIT_READY = "1" }
 args = ["--play", "--cell", "GSDocMitchellHouse", "--hour", "12", "--no-voice", "--no-messages", "--no-npc-packages"]
 run_seconds = 4

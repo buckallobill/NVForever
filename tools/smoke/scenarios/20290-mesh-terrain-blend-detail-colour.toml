@@ -2,7 +2,7 @@
 name = "mesh-terrain-blend-detail-colour"
 source = "[design] #2661: the test aid NVF_PLAY_TEST_MESH_BLEND_DETAIL=colour keeps the colour cache alone (no palette, no detail rows), for comparison with the landscape's own layers (engine/nvforever/src/mesh_terrain_blend.rs detail_capability; terrain_surface.rs update_cache)"
 areas = ["rendering", "terrain", "graphics"]
-paths = ["engine/nvforever/src/mesh_terrain_blend.rs", "engine/nvforever/src/terrain_surface.*", "engine/nvforever/src/terrain_surface_mips.wgsl", "engine/nvforever/src/terrain.*", "engine/nvf-assets/src/nif_surface_blend.rs", "engine/nvf-assets/src/nif_surface_bindings.wesl", "engine/nvf-assets/src/nif_material.wesl"]
+paths = ["engine/nvf-shader-types/src/lib.rs", "engine/nvforever/src/mesh_terrain_blend.rs", "engine/nvforever/src/terrain_surface.*", "engine/nvforever/src/terrain_surface_mips.wgsl", "engine/nvforever/src/terrain.*", "engine/nvf-assets/src/nif_surface_blend.rs", "engine/nvf-assets/src/nif_surface_bindings.wesl", "engine/nvf-assets/src/nif_material.wesl"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_MESH_BLEND_DETAIL = "colour", NVF_PLAY_TEST_SHOTS = "14:mesh_terrain_blend_detail_colour.png" }
 args = ["--play", "--cell", "Goodsprings", "--hour", "12.5", "--no-voice", "--no-messages", "--graphics-only", "mesh-terrain-blend"]
 run_seconds = 20

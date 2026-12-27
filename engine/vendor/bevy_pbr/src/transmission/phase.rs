@@ -24,6 +24,12 @@ use indexmap::IndexMap;
 pub struct Transmissive3d {
     /// This item contributes to the scene color copied for the remaining items.
     pub before_copy: bool,
+    /// NVForever transmission after readers (#8959): this item reads a copy taken after
+    /// every other reader has drawn, so it sees them (a refracting shape over water).
+    pub after_readers: bool,
+    /// NVForever transmission after readers (#8959): this reader draws nothing, so the
+    /// readers after the others need no copy of their own for it.
+    pub draws_nothing: bool,
     pub sorting_info: TransparentSortingInfo3d,
     pub distance: f32,
     pub pipeline: CachedRenderPipelineId,
@@ -86,11 +92,13 @@ impl PhaseItem for Transmissive3d {
 
 impl SortedPhaseItem for Transmissive3d {
     // NOTE: Values increase towards the camera. Back-to-front ordering for transmissive means we need an ascending sort.
-    type SortKey = (bool, FloatOrd);
+    // NVForever: the items that contribute to the copy, then the readers, then the readers
+    // that read a copy taken after them (`after_readers`), each back to front.
+    type SortKey = (bool, bool, FloatOrd);
 
     #[inline]
     fn sort_key(&self) -> Self::SortKey {
-        (!self.before_copy, FloatOrd(self.distance))
+        (!self.before_copy, self.after_readers, FloatOrd(self.distance))
     }
 
     #[inline]

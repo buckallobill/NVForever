@@ -616,7 +616,12 @@ impl RefTable {
                     return (None, true, issues);
                 }
                 let pr = load_ref(lo, schema, pi, FormId(fid), r, FormId(e.cell), e.persistent, &mut issues).map(|mut pr| {
-                    pr.base = FormId(ix.resolve_base(fid, pr.base.0));
+                    if let Some(s) = ix.swap(fid, pr.base.0, pr.pos) {
+                        pr.base = FormId(s.base);
+                        pr.pos = s.transform.position.unwrap_or(pr.pos);
+                        pr.rot = s.transform.rotation.unwrap_or(pr.rot);
+                        pr.scale = s.transform.scale.or(pr.scale);
+                    }
                     pr
                 });
                 (pr, false, issues)

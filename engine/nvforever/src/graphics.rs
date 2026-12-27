@@ -304,6 +304,8 @@ pub struct Graphics {
     pub rt_bounce_look: crate::rt_settings::Look,
     /// The ray-traced lamp shadows (off in every preset) [design, #3009].
     pub rt_lamp_shadows: bool,
+    /// Depth-tested replacements for interior window cards [design, #4698].
+    pub interior_beams: bool,
 }
 
 /// The settings key of the Authored materials row (#2981).
@@ -351,7 +353,7 @@ impl Reflections {
 /// The keys of `--graphics-only`: the settings page's switches and the anti-aliasing,
 /// shadow-filter, full-detail, distant-object, cloud-level, reflection and bounce-look choices
 /// that are not vanilla's, in the order of [`Graphics::describe`].
-pub const KEYS: [&str; 42] = [
+pub const KEYS: [&str; 43] = [
     "ambient-occlusion",
     "fine-shadows",
     "bloom",
@@ -381,6 +383,7 @@ pub const KEYS: [&str; 42] = [
     "volumetric-clouds-performance",
     "volumetric-clouds-high",
     "volumetric-light",
+    "interior-beams",
     "aerial-perspective",
     "night-sky-detail",
     "physical-pbr",
@@ -493,6 +496,8 @@ impl Graphics {
             rt_bounce_outdoors: false,
             rt_bounce_look: crate::rt_settings::Look::Faithful,
             rt_lamp_shadows: false,
+            // Off in every preset: an addition of our own [design, #4698].
+            interior_beams: false,
         }
     }
 
@@ -550,6 +555,7 @@ impl Graphics {
             crate::rt_settings::BOUNCE_KEY => &mut self.rt_bounce_light,
             crate::rt_settings::OUTDOORS_KEY => &mut self.rt_bounce_outdoors,
             crate::rt_settings::LAMP_SHADOWS_KEY => &mut self.rt_lamp_shadows,
+            "interior-beams" => &mut self.interior_beams,
             _ => return None,
         })
     }
@@ -639,6 +645,7 @@ impl Graphics {
             (self.distant_objects != crate::distant_objects::DistantObjects::Off, self.distant_objects.describe()),
             (self.volumetric_clouds, "volumetric clouds"),
             (self.volumetric_light, "volumetric light"),
+            (self.interior_beams, "interior beams"),
             (self.aerial_perspective, "aerial perspective"),
             (self.night_sky_detail, "night sky detail"),
             (self.physical_pbr, "physical PBR lighting"),
@@ -1037,6 +1044,9 @@ impl Plugin for GraphicsPlugin {
             .add_systems(Update, (crate::upscaler::follow_request, apply, sun_shadow_key.pipe(sun_shadow_quality).after(crate::sky::update_sky)).chain())
             .add_systems(Update, crate::upscaler::announce_missing_files.after(crate::upscaler::follow_request))
             .add_systems(PostUpdate, log_shadow_map.before(bevy::light::SimulationLightSystems::UpdateDirectionalLightCascades));
+        if let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) {
+            render_app.add_systems(bevy::render::ExtractSchedule, extract_shadow_far_fade);
+        }
         if let Some(ft) = self.2.clone().filter(|f| f.every > 0.0) {
             // GPU time per render pass (timestamp queries), logged with the frame time.
             ensure_render_diagnostics(app);
@@ -1242,6 +1252,47 @@ fn apply_shadow_step(commands: &mut Commands, sky: &SkyState, start: (bool, f32,
 /// 2026-11-02 (#1369): by night the light is dimmer and softer and the dark hides the far
 /// shadows; by day's settings they cost about 2.5 ms on the Strip at 22:00, RTX 4070].
 pub const MOON_SHADOW_DISTANCE: f32 = 3_000.0;
+/// On the sun while it casts the moon's shadows (#8996): its one cascade fades to unshadowed
+/// over the outer part of [`MOON_SHADOW_DISTANCE`] ([`far_fade_span`]) instead of ending in
+/// a hard edge across the facades 3,000 units away [engineering choice]. Mirrored onto the
+/// render world as bevy_pbr's `NvfShadowFarFade` ([`extract_shadow_far_fade`]), which
+/// the vendored `shadows.wesl` `fetch_directional_shadow` reads. Not by day: the day's
+/// last cascade hands on to the terrain's shadow-height map past its far bound
+/// (sun_visibility.rs), and the day's look is left as it was.
+#[derive(Component, Clone, Copy, Default, Debug, PartialEq)]
+pub struct ShadowFarFade;
+
+/// Where a far-fading light's last cascade starts to fade and where it is unshadowed, in
+/// game units from the camera, for its cascades `config` (the vendored `shadows.wesl`
+/// `fetch_directional_shadow` computes the same on the GPU): over the same outer share of
+/// the last far bound over which a cascade blends into the next (`overlap_proportion`).
+/// The moon's: 2,400 to 3,000.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn far_fade_span(config: &CascadeShadowConfig) -> Option<(f32, f32)> {
+    let far = *config.bounds.last()?;
+    Some(((1.0 - config.overlap_proportion) * far, far))
+}
+
+/// Mirror [`ShadowFarFade`] onto the render-world entity of each [`Sun`] as bevy_pbr's
+/// `NvfShadowFarFade` (the way ssao_lighting.rs mirrors the primary key light).
+#[allow(clippy::type_complexity)]
+fn extract_shadow_far_fade(
+    mut commands: Commands,
+    suns: bevy::render::Extract<Query<(bevy::render::sync_world::RenderEntity, Has<ShadowFarFade>), With<Sun>>>,
+    marked: Query<Entity, With<bevy::pbr::NvfShadowFarFade>>,
+) {
+    for e in &marked {
+        if !suns.iter().any(|(s, fade)| fade && s == e) {
+            commands.entity(e).try_remove::<bevy::pbr::NvfShadowFarFade>();
+        }
+    }
+    for (e, fade) in &suns {
+        if fade && !marked.contains(e) {
+            commands.entity(e).try_insert(bevy::pbr::NvfShadowFarFade);
+        }
+    }
+}
+
 /// Below this share of its strength (the fade at the horizon) the sun or moon casts no
 /// shadows at all: its maps are not drawn [engineering choice: at a tenth of the light the
 /// shadow is too faint to see go].
@@ -1306,6 +1357,11 @@ impl SunShadowKey {
             SunShadows::Day => Some(crate::sky::shadow_cascades(self.distance, self.reach, self.cascades, self.map)),
         }
     }
+    /// Whether the sun's last cascade fades out under this key ([`ShadowFarFade`]): while
+    /// it casts the moon's shadows.
+    fn far_fade(&self) -> bool {
+        self.phase == SunShadows::Moon && self.wanted().is_some()
+    }
 }
 
 /// The phase for the sun's height now (the day's indoors; none indoors with the No sun
@@ -1341,13 +1397,13 @@ fn sun_shadow_quality(
     In(key): In<SunShadowKey>,
     mut commands: Commands,
     new_suns: Query<(), Added<Sun>>,
-    mut suns: Query<(Entity, &mut DirectionalLight, Option<&mut CascadeShadowConfig>), With<Sun>>,
+    mut suns: Query<(Entity, &mut DirectionalLight, Option<&mut CascadeShadowConfig>, Has<ShadowFarFade>), With<Sun>>,
     mut done: Local<Option<SunShadowKey>>,
 ) {
     if suns.is_empty() {
         return;
     }
-    let replaced = !new_suns.is_empty() || suns.iter_mut().any(|(_, _, c)| c.is_some_and(|c| c.is_changed()));
+    let replaced = !new_suns.is_empty() || suns.iter_mut().any(|(_, _, c, _)| c.is_some_and(|c| c.is_changed()));
     if !replaced && *done == Some(key) {
         return;
     }
@@ -1360,9 +1416,15 @@ fn sun_shadow_quality(
     // on or a shadow distance of 0% (the menu overhaul): [`SunShadowKey::wanted`].
     let want = key.wanted();
     let on = want.is_some();
-    for (e, mut light, cascades) in &mut suns {
+    let fade = key.far_fade();
+    for (e, mut light, cascades, faded) in &mut suns {
         if light.shadow_maps_enabled != on {
             light.shadow_maps_enabled = on;
+        }
+        if fade && !faded {
+            commands.entity(e).insert(ShadowFarFade);
+        } else if !fade && faded {
+            commands.entity(e).remove::<ShadowFarFade>();
         }
         if let Some(want) = want.clone() {
             match cascades {
@@ -1514,10 +1576,13 @@ fn apply(
         // tonemapping (medium.rs, volumetric_clouds.rs), so its row keeps the view HDR whatever
         // the glow and the upscaler say [design, #3032 decision 10]; the light in the air of
         // stage 3 likewise.
+        // The Interior light beams row (room_beam_pass.rs) composes its shafts into the HDR
+        // picture; on High it keeps the view HDR indoors and outdoors alike, so the camera is
+        // not reconfigured at every door [design, #4698; docs/design/room-beams.md].
         // Physical lighting works on linear light up to the tonemapper (§3.25).
         // The screen-space reflections (#6151) read the surface buffer, which HDR views alone get
         // (surface_buffer.rs `decide`), and add to the picture in linear light.
-        if temporal || g.volumetric_clouds || scale.is_some() || bilinear.is_some() || hdr || air || nvf_assets::authored::physical_pbr() || crate::ssgi::effective_enabled(g.ssgi) || crate::surface_buffer::reflect::running() {
+        if temporal || g.volumetric_clouds || scale.is_some() || bilinear.is_some() || hdr || air || g.interior_beams || nvf_assets::authored::physical_pbr() || crate::ssgi::effective_enabled(g.ssgi) || crate::surface_buffer::reflect::running() {
             e.insert(bevy::camera::Hdr);
         }
         // Eye adaptation (eye_adapt.rs) and the bright pass need the HDR view; each has
@@ -2042,6 +2107,33 @@ mod tests {
 
     fn bounds(app: &App, e: Entity) -> Vec<f32> {
         app.world().get::<CascadeShadowConfig>(e).expect("cascades").bounds.clone()
+    }
+
+    /// #8996: by night the moon's one cascade fades out over its outer fifth, 2,400 to 3,000
+    /// units, and only by night: the sun carries the marker under the moon's key, loses it
+    /// by day, with the shadows off and with the light faded at the horizon.
+    #[test]
+    fn the_moons_cascade_fades_out_and_the_days_do_not() {
+        let moon = crate::sky::shadow_cascades(MOON_SHADOW_DISTANCE, 1.0, crate::sky::CascadeLayout::Spaced(1), 2048);
+        assert_eq!(far_fade_span(&moon), Some((2_400.0, 3_000.0)));
+        // A shorter shadow distance shortens the moon's cascade and its fade with it.
+        let short = SunShadowKey { phase: SunShadows::Moon, shadows: true, distance: 1600.0, reach: 1.0, cascades: crate::sky::CascadeLayout::Quality, map: 2048 };
+        assert_eq!(far_fade_span(&short.wanted().unwrap()), Some((1_280.0, 1_600.0)));
+        assert_eq!(far_fade_span(&CascadeShadowConfig { bounds: vec![], overlap_proportion: 0.2, minimum_distance: 5.0 }), None);
+
+        let mut app = shadow_app(SunShadows::Moon);
+        let sun = spawn_day_sun(&mut app);
+        app.update();
+        assert!(app.world().get::<ShadowFarFade>(sun).is_some(), "the moon's cascade fades out");
+        for (phase, shadows) in [(SunShadows::Day, true), (SunShadows::Moon, false), (SunShadows::Faded, true)] {
+            let key = app.world().resource::<TestKey>().0;
+            app.world_mut().resource_mut::<TestKey>().0 = SunShadowKey { phase, shadows, ..key };
+            app.update();
+            assert!(app.world().get::<ShadowFarFade>(sun).is_none(), "{phase:?} with shadows {shadows}: no fade");
+            app.world_mut().resource_mut::<TestKey>().0 = SunShadowKey { phase: SunShadows::Moon, shadows: true, ..key };
+            app.update();
+            assert!(app.world().get::<ShadowFarFade>(sun).is_some(), "back to the moon after {phase:?}");
+        }
     }
 
     #[test]
@@ -2629,6 +2721,28 @@ mod tests {
         bevy::render::view::window::NVF_HDR_SURFACE.store(false, Relaxed);
         app.update();
         assert!(!app.world().entity(camera).contains::<bevy::camera::Hdr>(), "live HDR output off must remove Hdr");
+    }
+
+    /// The Interior light beams row composes in the HDR picture: on High it alone keeps the
+    /// main view HDR with Light glow off and no upscaler, outdoors as well as indoors (no
+    /// interior is loaded in this app), and Off takes the HDR view away again (#4698).
+    #[test]
+    fn interior_beams_keep_the_view_hdr_everywhere_while_high() {
+        let _hdr = crate::hdr::test_lock();
+        assert!(!Graphics::preset(Preset::Vanilla).interior_beams && !Graphics::preset(Preset::Enhanced).interior_beams);
+        for selected in [ScreenAa::Off, ScreenAa::Taa] {
+            let (mut app, camera) = aa_app(selected, true);
+            app.world_mut().resource_mut::<Graphics>().glow = false;
+            app.update();
+            assert!(!app.world().entity(camera).contains::<bevy::camera::Hdr>(), "{selected:?}: row off: not HDR");
+            app.world_mut().resource_mut::<Graphics>().interior_beams = true;
+            app.update();
+            assert!(app.world().entity(camera).contains::<bevy::camera::Hdr>(), "{selected:?}: High makes the view HDR with no interior loaded");
+            assert!(!app.world().entity(camera).contains::<bevy::post_process::bloom::Bloom>(), "{selected:?}: and nothing else of the glow");
+            app.world_mut().resource_mut::<Graphics>().interior_beams = false;
+            app.update();
+            assert!(!app.world().entity(camera).contains::<bevy::camera::Hdr>(), "{selected:?}: off again: not HDR");
+        }
     }
 
     #[test]

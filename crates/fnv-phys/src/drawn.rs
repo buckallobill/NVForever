@@ -48,6 +48,11 @@ pub(crate) struct Before {
 }
 
 impl Before {
+    /// The bodies that could move in the last step, each with its pose before it.
+    pub(crate) fn poses(&self) -> impl Iterator<Item = (&RigidBodyHandle, &Pose)> {
+        self.poses.iter()
+    }
+
     /// Not drawn between steps until the next step: the body was put where it is (see the
     /// module notes).
     pub(crate) fn forget(&mut self, h: RigidBodyHandle) {

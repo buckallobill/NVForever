@@ -30,6 +30,7 @@ fnv-script = { path = "../fnv-script" }
 fnv-game = { path = "../fnv-game" }
 fnv-extender = { path = "../fnv-extender" }
 fnv-save = { path = "../fnv-save" }
+fnv-save-convert = { path = "../fnv-save-convert" }
 fnv-actor = { path = "../fnv-actor" }
 fnv-combat = { path = "../fnv-combat" }
 fnv-nav = { path = "../fnv-nav" }

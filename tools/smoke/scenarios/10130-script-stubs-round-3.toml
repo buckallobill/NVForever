@@ -7,7 +7,7 @@ source = "docs/design/script-stubs.md §3.19: PickIdle on Ringo has the engine w
 areas = ["scripts", "idles", "loading"]
 paths = [
   "crates/fnv-game/src/idles.rs", "engine/nvforever/src/idles.rs", "crates/fnv-game/src/functions/ui.rs", "crates/fnv-game/src/functions/senses.rs",
-  "engine/nvf-play/src/loading.rs",
+  "engine/nvf-play/src/loading.rs", "engine/nvf-base/src/loading.rs",
 ]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SCRIPT = "6:call:RingoRef:PickIdle,8:call:RingoRef:IsSwimming,12:call:-:EnableLoadingMenu:1,12:call:player:MoveTo:ProspectorSaloonDoor" }
 args = ["--cell", "GSGasStation", "--play", "--no-voice", "--hour", "10"]

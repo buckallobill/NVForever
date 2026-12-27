@@ -108,6 +108,24 @@ town's side.
   awareness settlement. The reported NVForever reproduction is
   [issue #5181](https://github.com/LootJunkieAzza/NVForever/issues/5181).
 
+- **Scripted fights in co-op** [design, #8571]. Assistance and combat alarms leave alone a
+  fight a script started against a player whom the actor would otherwise leave alone, until
+  the actor detects that player (combat-ai.md, "A fight a script gave", #9901). A guest's
+  stand-in counts as a player here and is detected by itself: allies join against the guest
+  the actor has detected, not yet against the host's player or another guest it has not. The
+  actor's comrades get an alarm about each player when it detects that one.
+  An actor its script sends out of the fight leaves it for a guest too.
+  An order on the host's player can account for a fight against a guest's stand-in, and
+  an order can also name the stand-in directly. Grudges and Hurt alarms about the host
+  or target guest count when checking for provocation. With shared faction standing
+  enabled, the target guest's own disguise still decides its faction standing
+  (disguises.md §6). A creature fighting under either order is outside the assist-only
+  relay rule above.
+- [observed: NVForever PR #9099, two-player log summary for sr8571-desk-guest on
+  4741d58cfa] In cell 0x0010E029, reference 0x00124121 targeted the guest's stand-in
+  during the intro. The log recorded allies staying out and the reference being
+  disabled, with no assist against the stand-in or VMS29a stage 200.
+
 ## 2. Joiners fight the first of the foes to start
 
 - **The original** [observed: §3.5]: the first OnStartCombat events were Gangers 3, 6, 2

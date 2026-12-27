@@ -14,7 +14,11 @@
 //! - [`tag`] gives what is drawn under a slot-B or slot-C root its place's twin layers
 //!   ([`twin`], [`PlaceLayered`]); slot-A entities keep theirs and get no component.
 //! - [`follow`] keeps the cameras and lights that go with the player ([`SlotAware`]) on the
-//!   current place's slot.
+//!   current place's slot, and [`follow_gizmos`] the debug lines.
+//! - What hangs under no place's root but is shown in the world (a Code Mod's objects,
+//!   [`InCurrentPlace`]) is drawn in the current place: [`tag`] gives it that slot, and
+//!   [`carry`] moves it at a crossing. What stands in for something placed (a Code Mod's
+//!   model for a reference, [`InPlaceOf`]) is drawn in that thing's place.
 //! - The systems that set layers on what is drawn keep a twin entity on its slot: the lamps'
 //!   shadows (light_shadows.rs `set_casting`) and the rooms' culling ([`plain`],
 //!   [`restored`], [`in_current`]).
@@ -102,6 +106,52 @@ pub struct PlaceLayered(pub Slot);
 #[derive(Component, Debug, Clone, Copy, Default)]
 pub struct SlotAware;
 
+/// On the top of a tree of shapes and lights that hangs under no place's root and is shown in
+/// the world wherever the player is: what Code Mods put there (objects, projectiles,
+/// particles, lights). [`tag`] draws it in the current place and [`carry`] takes it along at a
+/// crossing, so it is seen as it is with the row off. It counts only on an entity without a
+/// parent: a tree later hung under a place (on an actor's bone) is that place's, one under a
+/// menu's node is left alone [design, #9819].
+#[derive(Component, Debug, Clone, Copy, Default)]
+pub struct InCurrentPlace;
+
+/// On the top of such a tree when it stands in for something already placed (a Code Mod's
+/// model in a reference's stead, which hides the reference): it is drawn in that entity's
+/// place, not in the current one, so what was swapped outdoors stays outdoors. `slot` is that
+/// place's, kept by [`carry`]. It goes before [`InCurrentPlace`], and is taken off again when
+/// the entity turns out to hang under no place itself (a mod's own object) [design, #9819].
+#[derive(Component, Debug, Clone, Copy)]
+pub struct InPlaceOf {
+    of: Entity,
+    slot: Option<Slot>,
+}
+
+impl InPlaceOf {
+    pub fn new(of: Entity) -> InPlaceOf {
+        InPlaceOf { of, slot: None }
+    }
+}
+
+/// What gives a tree that hangs under no root its slot: [`InCurrentPlace`] and [`InPlaceOf`]
+/// on its top.
+#[derive(bevy::ecs::system::SystemParam)]
+#[allow(clippy::type_complexity)]
+pub struct Rootless<'w, 's> {
+    slots: Option<Res<'w, PlaceSlots>>,
+    tops: Query<'w, 's, (Has<InCurrentPlace>, Option<&'static InPlaceOf>), Or<(With<InCurrentPlace>, With<InPlaceOf>)>>,
+}
+
+impl Rootless<'_, '_> {
+    /// The slot of the tree whose top is `top`; `None` for what is neither.
+    fn slot(&self, top: Entity) -> Option<Slot> {
+        match self.tops.get(top) {
+            Ok((_, Some(stands_in))) => stands_in.slot,
+            Ok((true, None)) => Some(self.slots.as_deref().map_or(Slot::A, |s| s.current)),
+            _ => None,
+        }
+    }
+}
+
 /// The slot of the place `e` is drawn in: its nearest [`PlaceRoot`] ancestor's; `None`
 /// outside both roots.
 pub fn slot_of(e: Entity, parents: &Query<&ChildOf>, roots: &Query<&PlaceRoot>) -> Option<Slot> {
@@ -164,12 +214,13 @@ pub struct Ancestry {
 }
 
 impl Ancestry {
-    /// [`slot_of`], remembering the answer for each ancestor on the way.
-    fn slot(&mut self, e: Entity, parents: &Query<&ChildOf>, roots: &Query<&PlaceRoot>) -> Option<Slot> {
+    /// [`slot_of`], and [`Rootless::slot`] where the way up ends without a root, remembering
+    /// the answer for each ancestor on the way.
+    fn slot(&mut self, e: Entity, parents: &Query<&ChildOf>, roots: &Query<&PlaceRoot>, rootless: &Rootless) -> Option<Slot> {
         self.path.clear();
         let mut at = e;
         let slot = loop {
-            let Ok(parent) = parents.get(at).map(ChildOf::parent) else { break None };
+            let Ok(parent) = parents.get(at).map(ChildOf::parent) else { break rootless.slot(at) };
             if let Some(&slot) = self.known.get(&parent) {
                 break slot;
             }
@@ -191,7 +242,8 @@ type Fresh = Or<(Added<Mesh3d>, Added<PointLight>, Added<SpotLight>, Changed<Ren
 
 /// Give what is drawn under a slot-B or slot-C root its place's twin layers ([`twin`] of its
 /// own, or of the default layer 0) and [`PlaceLayered`]; under a slot-A root the plain layers
-/// and no [`PlaceLayered`] (what a [`Retag`] moved back to A). An entity keeps the slot of its
+/// and no [`PlaceLayered`] (what a [`Retag`] moved back to A). What hangs under an
+/// [`InCurrentPlace`] or an [`InPlaceOf`] goes by that place's slot in the same way. An entity keeps the slot of its
 /// [`PlaceLayered`] until a [`Retag`] marks it, so a released place's shapes, despawned over
 /// frames under a root already back in A, stay off the current place's layers; the mark
 /// goes once looked at. Layers already right are not written, so a change another system
@@ -201,6 +253,7 @@ type Fresh = Or<(Added<Mesh3d>, Added<PointLight>, Added<SpotLight>, Changed<Ren
 #[allow(clippy::type_complexity)]
 pub fn tag(
     mut commands: Commands,
+    rootless: Rootless,
     roots: Query<&PlaceRoot>,
     parents: Query<&ChildOf>,
     marked: Query<(), Or<(With<Retag>, With<PlaceLayered>)>>,
@@ -213,11 +266,11 @@ pub fn tag(
     ancestry.known.clear();
     for (e, layers, placed, retag) in &fresh {
         let mut c = commands.entity(e);
-        // Its own slot until marked; else its root's (outside both roots, the sky or the
-        // interface: left alone).
+        // Its own slot until marked; else its root's or, for a Code Mod's object, that of the
+        // place it is in (the rest outside both roots, the sky or the interface: left alone).
         let slot = match placed {
             Some(p) if !retag => Some(p.0),
-            _ => ancestry.slot(e, &parents, &roots),
+            _ => ancestry.slot(e, &parents, &roots, &rootless),
         };
         if let Some(slot) = slot {
             let have = layers.unwrap_or_default();
@@ -243,10 +296,64 @@ pub fn tag(
     }
 }
 
-/// Keep the [`SlotAware`] cameras and lights on the current place's slot ([`twin`] of their
-/// own layers). Written only when that changes: with the row off every place is slot A and
-/// nothing is [design, #5771].
-pub fn follow(mut commands: Commands, slots: Res<PlaceSlots>, mut aware: Query<(Entity, Option<&mut RenderLayers>), With<SlotAware>>) {
+/// When the current place's slot changes, mark what hangs under an [`InCurrentPlace`]
+/// [`Retag`], so [`tag`] moves it to the new one; and what hangs under an [`InPlaceOf`] when
+/// the slot of the entity it stands in for does. That slot is the one the entity is drawn in
+/// (its [`PlaceLayered`] until a [`Retag`]): a released place's cells are despawned over
+/// frames under a root already back in A. Once the entity is gone with an interior, what
+/// stood in for it is hidden, as its slot is the next interior's; outdoors is always A, so
+/// there it stays. With the row off no slot ever changes [design, #9819].
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn carry(
+    mut commands: Commands,
+    slots: Res<PlaceSlots>,
+    tops: Query<Entity, (With<InCurrentPlace>, Without<InPlaceOf>, Without<ChildOf>)>,
+    stand_ins: Query<(Entity, &InPlaceOf), Without<ChildOf>>,
+    originals: Query<(Option<&PlaceLayered>, Has<Retag>)>,
+    (parents, roots): (Query<&ChildOf>, Query<&PlaceRoot>),
+    (children, layered): (Query<&Children>, Query<(), Layered>),
+    mut was: Local<Slot>,
+) {
+    for (top, i) in &stand_ins {
+        if !originals.contains(i.of) {
+            if i.slot != Some(Slot::A) {
+                commands.entity(top).try_insert(Visibility::Hidden).try_remove::<InPlaceOf>();
+            }
+            continue;
+        }
+        // A reference of several shapes may be known by the node above them: its first shape
+        // has the slot, and once its shapes are gone the slot stays as it was.
+        let shape = std::iter::once(i.of).chain(children.iter_descendants(i.of)).find(|e| layered.contains(*e));
+        let slot = slot_of(i.of, &parents, &roots).map(|root| match shape.and_then(|e| originals.get(e).ok()) {
+            Some((Some(p), false)) => p.0,
+            Some(_) => root,
+            None => i.slot.unwrap_or(root),
+        });
+        if slot.is_some() && slot == i.slot {
+            continue;
+        }
+        if slot.is_some() {
+            commands.entity(top).try_insert(InPlaceOf { slot, ..*i });
+        } else {
+            commands.entity(top).try_remove::<InPlaceOf>();
+        }
+        mark_retag(&mut commands, top, &children, &layered);
+    }
+    if *was == slots.current {
+        return;
+    }
+    *was = slots.current;
+    for top in &tops {
+        mark_retag(&mut commands, top, &children, &layered);
+    }
+}
+
+/// Keep the [`SlotAware`] cameras and lights, and the collision view's still outlines (lines
+/// kept as an entity; the terrain wireframe's are the exterior's and stay on slot A), on the
+/// current place's slot ([`twin`] of their own layers). Written only when that changes: with the row off every place is slot A and
+/// nothing is [design, #5771, #9819].
+#[allow(clippy::type_complexity)]
+pub fn follow(mut commands: Commands, slots: Res<PlaceSlots>, mut aware: Query<(Entity, Option<&mut RenderLayers>), Or<(With<SlotAware>, With<nvf_play::collision_view::StillOutlines>)>>) {
     for (e, layers) in &mut aware {
         let have = layers.as_deref().unwrap_or_default();
         let want = twin(slots.current, have);
@@ -262,12 +369,28 @@ pub fn follow(mut commands: Commands, slots: Res<PlaceSlots>, mut aware: Query<(
     }
 }
 
-/// [`tag`] and [`follow`], before Bevy's visibility checks read the layers.
+/// Keep every gizmo group on the current place's slot, as [`follow`] does the cameras: the
+/// debug lines drawn each frame (the console's and the editor's selection, `plm`, `tcg`, the
+/// navmesh, hit marks, Code Mods' drawings) belong to no place, and on layer 0 no camera in a
+/// slot-B or slot-C place sees them. A group with a layer of its own (photo mode's markers)
+/// keeps it. Written only when that changes [design, #9819].
+pub fn follow_gizmos(slots: Res<PlaceSlots>, store: Option<ResMut<GizmoConfigStore>>) {
+    let Some(mut store) = store else { return };
+    if store.iter().all(|(_, config, _)| twin(slots.current, &config.render_layers) == config.render_layers) {
+        return;
+    }
+    for (_, config, _) in store.iter_mut() {
+        config.render_layers = twin(slots.current, &config.render_layers);
+    }
+}
+
+/// [`carry`], [`tag`], [`follow`] and [`follow_gizmos`], before Bevy's visibility checks read
+/// the layers.
 pub struct PlaceLayersPlugin;
 
 impl Plugin for PlaceLayersPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<PlaceSlots>().add_systems(PostUpdate, (tag, follow).before(VisibilitySystems::CheckVisibility));
+        app.init_resource::<PlaceSlots>().add_systems(PostUpdate, (carry.before(tag), tag, follow, follow_gizmos).before(VisibilitySystems::CheckVisibility));
     }
 }
 
@@ -400,6 +523,113 @@ mod tests {
         schedule.run(&mut world);
         assert_eq!(world.get::<RenderLayers>(camera), Some(&main));
         assert_eq!(world.get::<RenderLayers>(flashlight), Some(&RenderLayers::default()));
+    }
+
+    #[test]
+    fn what_hangs_under_no_place_goes_with_the_current_one() {
+        let mut world = World::new();
+        let mut schedule = Schedule::default();
+        schedule.add_systems((carry, tag).chain());
+        world.insert_resource(PlaceSlots::default());
+        let exterior = world.spawn(PlaceRoot { slot: Slot::A }).id();
+        let interior = world.spawn(PlaceRoot { slot: Slot::B }).id();
+        // Models in the stead of a reference outdoors and of one indoors.
+        let (yucca, jug) = (world.spawn((Mesh3d::default(), ChildOf(exterior))).id(), world.spawn(ChildOf(interior)).id());
+        let jug_shape = world.spawn((Mesh3d::default(), ChildOf(jug))).id();
+        let yucca_top = world.spawn((InCurrentPlace, InPlaceOf::new(yucca))).id();
+        let for_yucca = world.spawn((Mesh3d::default(), ChildOf(yucca_top))).id();
+        let jug_top = world.spawn((InCurrentPlace, InPlaceOf::new(jug))).id();
+        let for_jug = world.spawn((Mesh3d::default(), ChildOf(jug_top))).id();
+        let stand_ins = |world: &World| [for_yucca, for_jug].map(|e| world.get::<RenderLayers>(e).cloned());
+        // A Code Mod's object of several shapes, a particle that is its own top, a lamp, one
+        // hung on an actor's bone outdoors, and what is left alone: a menu's and the sky.
+        let top = world.spawn(InCurrentPlace).id();
+        let node = world.spawn(ChildOf(top)).id();
+        let shape = world.spawn((Mesh3d::default(), ChildOf(node))).id();
+        let particle = world.spawn((Mesh3d::default(), InCurrentPlace)).id();
+        let lamp = world.spawn((PointLight::default(), InCurrentPlace)).id();
+        let held = world.spawn((InCurrentPlace, ChildOf(exterior))).id();
+        let held_shape = world.spawn((Mesh3d::default(), ChildOf(held))).id();
+        let menu = world.spawn_empty().id();
+        let shown = world.spawn((InCurrentPlace, ChildOf(menu))).id();
+        let shown_shape = world.spawn((Mesh3d::default(), ChildOf(shown))).id();
+        let sky = world.spawn(Mesh3d::default()).id();
+        // In the stead of a mod's own object, which hangs under no place: with the player.
+        let for_top = world.spawn((Mesh3d::default(), InCurrentPlace, InPlaceOf::new(top))).id();
+        let all = [shape, particle, lamp, held_shape, shown_shape, sky];
+        let of = |world: &World| all.map(|e| world.get::<RenderLayers>(e).cloned());
+        let on = |slot: Slot| Some(RenderLayers::layer(slot.place()));
+        schedule.run(&mut world);
+        assert_eq!(of(&world), [None, None, None, None, None, None], "outdoors: nothing written");
+        assert_eq!(stand_ins(&world), [None, on(Slot::B)], "each in the place of what it stands in for");
+        // Through a seamless door.
+        world.insert_resource(PlaceSlots { current: Slot::B, staged: Some(Slot::A) });
+        schedule.run(&mut world);
+        assert_eq!(of(&world), [on(Slot::B), on(Slot::B), on(Slot::B), None, None, None]);
+        assert_eq!(stand_ins(&world), [None, on(Slot::B)], "what stands outdoors does not come in");
+        // Made indoors: at once.
+        assert_eq!(world.get::<RenderLayers>(for_top).cloned(), on(Slot::B));
+        let new = world.spawn((Mesh3d::default(), InCurrentPlace)).id();
+        schedule.run(&mut world);
+        assert_eq!(world.get::<RenderLayers>(new).cloned(), on(Slot::B));
+        assert_eq!(world.get::<PlaceLayered>(new), Some(&PlaceLayered(Slot::B)));
+        // On into another interior, then out, the interior released.
+        world.entity_mut(interior).insert(PlaceRoot { slot: Slot::C });
+        world.entity_mut(jug_shape).insert(Retag);
+        world.insert_resource(PlaceSlots { current: Slot::C, staged: Some(Slot::B) });
+        schedule.run(&mut world);
+        assert_eq!(of(&world), [on(Slot::C), on(Slot::C), on(Slot::C), None, None, None]);
+        assert_eq!(stand_ins(&world), [None, on(Slot::C)], "it goes with its place's new slot");
+        world.entity_mut(interior).insert(PlaceRoot { slot: Slot::A });
+        world.insert_resource(PlaceSlots::default());
+        schedule.run(&mut world);
+        assert_eq!(of(&world), [None, None, None, None, None, None], "out again: the plain layers");
+        assert!(world.get::<PlaceLayered>(new).is_none());
+        // The released interior's cells go over frames, under a root back in A.
+        assert_eq!(stand_ins(&world), [None, on(Slot::C)], "not outdoors while its place is taken down");
+        world.despawn(jug_shape);
+        schedule.run(&mut world);
+        assert_eq!(stand_ins(&world), [None, on(Slot::C)], "nor once only its node is left");
+        world.despawn(jug);
+        world.despawn(yucca);
+        schedule.run(&mut world);
+        assert_eq!(world.get::<Visibility>(jug_top), Some(&Visibility::Hidden), "slot C is the next interior's");
+        assert_ne!(world.get::<Visibility>(yucca_top), Some(&Visibility::Hidden), "outdoors is always slot A");
+        assert_eq!(stand_ins(&world)[0], None);
+    }
+
+    #[test]
+    fn debug_lines_are_drawn_in_the_current_place() {
+        use nvf_play::collision_view::StillOutlines;
+        let mut app = App::new();
+        // The mesh stores are what the gizmo plugin's own systems ask for.
+        app.add_plugins((MinimalPlugins, AssetPlugin::default(), bevy::gizmos::GizmoPlugin, PlaceLayersPlugin))
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>()
+            .init_gizmo_group::<nvf_play::collision_view::CollisionGizmos>()
+            .init_gizmo_group::<nvf_play::location_markers::MarkerGizmos>()
+            .init_gizmo_group::<crate::photo_lights::PhotoLightGizmos>();
+        let markers = RenderLayers::layer(crate::photo_lights::MARKER_LAYER);
+        app.world_mut().resource_mut::<GizmoConfigStore>().config_mut::<crate::photo_lights::PhotoLightGizmos>().0.render_layers = markers.clone();
+        let kept = app.world_mut().spawn((Gizmo::default(), StillOutlines)).id();
+        let wireframe = app.world_mut().spawn(Gizmo::default()).id();
+        for slot in [Slot::A, Slot::B, Slot::C, Slot::A] {
+            app.insert_resource(PlaceSlots { current: slot, staged: None });
+            app.update();
+            let store = app.world().resource::<GizmoConfigStore>();
+            let camera = twin(slot, &main_camera());
+            let mut groups = 0;
+            for (_, config, _) in store.iter() {
+                assert!(config.render_layers == markers || config.render_layers == RenderLayers::layer(slot.place()), "{slot:?}: its place's layer alone");
+                assert!(config.render_layers.intersects(&camera), "{slot:?}: the main camera sees every group");
+                groups += 1;
+            }
+            assert!(groups >= 4, "the default group and the three above");
+            assert_eq!(store.config::<DefaultGizmoConfigGroup>().0.render_layers, RenderLayers::layer(slot.place()));
+            assert_eq!(store.config::<crate::photo_lights::PhotoLightGizmos>().0.render_layers, markers, "a layer of its own is kept");
+            assert_eq!(app.world().get::<RenderLayers>(kept).cloned().unwrap_or_default(), RenderLayers::layer(slot.place()), "{slot:?}: lines kept as an entity");
+            assert!(app.world().get::<RenderLayers>(wireframe).is_none(), "the terrain wireframe is the exterior's");
+        }
     }
 
     #[test]

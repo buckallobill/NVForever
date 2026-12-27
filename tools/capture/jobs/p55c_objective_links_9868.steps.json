@@ -1,0 +1,954 @@
+{
+ "format": "fnv.capture.steps/1",
+ "name": "p55c_objective_links_9868",
+ "title": "Open objectives: what GetCurrentQuestObjectiveTeleportLinks and GetCurrentObjective answer (#9868)",
+ "start": "nvfairport, never saved, unattended",
+ "steps": [
+  {
+   "query": "float fV\nBegin Function { }\nlet fV := GetModIndex \"FalloutNV.esm\"\nSetFunctionValue fV\nEnd\n",
+   "label": "__modindex__",
+   "field": "FalloutNV.esm"
+  },
+  {
+   "query": "float fV\nBegin Function { }\nlet fV := GetModIndex \"DeadMoney.esm\"\nSetFunctionValue fV\nEnd\n",
+   "label": "__modindex__",
+   "field": "DeadMoney.esm"
+  },
+  {
+   "query": "float fV\nBegin Function { }\nlet fV := GetModIndex \"HonestHearts.esm\"\nSetFunctionValue fV\nEnd\n",
+   "label": "__modindex__",
+   "field": "HonestHearts.esm"
+  },
+  {
+   "query": "float fV\nBegin Function { }\nlet fV := GetModIndex \"OldWorldBlues.esm\"\nSetFunctionValue fV\nEnd\n",
+   "label": "__modindex__",
+   "field": "OldWorldBlues.esm"
+  },
+  {
+   "query": "float fV\nBegin Function { }\nlet fV := GetModIndex \"LonesomeRoad.esm\"\nSetFunctionValue fV\nEnd\n",
+   "label": "__modindex__",
+   "field": "LonesomeRoad.esm"
+  },
+  {
+   "query": "float fV\nBegin Function { }\nlet fV := GetModIndex \"GunRunnersArsenal.esm\"\nSetFunctionValue fV\nEnd\n",
+   "label": "__modindex__",
+   "field": "GunRunnersArsenal.esm"
+  },
+  {
+   "query": "float fV\nBegin Function { }\nlet fV := GetModIndex \"ClassicPack.esm\"\nSetFunctionValue fV\nEnd\n",
+   "label": "__modindex__",
+   "field": "ClassicPack.esm"
+  },
+  {
+   "query": "float fV\nBegin Function { }\nlet fV := GetModIndex \"MercenaryPack.esm\"\nSetFunctionValue fV\nEnd\n",
+   "label": "__modindex__",
+   "field": "MercenaryPack.esm"
+  },
+  {
+   "query": "float fV\nBegin Function { }\nlet fV := GetModIndex \"TribalPack.esm\"\nSetFunctionValue fV\nEnd\n",
+   "label": "__modindex__",
+   "field": "TribalPack.esm"
+  },
+  {
+   "query": "float fV\nBegin Function { }\nlet fV := GetModIndex \"CaravanPack.esm\"\nSetFunctionValue fV\nEnd\n",
+   "label": "__modindex__",
+   "field": "CaravanPack.esm"
+  },
+  {
+   "console": "CloseAllMenus"
+  },
+  {
+   "frames": 60
+  },
+  {
+   "script": "Begin Function { }\nif MenuMode 1001\n  con_CloseAllMenus\nendif\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nStartQuest rF1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 60
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveCompleted rF1 10 0\nSetObjectiveCompleted rF1 20 0\nSetObjectiveCompleted rF1 21 0\nSetObjectiveCompleted rF1 22 0\nSetObjectiveCompleted rF1 23 0\nSetObjectiveCompleted rF1 30 0\nSetObjectiveCompleted rF1 40 0\nSetObjectiveCompleted rF1 50 0\nSetObjectiveDisplayed rF1 10 0\nSetObjectiveDisplayed rF1 20 0\nSetObjectiveDisplayed rF1 21 0\nSetObjectiveDisplayed rF1 22 0\nSetObjectiveDisplayed rF1 23 0\nSetObjectiveDisplayed rF1 30 0\nSetObjectiveDisplayed rF1 40 0\nSetObjectiveDisplayed rF1 50 0\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveDisplayed rF1 10 1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetCurrentQuest rF1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 60
+  },
+  {
+   "query": "float fM1\nref rF1\nstring_var sOut\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nlet sOut := \"\"\nif GetObjectiveDisplayed rF1 10\n  let sOut := sOut + \"10 \"\nendif\nif GetObjectiveDisplayed rF1 20\n  let sOut := sOut + \"20 \"\nendif\nif GetObjectiveDisplayed rF1 21\n  let sOut := sOut + \"21 \"\nendif\nif GetObjectiveDisplayed rF1 22\n  let sOut := sOut + \"22 \"\nendif\nif GetObjectiveDisplayed rF1 23\n  let sOut := sOut + \"23 \"\nendif\nif GetObjectiveDisplayed rF1 30\n  let sOut := sOut + \"30 \"\nendif\nif GetObjectiveDisplayed rF1 40\n  let sOut := sOut + \"40 \"\nendif\nif GetObjectiveDisplayed rF1 50\n  let sOut := sOut + \"50 \"\nendif\nSetFunctionValue sOut\nEnd\n",
+   "label": "one10.open",
+   "field": "one10.open"
+  },
+  {
+   "query": "ref refT\nstring_var sOut\nBegin Function { }\nlet refT := GetCurrentQuest\nlet sOut := sv_Construct \"%i\" refT\nSetFunctionValue sOut\nEnd\n",
+   "label": "one10.quest",
+   "field": "one10.quest"
+  },
+  {
+   "query": "Begin Function { }\nSetFunctionValue GetCurrentObjective\nEnd\n",
+   "label": "one10.current",
+   "field": "one10.current"
+  },
+  {
+   "query": "array_var aAll\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nSetFunctionValue (Ar_Size aAll)\nEnd\n",
+   "label": "one10.size",
+   "field": "one10.size"
+  },
+  {
+   "query": "array_var aAll\narray_var aOne\nstring_var sOut\nstring_var sOne\nint iN\nint iI\nint iK\nref refT\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nlet sOut := \"\"\nlet iN := Ar_Size aAll\nlet iI := 0\nwhile iI < iN\n  let aOne := aAll[iI]\n  let iK := Ar_Size aOne\n  let refT := aOne[iK - 1]\n  let sOne := sv_Construct \"%.0f:%i \" iK refT\n  let sOut := sOut + sOne\n  let iI += 1\nloop\nSetFunctionValue sOut\nEnd\n",
+   "label": "one10.targets",
+   "field": "one10.targets"
+  },
+  {
+   "frames": 120
+  },
+  {
+   "query": "float fM1\nref rF1\nstring_var sOut\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nlet sOut := \"\"\nif GetObjectiveDisplayed rF1 10\n  let sOut := sOut + \"10 \"\nendif\nif GetObjectiveDisplayed rF1 20\n  let sOut := sOut + \"20 \"\nendif\nif GetObjectiveDisplayed rF1 21\n  let sOut := sOut + \"21 \"\nendif\nif GetObjectiveDisplayed rF1 22\n  let sOut := sOut + \"22 \"\nendif\nif GetObjectiveDisplayed rF1 23\n  let sOut := sOut + \"23 \"\nendif\nif GetObjectiveDisplayed rF1 30\n  let sOut := sOut + \"30 \"\nendif\nif GetObjectiveDisplayed rF1 40\n  let sOut := sOut + \"40 \"\nendif\nif GetObjectiveDisplayed rF1 50\n  let sOut := sOut + \"50 \"\nendif\nSetFunctionValue sOut\nEnd\n",
+   "label": "one10.again.open",
+   "field": "one10.again.open"
+  },
+  {
+   "query": "ref refT\nstring_var sOut\nBegin Function { }\nlet refT := GetCurrentQuest\nlet sOut := sv_Construct \"%i\" refT\nSetFunctionValue sOut\nEnd\n",
+   "label": "one10.again.quest",
+   "field": "one10.again.quest"
+  },
+  {
+   "query": "Begin Function { }\nSetFunctionValue GetCurrentObjective\nEnd\n",
+   "label": "one10.again.current",
+   "field": "one10.again.current"
+  },
+  {
+   "query": "array_var aAll\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nSetFunctionValue (Ar_Size aAll)\nEnd\n",
+   "label": "one10.again.size",
+   "field": "one10.again.size"
+  },
+  {
+   "query": "array_var aAll\narray_var aOne\nstring_var sOut\nstring_var sOne\nint iN\nint iI\nint iK\nref refT\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nlet sOut := \"\"\nlet iN := Ar_Size aAll\nlet iI := 0\nwhile iI < iN\n  let aOne := aAll[iI]\n  let iK := Ar_Size aOne\n  let refT := aOne[iK - 1]\n  let sOne := sv_Construct \"%.0f:%i \" iK refT\n  let sOut := sOut + sOne\n  let iI += 1\nloop\nSetFunctionValue sOut\nEnd\n",
+   "label": "one10.again.targets",
+   "field": "one10.again.targets"
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveCompleted rF1 10 0\nSetObjectiveCompleted rF1 20 0\nSetObjectiveCompleted rF1 21 0\nSetObjectiveCompleted rF1 22 0\nSetObjectiveCompleted rF1 23 0\nSetObjectiveCompleted rF1 30 0\nSetObjectiveCompleted rF1 40 0\nSetObjectiveCompleted rF1 50 0\nSetObjectiveDisplayed rF1 10 0\nSetObjectiveDisplayed rF1 20 0\nSetObjectiveDisplayed rF1 21 0\nSetObjectiveDisplayed rF1 22 0\nSetObjectiveDisplayed rF1 23 0\nSetObjectiveDisplayed rF1 30 0\nSetObjectiveDisplayed rF1 40 0\nSetObjectiveDisplayed rF1 50 0\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveDisplayed rF1 20 1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetCurrentQuest rF1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 60
+  },
+  {
+   "query": "float fM1\nref rF1\nstring_var sOut\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nlet sOut := \"\"\nif GetObjectiveDisplayed rF1 10\n  let sOut := sOut + \"10 \"\nendif\nif GetObjectiveDisplayed rF1 20\n  let sOut := sOut + \"20 \"\nendif\nif GetObjectiveDisplayed rF1 21\n  let sOut := sOut + \"21 \"\nendif\nif GetObjectiveDisplayed rF1 22\n  let sOut := sOut + \"22 \"\nendif\nif GetObjectiveDisplayed rF1 23\n  let sOut := sOut + \"23 \"\nendif\nif GetObjectiveDisplayed rF1 30\n  let sOut := sOut + \"30 \"\nendif\nif GetObjectiveDisplayed rF1 40\n  let sOut := sOut + \"40 \"\nendif\nif GetObjectiveDisplayed rF1 50\n  let sOut := sOut + \"50 \"\nendif\nSetFunctionValue sOut\nEnd\n",
+   "label": "none20.open",
+   "field": "none20.open"
+  },
+  {
+   "query": "ref refT\nstring_var sOut\nBegin Function { }\nlet refT := GetCurrentQuest\nlet sOut := sv_Construct \"%i\" refT\nSetFunctionValue sOut\nEnd\n",
+   "label": "none20.quest",
+   "field": "none20.quest"
+  },
+  {
+   "query": "Begin Function { }\nSetFunctionValue GetCurrentObjective\nEnd\n",
+   "label": "none20.current",
+   "field": "none20.current"
+  },
+  {
+   "query": "array_var aAll\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nSetFunctionValue (Ar_Size aAll)\nEnd\n",
+   "label": "none20.size",
+   "field": "none20.size"
+  },
+  {
+   "query": "array_var aAll\narray_var aOne\nstring_var sOut\nstring_var sOne\nint iN\nint iI\nint iK\nref refT\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nlet sOut := \"\"\nlet iN := Ar_Size aAll\nlet iI := 0\nwhile iI < iN\n  let aOne := aAll[iI]\n  let iK := Ar_Size aOne\n  let refT := aOne[iK - 1]\n  let sOne := sv_Construct \"%.0f:%i \" iK refT\n  let sOut := sOut + sOne\n  let iI += 1\nloop\nSetFunctionValue sOut\nEnd\n",
+   "label": "none20.targets",
+   "field": "none20.targets"
+  },
+  {
+   "frames": 120
+  },
+  {
+   "query": "float fM1\nref rF1\nstring_var sOut\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nlet sOut := \"\"\nif GetObjectiveDisplayed rF1 10\n  let sOut := sOut + \"10 \"\nendif\nif GetObjectiveDisplayed rF1 20\n  let sOut := sOut + \"20 \"\nendif\nif GetObjectiveDisplayed rF1 21\n  let sOut := sOut + \"21 \"\nendif\nif GetObjectiveDisplayed rF1 22\n  let sOut := sOut + \"22 \"\nendif\nif GetObjectiveDisplayed rF1 23\n  let sOut := sOut + \"23 \"\nendif\nif GetObjectiveDisplayed rF1 30\n  let sOut := sOut + \"30 \"\nendif\nif GetObjectiveDisplayed rF1 40\n  let sOut := sOut + \"40 \"\nendif\nif GetObjectiveDisplayed rF1 50\n  let sOut := sOut + \"50 \"\nendif\nSetFunctionValue sOut\nEnd\n",
+   "label": "none20.again.open",
+   "field": "none20.again.open"
+  },
+  {
+   "query": "ref refT\nstring_var sOut\nBegin Function { }\nlet refT := GetCurrentQuest\nlet sOut := sv_Construct \"%i\" refT\nSetFunctionValue sOut\nEnd\n",
+   "label": "none20.again.quest",
+   "field": "none20.again.quest"
+  },
+  {
+   "query": "Begin Function { }\nSetFunctionValue GetCurrentObjective\nEnd\n",
+   "label": "none20.again.current",
+   "field": "none20.again.current"
+  },
+  {
+   "query": "array_var aAll\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nSetFunctionValue (Ar_Size aAll)\nEnd\n",
+   "label": "none20.again.size",
+   "field": "none20.again.size"
+  },
+  {
+   "query": "array_var aAll\narray_var aOne\nstring_var sOut\nstring_var sOne\nint iN\nint iI\nint iK\nref refT\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nlet sOut := \"\"\nlet iN := Ar_Size aAll\nlet iI := 0\nwhile iI < iN\n  let aOne := aAll[iI]\n  let iK := Ar_Size aOne\n  let refT := aOne[iK - 1]\n  let sOne := sv_Construct \"%.0f:%i \" iK refT\n  let sOut := sOut + sOne\n  let iI += 1\nloop\nSetFunctionValue sOut\nEnd\n",
+   "label": "none20.again.targets",
+   "field": "none20.again.targets"
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveCompleted rF1 10 0\nSetObjectiveCompleted rF1 20 0\nSetObjectiveCompleted rF1 21 0\nSetObjectiveCompleted rF1 22 0\nSetObjectiveCompleted rF1 23 0\nSetObjectiveCompleted rF1 30 0\nSetObjectiveCompleted rF1 40 0\nSetObjectiveCompleted rF1 50 0\nSetObjectiveDisplayed rF1 10 0\nSetObjectiveDisplayed rF1 20 0\nSetObjectiveDisplayed rF1 21 0\nSetObjectiveDisplayed rF1 22 0\nSetObjectiveDisplayed rF1 23 0\nSetObjectiveDisplayed rF1 30 0\nSetObjectiveDisplayed rF1 40 0\nSetObjectiveDisplayed rF1 50 0\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveDisplayed rF1 10 1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveDisplayed rF1 21 1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetCurrentQuest rF1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 60
+  },
+  {
+   "query": "float fM1\nref rF1\nstring_var sOut\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nlet sOut := \"\"\nif GetObjectiveDisplayed rF1 10\n  let sOut := sOut + \"10 \"\nendif\nif GetObjectiveDisplayed rF1 20\n  let sOut := sOut + \"20 \"\nendif\nif GetObjectiveDisplayed rF1 21\n  let sOut := sOut + \"21 \"\nendif\nif GetObjectiveDisplayed rF1 22\n  let sOut := sOut + \"22 \"\nendif\nif GetObjectiveDisplayed rF1 23\n  let sOut := sOut + \"23 \"\nendif\nif GetObjectiveDisplayed rF1 30\n  let sOut := sOut + \"30 \"\nendif\nif GetObjectiveDisplayed rF1 40\n  let sOut := sOut + \"40 \"\nendif\nif GetObjectiveDisplayed rF1 50\n  let sOut := sOut + \"50 \"\nendif\nSetFunctionValue sOut\nEnd\n",
+   "label": "a_10_21.open",
+   "field": "a_10_21.open"
+  },
+  {
+   "query": "ref refT\nstring_var sOut\nBegin Function { }\nlet refT := GetCurrentQuest\nlet sOut := sv_Construct \"%i\" refT\nSetFunctionValue sOut\nEnd\n",
+   "label": "a_10_21.quest",
+   "field": "a_10_21.quest"
+  },
+  {
+   "query": "Begin Function { }\nSetFunctionValue GetCurrentObjective\nEnd\n",
+   "label": "a_10_21.current",
+   "field": "a_10_21.current"
+  },
+  {
+   "query": "array_var aAll\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nSetFunctionValue (Ar_Size aAll)\nEnd\n",
+   "label": "a_10_21.size",
+   "field": "a_10_21.size"
+  },
+  {
+   "query": "array_var aAll\narray_var aOne\nstring_var sOut\nstring_var sOne\nint iN\nint iI\nint iK\nref refT\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nlet sOut := \"\"\nlet iN := Ar_Size aAll\nlet iI := 0\nwhile iI < iN\n  let aOne := aAll[iI]\n  let iK := Ar_Size aOne\n  let refT := aOne[iK - 1]\n  let sOne := sv_Construct \"%.0f:%i \" iK refT\n  let sOut := sOut + sOne\n  let iI += 1\nloop\nSetFunctionValue sOut\nEnd\n",
+   "label": "a_10_21.targets",
+   "field": "a_10_21.targets"
+  },
+  {
+   "frames": 120
+  },
+  {
+   "query": "float fM1\nref rF1\nstring_var sOut\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nlet sOut := \"\"\nif GetObjectiveDisplayed rF1 10\n  let sOut := sOut + \"10 \"\nendif\nif GetObjectiveDisplayed rF1 20\n  let sOut := sOut + \"20 \"\nendif\nif GetObjectiveDisplayed rF1 21\n  let sOut := sOut + \"21 \"\nendif\nif GetObjectiveDisplayed rF1 22\n  let sOut := sOut + \"22 \"\nendif\nif GetObjectiveDisplayed rF1 23\n  let sOut := sOut + \"23 \"\nendif\nif GetObjectiveDisplayed rF1 30\n  let sOut := sOut + \"30 \"\nendif\nif GetObjectiveDisplayed rF1 40\n  let sOut := sOut + \"40 \"\nendif\nif GetObjectiveDisplayed rF1 50\n  let sOut := sOut + \"50 \"\nendif\nSetFunctionValue sOut\nEnd\n",
+   "label": "a_10_21.again.open",
+   "field": "a_10_21.again.open"
+  },
+  {
+   "query": "ref refT\nstring_var sOut\nBegin Function { }\nlet refT := GetCurrentQuest\nlet sOut := sv_Construct \"%i\" refT\nSetFunctionValue sOut\nEnd\n",
+   "label": "a_10_21.again.quest",
+   "field": "a_10_21.again.quest"
+  },
+  {
+   "query": "Begin Function { }\nSetFunctionValue GetCurrentObjective\nEnd\n",
+   "label": "a_10_21.again.current",
+   "field": "a_10_21.again.current"
+  },
+  {
+   "query": "array_var aAll\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nSetFunctionValue (Ar_Size aAll)\nEnd\n",
+   "label": "a_10_21.again.size",
+   "field": "a_10_21.again.size"
+  },
+  {
+   "query": "array_var aAll\narray_var aOne\nstring_var sOut\nstring_var sOne\nint iN\nint iI\nint iK\nref refT\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nlet sOut := \"\"\nlet iN := Ar_Size aAll\nlet iI := 0\nwhile iI < iN\n  let aOne := aAll[iI]\n  let iK := Ar_Size aOne\n  let refT := aOne[iK - 1]\n  let sOne := sv_Construct \"%.0f:%i \" iK refT\n  let sOut := sOut + sOne\n  let iI += 1\nloop\nSetFunctionValue sOut\nEnd\n",
+   "label": "a_10_21.again.targets",
+   "field": "a_10_21.again.targets"
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveCompleted rF1 10 0\nSetObjectiveCompleted rF1 20 0\nSetObjectiveCompleted rF1 21 0\nSetObjectiveCompleted rF1 22 0\nSetObjectiveCompleted rF1 23 0\nSetObjectiveCompleted rF1 30 0\nSetObjectiveCompleted rF1 40 0\nSetObjectiveCompleted rF1 50 0\nSetObjectiveDisplayed rF1 10 0\nSetObjectiveDisplayed rF1 20 0\nSetObjectiveDisplayed rF1 21 0\nSetObjectiveDisplayed rF1 22 0\nSetObjectiveDisplayed rF1 23 0\nSetObjectiveDisplayed rF1 30 0\nSetObjectiveDisplayed rF1 40 0\nSetObjectiveDisplayed rF1 50 0\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveDisplayed rF1 21 1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveDisplayed rF1 50 1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetCurrentQuest rF1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 60
+  },
+  {
+   "query": "float fM1\nref rF1\nstring_var sOut\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nlet sOut := \"\"\nif GetObjectiveDisplayed rF1 10\n  let sOut := sOut + \"10 \"\nendif\nif GetObjectiveDisplayed rF1 20\n  let sOut := sOut + \"20 \"\nendif\nif GetObjectiveDisplayed rF1 21\n  let sOut := sOut + \"21 \"\nendif\nif GetObjectiveDisplayed rF1 22\n  let sOut := sOut + \"22 \"\nendif\nif GetObjectiveDisplayed rF1 23\n  let sOut := sOut + \"23 \"\nendif\nif GetObjectiveDisplayed rF1 30\n  let sOut := sOut + \"30 \"\nendif\nif GetObjectiveDisplayed rF1 40\n  let sOut := sOut + \"40 \"\nendif\nif GetObjectiveDisplayed rF1 50\n  let sOut := sOut + \"50 \"\nendif\nSetFunctionValue sOut\nEnd\n",
+   "label": "a_21_50.open",
+   "field": "a_21_50.open"
+  },
+  {
+   "query": "ref refT\nstring_var sOut\nBegin Function { }\nlet refT := GetCurrentQuest\nlet sOut := sv_Construct \"%i\" refT\nSetFunctionValue sOut\nEnd\n",
+   "label": "a_21_50.quest",
+   "field": "a_21_50.quest"
+  },
+  {
+   "query": "Begin Function { }\nSetFunctionValue GetCurrentObjective\nEnd\n",
+   "label": "a_21_50.current",
+   "field": "a_21_50.current"
+  },
+  {
+   "query": "array_var aAll\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nSetFunctionValue (Ar_Size aAll)\nEnd\n",
+   "label": "a_21_50.size",
+   "field": "a_21_50.size"
+  },
+  {
+   "query": "array_var aAll\narray_var aOne\nstring_var sOut\nstring_var sOne\nint iN\nint iI\nint iK\nref refT\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nlet sOut := \"\"\nlet iN := Ar_Size aAll\nlet iI := 0\nwhile iI < iN\n  let aOne := aAll[iI]\n  let iK := Ar_Size aOne\n  let refT := aOne[iK - 1]\n  let sOne := sv_Construct \"%.0f:%i \" iK refT\n  let sOut := sOut + sOne\n  let iI += 1\nloop\nSetFunctionValue sOut\nEnd\n",
+   "label": "a_21_50.targets",
+   "field": "a_21_50.targets"
+  },
+  {
+   "frames": 120
+  },
+  {
+   "query": "float fM1\nref rF1\nstring_var sOut\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nlet sOut := \"\"\nif GetObjectiveDisplayed rF1 10\n  let sOut := sOut + \"10 \"\nendif\nif GetObjectiveDisplayed rF1 20\n  let sOut := sOut + \"20 \"\nendif\nif GetObjectiveDisplayed rF1 21\n  let sOut := sOut + \"21 \"\nendif\nif GetObjectiveDisplayed rF1 22\n  let sOut := sOut + \"22 \"\nendif\nif GetObjectiveDisplayed rF1 23\n  let sOut := sOut + \"23 \"\nendif\nif GetObjectiveDisplayed rF1 30\n  let sOut := sOut + \"30 \"\nendif\nif GetObjectiveDisplayed rF1 40\n  let sOut := sOut + \"40 \"\nendif\nif GetObjectiveDisplayed rF1 50\n  let sOut := sOut + \"50 \"\nendif\nSetFunctionValue sOut\nEnd\n",
+   "label": "a_21_50.again.open",
+   "field": "a_21_50.again.open"
+  },
+  {
+   "query": "ref refT\nstring_var sOut\nBegin Function { }\nlet refT := GetCurrentQuest\nlet sOut := sv_Construct \"%i\" refT\nSetFunctionValue sOut\nEnd\n",
+   "label": "a_21_50.again.quest",
+   "field": "a_21_50.again.quest"
+  },
+  {
+   "query": "Begin Function { }\nSetFunctionValue GetCurrentObjective\nEnd\n",
+   "label": "a_21_50.again.current",
+   "field": "a_21_50.again.current"
+  },
+  {
+   "query": "array_var aAll\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nSetFunctionValue (Ar_Size aAll)\nEnd\n",
+   "label": "a_21_50.again.size",
+   "field": "a_21_50.again.size"
+  },
+  {
+   "query": "array_var aAll\narray_var aOne\nstring_var sOut\nstring_var sOne\nint iN\nint iI\nint iK\nref refT\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nlet sOut := \"\"\nlet iN := Ar_Size aAll\nlet iI := 0\nwhile iI < iN\n  let aOne := aAll[iI]\n  let iK := Ar_Size aOne\n  let refT := aOne[iK - 1]\n  let sOne := sv_Construct \"%.0f:%i \" iK refT\n  let sOut := sOut + sOne\n  let iI += 1\nloop\nSetFunctionValue sOut\nEnd\n",
+   "label": "a_21_50.again.targets",
+   "field": "a_21_50.again.targets"
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveCompleted rF1 10 0\nSetObjectiveCompleted rF1 20 0\nSetObjectiveCompleted rF1 21 0\nSetObjectiveCompleted rF1 22 0\nSetObjectiveCompleted rF1 23 0\nSetObjectiveCompleted rF1 30 0\nSetObjectiveCompleted rF1 40 0\nSetObjectiveCompleted rF1 50 0\nSetObjectiveDisplayed rF1 10 0\nSetObjectiveDisplayed rF1 20 0\nSetObjectiveDisplayed rF1 21 0\nSetObjectiveDisplayed rF1 22 0\nSetObjectiveDisplayed rF1 23 0\nSetObjectiveDisplayed rF1 30 0\nSetObjectiveDisplayed rF1 40 0\nSetObjectiveDisplayed rF1 50 0\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveDisplayed rF1 22 1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveDisplayed rF1 23 1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetCurrentQuest rF1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 60
+  },
+  {
+   "query": "float fM1\nref rF1\nstring_var sOut\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nlet sOut := \"\"\nif GetObjectiveDisplayed rF1 10\n  let sOut := sOut + \"10 \"\nendif\nif GetObjectiveDisplayed rF1 20\n  let sOut := sOut + \"20 \"\nendif\nif GetObjectiveDisplayed rF1 21\n  let sOut := sOut + \"21 \"\nendif\nif GetObjectiveDisplayed rF1 22\n  let sOut := sOut + \"22 \"\nendif\nif GetObjectiveDisplayed rF1 23\n  let sOut := sOut + \"23 \"\nendif\nif GetObjectiveDisplayed rF1 30\n  let sOut := sOut + \"30 \"\nendif\nif GetObjectiveDisplayed rF1 40\n  let sOut := sOut + \"40 \"\nendif\nif GetObjectiveDisplayed rF1 50\n  let sOut := sOut + \"50 \"\nendif\nSetFunctionValue sOut\nEnd\n",
+   "label": "a_22_23.open",
+   "field": "a_22_23.open"
+  },
+  {
+   "query": "ref refT\nstring_var sOut\nBegin Function { }\nlet refT := GetCurrentQuest\nlet sOut := sv_Construct \"%i\" refT\nSetFunctionValue sOut\nEnd\n",
+   "label": "a_22_23.quest",
+   "field": "a_22_23.quest"
+  },
+  {
+   "query": "Begin Function { }\nSetFunctionValue GetCurrentObjective\nEnd\n",
+   "label": "a_22_23.current",
+   "field": "a_22_23.current"
+  },
+  {
+   "query": "array_var aAll\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nSetFunctionValue (Ar_Size aAll)\nEnd\n",
+   "label": "a_22_23.size",
+   "field": "a_22_23.size"
+  },
+  {
+   "query": "array_var aAll\narray_var aOne\nstring_var sOut\nstring_var sOne\nint iN\nint iI\nint iK\nref refT\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nlet sOut := \"\"\nlet iN := Ar_Size aAll\nlet iI := 0\nwhile iI < iN\n  let aOne := aAll[iI]\n  let iK := Ar_Size aOne\n  let refT := aOne[iK - 1]\n  let sOne := sv_Construct \"%.0f:%i \" iK refT\n  let sOut := sOut + sOne\n  let iI += 1\nloop\nSetFunctionValue sOut\nEnd\n",
+   "label": "a_22_23.targets",
+   "field": "a_22_23.targets"
+  },
+  {
+   "frames": 120
+  },
+  {
+   "query": "float fM1\nref rF1\nstring_var sOut\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nlet sOut := \"\"\nif GetObjectiveDisplayed rF1 10\n  let sOut := sOut + \"10 \"\nendif\nif GetObjectiveDisplayed rF1 20\n  let sOut := sOut + \"20 \"\nendif\nif GetObjectiveDisplayed rF1 21\n  let sOut := sOut + \"21 \"\nendif\nif GetObjectiveDisplayed rF1 22\n  let sOut := sOut + \"22 \"\nendif\nif GetObjectiveDisplayed rF1 23\n  let sOut := sOut + \"23 \"\nendif\nif GetObjectiveDisplayed rF1 30\n  let sOut := sOut + \"30 \"\nendif\nif GetObjectiveDisplayed rF1 40\n  let sOut := sOut + \"40 \"\nendif\nif GetObjectiveDisplayed rF1 50\n  let sOut := sOut + \"50 \"\nendif\nSetFunctionValue sOut\nEnd\n",
+   "label": "a_22_23.again.open",
+   "field": "a_22_23.again.open"
+  },
+  {
+   "query": "ref refT\nstring_var sOut\nBegin Function { }\nlet refT := GetCurrentQuest\nlet sOut := sv_Construct \"%i\" refT\nSetFunctionValue sOut\nEnd\n",
+   "label": "a_22_23.again.quest",
+   "field": "a_22_23.again.quest"
+  },
+  {
+   "query": "Begin Function { }\nSetFunctionValue GetCurrentObjective\nEnd\n",
+   "label": "a_22_23.again.current",
+   "field": "a_22_23.again.current"
+  },
+  {
+   "query": "array_var aAll\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nSetFunctionValue (Ar_Size aAll)\nEnd\n",
+   "label": "a_22_23.again.size",
+   "field": "a_22_23.again.size"
+  },
+  {
+   "query": "array_var aAll\narray_var aOne\nstring_var sOut\nstring_var sOne\nint iN\nint iI\nint iK\nref refT\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nlet sOut := \"\"\nlet iN := Ar_Size aAll\nlet iI := 0\nwhile iI < iN\n  let aOne := aAll[iI]\n  let iK := Ar_Size aOne\n  let refT := aOne[iK - 1]\n  let sOne := sv_Construct \"%.0f:%i \" iK refT\n  let sOut := sOut + sOne\n  let iI += 1\nloop\nSetFunctionValue sOut\nEnd\n",
+   "label": "a_22_23.again.targets",
+   "field": "a_22_23.again.targets"
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveCompleted rF1 10 0\nSetObjectiveCompleted rF1 20 0\nSetObjectiveCompleted rF1 21 0\nSetObjectiveCompleted rF1 22 0\nSetObjectiveCompleted rF1 23 0\nSetObjectiveCompleted rF1 30 0\nSetObjectiveCompleted rF1 40 0\nSetObjectiveCompleted rF1 50 0\nSetObjectiveDisplayed rF1 10 0\nSetObjectiveDisplayed rF1 20 0\nSetObjectiveDisplayed rF1 21 0\nSetObjectiveDisplayed rF1 22 0\nSetObjectiveDisplayed rF1 23 0\nSetObjectiveDisplayed rF1 30 0\nSetObjectiveDisplayed rF1 40 0\nSetObjectiveDisplayed rF1 50 0\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveDisplayed rF1 20 1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveDisplayed rF1 21 1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetCurrentQuest rF1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 60
+  },
+  {
+   "query": "float fM1\nref rF1\nstring_var sOut\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nlet sOut := \"\"\nif GetObjectiveDisplayed rF1 10\n  let sOut := sOut + \"10 \"\nendif\nif GetObjectiveDisplayed rF1 20\n  let sOut := sOut + \"20 \"\nendif\nif GetObjectiveDisplayed rF1 21\n  let sOut := sOut + \"21 \"\nendif\nif GetObjectiveDisplayed rF1 22\n  let sOut := sOut + \"22 \"\nendif\nif GetObjectiveDisplayed rF1 23\n  let sOut := sOut + \"23 \"\nendif\nif GetObjectiveDisplayed rF1 30\n  let sOut := sOut + \"30 \"\nendif\nif GetObjectiveDisplayed rF1 40\n  let sOut := sOut + \"40 \"\nendif\nif GetObjectiveDisplayed rF1 50\n  let sOut := sOut + \"50 \"\nendif\nSetFunctionValue sOut\nEnd\n",
+   "label": "b_20_21.open",
+   "field": "b_20_21.open"
+  },
+  {
+   "query": "ref refT\nstring_var sOut\nBegin Function { }\nlet refT := GetCurrentQuest\nlet sOut := sv_Construct \"%i\" refT\nSetFunctionValue sOut\nEnd\n",
+   "label": "b_20_21.quest",
+   "field": "b_20_21.quest"
+  },
+  {
+   "query": "Begin Function { }\nSetFunctionValue GetCurrentObjective\nEnd\n",
+   "label": "b_20_21.current",
+   "field": "b_20_21.current"
+  },
+  {
+   "query": "array_var aAll\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nSetFunctionValue (Ar_Size aAll)\nEnd\n",
+   "label": "b_20_21.size",
+   "field": "b_20_21.size"
+  },
+  {
+   "query": "array_var aAll\narray_var aOne\nstring_var sOut\nstring_var sOne\nint iN\nint iI\nint iK\nref refT\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nlet sOut := \"\"\nlet iN := Ar_Size aAll\nlet iI := 0\nwhile iI < iN\n  let aOne := aAll[iI]\n  let iK := Ar_Size aOne\n  let refT := aOne[iK - 1]\n  let sOne := sv_Construct \"%.0f:%i \" iK refT\n  let sOut := sOut + sOne\n  let iI += 1\nloop\nSetFunctionValue sOut\nEnd\n",
+   "label": "b_20_21.targets",
+   "field": "b_20_21.targets"
+  },
+  {
+   "frames": 120
+  },
+  {
+   "query": "float fM1\nref rF1\nstring_var sOut\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nlet sOut := \"\"\nif GetObjectiveDisplayed rF1 10\n  let sOut := sOut + \"10 \"\nendif\nif GetObjectiveDisplayed rF1 20\n  let sOut := sOut + \"20 \"\nendif\nif GetObjectiveDisplayed rF1 21\n  let sOut := sOut + \"21 \"\nendif\nif GetObjectiveDisplayed rF1 22\n  let sOut := sOut + \"22 \"\nendif\nif GetObjectiveDisplayed rF1 23\n  let sOut := sOut + \"23 \"\nendif\nif GetObjectiveDisplayed rF1 30\n  let sOut := sOut + \"30 \"\nendif\nif GetObjectiveDisplayed rF1 40\n  let sOut := sOut + \"40 \"\nendif\nif GetObjectiveDisplayed rF1 50\n  let sOut := sOut + \"50 \"\nendif\nSetFunctionValue sOut\nEnd\n",
+   "label": "b_20_21.again.open",
+   "field": "b_20_21.again.open"
+  },
+  {
+   "query": "ref refT\nstring_var sOut\nBegin Function { }\nlet refT := GetCurrentQuest\nlet sOut := sv_Construct \"%i\" refT\nSetFunctionValue sOut\nEnd\n",
+   "label": "b_20_21.again.quest",
+   "field": "b_20_21.again.quest"
+  },
+  {
+   "query": "Begin Function { }\nSetFunctionValue GetCurrentObjective\nEnd\n",
+   "label": "b_20_21.again.current",
+   "field": "b_20_21.again.current"
+  },
+  {
+   "query": "array_var aAll\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nSetFunctionValue (Ar_Size aAll)\nEnd\n",
+   "label": "b_20_21.again.size",
+   "field": "b_20_21.again.size"
+  },
+  {
+   "query": "array_var aAll\narray_var aOne\nstring_var sOut\nstring_var sOne\nint iN\nint iI\nint iK\nref refT\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nlet sOut := \"\"\nlet iN := Ar_Size aAll\nlet iI := 0\nwhile iI < iN\n  let aOne := aAll[iI]\n  let iK := Ar_Size aOne\n  let refT := aOne[iK - 1]\n  let sOne := sv_Construct \"%.0f:%i \" iK refT\n  let sOut := sOut + sOne\n  let iI += 1\nloop\nSetFunctionValue sOut\nEnd\n",
+   "label": "b_20_21.again.targets",
+   "field": "b_20_21.again.targets"
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveCompleted rF1 10 0\nSetObjectiveCompleted rF1 20 0\nSetObjectiveCompleted rF1 21 0\nSetObjectiveCompleted rF1 22 0\nSetObjectiveCompleted rF1 23 0\nSetObjectiveCompleted rF1 30 0\nSetObjectiveCompleted rF1 40 0\nSetObjectiveCompleted rF1 50 0\nSetObjectiveDisplayed rF1 10 0\nSetObjectiveDisplayed rF1 20 0\nSetObjectiveDisplayed rF1 21 0\nSetObjectiveDisplayed rF1 22 0\nSetObjectiveDisplayed rF1 23 0\nSetObjectiveDisplayed rF1 30 0\nSetObjectiveDisplayed rF1 40 0\nSetObjectiveDisplayed rF1 50 0\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveDisplayed rF1 20 1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveDisplayed rF1 50 1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetCurrentQuest rF1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 60
+  },
+  {
+   "query": "float fM1\nref rF1\nstring_var sOut\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nlet sOut := \"\"\nif GetObjectiveDisplayed rF1 10\n  let sOut := sOut + \"10 \"\nendif\nif GetObjectiveDisplayed rF1 20\n  let sOut := sOut + \"20 \"\nendif\nif GetObjectiveDisplayed rF1 21\n  let sOut := sOut + \"21 \"\nendif\nif GetObjectiveDisplayed rF1 22\n  let sOut := sOut + \"22 \"\nendif\nif GetObjectiveDisplayed rF1 23\n  let sOut := sOut + \"23 \"\nendif\nif GetObjectiveDisplayed rF1 30\n  let sOut := sOut + \"30 \"\nendif\nif GetObjectiveDisplayed rF1 40\n  let sOut := sOut + \"40 \"\nendif\nif GetObjectiveDisplayed rF1 50\n  let sOut := sOut + \"50 \"\nendif\nSetFunctionValue sOut\nEnd\n",
+   "label": "b_20_50.open",
+   "field": "b_20_50.open"
+  },
+  {
+   "query": "ref refT\nstring_var sOut\nBegin Function { }\nlet refT := GetCurrentQuest\nlet sOut := sv_Construct \"%i\" refT\nSetFunctionValue sOut\nEnd\n",
+   "label": "b_20_50.quest",
+   "field": "b_20_50.quest"
+  },
+  {
+   "query": "Begin Function { }\nSetFunctionValue GetCurrentObjective\nEnd\n",
+   "label": "b_20_50.current",
+   "field": "b_20_50.current"
+  },
+  {
+   "query": "array_var aAll\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nSetFunctionValue (Ar_Size aAll)\nEnd\n",
+   "label": "b_20_50.size",
+   "field": "b_20_50.size"
+  },
+  {
+   "query": "array_var aAll\narray_var aOne\nstring_var sOut\nstring_var sOne\nint iN\nint iI\nint iK\nref refT\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nlet sOut := \"\"\nlet iN := Ar_Size aAll\nlet iI := 0\nwhile iI < iN\n  let aOne := aAll[iI]\n  let iK := Ar_Size aOne\n  let refT := aOne[iK - 1]\n  let sOne := sv_Construct \"%.0f:%i \" iK refT\n  let sOut := sOut + sOne\n  let iI += 1\nloop\nSetFunctionValue sOut\nEnd\n",
+   "label": "b_20_50.targets",
+   "field": "b_20_50.targets"
+  },
+  {
+   "frames": 120
+  },
+  {
+   "query": "float fM1\nref rF1\nstring_var sOut\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nlet sOut := \"\"\nif GetObjectiveDisplayed rF1 10\n  let sOut := sOut + \"10 \"\nendif\nif GetObjectiveDisplayed rF1 20\n  let sOut := sOut + \"20 \"\nendif\nif GetObjectiveDisplayed rF1 21\n  let sOut := sOut + \"21 \"\nendif\nif GetObjectiveDisplayed rF1 22\n  let sOut := sOut + \"22 \"\nendif\nif GetObjectiveDisplayed rF1 23\n  let sOut := sOut + \"23 \"\nendif\nif GetObjectiveDisplayed rF1 30\n  let sOut := sOut + \"30 \"\nendif\nif GetObjectiveDisplayed rF1 40\n  let sOut := sOut + \"40 \"\nendif\nif GetObjectiveDisplayed rF1 50\n  let sOut := sOut + \"50 \"\nendif\nSetFunctionValue sOut\nEnd\n",
+   "label": "b_20_50.again.open",
+   "field": "b_20_50.again.open"
+  },
+  {
+   "query": "ref refT\nstring_var sOut\nBegin Function { }\nlet refT := GetCurrentQuest\nlet sOut := sv_Construct \"%i\" refT\nSetFunctionValue sOut\nEnd\n",
+   "label": "b_20_50.again.quest",
+   "field": "b_20_50.again.quest"
+  },
+  {
+   "query": "Begin Function { }\nSetFunctionValue GetCurrentObjective\nEnd\n",
+   "label": "b_20_50.again.current",
+   "field": "b_20_50.again.current"
+  },
+  {
+   "query": "array_var aAll\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nSetFunctionValue (Ar_Size aAll)\nEnd\n",
+   "label": "b_20_50.again.size",
+   "field": "b_20_50.again.size"
+  },
+  {
+   "query": "array_var aAll\narray_var aOne\nstring_var sOut\nstring_var sOne\nint iN\nint iI\nint iK\nref refT\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nlet sOut := \"\"\nlet iN := Ar_Size aAll\nlet iI := 0\nwhile iI < iN\n  let aOne := aAll[iI]\n  let iK := Ar_Size aOne\n  let refT := aOne[iK - 1]\n  let sOne := sv_Construct \"%.0f:%i \" iK refT\n  let sOut := sOut + sOne\n  let iI += 1\nloop\nSetFunctionValue sOut\nEnd\n",
+   "label": "b_20_50.again.targets",
+   "field": "b_20_50.again.targets"
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveCompleted rF1 10 0\nSetObjectiveCompleted rF1 20 0\nSetObjectiveCompleted rF1 21 0\nSetObjectiveCompleted rF1 22 0\nSetObjectiveCompleted rF1 23 0\nSetObjectiveCompleted rF1 30 0\nSetObjectiveCompleted rF1 40 0\nSetObjectiveCompleted rF1 50 0\nSetObjectiveDisplayed rF1 10 0\nSetObjectiveDisplayed rF1 20 0\nSetObjectiveDisplayed rF1 21 0\nSetObjectiveDisplayed rF1 22 0\nSetObjectiveDisplayed rF1 23 0\nSetObjectiveDisplayed rF1 30 0\nSetObjectiveDisplayed rF1 40 0\nSetObjectiveDisplayed rF1 50 0\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveDisplayed rF1 21 1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveDisplayed rF1 10 1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetCurrentQuest rF1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 60
+  },
+  {
+   "query": "float fM1\nref rF1\nstring_var sOut\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nlet sOut := \"\"\nif GetObjectiveDisplayed rF1 10\n  let sOut := sOut + \"10 \"\nendif\nif GetObjectiveDisplayed rF1 20\n  let sOut := sOut + \"20 \"\nendif\nif GetObjectiveDisplayed rF1 21\n  let sOut := sOut + \"21 \"\nendif\nif GetObjectiveDisplayed rF1 22\n  let sOut := sOut + \"22 \"\nendif\nif GetObjectiveDisplayed rF1 23\n  let sOut := sOut + \"23 \"\nendif\nif GetObjectiveDisplayed rF1 30\n  let sOut := sOut + \"30 \"\nendif\nif GetObjectiveDisplayed rF1 40\n  let sOut := sOut + \"40 \"\nendif\nif GetObjectiveDisplayed rF1 50\n  let sOut := sOut + \"50 \"\nendif\nSetFunctionValue sOut\nEnd\n",
+   "label": "c_21_10.open",
+   "field": "c_21_10.open"
+  },
+  {
+   "query": "ref refT\nstring_var sOut\nBegin Function { }\nlet refT := GetCurrentQuest\nlet sOut := sv_Construct \"%i\" refT\nSetFunctionValue sOut\nEnd\n",
+   "label": "c_21_10.quest",
+   "field": "c_21_10.quest"
+  },
+  {
+   "query": "Begin Function { }\nSetFunctionValue GetCurrentObjective\nEnd\n",
+   "label": "c_21_10.current",
+   "field": "c_21_10.current"
+  },
+  {
+   "query": "array_var aAll\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nSetFunctionValue (Ar_Size aAll)\nEnd\n",
+   "label": "c_21_10.size",
+   "field": "c_21_10.size"
+  },
+  {
+   "query": "array_var aAll\narray_var aOne\nstring_var sOut\nstring_var sOne\nint iN\nint iI\nint iK\nref refT\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nlet sOut := \"\"\nlet iN := Ar_Size aAll\nlet iI := 0\nwhile iI < iN\n  let aOne := aAll[iI]\n  let iK := Ar_Size aOne\n  let refT := aOne[iK - 1]\n  let sOne := sv_Construct \"%.0f:%i \" iK refT\n  let sOut := sOut + sOne\n  let iI += 1\nloop\nSetFunctionValue sOut\nEnd\n",
+   "label": "c_21_10.targets",
+   "field": "c_21_10.targets"
+  },
+  {
+   "frames": 120
+  },
+  {
+   "query": "float fM1\nref rF1\nstring_var sOut\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nlet sOut := \"\"\nif GetObjectiveDisplayed rF1 10\n  let sOut := sOut + \"10 \"\nendif\nif GetObjectiveDisplayed rF1 20\n  let sOut := sOut + \"20 \"\nendif\nif GetObjectiveDisplayed rF1 21\n  let sOut := sOut + \"21 \"\nendif\nif GetObjectiveDisplayed rF1 22\n  let sOut := sOut + \"22 \"\nendif\nif GetObjectiveDisplayed rF1 23\n  let sOut := sOut + \"23 \"\nendif\nif GetObjectiveDisplayed rF1 30\n  let sOut := sOut + \"30 \"\nendif\nif GetObjectiveDisplayed rF1 40\n  let sOut := sOut + \"40 \"\nendif\nif GetObjectiveDisplayed rF1 50\n  let sOut := sOut + \"50 \"\nendif\nSetFunctionValue sOut\nEnd\n",
+   "label": "c_21_10.again.open",
+   "field": "c_21_10.again.open"
+  },
+  {
+   "query": "ref refT\nstring_var sOut\nBegin Function { }\nlet refT := GetCurrentQuest\nlet sOut := sv_Construct \"%i\" refT\nSetFunctionValue sOut\nEnd\n",
+   "label": "c_21_10.again.quest",
+   "field": "c_21_10.again.quest"
+  },
+  {
+   "query": "Begin Function { }\nSetFunctionValue GetCurrentObjective\nEnd\n",
+   "label": "c_21_10.again.current",
+   "field": "c_21_10.again.current"
+  },
+  {
+   "query": "array_var aAll\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nSetFunctionValue (Ar_Size aAll)\nEnd\n",
+   "label": "c_21_10.again.size",
+   "field": "c_21_10.again.size"
+  },
+  {
+   "query": "array_var aAll\narray_var aOne\nstring_var sOut\nstring_var sOne\nint iN\nint iI\nint iK\nref refT\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nlet sOut := \"\"\nlet iN := Ar_Size aAll\nlet iI := 0\nwhile iI < iN\n  let aOne := aAll[iI]\n  let iK := Ar_Size aOne\n  let refT := aOne[iK - 1]\n  let sOne := sv_Construct \"%.0f:%i \" iK refT\n  let sOut := sOut + sOne\n  let iI += 1\nloop\nSetFunctionValue sOut\nEnd\n",
+   "label": "c_21_10.again.targets",
+   "field": "c_21_10.again.targets"
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveCompleted rF1 10 0\nSetObjectiveCompleted rF1 20 0\nSetObjectiveCompleted rF1 21 0\nSetObjectiveCompleted rF1 22 0\nSetObjectiveCompleted rF1 23 0\nSetObjectiveCompleted rF1 30 0\nSetObjectiveCompleted rF1 40 0\nSetObjectiveCompleted rF1 50 0\nSetObjectiveDisplayed rF1 10 0\nSetObjectiveDisplayed rF1 20 0\nSetObjectiveDisplayed rF1 21 0\nSetObjectiveDisplayed rF1 22 0\nSetObjectiveDisplayed rF1 23 0\nSetObjectiveDisplayed rF1 30 0\nSetObjectiveDisplayed rF1 40 0\nSetObjectiveDisplayed rF1 50 0\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveDisplayed rF1 50 1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveDisplayed rF1 21 1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetCurrentQuest rF1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 60
+  },
+  {
+   "query": "float fM1\nref rF1\nstring_var sOut\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nlet sOut := \"\"\nif GetObjectiveDisplayed rF1 10\n  let sOut := sOut + \"10 \"\nendif\nif GetObjectiveDisplayed rF1 20\n  let sOut := sOut + \"20 \"\nendif\nif GetObjectiveDisplayed rF1 21\n  let sOut := sOut + \"21 \"\nendif\nif GetObjectiveDisplayed rF1 22\n  let sOut := sOut + \"22 \"\nendif\nif GetObjectiveDisplayed rF1 23\n  let sOut := sOut + \"23 \"\nendif\nif GetObjectiveDisplayed rF1 30\n  let sOut := sOut + \"30 \"\nendif\nif GetObjectiveDisplayed rF1 40\n  let sOut := sOut + \"40 \"\nendif\nif GetObjectiveDisplayed rF1 50\n  let sOut := sOut + \"50 \"\nendif\nSetFunctionValue sOut\nEnd\n",
+   "label": "c_50_21.open",
+   "field": "c_50_21.open"
+  },
+  {
+   "query": "ref refT\nstring_var sOut\nBegin Function { }\nlet refT := GetCurrentQuest\nlet sOut := sv_Construct \"%i\" refT\nSetFunctionValue sOut\nEnd\n",
+   "label": "c_50_21.quest",
+   "field": "c_50_21.quest"
+  },
+  {
+   "query": "Begin Function { }\nSetFunctionValue GetCurrentObjective\nEnd\n",
+   "label": "c_50_21.current",
+   "field": "c_50_21.current"
+  },
+  {
+   "query": "array_var aAll\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nSetFunctionValue (Ar_Size aAll)\nEnd\n",
+   "label": "c_50_21.size",
+   "field": "c_50_21.size"
+  },
+  {
+   "query": "array_var aAll\narray_var aOne\nstring_var sOut\nstring_var sOne\nint iN\nint iI\nint iK\nref refT\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nlet sOut := \"\"\nlet iN := Ar_Size aAll\nlet iI := 0\nwhile iI < iN\n  let aOne := aAll[iI]\n  let iK := Ar_Size aOne\n  let refT := aOne[iK - 1]\n  let sOne := sv_Construct \"%.0f:%i \" iK refT\n  let sOut := sOut + sOne\n  let iI += 1\nloop\nSetFunctionValue sOut\nEnd\n",
+   "label": "c_50_21.targets",
+   "field": "c_50_21.targets"
+  },
+  {
+   "frames": 120
+  },
+  {
+   "query": "float fM1\nref rF1\nstring_var sOut\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nlet sOut := \"\"\nif GetObjectiveDisplayed rF1 10\n  let sOut := sOut + \"10 \"\nendif\nif GetObjectiveDisplayed rF1 20\n  let sOut := sOut + \"20 \"\nendif\nif GetObjectiveDisplayed rF1 21\n  let sOut := sOut + \"21 \"\nendif\nif GetObjectiveDisplayed rF1 22\n  let sOut := sOut + \"22 \"\nendif\nif GetObjectiveDisplayed rF1 23\n  let sOut := sOut + \"23 \"\nendif\nif GetObjectiveDisplayed rF1 30\n  let sOut := sOut + \"30 \"\nendif\nif GetObjectiveDisplayed rF1 40\n  let sOut := sOut + \"40 \"\nendif\nif GetObjectiveDisplayed rF1 50\n  let sOut := sOut + \"50 \"\nendif\nSetFunctionValue sOut\nEnd\n",
+   "label": "c_50_21.again.open",
+   "field": "c_50_21.again.open"
+  },
+  {
+   "query": "ref refT\nstring_var sOut\nBegin Function { }\nlet refT := GetCurrentQuest\nlet sOut := sv_Construct \"%i\" refT\nSetFunctionValue sOut\nEnd\n",
+   "label": "c_50_21.again.quest",
+   "field": "c_50_21.again.quest"
+  },
+  {
+   "query": "Begin Function { }\nSetFunctionValue GetCurrentObjective\nEnd\n",
+   "label": "c_50_21.again.current",
+   "field": "c_50_21.again.current"
+  },
+  {
+   "query": "array_var aAll\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nSetFunctionValue (Ar_Size aAll)\nEnd\n",
+   "label": "c_50_21.again.size",
+   "field": "c_50_21.again.size"
+  },
+  {
+   "query": "array_var aAll\narray_var aOne\nstring_var sOut\nstring_var sOne\nint iN\nint iI\nint iK\nref refT\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nlet sOut := \"\"\nlet iN := Ar_Size aAll\nlet iI := 0\nwhile iI < iN\n  let aOne := aAll[iI]\n  let iK := Ar_Size aOne\n  let refT := aOne[iK - 1]\n  let sOne := sv_Construct \"%.0f:%i \" iK refT\n  let sOut := sOut + sOne\n  let iI += 1\nloop\nSetFunctionValue sOut\nEnd\n",
+   "label": "c_50_21.again.targets",
+   "field": "c_50_21.again.targets"
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveCompleted rF1 10 0\nSetObjectiveCompleted rF1 20 0\nSetObjectiveCompleted rF1 21 0\nSetObjectiveCompleted rF1 22 0\nSetObjectiveCompleted rF1 23 0\nSetObjectiveCompleted rF1 30 0\nSetObjectiveCompleted rF1 40 0\nSetObjectiveCompleted rF1 50 0\nSetObjectiveDisplayed rF1 10 0\nSetObjectiveDisplayed rF1 20 0\nSetObjectiveDisplayed rF1 21 0\nSetObjectiveDisplayed rF1 22 0\nSetObjectiveDisplayed rF1 23 0\nSetObjectiveDisplayed rF1 30 0\nSetObjectiveDisplayed rF1 40 0\nSetObjectiveDisplayed rF1 50 0\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveDisplayed rF1 21 1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveDisplayed rF1 20 1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetCurrentQuest rF1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 60
+  },
+  {
+   "query": "float fM1\nref rF1\nstring_var sOut\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nlet sOut := \"\"\nif GetObjectiveDisplayed rF1 10\n  let sOut := sOut + \"10 \"\nendif\nif GetObjectiveDisplayed rF1 20\n  let sOut := sOut + \"20 \"\nendif\nif GetObjectiveDisplayed rF1 21\n  let sOut := sOut + \"21 \"\nendif\nif GetObjectiveDisplayed rF1 22\n  let sOut := sOut + \"22 \"\nendif\nif GetObjectiveDisplayed rF1 23\n  let sOut := sOut + \"23 \"\nendif\nif GetObjectiveDisplayed rF1 30\n  let sOut := sOut + \"30 \"\nendif\nif GetObjectiveDisplayed rF1 40\n  let sOut := sOut + \"40 \"\nendif\nif GetObjectiveDisplayed rF1 50\n  let sOut := sOut + \"50 \"\nendif\nSetFunctionValue sOut\nEnd\n",
+   "label": "c_21_20.open",
+   "field": "c_21_20.open"
+  },
+  {
+   "query": "ref refT\nstring_var sOut\nBegin Function { }\nlet refT := GetCurrentQuest\nlet sOut := sv_Construct \"%i\" refT\nSetFunctionValue sOut\nEnd\n",
+   "label": "c_21_20.quest",
+   "field": "c_21_20.quest"
+  },
+  {
+   "query": "Begin Function { }\nSetFunctionValue GetCurrentObjective\nEnd\n",
+   "label": "c_21_20.current",
+   "field": "c_21_20.current"
+  },
+  {
+   "query": "array_var aAll\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nSetFunctionValue (Ar_Size aAll)\nEnd\n",
+   "label": "c_21_20.size",
+   "field": "c_21_20.size"
+  },
+  {
+   "query": "array_var aAll\narray_var aOne\nstring_var sOut\nstring_var sOne\nint iN\nint iI\nint iK\nref refT\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nlet sOut := \"\"\nlet iN := Ar_Size aAll\nlet iI := 0\nwhile iI < iN\n  let aOne := aAll[iI]\n  let iK := Ar_Size aOne\n  let refT := aOne[iK - 1]\n  let sOne := sv_Construct \"%.0f:%i \" iK refT\n  let sOut := sOut + sOne\n  let iI += 1\nloop\nSetFunctionValue sOut\nEnd\n",
+   "label": "c_21_20.targets",
+   "field": "c_21_20.targets"
+  },
+  {
+   "frames": 120
+  },
+  {
+   "query": "float fM1\nref rF1\nstring_var sOut\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nlet sOut := \"\"\nif GetObjectiveDisplayed rF1 10\n  let sOut := sOut + \"10 \"\nendif\nif GetObjectiveDisplayed rF1 20\n  let sOut := sOut + \"20 \"\nendif\nif GetObjectiveDisplayed rF1 21\n  let sOut := sOut + \"21 \"\nendif\nif GetObjectiveDisplayed rF1 22\n  let sOut := sOut + \"22 \"\nendif\nif GetObjectiveDisplayed rF1 23\n  let sOut := sOut + \"23 \"\nendif\nif GetObjectiveDisplayed rF1 30\n  let sOut := sOut + \"30 \"\nendif\nif GetObjectiveDisplayed rF1 40\n  let sOut := sOut + \"40 \"\nendif\nif GetObjectiveDisplayed rF1 50\n  let sOut := sOut + \"50 \"\nendif\nSetFunctionValue sOut\nEnd\n",
+   "label": "c_21_20.again.open",
+   "field": "c_21_20.again.open"
+  },
+  {
+   "query": "ref refT\nstring_var sOut\nBegin Function { }\nlet refT := GetCurrentQuest\nlet sOut := sv_Construct \"%i\" refT\nSetFunctionValue sOut\nEnd\n",
+   "label": "c_21_20.again.quest",
+   "field": "c_21_20.again.quest"
+  },
+  {
+   "query": "Begin Function { }\nSetFunctionValue GetCurrentObjective\nEnd\n",
+   "label": "c_21_20.again.current",
+   "field": "c_21_20.again.current"
+  },
+  {
+   "query": "array_var aAll\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nSetFunctionValue (Ar_Size aAll)\nEnd\n",
+   "label": "c_21_20.again.size",
+   "field": "c_21_20.again.size"
+  },
+  {
+   "query": "array_var aAll\narray_var aOne\nstring_var sOut\nstring_var sOne\nint iN\nint iI\nint iK\nref refT\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nlet sOut := \"\"\nlet iN := Ar_Size aAll\nlet iI := 0\nwhile iI < iN\n  let aOne := aAll[iI]\n  let iK := Ar_Size aOne\n  let refT := aOne[iK - 1]\n  let sOne := sv_Construct \"%.0f:%i \" iK refT\n  let sOut := sOut + sOne\n  let iI += 1\nloop\nSetFunctionValue sOut\nEnd\n",
+   "label": "c_21_20.again.targets",
+   "field": "c_21_20.again.targets"
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveCompleted rF1 10 0\nSetObjectiveCompleted rF1 20 0\nSetObjectiveCompleted rF1 21 0\nSetObjectiveCompleted rF1 22 0\nSetObjectiveCompleted rF1 23 0\nSetObjectiveCompleted rF1 30 0\nSetObjectiveCompleted rF1 40 0\nSetObjectiveCompleted rF1 50 0\nSetObjectiveDisplayed rF1 10 0\nSetObjectiveDisplayed rF1 20 0\nSetObjectiveDisplayed rF1 21 0\nSetObjectiveDisplayed rF1 22 0\nSetObjectiveDisplayed rF1 23 0\nSetObjectiveDisplayed rF1 30 0\nSetObjectiveDisplayed rF1 40 0\nSetObjectiveDisplayed rF1 50 0\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveDisplayed rF1 10 1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveDisplayed rF1 21 1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveDisplayed rF1 50 1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetCurrentQuest rF1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 60
+  },
+  {
+   "query": "float fM1\nref rF1\nstring_var sOut\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nlet sOut := \"\"\nif GetObjectiveDisplayed rF1 10\n  let sOut := sOut + \"10 \"\nendif\nif GetObjectiveDisplayed rF1 20\n  let sOut := sOut + \"20 \"\nendif\nif GetObjectiveDisplayed rF1 21\n  let sOut := sOut + \"21 \"\nendif\nif GetObjectiveDisplayed rF1 22\n  let sOut := sOut + \"22 \"\nendif\nif GetObjectiveDisplayed rF1 23\n  let sOut := sOut + \"23 \"\nendif\nif GetObjectiveDisplayed rF1 30\n  let sOut := sOut + \"30 \"\nendif\nif GetObjectiveDisplayed rF1 40\n  let sOut := sOut + \"40 \"\nendif\nif GetObjectiveDisplayed rF1 50\n  let sOut := sOut + \"50 \"\nendif\nSetFunctionValue sOut\nEnd\n",
+   "label": "three.open",
+   "field": "three.open"
+  },
+  {
+   "query": "ref refT\nstring_var sOut\nBegin Function { }\nlet refT := GetCurrentQuest\nlet sOut := sv_Construct \"%i\" refT\nSetFunctionValue sOut\nEnd\n",
+   "label": "three.quest",
+   "field": "three.quest"
+  },
+  {
+   "query": "Begin Function { }\nSetFunctionValue GetCurrentObjective\nEnd\n",
+   "label": "three.current",
+   "field": "three.current"
+  },
+  {
+   "query": "array_var aAll\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nSetFunctionValue (Ar_Size aAll)\nEnd\n",
+   "label": "three.size",
+   "field": "three.size"
+  },
+  {
+   "query": "array_var aAll\narray_var aOne\nstring_var sOut\nstring_var sOne\nint iN\nint iI\nint iK\nref refT\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nlet sOut := \"\"\nlet iN := Ar_Size aAll\nlet iI := 0\nwhile iI < iN\n  let aOne := aAll[iI]\n  let iK := Ar_Size aOne\n  let refT := aOne[iK - 1]\n  let sOne := sv_Construct \"%.0f:%i \" iK refT\n  let sOut := sOut + sOne\n  let iI += 1\nloop\nSetFunctionValue sOut\nEnd\n",
+   "label": "three.targets",
+   "field": "three.targets"
+  },
+  {
+   "frames": 120
+  },
+  {
+   "query": "float fM1\nref rF1\nstring_var sOut\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nlet sOut := \"\"\nif GetObjectiveDisplayed rF1 10\n  let sOut := sOut + \"10 \"\nendif\nif GetObjectiveDisplayed rF1 20\n  let sOut := sOut + \"20 \"\nendif\nif GetObjectiveDisplayed rF1 21\n  let sOut := sOut + \"21 \"\nendif\nif GetObjectiveDisplayed rF1 22\n  let sOut := sOut + \"22 \"\nendif\nif GetObjectiveDisplayed rF1 23\n  let sOut := sOut + \"23 \"\nendif\nif GetObjectiveDisplayed rF1 30\n  let sOut := sOut + \"30 \"\nendif\nif GetObjectiveDisplayed rF1 40\n  let sOut := sOut + \"40 \"\nendif\nif GetObjectiveDisplayed rF1 50\n  let sOut := sOut + \"50 \"\nendif\nSetFunctionValue sOut\nEnd\n",
+   "label": "three.again.open",
+   "field": "three.again.open"
+  },
+  {
+   "query": "ref refT\nstring_var sOut\nBegin Function { }\nlet refT := GetCurrentQuest\nlet sOut := sv_Construct \"%i\" refT\nSetFunctionValue sOut\nEnd\n",
+   "label": "three.again.quest",
+   "field": "three.again.quest"
+  },
+  {
+   "query": "Begin Function { }\nSetFunctionValue GetCurrentObjective\nEnd\n",
+   "label": "three.again.current",
+   "field": "three.again.current"
+  },
+  {
+   "query": "array_var aAll\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nSetFunctionValue (Ar_Size aAll)\nEnd\n",
+   "label": "three.again.size",
+   "field": "three.again.size"
+  },
+  {
+   "query": "array_var aAll\narray_var aOne\nstring_var sOut\nstring_var sOne\nint iN\nint iI\nint iK\nref refT\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nlet sOut := \"\"\nlet iN := Ar_Size aAll\nlet iI := 0\nwhile iI < iN\n  let aOne := aAll[iI]\n  let iK := Ar_Size aOne\n  let refT := aOne[iK - 1]\n  let sOne := sv_Construct \"%.0f:%i \" iK refT\n  let sOut := sOut + sOne\n  let iI += 1\nloop\nSetFunctionValue sOut\nEnd\n",
+   "label": "three.again.targets",
+   "field": "three.again.targets"
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveCompleted rF1 10 1\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 60
+  },
+  {
+   "query": "float fM1\nref rF1\nstring_var sOut\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nlet sOut := \"\"\nif GetObjectiveDisplayed rF1 10\n  let sOut := sOut + \"10 \"\nendif\nif GetObjectiveDisplayed rF1 20\n  let sOut := sOut + \"20 \"\nendif\nif GetObjectiveDisplayed rF1 21\n  let sOut := sOut + \"21 \"\nendif\nif GetObjectiveDisplayed rF1 22\n  let sOut := sOut + \"22 \"\nendif\nif GetObjectiveDisplayed rF1 23\n  let sOut := sOut + \"23 \"\nendif\nif GetObjectiveDisplayed rF1 30\n  let sOut := sOut + \"30 \"\nendif\nif GetObjectiveDisplayed rF1 40\n  let sOut := sOut + \"40 \"\nendif\nif GetObjectiveDisplayed rF1 50\n  let sOut := sOut + \"50 \"\nendif\nSetFunctionValue sOut\nEnd\n",
+   "label": "three_10done.open",
+   "field": "three_10done.open"
+  },
+  {
+   "query": "ref refT\nstring_var sOut\nBegin Function { }\nlet refT := GetCurrentQuest\nlet sOut := sv_Construct \"%i\" refT\nSetFunctionValue sOut\nEnd\n",
+   "label": "three_10done.quest",
+   "field": "three_10done.quest"
+  },
+  {
+   "query": "Begin Function { }\nSetFunctionValue GetCurrentObjective\nEnd\n",
+   "label": "three_10done.current",
+   "field": "three_10done.current"
+  },
+  {
+   "query": "array_var aAll\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nSetFunctionValue (Ar_Size aAll)\nEnd\n",
+   "label": "three_10done.size",
+   "field": "three_10done.size"
+  },
+  {
+   "query": "array_var aAll\narray_var aOne\nstring_var sOut\nstring_var sOne\nint iN\nint iI\nint iK\nref refT\nBegin Function { }\nlet aAll := GetCurrentQuestObjectiveTeleportLinks\nlet sOut := \"\"\nlet iN := Ar_Size aAll\nlet iI := 0\nwhile iI < iN\n  let aOne := aAll[iI]\n  let iK := Ar_Size aOne\n  let refT := aOne[iK - 1]\n  let sOne := sv_Construct \"%.0f:%i \" iK refT\n  let sOut := sOut + sOne\n  let iI += 1\nloop\nSetFunctionValue sOut\nEnd\n",
+   "label": "three_10done.targets",
+   "field": "three_10done.targets"
+  },
+  {
+   "script": "float fM1\nref rF1\nBegin Function { }\nlet fM1 := GetModIndex \"FalloutNV.esm\"\nlet rF1 := BuildRef fM1 1434752\nSetObjectiveCompleted rF1 10 0\nSetObjectiveCompleted rF1 20 0\nSetObjectiveCompleted rF1 21 0\nSetObjectiveCompleted rF1 22 0\nSetObjectiveCompleted rF1 23 0\nSetObjectiveCompleted rF1 30 0\nSetObjectiveCompleted rF1 40 0\nSetObjectiveCompleted rF1 50 0\nSetObjectiveDisplayed rF1 10 0\nSetObjectiveDisplayed rF1 20 0\nSetObjectiveDisplayed rF1 21 0\nSetObjectiveDisplayed rF1 22 0\nSetObjectiveDisplayed rF1 23 0\nSetObjectiveDisplayed rF1 30 0\nSetObjectiveDisplayed rF1 40 0\nSetObjectiveDisplayed rF1 50 0\nSetFunctionValue 1\nEnd\n"
+  },
+  {
+   "frames": 30
+  }
+ ]
+}

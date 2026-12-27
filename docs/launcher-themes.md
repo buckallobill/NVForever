@@ -87,6 +87,32 @@ the name of a built-in theme.
 - NVForever ships no theme pictures. Use your own: do not use or share art taken from the games
   (LEGAL.md).
 
+## Add button pictures and a window icon
+
+[design: `docs/design/launcher-custom-themes.md` "Pictures", #7134]
+
+In the theme editor's **Advanced** mode, under **Background picture**, **Button pictures and window
+icon** has a row for each picture. Give a row a picture the same ways as the background (**Choose…**
+on Windows, a path and **Use** elsewhere).
+
+- **Play button**, **Regular buttons** (Open folder, Cancel, Apply and the like) and **Tabs** (the
+  sidebar and the Settings tabs) each take a picture. Each can also have a **hover** and a
+  **pressed** picture; without them the picture gets a light tint on hover and a dark one when
+  pressed. The picture is stretched to the button.
+- The red and gold buttons, the theme's **Reset**, dropdowns, menus and dialogs keep their own look.
+- The label sits on a plate in the button's colour, only as solid as it needs to be to stay
+  readable (4.5:1). On a picture that is easy to read on, there is no plate.
+- **Window icon** replaces the launcher's icon, in the title bar and the taskbar, while the theme
+  is in use. The launcher opens with the NVForever icon and shows yours as soon as it has loaded.
+  Without one the NVForever icon is back. Some Linux desktops (Wayland ones) do not let
+  a program set its window icon; there it stays NVForever's. The logo in the top bar does not change.
+- **Show** draws the pictures across the launcher while you edit; **Save & Apply** copies them into
+  the theme's folder (`button-play.png`, `button-play-hover.png`, `icon.png` and so on).
+  **Remove** takes one off (removing a button's own picture takes its hover and pressed pictures
+  too).
+- PNG, JPEG or WebP, up to 20 MB. Button pictures are shrunk to 1024 pixels on the long side, the
+  icon to 256. Use your own pictures, not art from the games (LEGAL.md).
+
 ## Change, rename or delete a theme
 
 While your theme is in use, the dropdown has **Edit <name>…**. Close the editor before switching
@@ -154,5 +180,3 @@ the launcher copied there, the only kind it ever replaces or deletes.
 - The game's own menus and HUD.
 - The fonts and the NVForever logo.
 - The Android launcher, which stays Classic.
-
-Button pictures and your own window icon are planned but not built yet (#6949).

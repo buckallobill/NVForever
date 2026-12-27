@@ -761,6 +761,128 @@ fn reward_karma_leaves_a_note() {
     assert!(matches!(g.crimes.take_notes().as_slice(), [Note::Karma { change, now, .. }] if *change == -75.0 && *now == -75.0));
 }
 
+/// #9148: karma stops at -1000 and +1000 with no iKarmaMin or iKarmaMax in the load order
+/// [observed: crime-karma.md §4, probe w6d8_29: RewardKarma -500 at -1000 reads -1000,
+/// RewardKarmaAlt 500 from 750 reads 1000]. A change cut short is noted as what it did.
+#[test]
+fn karma_stops_at_the_original_limits() {
+    let f = fixture();
+    let mut g = game(&f);
+    let reward = |g: &mut Game, v: f64| call(g, REWARD_KARMA, None, &[ArgValue::Value(Value::Num(v))]);
+    reward(&mut g, -1000.0);
+    assert_eq!(karma(&mut g), -1000.0);
+    reward(&mut g, -500.0);
+    assert_eq!(karma(&mut g), -1000.0);
+    reward(&mut g, 1750.0);
+    assert_eq!(karma(&mut g), 750.0);
+    g.crimes.take_notes();
+    reward(&mut g, 3102.5);
+    assert_eq!(karma(&mut g), 1000.0);
+    assert!(matches!(g.crimes.take_notes().as_slice(), [Note::Karma { change, now, .. }] if *change == 250.0 && *now == 1000.0));
+    // Kills and thefts take the same road.
+    assert_eq!(g.change_karma(100.0, "a kill"), 1000.0);
+    assert_eq!(g.change_karma(-5.0, "a theft"), 995.0);
+}
+
+/// #10123: a change at the limit does nothing and is noted all the same, with what it would
+/// have been: the original shows its corner message (a kill at 1000).
+#[test]
+fn a_change_at_the_karma_limit_is_still_noted() {
+    let f = fixture();
+    let mut g = game(&f);
+    for (to, by) in [(1000.0, 60.0), (-2000.0, -7.0)] {
+        g.change_karma(to, "a test");
+        g.crimes.take_notes();
+        let held = karma(&mut g);
+        assert_eq!(g.change_karma(by, "a kill"), held);
+        assert!(matches!(g.crimes.take_notes().as_slice(), [Note::Karma { change, asked, now, .. }] if *change == 0.0 && *asked == by && *now == held));
+    }
+}
+
+/// #10123: a script's or the console's SetActorValue, ForceActorValue, ModActorValue,
+/// DamageActorValue and RestoreActorValue do nothing to the player's karma, and still work
+/// on another actor's and on the player's other values.
+#[test]
+fn scripts_do_not_write_the_players_karma() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.change_karma(400.0, "a test");
+    g.crimes.take_notes();
+    const AGGRESSION: u16 = 0;
+    for (function, v) in [(0x100F, 90.0), (0x110E, 80.0), (0x1010, 7.0), (0x1181, 6.0), (0x1182, 5.0)] {
+        call(&mut g, function, Some(0x14), &[ArgValue::Enum(KARMA), ArgValue::Value(Value::Num(v))]);
+        assert_eq!(karma(&mut g), 400.0, "{function:04X}");
+    }
+    assert!(g.crimes.take_notes().is_empty());
+    call(&mut g, 0x100F, Some(0x14), &[ArgValue::Enum(AGGRESSION), ArgValue::Value(Value::Num(3.0))]);
+    assert_eq!(call(&mut g, GET_AV, Some(0x14), &[ArgValue::Enum(AGGRESSION)]), 3.0);
+    g.player_entered(Some(FormId(LAB)));
+    call(&mut g, 0x100F, Some(LAB_TROOPER_REF), &[ArgValue::Enum(KARMA), ArgValue::Value(Value::Num(90.0))]);
+    assert_eq!(call(&mut g, GET_AV, Some(LAB_TROOPER_REF), &[ArgValue::Enum(KARMA)]), 90.0);
+}
+
+/// #9148: the load order's iKarmaMin and iKarmaMax win over the defaults, and a script's
+/// change of them over both.
+#[test]
+fn a_load_orders_or_scripts_karma_limits_win() {
+    use fnv_sim::settings::Setting;
+    let mut f = fixture();
+    f.forms.settings.insert("ikarmamin".into(), Setting::Int(-200));
+    f.forms.settings.insert("ikarmamax".into(), Setting::Int(5000));
+    let mut g = game(&f);
+    assert_eq!(g.change_karma(3852.5, "a test"), 3852.5);
+    assert_eq!(g.change_karma(9000.0, "a test"), 5000.0);
+    assert_eq!(g.change_karma(-9000.0, "a test"), -200.0);
+    g.world.change_setting("iKarmaMax", Setting::Int(300)).unwrap();
+    assert_eq!(g.change_karma(9000.0, "a test"), 300.0);
+}
+
+/// `g` saved and loaded, with the snapshot's player as a save from before #9148 has it
+/// when `old`.
+fn saved_and_loaded<'a>(f: &'a Fixture, g: &Game, old: bool) -> Game<'a> {
+    let mut s = serde_json::to_value(g.snapshot()).unwrap();
+    if old {
+        s["player"].as_object_mut().unwrap().remove("karma_limited");
+    }
+    let s: fnv_game::game::GameSnapshot = serde_json::from_value(s).unwrap();
+    let world = World::restore(&f.forms, &f.refs, &s.sim).unwrap();
+    Game::restore(&f.data, world, g.cfg, &s).unwrap()
+}
+
+/// #9148: a save from before the limits with a karma beyond them comes to the limit at the
+/// first crime tick, without a corner message, and only once: a karma a script sets later
+/// (SetActorValue, not known to be limited) is not cut by the next load [design].
+#[test]
+fn an_older_saves_karma_comes_to_the_limit_once() {
+    let f = fixture();
+    for (held, want) in [(3852.5, 1000.0), (-1500.0, -1000.0), (640.0, 640.0)] {
+        let mut g = game(&f);
+        g.new_game();
+        fnv_game::functions::set_actor_value_current(&mut g, FormId::PLAYER_REF, KARMA, held).unwrap();
+        let mut h = saved_and_loaded(&f, &g, true);
+        h.crimes.take_notes();
+        h.crime_tick();
+        assert_eq!(karma(&mut h), want);
+        assert!(!h.crimes.take_notes().iter().any(|n| matches!(n, Note::Karma { .. })), "no corner message");
+        fnv_game::functions::set_actor_value_current(&mut h, FormId::PLAYER_REF, KARMA, 2000.0).unwrap();
+        let mut again = saved_and_loaded(&f, &h, false);
+        again.crime_tick();
+        assert_eq!(karma(&mut again), 2000.0);
+    }
+}
+
+/// #9148: a mod that widens the limits by script after the load keeps the saved karma.
+#[test]
+fn an_older_saves_karma_waits_for_the_scripts_limits() {
+    let f = fixture();
+    let mut g = game(&f);
+    fnv_game::functions::set_actor_value_current(&mut g, FormId::PLAYER_REF, KARMA, 3852.5).unwrap();
+    let mut h = saved_and_loaded(&f, &g, true);
+    h.world.change_setting("iKarmaMax", fnv_sim::settings::Setting::Int(10_000)).unwrap();
+    h.crime_tick();
+    assert_eq!(karma(&mut h), 3852.5);
+}
+
 /// What `actor` said as a Detection-style line since the last look.
 fn said(g: &mut Game, actor: u32) -> Vec<&'static str> {
     let barks = std::mem::take(&mut g.awareness.barks);

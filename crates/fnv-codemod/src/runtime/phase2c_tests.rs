@@ -61,6 +61,15 @@ fn normalize_commands(actions: &[Phase2cAction]) -> Vec<String> {
         .iter()
         .filter_map(|a| match a {
             Phase2cAction::Command(cmd) => Some(match cmd {
+                Phase2cCommand::SetReviveItem { item, .. } => format!("revive-item:{item:?}"),
+                Phase2cCommand::SetHeldDown { actor, held, .. } => format!("held-down:{actor:08x}:{held}"),
+                Phase2cCommand::RegisterPremade { premade, .. } => {
+                    format!("premade:{}:{:?}:{:?}:{:?}", premade.name, premade.special, premade.tags, premade.trait_edid)
+                }
+                Phase2cCommand::SetSecondAction { claim, .. } => match claim {
+                    Some(c) => format!("second-action:{:08x}:{}:{:?}", c.target, c.word, c.activate_word),
+                    None => "second-action:none".to_string(),
+                },
                 Phase2cCommand::DefineRuntimeForm { form_id, spec, .. } => {
                     format!("define:{:08x}:{}:{}", form_id, spec.kind().as_str(), spec.key())
                 }
@@ -562,4 +571,524 @@ function-prefix = "P2cQ_"
         0xFF00_1000 + 256,
         "quota-rejected spawn_ref calls must never allocate past 256 world refs"
     );
+}
+
+/// Code Mods 0.4 `content-v04.define-perk-v04` from Luau (#6540): the picture, the
+/// requirements and "only in co-op" reach the registry beside 0.2's fields, and a bad
+/// picture path, a requirement on no actor value and too many requirements are refused
+/// without a form.
+#[test]
+fn luau_v04_define_perk_carries_picture_requirements_and_coop_only() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.luau"),
+        r#"
+function on_init()
+    local res, err = nvf.content_v04.define_perk({
+        key = "night-shift",
+        name = "Night Shift",
+        description = "Ours.",
+        min_level = 4,
+        ranks = 2,
+        icon = "interface\\icons\\ours\\night_shift.dds",
+        requirements = { { actor_value = 5, at_least = 6 }, { actor_value = 41, at_least = 30 } },
+        coop_only = true,
+    })
+    assert(res ~= nil and err == nil, "define_perk failed: " .. tostring(err and err.message))
+    local plain = nvf.content_v04.define_perk({ key = "plain", name = "Plain" })
+    assert(plain ~= nil, "a perk with no extras is accepted")
+    local bad = {
+        { key = "bad-icon", name = "B", icon = "..\\secret.dds" },
+        { key = "bad-ext", name = "B", icon = "interface\\a.png" },
+        { key = "bad-av", name = "B", requirements = { { actor_value = 73, at_least = 1 } } },
+        { key = "bad-least", name = "B", requirements = { { actor_value = 5, at_least = -1 } } },
+    }
+    local many = {}
+    for i = 1, 9 do many[i] = { actor_value = 5, at_least = i } end
+    bad[#bad + 1] = { key = "bad-many", name = "B", requirements = many }
+    for _, spec in ipairs(bad) do
+        local r, e = nvf.content_v04.define_perk(spec)
+        assert(r == nil and e ~= nil and e.code == "invalid-arg", spec.key .. " must be refused")
+    end
+end
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("codemod.toml"),
+        r#"id = "p2c-perk-v04"
+name = "Perk extras"
+version = "1.0.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "define-perk-v04"
+permissions = ["content.define"]
+function-prefix = "P2cP_"
+"#,
+    )
+    .unwrap();
+    let pkg = Package::open(dir.path()).unwrap();
+    let world = WorldFixture::new();
+    let mut game = world.game();
+    let p2c = RecordingPhase2cHost::new();
+    let mut h = host();
+    h.set_phase2c_host(Arc::clone(&p2c) as Arc<dyn Phase2cHost>).unwrap();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
+    assert!(h.gameplay_active("p2c-perk-v04"));
+
+    let perks: Vec<crate::phase2c::PerkDef> = p2c
+        .actions()
+        .into_iter()
+        .filter_map(|a| match a {
+            Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm { spec: crate::phase2c::RuntimeFormSpec::Perk(p), .. }) => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(perks.len(), 2, "the refused ones define nothing: {perks:?}");
+    assert_eq!(
+        perks[0],
+        crate::phase2c::PerkDef {
+            key: "night-shift".into(),
+            clone_from: None,
+            name: "Night Shift".into(),
+            description: "Ours.".into(),
+            min_level: 4,
+            ranks: 2,
+            playable: true,
+            extras: Some(crate::phase2c::PerkExtras {
+                icon: Some(r"interface\icons\ours\night_shift.dds".into()),
+                requirements: vec![(5, 6.0), (41, 30.0)],
+                coop_only: true,
+            }),
+        }
+    );
+    assert_eq!(perks[1].extras, Some(crate::phase2c::PerkExtras::default()));
+    for key in ["bad-icon", "bad-ext", "bad-av", "bad-least", "bad-many"] {
+        assert!(p2c.resolve_runtime_form("p2c-perk-v04", key).is_none(), "{key} got a form");
+    }
+}
+
+/// A co-op players list for `coop-revive-v04.downed-peers`, over the recording host.
+struct DownedHost {
+    inner: Arc<RecordingPhase2cHost>,
+    down: Vec<u32>,
+}
+
+impl Phase2cHost for DownedHost {
+    fn allocate_runtime_form(&self, mod_id: &str, key: &str, kind: crate::phase2c::RuntimeFormKind) -> Result<u32, String> {
+        self.inner.allocate_runtime_form(mod_id, key, kind)
+    }
+    fn resolve_runtime_form(&self, mod_id: &str, key: &str) -> Option<u32> {
+        self.inner.resolve_runtime_form(mod_id, key)
+    }
+    fn allocate_world_ref(&self, base: u32) -> Result<u32, String> {
+        self.inner.allocate_world_ref(base)
+    }
+    fn apply_actions(&self, actions: &[Phase2cAction]) {
+        self.inner.apply_actions(actions);
+    }
+    fn coop_downed_peers(&self) -> Vec<u32> {
+        self.down.clone()
+    }
+}
+
+fn coop_revive_package(dir: &Path, id: &str, permissions: &str, script: &str) -> Package {
+    fs::write(dir.join("main.luau"), script).unwrap();
+    fs::write(
+        dir.join("codemod.toml"),
+        format!(
+            r#"id = "{id}"
+name = "Co-op revive"
+version = "1.0.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "coop-revive-v04"
+permissions = [{permissions}]
+function-prefix = "CoRv_"
+"#
+        ),
+    )
+    .unwrap();
+    Package::open(dir).unwrap()
+}
+
+/// Code Mods 0.4 `coop-revive-v04` from Luau (#9740): the item claim reaches the engine
+/// bridge (set, changed, taken back), `downed-peers` answers the bridge's list, and the
+/// four co-op events reach a mod through `on_coop_revive_event`, and only the kinds it
+/// is subscribed to.
+#[test]
+fn luau_v04_coop_revive_claim_peers_and_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = coop_revive_package(
+        dir.path(),
+        "coop-revive-mod",
+        r#""game.read", "game.write", "events", "save""#,
+        r#"
+local seen = {}
+function on_init()
+    local peers = nvf.coop_revive_v04.downed_peers()
+    storage.set("peers", tostring(#peers) .. ":" .. tostring(peers[1]) .. "," .. tostring(peers[2]))
+    local ok, err = nvf.coop_revive_v04.set_revive_item(0x1234)
+    assert(ok and err == nil, "claim failed: " .. tostring(err and err.message))
+    assert(nvf.coop_revive_v04.set_revive_item(0x1235))
+    assert(nvf.coop_revive_v04.set_revive_item(nil))
+    local bad, e = nvf.coop_revive_v04.set_revive_item(0)
+    assert(bad == nil and e.code == "invalid-arg", "form id 0 must be refused")
+    nvf.coop_revive_v04.subscribe("player-downed")
+    nvf.coop_revive_v04.subscribe("player-up")
+    nvf.coop_revive_v04.unsubscribe("player-up")
+    nvf.coop_revive_v04.subscribe("revive-given")
+    nvf.coop_revive_v04.subscribe("revived")
+end
+function on_coop_revive_event(e)
+    if e.kind == "player_downed" then seen[#seen + 1] = "down:" .. tostring(e.peer_id)
+    elseif e.kind == "player_up" then seen[#seen + 1] = "up:" .. tostring(e.peer_id)
+    elseif e.kind == "revive_given" then seen[#seen + 1] = "given:" .. tostring(e.target_peer) .. ":" .. tostring(e.item)
+    elseif e.kind == "revived" then seen[#seen + 1] = "revived:" .. tostring(e.by_peer)
+    end
+    storage.set("seen", table.concat(seen, " "))
+end
+"#,
+    );
+    let world = WorldFixture::new();
+    let mut game = world.game();
+    let recording = RecordingPhase2cHost::new();
+    let mut h = host();
+    h.set_phase2c_host(Arc::new(DownedHost { inner: Arc::clone(&recording), down: vec![2, 5] }) as Arc<dyn Phase2cHost>).unwrap();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
+    assert!(h.gameplay_active("coop-revive-mod"));
+    assert_eq!(h.snapshot()["coop-revive-mod"].storage["peers"], b"2:2,5");
+    let claims: Vec<String> = normalize_commands(&recording.actions()).into_iter().filter(|c| c.starts_with("revive-item")).collect();
+    assert_eq!(claims, ["revive-item:Some(4660)", "revive-item:Some(4661)", "revive-item:None"]);
+
+    use crate::phase2c::CoopReviveEvent;
+    for event in [
+        CoopReviveEvent::PlayerDowned { peer_id: 2 },
+        CoopReviveEvent::PlayerUp { peer_id: 2 },
+        CoopReviveEvent::ReviveGiven { target_peer: 2, item: 0x15 },
+        CoopReviveEvent::Revived { by_peer: 1 },
+    ] {
+        h.dispatch_coop_revive_event(event, Some(&mut game));
+    }
+    assert_eq!(h.snapshot()["coop-revive-mod"].storage["seen"], b"down:2 given:2:21 revived:1", "player-up was unsubscribed from");
+}
+
+/// Without `game.write` the item claim is refused, and nothing reaches the bridge.
+#[test]
+fn luau_v04_coop_revive_claim_needs_game_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = coop_revive_package(
+        dir.path(),
+        "coop-revive-ro",
+        r#""game.read", "save""#,
+        r#"
+function on_init()
+    local ok, err = nvf.coop_revive_v04.set_revive_item(0x1234)
+    storage.set("claim", ok and "taken" or tostring(err and err.code))
+    storage.set("peers", tostring(#nvf.coop_revive_v04.downed_peers()))
+end
+"#,
+    );
+    let world = WorldFixture::new();
+    let mut game = world.game();
+    let recording = RecordingPhase2cHost::new();
+    let mut h = host();
+    h.set_phase2c_host(Arc::clone(&recording) as Arc<dyn Phase2cHost>).unwrap();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
+    let snap = h.snapshot();
+    assert_eq!(snap["coop-revive-ro"].storage["claim"], b"denied");
+    assert_eq!(snap["coop-revive-ro"].storage["peers"], b"0");
+    assert!(normalize_commands(&recording.actions()).iter().all(|c| !c.starts_with("revive-item")));
+}
+
+fn v04_package(dir: &Path, id: &str, permissions: &str, script: &str) -> Package {
+    fs::write(dir.join("main.luau"), script).unwrap();
+    fs::write(
+        dir.join("codemod.toml"),
+        format!(
+            r#"id = "{id}"
+name = "V04 test"
+version = "1.0.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "0.4 test mod"
+permissions = [{permissions}]
+function-prefix = "V04T_"
+"#
+        ),
+    )
+    .unwrap();
+    Package::open(dir).unwrap()
+}
+
+/// Code Mods 0.4 `second-action-v04` from Luau (#9732): a claim reaches the engine
+/// bridge (set, replaced, taken back), bad words and a zero target are refused, and the
+/// press of Ready Item reaches the claiming mod's `on_second_action`, and only that mod's.
+#[test]
+fn luau_v04_second_action_claim_and_press() {
+    let script = r#"
+function on_init()
+    local ok, err = nvf.second_action_v04.set(0x501, "Light fire", "Craft")
+    assert(ok and err == nil, "claim failed: " .. tostring(err and err.message))
+    assert(nvf.second_action_v04.set(0x502, "Ring bell"))
+    nvf.second_action_v04.clear()
+    assert(nvf.second_action_v04.set(0x503, "Knock"))
+    for _, bad in ipairs({ { 0, "Word" }, { 0x501, "" }, { 0x501, "two\nlines" }, { 0x501, string.rep("x", 49) }, { 0x501, "Word", "" } }) do
+        local r, e = nvf.second_action_v04.set(bad[1], bad[2], bad[3])
+        assert(r == nil and e.code == "invalid-arg", "a bad claim must be refused")
+    end
+end
+function on_second_action(target)
+    storage.set("pressed", tostring(target))
+end
+"#;
+    let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = v04_package(dir_a.path(), "second-a", r#""input.bind", "save""#, script);
+    let b = v04_package(dir_b.path(), "second-b", r#""input.bind", "save""#, "function on_second_action(target)\n    storage.set(\"pressed\", tostring(target))\nend\n");
+    let world = WorldFixture::new();
+    let mut game = world.game();
+    let recording = RecordingPhase2cHost::new();
+    let mut h = host();
+    h.set_phase2c_host(Arc::clone(&recording) as Arc<dyn Phase2cHost>).unwrap();
+    h.load_package_in_game(&a, dir_a.path(), None, &mut game).unwrap();
+    h.load_package_in_game(&b, dir_b.path(), None, &mut game).unwrap();
+    let claims: Vec<String> = normalize_commands(&recording.actions()).into_iter().filter(|c| c.starts_with("second-action")).collect();
+    assert_eq!(
+        claims,
+        [
+            "second-action:00000501:Light fire:Some(\"Craft\")",
+            "second-action:00000502:Ring bell:None",
+            "second-action:none",
+            "second-action:00000503:Knock:None",
+        ]
+    );
+    h.dispatch_second_action("second-a", 0x503, Some(&mut game));
+    let snap = h.snapshot();
+    assert_eq!(snap["second-a"].storage["pressed"], b"1283");
+    assert!(!snap["second-b"].storage.contains_key("pressed"), "another mod is not told");
+    // A mod that is not loaded: nothing happens.
+    h.dispatch_second_action("no-such-mod", 0x503, Some(&mut game));
+}
+
+/// Without `input.bind` the second action is refused; without `game.read` the world
+/// reads are. With `game.read` they answer lists, and refuse a bad radius or type.
+#[test]
+fn luau_v04_second_action_and_world_reads_need_their_permissions() {
+    let script = r#"
+function on_init()
+    local ok, err = nvf.second_action_v04.set(0x501, "Light fire")
+    storage.set("claim", ok and "taken" or tostring(err and err.code))
+    local near, e1 = nvf.world_read_v04.refs_near(0x14, 500, { "LIGH", "MSTT" }, 8)
+    storage.set("near", near and ("list:" .. tostring(#near)) or tostring(e1 and e1.code))
+    local forms, e2 = nvf.world_read_v04.script_forms(0x00DEAD00)
+    storage.set("forms", forms and ("list:" .. tostring(#forms)) or tostring(e2 and e2.code))
+    local bad1, e3 = nvf.world_read_v04.refs_near(0x14, -1)
+    local bad2, e4 = nvf.world_read_v04.refs_near(0x14, 10, { "TOOLONG" })
+    local bad3, e5 = nvf.world_read_v04.refs_near(0, 10)
+    storage.set("bad", tostring(e3 and e3.code) .. "," .. tostring(e4 and e4.code) .. "," .. tostring(e5 and e5.code))
+end
+"#;
+    let run = |id: &str, permissions: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = v04_package(dir.path(), id, permissions, script);
+        let world = WorldFixture::new();
+        let mut game = world.game();
+        let recording = RecordingPhase2cHost::new();
+        let mut h = host();
+        h.set_phase2c_host(Arc::clone(&recording) as Arc<dyn Phase2cHost>).unwrap();
+        h.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
+        let storage = h.snapshot()[id].storage.clone();
+        let text = |k: &str| String::from_utf8(storage[k].clone()).unwrap();
+        (text("claim"), text("near"), text("forms"), text("bad"), normalize_commands(&recording.actions()))
+    };
+    let (claim, near, forms, bad, commands) = run("reads-none", r#""save""#);
+    assert_eq!((claim.as_str(), near.as_str(), forms.as_str()), ("denied", "denied", "denied"));
+    assert!(commands.iter().all(|c| !c.starts_with("second-action")));
+    let _ = bad;
+    let (claim, near, forms, bad, _) = run("reads-all", r#""game.read", "input.bind", "save""#);
+    assert_eq!(claim, "taken");
+    assert!(near.starts_with("list:"), "refs_near answers a list: {near}");
+    assert_eq!(forms, "list:0", "a base with no script names nothing");
+    assert_eq!(bad, "invalid-arg,invalid-arg,invalid-arg");
+}
+
+/// Code Mods 0.4 `lang-v04` from Luau (#6540): a mod's own words come in the chosen
+/// language from its `assets/lang/<id>.toml`; a line it has no translation for, a
+/// language it has no file for, and English all give the mod's own text. It needs no
+/// permission.
+#[test]
+fn luau_v04_mod_words_follow_the_chosen_language() {
+    let script = r#"
+function on_init()
+    storage.set("language", nvf.lang_v04.language())
+    storage.set("known", nvf.lang_v04.translate("Light fire"))
+    storage.set("unknown", nvf.lang_v04.translate("No such line"))
+end
+"#;
+    let run = |language: Option<&str>| {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("assets/lang")).unwrap();
+        fs::write(dir.path().join("assets/lang/de.toml"), "name = \"Deutsch\"\n[words]\n\"Light fire\" = \"Feuer anzünden\"\n").unwrap();
+        fs::write(dir.path().join("assets/lang/it.toml"), "[words").unwrap();
+        let pkg = v04_package(dir.path(), "lang-mod", r#""save""#, script);
+        let world = WorldFixture::new();
+        let mut game = world.game();
+        let mut h = host();
+        if let Some(language) = language {
+            h.set_language(language);
+        }
+        h.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
+        let storage = h.snapshot()["lang-mod"].storage.clone();
+        let text = |k: &str| String::from_utf8(storage[k].clone()).unwrap();
+        (text("language"), text("known"), text("unknown"))
+    };
+    assert_eq!(run(None), ("en".into(), "Light fire".into(), "No such line".into()));
+    assert_eq!(run(Some("de")), ("de".into(), "Feuer anzünden".into(), "No such line".into()));
+    assert_eq!(run(Some("fr")), ("fr".into(), "Light fire".into(), "No such line".into()), "no file for French");
+    assert_eq!(run(Some("it")).1, "Light fire", "a file that is not a words table is not read");
+    assert_eq!(run(Some("../de")).0, "en", "an id that could not name a file is English");
+}
+
+/// Code Mods 0.4 `split-premades-v04` from Luau (#9735): a well-formed premade reaches
+/// the engine bridge; one whose points do not add up, with a skill tagged twice, with
+/// too few values, or with a name a save cannot carry is refused.
+#[test]
+fn luau_v04_premades_are_registered_only_when_well_formed() {
+    let script = r#"
+function on_init()
+    local ok, err = nvf.split_premades_v04.register({ name = "Test One", special = { 5, 7, 5, 4, 5, 8, 6 }, tags = { 32, 34, 35 }, trait = "SomeTrait" })
+    assert(ok and err == nil, "refused: " .. tostring(err and err.message))
+    assert(nvf.split_premades_v04.register({ name = "Test-2", special = { 8, 5, 8, 3, 4, 6, 6 }, tags = { 32, 34, 36 } }))
+    local bad = {
+        { name = "Points", special = { 10, 10, 10, 10, 10, 10, 10 }, tags = { 32, 34, 35 } },
+        { name = "Twice", special = { 5, 7, 5, 4, 5, 8, 6 }, tags = { 32, 32, 34 } },
+        { name = "Short", special = { 5, 7, 5 }, tags = { 32, 34, 35 } },
+        { name = "bad/name", special = { 5, 7, 5, 4, 5, 8, 6 }, tags = { 32, 34, 35 } },
+        { name = "Trait", special = { 5, 7, 5, 4, 5, 8, 6 }, tags = { 32, 34, 35 }, trait = "not an id" },
+    }
+    for _, spec in ipairs(bad) do
+        local r, e = nvf.split_premades_v04.register(spec)
+        assert(r == nil and e.code == "invalid-arg", spec.name .. " must be refused")
+    end
+end
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = v04_package(dir.path(), "premades-mod", r#""content.define""#, script);
+    let world = WorldFixture::new();
+    let mut game = world.game();
+    let recording = RecordingPhase2cHost::new();
+    let mut h = host();
+    h.set_phase2c_host(Arc::clone(&recording) as Arc<dyn Phase2cHost>).unwrap();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
+    assert!(h.gameplay_active("premades-mod"));
+    let premades: Vec<String> = normalize_commands(&recording.actions()).into_iter().filter(|c| c.starts_with("premade:")).collect();
+    assert_eq!(
+        premades,
+        [
+            "premade:Test One:[5, 7, 5, 4, 5, 8, 6]:[32, 34, 35]:Some(\"SomeTrait\")",
+            "premade:Test-2:[8, 5, 8, 3, 4, 6, 6]:[32, 34, 36]:None",
+        ]
+    );
+}
+
+/// Code Mods 0.4 `actor-control-v04` from Luau (#7405): the player can be knocked down
+/// and held down; the hold is in the game and reaches the bridge (so it ends with the
+/// mod); a reference that is no actor and a shove out of range are refused; without
+/// `game.write` nothing happens.
+#[test]
+fn luau_v04_knock_down_and_hold_down() {
+    let script = r#"
+function on_init()
+    local down, e1 = nvf.actor_control_v04.knock_down(0x14, { x = 0, y = -120, z = 60 })
+    storage.set("down", down == nil and tostring(e1 and e1.code) or type(down))
+    local held, e2 = nvf.actor_control_v04.set_held_down(0x14, true)
+    storage.set("held", held and "yes" or tostring(e2 and e2.code))
+    local _, e3 = nvf.actor_control_v04.knock_down(0x14, { x = 0, y = 0, z = 99999 })
+    local _, e4 = nvf.actor_control_v04.knock_down(0x00DEAD00)
+    local _, e5 = nvf.actor_control_v04.set_held_down(0x00DEAD00, true)
+    storage.set("bad", tostring(e3 and e3.code) .. "," .. tostring(e4 and e4.code) .. "," .. tostring(e5 and e5.code))
+end
+"#;
+    let run = |id: &str, permissions: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = v04_package(dir.path(), id, permissions, script);
+        let world = WorldFixture::new();
+        let mut game = world.game();
+        let recording = RecordingPhase2cHost::new();
+        let mut h = host();
+        h.set_phase2c_host(Arc::clone(&recording) as Arc<dyn Phase2cHost>).unwrap();
+        h.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
+        let storage = h.snapshot()[id].storage.clone();
+        let text = |k: &str| String::from_utf8(storage[k].clone()).unwrap();
+        let held_in_game = game.extra.get(&fnv_sim::FormId::PLAYER_REF).is_some_and(|e| e.set_unconscious());
+        (text("down"), text("held"), text("bad"), held_in_game, normalize_commands(&recording.actions()))
+    };
+    let (down, held, bad, in_game, commands) = run("knock-yes", r#""game.write", "save""#);
+    assert_eq!(down, "boolean", "knock-down answers whether it went down");
+    assert_eq!(held, "yes");
+    assert!(!in_game, "the call only records the hold: the bridge sets it, so one that traps holds no one");
+    assert_eq!(bad, "invalid-arg,wrong-type,wrong-type");
+    assert_eq!(commands.iter().filter(|c| c.starts_with("held-down")).collect::<Vec<_>>(), ["held-down:00000014:true"]);
+    let (down, held, _, in_game, commands) = run("knock-no", r#""save""#);
+    assert_eq!((down.as_str(), held.as_str(), in_game), ("denied", "denied", false));
+    assert!(commands.iter().all(|c| !c.starts_with("held-down")));
+}
+
+/// The mod of the smoke scenario `codemod-v04-additions`: what its `on_init` registers
+/// and claims is taken, a premade with the taken name is not, and the press reaches it.
+#[test]
+fn the_smoke_scenarios_mod_registers_and_claims() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/smoke/fixtures/codemod-v04-additions");
+    let pkg = Package::open(&folder).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let world = WorldFixture::new();
+    let mut game = world.game();
+    let recording = RecordingPhase2cHost::new();
+    let mut h = host();
+    h.set_phase2c_host(Arc::clone(&recording) as Arc<dyn Phase2cHost>).unwrap();
+    h.set_language("de");
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
+    let commands = normalize_commands(&recording.actions());
+    let of = |kind: &str| commands.iter().filter(|c| c.starts_with(kind)).count();
+    assert_eq!((of("define:"), of("premade:"), of("revive-item:")), (1, 1, 1), "{commands:?}");
+    assert!(commands.contains(&"second-action:000e9b02:Asche aufwirbeln:None".to_string()), "{commands:?}");
+    h.dispatch_second_action("v04-additions", 0x000E_9B02, Some(&mut game));
+    assert_eq!(h.snapshot()["v04-additions"].storage["pressed"], b"through", "its handler ran to the end");
+}
+
+/// Code Mods 0.4 `screen-v04` from Luau (#7405): the size the engine published, nothing
+/// before there is a window, and nothing without `ui.overlay`.
+#[test]
+fn luau_v04_screen_size_needs_a_window_and_ui_overlay() {
+    let script = r#"
+function on_init()
+    local s = nvf.screen_v04.size()
+    storage.set("size", s and (tostring(s.width) .. "x" .. tostring(s.height)) or "none")
+end
+"#;
+    let run = |id: &str, permissions: &str, size: Option<[f32; 2]>| {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = v04_package(dir.path(), id, permissions, script);
+        let world = WorldFixture::new();
+        let mut game = world.game();
+        let hud = Arc::new(crate::phase2b1::RecordingPhase2b1Host::default());
+        hud.set_screen_size(size);
+        let mut h = host();
+        h.set_phase2b1_host(Arc::clone(&hud) as Arc<dyn crate::phase2b1::Phase2b1Host>).unwrap();
+        h.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
+        String::from_utf8(h.snapshot()[id].storage["size"].clone()).unwrap()
+    };
+    assert_eq!(run("screen-yes", r#""ui.overlay", "save""#, Some([1920.0, 1080.0])), "1920x1080");
+    assert_eq!(run("screen-early", r#""ui.overlay", "save""#, None), "none");
+    assert_eq!(run("screen-bad", r#""ui.overlay", "save""#, Some([0.0, f32::NAN])), "none");
+    assert_eq!(run("screen-no", r#""save""#, Some([1920.0, 1080.0])), "none");
 }

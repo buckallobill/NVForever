@@ -86,9 +86,16 @@ struct BridgeQueues {
 pub struct Phase2b1Bridge {
     queues: Arc<Mutex<BridgeQueues>>,
     camera: Arc<RwLock<CameraProjectionSnapshot>>,
+    /// The window's size in logical pixels (`screen-v04.size`); none until published.
+    screen: Arc<RwLock<Option<[f32; 2]>>>,
 }
 
 impl Phase2b1Bridge {
+    /// Publish the size of the window the HUD draws in, in logical pixels.
+    pub fn publish_screen_size(&self, size: [f32; 2]) {
+        *self.screen.write().unwrap_or_else(PoisonError::into_inner) = Some(size);
+    }
+
     /// Publish the latest main gameplay camera projection snapshot.
     pub fn publish_camera(&self, snapshot: CameraProjectionSnapshot) {
         *self
@@ -162,6 +169,10 @@ impl Phase2b1Host for Phase2b1Bridge {
             .read()
             .unwrap_or_else(PoisonError::into_inner);
         snap.project_game_pos(pos)
+    }
+
+    fn screen_size(&self) -> Option<[f32; 2]> {
+        *self.screen.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn apply_action(&self, action: Phase2b1Action) {

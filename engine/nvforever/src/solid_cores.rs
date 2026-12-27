@@ -1,5 +1,8 @@
-//! Solid cores of blended shapes, for two uses. A shape whose texture is nearly all solid
-//! ([`SolidTexels::Whole`]) and that has no environment map has its core at all times (#4290): a blended shape writes no depth and
+//! Solid cores of blended shapes, for two uses. A shape whose texture is three quarters solid or
+//! more ([`SolidTexels::core_at_all_times`]: `Surface`, `Whole`) and that has no environment map
+//! has its core at all times (#4290; from three quarters, not nine tenths, since #8960: the
+//! Marigold Station mutagen tank, one shape on an atlas with a glass pane, 87.9 % solid, drew its
+//! inner panels over its front indoors): a blended shape writes no depth and
 //! its triangles are drawn in their stored order, so the water tank's hatch was drawn over the
 //! tank; the original's tank hides it, as its Gomorrah lanterns hide their own far side
 //! [observed, 2026-11-25; that the original writes depth there
@@ -18,7 +21,7 @@
 //! tank by Goodsprings, `nv_watertank.nif`, flags 4333, reference 00106B5E:
 //! docs/design/volumetric-medium.md, "Solid cores of blended shapes").
 //!
-//! **What.** At all times for a nearly whole texture without an environment map, else while [`AirDraws`] is true, a placed shape whose material can have one
+//! **What.** At all times for a texture three quarters solid or more without an environment map, else while [`AirDraws`] is true, a placed shape whose material can have one
 //! (`nif_spawn::solid_core_rules` at the material's build, `nif_spawn::solid_core` of the
 //! material as it stands now, and a base texture with a solid texel,
 //! `texture::alpha_solidity`) gets a second draw, its solid core: a loose entity (nobody's
@@ -130,7 +133,7 @@ impl Aid {
 pub struct SolidCore {
     pub shape: Entity,
     ranged: bool,
-    /// Drawn whether or not the light in the air is ([`SolidTexels::Whole`]).
+    /// Drawn whether or not the light in the air is ([`SolidTexels::core_at_all_times`]).
     always: bool,
 }
 
@@ -175,7 +178,7 @@ struct Source {
     core: Option<Handle<NifMaterial>>,
     /// As it was last seen; `None` until it is in the store.
     outline: Option<Outline>,
-    /// Its core is drawn whether or not the light in the air is ([`SolidTexels::Whole`] and no
+    /// Its core is drawn whether or not the light in the air is ([`SolidTexels::core_at_all_times`] and no
     /// environment map).
     always: bool,
 }
@@ -188,7 +191,7 @@ pub struct SolidCores {
     /// Cores are followed (always, but for the aid).
     on: bool,
     /// The light in the air was drawn at the last run: every candidate has its core, not only
-    /// those of nearly whole textures.
+    /// those of textures three quarters solid or more.
     light: bool,
     watched: EntityHashMap<Watched>,
     sources: HashMap<AssetId<NifMaterial>, Source>,
@@ -615,7 +618,7 @@ fn follow(
                             }
                         })
                         .filter(|&t| {
-                            always = t == SolidTexels::Whole && !reflects;
+                            always = t.core_at_all_times() && !reflects;
                             want || always
                         })
                         .and_then(SolidTexels::cut);
@@ -994,6 +997,37 @@ pub(crate) mod tests {
         assert_eq!(count(&mut app), 0, "gone in the edit's own frame");
     }
 
+    /// #8960: the Marigold Station mutagen tank (`ms04mutagentank01.nif`, one shape: flags 4333,
+    /// threshold 0, shader_flags_2 1 (ZBuffer_Write), no environment map) on an atlas with a
+    /// glass pane, 87.9 % of its texels solid (`SolidTexels::Surface`): indoors, where the light
+    /// in the air is never drawn, it has its core at the 0.88 cut, shown in every frame, so its
+    /// box hides its inner panels from every side and the pane stays the blend's.
+    #[test]
+    fn a_mostly_solid_atlas_has_its_core_indoors() {
+        let mut app = app(None);
+        app.world_mut().resource_mut::<SolidCores>().verdicts.insert(TEXTURE.into(), SolidTexels::Surface);
+        app.insert_resource(AirDraws(false)).insert_resource(AirOpen(false));
+        let m = add(&mut app, tank());
+        let shape = place(&mut app, &m);
+        app.world_mut().entity_mut(shape).insert(InheritedVisibility::VISIBLE);
+        for _ in 0..3 {
+            app.update();
+            let now = cores(&mut app);
+            assert_eq!(now.len(), 1, "indoors too");
+            assert!(app.world().get::<InheritedVisibility>(now[0]).unwrap().get(), "never hidden");
+            let core = app.world().get::<MeshMaterial3d<NifMaterial>>(now[0]).unwrap().0.clone();
+            let core = app.world().resource::<Assets<NifMaterial>>().get(&core).unwrap();
+            assert_eq!(core.base.alpha_mode, AlphaMode::Mask(SOLID_CORE_CUT), "the pane stays out");
+        }
+        // With an environment map it would be the light's alone, as a `Whole` one's.
+        let mut glass = tank();
+        glass.extension.env_cube = Some(Handle::default());
+        let glass = add(&mut app, glass);
+        place(&mut app, &glass);
+        app.update();
+        assert_eq!(count(&mut app), 1, "an environment map");
+    }
+
     #[test]
     fn the_aid_switches_the_cores_off_or_names_a_reference() {
         assert_eq!(Aid::parse(Some(" Off ")), Aid::Off);
@@ -1266,7 +1300,7 @@ pub(crate) mod tests {
     /// nearly whole one's is.
     #[test]
     fn a_late_answer_is_judged_by_the_light_as_it_is() {
-        for (answer, n) in [(SolidTexels::Mostly, 0), (SolidTexels::Whole, 1)] {
+        for (answer, n) in [(SolidTexels::Mostly, 0), (SolidTexels::Surface, 1), (SolidTexels::Whole, 1)] {
             let mut app = app(None);
             let m = add(&mut app, tank());
             place(&mut app, &m);

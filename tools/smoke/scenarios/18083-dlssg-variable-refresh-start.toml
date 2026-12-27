@@ -1,0 +1,24 @@
+[[scenario]]
+name = "dlssg-variable-refresh-start"
+source = "docs/spec-notes/display-sync.md, docs/design/dlss-frame-generation.md, #9543: the second half of dlssg-variable-refresh: a new start in its home takes Variable refresh from NVForever.ini, so DLSS-G stays loaded and runs; the window presents with vsync off while it is asked for and variable refresh's cap stays (through Reflex)"
+note = "needs NVF_DLSS_DIR with the four DLSS Frame Generation files (docs/dlss.md), an RTX 40 series or newer and Windows' GPU scheduling on; front = true as dlssg-on. Reads the choice dlssg-variable-refresh stored."
+areas = ["graphics", "settings"]
+paths = ["engine/nvforever/src/dlss/**", "engine/nvforever/src/frame_gen.rs", "engine/nvforever/src/frame_pace.rs"]
+requires = ["NVF_DLSS_DIR"]
+front = true
+env = { WGPU_BACKEND = "vulkan", NVFOREVER_HOME = "dlssg-variable-refresh-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }
+args = ["--cell", "Goodsprings", "--play", "--size", "1280x720", "--upscaler", "dlss", "--upscaler-quality", "quality", "--frame-generation", "dlss", "--no-voice", "--no-lodgen"]
+run_seconds = 30
+expect = [
+  { re = 'frame pace: vsync off \(variable refresh with DLSS Frame Generation', label = "the window presents with vsync off for DLSS-G" },
+  { re = 'frame pace: variable refresh, at most \d+ fps \(the monitor.s \d+ Hz\), vsync off for DLSS Frame Generation', label = "variable refresh's cap kept" },
+  { re = 'DLSS-G: options: mode On, 1 generated frame\(s\) per real frame', label = "frame generation on in play" },
+  { re = 'DLSS-G: Reflex options: mode eLowLatency, frame limit \d+ us a frame shown: eOk', label = "variable refresh's cap handed to Reflex whole, on frames shown" },
+]
+forbid = [
+  { text = "slSetFeatureLoaded(DLSS-G,", label = "DLSS-G unloaded or loaded in play" },
+  { text = "Couldn't get swap chain texture", label = "an acquire timeout or failure after the present mode changed" },
+  { text = "Validation Error", label = "a Vulkan validation error" },
+  { text = "Caught rendering error", label = "a rendering error while DLSS-G switched on" },
+  { re = 'present and acquire errors since last: [1-9]', label = "a VkResult error from DLSS-G over the vsync-off swapchain" },
+]

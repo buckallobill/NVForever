@@ -101,11 +101,11 @@ after the quest's last own line when none follows; shared lines that meet at one
 keep index order, then QSTI order. A quest with no own line in the topic (Powder
 Gangers in HELLO) has its shared lines appended after all own lines, quests in QSTI
 order, each quest's lines in index order, so the Powder Ganger Random pool still comes
-before their plain line. The list then gets the stable priority sort of §4, using each
-INFO's **owning** quest, even when that differs from the listing quest. Since the own
-lines never move, own lines of equal priority are tried in the same order as in a
-topic without shared lines (`GameData::lines_by_priority`, "within one priority the
-stored order", §4), also when two quests' own lines are interleaved. Hash-map
+before their plain line. The list then gets the stable sort of §4 (priority, then the
+quest's place in the topic's quest list), using each
+INFO's **owning** quest, even when that differs from the listing quest. So the own lines
+are tried in the same order as in a topic without shared lines
+(`GameData::lines_by_priority`). Hash-map
 iteration never decides the order. Missing INFOs are skipped; an INFO already present
 is not inserted again (the first pair in stable index order wins). If a valid pair
 lacks QSTI, the entire topic retains the previous topic-wide merge as a malformed-data
@@ -310,6 +310,11 @@ GameSettings; observed: `iSpeechChallengeDifficultyVeryEasy` 10, `Easy` 40, `Ave
 
 - `Pass Chance = Disposition Value × Speech Value × Difficulty Value`, clamped to `0.0..=1.0`,
   with each factor floored at `0.0` before multiplication [design: avoids negative × negative].
+- The formula's karma is the player's, which stops at −1000 and 1000 (#9148,
+  [crime-karma](crime-karma.md) §4). At 1000 an actor of Responsibility 0 has a Karma Value
+  of −100: with Charisma 5 and the default settings, one of Disposition Base 30 or less has
+  no chance at all, whatever the Speech [computed from the formula]. Whether the original
+  shows 0% there is not known (observer check 9148-karma-limits).
 - When `SetDisposition`/`ModDisposition` overrode the actor's disposition toward the
   player, that value replaces `Actor Disposition + Charisma Value` so Charisma is not
   counted twice [design, matching `functions::actor::get_disposition`].
@@ -565,9 +570,13 @@ One rule for greetings, chosen topics and the script functions SayTo and Say (`G
 1. **Quest priority decides between quests.** The topic's lines are taken with the lines
    of higher-priority quests first [documented: Quest Data Tab, owner export: priority
    decides whose dialogue wins, higher wins; owner statement 2026-10-10].
-2. **Equal priority: stored order.** Lines of quests with the same priority keep the
-   stored order of §3.1, "the first in the array" [owner statement 2026-10-10, from GECK
-   use; not yet captured].
+2. **Equal priority: the topic's quest list.** The lines of the quest listed first in the
+   topic's DIAL record (its QSTI entries, §1) go first, whatever the stored order of the
+   lines [observed: jobs p65a_greeting_order_248, p65b_greeting_order_ttw_248,
+   p65c_greeting_order_more_248, 2026-12-26; §7 item A has the pairs]. Inside one quest
+   the stored order of §3.1 stays. Which record's list counts when several plugins change
+   the topic is not known. This replaces the stored order of the owner's statement of
+   2026-10-10 [owner decision 2026-12-26, #10127]. Engine: below.
 3. **Inside one quest: first eligible line from the top**, unless lines carry the
    Random flag [owner statement 2026-10-10, from GECK use; not yet captured; observed
    for SayTo: Doc Mitchell's VCG01Intro lines, layer5-captures.md §10.3].
@@ -585,7 +594,53 @@ One rule for greetings, chosen topics and the script functions SayTo and Say (`G
    matter of where the lines sit, not of which qualify. Before this ruling the runtime
    skipped a plain line the actor could not say and let the pool run on across it.
 
-Implementation: a stable sort of the stored order by quest priority, highest first;
+**The quest list in the engine** (rule 2; `GameData::topic_quest_order`, #3061, #3199),
+for every topic with lines of more than one quest, not GREETING alone:
+
+- *Several plugins change the topic.* Each story add-on's GREETING lists FalloutNV.esm's 209
+  quests, in the same order, and its own (2 to 13), and no other add-on's [observed: the
+  retail files' DIAL records]. We take the winning record's list, as for every other
+  field of a topic (§1.1) [hypothesis], and put the quests that only earlier plugins'
+  lists name behind it, in load order [design]: with the last add-on's list alone, the
+  other add-ons' quests would be in no list.
+- *A quest no list names* goes after the listed ones of its priority; several of them keep
+  the stored order among themselves [design].
+- **The measured pairs do not tell whether the first or the last plugin's list counts**
+  [observed: records]: the two agree on every pair, in the load order it was measured on. A
+  list between them does not decide: for the dam's panel on TTW (below) four plugins in the
+  middle list the losing quest first. Observer check 3199-which-plugins-quest-list has a pair
+  on which first and last differ.
+- *Retail lists fall by quest priority, with FalloutNV.esm's equal quests in one order in all four
+  add-ons; sorted by FormID* are the lists of FalloutNV.esm and OldWorldBlues.esm in "Fixed
+  ESMs" and in TTW 3.4, and of most of TTW's own masters. "Fixed ESMs" leaves
+  Lonesome Road's list in retail order, so loaded last its list puts the dam's
+  panel (VHDHouseBattle) before House's generic line. In TTW, YUPTTW.esm's sorted list
+  wins, so there the panel says the generic line 0x00125EBD and All or Nothing stays at stage
+  10 on House's path [observed in NVForever: `house.actions.json` on the TTW load order]. The
+  original says House's generic greetings on that data too, three talks of three, and the
+  quest does not move [observed: job p81a_house_at_the_dam_ttw_3199, 2026-12-26; staged in
+  Goodsprings with the dam quest at stage 0, #3199]. The same three talks here: generic
+  greetings on TTW; on the retail files the dam line, then two generic ones, as in p65a
+  [observed in NVForever: Lucky38MrHouseREF, `fnvtool script run`]. So the stop is TTW's data, not the engine.
+- *How much it changes* against the stored order [observed: the topics summary's
+  `quest_order`, 2026-12-26]: on the base game with its story add-ons 73 of the 102 topics
+  with several quests are tried in another order; for 3 speakers the first line that names
+  them, other conditions aside, is another quest's (Mr. House, Ranger Andy, one in
+  GOODBYE). On TTW 79 of 167 topics and 45 speaker entries, most of them a quest
+  before its follow-up (MS08 before MS08Fin, MQ01 before MQ11).
+- *Lines it hides* [observed: records]: where a repeatable line newly ahead asks for no more
+  than the line behind it, the data stops the earlier quest in time (a StopQuest in its own
+  or its follow-up's scripts), but for two: Bigsley's once-a-day line of DLC03WQ03
+  (0x0D0071D9, TTW, behind DLC03WQ's Random greetings) and Dennis Crocker's goodbye of
+  vFreeformTheStreet02 (0x0015C891, base game, behind VMS23's). The original
+  hides Bigsley's too: with DLC03WQ running it says that quest's general lines, six talks of
+  six over three game days, then 0x0D0071D9 at the next talk once DLC03WQ is stopped
+  [observed: job p81e_bigsley_opening_line_3199, TTW 3.4; a copy of him placed in
+  Goodsprings, DLC03WQ at stage 0, where in play it would be at 2; the general lines have no
+  stage condition]. Crocker's is by rule 2 [hypothesis; not run].
+
+Implementation: a stable sort of the stored order by quest priority, highest first, then by
+the quest's place in that list;
 then down the list over items, an item being a plain line or a pool; the first item
 the speaker can say. A pool is a run in that sorted order, so lines of two quests of
 equal priority that sit together can share a pool [hypothesis]. The Random pick uses
@@ -1168,6 +1223,32 @@ stage +1), and only Tom's answer from that topic (INFO 0A0574FE, Goodbye, at atr
 stage 1) sets the stage 3 his CG04TomHoldenDeathRun needs; before, Tom never answered
 and never ran].
 
+**A self-targeted `StartConversation` is a speech in NVForever** [design, observer check
+8646-self-targeted-start-conversation]. The speaker says the topic aloud and follows its
+links and follow-ups. Line selection keeps the speaker as the conditions' target and
+uses the existing Conversation-line and HELLO rules. A disabled, dead, absent or busy
+speaker, or one with no eligible line, still refuses. The script wrapper logs non-player
+refusals at debug level. The speech holds and turns nobody, and sets no movement
+permission for a later conversation. A Dialogue package whose target is its own actor
+lasts until that speech ends [design].
+
+The package `JasonBrightRocketExodusPACKAGE` (PACK `0x0008D407`) starts
+`JasonBrightSpeech1` with Jason Bright as both speaker and target. FalloutNV.esm has
+eleven such calls [observed: `fnvtool script decompile --schema schemas/fnv <Data>
+FalloutNV.esm`, the `startconversation` lines whose first argument is the reference they
+are called on]. The PACK records are
+`0x0008D407`, `0x00129689`, `0x00127D99`, and `0x000DA4F5`. The SCPT records are
+`0x0017A848` and `0x00105960` (two calls each), plus `0x001009F2`, `0x0008D41A`, and
+`0x0008D40F`. The Festus case uses the reference `0x00104893` and topic `0x0010592B`.
+
+The exodus route and trigger are described in [packages.md §11](packages.md#11-package-places-no-walk-reaches-the-five-actors-of-issue-2405).
+Jason Bright (reference `JasonBright` `0x000834C0`, base `GhoulJasonBright`
+`0x001428ED`) has No Low Level Processing [observed: `fnvtool esm decode --schema
+schemas/fnv --formid 001428ED <Data>/FalloutNV.esm`, the ACBS flags].
+An unloaded actor with that flag does not advance its package here [hypothesis,
+packages.md §3]. The original game's behaviour when the player goes down ahead of
+Jason Bright remains open in observer check 8646-jason-bright-player-below.
+
 - **The player's talk ends the AI's conversations** [hypothesis, #9090]: a conversation
   between actors that the AI started (a Dialogue package's, `Game::start_ai_conversation`
   or `say_package_line`; a chat, §5.2) ends when the player talks to either side: the line
@@ -1220,6 +1301,20 @@ exchanges of 2 to 6 lines, e.g. GenericFiend's (two to four lines between Fiends
 a five-line exchange at Nellis. 1,065 have Link From blank, so can start one
 [documented: "The starting HELLO must have 'Link From' left blank"].
 
+- **A wall blocks a force greet (#8637).** A Dialogue package moves the actor
+  toward its target to start dialogue [documented: GECK wiki, Dialogue Package].
+  A greet needs a clear line [owner statement 2026-10-23, `Game::greet_sight`].
+  In Primm, a wall blocked ED-E after repair. Both players lost control.
+  In the fixed run the greet (INFO 0x001579D7) restored controls [observed: NVForever
+  local play and logs, solo and co-op, 2026-12-17, #8637].
+  [design] Even within activation range, a mobile greeter aims for the player's
+  position (zero package distance) while sight is blocked. Seated or restrained
+  actors stay put. Plan once per spot while the player stays within
+  `REPLAN_DISTANCE` and the greeter within `arrive` of its starting point.
+  Failed searches keep the usual retry delay but never set the package aside:
+  the greeter is near enough to greet once the line clears. Clear sight or a new
+  wait after the player leaves ends that attempt.
+
 - **A hello to the player** (`Game::say_hello`): the actor's HELLO line for the player as
   the conditions' target, Link From blank, said in the world (`LineKind::Hello`): no
   menu, no SayToDone, no Add Topics [hypothesis for these]. Lines that open an exchange
@@ -1236,7 +1331,8 @@ a five-line exchange at Nellis. 1,065 have Link From blank, so can start one
   [design: owner's playtest, #2156: NPCs "way too talkative", everyone in the Legion's
   Fort saying the same line, idle lines through walls, "the proximity cut down 33%"]:
   after one, nobody in the loaded area says another for 20 s and the same actor none
-  for 60 s; an actor the player comes up to during the area's wait has missed its hello;
+  for 60 s; an actor the player comes up to during the area's wait has missed its hello,
+  and so has one in a combat state with the player that close, whoever it fights;
   and a line said within the last 180 s is not said again by anyone
   (`Game::say_hello_fresh`): a Random pool picks among its other lines, and an actor
   whose plain line, or whose whole pool, was said of late says nothing rather than a
@@ -1310,6 +1406,7 @@ a five-line exchange at Nellis. 1,065 have Link From blank, so can start one
 | `GetTalkedToPCParam` | Same as `GetTalkedToPC`, taking the actor reference as parameter 0 instead of the calling / run-on reference. [hypothesis] Returns 0 for null, missing, non-actor, or base forms. `SayTo` does not count | [documented: [GECK wiki GetTalkedToPCParam](https://geckwiki.com/index.php?title=GetTalkedToPCParam); hypothesis on null, missing, non-actor, and base forms and SayTo] |
 | `GetDialogueEmotion` | the emotion type of the response being said, else 0 | [documented: GetDialogueEmotion for the codes] |
 | `StartConversation player [topic]` | starts the conversation at once; ignored while one runs or when the actor has no line; the walk to the player needs AI packages | [documented: StartConversation; stand-in for the walk] |
+| `player.StartConversation <target> [topic]` | the player's conversation with the target (an actor or a talking activator), which speaks first, as `target.StartConversation player` but with nobody walking up; before #9932 it was taken for two actors' talk and refused, the player having no line | [design; hypothesis: the original opens the same menu]. Arefu's Ewer door (SCPT 0x0605E8B8, Fallout3.esm in a TTW install) and one script of Point Lookout (0x0A009279) call it so; none in the New Vegas plugins do [observed: a search of the masters' script records, #9932] |
 | `StartConversation <npc> [topic]` | the two actors talk to each other in the world (§5.1): no menu, the player overhears; `IsTalking` is 1 for the one saying a line | [documented: StartConversation, Conversation Tab; hypotheses in §5.1] |
 | `AddTopic` | the topic joins the known topics (trace `topic_added`) | [documented: catalogue; hypothesis, §5] |
 | `GetIsCurrentPackage` | unchanged. Dialogue packages are carried out by `fnv_ai` for actors handed to it (docs/design/actor-behaviour.md §5.6): the actor goes up to the player and the conversation starts as with `StartConversation player` | [documented: GECK wiki, Dialogue Package] |
@@ -1340,20 +1437,25 @@ lines --all` against `fnvtool script coverage`, 2026-10-24].
 
 **To confirm** (owner statements of 2026-10-10, the rules the runtime follows):
 
-- A. Greeting choice when lines of several quests qualify: rules 1–3 of §4, including
-  equal priorities and the stored order of §3.1. Two counter-examples to "equal priority:
-  stored order" are in the data, where the shipped quests need the line stored later
-  [observed; observer check 248]: Hoover Dam's control panel in All or Nothing (House's
-  generic greeting 0x00125EBD, VDialogueMrHouse, stored before the panel's 0x001554D8,
-  VHDHouseBattle, the only line that sets its stage 20; #3199) and Doctor Zimmer in TTW
-  (MS08Fin's goodbye 0x0A0C84FF stored before MS08's hire line 0x0A02026A; #3061). Both
-  pairs are of priority-50/55 quests with no other condition between them. One rule fits
-  both and FormID or start order does not: the line that wins is the Say Once one
-  [hypothesis]. Applied to every line it would reorder lines inside 112 of the 228
-  quests with GREETING lines in the New Vegas masters (a plain line stored before one of
-  the quest's own Say Once lines) [observed: `fnvtool dialogue lines --topic GREETING`],
-  so if it holds it is a rule between quests, not inside one. Not changed in the runtime
-  until the original answers.
+- A. Greeting choice when lines of several quests qualify: rules 1 and 3 of §4. Rule 2
+  (equal priority) is **settled: the topic's quest list decides** [observed 2026-12-26: jobs
+  p65a_greeting_order_248, p65b_greeting_order_ttw_248, p65c_greeting_order_more_248]. Each
+  line was checked alone first, then an actor both quests' lines fit was made to greet:
+  - VEFR02LegionBad2CaesarsFoe's line is stored first, VDialogueVickyVance is listed first:
+    VDialogueVickyVance's is said, in the base game and in TTW.
+  - VDialogueVickyVance's are stored first, VHDLegionBattle is listed first
+    (against the order of the quests' FormIDs): VHDLegionBattle's is said.
+  - Doctor Zimmer in TTW: MS08Fin's goodbye 0x0A0C84FF is stored first, MS08 is listed first:
+    MS08's 0x0A02026A is said, and on later talks its plain line 0x0A05FAD6.
+  - The dam's control panel on House's path, retail masters: 0x001554D8 (VHDHouseBattle) is
+    first in both orders, and is said.
+  Not the quest started last (the first two pairs run again in the base game with the other quest
+  started last: same winners), not Say Once first (Zimmer's later talks), not the quests'
+  FormIDs. The rewritten masters (TTW's, "Fixed ESMs") group each quest's lines and sort the
+  quest list by FormID, which puts VDialogueMrHouse before VHDHouseBattle; the retail file
+  lists the quests by falling priority [observed: records]. By this rule the panel says
+  House's generic greetings there, and on TTW's data the original does [observed: job
+  p81a_house_at_the_dam_ttw_3199].
 - B. A conversation with the player pauses the game (GameMode, game time); SayTo and Say
   lines do not (§5, §6). Game time and an attacker were seen to hold while the menu is
   open [observed 2026-10-19, owner-decision-captures.md §7].
@@ -1447,11 +1549,15 @@ home (output with texts is never committed).
 
 **`dialogue topics [--quest Q] [--topic T] [--speaker A] [--top-level] [--type T]
 [--all] [--text]` → `fnv.dialogue.topics/1`**: `load_order`; `summary` (the counts of
-§1.3, `quest_mix` of §3.2, `subrecords`: per record type the signatures read, ignored
+§1.3, `quest_mix` of §3.2, `quest_order` of §4 rule 2: the topics whose quest list changes
+the order of their lines, `subrecords`: per record type the signatures read, ignored
 and unread over every plugin); `listed`; `topics`: for each selected topic `form`,
 `edid`, `type`, `flags`, `priority`, `name_chars` (`name` with `--text`), `quests`,
 `lines`, `line_quests`, `shared_infos`, `definitions`; with `--topic` also
-`line_forms` (the order lines are tried in), `shared_info_list` and `removed_quests`.
+`line_forms` (the order lines are tried in), `quest_order` (null when the stored order
+stays; else the speakers for whom the first line that names them, other conditions aside,
+is another quest's: `speaker`, `stored_first`, `listed_first`), `shared_info_list` and
+`removed_quests`.
 Without a filter or `--all` only the summary is printed. `--quest` and `--speaker`
 select topics that have such lines.
 

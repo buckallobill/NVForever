@@ -93,7 +93,7 @@ fn follow(
         }
         let (main_proxy, mesh, _) = main_proxy?;
         let size = images.get(&reflection.as_ref()?.image)?.size();
-        Some(Target { plane: gate.plane?, size: trace_size(size), main_proxy, mesh: mesh.id(), sky_cuts: request.sky_cuts, epoch: medium.epoch })
+        Some(Target { plane: gate.plane?, size: trace_size(size), main_proxy, mesh: mesh.id(), sky_cuts: request.sky_cuts, epoch: medium.handover_epoch() })
     })();
     if state.target != target {
         state.release(&mut commands, &mut images, &mut materials);

@@ -64,7 +64,7 @@ pub struct PerkMarksPlugin;
 
 impl Plugin for PerkMarksPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<PerkMarks>().init_resource::<ActorDrawDistance>().add_systems(Update, mark.in_set(PlaySet::Ui));
+        app.init_resource::<PerkMarks>().init_resource::<ActorDrawDistance>().add_systems(Update, mark.in_set(PlaySet::Ui).after(crate::menu::MenuCommands));
     }
 }
 

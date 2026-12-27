@@ -577,6 +577,43 @@ fn a_talking_activator_with_no_actor_set_speaks_for_the_actor_its_script_names()
     no_errors(&g);
 }
 
+/// StartConversation called on the player, with a talking activator or an actor as the
+/// target, is the player's conversation with it, the target speaking (#9932: a house door
+/// in Arefu, TTW, has the player start one with the talker beside it). It was taken for a
+/// chat between two actors, for which the player has no line, and nothing happened.
+#[test]
+fn a_conversation_started_on_the_player_is_the_players_talk_with_the_target() {
+    let f = fixture();
+    let mut g = game(&f);
+    let (intercom, benny) = (FormId(INTERCOM_REF), FormId(BENNY_REF));
+    let start = g.data.table.by_name("StartConversation").unwrap();
+    let with = |r: u32| [ArgValue::Value(Value::Ref(r))];
+    // Through a talking activator: its talking actor speaks.
+    call(&mut g, intercom, OP_SET_TALKING_ACTOR, &with(BENNY_REF));
+    call(&mut g, P, start, &with(INTERCOM_REF));
+    let c = g.dialogue.clone().expect("the player's conversation is open");
+    assert_eq!((c.actor, c.through), (benny, Some(intercom)));
+    assert!(g.events.iter().any(|e| matches!(e.kind, EventKind::LineStarted { speaker, info, .. } if speaker == benny && info == FormId(LINE_BENNY))));
+    assert!(!g.events.iter().any(|e| matches!(e.kind, EventKind::ActorConversationStarted { .. } | EventKind::NoLine { .. })));
+    // While it runs another is refused, and it goes on.
+    call(&mut g, P, start, &with(VICTIM_REF));
+    assert_eq!(g.dialogue.as_ref().map(|c| c.actor), Some(benny));
+    g.end_dialogue();
+    // Without a talking actor the activator speaks for itself.
+    call(&mut g, intercom, OP_SET_TALKING_ACTOR, &[]);
+    call(&mut g, P, start, &with(INTERCOM_REF));
+    assert_eq!(g.dialogue.as_ref().map(|c| (c.actor, c.through)), Some((intercom, Some(intercom))));
+    g.end_dialogue();
+    // An actor.
+    call(&mut g, P, start, &with(VICTIM_REF));
+    assert_eq!(g.dialogue.as_ref().map(|c| (c.actor, c.through)), Some((FormId(VICTIM_REF), None)));
+    g.end_dialogue();
+    // One with nothing to say to the player: refused, no error of the script.
+    call(&mut g, P, start, &with(BENNY_REF));
+    assert!(g.dialogue.is_none());
+    no_errors(&g);
+}
+
 /// An actor's conversation with a talking activator: the activator says its talking
 /// actor's lines (chosen with IsActorTalkingThroughActivator 1), and Goodbye lines that
 /// link on go on (Veronica and Ramos at Hidden Valley's intercom, issue #2451).

@@ -38,9 +38,20 @@ fn null_end(bytes: &[u8], line: usize, column: usize) -> Option<usize> {
 /// `serde_json::from_slice`, with every number field found holding `null` set to 0 in
 /// `bytes` (`0` and three spaces: no offset moves) and its path added to `repaired`.
 pub fn from_slice<T: DeserializeOwned>(bytes: &mut [u8], repaired: &mut Vec<String>) -> Result<T, String> {
+    from_slice_with(bytes, repaired, |de| serde_path_to_error::deserialize(de))
+}
+
+type DecodeResult<T> = Result<T, serde_path_to_error::Error<serde_json::Error>>;
+
+/// Retry a concrete decoder so full snapshots are instantiated only in fnv-game.
+pub fn from_slice_with<T>(
+    bytes: &mut [u8],
+    repaired: &mut Vec<String>,
+    decode: impl Fn(&mut serde_json::Deserializer<serde_json::de::SliceRead<'_>>) -> DecodeResult<T>,
+) -> Result<T, String> {
     loop {
         let mut de = serde_json::Deserializer::from_slice(bytes);
-        let e = match serde_path_to_error::deserialize::<_, T>(&mut de) {
+        let e = match decode(&mut de) {
             Ok(v) => return de.end().map(|()| v).map_err(|e| e.to_string()),
             Err(e) => e,
         };
@@ -57,9 +68,13 @@ pub fn from_slice<T: DeserializeOwned>(bytes: &mut [u8], repaired: &mut Vec<Stri
 }
 
 /// [`from_slice`] for a body already read into a [`Value`]: the field is found by its path.
-pub fn from_value<T: DeserializeOwned>(v: &mut Value, repaired: &mut Vec<String>) -> Result<T, String> {
+pub fn from_value_with<T>(
+    v: &mut Value,
+    repaired: &mut Vec<String>,
+    decode: impl Fn(&Value) -> DecodeResult<T>,
+) -> Result<T, String> {
     loop {
-        let e = match serde_path_to_error::deserialize::<_, T>(&*v) {
+        let e = match decode(v) {
             Ok(t) => return Ok(t),
             Err(e) => e,
         };
@@ -92,6 +107,10 @@ fn field<'a>(mut v: &'a mut Value, path: &serde_path_to_error::Path) -> Option<&
 mod tests {
     use super::*;
     use serde::Deserialize;
+
+    fn from_value<T: DeserializeOwned>(v: &mut Value, repaired: &mut Vec<String>) -> Result<T, String> {
+        from_value_with(v, repaired, |value| serde_path_to_error::deserialize(value))
+    }
 
     #[derive(Deserialize, Debug, PartialEq)]
     struct Body {

@@ -126,6 +126,15 @@ pieces with the character-creation menus (chargen.md).
   Right/Left raise/lower the chosen skill (the keyboard's repeat while held), Enter or
   Space raise it or take the chosen perk, the wheel scrolls. The pointer chooses the row
   it is on; a click on "+" or "−" raises or lowers, on a perk row takes or gives back.
+- On a controller the D-pad's and left stick's Left and Right raise and lower too, and
+  held they repeat, as the keyboard's do: `nvf_play::key_repeat` presses the key again
+  after 0.4 s and then every 0.1 s, those timings being NVForever's own [design, #9088].
+  This is the one menu whose held push sideways repeats
+  (`nvf_play::pad::sideways_repeats`); the Vigor Tester and the SPECIAL page give one
+  point a push [design, #3640]. That the original repeats a held D-pad or stick here is a
+  [hypothesis] from the rows' `repeathorizontal` (§2) and the keyboard's repeat; not captured
+  (observer check 9088-levelup-held-dpad-repeat). What the player reported is only that
+  NVForever did not repeat [observed, #9088].
 - Sounds (`ui_sounds`, menu `level up`): the arrows and perk rows `UIMenuPrevNext`,
   Continue, Back and Done `UIMenuOK` [documented]; the row moving and the pointer onto a
   button `UIMenuFocus`, Reset and anything refused `UIMenuCancel` [design, as the
@@ -209,6 +218,11 @@ pieces with the character-creation menus (chargen.md).
   Attributes page"]. NVForever opens it as menu 1048 [hypothesis: the MenuMode code is
   not captured]. When a perk's stage opens a menu during Done, that menu takes the
   level-up menu's place (`nvf_play::chargen::finish`).
+- **More than one such perk at one level-up** (the Perks per Level tweak above 1, e.g.
+  Tag! with Intense Training): each perk's page opens in turn, in the order the stages ran
+  (the perks by FormID), the next one when the one before closes; a request of the character menu made while an earlier one
+  waits is queued (`fnv_game::functions::ui::request_char_menu`, #9265) [design: vanilla
+  takes one perk a level, so the original never shows this case].
 - **The attributes page**: title "ATTRIBUTES: 0/1 Points Assigned", then "1/1"; counter
   "Distribute 1 Point" in the body font, gone at 1/1 ("Distribute 2 Points"
   [hypothesis]); Reset and Done, Done dim until every point is given; no Back. Seven

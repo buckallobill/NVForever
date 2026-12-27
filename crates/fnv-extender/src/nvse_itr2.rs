@@ -587,7 +587,7 @@ impl NvseItr2Own for Game<'_> {
             if (def.is_trait && flags & TRAITS == 0)
                 || (challenge && flags & HIDDEN_OR_CHALLENGE == 0)
                 || (!def.playable && !challenge)
-                || (!self.coop_session && fnv_game::coop_perks::is_coop_perk(p))
+                || (!self.coop_session && (fnv_game::coop_perks::is_coop_perk(p) || self.data.perk_coop_only(p)))
             {
                 continue;
             }
@@ -1110,7 +1110,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
                 return Some(Ok(zero));
             }
             let at = [num(args, 0, 0.0) as f32, num(args, 1, 0.0) as f32, num(args, 2, 0.0) as f32];
-            g.queue_detection_event(fnv_game::awareness::DetectionEvent { owner, at, level: num(args, 3, 0.0).max(0.0), kind: fnv_game::awareness::EventType::Generic });
+            g.queue_detection_event(fnv_game::awareness::DetectionEvent { owner, at, level: num(args, 3, 0.0).max(0.0), kind: fnv_game::awareness::EventType::Generic, scripted: true });
             one
         }
         // ---- paths and navmeshes (`fnv_game::nav_ask`) ----

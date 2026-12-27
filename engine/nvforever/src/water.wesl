@@ -17,6 +17,8 @@ import bevy_pbr::{
 // sun's highlight, only while the view has the plumbing.
 @if(NVF_SUN_VISIBILITY) import bevy_pbr::render::mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_NVF_OUTDOOR_SUN_BIT;
 @if(NVF_SUN_VISIBILITY) import nvforever::sun_visibility::nvf_sun_visibility;
+@if(DISTANCE_FOG) import bevy_pbr::render::mesh_view_bindings::fog as view_fog;
+@if(DISTANCE_FOG) import bevy_pbr::render::mesh_view_types::FOG_MODE_LINEAR;
 import nvforever::caustics::nvf_caustics_filtered;
 import nvf_assets::first_person_depth::FIRST_PERSON_DEPTH_SHARE;
 // The lamps above the surface on the bed seen through it (#4829, `lamps_through_water`).
@@ -631,6 +633,24 @@ fn sample_world_reflection(uv: vec2<f32>, uv_anchor: vec2<f32>, variance: f32, u
     return (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3 + c4 * w4) / (w0 + w1 + w2 + w3 + w4);
 }
 
+// The surface seen from under water (#2916) [hypothesis, nothing fitted: world.md §6 "Under-water
+// colour"]: with f the share of the camera's under-water fog over the `dist` units up to the
+// surface, the surface is the water's deep colour over what lies behind it by f, and that
+// picture takes the same fog again, so (1 - f)^2 of the sky's clouds comes through. Mixed as
+// display values, as the game's fog is (fog.rs), with what is behind held to white. The
+// colours are not lit, as the under-water fog's is not (underwater.rs). rgb the picture, a 1;
+// a 0 when the view has no under-water fog (the only linear one).
+fn seen_from_below(behind: vec3<f32>, dist: f32) -> vec4<f32> {
+    @if(DISTANCE_FOG && !TONEMAP_IN_SHADER) if view_fog.mode == FOG_MODE_LINEAR {
+        let f = clamp((dist - view_fog.be.x) / max(view_fog.be.y - view_fog.be.x, 1.0), 0.0, 1.0) * view_fog.base_color.a;
+        let shown = min(pow(max(behind, vec3(0.0)), vec3(1.0 / 2.2)), vec3(1.0));
+        let surface = mix(shown, pow(water.deep.rgb, vec3(1.0 / 2.2)), f);
+        let veiled = mix(surface, pow(max(view_fog.base_color.rgb, vec3(0.0)), vec3(1.0 / 2.2)), f);
+        return vec4(pow(veiled, vec3(2.2)), 1.0);
+    }
+    return vec4(0.0);
+}
+
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let pos = in.world_position.xyz;
@@ -971,6 +991,10 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         let shore_tint = mix(body_colour, vec3(0.52, 0.56, 0.49), 0.58);
         let foam = pbr_functions::main_pass_post_lighting_processing(pbr, vec4(diffuse * shore_tint, 1.0));
         result = mix(result, foam.rgb, shore_foam);
+    }
+    if !above {
+        let below = seen_from_below(refracted, dist);
+        result = mix(result, below.rgb, below.a);
     }
     return vec4(result, 1.0);
 }

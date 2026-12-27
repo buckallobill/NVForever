@@ -207,6 +207,9 @@ pub enum NotLive {
 #[derive(Debug, Clone, Default)]
 pub struct State {
     pub rules: Option<Rules>,
+    /// The [`fnv_sim::World::settings_generation`] `rules` were read at: a game setting
+    /// changed since reads them again.
+    pub settings_generation: u64,
     pub planted: Vec<Planted>,
     /// While a planted explosive's kill is judged: those who saw the player while it was
     /// live, witnesses besides those who see the player now (`Game::crime_witnesses`).
@@ -217,7 +220,12 @@ pub struct State {
 }
 
 impl Game<'_> {
-    fn pickpocket_rules(&mut self) -> Rules {
+    pub(crate) fn pickpocket_rules(&mut self) -> Rules {
+        let generation = self.world.settings_generation();
+        if self.pickpocket.settings_generation != generation {
+            self.pickpocket.settings_generation = generation;
+            self.pickpocket.rules = None;
+        }
         if let Some(r) = self.pickpocket.rules {
             return r;
         }
@@ -437,12 +445,10 @@ impl Game<'_> {
         if self.is_immune(victim) {
             return false;
         }
-        let data = self.data;
-        let health: Vec<&crate::data::EffectItem> = blast
+        let health: Vec<crate::data::EffectItem> = blast
             .enchantment
-            .and_then(|e| data.effect_items.get(&e))
+            .map_or_else(Vec::new, |e| self.effect_list(e).into_owned())
             .into_iter()
-            .flatten()
             .filter(|ei| {
                 let Some(m) = self.magic_effect_def(ei.effect) else { return false };
                 let harmful = m.has(crate::data::MagicEffectDef::DETRIMENTAL) || m.has(crate::data::MagicEffectDef::HOSTILE);

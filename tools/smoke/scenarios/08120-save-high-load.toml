@@ -2,7 +2,7 @@
 name = "save-high-load"
 source = "#1103 (owner playtest 2026-10-31): the second half: --load the save save-high-write made on the rollercoaster track; the player comes back on the track at the saved height, not on the ground below"
 areas = ["save"]
-paths = ["engine/nvf-play/src/save.rs", "engine/nvf-play/src/player.rs", "engine/nvf-play/src/phys.rs"]
+paths = ["engine/nvf-play/src/save.rs", "engine/nvf-play/src/player.rs", "engine/nvf-base/src/player.rs", "engine/nvf-play/src/phys.rs"]
 env = { NVFOREVER_HOME = "save-high-home", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "10:player.getpos z;11:close" }
 args = ["--play", "--load", "smoke-high", "--no-voice", "--no-messages"]
 run_seconds = 14

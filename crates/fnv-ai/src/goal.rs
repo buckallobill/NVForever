@@ -971,6 +971,20 @@ pub fn on_reachable_floor(reach: f32, dz: f32) -> bool {
     reach.is_infinite() || dz.abs() < SAME_FLOOR
 }
 
+/// A package's place as one reference: a specific one, or the actor's linked
+/// reference [observed: the crucified Powder Gangers of Nipton (vNiptonSurvivorCrucifix
+/// and its kin) have a Travel package to "Near linked reference", linked to their
+/// crosses (NVCrucifixFurniture), and their script restrains them once GetSitting is
+/// 3 (NiptonCrucifiedVictimScript); owner's playtest list 7 item 34: they got off the
+/// crosses].
+pub(crate) fn named_reference(game: &Game, actor: FormId, kind: LocationKind) -> Option<FormId> {
+    match kind {
+        LocationKind::NearReference(Some(r)) => Some(r),
+        LocationKind::NearLinked => game.linked_ref(actor),
+        _ => None,
+    }
+}
+
 /// The furniture a package gives an actor that has arrived at `at`, if any:
 /// - the package's location, when that reference (or the linked reference it names) is
 ///   furniture [observed: under Travel
@@ -997,18 +1011,7 @@ pub(crate) fn package_furniture_at_goal(game: &Game, held: &crate::furniture::He
     let flags = |r: FormId| refs.get(r).and_then(|p| game.data.furniture.get(&p.base)).copied();
     let free = |r: &FormId| held.open(game, eligibility, *r);
     let loc = def.location?;
-    // The package's place as one reference: a specific one, or the actor's linked
-    // reference [observed: the crucified Powder Gangers of Nipton (vNiptonSurvivorCrucifix
-    // and its kin) have a Travel package to "Near linked reference", linked to their
-    // crosses (NVCrucifixFurniture), and their script restrains them once GetSitting is
-    // 3 (NiptonCrucifiedVictimScript); owner's playtest list 7 item 34: they got off the
-    // crosses].
-    let place_ref = match loc.kind {
-        LocationKind::NearReference(Some(r)) => Some(r),
-        LocationKind::NearLinked => game.linked_ref(actor),
-        _ => None,
-    };
-    if let Some(r) = place_ref {
+    if let Some(r) = named_reference(game, actor, loc.kind) {
         if flags(r).is_some() {
             return (free(&r) && eligibility.fits_assigned(game, actor, r)).then_some(r);
         }

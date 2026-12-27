@@ -30,10 +30,12 @@ const ARMS_NODE: &str = "Bip01 Rotate";
 /// Keys a second of the motion.
 const RATE: f32 = 60.0;
 
-/// Whether a clip's file is a down-the-sights form (`2hrattack3is.kf`, `2hraimis.kf`).
+/// Whether a clip's file is a down-the-sights form (`2hrattack3is.kf`, `2hraimis.kf`), a
+/// kNVSE replacement with more after the clip's name (`2hrAimIS v1.9.kf`, #9842) too: the
+/// guns' aims and attacks have no separator in their own names [observed: `fnvtool bsa
+/// list` of `Fallout - Meshes.bsa`], so the name up to the first one tells.
 pub(super) fn is_sights_form(path: &str) -> bool {
-    let name = path.rsplit(['\\', '/']).next().unwrap_or(path).to_ascii_lowercase();
-    name.strip_suffix(".kf").is_some_and(|n| n.ends_with("is"))
+    fnv_actor::clip_names::names(path).last().is_some_and(|n| n.ends_with("is"))
 }
 
 /// `attack` (a hip attack) played over `hold` (the level down-the-sights aim): the module
@@ -167,7 +169,7 @@ mod tests {
         Clip {
             name: "Attack4".into(), start: 0.0, stop, frequency: 1.0, cycle_type: 2, priorities: tracks.iter().map(|t| t.1).collect(),
             tracks: tracks.into_iter().map(|(n, _, t)| (n.to_string(), t)).collect(), skipped: 0, accum_root: None, text_keys: vec![(0.2, "Hit".into())],
-            visibility: vec![], emitters: vec![], materials: vec![], free: vec![], free_visibility: vec![], lights: vec![],
+            visibility: vec![], emitters: vec![], materials: vec![], free: vec![], head_track: None, free_visibility: vec![], lights: vec![],
         }
     }
 
@@ -247,7 +249,7 @@ mod tests {
 
     #[test]
     fn only_a_file_ending_in_is_is_a_sights_form() {
-        for (path, is) in [(r"meshes\characters\_1stperson\2hrattack3is.kf", true), (r"meshes\characters\_1stperson\2hrattack4.kf", false), (r"m\2HRAimIS.kf", true), ("2hraim.kf", false)] {
+        for (path, is) in [(r"meshes\characters\_1stperson\2hrattack3is.kf", true), (r"meshes\characters\_1stperson\2hrattack4.kf", false), (r"m\2HRAimIS.kf", true), ("2hraim.kf", false), ("2hrAimIS v1.9.kf", true), ("2hrAttack3IS_a.kf", true), ("2hrAttack3 this.kf", false)] {
             assert_eq!(is_sights_form(path), is, "{path}");
         }
     }

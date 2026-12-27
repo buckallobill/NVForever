@@ -19,6 +19,9 @@ pub(super) const POISON: FormId = FormId(0xb53);
 /// An ingestible that is not a poison (its effect heals).
 pub(super) const STIMPAK: FormId = FormId(0xb54);
 const HEAL_FX: FormId = FormId(0xb55);
+/// A vest covering the upper body, 100 health.
+pub(super) const VEST: FormId = FormId(0xb60);
+pub(super) const HELMET: FormId = FormId(0xb61);
 
 /// Melee Weapons, the actor value a weapon that takes a poison is skilled in.
 const MELEE_SKILL: i32 = 38;
@@ -88,6 +91,16 @@ pub(super) fn plugin() -> fnv_esm::Plugin {
         record(b"ALCH", id, &subs)
     };
     let alchs = [alch(POISON, "RemoteHitPoison", POISON_FX), alch(STIMPAK, "RemoteHitStimpak", HEAL_FX)].concat();
+    // ARMO BMDT: biped flags and general flags; DATA: value, health, weight; DNAM: DR, flags, DT.
+    let armor = |id, edid, slots: u32, dt: f32| {
+        record(b"ARMO", id, &[
+            sub(b"EDID", z(edid)),
+            sub(b"BMDT", [slots.to_le_bytes().to_vec(), vec![0; 4]].concat()),
+            sub(b"DATA", [10i32.to_le_bytes().to_vec(), 100i32.to_le_bytes().to_vec(), 3f32.to_le_bytes().to_vec()].concat()),
+            sub(b"DNAM", [0i16.to_le_bytes().to_vec(), 0u16.to_le_bytes().to_vec(), dt.to_le_bytes().to_vec(), vec![0; 4]].concat()),
+        ])
+    };
+    let armor = [armor(VEST, "RemoteHitVest", 1 << 2, 5.0), armor(HELMET, "RemoteHitHelmet", 1, 0.0)].concat();
     let cell = record(b"CELL", CELL, &[sub(b"EDID", z("RemoteHitCell")), sub(b"DATA", vec![1])]);
     let refs = [placed(SHOOTER, -100.0), placed(TARGET, 80.0)].concat();
     let children = group(CELL.0.to_le_bytes(), 6, &group(CELL.0.to_le_bytes(), 9, &refs));
@@ -100,6 +113,7 @@ pub(super) fn plugin() -> fnv_esm::Plugin {
             group(*b"ENCH", 0, &record(b"ENCH", BURNING, &ench)),
             group(*b"ALCH", 0, &alchs),
             group(*b"WEAP", 0, &weapons),
+            group(*b"ARMO", 0, &armor),
             group(*b"CELL", 0, &cells),
         ]
         .concat(),

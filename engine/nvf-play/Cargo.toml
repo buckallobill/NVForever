@@ -19,6 +19,8 @@ test = false
 [dependencies]
 bevy.workspace = true
 nvf-assets.workspace = true
+# The shared state this crate shows under its old names (lib.rs, sim.rs, pause.rs; #9334).
+nvf-base.workspace = true
 fnv-nif.workspace = true
 fnv-esm.workspace = true
 fnv-world.workspace = true
@@ -33,6 +35,7 @@ nvf-coop = { path = "../nvf-coop" }
 semver = "1"
 fnv-ui.workspace = true
 fnv-save.workspace = true
+fnv-save-convert.workspace = true
 infinitier_bik_decoder = { workspace = true, optional = true }
 fnv-install.workspace = true
 fnv-util.workspace = true
@@ -68,12 +71,10 @@ png = "0.18"
 # Photo mode names its pictures by the local date and time (photo_mode.rs); the version
 # fnv-game already builds (docs/design/dependencies.md), no second copy.
 jiff = "1"
-# The tool kit for live in-game tools (src/tool_kit/): the egui version nvforever
-# already builds its tool panel with (docs/design/dependencies.md), no second copy.
-bevy_egui.workspace = true
-# Co-op proximity voice chat (coop_voice/, #5224): the Opus codec as libopus 1.3.1 translated
-# to Rust, so no C toolchain or system library (BSD-3-Clause; docs/design/dependencies.md).
-unsafe-libopus = "0.2"
+# Co-op proximity voice chat (coop_voice/, #5224, #9995): pure-Rust `#![forbid(unsafe_code)]`
+# Opus codec (vendored at restsend/opus-rs commit 91f7e865; BSD-3-Clause;
+# docs/design/dependencies.md, engine/vendor/README.md).
+opus-rs = { path = "../vendor/opus-rs" }
 
 # Reuse fnv-install's known-folder lookup dependency and the engine's tempfile
 # for atomic, no-replace publication of imported saves.

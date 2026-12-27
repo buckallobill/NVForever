@@ -54,8 +54,15 @@ pub const NECK_SHARE: f32 = 0.4;
 /// The time constant of the turn, seconds: the head is about nine tenths of the way
 /// after twice this, and there to within a hundredth after 3.3 times this [design].
 pub const TURN_TIME: f32 = 0.25;
-/// The head never turns faster than this, radians per second [design].
-pub const MAX_TURN_SPEED: f32 = 240.0 * PI / 180.0;
+/// The head never turns faster than this, radians per second [observed: about 200° a
+/// second at most, captures `p57a_headtrack_sunny_9945` and `p57g_headtrack_clips_*_9945`,
+/// actors.md §12.1].
+pub const MAX_TURN_SPEED: f32 = 200.0 * PI / 180.0;
+/// A clip whose `HeadTrack` float is at least this keeps the head: tracking is off
+/// ([`clip_keeps_head`]). That it is a switch and lies between about 88 and 93 is
+/// [observed: `p57g_headtrack_clips_sunny_9945`, actors.md §12.1]; the exact number, and
+/// that the number itself is off, are [hypothesis].
+pub const HEAD_TRACK_OFF: f32 = 90.0;
 /// A head this close to its animated pose, and this slow, is at rest [design].
 pub const REST_ANGLE: f32 = 0.05 * PI / 180.0;
 pub const REST_SPEED: f32 = 0.5 * PI / 180.0;
@@ -98,6 +105,13 @@ pub fn yaw_pitch(d: [f32; 3]) -> (f32, f32) {
         return (0.0, 0.0);
     }
     (d[0].atan2(d[1]), d[2].atan2(flat))
+}
+
+/// Whether the playing clips' `HeadTrack` float (`None`: none of them has one) leaves the
+/// head to the animation. On or off, never a part of the turn [observed: a clip half way
+/// tracks as fully as one at 0, actors.md §12.1].
+pub fn clip_keeps_head(head_track: Option<f32>) -> bool {
+    head_track.is_some_and(|v| v >= HEAD_TRACK_OFF)
 }
 
 /// Whether the looker would look at `s` at all: near enough and far enough to the front.
@@ -248,6 +262,38 @@ impl Ease {
 mod tests {
     use super::*;
     use std::f32::consts::FRAC_PI_2;
+
+    #[test]
+    fn a_clip_keeps_the_head_above_the_threshold_and_only_there() {
+        assert!(!clip_keeps_head(None));
+        for v in [-5.0, 0.0, 45.0, 85.0, f32::NAN] {
+            assert!(!clip_keeps_head(Some(v)), "{v}");
+        }
+        assert!(clip_keeps_head(Some(94.0)) && clip_keeps_head(Some(120.0)));
+    }
+
+    #[test]
+    fn a_head_let_go_swings_back_at_the_turning_rate() {
+        // Fully turned, then the clip takes the head and gives it back: no jump either way,
+        // the limit kept, and each way done in about a second.
+        let (dt, full) = (1.0 / 60.0, 1.0);
+        let mut e = Ease::default();
+        let run = |e: &mut Ease, want: f32| {
+            for _ in 0..72 {
+                let before = e.yaw;
+                e.step((want, 0.0), dt);
+                assert!((e.yaw - before).abs() <= MAX_TURN_SPEED * dt * 1.001);
+            }
+        };
+        run(&mut e, full);
+        assert!((e.yaw - full).abs() < 0.02, "{}", e.yaw);
+        e.step((0.0, 0.0), dt);
+        assert!(e.yaw > 0.9, "not at once: {}", e.yaw);
+        run(&mut e, 0.0);
+        assert!(e.yaw.abs() < 0.02, "{}", e.yaw);
+        run(&mut e, full);
+        assert!((e.yaw - full).abs() < 0.02, "{}", e.yaw);
+    }
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-4

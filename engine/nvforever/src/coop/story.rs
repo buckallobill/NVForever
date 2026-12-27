@@ -57,7 +57,7 @@ impl TargetCache {
 #[derive(Default)]
 pub(super) struct Shared {
     /// A guest's: pages heard, not yet in its game.
-    pub(super) heard: Vec<StoryEntry>,
+    pub(super) heard: Vec<Vec<StoryEntry>>,
     /// The host's: when its story last went to the link.
     sent_at: Option<f32>,
     /// A guest's: entries kept when the last log line was written.
@@ -402,17 +402,18 @@ pub(super) fn share_story(time: Res<Time>, mut coop: ResMut<Coop>, mut script: O
         coop.story.heard.clear();
         return;
     }
-    let heard = std::mem::take(&mut coop.story.heard);
-    let (swapped, lines) = hear_page_into(&mut coop.story, &mut g.coop_host_story, &mut g.texture_swaps, Some(&mut g.coop_rewards_taken), heard, |q| g.data.quests.get(&q));
-    for (on, texture) in swapped {
-        info!("co-op: the host's texture swap: {texture} on {on:#010X}");
-    }
-    for n in lines {
-        info!("co-op: the host's quest: {}", nvf_play::quest_messages::describe(&n));
-        if let Some(l) = quest_lines.as_deref_mut() {
-            l.push(n);
+    g.coop_apply_story_pages(std::mem::take(&mut coop.story.heard), |g, page| {
+        let (swapped, lines) = hear_page_into(&mut coop.story, &mut g.coop_host_story, &mut g.texture_swaps, Some(&mut g.coop_rewards_taken), page, |q| g.data.quests.get(&q));
+        for (on, texture) in swapped {
+            info!("co-op: the host's texture swap: {texture} on {on:#010X}");
         }
-    }
+        for n in lines {
+            info!("co-op: the host's quest: {}", nvf_play::quest_messages::describe(&n));
+            if let Some(l) = quest_lines.as_deref_mut() {
+                l.push(n);
+            }
+        }
+    });
     let n = g.coop_host_story.quests.len() + g.coop_host_story.vars.len() + g.coop_host_story.dead.len();
     if coop.story.logged == 0 || n > coop.story.logged + coop.story.logged / 10 {
         let shown = g.coop_host_story.quests.values().filter(|q| !q.objectives.is_empty()).count();
@@ -597,6 +598,31 @@ mod tests {
 
     fn entry(quest: u32, stage: i16, ended: bool, objectives: &[(i16, bool)]) -> StoryEntry {
         StoryEntry::Quest { quest, stage, running: !ended, ended, done: vec![], failed: false, objectives: objectives.to_vec(), seen: 1 }
+    }
+
+    #[test]
+    fn two_pages_in_one_frame_keep_both_switch_changes_and_tell_a_quest_once() {
+        let mut coop = Coop::new(String::new());
+        coop.story.settled = true;
+        let mut script = nvf_play::script::ScriptState::over_plugins(&[]);
+        let g = &mut script.rt.as_mut().unwrap().game;
+        g.coop_guest = true;
+        let switch = FormId(7);
+        g.coop_host_story.vars.insert((switch, 1), Value::Num(0.0));
+        for n in [1.0, 0.0] {
+            let var = StoryEntry::Var { quest: switch.0, index: 1, value: StoryValue::Num(n) };
+            let page = nvf_coop::progress::encode_story(&[var, entry(9, 10, false, &[(10, false)])]);
+            coop.progress.heard.push((0, page));
+        }
+        super::super::progress::take_heard(&mut coop, &mut Default::default(), std::time::Instant::now());
+        let def = def();
+        let (mut values, mut lines) = (Vec::new(), Vec::new());
+        g.coop_apply_story_pages(std::mem::take(&mut coop.story.heard), |g, page| {
+            lines.extend(hear_page_into(&mut coop.story, &mut g.coop_host_story, &mut g.texture_swaps, Some(&mut g.coop_rewards_taken), page, |_| Some(&def)).1);
+            values.push(g.coop_host_story.vars[&(switch, 1)]);
+        });
+        assert_eq!(values, [Value::Num(1.0), Value::Num(0.0)]);
+        assert!(matches!(&lines[..], [QuestNotice::Added(_), QuestNotice::Objectives(o)] if o.len() == 1));
     }
 
     #[test]

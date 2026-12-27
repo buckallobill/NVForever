@@ -424,10 +424,10 @@ across Rust SDK (`nvforever_codemod::v02`) and Luau (`content`, `ai_patrols`/`ai
     key where no plugin has that Editor ID. With `clone-from` naming a perk it starts
     from that perk's picture, requirements and effects; without, it has none of the
     three. It leaves the game's data when its mod is retired, and a save loaded with the
-    mod off drops the ranks taken (`rebind_runtime_forms_json`). Still open under #6540:
-    a picture and requirements of the perk's own, "only in co-op", text in the chosen
-    language, effects (entry points) of its own, and ids that agree between co-op
-    players.
+    mod off drops the ranks taken (`rebind_runtime_forms_json`). A picture and requirements of
+    the perk's own and "only in co-op" are 0.4's `content-v04.define-perk-v04`
+    (code-mods-0.4.md §11a). Still open under #6540: text in the chosen language,
+    effects (entry points) of its own, and ids that agree between co-op players.
 - **`ai-patrols` (`ai.control`):**
   - Session-owned directive layer (`fnv_ai::Ai::codemod_directives`) arbitrated ahead of
     authored `PACK` resolution while preserving `Agent::package` / `Agent::goal` progress:

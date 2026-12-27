@@ -1145,6 +1145,74 @@ fn a_talking_activator_is_served_and_picked_through_where_the_guest_stands() {
     assert!(choices(&r).contains(&FormId(I_TRADE)), "the trade is still on offer after a pick");
 }
 
+/// Gives the intercom the clerk's voice in this game, as its script's OnLoad does, and puts
+/// the clerk far from it.
+fn wire_intercom(g: &mut Game) {
+    g.world.get(FormId(TACT_REF)).unwrap().cell = Some(FormId(CELL));
+    g.world.get(clerk()).unwrap().pos = [5000.0, 0.0, 0.0];
+    let e = g.extra.entry(FormId(TACT_REF)).or_default();
+    e.talking_actor = Some(clerk());
+    e.talking_actor_set = true;
+}
+
+/// A guest's request names the actor that speaks through the activator, the only reference a
+/// host takes (#9917). The host finds the activator the guest stands at; the guest's own
+/// talk is held there; the host's screen shows nothing.
+#[test]
+fn a_guest_at_a_talking_activator_asks_for_its_far_speaker_and_gets_the_talk() {
+    let f = fixture_opts(Opts { trade: true, intercom: true, ..Opts::default() });
+    let mut guest = game(&f, true);
+    guest.party.remote = true;
+    wire_intercom(&mut guest);
+    guest.start_dialogue(FormId(TACT_REF), None).unwrap();
+    assert_eq!(guest.party.out, vec![Request::Open { actor: clerk(), topic: None }], "the message is as it was");
+
+    let (mut host, stand_in) = host_with_guest(&f, 100.0);
+    wire_intercom(&mut host);
+    let r = host.party_open(1, Some(stand_in), &items(&[]), clerk());
+    assert_ne!(r.then, Then::Refused(Refusal::OutOfReach), "the speaker is far, its intercom is not");
+    assert!(choices(&r).contains(&FormId(I_CHAT)));
+    assert_eq!(host.party.talks[&1].conv.through, Some(FormId(TACT_REF)));
+    assert!(host.dialogue.is_none(), "nothing on the host's screen");
+
+    guest.party_reply(r);
+    assert_eq!(guest.dialogue.as_ref().map(|c| (c.actor, c.through)), Some((clerk(), Some(FormId(TACT_REF)))));
+    assert_eq!(guest.dialogue_place(), Some(FormId(TACT_REF)), "looked at and heard at the intercom");
+}
+
+#[test]
+fn the_host_hears_a_guests_greeting_and_reply_at_the_intercom() {
+    let f = fixture_opts(Opts { intercom: true, ..Opts::default() });
+    let (mut host, guest, other) = host_with_two_guests(&f);
+    wire_intercom(&mut host);
+    host.world.get(clerk()).unwrap().cell = Some(FormId(CELL + 1));
+    let greeting = open(&mut host, guest, &[]);
+    assert_eq!(host.party_open(2, Some(other), &items(&[]), clerk()).then, Then::Refused(Refusal::Busy));
+    let at = choices(&greeting).iter().position(|i| *i == FormId(I_CHAT)).unwrap();
+    let hear = |host: &mut Game, info| {
+        host.party_echo_tick();
+        let said = host.speech.iter().find(|s| s.info == FormId(info)).unwrap();
+        assert_eq!((said.speaker, said.target, said.place()), (clerk(), Some(guest), FormId(TACT_REF)));
+        assert!(said.end_ran, "the echo must not run the line's result again");
+    };
+    hear(&mut host, I_HELLO);
+    host.party_pick(1, Some(guest), &items(&[]), at, FormId(I_CHAT));
+    hear(&mut host, I_CHAT);
+}
+
+#[test]
+fn a_far_speaker_is_still_out_of_reach_away_from_its_activator() {
+    let f = fixture_opts(Opts { trade: true, intercom: true, ..Opts::default() });
+    let (mut host, stand_in) = host_with_guest(&f, 2000.0);
+    wire_intercom(&mut host);
+    assert_eq!(open(&mut host, stand_in, &[]).then, Then::Refused(Refusal::OutOfReach));
+    // Beside an intercom that speaks for nobody.
+    let (mut host, stand_in) = host_with_guest(&f, 100.0);
+    wire_intercom(&mut host);
+    host.extra.entry(FormId(TACT_REF)).or_default().talking_actor = None;
+    assert_eq!(open(&mut host, stand_in, &[]).then, Then::Refused(Refusal::OutOfReach));
+}
+
 /// Ticks the host until no line is left on it (at most a minute of game time).
 fn until_quiet(g: &mut Game) {
     for _ in 0..2000 {
@@ -1554,6 +1622,45 @@ fn a_hire_over_the_wire_after_leaving_the_last_choices_runs_the_line_before_it_o
     assert_eq!(stage(&host), 10);
     assert!(host.said.contains(&(clerk(), FormId(I_CHAT))));
     assert_eq!(host.coop_party.leader_of(clerk()), Some(HIRER));
+}
+
+#[test]
+fn a_goodbye_cannot_offer_a_hire_through_its_follow_up() {
+    let mut f = goes_on_to_hire_fixture();
+    let chat = f.data.infos.get_mut(&FormId(I_CHAT)).unwrap();
+    chat.flags |= info_flag::GOODBYE;
+    chat.goodbye = true;
+    let (mut host, hirer, _) = host_with_two_guests(&f);
+    let r = open(&mut host, hirer, &[]);
+    assert!(choices(&r).contains(&FormId(I_CHAT)));
+    assert_eq!(host.party_led_to(HIRER, clerk(), FormId(I_HIRE)), None);
+    assert!(host.party_leave(1));
+    assert!(!host.coop_offers_for(HIRER, clerk()).contains(&FormId(I_HIRE)));
+    assert!(host.coop_companion_line(HIRER, clerk(), FormId(I_HIRE)).is_err());
+    assert_eq!(stage(&host), 0);
+}
+
+#[test]
+fn another_hire_cannot_run_as_an_introduction() {
+    let mut f = goes_on_to_hire_fixture();
+    let hire = f.data.infos[&FormId(I_HIRE)].end;
+    f.data.infos.get_mut(&FormId(I_CHAT)).unwrap().end = hire;
+    let (mut host, _, _) = host_with_two_guests(&f);
+    assert!(host.coop_companion_lines().lines.contains_key(&FormId(I_CHAT)));
+    assert_eq!(host.coop_hire_way(clerk(), FormId(I_HIRE)), None);
+    assert!(host.coop_companion_line(HIRER, clerk(), FormId(I_HIRE)).is_err());
+    assert!(!host.is_teammate(clerk()));
+}
+
+#[test]
+fn a_spent_hire_is_not_a_spent_introduction() {
+    let mut f = companion_fixture();
+    f.data.infos.get_mut(&FormId(I_HIRE)).unwrap().say_once = true;
+    let (mut host, _, _) = host_with_two_guests(&f);
+    host.said.insert((clerk(), FormId(I_HIRE)));
+    assert!(host.coop_offers_for(HIRER, clerk()).is_empty());
+    assert!(host.coop_companion_line(HIRER, clerk(), FormId(I_HIRE)).is_err());
+    assert!(!host.is_teammate(clerk()));
 }
 
 #[test]

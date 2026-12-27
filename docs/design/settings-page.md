@@ -25,6 +25,14 @@ one is broken. Read §1–§4 for how the page works.
    category (heading) and its position. A row the table does not name falls to its group's
    tab with no heading (and a Tweaks row to the group Other); the layout tests list every
    row there is (`KNOWN`), so a new row fails them until it is placed.
+   **Then write the launcher's defaults again** (#9903), also after changing a row's words,
+   choices, steps or default: the launcher shows a fresh install's page from
+   `crates/nvf-settings-layout/default-menu.json`, generated from the registry. In `engine/`,
+   with the environment variable `NVF_WRITE_DEFAULT_MENU=1`:
+   `cargo test --release --locked -p nvforever --lib default_menu`. The same test without the
+   variable fails while the file is not the registry's. A default the game takes from the PC,
+   its files or the player's answer is named in `defaults::LEFT_OUT` with the reason the
+   launcher shows.
 2. **Tabs**: Gameplay, Display, Audio, Controls, Graphics, Co-op, NVF Features, Tweaks, Debug.
    Which one [design: owner 2026-12-23, #9746]: a row a player would change for looks, comfort
    or speed stands on the tab of what it changes. A row that only makes the game look broken

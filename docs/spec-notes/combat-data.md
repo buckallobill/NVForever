@@ -196,8 +196,9 @@ angles are degrees unless a name says otherwise.
 
     "The foremost part" fits the legs as well, but not the heads, which are side by side. What
     is aimed at when that part is crippled, gone or hidden was not tried.
-    NVForever groups by the actor value and aims at the nearest in sight [design:
-    docs/design/vats-mode.md §17.5].
+    NVForever groups by the actor value and, in the classic style, aims at the
+    lowest type too (#9886; what it does with a hidden or missing part is a [design]:
+    docs/design/vats-mode.md §17.5).
 
 ### 1.6 ENCH, SPEL
 

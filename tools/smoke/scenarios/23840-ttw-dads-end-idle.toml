@@ -1,0 +1,23 @@
+[[scenario]]
+name = "ttw-dads-end-idle"
+source = "#9506 (player report R-NXC7T555; docs/spec-notes/idles.md §15.1): Dad's end idle at Project Purity plays to its held pose and he stays in place until the script's timer runs out, about 15 s after it began [observed: p87b_dads_death_scene_9506]"
+note = "Staged as that job did: MQDadRef (0x0A019D09) is put 120 units from the marker 0x0A09DF4A in PPurity01, then MQ05's deathscene is set to 1, which starts his script's walk to his mark. His death package is not Must Complete, so rule 3 of §15.1 keeps him there. Staged so, he still counts as essential: the timer's kill knocks him out. Needs Tale of Two Wastelands' masters in the Data folder (skipped otherwise)"
+areas = ["idles", "ai", "packages"]
+paths = ["engine/nvforever/src/end_idles.rs", "engine/nvforever/src/idles.rs", "engine/nvforever/src/deaths.rs"]
+data_files = ["Fallout3.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SCRIPT = "3:enable:0x0A019D09,4:moveto:0x0A019D09:0x0A09DF4A:-120:0:0", NVF_PLAY_TEST_CONSOLE = "10:set MQ05.deathscene to 1;10.4:close" }
+args = ["--play", "--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--cell", "PPurity01", "--pos=2126,41,8214", "--no-voice", "--no-messages", "--npc-packages", "0A019D09"]
+run_seconds = 60
+timeout = 900
+order = [[
+  { re = 'idle: MQDadRef plays LooseDadsDeath .*\(PackageEnd\), its legs held, played out to its last pose', label = "his end idle starts" },
+  { re = '0A019D09: package Vault112DadInChair', label = "his own next package takes over during it" },
+  { re = 'knockout: Dad 0x0A019D09 knocked out', label = "the timer runs out on him" },
+  { text = "idle hold: MQDadRef (0A019D09) may walk again: its idle has gone", label = "only then does the idle let him go" },
+]]
+expect = [
+  { gap = ["idle: MQDadRef plays LooseDadsDeath", "knockout: Dad 0x0A019D09 knocked out"], range = [14, 16], label = "15 s after the idle began, as in the original" },
+]
+forbid = [
+  { re = 'idle hold: MQDadRef .* breaks out of its idle', label = "he gets up to walk" },
+]

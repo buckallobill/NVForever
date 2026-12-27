@@ -73,8 +73,10 @@ pub const SAVE_FORWARD_EVERY: Duration = Duration::from_secs(120);
 #[derive(Clone, Debug, PartialEq)]
 pub enum Progress {
     /// The host completed `quest` (FormID in the load order every game runs): each guest
-    /// gets its `xp` (as `RewardXP` gives it) and `caps`.
-    Reward { quest: u32, xp: u32, caps: u32 },
+    /// gets its `xp` (as `RewardXP` gives it) and `caps`. `award` (0: none) is the host's
+    /// number for it, the same in its early part ([`crate::reward_early`]) and a catch-up;
+    /// it goes only to guests that agreed to that feature ([`reward_without_award`]).
+    Reward { quest: u32, award: u64, xp: u32, caps: u32 },
     /// The sender saved. From the host: every guest saves its own game the same `kind`
     /// ([`Progress::MANUAL`], [`Progress::QUICK`], [`Progress::AUTO`],
     /// [`Progress::SYSTEM`]). From a guest: the host may bring its autosave forward
@@ -121,9 +123,32 @@ pub enum Progress {
 
 const FOR_TAG: u8 = 10;
 const SPAWN_TAG: u8 = 11;
+/// A [`Progress::Reward`] with its award (12 was another layout in a test build).
+const AWARD_TAG: u8 = 13;
 
 pub(crate) fn is_spawn(item: &[u8]) -> bool {
     matches!(item, [kind::PROGRESS, SPAWN_TAG, ..] | [kind::PROGRESS, FOR_TAG, _, SPAWN_TAG, ..])
+}
+
+/// Whether a reliable item is a [`Progress::Reward`] that names its award.
+pub(crate) fn names_award(item: &[u8]) -> bool {
+    matches!(item, [kind::PROGRESS, AWARD_TAG, ..] | [kind::PROGRESS, FOR_TAG, _, AWARD_TAG, ..])
+}
+
+/// `item` as a guest without feature 8652 reads it, when it names an award.
+pub(crate) fn reward_without_award(item: &[u8]) -> Option<Vec<u8>> {
+    if !names_award(item) {
+        return None;
+    }
+    fn plain(p: Progress) -> Progress {
+        match p {
+            Progress::Reward { quest, xp, caps, .. } => Progress::Reward { quest, award: 0, xp, caps },
+            Progress::For { to, what } => Progress::For { to, what: Box::new(plain(*what)) },
+            p => p,
+        }
+    }
+    let Some(Item::Progress(p)) = decode(item) else { return None };
+    Some(plain(p).encode())
 }
 
 impl Progress {
@@ -285,11 +310,18 @@ pub fn encode_story(entries: &[StoryEntry]) -> Vec<u8> {
 /// A [`Progress`]'s tag and fields.
 fn put_progress(b: &mut Vec<u8>, what: &Progress) {
     match what {
-        Progress::Reward { quest, xp, caps } => {
+        Progress::Reward { quest, award: 0, xp, caps } => {
             b.push(0);
             for v in [quest, xp, caps] {
                 b.extend_from_slice(&v.to_le_bytes());
             }
+        }
+        Progress::Reward { quest, award, xp, caps } => {
+            b.push(AWARD_TAG);
+            b.extend_from_slice(&quest.to_le_bytes());
+            b.extend_from_slice(&award.to_le_bytes());
+            b.extend_from_slice(&xp.to_le_bytes());
+            b.extend_from_slice(&caps.to_le_bytes());
         }
         Progress::Save { stamp, kind } => {
             b.push(1);
@@ -401,7 +433,7 @@ fn flag(r: &mut Reader) -> Option<bool> {
 /// A [`Progress`] as [`put_progress`] wrote it.
 fn get_progress(r: &mut Reader) -> Option<Progress> {
     Some(match r.u8()? {
-        0 => Progress::Reward { quest: r.u32()?, xp: r.u32()?, caps: r.u32()? },
+        0 => Progress::Reward { quest: r.u32()?, award: 0, xp: r.u32()?, caps: r.u32()? },
         1 => Progress::Save { stamp: r.u32()?, kind: r.u8()? },
         2 => Progress::Reload { stamp: r.u32()? },
         3 => Progress::Gift { batch: r.u32()?, item: r.u32()?, count: r.u32()?, quest: r.u32()?, stage: r.u32()? },
@@ -432,6 +464,13 @@ fn get_progress(r: &mut Reader) -> Option<Progress> {
                 return None;
             }
             Progress::Spawn { found, interior, cell, feet: [v[0], v[1], v[2]], yaw: v[3] }
+        }
+        AWARD_TAG => {
+            let (quest, award, xp, caps) = (r.u32()?, u64_of(r)?, r.u32()?, r.u32()?);
+            if award == 0 {
+                return None;
+            }
+            Progress::Reward { quest, award, xp, caps }
         }
         FOR_TAG => {
             let to = r.u8()?;
@@ -774,7 +813,8 @@ mod tests {
 
     fn all() -> Vec<Progress> {
         vec![
-            Progress::Reward { quest: 0x0010_4C1D, xp: 250, caps: 100 },
+            Progress::Reward { quest: 0x0010_4C1D, award: 0, xp: 250, caps: 100 },
+            Progress::Reward { quest: 0x0010_4C1D, award: u64::MAX, xp: 250, caps: 100 },
             Progress::Save { stamp: u32::MAX, kind: Progress::SYSTEM },
             Progress::Reload { stamp: 7 },
             Progress::Gift { batch: 3, item: 0x0011_A208, count: 24, quest: 0x0010_4C1E, stage: 50 },
@@ -785,7 +825,8 @@ mod tests {
             Progress::StageResult { quest: 0x0011_76B8, stage: -1, taken: false },
             Progress::KillCredit { to: 1, target: 0x0010_4C1D, target_base: 0x0010_4C1E, npc: true, xp: 10, karma: -5, killer: true, infamy: vec![(0x0010_4C2A, 30)] },
             Progress::HitCredit { to: 2, target: 0x0010_4C1D, weapon: 0x000E_3778, part: u32::MAX, dealt: 12, critical: true, crippled: false },
-            Progress::For { to: 2, what: Box::new(Progress::Reward { quest: 0x0011_76B8, xp: 300, caps: 50 }) },
+            Progress::For { to: 2, what: Box::new(Progress::Reward { quest: 0x0011_76B8, award: 0, xp: 300, caps: 50 }) },
+            Progress::For { to: 2, what: Box::new(Progress::Reward { quest: 0x0011_76B8, award: 7, xp: 300, caps: 50 }) },
             Progress::For { to: 1, what: Box::new(Progress::Spawn { found: true, interior: true, cell: 0x0010_4C2B, feet: [1.5, -2.0, 300.0], yaw: 1.25 }) },
             Progress::Spawn { found: false, interior: false, cell: 0, feet: [0.0; 3], yaw: 0.0 },
         ]
@@ -821,6 +862,23 @@ mod tests {
             assert!(is_progress_item(&item));
             assert_eq!(decode(&item), Some(Item::Progress(p.clone())), "{p:?}");
         }
+    }
+
+    /// A guest that did not agree to award numbers gets the bytes it always got.
+    #[test]
+    fn a_reward_without_its_award_is_the_plain_reward() {
+        let reward = |award| Progress::Reward { quest: 5, award, xp: 6, caps: 7 };
+        let back = |award| Progress::For { to: 2, what: Box::new(reward(award)) };
+        assert_eq!(reward(0).encode(), [kind::PROGRESS, 0, 5, 0, 0, 0, 6, 0, 0, 0, 7, 0, 0, 0]);
+        assert_eq!(reward_without_award(&reward(9).encode()), Some(reward(0).encode()));
+        assert_eq!(reward_without_award(&back(9).encode()), Some(back(0).encode()));
+        for other in [reward(0), back(0), Progress::Reload { stamp: 1 }] {
+            assert_eq!(reward_without_award(&other.encode()), None);
+        }
+        // An award of 0 in the numbered form is not read.
+        let mut none = reward(9).encode();
+        none[6..14].fill(0);
+        assert_eq!(decode(&none), None);
     }
 
     #[test]
@@ -863,7 +921,7 @@ mod tests {
 
     #[test]
     fn a_cut_short_overlong_or_mislabelled_item_is_not_read() {
-        let item = Progress::Reward { quest: 1, xp: 2, caps: 3 }.encode();
+        let item = Progress::Reward { quest: 1, award: 0, xp: 2, caps: 3 }.encode();
         assert_eq!(decode(&item[..item.len() - 1]), None);
         let mut longer = item.clone();
         longer.push(0);
@@ -889,7 +947,7 @@ mod tests {
 
     #[test]
     fn a_guest_takes_progress_only_from_the_host() {
-        let item = Progress::Reward { quest: 1, xp: 2, caps: 3 }.encode();
+        let item = Progress::Reward { quest: 1, award: 0, xp: 2, caps: 3 }.encode();
         assert!(from_host(0, &item).is_some());
         assert_eq!(from_host(2, &item), None);
     }
@@ -908,7 +966,7 @@ mod tests {
         let mut g = guard(&checks);
         let now = Instant::now();
         let kinds = [
-            Progress::Reward { quest: 1, xp: 2, caps: 3 }.encode(),
+            Progress::Reward { quest: 1, award: 0, xp: 2, caps: 3 }.encode(),
             Progress::Stage { quest: 1, stage: 10, line: 0, line_end: false, prior: vec![], to: 2 }.encode(),
             Progress::KillCredit { to: 1, target: 1, target_base: 1, npc: true, xp: 1, karma: 0, killer: true, infamy: vec![] }.encode(),
             encode_quest(&QuestView::default()),

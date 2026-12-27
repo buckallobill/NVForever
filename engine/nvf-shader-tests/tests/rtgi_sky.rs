@@ -5,7 +5,7 @@
 //! last. The window's V is evaluated as a constant from the shader's own expression. No render
 //! device is created.
 
-mod support;
+use crate::support;
 use support::{Compiled, Compiler};
 
 const NIF: &str = "nvf_assets/nif_material.wesl";

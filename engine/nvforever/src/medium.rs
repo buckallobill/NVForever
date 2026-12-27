@@ -45,7 +45,8 @@
 //! upscaler or jitter changes, a new image); the render world echoes the epoch it traced for,
 //! and the volume is shown only while the echo is this epoch's and the write was whole
 //! ([`Written::ok`]). Every loss the main world can see hands back to the flat layers in the
-//! same frame. A frame the render world alone cannot draw leaves an image that has had a whole
+//! same frame, but for a new render size alone: the last image stays until the new one is
+//! written ([`Ledger::held`], #9934). A frame the render world alone cannot draw leaves an image that has had a whole
 //! write as it was (one frame of last frame's clouds), and clears one that never had.
 //!
 //! Debug aids (dev_aids.rs: not in release builds; read at the start, usable in a played run):
@@ -709,8 +710,26 @@ pub struct MediumOutput {
     /// The epoch the render world must echo ([`plan`]).
     pub epoch: u32,
     /// The buffer of this epoch was written whole at the right size: the volume may be shown
-    /// and the flat layers hidden.
+    /// and the flat layers hidden. Also while [`MediumOutput::held`] stands in.
     pub ready: bool,
+    /// The last drawn image, kept on the sky while a new one of another render size is made and
+    /// written ([`Ledger::held`], #9934); `None` otherwise.
+    pub held: Option<Handle<Image>>,
+    /// How many of the epoch's moves kept the volume on the sky ([`Ledger::carried`]).
+    pub carried: u32,
+}
+
+impl MediumOutput {
+    /// The image the composing material reads this frame.
+    pub fn drawn(&self) -> Option<&Handle<Image>> {
+        self.held.as_ref().or(self.image.as_ref())
+    }
+
+    /// The epoch without the moves that kept the volume on the sky: what follows the volume's
+    /// own hand-backs (the water's reflected clouds) starts again only when this moves.
+    pub fn handover_epoch(&self) -> u32 {
+        self.epoch.wrapping_sub(self.carried)
+    }
 }
 
 /// The render world's side of the gate: its systems run only while it is open. Opened when a
@@ -953,6 +972,10 @@ pub struct Ledger {
     pub key: Option<ViewKey>,
     /// The buffer was drawn last frame (a late whole report keeps it so).
     pub ready: bool,
+    /// The frame from which the last drawn image stands in for a new one of another render size.
+    pub held: Option<u32>,
+    /// The epoch's moves made while the volume stayed on the sky.
+    pub carried: u32,
 }
 
 /// What [`plan`] reads this frame.
@@ -981,6 +1004,8 @@ pub struct Plan {
     pub release: bool,
     /// The buffer may be drawn this frame.
     pub ready: bool,
+    /// Drawn from the last image, not the ledger's: the new one is not written yet.
+    pub held: bool,
     /// Why not, when it is not.
     pub why: Option<HandBack>,
 }
@@ -990,10 +1015,17 @@ pub struct Plan {
 /// image is made when the render world wants another size for this very epoch; the buffer may
 /// be drawn only while the render world's last report is for this epoch, whole and of the
 /// kept image's size.
+///
+/// A new size under the same key (the render world's own: the Sharp Pip-Boy screen row draws the
+/// view at the window's size while the Pip-Boy is up, upscaler/pipboy_native.rs) does not hand
+/// back: the last drawn image stays on the sky until the new one is written whole, for
+/// [`REPORT_STALE`] frames at most. It is read by screen position, so its size does not matter,
+/// and the flat layers never show between the two (#9934) [design].
 pub fn plan(prev: Ledger, now: Inputs) -> (Ledger, Plan) {
     let mut l = prev;
     let mut p = Plan::default();
     l.ready = false;
+    l.held = None;
     if !now.on {
         p.release = l.image.is_some();
         if l.tracing || p.release || l.key.is_some() {
@@ -1026,7 +1058,14 @@ pub fn plan(prev: Ledger, now: Inputs) -> (Ledger, Plan) {
             p.alloc = Some(w.size);
             l.image = Some(w.size);
             l.epoch = l.epoch.wrapping_add(1);
-            p.why = Some(HandBack::NewImage);
+            // The epoch matched, so neither the key nor the trace changed this frame.
+            if prev.ready && still_held(prev.held.unwrap_or(now.frame), now.frame) {
+                l.held = prev.held.or(Some(now.frame));
+                l.carried = l.carried.wrapping_add(1);
+                (l.ready, p.ready, p.held) = (true, true, true);
+            } else {
+                p.why = Some(HandBack::NewImage);
+            }
             return (l, p);
         }
     }
@@ -1045,12 +1084,26 @@ pub fn plan(prev: Ledger, now: Inputs) -> (Ledger, Plan) {
             age => (false, HandBack::TooOld(age)),
         },
     };
+    // The new image not written yet: the last one stays, unless the key changed or the proxy
+    // itself cannot be drawn.
+    if let Some(since) = prev.held.filter(|&since| !ready && !key_changed && still_held(since, now.frame)) {
+        if why != HandBack::NotWritten(WriteCause::ComposerNotReady) {
+            l.held = Some(since);
+            (l.ready, p.ready, p.held) = (true, true, true);
+            return (l, p);
+        }
+    }
     p.ready = ready;
     if !ready && p.why.is_none() {
         p.why = Some(why);
     }
     l.ready = ready;
     (l, p)
+}
+
+/// Whether an image held since frame `since` may still stand in at `now` ([`REPORT_STALE`]).
+fn still_held(since: u32, now: u32) -> bool {
+    now.wrapping_sub(since) <= REPORT_STALE
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1327,20 +1380,7 @@ pub fn sky_tile_footprint(tile: UVec2, buf: UVec2, side: u32, depth: UVec2) -> (
     (UVec2::new(px0, py0), UVec2::new(px1, py1))
 }
 
-/// medium_trace.wesl `MediumTrace`: the same fields in the same order.
-#[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
-pub struct MediumTraceUniform {
-    /// The camera's rotation times the inverse of its unjittered projection.
-    pub world_from_clip: Mat4,
-    /// xyz: the camera's position, w: the cast ray's spread ([`ray_spread`]).
-    pub origin: Vec4,
-    /// x, y: the buffer's size; z: the frame number modulo 64; w: [`RAY_END`].
-    pub grid: Vec4,
-    /// The default mode's cast pattern: x the phase (the cycle of [`corner`], advanced on each
-    /// whole reconstruction), y the start offsets ([`RayOffsets::code`]), z the tile side (1, 2 or
-    /// 3, [`TILE_SIDE`]); w is the height of the water plane above a mirror eye, zero for the main view.
-    pub tiles: Vec4,
-}
+pub use nvf_shader_types::MediumTraceUniform;
 
 /// The trace's uniform for a view (`world_from_view` its camera's transform, `clip_from_view`
 /// its projection **without** the upscalers' jitter, as `ExtractedView` holds it) and a buffer
@@ -1384,31 +1424,7 @@ pub fn prepared_trace_uniform(world_from_view: Mat4, clip_from_view: Mat4, size:
     uniform
 }
 
-/// medium_resolve.wesl `MediumResolve`: the same fields in the same order.
-#[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
-pub struct MediumResolveUniform {
-    /// As [`MediumTraceUniform::world_from_clip`], this frame.
-    pub world_from_clip: Mat4,
-    /// Last frame's unjittered projection times the inverse of last frame's camera rotation: a
-    /// point relative to last frame's camera into last frame's clip space.
-    pub prev_clip_from_rel: Mat4,
-    /// Last frame's [`MediumTraceUniform::world_from_clip`]: the history's own rays, to carry its
-    /// distance into this frame's camera.
-    pub prev_world_from_clip: Mat4,
-    /// xyz: this frame's camera position minus last frame's; w: 1 while the history holds (no
-    /// cut), else 0.
-    pub delta: Vec4,
-    /// x, y: the buffer's size; z: the phase; w: the fresh share's floor.
-    pub grid: Vec4,
-    /// x: the debug view's code ([`DebugView::code`]); y, z: [`MOTION_FROM`], [`MOTION_FULL`];
-    /// w: the moving share (`NVF_PLAY_DEBUG_MEDIUM_FRESH_MOVING`).
-    pub params: Vec4,
-    /// x: the clamp's code ([`HistoryClamp::code`]); y: the variance clip's k; z: the history filter; w unused.
-    pub clamp_mode: Vec4,
-    /// x: the tile side (1, 2 or 3, as [`MediumTraceUniform::tiles`] z); y: the distance view's
-    /// white (the source's range, [`SourceFrame::distance_scale`]); z, w unused.
-    pub pattern: Vec4,
-}
+pub use nvf_shader_types::MediumResolveUniform;
 
 /// The camera-relative clip transform a reconstruction keeps for the next frame (`world_from_view`
 /// the camera's transform, `clip_from_view` its unjittered projection). Finite, else `None`.
@@ -1588,9 +1604,16 @@ pub(crate) fn follow_medium(
         state.told_ready = None;
     }
     if let Some(size) = p.alloc {
-        // The old image goes when the material lets go of it (show_volume swaps it this frame).
-        output.image = Some(images.add(far_image(size)));
+        // The old image goes when the material lets go of it (show_volume swaps it this frame),
+        // or stays on the sky until the new one is written.
+        let old = output.image.replace(images.add(far_image(size)));
+        if p.held && output.held.is_none() {
+            output.held = old;
+        }
         info!("volumetric medium: far buffer {}", describe_buffer(size, *MODE, scale_in_force(request.level), medium_tile()));
+    }
+    if !p.held && output.held.is_some() {
+        output.held = None;
     }
     let ready = p.ready && output.image.is_some();
     // The hand-back lines: each hand-back from a drawn volume and each take-over
@@ -1626,10 +1649,11 @@ pub(crate) fn follow_medium(
     }
     if output.epoch != ledger.epoch || output.ready != ready || output.size != ledger.image {
         output.epoch = ledger.epoch;
+        output.carried = ledger.carried;
         output.ready = ready;
         output.size = ledger.image;
     }
-    if ready && state.told_ready != ledger.image {
+    if ready && !p.held && state.told_ready != ledger.image {
         state.told_ready = ledger.image;
         if let Some(size) = ledger.image {
             info!("volumetric medium: far buffer {}x{} written whole and {} ready, the clouds drawn from it", size.x, size.y, crate::volumetric_clouds::PIPELINE_LABEL);
@@ -3327,8 +3351,62 @@ mod tests {
         assert!(sim.written.is_some_and(|w| !w.ok));
         let p = sim.frame(true, true, key(1920, 1080), UVec2::new(1280, 720), true);
         assert_eq!(p.alloc, Some(UVec2::new(1280, 720)));
-        assert!(!p.ready);
-        assert!(sim.frame(true, true, key(1920, 1080), UVec2::new(1280, 720), true).ready);
+        assert!(p.ready && p.held, "the last image stays on the sky, not the new unwritten one");
+        let p = sim.frame(true, true, key(1920, 1080), UVec2::new(1280, 720), true);
+        assert!(p.ready && !p.held, "written whole: the new image");
+    }
+
+    /// #9934: the Pip-Boy raised and lowered with the Sharp Pip-Boy screen row on changes the
+    /// render size twice under the same key. No frame goes to the flat layers, however late the
+    /// new image is written; one never written hands back in the end, and so does a key change
+    /// or a lost trace at once.
+    #[test]
+    fn a_render_size_change_never_shows_the_flat_layers() {
+        let (small, full) = (UVec2::new(960, 540), UVec2::new(1920, 1080));
+        let k = key(1920, 1080);
+        let drawn = || {
+            let mut sim = Sim::new();
+            for _ in 0..4 {
+                sim.frame(true, true, k, small, true);
+            }
+            assert!(sim.ledger.ready && sim.ledger.held.is_none());
+            sim
+        };
+        let mut sim = drawn();
+        let handover = |l: &Ledger| l.epoch.wrapping_sub(l.carried);
+        let (epoch, followers) = (sim.ledger.epoch, handover(&sim.ledger));
+        for (size, late) in [(full, 0), (small, 4)] {
+            let mut held = 0;
+            for frame in 0..12 {
+                let p = sim.frame(true, true, k, size, frame > late);
+                assert!(p.ready, "{size}, frame {frame}: the volume stays");
+                held += u32::from(p.held);
+            }
+            assert!(held > 0 && sim.ledger.held.is_none(), "held, then the new image");
+            assert_eq!(sim.ledger.image, Some(size));
+        }
+        assert_eq!(sim.ledger.epoch, epoch + 2, "a report for an old image never counts");
+        assert_eq!(handover(&sim.ledger), followers, "the reflected clouds do not start again");
+        // Lowered again while the first new image is still not written: the same image stands in.
+        let mut sim = drawn();
+        for size in [full, full, small, small] {
+            assert!(sim.frame(true, true, k, size, false).ready);
+        }
+        // Never written: the flat layers come back, and stay until a whole write.
+        let mut sim = drawn();
+        let shown: Vec<bool> = (0..20).map(|_| sim.frame(true, true, k, full, false).ready).collect();
+        assert_eq!(shown.iter().filter(|s| **s).count() as u32, REPORT_STALE + 2, "{shown:?}");
+        assert!(!shown[19]);
+        assert!(!sim.frame(true, true, k, full, true).ready);
+        assert!(sim.frame(true, true, k, full, true).ready);
+        // The key or the trace lost while holding: handed back in that frame.
+        for (tracing, k) in [(true, key(1280, 720)), (false, k)] {
+            let mut sim = drawn();
+            sim.frame(true, true, key(1920, 1080), full, false);
+            assert!(sim.frame(true, true, key(1920, 1080), full, false).held);
+            let p = sim.frame(true, tracing, k, full, false);
+            assert!(!p.ready && !p.held && sim.ledger.held.is_none());
+        }
     }
 
     #[test]

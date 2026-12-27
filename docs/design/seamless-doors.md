@@ -126,7 +126,10 @@ teleport leads to a third door: REPCONMainDoor 0x00087A6B and 0x000CAEB5. [obser
   travels behind black (`stage::declined`) rather than waiting for ever. [design, #5771]
 - Render isolation: fixed layer slots (place, water, decal layer: A 0/1/12, B 5/6/24, C
   27/32/33). The exterior is always slot A; interiors take B or C, whichever the other live
-  place does not hold. Cameras and lights marked `SlotAware` see their place's slot; room
+  place does not hold. Cameras and lights marked `SlotAware` see their place's slot; what
+  hangs under no place's root goes with the current place too: the debug lines (every gizmo
+  group, `follow_gizmos`) and what Code Mods put into the world (`InCurrentPlace`), but for
+  a model in a reference's stead, which stays in that reference's place (`InPlaceOf`); room
   culling resets at every crossing. The staged place is never on screen: its residents are
   drawn at their navmesh feet under its root, its particles and add-on sounds stay silent.
   [design, #5771]
@@ -150,7 +153,9 @@ teleport leads to a third door: REPCONMainDoor 0x00087A6B and 0x000CAEB5. [obser
   interiors behind its doors); the crossing itself moves nobody. It runs in play, so each
   frame places for about 2 ms (`STAGED_ARRIVAL_BUDGET`) and the rest wait for the next:
   Novac's 16 residents took 8.6 ms in one frame [observed 2026-12-06, smoke
-  `seamless-door-arrival`]. [design, #5771]
+  `seamless-door-arrival`]. [design, #5771] A resident whose first update comes before
+  this is at its package's place already (`Ai::start_at_place`, packages.md §8.1): the same
+  place, reached by the same walk skipped, and the arrival leaves it there (#10157).
 - Its residents are in the AI's high process (packages, walks, sandboxes) on its navmesh,
   with no physics character, so a cut finds them where they went; conversations and hellos
   want the player in their place (fnv-ai `social.rs`), so none starts there. An NPC whose

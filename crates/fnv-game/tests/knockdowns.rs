@@ -123,6 +123,36 @@ fn opened_container(g: &mut Game, r: FormId) -> bool {
     v.pointer("/result").and_then(Json::as_str) == Some("opened_container")
 }
 
+/// A co-op host's word to the guests: whoever threw an actor and whether it falls or lies
+/// already, the newest throw of each. Nothing is kept with nobody to tell (single player, a
+/// guest), of the player, of a refused knockdown or of one that throws nobody.
+#[test]
+fn throws_are_kept_for_the_other_players_only_while_there_are_any() {
+    let f = fixture();
+    let mut g = game(&f);
+    push(&mut g, Some(HERO_REF), THUG_REF, 10.0);
+    assert!(g.throws.is_none() && g.take_throws(true).is_empty(), "nobody to tell");
+    // Lying already: thrown again, and the last one counts.
+    push(&mut g, Some(HERO_REF), THUG_REF, 40.0);
+    g.knock_down(THUG_REF, None, [1.0, 2.0, 3.0]);
+    assert!(g.knock_down(HERO_REF, None, [4.0, 5.0, 6.0]));
+    g.knock_down(FormId::PLAYER_REF, None, [7.0; 3]);
+    push(&mut g, Some(HERO_REF), ROCK_REF, 10.0);
+    assert_eq!(g.take_throws(true).into_iter().collect::<Vec<_>>(), [(HERO_REF, [4.0, 5.0, 6.0]), (THUG_REF, [1.0, 2.0, 3.0])]);
+    assert!(g.take_throws(true).is_empty(), "told once");
+    g.knock_down(HERO_REF, None, [0.0; 3]);
+    assert!(g.take_throws(true).is_empty(), "it throws nobody");
+    assert_eq!(g.take_shove(THUG_REF), Some([1.0, 2.0, 3.0]), "the host's own body has its throw still");
+    push(&mut g, Some(HERO_REF), THUG_REF, 10.0);
+    assert!(g.push_actor_away(None, THUG_REF, 0.0));
+    assert_eq!(g.take_shove(THUG_REF), Some([0.0; 3]));
+    assert!(g.take_throws(true).is_empty(), "the final push replaced the launch here too");
+    // The last guest left.
+    g.take_throws(false);
+    push(&mut g, Some(HERO_REF), THUG_REF, 10.0);
+    assert!(g.throws.is_none());
+}
+
 #[test]
 fn push_actor_away_lays_an_actor_down_and_throws_it_away_from_the_source() {
     let f = fixture();

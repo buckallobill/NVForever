@@ -95,11 +95,26 @@ pub enum What {
     Reacts { location: u8 },
     /// Whether it limps on a crippled leg from now on, until told otherwise.
     Limps { on: bool },
+    /// A blow killed it: where it struck (`None`: no place), and the shove its body took, at
+    /// `point` (game space) by `dv` (game units a second; zero: none).
+    Dies { location: Option<u8>, point: [i32; 3], dv: [i16; 3] },
+    /// A knockdown threw its body, falling or lying already, with this velocity (game units a
+    /// second, game space: [`thrown`]). Whether it lies is its pose's to say.
+    Thrown { velocity: [i16; 3] },
+}
+
+/// A knockdown's velocity as an act: whole units, held within what the wire carries (a
+/// script's push has no limit).
+pub fn thrown(velocity: [f32; 3]) -> What {
+    // A cast from a float saturates, and takes one that is no number to 0.
+    What::Thrown { velocity: velocity.map(|v| v.round() as i16) }
 }
 
 /// The last hit location, the weapon's (`BodyPart::location` in `fnv-combat`) [documented:
 /// xEdit wbBodyLocationEnum; GECK wiki GetHitLocation].
 pub const LOCATION_LAST: u8 = 14;
+/// [`What::Dies`] of a blow that struck no place.
+const NO_LOCATION: u8 = u8::MAX;
 
 impl What {
     /// Its tag on the wire.
@@ -110,6 +125,8 @@ impl What {
             What::Moves { .. } => 3,
             What::Reacts { .. } => 4,
             What::Limps { .. } => 5,
+            What::Dies { .. } => 6,
+            What::Thrown { .. } => 7,
         }
     }
 }
@@ -122,8 +139,12 @@ pub struct Act {
     pub what: What,
 }
 
-/// Acts in one packet at most [design: 1 + 64 * 12 bytes, within the 1024 of a lane's body].
+/// Acts in one packet at most [design: 1 + 64 * 15 bytes, within the 1024 of a lane's body].
 pub const PER_PACKET: usize = 64;
+
+/// Acts the host puts in one packet [design: 1 + 32 * 28 bytes were they all the longest,
+/// within the 1024].
+pub const SENT: usize = 32;
 
 /// The guard's rate for a guest's packets, in copies [design: a packet a swing; an unarmed
 /// flurry is a few a second].
@@ -159,6 +180,13 @@ pub fn encode(acts: &[Act]) -> Option<Vec<u8>> {
             What::Reacts { location } if location > LOCATION_LAST => return None,
             What::Reacts { location } => b.push(location),
             What::Limps { on } => b.push(u8::from(on)),
+            What::Dies { location: Some(l), .. } if l > LOCATION_LAST => return None,
+            What::Dies { location, point, dv } => {
+                b.push(location.unwrap_or(NO_LOCATION));
+                b.extend(point.iter().flat_map(|v| v.to_le_bytes()));
+                b.extend(dv.iter().flat_map(|v| v.to_le_bytes()));
+            }
+            What::Thrown { velocity } => b.extend(velocity.iter().flat_map(|v| v.to_le_bytes())),
         }
         b[at + 1] = (b.len() - at - 2) as u8;
     }
@@ -178,7 +206,7 @@ pub fn decode(b: &[u8]) -> Option<Vec<Act>> {
         let (&[tag, len], rest) = b.split_first_chunk::<2>()?;
         let (body, rest) = rest.split_at_checked(usize::from(len))?;
         b = rest;
-        if !matches!(tag, 1..=5) {
+        if !matches!(tag, 1..=7) {
             continue;
         }
         let (&[class, i0, i1, i2, i3, c0, c1], what) = body.split_first_chunk::<7>()?;
@@ -194,6 +222,16 @@ pub fn decode(b: &[u8]) -> Option<Vec<Act>> {
             (3, &[m @ 0..=2]) => What::Moves { swimming: m == 1, in_air: m == 2 },
             (4, &[location @ 0..=LOCATION_LAST]) => What::Reacts { location },
             (5, &[on @ (0 | 1)]) => What::Limps { on: on == 1 },
+            (6, &[location @ (0..=LOCATION_LAST | NO_LOCATION), ref shove @ ..]) => {
+                let (point, dv) = shove.split_first_chunk::<12>()?;
+                let dv: &[u8; 6] = dv.try_into().ok()?;
+                What::Dies {
+                    location: (location != NO_LOCATION).then_some(location),
+                    point: std::array::from_fn(|i| i32::from_le_bytes([point[4 * i], point[4 * i + 1], point[4 * i + 2], point[4 * i + 3]])),
+                    dv: std::array::from_fn(|i| i16::from_le_bytes([dv[2 * i], dv[2 * i + 1]])),
+                }
+            }
+            (7, &[x0, x1, y0, y1, z0, z1]) => What::Thrown { velocity: [[x0, x1], [y0, y1], [z0, z1]].map(i16::from_le_bytes) },
             _ => return None,
         };
         acts.push(Act { who, count: u16::from_le_bytes([c0, c1]), what });
@@ -272,6 +310,10 @@ mod tests {
         Act { who: Who::Npc(npc), count, what: What::Moves { swimming, in_air } }
     }
 
+    fn throw(npc: u32, count: u16, velocity: [f32; 3]) -> Act {
+        Act { who: Who::Npc(npc), count, what: thrown(velocity) }
+    }
+
     fn all() -> Vec<Act> {
         vec![
             swing(Who::Npc(0x0010_A2B3), 65535),
@@ -287,6 +329,9 @@ mod tests {
             Act { who: Who::Player(2), count: 1, what: What::Reacts { location: 0 } },
             Act { who: Who::Npc(7), count: 1, what: What::Limps { on: true } },
             Act { who: Who::Player(3), count: 2, what: What::Limps { on: false } },
+            Act { who: Who::Npc(7), count: 1, what: What::Dies { location: Some(1), point: [26574, -33489, 7043], dv: [120, -30, i16::MIN] } },
+            Act { who: Who::Npc(8), count: 1, what: What::Dies { location: None, point: [0; 3], dv: [0; 3] } },
+            throw(7, 1, [272.4, -155.0, 75.0]),
         ]
     }
 
@@ -314,6 +359,44 @@ mod tests {
         assert_eq!(decode(&b), Some(vec![swing(Who::Npc(5), 1)]));
         b[2] = 250;
         assert!(decode(&b).is_none(), "a length past the end");
+    }
+
+    /// Whole units, held within the wire's reach; one that is no number throws nowhere. A
+    /// blast on as many as a packet holds fits a lane's body.
+    #[test]
+    fn a_throw_is_rounded_and_held_within_the_wire() {
+        assert_eq!(thrown([272.4, -155.6, 75.0]), What::Thrown { velocity: [272, -156, 75] });
+        assert_eq!(thrown([1e9, f32::NEG_INFINITY, f32::NAN]), What::Thrown { velocity: [i16::MAX, i16::MIN, 0] });
+        let full: Vec<Act> = (0..PER_PACKET as u32).map(|n| throw(n, 1, [1e9, -1e9, 75.0])).collect();
+        let b = encode(&full).unwrap();
+        assert_eq!(b.len(), 961);
+        assert_eq!(decode(&b), Some(full));
+    }
+
+    /// The bytes of a throw, and what a build that does not know it makes of a packet with
+    /// one: it steps over the length told, here as for any tag it does not know.
+    #[test]
+    fn a_build_without_throws_steps_over_one() {
+        let mut b = encode(&[throw(5, 9, [1.0, -1.0, 256.0]), swing(Who::Npc(5), 1)]).unwrap();
+        assert_eq!(b[1..16], [7, 13, 0, 5, 0, 0, 0, 9, 0, 1, 0, 0xFF, 0xFF, 0, 1]);
+        for other in [100, 200] {
+            b[1] = other;
+            assert_eq!(decode(&b), Some(vec![swing(Who::Npc(5), 1)]), "tag {other}");
+        }
+        // Alone in its packet: nothing heard, and the packet still parses.
+        let mut b = encode(&[throw(5, 9, [1.0; 3])]).unwrap();
+        b[1] = 200;
+        assert_eq!(decode(&b), Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_throw_told_three_times_is_taken_once() {
+        let t = Instant::now();
+        let mut r = Receiver::default();
+        let taken: usize = (0..COPIES).map(|_| r.take(vec![throw(7, 1, [1.0; 3])], t).len()).sum();
+        assert_eq!(taken, 1);
+        assert_eq!(r.take(vec![throw(7, 2, [1.0; 3])], t).len(), 1, "the next push");
+        assert!(!check(2, &[Act { who: Who::Player(2), ..throw(7, 1, [1.0; 3]) }]), "a guest tells of none");
     }
 
     #[test]
@@ -344,6 +427,10 @@ mod tests {
             *b.last_mut().unwrap() = bad;
             assert!(decode(&b).is_none(), "{what:?}");
         }
+        // The longest acts, as many as are sent at once, fit the lane.
+        let dies = |location| Act { who: Who::Npc(5), count: 1, what: What::Dies { location, point: [1; 3], dv: [1; 3] } };
+        assert!(encode(&vec![dies(Some(0)); SENT]).unwrap().len() <= 1024);
+        assert!(encode(&[dies(Some(LOCATION_LAST + 1))]).is_none());
         // A class no actor has, and a player id over a byte.
         for (at, v) in [(3, 2), (5, 1)] {
             let mut b = encode(&[swing(Who::Player(1), 1)]).unwrap();

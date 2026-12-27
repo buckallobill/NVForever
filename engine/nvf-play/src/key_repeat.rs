@@ -2,8 +2,11 @@
 //! in a menu (any state but play, or the pause menu) presses again after
 //! [`FIRST_DELAY`] and then every [`INTERVAL`], so a long list scrolls by holding. The
 //! controller's D-pad and stick come through as these keys (`crate::pad::menu_keys`); their
-//! Up and Down repeat too, their Left and Right do not: a held push sideways is one step of
-//! a value (issues #1910 and #2313, `crate::pad::sideways`, the `stick-vigor-pad` smoke
+//! Up and Down repeat too, their Left and Right only in the menus
+//! `crate::pad::sideways_repeats` names (the level-up menu, whose skill rows raise and
+//! lower while Left or Right is held; issue #9088). In every other menu a held push
+//! sideways is one step of a value, a point of SPECIAL at a push on the Vigor Tester
+//! (issues #1910, #2313 and #3640, `crate::pad::sideways`, the `stick-vigor-pad` smoke
 //! test). A repeat is a release and press in one frame, after the input systems,
 //! so every menu's own `just_pressed` reads it as a press.
 //!
@@ -77,9 +80,10 @@ struct Held {
     next: f32,
 }
 
-/// The repeats under way.
+/// The repeats under way. `pub(crate)` only to match [`repeat`]'s own visibility, which
+/// the level-up repeat test needs to order itself against; the field stays private.
 #[derive(Resource, Default)]
-struct Repeats(Vec<(KeyCode, Held)>);
+pub(crate) struct Repeats(Vec<(KeyCode, Held)>);
 
 /// How many repeats one key gives in `dt` more seconds held (the timer moved on).
 fn advance(h: &mut Held, dt: f32, acc: &Acceleration) -> u32 {
@@ -92,7 +96,10 @@ fn advance(h: &mut Held, dt: f32, acc: &Acceleration) -> u32 {
     n
 }
 
-fn repeat(
+/// Hold the repeats of the keys held down, pressing each again when it is due
+/// ([module notes](self)). `pub(crate)` so the tests of `crate::pad` can run their own
+/// systems before it.
+pub(crate) fn repeat(
     time: Res<Time<Real>>,
     state: Option<Res<State<crate::PlayState>>>,
     paused: Option<Res<crate::pause::Paused>>,
@@ -107,7 +114,12 @@ fn repeat(
         return;
     }
     let dt = time.delta_secs();
-    repeats.0.retain(|(k, _)| keys.pressed(*k));
+    // A repeat under way is dropped as soon as the menu under it stops allowing sideways
+    // repeats, not only when the key comes up: the key stays held across a menu change
+    // (`menu_keys` keeps it in `held`), so without this a repeat begun on the level-up
+    // skills page would go on stepping a value in the pause menu or on the SPECIAL page
+    // opened over it, which is exactly what #3640 forbids.
+    repeats.0.retain(|(k, _)| keys.pressed(*k) && !pad_sideways(pad.as_deref(), *k));
     for k in KEYS {
         if keys.just_pressed(k) && !pad_sideways(pad.as_deref(), k) {
             repeats.0.retain(|(o, _)| *o != k);
@@ -125,9 +137,10 @@ fn repeat(
     }
 }
 
-/// Whether `k` is a sideways arrow the controller holds ([module notes](self)): no repeat.
+/// Whether `k` is a sideways arrow the controller holds in a menu that gives it one step a
+/// push ([module notes](self)): no repeat there.
 fn pad_sideways(pad: Option<&crate::pad::MenuKeys>, k: KeyCode) -> bool {
-    matches!(k, KeyCode::ArrowLeft | KeyCode::ArrowRight) && pad.is_some_and(|p| p.holds(k))
+    matches!(k, KeyCode::ArrowLeft | KeyCode::ArrowRight) && pad.is_some_and(|p| p.holds(k) && !p.repeats_sideways())
 }
 
 pub struct KeyRepeatPlugin;

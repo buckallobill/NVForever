@@ -255,6 +255,49 @@ fn classic_trade_resumes_barter_after_callback_tutorial_and_revalidates_on_relea
     });
 }
 
+/// A companion's inventory its line asked for opens over the conversation and gives it back
+/// when closed (#10060); one that cannot open is closed for the scripts too.
+#[test]
+fn a_companions_inventory_opens_over_the_conversation_and_closes_back_to_it() {
+    use fnv_game::{dialogue::Conversation, game::menus};
+
+    let companion = FormId(0x301);
+    let app = |container: FormId| {
+        let (mut script, sim) = classic_merchant_world();
+        let game = &mut script.rt.as_mut().unwrap().game;
+        game.dialogue = Some(Conversation { actor: companion, through: None, line: None, choices: Vec::new(), topic_list: false, lines: 1, then: None, ending: false });
+        // As `Game::open_held_container` leaves it.
+        game.teammate_containers.push(container);
+        game.open_menu(menus::CONTAINER);
+        let mut app = App::new();
+        app.insert_resource(script).insert_resource(sim)
+            .insert_resource(State::new(PlayState::Dialogue)).init_resource::<NextState<PlayState>>()
+            .init_resource::<ActiveMenu>().init_resource::<FreshMenu>().init_resource::<PromptKeys>()
+            .add_message::<OpenContainer>().add_message::<crate::pickpocket::OpenPickpocket>()
+            .add_message::<OpenInventory>().add_message::<OpenBarter>().add_message::<MenuInput>()
+            .add_message::<RefChanged>().add_message::<ItemUsed>().add_message::<crate::ui_sounds::UiSound>()
+            .add_message::<crate::crime::ItemsTaken>().add_message::<crate::pickpocket::Pickpocketed>()
+            .add_systems(Update, (scripts_open_teammate_containers, open_menus, apply_input).chain());
+        app.update();
+        app
+    };
+    let menu = |app: &App| app.world().resource::<crate::script::ScriptState>().rt.as_ref().unwrap().game.menu;
+    let mut talk = app(companion);
+    assert_eq!(talk.world().resource::<ActiveMenu>().0.as_ref().map(|m| m.mode), Some(Mode::Container(companion)));
+    assert_eq!(menu(&talk), Some(menus::CONTAINER));
+    assert!(matches!(talk.world().resource::<NextState<PlayState>>(), NextState::Unchanged), "still the conversation");
+    talk.world_mut().write_message(MenuInput(Command::Close));
+    talk.update();
+    assert!(talk.world().resource::<ActiveMenu>().0.is_none());
+    assert_eq!(menu(&talk), None, "the conversation goes on");
+    talk.update();
+    assert!(talk.world().resource::<ActiveMenu>().0.is_none(), "it does not open again");
+    // No such reference: nothing opens, and the conversation is not left waiting.
+    let gone = app(FormId(0x999));
+    assert!(gone.world().resource::<ActiveMenu>().0.is_none());
+    assert_eq!(menu(&gone), None);
+}
+
 const BARTER_OPENS: &str = "HUDMainMenu/_BarterOpens";
 
 fn install_barter_tutorial_handler(game: &mut fnv_game::Game<'_>) {

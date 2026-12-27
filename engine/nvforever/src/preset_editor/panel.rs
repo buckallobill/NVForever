@@ -1,4 +1,4 @@
-//! The editor's panel, drawn with the tool kit (`nvf_play::tool_kit`, docs/design/live-tools.md)
+//! The editor's panel, drawn with the tool kit (`nvf_tool_kit`, docs/design/live-tools.md)
 //! on the tool panel (`crate::tool_panel`): the presets, the tabs' sliders, the buttons and
 //! the three dialogs. It changes nothing itself: every press and slider is an [`Intent`] for
 //! `apply_intents` [design].
@@ -15,7 +15,7 @@ use crate::tool_panel::ToolPanel;
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts};
 use fnv_util::words::{tr, trf};
-use nvf_play::tool_kit::{Density, RowInfo, Surface, Tone, ToolModal, ToolWindow};
+use nvf_tool_kit::{Density, RowInfo, Surface, Tone, ToolModal, ToolWindow};
 
 const CURVES: [PresetCurve; 4] = [PresetCurve::Default, PresetCurve::TonyMcMapface, PresetCurve::AgX, PresetCurve::BlenderFilmic];
 
@@ -221,8 +221,8 @@ fn ui(ctx: &egui::Context, e: &mut PresetEditor, presets: &TonePresets, linear: 
 mod tests {
     use super::*;
     use crate::tone_presets::{TonePreset, MOJAVE_FILMIC_NAME};
-    use nvf_play::tool_kit::headless::Headless;
-    use nvf_play::tool_kit::RowKind;
+    use nvf_tool_kit::headless::Headless;
+    use nvf_tool_kit::RowKind;
 
     /// The panel on a headless egui context, with the presets it shows and every intent it
     /// sent; an edit is laid as the draft at once, as `apply_intents` would between frames.

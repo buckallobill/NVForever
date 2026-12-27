@@ -56,6 +56,14 @@ the bullet and note the ruling in the spec it links to.
   knew it to be, and goes on firing at one in its plain view that it does not detect (a
   Stealth Boy, the dark; #9213). What the original does with such a hit is observer check
   9215-fighter-that-turns-its-back ([alert](design/alert.md) §2).
+- **Should a cloaked foe who does not sneak start and hold a fight (#10085)?** Ours: being
+  detected under a cloak starts no fight, and a foe that keeps quiet is lost 10 s after its
+  last shot (#9149, #9881, #9213; from player reports and captures with a Stealth Boy).
+  [observed: #9907, det_11 and det_12] In 48 of 48 later trials (Chameleon 75, set on the
+  player or an NPC by script) a hostile attacked such a target, and the cloak alone ended no
+  fight within 28 s; only with sneaking did it hide them. The two sets of captures
+  contradict each other, and why is not known; both sides are on the issue. Until you rule,
+  nothing changes ([detection](design/detection.md) §9).
 - **Automatic device switching (#2200).** [design, #2200] Switch the saved two-device
   choice on fresh use, default ON with a Controls/INI opt-out; ignore only the switching
   press edge, preserve all releases, and require the old device idle at frame start with
@@ -73,6 +81,19 @@ the bullet and note the ruling in the spec it links to.
   interval is observer check 221. Ruling otherwise: back to 1 ÷ Attack Shots/Sec for
   NPCs (`fnv_combat::attack::npc_clip_timing`)
   ([combat-rules section 4.1](spec-notes/combat-rules.md)).
+- **Linux: every sound 70 ms later, for no pops through short stalls (#8618).** [design,
+  #8618] On Linux and the Steam Deck the sound buffer is now twice as long: a stall of the
+  sound thread under about 85 ms should no longer pop (before: about 43 ms; measured with a
+  stand-in device, not yet on a Deck). The price is that every
+  sound there, shots and menu clicks too, is heard 70 ms later on average (162 ms after its
+  start instead of 92, 93 ms more at most), and that quick shots start on a coarser beat (a
+  sound can start every 85 to 128 ms, before every 43 to 85). Mouths wait the 70 ms with
+  the voice; the opening film's picture does not. Windows and macOS are unchanged. The
+  size tried in between (3072 frames) still popped at 50 ms. Ruling otherwise: back to the old size (`alsa_frames`
+  returns `None`) and the pops of the reports stay. Not built, and yours to ask for: a
+  real-time priority for the sound thread on Linux, which might let the buffer be short
+  again, or a Sound tab row for its length
+  (`engine/nvf-play/src/audio_out.rs`, "The buffer on Linux").
 - **Pip-Boy pages from their menu files by default (#2215).** [design, #2215] An absent
   `[UI] TileMenus` selects StatsMenu, InventoryMenu, RepairMenu, ItemModMenu, MapMenu and
   QuantityMenu, keeping the hand-built fallback for missing or cut-down files. An empty
@@ -180,7 +201,8 @@ the bullet and note the ruling in the spec it links to.
     at once, unhurt, whatever the odds; before, it fled only once hurt and its threat
     ratios said so, and it still fought whoever attacked it. The GECK wiki says a coward
     "will always flee from combat"; from the very start is our reading, not seen in the
-    original (observer check 180 asks about the Silver Rush customer this was found on).
+    original (observer check 180: the Silver Rush customer this was found on leaves his
+    fight by the package his script gives him, which does not settle it).
     It changes every Cowardly actor in every fight. Should cowards still fight back when
     cornered, or wait until hurt? ([combat-ai §12](design/combat-ai.md))
 85. **Faction allies of the player take up fights against the player (#2794).** An actor
@@ -390,12 +412,17 @@ the bullet and note the ruling in the spec it links to.
     share of the distance, or the old stop at the distance?
     ([actor-behaviour §5.1](design/actor-behaviour.md), `FOLLOW_STOP_INSET`)
 
-- **In the Pip-Boy a controller's B puts it away; only Start pauses over it (#8986).**
-  [design] Esc on the keyboard and Start open the pause menu over the Pip-Boy, as you asked.
-  B presses Esc in every menu, so it would have paused too; it stays the back button that
-  puts the Pip-Boy away. The container and barter menus still close on Esc (#8995 asks
-  whether they should pause too). Rule otherwise and B pauses as Esc does
-  ([pipboy.md §6](spec-notes/pipboy.md)).
+- **In the Pip-Boy, the container and the barter menu a controller's B closes; only Start
+  pauses over them (#8986, #8995).** [design] Esc on the keyboard and Start open the pause
+  menu over them, as you asked. B presses Esc in every menu, so it would have paused too;
+  it stays the back button that closes them. Rule otherwise and B pauses as Esc does
+  ([pipboy.md §6](spec-notes/pipboy.md), [barter-menu.md §5](spec-notes/barter-menu.md)).
+- **Save from the pause menu over a barter saves the world without the trade (#8995).**
+  [design] Items put up are the menu's alone until Accept, so the save has them where they
+  were, as if never put up; after Continue the trade is still put together in the menu.
+  Over a barter in a conversation Save is refused, as in any conversation. "How many?"
+  over the container and barter menus is now cancelled by E (or B), as Esc pauses over it
+  ([barter-menu.md §5, §7](spec-notes/barter-menu.md)).
 
 ## Tier 3: rules where we chose to differ, or that the original has no answer for
 
@@ -410,6 +437,15 @@ the bullet and note the ruling in the spec it links to.
   the console. ([shared progress §6](design/coop-shared-progress.md),
   `crates/fnv-game/src/story_guards.rs`)
 
+- **A package's end idle can hold an NPC back from its next walk (#9506): two exceptions to
+  your rule of 2026-10-31.** Your rule: an NPC breaks out of an idle as soon as it has
+  somewhere to go. (1) The end idle of a Must Complete package plays to its end first, as in
+  the original [observed: p87a_package_end_idle_then_walk_9506,
+  p87c_next_package_during_the_end_idle_9506]; few packages have both. (2) An end idle of 15 s
+  or less whose clip ends in a held pose plays to it and holds it up to 15 s [design], or Dad
+  at Project Purity stands up again before he dies. A package a script adds meanwhile cuts
+  both at once [observed: the same jobs]; combat, a hit, a talk, a script's move or Disable
+  end them too [design]. ([idles §15.1](spec-notes/idles.md))
 - **Disarming a mine you put down yourself gives no XP, Mines Disarmed or challenge
   progress (#9239).** [hypothesis; player report R-PX6P2Z7Q] Placing a Bottlecap Mine,
   disarming it and picking it up again farmed XP and the Disarming Personality challenge.
@@ -486,6 +522,15 @@ the bullet and note the ruling in the spec it links to.
   (b) a Neutral NPC already fighting the player when it dies is no murder, whoever
   started the fight, which keeps the cost for shooting bystanders; (c) Neutral kills give
   no karma at all, as HelpKarma's rule reads. Until you rule, (a) stays
+  ([crime-karma §4](spec-notes/crime-karma.md)).
+- **Karma now stops at −1000 and +1000, and an older save's karma drops to that (#9148).**
+  The original stops there [observed: `RewardKarma`, probe `w6d8_29`]; ours had no limit, so
+  long games hold more (a player's report: 3852.5). [design] Such a save comes to the limit
+  once, just after it is loaded, with a log line and no message on screen. Players will see
+  their karma number drop; the title and alignment stay, since Very Good starts at 750.
+  A mod that widens the limits keeps the karma. Choices: (a) keep it; (b) also say it in a
+  corner message; (c) leave the saved number until the next karma change, which would then
+  cut it and show as karma lost. Until you rule, (a) stays
   ([crime-karma §4](spec-notes/crime-karma.md)).
 - **Chinese and other multi-byte game text, and a bundled font (#1443 step 4).** [design,
   #1443] NVForever's own words have a Simplified Chinese file (`lang/zh.toml`) and the
@@ -628,7 +673,8 @@ the bullet and note the ruling in the spec it links to.
 - **A script jumping the clock (#2353).** [design, #2353] A script's GameHour write of more
   than `SCRIPT_HOUR_JUMP` (1 game hour) is handled like the end of a wait: everyone chooses
   its package at once, residents out of sight are put at their new place, those in view
-  walk. The original's handling is unknown (observer check 132); a smaller threshold would
+  walk. The original does the same for actors out of sight [observed: p71a, #9141]; in view
+  is unknown (observer check 132), and so is its threshold; a smaller one would
   catch shorter jumps, a larger one fewer. ([packages §9](spec-notes/packages.md))
 - **Drinking from water holds nothing (#2349).** [design, #2349] Drinking from a sink or
   pump now plays the tree's drinking idle (first or third person), but the player keeps
@@ -1122,6 +1168,9 @@ the bullet and note the ruling in the spec it links to.
   and every later one, until someone tests. (2) Players on FSR: two such runs lasted hours with
   the blend on (#9542), and they lose it as well unless they set the key. (3) The key: it is the
   ray-traced rows' `rt-ignore-known-crash`, so on a Radeon 780M it admits both.
+  (4) Surface weather (#8632), left out of the shaders under the same rule: its loss was seen on
+  an RX 9070 XT alone, so the rule could name that card only. (5) Subsurface scattering in a
+  multisampled view (#9948), the same: seen on that card alone.
   [graphics-enhanced](design/graphics-enhanced.md) §3.14 "The known-crash rule".
 
 - **Quick Loot on a scripted body: its OnActivate block runs at the first take, once per
@@ -1137,15 +1186,16 @@ the bullet and note the ruling in the spec it links to.
 
 - **An actor whose direct way is cut walks any distance round (#9535).** [design, #9535] In
   Tale of Two Wastelands a quest actor set out on 208,000 units for a place 10,800 away.
-  What cuts his direct way is a vertibird that comes and goes, 0x0A07FC3B [observed: fnvtool nav path, 2026-12-24]. Nothing refuses such a walk today;
-  the log now names what cuts the direct way. *Rule otherwise
+  That case is settled: the walk was the wrong one, taken because parked vertibirds cut the
+  ground of the right one by their rotor tips; they now cut by their solid parts that stand on
+  the ground ([navmesh.md §4c](spec-notes/navmesh.md)). Nothing refuses a walk like it today;
+  the log names what cuts the direct way. *Rule otherwise
   on:* where an obstacle that comes and goes, or a closed door, cuts a direct way at most a
   quarter as long, the actor goes up to it and waits there until it opens, then goes on. Its
   effect on ordinary travel: none where nothing of that kind is on the direct way, so long
   walks round mountains, rivers and walls stay; but an actor would then wait for ever at an
-  obstacle no script ever takes away, where today it arrives late. Not known: whether a
-  script takes this vertibird away while he would wait. Recommended: check that before
-  ruling. [navmesh](design/navmesh.md) §3.
+  obstacle no script ever takes away, where today it arrives late. Recommended: leave it as
+  it is until another case turns up. [navmesh](design/navmesh.md) §3.
 
 - **A quest target on another map: its marker stands at the door out (#9772).** [design,
   #9772] With a Mojave quest looked at from Zion, the original's World Map puts the marker
@@ -1237,11 +1287,16 @@ by runtime-compiled queries (tools/capture/jip_probes.py), results in the jip-* 
 - **xNVSE choices made while you were away (branch claude/ext-compiler, 2026-10-26).**
   *Check* any you would rather have differently:
   - The base-form setters (SetWeapon…, SetWeight, SetBaseItemValue, SetName …) change
-    what the getters read for the session only. Combat, the menus and saves keep the
-    record's values. Whether the original saves them was not observed.
+    what the getters read for the session only; saves keep the record's values. The weapon
+    stats among them reach combat and the Pip-Boy's weapon card since #2272
+    (docs/spec-notes/weapon-stat-bridge.md). Whether the original saves them was not
+    observed.
   - DisableKey/DisableControl hide a key from the player's controls (the engine's
     ControlInput) and from IsKeyPressed. GetControl of an unbound control gives 255
     (the INI's "none"). Neither is observed.
+  - Armour's DT, DR, full health and slots set by scripts reach combat, the Pip-Boy and the
+    repair menu, for the session only (docs/spec-notes/armor-stat-bridge.md, #2272), unlike
+    what the first entry of this list says of the other setters.
   - The delayed calls count game seconds, which stop while a menu is open, so a
     CallAfterSeconds with runWhen 1 does not count down in a menu. The page says
     the time counts there too.
@@ -1307,21 +1362,52 @@ NVForever's own compiler. Hooks for ESP scripts are a third option.
 
 ## Code mods: what moving NVForever's own content needs from you (2026-12-23)
 
-Asked under #6538 Part 2 (your ruling of 2026-12-22, #9668). Nothing below is built.
+Asked under #6538 Part 2 (your ruling of 2026-12-22, #9668).
 
-- **How the first-party mod ships and starts (#6540, step 3).** Proposed: its files are
-  built into the game and written to the home's `codemods` folder at start, it is on
-  with its permissions accepted without the prompt, and the launcher and the Code Mods
-  page list it and turn it off like any mod. Rule otherwise (a folder in the release
-  archive, or the prompt shown once) and the step changes shape, not size.
+- **Ruled 2026-12-23 (owner, in session): the co-op perks leave the engine like the
+  minigames and extras.** Healing Hands and Quack Surgeon become a code mod in the
+  official source (`LootJunkieAzza/NVForever-Codemods`), installed and turned on by the
+  player; nothing is built into the game and co-op does not rely on them. This replaces
+  #6540's "ships with NVForever and is on by default" and the 2026-12-07 note that the
+  two perks' bonuses stay inside the engine's revive: the engine's revive is a plain
+  Stimpak revive, and what the perks add is the mod's to do.
+- **Ruled 2026-12-23 (owner, in session): one code mod for all of it.** The perks, the
+  minigames and the extras (#6538 Part 2's rows) go into a single code mod in the
+  official source, the perks first and each other row as its API lands; a row is a
+  switch in that mod's settings, so one can be off without the others.
+- **Decided in the session without you (2026-12-23); rule otherwise and they change:**
+  - *The mod's licence is GPL-3.0-or-later*, as NVForever's, because its rules, words
+    and translations came out of the engine (it had been MIT OR Apache-2.0, copied from
+    the `hello` example).
+  - *The engine keeps its two co-op perks and its four premade characters for now*
+    (#9750, #9755): they go when the mod can be installed
+    (LootJunkieAzza/NVForever-Codemods#8). Until then what a mod registers comes beside
+    them; a premade with the name of one of the four stands in its place. Once they go,
+    split screen's player 2 has only "Current character" with no mod registering any.
+  - *The engine's own campfire code is not taken out yet* (#9732): the mod's part has
+    not been run in a game, and the smoke scenario `campfire-light-vanilla` also checks
+    created lights and flames, so it has to be reworked with game data first.
+  - *A mod's language files live under its `assets/lang/`* (#9754), so that no
+    packaging tool had to change.
+  - *Registered perks are not told to the other co-op players* (#6540): the ids are
+    numbers each PC hands out by itself, so the same number can be another perk there.
+    A mod's perk counts for its own player, and the host's checks of a guest's perks do
+    not see it. Sending them by (mod id, key), with a co-op feature number of its own,
+    is a later change.
 - **New API areas the other rows need** (AGENTS.md: a new capability domain needs your
-  word). A prompt with a second action beside the original one (campfire, #9732); the
-  cursor's position and models from the game's files as light visuals and hand props
-  (darts, pool, fillet, #9733); created references under a key that is the same on
-  every co-op machine, the player knocked out, an NPC seated on a given chair (arm
-  wrestling, drinking contest, #7405); where grass grows, the grass burn map and an
-  explosion event (grass fires, #9734); premade characters handed over as data
-  (#9735). Say which of these you want built and each gets its design first.
+  word). The cursor's position and models from the game's files as light visuals and hand
+  props (darts, pool, fillet, #9733); created references under a key that is the same on
+  every co-op machine, an NPC seated on a given chair (arm wrestling, drinking contest,
+  #7405); where grass grows, the grass burn map and an explosion event (grass fires,
+  #9734). Say which of these you want built and each gets its design first.
+- **Built on the 0.4 line under permissions a mod already has; say if one should go or
+  needs a permission of its own.** You ruled on the co-op revive (`game.write` for the
+  item) and the second action (`input.bind`). Decided without you: laying an actor or the
+  player down and holding it there (`actor-control-v04`, `game.write`), premade
+  characters for split screen (`split-premades-v04`, `content.define`), two reads of the
+  world (`world-read-v04`, `game.read`), the screen's size (`screen-v04`, `ui.overlay`)
+  and a mod's own language files (`lang-v04`, no permission). A hold is in no save, so a
+  save never keeps the player lying for a mod that is gone.
 
 ## Launcher: the mod list on the game's command line (2026-12-10)
 

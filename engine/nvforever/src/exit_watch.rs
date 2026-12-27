@@ -59,6 +59,9 @@ pub fn words(code: u32) -> &'static str {
         // ended from outside, #5829].
         1067 => "process aborted (Windows 1067)",
         0xC000_0005 => "access violation",
+        // STATUS_IN_PAGE_ERROR: a page of a mapped file (the program, a DLL, an archive) could
+        // not be read when it was needed (#9936).
+        crate::crash::IN_PAGE_ERROR => crate::crash::IN_PAGE_WORDS,
         0xC000_0017 => "no memory",
         0xC000_001D => "illegal instruction",
         0xC000_0094 => "integer division by zero",
@@ -278,6 +281,13 @@ mod tests {
         assert_eq!(line(-1i32 as u32), line(0xFFFF_FFFF), "-1 as the u32 GetExitCodeProcess gives");
         let log = format!("20261201-182200  INFO nvforever: sky\n\n20261201-182201  WARN nvforever::exit_watch: {}\n", line(1067));
         assert_eq!(said(&log), Some("1067 (process aborted (Windows 1067))"));
+    }
+
+    /// #9936: a player's 0.10.2 run ended with this code, no dump and no name for it.
+    #[test]
+    fn a_page_that_could_not_be_read_is_named() {
+        assert_eq!(line(0xC000_0006), "run log: the process ended with exit code 0xC0000006 (a file could not be read back from the disk; check the drive the game and its data are on)");
+        assert!(said(&line(0xC000_0006)).is_some_and(|s| s.starts_with("0xC0000006 (a file could not be read back")));
     }
 
     #[test]

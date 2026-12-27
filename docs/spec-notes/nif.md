@@ -318,7 +318,9 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   weapons); 63 of them have no sequence. The world renderer plays a placed object's
   `Idle` sequence in a loop from load [hypothesis: consistent with waving flags and
   circling vultures in game] and draws skinned shapes without a sequence in their bind
-  pose. Morph controllers are not evaluated yet.
+  pose, except on a reference posed from its `XRGD` (dead-on-spawn.md §5), whose skinned
+  shapes are skinned once from the posed bone nodes by the skin rule above (gory corpse
+  parts, teddy bears, mops; issue #8961) [design]. Morph controllers are not evaluated yet.
 
   Windmills name their only sequence `SpecialIdle` [observed]:
   `clutter\farm\windmill*.nif` (looping 17.3 s or 20 s: the blades rock by up to
@@ -453,8 +455,15 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   from three other sides the hatch shows where it should; two lanterns of the Gomorrah (`spherelight.nif`, `moroccanlanternorange.nif`) hide
   their own far side and the antique Mr Handy's saw blades do not cover their hubs [observed, captured 2026-11-25, the pictures private].
   That the original writes depth there is a [hypothesis]. The game's renderer draws a placed shape of that kind (blended, lit, ZBuffer_Write,
-  nine tenths of its texture's texels solid, no environment map) a second time as its solid core, which
+  three quarters or more of its texture's texels solid, no environment map) a second time as its solid core, which
   holds the depth [engineering choice; docs/design/volumetric-medium.md, "Solid cores of blended shapes"].
+  The line was nine tenths until #8960: the Marigold Station mutagen tank (Fallout3.esm, TTW; REFR 0002E2B9,
+  `clutter\questitems\ms04mutagentank01.nif`, one shape `Mutagen01:0` holding box, frame, inner panels and glass tubes:
+  flags 4333, threshold 0, shader_flags_2 1, material alpha 1, no environment map) has an atlas with a glass pane,
+  `MS04Mutagen01.dds`, 87.9 % of its texels at 250 or above; it had its core only under the light in the air, so
+  indoors its far faces and inner panels painted over its near face from one side [observed: player report on 0.10.0,
+  `fnvtool nif decode` and the texture's counts as the issue gives them]. Whether the original shows it solid from
+  every side: observer check 8960-mutagen-tank-from-every-side.
   The same kind of shape with a plain environment map (not a window's) writes its depth in the main pass
   while it blends, as hair does, wherever it is drawn, an actor's hands and first person included, where no core is made
   (`nif_spawn::blend_writes_depth`, #6174): fragments below alpha 0.05 are dropped (`BLEND_DEPTH_CUT`), the rest
@@ -563,6 +572,30 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   `pbr_input_from_standard_material` fills the emissive light in only for lit materials
   [observed: bevy_pbr 0.19 `pbr_fragment.wgsl`], so an unlit shape's stayed black. The
   shader now reads the material's emissive light for unlit shapes itself.
+- **Missing textures** (2026-12-27, #9218). A mod's model can name a texture that is in no
+  archive or folder. [observed: player report R-8XV32ZCA] a mod's `ashpile01.nif` names
+  four that did not load (the pile's diffuse, normal and glow map, and the smoke's own
+  texture), and the pile was a flat glowing patch under a white puff. For what has been
+  measured, the original shows a missing texture as white with full alpha, and the
+  material's own colour, alpha and blending still apply; ours does the same:
+  - **a glow map** (slot 2): the whole surface glows by its emissive colour [observed: the
+    original, `p94b_missing_glow_map_9218`, `p94a_missing_glow_map_9218`]. The heated Cosmic
+    Knife (`NVDLC01WeapSpaceAgeKnifeHeated`), whose glow map is in no archive, glows all
+    over in a black room, its surface texture's pattern still showing;
+  - **an effect shape's own texture** (BSShaderNoLightingProperty): a solid patch with hard
+    edges [observed: the original, `p96a_missing_effect_texture_9218`, two blended shapes:
+    the window cover of `dlc05spacewindowcover01.nif` and the rays of Dead Money's
+    fireworks]. An additive one, the laser detonator's (`p94b_missing_glow_map_9218`),
+    agrees, matched to its shape by place and colour only;
+  - **a particle system's texture**: ours is white too [hypothesis: as the effect shapes; a
+    run on the Dead Money fireworks, `p96b_missing_particle_texture_9218`, could not settle
+    it]; observer check
+    [9218-missing-textures](../handoff/observer-checks/9218-missing-textures.md);
+  - **a lit shape's diffuse**: ours is white under the scene's light [hypothesis: as the
+    others] (distant terrain has its own fallback colour, world.md §7).
+  A pile whose textures are all missing is therefore a white, glowing patch in the original
+  too, as far as its material has an emissive colour [hypothesis: from the rules above, not
+  seen]. What helps such a player is finding the textures.
 - **Unlit shapes that are pictures, and cut-out signs** (2026-11-06, #1540).
   [observed: the original and NVForever compared at matching 1280×720
   views, private jobs `ov_strip_n`, `ov_strip_d`, `ui_talk_house`]: House's screen and
@@ -867,6 +900,17 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   display-value sum ("Additive blend"): the card adds display 0.34 at the bowl on a wall
   darker than the original's (owner's choice), so the wash is strong near the bowl. An
   observer frame of the corridor would settle its strength (observer-checks.md 201).
+  - **The step at the outline** (#9699) was not the data's. In the Vikki and Vance casino
+    `NeoclassicalSconceFreelyplaced:9`, built the same way, added 8.6 grey levels 2 pixels
+    inside its outline, 18 at 8 and 100 at 140, where its colours fall evenly to black
+    [observed: NVForever frames with and without the lamp, 2026-12-24]. The vertex colours
+    were made linear by the sRGB transfer, which is a straight line near black, and
+    `add_display` took them back by the power 1/2.2: a stored 1.1 levels came back as 6.6,
+    4.2 as 12.3 and 74 as 75, which times about 1.4 (the picture's own grade) are the levels
+    measured. An additive shape's vertex colours are now made linear by the power 2.2, so
+    the sum adds what is stored [engineering choice: one curve there and back]. Textures are
+    still decoded by the sRGB transfer (the graphics card's), so a dark texel of an additive
+    shape still adds a little more than it stores; particles' colours too.
 - **Alpha blend of unlit shapes** (SRC_ALPHA / INV_SRC_ALPHA on a
   BSShaderNoLightingProperty shape: smoke and mist sheets, dust, and every particle
   system, which `nvf_assets::particles` draws with the same material). The blend is
@@ -897,6 +941,43 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   changed; every other lit alpha blend, glass and not glass alone, since #5910 (next
   entry). Open: no frame
   was measured against the game's yet.
+
+  **A particle system's squares lie on one another**, and √alpha was fitted for one sheet
+  (#10052). In display values a stack of n layers of one colour comes to colour × (1 − (1 −
+  alpha)^n) + what is behind × (1 − alpha)^n, so a deep stack comes to the colour itself;
+  with √alpha on every layer it comes to colour × √alpha, about a third of the linear
+  colour at alpha 0.1. No factor on the colour alone mends it: in linear light the share of
+  the frame that a layer hides, as seen, also depends on how bright the layer is (a cover
+  of 0.25 reads as 0.20 for display 20 of 255 and as 0.57 for display 100, over a textured
+  ground of display 60).
+
+  So a square of a blended system reads the opaque frame behind it, as an additive shape
+  does, and takes the colour and the alpha with which n such squares in linear light come
+  to what the display-value blend of n squares comes to (`nif_material.wesl`
+  `stacked_blend`, CPU mirror `nif_material::stacked_blend`) [design; no fitted number].
+  Root mean square error against the display-value blend, over the grid above: none for
+  greys with n right, 0.02 or less with n wrong by a factor of two; √alpha comes to 0.22 for
+  32 layers at alpha 0.1. Squares beyond the depth at which less than one display step
+  (1/255) of the frame is left are not counted: with n far too high (REPCONN's rocket smoke
+  was taken for about 700 deep, the emitter's own movement not being in the estimate) that
+  share was lost in 32-bit floats and the smoke drew as solid lumps. With it, 4 layers
+  taken for 400 come within 0.04 (root mean square). The frame read holds opaque surfaces only, so other smoke or
+  water behind the system is not in it. Additive systems and single sheets (mist, smoke
+  wisps) are not touched.
+
+  n is estimated once, as the file is read (`ParticleSystemDef::squares_deep`; its negative
+  is `NifSurface::emissive_rule` z) [design]: 48 particles of evenly spread ages start and
+  move by the file's emitter, gravity and drag, and the share of each square that the
+  others cover, seen from the side, is taken times the number alive (the births of the
+  life in which the emitter gives the most, by its on/off and rate keys, at most what the
+  system holds). Each starts where the sequence that drives the emitter had moved it when
+  the particle was born, so a rocket's smoke is as deep as it lies along the rocket's way.
+  What moves the whole model is not in it (a missile's trail: the limit above holds
+  there), and a system has one depth for all its squares: `repbay.nif`'s `PCloud02` is
+  about 630 deep, as its rocket smokes on for 10 s where it is parked out of sight. The log
+  says it per file: the middle system's depth, the deepest and its name. How much the
+  smoke hides:
+  particles.md §2 "Alpha counted twice".
 - **Alpha blend of lit glass** (#5910, player report: the Prospector Saloon's drinking
   glasses and a "broken pane" read milky). The glasses on the bar are `DrinkingGlass02`
   (`clutter\junk\drinkingglass01.nif`, e.g. 0x00107CBF) [observed: `fnvtool world refs`]:
@@ -1754,8 +1835,11 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
     sense if it shows; an observer frame of the window from both sides would settle it:
     observer-checks.md 249].
     The reflection does not depend on the lights, so the pane shows from its dark side
-    too. Since #6255 this holds for blended window shapes only; an opaque one is scaled
-    by the scene light ("Environment maps on other shapes", Light).
+    too. Since #6255 this held for blended window shapes only (an opaque one is scaled by
+    the scene light), and since #8583 a blended one is scaled by the scene light too
+    ("Environment maps on other shapes", Light). The scene light is the cell's, not the
+    side's, so the pane still shows from its dark side, as bright as the room's light
+    allows.
   - Cube axes (window shapes; the others since #4392: next entry): the game is Z-up; a cube map's faces are laid out for a Y-up lookup (+Y
     the third face). The lookup direction is the game-space reflection (x, y, z) taken as
     (x, z, y) [hypothesis: unverified against the original; on a blurry 32-texel cube it
@@ -1781,7 +1865,7 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
     [observed: player report R-VTCKUKA4 (AMD, RADV on Linux), and the same picture on an
     NVIDIA card in NVForever's frame at the reporter's spot, smoke `glass-vault22-oxygen`].
     With the reflection off (`NVF_PLAY_DEBUG_ENV_STRENGTH=0`) the pane was clean. Scaled
-    by the scene light (`NVF_PLAY_DEBUG_ENV_LIGHT_WINDOW=scene`) the blotches only dimmed.
+    by the scene light (then a trial setting, the default since #8997) the blotches only dimmed.
     Read at the interpolated normal (`NVF_PLAY_DEBUG_ENV_NORMAL_WINDOW=vertex`), the pane
     showed a smooth sheen over its grime [observed: the same frames]. So window shapes now
     read the cube at the interpolated normal by default, as the other shapes have since
@@ -1979,8 +2063,21 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
     and directional colours × the directional fade. Point lights are not in L (no evidence
     either way). L follows the sun light's fade near the horizon, so for a few degrees of
     sun height around sunrise and sunset the reflection dips towards the ambient part
-    alone, as the lit surfaces do. Blended window shapes (glass) keep #2462's unscaled
-    term by default (`NVF_PLAY_DEBUG_ENV_LIGHT_WINDOW=scene` scales them too). A shape
+    alone, as the lit surfaces do. Blended window shapes (glass, the beer bottle) take L
+    too since #8583 (`NVF_PLAY_DEBUG_ENV_LIGHT_WINDOW` decides them; `off` is #2462's
+    unscaled term) [hypothesis, #8583: unscaled, the blended `clutter\food\beerbottle01.nif`
+    (one shape, shader flags 0x82200181 with bits 7 and 21, NiAlphaProperty 4333 (blend),
+    slot 4 `textures\effects\Bronze_e.dds`, `environment_map_scale` 0.8, black emissive
+    colour; the most used model with the window flag, 314 references) drew a flat bright
+    bronze in a dim interior (cell 0x00106185, reference 0x00108746, report R-MSLDNBHZ),
+    and the Camp McCarran escalator glass (`nv_mccarran_terminalint02_esc1.nif`, `esc2.nif`,
+    shape `Escelator0x:12`, flags 0x82200089, NiAlphaProperty 4333, `ShinyBright_e.dds` at
+    1.0, in `CampMCTermInt02`) a bright flat sheet over the whole panel [observed: player
+    reports and `fnvtool nif decode`, issue #8583]. L is the cell's light whichever side a
+    pane is seen from, so #2462's pane still shows from its dark side. The received-light
+    and Fresnel weight of the shapes without the flag (`nif_material.wesl`, [design]) stay
+    off for window shapes. The original indoors is not captured: observer check
+    `docs/handoff/observer-checks/8583-blended-window-envmap-light.md`]. A shape
     with the window flag that is drawn opaque or alpha-tested takes L like the shapes
     without the flag (`EnvAids::light_for`; `NVF_PLAY_DEBUG_ENV_LIGHT` decides it)
     [hypothesis, #6255: #2462's reason for the unscaled term, a bright reflection on a

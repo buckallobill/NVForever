@@ -122,9 +122,36 @@
 //! M late pulls in the last X s (…in all)`), and the exit summary gives the totals; so a
 //! player report's log and warning counts show them without flooding ([`GlitchLog`]).
 //! cpal 0.17 reports underruns from ALSA and JACK only, not WASAPI [observed: cpal 0.17.3
-//! source]: on Windows only the late pulls can show them. The buffer size is rodio's
-//! (about 50 ms, `DeviceSinkBuilder::from_device`) [observed: rodio 0.22.2 source]; it is
-//! left as it is until a report shows underruns.
+//! source]: on Windows only the late pulls can show them, and on ALSA the late pulls are
+//! left out ([`late_limit`], #8618). The buffer size is rodio's (about 50 ms,
+//! `DeviceSinkBuilder::from_device`) [observed: rodio 0.22.2 source], but for ALSA's.
+//!
+//! **The buffer on Linux (ALSA)** (#8618): twice rodio's, [`alsa_frames`]; 4096 frames
+//! (92.9 ms) at 44.1 kHz where rodio asks for 2048 (46.4 ms).
+//! - What a size means there: cpal takes it as the *period* (one callback's frames) and
+//!   asks for a ring of two of them; the callback runs once a period is free [observed:
+//!   cpal 0.17.3 source, `set_hw_params_from_format`, `set_sw_params_from_format`]. So the
+//!   frames in the opened line are half of what the device holds.
+//! - Through PipeWire, the default device of SteamOS and most desktops, the ring empties in
+//!   steps of its quantum, 2048 frames at 48 kHz (42.7 ms) for each size tried, so the
+//!   callbacks come whole quanta apart: 43 or 85 ms with 2048 frames, 85 or 128 ms with
+//!   4096 [observed: PipeWire 1.0.5 with a null sink, cpal 0.17.3, 2026-12-22]. With 2048
+//!   frames that is 580 to 600 gaps longer than a period in 300 s with nothing wrong and
+//!   nothing lost, the "late pulls" of the reports (571 to 575 in 300 s, #8618).
+//! - What a stall may last: a callback that came on time leaves whole quanta to spare, one
+//!   with 2048 or 3072 frames, two with 4096. Held up on purpose about 19 times a run,
+//!   2048 frames ran short once at 40 ms and every time at 50, 3072 never at 40 and 8
+//!   times at 50, 4096 never up to 80 and every time at 90 [observed: the same runs; ALSA
+//!   reported them]. So 4096 is the least power of two that lets every stall last longer
+//!   [design]. How long the players' stalls are is not known [hypothesis: many are under
+//!   85 ms].
+//! - What it costs: a sound is heard 70 ms later on average, 93 ms at most (from 92 to
+//!   162 ms between its start and the null sink [observed: the same runs, the delay ALSA
+//!   reports]). [`AudioOut::added_delay`] tells it to the mouths, which follow the voice by
+//!   the clock (nvforever `lips.rs`), and [`AudioOut::start_grid`] the period to the menus'
+//!   hover gap (`crate::ui_sounds`): sounds started within one period start together.
+//! - A device that does not take the size, by its own range or by refusing it, is opened
+//!   with rodio's as before ([`larger_or_default`]).
 //!
 //! Test aids (no effect unless set):
 //! - `NVF_PLAY_TEST_AUDIO_REOPEN=<seconds>[,...]` drops the device and opens the default
@@ -713,6 +740,18 @@ impl AudioOut {
         let _ = self.watcher.send(Command::Reopen(why));
     }
 
+    /// How far apart the open device takes sound: sounds started within it start on the
+    /// same sample. Known on ALSA only; zero elsewhere (#8618).
+    pub fn start_grid(&self) -> Duration {
+        Duration::from_micros(self.stats.grid_us.load(Ordering::Relaxed))
+    }
+
+    /// How much later than with rodio's buffer a sound is heard, on average: zero but on
+    /// ALSA with the larger buffer (module notes, #8618).
+    pub fn added_delay(&self) -> Duration {
+        Duration::from_micros(self.stats.added_us.load(Ordering::Relaxed))
+    }
+
     /// The run-long mixer, its categories' mixers and the bus, with no watcher thread
     /// started (the plugin starts one; the tests pull the bus themselves).
     fn new(volumes: &SoundVolumes) -> (AudioOut, std::sync::mpsc::Receiver<Command>) {
@@ -880,8 +919,12 @@ struct Stats {
     /// Underruns the open stream reported (`StreamError::BufferUnderrun`; #7598).
     underruns: AtomicU64,
     /// Late pulls: the device's tap waited longer than the device's buffer lasts between
-    /// two pulls ([`LateWatch`]; #7598).
+    /// two pulls ([`LateWatch`]; #7598). None on ALSA ([`late_limit`]).
     late: AtomicU64,
+    /// [`AudioOut::start_grid`] and [`AudioOut::added_delay`] of the open device, in
+    /// microseconds; 0 but on ALSA (#8618).
+    grid_us: AtomicU64,
+    added_us: AtomicU64,
 }
 
 impl Stats {
@@ -1688,10 +1731,11 @@ impl Tap {
 /// Late pulls of the device's tap (#7598) [design]: the device asks for sound while it
 /// still holds at most one buffer of it, so a gap between two pulls longer than the
 /// buffer lasts means it ran out in between [hypothesis: holds for a stream that fills
-/// its whole buffer, as cpal's WASAPI and ALSA streams do]. Counted where the backend
-/// reports no underruns of its own: cpal 0.17 reports them on ALSA and JACK only, not
-/// on WASAPI [observed: cpal 0.17.3 source, `StreamError::BufferUnderrun` sent only from
-/// `host/alsa` and `host/jack`]. A stream whose buffer size is not known is not watched.
+/// its whole buffer, as cpal's WASAPI streams do; ALSA's do not, [`late_limit`]]. Counted
+/// where the backend reports no underruns of its own: cpal 0.17 reports them on ALSA and
+/// JACK only, not on WASAPI [observed: cpal 0.17.3 source, `StreamError::BufferUnderrun`
+/// sent only from `host/alsa` and `host/jack`]. A stream whose buffer size is not known is
+/// not watched.
 struct LateWatch {
     limit: Option<Duration>,
     last: Option<Instant>,
@@ -1766,6 +1810,58 @@ fn device_name(device: &rodio::cpal::Device) -> String {
     device.description().map(|d| d.name().to_string()).unwrap_or_else(|_| "an unnamed device".into())
 }
 
+/// The longest gap between two pulls that is no late pull, for a stream asked for a buffer
+/// that lasts `buffer`; `None` leaves the watch out: on ALSA the size asked for is half of
+/// what the device holds and about the usual time between two callbacks, so the count was
+/// of ordinary callbacks, and ALSA reports its underruns itself (module notes, #8618).
+fn late_limit(alsa: bool, buffer: Option<Duration>) -> Option<Duration> {
+    buffer.filter(|_| !alsa)
+}
+
+/// Whether the sound goes out through ALSA (Linux; PipeWire and PulseAudio behind it).
+#[cfg(target_os = "linux")]
+fn on_alsa(host: &rodio::cpal::Host) -> bool {
+    host.id() == rodio::cpal::HostId::Alsa
+}
+
+#[cfg(not(target_os = "linux"))]
+fn on_alsa(_: &rodio::cpal::Host) -> bool {
+    false
+}
+
+/// The frames to ask ALSA for at `rate`: the power of two nearest to 100 ms, twice what
+/// rodio asks for (module notes, #8618) [design]. `None` keeps rodio's: the device's ring,
+/// two of them, cannot be that long, or the size is outside its range.
+fn alsa_frames(rate: u32, range: &rodio::cpal::SupportedBufferSize) -> Option<u32> {
+    let aim = (rate / 10).max(1);
+    let up = aim.next_power_of_two();
+    let down = (up / 2).max(1);
+    let frames = if aim - down <= up - aim { down } else { up };
+    match range {
+        rodio::cpal::SupportedBufferSize::Range { min, max } => (frames >= *min && frames <= *max / 2).then_some(frames),
+        rodio::cpal::SupportedBufferSize::Unknown => Some(frames),
+    }
+}
+
+/// How much later on average a sound is heard with the larger buffer of `lasts`, against
+/// rodio's of half that: it waits half a period for the callback and then for the period
+/// still queued, so 1.5 times the difference (module notes: 69.7 ms, measured as 69.8).
+fn added_delay(lasts: Duration) -> Duration {
+    lasts.mul_f64(0.75)
+}
+
+/// Opens with the `larger` buffer if there is one to try, else or if that fails with the
+/// default (`None`). With what opened: the larger size's error, had it been refused. Both
+/// failing gives the default's error, as if it alone had been tried.
+fn larger_or_default<T, E>(larger: Option<u32>, mut open: impl FnMut(Option<u32>) -> Result<T, E>) -> Result<(T, Option<E>), E> {
+    let refused = match larger.map(|frames| open(Some(frames))) {
+        Some(Ok(opened)) => return Ok((opened, None)),
+        Some(Err(e)) => Some(e),
+        None => None,
+    };
+    open(None).map(|opened| (opened, refused))
+}
+
 /// Opens the default output device, else the first other one that opens, and taps the mixer
 /// (muted with [`MUTE_AID`]: [`Tap`]).
 /// `generation` tags the stream's errors (#8573).
@@ -1776,25 +1872,33 @@ fn open(shared: &Arc<Mutex<MixBus>>, tx: &Sender<Command>, stats: &Arc<Stats>, m
     if let Ok(all) = host.output_devices() {
         candidates.extend(all.filter(|d| d.id().ok() != default || default.is_none()));
     }
+    let alsa = on_alsa(&host);
     let mut first_err = None;
     for device in candidates {
         let name = device_name(&device);
-        let tx = tx.clone();
-        let counts = stats.clone();
-        let mut errors = StreamErrors::new(generation);
-        let opened = DeviceSinkBuilder::from_device(device).and_then(|b| {
-            b.with_error_callback(move |e: rodio::cpal::StreamError| {
-                if stream_error_action(&e) == StreamErrorAction::Count {
-                    counts.underruns.fetch_add(1, Ordering::Relaxed);
-                }
-                if let Some(command) = errors.tell(&e) {
-                    let _ = tx.send(command);
-                }
+        let larger = if alsa { device.default_output_config().ok().and_then(|c| alsa_frames(c.sample_rate(), c.buffer_size())) } else { None };
+        let opened = larger_or_default(larger, |frames| {
+            let tx = tx.clone();
+            let counts = stats.clone();
+            let mut errors = StreamErrors::new(generation);
+            DeviceSinkBuilder::from_device(device.clone()).and_then(|b| {
+                let b = match frames {
+                    Some(frames) => b.with_buffer_size(rodio::cpal::BufferSize::Fixed(frames)),
+                    None => b,
+                };
+                b.with_error_callback(move |e: rodio::cpal::StreamError| {
+                    if stream_error_action(&e) == StreamErrorAction::Count {
+                        counts.underruns.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if let Some(command) = errors.tell(&e) {
+                        let _ = tx.send(command);
+                    }
+                })
+                .open_stream()
             })
-            .open_stream()
         });
         match opened {
-            Ok(mut sink) => {
+            Ok((mut sink, refused)) => {
                 sink.log_on_drop(false);
                 let config = sink.config();
                 let buffer = match config.buffer_size() {
@@ -1803,7 +1907,13 @@ fn open(shared: &Arc<Mutex<MixBus>>, tx: &Sender<Command>, stats: &Arc<Stats>, m
                 };
                 let lasts = buffer.map(|f| Duration::from_secs_f64(f as f64 / config.sample_rate().get() as f64));
                 info!("audio output: opened {name} ({} Hz, {} ch, {})", config.sample_rate(), config.channel_count(), buffer_text(buffer, lasts));
-                sink.mixer().add(Tap::new(shared.clone(), stats.clone(), muted, lasts));
+                if let (Some(frames), Some(e)) = (larger, &refused) {
+                    info!("audio output: {name} refused a buffer of {frames} frames ({e}); opened with the default size");
+                }
+                let us = |d: Duration| d.as_micros() as u64;
+                stats.grid_us.store(lasts.filter(|_| alsa).map_or(0, us), Ordering::Relaxed);
+                stats.added_us.store(lasts.filter(|_| larger.is_some() && refused.is_none()).map_or(0, |d| us(added_delay(d))), Ordering::Relaxed);
+                sink.mixer().add(Tap::new(shared.clone(), stats.clone(), muted, late_limit(alsa, lasts)));
                 stats.opens.fetch_add(1, Ordering::Relaxed);
                 stats.frames_at_open.store(stats.frames.load(Ordering::Relaxed), Ordering::Relaxed);
                 return Ok(sink);
@@ -2152,6 +2262,80 @@ mod tests {
         let mut unknown = LateWatch::new(None);
         assert!(!unknown.pull(t0));
         assert!(!unknown.pull(t0 + Duration::from_secs(5)));
+    }
+
+    /// #8618: twice rodio's size on ALSA, within the device's range and with room for the
+    /// two periods cpal asks for; else rodio's.
+    #[test]
+    fn alsa_is_asked_for_twice_rodios_buffer_where_it_fits() {
+        use super::alsa_frames;
+        use rodio::cpal::SupportedBufferSize::{Range, Unknown};
+        // PipeWire's ALSA device: 1 to 4194304 frames.
+        let pipewire = Range { min: 1, max: 4_194_304 };
+        assert_eq!(alsa_frames(44_100, &pipewire), Some(4096), "rodio: 2048");
+        assert_eq!(alsa_frames(48_000, &pipewire), Some(4096), "rodio: 2048");
+        assert_eq!(alsa_frames(96_000, &pipewire), Some(8192), "rodio: 4096");
+        assert_eq!(alsa_frames(192_000, &pipewire), Some(16_384), "rodio: 8192");
+        assert_eq!(alsa_frames(48_000, &Unknown), Some(4096));
+        assert_eq!(alsa_frames(48_000, &Range { min: 64, max: 8192 }), Some(4096), "two periods just fit");
+        assert_eq!(alsa_frames(48_000, &Range { min: 64, max: 8191 }), None, "two periods do not fit");
+        assert_eq!(alsa_frames(48_000, &Range { min: 8192, max: 65_536 }), None, "below the range");
+        for rate in [0, 1, 10, 8000] {
+            assert!(alsa_frames(rate, &Unknown).is_some_and(|f| f > 0), "{rate} Hz: never an empty buffer");
+        }
+    }
+
+    /// #8618: a refused larger buffer is followed by the default's, once; a device that
+    /// opens with neither gives the default's error, so a lost device is retried as before.
+    #[test]
+    fn a_refused_buffer_falls_back_to_the_default() {
+        use super::larger_or_default;
+        let run = |larger: Option<u32>, takes: &[Option<u32>]| {
+            let mut tried = Vec::new();
+            let got = larger_or_default(larger, |f| {
+                tried.push(f);
+                if takes.contains(&f) { Ok(f) } else { Err(format!("no {f:?}")) }
+            });
+            (got, tried)
+        };
+        assert_eq!(run(Some(4096), &[Some(4096), None]), (Ok((Some(4096), None)), vec![Some(4096)]));
+        assert_eq!(run(Some(4096), &[None]), (Ok((None, Some("no Some(4096)".into()))), vec![Some(4096), None]));
+        assert_eq!(run(Some(4096), &[]), (Err("no None".into()), vec![Some(4096), None]), "a lost device");
+        assert_eq!(run(None, &[None]), (Ok((None, None)), vec![None]), "Windows and macOS: the default alone");
+        assert_eq!(run(None, &[]), (Err("no None".into()), vec![None]));
+    }
+
+    /// #8618: PipeWire's ordinary callbacks, 43 and 85 ms apart with a buffer said to last
+    /// 46.4 ms, are no late pulls on ALSA; elsewhere the watch is as it was.
+    #[test]
+    fn alsas_callbacks_are_not_counted_as_late() {
+        use super::{late_limit, LateWatch};
+        use std::time::{Duration, Instant};
+        let buffer = Some(Duration::from_secs_f64(2048.0 / 44_100.0));
+        let late = |alsa: bool| {
+            let mut w = LateWatch::new(late_limit(alsa, buffer));
+            let mut now = Instant::now();
+            (0..110)
+                .filter(|i| {
+                    now += Duration::from_micros(if i % 11 == 10 { 85_333 } else { 42_667 });
+                    w.pull(now)
+                })
+                .count()
+        };
+        assert_eq!(late(true), 0, "ALSA reports its underruns itself");
+        assert_eq!(late(false), 10);
+        assert_eq!(late_limit(false, buffer), buffer);
+        assert_eq!(late_limit(false, None), None);
+    }
+
+    /// #8618: the delay the larger buffer adds, as measured (module notes).
+    #[test]
+    fn the_larger_buffer_adds_seventy_milliseconds() {
+        use std::time::Duration;
+        let ms = super::added_delay(Duration::from_secs_f64(4096.0 / 44_100.0)).as_secs_f64() * 1000.0;
+        assert!((69.0..71.0).contains(&ms), "{ms}");
+        let out = super::AudioOut::new(&super::SoundVolumes::default()).0;
+        assert_eq!((out.start_grid(), out.added_delay()), (Duration::ZERO, Duration::ZERO), "nothing until an ALSA device opens");
     }
 
     #[test]

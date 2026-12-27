@@ -25,6 +25,7 @@ path = "src/bin/nvforever.rs"
 bevy.workspace = true
 bevy_egui.workspace = true
 nvf-assets.workspace = true
+nvf-shader-types.workspace = true
 fnv-nif.workspace = true
 fnv-esm.workspace = true
 fnv-world.workspace = true
@@ -41,6 +42,7 @@ texpresso.workspace = true
 fnv-spt.workspace = true
 fnv-font.workspace = true
 nvf-play.workspace = true
+nvf-tool-kit.workspace = true
 # Split screen asks which controllers connected with no mapping (split.rs, #6303); the
 # vendored gilrs bevy_gilrs already builds (engine/vendor/README.md). Apache-2.0/MIT.
 gilrs = "0.11"
@@ -179,6 +181,7 @@ winresource = "0.1"
 [dev-dependencies]
 tempfile = "3"
 wat = "=1.263.0"
+fnv-ui.workspace = true
 # wgpu's no-op backend: a device without a GPU for the bind group layout and view key tests
 # (rtgi_volume/tests.rs). A feature of the wgpu already in the build.
 wgpu = { version = "30", default-features = false, features = ["noop"] }

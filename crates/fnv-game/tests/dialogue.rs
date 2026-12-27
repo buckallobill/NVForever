@@ -24,6 +24,8 @@ mod sonic_emitter_scene;
 mod chosen_topic_chain;
 #[path = "dialogue/pilot_voice.rs"]
 mod pilot_voice;
+#[path = "dialogue/unsaid_say_to.rs"]
+mod unsaid_say_to;
 
 const G_OUT: u32 = 0x800;
 const G_GATE: u32 = 0x801;
@@ -882,7 +884,11 @@ fn fixture() -> Fixture {
 }
 
 fn fixture_bytes(bytes: &[u8]) -> Fixture {
-    let plugins = vec![Plugin::parse(bytes, "Talk.esm".into()).unwrap()];
+    fixture_plugins(&[(bytes, "Talk.esm")])
+}
+
+fn fixture_plugins(plugins: &[(&[u8], &str)]) -> Fixture {
+    let plugins: Vec<Plugin> = plugins.iter().map(|(bytes, name)| Plugin::parse(bytes, (*name).into()).unwrap()).collect();
     let lo = LoadOrder::new(&plugins).unwrap();
     let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
@@ -1048,13 +1054,14 @@ fn a_topic_chosen_says_its_first_line_even_when_that_line_is_a_follow_up_elsewhe
 }
 
 #[test]
-fn the_higher_priority_quest_wins_and_equal_priorities_keep_the_stored_order() {
+fn the_higher_priority_quest_wins_and_a_topic_without_a_quest_list_keeps_the_stored_order() {
     let f = fixture();
     let mut g = game(&f);
     // Both A_FIRST (QA, 50) and A_HIGH (QHi, 80, stored later) qualify.
     set_global(&mut g, G_GATE, 5.0);
     assert_eq!(g.start_dialogue(actor(), None), Ok(FormId(A_HIGH)));
-    // QA and QEq have the same priority: QA's line is stored first.
+    // QA and QEq have the same priority and the topic lists no quest: QA's line is
+    // stored first.
     let mut h = game(&f);
     h.said.insert((actor(), FormId(A_FIRST)));
     assert_eq!(h.start_dialogue(actor(), None), Ok(FormId(A_LATER)));
@@ -1659,14 +1666,14 @@ fn own_lines(f: &Fixture, topic: FormId, lines: &[FormId]) -> Vec<FormId> {
 
 /// Info Index belongs to the listing quest, not the entire topic
 /// (see docs/spec-notes/dialogue.md §1.2). [design] Each shared line goes in among its
-/// listing quest's own lines; the own lines keep their stored order, so equal priorities
-/// try them as `lines_by_priority` does, and the Random pools follow that order as in a
-/// topic without shared lines (`GameData::lines_tried`).
+/// listing quest's own lines, which keep their stored order; the lines are then tried
+/// quest by quest as the topic lists them, and the Random pools follow that order as in
+/// a topic without shared lines (`GameData::lines_tried`, dialogue.md §4).
 #[test]
 fn shared_indices_place_lines_among_their_quests_own_lines_in_stored_order() {
     let line = |id, quest, flags| L {
         id, quest, flags, responses: vec![(1, "A synthetic line", 0)],
-        conds: if quest == QA { vec![gate(EQ, 0.0)] } else { vec![] }, ..L::default()
+        conds: if quest == QEQ { vec![gate(EQ, 0.0)] } else { vec![] }, ..L::default()
     };
     let listing = topic_sharing(
         0xB80, "SharedOrder", "Listing", topic_type::TOPIC, 0, 50.0,
@@ -1680,13 +1687,13 @@ fn shared_indices_place_lines_among_their_quests_own_lines_in_stored_order() {
     let topic = FormId(0xB80);
     // QA's list is B90, B94, B96, B92 and QEQ's B91, B95, B97, B93: each quest's shared
     // lines go just before its second own line.
-    let expected = [0xB90, 0xB91, 0xB94, 0xB96, 0xB92, 0xB95, 0xB97, 0xB93].map(FormId);
-    assert_eq!(f.data.shared_lines[&topic], expected);
-    assert_eq!(f.data.lines_tried(topic), expected);
+    assert_eq!(f.data.shared_lines[&topic], [0xB90, 0xB91, 0xB94, 0xB96, 0xB92, 0xB95, 0xB97, 0xB93].map(FormId));
+    // The topic lists QEQ first.
+    assert_eq!(f.data.lines_tried(topic), [0xB91, 0xB95, 0xB97, 0xB93, 0xB90, 0xB94, 0xB96, 0xB92].map(FormId));
     assert_eq!(own_lines(&f, topic, &f.data.lines_tried(topic)), f.data.lines_by_priority(topic));
     assert_eq!(f.data.topic_defs[&topic].quests, [FormId(QEQ), FormId(QA)]);
-    // The first pool runs B90, B91, B94 (Random End); QA's lines need the gate at 0.
-    for (gate_value, pool) in [(0.0, &[0xB90, 0xB91, 0xB94][..]), (1.0, &[0xB91][..])] {
+    // Each quest's first pool ends at its Random End line; QEQ's lines need the gate at 0.
+    for (gate_value, pool) in [(0.0, &[0xB91, 0xB95][..]), (1.0, &[0xB90, 0xB94][..])] {
         let mut seen = std::collections::BTreeSet::new();
         for seed in 0..64 {
             let mut g = game_seeded(&f, seed);
@@ -1701,11 +1708,12 @@ fn shared_indices_place_lines_among_their_quests_own_lines_in_stored_order() {
     }
 }
 
-/// [design] Own lines of two equal-priority quests stored interleaved (A1, B1, A2) keep
-/// that order when one of the quests also lists a shared line: the shared line goes in
-/// before B1, the quest's first own line, and A2 stays after B1 (dialogue.md §1.2, §4).
+/// [design] Own lines of two equal-priority quests stored interleaved (A1, B1, A2) when
+/// one of the quests also lists a shared line: the shared line goes in before B1, the
+/// quest's first own line. The list names only B's quest, so its lines are tried first
+/// (dialogue.md §1.2, §4).
 #[test]
-fn a_shared_line_leaves_interleaved_own_lines_in_stored_order() {
+fn a_shared_line_goes_among_interleaved_own_lines_and_the_listed_quest_first() {
     let listing = topic_sharing(
         0xB80, "SharedOrder", "Listing", topic_type::TOPIC, 0, 50.0,
         &[(QEQ, 0xB94, 0)],
@@ -1715,7 +1723,8 @@ fn a_shared_line_leaves_interleaved_own_lines_in_stored_order() {
     let topic = FormId(0xB80);
     let tried = f.data.lines_tried(topic);
     assert_eq!(own_lines(&f, topic, &tried), f.data.lines_by_priority(topic));
-    assert_eq!(tried, [0xB90, 0xB94, 0xB91, 0xB92].map(FormId));
+    assert_eq!(f.data.shared_lines[&topic], [0xB90, 0xB94, 0xB91, 0xB92].map(FormId));
+    assert_eq!(tried, [0xB94, 0xB91, 0xB90, 0xB92].map(FormId));
 }
 
 #[test]
@@ -1753,7 +1762,7 @@ fn a_shared_line_is_placed_by_listing_quest_but_keeps_its_own_priority_and_gate(
     let topic = FormId(0xB80);
     // QA's list is B90, B94, B95, B92: both shared lines go just before B92.
     assert_eq!(f.data.shared_lines[&topic], [0xB90, 0xB91, 0xB94, 0xB95, 0xB92].map(FormId));
-    assert_eq!(f.data.lines_tried(topic), [0xB95, 0xB94, 0xB90, 0xB91, 0xB92].map(FormId));
+    assert_eq!(f.data.lines_tried(topic), [0xB95, 0xB94, 0xB90, 0xB92, 0xB91].map(FormId));
     assert_eq!(own_lines(&f, topic, &f.data.lines_tried(topic)), f.data.lines_by_priority(topic));
     assert_eq!(f.data.infos[&FormId(0xB94)].quest, Some(FormId(QHI)));
     assert_eq!(f.data.infos[&FormId(0xB94)].topic, Some(FormId(0xB81)));
@@ -1802,8 +1811,76 @@ fn malformed_shared_entries_keep_their_fallbacks() {
             assert_eq!(defs[2].index, None);
             vec![0xB90, 0xB94, 0xB95, 0xB96, 0xB97, 0xB91, 0xB99]
         };
-        assert_eq!(f.data.lines_tried(FormId(0xB80)), expected.into_iter().map(FormId).collect::<Vec<_>>());
+        assert_eq!(f.data.shared_lines[&FormId(0xB80)], expected.into_iter().map(FormId).collect::<Vec<_>>());
     }
+}
+
+/// A topic (0xB80) with a quest list of its own, under the lines given as (line, quest).
+fn listing_topic(quests: &[u32], lines: &[(u32, u32)]) -> Vec<u8> {
+    let mut s = vec![sub(b"EDID", z("Listed"))];
+    s.extend(quests.iter().map(|q| sub(b"QSTI", u32b(*q))));
+    s.extend([sub(b"FULL", z("Listed")), sub(b"PNAM", f32b(50.0)), sub(b"DATA", vec![topic_type::TOPIC, 0])]);
+    let lines: Vec<u8> = lines.iter().flat_map(|&(id, quest)| info(L { id, quest, responses: vec![(1, "A synthetic line", 0)], ..L::default() })).collect();
+    [record(b"DIAL", 0, 0xB80, &s), group(0xB80u32.to_le_bytes(), 7, &lines)].concat()
+}
+
+fn tried(quests: &[u32], lines: &[(u32, u32)]) -> (Vec<u32>, Fixture) {
+    let f = fixture_bytes(&[plugin_bytes(), top(b"DIAL", &listing_topic(quests, lines))].concat());
+    (f.data.lines_tried(FormId(0xB80)).iter().map(|i| i.0).collect(), f)
+}
+
+/// Between quests of equal priority the one the topic lists first speaks, whatever the
+/// stored order of the lines; one quest's own lines stay as stored [observed: observer
+/// check 248, #3061, #3199; dialogue.md §4 rule 2].
+#[test]
+fn between_quests_of_equal_priority_the_topics_quest_list_decides() {
+    let lines = [(0xB90, QA), (0xB91, QEQ), (0xB92, QA), (0xB93, QEQ)];
+    let (order, f) = tried(&[QEQ, QA], &lines);
+    assert_eq!(order, [0xB91, 0xB93, 0xB90, 0xB92]);
+    // In play too, and the losing quest's line once the other quest is stopped.
+    let mut g = game(&f);
+    let say = |g: &mut Game| g.select_line(actor(), Some(FormId::PLAYER_REF), FormId(0xB80));
+    assert_eq!(say(&mut g), Some(FormId(0xB91)));
+    g.stop_quest(FormId(QEQ));
+    assert_eq!(say(&mut g), Some(FormId(0xB90)));
+    // Listed the other way round; a quest listed twice has its first place.
+    assert_eq!(tried(&[QA, QEQ], &lines).0, [0xB90, 0xB92, 0xB91, 0xB93]);
+    assert_eq!(tried(&[QEQ, QA, QEQ], &lines).0, [0xB91, 0xB93, 0xB90, 0xB92]);
+}
+
+/// The list does not touch priority: the higher one goes first, listed last or not.
+#[test]
+fn the_quest_list_never_beats_quest_priority() {
+    let lines = [(0xB90, QA), (0xB91, QEQ), (0xB92, QHI)];
+    assert_eq!(tried(&[QEQ, QA, QHI], &lines).0, [0xB92, 0xB91, 0xB90]);
+    assert_eq!(tried(&[QEQ, QA], &lines).0, [0xB92, 0xB91, 0xB90]);
+}
+
+/// [design] A quest the list leaves out goes after the listed ones of its priority, and
+/// several left out keep the stored order among themselves.
+#[test]
+fn a_quest_missing_from_the_list_goes_last_in_its_priority() {
+    let lines = [(0xB90, QA), (0xB91, QREP), (0xB92, QEQ), (0xB93, QA)];
+    assert_eq!(tried(&[QEQ], &lines).0, [0xB92, 0xB90, 0xB91, 0xB93]);
+    assert_eq!(tried(&[], &lines).0, [0xB90, 0xB91, 0xB92, 0xB93]);
+}
+
+/// Two add-ons change the topic of a master, each listing the master's quests and its
+/// own: the last one's list decides [hypothesis], and the quest only the other add-on
+/// lists comes after it [design] (dialogue.md §4).
+#[test]
+fn the_last_plugins_list_decides_and_quests_only_others_list_follow() {
+    // An add-on's own forms are 01xxxxxx in its file, 02xxxxxx in the game for the second.
+    let addon = |list: &[u32], line: u32, own: u32| {
+        let hedr = [f32b(1.34), u32b(0), u32b(0x800)].concat();
+        let header = record(b"TES4", 1, 0, &[sub(b"HEDR", hedr), sub(b"MAST", z("Talk.esm")), sub(b"DATA", vec![0; 8])]);
+        [header, top(b"QUST", &quest(own, "QAddon", true, 50)), top(b"DIAL", &listing_topic(list, &[(line, own)]))].concat()
+    };
+    let base = [plugin_bytes(), top(b"DIAL", &listing_topic(&[QEQ, QA], &[(0xB90, QA), (0xB91, QEQ)]))].concat();
+    let (first, second) = (addon(&[0x0100_0900, QEQ, QA], 0x0100_0B90, 0x0100_0900), addon(&[QA, 0x0100_0900, QEQ], 0x0100_0B90, 0x0100_0900));
+    let f = fixture_plugins(&[(&base, "Talk.esm"), (&first, "One.esm"), (&second, "Two.esm")]);
+    assert_eq!(f.data.topic_defs[&FormId(0xB80)].quests, [QA, 0x0200_0900, QEQ].map(FormId), "the winning record's own list");
+    assert_eq!(f.data.lines_tried(FormId(0xB80)), [0xB90, 0x0200_0B90, 0xB91, 0x0100_0B90].map(FormId));
 }
 
 #[test]
@@ -2089,6 +2166,67 @@ fn a_barter_menu_a_lines_begin_script_opens_comes_after_the_line() {
     assert_eq!(g.close_menu(), Some(menus::TRAITS));
     g.frames(2000);
     assert_eq!((g.menu, g.barter_requests.len()), (None, 0), "no trade after it either");
+}
+
+/// A companion's trade line (#10060) opens its inventory when the line is over, heard out or
+/// skipped, asked for by its begin or its end script: once, over the conversation, whose
+/// topics come back when the menu closes. Kept until the talk had ended, it never came for a
+/// player who stayed. Left, or the companion dead, while the line is said: no menu.
+#[test]
+fn a_companions_inventory_opens_over_the_conversation_after_its_line() {
+    use fnv_game::game::menus;
+    let extra = topic(0x982, "MenuTopic", "Menu", topic_type::TOPIC, 0, 50.0, vec![L {
+        id: 0xF82, quest: QA, end_raw: Some(unit(0, &st(0x11C8, &le16(0)), &[], &[])), ..L::default()
+    }]);
+    let mut f = fixture_bytes(&[plugin_bytes(), top(b"DIAL", &extra)].concat());
+    let open = f.data.infos[&FormId(0xF82)].end;
+    f.data.infos.get_mut(&FormId(B_ASK)).unwrap().follow_ups.clear();
+    let speaking = |g: &Game| g.dialogue.as_ref().is_some_and(|c| c.line.as_ref().is_some_and(|l| l.info == FormId(B_ASK)));
+    fn asked(f: &Fixture) -> Game<'_> {
+        let mut g = game(f);
+        g.extra.entry(actor()).or_default().teammate = true;
+        g.start_dialogue(actor(), None).unwrap();
+        listen(&mut g);
+        pick(&mut g, T_ASK);
+        g
+    }
+    for (at_begin, skip) in [(true, false), (true, true), (false, false), (false, true)] {
+        let ask = f.data.infos.get_mut(&FormId(B_ASK)).unwrap();
+        (ask.begin, ask.end) = if at_begin { (open, None) } else { (None, open) };
+        let mut g = asked(&f);
+        assert!(speaking(&g), "the line is said first");
+        for _ in 0..20_000 {
+            if !speaking(&g) {
+                break;
+            }
+            assert!(g.menu.is_none() && g.teammate_containers.is_empty(), "the menu opened over the line");
+            if skip {
+                g.skip_response();
+            }
+            g.tick();
+        }
+        let case = format!("begin script {at_begin}, skipped {skip}");
+        assert_eq!((g.menu, &g.teammate_containers), (Some(menus::CONTAINER), &vec![actor()]), "{case}");
+        g.teammate_containers.clear(); // The engine took it.
+        g.frames(2000);
+        assert_eq!((g.dialogue_actor(), g.menu), (Some(actor()), Some(menus::CONTAINER)), "{case}: the talk waits");
+        assert!(g.dialogue_choices().is_empty(), "{case}");
+        assert_eq!(g.close_menu(), Some(menus::CONTAINER));
+        let before = g.events.len();
+        g.frames(2000);
+        assert_eq!(g.events[before..].iter().filter(|e| matches!(e.kind, EventKind::ChoicesOffered { .. })).count(), 1, "{case}: the topics come back");
+        assert!(g.menu.is_none() && g.teammate_containers.is_empty(), "{case}: no second menu");
+    }
+    let ask = f.data.infos.get_mut(&FormId(B_ASK)).unwrap();
+    (ask.begin, ask.end) = (open, None);
+    let mut g = asked(&f);
+    g.end_dialogue();
+    g.frames(2000);
+    assert!(g.menu.is_none() && g.teammate_containers.is_empty(), "left while it is said");
+    let mut g = asked(&f);
+    assert!(g.kill(actor(), None));
+    g.frames(2000);
+    assert!(g.menu.is_none() && g.teammate_containers.is_empty(), "dead while it is said");
 }
 
 /// The end script of a Run Immediately line runs as the line begins: the trade it asks for
@@ -3434,6 +3572,149 @@ fn two_actors_talk_to_each_other() {
     assert!(!g.in_actor_conversation(a) && g.dialogue.is_none());
 }
 
+/// `NPC.StartConversation NPC topic` is a speech: the speaker says the topic's line aloud
+/// to nobody in particular (is_talking true, no one held, no error) and goes on through
+/// its linked topics and follow-ups (`Game::start_actor_conversation`, dialogue.md §5.1).
+#[test]
+fn a_self_targeted_start_conversation_is_a_speech() {
+    let f = fixture();
+    let a = FormId(NPC1_REF);
+    let r = |id: u32| ArgValue::Value(Value::Ref(id));
+    let mut g = game(&f);
+    call(&mut g, 0x1056, NPC1_REF, &[r(NPC1_REF), r(T_HIST_A)]);
+    assert!(!g.events.iter().any(|e| matches!(e.kind, EventKind::Stub { .. } | EventKind::CallFailed { .. })));
+    assert!(g.is_talking(a));
+    // Speech in the world: no menu, nobody held, nobody turned.
+    assert!(g.dialogue.is_none() && !g.in_menu());
+    assert!(!g.in_actor_conversation(a) && !g.in_say_to_between_actors(a));
+    assert!(g.facings().is_empty());
+    let s = &g.speech[0];
+    assert_eq!((s.speaker, s.target, s.info, s.conversation), (a, Some(a), FormId(H_A), Some(1)));
+    // Starting another conversation while already speaking is refused.
+    assert!(g.start_actor_conversation(a, a, Some(FormId(T_HIST_A))).is_err());
+    for _ in 0..20_000 {
+        if g.speech.is_empty() {
+            break;
+        }
+        g.tick();
+    }
+    // Goes on through both Link To (H_A -> H_B) and follow-up (H_B -> H_FOLLOW) with the
+    // speaker as its own listener, then ends once no unvisited topic remains.
+    let lines: Vec<(FormId, Option<FormId>, u32)> =
+        g.events.iter().filter_map(|e| if let EventKind::LineStarted { speaker, target, info, .. } = e.kind { Some((speaker, target, info.0)) } else { None }).collect();
+    assert_eq!(lines, vec![(a, Some(a), H_A), (a, Some(a), H_B), (a, Some(a), H_FOLLOW)]);
+    assert!(g.events.iter().any(|e| matches!(e.kind, EventKind::ActorConversationEnded { speaker, target, reason: "no_links", lines: 3 } if speaker == a && target == a)));
+    assert!(!g.is_talking(a));
+    // HELLO / between_actors rules still apply unchanged for the self case.
+    let mut h = game(&f);
+    set_global(&mut h, G_GATE, 5.0);
+    call(&mut h, 0x1056, NPC1_REF, &[r(NPC1_REF)]);
+    assert_eq!(h.speech.iter().map(|s| s.info.0).collect::<Vec<_>>(), vec![K_HELLO]);
+    assert!(!h.in_actor_conversation(a) && !h.in_say_to_between_actors(a));
+}
+
+#[test]
+fn self_speech_movement_does_not_carry_over_to_the_next_conversation() {
+    let f = fixture();
+    let (a, b) = (FormId(NPC1_REF), FormId(NPC2_REF));
+    let mut g = game(&f);
+    let r = |id| ArgValue::Value(Value::Ref(id));
+    let n = |x| ArgValue::Value(Value::Num(x));
+    call(&mut g, 0x1056, a.0, &[r(a.0), r(T_HIST_A), r(0), r(0), n(1.0), n(1.0)]);
+    assert!(g.is_talking(a));
+    for _ in 0..20_000 {
+        if g.speech.is_empty() {
+            break;
+        }
+        g.tick();
+    }
+    // AI starts conversations directly, so the script wrapper does not reset the flag.
+    assert_eq!(g.start_actor_conversation(a, b, Some(FormId(T_ARGUE))), Ok(FormId(K_OPEN)));
+    assert!(g.in_actor_conversation(a));
+    assert!(!g.conversation_moves(a));
+}
+
+#[test]
+fn self_speech_resumes_after_restore_and_the_guest_copy_ends_with_the_host_update() {
+    let f = fixture();
+    let a = FormId(NPC1_REF);
+    let mut host = game(&f);
+    assert_eq!(host.start_actor_conversation(a, a, Some(FormId(T_HIST_A))), Ok(FormId(H_A)));
+    let snap: GameSnapshot = serde_json::from_str(&serde_json::to_string(&host.snapshot()).unwrap()).unwrap();
+    let world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
+    let mut restored = fnv_extender::restore(&f.data, world, host.cfg, &snap).unwrap();
+    assert!(restored.is_talking(a) && !restored.in_actor_conversation(a));
+    let mut guest = game(&f);
+    guest.set_remote_speech(restored.speech.clone(), |r| r == a);
+    assert!(guest.is_talking(a) && !guest.in_actor_conversation(a));
+    assert!(guest.facings().is_empty());
+    for _ in 0..20_000 {
+        if restored.speech.is_empty() {
+            break;
+        }
+        restored.tick();
+        guest.tick();
+    }
+    assert!(restored.speech.is_empty());
+    assert!(restored.events.iter().any(|e| matches!(e.kind, EventKind::ActorConversationEnded { speaker, target, lines: 3, .. } if speaker == a && target == a)));
+    assert!(matches!(guest.speech.as_slice(), [s] if s.remote && s.info == FormId(H_A)));
+    guest.set_remote_speech(Vec::new(), |_| false);
+    assert!(!guest.is_talking(a));
+}
+
+#[test]
+fn repeated_non_player_conversation_refusals_are_logged_at_debug() {
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::{layer::Context, prelude::*, Layer};
+
+    struct Refusals(Arc<Mutex<Vec<tracing::Level>>>);
+
+    impl<S: tracing::Subscriber> Layer<S> for Refusals {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            let metadata = event.metadata();
+            if metadata.target() == "fnv_game::functions::misc" {
+                self.0.lock().unwrap().push(*metadata.level());
+            }
+        }
+    }
+
+    let f = fixture();
+    let mut g = game(&f);
+    let a = FormId(NPC1_REF);
+    g.world.set_enabled(a, false).unwrap();
+    let levels = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::registry().with(Refusals(Arc::clone(&levels)));
+    let args = [ArgValue::Value(Value::Ref(NPC2_REF)), ArgValue::Value(Value::Ref(T_ARGUE))];
+    tracing::subscriber::with_default(subscriber, || {
+        for _ in 0..2 {
+            call(&mut g, 0x1056, a.0, &args);
+        }
+    });
+    assert_eq!(levels.lock().unwrap().as_slice(), &[tracing::Level::DEBUG; 2]);
+}
+
+/// A self-targeted `StartConversation` still starts nothing when the speaker is disabled
+/// or dead (`Game::start_actor_conversation`, dialogue.md §5.1).
+#[test]
+fn a_self_targeted_start_conversation_refuses_disabled_or_dead_speaker() {
+    let f = fixture();
+    let a = FormId(NPC1_REF);
+    let r = |id: u32| ArgValue::Value(Value::Ref(id));
+    for disabled in [true, false] {
+        let mut g = game(&f);
+        if disabled {
+            g.world.set_enabled(a, false).unwrap();
+        } else {
+            g.extra.entry(a).or_default().dead = true;
+        }
+        call(&mut g, 0x1056, NPC1_REF, &[r(NPC1_REF), r(T_HIST_A)]);
+        assert!(!g.events.iter().any(|e| matches!(e.kind, EventKind::Stub { .. } | EventKind::CallFailed { .. })));
+        assert!(!g.is_talking(a) && g.speech.is_empty() && g.dialogue.is_none());
+        assert!(!g.events.iter().any(|e| matches!(e.kind, EventKind::ActorConversationStarted { .. })));
+        assert!(g.start_actor_conversation(a, a, Some(FormId(T_HIST_A))).is_err());
+    }
+}
+
 /// A Dialogue package's Say To line to another actor goes on as their conversation once
 /// its SayToDone has run (TTW's Mary and Tom Holden, issue #2229); a scripted SayTo of
 /// the same topic stays one line.
@@ -3757,6 +4038,42 @@ fn a_say_to_line_between_actors_holds_the_two() {
     set_global(&mut g, G_GATE, 5.0);
     call(&mut g, 0x1033, NPC1_REF, &[r(GREETING)]);
     assert!(g.is_talking(a) && !g.in_say_to_between_actors(a));
+}
+
+/// The hold leaves out the one whose package has it run with its weapon out, speaker or
+/// listener, and only that one (`Game::package_charges`, #9214).
+#[test]
+fn a_say_to_line_does_not_hold_one_that_charges() {
+    const FIRST: u32 = 0xD70;
+    use fnv_game::package::flags;
+    let cases = [
+        (flags::ALWAYS_RUN | flags::WEAPON_DRAWN, true),
+        (flags::ALWAYS_RUN | flags::WEAPON_DRAWN | flags::CONTINUE_DURING_COMBAT | flags::MUST_COMPLETE, true),
+        (flags::PRETEND_IN_COMBAT, true),
+        (flags::ALWAYS_RUN, false),
+        (flags::WEAPON_DRAWN, false),
+        (flags::CONTINUE_DURING_COMBAT | flags::MUST_COMPLETE, false),
+    ];
+    // Travel packages (type 6), made up.
+    let packs: Vec<u8> = cases
+        .iter()
+        .enumerate()
+        .flat_map(|(i, (bits, _))| record(b"PACK", 0, FIRST + i as u32, &[sub(b"EDID", z(&format!("TestTravel{i}"))), sub(b"PKDT", [&bits.to_le_bytes()[..], &[6, 0], &[0; 6]].concat())]))
+        .collect();
+    let f = fixture_bytes(&[plugin_bytes(), top(b"PACK", &packs)].concat());
+    let (a, b) = (FormId(NPC1_REF), FormId(NPC2_REF));
+    let r = |id: u32| ArgValue::Value(Value::Ref(id));
+    for (i, (_, charges)) in cases.into_iter().enumerate() {
+        for (who, other) in [(a, b), (b, a)] {
+            let mut g = game(&f);
+            set_global(&mut g, G_GATE, 5.0);
+            g.set_package(who, Some(FormId(FIRST + i as u32)));
+            call(&mut g, 0x1034, NPC1_REF, &[r(NPC2_REF), r(GREETING)]);
+            assert!(g.is_talking(a));
+            assert_eq!(g.in_say_to_between_actors(who), !charges, "case {i}, {who}");
+            assert!(g.in_say_to_between_actors(other), "case {i}: the other one stands");
+        }
+    }
 }
 
 #[test]
@@ -4981,6 +5298,33 @@ fn fo3_speech_challenge_formula_matches_documented_terms() {
     set_av(&mut g, FormId::PLAYER_REF, KARMA, 0.0);
     set_av(&mut g, FormId::PLAYER_REF, SPEECH, 50.0);
     approx(g.speech_challenge_chance(actor(), 1), 0.945);
+}
+
+/// #9148: the AntAgonizer report's player (karma 3852.5 given by rewards, Speech 110,
+/// Charisma 6) against an actor of Responsibility 0. Karma stops at 1000, so the Karma
+/// Value is -100 and not -385.25, and the Disposition Value is (base - 20) / 100: an actor
+/// of Disposition Base 35 gives a chance again, one of 20 or less still gives 0%. The
+/// AntAgonizer's own base is not known here (no TTW data).
+#[test]
+fn a_high_karma_no_longer_sinks_every_speech_challenge() {
+    use fnv_game::actor_values::{CHARISMA, KARMA, SPEECH};
+    for (base, difficulty, want) in
+        [(35, 1, 0.27), (35, 2, 0.18), (35, 3, 0.135), (35, 4, 0.09), (35, 5, 0.06), (50, 3, 0.27), (20, 1, 0.0), (0, 1, 0.0)]
+    {
+        let mut f = fixture();
+        let npc = f.data.actors.get_mut(&FormId(NPC1)).unwrap();
+        npc.disposition_base = base;
+        npc.responsibility = Some(0);
+        let mut g = game(&f);
+        g.change_karma(3852.5, "a test");
+        fnv_game::functions::set_actor_value_current(&mut g, FormId::PLAYER_REF, SPEECH, 110.0).unwrap();
+        g.extra.entry(FormId::PLAYER_REF).or_default().actor_values.insert(CHARISMA, 6.0);
+        let chance = g.speech_challenge_chance(actor(), difficulty);
+        assert!((chance - want).abs() < 1e-6, "base {base}, difficulty {difficulty}: got {chance}, expected {want}");
+        // The karma of the report itself: 0% whatever the base.
+        fnv_game::functions::set_actor_value_current(&mut g, FormId::PLAYER_REF, KARMA, 3852.5).unwrap();
+        assert_eq!(g.speech_challenge_chance(actor(), difficulty), 0.0);
+    }
 }
 
 /// #7059: the speech challenge's disposition starts from the Disposition Base of the

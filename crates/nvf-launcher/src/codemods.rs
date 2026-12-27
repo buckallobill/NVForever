@@ -17,9 +17,13 @@ use ureq::http::Uri;
 
 const OFFICIAL: &str = "LootJunkieAzza/NVForever-Codemods";
 const INDEX: &str = "codemods-index.json";
+const EXTRAS: &str = "codemods-extras.json";
 const SUMS: &str = "SHA256SUMS.txt";
 const MAX_METADATA: u64 = 1024 * 1024;
 const MAX_DOWNLOAD: u64 = 32 * 1024 * 1024;
+const MAX_PICTURE: u64 = 512 * 1024;
+const MAX_TAGS: usize = 5;
+const MAX_REASON_CHARS: usize = 200;
 /// The code-mod APIs and permissions the game takes (`fnv_codemod::API_VERSIONS` and
 /// `capabilities::tokens`). The index schema lists the same ones: a test here compares these
 /// with it, and one in fnv-codemod compares it with the game.
@@ -160,6 +164,255 @@ fn permission_kind(permission: &str) -> Option<(Group, bool)> {
         .iter()
         .find(|(token, ..)| *token == permission)
         .map(|&(_, group, strong)| (group, strong))
+}
+
+/// Fixed canonical tags a mod may carry in `codemods-extras.json` [design].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Tag {
+    Visuals,
+    Animation,
+    Audio,
+    Interface,
+    Gameplay,
+    Combat,
+    Companions,
+    Quests,
+    World,
+    Vehicles,
+    Tools,
+}
+
+/// Canonical tag labels and accepted case-insensitive aliases; kept identical to
+/// `templates/codemods-repo/scripts/generate_index.py::TAG_ALIASES` (verified by CI).
+const TAG_ALIASES: &[(Tag, &str, &[&str])] = &[
+    (Tag::Visuals, "Visuals", &["visuals", "visual", "graphics"]),
+    (Tag::Animation, "Animation", &["animation", "animations", "anim"]),
+    (Tag::Audio, "Audio", &["audio", "sound", "sounds", "music"]),
+    (Tag::Interface, "Interface", &["interface", "ui", "hud", "menus", "menu"]),
+    (Tag::Gameplay, "Gameplay", &["gameplay", "mechanics", "mechanic"]),
+    (Tag::Combat, "Combat", &["combat", "weapons", "weapon", "gunplay"]),
+    (Tag::Companions, "Companions", &["companions", "companion", "followers", "follower"]),
+    (Tag::Quests, "Quests", &["quests", "quest", "story"]),
+    (Tag::World, "World", &["world", "locations", "location", "environment", "weather"]),
+    (Tag::Vehicles, "Vehicles", &["vehicles", "vehicle"]),
+    (Tag::Tools, "Tools", &["tools", "tool", "utilities", "utility"]),
+];
+
+impl Tag {
+    const ALL: [Self; 11] = [
+        Self::Visuals,
+        Self::Animation,
+        Self::Audio,
+        Self::Interface,
+        Self::Gameplay,
+        Self::Combat,
+        Self::Companions,
+        Self::Quests,
+        Self::World,
+        Self::Vehicles,
+        Self::Tools,
+    ];
+
+    fn label(self) -> &'static str {
+        TAG_ALIASES
+            .iter()
+            .find(|(tag, _, _)| *tag == self)
+            .map_or("", |(_, label, _)| *label)
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        let key = raw.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        TAG_ALIASES
+            .iter()
+            .find(|(_, _, aliases)| aliases.contains(&key.as_str()))
+            .map(|(tag, _, _)| *tag)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PictureInfo {
+    tag: String,
+    asset: String,
+    url: String,
+    sha256: String,
+    size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ModExtras {
+    picture: Option<PictureInfo>,
+    tags: Vec<Tag>,
+    unrecognized_tags: usize,
+    permission_reasons: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SourceExtras {
+    mods: BTreeMap<String, ModExtras>,
+}
+
+fn is_bidi_override(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+    )
+}
+
+/// Sanitizes an author-provided permission reason: maps whitespace to `' '` before stripping
+/// control and Unicode bidi override characters, collapses spaces, trims, and caps at 200 chars [design].
+fn sanitize_reason(raw: &str) -> Option<String> {
+    let mut collapsed = String::with_capacity(raw.len().min(MAX_REASON_CHARS * 4));
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                collapsed.push(' ');
+                prev_space = true;
+            }
+        } else if ch.is_control() || is_bidi_override(ch) {
+            continue;
+        } else {
+            collapsed.push(ch);
+            prev_space = false;
+        }
+    }
+    let truncated: String = collapsed.trim().chars().take(MAX_REASON_CHARS).collect();
+    let trimmed = truncated.trim_end().to_owned();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn parse_picture_info(
+    pic: &serde_json::Map<String, serde_json::Value>,
+    source: &Repo,
+) -> Option<PictureInfo> {
+    let tag = pic.get("tag")?.as_str()?;
+    let url = pic.get("url")?.as_str()?;
+    let sha256 = pic.get("sha256")?.as_str()?;
+    let size_bytes = pic.get("size_bytes")?.as_u64()?;
+    if !(1..=MAX_PICTURE).contains(&size_bytes) || !valid_hash(sha256) {
+        return None;
+    }
+    let (parsed_tag, asset) = source.release_path(url)?;
+    if parsed_tag != tag || !token(tag, 128) || !token(asset, 180) || asset.starts_with('.') {
+        return None;
+    }
+    let valid_ext = std::path::Path::new(asset)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            e.eq_ignore_ascii_case("png")
+                || e.eq_ignore_ascii_case("jpg")
+                || e.eq_ignore_ascii_case("jpeg")
+        });
+    if !valid_ext {
+        return None;
+    }
+    Some(PictureInfo {
+        tag: tag.to_owned(),
+        asset: asset.to_owned(),
+        url: url.to_owned(),
+        sha256: sha256.to_owned(),
+        size_bytes,
+    })
+}
+
+impl SourceExtras {
+    /// Fault-tolerant parser for `codemods-extras.json` [design]: top-level structure must match
+    /// `schema_version == 1`, `repo`, and `mods`, while unknown fields and malformed per-mod
+    /// entries are skipped without spoiling other mods or the main catalog.
+    fn parse(bytes: &[u8], source: &Repo) -> Result<Self, String> {
+        if bytes.len() as u64 > MAX_METADATA {
+            return Err("Code-mod extras exceed their size limit.".into());
+        }
+        let value: serde_json::Value =
+            serde_json::from_slice(bytes).map_err(|e| format!("Invalid code-mod extras: {e}"))?;
+        let obj = value
+            .as_object()
+            .ok_or("Invalid code-mod extras: expected an object.")?;
+        if obj.get("schema_version").and_then(serde_json::Value::as_u64) != Some(1) {
+            return Err("Unsupported code-mod extras schema version.".into());
+        }
+        let repo_ok = obj
+            .get("repo")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|s| Repo::try_from(s.to_owned()).ok())
+            .is_some_and(|r| r.matches(source));
+        if !repo_ok {
+            return Err("Code-mod extras repository mismatch.".into());
+        }
+        let mods_obj = obj
+            .get("mods")
+            .and_then(serde_json::Value::as_object)
+            .ok_or("Invalid code-mod extras: missing mods object.")?;
+        let mut mods = BTreeMap::new();
+        for (id, entry) in mods_obj {
+            if !valid_id(id) {
+                continue;
+            }
+            let Some(mod_obj) = entry.as_object() else {
+                continue;
+            };
+            let picture = mod_obj
+                .get("picture")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|pic| parse_picture_info(pic, source));
+            let mut tags = Vec::new();
+            let mut unrecognized_tags = 0usize;
+            if let Some(arr) = mod_obj.get("tags").and_then(serde_json::Value::as_array) {
+                for item in arr {
+                    let Some(raw) = item.as_str() else {
+                        continue;
+                    };
+                    match Tag::parse(raw) {
+                        Some(tag) => {
+                            if !tags.contains(&tag) && tags.len() < MAX_TAGS {
+                                tags.push(tag);
+                            }
+                        }
+                        None => unrecognized_tags += 1,
+                    }
+                }
+            }
+            let mut permission_reasons = BTreeMap::new();
+            if let Some(map) = mod_obj
+                .get("permission_reasons")
+                .and_then(serde_json::Value::as_object)
+            {
+                for (perm, reason_val) in map {
+                    if !PERMISSIONS.iter().any(|(known, _)| *known == perm.as_str()) {
+                        continue;
+                    }
+                    if let Some(clean) = reason_val.as_str().and_then(sanitize_reason) {
+                        permission_reasons.insert(perm.clone(), clean);
+                    }
+                }
+            }
+            if picture.is_some()
+                || !tags.is_empty()
+                || unrecognized_tags > 0
+                || !permission_reasons.is_empty()
+            {
+                mods.insert(
+                    id.clone(),
+                    ModExtras {
+                        picture,
+                        tags,
+                        unrecognized_tags,
+                        permission_reasons,
+                    },
+                );
+            }
+        }
+        Ok(Self { mods })
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -959,6 +1212,21 @@ static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
         .into()
 });
 
+static PICTURE_AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    ureq::Agent::config_builder()
+        .tls_config(tls)
+        .timeout_global(Some(std::time::Duration::from_secs(10)))
+        .https_only(true)
+        .max_redirects(0)
+        .user_agent(concat!("NVForever-Launcher/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .into()
+});
+
 fn redirect(repo: &Repo, from: &str, to: &str, file: &str) -> Result<String, String> {
     let to = if to.starts_with('/') && !to.starts_with("//") {
         format!("https://github.com{to}")
@@ -1013,6 +1281,23 @@ fn local_source(_: &Repo, _: &str, _: u64) -> Option<Result<Vec<u8>, String>> {
     None
 }
 
+#[cfg(feature = "dev-source")]
+fn local_source_optional(repo: &Repo, file: &str, cap: u64) -> Option<Result<Option<Vec<u8>>, String>> {
+    let mut path = std::path::PathBuf::from(std::env::var_os("NVF_LAUNCHER_CODEMODS_DIR")?);
+    path.extend(repo.0.split('/'));
+    path.push(file);
+    Some(match std::fs::File::open(path) {
+        Ok(source) => read_capped(source, file, cap).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("Could not read {file} of {} locally: {e}", repo.0)),
+    })
+}
+
+#[cfg(not(feature = "dev-source"))]
+fn local_source_optional(_: &Repo, _: &str, _: u64) -> Option<Result<Option<Vec<u8>>, String>> {
+    None
+}
+
 fn read_capped(source: impl Read, file: &str, cap: u64) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     source
@@ -1053,6 +1338,43 @@ fn fetch(repo: &Repo, mut url: String, file: &str, cap: u64) -> Result<Vec<u8>, 
     Err("Too many GitHub release redirects.".into())
 }
 
+/// Optional fetch: maps HTTP 404 (or local `NotFound` under `dev-source`) to `Ok(None)`,
+/// preserving redirect validation and size caps for 200 responses [design].
+fn fetch_optional(
+    repo: &Repo,
+    mut url: String,
+    file: &str,
+    cap: u64,
+) -> Result<Option<Vec<u8>>, String> {
+    if let Some(local) = local_source_optional(repo, file, cap) {
+        return local;
+    }
+    for _ in 0..3 {
+        let mut response = match AGENT.get(&url).call() {
+            Ok(response) => response,
+            Err(ureq::Error::StatusCode(404)) => return Ok(None),
+            Err(ureq::Error::StatusCode(code)) => {
+                return Err(format!("GitHub returned HTTP {code} for {} ({file}).", repo.0));
+            }
+            Err(_) => return Err(format!("Could not download {file} from {}.", repo.0)),
+        };
+        if response.status().is_redirection() {
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|h| h.to_str().ok())
+                .ok_or("Missing GitHub redirect destination.")?;
+            url = redirect(repo, &url, location, file)?;
+            continue;
+        }
+        if response.status() != 200 {
+            return Err(format!("Unexpected download status {}.", response.status()));
+        }
+        return read_capped(response.body_mut().as_reader(), file, cap).map(Some);
+    }
+    Err("Too many GitHub release redirects.".into())
+}
+
 /// The catalog and the index bytes it was read from (which the browser keeps for offline use).
 fn fetch_index(repo: &Repo) -> Result<(Catalog, Vec<u8>), String> {
     let bytes = fetch(
@@ -1063,6 +1385,51 @@ fn fetch_index(repo: &Repo) -> Result<(Catalog, Vec<u8>), String> {
     )?;
     let catalog = Catalog::parse(&bytes, repo)?;
     Ok((catalog, bytes))
+}
+
+fn fetch_extras_raw(repo: &Repo) -> Result<Option<Vec<u8>>, String> {
+    fetch_optional(
+        repo,
+        format!("{}/releases/latest/download/{EXTRAS}", repo.url()),
+        EXTRAS,
+        MAX_METADATA,
+    )
+}
+
+/// Downloads a mod picture from its repository's release (or local `dev-source`) and verifies
+/// exact `size_bytes` and `sha256` before returning [design].
+fn fetch_picture(repo: &Repo, info: &PictureInfo) -> Result<Vec<u8>, ()> {
+    let bytes = if let Some(local) = local_source(repo, &info.asset, info.size_bytes) {
+        local.map_err(|_| ())?
+    } else {
+        let mut url = info.url.clone();
+        let mut result = None;
+        for _ in 0..3 {
+            let mut response = PICTURE_AGENT.get(&url).call().map_err(|_| ())?;
+            if response.status().is_redirection() {
+                let location = response
+                    .headers()
+                    .get("location")
+                    .and_then(|h| h.to_str().ok())
+                    .ok_or(())?;
+                url = redirect(repo, &url, location, &info.asset).map_err(|_| ())?;
+                continue;
+            }
+            if response.status() != 200 {
+                return Err(());
+            }
+            result = Some(
+                read_capped(response.body_mut().as_reader(), &info.asset, info.size_bytes)
+                    .map_err(|_| ())?,
+            );
+            break;
+        }
+        result.ok_or(())?
+    };
+    if bytes.len() as u64 != info.size_bytes || sha256_hex(&bytes) != info.sha256 {
+        return Err(());
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]

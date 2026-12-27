@@ -1,7 +1,7 @@
 [[scenario]]
 name = "window-envmap-opaque-vikki-vance"
 source = "issue #6255 (player report R-9JCZLJBZ, 0.9.2): the cashier cage's diner counter in VikkiAndVance (DinerCounterMid01 0x000D78A7-0x000D78AB at x 1003, dinercounter01.nif, flags 0x82200181: Environment_Mapping and Window_Environment_Mapping on an opaque shape, ShinyBright_e.dds behind DinerTable01_m.dds) glowed in the dim room, its window reflection added unscaled by light; docs/spec-notes/nif.md §6 \"Environment maps on other shapes\" (Light); one frame in target/smoke (window_envmap_counter.png)"
-note = "the player stands east of the counter, in the room, looking west at its front with the cashier (PrimmCashier, x 947) behind it. The opaque counter and its caps take the scene light (\"added, by scene light\"); glass keeps #2462's unscaled term, which glass-mccarran-observation and -interrogation check (\"over the blend\" with no light)"
+note = "the player stands east of the counter, in the room, looking west at its front with the cashier (PrimmCashier, x 947) behind it. The opaque counter and its caps take the scene light (\"added, by scene light\"); since #8583 glass takes it too (\"over the blend, by scene light\"), which glass-mccarran-observation and -interrogation check"
 areas = ["rendering"]
 paths = ["engine/nvf-assets/src/env_map.rs", "engine/nvf-assets/src/nif_material.wesl", "engine/nvf-assets/src/nif_spawn.rs", "engine/nvf-assets/src/model.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SHOTS = "8:window_envmap_counter.png" }

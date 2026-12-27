@@ -254,11 +254,16 @@ fn resolve(world: &WorldData, refs: &RefTable, spec: &str, space: Space) -> Resu
 
 impl NavState {
     /// Build the nav graph and plan each `ACTOR=TARGET` trip.
-    pub fn build(world: &WorldData, trips: &[String], speed: f32, ledges: bool, show: bool, follow: bool) -> Result<NavState, String> {
+    /// `data` gives the models of the obstacles, cut by what is solid of them; without it
+    /// they cut by their object bounds.
+    pub fn build(world: &WorldData, data: Option<&crate::GameData>, trips: &[String], speed: f32, ledges: bool, show: bool, follow: bool) -> Result<NavState, String> {
         let mut startup: Vec<(bool, String)> = Vec::new();
         let t0 = std::time::Instant::now();
         let records = NavRecords::read(world.lo);
-        let graph = NavGraph::build(world.lo, world.schema, world.index, &records);
+        let mut graph = NavGraph::build(world.lo, world.schema, world.index, &records);
+        let fit = std::time::Instant::now();
+        let fitted = data.map_or(0, |d| graph.fit_obstacles_to_models(world.lo, world.schema, |path| nvf_assets::guard::guarded(|| fnv_collide::nif::still_parts(&d.vfs.read(path).ok_or("not found")?.map_err(|e| e.to_string())?, &d.schema).ok_or_else(String::new)).ok()));
+        let fit_ms = fit.elapsed().as_secs_f64() * 1e3;
         let s = &graph.stats;
         startup.push((true, format!(
             "nav: graph of {} navmeshes, {} triangles, {} portal and {} ledge links ({} unresolved), {} doors ({} unresolved), built in {:.2}s",
@@ -273,7 +278,7 @@ impl NavState {
         )));
         // Objects flagged Obstacle that can come and go (docs/spec-notes/navmesh.md §7).
         startup.push((true, format!(
-            "nav: {} obstacles that can be enabled or disabled stand on the navmesh, {} enabled as placed, {} triangles cut",
+            "nav: {} obstacles that can be enabled or disabled stand on the navmesh, {} enabled as placed, {} triangles cut; {fitted} cut less than their bounds, by their collision ({fit_ms:.0} ms)",
             graph.obstacles.len(),
             graph.obstacles.values().filter(|o| o.enabled).count(),
             graph.cut_triangles()
@@ -545,7 +550,7 @@ pub fn drive(
         let moving = ev == WalkEvent::Moved;
         let stage = (&mut tr.spawned, &mut tr.root);
         let air = tr.walker.air.is_some();
-        if let Err(e) = show_actor(&mut commands, root, visible, actor_world.as_deref(), sim.as_deref().map(|s| &s.world), &mut ahead, &mut spawn_stats, &mut parts, &mut models, &roots, &mut actors, Who { reference: tr.reference, base: tr.base, creature: false, scale: tr.scale, strafe: false, air, jumped: false, at_once: false }, stage, (tr.walker.feet, tr.walker.heading), moving, dt) {
+        if let Err(e) = show_actor(&mut commands, root, visible, actor_world.as_deref(), sim.as_deref().map(|s| &s.world), &mut ahead, &mut spawn_stats, &mut parts, &mut models, &roots, &mut actors, Who { reference: tr.reference, base: tr.base, creature: false, scale: tr.scale, strafe: false, air, jumped: false, at_once: false, lying: false }, stage, (tr.walker.feet, tr.walker.heading), moving, dt) {
             warn!("nav: {} could not be drawn", tr.label);
             tr.failed = Some(e.into());
         }
@@ -575,6 +580,9 @@ pub(crate) struct Who {
     /// read-ahead has them: an actor a script just created beside the player, whose 3D
     /// the original has within five frames [observed: nif-blocks.md; #2133].
     pub at_once: bool,
+    /// Knocked out and lying ([`crate::knockouts::KnockedOut::stays_put`]): its body stays
+    /// where it is, whatever its walker does, unless it is put somewhere (`jumped`).
+    pub lying: bool,
 }
 
 /// A drawn actor's move in one frame longer than this (units) is a jump, not a step:
@@ -612,7 +620,7 @@ pub(crate) fn show_actor(
     moving: bool,
     dt: f32,
 ) -> Result<(), &'static str> {
-    let Who { reference, base, creature, scale, strafe, air, jumped, at_once } = who;
+    let Who { reference, base, creature, scale, strafe, air, jumped, at_once, lying } = who;
     if !visible {
         if let Some(e) = root.take() {
             commands.entity(e).despawn();
@@ -699,6 +707,15 @@ pub(crate) fn show_actor(
     // MoveToMarkerWithFade, ran 14 of its first 28 frames drawn though its package walks,
     // smoke strip-fade-in-walk 2026-11-06].
     let found_now = found_now || t.is_added();
+    // The bones of a ragdoll at rest are not written again and hang on the root: turned to
+    // the heading its walker goes on taking, a body lying away from where it stood swung
+    // round that spot.
+    if lying && !jumped && !found_now {
+        if let Some(mut lo) = lo {
+            (lo.velocity, lo.turn) = ([0.0; 2], 0.0);
+        }
+        return Ok(());
+    }
     let before = (t.translation, tr_heading(&t));
     t.translation = Vec3::from_array(feet);
     t.rotation = Quat::from_rotation_z(-heading);

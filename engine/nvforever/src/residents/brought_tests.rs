@@ -81,8 +81,8 @@ fn can_follow(phys: &mut PhysState, id: FormId, at: [f32; 3]) {
     assert!(phys.add_npc(id.0, at));
     let feet = phys.npc_spot(id.0, at).unwrap_or_else(|e| panic!("room for its body at {at:?}: {e:?}"));
     assert!((feet[2] - at[2]).abs() < 6.0, "{feet:?}");
-    // It walks towards the player until it is close.
-    for _ in 0..240 {
+    // It walks towards the player until it is close (up to 700 units away).
+    for _ in 0..420 {
         let b = phys.npcs.get_mut(&id.0).unwrap();
         let (dx, dy) = (-b.ch.feet[0], -b.ch.feet[1]);
         let left = dx.hypot(dy);
@@ -176,4 +176,106 @@ fn followers_keep_apart_and_come_onto_the_navmesh_without_physics() {
     let mut s = scene([-700.0, 0.0, 0.0]);
     s.core.take_moved(&mut s.game, true, &s.nav, None);
     assert_eq!(s.game.world.peek(s.follower).unwrap().pos, [-160.0, 0.0, 0.0]);
+}
+
+/// #10058: a map marker far over the ground. The follower is put at the marker's height,
+/// the player drops to the ground and the follower with it.
+#[test]
+fn a_follower_brought_to_a_marker_in_the_air_is_put_on_the_ground() {
+    for up in [76.0, 120.0, 200.0] {
+        let mut s = scene([LEFT[0], LEFT[1], up]);
+        s.game.set_actor_place(FormId::PLAYER_REF, Some(FormId(CELL)), [0.0, 0.0, up], 0.0).unwrap();
+        // The game moves them before the collision there is loaded.
+        let mut before = PhysState::default();
+        before.space = PhysSpace::Interior(0x999);
+        s.take(&mut before);
+        // The player may still be counted at the marker's height once it is.
+        let mut p = phys(&[GROUND]);
+        let at = s.take(&mut p);
+        assert_eq!([at[0], at[1]], [LEFT[0], LEFT[1]], "{up} up");
+        can_follow(&mut p, s.follower, at);
+    }
+}
+
+/// #10013: a door in a cliff whose way out has no navmesh for its first 300 units, rock on
+/// both sides. The follower is put on the navmesh down the way.
+#[test]
+fn a_follower_is_put_down_the_way_out_of_a_door_off_the_navmesh() {
+    let mut s = scene(LEFT);
+    let mesh = NavMeshRecord {
+        form_id: 0x830,
+        vertices: vec![[-300.0, 300.0, 0.0], [300.0, 300.0, 0.0], [300.0, 600.0, 0.0], [-300.0, 600.0, 0.0]],
+        triangles: vec![Triangle { v: [0, 1, 2], edges: [-1, -1, 1], flags: 0, cover: 0 }, Triangle { v: [0, 2, 3], edges: [0, -1, -1], flags: 0, cover: 0 }],
+        ..Default::default()
+    };
+    s.nav = NavGraph::assemble(&[(&mesh, Some(CELL), Some(Space::Interior(CELL)))]);
+    let second = s.game.world.place(OTHER, Some(FormId(CELL)), [160.0, 0.0, 33.0], [0.0; 3], 1).unwrap();
+    s.core.ai.add(&s.game, second).unwrap();
+    s.game.teleported.insert(second);
+    s.game.brought_along.insert(second);
+    let mut p = phys(&[GROUND, ([-260.0, -200.0, 150.0], [200.0, 450.0, 200.0]), ([260.0, -200.0, 150.0], [200.0, 450.0, 200.0])]);
+    let a = s.take(&mut p);
+    let b = s.game.world.peek(second).unwrap().pos;
+    for (id, at) in [(s.follower, a), (second, b)] {
+        assert!(at[1] > 300.0 && at[0].abs() < 300.0, "on the navmesh: {at:?}");
+        can_follow(&mut p, id, at);
+    }
+    assert!((a[0] - b[0]).hypot(a[1] - b[1]) >= 64.0, "{a:?} {b:?}");
+}
+
+/// The player on a floor with no navmesh, over one that has: the follower stays on the
+/// player's floor.
+#[test]
+fn a_follower_is_not_put_on_the_floor_below_the_players() {
+    let mut s = scene([LEFT[0], LEFT[1], 200.0]);
+    s.game.set_actor_place(FormId::PLAYER_REF, Some(FormId(CELL)), [0.0, 0.0, 200.0], 0.0).unwrap();
+    let mut p = phys(&[GROUND, ([0.0, 0.0, 190.0], [400.0, 400.0, 10.0])]);
+    let at = s.take(&mut p);
+    assert!((at[2] - 200.0).abs() < 6.0, "on the player's floor: {at:?}");
+}
+
+/// The nearest navmesh is behind a wall: the follower stays with the player.
+#[test]
+fn a_follower_is_not_put_on_a_navmesh_behind_a_wall() {
+    let mut s = scene([LEFT[0], LEFT[1], 0.0]);
+    let mesh = NavMeshRecord {
+        form_id: 0x830,
+        vertices: vec![[-300.0, 300.0, 0.0], [300.0, 300.0, 0.0], [300.0, 600.0, 0.0], [-300.0, 600.0, 0.0]],
+        triangles: vec![Triangle { v: [0, 1, 2], edges: [-1, -1, 1], flags: 0, cover: 0 }, Triangle { v: [0, 2, 3], edges: [0, -1, -1], flags: 0, cover: 0 }],
+        ..Default::default()
+    };
+    s.nav = NavGraph::assemble(&[(&mesh, Some(CELL), Some(Space::Interior(CELL)))]);
+    let mut p = phys(&[GROUND, ([0.0, 250.0, 100.0], [600.0, 4.0, 100.0])]);
+    let at = s.take(&mut p);
+    assert!(at[1] < 246.0, "on the player's side: {at:?}");
+}
+
+/// No room beside the player either: the player's own spot, not the floor below.
+#[test]
+fn a_follower_with_no_room_on_the_players_floor_goes_to_the_players_spot() {
+    let mut s = scene([LEFT[0], LEFT[1], 200.0]);
+    s.game.set_actor_place(FormId::PLAYER_REF, Some(FormId(CELL)), [0.0, 0.0, 200.0], 0.0).unwrap();
+    // A pillar's top.
+    let mut p = phys(&[GROUND, ([0.0, 0.0, 100.0], [20.0, 20.0, 100.0])]);
+    let at = s.take(&mut p);
+    assert!([at[0], at[1]] == [0.0, 0.0] && (at[2] - 200.0).abs() < 6.0, "{at:?}");
+}
+
+/// #10013: one further off the navmesh than a path can start is cut off, once the player
+/// is on it; one nearer walks back by itself.
+#[test]
+fn an_actor_far_off_the_navmesh_is_cut_off_from_a_player_on_it() {
+    let nav = nav();
+    let player = |x: f32| fnv_nav::Place { space: Space::Interior(CELL), pos: [x, 0.0, 0.0] };
+    assert!(super::cut_off(&nav, player(0.0), [-1200.0, 0.0, 0.0]));
+    assert!(!super::cut_off(&nav, player(0.0), [-1000.0, 0.0, 0.0]), "near enough to walk");
+    assert!(!super::cut_off(&nav, player(1200.0), [-1200.0, 0.0, 0.0]), "the player is off it too");
+}
+
+/// With no navmesh anywhere near, a follower is left where the game put it.
+#[test]
+fn a_follower_with_no_navmesh_near_is_left_beside_the_player() {
+    let mut s = scene(LEFT);
+    s.nav = NavGraph::assemble(&[]);
+    assert_eq!(s.take(&mut phys(&[GROUND])), LEFT);
 }

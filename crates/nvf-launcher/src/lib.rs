@@ -7,6 +7,8 @@ pub mod protocol;
 pub mod bench;
 pub mod catalog;
 #[cfg(feature = "desktop")]
+mod button_look;
+#[cfg(feature = "desktop")]
 mod channel;
 #[cfg(feature = "desktop")]
 mod codemods;
@@ -47,6 +49,8 @@ mod readable;
 mod picture_loader;
 #[cfg(feature = "desktop")]
 mod reports;
+#[cfg(feature = "desktop")]
+pub mod skin_geometry;
 pub mod start;
 #[cfg(feature = "desktop")]
 mod system_dialog;
@@ -63,3 +67,5 @@ pub mod watch;
 pub use app::App;
 #[cfg(feature = "desktop")]
 pub use app::hand_over_to_wanted_channel;
+#[cfg(feature = "desktop")]
+pub use app::default_icon;

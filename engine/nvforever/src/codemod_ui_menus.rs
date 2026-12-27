@@ -34,8 +34,8 @@ use nvf_play::ui_pointer::{Button as UiButton, PointerState};
 use std::collections::BTreeMap;
 
 /// Isolated `RenderLayers` reserved exclusively for embedded `preview-3d` viewports
-/// (genuinely unused `< 32` layers across `nvf-assets`, `nvf-play`, and `nvforever`).
-pub const PREVIEW_3D_LAYERS: [usize; MAX_GLOBAL_PREVIEW_3D] = [5, 6, 24, 27];
+/// (no other view's, and no seamless doors place's: terrain_surface.rs checks the list).
+pub const PREVIEW_3D_LAYERS: [usize; MAX_GLOBAL_PREVIEW_3D] = [35, 36, 37, 38];
 
 /// Global Z-index above `CodemodHudRoot` (200) so interactive menus sit cleanly on top.
 const UI_MENUS_GLOBAL_Z: i32 = 260;

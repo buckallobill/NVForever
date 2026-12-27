@@ -171,8 +171,19 @@ impl Words {
     pub const REMOVE: Word = ("sRemoveMarker", "Remove");
     pub const LEAVE: Word = ("sLeaveMarker", "Keep");
 
+    /// A word as the box shows it: its setting's text, else NVForever's own in the language
+    /// chosen (#6511). [`Self::LEAVE`]'s stays English there: the language files' "Keep" is
+    /// the settings question's (keep the new choice).
+    pub fn shown(w: Word) -> &'static str {
+        if w == Self::LEAVE {
+            super::super::labels::label(w.0, w.1)
+        } else {
+            super::super::labels::word(w.0, w.1)
+        }
+    }
+
     /// The question and its answers for `ask`, each from `look` (a setting's text by name,
-    /// else NVForever's word; `super::super::labels::label`).
+    /// else NVForever's word; [`Self::shown`]).
     pub fn of(ask: MarkerAsk, look: impl Fn(Word) -> String) -> (String, Vec<String>) {
         match ask {
             MarkerAsk::Set(_) => (look(Self::SET_QUESTION), vec![look(Self::YES), look(Self::NO)]),

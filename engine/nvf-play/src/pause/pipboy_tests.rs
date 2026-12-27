@@ -1,5 +1,5 @@
 //! Esc in the Pip-Boy opens the pause menu over it, and Continue goes back to it as it was
-//! (#8986, [`super::OverPipBoy`]).
+//! (#8986, [`super::OverMenu`]).
 
 use super::*;
 use crate::menu::model::{Command, MenuModel};
@@ -19,7 +19,7 @@ fn pip_app(live: bool) -> App {
         .init_resource::<PauseView>().init_resource::<Settings>()
         .init_resource::<crate::graphics_resume::GraphicsResume>()
         .init_resource::<PageRequest>().init_resource::<LoadList>().init_resource::<PauseStatus>()
-        .init_resource::<Listening>().init_resource::<SettingsLayout>().init_resource::<OverPipBoy>()
+        .init_resource::<Listening>().init_resource::<SettingsLayout>().init_resource::<OverMenu>()
         .init_resource::<Assets<Image>>().insert_resource(crate::save::SaveConfig::with_dir(None))
         .add_message::<crate::save::SaveRequest>().add_message::<crate::save::LoadRequest>()
         .add_message::<MainMenuRequest>().add_message::<AppExit>().add_message::<crate::ui_sounds::UiSound>()
@@ -92,7 +92,7 @@ fn esc_in_the_full_pipboy_pauses_over_it_and_continue_goes_back() {
     press(&mut app, KeyCode::Escape);
     app.update();
     assert!(app.world().resource::<Paused>().0, "Esc opens the pause menu");
-    assert_eq!(*app.world().resource::<OverPipBoy>(), OverPipBoy::Full);
+    assert_eq!(*app.world().resource::<OverMenu>(), OverMenu::Full);
     assert_eq!(closes(&mut app), 0, "the Pip-Boy is not closed");
     // The Pip-Boy holds `Menu` already: no transition, which would close it.
     assert!(matches!(app.world().resource::<NextState<PlayState>>(), NextState::Unchanged));
@@ -108,7 +108,7 @@ fn esc_in_the_full_pipboy_pauses_over_it_and_continue_goes_back() {
     press(&mut app, KeyCode::Escape);
     app.update();
     assert!(!app.world().resource::<Paused>().0, "Esc resumes");
-    assert_eq!(*app.world().resource::<OverPipBoy>(), OverPipBoy::No);
+    assert_eq!(*app.world().resource::<OverMenu>(), OverMenu::No);
     assert_eq!(closes(&mut app), 0, "the resuming Esc does not close the Pip-Boy");
     idle(&mut app);
     assert_eq!(state(&app), PlayState::Menu, "the Pip-Boy still holds the game");
@@ -155,7 +155,7 @@ fn a_load_from_the_pause_menu_closes_the_pipboy_under_it() {
         assert_eq!(state(&app), PlayState::Loading);
         assert!(app.world().resource::<ActiveMenu>().0.is_none(), "live {live}: the Pip-Boy's menu is closed");
         assert!(!app.world().resource::<Paused>().0);
-        assert_eq!(*app.world().resource::<OverPipBoy>(), OverPipBoy::No);
+        assert_eq!(*app.world().resource::<OverMenu>(), OverMenu::No);
     }
 }
 
@@ -165,18 +165,18 @@ fn esc_in_the_live_pipboy_pauses_the_game_and_continue_brings_it_back_live() {
     press(&mut app, KeyCode::Escape);
     app.update();
     assert!(app.world().resource::<Paused>().0);
-    assert_eq!(*app.world().resource::<OverPipBoy>(), OverPipBoy::Live);
+    assert_eq!(*app.world().resource::<OverMenu>(), OverMenu::Live);
     assert_eq!(closes(&mut app), 0);
     idle(&mut app);
     assert_eq!(state(&app), PlayState::Menu, "the pause menu holds the game");
     assert!(pipboy_as_left(&app));
     press(&mut app, KeyCode::Escape);
     app.update();
-    assert_eq!(*app.world().resource::<OverPipBoy>(), OverPipBoy::BackToLive);
+    assert_eq!(*app.world().resource::<OverMenu>(), OverMenu::BackToLive);
     idle(&mut app);
     assert_eq!(state(&app), PlayState::Playing, "the game goes on again");
     assert!(!app.world().resource::<Paused>().0);
-    assert_eq!(*app.world().resource::<OverPipBoy>(), OverPipBoy::No);
+    assert_eq!(*app.world().resource::<OverMenu>(), OverMenu::No);
     assert!(app.world().resource::<LiveMenu>().0, "still the live Pip-Boy");
     assert!(pipboy_as_left(&app), "its inventory kept, as left");
     assert_eq!(closes(&mut app), 0);
@@ -233,11 +233,11 @@ fn the_pipboy_under_the_pause_menu_does_not_refuse_a_save() {
     world.insert_resource(State::new(PlayState::Menu));
     world.insert_resource(ActiveMenu(Some(MenuModel::empty_inventory())));
     world.insert_resource(Paused(true));
-    world.insert_resource(OverPipBoy::Full);
+    world.insert_resource(OverMenu::Full);
     assert_eq!(crate::save::not_now(&world), None, "paused over the Pip-Boy");
-    world.insert_resource(OverPipBoy::No);
+    world.insert_resource(OverMenu::No);
     assert!(crate::save::not_now(&world).is_some(), "a menu under a pause menu that was not opened over it");
     world.insert_resource(Paused(false));
-    world.insert_resource(OverPipBoy::Full);
+    world.insert_resource(OverMenu::Full);
     assert!(crate::save::not_now(&world).is_some(), "the Pip-Boy alone");
 }

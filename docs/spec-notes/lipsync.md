@@ -375,6 +375,8 @@ the speaker is a drawn NPC with head parts:
   beards, eyebrows; eyes and upper teeth have nothing to apply) is drawn from a mesh of
   its own; each frame its vertices are: the model's, FaceGen-shaped as the actor's face
   is, plus Σ weight × displacement over the channels applied;
+- on Linux the mouth's time runs 70 ms behind the sound's, start, emotion and end alike,
+  since the larger output buffer there has the voice heard that much later (`AudioOut::added_delay`, #8618) [design];
 - **channels applied to the morphs**: the 16 phonemes, BlinkLeft/Right, the six brow
   channels, the squints and (since 2026-10-18) LookDown/Left/Right/Up — 30 channels; the
   Look channels move the eyes and the lids round them (§3.3); the brow-down, brow-in and
@@ -395,7 +397,10 @@ the speaker is a drawn NPC with head parts:
 - normals are not recomputed [engine choice];
 - the face rig is made when the actor is drawn and follows its outfit (`outfits.rs`,
   `lips::redressed`): a head that comes out of a closed helmet gets one, and head parts
-  taken off leave it (#9539) [engineering].
+  taken off leave it (#9539) [engineering]. An actor brought along by a trip is drawn anew at
+  the arrival, with a rig of its own; one that arrives in a closed helmet gets it when the
+  helmet comes off. Before that (0.10.1) its face stood still until it was drawn again
+  indoors [observed: a player's log, #9800].
 
 One log line per response: `lip: animating <path> (<tracks> tracks, <applied> applied;
 <frames> frames, <seconds> s from <start> s) speaker <who>: <shapes> shapes, <morphs>
@@ -598,6 +603,43 @@ moment. What it reads (the sound's amplitude, or the `.lip`) is not known
 - Material values: of two layers of the same weight, the track of the higher priority
   shows (`material_anim::actor_material_values`), so `Talking` (85) wins over the
   idle's 0 on the chest light, as bones blend by priority (actors.md §9.4).
+
+### 6.2 Talking activators with a `Talking` sequence in their model (issue #8963)
+
+**The data** [observed: issue #8963, `fnvtool sim activator-models` over Fallout3.esm and
+FalloutNV.esm]: two talking activators' models have a sequence named `Talking`. Harold
+(TACT `Harold`, "Talking Tree", `Creatures\Harold\HaroldAnimated.NIF`): `Talking` is
+0.83 s, clamped, and drives `Bip01 Head`'s transform and flame texture tracks; his
+breathing `Forward` (a 13.3 s loop) is started by `HaroldScript` on load. President
+Eden (`MQ09PresidentEden`, `ecvcontrolroomzaxmonitor01.nif`): `Talking` is 0.5 s and
+drives an emittance multiplier and a texture scale. Both are Fallout 3 records (Tale of
+Two Wastelands); Harold's lines have `.lip` files.
+
+[documented: GECK wiki TalkingActivator, Notes] "Talking Activators will use the Talk
+AnimGroup if it is present in their NIF and their voice lines have accompanying LIP
+files."
+
+**Built** (`engine/nvforever/src/talk_clips.rs`, `ObjectTalk`) [design where not marked]:
+
+- A drawn object with a group rig (`object_anims.rs`) whose model has a sequence named
+  `Talking` plays it while a line is said by that reference or through it (an intercom:
+  `nvf_play::voice::Spoken::through`).
+- Its time is the line's level by the creatures' rule (§6.1): the largest mouth-shape
+  weight of the `.lip` now, 0 to 1 of the sequence [engine choice, as §6.1]. A line
+  whose sound has no `.lip` holds 0.5 as a creature's does [hypothesis: the wiki's note
+  says the sequence is used when the lines have `.lip` files; whether one without plays
+  it at all is observer check 8963-talking-activator-sequence].
+- The object's group (Harold's `Forward`) plays on beneath: `Talking`'s bone tracks are
+  posed over what the group left on the same nodes, its root left out (the root carries
+  the placement); its material tracks are applied after the group's
+  (`nvf_assets::material_anim::MaterialOverlay`), replacing the members both drive. An
+  object's group is one clip, not a blend of layers, so there are no priorities here.
+- Between lines nothing of it plays: the nodes it moved return to the model's rest
+  pose (or the group's pose, where the group drives them), the material members it drove
+  to their stored values; a texture offset, scale or alpha stays where it left them, as
+  when an object's clip is replaced.
+- Whether the original loops `Talking` while the line plays or scrubs it by loudness,
+  as for the creatures, is open (observer-checks.md 59, observer check 8963-talking-activator-sequence).
 
 ## 7. Tools
 

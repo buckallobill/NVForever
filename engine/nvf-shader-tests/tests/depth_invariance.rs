@@ -1,7 +1,7 @@
 //! Compose production WESL through Bevy's cache, then validate its position contract
 //! with the same Naga version used by the renderer. No render device is created.
 
-mod support;
+use crate::support;
 use support::{Compiled, Compiler};
 
 fn invariant_position(compiled: &Compiled) -> Result<(), &'static str> {

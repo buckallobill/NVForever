@@ -64,8 +64,23 @@ Depends on `fnv-esm` and `fnv-world` only.
    doors plus a door cost (256 units). This is the "can it get there?" answer
    (`door_route`, `can_reach`): from Doc Mitchell's house to the Strip it finds
    house → Mojave → two sewer interiors → Mojave → Freeside North → Freeside → Strip in
-   11 ms. Then A* per leg; a leg that cannot be walked takes its door out of the route and
-   the route is planned again (up to 16 times). Plain A* over every space at once flooded
+   11 ms. Then A* per leg; a leg that cannot be walked takes a door out of the route and
+   the route is planned again (up to 16 times): the areas join the two sides of a door
+   that opens in place, so a route can come in on the wrong side of a locked one. For the
+   leg to the goal it is the door the route came in by, with every other door into that
+   area from which the goal cannot be walked to (a backwards search from the goal over up
+   to 16,384 triangles; larger ground: at most four such routes). For a leg to a door it
+   is that door, and with no route left the doors those legs came in by. Before, a goal's
+   leg not found ended the search [design, #9338: Mister Crowley
+   of Tale of Two Wastelands never went for Fort Constantine, whose nearer door leads to
+   the wrong side of a door he has no key for, observed 2026-12-24 with `fnvtool nav
+   path`]. This is not the original's behaviour: there he sets off from the museum and
+   travels cell by cell, but from outside the fort he uses no door and stops, and put on
+   the wrong side of that door he stands there and does not go round, for the
+   minutes watched [observed: captures p54A to p54F, 2026-12-24, MS14 at
+   stage 0, and at 100 for the runs outside and inside the fort]. That
+   he gets there with his keys is the owner's choice (2026-12-24). A leg searched is kept
+   for the routes planned after it. Plain A* over every space at once flooded
    the whole Mojave (575k triangles) before giving up, because no distance estimate
    exists between spaces; the door route avoids that.
 4. **Locked doors** are closed unless the actor holds the key (`keys`) or may open locks
@@ -198,8 +213,12 @@ that the data place disabled. Whether such a walk should be refused is an open q
 vertibird 0x0A07FC3B cuts the direct way. With it standing the way is 41,335 units, or
 109,324 with water at 50 times land, against some 14,150 without it; the car wrecks
 0x0A089C6B, 0x0A07D475 and 0x0A07D473 are no obstacles
-[observed: fnvtool nav path, 2026-12-24]. [hypothesis] The rest of the reported 208,525
-units comes from his other limits or from other obstacles standing then. None of the notes here say what the original does with an actor
+[observed: fnvtool nav path, 2026-12-24]. But he does not set out while it stands: in a
+march of our own [observed: our game, 2026-12-26] its wreck was taken away, and stage 22
+came, before he turned back. The next vertibird, 0x0A088AF0, cut the ground of the marker
+he was to shoot it from by its rotor tips, so that package was set aside as out of reach
+and the later one, 208,390 units round, was taken. An obstacle now cuts by what is solid of
+it ([spec-notes/navmesh.md](../spec-notes/navmesh.md) §4c). None of the notes here say what the original does with an actor
 whose way is cut (docs/design/actor-behaviour.md, "No way there").
 
 [design, #5547: `PathParams::fallback`, `fnv_ai::Ai::set_nav_body`, engine
@@ -233,7 +252,11 @@ behavior remains observer check 214.
 - `Follower` advances past corners within 16 units (or once passed while close), uses a
   door from within 48 units of the leg's end (in front of the door, where the frame can
   keep a body from the exact point), and arrives within `goal_radius` (1 unit by default;
-  next to an actor target: two capsule radii more).
+  next to an actor target: two capsule radii more). A walk stops right on a widened goal
+  radius, and feet put down there are rounded to the coordinates' own values, 1/256 unit
+  apart from 32,768 units out; so the radius is taken with twice that spacing to spare
+  (0.001 at least). With 0.001 alone a walker 62,800 units out could stand a hair outside,
+  its next step too short to move it, and mark time (#10140) [design].
 - `Unstuck`, for actors moved by physics: when the path's remaining length has dropped by
   less than a fifth of the speed over a second, detour 70° left, then right, then 110°
   each way (0.6 s each); detours count as having helped only after half a second's walk
@@ -292,6 +315,15 @@ behavior remains observer check 214.
   one skip cost 7.4 s per 160 units otherwise (Boone just past his room's door, smoke
   follower-boone, 2026-10-17: 16.7 s to reach the player, against 9.5 s with the walker
   fallback before the skip).
+- **On top of what covers the navmesh** (`PhysState::add_npc`, `on_what_covers`) [design,
+  #10131]. The navmesh can run flat through a pile: in NellisTunnel it lies 70 units under a
+  rubble pile's top and 40 over the floor [observed: `fnvtool nav near`, FalloutNV.esm;
+  NVForever's log, 2026-12-27]. An actor moved while undrawn has the navmesh's height, and
+  its body, made when it is drawn, was put on the floor under the pile and shut in. It is
+  now put on top, as one that walks there is, when the floor lies more than a step below
+  its place, the top is at most 96 units over the place, the pile reaches into the body on
+  the floor and there is room on top. So a lower storey, the space under a table and a place
+  with nothing over it are as before.
 - **Round an open leaf** (nvforever `residents/leaf_round.rs`) [design, #9287]. The navmesh
   does not know where a door's leaf stands once open. A resident that finds itself stuck
   (the stuck rule's first detour, a second in) with an open door's leaf within 64 units of

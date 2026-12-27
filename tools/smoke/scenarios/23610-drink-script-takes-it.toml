@@ -1,0 +1,18 @@
+[[scenario]]
+name = "drink-script-takes-it"
+source = "#9280 (player report R-PCW53R9Z; docs/spec-notes/ext-input.md §2, activators.md §9): on a controller IsControlPressed reads Aim on LT, and a script that refuses a sink's drink on activation gets one call a press, not one a second [documented: IsControlPressed reads a controller; design: once a press]"
+note = "Doc Mitchell's sink (0x00103E58), the player stood facing it, Controller picked while paused. The console registers a ShowOff:OnPreActivate handler of our own that refuses while control 6 (Aim) is held. LT held from 9 to 14 s with A held from 10 to 13.5 s: one refusal, no drink. LT up, A tapped at 16 s: one drink"
+areas = ["activation", "aid", "controller"]
+paths = ["engine/nvf-play/src/activate.rs", "engine/nvf-play/src/activate/tests/handler_activation_tests.rs", "engine/nvf-play/src/script_input.rs", "crates/fnv-game/src/script_input.rs"]
+env = { NVFOREVER_HOME = "drink-script-takes-it-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_NEAR = "00103E58", NVF_PLAY_TEST_PAUSE = "1:4", NVF_PLAY_TEST_SETTINGS = "2:device:Controller", NVF_PLAY_TEST_CONSOLE = "6:SetEventHandlerAlt \"ShowOff:OnPreActivate\" ({ref a, int n} => IsControlPressed 6 == 0);6.5:close", NVF_PLAY_TEST_KEYS = "9:pad-LT:5,10:pad-A:3.5,16:pad-A" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
+run_seconds = 20
+expect = [
+  { text = "controls: input device Controller", label = "the controller is the input device" },
+  { re = 'activate 0x00103E58 .*: default action refused', count = 1, label = "the script takes the held press once" },
+  { re = 'activate 0x00103E58 .*: the player drinks from it', count = 1, label = "with LT up, A drinks" },
+]
+forbid = [
+  { re = 'activate 0x00103E58 .*: Activate held, the player drinks again', label = "a refused hold does not go on drinking" },
+  { text = "panicked", label = "no panic" },
+]

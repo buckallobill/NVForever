@@ -597,7 +597,7 @@ pub(crate) fn peer_light(commands: &mut Commands, id: u8, look: LightLook, place
         beam.inner_deg,
         beam.outer_deg
     );
-    let mut e = commands.spawn((Name::new(format!("Flashlight of player {}", id + 1)), PeerFlashlight(id, look), place));
+    let mut e = commands.spawn((Name::new(format!("Flashlight of player {}", id + 1)), PeerFlashlight(id, look), place, crate::place_layers::SlotAware));
     let color = crate::lights::display_color(beam.colour);
     let intensity = crate::lights::lumens(beam.brightness, crate::sky::light_unit());
     match made(&beam, color, intensity) {

@@ -486,7 +486,7 @@ pub fn special_counter(remaining: i32) -> String {
 /// `%d` [observed: "CHOOSE UP TO %d TRAITS (OR NONE)" in the masters, drawn "CHOOSE UP TO 2
 /// TRAITS (OR NONE)"].
 pub fn trait_title(g: &Game, max: usize) -> String {
-    let t = match g.world.forms.settings.get("straitmenutitletext") {
+    let t = match g.world.setting_value("sTraitMenuTitleText") {
         Some(fnv_sim::settings::Setting::Str(s)) => s.clone(),
         _ => "CHOOSE UP TO %d TRAITS (OR NONE)".into(),
     };

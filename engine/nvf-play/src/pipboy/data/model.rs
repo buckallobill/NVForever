@@ -3,6 +3,7 @@
 //! (docs/spec-notes/pipboy.md §5.3). No Bevy here; tested below.
 
 use fnv_sim::clock::Calendar;
+use fnv_util::words::trf;
 
 /// Game units across a cell [documented: world.md, 4096 units a side].
 pub const CELL: f32 = 4096.0;
@@ -28,9 +29,9 @@ pub const UNITS_PER_METRE: f32 = 70.0;
 pub fn distance_text(units: f32) -> String {
     let m = units / UNITS_PER_METRE;
     if m < 1000.0 {
-        format!("{:.0} m away", (m / 10.0).round() * 10.0)
+        trf("{n} m away", &[("n", &format!("{:.0}", (m / 10.0).round() * 10.0))])
     } else {
-        format!("{:.1} km away", m / 1000.0)
+        trf("{n} km away", &[("n", &format!("{:.1}", m / 1000.0))])
     }
 }
 

@@ -306,6 +306,8 @@ pub struct ScreenSplatter {
     /// SetScreenSplatterFade's share and switch.
     fade: Option<(f32, bool)>,
     settings: Option<SplatterSettings>,
+    /// The `World::settings_generation` `settings` were read at.
+    settings_generation: u64,
     /// The splat pictures, once read (`Err`: they cannot be).
     pictures: Option<Result<Pictures, String>>,
     clears_seen: u64,
@@ -315,7 +317,18 @@ pub struct ScreenSplatter {
 
 impl Default for ScreenSplatter {
     fn default() -> Self {
-        ScreenSplatter { splats: Vec::new(), fade: None, settings: None, pictures: None, clears_seen: 0, rng: ChaCha8Rng::seed_from_u64(0x5B1A_77E2), root: None }
+        ScreenSplatter { splats: Vec::new(), fade: None, settings: None, settings_generation: 0, pictures: None, clears_seen: 0, rng: ChaCha8Rng::seed_from_u64(0x5B1A_77E2), root: None }
+    }
+}
+
+impl ScreenSplatter {
+    /// The splat settings, read again after a game setting changed.
+    fn settings_now(&mut self, sim: Option<&SimState>) -> SplatterSettings {
+        let generation = sim.map_or(0, |s| s.world.settings_generation());
+        if std::mem::replace(&mut self.settings_generation, generation) != generation {
+            self.settings = None;
+        }
+        *self.settings.get_or_insert_with(|| settings_of(sim))
     }
 }
 
@@ -399,7 +412,7 @@ fn take_hurts(mut splatter: ResMut<ScreenSplatter>, feedback: Option<ResMut<crat
         return;
     }
     let sp = &mut *splatter;
-    let settings = *sp.settings.get_or_insert_with(|| settings_of(sim.as_deref()));
+    let settings = sp.settings_now(sim.as_deref());
     // The player's tweak: hits below this much health put no blood up [design: docs/design/tweaks.md].
     let least = tweaks.as_ref().map_or(0.0, |t| t.min_splatter_damage);
     for (lost, max) in std::mem::take(&mut feedback.player_hurt) {
@@ -415,9 +428,9 @@ fn take_hurts(mut splatter: ResMut<ScreenSplatter>, feedback: Option<ResMut<crat
     }
 }
 
-/// The splat settings from the load order's game settings.
+/// The splat settings from the game settings as they are now.
 fn settings_of(sim: Option<&SimState>) -> SplatterSettings {
-    sim.map_or_else(SplatterSettings::default, |s| SplatterSettings::from_settings(|n| s.forms.setting_f32(n)))
+    sim.map_or_else(SplatterSettings::default, |s| SplatterSettings::from_settings(|n| s.world.setting_f32(n)))
 }
 
 /// The scripts' calls (`UiRequests::splatter`): clear, fade, new splats.
@@ -436,7 +449,7 @@ fn take_requests(mut splatter: ResMut<ScreenSplatter>, script: Option<ResMut<cra
     if asked.triggers.is_empty() {
         return;
     }
-    let settings = *sp.settings.get_or_insert_with(|| settings_of(sim.as_deref()));
+    let settings = sp.settings_now(sim.as_deref());
     for t in std::mem::take(&mut asked.triggers) {
         let new = splats_for(&t, &settings, &mut sp.rng);
         add_splats(&mut sp.splats, new, MAX_SPLATS);

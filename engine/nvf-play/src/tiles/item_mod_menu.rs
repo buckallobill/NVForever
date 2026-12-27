@@ -736,8 +736,9 @@ pub(crate) fn feed(mut script: ResMut<ScriptState>, switch: Res<TileMenus>, from
         ..Default::default()
     };
     let physical = frame_keys(&mut input, &devices, game, crate::pad::at_menu(codes::INVENTORY));
-    let report = fnv_game::ui_input::step(game, &[menu], &input, &fnv_ui::input::no_measure);
+    let mut report = fnv_game::ui_input::step(game, &[menu], &input, &fnv_ui::input::no_measure);
     let ui = &game.ui_tree;
+    list::press_beside_marker(ui, &[menu], &input, &mut report);
     log_report(ui, &report);
     let tiles = &mut *tiles;
     if !held {
@@ -794,7 +795,8 @@ pub(crate) fn feed(mut script: ResMut<ScriptState>, switch: Res<TileMenus>, from
     // rows keeps the choice, as there.
     let under = at.and_then(|at| fnv_ui::input::hit(ui, &[menu], at, &fnv_ui::input::no_measure)).and_then(|h| tiles.clicked(ui, h.tile));
     let under_row = if let Some(ModTile::Row(i)) = under { tiles.row_at(i) } else { None };
-    if let Some(Some(i)) = follow_hover(&mut state.acted, under_row, settled) {
+    // With the marker held the pointer may stray over the rows: the drag chooses none (#10129).
+    if let Some(Some(i)) = if tiles.drag.is_some() { None } else { follow_hover(&mut state.acted, under_row, settled) } {
         tiles.asked = Some(i);
         if !row_acted && session.selected != i {
             info!("tiles: {ITEM_MOD_MENU} Hover({i}) on its tiles");

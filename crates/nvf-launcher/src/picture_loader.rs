@@ -35,6 +35,9 @@ pub enum Slot {
     InUse,
     /// The theme editor's draft.
     Draft,
+    /// One of a theme's button pictures or its icon (phase 3: `custom_theme::part_keys`), of
+    /// the theme in use or of the editor's draft.
+    Part { draft: bool, index: u8 },
 }
 
 /// Where a picture's bytes come from.

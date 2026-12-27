@@ -398,7 +398,7 @@ pub struct Shape {
     pub vertex_alpha_below_one: bool,
 }
 
-fn text_list(s: &Struct, name: &str) -> Vec<String> {
+pub(crate) fn text_list(s: &Struct, name: &str) -> Vec<String> {
     s.list(name)
         .unwrap_or_default()
         .iter()

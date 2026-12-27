@@ -140,12 +140,11 @@ pub fn use_poison(rt: &mut Runtime, item: FormId) {
 pub fn use_item(rt: &mut Runtime, item: FormId, limb: Option<u16>) -> Ingested {
     let data = rt.game.data;
     // The values the item's effects may touch, before.
-    let changes: Vec<ValueChange> = data
-        .effect_items
-        .get(&item)
-        .into_iter()
-        .flatten()
-        .filter_map(|e| data.magic_effects.get(&e.effect).and_then(|m| fnv_game::aid::value_change(m, e, 1.0, false)))
+    let changes: Vec<ValueChange> = rt
+        .game
+        .effect_list(item)
+        .iter()
+        .filter_map(|e| rt.game.magic_effect_def(e.effect).and_then(|m| fnv_game::aid::value_change(&m, e, 1.0, false)))
         .collect();
     let mut codes: BTreeSet<u16> = changes.iter().map(|c| c.code).collect();
     // The six limbs the Pip-Boy shows, when an effect restores them too.

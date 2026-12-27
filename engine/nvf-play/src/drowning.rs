@@ -186,7 +186,7 @@ fn breathe(
         }
         let r = with_world(rt, &mut sim, |rt| rt.game.hit_without_lines(FormId::PLAYER_REF, hit as f64, info));
         stats.player_damage += r.dealt as f32;
-        info!("drowning: {hit:.1} damage, health {:.0}/{:.0}{}", r.health, r.max_health, if r.immune { " (immune)" } else if r.died { ", dead" } else { "" });
+        info!("drowning: {hit:.1} damage, health {}/{:.0}{}", fnv_game::combat::health_text(r.health), r.max_health, if r.immune { " (immune)" } else if r.died { ", dead" } else { "" });
         if r.died {
             stats.player_died = true;
             if let Some(h) = hud.as_deref_mut() {

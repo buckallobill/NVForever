@@ -60,6 +60,7 @@ fn direct_arm_times_really_pose_forward_reverse_and_settled_model_variants() {
             materials: vec![],
             free: vec![],
             free_visibility: vec![],
+            head_track: None,
             lights: vec![],
         });
         for fraction in [0.25, 0.75, 0.5, 1.0, 1.0, 0.0] {

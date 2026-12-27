@@ -66,6 +66,13 @@ pub struct ScriptInput {
     /// Selected-device control snapshot for event edges (control-input-events.md).
     /// None lets headless runtimes derive it from held keys and their bindings.
     pub event_controls: Option<u32>,
+    /// The controls the controller holds this frame, a bit each, while it is the selected
+    /// device and no menu has the button for its own (IsControlPressed reads them;
+    /// ext-input.md §2, #9280). The key and button functions do not.
+    pub pad_controls: u32,
+    /// Of the 28 controls, those scripts closed on the controller (DisableControl,
+    /// DisableButton; ext-input.md §3).
+    pub pad_closed: u32,
     pub disabled_keys: BTreeSet<u16>,
     pub disabled_controls: BTreeSet<u8>,
     /// Keys a script holds down (HoldKey) until ReleaseKey.
@@ -167,12 +174,17 @@ impl ScriptInput {
         (self.held.contains(&code) || self.script_held.contains(&code)) && (ignore || !self.key_disabled(code))
     }
 
+    /// The control held on its key, its mouse button or, with the JIP plugin, the
+    /// controller [documented: IsControlPressed, "With the JIP plugin it also reads a
+    /// controller", ext-input.md §2]; a closed one only with `ignore`.
     pub fn control_pressed(&self, control: usize, ignore: bool) -> bool {
         if control >= CONTROLS { return false; }
         let (k,m)=self.binding(control as i64);
         let raw=[k,m].into_iter().flatten().any(|c| self.pressed(c,ignore));
         let permitted=ignore || k.or(m).is_some_and(|code| !self.key_disabled(code));
-        raw || (permitted && self.virtual_controls.contains(&(control as u8)))
+        let closed = self.pad_closed & (1 << control) != 0 || self.disabled_controls.contains(&(control as u8));
+        let pad = self.pad_controls & (1 << control) != 0 && (ignore || !closed);
+        raw || pad || (permitted && self.virtual_controls.contains(&(control as u8)))
     }
 
     fn pressed_list(&self, mouse: bool, ignore: bool) -> Vec<u16> {
@@ -347,6 +359,25 @@ mod tests {
         input.disabled_controls.clear();input.virtual_controls.clear();assert!(!pressed(&mut input,0.0));
         input.held.insert(66);assert!(pressed(&mut input,0.0),"ordinary physical query stays unchanged");
         input.virtual_controls.insert(255);assert!(!pressed(&mut input,255.0));
+    }
+
+    /// #9280: a control held on the controller reads as held, and only to the control query.
+    #[test]
+    fn a_control_held_on_the_controller_is_pressed() {
+        let mut input = ScriptInput { pad_controls: 1 << 6, ..Default::default() };
+        let with_disabled = |input: &mut ScriptInput| call(input, "iscontrolpressed", &[XVal::Num(6.0), XVal::Num(2.0)]);
+        assert!(pressed(&mut input, 6.0));
+        assert!(!pressed(&mut input, 5.0));
+        assert!(!pressed(&mut input, 28.0) && !pressed(&mut input, 40.0), "no such control");
+        assert_eq!(call(&mut input, "getnummousebuttonspressed", &[]), Some(XVal::Num(0.0)), "no mouse button is made up");
+        call(&mut input, "disablecontrol", &[XVal::Num(6.0)]);
+        assert!(!pressed(&mut input, 6.0), "from DisableControl's own frame");
+        assert_eq!(with_disabled(&mut input), Some(XVal::Num(1.0)));
+        call(&mut input, "enablecontrol", &[XVal::Num(6.0)]);
+        assert!(pressed(&mut input, 6.0));
+        input.pad_closed = 1 << 6;
+        assert!(!pressed(&mut input, 6.0), "its button closed by DisableButton");
+        assert_eq!(with_disabled(&mut input), Some(XVal::Num(1.0)));
     }
 
     #[test]

@@ -9,6 +9,9 @@
 //!    [observed: 144 of the 145 names of the vanilla menu files have no GMST record in
 //!    FalloutNV.esm or the nine official add-ons, 2026-10-29].
 //!
+//! A label of the second is shown in the language chosen for NVForever's own words
+//! ([`shown`]); a text of the first is never translated [design, #6511].
+//!
 //! A name in neither has no text: the reader puts in nothing, as the original reads an
 //! unknown name as an empty string. Names are compared without case: both spellings the
 //! vanilla files use (`sOK`/`sOk`, `sQuit`/`squit`) read alike in the original
@@ -204,6 +207,25 @@ pub fn built_in(name: &str) -> Option<&'static str> {
     built_in_in(BUILT_IN, name)
 }
 
+/// Labels whose English word is another word's line in the language files, so its
+/// translation would be wrong here: "Effects" there is the sound volume's, "Play" a
+/// recording's. They stay English until they have a line of their own [design, #6511].
+pub const OTHER_MEANING: [&str; 2] = ["sInventoryEffects", "sPlayCaravanText"];
+
+/// [`built_in`]'s label in the language NVForever's own words are shown in (`lang/`,
+/// `fnv_util::words`), English where the language has no line for it [design, #6511].
+pub fn shown(name: &str) -> Option<&'static str> {
+    built_in(name).map(|label| in_language(name, label))
+}
+
+fn in_language(name: &str, label: &'static str) -> &'static str {
+    if OTHER_MEANING.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+        label
+    } else {
+        fnv_util::words::tr(label)
+    }
+}
+
 fn built_in_in(table: &'static [Entry], name: &str) -> Option<&'static str> {
     table.iter().find(|(n, _, _)| n.eq_ignore_ascii_case(name)).map(|&(_, label, _)| label)
 }
@@ -241,8 +263,8 @@ impl GameStrings {
         GameStrings { settings, built_in }
     }
 
-    /// The text of `&-name;` and where it came from, or `None` when neither the load
-    /// order nor the built-in table has the name.
+    /// The text of `&-name;` and where it came from, a built-in label in English, or `None`
+    /// when neither the load order nor the built-in table has the name.
     pub fn lookup(&self, name: &str) -> Option<(&str, Origin)> {
         if let Some(v) = self.settings.get(&name.to_ascii_lowercase()) {
             return Some((v, Origin::LoadOrder));
@@ -250,9 +272,13 @@ impl GameStrings {
         built_in_in(self.built_in, name).map(|v| (v, Origin::BuiltIn))
     }
 
-    /// The text of `&-name;`, if any.
+    /// The text of `&-name;` as it is shown, if any: the load order's setting as it stands, a
+    /// built-in label in the language chosen ([`shown`]).
     pub fn get(&self, name: &str) -> Option<String> {
-        self.lookup(name).map(|(v, _)| v.to_owned())
+        if let Some(v) = self.settings.get(&name.to_ascii_lowercase()) {
+            return Some(v.clone());
+        }
+        built_in_in(self.built_in, name).map(|v| in_language(name, v).to_owned())
     }
 }
 

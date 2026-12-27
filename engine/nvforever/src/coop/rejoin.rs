@@ -8,7 +8,8 @@
 //! is kept and the host has stood in its place for [`HOST_SETTLED`]. A guest already
 //! within [`ALREADY_NEAR`] of the host in its place stays where it is. Its own game stays
 //! where it left it (`nvf_play::save::SoloBase`): a save made while visiting loads back
-//! there.
+//! there. In a narrow room the guest's place is the first one the host could walk to, else
+//! the host's own spot (`nvf_play::player::beside`, #9549).
 //!
 //! A run started with [`super::REJOIN_ENV`] set (a guest's reload after every player was
 //! down; what sets it is the progress side's) joins the host's again. A guest's save is
@@ -80,7 +81,7 @@ pub(super) fn rejoin_host(
     solo: Option<Res<nvf_play::save::SoloBase>>,
     (loc, player): (Option<Res<Location>>, Option<Res<Player>>),
     mut travel: MessageWriter<TravelRequest>,
-    (progress, mut trip): (Option<Res<nvf_play::coop_progress::CoopProgress>>, Local<Trip>),
+    (progress, mut trip, beside_trip): (Option<Res<nvf_play::coop_progress::CoopProgress>>, Local<Trip>, Option<ResMut<nvf_play::player::beside::BesideHost>>),
 ) {
     // Read once, and taken out of the environment so a later load of this run does not
     // say so again.
@@ -137,7 +138,8 @@ pub(super) fn rejoin_host(
     coop.join_trip = false;
     let mine = loc.as_deref().map(place_of).zip(player.as_deref().map(|p| p.feet));
     // Where the host's save kept this character, else beside the host, each guest its own
-    // place (`scene::beside_slot`).
+    // place (`scene::beside_slot`), or the next one the host could walk to
+    // (`nvf_play::player::beside`, chosen on arrival).
     let slot = coop.link.as_ref().and_then(|l| l.id()).unwrap_or(1);
     let (place, feet, yaw, saved) = super::places::target(reply, host.place, host.feet, host.yaw, slot);
     if !rejoin && already_near(mine, place, if saved { feet } else { host.feet }) {
@@ -148,6 +150,8 @@ pub(super) fn rejoin_host(
         }
         return;
     }
+    let beside = (!saved).then(|| coop.beside_host(host.place, host.feet, host.yaw));
+    let feet = beside.as_ref().map_or(feet, |b| b.spots[0]);
     let (world, interior) = match place {
         Place::Interior(c) => (None, Some(c)),
         Place::Exterior(w) => (Some(w), None),
@@ -160,7 +164,11 @@ pub(super) fn rejoin_host(
     } else {
         info!("co-op: joined: beside the host at {:?} {feet:?} (from its own save's place, {from})", host.place);
     }
-    travel.write(TravelRequest(Travel { world, interior, feet, heading_deg: yaw.to_degrees(), pitch_deg: None }));
+    let to = Travel { world, interior, feet, heading_deg: yaw.to_degrees(), pitch_deg: None };
+    if let Some((mut trip, beside)) = beside_trip.zip(beside) {
+        trip.ask(to, beside);
+    }
+    travel.write(TravelRequest(to));
     coop.last_leash = Some(now);
 }
 

@@ -30,7 +30,7 @@ pub struct UnderwaterFogPlugin;
 
 impl Plugin for UnderwaterFogPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(PostUpdate, underwater_fog.after(bevy::transform::TransformSystems::Propagate));
+        app.add_systems(PostUpdate, (underwater_fog, crate::sky::sky_behind_the_surface).chain().after(bevy::transform::TransformSystems::Propagate));
     }
 }
 
@@ -270,6 +270,79 @@ mod tests {
             previous = next;
         }
         assert_eq!(depth_fog_range(above, under, 10000.0, true), (-1000.0, 2200.0));
+    }
+
+    /// #2916: the sky is fogged at its own distance (sky.wesl `under_water`), which lies past
+    /// the far plane of every under-water fog, so none of the dome shows through it. The fog
+    /// has to stay the linear one: the shader knows the under-water fog by that.
+    #[test]
+    fn the_sky_lies_beyond_the_under_water_fog() {
+        for under in [[-2500.0, 5500.0, 1.0], [0.0, 100.0, 1.0]] {
+            for (depth, enhanced) in [(0.0, false), (60.0, true), (5000.0, true)] {
+                let (near, far) = depth_fog_range([-80.0, 850.0, 0.75], under, depth, enhanced);
+                assert_eq!(crate::fog::share(near, far, 1.0, crate::sky::SKY_DEPTH_FROM), 1.0, "{under:?} {depth}");
+            }
+        }
+        let weather = crate::fog::falloff(-1000.0, 15000.0, 0.4, true, 1.0);
+        if crate::fog::installed() {
+            assert!(!matches!(weather, bevy::pbr::FogFalloff::Linear { .. }));
+        }
+        assert!(include_str!("sky.wesl").contains("fog.mode == FOG_MODE_LINEAR"));
+    }
+
+    /// #2916: the clouds and stars are drawn before the water while the camera is under it, so that
+    /// the surface shows them, and after it again above; the dome's material is never touched.
+    #[test]
+    fn the_sky_goes_behind_the_surface_only_under_water() {
+        use super::CameraSubmerged;
+        use crate::sky::{CloudLayer, SkyMaterial, Stars, sky_behind_the_surface};
+        use bevy::pbr::MaterialExtension;
+        use bevy::prelude::*;
+        let mut app = App::new();
+        app.init_resource::<Assets<SkyMaterial>>().init_resource::<CameraSubmerged>().add_systems(Update, sky_behind_the_surface);
+        let mut add = || app.world_mut().resource_mut::<Assets<SkyMaterial>>().add(SkyMaterial::default());
+        let (cloud, stars, dome) = (add(), add(), add());
+        app.world_mut().spawn((CloudLayer::for_test(3), MeshMaterial3d(cloud.clone())));
+        app.world_mut().spawn((Stars, MeshMaterial3d(stars.clone())));
+        app.world_mut().spawn(MeshMaterial3d(dome.clone()));
+        for under in [false, true, true, false] {
+            app.world_mut().resource_mut::<CameraSubmerged>().0 = under;
+            app.update();
+            let materials = app.world().resource::<Assets<SkyMaterial>>();
+            for part in [&cloud, &stars] {
+                assert_eq!(materials.get(part).unwrap().extension.render_before_transmission(), under);
+            }
+            assert!(!materials.get(&dome).unwrap().extension.render_before_transmission());
+        }
+    }
+
+    /// CPU mirror of water.wesl `seen_from_below`, on display values.
+    fn seen_from_below(behind: f32, deep: f32, fog: f32, (near, far): (f32, f32), dist: f32) -> f32 {
+        let f = crate::fog::share(near, far, 1.0, dist);
+        let surface = behind.min(1.0) + (deep - behind.min(1.0)) * f;
+        surface + (fog - surface) * f
+    }
+
+    /// #2916: through the surface comes (1 - f)^2 of the clouds, falling with the distance; a
+    /// clear sky (the fog's own colour) looks a little darker than the water beside it, since
+    /// the surface is the deep colour; past the far plane there is only the fog.
+    #[test]
+    fn the_surface_from_below_veils_the_clouds_twice() {
+        let (range, deep, fog) = ((-500.0, 500.0), 0.1, 0.3);
+        let seen = |behind: f32, dist: f32| seen_from_below(behind, deep, fog, range, dist);
+        let mut before = 1.0;
+        for (dist, left) in [(0.0, 0.25), (100.0, 0.16), (300.0, 0.04), (500.0, 0.0), (900.0, 0.0)] {
+            let share = (seen(1.0, dist) - seen(0.0, dist)) as f64;
+            assert!((share - left).abs() < 1e-5, "{dist}: {share}");
+            assert!(share <= before);
+            before = share;
+        }
+        assert!(seen(fog, 0.0) < fog && seen(fog, 0.0) > deep);
+        assert_eq!(seen(5.0, 100.0), seen(1.0, 100.0), "held to white");
+        assert!((seen(1.0, 500.0) - fog).abs() < 1e-6);
+        let wesl = include_str!("water.wesl");
+        assert!(wesl.contains("let surface = mix(shown, pow(water.deep.rgb, vec3(1.0 / 2.2)), f);"));
+        assert!(wesl.contains("let veiled = mix(surface, pow(max(view_fog.base_color.rgb"));
     }
 
     #[test]

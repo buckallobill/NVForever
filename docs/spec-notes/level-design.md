@@ -238,9 +238,18 @@ work in New Vegas.
   used: every placed object's and item's mesh is tested by its own axis-aligned bounds in
   game space [engineering choice, while §13 question 8 is open], and hidden when all eight
   corners lie in one plane's volume (the volume is convex, so the mesh is wholly behind
-  that plane); planes are not joined. A portal whose four corners lie in one plane's
+  that plane); planes are not joined. A mesh that belongs to a room the camera stands in is
+  never hidden by a plane [engineering choice, #9496]. A portal whose four corners lie in one plane's
   volume is not followed (§3.1). Actors, dropped items, lights and effects are never
   hidden, as with rooms. `--no-occlusion-planes` turns it off.
+- **Why not the camera's own room** (#9496). In Project Purity (`PPurity02` 0x0A018521,
+  Fallout 3's data as Tale of Two Wastelands loads it) plane 0x0A07E6B4 (y -2,153.8,
+  x 1,382.7 to 2,993.9) reaches past the origins of the corridor's inner wall pieces
+  (x 2,816) into the corridor. From (3028, -2502) at headings 0 and 315 a piece of that
+  wall was missing, and `--no-occlusion-planes` brought it back while `--no-room-culling`
+  did not [observed: NVForever frames, 2026-12-24]. The wall is in the camera's own room,
+  which reaches to both sides of the plane. A piece of a neighbouring room, seen through a
+  portal past such a plane's edge, can still be missing; none was found.
 - **Interiors only, by default** [engineering choice]: not every exterior plane lies
   inside its wall. Primm's 0x00177B3D (x −57,480 to −53,480, z 5,776–6,256, half extents)
   runs along a retaining wall (rwstraightstonenosidewalk02_nv, scale 0.75, base z 5,744)
@@ -505,7 +514,7 @@ scripts, so picking one up is detected from a trigger with `GetHasNote`
 | T6 | "Physics sensors (5D)" | detection is the physics engine's collision | layer5.md §3.4 table already says physics sensors; the implementation is geometric | docs/design/layer5.md §3.4 vs layer5-play.md §3 | consistent with the plan, not with the interim code |
 | C1 | Room/portal culling | rooms, portals, unbounded space, portal frusta (§3.1) | built (#606): in interiors only the rooms seen through portals are drawn; membership by box overlap grown by 32 units, the narrower frustum a screen rectangle, everything drawn with the camera in no room (never the void); portals wholly behind an occlusion plane are not followed (C3); `--no-room-culling` turns it off | `engine/nvforever/src/rooms.rs`, smoke `rooms-repconn` | simplified (performance; the original can show "the void" where portals are missing, NVForever does not) |
 | C2 | Moved objects and rooms | a settled object is drawn only with its original room [Optimization] | dropped items, actors and effects are never room-culled; moved objects are always drawn | `engine/nvf-play/src/dropped.rs`, world.rs | difference (fidelity edge case) |
-| C3 | Multibounds and occlusion planes | per-frame occlusion test of multibounds against plane frusta [Occlusion] | built (#1434): occlusion planes in interiors hide the placed objects' meshes wholly behind one plane, each by its own bounds, and stop portals wholly behind one; outdoors only with `--occlusion-planes-outdoors` (a Primm plane pokes above its wall, §3.2); multibounds are not used (§13 question 8); `--no-occlusion-planes` turns it off | `engine/nvforever/src/occlusion.rs`, `rooms.rs`, smoke `occlusion-planes-vault21` | simplified (performance only; per-mesh bounds instead of multibounds) |
+| C3 | Multibounds and occlusion planes | per-frame occlusion test of multibounds against plane frusta [Occlusion] | built (#1434): occlusion planes in interiors hide the placed objects' meshes wholly behind one plane, each by its own bounds, but none of a room the camera stands in (#9496), and stop portals wholly behind one; outdoors only with `--occlusion-planes-outdoors` (a Primm plane pokes above its wall, §3.2); multibounds are not used (§13 question 8); `--no-occlusion-planes` turns it off | `engine/nvforever/src/occlusion.rs`, `rooms.rs`, smoke `occlusion-planes-vault21` | simplified (performance only; rooms or per-mesh bounds instead of multibounds) |
 | C4 | XPRM bounds | (room edges must meet; portals snap to faces) | physics.md §4.1: half extents [hypothesis] | `crates/fnv-phys/src/primitive.rs`, physics.md §4.1 | **settled by our data**: 1,298 of 1,341 portal centres on a room face as half extents, 0 as full extents (§3.1) |
 | C5 | Object fade by bounds | objects fade in at a distance growing with their bounds [Static Collections] | all objects of loaded cells are drawn at any distance; fades exist only per cell and for LOD | `engine/nvforever/src/fade.rs`, layer3.md §2.2 | difference |
 | L1 | Light radius | radius set per reference [Lighting] | range = base radius + `XRDS` (`placed_light_radius`); SSIM up on all seven interior frames (world.md §8) | `engine/nvforever/src/lights.rs`, `crates/fnv-world/src/lighting.rs`, world.md §8 | **settled** (2026-10-09) |

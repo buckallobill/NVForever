@@ -1,0 +1,14 @@
+[[scenario]]
+name = "dead-money-casino-return-lines-pace"
+kind = "tool"
+source = "issue #9352: from the Gala Event's fights in the Sierra Madre casino on the frame rate fell and stayed low in every later save, because the loudspeaker 0x01011B04 (DeadMoney.esm SCPT 0x01013D98) ran a SayToDone block for each of three topics every frame once their Say Once lines had been said"
+note = "Headless: the loudspeaker says NVDLC01ElijahCasinoReturn1, 2 and 3 one after the other, as SCPT 0x0100A59B has it do, with 80, 40 and 30 s (9,000 frames) in between. Its lines are all said; after the last of a topic its block asks again about once a second, not every frame"
+areas = ["scripts", "dialogue"]
+paths = ["tools/smoke/actions/casino-return-lines-loop.actions.json", "crates/fnv-game/src/game.rs", "crates/fnv-game/src/talking_activators.rs"]
+commands = [["script", "run", "{data}", "FalloutNV.esm", "DeadMoney.esm", "--schema", "schemas/fnv", "--actions", "tools/smoke/actions/casino-return-lines-loop.actions.json"]]
+expect = [
+  { json = "events.?kind=line_started.info", equals = "0x01013674", count = 1, label = "the third topic's first line is said, once" },
+  { json = "events.?kind=line_started.info", equals = "0x01013675", count = 1, label = "its end asks for the second, said once" },
+  { json = "events.?kind=block_run.block", equals = "SayToDone", min = 140, max = 250, label = "the blocks go on asking, about once a second for each topic (11,225 runs before the fix)" },
+  { json = "steps.*.error", count = 0, label = "no step fails" },
+]

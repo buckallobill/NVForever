@@ -1,6 +1,6 @@
 //! Compile the shadow filter specializations used by the Battery preset and the Smooth startup default.
 
-mod support;
+use crate::support;
 use support::Compiler;
 
 #[test]

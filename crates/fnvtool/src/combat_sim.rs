@@ -241,7 +241,7 @@ pub fn sim(c: &CombatForms, weapon: FormId, ammo: Option<FormId>, f: &Fight, r: 
             health -= d.dealt;
             dealt += d.dealt;
         }
-        if health <= 0.0 && killed_at.is_none() {
+        if fnv_game::combat::out_of_health(health.into()) && killed_at.is_none() {
             killed_at = Some(time);
         }
         time += dt;

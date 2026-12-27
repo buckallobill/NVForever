@@ -4,10 +4,16 @@
 //! **What can be skipped** [design]: on the host, a film (`crate::intro`: a script's
 //! PlayBink, or the intro film) or a script scene, which is the host's own scripts holding
 //! its movement (`Game::controls_locked`, DisablePlayerControls and the NVSE locks) for
-//! [`SETTLE`] seconds. That holds the add-ons' openings (Honest Hearts' slideshow), the
+//! [`SETTLE`] seconds, while no conversation is open. That holds the add-ons' openings (Honest Hearts' slideshow), the
 //! endings' slides and the other scenes co-op already shares with the guests (nvforever
 //! `coop/scene.rs`, which holds each guest as the host is held). A guest's own scenes and
 //! films are its own, as in single player.
+//!
+//! **A conversation is not a scene** [design, #8972]: while the host's dialogue menu is open
+//! (a conversation runs, or the frame it closes in), its scripts' hold makes no scene, a
+//! scene on is over, and no press counts: Jump's key (Space) skips the spoken line there,
+//! and the same press also started a fast forward over a whole Think Tank broadcast. The
+//! hold has to last [`SETTLE`] seconds again after the conversation.
 //!
 //! **Who may skip** is the host's setting, Gameplay › Co-op › Who can skip scenes
 //! ([`SkipRule`]; a guest's own setting does nothing while it is a guest, and its line says
@@ -33,6 +39,10 @@
 //! where the scene's end puts it (its stages set, the players moved). The guests' clocks
 //! follow the host's, and the host's scene lets them go when it lets the host go. A scene
 //! that has not let go after [`FAST_FORWARD_MAX`] real seconds runs on at its own pace.
+//! The speed-up gives way to the host's frame rate [design, #8972]: while the host's
+//! frames average over [`FRAME_BUDGET`] it halves (down to 1, the scene's own pace), and
+//! while they stay under [`FRAME_ROOM`] it grows back by a quarter, each at most every
+//! [`EASE_WAIT`] seconds ([`Ease`]); at 10x a slow machine drew a frame every 2-6 s.
 //! The voices of lines said meanwhile end with their lines.
 //!
 //! **On the wire**: actions of [`crate::coop_tables::game::SKIP`] ([`Msg`]). The host
@@ -47,7 +57,10 @@
 //!
 //! Log: `co-op skip: scene <n> (<film|script scene>) offered, <rule>`, `co-op skip: player
 //! <p> pressed (<votes> of <needed>)`, `co-op skip: scene <n> skipped (<rule>)`, `co-op skip:
-//! fast forward over after <s> s`, `co-op skip: scene <n> over`.
+//! fast forward over after <s> s`, `co-op skip: scene <n> over`, `co-op skip: frames of <ms>
+//! ms on average: the fast forward <eases|comes back> to <x>x` (the frame time's running
+//! average, which [`Ease`] follows), `co-op skip: a conversation is open: scene <n> is not
+//! skipped`.
 
 use crate::coop_tables::{game, Tables};
 use crate::settings::{add_choice_list, ChoiceList, Setting};
@@ -65,6 +78,17 @@ pub const SETTLE: f32 = 1.0;
 pub const FAST_FORWARD: f32 = 10.0;
 /// The most real seconds a skipped scene runs fast [design].
 pub const FAST_FORWARD_MAX: f32 = 60.0;
+/// The host's frame time a fast forward keeps under (seconds; 20 frames a second) [design].
+pub const FRAME_BUDGET: f32 = 0.05;
+/// The host's frame time under which the speed-up grows back (seconds) [design]: the budget
+/// less the quarter it grows by, so frames that grow no faster than the speed-up are still
+/// within the budget after it, and it does not swing up and down. A steady 30 frames a
+/// second (33 ms) is under it.
+pub const FRAME_ROOM: f32 = FRAME_BUDGET / EASE_GROWTH;
+/// How much the speed-up grows by at a time [design].
+pub const EASE_GROWTH: f32 = 1.25;
+/// The least time between two changes of the fast forward's speed-up (real seconds) [design].
+pub const EASE_WAIT: f32 = 0.5;
 /// How often the host offers its scene again when nothing changed (seconds) [design].
 pub const OFFER_EVERY: f32 = 2.0;
 /// A guest drops an offer not heard again for this long (seconds) [design].
@@ -253,6 +277,45 @@ struct Heard {
     pressed: bool,
 }
 
+/// The fast forward's speed-up, eased by the host's frame time (see the module's notes).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ease {
+    /// The speed-up now, 1 to [`FAST_FORWARD`].
+    pub scale: f32,
+    /// The frame time's running average (seconds); None before the first frame.
+    avg: Option<f32>,
+    /// When the speed-up last changed (real seconds).
+    changed: f32,
+}
+
+impl Ease {
+    /// A fast forward's start, at `t`: the full speed-up.
+    pub fn start(t: f32) -> Self {
+        Ease { scale: FAST_FORWARD, avg: None, changed: t }
+    }
+
+    /// A frame of `dt` real seconds ended at `t`: Some(the new speed-up) when it changed.
+    pub fn frame(&mut self, dt: f32, t: f32) -> Option<f32> {
+        let dt = dt.max(0.0);
+        let avg = self.avg.map_or(dt, |a| a * 0.7 + dt * 0.3);
+        self.avg = Some(avg);
+        let before = self.scale;
+        // A frame longer than the wait is reason enough at once: every frame counts then.
+        let due = t - self.changed >= EASE_WAIT || dt >= EASE_WAIT;
+        if due && avg > FRAME_BUDGET && self.scale > 1.0 {
+            self.scale = (self.scale / 2.0).max(1.0);
+        } else if due && avg < FRAME_ROOM && self.scale < FAST_FORWARD {
+            self.scale = (self.scale * EASE_GROWTH).min(FAST_FORWARD);
+        }
+        if self.scale != before {
+            self.changed = t;
+            Some(self.scale)
+        } else {
+            None
+        }
+    }
+}
+
 /// The co-op skip's state ([`SkipRule`] is the row's; the rest the session's).
 #[derive(Resource, Debug, Default)]
 pub struct CoopSkip {
@@ -266,14 +329,21 @@ pub struct CoopSkip {
     heard: Option<Heard>,
     /// The fast forward is on (the host's skipped script scene).
     fast: bool,
+    /// The fast forward's speed-up.
+    ease: Option<Ease>,
+    /// The host's last step (real seconds).
+    last_t: Option<f32>,
+    /// The host: a conversation held its movement (said once a conversation).
+    talk_told: bool,
 }
 
 impl CoopSkip {
-    /// How much faster than its own pace the clock runs now: [`FAST_FORWARD`] while the
-    /// host's skipped script scene runs on, else 1.
+    /// How much faster than its own pace the clock runs now: up to [`FAST_FORWARD`] while
+    /// the host's skipped script scene runs on (less while the host's frames are long,
+    /// [`Ease`]), else 1.
     pub fn fast_forward(&self) -> f32 {
         if self.fast {
-            FAST_FORWARD
+            self.ease.map_or(FAST_FORWARD, |e| e.scale)
         } else {
             1.0
         }
@@ -289,6 +359,38 @@ pub struct HostNow {
     pub held: bool,
 }
 
+/// The host's own frame as read, for [`host_input`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostInput {
+    /// A film plays.
+    pub film: bool,
+    /// Its own scripts hold its movement.
+    pub locked: bool,
+    /// A conversation is open (or closes this frame).
+    pub talking: bool,
+    /// Jump was pressed this frame.
+    pub jump: bool,
+    /// Esc was pressed this frame.
+    pub esc: bool,
+}
+
+/// The host's frame as [`host_step`] sees it (pure, for the tests), and whether the host
+/// pressed to skip. A conversation's hold is no scene and its key no press (#8972).
+pub fn host_input(s: &mut CoopSkip, i: HostInput, t: f32) -> (HostNow, bool) {
+    if i.talking && i.locked && !s.talk_told {
+        if let Some(h) = s.host.as_ref() {
+            info!("co-op skip: a conversation is open: scene {} is not skipped", h.id);
+        }
+    }
+    s.talk_told = i.talking && i.locked;
+    let locked = i.locked && !i.talking;
+    s.held_since = if locked { s.held_since.or(Some(t)) } else { None };
+    let skipping = s.host.as_ref().is_some_and(|h| h.skipped_at.is_some() && !h.film);
+    let held = s.held_since.is_some_and(|at| t - at >= SETTLE) || (locked && skipping);
+    let pressed = !i.talking && (i.jump || (i.film && i.esc));
+    (HostNow { film: i.film, held }, pressed)
+}
+
 /// What the host does after a step.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HostOut {
@@ -302,6 +404,8 @@ pub struct HostOut {
 /// [`HOST`]), each with the scene number it was for (the host's own: the current one).
 pub fn host_step(s: &mut CoopSkip, now: HostNow, presses: &[(u8, u32)], party: &BTreeSet<u8>, t: f32) -> HostOut {
     let mut out = HostOut::default();
+    let dt = s.last_t.map_or(0.0, |l| (t - l).max(0.0));
+    s.last_t = Some(t);
     // A scene skipped by fast forward runs on until it lets the host go.
     let on = now.film || now.held;
     if !on {
@@ -334,6 +438,16 @@ pub fn host_step(s: &mut CoopSkip, now: HostNow, presses: &[(u8, u32)], party: &
             info!("co-op skip: scene {} has not let go after {FAST_FORWARD_MAX} s of fast forward; it runs on at its own pace", h.id);
         }
         s.fast = fast;
+        if fast {
+            let ease = s.ease.get_or_insert_with(|| Ease::start(at));
+            let before = ease.scale;
+            if let Some(x) = ease.frame(dt, t) {
+                // The running average the speed-up follows, not this one frame's time.
+                let avg = ease.avg.unwrap_or(dt);
+                let how = if x < before { "eases" } else { "comes back" };
+                info!("co-op skip: frames of {:.0} ms on average: the fast forward {how} to {x:.2}x", avg * 1000.0);
+            }
+        }
         return out;
     }
     for &(who, scene) in presses {
@@ -355,6 +469,7 @@ pub fn host_step(s: &mut CoopSkip, now: HostNow, presses: &[(u8, u32)], party: &
                 out.end_film = true;
             } else {
                 s.fast = true;
+                s.ease = Some(Ease::start(t));
             }
         }
         Decision::Wait { votes, needed } => {
@@ -425,16 +540,20 @@ fn step(
     script: Option<Res<crate::script::ScriptState>>,
     controls: crate::bindings::ControlInput,
     keys: crate::pad::ActionButtons<KeyCode>,
+    state: Option<Res<State<crate::PlayState>>>,
 ) {
     let Some(mut intro) = intro else { return };
     let t = real.elapsed_secs();
     let skip = &mut *skip;
     if !tables.on {
-        if skip.host.is_some() || skip.heard.is_some() || skip.fast {
-            skip.host = None;
-            skip.heard = None;
-            skip.fast = false;
-        }
+        // Out of a session: nothing of the last one is kept for the next (a reconnect
+        // starts with no speed-up, no frame time from before and no conversation told).
+        skip.host = None;
+        skip.heard = None;
+        skip.fast = false;
+        skip.ease = None;
+        skip.last_t = None;
+        skip.talk_told = false;
         intro.set_party_skip(false);
         return;
     }
@@ -442,15 +561,16 @@ fn step(
     let esc = keys.snapshot().just_pressed(KeyCode::Escape);
     let actions = tables.take_actions(game::SKIP);
     let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
+    // An open conversation (or the frame it closes in, the state not yet moved on): its key
+    // skips the spoken line, and it is no scene (#8972).
+    let talking = game.is_some_and(|g| g.dialogue.is_some()) || state.as_deref().is_some_and(|s| *s.get() == crate::PlayState::Dialogue);
     if tables.host {
         intro.set_party_skip(true);
         let film = intro.is_playing();
         // The host's own scripts' hold (a host holds nothing for another: its
         // `coop_host_locks` is clear).
         let locked = game.is_some_and(|g| g.controls_locked()[0]);
-        skip.held_since = if locked { skip.held_since.or(Some(t)) } else { None };
-        let skipping = skip.host.as_ref().is_some_and(|h| h.skipped_at.is_some() && !h.film);
-        let held = skip.held_since.is_some_and(|at| t - at >= SETTLE) || (locked && skipping);
+        let (now, pressed) = host_input(skip, HostInput { film, locked, talking, jump, esc }, t);
         let current = skip.host.as_ref().map(|h| h.id);
         let mut presses: Vec<(u8, u32)> = actions
             .iter()
@@ -460,11 +580,11 @@ fn step(
                 _ => None,
             })
             .collect();
-        if let Some(id) = current.filter(|_| jump || (film && esc)) {
+        if let Some(id) = current.filter(|_| pressed) {
             presses.push((HOST, id));
         }
         let party: BTreeSet<u8> = tables.names.keys().copied().chain(std::iter::once(HOST)).collect();
-        let out = host_step(skip, HostNow { film, held }, &presses, &party, t);
+        let out = host_step(skip, now, &presses, &party, t);
         if out.end_film {
             intro.skip_now();
         }
@@ -486,7 +606,7 @@ fn step(
     // A guest presses while the host's scene holds it, or during the host's film.
     let held = game.is_some_and(|g| g.coop_host_locks[0]);
     if let Some(h) = skip.heard.as_mut().filter(|h| (h.film || held) && h.rule != SkipRule::HostOnly && !h.pressed) {
-        if jump {
+        if jump && !talking {
             h.pressed = true;
             tables.send(0, game::SKIP, Msg::Press { scene: h.scene }.encode());
             info!("co-op skip: this player pressed for the host's scene {}", h.scene);
@@ -677,9 +797,10 @@ mod tests {
         let mut s = skip(SkipRule::Anyone);
         host_step(&mut s, SCENE, &[], &all, 0.0);
         host_step(&mut s, SCENE, &[(HOST, 1)], &all, 1.0);
-        assert!(host_step(&mut s, SCENE, &[(1, 1)], &all, 2.0).send.is_empty(), "no more presses after the skip");
+        // Frames of 16 ms: the full speed-up (a frame of a second would ease it, #8972).
+        assert!(host_step(&mut s, SCENE, &[(1, 1)], &all, 1.016).send.is_empty(), "no more presses after the skip");
         assert_eq!(s.fast_forward(), FAST_FORWARD);
-        assert_eq!(host_step(&mut s, HostNow::default(), &[], &all, 3.0).send, [Msg::Over { scene: 1 }]);
+        assert_eq!(host_step(&mut s, HostNow::default(), &[], &all, 1.032).send, [Msg::Over { scene: 1 }]);
         assert_eq!(s.fast_forward(), 1.0);
         // The next scene has a number of its own.
         assert!(matches!(host_step(&mut s, SCENE, &[], &all, 4.0).send[..], [Msg::Offer { scene: 2, .. }]));
@@ -694,6 +815,147 @@ mod tests {
         assert_eq!(s.fast_forward(), FAST_FORWARD);
         host_step(&mut s, SCENE, &[], &all, FAST_FORWARD_MAX + 1.0);
         assert_eq!(s.fast_forward(), 1.0);
+    }
+
+    /// The report of #8972: the host talks to a speaker whose scripts hold its movement
+    /// (the Think Tank's Mobius broadcast) and presses Space to skip a line.
+    #[test]
+    fn a_press_in_an_open_conversation_skips_the_line_not_a_scene() {
+        let all = party(&[0, 1]);
+        let mut s = skip(SkipRule::HostOnly);
+        let talk = HostInput { locked: true, talking: true, ..Default::default() };
+        let mut t = 0.0;
+        while t < 3.0 {
+            let (now, pressed) = host_input(&mut s, HostInput { jump: t > 2.0, ..talk }, t);
+            assert_eq!((now, pressed), (HostNow::default(), false), "no scene and no press at {t} s");
+            let presses: Vec<(u8, u32)> = s.host.as_ref().filter(|_| pressed).map(|h| (HOST, h.id)).into_iter().collect();
+            assert!(host_step(&mut s, now, &presses, &all, t).send.is_empty(), "nothing offered");
+            t += 0.25;
+        }
+        assert_eq!(s.fast_forward(), 1.0);
+        // The conversation ends with the hold still on: a scene once it has held SETTLE
+        // seconds on its own.
+        let held = HostInput { locked: true, ..Default::default() };
+        assert_eq!(host_input(&mut s, held, 3.0).0, HostNow::default());
+        assert_eq!(host_input(&mut s, held, 3.0 + SETTLE).0, SCENE);
+        assert!(host_input(&mut s, HostInput { jump: true, ..held }, 3.1 + SETTLE).1, "Jump skips a scene");
+        // A conversation opening on a scene (skipped or not) ends it.
+        host_step(&mut s, SCENE, &[], &all, 4.0);
+        host_step(&mut s, SCENE, &[(HOST, 1)], &all, 4.1);
+        assert_eq!(s.fast_forward(), FAST_FORWARD);
+        let (now, _) = host_input(&mut s, talk, 4.2);
+        assert_eq!(host_step(&mut s, now, &[], &all, 4.2).send, [Msg::Over { scene: 1 }]);
+        assert_eq!(s.fast_forward(), 1.0, "no fast forward in a conversation");
+        // A film's Esc still counts outside a conversation.
+        assert!(host_input(&mut s, HostInput { film: true, esc: true, ..Default::default() }, 5.0).1);
+    }
+
+    #[test]
+    fn the_fast_forward_eases_when_the_hosts_frames_get_long_and_comes_back() {
+        let mut e = Ease::start(0.0);
+        // Frames of 2 s (the report's): halved each frame down to the scene's own pace.
+        let mut t = 0.0;
+        let mut seen = vec![];
+        for _ in 0..6 {
+            t += 2.0;
+            e.frame(2.0, t);
+            seen.push(e.scale);
+        }
+        assert_eq!(seen, [5.0, 2.5, 1.25, 1.0, 1.0, 1.0]);
+        // Frames of 14 ms again: back to the full speed-up, a quarter at a time.
+        let mut steps = 0;
+        while e.scale < FAST_FORWARD {
+            t += 0.014;
+            if e.frame(0.014, t).is_some() {
+                steps += 1;
+            }
+            assert!(steps < 20, "it comes back");
+        }
+        assert_eq!(e.scale, FAST_FORWARD);
+        // A frame a little long now and then changes nothing at once: the average and the
+        // wait between changes smooth it.
+        let before = e.scale;
+        t += 0.08;
+        assert_eq!(e.frame(0.08, t), None);
+        assert_eq!(e.scale, before);
+        // Frames between the room to grow and the budget hold the speed-up where it is.
+        let mut e = Ease::start(0.0);
+        e.scale = 4.0;
+        for i in 1..100 {
+            assert_eq!(e.frame(0.045, i as f32 * 0.045), None);
+        }
+    }
+
+    #[test]
+    fn a_steady_30_fps_host_gets_its_full_speed_up_back_after_a_hitch() {
+        const FRAME: f32 = 1.0 / 30.0;
+        let mut e = Ease::start(0.0);
+        let mut t = 0.0;
+        let mut run = |e: &mut Ease, dt: f32, n: u32| {
+            for _ in 0..n {
+                t += dt;
+                e.frame(dt, t);
+            }
+        };
+        run(&mut e, FRAME, 60);
+        assert_eq!(e.scale, FAST_FORWARD, "30 frames a second is within the budget");
+        run(&mut e, 0.1, 1);
+        assert!(e.scale < FAST_FORWARD, "the hitch halves it");
+        run(&mut e, FRAME, 90);
+        assert_eq!(e.scale, FAST_FORWARD, "back within three seconds");
+        // Several hitches in a row, down to the scene's own pace: it still comes back.
+        run(&mut e, 0.6, 5);
+        assert_eq!(e.scale, 1.0);
+        run(&mut e, FRAME, 300);
+        assert_eq!(e.scale, FAST_FORWARD);
+    }
+
+    /// A host whose frames take longer the faster the clock runs settles on a speed-up: once
+    /// it has grown back it is not halved again.
+    #[test]
+    fn a_host_near_the_frame_budget_does_not_swing() {
+        for base in [0.0f32, 0.01, 0.02, 0.03, 0.045, 0.049] {
+            for full in [0.045f32, 0.049, 0.051, 0.055, 0.07, 0.1, 0.2] {
+                let mut e = Ease::start(0.0);
+                let (mut t, mut grown) = (0.0, false);
+                for _ in 0..2000 {
+                    let dt = base + (full - base).max(0.0) * e.scale / FAST_FORWARD;
+                    let before = e.scale;
+                    t += dt;
+                    if e.frame(dt, t).is_some() {
+                        assert!(!(grown && e.scale < before), "base {base}, at full speed {full}: down again to {} after growing", e.scale);
+                        grown |= e.scale > before;
+                    }
+                }
+            }
+        }
+        // Frames about the budget whatever the speed-up: it only ever goes down.
+        let mut e = Ease::start(0.0);
+        let (mut t, mut last) = (0.0, e.scale);
+        for i in 0..2000 {
+            let dt = if i % 2 == 0 { 0.045 } else { 0.056 };
+            t += dt;
+            e.frame(dt, t);
+            assert!(e.scale <= last);
+            last = e.scale;
+        }
+    }
+
+    #[test]
+    fn a_skipped_scene_on_a_slow_host_runs_less_fast() {
+        let all = party(&[0]);
+        let mut s = skip(SkipRule::Anyone);
+        host_step(&mut s, SCENE, &[(HOST, 1)], &all, 0.0);
+        host_step(&mut s, SCENE, &[(HOST, 1)], &all, 0.01);
+        assert_eq!(s.fast_forward(), FAST_FORWARD);
+        host_step(&mut s, SCENE, &[], &all, 2.01);
+        assert_eq!(s.fast_forward(), FAST_FORWARD / 2.0, "a 2 s frame halves it");
+        host_step(&mut s, SCENE, &[], &all, 4.01);
+        assert_eq!(s.fast_forward(), FAST_FORWARD / 4.0);
+        // The next skipped scene starts at the full speed-up.
+        host_step(&mut s, HostNow::default(), &[], &all, 4.02);
+        host_step(&mut s, SCENE, &[(HOST, 2)], &all, 4.03);
+        assert_eq!(s.fast_forward(), FAST_FORWARD);
     }
 
     #[test]

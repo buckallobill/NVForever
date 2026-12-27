@@ -1,0 +1,27 @@
+[[scenario]]
+name = "container-esc-pause"
+source = "#8995 (owner request): Esc in the container menu opens the pause menu over it, the menu waiting under it; Continue goes back to it as it was; Save works from that pause menu; E still closes the menu; a load from that pause menu closes it"
+note = "real keys: E opens the refrigerator, Down moves its row, Esc pauses and Esc resumes; the pause aid's second pause saves (Save, then the New Save row) and resumes from the save page; Esc pauses a third time and that pause menu loads the save (the load page's newest row)"
+areas = ["menus", "save"]
+paths = ["engine/nvf-play/src/menu.rs", "engine/nvf-play/src/menu/model.rs", "engine/nvf-play/src/pause.rs", "engine/nvf-play/src/pause/menu_tests.rs", "engine/nvf-play/src/save.rs", "engine/nvf-play/src/tiles/input.rs"]
+env = { NVFOREVER_HOME = "container-esc-pause-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_NEAR = "00105658", NVF_PLAY_TEST_KEYS = "16:e,17:down,18.5:esc,20:esc,27:e,29:e,31:esc", NVF_PLAY_TEST_PAUSE = "22:25", NVF_PLAY_TEST_PAUSE_MENU = "22.5:save,23:pick,32:load,33:pick" }
+args = ["--cell", "GSHouseInterior03", "--play", "--no-voice"]
+run_seconds = 38
+order = [[
+  'menu: open Container(0x00105658) "Refrigerator"',
+  { re = 'pause menu: open over the container menu, "Refrigerator" (container|player) list, rows \d+\|\d+, first \d+\|\d+', label = "Esc pauses over the container menu" },
+  { re = 'pause menu: back to the container menu, "Refrigerator" (container|player) list, rows \d+\|\d+', label = "Continue goes back to it" },
+  "pause menu: open over the container menu",
+  { re = 'save: wrote .*Save \d+\.nvfsave \(manual, ', label = "the save from the pause menu over the container menu is written" },
+  "pause menu: back to the container menu",
+  "menu: close",
+  'menu: open Container(0x00105658) "Refrigerator"',
+  "pause menu: open over the container menu",
+  { re = 'load: restored .*Save \d+\.nvfsave', label = "the load from the pause menu over the container menu" },
+]]
+expect = [
+  { text = "menu: close", count = 1, label = "only E closed the menu: neither Esc nor the resuming press did" },
+]
+forbid = [
+  { text = "save: not now", label = "the container menu under the pause menu refused the save" },
+]

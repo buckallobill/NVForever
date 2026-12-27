@@ -1,0 +1,153 @@
+//! #9521: what a co-op guest loots, buys and wears in the host's world is in its own save,
+//! through the file, after it leaves and joins again and after it hosts from that save;
+//! what the host's story handed it is not, and the guest is told so once. Synthetic
+//! records built in memory (no game data).
+
+use super::*;
+use crate::script_draw::tests::{play_over, record, sub, top};
+use fnv_game::coop_rewards::Gift;
+use fnv_sim::inventory::Extra;
+use fnv_sim::FormId;
+
+const ME: FormId = FormId::PLAYER_REF;
+const CAPS: FormId = FormId(0xF);
+const RIFLE: FormId = FormId(0xA00);
+const JACKET: FormId = FormId(0xA01);
+const JUNK: FormId = FormId(0xA02);
+const ROUNDS: FormId = FormId(0xA03);
+const BERET: FormId = FormId(0xA04);
+const CRATE: FormId = FormId(0xB00);
+const SHOP: FormId = FormId(0xB01);
+const QUEST: FormId = FormId(0x900);
+
+fn z(s: &str) -> Vec<u8> {
+    [s.as_bytes(), &[0]].concat()
+}
+
+/// A run of the game over the test's records with the save file `load` put back, as a load
+/// does: a crate to loot, a shop's stock and nothing carried.
+fn run(dir: &std::path::Path, load: Option<&std::path::Path>) -> World {
+    let item = |sig: &[u8; 4], id: FormId, edid: &str, name: &str, data: Vec<u8>| record(sig, 0, id.0, &[sub(b"EDID", z(edid)), sub(b"FULL", z(name)), sub(b"DATA", data)]);
+    // WEAP DATA: value, health, weight, damage, clip. ARMO DATA: value, health, weight.
+    let weap = [100i32.to_le_bytes().to_vec(), 100i32.to_le_bytes().to_vec(), 5f32.to_le_bytes().to_vec(), 20i16.to_le_bytes().to_vec(), vec![5]].concat();
+    let armo = [100i32.to_le_bytes().to_vec(), 100i32.to_le_bytes().to_vec(), 5f32.to_le_bytes().to_vec()].concat();
+    let misc = || [1i32.to_le_bytes().to_vec(), 0f32.to_le_bytes().to_vec()].concat();
+    // BMDT: the body slots (0x04 the upper body, 0x400 the hat), then the flags.
+    let worn = |id: FormId, edid: &str, name: &str, slots: u32| record(b"ARMO", 0, id.0, &[sub(b"EDID", z(edid)), sub(b"FULL", z(name)), sub(b"BMDT", [slots.to_le_bytes(), [0; 4]].concat()), sub(b"DATA", armo.clone())]);
+    let armor = [worn(JACKET, "TJacket", "Test Jacket", 0x04), worn(BERET, "TBeret", "Test Beret", 0x400)].concat();
+    let miscs = [item(b"MISC", CAPS, "Caps001", "Test Caps", misc()), item(b"MISC", JUNK, "TJunk", "Test Junk", misc()), item(b"MISC", ROUNDS, "TRounds", "Test Rounds", misc())].concat();
+    let play = play_over(&[
+        top(b"NPC_", &record(b"NPC_", 0, 7, &[sub(b"EDID", z("Player"))])),
+        top(b"WEAP", &item(b"WEAP", RIFLE, "TRifle", "Test Rifle", weap)),
+        top(b"ARMO", &armor),
+        top(b"MISC", &miscs),
+        top(b"CONT", &[record(b"CONT", 0, CRATE.0, &[sub(b"EDID", z("TCrate"))]), record(b"CONT", 0, SHOP.0, &[sub(b"EDID", z("TShop"))])].concat()),
+        top(b"QUST", &record(b"QUST", 0, QUEST.0, &[sub(b"EDID", z("TQuest")), sub(b"DATA", vec![0; 8])])),
+    ]);
+    let plugins = plugin_list(&play);
+    let mut scripts = ScriptState::over_plugins(play.lo.plugins);
+    let mut sim = SimState::new(play.lo, play.schema, play.index);
+    let rt = scripts.rt.as_mut().unwrap();
+    if let Some(path) = load {
+        let (_, body, _) = read_for_load(path, &plugins).unwrap();
+        rt.restore_save(&mut sim, body.game).unwrap();
+    } else {
+        crate::script::with_world(rt, &mut sim, |rt| rt.game.new_game());
+    }
+    let mut world = World::new();
+    world.insert_resource(play);
+    world.insert_resource(sim);
+    world.insert_resource(scripts);
+    world.insert_resource(SaveConfig::with_dir(Some(dir.to_path_buf())));
+    world.init_resource::<SaveHooks>();
+    world.init_resource::<SaveWrites>();
+    world.init_resource::<crate::loading::Loading>();
+    world.init_resource::<crate::corner_messages::CornerMessages>();
+    world
+}
+
+fn on_game<R>(world: &mut World, f: impl FnOnce(&mut fnv_game::Game) -> R) -> R {
+    world.resource_scope(|world, mut sim: Mut<SimState>| {
+        let mut st = world.resource_mut::<ScriptState>();
+        crate::script::with_world(st.rt.as_mut().unwrap(), &mut sim, |rt| f(&mut rt.game))
+    })
+}
+
+fn join(world: &mut World) {
+    world.insert_resource(KeepSolo);
+    keep_solo(world);
+    assert!(world.resource::<SoloBase>().0.is_some());
+    on_game(world, |g| g.coop_guest = true);
+}
+
+/// Everything the player carries, with its condition, mods and whether it is worn.
+fn carried(world: &mut World) -> Vec<(FormId, Extra, i32)> {
+    on_game(world, |g| g.world.peek(ME).unwrap().inventory.as_ref().map(|i| i.groups().collect()).unwrap_or_default())
+}
+
+/// Save and write the file, as the writer thread does.
+fn save(world: &mut World, name: &str) -> PathBuf {
+    save_now(world, &SaveRequest { name: name.into(), kind: SaveKind::Manual }).unwrap();
+    let u = world.resource_mut::<SaveWrites>().waiting.pop().unwrap();
+    fnv_save::write(&u.path, &u.header, &[], &u.body.to_bytes(), false).unwrap();
+    u.path
+}
+
+fn told(world: &mut World) -> Vec<String> {
+    world.resource_mut::<crate::corner_messages::CornerMessages>().take_announced().into_iter().map(|(t, _, _)| t).collect()
+}
+
+#[test]
+fn a_guests_loot_purchases_and_worn_gear_survive_leaving_joining_again_and_hosting() {
+    let dir = std::env::temp_dir().join(format!("nvf-coop-items-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut world = run(&dir, None);
+    on_game(&mut world, |g| g.world.add_item(ME, CAPS, 100).unwrap());
+    join(&mut world);
+    // The host's world: a used, modded rifle and rounds to loot, a jacket to buy.
+    let rifle = Extra { condition: Some(0.4), mods: 3, ..Extra::default() };
+    let jacket = Extra { condition: Some(0.7), ..Extra::default() };
+    on_game(&mut world, |g| {
+        let w = &mut g.world;
+        let crate_ref = w.place(CRATE, None, [0.0; 3], [0.0; 3], 1).unwrap();
+        let shop = w.place(SHOP, None, [0.0; 3], [0.0; 3], 1).unwrap();
+        w.add_item_extra(crate_ref, RIFLE, 1, rifle).unwrap();
+        w.add_item(crate_ref, ROUNDS, 24).unwrap();
+        w.add_item_extra(shop, JACKET, 1, jacket).unwrap();
+        // Looted, picked up and bought.
+        assert_eq!((w.transfer(crate_ref, ME, RIFLE, 1), w.transfer(crate_ref, ME, ROUNDS, 24)), (Ok(1), Ok(24)));
+        w.add_item(ME, JUNK, 3).unwrap();
+        assert_eq!((w.transfer(shop, ME, JACKET, 1), w.transfer(ME, shop, CAPS, 60)), (Ok(1), Ok(60)));
+        w.equip(ME, RIFLE).unwrap();
+        w.equip(ME, JACKET).unwrap();
+        // The host's story hands out a beret of a stage this guest did not claim, and a
+        // rifle like the guest's own.
+        let gift = |item, batch| Gift { batch, item, count: 1, quest: Some(QUEST), stage: Some(10) };
+        assert_eq!(g.take_coop_gift(&gift(BERET, 1), &mut None), Ok(1));
+        g.world.add_item(ME, RIFLE, 1).unwrap();
+        g.coop_story.record_items(&[], &[(RIFLE, Extra::default(), 1)]);
+    });
+    let worn = |e: Extra| Extra { equipped: true, ..e };
+    let none = Extra::default();
+    let own = vec![(CAPS, none, 40), (RIFLE, worn(rifle), 1), (JACKET, worn(jacket), 1), (JUNK, none, 3), (ROUNDS, none, 24)];
+    let path = save(&mut world, "first");
+    let note = |items: &str| format!("Not kept in your own save, because the host's story gave it to you: {items}");
+    assert_eq!(told(&mut world), [note("Test Rifle, Test Beret")]);
+    assert_eq!(carried(&mut world).len(), own.len() + 2, "nothing is taken in the running game");
+    // The next autosave leaves them out too and says nothing more.
+    save(&mut world, "second");
+    assert!(told(&mut world).is_empty(), "each item once");
+    // Leave: its save loads in a new run. Then it joins again, and saves with nothing new.
+    let mut world = run(&dir, Some(&path));
+    assert_eq!(carried(&mut world), own, "back in its own game");
+    join(&mut world);
+    let path = save(&mut world, "rejoined");
+    assert!(told(&mut world).is_empty(), "the host's story gave nothing this time");
+    // And hosts from that save: no guest, its claims replayed, its own save.
+    let mut world = run(&dir, Some(&path));
+    replay_claims(&mut world);
+    assert_eq!(carried(&mut world), own, "hosting from the save");
+    let path = save(&mut world, "hosted");
+    assert_eq!(carried(&mut run(&dir, Some(&path))), own);
+    let _ = std::fs::remove_dir_all(&dir);
+}

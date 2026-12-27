@@ -220,6 +220,15 @@ add or change one. A new row needs its place in `crates/nvf-settings-layout/src/
 line under the same tab and category in `docs/settings-reference.md`; the tests fail until it
 has one.
 
+### A button in the launcher
+
+Every launcher button is built with `theme::button` (or `theme::selectable` for one that
+shows whether it is on) from `crates/nvf-launcher/src/theme.rs`, naming its kind
+(`theme::Kind::Regular`, `Tab`, `Play` or `Own`), so a theme can dress each kind in one
+place. Write `ui.add(theme::button(theme::Kind::Regular, "Label"))`, not `ui.button("Label")`
+or `egui::Button::new`: the launcher's `clippy.toml` refuses those. A button with colours of
+its own (red danger, gold Save-style) uses `Kind::Own`.
+
 ## Licence
 
 NVForever is licensed under **GPL-3.0-or-later** ([LICENSE](LICENSE)). By opening a pull

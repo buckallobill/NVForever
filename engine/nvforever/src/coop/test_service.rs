@@ -243,6 +243,7 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
             };
             let admission = st.admission();
             let mut guest = Session::join_on(Box::new(st), Box::new(admission), &[host_addr], 0, &name, token);
+            guest.set_password(&password);
             let emote = std::env::var(GUEST_EMOTE_ENV).ok().and_then(|t| GuestEmote::parse(&t));
             let start = Instant::now();
             let mut welcomed: Option<Instant> = None;
@@ -267,7 +268,7 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
                 guest.tick(now);
                 for e in guest.take_events() {
                     match e {
-                        nvf_coop::net::Event::State { id: 0, state } => host_at = Some(state),
+                        nvf_coop::net::Event::State { id: 0, state, .. } => host_at = Some(state),
                         nvf_coop::net::Event::Reliable { id: 0, item } => {
                             if let Some(nvf_coop::progress::Item::Progress(nvf_coop::progress::Progress::For { what, .. })) =
                                 nvf_coop::progress::from_host(0, &item)

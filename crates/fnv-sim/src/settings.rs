@@ -68,6 +68,37 @@ pub const BUILTIN_DEFAULTS: &[(&str, Setting)] = &[
     ("fSandboxEnergyMultFurniture", Setting::Float(-0.10)),
     ("fSandboxEnergyMultIdleMarker", Setting::Float(0.05)),
     ("fSandboxEnergyMultWandering", Setting::Float(0.20)),
+    // Settings no master sets that the game's systems read (#9723) [observed: 2026-12-22, each
+    // refused a SetNumericGameSetting with FalloutNV.esm and its add-ons loaded]. The values are
+    // the ones each system already fell back to; docs/spec-notes/builtin-gmst-defaults.md, "The
+    // other systems' settings", names the note each comes from.
+    ("fMoveNoWeaponMult", Setting::Float(1.1)),
+    ("fPathingLargeActorRadius", Setting::Float(80.0)),
+    ("fAISocialRadiusToTriggerConversation", Setting::Float(1000.0)),
+    ("fJumpFallHeightMult", Setting::Float(0.0252)),
+    ("fItemConditionValueExp", Setting::Float(1.5)),
+    ("fRepairMax", Setting::Float(2.0)),
+    ("fRepairMin", Setting::Float(0.5)),
+    ("fRepairScavengeMult", Setting::Float(0.05)),
+    ("fPickPocketTargetSkillBase", Setting::Float(0.0)),
+    ("fPickPocketAmountBase", Setting::Float(0.0)),
+    ("fPickPocketMinChance", Setting::Float(5.0)),
+    ("fAITrespassWarningTimer", Setting::Float(5.0)),
+    ("fKarmaModKillingVeryEvilActor", Setting::Float(2.0)),
+    ("iCoolDownTimerSetting", Setting::Int(3)),
+    ("iMapMarkerRevealDistance", Setting::Int(1000)),
+    ("fSandboxSleepStartMin", Setting::Float(19.0)),
+    ("fSandboxSleepStartMax", Setting::Float(1.0)),
+    ("fSandboxSleepDurationMin", Setting::Float(6.0)),
+    ("fSandboxSleepDurationMax", Setting::Float(10.0)),
+    ("fSandboxBreakfastMin", Setting::Float(6.0)),
+    ("fSandboxBreakfastMax", Setting::Float(9.0)),
+    ("fSandboxLunchMin", Setting::Float(11.0)),
+    ("fSandboxLunchMax", Setting::Float(14.0)),
+    ("fSandboxDinnerMin", Setting::Float(17.0)),
+    ("fSandboxDinnerMax", Setting::Float(20.0)),
+    ("fSandboxMealDurationMin", Setting::Float(0.5)),
+    ("fSandboxMealDurationMax", Setting::Float(2.0)),
     // Weapon condition jam curve slots 5..10 (slots 1..4 are in FalloutNV.esm,
     // docs/spec-notes/combat-rules.md §17; 4 fWeaponConditionJam1..4 and 0
     // fWeaponConditionJam5..10 / fWeaponConditionReloadJam1..10 GMST records
@@ -214,6 +245,52 @@ pub const BUILTIN_DEFAULTS: &[(&str, Setting)] = &[
     // `hosI=2000` (docs/spec-notes/builtin-gmst-defaults.md, Wave 6D-10)].
     ("fHostileActorExteriorDistance", Setting::Float(3000.0)),
     ("fHostileActorInteriorDistance", Setting::Float(2000.0)),
+    // How far the player's karma goes (docs/spec-notes/crime-karma.md §4; #9148). Not in
+    // FalloutNV.esm. [observed: 2026-11-25, Fallout: New Vegas 1.4.0.525, probe
+    // w6d8p3_31b, GetNumericGameSetting in the running game, `min=-1000 max=1000`; probe
+    // w6d8_29, RewardKarma and RewardKarmaAlt stop there].
+    ("iKarmaMin", Setting::Int(-1000)),
+    ("iKarmaMax", Setting::Int(1000)),
+    // Combat's settings that no master sets (#9717) [observed: 2026-12-22, each refused a
+    // SetNumericGameSetting with FalloutNV.esm and its add-ons loaded]. The values are the
+    // ones the combat rules already used for them [documented: the GECK wiki pages named at
+    // `fnv_combat::tuning`'s SETTINGS; docs/design/vats-mode.md §17.1;
+    // docs/design/vats-classic.md §3, §7].
+    ("fDamageWeaponMult", Setting::Float(1.0)),
+    ("fDamageArmConditionBase", Setting::Float(0.2)),
+    ("fDamageArmConditionMult", Setting::Float(0.8)),
+    ("fCombatDamageBonusMeleeSneakingMult", Setting::Float(5.0)),
+    ("fAVDCritLuckMult", Setting::Float(1.0)),
+    ("fCombatDistance", Setting::Float(107.0)),
+    ("fVATSMeleeReachMult", Setting::Float(2.0)),
+    ("fVATSMeleeMaxDistance", Setting::Float(300.0)),
+    ("fUnaimedSpreadPenalty", Setting::Float(0.2)),
+    ("fWalkingSpreadPenalty", Setting::Float(0.1)),
+    ("fRunningSpreadPenalty", Setting::Float(0.2)),
+    ("fStandingSpreadPenalty", Setting::Float(0.1)),
+    ("fCrippledArm1HSpreadPenalty", Setting::Float(0.2)),
+    ("fCrippledArm2HSpreadPenalty", Setting::Float(0.4)),
+    ("fCrippledArms1HSpreadPenalty", Setting::Float(0.4)),
+    ("fCrippledArms2HSpreadPenalty", Setting::Float(0.6)),
+    ("fWobbleToSkillConversion", Setting::Float(0.5)),
+    ("fMinGunSpreadValue", Setting::Float(0.01)),
+    ("fKnockdownDamageMult", Setting::Float(0.3)),
+    ("fKnockdownDamageBase", Setting::Float(0.0)),
+    ("fKnockdownAgilMult", Setting::Float(1.0)),
+    ("fKnockdownAgilBase", Setting::Float(0.0)),
+    ("fKnockdownChance", Setting::Float(0.25)),
+    ("fKnockdownBaseHealthThreshold", Setting::Float(75.0)),
+    ("fKnockbackDamageMult", Setting::Float(10.0)),
+    ("fKnockbackDamageBase", Setting::Float(50.0)),
+    ("fKnockbackAgilMult", Setting::Float(-0.008)),
+    ("fKnockbackAgilBase", Setting::Float(1.0)),
+    ("fKnockbackTime", Setting::Float(1.0)),
+    ("fGunShellLifetime", Setting::Float(5.0)),
+    ("fVATSMaxChance", Setting::Float(95.0)),
+    ("fVATSHitChanceMult", Setting::Float(1.0)),
+    ("fVATSSkillFactor", Setting::Float(1.0)),
+    ("iVATSConcentratedFireBonus", Setting::Int(5)),
+    ("fVATSMaxEngageDistance", Setting::Float(5000.0)),
 ];
 
 /// Look up a built-in engine-default GMST by Editor ID (ASCII case-insensitive).
@@ -340,6 +417,8 @@ mod tests {
         assert_eq!(builtin_default("fSeenDataUpdateRadius"), Some(&Setting::Float(1024.0)));
         assert_eq!(builtin_default("fHostileActorExteriorDistance"), Some(&Setting::Float(3000.0)));
         assert_eq!(builtin_default("fhostileactorinteriordistance"), Some(&Setting::Float(2000.0)));
+        assert_eq!(builtin_default("iKarmaMin"), Some(&Setting::Int(-1000)));
+        assert_eq!(builtin_default("ikarmamax"), Some(&Setting::Int(1000)));
         assert_eq!(builtin_default("fWeaponConditionJam5"), Some(&Setting::Float(0.0)));
         assert_eq!(builtin_default("fweaponconditionjam6"), Some(&Setting::Float(0.0)));
         assert_eq!(builtin_default("FWEAPONCONDITIONJAM7"), Some(&Setting::Float(0.0)));

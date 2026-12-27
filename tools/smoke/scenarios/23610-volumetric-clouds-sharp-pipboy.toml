@@ -1,0 +1,20 @@
+[[scenario]]
+name = "volumetric-clouds-sharp-pipboy"
+source = "#9934 (report R-DYLXY83N): with the Sharp Pip-Boy screen row on, opening the Pip-Boy changes the view's render size, the clouds' far buffer was made again, and the weather's flat clouds showed until it was written. The last buffer now stays on the sky until the new one is written (engine/nvforever/src/medium.rs `plan`, docs/design/volumetric-medium.md, The handover)"
+note = "Goodsprings at noon at 1280x720 with FSR Performance (640x360): the Sharp Pip-Boy screen row turned on in the pause menu at 9 s, the Pip-Boy up from 14 to 19 s. Shots before, on the raise, up and on the lowering"
+areas = ["renderer", "graphics", "weather", "pipboy"]
+paths = ["engine/nvforever/src/medium.rs", "engine/nvforever/src/volumetric_clouds.rs", "engine/nvforever/src/upscaler/pipboy_native.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_PAUSE = "8:11", NVF_PLAY_TEST_SETTINGS = "9:pipboy-native-res", NVF_PLAY_TEST_PIPBOY = "14:open,19:close", NVF_PLAY_TEST_SHOTS = "13:clouds_pipboy_before.png,14.2:clouds_pipboy_raise.png,17:clouds_pipboy_up.png,19.2:clouds_pipboy_lower.png" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--weather", "NVBlackMountainWeather", "--size", "1280x720", "--fsr", "performance", "--graphics-only", "volumetric-clouds"]
+run_seconds = 23
+order = [[
+  { text = "volumetric medium: far buffer 214x120 written whole", label = "the clouds drawn at FSR's render size" },
+  { text = "sharp pip-boy screen: the view drawn at the window's size while the Pip-Boy is up", label = "the raise changes the render size" },
+  { text = "volumetric medium: far buffer 427x240 written whole", label = "the clouds drawn at the window's size" },
+  { text = "sharp pip-boy screen: the chosen upscaling back", label = "the lowering changes it back" },
+]]
+forbid = [
+  { text = "volumetric medium: hand-back to the flat layers", label = "the flat clouds shown while the Pip-Boy comes up or goes down (#9934)" },
+  { text = "Caught rendering error", label = "a rendering (validation) error while the far buffer is swapped" },
+]
+manual = "The four pictures: the same volumetric clouds in each, no flat cloud texture over the sky"

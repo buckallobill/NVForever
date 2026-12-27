@@ -30,6 +30,7 @@
 //! Log lines: `world marks: ping at (x, y, z)[ on <name>]` and `world marks: <player>
 //! pinged …`; `world marks: name tags on/off`.
 
+use crate::sim::RefNames as _;
 use fnv_util::words::{tr, trf};
 use bevy::image::CompressedImageFormatSupport;
 use bevy::prelude::*;

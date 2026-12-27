@@ -215,6 +215,7 @@ fn spawn_projectile_visual(
                 tf,
                 Visibility::Inherited,
                 PendingFormModel { form, model, color },
+                crate::place_layers::InCurrentPlace,
             ))
             .id(),
         (ProjectileVisual::Asset(asset), VisualSelection::Procedural | VisualSelection::Gltf) => {
@@ -231,6 +232,7 @@ fn spawn_projectile_visual(
                         MeshMaterial3d(mat),
                         tf,
                         Visibility::Inherited,
+                        crate::place_layers::InCurrentPlace,
                     ))
                     .id()
             } else if let Some(p2a_bridge) = p2a.filter(|_| {
@@ -300,6 +302,7 @@ fn spawn_default_orb(
             MeshMaterial3d(mat),
             tf,
             Visibility::Inherited,
+            crate::place_layers::InCurrentPlace,
         ))
         .id()
 }
@@ -330,6 +333,7 @@ fn spawn_impact_flash(
             MeshMaterial3d(mat),
             Transform::from_translation(nvf_play::space::to_bevy(game_pos)),
             Visibility::Inherited,
+            crate::place_layers::InCurrentPlace,
         ))
         .id();
     state.flashes.push(ImpactFlash {

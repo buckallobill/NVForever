@@ -1,0 +1,13 @@
+[[scenario]]
+name = "vikki-vance-sconce-glow"
+source = "issue #9699 (player report R-6XFZYMCS): the glow card of the Vikki and Vance casino's wall sconces (NeoclassicalSconceFreelyplaced:9, unlit, ONE / ONE, no texture) ended in a step at its black outline, a pale trapezoid on the wall: its vertex colours were made linear by one curve and taken back by another (docs/spec-notes/nif.md section 6 'Fog on added light')"
+note = "The report's spot, facing the sconce 0x000A573B; one frame in target/smoke (vikki_sconce.png). gomorrah-suite-sconce-glow is the same lamp in another room"
+areas = ["materials", "interiors"]
+paths = ["engine/nvf-assets/src/nif_material.wesl", "engine/nvf-assets/src/nif_material.rs", "engine/nvf-assets/src/nif_spawn.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_LOOK = "7:3:20", NVF_PLAY_TEST_SHOTS = "10:vikki_sconce.png" }
+args = ["--play", "--cell", "VikkiAndVance", "--pos=2314,4759,7297", "--heading", "3", "--no-voice", "--no-messages"]
+run_seconds = 12
+manual = "vikki_sconce.png: the wash of light above the bowl fades out into the wall; no trapezoid with an edge shows"
+expect = [
+  { re = 'test aid: screenshot .*vikki_sconce\.png', label = "the frame facing the sconce is saved" },
+]

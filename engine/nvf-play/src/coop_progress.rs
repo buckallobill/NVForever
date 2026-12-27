@@ -70,6 +70,9 @@ pub const DOWN_HOLD: f64 = 3.0;
 pub const RELOAD_DELAY: f64 = 0.5;
 /// A guest down with nobody near loads its last save after this long (seconds).
 pub const ALONE_HOLD: f64 = 5.0;
+/// A guest told to load the last shared save is taken to be loading it for this long
+/// (seconds): past it, the load failed, and a guest down alone goes back to its own [design].
+pub const RELOAD_UNDER_WAY: f64 = 30.0;
 /// The last shared save's path, kept across the restart a load makes.
 pub const SHARED_ENV: &str = "NVF_COOP_SHARED_SAVE";
 /// Set on a guest that loads for everyone being down: its new run goes beside the host
@@ -92,7 +95,8 @@ pub enum Role {
 /// Shared progression between the games (nvf-coop `progress::Progress`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Shared {
-    Reward { quest: u32, xp: u32, caps: u32 },
+    /// `award`: the host's number for it (0: none; `fnv_game::coop_rewards::QuestReward`).
+    Reward { quest: u32, award: u64, xp: u32, caps: u32 },
     Save { stamp: u32, kind: SaveKind },
     Reload { stamp: u32 },
     /// A hand-out of the host's scripts (`fnv_game::coop_rewards`):
@@ -126,6 +130,12 @@ pub struct CoopProgress {
     pub inbox: Vec<(u8, Shared)>,
     /// To send.
     pub outbox: Vec<Shared>,
+    /// Host: early quest completion rewards to send immediately on the optional kind-32 lane
+    /// (`nvf_coop::reward_early`, feature 8652); drained by nvforever's `coop::progress`.
+    pub early_outbox: Vec<nvf_coop::reward_early::RewardEarly>,
+    /// Guest: early quest completion rewards heard from the host on the optional kind-32 lane;
+    /// filled by nvforever's `coop::progress`.
+    pub early_inbox: Vec<nvf_coop::reward_early::RewardEarly>,
     pub saves: SharedSaves,
     /// A guest: the hand-out batch being taken, and whether it had Caravan cards before it.
     pub gift_batch: Option<(u32, bool)>,
@@ -219,6 +229,8 @@ struct Away {
     name: String,
     /// It shared quest progress when it dropped.
     on: bool,
+    /// It sat out a questline then.
+    sat_out: bool,
     since: std::time::Instant,
     backlog: Vec<Shared>,
     warned: std::collections::BTreeSet<u32>,
@@ -248,7 +260,7 @@ impl Returns {
             if here(ch).is_none() && !self.away.contains_key(&ch) {
                 let name = names.get(id).cloned().unwrap_or_else(|| trf("Player {n}", &[("n", &(id + 1))]));
                 gone.push(name.clone());
-                self.away.insert(ch, Away { name, on, since: now, backlog: Vec::new(), warned: Default::default() });
+                self.away.insert(ch, Away { name, on, sat_out: false, since: now, backlog: Vec::new(), warned: Default::default() });
             }
         }
         let mut back = Vec::new();
@@ -296,6 +308,16 @@ impl Returns {
         warn
     }
 
+    /// Whether each player away sat out a questline (`sat_out`: masks by id), while its id's
+    /// entries are still there: they go once it has left.
+    pub fn note_sat_out(&mut self, joint: &std::collections::BTreeMap<u8, (u64, bool)>, sat_out: &std::collections::BTreeMap<u8, u64>) {
+        for (id, (ch, _)) in joint {
+            if let Some(a) = self.away.get_mut(ch) {
+                a.sat_out = sat_out.get(id).is_some_and(|m| *m != 0);
+            }
+        }
+    }
+
     /// Players away now.
     pub fn away(&self) -> usize {
         self.away.len()
@@ -305,6 +327,11 @@ impl Returns {
     /// `fnv_game::Game::coop_joint_away`).
     pub fn away_sharing(&self) -> bool {
         self.away.values().any(|a| a.on)
+    }
+
+    /// Whether a player away shared quest progress and sat out a questline.
+    pub fn away_sitting_out(&self) -> bool {
+        self.away.values().any(|a| a.on && a.sat_out)
     }
 }
 
@@ -379,12 +406,16 @@ pub struct SharedSaves {
     last_at: Option<f64>,
     /// The host's all-down watch: since when everyone is down, and when the reload was told.
     down_since: Option<f64>,
-    told_at: Option<f64>,
+    told_at: Option<(f64, PathBuf)>,
     loaded: bool,
     told_no_save: bool,
     /// A guest's watch while down alone: since when, and whether it loaded or said so.
     alone_since: Option<f64>,
     alone_done: bool,
+    /// A guest told to load the last shared save: heard, and since when it is loading
+    /// ([`RELOAD_UNDER_WAY`]).
+    reload_heard: bool,
+    reload_at: Option<f64>,
 }
 
 impl SharedSaves {
@@ -449,6 +480,17 @@ impl SharedSaves {
 
     /// The host's watch, each frame: `all_down` now, at `now` (seconds).
     pub fn down(&mut self, all_down: bool, now: f64) -> DownStep {
+        // Guests can disappear or respawn as soon as they hear the order.
+        // Finish that same reload before considering a change of roster.
+        if let Some((t, path)) = &self.told_at {
+            if now - t < RELOAD_DELAY {
+                return DownStep::Wait;
+            }
+            let path = path.clone();
+            self.told_at = None;
+            self.loaded = true;
+            return DownStep::Load(path);
+        }
         if !all_down {
             self.down_since = None;
             self.told_at = None;
@@ -467,24 +509,21 @@ impl SharedSaves {
             self.told_no_save = true;
             return DownStep::NoSave;
         };
-        match self.told_at {
-            None => {
-                self.told_at = Some(now);
-                DownStep::TellReload
-            }
-            Some(t) if now - t >= RELOAD_DELAY => {
-                self.loaded = true;
-                DownStep::Load(path)
-            }
-            Some(_) => DownStep::Wait,
-        }
+        self.told_at = Some((now, path));
+        DownStep::TellReload
     }
 }
 
 impl SharedSaves {
     /// A guest's watch, each frame: down with nobody near (`alone`) at `now`.
     pub fn alone(&mut self, alone: bool, now: f64) -> DownStep {
-        if !alone {
+        if std::mem::take(&mut self.reload_heard) {
+            self.reload_at = Some(now);
+        }
+        // Everyone's reload is on its way (the host, loading too, is gone for a while):
+        // this game's own save is not loaded over it.
+        let reloading = self.reload_at.is_some_and(|t| now - t < RELOAD_UNDER_WAY);
+        if !alone || reloading {
             self.alone_since = None;
             self.alone_done = false;
             return DownStep::Wait;
@@ -611,9 +650,45 @@ fn take_inbox(
         say(&mut corner, trf("Back with {host}: caught up on what you missed", &[("host", &host)]));
         info!("co-op: {caught_up} catch-up messages from the host");
     }
+    // Optional early quest completion rewards from the host (#8652): paid on first receipt
+    // and recorded in CoopAwards so the later reliable Shared::Reward pays only the remainder.
+    let early_inbox = std::mem::take(&mut p.early_inbox);
+    if p.role == Role::Guest {
+        for r in early_inbox {
+            let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else {
+                warn!("co-op: an early quest reward came before the scripts run: {} XP, {} caps skipped", r.xp, r.caps);
+                continue;
+            };
+            let quest = FormId(r.quest);
+            let name = rt.game.data.name(quest);
+            let host = host_name.as_deref().unwrap_or("The host").to_string();
+            // Sync off still takes every reward (design §3), so the early part is paid then too.
+            if !rt.game.coop_takes_quest_reward((quest != fnv_game::coop_rewards::SCRIPT_XP).then_some(quest)) {
+                info!("co-op: the host's early reward for {name} ({} XP, {} caps): not taken, this player does not sync it", r.xp, r.caps);
+                continue;
+            }
+            if rt.game.coop_reward_done_here(quest) {
+                info!("co-op: the host completed {name} (early, {} XP, {} caps): this player completed it in its own game", r.xp, r.caps);
+                continue;
+            }
+            let caps_i32 = r.caps.min(i32::MAX as u32) as i32;
+            let taken = match sim.as_deref_mut() {
+                Some(sim) => crate::script::with_world(rt, sim, |rt| rt.game.take_coop_early_reward(r.award, f64::from(r.xp), caps_i32)),
+                None => Err("no simulation world".to_string()),
+            };
+            match taken {
+                Ok(None) => info!("co-op: the host's early reward for {name} (award {}, {} XP, {} caps): already taken", r.award, r.xp, r.caps),
+                Ok(Some(gained)) => {
+                    let shown = rt.game.data.quests.get(&quest).and_then(|d| d.name.clone()).filter(|n| !n.trim().is_empty());
+                    say(&mut corner, reward_line(&host, shown.as_deref(), gained, caps_i32 as u32));
+                }
+                Err(e) => warn!("co-op: the early reward for {name} could not be given: {e}"),
+            }
+        }
+    }
     for (id, what) in inbox {
         match what {
-            Shared::Reward { quest, xp, caps } if p.role == Role::Guest && id == 0 => {
+            Shared::Reward { quest, award, xp, caps } if p.role == Role::Guest && id == 0 => {
                 let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else {
                     warn!("co-op: a quest reward came before the scripts run: {xp} XP, {caps} caps lost");
                     continue;
@@ -635,21 +710,22 @@ fn take_inbox(
                 // Into the played world (`crate::script::with_world`): outside it the
                 // runtime holds a stand-in, whose caps no menu shows (a guest's +50 caps
                 // never reached its Pip-Boy [design: a found bug]).
+                let caps_i32 = caps.min(i32::MAX as u32) as i32;
                 let taken = match sim.as_deref_mut() {
-                    Some(sim) => crate::script::with_world(rt, sim, |rt| rt.game.take_coop_quest_reward(FormId(quest), xp as f64, caps as i32)),
+                    Some(sim) => crate::script::with_world(rt, sim, |rt| rt.game.take_coop_award(FormId(quest), award, xp as f64, caps_i32)),
                     None => Err("no simulation world".to_string()),
                 };
                 match taken {
                     Ok(None) => info!("co-op: the host's reward for {name} ({xp} XP, {caps} caps): already taken for this completion"),
                     // Script XP no completion claimed (`fnv_game::coop_rewards::SCRIPT_XP`).
-                    Ok(Some(gained)) if FormId(quest) == fnv_game::coop_rewards::SCRIPT_XP => say(&mut corner, trf("+{xp} XP, earned with {host}", &[("xp", &gained), ("host", &host)])),
+                    Ok(Some((gained, _))) if FormId(quest) == fnv_game::coop_rewards::SCRIPT_XP => say(&mut corner, trf("+{xp} XP, earned with {host}", &[("xp", &gained), ("host", &host)])),
                     // The host by its character's name (its name in the lobby).
                     // The quest's COMPLETED line came with its own message ([`Shared::QuestEnded`]).
                     // By the quest's shown name (its FULL), never its editor ID ("VMS19" on
                     // screen [design: a found bug]); a quest with none: "a quest".
-                    Ok(Some(gained)) => {
+                    Ok(Some((gained, rem_caps))) => {
                         let shown = rt.game.data.quests.get(&FormId(quest)).and_then(|d| d.name.clone()).filter(|n| !n.trim().is_empty());
-                        say(&mut corner, reward_line(&host, shown.as_deref(), gained, caps))
+                        say(&mut corner, reward_line(&host, shown.as_deref(), gained, rem_caps.max(0) as u32))
                     }
                     Err(e) => warn!("co-op: the reward for {name} could not be given: {e}"),
                 }
@@ -738,6 +814,7 @@ fn take_inbox(
                     // (nvforever `coop::rejoin`).
                     std::env::set_var(REJOIN_ENV, "1");
                     std::env::set_var(SYNC_ENV, "1");
+                    p.saves.reload_heard = true;
                     load.write(LoadRequest { path });
                 }
                 None => say(&mut corner, tr("Everyone is down, and this game has no shared save to go back to").into()),
@@ -1059,14 +1136,31 @@ fn quest_sync_view(
     view.set_if_neq(next);
 }
 
+/// Whether the host's script XP waits for its quest's completion instead of going to the
+/// guests at once (#8656). A guest with Quest Sync off takes both quest rewards and questless
+/// `SCRIPT_XP` (#8636), so sending at once does not mis-route for it. One with sync on that
+/// sits out a questline refuses that line's quests but takes `SCRIPT_XP`: while one is here,
+/// or is away and gets a catch-up when it is back, the XP must keep its quest.
+fn holds_script_xp(p: &CoopProgress) -> bool {
+    p.returns.away_sitting_out() || p.joint_peers.iter().any(|(id, &(_, on))| on && p.joint_sat_out.get(id).copied().unwrap_or(0) != 0)
+}
+
+/// A new run's ledger. Its award numbers start at a random one: a guest remembers those of
+/// other hosts and of this one's earlier runs.
+fn host_ledger() -> fnv_game::coop_rewards::RewardLedger {
+    let mut l = fnv_game::coop_rewards::RewardLedger::default();
+    l.on = true;
+    l.last_award = nvf_coop::net::new_token();
+    l
+}
+
 /// The host: rewards of the quests it completed, for the guests.
 fn rewards(mut p: ResMut<CoopProgress>, script: Option<ResMut<ScriptState>>, mut corner: Option<ResMut<crate::corner_messages::CornerMessages>>) {
     let Some(mut st) = script else { return };
     let Some(rt) = st.rt.as_mut() else { return };
     let host = p.role == Role::Host;
     if rt.game.coop_rewards.on != host {
-        rt.game.coop_rewards = fnv_game::coop_rewards::RewardLedger::default();
-        rt.game.coop_rewards.on = host;
+        rt.game.coop_rewards = if host { host_ledger() } else { fnv_game::coop_rewards::RewardLedger::default() };
     }
     // Joint progression (`fnv_game::coop_joint`): a guest tells the host its choice and
     // character once; the host keeps the game's guest list current and sends its offers.
@@ -1096,6 +1190,7 @@ fn rewards(mut p: ResMut<CoopProgress>, script: Option<ResMut<ScriptState>>, mut
         }
     }
     if !host {
+        p.early_outbox.clear();
         rt.game.coop_joint_away = false;
         return;
     }
@@ -1104,6 +1199,7 @@ fn rewards(mut p: ResMut<CoopProgress>, script: Option<ResMut<ScriptState>>, mut
     {
         let p = &mut *p;
         let (gone, back) = p.returns.track(&p.joint_peers, &p.connected, &p.peer_names, now);
+        p.returns.note_sat_out(&p.joint_peers, &p.joint_sat_out);
         for n in gone {
             say(&mut corner, trf("{name} dropped: what they miss reaches them when they are back", &[("name", &n)]));
         }
@@ -1164,13 +1260,22 @@ fn rewards(mut p: ResMut<CoopProgress>, script: Option<ResMut<ScriptState>>, mut
         info!("co-op: {} {}: to the guests", rt.game.data.name(q), if failed { "failed" } else { "completed" });
         p.outbox.push(Shared::QuestEnded { quest: q.0, failed });
     }
+    rt.game.coop_rewards.send_loose_now = !holds_script_xp(&p);
     for r in rt.game.coop_rewards.due(rt.game.frame) {
         if r.quest == fnv_game::coop_rewards::SCRIPT_XP {
             info!("co-op: {} XP from the host's scripts, no quest completed: to the guests", r.xp);
         } else {
             info!("co-op: {} completed: {} XP and {} caps to the guests", rt.game.data.name(r.quest), r.xp, r.caps);
         }
-        p.outbox.push(Shared::Reward { quest: r.quest.0, xp: r.xp.max(0.0) as u32, caps: r.caps.max(0) as u32 });
+        p.outbox.push(Shared::Reward { quest: r.quest.0, award: r.award, xp: r.xp.max(0.0) as u32, caps: r.caps.max(0) as u32 });
+    }
+    for r in rt.game.coop_rewards.early(rt.game.frame) {
+        let xp = r.xp.clamp(0.0, f64::from(u32::MAX)).trunc() as u32;
+        let caps = r.caps.max(0) as u32;
+        if xp > 0 || caps > 0 {
+            info!("co-op: {} completed (early, award {}): {} XP and {} caps to the guests", rt.game.data.name(r.quest), r.award, xp, caps);
+            p.early_outbox.push(nvf_coop::reward_early::RewardEarly { quest: r.quest.0, award: r.award, xp, caps });
+        }
     }
     // Kept for the players away, and the host warned while one dropped just now.
     if p.returns.away() > 0 {
@@ -1589,6 +1694,18 @@ mod tests {
     }
 
     #[test]
+    fn a_guest_loading_for_everyone_does_not_also_load_as_if_alone() {
+        let mut s = SharedSaves { last: Some(path("q.nvs")), reload_heard: true, ..Default::default() };
+        // The host has left for its own load: the guest is alone, but already loading.
+        assert_eq!(s.alone(true, 100.0), DownStep::Wait);
+        assert_eq!(s.alone(true, 100.0 + ALONE_HOLD), DownStep::Wait);
+        // The load never happened: down alone counts again, from the start.
+        let after = 100.0 + RELOAD_UNDER_WAY;
+        assert_eq!(s.alone(true, after), DownStep::Wait);
+        assert_eq!(s.alone(true, after + ALONE_HOLD), DownStep::Load(path("q.nvs")));
+    }
+
+    #[test]
     fn everyone_down_needs_every_player() {
         assert!(everyone_down(true, [(true, false), (false, true)]), "a lost player cannot revive");
         assert!(!everyone_down(true, [(true, false), (false, false)]));
@@ -1615,6 +1732,18 @@ mod tests {
         assert_eq!(s.down(true, 20.0 + DOWN_HOLD + 0.1), DownStep::Wait, "the message goes out first");
         assert_eq!(s.down(true, 20.0 + DOWN_HOLD + RELOAD_DELAY), DownStep::Load(path("shared.nvs")));
         assert_eq!(s.down(true, 30.0), DownStep::Wait, "once");
+    }
+
+    #[test]
+    fn the_host_finishes_the_reload_it_announced_even_if_the_last_guest_leaves() {
+        let mut s = SharedSaves::default();
+        s.saved(&path("shared.nvs"), false, 0.0);
+        assert_eq!(s.down(true, 0.0), DownStep::Wait);
+        assert_eq!(s.down(true, DOWN_HOLD), DownStep::TellReload);
+        assert_eq!(s.down(false, DOWN_HOLD + 0.1), DownStep::Wait);
+        s.saved(&path("later.nvs"), false, DOWN_HOLD + 0.2);
+        assert_eq!(s.down(false, DOWN_HOLD + RELOAD_DELAY), DownStep::Load(path("shared.nvs")));
+        assert_eq!(s.down(false, DOWN_HOLD + 1.0), DownStep::Wait);
     }
 
     #[test]
@@ -1656,7 +1785,7 @@ mod tests {
         let w = r.record(&stage(40, vec![5, 10, 20, 30]), name, t0 + Duration::from_secs(10));
         assert_eq!(w, vec!["Rowan dropped 10 s ago: they get Bye Bye Love when they are back".to_string()]);
         assert!(r.record(&stage(50, vec![5, 10, 20, 30, 40]), name, t0 + Duration::from_secs(12)).is_empty(), "once per quest");
-        assert!(r.record(&Shared::Reward { quest: 0x19, xp: 100, caps: 0 }, name, t0 + Duration::from_secs(70)).is_empty(), "past the minute: no warning");
+        assert!(r.record(&Shared::Reward { quest: 0x19, award: 5, xp: 100, caps: 0 }, name, t0 + Duration::from_secs(70)).is_empty(), "past the minute: no warning");
         assert!(r.record(&Shared::Save { stamp: 1, kind: SaveKind::Auto }, name, t0).is_empty());
         // Back with a new id (a new join, same character): all three, in order, for it alone.
         let joint2: BTreeMap<u8, (u64, bool)> = [(3, (0xAAAA, true)), (2, (0xBBBB, true))].into();
@@ -1668,7 +1797,7 @@ mod tests {
         assert_eq!(back[0].id, 3);
         let to3 = |w: Shared| Shared::For { to: 3, what: Box::new(w) };
         let st = |s: i32, prior: Vec<i32>| Shared::Stage { quest: 0x21A, stage: s, line: 0, line_end: false, prior, to: 0b1000 };
-        assert_eq!(back[0].items, vec![to3(st(40, vec![5, 10, 20, 30])), to3(st(50, vec![5, 10, 20, 30, 40])), to3(Shared::Reward { quest: 0x19, xp: 100, caps: 0 })]);
+        assert_eq!(back[0].items, vec![to3(st(40, vec![5, 10, 20, 30])), to3(st(50, vec![5, 10, 20, 30, 40])), to3(Shared::Reward { quest: 0x19, award: 5, xp: 100, caps: 0 })]);
         assert_eq!(r.away(), 0);
         // Back without sharing quest progress: rewards only.
         let (_, _) = r.track(&joint2, &[2].into(), &names2, t0);
@@ -1677,6 +1806,62 @@ mod tests {
         let off: BTreeMap<u8, (u64, bool)> = [(3, (0xAAAA, false))].into();
         let (_, back) = r.track(&off, &[3].into(), &names2, t0);
         assert_eq!(back[0].items, vec![to3(Shared::QuestEnded { quest: 0x21A, failed: false })]);
+    }
+
+    /// A guest that left while it sat out a questline is caught up under the quest that paid,
+    /// which it can refuse, never with the same XP as questless script XP; one that sat
+    /// nothing out, or did not share, holds nothing back.
+    #[test]
+    fn script_xp_keeps_its_quest_for_an_away_guest_that_sat_out_a_questline() {
+        use fnv_game::coop_rewards::{RewardLedger, AFTER};
+        let t0 = std::time::Instant::now();
+        let quest = FormId(0x21A);
+        for (on, mask, held) in [(true, 0b10, true), (true, 0, false), (false, 0b10, false)] {
+            let mut p = CoopProgress::default();
+            p.joint_peers.insert(1, (0xAAAA, on));
+            p.joint_sat_out.insert(1, mask);
+            assert_eq!(holds_script_xp(&p), held, "here: {on} {mask:b}");
+            // It drops, and later its id's entries go.
+            p.returns.track(&p.joint_peers, &p.connected, &p.peer_names, t0);
+            p.returns.note_sat_out(&p.joint_peers, &p.joint_sat_out);
+            p.joint_peers.clear();
+            p.joint_sat_out.clear();
+            p.returns.track(&p.joint_peers, &p.connected, &p.peer_names, t0);
+            p.returns.note_sat_out(&p.joint_peers, &p.joint_sat_out);
+            assert_eq!(holds_script_xp(&p), held, "away: {on} {mask:b}");
+
+            // The line's script pays, and its quest completes a frame later.
+            let mut l = RewardLedger::default();
+            l.on = true;
+            l.send_loose_now = !holds_script_xp(&p);
+            l.paying(Some(quest));
+            l.gain(100, 50.0, 0);
+            l.paying(None);
+            let mut due = l.due(100);
+            l.completed(101, quest);
+            due.extend(l.due(101 + AFTER));
+            assert_eq!(due.iter().map(|r| (r.quest, r.xp)).collect::<Vec<_>>(), vec![(if held { quest } else { fnv_game::coop_rewards::SCRIPT_XP }, 50.0)]);
+
+            // Back: nothing is held for it as an away player any more.
+            p.connected.insert(2);
+            p.joint_peers.insert(2, (0xAAAA, on));
+            p.returns.track(&p.joint_peers, &p.connected, &p.peer_names, t0);
+            assert!(!p.returns.away_sitting_out());
+        }
+    }
+
+    /// Two runs of a host (or two hosts) started at the same moment number the same quest's
+    /// completion apart.
+    #[test]
+    fn two_host_runs_never_give_the_same_award() {
+        let award = || {
+            let mut l = host_ledger();
+            l.gain(1, 100.0, 0);
+            l.completed(1, FormId(0x21A));
+            l.early(1)[0].award
+        };
+        let (a, b) = (award(), award());
+        assert!(a != 0 && b != 0 && a.abs_diff(b) > 1 << 20, "{a:#x} {b:#x}");
     }
 
     /// A reward's corner line names the quest as the player sees it, never by editor ID.

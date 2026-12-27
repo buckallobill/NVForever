@@ -14,5 +14,6 @@ expect = [
   { re = 'particles: 0008D36C \S*repbay\.nif emits as its Forward says: 56 of 56 systems', label = "its emitters follow Forward" },
   { text = "playgroup: AnimationTest plays Right", label = "the rockets launch" },
   { re = 'particles: 0008D36C \S*repbay\.nif emits as its Right says: 56 of 56 systems', label = "and then Right" },
+  { re = 'particles: \S*repbay\.nif: blended squares (?P<n>[\d.]+) deep in the middle one of 56 systems', range = [2, 40], label = "the rockets' smoke is as deep as it lies along their way (16.6; without the rockets' travel about 60, and 850 at most, it drew as solid lumps, #10052)" },
   { re = 'particles: born in \S*repbay\.nif: .*\bPFire01 (?P<n>\d+)', range = [300, 1200], label = "PFire01 burns for Right's 0.5 s only (about 600), not all the time" },
 ]

@@ -49,6 +49,12 @@ pub struct Custom {
     /// it, read through [`Picture`]'s methods, so values this launcher does not understand
     /// are written back unchanged.
     pub picture: Option<Picture>,
+    /// The button pictures (phase 3): the `buttons` object as the file holds it (a key for each
+    /// kind: play, regular, tab), read through [`Custom::part_file`] and the like, so values
+    /// this launcher does not understand are written back unchanged.
+    pub buttons: Option<Map<String, Value>>,
+    /// The window icon (phase 3): the `icon` object as the file holds it.
+    pub icon: Option<Map<String, Value>>,
     /// The file's fields this launcher does not know, written back unchanged.
     pub extra: Map<String, Value>,
 }
@@ -81,6 +87,51 @@ impl Fit {
             Fit::Contain => "Contain",
             Fit::Stretch => "Stretch",
         }
+    }
+}
+
+/// The button kinds that can have pictures, as theme.json's `buttons` keys: the order of
+/// [`crate::theme::Kind::Play`], `Regular` and `Tab`.
+pub const BUTTON_KINDS: [&str; 3] = ["play", "regular", "tab"];
+/// The window icon's index among the pictures a theme can hold: after the button pictures
+/// (kind * 3 + state, the state 0 normal, 1 hover, 2 pressed).
+pub const ICON_PART: usize = 9;
+/// How many pictures a theme can hold beside the background: nine button pictures and the icon.
+pub const PARTS: usize = 10;
+/// The longest side a button picture is drawn from; bigger ones are shrunk to it.
+pub const BUTTON_SIDE: u32 = 1024;
+/// The longest side the window icon is drawn from.
+pub const ICON_SIDE: u32 = 256;
+
+/// The theme.json keys of picture `part`: the file name and the `copied` flag. `None` past
+/// the last picture.
+pub fn part_keys(part: usize) -> Option<(&'static str, &'static str)> {
+    match part {
+        ICON_PART => Some(("file", "copied")),
+        0..=8 => Some([("file", "copied"), ("hover_file", "hover_copied"), ("pressed_file", "pressed_copied")][part % 3]),
+        _ => None,
+    }
+}
+
+/// What the editor calls picture `part`.
+pub fn part_label(part: usize) -> &'static str {
+    const NAMES: [[&str; 3]; 3] = [
+        ["Play button", "Play button (hover)", "Play button (pressed)"],
+        ["Regular buttons", "Regular buttons (hover)", "Regular buttons (pressed)"],
+        ["Tabs", "Tabs (hover)", "Tabs (pressed)"],
+    ];
+    if part == ICON_PART {
+        return "Window icon";
+    }
+    NAMES[(part / 3).min(2)][part % 3]
+}
+
+/// The longest side picture `part` is drawn from.
+pub fn part_side(part: usize) -> u32 {
+    if part == ICON_PART {
+        ICON_SIDE
+    } else {
+        BUTTON_SIDE
     }
 }
 
@@ -155,6 +206,8 @@ impl Custom {
             version: FORMAT,
             passed: true,
             picture: None,
+            buttons: None,
+            icon: None,
             extra: Map::new(),
         }
     }
@@ -186,6 +239,75 @@ impl Custom {
     pub fn remove_picture(&mut self) {
         self.picture = None;
         self.extra.remove("picture");
+    }
+
+    /// The file name of picture `part` (see [`part_keys`]), as written, if it has one.
+    pub fn part_file(&self, part: usize) -> Option<&str> {
+        let (file, _) = part_keys(part)?;
+        self.part_map(part)?.get(file).and_then(Value::as_str)
+    }
+
+    /// Whether the launcher copied the file of picture `part` into the folder: only `true`
+    /// counts.
+    pub fn part_copied(&self, part: usize) -> bool {
+        let Some((_, copied)) = part_keys(part) else { return false };
+        self.part_map(part).and_then(|m| m.get(copied)) == Some(&Value::Bool(true))
+    }
+
+    /// Whether theme.json has a `file` for picture `part` that is not a string (it shows
+    /// nothing, and stays until the player removes or replaces it).
+    pub fn part_named(&self, part: usize) -> bool {
+        part_keys(part).is_some_and(|(file, _)| self.part_map(part).is_some_and(|m| m.contains_key(file)))
+    }
+
+    fn part_map(&self, part: usize) -> Option<&Map<String, Value>> {
+        if part == ICON_PART {
+            return self.icon.as_ref();
+        }
+        self.buttons.as_ref()?.get(*BUTTON_KINDS.get(part / 3)?)?.as_object()
+    }
+
+    /// Names `file` for picture `part`, the rest of its entry (and unknown keys) kept.
+    pub fn set_part(&mut self, part: usize, file: &str, copied: bool) {
+        let Some((file_key, copied_key)) = part_keys(part) else { return };
+        let entry = if part == ICON_PART {
+            self.extra.remove("icon");
+            self.icon.get_or_insert_with(Map::new)
+        } else {
+            self.extra.remove("buttons");
+            let buttons = self.buttons.get_or_insert_with(Map::new);
+            let e = buttons.entry(BUTTON_KINDS[part / 3].to_string()).or_insert_with(|| Value::Object(Map::new()));
+            if !e.is_object() {
+                *e = Value::Object(Map::new());
+            }
+            match e {
+                Value::Object(m) => m,
+                _ => return,
+            }
+        };
+        entry.insert(file_key.into(), file.into());
+        entry.insert(copied_key.into(), copied.into());
+    }
+
+    /// Takes picture `part` away. The normal picture of a button kind (or the icon) takes the
+    /// kind's whole entry with it (its hover and pressed pictures have nothing to go over); a
+    /// hover or pressed one only itself.
+    pub fn clear_part(&mut self, part: usize) {
+        let Some((file_key, copied_key)) = part_keys(part) else { return };
+        if part == ICON_PART {
+            self.icon = None;
+            self.extra.remove("icon");
+        } else if part.is_multiple_of(3) {
+            if let Some(b) = self.buttons.as_mut() {
+                b.remove(BUTTON_KINDS[part / 3]);
+            }
+        } else if let Some(Value::Object(m)) = self.buttons.as_mut().and_then(|b| b.get_mut(BUTTON_KINDS[part / 3])) {
+            m.remove(file_key);
+            m.remove(copied_key);
+        }
+        if self.buttons.as_ref().is_some_and(Map::is_empty) {
+            self.buttons = None;
+        }
     }
 
     /// `theme.json`'s text.
@@ -224,6 +346,12 @@ impl Custom {
         // (in `extra`); `remove_picture` takes that away too.
         if let Some(p) = &self.picture {
             o.insert("picture".into(), Value::Object(p.0.clone()));
+        }
+        if let Some(b) = &self.buttons {
+            o.insert("buttons".into(), Value::Object(b.clone()));
+        }
+        if let Some(i) = &self.icon {
+            o.insert("icon".into(), Value::Object(i.clone()));
         }
         let mut s = serde_json::to_string_pretty(&Value::Object(o)).unwrap_or_default();
         s.push('\n');
@@ -285,10 +413,23 @@ impl Custom {
                 Some(Value::Object(m)) => Some(Picture(m.clone())),
                 _ => None,
             },
+            buttons: match o.get("buttons") {
+                Some(Value::Object(m)) => Some(m.clone()),
+                _ => None,
+            },
+            icon: match o.get("icon") {
+                Some(Value::Object(m)) => Some(m.clone()),
+                _ => None,
+            },
             extra: Map::new(),
         };
         if c.picture.is_some() {
             o.remove("picture");
+        }
+        for (k, has) in [("buttons", c.buttons.is_some()), ("icon", c.icon.is_some())] {
+            if has {
+                o.remove(k);
+            }
         }
         for k in ["version", "name", "author", "based_on", "mode", "simple", "hand_picked", "passed"] {
             o.remove(k);
@@ -466,6 +607,64 @@ pub fn deletable_picture(theme: &Custom) -> Option<String> {
     (p.copied() && own_picture_name(f) && crate::theme_picture::check_file(f).is_ok()).then(|| f.to_string())
 }
 
+/// The stem a copied picture `part` is written under: `button-play`, `button-play-hover`,
+/// `button-play-pressed` (and `regular`, `tab`), or `icon`.
+fn part_stem(part: usize) -> Option<String> {
+    if part == ICON_PART {
+        return Some("icon".into());
+    }
+    let kind = BUTTON_KINDS.get(part / 3)?;
+    Some(format!("button-{kind}{}", ["", "-hover", "-pressed"][part % 3]))
+}
+
+/// The name the launcher writes a copied picture `part` under: `<stem>.<ext>`, else the first
+/// free `<stem>-N.<ext>` (never an existing file) in `folder`.
+pub fn part_name(folder: &Path, part: usize, ext: &str) -> String {
+    let stem = part_stem(part).unwrap_or_else(|| "picture".into());
+    let free = |n: &str| std::fs::symlink_metadata(folder.join(n)).is_err();
+    let first = format!("{stem}.{ext}");
+    if free(&first) {
+        return first;
+    }
+    (2..).map(|i| format!("{stem}-{i}.{ext}")).find(|n| free(n)).expect("a free name")
+}
+
+/// Whether the launcher made a file of this name for picture `part`, so it may delete it (with
+/// `copied` true): `<stem>(-N).(png|jpg|webp)`, lowercase.
+pub fn own_part_name(part: usize, name: &str) -> bool {
+    let (Some((stem, ext)), Some(want)) = (name.rsplit_once('.'), part_stem(part)) else { return false };
+    let numbered = stem.strip_prefix(want.as_str()).and_then(|r| r.strip_prefix('-')).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    matches!(ext, "png" | "jpg" | "webp") && (stem == want || numbered)
+}
+
+/// The file of `theme`'s picture `part` the launcher may delete: copied by it, under its own name.
+pub fn deletable_part(theme: &Custom, part: usize) -> Option<String> {
+    let f = theme.part_file(part)?;
+    (theme.part_copied(part) && own_part_name(part, f) && crate::theme_picture::check_file(f).is_ok()).then(|| f.to_string())
+}
+
+/// Files copied by the launcher in `before` that are no longer named by any slot (background or
+/// button/icon part) in `after`. Deduplicated, preserving order.
+pub fn files_to_bin(before: &Custom, after: &Custom) -> Vec<String> {
+    let mut kept = std::collections::HashSet::new();
+    if let Some(f) = after.picture.as_ref().and_then(|p| p.file()) {
+        kept.insert(f);
+    }
+    for i in 0..PARTS {
+        if let Some(f) = after.part_file(i) {
+            kept.insert(f);
+        }
+    }
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for old in deletable_picture(before).into_iter().chain((0..PARTS).filter_map(|i| deletable_part(before, i))) {
+        if !kept.contains(old.as_str()) && seen.insert(old.clone()) {
+            out.push(old);
+        }
+    }
+    out
+}
+
 /// A picture to write with the theme: its bytes and extension (from its first bytes).
 pub struct NewPicture<'a> {
     pub bytes: &'a [u8],
@@ -526,29 +725,51 @@ fn read_capped(file: &Path) -> Result<String, String> {
 /// rename, so a cut-short save leaves no half theme; an existing one file by file.
 #[cfg(test)]
 pub fn save(themes: &Path, theme: &Custom) -> Result<(), String> {
-    save_with(themes, &mut theme.clone(), None).map(|_| ())
+    save_with(themes, &mut theme.clone(), None, Vec::new()).map(|_| ())
 }
 
 /// [`save`] with a new picture: written first under [`picture_name`] (into the staging folder
 /// for a new theme), then theme.json naming it (`copied` true) last, so theme.json never names
 /// a file that is not there. Returns the picture's name. A failure removes the new picture.
-pub fn save_with(themes: &Path, theme: &mut Custom, picture: Option<NewPicture>) -> Result<Option<String>, String> {
+///
+/// `parts` are new button pictures and the icon (their index, see [`part_keys`]), written the
+/// same way: each names its file in the theme (`copied` true) and a failure removes them all.
+pub fn save_with(themes: &Path, theme: &mut Custom, picture: Option<NewPicture>, parts: Vec<(usize, NewPicture)>) -> Result<Option<String>, String> {
     let dest = themes.join(&theme.folder);
-    let write_picture = |folder: &Path, theme: &mut Custom| -> Result<Option<String>, String> {
-        let Some(p) = &picture else { return Ok(None) };
-        let name = picture_name(folder, p.ext);
-        fnv_install::write_whole(&folder.join(&name), p.bytes).map_err(|e| e.to_string())?;
-        let mut settings = theme.picture.take().unwrap_or_default();
-        settings.0.insert("file".into(), name.clone().into());
-        settings.0.insert("copied".into(), true.into());
-        theme.picture = Some(settings);
-        Ok(Some(name))
+    let write_picture = |folder: &Path, theme: &mut Custom| -> Result<(Option<String>, Vec<String>), String> {
+        let mut made: Vec<String> = Vec::new();
+        let undo = |made: &[String]| {
+            for n in made {
+                let _ = std::fs::remove_file(folder.join(n));
+            }
+        };
+        let mut name = None;
+        if let Some(p) = &picture {
+            let n = picture_name(folder, p.ext);
+            fnv_install::write_whole(&folder.join(&n), p.bytes).map_err(|e| e.to_string())?;
+            made.push(n.clone());
+            let mut settings = theme.picture.take().unwrap_or_default();
+            settings.0.insert("file".into(), n.clone().into());
+            settings.0.insert("copied".into(), true.into());
+            theme.picture = Some(settings);
+            name = Some(n);
+        }
+        for (part, p) in &parts {
+            let n = part_name(folder, *part, p.ext);
+            if let Err(e) = fnv_install::write_whole(&folder.join(&n), p.bytes) {
+                undo(&made);
+                return Err(e.to_string());
+            }
+            made.push(n.clone());
+            theme.set_part(*part, &n, true);
+        }
+        Ok((name, made))
     };
     if dest.is_dir() {
-        let name = write_picture(&dest, theme)?;
+        let (name, made) = write_picture(&dest, theme)?;
         let written = fnv_install::write_whole(&dest.join(FILE), theme.to_json().as_bytes()).map_err(|e| e.to_string());
         if written.is_err() {
-            if let Some(n) = &name {
+            for n in &made {
                 let _ = std::fs::remove_file(dest.join(n));
             }
         }
@@ -557,7 +778,7 @@ pub fn save_with(themes: &Path, theme: &mut Custom, picture: Option<NewPicture>)
     std::fs::create_dir_all(themes).map_err(|e| format!("{}: {e}", themes.display()))?;
     let staging = themes.join(format!("{STAGING}{}", uuid::Uuid::new_v4().simple()));
     let made = std::fs::create_dir(&staging).map_err(|e| e.to_string()).and_then(|_| {
-        let name = write_picture(&staging, theme)?;
+        let (name, _) = write_picture(&staging, theme)?;
         fnv_install::write_whole(&staging.join(FILE), theme.to_json().as_bytes()).map_err(|e| e.to_string())?;
         std::fs::rename(&staging, &dest).map_err(|e| e.to_string())?;
         Ok(name)
@@ -674,21 +895,116 @@ mod tests {
         t.picture = Some(Picture::new("", false));
         t.picture.as_mut().unwrap().set_request(70);
         // A new theme: through the staging folder.
-        let name = save_with(&dir, &mut t, Some(NewPicture { bytes: b"one", ext: "png" })).unwrap();
+        let name = save_with(&dir, &mut t, Some(NewPicture { bytes: b"one", ext: "png" }), Vec::new()).unwrap();
         assert_eq!(name.as_deref(), Some("background.png"));
         assert_eq!(std::fs::read(dir.join("Pink/background.png")).unwrap(), b"one");
         let back = Custom::from_json("Pink", &std::fs::read_to_string(dir.join("Pink").join(FILE)).unwrap()).unwrap();
         let p = back.picture.unwrap();
         assert_eq!((p.file(), p.copied(), p.request()), (Some("background.png"), true, 70));
         // An existing theme: the next free name, never the file there.
-        let name = save_with(&dir, &mut t, Some(NewPicture { bytes: b"two", ext: "png" })).unwrap();
+        let name = save_with(&dir, &mut t, Some(NewPicture { bytes: b"two", ext: "png" }), Vec::new()).unwrap();
         assert_eq!(name.as_deref(), Some("background-2.png"));
         assert_eq!(std::fs::read(dir.join("Pink/background.png")).unwrap(), b"one");
         // Saved without a picture, theme.json has no `picture` key.
         t.remove_picture();
-        save_with(&dir, &mut t, None).unwrap();
+        save_with(&dir, &mut t, None, Vec::new()).unwrap();
         assert!(!std::fs::read_to_string(dir.join("Pink").join(FILE)).unwrap().contains("\"picture\""));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn button_pictures_and_icon_round_trip_with_unknown_values() {
+        let text = r##"{"version": 2, "name": "X", "buttons": {"play": {"file": "a.png", "hover_file": "b.png", "copied": true, "future": [1, 2]}, "regular": 5, "wide": {"x": 1}}, "icon": {"file": "i.png", "copied": false, "size": 9}}"##;
+        let mut t = Custom::from_json("X", text).unwrap();
+        assert_eq!((t.part_file(0), t.part_copied(0), t.part_file(1), t.part_file(2)), (Some("a.png"), true, Some("b.png"), None));
+        assert_eq!((t.part_file(ICON_PART), t.part_copied(ICON_PART)), (Some("i.png"), false));
+        // A kind that is not an object shows nothing and stays as it was.
+        assert_eq!(t.part_file(3), None);
+        let back: Value = serde_json::from_str(&t.to_json()).unwrap();
+        let orig: Value = serde_json::from_str(text).unwrap();
+        for k in ["buttons", "icon"] {
+            assert_eq!(back[k], orig[k], "{k}");
+        }
+        let again = Custom::from_json("X", &t.to_json()).unwrap();
+        assert_eq!((again.buttons.clone(), again.icon.clone()), (t.buttons.clone(), t.icon.clone()));
+        // Setting a picture keeps what else the entry holds.
+        t.set_part(2, "c.png", true);
+        t.clear_part(1);
+        let v: Value = serde_json::from_str(&t.to_json()).unwrap();
+        assert_eq!(v["buttons"]["play"]["pressed_file"], "c.png");
+        assert_eq!(v["buttons"]["play"]["future"], serde_json::json!([1, 2]));
+        assert!(v["buttons"]["play"].get("hover_file").is_none());
+        // Removing a kind's normal picture takes its entry; the other kinds stay.
+        t.clear_part(0);
+        let v: Value = serde_json::from_str(&t.to_json()).unwrap();
+        assert!(v["buttons"].get("play").is_none());
+        assert_eq!(v["buttons"]["wide"]["x"], 1);
+        // The icon, removed, leaves no key; with no buttons left there is no `buttons` either.
+        t.clear_part(ICON_PART);
+        t.buttons = None;
+        let s = t.to_json();
+        assert!(!s.contains("\"icon\"") && !s.contains("\"buttons\""));
+    }
+
+    #[test]
+    fn a_theme_without_button_pictures_writes_none() {
+        let t = Custom::new("A", "classic", builtin("classic").palette);
+        let s = t.to_json();
+        assert!(!s.contains("buttons") && !s.contains("icon"));
+    }
+
+    #[test]
+    fn part_names_are_the_launchers_own() {
+        assert!(own_part_name(0, "button-play.png") && own_part_name(0, "button-play-2.webp"));
+        assert!(own_part_name(1, "button-play-hover.jpg") && !own_part_name(0, "button-play-hover.jpg"));
+        assert!(own_part_name(ICON_PART, "icon.png") && !own_part_name(ICON_PART, "icon.gif") && !own_part_name(ICON_PART, "icon-x.png"));
+        assert!(!own_part_name(3, "button-play.png"));
+    }
+
+    #[test]
+    fn new_button_pictures_are_written_before_theme_json_names_them() {
+        let dir = std::env::temp_dir().join(format!("nvf-part-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut t = Custom::new("Pink", "classic", builtin("classic").palette);
+        t.folder = "Pink".into();
+        let parts = vec![(0, NewPicture { bytes: b"a", ext: "png" }), (ICON_PART, NewPicture { bytes: b"b", ext: "webp" })];
+        save_with(&dir, &mut t, None, parts).unwrap();
+        assert_eq!(std::fs::read(dir.join("Pink/button-play.png")).unwrap(), b"a");
+        let back = Custom::from_json("Pink", &std::fs::read_to_string(dir.join("Pink").join(FILE)).unwrap()).unwrap();
+        assert_eq!((back.part_file(0), back.part_copied(0), back.part_file(ICON_PART)), (Some("button-play.png"), true, Some("icon.webp")));
+        assert_eq!(deletable_part(&back, 0).as_deref(), Some("button-play.png"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn files_to_bin_skips_files_still_named_by_any_slot() {
+        // Unshared old copied picture and part are binned.
+        let mut before = Custom::new("A", "classic", builtin("classic").palette);
+        before.picture = Some(Picture::new("background.png", true));
+        before.set_part(0, "button-play.png", true);
+        let mut after = Custom::new("A", "classic", builtin("classic").palette);
+        after.picture = None;
+        after.set_part(0, "button-play-2.png", true);
+        assert_eq!(files_to_bin(&before, &after), vec!["background.png", "button-play.png"]);
+
+        // Play had copied button-play.png; Regular now also names it; Play switches to another file.
+        let mut after_shared_part = Custom::new("A", "classic", builtin("classic").palette);
+        after_shared_part.set_part(0, "button-play-2.png", true);
+        after_shared_part.set_part(3, "button-play.png", false);
+        assert_eq!(files_to_bin(&before, &after_shared_part), vec!["background.png"]);
+
+        // Background had copied background.png; a part now names it; Background is cleared.
+        let mut after_shared_bg = Custom::new("A", "classic", builtin("classic").palette);
+        after_shared_bg.picture = None;
+        after_shared_bg.set_part(0, "button-play-2.png", true);
+        after_shared_bg.set_part(3, "background.png", false);
+        assert_eq!(files_to_bin(&before, &after_shared_bg), vec!["button-play.png"]);
+
+        // Files the player placed (copied: false) are never binned.
+        let mut before_user = Custom::new("A", "classic", builtin("classic").palette);
+        before_user.set_part(0, "button-play.png", false);
+        let after_empty = Custom::new("A", "classic", builtin("classic").palette);
+        assert!(files_to_bin(&before_user, &after_empty).is_empty());
     }
 
     #[test]

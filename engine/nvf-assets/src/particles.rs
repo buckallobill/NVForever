@@ -427,6 +427,72 @@ impl Collider {
     }
 }
 
+impl Collider {
+    /// Whether `p` is inside this spherical collider placed by `frame` (a snow globe's
+    /// glass about its flakes); never for a plane.
+    pub fn holds(&self, frame: &Affine3A, p: Vec3) -> bool {
+        self.sphere.is_some_and(|r| p.distance(frame.transform_point3(self.origin)) <= r * frame.transform_vector3(Vec3::X).length())
+    }
+
+    /// A particle carried with this collider as its model moved ([`Carry`]): `from` and
+    /// `was` before, `to` and `now` after. Its place kept on the side it was on: the
+    /// carry rounds to the steps of an `f32` far from the origin, which over many frames
+    /// takes a flake lying at the glass through it with no crossing for [`Collider::hit`]
+    /// to see (#9481).
+    pub fn keep_side(&self, was: &Affine3A, now: &Affine3A, from: Vec3, to: Vec3) -> Vec3 {
+        if let Some(radius) = self.sphere {
+            if !self.holds(was, from) {
+                return to;
+            }
+            let centre = now.transform_point3(self.origin);
+            let r = radius * now.transform_vector3(Vec3::X).length() - put_back(centre);
+            let out = to - centre;
+            return if out.length() > r { centre + out.normalize_or_zero() * r.max(0.0) } else { to };
+        }
+        let normal = |f: &Affine3A| f.transform_vector3(self.x_axis).cross(f.transform_vector3(self.y_axis)).normalize_or_zero();
+        let side = if (from - was.transform_point3(self.origin)).dot(normal(was)) > 0.0 { 1.0 } else { -1.0 };
+        let (origin, n) = (now.transform_point3(self.origin), normal(now));
+        let (x, y) = (now.transform_vector3(self.x_axis), now.transform_vector3(self.y_axis));
+        let off = to - origin;
+        let over = off.dot(x.normalize_or_zero()).abs() <= self.half_width * x.length() && off.dot(y.normalize_or_zero()).abs() <= self.half_height * y.length();
+        let short = put_back(origin) - off.dot(n) * side;
+        if over && short > 0.0 { to + n * (side * short) } else { to }
+    }
+}
+
+/// The move of something fixed to a frame as the frame goes from one place to another:
+/// worked out about the frame's own origin, so that it stays exact far from the world's.
+#[derive(Debug, Clone, Copy)]
+pub struct Carry {
+    pub was: Affine3A,
+    pub now: Affine3A,
+    turn: Mat3A,
+}
+
+impl Carry {
+    /// `None` when the frame did not move, or its place cannot be undone (scaled to
+    /// nothing).
+    pub fn new(was: Affine3A, now: Affine3A) -> Option<Carry> {
+        let turn = now.matrix3 * was.matrix3.inverse();
+        (was != now && turn.is_finite() && now.is_finite() && was.is_finite()).then_some(Carry { was, now, turn })
+    }
+
+    pub fn point(&self, p: Vec3) -> Vec3 {
+        (self.now.translation + self.turn * (Vec3A::from(p) - self.was.translation)).into()
+    }
+
+    pub fn vector(&self, v: Vec3) -> Vec3 {
+        (self.turn * Vec3A::from(v)).into()
+    }
+
+    pub fn frame(&self, f: &Affine3A) -> Affine3A {
+        if *f == self.was {
+            return self.now;
+        }
+        Affine3A { matrix3: self.turn * f.matrix3, translation: self.now.translation + self.turn * (f.translation - self.was.translation) }
+    }
+}
+
 /// How far a bounced particle is put back from a collider's surface, on the side it came
 /// from: a thousandth of a unit, or four steps of an `f32` at the particle's place when
 /// those are larger. Particles move in world coordinates, and the Goodsprings snow globe
@@ -457,6 +523,11 @@ pub struct SimpleColor {
     pub color2_end: f32,
     pub color3_start: f32,
     pub colors: [[f32; 4]; 3],
+    /// The alpha, fades and all, counts twice: a blended system that tests alpha as well
+    /// (NiAlphaProperty bit 9) [hypothesis, from the original's frames of swamp gas, an
+    /// ashtray's smoke and a missile's fire, which have the test, and of a chimney's and a
+    /// missile launcher's smoke, which do not; docs/spec-notes/particles.md §2, #10052].
+    pub alpha_twice: bool,
 }
 
 impl SimpleColor {
@@ -483,6 +554,9 @@ impl SimpleColor {
         }
         if self.fade_out < 1.0 && t > self.fade_out {
             c[3] *= ((1.0 - t) / (1.0 - self.fade_out)).clamp(0.0, 1.0);
+        }
+        if self.alpha_twice {
+            c[3] *= c[3].clamp(0.0, 1.0);
         }
         c
     }
@@ -692,25 +766,52 @@ impl Mover {
     /// How the file's places move at the emitter's time `clock`: the node's place at that
     /// time over its place at rest.
     pub fn moved(&self, clock: f32) -> Affine3A {
-        let t = self.cycle.time(clock);
-        let (rt, rr, rs) = self.rest;
-        let translation = self.track.translation.sample(t).map(Vec3::from_array).filter(|v| v.is_finite()).unwrap_or(rt);
-        let rotation = self.track.rotation_at(t).map(|q| Quat::from_xyzw(q[1], q[2], q[3], q[0])).filter(|q| q.is_finite()).unwrap_or(rr);
-        let scale = self.track.scale.sample(t).map(|[v]| v).filter(|v| v.is_finite() && *v > -1e30).unwrap_or(rs);
-        self.parent * Affine3A::from_scale_rotation_translation(Vec3::splat(scale), rotation, translation) * self.to_node
+        self.parent * keyed_place(&self.track, self.rest, self.cycle.time(clock)) * self.to_node
     }
+}
+
+/// A node's own transform as `track` keys it at time `t` of its sequence; `rest` where it
+/// leaves a part unkeyed.
+fn keyed_place(track: &TransformTrack, (rt, rr, rs): (Vec3, Quat, f32), t: f32) -> Affine3A {
+    let translation = track.translation.sample(t).map(Vec3::from_array).filter(|v| v.is_finite()).unwrap_or(rt);
+    let rotation = track.rotation_at(t).map(|q| Quat::from_xyzw(q[1], q[2], q[3], q[0])).filter(|q| q.is_finite()).unwrap_or(rr);
+    let scale = track.scale.sample(t).map(|[v]| v).filter(|v| v.is_finite() && *v > -1e30).unwrap_or(rs);
+    Affine3A::from_scale_rotation_translation(Vec3::splat(scale), rotation, translation)
+}
+
+/// How sequence `seq` has moved block `anchor` at its time `t`, by every node it keys from
+/// there up to the root's children: the block's place then over its place at rest.
+fn moved_by(seq: &fnv_nif::anim::Sequence, by_block: &HashMap<usize, &SceneObject>, anchor: i32, t: f32) -> Affine3A {
+    let (mut then, mut rest) = (Affine3A::IDENTITY, Affine3A::IDENTITY);
+    let mut at = usize::try_from(anchor).ok().and_then(|b| by_block.get(&b)).copied();
+    let mut depth = 0;
+    while let Some(o) = at.filter(|o| o.parent.is_some() && depth <= 256) {
+        let own = affine(&o.transform);
+        let track = o.name.as_deref().and_then(|name| {
+            seq.tracks.iter().find_map(|tr| match &tr.data {
+                TrackData::Transform(t) if tr.node_name.as_deref() == Some(name) => Some(t),
+                _ => None,
+            })
+        });
+        let now = track.map_or(own, |track| {
+            let (s, r, p) = own.to_scale_rotation_translation();
+            keyed_place(track, (p, r, s.x), t)
+        });
+        (then, rest) = (now * then, own * rest);
+        at = o.parent.and_then(|p| by_block.get(&p)).copied();
+        depth += 1;
+    }
+    then * rest.inverse()
 }
 
 /// The nearest node at or above block `anchor` that a sequence of the file moves (the
 /// first sequence with a keyed transform track for it).
-fn mover_of(file: &NifFile, dec: &Decoded, by_block: &HashMap<usize, &SceneObject>, anchor: i32, place: &dyn Fn(i32) -> Affine3A) -> Option<Mover> {
-    let mut seqs = fnv_nif::anim::sequences(file, dec);
-    seqs.sort_by_key(|q| (sequence_rank(&q.name.as_deref().unwrap_or_default().to_ascii_lowercase()), q.block));
+fn mover_of(seqs: &[fnv_nif::anim::Sequence], by_block: &HashMap<usize, &SceneObject>, anchor: i32, place: &dyn Fn(i32) -> Affine3A) -> Option<Mover> {
     let mut at = usize::try_from(anchor).ok().and_then(|b| by_block.get(&b)).copied();
     let mut depth = 0;
     while let Some(o) = at.filter(|o| o.parent.is_some()) {
         if let Some(name) = o.name.as_deref() {
-            for seq in &seqs {
+            for seq in seqs {
                 let track = seq.tracks.iter().find_map(|tr| match &tr.data {
                     TrackData::Transform(t) if tr.node_name.as_deref() == Some(name) && (t.translation.is_animated() || t.rotation.is_animated() || t.euler.is_some() || t.scale.is_animated()) => Some(t),
                     _ => None,
@@ -1313,6 +1414,193 @@ pub fn particle_mesh() -> Mesh {
     m
 }
 
+/// A particle mesh's colours reach the shader linear already: the caller converts each
+/// particle's display colour once as it builds the squares and ribbons
+/// (`nvforever::particles` `display_colour`). An unlit shape's material asks the shader to
+/// convert the stored vertex colours itself (`nif_spawn::unlit_vertex_colors`, #2435);
+/// left on, a particle's colour was converted twice and the dirt dust's display 0.27 drew
+/// as 0.06, a black cloud in daylight. All of a particle's vertices have one colour, so
+/// converting it per fragment would change nothing else.
+fn take_linear_colors(material: &mut NifMaterial) {
+    material.extension.emissive_rule.z = 0.0;
+}
+
+/// Mark a blended system's material with how deep its squares lie on one another, so that
+/// the shader blends them as a stack of that depth, not as a single sheet
+/// (`crate::nif_material::stacked_blend`, #10052).
+fn blend_as_stack(material: &mut NifMaterial, deep: f32) {
+    if material.base.alpha_mode == AlphaMode::Blend {
+        material.extension.emissive_rule.z = -deep.max(1.0);
+    }
+}
+
+/// The steps a second a drag modifier's percentage is taken per [hypothesis: fitted so
+/// the flamer's flame, thrown at 2,700 units a second, ends near its projectile's range
+/// of 640 units; docs/spec-notes/particles.md].
+pub const DRAG_STEPS_PER_SECOND: f32 = 30.0;
+
+/// Particles tried by [`ParticleSystemDef::squares_deep`], and the steps each is moved in.
+const DEPTH_SAMPLES: usize = 48;
+const DEPTH_STEPS: usize = 12;
+/// The parts a life is cut into to count its births.
+const BIRTH_STEPS: usize = 32;
+
+/// The births of the `life` seconds in which an emitter gives the most: how many, and when
+/// each of `DEPTH_SAMPLES` evenly picked ones of them came, the last first. `rate` at a time,
+/// `on` the seconds it is on between two, `keys` its on/off keys, `period` its length.
+fn most_births(rate: &dyn Fn(f32) -> f32, on: &dyn Fn(f32, f32) -> f32, keys: &[(f32, bool)], period: f32, life: f32) -> (f32, Vec<f32>) {
+    let count = |end: f32| -> [f32; BIRTH_STEPS] {
+        let at = |i: usize| (end - life * (1.0 - i as f32 / BIRTH_STEPS as f32)).max(0.0);
+        std::array::from_fn(|i| on(at(i), at(i + 1)) * rate((at(i) + at(i + 1)) * 0.5))
+    };
+    // A full life after any time is as good a place to look as the time itself: the births
+    // around a key fall into one of the two.
+    let period = if period.is_finite() { period.max(0.0) } else { 0.0 };
+    let times = keys.iter().map(|k| k.0).take(32).chain((0..=16).map(|i| period * i as f32 / 16.0));
+    let (mut most, mut best, mut last) = (0.0, [0.0; BIRTH_STEPS], life);
+    for end in times.flat_map(|t| [t, t + life]).filter(|t| t.is_finite() && *t > 0.0) {
+        let births = count(end);
+        let all: f32 = births.iter().sum();
+        if all > most {
+            (most, best, last) = (all, births, end);
+        }
+    }
+    if !most.is_finite() || most <= 0.0 {
+        return (0.0, Vec::new());
+    }
+    let when = (0..DEPTH_SAMPLES)
+        .map(|i| {
+            let mut left = most * (i as f32 + 0.5) / DEPTH_SAMPLES as f32;
+            for (k, n) in best.iter().enumerate().rev() {
+                if left <= *n && *n > 0.0 {
+                    return (last - life * (1.0 - (k as f32 + 1.0 - left / n) / BIRTH_STEPS as f32)).max(0.0);
+                }
+                left -= n;
+            }
+            (last - life).max(0.0)
+        })
+        .collect();
+    (most, when)
+}
+
+impl ParticleSystemDef {
+    /// How many of its squares lie on one another where one of them is drawn, on average,
+    /// at the end of the life in which it emits the most: 1 for squares that keep apart
+    /// [design, #10052: an estimate at load, seen from the side]. By the sequence of the
+    /// file that stacks them deepest, else by its own controller. `travel` says how a
+    /// sequence has moved the emitter at a time of it (a rocket lays its smoke along its
+    /// way); what moves the whole model (a projectile, an actor) is not in it.
+    pub fn squares_deep(&self, travel: &dyn Fn(&str, f32) -> Affine3A) -> f32 {
+        let life = self.emitter.values(0.0).life.max(0.02);
+        let driven = self
+            .sequences
+            .iter()
+            .map(|s| {
+                let (births, when) = most_births(&|t| s.rate_at(t), &|a, b| s.on_time(a, b), &s.active, s.period, life);
+                // On the sequence's own time: around again, or held at its end.
+                let own = |t: f32| if s.period <= 0.0 { t } else if s.loops { t % s.period } else { t.min(s.period) };
+                self.stacked(births, &when, &|t| travel(&s.sequence, own(t)))
+            })
+            .fold(0.0, f32::max);
+        if driven > 0.0 {
+            return driven;
+        }
+        let (births, when) = most_births(&|t| self.rate_at(t), &|a, b| self.on_time(a, b), &self.active, self.period, life);
+        self.stacked(births, &when, &|t| self.moved(t)).max(1.0)
+    }
+
+    /// [`ParticleSystemDef::squares_deep`] for `births` in one life, picked ones of them at
+    /// the times `when`; 0 without any. [`DEPTH_SAMPLES`] particles of evenly spread ages
+    /// start where the emitter was (`moved`) and move as `nvforever::particles` has them,
+    /// without bombs and colliders; a faded one counts by its alpha.
+    fn stacked(&self, births: f32, when: &[f32], moved: &dyn Fn(f32) -> Affine3A) -> f32 {
+        let m = &self.emitter;
+        let v = m.values(0.0);
+        let life = v.life.max(0.02);
+        let alive = births.min(self.max as f32);
+        if when.is_empty() || alive.is_nan() || alive <= 0.0 {
+            return 0.0;
+        }
+        if alive <= 1.0 {
+            return 1.0;
+        }
+        // A fixed seed: every load comes to the same.
+        let mut seed = 0x0001_0052u32;
+        let mut rand = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1 << 24) as f32
+        };
+        let wide = |r: f32| r * 2.0 - 1.0;
+        // Its place, half its side and its alpha.
+        let mut squares: Vec<(Vec3, f32, f32)> = Vec::with_capacity(DEPTH_SAMPLES);
+        for (i, &born) in when.iter().enumerate() {
+            let share = (i as f32 + 0.5) / DEPTH_SAMPLES as f32;
+            let moved = moved(born);
+            let (start, axis) = match &m.mesh {
+                Some(me) if !me.meshes.is_empty() => {
+                    let mesh = &me.meshes[i % me.meshes.len()];
+                    let Some((at, normal)) = mesh.pick(me.from, &mut rand) else { continue };
+                    let frame = moved * mesh.frame;
+                    let along = match me.velocity {
+                        InitialVelocity::Normals => frame.transform_vector3(normal),
+                        InitialVelocity::Random => Vec3::new(wide(rand()), wide(rand()), wide(rand())),
+                        InitialVelocity::Direction(a) => frame.transform_vector3(a),
+                    };
+                    (frame.transform_point3(at), Quat::from_rotation_arc(Vec3::Z, along.normalize_or(Vec3::Z)))
+                }
+                _ => {
+                    let at = Vec3::new(wide(rand()), wide(rand()), wide(rand()));
+                    // A round one's radius is its `size.x`, a box's whole width.
+                    let size = if m.round { Vec3::new(m.size.x, m.size.x, m.size.z * 0.5) } else { m.size * 0.5 };
+                    let frame = moved * m.frame;
+                    (frame.transform_point3(at * size), frame.to_scale_rotation_translation().1)
+                }
+            };
+            let decl = v.declination + v.declination_variation * wide(rand());
+            let planar = v.planar_angle + v.planar_angle_variation * wide(rand());
+            let dir = Vec3::new(decl.sin() * planar.cos(), decl.sin() * planar.sin(), decl.cos());
+            let mut vel = axis * dir * (v.speed + v.speed_variation * wide(rand()) * 0.5) * self.system_scale;
+            let mut pos = start;
+            let age = share * life;
+            let dt = age / DEPTH_STEPS as f32;
+            for step in 0..DEPTH_STEPS {
+                let t = step as f32 * dt;
+                for g in &self.gravity {
+                    let pull = if g.spherical { (g.origin - pos).normalize_or_zero() } else { g.direction };
+                    vel += pull * g.strength_at(t) * g.falloff(pos.distance(g.origin) / self.system_scale) * self.system_scale * dt;
+                }
+                for drag in &self.drag {
+                    let reach = drag.reach(pos.distance(drag.origin));
+                    let keep = (1.0 - drag.percentage.clamp(0.0, 1.0) * reach).powf(dt * DRAG_STEPS_PER_SECOND);
+                    vel -= drag.axis * vel.dot(drag.axis) * (1.0 - keep);
+                }
+                pos += vel * dt;
+            }
+            let half = v.radius.max(m.radius) * self.system_scale * self.scale(age, life);
+            let alpha = self.tint(share)[3].clamp(0.0, 1.0);
+            if half > 0.0 && alpha > 0.0 && pos.is_finite() {
+                squares.push((pos, half, alpha));
+            }
+        }
+        let most = squares.iter().map(|s| s.2).fold(0.0, f32::max);
+        // The share of one square's side another covers, `d` apart.
+        let over = |h: f32, other: f32, d: f32| ((h + other - d.abs()) / (2.0 * h)).clamp(0.0, (other / h).min(1.0));
+        let (mut sum, mut weight) = (0.0, 0.0);
+        for (i, &(p, h, a)) in squares.iter().enumerate() {
+            let mut covered = 0.0;
+            for (j, &(q, other, b)) in squares.iter().enumerate() {
+                if i != j {
+                    let d = q - p;
+                    covered += over(h, other, d.z) * 0.5 * (over(h, other, d.x) + over(h, other, d.y)) * b / most;
+                }
+            }
+            sum += covered / (DEPTH_SAMPLES - 1) as f32 * h * h * a;
+            weight += h * h * a;
+        }
+        if weight > 0.0 { 1.0 + (alive - 1.0) * sum / weight } else { 1.0 }
+    }
+}
+
 impl ModelCtx<'_> {
     /// The particle systems of the file at `path` (read on first use; a failure is
     /// remembered).
@@ -1337,6 +1625,9 @@ impl ModelCtx<'_> {
         let schema = self.data.schema.clone();
         let file = NifFile::parse(&bytes, Some(&schema)).map_err(|e| e.to_string())?;
         let dec = Decoded::new(&file, &bytes, &schema);
+        // Every emitter searches the same ranked tracks in mover_of. Decode and
+        // sort once, and only for files with a particle system that reaches it.
+        let mut movers = None;
         let objects = scene_objects(&file, &dec);
         let by_block: HashMap<usize, &SceneObject> = objects.iter().map(|o| (o.block, o)).collect();
         // A node's place in the file, the root's own transform left out.
@@ -1356,6 +1647,8 @@ impl ModelCtx<'_> {
         };
         let type_of = |r: i32| usize::try_from(r).ok().and_then(|i| file.blocks.get(i)).map(|b| b.type_name.as_str());
         let mut out = PreparedParticles::default();
+        // How deep the squares of its blended systems lie, for the log.
+        let mut depths: Vec<(f32, String)> = Vec::new();
         for (i, b) in file.blocks.iter().enumerate() {
             // A strip system is a particle system by its fields (particles.md §6.2).
             let strips = b.type_name == "BSStripParticleSystem";
@@ -1380,6 +1673,7 @@ impl ModelCtx<'_> {
             let mut template = particle_mesh();
             // Its soft distance is set once its emitter's radius is read (below).
             let (mut material, _missing) = shape_material(&props, &mut template, &mut self.textures, &self.data, &mut self.images, self.formats.as_deref());
+            take_linear_colors(&mut material);
             let data = ps.block_ref("data").and_then(|r| dec.get(r));
             let mut def = ParticleSystemDef {
                 name: ps.text("name").unwrap_or_default().to_string(),
@@ -1638,6 +1932,7 @@ impl ModelCtx<'_> {
                                 color2_end: f("color2_end_percent"),
                                 color3_start: f("color2_start_percent"),
                                 colors: std::array::from_fn(|k| [c[k * 4], c[k * 4 + 1], c[k * 4 + 2], c[k * 4 + 3]]),
+                                alpha_twice: material.base.alpha_mode == AlphaMode::Blend && props.tests_alpha(),
                             });
                         }
                     }
@@ -1754,7 +2049,12 @@ impl ModelCtx<'_> {
                     def.loops = se.loops;
                 }
             }
-            def.mover = mover_of(&file, &dec, &by_block, anchor, &place);
+            let seqs = movers.get_or_insert_with(|| {
+                let mut seqs = fnv_nif::anim::sequences(&file, &dec);
+                seqs.sort_by_key(|q| (sequence_rank(&q.name.as_deref().unwrap_or_default().to_ascii_lowercase()), q.block));
+                seqs
+            });
+            def.mover = mover_of(seqs, &by_block, anchor, &place);
             // A particle fades out towards the surface behind it over a quarter of its
             // largest width, as an effect shape does over a quarter of its largest side
             // (the template quad is one unit across, so the particle's own size is used):
@@ -1770,10 +2070,22 @@ impl ModelCtx<'_> {
                 material.extension.soft.x = particle_soft_distance(&v);
                 def.soft = material.extension.soft.x;
             }
+            if material.base.alpha_mode == AlphaMode::Blend {
+                let deep = def.squares_deep(&|name, t| seqs.iter().find(|q| q.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name))).map_or(Affine3A::IDENTITY, |q| moved_by(q, &by_block, anchor, t)));
+                blend_as_stack(&mut material, deep);
+                debug!("particles: {path} {}: blended squares about {deep:.1} deep", def.name);
+                if has_emitter && def.max > 0 {
+                    depths.push((deep, def.name.clone()));
+                }
+            }
             def.material = self.materials.add(material);
             if has_emitter && def.max > 0 {
                 out.systems.push(def);
             }
+        }
+        depths.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((most, name)) = depths.last() {
+            info!("particles: {path}: blended squares {:.1} deep in the middle one of {} systems, at most {most:.1} ({name})", depths[depths.len() / 2].0, depths.len());
         }
         Ok(out)
     }
@@ -1782,6 +2094,84 @@ impl ModelCtx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_blended_systems_are_marked_as_stacks() {
+        for (mode, mark) in [(AlphaMode::Blend, -3.0), (AlphaMode::Add, 0.0), (AlphaMode::Mask(0.5), 0.0)] {
+            let mut material = NifMaterial::default();
+            material.base.alpha_mode = mode;
+            crate::nif_spawn::unlit_vertex_colors(&mut material);
+            take_linear_colors(&mut material);
+            blend_as_stack(&mut material, 3.0);
+            assert_eq!(material.extension.emissive_rule.z, mark, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn squares_deep_follows_how_far_they_spread() {
+        let system = |rate: f32, speed: f32, size: f32| {
+            let mut d = def();
+            (d.max, d.rate, d.emitter.life, d.grow_time, d.fade_time) = (100, rate, 1.0, 0.0, 0.0);
+            // On all the time, not by the fixture's keys.
+            d.active = Vec::new();
+            (d.emitter.speed, d.emitter.size, d.emitter.radius) = (speed, Vec3::splat(size), 10.0);
+            d.squares_deep(&|_, _| Affine3A::IDENTITY)
+        };
+        // One square at a time lies on none; twenty in one place all lie on one another.
+        assert_eq!(system(1.0, 0.0, 0.0), 1.0);
+        let one_place = system(20.0, 0.0, 0.0);
+        assert!((one_place - 20.0).abs() < 1e-3, "{one_place}");
+        // Never more than the system holds.
+        assert!((system(1e9, 0.0, 0.0) - 100.0).abs() < 1e-2);
+        // Thrown up a column 10 squares long, or spread over a wide box, few do.
+        let column = system(20.0, 200.0, 0.0);
+        assert!((2.0..5.0).contains(&column), "{column}");
+        let wide = system(20.0, 0.0, 1000.0);
+        assert!((1.0..1.1).contains(&wide), "{wide}");
+        // An emitter open for a moment only gives what it gives then: 4 of 20.
+        let open = |keys: &[(f32, bool)], speed: f32, travel: f32| {
+            let mut d = def();
+            (d.max, d.rate, d.emitter.life, d.grow_time, d.fade_time) = (100, 20.0, 1.0, 0.0, 0.0);
+            (d.emitter.speed, d.emitter.size, d.emitter.radius) = (speed, Vec3::ZERO, 10.0);
+            let emission = SequenceEmission { sequence: "Forward".into(), index: 0, rate: 20.0, rate_keys: None, active: keys.to_vec(), period: 8.0, loops: false, keyed: Vec::new() };
+            d.sequences = vec![emission];
+            d.squares_deep(&|name, t| {
+                assert_eq!(name, "Forward");
+                Affine3A::from_translation(Vec3::Z * travel * t)
+            })
+        };
+        let moment = open(&[(0.0, false), (3.0, true), (3.2, false)], 0.0, 0.0);
+        assert!((moment - 4.0).abs() < 0.05, "{moment}");
+        // One that rises lays them along its way: at 200 units a second as far apart as
+        // thrown up at that speed, and far fewer on one another than from a spot.
+        let (still, trail) = (open(&[(0.0, true)], 0.0, 0.0), open(&[(0.0, true)], 0.0, 200.0));
+        assert!((still - 20.0).abs() < 1e-2 && (2.0..5.0).contains(&trail), "{still} {trail}");
+        // The same at every load, and no broken value gets out of it.
+        assert_eq!(column, system(20.0, 200.0, 0.0));
+        for d in [system(f32::NAN, 1.0, 1.0), system(f32::INFINITY, f32::NAN, 1.0), system(20.0, 1.0, f32::NAN)] {
+            assert!(d.is_finite() && d >= 1.0, "{d}");
+        }
+    }
+
+    #[test]
+    fn particle_colours_are_made_linear_once() {
+        use crate::nif_spawn::{display_to_linear, unlit_vertex_colors};
+        // As the shape builder leaves an unlit material, with the other rules set too.
+        let mut material = NifMaterial::default();
+        material.extension.emissive_rule = Vec4::new(1.0, 1.5, 0.0, 0.0);
+        unlit_vertex_colors(&mut material);
+        assert_eq!(material.extension.emissive_rule.z, 1.0);
+        take_linear_colors(&mut material);
+        assert_eq!(material.extension.emissive_rule, Vec4::new(1.0, 1.5, 0.0, 0.0));
+        // A made-up dark colour, red: the display value shown for the mesh's linear colour
+        // is the stored one; converted again it was a fifth of it.
+        let shown = |linear: f32| Color::linear_rgb(linear, 0.0, 0.0).to_srgba().red;
+        let mesh = display_to_linear(0.25);
+        let shader = |c: f32, m: &NifMaterial| if m.extension.emissive_rule.z > 0.5 { display_to_linear(c) } else { c };
+        assert!((shown(shader(mesh, &material)) - 0.25).abs() < 1e-3);
+        unlit_vertex_colors(&mut material);
+        assert!(shown(shader(mesh, &material)) < 0.07);
+    }
 
     #[test]
     fn external_idle_material_application_preserves_untargeted_members() {
@@ -2011,7 +2401,7 @@ mod tests {
 
     #[test]
     fn simple_colour_over_a_life() {
-        let c = SimpleColor { fade_in: 0.1, fade_out: 0.8, color1_end: 0.2, color2_start: 0.4, color2_end: 0.6, color3_start: 1.0, colors: [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]] };
+        let c = SimpleColor { fade_in: 0.1, fade_out: 0.8, color1_end: 0.2, color2_start: 0.4, color2_end: 0.6, color3_start: 1.0, colors: [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]], alpha_twice: false };
         let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-5);
         assert_eq!(c.at(0.15), [1.0, 0.0, 0.0, 1.0]);
         assert!(near(c.at(0.3), [0.5, 0.5, 0.0, 1.0]), "{:?}", c.at(0.3));
@@ -2024,6 +2414,13 @@ mod tests {
         let dust = SimpleColor { fade_in: 0.0, fade_out: 1.0, color1_end: 0.0, color2_start: 0.0, color2_end: 0.0, color3_start: 0.0, ..c };
         assert_eq!(dust.at(0.0), [0.0, 1.0, 0.0, 1.0]);
         assert_eq!(dust.at(0.7), [0.0, 1.0, 0.0, 1.0]);
+        // Counted twice, the alpha is squared, its fades with it, and the colour stays.
+        let thin = |alpha_twice: bool| SimpleColor { colors: [[0.5, 0.5, 0.5, 0.4]; 3], alpha_twice, ..dust.clone() };
+        assert!(near(thin(false).at(0.5), [0.5, 0.5, 0.5, 0.4]));
+        assert!(near(thin(true).at(0.5), [0.5, 0.5, 0.5, 0.16]));
+        let fading = SimpleColor { fade_in: 0.2, ..thin(true) };
+        assert!(near(fading.at(0.1), [0.5, 0.5, 0.5, 0.04]));
+        assert_eq!(SimpleColor { alpha_twice: true, ..dust.clone() }.at(0.5)[3], 1.0);
     }
 
     /// A unit square in the xy plane, two triangles, normals up.
@@ -2174,6 +2571,34 @@ mod tests {
                     assert!(local.z >= 4.005 - 0.05, "through the base at {local} (turn {turn:?}, flake {k})");
                 }
             }
+        }
+    }
+
+    /// #9481: something fixed to a frame goes with it, and a particle carried with a
+    /// collider is put back on the side it was on; one outside a sphere is let be.
+    #[test]
+    fn a_carried_particle_keeps_its_side_of_a_collider() {
+        let was = Affine3A::from_translation(Vec3::new(-62552.0, 13706.0, 10267.0));
+        let now = Affine3A::from_rotation_translation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2), Vec3::new(-62500.0, 13706.0, 10267.0));
+        let c = Carry::new(was, now).unwrap();
+        assert!(Carry::new(was, was).is_none());
+        assert!(c.point(Vec3::new(-62550.0, 13706.0, 10268.0)).distance(Vec3::new(-62500.0, 13708.0, 10268.0)) < 0.01);
+        assert!(c.vector(Vec3::X).distance(Vec3::Y) < 1e-5);
+        assert_eq!(c.frame(&was), now);
+        let glass = Collider { origin: Vec3::ZERO, x_axis: Vec3::X, y_axis: Vec3::Y, half_width: 0.0, half_height: 0.0, sphere: Some(8.0), bounce: 1.0, die: false };
+        let at = |f: &Affine3A, p: Vec3| f.transform_point3(p);
+        let (inside, outside) = (at(&was, Vec3::X * 7.9), at(&was, Vec3::X * 9.0));
+        assert!(glass.holds(&was, inside) && !glass.holds(&was, outside));
+        let kept = glass.keep_side(&was, &now, inside, at(&now, Vec3::Y * 8.1));
+        assert!(glass.holds(&now, kept) && kept.distance(at(&now, Vec3::Y * 8.0)) < 0.1);
+        assert_eq!(glass.keep_side(&was, &now, outside, at(&now, Vec3::Y * 7.0)), at(&now, Vec3::Y * 7.0));
+        let base = Collider { sphere: None, half_width: 12.0, half_height: 12.0, ..glass.clone() };
+        assert!(!base.holds(&was, inside));
+        for side in [1.0, -1.0] {
+            let kept = base.keep_side(&was, &now, at(&was, Vec3::Z * side), at(&now, Vec3::Z * -0.01 * side));
+            assert!((kept.z - now.translation.z) * side > 0.0, "side {side}: {kept}");
+            let far = at(&now, Vec3::new(20.0, 0.0, -side));
+            assert_eq!(base.keep_side(&was, &now, at(&was, Vec3::Z * side), far), far, "past the plane's edge");
         }
     }
 

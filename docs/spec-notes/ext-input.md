@@ -60,6 +60,15 @@ mouse button bound to that control is held; with 2, even when disabled (the argu
 since xNVSE 6.4.9). With the JIP plugin it also reads a controller, assuming the default
 button layout [documented: IsControlPressed].
 
+NVForever: on the selected controller IsControlPressed reads the button or stick bound to
+the control in the player's own bindings, the default layout or not [design: a script that
+asks for Aim means the player's Aim], from the same reading as the control events
+([control-input-events.md](control-input-events.md)). A control closed by DisableControl or
+DisableButton reads 0 without `ignoreStatus` 2, as on the keyboard [hypothesis for
+DisableButton]. IsKeyPressed, GetKeyPress and the counts of keys and mouse buttons do not
+see the controller. Before #9280 it read the keyboard and mouse only, so a mod that polls
+Aim or Activate did nothing for a player on a controller.
+
 **GetControl** `GetControl controlCode[, controlType]`: the code bound to a control.
 `controlType` (xNVSE 6.4.6): 0 keyboard scancode (default), 1 mouse scancode, 2
 DirectInput joystick (partly supported), 3 controller button code [documented:
@@ -161,8 +170,8 @@ What the original's scripts see of such a press is not known. NVForever's rule
 
 - A button the open menu takes holds no game control: the control events
   (`OnControlDown`/`OnControlUp`, `SetOnControlDownEventHandler`) do not see the control
-  bound to it (LT paging the Pip-Boy is no Aim). IsControlPressed reads the keyboard and
-  mouse binding and is not touched by this.
+  bound to it (LT paging the Pip-Boy is no Aim), and nor does IsControlPressed, which
+  reads the controller from the same mask (§2, #9280) [hypothesis].
 - A button that is the menu's own (its menu file's or NVForever's page button; the
   Pip-Boy's LT and RT, the container's LT and RT, a minigame's) also reads as up to the
   controller functions: IsButtonPressed, GetPressedButtons, the trigger values and the

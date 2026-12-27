@@ -62,6 +62,7 @@ pub fn to_ai_directive(
 
 /// Marker component for a spawned Phase 2C `.glb`/procedural visual root.
 #[derive(Component)]
+#[require(crate::place_layers::InCurrentPlace)]
 pub struct CodemodContentVisual;
 
 #[derive(Resource, Default)]
@@ -333,6 +334,10 @@ pub fn drive_codemod_content(
             transform,
             None,
         );
+        // Drawn where the reference is, which may be the place staged behind a door.
+        if let Some(&orig) = originals.first() {
+            commands.entity(glb_entity).insert(crate::place_layers::InPlaceOf::new(orig));
+        }
         state.swapped_refs.insert(ref_id, (swap, glb_entity, originals));
     }
 }

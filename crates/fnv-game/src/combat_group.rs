@@ -591,6 +591,8 @@ impl Game<'_> {
     pub fn never_fights(&self, actor: FormId) -> bool {
         actor != FormId::PLAYER_REF
             && self.actor_race(actor).is_some_and(|race| self.data.child_races.contains(&race))
+            // Nor while that target is still to come (#10064).
+            && !self.awaits_target(actor)
             && !self.combat_target_of(actor).is_some_and(|t| self.awareness.forced.contains(&(actor, t)))
     }
 
@@ -788,9 +790,17 @@ impl Game<'_> {
     /// first of the foe's side to start ([`Game::first_starter`]). An alarm passed on by
     /// an ally is not passed on again. Returns how many were alarmed.
     pub fn raise_alarms(&mut self, near: &BTreeMap<FormId, [f32; 3]>) -> usize {
-        let changes: Vec<_> = self.awareness.changes.iter().filter(|c| matches!(c.to, State::Combat | State::Alert) && c.from != State::Combat && c.cause != Some(Cause::Ally)).copied().collect();
+        let mut changes: Vec<_> = self.awareness.changes.iter().filter(|c| matches!(c.to, State::Combat | State::Alert) && c.from != State::Combat && c.cause != Some(Cause::Ally)).copied().collect();
         self.end_waits();
         let mut alarmed = 0;
+        // Alarms held back while the sender's allies stayed out of its scripted fight go out
+        // once it detects its foe or its foe hit it [design, #9901: in the original the
+        // others in the room were all in within about 1 s of that].
+        for (actor, about) in std::mem::take(&mut self.provocations.held_alarms) {
+            let target = self.awareness.get(actor).filter(|a| a.state == State::Combat).and_then(|a| a.targets.get(&about)).map(|t| (t.at, t.value));
+            let Some((at, value)) = target else { continue };
+            changes.push(crate::awareness::Change { actor, from: State::Normal, to: State::Combat, time: self.time, about: Some(about), cause: None, at: Some(at), value: Some(value) });
+        }
         if changes.is_empty() {
             return alarmed;
         }
@@ -803,9 +813,14 @@ impl Game<'_> {
             if self.is_frenzied(c.actor) {
                 continue;
             }
-            // A fight a script gave it against a player who did not provoke it: its allies
-            // stay out (`crate::provocation`, "Assistance").
-            if self.allies_stay_out(c.actor, about) {
+            // A fight a script gave it against a player who did not provoke it and whom it
+            // has not detected yet: its allies stay out so far (`crate::provocation`,
+            // "Assistance").
+            // Nor before it has the target a script's StartCombat gave it (#10064).
+            if self.allies_stay_out(c.actor, about) || self.awaits_target(c.actor) {
+                if c.to == State::Combat {
+                    self.provocations.held_alarms.insert((c.actor, about));
+                }
                 continue;
             }
             let at = c.at.or_else(|| near.get(&about).copied()).unwrap_or(from);

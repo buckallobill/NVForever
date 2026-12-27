@@ -53,12 +53,12 @@ fn strike(
         }
         if let Some(r) = r {
             info!(
-                "swing traps: {} hit {}: {:.0} damage, {:.1} dealt, health {:.0}/{:.0}{}",
+                "swing traps: {} hit {}: {:.0} damage, {:.1} dealt, health {}/{:.0}{}",
                 h.trap,
                 h.actor,
                 s.damage,
                 r.dealt,
-                r.health,
+                fnv_game::combat::health_text(r.health),
                 r.max_health,
                 if r.immune { " (immune: god mode)" } else if r.died { ", dead" } else { "" }
             );

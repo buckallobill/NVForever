@@ -119,3 +119,55 @@ End
     ).unwrap();
     assert_eq!(num_q(&mut g2, "GetCurrentObjective"), 30.0);
 }
+
+#[test]
+fn getcurrentobjective_is_the_objective_first_touched_most_recently() {
+    let (data, forms, placed) = make_game();
+    let world = World::new(&forms, &placed, SimConfig::default());
+    let mut g = Game::new(&data, world, GameConfig::default());
+    let run = |g: &mut Game, body: &str| {
+        g.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), RunCtx::default()).unwrap();
+    };
+
+    run(&mut g, "StartQuest W6D9CurObjQ\nForceActiveQuest W6D9CurObjQ");
+    assert_eq!(num_q(&mut g, "GetCurrentObjective"), 0.0, "nothing touched yet");
+
+    // [observed: p55e_current_objective_9868] the one shown last, not the lowest index
+    run(&mut g, "SetObjectiveDisplayed W6D9CurObjQ 10 1");
+    run(&mut g, "SetObjectiveDisplayed W6D9CurObjQ 30 1");
+    assert_eq!(num_q(&mut g, "GetCurrentObjective"), 30.0);
+
+    // [hypothesis: #9930] touching one again, showing it again included, does not count
+    run(&mut g, "SetObjectiveDisplayed W6D9CurObjQ 10 0");
+    run(&mut g, "SetObjectiveDisplayed W6D9CurObjQ 10 1");
+    assert_eq!(num_q(&mut g, "GetCurrentObjective"), 30.0);
+
+    // [observed] hiding or completing does not change the answer, even with none left open
+    run(&mut g, "SetObjectiveDisplayed W6D9CurObjQ 30 0");
+    run(&mut g, "SetObjectiveCompleted W6D9CurObjQ 10 1");
+    assert_eq!(num_q(&mut g, "GetCurrentObjective"), 30.0);
+}
+
+#[test]
+fn getcurrentobjective_stays_at_the_last_of_a_reset_that_touched_every_objective() {
+    // [hypothesis: #9930] the first probe (p55c_objective_links_9868): a reset step touched
+    // every objective, the last one last, and the answer stayed there while they were shown
+    // again, the last one included
+    let (data, forms, placed) = make_game();
+    let world = World::new(&forms, &placed, SimConfig::default());
+    let mut g = Game::new(&data, world, GameConfig::default());
+    g.run_query(
+        "Begin Function { }
+StartQuest W6D9CurObjQ
+ForceActiveQuest W6D9CurObjQ
+SetObjectiveDisplayed W6D9CurObjQ 10 0
+SetObjectiveDisplayed W6D9CurObjQ 30 0
+SetObjectiveDisplayed W6D9CurObjQ 10 1
+SetObjectiveDisplayed W6D9CurObjQ 30 1
+SetObjectiveDisplayed W6D9CurObjQ 10 1
+End
+",
+        RunCtx::default(),
+    ).unwrap();
+    assert_eq!(num_q(&mut g, "GetCurrentObjective"), 30.0);
+}

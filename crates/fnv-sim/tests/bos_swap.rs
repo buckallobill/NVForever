@@ -123,6 +123,33 @@ fn build_plugins() -> Vec<Plugin> {
     vec![master, patch]
 }
 
+/// A rule limited to a cell, with transforms: the renderer's placement and the
+/// simulation's reference agree on all of it, and a rule for another cell does nothing.
+#[test]
+fn bos_transforms_and_cell_conditions_reach_placement_and_sim_refs() {
+    let schema = schema();
+    let plugins = build_plugins();
+    let lo = LoadOrder::new(&plugins).expect("load order");
+    let ini = "\
+[Forms|SynBosCell]
+SynItemOrig|SynItemFormSwap|posA(1,2,3),rot(0,0,90),scale(0.5)
+[Forms|NotACell]
+SynContOrig|SynContSwapped
+";
+    let mut ix = WorldIndex::build(&lo, &schema);
+    ix.apply_bos(BosTable::load_from_sources(&lo, [("cell.ini", ini)]));
+    let refs = RefTable::from_index(&lo, &schema, &ix);
+
+    let p = ix.placement(&lo, &schema, REF_ITEM_FORM_SWAP).unwrap();
+    assert_eq!((p.base, p.position, p.scale), (Some(ITEM_B), [1.0, 2.0, 3.0], 0.5));
+    assert_eq!(p.rotation, [0.0, 0.0, 90f32.to_radians()]);
+    let s = refs.get(FormId(REF_ITEM_FORM_SWAP)).unwrap();
+    assert_eq!((s.base, s.pos, s.rot, s.scale), (FormId(ITEM_B), p.position, p.rotation, Some(0.5)));
+
+    let cont = refs.get(FormId(REF_CONT_SWAPPED)).unwrap();
+    assert_eq!((cont.base, cont.pos, cont.scale), (FormId(CONT_ORIG), [40.0, 0.0, 0.0], None));
+}
+
 #[test]
 fn bos_swaps_align_world_placement_and_sim_refs_and_preserve_snapshots() {
     let schema = schema();

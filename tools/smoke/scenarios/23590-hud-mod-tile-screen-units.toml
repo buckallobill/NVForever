@@ -1,0 +1,21 @@
+[[scenario]]
+name = "hud-mod-tile-screen-units"
+source = "[design] #9909, #9910, menu-xml.md §4.2 and hud.md §14.3: with the HUD at 70% and the default [UI] TileMenus (the Pip-Boy's menus drawn from their files) a mod's HUD tile centred by screen() stands on the middle of the view; and a script hiding the crosshair's picture, HUDMainMenu/ReticleCenter/reticle_center, hides NVForever's own crosshair until it shows it again"
+note = "Runs after ui-scale-write in its home (HUD at 70%). The HUD's view is 960 / 0.7 = 1371.4 units high and 2438.1 wide at 1280 x 720, so the 20 unit square stands at 1209.0, 675.7; in the menus' units, before #9909, it stood at 843.3, 470.0, 35 % of the view. The crosshair's lines are logged once the console is closed (the open console is a PlayState::Menu)"
+areas = ["ui", "hud", "console"]
+paths = [
+  "engine/nvf-play/src/tiles/mod.rs", "engine/nvf-play/src/tiles/draw.rs", "engine/nvf-play/src/reticle.rs",
+  "crates/fnv-game/src/ui_loading.rs", "crates/fnv-game/src/ui_hud/copies.rs",
+]
+env = { NVFOREVER_HOME = "ui-scale-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_GOTO = "1:-68375:4800:8600", NVF_PLAY_TEST_CONSOLE = '10:InjectUIComponent "HUDMainMenu" "<rect name=%qNVFSmokeCentre%q><width>20</width><height>20</height><x><copy src=%qscreen()%q trait=%qwidth%q/><sub>20</sub><div>2</div></x><y><copy src=%qscreen()%q trait=%qheight%q/><sub>20</sub><div>2</div></y><image name=%qNVFSmokeDot%q><width>20</width><height>20</height><filename>solid.dds</filename><red>255</red><green>40</green><blue>40</blue></image></rect>";10.5:PrintC "nvf centre %.1f %.1f", (GetUIFloat "HUDMainMenu/NVFSmokeCentre/x"), (GetUIFloat "HUDMainMenu/NVFSmokeCentre/y");11:SetUIFloat "HUDMainMenu/ReticleCenter/reticle_center/visible" 0;11.5:close;15:SetUIFloat "HUDMainMenu/ReticleCenter/reticle_center/visible" 1;15.5:close', NVF_PLAY_TEST_SHOTS = "14:hud_mod_tile_screen_units.png" }
+args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700", "--no-voice", "--no-messages", "--size", "1280x720"]
+run_seconds = 18
+expect = [
+  { text = "interface: UI scale 70% (the HUD drawn at 70%, the menus at 70% of the original's size)", label = "the run's HUD is drawn at 70%" },
+  { re = 'tiles: \[UI\] TileMenus=StatsMenu,.* \(from default\)', label = "the Pip-Boy's menus are drawn from their files, as by default" },
+  { re = 'script: print "nvf centre 1209\.\d 675\.\d"', label = "screen() is the HUD's view while no menu is up" },
+  { text = "crosshair: hidden: the HUD's ReticleCenter or its picture is hidden or off the screen (a script or menu mod)", label = "the picture hidden by a script hides the hand-built crosshair" },
+  { text = "crosshair: the HUD's ReticleCenter shows again", label = "and shown again brings it back" },
+]
+order = [["crosshair: hidden: the HUD's ReticleCenter or its picture is hidden", "crosshair: the HUD's ReticleCenter shows again"]]
+manual = "hud_mod_tile_screen_units.png: a small red square on the very middle of the view and no crosshair around it"

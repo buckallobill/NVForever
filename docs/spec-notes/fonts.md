@@ -256,6 +256,29 @@ mark shows while waiting. Of a collection, the face preferred is the raster fall
 [design] The same outline fallback can supply U+2605 BLACK STAR and U+2606 WHITE
 STAR when the original font has no slot for these item-name symbols.
 
+[observed: the nine `.fnt` files of an English install's archives, read 2026-12-24] The
+codes of `ª « ° · º » × œ – — ‘ ’ “ ” „ …` have no picture in any of them, `Ã ã õ` in none but
+font 8 (the capitals font).
+
+[design, #9920] A character outside CJK that the code page has no code for, or a *letter* whose
+code has no picture (`ã`, `õ`, `œ`), is drawn from the built-in sharp font (Roboto Condensed)
+through the same path as the CJK glyphs: ready at once, always on, on every
+interface text set from a font table (`fnv_font::Font::outline_char`). In a font of capitals it
+is a capital. Punctuation and signs with a code and no picture stay as they are: empty, as the
+game's own text has them.
+
+[observed: the nine `.fnt` tables, 2026-12-25] The game's glyph pictures hold a margin for the
+glow and lap over the next letter's place: 'H' has `before` 0 and `after` -10 in font 7
+(`baked-in_monofonto_large`, line 36), -14 in font 8 (`glow_futura_caps_large`, line 52), 0 to
+-4 in six others, and +6 in `monofonto_verylarge02_dialogs2`. So their ink starts later (or, in
+the last, sooner) than that of an outline glyph put at the same place.
+
+[design, #9920] The outline letter moves along by half of `before - after` of the font's 'H',
+which puts its ink midway between its neighbours'; its advance stays
+(`fnv_font::Font::outline_place`). CJK stays where it was. Where 'H' laps over by a fifth of the
+line or more (fonts 7 and 8, the heavy ones) the letter is drawn at weight 700, else 400
+(`Font::bold_outlines`).
+
 ### 2.4 Fonts of more than one texture (#8612)
 
 [observed: one player's log, 0.10.0 log audit, the Polish install of #8450] An install's

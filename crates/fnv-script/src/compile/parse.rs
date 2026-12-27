@@ -220,7 +220,10 @@ pub fn statement(l: &Line) -> Result<Statement, ParseError> {
             "scn" | "scriptname" => Kw::ScriptName(rest.first().map(|t| t.text.clone())),
             "begin" => {
                 let Some(b) = rest.first().filter(|t| t.kind == Kind::Word) else { return Err(err("Begin without a block name")) };
-                Kw::Begin { block: b.text.clone(), args: rest[1..].to_vec() }
+                // `Begin Function Function {a, b}` compiles as `Begin Function {a, b}`
+                // [observed: NS.esm ships three such units with compiled bytes, 2026-12-13].
+                let doubled = b.text.eq_ignore_ascii_case("function") && rest.get(1).is_some_and(|t| t.kind == Kind::Word && t.text.eq_ignore_ascii_case("function"));
+                Kw::Begin { block: b.text.clone(), args: rest[if doubled { 2 } else { 1 }..].to_vec() }
             }
             "end" => Kw::End,
             "if" => Kw::If(rest),

@@ -19,7 +19,8 @@
 //! without telling us; such a crash then leaves no dump, only the run log's `native` end.
 //!
 //! Test aid `NVF_PLAY_TEST_NATIVE_CRASH=<seconds>`: a thread of its own causes an access
-//! violation that long after the first frame, so the dump can be checked.
+//! violation that long after the first frame, so the dump can be checked. `<seconds>,page`
+//! raises the exception of a page that could not be read back instead (#9936, Windows only).
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -44,13 +45,30 @@ pub fn install(dir: &std::path::Path, stamp: &str) {
     test_crash();
 }
 
+/// The test aid's value: the seconds, and whether the crash is an in-page error.
+fn test_aid(value: &str) -> Option<(f32, bool)> {
+    let (secs, page) = match value.split_once(',') {
+        Some((s, kind)) if kind.trim() == "page" => (s, true),
+        Some(_) => return None,
+        None => (value, false),
+    };
+    secs.trim().parse().ok().map(|s| (s, page))
+}
+
 fn test_crash() {
-    let Some(secs) = std::env::var("NVF_PLAY_TEST_NATIVE_CRASH").ok().and_then(|v| v.trim().parse::<f32>().ok()) else { return };
+    let Some((secs, page)) = std::env::var("NVF_PLAY_TEST_NATIVE_CRASH").ok().and_then(|v| test_aid(&v)) else { return };
     let _ = std::thread::Builder::new().name("nvf-test-native-crash".into()).spawn(move || {
         while crate::crash::place_text().is_empty() {
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
         std::thread::sleep(std::time::Duration::from_secs_f32(secs.max(0.0)));
+        #[cfg(windows)]
+        if page {
+            bevy::log::warn!("test aid NVF_PLAY_TEST_NATIVE_CRASH: an in-page error now");
+            win::raise_in_page_error();
+        }
+        #[cfg(not(windows))]
+        let _ = page;
         bevy::log::warn!("test aid NVF_PLAY_TEST_NATIVE_CRASH: an access violation now");
         // An access violation, on purpose: a write to an address no process maps.
         // SAFETY: none; this is the test aid's crash.
@@ -63,7 +81,7 @@ mod win {
     use super::DUMP_PATH;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Diagnostics::Debug::{
-        MiniDumpNormal, MiniDumpWriteDump, SetUnhandledExceptionFilter, EXCEPTION_POINTERS, MINIDUMP_EXCEPTION_INFORMATION,
+        MiniDumpNormal, MiniDumpWriteDump, RaiseException, SetUnhandledExceptionFilter, EXCEPTION_POINTERS, MINIDUMP_EXCEPTION_INFORMATION,
     };
     use windows_sys::Win32::System::LibraryLoader::{
         GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -78,6 +96,15 @@ mod win {
     pub fn install() {
         // SAFETY: setting a process-wide filter; `filter` has the signature Windows calls.
         unsafe { SetUnhandledExceptionFilter(Some(filter)) };
+    }
+
+    /// The test aid's in-page error: the exception as Windows raises it for a page it could not
+    /// read, with no file involved. It cannot be continued.
+    pub fn raise_in_page_error() {
+        /// EXCEPTION_NONCONTINUABLE [documented: Microsoft, "EXCEPTION_RECORD"].
+        const NONCONTINUABLE: u32 = 1;
+        // SAFETY: no arguments are passed; the exception ends the process.
+        unsafe { RaiseException(crate::crash::IN_PAGE_ERROR, NONCONTINUABLE, 0, std::ptr::null()) };
     }
 
     unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
@@ -209,5 +236,17 @@ mod win {
         // SAFETY: `name` holds 260 UTF-16 units, the size passed.
         let len = unsafe { GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32) } as usize;
         (len > 0).then_some((module as usize, len.min(name.len())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_test_aid_takes_seconds_and_a_kind() {
+        use super::test_aid;
+        assert_eq!(test_aid(" 5 "), Some((5.0, false)));
+        assert_eq!(test_aid("5,page"), Some((5.0, true)));
+        assert_eq!(test_aid("5,other"), None);
+        assert_eq!(test_aid(""), None);
     }
 }

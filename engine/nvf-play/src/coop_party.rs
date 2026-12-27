@@ -24,7 +24,7 @@ use crate::PlaySet;
 use bevy::prelude::*;
 use fnv_game::coop_joint::Source;
 use fnv_game::coop_party::{Notice, Refusal, Reply, Request, Then};
-use fnv_game::coop_party_menu::{MenuReply, MenuThen, BUTTONS_MAX};
+use fnv_game::coop_party_menu::{MenuReply, MenuThen, BUTTONS_MAX, VARS_MAX};
 use fnv_game::dialogue::{Challenge, Choice};
 use fnv_sim::FormId;
 use fnv_util::words::tr;
@@ -39,6 +39,9 @@ pub const ITEMS_PER_MSG: usize = 100;
 /// Item kinds a guest's snapshot holds at most ([`ITEMS_PER_MSG`] times 8) [design: more than
 /// a character carries kinds of].
 pub const ITEMS_MAX: usize = 800;
+/// Real seconds between two blasts of one guest's quest weapon the host takes [design: such a
+/// weapon's procedure takes longer].
+const BLAST_EVERY: f64 = 2.0;
 /// The most lines a [`Msg::Reply`] carries [design: the most one request's answer holds, a chain
 /// of lines being cut at `fnv_game::coop_party::MAX_STEPS`, so this is that many; a longer one
 /// is a malformed message, and 32 lines of 8 bytes stay far under the blob's size].
@@ -75,6 +78,12 @@ pub enum Msg {
     Activate { seq: u32, reference: u32 },
     /// A guest picks button `index` of the box the host sent it.
     Button { seq: u32, index: u8 },
+    /// A guest picks item `item` of menu `base` at terminal `reference` (#10012).
+    Terminal { seq: u32, reference: u32, base: u32, item: u8 },
+    /// A guest's quest weapon sets off `explosion` at `at` in the host's world (#10012); sent
+    /// with Party mode off too. The host sends it back when it cannot, for the guest's game to
+    /// set it off alone.
+    Blast { explosion: u32, at: [f32; 3] },
     /// The host's answer to request `seq`.
     Reply { seq: u32, reply: Reply },
     /// What a result script changed in the guest's character (#8660), sent after the reply it
@@ -98,8 +107,12 @@ const T_GREET: u8 = 5;
 const T_ACTIVATE: u8 = 6;
 /// A guest's button choice on a relayed message box (#8122).
 const T_BUTTON: u8 = 7;
-/// Values a [`Msg::Stats`] carries at most [design: S.P.E.C.I.A.L., karma and the skills are
-/// 21, so this leaves room for more].
+/// A guest's pick on a terminal's menu that moves a quest (#10012).
+const T_TERMINAL: u8 = 9;
+/// A guest's quest weapon's explosion, and the host's return of it (#10012).
+const T_BLAST: u8 = 10;
+/// Values a [`Msg::Stats`] carries at most [design: S.P.E.C.I.A.L., karma, the skills and the
+/// guest's body (`fnv_game::coop_party::body_codes`) are fewer, so this leaves room for more].
 const STATS_MAX: usize = 40;
 /// Perks and reputations a [`Msg::Stats`] carries at most: the game side's limits (tagged there).
 const PERKS_MAX: usize = fnv_game::coop_party::PERKS_MAX;
@@ -115,6 +128,9 @@ const T_MENU_REPLY: u8 = 17;
 const MENU_SHOWN: u8 = 0;
 const MENU_DONE: u8 = 1;
 const MENU_REFUSED: u8 = 2;
+/// A box with its text's numbers (#8621): only to a guest that negotiated optional feature
+/// 8621 (`Tables::box_vars_peers`); an older guest does not know this kind.
+const MENU_SHOWN_VARS: u8 = 3;
 
 const THEN_CHOICES: u8 = 0;
 const THEN_ENDED: u8 = 1;
@@ -225,14 +241,33 @@ impl Msg {
             Msg::Button { seq, index } => {
                 w.u8(T_BUTTON).u32(*seq).u8(*index);
             }
+            Msg::Terminal { seq, reference, base, item } => {
+                w.u8(T_TERMINAL).u32(*seq).u32(*reference).u32(*base).u8(*item);
+            }
+            Msg::Blast { explosion, at } => {
+                w.u8(T_BLAST).u32(*explosion).f32(at[0]).f32(at[1]).f32(at[2]);
+            }
             Msg::MenuReply { seq, reply } => {
                 w.u8(T_MENU_REPLY).u32(*seq);
                 match &reply.then {
-                    MenuThen::Shown { message, buttons, hidden } => {
+                    MenuThen::Shown { message, buttons, hidden, vars } => {
                         let hidden = &hidden[..hidden.len().min(BUTTONS_MAX)];
-                        w.u8(MENU_SHOWN).u32(message.0).u8((*buttons).min(BUTTONS_MAX as u8)).u8(hidden.len() as u8);
+                        // A box without numbers keeps the first kind's bytes, which every guest reads.
+                        let vars = &vars[..vars.len().min(VARS_MAX)];
+                        let kind = if vars.is_empty() { MENU_SHOWN } else { MENU_SHOWN_VARS };
+                        w.u8(kind).u32(message.0).u8((*buttons).min(BUTTONS_MAX as u8)).u8(hidden.len() as u8);
                         for h in hidden {
                             w.u8(*h);
+                        }
+                        if !vars.is_empty() {
+                            // The text's numbers (#8621), each as its 64 bits, low word first; a
+                            // number that is not finite goes as 0 (a script's division by zero),
+                            // which the guest's decoder would refuse with the whole reply.
+                            w.u8(vars.len() as u8);
+                            for v in vars {
+                                let bits = if v.is_finite() { v.to_bits() } else { 0f64.to_bits() };
+                                w.u32(bits as u32).u32((bits >> 32) as u32);
+                            }
                         }
                     }
                     MenuThen::Done => {
@@ -354,10 +389,12 @@ impl Msg {
             T_LEAVE => Msg::Leave { seq: r.u32()? },
             T_ACTIVATE => Msg::Activate { seq: r.u32()?, reference: r.u32()? },
             T_BUTTON => Msg::Button { seq: r.u32()?, index: r.u8()? },
+            T_TERMINAL => Msg::Terminal { seq: r.u32()?, reference: r.u32()?, base: r.u32()?, item: r.u8()? },
+            T_BLAST => Msg::Blast { explosion: r.u32()?, at: [r.f32()?, r.f32()?, r.f32()?] },
             T_MENU_REPLY => {
                 let seq = r.u32()?;
                 let then = match r.u8()? {
-                    MENU_SHOWN => {
+                    kind @ (MENU_SHOWN | MENU_SHOWN_VARS) => {
                         let (message, buttons, n) = (FormId(r.u32()?), r.u8()?, r.u8()? as usize);
                         if usize::from(buttons) > BUTTONS_MAX || n > BUTTONS_MAX {
                             return None;
@@ -366,7 +403,16 @@ impl Msg {
                         for _ in 0..n {
                             hidden.push(r.u8()?);
                         }
-                        MenuThen::Shown { message, buttons, hidden }
+                        let n = if kind == MENU_SHOWN_VARS { r.u8()? as usize } else { 0 };
+                        if n > VARS_MAX || (kind == MENU_SHOWN_VARS && n == 0) {
+                            return None;
+                        }
+                        let mut vars = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            let (lo, hi) = (r.u32()?, r.u32()?);
+                            vars.push(Some(f64::from_bits(u64::from(lo) | (u64::from(hi) << 32))).filter(|v| v.is_finite())?);
+                        }
+                        MenuThen::Shown { message, buttons, hidden, vars }
                     }
                     MENU_DONE => MenuThen::Done,
                     MENU_REFUSED => MenuThen::Refused(Refusal::from_code(r.u8()?)?),
@@ -466,6 +512,8 @@ struct Held {
     pending: Option<u32>,
     /// A guest: the object activate or button it waits for the host's menu answer to, by sequence.
     menu_pending: Option<u32>,
+    /// The host: when each guest's quest weapon last set off a blast here (`PartyState::clock`).
+    blasts: HashMap<u8, f64>,
 }
 
 pub struct CoopPartyPlugin;
@@ -558,7 +606,10 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
         let (0, Some(msg)) = (table, Msg::decode(&blob)) else { continue };
         let at = tables.actors.get(&from).map(|r| FormId(*r));
         let reply = |seq: u32, reply: Reply| Msg::Reply { seq, reply }.encode();
-        let menu_reply = |seq: u32, reply: MenuReply| Msg::MenuReply { seq, reply }.encode();
+        // A guest without optional feature 8621 gets a box without its numbers, which it
+        // shows as written, as before #8621.
+        let vars_ok = tables.box_vars_peers.contains(&from);
+        let menu_reply = |seq: u32, reply: MenuReply| Msg::MenuReply { seq, reply: for_guest(reply, vars_ok) }.encode();
         match msg {
             Msg::Items { seq, last, entries } => {
                 let e = held.items.entry(from).or_insert((seq, Vec::new(), false));
@@ -597,11 +648,11 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
                 info!("party mode: {} asks to talk to {}{asked}: {}", tables.name(from), g.data.name(FormId(actor)), outcome(&r));
                 tables.send(u32::from(from), game::PARTY, reply(seq, r));
             }
-            Msg::Activate { seq, .. } | Msg::Button { seq, .. } if !party => {
+            Msg::Activate { seq, .. } | Msg::Button { seq, .. } | Msg::Terminal { seq, .. } if !party => {
                 g.party_menu_forget(from);
                 tables.send(u32::from(from), game::PARTY, menu_reply(seq, MenuReply::refused(Refusal::Off)));
             }
-            Msg::Activate { seq, .. } | Msg::Button { seq, .. } if !g.party.traits.contains_key(&from) || held.items.get(&from).is_none_or(|(s, _, whole)| *s != seq || !*whole) => {
+            Msg::Activate { seq, .. } | Msg::Button { seq, .. } | Msg::Terminal { seq, .. } if !g.party.traits.contains_key(&from) || held.items.get(&from).is_none_or(|(s, _, whole)| *s != seq || !*whole) => {
                 tables.send(u32::from(from), game::PARTY, menu_reply(seq, MenuReply::refused(Refusal::Busy)));
             }
             Msg::Activate { seq, reference } => {
@@ -609,6 +660,22 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
                 let r = g.party_activate(from, at, &items, FormId(reference));
                 info!("party mode: {} uses {}: {}", tables.name(from), g.data.name(FormId(reference)), menu_outcome(&r));
                 tables.send(u32::from(from), game::PARTY, menu_reply(seq, r));
+            }
+            Msg::Terminal { seq, reference, base, item } => {
+                let items: std::collections::BTreeMap<FormId, i32> = held.items[&from].1.iter().copied().collect();
+                let r = g.party_terminal(from, at, &items, FormId(reference), FormId(base), usize::from(item));
+                info!("party mode: {} picks item {item} of {}: {}", tables.name(from), g.data.name(FormId(base)), menu_outcome(&r));
+                tables.send(u32::from(from), game::PARTY, menu_reply(seq, r));
+            }
+            Msg::Blast { explosion, at } => {
+                let soon = held.blasts.get(&from).is_some_and(|t| (g.party.clock - t).abs() < BLAST_EVERY);
+                let gone_off = !soon && g.explode_for_guest(from, FormId(explosion), at);
+                info!("co-op: {}'s quest weapon sets off {} at {at:?}: {}", tables.name(from), g.data.name(FormId(explosion)), if gone_off { "in this world" } else { "not here (another place, or refused)" });
+                if gone_off {
+                    held.blasts.insert(from, g.party.clock);
+                } else if !soon {
+                    tables.send(u32::from(from), game::PARTY, Msg::Blast { explosion, at }.encode());
+                }
             }
             Msg::Button { seq, index } => {
                 let items: std::collections::BTreeMap<FormId, i32> = held.items[&from].1.iter().copied().collect();
@@ -640,6 +707,15 @@ fn send_traits(g: &mut fnv_game::Game, tables: &mut Tables) {
             tables.send(u32::from(guest), game::PARTY, m.encode());
         }
     }
+}
+
+/// `reply` as it goes to a guest: without its box's numbers unless the guest negotiated
+/// optional feature 8621 (`vars_ok`), so an older guest gets the bytes it reads (#8621).
+fn for_guest(mut reply: MenuReply, vars_ok: bool) -> MenuReply {
+    if let (false, MenuThen::Shown { vars, .. }) = (vars_ok, &mut reply.then) {
+        vars.clear();
+    }
+    reply
 }
 
 /// What the log says of a menu reply.
@@ -694,6 +770,8 @@ fn guest_talks(
                     g.party_reply_late(&reply);
                 }
             }
+            // The host's world could not set it off: seen here alone.
+            Some(Msg::Blast { explosion, at }) => g.explode_alone(FormId(explosion), at),
             // The host ran the line already: taken even when Party mode went off since.
             Some(Msg::Traits { karma, perks, reps, source }) => {
                 let c = fnv_game::coop_party::TraitChange {
@@ -757,7 +835,12 @@ fn guest_talks(
         }
     }
     for req in std::mem::take(&mut g.party.out) {
-        if !on && matches!(req, Request::Activate { .. } | Request::Button { .. }) {
+        if !on && matches!(req, Request::Activate { .. } | Request::Button { .. } | Request::Terminal { .. }) {
+            continue;
+        }
+        // No answer is waited for, and nothing of the guest's is asked.
+        if let Request::Blast { explosion, at } = req {
+            tables.send(0, game::PARTY, Msg::Blast { explosion: explosion.0, at }.encode());
             continue;
         }
         held.seq = held.seq.wrapping_add(1);
@@ -778,12 +861,15 @@ fn guest_talks(
             Request::Leave => Msg::Leave { seq },
             Request::Activate { reference } => Msg::Activate { seq, reference: reference.0 },
             Request::Button { index } => Msg::Button { seq, index: index.min(255) as u8 },
+            Request::Terminal { reference, base, item } => Msg::Terminal { seq, reference: reference.0, base: base.0, item: item.min(255) as u8 },
+            Request::Blast { .. } => continue,
         };
         // The answer waited for; a Leave has none, and drops what was waited for.
         match req {
             Request::Open { .. } | Request::Pick { .. } => held.pending = Some(seq),
             Request::Leave => held.pending = None,
-            Request::Activate { .. } | Request::Button { .. } => held.menu_pending = Some(seq),
+            Request::Activate { .. } | Request::Button { .. } | Request::Terminal { .. } => held.menu_pending = Some(seq),
+            Request::Blast { .. } => {}
         }
         tables.send(0, game::PARTY, m.encode());
     }
@@ -799,6 +885,7 @@ mod tests {
 
     #[test]
     fn every_message_encodes_and_decodes() {
+        assert!(fnv_game::coop_party::trait_codes().len() + fnv_game::coop_party::body_codes().len() <= STATS_MAX);
         let challenge = Choice { challenge: Some(Challenge { form: FormId(0x4BB), difficulty: None, chance: None, needed: Some(40.0), have: Some(35.0), skill: Some(43) }), prompt: true, darkened: true, ..choice(3, 4) };
         let msgs = [
             Msg::Items { seq: 7, last: false, entries: vec![(0x0F, 250), (0x1234, 1)] },
@@ -811,7 +898,10 @@ mod tests {
             Msg::Leave { seq: 10 },
             Msg::Activate { seq: 11, reference: 0x000A_CDA3 },
             Msg::Button { seq: 12, index: 2 },
-            Msg::MenuReply { seq: 11, reply: MenuReply { then: MenuThen::Shown { message: FormId(0x000A_F687), buttons: 3, hidden: vec![1] }, items: vec![] } },
+            Msg::MenuReply { seq: 11, reply: MenuReply { then: MenuThen::Shown { message: FormId(0x000A_F687), buttons: 3, hidden: vec![1], vars: vec![] }, items: vec![] } },
+            Msg::MenuReply { seq: 12, reply: MenuReply { then: MenuThen::Shown { message: FormId(0x0003_1000), buttons: 0, hidden: vec![], vars: vec![28.0, -0.5, 1e12] }, items: vec![] } },
+            Msg::Terminal { seq: 13, reference: 0x0012_0001, base: 0x0012_0002, item: 4 },
+            Msg::Blast { explosion: 0x0012_0003, at: [10.5, -20.0, 300.0] },
             Msg::MenuReply { seq: 12, reply: MenuReply { then: MenuThen::Done, items: vec![(FormId(0x0F), -5)] } },
             Msg::MenuReply { seq: 12, reply: MenuReply::refused(Refusal::OutOfReach) },
             Msg::Reply { seq: 8, reply: Reply { lines: vec![(FormId(1), FormId(2)), (FormId(3), FormId(4))], then: Then::Choices { choices: vec![choice(5, 6), challenge], topic_list: true }, items: vec![(FormId(0x0F), -30), (FormId(0x22), 1)] } },
@@ -823,6 +913,32 @@ mod tests {
         for m in msgs {
             assert_eq!(Msg::decode(&m.encode()), Some(m.clone()), "{m:?}");
         }
+    }
+
+    #[test]
+    fn a_box_without_numbers_keeps_the_older_bytes_and_numbers_go_only_to_a_guest_with_8621() {
+        // #8621 is an optional feature: a box without numbers is the first kind's bytes, which
+        // a build without 8621 reads, and the host leaves the numbers out for such a guest.
+        let shown = |vars: Vec<f64>| MenuReply { then: MenuThen::Shown { message: FormId(0x0003_1000), buttons: 2, hidden: vec![1], vars }, items: vec![] };
+        let older = Msg::MenuReply { seq: 5, reply: shown(vec![]) }.encode();
+        let mut expected = vec![T_MENU_REPLY];
+        expected.extend_from_slice(&5u32.to_le_bytes());
+        expected.push(MENU_SHOWN);
+        expected.extend_from_slice(&0x0003_1000u32.to_le_bytes());
+        expected.extend_from_slice(&[2, 1, 1, 0]);
+        assert_eq!(older, expected, "a box without numbers is the revision-1 layout");
+        assert_eq!(for_guest(shown(vec![28.0]), false), shown(vec![]));
+        assert_eq!(for_guest(shown(vec![28.0]), true), shown(vec![28.0]));
+        let with = Msg::MenuReply { seq: 5, reply: shown(vec![28.0]) }.encode();
+        assert_eq!(with[5], MENU_SHOWN_VARS);
+        // A number that is not finite goes as 0, so the guest's decoder keeps the reply.
+        let odd = Msg::MenuReply { seq: 5, reply: shown(vec![f64::NAN, f64::INFINITY, 3.0]) }.encode();
+        assert_eq!(Msg::decode(&odd), Some(Msg::MenuReply { seq: 5, reply: shown(vec![0.0, 0.0, 3.0]) }));
+        // The numbered kind with no numbers is never sent, so it is refused.
+        let mut empty = with.clone();
+        empty[5 + 1 + 4 + 1 + 1 + 1] = 0;
+        empty.drain(5 + 1 + 4 + 1 + 1 + 1 + 1..5 + 1 + 4 + 1 + 1 + 1 + 1 + 8);
+        assert!(Msg::decode(&empty).is_none());
     }
 
     #[test]
@@ -1014,9 +1130,11 @@ mod tests {
         assert_eq!(Msg::Open { seq: 1, actor: 10, topic: 20 }.encode()[0], T_GREET);
         assert_eq!(Msg::Activate { seq: 1, reference: 10 }.encode()[0], T_ACTIVATE);
         assert_eq!(Msg::Button { seq: 1, index: 2 }.encode()[0], T_BUTTON);
+        let tags = [T_ITEMS, T_OPEN, T_PICK, T_LEAVE, T_STATS, T_GREET, T_ACTIVATE, T_BUTTON, T_TRAITS, T_TERMINAL, T_BLAST, T_REPLY, T_MENU_REPLY];
+        assert_eq!(tags.iter().collect::<std::collections::BTreeSet<_>>().len(), tags.len());
 
         // Over-limit MenuReply bounds and unknown MenuThen tags are rejected.
-        let shown = Msg::MenuReply { seq: 1, reply: MenuReply { then: MenuThen::Shown { message: FormId(10), buttons: 3, hidden: vec![1] }, items: vec![] } }.encode();
+        let shown = Msg::MenuReply { seq: 1, reply: MenuReply { then: MenuThen::Shown { message: FormId(10), buttons: 3, hidden: vec![1], vars: vec![] }, items: vec![] } }.encode();
         assert!(Msg::decode(&shown[..shown.len() - 1]).is_none());
         let mut bad_btns = shown.clone();
         bad_btns[10] = BUTTONS_MAX as u8 + 1;
@@ -1052,6 +1170,15 @@ mod tests {
         tables.actions_in.push((1, 0, game::PARTY, Msg::Button { seq: 2, index: 0 }.encode()));
         host_talks(&mut g, &mut tables, false, &mut held);
         assert_eq!(Msg::decode(&tables.actions_out.remove(0).2), Some(Msg::MenuReply { seq: 2, reply: MenuReply::refused(Refusal::Off) }));
+        // A terminal's pick is refused with Party mode off too; a blast is not Party mode's, and one
+        // this world cannot set off goes back to the guest that asked.
+        tables.actions_in.push((1, 0, game::PARTY, Msg::Terminal { seq: 3, reference: 1, base: 2, item: 0 }.encode()));
+        let blast = Msg::Blast { explosion: 0x123, at: [1.0, 2.0, 3.0] };
+        tables.actions_in.push((1, 0, game::PARTY, blast.encode()));
+        host_talks(&mut g, &mut tables, false, &mut held);
+        assert_eq!(Msg::decode(&tables.actions_out.remove(0).2), Some(Msg::MenuReply { seq: 3, reply: MenuReply::refused(Refusal::Off) }));
+        let (to, _, back) = tables.actions_out.remove(0);
+        assert_eq!((to, Msg::decode(&back)), (1, Some(blast)));
 
         // Guest sends Request::Activate and ignores late MenuReply box (seq mismatch).
         let mut guest_tables = Tables { on: true, host: false, me: Some(1), ..Default::default() };
@@ -1062,7 +1189,7 @@ mod tests {
         let seq = guest_held.menu_pending.expect("waiting for Activate reply");
         assert!(guest_tables.actions_out.iter().any(|(_, game_id, blob)| *game_id == game::PARTY && matches!(Msg::decode(blob), Some(Msg::Activate { seq: s, reference: 0xB00 }) if s == seq)));
         // Late/mismatched sequence does not clear menu_pending or open a box.
-        let stale = MenuReply { then: MenuThen::Shown { message: FormId(0x300), buttons: 3, hidden: vec![] }, items: vec![] };
+        let stale = MenuReply { then: MenuThen::Shown { message: FormId(0x300), buttons: 3, hidden: vec![], vars: vec![] }, items: vec![] };
         guest_tables.actions_in.push((0, 1, game::PARTY, Msg::MenuReply { seq: seq.wrapping_add(1), reply: stale }.encode()));
         guest_talks(&mut g, &mut guest_tables, true, &mut guest_held, &mut corner);
         assert_eq!(guest_held.menu_pending, Some(seq));
@@ -1109,7 +1236,7 @@ mod tests {
         g2.party.remote = true;
         g2.cfg.modal_message_boxes = true;
         g2.show_box_buttons(FormId(0x302), 1);
-        g2.party_menu_reply(MenuReply { then: MenuThen::Shown { message: FormId(0x300), buttons: 3, hidden: vec![] }, items: vec![] });
+        g2.party_menu_reply(MenuReply { then: MenuThen::Shown { message: FormId(0x300), buttons: 3, hidden: vec![], vars: vec![] }, items: vec![] });
         if let Some(b) = &mut g2.message_box {
             b.pressed = Some(1);
         }
@@ -1131,7 +1258,7 @@ mod tests {
             0,
             1,
             game::PARTY,
-            Msg::MenuReply { seq, reply: MenuReply { then: MenuThen::Shown { message: FormId(0x300), buttons: 3, hidden: vec![] }, items: vec![] } }.encode(),
+            Msg::MenuReply { seq, reply: MenuReply { then: MenuThen::Shown { message: FormId(0x300), buttons: 3, hidden: vec![], vars: vec![] }, items: vec![] } }.encode(),
         ));
         guest_talks(&mut g2, &mut guest_tables, true, &mut guest_held, &mut corner);
         assert_eq!(g2.message_box.as_ref().and_then(|b| b.owner.as_deref()), Some("local"));

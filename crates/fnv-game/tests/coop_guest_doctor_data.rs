@@ -188,6 +188,8 @@ fn a_guest_talking_to_a_masters_doctor_is_offered_only_services_and_goodbye() {
     // A doctor's object script (run in a guest's game while it sees to the guest) names no
     // quest but the doctors'.
     assert!(!g.coop_services().scripts.is_empty());
+    // The variable the addiction lines ask, found by the cure's stage (#10055).
+    assert_eq!(g.coop_services().addicted.iter().copied().collect::<Vec<_>>(), [(FormId(0x0000_38B2), 5)]);
     for s in &g.coop_services().scripts {
         let u = *l.data.scripts.get(s).unwrap();
         for q in fnv_game::coop_services::game_mode_quests_named(&l.data, u).expect("a doctor script reads whole") {

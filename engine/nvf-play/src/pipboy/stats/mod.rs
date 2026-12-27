@@ -47,7 +47,7 @@ mod input_tests;
 
 use fnv_extender::traits::*;
 use super::frame::{self, Align, Card, Ctx, Kit, DIMMED, FADE, FILL, LINE, THICK};
-use super::labels::{built_in_label, label};
+use super::labels::{built_in_label, label, word};
 use super::{Page, PageBody, PipBoy, PipBoyScreen};
 use crate::interface::{pipboy_amber as amber, at};
 use bevy::ecs::system::SystemParam;
@@ -55,6 +55,7 @@ use bevy::image::CompressedImageFormatSupport;
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use fnv_sim::FormId;
+use fnv_util::words::tr;
 use model::{Row, Snapshot};
 use nvf_assets::GameData;
 
@@ -642,10 +643,10 @@ pub fn prepare(
                 .collect();
             let mods_text = model::changes_text(&changes);
             let cat = match eff.category {
-                fnv_codemod::phase2c1::EffectCategory::Buff => "Buff",
-                fnv_codemod::phase2c1::EffectCategory::Debuff => "Debuff",
-                fnv_codemod::phase2c1::EffectCategory::Chem => "Chem",
-                fnv_codemod::phase2c1::EffectCategory::Disease => "Disease",
+                fnv_codemod::phase2c1::EffectCategory::Buff => tr("Buff"),
+                fnv_codemod::phase2c1::EffectCategory::Debuff => tr("Debuff"),
+                fnv_codemod::phase2c1::EffectCategory::Chem => tr("Chem"),
+                fnv_codemod::phase2c1::EffectCategory::Disease => tr("Disease"),
             };
             let secs = eff.remaining_secs.max(0.0);
             let name = eff.name.clone();
@@ -767,7 +768,7 @@ pub(crate) const STATUS_PAGES: [&str; 6] = ["CND", "RAD", "EFF", "H2O", "FOD", "
 
 /// One line for the log: what the tab shows selected.
 fn describe(view: &StatsView, snap: &Snapshot, tab: usize) -> String {
-    let name = Page::Stats.tabs()[tab];
+    let name = Page::Stats.log_tab(tab);
     match tab {
         0 => {
             let limb = view.limb.filter(|_| view.status == 0).map_or(String::new(), |i| format!(" ({} chosen)", model::LIMB_NAMES[i]));
@@ -1050,7 +1051,7 @@ fn condition(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &StatsView, s: &Snaps
         if crippled(i) {
             // The bracket gives way to the word [documented: the text shows when the bar
             // does not; hypothesis: the word, `sStatsCrippled` is not in the masters].
-            c.text(p, 2, "Crippled", b.x + text_x, b.y + if text_down { BAR_Y } else { 0.0 }, Align::Left, c.bright());
+            c.text(p, 2, built_in_label("sStatsCrippled"), b.x + text_x, b.y + if text_down { BAR_Y } else { 0.0 }, Align::Left, c.bright());
             continue;
         }
         c.image_cut(p, &path, b.x, b.y, w, METER_HEIGHT, 1.0, c.bright());
@@ -1079,7 +1080,7 @@ fn radiation(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Snapshot) {
     let top = o.y + RAD_Y;
     p.spawn((Node { overflow: Overflow::clip(), ..at(o.x, top, width, bracket.y) }, Pickable::IGNORE)).with_children(|q| {
         c.image_cut(q, RAD_BRACKET, width - bracket.x, 0.0, bracket.x, bracket.y, z, c.bright());
-        c.text(q, 2, "RAD RESIST", 0.0, NAME_Y, Align::Left, c.bright());
+        c.text(q, 2, word("sStatsRadResist", "RAD RESIST"), 0.0, NAME_Y, Align::Left, c.bright());
         let level = s.rad_resist.map_or("--".to_string(), |r| format!("{}%", model::whole(r)));
         c.text(q, 2, &level, width - 20.0, NAME_Y, Align::Right, c.bright());
     });
@@ -1087,7 +1088,7 @@ fn radiation(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Snapshot) {
     let meter = c.picture_size(RAD_METER).unwrap_or(Vec2::new(512.0, 128.0)) * z;
     let mx = o.x + bracket_x;
     c.image_cut(p, RAD_METER, mx, top, meter.x, meter.y, z, c.bright());
-    c.text(p, 2, "RADS", mx + left_edge, top + NAME_Y, Align::Left, c.bright());
+    c.text(p, 2, tr("RADS"), mx + left_edge, top + NAME_Y, Align::Left, c.bright());
     let (zero, full) = (RAD_ZERO * z, RAD_FULL * z);
     // [observed: no "0" at the zero mark on the owner's screenshot, nor a number at the
     // arrow at 0 rads; hypothesis: a 0 is not written.]
@@ -1152,7 +1153,7 @@ fn effects(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &mut StatsView, s: &Sna
     let th = c.line_height(2);
     if s.effects.is_empty() {
         // [hypothesis: the words; `sStatsNoEffects` is not in the masters.]
-        c.text(p, 2, "No Effects", STATUS.min.x + STATUS.width() / 2.0, STATUS.min.y + (STATUS.height() - th) / 2.0, Align::Centre, c.bright());
+        c.text(p, 2, word("sStatsNoEffects", "No Effects"), STATUS.min.x + STATUS.width() / 2.0, STATUS.min.y + (STATUS.height() - th) / 2.0, Align::Centre, c.bright());
         return;
     }
     // The list is as high as its lines [hypothesis: fitted to the owner's screenshot,
@@ -1358,7 +1359,7 @@ fn general(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &mut StatsView, s: &Sna
     }
     if !s.hide_reputation {
         // The switch: the other list's name [hypothesis], its key after it.
-        let name = if v.reputation { built_in_label("sStatsGeneral") } else { "Reputation" };
+        let name = if v.reputation { built_in_label("sStatsGeneral") } else { tr("Reputation") };
         let size = text_box(c, name, HINT_HORBUF, HINT_VERBUF);
         let right = GENERAL.x + GENERAL_SWITCH.x;
         let top = GENERAL.y + GENERAL_SWITCH.y;
@@ -1375,7 +1376,7 @@ fn general(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &mut StatsView, s: &Sna
     }
     if rows.is_empty() && v.reputation {
         // [hypothesis: the words.]
-        c.text(p, 2, "No reputations yet", r.min.x + r.width() / 2.0, r.min.y + (r.height() - th) / 2.0, Align::Centre, amber(DIMMED));
+        c.text(p, 2, tr("No reputations yet"), r.min.x + r.width() / 2.0, r.min.y + (r.height() - th) / 2.0, Align::Centre, amber(DIMMED));
     }
     list(p, c, v, 4, &rows, r, &mut spots);
     for (r, sp) in spots {

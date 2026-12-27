@@ -901,8 +901,9 @@ impl Game<'_> {
         while let Some(at) = search.take() {
             let HireStep { line, topic, learned, .. } = search.steps[at].clone();
             let Some(def) = dv.info(&line) else { continue };
-            // A Goodbye line ends the talk: nothing is offered after it.
-            if def.has(crate::data::info_flag::GOODBYE) {
+            // A hire or dismissal ends a guest's talk too. Never run another companion
+            // command as an ordinary introduction on the way to this one.
+            if self.coop_companion_lines().lines.contains_key(&line) || self.ends_conversation(actor, topic, def) {
                 continue;
             }
             // A line with a follow-up (TCFU) goes on to it with no choice between: the
@@ -1045,7 +1046,7 @@ impl Game<'_> {
         // lines the host sends the guests (`nvforever::coop`) carry it.
         if let Some(topic) = self.dialogue_view().info(&info).and_then(|d| d.topic) {
             let to = self.coop_party.stand_ins.get(&leader).copied();
-            self.say_line_heard(actor, to, topic, info);
+            self.say_line_heard(actor, to, topic, info, None);
         }
         Ok(joined)
     }
@@ -1065,7 +1066,14 @@ impl Game<'_> {
                     return Err(format!("the offered hire {info} is no longer available"));
                 }
                 Lead::Choice(l) => g.coop_run_up_to(actor, l, info)?,
-                Lead::Unknown if line.hires => g.coop_hire_walk(actor, info)?,
+                Lead::Unknown if line.hires => {
+                    // Say Once can be spent on the way to a hire, never on the hire
+                    // itself. A stale request must pass the same gate as a fresh offer.
+                    if g.is_dead(actor) || !g.can_say(actor, Some(FormId::PLAYER_REF), info) {
+                        return Err(format!("the hire {info} is no longer available"));
+                    }
+                    g.coop_hire_walk(actor, info)?;
+                }
                 Lead::Unknown | Lead::Judged => {}
             }
             g.run_info(info, Some(actor), lead == Lead::Judged)

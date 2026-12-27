@@ -150,6 +150,11 @@ pub fn env_radius(v: Option<&str>) -> Option<f32> {
 #[derive(Default, Reflect, GizmoConfigGroup)]
 pub struct CollisionGizmos;
 
+/// On the entity that keeps the still outlines' lines: the program that draws the places
+/// keeps it on the current one's render layer (nvforever place_layers.rs, #9819).
+#[derive(Component)]
+pub struct StillOutlines;
+
 pub struct CollisionViewPlugin;
 
 impl Plugin for CollisionViewPlugin {
@@ -257,7 +262,7 @@ fn draw(
             None => {
                 let h = assets.add(asset);
                 let line_config = GizmoLineConfig { width: LINE_WIDTH, ..default() };
-                let e = commands.spawn(Gizmo { handle: h.clone(), line_config, depth_bias: DEPTH_BIAS }).id();
+                let e = commands.spawn((Gizmo { handle: h.clone(), line_config, depth_bias: DEPTH_BIAS }, StillOutlines)).id();
                 view.still_gizmo = Some((e, h));
             }
         }

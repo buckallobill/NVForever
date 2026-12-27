@@ -41,7 +41,7 @@ fn write(label: &str, plugins: &[PluginEntry], body: &SaveBody) -> (OwnedDir, Pa
     let path = dir.join("lambda.nvfsave");
     let mut header = SaveHeader::new(SaveKind::Manual);
     header.plugins = plugins.to_vec();
-    fnv_save::write(&path, &header, &[], &serde_json::to_vec(body).unwrap(), false).unwrap();
+    fnv_save::write(&path, &header, &[], &fnv_game::snapshot_serde::save_body_to_vec(body).unwrap(), false).unwrap();
     (OwnedDir(dir), path)
 }
 
@@ -56,7 +56,7 @@ fn ref_tokens(body: &SaveBody) -> Vec<u32> {
         }
     }
     let mut out = Vec::new();
-    walk(&serde_json::to_value(&body.game).unwrap(), &mut out);
+    walk(&fnv_game::snapshot_serde::snapshot_to_value(&body.game).unwrap(), &mut out);
     out.sort_unstable();
     out
 }

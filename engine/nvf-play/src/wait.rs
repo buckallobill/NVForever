@@ -245,6 +245,7 @@ impl Plugin for WaitPlugin {
             .add_message::<HourPassed>()
             .add_message::<RestEnded>()
             .add_systems(Startup, read_words)
+            .add_systems(PreUpdate, read_words.run_if(crate::sim::settings_changed))
             .add_systems(PreUpdate, aid_pointer.after(bevy::input::InputSystems).before(bevy::ui::UiSystems::Focus))
             // Before the scripts, as the running clock is (`crate::sim`): a frame's
             // scripts all see the hour that passed in it.
@@ -270,12 +271,12 @@ impl Plugin for WaitPlugin {
 
 /// The menu's wording, from the game settings of the plugins in use.
 fn read_words(sim: Res<SimState>, mut commands: Commands) {
-    let words = Words::from_settings(|name| match sim.forms.settings.get(&name.to_ascii_lowercase()) {
+    let words = Words::from_settings(|name| match sim.world.setting_value(name) {
         Some(fnv_sim::settings::Setting::Str(s)) if !s.trim().is_empty() => Some(s.clone()),
         _ => None,
     });
     commands.insert_resource(words);
-    let refusals = RefusalWords::from_settings(|name| match sim.forms.settings.get(&name.to_ascii_lowercase()) {
+    let refusals = RefusalWords::from_settings(|name| match sim.world.setting_value(name) {
         Some(fnv_sim::settings::Setting::Str(s)) if !s.trim().is_empty() => Some(s.clone()),
         _ => None,
     });

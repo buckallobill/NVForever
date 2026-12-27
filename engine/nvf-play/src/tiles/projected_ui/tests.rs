@@ -12,6 +12,19 @@ use crate::tiles::runtime_images::RuntimeImages;
 use fnv_sim::FormId;
 use fnv_ui::MemSource;
 
+#[test]
+fn fitted_projection_margins_never_repeat_the_opposite_edge() {
+    for supported in [false, true] {
+        let features = if supported { WgpuFeatures::ADDRESS_MODE_CLAMP_TO_BORDER } else { WgpuFeatures::empty() };
+        let image = new_target_image(24, 18, features);
+        let ImageSampler::Descriptor(sampler) = image.sampler else { panic!("inherited repeat sampler") };
+        let mode = if supported { ImageAddressMode::ClampToBorder } else { ImageAddressMode::ClampToEdge };
+        assert_eq!(sampler.address_mode_u, mode);
+        assert_eq!(sampler.address_mode_v, mode);
+        assert_eq!(sampler.border_color, supported.then_some(ImageSamplerBorderColor::TransparentBlack));
+    }
+}
+
 fn projected_local_map_xml() -> &'static str {
     r#"<menu name="HUDMainMenu">
   <rect name="HiddenHost">

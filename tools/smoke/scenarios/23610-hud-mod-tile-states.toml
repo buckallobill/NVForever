@@ -1,0 +1,17 @@
+[[scenario]]
+name = "hud-mod-tile-states"
+source = "[design] #9003, #9933, hud.md §14.3: the log names the tile and the trait that keep a mod's HUD tile, the prompt or the crosshair off the screen"
+note = "A synthetic tile put into the HUD at 10 s with a hidden rect inside, shown by a script at 14 s; Info and ReticleCenter's picture hidden at 18 s and shown again at 21 s. The states are looked at every two seconds"
+areas = ["ui", "hud", "console"]
+paths = ["engine/nvf-play/src/tiles/hud_mod_states.rs", "engine/nvf-play/src/reticle.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = '10:InjectUIComponent "HUDMainMenu" "<rect name=%qNVFSmokeState%q><rect name=%qBar%q><visible>0</visible><image name=%qDot%q><width>20</width><height>20</height><filename>solid.dds</filename></image></rect></rect>";10.5:close;14:SetUIFloat "HUDMainMenu/NVFSmokeState/Bar/visible" 1;14.5:close;18:SetUIFloat "HUDMainMenu/Info/alpha" 0;18.2:SetUIFloat "HUDMainMenu/ReticleCenter/reticle_center/visible" 0;18.5:close;21:SetUIFloat "HUDMainMenu/Info/alpha" 255;21.2:SetUIFloat "HUDMainMenu/ReticleCenter/reticle_center/visible" 1;21.5:close' }
+args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700", "--no-voice", "--no-messages", "--size", "1280x720"]
+run_seconds = 24
+expect = [
+  { text = "tiles: HUD mod tile HUDMainMenu/NVFSmokeState: not drawn: nothing shown inside it, first visible 0 on HUDMainMenu/NVFSmokeState/Bar", label = "the hidden rect inside is named" },
+  { text = "tiles: HUD mod tile HUDMainMenu/NVFSmokeState: drawn", label = "and shown, the tile is told as drawn" },
+  { text = "prompt: hidden: HUDMainMenu/Info has alpha 0", label = "the prompt's hide is named" },
+  { text = "prompt: the HUD's Info shows again", label = "and its end" },
+  { text = "HUDMainMenu/ReticleCenter/reticle_center has visible 0", label = "the crosshair's hide is named" },
+]
+order = [["nothing shown inside it, first visible 0 on HUDMainMenu/NVFSmokeState/Bar", "tiles: HUD mod tile HUDMainMenu/NVFSmokeState: drawn", "prompt: hidden: HUDMainMenu/Info has alpha 0", "prompt: the HUD's Info shows again"]]

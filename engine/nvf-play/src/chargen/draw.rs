@@ -147,7 +147,7 @@ pub fn ink_span(face: &Face, line: &Line) -> (f32, f32) {
     line.glyphs
         .iter()
         .filter_map(|placed| {
-            let g = face.font.glyph(placed.code);
+            let g = face.font.bitmap_glyph(placed);
             g.drawn().then_some((placed.x + g.before, placed.x + g.before + g.width))
         })
         .reduce(|(l, r), (a, b)| (l.min(a), r.max(b)))

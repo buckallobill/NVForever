@@ -15,33 +15,7 @@ use crate::phase2c::{self, Phase2cCommand, Phase2cHost};
 use crate::phase2c1::{self, Phase2c1Command};
 use std::collections::BTreeSet;
 
-wasmtime::component::bindgen!({
-    path: "../../schemas/codemod/wit-v02",
-    world: "code-mod-host-v02",
-    exports: { default: async },
-    with: {
-        "nvforever:api/types@0.1.0": crate::runtime::nvforever::api::types,
-        "nvforever:api/log@0.1.0": crate::runtime::nvforever::api::log,
-        "nvforever:api/game-time@0.1.0": crate::runtime::nvforever::api::game_time,
-        "nvforever:api/random@0.1.0": crate::runtime::nvforever::api::random,
-        "nvforever:api/codemod@0.1.0": crate::runtime::nvforever::api::codemod,
-        "nvforever:api/forms@0.1.0": crate::runtime::nvforever::api::forms,
-        "nvforever:api/refs@0.1.0": crate::runtime::nvforever::api::refs,
-        "nvforever:api/actors@0.1.0": crate::runtime::nvforever::api::actors,
-        "nvforever:api/inventory@0.1.0": crate::runtime::nvforever::api::inventory,
-        "nvforever:api/quests@0.1.0": crate::runtime::nvforever::api::quests,
-        "nvforever:api/globals@0.1.0": crate::runtime::nvforever::api::globals,
-        "nvforever:api/script@0.1.0": crate::runtime::nvforever::api::script,
-        "nvforever:api/storage@0.1.0": crate::runtime::nvforever::api::storage,
-        "nvforever:api/events@0.1.0": crate::runtime::nvforever::api::events,
-        "nvforever:api/hooks@0.1.0": crate::runtime::nvforever::api::hooks,
-        "nvforever:api/config@0.1.0": crate::runtime::nvforever::api::config,
-        "nvforever:api/ui@0.1.0": crate::runtime::nvforever::api::ui,
-        "nvforever:api/visual-bones@0.1.0": crate::runtime::nvforever::api::visual_bones,
-        "nvforever:api/nif-data@0.1.0": crate::runtime::nvforever::api::nif_data,
-        "nvforever:api/world-query@0.1.0": crate::runtime::nvforever::api::world_query,
-    },
-});
+pub use fnv_codemod_wit::v02::*;
 
 pub(super) use nvforever::api0_2_0::{
     ai_patrols, animations, audio_3d, combat_pipeline, content, dialogue_audio, events_v02,
@@ -2545,7 +2519,7 @@ pub(super) fn from_wit_damage_decision(
 }
 
 impl Data {
-    fn phase2b1_host(&self) -> Option<std::sync::Arc<dyn Phase2b1Host>> {
+    pub(super) fn phase2b1_host(&self) -> Option<std::sync::Arc<dyn Phase2b1Host>> {
         self.scope.state().phase2b1()
     }
 
@@ -2907,11 +2881,11 @@ pub(super) fn from_wit_dialogue_response(
 }
 
 impl Data {
-    fn phase2c_host(&self) -> Option<std::sync::Arc<dyn Phase2cHost>> {
+    pub(super) fn phase2c_host(&self) -> Option<std::sync::Arc<dyn Phase2cHost>> {
         self.scope.state().phase2c()
     }
 
-    fn define_runtime_form_inner(
+    pub(super) fn define_runtime_form_inner(
         &mut self,
         spec: phase2c::RuntimeFormSpec,
     ) -> Result<content::RuntimeFormResult, types::Error> {
@@ -3076,6 +3050,7 @@ impl content::Host for Data {
             min_level: spec.min_level,
             ranks: spec.ranks,
             playable: spec.playable,
+            extras: None,
         }))
     }
 

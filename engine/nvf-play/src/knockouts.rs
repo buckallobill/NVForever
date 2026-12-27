@@ -17,6 +17,7 @@
 //! player (`player` as the reference hits the player; the difficulty's smoke,
 //! docs/spec-notes/difficulty.md §4) [test aid].
 
+use crate::sim::RefNames as _;
 use crate::activate::HudMessage;
 use crate::combat::{apply_hit, ActorHit, CombatStats, HitFeedback};
 use crate::script::{with_world, ScriptState};
@@ -184,7 +185,7 @@ fn test_hits(
             }
         }
         match r {
-            Some(r) => info!("test aid: {} hits {target} for {:.0}{}: health {:.0}/{:.0}", if by == FormId::PLAYER_REF { "the player".to_string() } else { by.to_string() }, r.dealt, weapon.map_or(String::new(), |w| format!(" with {w}")), r.health, r.max_health),
+            Some(r) => info!("test aid: {} hits {target} for {:.0}{}: health {}/{:.0}", if by == FormId::PLAYER_REF { "the player".to_string() } else { by.to_string() }, r.dealt, weapon.map_or(String::new(), |w| format!(" with {w}")), fnv_game::combat::health_text(r.health), r.max_health),
             None => warn!("test aid: hit {target}: no scripts"),
         }
     }

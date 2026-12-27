@@ -64,8 +64,27 @@ Observed rules:
   variable as its own]. Still open: what makes a variable public rather than private (the
   name rule); the *Auxiliary Variables* page or a GECK-compiled probe from a plugin
   settles it.
-- Temporary means not written to the save [documented by the class names; persistence
-  not probed: it needs a save and a reload].
+- Temporary means not written to the save, and nothing more: a temporary variable keeps its
+  value for the whole game session, as a constant global variable does, and is discarded
+  when the game is quit [documented: GECK wiki, *Auxiliary Variables*, the table of the
+  four classes, read through a web search's extract on 2026-12-26, the page itself not
+  opened]. A new run finds `*` names empty [observed: ext-save.md §7].
+  So a load within a session keeps them, those set at the main menu too: a mod may fill a
+  `*` table once at the start (`GetGameRestarted`) and read it in every game loaded after
+  (#9324). Until #9324 NVForever emptied them on every load, on a reading of ext-save.md §7
+  that its run does not support. In the original, one run with two loads of one save kept
+  `*` numbers, strings, references, a RefMap and a ShowOff string map, those set at the main
+  menu and those set in play alike, while plain names were gone after the load [observed:
+  p80a_temp_vars_before_load_9324, p80b_temp_vars_after_load_9324]. Not tried: a load of
+  another save, or a visit to the main menu between the loads.
+  In NVForever this is about the main menu only: a load while playing starts a new run of the
+  program (`crate::save`), whose start-menu frames set those names again before the save is
+  read; names a script set during play are lost there, where the original keeps them
+  [observed: the same jobs] (open).
+  NVForever: `Game::take_session` carries `ExtStore::jip_temp`, RefMaps and string maps
+  with it [hypothesis: the `*` rule is one for all three], less arrays and what the game
+  left behind made itself (0xFF ids, as owner, key or value), whose ids the loaded game
+  gives out anew [design] (`JipStores::for_session`).
 
 ## 2. RefMap arrays
 

@@ -159,9 +159,14 @@ impl Stack {
     }
 
     /// Take up to `n` of the units `pick` names, in removal order; returns what was taken.
-    fn take(&mut self, mut n: i32, pick: Pick) -> Vec<(Extra, i32)> {
+    fn take(&mut self, n: i32, pick: Pick) -> Vec<(Extra, i32)> {
+        self.take_in_order(n, pick, |e| (e.equipped, !e.is_plain()))
+    }
+
+    /// [`Stack::take`] in the order `key` gives, the lowest first.
+    fn take_in_order<K: Ord>(&mut self, mut n: i32, pick: Pick, key: impl Fn(&Extra) -> K) -> Vec<(Extra, i32)> {
         let mut order: Vec<usize> = (0..self.groups.len()).filter(|&i| self.groups[i].0.picked(pick)).collect();
-        order.sort_by_key(|&i| (self.groups[i].0.equipped, !self.groups[i].0.is_plain()));
+        order.sort_by_key(|&i| key(&self.groups[i].0));
         let mut out = Vec::new();
         for i in order {
             if n <= 0 {
@@ -396,6 +401,34 @@ impl Inventory {
     pub fn take_at(&mut self, item: FormId, n: i32, pick: Pick) -> Vec<(Extra, i32)> {
         let Some(s) = self.items.get_mut(&item) else { return Vec::new() };
         let out = s.take(n.max(0), pick);
+        if s.groups.is_empty() {
+            self.items.remove(&item);
+        }
+        if out.iter().any(|g| g.0.equipped) {
+            self.sync_equipped(item);
+        }
+        out
+    }
+
+    /// Remove up to `n` of `item`, the units most like `like` first; returns the groups
+    /// removed. First those that are `like` itself (worn or not, whatever rounds a stowed
+    /// weapon holds), then those with its mods and owner (its condition changed in use),
+    /// then any other; among equals the unworn ones first, as [`Inventory::take`] does
+    /// [design, #9521: a co-op guest's own modded gun is not taken for the one the host's
+    /// story gave].
+    pub fn take_like(&mut self, item: FormId, n: i32, like: Extra) -> Vec<(Extra, i32)> {
+        let Some(s) = self.items.get_mut(&item) else { return Vec::new() };
+        let bare = |e: &Extra| Extra { equipped: false, magazine: None, ..*e };
+        let out = s.take_in_order(n.max(0), Pick::ANY, |e| {
+            let unlike = if bare(e) == bare(&like) {
+                0
+            } else if e.mods == like.mods && e.owner == like.owner {
+                1
+            } else {
+                2
+            };
+            (unlike, e.equipped, !e.is_plain())
+        });
         if s.groups.is_empty() {
             self.items.remove(&item);
         }
@@ -780,6 +813,26 @@ pub fn unequipped(groups: Vec<(Extra, i32)>) -> Vec<(Extra, i32)> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    /// #9521: the units like the one named go first, then those with its mods, worn last
+    /// among equals.
+    #[test]
+    fn take_like_leaves_the_units_unlike_it() {
+        let gun = FormId(0x10);
+        let at = |c: f32, mods: u8| Extra { condition: Some(c), mods, ..Extra::default() };
+        let mut inv = Inventory::new();
+        inv.add_extra(gun, 1, at(0.6, 5));
+        inv.add_extra(gun, 1, Extra { equipped: true, ..at(0.8, 0) });
+        inv.add_extra(gun, 2, at(0.9, 0));
+        inv.sync_equipped(gun);
+        assert_eq!(inv.take_like(gun, 1, at(0.9, 0)), vec![(at(0.9, 0), 1)]);
+        assert!(inv.is_equipped(gun));
+        // Its condition changed in use: the unmodded ones all the same, the worn one last.
+        assert_eq!(inv.take_like(gun, 2, at(1.0, 0)), vec![(at(0.9, 0), 1), (Extra { equipped: true, ..at(0.8, 0) }, 1)]);
+        assert!(!inv.is_equipped(gun));
+        assert_eq!(inv.take_like(gun, 5, at(1.0, 0)), vec![(at(0.6, 5), 1)], "then any other");
+        assert_eq!((inv.count(gun), inv.take_like(gun, 1, at(1.0, 0)).len()), (0, 0));
+    }
 
     #[test]
     fn perk_weight_rules_halve_light_items_and_heavy_weapons() {

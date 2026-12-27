@@ -1003,10 +1003,25 @@ cone   = the VATS actor spread (below) and the weapon's Min Spread, in degrees, 
   radscorpion's four legs of a side are one choice (`vats_mode::parts_of`). A part without
   a condition actor value, and the held weapon, stand alone. All of a choice's parts are lit on the
   body (`VatsMode::lit_parts`), and marks on any of them count together (the label's "xN",
-  Concentrated Fire, the one "x" Mark and Fire draws). A mark is aimed at one of them
-  (`aim_part`): the part under the crosshair, else the one aimed at before while it is in
-  sight, else the nearest in sight, else the nearest [design: not seen in the original, observer check
-  9449-which-leg-a-vats-shot-is-aimed-at]. The chance shown is that part's.
+  Concentrated Fire, the one "x" Mark and Fire draws). Which of
+  them a mark is aimed at:
+  - **Classic**: the one with the lowest body part type (`fixed_part`), wherever the pointer
+    was, however many attacks are queued and whichever is nearest [observed: captures `p53i`,
+    `p53m`, `p53q` and `p53s` (`…_9449`), 2026-12-24, a radscorpion's legs, a brahmin's heads
+    and legs and a cyber dog's legs, #9886; hypothesis: that the type is what decides]. A post
+    in the line of fire changes neither the part nor the choice's chance [observed: the same].
+    A part the world hides whole (`hidden`: its middle and six points 24 units off it) is
+    passed over for the next type; with all of them hidden the lowest is kept, at 0 %
+    [design: not seen in the original]. A crippled part stays the one aimed at: the parts of
+    a choice share one condition, so another would be as crippled.
+  - **Mark and Fire and Real-Time**, NVForever's own styles, go by the crosshair as before
+    (`aim_part`): the part under it, else the one aimed at before while it is in sight, else
+    the nearest in sight, else the nearest [design].
+  - A part that is gone is left out of its choice in every style, and a choice with none left
+    is not offered; an attack already queued on one is dropped (`drop_dead_marks`) [design,
+    #9886].
+
+  The chance shown is that part's.
 - The figure is the one a mark on that part shows: both come from the same work
   (`vats_mode::spot_on`: the part's BPTD To Hit Chance and size, the to-hit perks seeing
   it as the shot, then `chance_of` every frame: skill, the spread at range, the 95 %

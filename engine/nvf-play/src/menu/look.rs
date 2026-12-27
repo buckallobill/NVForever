@@ -467,6 +467,11 @@ fn scroll_bar(p: &mut ChildSpawnerCommands, c: &mut Ctx, (x, y, height): (f32, f
 /// The scroll bar's width.
 pub const ROWS_BAR_W: f32 = BAR_W;
 
+/// The height of the scroll bar's arrow at each end, as [`spawn_rows_bar`] draws it now.
+pub fn rows_bar_arrow() -> f32 {
+    if vector_menu::on() { vector_menu::scroll_arrow(BAR_W).1 } else { BAR_ARROW }
+}
+
 struct Ctx<'a> {
     kit: &'a mut Kit,
     data: Option<&'a GameData>,
@@ -1177,7 +1182,7 @@ pub const QUANTITY_BUTTONS: [&str; 2] = ["sOK", "sCancel"];
 pub fn quantity_words(game: Option<&fnv_game::Game<'_>>) -> [String; 2] {
     QUANTITY_BUTTONS.map(|name| match game {
         Some(g) => fnv_game::ui_loading::game_string(g, name),
-        None => fnv_ui::strings::built_in(name).unwrap_or_default().to_owned(),
+        None => fnv_ui::strings::shown(name).unwrap_or_default().to_owned(),
     })
 }
 

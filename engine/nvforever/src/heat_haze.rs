@@ -58,12 +58,12 @@ use bevy::core_pipeline::{Core3d, Core3dSystems, FullscreenShader};
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::render::diagnostic::RecordDiagnostics;
-use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, ExtractComponent, ExtractComponentPlugin, UniformComponentPlugin};
+use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, ExtractComponentPlugin, UniformComponentPlugin};
 use bevy::render::render_resource::binding_types::{sampler, texture_2d, texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer};
 use bevy::render::render_resource::{
     AddressMode, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedRenderPipelineId, ColorTargetState, ColorWrites, FilterMode,
     FragmentState, Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor, Sampler, SamplerBindingType,
-    SamplerDescriptor, ShaderStages, ShaderType, TextureFormat, TextureSampleType,
+    SamplerDescriptor, ShaderStages, TextureFormat, TextureSampleType,
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, ViewQuery};
 use bevy::render::view::{ExtractedView, ViewTarget};
@@ -180,30 +180,7 @@ pub fn debug_scale(value: Option<&str>) -> f32 {
     value.and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 0.0).map_or(1.0, |v| v.min(MAX_DEBUG_SCALE))
 }
 
-/// Heat haze on a camera, kept up to date by [`follow_weather`] (heat_haze.wesl `Haze`, the
-/// same fields in the same order).
-#[derive(Component, ExtractComponent, Clone, Copy, Default, ShaderType)]
-#[extract_app(bevy::render::RenderApp)]
-pub struct HeatHaze {
-    /// x: strength (0..1; 0: the pass does not run), y: the most a pixel moves at strength 1
-    /// per line of the picture ([`AMPLITUDE_AT_1080`] / 1080 × the debug scale), z: the
-    /// projection's near plane, w: 1 to draw the mask (debug view), 0 the picture.
-    pub params: Vec4,
-    /// x, y: the projection's x and y scale; z: distance beyond which the depth is the sky
-    /// dome's; w: [`HORIZONTAL_SHARE`].
-    pub proj: Vec4,
-    /// xyz: the world's up in view space; w unused.
-    pub up: Vec4,
-    /// x: [`FAR_START`], y: [`FAR_FULL`], z: [`SKY_SHARE`], w: the nearest distance a
-    /// displaced read may show ([`FAR_START`]).
-    pub far: Vec4,
-    /// Degrees: [`UP_FULL_DEG`], [`UP_ZERO_DEG`], [`DOWN_FULL_DEG`], [`DOWN_ZERO_DEG`].
-    pub elevation: Vec4,
-    /// The two noise layers' cells across and down per picture height (xy, zw).
-    pub scales: Vec4,
-    /// The two noise layers' offsets in cells (xy, zw), within one period.
-    pub scroll: Vec4,
-}
+pub use nvf_shader_types::HeatHaze;
 
 /// What the strength is made of this frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -618,6 +595,7 @@ static DRAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::render::render_resource::ShaderType;
 
     /// A clear weather as the base game's records have it (weather-facts: NVWastelandClear's
     /// classification, day fog, wind and sunlight luma).

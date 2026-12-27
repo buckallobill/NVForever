@@ -9,7 +9,7 @@
 //! weapon on `BODY_LAYER`, Bevy's PBR fragment, terrain, grass, trees) compiles without
 //! those scales so world and third-person flashlight illumination stay at full strength.
 
-mod support;
+use crate::support;
 use support::{Compiled, Compiler};
 
 /// Whether a named function in the validated Naga module contains an `f32` literal equal

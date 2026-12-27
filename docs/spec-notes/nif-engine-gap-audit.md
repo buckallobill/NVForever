@@ -214,7 +214,7 @@ group is dropped (`anim.rs:22-30`) [observed code].
 | BSRefractionStrengthController free / off / seq | 2/0/0; 2/0/0; 51/0/452 | `fxmrhandyjetaddon.nif`; `nvpinto_fruited.nif`(138) | read+used (`model.rs:397`, `anim_play.rs:130`); drawn only on shapes with the refraction flag (refraction.md) | — | — |
 | BSRefractionFirePeriodController seq | 13/0/451; kf 2 | `nvpinto_fruited.nif`(138), `nv_pricklypearcactus.nif`(129); `2hareloadj.kf` | **not read**: the period is read once from the property (`nif_spawn.rs:263`); effects audit §5 says "not played" | the fire-refraction period over time [hypothesis]; invisible on shapes without the fire-refraction flag (the plants, probably) [hypothesis] | `anim_play.rs:122` |
 | NiGeomMorpherController | see §7.2 | | | | |
-| NiFloatExtraDataController free on NiNode / BSFadeNode, off | 14/0/1949; 2/0/0; 3/0/97 | `skeleton.nif`(1823), `deathclaw\skeleton.nif`(55); `legionhelmetbase_go.nif`; `ghoul\skeleton.nif` | **not read** (no code names the type). Drives `HeadTrack` (`NiFloatExtraData`, 56 files/2080 refs); "Not read" in docs/design/dialogue-play.md:530-532, 662 | head-tracking weight [hypothesis] | with head tracking (dialogue-play.md §8) |
+| NiFloatExtraDataController free on NiNode / BSFadeNode, off | 14/0/1949; 2/0/0; 3/0/97 | `skeleton.nif`(1823), `deathclaw\skeleton.nif`(55); `legionhelmetbase_go.nif`; `ghoul\skeleton.nif` | **not read** on models. Drives `HeadTrack` (`NiFloatExtraData`, 56 files/2080 refs); a clip's track on it is read (#9945, actors.md §12.2) | head-tracking switch [observed: actors.md §12.1] | with head tracking (dialogue-play.md §8) |
 | NiLightColorController / NiLightDimmerController seq | 9/0/91; 1/0/0 | `lamplightwarm.nif`(57), `klaxonglow.nif`(17); `monumentlight01.nif` | **in progress elsewhere** | — | — |
 | BSFrustumFOVController free | 56/0/0 | `vatscameras\bulletflybycam01.nif` | not read | VATS cameras' FOV (VATS not built) | VATS |
 | NiBSBoneLODController free | 34/0/2821 | `skeleton.nif`(1823), `nvsecuritron\skeleton.nif`(104) | not read | bone LOD, speed only (nif-node-audit row 22) | — |
@@ -242,7 +242,7 @@ group is dropped (`anim.rs:22-30`) [observed code].
 | BSRefractionStrengthController × Float / BSplineComp | nif 51/452; kf 3 + 1 | `nvpinto_fruited.nif`; `mistergutsy\idleanims\specialidle_activate.kf` | played | played (`MaterialTarget::Refraction`) | — | — |
 | BSRefractionFirePeriodController × Float | nif 13/451; kf 2 | `nvpinto_fruited.nif`; `2hareloadj.kf`, `smspinebreaker\2hareloadf.kf` | **dropped** | dropped | dropped | `anim_play.rs:122` |
 | NiVisController × NiBoolInterpolator / NiBoolTimelineInterpolator | nif 96/88; kf 583 (+1 timeline) | `forcefieldrightglow02.nif`(36); `1hpaim.kf` | groups yes; **Idle on plain rigs in progress elsewhere** | weapon parts (`anim_blend.rs:345`) | weapon parts (`player_body.rs`) | — |
-| NiFloatExtraDataController × Float / BSplineCompFloat | kf 1137 + 44 | `_male\1gtattackthrow.kf`, `1hpattack3is.kf` | — | **not read** (`Track.values` kept, no consumer) | **not read** | the HeadTrack weight per clip [hypothesis: dialogue-play.md:530] | head tracking |
+| NiFloatExtraDataController × Float / BSplineCompFloat | kf 1137 + 44 | `_male\1gtattackthrow.kf`, `1hpattack3is.kf` | — | `Clip::head_track` (#9945) | `head_look.rs`: a person's head tracking is off at 90 or more | the HeadTrack switch per clip [observed: actors.md §12.1] | done but for talking and seated people and creatures (not measured) |
 | NiGeomMorpherController × Float / BSplineCompFloat | kf 288 + 22; nif 18/69 | `_1stperson\1hpaim.kf`, `1hpequip.kf`; `tripwire01.nif`(44) | Idle/SpecialIdle only (§7.2) | **not played** | **not played** | §7.2 | §7.2 |
 | NiLightColor / NiLightDimmer | nif 9/91, 1/0 | `lamplightwarm.nif` | in progress elsewhere | — | — | — |
 | NiPSys*Ctlr tracks (emitter on/off by NiBoolTimelineInterpolator etc.) | 97/147 timeline | `fxdustwhirlwind01.nif`, `fxsprayjet01.nif`(30) | §4 | — | — | — |
@@ -369,7 +369,7 @@ group is dropped (`anim.rs:22-30`) [observed code].
 | NiStringExtraData `Prn` (Bip01 Head 153 / 68, Weapon 190 / 658, …) | 466 / 726 | glassesblackrimmed (35) | used (`fnv-actor/src/mesh.rs:157`, `actor.rs:403`) | — |
 | `UPB` (billboardRigid 6 / 242, billboardCenter, billboardUp, sgoKeep 448 / 3,048, Unyielding, ColGroupInfo, BSBoneLOD, BSPriority, KFAccumRoot, NoDecals, worldaligned 28 / 18) | 9,263 / 230,476 | klaxon (billboardRigid) | partly (weapon bone lines `model.rs:845`) | exporter settings [hypothesis]; `billboard*` lines sit on billboard nodes — mode already in `billboard_mode` |
 | NiIntegerExtraData `SkeletonID` | 44 / 2,935 | skeleton.nif | unused (audit #21) | — |
-| NiFloatExtraData `HeadTrack` | 56 / 2,080 | skeleton.nif | unused (audit #14; `head_look.rs` uses package flags, not this) | — |
+| NiFloatExtraData `HeadTrack` | 56 / 2,080 | skeleton.nif | the skeleton's own value is unused (audit #14); a clip's track on it is read (#9945, actors.md §12.2) | — |
 | BSDecalPlacementVectorExtraData `DVPG` | 45 / 272 | poolcue (75), rustyknife (45) | unused (audit #6) | blood decal placement on melee weapons |
 | NiBinaryExtraData "Tangent space" | 8 / 0 | testloadanim01 | unused | test files |
 | Audit items re-checked | — | — | `SightingNode` (no ##): **now used** (`iron_sights.rs:37`); `ProjectileNode_HeadLaser`: still unused (`player_body.rs:462` MUZZLE_NODES); `BSOrderedNode`: still unused; `AttachLight`: still unused (`model_light.rs` colour only) | update audit #1 to "used" |
@@ -531,7 +531,7 @@ that is a [hypothesis] and wants a game frame or capture before the engine chang
 | 30 | Smaller Havok: prismatic joint, breakable threshold, motors, `bhkOrientHingedBodyAction` | protectron 26, turrets 24 (ragdolls) | H |
 | 31 | Lights as blocks: NiAmbientLight, attenuation, `AttachLight` position (after the NiLightColorController session lands) | 38 + 8 files / 92 + 126 refs | L |
 | 32 | App-init vs app-time controller clocks (check first) | `nvseaplant01.nif` 682 refs (flags 73) | S |
-| — | Waiting on other features: HeadTrack float tracks (head tracking), BSAnimNotes (IK), `Decal:` keys + DVPG (melee blood), `m:` / `Hold` / `LoopStart` / `PM` keys, `BSFrustumFOVController` (VATS), bone LOD, `bhkBlendController` | — | — |
+| — | Waiting on other features: BSAnimNotes (IK), `Decal:` keys + DVPG (melee blood), `m:` / `Hold` / `LoopStart` / `PM` keys, `BSFrustumFOVController` (VATS), bone LOD, `bhkBlendController` | — | — |
 
 **Workstreams** (the files each owns; none shares a file with another):
 

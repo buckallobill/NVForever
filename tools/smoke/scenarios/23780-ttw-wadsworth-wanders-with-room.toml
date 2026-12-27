@@ -1,0 +1,18 @@
+[[scenario]]
+name = "ttw-wadsworth-wanders-with-room"
+source = "[design] issue #9931, docs/spec-notes/physics.md §6.8.2: Wadsworth (0x0A08F6AE), a hovering Mr. Handy who sandboxes in the player's Megaton house, wanders to spots with room for his body and is never put past or carried through what holds him up on the way"
+note = "Needs Tale of Two Wastelands' masters in the Data folder (skipped otherwise). He is enabled and the player is put beside him by a script's MoveTo; three minutes of his sandbox. Not run where it was written (no game data)"
+areas = ["ai", "packages"]
+paths = ["crates/fnv-ai/src/sandbox.rs"]
+data_files = ["Fallout3.esm", "BrokenSteel.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_SCRIPT = "3:enable:0x0A08F6AE,6:moveto:player:0x0A08F6AE" }
+args = ["--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--world", "MegatonWorld", "--pos", "-2760,-25560,12400", "--hour", "12", "--play", "--no-voice", "--no-messages", "--npc-packages", "all,0x0A08F6AE"]
+run_seconds = 200
+timeout = 900
+expect = [
+  { re = 'sandbox: wanders, \d+ units away, \d+ of the \d+ units of room its body wants there', min = 3, label = "creatures of a known size choose their wander spots by the room there" },
+]
+forbid = [
+  { re = 'actor 0A08F6AE stuck at .*moved on along its path', label = "Wadsworth is put past the furniture that holds him up" },
+  { re = 'actor 0A08F6AE still has nowhere to be moved on to', label = "Wadsworth is left to the navmesh walker, which knows no collision" },
+]

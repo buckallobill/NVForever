@@ -2,7 +2,7 @@
 name = "volumetric-clouds-shadows"
 source = "[design, #3032 stage 2i] docs/design/graphics-enhanced.md §3.23 (Ground shadows from the light volume), engine/nvforever/src/sun_visibility.rs (CloudSourceInUse, volume_layout, CloudVolumeRoom), light_volume_reader.wesl and volumetric_clouds_lightvol.rs (LightVolumeReader): Cloud shadows with the Volumetric clouds row on, at Goodsprings at noon under NVBlackMountainWeather: the adapter's textures are counted once, the views take the light volume's arrays, and once the volumetric sky is shown and a level is complete the surfaces take their cloud shadows from the light volume, without a shader, pipeline or rendering error. The look is checked in pictures by hand"
 areas = ["renderer", "graphics", "weather"]
-paths = ["engine/nvforever/src/sun_visibility*", "engine/nvforever/src/light_volume_reader.wesl", "engine/nvforever/src/volumetric_clouds_lightvol*", "engine/nvforever/src/cloud_shadows.rs", "engine/vendor/bevy_pbr/src/render/mesh.rs", "engine/vendor/bevy_pbr/src/render/mesh_view_bindings.rs"]
+paths = ["engine/nvf-shader-types/src/lib.rs", "engine/nvforever/src/sun_visibility*", "engine/nvforever/src/light_volume_reader.wesl", "engine/nvforever/src/volumetric_clouds_lightvol*", "engine/nvforever/src/cloud_shadows.rs", "engine/vendor/bevy_pbr/src/render/mesh.rs", "engine/vendor/bevy_pbr/src/render/mesh_view_bindings.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PIPELINE_LOG = "1" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--weather", "NVBlackMountainWeather", "--sun-shadows", "--graphics-only", "volumetric-clouds,cloud-shadows"]
 run_seconds = 40

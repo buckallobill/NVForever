@@ -2141,7 +2141,7 @@ fn opt_i8(t: &Table, k: &str) -> Result<Option<i8>> {
     }
 }
 
-fn wrap_runtime_form(lua: &Lua, res: nvforever_codemod::v02::RuntimeFormResult) -> Result<MultiValue> {
+pub(crate) fn wrap_runtime_form(lua: &Lua, res: nvforever_codemod::v02::RuntimeFormResult) -> Result<MultiValue> {
     let tbl = lua.create_table()?;
     let ud: AnyUserData = lua.create_userdata(Handle(res.handle))?;
     tbl.set("handle", ud)?;

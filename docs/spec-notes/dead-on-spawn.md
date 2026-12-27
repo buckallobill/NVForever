@@ -490,9 +490,14 @@ of the models [observed, private scripts, not committed]:
   of 75 `offrmlightoff01` and is stale on the rest (up to 825 units off).
 - [hypothesis] The editor stores every body's place when the pose is captured, the root
   body's in world space; references swapped to another base keep the old base's entries.
-  Not checked against the original: whether it draws a root body at the reference
-  (`DATA`) or at its entry when the two differ, and whether the five turned globes show
-  their ball turned (observer check `docs/handoff/observer-checks/6068-root-body-pose.md`).
+  The original draws a root body at the reference (`DATA`) where its entry differs: the
+  Whetstone 0x001062BB, whose entry is turned 45° from its `DATA`, lies at the `DATA`
+  angle [observed: capture job `o45s_root_pose_doc_6068`, 2026-12-15]. It turns a
+  globe's ball by its entry: seen from the south at the same distance, both stands at angle 0,
+  0x00103B28 shows Africa and Madagascar in the middle, and the plain 0x00105C95 has Madagascar
+  at its left edge and Australia right of the middle [observed: `p89d_turned_globe_6068`,
+  `p89c_plain_globe_6068`, 2026-12-27]. That is a turn of very roughly 90° by eye; the entry
+  says 75°.
 - **In NVForever** [design, #6068]: a body on the mesh root keeps the reference's place
   and its entry is not used, in the drawing (`clutter_pose::pose`, `BodyNode::Root`) and
   the collision (`NodeTree::pose_objects`); the bodies below it take their entries as in
@@ -505,3 +510,32 @@ of the models [observed, private scripts, not committed]:
   refused 353 → 10 (all "the model has no bodies"), `root_only` 138.
 - Smoke: `posed-clutter-root-body` (the Sunset Sarsaparilla factory floor, `SSHQ01`:
   the turned globe and the hanging lights posed, no refusal logged).
+
+### 5.5 Skinned shapes of a posed reference [2026-12-19, issue #8961]
+
+A player's screenshot (0.10.0, TTW, Seward Square) showed a headless gory torso standing
+upright in the air above the street [reported: the issue]. `gorycorpseparts.nif` is one
+skinned `NiTriShape` on the root, bound to `Spine01` and `Spine02`, each node carrying a
+dynamic body; its bind pose stands it upright [observed: `fnvtool nif decode`, the issue].
+The drawing posed only the shapes hanging on the body nodes, so a skinned shape on the root
+kept its bind pose while its collision lay where the `XRGD` put it. `fnvtool world
+posed-clutter` finds 328 skinned `posed` references in Fallout3.esm and 178 in
+FalloutNV.esm (teddy bears, flat mops, gore intestines, deathclaw belts, gory corpse
+parts) [observed: the issue].
+
+- **In NVForever** [design, #8961]: a skinned shape of a model with Havok bodies keeps its
+  skin (bones as model nodes, inverse binds, four weights per vertex) and its bind-pose
+  mesh with the prepared model (`nvf_assets::model::ShapeSkin`). A reference drawn posed
+  (§5.1, §5.4) skins each such shape once at spawn from the posed nodes, by the skin rule
+  of nif.md §6 (`posed bone · inverse bind · v`, blended by weight), into a mesh of its own
+  in the model's root space (`clutter_pose::shape_mesh`), in both drawing paths (render
+  streaming and `script_draw`, §5.3). With the bones where the file has them this is the
+  bind pose, so only the pose moves the skin. Unposed references, and a skin bound to a
+  node that is not in the model, keep the shared bind-pose mesh as before.
+- Baked once rather than skinned on the GPU each frame: the pose never changes once drawn
+  (the collision is held where it lies), the shapes are small, and a baked mesh needs no
+  joint entities, skinned copy or skinned bounds; the price is one mesh per posed skinned
+  reference in the loaded cells instead of a shared one.
+- The log says `clutter pose: 0x… <path>: N skinned shape(s) drawn from the posed bones`.
+- Not checked against the original: how it draws these references (no capture; observer
+  check `docs/handoff/observer-checks/8961-posed-skinned-clutter.md`).

@@ -2,7 +2,7 @@
 name = "pipboy-menu-pause"
 source = "issue #1330: with menu pause on (--menu-pause original) the inventory stops the virtual clock; the Pip-Boy still comes up, on the menus' clock"
 areas = ["pipboy"]
-paths = ["engine/nvf-play/src/pipboy*", "engine/nvf-play/src/pause.rs", "engine/nvforever/src/pipboy_arm.rs"]
+paths = ["engine/nvf-play/src/pipboy*", "engine/nvf-play/src/pause.rs", "engine/nvforever/src/pipboy_arm.rs", "engine/nvf-base/src/clock.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_PIPBOY = "12:open,15:close" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--hour", "12", "--size", "1280x720", "--menu-pause", "original"]
 run_seconds = 17

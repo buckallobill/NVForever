@@ -434,7 +434,7 @@ pub fn keys(
                 continue;
             }
             let skill = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map_or(0.0, |rt| crate::script::with_world(rt, &mut sim, |rt| fnv_game::functions::actor_value_capped(&mut rt.game, FormId::PLAYER_REF, fnv_game::actor_values::REPAIR)) as f32);
-            let settings = MergeSettings::from_settings(|n| sim.forms.setting_f32(n));
+            let settings = MergeSettings::from_settings(|n| sim.world.setting_f32(n));
             if let Some(s) = repair.0.as_mut() {
                 if s.skill != skill || s.settings != settings { s.skill = skill; s.settings = settings; continue; }
             }
@@ -469,7 +469,7 @@ pub fn keys(
                     }
                     info!("pipboy repair: preview of {} (tweak): {}", o.name, o.parts.iter().map(|p| p.name.clone()).collect::<Vec<_>>().join(", "));
                     let skill = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map_or(0.0, |rt| crate::script::with_world(rt, &mut sim, |rt| fnv_game::functions::actor_value_capped(&mut rt.game, FormId::PLAYER_REF, fnv_game::actor_values::REPAIR)) as f32);
-                    let settings = MergeSettings::from_settings(|n| sim.forms.setting_f32(n));
+                    let settings = MergeSettings::from_settings(|n| sim.world.setting_f32(n));
                     repair.0 = Some(Session { offer: o, skill, settings, first: 0, selected: 0, preview: true });
                     continue;
                 }
@@ -494,7 +494,7 @@ pub fn keys(
                     skill,
                     o.parts.iter().map(|p| format!("{} {}%", p.name, fnv_combat::condition::percent(p.condition))).collect::<Vec<_>>().join(", ")
                 );
-                let settings = MergeSettings::from_settings(|n| sim.forms.setting_f32(n));
+                let settings = MergeSettings::from_settings(|n| sim.world.setting_f32(n));
                 repair.0 = Some(Session { offer: o, skill, settings, first: 0, selected: 0, preview: false });
             }
             (None, _) => {}
@@ -592,8 +592,8 @@ pub fn hint_word(o: Option<&Offer>) -> (&'static str, bool) {
     match o {
         Some(o) => {
             let word = match hint(o.gear, o.condition) {
-                "Maintain" => super::labels::label("sMaintainItem", "Maintain"),
-                w => super::labels::label("sInventoryRepair", w),
+                "Maintain" => super::labels::word("sMaintainItem", "Maintain"),
+                _ => super::labels::built_in_label("sInventoryRepair"),
             };
             (word, o.usable())
         }
@@ -621,9 +621,9 @@ pub fn draw_list(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session, combat:
     let bright = c.bright();
     let line = amber(LINE);
     let o = &s.offer;
-    frame::heading(p, c, Page::Items.title(), &[Card::new(MAIN.width() - SKILL_W, SKILL_W, "Repair Skill", format!("{:.0}", s.skill.max(0.0).floor()))]);
+    frame::heading(p, c, Page::Items.title(), &[Card::new(MAIN.width() - SKILL_W, SKILL_W, super::labels::built_in_label("sRepairSkill"), format!("{:.0}", s.skill.max(0.0).floor()))]);
     let by = MAIN.min.y + BUTTONS.y + frame::BUTTON_TEXT_Y;
-    let cancel = format!("Cancel {}", crate::pad::hint(&[KeyCode::KeyE, KeyCode::Escape], crate::pad::at_menu(fnv_game::game::menus::INVENTORY)));
+    let cancel = format!("{} {}", super::labels::built_in_label("sCancel"), crate::pad::hint(&[KeyCode::KeyE, KeyCode::Escape], crate::pad::at_menu(fnv_game::game::menus::INVENTORY)));
     // The drawn width, not the text's: a hint that names a button draws its picture.
     let cw = c.text(p, 2, &cancel, MAIN.min.x + BUTTONS.x - 10.0, by, Align::Right, bright);
     p.spawn((at(MAIN.min.x + BUTTONS.x - 10.0 - cw, by - 5.0, cw + 10.0, 40.0), RepairCancel, Pickable::default())).observe(on_cancel_click);

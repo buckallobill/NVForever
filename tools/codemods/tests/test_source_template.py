@@ -3,14 +3,22 @@ import importlib.util
 import json
 from pathlib import Path
 import re
+import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
-GENERATOR = ROOT / "templates/codemods-repo/scripts/generate_index.py"
+SCRIPTS_DIR = ROOT / "templates/codemods-repo/scripts"
+GENERATOR = SCRIPTS_DIR / "generate_index.py"
+GENERATOR_TESTS = SCRIPTS_DIR / "test_generate_index.py"
+LAUNCHER_CODEMODS = ROOT / "crates/nvf-launcher/src/codemods.rs"
 SCHEMA = ROOT / "schemas/codemod/codemods-index.schema.json"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 spec = importlib.util.spec_from_file_location("generate_index", GENERATOR)
 generator = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(generator)
+# Expose GeneratorTests so CI executing tools/codemods/tests also runs every template generator test.
+from test_generate_index import GeneratorTests  # noqa: E402, F401
 
 
 class SourceTemplate(unittest.TestCase):
@@ -34,6 +42,18 @@ class SourceTemplate(unittest.TestCase):
         for name in (".lua", "lib/.luau", "a.lua", "lib/A.LUAU", "..lua", ".hidden.lua", "a.txt"):
             with self.subTest(name=name):
                 self.assertEqual(bool(pattern.search(name)), generator.safe_script_path(name))
+
+    def test_tags_and_aliases_match_the_launcher(self):
+        source = LAUNCHER_CODEMODS.read_text(encoding="utf-8")
+        match = re.search(r"const TAG_ALIASES:[^=]*=\s*&\[(.*?)\];", source, re.DOTALL)
+        self.assertIsNotNone(match, "TAG_ALIASES not found in crates/nvf-launcher/src/codemods.rs")
+        block = match.group(1)
+        parsed = []
+        for canonical, aliases_raw in re.findall(r'Tag::\w+,\s*"([^"]+)",\s*&\[([^\]]*)\]', block):
+            aliases = tuple(re.findall(r'"([^"]+)"', aliases_raw))
+            parsed.append((canonical, aliases))
+        self.assertEqual(len(parsed), 11)
+        self.assertEqual(tuple(parsed), generator.TAG_ALIASES)
 
 
 if __name__ == "__main__":

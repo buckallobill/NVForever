@@ -148,6 +148,7 @@ mod tests {
             look: crate::material_anim::Look::stored([0.0; 3], 1.0, 1.0),
             missing_diffuse: None,
             block,
+            skin: None,
         };
         Some(Arc::new(PreparedModel { shapes: vec![shape], ..default() }))
     }

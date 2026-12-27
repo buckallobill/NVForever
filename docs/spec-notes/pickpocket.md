@@ -258,7 +258,7 @@ Unit tests: `fnv_game::pickpocket::tests::chance_follows_the_wiki`; in
 `pickpocket-live-item` (the planted Dynamite's unit is reserved; Chet's scripted
 EquipItem, Drop and RemoveItem leave it; its blast takes it);
 `pickpocket-steal` (sneaking, E on Goodsprings' Sunny Smiles opens her pocket; one take
-is logged as unseen or caught); `pickpocket-plant-dynamite` (Dynamite placed on Chet while sneaking goes live, he plays `PanicGrenadePlant`, it goes off and kills him, and no faction turns: a Frag Grenade is worth 150 caps, which leaves a 16% chance, so the seeded roll would catch it).
+is logged as unseen or caught); `pickpocket-plant-dynamite` (Dynamite placed on Chet while sneaking goes live, he plays `PanicGrenadePlant`, it goes off and kills him; unseen, the murder flags his faction for a few game minutes, without infamy: a Frag Grenade is worth 150 caps, which leaves a 16% chance, so the seeded roll would catch it).
 
 [design] Save regressions in `crates/fnv-game/tests/factions.rs` cross JSON and
 `World::restore` before/after freakout, retain remaining fuse time and witnesses, consume

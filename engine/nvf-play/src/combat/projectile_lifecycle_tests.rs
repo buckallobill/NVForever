@@ -386,6 +386,21 @@ fn explosions_placed_every_frame_go_with_their_blasts() {
     assert_eq!(created(&a) - start, FRAMES, "one reference for each blast, not two");
 }
 
+/// #10059: what is drawn of a placed explosion has the angles of the reference it was placed
+/// at; one placed at a reference that is not turned has none and follows the ground.
+#[test]
+fn a_placed_explosion_is_shown_with_its_references_angles() {
+    let mut a = lifecycle_app(0, 1, 5000.0);
+    for (rot, turn) in [([0.0, 0.0, 0.9], Some([0.0, 0.0, 0.9])), ([0.0; 3], None)] {
+        a.world_mut().resource_mut::<SimState>().world.get(FormId::PLAYER_REF).unwrap().rot = rot;
+        a.world_mut().resource_mut::<Messages<ExplosionFx>>().clear();
+        query(&mut a, "Player.PlaceAtMe OwnedExplosion 1");
+        step(&mut a, 1.0 / 60.0);
+        let shown: Vec<_> = a.world_mut().resource_mut::<Messages<ExplosionFx>>().drain().map(|b| (b.explosion, b.turn)).collect();
+        assert_eq!(shown, [(BLAST, turn)]);
+    }
+}
+
 /// #9550: a blast still queued when a crossing drops it leaves no reference behind.
 #[test]
 fn a_crossing_takes_a_queued_placed_explosions_reference() {
@@ -394,7 +409,7 @@ fn a_crossing_takes_a_queued_placed_explosions_reference() {
     let placed = a.world().resource::<SimState>().world.created().find(|(_, s)| s.base == BLAST).map(|(id, _)| id).unwrap();
     a.world_mut().resource_scope(|world, mut script: Mut<ScriptState>| {
         script.rt.as_mut().unwrap().game.combat_requests.clear();
-        world.resource_mut::<Combat>().boom.push(QueuedBlast { id: BLAST, at: [0.0; 3], cause: None, normal: None, source: None, emitter: None, placed: Some(placed) });
+        world.resource_mut::<Combat>().boom.push(QueuedBlast { id: BLAST, at: [0.0; 3], cause: None, normal: None, source: None, emitter: None, placed: Some(placed), turn: None });
     });
     a.world_mut().resource_mut::<Messages<crate::Travel>>().write(crate::Travel { world: None, interior: Some(CELL.0), feet: [0.0; 3], heading_deg: 0.0, pitch_deg: None });
     a.world_mut().run_system_cached(leave_space_shots).unwrap();

@@ -56,7 +56,7 @@ runtime retains the same ordered edits and its `lights::unix_lines` API. The tes
 does not supply a copied lighting shader or depend on the renderer. All five
 selectors and the strict invariance/SPIR-V/negative/fragment oracles remain intact.
 
-From `engine/`: `cargo test --release --locked -p nvf-shader-tests --test depth_invariance`.
+From `engine/`: `cargo test --release --locked -p nvf-shader-tests --test main depth_invariance`.
 No extra feature flags or environment variables are required. A subsequent Windows
 CPU run on an integrated source cohort compiled and executed each of the five strict
 controls once: five passed, none failed or were ignored. The test, display-source

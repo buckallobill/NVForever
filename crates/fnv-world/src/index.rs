@@ -384,15 +384,34 @@ impl WorldIndex {
         self.merge_region_lists = enabled;
     }
 
-    /// Resolve the effective base FormID for placed reference `ref_id` with original
-    /// `orig_base`, applying [`Self::bos`] when non-empty.
-    pub fn resolve_base(&self, ref_id: u32, orig_base: u32) -> u32 {
-        self.bos.resolve(ref_id, orig_base)
+    /// The swap [`Self::bos`] makes of placed reference `ref_id`, whose own base and
+    /// position are `orig_base` and `position`.
+    pub fn swap(&self, ref_id: u32, orig_base: u32, position: [f32; 3]) -> Option<crate::bos::Swap> {
+        self.bos.swap(ref_id, orig_base, |cell| self.ref_in_cell(ref_id, position, cell))
     }
 
-    /// Winning placement of reference `fid` with [`Self::bos`] applied to `base`.
+    /// Whether reference `ref_id` at `position` is in `cell`: the cell it is stored in or,
+    /// for one in a worldspace's persistent cell, the exterior cell around it.
+    fn ref_in_cell(&self, ref_id: u32, position: [f32; 3], cell: u32) -> bool {
+        let Some(stored) = self.refs.get(&ref_id).map(|e| e.cell) else { return false };
+        if stored == cell {
+            return true;
+        }
+        let world = self.cells.get(&stored).and_then(|c| c.world).and_then(|w| self.worldspaces.get(&w));
+        world.is_some_and(|w| w.persistent_cell == Some(stored) && w.grid.get(&crate::cell_of(position[0], position[1])) == Some(&cell))
+    }
+
+    /// Winning placement of reference `fid` with [`Self::bos`] applied to its base and,
+    /// where the rule names them, its position, rotation and scale.
     pub fn placement(&self, lo: &LoadOrder, schema: &Schema, fid: u32) -> Option<crate::placed::Placement> {
-        crate::placed::placement_with_bos(lo, schema, &self.bos, fid)
+        let mut p = crate::placed::placement(lo, schema, fid)?;
+        if let Some(s) = p.base.and_then(|base| self.swap(fid, base, p.position)) {
+            p.base = Some(s.base);
+            p.position = s.transform.position.unwrap_or(p.position);
+            p.rotation = s.transform.rotation.unwrap_or(p.rotation);
+            p.scale = s.transform.scale.unwrap_or(p.scale);
+        }
+        Some(p)
     }
 }
 

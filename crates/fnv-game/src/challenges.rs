@@ -352,6 +352,9 @@ impl Game<'_> {
             s.times = s.times.saturating_add(1);
             tracing::info!("challenge: {name} {goal}/{goal}, completed");
             self.challenge_queue.rewards.push(c);
+            if self.coop_replaying {
+                self.challenge_queue.replayed.insert(c);
+            }
             self.challenge_queue.notices.push(Notice::Completed { challenge: c });
             self.count_stat(crate::misc_stats::CHALLENGES_COMPLETED, 1.0);
             (crate::ext_calls::EXTENDER.jg_event)(self, crate::ext_state::nvse_jip3::JgEvent::ChallengeComplete, Some(c));
@@ -379,7 +382,10 @@ impl Game<'_> {
             let Some(script) = self.data.script_of_base(c) else { continue };
             let key = crate::game::InstKey::Challenge { challenge: c };
             let ctx = crate::game::RunCtx { self_ref: Some(FormId::PLAYER_REF), action_ref: None, quest: None };
+            let outer = self.coop_replaying;
+            self.coop_replaying |= self.challenge_queue.replayed.remove(&c);
             self.run_event(key, script, crate::game::event::SCRIPT_EFFECT_START, None, ctx);
+            self.coop_replaying = outer;
             self.instances.remove(&key);
         }
     }
@@ -404,6 +410,10 @@ impl Game<'_> {
 #[derive(Debug, Clone, Default)]
 pub struct Queue {
     pub rewards: Vec<FormId>,
+    /// [design] Of `rewards`, those a co-op claims replay completed: their scripts run
+    /// muted like the replayed stages, so no XP is paid for them (#8804). A perk the
+    /// script adds is still added.
+    pub replayed: std::collections::BTreeSet<FormId>,
     pub notices: Vec<Notice>,
 }
 

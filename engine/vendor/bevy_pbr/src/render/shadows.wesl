@@ -1,5 +1,5 @@
 import package::render::{
-    mesh_view_types::POINT_LIGHT_FLAGS_SPOT_LIGHT_Y_NEGATIVE,
+    mesh_view_types::{POINT_LIGHT_FLAGS_SPOT_LIGHT_Y_NEGATIVE, DIRECTIONAL_LIGHT_FLAGS_NVF_FAR_FADE_BIT},
     mesh_view_bindings as view_bindings,
     shadow_sampling::{
         SPOT_SHADOW_TEXEL_SIZE, sample_shadow_cubemap, sample_shadow_cubemap_pcss,
@@ -373,6 +373,15 @@ fn fetch_directional_shadow(
                 frag_coord_xy,
             );
             shadow = mix(shadow, next_shadow, (-view_z - next_near_bound) / (this_far_bound - next_near_bound));
+        }
+    } else if (((*light).flags & DIRECTIONAL_LIGHT_FLAGS_NVF_FAR_FADE_BIT) != 0u) {
+        // NVForever shadow far fade (#8996, light.rs `NvfShadowFarFade`): the last cascade
+        // fades to unshadowed over the same outer share of its far bound over which a
+        // cascade blends into the next, instead of ending in a hard edge at the far bound.
+        let far_bound = (*light).cascades[cascade_index].far_bound;
+        let fade_start = (1.0 - (*light).cascades_overlap_proportion) * far_bound;
+        if (-view_z > fade_start) {
+            shadow = mix(shadow, 1.0, saturate((-view_z - fade_start) / max(far_bound - fade_start, 1e-4)));
         }
     }
     return shadow;

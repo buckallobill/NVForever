@@ -49,6 +49,7 @@ fn stance() -> Arc<Stance> {
         sneak: BTreeMap::new(),
         sneak_weapon_only: BTreeMap::new(),
         sneak_facts: Default::default(),
+        replaced: BTreeMap::new(),
     })
 }
 

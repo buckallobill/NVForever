@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 const WATER: u32 = 0x800;
 const WATER_REMAPPED: u32 = 0x801;
+/// Placeable waters: of [`WATER`], and of a water type no plugin has.
+const POOL: u32 = 0x810;
+const POOL_NO_TYPE: u32 = 0x811;
 
 struct EmptyData(PathBuf);
 impl Drop for EmptyData {
@@ -65,6 +68,12 @@ fn setup_flags(cell_flags: u8, world_flags: u8) -> (App, Entity, EmptyData) {
                 ),
             ]
             .concat(),
+        ),
+        top(
+            b"PWAT",
+            &[(POOL, WATER), (POOL_NO_TYPE, 0x8FF)]
+                .map(|(id, water)| record(b"PWAT", 0, id, &[sub(b"DNAM", [1u32.to_le_bytes(), water.to_le_bytes()].concat())]))
+                .concat(),
         ),
     ]
     .concat();
@@ -792,4 +801,27 @@ fn async_distant_water_reads_land_records_off_main_thread_and_spawns_wet_planes_
     assert!(dw.surface_known((-1, 0)));
     assert!(dw.surface_known((0, 0)));
     let _ = dir;
+}
+
+/// #9483: a placeable water a script enabled is drawn as one enabled from the start: the
+/// water type's material on the water layer, tagged with its reference, in the frame it
+/// appears. One without a water type stays its model.
+#[test]
+fn water_a_script_enables_is_drawn_as_water() {
+    use nvf_play::script_draw::WantsWater;
+    let (mut a, _, _dir) = setup();
+    a.add_systems(PostUpdate, script_drawn_water);
+    let model = a.world_mut().resource_mut::<Assets<NifMaterial>>().reserve_handle();
+    let mut drawn = |reference, base| a.world_mut().spawn((MeshMaterial3d(model.clone()), WantsWater { reference, base, exterior: None })).id();
+    let (pool, no_type) = (drawn(0xA00, POOL), drawn(0xA01, POOL_NO_TYPE));
+    a.update();
+    let e = a.world().entity(pool);
+    let water = e.get::<MeshMaterial3d<WaterMaterial>>().expect("drawn as water");
+    let params = &a.world().resource::<Assets<WaterMaterial>>().get(&water.0).unwrap().params;
+    assert_eq!(params.above_fog.w, 1.0, "as placed water, not a cell's plane");
+    assert!(!e.contains::<MeshMaterial3d<NifMaterial>>() && !e.contains::<WantsWater>());
+    assert_eq!(e.get::<RenderLayers>(), Some(&RenderLayers::layer(WATER_LAYER)));
+    assert_eq!(e.get::<bevy::mesh::MeshTag>().map(|t| t.value), Some(0xA00));
+    let e = a.world().entity(no_type);
+    assert!(e.contains::<MeshMaterial3d<NifMaterial>>() && !e.contains::<MeshMaterial3d<WaterMaterial>>() && !e.contains::<WantsWater>());
 }

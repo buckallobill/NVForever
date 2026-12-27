@@ -190,6 +190,23 @@ impl Forms {
         out
     }
 
+    /// [`Forms::ench`] with the effects as scripts changed them (#9747).
+    pub fn live_ench(&mut self, game: Option<&fnv_game::Game<'_>>, id: u32) -> Ench {
+        let mut e = self.ench(id);
+        if let Some(g) = game.filter(|g| g.effects_edited(FormId(id))) {
+            (e.changes, e.effects) = g.modifier_effects(FormId(id)).into_iter().map(|(i, code, amount, detrimental)| ((code, amount, detrimental), i)).unzip();
+        }
+        e
+    }
+
+    /// [`Forms::item_ench`], or the one a script gave the item (`SetObjectEffect`, #9747).
+    pub fn live_item_ench(&mut self, game: Option<&fnv_game::Game<'_>>, item: u32) -> Option<u32> {
+        match game.and_then(|g| g.object_effect_override(FormId(item))) {
+            Some(set) => set.map(|e| e.0),
+            None => self.item_ench(item),
+        }
+    }
+
     /// The hints' DOBJ entries ([`HINT_PLACES`]), read once.
     fn hint_slots(&mut self) -> [DobjSlot; 4] {
         let lo = self.lo;
@@ -279,17 +296,18 @@ pub fn snapshot(forms: &mut Forms, sim: &mut SimState, script: Option<&mut Scrip
     // the repository's own string-table label (menu::look::quantity_words).
     s.switch_limbs = match script.as_ref().and_then(|s| s.rt.as_ref()) {
         Some(rt) => fnv_game::ui_loading::game_string(&rt.game, "sSwitchLimbs"),
-        None => fnv_ui::strings::built_in("sSwitchLimbs").unwrap_or_default().to_owned(),
+        None => fnv_ui::strings::shown("sSwitchLimbs").unwrap_or_default().to_owned(),
     };
-    let xp_base = sim.forms.setting_f32("iXPBase").unwrap_or(200.0) as f64;
-    let xp_bump = sim.forms.setting_f32("iXPBumpBase").unwrap_or(150.0) as f64;
+    let xp_base = sim.world.setting_f32("iXPBase").unwrap_or(200.0) as f64;
+    let xp_bump = sim.world.setting_f32("iXPBumpBase").unwrap_or(150.0) as f64;
     // The karma titles the plugins hold (`model::karma_title`).
     let karma_titles: std::collections::HashMap<String, String> = sim
         .forms
         .settings
-        .iter()
-        .filter_map(|(k, v)| match v {
-            fnv_sim::settings::Setting::Str(t) if k.starts_with("skarmictitle") => Some((k.clone(), t.clone())),
+        .keys()
+        .filter(|k| k.starts_with("skarmictitle"))
+        .filter_map(|k| match sim.world.setting_value(k) {
+            Some(fnv_sim::settings::Setting::Str(t)) => Some((k.clone(), t.clone())),
             _ => None,
         })
         .collect();
@@ -384,7 +402,8 @@ pub fn snapshot(forms: &mut Forms, sim: &mut SimState, script: Option<&mut Scrip
                 continue;
             }
             let mut t = forms.text(perk.0).clone();
-            // A perk no plugin has (NVForever's co-op perks, `fnv_game::coop_perks`): its
+            // A perk no plugin has (NVForever's co-op perks, `fnv_game::coop_perks`, and
+            // the ones code mods register): its
             // words and picture from the game's data.
             if t.name.is_empty() {
                 if let Some(p) = g.data.perk(perk) {
@@ -413,9 +432,9 @@ pub fn snapshot(forms: &mut Forms, sim: &mut SimState, script: Option<&mut Scrip
             }
             let scale = g.data.reputations.get(&rep).copied().unwrap_or(0.0) as f64;
             let t = forms.text(rep.0).clone();
-            let title = crate::reputation::title_shown(gf::reputation_level(fame, scale), gf::reputation_level(infamy, scale), |n| crate::reputation::string_setting(&sim.forms.settings, n));
+            let title = crate::reputation::title_shown(gf::reputation_level(fame, scale), gf::reputation_level(infamy, scale), |n| crate::reputation::string_setting(&g.world, n));
             // The player's tweak shows fame and infamy [design: docs/design/tweaks.md].
-            let name = if g.tweaks.show_fame_infamy { format!("{} (fame {fame:.0}, infamy {infamy:.0})", t.name) } else { t.name };
+            let name = if g.tweaks.show_fame_infamy { fnv_util::words::trf("{name} (fame {fame}, infamy {infamy})", &[("name", &t.name), ("fame", &format!("{fame:.0}")), ("infamy", &format!("{infamy:.0}"))]) } else { t.name };
             standings.push(Standing { form: rep, name, title, fame, infamy, icon: t.icon });
         }
         standings.sort_by(|a, b| a.name.cmp(&b.name));
@@ -475,13 +494,20 @@ pub fn snapshot(forms: &mut Forms, sim: &mut SimState, script: Option<&mut Scrip
             if sig == Some(*b"SPEL") && forms.text(e.source.0).name.trim().is_empty() {
                 continue;
             }
+            let edited = g.effects_edited(e.source);
             let changes: Vec<Change> = g
                 .effects
                 .iter()
                 .filter(|x| x.target == p && x.source == e.source && !x.inactive && x.worn.is_none())
                 .filter_map(|x| {
                     let (modifier, detrimental) = forms.effect(x.effect.0);
-                    let code = forms.ench_code(e.source.0, x.index)?;
+                    // Of an item whose effects a script changed, the value the game changes:
+                    // the record's entry may be another one (#9747). A save keeps the effect
+                    // that started so, not the scripts' changes.
+                    let code = match x.change.filter(|_| edited || x.scripted) {
+                        Some(c) => c.code,
+                        None => forms.ench_code(e.source.0, x.index)?,
+                    };
                     // The amount the game applied (potency included, `fnv_game::aid`).
                     let amount = x.change.map_or(x.magnitude as f64, |c| c.amount.abs());
                     (modifier && shown_change(code, amount)).then(|| Change { value: short(forms, code), amount, detrimental: fnv_game::aid::written_minus(code, detrimental) })

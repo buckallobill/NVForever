@@ -50,6 +50,8 @@ use std::time::Duration;
 /// [observed: issue #8383, measured from a recording], and copies asked for within one
 /// output block start on the same sample and add up (#8383 [hypothesis: the block is the
 /// output device's buffer]); 70 ms is longer than both, whatever the frame rate [design].
+/// Where the output takes sound in longer blocks (Linux, 92.9 ms), the gap is one block
+/// ([`HoverSoundGap::block`], #8618).
 pub const HOVER_SOUND_GAP: Duration = Duration::from_millis(70);
 
 /// When the last hover sound started (real time, `Time<Real>`: the menus stop the game
@@ -58,16 +60,19 @@ pub const HOVER_SOUND_GAP: Duration = Duration::from_millis(70);
 #[derive(Resource, Default, Debug)]
 pub struct HoverSoundGap {
     last: Option<Duration>,
+    /// The open output's block where it is known ([`crate::audio_out::AudioOut::start_grid`];
+    /// zero but on Linux): the gap is no shorter (#8618) [design].
+    pub block: Duration,
     /// Hover sounds dropped for coming within the gap.
     pub dropped: u32,
 }
 
 impl HoverSoundGap {
     /// Whether a hover sound asked for at real time `now` may start: the first always, then
-    /// one at least [`HOVER_SOUND_GAP`] after the last that started. One that may not is
+    /// one at least [`HOVER_SOUND_GAP`] (or a block) after the last that started. One that may not is
     /// counted and dropped (never played later).
     pub fn allow(&mut self, now: Duration) -> bool {
-        if self.last.is_some_and(|last| now.saturating_sub(last) < HOVER_SOUND_GAP) {
+        if self.last.is_some_and(|last| now.saturating_sub(last) < HOVER_SOUND_GAP.max(self.block)) {
             self.dropped += 1;
             return false;
         }
@@ -495,6 +500,10 @@ fn act(after: &MenuModel, before: &MenuBefore, a: &Applied) -> Option<UiEvent> {
             if let Some(item) = a.used {
                 return Some(UiEvent::Used { item });
             }
+            // Ammo loaded into the weapon in hand sounds as an item put on [design].
+            if let Some(item) = a.load_ammo {
+                return Some(UiEvent::Equipped { item, on: true });
+            }
             let row = before.row.as_ref()?;
             // Put on or taken off when its row says so now; else refused (ammunition, a
             // misc item: "Cannot equip or use").
@@ -788,11 +797,19 @@ fn report(mut exit: MessageReader<AppExit>, ui: Option<Res<UiSounds>>, world: Op
     );
 }
 
+/// The hover gap follows the open output's block (#8618).
+fn follow_output(out: Option<Res<crate::audio_out::AudioOut>>, mut gap: ResMut<HoverSoundGap>) {
+    let block = out.map_or(Duration::ZERO, |o| o.start_grid());
+    if gap.block != block {
+        gap.block = block;
+    }
+}
+
 pub struct UiSoundsPlugin;
 
 impl Plugin for UiSoundsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<HoverSoundGap>().add_systems(Startup, init).add_systems(Update, play.run_if(resource_exists::<UiSounds>).after(PlaySet::Ui).before(PlaySet::Sync)).add_systems(Last, report);
+        app.init_resource::<HoverSoundGap>().add_systems(Startup, init).add_systems(PreUpdate, follow_output).add_systems(Update, play.run_if(resource_exists::<UiSounds>).after(PlaySet::Ui).before(PlaySet::Sync)).add_systems(Last, report);
     }
 }
 
@@ -1051,5 +1068,18 @@ mod tests {
         assert!(!g.allow(ms(171)));
         assert_eq!(g.dropped, 2);
         assert_eq!(HOVER_SOUND_GAP, crate::terminal::HOVER_SOUND_GAP);
+    }
+
+    /// #8618: a longer output block lengthens the gap, a shorter one changes nothing.
+    #[test]
+    fn the_gap_is_no_shorter_than_the_outputs_block() {
+        let ms = Duration::from_millis;
+        let mut g = HoverSoundGap { block: ms(93), ..default() };
+        assert!(g.allow(ms(100)));
+        assert!(!g.allow(ms(170)), "70 ms: within the same block");
+        assert!(g.allow(ms(193)));
+        g.block = ms(46);
+        assert!(!g.allow(ms(262)));
+        assert!(g.allow(ms(263)), "70 ms again");
     }
 }

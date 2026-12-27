@@ -15,6 +15,7 @@
 //!   come along (`fnv_game::Game::bring_teammates`).
 
 use fnv_extender::traits::*;
+use super::marker::Words;
 use super::{read, DataState};
 use crate::hitvol::HitVolumes;
 use crate::loading::TravelRequest;
@@ -29,6 +30,7 @@ use crate::{Location, PlayState, PlayWorld, Travel};
 use bevy::prelude::*;
 use fnv_sim::settings::Setting;
 use fnv_sim::FormId;
+use fnv_util::words::{tr, trf};
 
 /// A click on a map marker of the World Map, or the controller's A on one (or the test
 /// aid's `travel=`): ask to go there.
@@ -90,12 +92,13 @@ impl Refusal {
     /// #2984]; the script one stands in for `sNoFastTravelScriptBlock`, which FalloutNV.esm sets [observed].
     /// The place one is the original's, seen on a click on a World Map marker from inside
     /// the Goodsprings store [observed: screen-strings-observed.md, o40k_travel.050] (the
-    /// original shows it as a HUD notice, not a box).
-    fn own_text(self) -> &'static str {
+    /// original shows it as a HUD notice, not a box). In English, as the log has it; the
+    /// box shows it in the language chosen (`fnv_util::words`, #6511).
+    pub(crate) fn own_text(self) -> &'static str {
         match self {
             Refusal::Undiscovered => "That place has not been found yet.",
-            Refusal::PlayerAway => fnv_util::words::tr("That player cannot be reached right now."),
-            Refusal::PlayerBusy => fnv_util::words::tr("That player is busy: try again in a moment."),
+            Refusal::PlayerAway => "That player cannot be reached right now.",
+            Refusal::PlayerBusy => "That player is busy: try again in a moment.",
             Refusal::Script => "Fast travel is blocked here for now.",
             Refusal::Place => "You cannot fast travel from this location.",
             Refusal::InAir => "Fast travel needs ground under your feet.",
@@ -170,12 +173,16 @@ const TRAVEL_BOTTLES: [&str; 3] = ["MS05NukaColaQtm", "NVNukaColaQuartz", "NVNuk
 
 /// The no-bottle refusal: our words around the names the load order's own records give
 /// the bottles (their FULL), so no name of the game's is written here [design: LEGAL.md,
-/// #9668]. `None` when no record of [`TRAVEL_BOTTLES`] has a name.
-pub fn bottle_refusal(names: &[String]) -> Option<String> {
+/// #9668]. `None` when no record of [`TRAVEL_BOTTLES`] has a name. As the box shows it, in
+/// the language chosen, and as the log has it, in English (#6511).
+pub fn bottle_refusal(names: &[String]) -> Option<(String, String)> {
     match names {
         [] => None,
-        [one] => Some(format!("Fast travel needs a {one}.")),
-        [rest @ .., last] => Some(format!("Fast travel needs one of these: {} or {last}.", rest.join(", "))),
+        [one] => Some((trf("Fast travel needs a {one}.", &[("one", one)]), format!("Fast travel needs a {one}."))),
+        [rest @ .., last] => {
+            let others = rest.join(", ");
+            Some((trf("Fast travel needs one of these: {others} or {last}.", &[("others", &others), ("last", last)]), format!("Fast travel needs one of these: {others} or {last}.")))
+        }
     }
 }
 
@@ -254,11 +261,11 @@ pub struct Popup {
 
 impl Popup {
     pub fn travel(marker: u32, text: String) -> Popup {
-        Popup { ask: Ask::Travel(marker), text, buttons: vec!["Yes".into(), "No".into()], selected: 0 }
+        Popup { ask: Ask::Travel(marker), text, buttons: [Words::YES, Words::NO].map(|w| Words::shown(w).to_string()).into(), selected: 0 }
     }
 
     pub fn refused(text: String) -> Popup {
-        Popup { ask: Ask::Refused, text, buttons: vec!["OK".into()], selected: 0 }
+        Popup { ask: Ask::Refused, text, buttons: vec![super::super::labels::built_in_label("sOK").to_string()], selected: 0 }
     }
 
     /// Place Marker's question (`super::marker::Words`), the first answer chosen.
@@ -281,7 +288,7 @@ impl Popup {
 }
 
 fn setting_str(sim: &SimState, name: &str) -> Option<String> {
-    match sim.forms.settings.get(&name.to_ascii_lowercase()) {
+    match sim.world.setting_value(name) {
         Some(Setting::Str(s)) if !s.trim().is_empty() => Some(s.clone()),
         _ => None,
     }
@@ -396,18 +403,21 @@ pub fn answer(
     st.popup = Some(match refusal(&checks) {
         Some(r) => {
             let named = if r == Refusal::NoBottle { bottle_refusal(&travel_bottle_names(&mut sim)) } else { None };
-            let text = named.or_else(|| setting_str(&sim, r.setting())).unwrap_or_else(|| r.own_text().to_string());
+            let (shown, says) = named.unwrap_or_else(|| match setting_str(&sim, r.setting()) {
+                Some(set) => (set.clone(), set),
+                None => (tr(r.own_text()).to_string(), r.own_text().to_string()),
+            });
             let why = match (r, &hostile) {
                 (Refusal::HostilesNear, Some(n)) => format!("{n} is hostile and within {distance:.0} units"),
                 _ => format!("{r:?}"),
             };
-            info!("fast travel: to {name} ({}) refused ({why}); the box says {text:?}", FormId(marker));
-            Popup::refused(text)
+            info!("fast travel: to {name} ({}) refused ({why}); the box says {says:?}", FormId(marker));
+            Popup::refused(shown)
         }
         None => {
-            let text = question(&setting_str(&sim, "sTravelQuestion").unwrap_or_else(|| OWN_QUESTION.to_string()), &name);
-            info!("fast travel: asks {text:?} ({})", FormId(marker));
-            Popup::travel(marker, text)
+            let set = setting_str(&sim, "sTravelQuestion");
+            info!("fast travel: asks {:?} ({})", question(set.as_deref().unwrap_or(OWN_QUESTION), &name), FormId(marker));
+            Popup::travel(marker, question(set.as_deref().unwrap_or(tr(OWN_QUESTION)), &name))
         }
     });
 }
@@ -840,10 +850,12 @@ end)"#,
     #[test]
     fn the_bottle_refusal_names_the_records_it_is_given() {
         let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Shown the same in English; the languages' lines: `tests/own_words.rs`.
+        let logged = |v: &[&str]| bottle_refusal(&n(v)).map(|(_, log)| log);
         assert_eq!(bottle_refusal(&[]), None);
-        assert_eq!(bottle_refusal(&n(&["Fizz"])).as_deref(), Some("Fast travel needs a Fizz."));
-        assert_eq!(bottle_refusal(&n(&["Fizz", "Pop"])).as_deref(), Some("Fast travel needs one of these: Fizz or Pop."));
-        assert_eq!(bottle_refusal(&n(&["Fizz", "Pop", "Zing"])).as_deref(), Some("Fast travel needs one of these: Fizz, Pop or Zing."));
+        assert_eq!(logged(&["Fizz"]), Some("Fast travel needs a Fizz.".into()));
+        assert_eq!(logged(&["Fizz", "Pop"]), Some("Fast travel needs one of these: Fizz or Pop.".into()));
+        assert_eq!(logged(&["Fizz", "Pop", "Zing"]), Some("Fast travel needs one of these: Fizz, Pop or Zing.".into()));
     }
 
     /// A game whose one item, `BOTTLE`, has `edid` for its editor ID.

@@ -1,0 +1,23 @@
+[[scenario]]
+name = "levelup-pad-repeat"
+source = "issue #9088: on the level-up menu's skills page a held D-pad or left stick push sideways repeats, as the skill rows' repeathorizontal says (pad.rs sideways_repeats, key_repeat); before the fix a held push gave one point and a player could not spend a level's points without a push each"
+note = "Controller chosen in the settings at 2 s; advlevel by the level-up aid at 16 s opens the menu on its skills page. One D-pad right push held a second (18 s) raises the chosen skill several times; one tap of the left stick right (21 s) raises it once more. The counts are the point of the check: one push, several raises (before the fix: one raise from each, two in all). How many the held second gives depends on the frame rate — a repeat each 0.1 s at best, one a frame on a busy machine — so the count is a band, kept under the level's points"
+areas = ["levelup", "menus", "controller"]
+paths = ["engine/nvf-play/src/pad.rs", "engine/nvf-play/src/key_repeat.rs", "engine/nvf-play/src/levelup.rs", "engine/nvf-play/src/levelup/**"]
+env = { NVFOREVER_HOME = "levelup-pad-repeat-home", NVF_PLAY_TEST_PAUSE = "1:4", NVF_PLAY_TEST_SETTINGS = "2:device:Controller", NVF_PLAY_TEST_SCRIPT_MENUS = "off", NVF_PLAY_TEST_LEVELUP = "16:advance", NVF_PLAY_TEST_KEYS = "18:pad-D-Pad Right:1.0,21:pad-Left Stick Right" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
+run_seconds = 26
+expect = [
+  { text = "test aid: real input Pad(DPadRight) pressed", count = 1, label = "one D-pad right push, held a second" },
+  { text = "test aid: real input Stick(Right) pressed", count = 1, label = "one tap of the left stick right" },
+  { re = 'levelup: .+ \d+ -> \d+; \d+ points left', min = 3, max = 10, label = "the held push repeats: several raises from it, one from the tap" },
+]
+order = [[
+  { re = 'levelup: menu open, level 2, \d+ skill points', label = "the menu opens on the skills page" },
+  { text = "test aid: real input Pad(DPadRight) pressed", label = "the D-pad right push" },
+  { re = 'levelup: .+ \d+ -> \d+; \d+ points left', label = "it raises the chosen skill" },
+  { text = "test aid: real input Pad(DPadRight) let go", label = "the push let go, after the repeats" },
+]]
+forbid = [
+  { re = 'levelup: .+ raise refused', label = "more raises than the level's points: the scenario's hold is too long for them" },
+]

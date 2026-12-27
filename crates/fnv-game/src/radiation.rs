@@ -48,7 +48,6 @@
 use crate::actor_values::RAD_RESISTANCE;
 use crate::aid::{value_change, RAD_LEVEL};
 use crate::combat::setting;
-use crate::data::GameData;
 use crate::functions::actor as fa;
 use crate::game::Game;
 use fnv_sim::refs::RefTable;
@@ -215,12 +214,11 @@ pub fn marker_level(markers: &[RadMarker], pos: [f32; 3], enabled: impl Fn(FormI
 
 /// Rads a second a water's actor effect gives when drunk: its value changes that raise
 /// Rads ("Damage Radiation Level"), added up; 0 for a water without effect.
-pub fn water_rads(data: &GameData, water: FormId) -> f64 {
-    let Some(spell) = data.water_effects.get(&water) else { return 0.0 };
-    let Some(items) = data.effect_items.get(spell) else { return 0.0 };
-    items
+pub fn water_rads(g: &Game, water: FormId) -> f64 {
+    let Some(spell) = g.data.water_effects.get(&water) else { return 0.0 };
+    g.effect_list(*spell)
         .iter()
-        .filter_map(|e| value_change(data.magic_effects.get(&e.effect)?, e, 1.0, false))
+        .filter_map(|e| value_change(&g.magic_effect_def(e.effect)?, e, 1.0, false))
         .filter(|c| c.code == RAD_LEVEL && c.amount < 0.0)
         .map(|c| -c.amount)
         .sum()
@@ -376,7 +374,7 @@ impl Game<'_> {
         let water = before.water;
         let from_water = water.map_or(0.0, |w| {
             let mult = if w.swimming { setting(self, "fSwimRadiationDamageMult", 0.1) } else { setting(self, "fWadeRadiationDamageMult", 0.1) };
-            water_rads(data, w.water) * mult
+            water_rads(self, w.water) * mult
         });
         // The player's tweak: power armour keeps the world's radiation off [design: docs/design/tweaks.md].
         let markers = if self.tweaks.power_armor_blocks_radiation && self.wears_power_armor(FormId::PLAYER_REF) { 0.0 } else { markers };

@@ -217,6 +217,43 @@ pub struct PerkDef {
     pub min_level: u8,
     pub ranks: u8,
     pub playable: bool,
+    /// What 0.4's `define-perk-v04` adds; `None` from 0.2's `define-perk`.
+    pub extras: Option<PerkExtras>,
+}
+
+/// A registered perk's picture, requirements and "only in co-op" (`content-v04`).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct PerkExtras {
+    /// A `.dds` under the game's `textures\` folder; `None` keeps a cloned perk's.
+    pub icon: Option<String>,
+    /// (actor value code, least permanent value), all of which must hold.
+    pub requirements: Vec<(u16, f32)>,
+    pub coop_only: bool,
+}
+
+/// The most requirements one registered perk may have.
+pub const MAX_PERK_REQUIREMENTS: usize = 8;
+/// The longest picture path of a registered perk, in bytes.
+pub const MAX_PERK_ICON_BYTES: usize = 260;
+/// Actor value codes run below this [documented: GECK wiki Stats List, 0 to 72;
+/// `fnv_script::table::AV_NAMES`].
+pub const PERK_REQUIREMENT_AV_END: u16 = 73;
+
+/// A registered perk's picture: a relative `.dds` path that stays inside the game's
+/// `textures\` folder (either slash, no drive, no `..`).
+pub fn validate_perk_icon(path: &str) -> Result<(), String> {
+    let ok = !path.is_empty()
+        && path.len() <= MAX_PERK_ICON_BYTES
+        && path.to_ascii_lowercase().ends_with(".dds")
+        && !path.starts_with(['\\', '/'])
+        && !path.contains(':')
+        && path.split(['\\', '/']).all(|part| !part.is_empty() && part != ".." && part != ".")
+        && path.chars().all(|c| !c.is_control());
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("perk icon {path:?} must be a relative .dds path under textures of at most {MAX_PERK_ICON_BYTES} bytes"))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -631,6 +668,22 @@ pub fn validate_runtime_form_spec(spec: &RuntimeFormSpec) -> Result<(), String> 
             if d.ranks == 0 {
                 return Err("perk ranks must be >= 1".to_string());
             }
+            if let Some(extras) = &d.extras {
+                if let Some(icon) = &extras.icon {
+                    validate_perk_icon(icon)?;
+                }
+                if extras.requirements.len() > MAX_PERK_REQUIREMENTS {
+                    return Err(format!("perk requirements exceed {MAX_PERK_REQUIREMENTS}"));
+                }
+                for &(code, least) in &extras.requirements {
+                    if code >= PERK_REQUIREMENT_AV_END {
+                        return Err(format!("perk requirement names actor value {code}; the codes end at {}", PERK_REQUIREMENT_AV_END - 1));
+                    }
+                    if !least.is_finite() || !(0.0..=1000.0).contains(&least) {
+                        return Err(format!("perk requirement at-least {least} is outside 0 to 1000"));
+                    }
+                }
+            }
         }
         RuntimeFormSpec::Faction(d) => {
             if d.relations.len() > MAX_FACTION_RELATIONS {
@@ -940,6 +993,32 @@ pub enum Phase2cCommand {
         actor: u32,
         enabled: bool,
     },
+    /// `actor-control-v04.set-held-down` (#7405): the owner holds `actor` down, or lets
+    /// it go. The bridge sets it, so that a mod's holds end with the mod.
+    SetHeldDown {
+        owner: OwnerScope,
+        actor: u32,
+        held: bool,
+    },
+    /// `split-premades-v04` (#9735): a premade character for split screen's player 2.
+    RegisterPremade {
+        owner: OwnerScope,
+        premade: fnv_game::split_premade::Premade,
+    },
+    /// `second-action-v04` (#9732): the owner's one claim of a second action on a
+    /// reference, or `None` to take it back.
+    SetSecondAction {
+        owner: OwnerScope,
+        load_ordinal: usize,
+        claim: Option<SecondActionClaim>,
+    },
+    /// `coop-revive-v04.set-revive-item` (#9740): this player's co-op revives use
+    /// `item` in place of the engine's choice; `None` takes the owner's claim back.
+    SetReviveItem {
+        owner: OwnerScope,
+        load_ordinal: usize,
+        item: Option<u32>,
+    },
     SetAggressionLayer {
         owner: OwnerScope,
         load_ordinal: usize,
@@ -1001,6 +1080,57 @@ pub enum Phase2cAction {
     Scope(ScopeEvent),
 }
 
+/// A mod's second action on a reference (`second-action-v04`, #9732).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecondActionClaim {
+    pub target: u32,
+    /// The second action's word, as the prompt shows it.
+    pub word: String,
+    /// What the prompt calls the object's own action meanwhile; `None`: as it is.
+    pub activate_word: Option<String>,
+}
+
+/// The most actors one mod may hold down at once (`actor-control-v04.set-held-down`).
+pub const MAX_HELD_DOWN_PER_MOD: usize = 32;
+
+/// The longest word of a second action, in bytes.
+pub const MAX_SECOND_ACTION_WORD_BYTES: usize = 48;
+
+/// A prompt word a mod gives: not empty, short, one line.
+pub fn validate_prompt_word(word: &str, what: &str) -> Result<(), String> {
+    if word.trim().is_empty() || word.len() > MAX_SECOND_ACTION_WORD_BYTES || word.chars().any(char::is_control) {
+        return Err(format!("{what} must be 1 to {MAX_SECOND_ACTION_WORD_BYTES} bytes on one line"));
+    }
+    Ok(())
+}
+
+/// What a co-op revive tells the mods (`coop-revive-v04`, #9740). No mod owns one:
+/// every mod subscribed to its kind gets it (`Host::dispatch_coop_revive_event`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoopReviveEvent {
+    /// Another co-op player went down, as this game sees it.
+    PlayerDowned { peer_id: u32 },
+    /// Another co-op player got up.
+    PlayerUp { peer_id: u32 },
+    /// On the reviver's game: the downed player's game took the revive and `item` was
+    /// used.
+    ReviveGiven { target_peer: u32, item: u32 },
+    /// On the revived player's game, as the player gets up.
+    Revived { by_peer: u32 },
+}
+
+impl CoopReviveEvent {
+    /// The kind's bit in a mod's subscription mask.
+    pub const fn bit(&self) -> u32 {
+        match self {
+            Self::PlayerDowned { .. } => 1 << 0,
+            Self::PlayerUp { .. } => 1 << 1,
+            Self::ReviveGiven { .. } => 1 << 2,
+            Self::Revived { .. } => 1 << 3,
+        }
+    }
+}
+
 /// Engine bridge for Code Mods 0.2 Phase 2C.
 pub trait Phase2cHost: Send + Sync {
     /// Allocate or return the existing durable runtime FormID for `(mod_id, key)`.
@@ -1021,6 +1151,12 @@ pub trait Phase2cHost: Send + Sync {
 
     /// Deliver committed commands and scope events in exact chronological order.
     fn apply_actions(&self, actions: &[Phase2cAction]);
+
+    /// The co-op players who are down now, as this game sees them (`coop-net` peer
+    /// ids; `coop-revive-v04.downed-peers`).
+    fn coop_downed_peers(&self) -> Vec<u32> {
+        Vec::new()
+    }
 
     /// Drain transient handles that expired or failed asynchronously on the engine side.
     fn drain_finished_handles(&self) -> Vec<(OwnerScope, HandleToken)> {

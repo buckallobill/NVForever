@@ -159,6 +159,24 @@ impl MoveDir {
     }
 }
 
+/// The animation group of a jump going `dir`: the loop in the air, or (`land`) the
+/// landing after it [documented: GECK wiki AnimGroups, the names; observed: the clips'
+/// own names, actor-jumps.md].
+pub fn jump_group(land: bool, dir: MoveDir) -> &'static str {
+    match (land, dir) {
+        (false, MoveDir::None) => "JumpLoop",
+        (false, MoveDir::Forward) => "JumpLoopForward",
+        (false, MoveDir::Backward) => "JumpLoopBackward",
+        (false, MoveDir::Left) => "JumpLoopLeft",
+        (false, MoveDir::Right) => "JumpLoopRight",
+        (true, MoveDir::None) => "JumpLand",
+        (true, MoveDir::Forward) => "JumpLandForward",
+        (true, MoveDir::Backward) => "JumpLandBackward",
+        (true, MoveDir::Left) => "JumpLandLeft",
+        (true, MoveDir::Right) => "JumpLandRight",
+    }
+}
+
 /// One actor's body as the engine last told it.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AnimState {
@@ -170,6 +188,9 @@ pub struct AnimState {
     /// The movement group its body plays (`Idle`, `Forward`, `FastLeft`: the clip's
     /// sequence name, `fnv_actor::locomotion::Move::group`), for IsAnimPlaying.
     pub group: Option<&'static str>,
+    /// The jump group its body plays over that one: in the air ([`jump_group`]), then
+    /// landing; `None` on the ground.
+    pub jump: Option<&'static str>,
     /// The player only: aiming down a gun's sights (IsPlayerActionActive 9).
     pub iron_sights: bool,
     /// The player only: within [`THROW_ACTION_SECONDS`] of a throw's start
@@ -272,12 +293,21 @@ impl Game<'_> {
     /// SetOnReloadWeaponEventHandler; hypothesis: `ReloadOpen` -> `Reload` is one reload].
     /// Also fires JIP's `SetOnAnimActionEventHandler` (`animaction`) on entry into a new
     /// action and `SetOnPlayGroupEventHandler` (`playgroup`) on entry into a new named
-    /// locomotion group, after recording the snapshot so handlers querying `GetAnimAction`
+    /// locomotion or jump group, or when it begins to draw or put away its weapon (`Equip`,
+    /// `Unequip`), after recording the snapshot so handlers querying `GetAnimAction`
     /// or `IsAnimPlaying` see the live state.
     pub fn set_anim_state(&mut self, actor: FormId, mut s: AnimState) {
         let prev = self.senses.anim.get(&actor);
         let prev_action = prev.and_then(|p| p.action);
         let prev_group = prev.and_then(|p| p.group);
+        let prev_jump = prev.and_then(|p| p.jump);
+        let new_here = prev.is_none();
+        // A landing is one clip played once: turning while it plays starts no other.
+        let lands = |j: Option<&str>| j.is_some_and(|j| j.starts_with("JumpLand"));
+        if lands(prev_jump) && lands(s.jump) {
+            s.jump = prev_jump;
+        }
+        let next_jump = s.jump;
         let was_reloading = is_reload_action(prev_action);
         let next_action = s.action;
         let next_group = s.group;
@@ -314,11 +344,27 @@ impl Game<'_> {
                 }
                 self.fire_anim_action(actor, action.code());
             }
+            // Not one under way as the actor comes into view, as for the clips above.
+            self.play_group_began(actor, match next_action.filter(|_| !new_here) {
+                Some(AnimAction::Equip) => Some("Equip"),
+                Some(AnimAction::Unequip) => Some("Unequip"),
+                _ => None,
+            });
         }
         if next_group != prev_group {
-            if let Some(code) = next_group.and_then(|name| self.anim_group_code(name)) {
-                self.fire_play_group(actor, code);
-            }
+            self.play_group_began(actor, next_group);
+        }
+        // One jump, one event: turning in the air goes on in the same loop [design].
+        let turned = matches!((prev_jump, next_jump), (Some(a), Some(b)) if !lands(Some(a)) && !lands(Some(b)));
+        if next_jump != prev_jump && !turned && !new_here {
+            self.play_group_began(actor, next_jump);
+        }
+    }
+
+    /// `actor` began to play the group spelt `name`, if any.
+    fn play_group_began(&mut self, actor: FormId, name: Option<&str>) {
+        if let Some(code) = name.and_then(|name| self.anim_group_code(name)) {
+            self.fire_play_group(actor, code);
         }
     }
 

@@ -55,6 +55,9 @@
 //! - **Weapon weight** ([`heft`], its own switch, off by default): a heavier weapon's
 //!   springs are slower and its sway larger, up to half as much again.
 //!
+//! With Weapon Inertia off none of the above runs, and [`PlainBob`] bobs the arms with the
+//! footsteps where the movement clips leave them still (#9603).
+//!
 //! The pose turns and moves `Bip01 Translate` (the node above the arms, under `Bip01
 //! Looking`) about the eye, in the view's own frame, so the camera node (`Camera1st`,
 //! beside it under `Bip01 Looking`) and the view stay where they were.
@@ -155,6 +158,94 @@ impl StridePhase {
         self.phase
     }
 }
+
+/// The node above the first-person arms, which the `1hp` and `1hm` movement clips bob
+/// [observed: animation.md §9.5].
+pub const ARMS_NODE: &str = "Bip01 Translate";
+/// The plain bob's size, from side to side and from top to bottom (units), walking and
+/// running: the pistol's, so with Weapon Inertia off a rifle bobs as far as a pistol does.
+/// [observed: the right hand against `Camera1st` in a motion trace of the 9mm Pistol's
+/// `1hpforward.kf` and `1hpfastforward.kf`, #4682's table: 0.895 / 0.427 walking, 0.579 /
+/// 0.802 running; design: using it for the other weapons, whose size in the original is not
+/// measured (observer check 9603-rifle-bob-size)].
+const PLAIN_WALK: Vec2 = Vec2::new(0.90, 0.43);
+const PLAIN_RUN: Vec2 = Vec2::new(0.58, 0.80);
+/// The walking ground speed (units/s) at which the plain bob is the walk's in full; slower it
+/// is smaller, faster it goes over to the run's at [`FULL_BOB_SPEED`] [observed: the player's
+/// walk, 86.8 units/s, physics.md §6.3].
+const PLAIN_WALK_SPEED: f32 = 85.0;
+/// The plain bob comes, goes and changes size over this long (seconds, 95%): about the
+/// movement clips' own fade, so it goes over to and from a clip's bob with the clip [design].
+const PLAIN_FADE_SECONDS: f32 = 0.2;
+
+/// Slower than this (units/s) is standing: the player's smoothed speed only nears 0 [design].
+const PLAIN_STILL_SPEED: f32 = 1.0;
+
+/// What the plain bob reads each frame.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlainInput {
+    pub dt: f32,
+    /// The ground speed (units/s) and the stride's phase ([`StridePhase`]).
+    pub speed: f32,
+    pub phase: f32,
+    pub sights: bool,
+    pub sneaking: bool,
+    /// Off the ground or swimming: no footsteps.
+    pub off_feet: bool,
+    /// Whether the movement clips playing move the arms by themselves; `None` with none
+    /// playing (the last answer holds).
+    pub clips_bob: Option<bool>,
+    /// Weapon Inertia is off and the arms are the player's own to move.
+    pub on: bool,
+}
+
+/// The arms' bob with Weapon Inertia off (#9603) [design: the owner, 2026-12-22: two-handed
+/// guns still bob while walking with the row off]: a dip at each footfall and a swing to
+/// each side a stride, where the movement clips leave the arms still (a two-handed weapon and
+/// raised fists on the `mt` clips). A clip that bobs them itself (`1hp`, `1hm`) keeps this one
+/// out, so nothing bobs twice. It has none of the row's lag, dips, tilt or weight: standing
+/// still, turning and in the air the arms are the clips'. In the original every weapon bobs,
+/// one dip a footstep [observed: animation.md §9.5].
+#[derive(Debug, Clone, Default)]
+pub struct PlainBob {
+    clips_bob: bool,
+    /// The swing's and the dip's size now (units, half the way from end to end).
+    size: [Spring; 2],
+    /// The deepest dip and the widest swing shown since the start (for the exit summary).
+    pub peak: Vec2,
+}
+
+impl PlainBob {
+    pub fn update(&mut self, i: PlainInput) -> SwayPose {
+        self.clips_bob = i.clips_bob.unwrap_or(self.clips_bob);
+        let asked = i.on && !self.clips_bob && !i.off_feet && i.speed.is_finite() && i.speed > PLAIN_STILL_SPEED;
+        let size = if asked {
+            let run = ((i.speed - PLAIN_WALK_SPEED) / (FULL_BOB_SPEED - PLAIN_WALK_SPEED)).clamp(0.0, 1.0);
+            let share = if i.sights { SIGHTS_BOB } else { 1.0 } * if i.sneaking { SNEAK_BOB } else { 1.0 };
+            PLAIN_WALK.lerp(PLAIN_RUN, run) * 0.5 * (i.speed / PLAIN_WALK_SPEED).clamp(0.0, 1.0) * share
+        } else {
+            Vec2::ZERO
+        };
+        let omega = omega_for(PLAIN_FADE_SECONDS);
+        for (s, to) in self.size.iter_mut().zip([size.x, size.y]) {
+            s.step(to, omega, i.dt.max(0.0));
+            // Faded out it ends at nothing: the arms are then the clips' own exactly.
+            if to == 0.0 {
+                s.snap(0.0, GAIN_FLOOR, 10.0 * GAIN_FLOOR);
+            }
+        }
+        let size = Vec2::new(self.size[0].value, self.size[1].value);
+        if size == Vec2::ZERO {
+            return SwayPose::NONE;
+        }
+        // The row's own beat: lowest at each footfall, to a side between them.
+        let a = std::f32::consts::TAU * (i.phase - FOOTFALL_PHASE);
+        let offset = Vec3::new(size.x * a.sin(), 0.0, -size.y * (2.0 * a).cos());
+        self.peak = self.peak.max(Vec2::new(offset.x.abs(), -offset.z));
+        SwayPose { rotation: Quat::IDENTITY, offset }
+    }
+}
+
 /// Movement lag: the hand's spring rate (1/s; 10 until the owner's fourth playtest, "when
 /// moving side to side … the gun slides to the sides too quick"), the most offset it
 /// shows for a sudden change of velocity, units per unit/s, and the most offset at all.
@@ -737,6 +828,105 @@ mod tests {
         }
         let (lo, hi) = still.iter().fold((f32::MAX, f32::MIN), |(a, b), &z| (a.min(z), b.max(z)));
         assert!(hi - lo < 0.05, "a frozen phase glides: {lo}..{hi}");
+    }
+
+    fn plain(speed: f32, phase: f32) -> PlainInput {
+        PlainInput { dt: 1.0 / 60.0, speed, phase, clips_bob: Some(false), on: true, ..PlainInput::default() }
+    }
+
+    /// The range (side, up and down) and the dips counted over `seconds` at `per_second`
+    /// cycles, once the bob has settled.
+    fn plain_run(b: &mut PlainBob, i: PlainInput, per_second: f32, seconds: f32) -> (Vec2, usize) {
+        let (mut lo, mut hi, mut z) = (Vec2::MAX, Vec2::MIN, Vec::new());
+        for f in 0..(60.0 * (seconds + 1.0)) as usize {
+            let o = b.update(PlainInput { phase: (f as f32 / 60.0 * per_second).fract(), ..i }).offset;
+            if f >= 60 {
+                (lo, hi) = (lo.min(Vec2::new(o.x, o.z)), hi.max(Vec2::new(o.x, o.z)));
+                z.push(o.z);
+            }
+        }
+        (hi - lo, z.windows(3).filter(|w| w[1] < w[0] && w[1] <= w[2]).count())
+    }
+
+    #[test]
+    fn the_plain_bob_dips_once_a_footstep_as_far_as_the_pistols_clips() {
+        // #9603: two footfalls a cycle, ten cycles.
+        let (walk, dips) = plain_run(&mut PlainBob::default(), plain(86.8, 0.0), 1.0, 10.0);
+        assert_eq!(dips, 20, "walking");
+        assert!((walk - PLAIN_WALK).abs().max_element() < 0.03, "{walk}");
+        let (run, dips) = plain_run(&mut PlainBob::default(), plain(344.0, 0.0), 1.25, 8.0);
+        assert_eq!(dips, 20, "running");
+        assert!((run - PLAIN_RUN).abs().max_element() < 0.03, "{run}");
+        // Lowest at the footfall, as with the row on.
+        let mut b = PlainBob::default();
+        let at = |b: &mut PlainBob, phase: f32| (0..60).map(|_| b.update(plain(300.0, phase)).offset.z).last().unwrap();
+        assert!(at(&mut b, FOOTFALL_PHASE) < -0.39 && at(&mut b, FOOTFALL_PHASE + 0.25) > 0.39);
+    }
+
+    #[test]
+    fn the_plain_bob_keeps_out_where_it_does_not_belong() {
+        // Weapon Inertia on, a clip with a bob of its own, standing still, off the feet: not
+        // the slightest move, from the first frame on.
+        let i = plain(300.0, 0.0);
+        for (why, i) in [
+            ("the row on", PlainInput { on: false, ..i }),
+            ("the pistol's clips", PlainInput { clips_bob: Some(true), ..i }),
+            ("standing", PlainInput { speed: 0.0, ..i }),
+            ("all but standing", PlainInput { speed: 0.01, ..i }),
+            ("in the air", PlainInput { off_feet: true, ..i }),
+        ] {
+            let mut b = PlainBob::default();
+            for f in 0..240 {
+                assert_eq!(b.update(PlainInput { phase: (f as f32 / 48.0).fract(), ..i }), SwayPose::NONE, "{why}, frame {f}");
+            }
+            // Coming to it while bobbing: gone in half a second, without a jump, and exactly.
+            let mut b = PlainBob::default();
+            let mut last = Vec3::ZERO;
+            for f in 0..240 {
+                let phase = (f as f32 / 48.0).fract();
+                let p = b.update(PlainInput { phase, ..if f < 120 { plain(300.0, 0.0) } else { i } });
+                assert!(p.offset.distance(last) < 0.15, "{why}, frame {f}: {last} to {}", p.offset);
+                assert!(f < 160 || p == SwayPose::NONE, "{why}, frame {f}: {}", p.offset);
+                last = p.offset;
+            }
+        }
+    }
+
+    #[test]
+    fn after_a_stop_the_plain_bob_ends_at_nothing_though_the_speed_only_nears_it() {
+        // The ground speed the body reads eases down after a stop and stays a little above
+        // nothing for long; the arms are the clips' exactly well before that.
+        let mut b = PlainBob::default();
+        let mut speed = 86.8f32;
+        let mut last = SwayPose::NONE;
+        for f in 0..240 {
+            if f >= 60 {
+                speed *= 0.9;
+            }
+            last = b.update(PlainInput { phase: (f as f32 / 60.0).fract(), ..plain(speed, 0.0) });
+        }
+        assert!(speed > 0.0, "{speed}");
+        assert_eq!(last, SwayPose::NONE);
+    }
+
+    #[test]
+    fn the_plain_bob_is_calmer_down_the_sights_and_sneaking() {
+        let size = |i: PlainInput| plain_run(&mut PlainBob::default(), i, 1.0, 2.0).0;
+        let full = size(plain(86.8, 0.0));
+        let near = |a: Vec2, b: Vec2| (a - b).abs().max_element() < 0.01;
+        assert!(near(size(PlainInput { sights: true, ..plain(86.8, 0.0) }), full * SIGHTS_BOB));
+        assert!(near(size(PlainInput { sneaking: true, ..plain(86.8, 0.0) }), full * SNEAK_BOB));
+    }
+
+    #[test]
+    fn with_no_movement_clip_playing_the_plain_bob_keeps_its_last_answer() {
+        // The frame a jump's clip hands back to the pistol's run has no movement clip.
+        let mut b = PlainBob::default();
+        b.update(PlainInput { clips_bob: Some(true), ..plain(300.0, 0.0) });
+        assert_eq!(b.update(PlainInput { clips_bob: None, ..plain(300.0, 0.0) }), SwayPose::NONE);
+        // A rig that never finds one bobs (#7866).
+        let mut b = PlainBob::default();
+        assert_ne!(b.update(PlainInput { clips_bob: None, ..plain(300.0, 0.0) }), SwayPose::NONE);
     }
 
     #[test]

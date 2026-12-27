@@ -627,7 +627,13 @@ fn sync_world_builder_visuals(
                     }
                 }
             } else {
-                commands.spawn((Transform::IDENTITY, Visibility::Visible)).id()
+                commands
+                    .spawn((
+                        Transform::IDENTITY,
+                        Visibility::Visible,
+                        crate::place_layers::InCurrentPlace,
+                    ))
+                    .id()
             };
 
             // Play looping package-confined `ambient_audio` if configured on the interior cell.
@@ -900,6 +906,7 @@ fn sync_terrain_sculpt_patches(
                 MeshMaterial3d(mat),
                 Transform::IDENTITY,
                 Visibility::Visible,
+                crate::place_layers::InCurrentPlace,
             ))
             .id();
         state.spawned_sculpt_roots.push(entity);
@@ -1254,6 +1261,7 @@ fn sync_world_v04_streaming_and_lighting(
                         Mesh3d(mesh_h),
                         MeshMaterial3d(mat_h),
                         Transform::IDENTITY,
+                        crate::place_layers::InCurrentPlace,
                     ))
                     .id();
                 let collider_id = if spec.register_collision {
@@ -1303,6 +1311,7 @@ fn sync_world_v04_streaming_and_lighting(
                         Name::new(format!("codemod_v04_static_batch:{}", spec.key)),
                         Transform::IDENTITY,
                         Visibility::Visible,
+                        crate::place_layers::InCurrentPlace,
                     ))
                     .id();
                 let mut sum = [0.0f32; 3];

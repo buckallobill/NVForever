@@ -2,9 +2,10 @@
 //! (`docs/spec-notes/base-object-swapper.md`).
 //!
 //! Discovers and compiles data-driven base-object swap rules (`[Forms]`, `[References]`,
-//! headerless files, `0xHEX~Plugin.esm` and `EditorID` specifiers, comma-separated swap
-//! target lists, `NONE` filter placeholders, and `chanceS` / `chanceR` rolls) against the
-//! active [`LoadOrder`].
+//! sections limited to one cell (`[Forms|CellEditorID]`), headerless files,
+//! `0xHEX~Plugin.esm` and `EditorID` specifiers, comma-separated swap target lists,
+//! `posA` / `rot` / `scale` transforms, and `chanceS` / `chanceR` rolls) against the active
+//! [`LoadOrder`].
 //!
 //! When no swap files exist or no valid rules are compiled, [`BosTable::is_empty`] is
 //! `true` and [`BosTable::resolve`] returns the original base FormID immediately without
@@ -12,6 +13,7 @@
 
 use fnv_esm::LoadOrder;
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 /// Default session seed for `chanceR(...)` rolls [design].
@@ -32,6 +34,27 @@ pub enum Chance {
     Random(f32),
 }
 
+/// Where a rule puts the swapped object, parsed from the optional third column. `None`
+/// keeps the reference's own value.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Transform {
+    /// `posA(x,y,z)`: the position itself, not an offset from the reference's own.
+    pub position: Option<[f32; 3]>,
+    /// `rot(x,y,z)`: the rotation itself, in degrees in the file, in radians here (as
+    /// [`crate::placed::Placement::rotation`]).
+    pub rotation: Option<[f32; 3]>,
+    /// `scale(s)`: the scale itself `[hypothesis]`: every reference the installed packs
+    /// scale has scale 1, so a factor on its own scale would look the same.
+    pub scale: Option<f32>,
+}
+
+/// The swap a rule makes of one placed reference.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Swap {
+    pub base: u32,
+    pub transform: Transform,
+}
+
 /// One compiled swap rule targeting either a specific reference (`[References]`) or a
 /// base form (`[Forms]`).
 #[derive(Debug, Clone, PartialEq)]
@@ -40,9 +63,54 @@ pub struct SwapRule {
     /// comma-separated variant lists).
     pub targets: Vec<u32>,
     pub chance: Chance,
+    pub transform: Transform,
+    /// The cell a conditional section (`[Forms|CellEditorID]`) limits the rule to.
+    pub cell: Option<u32>,
     /// Monotonic index within the bucket so stacked rules for the same form receive
     /// independent hash streams.
     pub rule_index: u32,
+}
+
+/// Why a line, or one transform of a line, was not used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SkipReason {
+    MissingPlugin,
+    UnknownForm,
+    UnsupportedSection,
+    UnsupportedFilter,
+    Malformed,
+    /// The swap is made without this transform: the line itself is not skipped.
+    UnknownTransform,
+}
+
+impl fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            SkipReason::MissingPlugin => "skipped, plugin not loaded",
+            SkipReason::UnknownForm => "skipped, form not in the load order",
+            SkipReason::UnsupportedSection => "skipped, section not supported",
+            SkipReason::UnsupportedFilter => "skipped, third column not supported",
+            SkipReason::Malformed => "skipped, malformed",
+            SkipReason::UnknownTransform => "swapped without an unknown transform",
+        })
+    }
+}
+
+/// The lines of one file that [`SkipReason`] applies to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkipNote {
+    pub file: String,
+    pub reason: SkipReason,
+    pub count: usize,
+    /// The first such line's number (from 1) and text.
+    pub first_line: usize,
+    pub first_text: String,
+}
+
+impl fmt::Display for SkipNote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {} line(s) {} (first: line {}, `{}`)", self.file, self.count, self.reason, self.first_line, self.first_text)
+    }
 }
 
 /// Load statistics returned by [`BosTable::report`] for concise startup logging and tests.
@@ -56,6 +124,8 @@ pub struct BosLoadReport {
     pub skipped_unsupported_section: usize,
     pub skipped_unsupported_filter: usize,
     pub skipped_malformed: usize,
+    /// The same skips by file and reason, with the unknown transforms, in file order.
+    pub notes: Vec<SkipNote>,
 }
 
 impl BosLoadReport {
@@ -69,6 +139,24 @@ impl BosLoadReport {
             + self.skipped_unsupported_section
             + self.skipped_unsupported_filter
             + self.skipped_malformed
+    }
+
+    /// Count `line` (number, text) of `file` under `reason`.
+    fn note(&mut self, file: &str, reason: SkipReason, line: (usize, &str)) {
+        match reason {
+            SkipReason::MissingPlugin => self.skipped_missing_plugin += 1,
+            SkipReason::UnknownForm => self.skipped_unknown_form += 1,
+            SkipReason::UnsupportedSection => self.skipped_unsupported_section += 1,
+            SkipReason::UnsupportedFilter => self.skipped_unsupported_filter += 1,
+            SkipReason::Malformed => self.skipped_malformed += 1,
+            SkipReason::UnknownTransform => {}
+        }
+        // A file's notes are the last ones, at most one per reason.
+        if let Some(n) = self.notes.iter_mut().rev().take_while(|n| n.file == file).find(|n| n.reason == reason) {
+            n.count += 1;
+        } else {
+            self.notes.push(SkipNote { file: file.to_string(), reason, count: 1, first_line: line.0, first_text: line.1.to_string() });
+        }
     }
 }
 
@@ -104,6 +192,16 @@ enum ResolveErr {
     MissingPlugin,
     UnknownForm,
     Malformed,
+}
+
+impl From<ResolveErr> for SkipReason {
+    fn from(e: ResolveErr) -> Self {
+        match e {
+            ResolveErr::MissingPlugin => SkipReason::MissingPlugin,
+            ResolveErr::UnknownForm => SkipReason::UnknownForm,
+            ResolveErr::Malformed => SkipReason::Malformed,
+        }
+    }
 }
 
 struct FormResolver<'a> {
@@ -167,6 +265,17 @@ impl<'a> FormResolver<'a> {
         // Bare EditorID lookup (case-insensitive).
         let key = spec.to_ascii_lowercase();
         self.edid_map().get(&key).copied().ok_or(ResolveErr::UnknownForm)
+    }
+
+    /// The cell a section's condition names; anything else it might name (a worldspace, a
+    /// region) is not supported.
+    fn resolve_cell(&mut self, raw_spec: &str) -> Result<u32, SkipReason> {
+        let fid = self.resolve(raw_spec)?;
+        let def = self.lo.index.get(&fid).and_then(|d| d.last());
+        match def.map(|d| self.lo.records[d.plugin as usize][d.ordinal as usize].header.sig) {
+            Some(sig) if &sig == b"CELL" => Ok(fid),
+            _ => Err(SkipReason::UnsupportedSection),
+        }
     }
 }
 
@@ -245,9 +354,60 @@ fn parse_chance_traits(raw: &str) -> Result<Chance, ()> {
     Ok(chance)
 }
 
-fn evaluate_rules(rules: &[SwapRule], ref_id: u32, random_seed: u64) -> Option<u32> {
+/// Split `raw` at the commas outside parentheses.
+fn split_calls(raw: &str) -> impl Iterator<Item = &str> {
+    let mut depth = 0i32;
+    raw.split(move |c| {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        c == ',' && depth == 0
+    })
+    .map(str::trim)
+    .filter(|t| !t.is_empty())
+}
+
+/// The third column: `NONE`, or `name(numbers)` calls separated by commas. Returns the
+/// transform and whether some call in it is not known (it is left out).
+fn parse_transform(raw: &str) -> Result<(Transform, bool), SkipReason> {
+    let mut t = Transform::default();
+    let mut unknown = false;
+    for call in split_calls(raw).filter(|c| !c.eq_ignore_ascii_case("NONE")) {
+        let Some((name, rest)) = call.split_once('(') else { return Err(SkipReason::UnsupportedFilter) };
+        let args = rest.strip_suffix(')').ok_or(SkipReason::Malformed)?;
+        let name = name.trim();
+        let numbers = || -> Result<Vec<f32>, SkipReason> {
+            args.split(',')
+                .map(|a| a.trim().parse::<f32>().ok().filter(|v| v.is_finite()).ok_or(SkipReason::Malformed))
+                .collect()
+        };
+        let triple = || <[f32; 3]>::try_from(numbers()?).map_err(|_| SkipReason::Malformed);
+        if name.eq_ignore_ascii_case("posA") {
+            t.position = Some(triple()?);
+        } else if name.eq_ignore_ascii_case("rot") {
+            t.rotation = Some(triple()?.map(f32::to_radians));
+        } else if name.eq_ignore_ascii_case("scale") {
+            match numbers()?[..] {
+                [s] if s > 0.0 => t.scale = Some(s),
+                _ => return Err(SkipReason::Malformed),
+            }
+        } else {
+            unknown = true;
+        }
+    }
+    Ok((t, unknown))
+}
+
+/// The last rule that fires. `in_cell` says whether the reference is in a cell; only rules
+/// of a conditional section ask.
+fn evaluate_rules(rules: &[SwapRule], ref_id: u32, random_seed: u64, in_cell: &impl Fn(u32) -> bool) -> Option<Swap> {
     let mut chosen = None;
     for rule in rules {
+        if rule.cell.is_some_and(|c| !in_cell(c)) {
+            continue;
+        }
         let key = ((ref_id as u64) << 32) | (rule.rule_index as u64);
         let fires = match rule.chance {
             Chance::Always => true,
@@ -283,7 +443,7 @@ fn evaluate_rules(rules: &[SwapRule], ref_id: u32, random_seed: u64) -> Option<u
             let idx = (splitmix64(key ^ salt) as usize) % rule.targets.len();
             rule.targets[idx]
         };
-        chosen = Some(target);
+        chosen = Some(Swap { base: target, transform: rule.transform });
     }
     chosen
 }
@@ -311,29 +471,25 @@ impl BosTable {
         self.random_seed
     }
 
-    /// Resolve the effective base FormID for placed reference `ref_id` whose authored base
-    /// is `orig_base`.
+    /// The swap of placed reference `ref_id` whose authored base is `orig_base`, if a rule
+    /// makes one; `in_cell` says whether the reference is in a given cell.
     ///
     /// Precedence:
-    /// 1. When empty, returns `orig_base` immediately with zero lookups `[design]`.
+    /// 1. When empty, returns `None` immediately with zero lookups `[design]`.
     /// 2. `[References]` rules matching `ref_id` win over `[Forms]` rules `[hypothesis]`.
     /// 3. `[Forms]` rules matching `orig_base` run in deterministic file/line order `[hypothesis]`.
     #[inline]
-    pub fn resolve(&self, ref_id: u32, orig_base: u32) -> u32 {
+    pub fn swap(&self, ref_id: u32, orig_base: u32, in_cell: impl Fn(u32) -> bool) -> Option<Swap> {
         if self.is_empty() {
-            return orig_base;
+            return None;
         }
-        if let Some(rules) = self.by_ref.get(&ref_id) {
-            if let Some(swapped) = evaluate_rules(rules, ref_id, self.random_seed) {
-                return swapped;
-            }
-        }
-        if let Some(rules) = self.by_form.get(&orig_base) {
-            if let Some(swapped) = evaluate_rules(rules, ref_id, self.random_seed) {
-                return swapped;
-            }
-        }
-        orig_base
+        let fired = |rules: Option<&Vec<SwapRule>>| evaluate_rules(rules?, ref_id, self.random_seed, &in_cell);
+        fired(self.by_ref.get(&ref_id)).or_else(|| fired(self.by_form.get(&orig_base)))
+    }
+
+    /// The base FormID [`Self::swap`] gives a reference that is in no cell a rule names.
+    pub fn resolve(&self, ref_id: u32, orig_base: u32) -> u32 {
+        self.swap(ref_id, orig_base, |_| false).map_or(orig_base, |s| s.base)
     }
 
     /// Parse and compile `(source_name, ini_text)` pairs against `lo` in deterministic
@@ -351,18 +507,25 @@ impl BosTable {
         let mut table = BosTable::default();
         let mut resolver = FormResolver::new(lo);
 
-        for (_name, text) in items {
+        for (name, text) in items {
             table.report.files_loaded += 1;
+            let file = name.rsplit(['\\', '/']).next().unwrap_or(name);
             let text = text.strip_prefix('\u{feff}').unwrap_or(text);
             let mut section = Section::Forms; // Headerless files default to [Forms].
+            // The section's cell condition, or why its lines can't be used.
+            let mut condition: Result<Option<u32>, SkipReason> = Ok(None);
 
-            for raw_line in text.lines() {
+            for (n, raw_line) in text.lines().enumerate() {
                 let line = raw_line.split(';').next().unwrap_or("").trim();
                 if line.is_empty() {
                     continue;
                 }
                 if line.starts_with('[') && line.ends_with(']') {
-                    let header = line[1..line.len() - 1].trim();
+                    let (header, cell) = match line[1..line.len() - 1].split_once('|') {
+                        Some((h, c)) => (h.trim(), Some(c)),
+                        None => (line[1..line.len() - 1].trim(), None),
+                    };
+                    condition = cell.map(|c| resolver.resolve_cell(c)).transpose();
                     section = if header.eq_ignore_ascii_case("Forms") {
                         Section::Forms
                     } else if header.eq_ignore_ascii_case("References") {
@@ -372,27 +535,36 @@ impl BosTable {
                     };
                     continue;
                 }
+                let at = (n + 1, line);
                 if section == Section::Unsupported {
-                    table.report.skipped_unsupported_section += 1;
+                    table.report.note(file, SkipReason::UnsupportedSection, at);
                     continue;
                 }
+                let cell = match condition {
+                    Ok(c) => c,
+                    Err(why) => {
+                        table.report.note(file, why, at);
+                        continue;
+                    }
+                };
 
                 let cols: Vec<&str> = line.split('|').map(str::trim).collect();
                 if cols.len() < 2 || cols.len() > 4 || cols[0].is_empty() || cols[1].is_empty() {
-                    table.report.skipped_malformed += 1;
+                    table.report.note(file, SkipReason::Malformed, at);
                     continue;
                 }
-                if let Some(&filters) = cols.get(2) {
-                    if !filters.is_empty() && !filters.eq_ignore_ascii_case("NONE") {
-                        table.report.skipped_unsupported_filter += 1;
+                let (transform, unknown_transform) = match parse_transform(cols.get(2).unwrap_or(&"")) {
+                    Ok(t) => t,
+                    Err(why) => {
+                        table.report.note(file, why, at);
                         continue;
                     }
-                }
+                };
                 let chance = match cols.get(3) {
                     Some(&traits) => match parse_chance_traits(traits) {
                         Ok(c) => c,
                         Err(()) => {
-                            table.report.skipped_malformed += 1;
+                            table.report.note(file, SkipReason::Malformed, at);
                             continue;
                         }
                     },
@@ -401,16 +573,8 @@ impl BosTable {
 
                 let orig = match resolver.resolve(cols[0]) {
                     Ok(fid) => fid,
-                    Err(ResolveErr::MissingPlugin) => {
-                        table.report.skipped_missing_plugin += 1;
-                        continue;
-                    }
-                    Err(ResolveErr::UnknownForm) => {
-                        table.report.skipped_unknown_form += 1;
-                        continue;
-                    }
-                    Err(ResolveErr::Malformed) => {
-                        table.report.skipped_malformed += 1;
+                    Err(e) => {
+                        table.report.note(file, e.into(), at);
                         continue;
                     }
                 };
@@ -427,14 +591,18 @@ impl BosTable {
                     }
                 }
                 if targets.is_empty() {
-                    if had_missing_plugin {
-                        table.report.skipped_missing_plugin += 1;
+                    let why = if had_missing_plugin {
+                        SkipReason::MissingPlugin
                     } else if had_unknown {
-                        table.report.skipped_unknown_form += 1;
+                        SkipReason::UnknownForm
                     } else {
-                        table.report.skipped_malformed += 1;
-                    }
+                        SkipReason::Malformed
+                    };
+                    table.report.note(file, why, at);
                     continue;
+                }
+                if unknown_transform {
+                    table.report.note(file, SkipReason::UnknownTransform, at);
                 }
 
                 let bucket = match section {
@@ -449,7 +617,7 @@ impl BosTable {
                     Section::Unsupported => unreachable!(),
                 };
                 let rule_index = bucket.len() as u32;
-                bucket.push(SwapRule { targets, chance, rule_index });
+                bucket.push(SwapRule { targets, chance, transform, cell, rule_index });
             }
         }
 
@@ -689,6 +857,107 @@ OrigBarrel|SwapCrate|SomeCellFilter|NONE
         assert_eq!(table.resolve(0x0000_2003, 0x0000_1002), 0x0100_0802);
         // Untouched base form passes through unchanged.
         assert_eq!(table.resolve(0x0000_2004, 0x0000_1003), 0x0000_1003);
+    }
+
+    #[test]
+    fn a_conditional_section_applies_in_its_cell_only() {
+        let plugins = build_two_plugin_fixture();
+        let lo = LoadOrder::new(&plugins).unwrap();
+        let ini = "\
+[Forms]
+OrigBarrel|SwapBarrel
+[Forms|testroom]
+OrigBarrel|SwapCrate
+[References|0x000200~BaseMain.esm]
+0x002003~BaseMain.esm|SwapSpecialRef
+[Forms|NoSuchCell]
+OrigCar|SwapCarRed
+[Forms|OrigCar]
+OrigCar|SwapCarRed
+OrigCar|SwapCarBlue
+[Forms]
+OrigCar|SwapCarRed|NONE|chanceS(0)
+";
+        let table = BosTable::load_from_sources(&lo, [("baseobjectswapper\\cells.ini", ini)]);
+        let r = table.report();
+        assert_eq!((r.form_rules, r.reference_rules), (3, 1));
+        // A condition that names nothing, and one that names something other than a cell.
+        assert_eq!((r.skipped_unknown_form, r.skipped_unsupported_section), (1, 2));
+        let base = |r, b, cell: u32| table.swap(r, b, |c| c == cell).map(|s| s.base);
+        assert_eq!(base(0x2001, 0x1001, 0x200), Some(0x0100_0802));
+        assert_eq!(base(0x2001, 0x1001, 0x201), Some(0x0100_0801), "elsewhere the unconditional rule holds");
+        assert_eq!(base(0x2003, 0x1002, 0x200), Some(0x0100_0805));
+        assert_eq!(base(0x2003, 0x1002, 0x201), None);
+        assert_eq!(base(0x2004, 0x1003, 0x200), None);
+    }
+
+    /// A persistent reference is stored in its worldspace's persistent cell: a condition
+    /// names the exterior cell around it.
+    #[test]
+    fn a_persistent_reference_is_in_the_exterior_cell_around_it() {
+        let plugins = build_two_plugin_fixture();
+        let lo = LoadOrder::new(&plugins).unwrap();
+        let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+        let mut ix = crate::WorldIndex::build(&lo, &schema);
+        ix.apply_bos(BosTable::load_from_sources(&lo, [("p.ini", "[Forms|TestRoom]\nOrigBarrel|SwapBarrel\n")]));
+        const PERSISTENT: u32 = 0x300;
+        const WORLD: u32 = 0x400;
+        ix.refs.get_mut(&0x2001).unwrap().cell = PERSISTENT;
+        ix.cells.insert(PERSISTENT, crate::Cell { form_id: PERSISTENT, world: Some(WORLD), ..Default::default() });
+        let world = crate::Worldspace { persistent_cell: Some(PERSISTENT), grid: [((-1, 0), 0x200)].into(), ..Default::default() };
+        ix.worldspaces.insert(WORLD, world);
+        assert_eq!(ix.swap(0x2001, 0x1001, [-10.0, 10.0, 0.0]).map(|s| s.base), Some(0x0100_0801));
+        assert_eq!(ix.swap(0x2001, 0x1001, [10.0, 10.0, 0.0]), None);
+    }
+
+    #[test]
+    fn a_line_with_transforms_swaps_and_places() {
+        let plugins = build_two_plugin_fixture();
+        let lo = LoadOrder::new(&plugins).unwrap();
+        let swap = |third: &str| {
+            let ini = format!("OrigBarrel|SwapBarrel|{third}|chanceR(100)");
+            let table = BosTable::load_from_sources(&lo, [("t.ini", ini.as_str())]);
+            (table.swap(0x2001, 0x1001, |_| false), table.report().clone())
+        };
+        let (s, r) = swap("posA(-100.0, 250.5,30),scale(0.75),rot(0,90,180)");
+        let s = s.unwrap();
+        assert_eq!(s.base, 0x0100_0801);
+        assert_eq!(s.transform.position, Some([-100.0, 250.5, 30.0]));
+        assert_eq!(s.transform.rotation, Some([0.0, 90f32.to_radians(), 180f32.to_radians()]));
+        assert_eq!(s.transform.scale, Some(0.75));
+        assert!(r.notes.is_empty());
+
+        // Not named: the reference keeps its own.
+        assert_eq!(swap("scale(0.5)").0.unwrap().transform, Transform { scale: Some(0.5), ..Transform::default() });
+        assert_eq!(swap("NONE").0.unwrap().transform, Transform::default());
+
+        // An unknown transform is noted; the swap and the known ones hold.
+        let (s, r) = swap("wobble(1,2),scale(2)");
+        assert_eq!(s.unwrap().transform.scale, Some(2.0));
+        assert_eq!((r.total_skipped(), r.notes.len(), r.notes[0].reason), (0, 1, SkipReason::UnknownTransform));
+
+        for bad in ["scale(0)", "scale(big)", "scale(1", "rot(1,2)", "posA()", "scale(NaN)"] {
+            let (s, r) = swap(bad);
+            assert_eq!((s, r.skipped_malformed), (None, 1), "{bad}");
+        }
+    }
+
+    #[test]
+    fn notes_say_which_file_and_why() {
+        let plugins = build_two_plugin_fixture();
+        let lo = LoadOrder::new(&plugins).unwrap();
+        let a = "[Forms]\nNope1|SwapBarrel\nOrigCar|SwapCarRed|Somewhere\nNope2|SwapBarrel ; gone\n";
+        let table = BosTable::load_from_sources(&lo, [("baseobjectswapper\\b.ini", "Nope3|SwapBarrel"), ("baseobjectswapper\\a.ini", a)]);
+        let said: Vec<String> = table.report().notes.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            said,
+            [
+                "a.ini: 2 line(s) skipped, form not in the load order (first: line 2, `Nope1|SwapBarrel`)",
+                "a.ini: 1 line(s) skipped, third column not supported (first: line 3, `OrigCar|SwapCarRed|Somewhere`)",
+                "b.ini: 1 line(s) skipped, form not in the load order (first: line 1, `Nope3|SwapBarrel`)",
+            ]
+        );
+        assert_eq!(table.report().total_skipped(), 4);
     }
 
     #[test]

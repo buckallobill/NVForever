@@ -329,6 +329,38 @@ fn a_script_package_that_has_said_its_line_to_an_actor_is_over() {
     }
 }
 
+/// #8343, Orris's shape: a script gives an actor a Dialogue package that greets the player
+/// and whose end script asks for a new choice. It has its next package as soon as the
+/// conversation has closed; with no such call it stays for the hold, as before. The test
+/// plays the end script: EvaluatePackage in the frame the package is done.
+#[test]
+fn a_script_package_that_greeted_the_player_goes_when_its_end_script_asks() {
+    for asks in [true, false] {
+        let f = fixture();
+        let mut s = elder_sim(&f);
+        s.run(1.0);
+        call(&mut s, "AddScriptPackage", ELDER, &[ArgValue::Value(Value::Ref(P_DOCTOR_GREET))]);
+        for _ in 0..200 {
+            if s.game.dialogue_actor() == Some(ELDER) {
+                break;
+            }
+            s.run(0.25);
+        }
+        assert_eq!(s.game.dialogue_actor(), Some(ELDER), "{:?}", s.events());
+        assert_eq!(current(&s, ELDER), Some(P_DOCTOR_GREET));
+        s.game.end_dialogue();
+        for _ in 0..4 {
+            s.game.tick();
+            s.ai.update(&mut s.game, &s.nav, 0.25);
+            if asks && s.game.extra[&ELDER].package_goal_met_at == Some(s.game.time) {
+                call(&mut s, "EvaluatePackage", ELDER, &[]);
+            }
+        }
+        assert_eq!(current(&s, ELDER) != Some(P_DOCTOR_GREET), asks, "{:?}", s.game.extra[&ELDER]);
+        assert_eq!(s.game.extra[&ELDER].script_package.is_none(), asks);
+    }
+}
+
 /// With a schedule duration still running the finished script package stays, as any does.
 #[test]
 fn a_script_talk_package_with_time_left_stays() {
@@ -409,4 +441,108 @@ fn a_target_off_the_navmesh_is_talked_to_from_the_ways_end() {
     s.ai.agents.remove(&DOCTOR);
     run_stuck(&mut s, 40.0, false);
     assert!(s.events().iter().any(|e| matches!(e, AiEvent::Talk { away, .. } if *away > 300.0)), "{:?}", s.events());
+}
+
+// ---- a talk had with the player, and its actor moved (#10009) ----------------------------
+
+const STANDER: FormId = FormId(R_STAND);
+
+/// An actor a script gave a Dialogue package to the player, its talk just over: the package
+/// is done and stays current for [`fnv_game::ai::FINISHED_SCRIPT_PACKAGE_HOLD`].
+fn talked_by_script(f: &Fixture) -> Sim<'_> {
+    let mut s = sim(f, R_STAND, [300.0, 100.0, 0.0]);
+    s.run(1.0);
+    call(&mut s, "AddScriptPackage", STANDER, &[ArgValue::Value(Value::Ref(P_DOCTOR_GREET))]);
+    assert!(run_until(&mut s, 60.0, |s| s.agent(R_STAND).talk == Some(Talking::Done)), "{:?}", s.events());
+    assert_eq!((s.talks(), current(&s, STANDER)), (1, Some(P_DOCTOR_GREET)));
+    s
+}
+
+/// Into another room with the player, as through a door: the engine puts both there and
+/// tells the AI.
+fn through_a_door(s: &mut Sim) {
+    const NEXT_ROOM: u32 = 0x9999;
+    s.game.set_actor_place(FormId(PLAYER), Some(FormId(NEXT_ROOM)), [300.0, 100.0, 0.0], 0.0).unwrap();
+    s.game.set_actor_place(STANDER, Some(FormId(NEXT_ROOM)), [350.0, 100.0, 0.0], 0.0).unwrap();
+    s.ai.relocate(&mut s.game, STANDER);
+}
+
+/// No second talk, and the package goes when its hold is over.
+fn no_second_talk(s: &mut Sim) {
+    s.run(2.0);
+    assert_eq!(s.agent(R_STAND).talk, Some(Talking::Done), "{:?}", s.events());
+    assert!(run_until(s, 60.0, |s| current(s, STANDER) != Some(P_DOCTOR_GREET)), "the hold is over: {:?}", s.events());
+    s.run(5.0);
+    assert_eq!(s.talks(), 1, "{:?}", s.events());
+}
+
+/// ED-E's case (#10009): each door inside the hold began the package, and its talk, afresh.
+#[test]
+fn a_script_talk_that_was_had_is_not_had_again_after_a_door() {
+    let f = fixture();
+    let mut s = talked_by_script(&f);
+    through_a_door(&mut s);
+    s.run(1.0);
+    through_a_door(&mut s);
+    no_second_talk(&mut s);
+}
+
+#[test]
+fn a_script_talk_that_was_had_is_not_had_again_after_a_moveto() {
+    let f = fixture();
+    let mut s = talked_by_script(&f);
+    s.game.run_source("StanderRef.MoveTo WaitMarker", Default::default()).unwrap();
+    assert_eq!(s.ai.moved_by_scripts(&mut s.game), vec![(STANDER, true)]);
+    no_second_talk(&mut s);
+}
+
+/// Moved in the very frame the talk ended, before the AI has seen that it did.
+#[test]
+fn a_talk_that_ends_as_its_actor_is_moved_is_over() {
+    let f = fixture();
+    let mut s = sim(&f, R_STAND, [300.0, 100.0, 0.0]);
+    s.run(1.0);
+    call(&mut s, "AddScriptPackage", STANDER, &[ArgValue::Value(Value::Ref(P_DOCTOR_GREET))]);
+    assert!(run_until(&mut s, 60.0, |s| s.agent(R_STAND).talk == Some(Talking::Speaking)), "{:?}", s.events());
+    s.game.end_dialogue();
+    through_a_door(&mut s);
+    no_second_talk(&mut s);
+}
+
+/// A restrained actor takes its packages up where it stands, by a way of its own.
+#[test]
+fn a_restrained_actors_talk_that_was_had_is_not_had_again_after_a_door() {
+    let f = fixture();
+    let mut s = talked_by_script(&f);
+    s.game.run_source("StanderRef.SetRestrained 1", Default::default()).unwrap();
+    through_a_door(&mut s);
+    no_second_talk(&mut s);
+}
+
+#[test]
+fn a_talk_that_was_had_is_not_had_again_after_a_load() {
+    let f = fixture();
+    let s = talked_by_script(&f);
+    let text = serde_json::to_string(&s.game.snapshot()).unwrap();
+    let progress = serde_json::to_string(&s.ai.progress()).unwrap();
+    let back: fnv_game::game::GameSnapshot = serde_json::from_str(&text).unwrap();
+    let world = World::restore(&f.forms, &f.refs, &back.sim).unwrap();
+    let game = fnv_extender::restore(&f.data, world, s.game.cfg, &back).unwrap();
+    let mut ai = Ai::new(AiConfig { walk_speed: 100.0, run_speed: 400.0, ..AiConfig::default() });
+    ai.add(&game, STANDER).unwrap();
+    ai.restore(serde_json::from_str(&progress).unwrap());
+    let mut s = Sim { game, ai, nav: nav() };
+    s.run(30.0);
+    assert_eq!((s.talks(), current(&s, STANDER)), (0, Some(P_STAND)), "{:?}", s.events());
+}
+
+/// What asks for the talk again still has it: ResetAI forgets the met goal, the move does not.
+#[test]
+fn a_reset_ai_after_a_door_has_the_talk_again() {
+    let f = fixture();
+    let mut s = talked_by_script(&f);
+    call(&mut s, "ResetAI", STANDER, &[]);
+    call(&mut s, "AddScriptPackage", STANDER, &[ArgValue::Value(Value::Ref(P_DOCTOR_GREET))]);
+    through_a_door(&mut s);
+    assert!(run_until(&mut s, 10.0, |s| s.talks() == 2), "{:?}", s.events());
 }

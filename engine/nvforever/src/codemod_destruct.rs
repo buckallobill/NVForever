@@ -17,6 +17,7 @@ use nvf_play::RefVisual;
 use std::collections::BTreeMap;
 
 #[derive(Component)]
+#[require(crate::place_layers::InCurrentPlace)]
 pub struct CodemodDebrisChunk {
     pub owner_mod_id: String,
     pub owner_generation: u64,
@@ -563,6 +564,7 @@ fn spawn_and_sync_destructibles(
         if let Some(prev) = state.replacements.remove(&handle_raw) {
             commands.entity(prev).despawn();
         }
+        let original = hidden.first().copied();
         if !hidden.is_empty() {
             state
                 .hidden_originals
@@ -603,6 +605,10 @@ fn spawn_and_sync_destructibles(
             None
         };
         if let Some(root) = spawned_root {
+            // Drawn where the original is, which may be the place staged behind a door.
+            if let Some(orig) = original {
+                commands.entity(root).insert(crate::place_layers::InPlaceOf::new(orig));
+            }
             commands.entity(root).insert(CodemodDestructReplacement {
                 owner_mod_id: swap.owner_mod_id,
                 owner_generation: swap.owner_generation,

@@ -355,6 +355,11 @@ pub struct Soft {
 /// and keep their advances, so the letters stand where they did and lines keep their
 /// widths. `None` when a glyph lies outside the texture or will not fit.
 pub fn soften(font: &Font, alpha: &[f32], w: usize, h: usize, sigma: f32, bend: impl Fn(f32) -> f32) -> Option<Soft> {
+    soften_dyn(font, alpha, w, h, sigma, &bend)
+}
+
+#[inline(never)]
+fn soften_dyn(font: &Font, alpha: &[f32], w: usize, h: usize, sigma: f32, bend: &dyn Fn(f32) -> f32) -> Option<Soft> {
     const ACROSS: usize = 512;
     let pad = SOFT_PAD;
     if alpha.len() != w * h {

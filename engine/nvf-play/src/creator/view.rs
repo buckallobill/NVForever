@@ -19,7 +19,7 @@
 //! UI interaction state (the panel is rebuilt while a slider is dragged).
 
 use super::model::{Model, RowView, ACTIONS};
-use crate::interface::{amber, at, line_anchor, needs_cjk_line, plain_font, set_line, set_scaled_bitmap_line, u, Face, Picture, Pictures};
+use crate::interface::{amber, at, line_anchor, needs_outline_line, plain_font, set_line, set_scaled_bitmap_line, u, Face, Picture, Pictures};
 use bevy::prelude::*;
 use fnv_font::Line;
 use fnv_util::words::tr;
@@ -386,7 +386,7 @@ pub fn text(p: &mut ChildSpawnerCommands, face: &Face, s: &str, x: f32, top: f32
         return w;
     }
     let Some((image, size)) = &face.image else {
-        if needs_cjk_line(face, &line) {
+        if needs_outline_line(face, &line) {
             let transform = UiTransform {
                 scale: Vec2::splat(scale),
                 ..default()
@@ -400,7 +400,7 @@ pub fn text(p: &mut ChildSpawnerCommands, face: &Face, s: &str, x: f32, top: f32
         }
         return w;
     };
-    if needs_cjk_line(face, &line) {
+    if needs_outline_line(face, &line) {
         set_scaled_bitmap_line(p, face, &line, x, base, scale, color, ());
         return w;
     }

@@ -1,0 +1,17 @@
+[[scenario]]
+name = "cliff-quest-item-for-sale"
+source = "issue #10010 (player report): what a line's result script adds to Cliff Briscoe's merchant container was not in his barter list: a quest item (docs/spec-notes/barter-menu.md §4)"
+note = "Fresh game in his shop, base game only: VNovacSouvenirKeyMisc 0x00090B7F (a MISC with the Quest Item flag, whose OnAdd gives the player VNovacSouvenirKey and takes itself away) is added to his container by script, then bought in his barter menu. The container's cell is never entered. The container also holds a quest item from the start, VMS01RocketSouvenir 0x0008E665, hidden as well before the fix."
+areas = ["barter", "menus", "scripts"]
+paths = ["engine/nvf-play/src/menu/model.rs", "engine/nvf-play/src/menu.rs", "engine/nvf-play/src/menu/vendor_added_stock_tests.rs", "crates/fnv-game/src/functions/items.rs"]
+env = { NVF_PLAY_TEST_SCRIPT = "3:call:VendorContainerCliffBriscoeREF:AddItem:VNovacSouvenirKeyMisc:1,4:call:player:GetItemCount:VNovacSouvenirKey,18:call:player:GetItemCount:VNovacSouvenirKeyMisc,19:call:player:GetItemCount:VNovacSouvenirKey", NVF_PLAY_TEST_BARTER = "0008CD28", NVF_PLAY_TEST_BARTER_BUY = "00090B7F", NVF_PLAY_TEST_GIVE = "0000000F:2000" }
+args = ["--cell", "NovacGiftShop", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 25
+order = [[
+  { re = 'script: test aid calls GetItemCount on \S+ = 0\b', label = "the player has no storeroom key before" },
+  { re = 'menu: Accept: Traded', label = "the item is bought" },
+  { text = "test aid: barter done", label = "the menu is closed" },
+  { re = 'script: test aid calls GetItemCount on \S+ = 0\b', label = "the item bought is gone again" },
+  { re = 'script: test aid calls GetItemCount on \S+ = 1\b', label = "its script gave the storeroom key" },
+]]
+forbid = [{ text = "panicked", label = "no panic" }]

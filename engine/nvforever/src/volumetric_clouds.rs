@@ -91,7 +91,9 @@ use bevy::mesh::MeshVertexBufferLayoutRef;
 use bevy::pbr::{MaterialGate, MaterialPipeline, MaterialPipelineKey};
 use bevy::prelude::*;
 use bevy::render::camera::TemporalJitter;
-use bevy::render::render_resource::{AsBindGroup, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError};
+#[cfg(test)]
+use bevy::render::render_resource::ShaderType;
+use bevy::render::render_resource::{AsBindGroup, RenderPipelineDescriptor, SpecializedMeshPipelineError};
 use bevy::shader::{Shader, ShaderRef};
 use fnv_world::sky::{smoothstep, ColorType};
 
@@ -1419,131 +1421,7 @@ pub fn proxy_mesh(dome: &Mesh) -> Option<Mesh> {
     Some(m)
 }
 
-/// volumetric_clouds_march.wesl `CloudVolume`: the same fields in the same order.
-#[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType, Reflect)]
-pub struct CloudVolumeUniform {
-    /// x: the base (Bevy y, the shadows' plane), y: the domain's height ([`REFERENCE_HEIGHT`]),
-    /// z: the source's range ([`source_range`]), w: the horizon distance ([`HORIZON`]).
-    pub slab: Vec4,
-    /// x: the near step's length ([`step_near`]), y: light taps, z: the debug density
-    /// multiplier (1 as designed), w: [`LIGHT_THRESHOLD`].
-    pub march: Vec4,
-    /// x: [`LIGHT_REACH`], y: the shell's radius ([`shell_radius`]), z: [`STOP_TRANSMITTANCE`],
-    /// w: [`RAY_BUDGET`] (density evaluations a ray).
-    pub reach: Vec4,
-    /// x: [`G_FORWARD`], y: [`G_BACK`], z: [`BACK_WEIGHT`], w: [`PHASE_CAP`].
-    pub phase: Vec4,
-    /// xyz: unit direction to the light, w: its strength 0..1.
-    pub light_dir: Vec4,
-    /// rgb: the direct light (linear sunlight × sky level × [`SUN_GAIN`]).
-    pub light: Vec4,
-    /// xy: uv scale (the cover's projection); zw unused.
-    pub map: Vec4,
-    /// x: [`BASE_ROUND`] (units), y: [`sky_share`] of the amount (an unresolved footprint's
-    /// cover, [`unresolved_sheet`]), z: the refined march's coarse spacing ([`coarse_spacing`]); w unused.
-    pub profile: Vec4,
-    /// x: 1 when the view shows display values clipped (no Tony inverse), y: 1 to rotate the
-    /// dither each frame (a temporal mode), z: the debug view ([`CloudView::code`]), w:
-    /// [`STEP_FOOTPRINT`].
-    pub flags: Vec4,
-    /// z: [`NOISE_LO`], w: [`NOISE_HI`]; x, y unused.
-    pub tone: Vec4,
-    /// The vigour field's offsets ([`vigour_offset`] of `CloudCoverOutput::drift`): its first
-    /// octave's and its second's.
-    pub vigour: Vec4,
-    pub vigour2: Vec4,
-    /// x: [`vigour_cells`], y: [`VIGOUR_OCTAVE`], w: [`BASE_RISE`].
-    pub height: Vec4,
-    /// x: the placement's cells a repeat, y: its threshold (volumetric_clouds_model2.rs
-    /// `placement_threshold`), z: the domain's height, w: [`SHEET`].
-    pub field: Vec4,
-    /// x: [`VIGOUR_LOW`], y: [`VIGOUR_HIGH`], z: [`VIGOUR_POWER`], w: the weather's amount.
-    pub scale: Vec4,
-    /// The placement field's offsets per octave ([`vigour_offset`] of the drift in each
-    /// octave's cells).
-    pub place0: Vec4,
-    pub place1: Vec4,
-    /// xy: placement drift.
-    pub place2: Vec4,
-    /// The offsets' whole cells ([`cell_offset`]) as the lattice's integer bits: the vigour's two
-    /// octaves (x, z each), the placement's first two, its third.
-    pub cells_v: UVec4,
-    pub cells_p: UVec4,
-    pub cells_q: UVec4,
-    /// Alternate fair bank placement, one offset per octave. XY are the f32
-    /// fraction bits, ZW the wrapping integer cells, both from the same f64 drift.
-    pub cross0: UVec4,
-    pub cross1: UVec4,
-    pub cross2: UVec4,
-    /// The weather's type mix ([`type_mix`]; sheet, cumulus, tower), w 1 when forced.
-    pub mix: Vec4,
-    /// [`TOWER_VIGOUR`], [`TOWER_DEPTH`].
-    pub tower: Vec4,
-    /// x the fair lobes' strength (`PUFF`), y [`TOWER_GAIN`]; z, w unused.
-    pub kind: Vec4,
-    /// Per type its knots ([`KNOTS_SHEET`], [`KNOTS_CUMULUS`], [`KNOTS_TOWER`]), four and four.
-    pub knot_s0: Vec4,
-    pub knot_s1: Vec4,
-    pub knot_c0: Vec4,
-    pub knot_c1: Vec4,
-    pub knot_t0: Vec4,
-    pub knot_t1: Vec4,
-    /// [`CAL_COVERS`] (the first four, the last four) and [`EXTINCTION_TABLE`] (likewise).
-    pub cal_c0: Vec4,
-    pub cal_c1: Vec4,
-    pub cal_k0: Vec4,
-    pub cal_k1: Vec4,
-    /// The drift's phase in the noise textures' repeats: xy the base's, zw the erosion's.
-    pub nphase: Vec4,
-    /// One over the base's and the erosion's repeats, the carve's and the erosion's strengths.
-    pub nscale: Vec4,
-    /// The base's side and last level, the erosion's side and last level.
-    pub nlevel: Vec4,
-    /// [`NOISE_LOBE`] (x, y).
-    pub nlobe: Vec4,
-    /// [`ERODE_MEANS`] (xyz).
-    pub nband: Vec4,
-    /// [`NOISE_ERODE`] (x, y).
-    pub nerode: Vec4,
-    // detail (stage 2h)
-    /// z: the wisps' strength (volumetric_clouds_wisp.rs `wisp_block`), w the view's reciprocal trace
-    /// tile side (1 for a view without tiles); x, y unused.
-    pub dshape: Vec4,
-    // light volume (stage 2g)
-    /// The light volume's block (#3032 stage 2g): zero from [`uniform`], filled in the render
-    /// world for the frame's camera (volumetric_clouds_lightvol.rs `lv_fill`).
-    pub lv: Vec4,
-    pub lv_near: Vec4,
-    pub lv_far: Vec4,
-    pub lv_size: Vec4,
-    pub lv_cam: Vec4,
-    // light (stage 2e)
-    // volumetric_clouds_light.rs `lighting` packs these.
-    /// y: the column depth per unit height share (`table_depth` x density x `MEAN_SHAPE`); z: the ambient's
-    /// fall per optical depth (`AMBIENT_FALL`); w: the direct light's weight (the `SUN` aid); x unused.
-    pub lmode: Vec4,
-    /// rgb: the weighted light from above (linear, bounded); w unused.
-    pub lupper: Vec4,
-    /// rgb: the weighted ground light; w unused.
-    pub llower: Vec4,
-    /// x: the second octave's weight (the first's is 1 - x), y: its depth factor, z: its phase's
-    /// eccentricity factor, w: the forward lobe's weight aid.
-    pub loct: Vec4,
-    /// x: the back-scatter floor's length (units) and y its most, both times the aid; z, w: the
-    /// light's elevation sines over which a measured depth takes over the light from above.
-    pub lfloor: Vec4,
-    /// x: the powder darkening's share (the `POWDER` aid times `POWDER_SHARE`, at most 1); y, z, w unused.
-    pub lpowder: Vec4,
-    /// x: the light's filter cell, a light volume level's spacing (0 here; set in each level's snapshot and
-    /// the trace's uniform, volumetric_clouds_lightvol.rs `lv_light_cell`); y, z, w unused.
-    pub lcell: Vec4,
-    /// Actual diffuse sky at the horizon and at 20 degrees, scaled as the sky dome is.
-    /// The w components hold the air strength and the worldspace's ground reference.
-    pub air_low: Vec4,
-    pub air_high: Vec4,
-    /// x: the largest longitudinal stride (REFINED_STRIDE), w: 1 to reuse a neighboring cell's light.
-    pub families: Vec4,
-}
+pub use nvf_shader_types::CloudVolumeUniform;
 
 /// A cloud type forced everywhere (`NVF_PLAY_DEBUG_VOLUMETRIC_CLOUDS_TYPE`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2022,14 +1900,7 @@ pub fn start_aids() -> CloudAids {
 // Material, plugin and systems
 // ---------------------------------------------------------------------------------------
 
-/// volumetric_clouds.wesl `CloudCompose`: x 1 when the view shows display values clipped (no
-/// Tony inverse); y 1 to hold (the proxy drawn, adding nothing, while its pipeline is asked for
-/// and the flat layers still show); z 1 when Physical lighting uses linear medium + bicubic far
-/// upsample; w unused.
-#[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType, Reflect)]
-pub struct CloudComposeUniform {
-    pub flags: Vec4,
-}
+pub use nvf_shader_types::CloudComposeUniform;
 
 /// The composition of this frame's display mode, held or not. `linear`: the buffer holds
 /// linear light already (Physical lighting, sky.rs `physical_cloud_light`), which goes to the
@@ -2742,8 +2613,9 @@ fn trace_above_water(submerged: Option<Res<crate::underwater::CameraSubmerged>>,
 /// bevy_pbr asks for a material's pipeline only for a visible entity, so without the hold the
 /// flat layers would go some hundreds of milliseconds before the volume could draw.
 /// The flat layers are hidden ([`CloudVolumeShown`],
-/// [`hide_flat_layers`]) in the frame the hold is released, never before. A new image is never
-/// drawn the frame it is swapped in (the medium's epoch moved with it).
+/// [`hide_flat_layers`]) in the frame the hold is released, never before. A new image is
+/// drawn in the frame it is swapped in only when it is already written whole: after the last one
+/// stood in for it over a new render size (medium.rs `MediumOutput::held`, #9934).
 pub(super) fn show_volume(
     request: Res<MediumRequest>,
     medium: Res<MediumOutput>,
@@ -2759,8 +2631,8 @@ pub(super) fn show_volume(
         }
         return;
     };
-    let far_changed = materials.get(&material.0).is_some_and(|m| m.far != medium.image);
-    let bound = request.trace.is_some() && medium.image.is_some() && !far_changed;
+    let far_changed = materials.get(&material.0).is_some_and(|m| m.far.as_ref() != medium.drawn());
+    let bound = request.trace.is_some() && medium.image.is_some() && (!far_changed || medium.ready);
     let drawing = bound && medium.ready;
     let in_studio = creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
     let curve = crate::lights::active_tone_curve(presets.as_deref(), in_studio);
@@ -2770,7 +2642,7 @@ pub(super) fn show_volume(
     });
     if far_changed || compose_changed {
         if let Some(mut m) = materials.get_mut(&material.0) {
-            m.far = medium.image.clone();
+            m.far = medium.drawn().cloned();
             m.params.flags.x = compose.flags.x;
             m.params.flags.y = compose.flags.y;
             m.params.flags.z = compose.flags.z;
@@ -4444,12 +4316,15 @@ pub(crate) mod tests {
         /// The noise images whose GPU views the stand-in render world has.
         #[derive(Resource, Default)]
         struct GpuViews(Vec<AssetId<Image>>);
-        /// The render world after the frame: it wants 64x36 for the epoch it saw and reports a
+        /// The size the stand-in render world wants (its render size's).
+        #[derive(Resource)]
+        struct RenderSize(UVec2);
+        /// The render world after the frame: it wants [`RenderSize`] for the epoch it saw and reports a
         /// write of the image it was given, whole when the size is right and both noise views are
         /// on the GPU.
-        fn render_stand_in(request: Res<MediumRequest>, output: Res<MediumOutput>, link: Res<MediumLink>, frame: Res<bevy::diagnostic::FrameCount>, views: Res<GpuViews>, cam: Query<Entity, With<FlyCam>>) {
+        fn render_stand_in(request: Res<MediumRequest>, output: Res<MediumOutput>, link: Res<MediumLink>, frame: Res<bevy::diagnostic::FrameCount>, (views, size): (Res<GpuViews>, Res<RenderSize>), cam: Query<Entity, With<FlyCam>>) {
             let Some(trace) = request.trace.as_ref() else { return };
-            let size = UVec2::new(64, 36);
+            let size = size.0;
             link.set_wanted(Wanted { epoch: output.epoch, size });
             if let Some(have) = output.size {
                 let noise = crate::medium::noise_views(trace.noise, |id| views.0.contains(&id).then_some(id)).is_some();
@@ -4475,6 +4350,7 @@ pub(crate) mod tests {
             .init_resource::<MediumActive>()
             .init_resource::<bevy::diagnostic::FrameCount>()
             .init_resource::<GpuViews>()
+            .insert_resource(RenderSize(UVec2::new(64, 36)))
             .init_resource::<crate::underwater::CameraSubmerged>()
             .insert_resource(crate::sky::SkyState::default())
             .insert_resource(CloudCoverPublished(Some(CloudCoverOutput {
@@ -4541,6 +4417,18 @@ pub(crate) mod tests {
         let mut q = app.world_mut().query::<&MeshMaterial3d<CloudVolumeMaterial>>();
         let material = q.single(app.world()).expect("proxy material").0.clone();
         assert_eq!(app.world().resource::<Assets<CloudVolumeMaterial>>().get(&material).expect("material").far, output.image, "the proxy reads the medium's image");
+        // The Pip-Boy raised and lowered with the Sharp Pip-Boy screen row on: another render size
+        // and back, and never a frame of the flat layers (#9934).
+        for size in [UVec2::new(128, 72), UVec2::new(64, 36)] {
+            app.world_mut().resource_mut::<RenderSize>().0 = size;
+            for frame in 0..6 {
+                app.update();
+                assert_eq!(seen(&mut app), (false, true), "render size {size}, frame {frame}: the volume alone");
+            }
+            let output = app.world().resource::<MediumOutput>().clone();
+            assert_eq!((output.size, output.held.is_none()), (Some(size), true));
+            assert_eq!(app.world().resource::<Assets<CloudVolumeMaterial>>().get(&material).expect("material").far, output.image, "the new image in the end");
+        }
         // The camera under water: the flat layers in that very frame, and no trace to wait for;
         // above it again the trace is asked for at once, and the volume comes back with it.
         app.world_mut().resource_mut::<crate::underwater::CameraSubmerged>().0 = true;
@@ -4804,7 +4692,7 @@ pub(crate) mod tests {
         // The light's block (#3032 stage 2e) after the light volume's place, then the density model
         // experiment and the optional cloud-air colours. The Rust and shader layouts must agree.
         // The markers are whole lines of their own.
-        let rust = include_str!("volumetric_clouds.rs").replace("\r\n", "\n");
+        let rust = include_str!("../../nvf-shader-types/src/lib.rs").replace("\r\n", "\n");
         let lines: Vec<&str> = body.lines().map(str::trim).collect();
         let at = |text: &str| lines.iter().position(|l| *l == text).unwrap_or_else(|| panic!("no line `{text}` in CloudVolume"));
         let (nerode, place_2g, block_2e, lmode) = (at("nerode: vec4<f32>,"), at("// light volume (stage 2g)"), at("// light (stage 2e)"), at("lmode: vec4<f32>,"));

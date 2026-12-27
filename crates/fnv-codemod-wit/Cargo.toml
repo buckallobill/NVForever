@@ -1,0 +1,10 @@
+[package]
+name = "fnv-codemod-wit"
+description = "Wasmtime WIT host bindings for fnv-codemod"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+wasmtime = { workspace = true, features = ["async"] }

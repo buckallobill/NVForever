@@ -27,6 +27,7 @@
 //! pocket: it dies` (or `: it lives, the explosion does not hurt its kind`), and at exit
 //! `pickpocket summary: …`.
 
+use crate::sim::RefNames as _;
 use fnv_util::words::trf;
 use crate::activate::HudMessage;
 use crate::combat::{Combat, DESTRUCTION_BLAST_HEIGHT};
@@ -108,11 +109,12 @@ pub(crate) fn arm_given(
     let mut placed = Vec::new();
     let mut live = Vec::new();
     for &(item, n) in given {
-        let Some((explosion, blast)) = explosive(item) else {
+        let Some((explosion, mut blast)) = explosive(item) else {
             info!("pickpocket: placed {} x{n} on {name} {victim}", item_name(sim, item));
             placed.push(Placed::Plain);
             continue;
         };
+        blast.enchantment = rt.game.object_effect_or(explosion, blast.enchantment);
         let refused = crate::script::with_world(rt, sim, |rt| (0..n).find_map(|_| rt.game.plant_explosive(victim, item, blast).err()));
         match refused {
             Some(why) => {
@@ -174,7 +176,7 @@ impl Plugin for PickpocketPlugin {
 /// The text after a victim's name when it caught the player before: `sNoPickPocketAgain`
 /// ("has already caught you." [observed: FalloutNV.esm]).
 pub fn caught_before_line(sim: &SimState, name: &str) -> String {
-    match sim.forms.settings.get("snopickpocketagain") {
+    match sim.world.setting_value("sNoPickPocketAgain") {
         Some(fnv_sim::settings::Setting::Str(s)) if !s.trim().is_empty() => format!("{name} {}", s.trim()),
         // Without the setting, our own words as one text (#3146).
         _ => trf("{name} has already caught you.", &[("name", &name)]),

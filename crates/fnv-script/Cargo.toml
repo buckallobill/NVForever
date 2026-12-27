@@ -13,3 +13,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 rayon = "1"
 fancy-regex = "0.14"
+
+[lints.rust]
+unsafe_code = "forbid"

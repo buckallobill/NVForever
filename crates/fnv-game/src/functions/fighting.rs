@@ -64,7 +64,7 @@ pub fn is_combat_target(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, Stri
     let target = a.form(0)?;
     yes(
         g.combat_target_of(r) == Some(target)
-            || g.awareness.get(r).is_some_and(|x| x.state.in_combat() && x.targets.contains_key(&target)),
+            || g.awareness.get(r).is_some_and(|x| x.state.in_combat() && !x.awaits_target() && x.targets.contains_key(&target)),
     )
 }
 

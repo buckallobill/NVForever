@@ -59,6 +59,8 @@ pub(crate) struct SeatSnapshot {
 #[derive(Clone, Debug)]
 pub struct VehicleRenderItem {
     pub token: HandleToken,
+    /// The vehicle's body in `PhysState` (to tie its VATS box to it).
+    pub phys_id: u32,
     pub mod_id: String,
     pub asset: String,
     pub pos: [f32; 3],
@@ -478,6 +480,7 @@ impl Phase2dBridge {
             .values()
             .map(|v| VehicleRenderItem {
                 token: v.token,
+                phys_id: v.phys_id,
                 mod_id: v.owner.mod_id.to_string(),
                 asset: v.spec.asset.clone(),
                 pos: v.last_state.pos,

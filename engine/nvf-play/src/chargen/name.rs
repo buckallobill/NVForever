@@ -90,7 +90,7 @@ impl NameMenu {
     pub fn open(offered: String, game: Option<&fnv_game::Game<'_>>) -> NameMenu {
         let word = |name: &str| match game {
             Some(g) => fnv_game::ui_loading::game_string(g, name),
-            None => fnv_ui::strings::built_in(name).unwrap_or_default().to_owned(),
+            None => fnv_ui::strings::shown(name).unwrap_or_default().to_owned(),
         };
         let limit = game.map_or(chargen::NAME_MAX_CHARS, chargen::name_limit);
         NameMenu { text: chargen::clean_name_to(&offered, limit), hover_ok: false, prompt: word(PROMPT_SETTING), ok: word(OK_SETTING), script: None, limit }
@@ -101,7 +101,7 @@ impl NameMenu {
     pub fn script(t: &fnv_extender::nvse_jip12::TextInput, game: Option<&fnv_game::Game<'_>>) -> NameMenu {
         let ok = match game {
             Some(g) => fnv_game::ui_loading::game_string(g, OK_SETTING),
-            None => fnv_ui::strings::built_in(OK_SETTING).unwrap_or_default().to_owned(),
+            None => fnv_ui::strings::shown(OK_SETTING).unwrap_or_default().to_owned(),
         };
         NameMenu { text: String::new(), hover_ok: false, prompt: t.title.clone(), ok, script: Some(ScriptInput::of(t)), limit: t.max }
     }

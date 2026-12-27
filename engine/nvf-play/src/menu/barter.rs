@@ -22,7 +22,6 @@
 //!   one cap shows one decimal and an item worth nothing shows "--" [observed: "0.9" and
 //!   "--" rows of the same screenshot].
 
-use fnv_sim::forms::FormStore;
 
 /// The four barter settings and the three condition settings.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -44,10 +43,10 @@ impl Default for Prices {
 }
 
 impl Prices {
-    /// The settings as the plugins set them, the defaults for those they do not.
-    pub fn from_settings(forms: &FormStore) -> Prices {
+    /// The settings as `setting` reads them, the defaults for those it does not have.
+    pub fn from_settings(setting: impl Fn(&str) -> Option<f32>) -> Prices {
         let d = Prices::default();
-        let s = |name: &str, default: f32| forms.setting_f32(name).unwrap_or(default);
+        let s = |name: &str, default: f32| setting(name).unwrap_or(default);
         Prices {
             buy_base: s("fBarterBuyBase", d.buy_base),
             buy_mult: s("fBarterBuyMult", d.buy_mult),

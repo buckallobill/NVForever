@@ -467,7 +467,10 @@ impl Game<'_> {
     pub fn aid_preview(&mut self, actor: FormId, item: FormId) -> Vec<(u16, f64)> {
         let data = self.data;
         let base = self.unclone(item);
-        let Some(items) = data.effect_items.get(&base) else { return Vec::new() };
+        let items = self.applied_effects(item);
+        if items.is_empty() {
+            return Vec::new();
+        }
         let def = self.ingestible_def(item).unwrap_or_default();
         let medicine = fa::actor_value_capped(self, actor, 37);
         let survival = fa::actor_value_capped(self, actor, 44);
@@ -482,6 +485,9 @@ impl Game<'_> {
         let mods = Mods { potency, duration, rads, health, ..Mods::default() };
         let mut out: Vec<(u16, f64)> = Vec::new();
         for (index, e) in items.iter().enumerate() {
+            if self.effect_removed(item, index) {
+                continue;
+            }
             let label = format!("{} effect {index} (preview)", data.name(base));
             let conds = self.condition_list(crate::ext_state::nvse_one111::ListKey::Two(item, index as i32), &e.conditions);
             if !self.conditions_pass(&conds, Some(actor), Some(actor), &label) {
@@ -514,10 +520,10 @@ impl Game<'_> {
     pub fn aid_preview_names(&mut self, actor: FormId, item: FormId) -> Vec<FormId> {
         let data = self.data;
         let base = self.unclone(item);
-        let Some(items) = data.effect_items.get(&base) else { return Vec::new() };
+        let items = self.applied_effects(item);
         let mut out: Vec<FormId> = Vec::new();
         for (index, e) in items.iter().enumerate() {
-            if out.contains(&e.effect) || !self.magic_effect_def(e.effect).is_some_and(|m| m.shows_name()) {
+            if out.contains(&e.effect) || self.effect_removed(item, index) || !self.magic_effect_def(e.effect).is_some_and(|m| m.shows_name()) {
                 continue;
             }
             let label = format!("{} effect {index} (preview)", data.name(base));
@@ -601,7 +607,7 @@ impl Game<'_> {
             }
         }
         let effects = applied.iter().filter(|a| !a.extended).map(|a| a.id).collect();
-        let has_monitor = self.data.effect_items.get(&self.unclone(item)).is_some_and(|l| l.iter().any(|e| e.effect == USAGE_MONITOR));
+        let has_monitor = self.effect_list(item).iter().any(|e| e.effect == USAGE_MONITOR);
         let usage = has_monitor.then(|| self.spell_usage(actor, item));
         let threshold = self.aid_setting("fAddictionUsageMonitorThreshold");
         let mut chance = addiction_chance(&def, usage, threshold);
@@ -737,7 +743,7 @@ impl Game<'_> {
 
     /// Put a modifier in its pool; a negative one on S.P.E.C.I.A.L. or a skill is cut so
     /// the value stays at 0 or more [documented: GECK wiki ActorValue].
-    pub(crate) fn hold_modifier(&mut self, target: FormId, c: &mut ValueChange, id: Option<u32>) {
+    pub fn hold_modifier(&mut self, target: FormId, c: &mut ValueChange, id: Option<u32>) {
         let mut amount = c.amount;
         if amount < 0.0 && floored(c.code) {
             let now = fa::actor_value(self, target, c.code).unwrap_or(0.0).max(0.0);
@@ -829,6 +835,28 @@ impl Game<'_> {
         }
     }
 
+    /// The entry of its item a running effect started from: the record's, or for an entry a
+    /// script had changed or added ([`ActiveEffect::scripted`]) what the effect itself kept
+    /// of it. The scripts' list as it is now may say something else, and a save does not
+    /// hold it (#9747).
+    fn started_entry(&self, e: &ActiveEffect) -> Option<std::borrow::Cow<'_, EffectItem>> {
+        use std::borrow::Cow;
+        let record = self.data.effect_items.get(&self.unclone(e.source)).and_then(|items| items.get(e.index));
+        if !e.scripted {
+            return record.map(Cow::Borrowed);
+        }
+        Some(Cow::Owned(EffectItem {
+            effect: e.effect,
+            magnitude: e.magnitude,
+            area: 0,
+            duration: (e.duration.ceil() as u32).max(1),
+            // Another base effect brings its own actor value (`Game::applied_effects`).
+            actor_value: record.filter(|r| r.effect == e.effect).and_then(|r| r.actor_value),
+            // AddNewEffect's entries have none.
+            conditions: record.map(|r| r.conditions.clone()).unwrap_or_default(),
+        }))
+    }
+
     fn is_aid_checkpoint_member(&self, e: &ActiveEffect) -> bool {
         use crate::actor_values::{ENDURANCE, HEALTH};
         if self.as_player(e.target) == FormId::PLAYER_REF
@@ -849,12 +877,7 @@ impl Game<'_> {
         {
             return false;
         }
-        let Some(item) = self
-            .data
-            .effect_items
-            .get(&e.source)
-            .and_then(|items| items.get(e.index))
-        else {
+        let Some(item) = self.started_entry(e) else {
             return false;
         };
         if item.effect != e.effect
@@ -875,7 +898,7 @@ impl Game<'_> {
         }
         match authored.archetype {
             ARCHETYPE_VALUE_MODIFIER => {
-                value_change(authored, item, 1.0, false).is_some_and(|base| {
+                value_change(authored, &item, 1.0, false).is_some_and(|base| {
                     base.kind == ChangeKind::Modifier
                         && matches!(base.code, HEALTH | ENDURANCE)
                         && e.change.is_some_and(|c| {
@@ -903,9 +926,9 @@ impl Game<'_> {
             && self.data.sig(e.source) == Some(*b"ALCH")
             // A live modifier (including an indexed selection) is not evidence that the
             // authored effect modifies this value: a script can change its Recover flag.
-            && self.data.effect_items.get(&e.source).and_then(|items| items.get(e.index))
+            && self.started_entry(e)
                 .filter(|item| item.effect == e.effect && item.duration > 0 && item.conditions.is_empty())
-                .and_then(|item| value_change(self.data.magic_effects.get(&item.effect)?, item, 1.0, false))
+                .and_then(|item| value_change(self.data.magic_effects.get(&item.effect)?, &item, 1.0, false))
                 .is_some_and(|authored| authored.kind == ChangeKind::Modifier
                     && authored.code == c.code && !authored.parts && authored.amount > 0.0)
     }

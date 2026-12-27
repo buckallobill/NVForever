@@ -60,7 +60,7 @@ const STOP_QUEST: u16 = 0x1037;
 const GET_SECONDS_PASSED: u16 = 0x100C;
 const APPLY_IMAGESPACE_MODIFIER: u16 = 0x1191;
 const IS_IMAGESPACE_ACTIVE: u16 = 0x1232;
-const ACTIVATE: u16 = 0x100D;
+pub(crate) const ACTIVATE: u16 = 0x100D;
 const EVALUATE_PACKAGE: u16 = 0x105E;
 const REMOVE_ALL_TYPED_ITEMS: u16 = 0x1249;
 const REMOVE_ALL_ITEMS: u16 = 0x10AD;
@@ -114,6 +114,10 @@ pub struct Services {
     /// sends a trespass alarm: a casino's security once the player is checked (VTopsSecurity
     /// 0x001292AC, SCPT 0x00129292). Starting one moves no story.
     pub watches: BTreeSet<FormId>,
+    /// The variables (quest, index) by which the lines ask whether the player is addicted: the
+    /// stage of one of [`Services::quests`] that removes spells sets them to 0 (`addicted` of
+    /// the quest Generic 0x000038B2, cleared by VDoctors' stage 20 [observed: FalloutNV.esm]).
+    pub addicted: BTreeSet<(FormId, u16)>,
     /// The lines a guest may buy a doctor's service with, or be checked at a casino's door with.
     pub lines: BTreeSet<FormId>,
 }
@@ -128,6 +132,22 @@ fn quests_written(data: &GameData, u: UnitId) -> Vec<FormId> {
                 if data.is_quest(FormId(f)) {
                     out.push(FormId(f));
                 }
+            }
+        }
+    });
+    out
+}
+
+/// The quest variables a unit sets to the number 0.
+fn cleared(data: &GameData, u: UnitId) -> Vec<(FormId, u16)> {
+    let c = data.unit(u);
+    let mut out = Vec::new();
+    c.program.walk(&mut |st| {
+        let Stmt::Set { target: VarRef { on: Some(on), var: VarSlot::Local { index, .. } }, expr } = st else { return };
+        let zero = matches!(expr.0.as_slice(), [Token::Num { value, .. }] if *value == 0.0);
+        if let (true, Some(RefSlot::Form(f))) = (zero, c.unit.slot(*on)) {
+            if data.is_quest(FormId(f)) {
+                out.push((FormId(f), *index));
             }
         }
     });
@@ -347,6 +367,12 @@ pub fn services(data: &GameData, ref_script: &dyn Fn(FormId) -> Option<FormId>) 
         })
         .map(|(q, _)| *q)
         .collect();
+    let addicted: BTreeSet<(FormId, u16)> = quests
+        .iter()
+        .flat_map(|q| data.quests[q].stages.values().flatten().filter_map(|e| e.unit))
+        .filter(|&u| calls(data, u).contains_key(&REMOVE_SPELL))
+        .flat_map(|u| cleared(data, u))
+        .collect();
     let scripts: BTreeSet<FormId> = data
         .scripts
         .iter()
@@ -464,7 +490,7 @@ pub fn services(data: &GameData, ref_script: &dyn Fn(FormId) -> Option<FormId>) 
         })
         .map(|(i, _)| *i)
         .collect();
-    Services { quests, scripts, doctors, procedures, talk_state, checkpoints, watches, lines }
+    Services { quests, scripts, doctors, procedures, talk_state, checkpoints, watches, addicted, lines }
 }
 
 /// The actor a line belongs to (`crate::coverage::line_actor`): its fixed speaker, else
@@ -521,15 +547,24 @@ impl Game<'_> {
     /// with the player (`Compiled::game_mode_activates_link_with_player`), has its script
     /// run here for [`PANEL_RUN`] seconds ([`Game::guest_own_refs`]): a guest's game runs
     /// no world reference's script, so the panel never got to open its door for the
-    /// guest (Vault 3, V03ControlPodScript, ACTI 0x000F2DF8). Chosen from the script's
-    /// program, never by name. Does nothing outside a co-op guest's game.
+    /// guest (Vault 3, V03ControlPodScript, ACTI 0x000F2DF8). So has a talking activator
+    /// whose GameMode block then activates itself for the player
+    /// (`Compiled::game_mode_activates_itself`): that activation is its talk, which never
+    /// began for a guest (the Sink's Central Intelligence Unit and light switches) [observed:
+    /// `fnvtool script decompile`, OldWorldBlues.esm SCPT 0x0100F075, 0x0100F073, 0x0100F074;
+    /// design, #9917]. Not one that reads a box's button: such a script takes the button in a
+    /// MenuMode block, which a guest's game does not run, so its GameMode block would show the box
+    /// again each time it is closed [observed: the Sink's jukebox, SCPT 0x0100D36B]. The talk it
+    /// opens is held to a guest's rules as any other (`Game::open_dialogue`). Chosen from the
+    /// script's program, never by name. Does nothing outside a co-op guest's game.
     pub(crate) fn guest_panel_activated(&mut self, target: FormId) {
         if !self.coop_guest {
             return;
         }
         let Some(script) = self.ref_script(target) else { return };
         let menu = self.party_own_menu_script(script);
-        if !menu && !self.data.script(script).is_some_and(|u| u.game_mode_activates_link_with_player()) {
+        let talks = || self.is_talking_activator(target) && self.data.script(script).is_some_and(|u| u.game_mode_activates_itself());
+        if !menu && !self.data.script(script).is_some_and(|u| u.game_mode_activates_link_with_player()) && !talks() {
             return;
         }
         let run = if menu { MENU_RUN } else { PANEL_RUN };

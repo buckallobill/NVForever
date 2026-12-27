@@ -1,0 +1,5 @@
+# NVForever's home for the poker-coop-table-hosted smoke scenario: only the made-up NVForever.ini
+# is the fixture; a run writes its logs, cache and identity key beside it.
+/*
+!/.gitignore
+!/NVForever.ini

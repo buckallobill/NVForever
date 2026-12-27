@@ -102,6 +102,51 @@ for models placed in cells (§5: fires, steam, smoke). Code:
   unlit shapes' vertex colours, nif.md §6; the impact dust's 0.27–0.43 greys drew as
   0.57–0.69 when used as linear values, too pale and too visible on walls (owner,
   playtest list 5 item 48)].
+  Converted once, as the mesh is built: the material leaves the shader's own conversion of
+  unlit vertex colours off (`nvf_assets::particles` `take_linear_colors`). Since #2435 both
+  ran, and the dirt dust's 0.27 drew as 0.06: a black cloud at noon [observed].
+- **Blended squares in a stack** (#10052). That second conversion had hidden another fault:
+  the colour factor of blended unlit shapes was fitted for a single sheet and darkens a
+  stack of thin squares. Each square of a blended system now takes the colour and alpha with
+  which the stack comes to what a blend in display values gives (nif.md §6 "Alpha blend of
+  unlit shapes").
+- **Alpha counted twice** (#10052) [hypothesis]. A blended system that tests alpha as well
+  (`NiAlphaProperty` bit 9) has the simple colour modifier's alpha, fades included,
+  squared (`SimpleColor::alpha_twice`); one without the test has it once. From five effects:
+  the swamp gas, an ashtray's smoke and a missile's fire have the test and come near the
+  original's frames only when squared; a chimney's and a missile launcher's smoke have
+  none, and squared they come out too faint or vanish. No other field compared (emissive
+  colour, material alpha, shader flags) separates the two groups. Why the test should do
+  this is not known. The share of the ground hidden at the thickest place (median) and how
+  much brighter the smoke makes the picture there (display values, lowest and highest of
+  the frames), the original [observed: p67a_thin_smoke_10052] beside NVForever:
+
+  | view | original | NVForever |
+  |---|---|---|
+  | swamp gas, 12:00 | 25 %, 13-23 | 28 %, 16-37 |
+  | swamp gas from above, 12:00 | 28 %, 11-27 | 32 %, 14-26 |
+  | swamp gas, 23:00 | 20 %, 7-12 | 24 %, 5-20 |
+  | ashtray, close | 6 %, 2-4 | 9 %, 4-6 |
+  | chimney from above, 12:00 | 46 %, 74-95 | 36 %, 58-83 |
+
+  Open: the chimney's smoke hides too little, and the launcher's puff is fainter and
+  shorter than the original's.
+- **How many particles a shot gives** (#10052), open. A pistol shot into dirt gives birth
+  here to 22 squares of dust and 52 flecks: the emitters' rates over the impact record's
+  effect duration, which is how long the effect's model stays [design]. That dust hides
+  about 95 % of what is behind it where all the squares overlap; the original's hides about
+  30 %, with 2 or 3 flecks [observed, one shot]. In the original the amount does not follow
+  that duration: the same model from a record with about a quarter of it gives as many flecks,
+  gone as soon, and four times the duration gives no longer puff [observed:
+  p84a_sword_impact_dust_10052, the records set on a bullet's impact]. What ends the births
+  is not known: observer check 10052-particles-per-shot.
+
+- **An impact's duration does not decide how much dust it raises** [observed:
+  p84a_sword_impact_dust_10052]. The sword's and the 10mm pistol's dirt impacts name one model,
+  and the sword's lasts about a quarter as long. The pistol fired with either, three shots each
+  in slow motion, raised as many flecks (7 to 18 and 8 to 11 darkened squares at 0.11 s) and the
+  last were gone at 0.23 to 0.29 s. Four times the pistol's duration brought no later flecks.
+  Four swings of a melee weapon at the ground raised nothing; walls and objects were not tried.
 
 ## 3. Engine
 
@@ -533,6 +578,24 @@ side it came from by a thousandth of a unit or four `f32` steps at its place,
 whichever is larger (`put_back`) [observed: a logged run at that globe, every escape
 began on the glass's surface; after the change a placed globe tipped on its side keeps
 its snow]. A test runs flakes in a globe placed there, upright and tilted.
+
+Carried (2026-12-21, #9481): a player who grabbed the Goodsprings globe four times and
+dropped it left its flakes scattered about the ground outside the glass [observed: player
+report R-H94EUFHW, NVForever]. Particles live in the world, each with its colliders where
+they were at its birth (`Particle::frame`), so the flakes and their glass stayed behind
+while the drawn globe went on [observed in code]. Now, when a placed model moves, the
+particles inside a spherical collider of its own go with it: their place, velocity and
+colliders are moved and turned as the model was (`particles.rs` `Live::carry_to`), and kept
+on the side of the glass and of the base plane they were on, as each frame's rounding far
+from the origin would take one through in time (`Collider::keep_side`). A bounce is also
+checked against the other colliders in the same step: in the corner of glass and base, the
+glass could put a flake back under the base, in a globe standing still too [observed: a
+simulation of the two colliders, 2 of 3,000 flakes, none since]. They still fall by
+the world's gravity. All other particles stay in the world. In the masters only the snow
+globes have such a collider (the count above) [observed]. That the original's flakes keep
+inside a carried globe is the owner's and the report's expectation; how they move in it
+(at once with the glass, or lagging and swirling) is not known [hypothesis: observer check
+9481-snow-globe-carried].
 
 ### 7.4 References a script enables (97 references; fixed)
 

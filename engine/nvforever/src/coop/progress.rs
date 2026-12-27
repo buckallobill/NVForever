@@ -35,6 +35,8 @@ use nvf_play::script_events::{Objective, QuestNotice};
 pub(super) struct Shared {
     /// Items heard (sender, item), not yet taken.
     pub(super) heard: Vec<(u8, Vec<u8>)>,
+    /// Early quest completion rewards heard from the host on the optional kind-32 lane (#8652).
+    pub(super) early_heard: Vec<nvf_coop::reward_early::RewardEarly>,
     /// The host's checks on what guests send (module notes).
     pub(super) checks: HostChecks,
     /// The host's quest, level and story, for the guests.
@@ -71,7 +73,7 @@ fn kind_in(k: u8) -> fnv_save::SaveKind {
 /// (`None`: the host's answer about a place, which only the guest's own trip takes.)
 fn shared_of(what: Progress) -> Option<Out> {
     Some(match what {
-        Progress::Reward { quest, xp, caps } => Out::Reward { quest, xp, caps },
+        Progress::Reward { quest, award, xp, caps } => Out::Reward { quest, award, xp, caps },
         Progress::Save { stamp, kind } => Out::Save { stamp, kind: kind_in(kind) },
         Progress::Reload { stamp } => Out::Reload { stamp },
         Progress::Gift { batch, item, count, quest, stage } => Out::Gift { batch, item, count, quest, stage },
@@ -89,7 +91,7 @@ fn shared_of(what: Progress) -> Option<Out> {
 /// An [`Out`] to send.
 fn net_of(what: Out) -> Progress {
     match what {
-        Out::Reward { quest, xp, caps } => Progress::Reward { quest, xp, caps },
+        Out::Reward { quest, award, xp, caps } => Progress::Reward { quest, award, xp, caps },
         Out::Gift { batch, item, count, quest, stage } => Progress::Gift { batch, item, count, quest, stage },
         Out::QuestEnded { quest, failed } => Progress::QuestEnded { quest, failed },
         Out::JointChoice { character, on, sat_out } => Progress::JointChoice { character, on, sat_out },
@@ -177,8 +179,13 @@ fn host_quest_notices(def: Option<&fnv_game::quest::QuestDef>, old: Option<&Host
 
 /// The items heard, taken: a guest's from the host, the host's from its guests (each
 /// passed the guard's rules).
-fn take_heard(coop: &mut Coop, p: &mut CoopProgress, now: std::time::Instant) {
+pub(super) fn take_heard(coop: &mut Coop, p: &mut CoopProgress, now: std::time::Instant) {
     let is_host = coop.is_host();
+    if is_host {
+        coop.progress.early_heard.clear();
+    } else {
+        p.early_inbox.extend(std::mem::take(&mut coop.progress.early_heard));
+    }
     for (id, item) in std::mem::take(&mut coop.progress.heard) {
         let got = if is_host { wire::decode(&item) } else { wire::from_host(id, &item) };
         let Some(got) = got else {
@@ -221,7 +228,7 @@ fn take_heard(coop: &mut Coop, p: &mut CoopProgress, now: std::time::Instant) {
                 }
                 coop.progress.host_level = Some(l);
             }
-            Item::Story(entries) if !is_host => coop.story.heard.extend(entries),
+            Item::Story(entries) if !is_host => coop.story.heard.push(entries),
             // A host's kind on the host: the guard dropped it already.
             Item::Quest(_) | Item::Level(_) | Item::Story(_) => {}
         }
@@ -231,8 +238,16 @@ fn take_heard(coop: &mut Coop, p: &mut CoopProgress, now: std::time::Instant) {
 /// What `nvf_play::coop_progress` has to send, sent.
 fn send_out(coop: &mut Coop, p: &mut CoopProgress) {
     let out = std::mem::take(&mut p.outbox);
+    let early = std::mem::take(&mut p.early_outbox);
     let Some(link) = coop.link.as_ref() else { return };
     let is_host = link.is_host();
+    if is_host {
+        for r in early {
+            let to: Vec<u8> = coop.peers.keys().copied().filter(|id| link.supports_peer(*id, nvf_coop::net::REWARD_EARLY_FEATURE)).collect();
+            let sent = link.send_reward_early(r);
+            info!("co-op: early reward for quest {:#010X}, award {} ({} XP, {} caps): sent {sent}, guests with the lane: {to:?}", r.quest, r.award, r.xp, r.caps);
+        }
+    }
     for what in out.into_iter().map(net_of) {
         // A guest sends only its own kinds; the host's are its alone.
         if !is_host && what.host_only() {
@@ -257,6 +272,13 @@ fn stand_ins(host: bool, peers: impl Iterator<Item = (u8, Option<FormId>)>) -> s
     peers.filter_map(|(id, a)| Some((id, a?))).collect()
 }
 
+/// The downed players, handed to the progress side, which acts on them.
+fn feed_downed(p: &mut CoopProgress, downed: Option<&nvf_play::coop_downed::DownedPlayers>) {
+    let d = downed.copied().unwrap_or_default();
+    p.everyone_down = d.everyone;
+    p.alone_down = d.alone;
+}
+
 /// Each frame: the mailbox between the link and `nvf_play::coop_progress` (module notes).
 #[allow(clippy::type_complexity)]
 pub(super) fn progress(
@@ -266,7 +288,7 @@ pub(super) fn progress(
     data: Option<Res<nvf_play::pipboy::data::DataState>>,
     main_menu: Option<Res<nvf_play::main_menu::MainMenu>>,
     mut quest_lines: Option<ResMut<nvf_play::quest_messages::QuestMessages>>,
-    (time, sim, loc, player): (Res<Time>, Option<Res<nvf_play::sim::SimState>>, Option<Res<Location>>, Option<Res<nvf_play::player::Player>>),
+    (time, sim, loc, player, downed): (Res<Time>, Option<Res<nvf_play::sim::SimState>>, Option<Res<Location>>, Option<Res<nvf_play::player::Player>>, Option<Res<nvf_play::coop_downed::DownedPlayers>>),
 ) {
     let here = loc.as_deref().map(place_of).zip(player.as_deref().map(|p| p.feet));
     let coop = &mut *coop;
@@ -279,6 +301,9 @@ pub(super) fn progress(
     p.role = role;
     p.my_id = coop.link.as_ref().and_then(Link::id);
     // The host's proven key (a join by online code), whose sync choice this guest keeps.
+    // Who is down (`coop.rs` `downed`): what takes everyone back to the last shared save,
+    // and a guest down on its own back to its own.
+    feed_downed(p, downed.as_deref());
     p.host_key = if role == Role::Guest { coop.control.as_ref().and_then(|c| c.host_key()).map(|k| k.iter().map(|b| format!("{b:02x}")).collect()) } else { None };
     // Who is here, who is heard from now, and their names (the host's catch-up for a
     // player that drops and comes back, `nvf_play::coop_progress::Returns`).
@@ -330,7 +355,7 @@ pub(super) fn progress(
             }
         }
         // Not a guest (any more): the host's quests and story are this game's no longer.
-        _ if g.coop_host_quest.is_some() || !g.coop_host_ended.is_empty() || g.coop_host_name.is_some() || !g.coop_rewards_taken.is_empty() => {
+        _ if g.coop_holds_host_story() => {
             g.coop_forget_host_quests();
             g.coop_host_story = Default::default();
             g.coop_host_name = None;
@@ -346,7 +371,7 @@ mod tests {
     #[test]
     fn every_progress_maps_to_the_game_and_back() {
         let all = [
-            Progress::Reward { quest: 1, xp: 2, caps: 3 },
+            Progress::Reward { quest: 1, award: 4, xp: 2, caps: 3 },
             Progress::Save { stamp: 4, kind: Progress::QUICK },
             Progress::Reload { stamp: 5 },
             Progress::Gift { batch: 1, item: 2, count: 3, quest: 4, stage: Progress::NO_STAGE },
@@ -356,11 +381,24 @@ mod tests {
             Progress::StageResult { quest: 8, stage: 10, taken: true },
             Progress::KillCredit { to: 1, target: 2, target_base: 3, npc: true, xp: 4, karma: -5, killer: false, infamy: vec![(6, 7)] },
             Progress::HitCredit { to: 2, target: 3, weapon: 0, part: u32::MAX, dealt: 4, critical: false, crippled: true },
-            Progress::For { to: 1, what: Box::new(Progress::Reward { quest: 1, xp: 2, caps: 3 }) },
+            Progress::For { to: 1, what: Box::new(Progress::Reward { quest: 1, award: 4, xp: 2, caps: 3 }) },
         ];
         for p in all {
             assert_eq!(net_of(shared_of(p.clone()).unwrap()), p);
         }
+    }
+
+    #[test]
+    fn who_is_down_reaches_the_progress_side() {
+        let mut p = CoopProgress::default();
+        let d = nvf_play::coop_downed::DownedPlayers { everyone: true, alone: false };
+        feed_downed(&mut p, Some(&d));
+        assert!(p.everyone_down && !p.alone_down);
+        let d = nvf_play::coop_downed::DownedPlayers { everyone: false, alone: true };
+        feed_downed(&mut p, Some(&d));
+        assert!(!p.everyone_down && p.alone_down);
+        feed_downed(&mut p, None);
+        assert!(!p.everyone_down && !p.alone_down);
     }
 
     #[test]
@@ -382,7 +420,7 @@ mod tests {
         assert_eq!(addressee(&back), Some(3));
         assert_eq!(offers(&back), Some((0b1000, 8, 10)));
         assert_eq!(addressee(&Progress::HitCredit { to: 2, target: 0, weapon: 0, part: 0, dealt: 0, critical: false, crippled: false }), Some(2));
-        assert_eq!(offers(&Progress::Reward { quest: 1, xp: 1, caps: 1 }), None);
+        assert_eq!(offers(&Progress::Reward { quest: 1, award: 0, xp: 1, caps: 1 }), None);
     }
 
     #[test]

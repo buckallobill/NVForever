@@ -1,8 +1,8 @@
 //! Source text → lines of tokens (docs/spec-notes/scripts.md §3.4, script-compiler.md §1).
 //!
 //! A line ends at a line break. Comments run from `;` outside double quotes to the end of
-//! the line. A line with no letter or digit left produces no statement and is dropped
-//! here, as are blank lines [observed: scripts.md §3.4].
+//! the line. Lines without letters or digits are dropped [observed: scripts.md §3.4],
+//! except possible closers retained until continuation handling.
 
 /// What a token is, as far as the lexer can tell without knowing names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,7 +206,7 @@ pub fn lines(src: &str, long: &mut Vec<usize>) -> Vec<Line> {
             long.push(n + 1);
         }
         let text = strip_comment(raw).trim();
-        if !text.chars().any(|c| c.is_alphanumeric()) {
+        if !text.starts_with(')') && !text.chars().any(|c| c.is_alphanumeric()) {
             continue;
         }
         let toks = tokens(text);
@@ -217,31 +217,50 @@ pub fn lines(src: &str, long: &mut Vec<usize>) -> Vec<Line> {
     out
 }
 
-/// An `if`/`elseif` line whose parentheses are still open at its end takes the next lines
-/// that start with `||`, `&&` or `)` until they close [observed: NpcCombatChem.esp ships
-/// `If (( iConf == 4 && … )` with `|| ( iConf == 3 && … )` and more on the lines below, and
-/// compiled bytes testing all of them in one condition, #2275; hypothesis: other lines do
-/// not continue, and a continuation starts so].
+/// [observed: NpcCombatChem.esp, #2275] An open condition can continue with
+/// a logical operator or closing parenthesis. [observed: WordleHack.esm and
+/// wGames.esm] A parenthesized sum can continue with a leading plus sign
+/// and close on a separate line. Ignore parentheses inside string literals.
+/// [hypothesis] Other leading tokens (`-`, `*`, a bare word) still do not join.
 pub fn join_open_conditions(lines: Vec<Line>) -> Vec<Line> {
-    let depth = |t: &str| t.chars().fold(0i32, |d, c| match c {
-        '(' => d + 1,
-        ')' => d - 1,
-        _ => d,
-    });
+    let depth = |t: &str| {
+        let mut quoted = false;
+        t.chars().fold(0i32, |d, c| match c {
+            '"' => {
+                quoted = !quoted;
+                d
+            }
+            '(' if !quoted => d + 1,
+            ')' if !quoted => d - 1,
+            _ => d,
+        })
+    };
     let mut out: Vec<Line> = Vec::new();
+    // Parentheses still open after the last line kept, and whether that line (or the line
+    // it continues) is an `if`/`elseif`, which also takes `||`, `&&` and `)`.
     let mut open = 0i32;
+    let mut condition = false;
+    let mut joined = false;
     for l in lines {
         let starts = |p: &str| l.text.starts_with(p);
-        if open > 0 && (starts("||") || starts("&&") || starts(")")) {
+        let joins = starts("+") || (condition && (starts("||") || starts("&&"))) || (starts(")") && (condition || joined));
+        if open > 0 && joins {
             if let Some(prev) = out.last_mut() {
                 prev.text = format!("{} {}", prev.text, l.text);
                 prev.toks = tokens(&prev.text);
+                joined = true;
                 open += depth(&l.text);
                 continue;
             }
         }
+        // A punctuation-only closer matters only when it continues an expression.
+        if l.text.starts_with(')') && !l.text.chars().any(char::is_alphanumeric) {
+            continue;
+        }
         let head = l.toks.first().map(|t| t.text.to_ascii_lowercase());
-        open = if matches!(head.as_deref(), Some("if" | "elseif")) { depth(&l.text) } else { 0 };
+        condition = matches!(head.as_deref(), Some("if" | "elseif"));
+        joined = false;
+        open = depth(&l.text);
         out.push(l);
     }
     out
@@ -383,6 +402,14 @@ pub fn xtokens(line: &str) -> Vec<XTok> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unrelated_lines_do_not_continue_an_open_sum() {
+        for next in ["- 2", "* 2", "other"] {
+            let src = format!("SetFunctionValue (1\n{next}");
+            assert_eq!(join_open_conditions(lines(&src, &mut Vec::new())).len(), 2);
+        }
+    }
 
     fn texts(l: &str) -> Vec<String> {
         tokens(l).into_iter().map(|t| t.text).collect()

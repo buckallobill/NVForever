@@ -1,0 +1,28 @@
+[[scenario]]
+name = "dlssg-waits"
+source = "issue #9543: DLSS Frame Generation loaded from the pause menu froze players' games as play resumed; DLSS chosen in play waits for the next start (docs/design/dlss-frame-generation.md \"Window changes and switching it on and off\")"
+note = "needs NVF_DLSS_DIR with the frame generation files; the start has Frame generation Off, DLSS is picked at 13 s and play resumes at 16 s. dlssg-switch loads it in play as before, with NVF_DLSSG_LIVE_LOAD=1"
+areas = ["graphics", "settings"]
+paths = ["engine/nvforever/src/dlss/**", "crates/nvf-dlss-files/**", "engine/nvforever/src/frame_gen.rs", "engine/nvforever/src/settings.rs"]
+requires = ["NVF_DLSS_DIR"]
+front = true
+env = { WGPU_BACKEND = "vulkan", NVFOREVER_HOME = "dlssg-waits-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "12:16", NVF_PLAY_TEST_SETTINGS = "13:frame-generation=DLSS" }
+args = ["--cell", "Goodsprings", "--play", "--size", "1280x720", "--upscaler", "dlss", "--upscaler-quality", "quality", "--frame-generation", "off", "--log-frame-times", "10", "--no-voice", "--no-lodgen"]
+run_seconds = 34
+order = [[
+  { re = "DLSS-G: ready: .*unloaded before the window's swapchain", label = "not loaded at the start" },
+  { text = "settings: frame-generation DLSS", label = "DLSS picked on the page" },
+  { text = "frame generation: DLSS chosen: it starts at the next start of the game", label = "the choice waits" },
+  { text = "pause menu: resume", label = "play goes on" },
+  { re = 'DLSS: evaluates: ([1-9]\d*) ok, 0 failed', label = "drawn to the end" },
+]]
+forbid = [
+  { text = "DLSS-G: options: mode On", label = "frames generated without a restart" },
+  { re = '\]\[streamline\]\[error\]', label = "an error from Streamline" },
+  { text = "slEvaluateFeature: ", label = "a failed evaluate" },
+  { text = "Validation Error", label = "a Vulkan validation error" },
+  { text = "Couldn't get swap chain texture", label = "an acquire timeout or failure" },
+  { text = "DLSS-G: status ", label = "a DLSS-G status other than eOk" },
+  { text = "stall: the main loop has drawn no frame", label = "the freeze of #9543" },
+  { text = "slSetFeatureLoaded(DLSS-G,", label = "DLSS-G loaded or unloaded in play" },
+]

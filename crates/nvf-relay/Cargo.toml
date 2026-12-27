@@ -9,3 +9,6 @@ license.workspace = true
 # Rotating cookie secrets from the operating system's random source (#3908). MIT/Apache-2.0.
 getrandom = "0.3"
 nvf-nat = { path = "../nvf-nat" }
+
+[lints.rust]
+unsafe_code = "forbid"

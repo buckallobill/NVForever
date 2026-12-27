@@ -192,8 +192,8 @@ collection is still attempted when writing the text fails.
   `nvforever.exe` from it; for ReShade, that it is not supported and how to remove it); the
   next start repeats that line as a warning, and the launcher shows it when the game ends
   (`crates/nvf-launcher/src/watch.rs` `OVERLAY_MARKER`) [documented:
-  `engine/nvforever/src/crash.rs` `KNOWN_OVERLAYS`: RTSS's `RTSSHooks64.dll` (#4958) and
-  ReShade's `reshade64.dll` (#9767) so far; more as the store shows them]. While the game
+  `engine/nvforever/src/crash.rs` `KNOWN_OVERLAYS`: RTSS's `RTSSHooks64.dll` and ASUS GPU
+  Tweak III's `GTIII-OSD64-VK.dll` (#4958), and ReShade's `reshade64.dll` (#9767) so far; more as the store shows them]. While the game
   runs, the log also names each of them once it is loaded, wherever from (`overlay loaded in
   the game: ReShade, in reshade64.dll. …`, `foreign_modules.rs`).
 
@@ -259,10 +259,17 @@ tells them apart is the process's exit code, which only another process can read
   <run log>`, no window, which waits for the game's process, reads its exit code and, when
   it is not 0, adds a line to the end of that run's log: `run log: the process ended with
   exit code 0xC00000FD (stack overflow)`. Codes named: `0xC00000FD` stack overflow,
-  `0xC0000409` fail-fast, `0xC0000005` access violation, `0xC0000374` heap corruption,
+  `0xC0000409` fail-fast, `0xC0000005` access violation, `0xC0000006` a file could not be
+  read back from the disk (#9936, below), `0xC0000374` heap corruption,
   `0xC0000017` no memory, `0xC000013A` console closed, 1 an error exit or ended from
   outside, 101 a panic in the main thread, 1067 process aborted (Windows'
   ERROR_PROCESS_ABORTED), `0xFFFFFFFF` exit code -1 (#5829). Windows only; `NVF_EXIT_WATCH=0` turns it off.
+- `0xC0000006` is STATUS_IN_PAGE_ERROR: Windows could not read a page of a mapped file (the
+  program, a DLL, an archive) when it was needed [documented: Microsoft, "NTSTATUS Values"];
+  a failing or disconnected drive does that [hypothesis for the one player's run seen]. The
+  exit line, the crash handler's line when it runs, and the launcher's message say to check
+  the drive. The crash handler then names no overlay and no foreign code: whichever code
+  touched the page is not what failed [design].
 - The line is part of the run log, so it is in the log sent with the crash, and the next
   start repeats it (`run log: the previous run's process ended with exit code …`).
 - Something outside that ends the game writes `run log: ended from outside: <key> (<words>)`

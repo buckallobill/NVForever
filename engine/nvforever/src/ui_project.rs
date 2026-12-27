@@ -15,7 +15,7 @@ use crate::nif_mirror::{self, MirrorSystems, Rigs, Visuals};
 use bevy::prelude::*;
 use fnv_game::nif_blocks::ModelView;
 use fnv_sim::FormId;
-use nvf_assets::actor::ShapeName;
+use nvf_assets::actor::{LimbShape, ShapeName};
 use nvf_assets::NifMaterial;
 use nvf_play::tiles::projected_ui::ProjectedUiTargets;
 use std::collections::{HashMap, HashSet};
@@ -125,6 +125,33 @@ fn matching_meshes(
     }
 }
 
+/// Map a complete projected image directly across a display mesh's UV bounds
+/// `[lo, hi] -> [0, 1] x [0, 1]`, independently of which UV subrectangle its
+/// original texture addressed and without letterboxing borders.
+/// Only evaluated on bind and texture replacement, never in the idle path.
+fn display_uv(mesh: &Mesh) -> Option<bevy::math::Affine2> {
+    let bevy::mesh::VertexAttributeValues::Float32x2(uvs) = mesh.attribute(Mesh::ATTRIBUTE_UV_0)? else {
+        return None;
+    };
+    let mut lo = Vec2::splat(f32::INFINITY);
+    let mut hi = Vec2::splat(f32::NEG_INFINITY);
+    for &uv in uvs {
+        let uv = Vec2::from_array(uv);
+        if !uv.is_finite() {
+            return None;
+        }
+        lo = lo.min(uv);
+        hi = hi.max(uv);
+    }
+    let span = hi - lo;
+    if !span.is_finite() || span.min_element() <= 0.0 {
+        return None;
+    }
+    let scale = Vec2::ONE / span;
+    let shift = -lo * scale;
+    (scale.is_finite() && shift.is_finite()).then(|| bevy::math::Affine2::from_scale_angle_translation(scale, 0.0, shift))
+}
+
 fn projected_material(source: &NifMaterial, image: Handle<Image>) -> NifMaterial {
     let mut m = source.clone();
     m.base.base_color = Color::WHITE;
@@ -143,6 +170,7 @@ fn bind(
     rigs: Rigs,
     visuals: Visuals,
     tree: TreeNodes,
+    displays: Query<&LimbShape>,
     mut mesh_mats: Query<&mut MeshMaterial3d<NifMaterial>>,
     mut materials: Option<ResMut<Assets<NifMaterial>>>,
     mut bound: ResMut<BoundSurfaces>,
@@ -203,14 +231,21 @@ fn bind(
 
     // Bind new targets or refresh existing owned materials when the projected image changes.
     for (entity, image) in desired {
+        let fit = || displays.get(entity).ok().and_then(|mesh| display_uv(&mesh.mesh()));
         let Ok(mut mat) = mesh_mats.get_mut(entity) else {
             continue;
         };
         if let Some(existing) = bound.entries.get_mut(&entity) {
             if mat.0 == existing.owned || field.as_deref().is_some_and(|field| field.projection_wrapped(entity, &mat.0, &existing.owned)) {
                 if existing.image != image {
+                    let fallback_uv = materials
+                        .get(&existing.original)
+                        .map(|m| m.base.uv_transform)
+                        .unwrap_or(bevy::math::Affine2::IDENTITY);
+                    let next_uv = fit().unwrap_or(fallback_uv);
                     if let Some(mut owned_asset) = materials.get_mut(&existing.owned) {
                         owned_asset.base.base_color_texture = Some(image.clone());
+                        owned_asset.base.uv_transform = next_uv;
                     }
                     if let Some(field) = field.as_deref_mut() {
                         field.replace_source(entity, &existing.owned, &existing.owned, materials);
@@ -231,7 +266,11 @@ fn bind(
         let field_source = field.as_deref().and_then(|field| field.underlying(entity, &mat.0));
         let original = field_source.clone().unwrap_or_else(|| mat.0.clone());
         let source = materials.get(&original).cloned().unwrap_or_default();
-        let owned = materials.add(projected_material(&source, image.clone()));
+        let mut projection = projected_material(&source, image.clone());
+        if let Some(uv) = fit() {
+            projection.base.uv_transform = uv;
+        }
+        let owned = materials.add(projection);
         if let (Some(field), Some(source)) = (field.as_deref_mut(), field_source) {
             field.replace_source(entity, &source, &owned, materials);
         } else {
@@ -284,6 +323,74 @@ mod tests {
         let mut script = app.world_mut().resource_mut::<nvf_play::script::ScriptState>();
         let game = &mut script.rt.as_mut().unwrap().game;
         game.extra.entry(FormId::PLAYER_REF).or_default().av_temporary.insert(49, if on { 1.0 } else { 0.0 });
+    }
+
+    #[test]
+    fn projected_display_maps_full_uv_bounds_edge_to_edge_and_rejects_degenerate_uvs() {
+        let (mut app, display, adjacent, base, target, _) = wrist_app();
+        let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, default());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![
+            [0.0f32, 0., 0.], [4., 0., 0.], [4., 3., 0.], [0., 3., 0.],
+        ]);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![
+            [0.1f32, 0.2], [0.7, 0.2], [0.7, 0.6], [0.1, 0.6],
+        ]);
+        mesh.insert_indices(bevy::mesh::Indices::U16(vec![0, 1, 2, 0, 2, 3]));
+        let mut flat = mesh.clone();
+        flat.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.1f32, 0.2]; 4]);
+        assert!(display_uv(&flat).is_none());
+        flat.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[f32::NAN, 0.2]; 4]);
+        assert!(display_uv(&flat).is_none());
+        app.world_mut().entity_mut(display).insert(LimbShape {
+            cap: false, partitions: default(), cpu: mesh.into(), shaped: None, bones: vec![], binds: None,
+        });
+        app.update();
+        let owned = handle(&app, display);
+        let uv = |app: &App, id: &Handle<NifMaterial>| {
+            app.world().resource::<Assets<NifMaterial>>().get(id).unwrap().base.uv_transform
+        };
+        let fit = uv(&app, &owned);
+        // Full mesh UV bounds [0.1..0.7] x [0.2..0.6] map directly to [0..1] x [0..1] without pillarboxes.
+        assert!(fit.transform_point2(Vec2::new(0.1, 0.2)).abs_diff_eq(Vec2::ZERO, 1e-5));
+        assert!(fit.transform_point2(Vec2::splat(0.4)).abs_diff_eq(Vec2::splat(0.5), 1e-5));
+        assert!(fit.transform_point2(Vec2::new(0.7, 0.6)).abs_diff_eq(Vec2::ONE, 1e-5));
+        assert_eq!(uv(&app, &handle(&app, adjacent)), uv(&app, &base));
+        let resized = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
+        app.world_mut().resource_mut::<ProjectedUiTargets>().insert_synthetic_image_for_test(target.clone(), resized, 80, 60);
+        app.update();
+        assert_eq!(handle(&app, display), owned);
+        let fit = uv(&app, &owned);
+        assert!(fit.transform_point2(Vec2::new(0.1, 0.2)).abs_diff_eq(Vec2::ZERO, 1e-5));
+        assert!(fit.transform_point2(Vec2::new(0.7, 0.6)).abs_diff_eq(Vec2::ONE, 1e-5));
+
+        // Valid -> degenerate UVs on texture replacement restores the original authored UV transform.
+        let mut deg = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, default());
+        deg.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.1f32, 0.2]; 4]);
+        app.world_mut().entity_mut(display).insert(LimbShape {
+            cap: false, partitions: default(), cpu: deg.into(), shaped: None, bones: vec![], binds: None,
+        });
+        let replaced_deg = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
+        app.world_mut().resource_mut::<ProjectedUiTargets>().insert_synthetic_image_for_test(target.clone(), replaced_deg, 80, 60);
+        app.update();
+        assert_eq!(uv(&app, &owned), uv(&app, &base));
+
+        // Valid -> missing LimbShape on texture replacement also restores the original authored UV transform.
+        let mut valid_again = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, default());
+        valid_again.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![
+            [0.1f32, 0.2], [0.7, 0.2], [0.7, 0.6], [0.1, 0.6],
+        ]);
+        app.world_mut().entity_mut(display).insert(LimbShape {
+            cap: false, partitions: default(), cpu: valid_again.into(), shaped: None, bones: vec![], binds: None,
+        });
+        let replaced_ok = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
+        app.world_mut().resource_mut::<ProjectedUiTargets>().insert_synthetic_image_for_test(target.clone(), replaced_ok, 80, 60);
+        app.update();
+        assert!(uv(&app, &owned).transform_point2(Vec2::new(0.7, 0.6)).abs_diff_eq(Vec2::ONE, 1e-5));
+        app.world_mut().entity_mut(display).remove::<LimbShape>();
+        let replaced_missing = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
+        app.world_mut().resource_mut::<ProjectedUiTargets>().insert_synthetic_image_for_test(target, replaced_missing, 80, 60);
+        app.update();
+        assert_eq!(uv(&app, &owned), uv(&app, &base));
     }
 
     #[test]

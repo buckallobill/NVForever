@@ -1,0 +1,17 @@
+[[scenario]]
+name = "meal-after-talk"
+manual = "meal_before_talk.png, meal_during_talk.png, meal_after_talk.png, meal_after_talk_late.png: the plate lies on the table in front of Easy Pete in each"
+source = "#8593 (player report R-KLU2KG4H, 0.10.0): after talking to Easy Pete in his booth, his plate hung in the air above the far end of the table while he played SitTableChairEatB; before that he played the talk variant TableChairEatTalkB"
+note = "Easy Pete eats at noon (SitTableChairEatB), talks (TableChairEatTalkB, whose meal is its own anim object aoTableChairEatingGenericMealTalk) and eats again after a real Tab says goodbye. Both idles' files (SitTableChairEatA.kf, SitTableChairEatTalkA.kf: the B idles name the A files) give Bip01 NonAccum the same constant pose, 36.8 up and turned [observed: fnvtool nif decode]. Frames meal_*.png: the plate on the table before, during and after the talk [observed 2026-12-19 on main 2b705e2ff8]"
+areas = ["idles", "residents"]
+paths = ["engine/nvforever/src/anim_objects.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_GOTO = "10:-420:-640:3460", NVF_PLAY_TEST_LOOK = "11:170:-25", NVF_PLAY_TEST_TALK = "16:EasyPeteRef=", NVF_PLAY_TEST_TALK_DELAY = "20", NVF_PLAY_TEST_KEYS = "38:tab", NVF_PLAY_TEST_SHOTS = "14:meal_before_talk.png,26:meal_during_talk.png,44:meal_after_talk.png,55:meal_after_talk_late.png" }
+args = ["--cell", "GSProspectorSaloonInterior", "--play", "--no-voice", "--hour", "12", "--size", "1280x720"]
+run_seconds = 58
+expect = [
+  { re = 'idle: EasyPeteRef plays SitTableChairEatB ', label = "Easy Pete eats at his booth table" },
+  { re = 'anim object: 00104C80 holds meshes\\animobjects\\aogenericmeal\.nif on Bip01 NonAccum \(aoTableChairEatingGenericMeal', label = "the meal hangs from Bip01 NonAccum" },
+  { re = 'anim object: 00104C80 holds meshes\\animobjects\\aogenericmeal\.nif on Bip01 NonAccum \(aoTableChairEatingGenericMealTalk', label = "the talk idle's meal hangs from Bip01 NonAccum too" },
+  { re = 'dialogue: choose Some\(\d\) by Tab', label = "Tab says goodbye" },
+  { re = 'test aid: screenshot .*meal_after_talk_late\.png', label = "the last frame is saved" },
+]

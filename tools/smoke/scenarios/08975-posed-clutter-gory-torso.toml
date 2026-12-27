@@ -1,0 +1,11 @@
+[[scenario]]
+name = "posed-clutter-gory-torso"
+source = "issue #8961 (docs/spec-notes/dead-on-spawn.md §5.5): a skinned shape on the model's root is drawn from the posed bones, not from its bind pose"
+areas = ["world", "ragdoll", "physics"]
+paths = ["engine/nvf-assets/src/model/posed_skin.rs", "engine/nvf-play/src/clutter_pose.rs", "engine/nvf-play/src/script_draw.rs", "engine/nvforever/src/world.rs"]
+args = ["--cell", "SLCavern01INT", "--play", "--no-voice", "--no-messages"]
+run_seconds = 14
+expect = [
+  { re = 'clutter pose: 0x001567D2 \S*gorycorpseparts\.nif: 1 skinned shape\(s\) drawn from the posed bones', label = "the gory torso's skin lies with its bones" },
+  { re = 'clutter pose: 0x001567D2 \S*gorycorpseparts\.nif drawn in its stored pose \(2 bodies\)', label = "from the two bodies its reference stores" },
+]

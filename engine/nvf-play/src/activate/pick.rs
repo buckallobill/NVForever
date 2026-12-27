@@ -282,10 +282,23 @@ pub fn choose_inside_with_body(
     boxes: impl IntoIterator<Item = BoxSpan>,
     reach: f32,
     yields: impl Fn(u32, u32) -> bool,
-    body_distance: impl FnMut(u32) -> Option<f32>,
+    mut body_distance: impl FnMut(u32) -> Option<f32>,
     mut accept: impl FnMut(u32) -> bool,
 ) -> Option<Pick> {
     let all: Vec<BoxSpan> = boxes.into_iter().collect();
+    choose_inside_with_body_dyn(hit, raw, all, reach, &yields, &mut body_distance, &mut accept)
+}
+
+#[inline(never)]
+fn choose_inside_with_body_dyn(
+    hit: Option<RayHit>,
+    raw: Option<RayHit>,
+    all: Vec<BoxSpan>,
+    reach: f32,
+    yields: &dyn Fn(u32, u32) -> bool,
+    body_distance: &mut dyn FnMut(u32) -> Option<f32>,
+    mut accept: &mut dyn FnMut(u32) -> bool,
+) -> Option<Pick> {
     let mut picked = choose_precise_or_rough(hit, all.iter().map(|b| (b.0, b.1, b.3)), reach, body_distance, &mut accept)?;
     let limit = raw.map_or(reach, |h| (h.distance + SURFACE_SLACK).min(reach));
     // Each step goes to a reference inside the last one; a reference is taken once.

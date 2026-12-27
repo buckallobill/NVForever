@@ -196,7 +196,7 @@ fn install_cached_rig(app: &mut App) -> (Entity, Entity) {
                 }).collect() }), rotation: Channel::Static(None), euler: None,
             scale: Channel::Static(None), per_cycle: None,
         }))], priorities: vec![98], skipped: 0, accum_root: None, text_keys: vec![],
-        visibility: vec![], emitters: vec![], materials: vec![], free: vec![], free_visibility: vec![], lights: vec![],
+        visibility: vec![], emitters: vec![], materials: vec![], free: vec![], head_track: None, free_visibility: vec![], lights: vec![],
     });
     body.body.as_mut().unwrap().first.as_mut().unwrap().clips.insert(ClipKey::PipBoy(false),
         Some(Arc::new(ClipInfo::new("owned/coupled.kf".into(),clip,None))));

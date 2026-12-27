@@ -296,9 +296,9 @@ fn seen_hit(hit: Option<fnv_phys::world::RayHit>, c: &Candidate) -> bool {
     }
 }
 
-/// A game setting's float from the load order.
+/// A game setting's float as it is now.
 fn game_float(sim: &SimState, name: &str) -> Option<f32> {
-    match sim.forms.settings.get(&name.to_ascii_lowercase()) {
+    match sim.world.setting_value(name) {
         Some(GameSetting::Float(v)) => Some(*v),
         _ => None,
     }

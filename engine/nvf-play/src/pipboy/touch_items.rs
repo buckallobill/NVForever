@@ -8,6 +8,7 @@ use crate::menu::{
 use bevy::asset::uuid::Uuid;
 use bevy::input::touch::{TouchInput, TouchPhase};
 use bevy::prelude::*;
+use fnv_util::words::{tr, trf};
 use std::collections::VecDeque;
 mod binding;
 
@@ -382,26 +383,26 @@ impl TouchItems {
             return false;
         };
         let Some((menu, guard)) = active.0.as_ref().zip(guard).filter(|(m, g)| m.row_is(g)) else {
-            self.message = "Inventory changed; drag again.".into();
+            self.message = tr("Inventory changed; drag again.").into();
             return false;
         };
         let row = &menu.list(Side::Player).rows[guard.index];
         if hotkeys.is_ammo_swap(slot) || row.count <= 0 || row.live || row.folder.is_some() {
-            self.message = "This item cannot be assigned to that slot.".into();
+            self.message = tr("This item cannot be assigned to that slot.").into();
             return false;
         }
         let candidate = Slot { item: row.item.0, mods: row.mods, condition: row.condition };
         if !binding::available(world, candidate) {
-            self.message = "That item is no longer carried; drag again.".into();
+            self.message = tr("That item is no longer carried; drag again.").into();
             return false;
         }
         match hotkeys.assign(slot, candidate, row.kind) {
             Ok(_) => {
-                self.message = format!("Slot {}: {}", slot + 1, row.name);
+                self.message = trf("Slot {n}: {name}", &[("n", &(slot + 1)), ("name", &row.name)]);
                 true
             }
             Err(_) => {
-                self.message = "This item cannot be assigned to that slot.".into();
+                self.message = tr("This item cannot be assigned to that slot.").into();
                 false
             }
         }

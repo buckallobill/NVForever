@@ -899,7 +899,9 @@ fn restore_mesh_rtt(world: &mut World, entity: Entity) {
     let Some(orig) = e.take::<RttOriginal>() else { return };
     if let Some((layers, no_shadow)) = orig.viewmodel {
         e.remove::<MeshMaterial3d<NifMaterial>>();
-        if let Some(layers) = layers {
+        // As its place's slot wants them now: a seamless door may have been crossed since.
+        let placed = e.get::<crate::place_layers::PlaceLayered>().copied();
+        if let Some(layers) = crate::place_layers::restored(placed.as_ref(), layers.as_ref()) {
             e.insert(layers);
         } else {
             e.remove::<RenderLayers>();

@@ -74,6 +74,13 @@ tests. Smoke scenario `companion-wheel-boone`. Follows `docs/design/followers.md
   conversation [documented: SetPlayerTeammate]. `Runtime::talk_after`,
   `Game::open_companion_wheel`. With a menu or a conversation already open it is talked to
   instead [design].
+- A Code Mod companion (made a teammate by a Code Mod's `set-companion`) keeps the wheel:
+  activating it opens the wheel and not the Code Mods 0.2 activator prompt or programmatic
+  dialogue root registered for it. When a dialogue root is registered for the companion
+  (`Phase2cBridge::find_dialogue_root`, by reference or base) the wheel's Talk opens that
+  root, in the shape activation opens a root, instead of the authored GREETING topic
+  [design, #9728]; every other command is the authored one. An ordinary NPC with a root
+  still opens it on activation.
 - **MenuMode 1075** [hypothesis: the GECK wiki's MenuMode list as remembered, between
   the Vigor Tester's 1074 and the trait menu's 1084, both observed; no shipped script asks
   for it, the export lacks the page]. While open, the game is held as behind every menu:
@@ -189,6 +196,12 @@ scripts do the work [observed, FalloutNV.esm]:
   wait does not. Seen in the original: a teammate's IsSneaking followed the player's in the
   same sample, on and off; with the teammate flag cleared, the same NPC on its Follow
   package did not sneak [observed: npc-behaviour-compare.md §15.1].
+- [design, #9094] In co-op, a guest-led teammate on a Follow or Accompany package
+  targeting the player mirrors the stance sent by its own guest leader. A missing,
+  disconnected or loading stand-in contributes no sneak stance. The host shares the
+  guest-led teammate's stance even when its body is drawn only on a guest's screen. On a
+  guest, the local crouch system (`sneaking.rs`) leaves the host's NPCs alone: their stance
+  comes from the host.
 - As it starts it says FollowersStealthing ("Going stealthy…", Cass's line) when it has a
   line and is not saying another [hypothesis: when the topic is said]
   (`Game::companions_sneak`).

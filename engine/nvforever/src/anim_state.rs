@@ -27,6 +27,10 @@
 //! An NPC or creature landing after a jump or fall reads 12 as the player does
 //! (`fnv_actor::jump::JumpState::landing`, actor-jumps.md) [hypothesis].
 //!
+//! A jump or fall also tells its group, the loop in the air and then the landing
+//! (`AnimState::jump`), which JIP's SetOnPlayGroupEventHandler hears; a body with no jump
+//! clips tells none. The weapon's attack and reload groups are not told [gap left, #10037].
+//!
 //! At exit `anim state summary` counts how often each action began on an actor (the
 //! smoke test `anim-state` reads it).
 //!
@@ -42,7 +46,7 @@ use crate::locomotion::{Dying, Flinch, Locomotion};
 use crate::weapons::WeaponHold;
 use bevy::prelude::*;
 use fnv_actor::weapon::Stage;
-use fnv_game::anim_state::{AnimAction, AnimState, MoveDir};
+use fnv_game::anim_state::{jump_group, AnimAction, AnimState, MoveDir};
 use fnv_game::idles::IdleSource;
 use fnv_extender::nvse_knvse::SequenceInfo;
 use fnv_sim::FormId;
@@ -231,6 +235,8 @@ fn tell(
             // Drawn without a locomotion (posed by a test aid): standing.
             None => (MoveDir::None, Some("Idle")),
         };
+        // In the air or landing, with a jump clip to play (creatures have none).
+        let jump = lo.filter(|l| (l.jump.falling() || l.jump.landing()) && l.jump_clip().is_some()).map(|l| jump_group(l.jump.landing(), moving));
         let forced_hit = flinch.is_some_and(|f| f.forced && clock < f.at + f.clip.clip.length());
         // The clip its body plays, without the `meshes\` its path starts with (kNVSE's
         // sequence paths are under meshes).
@@ -249,7 +255,7 @@ fn tell(
             }
             rel
         });
-        let st = AnimState { action, moving, group, iron_sights: false, throwing: false, mine: false, forced_hit, at: 0.0, clip };
+        let st = AnimState { action, moving, group, jump, iron_sights: false, throwing: false, mine: false, forced_hit, at: 0.0, clip };
         if !told.contains(&rig.reference) && stats.actors.contains(&rig.reference) {
             stats.again += 1;
             if stats.again <= LOGGED_CHANGES {
@@ -275,7 +281,11 @@ fn tell(
     let moving = intent.as_deref().map_or(MoveDir::None, |i| MoveDir::of(i.right, i.forward, 0.01));
     let iron_sights = combat.as_deref().zip(weapon.as_deref()).is_some_and(|(c, w)| c.player_sights_up(w, aiming));
     // Landing after a jump reads 12 (`AnimAction::WaitForSpecialIdle`, hypothesis).
-    let landing = body.as_deref().is_some_and(|b| b.landing()).then_some(AnimAction::WaitForSpecialIdle);
+    let lands = body.as_deref().is_some_and(|b| b.landing());
+    let landing = lands.then_some(AnimAction::WaitForSpecialIdle);
+    // Off the ground again while the last landing's clip plays out: the new jump's loop.
+    let falls = body.as_deref().is_some_and(|b| b.falling());
+    let jump = (falls || lands).then(|| jump_group(!falls, moving));
     // IsPlayerActionActive 2 from a throw's first frame of 5 (`THROW_ACTION_SECONDS`).
     let winding = weapon_action == Some(AnimAction::ThrowWindUp);
     let was_winding = throw_began.is_some_and(|(_, w)| w);
@@ -310,7 +320,7 @@ fn tell(
         }
         rel
     });
-    let st = AnimState { action: weapon_action.or(idle_action).or(landing), moving, group: Some(group(moving, !walk)), iron_sights, throwing, mine, forced_hit: false, at: 0.0, clip: player_clip };
+    let st = AnimState { action: weapon_action.or(idle_action).or(landing), moving, group: Some(group(moving, !walk)), jump, iron_sights, throwing, mine, forced_hit: false, at: 0.0, clip: player_clip };
     stats.note(FormId::PLAYER_REF.0, &st);
     updates.push((FormId::PLAYER_REF, st));
     let gone_list: Vec<u32> = told.difference(now).copied().collect();

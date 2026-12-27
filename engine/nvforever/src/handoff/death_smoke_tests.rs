@@ -46,7 +46,7 @@ fn authored_save(path: &Path) -> Vec<u8> {
     header.place.feet = [123.0, -45.0, 67.0];
     header.place.heading_deg = 81.0;
     header.game_hour = 13.0;
-    fnv_save::write(path, &header, &[], &serde_json::to_vec(&body).unwrap(), false).unwrap();
+    fnv_save::write(path, &header, &[], &fnv_game::snapshot_serde::save_body_to_vec(&body).unwrap(), false).unwrap();
     let (checked, _, order) = nvf_play::save::read_for_load(path, &[]).unwrap();
     assert_eq!(checked.player_name, header.player_name);
     assert!(order.is_none());
@@ -145,7 +145,7 @@ fn unaided_successor_child() {
     assert_eq!(parsed.pos.as_deref(), Some(format!("123,-45,{}", 67.0 + nvf_play::player::EYE_HEIGHT).as_str()));
     let (header, body, _) = nvf_play::save::read_for_load(&selected, &[]).unwrap();
     assert_eq!(header.player_name, "Authored living recovery sentinel");
-    assert_eq!(serde_json::to_value(pending.body).unwrap(), serde_json::to_value(body).unwrap());
+    assert_eq!(fnv_game::snapshot_serde::save_body_to_value(&pending.body).unwrap(), fnv_game::snapshot_serde::save_body_to_value(&body).unwrap());
     assert_eq!(std::fs::read(selected).unwrap(), before);
     println!("UNAIDED_RECOVERY_SUCCESSOR_COMPLETE");
 }

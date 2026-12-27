@@ -467,6 +467,14 @@ impl Game<'_> {
         self.extra.get(&actor).and_then(|e| e.current_package).and_then(|p| self.package_def(&p)).is_some_and(|d| d.has(flag))
     }
 
+    /// Whether `actor`'s current package has it run with its weapon out: Always Run and
+    /// Weapon Drawn, or Pretend In Combat, which does both here
+    /// ([`Game::wants_weapon_out`]) [design, #9214].
+    pub fn package_charges(&self, actor: FormId) -> bool {
+        use crate::package::flags;
+        (self.package_has(actor, flags::ALWAYS_RUN) && self.package_has(actor, flags::WEAPON_DRAWN)) || self.package_has(actor, flags::PRETEND_IN_COMBAT)
+    }
+
     /// Whether `actor`'s current package allows a Fallout behaviour (a
     /// `crate::package::fallout` bit): the bits count only on a package with "Skip
     /// Fallout Behavior" set (docs/spec-notes/packages.md §3); with no package, yes.

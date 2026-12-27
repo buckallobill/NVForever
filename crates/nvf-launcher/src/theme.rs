@@ -1186,3 +1186,219 @@ mod tests {
     }
 
 }
+
+/// What a launcher button is, so a theme can dress each kind (docs/design/launcher-custom-themes.md,
+/// phase 3): a picture for `Play`, `Regular` and `Tab` buttons on the launcher's own pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// The big Play button.
+    Play,
+    /// A regular button (Open folder, Cancel, Apply, the smaller big buttons).
+    Regular,
+    /// A page tab (the sidebar and the Settings tabs).
+    Tab,
+    /// A button with its own colours (the red danger buttons, the gold Save-style buttons):
+    /// never dressed.
+    Own,
+}
+
+/// Whether a palette is [`scoped`] (the theme editor, drawn in its base's colours): it wears no
+/// button pictures.
+#[cfg(feature = "desktop")]
+pub fn is_scoped() -> bool {
+    SCOPED.with(|s| s.get().is_some())
+}
+
+/// A launcher button: built by [`button`] / [`selectable`], added with `ui.add`. Without a
+/// picture for its kind it is `egui::Button` as it was built (same calls, same drawing); with
+/// one, the picture, a hover or pressed look and a label plate are drawn under the label.
+#[cfg(feature = "desktop")]
+pub struct ThemedButton<'a> {
+    kind: Kind,
+    atoms: egui::Atoms<'a>,
+    selected: Option<bool>,
+    marked: Option<bool>,
+    small: bool,
+    min_size: Option<egui::Vec2>,
+    fill: Option<Color32>,
+    stroke: Option<egui::Stroke>,
+    frame: Option<bool>,
+    #[allow(dead_code)]
+    on: bool,
+    #[allow(dead_code)]
+    ink: Option<Color32>,
+}
+
+#[cfg(feature = "desktop")]
+#[allow(clippy::disallowed_methods)]
+impl<'a> ThemedButton<'a> {
+    fn plain(self) -> egui::Button<'a> {
+        let mut b = match self.selected {
+            Some(on) => egui::Button::selectable(on, self.atoms),
+            None => egui::Button::new(self.atoms),
+        };
+        if let Some(m) = self.marked {
+            b = b.selected(m);
+        }
+        if self.small {
+            b = b.small();
+        }
+        if let Some(v) = self.min_size {
+            b = b.min_size(v);
+        }
+        if let Some(c) = self.fill {
+            b = b.fill(c);
+        }
+        if let Some(s) = self.stroke {
+            b = b.stroke(s);
+        }
+        if let Some(f) = self.frame {
+            b = b.frame(f);
+        }
+        b
+    }
+
+    /// Like `egui::Button::selected`.
+    pub fn selected(mut self, on: bool) -> Self {
+        self.marked = Some(on);
+        self
+    }
+
+    pub fn small(mut self) -> Self {
+        self.small = true;
+        self
+    }
+
+    pub fn min_size(mut self, size: egui::Vec2) -> Self {
+        self.min_size = Some(size);
+        self
+    }
+
+    pub fn fill(mut self, fill: impl Into<Color32>) -> Self {
+        self.fill = Some(fill.into());
+        self
+    }
+
+    pub fn stroke(mut self, stroke: impl Into<egui::Stroke>) -> Self {
+        self.stroke = Some(stroke.into());
+        self
+    }
+
+    pub fn frame(mut self, frame: bool) -> Self {
+        self.frame = Some(frame);
+        self
+    }
+
+    /// The tab is the page on show: drawn pressed over its picture.
+    pub fn on(mut self, on: bool) -> Self {
+        self.on = on;
+        self
+    }
+
+    /// The colour of the label, when the caller sets it (the plate keeps 4.5:1 with it).
+    pub fn ink(mut self, ink: Color32) -> Self {
+        self.ink = Some(ink);
+        self
+    }
+}
+
+#[cfg(feature = "desktop")]
+impl egui::Widget for ThemedButton<'_> {
+    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        #[cfg(feature = "desktop")]
+        if self.frame != Some(false) {
+            if let Some(look) = crate::button_look::look_for(ui, self.kind) {
+                return self.with_look(ui, look);
+            }
+        }
+        self.plain().ui(ui)
+    }
+}
+
+#[cfg(feature = "desktop")]
+#[allow(clippy::disallowed_methods)]
+impl ThemedButton<'_> {
+    /// The button over its picture: egui's button with no fill or stroke of its own, between a
+    /// slot kept for the picture, the tint and the plate.
+    fn with_look(self, ui: &mut egui::Ui, look: crate::button_look::Look) -> egui::Response {
+        let visuals = ui.visuals();
+        let on = self.on || self.selected == Some(true) || self.marked == Some(true);
+        let (plate, ink) = match (self.kind, on) {
+            (Kind::Play, _) => (p().gold, p().on_gold),
+            (_, true) => (visuals.selection.bg_fill, visuals.selection.stroke.color),
+            _ => (p().button, visuals.widgets.inactive.fg_stroke.color),
+        };
+        let plate = self.fill.filter(|c| c.a() == 255).unwrap_or(plate);
+        let ink = self.ink.unwrap_or(ink);
+        let slot = ui.painter().add(egui::Shape::Noop);
+        let mut b = egui::Button::new(self.atoms).fill(Color32::TRANSPARENT).stroke(egui::Stroke::NONE);
+        if self.small {
+            b = b.small();
+        }
+        if let Some(v) = self.min_size {
+            b = b.min_size(v);
+        }
+        let r = egui::Widget::ui(b, ui);
+        let state = look_state(&r, on);
+        let shapes = crate::button_look::shapes(&look, state, r.enabled(), r.rect, plate, ink);
+        ui.painter().set(slot, egui::Shape::Vec(shapes));
+        r
+    }
+}
+
+/// How a button with a picture is drawn: pressed (or on), hovered, or at rest.
+#[cfg(feature = "desktop")]
+fn look_state(r: &egui::Response, on: bool) -> crate::button_look::State {
+    use crate::button_look::State;
+    if !r.enabled() {
+        State::Normal
+    } else if on || r.is_pointer_button_down_on() {
+        State::Pressed
+    } else if r.hovered() {
+        State::Hover
+    } else {
+        State::Normal
+    }
+}
+
+/// Draws the picture of `kind` under a button that paints itself (`big_button`) in `rect`, and
+/// says whether there was one (then it draws no fill or stroke of its own).
+#[cfg(feature = "desktop")]
+pub fn paint_look(ui: &egui::Ui, kind: Kind, rect: egui::Rect, r: &egui::Response, plate: Color32, ink: Color32) -> bool {
+    let Some(look) = crate::button_look::look_for(ui, kind) else { return false };
+    let shapes = crate::button_look::shapes(&look, look_state(r, false), r.enabled(), rect, plate, ink);
+    ui.painter().extend(shapes);
+    true
+}
+
+/// Every launcher button is built here, never with `egui::Button` or `ui.button` directly
+/// (`clippy.toml` refuses those). Without a picture it draws the same as `egui::Button::new`.
+#[cfg(feature = "desktop")]
+pub fn button<'a>(kind: Kind, atoms: impl egui::IntoAtoms<'a>) -> ThemedButton<'a> {
+    ThemedButton { kind, atoms: atoms.into_atoms(), selected: None, marked: None, small: false, min_size: None, fill: None, stroke: None, frame: None, on: false, ink: None }
+}
+
+/// A button that shows whether it is on, like `ui.selectable_label`. Without a picture it draws
+/// the same.
+#[cfg(feature = "desktop")]
+pub fn selectable<'a>(kind: Kind, selected: bool, atoms: impl egui::IntoAtoms<'a>) -> ThemedButton<'a> {
+    ThemedButton { selected: Some(selected), ..button(kind, atoms) }
+}
+
+/// `ui.selectable_value` as a regular button of the launcher. Without a picture it draws the same.
+#[cfg(feature = "desktop")]
+pub fn selectable_value<'a, V: PartialEq>(ui: &mut egui::Ui, current: &mut V, value: V, atoms: impl egui::IntoAtoms<'a>) -> egui::Response {
+    let mut r = ui.add(selectable(Kind::Regular, *current == value, atoms));
+    if r.clicked() && *current != value {
+        *current = value;
+        r.mark_changed();
+    }
+    r
+}
+
+/// A button that opens a menu ("More", "…"). Every one is made here, never with `ui.menu_button`
+/// (`clippy.toml` refuses that). Draws the same.
+#[allow(clippy::disallowed_methods)]
+pub fn menu_button<'a>(ui: &mut egui::Ui, text: impl egui::IntoAtoms<'a>, content: impl FnOnce(&mut egui::Ui)) -> egui::Response {
+    ui.menu_button(text, content).response
+}

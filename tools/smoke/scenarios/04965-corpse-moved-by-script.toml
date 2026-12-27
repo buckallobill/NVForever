@@ -1,0 +1,16 @@
+[[scenario]]
+name = "corpse-moved-by-script"
+source = "#6119, docs/spec-notes/ragdoll.md §4 [design]: a script's MoveTo on a body whose ragdoll lies at rest takes the body along; until 2026-12-25 it stayed where the actor had died and player.GetLineOfSight looked for it there"
+note = "VERT1GSRoachHuntedREF (0x00168D1A, south of Goodsprings, as in getlos-dead-body) is killed where it stands, some 1,000 units from the player, and 7 s later moved 200 units north of the player, who looks north; its body then lies in view (1), and behind the camera once the view is turned south (0)"
+areas = ["deaths", "physics", "detection"]
+paths = ["engine/nvforever/src/ragdoll.rs", "engine/nvforever/src/residents.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_LOOK = "3:0:-15,18:180:-15", NVF_PLAY_TEST_CONSOLE = "4:00168D1A.killactor;4.3:close;11:00168D1A.moveto player 0 200 20;11.3:close;16:player.getlineofsight 00168D1A;16.3:close;20:player.getlineofsight 00168D1A;20.3:close" }
+args = ["--play", "--pos=-58300,-38400,5900", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 22
+order = [[
+  { re = 'ragdoll: actor 00168D1A at rest at', label = "the roach's body lies where it died" },
+  { re = 'ragdoll: actor 00168D1A: a script moved it: its body goes to \(-58300, -38200, ', label = "MoveTo takes the body along" },
+  { re = 'ragdoll: actor 00168D1A at rest at \(-58[23]\d\d, -38[12]\d\d, ', label = "and it comes to rest there" },
+  { re = 'console: GetLineOfSight on player >> 1\.00', label = "its body in the camera's view: seen" },
+  { re = 'console: GetLineOfSight on player >> 0\.00', label = "behind the camera: not seen" },
+]]

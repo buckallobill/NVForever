@@ -220,42 +220,101 @@ impl Page {
     /// The page's title at the screen's top left: its setting's text when the load order
     /// defines it (`labels`, #1443), else the setting's name in capitals [design: headings
     /// in capitals are NVForever's choice, the words the settings' names, #2984; the
-    /// built-in table's `sInventoryItems` and `sData` follow these, #2212].
+    /// built-in table's `sInventoryItems` and `sData` follow these, #2212], in the language
+    /// chosen for NVForever's own words (#6511).
     pub fn title(self) -> &'static str {
-        use labels::label;
-        match self {
-            Page::Stats => label("sStats", "STATS"),
-            Page::Items => label("sInventoryItems", "ITEMS"),
-            Page::Data => label("sData", "DATA"),
+        let (setting, ours) = self.title_word();
+        labels::word(setting, ours)
+    }
+
+    /// The DATA page's co-op Social tab's number (`data::SOCIAL`): after the five the original
+    /// has, so their numbers stay; it is shown after Quests ([`Page::order`]) [design, #6648].
+    pub const SOCIAL_TAB: usize = 5;
+
+    /// The page's tab numbers, left to right as the tab line shows them: in a co-op session
+    /// the DATA page has its Social tab after Quests [design, #6648], else the five as they are.
+    pub fn order(self, social: bool) -> &'static [usize] {
+        if self == Page::Data && social {
+            &[0, 1, 2, Self::SOCIAL_TAB, 3, 4]
+        } else {
+            &[0, 1, 2, 3, 4]
         }
+    }
+
+    /// Tab `tab`'s word ([`Page::tabs`], the Social tab's own), "?" for no such tab.
+    pub fn tab_name(self, tab: usize) -> &'static str {
+        if self == Page::Data && tab == Self::SOCIAL_TAB {
+            return fnv_util::words::tr("Social");
+        }
+        self.tabs().get(tab).copied().unwrap_or("?")
     }
 
     /// The page's tabs, left to right: each one's setting's text when the load order
     /// defines it (`labels`, #1443), else the words of the setting's name [design, #2984;
-    /// "S.P.E.C.I.A.L." as the data's own text spells it, #1740].
+    /// "S.P.E.C.I.A.L." as the data's own text spells it, #1740], in the language chosen for
+    /// NVForever's own words (#6511).
     pub fn tabs(self) -> [&'static str; 5] {
-        use labels::label;
+        self.tab_words().map(|(setting, ours)| labels::word(setting, ours))
+    }
+
+    /// The page and its tab `tab` for the log ("ITEMS Weapons"): in English whatever the
+    /// screen shows.
+    pub fn log_name(self, tab: usize) -> String {
+        format!("{} {}", self.log_title(), self.log_tab(tab))
+    }
+
+    /// The page's title where Bevy's own font draws it (the glance's and the touch screen's
+    /// page buttons): the setting's text, else English, as that font has no other letters.
+    pub fn title_latin(self) -> &'static str {
+        let (setting, ours) = self.title_word();
+        labels::label(setting, ours)
+    }
+
+    /// The page for the log, in English.
+    pub fn log_title(self) -> &'static str {
+        self.title_word().1
+    }
+
+    /// Its tab `tab` for the log.
+    pub fn log_tab(self, tab: usize) -> &'static str {
+        if self == Page::Data && tab == Self::SOCIAL_TAB {
+            return "Social";
+        }
+        self.tab_words().get(tab).map_or("?", |w| w.1)
+    }
+
+    /// The title's setting, and NVForever's own word.
+    pub(crate) fn title_word(self) -> (&'static str, &'static str) {
+        match self {
+            Page::Stats => ("sStats", "STATS"),
+            Page::Items => ("sInventoryItems", "ITEMS"),
+            Page::Data => ("sData", "DATA"),
+        }
+    }
+
+    /// The tabs' settings, and NVForever's own words.
+    pub(crate) fn tab_words(self) -> [(&'static str, &'static str); 5] {
         match self {
             Page::Stats => [
-                label("sStatsStatus", "Status"),
-                label("sStatsSpecial", "S.P.E.C.I.A.L."),
-                label("sStatsSkills", "Skills"),
-                label("sStatsPerks", "Perks"),
-                label("sStatsGeneral", "General"),
+                ("sStatsStatus", "Status"),
+                ("sStatsSpecial", "S.P.E.C.I.A.L."),
+                ("sStatsSkills", "Skills"),
+                ("sStatsPerks", "Perks"),
+                ("sStatsGeneral", "General"),
             ],
             Page::Items => [
-                label("sInventoryWeapons", "Weapons"),
-                label("sInventoryApparel", "Apparel"),
-                label("sInventoryAid", "Aid"),
-                label("sInventoryMisc", "Misc"),
-                label("sInventoryAmmo", "Ammo"),
+                ("sInventoryWeapons", "Weapons"),
+                ("sInventoryApparel", "Apparel"),
+                ("sInventoryAid", "Aid"),
+                ("sInventoryMisc", "Misc"),
+                ("sInventoryAmmo", "Ammo"),
             ],
             Page::Data => [
-                label("sLocalMapTabText", "Local Map"),
-                label("sWorldMapTabText", "World Map"),
-                label("sQuestsTabText", "Quests"),
-                label("sMiscTabText", "Misc"),
-                label("sCommsTabText", "Radio"),
+                ("sLocalMapTabText", "Local Map"),
+                ("sWorldMapTabText", "World Map"),
+                ("sQuestsTabText", "Quests"),
+                ("sMiscTabText", "Misc"),
+                ("sCommsTabText", "Radio"),
             ],
         }
     }
@@ -365,8 +424,10 @@ pub struct PipBoy {
     pub page: Page,
     /// Where the menus are shown while up.
     pub frame: Frame,
-    /// Each page's tab (0 to 4).
+    /// Each page's tab (0 to 4; the DATA page's Social tab is [`Page::SOCIAL_TAB`]).
     pub tabs: [usize; 3],
+    /// A co-op session is on: the DATA page shows its Social tab ([`Page::order`]).
+    pub social: bool,
     /// The view before the Pip-Boy came up, given back when it is down.
     saved_pov: Option<Pov>,
     /// The tab of the tab line under the pointer ([`frame::hover_boxes`]).
@@ -401,6 +462,19 @@ pub struct Warming {
 }
 
 impl PipBoy {
+    /// The session began or ended: the DATA page's Social tab comes or goes, and a Pip-Boy
+    /// left on it moves to Quests.
+    pub fn set_social(&mut self, on: bool) {
+        if self.social == on {
+            return;
+        }
+        self.social = on;
+        let data = Page::Data.index();
+        if !on && self.tabs[data] == Page::SOCIAL_TAB {
+            self.tabs[data] = data::QUESTS;
+        }
+    }
+
     /// Whether a direct arm gesture owns the clip clock and pose.
     pub fn manual_pose(&self) -> bool {
         self.manual_pose
@@ -522,12 +596,21 @@ impl PipBoy {
 
     /// Show a page, or step a page's tab.
     pub fn apply(&mut self, input: PipBoyInput) {
+        let (page, tab) = self.target(input);
+        self.page = page;
+        self.tabs[page.index()] = tab;
+    }
+
+    /// The page and tab `input` leads to: a tab the page shows (one past them is the last),
+    /// a step along the tab line as it is shown ([`Page::order`]).
+    pub fn target(&self, input: PipBoyInput) -> (Page, usize) {
+        let order = self.page.order(self.social);
         match input {
-            PipBoyInput::Page(p) => self.page = p,
-            PipBoyInput::Tab(t) => self.tabs[self.page.index()] = t.min(4),
+            PipBoyInput::Page(p) => (p, self.tabs[p.index()]),
+            PipBoyInput::Tab(t) => (self.page, if order.contains(&t) { t } else { t.min(4) }),
             PipBoyInput::StepTab(by) => {
-                let t = &mut self.tabs[self.page.index()];
-                *t = (*t as i32 + by).rem_euclid(5) as usize;
+                let at = order.iter().position(|&t| t == self.tab()).unwrap_or(0) as i32;
+                (self.page, order[(at + by).rem_euclid(order.len() as i32) as usize])
             }
         }
     }
@@ -788,6 +871,7 @@ impl Plugin for PipBoyPlugin {
             // The glance (`glance`): it gives way before the full Pip-Boy follows the
             // menus; what it holds back is known before the frame's input is read.
             .add_systems(Update, glance::hold_controls.before(PlaySet::Input))
+            .add_systems(Update, follow_session.before(PlaySet::Ui))
             .add_systems(Update, ((glance::update, glance::lower_on_events, glance::refresh_inventory).chain().after(crate::menu::MenuSystems).before(follow_menu), glance::tab_keys.run_if(takes_keys).before(apply_input), glance::page_buttons.run_if(takes_keys).before(apply_input), glance::mirror.after(advance)).in_set(PlaySet::Ui));
         glance::setup(app);
         test_aid::setup(app);
@@ -962,6 +1046,9 @@ fn sync_pipboy_lowering_before_scripts(
 #[cfg(test)]
 mod mode_transition_tests;
 
+#[cfg(test)]
+mod objective_after_load_tests;
+
 pub mod script_toggle;
 
 /// ResetPipboyManager (`fnv_game::functions::ui::reset_pipboy_manager`): the Pip-Boy's
@@ -993,7 +1080,7 @@ fn reset_manager(
         }
         on
     });
-    info!("pipboy: manager reset (ResetPipboyManager): page {} tab {}{}", pip.page.title(), pip.page.tabs()[pip.tab()], if lit { ", light off" } else { "" });
+    info!("pipboy: manager reset (ResetPipboyManager): page {} tab {}{}", pip.page.log_title(), pip.page.log_tab(pip.tab()), if lit { ", light off" } else { "" });
 }
 
 /// The reset's page half: the default page and first tabs when the Pip-Boy is down; while it is up the
@@ -1065,7 +1152,7 @@ fn follow_menu(active: Res<ActiveMenu>, mut pip: ResMut<PipBoy>, mut control: Re
             if pip.frame == Frame::Device && !keeps_view(&pip, &control) {
                 pip.saved_pov = Some(control.pov);
             }
-            info!("pipboy: up, page {} tab {}", pip.page.title(), pip.page.tabs()[pip.tab()]);
+            info!("pipboy: up, page {} tab {}", pip.page.log_title(), pip.page.log_tab(pip.tab()));
             if keeps_view(&pip, &control) {
                 info!("pipboy glance: third person kept: the body raises its arm, the screen small in the corner");
             }
@@ -1326,6 +1413,15 @@ pub(crate) fn keys(keys: crate::pad::PageKeys, prompt: Res<crate::menu::PromptKe
     }
 }
 
+/// Keeps [`PipBoy::social`] to the co-op session (`crate::coop_tables::Tables::in_session`).
+fn follow_session(tables: Option<Res<crate::coop_tables::Tables>>, pip: Option<ResMut<PipBoy>>) {
+    let on = tables.as_deref().is_some_and(|t| t.on && t.chat);
+    if let Some(mut pip) = pip.filter(|p| p.social != on) {
+        info!("pipboy: the Social tab {}", if on { "shows (co-op)" } else { "goes (no co-op)" });
+        pip.set_social(on);
+    }
+}
+
 pub(crate) fn apply_input(bridge: Option<Res<crate::codemod_p3c::Phase3cBridge>>, mut input: MessageReader<PipBoyInput>, mut pip: ResMut<PipBoy>, tweaks: Option<Res<crate::tweaks::TweakSettings>>, mut hud: Option<ResMut<crate::activate::HudMessage>>) {
     if bridge.is_some_and(|b| b.captured_owner(pip.app_open()).is_some()) {
         input.clear();
@@ -1345,7 +1441,7 @@ pub(crate) fn apply_input(bridge: Option<Res<crate::codemod_p3c::Phase3cBridge>>
         let before = (pip.page, pip.tab());
         pip.apply(i);
         if (pip.page, pip.tab()) != before {
-            info!("pipboy: {} {}", pip.page.title(), pip.page.tabs()[pip.tab()]);
+            info!("pipboy: {}", pip.page.log_name(pip.tab()));
         }
     }
 }
@@ -1765,6 +1861,58 @@ pub fn on_click(click: On<PointerClick>, nodes: Query<&Clickable>, mut out: Mess
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The DATA page's co-op Social tab (#6648): after Quests on the line in a session only,
+    /// stepped to along the line as shown, and left for Quests when the session ends.
+    #[test]
+    fn the_social_tab_stands_after_quests_in_a_session_only() {
+        assert_eq!(Page::Data.order(false), [0, 1, 2, 3, 4]);
+        assert_eq!(Page::Data.order(true), [0, 1, 2, Page::SOCIAL_TAB, 3, 4]);
+        assert_eq!(Page::Items.order(true), [0, 1, 2, 3, 4], "only the DATA page");
+        assert_eq!(Page::Data.tab_name(Page::SOCIAL_TAB), "Social");
+        assert_eq!(Page::Data.tab_name(9), "?");
+        assert_eq!(Page::Data.log_name(Page::SOCIAL_TAB), "DATA Social");
+        let mut p = PipBoy { page: Page::Data, ..Default::default() };
+        p.apply(PipBoyInput::Tab(data::QUESTS));
+        p.apply(PipBoyInput::StepTab(1));
+        assert_eq!(p.tab(), data::NOTES, "no Social tab outside a session");
+        p.apply(PipBoyInput::Tab(Page::SOCIAL_TAB));
+        assert_eq!(p.tab(), 4, "nor can it be chosen");
+        p.set_social(true);
+        p.apply(PipBoyInput::Tab(data::QUESTS));
+        p.apply(PipBoyInput::StepTab(1));
+        assert_eq!(p.tab(), Page::SOCIAL_TAB, "after Quests");
+        p.apply(PipBoyInput::StepTab(1));
+        assert_eq!(p.tab(), data::NOTES, "then Misc");
+        p.apply(PipBoyInput::StepTab(-2));
+        assert_eq!(p.tab(), data::QUESTS);
+        p.apply(PipBoyInput::Tab(Page::SOCIAL_TAB));
+        assert_eq!(p.tab(), Page::SOCIAL_TAB, "a click on its box");
+        p.set_social(false);
+        assert_eq!(p.tab(), data::QUESTS, "the session ended: back to Quests");
+    }
+
+    #[test]
+    fn social_requires_both_session_and_chat() {
+        use crate::coop_tables::Tables;
+        let mut app = App::new();
+        app.init_resource::<PipBoy>().init_resource::<Tables>().add_systems(Update, follow_session);
+        for (on, chat) in [(false, true), (true, false), (true, true), (true, false)] {
+            {
+                let mut t = app.world_mut().resource_mut::<Tables>();
+                t.on = on;
+                t.chat = chat;
+            }
+            app.update();
+            let mut pip = app.world_mut().resource_mut::<PipBoy>();
+            assert_eq!(pip.social, on && chat);
+            pip.apply(PipBoyInput::Page(Page::Data));
+            if pip.social {
+                pip.apply(PipBoyInput::Tab(Page::SOCIAL_TAB));
+            }
+        }
+        assert_eq!(app.world().resource::<PipBoy>().tab(), data::QUESTS);
+    }
 
     fn warming(covered: bool, device: bool) -> Warming {
         Warming { since: std::time::Instant::now(), frames: 0, asked_at: 0, covered, device, saved_frame: Frame::Device, saved_page: None, drawn: false }

@@ -2,7 +2,7 @@
 name = "rock-run-smooth"
 source = "player feedback 2026-11-12, issue #2256 (docs/spec-notes/physics.md §6.11): running over the small rocks south of Goodsprings the controller leaves the ground for a few steps off each rock (16-20 units down); the view dropped with the feet and stopped dead on landing. Those drops now count as the ground for the drawn height (`step_lift::footing`), so it must stay much smoother than the feet"
 areas = ["physics", "controls"]
-paths = ["engine/nvf-play/src/phys/step_lift.rs", "engine/nvf-play/src/player.rs", "crates/fnv-phys/src/character.rs"]
+paths = ["engine/nvf-play/src/phys/step_lift.rs", "engine/nvf-play/src/player.rs", "engine/nvf-base/src/player.rs", "crates/fnv-phys/src/character.rs"]
 env = { NVF_PLAY_TEST_MOVE = "8:1:0,13:0:0" }
 args = ["--play", "--pos=-70500,-2500,8140", "--heading", "121", "--hour", "12", "--no-actors", "--no-voice", "--no-messages"]
 run_seconds = 16

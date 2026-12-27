@@ -48,6 +48,7 @@
 pub mod guide;
 pub mod screen;
 
+use crate::sim::RefNames as _;
 use fnv_util::words::{tr, trf};
 use crate::lockpick::Help;
 use crate::pause::{AidTime, Paused};
@@ -1000,6 +1001,11 @@ fn open(
 /// directional keys (`sKeyUp`, `sKeyDown`, `sKeyLeft`, `sKeyRight`). When `better_keys`
 /// has all fields `None` (INI absent), produces the exact vanilla inputs [design].
 pub(crate) fn stage_inputs(stage: Stage, better_keys: &BetterCaravanKeys, just_pressed: impl Fn(KeyCode) -> bool, any_pressed: bool, wheel_y: f32) -> Vec<CaravanInput> {
+    stage_inputs_dyn(stage, better_keys, &just_pressed, any_pressed, wheel_y)
+}
+
+#[inline(never)]
+fn stage_inputs_dyn(stage: Stage, better_keys: &BetterCaravanKeys, just_pressed: &dyn Fn(KeyCode) -> bool, any_pressed: bool, wheel_y: f32) -> Vec<CaravanInput> {
     let mut out = Vec::new();
     let send = |out: &mut Vec<CaravanInput>, k: KeyCode, i: CaravanInput| {
         if just_pressed(k) {

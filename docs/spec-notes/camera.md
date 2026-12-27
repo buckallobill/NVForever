@@ -207,3 +207,8 @@ on every frame then held the view at that cap: Mothership Zeta's ship battle
 [documented: Zeta.esm, the script's source text; observed: player report R-J3Q8V88R].
 With the strongest-one rule the same explosion placed again and again holds one steady
 shake of that explosion's strength.
+
+A body part's own blast (dismemberment.md §2.2) shakes the view only with Gore Shake on,
+and only within 200 units of the player's body, whatever its radius: a melee or
+point-blank kill, never one at range [design: the owner, 2026-12-21, #9442;
+`nvf-play` `shake` `GORE_REACH`].
