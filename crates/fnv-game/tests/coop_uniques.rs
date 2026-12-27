@@ -396,6 +396,41 @@ fn the_undo_keeps_a_claimers_uniques_and_takes_the_rest() {
     assert_eq!(g.coop_story.items.len(), 2);
 }
 
+/// A guest's own code mod puts items in a saddlebag it keeps in its own save, and takes some out: the own save
+/// has the pockets as they are. The same calls by a quest's script are the host's story and are undone.
+#[test]
+fn a_guests_own_mod_moving_items_is_not_undone() {
+    use fnv_game::functions::{lookup_name, Args, Ctx, Kind};
+    use fnv_script::vm::{ArgValue, Value};
+    let f = fixture();
+    for (unit, left) in [("codemod", 2), ("QuestScript", 5)] {
+        let mut g = game(&f);
+        g.coop_guest = true;
+        g.world.add_item(FormId::PLAYER_REF, FormId(SHARED), 5).unwrap();
+        g.coop_story = Default::default();
+        let ctx = Ctx {
+            unit: unit.into(),
+            opcode: 0,
+            on: Some(FormId::PLAYER_REF),
+            self_ref: None,
+            action_ref: None,
+            quest: None,
+            inst: None,
+            in_condition: false,
+        };
+        for (verb, count) in [("RemoveItem", 4.0), ("AddItem", 1.0)] {
+            let Some(Kind::Impl(call)) = lookup_name(verb) else { panic!("no {verb}") };
+            let args = [ArgValue::Value(Value::Ref(SHARED)), ArgValue::Value(Value::Num(count)), ArgValue::Value(Value::Num(1.0))];
+            call(&mut g, &ctx, &Args(&args)).unwrap();
+        }
+        assert_eq!(carried(&g, SHARED), 2, "{unit}: in the running game");
+        let mut save = g.snapshot();
+        g.coop_story_to_undo().undo_on(&mut save);
+        let kept = save.sim.refs.get(&FormId::PLAYER_REF).and_then(|r| r.inventory.as_ref()).map_or(0, |i| i.count(FormId(SHARED)));
+        assert_eq!(kept, left, "{unit}: in the guest's own save");
+    }
+}
+
 /// A claimed stage replayed in the character's own world gives the player no item again,
 /// whichever function the stage's script gives it with: the guest took it live, and its
 /// own save kept it [design: coop-shared-progress.md §3.5].

@@ -20,6 +20,8 @@
 //!   the rewards shared when the host finishes a quest (`crate::coop_rewards`): XP and
 //!   caps are the character's (a quest the guest does not hold still pays it) [design: normal loot and rewards the guest earns stay]. The console's lines do not count either
 //!   (the player's own), except under the test aid that makes them (`console_counts`).
+//!   Nor do the items a code mod in the guest's own game moves: it acts for the player, like
+//!   a purchase. Perks and spells a mod changes do count.
 //! - **Undoing it** ([`CoopStory::undo_on`]): the guest's own save is its game as it was
 //!   when it joined with the character as it is now (`GameSnapshot::with_character_of`).
 //!   Before that, the character has the story's changes taken back: items given are

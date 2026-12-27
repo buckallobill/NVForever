@@ -767,8 +767,10 @@ pub fn add_item_to_leveled_list(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Va
 /// when it counts (`crate::coop_story`).
 fn story_items(g: &mut Game, ctx: &Ctx, f: impl FnOnce(&mut Game) -> Result<Value, String>) -> Result<Value, String> {
     // Any call may change the player's items (`container.RemoveAllItems player` gives
-    // to it), so every one is watched while the story counts.
-    if !g.story_counts(ctx) {
+    // to it), so every one is watched while the story counts. A code mod's own call is not
+    // the host's story: the mod keeps the other half of the move (a saddlebag, a purchase)
+    // in the guest's save, so undoing this half doubled or lost the items.
+    if &*ctx.unit == "codemod" || !g.story_counts(ctx) {
         return f(g);
     }
     let before = crate::coop_story::player_groups(g);
