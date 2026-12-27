@@ -37,7 +37,7 @@
 //!
 //! Log: `co-op companions: …` (requests, answers, the party's changes).
 
-use crate::coop_party::{items_msgs, Msg as PartyMsg, ITEMS_MAX};
+use crate::coop_party::{item_chunks, items_msgs, Msg as PartyMsg, ITEMS_MAX};
 use crate::coop_progress::CoopProgress;
 use crate::coop_tables::{game, Tables, R, W};
 use crate::script::{with_world, ScriptState};
@@ -464,10 +464,53 @@ impl LineItems {
     }
 }
 
+/// [design] A fresh count can still include a payment whose reply is on the way.
+/// Remember costs, never scripts or rewards (docs/spec-notes/coop-companion-items.md).
+#[derive(Default)]
+struct LineCost {
+    seq: u32,
+    latest: i32,
+    held: i32,
+    remaining: i32,
+}
+
+impl LineItems {
+    fn withhold(&mut self, costs: &mut BTreeMap<FormId, LineCost>) {
+        let clipped = self.items.len() == ITEMS_MAX;
+        costs.retain(|item, cost| {
+            // A consecutive pick was made after the previous final arrived.
+            if self.seq == cost.seq.wrapping_add(1) {
+                cost.held -= cost.latest;
+            }
+            cost.latest = 0;
+            let Some(n) = self.items.get_mut(item) else { return clipped && cost.held > 0 };
+            // Release a late payment when the new count shows the decrease.
+            cost.held = cost.held.min((*n - cost.remaining).max(0));
+            *n -= cost.held;
+            cost.remaining = *n;
+            cost.held > 0
+        });
+        self.items.retain(|_, n| *n > 0);
+    }
+
+    fn record_costs(&self, costs: &mut BTreeMap<FormId, LineCost>, changes: &[(FormId, i32)]) {
+        for &(item, delta) in changes {
+            if delta < 0 {
+                let cost = costs.entry(item).or_default();
+                cost.seq = self.seq;
+                cost.latest = -delta;
+                cost.held += cost.latest;
+                cost.remaining = self.items[&item] + delta;
+            }
+        }
+    }
+}
+
 /// What the host keeps between frames.
 #[derive(Resource, Default)]
 struct HostSide {
     items: BTreeMap<u8, LineItems>,
+    costs: BTreeMap<CharacterId, BTreeMap<FormId, LineCost>>,
     /// Each guest's stimpak the host asked its game to spend: (companion, item, when).
     pending: BTreeMap<u8, (u32, u32, f32)>,
     on: bool,
@@ -486,10 +529,60 @@ struct HostSide {
 #[derive(Resource, Default)]
 struct GuestSide {
     seq: u32,
+    line_sent: Option<f64>,
+    /// First possible late change on the ordered private stream.
+    late_from: Option<u32>,
     /// The companion inventory menu this guest has open.
     inv: Option<InvSession>,
     on: bool,
     mirrored: Vec<FormId>,
+}
+
+impl GuestSide {
+    // [design] Use Party's real-time wait. Skip a number if the previous payment
+    // might still be in the snapshot. The public answer has no sequence.
+    fn begin_line(&mut self, now: f64) -> Option<u32> {
+        if let Some(at) = self.line_sent {
+            if now - at < fnv_game::coop_party::WAIT {
+                return None;
+            }
+            self.late_from.get_or_insert(self.seq);
+            self.seq = self.seq.wrapping_add(1);
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.line_sent = Some(now);
+        Some(self.seq)
+    }
+
+    fn refused(&mut self, seq: u32) {
+        if self.seq == seq {
+            self.line_sent = None;
+        }
+    }
+
+    fn accept_changes(&mut self, seq: u32, last: bool, empty: bool) -> bool {
+        if self.seq == seq {
+            if self.line_sent.is_none() {
+                return false;
+            }
+            if last {
+                self.line_sent = None;
+            }
+            // A rate refusal can get ahead of a line still in the host's inbox.
+            if !empty {
+                self.late_from = None;
+            }
+        } else {
+            let Some(first) = self.late_from else { return false };
+            if empty || seq.wrapping_sub(first) >= self.seq.wrapping_sub(first) {
+                return false;
+            }
+            if last {
+                self.late_from = Some(seq.wrapping_add(1));
+            }
+        }
+        true
+    }
 }
 
 /// A guest's open view of a companion's inventory: what the menu showed (and the host
@@ -879,20 +972,24 @@ fn host(
             (Msg::InvOpen { actor } | Msg::InvMoves { actor, .. }, None) => {
                 (actor, 0, Err(Refusal::UnknownLeader))
             }
-            (Msg::LineWithItems { actor, info, seq, count }, Some(ch)) if with_items => {
-                let Some(snapshot) = st.items.remove(&from).filter(|s| s.matches(seq, count)) else {
-                    tables.send(u32::from(from), game::COMPANION, Msg::Answer {
-                        actor, info, answer: Answer::Refused(Why::Conditions),
-                    }.encode());
-                    continue;
-                };
-                let (result, changes) = with_world(rt, sim, |rt| {
-                    rt.game.coop_companion_line_with_items(ch, FormId(actor), FormId(info), &snapshot.items)
-                });
-                for chunk in changes.chunks(ITEMS_MAX) {
-                    for m in items_msgs(seq, chunk) {
-                        tables.send(u32::from(from), game::COMPANION_ITEMS, m.encode());
+            (Msg::LineWithItems { actor, info, seq, count }, leader) if with_items => {
+                let snapshot = st.items.remove(&from).filter(|s| s.matches(seq, count));
+                let (result, changes) = match (leader, snapshot) {
+                    (Some(ch), Some(mut snapshot)) => {
+                        let costs = st.costs.entry(ch).or_default();
+                        snapshot.withhold(costs);
+                        let (result, changes) = with_world(rt, sim, |rt| {
+                            rt.game.coop_companion_line_with_items(ch, FormId(actor), FormId(info), &snapshot.items)
+                        });
+                        snapshot.record_costs(costs, &changes);
+                        (result, changes)
                     }
+                    (None, _) => (Err(Refusal::UnknownLeader), Vec::new()),
+                    (_, None) => (Err(Refusal::Conditions("incomplete inventory".into())), Vec::new()),
+                };
+                // Even a refusal or a line with no changes needs a final, empty reply.
+                for m in item_chunks(seq, &changes) {
+                    tables.send(u32::from(from), game::COMPANION_ITEMS, m.encode());
                 }
                 (actor, info, result.map(|joined| if joined { Answer::Joined } else { Answer::Left }))
             }
@@ -912,7 +1009,7 @@ fn host(
                 })
                 .map(|()| Answer::Done),
             ),
-            (Msg::Line { actor, info } | Msg::LineWithItems { actor, info, .. }, None) => (actor, info, Err(Refusal::UnknownLeader)),
+            (Msg::Line { actor, info }, None) => (actor, info, Err(Refusal::UnknownLeader)),
             (Msg::Wheel { actor, .. }, None) => (actor, 0, Err(Refusal::UnknownLeader)),
             _ => continue,
         };
@@ -1077,17 +1174,28 @@ fn guest(
             rt.game.coop_view = Default::default();
         }
         st.inv = None;
+        // Leaving with a pick in flight does not confirm its payment.
+        if st.line_sent.take().is_some() {
+            st.seq = st.seq.wrapping_add(1);
+        }
+        st.late_from = None;
         return;
     }
     st.on = true;
     let me = tables.me;
     let now = time.elapsed_secs();
     let with_items = tables.companion_items_peers.contains(&0);
+    if let Some(seq) = tables.refused_companion_line.take() {
+        st.refused(seq);
+    }
     for (from, table, blob) in tables.take_actions(game::COMPANION_ITEMS) {
         if !with_items || from != 0 || u8::try_from(table).ok() != me {
             continue;
         }
-        if let Some(PartyMsg::Items { entries, .. }) = PartyMsg::decode(&blob) {
+        if let Some(PartyMsg::Items { seq, last, entries }) = PartyMsg::decode(&blob) {
+            if !st.accept_changes(seq, last, entries.is_empty()) {
+                continue;
+            }
             let changes: Vec<_> = entries.into_iter().filter(|&(_, n)| n != i32::MIN).map(|(i, n)| (FormId(i), n)).collect();
             with_world(rt, sim, |rt| rt.game.party_apply_items(&changes));
         }
@@ -1308,13 +1416,13 @@ fn guest(
             },
             Request::Inventory { actor } => Msg::InvOpen { actor: actor.0 },
             Request::Line { actor, info } if with_items => {
-                st.seq = st.seq.wrapping_add(1);
+                let Some(seq) = st.begin_line(time.elapsed_secs_f64()) else { continue };
                 let items = with_world(rt, sim, |rt| companion_items(&rt.game, FormId::PLAYER_REF));
                 let items: Vec<_> = items.into_iter().filter(|&(_, n)| n > 0).take(ITEMS_MAX).collect();
-                for m in items_msgs(st.seq, &items) {
+                for m in items_msgs(seq, &items) {
                     tables.send(0, game::COMPANION_ITEMS, m.encode());
                 }
-                Msg::LineWithItems { actor: actor.0, info: info.0, seq: st.seq, count: items.len() as u16 }
+                Msg::LineWithItems { actor: actor.0, info: info.0, seq, count: items.len() as u16 }
             }
             Request::Line { actor, info } => Msg::Line {
                 actor: actor.0,
@@ -1444,6 +1552,112 @@ mod tests {
         let mut once = ask(10.0);
         assert!(take_asked(&mut once, 1, 7, 9, 11.0));
         assert!(!take_asked(&mut once, 1, 7, 9, 11.5), "the ask is used up");
+    }
+
+    #[test]
+    fn a_refused_send_releases_only_its_own_pick_at_once() {
+        let mut guest = GuestSide::default();
+        let seq = guest.begin_line(0.0).unwrap();
+        guest.refused(seq);
+        let next = guest.begin_line(0.0).unwrap();
+        assert_ne!(seq, next);
+        guest.refused(seq);
+        assert!(!guest.accept_changes(seq, true, false));
+        assert_eq!(guest.begin_line(0.0), None);
+    }
+
+    #[test]
+    fn a_dropped_pick_blocks_only_until_the_party_wait() {
+        use fnv_game::coop_party::WAIT;
+        let mut guest = GuestSide::default();
+        let seq = guest.begin_line(0.0).unwrap();
+        assert_eq!(guest.begin_line(WAIT - 0.01), None);
+        let next = guest.begin_line(WAIT).unwrap();
+        assert_eq!(next, seq + 2);
+        assert!(guest.accept_changes(next, true, true));
+        assert_eq!(guest.begin_line(WAIT), Some(next + 1));
+    }
+
+    #[test]
+    fn a_rate_refusal_can_overtake_a_late_payment() {
+        use fnv_game::coop_party::WAIT;
+        let mut guest = GuestSide::default();
+        let old = guest.begin_line(0.0).unwrap();
+        let next = guest.begin_line(WAIT).unwrap();
+        assert!(guest.accept_changes(next, true, true));
+        let current = guest.begin_line(WAIT).unwrap();
+        assert!(guest.accept_changes(old, false, false));
+        assert!(guest.accept_changes(old, true, false));
+        assert!(!guest.accept_changes(old, true, false));
+        assert_eq!(guest.begin_line(WAIT), None);
+        assert!(guest.accept_changes(current, true, false));
+    }
+
+    #[test]
+    fn one_missing_payment_cannot_buy_two_lines() {
+        let mut costs = BTreeMap::new();
+        let first = LineItems { seq: 1, items: inv(&[(3, 1)]), whole: true };
+        first.record_costs(&mut costs, &[(FormId(3), -1)]);
+        // The guest timed out and still counts the item. Even a later empty
+        // refusal does not make that item spendable again.
+        for seq in [3, 4] {
+            let mut fresh = LineItems { seq, items: inv(&[(3, 1), (4, 2)]), whole: true };
+            fresh.withhold(&mut costs);
+            assert_eq!(fresh.items, inv(&[(4, 2)]));
+        }
+        let mut paid = LineItems { seq: 5, ..Default::default() };
+        paid.withhold(&mut costs);
+        assert!(costs.is_empty());
+    }
+
+    #[test]
+    fn only_one_line_can_spend_a_guests_last_item() {
+        let mut guest = GuestSide::default();
+        let seq = guest.begin_line(0.0).unwrap();
+        assert_eq!(guest.begin_line(0.0), None);
+        assert!(!guest.accept_changes(seq - 1, true, false));
+        assert_eq!(guest.begin_line(0.0), None);
+        let reply = item_chunks(seq, &[]);
+        let [PartyMsg::Items { seq, last, entries }] = reply.as_slice() else { panic!() };
+        assert!(guest.accept_changes(*seq, *last, entries.is_empty()));
+        assert_eq!(guest.begin_line(0.0), Some(*seq + 1));
+    }
+
+    #[test]
+    fn a_settled_cost_does_not_hide_a_replacement_item() {
+        let mut costs = BTreeMap::new();
+        let mut pick = LineItems { seq: 1, items: inv(&[(3, 1)]), whole: true };
+        pick.record_costs(&mut costs, &[(FormId(3), -1)]);
+        pick.seq += 1;
+        pick.withhold(&mut costs);
+        assert_eq!(pick.items, inv(&[(3, 1)]));
+        assert!(costs.is_empty());
+    }
+
+    #[test]
+    fn a_full_stream_cannot_settle_a_line_with_only_part_of_the_changes() {
+        use nvf_coop::rel::{Reliable, MAX_UNACKED};
+        let mut guest = GuestSide::default();
+        let seq = guest.begin_line(0.0).unwrap();
+        let changes: Vec<_> = (1..=ITEMS_MAX + 1).map(|i| (FormId(i as u32), -1)).collect();
+        let mut parts = item_chunks(seq, &changes);
+        let final_part = parts.pop().unwrap();
+        let mut stream = Reliable::new();
+        for _ in 0..MAX_UNACKED - parts.len() {
+            assert!(stream.push(Vec::new()));
+        }
+        for part in parts {
+            assert!(stream.push(part.encode()));
+            let PartyMsg::Items { seq, last, .. } = part else { panic!() };
+            assert!(guest.accept_changes(seq, last, false));
+        }
+        assert!(!stream.push(final_part.encode()));
+        assert_eq!(guest.begin_line(0.0), None);
+        // If the last part does arrive late, it still counts exactly once.
+        let PartyMsg::Items { seq, last, .. } = final_part else { panic!() };
+        assert!(guest.accept_changes(seq, last, false));
+        assert!(!guest.accept_changes(seq, last, false));
+        assert!(guest.begin_line(0.0).is_some());
     }
 
     #[test]

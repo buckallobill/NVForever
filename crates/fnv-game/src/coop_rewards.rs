@@ -1253,6 +1253,30 @@ mod tests {
         g
     }
 
+    #[test]
+    fn a_companion_lines_items_and_caps_go_only_in_the_guest_reply() {
+        use crate::trace::EventKind;
+        let (data, forms, refs) = empty_game();
+        let mut g = Game::new(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
+        g.new_game();
+        g.coop_rewards.on = true;
+        let gifts = [(CAPS, 12), (FormId(0x700), 1)];
+        // As in a companion result script, even if the leader's traits have yet to arrive.
+        let ((), changes) = g.with_guest_items(&Default::default(), |g| g.coop_with_leader(7, |g| {
+            g.coop_rewards.paying(Some(Q1));
+            for (item, count) in gifts {
+                g.world.get(FormId::PLAYER_REF).unwrap().inventory.as_mut().unwrap().add(item, count);
+                g.emit(EventKind::ItemAdded { to: FormId::PLAYER_REF, item, count, silent: false });
+            }
+            g.coop_rewards.handed_out(false);
+            g.coop_rewards.paying(None);
+        }));
+        assert_eq!(changes, gifts);
+        assert!(g.coop_rewards.gifts.is_empty());
+        g.coop_rewards.completed(g.frame, Q1);
+        assert!(g.coop_rewards.due(u64::MAX).is_empty());
+    }
+
     /// A duplicate reward for the same quest completion (e.g. live delivery + catch-up
     /// replay) changes the guest's XP once; a different quest with the same XP still lands.
     #[test]

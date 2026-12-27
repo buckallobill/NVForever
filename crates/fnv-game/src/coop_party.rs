@@ -466,8 +466,10 @@ pub struct PartyState {
     /// ([`Game::story_gate_npc`]), and another player's hit or kill is the player's in a
     /// world actor's own `OnHit player` and `OnDeath player` blocks ([`Game::party_hit_counts`]).
     pub on: bool,
-    /// The host: a guest's items stand for the player's while this is set.
+    /// The host: a Party request is running for this guest.
     pub acting: Option<u8>,
+    /// The player's inventory belongs to a guest during a Party request or a companion line.
+    pub(crate) guest_items: bool,
     /// The host: the acting guest's actor in this world, while a request of its runs
     /// ([`Game::party_open`], [`Game::party_pick`]): a condition on where the player is
     /// reads that actor's place ([`Game::party_place_of`]).
@@ -756,7 +758,9 @@ impl Game<'_> {
         }
         let host_inv = self.world.get(FormId::PLAYER_REF).ok().and_then(|s| s.inventory.replace(inv));
         let mark = self.events.len();
+        let was_guest = std::mem::replace(&mut self.party.guest_items, true);
         let r = f(self);
+        self.party.guest_items = was_guest;
         let after = counts(self.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()));
         if let Ok(s) = self.world.get(FormId::PLAYER_REF) {
             s.inventory = host_inv;

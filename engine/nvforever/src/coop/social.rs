@@ -49,6 +49,8 @@ pub(super) struct Open(Arc<Mutex<OpenInner>>, Arc<AtomicBool>, Arc<AtomicU32>);
 struct OpenInner {
     sessions: VecDeque<(u16, u8, u8)>,
     invited_at: BTreeMap<u8, Instant>,
+    /// Only the latest dropped pick per guest can still be waiting.
+    refused_lines: BTreeMap<u8, u32>,
     /// The trade buys let through, (session nonce, buyer, deal), the newest
     /// [`DEALS_KEPT`]: a deal passes once.
     deals: VecDeque<(u16, u8, u32)>,
@@ -119,6 +121,7 @@ impl Open {
         o.sessions.retain(|e| e.1 != id && e.2 != id);
         o.deals.retain(|d| d.1 != id);
         o.invited_at.remove(&id);
+        o.refused_lines.remove(&id);
     }
 
     /// `a` and `b` are the two players of the session `nonce`.
@@ -381,7 +384,7 @@ impl GameRule for ChatPart {
 /// taken: the party, the offers and the answers are the host's to tell. What the line is, who leads the
 /// companion and whether the guest is near enough are the host's game's to judge: it knows
 /// the world and the party; this is the parse and the names [design].
-struct Companions;
+struct Companions(Open);
 
 /// [design] The guest's inventory is private. Only positive counts go to the host.
 struct CompanionItems;
@@ -397,6 +400,13 @@ impl GameRule for CompanionItems {
 }
 
 impl GameRule for Companions {
+    fn rate_limited(&self, from: u8, table: u32, blob: &[u8]) {
+        use nvf_play::coop_companions::Msg as C;
+        if let (0, Some(C::LineWithItems { seq, .. })) = (table, C::decode(blob)) {
+            self.0.lock().refused_lines.insert(from, seq);
+        }
+    }
+
     fn check(&self, ctx: &Ctx, _: u8, table: u32, blob: &[u8]) -> Verdict {
         use nvf_play::coop_companions::Msg as C;
         let Some(m) = C::decode(blob) else {
@@ -505,7 +515,7 @@ pub(super) fn host_rules(open: Open) -> Actions {
             burst: 6.0,
             per_sec: 3.0,
         },
-        Box::new(Companions),
+        Box::new(Companions(open.clone())),
     );
     // The same chunks as Party, without spending the companion command budget.
     a.register(game::COMPANION_ITEMS, Rate { burst: 40.0, per_sec: 24.0 }, Box::new(CompanionItems));
@@ -535,6 +545,53 @@ pub(super) fn host_rules(open: Open) -> Actions {
     // message budget (`nvf_play::coop_chat::SPAM_BURST`), this bounds the parts.]
     a.register(game::CHAT, Rate { burst: 48.0, per_sec: 24.0 }, Box::new(ChatPart));
     a
+}
+
+fn answer_refused_lines(open: &Open, tables: &mut Tables) {
+    let refused = std::mem::take(&mut open.lock().refused_lines);
+    for (id, seq) in refused {
+        if tables.companion_items_peers.contains(&id) {
+            let reply = nvf_play::coop_party::Msg::Items { seq, last: true, entries: Vec::new() };
+            tables.send(u32::from(id), game::COMPANION_ITEMS, reply.encode());
+        }
+    }
+}
+
+fn companion_seq(a: &Action) -> Option<u32> {
+    use nvf_play::{coop_companions::Msg as C, coop_party::Msg as P};
+    match a.game {
+        game::COMPANION => match C::decode(&a.blob)? {
+            C::LineWithItems { seq, .. } => Some(seq),
+            _ => None,
+        },
+        game::COMPANION_ITEMS => match P::decode(&a.blob)? {
+            P::Items { seq, .. } => Some(seq),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn send_action(tables: &mut Tables, failed: &mut Option<(u32, u32)>, a: Action, send: impl FnOnce(Vec<u8>) -> bool) {
+    // Parts and the pick are contiguous. Never send the tail after a refused part,
+    // even if the stream makes room again during this pump.
+    if failed.is_some_and(|(table, seq)| table == a.table && companion_seq(&a) == Some(seq)) {
+        return;
+    }
+    if let Some(item) = a.encode() {
+        if send(item) {
+            return;
+        }
+        warn!("co-op actions: the stream refused an action of game {} (full)", a.game);
+    } else {
+        warn!("co-op actions: an action of game {} is too long to send", a.game);
+    }
+    if let Some(seq) = companion_seq(&a) {
+        *failed = Some((a.table, seq));
+        if !tables.host {
+            tables.refused_companion_line = Some(seq);
+        }
+    }
 }
 
 /// The actions out and in (module notes), and the session [`Tables`] shows.
@@ -602,6 +659,10 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
     }
     // The host's own drinking contest messages, noted for its checks before they go.
     super::drink::note_own(&tables);
+    if host {
+        answer_refused_lines(&coop.social_open, &mut tables);
+    }
+    let mut failed = None;
     for (table, g, blob) in std::mem::take(&mut tables.actions_out) {
         // A guest's sender byte is never read: the host stamps it.
         let from = if host { me.unwrap_or(0) } else { ANYONE };
@@ -614,22 +675,26 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
         if g == game::CHAT && !chat {
             continue;
         }
-        let Some(item) = (Action { game: g, from, table, blob }).encode() else {
-            warn!("co-op actions: an action of game {g} is too long to send");
-            continue;
-        };
         // A party-mode answer is for the one guest it names (its items are its own), and so
         // is a chat part: the host sends each negotiated player its own copy (`nvf_play::coop_chat`).
         let to = (host && matches!(g, game::PARTY | game::CHAT | game::COMPANION_ITEMS)).then(|| u8::try_from(table).ok()).flatten();
-        if g == game::COMPANION_ITEMS && !tables.companion_items_peers.contains(&to.unwrap_or(0)) {
+        let a = Action { game: g, from, table, blob };
+        if !host && !tables.companion_items_peers.contains(&0) {
+            if let Some(seq) = companion_seq(&a) {
+                tables.refused_companion_line = Some(seq);
+                continue;
+            }
+            if g == game::COMPANION_ITEMS {
+                continue;
+            }
+        }
+        if host && g == game::COMPANION_ITEMS && !to.is_some_and(|id| tables.companion_items_peers.contains(&id)) {
             continue;
         }
         if host && g == game::CHAT && !to.is_some_and(|target| link.supports_peer(target, nvf_coop::net::CHAT_FEATURE)) {
             continue;
         }
-        if !link.send_reliable(to, item) {
-            warn!("co-op actions: the stream refused an action of game {g} (full)");
-        }
+        send_action(&mut tables, &mut failed, a, |item| link.send_reliable(to, item));
     }
     for (id, item) in inbox {
         let Some(a) = Action::decode(&item) else { continue };
@@ -676,6 +741,63 @@ fn relays_to_guests(a: &Action) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rate_limited_companion_pick_gets_a_private_final_without_running() {
+        use nvf_play::{coop_companions::Msg as C, coop_party::Msg as P};
+        let open = Open::default();
+        let acts = host_rules(open.clone());
+        let now = Instant::now();
+        for _ in 0..6 {
+            let stats = C::Stats { stats: vec![], perks: vec![] };
+            assert_eq!(check(&acts, 1, game::COMPANION, 0, stats.encode(), now), Verdict::Accept);
+        }
+        let line = C::LineWithItems { actor: 2, info: 3, seq: 4, count: 1 };
+        assert_eq!(check(&acts, 1, game::COMPANION, 0, line.encode(), now), Verdict::Drop(Reason::Rate));
+        let mut tables = Tables::default();
+        tables.companion_items_peers.push(1);
+        tables.on = true;
+        answer_refused_lines(&open, &mut tables);
+        answer_refused_lines(&open, &mut tables);
+        let end = P::Items { seq: 4, last: true, entries: vec![] };
+        assert_eq!(tables.actions_out, vec![(1, game::COMPANION_ITEMS, end.encode())]);
+    }
+
+    #[test]
+    fn a_refused_snapshot_cancels_the_pick_even_if_the_stream_makes_room() {
+        use nvf_play::{coop_companions::Msg as C, coop_party::Msg as P};
+        let mut tables = Tables::default();
+        let mut failed = None;
+        let pick = |seq| Action { game: game::COMPANION, from: ANYONE, table: 0, blob: C::LineWithItems { actor: 2, info: 3, seq, count: 0 }.encode() };
+        let blob = P::Items { seq: 4, last: true, entries: vec![] }.encode();
+        send_action(&mut tables, &mut failed, Action { game: game::COMPANION_ITEMS, from: ANYONE, table: 0, blob }, |_| false);
+        send_action(&mut tables, &mut failed, pick(4), |_| panic!("incomplete pick sent"));
+        assert_eq!(tables.refused_companion_line.take(), Some(4));
+        send_action(&mut tables, &mut failed, pick(5), |_| false);
+        assert_eq!(tables.refused_companion_line, Some(5));
+    }
+
+    #[test]
+    fn a_refused_change_stops_its_final_but_not_another_guests_reply() {
+        use nvf_play::coop_party::Msg as P;
+        let mut tables = Tables::default();
+        tables.companion_items_peers.extend([1, 2]);
+        tables.host = true;
+        let mut failed = None;
+        let part = |table, last| Action {
+            game: game::COMPANION_ITEMS, from: 0, table,
+            blob: P::Items { seq: 4, last, entries: vec![(1, -1)] }.encode(),
+        };
+        send_action(&mut tables, &mut failed, part(1, false), |_| false);
+        send_action(&mut tables, &mut failed, part(1, true), |_| panic!("incomplete payment marked final"));
+        let mut sent = Vec::new();
+        send_action(&mut tables, &mut failed, part(2, true), |item| {
+            sent.push(item);
+            true
+        });
+        assert_eq!(sent, vec![part(2, true).encode().unwrap()]);
+        assert_eq!(tables.refused_companion_line, None);
+    }
 
     #[test]
     fn companion_items_are_private_and_only_counts_go_to_the_host() {

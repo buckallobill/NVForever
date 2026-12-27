@@ -5314,10 +5314,10 @@ impl<'a> Game<'a> {
                 self.queue_code_mod_event(event);
             }
         }
-        // The items a party-mode talk gives or takes are one guest's, not the party's
-        // hand-outs nor the host's acquisitions (`crate::coop_party`).
+        // A Party talk or companion line returns the guest's gains in its item changes.
+        // The inventory can be there even before the guest's traits arrive.
         let acquired = match kind {
-            EventKind::ItemAdded { to: FormId::PLAYER_REF, item, count, .. } if self.party.acting.is_none() => Some((item, count)),
+            EventKind::ItemAdded { to: FormId::PLAYER_REF, item, count, .. } if !self.party.guest_items => Some((item, count)),
             _ => None,
         };
         // A script run's quest and exchanges, for its co-op hand-outs.

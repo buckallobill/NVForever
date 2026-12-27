@@ -471,7 +471,12 @@ impl Msg {
 /// A guest's items as the messages that carry them: at most [`ITEMS_MAX`] kinds, the
 /// whole list marked `last` on the final one (an empty list is one empty message).
 pub fn items_msgs(seq: u32, items: &[(FormId, i32)]) -> Vec<Msg> {
-    let items = &items[..items.len().min(ITEMS_MAX)];
+    item_chunks(seq, &items[..items.len().min(ITEMS_MAX)])
+}
+
+/// A line can both take and give items, so its changes need not fit a snapshot.
+/// Mark only the very last part, even when the changes span more than ITEMS_MAX.
+pub(crate) fn item_chunks(seq: u32, items: &[(FormId, i32)]) -> Vec<Msg> {
     let mut chunks: Vec<&[(FormId, i32)]> = items.chunks(ITEMS_PER_MSG).collect();
     if chunks.is_empty() {
         chunks.push(&[]);
@@ -1412,6 +1417,42 @@ mod tests {
 
     fn carried(app: &mut App, item: FormId) -> i32 {
         app.world_mut().resource_mut::<SimState>().world.item_count(FormId::PLAYER_REF, item).unwrap()
+    }
+
+    #[test]
+    fn a_late_companion_payment_changes_the_played_inventory_but_cannot_release_a_new_pick() {
+        use crate::coop_companions::CoopCompanionsPlugin;
+        use fnv_game::coop_companions::Request as Ask;
+        let mut app = player_app(false);
+        app.init_resource::<Time<Real>>().add_plugins(CoopCompanionsPlugin);
+        app.world_mut().resource_mut::<Tables>().companion_items_peers.push(0);
+        let pick = |app: &mut App| {
+            play(app, |g| g.coop_view.out.push(Ask::Line { actor: CLERK, info: DELIVER }));
+            app.update();
+            let out = std::mem::take(&mut app.world_mut().resource_mut::<Tables>().actions_out);
+            out.into_iter().find_map(|(_, channel, blob)| {
+                if channel != game::COMPANION_ITEMS {
+                    return None;
+                }
+                let Msg::Items { seq, entries, .. } = Msg::decode(&blob)? else { return None };
+                Some((seq, entries))
+            })
+        };
+        give(&mut app, TOKEN, 1);
+        let (old, _) = pick(&mut app).unwrap();
+        give(&mut app, PAY, 2);
+        app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs_f64(fnv_game::coop_party::WAIT));
+        let (new, entries) = pick(&mut app).unwrap();
+        assert_ne!(old, new);
+        assert_eq!(entries, vec![(TOKEN.0, 1), (PAY.0, 2)]);
+        let late = Msg::Items { seq: old, last: true, entries: vec![(TOKEN.0, -1), (PAY.0, 1)] }.encode();
+        app.world_mut().resource_mut::<Tables>().actions_in.push((0, 1, game::COMPANION_ITEMS, late.clone()));
+        assert_eq!(pick(&mut app), None);
+        assert_eq!((carried(&mut app, TOKEN), carried(&mut app, PAY)), (0, 3));
+        let mut tables = app.world_mut().resource_mut::<Tables>();
+        tables.actions_in.push((0, 1, game::COMPANION_ITEMS, late));
+        tables.actions_in.push((0, 1, game::COMPANION_ITEMS, Msg::Items { seq: new, last: true, entries: vec![] }.encode()));
+        assert_eq!(pick(&mut app).unwrap().1, vec![(PAY.0, 3)]);
     }
 
     #[test]
