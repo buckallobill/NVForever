@@ -1965,6 +1965,11 @@ fn apply(sim: &mut nvf_play::sim::SimState, slow: &mut HashMap<u32, Slow>, c: &C
             let item = w.peek(rf).map(|s| s.base).or_else(|| w.placed.get(rf).map(|p| p.base)).and_then(|b| w.forms.item(b)).is_some();
             let shared = w.peek(rf).is_some_and(|s| s.player_drop);
             let Ok(st) = w.get(rf) else { return false };
+            // A host enable may precede the first NPC pose. It must not bring
+            // a guest's spent shot back to life under the actor's number.
+            if st.shot {
+                return false;
+            }
             let was = (st.enabled(), st.deleted());
             let _ = w.set_enabled(rf, *enabled);
             // A loose item this player took stays taken here (per-player loot); a player's
@@ -2074,7 +2079,8 @@ fn apply(sim: &mut nvf_play::sim::SimState, slow: &mut HashMap<u32, Slow>, c: &C
             let s = slow.entry(c.reference).or_default();
             (s.base, s.level, s.all_levels, s.rolls) = (*base, *level, *all_levels, *rolls);
             // The body's inventory is this player's own loot, not the host's.
-            if s.dead {
+            // Keep the host's base for the pose, but never dress a local shot.
+            if s.dead || w.peek(rf).is_some_and(|st| st.shot) {
                 return false;
             }
             let items: Vec<FormId> = worn.iter().map(|&i| FormId(i)).filter(|&i| !is_clone_alias(i)).collect();
@@ -3444,6 +3450,56 @@ mod tests {
                 super::apply(guest, &mut slow, &Change { reference: r.0, value }, None, &mut commands, false);
             }
         }
+    }
+
+    #[test]
+    fn a_host_actor_reuses_a_spent_guest_shot_id_after_enable() {
+        use fnv_extender::nvse_proj::NvseProjGame;
+        use fnv_sim::forms::{ActorBase, BaseData, BaseForm};
+        let (mut host, mut guest) = two_worlds();
+        let (proj, base) = (FormId(0x5010), FormId(0x5020));
+        for (id, sig, data) in [
+            (proj, *b"PROJ", BaseData::Projectile { item: None, can_be_disabled: false }),
+            (base, *b"NPC_", BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })),
+        ] {
+            guest.forms.upsert_runtime_base(BaseForm { id, sig, edid: None, name: None, script: None, prompt: None, voice_filter: false, data });
+        }
+        let mut g = crate::outfits::tests::game(guest.world);
+        let id = g.projectile_fired(proj, FormId::PLAYER_REF, FormId(0x433C), 1.0, [0.0; 3]).unwrap();
+        let cell = Some(FormId(0x200));
+        let feet = [12.0, 15.0, 18.0];
+        assert_eq!(host.world.place(base, cell, feet, [0.0; 3], 1).unwrap(), id);
+        g.world.number_created_from(GUEST_CREATED);
+        let mut state = npc(id.0, 0, 0);
+        state.base = base.0;
+        state.feet = feet;
+        assert!(!super::super::ensure_host_actor(&mut g, &state, cell, "Guard"), "still in flight");
+        assert_eq!(g.world.peek(id).unwrap().base, proj);
+        g.projectile_gone(id).unwrap();
+        guest.world = g.world;
+        // Reliable presence precedes the first actor pose. It must not revive the shot.
+        send_to_guest(&host, &mut guest, &[id]);
+        assert!(guest.world.peek(id).unwrap().deleted());
+        let (mut queue, world) = (bevy::ecs::world::CommandQueue::default(), bevy::ecs::world::World::new());
+        let mut commands = Commands::new(&mut queue, &world);
+        let mut slow = HashMap::new();
+        let value = Value::Look { base: base.0, level: 1, all_levels: false, rolls: 0, worn: vec![] };
+        super::apply(&mut guest, &mut slow, &Change { reference: id.0, value }, None, &mut commands, false);
+        state.base = slow[&id.0].base;
+        g.world = guest.world;
+        assert!(super::super::ensure_host_actor(&mut g, &state, cell, "Guard"));
+        assert!(super::super::ensure_host_actor(&mut g, &state, cell, "Guard"));
+        let st = g.world.peek(id).unwrap();
+        assert_eq!((st.base, st.cell, st.pos), (base, cell, feet));
+        assert!(st.enabled() && !st.deleted() && !st.shot);
+        assert_eq!(g.created_actors(), vec![id]);
+        assert!(!g.gaps.projs.gone.contains(&id));
+        assert_eq!(g.world.deleted_base(id), None);
+        let mine = g.world.place(FormId(0x4300), None, [0.0; 3], [0.0; 3], 1).unwrap();
+        assert_eq!(mine.0, GUEST_CREATED);
+        state.reference = mine.0;
+        assert!(!super::super::ensure_host_actor(&mut g, &state, cell, "Guard"));
+        assert_eq!(g.world.peek(mine).unwrap().base, FormId(0x4300));
     }
 
     #[test]

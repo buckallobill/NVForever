@@ -4564,6 +4564,36 @@ fn share_npcs(
     coop.areas.share_secs += began.elapsed().as_secs_f64();
 }
 
+/// A guest can have fired a shot under this number before joining. Once its
+/// flight is over, retire the deleted script reference just as saving would.
+/// A live reference (including a mine at rest) still owns its number.
+fn ensure_host_actor(g: &mut fnv_game::Game, s: &NpcState, cell: Option<FormId>, name: &str) -> bool {
+    let (r, base) = (FormId(s.reference), FormId(s.base));
+    if let Some(st) = g.world.peek(r) {
+        let local = st.base;
+        if local == base {
+            return true;
+        }
+        let spent = st.shot && st.deleted() && !g.gaps.projs.shots.contains_key(&r);
+        if !spent || !fnv_game::ai::is_actor_base(g.world.forms, base) || !g.world.retire_deleted(r) {
+            warn!("co-op: the host's {r} is {name}, this game's own {r} is {}: it is not drawn here", g.data.name(local));
+            return false;
+        }
+    }
+    match g.create_as(r, base, cell, s.feet, [0.0, 0.0, s.heading], None) {
+        Ok(_) => {
+            // A finished shot's number was invalid for scripts until it was reused.
+            g.gaps.projs.gone.remove(&r);
+            info!("co-op: {name} {r} made here as the host's game made it");
+            true
+        }
+        Err(e) => {
+            warn!("co-op: the host's {name} {r} cannot be made here: {e}");
+            false
+        }
+    }
+}
+
 /// A guest's copies of the host's NPCs, made and drawn as the host's game made and draws
 /// them (module notes): an actor the host's game created (a dynamic reference: Freeside's
 /// thugs, PlaceAtMe'd by a script) is made here under the host's number, of the host's
@@ -4609,21 +4639,8 @@ fn follow_looks(
             continue;
         }
         let name = rt.game.data.name(FormId(s.base));
-        if r.is_dynamic() {
-            match sim.world.peek(r).map(|st| st.base) {
-                None => {
-                    let made = nvf_play::script::with_world(rt, sim, |rt| rt.game.create_as(r, FormId(s.base), cell, s.feet, [0.0, 0.0, s.heading], None));
-                    match made {
-                        Ok(_) => info!("co-op: {name} {r} made here as the host's game made it"),
-                        Err(e) => warn!("co-op: the host's {name} {r} cannot be made here: {e}"),
-                    }
-                }
-                Some(b) if b.0 != s.base => {
-                    warn!("co-op: the host's {r} is {name}, this game's own {r} is {}: it is not drawn here", rt.game.data.name(b));
-                    continue;
-                }
-                Some(_) => {}
-            }
+        if r.is_dynamic() && !nvf_play::script::with_world(rt, sim, |rt| ensure_host_actor(&mut rt.game, &s, cell, &name)) {
+            continue;
         }
         // Taken only once it is known here, so one heard before is taken again.
         let Some(base) = sim.base_of(r.0) else { continue };
