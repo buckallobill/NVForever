@@ -2370,6 +2370,8 @@ pub struct PlayerBody {
     /// The rigs posed on a code-mod car's seat this frame, until the one to draw is chosen
     /// by the placed camera ([`ride::show_drawn_car_view`]).
     car_view: Option<CarView>,
+    /// A mod's layer had the head hidden as the body was last made ready ([`show_head_again`]).
+    headless: bool,
     /// The seated body's give in a code-mod car's turns and braking.
     seat_sway: nvf_play::codemod_ride::SeatSway,
     /// A code-mod car passenger can shoot this frame: where the shot starts rides with the
@@ -3034,6 +3036,16 @@ impl Plugin for PlayerBodyPlugin {
                     .before(bevy::transform::TransformSystems::Propagate),
             )
             .add_systems(PostUpdate, fade_own_body_systems())
+            .add_systems(
+                PostUpdate,
+                show_head_again
+                    .run_if(resource_exists::<nvf_play::codemod_p2d::Phase2dBridge>)
+                    .after(CameraAttachSet)
+                    .after(ViewEaseSet)
+                    .before(sync_codemod_body_visibility_mask)
+                    .before(bevy::transform::TransformSystems::Propagate)
+                    .before(VisibilitySystems::VisibilityPropagate),
+            )
             .add_systems(
                 PostUpdate,
                 ride::lock_rendered_seat
@@ -6286,6 +6298,60 @@ fn arms_body_step(at: Vec3, eye: Vec3, head: Option<Vec3>, ends: Option<(Vec3, V
     if far > from { crate::fade::STEPS } else { 0 }
 }
 
+/// [`arms_body_step`] over a whole move, `out` of the eyes or into them: the two rigs change places once. A move that
+/// jumped again on its way put the change farther out for one picture, and the body that had come in was gone in it
+/// (a bike at 33 mph, exe 0187, picture 5231). `last` is the way and the step of the picture before.
+fn one_change(last: &mut Option<(bool, u8)>, out: bool, step: u8) -> u8 {
+    let step = match *last {
+        Some((was, before)) if was == out => if out { before.max(step) } else { before.min(step) },
+        _ => step,
+    };
+    *last = Some((out, step));
+    step
+}
+
+/// The head comes back with the picture that leaves it: a mod's hide-head layer is cleared, and its camera put
+/// outside, after the body was made ready for the picture, which showed a rider without a head or hat. The
+/// first-person arms that stood at the mod's eye go as well.
+fn show_head_again(
+    layers: Option<Res<nvf_play::codemod_p2b::CameraLayerState>>,
+    control: Option<Res<nvf_play::control::PlayerControl>>,
+    mut state: ResMut<PlayerBody>,
+    cameras: Query<&Transform, With<nvf_play::PlayerCamera>>,
+    bones: Query<&GlobalTransform>,
+    mut drawn: Query<&mut RenderLayers>,
+    mut visibility: Query<&mut Visibility>,
+) {
+    if !state.headless
+        || layer_hides_head(layers.as_deref().map(|l| l.resolved_body_visibility()), control.and_then(|c| c.ease_body))
+    {
+        return;
+    }
+    let (Some(body), Ok(camera)) = (state.body.as_ref(), cameras.single()) else { return };
+    let third = &body.third;
+    let head = third.head.and_then(|h| bones.get(third.animator.nodes[h]).ok());
+    // Still at the eyes: the first-person view without the layer, which has no head in it either.
+    if !head.is_some_and(|h| h.translation().distance(camera.translation) > nvf_play::view_ease::NEAR_EYE) {
+        return;
+    }
+    let Some(seen) = third.seen.filter(|s| s.body && !s.head) else { return };
+    let seen = Seen { head: true, arms: true, weapon: true, mirrored: false, ..seen };
+    let Some(body) = state.body.as_mut() else { return };
+    let parts = body.third.drawn.iter().map(|d| (d.entity, seen.part(d)));
+    for (entity, on) in parts.chain(body.third.weapon_parts.iter().map(|p| (p.entity, seen.weapon_part(p)))) {
+        if let Ok(mut layers) = drawn.get_mut(entity) {
+            layers.set_if_neq(Seen::layer(on));
+        }
+    }
+    body.third.seen = Some(seen);
+    if let Some(first) = body.first.as_mut() {
+        if let Ok(mut shown) = visibility.get_mut(first.root) {
+            shown.set_if_neq(Visibility::Hidden);
+        }
+        first.shown = Some(false);
+    }
+}
+
 /// The body's step on a move through a car's window, gone by [`nvf_play::view_ease::NEAR_EYE`] from the head or the
 /// eye. A driver leans in ahead of the eye, so a lens coming from behind passes the head: whole until a saddle's
 /// distance, it filled half the picture and then was gone.
@@ -6344,7 +6410,7 @@ fn fade_own_body(
     cameras: Query<&Transform, With<nvf_play::PlayerCamera>>,
     bones: Query<&GlobalTransform>,
     mut meshes: Query<(Option<&RenderLayers>, &mut bevy::camera::visibility::VisibilityRange)>,
-    knock: Option<Res<crate::player_knockdown::PlayerKnockdown>>,
+    (knock, mut last_arms): (Option<Res<crate::player_knockdown::PlayerKnockdown>>, Local<Option<(bool, u8)>>),
 ) {
     let (Some(control), Some(player), Some(body)) = (control, player, body) else { return };
     let crossing = body.crossing;
@@ -6361,11 +6427,12 @@ fn fade_own_body(
     let step = if moving {
         let head = head();
         let ends = ease.as_ref().and_then(|e| e.ends());
-        if crossing.is_some() {
+        if let Some(crossing) = crossing {
             // The seat's view as it is on the vehicle now: a chase camera falling back at speed took the move's
             // other end along, and the arms hung on the bars with nobody to them (exe 0184, pictures 4979, 4980).
             let left = ease.as_ref().and_then(|e| e.left_view());
-            beside_arms = arms_body_step(at, eye, head, ends.map(|(from, to)| (left.unwrap_or(from), to)));
+            let step = arms_body_step(at, eye, head, ends.map(|(from, to)| (left.unwrap_or(from), to)));
+            beside_arms = one_change(&mut last_arms, crossing.out, step);
             if window { window_body_step(at, eye, head) } else { beside_arms }
         } else {
             let own_view = !control.third_person_view() && control.ease_body != Some(true);
@@ -6376,6 +6443,9 @@ fn fade_own_body(
     } else {
         crate::fade::STEPS
     };
+    if !moving || crossing.is_none() {
+        *last_arms = None;
+    }
     let third = &body.third;
     for entity in third.drawn.iter().map(|d| d.entity).chain(third.weapon_parts.iter().map(|p| p.entity)) {
         let Ok((layer, mut range)) = meshes.get_mut(entity) else { continue };
@@ -6992,6 +7062,7 @@ fn drive_body(
     state.carry_shot = false;
     // A layer eye must not pull the seated root back under the vanilla arms camera.
     let headless = layer_hides_head(layers.as_deref().map(|l| l.resolved_body_visibility()), control.ease_body);
+    state.headless = headless;
     let own_body = state.first_person_body && !headless;
     // A mod's camera that stands for the player's eye, from the feet, where the mod asks for the
     // first-person arms there ([`gun_for_own_eye`]). Mods do not tick while the game is paused,
@@ -10042,6 +10113,76 @@ mod tests {
         assert_eq!(arms_body_step(saddle, head, Some(head), Some((saddle, saddle))), 0);
         let back = Vec3::Z * 45.0;
         assert_eq!(arms_body_step(back + Vec3::Z * 40.0, head, Some(head), Some((chase, back))), 0);
+    }
+
+    /// A move that jumps again in any one of its pictures, so that it seems to leave from there: the body still comes
+    /// in once and stays, and goes once.
+    #[test]
+    fn the_body_does_not_flip_when_a_move_starts_again_on_its_way() {
+        let whole = crate::fade::STEPS;
+        let (seat, chase, head) = (Vec3::new(0.0, -4.0, 15.5), Vec3::new(0.0, 40.0, 310.0), Vec3::ZERO);
+        let quintic = |u: f32| u * u * u * (u * (6.0 * u - 15.0) + 10.0);
+        let mut would_flip = false;
+        for rate in [30.0f32, 60.0, 143.0] {
+            let pictures = (0.45 * rate).round() as usize;
+            for out in [true, false] {
+                for again in 1..pictures {
+                    let mut latch = None;
+                    let (mut swaps, mut bare) = (0, 0);
+                    let mut last = if out { 0 } else { whole };
+                    let mut last_bare = last;
+                    let end = if out { chase } else { seat };
+                    let place = |i: usize| (if out { seat } else { chase }).lerp(end, quintic(i as f32 / pictures as f32));
+                    for i in 0..=pictures {
+                        let from = if i < again { place(0) } else { place(again) };
+                        let step = arms_body_step(place(i), seat, Some(head), Some((from, end)));
+                        let body = one_change(&mut latch, out, step);
+                        bare += usize::from(step != last_bare);
+                        swaps += usize::from(body != last);
+                        (last, last_bare) = (body, step);
+                    }
+                    would_flip |= bare > 1;
+                    assert_eq!((swaps, last), (1, if out { whole } else { 0 }), "{rate} {out} {again}");
+                }
+            }
+        }
+        assert!(would_flip, "the case this is for");
+        // The player switching back on the way is a new move.
+        let mut latch = None;
+        assert_eq!(one_change(&mut latch, true, whole), whole);
+        assert_eq!(one_change(&mut latch, true, 0), whole);
+        assert_eq!(one_change(&mut latch, false, 0), 0);
+        assert_eq!(one_change(&mut latch, false, whole), 0);
+    }
+
+    /// The layer that hid the head is gone and the camera outside by the time the picture is drawn: head and hat are
+    /// in that picture, and the arms at the eye are not. With the layer still on, or the camera still at the eyes,
+    /// nothing changes.
+    #[test]
+    fn the_head_and_hat_are_back_in_the_first_picture_from_outside() {
+        use nvf_play::codemod_p2b::CameraLayerState;
+        for (headless, back, shown) in [(true, 300.0, true), (true, 5.0, false), (false, 300.0, false)] {
+            let mut app = App::new();
+            app.init_resource::<CameraLayerState>().insert_resource(PlayerControl::default());
+            let world = app.world_mut();
+            let head = world.spawn(GlobalTransform::default()).id();
+            let first = world.spawn(Visibility::Inherited).id();
+            world.spawn((nvf_play::PlayerCamera, Transform::from_xyz(0.0, 0.0, back)));
+            let (coat, hat) = (world.spawn(Seen::layer(true)).id(), world.spawn(Seen::layer(false)).id());
+            let mut state = PlayerBody::for_extra_camera_test(head, first, true);
+            state.headless = headless;
+            let third = &mut state.body.as_mut().unwrap().third;
+            third.head = Some(0);
+            third.seen = Some(Seen::HEADLESS);
+            third.drawn.push(Drawn { entity: coat, head: false, arm: false });
+            third.drawn.push(Drawn { entity: hat, head: true, arm: false });
+            app.insert_resource(state).add_systems(PostUpdate, show_head_again);
+            app.update();
+            let world = app.world();
+            assert_eq!(world.get::<RenderLayers>(hat), Some(&Seen::layer(shown)), "{headless} {back}");
+            assert_eq!(world.get::<RenderLayers>(coat), Some(&Seen::layer(true)));
+            assert_eq!(world.get::<Visibility>(first) == Some(&Visibility::Hidden), shown, "{headless} {back}");
+        }
     }
 
     /// A camera 40 units behind a rider who covers 30 a picture still sees the whole body and none of the arms: the

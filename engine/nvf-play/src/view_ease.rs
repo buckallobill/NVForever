@@ -293,6 +293,8 @@ pub struct ViewEase {
     drawn_chest: Option<Vec3>,
     /// The view the move under way left, from the player's chest in that picture.
     left_from: Option<Vec3>,
+    /// The player's view (first or third person) that move is for.
+    left_for: Option<Pov>,
     moving: bool,
     /// Asked, and no change of view seen since.
     pending: bool,
@@ -454,7 +456,12 @@ impl ViewEase {
             (true, Some(from)) if from.at.distance(target.at) <= TRAVEL_UNITS => {
                 // From where the view on screen was heading, so a moving view does not stand a frame.
                 self.offset = from.at + step - target.at;
-                self.left_from = self.drawn_chest.map(|was| from.at - was);
+                // One change of view can jump more than once (a chase camera catching up with a fast vehicle): the
+                // move starts again on the way, and the view it left is still the first.
+                if !self.moving || self.left_for != self.seen_pov || self.left_from.is_none() {
+                    self.left_from = self.drawn_chest.map(|was| from.at - was);
+                    self.left_for = self.seen_pov;
+                }
                 self.swing = spin * from.turn * target.turn.inverse();
                 let from = Pose {
                     at: from.at + step,
@@ -711,6 +718,31 @@ mod tests {
             assert!(drift > NEAR_EYE, "{rate}: the other end fell back by {drift}");
             assert_eq!(ease.left_view(), None, "arrived");
         }
+    }
+
+    #[test]
+    fn a_move_that_jumps_again_still_left_the_same_view() {
+        let mut ease = ViewEase::default();
+        ease.keep(0.4);
+        let (seat, chase) = (Vec3::new(0.0, 100.0, 0.0), Vec3::new(0.0, 140.0, 180.0));
+        let mut show = |pov: Pov, at: Vec3| {
+            ease.saw(pov);
+            ease.chest = Some(Vec3::Y * 70.0);
+            ease.drawn = Some(ease.step(pose(at, 0.0), 1.0 / 60.0));
+            ease.left_view()
+        };
+        for _ in 0..5 {
+            assert_eq!(show(Pov::First, seat), None);
+        }
+        for i in 0..10 {
+            // The camera jumps farther back in the sixth picture.
+            let at = if i < 5 { chase } else { chase + Vec3::Z * 90.0 };
+            let left = show(Pov::Third, at).expect("on the move");
+            assert!(left.distance(seat) < 0.5, "{i}: {left}");
+        }
+        // Back in on the way is another change: it leaves the view on screen.
+        let left = show(Pov::First, seat).expect("on the move");
+        assert!(left.distance(seat) > 1.0, "{left}");
     }
 
     #[test]
