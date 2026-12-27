@@ -383,6 +383,19 @@ impl GameRule for ChatPart {
 /// the world and the party; this is the parse and the names [design].
 struct Companions;
 
+/// [design] The guest's inventory is private. Only positive counts go to the host.
+struct CompanionItems;
+
+impl GameRule for CompanionItems {
+    fn check(&self, _: &Ctx, _: u8, table: u32, blob: &[u8]) -> Verdict {
+        match nvf_play::coop_party::Msg::decode(blob) {
+            Some(nvf_play::coop_party::Msg::Items { entries, .. })
+                if table == 0 && entries.iter().all(|&(item, n)| item != 0 && n > 0) => Verdict::Accept,
+            _ => Verdict::Drop(Reason::Bounds),
+        }
+    }
+}
+
 impl GameRule for Companions {
     fn check(&self, ctx: &Ctx, _: u8, table: u32, blob: &[u8]) -> Verdict {
         use nvf_play::coop_companions::Msg as C;
@@ -394,7 +407,7 @@ impl GameRule for Companions {
         }
         let item_ok = |item: u32| item != 0 && ctx.forms.is_none_or(|f| f.item(item));
         let actor = match m {
-            C::Line { actor, info } if info != 0 => actor,
+            C::Line { actor, info } | C::LineWithItems { actor, info, .. } if info != 0 => actor,
             C::Wheel { actor, command }
                 if usize::from(command) < fnv_game::companion_wheel::Command::ALL.len() =>
             {
@@ -414,6 +427,7 @@ impl GameRule for Companions {
             // What the guest is: no actor, within bounds when it parses.
             C::Stats { .. } => return Verdict::Accept,
             C::Line { .. }
+            | C::LineWithItems { .. }
             | C::Wheel { .. }
             | C::Stimpak { .. }
             | C::Spent { .. }
@@ -493,6 +507,8 @@ pub(super) fn host_rules(open: Open) -> Actions {
         },
         Box::new(Companions),
     );
+    // The same chunks as Party, without spending the companion command budget.
+    a.register(game::COMPANION_ITEMS, Rate { burst: 40.0, per_sec: 24.0 }, Box::new(CompanionItems));
     // The shared blackjack table's asks (`super::tables`).
     super::tables::register(&mut a);
     // The shared roulette, slots and poker tables' asks (`super::casino_tables`).
@@ -554,6 +570,17 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
     // The guests a Party-mode box's numbers go to (#8621, optional feature 8621).
     let mut box_vars_peers: Vec<u8> = if host { coop.peers.keys().copied().filter(|&id| link.supports_peer(id, nvf_coop::net::PARTY_BOX_VARS_FEATURE)).collect() } else { Vec::new() };
     box_vars_peers.sort_unstable();
+    let mut item_peers: Vec<u8> = if host {
+        coop.peers.keys().copied().filter(|&id| link.supports_peer(id, nvf_coop::net::COMPANION_ITEMS_FEATURE)).collect()
+    } else if on && link.supports_peer(0, nvf_coop::net::COMPANION_ITEMS_FEATURE) {
+        vec![0]
+    } else {
+        Vec::new()
+    };
+    item_peers.sort_unstable();
+    if tables.companion_items_peers != item_peers {
+        tables.companion_items_peers = item_peers;
+    }
     if tables.on != on || tables.me != me || tables.host != host || tables.names != names || tables.chat != chat || tables.chat_peers != chat_peers {
         (tables.on, tables.me, tables.host, tables.names, tables.chat, tables.chat_peers) = (on, me, host, names, chat, chat_peers);
     }
@@ -593,7 +620,10 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
         };
         // A party-mode answer is for the one guest it names (its items are its own), and so
         // is a chat part: the host sends each negotiated player its own copy (`nvf_play::coop_chat`).
-        let to = (host && (g == game::PARTY || g == game::CHAT)).then(|| u8::try_from(table).ok()).flatten();
+        let to = (host && matches!(g, game::PARTY | game::CHAT | game::COMPANION_ITEMS)).then(|| u8::try_from(table).ok()).flatten();
+        if g == game::COMPANION_ITEMS && !tables.companion_items_peers.contains(&to.unwrap_or(0)) {
+            continue;
+        }
         if host && g == game::CHAT && !to.is_some_and(|target| link.supports_peer(target, nvf_coop::net::CHAT_FEATURE)) {
             continue;
         }
@@ -632,15 +662,32 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
     }
 }
 
-/// Whether the host passes a guest's action on to the other guests: not a party-mode request or
-/// a chat part (the host's alone), nor a guest's heard-stations list (only the host reads it).
+/// The host keeps private requests, inventory snapshots and heard stations to itself.
 fn relays_to_guests(a: &Action) -> bool {
-    a.game != game::PARTY && a.game != game::CHAT && !(a.game == game::AUDIO && nvf_play::coop_audio::is_heard(&a.blob))
+    use nvf_play::coop_companions::Msg as C;
+    match a.game {
+        game::PARTY | game::CHAT | game::COMPANION_ITEMS => false,
+        game::COMPANION => !matches!(C::decode(&a.blob), Some(C::LineWithItems { .. })),
+        game::AUDIO => !nvf_play::coop_audio::is_heard(&a.blob),
+        _ => true,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn companion_items_are_private_and_only_counts_go_to_the_host() {
+        use nvf_play::coop_party::Msg;
+        let acts = host_rules(Open::default());
+        let now = Instant::now();
+        let items = |n| Msg::Items { seq: 4, last: true, entries: vec![(1, n)] }.encode();
+        assert!(!relays_to_guests(&Action { game: game::COMPANION_ITEMS, from: 1, table: 0, blob: items(1) }));
+        assert_eq!(check(&acts, 1, game::COMPANION_ITEMS, 0, items(1), now), Verdict::Accept);
+        assert_eq!(check(&acts, 1, game::COMPANION_ITEMS, 0, items(-1), now), Verdict::Drop(Reason::Bounds));
+        assert_eq!(check(&acts, 1, game::COMPANION_ITEMS, 2, items(1), now), Verdict::Drop(Reason::Bounds));
+    }
 
     #[test]
     fn the_host_keeps_a_guests_heard_list_from_the_other_guests() {
@@ -975,6 +1022,9 @@ mod tests {
             )
         };
         let (boone, hire) = (0x0010_C1DB, 0x0015_F30D);
+        let line = C::LineWithItems { actor: boone, info: hire, seq: 1, count: 2 };
+        assert!(!relays_to_guests(&Action { game: game::COMPANION, from: 1, table: 0, blob: line.encode() }));
+        assert_eq!(ask(0, line), Verdict::Accept);
         assert_eq!(
             ask(
                 0,

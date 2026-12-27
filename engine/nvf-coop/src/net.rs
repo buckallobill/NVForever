@@ -139,6 +139,8 @@ pub const FAMILY: u32 = 256;
 pub const CHAT_FEATURE: u32 = features::CHAT;
 /// Negotiated optional Party-mode box numbers (`engine/nvf-coop/features/party-box-vars.wire`, #8621).
 pub const PARTY_BOX_VARS_FEATURE: u32 = features::PARTY_BOX_VARS;
+/// A companion request carries the guest's items and returns their changes.
+pub const COMPANION_ITEMS_FEATURE: u32 = features::COMPANION_ITEMS;
 /// Negotiated optional early quest reward lane (`engine/nvf-coop/features/reward-early.wire`).
 pub const REWARD_EARLY_FEATURE: u32 = features::REWARD_EARLY;
 

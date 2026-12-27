@@ -1445,6 +1445,51 @@ fn a_direct_party_pick_pays_with_the_guests_items() {
 }
 
 #[test]
+fn an_advertised_hire_charges_the_guest_after_leaving_the_party_talk() {
+    let mut f = companion_fixture();
+    let payment = f.data.infos.get_mut(&FormId(I_DELIVER)).unwrap().end.take();
+    f.data.infos.get_mut(&FormId(I_HIRE)).unwrap().begin = payment;
+    let (mut host, hirer, _) = host_with_two_guests(&f);
+    let mut guest = talking(&f, &mut host, hirer);
+    host.world.add_item(FormId::PLAYER_REF, FormId(KEY), 1).unwrap();
+    guest.world.add_item(FormId::PLAYER_REF, FormId(KEY), 1).unwrap();
+    guest.coop_view.offers.insert(clerk(), host.coop_offers_for(HIRER, clerk()));
+    let at = shown(&guest).iter().position(|i| *i == FormId(I_HIRE)).unwrap();
+    guest.choose(at).unwrap();
+    let Some(fnv_game::coop_companions::Request::Line { actor, info }) = guest.coop_view.out.pop() else {
+        panic!("expected a companion line");
+    };
+    assert!(host.party_leave(1));
+    let (result, changes) = host.coop_companion_line_with_items(HIRER, actor, info, &items(&[(KEY, 1)]));
+    assert_eq!(result, Ok(true));
+    guest.party_apply_items(&changes);
+    assert_eq!(count(&mut guest, FormId::PLAYER_REF, KEY), 0);
+    assert_eq!(count(&mut guest, FormId::PLAYER_REF, CASH), 50);
+    assert_eq!(count(&mut host, FormId::PLAYER_REF, KEY), 1);
+    assert_eq!(count(&mut host, FormId::PLAYER_REF, CASH), 0);
+}
+
+#[test]
+fn a_replayed_introduction_checks_and_spends_only_the_guests_items() {
+    let mut f = intro_fixture(true);
+    let payment = f.data.infos.get_mut(&FormId(I_DELIVER)).unwrap().end.take();
+    f.data.infos.get_mut(&FormId(I_INTRO)).unwrap().end = payment;
+    let (mut host, _, _) = host_with_two_guests(&f);
+    host.world.add_item(FormId::PLAYER_REF, FormId(KEY), 1).unwrap();
+    let hire = FormId(I_HIRE);
+    let (result, changes) = host.coop_companion_line_with_items(HIRER, clerk(), hire, &items(&[]));
+    assert!(result.is_err());
+    assert!(changes.is_empty());
+    assert_eq!(stage(&host), 0);
+    let (result, mut changes) = host.coop_companion_line_with_items(HIRER, clerk(), hire, &items(&[(KEY, 1)]));
+    assert_eq!(result, Ok(true));
+    changes.sort();
+    assert_eq!(changes, [(FormId(KEY), -1), (FormId(CASH), 50)]);
+    assert_eq!(count(&mut host, FormId::PLAYER_REF, KEY), 1);
+    assert_eq!(count(&mut host, FormId::PLAYER_REF, CASH), 0);
+}
+
+#[test]
 fn a_companion_hired_in_party_mode_joins_the_guest_and_stays_friendly_to_every_player() {
     let f = companion_fixture();
     let (mut host, hirer, other) = host_with_two_guests(&f);

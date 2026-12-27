@@ -3,7 +3,7 @@
 //!
 //! - **A guest asks, the host decides.** The guest picks a companion's own hire or fire line
 //!   in its conversation menu, or gives a command on the companion wheel of a companion it
-//!   leads; its game sends that to the host as [`Msg::Line`] or [`Msg::Wheel`]
+//!   leads. Its game sends [`Msg::LineWithItems`] (older links use [`Msg::Line`]) or [`Msg::Wheel`]
 //!   ([`game::COMPANION`], table 0). The host runs the line or command in its world with
 //!   that guest's own party limits (`Game::coop_companion_line`,
 //!   `Game::coop_wheel_command`) and answers with [`Msg::Answer`] (what the guest reads in
@@ -23,9 +23,10 @@
 //!   and when the menu closes); the host checks each move (the companion holds what is
 //!   taken, the game knows what is given), does the ones that stand, answers with the moves
 //!   it did not do ([`Msg::InvRefused`], which the guest puts back) and the list as it is.
-//!   A guest's own items are in its own game: the host never sees them, so a move is as
-//!   far as the host can check it (as in a trade, the owner's game answers for its items).
-//!   The wheel's Use Stimpak is the same: the host checks, asks the guest's game to spend
+//!   As in a trade, the owner's game answers for its items. For a line on a link with
+//!   feature 9211, the guest sends a private snapshot first and receives the changes
+//!   on the same private channel, even outside Party mode.
+//!   For the wheel's Use Stimpak the host checks, asks the guest's game to spend
 //!   the item ([`Msg::Spend`], [`Msg::Spent`]) and heals only when it did.
 //! - **The host's tick.** Each frame the host gives its game who leads in the session now
 //!   (the roster's grace, a companion following its leader's stand-in, the dismissal after
@@ -36,6 +37,7 @@
 //!
 //! Log: `co-op companions: …` (requests, answers, the party's changes).
 
+use crate::coop_party::{items_msgs, Msg as PartyMsg, ITEMS_MAX};
 use crate::coop_progress::CoopProgress;
 use crate::coop_tables::{game, Tables, R, W};
 use crate::script::{with_world, ScriptState};
@@ -161,6 +163,8 @@ impl Answer {
 pub enum Msg {
     /// Guest to host: the guest picked this line of this companion.
     Line { actor: u32, info: u32 },
+    /// The line after a private snapshot. Check its length too in case a chunk was dropped.
+    LineWithItems { actor: u32, info: u32, seq: u32, count: u16 },
     /// Guest to host: the guest gave this companion a wheel command (`Command::id`).
     Wheel { actor: u32, command: u8 },
     /// Guest to host: what the guest is, for the conditions of its companions' lines and
@@ -219,6 +223,9 @@ impl Msg {
         match self {
             Msg::Line { actor, info } => {
                 w.u8(1).u32(*actor).u32(*info);
+            }
+            Msg::LineWithItems { actor, info, seq, count } => {
+                w.u8(15).u32(*actor).u32(*info).u32(*seq).u16(*count);
             }
             Msg::Wheel { actor, command } => {
                 w.u8(2).u32(*actor).u8(*command);
@@ -381,6 +388,7 @@ impl Msg {
                 }
             }
             14 => Msg::NoPlace { lost: r.u8()? != 0 },
+            15 => Msg::LineWithItems { actor: r.u32()?, info: r.u32()?, seq: r.u32()?, count: r.u16()? },
             5 => Msg::Answer {
                 actor: r.u32()?,
                 info: r.u32()?,
@@ -396,6 +404,7 @@ impl Msg {
         matches!(
             self,
             Msg::Line { .. }
+                | Msg::LineWithItems { .. }
                 | Msg::Wheel { .. }
                 | Msg::Stats { .. }
                 | Msg::Stimpak { .. }
@@ -431,9 +440,34 @@ fn take_asked(pending: &mut BTreeMap<u8, (u32, u32, f32)>, from: u8, actor: u32,
     pending.remove(&from).is_some_and(|(a, i, at)| a == actor && i == item && now - at <= SPEND_WAIT)
 }
 
+/// [design] One bounded snapshot per sender. A missing part must never make a
+/// negotiated line fall back to the host's inventory.
+#[derive(Default)]
+struct LineItems {
+    seq: u32,
+    items: BTreeMap<FormId, i32>,
+    whole: bool,
+}
+
+impl LineItems {
+    fn receive(&mut self, seq: u32, last: bool, entries: Vec<(u32, i32)>) {
+        if self.seq != seq {
+            *self = Self { seq, ..Default::default() };
+        }
+        let room = ITEMS_MAX.saturating_sub(self.items.len());
+        self.items.extend(entries.into_iter().take(room).map(|(i, n)| (FormId(i), n)));
+        self.whole = last;
+    }
+
+    fn matches(&self, seq: u32, count: u16) -> bool {
+        self.whole && self.seq == seq && self.items.len() == usize::from(count)
+    }
+}
+
 /// What the host keeps between frames.
 #[derive(Resource, Default)]
 struct HostSide {
+    items: BTreeMap<u8, LineItems>,
     /// Each guest's stimpak the host asked its game to spend: (companion, item, when).
     pending: BTreeMap<u8, (u32, u32, f32)>,
     on: bool,
@@ -451,6 +485,7 @@ struct HostSide {
 /// What a guest keeps between frames: the perks it holds from the party.
 #[derive(Resource, Default)]
 struct GuestSide {
+    seq: u32,
     /// The companion inventory menu this guest has open.
     inv: Option<InvSession>,
     on: bool,
@@ -717,8 +752,19 @@ fn host(
     }) {
         info!("co-op companions: {n}");
     }
-    // What the guests asked.
-    for (from, table, blob) in tables.take_actions(game::COMPANION) {
+    // Keep the snapshot chunks and their requests in reliable stream order.
+    st.items.retain(|id, _| tables.companion_items_peers.contains(id));
+    let actions: Vec<_> = tables.actions_in.extract_if(.., |a| matches!(a.2, game::COMPANION | game::COMPANION_ITEMS)).collect();
+    for (from, table, channel, blob) in actions {
+        let with_items = tables.companion_items_peers.contains(&from);
+        if channel == game::COMPANION_ITEMS {
+            if with_items && table == 0 && from != 0 {
+                if let Some(PartyMsg::Items { seq, last, entries }) = PartyMsg::decode(&blob) {
+                    st.items.entry(from).or_default().receive(seq, last, entries);
+                }
+            }
+            continue;
+        }
         let Some(msg) = Msg::decode(&blob).filter(|m| m.from_guest()) else {
             continue;
         };
@@ -833,7 +879,24 @@ fn host(
             (Msg::InvOpen { actor } | Msg::InvMoves { actor, .. }, None) => {
                 (actor, 0, Err(Refusal::UnknownLeader))
             }
-            (Msg::Line { actor, info }, Some(ch)) => (
+            (Msg::LineWithItems { actor, info, seq, count }, Some(ch)) if with_items => {
+                let Some(snapshot) = st.items.remove(&from).filter(|s| s.matches(seq, count)) else {
+                    tables.send(u32::from(from), game::COMPANION, Msg::Answer {
+                        actor, info, answer: Answer::Refused(Why::Conditions),
+                    }.encode());
+                    continue;
+                };
+                let (result, changes) = with_world(rt, sim, |rt| {
+                    rt.game.coop_companion_line_with_items(ch, FormId(actor), FormId(info), &snapshot.items)
+                });
+                for chunk in changes.chunks(ITEMS_MAX) {
+                    for m in items_msgs(seq, chunk) {
+                        tables.send(u32::from(from), game::COMPANION_ITEMS, m.encode());
+                    }
+                }
+                (actor, info, result.map(|joined| if joined { Answer::Joined } else { Answer::Left }))
+            }
+            (Msg::Line { actor, info }, Some(ch)) if !with_items => (
                 actor,
                 info,
                 with_world(rt, sim, |rt| {
@@ -849,7 +912,7 @@ fn host(
                 })
                 .map(|()| Answer::Done),
             ),
-            (Msg::Line { actor, info }, None) => (actor, info, Err(Refusal::UnknownLeader)),
+            (Msg::Line { actor, info } | Msg::LineWithItems { actor, info, .. }, None) => (actor, info, Err(Refusal::UnknownLeader)),
             (Msg::Wheel { actor, .. }, None) => (actor, 0, Err(Refusal::UnknownLeader)),
             _ => continue,
         };
@@ -1019,6 +1082,16 @@ fn guest(
     st.on = true;
     let me = tables.me;
     let now = time.elapsed_secs();
+    let with_items = tables.companion_items_peers.contains(&0);
+    for (from, table, blob) in tables.take_actions(game::COMPANION_ITEMS) {
+        if !with_items || from != 0 || u8::try_from(table).ok() != me {
+            continue;
+        }
+        if let Some(PartyMsg::Items { entries, .. }) = PartyMsg::decode(&blob) {
+            let changes: Vec<_> = entries.into_iter().filter(|&(_, n)| n != i32::MIN).map(|(i, n)| (FormId(i), n)).collect();
+            with_world(rt, sim, |rt| rt.game.party_apply_items(&changes));
+        }
+    }
     for (from, _, blob) in tables.take_actions(game::COMPANION) {
         // Only the host speaks to a guest here.
         let Some(msg) = Msg::decode(&blob)
@@ -1164,6 +1237,7 @@ fn guest(
                 );
             }
             Msg::Line { .. }
+            | Msg::LineWithItems { .. }
             | Msg::Wheel { .. }
             | Msg::Stats { .. }
             | Msg::Stimpak { .. }
@@ -1233,6 +1307,15 @@ fn guest(
                 item: item.0,
             },
             Request::Inventory { actor } => Msg::InvOpen { actor: actor.0 },
+            Request::Line { actor, info } if with_items => {
+                st.seq = st.seq.wrapping_add(1);
+                let items = with_world(rt, sim, |rt| companion_items(&rt.game, FormId::PLAYER_REF));
+                let items: Vec<_> = items.into_iter().filter(|&(_, n)| n > 0).take(ITEMS_MAX).collect();
+                for m in items_msgs(st.seq, &items) {
+                    tables.send(0, game::COMPANION_ITEMS, m.encode());
+                }
+                Msg::LineWithItems { actor: actor.0, info: info.0, seq: st.seq, count: items.len() as u16 }
+            }
             Request::Line { actor, info } => Msg::Line {
                 actor: actor.0,
                 info: info.0,
@@ -1364,8 +1447,24 @@ mod tests {
     }
 
     #[test]
+    fn a_companion_line_needs_its_own_complete_inventory() {
+        let mut snapshot = LineItems::default();
+        assert!(!snapshot.matches(0, 0));
+        snapshot.receive(1, false, vec![(3, 1)]);
+        assert!(!snapshot.matches(1, 1));
+        snapshot.receive(1, true, vec![(4, 2)]);
+        assert!(snapshot.matches(1, 2));
+        assert!(!snapshot.matches(2, 2));
+        snapshot.receive(2, true, vec![(4, 1)]);
+        assert!(!snapshot.matches(2, 2), "missing first part");
+        snapshot.receive(3, true, vec![]);
+        assert!(snapshot.matches(3, 0));
+    }
+
+    #[test]
     fn every_message_comes_back_whole() {
         let all = [
+            Msg::LineWithItems { actor: 3, info: 4, seq: 5, count: 110 },
             Msg::Line {
                 actor: 0x0010_4E85,
                 info: 0x0015_F30D,

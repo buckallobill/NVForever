@@ -17,6 +17,7 @@ pub(super) const CHAT: u32 = 8124;
 /// A relayed Party-mode box carries its text's numbers (#8621): sent only to a guest that
 /// has it; one without gets the box as before and shows the text as written.
 pub(super) const PARTY_BOX_VARS: u32 = 8621;
+pub(super) const COMPANION_ITEMS: u32 = 9211;
 /// Early quest completion rewards (#8652): host-only [`super::Msg::RewardEarly`] on the
 /// kind-32 lane, sent in three copies so guests get quest XP/caps at once, and the award
 /// number on the reliable [`crate::progress::Progress::Reward`] that pays the rest.
@@ -78,6 +79,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         8167 => Some("Party Host Busy"),
         RADIO_SYNC => Some("Radio Sync"),
         PARTY_BOX_VARS => Some("Party Box Numbers"),
+        COMPANION_ITEMS => Some("Companion Dialogue Items"),
         10012 => Some("Guest Quest Tools"),
         REWARD_EARLY => Some("Early Quest Rewards"),
         VATS_STYLE_LOCK => Some("V.A.T.S. Style Lock"),
@@ -239,6 +241,16 @@ mod tests {
         for feature in LOCAL {
             assert!(feature_name(feature.id).is_some_and(|name| !name.trim().is_empty()), "unnamed feature {}", feature.id);
         }
+    }
+
+    #[test]
+    fn companion_items_require_agreement_in_both_directions() {
+        let current = Offer::default();
+        let mut older = current.clone();
+        older.without(COMPANION_ITEMS);
+        assert!(current.select(&current).unwrap().has(COMPANION_ITEMS));
+        assert!(!current.select(&older).unwrap().has(COMPANION_ITEMS));
+        assert!(!older.select(&current).unwrap().has(COMPANION_ITEMS));
     }
 
     #[test]

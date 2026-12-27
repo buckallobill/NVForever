@@ -1029,6 +1029,18 @@ impl Game<'_> {
         self.coop_line_open(leader, actor, info).is_ok() && !self.is_dead(actor) && self.coop_with_leader(leader, |g| g.can_say(actor, Some(FormId::PLAYER_REF), info))
     }
 
+    /// [design] A companion request with the guest's inventory. An introduction may
+    /// already have changed it even if a later line refuses the hire.
+    pub fn coop_companion_line_with_items(
+        &mut self,
+        leader: CharacterId,
+        actor: FormId,
+        info: FormId,
+        items: &BTreeMap<FormId, i32>,
+    ) -> (Result<bool, Refusal>, Vec<(FormId, i32)>) {
+        self.with_guest_items(items, |g| g.coop_companion_line(leader, actor, info))
+    }
+
     /// `leader` picked `info`, a line of the companion `actor` (module notes): the host
     /// checks it and runs the line as the original does. Returns whether the companion
     /// joined (true) or left the party (false).

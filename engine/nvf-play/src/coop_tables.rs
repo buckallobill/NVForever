@@ -74,6 +74,8 @@ pub mod game {
     /// answers back (`crate::coop_companions`; table 0 to the host, a guest's id or
     /// [`EVERYONE`] from it).
     pub const COMPANION: u8 = 61;
+    /// Private item counts for a companion line, and changes back to its guest.
+    pub const COMPANION_ITEMS: u8 = 62;
     /// The table of an action for every player.
     pub const EVERYONE: u32 = u32::MAX;
 
@@ -113,6 +115,8 @@ pub struct Tables {
     /// The host: guests that negotiated optional feature 8621 (`nvf_coop::net::PARTY_BOX_VARS_FEATURE`),
     /// whose Party-mode boxes carry their text's numbers (#8621). Others get the box without them.
     pub box_vars_peers: Vec<u8>,
+    /// Peers that agreed to send items with companion lines (0 for a guest's host).
+    pub companion_items_peers: Vec<u8>,
     /// Actions to send: table, game, blob.
     pub actions_out: Vec<(u32, u8, Vec<u8>)>,
     /// Actions from the others: from, table, game, blob.

@@ -745,6 +745,30 @@ impl Game<'_> {
         self.dialogue = Some(Conversation { actor, through, line: None, choices, topic_list: true, lines: 0, then: None, ending: false });
     }
 
+    /// [design] Shared by Party conversations and companion requests. The latter already
+    /// supply their leader's traits and must leave any open conversation alone.
+    pub(crate) fn with_guest_items<R>(&mut self, items: &BTreeMap<FormId, i32>, f: impl FnOnce(&mut Self) -> R) -> (R, Vec<(FormId, i32)>) {
+        let mut inv = fnv_sim::inventory::Inventory::default();
+        for (&item, &n) in items {
+            if n > 0 {
+                inv.add(item, n);
+            }
+        }
+        let host_inv = self.world.get(FormId::PLAYER_REF).ok().and_then(|s| s.inventory.replace(inv));
+        let mark = self.events.len();
+        let r = f(self);
+        let after = counts(self.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()));
+        if let Ok(s) = self.world.get(FormId::PLAYER_REF) {
+            s.inventory = host_inv;
+        }
+        // Only the guest should see the items it gained or spent.
+        self.events.extract_if(mark.., |e| matches!(e.kind,
+            EventKind::ItemAdded { to: FormId::PLAYER_REF, .. }
+                | EventKind::ItemRemoved { from: FormId::PLAYER_REF, .. }
+        )).for_each(drop);
+        (r, delta(items, &after))
+    }
+
     /// Run `f` as guest `guest`'s conversation (`conv`, or none to start one) with that
     /// guest's `items` in the player's place (module notes). The host's own conversation,
     /// items and screen hook are put back after, the events that would show or play the
@@ -758,14 +782,15 @@ impl Game<'_> {
         // any menu) (#8167). No menu event is sent while it is aside: it is back after, or
         // closed for the host when the run left another menu open (#9274).
         let host_menu = self.menu.take_if(|m| crate::game::menus::is_pipboy(*m));
+        let (r, changes) = self.with_guest_items(items, |g| g.party_as_guest(guest, f));
+        let conv = std::mem::replace(&mut self.dialogue, host_talk);
+        self.ui_dialogue_hook = hook;
+        self.party_restore_host_menu(host_menu);
+        (r, conv, changes)
+    }
+
+    fn party_as_guest<R>(&mut self, guest: u8, f: impl FnOnce(&mut Self) -> R) -> R {
         let mark = self.events.len();
-        let mut inv = fnv_sim::inventory::Inventory::default();
-        for (&item, &n) in items {
-            if n > 0 {
-                inv.add(item, n);
-            }
-        }
-        let host_inv = self.world.get(FormId::PLAYER_REF).ok().and_then(|s| s.inventory.replace(inv));
         // The guest's character reads for the player's where the host knows it.
         let traits = self.party.traits.get(&guest).cloned();
         let host_karma = traits.as_ref().map(|_| crate::functions::actor::actor_value(self, FormId::PLAYER_REF, crate::actor_values::KARMA).unwrap_or(0.0));
@@ -849,10 +874,6 @@ impl Game<'_> {
             self.player.reputation = r;
             self.player.reputation_hidden = hidden;
         }
-        let after = counts(self.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()));
-        if let Ok(s) = self.world.get(FormId::PLAYER_REF) {
-            s.inventory = host_inv;
-        }
         // What the host's screen would show or play of a talk that is not the host's.
         let mut at = 0;
         self.events.retain(|e| {
@@ -867,14 +888,9 @@ impl Game<'_> {
                         | EventKind::LineEnded { .. }
                         | EventKind::DialogueEnded { .. }
                         | EventKind::ChoicesOffered { .. }
-                        | EventKind::ItemAdded { to: FormId::PLAYER_REF, .. }
-                        | EventKind::ItemRemoved { from: FormId::PLAYER_REF, .. }
                 )
         });
-        let conv = std::mem::replace(&mut self.dialogue, host_talk);
-        self.ui_dialogue_hook = hook;
-        self.party_restore_host_menu(host_menu);
-        (r, conv, delta(items, &after))
+        r
     }
 
     /// A stage was set: while a guest acts, the line that did it is one its replay runs.
@@ -1868,7 +1884,7 @@ impl Game<'_> {
     /// The host's change to this player's items (a key item delivered, a reward): taken and
     /// given on this game's player as they are. They are the character's own, not the host's
     /// story's, so they are not undone when the guest leaves.
-    pub(crate) fn party_apply_items(&mut self, items: &[(FormId, i32)]) {
+    pub fn party_apply_items(&mut self, items: &[(FormId, i32)]) {
         for &(item, n) in items {
             let r = if n < 0 { self.world.remove_item(FormId::PLAYER_REF, item, -n).map(|_| ()) } else { self.world.add_item(FormId::PLAYER_REF, item, n).map(|_| ()) };
             if let Err(e) = r {
