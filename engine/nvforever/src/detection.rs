@@ -927,7 +927,9 @@ fn measure(
     (point_lights, spot_lights, camera, world, lit_puppets): Scene,
     mut gauges: Option<ResMut<nvf_play::sneak_gauges::SneakGauges>>,
     mut cover: Option<ResMut<nvf_play::sound_cover::SoundCover>>,
+    seat: Option<Res<nvf_play::coop_downed::CoopSeat>>,
 ) {
+    let _timed = seat.is_some_and(|s| s.host).then(|| crate::coop::areas::DETECTION.enter());
     let state = &mut *state;
     // Shots, heard at the next measurement.
     for s in shots.read() {

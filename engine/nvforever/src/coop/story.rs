@@ -372,6 +372,7 @@ pub(super) fn share_story(time: Res<Time>, mut coop: ResMut<Coop>, mut script: O
     let g = &mut rt.game;
     if link.is_host() {
         if coop.story.sent_at.is_none_or(|t| now - t >= SEND_EVERY) {
+            let _timed = super::areas::STORY.enter();
             coop.story.sent_at = Some(now);
             let mut view = g.story_view();
             keep_stopped(&mut view, &mut coop.story.sent_quests);

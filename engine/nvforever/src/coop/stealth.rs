@@ -104,13 +104,18 @@ pub(super) fn fields(
         return;
     }
     state.looked = Some(now);
+    let _timed = super::areas::FIELDS.enter();
     let (Some(sim), Some(rt)) = (sim.as_deref(), script.as_deref().and_then(|s| s.rt.as_ref())) else { return };
     let players: Vec<FormId> = coop.peers.values().filter_map(|p| p.actor).collect();
     let guests: Vec<(u8, Place, [f32; 3])> = coop.peers.iter().filter(|(_, p)| !p.lost).filter_map(|(&id, p)| p.samples.back().map(|(_, s)| (id, s.place, s.feet))).collect();
     state.sent.retain(|id, _| guests.iter().any(|g| g.0 == *id));
     let Some(link) = coop.link.as_ref() else { return };
+    if guests.is_empty() {
+        return;
+    }
+    let fields = host_fields_now(&rt.game, &sim.world, &players);
     for (id, place, feet) in guests {
-        let list = cloaked_near(&rt.game, &sim.world, place, feet, &players);
+        let list = cloaked_near(&fields, &sim.world, place, feet);
         let Some(copies) = due(state.sent.get(&id), &list, now) else { continue };
         if link.send_stealth(id, list.clone(), copies) {
             state.sent.insert(id, (list, now));
@@ -166,35 +171,54 @@ fn pos_of(world: &fnv_sim::World, r: FormId) -> Option<[f32; 3]> {
     world.peek(r).map(|s| s.pos).or_else(|| world.placed.get(r).map(|p| p.pos))
 }
 
-/// The host's living actors in a guest's area with a field (Chameleon 1 or more) or a
-/// script-played shader, the nearest [`ACTORS_MAX`], by reference. Not the players'.
-fn cloaked_near(g: &fnv_game::game::Game, world: &fnv_sim::World, place: Place, feet: [f32; 3], players: &[FormId]) -> Vec<Cloaked> {
+/// The first distinct shaders on each reference, in play order.
+fn by_actor(plays: impl Iterator<Item = (FormId, u32)>) -> HashMap<FormId, Vec<u32>> {
+    let mut all: HashMap<FormId, Vec<u32>> = HashMap::new();
+    for (actor, shader) in plays {
+        let list = all.entry(actor).or_default();
+        if list.len() < SHADERS_MAX && !list.contains(&shader) {
+            list.push(shader);
+        }
+    }
+    all
+}
+
+/// Read the host's living actors' fields once for all guests, in reference order
+/// (also the tie break at the edge of a guest's list).
+fn host_fields_now(g: &fnv_game::game::Game, world: &fnv_sim::World, players: &[FormId]) -> Vec<Cloaked> {
     let fielded = g.extra.keys().copied().chain(g.codemod_av_temporary.keys().filter(|(_, c)| *c == CHAMELEON).map(|(r, _)| *r));
-    let shaded = g.script_looks.shaders.iter().map(|p| p.on);
-    let candidates: BTreeSet<FormId> = fielded.chain(shaded).collect();
-    let mut list: Vec<(f32, Cloaked)> = Vec::new();
+    let mut shaded = by_actor(g.script_looks.shaders.iter().map(|p| (p.on, p.shader.0)));
+    let candidates: BTreeSet<FormId> = fielded.chain(shaded.keys().copied()).collect();
+    let mut list = Vec::new();
     for r in candidates {
         if r == FormId::PLAYER_REF || players.contains(&r) || g.is_dead(r) {
             continue;
         }
         let chameleon = fnv_game::functions::actor_value_temporary(g, r, CHAMELEON).clamp(0.0, 255.0) as u8;
-        let mut shaders: Vec<u32> = Vec::new();
-        for p in g.script_looks.shaders.iter().filter(|p| p.on == r) {
-            if shaders.len() < SHADERS_MAX && !shaders.contains(&p.shader.0) {
-                shaders.push(p.shader.0);
-            }
-        }
+        let shaders = shaded.remove(&r).unwrap_or_default();
         if chameleon == 0 && shaders.is_empty() {
             continue;
         }
-        if !base_of(world, r).is_some_and(|b| fnv_game::ai::is_actor_base(world.forms, b)) || !replication::in_area(world, r, place, feet) {
+        if base_of(world, r).is_some_and(|b| fnv_game::ai::is_actor_base(world.forms, b)) {
+            list.push(Cloaked { reference: r.0, chameleon, shaders });
+        }
+    }
+    list
+}
+
+/// Each guest gets its nearest [`ACTORS_MAX`], by reference.
+fn cloaked_near(fields: &[Cloaked], world: &fnv_sim::World, place: Place, feet: [f32; 3]) -> Vec<Cloaked> {
+    let mut list = Vec::new();
+    for field in fields {
+        let r = FormId(field.reference);
+        if !replication::in_area(world, r, place, feet) {
             continue;
         }
         let far = pos_of(world, r).map_or(f32::MAX, |p| (p[0] - feet[0]).hypot(p[1] - feet[1]).hypot(p[2] - feet[2]));
-        list.push((far, Cloaked { reference: r.0, chameleon, shaders }));
+        list.push((far, field));
     }
     list.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut kept: Vec<Cloaked> = list.into_iter().take(ACTORS_MAX).map(|(_, c)| c).collect();
+    let mut kept: Vec<Cloaked> = list.into_iter().take(ACTORS_MAX).map(|(_, c)| c.clone()).collect();
     kept.sort_by_key(|c| c.reference);
     kept
 }
@@ -205,6 +229,23 @@ mod tests {
 
     fn cloaked(reference: u32, chameleon: u8) -> Cloaked {
         Cloaked { reference, chameleon, shaders: Vec::new() }
+    }
+
+    #[test]
+    fn one_shader_pass_keeps_the_same_first_unique_plays_per_actor() {
+        let plays = [(3, 9), (1, 8), (3, 9), (3, 4), (1, 9), (3, 2), (3, 7), (3, 6)];
+        let mut visits = 0;
+        let by = by_actor(plays.iter().map(|&(a, s)| (FormId(a), s)).inspect(|_| visits += 1));
+        assert_eq!(visits, plays.len());
+        for actor in [1, 2, 3] {
+            let mut old = Vec::new();
+            for &(a, s) in &plays {
+                if a == actor && old.len() < SHADERS_MAX && !old.contains(&s) {
+                    old.push(s);
+                }
+            }
+            assert_eq!(by.get(&FormId(actor)).cloned().unwrap_or_default(), old);
+        }
     }
 
     #[test]

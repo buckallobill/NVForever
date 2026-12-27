@@ -284,6 +284,7 @@ pub(super) fn progress(
     (time, sim, loc, player): (Res<Time>, Option<Res<nvf_play::sim::SimState>>, Option<Res<Location>>, Option<Res<nvf_play::player::Player>>),
 ) {
     let here = loc.as_deref().map(place_of).zip(player.as_deref().map(|p| p.feet));
+    let _timed = coop.is_host().then(|| super::areas::PROGRESS.enter());
     let coop = &mut *coop;
     let p = &mut *p;
     let role = match coop.link.as_ref() {

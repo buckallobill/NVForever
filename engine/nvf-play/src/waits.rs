@@ -25,3 +25,8 @@ pub static SPOTS: [&Spot; 6] = [&SAVE_FILE, &SETTINGS_FILE, &PIPELINE_CACHE_DATA
 pub static SCRIPTS: Spot = Spot::new("scripts");
 pub static PHYSICS: Spot = Spot::new("physics");
 pub static ACTORS: Spot = Spot::new("actors");
+
+/// Host frame breakdown (#9598). Triggers and the game tick are inside SCRIPTS.
+pub static TRIGGERS: Spot = Spot::new("triggers");
+pub static GAME_TICK: Spot = Spot::new("game tick");
+pub static AUDIO: Spot = Spot::new("sound requests");

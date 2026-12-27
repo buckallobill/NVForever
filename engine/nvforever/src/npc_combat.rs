@@ -2143,7 +2143,9 @@ pub(crate) fn fight(
     (mut fire, mut strike, mut anims): (MessageWriter<ActorFire>, MessageWriter<ActorStrike>, MessageWriter<PlayAttack>),
     (mut times, shooters, door): (ResMut<AttackTimes>, Option<Res<crate::use_weapon::Shooters>>, Option<Res<nvf_play::seamless::Staged>>),
     (cstats, control, mut grenade_probe): (Option<Res<CombatStats>>, Option<Res<PlayerControl>>, ResMut<nvf_play::combat::held_grenade_probe::Probe>),
+    seat: Option<Res<nvf_play::coop_downed::CoopSeat>>,
 ) {
+    let _timed = seat.is_some_and(|s| s.host).then(|| crate::coop::areas::COMBAT.enter());
     let dt = time.delta_secs();
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     // A menu or a conversation holds the game; so does a loading screen (`Game::loading`) or
