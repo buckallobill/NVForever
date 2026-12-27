@@ -1920,6 +1920,29 @@ mod tests {
     }
 
     #[test]
+    fn disconnect_reverses_last_frame_edits_in_a_legacy_view() {
+        use crate::sim::test_world::{item_base, sim};
+        let mut sim = sim(vec![item_base(ITEM.0)], vec![]);
+        let player = FormId::PLAYER_REF;
+        let container = place_view(&mut sim, 0x1000_0123, "Cart", [0.0; 3]).unwrap();
+        sim.world.inventory_mut(container).unwrap().add(ITEM, 1);
+        sim.world.inventory_mut(player).unwrap().add_extra(ITEM, 1, worn());
+        let mut share = CoopVehicles {
+            view: Some(View {
+                net: ID.net, journal_key: None, container,
+                baseline: stacks(&[(ITEM.0, 1)], &[]), uneven: Vec::new(), shown: true, age: 0.0,
+            }),
+            ..default()
+        };
+        assert_eq!(sim.world.transfer(container, player, ITEM, 1).unwrap(), 1);
+        let pick = fnv_sim::inventory::Pick::row(worn().condition, worn().mods);
+        assert_eq!(sim.world.transfer_at(player, container, ITEM, 1, pick).unwrap(), 1);
+        leave_guest(&mut share, &mut sim, None, &State::new(crate::PlayState::Menu), &mut NextState::default());
+        assert_eq!(sim.world.inspect_inventory(player).unwrap().groups().collect::<Vec<_>>(), [(ITEM, worn(), 1)]);
+        assert!(share.view.is_none() && share.guest.waiting.is_empty() && share.guest.out.is_empty());
+    }
+
+    #[test]
     fn taking_the_only_plain_unit_does_not_take_a_later_replacement() {
         use crate::sim::test_world::{item_base, sim};
         let mut sim = sim(vec![item_base(ITEM.0)], vec![]);
