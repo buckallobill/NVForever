@@ -297,13 +297,22 @@ pub fn build_mipmapped_gltf_image(
     mip_kind: MipKind,
     sampler: GltfSamplerKey,
 ) -> Result<Image, String> {
-    let w = raw.width;
-    let h = raw.height;
+    mips_from_base(raw.width, raw.height, &raw.rgba, is_srgb, mip_kind, sampler)
+}
+
+pub(super) fn mips_from_base(
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+    is_srgb: bool,
+    mip_kind: MipKind,
+    sampler: GltfSamplerKey,
+) -> Result<Image, String> {
     let expected_base = (w as usize)
         .checked_mul(h as usize)
         .and_then(|n| n.checked_mul(4))
         .ok_or_else(|| "glTF image pixel count overflow".to_owned())?;
-    if raw.rgba.len() != expected_base {
+    if rgba.len() != expected_base {
         return Err("glTF raw RGBA buffer length mismatch".into());
     }
 
@@ -329,14 +338,13 @@ pub fn build_mipmapped_gltf_image(
     }
 
     let mut data = Vec::with_capacity(total_bytes);
-    data.extend_from_slice(&raw.rgba);
+    data.extend_from_slice(rgba);
 
     if mip_count > 1 {
         let srgb_lut = &*SRGB_TO_LINEAR;
         let target_alpha_cov: f32 = match mip_kind {
             MipKind::AlphaMask { cutoff_u8 } => {
-                let passing = raw
-                    .rgba
+                let passing = rgba
                     .as_chunks::<4>()
                     .0
                     .iter()
@@ -349,7 +357,7 @@ pub fn build_mipmapped_gltf_image(
 
         let mut prev_w = w;
         let mut prev_h = h;
-        let mut prev_buf = raw.rgba.clone();
+        let mut prev_buf = rgba.to_vec();
 
         for _level in 1..mip_count {
             let next_w = (prev_w / 2).max(1);

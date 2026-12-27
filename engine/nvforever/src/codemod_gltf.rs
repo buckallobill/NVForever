@@ -1950,7 +1950,6 @@ where
             ));
         }
         let mut budget = BuildBudget::with_limits(*limits);
-        let mut raw_png_cache: BTreeMap<usize, DecodedRawRgba> = BTreeMap::new();
         let mut decoded_images: BTreeMap<ImageRoleKey, Image> = BTreeMap::new();
         let mut roots = Vec::new();
         for mesh_idx in 0..root.meshes.len() {
@@ -1963,7 +1962,6 @@ where
                 parent_dir,
                 tint,
                 read_sibling,
-                &mut raw_png_cache,
                 &mut decoded_images,
                 &mut budget,
             )?;
@@ -1996,7 +1994,6 @@ where
     let animations = parse_gltf_animations(&root, &buffers, limits)?;
 
     let mut budget = BuildBudget::with_limits(*limits);
-    let mut raw_png_cache: BTreeMap<usize, DecodedRawRgba> = BTreeMap::new();
     let mut decoded_images: BTreeMap<ImageRoleKey, Image> = BTreeMap::new();
     let mut visited = vec![false; root.nodes.len()];
     let mut roots = Vec::with_capacity(scene_roots.len());
@@ -2011,7 +2008,6 @@ where
             tint,
             read_sibling,
             &mut visited,
-            &mut raw_png_cache,
             &mut decoded_images,
             &mut budget,
         )?);
@@ -2236,7 +2232,6 @@ fn build_node_recursive<F>(
     tint: Option<Rgb>,
     read_sibling: &F,
     visited: &mut [bool],
-    raw_png_cache: &mut BTreeMap<usize, DecodedRawRgba>,
     decoded_images: &mut BTreeMap<ImageRoleKey, Image>,
     budget: &mut BuildBudget,
 ) -> Result<ParsedGltfNode, String>
@@ -2274,7 +2269,6 @@ where
             parent_dir,
             tint,
             read_sibling,
-            raw_png_cache,
             decoded_images,
             budget,
         )?,
@@ -2299,7 +2293,6 @@ where
             tint,
             read_sibling,
             visited,
-            raw_png_cache,
             decoded_images,
             budget,
         )?);
@@ -2375,7 +2368,6 @@ fn build_mesh_primitives<F>(
     parent_dir: &str,
     tint: Option<Rgb>,
     read_sibling: &F,
-    raw_png_cache: &mut BTreeMap<usize, DecodedRawRgba>,
     decoded_images: &mut BTreeMap<ImageRoleKey, Image>,
     budget: &mut BuildBudget,
 ) -> Result<Vec<ParsedGltfPrimitive>, String>
@@ -2543,7 +2535,6 @@ where
             parent_dir,
             tint,
             read_sibling,
-            raw_png_cache,
             decoded_images,
             budget,
         )?;
@@ -2816,7 +2807,6 @@ fn resolve_texture_slot<F>(
     requested_mip_kind: MipKind,
     parent_dir: &str,
     read_sibling: &F,
-    raw_png_cache: &mut BTreeMap<usize, DecodedRawRgba>,
     decoded_images: &mut BTreeMap<ImageRoleKey, Image>,
     budget: &mut BuildBudget,
 ) -> Result<Option<ResolvedTexSlot>, String>
@@ -2828,8 +2818,8 @@ where
         .get(tex_idx)
         .ok_or_else(|| format!("glTF texture index {tex_idx} out of bounds"))?;
     let (img_idx, pre_decoded) = if let Some(basisu_idx) = tex.basisu_source() {
-        if let Some(cached) = raw_png_cache.get(&basisu_idx) {
-            (basisu_idx, Some(cached.clone()))
+        if decoded_images.keys().any(|key| key.image_idx == basisu_idx) {
+            (basisu_idx, None)
         } else {
             match decode_gltf_image_raw(
                 root,
@@ -2839,10 +2829,7 @@ where
                 &budget.limits,
                 read_sibling,
             ) {
-                Ok(decoded) => {
-                    raw_png_cache.insert(basisu_idx, decoded.clone());
-                    (basisu_idx, Some(decoded))
-                }
+                Ok(decoded) => (basisu_idx, Some(decoded)),
                 Err(basisu_err) => {
                     if let Some(fallback_idx) = tex.source.filter(|&s| s != basisu_idx) {
                         (fallback_idx, None)
@@ -2899,18 +2886,22 @@ where
                 budget.limits.max_textures
             ));
         }
-        let raw = if let Some(decoded) = pre_decoded {
-            decoded
-        } else if let Some(cached_raw) = raw_png_cache.get(&img_idx) {
-            cached_raw.clone()
+        // Every role keeps level zero verbatim. Reuse it even when the next role
+        // needs a different sampler, transfer function or mip filter.
+        let img = if let Some((_, first)) = decoded_images.iter().find(|(k, _)| k.image_idx == img_idx) {
+            let size = first.texture_descriptor.size;
+            let len = size.width as usize * size.height as usize * 4;
+            let base = first.data.as_deref().and_then(|data| data.get(..len)).ok_or("missing glTF base level")?;
+            crate::codemod_gltf_pbr::mips_from_base(size.width, size.height, base, is_srgb, mip_kind, sampler)?
         } else {
-            let decoded =
-                decode_gltf_image_raw(root, buffers, img_idx, parent_dir, &budget.limits, read_sibling)?;
-            raw_png_cache.insert(img_idx, decoded.clone());
-            decoded
+            let raw = match pre_decoded {
+                Some(raw) => raw,
+                None => decode_gltf_image_raw(root, buffers, img_idx, parent_dir, &budget.limits, read_sibling)?,
+            };
+            build_mipmapped_gltf_image(&raw, is_srgb, mip_kind, sampler)?
         };
-        let img = build_mipmapped_gltf_image(&raw, is_srgb, mip_kind, sampler)?;
-        let base_bytes = raw.rgba.len();
+        let size = img.texture_descriptor.size;
+        let base_bytes = size.width as usize * size.height as usize * 4;
         budget.texture_bytes = budget
             .texture_bytes
             .checked_add(base_bytes)
@@ -2940,7 +2931,6 @@ fn build_material<F>(
     parent_dir: &str,
     tint: Option<Rgb>,
     read_sibling: &F,
-    raw_png_cache: &mut BTreeMap<usize, DecodedRawRgba>,
     decoded_images: &mut BTreeMap<ImageRoleKey, Image>,
     budget: &mut BuildBudget,
 ) -> Result<BuiltGltfMaterial, String>
@@ -3001,7 +2991,6 @@ where
             base_mip_kind,
             parent_dir,
             read_sibling,
-            raw_png_cache,
             decoded_images,
             budget,
         )?
@@ -3032,7 +3021,6 @@ where
             MipKind::NormalMap,
             parent_dir,
             read_sibling,
-            raw_png_cache,
             decoded_images,
             budget,
         )?
@@ -3052,7 +3040,6 @@ where
                 MipKind::LinearData,
                 parent_dir,
                 read_sibling,
-                raw_png_cache,
                 decoded_images,
                 budget,
             )?
@@ -3084,7 +3071,6 @@ where
             MipKind::LinearData,
             parent_dir,
             read_sibling,
-            raw_png_cache,
             decoded_images,
             budget,
         )?
@@ -3104,7 +3090,6 @@ where
                 MipKind::ColorSrgb,
                 parent_dir,
                 read_sibling,
-                raw_png_cache,
                 decoded_images,
                 budget,
             )?
@@ -4619,6 +4604,46 @@ pub(crate) mod tests {
         assert_eq!(parsed.roots[0].primitives[1].base_color_image_idx, Some(0));
     }
 
+    #[test]
+    fn one_read_for_distinct_roles_with_separate_mips_and_budget_charges() {
+        let root: GltfRoot = serde_json::from_value(serde_json::json!({
+            "images": [{"uri": "both.png"}],
+            "textures": [{"source": 0}],
+            "materials": [{
+                "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}},
+                "normalTexture": {"index": 0}
+            }]
+        })).unwrap();
+        let reads = std::cell::Cell::new(0);
+        let pixels = [128, 128, 255, 37].repeat(4);
+        let mut images = BTreeMap::new();
+        let mut budget = BuildBudget::with_limits(CodeModAssetBudget::standard());
+        let material = build_material(
+            &root, &[], Some(0), "assets", None,
+            &|_, _| {
+                reads.set(reads.get() + 1);
+                Ok(encode_rgba_png(2, 2, &pixels))
+            },
+            &mut images, &mut budget,
+        ).unwrap();
+        assert_eq!(reads.get(), 1);
+        assert_eq!(budget.texture_bytes, 32);
+        assert_eq!(images.len(), 2);
+        let base = images[&material.base_color_image.unwrap()].data.as_deref().unwrap();
+        let normal = images[&material.normal_image.unwrap()].data.as_deref().unwrap();
+        assert_eq!(&base[..16], pixels.as_slice());
+        assert_eq!(&normal[..16], pixels.as_slice());
+        assert_eq!((base[19], normal[19]), (37, 255));
+        // A third role still costs a full base, even though there is no new read.
+        budget.limits.max_total_texture_bytes = 47;
+        let result = resolve_texture_slot(
+            &root, &[], 0, None, None, false, MipKind::LinearData, "assets",
+            &|_, _| panic!("read a cached source"), &mut images, &mut budget,
+        );
+        assert!(matches!(result, Err(e) if e.contains("cumulative decoded texture size 48 exceeds budget 47")));
+        assert_eq!(images.len(), 2);
+    }
+
     pub(crate) fn build_skinned_animated_glb(oob_joint: bool, interp: &str) -> Vec<u8> {
         let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
         let joints: [[u8; 4]; 3] = if oob_joint {
@@ -5241,7 +5266,6 @@ pub(crate) mod tests {
             .as_mut()
             .unwrap()
             .strength = Some(f32::NAN);
-        let mut raw_png_cache = BTreeMap::new();
         let mut decoded = BTreeMap::new();
         let mut budget = BuildBudget::with_limits(CodeModAssetBudget::standard());
         let err = build_material(
@@ -5251,7 +5275,6 @@ pub(crate) mod tests {
             "assets",
             None,
             &|_, _| Err("none".into()),
-            &mut raw_png_cache,
             &mut decoded,
             &mut budget,
         )
@@ -5336,7 +5359,6 @@ pub(crate) mod tests {
             png_len
         );
         let root: GltfRoot = serde_json::from_str(&gltf_json).unwrap();
-        let mut raw_cache = BTreeMap::new();
         let mut decoded_images = BTreeMap::new();
         let mut budget = BuildBudget::with_limits(CodeModAssetBudget::standard());
         let slot = resolve_texture_slot(
@@ -5349,7 +5371,6 @@ pub(crate) mod tests {
             MipKind::NoMips,
             "assets",
             &|_, _| Err("no sibling".into()),
-            &mut raw_cache,
             &mut decoded_images,
             &mut budget,
         )
@@ -5359,6 +5380,7 @@ pub(crate) mod tests {
         let image = &decoded_images[&slot.key];
         assert_eq!(image.data.as_deref().unwrap(), &[12, 34, 56, 255]);
         assert_eq!(slot.key.image_idx, 1, "should have fallen back to PNG image index 1");
-        assert_eq!(raw_cache.get(&1).unwrap().rgba, vec![12, 34, 56, 255]);
+        assert_eq!(decoded_images.len(), 1);
+        assert_eq!(budget.texture_bytes, 4);
     }
 }
