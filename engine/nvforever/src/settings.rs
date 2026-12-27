@@ -3377,6 +3377,25 @@ pub(crate) fn register_mobile_test_rows(app: &mut App) {
     register_frame_cap(app);
 }
 
+/// Two lines for the row, leaving the third for a disabled reason. Use
+/// 80 fixed-width columns here. The settings-note-budget smoke scenario
+/// measures the installed font and actual rail at 16:9.
+#[test]
+fn four_settings_notes_leave_room_for_help() {
+    let mut app = App::new();
+    app.add_plugins((nvf_play::player::PlayerPlugin, nvf_play::seamless::SeamlessPlugin, crate::ragdoll::RagdollPlugin));
+    nvf_play::vats_classic::register(&mut app);
+    let rows = app.world().resource::<nvf_play::settings::Settings>();
+    let font = nvf_play::start_menu::Faces::plain().small.font;
+    let width = font.width(&"x".repeat(80));
+    for key in ["advanced-movement", "seamless-door-transition", "vats-style", nvf_play::lobby_settings::RAGDOLLS_KEY] {
+        let note = rows.list()[rows.index(key).unwrap()].note;
+        assert_eq!(nvf_play::settings::note_over_budget(note), None, "{key}");
+        let lines = font.lines(note, Some(width));
+        assert!((1..=2).contains(&lines.len()) && lines.iter().all(|l| l.width <= width), "{key}: {note}");
+    }
+}
+
 #[cfg(test)]
 mod fsr_settings_tests {
     use super::*;
