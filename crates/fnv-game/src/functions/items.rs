@@ -770,7 +770,7 @@ fn story_items(g: &mut Game, ctx: &Ctx, f: impl FnOnce(&mut Game) -> Result<Valu
     // to it), so every one is watched while the story counts. A code mod's own call is not
     // the host's story: the mod keeps the other half of the move (a saddlebag, a purchase)
     // in the guest's save, so undoing this half doubled or lost the items.
-    if &*ctx.unit == "codemod" || !g.story_counts(ctx) {
+    if crate::coop_story::by_code_mod(&ctx.unit) || !g.story_counts(ctx) {
         return f(g);
     }
     let before = crate::coop_story::player_groups(g);

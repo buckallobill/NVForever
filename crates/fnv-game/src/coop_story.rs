@@ -275,6 +275,12 @@ impl CoopStory {
     }
 }
 
+/// Whether a call's unit is a code mod's own: "codemod" for the API's typed calls, "codemod[id]" for `script.call`
+/// (fnv-codemod `runtime/gameplay.rs`). A script the mod sets off runs under its own unit.
+pub fn by_code_mod(unit: &str) -> bool {
+    unit == "codemod" || unit.starts_with("codemod[")
+}
+
 impl Game<'_> {
     /// Whether a script call in `ctx` on the player counts as the host's story (module notes).
     pub fn story_counts(&self, ctx: &crate::functions::Ctx) -> bool {

@@ -396,38 +396,49 @@ fn the_undo_keeps_a_claimers_uniques_and_takes_the_rest() {
     assert_eq!(g.coop_story.items.len(), 2);
 }
 
-/// A guest's own code mod puts items in a saddlebag it keeps in its own save, and takes some out: the own save
-/// has the pockets as they are. The same calls by a quest's script are the host's story and are undone.
+/// A guest's own code mod takes items (into a saddlebag it keeps in the same save), gives them, and empties a box
+/// into the pockets: the own save has the pockets as they are, none twice and none lost. The same calls by a quest's
+/// script are the host's story and are undone.
 #[test]
 fn a_guests_own_mod_moving_items_is_not_undone() {
     use fnv_game::functions::{lookup_name, Args, Ctx, Kind};
     use fnv_script::vm::{ArgValue, Value};
+    const PLAYER: FormId = FormId::PLAYER_REF;
+    let form = |id: u32| ArgValue::Value(Value::Ref(id));
+    let number = |n: f64| ArgValue::Value(Value::Num(n));
     let f = fixture();
-    for (unit, left) in [("codemod", 2), ("QuestScript", 5)] {
-        let mut g = game(&f);
-        g.coop_guest = true;
-        g.world.add_item(FormId::PLAYER_REF, FormId(SHARED), 5).unwrap();
-        g.coop_story = Default::default();
-        let ctx = Ctx {
-            unit: unit.into(),
-            opcode: 0,
-            on: Some(FormId::PLAYER_REF),
-            self_ref: None,
-            action_ref: None,
-            quest: None,
-            inst: None,
-            in_condition: false,
-        };
-        for (verb, count) in [("RemoveItem", 4.0), ("AddItem", 1.0)] {
+    // The verb, whom it is called on, its arguments and what the player then carries of the five.
+    let calls = [
+        ("RemoveItem", PLAYER, vec![form(SHARED), number(3.0), number(1.0)], 2),
+        ("AddItem", PLAYER, vec![form(SHARED), number(2.0), number(1.0)], 7),
+        ("RemoveAllItems", FormId(COMPANION_REF), vec![form(PLAYER.0), number(1.0), number(1.0)], 7),
+    ];
+    for (verb, on, args, now) in &calls {
+        // The API's typed calls, `script.call`, and a quest's script.
+        for (unit, own) in [("codemod", true), ("codemod[horse-test]", true), ("QuestScript", false)] {
+            let mut g = game(&f);
+            g.coop_guest = true;
+            g.world.add_item(PLAYER, FormId(SHARED), 5).unwrap();
+            g.world.add_item(FormId(COMPANION_REF), FormId(SHARED), 2).unwrap();
+            g.coop_story = Default::default();
+            let ctx = Ctx {
+                unit: unit.into(),
+                opcode: 0,
+                on: Some(*on),
+                self_ref: None,
+                action_ref: None,
+                quest: None,
+                inst: None,
+                in_condition: false,
+            };
             let Some(Kind::Impl(call)) = lookup_name(verb) else { panic!("no {verb}") };
-            let args = [ArgValue::Value(Value::Ref(SHARED)), ArgValue::Value(Value::Num(count)), ArgValue::Value(Value::Num(1.0))];
-            call(&mut g, &ctx, &Args(&args)).unwrap();
+            call(&mut g, &ctx, &Args(args)).unwrap();
+            assert_eq!(carried(&g, SHARED), *now, "{verb} by {unit}: in the running game");
+            let mut save = g.snapshot();
+            g.coop_story_to_undo().undo_on(&mut save);
+            let kept = save.sim.refs.get(&PLAYER).and_then(|r| r.inventory.as_ref()).map_or(0, |i| i.count(FormId(SHARED)));
+            assert_eq!(kept, if own { *now } else { 5 }, "{verb} by {unit}: in the guest's own save");
         }
-        assert_eq!(carried(&g, SHARED), 2, "{unit}: in the running game");
-        let mut save = g.snapshot();
-        g.coop_story_to_undo().undo_on(&mut save);
-        let kept = save.sim.refs.get(&FormId::PLAYER_REF).and_then(|r| r.inventory.as_ref()).map_or(0, |i| i.count(FormId(SHARED)));
-        assert_eq!(kept, left, "{unit}: in the guest's own save");
     }
 }
 
