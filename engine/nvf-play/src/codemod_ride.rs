@@ -7026,9 +7026,8 @@ fn knock_off(
     tokens: Query<&crate::vehicle_custom::VehicleHandleToken>,
     mut ride: ResMut<RideToggle>,
     mut rider: Rider,
-    feedback: Option<ResMut<crate::combat::HitFeedback>>,
 ) {
-    let Some(mut feedback) = feedback else { return };
+    let Some(feedback) = rider.feedback.as_mut() else { return };
     if feedback.ride_knocks.is_empty() {
         return;
     }
@@ -8328,6 +8327,7 @@ struct Rider<'w, 's> {
     view: ResMut<'w, PlayerControl>,
     phys: Option<ResMut<'w, PhysState>>,
     script: Option<ResMut<'w, ScriptState>>,
+    feedback: Option<ResMut<'w, crate::combat::HitFeedback>>,
     sim: Option<ResMut<'w, crate::sim::SimState>>,
     custom: Option<Res<'w, crate::vehicle_custom::VehicleCustomState>>,
     locks: Option<Res<'w, ControlLocks>>,
@@ -8438,6 +8438,10 @@ impl Rider<'_, '_> {
 
     fn dismount(&mut self, ride: &mut RideToggle) {
         let Some(m) = ride.mounted.take() else { return };
+        if let Some(feedback) = self.feedback.as_deref_mut() {
+            feedback.on_bike = false;
+            feedback.ride_knocks.clear();
+        }
         let (root, yaw, lean) = (m.root, m.yaw, m.shown_lean());
         let side = self.get_off.get(root).map_or(GET_OFF_SIDE, |g| g.0);
         self.ease_seat();
@@ -9063,6 +9067,12 @@ fn mount(
         rider.commands.entity(node).try_insert_if_new((BikePart(name), DrawnSteps { prev: tf, cur: tf, shown: tf }));
     }
     ride.driver_generation = ride.new_generation();
+    // Combat and Activate both run between fixed steps. The new
+    // reservation must never inherit a previous rider's queue.
+    if let Some(feedback) = rider.feedback.as_deref_mut() {
+        feedback.ride_knocks.clear();
+        feedback.on_bike = true;
+    }
     ride.landing_fall = 0.0;
     let m = ride.mounted.insert(Mount {
         before_step: None,
@@ -10044,6 +10054,31 @@ mod tests {
         let downed = ride.downed.get(&root).expect("bike downed");
         assert_eq!(downed.target_lean.signum(), -1.0, "tips away from the hit");
         assert!(app.world().resource::<crate::combat::HitFeedback>().ride_knocks.is_empty());
+    }
+
+    #[test]
+    fn a_queued_blast_does_not_follow_a_local_remount_between_steps() {
+        let (mut app, root) = aimed_owner_bike();
+        let world = app.world_mut();
+        world.init_resource::<crate::combat::HitFeedback>();
+        assert_eq!(console_reply(world, "mount".into()), "bike: mounted");
+        let old = world.resource::<RideToggle>().driver_generation;
+        world.run_system_cached(tell_combat).unwrap();
+        let blast = console_knock(true, 0.0, 80.0, 375.0);
+        crate::combat::queue_ride_knock(&mut world.resource_mut::<crate::combat::HitFeedback>(), blast);
+        assert_eq!(console_reply(world, "dismount".into()), "bike: dismounted");
+        assert!(!world.resource::<crate::combat::HitFeedback>().on_bike);
+        world.resource_mut::<Player>().feet = [0., -110., 0.];
+        assert_eq!(console_reply(world, "mount".into()), "bike: mounted");
+        assert_ne!(world.resource::<RideToggle>().driver_generation, old);
+        assert!(world.resource::<crate::combat::HitFeedback>().on_bike);
+        world.resource_mut::<RideToggle>().set_pillion(root, Some(43));
+        world.run_system_cached(knock_off).unwrap();
+        assert_eq!(world.resource::<RideToggle>().mounted_root(), Some(root));
+        assert!(!world.resource::<RideToggle>().has_thrown_guests());
+        crate::combat::queue_ride_knock(&mut world.resource_mut::<crate::combat::HitFeedback>(), blast);
+        world.run_system_cached(knock_off).unwrap();
+        assert!(world.resource::<RideToggle>().is_being_thrown(43));
     }
 
     #[test]
