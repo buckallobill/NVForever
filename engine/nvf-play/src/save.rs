@@ -435,6 +435,8 @@ pub struct Solo {
 pub struct OwnedObjects {
     pub vehicles: Option<fnv_save::CodemodVehiclesSection>,
     pub surfaces: Option<fnv_save::SurfacesSection>,
+    /// What to tell the player when these are not all there were.
+    pub(crate) lost: Option<&'static str>,
 }
 
 impl OwnedObjects {
@@ -450,12 +452,14 @@ impl OwnedObjects {
             return parked.clone();
         }
         let Some(bridge) = world.get_resource::<crate::codemod_p2d::Phase2dBridge>() else { return Self::default() };
+        let mut lost = None;
         Self {
             vehicles: world.get_resource::<SimState>().and_then(|sim| {
                 let owed = world.get_resource::<crate::coop_vehicles::CoopVehicles>().map(|c| c.unanswered_takes());
-                bridge.save_with_omissions(sim, &owed.unwrap_or_default(), skipped)
+                bridge.collect_save_section(sim, &owed.unwrap_or_default(), skipped, &mut lost)
             }),
             surfaces: bridge.build_surfaces_section(),
+            lost,
         }
     }
 }
@@ -1192,6 +1196,10 @@ fn snapshot(world: &mut World, r: &SaveRequest, leave: Option<LeaveReply>) -> Re
             skipped.insert(net, inv.clone());
         }),
     };
+    if let Some(line) = objects.lost {
+        warn!("save: {line}");
+        say_in_the_corner(world, line.to_owned());
+    }
     (body.codemod_vehicles_v1, body.surfaces_v1) = (objects.vehicles, objects.surfaces);
     // Even a visiting player's journal belongs to the live character.
     if let Some(share) = world.get_resource::<CoopVehicles>() {

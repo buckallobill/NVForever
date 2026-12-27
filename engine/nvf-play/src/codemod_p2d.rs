@@ -2543,7 +2543,17 @@ impl Phase2dBridge {
 
     pub(crate) fn save_with_omissions(
         &self, sim: &crate::sim::SimState, owed: &[(u64, u32, i32)],
+        skipped: impl FnMut(u64, &fnv_sim::Inventory),
+    ) -> Option<CodemodVehiclesSection> {
+        self.collect_save_section(sim, owed, skipped, &mut None)
+    }
+
+    /// As [`Self::save_with_omissions`]. `lost` gets a line for the player when the section
+    /// cannot hold everything: the save is written all the same, never refused for it.
+    pub(crate) fn collect_save_section(
+        &self, sim: &crate::sim::SimState, owed: &[(u64, u32, i32)],
         mut skipped: impl FnMut(u64, &fnv_sim::Inventory),
+        lost: &mut Option<&'static str>,
     ) -> Option<CodemodVehiclesSection> {
         let st = self.lock();
         let (saved_records, bound, mut live): (_, _, Vec<&LiveVehicle>) = if st.coop_guest_mode {
@@ -2568,6 +2578,11 @@ impl Phase2dBridge {
             }
             // A reloaded trunk may still be unopened. Use the same saved stacks
             // and outstanding legacy takes whether the vehicle fits or not.
+            if v.trunk_initialized && v.trunk_base.is_some()
+                && v.trunk_id.is_none_or(|id| sim.world.inspect_inventory(FormId(id)).is_err())
+            {
+                *lost = Some(SAVE_NOT_WHOLE);
+            }
             let mut items = persistence::trunk_items(v, sim);
             for &(_, item, count) in owed.iter().filter(|o| o.0 == v.token.get() && o.1 != 0 && o.2 > 0) {
                 persistence::put_back(&mut items, item, count as u32);
@@ -2575,6 +2590,7 @@ impl Phase2dBridge {
             if vehicles.len() >= fnv_save::MAX_CODEMOD_SAVED_VEHICLES
                 || !is_valid_saved_vehicle_pose(v.last_state.pos, v.last_state.rot)
             {
+                *lost = Some(SAVE_NOT_WHOLE);
                 if !st.coop_guest_mode && v.trunk_base.is_some() {
                     let mut cargo = fnv_sim::Inventory::new();
                     for it in items {
@@ -2598,6 +2614,7 @@ impl Phase2dBridge {
         // Preserve inert tombstones for uninstalled mods within remaining budget.
         for saved in saved_records.iter().filter(|s| s.object.is_none()) {
             if vehicles.len() >= fnv_save::MAX_CODEMOD_SAVED_VEHICLES {
+                *lost = Some(SAVE_NOT_WHOLE);
                 break;
             }
             if !is_valid_saved_vehicle_pose(saved.pos, saved.rot) {
@@ -2615,6 +2632,7 @@ impl Phase2dBridge {
         for v in &mut vehicles {
             let over = v.trunk_items.len().saturating_sub(fnv_save::MAX_CODEMOD_TRUNK_ITEMS);
             if over > 0 {
+                *lost = Some(SAVE_NOT_WHOLE);
                 warn!("codemod[vehicles]: the trunk of {}:{} has {over} stacks more than a save keeps", v.mod_id, v.vehicle_key);
                 v.trunk_items.truncate(fnv_save::MAX_CODEMOD_TRUNK_ITEMS);
             }
@@ -3377,6 +3395,9 @@ pub(crate) fn trunk_fits(
     let coming: f64 = held.iter().map(|&(i, n)| f64::from(item_unit_weight(world, trunk, FormId(i), 0)) * f64::from(n)).sum();
     weight_fits(limit, world.inspect_carried_weight(trunk).unwrap_or(0.0) + coming, unit, count)
 }
+
+/// For the player, when a save cannot hold every vehicle and all they carry.
+const SAVE_NOT_WHOLE: &str = "Some vehicles or their cargo did not fit in this save. Keep an older one too.";
 
 fn existing_trunk(v: &LiveVehicle, sim: &crate::sim::SimState) -> Option<FormId> {
     let fid = FormId(v.trunk_id?);

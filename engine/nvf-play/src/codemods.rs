@@ -1346,6 +1346,7 @@ impl Session {
             parked_objects: launch.and_then(Launch::phase2d_bridge).is_none().then_some(crate::save::OwnedObjects {
                 vehicles: saved.codemod_vehicles_v1,
                 surfaces: saved.surfaces_v1,
+                lost: None,
             }),
             status: BTreeMap::new(),
             dev: None,

@@ -241,6 +241,32 @@ fn a_save_gives_the_player_what_a_trunk_has_over_its_limit() {
 }
 
 #[test]
+fn a_trunk_left_out_at_the_object_cap_is_told() {
+    let play = crate::script_draw::tests::play_over(&[]);
+    let sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+    let b = Phase2dBridge::new();
+    let own = owner("legacy-trunks");
+    define(&b, &own, true);
+    let t = spawn(&b, &own, 1);
+    b.lock().vehicles.get_mut(&t).unwrap().restored_trunk_items =
+        vec![SavedVehicleTrunkItem { item: 123, count: 7, ..Default::default() }];
+    let mut section = b.build_save_section(&sim).unwrap();
+    let old = section.vehicles[0].clone();
+    section.vehicles.resize(fnv_save::MAX_CODEMOD_SAVED_VEHICLES, old);
+    b.restore_from_save(Some(section));
+    let mut lost = None;
+    let full = b.collect_save_section(&sim, &[], |_, _| {}, &mut lost).unwrap();
+    assert!(lost.is_none());
+    assert_eq!(full.vehicles.last().unwrap().trunk_items[0].count, 7);
+    let other = owner("another-mod");
+    define(&b, &other, true);
+    persistent(&b, &other, 2, "new");
+    let _ = b.collect_save_section(&sim, &[], |_, _| {}, &mut lost);
+    assert!(lost.is_some());
+    assert_eq!(b.lock().saved_vehicles.len(), fnv_save::MAX_CODEMOD_SAVED_VEHICLES);
+}
+
+#[test]
 fn resaving_unclaimed_anonymous_vehicles_preserves_both_trunks() {
     let play = crate::script_draw::tests::play_over(&[]);
     let sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
