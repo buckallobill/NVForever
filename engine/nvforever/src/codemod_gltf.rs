@@ -1212,6 +1212,96 @@ fn estimate_mesh_gpu_bytes(mesh: &Mesh) -> usize {
     )
 }
 
+// Render-only images lose their CPU bytes after extraction. Keep the digest
+// with the cache entry. The lookup below lives for just one upload.
+type GltfUploads = (BTreeMap<ImageRoleKey, Handle<Image>>, BTreeMap<ImageRoleKey, [u8; 32]>);
+
+// The parser's role is local to one model. It collapses Opaque and Blend,
+// quantizes mask thresholds and discards the mip policy for non-mip samplers.
+// Keep that parser behavior and its budget. Never export a mixed base role.
+fn collect_base_alpha(nodes: &[ParsedGltfNode], rules: &mut BTreeMap<ImageRoleKey, Option<AlphaMode>>) {
+    for node in nodes {
+        for prim in &node.primitives {
+            if let Some(role) = prim.base_color_image {
+                let rule = Some(prim.material.alpha_mode);
+                rules.entry(role).and_modify(|old| {
+                    if *old != rule {
+                        *old = None;
+                    }
+                }).or_insert(rule);
+            }
+        }
+        collect_base_alpha(&node.children, rules);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct GltfImageReuse {
+    handles: BTreeMap<(ImageRoleKey, [u8; 32]), Handle<Image>>,
+}
+
+impl GltfImageReuse {
+    pub(crate) fn from_cache(cache: &CodemodAssetCache, owner: &str, legacy: bool) -> Self {
+        let mut reuse = Self::default();
+        for (key, entry) in &cache.entries {
+            if key.mod_id != owner || key.legacy_profile != legacy {
+                continue;
+            }
+            for (&role, &digest) in &entry.image_digests {
+                if let Some(handle) = entry.images.get(&role) {
+                    reuse.handles.entry((ImageRoleKey { image_idx: 0, ..role }, digest))
+                        .or_insert_with(|| handle.clone());
+                }
+            }
+        }
+        reuse
+    }
+
+    pub(crate) fn upload(
+        mut self,
+        input: BTreeMap<ImageRoleKey, Image>,
+        roots: &[ParsedGltfNode],
+        images: &mut Assets<Image>,
+    ) -> GltfUploads {
+        let mut uploaded = BTreeMap::new();
+        let mut digests = BTreeMap::new();
+        let mut rules = BTreeMap::new();
+        if !input.is_empty() {
+            collect_base_alpha(roots, &mut rules);
+        }
+        for (role, image) in input {
+            // Only immutable, loader-built 2D RGBA8 images. The role fixes
+            // the format, mip filter and sampler. Hash the complete chain.
+            let Some(data) = image.data.as_deref() else {
+                uploaded.insert(role, images.add(image));
+                continue;
+            };
+            let mut hash = blake3::Hasher::new();
+            match rules.get(&role) {
+                None => hash.update(&[0]), // no base-color use
+                Some(Some(AlphaMode::Opaque)) => hash.update(&[1]),
+                Some(Some(AlphaMode::Blend)) => hash.update(&[2]),
+                Some(Some(AlphaMode::Mask(cutoff))) => hash.update(&[3]).update(&cutoff.to_le_bytes()),
+                _ => {
+                    uploaded.insert(role, images.add(image));
+                    continue;
+                }
+            };
+            let desc = &image.texture_descriptor;
+            hash.update(&desc.size.width.to_le_bytes());
+            hash.update(&desc.size.height.to_le_bytes());
+            hash.update(&desc.mip_level_count.to_le_bytes());
+            hash.update(data);
+            let digest = *hash.finalize().as_bytes();
+            let key = (ImageRoleKey { image_idx: 0, ..role }, digest);
+            let handle = self.handles.entry(key).or_insert_with(|| images.add(image));
+            uploaded.insert(role, handle.clone());
+            digests.insert(role, digest);
+        }
+        (uploaded, digests)
+    }
+}
+
 impl ParsedGltfAsset {
     pub(crate) fn upload_bytes(&self) -> usize {
         fn bytes(node: &ParsedGltfNode) -> usize {
@@ -1240,6 +1330,7 @@ fn upload_parsed_to_cache_entry(
     gpu_bytes: usize,
     key: AssetCacheKey,
     asset: ParsedGltfAsset,
+    reuse: GltfImageReuse,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     pbr_materials: &mut Assets<CodemodPbrMaterial>,
@@ -1249,11 +1340,7 @@ fn upload_parsed_to_cache_entry(
     // Read before the images and meshes move out of the asset.
     let bounds = rest_bounds(&asset);
     let rest = crate::surface_draw::rest::matrices(&asset, &key.asset_path);
-    let uploaded: BTreeMap<ImageRoleKey, Handle<Image>> = asset
-        .images
-        .into_iter()
-        .map(|(role_key, img)| (role_key, images.add(img)))
-        .collect();
+    let (uploaded, image_digests) = reuse.upload(asset.images, &asset.roots, images);
 
     fn convert_node(
         node: ParsedGltfNode,
@@ -1324,6 +1411,7 @@ fn upload_parsed_to_cache_entry(
         key,
         roots,
         images: uploaded,
+        image_digests,
         skins: asset.skins,
         animations: asset.animations,
         inverse_bindposes: inverse_bindposes_vec,
@@ -1387,8 +1475,14 @@ pub fn insert_parsed_into_cache<'a>(
     images: &mut Assets<Image>,
     inverse_bindposes: &mut Assets<SkinnedMeshInverseBindposes>,
 ) -> Result<&'a CachedGltfEntry, String> {
+    // Preserve the existing conservative per-asset admission charges and LRU.
+    let reuse = if parsed.images.is_empty() {
+        GltfImageReuse::default()
+    } else {
+        GltfImageReuse::from_cache(cache, &key.mod_id, key.legacy_profile)
+    };
     cache.admit(key, bytes, |key| {
-        upload_parsed_to_cache_entry(bytes, key.clone(), parsed, meshes, materials, pbr_materials, images, inverse_bindposes)
+        upload_parsed_to_cache_entry(bytes, key.clone(), parsed, reuse, meshes, materials, pbr_materials, images, inverse_bindposes)
     })
 }
 
@@ -5172,6 +5266,7 @@ pub(crate) mod tests {
         let key = AssetCacheKey { mod_id: owner.into(), asset_path: path.into(), legacy_profile: false };
         cache.admit(key, bytes, |k| CachedGltfEntry {
             key: k.clone(), roots: Vec::new(), images: BTreeMap::new(), skins: Vec::new(),
+            image_digests: BTreeMap::new(),
             animations: Vec::new(), inverse_bindposes: Vec::new(), gpu_bytes: bytes, last_used_seq: 0, bounds: None,
         }).map(|_| ())
     }
@@ -5206,6 +5301,179 @@ pub(crate) mod tests {
         assert_eq!(cache.mod_resident_bytes.get("ab"), Some(&40));
         assert!(!cache.mod_resident_bytes.contains_key("a"));
         assert!(bridge.take_reloaded().is_empty());
+    }
+
+    #[test]
+    fn identical_gltf_uploads_share_only_compatible_live_images() {
+        let mut cache = CodemodAssetCache::default();
+        let mut images = Assets::<Image>::default();
+        let sampler = GltfSamplerKey::default();
+        let role = ImageRoleKey { image_idx: 0, is_srgb: false, mip_kind: MipKind::LinearData, sampler };
+        let pixels = |value, sampler| build_mipmapped_gltf_image(
+            &DecodedRawRgba { width: 2, height: 2, rgba: vec![value; 16] },
+            false, role.mip_kind, sampler,
+        ).unwrap();
+        let (handles, digests) = GltfImageReuse::default().upload(BTreeMap::from([(role, pixels(3, sampler))]), &[], &mut images);
+        let original = handles[&role].clone();
+        cache_asset(&mut cache, "owner", "part.glb", 20).unwrap();
+        let entry = cache.entries.values_mut().next().unwrap();
+        entry.images = handles;
+        entry.image_digests = digests;
+        let other = ImageRoleKey { image_idx: 9, ..role };
+        let changed = ImageRoleKey { image_idx: 10, ..role };
+        let wrapped = ImageRoleKey { sampler: GltfSamplerKey { wrap_u: 33071, ..sampler }, ..role };
+        let input = BTreeMap::from([(other, pixels(3, sampler)), (changed, pixels(4, sampler)), (wrapped, pixels(3, wrapped.sampler))]);
+        let (next, _) = GltfImageReuse::from_cache(&cache, "owner", false).upload(input, &[], &mut images);
+        assert_eq!(next[&other], original);
+        assert_ne!(next[&changed], original);
+        assert_ne!(next[&wrapped], original);
+        assert!(GltfImageReuse::from_cache(&cache, "other", false).handles.is_empty());
+        assert!(GltfImageReuse::from_cache(&cache, "owner", true).handles.is_empty());
+        cache.evict_mod("owner");
+        assert!(GltfImageReuse::from_cache(&cache, "owner", false).handles.is_empty());
+    }
+
+    #[test]
+    fn shared_images_keep_color_space_dimensions_and_every_mip_distinct() {
+        let sampler = GltfSamplerKey::default();
+        let role = ImageRoleKey { image_idx: 0, is_srgb: false, mip_kind: MipKind::LinearData, sampler };
+        let color = ImageRoleKey { is_srgb: true, ..role };
+        let normal = ImageRoleKey { mip_kind: MipKind::NormalMap, ..role };
+        let other_mip = ImageRoleKey { image_idx: 1, ..role };
+        let wide = ImageRoleKey { image_idx: 2, ..role };
+        let tall = ImageRoleKey { image_idx: 3, ..role };
+        let pixels = |k: ImageRoleKey, width, height| build_mipmapped_gltf_image(
+            &DecodedRawRgba { width, height, rgba: vec![255; 16] }, k.is_srgb, k.mip_kind, k.sampler,
+        ).unwrap();
+        let mut changed = pixels(role, 2, 2);
+        changed.data.as_mut().unwrap()[19] = 254; // only the last mip changed
+        let mut images = Assets::<Image>::default();
+        let input = BTreeMap::from([
+            (role, pixels(role, 2, 2)), (color, pixels(color, 2, 2)),
+            (normal, pixels(normal, 2, 2)), (other_mip, changed),
+            (wide, pixels(wide, 4, 1)), (tall, pixels(tall, 1, 4)),
+        ]);
+        let (out, _) = GltfImageReuse::default().upload(input, &[], &mut images);
+        assert_ne!(out[&role], out[&color]);
+        assert_ne!(out[&role], out[&normal]);
+        assert_ne!(out[&role], out[&other_mip]);
+        assert_ne!(out[&wide], out[&tall]);
+    }
+
+    #[test]
+    fn shared_images_preserve_exact_alpha_even_without_mips() {
+        let role = ImageRoleKey {
+            image_idx: 0, is_srgb: true, mip_kind: MipKind::NoMips, sampler: GltfSamplerKey::legacy(),
+        };
+        let glb = build_minimal_glb([0.; 3]);
+        let mut images = Assets::<Image>::default();
+        let mut cache = CodemodAssetCache::default();
+        let mut add = |name: &str, modes: &[AlphaMode]| {
+            let roots: Vec<_> = modes.iter().map(|&mode| {
+                let mut parsed = parse_gltf_bytes(&glb, true, "assets", None, &|_, _| Err("none".into())).unwrap();
+                let mut node = parsed.roots.remove(0);
+                node.primitives[0].base_color_image = Some(role);
+                node.primitives[0].material.alpha_mode = mode;
+                node
+            }).collect();
+            let image = build_mipmapped_gltf_image(
+                &DecodedRawRgba { width: 1, height: 1, rgba: vec![128; 4] }, true, role.mip_kind, role.sampler,
+            ).unwrap();
+            let reuse = GltfImageReuse::from_cache(&cache, "a", false);
+            let (handles, digests) = reuse.upload(BTreeMap::from([(role, image)]), &roots, &mut images);
+            let handle = handles[&role].clone();
+            cache_asset(&mut cache, "a", name, 4).unwrap();
+            let key = AssetCacheKey { mod_id: "a".into(), asset_path: name.into(), legacy_profile: false };
+            let entry = cache.entries.get_mut(&key).unwrap();
+            entry.images = handles;
+            entry.image_digests = digests;
+            handle
+        };
+        let opaque = add("one", &[AlphaMode::Opaque]);
+        let blend = add("two", &[AlphaMode::Blend]);
+        let mask = add("three", &[AlphaMode::Mask(0.5)]);
+        assert_ne!(opaque, blend);
+        assert_ne!(opaque, mask);
+        assert_ne!(mask, add("four", &[AlphaMode::Mask(0.5001)]));
+        assert_eq!(mask, add("five", &[AlphaMode::Mask(0.5)]));
+        let mixed = add("six", &[AlphaMode::Opaque, AlphaMode::Blend]);
+        assert_ne!(mixed, opaque);
+        assert_ne!(mixed, blend);
+        assert_ne!(mixed, add("seven", &[AlphaMode::Opaque, AlphaMode::Blend]));
+    }
+
+    #[test]
+    fn shared_images_follow_model_charges_drawn_handles_and_owner_reload() {
+        let glb = build_minimal_glb([0.; 3]);
+        let role = ImageRoleKey {
+            image_idx: 0, is_srgb: true, mip_kind: MipKind::ColorSrgb, sampler: GltfSamplerKey::default(),
+        };
+        let model = |value| {
+            let mut parsed = parse_gltf_bytes(&glb, true, "assets", None, &|_, _| Err("none".into())).unwrap();
+            parsed.roots[0].primitives[0].base_color_image = Some(role);
+            parsed.images.insert(role, build_mipmapped_gltf_image(
+                &DecodedRawRgba { width: 2, height: 2, rgba: vec![value; 16] }, true, role.mip_kind, role.sampler,
+            ).unwrap());
+            parsed
+        };
+        let mut cache = CodemodAssetCache::default();
+        let cost = model(1).upload_bytes();
+        cache.limits.max_mod_gpu_resident_bytes = 2 * cost;
+        cache.limits.max_global_gpu_resident_bytes = 3 * cost;
+        let mut images = Assets::<Image>::default();
+        let mut meshes = Assets::<Mesh>::default();
+        let mut materials = Assets::<StandardMaterial>::default();
+        let mut pbr = Assets::<CodemodPbrMaterial>::default();
+        let mut poses = Assets::<SkinnedMeshInverseBindposes>::default();
+        let key = |owner: &str, path: &str| AssetCacheKey {
+            mod_id: owner.into(), asset_path: path.into(), legacy_profile: false,
+        };
+        let mut put = |cache: &mut CodemodAssetCache, k, value| {
+            let asset = model(value);
+            insert_parsed_into_cache(cache, k, asset.upload_bytes(), asset,
+                &mut meshes, &mut materials, &mut pbr, &mut images, &mut poses)
+                .map(|entry| entry.roots[0].primitives[0].standard_handle.clone().unwrap())
+        };
+        let first = put(&mut cache, key("a", "body"), 1).unwrap();
+        let plate = put(&mut cache, key("a", "plate"), 1).unwrap();
+        let other = put(&mut cache, key("b", "body"), 1).unwrap();
+        assert_eq!(cache.mod_resident_bytes["a"], 2 * cost);
+        assert_eq!(cache.mod_resident_bytes["b"], cost);
+        assert_eq!(cache.total_resident_bytes, 3 * cost);
+        cache.hold_drawn("cars", [key("a", "plate")].into_iter().collect());
+        let changed = put(&mut cache, key("a", "new"), 2).unwrap();
+        assert!(!cache.entries.contains_key(&key("a", "body")));
+        assert!(cache.entries.contains_key(&key("a", "plate")));
+        cache.limits.max_mod_gpu_resident_bytes = cost - 1;
+        let err = put(&mut cache, key("a", "large"), 1).unwrap_err();
+        assert!(err.contains(&format!("model charge {cost} bytes exceeds owner limit {}", cost - 1)));
+        assert_eq!(cache.total_resident_bytes, 3 * cost);
+        cache.limits.max_mod_gpu_resident_bytes = 2 * cost;
+        cache.limits.max_global_gpu_resident_bytes = cost - 1;
+        let err = put(&mut cache, key("b", "large"), 1).unwrap_err();
+        assert!(err.contains(&format!("model charge {cost} bytes exceeds global limit {}", cost - 1)));
+        assert!(err.contains("shared images charged in full"));
+        cache.limits.max_global_gpu_resident_bytes = 3 * cost;
+        assert_eq!(cache.evict_mod("a"), 2);
+        assert_eq!(cache.total_resident_bytes, cost);
+        let fresh = put(&mut cache, key("a", "body"), 1).unwrap();
+        let edited = put(&mut cache, key("a", "body"), 2).unwrap();
+        let texture = |handle: &Handle<StandardMaterial>| {
+            materials.get(handle).unwrap().base_color_texture.clone().unwrap()
+        };
+        assert_ne!(first, plate);
+        let original = texture(&plate);
+        assert_eq!(texture(&first), original);
+        assert_ne!(texture(&other), original);
+        assert_ne!(texture(&changed), original);
+        assert_ne!(texture(&fresh), original);
+        assert_ne!(texture(&edited), texture(&fresh));
+        assert_eq!(images.get(&texture(&edited)).unwrap().data.as_ref().unwrap()[0], 2);
+        assert_eq!(images.get(&original).unwrap().data.as_ref().unwrap()[0], 1);
+        // Rebinding a wear layer on one material must leave its neighbor alone.
+        let replacement = texture(&changed);
+        materials.get_mut(&plate).unwrap().base_color_texture = Some(replacement);
+        assert_eq!(materials.get(&first).unwrap().base_color_texture.as_ref(), Some(&original));
     }
 
     #[test]

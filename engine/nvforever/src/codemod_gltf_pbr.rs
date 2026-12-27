@@ -555,6 +555,7 @@ pub struct CachedGltfEntry {
     pub roots: Vec<CachedGltfNode>,
     #[allow(dead_code)]
     pub images: BTreeMap<ImageRoleKey, Handle<Image>>,
+    pub(crate) image_digests: BTreeMap<ImageRoleKey, [u8; 32]>,
     #[allow(dead_code)]
     pub skins: Vec<crate::codemod_gltf::ParsedGltfSkin>,
     pub animations: Vec<crate::codemod_gltf::ParsedGltfAnimation>,
@@ -607,7 +608,10 @@ impl CodemodAssetCache {
         let owner_cap = self.limits.max_mod_gpu_resident_bytes;
         let global_cap = self.limits.max_global_gpu_resident_bytes;
         if bytes > owner_cap || bytes > global_cap {
-            return Err(format!("GPU budget: {bytes} bytes exceed owner limit {owner_cap} or global limit {global_cap}"));
+            let (scope, limit) = if bytes > owner_cap { ("owner", owner_cap) } else { ("global", global_cap) };
+            return Err(format!(
+                "GPU budget: model charge {bytes} bytes exceeds {scope} limit {limit} bytes (shared images charged in full)"
+            ));
         }
         if let Some(old) = self.entries.remove(&key) {
             self.subtract_bytes(&old.key.mod_id, old.gpu_bytes);

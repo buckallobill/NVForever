@@ -1171,7 +1171,7 @@ fn draw_registries_tab(ui: &mut egui::Ui, state: &CodemodDevToolsState) {
                 d.active_jobs, d.queued_jobs, d.preparing_jobs, d.uploading_jobs, d.ready_tickets
             ));
             ui.monospace(format!(
-                "CPU staging: {:.1} / {:.1} MiB | GPU resident: {:.1} / {:.1} MiB",
+                "CPU staging: {:.1} / {:.1} MiB | GPU cache charge: {:.1} / {:.1} MiB",
                 d.cpu_staging_bytes as f64 / (1024.0 * 1024.0),
                 d.cpu_staging_cap_bytes as f64 / (1024.0 * 1024.0),
                 d.gpu_resident_bytes as f64 / (1024.0 * 1024.0),

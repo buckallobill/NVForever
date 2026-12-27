@@ -787,6 +787,7 @@ fn create_preview_image(
 #[allow(clippy::too_many_arguments)]
 fn spawn_preview_stage(
     limits: crate::codemod_gltf::CodeModAssetBudget,
+    cache: Option<&crate::codemod_gltf_pbr::CodemodAssetCache>,
     commands: &mut Commands,
     state: &mut CodemodUiMenusState,
     p2a: Option<&Phase2aBridge>,
@@ -827,11 +828,10 @@ fn spawn_preview_stage(
                 norm_scale = scale;
                 let root_tf = Transform::from_translation(stage_origin - center * scale)
                     .with_scale(Vec3::splat(scale));
-                let uploaded: BTreeMap<crate::codemod_gltf_pbr::ImageRoleKey, Handle<Image>> = asset
-                    .images
-                    .into_iter()
-                    .map(|(key, img)| (key, images.add(img)))
-                    .collect();
+                let reuse = cache.map(|c| crate::codemod_gltf::GltfImageReuse::from_cache(
+                    c, mod_id, limits.legacy_gltf_import,
+                )).unwrap_or_default();
+                let (uploaded, _) = reuse.upload(asset.images, &asset.roots, images);
                 let root = commands
                     .spawn((
                         Name::new(format!("CodemodUiPreviewModel {mod_id}:{widget_id}")),
@@ -2916,6 +2916,7 @@ fn push_ui_event(
 #[allow(clippy::too_many_arguments)]
 fn apply_phase3f_ops_system(
     budget: Option<Res<crate::codemod_gltf::budget::AssetBudget>>,
+    cache: Option<Res<crate::codemod_gltf_pbr::CodemodAssetCache>>,
     mut commands: Commands,
     mut state: ResMut<CodemodUiMenusState>,
     bridge: Option<Res<Phase3fBridge>>,
@@ -3039,6 +3040,7 @@ fn apply_phase3f_ops_system(
                     new_preview_spec.as_ref().and_then(|pspec| {
                         spawn_preview_stage(
                             budget.as_deref().map(|s| s.effective()).unwrap_or_default(),
+                            cache.as_deref(),
                             &mut commands,
                             &mut state,
                             p2a.as_deref(),

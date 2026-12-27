@@ -792,6 +792,7 @@ mod tests {
                     key: k.clone(),
                     roots: vec![],
                     images: BTreeMap::new(),
+                    image_digests: BTreeMap::new(),
                     skins: vec![],
                     animations: vec![],
                     inverse_bindposes: vec![],

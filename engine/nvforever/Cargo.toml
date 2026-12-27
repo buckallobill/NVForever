@@ -23,6 +23,7 @@ path = "src/bin/nvforever.rs"
 
 [dependencies]
 bevy.workspace = true
+blake3 = "1"
 bevy_egui.workspace = true
 nvf-assets.workspace = true
 fnv-nif.workspace = true
