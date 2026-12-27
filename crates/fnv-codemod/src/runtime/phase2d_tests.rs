@@ -410,6 +410,22 @@ fn a_luau_mod_may_ask_for_every_permission_of_a_walk_up() {
 }
 
 #[test]
+fn remote_drive_reads_require_all_three_permissions_even_for_probes() {
+    for permissions in [
+        r#""vfx.draw", "vehicles.control", "game.write""#,
+        r#""vfx.draw", "vehicles.control", "script.functions""#,
+        r#""vfx.draw", "game.write", "script.functions""#,
+    ] {
+        load_walk_up(permissions, r#"
+    for _, name in {"GetRemoteRideStep", "GetRemotePedals"} do
+        assert(not pcall(script.call, name))
+    end
+    assert(not pcall(script.call, "GetRemoteRideStep", nil, {mod_scope.token(bike)}))
+"#);
+    }
+}
+
+#[test]
 fn luau_v04_vehicle_motion_ride_view_and_owned_mesh_crash_tolerance() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

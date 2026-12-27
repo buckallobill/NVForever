@@ -162,6 +162,7 @@ impl Data {
         -> Result<types::Value, types::Error>
     {
         self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        self.permit("script.functions")?;
         if on.is_some() { return Err(invalid_arg("expected no calling reference")); }
         if args.is_empty() { return Ok(types::Value::Number(1.)); }
         let raw = match args {
