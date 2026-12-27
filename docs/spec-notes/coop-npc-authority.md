@@ -12,6 +12,11 @@ from the host's world, including placed actors. The guest ignores a pose until
 it has the actor's Look/Anim (`Slow`); because Look is forced on entry in the
 same tick, this only delays the first frame.
 
+[design] A guest's stand-in in the host's world still follows the guest's
+own knockdown. The host relays that player's pushes and resting place to
+peers that agreed to them. The NPC throw and lying acts stay separate.
+See [A player's fall](../design/coop-anim-sync.md#a-players-fall).
+
 [design] Within one exterior worldspace, a guest brings a placed actor without
 a walker from an unloaded cell to the host's position only if the grid maps
 that position to a loaded cell. It reports the move so the resident system can

@@ -300,8 +300,9 @@ on screen).
   a difference under 48 units kept the old height: a person pushed down a slope got up
   46 units over the ground, one pushed up it 17 to 48 units in the ground, for the whole
   clip [observed: this engine at ddbd3c1662, 2026-12-24]. From 48 units on it lies on another level and takes up its package afresh
-  (#7421). With no ground found it keeps the height it stood at. A co-op guest draws it
-  where the host does.
+  (#7421). With no ground found it keeps the height it stood at. A co-op guest's
+  copy gets up from where it lies there and is at the host's place when the clip ends
+  ([coop-anim-sync](../design/coop-anim-sync.md), "Where it lies").
 
 ## 5. Knockdowns: PushActorAway, explosions and SetUnconscious
 
@@ -454,6 +455,13 @@ rules), `engine/nvforever/src/player_knockdown.rs` (on screen), `engine/nvf-play
    the view are the player's again. Without a ragdoll the player stays where they are
    until the knockdown's time is over.
 7. **Death while down**: the death camera takes over (its own ragdoll drop).
+8. **Co-op** [design]. Each player tells the shove taken by their own fall and
+   each further push while lying, in either view. A fall without a shove and a
+   revive send no launch. Each copy falls from its own drawn pose and starts
+   getting up when the player's lying flag clears, reaching that player's feet
+   and heading as it rises. Death interrupts this. A duel follows the loser's
+   body from the winner's side on the loser's screen until the old view returns.
+   See [A player's fall](../design/coop-anim-sync.md#a-players-fall).
 
 Log lines: `player knockdown: the player falls (<cause>, <first|third> person[, the view
 leaves first person]): ragdoll thrown at (x, y, z) units/s`, `player knockdown: the player
