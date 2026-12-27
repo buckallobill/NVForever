@@ -1934,6 +1934,10 @@ back. `nvforever/src/perf_overlay/split.rs` takes it out while the performance o
 frame split, the only reader that added the render diagnostics, is not shown. With the
 recorder there (every run that does not take it out) the systems do what upstream does.
 
+`NVForever pass name` (`diagnostic/mod.rs`): `PassSpanGuard::end` drops the name before
+forgetting the guard. Otherwise each fullscreen material pass leaks its owned label even
+without a recorder. Remove this change when Bevy releases owned names on span completion.
+
 `NVForever recorded instant` (`diagnostic/internal.rs`, `diagnostic/mod.rs`): each frame's
 `FrameData` notes when it began recording, `RenderDiagnostics` carries that instant, and
 `sync_diagnostics` keeps the last pair (the import time its measurements carry in the store,
