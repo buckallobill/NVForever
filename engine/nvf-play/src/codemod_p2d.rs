@@ -238,6 +238,8 @@ struct LiveVehicle {
     vehicle_key: String,
     spec: VehicleSpec,
     spawned_in_phys: bool,
+    /// Made from a car in the save, which holds its place, paint and tuning.
+    claimed_save: bool,
     trunk_initialized: bool,
     restored_trunk_items: Vec<SavedVehicleTrunkItem>,
     controls: VehicleControls,
@@ -477,6 +479,7 @@ impl LiveVehicle {
             vehicle_key,
             spec,
             spawned_in_phys: false,
+            claimed_save: false,
             trunk_initialized: false,
             restored_trunk_items: Vec::new(),
             controls: VehicleControls::default(),
@@ -824,7 +827,7 @@ impl Phase2dState {
             if let Some(v) = self.vehicles.get(&token).filter(|v| !v.coop_proxy) {
                 if v.trunk_initialized {
                     self.returning.push(v.clone());
-                } else if v.object.is_some() || !v.restored_trunk_items.is_empty() {
+                } else if v.claimed_save || v.object.is_some() || !v.restored_trunk_items.is_empty() {
                     self.saved_vehicles.push(objects::vehicle_snapshot(v, v.restored_trunk_items.clone()));
                 }
             }

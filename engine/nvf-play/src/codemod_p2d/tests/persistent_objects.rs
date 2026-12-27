@@ -60,6 +60,24 @@ fn trunk_round_trip_keeps_separate_item_groups() {
 }
 
 #[test]
+fn failed_model_returns_an_empty_anonymous_record() {
+    let play = crate::script_draw::tests::play_over(&[]);
+    let sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+    let b = Phase2dBridge::new();
+    let own = owner("objects");
+    define(&b, &own, true);
+    let t = spawn(&b, &own, 1);
+    b.test_set_vehicle_pose(t, [42.; 3], [0., 0., 0., 1.]);
+    b.lock().vehicles.get_mut(&t).unwrap().engine_stage = 1;
+    let before = b.build_save_section(&sim).unwrap();
+    b.restore_from_save(Some(before.clone()));
+    define(&b, &own, true);
+    let retry = spawn(&b, &own, 2);
+    b.report_load_failed(retry);
+    assert_eq!(b.build_save_section(&sim), Some(before));
+}
+
+#[test]
 fn failed_model_keeps_claimed_cargo() {
     for opened in [false, true] {
         let play = crate::script_draw::tests::play_over(&[]);

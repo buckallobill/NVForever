@@ -189,6 +189,7 @@ impl Phase2dState {
         };
         let claimed = saved_index.is_some();
         if let Some(idx) = saved_index {
+            v.claimed_save = true;
             let saved = self.saved_vehicles.remove(idx);
             v.power_limit = saved
                 .power_limit
