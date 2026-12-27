@@ -212,6 +212,13 @@ impl CoopStory {
     /// Take the story's changes back from the player of `s` (a snapshot of the game as
     /// it is now; see the module notes). What was undone.
     pub fn undo_on(&self, s: &mut crate::game::GameSnapshot) -> Undone {
+        self.undo_for_guest(s, None)
+    }
+
+    /// A spent story gift must not be paid for with a differently
+    /// modified weapon the character already brought into this visit.
+    pub fn undo_for_guest(&self, s: &mut crate::game::GameSnapshot, solo: Option<&crate::game::GameSnapshot>) -> Undone {
+        let original = solo.and_then(|old| old.sim.refs.get(&FormId::PLAYER_REF)).and_then(|r| r.inventory.as_ref());
         let p = FormId::PLAYER_REF;
         let mut undone = Undone::default();
         let mut done = Vec::new();
@@ -237,8 +244,37 @@ impl CoopStory {
         if let Some(inv) = s.sim.refs.get_mut(&p).and_then(|r| r.inventory.as_mut()) {
             for &(item, extra, n) in &self.items {
                 if n > 0 {
-                    // Given: take it back, those units first, then any of the item.
-                    let took: i32 = inv.take_like(item, n, extra).iter().map(|g| g.1).sum();
+                    // Set the character's own units aside first, so that one of them
+                    // does not end the search while another unit is still there.
+                    let mut took = 0;
+                    // [design] Fitting another mod can move an original unit to a
+                    // new row. Only a surplus can pay for a differently fitted gift.
+                    let mut surplus = (inv.free_count(item) - original.map_or(0, |old| old.free_count(item))).max(0);
+                    let mut own: Vec<(Extra, i32)> = Vec::new();
+                    while took < n {
+                        let units = inv.take_like(item, n - took, extra);
+                        if units.is_empty() {
+                            break;
+                        }
+                        for (unit, count) in units {
+                            let mut keep = 0;
+                            if unit.mods != extra.mods {
+                                let row = fnv_sim::inventory::Pick::row(None, unit.mods);
+                                let before = original.map_or(0, |old| old.count_at(item, row));
+                                let aside: i32 = own.iter().filter(|(u, _)| u.mods == unit.mods).map(|&(_, c)| c).sum();
+                                keep = (before - inv.count_at(item, row) - aside).clamp(0, count);
+                                keep = keep.max(count - surplus);
+                                if keep > 0 {
+                                    own.push((unit, keep));
+                                }
+                            }
+                            took += count - keep;
+                            surplus = (surplus - (count - keep)).max(0);
+                        }
+                    }
+                    for (unit, count) in own {
+                        inv.add_extra(item, count, unit);
+                    }
                     if took > 0 {
                         undone.took(item, took);
                         done.push(format!("{took} x {item} given by the story taken back"));
