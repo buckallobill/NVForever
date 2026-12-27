@@ -15,8 +15,12 @@
 //!   a limb's values finite, its health 0 to 100 percent; `weapon` 0 or one the host's
 //!   [`crate::guard::FormCheck::carriable`] takes; and `weapon` the guest's weapon in hand by its last
 //!   accepted state, or the one it held before for [`WEAPON_SWITCH_GRACE`] after a
-//!   switch (a shot fired before it may land after it). A guest with no accepted state
-//!   has no hits. What it names beyond its damage must be what it says: `ammo` 0 or an
+//!   switch (a shot fired before it may land after it). A blast's hit may name any weapon:
+//!   a charge goes off long after it left the hand, with its detonator there instead, and a
+//!   fuse can outlast the switch; what the blast deals is the game side's to bound. A guest
+//!   with no accepted state has no hits. A gas cloud's hit ([`hit_flag::GAS`]) is on an
+//!   object, deals nothing itself and names no limb; [`hit_flag::SPARK`] goes only with it.
+//!   What a hit names beyond its damage must be what it says: `ammo` 0 or an
 //!   ammunition ([`crate::guard::FormCheck::ammo`]), `blast` 0 or an explosion, `poison`
 //!   0 or an item a player can carry, and where it struck within [`BLAST_REACH`] of the
 //!   guest's feet. Whether the weapon loads that ammunition is the game side's, which
@@ -71,7 +75,7 @@ use std::time::Duration;
 
 use crate::guard::{Ctx, Kind, LastState, Reason, Rule, Subject, Verdict};
 use crate::loot::{self, Loot};
-use crate::net::{HitView, Msg};
+use crate::net::{hit_flag, HitView, Msg};
 use crate::repl::{self, kind, Blast, Carry, Effect, Impact, Loose, Trap};
 
 /// The most damage one hit may deal [design: well above any vanilla weapon's critical
@@ -111,6 +115,7 @@ pub mod why {
     pub const HIT_BLAST_FORM: &str = "hit blast not an explosion";
     pub const HIT_POISON_FORM: &str = "hit poison not an item";
     pub const HIT_POINT: &str = "hit point out of reach";
+    pub const HIT_GAS: &str = "hit on gas that is none";
     pub const CARRY_REACH: &str = "carry out of reach";
     pub const DROP_COUNT: &str = "drop count out of bounds";
     pub const DROP_REACH: &str = "drop out of reach";
@@ -179,6 +184,10 @@ pub fn check_hit(ctx: &Ctx, hit: &HitView) -> Verdict {
             return rule(why::HIT_LIMB);
         }
     }
+    let (gas, spark) = (hit.flags & hit_flag::GAS != 0, hit.flags & hit_flag::SPARK != 0);
+    if (spark && !gas) || (gas && (hit.location != HitView::OBJECT || hit.dealt != 0.0 || hit.limb.is_some())) {
+        return rule(why::HIT_GAS);
+    }
     if hit.weapon != 0 && ctx.forms.is_some_and(|f| !f.carriable(hit.weapon)) {
         return rule(why::HIT_WEAPON_FORM);
     }
@@ -194,7 +203,7 @@ pub fn check_hit(ctx: &Ctx, hit: &HitView) -> Verdict {
         }
     }
     let Some(last) = ctx.last else { return rule(why::NO_STATE) };
-    if !holds(&last, hit.weapon, ctx.now) {
+    if hit.blast == 0 && !holds(&last, hit.weapon, ctx.now) {
         return rule(why::HIT_WEAPON_HELD);
     }
     if hit.at.is_some_and(|at| distance(at.point, last.feet) > BLAST_REACH) {
@@ -650,6 +659,37 @@ mod tests {
         assert_eq!(at(Duration::ZERO), Verdict::Accept);
         assert_eq!(at(WEAPON_SWITCH_GRACE), Verdict::Accept);
         assert_eq!(at(WEAPON_SWITCH_GRACE + Duration::from_millis(1)), refused(why::HIT_WEAPON_HELD));
+    }
+
+    /// #5574: a charge set off with the detonator in hand, long after it was laid.
+    #[test]
+    fn a_blast_may_come_long_after_its_weapon_left_the_hand() {
+        let now = Instant::now();
+        let c = ctx(Kind::Hit, Some(last(KNIFE, now)), now, Some(&Forms));
+        let blast = HitView { blast: 0x0001_540D, ..hit() };
+        assert_eq!(check_hit(&c, &blast), Verdict::Accept);
+        assert_eq!(check_hit(&c, &HitView { location: HitView::OBJECT, limb: None, ..blast }), Verdict::Accept);
+        assert_eq!(check_hit(&c, &hit()), refused(why::HIT_WEAPON_HELD), "a shot is of the hand");
+        assert_eq!(check_hit(&c, &HitView { weapon: BAD, ..blast }), refused(why::HIT_WEAPON_FORM));
+        assert_eq!(check_hit(&c, &HitView { blast: BAD, ..hit() }), refused(why::HIT_BLAST_FORM));
+    }
+
+    /// #5574: a gas cloud's hit is what the feature says and nothing else.
+    #[test]
+    fn a_gas_hit_is_on_an_object_and_deals_nothing() {
+        let now = Instant::now();
+        let c = ctx(Kind::Hit, Some(last(GUN, now)), now, Some(&Forms));
+        let gas = HitView { location: HitView::OBJECT, dealt: 0.0, limb: None, flags: hit_flag::GAS, ..hit() };
+        assert_eq!(check_hit(&c, &gas), Verdict::Accept);
+        assert_eq!(check_hit(&c, &HitView { flags: hit_flag::GAS | hit_flag::SPARK, blast: 0x0001_540D, ..gas }), Verdict::Accept);
+        for bad in [
+            HitView { flags: hit_flag::SPARK, ..gas },
+            HitView { dealt: 1.0, ..gas },
+            HitView { location: HitView::NO_PART, ..gas },
+            HitView { limb: hit().limb, ..gas },
+        ] {
+            assert_eq!(check_hit(&c, &bad), refused(why::HIT_GAS), "{bad:?}");
+        }
     }
 
     #[test]

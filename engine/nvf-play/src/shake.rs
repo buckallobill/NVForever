@@ -319,7 +319,7 @@ mod tests {
 
     #[test]
     fn a_body_parts_blast_shakes_the_view_only_with_gore_shake_on() {
-        let boom = |gore| ExplosionFx { explosion: fnv_sim::FormId(0x0001540D), point: [0.0; 3], cause: None, normal: None, turn: None, look: crate::combat::ExplosionLook::Own, gore, shared: false, own: false, remote: false, stump: None };
+        let boom = |gore| ExplosionFx { explosion: fnv_sim::FormId(0x0001540D), point: [0.0; 3], cause: None, normal: None, turn: None, look: crate::combat::ExplosionLook::Own, gore, shared: false, emitter: None, own: false, remote: false, stump: None };
         assert_eq!(GoreShake::default(), GoreShake(false), "off by default");
         assert!(!shakes_view(&boom(true), GoreShake(false)));
         assert!(shakes_view(&boom(true), GoreShake(true)));
@@ -359,7 +359,7 @@ mod tests {
     }
 
     fn boom(id: u32) -> ExplosionFx {
-        ExplosionFx { explosion: fnv_sim::FormId(id), point: [0.0; 3], cause: None, normal: None, turn: None, look: crate::combat::ExplosionLook::Own, gore: false, shared: false, own: false, remote: false, stump: None }
+        ExplosionFx { explosion: fnv_sim::FormId(id), point: [0.0; 3], cause: None, normal: None, turn: None, look: crate::combat::ExplosionLook::Own, gore: false, shared: false, emitter: None, own: false, remote: false, stump: None }
     }
 
     #[test]

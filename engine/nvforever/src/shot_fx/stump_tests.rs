@@ -32,7 +32,7 @@ fn scene() -> (App, Entity, Entity, crate::outfits::tests::TestFiles) {
 fn play(app: &mut App, stump: Option<Entity>) {
     let world = app.world_mut();
     let point = [-62000.0, 13000.0, 10110.0];
-    world.write_message(ExplosionFx { explosion: BOOM, point, cause: None, normal: None, turn: None, look: ExplosionLook::Own, gore: true, shared: false, own: false, remote: false, stump });
+    world.write_message(ExplosionFx { explosion: BOOM, point, cause: None, normal: None, turn: None, look: ExplosionLook::Own, gore: true, shared: false, emitter: None, own: false, remote: false, stump });
     world.write_message(ImpactFx { impact: SPRAY, shooter: FormId(0), point, normal: [0.0, 0.0, 1.0], dir: [0.0, 0.0, -1.0], actor: None, no_spray: false, no_decal: false, splatter: false, shot: None, stump });
     world.run_system_once(explosions).unwrap();
     world.run_system_once(impacts).unwrap();
