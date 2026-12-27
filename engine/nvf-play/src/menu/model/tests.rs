@@ -1966,6 +1966,43 @@ fn ruled(only: Option<&[ItemRule]>) -> ContainerRules {
     }
 }
 
+/// What the container's side does not list stays in the pack: a guest's quest items, and
+/// ammunition no player should have.
+#[test]
+fn a_trunk_takes_nothing_that_could_not_be_taken_out() {
+    let mut f = fixture();
+    {
+        let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+        w.add_item(PLAYER, FormId(CHIP), 1).unwrap();
+        let held = count(&mut w, BOX_REF, CHIP);
+        let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+        m.guest = true;
+        m.trunk_limit = Some(1000.0);
+        m.refresh(&mut w).unwrap();
+        select(&mut m, Side::Player, "Platinum Chip");
+        let a = m.apply(&mut w, Command::Stack);
+        assert!(a.refused && !a.changed);
+        assert_eq!((count(&mut w, 0x14, CHIP), count(&mut w, BOX_REF, CHIP)), (1, held));
+    }
+
+    let BaseData::Item(i) = &mut f.forms.bases.get_mut(&FormId(BULLETS)).unwrap().data else { panic!() };
+    i.non_playable = true;
+    for trunk in [true, false] {
+        let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+        let held = count(&mut w, BOX_REF, BULLETS);
+        let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+        if trunk {
+            m.trunk_limit = Some(1000.0);
+        } else {
+            m.container_rules = Some(Arc::new(ruled(None)));
+        }
+        select(&mut m, Side::Player, "Ammo");
+        m.apply(&mut w, Command::Stack);
+        m.apply(&mut w, Command::StoreAll);
+        assert_eq!((count(&mut w, 0x14, BULLETS), count(&mut w, BOX_REF, BULLETS)), (10, held));
+    }
+}
+
 /// A vehicle's trunk takes no more stacks than a save keeps, but more of a stack it has.
 #[test]
 fn a_full_trunk_refuses_one_more_stack() {

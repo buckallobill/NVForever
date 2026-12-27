@@ -589,7 +589,9 @@ impl HostStore<'_> {
     fn commit_group(&mut self, trunks: &HostTrunks, id: Id, a: &Proposal) -> Groups {
         let Some(fid) = self.bridge.settlement_trunk(id.net, self.sim) else { return Vec::new() };
         if self.bridge.trunk_identity(id.net).as_deref() != Some(a.car.as_str())
-            || self.sim.world.resolve_item(a.base).is_none() || self.sim.forms.leveled(a.base).is_some() {
+            || self.sim.world.resolve_item(a.base).is_none() || self.sim.forms.leveled(a.base).is_some()
+            // The host carries the quests; a quest may be further here than in the guest's game.
+            || self.sim.world.is_quest_item(a.base) {
             return Vec::new();
         }
         let Some(e) = a.store else {

@@ -2715,6 +2715,17 @@ impl MenuModel {
     /// How many of `want` units of `r` the container's rules let in, with the line for the
     /// rest.
     fn rules_fit(&self, world: &World<'_>, c: FormId, r: &Row, want: i32) -> (i32, Option<String>) {
+        if self.trunk_limit.is_some() || self.container_rules.is_some() {
+            // The container's side of the menu would not list it, so it could not come back
+            // [design: our own words].
+            if !shown(world.forms, r.item, false) {
+                return (0, Some("That does not go in here.".into()));
+            }
+            // Nor does a guest see quest items there: they would be the host's.
+            if self.guest && world.is_quest_item(r.item) {
+                return (0, Some("You need to keep this item.".into()));
+            }
+        }
         if let Some(line) = crate::codemod_p2d::trunk_refuses(world, c, r.item, r.pick(), &self.trunk_held) {
             return (0, Some(line));
         }
