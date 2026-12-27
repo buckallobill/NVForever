@@ -86,6 +86,8 @@ const APPROACH_RUN_SPEED: f32 = 380.0;
 const FOLLOWER_SPRINT_SPEED: f32 = 430.0;
 const BOARD_REACH_U: f32 = 145.0;
 const FOLLOW_STOP_DIST_U: f32 = 240.0;
+/// [design] Between two companions who run after a vehicle side by side: room for a super mutant.
+const FOLLOW_LANE_U: f32 = 120.0;
 const POSE_SYNC_INTERVAL: f32 = 1.0 / 30.0;
 const DRIVE_INPUT_INTERVAL: f32 = 1.0 / 30.0;
 /// Seconds a guest keeps a door placement it could not follow at once.
@@ -370,6 +372,21 @@ pub fn evaluate_follow_on_foot(
     } else {
         FollowAction::Sprint
     }
+}
+
+/// How far to the side of the vehicle's track each of `followers` runs, so that they do not all
+/// make for one point and end up inside each other. They keep the order they are in across the
+/// track, so nobody has to cross another's way. One alone runs straight behind it.
+fn chase_lanes(followers: &[(u32, [f32; 3])], vehicle_pos: [f32; 3], vehicle_fwd: Vec3) -> Vec<(u32, Vec3)> {
+    let fwd = vehicle_fwd.with_z(0.0).normalize_or(Vec3::Y);
+    let right = Vec3::new(fwd.y, -fwd.x, 0.0);
+    let mut across: Vec<(f32, u32)> = followers
+        .iter()
+        .map(|&(id, pos)| ((Vec3::from_array(pos) - Vec3::from_array(vehicle_pos)).dot(right), id))
+        .collect();
+    across.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let middle = (across.len() as f32 - 1.0) / 2.0;
+    across.iter().enumerate().map(|(i, &(_, id))| (id, right * ((i as f32 - middle) * FOLLOW_LANE_U))).collect()
 }
 
 /// Smoothstep interpolation for the 0.6 s get-in lerp.
@@ -3154,6 +3171,19 @@ fn drive_companions(
         }
     }
 
+    let mut lanes: BTreeMap<u32, Vec3> = BTreeMap::new();
+    for v in vehicles.iter() {
+        let on_foot: Vec<(u32, [f32; 3])> = state
+            .companions
+            .iter()
+            .filter_map(|(&cid, tracked)| match tracked.stage {
+                CompanionStage::FollowOnFoot { vehicle_id, pos, .. } if vehicle_id == v.vehicle_id => Some((cid, pos)),
+                _ => None,
+            })
+            .collect();
+        lanes.extend(chase_lanes(&on_foot, v.pos_game, v.fwd_game));
+    }
+
     // Advance each tracked companion's state machine.
     let cids: Vec<u32> = state.companions.keys().copied().collect();
     for cid in cids {
@@ -3301,6 +3331,7 @@ fn drive_companions(
                 let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vid) else {
                     continue;
                 };
+                let lane = lanes.get(&cid).copied().unwrap_or_default();
                 match evaluate_follow_on_foot(
                     *pos,
                     v.pos_game,
@@ -3310,6 +3341,7 @@ fn drive_companions(
                     OUT_OF_VIEW_HALF_FOV_COS,
                 ) {
                     FollowAction::CatchupTeleport { target_pos } => {
+                        let target_pos = (Vec3::from_array(target_pos) + lane).to_array();
                         let gz = snap_ground_z(world_p.phys.as_deref_mut(), target_pos);
                         *pos = [target_pos[0], target_pos[1], gz];
                         *heading = v.heading;
@@ -3320,7 +3352,7 @@ fn drive_companions(
                     FollowAction::Sprint => {
                         // Aim slightly behind the vehicle so non-seated followers don't clip the bumper.
                         let chase_target =
-                            (Vec3::from_array(v.pos_game) - v.fwd_game * 180.0).to_array();
+                            (Vec3::from_array(v.pos_game) - v.fwd_game * 180.0 + lane).to_array();
                         let (next_pos, next_heading, moving) = step_toward_target(
                             *pos,
                             chase_target,
@@ -4204,6 +4236,44 @@ mod tests {
             ..human_anatomy()
         };
         assert_eq!(classify_seat_eligibility(&child_npc), Err("child race"));
+    }
+
+    #[test]
+    fn companions_who_chase_a_vehicle_do_not_end_up_in_one_spot() {
+        assert_eq!(chase_lanes(&[(7, [900.0, 0.0, 0.0])], [0.0; 3], Vec3::Y), vec![(7, Vec3::ZERO)], "one alone, as before");
+        // Two and three of them, one behind the other or side by side, after a car that drives off
+        // north or south, turns off to the east and stops.
+        for starts in [
+            vec![[0.0, -300.0, 0.0], [0.0, -420.0, 0.0]],
+            vec![[60.0, -300.0, 0.0], [-60.0, -300.0, 0.0]],
+            vec![[-80.0, -300.0, 0.0], [0.0, -400.0, 0.0], [80.0, -300.0, 0.0]],
+        ] {
+            for first in [Vec3::Y, Vec3::NEG_Y] {
+                let mut all: Vec<(u32, [f32; 3])> = (1..).zip(starts.iter().copied()).collect();
+                let mut car = Vec3::ZERO;
+                let dt = 1.0 / 60.0;
+                for step in 0..1800 {
+                    let fwd = if step < 400 { first } else { Vec3::X };
+                    if step < 700 {
+                        car += fwd * 500.0 * dt;
+                    }
+                    let lanes = chase_lanes(&all, car.to_array(), fwd);
+                    for (id, pos) in &mut all {
+                        let lane = lanes.iter().find(|l| l.0 == *id).unwrap().1;
+                        let to = (car - fwd * 180.0 + lane).to_array();
+                        *pos = step_toward_target(*pos, to, FOLLOWER_SPRINT_SPEED, FOLLOW_STOP_DIST_U, dt, None).0;
+                    }
+                }
+                for (i, a) in all.iter().enumerate() {
+                    let behind = car.distance(Vec3::from_array(a.1));
+                    assert!(behind < 480.0, "{} keeps up: {behind}", a.0);
+                    for b in &all[..i] {
+                        let apart = Vec3::from_array(a.1).distance(Vec3::from_array(b.1));
+                        assert!(apart > 80.0, "{} and {} stand {apart} apart", a.0, b.0);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
