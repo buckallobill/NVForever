@@ -682,6 +682,10 @@ impl Phase2cBridge {
                 continue;
             }
             if !loaded_mod_ids.contains(&b.mod_id) {
+                if b.kind == "container" {
+                    // A parked reference will need this base again on the next load.
+                    st.next_form_id = st.next_form_id.max(b.form_id.saturating_add(1));
+                }
                 tombstones.insert(b.form_id);
                 continue;
             }

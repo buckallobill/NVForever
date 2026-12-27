@@ -177,6 +177,55 @@ fn disabled_mod_objects_survive_a_save_without_a_bridge() {
     assert_eq!(saved.codemod_vehicles_v1, Some(objects));
 }
 
+#[test]
+fn disabled_saddlebags_keep_item_extras() {
+    use fnv_sim::FormId;
+    let dir = tempfile::tempdir().unwrap();
+    let world = play_world(dir.path());
+    let game = &world.resource::<ScriptState>().rt.as_ref().unwrap().game;
+    let mut body = SaveBody::new(game.snapshot(), EngineSnapshot::new());
+    let base = fnv_save::CODEMOD_RUNTIME_FORM_BASE;
+    let id = FormId::FIRST_DYNAMIC;
+    let forms = fnv_save::RuntimeFormsSection::new(vec![fnv_save::RuntimeFormBinding {
+        mod_id: "horse-test".into(), content_key: "horse_bags_box".into(),
+        kind: "container".into(), form_id: base, fallback_name: None, fallback_base: None,
+    }]);
+    let mut bag: fnv_sim::world::RefState = serde_json::from_value(serde_json::json!({
+        "base": FormId(base), "cell": null, "pos": [0,0,0], "rot": [0,0,0],
+        "enabled": false, "deleted": false, "count": 1, "open": false
+    })).unwrap();
+    let mut inv = fnv_sim::Inventory::new();
+    inv.add_extra(FormId(123), 1, fnv_sim::inventory::Extra {
+        owner: Some(FormId(42)), condition: Some(0.25), mods: 3, magazine: Some(2),
+        ..Default::default()
+    });
+    inv.add_extra(FormId(123), 2, Default::default());
+    bag.inventory = Some(inv);
+    body.game.sim.refs.insert(id, bag.clone());
+    body.game.sim.next_dynamic = id.0 + 1;
+    let gone = std::collections::BTreeSet::from([base]);
+    let parked = ParkedContainers::capture(&body.game, &forms, &gone);
+    let mut value = serde_json::to_value(&body.game).unwrap();
+    fnv_save::rebind_runtime_forms_json(&mut value, &BTreeMap::new(), &gone);
+    body.game = serde_json::from_value(value).unwrap();
+    assert!(!body.game.sim.refs.contains_key(&id));
+    parked.merge(&mut body);
+    let saved: SaveBody = serde_json::from_slice(&serde_json::to_vec(&body).unwrap()).unwrap();
+    assert_eq!(saved.game.sim.refs.get(&id), Some(&bag));
+    assert_eq!(saved.runtime_forms_v1, Some(forms));
+    // Another mod has the number now: the save still works, the box under a free one.
+    body.game.sim.refs.remove(&id);
+    body.runtime_forms_v1 = Some(fnv_save::RuntimeFormsSection::new(vec![fnv_save::RuntimeFormBinding {
+        mod_id: "other".into(), content_key: "gun".into(),
+        kind: "weapon".into(), form_id: base, fallback_name: None, fallback_base: None,
+    }]));
+    parked.merge(&mut body);
+    let kept = &body.game.sim.refs[&id];
+    assert_eq!((kept.base, &kept.inventory), (FormId(base + 1), &bag.inventory));
+    let ids: Vec<u32> = body.runtime_forms_v1.as_ref().unwrap().bindings.iter().map(|b| b.form_id).collect();
+    assert_eq!(ids, [base, base + 1]);
+}
+
 #[derive(Clone, Default)]
 struct Log(Arc<Mutex<Vec<u8>>>);
 

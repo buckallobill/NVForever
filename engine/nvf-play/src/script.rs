@@ -293,6 +293,7 @@ type Loaded = Result<(&'static GameData, f64), String>;
 /// The Layer 5 runtime of the game being played.
 #[derive(Resource)]
 pub struct ScriptState {
+    pub(crate) parked_containers: crate::save::ParkedContainers,
     loader: Option<Mutex<Receiver<Loaded>>>,
     pub rt: Option<Runtime>,
     /// Why scripts are not running (switched off, data failed), for the log.
@@ -618,7 +619,7 @@ impl ScriptState {
         let write = (!crate::benchmark_run() && (!unattended || own_home)).then(|| fnv_install::EngineHome::default_root().map(|r| fnv_install::EngineHome::new(r).mods())).flatten();
         fnv_game::mod_files::update_roots(|r| r.write = write);
         let loader = off.is_none().then(|| Mutex::new(start_loading(d, refs)));
-        ScriptState { loader, rt: None, off, trace, aids, aids_started: false, gates: HashMap::new(), auto_close, no_messages, on_screen: None, walks: Vec::new(), new_game, start: GameStart::default(), used: Vec::new(), console: Vec::new(), console_out: Vec::new(), query_job: crate::query_job::QueryJob::from_env(), observe_job: crate::observe_job::ObserveJob::from_env(), pending_game: None, held: false, mod_log: None, separate_player_models: false, error_log: Default::default() }
+        ScriptState { parked_containers: Default::default(), loader, rt: None, off, trace, aids, aids_started: false, gates: HashMap::new(), auto_close, no_messages, on_screen: None, walks: Vec::new(), new_game, start: GameStart::default(), used: Vec::new(), console: Vec::new(), console_out: Vec::new(), query_job: crate::query_job::QueryJob::from_env(), observe_job: crate::observe_job::ObserveJob::from_env(), pending_game: None, held: false, mod_log: None, separate_player_models: false, error_log: Default::default() }
     }
 
     /// The player answers the script's open menu: `Some(b)` picks button b (0 = first) of
@@ -3561,6 +3562,7 @@ pub(crate) fn run_scripts(
                         b2d.restore_surfaces(saved_code_mods.surfaces_v1.clone());
                     }
                     // Phase 2C: restore `runtime_forms_v1` bindings & inert tombstones BEFORE `World::restore`.
+                    let mut parked = crate::save::ParkedContainers::default();
                     let snap = if let Some(ref rf_section) = saved_code_mods.runtime_forms_v1 {
                         let active_mods = code_mods
                             .as_deref()
@@ -3577,6 +3579,7 @@ pub(crate) fn run_scripts(
                                 .collect();
                             (Default::default(), ts)
                         };
+                        parked = crate::save::ParkedContainers::capture(&snap, rf_section, &tombstones);
                         if !rebind.is_empty() || !tombstones.is_empty() {
                             match serde_json::to_value(&*snap).ok().and_then(|mut v| {
                                 let rep = fnv_save::rebind_runtime_forms_json(&mut v, &rebind, &tombstones);
@@ -3599,6 +3602,7 @@ pub(crate) fn run_scripts(
                     let restore = if std::env::var_os("NVF_PLAY_TEST_LOAD_FAILS_LATE").is_some() { Err("test aid NVF_PLAY_TEST_LOAD_FAILS_LATE".to_string()) } else { rt.restore_save(&mut sim, *snap) };
                     match restore {
                         Ok(changed_refs) => {
+                            st.parked_containers = parked;
                             info!("load: restored {}: {} changed references, {} quests, {} script instances", path.display(), changed_refs.len(), rt.game.quests.len(), rt.game.instances.len());
                             restored = true;
                             #[cfg(test)]
@@ -4671,7 +4675,7 @@ impl ScriptState {
             choices_passed: None,
             activate_pick: None,
         };
-        ScriptState { loader: None, rt: Some(rt), off: None, trace: None, aids: Vec::new(), aids_started: false, gates: HashMap::new(), auto_close: None, no_messages: false, on_screen: None, walks: Vec::new(), new_game: false, start: GameStart::default(), used: Vec::new(), console: Vec::new(), console_out: Vec::new(), query_job: None, observe_job: None, pending_game: None, held: false, mod_log: None, separate_player_models: false, error_log: Default::default() }
+        ScriptState { parked_containers: Default::default(), loader: None, rt: Some(rt), off: None, trace: None, aids: Vec::new(), aids_started: false, gates: HashMap::new(), auto_close: None, no_messages: false, on_screen: None, walks: Vec::new(), new_game: false, start: GameStart::default(), used: Vec::new(), console: Vec::new(), console_out: Vec::new(), query_job: None, observe_job: None, pending_game: None, held: false, mod_log: None, separate_player_models: false, error_log: Default::default() }
     }
 
     /// The player answered the open menu: it closes after this frame's scripts.

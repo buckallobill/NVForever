@@ -322,6 +322,95 @@ pub struct OrderChange {
     pub missing: Vec<String>,
 }
 
+/// Keep an inactive mod's dynamic containers out of the playable world, but
+/// carry their actual inventory stacks through intermediate saves.
+#[derive(Default)]
+pub(crate) struct ParkedContainers {
+    refs: BTreeMap<fnv_sim::FormId, fnv_sim::world::RefState>,
+    bindings: Vec<fnv_save::RuntimeFormBinding>,
+}
+
+impl ParkedContainers {
+    pub(crate) fn capture(
+        game: &fnv_game::game::GameSnapshot,
+        forms: &fnv_save::RuntimeFormsSection,
+        gone: &std::collections::BTreeSet<u32>,
+    ) -> Self {
+        let bases: std::collections::BTreeSet<_> = forms.bindings.iter()
+            .filter(|b| b.kind == "container" && gone.contains(&b.form_id))
+            .map(|b| b.form_id).collect();
+        let mut parked = Self::default();
+        if bases.is_empty() {
+            return parked;
+        }
+        let mut needed = std::collections::BTreeSet::new();
+        for (&id, r) in game.sim.refs.range(fnv_sim::FormId::FIRST_DYNAMIC..) {
+            if r.deleted() || !bases.contains(&r.base.0) {
+                continue;
+            }
+            needed.insert(r.base.0);
+            if let Some(inv) = &r.inventory {
+                needed.extend(inv.iter().map(|(item, _)| item.0));
+            }
+            parked.refs.insert(id, r.clone());
+        }
+        parked.bindings = forms.bindings.iter()
+            .filter(|b| needed.contains(&b.form_id)).cloned().collect();
+        parked
+    }
+
+    /// Put them into the save about to be written. A form number this run gave to something
+    /// else is never a reason to refuse the save: the box takes a free one in it.
+    fn merge(&self, body: &mut SaveBody) {
+        if self.refs.is_empty() {
+            return;
+        }
+        let forms = body.runtime_forms_v1.get_or_insert_with(|| fnv_save::RuntimeFormsSection::new(Vec::new()));
+        let mut taken: std::collections::BTreeSet<u32> = forms.bindings.iter().map(|b| b.form_id).collect();
+        let mut moved = BTreeMap::new();
+        let mut gone = std::collections::BTreeSet::new();
+        for b in &self.bindings {
+            // An active mod's item in the box may have another number since the load.
+            let live = forms.bindings.iter().find(|l| l.mod_id == b.mod_id && l.content_key == b.content_key).map(|l| l.form_id);
+            let id = live.or_else(|| {
+                std::iter::once(b.form_id)
+                    .chain(fnv_save::CODEMOD_RUNTIME_FORM_BASE..fnv_save::CODEMOD_RUNTIME_FORM_END)
+                    .find(|id| !taken.contains(id))
+            });
+            let Some(id) = id else {
+                warn!("save: no form number left for {}:{} of a mod that is off", b.mod_id, b.content_key);
+                gone.insert(b.form_id);
+                continue;
+            };
+            if live.is_none() {
+                taken.insert(id);
+                forms.bindings.push(fnv_save::RuntimeFormBinding { form_id: id, ..b.clone() });
+            }
+            if id != b.form_id {
+                moved.insert(b.form_id, id);
+            }
+        }
+        let mut refs = self.refs.clone();
+        if !moved.is_empty() || !gone.is_empty() {
+            let renumbered = serde_json::to_value(&refs).and_then(|mut v| {
+                fnv_save::rebind_runtime_forms_json(&mut v, &moved, &gone);
+                serde_json::from_value(v)
+            });
+            match renumbered {
+                Ok(r) => refs = r,
+                Err(e) => {
+                    warn!("save: the containers of a mod that is off are left out: {e}");
+                    return;
+                }
+            }
+        }
+        for (id, r) in refs {
+            // Dynamic numbers only go up, so nothing else has this one.
+            body.game.sim.refs.entry(id).or_insert(r);
+        }
+    }
+}
+
 /// Co-op: keep this game as it is now, as the guest's own ([`keep_solo`]),
 /// once it runs; coop.rs asks for it as a guest joins another's world.
 #[derive(Resource, Default)]
@@ -1091,6 +1180,7 @@ fn snapshot(world: &mut World, r: &SaveRequest, leave: Option<LeaveReply>) -> Re
     body.runtime_forms_v1 = world
         .get_resource::<crate::codemod_p2c::Phase2cBridge>()
         .and_then(|b| b.export_runtime_forms_section());
+    world.resource::<ScriptState>().parked_containers.merge(&mut body);
     body.codemod_world_v1 = world
         .get_resource::<crate::codemod_p2c1::Phase2c1Bridge>()
         .and_then(|b| b.export_world_section());
