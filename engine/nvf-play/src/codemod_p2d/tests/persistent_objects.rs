@@ -257,6 +257,11 @@ fn a_car_that_lost_its_trunk_keeps_what_was_saved_in_it() {
     let mut lost = None;
     let section = b.collect_save_section(&sim, &[], |_, _| {}, &mut lost).unwrap();
     assert_eq!((section.vehicles[0].trunk_items[0].count, lost), (7, None));
+    b.test_set_vehicle_pose(t, [f32::NAN; 3], [0., 0., 0., 1.]);
+    let mut rescued = Vec::new();
+    let _ = b.collect_save_section(&sim, &[], |net, inv| rescued.push((net, inv.count(FormId(123)))), &mut lost);
+    assert_eq!(rescued, [(None, 7)]);
+    assert!(lost.is_some());
 }
 
 #[test]
@@ -280,9 +285,32 @@ fn a_trunk_left_out_at_the_object_cap_is_told() {
     let other = owner("another-mod");
     define(&b, &other, true);
     persistent(&b, &other, 2, "new");
+    for guest in [false, true] {
+        b.set_coop_guest_mode(guest);
+        let mut rescued = Vec::new();
+        let mut lost = None;
+        let _ = b.collect_save_section(&sim, &[], |net, inv| rescued.push((net, inv.count(FormId(123)))), &mut lost);
+        assert_eq!(rescued, [(None, 7)]);
+        assert!(lost.is_some());
+    }
+    assert_eq!(b.lock().saved_vehicles.len(), fnv_save::MAX_CODEMOD_SAVED_VEHICLES);
+}
+
+#[test]
+fn guest_freeze_does_not_turn_an_unreadable_trunk_into_an_empty_one() {
+    let play = crate::script_draw::tests::play_over(&[]);
+    let mut sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+    let b = Phase2dBridge::new();
+    let own = owner("objects");
+    define(&b, &own, true);
+    let t = persistent(&b, &own, 1, "cart");
+    let id = ensure_vehicle_trunk(&b, &mut sim, t, None).unwrap();
+    b.set_coop_guest_mode(true);
+    sim.world.set_deleted(id, true).unwrap();
+    b.keep_own_trunks(&sim);
+    let mut lost = None;
     let _ = b.collect_save_section(&sim, &[], |_, _| {}, &mut lost);
     assert!(lost.is_some());
-    assert_eq!(b.lock().saved_vehicles.len(), fnv_save::MAX_CODEMOD_SAVED_VEHICLES);
 }
 
 #[test]

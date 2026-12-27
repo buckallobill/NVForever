@@ -11,14 +11,15 @@ pub(super) struct OwnObjects {
     pub live: Vec<LiveVehicle>,
 }
 
-/// All that `v`'s trunk holds, as a save keeps it. The save itself bounds the stacks.
-pub(super) fn trunk_items(v: &LiveVehicle, sim: &crate::sim::SimState) -> Vec<SavedVehicleTrunkItem> {
+/// All that `v`'s trunk holds, as a save keeps it; `None` when it cannot be read. The save
+/// itself bounds the stacks.
+pub(super) fn trunk_items(v: &LiveVehicle, sim: &crate::sim::SimState) -> Option<Vec<SavedVehicleTrunkItem>> {
     // Also of a vehicle that has no trunk any more: what was saved with it stays with it.
     if !v.trunk_initialized {
-        return v.restored_trunk_items.clone();
+        return Some(v.restored_trunk_items.clone());
     }
-    let Some(Ok(inv)) = v.trunk_id.map(|id| sim.world.inspect_inventory(FormId(id))) else { return Vec::new() };
-    saved_stacks(inv)
+    let id = existing_trunk(v, sim)?;
+    Some(saved_stacks(sim.world.inspect_inventory(id).ok()?))
 }
 
 pub(super) fn trunk_extra(it: &SavedVehicleTrunkItem) -> fnv_sim::inventory::Extra {
@@ -52,16 +53,22 @@ impl Phase2dBridge {
     /// the vehicles its mods let go of are cleaned up.
     pub(super) fn keep_own_trunks(&self, sim: &crate::sim::SimState) {
         let mut st = self.lock();
-        let here = Some(sim.world.instance_id());
+        let mut lost = false;
         for v in st.own_at_join.iter_mut().flat_map(|own| &mut own.live) {
-            if v.trunk_initialized && v.trunk_world == here {
-                v.restored_trunk_items = trunk_items(v, sim);
+            if v.trunk_initialized {
+                // Once: a trunk that cannot be read now never can be.
+                let items = trunk_items(v, sim);
+                lost |= items.is_none();
+                v.restored_trunk_items = items.unwrap_or_default();
                 v.trunk_initialized = false;
             }
         }
         for v in std::mem::take(&mut st.returning) {
-            st.saved_vehicles.push(objects::vehicle_snapshot(&v, trunk_items(&v, sim)));
+            let items = trunk_items(&v, sim);
+            lost |= items.is_none();
+            st.saved_vehicles.push(objects::vehicle_snapshot(&v, items.unwrap_or_default()));
         }
+        st.lost_trunk |= lost;
     }
 }
 

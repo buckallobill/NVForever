@@ -474,14 +474,14 @@ pub struct OwnedObjects {
     pub surfaces: Option<fnv_save::SurfacesSection>,
     /// What to tell the player when these are not all there were.
     pub(crate) lost: Option<&'static str>,
+    /// Whole trunks that did not fit, by vehicle.
+    pub(crate) skipped: BTreeMap<u64, fnv_sim::Inventory>,
+    /// Other cargo that did not fit: it goes into the player's pack, in the save.
+    pub(crate) overflow: Vec<fnv_sim::Inventory>,
 }
 
 impl OwnedObjects {
     fn take(world: &World) -> Self {
-        Self::take_with_omissions(world, |_, _| {})
-    }
-
-    fn take_with_omissions(world: &World, skipped: impl FnMut(u64, &fnv_sim::Inventory)) -> Self {
         // With code mods switched off there is no bridge to hydrate or snapshot.
         if let Some(parked) = world.get_resource::<ScriptState>()
             .and_then(|st| st.rt.as_ref()?.codemods.as_deref()?.parked_objects.as_ref())
@@ -490,13 +490,21 @@ impl OwnedObjects {
         }
         let Some(bridge) = world.get_resource::<crate::codemod_p2d::Phase2dBridge>() else { return Self::default() };
         let mut lost = None;
+        let mut skipped = BTreeMap::new();
+        let mut overflow = Vec::new();
         Self {
             vehicles: world.get_resource::<SimState>().and_then(|sim| {
                 let owed = world.get_resource::<crate::coop_vehicles::CoopVehicles>().map(|c| c.unanswered_takes());
-                bridge.collect_save_section(sim, &owed.unwrap_or_default(), skipped, &mut lost)
+                bridge.collect_save_section(sim, &owed.unwrap_or_default(), |net, inv| {
+                    if let Some(net) = net {
+                        skipped.insert(net, inv.clone());
+                    } else {
+                        overflow.push(inv.clone());
+                    }
+                }, &mut lost)
             }),
             surfaces: bridge.build_surfaces_section(),
-            lost,
+            lost, skipped, overflow,
         }
     }
 }
@@ -1226,13 +1234,20 @@ fn snapshot(world: &mut World, r: &SaveRequest, leave: Option<LeaveReply>) -> Re
         .get_resource::<crate::codemod_p2c1::Phase2c1Bridge>()
         .and_then(|b| b.export_world_section());
     // A co-op guest's are its own game's, as the world around them is.
-    let mut skipped = BTreeMap::new();
-    let objects = match world.get_resource::<SoloBase>().and_then(|s| s.0.as_deref()) {
-        Some(solo) => solo.objects.clone(),
-        None => OwnedObjects::take_with_omissions(world, |net, inv| {
-            skipped.insert(net, inv.clone());
-        }),
-    };
+    let solo = world.get_resource::<SoloBase>().and_then(|s| s.0.as_deref());
+    let mut objects = solo.map_or_else(|| OwnedObjects::take(world), |s| s.objects.clone());
+    // A frozen solo handle cannot identify a live journal destination during a visit.
+    if solo.is_some() || !world.contains_resource::<CoopVehicles>() {
+        objects.overflow.extend(std::mem::take(&mut objects.skipped).into_values());
+    }
+    for (base, extra, n) in objects.overflow.iter().flat_map(|inv| inv.groups()) {
+        let pack = body.game.sim.refs.get_mut(&fnv_sim::FormId::PLAYER_REF).and_then(|r| r.inventory.as_mut());
+        if let Some(pack) = pack.filter(|inv| inv.count(base).checked_add(n).is_some()) {
+            pack.add_extra(base, n, extra);
+        } else {
+            warn!("save: no room to rescue {n} units of {base}");
+        }
+    }
     if let Some(line) = objects.lost {
         warn!("save: {line}");
         say_in_the_corner(world, line.to_owned());
@@ -1240,7 +1255,7 @@ fn snapshot(world: &mut World, r: &SaveRequest, leave: Option<LeaveReply>) -> Re
     (body.codemod_vehicles_v1, body.surfaces_v1) = (objects.vehicles, objects.surfaces);
     // Even a visiting player's journal belongs to the live character.
     if let Some(share) = world.get_resource::<CoopVehicles>() {
-        share.save_trunks(&mut body, &skipped);
+        share.save_trunks(&mut body, &objects.skipped);
     }
     let snapshot_ms = t0.elapsed().as_secs_f64() * 1e3;
     world.resource_mut::<SaveWrites>().waiting.push(Unwritten {

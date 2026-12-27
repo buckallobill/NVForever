@@ -611,6 +611,8 @@ struct Phase2dState {
     pending_throws: Vec<Throw>,
     pending_npc_dismount_poses: Vec<(u32, [f32; 3])>,
     saved_vehicles: Vec<SavedCodemodVehicle>,
+    /// A trunk could not be read as its vehicle was put among the saved ones: every save says so.
+    lost_trunk: bool,
     body_props: Arc<BTreeMap<HandleToken, BodyProp>>,
     bindings: BTreeMap<HandleToken, objects::Binding>,
     transient_owners: BTreeMap<HandleToken, (OwnerScope, crate::vehicle_custom::VehicleOwner)>,
@@ -2543,19 +2545,33 @@ impl Phase2dBridge {
 
     pub(crate) fn save_with_omissions(
         &self, sim: &crate::sim::SimState, owed: &[(u64, u32, i32)],
-        skipped: impl FnMut(u64, &fnv_sim::Inventory),
+        mut skipped: impl FnMut(u64, &fnv_sim::Inventory),
     ) -> Option<CodemodVehiclesSection> {
-        self.collect_save_section(sim, owed, skipped, &mut None)
+        self.collect_save_section(sim, owed, |net, inv| {
+            if let Some(net) = net { skipped(net, inv); }
+        }, &mut None)
     }
 
     /// As [`Self::save_with_omissions`]. `lost` gets a line for the player when the section
     /// cannot hold everything: the save is written all the same, never refused for it.
+    /// `skipped` hears of all cargo left out: a whole trunk of this game with its vehicle, even
+    /// an empty one, so that no sibling proves it to the journal; the rest without.
     pub(crate) fn collect_save_section(
         &self, sim: &crate::sim::SimState, owed: &[(u64, u32, i32)],
-        mut skipped: impl FnMut(u64, &fnv_sim::Inventory),
+        mut skipped: impl FnMut(Option<u64>, &fnv_sim::Inventory),
         lost: &mut Option<&'static str>,
     ) -> Option<CodemodVehiclesSection> {
         let st = self.lock();
+        if st.lost_trunk { *lost = Some(SAVE_NOT_WHOLE); }
+        // They are of the host's vehicles.
+        let owed = if st.coop_guest_mode { &[][..] } else { owed };
+        let mut rescue = |net, items: &[SavedVehicleTrunkItem]| {
+            let mut cargo = fnv_sim::Inventory::new();
+            for it in items {
+                cargo.add_extra(FormId(it.item), i32::try_from(it.count).unwrap_or(i32::MAX), persistence::trunk_extra(it));
+            }
+            skipped(net, &cargo);
+        };
         let (saved_records, bound, mut live): (_, _, Vec<&LiveVehicle>) = if st.coop_guest_mode {
             let own = st.own_at_join.as_ref()?;
             (&own.saved, own.bound.clone(), own.live.iter().collect())
@@ -2564,12 +2580,17 @@ impl Phase2dBridge {
                 st.vehicles.values().chain(&st.returning).collect())
         };
         // Reserve space for identified records before applying the legacy save cap.
-        let mut vehicles: Vec<SavedCodemodVehicle> = saved_records.iter()
-            .filter(|s| s.object.is_some() && is_valid_saved_vehicle_pose(s.pos, s.rot))
-            .take(fnv_save::MAX_CODEMOD_SAVED_VEHICLES)
-            .cloned()
-            .collect();
-        vehicles.extend(bound);
+        let mut vehicles = Vec::new();
+        for saved in saved_records.iter().filter(|s| s.object.is_some()).cloned().chain(bound) {
+            if vehicles.len() >= fnv_save::MAX_CODEMOD_SAVED_VEHICLES
+                || !is_valid_saved_vehicle_pose(saved.pos, saved.rot)
+            {
+                *lost = Some(SAVE_NOT_WHOLE);
+                rescue(None, &saved.trunk_items);
+            } else {
+                vehicles.push(saved);
+            }
+        }
         live.sort_by_key(|v| v.object.is_none());
         for v in live {
             // The host's vehicle, kept in the host's save.
@@ -2578,12 +2599,10 @@ impl Phase2dBridge {
             }
             // A reloaded trunk may still be unopened. Use the same saved stacks
             // and outstanding legacy takes whether the vehicle fits or not.
-            if v.trunk_initialized && v.trunk_base.is_some()
-                && v.trunk_id.is_none_or(|id| sim.world.inspect_inventory(FormId(id)).is_err())
-            {
+            let mut items = persistence::trunk_items(v, sim).unwrap_or_else(|| {
                 *lost = Some(SAVE_NOT_WHOLE);
-            }
-            let mut items = persistence::trunk_items(v, sim);
+                Vec::new()
+            });
             for &(_, item, count) in owed.iter().filter(|o| o.0 == v.token.get() && o.1 != 0 && o.2 > 0) {
                 persistence::put_back(&mut items, item, count as u32);
             }
@@ -2591,15 +2610,9 @@ impl Phase2dBridge {
                 || !is_valid_saved_vehicle_pose(v.last_state.pos, v.last_state.rot)
             {
                 *lost = Some(SAVE_NOT_WHOLE);
-                if !st.coop_guest_mode && v.trunk_base.is_some() {
-                    let mut cargo = fnv_sim::Inventory::new();
-                    for it in items {
-                        let count = i32::try_from(it.count).unwrap_or(i32::MAX);
-                        cargo.add_extra(FormId(it.item), count, persistence::trunk_extra(&it));
-                    }
-                    // Even an empty skipped trunk must not be proved by a sibling.
-                    skipped(v.token.get(), &cargo);
-                }
+                // Even an empty skipped trunk must not be proved by a sibling.
+                let net = (!st.coop_guest_mode && v.trunk_base.is_some()).then_some(v.token.get());
+                rescue(net, &items);
                 if vehicles.len() >= fnv_save::MAX_CODEMOD_SAVED_VEHICLES {
                     continue;
                 }
@@ -2615,13 +2628,12 @@ impl Phase2dBridge {
         for saved in saved_records.iter().filter(|s| s.object.is_none()) {
             if vehicles.len() >= fnv_save::MAX_CODEMOD_SAVED_VEHICLES {
                 *lost = Some(SAVE_NOT_WHOLE);
-                break;
+                rescue(None, &saved.trunk_items);
+                continue;
             }
             if !is_valid_saved_vehicle_pose(saved.pos, saved.rot) {
-                warn!(
-                    "codemod[vehicles]: omitting saved vehicle tombstone {}:{} from save due to non-finite or overflowing pose (pos={:?}, rot={:?})",
-                    saved.mod_id, saved.vehicle_key, saved.pos, saved.rot
-                );
+                *lost = Some(SAVE_NOT_WHOLE);
+                rescue(None, &saved.trunk_items);
                 continue;
             }
             // A spawn consumes one record. Even without a registered definition,
@@ -2634,6 +2646,7 @@ impl Phase2dBridge {
             if over > 0 {
                 *lost = Some(SAVE_NOT_WHOLE);
                 warn!("codemod[vehicles]: the trunk of {}:{} has {over} stacks more than a save keeps", v.mod_id, v.vehicle_key);
+                rescue(None, &v.trunk_items[fnv_save::MAX_CODEMOD_TRUNK_ITEMS..]);
                 v.trunk_items.truncate(fnv_save::MAX_CODEMOD_TRUNK_ITEMS);
             }
         }
@@ -2663,6 +2676,7 @@ impl Phase2dBridge {
         }
         // They were the last save's.
         st.returning.clear();
+        st.lost_trunk = false;
         st.ride_views.clear();
         st.uses.clear();
         st.ride_prompts.clear();
