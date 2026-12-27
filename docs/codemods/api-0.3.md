@@ -317,6 +317,17 @@ See [the choice handler](../../engine/nvf-play/src/codemod_p2c.rs#L2312-L2364).
   `script.call("IsAiming", nil, {})` returns 1 while this machine's own player aims with a
   gun out, whether aiming is set to hold or to toggle. It answers for the player only;
   another actor is an error. On a co-op guest it answers for the guest.
+- **Does the player hold Run, Crouch or another game control (`IsControlPressed`, Luau,
+  through `script.call`):** `script.call("IsControlPressed", nil, { 9 })` returns 1 while this
+  machine's own player holds the control, whatever key, mouse button or controller button
+  they bound to it. The numbers are the game's own: 0 forward, 1 back, 2 left, 3 right,
+  4 attack, 5 activate, 6 aim, 7 ready item, 8 crouch, 9 run, 12 jump; up to 27. It says what
+  is held, not whether the player runs or sneaks, and also counts a control the mod keeps from
+  the game with `consume-control`. It reads 0 in a menu, while the player types, where a script
+  disabled the control, and where the player bound nothing: **Run has no controller button by
+  default**. It takes one number and answers for the player only; anything else is an error. On
+  a co-op guest it answers for the guest. A build without it raises a Luau error: wrap it in
+  `pcall`.
 - **Is a use prompt on screen (`GetIsActivationPromptShown`, Luau, through `script.call`):**
   `script.call("GetIsActivationPromptShown", nil, {})` returns 1 while the thing under this
   machine's crosshair shows its prompt and no menu is open. A mod's own prompt counts, also

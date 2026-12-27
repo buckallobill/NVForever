@@ -455,6 +455,40 @@ fn code_mod_is_aiming_answers_for_the_player() {
     assert!(matches!(g.invoke_gameplay_extender("IsAiming", &ctx, &[]), Some(Err(_))));
 }
 
+/// A code mod's IsControlPressed reads this machine's player's controls as the engine tells
+/// them, not in a menu nor where a script disabled one; and only reads.
+#[test]
+fn code_mod_is_control_pressed_reads_the_players_controls() {
+    use fnv_script::vm::XVal;
+    let (forms, refs, data) = fixture();
+    let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
+    let mut ctx = crate::functions::Ctx { unit: "t".into(), opcode: 0, on: None, self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+    let (crouch, run) = (XVal::Num(8.0), XVal::Num(9.0));
+    let read = |g: &mut Game, ctx: &crate::functions::Ctx, control: &XVal| {
+        g.invoke_gameplay_extender("IsControlPressed", ctx, std::slice::from_ref(control)).unwrap().unwrap()
+    };
+    // Held on a controller: no key of the control is.
+    g.input.played_controls = Some(1 << 9);
+    assert_eq!((read(&mut g, &ctx, &crouch), read(&mut g, &ctx, &run)), (XVal::Num(0.0), XVal::Num(1.0)));
+    ctx.on = Some(FormId::PLAYER_REF);
+    assert_eq!(read(&mut g, &ctx, &run), XVal::Num(1.0));
+    g.input.disabled_controls.insert(9);
+    assert_eq!(read(&mut g, &ctx, &run), XVal::Num(0.0), "a script disabled it");
+    g.input.disabled_controls.clear();
+    g.menu = Some(crate::menus::INVENTORY);
+    assert_eq!(read(&mut g, &ctx, &run), XVal::Num(0.0), "in a menu");
+    g.menu = None;
+    for bad in [&[][..], &[XVal::Num(28.0)], &[XVal::Num(-1.0)], &[XVal::Num(8.5)], &[XVal::Num(9.0), XVal::Num(2.0)]] {
+        assert!(matches!(g.invoke_gameplay_extender("IsControlPressed", &ctx, bad), Some(Err(_))), "{bad:?}");
+    }
+    ctx.on = Some(FormId(0x7A01));
+    assert!(matches!(g.invoke_gameplay_extender("IsControlPressed", &ctx, &[XVal::Num(9.0)]), Some(Err(_))));
+    ctx.on = None;
+    for writes in ["TapControl", "HoldControl", "ReleaseControl", "DisableControl", "EnableControl", "SetControl"] {
+        assert_eq!(g.invoke_gameplay_extender(writes, &ctx, &[XVal::Num(9.0)]), None, "{writes}");
+    }
+}
+
 /// A code mod's GetIsRagdolled sees somebody PushActorAway threw, whom GetKnockedState calls
 /// standing, until they are up again; without an actor it is an error.
 #[test]

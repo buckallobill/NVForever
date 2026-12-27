@@ -66,6 +66,10 @@ pub struct ScriptInput {
     /// Selected-device control snapshot for event edges (control-input-events.md).
     /// None lets headless runtimes derive it from held keys and their bindings.
     pub event_controls: Option<u32>,
+    /// The controls the player holds while they have the game, on the device they play with:
+    /// [`ScriptInput::event_controls`], none while a menu, a text field or a tool has the
+    /// input. What a code mod's IsControlPressed reads; None in headless runtimes.
+    pub played_controls: Option<u32>,
     pub disabled_keys: BTreeSet<u16>,
     pub disabled_controls: BTreeSet<u8>,
     /// Keys a script holds down (HoldKey) until ReleaseKey.
@@ -140,6 +144,21 @@ impl ScriptInput {
                 let (k, m) = self.binding(i64::from(c));
                 k == Some(code) || m == Some(code)
             })
+    }
+
+    /// Disabled by DisableControl, or by DisableKey on its key or mouse button.
+    fn control_disabled(&self, control: usize) -> bool {
+        let (k, m) = self.binding(control as i64);
+        self.disabled_controls.iter().any(|&c| usize::from(c) == control)
+            || [k, m].into_iter().flatten().any(|code| self.disabled_keys.contains(&code))
+    }
+
+    /// Whether the player holds `control` to play with, as they bound it and on a controller
+    /// too: a code mod's IsControlPressed.
+    pub fn control_played(&self, control: usize) -> bool {
+        control < CONTROLS
+            && self.played_controls.unwrap_or_else(|| self.controls_for_events()) & (1 << control) != 0
+            && !self.control_disabled(control)
     }
 
     /// Whether a game control uses the key or button.
@@ -255,12 +274,7 @@ pub fn call(input: &mut ScriptInput, name: &str, args: &[XVal]) -> Option<XVal> 
             }
             XVal::Num(0.0)
         }
-        "iscontroldisabled" => yes(usize::try_from(int(args, 0, -1)).ok().filter(|&c| c < CONTROLS).is_some_and(|c| {
-            let (k, m) = input.binding(c as i64);
-            input.disabled_controls.contains(&(c as u8))
-                || k.is_some_and(|code| input.disabled_keys.contains(&code))
-                || m.is_some_and(|code| input.disabled_keys.contains(&code))
-        })),
+        "iscontroldisabled" => yes(usize::try_from(int(args, 0, -1)).ok().filter(|&c| c < CONTROLS).is_some_and(|c| input.control_disabled(c))),
         "tapkey" => {
             input.taps.extend(code);
             XVal::Num(0.0)

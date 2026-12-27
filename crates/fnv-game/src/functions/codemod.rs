@@ -270,6 +270,20 @@ impl Game<'_> {
             }
             return Some(Ok(XVal::Num(f64::from(u8::from(self.jip2.told.aiming)))));
         }
+        // Whether this machine's own player holds one of the game's controls, as they bound it,
+        // on the keyboard, the mouse or a controller. Reading only: none of the functions that
+        // press or disable a control is here.
+        if name == "iscontrolpressed" {
+            if subject.is_some_and(|actor| actor != fnv_sim::FormId::PLAYER_REF) {
+                return Some(Err("IsControlPressed answers for the player only".to_string()));
+            }
+            let control = match args {
+                [XVal::Num(n)] if n.fract() == 0.0 && (0.0..crate::script_input::CONTROLS as f64).contains(n) => *n as usize,
+                _ => return Some(Err("IsControlPressed expects one control number, 0 to 27".to_string())),
+            };
+            let held = !self.in_menu() && self.input.control_played(control);
+            return Some(Ok(XVal::Num(f64::from(u8::from(held)))));
+        }
         // Whether the actor lies knocked down or knocked out, from its fall until it is up
         // again, or is dead: `GetIsRagdolled` as scripts have it.
         if name == "getisragdolled" {

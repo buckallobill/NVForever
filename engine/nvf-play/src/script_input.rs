@@ -93,9 +93,13 @@ pub fn admitted_virtual_controls(input: &ControlInput) -> std::collections::BTre
     GAME_CONTROLS[..GAME_INI_CONTROLS].iter().enumerate().filter_map(|(i,(c,_,_))|
         (matches!(c,Control::Forward|Control::Back|Control::SlideLeft|Control::SlideRight) && input.touch_movement_pressed(*c)).then_some(i as u8)).collect()
 }
-fn publish_virtual_controls(input: ControlInput, mut script: Option<ResMut<crate::script::ScriptState>>) {
+fn publish_virtual_controls(input: ControlInput, play: Option<Res<State<crate::PlayState>>>, mut script: Option<ResMut<crate::script::ScriptState>>) {
     if let Some(rt)=script.as_deref_mut().and_then(|s|s.rt.as_mut()) {
         rt.game.input.virtual_controls=admitted_virtual_controls(&input);
+        // As a code mod's own actions (`codemod_p2b::snapshot_dynamic_input`): nothing is held
+        // while a menu, a text field or a tool has the input.
+        let playing = play.is_none_or(|s| *s.get() == crate::PlayState::Playing) && !input.suppressed();
+        rt.game.input.played_controls = rt.game.input.event_controls.map(|held| if playing { held } else { 0 });
     }
 }
 
@@ -1140,6 +1144,53 @@ mod pad_trigger_event_tests {
         page_app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.tick();
         assert_eq!((count(&page_app, "_rtDown"), count(&page_app, "_pageRt")), (1.0, 1.0));
         assert!(!page_app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.menu_open(menus::START));
+    }
+
+    /// What code mods read of Run and Crouch: the player's own bindings, on the keyboard and on
+    /// a controller, and nothing while a menu or a text field has the input.
+    #[test]
+    fn code_mods_read_run_and_crouch_as_bound_and_only_while_playing() {
+        use crate::pad::{binding::PadBinding, PadInput};
+        let mut app = setup_app(false);
+        app.add_systems(PreUpdate, publish_virtual_controls.after(script_input))
+            .insert_resource(State::new(crate::PlayState::Playing))
+            .init_resource::<crate::bindings::KeyboardCapture>();
+        let (crouch, run) = (8, 9);
+        assert_eq!((GAME_CONTROLS[crouch].0, GAME_CONTROLS[run].0), (Control::CrouchSneak, Control::Run));
+        let held = |app: &mut App| {
+            app.update();
+            let state = app.world().resource::<ScriptState>();
+            let input = &state.rt.as_ref().unwrap().game.input;
+            (input.control_played(crouch), input.control_played(run))
+        };
+        {
+            let mut b = app.world_mut().resource_mut::<Bindings>();
+            b.device = InputDevice::KeyboardMouse;
+            b.automatic_input_switching = false;
+            b.set(Control::Run, Binding { key: Some(KeyCode::KeyK), mouse: None });
+        }
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ShiftLeft);
+        assert_eq!(held(&mut app), (false, false), "no longer Run's key");
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyK);
+        assert_eq!(held(&mut app), (false, true));
+        app.world_mut().resource_mut::<crate::bindings::KeyboardCapture>().0 = true;
+        assert_eq!(held(&mut app), (false, false), "typing");
+        app.world_mut().resource_mut::<crate::bindings::KeyboardCapture>().0 = false;
+        app.insert_resource(State::new(crate::PlayState::Menu));
+        assert_eq!(held(&mut app), (false, false), "in a menu");
+        app.insert_resource(State::new(crate::PlayState::Playing));
+        assert_eq!(held(&mut app), (false, true));
+
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().release_all();
+        {
+            let mut b = app.world_mut().resource_mut::<Bindings>();
+            b.device = InputDevice::Controller;
+            b.set_pad_binding(Control::CrouchSneak, Some(PadBinding::Press(PadInput::Button(GamepadButton::West))));
+        }
+        let pad = app.world_mut().spawn(Gamepad::default()).id();
+        assert_eq!(held(&mut app), (false, false));
+        app.world_mut().get_mut::<Gamepad>(pad).unwrap().digital_mut().press(GamepadButton::West);
+        assert_eq!(held(&mut app), (true, false));
     }
 
     /// #9216: the Pip-Boy's LT pages it; scripts see no Aim (Block, control 6) and no LT
