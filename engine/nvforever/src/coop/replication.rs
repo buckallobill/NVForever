@@ -2016,6 +2016,8 @@ fn apply(sim: &mut nvf_play::sim::SimState, slow: &mut HashMap<u32, Slow>, c: &C
             // was dropped (its condition and mods), not a new one.
             let extra = extra_of(data);
             if let Some((had, had_extra)) = w.peek(rf).map(|s| (s.count, s.extra)) {
+                // The host updates the unit, but only this guest knows its story mark.
+                let extra = fnv_sim::inventory::Extra { story_gift: had_extra.story_gift, ..extra };
                 let Ok(st) = w.get(rf) else { return false };
                 st.count = *count;
                 st.extra = extra;
@@ -2382,6 +2384,11 @@ fn guest_made(r: &mut Repl, sim: &mut nvf_play::sim::SimState, lf: FormId, hf: F
             n.extra = s.extra;
             n.player_drop = true;
         }
+    } else if s.extra.story_gift != 0 && sim.world.peek(hf).is_some_and(|n| n.player_drop && n.base == s.base) {
+        // The host's item state can arrive before its acknowledgement.
+        if let Ok(n) = sim.world.get(hf) {
+            n.extra.story_gift = s.extra.story_gift;
+        }
     }
     r.shared.insert(hf.0, (s.base.0, s.count));
     r.host_items.insert(hf.0);
@@ -2409,7 +2416,7 @@ fn guest_refused(r: &mut Repl, sim: &mut nvf_play::sim::SimState, reference: u32
         // Not held (its units went back after the 30 s, or its own drop taken back
         // before the host made it): exactly the units the refusal names come out,
         // none if there are none.
-        let back = give_back(sim, FormId(base), count, data);
+        let back = give_back(sim, FormId(reference), FormId(base), count, data);
         info!("replication: another player took {} {reference:#010X} first: {back} of {count} given back", sim.name(FormId(base)).as_deref().unwrap_or("?"));
     }
 }
@@ -2418,9 +2425,14 @@ fn guest_refused(r: &mut Repl, sim: &mut nvf_play::sim::SimState, reference: u32
 /// first: `count` of `base` with exactly `data`'s condition, mods, magazine and owner, not
 /// whichever of the same item come first (a damaged weapon's refusal must not take a sound one).
 /// Returns how many went.
-fn give_back(sim: &mut nvf_play::sim::SimState, base: FormId, count: i32, data: &ItemData) -> i32 {
-    // Exactly the units named (condition, mods, magazine and owner), as a held pickup comes out.
-    hold_pickup(sim, base, &extra_of(data), count, 0.0).map_or(0, |h| h.count)
+fn give_back(sim: &mut nvf_play::sim::SimState, reference: FormId, base: FormId, count: i32, data: &ItemData) -> i32 {
+    // A timed-out pickup went back with its local mark. A late refusal must
+    // not take an identical unmarked weapon in its place.
+    let mut extra = extra_of(data);
+    if let Some(s) = sim.world.peek(reference).filter(|s| s.base == base) {
+        extra.story_gift = s.extra.story_gift;
+    }
+    hold_pickup(sim, base, &extra, count, 0.0).map_or(0, |h| h.count)
 }
 
 /// A guest: its own drops that came to rest go to the host, and its pickups of the
@@ -4129,12 +4141,12 @@ mod tests {
         let sound = fnv_sim::inventory::Extra::default();
         g.world.add_item_extra(FormId::PLAYER_REF, FormId(GUN), 1, sound).unwrap();
         g.world.add_item_extra(FormId::PLAYER_REF, FormId(GUN), 1, worn_gun()).unwrap();
-        let back = give_back(&mut g, FormId(GUN), 1, &data_of(&worn_gun()));
+        let back = give_back(&mut g, FormId::FIRST_DYNAMIC, FormId(GUN), 1, &data_of(&worn_gun()));
         assert_eq!(back, 1);
         let left: Vec<_> = g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).unwrap().groups().collect();
         assert_eq!(left, vec![(FormId(GUN), sound, 1)], "the sound one stays");
         // Nothing of those units left: nothing taken.
-        assert_eq!(give_back(&mut g, FormId(GUN), 1, &data_of(&worn_gun())), 0);
+        assert_eq!(give_back(&mut g, FormId::FIRST_DYNAMIC, FormId(GUN), 1, &data_of(&worn_gun())), 0);
         assert_eq!(g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).unwrap().count(FormId(GUN)), 1);
     }
 
@@ -4203,10 +4215,10 @@ mod tests {
         let mut g = gun_world();
         let other = fnv_sim::inventory::Extra { owner: None, magazine: Some(2), ..worn_gun() };
         g.world.add_item_extra(FormId::PLAYER_REF, FormId(GUN), 1, other).unwrap();
-        assert_eq!(give_back(&mut g, FormId(GUN), 1, &data_of(&worn_gun())), 0, "none of the named units: nothing goes");
+        assert_eq!(give_back(&mut g, FormId::FIRST_DYNAMIC, FormId(GUN), 1, &data_of(&worn_gun())), 0, "none of the named units: nothing goes");
         assert_eq!(gun_groups(&g), vec![(other, 1)]);
         g.world.add_item_extra(FormId::PLAYER_REF, FormId(GUN), 1, worn_gun()).unwrap();
-        assert_eq!(give_back(&mut g, FormId(GUN), 1, &data_of(&worn_gun())), 1);
+        assert_eq!(give_back(&mut g, FormId::FIRST_DYNAMIC, FormId(GUN), 1, &data_of(&worn_gun())), 1);
         assert_eq!(gun_groups(&g), vec![(other, 1)]);
     }
 
@@ -4409,6 +4421,46 @@ mod tests {
 
     fn answer(host: &mut nvf_play::sim::SimState, hc: &mut checks::HostChecks, reference: FormId, reach: checks::Verdict) -> Take {
         decide_take(host, hc, false, reference.0, reach)
+    }
+
+    #[test]
+    fn the_guests_own_drop_keeps_its_story_mark_through_host_updates_and_pickup() {
+        for state_first in [false, true] {
+            let gift = Extra { story_gift: 7, ..worn_gun() };
+            let (mut guest, mut host) = (carrying(&[(gift, 1)]), gun_world());
+            guest.world.number_created_from(GUEST_CREATED);
+            let local = drop_by_hand(&mut guest, 1, &gift);
+            let made = guest_drop_to_host(&guest, &mut host, local);
+            assert_eq!(host.world.peek(made).unwrap().extra, worn_gun());
+            let mut r = Repl::default();
+            if state_first {
+                host_shows_to(&host, made, &mut guest);
+                assert_eq!(guest.world.peek(made).unwrap().extra.story_gift, 0);
+            }
+            assert!(guest_made(&mut r, &mut guest, local, made, &mut Vec::new()));
+            let (mut queue, world) = (bevy::ecs::world::CommandQueue::default(), bevy::ecs::world::World::default());
+            let mut commands = Commands::new(&mut queue, &world);
+            let changed = Extra { magazine: Some(2), ..gift };
+            let heard = Change { reference: made.0, value: Value::Item { base: GUN, count: 1, cell: 0, pos: [0.0; 3], rot: [0.0; 3], data: data_of(&changed) } };
+            assert!(apply_heard(&mut guest, &mut r, &heard, None, &mut commands));
+            assert!(!apply_heard(&mut guest, &mut r, &heard, None, &mut commands));
+            let held = guest_grabs(&mut guest, made);
+            assert_eq!(settle_pickup(&mut guest, held, true), 1);
+            assert_eq!(gun_groups(&guest), [(changed, 1)]);
+        }
+    }
+
+    #[test]
+    fn a_late_refusal_of_a_gift_leaves_an_identical_personal_weapon() {
+        let gift = Extra { story_gift: u32::MAX, ..worn_gun() };
+        let mut guest = carrying(&[(gift, 1)]);
+        let dropped = drop_by_hand(&mut guest, 1, &gift);
+        let held = guest_grabs(&mut guest, dropped);
+        // The wait expired and the guest also has its own matching rifle.
+        assert_eq!(settle_pickup(&mut guest, held, true), 1);
+        guest.world.add_item_extra(FormId::PLAYER_REF, FormId(GUN), 1, worn_gun()).unwrap();
+        guest_refused(&mut Repl::default(), &mut guest, dropped.0, GUN, 1, &data_of(&gift));
+        assert_eq!(gun_groups(&guest), [(worn_gun(), 1)]);
     }
 
     #[test]

@@ -6,6 +6,8 @@
 use super::*;
 use crate::script_draw::tests::{play_over, record, sub, top};
 use fnv_game::coop_rewards::Gift;
+use fnv_game::functions::{items, Args, Ctx};
+use fnv_script::vm::{ArgValue, Value};
 use fnv_sim::inventory::Extra;
 use fnv_sim::FormId;
 
@@ -97,12 +99,13 @@ fn told(world: &mut World) -> Vec<String> {
     world.resource_mut::<crate::corner_messages::CornerMessages>().take_announced().into_iter().map(|(t, _, _)| t).collect()
 }
 
+fn script_ctx(on: FormId) -> Ctx {
+    Ctx { unit: "test".into(), opcode: 0, on: Some(on), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false }
+}
+
 fn script_gift(g: &mut fnv_game::Game, health: f64) {
-    use fnv_game::functions::{items, Args, Ctx};
-    use fnv_script::vm::{ArgValue, Value};
-    let ctx = Ctx { unit: "test".into(), opcode: 0, on: Some(ME), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
     let args = [ArgValue::Value(Value::Ref(RIFLE.0)), ArgValue::Value(Value::Num(1.0)), ArgValue::Value(Value::Num(health))];
-    items::add_item_health_percent(g, &ctx, &Args(&args)).unwrap();
+    items::add_item_health_percent(g, &script_ctx(ME), &Args(&args)).unwrap();
 }
 
 /// The story's plain rifle was put away in the host's world. Taking the gift back must not
@@ -243,6 +246,107 @@ fn only_the_unclaimed_weapon_leaves_even_after_the_guest_spends_its_original() {
     });
     let path = save(&mut world, "claimed");
     assert_eq!(carried(&mut run(&dir, Some(&path))), [(RIFLE, Extra::default(), 1)]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_scripted_drop_resets_condition_but_the_gift_still_leaves_after_pickup() {
+    let dir = std::env::temp_dir().join(format!("nvf-fresh-drop-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut world = run(&dir, None);
+    join(&mut world);
+    on_game(&mut world, |g| {
+        script_gift(g, 0.5);
+        let dropped = g.world.drop_item_fresh(ME, RIFLE, 1).unwrap()[0];
+        assert_eq!(g.world.peek(dropped).unwrap().extra.condition, None);
+        g.world.activate(ME, dropped).unwrap();
+    });
+    assert_eq!(carried(&mut world).len(), 1);
+    let path = save(&mut world, "picked-up");
+    assert!(carried(&mut run(&dir, Some(&path))).is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn refitted_hand_out(g: &mut fnv_game::Game) -> Extra {
+    let gift = Gift { batch: 1, item: RIFLE, count: 1, quest: Some(QUEST), stage: Some(10) };
+    assert_eq!(g.take_coop_gift(&gift, &mut None), Ok(1));
+    let inv = g.world.inventory_mut(ME).unwrap();
+    let unit = inv.groups().next().unwrap().1;
+    assert!(inv.set_mods_one(RIFLE, unit, 4));
+    assert!(inv.set_condition_one(RIFLE, Extra { mods: 4, ..unit }, 0.5));
+    Extra { mods: 4, condition: Some(0.5), ..Extra::default() }
+}
+
+#[test]
+fn a_confiscated_hand_out_comes_back_only_in_saves_that_claim_its_stage() {
+    let dir = std::env::temp_dir().join(format!("nvf-confiscated-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut world = run(&dir, None);
+    join(&mut world);
+    let rifle = on_game(&mut world, |g| {
+        let rifle = refitted_hand_out(g);
+        let args = [ArgValue::Value(Value::Ref(RIFLE.0)), ArgValue::Value(Value::Num(1.0))];
+        items::remove_item(g, &script_ctx(ME), &Args(&args)).unwrap();
+        rifle
+    });
+    assert!(carried(&mut world).is_empty());
+    let before = save(&mut world, "unclaimed");
+    on_game(&mut world, |g| assert!(g.player.claims.done.entry(QUEST).or_default().insert(10)));
+    let after = save(&mut world, "claimed");
+    assert!(carried(&mut world).is_empty());
+    assert!(told(&mut world).is_empty());
+    assert!(carried(&mut run(&dir, Some(&before))).is_empty());
+    assert_eq!(carried(&mut run(&dir, Some(&after))), [(RIFLE, rifle, 1)]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn returning_an_earned_hand_out_cancels_the_refund_and_selling_it_gets_none() {
+    let dir = std::env::temp_dir().join(format!("nvf-returned-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut world = run(&dir, None);
+    join(&mut world);
+    let (rifle, stash) = on_game(&mut world, |g| {
+        let rifle = refitted_hand_out(g);
+        g.player.claims.done.entry(QUEST).or_default().insert(10);
+        let stash = g.world.place(CRATE, None, [0.0; 3], [0.0; 3], 1).unwrap();
+        items::remove_all_items(g, &script_ctx(ME), &Args(&[ArgValue::Value(Value::Ref(stash.0))])).unwrap();
+        (rifle, stash)
+    });
+    assert!(carried(&mut world).is_empty());
+    let held = save(&mut world, "held");
+    assert_eq!(carried(&mut run(&dir, Some(&held))), [(RIFLE, rifle, 1)]);
+    on_game(&mut world, |g| {
+        items::remove_all_items(g, &script_ctx(stash), &Args(&[ArgValue::Value(Value::Ref(ME.0))])).unwrap();
+    });
+    let returned = save(&mut world, "returned");
+    assert_eq!(carried(&mut run(&dir, Some(&returned))), [(RIFLE, rifle, 1)]);
+    on_game(&mut world, |g| {
+        let shop = g.world.place(SHOP, None, [0.0; 3], [0.0; 3], 1).unwrap();
+        assert_eq!(g.world.transfer_at(ME, shop, RIFLE, 1, fnv_sim::inventory::Pick::row(rifle.condition, rifle.mods)), Ok(1));
+    });
+    let sold = save(&mut world, "sold");
+    assert!(carried(&mut run(&dir, Some(&sold))).is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_checkpoint_holds_the_earned_hand_out_without_a_second_copy_in_the_save() {
+    let dir = std::env::temp_dir().join(format!("nvf-checked-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut world = run(&dir, None);
+    join(&mut world);
+    let rifle = on_game(&mut world, |g| {
+        let rifle = refitted_hand_out(g);
+        g.player.claims.done.entry(QUEST).or_default().insert(10);
+        items::remove_all_typed_items(g, &script_ctx(ME), &Args(&[ArgValue::Value(Value::Ref(CRATE.0))])).unwrap();
+        rifle
+    });
+    let path = save(&mut world, "checked");
+    let mut loaded = run(&dir, Some(&path));
+    assert!(carried(&mut loaded).is_empty());
+    assert_eq!(on_game(&mut loaded, |g| g.coop_check_out(CRATE)), 1);
+    assert_eq!(carried(&mut loaded), [(RIFLE, rifle, 1)]);
     let _ = std::fs::remove_dir_all(dir);
 }
 

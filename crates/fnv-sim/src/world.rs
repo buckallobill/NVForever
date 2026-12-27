@@ -2010,7 +2010,7 @@ impl<'a> World<'a> {
         self.drop_item_at(from, item, count, Pick::ANY)
     }
 
-    /// As [`World::drop_item`], the dropped references keeping only their owner: DropMe
+    /// As [`World::drop_item`], keeping the owner and any visit-local story mark: DropMe
     /// "does not preserve the health, charges, or script variables" [documented: GECK
     /// wiki DropMe].
     pub fn drop_item_fresh(&mut self, from: FormId, item: FormId, count: i32) -> Result<Vec<FormId>, SimError> {
@@ -2019,7 +2019,7 @@ impl<'a> World<'a> {
         }
         let groups = unequipped(self.inventory(from)?.take_at(item, count, Pick::ANY));
         self.prune_equip_locks(from);
-        let groups = groups.into_iter().map(|(e, n)| (Extra { owner: e.owner, ..Extra::default() }, n)).collect();
+        let groups = groups.into_iter().map(|(e, n)| (Extra { owner: e.owner, story_gift: e.story_gift, ..Extra::default() }, n)).collect();
         self.drop_groups(from, item, groups, Placing::Ahead)
     }
 

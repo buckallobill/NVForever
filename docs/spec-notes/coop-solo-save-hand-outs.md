@@ -26,8 +26,14 @@ NVForever's own design: the original has one player [design]. Companion to
    A weapon carries a mark for this visit from the time the story gives it. Fitting a mod,
    wear and equipping keep the mark. Only matching units can pay for that gift, even if a
    different weapon looks identical. When the two are identical, spend the gift first.
-   A spent gift costs nothing more. Each hand-out has
-   its own mark so a later claim can keep just that stage's weapon. Marks stay out of
-   files and network messages. Other items still use the closest match (#9521) [design].
+   A spent gift costs nothing more. Ordinary gear has mark zero, local script gifts
+   use `u32::MAX` and hand-outs are numbered from one. A later claim can keep just
+   that stage's weapons. If a counted script takes an earned hand-out, the save
+   restores it with its mods and condition until the script returns it. A sale,
+   a deposit at a saved checkpoint or the loss of an unearned weapon earns no refund.
+   A scripted drop that resets the weapon's condition keeps its mark. A host update
+   of the guest's own drop keeps that local mark, including for a late pickup refusal.
+   Marks stay out of files and network messages. Other items still use the closest
+   match (#9521) [design].
 6. **The guest is told** which items a save left out, once per item and visit
    (coop-shared-progress.md §4.1) [design].

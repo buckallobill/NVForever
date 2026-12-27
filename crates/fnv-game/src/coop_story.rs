@@ -101,14 +101,20 @@ impl Undone {
     }
 }
 
-/// The player's items without marked gifts, by base form and extra data (not equipped).
+/// Include numbered hand-outs until the save knows which stages were earned.
+/// Local script gifts are already counted and never earn a refund.
 pub fn player_groups(g: &Game) -> Vec<(FormId, Extra, i32)> {
     let mut out: Vec<(FormId, Extra, i32)> = Vec::new();
     if let Some(inv) = g.world.peek(FormId::PLAYER_REF).and_then(|r| r.inventory.as_ref()) {
-        // A marked gift is already accounted for. Moving or refitting it cannot
-        // turn it into something the story took from the guest and must repay.
-        for (item, extra, n) in inv.groups().filter(|(_, e, _)| e.story_gift == 0) {
+        for (item, extra, n) in inv.groups().filter(|(_, e, _)| e.story_gift != u32::MAX) {
             add_group(&mut out, item, Extra { equipped: false, ..extra }, n);
+        }
+    }
+    // The guest's checkpoint goes into the save too. Checking a hand-out in
+    // or out must not also give it back or take it away in the inventory.
+    for &(item, n, extra) in g.coop_checked.values().flatten() {
+        if !matches!(extra.story_gift, 0 | u32::MAX) {
+            add_group(&mut out, item, extra, n);
         }
     }
     out
@@ -145,6 +151,13 @@ impl CoopStory {
     pub fn with_hand_outs_settled(&self, earned: impl Fn(&HandOut) -> bool) -> CoopStory {
         let mut s = self.clone();
         s.hand_outs.clear();
+        // A script can owe a numbered weapon back only for an earned stage.
+        // Clear its other changes before adding any take-backs: a leveled list
+        // can give the same weapon several times under one mark.
+        s.items.retain(|&(item, e, n)| {
+            matches!(e.story_gift, 0 | u32::MAX)
+                || (n < 0 && self.hand_outs.iter().any(|h| h.item == item && h.kind == HandOutKind::Weapon(e.story_gift) && earned(h)))
+        });
         for h in &self.hand_outs {
             if earned(h) {
                 continue;
@@ -361,6 +374,24 @@ mod tests {
         s.record_spell(FormId(0x40), true);
         s.record_spell(FormId(0x40), false);
         assert!(s.spells.is_empty());
+    }
+
+    #[test]
+    fn repeated_weapon_entries_in_one_hand_out_keep_the_full_take_back() {
+        let item = FormId(0x10);
+        let h = HandOut { item, count: 1, kind: HandOutKind::Weapon(1), quest: Some(FormId(0x20)), stage: Some(10) };
+        let mut story = CoopStory::default();
+        story.record_hand_out(h);
+        story.record_hand_out(h);
+        let gift = Extra { story_gift: 1, ..Extra::default() };
+        let worn = Extra { condition: Some(0.5), ..gift };
+        story.record_items(&[(item, worn, 1)], &[]);
+        assert_eq!(story.with_hand_outs_settled(|_| false).items, [(item, gift, 2)]);
+        assert_eq!(story.with_hand_outs_settled(|_| true).items, [(item, worn, -1)]);
+        // The script returns both, including one the guest put away by hand.
+        story.record_items(&[], &[(item, worn, 1), (item, gift, 1)]);
+        assert!(story.with_hand_outs_settled(|_| true).items.is_empty());
+        assert_eq!(story.with_hand_outs_settled(|_| false).items, [(item, gift, 2)]);
     }
 
     #[test]
