@@ -372,17 +372,26 @@ impl CoopGuards {
     /// break keeps the block down for `CombatTuning::guard_break` seconds, as the host's own
     /// player's is [design: the same rule for every player].
     pub fn meet(&mut self, tuning: &CombatTuning, target: FormId, dir: [f32; 3], dealt: f32, power: bool, time: f32) -> Option<(f32, bool)> {
-        let facing = *self.guests.get(&target)?;
-        if time < self.down_until.get(&target).copied().unwrap_or(0.0) || !damage::from_front(facing, dir) {
+        if !self.faces(target, dir, time) {
             return None;
         }
         let (left, broken) = damage::against_block(tuning, dealt, power);
+        self.record(tuning, target, broken, time);
+        Some((left, broken))
+    }
+
+    fn faces(&self, target: FormId, dir: [f32; 3], time: f32) -> bool {
+        self.guests.get(&target).is_some_and(|&facing| {
+            time >= self.down_until.get(&target).copied().unwrap_or(0.0) && damage::from_front(facing, dir)
+        })
+    }
+
+    fn record(&mut self, tuning: &CombatTuning, target: FormId, broken: bool, time: f32) {
         if broken {
             self.down_until.insert(target, time + tuning.guard_break);
         } else {
             self.blocked.push(target);
         }
-        Some((left, broken))
     }
 }
 
@@ -1248,6 +1257,37 @@ pub(crate) fn queue_driver_knock(feedback: &mut HitFeedback, actor: FormId, knoc
     let list = feedback.remote_bike_knocks.entry((actor.0, generation)).or_default();
     if list.len() >= crate::codemod_ride::RIDE_KNOCKS_KEPT { list.remove(0); }
     list.push(knock);
+}
+
+/// Did this swing reach this driver? A cancelled hit appends no relay, even
+/// if an earlier swing against the same actor is still waiting to be sent.
+fn host_driver_melee(
+    stats: &CombatStats, first: usize, feedback: &mut HitFeedback, target: FormId,
+    dir: V3, power_attack: bool, blocked: bool,
+) -> bool {
+    if stats.coop_friendly_fire_off || stats.relay.is_some() || target == FormId::PLAYER_REF
+        || !feedback.remote_bike_drivers.contains_key(&target.0)
+    {
+        return false;
+    }
+    let Some((Some(FormId::PLAYER_REF), hit)) = stats.coop_hits.get(first) else { return false };
+    if hit.target != target || !hit.dealt.is_finite() || hit.dealt < 0.0 {
+        return false;
+    }
+    if blocked {
+        return true;
+    }
+    let force = hit.dealt * if power_attack { POWER_PUSH } else { 1.0 };
+    if !force.is_finite() || force <= 0.0 {
+        return false;
+    }
+    // As a blow on the host's own player: too weak a one is dropped here, whatever
+    // the mod's limits.
+    queue_driver_knock(feedback, target, crate::codemod_ride::RideKnock {
+        kind: crate::codemod_ride::KnockKind::Melee, dir, force,
+        heavy: power_attack, knockdown: false, power_attack, blast: None,
+    });
+    true
 }
 
 /// Called for a mounted driver only. A formula blast is eligible even when the
@@ -7637,23 +7677,41 @@ fn melee(
             log_hit_perks(FormId::PLAYER_REF, Some(target), &ap, &tp, &d);
             // A person blocking it from the front stops part of it (combat-ai.md §14.3); a
             // power attack breaks through and staggers it (combat-rules.md §12).
-            let mut guard_broken = false;
-            let mut blocked = false;
-            if c.guarding.get(&target).is_some_and(|f| damage::from_front(*f, player.look_dir())) {
-                let before = d.dealt;
-                (d.dealt, guard_broken) = damage::against_block(&c.tuning, before, power.is_some());
+            let guest_driver = feedback.remote_bike_drivers.contains_key(&target.0)
+                && stats.relay.is_none() && !stats.coop_friendly_fire_off
+                && script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| {
+                    rt.codemods.is_some() && !rt.game.coop_no_friendly_fire && rt.game.is_coop_actor(target)
+                });
+            // Preview the guard before damage. Commit a driver's block or break
+            // only when the pre-damage hook lets this particular blow through.
+            let guarded = if guest_driver {
+                c.coop_guards.faces(target, player.look_dir(), c.time)
+            } else {
+                c.guarding.get(&target).is_some_and(|f| damage::from_front(*f, player.look_dir()))
+            };
+            let before = d.dealt;
+            let (left, guard_broken) = if guarded {
+                damage::against_block(&c.tuning, before, power.is_some())
+            } else {
+                (before, false)
+            };
+            d.dealt = left;
+            let blocked = guarded && !guard_broken;
+            let mut report_guard = |c: &mut Combat, stats: &mut CombatStats, sim: &SimState| {
                 if guard_broken {
                     stats.blocks_broken += 1;
                     info!("combat: the player's power attack breaks {target}'s block ({before:.1}, all dealt)");
                 } else {
-                    blocked = true;
                     stats.blows_blocked += 1;
                     info!("combat: {target} blocks the player's blow: {:.1} of {before:.1} stopped", before - d.dealt);
                     c.blocked_blows.push(BlockedBlow { attacker: FormId::PLAYER_REF, blocker: target, damage: before, dealt: d.dealt });
-                    if let Some(b) = block_sound(c, &sim, sfx.as_deref(), target) {
+                    if let Some(b) = block_sound(c, sim, sfx.as_deref(), target) {
                         sounds.write(b);
                     }
                 }
+            };
+            if guarded && !guest_driver {
+                report_guard(c, &mut stats, &sim);
             }
             let agility = actor_av(script.as_deref_mut(), &mut sim, target, fnv_game::actor_values::AGILITY).unwrap_or(5.0);
             let push = damage::knockback_force(&c.rules, d.dealt, agility);
@@ -7703,8 +7761,16 @@ fn melee(
             // A co-op guest's power attack goes to the host with the blow: the host's NPC's block
             // does not stop it (`remote_hits`).
             stats.relay_power = stats.relay.is_some() && power.is_some();
+            let first = stats.coop_hits.len();
             let r = apply_hit_in_vats(script.as_deref_mut(), &mut sim, target, dealt, info, &mut stats, &mut feedback, hud.as_deref_mut(), &mut messages, &items, guard_broken, crit_effect(c, Some(id)), vats_mark.is_some(), Some(&phys));
             stats.relay_power = false;
+            if guest_driver {
+                let landed = host_driver_melee(&stats, first, &mut feedback, target, player.look_dir(), power.is_some(), blocked);
+                if landed && guarded {
+                    c.coop_guards.record(&c.tuning, target, guard_broken, c.time);
+                    report_guard(c, &mut stats, &sim);
+                }
+            }
             armour_lines(script.as_deref_mut(), Some(FormId::PLAYER_REF), target, &d, c.tuning.dt_floor);
             spread_hit_areas(script.as_deref_mut(), &mut sim, &mut stats, target, &items, info.attacker);
             if r.as_ref().is_some_and(|r| !r.died && !r.immune && !r.knocked_out) {
@@ -10070,6 +10136,41 @@ mod tests {
         assert_eq!(knocks.len(), 1);
         assert_eq!(knocks[0].blast, Some((85.0, 38.0)));
         assert!(!knocks[0].knocks_off() && feedback.ride_knocks.is_empty());
+    }
+
+    #[test]
+    fn host_melee_uses_only_this_swings_relay_and_driver() {
+        let mut f = HitFeedback::default();
+        let driver = FormId(42);
+        f.remote_bike_drivers.insert(driver.0, 7);
+        let mut stats = CombatStats::default();
+        let dir = [1., 0., 0.];
+        let relay = |target, dealt| (Some(FormId::PLAYER_REF), RelayedHit::of(target, dealt, &HitInfo::default(), false, None));
+        stats.coop_hits.push(relay(driver, 30.));
+        stats.coop_friendly_fire_off = true;
+        assert!(!host_driver_melee(&stats, 0, &mut f, driver, dir, false, false));
+        stats.coop_friendly_fire_off = false;
+        assert!(!host_driver_melee(&stats, 0, &mut f, FormId::PLAYER_REF, dir, true, false));
+        assert!(!host_driver_melee(&stats, 0, &mut f, FormId(43), dir, true, false));
+        assert!(host_driver_melee(&stats, 0, &mut f, driver, dir, false, true));
+        // Cancelled power attack following a block must not open the guard.
+        assert!(!host_driver_melee(&stats, 1, &mut f, driver, dir, true, false));
+        stats.coop_hits.push(relay(FormId(43), 30.));
+        assert!(!host_driver_melee(&stats, 1, &mut f, driver, dir, true, false));
+        stats.coop_hits.push(relay(driver, 0.));
+        assert!(!host_driver_melee(&stats, 2, &mut f, driver, dir, true, false));
+        assert!(f.remote_bike_knocks.is_empty() && f.ride_knocks.is_empty());
+        stats.coop_hits.push(relay(driver, 30.));
+        assert!(host_driver_melee(&stats, 3, &mut f, driver, dir, false, false));
+        stats.coop_hits.push(relay(driver, 5.));
+        assert!(host_driver_melee(&stats, 4, &mut f, driver, dir, true, false));
+        stats.coop_hits.push(relay(driver, 10.));
+        assert!(host_driver_melee(&stats, 5, &mut f, driver, dir, false, false));
+        let q = &f.remote_bike_knocks[&(42, 7)];
+        assert_eq!(q.len(), 2, "the weak blow landed and throws nobody");
+        assert_eq!((q[0].dir, q[0].force, q[0].heavy), (dir, 30., false));
+        assert!(q[1].power_attack && q[1].heavy);
+        assert_eq!(q[1].force, 5. * POWER_PUSH);
     }
 
     /// A blast throws whom it kills away and up, harder the nearer, and never slower than its knockdown.
