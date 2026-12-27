@@ -476,6 +476,18 @@ surface's offset along the normal. Upstream fades both sides over `depth_fade_fa
 a body lying over a ground decal was painted with it. The game sets 3 units on world
 decals. Not upstream; keep it on an upgrade.
 
+Decal cut (#10155), marked `NVForever decal cut` in `src/decal/forward.rs` and
+`forward.wesl`: `get_forward_decal_info` carries the depth prepass's surface onto the
+decal's square and gives no strength outside UV 0..1 or where nothing is drawn. Upstream
+moves the UV on without an end, by a step that is right only for a decal not turned (it
+takes one turned vector as the scale of both axes), so a decal showed again, by the
+texture's repeat, on far surfaces near its plane; it also moved `world_position` towards the
+camera when the surface is behind the decal, which lit it from the wrong place.
+`ForwardDecalMaterialExt::facing_limit` (`false` by default, as upstream) also fades the
+decal out on surfaces 60 to 75 degrees from its plane, by the screen derivatives of the
+surface's place; the game sets it on world decals and the code mods' decals. Test:
+nvf-shader-tests `decal_cut.rs`. Not upstream; keep it on an upgrade.
+
 Both FSR changes are already in Bevy's `main`, written almost the same way: bevyengine/bevy#26235
 (transmission, merged 2026-10-26) and bevyengine/bevy#26236 (cluster lookup, merged
 2026-10-20). Neither is in a release yet; 0.20.1 is the latest. Drop those two with the first
