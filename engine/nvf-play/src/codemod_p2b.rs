@@ -2914,7 +2914,7 @@ impl Plugin for CodemodPhase2bPlugin {
                 Update,
                 (
                     observe_weapon_fire.run_if(crate::codemods::host_active_or_standalone),
-                    clear_consumed_controls.run_if(crate::codemods::host_active_or_standalone.or(crate::tiles::has_mod_prompt)),
+                    clear_consumed_controls.run_if(crate::codemods::host_active_or_standalone.or_else(crate::tiles::has_mod_prompt)),
                 )
                     .after(PlaySet::Activation)
                     .before(PlaySet::Scripts),

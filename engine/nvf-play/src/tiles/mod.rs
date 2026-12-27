@@ -318,6 +318,7 @@ struct HudTiles<'w> {
     driven: Option<Res<'w, crate::player::ViewDriven>>,
     wheel: Option<Res<'w, crate::weapon_wheel::WeaponWheel>>,
     creator: Option<Res<'w, crate::creator::CreatorMenu>>,
+    aim: crate::reticle::AimView<'w>,
     zoom: Option<Res<'w, crate::aim_zoom::AimZoom>>,
     sights: Option<Res<'w, crate::aim_zoom::TrueSights>>,
     scope: Option<Res<'w, crate::aim_zoom::Scope>>,
