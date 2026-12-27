@@ -121,7 +121,10 @@ pub(crate) fn drive(
             let (entity, pose) = state
                 .remote
                 .entry(spec.mount)
-                .or_insert_with(|| (commands.spawn((target, Visibility::Inherited)).id(), target));
+                .or_insert_with(|| {
+                    let root = commands.spawn((target, Visibility::Inherited, crate::shadow_rate::ShadowMotion::default())).id();
+                    (root, target)
+                });
             if active.insert(spec.mount) && *pose != target {
                 let t = 1. - (-30. * time.delta_secs()).exp();
                 pose.translation = pose.translation.lerp(target.translation, t);
