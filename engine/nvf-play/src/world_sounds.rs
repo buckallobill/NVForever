@@ -715,6 +715,7 @@ fn objects(
     mut ui: MessageReader<crate::ui_sounds::UiSound>,
     (mut out, mut by_actors): (MessageWriter<PlaySound>, MessageWriter<ActorSound>),
     mut script_sounds: ResMut<crate::sfx::ScriptSounds>,
+    shared: Option<ResMut<crate::coop_vehicles::CoopVehicles>>,
 ) {
     let ws = &mut *ws;
     let sfx = sfx.as_deref();
@@ -777,6 +778,14 @@ fn objects(
     // at the listener [hypothesis: the same sounds as in the world].
     let now_carried: Option<BTreeMap<FormId, i32>> =
         in_container.then(|| sim.world.peek(FormId::PLAYER_REF).and_then(|p| p.inventory.as_ref()).map(|i| i.iter().collect()).unwrap_or_default());
+    // A guest's take from the host's trunk leaves the inventory again until the host answers,
+    // and then comes back: one take, one sound.
+    let unheard = shared.map(|mut s| s.bypass_change_detection().take_unheard()).unwrap_or_default();
+    if let Some(before) = ws.carried.as_mut() {
+        for (item, d) in unheard {
+            *before.entry(FormId(item)).or_insert(0) += d;
+        }
+    }
     if let (Some(before), Some(now)) = (ws.carried.as_ref().filter(|_| took), now_carried.as_ref()) {
         let mut moved: Vec<(FormId, bool)> = Vec::new();
         for (&item, &n) in now {
@@ -1656,6 +1665,45 @@ mod tests {
         assert_eq!((stats.pickups, stats.drops), (1, 1));
         // Both count as heard: a later notice of them makes no sound.
         assert!(hear(&mut app, &[RefChanged::new(0x301), RefChanged::new(dropped_before)]).is_empty());
+    }
+
+    /// A guest's take from the host's trunk: heard when the menu takes it, not when the units go
+    /// out again to wait for the host, nor when its answer brings them.
+    #[test]
+    fn a_take_from_a_hosts_trunk_is_heard_once() {
+        use crate::coop_vehicles::CoopVehicles;
+        const BOX: FormId = FormId(0xFF80_0001);
+        let (mut app, ..) = objects_app();
+        app.init_resource::<CoopVehicles>();
+        app.insert_resource(ActiveMenu(Some(crate::menu::model::MenuModel::test_empty(Mode::Container(BOX)))));
+        let carry = |app: &mut App, d: i32| {
+            let mut sim = app.world_mut().resource_mut::<SimState>();
+            if d > 0 {
+                sim.world.add_item(FormId::PLAYER_REF, FormId(CARTON), d).unwrap();
+            } else {
+                assert_eq!(sim.world.remove_item(FormId::PLAYER_REF, FormId(CARTON), -d).unwrap(), -d);
+            }
+        };
+        let answered = |app: &mut App, d: i32| {
+            carry(app, d);
+            app.world_mut().resource_mut::<CoopVehicles>().unheard_for_test(CARTON, d);
+        };
+        assert!(hear(&mut app, &[]).is_empty(), "opened");
+        carry(&mut app, 1);
+        assert_eq!(hear(&mut app, &[]), vec![UP], "the take");
+        answered(&mut app, -1);
+        assert!(hear(&mut app, &[]).is_empty(), "waiting for the host");
+        answered(&mut app, 1);
+        assert!(hear(&mut app, &[]).is_empty(), "the host's answer");
+        // The menu's take and its way out again within one frame.
+        carry(&mut app, 1);
+        answered(&mut app, -1);
+        assert_eq!(hear(&mut app, &[]), vec![UP]);
+        // A store: once, whatever the host leaves of it.
+        carry(&mut app, -1);
+        assert_eq!(hear(&mut app, &[]), vec![DOWN]);
+        answered(&mut app, 1);
+        assert!(hear(&mut app, &[]).is_empty());
     }
 
     /// The index's answer is the walk over the whole list's ([`scan_all`]): sources across

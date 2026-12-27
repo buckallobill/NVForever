@@ -1079,9 +1079,34 @@ pub struct CoopVehicles {
     guest: GuestTrunks,
     view: Option<View>,
     missing: BTreeSet<u64>,
+    /// What a trunk's transfers moved in or out of the player's inventory by themselves, per
+    /// item, since it was last asked for ([`Self::take_unheard`]).
+    unheard: BTreeMap<u32, i32>,
+}
+
+/// What the player carries, per item.
+fn pack(sim: &crate::sim::SimState) -> BTreeMap<u32, i32> {
+    sim.world.peek(FormId::PLAYER_REF).and_then(|p| p.inventory.as_ref()).map(|i| tally(i.iter())).unwrap_or_default()
 }
 
 impl CoopVehicles {
+    /// The units a guest's trunk took back from the inventory until the host answered, and those
+    /// it gave: the menu's own take or store was heard, and these are the same units.
+    pub(crate) fn take_unheard(&mut self) -> BTreeMap<u32, i32> {
+        std::mem::take(&mut self.unheard)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unheard_for_test(&mut self, item: u32, d: i32) {
+        *self.unheard.entry(item).or_insert(0) += d;
+    }
+
+    fn note_unheard(&mut self, before: &BTreeMap<u32, i32>, sim: &crate::sim::SimState) {
+        for (item, d) in moved(before, &pack(sim)) {
+            *self.unheard.entry(item).or_insert(0) += d;
+        }
+    }
+
     /// Space for outstanding deposits and for withdrawals we may have to return.
     pub(crate) fn reserved_for(&self, net: u64) -> impl Iterator<Item = (u32, i32)> + '_ {
         self.trunks.waiting.values().filter(move |w| w.net == net).map(|w| (w.base, w.count))
@@ -1375,7 +1400,13 @@ pub(crate) fn sync(
     share.passed = share.looked.replace(now).map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
     match role {
         Role::Host => host_tick(share, &mut tables, bridge, sim, active_menu.as_deref_mut(), dt),
-        Role::Guest => guest_tick(share, &mut tables, (bridge, sim), active_menu.as_deref_mut(), &mut open_container, (&*state, &mut *next_state), dt),
+        Role::Guest => {
+            let before = share.view.is_some().then(|| pack(sim));
+            guest_tick(share, &mut tables, (bridge, sim), active_menu.as_deref_mut(), &mut open_container, (&*state, &mut *next_state), dt);
+            if let Some(before) = before {
+                share.note_unheard(&before, sim);
+            }
+        }
         Role::Off => {}
     }
     if let Some((net, n, reason)) = share.journal.notice.take() {
