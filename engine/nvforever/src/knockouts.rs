@@ -777,7 +777,7 @@ mod side_tests {
 
     #[test]
     fn another_knockdown_interrupts_a_guests_roll() {
-        let mut ko = KnockedOut::down(Transform::IDENTITY);
+        let mut ko = KnockedOut { stood: Transform::IDENTITY, face_up: None, left_up: None, phase: Phase::Down };
         assert!(!restart_fall(&ko, true));
         ko.phase = Phase::Align { lay: (Vec3::ZERO, Vec3::X), clip: crate::ragdoll::tests::clip(), until: 2.0, turn_over: true };
         assert!(restart_fall(&ko, true));

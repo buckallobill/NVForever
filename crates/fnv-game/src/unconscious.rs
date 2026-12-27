@@ -267,8 +267,12 @@ impl Game<'_> {
             return false;
         }
         // A co-op host tells the guests, whoever pushed it and whether it falls or lies.
-        if let (Some(v), Some(throws)) = (shove.filter(|v| r != FormId::PLAYER_REF && *v != [0.0; 3]), self.throws.as_mut()) {
-            throws.insert(r, v);
+        if let (Some(v), Some(throws)) = (shove.filter(|_| r != FormId::PLAYER_REF), self.throws.as_mut()) {
+            if v == [0.0; 3] {
+                throws.remove(&r);
+            } else {
+                throws.insert(r, v);
+            }
         }
         let old = self.knockout(r);
         let replaces = match old {
