@@ -414,7 +414,7 @@ pub(crate) mod tests {
         [&sig[..], &(payload.len() as u32).to_le_bytes(), &flags.to_le_bytes(), &fid.to_le_bytes(), &[0; 4], &15u16.to_le_bytes(), &[0; 2], &payload].concat()
     }
 
-    fn group(label: [u8; 4], kind: i32, body: &[u8]) -> Vec<u8> {
+    pub(crate) fn group(label: [u8; 4], kind: i32, body: &[u8]) -> Vec<u8> {
         [&b"GRUP"[..], &((24 + body.len()) as u32).to_le_bytes(), &label, &kind.to_le_bytes(), &[0; 8], body].concat()
     }
 
