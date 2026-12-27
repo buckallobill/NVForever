@@ -177,6 +177,17 @@ pub struct ChoiceRow {
     pub darkened: bool,
     /// A check the player falls short of: its frame is red.
     pub short: bool,
+    /// Co-op: the players listening in who voted for it (`crate::coop_listen`), each shown
+    /// as their Vault Boy head with the name under it at the row's right end.
+    pub votes: Vec<Vote>,
+}
+
+/// A listener's vote on a choice: their name and the head drawn over it, an icon's path under
+/// `textures\` (the plain Vault Boy picture for every voter, `crate::coop_listen`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Vote {
+    pub name: String,
+    pub head: String,
 }
 
 /// What the menu shows: the actor's name, and the line being said or the choices.
@@ -606,11 +617,45 @@ fn reach(font: &Font) -> f32 {
 /// file names them by number; Fallout_default.ini `sFontFile_6`, `_7`].
 const BODY_FONT: &str = "textures\\fonts\\glow_monofonto_vl_dialogs.fnt";
 const NAME_FONT: &str = "textures\\fonts\\baked-in_monofonto_large.fnt";
+/// Font 3, for a voter's name under their head [documented: Fallout_default.ini
+/// `sFontFile_3`; the companion wheel's small text].
+const VOTER_FONT: &str = "textures\\fonts\\glow_monofonto_medium.fnt";
+
+// ---- a listener's vote (co-op, `crate::coop_listen`) [design: NVForever's own] -----------
+
+/// A voter's head, square: the smallest, and its share of the row's height [design: a
+/// fixed 34-unit head is about a third of a row, too small to make out; three quarters of
+/// the row reads at any size].
+const VOTE_HEAD: f32 = 34.0;
+const VOTE_HEAD_OF_ROW: f32 = 0.75;
+/// The room between two voters and from the row's right end.
+const VOTE_GAP: f32 = 8.0;
+const VOTE_RIGHT: f32 = 12.0;
+/// The name's baseline under the head.
+const VOTE_NAME_BASE: f32 = 15.0;
+
+/// Where each vote of a row goes, from the row's right end leftward: the slot's left edge
+/// and width (the head's or the name's, the wider), in row units, given the head's size and
+/// each name's width.
+pub fn vote_slots(row_width: f32, head: f32, name_widths: &[f32]) -> Vec<(f32, f32)> {
+    let mut right = row_width - VOTE_RIGHT;
+    name_widths
+        .iter()
+        .map(|w| {
+            let slot = w.max(head);
+            right -= slot;
+            let at = (right, slot);
+            right -= VOTE_GAP;
+            at
+        })
+        .collect()
+}
 
 #[derive(Clone)]
 pub(crate) struct Kit {
     pub(crate) body: Face,
     pub(crate) name: Face,
+    voter: Face,
     band: Option<Picture>,
     fade_down: Option<Picture>,
     fade_up: Option<Picture>,
@@ -632,6 +677,7 @@ pub(crate) fn load_kit(data: Option<&GameData>, images: &mut Assets<Image>, bc: 
         body: crate::interface::screen_face(BODY_FONT, plain_font(34.0, 17.0), data, images, bc),
         // Bold while the letters are sharp; the game's font as it is ([`bold_name`]).
         name: bold_name(crate::interface::screen_face(NAME_FONT, plain_font(36.0, 16.0), data, images, bc)),
+        voter: crate::interface::screen_face(VOTER_FONT, plain_font(22.0, 11.0), data, images, bc),
         band,
         fade_down,
         fade_up,
@@ -709,18 +755,21 @@ fn image(p: Option<&Picture>, color: Color) -> Option<ImageNode> {
     p.map(|(image, rect)| ImageNode { rect: *rect, color, image_mode: NodeImageMode::Stretch, ..ImageNode::new(image.clone()) })
 }
 
+/// The heads voters show, loaded once each.
+type Heads = std::collections::HashMap<String, Option<Picture>>;
+
 #[allow(clippy::too_many_arguments)]
-fn spawn_menu(commands: &mut Commands, view: &MenuView, l: &Layout, kit: &Kit, selected: usize, on_screen: Option<&ListId>, glyphs: &crate::pad::PadGlyphs, images: &mut Assets<Image>) {
-    spawn_menu_on(commands, view, l, kit, selected, on_screen, glyphs, false, None, None, Some(images));
+fn spawn_menu(commands: &mut Commands, view: &MenuView, l: &Layout, kit: &Kit, heads: &Heads, selected: usize, on_screen: Option<&ListId>, glyphs: &crate::pad::PadGlyphs, images: &mut Assets<Image>) {
+    spawn_menu_on(commands, view, l, kit, heads, selected, on_screen, glyphs, false, None, None, Some(images));
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_touch_menu(commands: &mut Commands, view: &MenuView, l: &Layout, kit: &Kit, selected: usize, on_screen: Option<&ListId>, glyphs: &crate::pad::PadGlyphs, confirm: Option<(&str,f32)>, camera: Entity) {
-    spawn_menu_on(commands, view, l, kit, selected, on_screen, glyphs, true, confirm, Some(camera), None);
+pub(crate) fn spawn_touch_menu(commands: &mut Commands, view: &MenuView, l: &Layout, kit: &Kit, heads: &Heads, selected: usize, on_screen: Option<&ListId>, glyphs: &crate::pad::PadGlyphs, confirm: Option<(&str,f32)>, camera: Entity) {
+    spawn_menu_on(commands, view, l, kit, heads, selected, on_screen, glyphs, true, confirm, Some(camera), None);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_menu_on(commands: &mut Commands, view: &MenuView, l: &Layout, kit: &Kit, selected: usize, on_screen: Option<&ListId>, glyphs: &crate::pad::PadGlyphs, touch: bool, confirm: Option<(&str,f32)>, camera: Option<Entity>, mut images: Option<&mut Assets<Image>>) {
+fn spawn_menu_on(commands: &mut Commands, view: &MenuView, l: &Layout, kit: &Kit, heads: &Heads, selected: usize, on_screen: Option<&ListId>, glyphs: &crate::pad::PadGlyphs, touch: bool, confirm: Option<(&str,f32)>, camera: Option<Entity>, mut images: Option<&mut Assets<Image>>) {
     // While the Menu Font row says Sharp: the branch's drawing (below). Otherwise upstream's,
     // word for word: the 0.87 band and the hint's backing from the game's picture, the lines
     // from `at` (the game's font keeps upstream's look).
@@ -885,6 +934,19 @@ fn spawn_menu_on(commands: &mut Commands, view: &MenuView, l: &Layout, kit: &Kit
                     for t in &c.lines {
                         set_line(r, &kit.body, &t.line, t.x - x, t.base - y, color);
                     }
+                    // Co-op: each listener's head and name, by the choice they voted for.
+                    if !row.votes.is_empty() {
+                        let names: Vec<Line> = row.votes.iter().map(|v| kit.voter.font.lines(v.name.trim(), None).into_iter().next().unwrap_or_default()).collect();
+                        let widths: Vec<f32> = names.iter().map(|n| n.width).collect();
+                        let head = (h * VOTE_HEAD_OF_ROW).max(VOTE_HEAD);
+                        let top = ((h - head - VOTE_NAME_BASE) / 2.0).max(0.0);
+                        for ((vote, name), (left, slot)) in row.votes.iter().zip(&names).zip(vote_slots(cw, head, &widths)) {
+                            if let Some(i) = image(heads.get(&vote.head).and_then(Option::as_ref), bright) {
+                                r.spawn((at(left + (slot - head) / 2.0, top, head, head), i));
+                            }
+                            set_line(r, &kit.voter, name, left + (slot - name.width) / 2.0, top + head + VOTE_NAME_BASE, bright);
+                        }
+                    }
                 });
             }
         });
@@ -917,13 +979,12 @@ fn draw(
     roots: Query<Entity, With<MenuRoot>>,
     mut frames: Query<(&Frame, &mut Visibility)>,
     mut kit: Local<crate::interface::Kept<Kit>>,
+    (mut pictures, mut heads): (Local<Option<Pictures>>, Local<Heads>),
     mut shown: Local<Option<MenuKey>>,
     creator: Option<Res<crate::creator::CreatorMenu>>,
     tiles: Option<Res<crate::tiles::dialog_menu::DialogTiles>>,
     mut buttons: Query<&mut ChoiceButton>,
-    hint: Res<GoodbyeHint>,
-    glyphs: Res<crate::pad::PadGlyphs>,
-    touch: Res<crate::dialogue_touch::TouchDialogue>,
+    (hint, glyphs, touch): (Res<GoodbyeHint>, Res<crate::pad::PadGlyphs>, Res<crate::dialogue_touch::TouchDialogue>),
 ) {
     if touch.enabled {
         for e in &roots { commands.entity(e).despawn(); }
@@ -966,7 +1027,18 @@ fn draw(
                 (Some(false), was) if was != Some(false) => info!("dialogue menu: {} hidden by the Goodbye hint setting", goodbye_hint()),
                 _ => {}
             }
-            spawn_menu(&mut commands, view, &l, kit, selected, menu.list.as_ref(), &glyphs, &mut images);
+            // The voters' heads (co-op), each picture loaded once.
+            for v in view.choices.iter().flat_map(|c| &c.votes) {
+                if !heads.contains_key(&v.head) {
+                    let p = pictures.get_or_insert_with(|| Pictures::load(data.as_deref()));
+                    let picture = p.picture(&v.head, data.as_deref(), &mut images, bc_supported(formats.as_deref()));
+                    if picture.is_none() {
+                        warn!("dialogue menu: no picture for the head {}", v.head);
+                    }
+                    heads.insert(v.head.clone(), picture);
+                }
+            }
+            spawn_menu(&mut commands, view, &l, kit, &heads, selected, menu.list.as_ref(), &glyphs, &mut images);
         }
         *shown = key;
         return;
