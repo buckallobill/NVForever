@@ -826,6 +826,29 @@ impl Guest {
         }
     }
 
+    /// Which deposits would spend units that may still have to be given back?
+    /// Keep enough in the pack for named takes, even from a just-closed menu.
+    pub fn unconfirmed_puts(&self, reference: u32, now: &Groups, pack: impl FnOnce() -> Groups) -> Vec<GroupMove> {
+        let Some(s) = self.seen.get(&reference).filter(|s| !s.closed && !s.refused) else { return Vec::new() };
+        if now == &s.copy_groups { return Vec::new() }
+        let mut held = Groups::new();
+        for visit in self.seen.values() {
+            for &(base, worn, d) in visit.prior.iter().chain(&visit.asked).skip(visit.restored) {
+                if let Some(worn) = worn.filter(|_| d < 0) {
+                    let n = held.entry((base, worn)).or_default();
+                    *n = n.saturating_sub(d);
+                }
+            }
+        }
+        if held.is_empty() { return Vec::new() }
+        let pack = pack();
+        held.into_iter().filter_map(|(key, reserved)| {
+            let put = now.get(&key).copied().unwrap_or(0) - s.copy_groups.get(&key).copied().unwrap_or(0);
+            let short = reserved - pack.get(&key).copied().unwrap_or(0);
+            (put > 0 && short > 0).then_some((key.0, key.1, put.min(short)))
+        }).collect()
+    }
+
     /// Local edits to a read-only view, including exchanges that preserve the base count.
     pub fn refused_edits(&self, reference: u32, read: impl FnOnce() -> Groups) -> Vec<GroupMove> {
         let Some(s) = self.seen.get(&reference).filter(|s| !s.closed && s.refused) else { return Vec::new() };

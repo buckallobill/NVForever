@@ -481,8 +481,17 @@ fn guest_hears(st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Op
 
 /// A guest: what its player did at `reference` since the last read, as requests.
 fn guest_asks(st: &mut State, sim: &mut nvf_play::sim::SimState, reference: u32) -> Vec<Loot> {
+    let mut groups = local_groups(&mut sim.world, reference);
+    let put_back = st.guest.unconfirmed_puts(reference, &groups, || local_groups(&mut sim.world, FormId::PLAYER_REF.0));
+    if !put_back.is_empty() {
+        // A take the host still refuses must never be paid for with a different weapon.
+        for (base, worn, n) in put_back {
+            restore_units(sim, reference, base, worn, n);
+        }
+        st.relist = true;
+        groups = local_groups(&mut sim.world, reference);
+    }
     let local = local_items(&mut sim.world, reference);
-    let groups = local_groups(&mut sim.world, reference);
     st.guest.frame_groups(reference, &local, &groups)
 }
 
@@ -903,6 +912,33 @@ mod tests {
         let out = decide(&mut st, &mut sim, true, vec![(0, Loot::Open { reference: CAN })]);
         let stock = out.iter().find_map(|(to, l)| match l { Loot::Stock { items, .. } if *to == 0 => Some(items.clone()), _ => None });
         assert_eq!(stock, Some(vec![(CAPS, 100), (STIMPAK, 1)]));
+    }
+
+    #[test]
+    fn putting_back_an_unconfirmed_take_cannot_cost_another_weapon() {
+        let (mut host, mut guest) = (host_world(), host_world());
+        guest.forms.upsert_runtime_base(base(FormId::PLAYER_BASE.0, b"NPC_",
+            BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })));
+        let (player, can, item) = (FormId::PLAYER_REF, FormId(CAN), FormId(STIMPAK));
+        let own = Extra { condition: Some(0.3), mods: 2, ..Default::default() };
+        guest.world.add_item_extra(player, item, 1, own).unwrap();
+        let (mut h, mut g) = (State::default(), State::default());
+        let open = guest_reads(&mut g, &mut guest, Some(CAN));
+        for (_, l) in decide(&mut h, &mut host, true, open.into_iter().map(|l| (1, l)).collect()) {
+            guest_hears(&mut g, &mut guest, None, &l);
+        }
+        host.world.remove_item(can, item, 2).unwrap();
+        assert_eq!(guest.world.transfer(can, player, item, 1).unwrap(), 1);
+        let take = guest_reads(&mut g, &mut guest, Some(CAN));
+        assert_eq!(take.len(), 1);
+        assert_eq!(guest.world.transfer(player, can, item, 1).unwrap(), 1);
+        let put = guest_reads(&mut g, &mut guest, Some(CAN));
+        for (_, l) in decide(&mut h, &mut host, true, take.into_iter().chain(put).map(|l| (1, l)).collect()) {
+            guest_hears(&mut g, &mut guest, None, &l);
+        }
+        assert_eq!(guest.world.inspect_inventory(player).unwrap().groups().collect::<Vec<_>>(), [(item, own, 1)]);
+        assert_eq!(host.world.item_count(can, item).unwrap(), 0);
+        assert_eq!(guest.world.item_count(can, item).unwrap(), 0);
     }
 
     /// Two of an item, one worn and one modded: a guest sees each as the host has it, takes the one it
