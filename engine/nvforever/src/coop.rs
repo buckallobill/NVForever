@@ -4694,7 +4694,7 @@ fn follow_npcs(
                 g.world_logic_off = false;
                 g.coop_standing.host_reputation = None;
                 g.set_remote_speech(Vec::new(), |_| false);
-                g.coop_vitals.clear();
+                replication::clear_host_updates(g);
             }
             // What the host's world hid of this one's is back.
             if let Some(sim) = sim.as_deref_mut() {

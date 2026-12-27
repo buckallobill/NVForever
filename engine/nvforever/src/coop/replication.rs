@@ -1566,13 +1566,27 @@ fn snapshot_lag(floor: &mut Option<i64>, here_ms: u32, host_ms: u32) -> f32 {
     (off - low) as f32
 }
 
+/// On leaving or a new stream, drop unfinished redraws from the old host.
+/// The host sends its hurt actors and last animation groups again [design].
+pub(super) fn clear_host_updates(game: &mut fnv_game::Game) {
+    game.coop_vitals.clear();
+    game.anims.reshow.clear();
+}
+
 /// [design] A scripted activator also uses two fixed group codes
 /// outside the animation table (Game::set_ref_open).
-fn received_group(game: &fnv_game::Game, group: u16) -> Option<String> {
-    match group {
+fn receive_anim(game: &mut fnv_game::Game, on: FormId, group: u16, flag: u8, settled: bool) {
+    let name = match group {
         fnv_game::anims::OPEN_GROUP => Some("Open".into()),
         fnv_game::anims::CLOSE_GROUP => Some("Close".into()),
         _ => game.anim_group_name(group),
+    };
+    if settled {
+        if let Some(name) = name {
+            game.anims.show_asked(on, group, name);
+        }
+    } else {
+        game.ask_anim(fnv_game::anims::AnimRequest { on, group, name, start: fnv_game::anims::Start::from_flag(i32::from(flag)) });
     }
 }
 
@@ -1607,9 +1621,8 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                 for t in coop.npcs.values_mut() {
                     t.acts = acts::CopyActs::default();
                 }
-                // What it said of its hurt actors is said again.
                 if let Some(g) = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &mut rt.game) {
-                    g.coop_vitals.clear();
+                    clear_host_updates(g);
                 }
                 r.perks_sent = None;
                 r.loot.host_restarted();
@@ -1758,16 +1771,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                                     info!("replication: the host's script moved it: this player goes too");
                                     r.summon = Some((interior, world, pos, yaw));
                                 }
-                                Effect::Anim { on, group, flag, settled } => {
-                                    let name = received_group(g, group);
-                                    if settled {
-                                        if let Some(name) = name {
-                                            g.anims.show_asked(FormId(on), group, name);
-                                        }
-                                    } else {
-                                        g.ask_anim(fnv_game::anims::AnimRequest { on: FormId(on), group, name, start: fnv_game::anims::Start::from_flag(i32::from(flag)) });
-                                    }
-                                }
+                                Effect::Anim { on, group, flag, settled } => receive_anim(g, FormId(on), group, flag, settled),
                                 Effect::AnimReset { on } => g.anims.reset(FormId(on)),
                                 // A checkpoint's hand-over is the progress side's (piece 3):
                                 // the host sends none.
@@ -3172,13 +3176,41 @@ mod tests {
     }
 
     #[test]
-    fn activator_snapshots_resolve_both_reserved_groups() {
-        let script = nvf_play::script::ScriptState::over_plugins(&[]);
-        let g = &script.rt.as_ref().unwrap().game;
-        assert_eq!(received_group(g, fnv_game::anims::OPEN_GROUP).as_deref(), Some("Open"));
-        assert_eq!(received_group(g, fnv_game::anims::CLOSE_GROUP).as_deref(), Some("Close"));
-        assert_eq!(received_group(g, 3), g.anim_group_name(3));
-        assert_eq!(received_group(g, fnv_game::anims::SEQUENCE), None);
+    fn a_new_stream_drops_only_this_guests_pending_redraw() {
+        let mut first = nvf_play::script::ScriptState::over_plugins(&[]);
+        let mut second = nvf_play::script::ScriptState::over_plugins(&[]);
+        let a = &mut first.rt.as_mut().unwrap().game;
+        let b = &mut second.rt.as_mut().unwrap().game;
+        let on = FormId(7);
+        receive_anim(a, on, 3, 0, true);
+        receive_anim(b, on, 3, 0, true);
+        clear_host_updates(a);
+        assert!(a.anims.reshow.is_empty());
+        assert_eq!(b.anims.reshow, [on]);
+        receive_anim(a, on, 4, 0, true);
+        assert_eq!(a.anims.reshow, [on]);
+        assert_eq!(a.anims.asked(on), Some((4, "Backward")));
+        assert_eq!(b.anims.asked(on), Some((3, "Forward")));
+    }
+
+    #[test]
+    fn activator_groups_reach_both_live_playback_and_the_saved_pose() {
+        use fnv_game::anims::{Start, CLOSE_GROUP, OPEN_GROUP, SEQUENCE};
+        let mut script = nvf_play::script::ScriptState::over_plugins(&[]);
+        let g = &mut script.rt.as_mut().unwrap().game;
+        let on = FormId(7);
+        for (group, name) in [(OPEN_GROUP, "Open"), (CLOSE_GROUP, "Close"), (3, "Forward")] {
+            receive_anim(g, on, group, 0, true);
+            assert_eq!(g.anims.asked(on), Some((group, name)));
+            assert_eq!(g.anims.reshow.pop(), Some(on));
+            assert!(g.anims.requests.is_empty());
+            receive_anim(g, on, group, 1, false);
+            let r = g.anims.requests.pop().unwrap();
+            assert_eq!((r.on, r.group, r.name.as_deref(), r.start), (on, group, Some(name), Start::Immediate));
+        }
+        receive_anim(g, on, SEQUENCE, 0, true);
+        assert!(g.anims.reshow.is_empty());
+        assert_eq!(g.anims.asked(on), Some((3, "Forward")));
     }
 
     /// A fighter standing still is told as often as one on the move, so the guest does not
