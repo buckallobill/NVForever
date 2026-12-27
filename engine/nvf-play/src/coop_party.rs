@@ -512,8 +512,6 @@ struct Held {
     pending: Option<u32>,
     /// A guest: the object activate or button it waits for the host's menu answer to, by sequence.
     menu_pending: Option<u32>,
-    /// The host: when each guest's quest weapon last set off a blast here (`PartyState::clock`).
-    blasts: HashMap<u8, f64>,
 }
 
 pub struct CoopPartyPlugin;
@@ -545,6 +543,10 @@ fn talks(
         held.menu_pending = None;
         return;
     };
+    // On the host too: how often a guest's quest weapon may go off here is counted on it.
+    if let Some(time) = time.as_deref() {
+        g.party.clock = time.elapsed_secs_f64();
+    }
     if tables.host {
         // Where each actor is drawn in the host's current place (`phys.location()`), for the
         // reach checks: only while a guest's request waits. Keyed by reference, so an actor's
@@ -564,8 +566,6 @@ fn talks(
             g.party.drawn = phys.standing_drawn().map(|(id, f)| (FormId(id), f)).collect();
             g.party.drawn.extend(phys.npcs.keys().filter_map(|&id| phys.npc_drawn_feet(id).map(|f| (FormId(id), f))));
         }
-    } else if let Some(time) = time.as_deref() {
-        g.party.clock = time.elapsed_secs_f64();
     }
     // In the played world: outside it the game holds an empty stand-in, so the items a guest
     // told the host of were none, and what the host's scripts gave or took never reached it.
@@ -664,13 +664,15 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
                 info!("party mode: {} picks item {item} of {}: {}", tables.name(from), g.data.name(FormId(base)), menu_outcome(&r));
                 tables.send(u32::from(from), game::PARTY, menu_reply(seq, r));
             }
+            Msg::Blast { .. } if tables.quest_blasts.get(&from).is_some_and(|t| (g.party.clock - t).abs() < BLAST_EVERY) => {
+                info!("co-op: {}'s quest weapon is still cooling down", tables.name(from));
+            }
             Msg::Blast { explosion, at } => {
-                let soon = held.blasts.get(&from).is_some_and(|t| (g.party.clock - t).abs() < BLAST_EVERY);
-                let gone_off = !soon && g.explode_for_guest(from, FormId(explosion), at);
+                let gone_off = g.explode_for_guest(from, FormId(explosion), at);
                 info!("co-op: {}'s quest weapon sets off {} at {at:?}: {}", tables.name(from), g.data.name(FormId(explosion)), if gone_off { "in this world" } else { "not here (another place, or refused)" });
                 if gone_off {
-                    held.blasts.insert(from, g.party.clock);
-                } else if !soon {
+                    tables.quest_blasts.insert(from, g.party.clock);
+                } else {
                     tables.send(u32::from(from), game::PARTY, Msg::Blast { explosion, at }.encode());
                 }
             }
@@ -1269,6 +1271,7 @@ mod tests {
     const CLERK: FormId = FormId(0x320);
     const SHOP: FormId = FormId(0x200);
     const DELIVER: FormId = FormId(0xA03);
+    const BLAST: u32 = 0xB03;
 
     /// A clerk in a shop with a greeting, a chat, a goodbye and a delivery: offered to a player
     /// holding a token (`GetItemCount >= 1` on the target), its result takes the token and
@@ -1288,8 +1291,8 @@ mod tests {
             let params = [&2u16.to_le_bytes()[..], b"r", &slot.to_le_bytes(), b"n", &count.to_le_bytes()].concat();
             [&0x1Cu16.to_le_bytes()[..], &1u16.to_le_bytes(), &op.to_le_bytes(), &(params.len() as u16).to_le_bytes(), &params].concat()
         };
-        let unit = |code: &[u8], refs: &[u32]| {
-            let head = [&[0u8; 4][..], &(refs.len() as u32).to_le_bytes(), &(code.len() as u32).to_le_bytes(), &[0; 4], &0u16.to_le_bytes(), &1u16.to_le_bytes()].concat();
+        let unit = |kind: u16, code: &[u8], refs: &[u32]| {
+            let head = [&[0u8; 4][..], &(refs.len() as u32).to_le_bytes(), &(code.len() as u32).to_le_bytes(), &[0; 4], &kind.to_le_bytes(), &1u16.to_le_bytes()].concat();
             let mut out = vec![sub(b"SCHR", head)];
             if !code.is_empty() {
                 out.push(sub(b"SCDA", code.to_vec()));
@@ -1303,25 +1306,39 @@ mod tests {
             let trdt = [id(0), id(50), vec![0; 4], vec![1, 0, 0, 0], id(0), vec![0; 4]].concat();
             let mut line = vec![sub(b"DATA", vec![0, 0, goodbye, 0]), sub(b"QSTI", id(0x900)), sub(b"TRDT", trdt), sub(b"NAM1", z(edid)), sub(b"NAM2", z("")), sub(b"NAM3", z(""))];
             line.extend(cond.map(|c| sub(b"CTDA", c)));
-            line.extend(unit(&[], &[]));
+            line.extend(unit(0, &[], &[]));
             line.push(sub(b"NEXT", vec![]));
             line.extend(end);
             line.push(sub(b"ANAM", id(0x920)));
             let subs = [sub(b"EDID", z(edid)), sub(b"FULL", z(edid)), sub(b"PNAM", 50f32.to_le_bytes().to_vec()), sub(b"DATA", vec![kind, flags])];
             [record(b"DIAL", form, &subs), group(form.to_le_bytes(), 7, &record(b"INFO", info, &line))].concat()
         };
-        let deliver = unit(&[call(0x1052, 2, 1), call(0x1002, 3, 5)].concat(), &[FormId::PLAYER_REF.0, TOKEN.0, PAY.0]);
+        let deliver = unit(0, &[call(0x1052, 2, 1), call(0x1002, 3, 5)].concat(), &[FormId::PLAYER_REF.0, TOKEN.0, PAY.0]);
         let misc = |form: u32, edid: &str| record(b"MISC", form, &[sub(b"EDID", z(edid)), sub(b"DATA", [1i32.to_le_bytes(), 0f32.to_le_bytes()].concat())]);
         let npc = |form: u32, edid: &str| record(b"NPC_", form, &[sub(b"EDID", z(edid))]);
         let quest = record(b"QUST", 0x900, &[sub(b"EDID", z("ShopQuest")), sub(b"DATA", vec![1, 50, 0, 0, 0, 0, 0, 0])]);
+        // A synthetic quest weapon for the real host validator. Its OnFire starts
+        // a scripted quest and the weapon script names the explosion (#10012).
+        let stmt = |op: u16, body: &[u8]| [&op.to_le_bytes()[..], &(body.len() as u16).to_le_bytes(), body].concat();
+        let start = stmt(0x1036, &[1, 0, b'r', 1, 0]);
+        let block = [&fnv_game::game::event::ON_FIRE.to_le_bytes()[..], &((start.len() + 4) as u32).to_le_bytes()].concat();
+        let fire = [stmt(0x1D, &[]), stmt(0x10, &block), start, stmt(0x11, &[])].concat();
+        let gun = record(b"WEAP", 0xB00, &[sub(b"EDID", z("TestLauncher")), sub(b"SCRI", id(0xB01))]);
+        let shot = record(b"SCPT", 0xB01, &[vec![sub(b"EDID", z("TestFire"))], unit(0, &fire, &[0xB02, BLAST])].concat());
+        let procedure = record(b"QUST", 0xB02, &[sub(b"EDID", z("TestStrike")), sub(b"SCRI", id(0xB04)), sub(b"DATA", vec![0; 8])]);
+        let body = unit(1, &stmt(0x1D, &[]), &[]);
+        let script = record(b"SCPT", 0xB04, &[vec![sub(b"EDID", z("TestProcedure"))], body].concat());
         let placed = record(b"ACHR", CLERK.0, &[sub(b"EDID", z("ShopClerkREF")), sub(b"NAME", id(0x920)), sub(b"DATA", vec![0; 24])]);
         let shop = [record(b"CELL", SHOP.0, &[sub(b"EDID", z("Shop")), sub(b"DATA", vec![1])]), group(SHOP.0.to_le_bytes(), 6, &group(SHOP.0.to_le_bytes(), 9, &placed))].concat();
-        let end = || unit(&[], &[]);
+        let end = || unit(0, &[], &[]);
         let bytes = [
             record(b"TES4", 0, &[sub(b"HEDR", [1.34f32.to_le_bytes(), 0i32.to_le_bytes(), 0x800u32.to_le_bytes()].concat())]),
             group(*b"MISC", 0, &[misc(TOKEN.0, "ShopToken"), misc(PAY.0, "ShopPay")].concat()),
             group(*b"NPC_", 0, &[npc(FormId::PLAYER_BASE.0, "Player"), npc(0x920, "ShopClerk")].concat()),
-            group(*b"QUST", 0, &quest),
+            group(*b"QUST", 0, &[quest, procedure].concat()),
+            group(*b"SCPT", 0, &[shot, script].concat()),
+            group(*b"WEAP", 0, &gun),
+            group(*b"EXPL", 0, &record(b"EXPL", BLAST, &[sub(b"EDID", z("TestBlast"))])),
             group(
                 *b"DIAL",
                 0,
@@ -1409,6 +1426,85 @@ mod tests {
 
     fn carried(app: &mut App, item: FormId) -> i32 {
         app.world_mut().resource_mut::<SimState>().world.item_count(FormId::PLAYER_REF, item).unwrap()
+    }
+
+    /// A stopped clock would hold back every quest weapon blast of a guest after its first
+    /// ([`BLAST_EVERY`]).
+    #[test]
+    fn the_party_clock_runs_in_the_hosts_game_as_in_a_guests() {
+        for host in [true, false] {
+            let mut app = player_app(host);
+            app.init_resource::<Time<Real>>();
+            app.update();
+            let before = play(&mut app, |g| g.party.clock);
+            app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs_f64(BLAST_EVERY));
+            app.update();
+            let after = play(&mut app, |g| g.party.clock);
+            assert!((after - before - BLAST_EVERY).abs() < 1e-3, "host {host}: {before} then {after}");
+        }
+    }
+
+    #[test]
+    fn a_blast_waits_only_for_that_guests_last_success() {
+        let mut app = player_app(true);
+        app.init_resource::<Time<Real>>();
+        play(&mut app, |g| g.world.get(FormId::PLAYER_REF).unwrap().cell = Some(SHOP));
+        let blast = Msg::Blast { explosion: BLAST, at: [100.0, 0.0, 0.0] }.encode();
+        let count = |app: &mut App| play(app, |g| g.combat_requests.iter().filter(|r| {
+            matches!(r, fnv_game::combat::CombatRequest::Explode { explosion: FormId(BLAST), .. })
+        }).count());
+        {
+            let mut tables = app.world_mut().resource_mut::<Tables>();
+            tables.names.insert(2, String::new());
+            tables.spots.insert(2, (SHOP.0, [100.0, 0.0, 0.0]));
+            for id in [1, 1, 2] {
+                tables.actions_in.push((id, 0, game::PARTY, blast.clone()));
+            }
+        }
+        app.update();
+        assert_eq!(count(&mut app), 2, "one per guest, even with a duplicate");
+        assert!(app.world().resource::<Tables>().actions_out.is_empty());
+        let advance = |app: &mut App| app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs_f64(BLAST_EVERY / 2.0));
+        advance(&mut app);
+        app.world_mut().resource_mut::<Tables>().actions_in.push((1, 0, game::PARTY, blast.clone()));
+        app.update();
+        assert_eq!(count(&mut app), 2);
+        advance(&mut app);
+        {
+            let mut tables = app.world_mut().resource_mut::<Tables>();
+            tables.spots.get_mut(&1).unwrap().0 = 0x201;
+            tables.actions_in.push((1, 0, game::PARTY, blast.clone()));
+        }
+        app.update();
+        assert_eq!(count(&mut app), 2);
+        {
+            let mut tables = app.world_mut().resource_mut::<Tables>();
+            assert_eq!(tables.actions_out, vec![(1, game::PARTY, blast.clone())]);
+            tables.spots.get_mut(&1).unwrap().0 = SHOP.0;
+            tables.actions_in.push((1, 0, game::PARTY, blast));
+        }
+        app.update();
+        assert_eq!(count(&mut app), 3, "eligible at the deadline, a refusal did not extend it");
+    }
+
+    #[test]
+    fn a_loading_host_returns_the_strike_even_with_party_mode_off() {
+        let mut host = player_app(true);
+        let mut guest = player_app(false);
+        for app in [&mut host, &mut guest] {
+            app.world_mut().remove_resource::<LobbySettings>();
+            play(app, |g| g.world.get(FormId::PLAYER_REF).unwrap().cell = Some(SHOP));
+        }
+        play(&mut host, |g| g.loading = true);
+        play(&mut guest, |g| g.party.out.push(Request::Blast { explosion: FormId(BLAST), at: [100.0, 0.0, 0.0] }));
+        guest.update();
+        let asked = deliver_messages(&mut guest, 1, &mut host);
+        assert!(matches!(asked.as_slice(), [Msg::Blast { explosion: BLAST, .. }]));
+        assert!(host.world().resource::<Tables>().quest_blasts.is_empty());
+        assert!(play(&mut host, |g| g.combat_requests.is_empty()));
+        assert_eq!(deliver_messages(&mut host, 0, &mut guest), asked);
+        assert!(play(&mut guest, |g| matches!(g.combat_requests.as_slice(), [fnv_game::combat::CombatRequest::Explode { explosion: FormId(BLAST), .. }])));
+        assert!(guest.world().resource::<Tables>().actions_out.is_empty());
     }
 
     #[test]
