@@ -110,7 +110,14 @@ impl Round {
         let (to_yaw, to_out, to_up) = around(rel);
         self.way += half_turn(to_yaw - self.yaw - self.way);
         let yaw = self.yaw + self.way * done;
-        let out = self.out + (to_out - self.out) * done;
+        // A move coming in closes most of its distance before it has gone far round: still far out, it
+        // passed through a wall behind the player (a black picture getting out of an APC) [design].
+        let near = if to_out < self.out {
+            1.0 - left.powi(4)
+        } else {
+            done
+        };
+        let out = self.out + (to_out - self.out) * near;
         let up = self.up + (to_up - self.up) * done;
         let now = Vec3::new(out * yaw.sin(), up, out * yaw.cos());
         let aim = self.aim.slerp(at_chest(rel).inverse() * target.turn, done);
@@ -888,6 +895,30 @@ mod tests {
                 assert!(off < 0.2, "{side} {i}: {off}");
             }
             assert_eq!(ease.step(seat_view, 0.016), seat_view);
+        }
+    }
+
+    /// Getting out of an APC with the view swung to its side: the new view stands between the player and the
+    /// hull behind them, and the move there never goes through it.
+    #[test]
+    fn a_move_coming_in_stays_this_side_of_a_wall_behind_the_player() {
+        use std::f32::consts::FRAC_PI_2;
+        let from = pose(Vec3::new(500.0, 90.0, 0.0), FRAC_PI_2);
+        let to = pose(Vec3::new(0.0, 40.0, 100.0), 0.0);
+        for dt in UNEVEN {
+            let mut ease = ViewEase::default();
+            ease.chest = Some(Vec3::ZERO);
+            ease.drawn = Some(ease.step(from, dt));
+            ease.drawn = Some(ease.step(from, dt));
+            ease.ask(0.7, false);
+            let mut last = from;
+            for _ in 0..(1.0 / dt) as usize {
+                let now = ease.step(to, dt);
+                ease.drawn = Some(now);
+                assert!(now.at.z < 101.0, "{}", now.at);
+                last = now;
+            }
+            assert!(last.at.distance(to.at) < 0.01, "{}", last.at);
         }
     }
 
