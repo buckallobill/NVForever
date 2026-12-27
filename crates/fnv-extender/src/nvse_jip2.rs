@@ -483,10 +483,14 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // No target: back to the record's [observed].
         "setlinkedreference" => {
             let Some(r) = subject else { return Some(Ok(zero)) };
+            let before = g.linked_ref(r);
             match form(args, 0) {
                 Some(t) => g.jip2.links.insert(r, t),
                 None => g.jip2.links.remove(&r),
             };
+            if g.linked_ref(r) != before {
+                g.trigger_links_changed();
+            }
             zero
         }
         "unequipitemalt" => {

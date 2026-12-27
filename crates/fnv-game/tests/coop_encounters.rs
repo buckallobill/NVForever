@@ -40,6 +40,7 @@ const S_CAMP: u32 = 0x908;
 const S_STORY_QUEST: u32 = 0x909;
 const S_SCENE: u32 = 0x90A;
 const S_PARTY_NPC: u32 = 0x90B;
+const S_SNATCH: u32 = 0x90C;
 // Bases.
 const B_DEN: u32 = 0xA00;
 const B_DEN_TRIGGER: u32 = 0xA01;
@@ -53,6 +54,7 @@ const B_TIMER: u32 = 0xA08;
 const B_CAMP: u32 = 0xA09;
 const B_SCENE: u32 = 0xA0A;
 const B_PARTY_NPC: u32 = 0xA0B;
+const B_SNATCH: u32 = 0xA0C;
 // References.
 const R_DEN: u32 = 0xB00;
 const R_DEN_TRIGGER: u32 = 0xB01;
@@ -70,6 +72,7 @@ const R_SCENE: u32 = 0xB0C;
 const R_LOCAL_A: u32 = 0xB0D;
 const R_LOCAL_B: u32 = 0xB0E;
 const R_PARTY_NPC: u32 = 0xB0F;
+const R_SNATCH: u32 = 0xB10;
 
 /// A placed reference's "initially disabled" record flag.
 const INITIALLY_DISABLED: u32 = 0x800;
@@ -137,7 +140,9 @@ fn plugin_bytes() -> Vec<u8> {
         source_script(S_CRITTER, "TestCritterScript", "short iDead\nbegin OnDeath\nset iDead to 1\nend\n"),
         // An ambush sprung by a trigger.
         source_script(S_AMBUSH, "TestAmbushScript", "short bDone\nbegin OnTriggerEnter player\nif bDone == 0\nTestBanditARef.Enable\nTestBanditBRef.Enable\nset bDone to 1\nendif\nend\n"),
-        // The same, but it moves a quest's story.
+        // The same, but it moves the player as well.
+        source_script(S_SNATCH, "TestSnatchScript", "begin OnTriggerEnter player\nTestBanditARef.Enable\nTestBanditBRef.Enable\nplayer.MoveTo TestBanditARef\nend\n"),
+        // The ambush again, but it moves a quest's story.
         source_script(
             S_STORY_TRIGGER,
             "TestStoryTriggerScript",
@@ -178,6 +183,7 @@ fn plugin_bytes() -> Vec<u8> {
         acti(B_TIMER, "TestTimer", S_TIMER),
         acti(B_CAMP, "TestCamp", S_CAMP),
         acti(B_SCENE, "TestScene", S_SCENE),
+        acti(B_SNATCH, "TestSnatch", S_SNATCH),
     ]
     .concat();
     let glob = record(b"GLOB", 0, DAYS, &[sub(b"EDID", z("GameDaysPassed")), sub(b"FNAM", vec![b'f']), sub(b"FLTV", f32b(0.0))]);
@@ -203,6 +209,7 @@ fn plugin_bytes() -> Vec<u8> {
         placed(b"ACHR", R_LOCAL_A, "TestLocalARef", B_PLAIN, 1300.0),
         placed(b"ACHR", R_LOCAL_B, "TestLocalBRef", B_PLAIN, 1400.0),
         placed(b"ACHR", R_PARTY_NPC, "TestPartyNpcRef", B_PARTY_NPC, 1500.0),
+        placed(b"REFR", R_SNATCH, "TestSnatchRef", B_SNATCH, 1600.0),
     ]
     .concat();
     let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("TestCell"))]);
@@ -276,6 +283,38 @@ fn an_encounter_counts_other_players_only_with_other_players_in_the_game() {
     g.coop_actors.insert(FormId(R_BANDIT_B), "B".into());
     assert!(g.coop_encounter(FormId(R_AMBUSH)));
     assert!(!g.coop_encounter(FormId(R_STORY_TRIGGER)));
+}
+
+/// #8260: a guest who walks into an encounter's trigger sets the encounter off, once for the
+/// world, and the trigger that tells a den somebody came in as well. One that does something
+/// to the player as well, or moves the story, waits for the host's own player.
+#[test]
+fn a_guest_sets_off_an_encounters_trigger_once_for_the_world() {
+    use fnv_game::game::event::ON_TRIGGER_ENTER;
+    let f = fixture();
+    let mut g = game(&f);
+    let guest = FormId(R_LOCAL_A);
+    let steps = |g: &mut Game<'_>, t: u32, who: FormId| g.ref_event(FormId(t), ON_TRIGGER_ENTER, Some(Value::Ref(who.0)), Some(who));
+    let on = |g: &Game<'_>, r: u32| g.world.is_enabled(FormId(r)).unwrap();
+    g.coop_actors.insert(guest, "B".into());
+    assert!(g.coop_encounter(FormId(R_SNATCH)), "built as an ambush");
+    for (t, admitted) in [(R_AMBUSH, true), (R_DEN_TRIGGER, true), (R_SNATCH, false), (R_STORY_TRIGGER, false)] {
+        assert_eq!(g.trigger_admits(FormId(t), guest, false), admitted, "{t:#x}");
+        assert!(g.trigger_admits(FormId(t), FormId::PLAYER_REF, false), "{t:#x}");
+    }
+
+    // Where one that is not admitted gets a guest's event all the same, nothing runs.
+    steps(&mut g, R_SNATCH, guest);
+    assert!(!on(&g, R_BANDIT_A));
+    steps(&mut g, R_AMBUSH, guest);
+    assert!(on(&g, R_BANDIT_A) && on(&g, R_BANDIT_B));
+    // The ambush keeps its own `bDone` for the world: the host's step brings nobody again.
+    g.world.set_enabled(FormId(R_BANDIT_A), false).unwrap();
+    steps(&mut g, R_AMBUSH, FormId::PLAYER_REF);
+    assert!(!on(&g, R_BANDIT_A), "once per world, not once per player");
+
+    steps(&mut g, R_DEN_TRIGGER, guest);
+    assert_eq!(g.ref_var_named(FormId(R_DEN), "bEnters"), Some(1.0), "the den knows a player came in");
 }
 
 #[test]
