@@ -40,10 +40,9 @@ pub struct ShowOffState {
     /// The plugin (lower case) that started each aux timer, by owner and name
     /// (ClearShowoffSavedData, `nvse_showoff4`).
     pub timer_mods: std::collections::HashMap<(FormId, String), String>,
-    /// SetShowOffOnCornerMessageEventHandler's functions, and the corner messages queued
-    /// since the last frame for them: (text, icon path, seconds) (`nvse_showoff4`).
+    /// SetShowOffOnCornerMessageEventHandler's functions (run by fnv-extender's
+    /// `notify_corner_message`).
     pub corner_handlers: Vec<XVal>,
-    pub corner_pending: Vec<(String, String, f64)>,
     /// SetItemHotkeyIconPath's paths, by item base.
     pub hotkey_icons: std::collections::HashMap<FormId, String>,
     /// FreezeAmmoRegen: no regenerating weapon gains rounds (`fnv_combat::attack::Cycle`).

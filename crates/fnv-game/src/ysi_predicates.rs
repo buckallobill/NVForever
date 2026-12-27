@@ -286,8 +286,7 @@ fn aid_effect_av(g: &Game<'_>, item: FormId, value: &Json, restores: bool, expli
     if g.data.sig(item) != Some(*b"ALCH") {
         return mismatched_type(explicit_form);
     }
-    let base = g.unclone(item);
-    let effects = g.data.effect_items.get(&base).map(Vec::as_slice).unwrap_or(&[]);
+    let effects = g.effect_list(item);
     let matches_code = |code: i64| {
         effects.iter().any(|e| {
             let Some(m) = g.magic_effect_def(e.effect) else {
@@ -321,13 +320,8 @@ fn aid_is_water(g: &Game<'_>, item: FormId, value: &Json, explicit_form: bool) -
     if g.data.sig(item) != Some(*b"ALCH") {
         return mismatched_type(explicit_form);
     }
-    let base = g.unclone(item);
     let restores_dehydration = g
-        .data
-        .effect_items
-        .get(&base)
-        .map(Vec::as_slice)
-        .unwrap_or(&[])
+        .effect_list(item)
         .iter()
         .any(|e| {
             let Some(m) = g.magic_effect_def(e.effect) else {

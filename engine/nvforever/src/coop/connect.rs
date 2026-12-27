@@ -252,7 +252,9 @@ pub(super) fn host_link(port: u16, name: &str, o: &HostOptions, place: &str, fri
     }
     info!("co-op: hosting on UDP port {port} (encrypted; this game's key {})", stack.identity().fingerprint());
     let admission = stack.admission();
-    let link = Link::new(Session::host_on(Box::new(stack), Box::new(admission))).map_err(|e| e.to_string())?;
+    let mut session = Session::host_on(Box::new(stack), Box::new(admission));
+    session.set_password(&o.password);
+    let link = Link::new(session).map_err(|e| e.to_string())?;
     link.set_join_profile(nvf_build::describe(), &plugins());
     link.set_name(name);
     Ok((link, control))
@@ -274,7 +276,8 @@ pub(super) fn network_side(service: &str, port: u16, name: &str, o: &HostOptions
 }
 
 /// A guest's link to the host `at` names (an online code, an address code, or an address),
-/// with the lobby's password (empty: none; the service checks it for an online code).
+/// with the lobby's password (empty: none; the service checks it for an online code, and
+/// a protected host requests a proof on every network path, #7452).
 pub(super) fn guest_link(at: &str, name: &str, password: &str) -> Result<(Link, Control, Option<u16>), Box<nvf_coop::join_error::JoinError>> {
     use nvf_coop::join_error::{AuthOrCodeKind, JoinError};
 
@@ -293,7 +296,8 @@ pub(super) fn guest_link(at: &str, name: &str, password: &str) -> Result<(Link, 
             .map_err(|e| Box::new(JoinError::unreachable(trf("Cannot open a connection: {e}", &[("e", &e)]).to_string(), None)))?;
         info!("co-op: joining online code {at} through {service} as {name} (encrypted; this game's key {fp})");
         let admission = stack.admission();
-        let s = Session::join_on(Box::new(stack), Box::new(admission), &[stack::ONLINE_HOST], 0, name, token);
+        let mut s = Session::join_on(Box::new(stack), Box::new(admission), &[stack::ONLINE_HOST], 0, name, token);
+        s.set_password(password);
         let link = Link::new(s).map_err(|e| Box::new(JoinError::other(e.to_string())))?;
         link.set_join_profile(nvf_build::describe(), &my_plugins);
         return Ok((link, control, None));
@@ -317,7 +321,8 @@ pub(super) fn guest_link(at: &str, name: &str, password: &str) -> Result<(Link, 
     info!("co-op: joining {candidates:?} as {name} (encrypted; this game's key {})", me.fingerprint());
     let (stack, control) = Stack::guest(socks, me, key);
     let admission = stack.admission();
-    let s = Session::join_on(Box::new(stack), Box::new(admission), &candidates, key, name, token);
+    let mut s = Session::join_on(Box::new(stack), Box::new(admission), &candidates, key, name, token);
+    s.set_password(password);
     let link = Link::new(s).map_err(|e| Box::new(JoinError::other(e.to_string())))?;
     link.set_join_profile(nvf_build::describe(), &my_plugins);
     Ok((link, control, lan_port))

@@ -87,6 +87,7 @@ In `tiles/vats_menu.rs`, `write`; each choice is tagged there.
 | part box `justify` | head: up; torso: down; others: the side of the target's middle the part is on | hypothesis (the pictures' names) |
 | part box `string` | the chance in whole percent with its sign ("41%") | observed: screenshots |
 | `_LimbName`, `_LimbNameVisible` | the part's name from the body part data; shown for the selected part | observed: screenshots ("Head", "Torso" over the selected part only) |
+| `_LimbName` of the weapon in the target's hand | the weapon's own current name: the one a script gave it, else its FULL. It comes last, after the body parts, for guns and melee weapons alike | [observed: observer run, #10152] (the menu's text read while open; no picture). "Weapon" for one without a name: [design]. The queue's rows and the labels of the other V.A.T.S. styles say the same name: [design] |
 | `_MeterPercent` | the part's condition, 0 to 1 | hypothesis (the meter's range is documented, what fills it is not) |
 | part box `alpha` | 215 selected, 255 the others | observed: screenshots (the selected part's box and name are fainter; it is lit on the body); the number is by eye |
 | Select `visible`, `_PCButtonText` | shown with the left button's hint while the pointer is on a part | observed: screenshots (Select and its hint only with the pointer on a part); the hint's words are NVForever's |

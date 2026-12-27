@@ -49,7 +49,8 @@
 //!   "Always Uses World Orientation", else its +z along the normal of the ground under
 //!   the blast ([`explosion_rotation`]) [documented: the xEdit flag name; hypothesis:
 //!   that the other orientation is the surface's, the audit's reading, and that the
-//!   ground below stands for the surface hit]. The dirt thrown up is the impact of the EXPL's
+//!   ground below stands for the surface hit]. One a script placed at a turned reference
+//!   has that reference's rotation instead [hypothesis: explosion-effects.md §10]. The dirt thrown up is the impact of the EXPL's
 //!   data set on the ground below (`nvf_play::combat`), shown as any impact. Seen from
 //!   within the EXPL's image-space radius, its image space modifier plays on the screen
 //!   (`crate::imagespace::ScreenModifiers::play`).
@@ -227,6 +228,8 @@ struct ShotFx {
     explosions: u32,
     /// Explosions turned to the ground under them (no "Always Uses World Orientation").
     explosions_aligned: u32,
+    /// Explosions turned as the reference a script placed them at ([`ExplosionFx::turn`]).
+    explosions_placed_turned: u32,
     /// Explosions in or by water whose own model was not drawn, and the water surfaces
     /// thrown up (`WATER_SURFACE_EXPLOSION`).
     explosions_in_water: u32,
@@ -896,9 +899,19 @@ fn explosions(
             ExplosionLook::WaterSurface => fx.water_surfaces += 1,
             ExplosionLook::Own => {}
         }
+        let turn = b.turn.filter(|_| b.look == ExplosionLook::Own);
         let world_up = b.look == ExplosionLook::WaterSurface || combat.forms.explosions.get(&b.explosion).is_some_and(|s| s.flags.iter().any(|f| f == WORLD_ORIENTATION));
-        let place = Transform::from_translation(Vec3::from_array(b.point)).with_rotation(explosion_rotation(world_up, b.normal));
-        if !world_up && b.normal.is_some() && b.look == ExplosionLook::Own {
+        let place = Transform::from_translation(Vec3::from_array(b.point)).with_rotation(explosion_rotation(world_up, turn, b.normal));
+        if let Some(a) = turn {
+            let [x, y, z] = a.map(f32::to_degrees);
+            let name = combat.forms.explosions.get(&b.explosion).and_then(|s| s.edid.as_deref()).unwrap_or("?");
+            if world_up {
+                info!("shot fx: explosion {name} always uses the world's orientation: upright, not turned ({x:.1}, {y:.1}, {z:.1}) deg as the reference it was placed at");
+            } else {
+                info!("shot fx: explosion {name} turned ({x:.1}, {y:.1}, {z:.1}) deg as the reference it was placed at");
+                fx.explosions_placed_turned += 1;
+            }
+        } else if !world_up && b.normal.is_some() && b.look == ExplosionLook::Own {
             fx.explosions_aligned += 1;
         }
         let (holder, length) = match model.and_then(|m| load(&mut models, &mut fx, "explosion", m).map(|pm| (m, pm))) {
@@ -999,9 +1012,14 @@ fn age_flashes(mut commands: Commands, time: Res<Time>, mut flashes: Query<(Enti
 pub const WORLD_ORIENTATION: &str = "Always Uses World Orientation";
 
 /// How an explosion's model is turned (game space): upright when it always uses the
-/// world's orientation or no ground was found, else its +z along the ground's normal
-/// (the shortest turn from up).
-pub fn explosion_rotation(world_up: bool, normal: Option<[f32; 3]>) -> Quat {
+/// world's orientation; as the reference a script placed it at when that one is turned
+/// (`turn`, its angles; #10059); else its +z along the ground's normal (the shortest turn
+/// from up), upright when no ground was found.
+pub fn explosion_rotation(world_up: bool, turn: Option<[f32; 3]>, normal: Option<[f32; 3]>) -> Quat {
+    if let Some(angles) = turn.filter(|_| !world_up) {
+        // The reference's matrix is row by row.
+        return Quat::from_mat3(&Mat3::from_cols_array(&fnv_world::transform::ref_rotation(angles)).transpose());
+    }
     match normal.map(Vec3::from_array).filter(|n| !world_up && n.length_squared() > 1e-6) {
         Some(n) => Quat::from_rotation_arc(Vec3::Z, n.normalize()),
         None => Quat::IDENTITY,
@@ -1016,7 +1034,10 @@ fn report(mut exit: MessageReader<AppExit>, fx: Res<ShotFx>) {
         );
         info!("shot fx: {} effect models played their own animation, {} explosion screen effects", fx.animated, fx.screen_effects);
         if fx.explosions > 0 {
-            info!("shot fx: {} explosions turned to the ground under them, {} upright", fx.explosions_aligned, fx.explosions - fx.explosions_aligned);
+            info!("shot fx: {} explosions turned to the ground under them, {} upright", fx.explosions_aligned, fx.explosions - fx.explosions_aligned - fx.explosions_placed_turned);
+            if fx.explosions_placed_turned > 0 {
+                info!("shot fx: {} explosions turned as the reference they were placed at", fx.explosions_placed_turned);
+            }
         }
         if fx.explosions_in_water + fx.water_surfaces > 0 {
             info!("shot fx: {} explosions in water drawn as {} water surfaces thrown up", fx.explosions_in_water, fx.water_surfaces);
@@ -1063,6 +1084,29 @@ mod tests {
             last = s;
         }
         assert_eq!(flash_light_share(0.05, 0.0), 0.0);
+    }
+
+    /// #10059: turned as the reference a script placed it at, clockwise seen from above as a
+    /// reference's z angle is; a hit's follows the ground; world orientation stays upright.
+    #[test]
+    fn a_placed_explosion_is_turned_as_its_reference() {
+        use std::f32::consts::FRAC_PI_2;
+        let slope = Some([0.6, 0.0, 0.8]);
+        let turned = explosion_rotation(false, Some([0.0, 0.0, FRAC_PI_2]), slope);
+        assert!((turned * Vec3::X).abs_diff_eq(Vec3::NEG_Y, 1e-5), "{}", turned * Vec3::X);
+        assert!((turned * Vec3::Y).abs_diff_eq(Vec3::X, 1e-5));
+        assert!((turned * Vec3::Z).abs_diff_eq(Vec3::Z, 1e-5), "not the ground's normal");
+        // All three angles: as the reference itself is drawn.
+        let angles = [0.3, -0.2, 1.1];
+        let m = fnv_world::transform::ref_rotation(angles);
+        let v = explosion_rotation(false, Some(angles), None) * Vec3::new(1.0, 2.0, 3.0);
+        let row = |i: usize| m[i * 3] + 2.0 * m[i * 3 + 1] + 3.0 * m[i * 3 + 2];
+        assert!(v.abs_diff_eq(Vec3::new(row(0), row(1), row(2)), 1e-4), "{v}");
+        // No reference's angles: the ground's normal, and upright without ground.
+        assert!((explosion_rotation(false, None, slope) * Vec3::Z).abs_diff_eq(Vec3::new(0.6, 0.0, 0.8), 1e-5));
+        assert_eq!(explosion_rotation(false, None, None), Quat::IDENTITY);
+        // "Always Uses World Orientation": upright whatever it was placed at.
+        assert_eq!(explosion_rotation(true, Some([0.0, 0.0, FRAC_PI_2]), slope), Quat::IDENTITY);
     }
 
     #[test]

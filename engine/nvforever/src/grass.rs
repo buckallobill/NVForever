@@ -42,7 +42,7 @@ use bevy::math::Affine3A;
 use bevy::mesh::{Indices, MeshTag, MeshVertexAttribute, MeshVertexBufferLayoutRef, PrimitiveTopology, VertexFormat};
 use bevy::pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline, MeshPipelineKey};
 use bevy::prelude::*;
-use bevy::render::render_resource::{AsBindGroup, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError};
+use bevy::render::render_resource::{AsBindGroup, RenderPipelineDescriptor, SpecializedMeshPipelineError};
 use bevy::render::renderer::{RenderAdapter, RenderDevice};
 use bevy::render::storage::ShaderBuffer;
 use bevy::shader::{ShaderDefVal, ShaderRef};
@@ -102,28 +102,7 @@ const PROTO_LABEL: &str = "grass model vertices";
 /// `GrassVertex`).
 pub const ATTRIBUTE_GRASS_VERTEX: MeshVertexAttribute = MeshVertexAttribute::new("Grass_Vertex", 0x4E56_4647_7261_7376, VertexFormat::Uint32);
 
-/// The `GrassParams` uniform of grass.wesl.
-#[derive(Clone, Copy, Debug, Default, ShaderType, Reflect)]
-pub struct GrassParams {
-    /// xyz: wind direction (Bevy world space, horizontal, unit); w: how far a vertex with
-    /// sway weight 1 moves (game units).
-    pub wind: Vec4,
-    /// x: wave angular speed (rad/s); y: distance at which the grass starts to go; z:
-    /// distance over which it goes (game units); w: the shape's tuft height before the plant's
-    /// scale (game units), for the canopy's root shading (grass.wesl `NVF_CANOPY`).
-    pub motion: Vec4,
-    /// x: factor on the ambient light; y: factor on every other light (the sun).
-    pub light: Vec4,
-    /// Parameters before the most recent change; used only on that rendered frame.
-    pub previous_wind: Vec4,
-    pub previous_motion: Vec4,
-    /// x: rendered frame of the change (FrameCount increments in Last).
-    pub change_frame: UVec4,
-    /// x: the shape's reach from its foot across (game units, before the plant's scale, at
-    /// least 4), for the instanced path's tuft normals (grass.wesl `GRASS_TUFT_NORMALS`);
-    /// yzw unused.
-    pub shape: Vec4,
-}
+pub use nvf_shader_types::GrassParams;
 
 /// The extension part of [`GrassMaterial`]: the vertex shader of the main pass and the
 /// prepass (so the depth matches), and the main pass's fragment shader, which softens

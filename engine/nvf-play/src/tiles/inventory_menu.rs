@@ -1585,8 +1585,9 @@ pub(crate) fn feed(mut script: ResMut<ScriptState>, switch: Res<TileMenus>, from
     let ctrl_single = m.qtt_select_short_keys && ctrl;
     let pad_menu = crate::pad::MenuAt { code: Some(fnv_game::game::menus::INVENTORY), tab: 0 };
     let physical = frame_keys(&mut input, &devices, game, pad_menu);
-    let report = fnv_game::ui_input::step(game, &[menu], &input, &fnv_ui::input::no_measure);
+    let mut report = fnv_game::ui_input::step(game, &[menu], &input, &fnv_ui::input::no_measure);
     let ui = &game.ui_tree;
+    list::press_beside_marker(ui, &[menu], &input, &mut report);
     let moved = at != state.last_at;
     let right = aid_right || devices.mouse.just_pressed(MouseButton::Right);
     // What is under the pointer itself; looked for again only when it is needed.
@@ -1709,7 +1710,7 @@ pub(crate) fn feed(mut script: ResMut<ScriptState>, switch: Res<TileMenus>, from
             }
         }
     }
-    if let Some((_, Some(to))) = report.over.filter(|_| !mobile.control) {
+    if let Some((_, Some(to))) = report.over.filter(|_| !mobile.control && tiles.view.drag.is_none()) {
         match items_tile(ui, &tiles.view, tabs, to) {
             Some(ItemsTile::Tab(i)) => {
                 out.hovered.write(TabHovered(i));
@@ -2917,6 +2918,57 @@ mod tests {
         app.update();
         assert!(app.world().resource::<ButtonInput<MouseButton>>().pressed(MouseButton::Left),"scrollbar never clears physical mouse ownership");
         assert_eq!(app.world().resource::<InventoryTiles>().view.value(Side::Player),4.0,"the physical mouse pages the same native view once");
+    }
+
+    /// #10129: the mouse drags the page's marker from beside its strip, and the pointer straying
+    /// over the rows meanwhile chooses none of them.
+    #[test]
+    fn the_mouse_drags_the_marker_from_beside_it_and_chooses_no_row_on_the_way() {
+        use bevy::prelude::*;
+        let (mut app, point) = native_scrollbar_fixture();
+        {
+            // The strip 6 wide, 12 in a bar 32 wide, as the game's.
+            let mut script = app.world_mut().resource_mut::<ScriptState>();
+            let ui = &mut script.rt.as_mut().unwrap().game.ui_tree;
+            let named = |ui: &Ui, name: &str| {
+                let mut stack = vec![ui.menu(INVENTORY_MENU).unwrap()];
+                loop {
+                    let t = stack.pop().unwrap();
+                    if ui.tile(t).name == name { return t; }
+                    stack.extend(ui.tile(t).children.iter().copied());
+                }
+            };
+            let (marker, page) = (named(ui, list::MARKER), named(ui, list::PAGE_DOWN));
+            for (tile, name, value) in [(marker, "x", 12.0), (marker, "width", 6.0), (page, "width", 32.0)] {
+                ui.set_trait(tile, name, fnv_ui::Value::Num(value));
+            }
+            ui.update();
+        }
+        // The fixture's marker stood 20 wide round `point`: 8 left of its middle is 2 in the bar.
+        let beside = point + Vec2::new(-8.0, 0.0);
+        let button = |app: &mut App, state| {
+            app.world_mut().write_message(bevy::input::mouse::MouseButtonInput { button: MouseButton::Left, state, window: Entity::PLACEHOLDER });
+        };
+        let to = |app: &mut App, at: Vec2| {
+            app.world_mut().resource_mut::<PipBoyScreen>().pointer = Some(at);
+            app.update();
+        };
+        to(&mut app, beside);
+        button(&mut app, bevy::input::ButtonState::Pressed);
+        app.update();
+        assert!(app.world().resource::<InventoryTiles>().view.drag.is_some(), "the press beside the strip holds the marker");
+        // Down 60 and over the rows at the bar's side.
+        to(&mut app, beside + Vec2::new(-100.0, 40.0));
+        to(&mut app, beside + Vec2::new(-100.0, 60.0));
+        assert_eq!(app.world().resource::<InventoryTiles>().view.value(Side::Player), 3.0);
+        assert_eq!(app.world().resource::<ActiveMenu>().0.as_ref().unwrap().selected[Side::Player as usize], 0, "no row chosen on the way");
+        let seen = app.world().resource::<NativeGuardSeen>();
+        assert_eq!((seen.selects, seen.used, seen.ones), (0, 0, 0));
+        button(&mut app, bevy::input::ButtonState::Released);
+        app.update();
+        assert!(app.world().resource::<InventoryTiles>().view.drag.is_none());
+        to(&mut app, beside);
+        assert_eq!(app.world().resource::<InventoryTiles>().view.value(Side::Player), 3.0, "let go, it stays");
     }
 
     #[test]

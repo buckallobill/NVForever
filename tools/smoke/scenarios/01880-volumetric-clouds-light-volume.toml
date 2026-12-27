@@ -2,7 +2,7 @@
 name = "volumetric-clouds-light-volume"
 source = "[design, #3032 stage 2g, checkpoints B1 and B2] docs/design/graphics-enhanced.md §3.23 (the light volume), engine/nvforever/src/volumetric_clouds_lightvol.rs (gpu, LvSchedule), volumetric_clouds_lightvol.wesl (lv_produce), volumetric_clouds_march.wesl (vc_light_handoff, LIGHT_VOLUME): at Goodsprings at noon under NVBlackMountainWeather with the row on, the light volume turns on with its activation line (both levels, 128 x 128 x 25 (the 24,000-unit domain) at 500 and 4,000 across, two sets a level and their bytes, the write route, sweeps over 8 and 32 frames, two near taps by default), its producer and the trace's light-volume variant compile, and the trace draws, without a shader, pipeline or rendering error"
 areas = ["renderer", "graphics", "weather"]
-paths = ["engine/nvforever/src/volumetric_clouds*", "engine/nvforever/src/medium*"]
+paths = ["engine/nvf-shader-types/src/lib.rs", "engine/nvforever/src/volumetric_clouds*", "engine/nvforever/src/medium*"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PIPELINE_LOG = "1" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--weather", "NVBlackMountainWeather", "--graphics-only", "volumetric-clouds"]
 run_seconds = 20

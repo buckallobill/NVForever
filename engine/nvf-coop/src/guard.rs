@@ -13,7 +13,7 @@
 //!   it is dropped. The reliable stream's items have one per guest and item kind, for
 //!   the kinds that have a rate ([`Guard::admit_item`]; kept until the guest says Hello
 //!   again or leaves).
-//! - **Host-only messages** (Welcome, Full, Who, Names, and the world's: Npcs, Lines,
+//! - **Host-only messages** (Welcome, Full, WrongPassword, Who, Names, and the world's: Npcs, Lines,
 //!   Presence, Wear, Clock, Scene, Actors) from a guest are dropped.
 //! - **Hello**: the name keeps its printable characters only, cut to
 //!   [`crate::net::NAME_MAX`] bytes. (The lobby's proof is the session's
@@ -105,6 +105,9 @@ pub enum Kind {
     RewardEarly,
     /// What an actor did (`crate::acts`): unreliable kind-32 lane in both directions.
     Acts,
+    /// A guest's loading screen ended (`crate::repl::loading_ended`): a reliable item with a
+    /// rate of its own; its rules are those of its [`Kind::Item`].
+    LoadingEnded,
     /// The host's sneak view of a guest (`crate::sneak`): optional kind-32 lane, host only.
     Sneak,
     /// The host's cloaked actors (`crate::stealth`): optional kind-32 lane, host to guest only.
@@ -135,9 +138,11 @@ const TICKS: f32 = 1000.0 / TICK.as_millis() as f32;
 /// automatic weapon or a shotgun's pellets land, a burst of 40 and 30 a second; unlocks
 /// 2 a second, doors 4, revives 1. A guest's reliable items: a carried object's poses
 /// (sent 20 times a second) 30 a second, drops and takes 10, a digest's items (one
-/// every few seconds, a crowded area's in several) 4, and the syncing screen's ask, the
-/// only effect a guest sends, one per 5 seconds: each ask makes the host send the
-/// guest's whole area again; its blasts, a launcher's volley or a thrown handful, each
+/// every few seconds, a crowded area's in several) 4, and the syncing screen's ask, one
+/// per 5 seconds: each ask makes the host send the guest's whole area again; the end of a
+/// loading screen, the only other effect a guest sends, a burst of 4 and one a second,
+/// counted apart because a joining guest's ask follows one within a second; its blasts,
+/// a launcher's volley or a thrown handful, each
 /// with a water splash beside it (two items), a burst of 24 and 12 a second; its shared-loot
 /// opens, closes and requests (a take-all of a large container is a few items) a burst of 20 and 10 a second; its mine
 /// messages (a thrown handful of mines, its skills when they change), a burst
@@ -164,6 +169,7 @@ pub fn default_rate(kind: Kind) -> Option<Rate> {
         Kind::Item(repl_kind::LOOSE) => r(20.0, 10.0),
         Kind::Item(repl_kind::DIGEST) => r(16.0, 4.0),
         Kind::Item(repl_kind::EFFECTS) => r(1.0, 0.2),
+        Kind::LoadingEnded => r(4.0, 1.0),
         Kind::Item(repl_kind::LOOT) => r(20.0, 10.0),
         Kind::Item(repl_kind::BLAST) => r(24.0, 12.0),
         // An automatic weapon's shots, a few a second each with its spark, decal and blood
@@ -490,10 +496,11 @@ impl Guard {
             self.note(kind, Reason::Bounds, Some(id));
             return Verdict::Drop(Reason::Bounds);
         }
-        if let Some(rate) = self.rate(kind) {
-            let b = self.item_buckets.entry((id, kind)).or_insert(Bucket { tokens: rate.burst, at: now });
+        let limited = if crate::repl::loading_ended(item) { Kind::LoadingEnded } else { kind };
+        if let Some(rate) = self.rate(limited) {
+            let b = self.item_buckets.entry((id, limited)).or_insert(Bucket { tokens: rate.burst, at: now });
             if !take_token(b, rate, now) {
-                self.note(kind, Reason::Rate, Some(id));
+                self.note(limited, Reason::Rate, Some(id));
                 return Verdict::Drop(Reason::Rate);
             }
         }
@@ -512,10 +519,10 @@ impl Guard {
             return Err(Reason::Rate);
         }
         match msg {
-            Msg::Welcome { .. } | Msg::Full { .. } | Msg::Incompatible { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Restarting | Msg::RewardEarly(_) | Msg::Names { .. } => Err(Reason::HostOnly),
+            Msg::Welcome { .. } | Msg::PasswordRequest { .. } | Msg::WrongPassword { .. } | Msg::Full { .. } | Msg::Incompatible { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Restarting | Msg::RewardEarly(_) | Msg::Names { .. } => Err(Reason::HostOnly),
             Msg::JoinDiag(crate::net::DiagPacket::ProfileReq { .. }) => Ok(None),
             Msg::JoinDiag(_) => Err(Reason::HostOnly),
-            Msg::Npcs { .. } | Msg::Lines { .. } | Msg::Presence { .. } | Msg::Wear { .. } | Msg::Clock(_) | Msg::Scene(_) | Msg::Actors { .. } | Msg::Sneak(_) | Msg::Stealth(_) | Msg::OutCold(_) => Err(Reason::HostOnly),
+            Msg::Npcs { .. } | Msg::Lines { .. } | Msg::Presence { .. } | Msg::Wear { .. } | Msg::Clock(_) | Msg::Scene(_) | Msg::StoryWait(_) | Msg::Actors { .. } | Msg::Sneak(_) | Msg::Stealth(_) | Msg::OutCold(_) => Err(Reason::HostOnly),
             Msg::Revive { perks, .. } => {
                 *perks &= revive_perk::KNOWN;
                 Ok(None)
@@ -523,7 +530,7 @@ impl Guard {
             Msg::ReviveAnswer { answer, .. } => bounded(*answer <= revive_answer::MAX),
             // Their checks are the world's rules (`crate::world`).
             Msg::Hit { .. } | Msg::Unlock { .. } | Msg::Lockout { .. } | Msg::Door { .. } => Ok(None),
-            Msg::Hello { name, .. } => {
+            Msg::Hello { name, .. } | Msg::PasswordReply { name, .. } => {
                 *name = clean_name(name);
                 Ok(None)
             }
@@ -1146,11 +1153,11 @@ mod tests {
     fn messages_only_the_host_sends_are_dropped() {
         let mut g = Guard::default();
         let now = Instant::now();
-        for mut msg in [Msg::Welcome { id: 1, proof: 0, agreed: Default::default() }, Msg::Full { proof: 0 }, Msg::Who, Msg::Names { names: vec![(0, "Host".into())] }, Msg::Stealth(Default::default())] {
+        for mut msg in [Msg::Welcome { id: 1, proof: 0, agreed: Default::default() }, Msg::Full { proof: 0 }, Msg::PasswordRequest { proof: 0 }, Msg::WrongPassword { proof: 0 }, Msg::Who, Msg::Names { names: vec![(0, "Host".into())] }, Msg::Stealth(Default::default())] {
             assert_eq!(check(&mut g, &mut msg, now), refused(Reason::HostOnly), "{msg:?}");
         }
-        assert_eq!(g.bad(1), 5);
-        assert_eq!(g.stats().dropped.iter().map(|d| d.2).sum::<u64>(), 5);
+        assert_eq!(g.bad(1), 7);
+        assert_eq!(g.stats().dropped.iter().map(|d| d.2).sum::<u64>(), 7);
         for mut msg in [Msg::Ping, Msg::Bye { id: 1 }] {
             assert_eq!(check(&mut g, &mut msg, now), Verdict::Accept);
         }

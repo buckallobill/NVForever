@@ -478,6 +478,8 @@ fn female_parts_models_and_default_hair() {
     let a = r.resolve(FormId(WOMAN), FormId(0x904)).unwrap();
     assert!(a.female);
     assert_eq!(a.race_height, f64::from(0.95f32));
+    // No height of its own: the race's, for her sex.
+    assert_eq!(a.height, f64::from(0.95f32));
     assert_eq!(roles(&a), vec!["head:head headfemale.nif", "hair hairbase.nif", "armor outfitf.nif"]);
 }
 

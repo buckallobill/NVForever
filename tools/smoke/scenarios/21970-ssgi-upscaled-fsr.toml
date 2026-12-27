@@ -2,7 +2,7 @@
 name = "ssgi-upscaled-fsr"
 source = "[design, #5222] engine/nvforever/src/ssgi.rs half_size: FSR at Performance (half the picture each way, 1920 x 1080 drawn at 960 x 540) gives half targets of 480 x 270; the pass draws without a pipeline or rendering error"
 areas = ["renderer", "graphics"]
-paths = ["engine/nvforever/src/ssgi.rs", "engine/nvforever/src/ssgi.wesl"]
+paths = ["engine/nvf-shader-types/src/lib.rs", "engine/nvforever/src/ssgi.rs", "engine/nvforever/src/ssgi.wesl"]
 env = { NVF_PLAY_TEST_PIPELINE_LOG = "1" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--size", "1920x1080", "--graphics-only", "ssgi", "--upscaler", "fsr", "--upscaler-quality", "performance"]
 run_seconds = 20

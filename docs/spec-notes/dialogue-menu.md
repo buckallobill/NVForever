@@ -391,3 +391,9 @@ Not read, and still [hypothesis] or open:
   choices came up after a button step, and Enter took a choice where a named and a mouse try did
   not; nothing here changes `crate::dialogue`'s keys on them;
 - the band and the name for a line with no text; dragging the marker.
+
+## Fallback after repeated layout failures
+
+[design] After three failed tile layout attempts for the same dialogue view and list
+(`FAILED_DRAWS` in `engine/nvf-play/src/tiles/dialog_menu.rs`), the hand-built dialogue
+menu is kept until the view or list changes or the conversation ends.

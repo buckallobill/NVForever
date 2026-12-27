@@ -21,6 +21,7 @@
 //! Every blob is little-endian ([`crate::coop_tables::W`]); one that does not parse is
 //! ignored. Log lines start `arm wrestling:`.
 
+use crate::sim::RefNames as _;
 use crate::coop_tables::{game, Tables, R, W};
 use crate::extra_games::{self, ExtraGames};
 use bevy::prelude::*;

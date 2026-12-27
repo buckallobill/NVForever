@@ -7,7 +7,7 @@
 //! and 44 of the mesh view bind group); without it neither, so the text compiled without the
 //! def is the one compiled before the hook.
 
-mod support;
+use crate::support;
 use support::{Compiled, Compiler};
 
 /// Whether the composed module declares group 0, binding `binding`.

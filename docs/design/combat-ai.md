@@ -31,7 +31,7 @@ shots are aimed from the eyes and drawn from the weapon's muzzle (§9).
   hit volume of its own, so a hit counts as the torso [design]. The player's own shots
   and other rays (blasts, picks) pass it as before.
 - Damage goes through `Game::hit` on the player's Health; armour the player wears counts.
-- At 0 health the player dies: every control is held (`ScriptState::locks`), the screen
+- With less than 1 health left the player dies: every control is held (`ScriptState::locks`), the screen
   says "You are dead." The death camera (`engine/nvforever/src/death_cam.rs`, owner
   request 2026-10-16) [design, every constant]: the body drops as a ragdoll; in first
   person the view stays fixed to its head, in third person the camera keeps its place
@@ -421,6 +421,8 @@ In ours:
 - **The player's companions** stand for the player here: the actor is after them by its
   order alone, so its allies do not take a companion for its attacker, unless the companion
   hit it [design].
+- **In co-op** a guest's stand-in counts as the player, and is detected or not by itself:
+  spec-notes/combat-groups.md, "Scripted fights in co-op" [design, #8571].
 
 Before #2520 Jean-Baptiste took up the customer's fight and his own OnStartCombat failed
 Birds of a Feather (VMS29a stage 200) on every first visit.
@@ -1051,7 +1053,12 @@ Not checked: comrades with no sight of the player, and a group indoors.
   steps back from a gunman, and out of its own weapon's blast, where it could not fire.
   A Foolhardy protectron had walked backwards at a crawl from a mutant with a bat until
   it died, which looked like fleeing [observed: player report R-EB9TP39G's log]. The
-  original's rule is not known: observer check 9221-foolhardy-gunman-against-melee. Log:
+  original does step back: a protectron and a rifleman at Confidence 4 and at 2, each with
+  the player kept at 52 to 81 units, walk backwards facing the player and firing, at 37-38
+  units/s (protectron, 88 to 94 % of the time) and 78-111 (the rifleman, without a pause or
+  in bursts, either Confidence), whether the player holds a melee weapon or a rifle; the distance at which it
+  starts and ends was not measured [observed 2026-12-26: jobs
+  p62b_gunman_against_melee_9221, p62b_gunman_against_rifle_9221]. So ours is a departure. Log:
   `stands and fires at … , in melee … units away: no step back`; the battle summary
   counts `stood instead`.
   Accepted as built, Foolhardy people included (owner decision 2026-12-22, #9623): an exception to the

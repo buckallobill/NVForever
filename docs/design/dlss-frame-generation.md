@@ -82,7 +82,8 @@ and calls after: at most three moves can happen meanwhile).
 3. **UI colour and alpha** (after the UI, before Bevy's upscaling blit; 2026-11-23): the UI drawn a
    second time, alone, over transparent black (`fg_ui_layer.rs`), in the main texture's format
    (`Rgba16Float`); every Bevy UI pipeline blends with `ALPHA_BLENDING`, so its alpha is the UI's
-   coverage. A full-screen pass makes the UI colour and alpha from it, the frame and the HUD-less
+   coverage. An open tool's panel, which egui draws after the UI, is put over it (#8789;
+   [frame-generation](frame-generation.md), "The HUD and menus"). A full-screen pass makes the UI colour and alpha from it, the frame and the HUD-less
    copy, in `Rgba8Unorm` holding sRGB-encoded values: the alpha is the layer's, the colour
    (premultiplied) is `encode(Final) - (1 - UI.A) * Hudless`, so DLSS-G's blend (`Final = UI.RGB
    + (1 - UI.A) * Hudless`, §5.1) gives back the real frame exactly over its own background and

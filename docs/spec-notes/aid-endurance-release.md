@@ -63,7 +63,9 @@ passes without a binary64 tie. An ambiguous Wait cutoff also keeps the legacy pa
 
 [design] Preserve positive membership in optional `aid_ingestions_v1` on the native
 game snapshot, associated with stable effect IDs. Restore matching authored slots,
-actor, source and supported modifier/script state only. An already removed
+actor, source and supported modifier/script state only. An effect that started from an
+entry a script had changed (`ActiveEffect::scripted`) is matched with what it kept of that
+entry, not with the record's slot (#9747). An already removed
 historical anchor is allowed; a surviving effect does not earn proof by matching
 someone else's metadata. The field does not store deadlines, an execution plan,
 or callback continuations. Committed numeric releases save as due rather than as

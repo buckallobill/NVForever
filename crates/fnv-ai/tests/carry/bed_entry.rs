@@ -231,3 +231,16 @@ fn one_lying_in_its_bed_already_does_not_walk_out_to_the_marker() {
     assert!(trips(&s, R_SLEEP_C).is_empty());
     assert_eq!(s.ai.agents[&ACTOR].using, Some(BED_REF));
 }
+
+/// #10115: a Sleep package "in cell", the sleeper there already and the bed far off: it
+/// walks round the frame to the marker first, and gets in once.
+#[test]
+fn a_sleeper_in_its_cell_walks_to_a_far_beds_marker() {
+    let mut f = sent(PackageType::Sleep, BED_C, 0);
+    f.data.package_defs.get_mut(&FormId(P_SLEEP_C)).unwrap().location = Some(Location { kind: LocationKind::InCell(Some(FormId(CELL_C))), radius: 0 });
+    let mut s = with(&f, &[R_SLEEP_C], &[FRAME], &[RIGHT]);
+    let way = whole_way(&mut s, R_SLEEP_C, &[RIGHT]);
+    assert!(!through_frame(&way), "{way:?}");
+    assert!(dist(s.feet(R_SLEEP_C), RIGHT) <= 32.0, "{:?}", s.feet(R_SLEEP_C));
+    assert_eq!(trips(&s, R_SLEEP_C), [RIGHT]);
+}

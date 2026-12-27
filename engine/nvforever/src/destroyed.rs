@@ -48,8 +48,10 @@ pub struct DestroyedPlugin;
 impl Plugin for DestroyedPlugin {
     fn build(&self, app: &mut App) {
         // After the full-detail ring streams its cells and before fade_ring gives its
-        // cells' new meshes their range (#5047).
-        app.add_systems(Update, (staged_shapes, swap_models).after(crate::world::stream).after(crate::full_detail::stream).before(crate::full_detail::fade_ring));
+        // cells' new meshes their range (#5047). The swap comes after the intact model's
+        // smoke is switched off: the look that finds the wreck can fall in the very frame
+        // the stage changes, and the model would go with its smoke still on (#10204).
+        app.add_systems(Update, (staged_shapes, swap_models.after(crate::particles::staged_addons)).after(crate::world::stream).after(crate::full_detail::stream).before(crate::full_detail::fade_ring));
     }
 }
 

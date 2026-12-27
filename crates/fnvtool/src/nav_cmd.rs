@@ -105,11 +105,11 @@ pub fn run(cmd: NavCmd) -> anyhow::Result<Value> {
     match cmd {
         NavCmd::Survey { w } => with_lo(&w, |lo, schema| Ok(survey(lo, &WorldIndex::build(lo, schema), &NavRecords::read(lo)))),
         NavCmd::Graph { w, space } => with_lo(&w, |lo, schema| crate::nav_path::graph_cmd(lo, schema, space.as_deref())),
-        NavCmd::Obstacles { w, space } => with_lo(&w, |lo, schema| crate::nav_path::obstacles_cmd(lo, schema, space.as_deref())),
+        NavCmd::Obstacles { w, space } => with_lo(&w, |lo, schema| crate::nav_path::obstacles_cmd(lo, schema, space.as_deref(), &w)),
         NavCmd::Cells { w, space } => with_lo(&w, |lo, schema| crate::nav_path::cells_cmd(lo, schema, &space)),
         NavCmd::Near { w, at, space, radius } => with_lo(&w, |lo, schema| crate::nav_path::near_cmd(lo, schema, &at, &space, radius)),
         NavCmd::Observed { w, samples, min_walk } => with_lo(&w, |lo, schema| crate::nav_path::observed_cmd(lo, schema, &samples, min_walk)),
-        NavCmd::Path { w, ends, opts } => with_lo(&w, |lo, schema| crate::nav_path::path_cmd(lo, schema, &ends, &opts)),
+        NavCmd::Path { w, ends, opts } => with_lo(&w, |lo, schema| crate::nav_path::path_cmd(lo, schema, &ends, &opts, &w)),
         NavCmd::Walk { w, ends, opts, walk } => {
             let data_dir = w.lo.data_dir.clone();
             let esm_schema = w.schema.clone();

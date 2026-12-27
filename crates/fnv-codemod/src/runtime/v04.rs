@@ -19,13 +19,17 @@ use crate::phase4c_bridge::{self, Phase4cBridgeHost};
 use crate::phase4c_procedural::{self, Phase4cProceduralCommand, Phase4cProceduralHost};
 use crate::phase4c_world::{self, Phase4cWorldCommand, Phase4cWorldHost, Phase4cWorldResult};
 
+use fnv_game::functions::AV_NAMES;
+use fnv_sim::{forms::ItemKind, FormId};
+
 use fnv_codemod_wit::v04 as wit_v04;
 pub(super) use wit_v04::nvforever::api0_4_0::{
-    anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats, dialogue_v04,
-    events_v04, external_bridge, motion_debug, motion_kernels, motion_types, movement_control,
+    anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats, content_v04,
+    dialogue_v04, events_v04, external_bridge, forms_v04, motion_debug, motion_kernels, motion_types, movement_control,
     physical_rig, pose_control, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04,
     world_destruct,
 };
+pub(super) use wit_v04::nvforever::api0_4_0::{actor_control_v04, coop_revive_v04, lang_v04, screen_v04, second_action_v04, split_premades_v04, world_read_v04};
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
 
 /// `on-event-v04`: `(event) -> ()`.
@@ -2423,6 +2427,344 @@ fn from_wit_dialogue_stage(stage: dialogue_v04::DialogueStageSpec) -> phase4c_wo
         voice_asset: stage.voice_asset,
         voice_actor: stage.voice_actor,
         voice_duration_secs: stage.voice_duration_secs,
+    }
+}
+
+/// The BMDT biped flag bits in order [documented: xEdit ARMO BMDT; docs/spec-notes/actors.md].
+const BIPED_SLOTS: [forms_v04::BipedSlots; 20] = [
+    forms_v04::BipedSlots::HEAD,
+    forms_v04::BipedSlots::HAIR,
+    forms_v04::BipedSlots::UPPER_BODY,
+    forms_v04::BipedSlots::LEFT_HAND,
+    forms_v04::BipedSlots::RIGHT_HAND,
+    forms_v04::BipedSlots::WEAPON,
+    forms_v04::BipedSlots::PIP_BOY,
+    forms_v04::BipedSlots::BACKPACK,
+    forms_v04::BipedSlots::NECKLACE,
+    forms_v04::BipedSlots::HEADBAND,
+    forms_v04::BipedSlots::HAT,
+    forms_v04::BipedSlots::EYE_GLASSES,
+    forms_v04::BipedSlots::NOSE_RING,
+    forms_v04::BipedSlots::EARRINGS,
+    forms_v04::BipedSlots::MASK,
+    forms_v04::BipedSlots::CHOKER,
+    forms_v04::BipedSlots::MOUTH_OBJECT,
+    forms_v04::BipedSlots::BODY_ADDON1,
+    forms_v04::BipedSlots::BODY_ADDON2,
+    forms_v04::BipedSlots::BODY_ADDON3,
+];
+
+impl forms_v04::Host for Data {
+    async fn apparel(
+        &mut self,
+        f: u32,
+    ) -> wasmtime::Result<Result<forms_v04::ApparelStats, types::Error>> {
+        if let Err(e) = self.v04_api("forms-v04") {
+            return Ok(Err(e));
+        }
+        Ok(self.inspect(move |g| apparel_stats(g, FormId(f))).await)
+    }
+}
+
+/// What [`forms_v04`]'s `apparel` answers: the figures the game itself uses now, so a
+/// value a script or another mod changed this session is the changed one.
+fn apparel_stats(
+    g: &super::Game<'_>,
+    item: FormId,
+) -> Result<forms_v04::ApparelStats, types::Error> {
+    let Some(armor) = g.world.resolve_item(item) else {
+        let known = g.data.sig(item).is_some() || g.world.forms.get(item).is_some();
+        return Err(if known {
+            gameplay::error(ErrorCode::WrongType, "form is not apparel")
+        } else {
+            gameplay::error(ErrorCode::NotFound, "unknown form")
+        });
+    };
+    if armor.kind != ItemKind::Armor {
+        return Err(gameplay::error(ErrorCode::WrongType, "form is not apparel"));
+    }
+    let mask = g.world.effective_slots(item).unwrap_or(0);
+    Ok(forms_v04::ApparelStats {
+        damage_threshold: g.world.effective_armor_dt(item).unwrap_or(0.0),
+        damage_resistance: g.world.effective_armor_dr(item).unwrap_or(0.0),
+        slots: BIPED_SLOTS
+            .iter()
+            .enumerate()
+            .filter(|(bit, _)| mask & (1 << bit) != 0)
+            .fold(forms_v04::BipedSlots::empty(), |all, (_, slot)| all | *slot),
+        full_condition: g.world.effective_health(item).unwrap_or(0).max(0) as u32,
+        bonuses: g
+            .apparel_bonuses(item)
+            .into_iter()
+            .map(|b| forms_v04::ApparelBonus {
+                actor_value: AV_NAMES
+                    .get(usize::from(b.code))
+                    .map_or_else(|| b.code.to_string(), |n| (*n).to_owned()),
+                magnitude: b.amount as f32,
+                conditional: b.conditional,
+            })
+            .collect(),
+    })
+}
+
+/// The most a knock-down's shove may be on one axis (game units a second).
+const MAX_SHOVE: f32 = 2000.0;
+
+fn knockable_actor(g: &fnv_game::Game<'_>, r: u32) -> Result<fnv_sim::FormId, types::Error> {
+    let id = fnv_sim::FormId(r);
+    let is_actor = id == fnv_sim::FormId::PLAYER_REF
+        || matches!(fnv_game::functions::base_of(g, id).and_then(|b| g.data.sig(b)).as_ref(), Some(b"NPC_" | b"CREA"));
+    if is_actor {
+        Ok(id)
+    } else {
+        Err(gameplay::error(ErrorCode::WrongType, "reference is not an actor".to_string()))
+    }
+}
+
+impl actor_control_v04::Host for Data {
+    /// `Game::knock_down`: the engine lays the body down (its ragdoll, the controls held).
+    async fn knock_down(&mut self, actor: u32, shove: types::Vec3) -> wasmtime::Result<Result<bool, types::Error>> {
+        if let Err(e) = self.v04_claim_stage("actor-control-v04", "game.write") {
+            return Ok(Err(e));
+        }
+        let shove = [shove.x, shove.y, shove.z];
+        if shove.iter().any(|v| !v.is_finite() || v.abs() > MAX_SHOVE) {
+            return Ok(Err(invalid_arg(format!("shove must be finite and at most {MAX_SHOVE} on each axis"))));
+        }
+        Ok(self
+            .game("game.write", move |g| {
+                let id = knockable_actor(g, actor)?;
+                Ok(g.knock_down(id, None, shove))
+            })
+            .await)
+    }
+
+    /// Held as SetUnconscious holds a lying actor. The engine bridge keeps who holds whom
+    /// and sets it on its next sync (`fnv_game::Game::set_codemod_hold`), so a call that
+    /// traps holds no one, one mod cannot end another's hold, and a hold ends with its mod.
+    async fn set_held_down(&mut self, actor: u32, held: bool) -> wasmtime::Result<Result<(), types::Error>> {
+        if let Err(e) = self.v04_claim_stage("actor-control-v04", "game.write") {
+            return Ok(Err(e));
+        }
+        let known = self.game("game.write", move |g| knockable_actor(g, actor).map(|_| ())).await;
+        if known.is_ok() {
+            let owner = self.scope.owner.clone();
+            self.scope
+                .state()
+                .record_phase2c_command(&owner, crate::phase2c::Phase2cCommand::SetHeldDown { owner: owner.clone(), actor, held });
+        }
+        Ok(known)
+    }
+}
+
+impl split_premades_v04::Host for Data {
+    /// A premade character for split screen's player 2 (#9735). The shape is checked
+    /// here; what it is worth as a character is `fnv_game::split_premade::well_formed`.
+    fn register_premade(&mut self, spec: split_premades_v04::PremadeDef) -> Result<(), types::Error> {
+        self.v04_claim_stage("split-premades-v04", "content.define")?;
+        let (Ok(special), Ok(tags)) = (<[u8; 7]>::try_from(spec.special), <[u16; 3]>::try_from(spec.tags)) else {
+            return Err(invalid_arg("a premade needs seven S.P.E.C.I.A.L. values and three tagged skills"));
+        };
+        let trait_edid = spec.trait_editor_id.filter(|e| !e.is_empty());
+        if trait_edid.as_ref().is_some_and(|e| e.len() > 128 || !e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
+            return Err(invalid_arg("trait-editor-id is not an Editor ID"));
+        }
+        let premade = fnv_game::split_premade::Premade { name: spec.name, special: special.map(i32::from), tags, trait_edid };
+        if !fnv_game::split_premade::well_formed(&premade) {
+            return Err(invalid_arg(
+                "a premade needs a name of letters, digits, spaces and hyphens (at most 24 bytes), three different skills and a S.P.E.C.I.A.L. of 1 to 10 each that adds up to the character creator's total",
+            ));
+        }
+        let owner = self.scope.owner.clone();
+        self.scope
+            .state()
+            .record_phase2c_command(&owner, crate::phase2c::Phase2cCommand::RegisterPremade { owner: owner.clone(), premade });
+        Ok(())
+    }
+}
+
+impl screen_v04::Host for Data {
+    /// The window's size as the HUD draws in it; none without the permission or a window.
+    fn size(&mut self) -> Option<screen_v04::ScreenSize> {
+        if self.v04_read_stage("screen-v04", "ui.overlay").is_err() {
+            return None;
+        }
+        let [width, height] = self.phase2b1_host()?.screen_size()?;
+        (width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0).then_some(screen_v04::ScreenSize { width, height })
+    }
+}
+
+impl lang_v04::Host for Data {
+    fn language(&mut self) -> String {
+        if self.extensions.language.is_empty() {
+            crate::lang::ENGLISH.to_owned()
+        } else {
+            self.extensions.language.clone()
+        }
+    }
+
+    /// The package's own line for `text` in the chosen language, else `text`.
+    fn translate(&mut self, text: String) -> String {
+        if self.api < crate::ApiVersion::V04 {
+            return text;
+        }
+        self.extensions.words.get(&text).cloned().unwrap_or(text)
+    }
+}
+
+impl second_action_v04::Host for Data {
+    /// A second action on `target` (#9732). The engine draws it and takes the press;
+    /// here the stage, the permission and the words.
+    fn set_second_action(&mut self, target: u32, word: String, activate_word: Option<String>) -> Result<(), types::Error> {
+        self.v04_claim_stage("second-action-v04", "input.bind")?;
+        if target == 0 {
+            return Err(invalid_arg("target ref-id must be non-zero"));
+        }
+        crate::phase2c::validate_prompt_word(&word, "word").map_err(invalid_arg)?;
+        if let Some(w) = &activate_word {
+            crate::phase2c::validate_prompt_word(w, "activate-word").map_err(invalid_arg)?;
+        }
+        self.record_second_action(Some(crate::phase2c::SecondActionClaim { target, word, activate_word }));
+        Ok(())
+    }
+
+    fn clear_second_action(&mut self) {
+        if self.v04_claim_stage("second-action-v04", "input.bind").is_ok() {
+            self.record_second_action(None);
+        }
+    }
+}
+
+impl Data {
+    fn record_second_action(&mut self, claim: Option<crate::phase2c::SecondActionClaim>) {
+        let owner = self.scope.owner.clone();
+        let load_ordinal = self.load_ordinal() as usize;
+        self.scope.state().record_phase2c_command(
+            &owner,
+            crate::phase2c::Phase2cCommand::SetSecondAction { owner: owner.clone(), load_ordinal, claim },
+        );
+    }
+}
+
+impl world_read_v04::Host for Data {
+    /// `fnv_game::world_read`: the references near a reference, body or no body.
+    async fn refs_near(
+        &mut self,
+        of: u32,
+        radius: f32,
+        form_types: Vec<String>,
+        max_count: u32,
+    ) -> wasmtime::Result<Result<Vec<u32>, types::Error>> {
+        if let Err(e) = self.v04_api("world-read-v04") {
+            return Ok(Err(e));
+        }
+        let types = match crate::phase2b::validate_form_types(&form_types) {
+            Ok(t) => t,
+            Err(e) => return Ok(Err(invalid_arg(e))),
+        };
+        if of == 0 || !radius.is_finite() || radius < 0.0 {
+            return Ok(Err(invalid_arg("refs-near needs a reference and a radius of 0 or more")));
+        }
+        Ok(self
+            .game("game.read", move |g| {
+                Ok(g.refs_near(fnv_sim::FormId(of), radius, &types, max_count as usize).into_iter().map(|r| r.0).collect())
+            })
+            .await)
+    }
+
+    /// The forms a base's script names.
+    async fn script_forms(&mut self, base: u32) -> wasmtime::Result<Result<Vec<u32>, types::Error>> {
+        if let Err(e) = self.v04_api("world-read-v04") {
+            return Ok(Err(e));
+        }
+        Ok(self
+            .game("game.read", move |g| Ok(g.data.script_forms(fnv_sim::FormId(base)).into_iter().map(|f| f.0).collect()))
+            .await)
+    }
+}
+
+impl coop_revive_v04::Host for Data {
+    /// A claim on what this player's co-op revives use (#9740). The engine checks the
+    /// item where it picks one; here only the stage, the permission and the form id.
+    fn set_revive_item(&mut self, item: Option<u32>) -> Result<(), types::Error> {
+        self.v04_claim_stage("coop-revive-v04", "game.write")?;
+        if item == Some(0) {
+            return Err(invalid_arg("item form-id must be non-zero"));
+        }
+        let owner = self.scope.owner.clone();
+        let load_ordinal = self.load_ordinal() as usize;
+        self.scope.state().record_phase2c_command(
+            &owner,
+            crate::phase2c::Phase2cCommand::SetReviveItem { owner: owner.clone(), load_ordinal, item },
+        );
+        Ok(())
+    }
+
+    fn downed_peers(&mut self) -> Vec<u32> {
+        if self.v04_read_stage("coop-revive-v04", "game.read").is_err() {
+            return Vec::new();
+        }
+        self.phase2c_host().map(|host| host.coop_downed_peers()).unwrap_or_default()
+    }
+
+    fn subscribe(&mut self, kind: coop_revive_v04::CoopReviveEventKind) {
+        if self.api >= crate::ApiVersion::V04 && self.permissions.contains("events") {
+            self.extensions.coop_revive_mask |= coop_revive_kind_bit(kind);
+        }
+    }
+
+    fn unsubscribe(&mut self, kind: coop_revive_v04::CoopReviveEventKind) {
+        if self.api >= crate::ApiVersion::V04 && self.permissions.contains("events") {
+            self.extensions.coop_revive_mask &= !coop_revive_kind_bit(kind);
+        }
+    }
+}
+
+fn coop_revive_kind_bit(kind: coop_revive_v04::CoopReviveEventKind) -> u32 {
+    use crate::phase2c::CoopReviveEvent as E;
+    match kind {
+        coop_revive_v04::CoopReviveEventKind::PlayerDowned => E::PlayerDowned { peer_id: 0 }.bit(),
+        coop_revive_v04::CoopReviveEventKind::PlayerUp => E::PlayerUp { peer_id: 0 }.bit(),
+        coop_revive_v04::CoopReviveEventKind::ReviveGiven => E::ReviveGiven { target_peer: 0, item: 0 }.bit(),
+        coop_revive_v04::CoopReviveEventKind::Revived => E::Revived { by_peer: 0 }.bit(),
+    }
+}
+
+pub(super) fn to_wit_coop_revive_event(event: crate::phase2c::CoopReviveEvent) -> coop_revive_v04::CoopReviveEvent {
+    use crate::phase2c::CoopReviveEvent as E;
+    match event {
+        E::PlayerDowned { peer_id } => coop_revive_v04::CoopReviveEvent::PlayerDowned(coop_revive_v04::CoopPeerEvent { peer_id }),
+        E::PlayerUp { peer_id } => coop_revive_v04::CoopReviveEvent::PlayerUp(coop_revive_v04::CoopPeerEvent { peer_id }),
+        E::ReviveGiven { target_peer, item } => {
+            coop_revive_v04::CoopReviveEvent::ReviveGiven(coop_revive_v04::CoopReviveGivenEvent { target_peer, item })
+        }
+        E::Revived { by_peer } => coop_revive_v04::CoopReviveEvent::Revived(coop_revive_v04::CoopRevivedEvent { by_peer }),
+    }
+}
+
+impl content_v04::Host for Data {
+    /// `content.define-perk` with a picture, requirements and "only in co-op" (#6540).
+    /// The stage, permission, quota and validation are 0.2's `define-perk`'s.
+    fn define_perk_v04(
+        &mut self,
+        spec: crate::runtime::v02::nvforever::api0_2_0::content::PerkDef,
+        extras: content_v04::PerkExtras,
+    ) -> Result<crate::runtime::v02::nvforever::api0_2_0::content::RuntimeFormResult, types::Error> {
+        self.v04_api("content-v04")?;
+        self.define_runtime_form_inner(crate::phase2c::RuntimeFormSpec::Perk(crate::phase2c::PerkDef {
+            key: spec.key,
+            clone_from: spec.clone_from,
+            name: spec.name,
+            description: spec.description,
+            min_level: spec.min_level,
+            ranks: spec.ranks,
+            playable: spec.playable,
+            extras: Some(crate::phase2c::PerkExtras {
+                icon: extras.icon,
+                requirements: extras.requirements.into_iter().map(|r| (r.actor_value, r.at_least)).collect(),
+                coop_only: extras.coop_only,
+            }),
+        }))
     }
 }
 

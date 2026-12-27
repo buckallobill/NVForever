@@ -41,6 +41,7 @@
 //!   each other stay in the log only [owner's playtest list 5, item 74:
 //!   Joe Cobb's line to Trudy over the player's conversation with her].
 
+use crate::sim::RefNames as _;
 use crate::interface::{amber, bc_supported, plain_font, u, Face};
 use crate::message_menu::{MessagePanel, PanelView};
 use crate::script::{ScriptState, MENU_MESSAGE};

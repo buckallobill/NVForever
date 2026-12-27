@@ -6,9 +6,9 @@ use crate::codemods::install::Package;
 use crate::codemods::needs::origin_words;
 use eframe::egui::{text::LayoutJob, Color32, FontId, Rect, Sense, Stroke, StrokeKind};
 
-const CARD_HEIGHT: f32 = 206.0;
+const CARD_HEIGHT: f32 = 224.0;
 const GAP: f32 = 8.0;
-const PICTURE_HEIGHT: f32 = 48.0;
+const PICTURE_HEIGHT: f32 = 64.0;
 const SWITCH_WIDTH: f32 = 110.0;
 const CHANGED: &str = "Changed without a new version";
 const NO_MATCH: &str = "No code mods match these filters.";
@@ -86,16 +86,30 @@ impl<'a> Item<'a> {
     }
 }
 
-struct Card<'a> {
+struct Card {
     /// The source and ID, which also name the card's widget.
-    key: (&'a Repo, &'a str),
+    key: (Repo, String),
     opens: bool,
-    name: &'a str,
+    name: String,
     authors: String,
-    description: &'a str,
+    description: String,
+    tags: Option<String>,
+    texture: Option<egui::TextureHandle>,
     status: Option<(String, Color32)>,
     /// The on/off button's mod and whether it is on.
-    switch: Option<(&'a str, bool)>,
+    switch: Option<(String, bool)>,
+}
+
+fn format_card_tags(tags: &[Tag]) -> Option<String> {
+    if tags.is_empty() {
+        return None;
+    }
+    let shown: Vec<&str> = tags.iter().take(3).map(|t| t.label()).collect();
+    let mut line = shown.join(" · ");
+    if tags.len() > 3 {
+        line.push_str(&format!(" +{}", tags.len() - 3));
+    }
+    Some(line)
 }
 
 impl Browser {
@@ -112,7 +126,17 @@ impl Browser {
                 updateable(repo, entry, local.and_then(Option::as_ref))
             }
         };
+        let tag_ok = match self.tag_filter {
+            None => true,
+            Some(TagFilter::Untagged) => self
+                .mod_extras(repo, &entry.id)
+                .is_none_or(|e| e.tags.is_empty()),
+            Some(TagFilter::Tag(tag)) => self
+                .mod_extras(repo, &entry.id)
+                .is_some_and(|e| e.tags.contains(&tag)),
+        };
         status
+            && tag_ok
             && self.source_filter.as_ref().is_none_or(|r| r.matches(repo))
             && self.tier_filter.is_none_or(|t| t == released.tier_shown())
             && self
@@ -263,7 +287,13 @@ impl Browser {
                     items.push(Item::Listed(repo, entry));
                 }
             }
-            if self.tab == Tab::Browse && self.state_filter == StatusFilter::All {
+            if self.tab == Tab::Browse
+                && self.state_filter == StatusFilter::All
+                && self.source_filter.as_ref().is_none_or(|r| r.matches(repo))
+                && self.tier_filter.is_none()
+                && self.permission_filter.is_none()
+                && !matches!(self.tag_filter, Some(TagFilter::Tag(_)))
+            {
                 for id in catalog.unreadable.iter().filter(|id| id.contains(&search)) {
                     items.push(Item::Unreadable(repo, id));
                 }
@@ -282,6 +312,7 @@ impl Browser {
             StatusFilter::All | StatusFilter::Installed
         ) || self.permission_filter.is_some()
             || self.tier_filter.is_some()
+            || matches!(self.tag_filter, Some(TagFilter::Tag(_)))
         {
             return;
         }
@@ -312,6 +343,7 @@ impl Browser {
             StatusFilter::All | StatusFilter::Installed
         ) || self.source_filter.is_some()
             || self.tier_filter.is_some()
+            || matches!(self.tag_filter, Some(TagFilter::Tag(_)))
         {
             return;
         }
@@ -330,8 +362,10 @@ impl Browser {
         }
     }
 
-    fn card<'a>(&'a self, item: &Item<'a>) -> Card<'a> {
+    fn card(&self, item: &Item<'_>) -> (Card, Option<(Repo, PictureInfo, bool)>) {
         let weak = theme::p().weak;
+        let (repo, id) = item.key();
+        let key = (repo.clone(), id.to_owned());
         match *item {
             Item::Listed(repo, entry) => {
                 let installed = self
@@ -339,63 +373,95 @@ impl Browser {
                     .as_ref()
                     .and_then(|l| l.installed.get(&entry.id))
                     .and_then(Option::as_ref);
-                Card {
-                    key: item.key(),
-                    opens: true,
-                    name: &entry.current.info.name,
-                    authors: entry.current.info.authors.join(", "),
-                    description: &entry.current.info.description,
-                    switch: self.switch_of(&entry.id).filter(|_| installed.is_some()),
-                    status: match card_status(repo, entry, installed) {
-                        CardStatus::UpdateAvailable => {
-                            Some(("Update available".into(), theme::p().good))
-                        }
-                        CardStatus::HotfixAvailable => {
-                            Some(("Hotfix available".into(), theme::p().good))
-                        }
-                        CardStatus::Changed => Some((CHANGED.into(), theme::p().bad)),
-                        CardStatus::Installed(version) => {
-                            Some((format!("Installed {version}"), weak))
-                        }
-                        CardStatus::NeedsNewer => {
-                            Some(("Needs a newer NVForever".into(), theme::p().bad))
-                        }
-                        CardStatus::Nothing => None,
+                let extras = self.mod_extras(repo, &entry.id);
+                let pic_req = extras.and_then(|e| e.picture.as_ref()).map(|info| {
+                    (repo.clone(), info.clone(), self.is_offline(repo))
+                });
+                (
+                    Card {
+                        key,
+                        opens: true,
+                        name: entry.current.info.name.clone(),
+                        authors: entry.current.info.authors.join(", "),
+                        description: entry.current.info.description.clone(),
+                        tags: extras.and_then(|e| format_card_tags(&e.tags)),
+                        texture: None,
+                        switch: self
+                            .switch_of(&entry.id)
+                            .filter(|_| installed.is_some())
+                            .map(|(id, on)| (id.to_owned(), on)),
+                        status: match card_status(repo, entry, installed) {
+                            CardStatus::UpdateAvailable => {
+                                Some(("Update available".into(), theme::p().good))
+                            }
+                            CardStatus::HotfixAvailable => {
+                                Some(("Hotfix available".into(), theme::p().good))
+                            }
+                            CardStatus::Changed => Some((CHANGED.into(), theme::p().bad)),
+                            CardStatus::Installed(version) => {
+                                Some((format!("Installed {version}"), weak))
+                            }
+                            CardStatus::NeedsNewer => {
+                                Some(("Needs a newer NVForever".into(), theme::p().bad))
+                            }
+                            CardStatus::Nothing => None,
+                        },
                     },
-                }
+                    pic_req,
+                )
             }
-            Item::Unreadable(_, id) => Card {
-                key: item.key(),
-                opens: false,
-                name: id,
-                authors: String::new(),
-                description: UNREADABLE,
-                status: None,
-                switch: None,
-            },
+            Item::Unreadable(_, id) => (
+                Card {
+                    key,
+                    opens: false,
+                    name: id.to_owned(),
+                    authors: String::new(),
+                    description: UNREADABLE.to_owned(),
+                    tags: None,
+                    texture: None,
+                    status: None,
+                    switch: None,
+                },
+                None,
+            ),
             Item::Orphan(id, receipt) => {
                 let package = self.local.as_ref().and_then(|l| l.packages.get(id));
-                Card {
-                    key: item.key(),
-                    opens: true,
-                    name: package.map_or(id, |p| p.name.as_str()),
-                    authors: package.map(|p| p.authors.join(", ")).unwrap_or_default(),
-                    description: package
-                        .and_then(|p| p.broken.as_deref())
-                        .unwrap_or_else(|| self.why_unlisted(id, &receipt.repo)),
-                    status: Some((format!("Installed {}", receipt.version), weak)),
-                    switch: self.switch_of(id),
-                }
+                (
+                    Card {
+                        key,
+                        opens: true,
+                        name: package.map_or(id, |p| p.name.as_str()).to_owned(),
+                        authors: package.map(|p| p.authors.join(", ")).unwrap_or_default(),
+                        description: package
+                            .and_then(|p| p.broken.as_deref())
+                            .unwrap_or_else(|| self.why_unlisted(id, &receipt.repo))
+                            .to_owned(),
+                        tags: None,
+                        texture: None,
+                        status: Some((format!("Installed {}", receipt.version), weak)),
+                        switch: self.switch_of(id).map(|(id, on)| (id.to_owned(), on)),
+                    },
+                    None,
+                )
             }
-            Item::Local(id, package) => Card {
-                key: item.key(),
-                opens: package.broken.is_none(),
-                name: &package.name,
-                authors: package.authors.join(", "),
-                description: package.broken.as_deref().unwrap_or(&package.description),
-                status: Some((origin_words(&package.origin), weak)),
-                switch: self.switch_of(id),
-            },
+            Item::Local(id, package) => (
+                Card {
+                    key,
+                    opens: package.broken.is_none(),
+                    name: package.name.clone(),
+                    authors: package.authors.join(", "),
+                    description: package
+                        .broken
+                        .as_deref()
+                        .unwrap_or(&package.description)
+                        .to_owned(),
+                    tags: None,
+                    texture: None,
+                    status: Some((origin_words(&package.origin), weak)),
+                    switch: self.switch_of(id).map(|(id, on)| (id.to_owned(), on)),
+                },
+                None,
+            ),
         }
     }
 
@@ -443,21 +509,24 @@ impl Browser {
     }
 
     /// The cards, only the rows in view drawn. The scroll position is kept per tab.
-    pub(super) fn grid(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn grid(&mut self, ui: &mut egui::Ui, home: &EngineHome) {
         let mut back_to = self.back_to.take();
-        let (items, _) = self.shown();
-        if items.is_empty() {
+        let (count, back) = {
+            let (items, _) = self.shown();
+            let back = back_to.as_ref().and_then(|((repo, id), _)| {
+                items
+                    .iter()
+                    .position(|item| item.key() == (repo, id.as_str()))
+            });
+            (items.len(), back)
+        };
+        if count == 0 {
             ui.label(self.empty_message());
             return;
         }
         let mut open = None;
         let mut asked = None;
         let can_change = self.can_change();
-        let back = back_to.as_ref().and_then(|((repo, id), _)| {
-            items
-                .iter()
-                .position(|item| item.key() == (repo, id.as_str()))
-        });
         if back.is_none() {
             back_to = None;
         }
@@ -467,7 +536,7 @@ impl Browser {
             .show_viewport(ui, |ui, view| {
                 let across = columns(ui.available_width());
                 let width = (ui.available_width() - GAP * (across - 1) as f32) / across as f32;
-                let rows = items.len().div_ceil(across);
+                let rows = count.div_ceil(across);
                 let step = CARD_HEIGHT + GAP;
                 let origin = ui.max_rect().min;
                 ui.set_height(rows as f32 * step - GAP);
@@ -478,27 +547,42 @@ impl Browser {
                 let back_row = back.map(|i| i / across);
                 let above = back_row.filter(|row| *row < first);
                 let below = back_row.filter(|row| *row >= last);
-                for row in above.into_iter().chain(first..last).chain(below) {
-                    for (column, item) in items.iter().skip(row * across).take(across).enumerate() {
-                        let rect = Rect::from_min_size(
-                            origin + egui::vec2(column as f32 * (width + GAP), row as f32 * step),
-                            egui::vec2(width, CARD_HEIGHT),
-                        );
-                        let card = self.card(item);
-                        let response = draw_card(ui, rect, &card, can_change, &mut asked);
-                        if card.opens && response.clicked() {
-                            open = Some((card.key.0.clone(), card.key.1.to_owned()));
+                let mut visible_cards = Vec::new();
+                {
+                    let (items, _) = self.shown();
+                    for row in above.into_iter().chain(first..last).chain(below) {
+                        for (column, item) in
+                            items.iter().skip(row * across).take(across).enumerate()
+                        {
+                            let rect = Rect::from_min_size(
+                                origin
+                                    + egui::vec2(column as f32 * (width + GAP), row as f32 * step),
+                                egui::vec2(width, CARD_HEIGHT),
+                            );
+                            let (card, pic_req) = self.card(item);
+                            visible_cards.push((rect, row * across + column, card, pic_req));
                         }
-                        if back == Some(row * across + column) {
-                            if let Some((_, asked)) = &mut back_to {
-                                if !*asked {
-                                    // After `draw_card`, so this focus does not scroll.
-                                    response.request_focus();
-                                    ui.ctx().request_repaint();
-                                    *asked = true;
-                                } else if !response.has_focus() {
-                                    back_to = None;
-                                }
+                    }
+                }
+                for (rect, index, mut card, pic_req) in visible_cards {
+                    if let Some((repo, info, is_offline)) = pic_req {
+                        card.texture =
+                            self.pictures
+                                .get_or_request(ui.ctx(), home, &repo, &info, is_offline);
+                    }
+                    let response = draw_card(ui, rect, &card, can_change, &mut asked);
+                    if card.opens && response.clicked() {
+                        open = Some(card.key);
+                    }
+                    if back == Some(index) {
+                        if let Some((_, asked)) = &mut back_to {
+                            if !*asked {
+                                // After `draw_card`, so this focus does not scroll.
+                                response.request_focus();
+                                ui.ctx().request_repaint();
+                                *asked = true;
+                            } else if !response.has_focus() {
+                                back_to = None;
                             }
                         }
                     }
@@ -516,7 +600,7 @@ impl Browser {
     }
 
     /// The selected mod in the grid's place, with the way back.
-    pub(super) fn details(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+    pub(super) fn details(&mut self, ui: &mut egui::Ui, home: &EngineHome) -> Option<Action> {
         let (repo, id) = self.selected.clone()?;
         if ui.add(theme::button(theme::Kind::Regular, "Back")).clicked() {
             self.back_to = self.selected.take().map(|key| (key, false));
@@ -527,7 +611,7 @@ impl Browser {
         egui::ScrollArea::vertical()
             .id_salt(("codemod-details", &repo.0, &id))
             .auto_shrink([false, false])
-            .show(ui, |ui| self.inspect(ui, repo.clone(), id.clone()))
+            .show(ui, |ui| self.inspect(ui, home, repo.clone(), id.clone()))
             .inner
     }
 
@@ -554,6 +638,7 @@ impl Browser {
             self.more_filters = true;
         } else if let Some(source) = spec.strip_prefix("filtered:") {
             self.source_filter = Repo::try_from(source.to_owned()).ok();
+            self.tag_filter = Some(TagFilter::Tag(Tag::Companions));
             self.state_filter = StatusFilter::UpdateAvailable;
             self.sort = SortBy::Source;
             self.tier_filter = Some(Tier::Gameplay);
@@ -588,17 +673,36 @@ impl Browser {
         }
     }
 
-    /// Whether sources are still being read (a screenshot waits for them).
+    /// Whether sources or pictures are still being read (a screenshot waits for them).
     pub(crate) fn loading(&self) -> bool {
-        self.refresh.is_some() || self.panel.as_ref().is_some_and(|p| p.checking.is_some())
+        self.refresh.is_some()
+            || self.panel.as_ref().is_some_and(|p| p.checking.is_some())
+            || self.pictures.active_requests() > 0
     }
 
     /// Everything about the selected mod, under its name and main button.
-    fn inspect(&mut self, ui: &mut egui::Ui, repo: Repo, id: String) -> Option<Action> {
+    fn inspect(&mut self, ui: &mut egui::Ui, home: &EngineHome, repo: Repo, id: String) -> Option<Action> {
         if repo == LOCAL {
             self.inspect_local(ui, &id);
             return None;
         }
+        let has_entry = self
+            .catalogs
+            .iter()
+            .find(|(source, _)| source.matches(&repo))
+            .and_then(|(_, r)| r.as_ref().ok())
+            .is_some_and(|c| c.mods.iter().any(|e| e.id == id));
+        let extras = has_entry
+            .then(|| self.mod_extras(&repo, &id).cloned())
+            .flatten();
+        let detail_texture = extras
+            .as_ref()
+            .and_then(|e| e.picture.as_ref())
+            .and_then(|info| {
+                let is_offline = self.is_offline(&repo);
+                self.pictures
+                    .get_or_request(ui.ctx(), home, &repo, info, is_offline)
+            });
         let can_change = self.can_change();
         let on = self.is_on(&id);
         let mut asked = None;
@@ -690,6 +794,34 @@ impl Browser {
             badge(ui, &repo);
             ui.hyperlink_to(&repo.0, repo.url());
         });
+        if let Some(tex) = &detail_texture {
+            let width = ui.available_width().min(280.0);
+            let height = (width * 9.0 / 16.0).round();
+            let (frame, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
+            let p = theme::p();
+            ui.painter().rect_filled(frame, p.radius(4), p.button);
+            let [tw, th] = tex.size();
+            let (img_rect, uv) = crate::theme_picture::place(
+                frame,
+                egui::vec2(tw as f32, th as f32),
+                crate::custom_theme::Fit::Contain,
+            );
+            ui.painter().image(tex.id(), img_rect, uv, Color32::WHITE);
+        }
+        if let Some(extras) = &extras {
+            if !extras.tags.is_empty() {
+                let tags: Vec<&str> = extras.tags.iter().map(|t| t.label()).collect();
+                ui.label(format!("Tags: {}", tags.join(" · ")));
+            }
+            if extras.unrecognized_tags > 0 {
+                let note = if extras.unrecognized_tags == 1 {
+                    "1 tag not recognised".to_owned()
+                } else {
+                    format!("{} tags not recognised", extras.unrecognized_tags)
+                };
+                ui.colored_label(theme::p().weak, note);
+            }
+        }
         if entry.is_none() {
             ui.label(self.why_unlisted(&id, &repo));
         }
@@ -726,7 +858,11 @@ impl Browser {
             for newer in &entry.newer {
                 ui.colored_label(theme::p().bad, newer.line());
             }
-            inspect_release(ui, reviewed, local, &added);
+            let empty_reasons = BTreeMap::new();
+            let reasons = extras
+                .as_ref()
+                .map_or(&empty_reasons, |e| &e.permission_reasons);
+            inspect_release(ui, reviewed, local, &added, reasons);
             if !changed && releases().any(|old| history(&old)) {
                 ui.strong("Older versions");
                 egui::ComboBox::from_id_salt("codemod-rollback")
@@ -802,7 +938,7 @@ impl Browser {
             ui.separator();
             ui.label(&package.description);
             ui.strong("Permissions");
-            permission_list(ui, &package.permissions, &BTreeSet::new());
+            permission_list(ui, &package.permissions, &BTreeSet::new(), &BTreeMap::new());
             if !package.required.is_empty() {
                 ui.strong("Required code mods");
                 for requirement in &package.required {
@@ -859,11 +995,11 @@ fn text(
 fn draw_card(
     ui: &mut egui::Ui,
     rect: Rect,
-    card: &Card<'_>,
+    card: &Card,
     can_change: bool,
     asked: &mut Option<(String, bool)>,
 ) -> egui::Response {
-    let (repo, id) = card.key;
+    let (repo, id) = (&card.key.0, card.key.1.as_str());
     let sense = if card.opens {
         Sense::click()
     } else {
@@ -890,47 +1026,61 @@ fn draw_card(
     let area = rect.shrink(10.0);
     let picture = Rect::from_min_size(area.min, egui::vec2(area.width(), PICTURE_HEIGHT));
     painter.rect_filled(picture, p.radius(4), p.button);
-    let initial: String = card
-        .name
-        .chars()
-        .find(|c| c.is_alphanumeric())
-        .map(|c| c.to_uppercase().collect())
-        .unwrap_or_default();
-    painter.text(
-        picture.center(),
-        egui::Align2::CENTER_CENTER,
-        initial,
-        crate::fonts::title(30.0),
-        if card.opens { p.accent_text } else { p.weak },
-    );
+    if let Some(tex) = &card.texture {
+        let [tw, th] = tex.size();
+        let (img_rect, uv) = crate::theme_picture::place(
+            picture,
+            egui::vec2(tw as f32, th as f32),
+            crate::custom_theme::Fit::Contain,
+        );
+        painter.image(tex.id(), img_rect, uv, Color32::WHITE);
+    } else {
+        let initial: String = card
+            .name
+            .chars()
+            .find(|c| c.is_alphanumeric())
+            .map(|c| c.to_uppercase().collect())
+            .unwrap_or_default();
+        painter.text(
+            picture.center(),
+            egui::Align2::CENTER_CENTER,
+            initial,
+            crate::fonts::title(30.0),
+            if card.opens { p.accent_text } else { p.weak },
+        );
+    }
     let strong = if card.opens { p.text } else { p.weak };
     let mut top = picture.bottom() + 6.0;
-    text(&painter, area, top, card.name, 16.0, strong, 1);
+    text(&painter, area, top, &card.name, 16.0, strong, 1);
     top += 21.0;
     text(&painter, area, top, &card.authors, 13.0, p.weak, 1);
     top += 18.0;
-    text(&painter, area, top, card.description, 14.0, strong, 2);
+    text(&painter, area, top, &card.description, 14.0, strong, 2);
     top += 38.0;
+    if let Some(tags) = &card.tags {
+        text(&painter, area, top, tags, 12.0, p.weak, 1);
+    }
+    top += 17.0;
     let (badge, color) = if repo == &LOCAL {
         (String::new(), p.weak)
     } else {
         badge_text(repo)
     };
-    let badge_cut = text(&painter, area, top, &badge, 13.0, color, 2);
-    top += 34.0;
+    let badge_cut = text(&painter, area, top, &badge, 13.0, color, 1);
+    let status_top = area.bottom() - 20.0;
     let mut line = area;
-    if let Some((id, on)) = card.switch {
+    if let Some((id, on)) = &card.switch {
         line.max.x -= SWITCH_WIDTH;
         let corner = egui::pos2(area.right() - SWITCH_WIDTH, area.bottom() - 22.0);
         let at = Rect::from_min_size(corner, egui::vec2(SWITCH_WIDTH, 22.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().button_padding.y = 1.0;
-                let label = if on { "Turn off" } else { "Turn on" };
+                let label = if *on { "Turn off" } else { "Turn on" };
                 if ui.add_enabled(can_change, theme::button(theme::Kind::Regular, label)).clicked() {
-                    *asked = Some((id.to_owned(), !on));
+                    *asked = Some((id.clone(), !*on));
                 }
-                ui.label(RichText::new(if on { "On" } else { "Off" }).color(if on {
+                ui.label(RichText::new(if *on { "On" } else { "Off" }).color(if *on {
                     p.good
                 } else {
                     p.weak
@@ -939,7 +1089,7 @@ fn draw_card(
         });
     }
     if let Some((status, color)) = &card.status {
-        text(&painter, line, top, status, 13.0, *color, 1);
+        text(&painter, line, status_top, status, 13.0, *color, 1);
     }
     if badge_cut {
         response.on_hover_text(&repo.0)
@@ -961,8 +1111,14 @@ pub(super) fn badge(ui: &mut egui::Ui, repo: &Repo) {
     ui.label(RichText::new(label).color(color).small().strong());
 }
 
-/// One permission in its plain words; a strong one says so.
-fn permission_line(ui: &mut egui::Ui, permission: &str, words: &str) {
+/// One permission in its plain words; a strong one says so. An author-supplied reason is
+/// rendered indented underneath with an explicit `"Author says: "` prefix [design].
+fn permission_line(
+    ui: &mut egui::Ui,
+    permission: &str,
+    words: &str,
+    reasons: &BTreeMap<String, String>,
+) {
     let strong = permission_kind(permission).is_some_and(|(_, strong)| strong);
     if strong {
         ui.label(format!("{words} (changes your game or saves)"))
@@ -970,6 +1126,15 @@ fn permission_line(ui: &mut egui::Ui, permission: &str, words: &str) {
         ui.label(words)
     }
     .on_hover_text(permission);
+    if let Some(reason) = reasons.get(permission) {
+        ui.indent(("permission-reason", permission), |ui| {
+            ui.label(
+                RichText::new(format!("Author says: {reason}"))
+                    .small()
+                    .color(theme::p().weak),
+            );
+        });
+    }
 }
 
 /// The permissions in their words and groups, the `added` ones first.
@@ -977,6 +1142,7 @@ pub(super) fn permission_list(
     ui: &mut egui::Ui,
     permissions: &BTreeSet<String>,
     added: &BTreeSet<String>,
+    reasons: &BTreeMap<String, String>,
 ) {
     if permissions.is_empty() {
         ui.label("No additional permissions");
@@ -989,7 +1155,7 @@ pub(super) fn permission_list(
     if own().any(|(permission, _)| added.contains(*permission)) {
         ui.label(RichText::new("New in this version").color(theme::p().gold));
         for (permission, words) in own().filter(|(p, _)| added.contains(*p)) {
-            permission_line(ui, permission, words);
+            permission_line(ui, permission, words, reasons);
         }
     }
     for (group, heading) in Group::ALL {
@@ -1001,7 +1167,7 @@ pub(super) fn permission_list(
             ui.label(RichText::new(heading).color(theme::p().weak));
         }
         for (permission, words) in lines {
-            permission_line(ui, permission, words);
+            permission_line(ui, permission, words, reasons);
         }
     }
 }
@@ -1015,7 +1181,13 @@ fn required_mod(ui: &mut egui::Ui, id: &str, rule: &str) {
     }
 }
 
-fn inspect_release(ui: &mut egui::Ui, release: &Release, local: &Local, added: &BTreeSet<String>) {
+fn inspect_release(
+    ui: &mut egui::Ui,
+    release: &Release,
+    local: &Local,
+    added: &BTreeSet<String>,
+    reasons: &BTreeMap<String, String>,
+) {
     ui.label(format!(
         "{} · {} · API {}",
         release.info.version,
@@ -1033,7 +1205,7 @@ fn inspect_release(ui: &mut egui::Ui, release: &Release, local: &Local, added: &
     ui.separator();
     ui.label(&release.info.description);
     ui.strong("Permissions");
-    permission_list(ui, &release.info.permissions, added);
+    permission_list(ui, &release.info.permissions, added, reasons);
     for permission in release.unknown_permissions() {
         ui.colored_label(theme::p().bad, format!("Unknown permission: {permission}"));
     }

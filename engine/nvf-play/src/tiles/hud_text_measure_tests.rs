@@ -119,3 +119,91 @@ fn check_clipped_mod_row(clipping: Clipping) {
         assert_eq!(replaced.get_float(&format!("{row}/height")), Some(replacement_height + 10.0));
     }).unwrap();
 }
+
+/// A text a script adds by AddTileFromTemplate under no clip gets its height, and keeps up with
+/// its string: JVO stands its distance text over its icon by that height.
+#[test]
+fn unclipped_runtime_text_reads_its_height_and_follows_its_string() {
+    let files = OwnedFontFiles::new(&[
+        ("glow_monofonto_large.fnt", synthetic_fnt("Glow_Monofonto_Large")),
+        ("Glow_Monofonto_Large.Tex", synthetic_tex(4, 2, [255, 255, 255, 255])),
+    ]);
+    let src = MemSource::default().with(
+        "hud.xml",
+        r#"<menu name="HUDMainMenu">
+            <template name="marker"><rect name="Marker">
+                <text name="Distance"><string>A</string><font>1</font>
+                    <y><copy src="me()" trait="height"/><mul>-1</mul></y></text>
+                <text name="Authored"><string>A</string><font>1</font><height>15</height></text>
+            </rect></template>
+        </menu>"#,
+    );
+    let mut ui = Ui::new();
+    ui.load_menu(&src, "hud.xml").unwrap();
+    ui.add_from_template(&src, "HUDMainMenu", "marker", None).unwrap();
+    ui.update();
+    let mut world = World::new();
+    world.init_resource::<Assets<Image>>();
+    world.init_resource::<TileFonts>();
+    world.insert_resource(files.data());
+    world.run_system_once(move |mut kit: FontKit| {
+        let height = "HUDMainMenu/Marker/Distance/height";
+        assert_eq!(ui.get_float(height), None);
+        kit.write_widths(&mut ui);
+        ui.update();
+        let first = ui.get_float(height).expect("an unclipped runtime text has its height");
+        assert!(first > 0.0);
+        assert_eq!(ui.get_float("HUDMainMenu/Marker/Distance/y"), Some(-first), "a place computed from it moves");
+        assert_eq!(ui.get_float("HUDMainMenu/Marker/Authored/height"), Some(15.0), "an authored height stays");
+        ui.set_string("HUDMainMenu/Marker/Distance/string", "A\nA");
+        ui.update();
+        kit.write_widths(&mut ui);
+        ui.update();
+        assert!(ui.get_float(height).unwrap() > first, "a longer string reads a taller text");
+    }).unwrap();
+}
+
+/// A template text measured under no clip loses its height when an ancestor starts to clip, as
+/// injected text does, so a changed string cannot leave it out of date; it is measured again when
+/// the clipping stops.
+#[test]
+fn unclipped_runtime_text_loses_its_height_when_an_ancestor_starts_to_clip() {
+    let files = OwnedFontFiles::new(&[
+        ("glow_monofonto_large.fnt", synthetic_fnt("Glow_Monofonto_Large")),
+        ("Glow_Monofonto_Large.Tex", synthetic_tex(4, 2, [255, 255, 255, 255])),
+    ]);
+    let src = MemSource::default().with(
+        "hud.xml",
+        r#"<menu name="HUDMainMenu">
+            <template name="marker"><rect name="Outer"><clips>0</clips><rect name="Inner">
+                <text name="Label"><string>A</string><font>1</font></text>
+            </rect></rect></template>
+        </menu>"#,
+    );
+    let mut ui = Ui::new();
+    ui.load_menu(&src, "hud.xml").unwrap();
+    ui.add_from_template(&src, "HUDMainMenu", "marker", None).unwrap();
+    ui.update();
+    let mut world = World::new();
+    world.init_resource::<Assets<Image>>();
+    world.init_resource::<TileFonts>();
+    world.insert_resource(files.data());
+    world.run_system_once(move |mut kit: FontKit| {
+        let height = "HUDMainMenu/Outer/Inner/Label/height";
+        let clips = "HUDMainMenu/Outer/clips";
+        kit.write_widths(&mut ui);
+        ui.update();
+        assert!(ui.get_float(height).is_some_and(|h| h > 0.0), "measured while nothing clips");
+        ui.set_float(clips, 1.0);
+        ui.set_string("HUDMainMenu/Outer/Inner/Label/string", "A\nA");
+        ui.update();
+        kit.write_widths(&mut ui);
+        ui.update();
+        assert_eq!(ui.get_float(height), None, "an ancestor clips now: the height is let go");
+        ui.set_float(clips, 0.0);
+        ui.update();
+        kit.write_widths(&mut ui);
+        ui.update();
+        assert!(ui.get_float(height).is_some_and(|h| h > 0.0), "measured again when the clipping stops");
+    }).unwrap();
+}

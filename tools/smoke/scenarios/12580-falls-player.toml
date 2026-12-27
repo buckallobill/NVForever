@@ -3,7 +3,7 @@ name = "falls-player"
 source = "owner's playtest list 7 item 21: no fall damage; a fall onto land from above fJumpFallHeightMin (600) loses health by fJumpFallHeightMult x (h - 600)^1.65 (docs/spec-notes/physics.md §6.10)"
 note = "God mode in Goodsprings: at 8 s the console puts the player about 1,500 units up; the landing logs the height and the fall damage the formula gives (god mode deals none). The formula is checked against the capture's falls in falls.rs's tests"
 areas = ["physics", "combat"]
-paths = ["engine/nvf-play/src/falls.rs", "engine/nvf-play/src/player.rs"]
+paths = ["engine/nvf-play/src/falls.rs", "engine/nvf-play/src/player.rs", "engine/nvf-base/src/player.rs"]
 env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_CONSOLE = "8:player.setpos z 10200;8.3:close" }
 args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700", "--no-voice", "--no-messages"]
 run_seconds = 18

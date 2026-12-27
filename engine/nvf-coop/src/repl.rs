@@ -22,7 +22,7 @@ pub mod kind {
     pub const DIGEST: u8 = 2;
     /// World sync's kinds are 0x10-0x2F (each co-op piece has its own range).
     /// Host to guest: script effects ([`super::Effect`]); guest to host, only the
-    /// syncing screen's ask ([`super::Effect::Sync`]).
+    /// syncing screen's ask and the end of a loading screen ([`super::Effect::Sync`]).
     pub const EFFECTS: u8 = 0x10;
     /// Guest to host: an object the guest's physics moves (held, or falling after a
     /// throw or a drop), with its pose ([`super::Carry`]).
@@ -621,6 +621,11 @@ pub struct Blast {
     pub pos: [f32; 3],
     /// How it is drawn: [`Blast::OWN`], [`Blast::HIDDEN`] or [`Blast::SURFACE`].
     pub look: u8,
+    /// The angles (x, y, z in radians) its model takes from the turned reference a script
+    /// placed it at (#10059). After the rest, and only when there are any: an item without
+    /// them is the one of older builds. Only peers that agreed to feature 10059 are sent
+    /// them ([`blast_without_turn`]).
+    pub turn: Option<[f32; 3]>,
 }
 
 impl Blast {
@@ -640,7 +645,16 @@ pub fn pack_blast(b: &Blast) -> Vec<u8> {
         out.extend_from_slice(&v.to_le_bytes());
     }
     out.push(b.look);
+    for v in b.turn.into_iter().flatten() {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
     out
+}
+
+/// `item` as a peer without feature 10059 reads it, when it is a blast with angles.
+pub(crate) fn blast_without_turn(item: &[u8]) -> Option<Vec<u8>> {
+    let b = unpack_blast(item)?;
+    b.turn.is_some().then(|| pack_blast(&Blast { turn: None, ..b }))
 }
 
 /// A [`kind::BLAST`] item (None: it does not parse, or a float is not finite).
@@ -650,7 +664,7 @@ pub fn unpack_blast(item: &[u8]) -> Option<Blast> {
         return None;
     }
     let mut r = Reader(rest);
-    let b = Blast { explosion: r.u32()?, pos: r.finite3()?, look: r.u8().filter(|l| *l <= Blast::SURFACE)? };
+    let b = Blast { explosion: r.u32()?, pos: r.finite3()?, look: r.u8().filter(|l| *l <= Blast::SURFACE)?, turn: if r.0.is_empty() { None } else { Some(r.finite3()?) } };
     r.0.is_empty().then_some(b)
 }
 
@@ -934,7 +948,7 @@ impl ShotGate {
 }
 
 /// A visible side effect of a host script, played by each guest; and, the other way,
-/// the syncing screen's ask ([`Effect::Sync`]).
+/// the syncing screen's ask and the end of a loading screen ([`Effect::Sync`]).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     /// A sound form, at a reference (0: none) or a place, as the host played it.
@@ -966,7 +980,9 @@ pub enum Effect {
     /// The syncing screen's hand-shake: a guest that has just joined or come back after
     /// going down asks (`done` false) once it stands in its place; the host sends that
     /// guest its whole area again and then answers (`done` true) with the same
-    /// `serial`, after those changes on the same ordered stream.
+    /// `serial`, after those changes on the same ordered stream. Serial 0 is no ask: the
+    /// guest's loading screen ended, and the host starts its NPCs' stream to it again
+    /// ([`loading_ended`]).
     Sync { serial: u32, done: bool },
     /// The host's "Extra co-op games" choice for the whole party (the Lobby page): whether
     /// the games NVForever adds (player against player Caravan, arm wrestling, drinking)
@@ -1111,6 +1127,12 @@ pub fn pack_effects(effects: &[Effect], max: usize) -> Vec<Vec<u8>> {
         out.push(cur);
     }
     out
+}
+
+/// Whether a guest's item says only that its loading screen ended ([`Effect::Sync`] with
+/// serial 0), which costs the host far less than the syncing screen's ask.
+pub fn loading_ended(item: &[u8]) -> bool {
+    matches!(unpack_effects(item).as_deref(), Some([Effect::Sync { serial: 0, done: false }]))
 }
 
 /// The effects of a [`kind::EFFECTS`] item (None: it does not parse, or a float is not
@@ -1507,7 +1529,7 @@ mod tests {
 
     #[test]
     fn a_blast_round_trips_and_refuses_what_is_not_one() {
-        let b = Blast { explosion: 0x0001_540D, pos: [-12000.5, 300.0, 64.25], look: Blast::SURFACE };
+        let b = Blast { explosion: 0x0001_540D, pos: [-12000.5, 300.0, 64.25], look: Blast::SURFACE, turn: None };
         assert_eq!(unpack_blast(&pack_blast(&b)), Some(b));
         let mut bad = pack_blast(&b);
         bad.push(0);
@@ -1516,6 +1538,17 @@ mod tests {
         assert_eq!(unpack_blast(&pack_blast(&Blast { pos: [f32::NAN, 0.0, 0.0], ..b })), None, "not finite");
         assert_eq!(unpack_blast(&[kind::LOOSE, 0, 0, 0, 0]), None, "another kind");
         assert_eq!(unpack_blast(&pack_blast(&Blast { look: 3, ..b })), None, "a look there is not");
+        assert_eq!(blast_without_turn(&pack_blast(&b)), None, "nothing to leave out");
+        // A placed one's angles (#10059) come after what an older build wrote.
+        let turned = Blast { look: Blast::OWN, turn: Some([0.0, -0.25, 1.5]), ..b };
+        let item = pack_blast(&turned);
+        assert_eq!(unpack_blast(&item), Some(turned));
+        let old = pack_blast(&Blast { turn: None, ..turned });
+        assert_eq!(item[..old.len()], old[..]);
+        assert_eq!(blast_without_turn(&item), Some(old));
+        assert_eq!(unpack_blast(&item[..item.len() - 4]), None, "two angles of three");
+        assert_eq!(unpack_blast(&[&item[..], &[0]].concat()), None, "trailing bytes");
+        assert_eq!(unpack_blast(&pack_blast(&Blast { turn: Some([0.0, f32::NAN, 0.0]), ..b })), None, "not finite");
     }
 
     #[test]
@@ -1529,7 +1562,7 @@ mod tests {
         assert_eq!(unpack_impact(&pack_impact(&Impact { pos: [f32::NAN, 0.0, 0.0], ..i })), None, "not finite");
         assert_eq!(unpack_impact(&pack_impact(&Impact { normal: [0.0, 0.0, 3.0], ..i })), None, "a normal that is not a unit one");
         assert_eq!(unpack_impact(&pack_impact(&Impact { flags: 0x80, ..i })), None, "a flag there is not");
-        assert_eq!(unpack_impact(&pack_blast(&Blast { explosion: 1, pos: [0.0; 3], look: 0 })), None, "another kind");
+        assert_eq!(unpack_impact(&pack_blast(&Blast { explosion: 1, pos: [0.0; 3], look: 0, turn: None })), None, "another kind");
     }
 
     fn every_kind() -> Vec<Change> {

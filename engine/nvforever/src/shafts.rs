@@ -34,12 +34,12 @@ use bevy::core_pipeline::{Core3d, Core3dSystems, FullscreenShader};
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::render::diagnostic::RecordDiagnostics;
-use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, ExtractComponent, ExtractComponentPlugin, UniformComponentPlugin};
+use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, ExtractComponentPlugin, UniformComponentPlugin};
 use bevy::render::render_resource::binding_types::{sampler, texture_2d, texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer};
 use bevy::render::render_resource::{
     AddressMode, BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedRenderPipelineId, ColorTargetState, ColorWrites,
     Extent3d, FilterMode, FragmentState, Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline,
-    RenderPipelineDescriptor, Sampler, SamplerBindingType, SamplerDescriptor, ShaderStages, ShaderType, TextureDescriptor, TextureDimension,
+    RenderPipelineDescriptor, Sampler, SamplerBindingType, SamplerDescriptor, ShaderStages, TextureDescriptor, TextureDimension,
     TextureFormat, TextureSampleType, TextureUsages, TextureView,
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, ViewQuery};
@@ -61,19 +61,7 @@ const LENGTH: f32 = 0.85;
 /// height) [engineering choice].
 const SOURCE_RADIUS: f32 = 0.3;
 
-/// Sun shafts on a camera, kept up to date by [`follow_sun`].
-#[derive(Component, ExtractComponent, Clone, Copy, Default, ShaderType)]
-#[extract_app(bevy::render::RenderApp)]
-pub struct LightShafts {
-    /// x, y: the sun on the screen (uv, may lie outside 0..1), z: strength (0: none this
-    /// frame), w: the picture's width / height.
-    pub sun: Vec4,
-    /// rgb: tint (display values), w: length (share of the way to the sun).
-    pub tint: Vec4,
-    /// x: source radius, y: distance (game units) beyond which the depth is the sky dome's,
-    /// z: the projection's near plane, w unused.
-    pub source: Vec4,
-}
+pub use nvf_shader_types::LightShafts;
 
 pub struct ShaftsPlugin;
 

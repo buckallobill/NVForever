@@ -17,7 +17,9 @@ use super::vanilla::TileMenus;
 use crate::script::ScriptState;
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::{ImageRenderTarget, RenderTarget};
+use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerBorderColor, ImageSamplerDescriptor};
 use bevy::prelude::*;
+use bevy::render::{renderer::RenderDevice, settings::WgpuFeatures};
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
 use fnv_game::ui_projection::{Revision, Target, Viewport};
 use fnv_ui::{TileId, Ui, Value};
@@ -199,7 +201,7 @@ impl ProjectedSlot {
     }
 }
 
-fn new_target_image(width: u32, height: u32) -> Image {
+fn new_target_image(width: u32, height: u32, features: WgpuFeatures) -> Image {
     let size = Extent3d { width, height, depth_or_array_layers: 1 };
     let mut image = Image::new_fill(
         size,
@@ -208,6 +210,18 @@ fn new_target_image(width: u32, height: u32) -> Image {
         TextureFormat::Bgra8UnormSrgb,
         RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
     );
+    // A fitted projection can sample outside the crop. Never use the world
+    // texture sampler (repeat) for the margins of a display.
+    image.sampler = if features.contains(WgpuFeatures::ADDRESS_MODE_CLAMP_TO_BORDER) {
+        ImageSampler::Descriptor(ImageSamplerDescriptor {
+            address_mode_u: ImageAddressMode::ClampToBorder,
+            address_mode_v: ImageAddressMode::ClampToBorder,
+            border_color: Some(ImageSamplerBorderColor::TransparentBlack),
+            ..ImageSamplerDescriptor::linear()
+        })
+    } else {
+        ImageSampler::linear()
+    };
     image.texture_descriptor.usage =
         TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
     image
@@ -240,6 +254,7 @@ pub(crate) fn reconcile(mut script: Option<ResMut<ScriptState>>) {
 pub(crate) fn draw(
     mut commands: Commands,
     mut targets: ResMut<ProjectedUiTargets>,
+    device: Option<Res<RenderDevice>>,
     script: Res<ScriptState>,
     menus: Option<Res<TileMenus>>,
     mut kit: FontKit,
@@ -317,6 +332,7 @@ pub(crate) fn draw(
         admitted.push((target, source, viewport, revision));
     }
 
+    let features = device.as_deref().map_or_else(WgpuFeatures::empty, RenderDevice::features);
     let t15 = menus.as_deref().copied().is_some_and(super::interface_screen);
 
     for (target, source, viewport, revision) in admitted {
@@ -333,7 +349,7 @@ pub(crate) fn draw(
             Some(slot) => {
                 if slot.output.viewport.width != viewport.width || slot.output.viewport.height != viewport.height {
                     let old_image = slot.output.image.clone();
-                    let new_image = kit.images_mut().add(new_target_image(viewport.width, viewport.height));
+                    let new_image = kit.images_mut().add(new_target_image(viewport.width, viewport.height, features));
                     commands.entity(slot.output.camera).insert(RenderTarget::Image(ImageRenderTarget::from(new_image.clone())));
                     kit.images_mut().remove(&old_image);
                     slot.output.image = new_image;
@@ -346,7 +362,7 @@ pub(crate) fn draw(
                 slot
             }
             None => {
-                let image = kit.images_mut().add(new_target_image(viewport.width, viewport.height));
+                let image = kit.images_mut().add(new_target_image(viewport.width, viewport.height, features));
                 let camera = commands
                     .spawn((
                         Name::new(format!("Projected UI camera {:08X}:{}", target.reference.0, target.block)),

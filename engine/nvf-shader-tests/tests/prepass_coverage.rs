@@ -6,7 +6,7 @@
 //! and why it tests the alpha before the view-angle falloff (as nif_prepass.wesl does), is
 //! argued in nif_material.wesl.
 
-mod support;
+use crate::support;
 use support::{Compiled, Compiler};
 
 /// The `discard` statements (Naga's `Kill`) in functions whose names contain `name_part`,

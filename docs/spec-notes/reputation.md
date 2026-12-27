@@ -58,9 +58,18 @@ are in scripts.md §7.6 and layer5-captures.md §9.3 a. This note is what play a
 - The GECK wiki's Reputation page says nothing on infamy for thefts
   or kills.
   A kill while undetected added none [observed: `w6d8p2_34` below, whose seen half was not
-  detected either, so it shows no difference]. That a seen theft gives 2, that being seen
-  decides for a theft too, and that kills in self-defence count is [hypothesis: observer check
-  9672-infamy-for-thefts-and-kills].
+  detected either, so it shows no difference].
+- **Goodsprings** (scale 15) [observed 2026-12-26: `p61e_infamy_9672`,
+  `p61h_infamy_long_9672`]. A settler killed before another one: 0 infamy with the kill, 15
+  after 3.5 s, in the reading in which the witness began to fight. Killed undetected (two
+  runs): none in 8 s, karma -50 all the same. **In self-defence** (the victim already
+  fighting the player): 2 infamy at once and no more in 8 s with a witness that detected the
+  player and fought too (one run), none undetected (two runs), and no karma change. So such a kill is
+  not counted as a murder's 30; ours counts it so. Engine: see #9672.
+- That a seen theft gives 2 and that being seen decides for a theft too is [hypothesis:
+  observer check 9672-infamy-for-thefts-and-kills]: goods placed and given to the faction by
+  script were taken with the Steal prompt before a settler and changed neither infamy nor karma in
+  45 s [observed: `p61h_infamy_long_9672`], so they do not stand for stolen goods.
 
 ## 3. What NVForever does
 
@@ -72,7 +81,7 @@ are in scripts.md §7.6 and layer5-captures.md §9.3 a. This note is what play a
   counts towards, once however many of its factions name it [hypothesis: thefts were not
   measured]. Each goes up to the reputation's scale (`fnv_game::functions::crime_infamy`,
   `Note::Infamy`, one with the whole change for each reputation). Self-defence counts
-  [hypothesis: observer check 9672-infamy-for-thefts-and-kills]: the
+  [design; the original gave 2, not 30, in the one seen case: §2]: the
   owner's box for infamy level 3 came from killing Powder Gangers. Opening an owned lock,
   trespass and assault change no reputation.
 - **Who counts towards what** [design: `functions/reputation.rs` `reputations_of`]: a

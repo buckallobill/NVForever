@@ -12,3 +12,6 @@ fnv-dds = { path = "../fnv-dds" }
 # `normalize` and `texture_path`: the same path forms the engine's texture lookup uses.
 fnv-vfs = { path = "../fnv-vfs" }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+
+[lints.rust]
+unsafe_code = "forbid"

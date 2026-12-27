@@ -1,0 +1,15 @@
+[[scenario]]
+name = "ghoul-drawn-on-rubble-pile"
+source = "issue #10131 (player report, 0.10.2; docs/design/navmesh.md §4, On top of what covers the navmesh): the feral ghoul 0x0015FA76 at a navmesh place inside a rubble pile in NellisTunnel was put on the floor under it when drawn, and shut in"
+note = "while the player is in the saloon the ghoul is put at the navmesh's height inside the pile (its top is at about 7093, the floor under it at 6983). Before, on main [observed: NVForever's log, 2026-12-27]: z 6983.47 on the player's return and 19 s later"
+areas = ["ai", "navmesh", "physics"]
+paths = ["engine/nvf-play/src/phys.rs", "crates/fnv-phys/src/character.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "5:coc GSProspectorSaloonInterior;15:0015FA76.setpos x -2000;15.2:0015FA76.setpos y 8055;15.4:0015FA76.setpos z 7023;15.7:close;18:coc NellisTunnel;26:0015FA76.getpos z;26.6:close;45:0015FA76.getpos z;45.6:close" }
+args = ["--cell", "NellisTunnel", "--pos=-2050,7600,7000", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 52
+expect = [
+  { re = 'console: GetPos .*>> 7(0[6-9]\d|[1-9]\d\d)(\.\d+)?', count = 2, label = "on top of the pile on the player's return, and still not under it later" },
+]
+forbid = [
+  { re = 'console: GetPos .*>> 698\d', label = "on the floor under the pile" },
+]

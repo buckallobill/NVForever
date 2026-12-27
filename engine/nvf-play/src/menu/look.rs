@@ -467,6 +467,11 @@ fn scroll_bar(p: &mut ChildSpawnerCommands, c: &mut Ctx, (x, y, height): (f32, f
 /// The scroll bar's width.
 pub const ROWS_BAR_W: f32 = BAR_W;
 
+/// The height of the scroll bar's arrow at each end, as [`spawn_rows_bar`] draws it now.
+pub fn rows_bar_arrow() -> f32 {
+    if vector_menu::on() { vector_menu::scroll_arrow(BAR_W).1 } else { BAR_ARROW }
+}
+
 struct Ctx<'a> {
     kit: &'a mut Kit,
     data: Option<&'a GameData>,

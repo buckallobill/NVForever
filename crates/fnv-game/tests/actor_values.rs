@@ -398,7 +398,7 @@ fn the_pools_are_kept_apart() {
 }
 
 #[test]
-fn reset_health_heals_and_cures_limbs_and_karma_keeps_its_modifier() {
+fn reset_health_heals_and_cures_limbs_and_only_a_reward_changes_karma() {
     let f = fixture();
     let mut g = game(&f);
     call(&mut g, DAMAGE, GUARD_REF, &[code(av::HEALTH), n(30.0)]);
@@ -412,9 +412,11 @@ fn reset_health_heals_and_cures_limbs_and_karma_keeps_its_modifier() {
     call(&mut g, MOD, GUARD_REF, &[code(av::ENDURANCE), n(2.0)]);
     assert_eq!(get(&mut g, GUARD_REF, av::HEALTH), 75.0);
 
+    // ModActorValue does nothing to the player's karma [observed: 900 after ModAV Karma 500,
+    // p61d_reads_resist_karma_addiction, crime-karma.md §4; #10123].
     call(&mut g, MOD, PLAYER, &[code(av::KARMA), n(10.0)]);
     call(&mut g, REWARD_KARMA, PLAYER, &[n(25.0)]);
-    assert_eq!(get(&mut g, PLAYER, av::KARMA), 35.0);
+    assert_eq!(get(&mut g, PLAYER, av::KARMA), 25.0);
     assert_eq!(call(&mut g, GET_BASE, PLAYER, &[code(av::KARMA)]), 25.0);
 }
 

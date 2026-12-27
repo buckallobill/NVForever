@@ -576,7 +576,7 @@ fn pose_finalize(
     let mut results: HashMap<(String, u32), Vec<(u32, BonePose)>> = HashMap::new();
     let order: Vec<String>;
     {
-        let phys_cell = std::cell::RefCell::new(&mut *phys);
+        let phys_cell = std::sync::Mutex::new(&mut *phys);
         let queries =
             nvf_play::codemod_p2b::ScriptTickPhase2bQueries::new(&phys_cell, &[], 0, None);
         let mut host = host

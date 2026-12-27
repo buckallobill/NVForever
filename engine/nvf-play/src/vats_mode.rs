@@ -286,6 +286,17 @@ struct Keys {
     near_part: Option<usize>,
 }
 
+impl Spot {
+    /// The part's name as shown: as the body part data spells it; the weapon in the target's
+    /// hand by its own current name [observed: observer run, #10152], "Weapon" without one.
+    fn label(&self) -> &str {
+        match self.part.as_str() {
+            ITS_WEAPON => self.held.as_deref().unwrap_or("Weapon"),
+            part => part,
+        }
+    }
+}
+
 /// Where a mark is and what it is on.
 #[derive(Debug, Clone, Default)]
 struct Spot {
@@ -294,6 +305,8 @@ struct Spot {
     point: [f32; 3],
     name: String,
     part: String,
+    /// The name of the weapon in its hand, for a mark on that ([`held_name`]).
+    held: Option<String>,
     /// The part's condition actor value (GetVATSValue Targeted Part).
     condition: Option<u16>,
     /// The part's base chance to hit, percent (§17.2).
@@ -715,14 +728,23 @@ pub struct ClassicView {
     pub special: Option<String>,
 }
 
-/// A part's name on the target screen: as the body part data spells it, "Weapon" for the
-/// weapon in the target's hand, none for a target without parts.
+/// A part's name on the target screen: as it is shown ([`Spot::label`]), none for a target
+/// without parts.
 pub fn screen_name(part: &str) -> String {
     match part {
         "whole" => String::new(),
-        "its weapon" => "Weapon".to_string(),
         _ => part.to_string(),
     }
+}
+
+/// [`Spot::part`] of the weapon in the target's hand, for the logs.
+const ITS_WEAPON: &str = "its weapon";
+
+/// The name a held weapon goes by now: the one a script gave it, else its record's FULL;
+/// `None` when it has neither.
+fn held_name(game: &fnv_game::Game, weapon: FormId) -> Option<String> {
+    let named = |n: &str| Some(n.trim()).filter(|n| !n.is_empty()).map(str::to_string);
+    game.renamed(weapon).and_then(named).or_else(|| game.data.full_names.get(&game.unclone(weapon)).and_then(|n| named(n)))
 }
 
 /// [design, #2659] Join the data's target and part names with a colon; a target without
@@ -931,7 +953,7 @@ impl VatsMode {
             .filter(|(_, p)| p.shown)
             .map(|(index, p)| ClassicPart {
                 index,
-                name: screen_name(&p.spot.part),
+                name: screen_name(p.spot.label()),
                 chance: p.spot.chance,
                 condition: p.condition,
                 value: p.spot.condition,
@@ -940,7 +962,7 @@ impl VatsMode {
                 custom_weakpoint: p.spot.custom_weakpoint,
             })
             .collect();
-        let queue = self.spots.iter().map(|s| queued_text(&s.name, &s.part, s.special)).collect();
+        let queue = self.spots.iter().map(|s| queued_text(&s.name, s.label(), s.special)).collect();
         let special = self.weapon.as_ref().and_then(|w| w.special).map(|(s, cost)| special_text(s.dam_mult, cost));
         Some(ClassicView { bare: false, parts, queue, special })
     }
@@ -1019,7 +1041,7 @@ impl VatsMode {
             .filter(|(_, p)| p.shown)
             .map(|(index, p)| ClassicPart {
                 index,
-                name: screen_name(&p.spot.part),
+                name: screen_name(p.spot.label()),
                 chance: p.spot.chance,
                 condition: p.condition,
                 value: p.spot.condition,
@@ -3694,11 +3716,13 @@ fn barred_for(melee: bool, mut script: Option<&mut ScriptState>, sim: &mut SimSt
 fn spot_on(v: &VatsMode, combat: &Combat, parts: &ActorParts, script: Option<&mut ScriptState>, sim: &mut SimState, player: &Player, actor: u32, part: Option<u8>, point: [f32; 3], earlier: u32) -> (Spot, Vec<String>) {
     let bp = combat.vats_part(parts, actor, part);
     let part_name = match (part, bp.as_ref().and_then(|b| b.name.clone())) {
-        (Some(crate::hitvol::WEAPON_PART), _) => "its weapon".to_string(),
+        (Some(crate::hitvol::WEAPON_PART), _) => ITS_WEAPON.to_string(),
         (_, Some(n)) => n,
         (Some(p), None) => format!("part {p}"),
         (None, None) => "whole".to_string(),
     };
+    let held = parts.by_ref.get(&actor).filter(|_| part == Some(WEAPON_PART)).and_then(|p| p.weapon);
+    let held = held.zip(script.as_ref().and_then(|s| s.rt.as_ref())).and_then(|(w, rt)| held_name(&rt.game, w));
     let condition = bp.as_ref().and_then(|b| b.actor_value.as_deref()).and_then(fnv_game::combat::limb_condition);
     // The name the health bar shows (`crate::hud_target`): the template chain's, through the
     // leveled list to the entry picked for this actor, and never an Editor ID (#3445).
@@ -3728,7 +3752,7 @@ fn spot_on(v: &VatsMode, combat: &Combat, parts: &ActorParts, script: Option<&mu
         }),
         _ => (HitPerks::default(), Vec::new()),
     };
-    let mut spot = Spot { point, name, part: part_name, condition, base, size, perks, earlier, chance: 0.0, landed: None, special: false, damage: 0.0, projectile: None, mine: false, lost: false, seen: None, watch_serial: 0, prerolled_hit: None, prerolled_crit: None, prerolled_dismember: None, prerolled_outcome: None, custom_weakpoint: None };
+    let mut spot = Spot { point, name, part: part_name, held, condition, base, size, perks, earlier, chance: 0.0, landed: None, special: false, damage: 0.0, projectile: None, mine: false, lost: false, seen: None, watch_serial: 0, prerolled_hit: None, prerolled_crit: None, prerolled_dismember: None, prerolled_outcome: None, custom_weakpoint: None };
     if let Some(w) = v.weapon.as_ref() {
         spot.chance = chance_of(&spot, w, player.eye(), combat.vats_cone);
     }
@@ -4181,6 +4205,7 @@ fn preview(
                         point,
                         name: name.clone(),
                         part: name,
+                        held: None,
                         condition: None,
                         base: WHOLE_TO_HIT,
                         size: SIZE_TORSO,
@@ -4233,6 +4258,7 @@ fn preview(
                                     point: custom_point,
                                     name: base_object_name.clone(),
                                     part: custom_part.spec.display_name,
+                                    held: None,
                                     condition: None,
                                     base: (WHOLE_TO_HIT + custom_part.spec.hit_chance_mod).clamp(0.0, 95.0),
                                     size: SIZE_TORSO,
@@ -4593,7 +4619,7 @@ fn mark_object(
                 (Some(shot), Some(rt)) => with_world(rt, sim, |rt| rt.game.vats_hit_perks(shot)),
                 _ => HitPerks::default(),
             };
-            let mut spot = Spot { point, name, part: "object".into(), condition: None, base: WHOLE_TO_HIT, size: SIZE_TORSO, perks, earlier, chance: 0.0, landed: None, special: false, damage: 0.0, projectile: None, mine, lost: false, seen: None, watch_serial: 0, prerolled_hit: None, prerolled_crit: None, prerolled_dismember: None, prerolled_outcome: None, custom_weakpoint: None };
+            let mut spot = Spot { point, name, held: None, part: "object".into(), condition: None, base: WHOLE_TO_HIT, size: SIZE_TORSO, perks, earlier, chance: 0.0, landed: None, special: false, damage: 0.0, projectile: None, mine, lost: false, seen: None, watch_serial: 0, prerolled_hit: None, prerolled_crit: None, prerolled_dismember: None, prerolled_outcome: None, custom_weakpoint: None };
             if let Some(cw) = custom_weakpoint {
                 spot.base = cw.base_to_hit;
                 spot.custom_weakpoint = Some(cw.token);
@@ -5476,7 +5502,7 @@ impl VatsMode {
     }
 }
 
-/// A previewed part's label (§17.5): its name as the body part data spells it and its
+/// A previewed part's label (§17.5): its name as shown ([`Spot::label`]) and its
 /// chance, "Head 41%"; the whole actor's chance alone; the part under the crosshair in
 /// brackets, "[Head 41%]" [design: NVForever's own wording; the name was in small letters
 /// until the fork owner's playtest of 2026-11-10, "left legs" for "Left Legs"].
@@ -5488,7 +5514,6 @@ pub fn preview_text(out: &mut String, part: &str, chance: f32, under: bool) {
     }
     match part {
         "whole" => {}
-        "its weapon" => out.push_str("Weapon "),
         _ => {
             out.push_str(part);
             out.push(' ');
@@ -5552,7 +5577,7 @@ fn draw_previews(
             *vis = want;
         }
         let (Some(at), Some((p, _))) = (at, next) else { continue };
-        preview_text(&mut text, &p.spot.part, p.spot.chance, p.under);
+        preview_text(&mut text, p.spot.label(), p.spot.chance, p.under);
         if p.queued > 0 {
             use std::fmt::Write;
             let _ = write!(text, " x{}", p.queued);
@@ -6209,8 +6234,64 @@ mod tests {
         assert_eq!(t, "[Left Arm 8%]");
         preview_text(&mut t, "whole", 62.0, false);
         assert_eq!(t, "62%");
-        preview_text(&mut t, "its weapon", 120.0, false);
-        assert_eq!(t, "Weapon 100%");
+        let mut weapon = Spot { part: ITS_WEAPON.into(), ..Default::default() };
+        preview_text(&mut t, weapon.label(), 120.0, false);
+        assert_eq!(t, "Weapon 100%", "a weapon without a name");
+        weapon.held = Some("Test Popper".into());
+        preview_text(&mut t, weapon.label(), 41.4, true);
+        assert_eq!(t, "[Test Popper 41%]");
+    }
+
+    /// #10152: the weapon in the target's hand is labelled by its own name, on the target
+    /// screen, in the queue's rows and after a script renames it; without a name, "Weapon".
+    #[test]
+    fn the_held_weapon_is_labelled_by_its_current_name() {
+        use fnv_phys::actors::{HitVolume, PartCapsule};
+        const HELD: FormId = FormId(0x0100_0A01);
+        let mut app = classic_two_targets(vec![(limb("Torso", "EnduranceCondition", 80), 0.0, 75.0, 110.0, 12.0)]);
+        {
+            // Both targets hold it out to the side.
+            let targets: Vec<u32> = app.world().resource::<ActorParts>().by_ref.keys().copied().collect();
+            for id in targets {
+                let mut parts = app.world_mut().resource_mut::<ActorParts>();
+                let posed = parts.by_ref.get_mut(&id).unwrap();
+                let (body, y) = (posed.segments[0], posed.segments[0].a[1]);
+                let (a, b) = ([250.0, y + 16.0, 85.0], [250.0, y + 16.0, 100.0]);
+                posed.weapon = Some(HELD);
+                posed.segments.push(crate::hitvol::PartSegment { part: WEAPON_PART, limb: fnv_combat::data::Limb::Other, a, b, radius: None, fitted: false });
+                let caps = [PartCapsule { part: 0, a: body.a, b: body.b, radius: 12.0 }, PartCapsule { part: WEAPON_PART, a, b, radius: 4.0 }];
+                let mut phys = app.world_mut().resource_mut::<PhysState>();
+                phys.world.set_actor_parts(id, HitVolume { feet: [250.0, y, 0.0], radius: 20.0, height: 160.0, dead: false }, &caps);
+                phys.world.update_queries();
+            }
+        }
+        // The parts' names in their order, worked out anew.
+        fn names(app: &mut App) -> Vec<String> {
+            app.world_mut().resource_mut::<VatsMode>().preview.built_at = -1.0e9;
+            app.update();
+            app.world().resource::<VatsMode>().classic_view().unwrap().parts.into_iter().map(|p| p.name).collect()
+        }
+        app.world_mut().resource_mut::<VatsMode>().keys.toggle = true;
+        assert_eq!(names(&mut app), ["Torso", "Weapon"], "no name anywhere");
+        let game = |app: &mut App, f: &dyn Fn(&mut fnv_game::Game)| f(&mut app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game);
+        game(&mut app, &|g| g.set_name_override(HELD, "Test Popper".into()));
+        assert_eq!(names(&mut app), ["Torso", "Test Popper"], "last, after the body parts");
+        game(&mut app, &|g| g.set_name_override(HELD, "Test Thumper".into()));
+        assert_eq!(names(&mut app), ["Torso", "Test Thumper"], "renamed while the screen is up");
+        game(&mut app, &|g| g.set_name_override(HELD, " ".into()));
+        assert_eq!(names(&mut app), ["Torso", "Weapon"], "a blank name is none");
+        // An attack queued on it says the same name.
+        game(&mut app, &|g| g.set_name_override(HELD, "Test Popper".into()));
+        names(&mut app);
+        {
+            let mut v = app.world_mut().resource_mut::<VatsMode>();
+            v.classic.part = 1;
+            v.keys.mark = true;
+        }
+        app.update();
+        let queue = app.world().resource::<VatsMode>().classic_view().unwrap().queue;
+        assert_eq!(queue.len(), 1);
+        assert!(queue[0].ends_with("Test Popper"), "{queue:?}");
     }
 
     #[test]
@@ -6906,7 +6987,9 @@ mod tests {
                 assert!(v.kill_end.is_none());
                 assert_eq!(shot(&mut v), Some(VolleyEvent::Shot { mark: k, round: 0 }), "alive: shot {k} is played");
             }
-            script.rt.as_mut().unwrap().game.extra.entry(TARGET).or_default().dead = true;
+            // An actor with no record has 100 Health; the third leaves it a fraction (#10011).
+            let r = script.rt.as_mut().unwrap().game.hit(TARGET, 99.25, fnv_game::combat::HitInfo::default());
+            assert!(r.died && r.health == 0.75, "{r:?}");
             drop_dead_marks(&mut v, &combat, Some(&script), &sim, None, &parts);
             if other_last {
                 assert!(v.kill_end.is_none(), "one is left to play");

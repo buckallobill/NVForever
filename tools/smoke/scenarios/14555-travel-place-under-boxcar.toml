@@ -1,0 +1,15 @@
+[[scenario]]
+name = "travel-place-under-boxcar"
+source = "#9535, docs/spec-notes/navmesh.md 4c (A place an obstacle closes in is walked towards): a Travel package whose place lies on ground an obstacle cuts brings the actor beside it with the package not done; when the obstacle goes, the actor goes on to the place"
+note = "the boxcar 0x000F3EF2 (Obstacle flag, Initially Disabled, no enable parent) is enabled, the marker 0x00138335 of VHDCombatTestMarkerTravelPackage (Travel, no conditions) is moved onto the ground it cuts, 129 units from the nearest open ground [fnvtool nav path], and the settler sent there; at 40 s the boxcar is disabled. Before, he had arrived beside the boxcar and stayed there"
+areas = ["ai", "navmesh", "packages"]
+paths = ["crates/fnv-nav/src/obstacles.rs", "crates/fnv-ai/src/carry.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_CONSOLE = "4:000F3EF2.enable;4.4:close;5:00138335.moveto 000F3EF2 411 170 -25;5.4:close;40:000F3EF2.disable;40.4:close", NVF_PLAY_TEST_SCRIPT = "7:moveto:GoodspringsSettler03Ref:player:150:0:0,8:call:GoodspringsSettler03Ref:AddScriptPackage:VHDCombatTestMarkerTravelPackage" }
+args = ["--world", "WastelandNV", "--pos=-30900,64657,4400", "--play", "--hour", "12", "--no-voice", "--no-messages", "--npc-packages", "GoodspringsSettler03Ref"]
+run_seconds = 70
+order = [[
+  "GoodspringsSettler03Ref: package VHDCombatTestMarkerTravelPackage",
+  { re = 'GoodspringsSettler03Ref: stops \d+ units short of its place \(VHDCombatTestMarkerTravelPackage\)', label = "he stops beside the boxcar" },
+  { text = "console: > 000F3EF2.disable", label = "the boxcar goes" },
+  { re = 'GoodspringsSettler03Ref: arrived', label = "he goes on to the place" },
+]]

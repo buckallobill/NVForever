@@ -53,8 +53,8 @@ impl Game<'_> {
     /// unless the spell ignores sight; `center` itself left out. With each, the effect
     /// indices whose own radius reaches it.
     pub fn area_targets(&self, center: FormId, item: FormId) -> Vec<(FormId, Vec<usize>)> {
-        let Some(items) = self.data.effect_items.get(&self.unclone(item)) else { return Vec::new() };
-        let radii: Vec<(usize, f32)> = items.iter().enumerate().filter(|(_, e)| e.area > 0).map(|(i, e)| (i, area_radius(e.area))).collect();
+        let items = self.applied_effects(item);
+        let radii: Vec<(usize, f32)> = items.iter().enumerate().filter(|(i, e)| e.area > 0 && !self.effect_removed(item, *i)).map(|(i, e)| (i, area_radius(e.area))).collect();
         if radii.is_empty() {
             return Vec::new();
         }

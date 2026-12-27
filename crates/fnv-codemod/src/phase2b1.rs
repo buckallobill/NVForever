@@ -615,6 +615,11 @@ pub trait Phase2b1Host: Send + Sync {
     /// Project a game world position (Z-up) into normalized `0.0..=1.0` screen space.
     fn world_to_screen(&self, pos: [f32; 3]) -> Option<ScreenPoint>;
 
+    /// The screen's size in logical pixels (`screen-v04.size`), once there is a window.
+    fn screen_size(&self) -> Option<[f32; 2]> {
+        None
+    }
+
     /// Apply a committed Phase 2B.1 command or scope teardown event.
     fn apply_action(&self, action: Phase2b1Action);
 
@@ -640,6 +645,7 @@ pub struct RecordingPhase2b1Host {
 struct RecordingInner {
     actions: Vec<Phase2b1Action>,
     screen_point: Option<ScreenPoint>,
+    screen_size: Option<[f32; 2]>,
     finished_handles: Vec<(OwnerScope, HandleToken)>,
     radial_events: Vec<(String, u64, String)>,
 }
@@ -697,7 +703,18 @@ impl RecordingPhase2b1Host {
     }
 }
 
+impl RecordingPhase2b1Host {
+    /// What `screen_size` answers.
+    pub fn set_screen_size(&self, size: Option<[f32; 2]>) {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).screen_size = size;
+    }
+}
+
 impl Phase2b1Host for RecordingPhase2b1Host {
+    fn screen_size(&self) -> Option<[f32; 2]> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).screen_size
+    }
+
     fn world_to_screen(&self, pos: [f32; 3]) -> Option<ScreenPoint> {
         if !pos.iter().all(|v| v.is_finite()) {
             return None;

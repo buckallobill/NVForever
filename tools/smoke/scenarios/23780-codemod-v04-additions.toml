@@ -1,0 +1,28 @@
+[[scenario]]
+name = "codemod-v04-additions"
+source = "[design] Code Mods 0.4's interfaces for NVForever's own content (docs/design/code-mods-0.4.md §11a to §11g; #6540, #7405, #9732, #9735, #9740), called by a made-up script mod (tools/smoke/fixtures/codemod-v04-additions): what it registers is taken, its second action joins the prompt of the cold CampfireCrafting02 0x000E9B02 by Goodsprings Source with the Light campfires row off, and Ready Item on it goes to the mod and does not draw the weapon"
+note = "Not run yet when it was written (no game data there). What it does not show: the perk on the level-up list and the revive's item (a co-op game), the premade on player 2's list (split screen), a hold (`set-held-down`)."
+areas = ["codemod", "activation"]
+paths = ["crates/fnv-codemod/src/runtime/v04.rs", "crates/fnv-codemod/src/lang.rs", "crates/fnv-codemod/luau-host/src/api_v04.rs", "crates/fnv-game/src/world_read.rs", "engine/nvf-play/src/codemod_p2c.rs", "engine/nvf-play/src/codemod_second_action.rs", "engine/nvf-play/src/reticle.rs", "schemas/codemod/wit-v04/**", "tools/smoke/fixtures/codemod-v04-additions/**"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_FACE = "7:000E9B02", NVF_PLAY_TEST_LOOK = "7.5:0:-48", NVF_PLAY_TEST_KEYS = "10:r" }
+args = ["--cell", "Goodsprings", "--play", "--pos=-59493,-19100,6600", "--hour", "12", "--no-voice", "--no-messages", "--codemod", "{repo}/tools/smoke/fixtures/codemod-v04-additions"]
+run_seconds = 16
+expect = [
+  { text = "codemod[v04-additions]: words: en / Stir the ashes", count = 1, label = "English reads no language file" },
+  { text = "codemod[v04-additions]: perk: true", count = 1, label = "the perk is registered" },
+  { text = "codemod[v04-additions]: premade: true", count = 1, label = "the premade is registered" },
+  { text = "codemod[v04-additions]: premade with a taken name: refused invalid-arg", count = 1, label = "the copy of player 1's character keeps its name" },
+  { text = "codemod[v04-additions]: revive item: true", count = 1, label = "the item is claimed" },
+  { text = "codemod[v04-additions]: downed: 0", count = 1, label = "no one is down" },
+  { re = 'reticle: prompt "[^"]+" and "R\) Stir the ashes" on "Campfire"', label = "the prompt shows both actions" },
+  { text = "second action: v04-additions on 0x000E9B02", count = 1, label = "Ready Item goes to the mod" },
+  { text = "codemod[v04-additions]: pressed on 000E9B02", count = 1, label = "the mod is called with the reference" },
+  { text = "codemod[v04-additions]: near: true", count = 1, label = "the read of the world answers" },
+  { text = "codemod[v04-additions]: screen: true", count = 1, label = "the screen has a size" },
+  { re = 'codemod\[v04-additions\]: player down: (true|false)', count = 1, label = "the knock-down answers" },
+]
+forbid = [
+  { text = "Ready Item pressed: the weapon drawn", label = "the press is the mod's, not the weapon's" },
+  { re = 'codemod\[v04-additions\]: (gameplay stopped|init failed)', label = "the mod runs" },
+  { re = 'panicked', label = "nothing panics" },
+]

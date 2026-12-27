@@ -39,6 +39,7 @@ struct Yard {
     leaps: HashMap<u32, super::super::Leap>,
     /// Creatures that only wander (`PhysMover::wandering`).
     wandering: HashSet<u32>,
+    wander_ends: HashMap<u32, [f32; 3]>,
     now: f32,
 }
 
@@ -103,7 +104,7 @@ fn yard(solid: &[Box3], gate: Option<Box3>, points: &[[f32; 3]], stop: Option<us
     let way = [points[1][0] - points[0][0], points[1][1] - points[0][1]];
     let mut walker = Walker::new(SPACE, points[0], fnv_nav::follow::heading_of(way), 100.0);
     walker.follower = Some(Follower::new(Path { legs: vec![leg], length: 0.0, expanded: 0, start_snap: 0.0, goal_snap: 0.0 }));
-    Yard { phys, doors, nav, walker, unstuck: HashMap::new(), rounds: Default::default(), refusals: Default::default(), leaps: HashMap::new(), wandering: HashSet::new(), now: 0.0 }
+    Yard { phys, doors, nav, walker, unstuck: HashMap::new(), rounds: Default::default(), refusals: Default::default(), leaps: HashMap::new(), wandering: HashSet::new(), wander_ends: HashMap::new(), now: 0.0 }
 }
 
 impl Yard {
@@ -128,6 +129,7 @@ impl Yard {
             searching: &searching,
             creatures_fighting: &creatures,
             wandering: &self.wandering,
+            wander_ends: &mut self.wander_ends,
         };
         let event = mover.walk(NPC, &mut self.walker, &self.nav, DT);
         self.now += DT;
@@ -274,6 +276,32 @@ fn a_creature_does_not_wander_in_where_its_body_has_no_room() {
         assert_eq!(end, Some(refused.then_some(WalkEvent::Arrived)), "{case}");
         assert!((flat(y.walker.feet, way[1]) - super::super::LAST_STRETCH).abs() < 5.0, "{case}");
         assert_eq!(y.walker.follower.is_none(), refused, "{case}");
+    }
+}
+
+/// #9931: a creature held up by a cabinet on its way to a spot it only wanders to ends its
+/// walk in front of it, and is not put past it or left to the navmesh walker, which would
+/// take it through. Held up there again it is moved on, as any other actor is at once.
+#[test]
+fn a_creature_held_up_as_it_wanders_ends_its_walk_there() {
+    let way = [[0.0, 200.0, 0.0], [0.0, -300.0, 0.0]];
+    let cabinet: Box3 = ([0.0, 0.0, 60.0], [800.0, 20.0, 60.0]);
+    for wanders in [true, false] {
+        let mut y = yard(&[cabinet], None, &way, None);
+        y.wandering.extend(wanders.then_some(NPC.0));
+        let w = y.walk(30.0);
+        let feet = y.walker.feet;
+        assert!(w.arrived, "{wanders}: {w:?}");
+        assert_eq!(w.jump > 30.0, !wanders, "{wanders}: {w:?}");
+        assert_eq!(feet[1] > 20.0, wanders, "{wanders}: ends at {feet:?}");
+        if wanders {
+            assert!(y.walker.follower.is_none(), "over, not handed to the navmesh walker");
+            // Its next spot is beyond the cabinet too.
+            let leg = Leg { space: SPACE, points: vec![feet, way[1]], corridor: Vec::new(), door: None, door_stops: Vec::new(), hops: Vec::new() };
+            y.walker.follower = Some(Follower::new(Path { legs: vec![leg], length: 0.0, expanded: 0, start_snap: 0.0, goal_snap: 0.0 }));
+            let again = y.walk(30.0);
+            assert!(again.jump > 30.0 && y.walker.feet[1] < -20.0, "boxed in, it is moved on: {again:?}");
+        }
     }
 }
 

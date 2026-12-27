@@ -13,3 +13,6 @@ tracing = "0.1"
 [dev-dependencies]
 fnv-nif = { path = "../fnv-nif" }
 fnv-vfs = { path = "../fnv-vfs" }
+
+[lints.rust]
+unsafe_code = "forbid"

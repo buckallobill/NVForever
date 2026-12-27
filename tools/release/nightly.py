@@ -133,15 +133,23 @@ PR_MERGE = re.compile(r"^Merge pull request #(\d+) from \S+")
 PR_SQUASH = re.compile(r"^(.*)\s\(#(\d+)\)$")
 
 
-def change_lines(log: list[tuple[str, str, str]], repo: str) -> list[str]:
+def merged_numbers(log: list[tuple[str, str, str]]) -> list[int]:
+    """The pull requests `log` merges with a merge commit."""
+    return [int(m.group(1)) for _, subject, _ in log if (m := PR_MERGE.match(subject))]
+
+
+def change_lines(log: list[tuple[str, str, str]], repo: str, titles: dict[int, str] | None = None) -> list[str]:
     """One Markdown bullet per first-parent commit (sha, subject, body), newest first:
-    the pull request's title and link where the commit is a merge or squash of one."""
+    the pull request's title and link where the commit is a merge or squash of one. A merge
+    commit's title is GitHub's (`titles`); the first line of its message, which the merger
+    can write freely, only where that is not known."""
+    titles = titles or {}
     out = []
     url = f"https://github.com/{repo}"
     for sha, subject, body in log:
         m = PR_MERGE.match(subject)
         if m:
-            title = next((ln.strip() for ln in body.splitlines() if ln.strip()), subject)
+            title = titles.get(int(m.group(1))) or next((ln.strip() for ln in body.splitlines() if ln.strip()), subject)
             out.append(f"- {title} ([#{m.group(1)}]({url}/pull/{m.group(1)}))")
             continue
         m = PR_SQUASH.match(subject)
@@ -215,6 +223,31 @@ def gh_json(path: str, allow_404: bool = False):
 
 def releases_of(repo: str) -> list[dict]:
     return gh_json(f"repos/{repo}/releases?per_page=100", allow_404=True) or []
+
+
+def titles_query(repo: str, numbers: list[int]) -> str:
+    """The GraphQL query for the titles of `numbers` in `repo`."""
+    owner, name = repo.split("/")
+    fields = " ".join(f"p{n}: pullRequest(number: {n}) {{ title }}" for n in numbers)
+    return f'query {{ repository(owner: "{owner}", name: "{name}") {{ {fields} }} }}'
+
+
+def pr_titles(repo: str, numbers: list[int], batch: int = 80) -> dict[int, str]:
+    """The titles GitHub has for these pull requests. One it does not answer for is left
+    out: the notes then use the merge commit's message, and the nightly is still published."""
+    out: dict[int, str] = {}
+    numbers = sorted(set(numbers))
+    for i in range(0, len(numbers), batch):
+        p = subprocess.run(["gh", "api", "graphql", "-f", "query=" + titles_query(repo, numbers[i:i + batch])],
+                           capture_output=True, text=True, encoding="utf-8")
+        try:
+            found = (json.loads(p.stdout).get("data") or {}).get("repository") or {}
+        except ValueError:
+            found = {}
+        if p.returncode != 0:
+            sys.stderr.write(f"pull request titles: {p.stderr}")
+        out.update({int(k[1:]): v["title"].strip() for k, v in found.items() if v})
+    return out
 
 
 def first_parent_log(rev_range: str) -> list[tuple[str, str, str]]:
@@ -296,16 +329,19 @@ def cmd_gate(a: argparse.Namespace) -> int:
 
 
 def cmd_notes(a: argparse.Namespace) -> int:
-    since_prev = None
+    prev_log = None
     known = bool(a.previous) and subprocess.run(
         ["git", "cat-file", "-e", f"{a.previous}^{{commit}}"], capture_output=True).returncode == 0
     if known:
-        since_prev = change_lines(first_parent_log(f"{a.previous}..{a.head}"), a.repo)
+        prev_log = first_parent_log(f"{a.previous}..{a.head}")
     try:
         stable = run("git", "describe", "--tags", "--abbrev=0", "--match", "v*", a.head).strip()
     except subprocess.CalledProcessError:
         stable = ""
-    since_stable = change_lines(first_parent_log(f"{stable}..{a.head}"), a.repo) if stable else []
+    stable_log = first_parent_log(f"{stable}..{a.head}") if stable else []
+    titles = pr_titles(a.repo, merged_numbers((prev_log or []) + stable_log))
+    since_prev = None if prev_log is None else change_lines(prev_log, a.repo, titles)
+    since_stable = change_lines(stable_log, a.repo, titles)
     with open(a.out, "w", encoding="utf-8", newline="\n") as f:
         f.write(notes_text(a.head, a.repo, since_prev, stable or None, since_stable, a.prefix))
     return 0

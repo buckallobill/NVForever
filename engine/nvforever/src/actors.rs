@@ -682,10 +682,11 @@ pub fn part_uses(a: &Appearance, world: &ActorWorld, ctx: &mut ActorCtx, stats: 
             }
         }
         let mut meshes = vec![None; part.shapes.len()];
+        let mut shaped = Vec::new();
         if let Some(shape) = &shape {
             let _span = info_span!("actor::facegen_morph").entered();
             let mut cache = world.facegen.lock().expect("facegen cache");
-            meshes = cache.morph(ctx, &part, &p.model, shape);
+            (meshes, shaped) = cache.morph(ctx, &part, &p.model, shape).into_iter().map(Option::unzip).unzip();
             // The face: the head's texture (the race's, on its skin shapes) takes the
             // offset of the `.egt` beside the head model.
             if p.role == "head:head" {
@@ -766,7 +767,7 @@ pub fn part_uses(a: &Appearance, world: &ActorWorld, ctx: &mut ActorCtx, stats: 
         // flashlight.rs), and outfits hold a left sleeve for wearing a Pip-Boy and one for
         // not (actors.md §1.2).
         hidden_shapes.extend(part.shapes.iter().filter_map(|s| s.name.clone().filter(|n| fnv_actor::mesh::hidden_for_pipboy(n, pipboy))));
-        uses.push((pi, PartUse { meshes, part, materials, layers, hidden_shapes, hidden_indices: Vec::new(), allow_partial_skin: false, by_ancestor: false, no_shadow: is_internal_head_part(&p.role) }));
+        uses.push((pi, PartUse { shaped, meshes, part, materials, layers, hidden_shapes, hidden_indices: Vec::new(), allow_partial_skin: false, by_ancestor: false, no_shadow: is_internal_head_part(&p.role) }));
     }
     uses
 }
@@ -827,9 +828,9 @@ pub fn spawn_body(
     let uses_span = info_span!("actor::part_uses").entered();
     let (part_index, uses): (Vec<usize>, Vec<PartUse>) = part_uses(&a, world, ctx, stats).into_iter().unzip();
     drop(uses_span);
-    // The race's height scales the actor [hypothesis, actors.md §3], times its own (NAM6,
-    // docs/spec-notes/actor-flags.md §5) [hypothesis].
-    let rt = rt * Affine3A::from_scale(Vec3::splat((a.race_height * a.height) as f32));
+    // Its own height (NAM6) scales the actor, else its race's [observed:
+    // docs/spec-notes/actor-flags.md §5, #8727].
+    let rt = rt * Affine3A::from_scale(Vec3::splat(a.height as f32));
     let spawned = info_span!("actor::spawn_entities").in_scope(|| spawn_actor(commands, parent, Transform::from_matrix(Mat4::from(rt)), &skel, &uses));
     crate::codemod_visual::worn_model_extras(commands, &spawned, reference, &uses, |i| {
         let part = &a.parts[part_index[i]];
@@ -848,6 +849,9 @@ pub fn spawn_body(
         // What it wears and holds follows its inventory (`outfits.rs`).
         crate::outfits::Dressed::new(world, &a, &part_index, &spawned),
     ));
+    if world.actors.races.get(&a.race).is_some_and(|r| r.child) {
+        commands.entity(spawned.root).insert(crate::furniture::ChildSize(a.height as f32));
+    }
     for e in &spawned.drawn {
         commands.entity(*e).insert(RefVisual(reference));
     }
@@ -985,7 +989,7 @@ pub fn spawn_creature_body(
         }
         let materials = part.shapes.iter().map(|s| s.material.clone()).collect();
         let meshes = vec![None; part.shapes.len()];
-        uses.push(PartUse { meshes, part, materials, layers: Vec::new(), hidden_shapes: Vec::new(), hidden_indices: Vec::new(), allow_partial_skin: false, by_ancestor: true, no_shadow: false });
+        uses.push(PartUse { shaped: Vec::new(), meshes, part, materials, layers: Vec::new(), hidden_shapes: Vec::new(), hidden_indices: Vec::new(), allow_partial_skin: false, by_ancestor: true, no_shadow: false });
     }
     // A creature with no body-part models (an empty NIFZ) whose skeleton file holds its
     // skinned body is drawn from that file (#9511: Vault 87's FEVSubject, CREA
@@ -1002,7 +1006,7 @@ pub fn spawn_creature_body(
             }
             let materials = part.shapes.iter().map(|s| s.material.clone()).collect();
             let meshes = vec![None; part.shapes.len()];
-            uses.push(PartUse { meshes, part, materials, layers: Vec::new(), hidden_shapes: Vec::new(), hidden_indices: Vec::new(), allow_partial_skin: false, by_ancestor: true, no_shadow: false });
+            uses.push(PartUse { shaped: Vec::new(), meshes, part, materials, layers: Vec::new(), hidden_shapes: Vec::new(), hidden_indices: Vec::new(), allow_partial_skin: false, by_ancestor: true, no_shadow: false });
         }
     }
     // The creature's base scale (BNAM) on top of the reference's [hypothesis, §10.1].

@@ -367,7 +367,10 @@ impl Plugin for FrameGenPlugin {
             .add_systems(Render, render_stall.in_set(RenderSystems::PrepareResources).after(prepare_windows))
             .add_systems(Core3d, prepare_pass.in_set(Core3dSystems::EarlyPostProcess).after(crate::fsr::fsr_pass).after(crate::dlss::dlss_pass))
             .add_systems(Core3d, capture_hudless.after(Core3dSystems::PostProcess).before(ui_pass))
-            .add_systems(Core3d, generate.after(ui_pass).before(upscaling))
+            .init_resource::<crate::fg_ui_layer::ToolLayer>()
+            .add_systems(Core3d, crate::fg_ui_layer::tool_systems())
+            // After an open tool's panel too: it is part of the frame's UI (#8789).
+            .add_systems(Core3d, generate.after(ui_pass).after(crate::fg_ui_layer::draw_tools).before(upscaling))
             .init_resource::<Blit>()
             .init_resource::<Presenters>()
             .add_systems(
@@ -738,6 +741,11 @@ pub(crate) struct PreparedFrameGen {
 }
 
 impl PreparedFrameGen {
+    /// This frame goes through the passes and has a UI layer to fill.
+    pub(crate) fn wants_ui_layer(&self) -> bool {
+        self.playing && self.ui_layer.is_some() && self.prepared.load(Ordering::Relaxed)
+    }
+
     fn new(renderer: &(OpticalFlowContext, FrameInterpolationContext), device: &wgpu::Device, queue: &wgpu::Queue, render_size: UVec2, output_size: UVec2, playing: bool) -> Self {
         let texture = |label, usage| frame_texture(device, output_size, label, usage);
         use wgpu::TextureUsages as U;
@@ -925,7 +933,7 @@ fn generate(
     // The UI alone, for a frame that gets a generated one; it must match the main texture,
     // which the UI's pipelines are made for.
     let ui_layer = fg.ui_layer.as_ref().filter(|(layer, _)| !reset && layer.format() == main.format() && layer.size() == main.size()).and_then(|(_, view)| {
-        match crate::fg_ui_layer::draw(world, ui, camera, &mut ctx, view) {
+        match crate::fg_ui_layer::draw(world, ui, camera, target, &mut ctx, view) {
             Ok(()) => Some(view),
             Err(why) => {
                 if !fg.ui_said.swap(true, Ordering::Relaxed) {

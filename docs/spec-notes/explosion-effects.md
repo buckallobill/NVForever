@@ -235,3 +235,56 @@ the surface's, the audit's reading of the flag, and that the ground below stands
 the surface hit; a wall hit still gives the floor's normal]. Log at exit: `shot fx: N
 explosions turned to the ground under them, M upright` (smoke
 `explosion-ground-orientation`, `missile-explosion`).
+
+**Placed by a script** (`ref.PlaceAtMe <EXPL>`, #10059): the model takes the rotation of the
+reference it is placed at, as any other object placed that way does, and not the ground's
+normal [hypothesis: nothing documents it for explosions; one marker's angle fits only
+that]. The case: Megaton's explosion, seen from Tenpenny Tower's balcony.
+`fxmegatonnuke01.nif` is nearly flat, up to 12,000 units wide along x and mostly under
+4,000 along y; its marker `DemoNukeMarker` is turned 55.9° and the direction from the
+balcony to it is 55.8°, so the marker turns the cloud's face to the player [observed: TTW's
+records and the model, fnvtool]. "Always Uses World Orientation" still stands upright, with
+no turn [documented: the flag's name; hypothesis: that it also overrides the marker].
+
+- A reference with all three angles 0 has no rotation to give: its blast follows the
+  ground as before [design].
+- At the player only the heading counts, as for everything placed at it.
+- A blast of a hit, a mine, a charge or a destructible's stage has no such reference and
+  is unchanged. So is a co-op guest's quest weapon's, which the host places by itself (the
+  request carries a point only) [design].
+- Co-op: the angles go with the blast to the other games (optional wire feature 10059). A
+  game without the feature gets the blast without them and draws it upright, as before.
+
+Log: `shot fx: explosion <name> turned (x, y, z) deg as the reference it was placed at`
+(smoke `ttw-megaton-explosion-turn`; observer check 10059-placed-explosion-turn).
+
+**The original's Megaton cloud** [observed: p83a_megaton_from_the_balcony_10059, TTW, the
+explosion placed by script at its marker, seen from Tenpenny Tower's balcony, pictures 1,280
+wide, sizes by eye to 10 to 20 pixels]:
+
+| After the blast | Cap's width | Look |
+|---|---|---|
+| 3 s | 140 | a white and yellow fireball, dust at its foot |
+| 9 s | 265 | a burning cap on a pillar of fire |
+| 15 s | 385 | grey-brown, fire only in patches |
+| 30 s | 540 | dark grey |
+| 45 s | 640 | the same, wider and softer |
+
+A ring of dust runs along the ground across the whole picture from 9 s on.
+
+## 11. Size: the model is scaled to the blast radius [2026-12-27, #10168]
+
+The original draws an explosion's model at the EXPL record's radius divided by the distance of
+the model's own `BlastRadiusNode` from its root [observed: p95a_explosion_size_by_radius_10168,
+p95b_explosion_size_in_the_air_10168]. Two pairs of records that share a model were set off in
+the air against the sky, three rounds each:
+
+| Pair | Ratio of the widths seen | By the rule |
+|---|---|---|
+| `GrenadeFragExplosion` / `MineNVPowderChargeExplosion` | 4.8 | 4.7 |
+| `MissileExplosion` / `MissExplosionSmall` | 7.6 | 7.8 |
+
+The smaller of each pair, set off nearer by the rule's factor, looked as wide as the larger one
+(243 against 227 pixels, 346 against 350). Smoke has soft edges and a different shape each time:
+single rounds of the first pair range from 4.2 to 5.5. Only the visible width was measured, not
+the damage or the push.

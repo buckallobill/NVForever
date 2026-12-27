@@ -245,6 +245,23 @@ struct Phase2cState {
     pending_ai_clear: Vec<u32>,
     /// Companion registrations owned by mods (`actor -> active owners`).
     companion_owners: BTreeMap<u32, BTreeSet<OwnerScope>>,
+    /// `actor-control-v04` (#7405): who holds which actor down, and the actors whose
+    /// holders changed since the last sync.
+    held_down: Vec<(OwnerScope, u32)>,
+    held_changed: BTreeSet<u32>,
+    /// `split-premades-v04` (#9735): the premade characters mods registered, in the
+    /// order they came, and whether the game has them yet.
+    premades: Vec<(OwnerScope, fnv_game::split_premade::Premade)>,
+    premades_dirty: bool,
+    /// `second-action-v04` claims (#9732): each owner's one claim with its mod's place
+    /// in the load order.
+    second_actions: Vec<(OwnerScope, usize, fnv_codemod::phase2c::SecondActionClaim)>,
+    /// `coop-revive-v04.set-revive-item` claims (#9740): each owner's item with its
+    /// mod's place in the load order.
+    revive_items: Vec<(OwnerScope, usize, u32)>,
+    /// The co-op players down now, as `nvforever`'s co-op tells it
+    /// (`coop-revive-v04.downed-peers`).
+    coop_downed: Vec<u32>,
     dirty_companions: BTreeSet<u32>,
     /// Layered aggression / confidence overrides + dirty actor sets (applied nonpersistently on `Game`).
     aggression_layers: BTreeMap<u32, Vec<StatLayerEntry>>,
@@ -379,6 +396,15 @@ impl Phase2cState {
             self.ai_orders.remove(&actor);
             let live = self.bridge_to_world.get(&actor).copied().unwrap_or(actor);
             self.pending_ai_clear.push(live);
+        }
+        self.revive_items.retain(|(o, _, _)| o != owner);
+        self.second_actions.retain(|(o, _, _)| o != owner);
+        // An actor no other mod holds down is let go on the next sync.
+        self.held_changed.extend(self.held_down.iter().filter(|(o, _)| o == owner).map(|(_, a)| *a));
+        self.held_down.retain(|(o, _)| o != owner);
+        if self.premades.iter().any(|(o, _)| o == owner) {
+            self.premades.retain(|(o, _)| o != owner);
+            self.premades_dirty = true;
         }
         // Retire companions BEFORE clearing `bridge_to_world`.
         let mut dirty_comp = Vec::new();
@@ -544,6 +570,19 @@ impl Phase2cState {
     }
 }
 
+/// A mod's second action on the reference under the crosshair
+/// ([`Phase2cBridge::second_action_for`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModSecondAction {
+    pub mod_id: String,
+    /// The reference by the id the mod claimed it with.
+    pub target: u32,
+    /// The second action's word.
+    pub word: String,
+    /// What the prompt calls the object's own action meanwhile; `None`: as it is.
+    pub activate_word: Option<String>,
+}
+
 /// Shared engine bridge for Code Mods 0.2 Phase 2C.
 #[derive(Resource, Clone, Default)]
 pub struct Phase2cBridge {
@@ -551,6 +590,45 @@ pub struct Phase2cBridge {
 }
 
 impl Phase2cBridge {
+    /// The second action a mod claimed on reference `form_id` (`second-action-v04`,
+    /// #9732), of the last mod in load order that claims it; `None` for a reference no
+    /// mod claims, which is every reference while no mod uses the interface.
+    pub fn second_action_for(&self, form_id: u32) -> Option<ModSecondAction> {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.second_actions.is_empty() {
+            return None;
+        }
+        // A reference a mod spawned has the id the mod was given beside the world's.
+        let alias = st.world_to_bridge.get(&form_id).copied();
+        st.second_actions
+            .iter()
+            .filter(|(_, _, claim)| claim.target == form_id || Some(claim.target) == alias)
+            .max_by_key(|(owner, ordinal, _)| (*ordinal, owner.mod_id.to_string()))
+            .map(|(owner, _, claim)| ModSecondAction {
+                mod_id: owner.mod_id.to_string(),
+                target: claim.target,
+                word: claim.word.clone(),
+                activate_word: claim.activate_word.clone(),
+            })
+    }
+
+    /// What a mod claimed this player's co-op revives use (`coop-revive-v04`, #9740):
+    /// the claim of the last mod in load order that has one. The caller checks the item
+    /// (`crate::coop_mates::revive_item`).
+    pub fn revive_item_claim(&self) -> Option<FormId> {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.revive_items.iter().max_by_key(|(owner, ordinal, _)| (*ordinal, owner.mod_id.to_string())).map(|(_, _, item)| FormId(*item))
+    }
+
+    /// The co-op players down now (their `coop-net` peer ids), for
+    /// `coop-revive-v04.downed-peers`; `nvforever`'s co-op keeps it.
+    pub fn set_coop_downed_peers(&self, peers: Vec<u32>) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.coop_downed != peers {
+            st.coop_downed = peers;
+        }
+    }
+
     /// Reset per-world runtime overlays and pending queues on save load or new game while
     /// preserving durable `(mod_id, content_key) -> form_id` bindings.
     pub(crate) fn reset_for_new_session(&self, world_instance: u64) {
@@ -569,6 +647,13 @@ impl Phase2cBridge {
         st.pending_ai_set.clear();
         st.pending_ai_clear.clear();
         st.companion_owners.clear();
+        st.revive_items.clear();
+        st.second_actions.clear();
+        st.held_down.clear();
+        st.held_changed.clear();
+        st.premades_dirty |= !st.premades.is_empty();
+        st.premades.clear();
+        st.coop_downed.clear();
         st.dirty_companions.clear();
         st.aggression_layers.clear();
         st.confidence_layers.clear();
@@ -999,6 +1084,10 @@ impl Phase2cHost for Phase2cBridge {
             .copied()
     }
 
+    fn coop_downed_peers(&self) -> Vec<u32> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).coop_downed.clone()
+    }
+
     fn allocate_world_ref(&self, _base: u32) -> Result<u32, String> {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.ensure_allocators();
@@ -1244,6 +1333,39 @@ impl Phase2cHost for Phase2cBridge {
                     Phase2cCommand::ClearAiOrders { actor, .. } => {
                         st.ai_orders.remove(actor);
                         st.pending_ai_clear.push(*actor);
+                    }
+                    Phase2cCommand::SetHeldDown { owner, actor, held } => {
+                        st.held_down.retain(|(o, a)| !(o == owner && a == actor));
+                        if *held {
+                            if st.held_down.iter().filter(|(o, _)| o == owner).count() < fnv_codemod::phase2c::MAX_HELD_DOWN_PER_MOD {
+                                st.held_down.push((owner.clone(), *actor));
+                            } else {
+                                warn!("codemod[{}]: 0x{actor:08X} not held down: the mod holds {} already", owner.mod_id, fnv_codemod::phase2c::MAX_HELD_DOWN_PER_MOD);
+                            }
+                        }
+                        st.held_changed.insert(*actor);
+                    }
+                    Phase2cCommand::RegisterPremade { owner, premade } => {
+                        // The same name again replaces the first; no more than the most.
+                        st.premades.retain(|(_, p)| !p.name.eq_ignore_ascii_case(&premade.name));
+                        if st.premades.len() < fnv_game::split_premade::MAX_PREMADES {
+                            st.premades.push((owner.clone(), premade.clone()));
+                        } else {
+                            warn!("codemod[{}]: premade {} not taken: {} are registered already", owner.mod_id, premade.name, st.premades.len());
+                        }
+                        st.premades_dirty = true;
+                    }
+                    Phase2cCommand::SetSecondAction { owner, load_ordinal, claim } => {
+                        st.second_actions.retain(|(o, _, _)| o != owner);
+                        if let Some(claim) = claim {
+                            st.second_actions.push((owner.clone(), *load_ordinal, claim.clone()));
+                        }
+                    }
+                    Phase2cCommand::SetReviveItem { owner, load_ordinal, item } => {
+                        st.revive_items.retain(|(o, _, _)| o != owner);
+                        if let Some(item) = item {
+                            st.revive_items.push((owner.clone(), *load_ordinal, *item));
+                        }
                     }
                     Phase2cCommand::SetCompanion {
                         owner,
@@ -1601,6 +1723,21 @@ pub(crate) fn sync_phase2c_world(
             None => st.world_instance = Some(world_instance),
             _ => {}
         }
+        if let Some(rt) = script.rt.as_mut() {
+            // Who mods hold down (#7405): those let go first, then those held, each time,
+            // as a respawn or a load can drop an actor's state and the hold with it.
+            for actor in std::mem::take(&mut st.held_changed) {
+                rt.game.set_codemod_hold(FormId(actor), false);
+            }
+            for (_, actor) in &st.held_down {
+                rt.game.set_codemod_hold(FormId(*actor), true);
+            }
+            // Split screen's premade characters reach the game when they change, and a
+            // game made anew takes the ones registered (#9735).
+            if std::mem::take(&mut st.premades_dirty) || rt.game.split_premades.len() != st.premades.len() {
+                rt.game.split_premades = st.premades.iter().map(|(_, p)| p.clone()).collect();
+            }
+        }
     }
     let dt = time.delta_secs().clamp(0.0, 0.25);
     bridge.tick_voices(dt);
@@ -1710,6 +1847,9 @@ pub(crate) fn sync_phase2c_world(
                 rt.game
                     .data
                     .upsert_runtime_perk(fid, runtime_perk_def(rt.game.data, perk, full_name.as_deref()));
+                rt.game
+                    .data
+                    .set_runtime_perk_coop_only(fid, perk.extras.as_ref().is_some_and(|e| e.coop_only));
             }
             rt.game
                 .data
@@ -2123,6 +2263,19 @@ fn runtime_perk_def(
     def.min_level = spec.min_level;
     def.ranks = spec.ranks.max(1);
     def.playable = spec.playable;
+    // 0.4's `define-perk-v04`: a picture and requirements of the perk's own.
+    if let Some(extras) = &spec.extras {
+        if let Some(icon) = &extras.icon {
+            def.icon = Some(icon.clone());
+        }
+        def.conditions = Some(
+            extras
+                .requirements
+                .iter()
+                .map(|&(code, least)| fnv_game::cond::Condition::permanent_value_at_least(code, f64::from(least)))
+                .collect(),
+        );
+    }
     def
 }
 
@@ -3013,6 +3166,7 @@ mod tests {
                     min_level,
                     ranks: 2,
                     playable: true,
+                    extras: None,
                 }),
             })]);
             FormId(form_id)
@@ -3047,6 +3201,241 @@ mod tests {
         let rt = script.rt.as_mut().unwrap();
         assert!(!rt.game.data.is_perk(first) && !rt.game.data.is_perk(second));
         assert!(!PerkSheet::of_player(&mut rt.game, 10).perks.contains(&second));
+    }
+
+    /// Code Mods 0.4's perk extras (#6540): the picture and the requirements are the
+    /// perk's own (they replace a cloned perk's requirements), and a perk marked "only in
+    /// co-op" is offered at a level-up only in a co-op game.
+    #[test]
+    fn a_defined_perks_picture_requirements_and_coop_only_reach_the_game() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_codemod::phase2c::{PerkDef, PerkExtras};
+        use fnv_game::actor_values::CHARISMA;
+        use fnv_game::levelup::PerkSheet;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Phase2cBridge::default();
+        let mut world = build_actor_play_world(dir.path(), &bridge);
+        let owner = test_owner("mod-a", 1);
+        let define = |key: &str, clone_from: Option<u32>, extras: Option<PerkExtras>, token: u64| {
+            let form_id = bridge.allocate_runtime_form("mod-a", key, RuntimeFormKind::Perk).unwrap();
+            bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm {
+                owner: owner.clone(),
+                token: HandleToken::new(token).unwrap(),
+                form_id,
+                spec: RuntimeFormSpec::Perk(PerkDef {
+                    key: key.to_owned(),
+                    clone_from,
+                    name: key.to_owned(),
+                    description: String::new(),
+                    min_level: 2,
+                    ranks: 1,
+                    playable: true,
+                    extras,
+                }),
+            })]);
+            FormId(form_id)
+        };
+        let icon = r"interface\icons\ours\medic.dds";
+        // Charisma no player has: the requirement is what keeps the perk from being taken.
+        let medic = define("medic", None, Some(PerkExtras { icon: Some(icon.into()), requirements: vec![(CHARISMA, 11.0)], coop_only: true }), 1);
+        world.run_system_once(sync_phase2c_world).unwrap();
+        // A clone with extras that name no requirement: the source's requirement is gone,
+        // its picture is kept.
+        let open = define("open", Some(medic.0), Some(PerkExtras::default()), 2);
+        // A 0.2 clone (no extras): everything of the source's is kept.
+        let same = define("same", Some(medic.0), None, 3);
+        world.run_system_once(sync_phase2c_world).unwrap();
+
+        let mut script = world.resource_mut::<crate::script::ScriptState>();
+        let rt = script.rt.as_mut().unwrap();
+        let data = rt.game.data;
+        let p = data.perk(medic).unwrap();
+        assert_eq!(p.icon.as_deref(), Some(icon));
+        assert_eq!(p.conditions, Some(vec![fnv_game::cond::Condition::permanent_value_at_least(CHARISMA, 11.0)]));
+        assert_eq!(data.perk(open).unwrap().conditions, Some(Vec::new()));
+        assert_eq!(data.perk(open).unwrap().icon.as_deref(), Some(icon));
+        assert_eq!(data.perk(same).unwrap().conditions, p.conditions);
+        assert!(data.perk_coop_only(medic) && !data.perk_coop_only(open) && !data.perk_coop_only(same));
+
+        // Out of a co-op game the co-op perk is not on the list at all.
+        rt.game.coop_session = false;
+        let sheet = PerkSheet::of_player(&mut rt.game, 10);
+        assert!(!sheet.perks.contains(&medic) && sheet.can_take(open));
+        assert!(sheet.perks.contains(&same) && !sheet.can_take(same), "listed, its requirement unmet");
+        // In one it is listed, and its requirement still decides.
+        rt.game.coop_session = true;
+        let sheet = PerkSheet::of_player(&mut rt.game, 10);
+        assert!(sheet.perks.contains(&medic) && !sheet.can_take(medic));
+        rt.game.coop_session = false;
+    }
+
+    /// `coop-revive-v04.set-revive-item` (#9740): one claim per mod, the last mod in load
+    /// order wins, `none` takes a claim back, and a claim goes with its mod and with the
+    /// session. `downed-peers` answers what the co-op side last told the bridge.
+    #[test]
+    fn revive_item_claims_follow_load_order_and_go_with_their_mod() {
+        let bridge = Phase2cBridge::default();
+        let (first, last) = (test_owner("mod-a", 1), test_owner("mod-b", 1));
+        let claim = |owner: &OwnerScope, load_ordinal: usize, item: Option<u32>| {
+            bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::SetReviveItem { owner: owner.clone(), load_ordinal, item })]);
+        };
+        let retire = |owner: &OwnerScope| {
+            bridge.apply_actions(&[Phase2cAction::Scope(ScopeEvent::OwnerRetired {
+                owner: owner.clone(),
+                reason: RetireReason::Unload,
+                targets: Vec::new(),
+                released: Vec::new(),
+            })]);
+        };
+        assert_eq!(bridge.revive_item_claim(), None);
+        claim(&last, 1, Some(0x20));
+        claim(&first, 0, Some(0x10));
+        assert_eq!(bridge.revive_item_claim(), Some(FormId(0x20)), "the later mod's");
+        claim(&last, 1, Some(0x21));
+        assert_eq!(bridge.revive_item_claim(), Some(FormId(0x21)), "a mod's new claim replaces its old one");
+        claim(&last, 1, None);
+        assert_eq!(bridge.revive_item_claim(), Some(FormId(0x10)));
+        claim(&last, 1, Some(0x20));
+        retire(&last);
+        assert_eq!(bridge.revive_item_claim(), Some(FormId(0x10)), "a retired mod's claim is gone");
+        bridge.reset_for_new_session(1);
+        assert_eq!(bridge.revive_item_claim(), None);
+
+        assert!(bridge.coop_downed_peers().is_empty());
+        bridge.set_coop_downed_peers(vec![2, 3]);
+        assert_eq!(bridge.coop_downed_peers(), vec![2, 3]);
+        bridge.reset_for_new_session(2);
+        assert!(bridge.coop_downed_peers().is_empty());
+    }
+
+    /// `second-action-v04` (#9732): one claim per mod, for one reference; where two mods
+    /// claim one reference the later in load order wins; a claim goes with its mod and
+    /// with the session.
+    #[test]
+    fn second_action_claims_are_per_reference_and_go_with_their_mod() {
+        use fnv_codemod::phase2c::SecondActionClaim;
+        let bridge = Phase2cBridge::default();
+        let (first, last) = (test_owner("mod-a", 1), test_owner("mod-b", 1));
+        let claim = |owner: &OwnerScope, load_ordinal: usize, claim: Option<(u32, &str, Option<&str>)>| {
+            bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::SetSecondAction {
+                owner: owner.clone(),
+                load_ordinal,
+                claim: claim.map(|(target, word, activate)| SecondActionClaim { target, word: word.into(), activate_word: activate.map(str::to_owned) }),
+            })]);
+        };
+        assert_eq!(bridge.second_action_for(0x501), None);
+        claim(&first, 0, Some((0x501, "Light fire", Some("Craft"))));
+        let got = bridge.second_action_for(0x501).unwrap();
+        assert_eq!((got.mod_id.as_str(), got.word.as_str(), got.activate_word.as_deref()), ("mod-a", "Light fire", Some("Craft")));
+        assert_eq!(bridge.second_action_for(0x502), None, "another reference has none");
+        // One a mod spawned: the crosshair has the world's id, the mod the bridge's.
+        bridge.state.lock().unwrap().world_to_bridge.insert(0xFF00_0801, 0xFF80_0001);
+        claim(&last, 1, Some((0xFF80_0001, "Kick over", None)));
+        let got = bridge.second_action_for(0xFF00_0801).unwrap();
+        assert_eq!((got.mod_id.as_str(), got.target), ("mod-b", 0xFF80_0001), "told by the id it claimed");
+        claim(&last, 1, Some((0x501, "Kick over", None)));
+        assert_eq!(bridge.second_action_for(0x501).unwrap().mod_id, "mod-b", "the later mod's");
+        // A mod's new claim replaces its old one.
+        claim(&last, 1, Some((0x502, "Kick over", None)));
+        assert_eq!(bridge.second_action_for(0x501).unwrap().mod_id, "mod-a");
+        assert_eq!(bridge.second_action_for(0x502).unwrap().mod_id, "mod-b");
+        claim(&last, 1, None);
+        assert_eq!(bridge.second_action_for(0x502), None);
+        bridge.apply_actions(&[Phase2cAction::Scope(ScopeEvent::OwnerRetired {
+            owner: first.clone(),
+            reason: RetireReason::Unload,
+            targets: Vec::new(),
+            released: Vec::new(),
+        })]);
+        assert_eq!(bridge.second_action_for(0x501), None, "a retired mod's claim is gone");
+        claim(&first, 0, Some((0x501, "Light fire", None)));
+        bridge.reset_for_new_session(1);
+        assert_eq!(bridge.second_action_for(0x501), None);
+    }
+
+    /// `split-premades-v04` (#9735): premades come in the order registered, the same name
+    /// again replaces the first, no more than the most are kept, they reach the game on
+    /// the next sync, and they go with their mod.
+    #[test]
+    fn registered_premades_reach_the_game_and_go_with_their_mod() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_game::split_premade::{Premade, MAX_PREMADES};
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Phase2cBridge::default();
+        let mut world = build_actor_play_world(dir.path(), &bridge);
+        let (a, b) = (test_owner("mod-a", 1), test_owner("mod-b", 1));
+        let premade = |name: &str, luck: i32| Premade { name: name.into(), special: [5, 5, 5, 5, 5, 5, luck], tags: [32, 33, 34], trait_edid: None };
+        let register = |owner: &OwnerScope, p: Premade| {
+            bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::RegisterPremade { owner: owner.clone(), premade: p })]);
+        };
+        let in_game = |world: &mut World| -> Vec<(String, i32)> {
+            world.run_system_once(sync_phase2c_world).unwrap();
+            let script = world.resource::<crate::script::ScriptState>();
+            script.rt.as_ref().unwrap().game.split_premades.iter().map(|p| (p.name.clone(), p.special[6])).collect()
+        };
+        assert!(in_game(&mut world).is_empty(), "no mod registered any");
+        register(&a, premade("One", 10));
+        register(&b, premade("Two", 10));
+        register(&a, premade("one", 9));
+        assert_eq!(in_game(&mut world), [("Two".to_string(), 10), ("one".to_string(), 9)], "the same name again replaces the first");
+        for n in 0..MAX_PREMADES {
+            register(&b, premade(&format!("Extra {n}"), 10));
+        }
+        assert_eq!(in_game(&mut world).len(), MAX_PREMADES);
+        bridge.apply_actions(&[Phase2cAction::Scope(ScopeEvent::OwnerRetired {
+            owner: b,
+            reason: RetireReason::Unload,
+            targets: Vec::new(),
+            released: Vec::new(),
+        })]);
+        assert_eq!(in_game(&mut world), [("one".to_string(), 9)], "a retired mod's premades are gone");
+    }
+
+    /// `actor-control-v04` (#7405): an actor a mod holds down is let go when that mod is
+    /// retired or lets go, unless another mod still holds it; a mod holds no more than
+    /// the most.
+    #[test]
+    fn a_held_down_actor_is_let_go_when_its_holder_is_retired() {
+        use bevy::ecs::system::RunSystemOnce;
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Phase2cBridge::default();
+        let mut world = build_actor_play_world(dir.path(), &bridge);
+        let (a, b) = (test_owner("mod-a", 1), test_owner("mod-b", 1));
+        let player = FormId::PLAYER_REF;
+        let hold = |owner: &OwnerScope, held: bool| {
+            bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::SetHeldDown { owner: owner.clone(), actor: player.0, held })]);
+        };
+        let retire = |owner: &OwnerScope| {
+            bridge.apply_actions(&[Phase2cAction::Scope(ScopeEvent::OwnerRetired {
+                owner: owner.clone(),
+                reason: RetireReason::Unload,
+                targets: Vec::new(),
+                released: Vec::new(),
+            })]);
+        };
+        let held = |world: &mut World| -> bool {
+            world.run_system_once(sync_phase2c_world).unwrap();
+            let script = world.resource::<crate::script::ScriptState>();
+            script.rt.as_ref().unwrap().game.is_out_cold(player)
+        };
+        hold(&a, true);
+        hold(&b, true);
+        assert!(held(&mut world));
+        hold(&b, false);
+        assert!(held(&mut world), "one mod cannot end another's hold");
+        hold(&b, true);
+        retire(&a);
+        assert!(held(&mut world), "another mod still holds it");
+        world.resource_mut::<crate::script::ScriptState>().rt.as_mut().unwrap().game.extra.remove(&player);
+        assert!(held(&mut world), "the actor's state was dropped: held again");
+        retire(&b);
+        assert!(!held(&mut world), "its last holder is gone: let go");
+        for n in 0..fnv_codemod::phase2c::MAX_HELD_DOWN_PER_MOD as u32 {
+            bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::SetHeldDown { owner: a.clone(), actor: 0x9000 + n, held: true })]);
+        }
+        hold(&a, true);
+        assert!(!held(&mut world), "one more than a mod may hold");
     }
 
     #[test]

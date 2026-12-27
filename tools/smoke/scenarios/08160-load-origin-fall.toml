@@ -2,7 +2,7 @@
 name = "load-origin-fall"
 source = "#6805: reports from four installs found the player at the world origin of WastelandNV, (0, 0, 2), in a session's first seconds, and the fall-through rule put them on the terrain there; the rule now waits for the game's placement (the start's or the save's, a travel's arrival) and puts a player found at the origin back where the game put them. A save in Goodsprings loaded while playing (the new run starts from it) places the player at the save both times, never at the origin"
 areas = ["save", "physics"]
-paths = ["engine/nvf-play/src/player.rs", "engine/nvf-play/src/phys.rs", "engine/nvf-play/src/save.rs", "engine/nvforever/src/handoff.rs"]
+paths = ["engine/nvf-play/src/player.rs", "engine/nvf-base/src/player.rs", "engine/nvf-play/src/phys.rs", "engine/nvf-play/src/save.rs", "engine/nvforever/src/handoff.rs"]
 # The save waits past the add-on packs' message boxes (each held 0.3 s), as load-handoff's.
 env = { NVFOREVER_HOME = "origin-fall-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "20:save origin-fall-test;22:load origin-fall-test", NVF_PLAY_TEST_HANDOFF_EXIT = "1" }
 args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700"]

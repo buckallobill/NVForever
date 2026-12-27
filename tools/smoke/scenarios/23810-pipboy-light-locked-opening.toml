@@ -1,0 +1,17 @@
+[[scenario]]
+name = "pipboy-light-locked-opening"
+source = "#8950: at a new game, before Doc Mitchell gives the Pip-Boy, holding the Pip-Boy key switched its light on. In the original the key does nothing while a script holds the Pip-Boy controls, and works without any Pip-Boy once they are free [observed: p86a_pipboy_light_without_a_pipboy_8950, p86b_pipboy_light_without_a_pipboy_8950]"
+note = "Tab held for 2 s at 20 s, with the opening's lock on (VCG01 stage 0); at 26 s the console gives the Pip-Boy group back, and the same hold at 30 s lights the light, the player still without a Pip-Boy"
+areas = ["controls", "pipboy", "chargen"]
+paths = ["engine/nvf-play/src/flashlight.rs", "engine/nvf-base/src/locks.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_KEYS = "20:tab:2,30:tab:2", NVF_PLAY_TEST_CONSOLE = "26:EnablePlayerControls 0 1 0 0 0 0 0;26.5:close" }
+args = ["--play", "--new-game", "--no-voice"]
+run_seconds = 36
+order = [[
+  { re = 'player controls: .*Pip-Boy.* disabled by scripts', label = "the opening holds the Pip-Boy controls" },
+  { re = 'menu: the inventory stays shut, a script has disabled the player.s controls \(Pip-Boy\)', label = "the hold under the lock was a press like any other, and opened nothing" },
+  { text = "flashlight: on", label = "with the controls free the same hold lights it, with no Pip-Boy" },
+]]
+expect = [
+  { text = "flashlight: on", count = 1, label = "only the second hold lights it" },
+]

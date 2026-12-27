@@ -28,6 +28,7 @@ pub mod phase3f;
 pub mod phase3g;
 pub mod phase3h;
 pub mod phase4a;
+pub mod lang;
 pub mod phase4b;
 pub mod phase4c_bridge;
 pub mod phase4c_procedural;

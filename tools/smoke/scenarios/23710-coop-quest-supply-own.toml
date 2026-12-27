@@ -1,0 +1,18 @@
+[[scenario]]
+name = "coop-quest-supply-own"
+source = "#10012 (co-op play): the ammunition HELIOS One's quest (QUST 0x000E282D) gives a player who has none left was handed to every guest when the host got it, whatever the guest carried; each player now asks for its own (crates/fnv-game/src/coop_quest_tools.rs)"
+note = "A lobby on UDP port 27972 with a test guest. Once the guest is in, the console sets the quest up with the host holding the weapon (WEAP 0x0014EB3C): the host's quest gives the host its round and does not hand it out. A guest's own round, shot, panel and terminal need two games: crates/fnv-game/tests/coop_quest_tools.rs has them"
+areas = ["coop", "quests", "scripts"]
+paths = ["crates/fnv-game/src/coop_quest_tools.rs", "crates/fnv-game/src/coop_rewards.rs"]
+env = { NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "27972", NVF_COOP_SIGNAL = "local", NVF_COOP_TEST_GUEST = "SupplyGuest", NVF_PLAY_TEST_LOBBY = "10:admit,13:admit,16:admit", NVF_PLAY_TEST_EQUIP = "0014EB3C", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "28:player.getitemcount 16aef9;startquest VMS03;set VMS03.nPowerConfiguration to 4;set VMS03.bRetargetComplete to 1;28.5:close;45:player.getitemcount 16aef9;45.5:close" }
+args = ["--world", "WastelandNV", "--pos=21050,-600,7900", "--heading", "0", "--play", "--no-voice", "--no-messages", "--hour", "12"]
+run_seconds = 55
+order = [[
+  { re = 'co-op test guest: SupplyGuest welcomed as player', label = "the guest is in play" },
+  { re = 'GetItemCount on player >> 0\.00', label = "the host has no round" },
+  { re = 'GetItemCount on player >> 1\.00', label = "the quest gave the host one" },
+]]
+forbid = [
+  { re = 'a script handed the player AmmoNVArchimedesII', label = "the host's round is not handed to the guests" },
+  { text = "panicked", label = "no panic" },
+]

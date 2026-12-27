@@ -200,7 +200,22 @@ impl Browser {
         panel.checking = Some((typed, receive));
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = fetch_index(&repo).map(|(catalog, index)| Checked { repo, catalog, index });
+            let result = fetch_index(&repo).map(|(catalog, index)| {
+                let (extras, extras_bytes) = match fetch_extras_raw(&repo) {
+                    Ok(Some(raw)) => match SourceExtras::parse(&raw, &repo) {
+                        Ok(parsed) => (parsed, Some(raw)),
+                        Err(_) => (SourceExtras::default(), None),
+                    },
+                    Ok(None) | Err(_) => (SourceExtras::default(), None),
+                };
+                Checked {
+                    repo,
+                    catalog,
+                    index,
+                    extras,
+                    extras_bytes,
+                }
+            });
             let _ = send.send(result);
             ctx.request_repaint();
         });
@@ -222,7 +237,15 @@ impl Browser {
         match install::add_repo(home, found.repo.clone()) {
             Ok(()) => {
                 let kept = install::save_catalog(home, &found.repo, &found.index, &install::today());
+                match &found.extras_bytes {
+                    Some(bytes) => {
+                        let _ = install::save_extras(home, &found.repo, bytes);
+                    }
+                    None => install::remove_extras(home, &found.repo),
+                }
                 panel.input.clear();
+                self.pictures.clear_failed_for(&found.repo);
+                self.upsert_extras(found.repo.clone(), found.extras);
                 self.sources.push(found.repo.clone());
                 self.catalogs.push((found.repo, Ok(found.catalog)));
                 self.note = Some(match kept {
@@ -253,10 +276,12 @@ impl Browser {
         }
         self.off.retain(|r| !r.matches(repo));
         if on {
+            self.pictures.clear_failed_for(repo);
             self.fetch_sources(home, ctx, vec![repo.clone()]);
         } else {
             self.off.push(repo.clone());
             self.catalogs.retain(|(r, _)| !r.matches(repo));
+            self.extras.retain(|(r, _)| !r.matches(repo));
             self.offline.retain(|(r, _)| !r.matches(repo));
             self.source_filter = self.source_filter.take().filter(|r| !r.matches(repo));
             self.selected = self.selected.take().filter(|(r, _)| !r.matches(repo));

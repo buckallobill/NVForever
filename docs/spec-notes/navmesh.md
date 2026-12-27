@@ -483,8 +483,71 @@ newly cut triangle plan again, as for a navmesh switched off; a cutting obstacle
 disabled lets the packages set aside as out of reach be chosen again at once, as a door
 unlocked does (#7051) [hypothesis]. Log lines: `nav: N
 obstacles that can be enabled or disabled stand on the navmesh …` at the start, `nav:
-obstacles switched […]` on a change. Not done: the collision-layer condition (fnv-nav
-reads no models), cutting by the shape rather than the bounds.
+obstacles switched […]` on a change. The bounds are drawn in to the
+model's collision (below).
+
+**The cut is what stands on the ground, part by part** (issue #9535) [design:
+`NavGraph::fit_obstacles`; documented: the GECK wiki line above, the flag needs "the
+correct collision layer set"; hypothesis: so it is the collision that cuts]. Of the
+triangles under the object bounds only those stay cut that lie under a solid part of the
+model (each shape of its collision, a compound's parts one by one), by the part's own
+bounds seen from above, and only where there are less than 128 units under the part
+(`HEADROOM`, the height of a person [documented: physics.md, GECK Layout]; that the
+original leaves such ground open is a [hypothesis]). Ground under a higher part stays
+closed to large creatures (those kept off "No Large Creatures" triangles), whatever its
+height, so that Liberty Prime does not walk into a wing [design]. An actor taller than 128
+units but narrower than those is let through [design]. No triangle is cut anew. A model with
+animation sequences (its stored pose need not be where it comes to stand) or nothing solid
+keeps its object bounds. The cover and spread that say whether an obstacle placed enabled
+cuts at all stay those of the object bounds, as surveyed; one with no triangle under a
+solid part never cuts. The models are read once, as the graph is built at the game's start.
+
+The parked vertibird of MQ11, 0x000AC3AE, shows why: its bounds end at the rotor tips, 626
+units to each side; its wings are solid to 408, but from 157 units up; its hull, on the
+ground, reaches 218 [observed: fnvtool collide objects, 2026-12-27]. By its bounds the one
+at the bridge's end, 0x0A079FD1, cut the lane past it, what was left of the ground being
+closed to large creatures, and 0x0A088AF0 cut the ground of the marker 0x0A0AE23F Liberty
+Prime is to shoot it from, leaving only a scrap that joins nothing near it: both of his
+packages were set aside as out of reach and he turned round.
+
+**What the original does** (issue #9535) [observed: the original, base game, 2026-12-26,
+capture p85a_obstacle_cut_9535: 0x000AC3AE put on McCarran's runway by PlaceAtMe, NPCs sent
+past it by Travel packages; one vertibird, one place and heading, one or two walks each]:
+
+- A walk 500 units to the side of its middle, under a rotor, goes straight on: the object
+  bounds (626) are not what cuts.
+- Walks to a place behind it, beyond it to the side or under it pass 250 to 300 units from
+  its middle, 110 to 150 inside a box round its whole collision (408): that box is not what
+  cuts either. The hull's 218 and room for the walker beside it fit [hypothesis: whole
+  triangles touched by something narrower would fit too].
+- A place on the cut ground is walked towards, not set aside: the NPC goes round, in
+  underneath from behind, stands 132 units short of the marker for about 2 s, goes out and
+  comes in again; its Travel package had not ended after 16 s.
+- One placed by PlaceAtMe cuts without having been disabled first.
+
+**A place an obstacle closes in is walked towards** (issue #9535) [observed: above; design:
+where it stops, `NavGraph::open_ground_round`, `Ai::plan`]. When there is no way to a Travel
+package's own place, the actor goes to the open ground nearest it that it can reach; when
+the place is on the cut ground itself, its path ends at the nearest open ground as before,
+but that is no longer an arrival. The ground of the first case is looked for from the place
+outwards over the navmesh's own joins, the cut triangles included, to 512 units: ground
+behind a wall, or on another floor, is not taken. Inside the package's radius it has arrived
+as usual. Outside, it stands there with its package not done (`AiEvent::StopsShort`). When
+an obstacle goes and the place itself can be reached, it goes on there, whether it stands or
+is still on its way. The other package types keep the rules they had, not having been
+observed (a UseWeapon fires only once it has arrived). **Known difference:** the original's
+NPC goes out and comes in again; here it stands.
+
+**Whole it cuts, disabled it does not, enabled again it cuts the same** (issue #9535)
+[observed: the original, base game, 2026-12-26, capture p85b_obstacle_wreck_9535; the same
+vertibird and runway, one walk each, straight through its middle]: whole, the NPC went up
+to 301 units aside; disabled, 0; enabled again, the first path to within 1 unit. So it is
+here.
+
+Not known: whether a wreck still cuts. Past the one destroyed by script damage the NPC
+walked straight on, but the last hit had moved it, how far to the side was not logged: it
+may have lain clear of the line. Nor how Liberty Prime passes the vertibirds of his march
+(observer check 9535-what-an-obstacle-cuts).
 
 **Bounds wider than a cell cut nothing** (issue #2846) [engine choice: `MAX_SIDE`, 4,096
 units along the model's x or y, scaled]. Such bounds hold an animated activator's whole

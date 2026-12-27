@@ -279,31 +279,37 @@ const DEBUG_ONLY: [&str; 5] = ["vkSetDebugUtilsObjectNameEXT", "vkSetDebugUtilsO
 /// - anything else is answered with [`missing_function`] and its name kept: the library is
 ///   given up only if it calls one ([`Upscaler::new`], [`Upscaler::dispatch`]).
 unsafe extern "system" fn device_proc_addr(device: vk::Device, name: *const std::ffi::c_char) -> vk::PFN_vkVoidFunction {
-    let real = (*DEVICE_PROC_ADDR.lock().unwrap())?;
-    // SAFETY: the library passes the device it was given and a NUL-terminated name.
-    let found = unsafe { real(device, name) };
-    if found.is_some() || name.is_null() {
-        return found;
-    }
-    // SAFETY: as above.
-    let text = unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy();
-    if let Some(core) = text.strip_suffix("KHR").or_else(|| text.strip_suffix("EXT")) {
-        let core = std::ffi::CString::new(core).unwrap_or_default();
-        // SAFETY: a NUL-terminated name, the same device.
-        if let Some(found) = unsafe { real(device, core.as_ptr()) } {
-            return Some(found);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if name.is_null() {
+            return None;
         }
-    }
-    // SAFETY (both): Vulkan's generic function pointer type; the library casts it to the
-    // command's own signature before calling.
-    if DEBUG_ONLY.contains(&text.as_ref()) {
-        return Some(unsafe { std::mem::transmute::<unsafe extern "system" fn() -> i32, unsafe extern "system" fn()>(debug_noop) });
-    }
-    let mut missing = MISSING.lock().unwrap();
-    if !missing.iter().any(|m| *m == text) {
-        missing.push(text.into_owned());
-    }
-    Some(unsafe { std::mem::transmute::<unsafe extern "system" fn() -> i32, unsafe extern "system" fn()>(missing_function) })
+        let real = (*DEVICE_PROC_ADDR.lock().unwrap_or_else(std::sync::PoisonError::into_inner))?;
+        // SAFETY: `name` was checked non-null above; the library passes the device it was given and a NUL-terminated name.
+        let found = unsafe { real(device, name) };
+        if found.is_some() {
+            return found;
+        }
+        // SAFETY: as above.
+        let text = unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy();
+        if let Some(core) = text.strip_suffix("KHR").or_else(|| text.strip_suffix("EXT")) {
+            let core = std::ffi::CString::new(core).unwrap_or_default();
+            // SAFETY: a NUL-terminated name, the same device.
+            if let Some(found) = unsafe { real(device, core.as_ptr()) } {
+                return Some(found);
+            }
+        }
+        // SAFETY (both): Vulkan's generic function pointer type; the library casts it to the
+        // command's own signature before calling.
+        if DEBUG_ONLY.contains(&text.as_ref()) {
+            return Some(unsafe { std::mem::transmute::<unsafe extern "system" fn() -> i32, unsafe extern "system" fn()>(debug_noop) });
+        }
+        let mut missing = MISSING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !missing.iter().any(|m| *m == text) {
+            missing.push(text.into_owned());
+        }
+        Some(unsafe { std::mem::transmute::<unsafe extern "system" fn() -> i32, unsafe extern "system" fn()>(missing_function) })
+    }))
+    .unwrap_or(None)
 }
 
 /// A [`DEBUG_ONLY`] function without the extension: nothing, and `VK_SUCCESS` for the two
@@ -323,7 +329,7 @@ unsafe extern "system" fn missing_function() -> i32 {
 
 /// The functions asked for and missing, for the log.
 fn missing_names() -> String {
-    MISSING.lock().unwrap().join(", ")
+    MISSING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).join(", ")
 }
 
 #[repr(C)]
@@ -627,21 +633,23 @@ mod sys {
 
 /// The library's own messages, a few of them: a fault that repeats would fill the log.
 unsafe extern "C" fn message(kind: u32, text: *const u16) {
-    static SAID: AtomicU32 = AtomicU32::new(0);
-    if text.is_null() || SAID.fetch_add(1, Ordering::Relaxed) >= 24 {
-        return;
-    }
-    // SAFETY: a null-terminated wide string [documented: ffx_api.h `ffxApiMessage`]; read up to
-    // a bound in case it is not.
-    let text = unsafe {
-        let length = (0..1024).take_while(|&at| *text.add(at) != 0).count();
-        String::from_utf16_lossy(std::slice::from_raw_parts(text, length))
-    };
-    if kind == 0 {
-        error!("FidelityFX API: {text}");
-    } else {
-        warn!("FidelityFX API: {text}");
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        if text.is_null() || SAID.load(Ordering::Relaxed) >= 24 || SAID.fetch_add(1, Ordering::Relaxed) >= 24 {
+            return;
+        }
+        // SAFETY: a null-terminated wide string [documented: ffx_api.h `ffxApiMessage`]; read up to
+        // a bound in case it is not.
+        let text = unsafe {
+            let length = (0..1024).take_while(|&at| *text.add(at) != 0).count();
+            String::from_utf16_lossy(std::slice::from_raw_parts(text, length))
+        };
+        if kind == 0 {
+            error!("FidelityFX API: {text}");
+        } else {
+            warn!("FidelityFX API: {text}");
+        }
+    }));
 }
 
 /// One frame's inputs: [`crate::fsr`]'s, as it gives them to the port.
@@ -784,8 +792,8 @@ impl Upscaler {
             version: CreateUpscaleVersion { header: Header { ty: CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION, next: std::ptr::null_mut() }, version: library.upscaler_version.unwrap_or(0) },
             backend: CreateBackendVk { header: Header { ty: library.backend_type, next: std::ptr::null_mut() }, device: vk_device, physical_device, device_proc_addr: self::device_proc_addr },
         });
-        *DEVICE_PROC_ADDR.lock().unwrap() = Some(device_proc_addr);
-        MISSING.lock().unwrap().clear();
+        *DEVICE_PROC_ADDR.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(device_proc_addr);
+        MISSING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         MISSING_CALLED.store(false, Ordering::Relaxed);
         // The chain: the upscale descriptor, the version where the library takes one, the
         // Vulkan backend.
@@ -982,5 +990,37 @@ mod tests {
         assert_eq!(return_code_name(2), "ERROR_UNKNOWN_DESCTYPE");
         assert_eq!(return_code_name(3), "ERROR_RUNTIME_ERROR");
         assert_eq!(return_code_name(99), "unknown code");
+    }
+
+    #[test]
+    fn ffi_callbacks_tolerate_null_and_unset_state_without_unwinding() {
+        static RESOLVER_CALLS: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "system" fn stub_resolver(_device: vk::Device, _name: *const std::ffi::c_char) -> vk::PFN_vkVoidFunction {
+            RESOLVER_CALLS.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+        struct Restore(Option<vk::PFN_vkGetDeviceProcAddr>, Vec<String>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *DEVICE_PROC_ADDR.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = self.0;
+                *MISSING.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = std::mem::take(&mut self.1);
+            }
+        }
+        let prev_proc = DEVICE_PROC_ADDR.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace(stub_resolver);
+        let prev_missing = std::mem::take(&mut *MISSING.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let _restore = Restore(prev_proc, prev_missing);
+
+        RESOLVER_CALLS.store(0, Ordering::Relaxed);
+        // SAFETY: testing null-name guard with a populated resolver; must return None without calling `stub_resolver`.
+        assert!(unsafe { device_proc_addr(vk::Device::null(), std::ptr::null()) }.is_none());
+        assert_eq!(RESOLVER_CALLS.load(Ordering::Relaxed), 0, "null procedure name must not reach the Vulkan resolver");
+
+        // SAFETY: valid NUL-terminated name reaches `stub_resolver` and falls back to `missing_function`.
+        let fallback = unsafe { device_proc_addr(vk::Device::null(), c"vkFakeMissingProc".as_ptr()) };
+        assert!(fallback.is_some());
+        assert_eq!(RESOLVER_CALLS.load(Ordering::Relaxed), 1);
+
+        // SAFETY: testing callback null-pointer guard.
+        unsafe { message(0, std::ptr::null()) };
     }
 }

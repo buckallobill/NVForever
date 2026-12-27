@@ -76,6 +76,7 @@ pub fn place_name(d: &crate::PlayData, loc: Location, feet: [f32; 3]) -> String 
 pub mod travel;
 pub mod view;
 
+use crate::sim::RefNames as _;
 use fnv_extender::traits::*;
 use super::frame::{Align, Ctx, Hint, Kit, FADE, FILL, LINE, MAIN, THICK};
 use super::{Page, PageBody, PipBoy, PipBoyAid, PipBoyInput, PipBoyScreen};
@@ -112,6 +113,8 @@ pub(crate) const WORLD: usize = 1;
 pub(crate) const QUESTS: usize = 2;
 pub(crate) const NOTES: usize = 3;
 pub(crate) const RADIO: usize = 4;
+/// Hand-built co-op player list and chat after Quests [design].
+pub(crate) const SOCIAL: usize = super::Page::SOCIAL_TAB;
 
 // ---- the menu file's places, inside the menus' rectangle [documented: map_menu.xml] ------
 
@@ -376,6 +379,8 @@ pub(crate) enum ButtonKind {
     MakeActive,
     PlayAudio,
     Tune,
+    /// The Social tab's chat line (the Chat control's key): opens it.
+    Chat,
 }
 
 impl ButtonKind {
@@ -415,11 +420,11 @@ type TargetDoors = (Option<FormId>, Option<FormId>);
 #[derive(Resource, Default)]
 pub struct DataState {
     /// Each tab's selected row and first row shown, and how many rows fit when last drawn.
-    sel: [usize; 5],
-    first: [usize; 5],
+    sel: [usize; 6],
+    first: [usize; 6],
     /// Direct scrollbar view movement, independent of the selected gameplay row.
     manual_list: Option<(usize, usize)>,
-    fit: [usize; 5],
+    fit: [usize; 6],
     /// The selected row is boxed (the pointer is on it, or a key moved it).
     boxed: bool,
     /// How far the right pane (a note's text, a quest's objectives) is scrolled, and how
@@ -576,11 +581,17 @@ pub struct DataState {
     /// Where the left button went down on a map, and how far the pointer has moved since
     /// (a click asks to travel or places the custom marker, a drag does neither).
     press: Option<(Vec2, f32)>,
+    /// The same of the right button, whose click only places the custom marker (#10133).
+    press_right: Option<(Vec2, f32)>,
     /// A click on map tab `.0` this frame ([`travel_ask`], #3324), resolved once the map is laid
     /// out for good against the highlight box as drawn then ([`take_click`]): companions
     /// summoned, a fast-travel question for the World Map's marker under it, else Place Marker's
     /// question of the place under it.
     map_click: Option<usize>,
+    /// A right click on map tab `.0` this frame (#10133), resolved with [`Self::map_click`] and
+    /// before it: Place Marker's question of the place under the highlight box, a marker there
+    /// or not.
+    mark_click: Option<usize>,
     /// The question box over the map: fast travel's (`travel`) or Place Marker's.
     popup: Option<Popup>,
     /// The pointer on the page this frame, whatever the input device (the question box's
@@ -674,6 +685,9 @@ pub(crate) enum Right {
     /// (thousandths); the note not playing: none left, the marker at the right end.
     Audio { left: u32, played: u16 },
     Wave { on: bool },
+    /// The Social tab's chat: the messages as shown, oldest first, and the line while it is
+    /// open there.
+    Chat { lines: Vec<String>, line: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -879,6 +893,9 @@ pub(crate) struct Prepared {
 /// The game the page reads.
 #[derive(SystemParam)]
 pub struct Game<'w> {
+    chat: Option<Res<'w, crate::coop_chat::Chat>>,
+    line: Option<ResMut<'w, crate::coop_chat::ChatLine>>,
+    tables: Option<Res<'w, crate::coop_tables::Tables>>,
     script: Option<ResMut<'w, ScriptState>>,
     sim: Option<Res<'w, SimState>>,
     world: Option<Res<'w, PlayWorld>>,
@@ -1132,9 +1149,7 @@ fn step(st: &mut DataState, open: Option<usize>, screen: Option<&PipBoyScreen>, 
         st.bar_drag = None;
         // A press held while the page closes (another page, the Pip-Boy down) is let go with it:
         // no click or drag on the map the page comes back to (#3324).
-        st.press = None;
-        st.drag_from = None;
-        st.map_click = None;
+        st.cancel_map_click();
         input.wheel.clear();
         input.menu.clear();
         return None;
@@ -1144,9 +1159,7 @@ fn step(st: &mut DataState, open: Option<usize>, screen: Option<&PipBoyScreen>, 
         st.boxed = false;
         st.popup = None;
         st.travel_marker = None;
-        st.press = None;
-        st.drag_from = None;
-        st.map_click = None;
+        st.cancel_map_click();
     }
     if !st.was_open {
         st.was_open = true;
@@ -1204,7 +1217,7 @@ fn step(st: &mut DataState, open: Option<usize>, screen: Option<&PipBoyScreen>, 
     let last = if early.is_some() { st.last_view.as_ref() } else { st.shown.as_ref() };
     if last.is_none_or(|s| s.tab != view.tab || s.buttons != view.buttons) {
         let line = super::frame::hints_line(view.buttons.iter().map(|b| &b.hint));
-        info!("pipboy hints: data {}: {}", TAB_NAMES[view.tab.min(RADIO)], if line.is_empty() { "none" } else { &line });
+        info!("pipboy hints: data {}: {}", TAB_NAMES[view.tab.min(SOCIAL)], if line.is_empty() { "none" } else { &line });
     }
     if early.is_some() {
         st.last_view = Some(view.clone());
@@ -1302,6 +1315,7 @@ fn hold_input(st: &mut DataState, tab: usize, l: &Lists, input: &mut Input) {
     st.drag = Vec2::ZERO;
     st.drag_from = None;
     st.press = None;
+    st.press_right = None;
     st.bar_drag = None;
     input.aid.drag = Vec2::ZERO;
     // The question box's pointer events went with the acts: the answer the pointer was on is
@@ -1373,8 +1387,10 @@ impl DataState {
     /// (such as a tab button in `MM_Tabline` or a hint button) consumed the pointer click [design].
     pub(crate) fn cancel_map_click(&mut self) {
         self.press = None;
+        self.press_right = None;
         self.drag_from = None;
         self.map_click = None;
+        self.mark_click = None;
     }
 
     /// The map on tab `tab` drawn from the file in another window than the one it was gathered in
@@ -1491,6 +1507,8 @@ impl DataState {
         if let Some(rt) = world.get_resource_mut::<ScriptState>().and_then(|s| s.into_inner().rt.as_mut()) {
             // The quest is set without counting a ForceActiveQuest.
             rt.game.ui.active_quest = Some(FormId(q));
+            // The current objective is not in the save: it is the active quest's lowest open one
+            // after a load [hypothesis: nothing was captured for it].
             rt.game.refresh_current_objective();
         }
     }
@@ -1929,10 +1947,31 @@ struct Lists {
     playing: Option<u32>,
     /// The Notes tab lists these instead of the notes.
     challenges: Option<Vec<crate::challenges::Row>>,
+    /// Other players by name, and the Social pane's chat.
+    players: Vec<String>,
+    chat: Vec<String>,
+    line: Option<String>,
+    chat_key: Option<KeyCode>,
+    chat_mouse: Option<MouseButton>,
 }
 
 fn lists(st: &mut DataState, game: &Game) -> Lists {
     let mut out = Lists::default();
+    if let Some(t) = game.tables.as_deref().filter(|t| st.last_tab == Some(SOCIAL) && t.on && t.chat) {
+        let mut peers: Vec<u8> = t.names.keys().copied().filter(|&id| Some(id) != t.me).collect();
+        peers.sort_unstable();
+        out.players = peers.into_iter().map(|id| t.name(id)).collect();
+        let name = |id| t.name(id);
+        if let Some(c) = game.chat.as_deref() {
+            // Each message occupies at least one row, even before wrapping.
+            out.chat = c.history().iter().rev().take(TEXT_H.ceil() as usize).rev().map(|m| crate::coop_chat::shown_text(m, &name)).collect();
+        }
+        if let Some(l) = game.line.as_deref() {
+            out.line = (l.open && l.in_pipboy).then(|| format!("{} {}_", fnv_util::words::tr("Say:"), l.text));
+            out.chat_key = l.key;
+            out.chat_mouse = l.mouse;
+        }
+    }
     let Some(rt) = game.script.as_ref().and_then(|s| s.rt.as_ref()) else { return out };
     let g = &rt.game;
     if g.coop_guest {
@@ -2085,6 +2124,7 @@ fn list_len(tab: usize, l: &Lists) -> usize {
         QUESTS => l.quests.len(),
         NOTES => l.challenges.as_ref().map_or(l.notes.len(), Vec::len),
         RADIO => l.stations.len(),
+        SOCIAL => l.players.len(),
         _ => 0,
     }
 }
@@ -2102,7 +2142,7 @@ fn take_input(st: &mut DataState, tab: usize, l: &Lists, game: &mut Game, input:
     if aid_place {
         match tab {
             LOCAL | WORLD => st.acts.push(Act::Button(ButtonKind::PlaceMarker)),
-            _ => info!("pipboy data: placemarker is for the maps; tab {} shown", TAB_NAMES[tab.min(RADIO)]),
+            _ => info!("pipboy data: placemarker is for the maps; tab {} shown", TAB_NAMES[tab.min(SOCIAL)]),
         }
     }
     let len = list_len(tab, l);
@@ -2249,6 +2289,11 @@ fn take_input(st: &mut DataState, tab: usize, l: &Lists, game: &mut Game, input:
             // The A button's hints do what Enter does on the tab.
             Act::Button(k) if k.is_a() => use_it = true,
             Act::Button(ButtonKind::PlaceMarker) => place_marker(st, tab, game, input.keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight])),
+            Act::Button(ButtonKind::Chat) if tab == SOCIAL => {
+                if let Some(line) = game.line.as_deref_mut().filter(|l| !l.open) {
+                    line.ask_open = true;
+                }
+            }
             Act::Button(ButtonKind::ShowLocation) => show_location(st, tab, l, input),
             Act::Button(k) => button(st, k),
             Act::Bar(b) if tab == QUESTS || tab == NOTES => bar_act(st, b, pointer, &mut pane),
@@ -2286,6 +2331,11 @@ fn take_input(st: &mut DataState, tab: usize, l: &Lists, game: &mut Game, input:
     // Companions tweak's summon, a travel or Place Marker.
     if let Some(m) = travel_ask(st, tab, pointer, mouse, travel) {
         st.travel_pending = Some(m);
+    }
+    // A right click on a map asks Place Marker's question there (#10133).
+    let right = (input.mouse_just_pressed(MouseButton::Right), input.mouse_just_released(MouseButton::Right));
+    if clicked_map(st, tab, pointer, right, |st| &mut st.press_right) {
+        st.mark_click = Some(tab);
     }
     // Dragging a map moves the point at its middle: the left button held down on it (not
     // on a button at the right), the pointer moving (or the test aid's drag).
@@ -2459,7 +2509,6 @@ fn use_row(st: &mut DataState, tab: usize, i: usize, l: &Lists, game: &mut Game)
                 // Scripts read the player's pick too (not counted as a ForceActiveQuest).
                 if let Some(rt) = game.script.as_mut().and_then(|s| s.rt.as_mut()) {
                     rt.game.ui.active_quest = Some(FormId(q.form));
-                    rt.game.refresh_current_objective();
                 }
             }
         }
@@ -2482,7 +2531,7 @@ fn use_row(st: &mut DataState, tab: usize, i: usize, l: &Lists, game: &mut Game)
                 radio.tune_codemod_station(None);
             }
             let Some(places) = game.places.as_ref() else { return };
-            let Some(&station) = places.station_ref.get(base) else { return };
+            let Some(station) = places.first_transmitter(*base) else { return };
             let Some(rt) = game.script.as_mut().and_then(|s| s.rt.as_mut()) else { return };
             let p = &mut rt.game.radio.pipboy;
             if l.playing == Some(*base) {
@@ -2515,6 +2564,7 @@ fn popup_input(st: &mut DataState, input: &mut Input, game: &mut Game) {
     use KeyCode::*;
     input.wheel.clear();
     st.press = None;
+    st.press_right = None;
     st.drag_from = None;
     input.aid.drag = Vec2::ZERO;
     let acts = std::mem::take(&mut st.acts);
@@ -2684,6 +2734,10 @@ fn place_marker(st: &mut DataState, tab: usize, game: &mut Game, shift: bool) {
 
 /// A click on a map this frame ([`DataState::map_click`]), taken once the map is laid out for
 /// good, so it reads the highlight box as drawn on the frame the button was let go (#3324):
+/// - a right click ([`DataState::mark_click`], #10133) asks Place Marker's question of the place
+///   under the box, as X does, whatever stands there: the one way with the mouse to mark a place
+///   that has a map marker, explored or not [design; hypothesis: a player reports the original's
+///   mouse gesture so];
 /// - on the World Map with companions under the box and the player's Map Selectable
 ///   Companions tweak on, it summons them (returned for the caller to send) [design:
 ///   docs/design/tweaks.md];
@@ -2697,11 +2751,18 @@ fn place_marker(st: &mut DataState, tab: usize, game: &mut Game, shift: bool) {
 /// is dropped, or becomes the click's own, so one question is asked [design]. The original's
 /// mouse gesture is a hypothesis (docs/handoff/observer-checks.md).
 fn take_click(st: &mut DataState, game: &mut Game, shift: bool) -> Option<SummonCompanions> {
-    let tab = st.map_click.take()?;
+    let (left, right) = (st.map_click.take(), st.mark_click.take());
+    let tab = right.or(left)?;
     if !(tab == LOCAL || tab == WORLD) || st.popup.is_some() {
         return None;
     }
     let name = if tab == WORLD { "world" } else { "local" };
+    if right.is_some() {
+        drop_travel(st);
+        info!("pipboy map: a right click on the {name} map: Place Marker");
+        place_marker(st, tab, game, shift);
+        return None;
+    }
     let under = if tab == WORLD { st.cursor_marker } else { None };
     if tab == WORLD && !st.companions_under.is_empty() {
         drop_travel(st);
@@ -2785,6 +2846,7 @@ fn button(st: &mut DataState, k: ButtonKind) {
         // With the game, in the acts' loop ([`place_marker`]).
         ButtonKind::PlaceMarker => {}
         ButtonKind::NextChallenge => info!("pipboy data: {k:?} is not built"),
+        ButtonKind::Chat => {}
         // Taken as Enter in `take_input`.
         ButtonKind::Travel | ButtonKind::MakeActive | ButtonKind::PlayAudio | ButtonKind::Tune => {}
     }
@@ -2903,6 +2965,11 @@ fn build(st: &mut DataState, tab: usize, l: &Lists, game: &Game, pointer: Option
             };
             Body::List { rows, first: st.first[NOTES], boxed: st.boxed.then_some(st.sel[NOTES]), right }
         }
+        SOCIAL => {
+            // [design] Travel to a player comes with #5393/#7774.
+            let rows = l.players.iter().map(|name| Row { text: name.clone(), mark: Mark::None, done: false }).collect();
+            Body::List { rows, first: st.first[SOCIAL], boxed: st.boxed.then_some(st.sel[SOCIAL]), right: Right::Chat { lines: l.chat.clone(), line: l.line.clone() } }
+        }
         _ => {
             let rows = l.stations.iter().map(|(b, n)| Row { text: n.clone(), mark: if l.playing == Some(*b) { Mark::Filled } else { Mark::None }, done: false }).collect();
             Body::List { rows, first: st.first[RADIO], boxed: st.boxed.then_some(st.sel[RADIO]), right: Right::Wave { on: l.playing.is_some() } }
@@ -2924,6 +2991,9 @@ fn build(st: &mut DataState, tab: usize, l: &Lists, game: &Game, pointer: Option
         audio,
         challenges: l.challenges.is_some(),
         stations: !l.stations.is_empty(),
+        chat_key: l.chat_key,
+        chat_mouse: l.chat_mouse,
+        typing: l.line.is_some(),
     };
     let buttons = tab_buttons(tab, &facts);
     View { tab, place, when, buttons, body, popup: st.popup.clone() }
@@ -2949,6 +3019,10 @@ const NOTE_VOICE: u8 = 3;
 /// What a tab's hints depend on ([`tab_buttons`]).
 #[derive(Debug, Default, Clone, Copy)]
 struct HintFacts {
+    /// The Social tab: the Chat control's key; the line is open.
+    chat_key: Option<KeyCode>,
+    chat_mouse: Option<MouseButton>,
+    typing: bool,
     /// The hints are a controller's (`crate::pad::labels`, the Input Device), not the
     /// keyboard and mouse's.
     pad: bool,
@@ -2973,7 +3047,7 @@ struct HintFacts {
 }
 
 /// The names of the tabs, for the log.
-const TAB_NAMES: [&str; 5] = ["local map", "world map", "quests", "misc", "radio"];
+const TAB_NAMES: [&str; 6] = ["local map", "world map", "quests", "misc", "radio", "social"];
 
 /// The A button's key: Enter, with a controller A (the shared menu buttons,
 /// `crate::pad`).
@@ -3031,7 +3105,19 @@ fn tab_buttons(tab: usize, f: &HintFacts) -> Vec<Button> {
         }
         _ => None,
     };
-    let y = (tab == NOTES).then(|| b(word("sChallengeToggle", CHALLENGES), challenges_hint(), false, ButtonKind::Challenges));
+    let y = match tab {
+        NOTES => Some(b(word("sChallengeToggle", CHALLENGES), challenges_hint(), false, ButtonKind::Challenges)),
+        // The chat line, by the Chat control's key (a click opens it too).
+        SOCIAL if !f.typing => {
+            let hint = if let Some(k) = f.chat_key {
+                crate::pad::hint(&[k], crate::pad::at_menu(fnv_game::game::menus::MAP))
+            } else {
+                f.chat_mouse.map_or_else(String::new, |m| format!("{})", crate::bindings::mouse_name(m)))
+            };
+            Some(b(fnv_util::words::tr("Chat"), hint, false, ButtonKind::Chat))
+        }
+        _ => None,
+    };
     a.filter(|_| f.pad).into_iter().chain(x).chain(y).collect()
 }
 
@@ -3241,25 +3327,29 @@ fn travel_target(kept: Option<u32>, under: Option<u32>, aiming: bool, shown: &[u
 /// drawn on that frame ([`take_click`], #1897, #3324): a marker under it asks to travel there,
 /// none asks Place Marker's question. A press on a button at the right is the button's, never
 /// a map click; a press that moved more than [`CLICK_SLOP`] before it was let go is a drag.
-fn travel_ask(st: &mut DataState, tab: usize, pointer: Option<Vec2>, (pressed, released): (bool, bool), travel: bool) -> Option<u32> {
-    if !(tab == WORLD || tab == LOCAL) {
-        st.press = None;
-        return None;
-    }
-    let over_button = on_button(st, tab, pointer);
-    if pressed {
-        st.press = in_window(map_window(st, tab), pointer).filter(|_| !over_button).and(pointer).map(|p| (p, 0.0));
-    } else if let (Some((from, moved)), Some(p)) = (st.press.as_mut(), pointer) {
-        *moved = moved.max(p.distance(*from));
-    }
-    if released {
-        if let Some((_, moved)) = st.press.take().filter(|_| !over_button) {
-            if moved <= CLICK_SLOP && in_window(map_window(st, tab), pointer).is_some() {
-                st.map_click = Some(tab);
-            }
-        }
+fn travel_ask(st: &mut DataState, tab: usize, pointer: Option<Vec2>, mouse: (bool, bool), travel: bool) -> Option<u32> {
+    if clicked_map(st, tab, pointer, mouse, |st| &mut st.press) {
+        st.map_click = Some(tab);
     }
     st.travel_marker.filter(|_| travel && tab == WORLD)
+}
+
+/// Whether a mouse button clicked map tab `tab` this frame: `pressed` and `released` are the
+/// button's, `press` where its press is kept ([`DataState::press`] for the left one,
+/// [`DataState::press_right`]). The rules are [`travel_ask`]'s, the same for both buttons.
+fn clicked_map(st: &mut DataState, tab: usize, pointer: Option<Vec2>, (pressed, released): (bool, bool), press: fn(&mut DataState) -> &mut Option<(Vec2, f32)>) -> bool {
+    if !(tab == WORLD || tab == LOCAL) {
+        *press(st) = None;
+        return false;
+    }
+    let over_button = on_button(st, tab, pointer);
+    let on_map = in_window(map_window(st, tab), pointer).filter(|_| !over_button).and(pointer);
+    if pressed {
+        *press(st) = on_map.map(|p| (p, 0.0));
+    } else if let (Some((from, moved)), Some(p)) = (press(st).as_mut(), pointer) {
+        *moved = moved.max(p.distance(*from));
+    }
+    released && press(st).take().is_some_and(|(_, moved)| moved <= CLICK_SLOP && on_map.is_some())
 }
 
 /// The highlight box: at the pointer while it is over the map, else where it was left
@@ -4659,6 +4749,7 @@ fn show(p: &mut ChildSpawnerCommands, c: &mut Ctx, st: &mut DataState, v: &View)
                 }
                 Right::Audio { left, played } => audio_meter(p, c, data + Vec2::new(0.0, TEXT_AT.y), *left, *played),
                 Right::Wave { on } => wave(p, c, *on),
+                Right::Chat { lines, line } => chat_pane(p, c, data + TEXT_AT, lines, line.as_deref()),
             }
         }
     }
@@ -5002,6 +5093,30 @@ fn note_text(p: &mut ChildSpawnerCommands, c: &mut Ctx, origin: Vec2, text: &str
         bar_hits(p, note_arrows(origin));
     }
     (total - TEXT_H).max(0.0)
+}
+
+/// The Social tab's chat in the note text's window at `origin` (canvas): the newest messages
+/// that fit, oldest at the top, and under them the line while it is open ("Say:" and what is
+/// typed, at most its last two lines). Plain text only (`crate::coop_chat::sanitize`).
+fn chat_pane(p: &mut ChildSpawnerCommands, c: &mut Ctx, origin: Vec2, lines: &[String], line: Option<&str>) {
+    let bright = c.bright();
+    let pitch = c.line_height(1).max(1.0);
+    let rows = ((TEXT_H / pitch).floor() as usize).max(2);
+    let mut typed = line.map_or_else(Vec::new, |t| c.lines(1, t, Some(DATA_W)));
+    if typed.len() > 2 {
+        typed.drain(..typed.len() - 2);
+    }
+    let room = rows - typed.len();
+    let mut said: Vec<_> = lines.iter().rev().flat_map(|l| c.lines(1, l, Some(DATA_W)).into_iter().rev()).take(room).collect();
+    said.reverse();
+    p.spawn((Node { overflow: Overflow::clip(), ..at(origin.x, origin.y - TEXT_PAD, DATA_W, TEXT_H + TEXT_PAD) }, Pickable::IGNORE)).with_children(|p| {
+        for (i, l) in said.iter().enumerate() {
+            c.set(p, 1, l, 0.0, pitch * i as f32 + TEXT_PAD, Align::Left, bright);
+        }
+        for (i, l) in typed.iter().enumerate() {
+            c.set(p, 1, l, 0.0, pitch * (rows - typed.len() + i) as f32 + TEXT_PAD, Align::Left, bright);
+        }
+    });
 }
 
 /// A note's arrows, at the right of its text window at `origin` (canvas), where
@@ -6338,6 +6453,19 @@ mod tests {
         assert_eq!(shown(NOTES, &HintFacts { challenges: true, ..none }), [hint("Challenges R)", false)]);
     }
 
+    #[test]
+    fn social_offers_chat_until_typing() {
+        crate::pad::set_labels(crate::pad::Labels::Keys);
+        let f = HintFacts { chat_key: Some(KeyCode::KeyY), ..HintFacts::default() };
+        assert_eq!(shown(SOCIAL, &f), [hint("Chat Y)", false)]);
+        assert!(shown(SOCIAL, &HintFacts { typing: true, ..f }).is_empty());
+        let by_mouse = HintFacts { chat_mouse: Some(MouseButton::Back), ..HintFacts::default() };
+        assert_eq!(shown(SOCIAL, &by_mouse), [hint("Chat Mouse 4)", false)], "no key bound: the mouse button is named");
+        crate::pad::set_labels(crate::pad::Labels::Xbox);
+        let pad = shown(SOCIAL, &HintFacts { pad: true, ..f });
+        assert_eq!(pad.len(), 1, "{pad:?}");
+    }
+
     /// With a controller the original's column (#1897, the issue's screenshots): Local
     /// Map Place Marker; World Map Travel (dim without a Travel target) and Place Marker;
     /// Quests the make-active hint (dim on a quest done) and Show Location, none without a
@@ -6561,12 +6689,91 @@ mod tests {
     }
 
     fn mouse(w: &mut World, down: bool) {
+        mouse_button(w, MouseButton::Left, down);
+    }
+
+    fn mouse_button(w: &mut World, button: MouseButton, down: bool) {
         let mut b = w.resource_mut::<ButtonInput<MouseButton>>();
         if down {
-            b.press(MouseButton::Left);
+            b.press(button);
         } else {
-            b.release(MouseButton::Left);
+            b.release(button);
         }
+    }
+
+    /// A press of `button` where the pointer is and, the pointer at `to` by then, its release,
+    /// each in a frame of its own.
+    fn click_at(w: &mut World, tiles: bool, button: MouseButton, from: Vec2, to: Vec2) {
+        w.resource_mut::<PipBoyScreen>().pointer = Some(from);
+        mouse_button(w, button, true);
+        page_frame(w, tiles);
+        w.resource_mut::<PipBoyScreen>().pointer = Some(to);
+        mouse_button(w, button, false);
+        page_frame(w, tiles);
+    }
+
+    /// #10133: a right click on the World Map asks Place Marker's question of the place under the
+    /// pointer, on both layouts (the page drawn from the file publishes its own window). A place
+    /// with a map marker, not discovered, is marked so too, and no travel is asked, where the left
+    /// click there marks nothing. With the box up a right click does nothing more; Y places it. A
+    /// right press dragged away pans nothing and asks nothing, and one on a hint is no map click.
+    #[test]
+    fn a_right_click_on_the_world_map_asks_place_marker_even_on_a_marker() {
+        let right = MouseButton::Right;
+        for tiles in [false, true] {
+            let window = layout_window(tiles);
+            let mid = window.min + MAP_MID;
+            let away = mid + Vec2::new(-150.0, 60.0);
+            let marker = read::Marker { form: 0x42, world: 1, pos: MAP_FEET, name: "Here".into(), kind: 1, flags: 1, radius: 0.0, reputation: None };
+            let mut w = map_world(tiles, window, away, vec![marker]);
+            w.resource_mut::<DataState>().discovered.clear();
+            page_frame(&mut w, tiles);
+            // On the marker (the box snaps to it from 20 off).
+            let near = mid + Vec2::new(20.0, 0.0);
+            click_at(&mut w, tiles, MouseButton::Left, near, near);
+            assert_eq!(w.resource::<DataState>().cursor_marker, Some(0x42), "tiles {tiles}: the box is on the marker");
+            assert!(w.resource::<DataState>().popup.is_none(), "tiles {tiles}: the left click there asks no Place Marker");
+            travel_asked(&mut w);
+            click_at(&mut w, tiles, right, near, near);
+            let (ask, answers) = asked(w.resource::<DataState>());
+            let marker::MarkerAsk::Set(spot) = ask else { panic!("tiles {tiles}: {ask:?}") };
+            assert_eq!(answers, 2);
+            assert!((spot.pos[0] - MAP_FEET[0]).abs() < 0.5 && (spot.pos[1] - MAP_FEET[1]).abs() < 0.5, "tiles {tiles}: at the marker: {spot:?}");
+            assert_eq!(travel_asked(&mut w), None, "tiles {tiles}: no travel");
+            // The box takes every click.
+            click_at(&mut w, tiles, right, away, away);
+            assert!(matches!(asked(w.resource::<DataState>()).0, marker::MarkerAsk::Set(s) if s == spot), "tiles {tiles}: the same question");
+            w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyY);
+            page_frame(&mut w, tiles);
+            assert_eq!(w.resource::<DataState>().custom, Some(spot), "tiles {tiles}: placed");
+            assert!(w.resource::<DataState>().popup.is_none());
+            // A drag, and a hint.
+            let centre = w.resource::<DataState>().centre[WORLD];
+            click_at(&mut w, tiles, right, away, away + Vec2::new(40.0, 0.0));
+            assert!(w.resource::<DataState>().popup.is_none(), "tiles {tiles}: a drag asks nothing");
+            assert_eq!(w.resource::<DataState>().centre[WORLD], centre, "tiles {tiles}: the right button pans nothing");
+            w.resource_mut::<DataState>().button_rects = (WORLD, vec![Rect::from_center_size(away, Vec2::splat(40.0))]);
+            click_at(&mut w, tiles, right, away, away);
+            assert!(w.resource::<DataState>().popup.is_none(), "tiles {tiles}: the hint's");
+            // On open ground: the question of a map with a marker on it.
+            w.resource_mut::<DataState>().button_rects = (WORLD, Vec::new());
+            click_at(&mut w, tiles, right, away, away);
+            assert!(matches!(asked(w.resource::<DataState>()).0, marker::MarkerAsk::Change(_)), "tiles {tiles}: move or remove it");
+        }
+    }
+
+    /// #10133: a right click wins over Enter and a left click let go in the same frame: one
+    /// question, Place Marker's. A page that closes, or a control that takes the pointer, drops it.
+    #[test]
+    fn a_right_click_drops_the_frames_travel_and_goes_with_the_page() {
+        let (mut world, mut game) = blank_game();
+        let mut game = game.get_mut(&mut world).unwrap();
+        let mut st = DataState { map_click: Some(WORLD), mark_click: Some(WORLD), companions_under: vec![FormId(9)], cursor_marker: Some(7), travel_pending: Some(5), ..DataState::default() };
+        assert!(take_click(&mut st, &mut game, false).is_none(), "no companion is summoned");
+        assert_eq!((st.travel_pending, st.map_click, st.mark_click), (None, None, None));
+        let mut st = DataState { press_right: Some((Vec2::ZERO, 0.0)), mark_click: Some(WORLD), ..DataState::default() };
+        st.cancel_map_click();
+        assert_eq!((st.press_right, st.mark_click), (None, None));
     }
 
     /// Peer review on #8999: a click on the pause menu's Continue over the Pip-Boy closes the

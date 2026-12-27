@@ -80,7 +80,18 @@ are not built.
   for it, else the navmesh under where it was put. It stands on the ground found there, not
   at the door marker's height. Waking Cloud was put into the cliff beside Morning Glory
   Cave's mouth at the marker's height, 33 units over the navmesh [observed: player report
-  R-RB2MGN7Z; hypothesis: that the rock stood at that spot]. A fighter that followed the
+  R-RB2MGN7Z; hypothesis: that the rock stood at that spot]. With the
+  player off the navmesh the places are around the navmesh under or over the player (up to
+  256 units: RobCo Facility's map marker is about 76 over it), else around its nearest place
+  (up to 1,024 units across the ground: outside Vault 11's door it starts 504 units down the
+  way out) [design; the distances observed: `fnvtool nav near`; #10058, #10013]. A place
+  there counts only when the body could walk to it from the ground the player stands on;
+  otherwise (another floor, a wall between) one beside the player on the player's own floor
+  is taken, or with no room there the player's own spot. With no navmesh that near they
+  are left where they were put. A teammate following the player that stands further from the
+  navmesh than a path can start (512 units, `fnv_nav::path::SNAP_RADIUS`; from nearer it
+  walks back by itself) is put beside the player again once the player is on it
+  (`bring_back_cut_off`, looked for once a second) [design, #10013]. A fighter that followed the
   player through the door keeps the door's place (combat-door-pursuit.md). Code:
   nvforever `residents.rs`, `BroughtAlong`. Log: `followers: … brought along to (…), <why>:
   put at (…) instead`.

@@ -379,22 +379,16 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             });
             XVal::Ref(hit.and_then(|h| h.form).unwrap_or(0))
         }
-        // [documented: GetCurrentObjective] the active quest's open displayed objective
-        // [hypothesis: lowest-index tie-break when multiple objectives are displayed, since
-        // w6d9p2_05 displayed 30 then 10 where 10 is both lowest and most-recently-displayed];
-        // 0 before any active objective and retains the last active objective index after all
-        // objectives complete or ClearActiveQuest [observed: 2026-11-25, FNV 1.4.0.525 +
-        // JIP LN 57.30, w6d9p2_05_getcurrentobjective_details:
-        // orig=00000000,co0=0|coF=10,coS=10|d30=10,all=10,clr=10].
-        "getcurrentobjective" => {
-            let cur = g
-                .ui
-                .active_quest
-                .and_then(|q| g.quest_state(q).objectives.iter().find(|(_, o)| o.displayed && !o.completed).map(|(&i, _)| i))
-                .unwrap_or(g.other.last_current_objective);
-            XVal::Num(f64::from(cur))
-        }
-        // [documented: GetDefaultForms; GetNthDefaultForm; SetNthDefaultForm] the DOBJ
+        // [observed: capture p55e_current_objective_9868, the original with the script extender,
+        // one run, quoted in the pull request of #9868] the answer is the objective shown most
+        // recently: showing 21, 10, 50 and then 20 gave 21, 10, 50 and 20. Completing or
+        // hiding an objective, even with none left open, did not change it, nor did making
+        // another quest the active one until that quest showed an objective. [hypothesis: #9930]
+        // it is the objective first touched most recently, and touching one again, showing it
+        // again included, does not count (it fits the first probe, where the answer stayed at
+        // the last of a reset that had touched every objective). 0 before any objective was
+        // touched [observed: 2026-11-25, w6d9p2_05_getcurrentobjective_details].
+        "getcurrentobjective" => XVal::Num(f64::from(g.other.last_current_objective)),        // [documented: GetDefaultForms; GetNthDefaultForm; SetNthDefaultForm] the DOBJ
         // list [hypothesis: the game's own systems keep reading the record's].
         "getdefaultforms" => {
             let entries = g.default_forms().into_iter().enumerate().map(|(i, f)| (XKey::Num(i as f64), XVal::Ref(f.map_or(0, |f| f.0)))).collect();

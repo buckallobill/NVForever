@@ -1,0 +1,13 @@
+[[scenario]]
+name = "jip-temporary-variables-load"
+source = "issue #9324 (docs/spec-notes/jip-variable-stores.md 1): JIP's temporary (`*`) variables, set by a mod in the start menu's first frames, are still there once a save is loaded over them"
+note = "reads the save jip-temporary-variables-save made. Before the fix the load emptied both and they read 0. Written without a game run; crates/fnv-game/tests/title_menu_group.rs checks the same headless"
+areas = ["scripts", "save", "mods"]
+paths = ["crates/fnv-script/src/vm/jip.rs", "crates/fnv-game/src/game.rs", "tools/smoke/fixtures/temporary-variables-home/**", "tools/smoke/smoke/esp.py"]
+env = { NVFOREVER_HOME = "{repo}/tools/smoke/fixtures/temporary-variables-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "11:PrintC \"nvf temporary %g %g\", (player.AuxVarGetFlt \"*_nvfTemp\"), (player.RefMapGetFlt \"*_nvfMap\");13:close" }
+args = ["--play", "--load", "temporary-variables", "--no-voice", "--no-messages", "--plugins", "FalloutNV.esm", "NVFTemporary.esp"]
+run_seconds = 16
+expect = [
+  { re = 'load: restored .*temporary-variables\.nvfsave', label = "the save is loaded" },
+  { text = "nvf temporary 5 7", label = "the variables set at the main menu outlast the load" },
+]

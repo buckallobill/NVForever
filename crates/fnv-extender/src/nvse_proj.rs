@@ -48,6 +48,8 @@ impl NvseProjGame for Game<'_> {
         // after `weapon_fired` or across a shotgun's pellets.
         self.fire_weapon_jip_event(source, weapon, true);
         self.showoff_on_fire_weapon(source, weapon, true);
+        // Every projectile, after its shot's own event [hypothesis: the order].
+        self.showoff_projectile_create(r);
         Some(r)
     }
 
@@ -95,6 +97,7 @@ impl NvseProjGame for Game<'_> {
         if !self.world.peek(r).is_some_and(|s| s.shot && s.deleted()) {
             return false;
         }
+        self.showoff_projectile_destroy(r);
         self.gaps.projs.shots.remove(&r);
         self.retire_projectile(r);
         true

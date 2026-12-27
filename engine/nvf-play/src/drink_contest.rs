@@ -35,6 +35,7 @@
 //!
 //! Log lines start `drink contest:`.
 
+use crate::sim::RefNames as _;
 use crate::casino_hud::{CasinoFaces, Place, ScoreRow};
 use crate::extra_games::{self, ExtraGames};
 use fnv_util::words::{tr, trf};

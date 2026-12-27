@@ -90,7 +90,17 @@ pub struct Condition {
     pub rhs: Operand,
 }
 
+/// GetPermanentActorValue's condition function index [documented: schemas/script/
+/// command_opcodes.json, GetPermanentActorValue 4591 = 0x1000 + 495].
+pub const GET_PERMANENT_ACTOR_VALUE: u16 = 0x1EF;
+
 impl Condition {
+    /// A requirement on the subject's permanent actor value `code`: at least `n`, as a
+    /// perk's list of conditions can hold one [design].
+    pub fn permanent_value_at_least(code: u16, n: f64) -> Condition {
+        Condition { cmp: Cmp::Ge, or: false, run_on: RunOn::Subject, function: GET_PERMANENT_ACTOR_VALUE, params: vec![ArgValue::Enum(code)], rhs: Operand::Value(n) }
+    }
+
     pub fn opcode(&self) -> u16 {
         0x1000 + self.function
     }

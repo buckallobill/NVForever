@@ -1,7 +1,7 @@
 //! The panel for live in-game tools (#5831): `bevy_egui`, registered only with `--play`.
 //! It puts an egui context on the player's camera while a tool is open (the visual preset
 //! editor, `crate::preset_editor`), installs the tool kit's fonts and look
-//! (`nvf_play::tool_kit`) and takes it all away again on close, so it costs nothing while
+//! (`nvf_tool_kit`) and takes it all away again on close, so it costs nothing while
 //! closed. A test aid opens it with a placeholder window.
 //!
 //! - **Closed, next to nothing runs** [design]: no camera carries an egui context until a
@@ -23,12 +23,12 @@
 //!   (egui's Ubuntu-Light and Hack). The panel uses the font the vector HUD already
 //!   bundles (`nvf_play::vector_font::FONT_BYTES`, Roboto Condensed, Apache-2.0), through
 //!   the tool kit's fonts.
-//! - **The look** [design]: the tool kit (`nvf_play::tool_kit`) gives egui Photo Mode's
+//! - **The look** [design]: the tool kit (`nvf_tool_kit`) gives egui Photo Mode's
 //!   look in the HUD colour and makes one egui point one interface unit (the view's
 //!   height over 960, times the menu scale), so a tool takes the same share of the screen
 //!   at every resolution. Its fonts, style and scale are put on the context in the first
 //!   pass, before anything is drawn; the style again only when the HUD colour changes
-//!   (`tool_kit::keep`, which logs `tool kit: look for HUD colour <r>,<g>,<b> at <ppu> px
+//!   (`nvf_tool_kit::keep`, which logs `tool kit: look for HUD colour <r>,<g>,<b> at <ppu> px
 //!   per unit` on any change of colour, menu scale or view height), the scale on every
 //!   pass (the desktop scale under it may arrive late or change).
 //! - **Above the interface** [design]: egui draws after Bevy UI on the same camera
@@ -60,7 +60,7 @@ pub struct ToolPanel {
     /// discarded (a tool window opening). The first only installs the font and the look.
     passes: u32,
     /// The tool kit's look last put on the context, until it opens again.
-    look: Option<nvf_play::tool_kit::Look>,
+    look: Option<nvf_tool_kit::Look>,
     /// The render world's camera the panel was last on, until it opens again: where
     /// `drop_stale_view` looks for bevy_egui's leftover view.
     stale: Option<Entity>,
@@ -219,11 +219,11 @@ pub(crate) fn draw(mut contexts: EguiContexts, mut panel: ResMut<ToolPanel>, cam
     let panel = &mut *panel;
     if panel.passes == 1 {
         // The fonts first: the style names their bold family.
-        ctx.set_fonts(nvf_play::tool_kit::fonts());
+        ctx.set_fonts(nvf_tool_kit::fonts());
     }
     // Every pass: the scale is asked for each time (the desktop scale may arrive late or
     // change), the style only when the look changed.
-    nvf_play::tool_kit::keep(ctx, height, &mut panel.look);
+    nvf_tool_kit::keep(ctx, height, &mut panel.look);
     if panel.passes == 1 {
         // New fonts, the style and the scale take effect at the start of the next pass;
         // nothing with text is laid out before then.
@@ -231,8 +231,8 @@ pub(crate) fn draw(mut contexts: EguiContexts, mut panel: ResMut<ToolPanel>, cam
     }
     // The placeholder only for the aid's own opening; a tool draws its own window.
     if aid.is_some() && panel.spike_open {
-        nvf_play::tool_kit::ToolWindow::new("nvf-tool-panel-aid", "NVForever tools").show(ctx, |s| {
-            s.rows(|r| r.line("bevy_egui spike (#5831)", nvf_play::tool_kit::Tone::Normal));
+        nvf_tool_kit::ToolWindow::new("nvf-tool-panel-aid", "NVForever tools").show(ctx, |s| {
+            s.rows(|r| r.line("bevy_egui spike (#5831)", nvf_tool_kit::Tone::Normal));
         });
     }
     if panel.passes == 2 {
@@ -277,7 +277,7 @@ mod tests {
     fn the_panel_font_is_the_bundled_one_only() {
         use bevy_egui::egui::FontFamily;
 
-        let f = nvf_play::tool_kit::fonts();
+        let f = nvf_tool_kit::fonts();
         assert_eq!(f.font_data.len(), 2);
         assert!(f.font_data.contains_key("nvf-bold"));
         assert_eq!(f.families[&FontFamily::Proportional], vec!["nvf".to_string()]);

@@ -316,6 +316,17 @@ instead of 271.7 s.
 **Lab.** The four `L5.intro.*` scenarios pass with both lengths, with identical
 observations: their timed steps are timers, not spans of lines [observed].
 
+### 8.1 The pause between the responses of one line [observed: p88a_pause_between_responses_9017]
+
+In a conversation the original leaves a pause between two responses of one INFO: from one
+subtitle to the next takes the voice file's length and 0.34 to 0.50 s more, 0.39 s on average
+(nine steps in four lines: `0x107491`, `0x107493`/`0x107494`, `0x1055D6`, `0x104E6C`). The pause
+differs from step to step but is the same within about 0.05 s when the line is said again, so it
+belongs to the line; what sets it is not known. During it the subtitle stays, and `IsTalking`
+reads 0 only for its last 0.03 to 0.05 s. That sound and text start together is assumed. This is
+the size of the 0.3 to 0.4 s per line the timed spans above are short by [hypothesis: the same
+pause]. Lines said outside a conversation were not measured (#9017).
+
 ## 9. Playback (`nvforever --play`)
 
 `engine/nvf-play/src/voice.rs`: each response of a line being said (`Game::speech`:

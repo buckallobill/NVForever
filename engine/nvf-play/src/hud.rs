@@ -17,6 +17,7 @@
 //! - A bar's pips are set on whole pixels, all as wide as each other, whatever the
 //!   view's size (§4).
 
+use crate::sim::RefNames as _;
 use crate::combat::{Combat, HudWeapon};
 use crate::compass_strip::{StripNode, StripTexels, StripWindow};
 use crate::control::ControlLocks;

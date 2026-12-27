@@ -613,7 +613,7 @@ impl Plugin for TerminalPlugin {
             .add_systems(Startup, (read_words, setup_image, touch::load))
             .add_systems(
                 Update,
-                (run_aid, follow_open, open, image_scale, backdrop, touch::input, (keys, mouse, apply, leave_for_barter, timers).chain().run_if(in_state(PlayState::Menu)), draw.in_set(TerminalDrawSet))
+                (run_aid, follow_open, open, image_scale, backdrop, touch::input, (keys, mouse, apply, relist, leave_for_barter, timers).chain().run_if(in_state(PlayState::Menu)), draw.in_set(TerminalDrawSet))
                     .chain()
                     .after(crate::menu::open_menus)
                     .in_set(PlaySet::Ui),
@@ -1437,6 +1437,35 @@ fn aid_pick(p: &Puzzle, a: AidPick) -> Option<usize> {
 /// string settings over NVForever's labels; menu-xml.md §2.4).
 fn lockout_lines(game: &fnv_game::Game<'_>) -> [String; 2] {
     [fnv_game::ui_loading::game_string(game, "sHackingLockout3"), fnv_game::ui_loading::game_string(game, "sHackingLockout4")]
+}
+
+/// Seconds between two looks at a Party mode guest's open menu ([`relist`]) [design].
+const RELIST_EVERY: f32 = 0.5;
+
+/// A guest's menu in Party mode lists what the host's quests say, and those change after the
+/// host has run a pick (`fnv_game::coop_party_menu`): the list follows them while it is open.
+fn relist(time: Res<Time<Real>>, mut since: Local<f32>, mut screen: ResMut<TerminalScreen>, mut sim: ResMut<SimState>, mut script: Option<ResMut<ScriptState>>) {
+    let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.coop_guest && rt.game.party.remote) else { return };
+    if !matches!(&screen.0, Some(s) if matches!(s.page, Page::Menu(_))) {
+        return;
+    }
+    *since += time.delta_secs();
+    if *since < RELIST_EVERY {
+        return;
+    }
+    *since = 0.0;
+    let Some(s) = screen.0.as_mut() else { return };
+    let Page::Menu(m) = &mut s.page else { return };
+    let (reference, terminal) = (s.reference, m.terminal);
+    let items = with_world(rt, &mut sim, |rt| rules::items(&mut rt.game, reference, terminal));
+    if items == m.items {
+        return;
+    }
+    // The cursor stays on its item, where that is still listed.
+    let on = m.items.get(m.selected).copied();
+    m.selected = on.and_then(|i| items.iter().position(|&x| x == i)).unwrap_or(m.selected).min(items.len().saturating_sub(1));
+    list(rt, m, terminal, items);
+    log_menu(rt, m);
 }
 
 /// The ended game turns into the menu or the lockout screen.

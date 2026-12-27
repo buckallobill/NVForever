@@ -1,0 +1,13 @@
+[[scenario]]
+name = "ttw-zimmer-hires-first"
+kind = "tool"
+source = "issue #3061: between quests of equal priority the topic's own quest list decides (docs/spec-notes/dialogue.md §4 rule 2, observer check 248): Doctor Zimmer's GREETING lists MS08 before MS08Fin, so he opens with his hiring line although MS08Fin's closing line is stored first, and taking the job sets The Replicated Man to stage 10. The chain goes on to the clues, where a speech challenge can fail; only its start is checked"
+areas = ["dialogue", "quests", "mods"]
+paths = ["crates/fnv-game/walkthrough/ttw/ttw-ms08-the-replicated-man.actions.json", "crates/fnv-game/src/data.rs", "crates/fnv-game/src/dialogue.rs"]
+requires = ["NVF_TTW_DATA"]
+note = "NVF_TTW_DATA: a Data folder holding Tale of Two Wastelands 3.4 (its masters and The Mod Configuration Menu.esp) beside the New Vegas ones (the owner's merged folder)"
+commands = [["script", "run", "{env:NVF_TTW_DATA}", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "The Mod Configuration Menu.esp", "--schema", "schemas/fnv", "--actions", "crates/fnv-game/walkthrough/ttw/ttw-ms08-the-replicated-man.actions.json"]]
+expect = [
+  { json = "observations.?label=zimmer: hiring line.info", equals = "0x0A02026A", label = "Zimmer opens with his hiring line, not the closing one stored before it" },
+  { json = "observations.?label=milestone: MS08 10.stage", equals = 10, label = "taking the job sets stage 10" },
+]

@@ -1,0 +1,12 @@
+[[scenario]]
+name = "corpse-at-rest-save-write"
+source = "#10151: where the dead lie is kept in saves (engine part `corpses`, docs/design/save-load.md): the two feral ghouls by McBride House are killed, lie still, and the game is saved; corpse-at-rest-save-load loads it"
+areas = ["save", "world"]
+paths = ["engine/nvforever/src/ragdoll.rs", "engine/nvforever/src/ragdoll/saved.rs", "engine/nvforever/src/deaths.rs", "engine/nvf-play/src/save.rs"]
+env = { NVFOREVER_HOME = "corpse-save-home", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_HIT = "8:0x000CEA65:900:WeapSniperRifle,8.2:0x000CEA66:900:WeapSniperRifle", NVF_PLAY_TEST_CONSOLE = "34:save corpses-lie;35:close" }
+args = ["--play", "--world", "WastelandNV", "--pos=4700,-35300,7950", "--heading", "130", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 38
+expect = [
+  { re = 'combat: Feral Ghoul 0x000CEA6[56] killed', count = 2, label = "both ghouls are killed" },
+  { re = 'ragdoll: actor 000CEA6[56] at rest at', count = 2, label = "both lie still when the game is saved" },
+]

@@ -150,12 +150,17 @@ class CheckLists(unittest.TestCase):
         for name in left_out:
             with self.subTest(library=name):
                 own = {name} | {d for d, _ in deps(members[name], "dependencies") if d in members}
-                wanted = sorted(
-                    f"{dep}/{feature}"
-                    for other, manifest in members.items() if other != name
-                    for dep, features in deps(manifest, "dependencies", "dev-dependencies") if dep in own
-                    for feature in features
-                )
+                # Cargo unifies repeated requests for a feature. A package's own
+                # dependencies and dev-dependencies are active in its isolated test too.
+                def requested(manifest):
+                    return {
+                        f"{dep}/{feature}"
+                        for dep, features in deps(manifest, "dependencies", "dev-dependencies") if dep in own
+                        for feature in features
+                    }
+
+                workspace = set().union(*(requested(m) for m in members.values()))
+                wanted = sorted(workspace - requested(members[name]))
                 cmd = f"(cd engine && cargo test --release --locked -p {name} --lib"
                 cmd += f" --features {','.join(wanted)})" if wanted else ")"
                 found = [c for c in self.ci if c.startswith(f"(cd engine && cargo test --release --locked -p {name} --lib")]

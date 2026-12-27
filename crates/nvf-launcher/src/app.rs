@@ -16,7 +16,7 @@ use crate::update::{self, Msg, Phase};
 
 mod mods_warning;
 mod parts;
-mod pictures;
+pub(crate) mod pictures;
 pub(crate) mod scan;
 mod themes;
 pub use parts::default_icon;
@@ -604,8 +604,10 @@ pub struct App {
     /// settled and closes (`NVF_LAUNCHER_PAGE`: home, settings, mods, game, coop, benchmark, intro,
     /// nightly-pick).
     shot: Option<(PathBuf, u32)>,
-    /// Frames the shot waited for a background picture.
+    /// Frames the shot waited for a background picture or code-mod sources/pictures.
     shot_wait: u32,
+    /// When the shot first started waiting on background pictures or code-mod loading.
+    shot_started: Option<std::time::Instant>,
     /// The first-launch introduction while it is open (src/intro.rs, #6624).
     intro: Option<intro::Tour>,
 }
@@ -1010,6 +1012,8 @@ impl App {
             cc.egui_ctx.set_zoom_factor(z);
         }
         let home = EngineHome::user();
+        // Before anything reads it: a first launch makes the INI (#9903).
+        let no_ini = home.as_ref().and_then(|h| launch::ensure_ini(h, EngineHome::legacy().as_ref()).err());
         let menu = Catalog::load(home.as_ref().map(EngineHome::config_file).as_deref());
         let backup_max = read_backup_max(home.as_ref());
         let mut app = App {
@@ -1214,6 +1218,7 @@ impl App {
             bench_uploads: HashMap::new(),
             shot: std::env::var_os("NVF_LAUNCHER_SHOT").map(|p| (PathBuf::from(p), 0)),
             shot_wait: 0,
+            shot_started: None,
             intro: None,
         };
         app.page = match std::env::var("NVF_LAUNCHER_PAGE").as_deref() {
@@ -1333,6 +1338,9 @@ impl App {
                 }
                 _ => {}
             }
+        }
+        if let Some(e) = no_ini {
+            app.message = Some((format!("NVForever.ini could not be made: {e}"), true));
         }
         // Downloads of releases no newer than this one are done with.
         if let Some(h) = &app.home {
@@ -2282,14 +2290,21 @@ impl App {
         let loading = self.pictures.loading();
         let sources = self.page == Page::CodeMods && self.code_mods.loading();
         let Some((path, frames)) = &mut self.shot else { return };
-        // A background picture must be drawn before the shot; one that never loads fails it.
-        if loading {
+        // A background picture or code-mod source/picture must settle before the shot; one that
+        // never loads fails it once both the frame cap and wall-clock deadline have elapsed.
+        if loading || sources {
+            let started = *self.shot_started.get_or_insert_with(std::time::Instant::now);
             self.shot_wait += 1;
-            if self.shot_wait > 1200 {
-                eprintln!("launcher: screenshot {}: the background picture did not load", path.display());
+            if self.shot_wait > 1200 && started.elapsed() > std::time::Duration::from_secs(45) {
+                let reason = if loading {
+                    "the background picture did not load"
+                } else {
+                    "the code-mod sources or pictures did not load"
+                };
+                eprintln!("launcher: screenshot {}: {reason}", path.display());
                 std::process::exit(3);
             }
-        } else if self.news_rx.is_none() && !sources {
+        } else if self.news_rx.is_none() {
             *frames += 1;
         }
         if *frames == 20 {
@@ -2706,11 +2721,13 @@ pub(crate) fn mod_file_keys(folder: &Path) -> Vec<String> {
     while let Some(dir) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         for entry in rd.flatten() {
-            let path = entry.path();
-            if path.is_symlink() {
+            // The type comes with the listing: one question to the disk per entry, not two.
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_symlink() {
                 continue;
             }
-            if path.is_dir() {
+            let path = entry.path();
+            if kind.is_dir() {
                 stack.push(path);
                 continue;
             }
@@ -3483,7 +3500,7 @@ impl App {
             });
         });
         ui.label(
-            RichText::new("The game's own settings page, kept in NVForever.ini. A row the game has not written yet shows its default once you change it in the game.")
+            RichText::new("The game's own settings page, kept in NVForever.ini. A row marked \"default\" has not been set: the game uses its own default for it.")
                 .small()
                 .color(theme::p().weak),
         );
@@ -3510,7 +3527,7 @@ impl App {
                     #[cfg(windows)]
                     self.ffx_card(ui);
                 }
-                // A row with no words built in (a Tweaks row before the game wrote its menu) only
+                // A row with no words of the game's (one missing from the generated table) only
                 // while the INI holds it.
                 let rows: Vec<Row> = self.rows.iter().filter(|r| r.tab == tab && (!r.unlisted || self.stored.contains_key(&r.key))).cloned().collect();
                 let mut heading: Option<Option<String>> = None;
@@ -3547,7 +3564,7 @@ impl App {
                     // A row an enabled mod overlaps (#8682): its line under the note too.
                     let hints: Vec<String> = self.known_crash_hint(&r.key).into_iter().chain(Self::mod_overlap_hints(&overlaps, &r.key)).collect();
                     let note = [r.note.clone()].into_iter().chain(hints).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
-                    self.setting_row(ui, &r.key, &r.label, &note, r.kind.as_ref(), greyed.as_deref());
+                    self.setting_row(ui, &r, &note, greyed.as_deref());
                 }
             }
         });
@@ -3705,9 +3722,15 @@ impl App {
         }
     }
 
-    fn setting_row(&mut self, ui: &mut egui::Ui, key: &str, label: &str, note: &str, kind: Option<&menu::Kind>, greyed: Option<&str>) {
-        let stored = self.stored.get(key).cloned();
-        let value = self.edits.get(key).cloned().or_else(|| stored.clone());
+    /// Row `r` with its control on its value now: the one chosen here, else the INI's, else the
+    /// game's default for it, marked so (#9903). A row with none of them says why.
+    fn setting_row(&mut self, ui: &mut egui::Ui, r: &Row, note: &str, greyed: Option<&str>) {
+        let (key, label, kind) = (r.key.as_str(), r.label.as_str(), r.kind.as_ref());
+        let own = self.current(key);
+        // The two lists this PC gives, with nothing kept: the game's own choice until one is made.
+        let listed = matches!(key, "monitor" | "language") && self.display_choices(key).is_some();
+        let value = own.or_else(|| r.start_value().map(str::to_string)).or_else(|| listed.then(String::new));
+        let at_default = self.current(key).is_none() && value.is_some() && key != "reports-delete";
         Frame::new().fill(theme::p().card).corner_radius(theme::p().radius(4)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -3721,7 +3744,12 @@ impl App {
                 ui.vertical(|ui| {
                     ui.set_width((ui.available_width() - column_w - 16.0).max(200.0));
                     let changed = self.edits.contains_key(key);
-                    ui.label(RichText::new(if changed { format!("{label}  •") } else { label.to_string() }).strong().color(if changed { theme::p().gold } else { theme::p().text }));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(if changed { format!("{label}  •") } else { label.to_string() }).strong().color(if changed { theme::p().gold } else { theme::p().text }));
+                        if at_default {
+                            ui.label(RichText::new("default").small().color(theme::p().weak)).on_hover_text("Not set in NVForever.ini: the game uses its own default. Change it here to set it.");
+                        }
+                    });
                     if !note.is_empty() {
                         ui.label(RichText::new(note).small().color(theme::p().weak));
                     }
@@ -3735,15 +3763,10 @@ impl App {
                         return;
                     }
                     let Some(v) = value else {
-                        ui.label(RichText::new("game default").small().color(theme::p().weak)).on_hover_text("Not in NVForever.ini yet: change it once on the game's settings page");
+                        let why = nvf_settings_layout::defaults::why_left_out(key).unwrap_or("The game sets this at its start.");
+                        ui.label(RichText::new("set by the game").small().color(theme::p().weak)).on_hover_text(why);
                         return;
                     };
-                    // Not a value: the game shows what was sent and offers "Delete them now"; the
-                    // INI only ever holds "kept". The launcher shows the state (the same file).
-                    if key == "reports-delete" {
-                        self.reports_control(ui);
-                        return;
-                    }
                     if crate::display::read_only(key) {
                         ui.label(RichText::new("set in the game").small().color(theme::p().weak))
                             .on_hover_text("The game works this out from the rows below; choosing one there sets them all (a preset from the game folder's files).");
@@ -3760,14 +3783,14 @@ impl App {
                         // takes: before the launcher's lists below, which are copies that can
                         // drift (Frame Rate Limit became a list of names in the overhaul).
                         menu_control(ui, key, kind, &v, control_w)
-                    } else if let Some(choices) = self.display_choices(key) {
+                    } else if let Some(choices) = if key == "hdr-output" { Some(crate::display::hdr_choices(&v)) } else { self.display_choices(key) } {
                         let at = crate::display::chosen(key, &choices, &v);
                         // Monitor with nothing kept: the display the game takes then (#3334).
                         let at = at.or_else(|| {
                             let m = (key == "monitor" && v.trim().is_empty()).then(|| crate::display::chosen_monitor(&self.monitors, None)).flatten()?;
                             choices.iter().position(|c| c.stored == m.name)
                         });
-                        let shown = at.map_or(v.clone(), |i| choices[i].label.clone());
+                        let shown = at.map_or_else(|| if v.is_empty() { "The game's choice".to_string() } else { v.clone() }, |i| choices[i].label.clone());
                         let mut picked = None;
                         egui::ComboBox::from_id_salt(key).width(control_w - 8.0).selected_text(shown).show_ui(ui, |ui| {
                             for (i, c) in choices.iter().enumerate() {
@@ -3836,13 +3859,11 @@ impl App {
         ui.add_space(2.0);
     }
 
-    /// Change `key` to `value` on the page (no change when it is the INI's value).
+    /// Change `key` to `value` on the page (no change when it is the INI's value, or the game's
+    /// default for a row the INI does not hold).
     fn set_edit(&mut self, key: &str, value: String) {
-        if self.stored.get(key) == Some(&value) {
-            self.edits.remove(key);
-        } else {
-            self.edits.insert(key.to_string(), value);
-        }
+        let default = self.rows.iter().find(|r| r.key == key).and_then(Row::start_value);
+        catalog::take_edit(&mut self.edits, &self.stored, default, key, value);
     }
 
     /// "Reports already sent": what this PC sent, and "Delete them now" (asks first).
@@ -4311,6 +4332,7 @@ impl App {
     }
 
     fn enter_mods(&mut self) {
+        let started = std::time::Instant::now();
         self.warning.enter(self.open_dialogs());
         self.load_mods();
         let gone = self.refresh_profile_list();
@@ -4322,6 +4344,7 @@ impl App {
             self.profile_restored = true;
             self.restore_remembered_profile();
         }
+        self.log_mod(&format!("Mods page opened in {} ms", started.elapsed().as_millis()));
     }
 
     fn page_unsaved(&self) -> bool {
@@ -8250,7 +8273,12 @@ impl App {
     fn find_mod_dir(profile_dir: &Path, name: &str, home_mods: Option<&Path>) -> Option<PathBuf> {
         let mut found = Vec::new();
         if let Some(mods) = home_mods {
-            found.push(mods.join(name));
+            // The first place looked at, before the folder is listed for the others: a long
+            // profile asks this for every row, and almost every mod is right here.
+            let direct = mods.join(name);
+            if direct.is_dir() {
+                return Some(direct);
+            }
             if let Ok(rd) = std::fs::read_dir(mods) {
                 // A dot folder is never a mod or a group of mods (the install staging folder).
                 for entry in rd.flatten().filter(|e| !e.file_name().to_string_lossy().starts_with('.')) {

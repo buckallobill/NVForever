@@ -202,7 +202,10 @@ impl Admission for TogetherAdmission {
                 return Admit::No;
             }
         }
-        self.local.admits_from(proof, token, from)
+        match self.local.admits_from(proof, token, from) {
+            Admit::Yes if from.ip().is_loopback() => Admit::SplitScreen,
+            other => other,
+        }
     }
 
     fn ban(&mut self, at: SocketAddr) -> bool {
@@ -225,6 +228,8 @@ impl Admission for TogetherAdmission {
 /// What the host does with a Hello ([`Admission::admits_from`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Admit {
+    /// The local player authenticated by TogetherAdmission's private secret.
+    SplitScreen,
     Yes,
     /// Dropped without a word (a stranger, a forged token).
     No,
@@ -273,6 +278,25 @@ fn mix(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
+}
+
+/// A lobby password's key, folded from its bytes with the same mixer as
+/// [`SharedSecret`]'s answers: derived once by a host that has a password and kept
+/// (never the password itself) to check a guest's proof against.
+pub(crate) fn password_key(password: &str) -> u64 {
+    password.bytes().fold(0x9E37_79B9_7F4A_7C15, |k, b| mix(k ^ u64::from(b)))
+}
+
+/// PasswordReply carries this nonzero check value for the guest token (#7452).
+/// The mixer is reversible. Treat the result as sensitive and rely on the
+/// encrypted transport for confidentiality.
+pub(crate) fn password_proof(password: &str, token: u64) -> u64 {
+    proof_from_key(password_key(password), token)
+}
+
+/// The expected proof for `token` under a password's [`password_key`].
+pub(crate) fn proof_from_key(key: u64, token: u64) -> u64 {
+    mix(key ^ mix(token)).max(1)
 }
 
 impl Admission for SharedSecret {
@@ -447,6 +471,23 @@ mod tests {
         assert_ne!(r.value(), 0);
         assert_ne!(r, SharedSecret::random().unwrap());
         assert_eq!(format!("{s:?}"), "SharedSecret(..)");
+    }
+
+    #[test]
+    fn a_password_proof_is_keyed_by_the_password_and_the_token() {
+        assert_eq!(password_proof("s3cret", 7), password_proof("s3cret", 7));
+        assert_ne!(password_proof("s3cret", 7), password_proof("wrong", 7));
+        assert_ne!(password_proof("s3cret", 7), password_proof("s3cret", 8));
+        assert_ne!(password_proof("", 7), password_proof("s3cret", 7));
+        for pw in ["", "a", "s3cret"] {
+            for token in [0, 1, u64::MAX] {
+                assert_ne!(password_proof(pw, token), 0);
+            }
+        }
+        // The host side verifies from the key alone, per token.
+        let key = password_key("s3cret");
+        assert_eq!(proof_from_key(key, 7), password_proof("s3cret", 7));
+        assert_ne!(proof_from_key(key, 7), password_proof("wrong", 7));
     }
 
     /// A transport that counts how often it was told to part quietly.

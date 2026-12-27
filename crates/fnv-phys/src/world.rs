@@ -15,7 +15,7 @@ use rapier3d::math::{Pose, Vector};
 use rapier3d::parry::query::ShapeCastOptions;
 use rapier3d::parry::shape::TypedCompositeShape;
 use rapier3d::prelude::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// World parameters. The defaults are engineering choices or [hypothesis] values to be
@@ -459,6 +459,9 @@ pub struct PhysWorld {
     pub(crate) refs: BTreeMap<u32, Vec<RigidBodyHandle>>,
     /// The node each body of a reference hangs on, in `refs`' order (`crate::script`).
     pub(crate) ref_nodes: BTreeMap<u32, Vec<Option<String>>>,
+    /// The moving bodies (reference, object) whose own model puts them on a layer that
+    /// sets off no trap (`crate::trap_zones`).
+    pub(crate) off_traps: BTreeSet<(u32, u16)>,
     /// The keyframed bodies of each reference (a subset of `refs`), kept because they are
     /// fixed bodies like the static ones and so cannot be told apart by body type. A door's
     /// moving parts are keyframed; its static frame is not.
@@ -592,6 +595,7 @@ impl PhysWorld {
             terrain_friction: ColliderBuilder::default_friction(),
             refs: BTreeMap::new(),
             ref_nodes: BTreeMap::new(),
+            off_traps: BTreeSet::new(),
             keyframed: BTreeMap::new(),
             wind: BTreeMap::new(),
             actors: BTreeMap::new(),
@@ -853,6 +857,9 @@ impl PhysWorld {
             // (`nvf_assets::guard`) can take every body out with `remove_ref`.
             self.refs.entry(p.form_id).or_default().push(body);
             self.ref_nodes.entry(p.form_id).or_default().push(o.node.clone());
+            if o.motion == Motion::Dynamic && !crate::trap_zones::layer_sets_off_traps(o.layer) {
+                self.off_traps.insert((p.form_id, o.index));
+            }
             if o.motion == Motion::Keyframed {
                 self.keyframed.entry(p.form_id).or_default().push(body);
             }
@@ -987,6 +994,9 @@ impl PhysWorld {
         self.passes_ragdoll.remove(&form_id);
         let Some(bodies) = self.refs.remove(&form_id) else { return false };
         self.ref_nodes.remove(&form_id);
+        while let Some(&b) = self.off_traps.range((form_id, 0)..=(form_id, u16::MAX)).next() {
+            self.off_traps.remove(&b);
+        }
         self.keyframed.remove(&form_id);
         self.wind.remove(&form_id);
         for b in bodies {
@@ -2106,6 +2116,7 @@ impl PhysWorld {
             terrain_friction: self.terrain_friction,
             refs: self.refs.clone(),
             ref_nodes: self.ref_nodes.clone(),
+            off_traps: self.off_traps.clone(),
             keyframed: self.keyframed.clone(),
             wind: self.wind.clone(),
             actors: self.actors.clone(),

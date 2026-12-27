@@ -140,7 +140,96 @@ rendering of the table with several players).
 
 ## 8. Left
 
-The same layer has no other game on it yet: roulette, slots, poker, Caravan (the tables'
+Roulette (§9), slots (§10) and poker (§11) are on the same layer. Not on it yet: Caravan (the tables'
 Caravan; the player-against-player Caravan of the interaction wheel is separate), darts,
 pool, arm wrestling, the drinking contest and fillet. Pool, darts and fillet are run by the
 mods' own scripts when those are installed, not by native code [design].
+
+## 9. Roulette (shared wheel)
+
+NVForever's own addition, on the same layer. Code: nvf-play `coop_tables/roulette.rs` (the
+messages and the host's wheels), `roulette.rs` (the menu), nvforever `coop/casino_tables.rs`
+(the host's checks on guests). Game byte `ROULETTE` (2); the table is the wheel's reference in
+the world (its casino when the script gives none).
+
+- **One wheel, one ball.** Players of a session who open the same wheel are at it (six
+  seats, 16 wheels). Each places its own bets as in the single menu; the bets stay each
+  player's own (its own chips). Any player with bets down may spin; **the host throws the
+  ball**: it picks the pocket and the spin sequence and tells both. Every game plays the
+  same sequence and pays **its own player's** bets against that pocket; a player with no
+  bets down watches the spin [design: being at a wheel is being in its spin].
+- **Asks (guest to host).** Little-endian, a tag byte first: 1 walk up (casino, least bet,
+  most bet), 2 bets (up to 24 pairs of bet-point index and stake: the player's whole set,
+  shown to the others), 3 spin, 4 get up.
+- **Tells (host to every game).** State (tag 16): casino, limits, the round (counts up at
+  the start and at the end of a spin), betting or spinning, the pocket and sequence, and each
+  seat: id, in the spin, its bets. Refused (tag 17): no such casino, no place.
+- **Host checks.** The guard drops a blob that does not parse, limits not 1 to 1 000 000 with
+  least no more than most, a bet point there is not, a point twice, a stake of 0 or over
+  1 000 000, more than 24 bets, a total over 10^9, any state of the host's own words, an ask
+  at a wheel the guest has not walked up to, and asks faster than a burst of 16 and 6 a
+  second. The host's table takes bets only while betting, never above the wheel's own
+  maximum, and spins only for a seat that has bets down.
+- **A Finish Bet that was dropped.** The host's state says which seats have finished. A menu
+  whose Finish Bet the host does not hold after 1.5 s lets the player press it again, and tells
+  its bets again if the host does not have them either. One the host holds waits for the other
+  players' bets (60 s at most) [design].
+- **Left alone.** Alone in a session (or turned away), the menu plays as the single table.
+  The ball's resting pocket, a spin's length and the pay-outs are the single table's.
+
+## 10. Slots (shared machines)
+
+Code: `coop_tables/slots.rs`, `slots.rs`, `slots/machines.rs`. Game byte `SLOTS` (3); the table
+is the placed machine.
+
+- **One player per machine; the host rolls.** A player sits at a machine as before; if another
+  player is at it, the menu does not open ("Someone else is using that machine.") [design].
+  A spin is asked of the host with the bet; **the host rolls the three stops** and tells them;
+  the player's game takes its bet and plays them, paying its own line. A guest never picks its
+  luck [design].
+- **Everyone sees it.** The host tells every game each machine in use (player, spins, stops,
+  bet); a game draws the others' reels turning on the machines in the world
+  (`slots::machines::track`), so a passer-by sees every player's spin and result.
+- **Asks.** 1 sit (casino, least bet, most bet), 2 spin (bet, chips carried), 3 get up.
+- **Host checks.** Numbers in bounds (bet 1 to 1 000 000 within the machine's limits and the
+  chips the player says it carries, which only misleads its own spin), a machine the guest sat
+  at, at most one spin every 5 s per machine, 64 machines, a burst of 8 and 3 a second.
+
+## 11. Poker (shared table)
+
+Code: `coop_tables/poker.rs`, `poker.rs`. Game byte `POKER` (6). The table is the world's poker
+table (or the casino's).
+
+- **Gate.** The original has no poker, so shared poker is one of the games NVForever adds: it is shared only while the host's Extra Co-op Games row (Lobby page) is on; off, the table plays as alone [design, issue 5213]. Roulette and slots are the original's and are shared whenever co-op is on.
+- **The row turned off at an open table.** The host lets its poker tables go, and each game at
+  one plays on alone from there, as when the session ends: the hand on the table goes on with
+  the same cards and stacks, the opponents and the seats of the other players choose by the
+  opponents' rules, and the next hands are dealt by that game alone, from a shuffle of its own
+  [design]. Turned on again, a table opened after that is shared; the one still open is not.
+- **The host's table is the table.** Up to five players at the one table of the single menu,
+  the seats nobody takes played by the opponents. A player that walks up sits at the next
+  hand with its buy-in (100 to 200 caps, as alone); a player that leaves gets its stack back
+  in its own game, its seat is an opponent's from the next hand and the hand it is in is
+  folded for it. Each player's caps are its own; chips move only among the seats [design].
+- **Tells are the hand.** The host picks the cards on top of the deck of every hand, decides
+  the opponents' choices, takes a player's only on its turn and legal, stands for a player
+  that does not choose in 45 s, and tells the hand: how it began (seats, stacks, button, the
+  cards) and every choice since, in order. A game plays them on its own copy of the table
+  (`fnv_game::poker::Table`), turned so that its player is the bottom seat, so its screen,
+  sounds and stacks are the single table's, and a game arriving mid-hand rebuilds the hand
+  from the log. The log is bounded (110 choices, raises called past that) and with the whole
+  table the biggest tell is under the 1024-byte limit (a test holds that).
+- **Asks.** 1 walk up (casino, buy-in), 2 choose (fold, check or call, raise to, all in),
+  3 get up. The guard drops numbers out of bounds, a casino there is not, any state of the
+  host's own words, a choice at a table the guest has not walked up to, and asks faster than a
+  burst of 12 and 6 a second.
+- **What a game can read.** The cards of the hand are in the log, so a modified game could read
+  the others' hole cards [design: accepted, as the blackjack table's hole card].
+
+Run in two windows on one PC [observed: 2026-12-24, The Tops, a build with this branch's
+`afb46a68f6`]: hands 1 to 3 had the same table cards and the same stacks in both games; the same
+run had one shared roulette spin (§9) and one slot machine used in turn (§10). Not run: two PCs
+over a network, more than two players at a table, and the row turned off during a hand (a unit
+test covers that for the host's game and for a guest's).
+
+The shared roulette, slots and poker tables are the required negotiated feature 5213 revision 1 (`engine/nvf-coop/features/casino-tables.wire`, issue #5213, actions 2, 3 and 6): a build without it is refused at join, as with main's table games (7767, blackjack and matches; actions 1, 15, 16, 20-23), whose action bytes it does not share.

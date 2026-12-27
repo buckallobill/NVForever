@@ -10,6 +10,7 @@ expect = [
   { re = 'OnActivate of .*0x0010062D', label = "the detonator's script runs" },
   { re = 'particles: model \S*b29_riseanim\.nif: 39 system.*; 39 driven by the sequences \[Right, Forward, Idle, Left\]', label = "the plane's systems keep each sequence's keys" },
   { re = 'particles: 00105868 \S*b29_riseanim\.nif emits as its Forward says: 39 of 39 systems', label = "the plane's emitters follow the rise (Forward)" },
+  { re = 'particles: \S*b29_riseanim\.nif: blended squares [\d.]+ deep in the middle one of 39 systems, at most (?P<n>[\d.]+)', range = [10, 100], label = "a spray's depth counts what its short window gives (58.2; 478 when taken as always on, it drew as a solid bar, #10052)" },
   { re = 'particles: born in \S*b29_riseanim\.nif: wDripL04 [1-9]', label = "the drips fall from the risen plane" },
   { re = 'particles: born in \S*b29_riseanim\.nif: .*[ ,]wFlingL01 (?P<n>\d+)', range = [40, 60], label = "a waterline fling sprays only in its Forward window (150 a second for 0.33 s), not all the time" },
 ]

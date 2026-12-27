@@ -1,0 +1,18 @@
+[[scenario]]
+name = "gun-runners-smiths-walk-to-beds"
+source = "issue #10115 (player report, 0.10.2; docs/spec-notes/furniture.md §7): at night the Gun Runners' gunsmiths 0x000F3DE0, 0x000F6113 and 0x000F6114 have a Sleep package \"in cell\" (0x000F6215). They counted as there at once, were told to use beds 1,800 to 2,400 units off, were refused and stood for good"
+note = "in the plant at 2:00, beside where they are placed. Before, on main [observed: NVForever's log, 2026-12-27]: 000F3DE0 cannot use 000F3773 (1789 units), 000F6113 cannot use 000F6213 (2131), 000F6114 cannot use 000F6214 (2375), and all three stand still. crates/fnv-ai/tests/carry/far_furniture.rs checks the walk with made-up data"
+areas = ["ai", "packages", "furniture"]
+paths = ["crates/fnv-ai/src/carry.rs", "crates/fnv-ai/src/goal.rs", "engine/nvforever/src/furniture.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.5", NVF_PLAY_TEST_SHOTS = "10:gun_runners_night.png" }
+args = ["--cell", "0x000ECDE8", "--pos=2042,1105,7560", "--play", "--hour", "2", "--no-voice", "--no-messages"]
+run_seconds = 100
+manual = "gun_runners_night.png: the gunsmiths are on their way, not standing in a row"
+expect = [
+  { re = 'furniture: 000F3DE0 is on 000F3773', label = "the first gunsmith is in bed" },
+  { re = 'furniture: 000F6113 is on 000F6213', label = "the second" },
+  { re = 'furniture: 000F6114 is on 000F6214', label = "the third" },
+]
+forbid = [
+  { re = 'furniture: 000F(3DE0|6113|6114) cannot use \S+ \d+ units from its entry point', label = "a bed asked for from out of reach" },
+]

@@ -30,3 +30,6 @@ test-support = []
 # tests/sample_mask_spirv.rs: the vendored naga's SPIR-V for `@builtin(sample_mask)`
 # (engine/vendor/README.md, "naga"; the workspace's [patch] makes this the vendored copy).
 naga = { version = "=30.0.1", features = ["wgsl-in", "spv-out"] }
+
+[lints.rust]
+unsafe_code = "forbid"

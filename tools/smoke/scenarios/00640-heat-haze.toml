@@ -2,7 +2,7 @@
 name = "heat-haze"
 source = "[design] docs/design/graphics-enhanced.md §3.15 (a prototype), engine/nvforever/src/heat_haze.rs and heat_haze.wesl: started with --graphics-only heat-haze at noon under a pinned clear weather (NVWastelandClear), the heat haze turns on with a strength above 0 from the sun and the weather, its pipeline (heat_haze.wesl) compiles and is ready and the pass draws, without a shader, pipeline or rendering error. The look is checked in pictures by hand"
 areas = ["renderer", "graphics", "weather"]
-paths = ["engine/nvforever/src/heat_haze*", "engine/nvforever/src/graphics.rs", "engine/nvforever/src/sky.rs", "engine/nvforever/src/tree.rs"]
+paths = ["engine/nvf-shader-types/src/lib.rs", "engine/nvforever/src/heat_haze*", "engine/nvforever/src/graphics.rs", "engine/nvforever/src/sky.rs", "engine/nvforever/src/tree.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PIPELINE_LOG = "1" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--weather", "NVWastelandClear", "--graphics-only", "heat-haze"]
 run_seconds = 14

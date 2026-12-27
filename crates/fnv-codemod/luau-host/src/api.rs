@@ -6,11 +6,11 @@ use nvforever_codemod::{
     ui,
 };
 
-fn host<T>(result: std::result::Result<T, types::Error>) -> Result<T> {
+pub(crate) fn host<T>(result: std::result::Result<T, types::Error>) -> Result<T> {
     result.map_err(|e| Error::runtime(format!("{:?}: {}", e.code, e.message)))
 }
 
-fn text(value: &LuaString) -> Result<BorrowedStr> {
+pub(crate) fn text(value: &LuaString) -> Result<BorrowedStr> {
     value.to_str()
 }
 

@@ -31,18 +31,18 @@ const GROUND_REACH: f32 = 24.0;
 /// The physics world answering the scripts' first question about a reference during a
 /// script tick (`fnv_game::phys_ask`, lent by `crate::script`): the view [`apply`] tells
 /// every frame after, now (#7900).
-pub(crate) struct PhysAnswer<'a, 'b>(pub(crate) &'a std::cell::RefCell<&'b mut PhysState>);
+pub(crate) struct PhysAnswer<'a, 'b>(pub(crate) &'a std::sync::Mutex<&'b mut PhysState>);
 
 impl fnv_game::phys_ask::PhysAsk for PhysAnswer<'_, '_> {
     fn view(&self, r: FormId) -> Option<PhysView> {
         // Taken while a ray cast holds it: unanswered then, told from the next frame.
-        let mut p = self.0.try_borrow_mut().ok()?;
+        let mut p = self.0.try_lock().ok()?;
         p.world.update_queries_no_hitvol();
         view_of(&mut p, r)
     }
 
     fn velocity(&self, r: FormId) -> Option<[f32; 3]> {
-        let p = self.0.try_borrow().ok()?;
+        let p = self.0.try_lock().ok()?;
         if r == FormId::PLAYER_REF {
             p.player_velocity()
         } else {

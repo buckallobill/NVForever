@@ -181,7 +181,7 @@ fn flagged(g: &fnv_game::Game, players: &[FormId]) -> Vec<Downed> {
             continue;
         }
         let mut flags = 0;
-        if g.extra.get(&r).is_some_and(|e| e.unconscious) {
+        if g.extra.get(&r).is_some_and(|e| e.set_unconscious()) {
             flags |= flag::UNCONSCIOUS;
         }
         if !g.compass_shows(r) {

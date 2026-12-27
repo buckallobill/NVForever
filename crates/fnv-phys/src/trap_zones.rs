@@ -9,6 +9,8 @@
 //! it) to their place after it, without the turn made meanwhile [design]. A body that
 //! overlapped the volume before the step did not come from outside: it is not reported.
 //!
+//! Bodies on collision layer 10 are not looked at ([`layer_sets_off_traps`]).
+//!
 //! Nothing here acts on the simulation, and with no volumes set nothing runs.
 
 use std::collections::BTreeSet;
@@ -29,6 +31,15 @@ pub struct ZoneEvents {
     /// References whose moving bodies were added to the world (their cell was loaded, they
     /// were enabled or dropped), not built again for a move or a scale.
     pub arrived: BTreeSet<u32>,
+}
+
+/// Whether a loose body on `layer` in its own model sets off traps: on layer 10 (props: a
+/// coffee mug, a tin can, a brahmin skull) it never does, on layers 4 (clutter) and 5
+/// (weapons) it does every time [observed: p75a_items_on_traps_10030,
+/// p75b_items_on_traps_by_layer_10030: 0 of 30 and 36 of 36]. The other layers were not
+/// measured and set them off [hypothesis].
+pub fn layer_sets_off_traps(layer: u8) -> bool {
+    layer != crate::layers::PROPS
 }
 
 #[derive(Clone, Default)]
@@ -72,6 +83,13 @@ impl PhysWorld {
         std::mem::take(&mut self.zones.events)
     }
 
+    /// Whether body `object` of reference `form_id` can set off a trap, by the layer its
+    /// own model gives it ([`layer_sets_off_traps`]), whatever a script has made of it
+    /// since. A body this world knows no such layer of can.
+    pub fn sets_off_traps(&self, form_id: u32, object: u16) -> bool {
+        !self.off_traps.contains(&(form_id, object))
+    }
+
     /// Reference `form_id` was built again in place (moved, rescaled): not an arrival.
     pub fn not_arrived(&mut self, form_id: u32) {
         self.zones.events.arrived.remove(&form_id);
@@ -87,7 +105,10 @@ impl PhysWorld {
         let mut crossed = Vec::new();
         for (h, from) in self.before.poses() {
             let Some(body) = self.w.bodies.get(*h).filter(|b| b.is_enabled()) else { continue };
-            let Some(Owner::Ref { form_id, .. }) = Owner::decode(body.user_data) else { continue };
+            let Some(Owner::Ref { form_id, object, .. }) = Owner::decode(body.user_data) else { continue };
+            if !self.sets_off_traps(form_id, object) {
+                continue;
+            }
             let motion = body.position().translation - from.translation;
             for c in body.colliders() {
                 let Some(c) = self.w.colliders.get(*c).filter(|c| c.is_enabled() && !c.is_sensor()) else { continue };
@@ -199,6 +220,37 @@ mod tests {
         assert!(speed > 0.0, "it bounced up again (lowest {lowest})");
         assert!(!inside(&mut w, &over), "clear of the volume at the next look");
         assert!(w.take_zone_events().crossed.contains(&(TRAP, ITEM)));
+    }
+
+    /// Items of layers 4 and 5 (and one not measured) cross a volume, one of layer 10 does
+    /// not. The layer is the model's: a script's later change of it counts for nothing, and
+    /// a body added again goes by its new model.
+    #[test]
+    fn only_items_of_layer_10_cross_no_volume() {
+        let thrown = |layer: u8, script: Option<u8>| {
+            let mut w = PhysWorld::new(PhysParams::default());
+            w.set_zones(vec![wire([1.0, 40.0, 10.0], [30.0, 0.0, 50.0])]);
+            // Built before as the other kind.
+            let other = if layer == 10 { 4 } else { 10 };
+            w.add_ref(&pose(ITEM, [0.0, 0.0, 50.0]), &[CollisionObject { layer: other, ..object([2.0; 3], Motion::Dynamic) }]);
+            w.add_ref(&pose(ITEM, [0.0, 0.0, 50.0]), &[CollisionObject { layer, ..object([2.0; 3], Motion::Dynamic) }]);
+            if let Some(l) = script {
+                assert!(w.set_script_layer(ITEM, 0, l));
+            }
+            w.set_ref_velocity_vec(ITEM, [1500.0, 0.0, 0.0]);
+            for _ in 0..4 {
+                w.step();
+            }
+            assert!(w.ref_center(ITEM).unwrap()[0] > 60.0, "past the wire");
+            let crossed = w.take_zone_events().crossed.contains(&(TRAP, ITEM));
+            assert_eq!(crossed, w.sets_off_traps(ITEM, 0));
+            crossed
+        };
+        for (layer, crosses) in [(4, true), (5, true), (20, true), (10, false)] {
+            assert_eq!(thrown(layer, None), crosses, "layer {layer}");
+        }
+        assert!(!thrown(10, Some(4)) && thrown(4, Some(10)), "the model's layer");
+        assert!(PhysWorld::new(PhysParams::default()).sets_off_traps(ITEM, 0), "an unknown body");
     }
 
     /// An item that was in the volume as it was added did not come into it, whatever it

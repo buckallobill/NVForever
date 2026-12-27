@@ -10,11 +10,12 @@
 use fnv_extender::traits::*;
 use bevy::prelude::*;
 use bevy::tasks::{ComputeTaskPool, ParallelSliceMut};
+use fnv_actor::clip_names::{self, Fit};
 use fnv_actor::locomotion::{choose_with_speed, hurt_move_in, wrap01, Blend, Body, Choice, ClipInfo, Dir, LocomotionSet, Move, Slot, HURT_FOLDER, RATE_MAX, RATE_MIN};
 use fnv_nav::follow::{heading_delta, SPOT_TURN_RATE, SPOT_TURN_START};
 use nvf_assets::actor::{bind_clip, clip_binding, ClipSource, PreparedSkeleton};
 use nvf_assets::anim_play::{BlendPlayer, BoundClip, Layer, PoseMask, MAX_LAYERS};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::sync::Arc;
 
@@ -216,10 +217,10 @@ impl ClipSet {
     }
 
     /// This set with script replacements (kNVSE's SetActorAnimationPath): a file whose
-    /// stem is the standing stance's name of a move (`mtidle.kf` for Idle) takes that
-    /// move [hypothesis: the move by the file's name; observed: `h2hidle.kf`, group
-    /// H2HIdle, did not change Idle]. Paths are under meshes. Also returns how many moves
-    /// were replaced.
+    /// stem is the standing stance's name of a move (`mtidle.kf` for Idle), or that name
+    /// with more after it ([`replacement_files`]), takes that move [hypothesis: the move by
+    /// the file's name; observed: `h2hidle.kf`, group H2HIdle, did not change Idle]. Paths
+    /// are under meshes. Also returns how many moves were replaced.
     pub fn with_replacements(&self, ctx: &mut impl ClipSource, skel: &PreparedSkeleton, paths: &[String]) -> (ClipSet, usize) {
         self.with_replacements_for_stances(ctx, skel, paths, &[STANCE])
     }
@@ -414,22 +415,29 @@ impl ClipSet {
 
 /// The files among `paths` (script replacements, under meshes) that take a move of one of
 /// `stances` in [`ClipSet::with_replacements_for_stances`], with that move, as `meshes\…`
-/// paths: those it reads.
+/// paths: those it reads. In the order they apply, a later one over an earlier: the stack's,
+/// except that beside the last file of a folder for a move those with more in their name than
+/// the move's (`mtForward v2.kf`, #9842) come before one of its name
+/// (`fnv_actor::clip_names::replacement`, in the form of a list so that a file that does not
+/// load leaves the one under it). The game's own longer names of moves are the limping and
+/// toddler clips, which `clip_names` knows [observed: `fnvtool bsa list` of `Fallout - Meshes.bsa`],
+/// so no file list is asked.
 pub fn replacement_files(paths: &[String], stances: &[&str]) -> Vec<(Move, String)> {
-    let stances: Vec<String> = stances.iter().map(|s| s.to_ascii_lowercase()).collect();
-    paths
+    let moves: HashMap<String, Move> = stances.iter().flat_map(|s| Move::ALL.into_iter().map(move |m| (format!("{s}{}", m.group()).to_ascii_lowercase(), m))).collect();
+    let found: Vec<(Move, String, bool, &String)> = paths
         .iter()
-        .filter_map(|p| {
-            let p = p.replace('/', "\\");
-            let stem = p.rsplit('\\').next().unwrap_or("").to_ascii_lowercase();
-            let stem = stem.strip_suffix(".kf").unwrap_or(&stem);
-            let m = Move::ALL.into_iter().find(|m| {
-                let group = m.group().to_ascii_lowercase();
-                stances.iter().any(|stance| stem == format!("{stance}{group}"))
-            })?;
-            Some((m, format!("meshes\\{p}")))
-        })
-        .collect()
+        .filter_map(|p| clip_names::find(p, |n| moves.get(n).copied(), |_| false).map(|(fit, m)| (m, clip_names::folder(p), fit == Fit::Exact, p)))
+        .collect();
+    // Each file at the place of the last one of its folder for the move.
+    let mut order: Vec<usize> = (0..found.len()).collect();
+    order.sort_by_cached_key(|&i| (found.iter().rposition(|f| (f.0, &f.1) == (found[i].0, &found[i].1)), found[i].2));
+    let meshes = |p: &str| {
+        let p = p.replace('/', "\\");
+        let p = p.trim_start_matches('\\');
+        // A script may name the file from `meshes\` on.
+        if p.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("meshes\\")) { p.to_string() } else { format!("meshes\\{p}") }
+    };
+    order.into_iter().map(|i| (found[i].0, meshes(found[i].3))).collect()
 }
 
 /// Apply the in-place policy for the selected move, including script replacements
@@ -2061,6 +2069,49 @@ mod tests {
         (c.tracks, c.held_frames, c.finished_sampled_frames, c.dead_tracks)
     }
 
+    /// An actor (reference 7) killed without a hit, by KillActor or the console, has the
+    /// bones of its death pose's end by the end of that frame, where its ragdoll starts from
+    /// (`ragdoll::start`, in PostUpdate): not those it stood in (#10151). One that is drawn
+    /// dead has them in its first frame.
+    #[test]
+    fn one_killed_without_a_hit_is_in_its_death_pose_before_its_ragdoll_starts() {
+        use nvf_play::script::ScriptState;
+        let dead = |app: &mut App| {
+            let mut s = app.world_mut().resource_mut::<ScriptState>();
+            s.rt.as_mut().unwrap().game.extra.entry(fnv_sim::FormId(7)).or_default().dead = true;
+        };
+        for drawn_dead in [false, true] {
+            let mut app = App::new();
+            app.init_resource::<Time>().init_resource::<ActorAnimCost>()
+                .init_resource::<crate::ragdoll::Ragdolls>()
+                .insert_resource(ScriptState::over_plugins(&[]))
+                .add_message::<nvf_play::combat::ActorHit>()
+                .add_message::<nvf_play::combat::ForcedHitReaction>()
+                .add_message::<nvf_play::dismember::Dismembered>()
+                .add_systems(Update, (walk_test, drive).chain())
+                .add_plugins(crate::deaths::DeathsPlugin);
+            let mut clips = (*set()).clone();
+            clips.death = vec![death_clip(9.0)];
+            let bone = app.world_mut().spawn(Transform::IDENTITY).id();
+            let rig = crate::limbs::ActorRig { reference: 7, base: 8, body: 8, skeleton: String::new(), skel: default(), nodes: vec![bone], base_scale: 1.0 };
+            let player = BlendPlayer::new(vec![bone], Arc::new(vec![Transform::IDENTITY]));
+            if drawn_dead {
+                dead(&mut app);
+            }
+            let actor = app.world_mut().spawn((rig, nvf_play::RefVisual(7), Transform::IDENTITY, GlobalTransform::IDENTITY, Locomotion::new(Arc::new(clips), 0.0), player)).id();
+            let frame = |app: &mut App| {
+                app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(16));
+                app.update();
+                (app.world().get::<Dying>(actor).is_some(), app.world().get::<Transform>(bone).unwrap().translation.x)
+            };
+            if !drawn_dead {
+                assert_eq!(frame(&mut app), (false, 0.0), "alive");
+                dead(&mut app);
+            }
+            assert_eq!(frame(&mut app), (true, 9.0), "drawn dead: {drawn_dead}");
+        }
+    }
+
     #[test]
     fn a_finished_death_pose_is_not_sampled_again() {
         let clip = death_clip(9.0);
@@ -2665,5 +2716,39 @@ mod tests {
         assert_eq!(replaced.clips[&Move::Forward].path, "meshes\\custom\\swimmtforward.kf");
         assert_eq!(replaced.clips[&Move::Idle].path, "meshes\\custom\\swimidle.kf");
         assert!(!replaced.clips.contains_key(&Move::Backward));
+    }
+
+    /// #9842: `mtForward v2.kf` stands for `mtforward.kf`, a limping clip does not; beside it a
+    /// file of the move's own name wins, over another folder's the later one.
+    #[test]
+    fn a_move_takes_a_replacement_with_more_in_its_name() {
+        let paths: Vec<String> = [
+            "x\\mtForward.kf", "x/mtForward v2.kf", "x\\mtBackward_a.kf", "x\\mtBackward_b.KF", "x\\mtLeft_hurt.kf", "x\\mtFastForward_partial.kf", "x\\mtForwardWalk.kf", "x\\mtRight.kf",
+            "y\\mtRight v2.kf",
+        ]
+        .map(String::from)
+        .to_vec();
+        let found = replacement_files(&paths, &[STANCE]);
+        assert_eq!(
+            found,
+            [
+                (Move::Forward, "meshes\\x\\mtForward v2.kf".to_string()),
+                (Move::Forward, "meshes\\x\\mtForward.kf".to_string()),
+                (Move::Backward, "meshes\\x\\mtBackward_a.kf".to_string()),
+                (Move::Backward, "meshes\\x\\mtBackward_b.KF".to_string()),
+                (Move::Right, "meshes\\x\\mtRight.kf".to_string()),
+                (Move::Right, "meshes\\y\\mtRight v2.kf".to_string()),
+            ]
+        );
+        for named in ["Meshes/x/mtForward v2.kf", "\\Meshes\\x\\mtForward v2.kf"] {
+            let found = replacement_files(&[named.to_string()], &[STANCE]);
+            assert_eq!(found, [(Move::Forward, "Meshes\\x\\mtForward v2.kf".to_string())], "named from `meshes\\` on: not put before it twice");
+        }
+        let mut src = MockClips { clips: found.iter().map(|(_, p)| (p.to_ascii_lowercase(), dummy_clip("x"))).collect() };
+        let (set, _) = ClipSet::default().with_replacements(&mut src, &PreparedSkeleton::default(), &paths);
+        assert_eq!(set.clips[&Move::Forward].path, "meshes\\x\\mtForward.kf");
+        assert_eq!(set.clips[&Move::Backward].path, "meshes\\x\\mtBackward_b.KF");
+        assert_eq!(set.clips[&Move::Right].path, "meshes\\y\\mtRight v2.kf");
+        assert_eq!(set.clips.len(), 3);
     }
 }

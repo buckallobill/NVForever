@@ -33,10 +33,17 @@ pub struct HudState {
     pub weapon_due: BTreeMap<FormId, (bool, u64, bool)>,
     /// Draws (true) and holsters for the engine to take.
     pub weapon_asks: Vec<(FormId, bool)>,
+    /// IsWeaponOut changes by script whose body has not caught up: actor -> (out, since
+    /// when). Until it has, its old state changes nothing (`Game::set_weapon_out`).
+    pub weapon_expect: BTreeMap<FormId, (bool, f64)>,
 }
 
 /// Seconds a corner message stays [hypothesis: the queue's pace is not measured].
 pub const CORNER_SECONDS: f64 = 2.0;
+
+/// Seconds a body has to follow a scripted draw or holster before its own word counts
+/// again: longer than putting a weapon away and drawing it takes [design].
+pub const WEAPON_EXPECT_SECONDS: f64 = 5.0;
 
 impl Default for HudState {
     fn default() -> Self {
@@ -51,6 +58,7 @@ impl Default for HudState {
             forced_out: BTreeSet::new(),
             weapon_due: BTreeMap::new(),
             weapon_asks: Vec::new(),
+            weapon_expect: BTreeMap::new(),
         }
     }
 }

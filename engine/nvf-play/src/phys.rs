@@ -386,6 +386,21 @@ pub const REST_TOLERANCE: f32 = 0.5;
 /// make, within a few units; beyond this band an actor stands on something else].
 pub const TERRAIN_STAND_BAND: f32 = 32.0;
 
+/// A downward ray that meets something this close to its start began inside a solid
+/// shape (such a hit is reported at the start itself), game units [design].
+const INSIDE_SOLID: f32 = 0.01;
+
+/// The ground a body can stand on ([`PhysState::standing_ground`]), heights in game units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StandingGround {
+    /// The collision's bare surface.
+    pub bare: f32,
+    /// Where the feet of a character standing there are: its contact shell above it.
+    pub feet: f32,
+    /// Where its body is drawn: the drawn ground.
+    pub drawn: f32,
+}
+
 /// The ground under a point ([`PhysState::ground_drawn`]): the bare collision surface,
 /// the drawn ground and the collision's contact shell.
 struct GroundUnder {
@@ -1182,6 +1197,14 @@ impl PhysState {
     /// characters still stand on dynamic bodies through `ground_drawn` [design, #2149].
     pub fn fixed_ground_drawn(&mut self, at: [f32; 3], down: f32) -> Option<(f32, f32)> {
         self.ground_under(at, down, None, true).map(|g| (g.bare, g.drawn))
+    }
+
+    /// The ground a body can stand on under `at` within `down`, characters (the body's own
+    /// included), hit volumes and corpses left out: `None` too when `at` is inside
+    /// something solid, whose top is then not known.
+    pub fn standing_ground(&mut self, at: [f32; 3], down: f32) -> Option<StandingGround> {
+        let g = self.ground_under(at, down, None, false)?;
+        (g.bare < at[2] - INSIDE_SOLID).then_some(StandingGround { bare: g.bare, feet: g.bare + g.shell.max(0.0), drawn: g.drawn })
     }
 
     fn ground_under(&mut self, at: [f32; 3], down: f32, exclude: Option<fnv_phys::Key>, no_dynamic: bool) -> Option<GroundUnder> {
@@ -2748,7 +2771,7 @@ impl PhysState {
         if !self.ready_at(feet) {
             return false;
         }
-        let Some(hit) = self.ground_below(feet, 48.0, 400.0) else { return false };
+        let Some(hit) = self.ground_below(feet, NPC_GROUND_UP, 400.0) else { return false };
         if npc_snap_refused(feet[2], hit.point[2]) {
             debug!("actor {id:08X}: no character at ({:.0}, {:.0}, {:.0}): the ground under it is {:.0} units down, what it stands on is not in the world", feet[0], feet[1], feet[2], feet[2] - hit.point[2]);
             return false;
@@ -2763,6 +2786,10 @@ impl PhysState {
             .map(|(_, drawn)| drawn);
         let mut ch = self.world.add_character(id, params, start);
         ch.ignore_layers = fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes());
+        if let Some(top) = self.on_what_covers(&ch, feet) {
+            debug!("actor {id:08X}: at ({:.0}, {:.0}, {:.0}) inside what covers the navmesh: stood on top of it at {:.0}, not on the floor under it at {:.0}", feet[0], feet[1], feet[2], top[2], start[2]);
+            self.world.place_character(&mut ch, top);
+        }
         // A stuck actor's move is not swept again every step (`fnv_phys` `Held`, issue #1797).
         ch.hold_when_stuck = true;
         ch.hold_when_idle_static = true;
@@ -2771,6 +2798,37 @@ impl PhysState {
         b.sink = drawn_sink(&b.ch, drawn);
         self.npcs.insert(id, b);
         true
+    }
+
+    /// Where the new character `c` of an actor whose place is `feet` stands instead of on
+    /// the floor found under it: on top of what covers the navmesh there [design, #10131].
+    /// The navmesh runs flat through a pile of rubble, 40 units over the floor and 70 under
+    /// the pile's top [observed: 0x0015FA76 at (-2000, 8055, 7023) in NellisTunnel, `fnvtool
+    /// nav near`, NVForever's log], and an actor moved over it undrawn has its height. The
+    /// ray for its ground then starts inside the pile and finds the floor under it, where
+    /// the actor was shut in; one that walks there stands on top. Only when all of this holds:
+    /// - the floor lies more than a step below the place, so the place is not on that floor
+    ///   (a lower storey's navmesh is, and so is the one under a table);
+    /// - something a person can stand on lies between that ray's start and
+    ///   [`NPC_COVER_UP`] above the place, and does not move;
+    /// - that same thing reaches into the body on the floor;
+    /// - there is room for the body on top of it.
+    fn on_what_covers(&mut self, c: &Character, feet: [f32; 3]) -> Option<[f32; 3]> {
+        use fnv_phys::world::Owner;
+        if feet[2] - c.feet[2] <= c.params.step_height {
+            return None;
+        }
+        let filter = Filter { exclude_layers: c.ignore_layers.union(fnv_phys::layers::character_ignores()).union(fnv_phys::layers::actor_volumes()), no_actors: true, no_dynamic: true, ..Default::default() };
+        let hit = self.ray([feet[0], feet[1], feet[2] + NPC_COVER_UP], [0.0, 0.0, -1.0], NPC_COVER_UP - NPC_GROUND_UP, filter)?;
+        let still = match hit.owner {
+            Owner::Terrain { .. } => true,
+            Owner::Ref { form_id, object, .. } => !self.world.ref_object_keyframed(form_id, object),
+            _ => false,
+        };
+        if !still || hit.normal[2] < c.params.max_slope_deg.to_radians().cos() || !self.world.queries().character_overlap(c, c.feet).contains(&hit.owner) {
+            return None;
+        }
+        self.world.character_spot(c, hit.point).ok()
     }
 
     /// The reference whose keyframed collision (a gate, a force field, not a door:
@@ -2836,10 +2894,18 @@ impl PhysState {
     pub fn npc_beside(&mut self, id: u32, from: [f32; 3], spots: &[[f32; 3]]) -> Option<(usize, [f32; 3])> {
         let spots: Vec<(usize, [f32; 3])> = spots.iter().copied().enumerate().filter(|(_, s)| self.ready_near(*s, NPC_SPOT_MARGIN)).collect();
         let &(_, first) = spots.first()?;
-        self.with_npc_character(id, first, |world, c| {
-            let walked = spots.iter().find_map(|&(i, s)| Some((i, world.character_way(c, from, s).ok()?)));
-            walked.or_else(|| spots.iter().find_map(|&(i, s)| Some((i, world.character_spot(c, s).ok()?))))
-        })
+        self.npc_reach(id, from, &spots.iter().map(|s| s.1).collect::<Vec<_>>())
+            .map(|(i, feet)| (spots[i].0, feet))
+            .or_else(|| self.with_npc_character(id, first, |world, c| spots.iter().find_map(|&(i, s)| Some((i, world.character_spot(c, s).ok()?)))))
+    }
+
+    /// The first of `spots` actor `id`'s body could walk straight to from `from`
+    /// ([`PhysWorld::character_way`]), as [`PhysState::npc_beside`] tries them: its index
+    /// and the feet there. None when it could walk to none of them.
+    pub fn npc_reach(&mut self, id: u32, from: [f32; 3], spots: &[[f32; 3]]) -> Option<(usize, [f32; 3])> {
+        let spots: Vec<(usize, [f32; 3])> = spots.iter().copied().enumerate().filter(|(_, s)| self.ready_near(*s, NPC_SPOT_MARGIN)).collect();
+        let &(_, first) = spots.first()?;
+        self.with_npc_character(id, first, |world, c| spots.iter().find_map(|&(i, s)| Some((i, world.character_way(c, from, s).ok()?))))
     }
 
     /// [`PhysWorld::character_way`] for actor `id`'s character; `Err` with nothing in the way
@@ -3659,6 +3725,15 @@ pub const CLAMP_LIFT: f32 = 2.0;
 /// the JIP page names no limit].
 pub const CLAMP_REACH: f32 = 100_000.0;
 
+/// How far above an actor's place the search for the ground of its character starts, game
+/// units ([`PhysState::add_npc`]).
+const NPC_GROUND_UP: f32 = 48.0;
+
+/// How far above its place the top of what covers the navmesh may lie for an actor to be
+/// stood on it ([`PhysState::on_what_covers`]), game units [design: over the 70 of the
+/// rubble in NellisTunnel, under a person's height, as an upper storey lies higher].
+const NPC_COVER_UP: f32 = 96.0;
+
 /// Why ClampToGround left a reference where it was ([`PhysState::clamp_ground`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClampMiss {
@@ -3672,6 +3747,75 @@ pub enum ClampMiss {
 /// character to be made on it ([`NPC_SNAP_DOWN`]).
 fn npc_snap_refused(feet: f32, ground: f32) -> bool {
     feet - ground > NPC_SNAP_DOWN
+}
+
+/// Where a new character stands on a navmesh place that something covers (#10131): made-up
+/// collision, the place at the origin, the floor under it.
+#[cfg(test)]
+mod npc_cover_tests {
+    use super::cells::{PhysCell, Space};
+    use super::PhysState;
+
+    const CELL: u32 = 0x810;
+    const NPC: u32 = 0x811;
+
+    /// A floor at `floor`.
+    fn on_floor(floor: f32) -> PhysState {
+        let mut p = PhysState { space: Space::Interior(CELL), ..Default::default() };
+        p.cells.insert(PhysCell::Interior(CELL), Default::default());
+        assert!(p.world.add_static_box(0x900, [0.0, 0.0, floor - 10.0], [600.0, 600.0, 10.0]));
+        p
+    }
+
+    /// A pile's shell, open below, from `bottom` to a flat top 100 units across at `top`.
+    fn pile(p: &mut PhysState, bottom: f32, top: f32) {
+        let ring = |h: f32, z: f32| [[-h, -h, z], [h, -h, z], [h, h, z], [-h, h, z]];
+        let v = [ring(120.0, bottom), ring(50.0, top)].concat();
+        let mut t = vec![[4, 5, 6], [4, 6, 7]];
+        for i in 0..4u32 {
+            let j = (i + 1) % 4;
+            t.extend([[i, j, 4 + j], [i, 4 + j, 4 + i]]);
+        }
+        assert!(p.world.add_static_trimesh(0x901, &v, &t));
+    }
+
+    fn stood(p: &mut PhysState) -> f32 {
+        assert!(p.add_npc(NPC, [0.0; 3]));
+        let z = p.npcs[&NPC].ch.feet[2];
+        assert_eq!(p.npcs[&NPC].prev_feet, p.npcs[&NPC].ch.feet, "not drawn sliding there");
+        z
+    }
+
+    #[test]
+    fn an_actor_inside_a_pile_over_the_navmesh_stands_on_top_of_it() {
+        let mut p = on_floor(-40.0);
+        pile(&mut p, -40.0, 70.0);
+        let z = stood(&mut p);
+        assert!((69.0..80.0).contains(&z), "{z}");
+    }
+
+    #[test]
+    fn one_with_no_room_on_top_stays_on_the_floor() {
+        let mut p = on_floor(-40.0);
+        pile(&mut p, -40.0, 70.0);
+        assert!(p.world.add_static_box(0x902, [0.0, 0.0, 130.0], [600.0, 600.0, 10.0]));
+        let z = stood(&mut p);
+        assert!((-41.0..-30.0).contains(&z), "{z}");
+    }
+
+    #[test]
+    fn a_storey_a_table_and_a_floating_place_lift_nobody() {
+        // The storey over it: room below.
+        let mut p = on_floor(-40.0);
+        assert!(p.world.add_static_box(0x901, [0.0, 0.0, 100.0], [600.0, 600.0, 10.0]));
+        assert!(stood(&mut p) < -30.0);
+        // A table over a place on the floor itself.
+        let mut p = on_floor(0.0);
+        assert!(p.world.add_static_box(0x901, [0.0, 0.0, 65.0], [60.0, 60.0, 3.0]));
+        assert!(stood(&mut p) < 10.0);
+        // Nothing over it.
+        assert!(stood(&mut on_floor(-40.0)) < -30.0);
+    }
 }
 
 #[cfg(test)]

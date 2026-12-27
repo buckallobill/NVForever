@@ -17,6 +17,7 @@
 //! player (`player` as the reference hits the player; the difficulty's smoke,
 //! docs/spec-notes/difficulty.md §4) [test aid].
 
+use crate::sim::RefNames as _;
 use crate::activate::HudMessage;
 use crate::combat::{apply_hit, ActorHit, CombatStats, HitFeedback};
 use crate::script::{with_world, ScriptState};

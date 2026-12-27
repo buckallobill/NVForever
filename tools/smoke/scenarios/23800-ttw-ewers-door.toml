@@ -1,0 +1,16 @@
+[[scenario]]
+name = "ttw-ewers-door"
+source = "#9932: at the Ewers' door in Arefu (0x0A01D5FC, script 0x0A05E8B8) the knock calls StartConversation on the player with the talking activator 0x0A05E8B7 as the target; Brailee Ewers answers through it"
+note = "Needs Tale of Two Wastelands' masters in the Data folder (skipped otherwise). MS09 is set to stage 20 by console, the door is activated at 9 s from a spot 100 units in front of it, and the aid that closes script menus answers the box with its first button, the knock. Without the change nothing follows the knock."
+areas = ["dialogue", "scripts"]
+paths = ["crates/fnv-game/src/functions/misc.rs"]
+data_files = ["Fallout3.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1.5", NVF_PLAY_TEST_CONSOLE = "5:setstage MS09 10;setstage MS09 20;5.4:close", NVF_PLAY_TEST_SCRIPT = "9:activate:0x0A01D5FC" }
+args = ["--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--world", "Wasteland", "--pos=-43160,28876,12700", "--play", "--hour", "12", "--no-voice"]
+run_seconds = 30
+timeout = 900
+expect = [
+  { re = 'script: menu 1001 \(message MS09EwersDoorMessage\) answered', label = "the player knocks" },
+  { re = 'dialogue: conversation with BraileeEwersRef started \(topic GREETING\)', label = "she answers through the door" },
+  { re = 'dialogue: BraileeEwersRef offers \d+ choices', label = "and the player can choose an answer" },
+]

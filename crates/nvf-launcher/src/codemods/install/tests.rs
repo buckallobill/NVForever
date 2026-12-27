@@ -786,7 +786,7 @@ fn installing_leaves_the_games_settings_file_alone() {
     let toml = fixture_toml("1.0.0");
     let bytes = fixture_zip(&toml);
     let (release, sums) = fixture_release(&repo, &toml, &bytes);
-    // With no NVForever.ini yet, the game's own first start still makes it.
+    // With no NVForever.ini, none is made by an install (the launcher makes it at its start).
     for initial in [None, Some("[Game]\nFirstStart=1\n")] {
         let home = Home::new();
         if let Some(ini) = initial {
@@ -1262,4 +1262,75 @@ fn a_largest_index_fits_the_saved_catalog_cap_when_escaped() {
     let mut quotes = format!("\"{}\"", "\\\"".repeat((MAX_METADATA as usize - 2) / 2)).into_bytes();
     quotes.truncate(MAX_METADATA as usize);
     save_catalog(&home.0, &other, &quotes, "2026-12-01").unwrap();
+}
+
+#[test]
+fn saved_extras_roundtrip_remove_and_cleanup_with_repo() {
+    let home = Home::new();
+    let other = third("Other/Catalog");
+    add_repo(&home.0, other.clone()).unwrap();
+    assert!(read_saved_extras(&home.0, &other).is_none());
+    let body = br#"{"schema_version":1,"repo":"Other/Catalog","mods":{}}"#;
+    save_extras(&home.0, &other, body).unwrap();
+    assert_eq!(
+        read_saved_extras(&home.0, &third("other/catalog")).as_deref(),
+        Some(body.as_slice())
+    );
+    remove_extras(&home.0, &other);
+    assert!(read_saved_extras(&home.0, &other).is_none());
+
+    save_extras(&home.0, &other, body).unwrap();
+    remove_repo(&home.0, &other).unwrap();
+    assert!(read_saved_extras(&home.0, &other).is_none());
+}
+
+#[test]
+fn picture_cache_verifies_self_heals_prunes_and_sweeps_tmps() {
+    let home = Home::new();
+    // Sweep does not create .codemod-browser/pictures when absent.
+    sweep_stale_picture_tmps(&home.0);
+    assert!(!home.0.root.join(BROWSER).exists());
+
+    let data = b"fake-png-bytes-1234";
+    let sha = sha256_hex(data);
+    write_cached_picture(&home.0, &sha, data);
+    assert_eq!(
+        read_cached_picture(&home.0, &sha, data.len() as u64).as_deref(),
+        Some(data.as_slice())
+    );
+    // Wrong size triggers self-heal removal.
+    assert!(read_cached_picture(&home.0, &sha, data.len() as u64 + 1).is_none());
+    assert!(!picture_path(&home.0, &sha).unwrap().exists());
+
+    // Corrupt bytes trigger self-heal removal.
+    write_cached_picture(&home.0, &sha, data);
+    let path = picture_path(&home.0, &sha).unwrap();
+    fs::write(&path, b"corrupted-bytes-123").unwrap();
+    assert!(read_cached_picture(&home.0, &sha, data.len() as u64).is_none());
+    assert!(!path.exists());
+
+    // Pruning enforces file-count and total-byte budgets on <64-hex>.img only.
+    let dir = home.0.root.join(BROWSER).join(PICTURES_DIR);
+    let keep_other = dir.join("not-a-hash.img");
+    fs::write(&keep_other, b"ignore me").unwrap();
+    let mut hashes = Vec::new();
+    for i in 0u8..4 {
+        let payload = vec![i; 64];
+        let h = sha256_hex(&payload);
+        write_cached_picture(&home.0, &h, &payload);
+        hashes.push(h);
+    }
+    prune_picture_cache(&dir, 2, 1024);
+    let remaining: usize = hashes
+        .iter()
+        .filter(|h| picture_path(&home.0, h).unwrap().exists())
+        .count();
+    assert_eq!(remaining, 2);
+    assert!(keep_other.exists());
+
+    // Fresh .tmp is kept by sweep_stale_picture_tmps.
+    let fresh_tmp = dir.join(".codemod-fresh.tmp");
+    fs::write(&fresh_tmp, b"in progress").unwrap();
+    sweep_stale_picture_tmps(&home.0);
+    assert!(fresh_tmp.exists());
 }

@@ -151,8 +151,8 @@ fn owner_json(o: &Owner) -> Value {
 /// (`fnv_collide::nif::collision_objects`) from the game's archives and loose files.
 /// fnv-phys itself never reads NIF blocks (docs/design/layer4.md §7).
 pub(crate) struct Meshes {
-    vfs: fnv_vfs::Vfs,
-    schema: fnv_nif::Schema,
+    pub(crate) vfs: fnv_vfs::Vfs,
+    pub(crate) schema: fnv_nif::Schema,
     cache: BTreeMap<String, Result<Arc<Vec<CollisionObject>>, String>>,
     /// Water volumes (Water-layer phantoms) of the models read, by path.
     water: BTreeMap<String, Arc<Vec<CollisionObject>>>,
@@ -164,6 +164,12 @@ pub(crate) struct Meshes {
 impl Meshes {
     /// `None` when no NIF schema is given and none sits next to the ESM schema.
     pub(crate) fn open(data_dir: &Path, esm_schema: &Path, nif_schema: Option<&Path>) -> anyhow::Result<Option<Meshes>> {
+        Meshes::open_for(data_dir, esm_schema, nif_schema, &fnv_vfs::DEFAULT_PLUGINS)
+    }
+
+    /// [`Meshes::open`] with the archives of `plugins`, in load order, as the game mounts
+    /// them: Tale of Two Wastelands' models lie in its plugins' own.
+    pub(crate) fn open_for<S: AsRef<str>>(data_dir: &Path, esm_schema: &Path, nif_schema: Option<&Path>, plugins: &[S]) -> anyhow::Result<Option<Meshes>> {
         let dir: PathBuf = match nif_schema {
             Some(d) => d.to_path_buf(),
             None => match esm_schema.parent().map(|p| p.join("nif")).filter(|d| d.is_dir()) {
@@ -173,10 +179,10 @@ impl Meshes {
         };
         let schema = fnv_nif::Schema::load_dir(&dir).with_context(|| dir.display().to_string())?;
         // Under `--mo2-profile` the mods' archives and loose meshes count too (TTW's
-        // Megaton lives in a mod's BSA); otherwise the base game's own archives.
+        // Megaton lives in a mod's BSA); otherwise the archives of `plugins`.
         let vfs = match crate::mo2_args::vfs(data_dir)? {
             Some(v) => v,
-            None => fnv_vfs::Vfs::open_default(data_dir).with_context(|| data_dir.display().to_string())?,
+            None => fnv_vfs::Vfs::open_for_plugins(data_dir, plugins).with_context(|| data_dir.display().to_string())?,
         };
         Ok(Some(Meshes { vfs, schema, cache: BTreeMap::new(), water: BTreeMap::new(), anims: BTreeMap::new() }))
     }

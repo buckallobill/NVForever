@@ -140,10 +140,8 @@ pub fn cast_immediate_on_self(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value
 /// and the gambler hat's enchantment (Perception 6 to 5)].
 ///
 /// An addiction (a spell of type Addiction) goes as RemoveSpell takes it, out of the spell
-/// list too, so its withdrawal does not come back [hypothesis: Tale of Two Wastelands'
-/// doctors cure with nothing but a Dispel of each addiction in a form list (observed in
-/// its script's source, #9321), so the original must end one; observer check
-/// 9321-dispel-an-addiction]. Other permanent effects stay [hypothesis].
+/// list too, so its withdrawal does not come back [observed: aid-items.md §5.4, #9321].
+/// Other permanent effects stay [hypothesis].
 pub fn dispel(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let s = a.form(0)?;

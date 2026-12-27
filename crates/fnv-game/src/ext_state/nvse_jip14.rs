@@ -104,16 +104,93 @@ pub struct Jip14State {
     pub extra_camera_session: Arc<()>,
 }
 
+/// The scripts' changes to magic items' effect lists ([`Game::take_effect_edits`]), each
+/// map as `Game` keeps it.
+#[derive(Debug, Default)]
+pub(crate) struct EffectEdits {
+    added: BTreeMap<FormId, (Vec<EffectItem>, Vec<EffectItem>)>,
+    added_traits: BTreeMap<(FormId, bool, usize), [f64; 3]>,
+    removed: BTreeMap<FormId, BTreeSet<usize>>,
+    traits: std::collections::HashMap<(FormId, usize, usize), f64>,
+    bases: std::collections::HashMap<(FormId, usize), FormId>,
+}
+
 impl<'a> Game<'a> {
+    /// The effect list edits of the loaded plugins' magic items, for the session: they
+    /// outlast a load as a `SetObjectEffect` does (`Session`), so what a script sets once
+    /// per game start stays [hypothesis: session-scoped base-form edits are not
+    /// save-baked]. Clones, and edits that name a form made at run time, end with the game.
+    pub(crate) fn take_effect_edits(&mut self) -> EffectEdits {
+        let sigs = &self.data.sigs;
+        let kept = |f: &FormId| sigs.contains_key(f);
+        let mut added = std::mem::take(&mut self.other.jip14.added_effects);
+        added.retain(|f, (front, back)| kept(f) && front.iter().chain(back.iter()).all(|e| kept(&e.effect)));
+        let mut added_traits = std::mem::take(&mut self.other.jip14.added_effect_traits);
+        added_traits.retain(|(f, ..), _| added.contains_key(f));
+        let mut removed = std::mem::take(&mut self.other.jip11.removed_effects);
+        removed.retain(|f, _| kept(f));
+        let mut traits = std::mem::take(&mut self.effect_overrides);
+        traits.retain(|(f, ..), _| kept(f));
+        let mut bases = std::mem::take(&mut self.gaps.effect_bases);
+        bases.retain(|(f, _), base| kept(f) && kept(base));
+        EffectEdits { added, added_traits, removed, traits, bases }
+    }
+
+    pub(crate) fn put_effect_edits(&mut self, edits: EffectEdits) {
+        self.other.jip14.added_effects = edits.added;
+        self.other.jip14.added_effect_traits = edits.added_traits;
+        self.other.jip11.removed_effects = edits.removed;
+        self.effect_overrides = edits.traits;
+        self.gaps.effect_bases = edits.bases;
+    }
+
+    /// The record's effects of a magic item at their own places, with the magnitude, area
+    /// and duration of SetNthEffectTraitNumeric and the base effect of SetNthEffectBase
+    /// (#9747); an entry RemoveNthEffect took is still here. Borrows the record's when no
+    /// script changed them.
+    fn own_effects(&self, item: FormId) -> std::borrow::Cow<'a, [EffectItem]> {
+        let data: &'a crate::data::GameData = self.data;
+        let own = data.effect_items.get(&self.unclone(item)).map(Vec::as_slice).unwrap_or(&[]);
+        let (traits, bases) = (&self.effect_overrides, &self.gaps.effect_bases);
+        let changed = |i: usize| bases.contains_key(&(item, i)) || (0..3).any(|t| traits.contains_key(&(item, i, t)));
+        if (traits.is_empty() && bases.is_empty()) || !(0..own.len()).any(changed) {
+            return std::borrow::Cow::Borrowed(own);
+        }
+        let mut out = own.to_vec();
+        for (i, e) in out.iter_mut().enumerate() {
+            // A value below 0 counts as 0, as AddNewEffect's entries keep it [design]; the
+            // getter gives it back as set.
+            for (t, to) in [&mut e.magnitude, &mut e.area, &mut e.duration].into_iter().enumerate() {
+                if let Some(v) = traits.get(&(item, i, t)) {
+                    *to = v.max(0.0) as u32;
+                }
+            }
+            if let Some(&base) = bases.get(&(item, i)).filter(|b| **b != e.effect) {
+                // The entry's actor value is its old base effect's: the new one's counts, as
+                // for AddNewEffect's entries [design].
+                e.effect = base;
+                e.actor_value = None;
+            }
+        }
+        std::borrow::Cow::Owned(out)
+    }
+
+    /// Whether a script changed a magic item's effects: an entry's traits or base effect,
+    /// one added or one removed.
+    pub fn effects_edited(&self, item: FormId) -> bool {
+        self.other.jip14.added_effects.contains_key(&item)
+            || self.other.jip11.removed_effects.contains_key(&item)
+            || matches!(self.own_effects(item), std::borrow::Cow::Owned(_))
+    }
+
     /// A magic item's effects as scripts list them: AddNewEffect's at the top, newest
     /// first, the record's RemoveNthEffect left, AddNewEffect's appended. Every
     /// Nth-effect function indexes this list (`EffectSlot`, #2016).
     pub fn effect_list(&self, item: FormId) -> std::borrow::Cow<'a, [EffectItem]> {
-        let data: &'a crate::data::GameData = self.data;
-        let own = data.effect_items.get(&self.unclone(item)).map(Vec::as_slice).unwrap_or(&[]);
+        let own = self.own_effects(item);
         let added = self.other.jip14.added_effects.get(&item);
         if added.is_none() && !self.other.jip11.removed_effects.contains_key(&item) {
-            return std::borrow::Cow::Borrowed(own);
+            return own;
         }
         let kept = self.effect_indices(item).into_iter().map(|i| own[i].clone());
         match added {
@@ -126,10 +203,9 @@ impl<'a> Game<'a> {
     /// active effects keep a record index), then AddNewEffect's [decision: the order the
     /// effects take hold in is not the list's].
     pub fn applied_effects(&self, item: FormId) -> std::borrow::Cow<'a, [EffectItem]> {
-        let data: &'a crate::data::GameData = self.data;
-        let own = data.effect_items.get(&self.unclone(item)).map(Vec::as_slice).unwrap_or(&[]);
+        let own = self.own_effects(item);
         match self.other.jip14.added_effects.get(&item) {
-            None => std::borrow::Cow::Borrowed(own),
+            None => own,
             Some((front, back)) => std::borrow::Cow::Owned(own.iter().chain(front.iter().rev()).chain(back).cloned().collect()),
         }
     }

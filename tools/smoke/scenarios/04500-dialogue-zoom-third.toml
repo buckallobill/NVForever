@@ -3,7 +3,7 @@ name = "dialogue-zoom-third"
 source = "docs/design/dialogue-play.md §8.8: from third person the original ends in the same close-up with no player body, the camera having travelled from behind the player, and returns (observed, dialogue-play.md §8.5)"
 note = "As dialogue-zoom with the view in third person from 6 s. The crosshair's line says which view the camera is in. Shots: third_settled.png has no body, third_after.png has it again"
 areas = ["dialogue", "camera"]
-paths = ["engine/nvf-play/src/dialogue_zoom.rs", "engine/nvf-play/src/control.rs", "engine/nvf-play/src/player.rs"]
+paths = ["engine/nvf-play/src/dialogue_zoom.rs", "engine/nvf-play/src/control.rs", "engine/nvf-base/src/locks.rs", "engine/nvf-play/src/player.rs", "engine/nvf-base/src/player.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONTROL = "6:view", NVF_PLAY_TEST_TALK = "11:GSChetRef=", NVF_PLAY_TEST_TALK_DELAY = "4", NVF_PLAY_TEST_SHOTS = "14:third_settled.png,38:third_after.png" }
 args = ["--cell", "GSGeneralStore", "--play", "--no-voice", "--no-messages", "--size", "1280x720", "--fov", "75"]
 run_seconds = 40

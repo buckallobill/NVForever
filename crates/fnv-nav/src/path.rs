@@ -392,7 +392,7 @@ impl NavGraph {
         if p.through_closed {
             return Some(n);
         }
-        if p.large && self.tris[n as usize].has(tri_flags::NO_LARGE_CREATURES) {
+        if p.large && self.closed_to_large(n) {
             return None;
         }
         if !p.water && self.tris[n as usize].has(tri_flags::WATER) {
@@ -551,15 +551,7 @@ impl NavGraph {
     pub fn doors_closing(&self, from: Place, to: Place, p: &PathParams) -> Option<Vec<u32>> {
         // A Minimal Use door closes no way: a path takes one when it has to.
         let p = &PathParams { through_minimal_use: true, ..p.clone() };
-        let all = PathParams {
-            open_locked: true,
-            through_minimal_use: true,
-            opens_doors: true,
-            refused_doors: Vec::new(),
-            open_doors: self.in_place.keys().copied().collect(),
-            ..p.clone()
-        };
-        let path = self.find_path(from, to, &all).ok()?;
+        let path = self.way_with_doors_open(from, to, p)?;
         let mut out: Vec<u32> = Vec::new();
         for l in &path.legs {
             for s in &l.door_stops {
@@ -581,6 +573,117 @@ impl NavGraph {
             }
         }
         Some(out)
+    }
+
+    /// The way there would be with every door open: locked ones, those that open in place,
+    /// those whose script refused the actor; not doors that are not in the world.
+    fn way_with_doors_open(&self, from: Place, to: Place, p: &PathParams) -> Option<Path> {
+        let all = PathParams {
+            open_locked: true,
+            through_minimal_use: true,
+            opens_doors: true,
+            refused_doors: Vec::new(),
+            open_doors: self.in_place.keys().copied().collect(),
+            ..p.clone()
+        };
+        self.find_path(from, to, &all).ok()
+    }
+
+    /// For a way `p` finds none of: how far towards `to` an actor at `from` can go (#10114)
+    /// [design]. In front of the first closed door of the way there would be with every
+    /// door open; else, where the ground itself has a gap (a navmesh switched off, say),
+    /// the dry ground it can walk to that is nearest the place, or nearest a load door that
+    /// leads on to the place, the door fewest doors from it first. `None`: nowhere nearer is
+    /// known. By straight lines and the walkable areas, so the way to it is still to be
+    /// looked for. One pass over the doors and one space's triangles: not for every frame.
+    pub fn towards(&self, from: Place, to: Place, p: &PathParams) -> Option<Place> {
+        if let Some(path) = self.way_with_doors_open(from, to, p) {
+            if let Some(door) = self.before_a_closed_door(&path, p) {
+                return Some(door);
+            }
+        }
+        let found = self.ground_towards(from, to, p)?;
+        // The areas know nothing of the doors that open in place: a closed one may stand
+        // before that ground too.
+        if self.find_path(from, found, p).is_ok() {
+            return Some(found);
+        }
+        self.way_with_doors_open(from, found, p).and_then(|path| self.before_a_closed_door(&path, p)).or(Some(found))
+    }
+
+    /// In front of the first door on `path` that `p` keeps closed: where the path stops to
+    /// open it, or, when that lies among the triangles the door closes, the last point
+    /// before them.
+    fn before_a_closed_door(&self, path: &Path, p: &PathParams) -> Option<Place> {
+        let (leg, at) = path.legs.iter().find_map(|l| {
+            let stop = l.door_stops.iter().find(|s| !self.in_place_door_open(s.door, p)).map(|s| s.point);
+            let end = || l.door.filter(|d| !self.door_open(d, p)).map(|_| l.points.len() - 1);
+            stop.or_else(end).map(|at| (l, at))
+        })?;
+        let stop = Place { space: leg.space, pos: leg.points[at] };
+        let start = Place { space: path.legs[0].space, pos: path.legs[0].points[0] };
+        if self.find_path(start, stop, p).is_ok() {
+            return Some(stop);
+        }
+        for k in (0..at).rev() {
+            let (a, b) = (leg.points[k], leg.points[k + 1]);
+            let steps = (dist(a, b) / 16.0).ceil().max(1.0) as usize;
+            for i in (0..steps).rev() {
+                let q = lerp(a, b, i as f32 / steps as f32);
+                if self.locate(leg.space, q, 64.0).is_some_and(|t| self.door_tri_open(t, p)) {
+                    return Some(Place { space: leg.space, pos: q });
+                }
+            }
+        }
+        None
+    }
+
+    /// The ground of [`NavGraph::towards`] for a way with a gap, by areas and load doors.
+    fn ground_towards(&self, from: Place, to: Place, p: &PathParams) -> Option<Place> {
+        let (start, _) = self.nearest(from.space, from.pos, SNAP_RADIUS)?;
+        let mut within = HashSet::from([self.area[start as usize]]);
+        let mut queue = vec![self.area[start as usize]];
+        while let Some(area) = queue.pop() {
+            for &(f, i) in self.area_doors.get(&area).map_or(&[][..], Vec::as_slice) {
+                let d = &self.doors[&f][i];
+                let next = self.area[d.to as usize];
+                if next != NONE && self.door_open(d, p) && within.insert(next) {
+                    queue.push(next);
+                }
+            }
+        }
+        let nearest = |at: Place| {
+            let tris = self.area_triangles.get(&at.space)?;
+            let dry = tris.iter().copied().filter(|&t| within.contains(&self.area[t as usize]) && !self.tris[t as usize].has(tri_flags::WATER));
+            let best = dry.map(|t| self.centre(t)).min_by(|a, b| dist(*a, at.pos).total_cmp(&dist(*b, at.pos)))?;
+            Some(Place { space: at.space, pos: best })
+        };
+        if let Some(found) = nearest(to) {
+            return Some(found);
+        }
+        // Back from the place through the doors that lead to it, locked ones too, to a space
+        // the actor can be in.
+        let (goal, _) = self.nearest(to.space, to.pos, SNAP_RADIUS)?;
+        let mut seen = HashSet::from([self.area[goal as usize]]);
+        let mut back = std::collections::VecDeque::from([self.area[goal as usize]]);
+        // Spaces with no ground of the actor's in them are looked through once.
+        let mut without = HashSet::from([to.space]);
+        while let Some(area) = back.pop_front() {
+            for &(f, _) in self.incoming_doors_by_area.get(&area).map_or(&[][..], Vec::as_slice) {
+                let Some(space) = self.space_of_tri(f) else { continue };
+                if !without.contains(&space) {
+                    match nearest(Place { space, pos: self.centre(f) }) {
+                        Some(found) => return Some(found),
+                        None => without.insert(space),
+                    };
+                }
+                let a = self.area[f as usize];
+                if a != NONE && seen.insert(a) {
+                    back.push_back(a);
+                }
+            }
+        }
+        None
     }
 
     /// Eligible outgoing doors for areas that can reach `goal`. Traverse the directed
@@ -1479,6 +1582,34 @@ impl NavGraph {
         // be on that surface. A b far above or below is on another level stacked over
         // this one (a catwalk over a floor): not walkable straight.
         self.on_level(cur, b).then_some(cur)
+    }
+
+    /// How far, seen from above, `at` on triangle `t` is from the nearest edge a path of `p`
+    /// may not cross (the outline, a switched-off or cut triangle, a closed door), at most
+    /// `within`: the room a body standing there has as far as the navmesh knows. Only the
+    /// surface joined to `t` counts, so a floor above or below does not [design, #9931].
+    pub fn room_at(&self, t: u32, at: [f32; 3], within: f32, p: &PathParams) -> f32 {
+        let mut room = within;
+        let mut seen = std::collections::HashSet::from([t]);
+        let mut todo = vec![t];
+        while let Some(t) = todo.pop() {
+            let c = self.corners(t);
+            for e in 0..3 {
+                let off = seg_seg_dist2d(at, at, c[e], c[(e + 1) % 3]);
+                if off >= room {
+                    continue;
+                }
+                match self.passable(t, e, p) {
+                    None => room = off,
+                    Some(n) => {
+                        if seen.insert(n) {
+                            todo.push(n);
+                        }
+                    }
+                }
+            }
+        }
+        room
     }
 
     /// The surface walk of [`NavGraph::walkable_line`]: the triangle under `b`'s spot
