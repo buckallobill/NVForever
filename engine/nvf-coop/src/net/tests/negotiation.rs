@@ -168,6 +168,29 @@ fn mixed_builds_share_state_and_negotiate_optional_chat() {
     }
 }
 
+/// A build with Listen to Conversation and one without it play together, whichever hosts, and
+/// a lobby with both kinds tells them apart (#5218).
+#[test]
+fn a_game_without_listen_to_conversation_joins_and_goes_without_it() {
+    for host_has in [true, false] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let (mut new, mut old) = (guest(&hub, 2), guest(&hub, 3));
+        old.offer.without_feature(features::LISTEN);
+        if !host_has {
+            host.offer.without_feature(features::LISTEN);
+        }
+        let welcomed = |events: &[Event]| events.iter().any(|e| matches!(e, Event::Welcomed(_)));
+        run(&mut [&mut host, &mut new, &mut old], &mut Instant::now(), Duration::from_millis(10), |seen| seen[1..].iter().all(|s| welcomed(s)));
+        let [new_id, old_id] = [&new, &old].map(|g| g.id().expect("let in"));
+        assert_eq!(host.supports_peer(0, LISTEN_FEATURE), host_has);
+        assert_eq!(host.supports_peer(new_id, LISTEN_FEATURE), host_has);
+        assert_eq!(new.supports_peer(0, LISTEN_FEATURE), host_has);
+        assert!(!host.supports_peer(old_id, LISTEN_FEATURE));
+        assert!(!old.supports_peer(0, LISTEN_FEATURE));
+    }
+}
+
 /// A power attack of the host's NPC reaches the guest that agreed to the lane and not the one
 /// that did not; both hear the pose that counts it. A guest's own swing goes through the host
 /// to the others, and never back to it.
