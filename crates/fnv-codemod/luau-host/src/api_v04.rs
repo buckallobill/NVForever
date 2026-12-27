@@ -252,6 +252,12 @@ fn install_radio_audio(lua: &Lua, nvf: &Table) -> Result<()> {
         })?,
     )?;
     m.set(
+        "take_tune",
+        lua.create_function(|lua, h: f64| {
+            map_bool(lua, radio_audio::take_tune(parse_u64_arg(h, "handle")?))
+        })?,
+    )?;
+    m.set(
         "queue_radio_dj_line",
         lua.create_function(
             |lua, (station, asset, subtitle, interrupt): (f64, String, Option<String>, Option<bool>)| {

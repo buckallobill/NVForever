@@ -86,6 +86,8 @@ Tags follow the charter: **[documented]** and **[observed]** cite their source;
 ### WIT Surface (`radio-audio`)
 - `register-radio-station(spec) -> result<u64, error>`
 - `unregister-radio-station(handle) -> result<bool, error>`
+- `take-tune(handle) -> result<bool, error>` consumes one pending local Pip-Boy
+  pick. A single flag lives on the owned station and clears on session start.
 - `queue-radio-dj-line(station, asset, subtitle, interrupt) -> result<_, error>`
 - `set-music-stems(spec) -> result<u64, error>`
 - `update-music-stem-weights(handle, weights, crossfade-ms) -> result<_, error>`

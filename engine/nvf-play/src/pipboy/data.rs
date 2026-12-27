@@ -885,6 +885,7 @@ pub struct Game<'w> {
     location: Option<Res<'w, Location>>,
     player: Option<Res<'w, Player>>,
     radio: Option<ResMut<'w, Radio>>,
+    p4b: Option<Res<'w, crate::codemod_p4b::Phase4bBridge>>,
     places: Option<Res<'w, RadioPlaces>>,
     phys: Option<ResMut<'w, crate::phys::PhysState>>,
     holotape: Option<ResMut<'w, crate::holotape::Holotape>>,
@@ -2467,11 +2468,11 @@ fn use_row(st: &mut DataState, tab: usize, i: usize, l: &Lists, game: &mut Game)
             let Some((base, name)) = l.stations.get(i) else { return };
             if let Some(radio) = game.radio.as_deref_mut() {
                 if let Some(cm_handle) = radio.find_codemod_station_by_id(*base) {
-                    if l.playing == Some(*base) {
-                        radio.tune_codemod_station(None);
+                    let playing = l.playing == Some(*base);
+                    radio.toggle_codemod_row(cm_handle, playing, game.p4b.as_deref());
+                    if playing {
                         info!("pipboy data: codemod radio off");
                     } else {
-                        radio.tune_codemod_station(Some(cm_handle));
                         if let Some(rt) = game.script.as_mut().and_then(|s| s.rt.as_mut()) {
                             rt.game.radio.pipboy.on = false;
                         }

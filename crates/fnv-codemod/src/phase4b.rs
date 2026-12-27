@@ -556,6 +556,11 @@ pub trait Phase4bHost: Send + Sync {
         None
     }
 
+    /// Consume a local Pip-Boy pick. Hosts without a local player have no picks.
+    fn take_tune(&self, _owner: &OwnerScope, _token: HandleToken) -> bool {
+        false
+    }
+
     fn get_vats_part_hp(&self, _owner: &OwnerScope, _token: HandleToken) -> Option<f32> {
         None
     }

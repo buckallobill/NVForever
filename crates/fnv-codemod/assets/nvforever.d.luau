@@ -2263,6 +2263,8 @@ declare nvf: {
     radio_audio: {
         register_radio_station: (spec: RadioStationSpec) -> (number?, HostError?),
         unregister_radio_station: (handle: number) -> (boolean?, HostError?),
+        -- True once per pending local Pip-Boy selection. Multiple picks coalesce.
+        take_tune: (handle: number) -> (boolean?, HostError?),
         queue_radio_dj_line: (station: number, asset: string, subtitle: string?, interrupt: boolean?) -> (boolean?, HostError?),
         set_music_stems: (spec: MusicStemsSpec) -> (number?, HostError?),
         update_music_stem_weights: (handle: number, weights: { [string]: number }, crossfade_ms: number?) -> (boolean?, HostError?),

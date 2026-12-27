@@ -1681,6 +1681,23 @@ impl Radio {
             .then_some(handle)
     }
 
+    /// Only an explicit local row selection can leave a pick for the station owner.
+    pub(crate) fn toggle_codemod_row(
+        &mut self,
+        handle: fnv_codemod::owned_handles::HandleToken,
+        playing: bool,
+        bridge: Option<&crate::codemod_p4b::Phase4bBridge>,
+    ) {
+        if playing {
+            self.tune_codemod_station(None);
+            return;
+        }
+        self.tune_codemod_station(Some(handle));
+        if let Some(bridge) = bridge {
+            bridge.note_radio_pick(handle);
+        }
+    }
+
     /// Tune the Pip-Boy to a Zero-ESP Code Mods 0.4 radio station (or `None` to untune).
     pub fn tune_codemod_station(
         &mut self,

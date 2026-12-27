@@ -25,7 +25,7 @@ checks.
 
 | Capability token | WIT interface (`nvforever:api@0.4.0`) | Purpose |
 | --- | --- | --- |
-| `audio.radio` | `radio-audio` | Zero-ESP Pip-Boy radio stations, DJ queues, and adaptive multi-stem music |
+| `audio.radio` | `radio-audio` | Zero-ESP Pip-Boy radio stations, local picks for owned stations, DJ queues, and adaptive multi-stem music |
 | `ui.menus` *(0.3+)* | `balance-game` | A balance ring the player steers (`ui_menus.balance_start`) |
 | `render.material` *(0.3+)* | `surface` | Layers, wiping and marks on a mod's own rigs, meshes and vehicles |
 | `net.sync` *(0.3+)* | `coop-players` | Other players' actors and the friendly-fire setting |
@@ -136,6 +136,15 @@ are Wasm-only.
   position, radius, and static falloff), unregister with
   `unregister-radio-station`, and queue up to `32` DJ lines per station with
   `queue-radio-dj-line`.
+- With `audio.radio`, call `nvf.radio_audio.take_tune(handle)` (WIT `take-tune`)
+  for your own registered station. It returns `true` once if the local player
+  selected its Pip-Boy row, then `false` until the next pick. Picks survive
+  paused ticks and coalesce per station. Turning the row off leaves any earlier
+  pick pending. Reception, track changes and other players never set the flag.
+  Unregistering, retiring the mod or loading a save discards it. The flag is
+  never saved or replicated. A stale or foreign handle returns `nil, HostError`
+  with code `not-found`. Missing permission returns `nil, HostError` with code
+  `denied`.
 - Drive phase-locked adaptive music with `set-music-stems` (up to `8` stem
   sets per mod, `1..=8` stems per set), smooth `update-music-stem-weights`
   (`crossfade-ms <= 30_000`), and `clear-music-stems`.
