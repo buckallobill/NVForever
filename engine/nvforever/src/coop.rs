@@ -1034,6 +1034,11 @@ const NPC_FIGHT_EASE: f32 = 0.25;
 /// drift later than they came, whatever rate the host sends at; [`NPC_FIGHT_DELAY`] is two
 /// rounds, so a spaced state is still blended to].
 const NPC_SPACING: f32 = 0.75;
+/// Estimate the send rate over the newest eight states, even when the drawing
+/// still needs older ones. Bound a burst by a full delay at minimum spacing
+/// plus the states either side of the draw time [design, guest-npc-gait.md].
+const NPC_RATE_SAMPLES: usize = 8;
+const NPC_HISTORY: usize = (NPC_DELAY_MAX * nvf_coop::repl::FIGHT_HZ / NPC_SPACING) as usize + 2;
 /// The host goes on sending an NPC it stopped drawing this long (seconds), from where its
 /// AI has it, longer than a guest's [`NPC_FORGET`] would keep it ([`share_npcs`]).
 const NPC_LINGER: f32 = 5.0;
@@ -1133,8 +1138,9 @@ impl NpcTrack {
     /// The time between its states as they came (seconds; [`NPC_DELAY`]'s round when
     /// fewer than two).
     fn spacing(&self) -> f32 {
-        match (self.samples.front(), self.samples.back()) {
-            (Some((a, _)), Some((b, _))) if self.samples.len() > 1 => (b - a) / (self.samples.len() - 1) as f32,
+        let n = self.samples.len().min(NPC_RATE_SAMPLES);
+        match (self.samples.get(self.samples.len() - n), self.samples.back()) {
+            (Some((a, _)), Some((b, _))) if n > 1 => (b - a) / (n - 1) as f32,
             _ => 1.0 / net::NPC_HZ as f32,
         }
     }
@@ -1145,12 +1151,32 @@ impl NpcTrack {
     /// was put 48-56 units on in one frame again and again [observed: buckallobill, in game, FNV 1.4.0.525].
     fn heard(&mut self, now: f32, n: NpcState) {
         self.first_heard.get_or_insert(now);
-        let at = self.samples.back().map_or(now, |&(last, _)| now.max(last + NPC_SPACING / nvf_coop::repl::FIGHT_HZ));
+        // [design] Space a late batch back from receipt. A future stamp would
+        // delay the stop, hide a real gap and extend the track's lifetime.
+        let step = NPC_SPACING / nvf_coop::repl::FIGHT_HZ;
+        let mut limit = now - step;
+        for (at, _) in self.samples.iter_mut().rev() {
+            if *at <= limit {
+                break;
+            }
+            *at = limit;
+            limit -= step;
+        }
         self.acts.counted(n.attacks, now);
-        self.samples.push_back((at, n));
-        while self.samples.len() > 8 {
+        self.samples.push_back((now, n));
+        // Coming near, eight poses at 20 Hz can span less than the delay
+        // still easing down. Without the earlier end of the interval the
+        // copy stands between packets and moves for just one frame (#9588).
+        while self.samples.len() > NPC_RATE_SAMPLES && (self.samples[1].0 <= now - self.delay || self.samples.len() > NPC_HISTORY) {
             self.samples.pop_front();
         }
+    }
+
+    /// [design] Neither end of the drawn interval reports a walk. After
+    /// the last pose, keep the last interval for any remaining catch-up.
+    fn idle_span(&self, t: f32) -> bool {
+        let end = self.samples.partition_point(|(at, _)| *at < t).min(self.samples.len().saturating_sub(1));
+        end > 0 && !self.samples[end - 1].1.has(npc_flag::MOVING) && !self.samples[end].1.has(npc_flag::MOVING)
     }
 
     /// Where to draw it at `t`: feet and heading blended between the states either side.
@@ -4090,6 +4116,11 @@ fn undrawn_companion_sneak_flag(game: Option<&fnv_game::game::Game<'_>>, referen
     }
 }
 
+/// [design] Without a host rig the guest still needs the host's stance.
+fn simulated_sneak(game: Option<&fnv_game::Game>, r: u32, dead: bool) -> u8 {
+    if !dead && game.is_some_and(|g| g.sneaks(FormId(r))) { npc_flag::SNEAKING } else { 0 }
+}
+
 /// A host's NPCs as it draws them, for the guests (module notes).
 #[allow(clippy::type_complexity)]
 fn share_npcs(
@@ -4342,6 +4373,7 @@ fn share_npcs(
             let level = actor_world.as_deref().map_or(fnv_sim::zones::LevelAt::plain(0), |w| w.level(r));
             let mut flags = if walking { npc_flag::MOVING } else { 0 };
             flags |= undrawn_companion_sneak_flag(game, r);
+            flags |= simulated_sneak(game, r, dead);
             flags |= if dead { npc_flag::DEAD } else { 0 };
             flags |= if knocked(r) { npc_flag::KNOCKED } else { 0 };
             flags |= if fighters.weapon(r).is_some() && fighters.pitch(r).is_some() { npc_flag::AIMING } else { 0 };
@@ -4409,7 +4441,7 @@ fn share_npcs(
                 feet,
                 heading,
                 pitch: 0.0,
-                flags: flags | undrawn_companion_sneak_flag(game, r),
+                flags: flags | undrawn_companion_sneak_flag(game, r) | simulated_sneak(game, r, dead),
                 weapon: 0,
                 attacks: coop.npc_attacks.get(&r).map_or(0, |n| n.attacks as u8),
                 blocks: 0,
@@ -4895,6 +4927,7 @@ fn follow_npcs(
         }
         if let Some(mut lo) = lo {
             lo.set_sneaking(s.has(npc_flag::SNEAKING));
+            lo.remote_idle_span = t.idle_span(now - t.delay);
             // The host's NPC sets off when its samples say so, with no warning here: its
             // walk starts at once, fading from a standing fade, as a creature's does
             // (Vulpes at Nipton slid at 69 units/s on Idle as his walk-up
@@ -7737,6 +7770,20 @@ mod tests {
     }
 
     #[test]
+    fn guest_npc_keeps_forced_crouch_without_a_host_rig() {
+        let mut g = bare_game();
+        let r = FormId(EDE);
+        assert_eq!(simulated_sneak(Some(&g), r.0, false), 0);
+        g.extra.entry(r).or_default().force_sneak = true;
+        let flags = npc_flag::MOVING | simulated_sneak(Some(&g), r.0, false);
+        let state = ede_state([0.0; 3], flags);
+        assert!(state.has(npc_flag::MOVING) && state.has(npc_flag::SNEAKING));
+        assert_eq!(simulated_sneak(Some(&g), r.0, true), 0);
+        g.extra.entry(r).or_default().force_sneak = false;
+        assert_eq!(simulated_sneak(Some(&g), r.0, false), 0);
+    }
+
+    #[test]
     fn guest_npc_walks_into_a_stop_even_when_the_new_pose_says_idle() {
         let mut track = NpcTrack::default();
         track.heard(0.0, ede_state([0.0; 3], npc_flag::MOVING));
@@ -7745,6 +7792,19 @@ mod tests {
         assert!(!pose.moving);
         assert!(pose.walks(distance, 0.05));
         assert!(!pose.walks(0.0, 0.05));
+    }
+
+    #[test]
+    fn guest_npc_push_differs_from_a_walk_into_a_stop() {
+        let mut track = NpcTrack::default();
+        for (i, flags) in [0, 0, npc_flag::MOVING, 0].into_iter().enumerate() {
+            track.heard(i as f32 * 0.1, ede_state([i as f32 * 1.75, 0.0, 0.0], flags));
+        }
+        let (pose, step) = guest_step(&track, 0.075);
+        assert!(pose.walks(step, 0.05));
+        assert!(track.idle_span(0.075));
+        assert!(!track.idle_span(0.15));
+        assert!(!track.idle_span(0.25));
     }
 
     #[test]
@@ -8064,6 +8124,77 @@ mod tests {
         assert!(ok.samples.iter().enumerate().all(|(k, s)| (s.0 - k as f32 * 0.1).abs() < 1e-6));
     }
 
+    #[test]
+    fn guest_npc_burst_ends_at_receipt_and_does_not_hide_a_pause() {
+        let mut track = NpcTrack { delay: NPC_DELAY_MAX, ..Default::default() };
+        for i in 0..40 {
+            let flags = if i == 39 { 0 } else { npc_flag::MOVING };
+            track.heard(10.0, ede_state([i as f32 * 3.0, 0.0, 0.0], flags));
+        }
+        assert!(track.samples.len() <= NPC_HISTORY);
+        assert!(track.samples.front().unwrap().0 <= 10.0 - track.delay);
+        assert_eq!(track.samples.back().unwrap().0, 10.0);
+        assert!(track.spacing() > 0.0);
+        let end = track.pose(10.0, 400.0).unwrap();
+        assert_eq!(end.0[0], 117.0);
+        assert!(!end.2);
+        assert_eq!(track.pose(10.5, 400.0), Some(end));
+        let resume = 10.0 + NPC_GAP + 0.1;
+        assert!(resume - track.samples.back().unwrap().0 > NPC_GAP);
+    }
+
+    /// #9588: the guest turns towards a walker as it comes within 1400 units
+    /// (3 Hz to 20 Hz). The guest draws five frames per near pose.
+    /// A step only on packet frames never gets past the start of the walk fade.
+    #[test]
+    fn guest_npc_keeps_walking_as_the_guest_comes_near() {
+        let mut track = NpcTrack::default();
+        let dt = 0.01;
+        let mut last = 0.0;
+        for frame in 0..=400 {
+            let now = frame as f32 * dt;
+            let interval = if frame <= 280 { 35 } else { 5 };
+            if frame % interval == 0 {
+                track.heard(now, ede_state([60.0 * now, 10.0, 0.0], npc_flag::MOVING));
+            }
+            track.delay = eased_npc_delay(track.delay, track.spacing(), dt, false);
+            let (feet, heading, moving) = track.pose(now - track.delay, 400.0).unwrap();
+            if frame > 280 {
+                let pose = RemotePose { feet, heading, moving, furniture: None, space: 7, in_air: false };
+                let step = feet[0] - last;
+                assert!(pose.walks(step, dt) && step < 1.0, "step {step} at {now}, delay {}", track.delay);
+            }
+            if frame == 315 {
+                assert!((track.spacing() - 0.05).abs() < 1e-5);
+            }
+            last = feet[0];
+        }
+    }
+
+    /// The same change of rate without a change of distance. A quiet NPC's
+    /// unchanged poses come a second apart until it starts walking nearby.
+    #[test]
+    fn guest_npc_starts_once_after_standing_through_keepalives() {
+        let mut track = NpcTrack::default();
+        let dt = 0.01;
+        let mut last = 0.0;
+        for frame in 0..=400 {
+            let now = frame as f32 * dt;
+            if frame <= 300 && frame % 100 == 0 {
+                track.heard(now, ede_state([0.0, 10.0, 0.0], 0));
+            } else if frame > 300 && frame % 5 == 0 {
+                track.heard(now, ede_state([60.0 * (now - 3.0), 10.0, 0.0], npc_flag::MOVING));
+            }
+            track.delay = eased_npc_delay(track.delay, track.spacing(), dt, false);
+            let x = track.pose(now - track.delay, 400.0).unwrap().0[0];
+            if last > 0.0 {
+                assert!(x > last, "stopped again at {now}");
+            }
+            last = x;
+        }
+        assert!(last > 20.0);
+    }
+
     /// An NPC running about 430 units/s far from the guest, its poses sent at 3 Hz
     /// (every 6 or 7 ticks of 0.05 s): drawn frame by frame, it runs on every frame and
     /// is never held still and put 131-166 units on [observed: buckallobill, in game, FNV 1.4.0.525].
@@ -8077,11 +8208,7 @@ mod tests {
         let mut last: Option<f32> = None;
         while now < 6.0 {
             if now >= next_sent {
-                // As `replication` pushes a pose: stamped when it came.
-                t.samples.push_back((now, state(now * run)));
-                while t.samples.len() > 8 {
-                    t.samples.pop_front();
-                }
+                t.heard(now, state(now * run));
                 ticks += 1;
                 next_sent += if ticks % 2 == 0 { 0.30 } else { 0.35 };
             }
@@ -8112,10 +8239,7 @@ mod tests {
         let mut biggest = 0.0f32;
         while now < 8.0 {
             if now >= next_sent {
-                t.samples.push_back((now, state(now * run)));
-                while t.samples.len() > 8 {
-                    t.samples.pop_front();
-                }
+                t.heard(now, state(now * run));
                 next_sent += if now < 3.0 { 0.1 } else { 0.35 };
             }
             t.delay = eased_delay(t.delay, t.spacing(), 1.0 / 60.0);
