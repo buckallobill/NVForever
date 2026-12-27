@@ -38,9 +38,9 @@
 //!
 //! **Condition and mods [design].** The counts above say nothing of a worn or modded weapon. A
 //! host also says which units of its container are not plain ([`Loot::Groups`], [`Worn`]), after
-//! the counts they are part of, and a guest that has heard so asks for its moves of such items by
-//! group ([`Loot::RequestGroups`]). A game from before this skips the first, so it is never sent
-//! the second, and both go on by count alone.
+//! the counts they are part of. A guest asks for the exact units, plain ones included, once it
+//! has heard Groups or negotiated LOOT_GROUPS for requests before the first snapshot. Older
+//! hosts which do neither still receive count requests.
 //!
 //! Wire: a [`crate::repl::kind::LOOT`] item, a tag byte, then little-endian words; every list
 //! is bounded and a count is never 0. Items only the host sends (`Stock`,
@@ -612,6 +612,8 @@ struct Seen {
     copy_groups: Groups,
     /// Every move asked for and not answered, in order; which units, when it said so.
     asked: VecDeque<(u32, Option<Worn>, i32)>,
+    /// Unanswered moves from earlier visits. Only the player's corrections survive a reopen.
+    prior: VecDeque<(u32, Option<Worn>, i32)>,
     /// The menu is closed: kept until every ask is answered.
     closed: bool,
     /// The host refused this open: keep the guest's local copy intact and read-only.
@@ -622,13 +624,14 @@ struct Seen {
 /// the guest's own copy shows.
 #[derive(Default)]
 pub struct Guest {
+    early_groups: bool,
     seen: BTreeMap<u32, Seen>,
 }
 
 impl Seen {
     /// Whether the host has yet to answer something.
     fn waits(&self) -> bool {
-        !self.pending.is_empty() || self.asked.iter().any(|a| a.1.is_some())
+        !self.asked.is_empty() || !self.prior.is_empty()
     }
 
     /// What the copy should hold of `base`: the host's word plus what this guest asked for
@@ -672,9 +675,19 @@ impl Guest {
         self.seen.iter().filter(|(_, s)| !s.closed).map(|(&r, _)| r)
     }
 
+    /// Whether this link accepts group requests before the first Groups snapshot.
+    pub fn set_early_groups(&mut self, enabled: bool) {
+        self.early_groups = enabled;
+    }
+
     /// The menu of `reference` opened here, its copy holding `copy`: the message to send.
     pub fn open(&mut self, reference: u32, copy: BTreeMap<u32, i32>) -> Loot {
-        self.seen.insert(reference, Seen { copy, ..Seen::default() });
+        let mut next = Seen { copy, ..Seen::default() };
+        if let Some(old) = self.seen.remove(&reference) {
+            next.prior = old.prior;
+            next.prior.extend(old.asked);
+        }
+        self.seen.insert(reference, next);
         Loot::Open { reference }
     }
 
@@ -693,6 +706,7 @@ impl Guest {
     /// Everything forgotten (the session ended, or the host's stream started again).
     pub fn clear(&mut self) {
         self.seen.clear();
+        self.early_groups = false;
     }
 
     /// The copy of `reference` now holds `copy`: what the guest did with it since the last
@@ -704,7 +718,7 @@ impl Guest {
     }
 
     /// As [`Guest::frame`], with the copy by condition and mods too: a host that tells them apart is
-    /// asked for the very units, of every item that is not all plain.
+    /// asked for the very units, even when all the units shown are plain.
     pub fn frame_groups(&mut self, reference: u32, copy: &BTreeMap<u32, i32>, groups: &Groups) -> Vec<Loot> {
         self.ask(reference, copy, Some(groups))
     }
@@ -722,20 +736,16 @@ impl Guest {
             moves
         }
         let Some(s) = self.seen.get_mut(&reference).filter(|s| !s.closed && !s.refused) else { return Vec::new() };
-        let mut uneven = BTreeSet::new();
+        let named = groups.is_some() && (self.early_groups || s.exact);
         let mut exact: Vec<GroupMove> = Vec::new();
         if let Some(groups) = groups {
-            if s.exact {
-                uneven.extend(s.host_groups.keys().chain(s.copy_groups.keys()).chain(groups.keys()).filter(|k| k.1 != Worn::PLAIN).map(|k| k.0));
-                let mut moved = changes(&s.copy_groups, groups);
-                moved.retain(|(k, _)| uneven.contains(&k.0));
+            if named {
+                let moved = changes(&s.copy_groups, groups);
                 exact.extend(steps(moved).into_iter().map(|((base, worn), d)| (base, worn, d)));
             }
             s.copy_groups = groups.clone();
         }
-        let mut moved = changes(&s.copy, copy);
-        moved.retain(|(base, _)| !uneven.contains(base));
-        let moves: Vec<Move> = steps(moved);
+        let moves = if named { Vec::new() } else { steps(changes(&s.copy, copy)) };
         s.copy = copy.clone();
         s.asked.extend(moves.iter().map(|&(base, d)| (base, None, d)));
         s.asked.extend(exact.iter().map(|&(base, worn, d)| (base, Some(worn), d)));
@@ -864,15 +874,30 @@ impl Guest {
                 let Some(s) = self.seen.get_mut(reference) else { return Vec::new() };
                 let mut fixes = Vec::new();
                 for &(base, asked, applied) in moves {
-                    // The host answers in the order it was asked.
-                    let worn = s.asked.iter().position(|a| a.0 == base && a.2 == asked).and_then(|i| s.asked.remove(i)).and_then(|a| a.1);
+                    // The ordered stream answers older visits first. What they came to is the
+                    // player's pockets' business, never the new visit's pending moves.
+                    let previous = !s.prior.is_empty();
+                    let queue = if previous { &mut s.prior } else { &mut s.asked };
+                    let Some(i) = queue.iter().position(|a| a.0 == base && a.2 == asked) else { continue };
+                    let worn = queue.remove(i).and_then(|a| a.1);
+                    if asked != applied {
+                        let delta = asked - applied;
+                        fixes.push(worn.map_or(Fix::Player { base, delta }, |worn| Fix::PlayerGroup { base, worn, delta }));
+                    }
+                    // The new visit's stock is still to come, and has this move in it. One that is
+                    // here already was the older visit's, from before the move.
+                    if previous && s.host.is_none() {
+                        continue;
+                    }
                     if let Some(worn) = worn.filter(|&w| w != Worn::PLAIN) {
                         let n = s.host_groups.entry((base, worn)).or_insert(0);
                         *n = (*n + applied).max(0);
                     }
                     // The guest's pending ask is answered: what the host did is the host's
                     // word now; what it did not is given back from the guest's pockets.
-                    if let Some(p) = s.pending.get_mut(&base) {
+                    // Equal opposite asks have no net entry until the first answer.
+                    if !previous {
+                        let p = s.pending.entry(base).or_default();
                         *p -= asked;
                         if *p == 0 {
                             s.pending.remove(&base);
@@ -884,10 +909,6 @@ impl Guest {
                         if *n == 0 {
                             h.remove(&base);
                         }
-                    }
-                    if asked != applied {
-                        let delta = asked - applied;
-                        fixes.push(worn.map_or(Fix::Player { base, delta }, |worn| Fix::PlayerGroup { base, worn, delta }));
                     }
                 }
                 if s.closed {
@@ -1278,16 +1299,90 @@ mod tests {
         let out = shared.request_groups(&mut host, 1, SAFE, &[(PISTOL, modded, 1)], items);
         assert!(hears(&mut guests, out).is_empty());
         assert_eq!(guests[&2].groups(SAFE), Some(all.clone()));
-        // Plain items go by count, as they always did.
+        // Plain is an exact choice too.
         let mut fewer = all.clone();
         fewer.insert((CAPS, Worn::PLAIN), 4);
-        assert_eq!(guests.get_mut(&1).unwrap().frame_groups(SAFE, &counts(&fewer), &fewer), vec![Loot::Request { reference: SAFE, moves: vec![(CAPS, -5)] }]);
+        assert_eq!(guests.get_mut(&1).unwrap().frame_groups(SAFE, &counts(&fewer), &fewer), vec![Loot::RequestGroups { reference: SAFE, moves: vec![(CAPS, Worn::PLAIN, -5)] }]);
         // The host's own repair changes no count, and is told all the same.
         host.0.remove(&(PISTOL, worn));
         host.0.insert((PISTOL, Worn::new(Some(0.9), 0)), 1);
         let out = shared.sweep(&mut host);
         assert!(out.iter().all(|(_, l)| matches!(l, Loot::Groups { .. })) && out.len() == 2, "{out:?}");
         assert!(shared.sweep(&mut host).is_empty());
+    }
+
+    #[test]
+    fn an_early_or_stale_plain_take_cannot_consume_a_replacement() {
+        let plain = Groups::from([((PISTOL, Worn::PLAIN), 1)]);
+        let replacement = Groups::from([((PISTOL, Worn::new(Some(0.3), 4)), 1)]);
+        for early in [true, false] {
+            let mut g = Guest::default();
+            let mut h = Exact(plain.clone());
+            let mut shared = Shared::default();
+            g.set_early_groups(early);
+            g.open(SAFE, counts(&plain));
+            g.wrote_groups(SAFE, plain.clone());
+            let stock = shared.open(&mut h, 1, SAFE);
+            if !early {
+                for (_, l) in stock { g.hear(&l); }
+            }
+            h.0 = replacement.clone();
+            let requests = g.frame_groups(SAFE, &BTreeMap::new(), &Groups::new());
+            let [Loot::RequestGroups { moves, .. }] = requests.as_slice() else { panic!("{requests:?}") };
+            assert_eq!(moves, &[(PISTOL, Worn::PLAIN, -1)]);
+            let out = shared.request_groups(&mut h, 1, SAFE, moves, items);
+            assert_eq!(result_of(&out, 1), [(PISTOL, -1, 0)]);
+            assert_eq!(h.0, replacement);
+        }
+    }
+
+    #[test]
+    fn opposing_moves_stay_pending_individually_until_answered() {
+        let worn = Worn::new(Some(0.2), 2);
+        let one = Groups::from([((PISTOL, worn), 1)]);
+        let mut g = Guest::default();
+        g.open(SAFE, counts(&one));
+        g.wrote_groups(SAFE, one.clone());
+        g.hear(&Loot::Stock { reference: SAFE, last: true, items: vec![(PISTOL, 1)] });
+        g.hear(&Loot::Groups { reference: SAFE, last: true, items: vec![(PISTOL, worn, 1)] });
+        assert_eq!(g.frame_groups(SAFE, &BTreeMap::new(), &Groups::new()).len(), 1);
+        assert_eq!(g.frame_groups(SAFE, &counts(&one), &one).len(), 1);
+        assert!(g.hear(&Loot::Result { reference: SAFE, moves: vec![(PISTOL, -1, -1)] }).is_empty());
+        assert_eq!(g.groups(SAFE), Some(one.clone()));
+        assert!(g.hear(&Loot::Result { reference: SAFE, moves: vec![(PISTOL, 1, 1)] }).is_empty());
+        assert_eq!(g.groups(SAFE), Some(one));
+    }
+
+    #[test]
+    fn a_late_refusal_names_the_unit_from_the_previous_visit() {
+        let mut g = Guest::default();
+        g.set_early_groups(true);
+        for mods in [1, 2] {
+            let one = Groups::from([((PISTOL, Worn::new(None, mods)), 1)]);
+            g.open(SAFE, counts(&one));
+            g.wrote_groups(SAFE, one);
+            assert_eq!(g.frame_groups(SAFE, &BTreeMap::new(), &Groups::new()).len(), 1);
+            g.close(SAFE);
+        }
+        for mods in [1, 2] {
+            assert_eq!(g.hear(&Loot::Result { reference: SAFE, moves: vec![(PISTOL, -1, 0)] }),
+                [Fix::PlayerGroup { base: PISTOL, worn: Worn::new(None, mods), delta: -1 }]);
+        }
+        assert!(!g.knows(SAFE));
+    }
+
+    /// Take, close and open again before the host's first word: that word is from before the take.
+    #[test]
+    fn a_reopened_view_that_hears_the_older_stock_loses_what_was_taken_since() {
+        let mut g = Guest::default();
+        g.open(SAFE, BTreeMap::from([(PISTOL, 1)]));
+        assert_eq!(g.frame(SAFE, &BTreeMap::new()).len(), 1);
+        g.close(SAFE);
+        g.open(SAFE, BTreeMap::new());
+        let fix = |to| vec![Fix::Container { reference: SAFE, base: PISTOL, to }];
+        assert_eq!(g.hear(&Loot::Stock { reference: SAFE, last: true, items: vec![(PISTOL, 1)] }), fix(1));
+        assert_eq!(g.hear(&Loot::Result { reference: SAFE, moves: vec![(PISTOL, -1, -1)] }), fix(0));
+        assert!(g.hear(&Loot::Stock { reference: SAFE, last: true, items: vec![] }).is_empty());
     }
 
     /// A host from before [`Loot::Groups`]: nothing it does not know is ever sent to it.

@@ -22,6 +22,7 @@ pub(super) const PEER_CHARACTER: u32 = 10037;
 /// The push that threw a player down, for the others' picture of the fall.
 pub(super) const SHOVE: u32 = 10038;
 pub(super) const TRUNK_JOURNAL: u32 = 10039;
+pub(super) const LOOT_GROUPS: u32 = 10041;
 /// The side a knocked-down player lies on, in `Msg::State`, for the others' picture of the get-up.
 pub(super) const GET_UP_SIDE: u32 = 10040;
 const LIMIT: usize = 128;
@@ -65,6 +66,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         GET_UP_SIDE => Some("Get-Up Side"),
         TERMINAL_CHOICE => Some("Guest Terminal Choices"),
         TRUNK_JOURNAL => Some("Shared Trunk Journal"),
+        LOOT_GROUPS => Some("Shared Loot Groups"),
         _ => None,
     }
 }
@@ -216,6 +218,16 @@ impl Offer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_group_requests_need_both_peers() {
+        let new = Offer::default();
+        let mut old = new.clone();
+        old.without(LOOT_GROUPS);
+        assert!(new.select(&new).unwrap().has(LOOT_GROUPS));
+        assert!(!old.select(&new).unwrap().has(LOOT_GROUPS));
+        assert!(!new.select(&old).unwrap().has(LOOT_GROUPS));
+    }
 
     #[test]
     fn trunks_require_two_vehicle_offers_of_the_same_revision() {

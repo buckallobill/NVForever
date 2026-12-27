@@ -503,6 +503,9 @@ fn guest_tick(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, mu
         Mode::Container(rf) if m.steal.is_none() => Some(rf.0),
         _ => None,
     });
+    if current.is_some_and(|r| !st.watching(r)) {
+        st.guest.set_early_groups(link.supports_peer(0, nvf_coop::net::LOOT_GROUPS_FEATURE));
+    }
     for l in guest_reads(st, sim, current) {
         send(link, None, &l);
     }
@@ -911,7 +914,7 @@ mod tests {
                 guest.world.remove_item(FormId(holder), FormId(item), n).unwrap();
             }
             let said = guest_reads(&mut guest_st, &mut guest, None);
-            assert_eq!(said, vec![Loot::Request { reference: holder, moves: vec![(CAPS, -100), (STIMPAK, -2)] }, Loot::Close { reference: holder }], "{holder:#x}: the take, then the close");
+            assert_eq!(said, vec![Loot::RequestGroups { reference: holder, moves: vec![(CAPS, Worn::PLAIN, -100), (STIMPAK, Worn::PLAIN, -2)] }, Loot::Close { reference: holder }], "{holder:#x}: the take, then the close");
             // The host applies all of it and holds nothing more.
             let out = decide(&mut host_st, &mut host, true, said.into_iter().map(|l| (0, l)).collect());
             assert_eq!(results_to(&out, 0), vec![(CAPS, -100, -100), (STIMPAK, -2, -2)], "{holder:#x}");

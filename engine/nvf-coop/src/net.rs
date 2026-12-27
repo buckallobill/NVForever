@@ -130,6 +130,8 @@ pub const FAMILY: u32 = 256;
 pub const CHAT_FEATURE: u32 = features::CHAT;
 /// Optional, per link. Only offered with a vehicle provider.
 pub const TRUNK_FEATURE: u32 = features::TRUNK_JOURNAL;
+/// A guest can name a group before the first stock arrives.
+pub const LOOT_GROUPS_FEATURE: u32 = features::LOOT_GROUPS;
 /// Negotiated optional push that threw a player down (`engine/nvf-coop/features/shove.wire`).
 pub const SHOVE_FEATURE: u32 = features::SHOVE;
 /// Negotiated optional word of which character and which run a guest is
