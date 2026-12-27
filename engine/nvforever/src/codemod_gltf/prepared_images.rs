@@ -6,19 +6,38 @@ use std::ops::{Deref, DerefMut};
 
 pub(crate) struct ParsedImage {
     image: Image,
-    digest: Option<[u8; 32]>,
+    key: Option<PreparedKey>,
+}
+
+struct PreparedKey {
+    role: ImageRoleKey,
+    // Missing, mixed and uniform base-colour uses have distinct meanings.
+    rule: Option<Option<AlphaMode>>,
+    digest: [u8; 32],
 }
 
 impl ParsedImage {
-    pub(super) fn into_parts(self) -> (Image, Option<[u8; 32]>) {
-        (self.image, self.digest)
+    pub(super) fn into_image(self) -> Image {
+        self.image
+    }
+
+    pub(super) fn into_parts(
+        self,
+        role: ImageRoleKey,
+        rule: Option<&Option<AlphaMode>>,
+    ) -> (Image, Option<[u8; 32]>) {
+        // Moving a whole wrapper or editing a material bypasses DerefMut.
+        let digest = self.key
+            .filter(|key| key.role == role && key.rule == rule.copied())
+            .map(|key| key.digest);
+        (self.image, digest)
     }
 }
 
 // An arbitrary replacement has no loader-verified role or reuse key.
 impl From<Image> for ParsedImage {
     fn from(image: Image) -> Self {
-        Self { image, digest: None }
+        Self { image, key: None }
     }
 }
 
@@ -33,7 +52,7 @@ impl Deref for ParsedImage {
 impl DerefMut for ParsedImage {
     fn deref_mut(&mut self) -> &mut Image {
         // Even an in-place edit of one byte in the last mip invalidates reuse.
-        self.digest = None;
+        self.key = None;
         &mut self.image
     }
 }
@@ -49,8 +68,11 @@ pub(super) fn prepare_images(
         collect_base_alpha(roots, &mut rules);
     }
     input.into_iter().map(|(role, image)| {
-        let digest = image_digest(&image, rules.get(&role));
-        (role, ParsedImage { image, digest })
+        let rule = rules.get(&role);
+        let key = image_digest(&image, rule).map(|digest| PreparedKey {
+            role, rule: rule.copied(), digest,
+        });
+        (role, ParsedImage { image, key })
     }).collect()
 }
 

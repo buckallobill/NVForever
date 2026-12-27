@@ -51,6 +51,7 @@ enum CompletedPayload {
 }
 
 struct CompletedAssetJob {
+    bridge: Phase3_1AssetsBridge,
     ticket: u64,
     mod_id: String,
     path: String,
@@ -156,8 +157,20 @@ impl CodemodAssetPrepPool {
         let mut guard = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
         *guard.generations.entry(mod_id.to_owned()).or_default() += 1;
         guard.shells.retain(|(m, _), _| m != mod_id);
-        guard.completed.retain(|job| job.mod_id != mod_id);
+        let mut retired = Vec::new();
+        guard.completed.retain(|job| {
+            if job.mod_id != mod_id {
+                return true;
+            }
+            retired.push((job.bridge.clone(), job.ticket));
+            false
+        });
         self.inner.1.notify_all();
+        drop(guard);
+        for (bridge, ticket) in retired {
+            // Already cancelled or removed tickets are ignored by the bridge.
+            bridge.mark_failed(ticket, FailureReason::Retired);
+        }
     }
 
     fn classify_failure(err: &str) -> FailureReason {
@@ -186,6 +199,18 @@ impl CodemodAssetPrepPool {
         })
     }
 
+    fn read_shell(
+        p2a: &Phase2aBridge,
+        mod_id: &str,
+        shell_asset: &str,
+        limits: &CodeModAssetBudget,
+    ) -> Result<(ParsedGltfAsset, PreparedShellCollision), String> {
+        // An unwinding reader must still publish failure and wake blocking travel.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Self::prepare_gltf_sync(p2a, mod_id, shell_asset, limits).map(with_collision)
+        })).unwrap_or_else(|_| Err("shell prep reader panicked".to_owned()))
+    }
+
     fn spawn_shell_worker(
         &self,
         p2a: Phase2aBridge,
@@ -195,32 +220,12 @@ impl CodemodAssetPrepPool {
         generation: u64,
     ) {
         let pair = Arc::clone(&self.inner);
-        {
-            let mut guard = pair.0.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.generation(&mod_id) != generation {
-                return;
-            }
-            let mod_active = guard.active_workers_by_mod.get(&mod_id).copied().unwrap_or(0);
-            if guard.active_workers_global >= limits.max_global_prep_workers
-                || mod_active >= limits.max_mod_prep_workers
-            {
-                // Leave un-prepared so next staging tick can retry cleanly within worker caps.
-                guard.shells.remove(&(mod_id, shell_asset));
-                return;
-            }
-            guard.active_workers_global += 1;
-            *guard
-                .active_workers_by_mod
-                .entry(mod_id.clone())
-                .or_insert(0) += 1;
-        }
         let mod_id_spawn = mod_id.clone();
         let shell_spawn = shell_asset.clone();
         if let Err(spawn_err) = std::thread::Builder::new()
             .name(format!("nvf-shell-prep-{}", mod_id_spawn))
             .spawn(move || {
-                let res =
-                    Self::prepare_gltf_sync(&p2a, &mod_id_spawn, &shell_spawn, &limits).map(with_collision);
+                let res = Self::read_shell(&p2a, &mod_id_spawn, &shell_spawn, &limits);
                 let mut guard = pair.0.lock().unwrap_or_else(|e| e.into_inner());
                 guard.active_workers_global = guard.active_workers_global.saturating_sub(1);
                 if let Some(cnt) = guard.active_workers_by_mod.get_mut(&mod_id_spawn) {
@@ -273,7 +278,7 @@ impl CodemodAssetPrepPool {
         if let Err(spawn_err) = std::thread::Builder::new()
             .name(format!("nvf-asset-prep-{}", ticket_outer))
             .spawn(move || {
-                let payload_res: Result<CompletedPayload, FailureReason> =
+                let payload_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     if !bridge_for_spawn.is_ticket_active(job.ticket) {
                         Err(FailureReason::Retired)
                     } else {
@@ -346,7 +351,8 @@ impl CodemodAssetPrepPool {
                                 }
                             }
                         }
-                    };
+                    }
+                })).unwrap_or(Err(FailureReason::Internal));
 
                 let mut guard = pair.0.lock().unwrap_or_else(|e| e.into_inner());
                 guard.active_workers_global = guard.active_workers_global.saturating_sub(1);
@@ -364,6 +370,7 @@ impl CodemodAssetPrepPool {
                     return;
                 }
                 guard.completed.push_back(CompletedAssetJob {
+                    bridge: bridge_for_spawn,
                     ticket: job.ticket,
                     mod_id: job.mod_id,
                     path: job.request.path,
@@ -380,6 +387,7 @@ impl CodemodAssetPrepPool {
                     guard.active_workers_by_mod.remove(&mod_id_outer);
                 }
             }
+            drop(guard);
             assets_bridge.mark_failed(ticket_outer, FailureReason::Internal);
         }
     }
@@ -429,6 +437,16 @@ impl WorldShellPrepBackend for ShellPrepAdapter {
                 }
                 None => {
                     if !blocking {
+                        // Reserve before publishing Preparing. A blocking caller must never
+                        // wait for a worker we declined to start.
+                        let active = guard.active_workers_by_mod.get(mod_id).copied().unwrap_or(0);
+                        if guard.active_workers_global >= self.limits.max_global_prep_workers
+                            || active >= self.limits.max_mod_prep_workers
+                        {
+                            return Ok(None);
+                        }
+                        guard.active_workers_global += 1;
+                        *guard.active_workers_by_mod.entry(mod_id.to_owned()).or_default() += 1;
                         guard.shells.insert(key.clone(), ShellPrepStatus::Preparing);
                         drop(guard);
                         self.pool.spawn_shell_worker(
@@ -442,12 +460,13 @@ impl WorldShellPrepBackend for ShellPrepAdapter {
                     }
                     // Synchronous fallback when direct Travel reaches `phys::travel` without pre-staging.
                     let limits = self.limits;
+                    guard.shells.insert(key.clone(), ShellPrepStatus::Preparing);
                     drop(guard);
-                    let result = CodemodAssetPrepPool::prepare_gltf_sync(
-                        &self.p2a, mod_id, shell_asset, &limits,
-                    ).map(with_collision);
+                    let result = CodemodAssetPrepPool::read_shell(&self.p2a, mod_id, shell_asset, &limits);
                     let mut g = self.pool.inner.0.lock().unwrap_or_else(|e| e.into_inner());
-                    return g.finish_shell(key, generation, limits, result);
+                    let finished = g.finish_shell(key, generation, limits, result);
+                    self.pool.inner.1.notify_all();
+                    return finished;
                 }
             }
         }
@@ -457,11 +476,15 @@ impl WorldShellPrepBackend for ShellPrepAdapter {
 /// Bevy plugin running background asset preparation (`C1`) and time-sliced GPU uploads.
 pub struct CodemodAssetPrepPlugin;
 
+#[derive(SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct AssetPrepSet;
+
 impl Plugin for CodemodAssetPrepPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<CodemodAssetPrepPool>().add_systems(
             Update,
             drive_asset_prep_pool
+                .in_set(AssetPrepSet)
                 .after(crate::codemod_devtools::CodemodHotReloadEvictSet)
                 .after(PlaySet::Scripts)
                 // Drain disabled owners before either consumer can keep a finished read.
@@ -712,7 +735,7 @@ mod tests {
             assert_eq!(bridge.take_queued_jobs(1)[0].ticket, ticket);
             assert!(bridge.mark_uploading(ticket, est_bytes as u64));
             pool.inner.0.lock().unwrap().completed.push_back(CompletedAssetJob {
-                ticket, mod_id: owner.mod_id.to_string(), path: path.into(),
+                bridge: bridge.clone(), ticket, mod_id: owner.mod_id.to_string(), path: path.into(),
                 result: Ok(CompletedPayload::Gltf {
                     parsed: ParsedGltfAsset {
                         roots: Vec::new(), images: BTreeMap::new(), skins: Vec::new(), animations: Vec::new(),
@@ -758,7 +781,7 @@ mod tests {
         let est_bytes = parsed.upload_bytes();
         assert!(bridge.mark_uploading(ticket, est_bytes as u64));
         pool.inner.0.lock().unwrap().completed.push_back(CompletedAssetJob {
-            ticket, mod_id: "cars".into(), path: path.into(),
+            bridge: bridge.clone(), ticket, mod_id: "cars".into(), path: path.into(),
             result: Ok(CompletedPayload::Gltf { parsed, legacy_profile: false, est_bytes }),
         });
         let mut app = prep_app(pool, &bridge);
@@ -768,7 +791,7 @@ mod tests {
             let asset = parse();
             let role = asset.roots[0].primitives[0].base_color_image.unwrap();
             let reuse = GltfImageReuse::from_cache(app.world().resource::<CodemodAssetCache>(), "cars", false);
-            let (handles, _) = reuse.upload(asset.images, &mut app.world_mut().resource_mut::<Assets<Image>>());
+            let (handles, _) = reuse.upload(asset.images, &asset.roots, &mut app.world_mut().resource_mut::<Assets<Image>>());
             handles[&role].clone()
         };
         let shared = preview(&mut app);
@@ -808,6 +831,7 @@ mod tests {
                 .add_plugins((
                     crate::register_codemod_asset_consumers,
                     crate::codemod_world_builder::WorldBuilderPlugin,
+                    crate::codemod_ui_menus::CodemodUiMenusPlugin,
                     CodemodAssetPrepPlugin,
                 ))
                 .add_systems(Update, crate::imagespace::update_grade.before(SfxSet));
@@ -826,6 +850,7 @@ mod tests {
                 };
                 assert!(at("drive_asset_prep_pool") < at("drive_vehicles"));
                 assert!(at("drive_asset_prep_pool") < at("drive_vfx"));
+                assert!(at("drive_asset_prep_pool") < at("apply_phase3f_ops_system"));
                 let eviction = at("evict_reloaded_assets");
                 assert!(at("poll_hot_reload_and_actions_system") < eviction);
                 for consumer in [
@@ -915,6 +940,40 @@ mod tests {
     }
 
     #[test]
+    fn no_shell_worker_slot_leaves_no_waiter_state() {
+        let pool = CodemodAssetPrepPool::default();
+        let limits = CodeModAssetBudget::standard();
+        let backend = pool.backend(Phase2aBridge::default(), limits);
+        pool.inner.0.lock().unwrap().active_workers_global = limits.max_global_prep_workers;
+        assert!(backend.prepare_shell("a", "assets/a.glb", false).unwrap().is_none());
+        assert!(pool.inner.0.lock().unwrap().shells.is_empty());
+        // Direct travel can still take the sync path. There is no package root.
+        assert!(backend.prepare_shell("a", "assets/a.glb", true).is_err());
+    }
+
+    #[test]
+    fn evicting_a_completed_upload_finishes_its_active_ticket() {
+        use nvf_play::codemod_p3_1_assets::{AssetRequest, AssetState};
+        use nvf_play::codemods::host_api::modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind};
+        let owner = OwnerScope::new(SessionEpoch(1), "a", InstanceGeneration(1), TierKind::Gameplay);
+        let pool = CodemodAssetPrepPool::default();
+        let bridge = Phase3_1AssetsBridge::new();
+        let ticket = bridge.preload(&owner, AssetRequest {
+            kind: AssetKind::Lip, path: "assets/a.lip".into(),
+        }).unwrap();
+        bridge.take_queued_jobs(1);
+        assert!(bridge.mark_uploading(ticket, 256));
+        pool.inner.0.lock().unwrap().completed.push_back(CompletedAssetJob {
+            bridge: bridge.clone(), ticket, mod_id: "a".into(), path: "assets/a.lip".into(),
+            result: Ok(CompletedPayload::BytesOnly),
+        });
+        pool.evict_mod("a");
+        assert_eq!(bridge.get_status(&owner, ticket).unwrap(), AssetState::Failed(FailureReason::Retired));
+        assert_eq!(bridge.budget_snapshot(&owner).cpu_staging_bytes, 0);
+        assert_eq!(bridge.drain_events().len(), 1);
+    }
+
+    #[test]
     fn an_evicted_shell_read_cannot_replace_a_new_read_at_the_same_path() {
         let pool = CodemodAssetPrepPool::default();
         let key = ("owner".to_owned(), "assets/shell.glb".to_owned());
@@ -962,12 +1021,14 @@ mod tests {
                 },
             );
             g.completed.push_back(CompletedAssetJob {
+                bridge: Phase3_1AssetsBridge::new(),
                 ticket: 1,
                 mod_id: "mod.alpha".into(),
                 path: "assets/a.glb".into(),
                 result: Ok(CompletedPayload::BytesOnly),
             });
             g.completed.push_back(CompletedAssetJob {
+                bridge: Phase3_1AssetsBridge::new(),
                 ticket: 2,
                 mod_id: "mod.beta".into(),
                 path: "assets/b.glb".into(),

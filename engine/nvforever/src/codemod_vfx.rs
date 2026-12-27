@@ -785,8 +785,18 @@ fn retire_vfx_handle(
 fn hold_waiting(actions: Vec<Phase2aAction>, mut waits: impl FnMut(&OwnerScope, &str) -> bool) -> (Vec<Phase2aAction>, Vec<Phase2aAction>) {
     let (mut run, mut held) = (Vec::with_capacity(actions.len()), Vec::new());
     let mut waiting: Vec<(OwnerScope, HandleToken)> = Vec::new();
+    let retired: Vec<_> = actions.iter().filter_map(|action| match action {
+        Phase2aAction::Scope(ScopeEvent::OwnerRetired { owner, .. }) => Some(owner.clone()),
+        _ => None,
+    }).collect();
     for action in actions {
         match &action {
+            // A held spawn comes before its retirement in this batch. Starting
+            // it now would tag an old request with the new cache generation.
+            Phase2aAction::Command(
+                Phase2aCommand::SpawnMeshInstance { owner, .. }
+                | Phase2aCommand::UpdateMeshInstance { owner, .. }
+            ) if retired.contains(owner) => continue,
             Phase2aAction::Command(Phase2aCommand::SpawnMeshInstance { owner, token, spec }) if waits(owner, &spec.asset) => {
                 waiting.push((owner.clone(), *token));
                 held.push(action);
@@ -1819,7 +1829,9 @@ mod tests {
         assert_eq!(held, [spawn(a, "slow.glb"), update(a)]);
         // Released while it waits: forgotten, and the release still runs.
         let release = Phase2aAction::Scope(ScopeEvent::OwnerRetired { owner: owner.clone(), reason: fnv_codemod::RetireReason::Unload, targets: vec![], released: vec![] });
-        let (run, held) = hold_waiting([held, vec![release.clone()]].concat(), |_, _| true);
+        let (run, held) = hold_waiting([held, vec![release.clone()]].concat(), |_, _| {
+            panic!("retired mesh must not restart a read")
+        });
         assert_eq!(run, [release]);
         assert!(held.is_empty());
     }

@@ -128,7 +128,7 @@ struct Reading {
 pub(crate) struct ModelReads {
     reading: Option<Reading>,
     /// What could not be read this way; the ordinary load then says why.
-    failed: BTreeSet<AssetCacheKey>,
+    failed: BTreeMap<AssetCacheKey, u64>,
 }
 
 impl ModelReads {
@@ -140,13 +140,20 @@ impl ModelReads {
             return false;
         }
         let key = AssetCacheKey { mod_id: mod_id.to_owned(), asset_path: asset.to_owned(), legacy_profile: cache.limits.legacy_gltf_import };
-        if cache.entries.contains_key(&key) || self.failed.contains(&key) {
+        let reloads = cache.reloads_of(mod_id);
+        if cache.entries.contains_key(&key) || self.failed.get(&key) == Some(&reloads) {
             return false;
         }
         if self.reading.is_none() {
             let (limits, bridge, read) = (cache.limits, bridge.clone(), key.clone());
-            let job = std::thread::spawn(move || load_mod_gltf(limits, &bridge, &read.mod_id, &read.asset_path, None));
-            self.reading = Some(Reading { reloads: cache.reloads_of(mod_id), key, job });
+            let Ok(job) = std::thread::Builder::new().spawn(move || {
+                load_mod_gltf(limits, &bridge, &read.mod_id, &read.asset_path, None)
+            }) else {
+                // Fall back to the ordinary load just as for a failed read.
+                self.failed.insert(key, reloads);
+                return false;
+            };
+            self.reading = Some(Reading { reloads, key, job });
         }
         true
     }
@@ -180,7 +187,7 @@ impl ModelReads {
         };
         if let Err(e) = kept {
             warn!("codemod[vehicles]: reading {} off the frame failed: {e}", read.key.asset_path);
-            self.failed.insert(read.key);
+            self.failed.insert(read.key, read.reloads);
         }
     }
 }
@@ -698,8 +705,10 @@ pub fn drive_vehicles(
         };
         // A new model waits until it has been read (an old one stays), and one vehicle a frame is placed.
         let late = may_come_late(on_screen, seat == Some(item.token));
+        // A queued model can only be consumed when keep has both asset stores.
+        let can_prepare = late && pbr_materials.is_some() && inverse_bindposes.is_some();
         if needs_spawn && late {
-            needs_spawn = !placed_late && !state.models.waits(asset_cache.as_deref(), bridge2a.as_deref(), &item.mod_id, &item.asset, late);
+            needs_spawn = !placed_late && !state.models.waits(asset_cache.as_deref(), bridge2a.as_deref(), &item.mod_id, &item.asset, can_prepare);
             placed_late |= needs_spawn;
         }
         if needs_spawn {
@@ -868,7 +877,7 @@ pub fn drive_vehicles(
             if let Some(bridge) = bridge2a.as_deref() {
                 for (&token, prop) in item.props.iter() {
                     if !rv.props.contains_key(&token)
-                        && state.models.waits(asset_cache.as_deref(), Some(bridge), &item.mod_id, &prop.asset, late)
+                        && state.models.waits(asset_cache.as_deref(), Some(bridge), &item.mod_id, &prop.asset, can_prepare)
                     {
                         continue;
                     }
@@ -917,7 +926,7 @@ pub fn drive_vehicles(
                         Some(existing) => existing.asset != b_asset || existing.marker != b_marker,
                         None => true,
                     };
-                    if needs_bobble && !state.models.waits(asset_cache.as_deref(), bridge2a.as_deref(), &item.mod_id, b_asset, late) {
+                    if needs_bobble && !state.models.waits(asset_cache.as_deref(), bridge2a.as_deref(), &item.mod_id, b_asset, can_prepare) {
                         if let Some(old) = rv.bobble.take() {
                             commands.entity(old.root).try_despawn();
                         }
@@ -1060,7 +1069,9 @@ mod tests {
                 cache.evict_mod(&key.mod_id);
             }
             release.send(()).unwrap();
+            let start = std::time::Instant::now();
             while !reads.ready() {
+                assert!(start.elapsed() < std::time::Duration::from_secs(10), "reader stalled");
                 std::thread::yield_now();
             }
             reads.keep(

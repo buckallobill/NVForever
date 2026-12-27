@@ -831,7 +831,7 @@ fn spawn_preview_stage(
                 let reuse = cache.map(|c| crate::codemod_gltf::GltfImageReuse::from_cache(
                     c, mod_id, limits.legacy_gltf_import,
                 )).unwrap_or_default();
-                let (uploaded, _) = reuse.upload(asset.images, images);
+                let (uploaded, _) = reuse.upload(asset.images, &asset.roots, images);
                 let root = commands
                     .spawn((
                         Name::new(format!("CodemodUiPreviewModel {mod_id}:{widget_id}")),
@@ -4420,7 +4420,8 @@ impl Plugin for CodemodUiMenusPlugin {
                     .chain()
                     // The press that closes a panel is the panel's alone: the pause menu, which
                     // opens in this set, still finds it open.
-                    .after(nvf_play::PlaySet::Ui),
+                    .after(nvf_play::PlaySet::Ui)
+                    .after(crate::codemod_gltf_prep::AssetPrepSet),
             );
     }
 }

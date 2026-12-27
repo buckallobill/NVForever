@@ -950,7 +950,7 @@ pub fn spawn_parsed_gltf_named_pbr(
     let uploaded: BTreeMap<ImageRoleKey, Handle<Image>> = asset
         .images
         .into_iter()
-        .map(|(key, img)| (key, images.add(img.into_parts().0)))
+        .map(|(key, img)| (key, images.add(img.into_image())))
         .collect();
     let root = commands.spawn((root_transform, visibility)).id();
     let mut named = BTreeMap::new();
@@ -1061,7 +1061,7 @@ pub fn spawn_parsed_gltf_skinned_pbr(
     let uploaded: BTreeMap<ImageRoleKey, Handle<Image>> = asset
         .images
         .into_iter()
-        .map(|(key, img)| (key, images.add(img.into_parts().0)))
+        .map(|(key, img)| (key, images.add(img.into_image())))
         .collect();
     let root = commands.spawn((root_transform, visibility)).id();
 
@@ -1262,12 +1262,17 @@ impl GltfImageReuse {
     pub(crate) fn upload(
         mut self,
         input: BTreeMap<ImageRoleKey, ParsedImage>,
+        roots: &[ParsedGltfNode],
         images: &mut Assets<Image>,
     ) -> GltfUploads {
         let mut uploaded = BTreeMap::new();
         let mut digests = BTreeMap::new();
+        let mut rules = BTreeMap::new();
+        if !input.is_empty() {
+            collect_base_alpha(roots, &mut rules);
+        }
         for (role, prepared) in input {
-            let (image, digest) = prepared.into_parts();
+            let (image, digest) = prepared.into_parts(role, rules.get(&role));
             let Some(digest) = digest else {
                 uploaded.insert(role, images.add(image));
                 continue;
@@ -1319,7 +1324,7 @@ fn upload_parsed_to_cache_entry(
     // Read before the images and meshes move out of the asset.
     let bounds = rest_bounds(&asset);
     let rest = crate::surface_draw::rest::matrices(&asset, &key.asset_path);
-    let (uploaded, image_digests) = reuse.upload(asset.images, images);
+    let (uploaded, image_digests) = reuse.upload(asset.images, &asset.roots, images);
 
     fn convert_node(
         node: ParsedGltfNode,
@@ -4695,7 +4700,7 @@ pub(crate) mod tests {
         let worker = std::thread::spawn(move || read(false)).join().unwrap();
         let sync = read(true);
         let role = worker.roots[0].primitives[0].base_color_image.unwrap();
-        let (image, digest) = worker.images.into_iter().next().unwrap().1.into_parts();
+        let (image, digest) = worker.images.into_iter().next().unwrap().1.into_parts(role, Some(&Some(AlphaMode::Opaque)));
         // The original opaque base-color key, including the 1x1 mip.
         let mut expected = blake3::Hasher::new();
         expected.update(&[1]);
@@ -4705,7 +4710,7 @@ pub(crate) mod tests {
         expected.update(image.data.as_deref().unwrap());
         assert_eq!(digest, Some(*expected.finalize().as_bytes()));
         let mut images = Assets::<Image>::default();
-        let (_, keys) = GltfImageReuse::default().upload(sync.images, &mut images);
+        let (_, keys) = GltfImageReuse::default().upload(sync.images, &sync.roots, &mut images);
         assert_eq!(keys.get(&role), digest.as_ref());
     }
 
@@ -4716,7 +4721,7 @@ pub(crate) mod tests {
         let original = read();
         let role = original.roots[0].primitives[0].base_color_image.unwrap();
         let mut images = Assets::<Image>::default();
-        let (handles, keys) = GltfImageReuse::default().upload(original.images, &mut images);
+        let (handles, keys) = GltfImageReuse::default().upload(original.images, &original.roots, &mut images);
         let mut reuse = GltfImageReuse::default();
         reuse.handles.insert((ImageRoleKey { image_idx: 0, ..role }, keys[&role]), handles[&role].clone());
 
@@ -4726,11 +4731,33 @@ pub(crate) mod tests {
         assert_eq!(pixels.len(), 20);
         pixels[19] = 17;
         assert_eq!(edited.upload_bytes(), charge);
-        let (changed, exported) = reuse.upload(edited.images, &mut images);
+        let (changed, exported) = reuse.upload(edited.images, &edited.roots, &mut images);
         assert_ne!(changed[&role], handles[&role]);
         assert!(exported.is_empty());
         assert_eq!(images.get(&changed[&role]).unwrap().data.as_ref().unwrap()[19], 17);
         assert_eq!(images.get(&handles[&role]).unwrap().data.as_ref().unwrap()[19], 255);
+    }
+
+    #[test]
+    fn moving_a_prepared_image_or_changing_alpha_disables_reuse() {
+        let glb = textured_glb(false);
+        let read = || parse_gltf_bytes(&glb, true, "assets", None, &|_, _| Err("none".into())).unwrap();
+        let mut images = Assets::<Image>::default();
+        let mut asset = read();
+        let role = asset.roots[0].primitives[0].base_color_image.unwrap();
+        asset.roots[0].primitives[0].material.alpha_mode = AlphaMode::Blend;
+        let (_, mixed) = GltfImageReuse::default().upload(asset.images, &asset.roots, &mut images);
+        assert!(mixed.is_empty());
+
+        let mut asset = read();
+        let moved = asset.images.remove(&role).unwrap();
+        let other = ImageRoleKey { sampler: GltfSamplerKey { wrap_u: 33071, ..role.sampler }, ..role };
+        for prim in &mut asset.roots[0].primitives {
+            prim.base_color_image = Some(other);
+        }
+        asset.images.insert(other, moved);
+        let (_, keys) = GltfImageReuse::default().upload(asset.images, &asset.roots, &mut images);
+        assert!(keys.is_empty());
     }
 
     #[test]
@@ -5349,7 +5376,7 @@ pub(crate) mod tests {
             false, role.mip_kind, sampler,
         ).unwrap();
         let input = prepare_images(BTreeMap::from([(role, pixels(3, sampler))]), &[]);
-        let (handles, digests) = GltfImageReuse::default().upload(input, &mut images);
+        let (handles, digests) = GltfImageReuse::default().upload(input, &[], &mut images);
         let original = handles[&role].clone();
         cache_asset(&mut cache, "owner", "part.glb", 20).unwrap();
         let entry = cache.entries.values_mut().next().unwrap();
@@ -5359,7 +5386,7 @@ pub(crate) mod tests {
         let changed = ImageRoleKey { image_idx: 10, ..role };
         let wrapped = ImageRoleKey { sampler: GltfSamplerKey { wrap_u: 33071, ..sampler }, ..role };
         let input = BTreeMap::from([(other, pixels(3, sampler)), (changed, pixels(4, sampler)), (wrapped, pixels(3, wrapped.sampler))]);
-        let (next, _) = GltfImageReuse::from_cache(&cache, "owner", false).upload(prepare_images(input, &[]), &mut images);
+        let (next, _) = GltfImageReuse::from_cache(&cache, "owner", false).upload(prepare_images(input, &[]), &[], &mut images);
         assert_eq!(next[&other], original);
         assert_ne!(next[&changed], original);
         assert_ne!(next[&wrapped], original);
@@ -5389,7 +5416,7 @@ pub(crate) mod tests {
             (normal, pixels(normal, 2, 2)), (other_mip, changed),
             (wide, pixels(wide, 4, 1)), (tall, pixels(tall, 1, 4)),
         ]);
-        let (out, _) = GltfImageReuse::default().upload(prepare_images(input, &[]), &mut images);
+        let (out, _) = GltfImageReuse::default().upload(prepare_images(input, &[]), &[], &mut images);
         assert_ne!(out[&role], out[&color]);
         assert_ne!(out[&role], out[&normal]);
         assert_ne!(out[&role], out[&other_mip]);
@@ -5417,7 +5444,7 @@ pub(crate) mod tests {
             ).unwrap();
             let reuse = GltfImageReuse::from_cache(&cache, "a", false);
             let input = prepare_images(BTreeMap::from([(role, image)]), &roots);
-            let (handles, digests) = reuse.upload(input, &mut images);
+            let (handles, digests) = reuse.upload(input, &roots, &mut images);
             let handle = handles[&role].clone();
             cache_asset(&mut cache, "a", name, 4).unwrap();
             let key = AssetCacheKey { mod_id: "a".into(), asset_path: name.into(), legacy_profile: false };
