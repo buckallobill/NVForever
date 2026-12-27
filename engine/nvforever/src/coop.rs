@@ -619,6 +619,15 @@ pub(crate) struct Coop {
     /// A guest's: the host ended the lobby (told, or gone too long), not yet acted on
     /// ([`leave::guest_leaves`]).
     ended: bool,
+    /// Players whose game started again, for the staked matches (`social::pump` takes them;
+    /// `nvf_play::coop_tables::Tables::new_run`).
+    new_runs: Vec<u8>,
+    /// Vacated seats whose next occupant has no stake in the last match.
+    vacant_seats: HashSet<u8>,
+    /// How often each player's game started again (a guest: the host's own, as it found it).
+    restarts: BTreeMap<u8, u8>,
+    /// The host: guests whose stream started again, to be told every player's restart again.
+    told_again: Vec<u8>,
     /// A guest's way out while it autosaves ([`leave`]).
     leaving: leave::Leaving,
     /// A guest's way out is done (autosaved, the link stopped) and the main menu is on its
@@ -753,6 +762,10 @@ impl Coop {
             sent_npcs: HashMap::new(),
             repl_hud: None,
             ended: false,
+            new_runs: Vec::new(),
+            vacant_seats: HashSet::new(),
+            restarts: BTreeMap::new(),
+            told_again: Vec::new(),
             leaving: Default::default(),
             parting: false,
             scene: Default::default(),
@@ -1615,6 +1628,10 @@ impl Coop {
     /// The other players are gone from this game: every body of theirs is taken away on
     /// the next frame, and their aims with them ([`draw`]).
     fn forget_peers(&mut self) {
+        self.vacant_seats.clear();
+        self.new_runs.clear();
+        self.restarts.clear();
+        self.told_again.clear();
         for (id, p) in std::mem::take(&mut self.peers) {
             self.repl.forget_checkpoint_guest(id);
             self.strays.extend(p.references(id));
@@ -1630,6 +1647,17 @@ fn guest_started_over(e: &Event, is_host: bool) -> Option<u8> {
     match *e {
         Event::Joined { id, .. } | Event::Left(id) | Event::Restarted { id } if is_host && id != 0 => Some(id),
         _ => None,
+    }
+}
+
+fn seat_replaced(vacant: &mut HashSet<u8>, event: &Event) -> bool {
+    match *event {
+        Event::Left(id) => {
+            vacant.insert(id);
+            false
+        }
+        Event::Joined { id, .. } => vacant.remove(&id),
+        _ => false,
     }
 }
 
@@ -3014,6 +3042,9 @@ fn take_events(
         if let Some(id) = guest_started_over(&e, is_host) {
             forget_player(&coop.social_open, id);
             coop.repl.forget_checkpoint_guest(id);
+            if seat_replaced(&mut coop.vacant_seats, &e) {
+                coop.new_runs.push(id);
+            }
         }
         match e {
             Event::Welcomed(id) => {
@@ -3047,14 +3078,23 @@ fn take_events(
             Event::JoinRejected(err) => {
                 refusal = Some(err);
             }
+            // A guest's restart (`guest_started_over` forgot its sessions above): its new run
+            // is in no match (`social::pump` tells every game).
             Event::Restarted { id } => {
                 coop.restart_peer(id, &mut fighters);
+                coop.new_runs.push(id);
                 // The same player in its slot, so no "joined": split screen's player 2 after a
                 // pick or a load, a guest whose game started again (#10062).
                 if is_host {
                     let name = coop.peers.get(&id).map_or_else(|| label(id, ""), |p| label(id, &p.name));
                     info!("co-op: {name} came back: its game started again, the same player");
                 }
+            }
+            // The host crashed and hosts again: its new run is in no match either.
+            Event::HostNewRun => {
+                info!("co-op: the host's game started again");
+                coop.restart_peer(0, &mut fighters);
+                coop.new_runs.push(0);
             }
             Event::Joined { id, name } => {
                 let p = coop.peers.entry(id).or_default();
@@ -3174,8 +3214,10 @@ fn take_events(
                 }
             }
             Event::HostLost | Event::HostRestarting | Event::HostBack | Event::HostGone => {
+                // The host's new run is in no match either.
                 if matches!(e, Event::HostRestarting) {
                     coop.restart_peer(0, &mut fighters);
+                    coop.new_runs.push(0);
                 }
                 if let Some(n) = coop.host_event(&e) {
                     notes.push(n);
@@ -3544,6 +3586,7 @@ fn take_events(
                     coop.codemod.rel_resets.push(*id);
                     // A guest's game started again in its slot: its place waits (places.rs).
                     if is_host {
+                        coop.told_again.push(*id);
                         coop.progress.places.started_again(*id);
                     }
                 }
@@ -6238,6 +6281,30 @@ fn state_line(id: u8, s: &PlayerState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_guest_in_a_new_lobby_replaces_nobody() {
+        let mut coop = Coop::new(String::new());
+        seat_replaced(&mut coop.vacant_seats, &Event::Left(2));
+        coop.new_runs.push(2);
+        coop.restarts.insert(2, 1);
+        coop.told_again.push(1);
+        coop.forget_peers();
+        assert!(!seat_replaced(&mut coop.vacant_seats, &Event::Joined { id: 2, name: String::new() }));
+        assert!(coop.new_runs.is_empty() && coop.restarts.is_empty() && coop.told_again.is_empty());
+    }
+
+    #[test]
+    fn a_reused_slot_ends_its_old_match_once() {
+        let mut vacant = HashSet::new();
+        let joined = Event::Joined { id: 2, name: String::new() };
+        assert!(!seat_replaced(&mut vacant, &joined));
+        assert!(!seat_replaced(&mut vacant, &Event::Back(2)));
+        assert!(!seat_replaced(&mut vacant, &Event::Left(2)));
+        assert!(!seat_replaced(&mut vacant, &Event::Joined { id: 1, name: String::new() }));
+        assert!(seat_replaced(&mut vacant, &joined));
+        assert!(!seat_replaced(&mut vacant, &joined));
+    }
 
     #[test]
     fn a_restarted_guests_stand_in_uses_only_the_new_run() {
