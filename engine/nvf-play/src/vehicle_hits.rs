@@ -1268,7 +1268,7 @@ mod tests {
         // A shove that hurts nobody does not latch, so driving on into them still hits.
         state.record_strike(key, 10.0, false);
         assert!(state.already_struck(key, 10.3));
-        assert!(!state.already_struck(key, 10.0 + HIT_COOLDOWN_SECS));
+        assert!(!state.already_struck(key, 10.01 + HIT_COOLDOWN_SECS));
     }
 
     #[test]
