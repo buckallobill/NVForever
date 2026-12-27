@@ -17,6 +17,10 @@ knockdown. High contacts use at least the current health plus one after difficul
 scaling, subject to combat immunities and scripted decisions. Launch follows the
 vehicle's horizontal direction, with an upward component. Dismemberment is off.
 
+[design] One contact is one hit. An actor who was hurt and stays against the
+vehicle (carried on the hood) is not hit again until the two have been apart for
+0.75 s. A shove that does no damage only holds off the next one for 0.45 s.
+
 [documented] The damage path is `engine/nvf-play/src/combat.rs` (apply_hit and
 remote_hits) and `crates/fnv-game/src/combat.rs` (hit and kill). Attribute a hit
 only to the driver. In co-op, the host resolves contacts. A remote player's own

@@ -59,6 +59,8 @@ pub const MAX_MOMENTUM_LOSS_FRAC: f32 = 0.65;
 
 /// Per `(vehicle, actor)` hit cooldown in seconds so one pass-through doesn't multi-hit [design].
 const HIT_COOLDOWN_SECS: f64 = 0.45;
+/// How long a struck actor and the vehicle have to be apart before they can strike again [design].
+const CONTACT_BREAK_SECS: f64 = 0.75;
 
 /// Creature / NPC mass classes for impact scaling and momentum exchange [design].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -623,11 +625,29 @@ pub struct VehicleHitQueue {
     pub pending: Vec<PendingVehicleHit>,
 }
 
+/// The last counted contact of one vehicle and actor.
+struct Contact {
+    last: f64,
+    /// The hit was hard enough to hurt, not only shove.
+    hurt: bool,
+}
+
+impl Contact {
+    fn live(&self, now: f64) -> bool {
+        let held = if self.hurt {
+            CONTACT_BREAK_SECS
+        } else {
+            HIT_COOLDOWN_SECS
+        };
+        now - self.last < held
+    }
+}
+
 /// Persistent RNG and per-pair hit cooldowns for vehicle-vs-actor impacts.
 #[derive(Resource)]
 pub struct VehicleHitState {
     rng: SplitMix,
-    cooldowns: HashMap<(VehicleHitSource, u32), f64>,
+    cooldowns: HashMap<(VehicleHitSource, u32), Contact>,
     elapsed: f64,
 }
 
@@ -638,6 +658,26 @@ impl Default for VehicleHitState {
             cooldowns: HashMap::new(),
             elapsed: 0.0,
         }
+    }
+}
+
+impl VehicleHitState {
+    /// Whether this contact belongs to a hit already counted. An actor who was hurt and stays
+    /// against the vehicle (carried on the hood) is in that same hit until the two come apart.
+    fn already_struck(&mut self, key: (VehicleHitSource, u32), now: f64) -> bool {
+        match self.cooldowns.get_mut(&key) {
+            Some(contact) if contact.live(now) => {
+                if contact.hurt {
+                    contact.last = now;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn record_strike(&mut self, key: (VehicleHitSource, u32), now: f64, hurt: bool) {
+        self.cooldowns.insert(key, Contact { last: now, hurt });
     }
 }
 
@@ -729,9 +769,7 @@ pub(crate) fn apply_vehicle_hits(
 ) {
     state.elapsed += f64::from(time.delta_secs().clamp(0.0, 0.25));
     let now = state.elapsed;
-    state
-        .cooldowns
-        .retain(|_, &mut last| now - last < HIT_COOLDOWN_SECS);
+    state.cooldowns.retain(|_, contact| contact.live(now));
 
     let mut pending = std::mem::take(&mut queue.pending);
 
@@ -864,11 +902,7 @@ pub(crate) fn apply_vehicle_hits(
 
         // Deduplicate rapid multi-frame overlaps against the same actor.
         let key = (hit.source, hit.actor_id);
-        if state
-            .cooldowns
-            .get(&key)
-            .is_some_and(|&last| now - last < HIT_COOLDOWN_SECS)
-        {
+        if state.already_struck(key, now) {
             continue;
         }
 
@@ -904,7 +938,7 @@ pub(crate) fn apply_vehicle_hits(
             continue;
         };
 
-        state.cooldowns.insert(key, now);
+        state.record_strike(key, now, outcome.damage > 0.0);
 
         // Apply momentum exchange + small jolt back to the striking vehicle.
         // Exchange only normal momentum. Preserve tangential velocity.
@@ -1219,6 +1253,22 @@ mod tests {
         assert_eq!(by, hit.attacker);
         assert_eq!(relayed.target, FormId(42));
         assert!(relayed.dealt > 0.0);
+    }
+
+    #[test]
+    fn a_body_carried_on_the_hood_is_struck_once() {
+        let mut state = VehicleHitState::default();
+        let key = (VehicleHitSource::PhysVehicle(1), 7);
+        state.record_strike(key, 0.0, true);
+        for step in 1..=25 {
+            assert!(state.already_struck(key, f64::from(step) * 0.1));
+        }
+        assert!(!state.already_struck(key, 2.5 + CONTACT_BREAK_SECS));
+
+        // A shove that hurts nobody does not latch, so driving on into them still hits.
+        state.record_strike(key, 10.0, false);
+        assert!(state.already_struck(key, 10.3));
+        assert!(!state.already_struck(key, 10.0 + HIT_COOLDOWN_SECS));
     }
 
     #[test]
