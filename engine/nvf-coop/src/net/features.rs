@@ -14,6 +14,7 @@ pub(super) const PARTY_GUEST_MENU: u32 = 8122;
 pub(super) const ITEM_USE: u32 = 7758;
 pub(super) const SNEAK: u32 = 8176;
 pub(super) const CHAT: u32 = 8124;
+pub(super) const MECHANISMS: u32 = 9023;
 /// A relayed Party-mode box carries its text's numbers (#8621): sent only to a guest that
 /// has it; one without gets the box as before and shows the text as written.
 pub(super) const PARTY_BOX_VARS: u32 = 8621;
@@ -75,6 +76,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         8120 => Some("Quest Log Sync"),
         PARTY_GUEST_MENU => Some("Party Guest Menu"),
         CHAT => Some("Co-op Chat"),
+        MECHANISMS => Some("Shared Mechanisms"),
         8167 => Some("Party Host Busy"),
         RADIO_SYNC => Some("Radio Sync"),
         PARTY_BOX_VARS => Some("Party Box Numbers"),
@@ -238,6 +240,25 @@ mod tests {
     fn every_local_feature_has_a_name() {
         for feature in LOCAL {
             assert!(feature_name(feature.id).is_some_and(|name| !name.trim().is_empty()), "unnamed feature {}", feature.id);
+        }
+    }
+
+    #[test]
+    fn mechanisms_need_both_peers_at_the_same_revision() {
+        let current = Offer::default();
+        assert!(current.select(&current).unwrap().has(MECHANISMS));
+        for mismatch in [false, true] {
+            let mut other = current.clone();
+            if mismatch {
+                other.bump_revision(MECHANISMS);
+            } else {
+                other.without_feature(MECHANISMS);
+            }
+            for (host, guest) in [(&current, &other), (&other, &current)] {
+                let agreed = host.select(guest).unwrap();
+                assert!(!agreed.has(MECHANISMS));
+                assert!(agreed.has(PARTY_GUEST_MENU));
+            }
         }
     }
 
