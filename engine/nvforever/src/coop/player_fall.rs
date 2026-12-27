@@ -60,6 +60,11 @@ pub(super) fn rest_out(
     }
 }
 
+/// Real time at this system, including any stall since the frame began.
+pub(super) fn clock(real: &Time<Real>) -> f32 {
+    real.elapsed_secs() + real.last_update().map_or(0.0, |at| at.elapsed().as_secs_f32())
+}
+
 /// A throw can beat the roster or the first state after loss. A rest is
 /// repeated and belongs only to the spell already seen on this screen.
 #[derive(Default)]
@@ -93,6 +98,11 @@ impl Inbox {
 
     pub fn forget(&mut self, id: u8) {
         self.queued.retain(|e| e.0 != id);
+    }
+
+    /// A revive's clip has begun. Only a new launch may lead the next lying state.
+    pub fn keep_launch(&mut self, id: u8) {
+        self.queued.retain(|&(who, _, what, _)| who != id || matches!(what, What::PlayerThrow { again: false, .. }));
     }
 
     /// A launch for the next fall can beat the state that ends this one.
@@ -165,7 +175,8 @@ impl Fall {
         }
         // An act from the next fall can beat the intervening stand. Never
         // put that fall's rest or follow-up impulse on this known body.
-        if self.launched && self.id.is_some_and(|active| active != fall) {
+        let launch = matches!(what, What::PlayerThrow { again: false, .. });
+        if self.id.is_some_and(|active| active != fall && (self.launched || !launch)) {
             self.clear_pending();
             return;
         }
@@ -194,12 +205,19 @@ impl Fall {
     pub fn observe(&mut self, s: &PlayerState, here: Place, lying: bool, drawn: bool, now: f32) {
         if !lying || s.has(flag::DOWN) || s.loading() || s.place != here {
             // Travel alone can hide a continuing fall. A stand or death ends it.
-            let retired = if !s.has(flag::LYING) || s.has(flag::DOWN) { self.id.or(self.retired) } else { self.retired };
-            *self = Self { retired, ..default() };
+            if !s.has(flag::LYING) || s.has(flag::DOWN) {
+                *self = Self { retired: self.id.or(self.retired), ..default() };
+            } else {
+                // Keep the identity until a stand can retire it, even out of sight.
+                self.since = None;
+                self.clear_pending();
+            }
             return;
         }
         if self.since.is_none_or(|(place, _)| place != here) {
-            *self = Self { since: Some((here, now)), fell_here: drawn, retired: self.retired, ..default() };
+            self.clear_pending();
+            self.since = Some((here, now));
+            self.fell_here = drawn;
         }
         self.expire(s, now);
     }
@@ -277,7 +295,7 @@ pub(super) fn apply(
         };
         // The rig may have waited through a pause or a long frame. Only the
         // camera's unseen interval uses game time.
-        p.fall.expire(&s, real.elapsed_secs());
+        p.fall.expire(&s, clock(&real));
         let r = p.reference(id);
         let Some((v, ko, mut body, vis)) = p.root.and_then(|e| bodies.get_mut(e).ok()) else { continue };
         if v.0 != r || !ko.lies() || !vis.get() || !body.live {
@@ -482,6 +500,33 @@ mod tests {
     }
 
     #[test]
+    fn an_early_rest_or_push_cannot_relabel_an_unlaunched_body() {
+        let next = FallId { number: 2, ..FALL };
+        let pelvis = nvf_coop::repl::PoseBone::new(V, Quat::IDENTITY.to_array());
+        let lie = Lie { pelvis, chest: None, at_rest: true, face_up: None, left_up: None };
+        for early in [What::PlayerRest { fall: next, place: HERE, lie }, player_throw(next, HERE, true, V).unwrap()] {
+            let mut inbox = Inbox::default();
+            let mut p = Peer::default();
+            let s = state(flag::LYING);
+            p.samples.push_back((0.0, s));
+            p.fall.observe(&s, HERE, true, true, 0.0);
+            p.fall.hear(shove(false), 0.0);
+            p.fall.throw(|_, _| false);
+            inbox.hear(1, player_throw(next, HERE, false, V).unwrap(), 0.1, Some(&p));
+            inbox.hear(1, early, 0.12, Some(&p));
+            inbox.deliver(1, &mut p.fall, 0.12);
+            assert_eq!(p.fall.id, Some(FALL));
+            assert!(!p.fall.pending());
+            inbox.stood(1, &p.fall);
+            p.fall.observe(&state(0), HERE, false, true, 0.2);
+            p.fall.observe(&s, HERE, true, true, 0.3);
+            inbox.deliver(1, &mut p.fall, 0.3);
+            assert_eq!(take(&mut p.fall), [(false, V)]);
+            assert_eq!(p.fall.id, Some(next));
+        }
+    }
+
+    #[test]
     fn a_missing_body_does_not_store_a_throw_for_later() {
         let mut f = Fall::default();
         f.observe(&state(flag::LYING), HERE, true, false, 0.0);
@@ -528,6 +573,27 @@ mod tests {
     }
 
     #[test]
+    fn a_stand_after_travel_still_retires_the_known_fall() {
+        let s = state(flag::LYING);
+        for hidden in [PlayerState { more: net::more_flag::LOADING, ..s }, PlayerState { place: AWAY, ..s }] {
+            let mut f = Fall::default();
+            f.observe(&s, HERE, true, true, 0.0);
+            f.hear(shove(false), 0.0);
+            assert_eq!(take(&mut f), [(false, V)]);
+            f.observe(&hidden, HERE, false, false, 0.1);
+            f.observe(&s, HERE, true, false, 0.2);
+            f.hear(shove(false), 0.2);
+            assert!(take(&mut f).is_empty());
+            f.observe(&state(0), HERE, false, true, 0.3);
+            f.observe(&s, HERE, true, true, 0.4);
+            f.hear(shove(true), 0.4);
+            assert!(take(&mut f).is_empty());
+            f.hear(player_throw(FallId { number: 2, ..FALL }, HERE, false, V).unwrap(), 0.5);
+            assert_eq!(take(&mut f), [(false, V)]);
+        }
+    }
+
+    #[test]
     fn new_acts_replace_waiting_work_but_cannot_relaunch_the_same_lying_spell() {
         let mut f = Fall::default();
         f.observe(&state(flag::LYING), HERE, true, true, 0.0);
@@ -537,6 +603,20 @@ mod tests {
         let next = FallId { number: 2, ..FALL };
         f.hear(player_throw(next, HERE, false, V).unwrap(), 0.2);
         assert!(take(&mut f).is_empty());
+    }
+
+    #[test]
+    fn only_a_launch_can_wait_through_a_revive_clip() {
+        let mut inbox = Inbox::default();
+        let mut f = Fall::default();
+        inbox.hear(1, shove(false), 0.1, None);
+        inbox.hear(1, shove(true), 0.2, None);
+        inbox.keep_launch(1);
+        inbox.deliver(1, &mut f, 0.3);
+        assert!(!f.pending());
+        f.observe(&state(flag::LYING), HERE, true, true, 0.4);
+        inbox.deliver(1, &mut f, 0.4);
+        assert_eq!(take(&mut f), [(false, V)]);
     }
 
     #[test]
@@ -617,6 +697,20 @@ mod tests {
     }
 
     #[test]
+    fn a_stall_inside_one_frame_also_expires_a_push() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now() - Duration::from_secs(2);
+        let mut real = Time::<Real>::new(start);
+        real.update_with_instant(start);
+        let s = state(flag::LYING);
+        let mut f = Fall::default();
+        f.observe(&s, HERE, true, true, real.elapsed_secs());
+        f.hear(shove(true), real.elapsed_secs());
+        f.expire(&s, clock(&real));
+        assert!(take(&mut f).is_empty());
+    }
+
+    #[test]
     fn an_act_before_the_roster_keeps_its_original_deadline() {
         let mut coop = Coop::new(String::new());
         for _ in 0..100 {
@@ -682,7 +776,7 @@ mod tests {
         let mut at = |left| rising(&mut turn, feet, 0.1, Some((V, std::f32::consts::TAU - 0.1, left)));
         assert_eq!(at(1.0).0, V);
         assert_eq!(at(0.5).0, [65.0, -90.0, 42.5]);
-        assert!(at(0.5).1.abs() < 1e-5);
+        assert!(fnv_nav::follow::heading_delta(0.0, at(0.5).1).abs() < 1e-5);
         assert_eq!(at(0.0), (feet, 0.1));
         assert_eq!(rising(&mut turn, feet, 0.1, None), (feet, 0.1));
         let a = rising(&mut turn, feet, 179_f32.to_radians(), Some((V, 0.0, 0.5)));

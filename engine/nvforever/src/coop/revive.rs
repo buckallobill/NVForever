@@ -151,6 +151,11 @@ const MIN_LIE: f32 = 1.0;
 
 type Body = (Entity, &'static RefVisual, &'static ActorRig, Option<&'static Locomotion>, &'static mut Transform, &'static GlobalTransform, Has<Corpse>);
 
+fn missing_rise_expired(rising: Rising, now: f32) -> bool {
+    // Only Start can wait for a body. A replacement never acquired the old clip.
+    !matches!(rising, Rising::Start { since } if now - since <= START_WAIT)
+}
+
 /// Where each downed puppet's body lies, and the revived ones' get-ups (module notes).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn bodies(
@@ -173,7 +178,7 @@ pub(super) fn bodies(
         let Some(rising) = p.rising else { continue };
         let name = label(id, &p.name);
         let Some((e, v, rig, lo, mut t, gt, corpse)) = found else {
-            if matches!(rising, Rising::Start { since } if now - since > START_WAIT) {
+            if missing_rise_expired(rising, now) {
                 info!("co-op: {name}'s body is not here to get up: drawn standing");
                 p.rising = None;
                 p.redraw = true;
@@ -371,6 +376,14 @@ mod tests {
             assert!(r.ask(&w, WICK, "Wick", None, 2.0).unwrap_err().is_some());
             assert_eq!(r.waiting_on(), None);
         }
+    }
+
+    #[test]
+    fn a_lost_body_cannot_hold_the_revive_clip_open() {
+        assert!(!missing_rise_expired(Rising::Start { since: 0.0 }, 1.0));
+        assert!(missing_rise_expired(Rising::Start { since: 0.0 }, START_WAIT + 1.0));
+        assert!(missing_rise_expired(Rising::Align { pelvis: Vec3::ZERO, head: Vec3::Y, length: 2.0 }, 1.0));
+        assert!(missing_rise_expired(Rising::Up { start: 0.0, length: 2.0, turn: Quat::IDENTITY, shift: Vec3::ZERO }, 1.0));
     }
 
     /// The lay-over stays while the body lies, then goes smoothly to nothing by the

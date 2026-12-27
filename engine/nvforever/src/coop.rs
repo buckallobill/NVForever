@@ -2283,6 +2283,19 @@ impl Peer {
         Some(self.reference(id))
     }
 
+    fn revive_clip(&self) -> bool {
+        matches!(self.rising, Some(revive::Rising::Align { .. } | revive::Rising::Up { .. }))
+    }
+
+    fn interrupt_revive(&mut self, s: &PlayerState, here: Place) {
+        let fell = s.has(flag::LYING) && self.samples.iter().rev().nth(1).is_some_and(|(_, prev)| !prev.has(flag::LYING));
+        if self.revive_clip() && (fell || s.has(flag::DOWN) || s.loading() || s.place != here) {
+            // The old Dying has no KnockedOut. Retire it before drawing a new fall.
+            self.rising = None;
+            self.redraw = true;
+        }
+    }
+
     /// Publish the deadline on the transition, before draw sees the standing state.
     fn change_knockdown(&mut self, lying: bool, now: f32) -> bool {
         if self.knocked == lying {
@@ -3431,7 +3444,7 @@ fn take_events(
                             }
                         }
                         (nvf_coop::acts::Who::Player(id), what @ (nvf_coop::acts::What::PlayerThrow { .. } | nvf_coop::acts::What::PlayerRest { .. })) => {
-                            coop.fall_in.receive(id, what, real.elapsed_secs(), received, coop.peers.get(&id));
+                            coop.fall_in.receive(id, what, player_fall::clock(&real), received, coop.peers.get(&id));
                         }
                         // In their place among its poses ([`replication`]).
                         (nvf_coop::acts::Who::Npc(_), _) => npcs_acts.push(*a),
@@ -5892,7 +5905,7 @@ fn downed(
     let no_kit = nvf_play::coop_mates::ReviveKit(None);
     // The host's lobby row counts for every player (a guest reads the host's value).
     let wait = lobby.as_deref().map_or(RESPAWN_AFTER, |l| l.number("respawn-wait") as f32);
-    downed_body(coop, &mut rt.game, sim, &player, &loc, &input, (&target, kit.as_deref().unwrap_or(&no_kit)), &mut corner, &mut travel, &mut hits, &mut shown, (now, wait, real.elapsed_secs()));
+    downed_body(coop, &mut rt.game, sim, &player, &loc, &input, (&target, kit.as_deref().unwrap_or(&no_kit)), &mut corner, &mut travel, &mut hits, &mut shown, (now, wait, player_fall::clock(&real)));
     if screen.0 != shown {
         screen.0 = shown;
     }
@@ -5953,6 +5966,7 @@ fn downed_body(
         if !down && !p.down && g.is_dead(FormId(p.reference(id))) {
             g.extra.entry(FormId(p.reference(id))).or_default().dead = false;
         }
+        p.interrupt_revive(&s, here);
         // Knocked down, not down: its game says its body lies (`flag::LYING`; a duel's loser
         // thrown, a push), so its body lies here too, as a knocked-out actor's does
         // (`knockouts.rs` draws the fall), and gets up here when its own does
@@ -5962,8 +5976,10 @@ fn downed_body(
         let lying = s.has(flag::LYING) && !down && !p.down && p.rising.is_none() && !s.loading() && s.place == here;
         let drawn = lying && !p.knocked && p.root.is_some() && p.samples.iter().any(|(_, was)| was.place == here && !was.loading() && !was.has(flag::LYING));
         if !p.lost && !p.fall.needs_state {
-            if down || p.down || p.rising.is_some() || s.loading() || s.place != here {
+            if down || p.down || s.loading() || s.place != here || (p.rising.is_some() && (!p.revive_clip() || s.has(flag::LYING))) {
                 coop.fall_in.forget(id);
+            } else if p.revive_clip() {
+                coop.fall_in.keep_launch(id);
             } else if p.knocked && !lying {
                 coop.fall_in.stood(id, &p.fall);
             }
@@ -6262,6 +6278,22 @@ mod tests {
         assert_eq!(p.change_down(1, true, true), None);
         assert_eq!(p.change_down(1, true, false), Some(42));
         assert_eq!(Peer::default().change_down(1, false, true), Some(PUPPET_REF + 1));
+    }
+
+    #[test]
+    fn a_fresh_fall_interrupts_a_revive_clip_but_not_its_initial_lie() {
+        let here = Place::Interior(1);
+        let up = PlayerState::at(here, [0.0; 3], 0.0);
+        let lying = PlayerState { flags: flag::LYING, ..up };
+        let mut p = Peer { rising: Some(revive::Rising::Start { since: 0.0 }), ..default() };
+        p.samples.extend([(0.0, up), (0.1, lying)]);
+        p.interrupt_revive(&lying, here);
+        assert!(p.rising.is_some() && !p.redraw);
+        p.rising = Some(revive::Rising::Up { start: 2.0, length: 2.0, turn: Quat::IDENTITY, shift: Vec3::ZERO });
+        p.samples.extend([(2.0, up), (2.1, lying)]);
+        p.interrupt_revive(&lying, here);
+        assert!(p.rising.is_none() && p.redraw);
+        assert!(p.change_knockdown(true, 2.1));
     }
 
     #[test]

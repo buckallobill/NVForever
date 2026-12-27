@@ -2295,8 +2295,10 @@ impl Session {
 
     /// Note an event for the game (module notes: bounded).
     fn push_event(&mut self, e: Event) {
-        if let Event::Left(id) | Event::Restarted { id } = &e {
-            self.acts_in.vacate(*id);
+        match &e {
+            Event::Left(id) | Event::Restarted { id } => self.acts_in.vacate(*id),
+            Event::HostRestarting => self.acts_in.vacate(0),
+            _ => {}
         }
         // A player that left starts its voice and item-use runs from the start when it comes back.
         if let Event::Left(id) = &e {
@@ -6200,6 +6202,25 @@ mod tests {
             }
             assert_eq!(seen.contains(&Event::HostGone), !quiet, "quiet {quiet}: {seen:?}");
         }
+    }
+
+    #[test]
+    fn a_host_load_retires_the_hosts_fall_before_the_next_act() {
+        let (_, mut guests, _) = host_and(1);
+        let guest = &mut guests[0];
+        let now = Instant::now();
+        let act = |process, count, again| Act {
+            who: Who::Player(0),
+            count,
+            what: acts::player_throw(acts::FallId { process, number: 1 }, state(0.0).place, again, [5.0; 3]).unwrap(),
+        };
+        let first = act(1, 1, false);
+        assert_eq!(guest.acts_in.take(vec![first], now), [first]);
+        guest.acts_in.clear();
+        guest.push_event(Event::HostRestarting);
+        guest.push_event(Event::HostBack);
+        let fresh = act(2, 1, false);
+        assert_eq!(guest.acts_in.take(vec![act(1, 2, true), fresh], now), [fresh]);
     }
 
     /// A host whose game starts again to load a save says so before it goes (#5908): its
