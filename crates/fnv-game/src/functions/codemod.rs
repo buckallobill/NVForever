@@ -303,6 +303,21 @@ impl Game<'_> {
             let down = self.knockout(actor).is_some() || self.is_dead(actor);
             return Some(Ok(XVal::Num(f64::from(u8::from(down)))));
         }
+        // [design] The guest a companion follows, by its stand-in here; 0 for the host's own.
+        // A number, as a mod gets every reference it compares this with.
+        if name == "getcoopleader" {
+            let Some(actor) = subject else {
+                return Some(Err("GetCoopLeader needs an actor".to_string()));
+            };
+            if !args.is_empty() {
+                return Some(Err("GetCoopLeader takes no arguments".to_string()));
+            }
+            if self.coop_guest {
+                return Some(Err("GetCoopLeader: only the host's game knows who leads whom".to_string()));
+            }
+            let leader = self.follow_target(actor);
+            return Some(Ok(XVal::Num(if leader == FormId::PLAYER_REF { 0.0 } else { f64::from(leader.0) })));
+        }
         // Whether the player's interaction with the reference is turned off, by a script or
         // a mod. The setter needs the calling mod's instance and is answered in the host.
         if name == "getinteractiondisabled" {

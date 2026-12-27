@@ -323,6 +323,12 @@ See [the choice handler](../../engine/nvf-play/src/codemod_p2c.rs#L2312-L2364).
   Only one numeric argument, mode 0, is accepted. The usual `game.write` gate for
   `script.call` applies. Use `pcall` before a game is attached or on older builds.
   A refused call raises a Luau error. Retry after loading the game.
+- **Which guest leads a companion (`GetCoopLeader`, Luau, through `script.call`):**
+  `script.call("GetCoopLeader", actor, {})` returns the reference, as a number, of the stand-in
+  of the co-op guest that the companion follows. It returns 0 for the host's own companion, for
+  anybody who is no companion, and while the guest who leads it is not in the session. Only
+  the host's game knows this: on a guest, without an actor or with arguments it is an error, as
+  it is on a build without it. Wrap it in `pcall`.
 - **Does the player hold Run, Crouch or another game control (`IsControlPressed`, Luau,
   through `script.call`):** `script.call("IsControlPressed", nil, { 9 })` returns 1 while this
   machine's own player holds the control, whatever key, mouse button or controller button
