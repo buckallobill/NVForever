@@ -3480,8 +3480,11 @@ fn cast_ray_batch_on_phys(
     filter: RayFilter,
 ) -> Vec<Option<HostRayHit>> {
     let mut phys_filter = phys_filter_for_ray_filter(filter);
-    if phys_filter.no_dynamic {
+    if filter == RayFilter::StaticOnly {
         // The host's vehicles are kinematic on a co-op guest: a mod hears the same on both.
+        // The target box round a vehicle is fixed too, but part of it.
+        phys_filter.exclude.extend(phys.world.vehicle_query_keys());
+    } else if phys_filter.no_dynamic {
         phys_filter.exclude.extend(phys.world.vehicle_proxies());
     }
     let mut out = Vec::with_capacity(rays.len().min(MAX_RAYCAST_BATCH));
@@ -6401,6 +6404,9 @@ mod tests {
             wheels: Vec::new(), tuning: Default::default(), position: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0],
         }).unwrap();
         assert!(phys.world.add_static_box(1, [300.0, 0.0, 0.0], [10.0, 200.0, 200.0]));
+        // The box round it that V.A.T.S. aims at, which reaches out where the car is turned.
+        assert!(phys.world.add_static_box(2, [0.0; 3], [100.0, 90.0, 28.0]));
+        assert!(phys.world.set_vehicle_own_refs(car, [2]));
         // From in front of it, and from inside it as a door's rays start.
         let rays = [-300.0, 0.0].map(|x| RaySegment { from: [x, 0.0, 0.0], to: [600.0, 0.0, 0.0] });
         let hits = |phys: &mut PhysState, filter| {
