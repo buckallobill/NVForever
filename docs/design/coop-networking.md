@@ -499,7 +499,7 @@ networking was ported onto that seam [design]:
   public key's first 8 bytes), and the host's admission (`stack::KeyAdmission`, replacing
   `SharedSecret` for real games) lets in only the token of the key the sender's session
   proved (`Admission::admits_from`). Ban is by key (`Admission::ban`, `Session::kick`,
-  `Msg::Kicked` kind 40). Protocol version 140 (main's 139 + 1).
+  `Msg::Kicked` kind 40). A kick without a ban holds for 60 s [design: a game starting again for a load may not have heard it]: that key's Hello is answered with a kick, unless the host lets the player in again. Protocol version 140 (main's 139 + 1).
 - The game side is on main's Co-op screens (`engine/nvforever/src/coop/connect.rs`,
   `engine/nvf-play/src/lobby.rs`: Let In / Turn Away, Kick, Ban) and the settings rows of
   the branch (the Co-op tab, `coop/net_settings.rs`).

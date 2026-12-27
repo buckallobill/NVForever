@@ -79,6 +79,12 @@ pub trait Admission: Send {
         let _ = at;
         false
     }
+    /// Host: the player at `at` was kicked without a ban: refused ([`Admit::Kicked`]) for a
+    /// short while, so a game of theirs that was starting again when the kick went out, and
+    /// never heard it, does not walk back in.
+    fn kicked(&mut self, at: SocketAddr) {
+        let _ = at;
+    }
     /// Take the admission of a network transport beside this one ([`TogetherAdmission`]).
     fn attach_network(&mut self, net: Box<dyn Admission>) -> Result<(), Box<dyn Admission>> {
         Err(net)
@@ -209,6 +215,12 @@ impl Admission for TogetherAdmission {
         self.net.as_mut().is_some_and(|n| n.ban(at)) || self.local.ban(at)
     }
 
+    fn kicked(&mut self, at: SocketAddr) {
+        if let Some(net) = self.net.as_mut() {
+            net.kicked(at);
+        }
+    }
+
     fn attach_network(&mut self, net: Box<dyn Admission>) -> Result<(), Box<dyn Admission>> {
         if self.net.is_some() {
             return Err(net);
@@ -230,6 +242,8 @@ pub enum Admit {
     No,
     /// Told it is banned ([`crate::net::Msg::Kicked`]), so its game stops asking.
     Banned,
+    /// Told it was kicked (the same message, no ban): kicked a moment ago.
+    Kicked,
 }
 
 /// The lobby's secret, shared by its host and guests, never 0 (module notes and

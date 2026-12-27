@@ -1172,6 +1172,9 @@ pub struct Session {
     host_agreement: Option<Offer>,
     transport: Box<dyn Transport>,
     admission: Box<dyn Admission>,
+    /// [design] Split screen has one local guest. Its token survives a load,
+    /// but its loopback port changes. Network guests are held by key instead.
+    local_kick: Option<(u64, Instant)>,
     role: Role,
     /// The host's guests, or the other peers a guest has heard of (the host among them).
     peers: Vec<Peer>,
@@ -1266,6 +1269,7 @@ impl Session {
             host_agreement: None,
             transport,
             admission,
+            local_kick: None,
             role,
             peers: Vec::new(),
             state: None,
@@ -2410,6 +2414,16 @@ impl Session {
                         self.sock_send(&Msg::Kicked { banned: true }, from);
                         return;
                     }
+                    Admit::Kicked => {
+                        self.sock_send(&Msg::Kicked { banned: false }, from);
+                        return;
+                    }
+                }
+                if self.local_kick.is_some_and(|(held, until)| token == held && now < until)
+                    && from.ip().is_loopback() && !self.transport.via_network(from) && self.admission.admits(proof)
+                {
+                    self.sock_send(&Msg::Kicked { banned: false }, from);
+                    return;
                 }
                 let agreed = match self.offer.select(&offer) {
                     Ok(agreed) => agreed,
@@ -2709,7 +2723,7 @@ impl Session {
         if !self.is_host() {
             return false;
         }
-        let Some(addr) = self.peers.iter().find(|p| p.id == id).map(|p| p.addr) else { return false };
+        let Some((addr, token)) = self.peers.iter().find(|p| p.id == id).map(|p| (p.addr, p.token)) else { return false };
         let banned = match addr {
             Some(a) if ban => self.admission.ban(a),
             _ => false,
@@ -2717,6 +2731,12 @@ impl Session {
         if let Some(a) = addr {
             for _ in 0..BYE_COPIES {
                 self.sock_send(&Msg::Kicked { banned }, a);
+            }
+            if !ban {
+                self.admission.kicked(a);
+                if a.ip().is_loopback() && !self.transport.via_network(a) {
+                    self.local_kick = Some((token, Instant::now() + crate::stack::KICK_HOLD));
+                }
             }
         }
         self.drop_peer(id);
@@ -2791,7 +2811,7 @@ impl Session {
                 Msg::Welcome { .. }
                     | Msg::Full { .. }
                     | Msg::Incompatible { .. }
-                    | Msg::Kicked { banned: true }
+                    | Msg::Kicked { .. }
                     | Msg::JoinDiag(DiagPacket::HostBuild { .. })
             ) =>
             {
@@ -5092,6 +5112,26 @@ mod tests {
         host.tick(clock);
         let seen = host.take_events();
         assert!(seen.contains(&Event::Restarted { id: 1 }), "a game started again: {seen:?}");
+    }
+
+    #[test]
+    fn a_local_kick_follows_the_token_to_the_next_port() {
+        use crate::seam::{Together, TogetherAdmission};
+        let local = |port: u16| SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(Together::new(Box::new(hub.endpoint(local(1))))), Box::new(TogetherAdmission::new(Box::new(secret()))));
+        let hello = || Msg::Hello { token: 7, lobby: 0, proof: secret().hello(), name: String::new(), offer: Default::default() };
+        host.host_take(hello(), None, local(2), Instant::now());
+        assert!(host.kick(1, false));
+        let now = Instant::now();
+        let mut next = hub.endpoint(local(3));
+        host.host_take(hello(), None, local(3), now);
+        assert!(host.peers.is_empty());
+        let mut buf = [0; 1500];
+        let (n, _) = next.recv_from(&mut buf).unwrap().unwrap();
+        assert!(matches!(decode(&buf[..n]), Some(Msg::Kicked { banned: false })));
+        host.host_take(hello(), None, local(3), now + crate::stack::KICK_HOLD);
+        assert_eq!(host.peers.len(), 1);
     }
 
     /// A known token from another port on this PC is the same game's next run (split
