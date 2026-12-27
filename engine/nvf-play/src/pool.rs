@@ -37,6 +37,7 @@ use crate::minigames::{caps, give_caps, seed, PlayFile};
 use crate::pause::AidTime;
 use crate::script::ScriptState;
 use crate::sim::SimState;
+use crate::stake::End;
 use crate::{PlaySet, PlayState, PlayerCamera};
 use bevy::prelude::*;
 use crate::match_lobby::{Gather, LobbyView};
@@ -178,14 +179,44 @@ pub struct TableStake {
     /// The agreed stake was taken from this player (`held` caps, 0 for none).
     pub taken: bool,
     pub held: u32,
-    /// Paid out, lost, or shared after a player left.
+    /// Paid out, lost, shared after a player left, or given back.
     pub done: bool,
-    pub gone: Vec<u8>,
+    /// How the staked game ended (the owner's view tells its seats).
+    pub end: Option<End>,
 }
 
 impl TableStake {
     fn fresh(leads: bool, others: impl IntoIterator<Item = u8>) -> TableStake {
         TableStake { bets: Some(crate::stake::Stake::new(leads, 0, others)), ..TableStake::default() }
+    }
+
+    /// This player's caps are in a staked game not settled yet.
+    pub fn open(&self) -> bool {
+        self.taken && self.held > 0 && !self.done
+    }
+
+    /// What this player (`me`) is paid as the staked game ends `end`.
+    fn pays(&self, end: &End, me: Option<u8>) -> u32 {
+        end.pays(me.unwrap_or(0), self.held, self.seats(me).len() as u32)
+    }
+
+    /// The staked game's seats, this player's among them.
+    fn seats(&self, me: Option<u8>) -> Vec<u8> {
+        let me = me.unwrap_or(0);
+        self.bets.as_ref().map_or_else(|| vec![me], |st| st.seats(me))
+    }
+
+    /// What the line under the table says once the staked game ended.
+    fn end_words(&self, me: Option<u8>) -> Option<String> {
+        let end = self.end.as_ref().filter(|_| self.held > 0)?;
+        let paid = self.pays(end, me);
+        let won = paid.saturating_sub(self.held);
+        Some(match end {
+            End::Back => tr("The game is off: every stake is back.").into(),
+            End::Left(_) if paid > 0 => trf("A player left and loses their stake. You win {n} caps.", &[("n", &won)]),
+            End::Won(_) if paid > 0 => trf("You win {n} caps.", &[("n", &won)]),
+            _ => trf("You lose {v} caps.", &[("v", &self.held)]),
+        })
     }
 
     /// The owner's view of it: every seat's caps and offer, its own first.
@@ -194,7 +225,7 @@ impl TableStake {
         Some(crate::coop_tables::StakeView {
             seats: std::iter::once((me, st.funds, st.sent)).filter(|_| self.funds_in).chain(st.others.iter().filter_map(|(x, s)| Some((*x, s.funds?, s.offer)))).collect(),
             agreed: st.agreed,
-            gone: self.gone.clone(),
+            end: self.end.clone(),
         })
     }
 }
@@ -247,6 +278,8 @@ pub struct Pool {
     /// A players' game's stake ([`TableStake`]), and the rules it will be played by.
     pub stakes: TableStake,
     pub stake_rules: pool::Mode,
+    /// The seated player whose lost link the staked game waits for.
+    pub waiting: Option<u8>,
     pub foe: Foe,
     pub table: Table,
     pub game: Game,
@@ -470,6 +503,7 @@ fn open(
             stake: 0,
             stakes: TableStake::default(),
             stake_rules: pool::Mode::EightBall1v1,
+            waiting: None,
             foe: Foe::Practice,
             table: Table::rack(),
             game: Game::new(),
@@ -545,66 +579,33 @@ fn begin_players(p: &mut Pool, files: &mut MessageWriter<PlayFile>) {
     info!("pool: a players' game ({rules:?}) starts: seats {:?}", p.players);
 }
 
-/// A staked players' game over: the winners' games each take their share of the pot.
-fn settle_stake(p: &mut Pool, rt: Option<&mut crate::script::Runtime>, sim: &mut SimState) {
-    let over = p.game.winner.is_some() || p.multi.as_ref().is_some_and(|m| m.winner.is_some());
-    if !over || !p.stakes.taken || p.stakes.done {
+/// The staked game is over, `end` how: this game pays its own player by it, once (as
+/// darts' `settle_bets`).
+fn settle_stake(p: &mut Pool, end: End, rt: Option<&mut crate::script::Runtime>, sim: &mut SimState) {
+    if !p.stakes.taken || p.stakes.done {
         return;
     }
     p.stakes.done = true;
-    let v = p.stakes.held;
-    if v == 0 {
-        return;
-    }
-    let n = p.players.len().max(2);
-    let winners = (0..n).filter(|x| p.won_by(*x)).count().max(1) as u32;
-    let share = v * n as u32 / winners;
-    let mine = if p.joined.is_some() { p.seat } else { 0 };
-    if p.won_by(mine) {
-        if let Some(rt) = rt {
-            give_caps(rt, sim, share as i64);
+    p.waiting = None;
+    let end = end.among(&p.stakes.seats(p.me));
+    let paid = p.stakes.pays(&end, p.me);
+    if p.stakes.held > 0 {
+        if let Some(rt) = rt.filter(|_| paid > 0) {
+            give_caps(rt, sim, i64::from(paid));
         }
-        p.status = trf("You win {n} caps.", &[("n", &(share - v))]);
-    } else {
-        p.status = trf("You lose {v} caps.", &[("v", &v)]);
+        info!("pool: the staked game is over ({end:?}): stake {}, this player {}", p.stakes.held, if paid > 0 { format!("paid {paid}") } else { "lost it".into() });
     }
-    info!("pool: the staked game is over: stake {v}, this player {}", if p.won_by(mine) { format!("paid {share}") } else { "lost it".into() });
+    p.stakes.end = Some(end);
+    if let Some(words) = p.stakes.end_words(p.me) {
+        p.status = words;
+    }
 }
 
-/// Players left the staked game before its end (`gone` of them, not this one): each lost
-/// its own, and the players still in share them.
-fn stake_left(p: &mut Pool, gone: usize, rt: Option<&mut crate::script::Runtime>, sim: &mut SimState) {
-    if !p.stakes.taken || p.stakes.done {
-        return;
-    }
-    p.stakes.done = true;
-    let v = p.stakes.held;
-    let n = p.players.len().max(2) as u32;
-    let share = crate::minigames::left_share(v, n, gone as u32);
-    if v == 0 || share == 0 {
-        return;
-    }
-    if let Some(rt) = rt {
-        give_caps(rt, sim, share as i64);
-    }
-    p.status = trf("A player left and loses their stake. You win {n} caps.", &[("n", &(share - v))]);
-    info!("pool: {gone} left the staked game: stake {v}, this player paid {share}");
-}
-
-/// The staked game ended with a player gone from the session without a word: this
-/// player's stake comes back and nobody takes the other's (as darts' `bets_back`).
-fn stake_back(p: &mut Pool, rt: Option<&mut crate::script::Runtime>, sim: &mut SimState) {
-    if !p.stakes.taken || p.stakes.done {
-        return;
-    }
-    p.stakes.done = true;
-    if p.stakes.held == 0 {
-        return;
-    }
-    if let Some(rt) = rt {
-        give_caps(rt, sim, p.stakes.held as i64);
-    }
-    info!("pool: a player dropped out of the session: the game is off, this player's {} caps back", p.stakes.held);
+/// The players who won the players' game at this table, once it is won.
+fn winners(p: &Pool) -> Option<Vec<u8>> {
+    let over = p.game.winner.is_some() || p.multi.as_ref().is_some_and(|m| m.winner.is_some());
+    let won: Vec<u8> = p.players.iter().enumerate().filter(|(i, _)| p.won_by(*i)).map(|(_, x)| *x).collect();
+    (over && !won.is_empty()).then_some(won)
 }
 
 /// A guest's stake, from the owner's view `b` (as darts' `guest_bets`).
@@ -628,8 +629,10 @@ fn guest_stake(p: &mut Pool, b: &crate::coop_tables::StakeView, owner: u8, me: u
         }
         info!("pool: stake: this player has {} caps (sent)", st.funds);
     }
-    for (x, funds, offer) in b.seats.iter().filter(|s| s.0 != me) {
-        st.heard(*x, *funds, *offer, false);
+    if st.open() {
+        for (x, funds, offer) in b.seats.iter().filter(|s| s.0 != me) {
+            st.heard(*x, *funds, *offer, false);
+        }
     }
     if let (Some(v), true) = (b.agreed, st.open()) {
         if !st.offers.contains(&v) || v > st.max() {
@@ -649,25 +652,19 @@ fn guest_stake(p: &mut Pool, b: &crate::coop_tables::StakeView, owner: u8, me: u
             give_caps(rt, sim, -(v as i64));
         }
         (ts.taken, ts.held) = (true, v);
+        // The seats are set now (as darts).
+        st.keep(|x| p.players.contains(&x) && tables.as_deref().is_none_or(|t| t.names.contains_key(&x)));
+        // What an earlier game here ended as is not this one's end.
+        if let Some(t) = tables {
+            t.ended.remove(&owner);
+            t.host_again = false;
+        }
         p.stake = v;
         p.status = if v > 0 { trf("Stake agreed: {v} caps each.", &[("v", &v)]) } else { tr("No stake: the game is for nothing.").into() };
         info!("pool: stake agreed: {v} caps each; the player has {} caps", caps(rt, sim));
     }
-    let new: Vec<u8> = b.gone.iter().copied().filter(|x| *x != me && !p.stakes.gone.contains(x)).collect();
-    if !new.is_empty() {
-        let dropped = tables.as_deref().is_some_and(|t| new.iter().any(|x| !t.around.contains(x)));
-        p.stakes.gone.extend(new);
-        if dropped {
-            stake_back(p, Some(rt), sim);
-        } else {
-            let gone = p.stakes.gone.len();
-            stake_left(p, gone, Some(rt), sim);
-        }
-    }
-    // The owner counts this player among the gone: its stake is lost (as darts).
-    if b.gone.contains(&me) && p.stakes.taken && !p.stakes.done {
-        p.stakes.done = true;
-        info!("pool: the owner counted this player as gone: {} caps lost", p.stakes.held);
+    if let Some(end) = b.end.clone() {
+        settle_stake(p, end, Some(rt), sim);
     }
 }
 
@@ -925,7 +922,13 @@ fn keys(
                 p.practice_hand = true;
                 p.charge = None;
             }
-            if !p.my_shot() {
+            let lost = tables.as_deref().filter(|_| p.stakes.open()).and_then(|t| t.waits_for(&p.players).map(|x| (x, t.name(x))));
+            if lost.as_ref().map(|l| l.0) != p.waiting {
+                p.waiting = lost.as_ref().map(|l| l.0);
+                p.status = lost.as_ref().map_or_else(String::new, |l| trf("Waiting for {who}...", &[("who", &l.1)]));
+                info!("pool: the staked game {}", lost.as_ref().map_or("goes on".into(), |l| format!("waits for {}: link lost", l.1)));
+            }
+            if lost.is_some() || !p.my_shot() {
                 p.charge = None;
                 return;
             }
@@ -1070,12 +1073,31 @@ fn step(
                         give_caps(rt, &mut sim, -(v as i64));
                     }
                     (ts.taken, ts.held) = (true, v);
+                    if let Some(t) = tables.as_deref_mut() {
+                        t.host_again = false;
+                    }
                     begin_players(p, &mut files);
                     p.settled = true;
                     p.stake = v;
                     p.status = if v > 0 { trf("Stake agreed: {v} caps each.", &[("v", &v)]) } else { tr("No stake: the game is for nothing.").into() };
                     info!("pool: stake agreed: {v} caps each (pot {}); the player has {} caps", v * p.players.len() as u32, caps(rt, &mut sim));
                 }
+            }
+        }
+    }
+    // A staked game over: by its owner's word or how the owner went, or because the session
+    // ended (as darts).
+    if p.stakes.open() {
+        let t = tables.as_deref();
+        let quiet = now - p.joined_heard > OWNER_GONE;
+        let end = match p.joined {
+            Some(owner) => t.map_or(Some(End::Back), |t| crate::coop_tables::joined_end(t, owner, p.table_ref, quiet)),
+            None => t.is_none_or(|t| t.over || t.host_again).then_some(End::Back),
+        };
+        if let Some(end) = end {
+            settle_stake(p, end, script.as_mut().and_then(|s| s.rt.as_mut()), &mut sim);
+            if p.joined.is_none() {
+                p.page = Page::Main;
             }
         }
     }
@@ -1112,6 +1134,7 @@ fn step(
                     }
                 }
                 PoolAction::Leave if p.page == Page::Stake && p.players.contains(&from) => {
+                    t.take_dropped(from);
                     p.players.retain(|x| *x != from);
                     if let Some(st) = p.stakes.bets.as_mut() {
                         st.left(from);
@@ -1141,19 +1164,11 @@ fn step(
                     if let Some(g) = p.gather.as_mut() {
                         g.leave(from);
                     }
+                    let end = crate::coop_tables::seat_end(from, t.take_dropped(from));
                     if theirs && p.game.winner.is_none() {
-                        let dropped = t.dropped.contains(&from);
-                        if p.stakes.taken {
-                            p.stakes.gone.push(from);
-                            if dropped {
-                                stake_back(p, script.as_mut().and_then(|s| s.rt.as_mut()), &mut sim);
-                            } else {
-                                let gone = p.stakes.gone.len();
-                                stake_left(p, gone, script.as_mut().and_then(|s| s.rt.as_mut()), &mut sim);
-                            }
-                        }
+                        settle_stake(p, end, script.as_mut().and_then(|s| s.rt.as_mut()), &mut sim);
                         p.game.winner = Some(0);
-                        if dropped || !(p.stakes.taken && p.stakes.held > 0) {
+                        if !(p.stakes.taken && p.stakes.held > 0) {
                             p.status = trf("{who} left the game.", &[("who", &t.name(from))]);
                         }
                     }
@@ -1166,7 +1181,7 @@ fn step(
                     p.remote_aim = None;
                     p.remote_place = Some(at);
                 }
-                PoolAction::Shot { place, dir, speed } if shoots && p.idle() => {
+                PoolAction::Shot { place, dir, speed } if shoots && p.idle() && p.waiting.is_none() => {
                     if p.in_hand() {
                         let Some(at) = place.filter(|q| {
                             let mut t = p.table.clone();
@@ -1263,8 +1278,8 @@ fn step(
             strike(p, plan.dir, plan.speed, now, &mut files);
         }
     }
-    if p.joined.is_none() && matches!(p.foe, Foe::Player(_)) {
-        settle_stake(p, script.as_mut().and_then(|s| s.rt.as_mut()), &mut sim);
+    if let (Some(won), None, Foe::Player(_)) = (winners(p), p.joined, p.foe) {
+        settle_stake(p, End::Won(won), script.as_mut().and_then(|s| s.rt.as_mut()), &mut sim);
     }
     if let (Some(w), false) = (p.game.winner, p.settled) {
         p.settled = true;
@@ -1333,23 +1348,16 @@ fn multi_notice(m: &MultiGame, mine: usize, shooter: usize, who: &dyn Fn(usize) 
 
 /// A joined player's game: the owner's, as their view and its replay have it.
 #[allow(clippy::too_many_arguments)]
-fn follow(p: &mut Pool, owner: u8, watch: &PoolWatch, mut tables: Option<&mut Tables>, now: f32, files: &mut MessageWriter<PlayFile>, mut rt: Option<&mut crate::script::Runtime>, sim: &mut SimState) {
+fn follow(p: &mut Pool, owner: u8, watch: &PoolWatch, mut tables: Option<&mut Tables>, now: f32, files: &mut MessageWriter<PlayFile>, rt: Option<&mut crate::script::Runtime>, sim: &mut SimState) {
     let me = tables.as_deref().and_then(|t| t.me);
     // The owner said it left this table: its game is over, whatever it opens next.
     let said_left = tables.as_deref().is_some_and(|t| crate::coop_tables::owner_left(t, owner, p.table_ref));
     let Some(r) = watch.0.get(&owner).filter(|r| !said_left && r.table_ref == p.table_ref) else {
         if said_left || now - p.joined_heard > OWNER_GONE {
             // A staked game whose owner only stalled is the owner's to settle (as darts).
-            let staked = p.stakes.taken && p.stakes.held > 0 && !p.stakes.done && p.game.winner.is_none();
-            let gone = tables.as_deref().is_none_or(|t| crate::coop_tables::owner_gone(t, owner, p.table_ref));
-            if !staked || gone || p.leaving.is_some() {
+            // An owner that is gone settled it before this (`step`).
+            if !p.stakes.open() || p.leaving.is_some() {
                 p.status = tr("They have left the table.").into();
-                if staked && said_left {
-                    stake_left(p, 1, rt.take(), sim);
-                } else if staked && gone {
-                    // Gone from the session without a word: its own stake and no more.
-                    stake_back(p, rt.take(), sim);
-                }
                 p.leave = true;
             }
         }
@@ -1365,7 +1373,7 @@ fn follow(p: &mut Pool, owner: u8, watch: &PoolWatch, mut tables: Option<&mut Ta
     p.players = v.players.clone();
     if let (Some(b), Some(me)) = (v.bets.as_ref(), me) {
         if in_it || p.stakes.bets.is_some() {
-            guest_stake(p, b, owner, me, in_it, rt.as_deref_mut(), sim, tables.as_deref_mut());
+            guest_stake(p, b, owner, me, in_it, rt, sim, tables.as_deref_mut());
         }
     }
     // The stake this player was making is no longer the owner's: forgotten (as darts).
@@ -1456,8 +1464,11 @@ fn follow(p: &mut Pool, owner: u8, watch: &PoolWatch, mut tables: Option<&mut Ta
     } else if let Some(w) = p.game.winner {
         p.status = if w == 1 { tr("You win the game.").into() } else { trf("{who} wins the game.", &[("who", &(tables.map(|t| t.name(owner)).unwrap_or_default()))]) };
     }
-    if p.page == Page::Play {
-        settle_stake(p, rt, sim);
+    // Over the owner's notices: whom the staked game waits for, or how it ended.
+    if let Some(x) = p.waiting {
+        p.status = trf("Waiting for {who}...", &[("who", &(tables.map(|t| t.name(x)).unwrap_or_default()))]);
+    } else if let Some(words) = p.stakes.end_words(p.me).filter(|_| p.page == Page::Play) {
+        p.status = words;
     }
 }
 
@@ -2205,7 +2216,7 @@ mod tests {
         };
         assert_eq!(PoolView::decode(&v.encode()), Some(v.clone()));
         // A players' game being staked, then agreed at 0.
-        let staking = PoolView { players: vec![1, 2], bets: Some(crate::coop_tables::StakeView { seats: vec![(1, 500, Some(50)), (2, 300, None)], agreed: None, gone: Vec::new() }), ..v.clone() };
+        let staking = PoolView { players: vec![1, 2], bets: Some(crate::coop_tables::StakeView { seats: vec![(1, 500, Some(50)), (2, 300, None)], agreed: None, end: None }), ..v.clone() };
         assert_eq!(PoolView::decode(&staking.encode()), Some(staking.clone()));
         let agreed = PoolView { bets: Some(crate::coop_tables::StakeView { agreed: Some(0), ..staking.bets.clone().unwrap() }), ..staking.clone() };
         assert_eq!(PoolView::decode(&agreed.encode()), Some(agreed));

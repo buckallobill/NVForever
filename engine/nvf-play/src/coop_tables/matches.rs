@@ -9,8 +9,15 @@
 //! byte then the view). The others keep it ([`Tables::seen`]) while it is fresh, and play
 //! a match from it: the board's owner holds the match, a joined player sends its throws
 //! or shots to it as the game's own action; the owner's rules decide.
+//!
+//! **A staked match's end** (#5457) [design]: the owner decides it once and its view says it
+//! ([`StakeView::end`]); every seat pays itself by that ([`End::pays`]). When the owner itself
+//! is gone, its seats all go by what the host passed on: the owner said it left (it loses its
+//! stake), its game started again ([`Tables::new_run`]) or it is out of the session (each
+//! takes its own stake back). When the session ends, every game takes its own stake back.
 
 use super::{game, Tables, R, W};
+use crate::stake::End;
 use bevy::prelude::*;
 
 /// A view not heard again for this long is dropped (seconds; they come every
@@ -79,6 +86,64 @@ impl Tables {
         self.send(table, game::VIEW, blob);
         self.sent = Some((now, self.out.clone()));
     }
+
+    /// This player's table closes: its last view goes first if [`VIEW_GAP`] still held it
+    /// back, so the end of a staked match is never lost to a quick leave.
+    fn close_view(&mut self) {
+        let Some((t, g, b)) = self.out.take() else { return };
+        if self.on && b.len() <= VIEW_MAX && self.sent.as_ref().is_none_or(|s| s.1.as_ref() != Some(&(t, g, b.clone()))) {
+            self.send(t, game::VIEW, view_blob(g, &b));
+            // Older than any gap: the empty view that says the table is left goes next.
+            self.sent = Some((f32::MIN, Some((t, g, b))));
+        }
+    }
+
+    /// The host says `from`'s game started again (`run`, its count of that player's runs), or
+    /// this guest found the host's own did (`from` 0). `open`: a table is open here.
+    fn started_again(&mut self, from: u8, run: u8, open: bool) {
+        if from == 0 && !self.host {
+            // The new host run counts the players' runs from the start.
+            self.runs.clear();
+            self.host_again |= open;
+        }
+        if self.runs.insert(from, run) == Some(run) {
+            return;
+        }
+        if open && !self.new_run.contains(&from) {
+            info!("co-op matches: {}'s game started again: it is in no match now", self.name(from));
+            self.new_run.push(from);
+        }
+        self.here.remove(&from);
+        self.seen.remove(&from);
+    }
+
+    /// Whether `player` was counted as gone without a word ([`Tables::dropped`]), once.
+    pub fn take_dropped(&mut self, player: u8) -> bool {
+        let was = self.dropped.contains(&player);
+        self.dropped.retain(|p| *p != player);
+        was
+    }
+
+    /// How the staked match at `owner`'s `table` ended, if it said so.
+    pub fn end_heard(&self, owner: u8, table: u32) -> Option<End> {
+        self.ended.get(&owner).filter(|e| e.0 == table).map(|e| e.1.clone())
+    }
+
+    /// The first of a staked match's `players` whose link is lost for now: the match waits
+    /// for it, so that no pot is won with a stake that may turn out never paid.
+    pub fn waits_for(&self, players: &[u8]) -> Option<u8> {
+        players.iter().copied().find(|p| self.lost.contains(p))
+    }
+}
+
+/// How the staked match in a view of game `g` ended, if it did.
+fn view_end(g: u8, blob: &[u8]) -> Option<End> {
+    match g {
+        game::DARTS => DartsView::decode(blob)?.bets,
+        game::POOL => crate::pool::PoolView::decode(blob)?.bets,
+        _ => None,
+    }?
+    .end
 }
 
 /// A view's blob: the game's byte, then the game's view.
@@ -182,13 +247,13 @@ fn read_hit(r: &mut R) -> Option<fnv_game::darts::Hit> {
 
 /// A players' match's stake at a table, as its owner's view carries it to the others
 /// (`crate::stake`; the owner leads and decides it): every seat's caps and last offer, the
-/// owner's own among them, the stake once agreed, and the players who left a staked match
-/// (each loses its own; the others share it).
+/// owner's own among them, the stake once agreed, and how the match ended once it did (the
+/// one word every seat settles by).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StakeView {
     pub seats: Vec<(u8, u32, Option<u32>)>,
     pub agreed: Option<u32>,
-    pub gone: Vec<u8>,
+    pub end: Option<End>,
 }
 
 /// No offer yet, on the wire.
@@ -201,8 +266,14 @@ impl StakeView {
             w.u8(*p).u32(*funds).u32(offer.unwrap_or(NO_OFFER));
         }
         w.u32(self.agreed.unwrap_or(NO_OFFER));
-        w.u8(self.gone.len().min(4) as u8);
-        for p in self.gone.iter().take(4) {
+        let (how, who): (u8, &[u8]) = match &self.end {
+            None => (0, &[]),
+            Some(End::Won(who)) => (1, who.as_slice()),
+            Some(End::Left(who)) => (2, who.as_slice()),
+            Some(End::Back) => (3, &[]),
+        };
+        w.u8(how).u8(who.len().min(4) as u8);
+        for p in who.iter().take(4) {
             w.u8(*p);
         }
     }
@@ -217,15 +288,23 @@ impl StakeView {
             seats.push((r.u8()?, r.u32()?, Some(r.u32()?).filter(|o| *o != NO_OFFER)));
         }
         let agreed = Some(r.u32()?).filter(|o| *o != NO_OFFER);
-        let ng = r.u8()? as usize;
-        if ng > 4 {
+        let how = r.u8()?;
+        let nw = r.u8()? as usize;
+        if nw > 4 {
             return None;
         }
-        let mut gone = Vec::new();
-        for _ in 0..ng {
-            gone.push(r.u8()?);
+        let mut who = Vec::new();
+        for _ in 0..nw {
+            who.push(r.u8()?);
         }
-        Some(StakeView { seats, agreed, gone })
+        let end = match (how, who.is_empty()) {
+            (0, true) => None,
+            (1, false) => Some(End::Won(who)),
+            (2, false) => Some(End::Left(who)),
+            (3, true) => Some(End::Back),
+            _ => return None,
+        };
+        Some(StakeView { seats, agreed, end })
     }
 }
 
@@ -580,10 +659,23 @@ pub(crate) fn take_views(time: Res<Time<Real>>, mut tables: ResMut<Tables>, open
     // Who left which table matters only for the table open here.
     let at = open.0.map(|o| o.1);
     tables.left.retain(|l| Some(l.1) == at);
+    tables.ended.retain(|_, e| Some(e.0) == at);
+    if at.is_none() {
+        tables.new_run.clear();
+        tables.host_again = false;
+    }
     for (from, table, blob) in tables.take_actions(game::VIEW) {
+        // For everyone, not for a table: that player's game started again, its run's number.
+        if table == game::EVERYONE {
+            if let [run] = blob[..] {
+                tables.started_again(from, run, at.is_some());
+            }
+            continue;
+        }
         match read_view(&blob) {
             Some(None) => {
-                if !tables.left.contains(&(from, table)) {
+                // A new run closing the table is not its old run leaving the match.
+                if !tables.left.contains(&(from, table)) && !tables.new_run.contains(&from) {
                     tables.left.push((from, table));
                 }
                 tables.here.remove(&from);
@@ -598,6 +690,9 @@ pub(crate) fn take_views(time: Res<Time<Real>>, mut tables: ResMut<Tables>, open
                     heard.push((from, g));
                     info!("co-op matches: {} is at {} ({table:#010X})", tables.name(from), game::word(g));
                 }
+                if let Some(end) = view_end(g, v).filter(|_| Some(table) == at) {
+                    tables.ended.insert(from, (table, end));
+                }
                 tables.seen.insert(from, (table, g, v.to_vec(), now));
             }
             _ => {}
@@ -607,11 +702,37 @@ pub(crate) fn take_views(time: Res<Time<Real>>, mut tables: ResMut<Tables>, open
 }
 
 /// Whether the owner of the match at `table` is gone for good: it said it left that table
-/// ([`owner_left`]), or it is no longer around (it left the session or the place). An owner
-/// still around that said nothing has only stalled, a lost link included: its match is
-/// still its own to settle.
+/// ([`owner_left`]), its game started again ([`Tables::new_run`]: the new run knows no
+/// match), or it is no longer around (it left the session or the place). An owner still
+/// around that said nothing has only stalled, a lost link included: its match is still its
+/// own to settle.
 pub fn owner_gone(t: &Tables, owner: u8, table: u32) -> bool {
-    owner_left(t, owner, table) || !t.around.contains(&owner)
+    owner_left(t, owner, table) || t.new_run.contains(&owner) || !t.around.contains(&owner)
+}
+
+/// How a staked match at `owner`'s `table` ends for a player who joined it, `None` while it
+/// goes on: by the owner's word if it gave one; else, the owner gone, by how it went, which
+/// every seat heard alike from the host. `quiet`: the owner's view has been away a while.
+pub fn joined_end(t: &Tables, owner: u8, table: u32, quiet: bool) -> Option<End> {
+    if let Some(end) = t.end_heard(owner, table) {
+        Some(end)
+    } else if owner_left(t, owner, table) {
+        Some(End::Left(vec![owner]))
+    } else if t.over || t.host_again {
+        Some(End::Back)
+    } else {
+        (t.new_run.contains(&owner) || quiet && owner_gone(t, owner, table)).then_some(End::Back)
+    }
+}
+
+/// How a staked match ends for its owner when seat `from` is gone: `dropped`, without a word
+/// ([`Tables::take_dropped`]), or having said it leaves.
+pub fn seat_end(from: u8, dropped: bool) -> End {
+    if dropped {
+        End::Back
+    } else {
+        End::Left(vec![from])
+    }
 }
 
 /// Whether `owner` said it left `table` while this player had it open. It stays true if
@@ -631,7 +752,7 @@ pub fn seat_left(t: &Tables, p: u8) -> bool {
 /// (it left a staked match), or its seat is no longer among the players (the match was
 /// called off, or went on without it).
 pub fn leave_told(players: &[u8], bets: Option<&StakeView>, me: u8) -> bool {
-    bets.is_some_and(|b| b.gone.contains(&me)) || !players.contains(&me)
+    bets.is_some_and(|b| matches!(&b.end, Some(End::Left(gone)) if gone.contains(&me))) || !players.contains(&me)
 }
 
 /// The games whose joined players send a bare heartbeat view (the game byte alone: here, nothing to show).
@@ -659,7 +780,9 @@ fn seated_others(out: &(u32, u8, Vec<u8>), me: u8) -> Vec<u8> {
 }
 
 /// A seated player whose game drops out (its table's view stops coming) leaves the match as
-/// if it had said so: the owner's own Leave handling forfeits its stake and tells the others.
+/// if it had said so: the owner's own Leave handling ends the match and tells the others. A
+/// seat whose game started again is gone at once, and it did not leave ([`Tables::dropped`]):
+/// the new run never paid the stake.
 pub(crate) fn presence(mut tables: ResMut<Tables>, real: Res<Time<Real>>, mut missing: Local<std::collections::HashMap<u8, f32>>) {
     let now = real.elapsed_secs();
     let Some(out) = tables.out.clone().filter(|_| tables.on) else {
@@ -669,25 +792,32 @@ pub(crate) fn presence(mut tables: ResMut<Tables>, real: Res<Time<Real>>, mut mi
     let others = seated_others(&out, tables.me.unwrap_or(0));
     missing.retain(|p, _| others.contains(p));
     let around = tables.around.clone();
-    tables.dropped.retain(|p| !around.contains(p));
+    // The owner's Leave handling takes these ([`Tables::take_dropped`]).
+    tables.dropped.retain(|p| others.contains(p));
+    let new_run = tables.new_run.clone();
+    if !out.2.is_empty() {
+        // This player's own table: a run from before a match has no part in the next one.
+        tables.new_run.clear();
+    }
     for p in others {
         let beat = tables.here.get(&p).is_some_and(|(t, g, at)| *t == out.0 && *g == out.1 && now - at < VIEW_STALE);
         let here = beat || tables.view(p).is_some_and(|v| v.0 == out.0 && v.1 == out.1);
-        if here {
+        let again = new_run.contains(&p);
+        if here && !again {
             missing.remove(&p);
             continue;
         }
         // A lost link is waited for, and the seat's time starts again when it is back (its
         // heartbeat comes a moment after its link).
-        if !seat_left(&tables, p) {
+        if !again && !seat_left(&tables, p) {
             missing.insert(p, now);
             continue;
         }
         let since = *missing.entry(p).or_insert(now);
-        if now - since >= SEAT_ABSENT {
+        if again || now - since >= SEAT_ABSENT {
             missing.remove(&p);
-            // Gone from the session without a word: nobody takes its stake.
-            if !around.contains(&p) && !tables.dropped.contains(&p) {
+            // Gone without a word: nobody takes its stake.
+            if (again || !around.contains(&p)) && !tables.dropped.contains(&p) {
                 tables.dropped.push(p);
             }
             warn!("co-op matches: {} dropped out of the {} match: counted as left", tables.name(p), game::word(out.1));
@@ -730,7 +860,14 @@ pub(crate) fn publish(
         }
     }
     open.set_if_neq(OpenTable(at));
+    let held = darts.as_deref().and_then(|d| d.0.as_ref()).is_some_and(|d| d.staked()) || pool.as_deref().and_then(|p| p.0.as_ref()).is_some_and(|p| p.stakes.open());
+    if tables.stake_held != held {
+        tables.stake_held = held;
+    }
     if tables.out != out {
+        if out.is_none() {
+            tables.close_view();
+        }
         tables.out = out;
     }
     tables.send_view(real.elapsed_secs());
@@ -830,7 +967,7 @@ mod tests {
 
     #[test]
     fn a_leaving_player_waits_for_the_owners_word() {
-        let bets = |agreed, gone: Vec<u8>| StakeView { seats: Vec::new(), agreed, gone };
+        let bets = |agreed, gone: Vec<u8>| StakeView { seats: Vec::new(), agreed, end: (!gone.is_empty()).then_some(End::Left(gone)) };
         assert!(!leave_told(&[0, 1], Some(&bets(None, Vec::new())), 1), "the owner has not heard the Leave yet");
         assert!(!leave_told(&[0, 1], Some(&bets(Some(50), Vec::new())), 1), "agreed meanwhile: the stake is taken first, then the answer");
         assert!(leave_told(&[0, 1], Some(&bets(Some(50), vec![1])), 1), "left a staked match: its stake is lost");
@@ -851,6 +988,169 @@ mod tests {
         t.left.clear();
         t.around.clear();
         assert!(owner_gone(&t, 0, 7), "gone from the session or the place");
+    }
+
+    /// An app with the matches' view systems, this player `me` with `out` open.
+    fn app(me: u8, out: (u32, u8, Vec<u8>)) -> App {
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>();
+        app.insert_resource(OpenTable(Some((out.1, out.0))));
+        app.insert_resource(Tables { on: true, me: Some(me), around: vec![0, 1, 2, 3], out: Some(out), ..Tables::default() });
+        app.add_systems(Update, (take_views, presence).chain());
+        app
+    }
+
+    fn hear(app: &mut App, from: u8, table: u32, blob: Vec<u8>) {
+        app.world_mut().resource_mut::<Tables>().actions_in.push((from, table, game::VIEW, blob));
+    }
+
+    #[test]
+    fn a_seat_whose_game_started_again_is_gone_without_a_word() {
+        let mut app = app(0, (7, game::DARTS, view(0, vec![0, 1, 2]).encode()));
+        hear(&mut app, 1, 7, view_blob(game::DARTS, &[]));
+        hear(&mut app, 2, 7, view_blob(game::DARTS, &[]));
+        app.update();
+        assert!(app.world().resource::<Tables>().actions_in.is_empty(), "both are there");
+        // Player 1's game crashed and is back in the session within the wait: around, its
+        // link not lost, its last heartbeat still fresh.
+        hear(&mut app, 1, game::EVERYONE, vec![1]);
+        app.update();
+        let mut t = app.world_mut().resource_mut::<Tables>();
+        assert_eq!(t.actions_in, vec![(1, 7, game::DARTS, DartsAction::Leave.encode())]);
+        let dropped = t.take_dropped(1);
+        assert_eq!(seat_end(1, dropped), End::Back, "its new run never paid: nobody takes its stake");
+        assert!(!t.take_dropped(1), "once");
+        assert!(t.new_run.is_empty(), "the next match at this table is not its old run's");
+        assert_eq!(seat_end(2, t.take_dropped(2)), End::Left(vec![2]), "a player that says it leaves loses its stake");
+    }
+
+    #[test]
+    fn a_new_run_is_forgotten_while_no_table_is_open() {
+        let mut app = app(0, (7, game::DARTS, view(0, vec![0]).encode()));
+        app.insert_resource(OpenTable(None));
+        hear(&mut app, 1, game::EVERYONE, vec![1]);
+        app.update();
+        assert!(app.world().resource::<Tables>().new_run.is_empty());
+    }
+
+    #[test]
+    fn a_restart_said_twice_counts_once() {
+        let mut app = app(2, (7, game::DARTS, Vec::new()));
+        hear(&mut app, 1, game::EVERYONE, vec![1]);
+        app.update();
+        assert_eq!(joined_end(app.world().resource::<Tables>(), 1, 7, false), Some(End::Back));
+        // The new run plays at its board, and this guest's stream starts again: the host says
+        // the old restart once more.
+        app.world_mut().resource_mut::<Tables>().new_run.clear();
+        hear(&mut app, 1, 7, staked(None));
+        hear(&mut app, 1, game::EVERYONE, vec![1]);
+        app.update();
+        let t = app.world().resource::<Tables>();
+        assert!(t.new_run.is_empty() && t.seen.contains_key(&1), "its match goes on");
+        // Its next restart is another.
+        hear(&mut app, 1, game::EVERYONE, vec![2]);
+        app.update();
+        assert_eq!(joined_end(app.world().resource::<Tables>(), 1, 7, false), Some(End::Back));
+    }
+
+    #[test]
+    fn a_new_host_run_ends_a_guests_own_board_and_anothers() {
+        // At this guest's own board: the host's seat left without a word, not by its choice.
+        let mut own = app(1, (7, game::DARTS, view(1, vec![1, 0]).encode()));
+        hear(&mut own, 0, 7, view_blob(game::DARTS, &[]));
+        own.update();
+        assert!(!own.world().resource::<Tables>().host_again);
+        hear(&mut own, 0, game::EVERYONE, vec![1]);
+        own.update();
+        let mut t = own.world_mut().resource_mut::<Tables>();
+        assert!(t.host_again, "the owner settles by this first");
+        let dropped = t.take_dropped(0);
+        assert_eq!(seat_end(0, dropped), End::Back, "nobody takes the host's stake");
+        // At another guest's board, the host no part of the match.
+        let mut other = app(2, (7, game::DARTS, Vec::new()));
+        hear(&mut other, 0, game::EVERYONE, vec![1]);
+        other.update();
+        assert_eq!(joined_end(other.world().resource::<Tables>(), 1, 7, false), Some(End::Back));
+    }
+
+    fn staked(end: Option<End>) -> Vec<u8> {
+        let mut v = view(0, vec![0, 1, 2, 3]);
+        v.bets = Some(StakeView { seats: Vec::new(), agreed: Some(50), end });
+        view_blob(game::DARTS, &v.encode())
+    }
+
+    #[test]
+    fn every_seat_settles_by_the_owners_word() {
+        // Players 1 and 2 at player 0's board; player 3 dropped. Player 1's game still lists
+        // it, player 2's does not any more: before, one took a share and the other did not.
+        let ends: Vec<Option<End>> = [(1, vec![0, 2, 3]), (2, vec![0, 1])]
+            .into_iter()
+            .map(|(me, around)| {
+                let mut app = app(me, (7, game::DARTS, Vec::new()));
+                app.world_mut().resource_mut::<Tables>().around = around;
+                hear(&mut app, 0, 7, staked(None));
+                app.update();
+                assert_eq!(joined_end(app.world().resource::<Tables>(), 0, 7, true), None, "it goes on");
+                // The end and the owner's leaving after it, read in one frame.
+                hear(&mut app, 0, 7, staked(Some(End::Back)));
+                hear(&mut app, 0, 7, Vec::new());
+                app.update();
+                joined_end(app.world().resource::<Tables>(), 0, 7, false)
+            })
+            .collect();
+        assert_eq!(ends, vec![Some(End::Back), Some(End::Back)]);
+    }
+
+    #[test]
+    fn a_gone_owner_ends_the_match_by_how_it_went() {
+        let t = || Tables { on: true, me: Some(1), around: vec![0, 2], ..Tables::default() };
+        assert_eq!(joined_end(&t(), 0, 7, true), None, "only stalled");
+        assert_eq!(joined_end(&Tables { left: vec![(0, 7)], ..t() }, 0, 7, false), Some(End::Left(vec![0])), "it said it left");
+        assert_eq!(joined_end(&Tables { new_run: vec![0], ..t() }, 0, 7, false), Some(End::Back), "its game started again");
+        assert_eq!(joined_end(&Tables { around: vec![2], ..t() }, 0, 7, true), Some(End::Back), "out of the session");
+        assert_eq!(joined_end(&Tables { over: true, ..t() }, 0, 7, false), Some(End::Back), "the session ended: at once, before the autosave");
+        let won = Tables { over: true, ended: [(0, (7, End::Won(vec![0])))].into(), ..t() };
+        assert_eq!(joined_end(&won, 0, 7, false), Some(End::Won(vec![0])), "a match already won stays won");
+    }
+
+    #[test]
+    fn a_table_closing_sends_its_last_view_first() {
+        let mut t = Tables { on: true, me: Some(0), ..Tables::default() };
+        t.out = Some((7, game::DARTS, vec![1]));
+        t.send_view(1.0);
+        // The match ended just after: its view is still held back when the table closes.
+        t.out = Some((7, game::DARTS, vec![2]));
+        t.send_view(1.0 + VIEW_GAP / 2.0);
+        t.close_view();
+        t.send_view(1.0 + VIEW_GAP / 2.0);
+        let blobs: Vec<Vec<u8>> = t.actions_out.iter().map(|a| a.2.clone()).collect();
+        assert_eq!(blobs, vec![vec![game::DARTS, 1], vec![game::DARTS, 2], Vec::new()]);
+        assert_eq!(t.actions_out[2].0, 7, "the table it left");
+    }
+
+    #[test]
+    fn a_staked_match_waits_for_a_lost_link() {
+        let t = Tables { on: true, me: Some(0), around: vec![1, 2], lost: vec![2, 4], ..Tables::default() };
+        assert_eq!(t.waits_for(&[0, 1, 2]), Some(2));
+        assert_eq!(t.waits_for(&[0, 1]), None, "player 4 is not in this match");
+    }
+
+    #[test]
+    fn a_stakes_end_reads_back() {
+        for end in [None, Some(End::Won(vec![1, 3])), Some(End::Left(vec![2])), Some(End::Back)] {
+            let v = StakeView { seats: vec![(0, 500, Some(50)), (1, 300, None)], agreed: Some(50), end };
+            let mut w = W::default();
+            v.write(&mut w);
+            let mut r = R(&w.0);
+            assert_eq!(StakeView::read(&mut r), Some(v));
+            assert!(r.done());
+        }
+        // No seats, no stake; then won by nobody, left by nobody, and an end there is not.
+        for end in [[1, 0], [2, 0], [9, 0]] {
+            let mut w = W::default();
+            w.u8(0).u32(NO_OFFER).u8(end[0]).u8(end[1]);
+            assert_eq!(StakeView::read(&mut R(&w.0)), None, "{end:?}");
+        }
     }
 
     #[test]
