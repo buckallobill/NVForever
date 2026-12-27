@@ -705,7 +705,9 @@ impl Phase2cBridge {
                 if live_id != b.form_id {
                     rebind.insert(b.form_id, live_id);
                 }
-            } else if st.occupied_forms.insert(b.form_id) {
+            } else if fnv_codemod::phase2c::is_runtime_form_id(b.form_id)
+                && st.occupied_forms.insert(b.form_id)
+            {
                 st.bindings.insert(key, b.form_id);
             } else if let Some(fresh) = st.free_form() {
                 st.bindings.insert(key, fresh);
@@ -724,7 +726,9 @@ impl Phase2cBridge {
             let key = (b.mod_id.clone(), b.content_key.clone());
             let id = if let Some(&live) = st.bindings.get(&key) {
                 live
-            } else if st.occupied_forms.insert(b.form_id) {
+            } else if fnv_codemod::phase2c::is_runtime_form_id(b.form_id)
+                && st.occupied_forms.insert(b.form_id)
+            {
                 b.form_id
             } else if let Some(fresh) = st.free_form() {
                 fresh

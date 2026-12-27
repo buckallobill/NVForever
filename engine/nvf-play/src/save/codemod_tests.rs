@@ -290,6 +290,54 @@ fn parked_ids_leave_holes_free_and_follow_numeric_trunk_cargo() {
     assert_eq!(ids, [base + 1, base + 2]);
 }
 
+#[test]
+fn parked_world_ref_and_rescued_pack_survive_another_disabled_load() {
+    use fnv_codemod::phase2c::{Phase2cHost, RuntimeFormKind};
+    use fnv_sim::FormId;
+    let dir = tempfile::tempdir().unwrap();
+    let world = play_world(dir.path());
+    let mut game = world.resource::<ScriptState>().rt.as_ref().unwrap().game.snapshot();
+    let base = fnv_save::CODEMOD_RUNTIME_FORM_BASE;
+    let mut pack = fnv_sim::Inventory::new();
+    let extra = fnv_sim::inventory::Extra { mods: 3, magazine: Some(2), ..Default::default() };
+    pack.add_extra(FormId(base + 1), 7, extra);
+    let player: fnv_sim::world::RefState = serde_json::from_value(serde_json::json!({
+        "base": FormId::PLAYER_BASE, "cell": null, "pos": [0,0,0], "rot": [0,0,0],
+        "enabled": true, "deleted": false, "count": 1, "open": false, "inventory": pack
+    })).unwrap();
+    game.sim.refs.insert(FormId::PLAYER_REF, player);
+    let forms = fnv_save::RuntimeFormsSection::new(["object", "item", "owner"].into_iter().enumerate()
+        .map(|(i, key)| fnv_save::RuntimeFormBinding {
+            mod_id: "off".into(), content_key: key.into(), kind: ["misc", "weapon", "faction"][i].into(),
+            form_id: base + i as u32, fallback_name: None, fallback_base: None,
+        }).collect());
+    let mut cars = guests_objects("off");
+    let v = &mut cars.vehicles[0];
+    v.trunk_items.clear();
+    v.object.as_mut().unwrap().kind = fnv_save::SavedObjectKind::WorldRef {
+        base, cell: None, rotation: [0.; 3], scale: 1.,
+    };
+    v.owner_kind = Some("faction".into());
+    v.owner_id = Some(base + 2);
+    let bridge = crate::codemod_p2c::Phase2cBridge::default();
+    bridge.allocate_runtime_form("other", "first", RuntimeFormKind::Misc).unwrap();
+    let (_, gone) = bridge.plan_runtime_forms_restore(&forms, &Default::default());
+    let mut parked = ParkedContainers::capture(&game, &forms, &gone, Some(&cars));
+    parked.prepare(&mut game, Some(&bridge), Some(&mut cars));
+    assert!(game.sim.refs[&FormId::PLAYER_REF].inventory.as_ref().unwrap().is_empty());
+    assert!(matches!(&cars.vehicles[0].object.as_ref().unwrap().kind,
+        fnv_save::SavedObjectKind::WorldRef { base: id, .. } if *id == base + 1));
+    assert_eq!(cars.vehicles[0].owner_id, Some(base + 3));
+    let mut body = SaveBody::new(game, EngineSnapshot::new());
+    body.codemod_vehicles_v1 = Some(cars);
+    parked.merge(&mut body);
+    parked.merge(&mut body);
+    let saved: SaveBody = serde_json::from_slice(&serde_json::to_vec(&body).unwrap()).unwrap();
+    let pack = saved.game.sim.refs[&FormId::PLAYER_REF].inventory.as_ref().unwrap();
+    assert_eq!(pack.groups().collect::<Vec<_>>(), [(FormId(base + 2), extra, 7)]);
+    assert_eq!(saved.runtime_forms_v1.unwrap().bindings.len(), 3);
+}
+
 #[derive(Clone, Default)]
 struct Log(Arc<Mutex<Vec<u8>>>);
 

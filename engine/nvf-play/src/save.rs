@@ -327,7 +327,9 @@ pub struct OrderChange {
 #[derive(Default)]
 pub(crate) struct ParkedContainers {
     refs: BTreeMap<fnv_sim::FormId, fnv_sim::world::RefState>,
-    /// The mods' forms that they, or the cargo of saved vehicles, name.
+    /// What the player carries of those mods and does not wear.
+    pack: fnv_sim::Inventory,
+    /// The mods' forms that these, or saved vehicles and their cargo, name.
     bindings: Vec<fnv_save::RuntimeFormBinding>,
     /// Those with another number in this run than in the save read.
     assigned: BTreeMap<u32, u32>,
@@ -345,6 +347,15 @@ impl ParkedContainers {
             .map(|b| b.form_id).collect();
         let mut parked = Self::default();
         let mut needed = std::collections::BTreeSet::new();
+        if !gone.is_empty() {
+            if let Some(pack) = game.sim.refs.get(&fnv_sim::FormId::PLAYER_REF).and_then(|r| r.inventory.as_ref()) {
+                for (item, extra, n) in pack.groups().filter(|(id, e, _)| gone.contains(&id.0) && !e.live && !e.equipped) {
+                    parked.pack.add_extra(item, n, extra);
+                    needed.insert(item.0);
+                    needed.extend(extra.owner.map(|id| id.0));
+                }
+            }
+        }
         if !bases.is_empty() {
             for (&id, r) in game.sim.refs.range(fnv_sim::FormId::FIRST_DYNAMIC..) {
                 if r.deleted() || !bases.contains(&r.base.0) {
@@ -361,9 +372,20 @@ impl ParkedContainers {
                 }
             }
         }
-        for stack in vehicles.into_iter().flat_map(|s| &s.vehicles).flat_map(|v| &v.trunk_items) {
-            needed.insert(stack.item);
-            needed.extend(stack.owner);
+        for v in vehicles.into_iter().flat_map(|s| &s.vehicles) {
+            if let Some(fnv_save::SavedObjectKind::WorldRef { base, cell, .. }) =
+                v.object.as_ref().map(|o| &o.kind)
+            {
+                needed.insert(*base);
+                needed.extend(*cell);
+            }
+            if v.owner_kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("npc") || k.eq_ignore_ascii_case("faction")) {
+                needed.extend(v.owner_id);
+            }
+            for stack in &v.trunk_items {
+                needed.insert(stack.item);
+                needed.extend(stack.owner);
+            }
         }
         parked.bindings = forms.bindings.iter()
             .filter(|b| fnv_save::is_codemod_runtime_form(b.form_id) && needed.contains(&b.form_id)).cloned().collect();
@@ -382,13 +404,29 @@ impl ParkedContainers {
         for id in self.refs.keys() {
             game.sim.refs.remove(id);
         }
+        if let Some(pack) = game.sim.refs.get_mut(&fnv_sim::FormId::PLAYER_REF).and_then(|r| r.inventory.as_mut()) {
+            for (item, extra, _) in self.pack.groups() {
+                let _ = pack.take_group(item, extra);
+            }
+        }
         let Some(bridge) = bridge else { return };
         let moved = bridge.reserve_parked(&self.bindings);
         // These numeric fields live outside GameSnapshot's FormID walker.
         let remap = |id: u32| moved.get(&id).copied().unwrap_or(id);
-        for stack in vehicles.into_iter().flat_map(|s| &mut s.vehicles).flat_map(|v| &mut v.trunk_items) {
-            stack.item = remap(stack.item);
-            stack.owner = stack.owner.map(remap);
+        for v in vehicles.into_iter().flat_map(|s| &mut s.vehicles) {
+            if let Some(fnv_save::SavedObjectKind::WorldRef { base, cell, .. }) =
+                v.object.as_mut().map(|o| &mut o.kind)
+            {
+                *base = remap(*base);
+                *cell = cell.map(remap);
+            }
+            if v.owner_kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("npc") || k.eq_ignore_ascii_case("faction")) {
+                v.owner_id = v.owner_id.map(remap);
+            }
+            for stack in &mut v.trunk_items {
+                stack.item = remap(stack.item);
+                stack.owner = stack.owner.map(remap);
+            }
         }
         self.assigned = moved;
     }
@@ -403,7 +441,7 @@ impl ParkedContainers {
         let mut taken: std::collections::BTreeSet<u32> = forms.bindings.iter().map(|b| b.form_id).collect();
         let mut active: BTreeMap<_, _> = forms.bindings.iter()
             .map(|b| ((b.mod_id.clone(), b.content_key.clone()), b.form_id)).collect();
-        let mut free = fnv_save::CODEMOD_RUNTIME_FORM_BASE..fnv_save::CODEMOD_RUNTIME_FORM_END;
+        let mut free = fnv_codemod::phase2c::CODEMOD_RUNTIME_FORM_BASE..fnv_codemod::phase2c::CODEMOD_RUNTIME_FORM_END;
         let mut moved = BTreeMap::new();
         let mut gone = std::collections::BTreeSet::new();
         for b in &self.bindings {
@@ -425,6 +463,23 @@ impl ParkedContainers {
             }
             if id != b.form_id {
                 moved.insert(b.form_id, id);
+            }
+        }
+        if let Some(pack) = body.game.sim.refs.get_mut(&fnv_sim::FormId::PLAYER_REF).and_then(|r| r.inventory.as_mut()) {
+            let remap = |id: fnv_sim::FormId| fnv_sim::FormId(moved.get(&id.0).copied().unwrap_or(id.0));
+            let present: std::collections::BTreeSet<_> = self.pack.iter()
+                .map(|(id, _)| remap(id)).filter(|&id| pack.count(id) > 0).collect();
+            for (item, mut extra, n) in self.pack.groups() {
+                if gone.contains(&item.0) || present.contains(&remap(item)) {
+                    continue;
+                }
+                extra.owner = extra.owner.map(remap);
+                let id = remap(item);
+                if pack.count(id).checked_add(n).is_some() {
+                    pack.add_extra(id, n, extra);
+                } else {
+                    warn!("save: no room for {n} parked units of {id}");
+                }
             }
         }
         let mut refs = self.refs.clone();
