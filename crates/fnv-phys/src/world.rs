@@ -482,6 +482,8 @@ pub struct PhysWorld {
     pub(crate) rig_bodies: Vec<crate::rig_collision::Live>,
     /// The rigs only the own player bumps into, by an id of its own, a list of parts each. In no query.
     pub(crate) local_rigs: Vec<(u32, Vec<crate::rig_collision::LocalPart>)>,
+    /// Last step each vehicle was held by, or still leaning on, a local rig.
+    pub(crate) local_rig_holds: HashMap<(RigidBodyHandle, u32), u64>,
     /// The boxes round mod rigs by reference id ([`PhysWorld::set_rig_box`]).
     pub(crate) rig_boxes: Vec<(u32, ColliderHandle)>,
     pub(crate) w: PhysicsWorld,
@@ -636,6 +638,7 @@ impl PhysWorld {
             k,
             rig_bodies: Vec::new(),
             local_rigs: Vec::new(),
+            local_rig_holds: HashMap::new(),
             rig_boxes: Vec::new(),
             terrain: BTreeMap::new(),
             landless_cells: None,
@@ -2335,6 +2338,7 @@ impl PhysWorld {
             k: self.k,
             rig_bodies: Vec::new(),
             local_rigs: Vec::new(),
+            local_rig_holds: HashMap::new(),
             rig_boxes: self.rig_boxes.clone(),
             terrain: self.terrain.clone(),
             landless_cells: self.landless_cells.clone(),

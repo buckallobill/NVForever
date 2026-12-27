@@ -809,6 +809,7 @@ impl PhysWorld {
         v.ai_drive = None;
         v.pending_forces.clear();
         v.pending_torques.clear();
+        self.local_rig_holds.retain(|(body, _), _| *body != v.body);
         b.set_position(pose, true);
         b.set_linvel(Vector::ZERO, true);
         b.set_angvel(Vector::ZERO, true);
@@ -825,6 +826,7 @@ impl PhysWorld {
             return false;
         };
         self.vehicle_bodies.remove(&v.body);
+        self.local_rig_holds.retain(|(body, _), _| *body != v.body);
         self.pass_through.remove(&v.body);
         self.remove_body(v.body);
         self.mark_dirty(crate::world::DirtyBy::Other);
@@ -2993,17 +2995,21 @@ mod tests {
         assert!(state.pos[0].hypot(state.pos[1]) < 20.);
     }
 
-    #[test]
-    fn a_local_rig_stops_a_vehicle_and_lets_it_leave() {
-        let wall = crate::rig_collision::Primitive {
+    fn local_wall(y: f32) -> crate::rig_collision::Primitive {
+        crate::rig_collision::Primitive {
             rig: 3,
             geometry: crate::rig_collision::Geometry::Box([200., 10., 100.]),
-            pos: [0., 300., 50.],
+            pos: [0., y, 50.],
             rot: [0., 0., 0., 1.],
             actors: true,
             world: false,
             ignore: std::sync::Arc::from([7]),
-        };
+        }
+    }
+
+    #[test]
+    fn a_local_rig_stops_a_vehicle_and_lets_it_leave() {
+        let wall = local_wall(300.);
         for rig in [false, true] {
             let mut w = flat_ground_world();
             let vid = VEHICLE_PHYS_ID_BASE + 1;
@@ -3015,7 +3021,8 @@ mod tests {
                     half_extents: [52.0, 96.0, 28.0],
                     com_offset: [0.0, 0.0, -8.0],
                     wheels: buggy_wheels(),
-                    tuning: VehicleTuning::default(),
+                    // Even the drive against the wall can exceed this every step.
+                    tuning: VehicleTuning { impact_threshold: 50., ..Default::default() },
                     position: [0.0, 0.0, 60.0],
                     rotation: [0.0, 0.0, 0.0, 1.0],
                 },
@@ -3024,13 +3031,16 @@ mod tests {
             for _ in 0..90 {
                 w.step();
             }
-            if rig {
-                w.sync_local_rig_colliders([(1, [wall.clone()].as_slice())]);
-            }
             assert!(w.set_vehicle_controls(vid, VehicleControls { throttle: 1.0, ..Default::default() }));
+            let mut hits = 0;
             for _ in 0..240 {
+                if rig {
+                    w.sync_local_rig_colliders([(1, std::slice::from_ref(&wall))]);
+                }
                 w.step();
+                hits += w.drain_vehicle_impacts().iter().filter(|hit| hit.hit_ref.is_none()).count();
             }
+            assert_eq!(hits, usize::from(rig));
             let y = w.vehicle_state(vid).expect("state").pos[1];
             if !rig {
                 assert!(y > 500., "{y}");
@@ -3057,6 +3067,64 @@ mod tests {
             }
             let y = w.vehicle_state(vid).expect("state").pos[1];
             assert!((y - stood).abs() < 3., "{stood} {y}");
+        }
+    }
+
+    #[test]
+    fn a_local_rig_reports_the_trucks_full_approach_on_the_first_of_two_steps() {
+        // No road or gravity, so the only loss apart from drag is the hold.
+        let mut w = PhysWorld::new(PhysParams { gravity: 0., ..Default::default() });
+        let id = VEHICLE_PHYS_ID_BASE + 1;
+        let truck = pickup_spec([0.; 3], [0., 0., 0., 1.]);
+        let mass = truck.mass;
+        let face = truck.half_extents[1] + 6.5;
+        w.add_vehicle(id, truck).unwrap();
+        w.sync_local_rig_colliders([(1, [local_wall(face + 10.)].as_slice())]);
+        assert!(w.apply_vehicle_hit_response(id, [3., 10., 0.], [0.; 3]));
+        w.step();
+        // The first step covers six units at about 5 m/s, with the sideways speed intact.
+        let vel = w.vehicle_state(id).unwrap().linear_vel;
+        assert!((4.0..6.0).contains(&(vel[1] * w.k)) && vel[0] * w.k > 2.9, "{vel:?}");
+        let hits = w.drain_vehicle_impacts();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        let hit = hits[0];
+        assert_eq!(hit.vehicle_id, id);
+        assert_eq!(hit.hit_ref, None);
+        assert_eq!(hit.chassis_contact, None);
+        assert_eq!(hit.solver_velocities, None);
+        assert!(hit.normal[1] > 0.99 && (hit.point[1] - face).abs() < 0.1, "{hit:?}");
+        assert!((hit.impulse / mass - 10.).abs() < 0.05, "{hit:?}");
+        assert_eq!(hit.total_impulse, hit.impulse);
+        w.step();
+        assert!(w.vehicle_state(id).unwrap().linear_vel[1].abs() * w.k < 0.1);
+        assert!(w.drain_vehicle_impacts().is_empty());
+
+        // Back clear and strike the same rig again.
+        assert!(w.apply_vehicle_hit_response(id, [0., -5., 0.], [0.; 3]));
+        for _ in 0..4 { w.step(); }
+        assert!(w.drain_vehicle_impacts().is_empty());
+        assert!(w.apply_vehicle_hit_response(id, [0., 10., 0.], [0.; 3]));
+        for _ in 0..6 { w.step(); }
+        assert_eq!(w.drain_vehicle_impacts().len(), 1);
+    }
+
+    #[test]
+    fn a_local_rig_makes_no_impact_on_a_creeping_or_standing_truck() {
+        for speed in [0.1, 0.] {
+            let mut w = PhysWorld::new(PhysParams { gravity: 0., ..Default::default() });
+            let id = VEHICLE_PHYS_ID_BASE + 1;
+            let truck = pickup_spec([0.; 3], [0., 0., 0., 1.]);
+            let front = truck.half_extents[1];
+            w.add_vehicle(id, truck).unwrap();
+            assert!(w.apply_vehicle_hit_response(id, [0., speed, 0.], [0.; 3]));
+            // The truck creeps to the skin, or the wall walks right up to it.
+            for i in 0..30 {
+                let gap = if speed == 0. { 20. - i as f32 } else { 1.5 };
+                w.sync_local_rig_colliders([(1, [local_wall(front + gap + 10.)].as_slice())]);
+                w.step();
+            }
+            assert!(w.vehicle_state(id).unwrap().linear_vel[1].abs() * w.k < 0.05);
+            assert!(w.drain_vehicle_impacts().is_empty(), "speed {speed}");
         }
     }
 

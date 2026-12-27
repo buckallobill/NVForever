@@ -259,12 +259,16 @@ impl PhysWorld {
                 (id, parts)
             })
             .collect();
+        if self.local_rigs.is_empty() {
+            self.local_rig_holds.clear();
+        }
     }
 
     /// Vehicles simulated here stop at a local rig as the own player does: what of their speed
     /// across the ground goes into it is taken away. The rig is not moved, and pushes none that
     /// stands.
     pub(crate) fn hold_vehicles_off_local_rigs(&mut self) {
+        use crate::vehicles::{VehicleImpact, MAX_IMPACT_EVENTS_PER_WORLD};
         use rapier3d::parry::query::{DefaultQueryDispatcher, QueryDispatcher};
         if self.local_rigs.is_empty() || self.vehicles.is_empty() {
             return;
@@ -276,7 +280,7 @@ impl PhysWorld {
         // Slower than this (m/s) it stands: an animal that walks up to it does not shove it.
         let still = 0.05;
         let dt = self.params.dt.max(1e-4);
-        for vehicle in self.vehicles.values().filter(|v| !v.proxy) {
+        for (&vehicle_id, vehicle) in self.vehicles.iter().filter(|(_, v)| !v.proxy) {
             let Some(co) = self.w.colliders.get(vehicle.collider) else { continue };
             let Some(body) = self.w.bodies.get(vehicle.body).filter(|b| b.is_dynamic()) else { continue };
             let Some(local) = co.position_wrt_parent() else { continue };
@@ -284,25 +288,64 @@ impl PhysWorld {
             let mut v = body.linvel();
             let reach = v.length() * dt + skin;
             let mut held = false;
-            for part in self.local_rigs.iter().flat_map(|(_, rig)| rig) {
-                let Ok(Some(t)) =
-                    DefaultQueryDispatcher.contact(&part.pose.inv_mul(&at), part.shape.as_ref(), co.shape(), reach)
-                else {
-                    continue;
-                };
-                let n = part.pose.rotation * t.normal1;
-                let out = Vector::new(n.x, n.y, 0.);
-                // Over or under it: no wall.
-                if out.length() < 0.3 {
-                    continue;
-                }
-                let out = out / out.length();
-                // How fast it may still close the gap: the gap in one step, and back out when inside.
-                let allowed = ((t.dist - skin) / dt).max(-(1.0_f32));
-                let toward = -v.dot(out);
-                if t.dist > -deep && toward > allowed.max(still) {
+            for (id, parts) in &self.local_rigs {
+                let pair = (vehicle.body, *id);
+                // Keep a hold through a pause in the throttle or a small sway of any part.
+                let was_held = self.local_rig_holds.contains_key(&pair);
+                let prediction = if was_held { reach.max(LEAN * k) } else { reach };
+                let mut keep_hold = false;
+                let mut impact: Option<VehicleImpact> = None;
+                for part in parts {
+                    let Ok(Some(t)) = DefaultQueryDispatcher.contact(
+                        &part.pose.inv_mul(&at), part.shape.as_ref(), co.shape(), prediction,
+                    ) else {
+                        continue;
+                    };
+                    keep_hold |= was_held && t.dist <= LEAN * k;
+                    if t.dist > reach || t.dist <= -deep {
+                        continue;
+                    }
+                    let n = part.pose.rotation * t.normal1;
+                    let out = Vector::new(n.x, n.y, 0.);
+                    // Over or under it: no wall.
+                    if out.length() < 0.3 {
+                        continue;
+                    }
+                    let out = out / out.length();
+                    // Close the gap in one step, and back out when inside.
+                    let allowed = ((t.dist - skin) / dt).max(-1.0);
+                    let toward = -v.dot(out);
+                    if !toward.is_finite() || toward <= allowed.max(still) {
+                        continue;
+                    }
                     v += out * (toward - allowed);
                     held = true;
+                    keep_hold = true;
+                    // Count the full approach on the first step, including the speed left
+                    // to close the gap. Backing out of overlap adds no incoming speed.
+                    let impulse = vehicle.spec.mass * toward;
+                    if !was_held
+                        && impulse.is_finite()
+                        && impulse >= vehicle.spec.tuning.impact_threshold.max(10.0)
+                        && impact.is_none_or(|hit| impulse > hit.impulse)
+                    {
+                        impact = Some(VehicleImpact {
+                            vehicle_id,
+                            hit_ref: None,
+                            chassis_contact: None,
+                            solver_velocities: None,
+                            impulse,
+                            total_impulse: impulse,
+                            point: (part.pose.transform_point(t.point1) / k).to_array(),
+                            normal: (-n).to_array(),
+                        });
+                    }
+                }
+                if keep_hold {
+                    self.local_rig_holds.insert(pair, self.steps);
+                }
+                if let Some(hit) = impact.filter(|_| self.vehicle_impacts.len() < MAX_IMPACT_EVENTS_PER_WORLD) {
+                    self.vehicle_impacts.push(hit);
                 }
             }
             if held {
@@ -311,6 +354,7 @@ impl PhysWorld {
                 }
             }
         }
+        self.local_rig_holds.retain(|_, step| *step == self.steps);
     }
 
     /// Hold back what of the step across the ground goes into a rig of

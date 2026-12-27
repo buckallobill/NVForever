@@ -642,6 +642,8 @@ end
 - Only this machine's own player is stopped as they walk, and the vehicles and ride meshes
   this machine drives itself. Other people, shots, the camera and paths do not meet it, and nothing is sent to
   other players.
+- A vehicle that hits the rig hard enough raises one `vehicle-impact` for the vehicle's mod
+  with no `hit_ref`. Keeping the throttle down against the rig does not repeat it.
 - Only `shapes` is read, 1 to 16 as `set_rig_colliders` takes them. A second call replaces
   the first. A mod has eight such rigs, beside its eight shared ones.
 - The shapes follow the rig and go with it. They do not push or carry anybody.
