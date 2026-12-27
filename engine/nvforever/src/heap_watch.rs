@@ -277,7 +277,7 @@ fn log_counts(
     images: Option<Res<Assets<Image>>>,
     materials: Option<Res<Assets<StandardMaterial>>>,
 ) {
-    tracing::info!(
+    info!(
         "heap watch: {} entities, {} meshes, {} images, {} standard materials",
         entities.count_spawned(),
         meshes.map_or(0, |a| a.len()),
@@ -290,25 +290,25 @@ fn log_counts(
 pub(crate) fn start_if_asked() {
     let Some(wait) = asked() else { return };
     if !cfg!(windows) {
-        tracing::warn!("heap watch: only on Windows");
+        warn!("heap watch: only on Windows");
         return;
     }
     let started = std::thread::Builder::new().name("heap-watch".into()).spawn(move || {
         std::thread::sleep(wait);
         *WATCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(Watch::default());
         ON.store(true, Ordering::Relaxed);
-        tracing::info!("heap watch: started; {}", nvf_play::mem_status::MemNow::read());
+        info!("heap watch: started; {}", nvf_play::mem_status::MemNow::read());
         loop {
             std::thread::sleep(EVERY);
             let lines = with_watch(Watch::report).unwrap_or_default();
-            tracing::info!(
+            info!(
                 "heap watch: {}; the engine's heap since the start of the watch: {:+} KB in {:+} blocks",
                 nvf_play::mem_status::MemNow::read(),
                 HELD_BYTES.load(Ordering::Relaxed) / 1024,
                 HELD_COUNT.load(Ordering::Relaxed),
             );
             for line in lines {
-                tracing::info!(
+                info!(
                     "heap watch: {} KB in {} blocks held since before the last report, {:+} KB in all since then, made at {}",
                     line.old_bytes / 1024,
                     line.old_count,
@@ -319,7 +319,7 @@ pub(crate) fn start_if_asked() {
         }
     });
     if let Err(e) = started {
-        tracing::warn!("heap watch: no thread: {e}");
+        warn!("heap watch: no thread: {e}");
     }
 }
 

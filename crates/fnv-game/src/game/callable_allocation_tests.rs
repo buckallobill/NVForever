@@ -475,10 +475,10 @@ fn code_mod_is_control_pressed_reads_the_players_controls() {
     g.input.disabled_controls.insert(9);
     assert_eq!(read(&mut g, &ctx, &run), XVal::Num(0.0), "a script disabled it");
     g.input.disabled_controls.clear();
-    g.menu = Some(crate::menus::INVENTORY);
+    g.menu = Some(crate::game::menus::INVENTORY);
     assert_eq!(read(&mut g, &ctx, &run), XVal::Num(0.0), "in a menu");
     g.menu = None;
-    for bad in [&[][..], &[XVal::Num(28.0)], &[XVal::Num(-1.0)], &[XVal::Num(8.5)], &[XVal::Num(9.0), XVal::Num(2.0)]] {
+    for bad in [&[] as &[XVal], &[XVal::Num(28.0)], &[XVal::Num(-1.0)], &[XVal::Num(8.5)], &[XVal::Num(9.0), XVal::Num(2.0)]] {
         assert!(matches!(g.invoke_gameplay_extender("IsControlPressed", &ctx, bad), Some(Err(_))), "{bad:?}");
     }
     ctx.on = Some(FormId(0x7A01));
