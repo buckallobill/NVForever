@@ -505,6 +505,10 @@ impl Shared {
                 let now = h.items(reference).unwrap_or_default();
                 let to = w.watchers.clone();
                 deltas_flush(reference, &to, &mut w.told, &now, &mut out);
+                // The host may have taken the same worn unit the guest is putting
+                // back. If only the final groups are compared, they look unchanged
+                // and the requester applies its result to stale group counts.
+                tell_groups(h, reference, w, None, &mut out);
             }
         }
         let mut result = Vec::with_capacity(moves.len());
@@ -1388,6 +1392,31 @@ mod tests {
         host.0.insert((PISTOL, Worn::new(Some(0.9), 0)), 1);
         let out = shared.sweep(&mut host);
         assert!(out.iter().all(|(_, l)| matches!(l, Loot::Groups { .. })) && out.len() == 2, "{out:?}");
+        assert!(shared.sweep(&mut host).is_empty());
+    }
+
+    #[test]
+    fn a_host_take_and_guest_put_of_the_same_group_do_not_hide_the_plain_unit() {
+        let modded = Worn::new(None, 4);
+        let original = Groups::from([((PISTOL, Worn::PLAIN), 1), ((PISTOL, modded), 1)]);
+        let mut host = Exact(original.clone());
+        let mut shared = Shared::default();
+        let mut guest = Guest::default();
+        guest.open(SAFE, counts(&original));
+        guest.wrote_groups(SAFE, original.clone());
+        for (_, msg) in shared.open(&mut host, 1, SAFE) {
+            guest.hear(&msg);
+        }
+        let mut copy = original.clone();
+        copy.insert((PISTOL, modded), 2);
+        let ask = guest.frame_groups(SAFE, &counts(&copy), &copy);
+        let [Loot::RequestGroups { moves, .. }] = ask.as_slice() else { panic!() };
+        assert_eq!(host.take_group(SAFE, PISTOL, modded, 1), 1);
+        for (_, msg) in shared.request_groups(&mut host, 1, SAFE, moves, items) {
+            guest.hear(&msg);
+        }
+        assert_eq!(host.0, original);
+        assert_eq!(guest.groups(SAFE), Some(original));
         assert!(shared.sweep(&mut host).is_empty());
     }
 
