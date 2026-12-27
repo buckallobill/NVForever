@@ -4,7 +4,7 @@
 //! Track the final rendered skeleton, including procedural overrides, in game space.
 use super::*;
 use bevy::math::Affine3A;
-use nvf_play::codemod_p2a::fnv_codemod::phase2d::{BodyKey, SeatExit, SeatMotion};
+use nvf_play::codemod_p2a::fnv_codemod::phase2d::{BodyKey, SeatMotion};
 use std::sync::Arc;
 
 mod keyed;
@@ -243,7 +243,7 @@ struct Rider {
 
 #[derive(Resource, Default)]
 pub(crate) struct History {
-    riders: HashMap<u8, Rider>,
+    riders: HashMap<VehicleOccupant, Rider>,
     original: Vec<(Entity, Transform)>,
     panels: HashMap<Entity, f32>,
     /// Doors a way out left open, and the seat it was: open for as long as that seat has exits.
@@ -275,6 +275,28 @@ fn sample(
         .filter_map(|e| Some((e, *transforms.get(e).ok()?))).collect();
     Some(Pose { root, hip, joints, thighs })
 }
+
+/// `pose` as it was in the last picture, whose places are still in the globals: the clip has written this
+/// frame's over the rest. For a body nobody followed before it took its seat.
+fn last_drawn(pose: &Pose, hip: Entity, parents: &Query<&ChildOf>, globals: &Query<&GlobalTransform>) -> Option<Pose> {
+    let local = |e: Entity| {
+        let own = globals.get(e).ok()?;
+        Some(match parents.get(e) {
+            Ok(link) => own.reparented_to(globals.get(link.parent()).ok()?),
+            Err(_) => own.compute_transform(),
+        })
+    };
+    let joints = pose.joints.iter().map(|&(e, _)| Some((e, local(e)?))).collect::<Option<Vec<_>>>()?;
+    let hips = globals.get(hip).ok()?.translation();
+    let hip = match parents.get(pose.root) {
+        Ok(link) => globals.get(link.parent()).ok()?.affine().inverse().transform_point3(hips),
+        Err(_) => hips,
+    };
+    Some(Pose { root: pose.root, hip, joints, thighs: pose.thighs })
+}
+
+/// [design] An NPC a mod seats from farther than this is not drawn on the way: it hops in as it did.
+const IN_REACH: f32 = 4.5 * UNITS_PER_M;
 
 // Progress runs from the on-foot endpoint to the seat in both directions.
 // Route around the nearer end if a fallback seat is across the vehicle.
@@ -533,6 +555,7 @@ pub(crate) fn draw(
     mut script: Option<ResMut<ScriptState>>,
     mut tables: Option<ResMut<Tables>>,
     ragdolled: Query<(), With<crate::ragdoll::Corpse>>,
+    (seated, globals): (Query<&VehicleSeatedPose>, Query<&GlobalTransform>),
 ) {
     let cancelled = std::mem::take(&mut state.motion.cancel);
     let mut flung = std::mem::take(&mut state.motion.flung);
@@ -564,10 +587,23 @@ pub(crate) fn draw(
     let local = state.local_peer_id;
     let mut previous = std::mem::take(&mut history.riders);
     let mut panels: HashMap<Entity, (PanelOpen, f32)> = HashMap::new();
-    for (peer, actor) in std::iter::once((local, PLAYER_REF))
+    // An NPC only for a seat with a mod's own way in or out: to any other it goes as it always did.
+    let has_way = |seat: Seat| keyed_for(seat, true).is_some() || keyed_for(seat, false).is_some()
+        || state.motion.exits.get(&seat).is_some_and(|e| e.iter().any(|e| e.motion.is_some()));
+    let mut npcs: Vec<u32> = state.npc_seats().into_iter().filter(|&(seat, _)| has_way(seat)).map(|(_, npc)| npc)
+        .chain(previous.keys().filter_map(|who| match who { VehicleOccupant::Npc(npc) => Some(*npc), _ => None }))
+        .collect();
+    npcs.sort_unstable();
+    npcs.dedup();
+    let bodies: Vec<(VehicleOccupant, u32)> = std::iter::once((local, PLAYER_REF))
         .chain(state.peer_refs.iter().filter(|(id, _)| **id != local).map(|(&id, &a)| (id, a)))
-    {
-        let skeleton = if peer == local {
+        .map(|(peer, actor)| (VehicleOccupant::Player(peer), actor))
+        .chain(npcs.into_iter().map(|npc| (VehicleOccupant::Npc(npc), npc)))
+        .collect();
+    for (who, actor) in bodies {
+        let own = who == VehicleOccupant::Player(local);
+        let peer = match who { VehicleOccupant::Player(peer) => Some(peer), VehicleOccupant::Npc(_) => None };
+        let skeleton = if own {
             body.as_deref().and_then(crate::player_body::ride::third_skeleton)
         } else {
             rigs.iter().find_map(|(e, rig)| {
@@ -584,7 +620,7 @@ pub(crate) fn draw(
         if ragdolled.contains(root) { continue }
         let Some(mut pose) = sample(root, nodes, hip, thighs, &transforms, &parents) else { continue };
         let seat = state.seats.iter().find_map(|(&key, &occ)|
-            (occ == VehicleOccupant::Player(peer)).then_some(key));
+            (occ == who).then_some(key));
         let hp = script.as_deref_mut().and_then(|s| s.rt.as_mut())
             .map(|rt| rt.game.health_now_and_full(FormId(actor)).0);
         let impact = script.as_deref().and_then(|s| s.rt.as_ref())
@@ -592,7 +628,15 @@ pub(crate) fn draw(
             .map(|h| (h.attacker, h.weapon, h.location, h.critical, h.explosion));
         let moves = seat.and_then(|s| state.motion.moves.get(&s).copied()).unwrap_or(0);
         let mut travel = None;
-        if let Some(old) = previous.remove(&peer).filter(|o| o.pose.root == root) {
+        let mut before = previous.remove(&who).filter(|o| o.pose.root == root);
+        // An NPC is followed from the picture it sat down in, so how it stood is that of the picture before.
+        if let (true, VehicleOccupant::Npc(_), Some(key)) = (before.is_none(), who, seat) {
+            let sat_down = seated.get(root).is_ok_and(|s| s.elapsed <= 0.0) && keyed_for(key, true).is_some();
+            before = sat_down.then(|| last_drawn(&pose, hip, &parents, &globals)).flatten()
+                .filter(|stood| stood.hip.distance(pose.hip) < IN_REACH)
+                .map(|stood| Rider { pose: stood, seat: None, hp, impact, travel: None, moves });
+        }
+        if let Some(old) = before {
             if old.seat == seat {
                 travel = old.travel;
                 // A mod put the seat elsewhere: with keys for the way there the body goes by them.
@@ -648,14 +692,16 @@ pub(crate) fn draw(
                     // Nor is there a way off the seat to somewhere they travelled.
                     let gone = !active.entering && pose.hip.distance(v.origin) > OUT_OF_REACH;
                     if v.root != active.vehicle.root || (!arrived && (gone || v.origin.distance(active.vehicle.origin) > r.end)) {
-                        history.riders.insert(peer, Rider { pose, seat, hp, impact, travel: None, moves });
+                        if seat.is_some() || peer.is_some() {
+                            history.riders.insert(who, Rider { pose, seat, hp, impact, travel: None, moves });
+                        }
                         continue;
                     }
                     if !active.settling && !arrived
-                        && (hit || moved || cancelled.get(&peer) == Some(&(vehicle, slot)))
+                        && (hit || moved || peer.is_some_and(|p| cancelled.get(&p) == Some(&(vehicle, slot))))
                     {
-                        if state.coop_connected && (state.coop_is_host || (peer == local && hit)) {
-                            if let Some(bus) = tables.as_deref_mut() {
+                        if state.coop_connected && (state.coop_is_host || (own && hit)) {
+                            if let (Some(bus), Some(peer)) = (tables.as_deref_mut(), peer) {
                                 let target = if state.coop_is_host { game::EVERYONE } else { 0 };
                                 bus.send(target, game::VEHICLE_SEATS, SeatWireMsg::CancelMotion { peer, vehicle, slot }.encode());
                             }
@@ -674,7 +720,7 @@ pub(crate) fn draw(
                         let keyed = out.as_ref().and_then(way_by)
                             .or_else(|| keyed_for(active.seat, active.entering).map(|m| (&**m, &[][..])))
                             .filter(|_| !active.settling);
-                        let bone = |name: &str| if peer == local {
+                        let bone = |name: &str| if own {
                             crate::player_body::ride::third_bone(body.as_deref()?, name)
                         } else {
                             let (_, rig) = rigs.get(root).ok()?;
@@ -721,7 +767,10 @@ pub(crate) fn draw(
                 slot.1 = slot.1.max(open);
             }
         }
-        history.riders.insert(peer, Rider { pose, seat, hp, impact, travel, moves });
+        // An NPC on its feet again is not followed any more.
+        if peer.is_some() || seat.is_some() || travel.is_some() {
+            history.riders.insert(who, Rider { pose, seat, hp, impact, travel, moves });
+        }
     }
     let shut = time.delta_secs() / SHUT_AFTER;
     history.left.retain(|&e, (open, amount, seat)| {
@@ -783,6 +832,70 @@ mod tests {
         let drawn = world.get::<Transform>(root).unwrap().translation;
         assert!(drawn.distance(stood) > 0.001, "still where it stood after 33 ms: {drawn}");
         assert!(drawn.distance(sat) > 1.0, "not there yet: {drawn}");
+    }
+
+    /// A mod seats an NPC and takes it out again: it goes both ways by the seat's keys. Without keys it is
+    /// in its seat at once, as before.
+    #[test]
+    fn an_npc_goes_in_and_out_by_the_seats_own_way() {
+        use bevy::ecs::system::RunSystemOnce;
+        let (stood, sat) = (Vec3::new(-110.0, 0.0, 60.0), Vec3::new(-25.0, 0.0, 80.0));
+        for keyed in [true, false] {
+            let mut world = World::new();
+            world.init_resource::<Time>();
+            world.init_resource::<History>();
+            // The car has a door route of its own, which an NPC did not use before.
+            let car = world.spawn((Transform::IDENTITY, Routes(BTreeMap::from([(1, Route::KEYED)])))).id();
+            let root = world.spawn((Transform::from_translation(stood), GlobalTransform::from_translation(stood))).id();
+            let pelvis = world.spawn((Transform::IDENTITY, GlobalTransform::from_translation(stood), ChildOf(root))).id();
+            let skel = Arc::new(nvf_assets::actor::PreparedSkeleton {
+                by_name: std::collections::HashMap::from([("Bip01 Pelvis".to_string(), 1)]),
+                ..Default::default()
+            });
+            world.entity_mut(root).insert(ActorRig { reference: 0x200, base: 0, body: 0, skeleton: String::new(), skel, nodes: vec![root, pelvis], base_scale: 1.0 });
+            let mut state = VehiclePassengersState::default();
+            state.motion.vehicles.insert(7, Vehicle { root: car, origin: Vec3::ZERO, frame: Quat::IDENTITY, speed: 0.0, ride: false });
+            if keyed {
+                for entering in [true, false] {
+                    state.motion.keyed.insert(((7, 1), entering), Arc::new(SeatMotion { duration: 1.0, keys: Vec::new() }));
+                }
+            }
+            world.insert_resource(state);
+            let picture = |world: &mut World, at: Vec3| {
+                world.run_system_once(restore).unwrap();
+                world.get_mut::<Transform>(root).unwrap().translation = at;
+                world.resource_mut::<Time>().advance_by(std::time::Duration::from_millis(50));
+                world.run_system_once(draw).unwrap();
+                let drawn = *world.get::<Transform>(root).unwrap();
+                for e in [root, pelvis] { *world.get_mut::<GlobalTransform>(e).unwrap() = drawn.into(); }
+                drawn.translation
+            };
+            assert_eq!(picture(&mut world, stood), stood);
+            world.resource_mut::<VehiclePassengersState>().seats.insert((7, 1), VehicleOccupant::Npc(0x200));
+            world.entity_mut(root).insert(VehicleSeatedPose {
+                clip: None, elapsed: 0.0, bip01_z: 0.0, marker: sat, frame: Quat::IDENTITY, grips: None,
+            });
+            for (from, to) in [(stood, sat), (sat, stood)] {
+                if to == stood {
+                    world.resource_mut::<VehiclePassengersState>().seats.clear();
+                    world.entity_mut(root).remove::<VehicleSeatedPose>();
+                }
+                let mut last = from;
+                for i in 0..40 {
+                    let at = picture(&mut world, to);
+                    if let Some(mut seat) = world.get_mut::<VehicleSeatedPose>(root) { seat.elapsed += 0.05; }
+                    if !keyed {
+                        assert_eq!(at, to, "at once");
+                        continue;
+                    }
+                    assert!(at.distance(last) < 25.0, "{i}: {at} after {last}");
+                    if i == 9 { assert!(at.distance(from) > 1.0 && at.distance(to) > 10.0, "on the way: {at}"); }
+                    last = at;
+                }
+                assert!(!keyed || last.distance(to) < 0.01, "{last} for {to}");
+            }
+            assert!(world.resource::<History>().riders.is_empty(), "nobody is followed on foot");
+        }
     }
 
     #[test]

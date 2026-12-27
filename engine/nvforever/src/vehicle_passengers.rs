@@ -27,7 +27,7 @@ use nvf_assets::anim_play::BoundClip;
 use nvf_assets::model::ModelCtx;
 use nvf_coop::net::{vehicle_occupant_kind, VehicleSeatSync, MAX_VEHICLE_SEATS};
 use nvf_play::codemod_p2a::fnv_codemod::owned_handles::HandleToken;
-use nvf_play::codemod_p2a::fnv_codemod::phase2d::{SeatRole, VehicleControls};
+use nvf_play::codemod_p2a::fnv_codemod::phase2d::{SeatExit, SeatRole, VehicleControls};
 use nvf_play::codemod_p2d::{
     find_safe_dismount_spot, find_seat_exit_spot, place_dismounted_player, GuestSeatRequest, Phase2dBridge,
 };
@@ -85,6 +85,10 @@ const APPROACH_WALK_SPEED: f32 = 175.0;
 const APPROACH_RUN_SPEED: f32 = 380.0;
 const FOLLOWER_SPRINT_SPEED: f32 = 430.0;
 const BOARD_REACH_U: f32 = 145.0;
+/// [design] Seconds a companion looks for the way round to its door before it gets in from where it is.
+const WALK_ROUND_FOR: f32 = 12.0;
+/// [design] How far from the bodywork it goes round.
+const WALK_ROUND_CLEAR: f32 = 90.0;
 const FOLLOW_STOP_DIST_U: f32 = 240.0;
 /// [design] Between two companions who run after a vehicle side by side: room for a super mutant.
 const FOLLOW_LANE_U: f32 = 120.0;
@@ -471,6 +475,8 @@ enum CompanionStage {
         seat_index: usize,
         pos: [f32; 3],
         heading: f32,
+        /// Seconds on the way.
+        waited: f32,
     },
     Entering {
         vehicle_id: u32,
@@ -536,6 +542,51 @@ struct LiveVehicleInfo {
     moves: nvf_play::codemod_p2d::SeatMoves,
 }
 
+impl LiveVehicleInfo {
+    /// A mod gave `seat` a way in, which is drawn for whoever takes it.
+    fn shows_way_in(&self, seat: usize) -> bool {
+        self.motions.contains_key(&(seat as u8, true))
+    }
+
+    /// How long a body that got out of `seat` to `feet` is drawn on the way a mod gave it there.
+    fn way_out_seconds(&self, seat: usize, feet: [f32; 3]) -> Option<f32> {
+        let at = self.frame.inverse() * (Vec3::from_array(feet) - Vec3::from_array(self.pos_game));
+        let away = |e: &SeatExit| (Vec3::from_array(e.pos) - at).truncate().length();
+        self.exits.get(&(seat as u8))
+            .and_then(|exits| exits.iter().min_by(|a, b| away(a).total_cmp(&away(b)))?.motion.as_ref())
+            .or_else(|| self.motions.get(&(seat as u8, false)).map(|m| &**m))
+            .map(|m| m.duration)
+    }
+
+    /// Where to walk next from `pos` to get to `door` without going through the vehicle.
+    fn way_round(&self, pos: [f32; 3], door: [f32; 3]) -> [f32; 3] {
+        let origin = Vec3::from_array(self.pos_game);
+        let local = |p: [f32; 3]| self.frame.inverse() * (Vec3::from_array(p) - origin);
+        let (at, to) = (local(pos), local(door));
+        let half = self.half_extents;
+        let side = if to.x < 0.0 { -1.0 } else { 1.0 };
+        if at.x * side >= half.x || (at - to).truncate().length() <= BOARD_REACH_U {
+            return door;
+        }
+        let end = (half.y + WALK_ROUND_CLEAR).copysign(at.y);
+        // Along the far side to the nearer end first, then across it.
+        let x = if at.y.abs() < half.y + WALK_ROUND_CLEAR * 0.5 {
+            (half.x + WALK_ROUND_CLEAR).copysign(at.x)
+        } else {
+            to.x
+        };
+        (origin + self.frame * Vec3::new(x, end, to.z)).to_array()
+    }
+}
+
+/// Host only: an NPC that got out, kept where it was put while the way there is drawn.
+#[derive(Clone, Copy, Debug)]
+struct SteppingOut {
+    feet: [f32; 3],
+    heading: f32,
+    left: f32,
+}
+
 /// Central resource tracking companion seating/following and co-op vehicle seat sync.
 #[derive(Resource, Default)]
 pub struct VehiclePassengersState {
@@ -561,6 +612,8 @@ pub struct VehiclePassengersState {
     seats: BTreeMap<(u32, usize), VehicleOccupant>,
     /// Active companion state machines keyed by companion FormID (solo & host only).
     companions: BTreeMap<u32, TrackedCompanion>,
+    /// NPCs on their way out of a seat ([`SteppingOut`]).
+    stepping_out: BTreeMap<u32, SteppingOut>,
     /// Keep ejected followers on foot until their driver leaves.
     ejected: BTreeMap<u32, u32>,
     /// Reliable launch actions may arrive before the seat snapshot.
@@ -728,6 +781,16 @@ impl RemoteParts {
 }
 
 impl VehiclePassengersState {
+    /// The seats NPCs sit in.
+    fn npc_seats(&self) -> Vec<((u32, usize), u32)> {
+        self.seats.iter()
+            .filter_map(|(&seat, &who)| match who {
+                VehicleOccupant::Npc(npc) => Some((seat, npc)),
+                VehicleOccupant::Player(_) => None,
+            })
+            .collect()
+    }
+
     fn note_contact(&mut self, id: u32, other: u32, stamp: u32, closing: f32, dv: f32) {
         if self.traces.len() < 64 && !self.traces.iter().any(|t| t.id == id && t.other == other
             && stamp.saturating_sub(t.stamp) < 500) {
@@ -1626,6 +1689,12 @@ pub fn drive_passengers(
             }
         }
     }
+    if is_guest {
+        // The host's to keep now.
+        for (npc, _) in std::mem::take(&mut state.stepping_out) {
+            if let Some(res) = actor_p.residents.as_deref_mut() { res.release_pose(npc); }
+        }
+    }
     if !is_guest {
         if let Some(t) = world_p.tables.as_deref_mut().filter(|t| {
             state.decline_seats && t.on && !t.host && t.me == Some(state.local_peer_id)
@@ -1756,7 +1825,9 @@ pub fn drive_passengers(
         sync_local_player_seat_logs(&mut state, &vehicles);
         drive_companions(&mut state, &mut world_p, &mut actor_p, &q, &vehicles, dt);
         vehicles = collect_live_vehicles(&world_p, &q.transforms, &q.parents);
+        let before = state.npc_seats();
         rebuild_authoritative_seat_table(&mut state, &vehicles);
+        keep_stepping_out(&mut state, &mut actor_p, &vehicles, &before, dt);
         if let Some(ride) = world_p.ride.as_deref_mut().filter(|_| is_host) {
             ride.confirm_pillion_drivers(|root, actor| {
                 let v = vehicles.iter().find(|v| matches!(v.kind, LiveVehicleRef::Bike(r) if r == root))?;
@@ -3149,6 +3220,7 @@ fn drive_companions(
                                 seat_index,
                                 pos,
                                 heading,
+                                waited: 0.0,
                             },
                         },
                     );
@@ -3209,17 +3281,27 @@ fn drive_companions(
                 seat_index,
                 pos,
                 heading,
+                waited,
             } => {
                 let vid = *vehicle_id;
                 let sidx = *seat_index;
                 let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vid) else {
                     continue;
                 };
+                // A mod seated them itself, there or elsewhere: they are not put anywhere else.
+                if let Some(seat) = v.seats.iter().find(|s| s.occupant == Some(cid)) {
+                    tracked.stage = CompanionStage::Seated { vehicle_id: vid, seat_index: seat.index };
+                    continue;
+                }
+                *waited += dt;
                 let Some(seat_info) = v.seats.get(sidx) else {
                     continue;
                 };
-                let target = seat_info.door_world_game;
-                let dist_to_door = (Vec3::from_array(*pos) - Vec3::from_array(target)).length();
+                let door = seat_info.door_world_game;
+                let dist_to_door = (Vec3::from_array(*pos) - Vec3::from_array(door)).length();
+                // Getting in is drawn from beside the door, so from the other side they walk round to it.
+                let by_the_door = v.shows_way_in(sidx) && v.speed_kmh <= 4.0 && *waited < WALK_ROUND_FOR;
+                let target = if by_the_door { v.way_round(*pos, door) } else { door };
                 let dist_to_seat =
                     (Vec3::from_array(*pos) - Vec3::from_array(seat_info.seat_world_game)).length();
 
@@ -3236,7 +3318,7 @@ fn drive_companions(
                     *pos = [target_pos[0], target_pos[1], gz];
                 }
 
-                if dist_to_door <= BOARD_REACH_U || dist_to_seat <= BOARD_REACH_U {
+                if dist_to_door <= BOARD_REACH_U || !by_the_door && dist_to_seat <= BOARD_REACH_U {
                     // Mount in vehicle physics/state now so collision turns off and seat is locked.
                     let mounted = match v.kind {
                         LiveVehicleRef::Car(tok) => world_p
@@ -3422,6 +3504,49 @@ fn drive_companions(
     }
 }
 
+/// An NPC that left a seat whose way out is drawn stands where it was put until it is there: walking
+/// off meanwhile, it would be drawn stretched from the seat to wherever its walk is.
+fn keep_stepping_out(
+    state: &mut VehiclePassengersState,
+    actors: &mut PassengerActorParams,
+    vehicles: &[LiveVehicleInfo],
+    before: &[((u32, usize), u32)],
+    dt: f32,
+) {
+    let now: BTreeSet<u32> = state.npc_seats().into_iter().map(|(_, npc)| npc).collect();
+    for &((vehicle_id, seat), npc) in before {
+        if now.contains(&npc) || state.motion.flung.contains_key(&(vehicle_id, seat)) { continue }
+        let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vehicle_id) else { continue };
+        let Some((feet, heading)) = actors.sim.as_deref()
+            .and_then(|s| s.world.peek(FormId(npc)).map(|r| (r.pos, r.rot[2]))) else { continue };
+        if let Some(left) = v.way_out_seconds(seat, feet) {
+            state.stepping_out.insert(npc, SteppingOut { feet, heading, left });
+        }
+    }
+    let VehiclePassengersState { stepping_out, companions, .. } = state;
+    stepping_out.retain(|&npc, out| {
+        let down = actors.script.as_deref().and_then(|s| s.rt.as_ref())
+            .is_some_and(|rt| rt.game.is_dead(FormId(npc)) || rt.game.is_out_cold(FormId(npc)));
+        let Some(res) = actors.residents.as_deref_mut() else { return false };
+        if companions.contains_key(&npc) {
+            return false; // Off to a seat again, which holds it itself.
+        }
+        out.left -= dt;
+        if down || now.contains(&npc) || out.left <= 0.0 {
+            res.release_pose(npc);
+            if out.left <= 0.0 && !down { res.put_walker(FormId(npc), out.feet, out.heading); }
+            return false;
+        }
+        res.hold_pose(npc, RemotePose {
+            feet: out.feet, heading: out.heading, moving: false, furniture: None, space: 0, in_air: false,
+        });
+        if let Some(r) = actors.sim.as_deref_mut().and_then(|s| s.world.get(FormId(npc)).ok()) {
+            r.pos = out.feet;
+        }
+        true
+    });
+}
+
 fn release_mesh_passengers(
     state: &mut VehiclePassengersState,
     world: &mut PassengerWorldParams,
@@ -3570,7 +3695,7 @@ fn apply_seated_actor_poses(
                 start_pos,
                 start_rot,
                 ..
-            }) => interpolate_get_in_pose(
+            }) if !v.shows_way_in(sidx) => interpolate_get_in_pose(
                 *start_pos,
                 *start_rot,
                 seat_info.seat_world_game,
@@ -4424,6 +4549,32 @@ mod tests {
         assert!(guest.has_a_seat(2));
         host.forget_rider(2, [42, 43]);
         assert!(!host.pillion_driver(7, 42));
+    }
+
+    #[test]
+    fn a_companion_walks_round_the_car_to_its_door() {
+        let turn = Quat::from_rotation_z(0.7);
+        let origin = Vec3::new(900.0, -400.0, 50.0);
+        let car = LiveVehicleInfo {
+            vehicle_id: 7, kind: LiveVehicleRef::Bike(Entity::PLACEHOLDER), label: String::new(),
+            half_extents: Vec3::new(60.0, 160.0, 50.0), pos_game: origin.to_array(), rot_game: turn.to_array(),
+            frame: turn, fwd_game: turn * Vec3::Y, up_game: Vec3::Z, heading: 0.0,
+            speed_kmh: 0.0, velocity: [0.0; 3], motions: Default::default(),
+            exits: Default::default(), moves: Default::default(), seats: Vec::new(),
+        };
+        let world = |x: f32, y: f32| (origin + turn * Vec3::new(x, y, 0.0)).to_array();
+        for side in [-1.0, 1.0] {
+            let door = world(side * 110.0, 0.0);
+            for start in [(200.0, 0.0), (90.0, -120.0), (0.0, 300.0), (-140.0, 60.0), (30.0, -260.0)] {
+                let mut at = world(start.0 * -side, start.1);
+                for _ in 0..400 {
+                    (at, ..) = step_toward_target(at, car.way_round(at, door), 200.0, 20.0, 0.016, None);
+                    let p = turn.inverse() * (Vec3::from_array(at) - origin);
+                    assert!(p.x.abs() > 60.0 || p.y.abs() > 160.0, "through the car at {p} from {start:?}");
+                }
+                assert!(Vec3::from_array(at).distance(Vec3::from_array(door)) < BOARD_REACH_U, "{start:?}");
+            }
+        }
     }
 
     #[test]
