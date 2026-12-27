@@ -473,6 +473,35 @@ fn guest_asks(st: &mut State, sim: &mut nvf_play::sim::SimState, reference: u32)
     st.guest.frame_groups(reference, &local, &groups)
 }
 
+/// A refused container is still the player's own local copy. Undo each menu
+/// transfer with the same row selection, keeping extras on the moving units.
+fn undo_refused(st: &mut State, sim: &mut nvf_play::sim::SimState, active: Option<&mut ActiveMenu>, reference: u32) {
+    let changes = st.guest.refused_edits(reference, || local_groups(&mut sim.world, reference));
+    if changes.is_empty() { return }
+    let (container, player) = (FormId(reference), FormId::PLAYER_REF);
+    for (base, worn, delta) in changes {
+        let (from, to) = if delta > 0 { (container, player) } else { (player, container) };
+        // Pick::row(None, ...) accepts any condition. Here None must mean plain.
+        if sim.world.inventory_mut(to).is_err() { continue }
+        let Ok(inv) = sim.world.inventory_mut(from) else { continue };
+        let units = take_units(inv, FormId(base), worn, delta.abs());
+        sim.world.prune_equip_locks(from);
+        if let Ok(dest) = sim.world.inventory_mut(to) {
+            for (extra, count) in units {
+                dest.add_extra(FormId(base), count, Extra { equipped: false, ..extra });
+            }
+        }
+    }
+    // A unit used up meanwhile is not looked for again.
+    st.guest.wrote(reference, &local_items(&mut sim.world, reference));
+    st.guest.wrote_groups(reference, local_groups(&mut sim.world, reference));
+    if let Some(m) = active.and_then(|a| a.0.as_mut()).filter(|m| m.mode == Mode::Container(container)) {
+        if let Err(e) = m.refresh(&mut sim.world) {
+            warn!("replication: the open container {reference:#010X} cannot be listed again: {e}");
+        }
+    }
+}
+
 /// A guest: the host's switch and words, what its player did at the containers it has open.
 fn guest_tick(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Option<&mut ActiveMenu>, on: bool, inbox: Vec<(u8, Loot)>) {
     let words: Vec<Loot> = inbox.into_iter().map(|(_, l)| l).collect();
@@ -494,9 +523,7 @@ fn guest_tick(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, mu
     }
     // Any refused open stays intact and read-only: revert local edits before reading/closing.
     for reference in st.guest.open_ones().collect::<Vec<_>>() {
-        let local = local_items(&mut sim.world, reference);
-        let revert = st.guest.revert_refused(reference, &local);
-        apply_fixes(st, sim, active.as_deref_mut(), &revert);
+        undo_refused(st, sim, active.as_deref_mut(), reference);
     }
     // Which container's menu is open.
     let current = active.as_deref().and_then(|a| a.0.as_ref()).and_then(|m| match m.mode {
@@ -942,6 +969,27 @@ mod tests {
         st.reset();
         assert!(!st.watching(0x10), "a stream that starts again forgets the views");
         assert_eq!(counts(&st), (0, 0));
+    }
+
+    #[test]
+    fn a_refused_same_count_exchange_returns_both_original_rows() {
+        let mut sim = host_world();
+        sim.forms.upsert_runtime_base(base(FormId::PLAYER_BASE.0, b"NPC_",
+            BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })));
+        let mut st = State::default();
+        let (player, can, item) = (FormId::PLAYER_REF, FormId(CAN), FormId(STIMPAK));
+        let worn = Worn::new(Some(0.3), 0);
+        sim.world.add_item_extra(player, item, 1, extra_of(worn)).unwrap();
+        let before = (local_groups(&mut sim.world, CAN), local_groups(&mut sim.world, player.0));
+        guest_reads(&mut st, &mut sim, Some(CAN));
+        guest_hears(&mut st, &mut sim, None, &Loot::Refused { reference: CAN });
+        assert_eq!(sim.world.transfer(can, player, item, 1).unwrap(), 1);
+        let pick = fnv_sim::inventory::Pick::row(worn.condition(), worn.mods());
+        assert_eq!(sim.world.transfer_at(player, can, item, 1, pick).unwrap(), 1);
+        assert_ne!(local_groups(&mut sim.world, CAN), before.0);
+        undo_refused(&mut st, &mut sim, None, CAN);
+        assert_eq!((local_groups(&mut sim.world, CAN), local_groups(&mut sim.world, player.0)), before);
+        assert!(guest_reads(&mut st, &mut sim, Some(CAN)).is_empty());
     }
 
     /// A refused open (out of reach or living NPC) sends `Loot::Refused`, leaving the guest's

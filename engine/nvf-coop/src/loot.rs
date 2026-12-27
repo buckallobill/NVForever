@@ -788,6 +788,12 @@ impl Guest {
         }
     }
 
+    /// Local edits to a read-only view, including exchanges that preserve the base count.
+    pub fn refused_edits(&self, reference: u32, read: impl FnOnce() -> Groups) -> Vec<GroupMove> {
+        let Some(s) = self.seen.get(&reference).filter(|s| !s.closed && s.refused) else { return Vec::new() };
+        changes(&s.copy_groups, &read()).into_iter().map(|((base, worn), d)| (base, worn, d)).collect()
+    }
+
     /// If `reference` is open in refused (read-only) mode and the local copy changed since
     /// the last read, return the fixes that restore the local container and undo the player's
     /// move so the refused container stays intact and read-only.
