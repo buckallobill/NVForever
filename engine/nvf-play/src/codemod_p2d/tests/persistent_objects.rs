@@ -241,6 +241,25 @@ fn a_save_gives_the_player_what_a_trunk_has_over_its_limit() {
 }
 
 #[test]
+fn a_car_that_lost_its_trunk_keeps_what_was_saved_in_it() {
+    let play = crate::script_draw::tests::play_over(&[]);
+    let sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+    let b = Phase2dBridge::new();
+    let own = owner("legacy-trunks");
+    define(&b, &own, true);
+    let t = spawn(&b, &own, 1);
+    {
+        let mut st = b.lock();
+        let v = st.vehicles.get_mut(&t).unwrap();
+        v.trunk_base = None;
+        v.restored_trunk_items = vec![SavedVehicleTrunkItem { item: 123, count: 7, ..Default::default() }];
+    }
+    let mut lost = None;
+    let section = b.collect_save_section(&sim, &[], |_, _| {}, &mut lost).unwrap();
+    assert_eq!((section.vehicles[0].trunk_items[0].count, lost), (7, None));
+}
+
+#[test]
 fn a_trunk_left_out_at_the_object_cap_is_told() {
     let play = crate::script_draw::tests::play_over(&[]);
     let sim = crate::sim::SimState::new(play.lo, play.schema, play.index);

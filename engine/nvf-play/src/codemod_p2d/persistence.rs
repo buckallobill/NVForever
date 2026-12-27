@@ -13,9 +13,7 @@ pub(super) struct OwnObjects {
 
 /// All that `v`'s trunk holds, as a save keeps it. The save itself bounds the stacks.
 pub(super) fn trunk_items(v: &LiveVehicle, sim: &crate::sim::SimState) -> Vec<SavedVehicleTrunkItem> {
-    if v.trunk_base.is_none() {
-        return Vec::new();
-    }
+    // Also of a vehicle that has no trunk any more: what was saved with it stays with it.
     if !v.trunk_initialized {
         return v.restored_trunk_items.clone();
     }
