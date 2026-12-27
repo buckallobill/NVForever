@@ -5123,6 +5123,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn odd_mips_read_the_previous_level_including_its_last_column() {
+        // 5 -> 2 -> 1. The right tap covers three pixels, then both outputs contribute.
+        let raw = DecodedRawRgba {
+            width: 5,
+            height: 1,
+            rgba: [0u8, 10, 20, 30, 100].into_iter().flat_map(|v| [v; 4]).collect(),
+        };
+        let image = build_mipmapped_gltf_image(&raw, false, MipKind::LinearData, GltfSamplerKey::default()).unwrap();
+        let data = image.data.unwrap();
+        assert_eq!(&data[..20], raw.rgba.as_slice());
+        assert_eq!(&data[20..], &[[5u8; 4], [50; 4], [28; 4]].concat());
+    }
+
+    #[test]
     fn gltf_rejects_unknown_required_extension_and_supports_legacy_mode() {
         let req_unknown = serde_json::json!({
             "asset": { "version": "2.0" },

@@ -357,12 +357,16 @@ pub(super) fn mips_from_base(
 
         let mut prev_w = w;
         let mut prev_h = h;
-        let mut prev_buf = rgba.to_vec();
+        let mut prev_start = 0;
 
         for _level in 1..mip_count {
             let next_w = (prev_w / 2).max(1);
             let next_h = (prev_h / 2).max(1);
-            let mut next_buf = vec![0_u8; next_w as usize * next_h as usize * 4];
+            // Read the preceding level and write the next in the final, pre-sized allocation.
+            let next_start = data.len();
+            data.resize(next_start + next_w as usize * next_h as usize * 4, 0);
+            let (written, next_buf) = data.split_at_mut(next_start);
+            let prev_buf = &written[prev_start..];
             let mut alpha_floats: Vec<f32> = if matches!(mip_kind, MipKind::AlphaMask { .. }) {
                 Vec::with_capacity(next_w as usize * next_h as usize)
             } else {
@@ -492,10 +496,9 @@ pub(super) fn mips_from_base(
                 }
             }
 
-            data.extend_from_slice(&next_buf);
+            prev_start = next_start;
             prev_w = next_w;
             prev_h = next_h;
-            prev_buf = next_buf;
         }
     }
 
