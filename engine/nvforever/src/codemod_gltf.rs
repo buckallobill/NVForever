@@ -23,6 +23,7 @@ use nvf_play::codemod_p2a::fnv_codemod::phase2a::Rgb;
 use nvf_play::codemod_p2a::{Phase2aBridge, MAX_MOD_ASSET_BYTES};
 use nvf_play::codemod_p2d::rig_box::RigBounds;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 pub(crate) mod budget;
 
@@ -1883,20 +1884,19 @@ where
     }
 
     // Resolve buffers within cumulative budget.
-    let mut buffers: Vec<Vec<u8>> = Vec::with_capacity(root.buffers.len());
+    // BIN already lives in the caller's file. Only URI buffers need their own storage.
+    let mut buffers: Vec<Cow<'_, [u8]>> = Vec::with_capacity(root.buffers.len());
     let mut total_buf_bytes: usize = 0;
     for (idx, buf) in root.buffers.iter().enumerate() {
         let data = match &buf.uri {
             None => {
                 if idx == 0 {
-                    glb_bin
-                        .ok_or_else(|| "glTF buffer 0 missing URI and no GLB BIN chunk".to_owned())?
-                        .to_vec()
+                    Cow::Borrowed(glb_bin.ok_or("glTF buffer 0 missing URI and no GLB BIN chunk")?)
                 } else {
                     return Err(format!("glTF buffer {idx} missing URI"));
                 }
             }
-            Some(uri) => load_uri_bytes(uri, parent_dir, &[".bin"], limits.max_file_bytes, read_sibling)?,
+            Some(uri) => Cow::Owned(load_uri_bytes(uri, parent_dir, &[".bin"], limits.max_file_bytes, read_sibling)?),
         };
         if data.len() < buf.byte_length {
             return Err(format!(
@@ -2228,7 +2228,7 @@ fn decode_base64(input: &str, max_file_bytes: usize) -> Result<Vec<u8>, String> 
 #[allow(clippy::too_many_arguments)]
 fn build_node_recursive<F>(
     root: &GltfRoot,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     skins: &[ParsedGltfSkin],
     node_idx: usize,
     depth: usize,
@@ -2368,7 +2368,7 @@ fn parse_node_transform(node: &GltfNode) -> Result<Transform, String> {
 #[allow(clippy::too_many_arguments)]
 fn build_mesh_primitives<F>(
     root: &GltfRoot,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     mesh_idx: usize,
     node_skin: Option<usize>,
     skins: &[ParsedGltfSkin],
@@ -2808,7 +2808,7 @@ fn parse_uv_transform(ext: Option<&GltfTextureExtensions>) -> Result<(Affine2, O
 #[allow(clippy::too_many_arguments)]
 fn resolve_texture_slot<F>(
     root: &GltfRoot,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     tex_idx: usize,
     slot_tex_coord: Option<usize>,
     extensions: Option<&GltfTextureExtensions>,
@@ -2935,7 +2935,7 @@ where
 #[allow(clippy::too_many_arguments)]
 fn build_material<F>(
     root: &GltfRoot,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     mat_idx: Option<usize>,
     parent_dir: &str,
     tint: Option<Rgb>,
@@ -3208,7 +3208,7 @@ where
 
 fn decode_gltf_image_raw<F>(
     root: &GltfRoot,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     img_idx: usize,
     parent_dir: &str,
     limits: &CodeModAssetBudget,
@@ -3221,20 +3221,20 @@ where
         .images
         .get(img_idx)
         .ok_or_else(|| format!("glTF image index {img_idx} out of bounds"))?;
-    let bytes: Vec<u8> = if let Some(bv_idx) = img.buffer_view {
+    let bytes: Cow<'_, [u8]> = if let Some(bv_idx) = img.buffer_view {
         let slice = buffer_view_slice(root, buffers, bv_idx)?;
         if slice.len() > limits.max_file_bytes {
             return Err("glTF embedded image exceeds size budget".into());
         }
-        slice.to_vec()
+        Cow::Borrowed(slice)
     } else if let Some(uri) = &img.uri {
-        load_uri_bytes(
+        Cow::Owned(load_uri_bytes(
             uri,
             parent_dir,
             &[".png", ".dds", ".ktx2"],
             limits.max_file_bytes,
             read_sibling,
-        )?
+        )?)
     } else {
         return Err(format!("glTF image {img_idx} has neither bufferView nor uri"));
     };
@@ -3412,7 +3412,7 @@ fn decode_bounded_png_rgba(bytes: &[u8], max_texture_dim: u32) -> Result<Decoded
 
 fn buffer_view_slice<'a>(
     root: &GltfRoot,
-    buffers: &'a [Vec<u8>],
+    buffers: &'a [Cow<'_, [u8]>],
     bv_idx: usize,
 ) -> Result<&'a [u8], String> {
     let bv = root
@@ -3434,7 +3434,7 @@ fn buffer_view_slice<'a>(
 
 fn accessor_layout<'a>(
     root: &'a GltfRoot,
-    buffers: &'a [Vec<u8>],
+    buffers: &'a [Cow<'_, [u8]>],
     acc_idx: usize,
     elem_size: usize,
     max_count: usize,
@@ -3476,7 +3476,7 @@ fn accessor_layout<'a>(
 
 fn read_vec3_f32(
     root: &GltfRoot,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     acc_idx: usize,
     max_count: usize,
 ) -> Result<Vec<[f32; 3]>, String> {
@@ -3505,7 +3505,7 @@ fn read_vec3_f32(
 
 fn read_vec2_f32(
     root: &GltfRoot,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     acc_idx: usize,
     max_count: usize,
 ) -> Result<Vec<[f32; 2]>, String> {
@@ -3557,7 +3557,7 @@ fn read_vec2_f32(
 
 fn read_color_rgba_f32(
     root: &GltfRoot,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     acc_idx: usize,
     max_count: usize,
 ) -> Result<Vec<[f32; 4]>, String> {
@@ -3604,7 +3604,7 @@ fn read_color_rgba_f32(
 
 fn read_indices(
     root: &GltfRoot,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     acc_idx: usize,
     max_count: usize,
 ) -> Result<Vec<u32>, String> {
@@ -3667,7 +3667,7 @@ fn compute_smooth_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 
 
 fn parse_gltf_skins(
     root: &GltfRoot,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     limits: &CodeModAssetBudget,
 ) -> Result<Vec<ParsedGltfSkin>, String> {
     if root.skins.len() > limits.max_skins {
@@ -3725,7 +3725,7 @@ fn parse_gltf_skins(
 
 fn parse_gltf_animations(
     root: &GltfRoot,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     limits: &CodeModAssetBudget,
 ) -> Result<Vec<ParsedGltfAnimation>, String> {
     if root.animations.len() > limits.max_animations {
@@ -3890,7 +3890,7 @@ fn parse_gltf_animations(
 
 fn read_joints_u16x4(
     root: &GltfRoot,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     acc_idx: usize,
     max_count: usize,
     max_joint_exclusive: usize,
@@ -3956,7 +3956,7 @@ fn read_joints_u16x4(
 
 fn read_weights_f32x4(
     root: &GltfRoot,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     acc_idx: usize,
     max_count: usize,
 ) -> Result<Vec<[f32; 4]>, String> {
@@ -4045,7 +4045,7 @@ fn read_weights_f32x4(
 
 fn read_mat4_f32(
     root: &GltfRoot,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     acc_idx: usize,
     max_count: usize,
 ) -> Result<Vec<Mat4>, String> {
@@ -4075,7 +4075,7 @@ fn read_mat4_f32(
 
 fn read_scalar_f32(
     root: &GltfRoot,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     acc_idx: usize,
     max_count: usize,
 ) -> Result<Vec<f32>, String> {
@@ -4100,7 +4100,7 @@ fn read_scalar_f32(
 
 fn read_vec4_f32(
     root: &GltfRoot,
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     acc_idx: usize,
     max_count: usize,
 ) -> Result<Vec<[f32; 4]>, String> {
@@ -4358,6 +4358,34 @@ pub(crate) mod tests {
         out.extend_from_slice(&GLB_CHUNK_BIN.to_le_bytes());
         out.extend_from_slice(&bin);
         out
+    }
+
+    #[test]
+    fn embedded_and_external_buffers_keep_their_own_ranges_and_budget() {
+        let glb = build_minimal_glb([0.; 3]);
+        let (json, bin) = split_glb_chunks(&glb).unwrap();
+        let bin = bin.unwrap();
+        let mut doc: serde_json::Value = serde_json::from_slice(json).unwrap();
+        // The same accessor layout must work with a separately owned index buffer.
+        doc["buffers"][0]["uri"] = "positions.bin".into();
+        doc["buffers"][0]["byteLength"] = 36.into();
+        doc["buffers"].as_array_mut().unwrap().push(serde_json::json!({"uri":"indices.bin", "byteLength":6}));
+        doc["bufferViews"][1]["buffer"] = 1.into();
+        doc["bufferViews"][1]["byteOffset"] = 0.into();
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        let read = |path: &str, _: &[&str]| match path {
+            "assets/positions.bin" => Ok(bin[..36].to_vec()),
+            "assets/indices.bin" => Ok(bin[36..42].to_vec()),
+            _ => Err(path.to_owned()),
+        };
+        let mut limits = CodeModAssetBudget::standard();
+        limits.max_total_buffer_bytes = 42;
+        let asset = parse_gltf_bytes_with_budget(&bytes, false, "assets", None, &limits, &read).unwrap();
+        assert_eq!(asset.total_indices, 3);
+        limits.max_total_buffer_bytes = 41;
+        assert!(parse_gltf_bytes_with_budget(&bytes, false, "assets", None, &limits, &read).is_err());
+        limits.max_total_buffer_bytes = bin.len() - 1;
+        assert!(parse_gltf_bytes_with_budget(&glb, true, "assets", None, &limits, &read).is_err());
     }
 
     #[test]
@@ -5218,7 +5246,7 @@ pub(crate) mod tests {
         let mut budget = BuildBudget::with_limits(CodeModAssetBudget::standard());
         let err = build_material(
             &root,
-            &[raw_bytes],
+            &[Cow::Owned(raw_bytes)],
             Some(0),
             "assets",
             None,
@@ -5313,7 +5341,7 @@ pub(crate) mod tests {
         let mut budget = BuildBudget::with_limits(CodeModAssetBudget::standard());
         let slot = resolve_texture_slot(
             &root,
-            &[raw_buf],
+            &[Cow::Borrowed(raw_buf.as_slice())],
             0,
             None,
             None,
@@ -5327,6 +5355,9 @@ pub(crate) mod tests {
         )
         .expect("KHR_texture_basisu should fall back cleanly to ordinary PNG source")
         .expect("resolved texture slot expected");
+        drop(raw_buf);
+        let image = &decoded_images[&slot.key];
+        assert_eq!(image.data.as_deref().unwrap(), &[12, 34, 56, 255]);
         assert_eq!(slot.key.image_idx, 1, "should have fallen back to PNG image index 1");
         assert_eq!(raw_cache.get(&1).unwrap().rgba, vec![12, 34, 56, 255]);
     }
