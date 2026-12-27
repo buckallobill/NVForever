@@ -38,6 +38,8 @@ pub(super) fn nearby(pos: Vec3, camera: Vec3) -> bool {
 
 /// How long an asked-for puff takes to show, seconds [design].
 const SHOW: f32 = 0.12;
+/// How far over its place a puff starts, of its size [design].
+const LIFT: f32 = 0.18;
 /// How fast its parts circle, radians a second [design].
 const TURN: f32 = 1.1;
 
@@ -49,6 +51,8 @@ struct Flow {
     offset: Vec3,
     /// The middle of the puff.
     middle: Vec3,
+    /// The puff's first size as asked, the same for all its slices.
+    asked: f32,
     phase: f32,
 }
 
@@ -77,6 +81,12 @@ impl Flow {
         let swirl = Vec3::new(turn(self.phase), 0.4 * turn(self.phase * 1.7), turn(self.phase + 1.9));
         // A grown puff stands on the ground rather than half in it.
         self.middle + self.offset * scale + swirl * (self.motion.swirl / TURN) + Vec3::Y * size * (scale - 1.0) * 0.25
+    }
+
+    /// The middle of the whole puff, the same for all its slices: as [`Self::place`], without what
+    /// each has of its own.
+    fn heart(&self, size: f32, t: f32) -> Vec3 {
+        self.middle + Vec3::Y * ((self.asked - size) * LIFT + self.asked * (self.scale(t) - 1.0) * 0.25)
     }
 
     fn fade(&self, age: f32, t: f32, distance: f32) -> f32 {
@@ -118,6 +128,9 @@ struct Slice {
     material: Handle<CodemodPbrMaterial>,
     pos: Vec3,
     vel: Vec3,
+    /// The middle of the whole puff, where its shade is looked up, and without a [`Flow`] its speed.
+    heart: Vec3,
+    heart_vel: Vec3,
     age: f32,
     lifetime: f32,
     size: f32,
@@ -158,7 +171,8 @@ impl Pool {
         for i in 0..SLICES {
             let size = spec.size_start * (0.8 + next_lcg(rng) * 0.4);
             let offset = if i == 0 { Vec3::ZERO } else { sample_sphere_offset(size * 0.28, rng) };
-            let pos = origin + offset + Vec3::Y * size * 0.18;
+            let pos = origin + offset + Vec3::Y * size * LIFT;
+            let heart = origin + Vec3::Y * spec.size_start * LIFT;
             let material = self.spare.pop().unwrap_or_else(|| materials.add(CodemodPbrMaterial {
                 base: StandardMaterial {
                     base_color_texture: Some(texture.clone()),
@@ -173,13 +187,14 @@ impl Pool {
             let mut mat = materials.get_mut(&material).expect("pool holds a strong material handle");
             mat.base.base_color = Color::linear_rgba(rgb.r, rgb.g, rgb.b, 0.0);
             mat.extension.params.scalars.w = (size * 0.32).max(0.1);
+            mat.extension.params.dust_middle = heart.extend(0.0);
             mat.extension.facing_light = facing_light;
             let own = nvf_play::space::to_bevy(spec.velocity);
             let (vel, flow) = match motion {
                 None => (own + offset * 0.8, None),
                 Some(motion) => {
                     let phase = next_lcg(rng) * std::f32::consts::TAU;
-                    (own, Some(Flow { motion, offset, middle: pos - offset, phase }))
+                    (own, Some(Flow { motion, offset, middle: pos - offset, asked: spec.size_start, phase }))
                 }
             };
             let entity = commands.spawn((
@@ -188,7 +203,7 @@ impl Pool {
             )).id();
             self.active.push(Slice {
                 entity, material, pos,
-                vel, age: 0.0, lifetime: spec.lifetime, size, opacity: spec.alpha * 0.46, flow,
+                vel, heart, heart_vel: own, age: 0.0, lifetime: spec.lifetime, size, opacity: spec.alpha * 0.46, flow,
             });
         }
     }
@@ -211,9 +226,12 @@ impl Pool {
             if let Some(flow) = &mut s.flow {
                 flow.drift(&mut s.vel, wind, dt);
                 s.pos = flow.place(s.size, s.age, t.min(1.0));
+                s.heart = flow.heart(s.size, t.min(1.0));
             } else {
                 s.vel = s.vel.lerp(drift, drag);
                 s.pos += s.vel * dt;
+                s.heart_vel = s.heart_vel.lerp(drift, drag);
+                s.heart += s.heart_vel * dt;
             }
             if s.age >= s.lifetime || !nearby(s.pos, eye) {
                 commands.entity(s.entity).try_despawn();
@@ -234,6 +252,7 @@ impl Pool {
                     (t * 8.0).min(1.0) * (1.0 - t).powi(2)
                 };
                 mat.base.base_color.set_alpha(s.opacity * fade);
+                mat.extension.params.dust_middle = s.heart.extend(0.0);
             }
             true
         });
@@ -253,7 +272,7 @@ mod tests {
 
     fn flow(drag: f32) -> Flow {
         let motion = PuffMotion { growth: 6.0, wind: 0.5, rise: 20.0, drag, swirl: 15.0, camera_fade: 300.0 };
-        Flow { motion, offset: Vec3::X * 5.0, middle: Vec3::ZERO, phase: 1.0 }
+        Flow { motion, offset: Vec3::X * 5.0, middle: Vec3::ZERO, asked: 60.0, phase: 1.0 }
     }
 
     #[test]
@@ -363,6 +382,68 @@ mod tests {
             pool.advance(&mut commands, &mut materials, &mut transforms, (origin, Quat::IDENTITY), wind, 0.25);
         }
         assert!(!pool.running(), "its life is over after a second");
+    }
+
+    #[test]
+    fn all_slices_of_a_puff_take_their_shade_from_its_middle() {
+        use bevy::ecs::system::SystemState;
+        type Params<'w, 's> = (
+            Commands<'w, 's>,
+            ResMut<'w, Assets<CodemodPbrMaterial>>,
+            Query<'w, 's, (&'static mut Transform, &'static mut Visibility)>,
+        );
+        let motion = PuffMotion { growth: 2.8, wind: 0.5, rise: 14.0, drag: 2.0, swirl: 10.0, camera_fade: 250.0 };
+        let spec = ParticleEmitterSpec {
+            anchor: VfxAnchor::World([0.0; 3]),
+            velocity: [30.0, -12.0, 40.0],
+            spread_angle: 0.0,
+            rate: 0.0,
+            lifetime: 1.0,
+            size_start: 72.0,
+            size_end: 72.0,
+            color_start: Rgb::new(0.3, 0.2, 0.1),
+            color_end: Rgb::new(0.3, 0.2, 0.1),
+            alpha: 0.8,
+            gravity: 0.0,
+            texture: None,
+            burst_count: 1,
+            additive: false,
+            emit_radius: 0.0,
+        };
+        let origin = Vec3::new(100.0, 20.0, -300.0);
+        for motion in [None, Some(motion)] {
+            let mut world = World::new();
+            world.init_resource::<Assets<CodemodPbrMaterial>>();
+            world.register_required_components::<Mesh3d, Visibility>();
+            let mut pool = Pool::default();
+            let mut params = SystemState::<Params>::new(&mut world);
+            let mut rng = 77;
+            {
+                let (mut commands, mut materials, _) = params.get_mut(&mut world).unwrap();
+                pool.emit(&mut commands, &mut materials, (Handle::default(), Handle::default()), (&spec, motion, false), origin, &mut rng);
+            }
+            params.apply(&mut world);
+            for step in 0..6 {
+                if step > 0 {
+                    let (mut commands, mut materials, mut transforms) = params.get_mut(&mut world).unwrap();
+                    pool.advance(&mut commands, &mut materials, &mut transforms, (origin, Quat::IDENTITY), Vec2::new(90.0, -40.0), 0.1);
+                }
+                params.apply(&mut world);
+                let materials = world.resource::<Assets<CodemodPbrMaterial>>();
+                let middles: Vec<Vec3> = pool.active.iter()
+                    .map(|s| materials.get(&s.material).unwrap().extension.params.dust_middle.truncate()).collect();
+                assert_eq!(middles.len(), SLICES);
+                for (slice, middle) in pool.active.iter().zip(&middles) {
+                    assert!(middle.distance(middles[0]) < 0.01, "step {step}: {middles:?}");
+                    assert!(middle.distance(slice.pos) < 72.0, "step {step}: {middle} {}", slice.pos);
+                }
+                if step == 0 {
+                    assert_eq!(middles[0], origin + Vec3::Y * 72.0 * LIFT);
+                } else {
+                    assert!(middles[0].y > origin.y + 72.0 * LIFT, "it goes with the puff: {}", middles[0]);
+                }
+            }
+        }
     }
 
     #[test]

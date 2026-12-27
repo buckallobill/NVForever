@@ -50,6 +50,24 @@ fn a_part_without_a_look_has_nothing_of_it() {
 }
 
 #[test]
+fn a_puff_takes_the_suns_shadow_at_its_middle() {
+    for mut compiler in [Compiler::with_ambient_occlusion_hook(), Compiler::with_physical_pbr()] {
+        for part in [
+            &["NVF_CODEMOD_DUST", "SHADE_LIGHT"][..],
+            &["NVF_CODEMOD_DUST", "SHADE_LIGHT", "DEPTH_PREPASS", "MULTISAMPLED"],
+            &["NVF_CODEMOD_DUST", "SHADE_LIGHT", "NVF_CODEMOD_DUST_FACING", "DEPTH_PREPASS", "MULTISAMPLED"],
+            &["NVF_CODEMOD_DUST", "SHADE_LIGHT", "DEPTH_PREPASS", "TEMPORAL_JITTER"],
+        ] {
+            let wgsl = &compiler.compile(FRAGMENT, part).wgsl;
+            assert!(wgsl.contains("shade_of_puff"), "{part:?}");
+            assert!(wgsl.contains("nvf_shade_shadow >= 0"), "the lighting reads it, {part:?}");
+        }
+        let wgsl = &compiler.compile(FRAGMENT, &[]).wgsl;
+        assert!(!wgsl.contains("shade_of_puff") && !wgsl.contains("nvf_shade_shadow"));
+    }
+}
+
+#[test]
 fn a_mark_composes() {
     let mut compiler = Compiler::with_ambient_occlusion_hook();
     for part in [&[][..], &["SKINNED"], &["NVF_MARK_RELIEF"], &["NVF_MARK_ORM"], &["NVF_MARK_RELIEF", "NVF_MARK_ORM"]] {

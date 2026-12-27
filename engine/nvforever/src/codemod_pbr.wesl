@@ -36,6 +36,12 @@ import bevy_render::bindless::{bindless_samplers_filtering, bindless_textures_2d
     prepass::utils::prepass_depth,
     render::view_transformations::depth_ndc_to_view_z,
 };
+@if(NVF_CODEMOD_DUST && SHADE_LIGHT && !PREPASS_PIPELINE) import bevy_pbr::{
+    render::pbr_types::PbrInput,
+    render::mesh_view_bindings::lights,
+    render::mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT,
+    render::shadows::fetch_directional_shadow,
+};
 @if(NVF_SURFACE) import nvforever::codemod_surface;
 
 struct CodemodPbrUniform {
@@ -58,6 +64,8 @@ struct CodemodPbrUniform {
     scalars: vec4<f32>,
     // Vehicle paint shader uniform: xyz = sRGB 0..255 paint color, w > 0.5 when painted (0.0 = off).
     paint: vec4<f32>,
+    // Dust only: xyz = the middle of the whole puff in the world.
+    dust_middle: vec4<f32>,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> codemod_pbr: CodemodPbrUniform;
@@ -103,6 +111,49 @@ fn transform_slot_uv(in: VertexOutput, uv0: vec4<f32>, uv1: vec4<f32>) -> vec2<f
         uv0.x * raw.x + uv0.z * raw.y + uv1.x,
         uv0.y * raw.x + uv0.w * raw.y + uv1.y,
     );
+}
+
+// A puff has no solid surface for a shadow's edge to lie on: the sun's shadow, looked up once at
+// its middle, holds for all of its slices, through the override the first-person arms use
+// (nvf_assets nif_material.wesl `apply_shade_light`). The sun is the brightest light with shadows.
+@if(NVF_CODEMOD_DUST && SHADE_LIGHT && !PREPASS_PIPELINE)
+fn shade_of_puff(in: PbrInput) -> PbrInput {
+    let none = lights.n_directional_lights;
+    var sun = none;
+    var sun_amount = 0.0;
+    for (var i = 0u; i < none; i += 1u) {
+        if (lights.directional_lights[i].flags & DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) == 0u {
+            continue;
+        }
+        let colour = lights.directional_lights[i].color.rgb;
+        let amount = max(colour.r, max(colour.g, colour.b));
+        if sun == none || amount > sun_amount {
+            sun = i;
+            sun_amount = amount;
+        }
+    }
+    if sun == none {
+        return in;
+    }
+    let middle = vec4(codemod_pbr.dust_middle.xyz, 1.0);
+    // As in apply_pbr_lighting.
+    let view_z = dot(vec4(
+        view.view_from_world[0].z,
+        view.view_from_world[1].z,
+        view.view_from_world[2].z,
+        view.view_from_world[3].z
+    ), middle);
+    // The filter turns its samples by the pixel, and with a temporal one by the frame too: only
+    // then has the grain to differ over the puff, or all of it would pulse.
+    @if(TEMPORAL_JITTER || SHADOW_FILTER_METHOD_TEMPORAL)
+    let grain = in.frag_coord.xy;
+    @else
+    let grain = vec2<f32>(0.5);
+    var out = in;
+    out.nvf_shade_sun = sun;
+    out.nvf_shade_aux = sun;
+    out.nvf_shade_shadow = fetch_directional_shadow(sun, middle, vec3<f32>(0.0, 1.0, 0.0), view_z, grain);
+    return out;
 }
 
 @fragment
@@ -306,6 +357,9 @@ fn fragment(
     // bright with it. Lit like the open ground, it is the same from every side.
     pbr_input.N = vec3<f32>(0.0, 1.0, 0.0);
 }
+
+@if(NVF_CODEMOD_DUST && SHADE_LIGHT && !PREPASS_PIPELINE)
+    pbr_input = shade_of_puff(pbr_input);
 
 @if(NVF_CODEMOD_DUST && DEPTH_PREPASS && !PREPASS_PIPELINE) {
     let scene = prepass_depth(in.position, 0u);

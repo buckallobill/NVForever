@@ -42,6 +42,8 @@ pub struct CodemodPbrUniform {
     /// Vehicle paint parameters: `xyz` = paint color in sRGB `0..=255`, `w = 1.0` when painted,
     /// `0.0` when unpainted (bit-for-bit passthrough).
     pub paint: Vec4,
+    /// Dust only: `xyz` = the middle of the whole puff in the world, where its shade is looked up.
+    pub dust_middle: Vec4,
 }
 
 impl CodemodPbrUniform {
@@ -144,6 +146,8 @@ impl MaterialExtension for CodemodPbrExt {
         if key.bind_group_data.dust {
             if let Some(fragment) = &mut descriptor.fragment {
                 fragment.shader_defs.push("NVF_CODEMOD_DUST".into());
+                // Lets `shade_of_puff` give the sun one shadow for the whole puff.
+                fragment.shader_defs.push("SHADE_LIGHT".into());
                 if key.bind_group_data.facing_light {
                     fragment.shader_defs.push("NVF_CODEMOD_DUST_FACING".into());
                 }
