@@ -2442,13 +2442,14 @@ impl Phase2dBridge {
         }
     }
 
-    /// Update paint (color + wear stage) on one live Phase 2D vehicle.
+    /// Update paint (color + wear stage) on one live Phase 2D vehicle. A guest's copy of a
+    /// host's vehicle keeps the host's paint.
     pub fn set_vehicle_paint(
         &self,
         token: HandleToken,
         paint: Option<crate::vehicle_custom::VehiclePaintSpec>,
     ) {
-        if let Some(v) = self.lock().vehicles.get_mut(&token) {
+        if let Some(v) = self.lock().vehicles.get_mut(&token).filter(|v| v.coop_net.is_none()) {
             v.paint = paint;
         }
     }
@@ -2461,7 +2462,7 @@ impl Phase2dBridge {
     ) {
         let mut st = self.lock();
         for v in st.vehicles.values_mut() {
-            if v.vehicle_key == vehicle_key {
+            if v.vehicle_key == vehicle_key && v.coop_net.is_none() {
                 v.paint = paint.clone();
             }
         }
@@ -6011,6 +6012,9 @@ mod tests {
         let snap = guest.vehicles_snapshot();
         assert_eq!(snap.len(), 1);
         assert_eq!((snap[0].token, snap[0].pos), (ptok, [500.0, 600.0, 70.0]));
+        assert_eq!(guest.render_snapshot()[0].paint, heard[0].paint);
+        guest.set_vehicle_paint(ptok, None);
+        guest.set_vehicle_paint_by_key(&heard[0].vehicle_key, None);
         assert_eq!(guest.render_snapshot()[0].paint, heard[0].paint);
         assert_eq!(guest.coop_token(heard[0].net), Some(ptok));
 

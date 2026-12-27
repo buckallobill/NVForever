@@ -644,23 +644,9 @@ pub fn sync_vehicle_paint(
             };
             let vehicle_id = vehicle_id_for(&label, ord);
 
-            let desired = if is_guest {
-                state.host_paint_for(vehicle_id).map(|sync| {
-                    let mat = item
-                        .paint
-                        .as_ref()
-                        .map(|p| p.material.as_str())
-                        .unwrap_or(DEFAULT_PAINT_MATERIAL);
-                    let dir = item
-                        .paint
-                        .as_ref()
-                        .map(|p| p.dir.as_str())
-                        .unwrap_or(DEFAULT_PAINT_DIR);
-                    VehiclePaintSpec::new(sync.rgb, sync.stage, Some(mat), Some(dir))
-                })
-            } else {
-                item.paint.clone()
-            };
+            // A guest has the host's paint for this very car (`CoopVehicle::paint`). The host's
+            // table goes by the order cars are drawn in, which is not the same in both games.
+            let desired = item.paint.clone();
 
             if !is_guest {
                 if let Some(ref p) = desired {
