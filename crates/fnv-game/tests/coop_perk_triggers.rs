@@ -344,9 +344,13 @@ fn a_trigger_that_is_not_a_perk_trigger_takes_no_other_player_for_the_player() {
     let f = fixture();
     let mut g = game(&f);
     g.coop_actors.insert(FormId(R_GUEST), "B".into());
-    // The plain trigger and the story's are held for the player; a guest's actor is not it.
-    g.ref_event(FormId(R_PLAIN), event::ON_TRIGGER_ENTER, Some(Value::Ref(R_GUEST)), Some(FormId(R_GUEST)));
-    assert!(!g.world.is_enabled(FormId(R_BROUGHT)).unwrap());
+    // The story's trigger is held for the player; a guest's actor is not it, whatever
+    // perks its character has. (The plain one only sets the world up: any player's,
+    // tests/coop_shared_triggers.rs.)
+    g.set_coop_perks(FormId(R_GUEST), &[PERK]);
+    assert!(!g.trigger_admits(FormId(R_STORY), FormId(R_GUEST), false));
+    enters(&mut g, R_STORY, R_GUEST);
+    assert!(!g.events.iter().any(|e| matches!(&e.kind, EventKind::BlockRun { on: Some(r), .. } if *r == FormId(R_STORY))));
 }
 
 fn enters(g: &mut Game, trigger: u32, who: u32) {
