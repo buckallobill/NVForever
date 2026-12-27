@@ -195,6 +195,11 @@ pub(crate) fn left_up(rig: &ActorRig, globals: &Query<&GlobalTransform>) -> Opti
     left_side_up(&points)
 }
 
+/// A second fall during a guest's roll takes the bones back from the get-up.
+fn restart_fall(ko: &KnockedOut, guest: bool) -> bool {
+    guest && matches!(ko.phase, Phase::Align { turn_over: true, .. } | Phase::Rising { roll: Some(_), .. })
+}
+
 /// Only a guest's NPC can have a side frozen by follow_falls. The host and solo
 /// games, and players, still use the side seen on the bones.
 pub(crate) fn getup_side(game: &fnv_game::Game, id: fnv_sim::FormId, local: Option<bool>) -> usize {
@@ -211,6 +216,11 @@ pub(crate) fn getup_side(game: &fnv_game::Game, id: fnv_sim::FormId, local: Opti
 fn rolling(offset: Quat, elapsed: f32, length: f32) -> Quat {
     let u = (elapsed / (length * GAP_FROM).clamp(0.001, 0.3)).clamp(0.0, 1.0);
     offset.slerp(Quat::IDENTITY, u * u * (3.0 - 2.0 * u))
+}
+
+fn roll_start(clip: &BoundClip, pelvis: usize, elapsed: f32) -> bool {
+    // Resampling can only undo our correction on a bone this clip drives.
+    elapsed < (clip.clip.length() * GAP_FROM).min(0.3) && clip.tracks.iter().any(|(i, ..)| *i == pelvis)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -236,10 +246,11 @@ fn show_knockouts(
         let id = fnv_sim::FormId(r.0);
         // Lying knocked out; a knockout already getting up waits for its clip here.
         let down = rt.game.knockout(id).is_some_and(|k| k.lying());
-        // On a remote player's next fall, replace the get-up on these very
-        // bones. Waiting for its end can outlast the new launch's deadline.
-        let again = down && ko.as_ref().is_some_and(|k| !k.lies()) && !rt.game.is_dead(id)
-            && (crate::coop::is_puppet(r.0) || rt.game.coop_actors.contains_key(&id));
+        // A second fall takes these bones back from a guest's roll, and from a player's
+        // get-up, whose end can outlast the new launch's deadline.
+        let again = down && !rt.game.is_dead(id) && ko.as_ref().is_some_and(|k| {
+            restart_fall(k, guest) || (!k.lies() && (crate::coop::is_puppet(r.0) || rt.game.coop_actors.contains_key(&id)))
+        });
         let (ko, dying) = if again { (None, false) } else { (ko, dying) };
         // A co-op guest's: how long it has been drawn here before it went down.
         let drawn = crate::deaths::drawn_alive(drawn_up.get(&r.0).copied(), down && ko.is_none(), now).filter(|_| guest);
@@ -456,10 +467,10 @@ fn lay_over(
             continue;
         }
         let Phase::Align { lay, clip, turn_over, .. } = &ko.phase else { continue };
-        if !player.layers[0].as_ref().is_some_and(|l| Arc::ptr_eq(&l.clip, clip)) {
-            continue;
-        }
+        let Some(layer) = player.layers[0].as_ref().filter(|l| Arc::ptr_eq(&l.clip, clip)) else { continue };
         let (lay, length) = (*lay, clip.clip.length());
+        // drive_one already advanced the first pose, even on a very long frame.
+        let elapsed = if *turn_over { layer.phase * length } else { 0.0 };
         let world = parents.get(e).ok().and_then(|c| globals.get(c.parent()).ok()).map_or(Affine3A::IDENTITY, |g| g.affine());
         let at = |name: &str| {
             let node = *rig.nodes.get(*rig.skel.by_name.get(name)?)?;
@@ -522,7 +533,11 @@ fn lay_over(
         // Globals still show the last ragdoll. Express its pelvis rotation under
         // the newly aligned parent, leaving the clip's pelvis position alone.
         let roll = turn_over.then(|| {
-            let bone = *rig.nodes.get(*rig.skel.by_name.get("Bip01 Pelvis")?)?;
+            let index = *rig.skel.by_name.get("Bip01 Pelvis")?;
+            if !roll_start(clip, index, elapsed) {
+                return None;
+            }
+            let bone = *rig.nodes.get(index)?;
             let parent = parents.get(bone).ok()?.parent();
             let base = world * t.compute_affine() * under(parent, e, &transforms, &parents)?;
             let (_, from, _) = (base.inverse() * globals.get(bone).ok()?.affine()).to_scale_rotation_translation();
@@ -532,10 +547,10 @@ fn lay_over(
                 return None;
             }
             player.forget_pose();
-            pelvis.rotation = offset * pelvis.rotation;
+            pelvis.rotation = rolling(offset, elapsed, length) * pelvis.rotation;
             Some((bone, offset))
         }).flatten();
-        ko.phase = Phase::Rising { until: time.elapsed_secs() + length, at: t.translation, heading: crate::nav::tr_heading(&t), lift, length, roll };
+        ko.phase = Phase::Rising { until: time.elapsed_secs() + length - elapsed, at: t.translation, heading: crate::nav::tr_heading(&t), lift, length, roll };
     }
 }
 
@@ -761,12 +776,37 @@ mod side_tests {
     use super::*;
 
     #[test]
+    fn another_knockdown_interrupts_a_guests_roll() {
+        let mut ko = KnockedOut::down(Transform::IDENTITY);
+        assert!(!restart_fall(&ko, true));
+        ko.phase = Phase::Align { lay: (Vec3::ZERO, Vec3::X), clip: crate::ragdoll::tests::clip(), until: 2.0, turn_over: true };
+        assert!(restart_fall(&ko, true));
+        ko.phase = Phase::Rising { until: 2.0, at: Vec3::ZERO, heading: 0.0, lift: 0.0, length: 2.0, roll: Some((Entity::PLACEHOLDER, Quat::IDENTITY)) };
+        assert!(restart_fall(&ko, true));
+        assert!(!restart_fall(&ko, false));
+    }
+
+    #[test]
     fn a_turn_over_starts_as_drawn_and_ends_before_the_move() {
         let offset = Quat::from_rotation_y(3.1);
         assert!(rolling(offset, 0.0, 2.0).angle_between(offset) < 0.001);
         assert!((rolling(offset, 0.15, 2.0).angle_between(Quat::IDENTITY) - 1.55).abs() < 0.001);
         assert!(rolling(offset, 0.3, 2.0).angle_between(Quat::IDENTITY) < 0.001);
         assert!(rolling(offset, 0.1, 0.25).angle_between(Quat::IDENTITY) < 0.001);
+    }
+
+    #[test]
+    fn a_roll_needs_a_driven_pelvis_and_time_left_in_the_clip() {
+        use fnv_nif::anim::{Channel, TransformTrack};
+        let mut clip = crate::ragdoll::tests::clip();
+        assert!(!roll_start(&clip, 1, 0.0));
+        let track = TransformTrack { translation: Channel::Static(None), rotation: Channel::Static(None), euler: None, scale: Channel::Static(None), per_cycle: None };
+        Arc::get_mut(&mut clip).unwrap().tracks.push((1, Arc::new(track), 30));
+        assert!(roll_start(&clip, 1, 0.0));
+        assert!(!roll_start(&clip, 2, 0.0));
+        assert!(!roll_start(&clip, 1, 0.4));
+        Arc::get_mut(&mut Arc::get_mut(&mut clip).unwrap().clip).unwrap().stop = 0.5;
+        assert!(!roll_start(&clip, 1, 0.25));
     }
 
     #[test]
