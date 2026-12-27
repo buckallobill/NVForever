@@ -104,7 +104,12 @@ impl Holder for Inventories<'_> {
     }
 
     fn take_group(&mut self, reference: u32, base: u32, worn: Worn, n: i32) -> i32 {
-        self.0.inventory_mut(FormId(reference)).map_or(0, |inv| take_units(inv, FormId(base), worn, n).iter().map(|g| g.1).sum())
+        let actor = FormId(reference);
+        let taken = self.0.inventory_mut(actor).map_or(0, |inv| take_units(inv, FormId(base), worn, n).iter().map(|g| g.1).sum());
+        if taken > 0 {
+            self.0.prune_equip_locks(actor);
+        }
+        taken
     }
 
     fn put_group(&mut self, reference: u32, base: u32, worn: Worn, n: i32) -> i32 {
@@ -306,8 +311,8 @@ fn host_decide(st: &mut State, checks: &mut checks::HostChecks, guests: &[(u8, P
         match l {
             Loot::Open { reference } => {
                 let verdict = match &guest {
-                    Some(g) => checks::loot(&checks::SimWorld { sim, combat: None, phys: None }, g, reference, dead(FormId(reference))),
-                    None => Err(checks::why::LOOT_TARGET),
+                    Some(g) if !sim.world.is_transient_reference(FormId(reference)) => checks::loot(&checks::SimWorld { sim, combat: None, phys: None }, g, reference, dead(FormId(reference))),
+                    _ => Err(checks::why::LOOT_TARGET),
                 };
                 match verdict {
                     Ok(()) => {
@@ -328,8 +333,8 @@ fn host_decide(st: &mut State, checks: &mut checks::HostChecks, guests: &[(u8, P
                     _ => continue,
                 };
                 let verdict = match &guest {
-                    Some(g) => checks::loot(&checks::SimWorld { sim, combat: None, phys: None }, g, reference, dead(FormId(reference))),
-                    None => Err(checks::why::LOOT_TARGET),
+                    Some(g) if !sim.world.is_transient_reference(FormId(reference)) => checks::loot(&checks::SimWorld { sim, combat: None, phys: None }, g, reference, dead(FormId(reference))),
+                    _ => Err(checks::why::LOOT_TARGET),
                 };
                 let answer = match verdict {
                     Ok(()) => match &named {
@@ -512,6 +517,9 @@ fn guest_tick(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, mu
 /// The host answers a request before it hears the close, and the answer is still heard
 /// here after it (`nvf_coop::loot::Guest::close`).
 fn guest_reads(st: &mut State, sim: &mut nvf_play::sim::SimState, current: Option<u32>) -> Vec<Loot> {
+    // A transient trunk view is a local menu backed by the vehicle protocol.
+    // Its dynamic reference has no shared identity on the host.
+    let current = current.filter(|&r| !sim.world.is_transient_reference(FormId(r)));
     let mut out = Vec::new();
     for reference in st.guest.open_ones().filter(|&r| Some(r) != current).collect::<Vec<_>>() {
         out.extend(guest_asks(st, sim, reference));
@@ -629,6 +637,41 @@ mod tests {
             sim.world.add_item(FormId(r), FormId(STIMPAK), 2).unwrap();
         }
         sim
+    }
+
+    #[test]
+    fn a_transient_trunk_never_participates_in_world_loot() {
+        let mut sim = host_world();
+        let mut st = State::default();
+        let view = sim.world.place(FormId(0x0020_0001), Some(FormId(CELL)), [0.0; 3], [0.0; 3], 1).unwrap();
+        sim.world.mark_transient_reference(view).unwrap();
+        assert_eq!(guest_reads(&mut st, &mut sim, Some(CAN)), [Loot::Open { reference: CAN }]);
+        assert_eq!(guest_reads(&mut st, &mut sim, Some(view.0)), [Loot::Close { reference: CAN }]);
+        sim.world.add_item(view, FormId(STIMPAK), 1).unwrap();
+        assert!(guest_reads(&mut st, &mut sim, Some(view.0)).is_empty());
+        assert!(!st.guest.knows(view.0));
+        let reference = view.0;
+        let out = decide(&mut st, &mut sim, true, vec![
+            (1, Loot::Open { reference }),
+            (1, Loot::RequestGroups { reference, moves: vec![(STIMPAK, Worn::PLAIN, -1)] }),
+        ]);
+        assert!(out.contains(&(1, Loot::Refused { reference })));
+        assert_eq!(results_to(&out, 1), [(STIMPAK, -1, 0)]);
+        assert_eq!(sim.world.item_count(view, FormId(STIMPAK)).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_group_take_releases_the_last_units_script_lock() {
+        use fnv_sim::world::EquipLock;
+        let mut sim = host_world();
+        let (actor, item) = (FormId(NPC_BODY), FormId(STIMPAK));
+        let worn = Worn::new(Some(0.4), 1);
+        sim.world.add_item_extra(actor, item, 1, extra_of(worn)).unwrap();
+        sim.world.lock_equip(actor, item, Some(EquipLock::NoEquip)).unwrap();
+        assert_eq!(Inventories(&mut sim.world).take_group(NPC_BODY, STIMPAK, Worn::PLAIN, 2), 2);
+        assert_eq!(sim.world.equip_lock(actor, item), Some(EquipLock::NoEquip));
+        assert_eq!(Inventories(&mut sim.world).take_group(NPC_BODY, STIMPAK, worn, 1), 1);
+        assert_eq!(sim.world.equip_lock(actor, item), None);
     }
 
     #[test]
