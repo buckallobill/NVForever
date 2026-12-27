@@ -240,6 +240,8 @@ fn push_pending_voice_bounded(queue: &mut Vec<CodemodVoiceRequest>, req: Codemod
 #[derive(Default)]
 struct Phase2cState {
     next_form_id: u32,
+    // Active allocations plus only this load's parked dependencies.
+    occupied_forms: BTreeSet<u32>,
     next_ref_id: u32,
     world_instance: Option<u64>,
     next_av_write: u64,
@@ -318,6 +320,18 @@ impl Phase2cState {
         if self.next_ref_id < WORLD_REF_ALIAS_BASE {
             self.next_ref_id = WORLD_REF_ALIAS_BASE;
         }
+    }
+
+    fn free_form(&mut self) -> Option<u32> {
+        self.ensure_allocators();
+        while self.next_form_id < CODEMOD_RUNTIME_FORM_END {
+            let id = self.next_form_id;
+            self.next_form_id += 1;
+            if self.occupied_forms.insert(id) {
+                return Some(id);
+            }
+        }
+        None
     }
 
     fn actor_key(&self, id: u32) -> Option<u32> {
@@ -676,16 +690,13 @@ impl Phase2cBridge {
         st.ensure_allocators();
         let mut rebind = BTreeMap::new();
         let mut tombstones = BTreeSet::new();
-        let mut occupied: BTreeSet<u32> = st.bindings.values().copied().collect();
+        st.occupied_forms = st.bindings.values().copied().collect();
+        st.next_form_id = CODEMOD_RUNTIME_FORM_BASE;
         for b in &section.bindings {
             if !fnv_save::is_codemod_runtime_form(b.form_id) {
                 continue;
             }
             if !loaded_mod_ids.contains(&b.mod_id) {
-                if b.kind == "container" {
-                    // A parked reference will need this base again on the next load.
-                    st.next_form_id = st.next_form_id.max(b.form_id.saturating_add(1));
-                }
                 tombstones.insert(b.form_id);
                 continue;
             }
@@ -694,28 +705,38 @@ impl Phase2cBridge {
                 if live_id != b.form_id {
                     rebind.insert(b.form_id, live_id);
                 }
-            } else if b.form_id >= CODEMOD_RUNTIME_FORM_BASE && b.form_id < CODEMOD_RUNTIME_FORM_END {
-                if occupied.contains(&b.form_id) {
-                    // Saved FormID is already claimed by another `(mod_id, content_key)`:
-                    // allocate a fresh non-colliding FormID and record a rebind.
-                    while occupied.contains(&st.next_form_id) && st.next_form_id < CODEMOD_RUNTIME_FORM_END {
-                        st.next_form_id += 1;
-                    }
-                    if st.next_form_id < CODEMOD_RUNTIME_FORM_END {
-                        let fresh = st.next_form_id;
-                        st.next_form_id += 1;
-                        st.bindings.insert(key, fresh);
-                        occupied.insert(fresh);
-                        rebind.insert(b.form_id, fresh);
-                    }
-                } else {
-                    st.bindings.insert(key, b.form_id);
-                    occupied.insert(b.form_id);
-                    st.next_form_id = st.next_form_id.max(b.form_id.saturating_add(1));
-                }
+            } else if st.occupied_forms.insert(b.form_id) {
+                st.bindings.insert(key, b.form_id);
+            } else if let Some(fresh) = st.free_form() {
+                st.bindings.insert(key, fresh);
+                rebind.insert(b.form_id, fresh);
             }
         }
         (rebind, tombstones)
+    }
+
+    /// Keep the numbers of forms that parked things name, before mods allocate any in this
+    /// world, and give those that have another number now. An inactive mod's stay unresolvable.
+    pub(crate) fn reserve_parked(&self, bindings: &[RuntimeFormBinding]) -> BTreeMap<u32, u32> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut moved = BTreeMap::new();
+        for b in bindings {
+            let key = (b.mod_id.clone(), b.content_key.clone());
+            let id = if let Some(&live) = st.bindings.get(&key) {
+                live
+            } else if st.occupied_forms.insert(b.form_id) {
+                b.form_id
+            } else if let Some(fresh) = st.free_form() {
+                fresh
+            } else {
+                warn!("load: no form number left for {}:{} of a mod that is off", b.mod_id, b.content_key);
+                continue;
+            };
+            if id != b.form_id {
+                moved.insert(b.form_id, id);
+            }
+        }
+        moved
     }
 
     /// Current visual epoch (increments whenever runtime visuals or `.glb` model swaps change).
@@ -1135,11 +1156,7 @@ impl Phase2cHost for Phase2cBridge {
         if let Some(&existing) = st.bindings.get(&map_key) {
             return Ok(existing);
         }
-        if st.next_form_id >= CODEMOD_RUNTIME_FORM_END {
-            return Err("Code Mods 0.2 runtime FormID range exhausted".to_string());
-        }
-        let id = st.next_form_id;
-        st.next_form_id += 1;
+        let id = st.free_form().ok_or_else(|| "Code Mods 0.2 runtime FormID range exhausted".to_string())?;
         st.bindings.insert(map_key, id);
         Ok(id)
     }

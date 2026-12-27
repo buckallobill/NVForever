@@ -327,7 +327,10 @@ pub struct OrderChange {
 #[derive(Default)]
 pub(crate) struct ParkedContainers {
     refs: BTreeMap<fnv_sim::FormId, fnv_sim::world::RefState>,
+    /// The mods' forms that they, or the cargo of saved vehicles, name.
     bindings: Vec<fnv_save::RuntimeFormBinding>,
+    /// Those with another number in this run than in the save read.
+    assigned: BTreeMap<u32, u32>,
 }
 
 impl ParkedContainers {
@@ -335,44 +338,80 @@ impl ParkedContainers {
         game: &fnv_game::game::GameSnapshot,
         forms: &fnv_save::RuntimeFormsSection,
         gone: &std::collections::BTreeSet<u32>,
+        vehicles: Option<&fnv_save::CodemodVehiclesSection>,
     ) -> Self {
         let bases: std::collections::BTreeSet<_> = forms.bindings.iter()
             .filter(|b| b.kind == "container" && gone.contains(&b.form_id))
             .map(|b| b.form_id).collect();
         let mut parked = Self::default();
-        if bases.is_empty() {
-            return parked;
-        }
-        for (&id, r) in game.sim.refs.range(fnv_sim::FormId::FIRST_DYNAMIC..) {
-            if r.deleted() || !bases.contains(&r.base.0) {
-                continue;
+        let mut needed = std::collections::BTreeSet::new();
+        if !bases.is_empty() {
+            for (&id, r) in game.sim.refs.range(fnv_sim::FormId::FIRST_DYNAMIC..) {
+                if r.deleted() || !bases.contains(&r.base.0) {
+                    continue;
+                }
+                parked.refs.insert(id, r.clone());
+                needed.insert(r.base.0);
+                needed.extend(r.cell.into_iter().chain(r.extra.owner).chain(r.dropped_by)
+                    .chain(r.lock.and_then(|l| l.key)).chain(r.made_at.and_then(|p| p.0))
+                    .chain(r.equip_locks.keys().copied()).map(|f| f.0));
+                for (item, extra, _) in r.inventory.iter().flat_map(|inv| inv.groups()) {
+                    needed.insert(item.0);
+                    needed.extend(extra.owner.map(|f| f.0));
+                }
             }
-            parked.refs.insert(id, r.clone());
         }
-        // Every form they name: what is in them, but also an owner or a key.
-        let named = serde_json::to_string(&parked.refs).unwrap_or_default();
+        for stack in vehicles.into_iter().flat_map(|s| &s.vehicles).flat_map(|v| &v.trunk_items) {
+            needed.insert(stack.item);
+            needed.extend(stack.owner);
+        }
         parked.bindings = forms.bindings.iter()
-            .filter(|b| named.contains(&format!("0x{:08X}", b.form_id))).cloned().collect();
+            .filter(|b| fnv_save::is_codemod_runtime_form(b.form_id) && needed.contains(&b.form_id)).cloned().collect();
         parked
+    }
+
+    /// Take them out of the game about to be restored, and give the vehicles' cargo the
+    /// numbers its forms have in this run.
+    pub(crate) fn prepare(
+        &mut self,
+        game: &mut fnv_game::game::GameSnapshot,
+        bridge: Option<&crate::codemod_p2c::Phase2cBridge>,
+        vehicles: Option<&mut fnv_save::CodemodVehiclesSection>,
+    ) {
+        // Remove by reference ID even if the general JSON rewrite falls back.
+        for id in self.refs.keys() {
+            game.sim.refs.remove(id);
+        }
+        let Some(bridge) = bridge else { return };
+        let moved = bridge.reserve_parked(&self.bindings);
+        // These numeric fields live outside GameSnapshot's FormID walker.
+        let remap = |id: u32| moved.get(&id).copied().unwrap_or(id);
+        for stack in vehicles.into_iter().flat_map(|s| &mut s.vehicles).flat_map(|v| &mut v.trunk_items) {
+            stack.item = remap(stack.item);
+            stack.owner = stack.owner.map(remap);
+        }
+        self.assigned = moved;
     }
 
     /// Put them into the save about to be written. A form number this run gave to something
     /// else is never a reason to refuse the save: the box takes a free one in it.
     fn merge(&self, body: &mut SaveBody) {
-        if self.refs.is_empty() {
+        if self.refs.is_empty() && self.bindings.is_empty() {
             return;
         }
         let forms = body.runtime_forms_v1.get_or_insert_with(|| fnv_save::RuntimeFormsSection::new(Vec::new()));
         let mut taken: std::collections::BTreeSet<u32> = forms.bindings.iter().map(|b| b.form_id).collect();
+        let mut active: BTreeMap<_, _> = forms.bindings.iter()
+            .map(|b| ((b.mod_id.clone(), b.content_key.clone()), b.form_id)).collect();
+        let mut free = fnv_save::CODEMOD_RUNTIME_FORM_BASE..fnv_save::CODEMOD_RUNTIME_FORM_END;
         let mut moved = BTreeMap::new();
         let mut gone = std::collections::BTreeSet::new();
         for b in &self.bindings {
-            // An active mod's item in the box may have another number since the load.
-            let live = forms.bindings.iter().find(|l| l.mod_id == b.mod_id && l.content_key == b.content_key).map(|l| l.form_id);
+            let key = (b.mod_id.clone(), b.content_key.clone());
+            let live = active.get(&key).copied();
+            let preferred = self.assigned.get(&b.form_id).copied().unwrap_or(b.form_id);
             let id = live.or_else(|| {
-                std::iter::once(b.form_id)
-                    .chain(fnv_save::CODEMOD_RUNTIME_FORM_BASE..fnv_save::CODEMOD_RUNTIME_FORM_END)
-                    .find(|id| !taken.contains(id))
+                if taken.contains(&preferred) { free.find(|id| !taken.contains(id)) } else { Some(preferred) }
             });
             let Some(id) = id else {
                 warn!("save: no form number left for {}:{} of a mod that is off", b.mod_id, b.content_key);
@@ -380,6 +419,7 @@ impl ParkedContainers {
                 continue;
             };
             if live.is_none() {
+                active.insert(key, id);
                 taken.insert(id);
                 forms.bindings.push(fnv_save::RuntimeFormBinding { form_id: id, ..b.clone() });
             }

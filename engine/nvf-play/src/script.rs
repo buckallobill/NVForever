@@ -3531,7 +3531,7 @@ pub(crate) fn run_scripts(
                 }
                 tiles.install_measure(&mut rt.game);
                 let mut restored = false;
-                if let Some(PendingGame(snap, path, saved_code_mods)) = st.pending_game.take() {
+                if let Some(PendingGame(mut snap, path, mut saved_code_mods)) = st.pending_game.take() {
                     // The original's main menu is its start menu, and a save is loaded
                     // from it: its MenuMode 1013 blocks run before the save is read, with
                     // the quests' variables at their start, where an MCM mod adds itself
@@ -3556,13 +3556,10 @@ pub(crate) fn run_scripts(
                             &active_mods,
                         );
                     }
-                    // Phase 2D: hydrate `codemod_vehicles_v1` (vehicle poses & trunk items).
-                    if let Some(b2d) = code_mods.as_deref().and_then(|l| l.phase2d_bridge()) {
-                        b2d.restore_from_save(saved_code_mods.codemod_vehicles_v1.clone());
-                        b2d.restore_surfaces(saved_code_mods.surfaces_v1.clone());
-                    }
-                    // Phase 2C: restore `runtime_forms_v1` bindings & inert tombstones BEFORE `World::restore`.
+                    // Phase 2C: restore `runtime_forms_v1` bindings & inert tombstones BEFORE `World::restore`,
+                    // and before a vehicle takes its cargo.
                     let mut parked = crate::save::ParkedContainers::default();
+                    let bridge = code_mods.as_deref().and_then(|l| l.phase2c_bridge());
                     let snap = if let Some(ref rf_section) = saved_code_mods.runtime_forms_v1 {
                         let active_mods = code_mods
                             .as_deref()
@@ -3579,7 +3576,10 @@ pub(crate) fn run_scripts(
                                 .collect();
                             (Default::default(), ts)
                         };
-                        parked = crate::save::ParkedContainers::capture(&snap, rf_section, &tombstones);
+                        parked = crate::save::ParkedContainers::capture(
+                            &snap, rf_section, &tombstones, saved_code_mods.codemod_vehicles_v1.as_ref(),
+                        );
+                        parked.prepare(&mut snap, bridge, saved_code_mods.codemod_vehicles_v1.as_mut());
                         if !rebind.is_empty() || !tombstones.is_empty() {
                             match serde_json::to_value(&*snap).ok().and_then(|mut v| {
                                 let rep = fnv_save::rebind_runtime_forms_json(&mut v, &rebind, &tombstones);
@@ -3598,6 +3598,10 @@ pub(crate) fn run_scripts(
                     } else {
                         snap
                     };
+                    if let Some(b2d) = code_mods.as_deref().and_then(|l| l.phase2d_bridge()) {
+                        b2d.restore_from_save(saved_code_mods.codemod_vehicles_v1.clone());
+                        b2d.restore_surfaces(saved_code_mods.surfaces_v1.clone());
+                    }
                     // Test aid: `save::read_for_load` lets no save through that fails here.
                     let restore = if std::env::var_os("NVF_PLAY_TEST_LOAD_FAILS_LATE").is_some() { Err("test aid NVF_PLAY_TEST_LOAD_FAILS_LATE".to_string()) } else { rt.restore_save(&mut sim, *snap) };
                     match restore {

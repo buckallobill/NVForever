@@ -204,7 +204,7 @@ fn disabled_saddlebags_keep_item_extras() {
     body.game.sim.refs.insert(id, bag.clone());
     body.game.sim.next_dynamic = id.0 + 1;
     let gone = std::collections::BTreeSet::from([base]);
-    let parked = ParkedContainers::capture(&body.game, &forms, &gone);
+    let parked = ParkedContainers::capture(&body.game, &forms, &gone, None);
     let mut value = serde_json::to_value(&body.game).unwrap();
     fnv_save::rebind_runtime_forms_json(&mut value, &BTreeMap::new(), &gone);
     body.game = serde_json::from_value(value).unwrap();
@@ -246,13 +246,48 @@ fn disabled_saddlebags_keep_item_extras() {
     };
     bag.inventory = filled(base + 1, base + 2);
     body.game.sim.refs.insert(id, bag);
-    let parked = ParkedContainers::capture(&body.game, &forms, &(base..base + 4).collect());
+    let parked = ParkedContainers::capture(&body.game, &forms, &(base..base + 4).collect(), None);
     body.game.sim.refs.remove(&id);
     body.runtime_forms_v1 = Some(fnv_save::RuntimeFormsSection::new(vec![binding("other", "gun", "weapon", base + 1)]));
     parked.merge(&mut body);
     let kept = &body.game.sim.refs[&id];
     assert_eq!((kept.base, &kept.inventory), (FormId(base), &filled(base + 2, base + 3)));
     assert_eq!(body.runtime_forms_v1.as_ref().unwrap().bindings.len(), 4);
+}
+
+#[test]
+fn parked_ids_leave_holes_free_and_follow_numeric_trunk_cargo() {
+    use fnv_codemod::phase2c::{Phase2cHost, RuntimeFormKind};
+    let dir = tempfile::tempdir().unwrap();
+    let world = play_world(dir.path());
+    let mut game = world.resource::<ScriptState>().rt.as_ref().unwrap().game.snapshot();
+    let bridge = crate::codemod_p2c::Phase2cBridge::default();
+    let base = fnv_save::CODEMOD_RUNTIME_FORM_BASE;
+    let last = fnv_save::CODEMOD_RUNTIME_FORM_END - 1;
+    assert_eq!(bridge.allocate_runtime_form("other", "now", RuntimeFormKind::Misc).unwrap(), base);
+    let binding = |key: &str, kind: &str, form_id| fnv_save::RuntimeFormBinding {
+        mod_id: "old".into(), content_key: key.into(), kind: kind.into(), form_id,
+        fallback_name: None, fallback_base: None,
+    };
+    let forms = fnv_save::RuntimeFormsSection::new(vec![
+        binding("item", "misc", base), binding("owner", "faction", base + 2),
+        binding("unused", "container", last),
+    ]);
+    let (_, gone) = bridge.plan_runtime_forms_restore(&forms, &Default::default());
+    let mut cars = guests_objects("old");
+    cars.vehicles[0].trunk_items[0].item = base;
+    cars.vehicles[0].trunk_items[0].owner = Some(base + 2);
+    let mut parked = ParkedContainers::capture(&game, &forms, &gone, Some(&cars));
+    parked.prepare(&mut game, Some(&bridge), Some(&mut cars));
+    assert_eq!(cars.vehicles[0].trunk_items[0].item, base + 1);
+    assert_eq!(bridge.allocate_runtime_form("other", "next", RuntimeFormKind::Misc).unwrap(), base + 3);
+    assert_eq!(bridge.resolve_runtime_form("old", "item"), None);
+    let mut body = SaveBody::new(game, EngineSnapshot::new());
+    body.codemod_vehicles_v1 = Some(cars);
+    parked.merge(&mut body);
+    parked.merge(&mut body);
+    let ids: Vec<_> = body.runtime_forms_v1.unwrap().bindings.into_iter().map(|b| b.form_id).collect();
+    assert_eq!(ids, [base + 1, base + 2]);
 }
 
 #[derive(Clone, Default)]
