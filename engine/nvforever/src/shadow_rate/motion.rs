@@ -4,7 +4,7 @@ use super::{Kept, Lit, STAGGERED_SCHEDULE};
 use crate::sky::{self, Sun};
 use bevy::camera::primitives::{Aabb, Frustum};
 use bevy::camera::visibility::{
-    CascadesVisibleEntities, NoCpuCulling, NoFrustumCulling, RenderLayers, VisibilityRange, VisibleEntityRanges, VisibleMeshEntities,
+    CascadesVisibleEntities, NoCpuCulling, NoFrustumCulling, RenderLayers, VisibilityRange, VisibleEntityRanges,
 };
 use bevy::ecs::entity::{EntityHashMap, EntityHashSet};
 use bevy::ecs::system::SystemParam;
@@ -21,8 +21,8 @@ pub(crate) struct ShadowMotion {
 
 type SunData = (&'static GlobalTransform, Option<&'static RenderLayers>, Option<&'static CascadesVisibleEntities>);
 type Part = (
-    &'static GlobalTransform,
-    &'static Aabb,
+    Option<&'static GlobalTransform>,
+    Option<&'static Aabb>,
     &'static InheritedVisibility,
     Option<&'static RenderLayers>,
     Has<NoFrustumCulling>,
@@ -84,7 +84,7 @@ impl Movers<'_, '_> {
         layers: &RenderLayers,
         i: usize,
         texel: f32,
-        previous: Option<&VisibleMeshEntities>,
+        previous: &[Entity],
         build_slice: impl Fn() -> Slice,
     ) -> bool {
         let threshold_sq = (0.5 * texel).powi(2);
@@ -96,26 +96,31 @@ impl Movers<'_, '_> {
                 continue;
             }
             for e in std::iter::once(root).chain(self.children.iter_descendants(root)) {
+                // Current eligibility says nothing about a shadow already in the texture.
+                if !previous.is_empty() {
+                    self.moved.insert(e);
+                }
                 let Ok((place, bounds, shown, part_layers, unculled, ranged)) = self.parts.get(e) else { continue };
                 if !shown.get() || !layers.intersects(part_layers.unwrap_or_default())
                     || (ranged && self.ranges.as_ref().is_some_and(|r| !r.entity_is_in_range_of_view(e, view)))
                 {
                     continue;
                 }
+                // bevy_light sends an unbounded mesh to every active cascade.
+                let (Some(bounds), Some(place)) = (bounds, place) else { return true };
                 if slice.get_or_insert_with(&build_slice).accepts(bounds, place, unculled) {
                     return true;
                 }
-                self.moved.insert(e);
             }
         }
         // Erase a departing shadow too. Scan the previous list at most once
         // per missed layer, never per part, and never for a parked fleet.
-        !self.moved.is_empty() && previous.is_some_and(|l| l.entities.iter().any(|e| self.moved.contains(e)))
+        !self.moved.is_empty() && previous.iter().any(|e| self.moved.contains(e))
     }
 }
 
 impl Models<'_, '_> {
-    pub(super) fn release_holds(&mut self, view: Entity, lights: &[Lit], kept: &EntityHashMap<Kept>, mut mask: u32) -> u32 {
+    pub(super) fn release_holds(&mut self, view: Entity, lights: &[Lit], kept: &mut EntityHashMap<Kept>, mut mask: u32) -> u32 {
         if self.movers.roots.is_empty() {
             return mask;
         }
@@ -124,16 +129,26 @@ impl Models<'_, '_> {
                 let Ok((sun, layers, visible)) = self.suns.get(id) else { continue };
                 let Some(config) = config else { continue };
                 let Some(current) = cascades.cascades.get(&view) else { continue };
-                // same_layout already verified this pair. The list still describes the
-                // last draw, including its camera, even across consecutive holds.
-                let old = &kept[&id].cascades.cascades[&view];
+                let Some(cache) = kept.get_mut(&id) else { continue };
+                let old = &cache.cascades.cascades[&view];
                 let lists = visible.and_then(|v| v.entities.get(&view));
                 for (i, c) in current.iter().take(STAGGERED_SCHEDULE.len().min(config.bounds.len())).enumerate() {
                     let bit = 1 << i;
                     if mask & bit == 0 {
                         continue;
                     }
-                    let previous = lists.and_then(|l| l.get(i));
+                    let live = lists.and_then(|l| l.get(i)).map_or(&[][..], |l| l.entities.as_slice());
+                    // Only layers 2 and 3 can be held consecutively. Save the IDs
+                    // before the first hold prunes newly hidden or excluded meshes.
+                    let previous = if i >= 2 {
+                        let ids = &mut cache.drawn_casters[i];
+                        if ids.is_empty() {
+                            ids.extend_from_slice(live);
+                        }
+                        ids.as_slice()
+                    } else {
+                        live
+                    };
                     if self.movers.affects(view, layers.unwrap_or_default(), i, old[i].texel_size, previous, || Slice {
                         frustum: Frustum(bevy::shape::ViewFrustum::from_clip_from_world(&c.clip_from_world)),
                         hull: sky::sun_slice_hull(camera, Mat3::from_quat(sun.rotation()).transpose(), config, i, c.texel_size),

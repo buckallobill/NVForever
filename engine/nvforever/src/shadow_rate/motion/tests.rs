@@ -1,4 +1,5 @@
 use super::*;
+use bevy::camera::visibility::VisibleMeshEntities;
 use crate::shadow_rate::{hold_cascades, staggered, PerformanceShadows};
 use bevy::light::{cascade::Cascade, CascadeShadowConfig, Cascades, DirectionalLight, NvfSkipDirLightShadowView};
 use bevy::pbr::HoldDirectionalShadowMaps;
@@ -136,6 +137,38 @@ fn previous_caster_list_releases_the_departed_slice_too() {
     lists[0].entities.push(e);
     s.world.get_mut::<CascadesVisibleEntities>(s.light).unwrap().entities.insert(s.view, lists);
     s.place(e, 0.0, 200.0);
+    assert_eq!(s.frame(3), 0);
+}
+
+#[test]
+fn moving_out_of_visibility_still_erases_the_old_shadow() {
+    let mut s = Scene::new(true);
+    let e = s.model(600.0);
+    for frame in 1..=3 {
+        s.frame(frame);
+    }
+    let mut lists = vec![VisibleMeshEntities::default(); 3];
+    lists[2].entities.push(e);
+    s.world.get_mut::<CascadesVisibleEntities>(s.light).unwrap().entities.insert(s.view, lists);
+    s.world.entity_mut(e).insert(InheritedVisibility::HIDDEN);
+    s.place(e, 0.3, 600.0);
+    assert_eq!(s.frame(4), 0b100);
+    // The renderer prunes hidden entities even when it keeps the texture.
+    s.world.get_mut::<CascadesVisibleEntities>(s.light).unwrap().entities.get_mut(&s.view).unwrap()[2].entities.clear();
+    s.place(e, 0.6, 600.0);
+    assert_eq!(s.frame(5), 0b011);
+    s.place(e, 1.2, 600.0);
+    assert_eq!(s.frame(6), 0b100);
+}
+
+#[test]
+fn moving_unbounded_mesh_matches_directional_light_culling() {
+    let mut s = Scene::new(true);
+    let e = s.model(50.0);
+    s.world.entity_mut(e).remove::<Aabb>();
+    s.frame(1);
+    s.frame(2);
+    s.place(e, 10.0, 50.0);
     assert_eq!(s.frame(3), 0);
 }
 

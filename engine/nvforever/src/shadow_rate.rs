@@ -287,11 +287,17 @@ pub fn held_mask(schedule: &[(u32, u32)], frame: u64, cascades: usize) -> u32 {
 pub(crate) struct Kept {
     cascades: Cascades,
     config: Option<(Vec<f32>, f32, f32)>,
+    // A consecutive hold can outlive entries pruned from Bevy's live lists.
+    drawn_casters: [Vec<Entity>; STAGGERED_SCHEDULE.len()],
 }
 
 impl Kept {
     fn new(cascades: &Cascades, config: Option<&CascadeShadowConfig>) -> Self {
-        Kept { cascades: cascades.clone(), config: config.map(|c| (c.bounds.clone(), c.overlap_proportion, c.minimum_distance)) }
+        Kept {
+            cascades: cascades.clone(),
+            config: config.map(|c| (c.bounds.clone(), c.overlap_proportion, c.minimum_distance)),
+            drawn_casters: default(),
+        }
     }
 
     /// Whether `config` is the one these cascades were kept under.
@@ -535,7 +541,7 @@ pub(crate) fn hold_cascades(
         mask = 0;
     }
     if let Some(view) = view.filter(|_| !schedule.is_empty()) {
-        mask = models.release_holds(view, &lights, &kept, mask);
+        mask = models.release_holds(view, &lights, &mut kept, mask);
     }
     if mask == 0 {
         kept.clear();
@@ -558,6 +564,9 @@ pub(crate) fn hold_cascades(
                     if mask & (1 << i) != 0 {
                         *c = kc.clone();
                     } else {
+                        if let Some(ids) = k.drawn_casters.get_mut(i) {
+                            ids.clear();
+                        }
                         *kc = c.clone();
                     }
                 }
