@@ -482,6 +482,8 @@ pub enum Request {
 pub struct View {
     /// The companions this guest leads, with their wheel switches ([`flags`]).
     pub led: BTreeMap<FormId, u8>,
+    /// The guest's open inventory picture, including moves draining on close.
+    pub inventory_actor: Option<FormId>,
     /// The companions' lines this guest may pick now, by companion.
     pub offers: BTreeMap<FormId, Vec<FormId>>,
     /// Requests for the engine to send to the host.
