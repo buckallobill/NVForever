@@ -270,6 +270,16 @@ impl Game<'_> {
             }
             return Some(Ok(XVal::Num(f64::from(u8::from(self.jip2.told.aiming)))));
         }
+        // JIP mode 0 reads this machine's player, including on a co-op guest.
+        if name == "getdebugmodestate" {
+            if subject.is_some_and(|actor| actor != FormId::PLAYER_REF) {
+                return Some(Err("GetDebugModeState answers for the player only".to_string()));
+            }
+            if !matches!(args, [XVal::Num(n)] if *n == 0.0) {
+                return Some(Err("GetDebugModeState expects only mode 0 (god mode)".to_string()));
+            }
+            return Some(Ok(XVal::Num(f64::from(u8::from(self.toggles.god_mode)))));
+        }
         // Whether this machine's own player holds one of the game's controls, as they bound it,
         // on the keyboard, the mouse or a controller. Reading only: none of the functions that
         // press or disable a control is here.

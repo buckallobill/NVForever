@@ -317,6 +317,12 @@ See [the choice handler](../../engine/nvf-play/src/codemod_p2c.rs#L2312-L2364).
   `script.call("IsAiming", nil, {})` returns 1 while this machine's own player aims with a
   gun out, whether aiming is set to hold or to toggle. It answers for the player only;
   another actor is an error. On a co-op guest it answers for the guest.
+- **God mode (`GetDebugModeState`, Luau, through `script.call`)**
+  `script.call("GetDebugModeState", 0x14, { 0 })` reads this machine's player, including
+  on a co-op guest. It returns 1 for on and 0 for off. The reference may also be `nil`.
+  Only one numeric argument, mode 0, is accepted. The usual `game.write` gate for
+  `script.call` applies. Use `pcall` before a game is attached or on older builds.
+  A refused call raises a Luau error. Retry after loading the game.
 - **Does the player hold Run, Crouch or another game control (`IsControlPressed`, Luau,
   through `script.call`):** `script.call("IsControlPressed", nil, { 9 })` returns 1 while this
   machine's own player holds the control, whatever key, mouse button or controller button
