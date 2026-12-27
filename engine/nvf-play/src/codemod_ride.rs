@@ -5570,8 +5570,9 @@ const KNOCK_UP_MAX: f32 = 1000.0;
 // [design] Tumble away from the hit, rad/s; and the share of the rider's push the bike gets.
 const KNOCK_SPIN: f32 = 5.0;
 const KNOCK_BIKE_SHARE: f32 = 0.5;
-// [design] At most this many knocks wait for the ride (none read them with the mod off).
-pub const RIDE_KNOCKS_KEPT: usize = 4;
+// [design] At most this many knocks wait for the ride (none read them with the mod off): a frame's
+// worth of explosions, so that a chain of weak ones does not push out the one that throws.
+pub const RIDE_KNOCKS_KEPT: usize = 64;
 
 impl RideKnock {
     /// Whether this hit throws a mounted rider off.
@@ -9667,6 +9668,22 @@ mod tests {
         assert!(blast.passes_limits(t));
         blast.knockdown = false;
         assert!(blast.passes_limits(t) && !blast.knocks_off());
+    }
+
+    #[test]
+    fn weak_blasts_do_not_push_out_the_one_that_throws() {
+        for actor in [FormId::PLAYER_REF, FormId(42)] {
+            let mut feedback = crate::combat::HitFeedback::default();
+            feedback.remote_bike_drivers.insert(42, 3);
+            let strong = console_knock(true, 1.0, 0.0, 375.0);
+            let weak = RideKnock { knockdown: false, ..strong };
+            crate::combat::queue_driver_knock(&mut feedback, actor, strong);
+            for _ in 0..8 {
+                crate::combat::queue_driver_knock(&mut feedback, actor, weak);
+            }
+            let list = if actor == FormId::PLAYER_REF { &feedback.ride_knocks } else { &feedback.remote_bike_knocks[&(42, 3)] };
+            assert_eq!(list.iter().find(|k| k.knocks_off()), Some(&strong));
+        }
     }
 
     #[test]
