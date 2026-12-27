@@ -28,9 +28,13 @@ NVForever's own design: the original has one player [design]. Companion to
    different weapon looks identical. When the two are identical, spend the gift first.
    A spent gift costs nothing more. Ordinary gear has mark zero, local script gifts
    use `u32::MAX` and hand-outs are numbered from one. A later claim can keep just
-   that stage's weapons. If a counted script takes an earned hand-out, the save
-   restores it with its mods and condition until the script returns it. A sale,
-   a deposit at a saved checkpoint or the loss of an unearned weapon earns no refund.
+   that stage's weapons. A saved checkpoint and the pack count together around
+   a script call, including the guest's own gear. Moving between them gives or
+   takes nothing, even if only one call counts. If a counted script takes an
+   earned weapon, the save restores at most the number given under that mark
+   less the copies in both places. Taking it back by hand counts too, even
+   after a refit. A sale alone records no loss. Take-back of unearned gifts
+   still reaches only the pack [design].
    A scripted drop that resets the weapon's condition keeps its mark. A host update
    of the guest's own drop keeps that local mark, including for a late pickup refusal.
    Marks stay out of files and network messages. Other items still use the closest

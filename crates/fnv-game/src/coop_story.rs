@@ -110,10 +110,10 @@ pub fn player_groups(g: &Game) -> Vec<(FormId, Extra, i32)> {
             add_group(&mut out, item, Extra { equipped: false, ..extra }, n);
         }
     }
-    // The guest's checkpoint goes into the save too. Checking a hand-out in
-    // or out must not also give it back or take it away in the inventory.
+    // The checkpoint goes into the save too. Moving even the guest's own
+    // gear between it and the pack must count as neither a loss nor a gift.
     for &(item, n, extra) in g.coop_checked.values().flatten() {
-        if !matches!(extra.story_gift, 0 | u32::MAX) {
+        if extra.story_gift != u32::MAX {
             add_group(&mut out, item, extra, n);
         }
     }
@@ -144,10 +144,9 @@ impl CoopStory {
         self.hand_outs.push(h);
     }
 
-    /// This record with the hand-outs `earned` returns true for left out (they stay in
-    /// the character), and the items among the rest turned into given items, so
-    /// [`CoopStory::undo_on`] takes those back like the story's own. Notes and cards stay
-    /// hand-outs: they are not inventory.
+    /// Turn unearned items into gifts for [`CoopStory::undo_on`] to take back.
+    /// Keep unearned notes and cards, and the counts of earned weapons a script
+    /// may owe the guest.
     pub fn with_hand_outs_settled(&self, earned: impl Fn(&HandOut) -> bool) -> CoopStory {
         let mut s = self.clone();
         s.hand_outs.clear();
@@ -160,6 +159,9 @@ impl CoopStory {
         });
         for h in &self.hand_outs {
             if earned(h) {
+                if s.items.iter().any(|&(item, e, n)| n < 0 && item == h.item && h.kind == HandOutKind::Weapon(e.story_gift)) {
+                    s.hand_outs.push(*h);
+                }
                 continue;
             }
             match h.kind {
@@ -262,8 +264,20 @@ impl CoopStory {
                         done.push(format!("{took} x {item} given by the story taken back"));
                     }
                 } else if n < 0 {
-                    inv.add_extra(item, -n, extra);
-                    done.push(format!("{} x {item} the story took given back", -n));
+                    let mut refund = -n;
+                    let mark = extra.story_gift;
+                    if !matches!(mark, 0 | u32::MAX) {
+                        // The guest can take a confiscated weapon back by hand.
+                        // Count by mark across refits and any refunds already made.
+                        let given: i32 = self.hand_outs.iter().filter(|h| h.item == item && h.kind == HandOutKind::Weapon(mark)).map(|h| h.count).sum();
+                        let carried: i32 = inv.groups().filter(|&(i, e, _)| i == item && e.story_gift == mark).map(|g| g.2).sum();
+                        let held: i32 = s.coop_checked.values().flatten().filter(|&&(i, _, e)| i == item && e.story_gift == mark).map(|g| g.1).sum();
+                        refund = refund.min(given - carried - held);
+                    }
+                    if refund > 0 {
+                        inv.add_extra(item, refund, extra);
+                        done.push(format!("{refund} x {item} the story took given back"));
+                    }
                 }
             }
         }

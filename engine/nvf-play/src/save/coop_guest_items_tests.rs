@@ -330,6 +330,85 @@ fn returning_an_earned_hand_out_cancels_the_refund_and_selling_it_gets_none() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+fn check_in_rifle(g: &mut fnv_game::Game) {
+    let num = |v| ArgValue::Value(Value::Num(v));
+    let args = [ArgValue::Value(Value::Ref(CRATE.0)), num(0.0), num(1.0), num(40.0)];
+    items::remove_all_typed_items(g, &script_ctx(ME), &Args(&args)).unwrap();
+}
+
+fn checked_personal_rifle(dir: &std::path::Path, service: bool) -> (World, Extra) {
+    let mut world = run(dir, None);
+    let rifle = Extra { condition: Some(0.4), mods: 3, ..Extra::default() };
+    on_game(&mut world, |g| g.world.add_item_extra(ME, RIFLE, 1, rifle).unwrap());
+    join(&mut world);
+    on_game(&mut world, |g| {
+        // A guest's service line runs with story counting suspended.
+        g.guest_service = u32::from(service);
+        assert_eq!(g.story_counts(&script_ctx(ME)), !service);
+        check_in_rifle(g);
+        g.guest_service = 0;
+    });
+    assert!(carried(&mut world).is_empty());
+    (world, rifle)
+}
+
+#[test]
+fn a_counted_door_return_after_a_service_check_keeps_the_guests_rifle() {
+    let dir = std::env::temp_dir().join(format!("nvf-door-return-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut world, rifle) = checked_personal_rifle(&dir, true);
+    on_game(&mut world, |g| {
+        assert!(g.story_counts(&script_ctx(CRATE)));
+        items::remove_all_items(g, &script_ctx(CRATE), &Args(&[ArgValue::Value(Value::Ref(ME.0))])).unwrap();
+    });
+    let path = save(&mut world, "returned");
+    assert_eq!(carried(&mut run(&dir, Some(&path))), [(RIFLE, rifle, 1)]);
+    assert_eq!(carried(&mut world), [(RIFLE, rifle, 1)]);
+    assert!(told(&mut world).is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn assert_one_rifle_on_checkout(world: &mut World, dir: &std::path::Path, rifle: Extra) {
+    let path = save(world, "checked");
+    let mut loaded = run(dir, Some(&path));
+    assert!(carried(&mut loaded).is_empty());
+    assert_eq!(on_game(&mut loaded, |g| g.coop_check_out(CRATE)), 1);
+    assert_eq!(carried(&mut loaded), [(RIFLE, rifle, 1)]);
+}
+
+#[test]
+fn a_counted_check_in_keeps_the_guests_only_rifle_in_the_locker_until_checkout() {
+    let dir = std::env::temp_dir().join(format!("nvf-own-checked-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut world, rifle) = checked_personal_rifle(&dir, false);
+    assert_one_rifle_on_checkout(&mut world, &dir, rifle);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn taking_an_earned_rifle_back_by_hand_prevents_a_refund_even_at_a_checkpoint() {
+    let dir = std::env::temp_dir().join(format!("nvf-recovered-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut world = run(&dir, None);
+    join(&mut world);
+    let rifle = on_game(&mut world, |g| {
+        let rifle = refitted_hand_out(g);
+        g.player.claims.done.entry(QUEST).or_default().insert(10);
+        let stash = g.world.place(CRATE, None, [0.0; 3], [0.0; 3], 1).unwrap();
+        items::remove_all_items(g, &script_ctx(ME), &Args(&[ArgValue::Value(Value::Ref(stash.0))])).unwrap();
+        assert_eq!(g.world.transfer(stash, ME, RIFLE, 1), Ok(1));
+        let inv = g.world.inventory_mut(ME).unwrap();
+        let unit = inv.groups().next().unwrap().1;
+        assert!(inv.set_mods_one(RIFLE, unit, 6));
+        Extra { mods: 6, ..rifle }
+    });
+    let path = save(&mut world, "recovered");
+    assert_eq!(carried(&mut run(&dir, Some(&path))), [(RIFLE, rifle, 1)]);
+    on_game(&mut world, check_in_rifle);
+    assert_one_rifle_on_checkout(&mut world, &dir, rifle);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn a_checkpoint_holds_the_earned_hand_out_without_a_second_copy_in_the_save() {
     let dir = std::env::temp_dir().join(format!("nvf-checked-{}", std::process::id()));
@@ -342,11 +421,7 @@ fn a_checkpoint_holds_the_earned_hand_out_without_a_second_copy_in_the_save() {
         items::remove_all_typed_items(g, &script_ctx(ME), &Args(&[ArgValue::Value(Value::Ref(CRATE.0))])).unwrap();
         rifle
     });
-    let path = save(&mut world, "checked");
-    let mut loaded = run(&dir, Some(&path));
-    assert!(carried(&mut loaded).is_empty());
-    assert_eq!(on_game(&mut loaded, |g| g.coop_check_out(CRATE)), 1);
-    assert_eq!(carried(&mut loaded), [(RIFLE, rifle, 1)]);
+    assert_one_rifle_on_checkout(&mut world, &dir, rifle);
     let _ = std::fs::remove_dir_all(dir);
 }
 
