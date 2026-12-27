@@ -155,6 +155,16 @@ pub(super) fn solo_perf() -> bool {
 }
 
 impl Repl {
+    /// What the host's created `npc` wears, once, where that came before it was made here.
+    pub(super) fn take_pending_worn(&mut self, npc: &NpcState) -> Option<Vec<FormId>> {
+        let s = self.slow.get_mut(&npc.reference)?;
+        if s.base != npc.base {
+            return None;
+        }
+        let items = s.pending_worn.take()?;
+        (!s.dead && !npc.has(npc_flag::DEAD)).then_some(items)
+    }
+
     /// A guest's digest goes on its next frame (the syncing screen's ask follows it on
     /// the same stream, so what its own save changed in its area is sent back first).
     pub(super) fn digest_now(&mut self) {
@@ -449,6 +459,8 @@ struct SentActor {
 #[derive(Default)]
 struct Slow {
     base: u32,
+    /// Its clothes, until it is made here ([`Repl::take_pending_worn`]).
+    pending_worn: Option<Vec<FormId>>,
     level: u16,
     all_levels: bool,
     rolls: u8,
@@ -2056,6 +2068,9 @@ fn apply(sim: &mut nvf_play::sim::SimState, slow: &mut HashMap<u32, Slow>, c: &C
             let s = slow.entry(c.reference).or_default();
             let changed = s.dead != *dead;
             s.dead = *dead;
+            if *dead {
+                s.pending_worn = None;
+            }
             changed
         }
         Value::Anim { furniture, weapon, hostile, space } => {
@@ -2079,11 +2094,16 @@ fn apply(sim: &mut nvf_play::sim::SimState, slow: &mut HashMap<u32, Slow>, c: &C
             let s = slow.entry(c.reference).or_default();
             (s.base, s.level, s.all_levels, s.rolls) = (*base, *level, *all_levels, *rolls);
             // The body's inventory is this player's own loot, not the host's.
-            // Keep the host's base for the pose, but never dress a local shot.
-            if s.dead || w.peek(rf).is_some_and(|st| st.shot) {
+            s.pending_worn = None;
+            if s.dead {
                 return false;
             }
             let items: Vec<FormId> = worn.iter().map(|&i| FormId(i)).filter(|&i| !is_clone_alias(i)).collect();
+            // Not made here yet, or this player's own spent shot still has its number.
+            if rf.is_dynamic() && w.peek(rf).is_none_or(|st| st.shot) {
+                s.pending_worn = Some(items);
+                return false;
+            }
             let dressed = w.wear_as(rf, &items).unwrap_or(false);
             if dressed {
                 info!("replication: {rf} dressed as in the host's game ({} items)", items.len());
@@ -3483,12 +3503,15 @@ mod tests {
         let (mut queue, world) = (bevy::ecs::world::CommandQueue::default(), bevy::ecs::world::World::new());
         let mut commands = Commands::new(&mut queue, &world);
         let mut slow = HashMap::new();
-        let value = Value::Look { base: base.0, level: 1, all_levels: false, rolls: 0, worn: vec![] };
+        let value = Value::Look { base: base.0, level: 1, all_levels: false, rolls: 0, worn: vec![0x433C] };
         super::apply(&mut guest, &mut slow, &Change { reference: id.0, value }, None, &mut commands, false);
         state.base = slow[&id.0].base;
         g.world = guest.world;
         assert!(super::super::ensure_host_actor(&mut g, &state, cell, "Guard"));
         assert!(super::super::ensure_host_actor(&mut g, &state, cell, "Guard"));
+        let mut repl = super::Repl { slow, ..Default::default() };
+        assert_eq!(repl.take_pending_worn(&state), Some(vec![FormId(0x433C)]));
+        assert_eq!(repl.take_pending_worn(&state), None);
         let st = g.world.peek(id).unwrap();
         assert_eq!((st.base, st.cell, st.pos), (base, cell, feet));
         assert!(st.enabled() && !st.deleted() && !st.shot);

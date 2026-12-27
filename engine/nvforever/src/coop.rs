@@ -4642,6 +4642,11 @@ fn follow_looks(
         if r.is_dynamic() && !nvf_play::script::with_world(rt, sim, |rt| ensure_host_actor(&mut rt.game, &s, cell, &name)) {
             continue;
         }
+        if r.is_dynamic() {
+            if let Some(items) = coop.repl.take_pending_worn(&s) {
+                let _ = sim.world.wear_as(r, &items);
+            }
+        }
         // Taken only once it is known here, so one heard before is taken again.
         let Some(base) = sim.base_of(r.0) else { continue };
         coop.looks_taken.insert(r.0, key);
