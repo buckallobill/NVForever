@@ -2470,6 +2470,11 @@ impl RideToggle {
     /// Update the local player's pillion state & rendered `RidePose` (used for co-op guests).
     pub fn set_local_pillion(&mut self, root: Option<Entity>, pose: Option<RidePose>) {
         if root != self.local_pillion {
+            // A new bike has no touchdown yet. If the seat vanished before the
+            // wheels came down, the last flight's touchdown is no substitute.
+            if root.is_some() || self.guest_airborne {
+                self.landing_fall = 0.0;
+            }
             self.guest_foot = default();
             self.guest_controls = default();
             self.guest_wheels = default();
@@ -7847,6 +7852,8 @@ fn drive(
     };
     if let Some(fall) = touched_down {
         ride.landing_fall = fall;
+    } else if ride.mounted.as_ref().is_some_and(|m| m.suspension.airborne()) {
+        ride.landing_fall = 0.0;
     }
     if let Some(snapshot) = crash_payload {
         if let Some((node, rest)) = crash_mounted(
@@ -8980,6 +8987,7 @@ fn mount(
         rider.commands.entity(node).try_insert_if_new((BikePart(name), DrawnSteps { prev: tf, cur: tf, shown: tf }));
     }
     ride.driver_generation = ride.new_generation();
+    ride.landing_fall = 0.0;
     let m = ride.mounted.insert(Mount {
         before_step: None,
         draw_alpha: None,
@@ -14853,6 +14861,28 @@ mod tests {
             assert!(crash.is_none_or(|(kind, lost)| matches!(kind, CrashKind::Impact) && lost >= fall));
         }
         assert!(!landing_crash(&level(), 2655.0, &handling(), None), "no limit asked for");
+    }
+
+    #[test]
+    fn a_guest_cannot_read_the_previous_landing_after_an_airborne_exit_or_remount() {
+        let root = Entity::PLACEHOLDER;
+        let mut ride = RideToggle::default();
+        ride.set_local_pillion(Some(root), None);
+        ride.guest_airborne = true;
+        ride.feel_fall(root, 500.0, 0.1);
+        ride.feel_fall(root, 300.0, 0.1);
+        ride.guest_airborne = false;
+        ride.feel_fall(root, 300.0, 0.1);
+        ride.set_local_pillion(None, None);
+        assert_eq!(ride.landing_speed(), 2000.0, "a confirmed landing survives ejection");
+        ride.set_local_pillion(Some(root), None);
+        assert_eq!(ride.landing_speed(), 0.0, "new ride");
+        ride.landing_fall = 2000.0;
+        ride.guest_airborne = true;
+        ride.feel_fall(root, 500.0, 0.1);
+        ride.feel_fall(root, 450.0, 0.1);
+        ride.set_local_pillion(None, None);
+        assert_eq!(ride.landing_speed(), 0.0, "no confirmed touchdown on this flight");
     }
 
     /// A guest is told no falling speed: its own game takes it from the bike it draws.
