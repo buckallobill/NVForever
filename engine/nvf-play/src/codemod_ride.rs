@@ -3971,7 +3971,7 @@ fn step_parked(
     mut ride: ResMut<RideToggle>,
     mut roots: Query<(&mut Transform, &Visibility, &RideMesh, Option<&RemoteHandling>)>,
     phys: Option<ResMut<PhysState>>,
-    (vehicles, custom): (DriveVehicles, Option<Res<crate::vehicle_custom::VehicleCustomState>>),
+    (vehicles, custom, script): (DriveVehicles, Option<Res<crate::vehicle_custom::VehicleCustomState>>, Option<Res<ScriptState>>),
     mut bars: Query<&mut Transform, Without<RideMesh>>,
     (mut commands, mut hits, mut feedback): (Commands, Option<ResMut<crate::vehicle_hits::VehicleHitQueue>>, Option<ResMut<crate::combat::HitFeedback>>),
 ) {
@@ -4208,7 +4208,19 @@ fn step_parked(
             let step = GuestStep { outcome, landed, struck, speed: Vec2::new(went, rose).length() };
             let shaking = r.wobble.bars() != 0.0 || r.wobble.lean() != 0.0;
             let blow = blows.remove(&(r.actor, r.generation)).and_then(|list| {
-                list.into_iter().find(|k| limits.map_or_else(|| k.knocks_off(), |t| k.passes_limits(t)))
+                // DOWN and LYING can reach the host between the hit and this step.
+                // Skip only the superseded blast, before either seat is thrown.
+                list.into_iter().find(|k| {
+                    if k.kind == KnockKind::Explosion && script.as_deref()
+                        .and_then(|s| s.rt.as_ref()).is_some_and(|rt| {
+                            let driver = FormId(r.actor);
+                            rt.game.is_dead(driver) || rt.game.knockout(driver).is_some()
+                        })
+                    {
+                        return false;
+                    }
+                    limits.map_or_else(|| k.knocks_off(), |t| k.passes_limits(t))
+                })
             });
             let crash = blow.map(|k| (CrashKind::Knock(k), step.speed))
                 .or_else(|| guest_crash(suspension, r.lean, limits, &step)).filter(|_| !rising).or_else(|| {
@@ -13518,6 +13530,41 @@ mod tests {
         ride.remote_hit_response(root, 3, 0.5, 1.);
         assert_eq!(ride.remote_bikes[&root].speed, 400.);
         assert!(ride.remote_bikes[&root].bank.velocity > 0.);
+    }
+
+    #[test]
+    fn remote_blast_overtaken_by_death_or_knockdown_spares_both_seats() {
+        for died in [false, true] {
+            let floor = [(900, [0., 0., -5.], [40000., 40000., 5.])];
+            let (mut world, root) = bare_bike_world(&floor, Vec3::ZERO);
+            world.init_resource::<crate::combat::HitFeedback>();
+            world.resource_mut::<RideToggle>().parked.insert(root, Suspension::default());
+            tick_riderless(&mut world);
+            assert!(world.resource_mut::<RideToggle>().reserve_driver(root, 42));
+            world.resource_mut::<RideToggle>().set_pillion(root, Some(43));
+            tick_riderless(&mut world);
+            crate::combat::queue_driver_knock(&mut world.resource_mut::<crate::combat::HitFeedback>(),
+                FormId(42), console_knock(true, 1., 0., 375.));
+            let mut script = ScriptState::over_no_plugins();
+            let game = &mut script.rt.as_mut().unwrap().game;
+            let at = game.time;
+            let actor = game.extra.entry(FormId(42)).or_default();
+            if died {
+                actor.dead = true;
+            } else {
+                actor.knocked_out = Some(fnv_game::unconscious::KnockOut {
+                    cause: fnv_game::unconscious::Cause::KnockedDown, at, facing_up: None,
+                    left_up: None, held: false, rising: None, pushed: false, shove: None,
+                });
+            }
+            world.insert_resource(script);
+            tick_riderless(&mut world);
+            let mut ride = world.resource_mut::<RideToggle>();
+            assert!(ride.take_thrown_guests().is_empty());
+            assert_eq!(ride.remote_driver(root), Some(42));
+            assert_eq!(ride.pillion(root), Some(43));
+            assert!(!ride.downed.contains_key(&root));
+        }
     }
 
     #[test]
