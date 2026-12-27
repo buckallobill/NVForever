@@ -409,7 +409,8 @@ pub fn root_drawn(ui: &Ui, menu: TileId) -> bool {
 pub(crate) fn hide_hand_built(
     menus: Res<TileMenus>,
     script: Res<crate::script::ScriptState>,
-    mut nodes: Query<&mut Visibility, (Or<(With<DrawnByTiles>, With<EnemyPiece>, With<WordsRoot>, With<LimbRoot>, With<MeterRoot>, With<PromptTexts>, With<MessagesArea>, With<QuestArea>, With<BreathRoot>)>, Without<SubtitlesArea>)>,
+    prompts: Option<Res<crate::codemod_p2b::ControlConsumeState>>,
+    mut nodes: Query<(&mut Visibility, Has<PromptTexts>, Has<crate::reticle::Cross>), (Or<(With<DrawnByTiles>, With<EnemyPiece>, With<WordsRoot>, With<LimbRoot>, With<MeterRoot>, With<PromptTexts>, With<MessagesArea>, With<QuestArea>, With<BreathRoot>)>, Without<SubtitlesArea>)>,
     mut subtitles: Query<&mut Visibility, With<SubtitlesArea>>,
 ) {
     let menu = script.rt.as_ref().filter(|rt| rt.game.ui_files.is_some()).and_then(|rt| rt.game.ui_tree.menu(super::draw::HUD_MENU).map(|m| (&rt.game.ui_tree, m)));
@@ -422,8 +423,13 @@ pub(crate) fn hide_hand_built(
     if !hide.pieces {
         return;
     }
-    for mut v in &mut nodes {
-        v.set_if_neq(Visibility::Hidden);
+    let native = prompts.as_deref().is_some_and(|m| m.visible_prompt().is_some());
+    for (mut v, texts, cross) in &mut nodes {
+        if native && texts {
+            v.set_if_neq(Visibility::Inherited);
+        } else if !native || !cross {
+            v.set_if_neq(Visibility::Hidden);
+        }
     }
 }
 

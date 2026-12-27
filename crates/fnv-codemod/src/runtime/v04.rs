@@ -1426,6 +1426,34 @@ impl limp_bodies::Host for Data {
 }
 
 impl crosshair::Host for Data {
+    fn prompt(&mut self, spec: crosshair::PromptSpec) -> Result<(), types::Error> {
+        use crate::phase2b::{Phase2bCommand, PromptLine, PromptSpec};
+        self.v04_claim_stage("crosshair", "ui.overlay")?;
+        if spec.lines.len() > 4 {
+            return Err(invalid_arg("prompt allows at most four extra lines"));
+        }
+        let spec = PromptSpec {
+            action: spec.action,
+            name: spec.name.unwrap_or_default(),
+            key: spec.key,
+            form: spec.form,
+            weight: spec.weight,
+            value: spec.value,
+            note: spec.note.filter(|s| !s.is_empty()),
+            grey: spec.grey,
+            lines: spec.lines.into_iter().map(|l| PromptLine {
+                key: l.key, hold: l.hold, action: l.action,
+            }).collect(),
+        };
+        spec.validate().map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        let load_ordinal = self.load_ordinal();
+        self.scope.state().record_phase2b_command(&owner, Phase2bCommand::Prompt {
+            owner: owner.clone(), load_ordinal, spec: Box::new(spec),
+        });
+        Ok(())
+    }
+
     fn visible(&mut self) -> Result<bool, types::Error> {
         self.v04_read_stage("crosshair", "ui.overlay")?;
         Ok(self.phase2b_host().is_some_and(|h| h.crosshair_visible()))

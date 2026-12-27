@@ -1291,7 +1291,11 @@ pub(crate) fn activate(
     let tapped = grab.as_mut().and_then(|g| g.released_tap(input.pressed(crate::bindings::Control::Activate)));
     let queued = queued.or(tapped);
     // Drain deferred taps and menu answers too. They must not replay after exit.
-    if mounts.as_deref().is_some_and(|b| b.walking_active()) {
+    // Like other frame holds, a disabled prompt covers the next input pass. Never
+    // let Activate fall through to the world object behind the grey label.
+    if mounts.as_deref().is_some_and(|b| b.walking_active())
+        || input.ask.1.as_deref().and_then(|m| m.visible_prompt()).is_some_and(|p| p.grey)
+    {
         *hold = None;
         sips.release();
         end_drink_hold(&mut script);

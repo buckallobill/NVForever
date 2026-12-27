@@ -349,6 +349,34 @@ fn hud_snapshot(app: &mut App, tiled: bool, stats: Option<(&str, &str, bool)>) {
 }
 
 #[test]
+fn grey_mod_prompt_replaces_tile_figures_and_blocks_the_item_behind_it() {
+    use bevy::ecs::system::RunSystemOnce;
+    use crate::codemod_p2b::ControlConsumeState;
+    for tiled in [false, true] {
+        let mut app = item_prompt_scene();
+        set_ray_target(&mut app, None, Some(COLA));
+        app.update();
+        hud_snapshot(&mut app, tiled, Some(("20", "1", true)));
+        let mut held = ControlConsumeState::default();
+        held.request_prompt(0, "tools".into(), crate::reticle::Prompt {
+            action: "Take".into(), name: "Pump".into(), grey: true,
+            figures: Some(["1.25".into(), "35".into()]), ..Default::default()
+        });
+        app.insert_resource(held);
+        app.world_mut().run_system_once(crate::tiles::publish_mod_prompt).unwrap();
+        assert_eq!(read_string(&mut app, &format!("{VALUE}/string")), XVal::Str("35".into()));
+        assert_eq!(read_string(&mut app, &format!("{WEIGHT}/string")), XVal::Str("1.25".into()));
+        press_e(&mut app);
+        assert!(app.world().resource::<SimState>().present(COLA));
+        app.world_mut().resource_mut::<ControlConsumeState>().retire_owner("tools");
+        hud_snapshot(&mut app, tiled, Some(("20", "1", true)));
+        assert_eq!(read_string(&mut app, &format!("{VALUE}/string")), XVal::Str("20".into()));
+        press_e(&mut app);
+        assert!(!app.world().resource::<SimState>().present(COLA));
+    }
+}
+
+#[test]
 fn crosshair_callbacks_read_first_frame_item_stats_with_eager_and_deferred_hud() {
     for tiled in [false, true] {
         let mut app = item_prompt_scene();

@@ -93,6 +93,23 @@ Tags follow the charter: **[documented]** and **[observed]** cite their source;
 - `update-music-stem-weights(handle, weights, crossfade-ms) -> result<_, error>`
 - `clear-music-stems(handle, fade-ms) -> result<bool, error>`
 
+### Frame-local activation prompt [design]
+
+The 0.4 `crosshair.prompt` import belongs to `ui.overlay`. Luau exposes it as
+`nvf.hud_overlay.prompt`. Stage validated requests alongside frame control
+commands so a failed callback cannot leave a prompt behind. Keep the latest
+request from each live instance, ordered by load ordinal. Removing the winner
+reveals the next candidate. Clear requests even when photo mode retains input
+holds. The existing `prompt` hold suppresses world prompts independently.
+
+Resolve the owner's action bindings and item base in play. Publish the winner
+after scripts, before HUD drawing. Both HUD modes use the reticle's `Prompt`
+layout and picked-object crosshair. Mirror the ordinary Info fields into the
+tile tree and suppress its duplicate artwork. Grey blocks the ordinary Activate
+path while displayed. The overlay creates no target, event, save or network
+state. For a real pickup use `content.define_misc` and `content.spawn_world_ref`
+and listen for `item-added`.
+
 ## 3. Pillar 2A (`combat.vats`): Custom VATS Weak Points [design]
 
 ### Capability, Handles & Limits

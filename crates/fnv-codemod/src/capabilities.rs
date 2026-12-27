@@ -155,7 +155,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v02("anim.play", "Play animations", &["animations", "render-ext"]),
     v02(
         "ui.overlay",
-        "Draw 2D HUD overlays",
+        "Draw 2D HUD overlays and activation prompts",
         &["hud-overlay", "render-ext", "crosshair"],
     ),
     v02(
@@ -719,12 +719,13 @@ mod tests {
     }
 
     #[test]
-    fn the_crosshair_query_requires_v04_and_the_overlay_permission() {
+    fn crosshair_queries_and_prompt_require_v04_and_the_overlay_permission() {
         for api in [ApiVersion::V03, ApiVersion::V031] {
             assert!(import_rule(api, (0, 4, 0), "crosshair").is_err());
         }
         assert_eq!(import_rule(ApiVersion::V04, (0, 4, 0), "crosshair").unwrap(), ImportRule::Gated);
         assert_eq!(import_permission("crosshair", None), Some("ui.overlay"));
+        assert_eq!(import_permission("crosshair", Some("prompt")), Some("ui.overlay"));
         assert!(import_rule(ApiVersion::V031, (0, 4, 0), "water").is_err());
         assert_eq!(import_rule(ApiVersion::V04, (0, 4, 0), "water").unwrap(), ImportRule::Gated);
         assert_eq!(import_permission("water", None), Some("game.read"));

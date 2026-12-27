@@ -516,6 +516,59 @@ impl EventV02 {
     }
 }
 
+/// API 0.4 crosshair prompts share the per-frame control command queue.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PromptSpec {
+    pub action: String,
+    pub name: String,
+    pub key: Option<String>,
+    pub form: Option<u32>,
+    pub weight: Option<f32>,
+    pub value: Option<f32>,
+    pub note: Option<String>,
+    pub grey: bool,
+    pub lines: Vec<PromptLine>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PromptLine {
+    pub key: Option<String>,
+    pub hold: bool,
+    pub action: String,
+}
+
+impl PromptSpec {
+    pub fn validate(&self) -> Result<(), String> {
+        fn label(s: &str, min: usize, max: usize) -> Result<(), String> {
+            if !(min..=max).contains(&s.len()) || s.chars().any(char::is_control) {
+                return Err(format!("prompt text must be {min}..={max} bytes without control characters"));
+            }
+            Ok(())
+        }
+        label(&self.action, 1, 64)?;
+        label(&self.name, 0, 96)?;
+        if let Some(note) = &self.note {
+            label(note, 0, 64)?;
+        }
+        if self.lines.len() > 4 {
+            return Err("prompt allows at most four extra lines".into());
+        }
+        if let Some(key) = &self.key {
+            validate_action_name(key)?;
+        }
+        for line in &self.lines {
+            label(&line.action, 1, 64)?;
+            if let Some(key) = &line.key {
+                validate_action_name(key)?;
+            }
+        }
+        if self.form == Some(0) || [self.weight, self.value].into_iter().flatten().any(|n| !n.is_finite() || n < 0.0) {
+            return Err("prompt needs a nonzero form and finite nonnegative figures".into());
+        }
+        Ok(())
+    }
+}
+
 /// Committed Phase 2B mutations delivered to [`Phase2bHost`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase2bCommand {
@@ -638,6 +691,11 @@ pub enum Phase2bCommand {
         token: HandleToken,
         name: String,
         default_bind: String,
+    },
+    Prompt {
+        owner: OwnerScope,
+        load_ordinal: u32,
+        spec: Box<PromptSpec>,
     },
     ConsumeControl {
         owner: OwnerScope,
@@ -1551,6 +1609,29 @@ pub fn validate_ray_segment(from: [f32; 3], to: [f32; 3]) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompts_bound_utf8_labels_actions_and_figures() {
+        let mut spec = PromptSpec {
+            action: "é".repeat(32), name: "n".repeat(96), note: Some("x".repeat(64)),
+            lines: vec![PromptLine { action: "Fly".into(), hold: true, key: Some("flight.fly".into()) }; 4],
+            ..Default::default()
+        };
+        assert!(spec.validate().is_ok());
+        spec.action.push('a');
+        assert!(spec.validate().is_err());
+        spec.action.pop();
+        for n in [f32::NAN, f32::INFINITY, -1.0] {
+            spec.weight = Some(n);
+            assert!(spec.validate().is_err());
+        }
+        spec.weight = None;
+        spec.lines.push(spec.lines[0].clone());
+        assert!(spec.validate().is_err());
+        spec.lines.pop();
+        spec.lines[3].action.push('\u{85}');
+        assert!(spec.validate().is_err());
+    }
 
     #[test]
     fn phase2b_validation_rejects_bad_bounds_and_paths() {

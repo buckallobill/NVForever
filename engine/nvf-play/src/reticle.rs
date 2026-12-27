@@ -194,6 +194,52 @@ impl Prompt {
         if self.key.is_empty() { KEY } else { &self.key }
     }
 
+    pub(crate) fn from_mod(
+        spec: fnv_codemod::phase2b::PromptSpec,
+        sim: Option<&SimState>,
+        bindings: Option<&crate::bindings::Bindings>,
+        resolve: impl Fn(&str) -> Option<crate::codemod_p2b::DynamicBind>,
+    ) -> Self {
+        use crate::bindings::{Control, InputDevice, key_name, mouse_name};
+        let key = |id: Option<&str>| {
+            let Some(id) = id else {
+                return bindings.map(|b| b.prompt(Control::Activate)).unwrap_or_default();
+            };
+            let bind = resolve(id).unwrap_or_default();
+            let pad = bind.pad.map(crate::pad::pad_shown).map(String::from);
+            let keyboard = bind.key.and_then(key_name).map(String::from)
+                .or_else(|| bind.mouse.map(mouse_name))
+                .or_else(|| match bind.wheel {
+                    1 => Some("Wheel Up".into()),
+                    -1 => Some("Wheel Down".into()),
+                    _ => None,
+                });
+            let label = if bindings.is_some_and(|b| b.device == InputDevice::Controller) {
+                pad.or(keyboard)
+            } else {
+                keyboard.or(pad)
+            };
+            format!("{})", label.as_deref().unwrap_or("?"))
+        };
+        let figures = spec.form.and_then(|id| base_figures(sim?, fnv_sim::FormId(id), 1)).or_else(|| {
+            (spec.weight.is_some() || spec.value.is_some()).then(|| [weight_text(spec.weight), weight_text(spec.value)])
+        });
+        let lines = spec.lines.into_iter().map(|line| {
+            let mut label = key(line.key.as_deref());
+            if label.is_empty() {
+                label = KEY.into();
+            }
+            if line.hold {
+                label = format!("{} {label}", fnv_util::words::tr("Hold"));
+            }
+            (label, line.action)
+        }).collect();
+        Self {
+            action: spec.action, name: spec.name, key: key(spec.key.as_deref()), figures,
+            note: spec.note, grey: spec.grey, lines, ..Default::default()
+        }
+    }
+
     /// Bind the same prompt for drawing and tile writes [design].
     pub(crate) fn bound(t: &Targeted, sim: &SimState, bindings: Option<&crate::bindings::Bindings>) -> Prompt {
         let key = bindings.map(|b| b.prompt(crate::bindings::Control::Activate)).unwrap_or_default();
@@ -261,8 +307,12 @@ impl Prompt {
 /// The same stack-aware item figures for drawing and crosshair event queries.
 pub(crate) fn item_figures(sim: &SimState, form_id: u32, action: &Action) -> Option<[String; 2]> {
     let Action::Take { count } = *action else { return None };
-    let BaseData::Item(item) = &sim.forms.get(sim.base_of(form_id)?)?.data else { return None };
     let n = if count > 1 && STACK_FIGURES.load(std::sync::atomic::Ordering::Relaxed) { count } else { 1 };
+    base_figures(sim, sim.base_of(form_id)?, n)
+}
+
+fn base_figures(sim: &SimState, base: fnv_sim::FormId, n: i32) -> Option<[String; 2]> {
+    let BaseData::Item(item) = &sim.forms.get(base)?.data else { return None };
     Some([weight_text(item.weight.map(|w| w * n as f32)), value_text(item.worth().map(|v| v.saturating_mul(n)))])
 }
 
@@ -316,7 +366,9 @@ fn laid_out(p: &Prompt, font: &Font, wg_word: &str) -> Layout {
     // The action's line and the mods' under it; the name follows the last. Past two added
     // lines the block grows upward, so the name stays in the view [design].
     let first_added = usize::from(!p.action.is_empty());
-    let top = ACTION_BASE - LINE_PITCH * p.lines.len().saturating_sub(2) as f32;
+    // Make room for the divider below a note, including with all four action rows.
+    let extra = usize::from(p.note.is_some() && p.figures.is_some());
+    let top = ACTION_BASE - LINE_PITCH * (p.lines.len().saturating_sub(2) + extra) as f32;
     let name_base = top + LINE_PITCH * (first_added + p.lines.len()).max(1) as f32;
     // The second action's key and word, when there is one (a cold campfire).
     // Its key gets a glyph the same way as the first [design, #1452].
@@ -369,7 +421,7 @@ fn laid_out(p: &Prompt, font: &Font, wg_word: &str) -> Layout {
         texts.push(set(note.clone(), NAME_X - note.width / 2.0, name_base + LINE_PITCH));
     }
     let divider = p.figures.as_ref().map(|[weight, value]| {
-        let top = name_base + DIVIDER_BELOW;
+        let top = name_base + DIVIDER_BELOW + LINE_PITCH * extra as f32;
         let base = top + FIGURES_BELOW;
         let (weight, value, wg, val) = (line(weight), line(value), line(wg_word), line(value_word()));
         // The weight ends against the stem; its word starts at its place, or further left
@@ -679,6 +731,8 @@ impl Plugin for ReticlePlugin {
         app.init_resource::<DynamicCrosshair>()
             .init_resource::<CrosshairStyle>()
             .init_resource::<look::ArrowPicture>()
+            .add_systems(Update, crate::tiles::publish_mod_prompt
+                .after(PlaySet::Scripts).before(PlaySet::Ui).run_if(crate::tiles::has_mod_prompt))
             .add_systems(Update, (draw.in_set(PlaySet::Ui).in_set(crate::test_aid::activation_sweep::Draw), look::update_preview));
         crate::settings::add_setting(
             app,
@@ -748,7 +802,7 @@ pub(crate) struct Root;
 /// One of the two crosshairs: the filled one is shown while something can be used. The
 /// plain one is drawn in two halves (`side` −1 left, 1 right) that the spread moves apart.
 #[derive(Component)]
-struct Cross {
+pub(crate) struct Cross {
     filled: bool,
     side: f32,
 }
@@ -858,24 +912,83 @@ fn spawn_texts(p: &mut ChildSpawnerCommands, kit: &Kit, prompt: &Prompt) {
     }
 }
 
+/// Both the drawing and the late tile write need the player's actual aim settings.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct AimView<'w> {
+    style: Option<Res<'w, CrosshairStyle>>,
+    chosen: Option<Res<'w, look::CrosshairLook>>,
+    aim_zoom: Option<Res<'w, crate::aim_zoom::AimZoom>>,
+    combat: Option<Res<'w, crate::combat::Combat>>,
+    dynamic: Option<Res<'w, DynamicCrosshair>>,
+    control: Option<Res<'w, crate::control::PlayerControl>>,
+    sights: Option<Res<'w, crate::aim_zoom::TrueSights>>,
+    scope: Option<Res<'w, crate::aim_zoom::Scope>>,
+    tweaks: Option<Res<'w, crate::tweaks::TweakSettings>>,
+}
+
+struct AimDisplay {
+    look: look::CrosshairLook,
+    style: CrosshairStyle,
+    dynamic: bool,
+    situation: look::Situation,
+    plain: look::Shown,
+    sights: bool,
+    reloading: bool,
+}
+
+impl AimView<'_> {
+    fn display(&self) -> AimDisplay {
+        let Self { style, chosen, aim_zoom, combat, dynamic, control, sights, scope, tweaks } = self;
+        // Down a gun's true iron sights the sights are the aim, through a scope its reticle
+        // (docs/spec-notes/weapon-scopes.md §2): no crosshair, unless the crosshair's aiming
+        // or scope row puts a dot there (`look::shown`, #6663).
+        let scoped = scope.as_ref().is_some_and(|s| s.on);
+        // The player's tweak hides it while reloading too [design: docs/design/tweaks.md].
+        // Reloading now (a reload or a jam's clearing), not `WeaponAnim::reload`, which names the
+        // weapon's reload clip and is set for every weapon held: read as "reloading" it hid the
+        // crosshair and every prompt for good with this tweak on (#4611).
+        let reloading = tweaks.as_ref().is_some_and(|t| t.hide_crosshair_reloading) && combat.as_deref().is_some_and(crate::combat::Combat::player_reloading);
+        // The player's tweak keeps it down the iron sights (a scope still hides it) [design: docs/design/tweaks.md].
+        let keep = tweaks.as_ref().is_some_and(|t| t.crosshair_when_aiming);
+        let look = chosen.as_deref().copied().unwrap_or_default();
+        let style = style.as_deref().copied().unwrap_or_default();
+        let dynamic = dynamic.as_ref().is_none_or(|d| d.0);
+        let third = control.as_ref().is_some_and(|c| c.third_person_view());
+        let situation = look::Situation {
+            gun: combat.as_ref().is_some_and(|c| c.crosshair_cone.is_some()),
+            shotgun: combat.as_ref().is_some_and(|c| c.crosshair_aim_cone.is_some()),
+            third_person: third,
+            sights: sights.as_ref().is_some_and(|s| s.0),
+            aiming: aim_zoom.as_ref().is_some_and(|a| a.aimed),
+            scoped,
+            keep_down_sights: keep,
+        };
+        let plain = look::shown(dynamic, style, &look, situation);
+        // Hidden down the sights or by a scope: the crosshair and its prompt go, as before.
+        let sights = (plain == look::Shown::Hidden && ((situation.sights && !keep) || scoped)) || reloading;
+        AimDisplay { look, style, dynamic, situation, plain, sights, reloading }
+    }
+
+    pub(crate) fn hides_prompt(&self) -> bool {
+        self.tweaks.as_ref().is_some_and(|t| t.crosshair_hidden) || self.display().sights
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn draw(
     mut commands: Commands,
-    (state, wheel, style, chosen, mut arrow_picture, aim_zoom): (Res<State<PlayState>>, Option<Res<crate::weapon_wheel::WeaponWheel>>, Option<Res<CrosshairStyle>>, Option<Res<look::CrosshairLook>>, Option<ResMut<look::ArrowPicture>>, Option<Res<crate::aim_zoom::AimZoom>>),
+    (state, wheel, mut arrow_picture, aim): (Res<State<PlayState>>, Option<Res<crate::weapon_wheel::WeaponWheel>>, Option<ResMut<look::ArrowPicture>>, AimView),
     target: Res<Target>,
     sim: Res<SimState>,
-    (combat, hostile, bar, camera, time, dynamic, control): (Option<Res<crate::combat::Combat>>, Option<Res<crate::hud_target::AimHostile>>, Option<Res<crate::hud_target::HudTarget>>, Query<&Projection, With<crate::PlayerCamera>>, Res<Time>, Option<Res<DynamicCrosshair>>, Option<Res<crate::control::PlayerControl>>),
+    (hostile, bar, camera, time): (Option<Res<crate::hud_target::AimHostile>>, Option<Res<crate::hud_target::HudTarget>>, Query<&Projection, With<crate::PlayerCamera>>, Res<Time>),
     (mut spread, mut tile_logged, mut modal_logged): (Local<f32>, Local<Option<bool>>, Local<bool>),
     mut logged: Local<(bool, i32, bool, Option<String>, Option<bool>, Option<String>, Option<CrosshairStyle>, Option<bool>)>,
-    (locks, bindings, creator, sights, scope, driven, kill_cam, tweaks, vats, phase3f): (
+    (locks, bindings, creator, driven, kill_cam, vats, phase3f): (
         Option<Res<ControlLocks>>,
         Option<Res<crate::bindings::Bindings>>,
         Option<Res<crate::creator::CreatorMenu>>,
-        Option<Res<crate::aim_zoom::TrueSights>>,
-        Option<Res<crate::aim_zoom::Scope>>,
         Option<Res<crate::player::ViewDriven>>,
         Option<Res<crate::kill_cam::KillCam>>,
-        Option<Res<crate::tweaks::TweakSettings>>,
         Option<Res<crate::vats_mode::VatsMode>>,
         Option<Res<crate::codemod_p3f::Phase3fBridge>>,
     ),
@@ -964,33 +1077,10 @@ fn draw(
         return;
     };
     let show = |on: bool| if on { Visibility::Inherited } else { Visibility::Hidden };
-    // Down a gun's true iron sights the sights are the aim, through a scope its reticle
-    // (docs/spec-notes/weapon-scopes.md §2): no crosshair, unless the crosshair's aiming
-    // or scope row puts a dot there (`look::shown`, #6663).
-    let scoped = scope.is_some_and(|s| s.on);
-    // The player's tweak hides it while reloading too [design: docs/design/tweaks.md].
-    // Reloading now (a reload or a jam's clearing), not `WeaponAnim::reload`, which names the
-    // weapon's reload clip and is set for every weapon held: read as "reloading" it hid the
-    // crosshair and every prompt for good with this tweak on (#4611).
-    let reloading = tweaks.as_ref().is_some_and(|t| t.hide_crosshair_reloading) && combat.as_deref().is_some_and(crate::combat::Combat::player_reloading);
-    // The player's tweak keeps it down the iron sights (a scope still hides it) [design: docs/design/tweaks.md].
-    let keep = tweaks.as_ref().is_some_and(|t| t.crosshair_when_aiming);
-    let look = chosen.as_deref().copied().unwrap_or_default();
-    let style = style.map_or_else(CrosshairStyle::default, |s| *s);
-    let dynamic = dynamic.is_none_or(|d| d.0);
-    let third = control.as_ref().is_some_and(|c| c.third_person_view());
-    let situation = look::Situation {
-        gun: combat.as_ref().is_some_and(|c| c.crosshair_cone.is_some()),
-        shotgun: combat.as_ref().is_some_and(|c| c.crosshair_aim_cone.is_some()),
-        third_person: third,
-        sights: sights.is_some_and(|s| s.0),
-        aiming: aim_zoom.is_some_and(|a| a.aimed),
-        scoped,
-        keep_down_sights: keep,
-    };
-    let plain = look::shown(dynamic, style, &look, situation);
-    // Hidden down the sights or by a scope: the crosshair and its prompt go, as before.
-    let sights = (plain == look::Shown::Hidden && ((situation.sights && !keep) || scoped)) || reloading;
+    let AimDisplay { look, style, dynamic, situation, plain, sights, reloading } = aim.display();
+    let scoped = situation.scoped;
+    let third = situation.third_person;
+    let AimView { tweaks, combat, .. } = aim;
     if sights != logged.2 {
         logged.2 = sights;
         info!("crosshair: {}", if !sights { "shown again" } else if scoped { "hidden by the scope" } else if reloading { "hidden while reloading" } else { "hidden down the true iron sights" });
@@ -1019,10 +1109,11 @@ fn draw(
     let bout = arm_seat.is_some_and(|a| a.hud);
     locks.movement |= pip_up || bout;
     locks.rollover |= wrestling;
-    let aimed = target.0.as_ref().is_some_and(Targeted::prompted);
+    let replacement = held_by_mods.as_deref().and_then(|m| m.visible_prompt());
+    let aimed = replacement.is_some() || target.0.as_ref().is_some_and(Targeted::prompted);
     let foe = hostile.is_some_and(|h| h.0);
     // The chosen colour, red over a hostile, at the crosshair's opacity.
-    let colour = look.faded(if foe || target.0.as_ref().is_some_and(|t| t.crime) { crime_colour() } else { look.colour() });
+    let colour = look.faded(if replacement.is_none() && (foe || target.0.as_ref().is_some_and(|t| t.crime)) { crime_colour() } else { look.colour() });
     // The arrows' tips on the cone's edge, moving there a share of the way each frame.
     let fov = camera.iter().find_map(|p| match p {
         Projection::Perspective(p) => Some(p.fov),
@@ -1107,10 +1198,11 @@ fn draw(
     // Quick Loot's list stands for the prompt while it shows (`crate::quick_loot`);
     // a HUD mod that hides or moves `HUDMainMenu/Info` (or `InfoWrap`) offscreen
     // suppresses the hand-built prompt so no duplicate draws alongside its replacement.
-    let want = target.0.as_ref().filter(|t| {
+    let replacement = replacement.filter(|_| !info_hidden && !locks.rollover && !crate::quick_loot::holds_input());
+    let want = replacement.cloned().or_else(|| target.0.as_ref().filter(|t| {
         !info_hidden && !locks.rollover && t.prompted() && !barred(t) && !crate::quick_loot::holds_input()
-            && !held_by_mods.as_deref().is_some_and(|m| m.holds_prompt_off())
-    }).map(|t| Prompt::bound(t, &sim, bindings.as_deref()).with_second(t, campfires.as_deref(), bindings.as_deref()));
+            && !held_by_mods.as_deref().is_some_and(|m| m.holds_prompt_off() || m.requested_prompt().is_some())
+    }).map(|t| Prompt::bound(t, &sim, bindings.as_deref()).with_second(t, campfires.as_deref(), bindings.as_deref())));
     if *shown != want {
         let Ok(e) = texts.single() else { return };
         commands.entity(e).despawn_related::<Children>().with_children(|p| {
@@ -1500,6 +1592,40 @@ mod tests {
         assert_eq!(spread_units(45.0, fov), MAX_SPREAD);
         assert_eq!(half_rect(None, -1.0), Rect::new(0.0, 0.0, 32.0, 64.0));
         assert_eq!(half_rect(Some(Rect::new(10.0, 0.0, 30.0, 20.0)), 1.0), Rect::new(20.0, 0.0, 30.0, 20.0));
+    }
+
+    #[test]
+    fn a_mod_item_uses_the_native_layout_and_live_figures() {
+        use crate::sim::test_world::{item_base, placed, sim};
+        use fnv_codemod::phase2b::{PromptLine, PromptSpec};
+        let sim = sim(vec![item_base(42)], vec![placed(101, 42)]);
+        let target = Targeted {
+            form_id: 101, name: "Pump".into(), action: Action::Take { count: 1 },
+            distance: 60.0, source: crate::activate::pick::Source::Bounds,
+            crime: false, empty: false, through: None,
+        };
+        let bindings = crate::bindings::Bindings::game_defaults();
+        let native = Prompt::bound(&target, &sim, Some(&bindings));
+        let spec = PromptSpec {
+            action: native.action.clone(), name: native.name.clone(), form: Some(42),
+            weight: Some(99.0), value: Some(77.0), ..default()
+        };
+        let requested = Prompt::from_mod(spec.clone(), Some(&sim), Some(&bindings), |_| None);
+        assert_eq!(requested.figures, Some(["0.5".into(), "1".into()]));
+        assert_eq!(requested, native);
+        assert_eq!(layout(&requested, &font()), layout(&native, &font()));
+
+        let extra = Prompt::from_mod(PromptSpec {
+            note: Some("Spare".into()), grey: true,
+            lines: vec![PromptLine { key: Some("fly".into()), hold: true, action: "Fly".into() }],
+            ..spec
+        }, Some(&sim), Some(&bindings), |name| {
+            assert_eq!(name, "fly");
+            Some(crate::codemod_p2b::DynamicBind::key(KeyCode::KeyG))
+        });
+        assert!(extra.grey && extra.lines[0].0.ends_with(" G)"));
+        let drawn = layout(&extra, &font());
+        assert!(drawn.divider.unwrap().y > drawn.texts[5].base);
     }
 
     #[test]

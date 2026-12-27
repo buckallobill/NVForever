@@ -3514,6 +3514,84 @@ mod tests {
     }
 
     #[test]
+    fn spawned_misc_reports_the_taker_and_saves_only_the_inventory_copy() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_game::code_mod::Event;
+        use crate::script::ScriptState;
+        use crate::sim::SimState;
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Phase2cBridge::default();
+        let mut world = build_actor_play_world(dir.path(), &bridge);
+        let owner = test_owner("tools", 1);
+        let id = bridge.allocate_runtime_form("tools", "pump", RuntimeFormKind::Misc).unwrap();
+        let alias = bridge.allocate_world_ref(id).unwrap();
+        bridge.apply_actions(&[
+            Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm {
+                owner: owner.clone(), token: HandleToken::new(1).unwrap(), form_id: id,
+                spec: RuntimeFormSpec::Misc(fnv_codemod::phase2c::MiscDef {
+                    key: "pump".into(), clone_from: None, name: "Pump".into(),
+                    model: Some("assets/pump.nif".into()), weight: Some(1.25), value: Some(35),
+                }),
+            }),
+            Phase2cAction::Command(Phase2cCommand::SpawnWorldRef {
+                owner, token: HandleToken::new(2).unwrap(), ref_id: alias,
+                spec: SpawnRefSpec {
+                    base: id, cell: Some(SYNC_CELL), position: [0.0; 3], rotation: [0.0; 3], scale: 1.0,
+                },
+            }),
+        ]);
+        world.run_system_once(sync_phase2c_world).unwrap();
+        let live = bridge.resolve_world_ref(alias);
+        assert_ne!(live, alias);
+        let player = FormId::PLAYER_REF;
+        world.resource_scope(|world, mut sim: Mut<SimState>| {
+            let index = world.resource::<crate::PlayWorld>().0.index;
+            let (name, action) = crate::activate::describe(&sim, index, live).unwrap();
+            assert_eq!(name, "Pump");
+            assert_eq!(action, crate::activate::outcome::Action::Take { count: 1 });
+            assert_eq!(crate::reticle::item_figures(&sim, live, &action), Some(["1.25".into(), "35".into()]));
+            assert!(crate::menu::model::shown(sim.forms, FormId(id), true));
+            assert!(sim.world.is_transient_reference(FormId(live)));
+            let mut script = world.resource_mut::<ScriptState>();
+            let host = fnv_codemod::Host::new(None, 777, std::time::Duration::ZERO).unwrap();
+            fnv_codemod::Host::attach_to_game(Arc::new(Mutex::new(host)), &mut script.rt.as_mut().unwrap().game);
+            let done = crate::script::activate_by_hand(Some(&mut script), &mut sim, live).unwrap();
+            assert!(matches!(done, crate::script::ByHand::Default(a)
+                if matches!(a.outcome, fnv_sim::world::Outcome::PickedUp { item, count: 1, .. } if item == FormId(id))));
+            assert!(!sim.present(live));
+            let rt = script.rt.as_mut().unwrap();
+            let events: Vec<_> = std::iter::from_fn(|| rt.game.next_code_mod_event()).collect();
+            assert!(events.iter().any(|e| matches!(e, Event::Activate { target, by }
+                if *target == FormId(live) && *by == player)));
+            assert_eq!(events.iter().filter(|e| matches!(e, Event::Item { holder, item, count: 1, .. }
+                if *holder == player && *item == FormId(id))).count(), 1);
+            let added = rt.game.events.iter().position(|e| matches!(e.kind,
+                fnv_game::trace::EventKind::ItemAdded { item, silent: false, .. } if item == FormId(id))).unwrap();
+            assert!(!rt.is_event_skipped(added), "the corner queue needs the added event");
+            rt.game.set_code_mod_runtime(None);
+        });
+        let body = save_and_read_body(&mut world, "picked-pump");
+        assert!(!body.game.sim.refs.contains_key(&FormId(live)));
+        let section = body.runtime_forms_v1.as_ref().unwrap();
+        let (rebind, gone) = Phase2cBridge::default().plan_runtime_forms_restore(section, &BTreeSet::new());
+        assert!(gone.contains(&id));
+        let mut without = serde_json::to_value(&body.game).unwrap();
+        fnv_save::rebind_runtime_forms_json(&mut without, &rebind, &gone);
+        world.resource_scope(|world, mut sim: Mut<SimState>| {
+            let mut script = world.resource_mut::<ScriptState>();
+            script.rt.as_mut().unwrap().restore_save(&mut sim, body.game).unwrap();
+            assert!(sim.world.peek(FormId(live)).is_none());
+            assert_eq!(sim.world.inspect_inventory(player).unwrap().count(FormId(id)), 1);
+        });
+        let mut clean = build_actor_play_world(dir.path(), &Phase2cBridge::default());
+        clean.resource_scope(|world, mut sim: Mut<SimState>| {
+            let mut script = world.resource_mut::<ScriptState>();
+            script.rt.as_mut().unwrap().restore_save(&mut sim, serde_json::from_value(without).unwrap()).unwrap();
+            assert_eq!(sim.world.inspect_inventory(player).unwrap().count(FormId(id)), 0);
+        });
+    }
+
+    #[test]
     fn every_kind_of_item_has_a_look_on_the_ground() {
         use bevy::ecs::system::RunSystemOnce;
         let dir = tempfile::tempdir().unwrap();

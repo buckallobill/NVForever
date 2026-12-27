@@ -516,6 +516,33 @@ fn no_target_no_activation() {
 }
 
 #[test]
+fn a_transient_runtime_misc_is_picked_by_bounds_and_taken_only_once() {
+    let mut app = scene(&[]);
+    let id = fnv_codemod::phase2c::CODEMOD_RUNTIME_FORM_BASE;
+    let position = [60.0, 0.0, 100.0];
+    let reference = {
+        let mut sim = app.world_mut().resource_mut::<SimState>();
+        sim.forms.upsert_runtime_base(base(id, Some("Pump"), item(ItemKind::Misc)));
+        let r = sim.world.place(FormId(id), Some(FormId(CELL_EXT)), position, [0.0; 3], 1).unwrap();
+        sim.world.mark_transient_reference(r).unwrap();
+        r.0
+    };
+    visual(&mut app, reference, position);
+    app.update();
+    assert_eq!(target(&app), Some((reference, Source::Bounds)));
+    assert_eq!(app.world().resource::<Target>().0.as_ref().unwrap().action, Action::Take { count: 1 });
+    press_e(&mut app);
+    assert_eq!(app.world().resource::<HudMessage>().text(), "Pump added");
+    press_e(&mut app);
+    let changes = drain::<RefChanged>(&mut app);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].transfer, Some((FormId(id), 1)));
+    let sim = app.world().resource::<SimState>();
+    assert!(!sim.present(reference));
+    assert_eq!(sim.world.peek(FormId::PLAYER_REF).unwrap().inventory.as_ref().unwrap().count(FormId(id)), 1);
+}
+
+#[test]
 fn a_dropped_item_is_targeted_by_its_collision_and_taken_back() {
     let mut app = scene(&[]);
     // The player (facing east) carries 3 stimpaks and drops 2: one created reference.

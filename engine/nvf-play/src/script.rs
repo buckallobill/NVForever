@@ -1670,7 +1670,13 @@ impl Runtime {
             match g.default_activation_by_hand_with(target, defer_door) {
                 Ok(Some(done)) => {
                     self.skip.insert(done.activated_event);
-                    self.skip.extend(done.item_added_event);
+                    // The hand path logs a placeholder. Let a code-mod item's real
+                    // ItemAdded reach the corner queue once, as for a scripted pickup.
+                    if !matches!(&done.activation.outcome, Outcome::PickedUp { item, .. }
+                        if fnv_codemod::phase2c::is_runtime_form_id(item.0))
+                    {
+                        self.skip.extend(done.item_added_event);
+                    }
                     // A script without OnActivate does not run on activation; the default
                     // action was all there is.
                     let mut a = done.activation;

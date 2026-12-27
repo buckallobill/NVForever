@@ -1483,6 +1483,7 @@ pub(crate) struct Drawn {
     /// ITR texture transforms, and scale are all unchanged (compass strip heading updates
     /// separately via `scroll()`) [design].
     hidden_parts: [bool; 6],
+    native_prompt: bool,
     hud_cache: Option<HudCacheKey>,
     /// True when the last `paint()` deferred a `texmod::shift_in_place` bake to the next
     /// frame, preventing `hud()` from skipping the retry [design].
@@ -1834,6 +1835,7 @@ fn origins(ui: &Ui, menu: TileId) -> (usize, usize) {
 #[derive(SystemParam)]
 pub(crate) struct View<'w, 's> {
     render_fx: Option<Res<'w, crate::codemod_p3c::Phase3cBridge>>,
+    prompt: Option<Res<'w, crate::codemod_p2b::ControlConsumeState>>,
     menus: Option<Res<'w, TileMenus>>,
     readability: Option<Res<'w, crate::menu_readability::MenuReadability>>,
     hud: Option<Res<'w, HudView>>,
@@ -2510,7 +2512,8 @@ fn hud(commands: &mut Commands, script: &ScriptState, view: &View, kit: &mut Fon
     let hidden = ["hp", "ap", "ammo", "compass", "sneak", "crosshair"]
         .map(|part| view.render_fx.as_deref().is_some_and(|b| b.hud_hidden(part)));
     let filtered = hidden.contains(&true);
-    if drawn.hidden_parts == hidden && hud_key.is_some() && !drawn.tex_waiting && drawn.hud_cache == hud_key {
+    let native_prompt = whole && view.prompt.as_deref().is_some_and(|m| m.visible_prompt().is_some());
+    if drawn.native_prompt == native_prompt && drawn.hidden_parts == hidden && hud_key.is_some() && !drawn.tex_waiting && drawn.hud_cache == hud_key {
         return;
     }
     // With the tile HUD off and no mod tiles in the HUD (the default game), nothing to
@@ -2538,7 +2541,12 @@ fn hud(commands: &mut Commands, script: &ScriptState, view: &View, kit: &mut Fon
                     info!("{}", drawn_line(file, code, &KEPT_PIECES));
                     drawn.told = true;
                 }
-                let kept = kept_pieces(ui);
+                let mut kept = kept_pieces(ui);
+                if native_prompt {
+                    // Extra actions, notes, pad glyphs and grey all use the native layout.
+                    kept.extend(["Info", "InfoWrap/Info", "ReticleCenter"].into_iter()
+                        .filter_map(|path| ui.find_child_path(menu, path)));
+                }
                 pieces_with_fonts(ui, menu, &measured, &resolve, Select::Whole { kept: &kept, strip: ui.find_tile(STRIP_TILE) }, t15)
             } else {
                 let vanilla = files.and_then(|files| archived_names(ui, menu, files, &mut drawn.vanilla));
@@ -2597,6 +2605,7 @@ fn hud(commands: &mut Commands, script: &ScriptState, view: &View, kit: &mut Fon
             }
         }
     }
+    drawn.native_prompt = native_prompt;
     drawn.hidden_parts = hidden;
     drawn.hud_cache = menu.map(|(ui, m)| {
         HudCacheKey::build(ui, m, whole, t15, itr_rev, kit.fonts.faces.len(), crate::cjk_font::revision(), kit.runtime.as_deref(), glyphs_key, scale)
