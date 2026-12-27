@@ -1582,6 +1582,7 @@ impl Coop {
         self.joining = Joining::Idle;
         self.host = None;
         self.host_lost = false;
+        self.repl.leave_rests();
         self.forget_peers();
         self.progress.reset();
         self.story = Default::default();
