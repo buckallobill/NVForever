@@ -7038,6 +7038,15 @@ fn knock_off(
     let limits = ride.mounted_root()
         .and_then(|root| ride_limits(root, rider.vehicles.as_deref(), &tokens));
     for mut knock in knocks {
+        // Damage and an independent throw can both land after this blast
+        // but before the next fixed step. Do not crash the bike and launch
+        // its passenger for a rider who can no longer take this knockdown.
+        if knock.kind == KnockKind::Explosion && (rider.player_fallen()
+            || rider.script.as_deref().and_then(|s| s.rt.as_ref())
+                .is_some_and(|rt| !rt.game.can_knock_down(FormId::PLAYER_REF)))
+        {
+            continue;
+        }
         if let Some(t) = limits {
             if !knock.passes_limits(t) {
                 continue;
@@ -10124,6 +10133,32 @@ mod tests {
 
         let thrown = knock_throw(Vec3::ZERO, Vec3::Z * 60.0, Vec3::ZERO, Vec3::ZERO, Vec3::X, &blast).throw_vel;
         assert!(thrown.x > thrown.z && thrown.z > 100.0, "{thrown}");
+    }
+
+    #[test]
+    fn a_blast_overtaken_by_death_or_a_throw_cannot_launch_the_passenger() {
+        for died in [false, true] {
+            let (mut app, root) = aimed_owner_bike();
+            let world = app.world_mut();
+            world.init_resource::<crate::combat::HitFeedback>();
+            assert_eq!(console_reply(world, "mount".into()), "bike: mounted");
+            world.resource_mut::<RideToggle>().set_pillion(root, Some(43));
+            let blast = console_knock(true, 0.0, 80.0, 375.0);
+            crate::combat::queue_ride_knock(&mut world.resource_mut::<crate::combat::HitFeedback>(), blast);
+            let mut script = ScriptState::over_no_plugins();
+            let game = &mut script.rt.as_mut().unwrap().game;
+            if died {
+                game.kill(FormId::PLAYER_REF, None);
+                assert!(game.is_dead(FormId::PLAYER_REF));
+            } else {
+                assert!(game.knock_down(FormId::PLAYER_REF, None, [0., 0., 200.]));
+            }
+            world.insert_resource(script);
+            world.run_system_cached(knock_off).unwrap();
+            let ride = world.resource::<RideToggle>();
+            assert!(!ride.has_thrown_guests() && !ride.downed.contains_key(&root));
+            assert!(world.resource::<crate::combat::HitFeedback>().ride_knocks.is_empty());
+        }
     }
 
     fn owner_drive_scene() -> (App, Entity) {
