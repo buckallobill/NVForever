@@ -2600,15 +2600,9 @@ impl Phase2dBridge {
                 );
                 continue;
             }
-            // A spawn removes exactly one matching record. Remaining records
-            // for a registered definition are separate instances, even after a partial claim.
-            if (!st.defs.is_empty() && st.defs.contains_key(&(saved.mod_id.clone(), saved.vehicle_key.clone())))
-                || !vehicles
-                    .iter()
-                    .any(|v| v.object.is_none() && v.mod_id == saved.mod_id && v.vehicle_key == saved.vehicle_key)
-            {
-                vehicles.push(saved.clone());
-            }
+            // A spawn consumes one record. Even without a registered definition,
+            // each remaining instance can own a different trunk.
+            vehicles.push(saved.clone());
         }
         // A save holds no more than this; [`Self::spill_trunks`] has made it so before.
         for v in &mut vehicles {

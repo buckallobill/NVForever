@@ -253,8 +253,10 @@ fn resaving_unclaimed_anonymous_vehicles_preserves_both_trunks() {
             vec![SavedVehicleTrunkItem { item, count: 1, ..Default::default() }];
     }
     bridge.restore_from_save(bridge.build_save_section(&sim));
-    // Without a registered definition, retain the legacy tombstone behavior.
-    assert_eq!(bridge.build_save_section(&sim).unwrap().vehicles.len(), 1);
+    // Write with the provider disabled, then load that very section before enabling it.
+    let inactive = bridge.build_save_section(&sim).unwrap();
+    assert_eq!(inactive.vehicles.len(), 2);
+    bridge.restore_from_save(Some(inactive));
     define(&bridge, &own, true);
     let saved_again = bridge.build_save_section(&sim).unwrap();
     let items: Vec<_> = saved_again.vehicles.iter().map(|v| v.trunk_items[0].item).collect();
