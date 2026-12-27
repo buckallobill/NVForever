@@ -162,6 +162,12 @@ impl Repl {
         self.last_digest = f32::MIN;
     }
 
+    /// Only after creation succeeds. A dead pose can beat the reliable Life change.
+    pub(super) fn take_worn(&mut self, actor: &NpcState) -> Option<Vec<FormId>> {
+        let s = self.slow.get_mut(&actor.reference).filter(|s| s.base == actor.base)?;
+        s.pending_worn.take().filter(|_| !actor.has(npc_flag::DEAD))
+    }
+
     fn refresh_actor_area(&mut self, id: u8, place: Place, feet: [f32; 3]) {
         if area_changed(self.actor_area.insert(id, (place, feet)), place, feet) {
             self.poses.remove(&id);
@@ -445,6 +451,8 @@ struct SentActor {
 #[derive(Default)]
 struct Slow {
     base: u32,
+    /// The latest Look while the dynamic actor is missing. An empty list undresses it.
+    pending_worn: Option<Vec<FormId>>,
     level: u16,
     all_levels: bool,
     rolls: u8,
@@ -2047,6 +2055,9 @@ fn apply(sim: &mut nvf_play::sim::SimState, slow: &mut HashMap<u32, Slow>, c: &C
             let s = slow.entry(c.reference).or_default();
             let changed = s.dead != *dead;
             s.dead = *dead;
+            if *dead {
+                s.pending_worn = None;
+            }
             changed
         }
         Value::Anim { furniture, weapon, hostile, space } => {
@@ -2070,11 +2081,16 @@ fn apply(sim: &mut nvf_play::sim::SimState, slow: &mut HashMap<u32, Slow>, c: &C
             let s = slow.entry(c.reference).or_default();
             (s.base, s.level, s.all_levels, s.rolls) = (*base, *level, *all_levels, *rolls);
             // The body's inventory is this player's own loot, not the host's.
-            // Keep the host's base for the pose, but never dress a local shot.
-            if s.dead || w.peek(rf).is_some_and(|st| st.shot) {
+            if s.dead {
                 return false;
             }
             let items: Vec<FormId> = worn.iter().map(|&i| FormId(i)).filter(|&i| !is_clone_alias(i)).collect();
+            // Look can precede the first pose, even while a guest shot holds the number.
+            if rf.is_dynamic() && w.peek(rf).is_none_or(|st| st.shot || st.base.0 != *base) {
+                s.pending_worn = Some(items);
+                return false;
+            }
+            s.pending_worn = None;
             let dressed = w.wear_as(rf, &items).unwrap_or(false);
             if dressed {
                 info!("replication: {rf} dressed as in the host's game ({} items)", items.len());
@@ -3485,15 +3501,18 @@ mod tests {
             guest.forms.upsert_runtime_base(BaseForm { id, sig, edid: None, name: None, script: None, prompt: None, voice_filter: false, data });
         }
         let mut g = crate::outfits::tests::game(guest.world);
-        let id = g.projectile_fired(proj, FormId::PLAYER_REF, FormId(0x433C), 1.0, [0.0; 3]).unwrap();
+        let weapon = FormId(0x433C);
+        let id = g.projectile_fired(proj, FormId::PLAYER_REF, weapon, 1.0, [0.0; 3]).unwrap();
         let cell = Some(FormId(0x200));
         let feet = [12.0, 15.0, 18.0];
         assert_eq!(host.world.place(base, cell, feet, [0.0; 3], 1).unwrap(), id);
+        assert!(host.world.wear_as(id, &[weapon]).unwrap());
         g.world.number_created_from(GUEST_CREATED);
+        let mut repl = Repl::default();
         let mut state = npc(id.0, 0, 0);
         state.base = base.0;
         state.feet = feet;
-        assert!(!super::super::ensure_host_actor(&mut g, &state, cell, "Guard"), "still in flight");
+        assert!(!ensure_host_actor(&mut g, &mut repl, &state, cell, "Guard"), "still in flight");
         assert_eq!(g.world.peek(id).unwrap().base, proj);
         g.projectile_gone(id).unwrap();
         guest.world = g.world;
@@ -3502,13 +3521,14 @@ mod tests {
         assert!(guest.world.peek(id).unwrap().deleted());
         let (mut queue, world) = (bevy::ecs::world::CommandQueue::default(), bevy::ecs::world::World::new());
         let mut commands = Commands::new(&mut queue, &world);
-        let mut slow = HashMap::new();
-        let value = Value::Look { base: base.0, level: 1, all_levels: false, rolls: 0, worn: vec![] };
-        super::apply(&mut guest, &mut slow, &Change { reference: id.0, value }, None, &mut commands, false);
-        state.base = slow[&id.0].base;
+        let worn = host.world.equipment(id).unwrap().into_iter().map(|i| i.0).collect();
+        let value = Value::Look { base: base.0, level: 1, all_levels: false, rolls: 0, worn };
+        assert!(!apply_heard(&mut guest, &mut repl, &Change { reference: id.0, value }, None, &mut commands));
+        state.base = repl.slow[&id.0].base;
         g.world = guest.world;
-        assert!(super::super::ensure_host_actor(&mut g, &state, cell, "Guard"));
-        assert!(super::super::ensure_host_actor(&mut g, &state, cell, "Guard"));
+        assert!(ensure_host_actor(&mut g, &mut repl, &state, cell, "Guard"));
+        assert_eq!(g.world.equipment(id), Some(vec![weapon]), "the first Look alone dresses the new actor");
+        assert!(ensure_host_actor(&mut g, &mut repl, &state, cell, "Guard"));
         let st = g.world.peek(id).unwrap();
         assert_eq!((st.base, st.cell, st.pos), (base, cell, feet));
         assert!(st.enabled() && !st.deleted() && !st.shot);
@@ -3518,7 +3538,7 @@ mod tests {
         let mine = g.world.place(FormId(0x4300), None, [0.0; 3], [0.0; 3], 1).unwrap();
         assert_eq!(mine.0, GUEST_CREATED);
         state.reference = mine.0;
-        assert!(!super::super::ensure_host_actor(&mut g, &state, cell, "Guard"));
+        assert!(!ensure_host_actor(&mut g, &mut repl, &state, cell, "Guard"));
         assert_eq!(g.world.peek(mine).unwrap().base, FormId(0x4300));
     }
 
@@ -5328,5 +5348,25 @@ mod tests {
         assert!(super::apply(&mut guest, &mut slow, &live_look, None, &mut commands, false));
         assert_eq!(guest.world.item_count(alive, armor).unwrap(), 1);
         assert_eq!(guest.world.equipment(alive), Some(vec![armor]));
+
+        // With no local reference yet, the last Look wins, unless Life reports a death.
+        let mut repl = Repl::default();
+        let (bare, dead) = (0xFF00_0003, 0xFF00_0004);
+        for change in [
+            Change { reference: bare, value: look.value },
+            Change { reference: bare, value: Value::Look { base: npc_base.0, level: 7, all_levels: true, rolls: 3, worn: vec![] } },
+            Change { reference: dead, value: live_look.value },
+            Change { reference: dead, value: Value::Life { dead: true } },
+        ] {
+            apply_heard(&mut guest, &mut repl, &change, None, &mut commands);
+        }
+        let mut g = crate::outfits::tests::game(guest.world);
+        for reference in [bare, dead] {
+            let mut state = npc(reference, 0, 0);
+            state.base = repl.slow[&reference].base;
+            assert!(ensure_host_actor(&mut g, &mut repl, &state, None, "Guard"));
+        }
+        assert_eq!(g.world.equipment(FormId(bare)), Some(vec![]), "an empty Look removes the default armor");
+        assert_eq!(g.world.item_count(FormId(dead), armor).unwrap(), 0, "a later death cancels pending armor");
     }
 }
