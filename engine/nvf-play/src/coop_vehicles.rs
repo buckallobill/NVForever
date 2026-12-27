@@ -33,6 +33,9 @@
 //!   its takes put back and its stores refused, and gets its stored units back itself
 //!   ([`GuestTrunks::link_lost`]), so a link lost between a request and its grant creates
 //!   and loses nothing.
+//!   What the trunk holds is told by condition and weapon mods too to a guest with the trunk
+//!   journal ([`Msg::TrunkGroups`]), whose view then shows each stack as the host's own menu
+//!   does, and whose take names the one it picked.
 //! - **Repairs.** A guest's mechanic repair goes to the host ([`Msg::Repair`]); the dents
 //!   come back from there.
 //!
@@ -44,6 +47,7 @@ use bevy::prelude::*;
 use fnv_save::SavedObjectSpace;
 use fnv_sim::inventory::Extra;
 use fnv_sim::FormId;
+use nvf_coop::loot::{Groups as Stacks, Worn};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -60,6 +64,8 @@ const WORLD_Z: f32 = 100_000.0;
 const KEY_MAX: usize = 64;
 /// Most stacks one trunk message carries (`nvf_coop::action::BLOB_MAX` is 1024 bytes).
 pub const TRUNK_ITEMS_MAX: usize = 120;
+/// Most stacks one [`Msg::TrunkGroups`] carries, 13 bytes each.
+const TRUNK_GROUPS_MAX: usize = 64;
 /// Most units one take or store moves.
 pub const TRANSFER_MAX: i32 = 1_000_000;
 /// How often the host looks for new, changed and gone vehicles (seconds).
@@ -117,6 +123,9 @@ pub enum Msg {
     Dents { net: u64, dents: Vec<Dent> },
     /// Host -> a guest viewing it: what the trunk of `net` holds, (item, count), whole.
     Trunk { net: u64, items: Vec<(u32, i32)> },
+    /// Host -> a guest with the trunk journal, before the [`Msg::Trunk`] it belongs to: units of it
+    /// that are worn or modded. Several, when there are many. Another guest skips it.
+    TrunkGroups { net: u64, items: Vec<(u32, Worn, i32)> },
     /// Host -> a guest: its request `req` is answered, `count` units granted (0: none).
     Granted { req: u32, count: i32 },
     /// Guest -> host: it opened the trunk of `net`.
@@ -155,6 +164,7 @@ const TAG_ACK: u8 = 14;
 const TAG_REPAIR: u8 = 15;
 const TAG_RIG_DOOR_INTENT: u8 = 20;
 const TAG_CANCEL: u8 = 24;
+const TAG_TRUNK_GROUPS: u8 = 26;
 
 fn write_pivots(w: &mut W, nodes: &[(String, [f32; 4])]) {
     w.u8(nodes.len() as u8);
@@ -238,7 +248,7 @@ impl Msg {
         if let Msg::Journal(p) = self {
             return p.is_from_host();
         }
-        matches!(self, Msg::Pivots { .. } | Msg::Prop { .. } | Msg::Mount { .. } | Msg::ObjectOwner { .. } | Msg::RefOwner { .. } | Msg::RiderArrival { .. } | Msg::ObjectData { .. } | Msg::ActorMotion { .. } | Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. })
+        matches!(self, Msg::Pivots { .. } | Msg::Prop { .. } | Msg::Mount { .. } | Msg::ObjectOwner { .. } | Msg::RefOwner { .. } | Msg::RiderArrival { .. } | Msg::ObjectData { .. } | Msg::ActorMotion { .. } | Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::TrunkGroups { .. } | Msg::Granted { .. })
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -342,6 +352,17 @@ impl Msg {
                 w.u16(n as u16);
                 for &(base, count) in &items[..n] {
                     w.u32(base).u32(count.max(0) as u32);
+                }
+            }
+            Msg::TrunkGroups { net, items } => {
+                w.u8(TAG_TRUNK_GROUPS);
+                w_u64(&mut w, *net);
+                let n = items.len().min(TRUNK_GROUPS_MAX);
+                w.u16(n as u16);
+                for &(base, worn, count) in &items[..n] {
+                    w.u32(base);
+                    w.0.extend(worn.bytes());
+                    w.u32(count.max(0) as u32);
                 }
             }
             Msg::Granted { req, count } => {
@@ -543,6 +564,20 @@ impl Msg {
                     items.push((base, count));
                 }
                 Msg::Trunk { net, items }
+            }
+            TAG_TRUNK_GROUPS => {
+                let net = r_net(&mut r)?;
+                let n = usize::from(r.u16()?);
+                if n > TRUNK_GROUPS_MAX {
+                    return None;
+                }
+                let mut items = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let base = r.u32().filter(|&b| b != 0)?;
+                    let worn = Worn::read(r.u32()?, r.u8()?)?;
+                    items.push((base, worn, r_count(&mut r, 1)?));
+                }
+                Msg::TrunkGroups { net, items }
             }
             TAG_GRANTED => {
                 let req = r.u32()?;
@@ -906,8 +941,8 @@ impl GuestTrunks {
 }
 
 /// What changed from `before` to `now`, per item: below zero taken, above zero stored.
-pub fn moved(before: &BTreeMap<u32, i32>, now: &BTreeMap<u32, i32>) -> Vec<(u32, i32)> {
-    let keys: BTreeSet<u32> = before.keys().chain(now.keys()).copied().collect();
+pub fn moved<K: Copy + Ord>(before: &BTreeMap<K, i32>, now: &BTreeMap<K, i32>) -> Vec<(K, i32)> {
+    let keys: BTreeSet<K> = before.keys().chain(now.keys()).copied().collect();
     keys.into_iter()
         .filter_map(|k| {
             let d = now.get(&k).copied().unwrap_or(0) - before.get(&k).copied().unwrap_or(0);
@@ -1005,10 +1040,15 @@ struct View {
     journal_key: Option<String>,
     container: FormId,
     /// What the host last said the trunk holds (what the view is put back to).
-    baseline: BTreeMap<u32, i32>,
+    baseline: Stacks,
+    /// The worn and modded units the host's next [`Msg::Trunk`] has.
+    uneven: Vec<(u32, Worn, i32)>,
     shown: bool,
     age: f32,
 }
+
+/// What a trunk's viewers were told: the counts, and the units that are worn or modded.
+type TrunkTold = (Vec<(u32, i32)>, Vec<(u32, Worn, i32)>);
 
 /// The co-op side of the shared vehicles (module notes).
 #[derive(Resource, Default)]
@@ -1030,7 +1070,7 @@ pub struct CoopVehicles {
     object_data: BTreeMap<(String, String), String>,
     dents_sent: BTreeMap<u64, Vec<Dent>>,
     trunks: HostTrunks,
-    trunk_sent: BTreeMap<u64, Vec<(u32, i32)>>,
+    trunk_sent: BTreeMap<u64, TrunkTold>,
     // Guest.
     heard: BTreeMap<u64, CoopVehicle>,
     heard_dents: BTreeMap<u64, Vec<Dent>>,
@@ -1100,6 +1140,17 @@ impl HostStore<'_> {
             items.truncate(TRUNK_ITEMS_MAX);
         }
         items
+    }
+
+    /// The units of it that are worn or modded.
+    fn uneven(&mut self, net: u64) -> Vec<(u32, Worn, i32)> {
+        let Some(fid) = self.trunk(net) else { return Vec::new() };
+        let Ok(inv) = self.sim.world.inspect_inventory(fid) else { return Vec::new() };
+        let mut all = Stacks::new();
+        for (item, extra, n) in inv.groups().filter(|g| g.0 .0 != 0 && g.2 > 0) {
+            *all.entry((item.0, worn_of(&extra))).or_insert(0) += n;
+        }
+        all.into_iter().filter(|(k, _)| k.1 != Worn::PLAIN).map(|((base, worn), n)| (base, worn, n.min(TRANSFER_MAX))).collect()
     }
 }
 
@@ -1520,18 +1571,23 @@ fn host_tick(
                     }
                 }
                 // The host's own kinds; the guard drops them from a guest.
-                Msg::Pivots { .. } | Msg::Prop { .. } | Msg::Mount { .. } | Msg::ObjectOwner { .. } | Msg::RefOwner { .. } | Msg::RiderArrival { .. } | Msg::ObjectData { .. } | Msg::ActorMotion { .. } | Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. } => {}
+                Msg::Pivots { .. } | Msg::Prop { .. } | Msg::Mount { .. } | Msg::ObjectOwner { .. } | Msg::RefOwner { .. } | Msg::RiderArrival { .. } | Msg::ObjectData { .. } | Msg::ActorMotion { .. } | Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::TrunkGroups { .. } | Msg::Granted { .. } => {}
             }
         }
         // Every viewer sees each trunk as it is now (the host's own moves included).
         let watched = share.trunks.watched();
         for &net in &watched {
-            let items = store.contents(net);
-            if share.trunk_sent.get(&net) != Some(&items) {
+            let told = (store.contents(net), store.uneven(net));
+            if share.trunk_sent.get(&net) != Some(&told) {
                 for peer in share.trunks.viewers(net) {
-                    send_to(tables, peer, &Msg::Trunk { net, items: items.clone() });
+                    if tables.trunk_peers.contains(&peer) {
+                        for items in told.1.chunks(TRUNK_GROUPS_MAX) {
+                            send_to(tables, peer, &Msg::TrunkGroups { net, items: items.to_vec() });
+                        }
+                    }
+                    send_to(tables, peer, &Msg::Trunk { net, items: told.0.clone() });
                 }
-                share.trunk_sent.insert(net, items);
+                share.trunk_sent.insert(net, told);
             }
         }
         share.trunk_sent.retain(|net, _| watched.contains(net));
@@ -1673,14 +1729,58 @@ fn drop_view(sim: &mut crate::sim::SimState, container: FormId) {
     let _ = sim.world.set_deleted(container, true);
 }
 
-fn set_view(sim: &mut crate::sim::SimState, container: FormId, items: &BTreeMap<u32, i32>) {
+fn worn_of(e: &Extra) -> Worn {
+    Worn::new(e.condition, e.mods)
+}
+
+fn extra_of(worn: Worn) -> Extra {
+    Extra { condition: worn.condition(), mods: worn.mods(), ..default() }
+}
+
+/// The stacks of a trunk that holds `items`, `uneven` of them worn or modded.
+fn stacks(items: &[(u32, i32)], uneven: &[(u32, Worn, i32)]) -> Stacks {
+    let mut left: BTreeMap<u32, i32> = items.iter().copied().collect();
+    let mut all = Stacks::new();
+    for &(base, worn, n) in uneven {
+        let Some(left) = left.get_mut(&base) else { continue };
+        let n = n.min(*left);
+        *left -= n;
+        *all.entry((base, worn)).or_insert(0) += n;
+    }
+    for (base, n) in left {
+        *all.entry((base, Worn::PLAIN)).or_insert(0) += n;
+    }
+    all.retain(|_, n| *n > 0);
+    all
+}
+
+/// The units in `inv` that say no more than a view does, and the others as they are.
+fn told_apart(inv: &fnv_sim::Inventory) -> (Stacks, Stores) {
+    let (mut told, mut others) = (Stacks::new(), Stores::new());
+    for (item, extra, n) in inv.groups().filter(|g| g.0 .0 != 0 && g.2 > 0) {
+        let worn = worn_of(&extra);
+        if extra == extra_of(worn) {
+            *told.entry((item.0, worn)).or_insert(0) += n;
+        } else {
+            others.entry(item.0).or_default().push((extra, n));
+        }
+    }
+    (told, others)
+}
+
+fn set_view(sim: &mut crate::sim::SimState, container: FormId, items: &Stacks) {
     // RemoveAllItems would leave what no player can carry, to be counted as stored.
     if let Ok(inv) = sim.world.inventory_mut(container) {
         *inv = fnv_sim::Inventory::new();
     }
-    for (&base, &n) in items {
+    for (&(base, worn), &n) in items {
         if n > 0 {
-            if let Err(e) = sim.world.add_item(container, FormId(base), n) {
+            let added = if worn == Worn::PLAIN {
+                sim.world.add_item(container, FormId(base), n).map(|_| ())
+            } else {
+                sim.world.add_item_extra(container, FormId(base), n, extra_of(worn)).map(|_| ())
+            };
+            if let Err(e) = added {
                 warn!("vehicle share: {base:#010X} x{n} of the host's trunk cannot be shown: {e}");
             }
         }
@@ -1700,20 +1800,16 @@ fn close_view_menu(menu: Option<&mut ActiveMenu>, container: FormId, state: &Sta
 type TransferGroups = Vec<(Extra, i32)>;
 type Stores = BTreeMap<u32, TransferGroups>;
 
-/// What the player moved in a view that held the plain units `baseline`: the units taken out
-/// of it, and those stored in it as they are.
-fn view_moves(baseline: &BTreeMap<u32, i32>, inv: &fnv_sim::Inventory) -> (Vec<(u32, i32)>, Stores) {
+/// What the player moved in a view that held `baseline`: the units taken out of it, and those
+/// stored in it as they are.
+fn view_moves(baseline: &Stacks, inv: &fnv_sim::Inventory) -> (Vec<(u32, Worn, i32)>, Stores) {
     let mut taken = Vec::new();
-    let mut stored = Stores::new();
-    for (item, extra, n) in inv.groups().filter(|g| g.0 .0 != 0 && !g.1.is_plain()) {
-        stored.entry(item.0).or_default().push((extra, n));
-    }
-    let plain = tally(inv.groups().filter(|g| g.1.is_plain()).map(|(item, _, n)| (item, n)));
-    for (base, d) in moved(baseline, &plain) {
+    let (now, mut stored) = told_apart(inv);
+    for ((base, worn), d) in moved(baseline, &now) {
         if d < 0 {
-            taken.push((base, -d));
+            taken.push((base, worn, -d));
         } else {
-            stored.entry(base).or_default().push((Extra::default(), d));
+            stored.entry(base).or_default().push((extra_of(worn), d));
         }
     }
     (taken, stored)
@@ -1748,17 +1844,19 @@ fn reconcile_view(share: &mut CoopVehicles, sim: &mut crate::sim::SimState, menu
     }
     let baseline = v.baseline.clone();
     let key = v.journal_key.as_deref();
-    for (base, n) in taken {
+    for (base, worn, n) in taken {
         // The menu put the units in the inventory; out again until the host grants them.
         if let Some(car) = key {
-            // The temporary view added plain units, never another group of
+            // The temporary view added these very units, never another group of
             // the same base already in the character's inventory.
             let exact = sim.world.inventory_mut(FormId::PLAYER_REF)
-                .is_ok_and(|inv| inv.try_remove_groups(FormId(base), &[(Extra::default(), n)]));
+                .is_ok_and(|inv| inv.try_remove_groups(FormId(base), &[(extra_of(worn), n)]));
             // Put on in the menu, say: out all the same, the host still has them.
             let n = if exact { n } else { sim.world.remove_item(FormId::PLAYER_REF, FormId(base), n).unwrap_or(0) };
             if n > 0 {
-                share.journal.request(&mut share.guest, net, car, base, n, None);
+                let mixed = baseline.keys().any(|k| k.0 == base && k.1 != Worn::PLAIN);
+                let which = if mixed { journal::Units::Worn(worn) } else { journal::Units::Any };
+                share.journal.request(&mut share.guest, net, car, base, n, which);
             }
             continue;
         }
@@ -1770,7 +1868,7 @@ fn reconcile_view(share: &mut CoopVehicles, sim: &mut crate::sim::SimState, menu
     for (base, groups) in stored {
         if let Some(car) = key {
             for (extra, n) in groups {
-                let held = share.journal.request(&mut share.guest, net, car, base, n, Some(extra));
+                let held = share.journal.request(&mut share.guest, net, car, base, n, journal::Units::Store(extra));
                 if held < n {
                     PlayerInventory(sim).give(base, extra, n - held);
                 }
@@ -1883,10 +1981,16 @@ fn guest_tick(
             Msg::Trunk { net, items } => {
                 let Some(v) = share.view.as_mut().filter(|v| v.net == net) else { continue };
                 let container = v.container;
-                set_view(sim, container, &items.into_iter().collect());
+                set_view(sim, container, &stacks(&items, &std::mem::take(&mut v.uneven)));
                 // What this game does not know is not shown, and not missed either.
-                v.baseline = sim.world.inspect_inventory(container).map(|inv| tally(inv.iter())).unwrap_or_default();
+                v.baseline = sim.world.inspect_inventory(container).map(|inv| told_apart(inv).0).unwrap_or_default();
                 refresh_menu(menu.as_deref_mut(), sim, Some(container));
+            }
+            Msg::TrunkGroups { net, items } => {
+                // Only a transfer of the journal's keeps what an item is.
+                if let Some(v) = share.view.as_mut().filter(|v| v.net == net && v.journal_key.is_some()) {
+                    v.uneven.extend(items);
+                }
             }
             Msg::Granted { req, count } => {
                 let seen = share.view.as_ref().map(|v| (v.net, v.container));
@@ -1938,7 +2042,7 @@ fn guest_tick(
         };
         let Some(container) = place_view(sim, base, &name, pos) else { continue };
         info!("vehicle share: opening the host's trunk of vehicle {net}");
-        share.view = Some(View { journal_key, net, container, baseline: BTreeMap::new(), shown: false, age: 0.0 });
+        share.view = Some(View { journal_key, net, container, baseline: Stacks::new(), uneven: Vec::new(), shown: false, age: 0.0 });
         share.guest.say(Msg::Open { net });
         if *state.get() == crate::PlayState::Playing {
             open.write(crate::OpenContainer { container: container.0 });
@@ -2124,6 +2228,7 @@ mod tests {
             Msg::ActorMotion { actor: 42, point: [0.0; 3], dv: [300.0, 0.0, 120.0], fallen: true },
             Msg::Dents { net: NET, dents: vec![Dent { local_pos: [0.0, 84.0, 0.0], normal_local: [0.0, 1.0, 0.0], radius: 30.0, depth: 3.0 }] },
             Msg::Trunk { net: NET, items: vec![(STIMPAK, 5), (0x0000_000F, 250)] },
+            Msg::TrunkGroups { net: NET, items: vec![(STIMPAK, Worn::new(Some(0.4), 7), TRANSFER_MAX); TRUNK_GROUPS_MAX] },
             Msg::Granted { req: 7, count: 0 },
             Msg::Open { net: NET },
             Msg::Close { net: NET },
@@ -2155,6 +2260,7 @@ mod tests {
         let far = Msg::Vehicle(CoopVehicle { pos: [0.0, 0.0, -470_000.0], ..vehicle });
         assert_eq!(Msg::decode(&far.encode()), None, "out of the world");
         assert!(Msg::Granted { req: 1, count: 1 }.from_host());
+        assert!(Msg::TrunkGroups { net: NET, items: Vec::new() }.from_host());
         assert!(!Msg::Take { net: NET, req: 1, base: STIMPAK, count: 1 }.from_host());
     }
 
@@ -2514,9 +2620,26 @@ mod tests {
         inv.add(FormId(9), 2);
         inv.add_extra(FormId(9), 1, worn);
         inv.add(FormId(8), 4);
-        let (taken, stored) = view_moves(&BTreeMap::from([(9, 3), (8, 1)]), &inv);
-        assert_eq!(taken, vec![(9, 1)]);
+        let (taken, stored) = view_moves(&stacks(&[(9, 3), (8, 1)], &[]), &inv);
+        assert_eq!(taken, vec![(9, Worn::PLAIN, 1)]);
         assert_eq!(stored, BTreeMap::from([(9, vec![(worn, 1)]), (8, vec![(Extra::default(), 3)])]));
+    }
+
+    #[test]
+    fn a_view_shows_the_worn_and_the_modded_one_and_a_take_names_it() {
+        let (worn, modded) = (Worn::new(Some(0.4), 0), Worn::new(Some(0.4), 4));
+        let told = stacks(&[(9, 3), (8, 2)], &[(9, worn, 1), (9, modded, 1), (7, worn, 1), (8, worn, 5)]);
+        assert_eq!(told, Stacks::from([((9, worn), 1), ((9, modded), 1), ((9, Worn::PLAIN), 1), ((8, worn), 2)]));
+        let mut inv = fnv_sim::Inventory::new();
+        for (&(base, worn), &n) in &told {
+            inv.add_extra(FormId(base), n, extra_of(worn));
+        }
+        assert_eq!(told_apart(&inv), (told.clone(), Stores::new()));
+        // The modded one out, and one of the player's own in, with the rounds in its magazine.
+        assert!(inv.try_remove_groups(FormId(9), &[(extra_of(modded), 1)]));
+        let own = Extra { magazine: Some(5), ..extra_of(worn) };
+        inv.add_extra(FormId(9), 1, own);
+        assert_eq!(view_moves(&told, &inv), (vec![(9, modded, 1)], BTreeMap::from([(9, vec![(own, 1)])])));
     }
 
     #[test]

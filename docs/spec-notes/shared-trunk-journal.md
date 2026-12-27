@@ -7,6 +7,12 @@ change a trunk. The host records the exact decision in the same step. A repeated
 acceptance or a query can read it after the view, peer slot or vehicle is gone.
 Only that decision releases the guest's hold or credits a take.
 
+[design] The host tells a guest with this feature which units of an open trunk are worn
+or modded (tag 26), ahead of the counts they are part of (tag 4). The guest's menu shows
+each stack as the host's does, and a take out of a mixed stack names the condition and
+mods it is for. The host then gives those or none. A game from before this skips the
+tag and the name, and goes on by item and count.
+
 [design] Identify an operation by its original vehicle, guest run nonce and
 request number. Keep its mod and persistent object id (definition for old
 vehicles). Never resolve an old decision by looking up a new handle. A fresh

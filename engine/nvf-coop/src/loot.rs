@@ -68,7 +68,7 @@ pub const STOCK_MAX: usize = 100;
 pub type Move = (u32, i32);
 
 /// What tells units of one item apart in a menu: their condition and their weapon mods.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct Worn {
     /// The bits of the condition (0 to 1); [`Worn::PLAIN`]'s for a unit without one.
     condition: u32,
@@ -101,8 +101,12 @@ impl Worn {
 
     /// None: a condition that is not from 0 to 1, or mods no weapon has.
     pub fn read(condition: u32, mods: u8) -> Option<Worn> {
-        let w = Worn { condition, mods };
-        (w == Worn::new(w.condition(), mods)).then_some(w)
+        Some(Worn { condition, mods }).filter(|w| w.valid())
+    }
+
+    /// Whether it is one [`Worn::new`] makes, for one that was read from elsewhere.
+    pub fn valid(self) -> bool {
+        self == Worn::new(self.condition(), self.mods)
     }
 }
 

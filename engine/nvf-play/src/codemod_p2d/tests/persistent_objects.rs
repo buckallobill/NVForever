@@ -649,6 +649,11 @@ fn parking_keeps_the_host_record_and_trunk_until_actual_despawn() {
     use crate::coop_vehicles::TrunkPacket;
     world.resource_mut::<Tables>().trunk_peers.push(1);
     let extra = fnv_sim::inventory::Extra { mods: 3, condition: Some(0.4), magazine: Some(5), ..default() };
+    // A guest with the journal hears which of them are worn or modded, before their count.
+    world.resource_mut::<crate::sim::SimState>().world.add_item_extra(FormId(trunk), item, 1, extra).unwrap();
+    let told: Vec<_> = send(&mut world, &[]).into_iter().filter(|(to, m)| *to == 1 && matches!(m, Msg::Trunk { .. } | Msg::TrunkGroups { .. })).map(|m| m.1).collect();
+    let worn = nvf_coop::loot::Worn::new(extra.condition, extra.mods);
+    assert_eq!(told, [Msg::TrunkGroups { net, items: vec![(item.0, worn, 1)] }, Msg::Trunk { net, items: vec![(item.0, 4)] }]);
     let ask = CoopVehicles::test_store(net, host.trunk_identity(net).unwrap(), item, extra);
     let offer = send(&mut world, &[ask, Msg::Close { net }]);
     let accept = offer.into_iter().find_map(|(to, m)| match m {

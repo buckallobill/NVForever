@@ -43,6 +43,20 @@ pub struct Proposal {
     count: i32,
     // One request per exact store group. None is a take.
     store: Option<Extra>,
+    // The units a take is for. A host from before this takes any, as without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    take: Option<Worn>,
+}
+
+/// Which units a request is for.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Units {
+    /// A take of any.
+    Any,
+    /// A take of those that are so worn.
+    Worn(Worn),
+    /// A store of these.
+    Store(Extra),
 }
 
 impl Proposal {
@@ -50,6 +64,7 @@ impl Proposal {
         stable_form(self.base)
             && !self.car.is_empty() && self.car.len() <= 2 * KEY_MAX + 16
             && (1..=TRANSFER_MAX).contains(&self.count) && self.store.is_none_or(valid_extra)
+            && self.take.is_none_or(|w| w.valid() && self.store.is_none())
     }
 
     fn accepts(&self, groups: &[(Extra, i32)]) -> bool {
@@ -324,9 +339,9 @@ impl Journal {
     }
 
     // One bounded request per group. The caller keeps any store excess.
-    pub(super) fn request(&mut self, guest: &mut GuestTrunks, net: u64, car: &str, base: u32, count: i32, store: Option<Extra>) -> i32 {
+    pub(super) fn request(&mut self, guest: &mut GuestTrunks, net: u64, car: &str, base: u32, count: i32, which: Units) -> i32 {
         let n = count.min(TRANSFER_MAX);
-        if !self.begin(guest, net, car, base, n, store) {
+        if !self.begin(guest, net, car, base, n, which) {
             return 0;
         }
         if n < count {
@@ -335,8 +350,13 @@ impl Journal {
         n
     }
 
-    fn begin(&mut self, guest: &mut GuestTrunks, net: u64, car: &str, base: u32, count: i32, store: Option<Extra>) -> bool {
-        let ask = Proposal { car: car.to_owned(), base: FormId(base), count, store };
+    fn begin(&mut self, guest: &mut GuestTrunks, net: u64, car: &str, base: u32, count: i32, which: Units) -> bool {
+        let (store, take) = match which {
+            Units::Any => (None, None),
+            Units::Worn(worn) => (None, Some(worn)),
+            Units::Store(extra) => (Some(extra), None),
+        };
+        let ask = Proposal { car: car.to_owned(), base: FormId(base), count, store, take };
         if !ask.valid() {
             self.notice = Some((net, count, INVALID_GROUP));
             return false;
@@ -591,6 +611,17 @@ impl HostStore<'_> {
 }
 
 fn withdraw(inv: &mut fnv_sim::Inventory, a: &Proposal) -> Groups {
+    if let Some(worn) = a.take {
+        let (mut groups, mut left) = (Vec::new(), a.count);
+        for (_, e, n) in inv.groups().filter(|g| g.0 == a.base && !g.1.live && !g.1.equipped && worn_of(&g.1) == worn).take(7) {
+            let n = n.min(left);
+            left -= n;
+            if n > 0 {
+                groups.push((e, n));
+            }
+        }
+        return if a.accepts(&groups) && inv.try_remove_groups(a.base, &groups) { groups } else { Vec::new() };
+    }
     let mut next = inv.clone();
     let mut groups = next.take(a.base, a.count);
     if groups.len() > 7 {
@@ -713,7 +744,7 @@ impl CoopVehicles {
     #[cfg(test)]
     pub(crate) fn test_store(net: u64, car: String, base: FormId, e: Extra) -> Msg {
         let id = Id { net, run: 42, req: 91 };
-        Msg::Journal(Packet::Ask(id, Proposal { car, base, count: 2, store: Some(e) }))
+        Msg::Journal(Packet::Ask(id, Proposal { car, base, count: 2, store: Some(e), take: None }))
     }
 
     /// The journal into a save. Never a reason not to save: what does not fit
@@ -870,7 +901,7 @@ mod tests {
     }
 
     fn ask(put: bool) -> Proposal {
-        Proposal { car: key("mod", Some("slot"), "cart"), base: ITEM, count: 5, store: put.then(worn) }
+        Proposal { car: key("mod", Some("slot"), "cart"), base: ITEM, count: 5, store: put.then(worn), take: None }
     }
 
     fn reload(j: &Journal) -> Journal {
@@ -981,10 +1012,10 @@ mod tests {
             g.rows.insert(id, Row::new(id, ask(true), None));
         }
         let mut out = GuestTrunks::default();
-        let held = g.request(&mut out, ID.net, "cart", ITEM.0, TRANSFER_MAX + 1, Some(worn()));
+        let held = g.request(&mut out, ID.net, "cart", ITEM.0, TRANSFER_MAX + 1, Units::Store(worn()));
         assert_eq!(held, TRANSFER_MAX);
         assert_eq!(g.notice.take(), Some((ID.net, 1, TOO_MANY)));
-        assert_eq!(g.request(&mut out, ID.net, "cart", 99, 1, Some(default())), 0);
+        assert_eq!(g.request(&mut out, ID.net, "cart", 99, 1, Units::Store(default())), 0);
         assert_eq!(g.notice.take(), Some((ID.net, 1, JOURNAL_FULL)));
         assert_eq!(g.rows.len(), CAP);
         assert_eq!(out.out.len(), 1);
@@ -1003,7 +1034,7 @@ mod tests {
                 g.rows.insert(id, Row::new(id, ask(true), None));
             }
             let mut out = GuestTrunks::default();
-            assert!(!g.begin(&mut out, ID.net, "cart", ITEM.0, 1, store.then(worn)));
+            assert!(!g.begin(&mut out, ID.net, "cart", ITEM.0, 1, if store { Units::Store(worn()) } else { Units::Any }));
             assert_eq!(g.notice.take(), Some((ID.net, 1, JOURNAL_FULL)));
             assert!(out.out.is_empty());
         }
@@ -1381,7 +1412,7 @@ mod tests {
             let id = Id { req: n, ..ID };
             g.rows.insert(id, Row::new(id, ask(true), None));
         }
-        assert!(!g.begin(&mut GuestTrunks::default(), 1, "cart", ITEM.0, 1, Some(worn())));
+        assert!(!g.begin(&mut GuestTrunks::default(), 1, "cart", ITEM.0, 1, Units::Store(worn())));
         assert_eq!(g.rows.len(), CAP);
         assert!(Msg::decode(&Msg::Journal(Packet::Decision(ID, ticket, vec![(worn(), 0)], false)).encode()).is_none());
         assert!(Msg::decode(&Msg::Journal(Packet::Ask(ID, Proposal { count: -1, ..ask(true) })).encode()).is_none());
@@ -1757,7 +1788,7 @@ mod tests {
         assert!(matches!(out.out.pop_front(), Some(Msg::Journal(Packet::Poll(ID)))));
         let g = share.journal;
         let mut next = reload(&g);
-        assert!(next.begin(&mut out, ID.net, "cart", ITEM.0, 1, None));
+        assert!(next.begin(&mut out, ID.net, "cart", ITEM.0, 1, Units::Any));
         assert_eq!(next.rows.len(), 2);
         assert!(next.rows.keys().all(|id| id.req == 1));
     }
@@ -1834,6 +1865,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_take_gets_the_units_it_names_and_an_old_game_skips_the_name() {
+        let named = Proposal { count: 2, take: Some(worn_of(&worn())), ..ask(false) };
+        let other = Extra { mods: 0, ..worn() };
+        let mut trunk = Inventory::new();
+        trunk.add(ITEM, 1);
+        trunk.add_extra(ITEM, 1, other);
+        trunk.add_extra(ITEM, 1, worn());
+        // With all that they are, and never one of the others instead.
+        assert_eq!(withdraw(&mut trunk, &named), [(worn(), 1)]);
+        assert!(withdraw(&mut trunk, &named).is_empty());
+        assert_eq!(trunk.groups().collect::<Vec<_>>(), [(ITEM, Extra::default(), 1), (ITEM, other, 1)]);
+        wire(Packet::Ask(ID, named.clone()));
+        assert!(!Proposal { store: Some(worn()), ..named.clone() }.valid());
+        // The packet as it was before is the same without the name.
+        #[derive(Deserialize)]
+        struct Old { car: String, base: FormId, count: i32, store: Option<Extra> }
+        let old: Old = serde_json::from_slice(&serde_json::to_vec(&named).unwrap()).unwrap();
+        assert_eq!(Proposal { car: old.car, base: old.base, count: old.count, store: old.store, take: None }, Proposal { take: None, ..named });
+        let plain = serde_json::to_string(&ask(false)).unwrap();
+        assert!(!plain.contains("take"), "{plain}");
+        assert_eq!(serde_json::from_str::<Proposal>(&plain).unwrap(), ask(false));
     }
 
     #[test]
