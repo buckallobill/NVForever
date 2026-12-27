@@ -512,6 +512,9 @@ fn lead(
     let (Some(mut player), Some(mut control)) = (player, control) else {
         return;
     };
+    // The view key's change, before the body is posed: seen only once the camera was placed, the body was
+    // already drawn by the new view while the picture was still the old one.
+    ease.saw(control.pov);
     if std::mem::take(&mut ease.aim) {
         if let Some(seen) = ease.drawn {
             let ahead = space::to_game(seen.turn * Vec3::NEG_Z);
@@ -658,6 +661,43 @@ mod tests {
         ease.armed = 0.0;
         ease.saw(Pov::First);
         assert_eq!(ease.armed, 0.0);
+    }
+
+    /// The picture of the frame the view key is pressed is still the old view's, and so is the body in it.
+    #[test]
+    fn the_body_waits_for_the_view_key_from_its_first_picture() {
+        let at_eye = space::to_bevy([0.0, 0.0, 120.0]);
+        for (was, now, back, body) in [
+            (Pov::Third, Pov::First, 300.0, true),
+            (Pov::First, Pov::Third, 0.0, false),
+        ] {
+            for (seconds, wanted) in [(0.35, Some(body)), (0.0, None)] {
+                let mut ease = ViewEase::default();
+                ease.keep(seconds);
+                ease.saw(was);
+                let old = pose(at_eye + Vec3::Z * back, 0.0);
+                ease.drawn = Some(ease.step(old, 0.016));
+                let mut app = App::new();
+                app.insert_resource(ease)
+                    .insert_resource(PlayerControl {
+                        pov: now,
+                        ..default()
+                    })
+                    .insert_resource(Player {
+                        heading: 0.0,
+                        pitch: 0.0,
+                        eye_height: 120.0,
+                        feet: [0.0; 3],
+                        body_eye: None,
+                        body_view: None,
+                        placed: None,
+                    })
+                    .add_systems(Update, lead);
+                app.update();
+                let drawn = app.world().resource::<PlayerControl>().ease_body;
+                assert_eq!(drawn, wanted, "{was:?} to {now:?} over {seconds}");
+            }
+        }
     }
 
     #[test]

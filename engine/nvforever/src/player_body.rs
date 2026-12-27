@@ -3033,7 +3033,7 @@ impl Plugin for PlayerBodyPlugin {
                     .before(ride::lock_rendered_seat)
                     .before(bevy::transform::TransformSystems::Propagate),
             )
-            .add_systems(PostUpdate, fade_own_body.run_if(resource_exists::<nvf_play::codemod_p2d::Phase2dBridge>).after(ViewEaseSet).before(VisibilitySystems::CheckVisibility))
+            .add_systems(PostUpdate, fade_own_body_systems())
             .add_systems(
                 PostUpdate,
                 ride::lock_rendered_seat
@@ -6316,6 +6316,17 @@ fn own_body_step(at: Vec3, eye: Vec3, head: Option<Vec3>, ends: Option<(Vec3, Ve
     let most = if outward { BODY_WHOLE_OUT } else { BODY_WHOLE };
     let whole = reach.clamp(BODY_WHOLE_LEAST, most);
     crate::fade::step((far - near) / (whole - near))
+}
+
+/// [`fade_own_body`] where it belongs in `PostUpdate`: after this frame's places are worked out. By the head of the
+/// frame before, a camera still behind a fast bike's rider was already at the head: the body went, and the arms
+/// showed their cut ends.
+fn fade_own_body_systems() -> bevy::ecs::schedule::ScheduleConfigs<bevy::ecs::system::ScheduleSystem> {
+    fade_own_body
+        .run_if(resource_exists::<nvf_play::codemod_p2d::Phase2dBridge>)
+        .after(ViewEaseSet)
+        .after(bevy::transform::TransformSystems::Propagate)
+        .before(VisibilitySystems::CheckVisibility)
 }
 
 /// The player's body comes in and goes out softly as the view moves between the eye and outside, and a body
@@ -9986,6 +9997,43 @@ mod tests {
         assert_eq!(arms_body_step(saddle, head, Some(head), Some((saddle, saddle))), 0);
         let back = Vec3::Z * 45.0;
         assert_eq!(arms_body_step(back + Vec3::Z * 40.0, head, Some(head), Some((chase, back))), 0);
+    }
+
+    /// A camera 40 units behind a rider who covers 30 a picture still sees the whole body and none of the arms: the
+    /// head is where this picture has it, not where the last one had it.
+    #[test]
+    fn a_fast_riders_body_is_faded_by_the_head_of_the_same_picture() {
+        const PACE: f32 = 30.0;
+        let mut app = App::new();
+        app.add_plugins(TransformPlugin)
+            .init_resource::<nvf_play::codemod_p2d::Phase2dBridge>()
+            .insert_resource(PlayerControl { ease_body: Some(false), ..default() })
+            .insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 120.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None });
+        let world = app.world_mut();
+        let head = world.spawn(Transform::default()).id();
+        let first = world.spawn(Transform::default()).id();
+        let camera = world.spawn((nvf_play::PlayerCamera, Transform::from_xyz(0.0, 0.0, 40.0))).id();
+        let mesh = |world: &mut World| world.spawn((Seen::layer(true), crate::fade::drawn(8))).id();
+        let (body, arms) = (mesh(world), mesh(world));
+        let mut state = PlayerBody::for_extra_camera_test(head, first, true);
+        state.crossing = Some(Crossing { out: false, held: None });
+        let rigs = state.body.as_mut().unwrap();
+        rigs.third.head = Some(0);
+        rigs.third.drawn.push(Drawn { entity: body, head: false, arm: false });
+        rigs.first.as_mut().unwrap().drawn.push(Drawn { entity: arms, head: false, arm: true });
+        app.insert_resource(state)
+            .add_systems(Update, move |mut places: Query<&mut Transform>| {
+                for entity in [head, camera] {
+                    places.get_mut(entity).unwrap().translation.z -= PACE;
+                }
+            })
+            .add_systems(PostUpdate, fade_own_body_systems());
+        for picture in 0..4 {
+            app.update();
+            let step = |entity| app.world().get::<bevy::camera::visibility::VisibilityRange>(entity).cloned();
+            assert!(step(body) == Some(crate::fade::drawn(crate::fade::STEPS)), "the body in picture {picture}");
+            assert!(step(arms) == Some(crate::fade::drawn(0)), "the arms in picture {picture}");
+        }
     }
 
     #[test]
