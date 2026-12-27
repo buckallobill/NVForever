@@ -333,6 +333,29 @@ fn bridge_app() -> App {
 }
 
 #[test]
+fn only_the_authoritative_throw_makes_a_shared_loose_weapon() {
+    use crate::coop_downed::CoopSeat;
+    for (host, guest, by, shared) in [
+        (true, false, NPC_REF, true),
+        (true, false, FormId::PLAYER_REF, true),
+        (false, true, FormId::PLAYER_REF, true),
+        (false, true, NPC_REF, false),
+        (false, false, FormId::PLAYER_REF, false),
+    ] {
+        let mut app = bridge_app();
+        app.insert_resource(CoopSeat { host, guest }).init_resource::<crate::thrown::ThrownStats>().add_systems(Update, crate::thrown::land);
+        app.world_mut().resource_mut::<Combat>().landed.push(LandedThrow {
+            weapon: WEAP_PISTOL, proj: PROJ_BULLET, point: [20.0; 3], normal: None,
+            dir: [1.0, 0.0, 0.0], struck: None, by,
+        });
+        app.update();
+        let sim = app.world().resource::<SimState>();
+        let drops: Vec<_> = sim.world.created().filter(|(_, s)| s.base == WEAP_PISTOL).map(|(_, s)| s.player_drop).collect();
+        assert_eq!(drops, [shared]);
+    }
+}
+
+#[test]
 fn set_weapon_sound_drives_player_equip_unequip_idle_fire_dry_fire_and_block() {
     let mut app = bridge_app();
 

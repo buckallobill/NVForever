@@ -242,10 +242,8 @@ pub struct RefState {
     /// there picks this reference up ([`World::dropped_beside`]).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub dropped_by: Option<FormId>,
-    /// A created item reference the player dropped (by hand, a script's drop, a weapon
-    /// lost from the player's hand), or a co-op host's NPC dropped as it died
-    /// ([`World::drop_death_weapon`]): in co-op every player sees it and any one can take
-    /// it [design]. Saved with the reference.
+    /// A shared loose item, including the player's own drops and inventory drops
+    /// in the host's world. Any player can take it once [design]. Saved with the reference.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub player_drop: bool,
     /// A reference created at run time ([`World::place`]): the cell and position it was
@@ -848,6 +846,9 @@ pub struct World<'a> {
     non_actor_created: std::collections::BTreeSet<FormId>,
     next_dynamic: u32,
     rng: ChaCha8Rng,
+    /// The co-op host shares inventory drops even before the first guest joins.
+    /// Session state only. A guest marks only its own player's drops here.
+    pub share_inventory_drops: bool,
     /// Co-op replication: the references whose state was reached for writing
     /// ([`World::get`], a reference made or taken away) since the host last took them
     /// ([`World::take_touched`]). `None`, the default and always in single player:
@@ -915,6 +916,7 @@ impl<'a> World<'a> {
             non_actor_created: std::collections::BTreeSet::new(),
             next_dynamic: FormId::FIRST_DYNAMIC.0,
             rng: ChaCha8Rng::seed_from_u64(cfg.seed),
+            share_inventory_drops: false,
             touched: None,
         }
     }
@@ -2113,7 +2115,7 @@ impl<'a> World<'a> {
                     scale: None,
                     equip_locks: BTreeMap::new(),
                     dropped_by: None,
-                    player_drop: from == FormId::PLAYER_REF,
+                    player_drop: from == FormId::PLAYER_REF || self.share_inventory_drops,
                     made_at: None,
                     made_rot: None,
                     shot: false,

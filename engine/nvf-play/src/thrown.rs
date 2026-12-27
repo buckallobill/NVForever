@@ -72,7 +72,7 @@ pub fn landing_point(point: V3, normal: Option<V3>) -> V3 {
 }
 
 /// Put down (or give to the actor struck) the thrown weapons that landed (module notes).
-pub(crate) fn land(mut c: ResMut<Combat>, mut sim: ResMut<SimState>, mut stats: ResMut<ThrownStats>, mut changed: MessageWriter<RefChanged>) {
+pub(crate) fn land(mut c: ResMut<Combat>, mut sim: ResMut<SimState>, mut stats: ResMut<ThrownStats>, mut changed: MessageWriter<RefChanged>, seat: Option<Res<crate::coop_downed::CoopSeat>>) {
     for l in c.take_landed() {
         let name = sim.forms.get(l.weapon).and_then(|b| b.edid.clone()).unwrap_or_else(|| l.weapon.to_string());
         if let Some(actor) = l.struck {
@@ -89,6 +89,11 @@ pub(crate) fn land(mut c: ResMut<Combat>, mut sim: ResMut<SimState>, mut stats: 
         let at = landing_point(l.point, l.normal);
         match sim.world.place(l.weapon, cell, at, [0.0, 0.0, heading(l.dir)], 1) {
             Ok(id) => {
+                if seat.as_deref().is_some_and(|s| s.host || (s.guest && l.by == FormId::PLAYER_REF)) {
+                    if let Ok(state) = sim.world.get(id) {
+                        state.player_drop = true;
+                    }
+                }
                 stats.landed += 1;
                 changed.write(RefChanged::new(id.0));
                 info!("thrown: {name} ({}) thrown by {} landed at ({:.0}, {:.0}, {:.0}) as reference {id}, to be picked up", l.proj, l.by, at[0], at[1], at[2]);

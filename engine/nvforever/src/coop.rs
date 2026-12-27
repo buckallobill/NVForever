@@ -3762,6 +3762,9 @@ fn stand_ins(
 ) {
     let coop = &mut *coop;
     let host = coop.link.as_ref().is_some_and(|l| l.is_host());
+    if let Some(sim) = sim.as_deref_mut() {
+        sim.world.share_inventory_drops = host;
+    }
     // This game's seat, for what only the host's world makes (`nvf_play::combat`'s death drops).
     if let Some(seat) = seat.as_deref_mut() {
         let want = nvf_play::coop_downed::CoopSeat { host, guest: coop.link.as_ref().is_some_and(|l| !l.is_host()) };
@@ -6838,7 +6841,7 @@ mod tests {
         assert_eq!(coop.joining, Joining::Failed("That is not a lobby code: check it with the host.".into()));
     }
 
-    struct NoTransport;
+    pub(super) struct NoTransport;
     impl nvf_coop::seam::Transport for NoTransport {
         fn send_to(&self, bytes: &[u8], _to: std::net::SocketAddr) -> std::io::Result<usize> {
             Ok(bytes.len())
