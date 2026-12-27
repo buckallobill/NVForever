@@ -27,7 +27,7 @@ use nvf_assets::anim_play::BoundClip;
 use nvf_assets::model::ModelCtx;
 use nvf_coop::net::{vehicle_occupant_kind, VehicleSeatSync, MAX_VEHICLE_SEATS};
 use nvf_play::codemod_p2a::fnv_codemod::owned_handles::HandleToken;
-use nvf_play::codemod_p2a::fnv_codemod::phase2d::{SeatExit, SeatRole, VehicleControls};
+use nvf_play::codemod_p2a::fnv_codemod::phase2d::{SeatAnchor, SeatExit, SeatPart, SeatRole, VehicleControls};
 use nvf_play::codemod_p2d::{
     find_safe_dismount_spot, find_seat_exit_spot, place_dismounted_player, GuestSeatRequest, Phase2dBridge,
 };
@@ -89,6 +89,15 @@ const BOARD_REACH_U: f32 = 145.0;
 const WALK_ROUND_FOR: f32 = 12.0;
 /// [design] How far from the bodywork it goes round.
 const WALK_ROUND_CLEAR: f32 = 90.0;
+/// [design] How near the place a drawn way in starts from: its feet stay where they stood while the
+/// hands and head go to the vehicle, so from a step farther away the body is pulled flat.
+const STEP_IN_REACH: f32 = 40.0;
+/// [design] A body this near a seat, across the ground, is on it and not beside the vehicle.
+const ON_SEAT: f32 = 35.0;
+/// The farthest behind (seconds) a guest draws one of the host's NPCs.
+const DRAWN_BEHIND_MAX: f32 = 0.6;
+/// [design] Seconds a guest waits for the place an NPC got out to, once the host says it left.
+const LEFT_SEAT_WAIT: f32 = 0.25;
 const FOLLOW_STOP_DIST_U: f32 = 240.0;
 /// [design] Between two companions who run after a vehicle side by side: room for a super mutant.
 const FOLLOW_LANE_U: f32 = 120.0;
@@ -548,6 +557,28 @@ impl LiveVehicleInfo {
         self.motions.contains_key(&(seat as u8, true))
     }
 
+    /// Where somebody at `pos` goes to get into `seat`: where a mod's way in has the hips first, if
+    /// that is beside the vehicle, else the seat's door.
+    fn boards_from(&self, seat: usize, pos: [f32; 3]) -> [f32; 3] {
+        let origin = Vec3::from_array(self.pos_game);
+        let half = self.half_extents;
+        let first = self.motions.get(&(seat as u8, true)).and_then(|m| {
+            m.keys.iter().filter(|k| k.part == SeatPart::Hips).min_by(|a, b| a.time.total_cmp(&b.time))
+        }).filter(|k| k.anchor == SeatAnchor::Vehicle);
+        let door = self.seats.get(seat).map_or(self.pos_game, |s| s.door_world_game);
+        let Some(key) = first else { return door };
+        let mut at = Vec3::from_array(key.pos);
+        if matches!(self.kind, LiveVehicleRef::Bike(_)) {
+            // Its way in is mirrored for whoever comes from the other side.
+            let side = (self.frame.inverse() * (Vec3::from_array(pos) - origin)).x;
+            at.x = at.x.abs().max(half.x + STEP_IN_REACH * 0.5).copysign(side);
+        } else if at.x.abs() < half.x && at.y.abs() < half.y {
+            return door;
+        }
+        let place = origin + self.frame * at;
+        [place.x, place.y, pos[2]]
+    }
+
     /// How long a body that got out of `seat` to `feet` is drawn on the way a mod gave it there.
     fn way_out_seconds(&self, seat: usize, feet: [f32; 3]) -> Option<f32> {
         let at = self.frame.inverse() * (Vec3::from_array(feet) - Vec3::from_array(self.pos_game));
@@ -565,7 +596,15 @@ impl LiveVehicleInfo {
         let (at, to) = (local(pos), local(door));
         let half = self.half_extents;
         let side = if to.x < 0.0 { -1.0 } else { 1.0 };
-        if at.x * side >= half.x || (at - to).truncate().length() <= BOARD_REACH_U {
+        let world = |x: f32, y: f32| (origin + self.frame * Vec3::new(x, y, to.z)).to_array();
+        if to.x.abs() < half.x && to.y.abs() >= half.y {
+            // The way in is at an end: out to the side first when at the other end, then along it.
+            let beside = (half.x + WALK_ROUND_CLEAR).copysign(at.x);
+            return if at.y * to.y.signum() >= half.y { door }
+                else if at.x.abs() < half.x { world(beside, at.y) }
+                else { world(beside, (half.y + WALK_ROUND_CLEAR).copysign(to.y)) };
+        }
+        if at.x * side >= half.x {
             return door;
         }
         let end = (half.y + WALK_ROUND_CLEAR).copysign(at.y);
@@ -575,8 +614,35 @@ impl LiveVehicleInfo {
         } else {
             to.x
         };
-        (origin + self.frame * Vec3::new(x, end, to.z)).to_array()
+        world(x, end)
     }
+}
+
+/// One of the host's NPCs as a guest has heard it and draws it, a little behind.
+pub(crate) struct NpcSeen {
+    /// The time it is drawn at.
+    pub drawn_at: f32,
+    /// When each of its last states was, and where it stood.
+    pub states: Vec<(f32, [f32; 3])>,
+    /// Dead or knocked down.
+    pub down: bool,
+}
+
+impl NpcSeen {
+    /// When it last stood somewhere else than on the seat at `mark`, up to `heard`: it got in from there.
+    fn stood_until(&self, heard: f32, mark: Option<[f32; 3]>) -> Option<f32> {
+        self.states.iter().rev().find(|(at, feet)| *at <= heard && !on_seat(*feet, mark)).map(|(at, _)| *at)
+    }
+
+    /// Whether it is drawn on the seat at `mark` now.
+    fn drawn_on(&self, mark: Option<[f32; 3]>) -> bool {
+        self.states.iter().rev().find(|(at, _)| *at <= self.drawn_at).or(self.states.first())
+            .is_some_and(|(_, feet)| on_seat(*feet, mark))
+    }
+}
+
+fn on_seat(feet: [f32; 3], mark: Option<[f32; 3]>) -> bool {
+    mark.is_some_and(|m| (feet[0] - m[0]).hypot(feet[1] - m[1]) < ON_SEAT)
 }
 
 /// Host only: an NPC that got out, kept where it was put while the way there is drawn.
@@ -610,6 +676,12 @@ pub struct VehiclePassengersState {
     /// Authoritative seat table `(vehicle_id, seat_index) -> occupant`.
     /// On solo/host this is owned locally; on a guest this mirrors the host's snapshot.
     seats: BTreeMap<(u32, usize), VehicleOccupant>,
+    /// Guest only: where each seat is drawn.
+    seat_marks: BTreeMap<(u32, usize), [f32; 3]>,
+    /// Guest only: NPCs the host has in a seat, or out of one, who are not drawn there yet, and when
+    /// this game heard of it ([`Self::guest_show_host_seats`]).
+    boarding: BTreeMap<u32, f32>,
+    leaving: BTreeMap<u32, f32>,
     /// Active companion state machines keyed by companion FormID (solo & host only).
     companions: BTreeMap<u32, TrackedCompanion>,
     /// NPCs on their way out of a seat ([`SteppingOut`]).
@@ -978,6 +1050,33 @@ impl VehiclePassengersState {
         }
     }
 
+    /// [`Self::guest_apply_host_seats`] with the host's NPCs as they are drawn here, by `seen`. An NPC is
+    /// drawn behind its newest state, so a seat taken as soon as it is heard finds it still running up
+    /// to the vehicle: it takes its seat where the host had it do so, and leaves it once it is drawn
+    /// where it got out.
+    pub(crate) fn guest_show_host_seats(&mut self, entries: &[VehicleSeatSync], now: f32, seen: impl Fn(u32) -> Option<NpcSeen>) {
+        let shown: BTreeMap<u32, (u32, usize)> = self.npc_seats().into_iter().map(|(seat, npc)| (npc, seat)).collect();
+        self.guest_apply_host_seats(entries);
+        let told: BTreeMap<u32, (u32, usize)> = self.npc_seats().into_iter().map(|(seat, npc)| (npc, seat)).collect();
+        self.boarding.retain(|npc, _| told.contains_key(npc) && !shown.contains_key(npc));
+        self.leaving.retain(|npc, _| shown.contains_key(npc) && !told.contains_key(npc));
+        for (npc, seat) in &told {
+            if shown.contains_key(npc) { continue }
+            let heard = *self.boarding.entry(*npc).or_insert(now);
+            let mark = self.seat_marks.get(seat).copied();
+            let waits = seen(*npc).is_some_and(|s| !s.down && s.stood_until(heard, mark).is_some_and(|at| s.drawn_at < at));
+            if waits { self.seats.remove(seat); }
+        }
+        for (npc, seat) in &shown {
+            if told.contains_key(npc) { continue }
+            let heard = *self.leaving.entry(*npc).or_insert(now);
+            let mark = self.seat_marks.get(seat).copied();
+            let waits = now - heard < LEFT_SEAT_WAIT + DRAWN_BEHIND_MAX && !self.motion.flung.contains_key(seat)
+                && seen(*npc).is_some_and(|s| !s.down && s.drawn_at < heard + LEFT_SEAT_WAIT && s.drawn_on(mark));
+            if waits { self.seats.entry(*seat).or_insert(VehicleOccupant::Npc(*npc)); }
+        }
+    }
+
     /// The host is behind a loading screen or somewhere else. A friend its table still seats stays
     /// seated, to be taken after the vehicle through a door; one on foot has no seats to draw there.
     pub fn guest_apply_away_host_seats(&mut self, entries: &[VehicleSeatSync]) {
@@ -991,6 +1090,8 @@ impl VehiclePassengersState {
     /// Losing sight of the host clears the mirror but cannot acknowledge a Leave.
     pub(crate) fn guest_no_host_snapshot(&mut self) {
         self.seats.clear();
+        self.boarding.clear();
+        self.leaving.clear();
     }
 
     fn enter_requested(&mut self, vehicle_id: u32) {
@@ -1818,6 +1919,11 @@ pub fn drive_passengers(
     state.camera_seat = seen
         .zip(seat_point(boarded, &vehicles))
         .filter(|_| is_guest && state.guest_local_seat == boarded);
+    state.seat_marks.clear();
+    if is_guest {
+        state.seat_marks.extend(vehicles.iter()
+            .flat_map(|v| v.seats.iter().map(|s| ((v.vehicle_id, s.index), s.seat_world_game))));
+    }
 
     // 2. Solo & host: track player driver seats and run companion boarding + follow-on-foot.
     if !is_guest {
@@ -3297,10 +3403,11 @@ fn drive_companions(
                 let Some(seat_info) = v.seats.get(sidx) else {
                     continue;
                 };
-                let door = seat_info.door_world_game;
-                let dist_to_door = (Vec3::from_array(*pos) - Vec3::from_array(door)).length();
-                // Getting in is drawn from beside the door, so from the other side they walk round to it.
+                // Getting in is drawn from beside the door, so they walk up to it, round the vehicle if need be.
                 let by_the_door = v.shows_way_in(sidx) && v.speed_kmh <= 4.0 && *waited < WALK_ROUND_FOR;
+                let door = if by_the_door { v.boards_from(sidx, *pos) } else { seat_info.door_world_game };
+                let to_door = Vec3::from_array(*pos) - Vec3::from_array(door);
+                let dist_to_door = to_door.length();
                 let target = if by_the_door { v.way_round(*pos, door) } else { door };
                 let dist_to_seat =
                     (Vec3::from_array(*pos) - Vec3::from_array(seat_info.seat_world_game)).length();
@@ -3318,7 +3425,9 @@ fn drive_companions(
                     *pos = [target_pos[0], target_pos[1], gz];
                 }
 
-                if dist_to_door <= BOARD_REACH_U || !by_the_door && dist_to_seat <= BOARD_REACH_U {
+                let there = if by_the_door { to_door.truncate().length() <= STEP_IN_REACH }
+                    else { dist_to_door <= BOARD_REACH_U || dist_to_seat <= BOARD_REACH_U };
+                if there {
                     // Mount in vehicle physics/state now so collision turns off and seat is locked.
                     let mounted = match v.kind {
                         LiveVehicleRef::Car(tok) => world_p
@@ -4572,9 +4681,50 @@ mod tests {
                     let p = turn.inverse() * (Vec3::from_array(at) - origin);
                     assert!(p.x.abs() > 60.0 || p.y.abs() > 160.0, "through the car at {p} from {start:?}");
                 }
-                assert!(Vec3::from_array(at).distance(Vec3::from_array(door)) < BOARD_REACH_U, "{start:?}");
+                assert!(Vec3::from_array(at).distance(Vec3::from_array(door)) < STEP_IN_REACH, "{start:?}");
             }
         }
+        // A way in at the front.
+        for start in [(200.0, 0.0), (0.0, -300.0), (-90.0, 60.0), (20.0, 330.0)] {
+            let (door, mut at) = (world(20.0, 200.0), world(start.0, start.1));
+            for _ in 0..500 {
+                (at, ..) = step_toward_target(at, car.way_round(at, door), 200.0, 20.0, 0.016, None);
+                let p = turn.inverse() * (Vec3::from_array(at) - origin);
+                assert!(p.x.abs() > 59.9 || p.y.abs() > 159.9, "through the car at {p} from {start:?}");
+            }
+            assert!(Vec3::from_array(at).distance(Vec3::from_array(door)) < STEP_IN_REACH, "{start:?}");
+        }
+    }
+
+    /// The feet stay where they stood at first, so a companion walks to where the mod has the hips first.
+    #[test]
+    fn a_companion_gets_in_from_where_the_way_in_starts() {
+        use nvf_play::codemod_p2a::fnv_codemod::phase2d::{SeatKey, SeatMotion};
+        let origin = Vec3::new(900.0, -400.0, 50.0);
+        let key = |time, anchor, pos| SeatKey { part: SeatPart::Hips, time, anchor, pos, lift: 0.0 };
+        let vehicle = |kind, keys| LiveVehicleInfo {
+            vehicle_id: 7, kind, label: String::new(),
+            half_extents: Vec3::new(60.0, 160.0, 50.0), pos_game: origin.to_array(), rot_game: Quat::IDENTITY.to_array(),
+            frame: Quat::IDENTITY, fwd_game: Vec3::Y, up_game: Vec3::Z, heading: 0.0, speed_kmh: 0.0, velocity: [0.0; 3],
+            motions: Arc::new(BTreeMap::from([((0, true), Arc::new(SeatMotion { duration: 2.0, keys }))])),
+            exits: Default::default(), moves: Default::default(),
+            seats: vec![LiveSeatInfo {
+                index: 0, role: SeatRole::Passenger, occupant: None, seat_world_game: origin.to_array(),
+                door_world_game: [990.0, -400.0, 50.0], exit_offset: [0.0; 3], facing: None, grips: None,
+            }],
+        };
+        let car = LiveVehicleRef::Car(HandleToken::new(1).unwrap());
+        let from = [700.0, -300.0, 52.0];
+        let beside = vehicle(car, vec![key(1.0, SeatAnchor::Vehicle, [20.0, 0.0, 40.0]), key(0.3, SeatAnchor::Vehicle, [85.0, 30.0, 60.0])]);
+        assert_eq!(beside.boards_from(0, from), [985.0, -370.0, 52.0]);
+        // Hips that are first told inside the car, or from where the body stands: the door.
+        for keys in [vec![key(1.0, SeatAnchor::Vehicle, [20.0, 0.0, 40.0])], vec![key(0.3, SeatAnchor::Standing, [0.0; 3])], Vec::new()] {
+            assert_eq!(vehicle(car, keys).boards_from(0, from), [990.0, -400.0, 50.0]);
+        }
+        // A bike is mounted from the side they come from.
+        let bike = vehicle(LiveVehicleRef::Bike(Entity::PLACEHOLDER), vec![key(0.3, SeatAnchor::Vehicle, [-85.0, 0.0, 60.0])]);
+        assert_eq!(bike.boards_from(0, from)[0], 815.0);
+        assert_eq!(bike.boards_from(0, [1100.0, -300.0, 52.0])[0], 985.0);
     }
 
     #[test]

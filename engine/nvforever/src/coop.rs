@@ -1198,6 +1198,16 @@ impl NpcTrack {
 }
 
 impl Coop {
+    /// The host's NPC `r` as this guest has heard it, for the seat it takes or leaves.
+    fn npc_seen(&self, r: u32, now: f32) -> Option<crate::vehicle_passengers::NpcSeen> {
+        let t = self.npcs.get(&r)?;
+        Some(crate::vehicle_passengers::NpcSeen {
+            drawn_at: now - t.delay,
+            states: t.samples.iter().map(|(at, s)| (*at, s.feet)).collect(),
+            down: t.samples.back().is_some_and(|(_, s)| s.has(npc_flag::DEAD) || s.has(npc_flag::KNOCKED)),
+        })
+    }
+
     /// The reference player `id`'s puppet is drawn with on this screen (its actor's on
     /// the host, else [`PUPPET_REF`] + its id), for `match_end.rs`.
     pub(crate) fn puppet_reference(&self, id: u8) -> u32 {
@@ -5919,7 +5929,8 @@ fn peer_lights<const MODDED: bool>(
                 .map(|(&id, _)| id).collect());
             if !is_host {
                 if let Some(host) = host_vehicle_state() {
-                    vp.guest_apply_host_seats(host.vehicle_seats());
+                    let now = time.elapsed_secs();
+                    vp.guest_show_host_seats(host.vehicle_seats(), now, |npc| coop.npc_seen(npc, now));
                 } else if MODDED {
                     let away = coop.peers.get(&0).filter(|p| !p.lost).and_then(|p| p.samples.back());
                     if let Some((_, state)) = away {

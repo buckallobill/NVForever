@@ -633,7 +633,9 @@ pub(crate) fn draw(
         if let (true, VehicleOccupant::Npc(_), Some(key)) = (before.is_none(), who, seat) {
             let sat_down = seated.get(root).is_ok_and(|s| s.elapsed <= 0.0) && keyed_for(key, true).is_some();
             before = sat_down.then(|| last_drawn(&pose, hip, &parents, &globals)).flatten()
-                .filter(|stood| stood.hip.distance(pose.hip) < IN_REACH)
+                .filter(|stood| stood.hip.distance(pose.hip) < IN_REACH
+                    // Already on it: heard of only now, with a friend who joins or a save.
+                    && stood.hip.truncate().distance(pose.hip.truncate()) > ON_SEAT)
                 .map(|stood| Rider { pose: stood, seat: None, hp, impact, travel: None, moves });
         }
         if let Some(old) = before {
@@ -896,6 +898,112 @@ mod tests {
             }
             assert!(world.resource::<History>().riders.is_empty(), "nobody is followed on foot");
         }
+    }
+
+    /// A friend's screen: the host's NPC runs up, gets in and out again. It is drawn a little behind, and
+    /// the word of the seat comes before or after its first state in it. It is never put anywhere.
+    #[test]
+    fn a_guest_sees_an_npc_get_in_and_out_as_the_host_does() {
+        use crate::vehicle_passengers::NpcSeen;
+        use bevy::ecs::system::RunSystemOnce;
+        use nvf_coop::net::{vehicle_occupant_kind, VehicleSeatSync};
+        const BEHIND: f32 = 0.2;
+        const FRAME: f32 = 0.01;
+        let (stood, sat) = (Vec3::new(-110.0, 0.0, 60.0), Vec3::new(-25.0, 0.0, 60.0));
+        let entry = VehicleSeatSync { vehicle_id: 7, seat_index: 1, occupant_kind: vehicle_occupant_kind::NPC, occupant_id: 0x200 };
+        // Where the host has it: a run to the door, two seconds in the seat, then beside the door again.
+        let host = |t: f32| if t < 1.0 { stood - Vec3::X * 300.0 * (1.0 - t) } else if t < 3.0 { sat } else { stood };
+        for word in [-0.03_f32, 0.0, 0.03, 0.06] {
+            let mut world = World::new();
+            world.init_resource::<Time>();
+            world.init_resource::<History>();
+            let car = world.spawn((Transform::IDENTITY, Routes(BTreeMap::from([(1, Route::KEYED)])))).id();
+            let start = host(0.0);
+            let root = world.spawn((Transform::from_translation(start), GlobalTransform::from_translation(start))).id();
+            let pelvis = world.spawn((Transform::IDENTITY, GlobalTransform::from_translation(start), ChildOf(root))).id();
+            let skel = Arc::new(nvf_assets::actor::PreparedSkeleton {
+                by_name: std::collections::HashMap::from([("Bip01 Pelvis".to_string(), 1)]),
+                ..Default::default()
+            });
+            world.entity_mut(root).insert(ActorRig { reference: 0x200, base: 0, body: 0, skeleton: String::new(), skel, nodes: vec![root, pelvis], base_scale: 1.0 });
+            let mut state = VehiclePassengersState::default();
+            state.set_coop_role::<true>(true, false, 1);
+            state.seat_marks.insert((7, 1), sat.to_array());
+            state.motion.vehicles.insert(7, Vehicle { root: car, origin: Vec3::ZERO, frame: Quat::IDENTITY, speed: 0.0, ride: false });
+            for entering in [true, false] {
+                state.motion.keyed.insert(((7, 1), entering), Arc::new(SeatMotion { duration: 1.0, keys: Vec::new() }));
+            }
+            world.insert_resource(state);
+            let mut states: Vec<(f32, [f32; 3])> = Vec::new();
+            let (mut last, mut got_in, mut got_out) = (start, None, None);
+            for i in 0..500 {
+                let now = i as f32 * FRAME;
+                if i % 5 == 0 { states.push((now, host(now).to_array())); }
+                let at = now - BEHIND;
+                let told = now >= 1.0 + word && now < 3.0 + word;
+                let recent = states[states.len().saturating_sub(8)..].to_vec();
+                let mut state = world.resource_mut::<VehiclePassengersState>();
+                state.guest_show_host_seats(if told { std::slice::from_ref(&entry) } else { &[] }, now,
+                    |_| Some(NpcSeen { drawn_at: at, states: recent.clone(), down: false }));
+                let seated = !state.npc_seats().is_empty();
+                // As `NpcTrack::pose` has it: walked between two states, put there where they are far apart.
+                let foot = match states.iter().position(|(t, _)| *t > at) {
+                    None | Some(0) => start,
+                    Some(k) => {
+                        let ((ta, a), (tb, b)) = (states[k - 1], states[k]);
+                        let (a, b) = (Vec3::from_array(a), Vec3::from_array(b));
+                        if a.distance(b) > 64.0 { a } else { a.lerp(b, (at - ta) / (tb - ta)) }
+                    }
+                };
+                if seated && got_in.is_none() { got_in = Some(last); }
+                if !seated && got_in.is_some() && got_out.is_none() { got_out = Some(foot); }
+                let sits = world.get::<VehicleSeatedPose>(root).is_some();
+                if seated && !sits {
+                    world.entity_mut(root).insert(VehicleSeatedPose {
+                        clip: None, elapsed: 0.0, bip01_z: 0.0, marker: sat, frame: Quat::IDENTITY, grips: None,
+                    });
+                } else if seated {
+                    world.get_mut::<VehicleSeatedPose>(root).unwrap().elapsed += FRAME;
+                } else if sits {
+                    world.entity_mut(root).remove::<VehicleSeatedPose>();
+                }
+                world.run_system_once(restore).unwrap();
+                world.get_mut::<Transform>(root).unwrap().translation = if seated { sat } else { foot };
+                world.resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(FRAME));
+                world.run_system_once(draw).unwrap();
+                let drawn = *world.get::<Transform>(root).unwrap();
+                for e in [root, pelvis] { *world.get_mut::<GlobalTransform>(e).unwrap() = drawn.into(); }
+                assert!(drawn.translation.distance(last) < 5.0, "word {word}, at {now}: {} after {last}", drawn.translation);
+                last = drawn.translation;
+            }
+            let got_in = got_in.expect("it got in");
+            assert!(got_in.distance(stood) < 25.0, "word {word}: got in from {got_in}");
+            assert!(got_out.expect("it got out").distance(stood) < 0.01, "word {word}: left the seat for {got_out:?}");
+            assert!(last.distance(stood) < 0.01, "{last}");
+        }
+    }
+
+    /// A friend joins while it sits, or is still getting in: it is in its seat, at once.
+    #[test]
+    fn an_npc_heard_of_in_its_seat_does_not_get_in_again() {
+        use crate::vehicle_passengers::NpcSeen;
+        use nvf_coop::net::{vehicle_occupant_kind, VehicleSeatSync};
+        let entry = VehicleSeatSync { vehicle_id: 7, seat_index: 1, occupant_kind: vehicle_occupant_kind::NPC, occupant_id: 0x200 };
+        let sat = [-25.0, 0.0, 80.0];
+        let show = |seen: Option<Vec<(f32, [f32; 3])>>, down: bool| {
+            let mut state = VehiclePassengersState::default();
+            state.set_coop_role::<true>(true, false, 1);
+            state.seat_marks.insert((7, 1), sat);
+            state.guest_show_host_seats(&[entry], 5.0, |_| {
+                seen.clone().map(|states| NpcSeen { drawn_at: 4.8, states, down })
+            });
+            !state.npc_seats().is_empty()
+        };
+        assert!(show(Some(vec![(4.95, sat)]), false), "only ever heard of in its seat");
+        assert!(show(None, false), "not heard of at all");
+        assert!(show(Some(vec![(4.0, [-110.0, 0.0, 60.0])]), false), "it stood by the door for a while");
+        assert!(!show(Some(vec![(4.9, [-110.0, 0.0, 60.0]), (4.95, sat)]), false), "still drawn on its way");
+        assert!(show(Some(vec![(4.9, [-110.0, 0.0, 60.0])]), true), "a fallen one does not wait");
     }
 
     #[test]
