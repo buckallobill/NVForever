@@ -29,6 +29,7 @@ checks.
 | `ui.menus` *(0.3+)* | `balance-game` | A balance ring the player steers (`ui_menus.balance_start`) |
 | `render.material` *(0.3+)* | `surface` | Layers, wiping and marks on a mod's own rigs, meshes and vehicles |
 | `net.sync` *(0.3+)* | `coop-players` | Other players' actors and the friendly-fire setting |
+| `input.bind` *(0.2+)* | `light-input` | Take the local player's light toggle for one gameplay tick |
 | `ui.overlay` *(0.2+)* | `crosshair` | Crosshair visibility, HUD colour and the native activation prompt |
 | `game.read` *(0.1+)* | `water` | How high the water stands at a point |
 | `game.write` *(0.1+)* | `container-rules` | What the player may put into a mod's own container, and what the menu says when not |
@@ -279,6 +280,36 @@ in one go that loses. Tab or the pad's B gives up. The player's movement, view
 and attack are held while it runs. It runs on the calling machine only, one at a
 time; poll `balance_state()` for `countdown`, `running`, `won` or `lost`, and
 call `balance_stop()` when done. See `examples/codemods/balance-ring`.
+
+## Taking the light toggle (`input.bind`) [design]
+
+Call `input.take_light_toggle()` each gameplay tick while your mod handles the
+local player's light. In Rust the import is `v04::light_input::take_light_toggle()`.
+The mod decides when to call. Skipping a tick immediately leaves that tick's
+decision to another caller or to the usual scope night vision or flashlight.
+
+```lua
+if controlsLamp and input.take_light_toggle then
+    local fired, label, hold = input.take_light_toggle()
+    if fired then switchLamp() end
+    if type(label) == "string" then
+        showHint((hold and "Hold " or "") .. label .. ") Light")
+    end
+end
+```
+
+The first caller in gameplay tick dispatch order gets `true` once. Idle,
+repeated and later calls return `false`. The optional label and hold flag are
+available even while idle. The default hint is `Hold Tab) Light` or `Hold B) Light`.
+A separate Toggle Light binding supplies its own display text with `hold = false`,
+including any controller gesture. A keyboard Menu Mode hold still works alongside
+a separate key and reports the held binding when it fires. With no binding or no
+active input, both hint values can be `nil`. A permission error returns `nil, err`.
+
+Menu Mode taps still open the Pip-Boy. Native drivers keep their headlights.
+The call neither consumes the underlying key nor changes the personal light
+directly. No claim or input carries over on focus loss, death, unload or a new
+session. [documented: `light-input@0.4.0`, `engine/nvf-play/src/flashlight.rs`]
 
 ## Holding the shot and the crosshair (`input.bind`, `crosshair`)
 

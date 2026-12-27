@@ -657,6 +657,9 @@ declare input: {
     -- sound or recoil, and a trigger still pulled fires once the mod stops calling. Melee and
     -- VATS mode's shots are not held. The same as consume_control("gunfire"). Needs input.bind.
     hold_fire: () -> (boolean?, HostError?),
+    -- API 0.4, input.bind. Call each gameplay tick to take only the light decision.
+    -- Returns fired, the active binding label and whether to prefix it with "Hold".
+    take_light_toggle: () -> (boolean, string?, boolean?),
 }
 
 --- hide-head shows the local third-person body and weapon without the head or separate arms rig. The layer supplies the eye.

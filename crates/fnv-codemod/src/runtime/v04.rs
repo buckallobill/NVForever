@@ -103,7 +103,7 @@ pub(super) use wit_v04::nvforever::api0_4_0::{
     physical_rig, pose_control, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04,
     world_destruct,
     dust, rig_chains, rig_joints, ride_crash, vehicle_motion, balance_game, coop_players, item_looks, surface,
-    crosshair, water, container_rules, limp_bodies, local_rig_colliders, moving_spaces,
+    crosshair, light_input, water, container_rules, limp_bodies, local_rig_colliders, moving_spaces,
 };
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
 
@@ -1422,6 +1422,23 @@ impl limp_bodies::Host for Data {
         let owner = self.scope.owner.clone();
         self.scope.state().record_phase4a_command(&owner, Phase4aCommand::SetLimpFeel { actor, feel });
         Ok(())
+    }
+}
+
+impl light_input::Host for Data {
+    fn take_light_toggle(&mut self) -> Result<light_input::LightToggle, types::Error> {
+        use super::LightTick;
+        self.v04_claim_stage("light-input", "input.bind")?;
+        if self.light_tick == LightTick::Closed {
+            return Ok(light_input::LightToggle { fired: false, label: None, hold: None });
+        }
+        let toggle = self.phase2b_host().map(|h| h.light_toggle()).unwrap_or_default();
+        let fired = toggle.fired && self.light_tick == LightTick::Ready;
+        if fired {
+            self.light_tick = LightTick::Taken;
+        }
+        let (label, hold) = toggle.hint.unzip();
+        Ok(light_input::LightToggle { fired, label, hold })
     }
 }
 
@@ -3659,6 +3676,7 @@ mod tests {
             extensions: Default::default(),
             in_hook: false,
             in_shutdown: false,
+            light_tick: Default::default(),
             in_audio_decide: false,
             audio_hook_registered: false,
             audio_hook_categories: Default::default(),

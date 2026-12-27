@@ -3799,6 +3799,7 @@ struct Phase2bBridgeQueues {
 
 #[derive(Default)]
 struct InputSnapshotMirror {
+    light: crate::flashlight::LightFrame,
     actions: BTreeMap<String, (bool, bool, bool)>,
     axes: AxisSnapshot,
     pad: PadSnapshot,
@@ -3897,6 +3898,15 @@ impl Phase2bBridge {
         self.crosshair.store(visible, Ordering::Relaxed);
     }
 
+    /// Replace even on an idle frame. No input owner is retained between ticks.
+    pub(crate) fn replace_light_frame(
+        &self,
+        frame: crate::flashlight::LightFrame,
+    ) -> crate::flashlight::LightFrame {
+        let mut input = self.input.write().unwrap_or_else(PoisonError::into_inner);
+        std::mem::replace(&mut input.light, frame)
+    }
+
     pub fn publish_input_snapshot(
         &self,
         actions: BTreeMap<String, (bool, bool, bool)>,
@@ -3911,6 +3921,14 @@ impl Phase2bBridge {
 }
 
 impl Phase2bHost for Phase2bBridge {
+    fn light_toggle(&self) -> fnv_codemod::phase2b::LightToggle {
+        self.input.read().unwrap_or_else(PoisonError::into_inner).light.snapshot()
+    }
+
+    fn commit_light_toggle(&self, _owner: &OwnerScope) {
+        self.input.write().unwrap_or_else(PoisonError::into_inner).light.claim();
+    }
+
     fn get_velocity(&self, target: u32) -> Result<[f32; 3], String> {
         Ok(with_lent_queries(|q| q.get_velocity(target))
             .flatten()
@@ -4133,6 +4151,13 @@ impl Phase2bHost for Phase2bBridge {
     }
 
     fn apply_action(&self, action: Phase2bAction) {
+        // The bridge can outlive a host or a restore of that host. A single mod
+        // unloading leaves the current decision available to the remaining mods.
+        if matches!(&action, Phase2bAction::Scope(ScopeEvent::OwnerRetired {
+            reason: fnv_codemod::RetireReason::Restore | fnv_codemod::RetireReason::Shutdown, ..
+        })) {
+            self.replace_light_frame(Default::default());
+        }
         let mut q = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
         match action {
             Phase2bAction::Command(cmd) => match cmd {

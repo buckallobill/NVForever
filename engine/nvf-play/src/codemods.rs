@@ -1327,6 +1327,9 @@ impl Session {
         });
         if let Some(launch) = launch {
             // The bridge survives save loads. Clear local input before guest init.
+            if let Some(bridge) = &launch.phase2b {
+                bridge.replace_light_frame(Default::default());
+            }
             if let Some(bridge) = launch.phase4b_bridge() {
                 bridge.clear_radio_picks();
             }

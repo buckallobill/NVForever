@@ -100,6 +100,7 @@ mod bindings {
             "nvforever:api/balance-game@0.4.0": nvforever_codemod::v04::balance_game,
             "nvforever:api/coop-players@0.4.0": nvforever_codemod::v04::coop_players,
             "nvforever:api/item-looks@0.4.0": nvforever_codemod::v04::item_looks,
+            "nvforever:api/light-input@0.4.0": nvforever_codemod::v04::light_input,
             "nvforever:api/crosshair@0.4.0": nvforever_codemod::v04::crosshair,
             "nvforever:api/water@0.4.0": nvforever_codemod::v04::water,
             "nvforever:api/container-rules@0.4.0": nvforever_codemod::v04::container_rules,

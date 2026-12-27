@@ -150,7 +150,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v02(
         "input.bind",
         "Add controls and camera changes",
-        &["input-camera", "pad-input", "input-camera-ext", "render-ext"],
+        &["input-camera", "pad-input", "input-camera-ext", "render-ext", "light-input"],
     ),
     v02("anim.play", "Play animations", &["animations", "render-ext"]),
     v02(
@@ -451,6 +451,7 @@ const V04_GATED: &[&str] = &[
     "balance-game",
     "coop-players",
     "item-looks",
+    "light-input",
     "crosshair",
     "water",
     "container-rules",
@@ -622,7 +623,7 @@ pub(crate) fn import_any_permissions(
         "ui-menus" | "balance-game" => &["ui.menus"],
         "world-sim" => &["world.sim"],
         "events-v03" => &["events"],
-        "pad-input" => &["input.bind"],
+        "pad-input" | "light-input" => &["input.bind"],
         "player-facing" => &["physics.write"],
         "visual-share" => &["visual.bones"],
         "input-camera-ext" => &["input.bind"],
@@ -716,6 +717,13 @@ mod tests {
         }
         assert_eq!(import_rule(ApiVersion::V04, (0, 4, 0), "surface").unwrap(), ImportRule::Gated);
         assert_eq!(import_permission("surface", None), Some("render.material"));
+    }
+
+    #[test]
+    fn light_input_uses_the_existing_input_permission_only_in_v04() {
+        assert!(import_rule(ApiVersion::V031, (0, 4, 0), "light-input").is_err());
+        assert_eq!(import_rule(ApiVersion::V04, (0, 4, 0), "light-input").unwrap(), ImportRule::Gated);
+        assert_eq!(import_permission("light-input", Some("take-light-toggle")), Some("input.bind"));
     }
 
     #[test]
