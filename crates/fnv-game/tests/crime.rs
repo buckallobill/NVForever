@@ -454,6 +454,7 @@ fn guest_vehicle_theft_uses_the_guests_witnesses_and_leaves_host_karma_alone() {
     assert_eq!(g.combat_target_of(witness), Some(guest));
     assert_eq!(karma(&mut g), 0.0);
     assert_eq!(call(&mut g, GET_MINOR_CRIME_COUNT, Some(SHOPKEEPER), &[]), 0.0);
+    assert_eq!(call(&mut g, GET_MINOR_CRIME_COUNT, Some(witness.0), &[]), 0.0);
     assert!(!g.would_attack(witness, FormId::PLAYER_REF));
 }
 
