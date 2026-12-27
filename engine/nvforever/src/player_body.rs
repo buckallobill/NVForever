@@ -6257,16 +6257,16 @@ fn own_rig_step(far: Option<f32>) -> u8 {
     far.map_or(crate::fade::STEPS, |far| crate::fade::step((ARMS_BACK - far) / (ARMS_BACK - ARMS_NEAR)))
 }
 
-/// Beside a seat's first-person arms the body begins this far from its head, at least [`ARMS_CLEAR`] farther than the
-/// first-person view stands from it, and has the whole picture [`ARMS_SPAN`] units on: from 18 units behind that
-/// view the arms' cut ends hang in the picture.
-const ARMS_FROM: f32 = 12.0;
-const ARMS_CLEAR: f32 = 5.0;
-const ARMS_SPAN: f32 = 8.0;
+/// Beside a seat's first-person arms the body has the picture from this far off its head, at least [`ARMS_CLEAR`]
+/// farther than the first-person view stands from it: from 18 units behind that view the arms' cut ends hang in the
+/// picture. The two change places in one picture. Part of each, the back in front covered the arms' share of the
+/// dither too, and bare handlebars showed through it.
+const ARMS_FROM: f32 = 16.0;
+const ARMS_CLEAR: f32 = 9.0;
 /// A first-person view farther than this from the head is set well back from it.
 const VIEW_SET_BACK: f32 = 36.0;
 
-/// The body's step of a picture it shares with a seat's arms, which have the rest of [`crate::fade::STEPS`]. It is let
+/// The body's step beside a seat's arms, all of [`crate::fade::STEPS`] or none; the arms have the other. It is let
 /// in as soon as the camera is clear of its head, for the arms' cut ends show from farther back. The arguments are
 /// [`own_body_step`]'s.
 fn arms_body_step(at: Vec3, eye: Vec3, head: Option<Vec3>, ends: Option<(Vec3, Vec3)>) -> u8 {
@@ -6276,11 +6276,14 @@ fn arms_body_step(at: Vec3, eye: Vec3, head: Option<Vec3>, ends: Option<(Vec3, V
     let into = ends.filter(|&(_, to)| off(to) < near);
     // Coming into a view set well back from the head, how near that view is counts too. Not a saddle's, just behind
     // the head: counted there, the arms were still drawn 47 units behind it on the way in and not on the way out.
-    let far = into.filter(|&(_, to)| off(to) > VIEW_SET_BACK).map_or(far, |(_, to)| far.min(at.distance(to)));
-    // How far the move's first-person end stands from the head: the view it comes to, else the one it left.
-    let eyes = into.map(|(_, to)| to).or(ends.map(|(from, _)| from)).map(off).filter(|&d| d < near);
-    let from = eyes.map_or(ARMS_FROM, |d| ARMS_FROM.max(d + ARMS_CLEAR));
-    crate::fade::step((far - from) / ARMS_SPAN)
+    let set_back = into.filter(|&(_, to)| off(to) > VIEW_SET_BACK);
+    let far = set_back.map_or(far, |(_, to)| far.min(at.distance(to)));
+    // How far the move's first-person end stands from the head: the view it comes to, else the one it left. From the
+    // head as `far` is: by the eye, a rider leaning ahead of it kept half the body before a view already arrived.
+    let eyes = into.map(|(_, to)| to).or(ends.map(|(from, _)| from)).filter(|&p| off(p) < near);
+    let stands = |p: Vec3| if set_back.is_some() { off(p) } else { head.map_or(p.distance(eye), |h| p.distance(h)) };
+    let from = eyes.map_or(ARMS_FROM, |p| ARMS_FROM.max(stands(p) + ARMS_CLEAR));
+    if far > from { crate::fade::STEPS } else { 0 }
 }
 
 /// The body's step on a move through a car's window, gone by [`nvf_play::view_ease::NEAR_EYE`] from the head or the
@@ -9985,12 +9988,12 @@ mod tests {
                     let at = from.lerp(to, quintic(i as f32 / pictures as f32));
                     let body = arms_body_step(at, head, Some(head), Some((from, to)));
                     let arms = whole - body;
-                    assert!(arms + body >= whole);
+                    assert!(body == 0 || body == whole, "{rate} {out}: part of the body, {body}");
                     assert!(if out { body >= last } else { body <= last }, "{rate} {out}: {body} after {last}");
                     let far = at.distance(head);
                     assert!(far > ARMS_FROM || body == 0, "{rate} {out}: {body} at {far}");
                     // The arms are gone by the time their ends could show.
-                    assert!(far < ARMS_FROM + ARMS_SPAN || at.distance(saddle) < ARMS_FROM + ARMS_SPAN || arms == 0, "{rate} {out}: {arms} at {far}");
+                    assert!(far < 20.0 || at.distance(saddle) < 18.0 || arms == 0, "{rate} {out}: {arms} at {far}");
                     last = body;
                 }
                 assert_eq!(last, if out { whole } else { 0 }, "{rate} {out}");
@@ -10001,6 +10004,14 @@ mod tests {
         let (seat, chase) = (Vec3::new(0.0, -9.0, 10.0), Vec3::new(0.0, 40.0, 310.0));
         let short = |by: f32| arms_body_step(seat + Vec3::Z * by, head, Some(head), Some((chase, seat)));
         assert_eq!((short(18.0), short(3.0)), (whole, 0));
+        // At speed the rider leans ahead of the eye, which stays at the view (exe 0182, pictures 4725 and 4726: half
+        // the body before a camera that had all but arrived).
+        let seat = Vec3::new(0.0, -4.0, 15.5);
+        let leant = |by: f32| arms_body_step(seat + Vec3::Z * by, seat, Some(head), Some((chase, seat)));
+        assert_eq!((leant(18.0), leant(3.0), leant(0.0)), (whole, 0, 0));
+        // And out again.
+        let leaving = |by: f32| arms_body_step(seat + Vec3::Z * by, seat, Some(head), Some((seat, chase)));
+        assert_eq!((leaving(0.0), leaving(3.0), leaving(18.0)), (0, 0, whole));
         // A move that stays at the eyes, and one into a view set far back, keep the arms whole.
         assert_eq!(arms_body_step(saddle, head, Some(head), Some((saddle, saddle))), 0);
         let back = Vec3::Z * 45.0;
