@@ -1190,7 +1190,7 @@ fn throw_gore(
         // place loaded went before anyone looked: no blast, no sound, its blood only the
         // stains under it (dismemberment.md §5 "Dressing a room", #9164).
         if let Some(x) = explosion.filter(|_| !e.dressing) {
-            explosions.write(ExplosionFx { explosion: x, point: at_a, cause: None, normal: None, turn: None, look: ExplosionLook::Own, gore: true, shared: false, own: false, remote: false, stump });
+            explosions.write(ExplosionFx { explosion: x, point: at_a, cause: None, normal: None, turn: None, look: ExplosionLook::Own, gore: true, shared: false, emitter: None, own: false, remote: false, stump });
             if let Some(ex) = sfx.as_deref().and_then(|s| s.forms.explosions.get(&x)) {
                 for sound in ex.sound_1.into_iter().chain(ex.sound_2) {
                     sounds.write(PlaySound { sound, at: Some(at_a) });
