@@ -546,7 +546,8 @@ fn open(
 ) {
     // One menu a frame: the last request stands.
     let Some(asked) = requests.read().last().copied() else { return };
-    if spaces.as_deref().is_some_and(|b| b.walking_active()) {
+    // A script that opens it without the check (a bunk in the craft itself) stands above this one too.
+    if !asked.unchecked && spaces.as_deref().is_some_and(|b| b.walking_active()) {
         stats.turned_down[Refusal::InVehicle as usize] += 1;
         if let Some(c) = corner.as_deref_mut() {
             c.push(crate::script_events::Note { text: refusals.line(Refusal::InVehicle, false).into(), ..Default::default() });
