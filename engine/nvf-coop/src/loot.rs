@@ -236,21 +236,8 @@ fn changes(told: &BTreeMap<u32, i32>, now: &BTreeMap<u32, i32>) -> Vec<Move> {
     v
 }
 
-/// [design] Bound each count before paging, in either direction.
-fn steps(changes: impl IntoIterator<Item = Move>) -> Vec<Move> {
-    let mut moves = Vec::new();
-    for (base, mut d) in changes {
-        while d != 0 {
-            let step = d.clamp(-COUNT_MAX, COUNT_MAX);
-            moves.push((base, step));
-            d -= step;
-        }
-    }
-    moves
-}
-
 fn stock(reference: u32, items: &BTreeMap<u32, i32>) -> Vec<Loot> {
-    let all = steps(items.iter().map(|(&b, &n)| (b, n)));
+    let all: Vec<Move> = items.iter().map(|(&b, &n)| (b, n)).collect();
     let mut chunks: Vec<&[Move]> = all.chunks(STOCK_MAX).collect();
     if chunks.is_empty() {
         chunks.push(&[]);
@@ -260,7 +247,7 @@ fn stock(reference: u32, items: &BTreeMap<u32, i32>) -> Vec<Loot> {
 }
 
 fn deltas(reference: u32, to: &BTreeSet<u8>, moves: Vec<Move>, out: &mut Vec<Out>) {
-    for chunk in steps(moves).chunks(MOVES_MAX) {
+    for chunk in moves.chunks(MOVES_MAX) {
         for &g in to {
             out.push((g, Loot::Delta { reference, moves: chunk.to_vec() }));
         }
@@ -534,7 +521,14 @@ impl Guest {
     /// steps so large stacks are never dropped silently.
     pub fn frame(&mut self, reference: u32, copy: &BTreeMap<u32, i32>) -> Vec<Loot> {
         let Some(s) = self.seen.get_mut(&reference).filter(|s| !s.closed && !s.refused) else { return Vec::new() };
-        let moves = steps(changes(&s.copy, copy));
+        let mut moves = Vec::new();
+        for (base, mut d) in changes(&s.copy, copy) {
+            while d != 0 {
+                let step = d.clamp(-COUNT_MAX, COUNT_MAX);
+                moves.push((base, step));
+                d -= step;
+            }
+        }
         s.copy = copy.clone();
         for &(base, d) in &moves {
             let p = s.pending.entry(base).or_insert(0);
