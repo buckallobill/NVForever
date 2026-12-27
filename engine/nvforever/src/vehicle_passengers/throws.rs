@@ -674,6 +674,8 @@ mod tests {
         let wire = host.wire_seat_entries();
         let mut guest = VehiclePassengersState::default();
         guest.set_coop_role::<true>(true, false, 3);
+        // A known marker makes this a genuine off-seat sample during approach.
+        guest.seat_marks.insert((7, 1), [200., 0., 0.]);
         let behind = |_| Some(NpcSeen { drawn_at: 0.8, states: vec![(0.9, [0.; 3])], down: false });
         guest.guest_show_host_seats(&wire, 1.0, behind);
         assert!(guest.seats.is_empty());

@@ -631,6 +631,9 @@ pub(crate) struct NpcSeen {
 impl NpcSeen {
     /// When it last stood somewhere else than on the seat at `mark`, up to `heard`: it got in from there.
     fn stood_until(&self, heard: f32, mark: Option<[f32; 3]>) -> Option<f32> {
+        // Until the first vehicle collection there is no evidence of a walk up.
+        // Treating every sample as off-seat hides even a seated-only first snapshot.
+        mark?;
         self.states.iter().rev().find(|(at, feet)| *at <= heard && !on_seat(*feet, mark)).map(|(at, _)| *at)
     }
 
@@ -648,14 +651,23 @@ fn on_seat(feet: [f32; 3], mark: Option<[f32; 3]>) -> bool {
 /// Host only: an NPC that got out, kept where it was put while the way there is drawn.
 #[derive(Clone, Copy, Debug)]
 struct SteppingOut {
+    vehicle_id: u32,
     feet: [f32; 3],
     heading: f32,
     left: f32,
 }
 
+impl SteppingOut {
+    fn finished(&mut self, dt: f32, down: bool, reseated: bool, vehicles: &[LiveVehicleInfo]) -> bool {
+        self.left -= dt;
+        down || reseated || self.left <= 0.0 || !vehicles.iter().any(|v| v.vehicle_id == self.vehicle_id)
+    }
+}
+
 /// Central resource tracking companion seating/following and co-op vehicle seat sync.
 #[derive(Resource, Default)]
 pub struct VehiclePassengersState {
+    companion_world: Option<u64>,
     /// Host only: each bike as last sent, so one that still moves with nobody on it (going onto
     /// its stand, sliding after a crash) is sent as often as a ridden one.
     sent_bikes: HashMap<u32, SentBike>,
@@ -1797,12 +1809,10 @@ pub fn drive_passengers(
                 seat.seated = false;
             }
         }
-    }
-    if is_guest {
-        // The host's to keep now.
-        for (npc, _) in std::mem::take(&mut state.stepping_out) {
+        let instance = actor_p.sim.as_deref().map(|sim| sim.world.instance_id());
+        state.begin_companion_frame(instance, is_guest, |npc| {
             if let Some(res) = actor_p.residents.as_deref_mut() { res.release_pose(npc); }
-        }
+        });
     }
     if !is_guest {
         if let Some(t) = world_p.tables.as_deref_mut().filter(|t| {
@@ -3129,6 +3139,70 @@ fn sync_local_player_seat_logs(
     }
 }
 
+fn companion_driver(v: &LiveVehicleInfo) -> Option<u32> {
+    v.seats.iter().find(|s| s.role == SeatRole::Driver)?.occupant
+}
+
+impl VehiclePassengersState {
+    // The same actor and vehicle numbers can be used again after loading. Never write
+    // a previous world's exit point into the new world, or drive a guest's old walker.
+    fn begin_companion_frame(&mut self, instance: Option<u64>, guest: bool, mut release: impl FnMut(u32)) {
+        let changed = instance.is_some_and(|id| self.companion_world.replace(id).is_some_and(|old| old != id));
+        if !changed && !guest { return }
+        for &npc in self.companions.keys().chain(self.stepping_out.keys()) {
+            release(npc);
+        }
+        self.companions.clear();
+        self.stepping_out.clear();
+        self.ejected.clear();
+        if changed {
+            if !guest { self.seats.retain(|_, who| matches!(who, VehicleOccupant::Player(_))); }
+            self.boarding.clear();
+            self.leaving.clear();
+            self.motion.flung.clear();
+        }
+    }
+
+    // A reservation is only a plan. A guest can have taken the seat, or a mod
+    // can already have put the actor in a different one, since the last frame.
+    fn reconcile_companions(&mut self, vehicles: &[LiveVehicleInfo], mut release: impl FnMut(u32)) {
+        self.companions.retain(|&cid, tracked| {
+            let (vid, planned, aboard) = match tracked.stage {
+                CompanionStage::Approaching { vehicle_id, seat_index, .. } => (vehicle_id, Some(seat_index), false),
+                CompanionStage::Entering { vehicle_id, seat_index, .. }
+                | CompanionStage::Seated { vehicle_id, seat_index } => (vehicle_id, Some(seat_index), true),
+                CompanionStage::FollowOnFoot { vehicle_id, .. } => (vehicle_id, None, false),
+            };
+            let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vid) else { return true };
+            if let Some(s) = v.seats.iter().find(|s| s.occupant == Some(cid)) {
+                if !aboard || planned != Some(s.index) {
+                    tracked.stage = CompanionStage::Seated { vehicle_id: vid, seat_index: s.index };
+                }
+                return true;
+            }
+            if aboard {
+                // Round 57 owns bike throws and the ordinary exit after a refusal.
+                if matches!(v.kind, LiveVehicleRef::Bike(_)) { return true }
+                // A dismount already placed them, or they were thrown. Don't
+                // synthesize another exit or send them straight back to that door.
+                self.ejected.insert(cid, vid);
+            } else if planned.is_none_or(|i| v.seats.get(i).is_some_and(|s| s.occupant.is_none())) {
+                return true;
+            }
+            release(cid);
+            false
+        });
+    }
+}
+
+fn can_approach(vehicle_space: u32, walker: Option<fnv_nav::Space>, reference_space: u32) -> bool {
+    let space = match walker {
+        Some(fnv_nav::Space::World(id) | fnv_nav::Space::Interior(id)) => id,
+        None => reference_space,
+    };
+    space == 0 || vehicle_space == 0 || space == vehicle_space
+}
+
 fn drive_companions(
     state: &mut VehiclePassengersState,
     world_p: &mut PassengerWorldParams,
@@ -3137,6 +3211,7 @@ fn drive_companions(
     vehicles: &[LiveVehicleInfo],
     dt: f32,
 ) {
+    if vehicles.is_empty() && state.companions.is_empty() && state.ejected.is_empty() { return; }
     // Active camera pose in game space for the out-of-view catch-up teleport check.
     let (cam_pos_game, cam_fwd_game) = q
         .cameras
@@ -3159,7 +3234,7 @@ fn drive_companions(
     // Map each active driven vehicle -> its driver FormID (host player or co-op guest stand-in).
     let mut driven_vehicles: Vec<(&LiveVehicleInfo, u32)> = Vec::new();
     for v in vehicles {
-        if let Some(driver_ref) = v.seats.first().and_then(|s| s.occupant) {
+        if let Some(driver_ref) = companion_driver(v) {
             driven_vehicles.push((v, driver_ref));
         }
     }
@@ -3167,11 +3242,30 @@ fn drive_companions(
     // Collect every follower that should ride in or follow one of the currently driven vehicles.
     let mut desired_followers: BTreeMap<u32, u32> = BTreeMap::new(); // companion_id -> vehicle_id
     for &(v, driver_ref) in &driven_vehicles {
+        let space = world_p.rig_location.as_deref().map_or(0, |here| {
+            let at = match (v.kind, world_p.bridge2d.as_deref()) {
+                (LiveVehicleRef::Car(tok), Some(bridge)) => bridge.boarding_location(tok, *here),
+                _ => *here,
+            };
+            at.interior.unwrap_or(at.world)
+        });
         for follower_id in active_followers_for_driver(driver_ref, &mut actor_p.script, &mut actor_p.sim) {
+            // Keep a passenger already crossing a door with the vehicle. Foot
+            // positions in unrelated interiors/worldspaces cannot be compared.
+            if !v.seats.iter().any(|s| s.occupant == Some(follower_id)) {
+                let walker = actor_p.residents.as_deref().and_then(|r| r.walker_of(follower_id)).map(|p| p.0);
+                let reference = actor_p.sim.as_deref().map_or(0, |sim| crate::coop::space_of_ref(&sim.world, FormId(follower_id)));
+                if !can_approach(space, walker, reference) { continue }
+            }
             desired_followers.entry(follower_id).or_insert(v.vehicle_id);
         }
     }
 
+    if !state.companions.is_empty() {
+        state.reconcile_companions(vehicles, |cid| {
+            if let Some(res) = actor_p.residents.as_deref_mut() { res.release_pose(cid); }
+        });
+    }
     state.ejected.retain(|cid, vid| desired_followers.get(cid) == Some(&*vid));
     desired_followers.retain(|cid, _| !state.ejected.contains_key(cid));
 
@@ -3315,6 +3409,12 @@ fn drive_companions(
             .unwrap_or(0);
         let rig = q.rigs.iter().find(|(_, r, _)| r.reference == cid).map(|(_, r, _)| r);
         let name = actor_display_name(cid, actor_p.script.as_deref(), actor_p.actor_world.as_deref(), actor_p.sim.as_deref());
+        if let Some(s) = v.seats.iter().find(|s| s.occupant == Some(cid)) {
+            state.companions.insert(cid, TrackedCompanion {
+                name, stage: CompanionStage::Seated { vehicle_id: vid, seat_index: s.index },
+            });
+            continue;
+        }
         let anatomy = inspect_actor_anatomy(cid, base_id, actor_p.actor_world.as_deref(), actor_p.sim.as_deref(), rig);
 
         match classify_seat_eligibility(&anatomy) {
@@ -3408,11 +3508,6 @@ fn drive_companions(
                 let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vid) else {
                     continue;
                 };
-                // A mod seated them itself, there or elsewhere: they are not put anywhere else.
-                if let Some(seat) = v.seats.iter().find(|s| s.occupant == Some(cid)) {
-                    tracked.stage = CompanionStage::Seated { vehicle_id: vid, seat_index: seat.index };
-                    continue;
-                }
                 *waited += dt;
                 let Some(seat_info) = v.seats.get(sidx) else {
                     continue;
@@ -3451,7 +3546,7 @@ fn drive_companions(
                         LiveVehicleRef::Bike(root) => {
                             if let Some(ride) = world_p.ride.as_deref_mut() {
                                 // A player may have taken the seat during the approach.
-                                if ride.pillion(root) == Some(PLAYER_REF) {
+                                if ride.pillion(root).is_some() {
                                     continue;
                                 }
                                 ride.set_pillion(root, Some(cid));
@@ -3639,11 +3734,20 @@ fn keep_stepping_out(
     let now: BTreeSet<u32> = state.npc_seats().into_iter().map(|(_, npc)| npc).collect();
     for &((vehicle_id, seat), npc) in before {
         if now.contains(&npc) || state.motion.flung.contains_key(&(vehicle_id, seat)) { continue }
-        let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vehicle_id) else { continue };
         let Some((feet, heading)) = actors.sim.as_deref()
             .and_then(|s| s.world.peek(FormId(npc)).map(|r| (r.pos, r.rot[2]))) else { continue };
+        // Queued dismounts (also on removal) put the reference at the exit.
+        // Its AI walker may still be in the cab, even when no animation remains.
+        if state.companions.contains_key(&npc) || actors.script.as_deref().and_then(|s| s.rt.as_ref())
+            .is_some_and(|rt| rt.game.is_dead(FormId(npc)) || rt.game.is_out_cold(FormId(npc))) {
+            continue;
+        }
+        if let Some(res) = actors.residents.as_deref_mut() {
+            res.put_walker(FormId(npc), feet, heading);
+        }
+        let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vehicle_id) else { continue };
         if let Some(left) = v.way_out_seconds(seat, feet) {
-            state.stepping_out.insert(npc, SteppingOut { feet, heading, left });
+            state.stepping_out.insert(npc, SteppingOut { vehicle_id, feet, heading, left });
         }
     }
     let VehiclePassengersState { stepping_out, companions, .. } = state;
@@ -3654,10 +3758,12 @@ fn keep_stepping_out(
         if companions.contains_key(&npc) {
             return false; // Off to a seat again, which holds it itself.
         }
-        out.left -= dt;
-        if down || now.contains(&npc) || out.left <= 0.0 {
+        let reseated = now.contains(&npc);
+        if out.finished(dt, down, reseated, vehicles) {
             res.release_pose(npc);
-            if out.left <= 0.0 && !down { res.put_walker(FormId(npc), out.feet, out.heading); }
+            if out.left <= 0.0 && !down && !reseated && vehicles.iter().any(|v| v.vehicle_id == out.vehicle_id) {
+                res.put_walker(FormId(npc), out.feet, out.heading);
+            }
             return false;
         }
         res.hold_pose(npc, RemotePose {
@@ -4672,6 +4778,110 @@ mod tests {
         assert!(guest.has_a_seat(2));
         host.forget_rider(2, [42, 43]);
         assert!(!host.pillion_driver(7, 42));
+    }
+
+    fn passenger_vehicle(kind: LiveVehicleRef) -> LiveVehicleInfo {
+        let seat = |index, role, occupant| LiveSeatInfo {
+            index, role, occupant, seat_world_game: [0.; 3], door_world_game: [0.; 3],
+            exit_offset: [0.; 3], facing: None, grips: None,
+        };
+        LiveVehicleInfo {
+            vehicle_id: 7, kind, label: String::new(), half_extents: Vec3::ONE,
+            pos_game: [0.; 3], rot_game: Quat::IDENTITY.to_array(), frame: Quat::IDENTITY,
+            fwd_game: Vec3::Y, up_game: Vec3::Z, heading: 0., speed_kmh: 0., velocity: [0.; 3],
+            motions: Default::default(), moves: Default::default(), exits: Default::default(),
+            seats: vec![seat(0, SeatRole::Driver, Some(PLAYER_REF)), seat(1, SeatRole::Passenger, None)],
+        }
+    }
+
+    fn approaching(index: usize) -> TrackedCompanion {
+        TrackedCompanion {
+            name: String::new(),
+            stage: CompanionStage::Approaching {
+                vehicle_id: 7, seat_index: index, pos: [0.; 3], heading: 0., waited: 1.,
+            },
+        }
+    }
+
+    #[test]
+    fn a_guest_taking_a_reserved_seat_releases_only_that_approach() {
+        for kind in [LiveVehicleRef::Bike(Entity::PLACEHOLDER), LiveVehicleRef::Car(HandleToken::new(1).unwrap())] {
+            let mut v = passenger_vehicle(kind);
+            let mut state = VehiclePassengersState::default();
+            state.companions.insert(41, approaching(1));
+            if matches!(kind, LiveVehicleRef::Car(_)) {
+                let mut spare = v.seats[1].clone();
+                spare.index = 2;
+                v.seats.push(spare);
+                state.companions.insert(42, approaching(2));
+            }
+            v.seats[1].occupant = Some(99);
+            let mut released = Vec::new();
+            state.reconcile_companions(std::slice::from_ref(&v), |id| released.push(id));
+            assert_eq!(released, [41]);
+            assert!(!state.companions.contains_key(&41));
+            assert_eq!(state.companions.contains_key(&42), v.seats.len() == 3);
+            assert!(state.ejected.is_empty(), "free to choose again");
+            state.set_peer_refs(HashMap::from([(2, 99)]));
+            rebuild_authoritative_seat_table(&mut state, &[v]);
+            assert_eq!(state.seats[&(7, 1)], VehicleOccupant::Player(2));
+        }
+    }
+
+    #[test]
+    fn a_mod_dismount_ends_the_hold_even_while_the_driver_stays() {
+        let mut v = passenger_vehicle(LiveVehicleRef::Car(HandleToken::new(1).unwrap()));
+        let mut state = VehiclePassengersState::default();
+        state.companions.insert(41, approaching(1));
+        v.seats[1].occupant = Some(41);
+        state.reconcile_companions(std::slice::from_ref(&v), |_| panic!("still aboard"));
+        assert!(matches!(state.companions[&41].stage, CompanionStage::Seated { seat_index: 1, .. }));
+        v.seats[1].occupant = None;
+        state.reconcile_companions(&[v], |id| assert_eq!(id, 41));
+        assert!(state.companions.is_empty());
+        assert_eq!(state.ejected.get(&41), Some(&7));
+    }
+
+    #[test]
+    fn a_passenger_is_not_the_driver_and_a_distant_cell_is_not_the_door() {
+        use fnv_nav::Space;
+        let mut v = passenger_vehicle(LiveVehicleRef::Car(HandleToken::new(1).unwrap()));
+        v.seats[0].role = SeatRole::Passenger;
+        v.seats[1].role = SeatRole::Driver;
+        assert_eq!(companion_driver(&v), None);
+        v.seats[1].occupant = Some(99);
+        assert_eq!(companion_driver(&v), Some(99));
+        assert!(!can_approach(7, Some(Space::Interior(8)), 7));
+        assert!(!can_approach(7, None, 8));
+        assert!(can_approach(7, Some(Space::World(7)), 8));
+    }
+
+    #[test]
+    fn an_exit_cannot_hold_a_walker_after_removal_death_or_reseating() {
+        let mut out = SteppingOut { vehicle_id: 7, feet: [0.; 3], heading: 0., left: 2. };
+        let live = [passenger_vehicle(LiveVehicleRef::Car(HandleToken::new(1).unwrap()))];
+        assert!(!out.finished(0.1, false, false, &live));
+        assert!(out.finished(0.1, false, false, &[]));
+        assert!(out.finished(0.1, true, false, &live));
+        assert!(out.finished(0.1, false, true, &live));
+        assert!(out.finished(2., false, false, &live));
+    }
+
+    #[test]
+    fn joining_or_loading_forgets_the_old_walk_and_exit_without_erasing_the_host_grant() {
+        for guest in [false, true] {
+            let mut state = VehiclePassengersState::default();
+            state.begin_companion_frame(Some(1), false, |_| unreachable!());
+            state.companions.insert(41, approaching(1));
+            state.stepping_out.insert(42, SteppingOut { vehicle_id: 7, feet: [10.; 3], heading: 0., left: 2. });
+            state.put_in_seat((7, 1), VehicleOccupant::Npc(43));
+            state.begin_companion_frame(Some(1), false, |_| panic!("same world"));
+            let mut released = Vec::new();
+            state.begin_companion_frame(Some(if guest { 1 } else { 2 }), guest, |id| released.push(id));
+            assert_eq!(released, [41, 42]);
+            assert!(state.companions.is_empty() && state.stepping_out.is_empty());
+            assert_eq!(state.seats.contains_key(&(7, 1)), guest);
+        }
     }
 
     #[test]

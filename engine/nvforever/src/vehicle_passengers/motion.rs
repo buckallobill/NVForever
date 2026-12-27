@@ -983,6 +983,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_first_seat_snapshot_can_precede_the_vehicle_markers() {
+        let mut guest = VehiclePassengersState::default();
+        guest.set_coop_role::<true>(true, false, 1);
+        let entry = VehicleSeatSync {
+            vehicle_id: 7, seat_index: 1, occupant_kind: vehicle_occupant_kind::NPC, occupant_id: 0x200,
+        };
+        guest.guest_show_host_seats(&[entry], 5.0, |_| Some(NpcSeen {
+            drawn_at: 4.8, states: vec![(4.95, [-25., 0., 80.])], down: false,
+        }));
+        assert_eq!(guest.npc_seats(), [((7, 1), 0x200)]);
+        // First heard of after the host emptied the seat: no previous rider to animate.
+        let mut leaving = VehiclePassengersState::default();
+        leaving.set_coop_role::<true>(true, false, 1);
+        leaving.guest_show_host_seats(&[], 5.0, |_| panic!("no previous occupant"));
+        assert!(leaving.npc_seats().is_empty() && leaving.leaving.is_empty());
+    }
+
     /// A friend joins while it sits, or is still getting in: it is in its seat, at once.
     #[test]
     fn an_npc_heard_of_in_its_seat_does_not_get_in_again() {
