@@ -10,7 +10,7 @@ use crate::layers;
 use crate::world::{Filter, Key, Owner, PhysWorld};
 use rapier3d::math::{Pose, Rotation, Vector};
 use rapier3d::prelude::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Dedicated synthetic FormID range for vehicle physics bodies (strictly below
 /// `CODEMOD_RUNTIME_FORM_BASE = 0xFE7F_8000` and above `CODEMOD_RECIPE_FORM_END = 0xFE7F_6000`).
@@ -561,6 +561,117 @@ fn clamp_vec3(v: Vector, max_len: f32) -> Vector {
         s * (max_len / s_len)
     } else {
         v
+    }
+}
+
+/// A car's body seen from above: its middle, which ways are right and forward, and half its width and length.
+#[derive(Clone, Copy, Debug)]
+struct Outline {
+    middle: Vector,
+    right: Vector,
+    forward: Vector,
+    half: [f32; 2],
+}
+
+impl Outline {
+    /// `None` for one that does not stand on its wheels, more or less.
+    fn new(pose: &Pose, half: [f32; 2]) -> Option<Self> {
+        let up = pose.rotation * Vector::new(0.0, 0.0, 1.0);
+        let along = pose.rotation * Vector::new(0.0, 1.0, 0.0);
+        let forward = Vector::new(along.x, along.y, 0.0).try_normalize().filter(|_| up.z > UPRIGHT)?;
+        let middle = Vector::new(pose.translation.x, pose.translation.y, 0.0);
+        Some(Self { middle, right: Vector::new(forward.y, -forward.x, 0.0), forward, half })
+    }
+
+    /// The level way out of each other, from this one to `other`. `None` where they are into each other
+    /// by more than half a car's width: there one is on top of the other, not beside it.
+    fn way_out(&self, other: &Self) -> Option<Vector> {
+        let between = other.middle - self.middle;
+        let reach = |o: &Self, axis: Vector| o.half[0] * o.right.dot(axis).abs() + o.half[1] * o.forward.dot(axis).abs();
+        let (into, axis) = [self.right, self.forward, other.right, other.forward].into_iter()
+            .map(|axis| (reach(self, axis) + reach(other, axis) - between.dot(axis).abs(), axis))
+            .min_by(|a, b| a.0.total_cmp(&b.0))?;
+        (into <= self.half[0].min(other.half[0]))
+            .then(|| if between.dot(axis) < 0.0 { -axis } else { axis })
+    }
+}
+
+/// Turns the contacts of two cars that ran into each other level. Their bodies are flat boxes, so where one
+/// was a little higher (a slope, a bump, a nose dipping under the brakes) the solver's shortest way out was
+/// up: the one rode over the other.
+pub(crate) struct Meeting<'a> {
+    pub vehicles: &'a BTreeMap<u32, VehicleBody>,
+    pub k: f32,
+}
+
+impl Meeting<'_> {
+    fn outline(&self, c: &ContactModificationContext, handle: ColliderHandle) -> Option<Outline> {
+        let collider = c.colliders.get(handle)?;
+        let Some(Owner::Ref { form_id, .. }) = Owner::decode(collider.user_data) else { return None };
+        let v = self.vehicles.get(&form_id).filter(|v| v.collider == handle && v.meets_cars())?;
+        Outline::new(collider.position(), [v.spec.half_extents[0] * self.k, v.spec.half_extents[1] * self.k])
+    }
+
+    pub(crate) fn keep_level(&self, c: &mut ContactModificationContext) {
+        let (Some(a), Some(b)) = (self.outline(c, c.collider1), self.outline(c, c.collider2)) else { return };
+        let Some(out) = a.way_out(&b) else { return };
+        let velocity = |body: Option<RigidBodyHandle>| body.and_then(|h| c.bodies.get(h)).map_or(Vector::ZERO, |b| b.linvel());
+        let closing = velocity(c.rigid_body1) - velocity(c.rigid_body2);
+        let Some(contact) = c.rigid_mut() else { return };
+        // How they came together counts for as long as they touch: one that came down on the other stays on it.
+        if *contact.user_data == CAME_UNKNOWN {
+            *contact.user_data = if closing.dot(out) >= closing.z.abs() { CAME_LEVEL } else { CAME_DOWN };
+        }
+        if *contact.user_data == CAME_LEVEL {
+            *contact.normal = leveled(*contact.normal, out);
+        }
+    }
+}
+
+/// `normal` as it is while it is near level, else its level part, or `out` where it has next to none.
+fn leveled(normal: Vector, out: Vector) -> Vector {
+    if normal.z.abs() <= NEAR_LEVEL {
+        return normal;
+    }
+    let level = Vector::new(normal.x, normal.y, 0.0);
+    if level.length() < 0.7 { out } else { level.normalize() }
+}
+
+const CAME_UNKNOWN: u32 = 0;
+const CAME_LEVEL: u32 = 1;
+const CAME_DOWN: u32 = 2;
+/// The cosine of the tilt up to which a car stands on its wheels here (45 degrees).
+const UPRIGHT: f32 = 0.7;
+/// The most a contact between two cars may point up or down before it is turned level: a steep road's slope.
+const NEAR_LEVEL: f32 = 0.3;
+/// Metres between two cars' middles within which their contacts are looked at.
+const MAY_MEET_M: f32 = 30.0;
+
+impl VehicleBody {
+    fn meets_cars(&self) -> bool {
+        !self.proxy && self.spec.drive_kind == DriveKind::Wheeled && !self.spec.wheels.is_empty()
+    }
+}
+
+impl PhysWorld {
+    /// Has the solver ask about the contacts of cars near another one ([`Meeting`]), and only of those: a
+    /// body it asks about has all its contacts worked out anew in every step. Whether there are any.
+    pub(crate) fn mark_cars_that_may_meet(&mut self) -> bool {
+        let cars: Vec<(ColliderHandle, Vector)> = self.vehicles.values().filter(|v| v.meets_cars())
+            .filter_map(|v| Some((v.collider, self.w.bodies.get(v.body)?.translation())))
+            .collect();
+        let mut any = false;
+        for (i, &(handle, at)) in cars.iter().enumerate() {
+            let near = cars.iter().enumerate().any(|(j, &(_, other))| i != j && at.distance(other) < MAY_MEET_M);
+            any |= near;
+            let hooks = self.w.colliders.get(handle).map(|c| c.active_hooks()).unwrap_or(ActiveHooks::empty());
+            if hooks.contains(ActiveHooks::MODIFY_SOLVER_CONTACTS) != near {
+                if let Some(collider) = self.w.colliders.get_mut(handle) {
+                    collider.set_active_hooks(hooks ^ ActiveHooks::MODIFY_SOLVER_CONTACTS);
+                }
+            }
+        }
+        any
     }
 }
 
@@ -5304,6 +5415,78 @@ mod tests {
             eprintln!("head-on {case}");
             if rise >= 70.0 || after > at_contact * 1.05 {
                 failures.push(case);
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn a_car_beside_another_is_pushed_level_and_one_on_top_is_not() {
+        let car = |x: f32, y: f32, yaw: f32| {
+            Outline::new(&Pose::from_parts(Vector::new(x, y, 0.0), Rotation::from_rotation_z(yaw)), [1.05, 2.7]).unwrap()
+        };
+        let a = car(0.0, 0.0, 0.0);
+        let near = |got: Option<Vector>, want: [f32; 2]| {
+            let got = got.expect("beside");
+            assert!(got.distance(Vector::new(want[0], want[1], 0.0)) < 1e-3, "{got} for {want:?}");
+        };
+        near(a.way_out(&car(2.0, 0.5, 0.0)), [1.0, 0.0]);
+        near(a.way_out(&car(-2.0, 0.5, 0.0)), [-1.0, 0.0]);
+        near(a.way_out(&car(0.7, 5.1, std::f32::consts::PI)), [0.0, 1.0]);
+        near(a.way_out(&car(0.0, -3.6, std::f32::consts::FRAC_PI_2)), [0.0, -1.0]);
+        assert!(a.way_out(&car(0.2, 0.5, 0.0)).is_none(), "on its roof");
+        let on_its_side = Pose::from_parts(Vector::ZERO, Rotation::from_rotation_y(1.4));
+        assert!(Outline::new(&on_its_side, [1.05, 2.7]).is_none());
+
+        let out = Vector::new(1.0, 0.0, 0.0);
+        assert_eq!(leveled(Vector::new(0.0, 0.0, 1.0), out), out);
+        let slope = Vector::new(0.0, 0.98, 0.199);
+        assert_eq!(leveled(slope, out), slope);
+        let nose = leveled(Vector::new(0.0, 0.8, 0.6), out);
+        assert!(nose.distance(Vector::new(0.0, 1.0, 0.0)) < 1e-5, "{nose}");
+    }
+
+    /// Two cars at 35 mph each that half miss, one coming in higher by most of its body, as on a slope.
+    #[test]
+    fn cars_that_half_miss_do_not_ride_over_each_other() {
+        let (a, b) = (VEHICLE_PHYS_ID_BASE + 94, VEHICLE_PHYS_ID_BASE + 95);
+        let mut failures = Vec::new();
+        for higher in [0.0f32, 25.0, 45.0, 55.0] {
+            for aside in [50.0f32, 110.0] {
+                let mut w = test_track(150_000.0, None);
+                w.add_vehicle(a, highwayman_spec([0.0, 0.0, 2.0])).unwrap();
+                let mut spec = highwayman_spec([aside, 480.0, 2.0]);
+                spec.rotation = [0.0, 0.0, 1.0, 0.0];
+                w.add_vehicle(b, spec).unwrap();
+                assert!(w.set_vehicle_occupants(a, [0x14]));
+                assert!(w.set_vehicle_occupants(b, [0x15]));
+                for _ in 0..90 { w.step(); }
+                let rest = w.vehicle_state(a).unwrap().pos[2];
+                for (id, way, lift) in [(a, 1.0f32, 0.0f32), (b, -1.0, higher)] {
+                    let (body, k) = (w.vehicles[&id].body, w.k);
+                    let body = w.w.bodies.get_mut(body).unwrap();
+                    let at = body.translation() + Vector::new(0.0, 0.0, lift * k);
+                    body.set_translation(at, true);
+                    body.set_linvel(Vector::new(0.0, way * 35.0 * 0.44704, 0.0), true);
+                }
+                let (mut rise, mut into, mut touched) = (0.0f32, 0.0f32, false);
+                for _ in 0..180 {
+                    w.step();
+                    touched |= w.drain_vehicle_impacts().iter().any(|h| h.chassis_contact.is_some());
+                    let (sa, sb) = (w.vehicle_state(a).unwrap(), w.vehicle_state(b).unwrap());
+                    rise = rise.max(sa.pos[2] - rest).max(sb.pos[2] - rest);
+                    let seen = |s: &VehicleTelemetry| {
+                        let turn = Rotation::from_xyzw(s.rot[0], s.rot[1], s.rot[2], s.rot[3]);
+                        Outline::new(&Pose::from_parts(Vector::new(s.pos[0], s.pos[1], 0.0), turn), [73.5, 189.0])
+                    };
+                    let over = seen(&sa).zip(seen(&sb)).is_none_or(|(a, b)| a.way_out(&b).is_none());
+                    if over { into += 1.0; }
+                }
+                let case = format!("{higher} higher, {aside} aside: rise {rise:.0}, {into} steps into each other or tipped, touched {touched}");
+                eprintln!("half miss {case}");
+                if !touched || rise > higher + 30.0 || into > 3.0 {
+                    failures.push(case);
+                }
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");

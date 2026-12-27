@@ -440,9 +440,15 @@ pub(crate) struct RagdollHooks<'a> {
     pub passes: &'a HashMap<u32, u32>,
     /// References a vehicle body drives through ([`PhysWorld::set_vehicle_pass_through`]).
     pub through: &'a HashMap<RigidBodyHandle, BTreeSet<u32>>,
+    /// Two cars that meet push each other away, not up ([`crate::vehicles::Meeting`]).
+    pub meeting: crate::vehicles::Meeting<'a>,
 }
 
 impl PhysicsHooks for RagdollHooks<'_> {
+    fn modify_solver_contacts(&self, c: &mut ContactModificationContext) {
+        self.meeting.keep_level(c);
+    }
+
     fn filter_contact_pair(&self, c: &PairFilterContext) -> Option<SolverFlags> {
         let rag = |b: Option<RigidBodyHandle>| b.and_then(|h| self.of_body.get(&h)).copied();
         let owner = |h: ColliderHandle| c.colliders.get(h).and_then(|co| Owner::decode(co.user_data));
@@ -2352,7 +2358,8 @@ impl PhysWorld {
 
     /// Step with the ragdolls' contact filter.
     pub(crate) fn step_world(&mut self) {
-        if self.ragdolls.is_empty() && self.gore.is_empty() && self.pass_through.is_empty() {
+        let cars_meet = self.mark_cars_that_may_meet();
+        if !cars_meet && self.ragdolls.is_empty() && self.gore.is_empty() && self.pass_through.is_empty() {
             self.w.step();
         } else {
             let hooks = RagdollHooks {
@@ -2360,6 +2367,7 @@ impl PhysWorld {
                 of_body: &self.ragdoll_of,
                 passes: &self.passes_ragdoll,
                 through: &self.pass_through,
+                meeting: crate::vehicles::Meeting { vehicles: &self.vehicles, k: self.k },
             };
             self.w.step_with_events(&hooks, &());
         }
