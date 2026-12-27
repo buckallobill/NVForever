@@ -2527,6 +2527,22 @@ impl RideToggle {
         self.pending_crash.take()
     }
 
+    pub(crate) fn remote_hit_response(&mut self, root: Entity, generation: u32, keep: f32, jolt: f32) {
+        let Some(r) = self.remote_bikes.get_mut(&root).filter(|r| r.generation == generation) else { return };
+        if keep.is_finite() {
+            r.speed *= keep.clamp(0.35, 1.0);
+        }
+        if jolt.is_finite() && jolt > 0.0 {
+            let j = jolt.min(1.0);
+            if let Some(s) = self.parked.get_mut(&root) {
+                s.pitch_rate = (s.pitch_rate + j * 1.4).clamp(-3.5, 3.5);
+                s.vz = (s.vz + j * 45.0).clamp(-300.0, 180.0);
+            }
+            let side = if r.bank.angle.abs() > 1e-3 { r.bank.angle.signum() } else { 1.0 };
+            r.bank.velocity = (r.bank.velocity + j * 0.45 * side).clamp(-3.0, 3.0);
+        }
+    }
+
     /// Apply momentum exchange and a small suspension/pitch jolt when the motorcycle hits an actor.
     pub(crate) fn apply_bike_hit_response(&mut self, speed_retention: f32, jolt_intensity: f32) {
         let Some(m) = self.mounted.as_mut() else {
@@ -3938,8 +3954,12 @@ fn step_parked(
     phys: Option<ResMut<PhysState>>,
     (vehicles, custom): (DriveVehicles, Option<Res<crate::vehicle_custom::VehicleCustomState>>),
     mut bars: Query<&mut Transform, Without<RideMesh>>,
-    mut commands: Commands,
+    (mut commands, mut hits, mut feedback): (Commands, Option<ResMut<crate::vehicle_hits::VehicleHitQueue>>, Option<ResMut<crate::combat::HitFeedback>>),
 ) {
+    // This system only runs while rides are enabled. A new reservation cannot
+    // inherit a blow from a previous rider, even on the same mesh.
+    let mut blows = feedback.as_deref_mut()
+        .map(|f| std::mem::take(&mut f.remote_bike_knocks)).unwrap_or_default();
     let Some(mut phys) = phys else { return };
     let DriveVehicles { handle_tokens, assets, bridge: vehicles } = vehicles;
     phys.bike_anchors.clear();
@@ -4067,6 +4087,7 @@ fn step_parked(
                 }
             }
             let went = r.speed;
+            let incoming = bike_horizontal_velocity(yaw, r.slip, went, r.flight_yaw) + Vec3::Z * suspension.vz;
             let clearance = if flying { LANDING_CLEARANCE } else { STEP_HEIGHT };
             let sweep = constrain_with_pillion(&mut phys, (pos, yaw), &mut to, &mut heading,
                 &mut r.speed, ([bike, pillion.get(&root).copied()], r.actor, clearance, suspension.grade), &mut r.slip);
@@ -4109,6 +4130,28 @@ fn step_parked(
             } else {
                 None
             };
+            if went.abs() >= crate::vehicle_hits::MIN_IMPACT_SPEED_MPS * UNITS_PER_M {
+                if let Some(q) = hits.as_deref_mut() {
+                    let offset = Vec3::Z * HALF[2];
+                    let rear = pillion.get(&root).copied();
+                    for hit in phys.world.sweep_actors_box(
+                        (pos + offset).to_array(), (to + offset).to_array(),
+                        [heading.cos(), heading.sin()], HALF, Some(r.actor),
+                    ) {
+                        if Some(hit.actor_id) == rear { continue; }
+                        q.pending.push(crate::vehicle_hits::PendingVehicleHit {
+                            source: crate::vehicle_hits::VehicleHitSource::RemoteBike(root, r.generation),
+                            vehicle_label: "motorcycle".to_owned(),
+                            vehicle_mass_kg: crate::vehicle_hits::BIKE_MASS_KG,
+                            vehicle_vel_mps: (incoming / UNITS_PER_M).to_array(),
+                            actor_id: hit.actor_id,
+                            attacker: Some(FormId(r.actor)),
+                            point: hit.point,
+                            normal: hit.normal,
+                        });
+                    }
+                }
+            }
             r.finish_lean(foot, dt);
             let fell = (-suspension.vz).max(0.0);
             let rose = suspension.vz;
@@ -4144,7 +4187,11 @@ fn step_parked(
             }
             let step = GuestStep { outcome, landed, struck, speed: Vec2::new(went, rose).length() };
             let shaking = r.wobble.bars() != 0.0 || r.wobble.lean() != 0.0;
-            let crash = guest_crash(suspension, r.lean, limits, &step).filter(|_| !rising).or_else(|| {
+            let blow = blows.remove(&(r.actor, r.generation)).and_then(|list| {
+                list.into_iter().find(|k| limits.map_or_else(|| k.knocks_off(), |t| k.passes_limits(t)))
+            });
+            let crash = blow.map(|k| (CrashKind::Knock(k), step.speed))
+                .or_else(|| guest_crash(suspension, r.lean, limits, &step)).filter(|_| !rising).or_else(|| {
                 if rising {
                     return None;
                 }
@@ -4167,7 +4214,8 @@ fn step_parked(
                 let seat = to + bike_frame_from_rotation(tf.rotation) * Vec3::Z * SEAT_OVER_ROOT;
                 let throw = match kind {
                     CrashKind::Flip(flip) => flip_crash_throw(to, seat, velocity, spin, forward, flip),
-                    _ => crash_throw(to, seat, velocity, spin, forward, lost),
+                    CrashKind::Knock(k) => knock_throw(to, seat, velocity, spin, forward, &k),
+                    CrashKind::Impact => crash_throw(to, seat, velocity, spin, forward, lost),
                 };
                 info!("mod ride: another player's bike crashed: {kind:?} lost={lost:.0} speed={went:.0} pitch={:.1} lean={:.1}",
                     suspension.pitch.to_degrees(), r.lean.to_degrees());
@@ -4177,15 +4225,19 @@ fn step_parked(
                 lies.pitch_mode = PitchMode::Grounded;
                 (lies.pitch_rate, lies.peak_rel_pitch, lies.nod) = (0.0, 0.0, None);
                 let start_lean = wrap_angle(r.lean);
+                let (coast, slip, side) = match kind {
+                    CrashKind::Knock(k) => knock_bike_shove(heading, velocity, &k),
+                    _ => (r.speed, r.slip, tip_side(start_lean)),
+                };
                 thrown.push((
                     ThrownGuest { root, actor: r.actor, velocity: throw.throw_vel.to_array(), spin: throw.angvel.to_array(), out: [out.x, out.y] },
                     DownedBike {
                         pos: to,
                         yaw: heading,
-                        speed: r.speed,
-                        slip: r.slip,
+                        speed: coast,
+                        slip,
                         start_lean,
-                        target_lean: tip_side(start_lean) * TIP_ANGLE,
+                        target_lean: side * TIP_ANGLE,
                         tip_elapsed: 0.0,
                         suspension: lies,
                         spin: r.spin[1],
@@ -4304,6 +4356,10 @@ fn step_parked(
             }
             ride.thrown_guests.push(ThrownGuest { actor, ..guest });
         }
+    }
+    if let Some(mut f) = feedback.filter(|f| !ride.remote_bikes.is_empty() || !f.remote_bike_drivers.is_empty()) {
+        f.remote_bike_drivers.clear();
+        f.remote_bike_drivers.extend(ride.remote_bikes.values().map(|r| (r.actor, r.generation)));
     }
     for (root, pos, yaw, vel) in folded {
         let Some(suspension) = ride.parked.remove(&root) else { continue };
@@ -13285,6 +13341,77 @@ mod tests {
         let back = highest(&mut world);
         assert!(back > 0.35, "the front wheel came up: {back}");
         assert!(!world.resource::<RideToggle>().has_thrown_guests());
+    }
+
+    #[test]
+    fn a_remote_sweep_queues_the_bystander_but_neither_rider() {
+        use crate::vehicle_hits::{VehicleHitQueue, VehicleHitSource};
+        let floor = [(900, [0., 0., -5.], [40000., 40000., 5.])];
+        let (mut world, root) = bare_bike_world(&floor, Vec3::ZERO);
+        world.init_resource::<VehicleHitQueue>();
+        world.resource_mut::<RideToggle>().parked.insert(root, Suspension::default());
+        tick_riderless(&mut world);
+        let generation = {
+            let mut ride = world.resource_mut::<RideToggle>();
+            assert!(ride.reserve_driver(root, 42));
+            ride.set_pillion(root, Some(43));
+            let r = ride.remote_bikes.get_mut(&root).unwrap();
+            r.speed = 900.;
+            r.generation
+        };
+        for actor in [42, 43, 44] {
+            world.resource_mut::<PhysState>().world.set_actor_volume(actor, fnv_phys::HitVolume {
+                feet: [90., 0., 0.], radius: 20., height: 120., dead: false,
+            });
+        }
+        tick_riderless(&mut world);
+        let hits = &world.resource::<VehicleHitQueue>().pending;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].actor_id, 44);
+        assert_eq!(hits[0].attacker, Some(FormId(42)));
+        assert_eq!(hits[0].source, VehicleHitSource::RemoteBike(root, generation));
+        assert!(hits[0].vehicle_vel_mps[0] > 0.);
+    }
+
+    #[test]
+    fn remote_bike_recoil_belongs_to_one_reservation() {
+        let mut ride = RideToggle::default();
+        let root = Entity::PLACEHOLDER;
+        ride.remote_bikes.insert(root, RemoteBike { actor: 42, generation: 3, speed: 800., ..default() });
+        ride.remote_hit_response(root, 2, 0.5, 1.);
+        assert_eq!(ride.remote_bikes[&root].speed, 800.);
+        ride.remote_hit_response(root, 3, 0.5, 1.);
+        assert_eq!(ride.remote_bikes[&root].speed, 400.);
+        assert!(ride.remote_bikes[&root].bank.velocity > 0.);
+    }
+
+    #[test]
+    fn remote_driver_knocks_use_the_live_generation_and_throw_both_seats() {
+        for blast in [false, true] {
+            let floor = [(900, [0., 0., -5.], [40000., 40000., 5.])];
+            let (mut world, root) = bare_bike_world(&floor, Vec3::ZERO);
+            world.init_resource::<crate::combat::HitFeedback>();
+            world.resource_mut::<RideToggle>().parked.insert(root, Suspension::default());
+            tick_riderless(&mut world);
+            assert!(world.resource_mut::<RideToggle>().reserve_driver(root, 42));
+            world.resource_mut::<RideToggle>().set_pillion(root, Some(43));
+            tick_riderless(&mut world);
+            {
+                let mut f = world.resource_mut::<crate::combat::HitFeedback>();
+                let k = RideKnock {
+                    kind: if blast { KnockKind::Explosion } else { KnockKind::Melee },
+                    dir: [1., 0., 0.], force: 500., heavy: true, knockdown: true,
+                    power_attack: !blast, blast: blast.then_some((200., 1.)),
+                };
+                crate::combat::queue_driver_knock(&mut f, FormId(43), k);
+                assert!(f.remote_bike_knocks.is_empty());
+                crate::combat::queue_driver_knock(&mut f, FormId(42), k);
+                assert_eq!(f.remote_bike_knocks.len(), 1);
+            }
+            tick_riderless(&mut world);
+            let mut ride = world.resource_mut::<RideToggle>();
+            assert_eq!(ride.take_thrown_guests().iter().map(|t| t.actor).collect::<Vec<_>>(), [42, 43]);
+        }
     }
 
     #[test]

@@ -1229,12 +1229,25 @@ pub struct HitFeedback {
     /// Melee blows and blasts on the player that may throw them off the bike
     /// (`crate::codemod_ride::knock_off`), at most `RIDE_KNOCKS_KEPT`.
     pub ride_knocks: Vec<crate::codemod_ride::RideKnock>,
+    pub(crate) remote_bike_drivers: HashMap<u32, u32>,
+    pub(crate) remote_bike_knocks: HashMap<(u32, u32), Vec<crate::codemod_ride::RideKnock>>,
     /// The player drives a bike: a blast throws them off it by a [`Self::ride_knocks`], and does not
     /// lay them down itself. Laid down first, they dropped where they sat and the throw came too late.
     pub on_bike: bool,
     /// Actors a blast killed this frame and the velocity it throws their bodies with
     /// ([`blast_throw`]), with Experimental ragdolls on; nvforever `deaths.rs` empties it.
     pub blown: HashMap<u32, V3>,
+}
+
+pub(crate) fn queue_driver_knock(feedback: &mut HitFeedback, actor: FormId, knock: crate::codemod_ride::RideKnock) {
+    if actor == FormId::PLAYER_REF {
+        return queue_ride_knock(feedback, knock);
+    }
+    let Some(&generation) = feedback.remote_bike_drivers.get(&actor.0) else { return };
+    if knock.kind != crate::codemod_ride::KnockKind::Explosion && !knock.knocks_off() { return; }
+    let list = feedback.remote_bike_knocks.entry((actor.0, generation)).or_default();
+    if list.len() >= crate::codemod_ride::RIDE_KNOCKS_KEPT { list.remove(0); }
+    list.push(knock);
 }
 
 /// Queues `knock` for the ride, the oldest dropped past `RIDE_KNOCKS_KEPT`; only hits
@@ -8249,13 +8262,17 @@ fn actor_attacks(
         // player in god mode (`tgm`), which captures and smoke tests keep in place.
         // A strong blow, a power attack or a large creature's throws the player off the
         // bike (`crate::codemod_ride`); one the guard stopped does not.
-        if b.target == FormId::PLAYER_REF && (!blocked || guard_broken) && r.as_ref().is_some_and(|r| !r.died && !r.knocked_out) && script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.codemods.is_some()) {
+        if (!blocked || guard_broken) && r.as_ref().is_some_and(|r| !r.died && !r.knocked_out)
+            && script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.codemods.is_some()
+                && (b.target == FormId::PLAYER_REF || (rt.game.is_coop_actor(b.target)
+                    && r.as_ref().is_some_and(|h| h.dealt > 0.0) && feedback.remote_bike_drivers.contains_key(&b.target.0))))
+        {
             // A power attack, as the guard reads it (`ActorStrike::anim`).
             let power_attack = b.anim.is_some();
             let large = b.creature_damage.is_some_and(|d| d >= crate::codemod_ride::KNOCK_LARGE_CREATURE_DAMAGE);
             let force = d.dealt * if power_attack { POWER_PUSH } else { 1.0 };
-            queue_ride_knock(
-                &mut feedback,
+            queue_driver_knock(
+                &mut feedback, b.target,
                 crate::codemod_ride::RideKnock { kind: crate::codemod_ride::KnockKind::Melee, dir: b.dir, force, heavy: power_attack || large, knockdown: false, power_attack, blast: None },
             );
         }
@@ -9288,14 +9305,18 @@ fn fly(
                 // The rules lay it down (unconscious.md §5); refused for actors flagged
                 // No Knockdowns and for the player seated or talking.
                 let shove = [b.push[0] * BLAST_KNOCKDOWN_SPEED, b.push[1] * BLAST_KNOCKDOWN_SPEED, b.push[2].max(0.0) * BLAST_KNOCKDOWN_SPEED + BLAST_KNOCKDOWN_SPEED * fnv_game::unconscious::PUSH_LIFT];
-                let on_bike = target == FormId::PLAYER_REF && feedback.on_bike;
+                // A relayed hit returns an immune placeholder here. Only a real relay
+                // has positive dealt damage. Use the host's blast and tuned limits.
+                let remote_driver = r.immune && r.dealt > 0.0 && feedback.remote_bike_drivers.contains_key(&target.0)
+                    && script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_coop_actor(target));
+                let on_bike = (target == FormId::PLAYER_REF && feedback.on_bike) || remote_driver;
                 let down = rolled && !on_bike && script.as_deref_mut().and_then(|s| s.rt.as_mut()).is_some_and(|rt| rt.game.knock_down(target, info.attacker, shove));
                 // A blast that would lay the player down throws them off the bike, and a
                 // tuned ride judges any that could (`crate::codemod_ride`).
-                if target == FormId::PLAYER_REF && chance > 0.0 && !r.died && script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.codemods.is_some()) {
-                    queue_ride_knock(
-                        &mut feedback,
-                        crate::codemod_ride::RideKnock { kind: crate::codemod_ride::KnockKind::Explosion, dir: b.push, force: b.force, heavy: false, knockdown: rolled, power_attack: false, blast: Some((b.damage, b.distance)) },
+                if ((target == FormId::PLAYER_REF && chance > 0.0) || (remote_driver && (always || by_formula))) && !r.died && script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.codemods.is_some()) {
+                    queue_driver_knock(
+                        &mut feedback, target,
+                        crate::codemod_ride::RideKnock { kind: crate::codemod_ride::KnockKind::Explosion, dir: b.push, force: b.force, heavy: false, knockdown: rolled || (remote_driver && always), power_attack: false, blast: Some((b.damage, b.distance)) },
                     );
                 }
                 if down {

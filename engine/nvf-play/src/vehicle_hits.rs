@@ -604,6 +604,8 @@ pub enum VehicleHitSource {
     PhysVehicle(u32),
     /// Kinematic motorcycle (`crate::codemod_ride`).
     Motorcycle,
+    /// A host-simulated bike and this driver's mount generation.
+    RemoteBike(Entity, u32),
 }
 
 /// A queued vehicle-vs-actor collision waiting to be resolved in [`crate::combat::CombatSteps`].
@@ -963,6 +965,11 @@ pub(crate) fn apply_vehicle_hits(
                         .apply_vehicle_hit_response(vid, response.new_vel_mps, jolt_angvel);
                 }
             }
+            VehicleHitSource::RemoteBike(root, generation) => {
+                if let Some(r) = ride.as_deref_mut() {
+                    r.remote_hit_response(root, generation, response.speed_retention, response.jolt_intensity);
+                }
+            }
             VehicleHitSource::Motorcycle => {
                 if let Some(r) = ride.as_deref_mut() {
                     r.apply_bike_hit_response(response.speed_retention, response.jolt_intensity);
@@ -1093,7 +1100,7 @@ pub(crate) fn apply_vehicle_hits(
 
         let owner = match hit.source {
             VehicleHitSource::PhysVehicle(id) => p2d.as_deref().and_then(|b| b.impact_owner(id)),
-            VehicleHitSource::Motorcycle => None,
+            VehicleHitSource::Motorcycle | VehicleHitSource::RemoteBike(..) => None,
         };
         if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
             let (owner_mod_id, vehicle) = owner.map_or((None, 0), |(id, token)| (Some(id), token));
