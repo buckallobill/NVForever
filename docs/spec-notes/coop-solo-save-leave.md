@@ -16,10 +16,11 @@ NVForever's own design: the original has one player [design]. Companion to
    says so.
 3. **The autosave is not held up** [design]. A leaving guest's autosave ignores an open Pip-Boy or
    other menu, a conversation, a script's message box and a script that turned saving off
-   (`nvf_play::save::LeaveSave`); only the saves' ordinary refusals for a loading screen and a
-   dead player stand. The wait for it ([`SAVE_WAIT`], 10 s) restarts under a loading screen.
-   Only an autosave taken since then ends the wait. An earlier save finishing in the meantime does
-   not: its file lacks what the guest did since.
+   (`nvf_play::save::LeaveSave`). Loading, death and a seamless door crossing still block
+   saving. The ten-second wait restarts under a loading
+   screen, with a two-minute limit from the first request even if loading never ends [design].
+   Only a successful write of this leave's snapshot counts. An older save can finish while the
+   guest waits, even in the same slot. A later leave gets its own confirmation [design].
 4. **Quit and load another save** [design]. A guest in the host's world that quits the game, or
    loads another save, autosaves its own game first by the same path (the quit and the load are held
    back until the autosave is written or the wait ends, `LeaveSave` applies), then quits or loads that
