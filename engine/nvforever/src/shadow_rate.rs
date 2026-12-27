@@ -32,6 +32,9 @@
 //! three frames. Test aid `NVF_PLAY_TEST_SHADOW_STAGGER=0` draws
 //! every cascade every frame.
 //!
+//! In either mode a moving code-mod model can release individual holds (motion.rs).
+//! The decision precedes matrix restoration, CPU caster culling and render extraction.
+//!
 //! A held cascade is kept as the sun's cascades stand after they are snapped to a grid
 //! anchored near the camera and stretched toward the sun (shadow_anchor.rs
 //! `cascade_edits`, which schedules [`hold_cascades`] after those two), so it is given back
@@ -48,6 +51,9 @@
 //! cover what the main camera's cascades cover; past that the reflection is sunlit.
 //!
 //! What it costs and saves: docs/design/frame-rate-audit.md §9 and §10.
+
+mod motion;
+pub(crate) use motion::ShadowMotion;
 
 use crate::fly::FlyCam;
 use crate::sky::{CascadeLayout, SkyState};
@@ -419,13 +425,14 @@ pub(crate) fn share_mirror_casters(
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn hold_cascades(
-    on: Res<PerformanceShadows>,
-    map: Option<Res<DirectionalLightShadowMap>>,
+    (on, map): (Res<PerformanceShadows>, Option<Res<DirectionalLightShadowMap>>),
     mut hold: ResMut<HoldDirectionalShadowMaps>,
-    mut reuse: Option<ResMut<bevy::pbr::NvfReuseDirectionalShadowMaps>>,
-    mut share: Option<ResMut<MirrorShadowShare>>,
-    mut extra_shares: Option<ResMut<SharedShadowTargets>>,
-    mut skip_view: Option<ResMut<bevy::light::NvfSkipDirLightShadowView>>,
+    (mut reuse, mut share, mut extra_shares, mut skip_view): (
+        Option<ResMut<bevy::pbr::NvfReuseDirectionalShadowMaps>>,
+        Option<ResMut<MirrorShadowShare>>,
+        Option<ResMut<SharedShadowTargets>>,
+        Option<ResMut<bevy::light::NvfSkipDirLightShadowView>>,
+    ),
     mut all_lights: Query<(Entity, &DirectionalLight, &mut Cascades, Option<&CascadeShadowConfig>, Option<&RenderLayers>)>,
     views: Query<
         (
@@ -438,9 +445,8 @@ pub(crate) fn hold_cascades(
         ),
         With<Camera3d>,
     >,
-    mut kept: Local<EntityHashMap<Kept>>,
-    mut frame: Local<u64>,
-    mut said: Local<Option<bool>>,
+    (mut kept, mut frame, mut said): (Local<EntityHashMap<Kept>>, Local<u64>, Local<Option<bool>>),
+    mut models: motion::Models,
 ) {
     *frame = frame.wrapping_add(1);
     if let Some(share) = share.as_mut().filter(|s| s.0.is_some()) {
@@ -512,7 +518,8 @@ pub(crate) fn hold_cascades(
                     && cascades.cascades.get(entity).is_some_and(|c| !c.is_empty())
             })
     });
-    if shadowed_views.nth(1).is_some() {
+    let view = shadowed_views.next().map(|v| v.0);
+    if shadowed_views.next().is_some() {
         // Forget matrices as well as the hold mask. On return to one view, draw
         // fresh maps first, even if its layout still matches the old cache.
         kept.clear();
@@ -526,6 +533,9 @@ pub(crate) fn hold_cascades(
     let mut mask = held_mask(schedule, *frame, count);
     if mask != 0 && !(same_maps && same_layout(&kept, &lights)) {
         mask = 0;
+    }
+    if let Some(view) = view.filter(|_| !schedule.is_empty()) {
+        mask = models.release_holds(view, &lights, &kept, mask);
     }
     if mask == 0 {
         kept.clear();

@@ -637,6 +637,7 @@ pub fn sync_procedural_gfx(
                             owner_generation: owner_gen,
                             handle: token.get(),
                         },
+                        crate::shadow_rate::ShadowMotion::default(),
                         Mesh3d(mesh_handle.clone()),
                         MeshMaterial3d(mat_handle.clone()),
                         Transform::from_translation(translation),

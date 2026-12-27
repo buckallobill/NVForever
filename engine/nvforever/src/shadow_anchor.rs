@@ -246,7 +246,9 @@ pub(crate) fn cascade_edits() -> ScheduleConfigs<ScheduleSystem> {
     (
         anchor_cascades,
         crate::sky::reach_toward_sun,
-        crate::shadow_rate::hold_cascades,
+        crate::shadow_rate::hold_cascades
+            .after(bevy::camera::visibility::VisibilitySystems::CalculateBounds)
+            .after(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
         crate::sky::prepare_sun_slice_hulls,
     )
         .chain()

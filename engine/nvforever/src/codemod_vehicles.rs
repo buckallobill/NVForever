@@ -759,6 +759,7 @@ pub fn drive_vehicles(
                     .id();
                 (e, BTreeMap::new())
             };
+            commands.entity(root).insert(crate::shadow_rate::ShadowMotion::default());
             let (model_rot, model_scale) = model_convention(&parts, &item.model);
             crate::vehicle_passengers::motion::install(&mut commands, root, &parts);
             commands.entity(root).insert((crate::vehicle_paint::AwaitingPaint::default(), crate::vehicle_paint::VehicleOwnerMod(item.mod_id.clone())));

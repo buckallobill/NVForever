@@ -1177,6 +1177,7 @@ fn drain_anim_ik_ops(
                     &mut inverse_bindposes,
                 ) {
                     Ok(spawned) => {
+                        commands.entity(spawned.root).insert(crate::shadow_rate::ShadowMotion::default());
                         let mut live = LiveSkinnedRig {
                             owner: owner.clone(),
                             root: spawned.root,

@@ -1369,6 +1369,7 @@ pub fn drive_vfx(
                                 continue;
                             }
                         };
+                        commands.entity(entity).insert(crate::shadow_rate::ShadowMotion::default());
                         state.meshes.insert((owner, token), MeshEntry { entity, requested_visibility: vis });
                         state.meshes_spawned += 1;
                     }

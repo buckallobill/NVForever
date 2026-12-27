@@ -3666,7 +3666,7 @@ pub fn reach_toward_sun(mut suns: Query<&mut bevy::light::Cascades, With<Sun>>) 
 /// Project a caster's local AABB onto the sun's light-space `(lx, ly)` axes, returning its
 /// projected 2D centre and base half-extents (before adding any cascade-specific filter margin).
 #[inline]
-fn project_caster_bounds(
+pub(crate) fn project_caster_bounds(
     aabb: &bevy::camera::primitives::Aabb,
     at: &GlobalTransform,
     lx: Vec3,
@@ -3684,6 +3684,29 @@ fn project_caster_bounds(
         Vec3::new(ly.dot(c0), ly.dot(c1), ly.dot(c2)).abs().dot(half),
     );
     (centre, base_reach)
+}
+
+/// The same receiver footprint for deciding a hold and for culling the resulting draw.
+pub(crate) fn sun_slice_hull(
+    (at, projection): (&GlobalTransform, &Projection),
+    light_from_world: Mat3,
+    config: &CascadeShadowConfig,
+    i: usize,
+    texel: f32,
+) -> bevy::light::NvfDirLightSliceHull {
+    let near = if i == 0 { config.minimum_distance } else { config.bounds[i - 1] * (1.0 - config.overlap_proportion) };
+    let (lx, ly) = (light_from_world.row(0), light_from_world.row(1));
+    let world_from_view = at.affine();
+    let outline = hull(projection.get_frustum_corners(-near, -config.bounds[i]).map(|p| {
+        let wp = Vec3::from(world_from_view.transform_point3a(p));
+        Vec2::new(lx.dot(wp), ly.dot(wp))
+    }));
+    bevy::light::NvfDirLightSliceHull {
+        lx: lx.into(),
+        ly: ly.into(),
+        margin: SLICE_MARGIN_TEXELS * texel,
+        edges: outline_edges(&outline),
+    }
 }
 
 /// Precompute each active sun cascade's 2D light-space frustum-slice convex hull before
@@ -3706,35 +3729,18 @@ pub fn prepare_sun_slice_hulls(
     let held_mask = skip.as_ref().map_or(0, |s| s.held_mask) | hold.as_ref().map_or(0, |h| h.0);
     for (light_entity, cascades, config, light) in &suns {
         let light_from_world = Mat3::from_quat(light.rotation()).transpose();
-        let lx = bevy::math::Vec3A::from(light_from_world.row(0));
-        let ly = bevy::math::Vec3A::from(light_from_world.row(1));
-        let lx3 = light_from_world.row(0);
-        let ly3 = light_from_world.row(1);
-        let near_bounds = std::iter::once(config.minimum_distance).chain(config.bounds.iter().map(|b| b * (1.0 - config.overlap_proportion)));
-        let bounds: Vec<(f32, f32)> = near_bounds.zip(config.bounds.iter().copied()).collect();
         for (view, cs) in &cascades.cascades {
             if shared_mirror == Some(*view) || skip.as_ref().is_some_and(|s| s.skips(*view)) {
                 continue;
             }
-            let Ok((at, projection)) = views.get(*view) else { continue };
-            let world_from_view = at.affine();
+            let Ok(camera) = views.get(*view) else { continue };
             let mut per_cascade = Vec::with_capacity(cs.len());
-            for (cascade_idx, (c, &(near, far))) in cs.iter().zip(&bounds).enumerate() {
+            for (cascade_idx, c) in cs.iter().take(config.bounds.len()).enumerate() {
                 if cascade_idx < 32 && (held_mask & (1u32 << cascade_idx)) != 0 {
                     per_cascade.push(None);
                     continue;
                 }
-                let outline = hull(projection.get_frustum_corners(-near, -far).map(|p| {
-                    let wp = Vec3::from(world_from_view.transform_point3a(p));
-                    Vec2::new(lx3.dot(wp), ly3.dot(wp))
-                }));
-                let edges = outline_edges(&outline);
-                per_cascade.push(Some(bevy::light::NvfDirLightSliceHull {
-                    lx,
-                    ly,
-                    margin: SLICE_MARGIN_TEXELS * c.texel_size,
-                    edges,
-                }));
+                per_cascade.push(Some(sun_slice_hull(camera, light_from_world, config, cascade_idx, c.texel_size)));
             }
             slice_hulls.entries.push((light_entity, *view, per_cascade));
         }
