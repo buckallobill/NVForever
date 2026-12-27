@@ -65,7 +65,8 @@
 //!
 //! **What a guest does.** It picks locks and hacks terminals, and so does the host: what
 //! either unlocks is unlocked for everyone (`nvf_play::lockpick::LockOpened`), once the
-//! host's checks find the lock there and the guest at it ([`checks::unlock`]).
+//! host's checks find the lock there and the guest at it ([`checks::unlock`]). What a guest
+//! chooses in a terminal runs in the host's world too (`fnv_game::coop_terminal`).
 //!
 //! Every game sends its player's place, feet and heading over `nvf_coop::net` (the host
 //! passes them between guests), and draws the other players as NPCs the network moves:
@@ -2952,6 +2953,7 @@ fn take_events(
     (mut opened, mut locked_out): (MessageReader<LockOpened>, MessageReader<nvf_play::terminal::TerminalLockedOut>),
     (solo, mut knock, creator, player): (Option<Res<nvf_play::save::SoloBase>>, Option<ResMut<crate::player_knockdown::PlayerKnockdown>>, Option<Res<nvf_play::creator::CreatorData>>, Option<Res<Player>>),
     loc: Option<Res<Location>>,
+    mut tables: Option<ResMut<nvf_play::coop_tables::Tables>>,
 ) {
     let now = time.elapsed_secs();
     let coop = &mut *coop;
@@ -2986,6 +2988,12 @@ fn take_events(
         if let Some(id) = guest_started_over(&e, is_host) {
             forget_player(&coop.social_open, id);
             coop.repl.forget_checkpoint_guest(id);
+            // A guest may leave and be replaced before the UI runs even once.
+            if let Some(t) = tables.as_deref_mut() {
+                t.party_resets.insert(id);
+                t.actions_in.retain(|a| a.0 != id || a.2 != nvf_play::coop_tables::game::PARTY);
+            }
+            coop.actions_in.retain(|(from, item)| *from != id || !item.starts_with(&[nvf_coop::action::ACTION, nvf_play::coop_tables::game::PARTY]));
         }
         match e {
             Event::Welcomed(id) => {

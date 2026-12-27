@@ -107,6 +107,11 @@ pub struct Tables {
     pub chat_peers: Vec<u8>,
     /// The host: chat positions for peers that are connected and out of loading screens.
     pub chat_spots: HashMap<u8, (u32, [f32; 3])>,
+    /// A guest: the host runs what a terminal's item does in its world when told of the choice
+    /// (`nvf_coop::net::TERMINAL_CHOICE_FEATURE`, `fnv_game::coop_terminal`).
+    pub terminals: bool,
+    pub terminal_peers: Vec<u8>,
+    pub party_resets: std::collections::BTreeSet<u8>,
     /// The host: guests that negotiated optional feature 8621 (`nvf_coop::net::PARTY_BOX_VARS_FEATURE`),
     /// whose Party-mode boxes carry their text's numbers (#8621). Others get the box without them.
     pub box_vars_peers: Vec<u8>,
