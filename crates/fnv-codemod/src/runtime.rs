@@ -833,6 +833,27 @@ impl Host {
             .collect()
     }
 
+    /// What each running mod holds on the host's side, for the log beside its memory: its
+    /// handles by kind and its layers.
+    fn held_line(&self) -> String {
+        let (handles, layers) = {
+            let scope = ownership::lock(&self.scope);
+            (scope.inspect_handles().0, scope.inspect_modifiers())
+        };
+        self.mods
+            .iter()
+            .map(|m| {
+                let mut held = String::new();
+                for of in handles.iter().filter(|h| h.mod_id == m.id) {
+                    held.push_str(&format!(" {:?} {}", of.kind, of.count));
+                }
+                let layers = layers.iter().filter(|l| l.mod_id == m.id).count();
+                format!("{}:{held} layers {layers}", m.id)
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     /// The log line due at `now`, if one is.
     fn memory_line(&mut self, now: Instant) -> Option<String> {
         if self.memory_logged.is_some_and(|at| now.saturating_duration_since(at) < MEMORY_LOG_EVERY) {
@@ -3047,6 +3068,7 @@ impl Host {
             self.engine_frame = Some(frame);
             if let Some(line) = self.memory_line(Instant::now()) {
                 tracing::info!("codemods: wasm memory held, bytes: {line}");
+                tracing::info!("codemods: held on the host's side: {}", self.held_line());
             }
         }
         self.begin_frame(time);

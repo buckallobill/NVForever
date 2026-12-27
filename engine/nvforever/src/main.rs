@@ -83,6 +83,7 @@ mod codemod_probe;
 mod codemod_projectiles;
 mod codemod_vfx;
 mod codemod_vehicles;
+mod heap_watch;
 mod joint_trace;
 mod vehicle_lights;
 mod vehicle_paint;
@@ -1686,6 +1687,7 @@ pub fn run() -> AppExit {
     if exit_watch::run_if_watcher() {
         return AppExit::Success;
     }
+    heap_watch::start_if_asked();
     run_with_args(std::env::args().collect())
 }
 
@@ -1743,6 +1745,7 @@ fn register_codemod_asset_consumers(app: &mut App) {
     if joint_trace::enabled() {
         app.add_systems(Last, joint_trace::trace_joints);
     }
+    heap_watch::add_counts(app);
     app.add_systems(
         PostUpdate,
         vehicle_passengers::motion::draw

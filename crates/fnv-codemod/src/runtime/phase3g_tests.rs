@@ -117,6 +117,8 @@ end
         crate::owned_handles::HandleKind::SimAgent
     );
     assert_eq!(snap.handle_counts[0].count, 1);
+    // The log's line beside the memory's says the same.
+    assert_eq!(host.held_line(), "telemetry-probe: SimAgent 1 layers 0");
 }
 
 #[test]

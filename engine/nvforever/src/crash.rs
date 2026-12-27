@@ -410,7 +410,8 @@ pub fn tune_allocator() {}
 /// Rust's own "memory allocation of N bytes failed" goes to the console only.
 pub struct SaysWhenEmpty;
 
-// SAFETY: every call goes to `BACKING_ALLOCATOR` unchanged; a null answer is only noted.
+// SAFETY: every call goes to `BACKING_ALLOCATOR` unchanged; a null answer is only noted, and
+// heap_watch.rs (off unless asked for) only takes notes of the addresses.
 unsafe impl std::alloc::GlobalAlloc for SaysWhenEmpty {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract is `BACKING_ALLOCATOR`'s.
@@ -418,10 +419,12 @@ unsafe impl std::alloc::GlobalAlloc for SaysWhenEmpty {
         if p.is_null() {
             alloc_failed(layout.size());
         }
+        crate::heap_watch::made(p, layout.size());
         p
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        crate::heap_watch::freed(ptr, layout);
         // SAFETY: the caller's contract is `BACKING_ALLOCATOR`'s.
         unsafe { BACKING_ALLOCATOR.dealloc(ptr, layout) }
     }
@@ -432,15 +435,20 @@ unsafe impl std::alloc::GlobalAlloc for SaysWhenEmpty {
         if p.is_null() {
             alloc_failed(layout.size());
         }
+        crate::heap_watch::made(p, layout.size());
         p
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        crate::heap_watch::freed(ptr, layout);
         // SAFETY: the caller's contract is `BACKING_ALLOCATOR`'s.
         let p = unsafe { BACKING_ALLOCATOR.realloc(ptr, layout, new_size) };
         if p.is_null() {
             alloc_failed(new_size);
+            // The old block is still held.
+            crate::heap_watch::made(ptr, layout.size());
         }
+        crate::heap_watch::made(p, new_size);
         p
     }
 }
