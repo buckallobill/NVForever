@@ -1813,13 +1813,23 @@ impl Session {
     /// What some of the host's NPCs did, to guest `to` if it negotiated the lane ([`COPIES`]
     /// times; host only). Sent before the poses that count them.
     pub fn send_npc_acts(&self, to: u8, acts: &[Act]) {
+        self.send_acts(to, acts, COPIES);
+    }
+
+    /// [`Session::send_npc_acts`] of what the next one replaces a moment later (where a
+    /// falling body is): one copy each.
+    pub fn send_npc_acts_once(&self, to: u8, acts: &[Act]) {
+        self.send_acts(to, acts, 1);
+    }
+
+    fn send_acts(&self, to: u8, acts: &[Act], copies: usize) {
         if !self.is_host() {
             return;
         }
         let Some(addr) = self.peers.iter().find(|p| p.id == to).and_then(|p| p.addr) else { return };
-        for chunk in acts.chunks(acts::SENT) {
-            let msg = Msg::Acts(chunk.to_vec());
-            for _ in 0..COPIES {
+        for packet in acts::packets(acts) {
+            let msg = Msg::Acts(packet.to_vec());
+            for _ in 0..copies {
                 self.sock_send(&msg, addr);
             }
         }
@@ -3604,6 +3614,11 @@ impl Link {
         self.with(|s| s.send_npc_acts(to, acts));
     }
 
+    /// [`Session::send_npc_acts_once`].
+    pub fn send_npc_acts_once(&self, to: u8, acts: &[Act]) {
+        self.with(|s| s.send_npc_acts_once(to, acts));
+    }
+
     /// [`Session::send_own_act`].
     pub fn send_own_act(&self, count: u16, what: acts::What) {
         self.with(|s| s.send_own_act(count, what));
@@ -4080,7 +4095,7 @@ fn extension(bytes: &[u8]) -> Option<(u32, &[u8])> {
     let mut r = Reader(bytes.strip_prefix(&MAGIC)?.strip_prefix(&[32])?);
     let id = r.u32()?;
     let len = usize::from(r.u16()?);
-    (id != 0 && len <= 1024 && r.0.len() == len).then_some((id, r.0))
+    (id != 0 && len <= acts::BODY_MAX && r.0.len() == len).then_some((id, r.0))
 }
 
 /// A message as [`encode`] wrote it; None for anything else. Every list has its bound,
@@ -4542,6 +4557,7 @@ mod tests {
             Msg::RewardEarly(RewardEarly { quest: 0x0010_4C1D, award: 100, xp: 250, caps: 50 }),
             Msg::RewardEarly(RewardEarly { quest: 0x0010_4C1E, award: 101, xp: 0, caps: 10 }),
             Msg::Acts(vec![Act { who: Who::Npc(0x0010_A2B3), count: 300, what: acts::What::Reload { round: true } }]),
+            Msg::Acts(vec![Act { who: Who::Npc(0x0010_A2B3), count: 7, what: acts::What::Lies(acts::Lie { pelvis: crate::repl::PoseBone::new([1.0, -2.0, 3.0], [0.0, 0.0, 0.0, 1.0]), chest: None, at_rest: true, face_up: Some(true), left_up: None }) }]),
             Msg::Sneak(SneakView { seq: 4, fighting: 0x0010_4F0A, searching: 0x0001_0203, detected_by: vec![0x0010_4F0A, 7] }),
             Msg::Stealth(StealthFields { seq: 9, actors: vec![Cloaked { reference: 0x000B_9A2D, chameleon: 75, shaders: vec![0x0015_8A64] }, Cloaked { reference: 0x000B_9A40, chameleon: 0, shaders: Vec::new() }] }),
             Msg::Stealth(StealthFields { seq: u16::MAX, actors: Vec::new() }),
