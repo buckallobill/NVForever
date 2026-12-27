@@ -304,14 +304,15 @@ Untuned rides retain the original impact, hop, pitch-slam, flip and combat rules
 | --- | --- |
 | min_impact_speed | Minimum speed into the surface in game units/s, discounted on slopes |
 | head_on_angle | Maximum deviation from a square hit, 0–90 degrees |
-| max_land_fall_speed | Downward speed in game units/s that can be absorbed at any landing angle |
-| max_land_pitch, max_land_lean, max_land_yaw | Pitch and lean errors relative to the ground and yaw error relative to flight, 0–180 degrees |
+| max_land_fall_speed | Downward speed in game units/s above which a landing throws the rider, however the bike comes down |
+| max_land_pitch, max_land_lean, max_land_yaw | 0–180 degrees. Checked but no longer used: `SetRideHandling`'s `land` sets the angle a landing survives |
 | flip_angle | Independent inversion threshold measured from upright, 90–180 degrees |
 | min_melee_damage, min_power_damage | Minimum dealt damage for a strong blow or power-scaled damage for a power attack |
 | min_blast_damage, max_blast_distance | Minimum damage after falloff and maximum distance in game units to the nearest body part |
 
-Values must be finite and nonnegative. A landing requires both excessive fall
-speed and at least one excessive attitude error. A pitch slam or an actor hit
+Values must be finite and nonnegative. A landing above `max_land_fall_speed`
+throws the rider, with `SetRideHandling` or without. At or below it only the angle
+that `SetRideHandling` allows counts. A pitch slam or an actor hit
 alone cannot throw a tuned rider. A blast that can knock down is judged by the
 ride's blast limits alone, without the on-foot knockdown roll. The setter returns true
 on success or nil and a host error in Luau. Check for the function before

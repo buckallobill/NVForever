@@ -86,6 +86,9 @@ pub struct GapsState {
     pub ride_handling_request: Option<[f32; 12]>,
     /// SetRideRebound's ask: the share of damping a hard landing takes off for a moment.
     pub ride_rebound_request: Option<f32>,
+    /// What GetRideLandingSpeed reads: how fast the bike the player is on came down at its last
+    /// touchdown, units a second, as the engine tells it; 0 in the air.
+    pub ride_landing_speed: f32,
     /// SetRideWobble's ask: the hit, in units a second lost, that starts a wobble and the one
     /// that counts full.
     pub ride_wobble_request: Option<[f32; 2]>,

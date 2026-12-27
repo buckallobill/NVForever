@@ -1022,12 +1022,7 @@ fn guest_crash(bike: &Suspension, lean: f32, limits: Option<CrashTolerance>, ste
         return Some((CrashKind::Flip(kind), least(step.speed)));
     }
     if let Some((landing, fall)) = &step.landed {
-        let thrown = match limits {
-            _ if handling.land > 0.0 => handled_landing(landing, handling.land, handling.fall),
-            Some(t) => tuned_landing(landing, *fall, t),
-            None => landing_throws_rider(landing, *fall),
-        };
-        if thrown {
+        if landing_crash(landing, *fall, &handling, limits) {
             return Some((CrashKind::Impact, least(step.speed.max(*fall))));
         }
     }
@@ -1086,6 +1081,14 @@ pub struct RideToggle {
     /// The wheels of the bike a co-op guest sits on, front first.
     guest_wheels: [fnv_codemod::phase2d::RideWheel; 2],
     guest_airborne: bool,
+    /// How fast the bike a co-op guest sits on falls while it is in the air, for its own mod:
+    /// now, and at most in this flight. The host's pose of it carries no such speed.
+    guest_fall: Option<(f32, f32)>,
+    /// The height that bike was last drawn at.
+    guest_height: Option<f32>,
+    /// How fast the bike the local player is on came down at its last touchdown, units a second:
+    /// 0 in the air (`GetRideLandingSpeed`).
+    landing_fall: f32,
     next_generation: u32,
     driver_generation: u32,
     passenger_generations: std::collections::HashMap<Entity, u32>,
@@ -2126,6 +2129,38 @@ impl RideToggle {
         }
     }
 
+    /// After [`Self::feel_wheels`], `dt` seconds after the last: how fast the bike a co-op guest
+    /// sits on, drawn at the height `z`, falls, and how fast it came down once its wheels are
+    /// back on the ground.
+    pub fn feel_fall(&mut self, root: Entity, z: f32, dt: f32) {
+        if self.local_pillion != Some(root) {
+            return;
+        }
+        let last = self.guest_height.replace(z);
+        if !self.guest_airborne {
+            if let Some((_, most)) = self.guest_fall.take() {
+                self.landing_fall = most;
+            }
+            return;
+        }
+        let Some(last) = last.filter(|_| dt > 0.0) else { return };
+        let rate = (last - z) / dt;
+        // [design] No fall: the bike was put somewhere else.
+        if rate.abs() > 6000.0 {
+            return;
+        }
+        let (now, most) = self.guest_fall.unwrap_or((rate, 0.0));
+        let now = now + (rate - now) * (1.0 - (-dt / 0.05).exp());
+        self.guest_fall = Some((now, most.max(now)));
+    }
+
+    /// How fast the bike the local player is on came down at its last touchdown, units a second:
+    /// 0 while it is in the air.
+    fn landing_speed(&self) -> f32 {
+        let aloft = self.guest_airborne || self.mounted.as_ref().is_some_and(|m| m.suspension.airborne());
+        if aloft { 0.0 } else { self.landing_fall }
+    }
+
     /// A co-op guest at the bars of `root` stands on the left foot when the bike stops, as the
     /// rider of an own bike does: `pose` with that foot on the ground. `speed` in game units a
     /// second.
@@ -2439,6 +2474,8 @@ impl RideToggle {
             self.guest_controls = default();
             self.guest_wheels = default();
             self.guest_airborne = false;
+            self.guest_fall = None;
+            self.guest_height = None;
         }
         self.guest_driver_speed = None;
         self.local_pillion = root;
@@ -2864,8 +2901,13 @@ fn sync_ride_state(
     tokens: Query<&crate::vehicle_custom::VehicleHandleToken>,
     assets: Query<(Entity, &VehicleAssetName), With<RideMesh>>,
     bridge: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
+    script: Option<ResMut<ScriptState>>,
 ) {
     let Some(bridge) = bridge else { return };
+    // With the state below, so that a mod that sees the wheels down reads that landing.
+    if let Some(rt) = script.map(ResMut::into_inner).and_then(|s| s.rt.as_mut()) {
+        rt.game.gaps.ride_landing_speed = ride.landing_speed();
+    }
     let snapshot = ride.mounted.as_ref().filter(|_| ride.enabled).map(|bike| {
         fnv_codemod::phase2d::RideStateSnapshot {
             wheels: bike.contacts,
@@ -3313,15 +3355,21 @@ fn ride_limits(
     bridge?.crash_tolerance(tokens.get(root).ok()?.0)
 }
 
-fn tuned_landing(landing: &AirLanding, fall: f32, t: CrashTolerance) -> bool {
-    fall > t.max_land_fall_speed
-        && (landing.pitch_err > t.max_land_pitch.to_radians()
-            || landing.lean_err > t.max_land_lean.to_radians()
-            || landing.yaw_err > t.max_land_yaw.to_radians())
+/// Whether a touchdown at `fall` throws the rider, on the own bike and on a friend's: above the
+/// mod's fall limit always, however the bike comes down; below it by the angle its handling allows,
+/// and not at all without one. With neither, by the engine's own rules.
+fn landing_crash(landing: &AirLanding, fall: f32, handling: &RideHandling, limits: Option<CrashTolerance>) -> bool {
+    if limits.is_some_and(|t| fall > t.max_land_fall_speed) {
+        return true;
+    }
+    if handling.land > 0.0 {
+        return handled_landing(landing, handling.land, handling.fall);
+    }
+    limits.is_none() && landing_throws_rider(landing, fall)
 }
 
 /// A touchdown under `SetRideHandling`: wheels down within `most` radians of the ground holds,
-/// however far the fall. Coming down on the rear wheel with the front high is only setting the front
+/// up to the mod's fall limit ([`landing_crash`]). Coming down on the rear wheel with the front high is only setting the front
 /// down, and holds up to `up`, the angle a wheelie may reach.
 fn handled_landing(landing: &AirLanding, most: f32, up: f32) -> bool {
     !landing.wheels_first
@@ -3898,7 +3946,7 @@ fn step_parked(
     let mut thrown: Vec<(ThrownGuest, DownedBike)> = Vec::new();
     let base_top = ride.speed_limit.unwrap_or(DEFAULT_TOP_SPEED);
     let RideToggle {
-        parked, remote_bikes, pillion, chassis, local_pillion, stand_up_elsewhere, lean_limits, handling, wobble_limits, ..
+        parked, remote_bikes, pillion, chassis, local_pillion, stand_up_elsewhere, lean_limits, handling, wobble_limits, landing_fall, ..
     } = &mut *ride;
     for (&root, suspension) in parked.iter_mut() {
         // Another game moves these, or has them lie there: standing them on their stand here
@@ -4082,6 +4130,13 @@ fn step_parked(
                 (suspension.pitch, suspension.pitch_rate, suspension.pitch_mode) = flown;
                 (evaluate_air_landing(heading, suspension.pitch, r.lean, r.flight_yaw, went, normal), fell)
             });
+            if *local_pillion == Some(root) && (flying || landed.is_some()) {
+                *landing_fall = landed.as_ref().map_or(0.0, |(_, fall)| *fall);
+            }
+            if let Some((landing, fall)) = &landed {
+                info!("mod ride: another player's bike landed pitch_err={:.1} lean_err={:.1} fall_speed={fall:.0}",
+                    landing.pitch_err.to_degrees(), landing.lean_err.to_degrees());
+            }
             let step = GuestStep { outcome, landed, struck, speed: Vec2::new(went, rose).length() };
             let shaking = r.wobble.bars() != 0.0 || r.wobble.lean() != 0.0;
             let crash = guest_crash(suspension, r.lean, limits, &step).filter(|_| !rising).or_else(|| {
@@ -7104,6 +7159,7 @@ fn drive(
     if seat.hold.is_none() || seat.on.is_some() {
         return;
     }
+    let mut touched_down = None;
     let crash_payload = {
         let wobble_limits = ride.wobble_limits;
         let Some(m) = ride.mounted.as_mut() else {
@@ -7459,15 +7515,12 @@ fn drive(
                     previous_speed,
                     road_normal,
                 );
-                air_landing_crash = match limits {
-                    _ if handling.land > 0.0 => handled_landing(&air_landing, handling.land, handling.fall),
-                    Some(t) => tuned_landing(&air_landing, fall_speed, t),
-                    None => landing_throws_rider(&air_landing, fall_speed),
-                };
+                air_landing_crash = landing_crash(&air_landing, fall_speed, &handling, limits);
+                touched_down = Some(fall_speed);
                 let status = if air_landing_crash { "crash" } else { "clean" };
                 if air_landing_crash {
-                    info!("mod ride: crash cause=landing nose_up={} most_deg={:.0}",
-                        air_landing.nose_up, handling.land.to_degrees());
+                    info!("mod ride: crash cause=landing nose_up={} most_deg={:.0} fall_speed={fall_speed:.0} most_fall={:.0}",
+                        air_landing.nose_up, handling.land.to_degrees(), limits.map_or(0.0, |t| t.max_land_fall_speed));
                 }
                 info!(
                     "mod ride: landing {status} pitch_err={:.1} lean_err={:.1} fall_speed={:.0} yaw_err={:.1}",
@@ -7778,6 +7831,9 @@ fn drive(
             None
         }
     };
+    if let Some(fall) = touched_down {
+        ride.landing_fall = fall;
+    }
     if let Some(snapshot) = crash_payload {
         if let Some((node, rest)) = crash_mounted(
             &mut ride,
@@ -9407,6 +9463,11 @@ mod tests {
         assert!(STAND_LEAN.abs() < 10_f32.to_radians() && STAND_LEAN.abs() > 7_f32.to_radians());
     }
 
+    /// A landing under a mod's limits, without its handling.
+    fn tuned_landing(landing: &AirLanding, fall: f32, t: CrashTolerance) -> bool {
+        landing_crash(landing, fall, &RideHandling::default(), Some(t))
+    }
+
     fn example_limits() -> CrashTolerance {
         CrashTolerance {
             min_impact_speed: 1350.0,
@@ -9440,11 +9501,12 @@ mod tests {
     }
 
     #[test]
-    fn tuned_medium_crooked_and_fast_level_landings_are_safe() {
+    fn tuned_landings_are_safe_up_to_the_fall_limit() {
         let crooked = evaluate_air_landing(0.0, 1.3, 0.0, None, 1600.0, Vec3::Z);
         let level = evaluate_air_landing(0.0, 0.0, 0.0, None, 1600.0, Vec3::Z);
         assert!(!tuned_landing(&crooked, 950.0, example_limits()));
-        assert!(!tuned_landing(&level, 2100.0, example_limits()));
+        assert!(!tuned_landing(&level, 1100.0, example_limits()));
+        assert!(tuned_landing(&level, 2100.0, example_limits()), "too fast for any landing");
     }
 
     #[test]
@@ -14749,6 +14811,50 @@ mod tests {
         let rear = |degrees: f32| AirLanding { nose_up: true, ..landing(degrees) };
         assert!(!handled_landing(&rear(79.0), land, up));
         assert!(handled_landing(&rear(87.0), land, up));
+    }
+
+    /// The car mod's own limit of 1550: a fall of 2655 threw nobody once flips were on.
+    #[test]
+    fn under_handling_a_fall_above_the_limit_throws_the_rider_of_any_bike() {
+        let limits = Some(CrashTolerance { max_land_fall_speed: 1550.0, ..example_limits() });
+        let level = || evaluate_air_landing(0.0, 0.0, 0.0, None, 1600.0, Vec3::Z);
+        let friend = Suspension { handling: handling(), comp: [1.0; 2], ..default() };
+        for (fall, thrown) in [(695.0, false), (980.0, false), (1550.0, false), (1551.0, true), (2655.0, true)] {
+            assert_eq!(landing_crash(&level(), fall, &handling(), limits), thrown, "own, {fall}");
+            let step = GuestStep { outcome: default(), landed: Some((level(), fall)), struck: (0.0, 0.0, None), speed: 900.0 };
+            let crash = guest_crash(&friend, 0.0, limits, &step);
+            assert_eq!(crash.is_some(), thrown, "a friend's, {fall}");
+            assert!(crash.is_none_or(|(kind, lost)| matches!(kind, CrashKind::Impact) && lost >= fall));
+        }
+        assert!(!landing_crash(&level(), 2655.0, &handling(), None), "no limit asked for");
+    }
+
+    /// A guest is told no falling speed: its own game takes it from the bike it draws.
+    #[test]
+    fn a_guest_knows_how_fast_its_bike_came_down() {
+        let root = Entity::PLACEHOLDER;
+        let mut ride = RideToggle { local_pillion: Some(root), guest_airborne: true, ..default() };
+        let (dt, mut z, mut fall) = (1.0 / 60.0, 5000.0, 0.0);
+        ride.feel_fall(root, z, dt);
+        while fall < 1600.0 {
+            fall += 686.0 * dt;
+            z -= fall * dt;
+            ride.feel_fall(root, z, dt);
+        }
+        assert_eq!(ride.landing_speed(), 0.0, "still in the air");
+        // The host's word that it is down comes a little after the bike is drawn there.
+        ride.feel_fall(root, z, dt);
+        ride.guest_airborne = false;
+        ride.feel_fall(root, z, dt);
+        let told = ride.landing_speed();
+        assert!((1500.0..=1620.0).contains(&told), "{told}");
+        ride.feel_fall(root, z, dt);
+        assert_eq!(ride.landing_speed(), told, "until it is in the air again");
+        ride.guest_airborne = true;
+        ride.feel_fall(root, z + 40000.0, dt);
+        ride.guest_airborne = false;
+        ride.feel_fall(root, z + 40000.0, dt);
+        assert_eq!(ride.landing_speed(), told, "put elsewhere is no fall");
     }
 
     #[test]

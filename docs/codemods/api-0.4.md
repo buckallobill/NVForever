@@ -779,6 +779,12 @@ spin in the air, from 0 (the engine's own) to 1.5. At 1 a held stick turns the b
 Above 1 only flips turn faster: rolling and turning sideways stay at the engine's own fastest.
 How a landing is judged does not change with it.
 
+[design] `script.call("GetRideLandingSpeed")` reads how fast the bike the local player is on came
+down at its last touchdown, in game units per second: 0 while it is in the air, and the same value
+from the touchdown to the next take-off. Read it when `get_ride_state()` goes from `airborne` to not.
+It is also set by a landing that throws the rider, whose ride state is gone by then. For a co-op
+guest it is taken from the bike as drawn there, so it can be some tens of units off.
+
 [design] `SetRideHandling` holds for the player's own bike and names no model, so the host cannot
 know from it how a friend's bike of another model should handle. A file beside the model with
 `.ride.json` after its name (`bike.glb.ride.json`, at most 4,096 bytes) says so, for the bikes other

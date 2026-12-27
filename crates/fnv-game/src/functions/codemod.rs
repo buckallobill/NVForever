@@ -351,7 +351,8 @@ impl Game<'_> {
     /// second (and a second squared), `into` 0 for no limit; `SetRideRebound share` takes that share
     /// of the damping off after a hard landing. `SetRideWobble from full` sets the first and
     /// full-strength impact speeds for all ridden bikes (0 < from < full <= 10000).
-    /// `SetRideWobble 0` cancels it. `SetRideRider roll [hips level]` sets the bike rider's
+    /// `SetRideWobble 0` cancels it. `GetRideLandingSpeed` reads how fast the bike the player is on
+    /// came down at its last touchdown, units a second, 0 while it is in the air. `SetRideRider roll [hips level]` sets the bike rider's
     /// pose in a turn: degrees of torso roll into it at full lean (1.5 unasked, below 0 out of it), units the hips move to the
     /// inside, and the share of the bike's bank the head is held level against (1 unasked, all of it).
     /// `SetRideHandling accel [turnG turnSpeed fall lift air land slide regrip burn lean kick]` changes how ridden bikes handle,
@@ -477,6 +478,10 @@ impl Game<'_> {
                 self.gaps.ride_wobble_request = Some(limits);
                 Some(Ok(XVal::from_value(Value::ZERO)))
             }
+            "getridelandingspeed" => Some(match args {
+                [] => Ok(XVal::Num(f64::from(self.gaps.ride_landing_speed))),
+                _ => Err("GetRideLandingSpeed takes nothing".to_string()),
+            }),
             "setriderebound" => {
                 let share = match args.first() {
                     Some(XVal::Num(n)) if (0.0..=1.0).contains(n) => *n as f32,

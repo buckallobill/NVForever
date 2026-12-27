@@ -386,6 +386,10 @@ fn a_code_mod_camera_ease_files_the_move() {
     }
     assert_eq!(g.gaps.ride_rebound_request, Some(0.6));
     let wobble = [XVal::Num(650.0), XVal::Num(1600.0)];
+    assert_eq!(g.invoke_gameplay_extender("GetRideLandingSpeed", &ctx, &[]), Some(Ok(XVal::Num(0.0))));
+    g.gaps.ride_landing_speed = 2655.0;
+    assert_eq!(g.invoke_gameplay_extender("GetRideLandingSpeed", &ctx, &[]), Some(Ok(XVal::Num(2655.0))));
+    assert!(matches!(g.invoke_gameplay_extender("GetRideLandingSpeed", &ctx, &[XVal::Num(1.0)]), Some(Err(_))));
     assert_eq!(g.invoke_gameplay_extender("SetRideWobble", &ctx, &wobble), Some(Ok(XVal::Num(0.0))));
     assert!(matches!(g.invoke_gameplay_extender("SetRideWobble", &ctx, &[XVal::Num(-1.0)]), Some(Err(_))));
     for bad in [

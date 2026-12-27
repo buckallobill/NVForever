@@ -2755,6 +2755,9 @@ fn handle_guest_coop_sync(
                         marker_world_bevy(root, node?, transforms, parents).map(|p| Vec3::from_array(space::to_game(p)))
                     });
                     ride.feel_wheels(world_p.phys.as_deref_mut(), root, hubs, &parts);
+                    if let Ok(tf) = transforms.get(root) {
+                        ride.feel_fall(root, space::to_game(tf.translation)[2], dt);
+                    }
                 }
             }
         }
