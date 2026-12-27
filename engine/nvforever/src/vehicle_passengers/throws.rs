@@ -11,6 +11,7 @@ use super::*;
 use nvf_play::codemod_p2d::Throw;
 use nvf_play::codemod_ride::{RideCrash, RidePose, ThrownGuest};
 use nvf_play::coop_vehicle_seats::NO_PEER;
+use nvf_play::falls::{Falls, Fell};
 
 /// Seconds a guest's seat table may still show the seat they were thrown from.
 const TABLE_LATE: f32 = 1.0;
@@ -495,6 +496,51 @@ pub fn throw_people(mut w: ThrowWorld) {
     }
 }
 
+/// Those thrown off a ride whose falls this game does not decide: another player's body falls in
+/// their own game, and on a guest everybody but the player in the host's.
+fn falls_elsewhere(actor: u32, guest: bool, peers: &HashMap<u8, u32>) -> bool {
+    let puppets = nvf_play::coop_downed::PUPPET_BASE;
+    actor != PLAYER_REF
+        && (guest
+            || (puppets..puppets + nvf_play::coop_downed::PUPPET_COUNT).contains(&actor)
+            || peers.values().any(|&r| r == actor))
+}
+
+/// The bodies thrown off a ride fall from where they came off, and pay for that (`nvf_play::falls`).
+pub fn thrown_falls(
+    time: Res<Time>,
+    mut ragdolls: ResMut<crate::ragdoll::Ragdolls>,
+    state: Res<VehiclePassengersState>,
+    (phys, script): (Option<Res<PhysState>>, Option<Res<ScriptState>>),
+    falls: Option<ResMut<Falls>>,
+    mut fell: MessageWriter<Fell>,
+) {
+    let (Some(phys), Some(mut falls)) = (phys, falls) else { return };
+    ragdolls.off_ride.extend(falls.lying_now(time.delta_secs(), |actor| phys.world.has_ragdoll(actor)));
+    if ragdolls.off_ride.is_empty() {
+        return;
+    }
+    let guest = state.coop_connected && !state.coop_is_host;
+    ragdolls.off_ride.retain(|&actor| {
+        let id = FormId(actor);
+        let dead = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_dead(id));
+        let body = phys.world.ragdoll_mass_center(actor).filter(|_| !dead && !falls_elsewhere(actor, guest, &state.peer_refs));
+        let Some((at, velocity, _)) = body else {
+            falls.body_gone(id);
+            return false;
+        };
+        if phys.world.water_surface_at(at[0], at[1]).is_some_and(|w| at[2] < w) {
+            // Water breaks the fall; out of it again, the next starts there.
+            falls.body_gone(id);
+        }
+        if let Some(height) = falls.body(id, at[2], velocity[2], phys.world.params.gravity) {
+            info!("vehicle seat: {actor:08X}, thrown off, comes down {height:.0} units further");
+            fell.write(Fell { actor: id, height, air_time: 0.0, feet: at });
+        }
+        true
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,6 +673,22 @@ mod tests {
                 assert_eq!(tables.replica_shoves[&42].0, velocity);
                 assert_eq!(tables.actions_out.len(), 1, "their own game falls");
             }
+        }
+    }
+
+    #[test]
+    fn each_game_decides_the_falls_of_its_own_people() {
+        let peers = HashMap::from([(2, 42)]);
+        let puppet = nvf_play::coop_downed::PUPPET_BASE + 1;
+        for (actor, guest, elsewhere) in [
+            (PLAYER_REF, false, false),
+            (PLAYER_REF, true, false),
+            (77, false, false),
+            (77, true, true),
+            (42, false, true),
+            (puppet, false, true),
+        ] {
+            assert_eq!(falls_elsewhere(actor, guest, &peers), elsewhere, "{actor:08X}, guest {guest}");
         }
     }
 

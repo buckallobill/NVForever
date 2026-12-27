@@ -177,6 +177,8 @@ pub(crate) struct Thrown {
 pub struct Ragdolls {
     /// Bodies about to be thrown out of a vehicle, by reference.
     pub(crate) thrown: HashMap<u32, Thrown>,
+    /// Those whose ragdolls came off a ride, for what the bodies fall (`throws::thrown_falls`).
+    pub(crate) off_ride: HashSet<u32>,
     /// By skeleton path; `None` for a skeleton without a usable ragdoll.
     cache: HashMap<String, Option<Arc<Ragdoll>>>,
     /// Ragdoll Templates by path under `meshes\`; `None` for a path the data lacks.
@@ -870,6 +872,7 @@ fn start(
                 }
             }
             phys.world.set_ragdoll_rigid_velocity(rig.reference, pivot, velocity, angvel);
+            ragdolls.off_ride.insert(rig.reference);
         } else if !asleep && rig.reference == 0x14 && phys.world.careful_falls() {
             // The player pushed or blown off their feet turns over as they go.
             phys.world.tumble_ragdoll(rig.reference, velocity);

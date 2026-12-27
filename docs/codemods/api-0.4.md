@@ -785,6 +785,11 @@ from the touchdown to the next take-off. Read it when `get_ride_state()` goes fr
 It is also set by a landing that throws the rider, whose ride state is gone by then. For a co-op
 guest it is taken from the bike as drawn there, so it can be some tens of units off.
 
+[design] What a drop costs the riders is the mod's to decide. Nobody has a fall of their own while
+they sit on a vehicle or an animal. On a bike with crash limits a landing that throws the rider
+costs health only for the speed along the ground. A thrown body falls from where it came off, so
+one thrown over an edge pays the game's fall damage for what it falls from there.
+
 [design] `SetRideHandling` holds for the player's own bike and names no model, so the host cannot
 know from it how a friend's bike of another model should handle. A file beside the model with
 `.ride.json` after its name (`bike.glb.ride.json`, at most 4,096 bytes) says so, for the bikes other

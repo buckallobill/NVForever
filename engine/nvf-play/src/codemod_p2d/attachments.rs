@@ -615,6 +615,7 @@ pub(super) fn follow(
     mut seat: ResMut<PlayerSeat>,
     mut control: Option<ResMut<PlayerControl>>,
     vats: Option<Res<crate::vats_mode::VatsMode>>,
+    mut falls: Option<ResMut<crate::falls::Falls>>,
 ) {
     let (Some(bridge), Some(mut phys)) = (bridge, phys) else {
         return;
@@ -722,6 +723,9 @@ pub(super) fn follow(
         } else {
             a.stop("anchor-gone");
         }
+        if let Some(falls) = falls.as_deref_mut() {
+            falls.seated(FormId(a.actor));
+        }
         if let Some((reason, exit)) = a.exit {
             if let ActorAnchor::Vehicle(id, index) = a.spec.anchor {
                 if let Some(slot) = st
@@ -782,7 +786,10 @@ pub(super) fn follow(
                         };
                         let shove =
                             (inherited + Vec3::from_array(impulse)).clamp_length_max(100_000.);
-                        rt.game.knock_down(FormId(a.actor), None, shove.to_array());
+                        let thrown = rt.game.knock_down(FormId(a.actor), None, shove.to_array());
+                        if let Some(falls) = falls.as_deref_mut().filter(|_| thrown) {
+                            falls.came_off(FormId(a.actor));
+                        }
                     }
                 }
             }

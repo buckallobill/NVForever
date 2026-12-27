@@ -5394,6 +5394,13 @@ fn bike_angular_velocity(yaw: f32, yaw_rate: f32, lean_rate: f32, pitch_rate: f3
 const CRASH_DAMAGE_MAX: f32 = 60.0;
 const CRASH_DAMAGE_FULL_SPEED: f32 = 2000.0;
 
+/// The speed a crash on landing hurts the rider for when a mod set the bike's crash limits: only
+/// the way it went along the ground. What the drop itself costs is that mod's
+/// (`GetRideLandingSpeed`); counted here too, the rider paid for one drop twice.
+fn landing_hurts(went: Vec3) -> f32 {
+    went.truncate().length()
+}
+
 fn crash_fall_height(lost: f32) -> f32 {
     if !lost.is_finite() {
         return 0.0;
@@ -6727,6 +6734,8 @@ struct CrashSnapshot {
     start_lean: f32,
     /// Speed lost in the crash (game units a second).
     lost: f32,
+    /// The part of it the rider is hurt for ([`crash_fall_height`]).
+    hurts: f32,
     /// What caused the crash.
     kind: CrashKind,
 }
@@ -6745,6 +6754,7 @@ fn crash_mounted(
         angvel: pre_angvel,
         start_lean,
         lost,
+        hurts,
         kind: crash_kind,
     }: CrashSnapshot,
 ) -> Option<(Entity, Quat)> {
@@ -6834,7 +6844,7 @@ fn crash_mounted(
             out: [out.x, out.y],
         });
     }
-    let height = crash_fall_height(lost);
+    let height = crash_fall_height(hurts);
     if height > 0.0 {
         if let Some(fell) = fell {
             fell.write(Fell {
@@ -6909,6 +6919,7 @@ fn knock_mounted(ride: &mut RideToggle, rider: &mut Rider, knock: RideKnock) -> 
             angvel: pre_angvel,
             start_lean,
             lost,
+            hurts: lost,
             kind: CrashKind::Knock(knock),
         },
     ) {
@@ -7311,6 +7322,7 @@ fn drive(
             ON.call_once(|| info!("mod ride: movement on"));
         }
         let mut crash_lost = None;
+        let mut crash_hurts = None;
         let mut crash_kind = CrashKind::Impact;
         if let Some(p) = phys.as_deref_mut() {
             if m.speed == 0.0 {
@@ -7593,6 +7605,7 @@ fn drive(
                 );
             } else if air_landing_crash {
                 crash_kind = CrashKind::Impact;
+                crash_hurts = limits.map(|_| landing_hurts(pre_linvel));
                 crash_lost = Some(
                     pre_linvel
                         .length()
@@ -7682,6 +7695,7 @@ fn drive(
                 angvel: pre_angvel,
                 start_lean,
                 lost,
+                hurts: crash_hurts.unwrap_or(lost),
                 kind: crash_kind,
             })
         } else {
@@ -9233,6 +9247,7 @@ fn bike_command(
                     angvel: pre_angvel,
                     start_lean,
                     lost,
+                    hurts: lost,
                     kind: CrashKind::Impact,
                 },
             ) {
@@ -12206,6 +12221,17 @@ mod tests {
         assert!(wipeout > 40.0 && wipeout <= CRASH_DAMAGE_MAX + 0.5, "{wipeout}");
         let huge = rules.damage(crash_fall_height(5000.0));
         assert!((huge - CRASH_DAMAGE_MAX).abs() < 0.5, "{huge}");
+    }
+
+    /// Film w15-r5: a drop at 2655 took the engine's 60 health and a leg's 30 besides the mod's.
+    #[test]
+    fn a_hard_landing_is_the_mods_to_charge_for() {
+        let rules = crate::falls::FallRules::default();
+        let damage = |went| rules.damage(crash_fall_height(landing_hurts(went)));
+        assert_eq!(damage(Vec3::new(-50.0, 0.0, -2655.0)), 0.0);
+        // Thrown at full speed the rider still slides along the road.
+        let slid = damage(Vec3::new(0.0, 1913.9, -2655.0));
+        assert!(slid > 40.0 && slid <= CRASH_DAMAGE_MAX + 0.5, "{slid}");
     }
 
     #[test]

@@ -36,6 +36,9 @@
 //!   `FSTArmorHeavySneak`), the player's at the listener, an NPC's at its feet. It plays
 //!   in god mode too: the landing is as hard [design]. The landing's own footstep
 //!   (`FST…Land`) and the hit's combat lines go on as before.
+//! - **Thrown off a ride** (a code mod's vehicle or animal, a bike): somebody seated has no fall,
+//!   and one who comes off falls from where they came off. While they lie as a ragdoll it is the
+//!   body that falls ([`Falls::body`]), not the character that waits where the seat was [design].
 //! - Not used: `fJumpFallVelocityMin` (2785 in FalloutNV.esm); what it limits is open.
 
 use fnv_extender::traits::*;
@@ -113,10 +116,35 @@ struct Airborne {
     seconds: f32,
 }
 
+/// A body slower than this, units a second downwards, is not falling [design].
+const BODY_FALLS: f32 = 300.0;
+
+/// A body lands once it has lost this share of its falling speed [design].
+const BODY_STOPPED: f32 = 0.5;
+
+/// A ragdoll's joints and air damping slow its fall: its height may be this many times the one
+/// its speed alone tells of [design]. A body that slid or rolled down is far under it.
+const BODY_DAMPED: f32 = 1.3;
+
+/// Seconds one thrown off a seat may take to become a ragdoll [design].
+const BODY_WITHIN: f32 = 3.0;
+
+/// The fall of a ragdoll, by its centre of mass.
+struct BodyFall {
+    /// The highest it was since it last landed.
+    top: f32,
+    /// The fastest it went down since then, zero or negative.
+    down: f32,
+}
+
 /// The falls in progress, by character.
 #[derive(Resource, Default)]
 pub struct Falls {
     open: HashMap<u32, Airborne>,
+    /// The ragdolls whose falls count in their characters' place, by actor.
+    bodies: HashMap<u32, BodyFall>,
+    /// Those a seat threw off whose ragdolls have not started, and the seconds they may take.
+    came_off: HashMap<u32, f32>,
     rules: Option<FallRules>,
     /// By worldspace: whether it is flagged "Don't Allow NPC Fall Damage".
     no_npc_damage: HashMap<u32, bool>,
@@ -170,6 +198,12 @@ impl Falls {
             self.open.remove(&id);
             return None;
         }
+        // It lies as a ragdoll, which falls for it.
+        let actor = if self.player == Some(id) { FormId::PLAYER_REF.0 } else { id };
+        if self.bodies.contains_key(&actor) {
+            self.open.remove(&id);
+            return None;
+        }
         let end = s.feet[2];
         if s.grounded {
             let fall = self.open.remove(&id);
@@ -215,6 +249,52 @@ impl Falls {
         for fall in self.open.values_mut() {
             fall.seconds = 0.0;
         }
+    }
+
+    /// The ragdoll of `actor` is with its centre of mass at height `z` and moves up at `vz`:
+    /// the height of the fall it has just ended, if it has. Its first call starts it there.
+    pub fn body(&mut self, actor: FormId, z: f32, vz: f32, gravity: f32) -> Option<f32> {
+        let b = self.bodies.entry(actor.0).or_insert(BodyFall { top: z, down: 0.0 });
+        b.top = b.top.max(z);
+        b.down = b.down.min(vz);
+        if b.down > -BODY_FALLS || vz < b.down * (1.0 - BODY_STOPPED) || gravity <= 0.0 {
+            return None;
+        }
+        let height = (b.top - z).min(BODY_DAMPED * b.down * b.down / (2.0 * gravity));
+        *b = BodyFall { top: z, down: vz.min(0.0) };
+        (height > 0.0).then_some(height)
+    }
+
+    /// A code mod's seat holds `actor`: no fall, however far it goes down.
+    pub fn seated(&mut self, actor: FormId) {
+        let id = if actor == FormId::PLAYER_REF { self.player } else { Some(actor.0) };
+        if let Some(id) = id {
+            self.forget(id);
+        }
+    }
+
+    /// A seat threw `actor` off: once they lie as a ragdoll, that is what falls.
+    pub fn came_off(&mut self, actor: FormId) {
+        self.came_off.insert(actor.0, BODY_WITHIN);
+    }
+
+    /// Those a seat threw off who lie as ragdolls by now (`lies`), each told once.
+    pub fn lying_now(&mut self, dt: f32, lies: impl Fn(u32) -> bool) -> Vec<u32> {
+        let mut now = Vec::new();
+        self.came_off.retain(|&actor, left| {
+            *left -= dt;
+            if lies(actor) {
+                now.push(actor);
+                return false;
+            }
+            *left > 0.0
+        });
+        now
+    }
+
+    /// The ragdoll of `actor` is gone, or in the water: its fall is forgotten.
+    pub fn body_gone(&mut self, actor: FormId) {
+        self.bodies.remove(&actor.0);
     }
 
     /// Forget a character's fall (seated, flying, put down on something).
@@ -472,6 +552,114 @@ mod tests {
         f.step(14, 80.0, &step(0.0, true, Some(10.0), false), DT);
         f.step(14, 100.0, &step(90.0, false, None, false), DT);
         assert_eq!(f.player_top(), Some(100.0));
+    }
+
+    const G: f32 = 686.0;
+
+    /// Let the body of `actor` fall from `from` onto `ground`, already going up at `vz`.
+    fn drop_body(f: &mut Falls, actor: FormId, from: f32, ground: f32, mut vz: f32) -> Option<f32> {
+        let mut z = from;
+        f.body(actor, z, vz, G);
+        while z > ground {
+            vz -= G * DT;
+            z += vz * DT;
+            assert_eq!(f.body(actor, z.max(ground), vz, G), None, "still falling at {z}");
+        }
+        f.body(actor, ground, 0.0, G)
+    }
+
+    #[test]
+    fn a_ridden_drop_is_no_fall_of_the_rider() {
+        let rules = FallRules::default();
+        // The player, and a companion.
+        for (id, actor) in [(1, FormId::PLAYER_REF), (77, FormId(77))] {
+            let mut f = Falls::default();
+            f.note_player(1);
+            // In the air as they got on; ridden 711 units down, thrown at ground level: the seat is
+            // some 80 units up, and the crash threw them downwards as fast as they came.
+            f.step(id, 2000.0, &step(1990.0, false, None, false), DT);
+            f.forget(id);
+            f.step(id, 1289.0, &step(1288.0, false, None, false), DT);
+            let hit = drop_body(&mut f, actor, 1289.0, 1210.0, -2000.0).unwrap_or(0.0);
+            assert_eq!(rules.damage(hit), 0.0, "{hit}");
+            // Its character came down beside the bike meanwhile: that is no second fall.
+            assert_eq!(f.step(id, 1230.0, &step(1209.0, true, Some(400.0), false), DT), None);
+            // Up again, and an ordinary fall counts as ever.
+            f.body_gone(actor);
+            f.step(id, 900.0, &step(890.0, false, None, false), DT);
+            let (h, _) = f.step(id, 890.0, &step(200.0, true, Some(900.0), false), DT).expect("landed");
+            assert!((h - 700.0).abs() < 1e-3, "{h}");
+        }
+    }
+
+    #[test]
+    fn thrown_off_an_edge_the_body_pays_for_what_it_falls() {
+        let rules = FallRules::default();
+        let mut f = Falls::default();
+        // Ridden down to 1289 first; the 700 units below are the body's own.
+        let h = drop_body(&mut f, FormId::PLAYER_REF, 1289.0, 589.0, 0.0).expect("landed");
+        assert!((h - 700.0).abs() < 1.0, "{h}");
+        assert!((rules.damage(h) - rules.damage(700.0)).abs() < 1.0);
+        // It lies there: once only.
+        for _ in 0..30 {
+            assert_eq!(f.body(FormId::PLAYER_REF, 589.0, -5.0, G), None);
+        }
+        // Thrown up first, it falls from the top of that.
+        let h = drop_body(&mut f, FormId(77), 1000.0, 400.0, 400.0).expect("landed");
+        assert!((h - 716.0).abs() < 8.0, "{h}");
+    }
+
+    #[test]
+    fn a_body_that_rolls_down_a_slope_does_not_fall() {
+        let mut f = Falls::default();
+        let mut z = 2000.0;
+        for _ in 0..240 {
+            z -= 320.0 * DT;
+            assert_eq!(f.body(FormId(77), z, -320.0, G), None);
+        }
+        let h = f.body(FormId(77), z, 0.0, G).unwrap_or(0.0);
+        assert_eq!(FallRules::default().damage(h), 0.0, "{h}");
+    }
+
+    /// An NPC on a mod's animal keeps its character, which is put back at the seat every frame.
+    #[test]
+    fn a_seated_character_builds_up_no_fall() {
+        for (held, fell) in [(true, false), (false, true)] {
+            let mut f = Falls::default();
+            let mut z = 2000.0;
+            for _ in 0..40 {
+                if held {
+                    f.seated(FormId(77));
+                }
+                f.step(77, z, &step(z - 1.0, false, None, false), DT);
+                z -= 25.0;
+            }
+            let (h, _) = f.step(77, z, &step(z - 20.0, true, Some(100.0), false), DT).expect("landed");
+            assert_eq!(FallRules::default().damage(h) > 0.0, fell, "{h}");
+        }
+    }
+
+    #[test]
+    fn one_thrown_off_a_seat_is_told_once_as_it_lies() {
+        let mut f = Falls::default();
+        f.came_off(FormId(77));
+        assert!(f.lying_now(0.1, |_| false).is_empty());
+        assert_eq!(f.lying_now(0.1, |_| true), [77]);
+        assert!(f.lying_now(0.1, |_| true).is_empty());
+        // It never lay down.
+        f.came_off(FormId(78));
+        assert!(f.lying_now(BODY_WITHIN, |_| false).is_empty());
+        assert!(f.lying_now(0.1, |_| true).is_empty());
+    }
+
+    #[test]
+    fn getting_off_on_the_ground_is_no_fall() {
+        let mut f = Falls::default();
+        f.step(1, 2000.0, &step(1990.0, false, None, false), DT);
+        // Seated, ridden down, and put on the ground beside it.
+        f.forget(1);
+        assert_eq!(f.step(1, 1210.0, &step(1210.0, true, None, false), DT), None);
+        assert_eq!(f.step(1, 1210.0, &step(1209.0, true, Some(50.0), false), DT), None);
     }
 
     #[test]
