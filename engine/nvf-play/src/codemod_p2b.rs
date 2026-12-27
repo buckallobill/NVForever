@@ -3479,7 +3479,11 @@ fn cast_ray_batch_on_phys(
     rays: &[RaySegment],
     filter: RayFilter,
 ) -> Vec<Option<HostRayHit>> {
-    let phys_filter = phys_filter_for_ray_filter(filter);
+    let mut phys_filter = phys_filter_for_ray_filter(filter);
+    if phys_filter.no_dynamic {
+        // The host's vehicles are kinematic on a co-op guest: a mod hears the same on both.
+        phys_filter.exclude.extend(phys.world.vehicle_proxies());
+    }
     let mut out = Vec::with_capacity(rays.len().min(MAX_RAYCAST_BATCH));
     for r in rays.iter().take(MAX_RAYCAST_BATCH) {
         let d = [r.to[0] - r.from[0], r.to[1] - r.from[1], r.to[2] - r.from[2]];
@@ -6386,6 +6390,27 @@ mod tests {
         assert_eq!(queries.water_surface_at([512.0, 512.0, -300.0]), Some(64.0));
         assert_eq!(queries.water_surface_at([512.0, 512.0, 900.0]), Some(64.0));
         assert_eq!(queries.water_surface_at([-512.0, 512.0, 0.0]), None);
+    }
+
+    #[test]
+    fn static_only_rays_pass_a_vehicle_on_a_guest_as_on_the_host() {
+        let mut phys = PhysState::default();
+        let car = fnv_phys::VEHICLE_PHYS_ID_BASE + 7;
+        phys.world.add_vehicle(car, fnv_phys::VehicleSpawnSpec {
+            drive_kind: fnv_phys::DriveKind::Wheeled, mass: 1000.0, half_extents: [70.0, 180.0, 28.0], com_offset: [0.0; 3],
+            wheels: Vec::new(), tuning: Default::default(), position: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0],
+        }).unwrap();
+        assert!(phys.world.add_static_box(1, [300.0, 0.0, 0.0], [10.0, 200.0, 200.0]));
+        // From in front of it, and from inside it as a door's rays start.
+        let rays = [-300.0, 0.0].map(|x| RaySegment { from: [x, 0.0, 0.0], to: [600.0, 0.0, 0.0] });
+        let hits = |phys: &mut PhysState, filter| {
+            cast_ray_batch_on_phys(phys, &rays, filter).into_iter().map(|h| h.unwrap().point[0]).collect::<Vec<_>>()
+        };
+        let host = hits(&mut phys, RayFilter::StaticOnly);
+        assert!(host.iter().all(|x| (x - 290.0).abs() < 1.0), "the wall behind it: {host:?}");
+        assert!(phys.world.set_vehicle_proxy_pose(car, [0.0; 3], [0.0, 0.0, 0.0, 1.0]));
+        assert_eq!(hits(&mut phys, RayFilter::StaticOnly), host, "a guest's stand-in");
+        assert!(hits(&mut phys, RayFilter::Sight)[0] < 0.0, "sight still meets it");
     }
 
     #[test]

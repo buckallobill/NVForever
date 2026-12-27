@@ -782,6 +782,12 @@ impl PhysWorld {
         true
     }
 
+    /// The vehicles [`Self::set_vehicle_proxy_pose`] places. They are kinematic here, so
+    /// [`crate::world::Filter::no_dynamic`] alone does not leave them out.
+    pub fn vehicle_proxies(&self) -> impl Iterator<Item = crate::Key> + '_ {
+        self.vehicles.iter().filter(|(_, v)| v.proxy).map(|(&id, _)| crate::Key::Ref(id))
+    }
+
     /// Put `vehicle_id` at `position` (game units) and `rotation` (quaternion xyzw) at rest,
     /// keeping its joints, occupants and tuning. False when there is no such vehicle, it is a
     /// co-op proxy or the pose is not finite.
