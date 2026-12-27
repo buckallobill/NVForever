@@ -23,11 +23,14 @@ use fnv_save::{
     SavedCodemodQuest,
 };
 use fnv_sim::FormId;
+use crate::script_events::{Objective, QuestNotice};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Maximum pending barter requests queued per frame [design].
 pub const MAX_PENDING_BARTER: usize = 4;
+/// Quest lines kept between two frames [design].
+const MAX_QUEST_NOTICES: usize = 64;
 /// Maximum simultaneous active status effects owned by a single mod [design].
 pub const MAX_ACTIVE_EFFECTS_PER_MOD: usize = 64;
 
@@ -52,9 +55,15 @@ pub struct CodemodQuestRecord {
     pub stage: u16,
     pub log_entry: Option<String>,
     pub objectives: BTreeMap<u32, CodemodObjectiveRecord>,
+    /// Its end has been told on screen, or it came finished out of a save.
+    pub end_told: bool,
 }
 
 impl CodemodQuestRecord {
+    fn has_failed(&self) -> bool {
+        self.objectives.values().all(|o| o.state == ObjectiveState::Failed)
+    }
+
     pub fn is_done(&self) -> bool {
         !self.objectives.is_empty()
             && self
@@ -150,6 +159,8 @@ struct Phase2c1State {
     quests: BTreeMap<(String, String), CodemodQuestRecord>,
     quest_by_form: BTreeMap<u32, (String, String)>,
     force_active_quest: Option<u32>,
+    /// Quest lines for the left of the view, drained every frame ([`Self::take_quest_notices`]).
+    quest_notices: Vec<QuestNotice>,
 
     markers: BTreeMap<(String, String), CodemodMarkerRecord>,
     marker_by_form: BTreeMap<u32, (String, String)>,
@@ -258,6 +269,7 @@ impl Phase2c1State {
                     stage: 0,
                     log_entry: None,
                     objectives: BTreeMap::new(),
+                    end_told: false,
                 };
                 if let Some(saved) = self.saved_quests.remove(&key) {
                     rec.stage = saved.stage;
@@ -289,6 +301,7 @@ impl Phase2c1State {
                             },
                         );
                     }
+                    rec.end_told = rec.is_done();
                 }
                 if rec.active {
                     self.force_active_quest = Some(form_id);
@@ -327,6 +340,26 @@ impl Phase2c1State {
                     if q.objectives.contains_key(&obj_id)
                         || q.objectives.len() < fnv_save::MAX_CODEMOD_QUEST_OBJECTIVES
                     {
+                        // As for the game's own quests: the first objective brings the
+                        // quest's name, and an objective is told when it is shown and when
+                        // it is completed. New words or a new place tell nothing.
+                        let before = q.objectives.get(&obj_id).map(|o| o.state);
+                        let told = match state {
+                            ObjectiveState::Active => before.is_none(),
+                            ObjectiveState::Completed => before == Some(ObjectiveState::Active),
+                            ObjectiveState::Failed => false,
+                        };
+                        if told && self.quest_notices.len() < MAX_QUEST_NOTICES {
+                            if q.objectives.is_empty() {
+                                self.quest_notices.push(QuestNotice::Added(q.title.clone()));
+                            }
+                            self.quest_notices.push(QuestNotice::Objectives(vec![Objective {
+                                quest: q.form_id,
+                                index: i32::try_from(obj_id).unwrap_or(i32::MAX),
+                                text: text.clone(),
+                                completed: state == ObjectiveState::Completed,
+                            }]));
+                        }
                         q.objectives.insert(
                             obj_id,
                             CodemodObjectiveRecord {
@@ -585,6 +618,21 @@ impl Phase2c1State {
                 }
             }
         }
+    }
+
+    /// The quest lines since the last call. A quest's end is looked at here, once a frame,
+    /// so a mod can complete one objective and show the next in either order.
+    fn take_quest_notices(&mut self) -> Vec<QuestNotice> {
+        let mut out = std::mem::take(&mut self.quest_notices);
+        for q in self.quests.values_mut() {
+            let done = q.is_done();
+            if done && !q.end_told {
+                let title = q.title.clone();
+                out.push(if q.has_failed() { QuestNotice::Failed(title) } else { QuestNotice::Completed(title) });
+            }
+            q.end_told = done;
+        }
+        out
     }
 
     fn release_token(&mut self, owner: &OwnerScope, token: HandleToken) {
@@ -970,6 +1018,7 @@ impl Phase2c1Bridge {
     ) {
         let mut st = self.lock();
         st.saved_quests.clear();
+        st.quest_notices.clear();
         st.saved_markers.clear();
         st.saved_effects.clear();
         st.active_effects.clear();
@@ -1010,6 +1059,7 @@ impl Phase2c1Bridge {
                             },
                         );
                     }
+                    live.end_told = live.is_done();
                 } else {
                     st.saved_quests.insert(key, sq);
                 }
@@ -1151,6 +1201,7 @@ pub fn sync_phase2c1_world(
     state: Res<State<crate::PlayState>>,
     mut next_state: ResMut<NextState<crate::PlayState>>,
     time: Res<Time>,
+    mut quest_lines: Option<ResMut<crate::quest_messages::QuestMessages>>,
 ) {
     let resolve_ref = |raw: u32| -> u32 {
         p2c.as_deref()
@@ -1166,6 +1217,15 @@ pub fn sync_phase2c1_world(
     };
 
     let mut st = bridge.lock();
+
+    let quest_notices = st.take_quest_notices();
+    let quest_lines_off = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.ui.quest_messages_off);
+    if let Some(lines) = quest_lines.as_deref_mut().filter(|_| !quest_lines_off) {
+        for n in quest_notices {
+            info!("code mod quest line: {}", crate::quest_messages::describe(&n));
+            lines.push(n);
+        }
+    }
 
     // 1. Tick active status effects during Playing state.
     if dt > 0.0 && !st.active_effects.is_empty() {
@@ -1734,6 +1794,66 @@ mod tests {
             InstanceGeneration(1),
             TierKind::Gameplay,
         )
+    }
+
+    #[test]
+    fn a_mods_quest_is_told_on_screen_like_the_games_own() {
+        let bridge = Phase2c1Bridge::new();
+        let owner = test_owner("salvage");
+        let register = || {
+            Phase2c1Action::Command(Phase2c1Command::RegisterQuest {
+                owner: owner.clone(),
+                token: HandleToken::new(10).unwrap(),
+                spec: QuestSpec {
+                    quest_key: "salvage_01".into(),
+                    title: "Scrap Run".into(),
+                    description: String::new(),
+                    priority: 50,
+                    active: false,
+                },
+            })
+        };
+        let set = |obj_id: u32, text: &str, state: ObjectiveState| {
+            Phase2c1Action::Command(Phase2c1Command::SetQuestObjective {
+                owner: owner.clone(),
+                quest_key: "salvage_01".into(),
+                obj_id,
+                text: text.into(),
+                target: ObjectiveTarget::None,
+                state,
+            })
+        };
+        let told = |b: &Phase2c1Bridge| b.lock().take_quest_notices().iter().map(crate::quest_messages::describe).collect::<Vec<_>>();
+        let line = |index: i32, text: &str, completed: bool| {
+            crate::quest_messages::describe(&QuestNotice::Objectives(vec![Objective { quest: CODEMOD_QUEST_FORM_BASE, index, text: text.into(), completed }]))
+        };
+        let added = crate::quest_messages::describe(&QuestNotice::Added("Scrap Run".into()));
+        let ended = crate::quest_messages::describe(&QuestNotice::Completed("Scrap Run".into()));
+
+        bridge.apply_actions(&[register()]);
+        assert!(told(&bridge).is_empty(), "a quest without objectives says nothing");
+        bridge.apply_actions(&[set(10, "Look at the wreck.", ObjectiveState::Active)]);
+        assert_eq!(told(&bridge), [added, line(10, "Look at the wreck.", false)]);
+        // The same again, or with other words, is not news.
+        bridge.apply_actions(&[set(10, "Look at the wreck.", ObjectiveState::Active), set(10, "Look at it.", ObjectiveState::Active)]);
+        assert!(told(&bridge).is_empty());
+        // One done and the next shown: the quest has not ended in between. One that comes
+        // completed was never shown.
+        bridge.apply_actions(&[set(10, "Look at it.", ObjectiveState::Completed), set(15, "Unseen.", ObjectiveState::Completed), set(20, "Fix it.", ObjectiveState::Active)]);
+        assert_eq!(told(&bridge), [line(10, "Look at it.", true), line(20, "Fix it.", false)]);
+        bridge.apply_actions(&[set(20, "Fix it.", ObjectiveState::Completed)]);
+        assert_eq!(told(&bridge), [line(20, "Fix it.", true), ended]);
+        assert!(told(&bridge).is_empty(), "the end is told once");
+
+        // Loading the finished quest tells none of it again.
+        let section = bridge.export_world_section();
+        let loaded: BTreeSet<String> = ["salvage".to_string()].into();
+        let other = Phase2c1Bridge::new();
+        other.import_world_section(section.clone(), &loaded);
+        other.apply_actions(&[register(), set(20, "Fix it.", ObjectiveState::Completed)]);
+        assert!(told(&other).is_empty());
+        bridge.import_world_section(section, &loaded);
+        assert!(told(&bridge).is_empty());
     }
 
     #[test]

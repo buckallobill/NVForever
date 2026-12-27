@@ -2455,6 +2455,15 @@ fn apply_spec_to_base_form(base: &mut BaseForm, spec: &RuntimeFormSpec) {
     }
 }
 
+/// The seconds a greeting stays before the choices come: it has no voice to time it. A key
+/// skips it, as any line [design].
+pub(crate) fn reading_secs(text: &str) -> f32 {
+    if text.trim().is_empty() {
+        return 0.0;
+    }
+    (1.0 + text.chars().count() as f32 * 0.06).clamp(2.0, 14.0)
+}
+
 /// Process pending `open-dialogue` calls, keyboard/click choice selection, and
 /// `on-dialogue-choice` responses for Code Mods 0.2 programmatic dialogue.
 #[allow(clippy::too_many_arguments)]
@@ -2497,8 +2506,8 @@ fn codemod_dialogue_input(
                     npc,
                     speaker_name,
                     node_id: root.node_id,
+                    line_remaining: reading_secs(&root.greeting),
                     line_text: Some(root.greeting),
-                    line_remaining: 0.0,
                     choices: evaluated,
                     selected: 0,
                     close_after_line: false,
@@ -2936,6 +2945,14 @@ mod tests {
         })]);
         assert!(bridge.active_dialogue().is_none());
         assert!(bridge.find_dialogue_root(0x14, None, Some("root")).is_none());
+    }
+
+    #[test]
+    fn a_greeting_stays_long_enough_to_read() {
+        assert_eq!(reading_secs(" "), 0.0);
+        assert_eq!(reading_secs("Hey."), 2.0);
+        assert!((reading_secs(&"a".repeat(100)) - 7.0).abs() < 1e-3);
+        assert_eq!(reading_secs(&"a".repeat(1000)), 14.0);
     }
 
     #[test]
