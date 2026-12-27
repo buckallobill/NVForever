@@ -716,6 +716,11 @@ actor. The bone is taken as this very frame draws it, with animation, IK, the vi
 swing and the first-person arms' own field of view in it. A bone from
 `anim_ik.actor_bone` is a frame old by the time a rig written to it is drawn.
 
+**`anim_ik.set_ik_target`** on another player, a companion or an NPC bends the limb from
+the pose the body is about to be drawn in, on foot or on a seat, whoever posed it. Clear
+the layer and the body is back in that pose in the next frame. A layer that cannot be
+applied (no living body here, or not the bones named) says so once in the log.
+
 ```luau
 assert(anim_ik.set_rig_drawing(rope, "between"))
 assert(anim_ik.tie_rig_joint(rope, "Ring0", {

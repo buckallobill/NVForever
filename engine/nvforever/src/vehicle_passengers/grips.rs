@@ -323,4 +323,102 @@ mod tests {
         assert!(left > 1.0 - REACH - 3.0 * dt, "{left}");
         assert!(shown.windows(2).all(|w| (w[1] - w[0]).abs() <= step + 1e-5), "{shown:?}");
     }
+
+    /// A friend at the bars is posed whole after every bone override, so a mod's leg target on them was accepted
+    /// and lost; and on a body a mod poses it was solved from the pose under the mod's.
+    #[test]
+    fn a_mods_leg_target_moves_a_friend_at_the_bars_and_a_posed_npc_on_foot() {
+        use crate::codemod_anim_ik::drawn::DrawnIkPlugin;
+        use bevy::transform::{TransformPlugin, TransformSystems};
+        use nvf_assets::actor::spawn_actor;
+        use nvf_assets::bone_overrides::{BoneOverridePlugin, BoneOverrideSystems, BoneOverrides};
+        use nvf_play::codemod_p3e::Phase3eBridge;
+        use nvf_play::codemod_p3e::fnv_codemod::modifiers::{InstanceGeneration, LayerName, OwnerScope, SessionEpoch, TierKind};
+        use nvf_play::codemod_p3e::fnv_codemod::phase3e::{IkLimb, IkSolver, IkSubject, IkTargetSpec, Phase3eAction, Phase3eCommand, Phase3eHost};
+
+        const FRIEND: u32 = nvf_play::coop_downed::PUPPET_BASE + 2;
+        const NPC: u32 = 0x0010_0001;
+        let skel = rider_test_skeleton();
+        let bone = |name: &str| skel.by_name[name];
+        let bridge = Phase3eBridge::default();
+        let (mut app, _files) = crate::outfits::tests::asset_fixture_with(|_| {});
+        app.add_plugins((MinimalPlugins, TransformPlugin, BoneOverridePlugin, DrawnIkPlugin))
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_millis(16)))
+            .insert_resource(bridge.clone())
+            .init_resource::<Hands>()
+            .add_systems(First, restore)
+            .add_systems(
+                PostUpdate,
+                (lock_seated_rigs, hold).chain().after(BoneOverrideSystems::Apply).before(TransformSystems::Propagate),
+            );
+
+        let spawn = |app: &mut App, reference: u32, at: Vec3| {
+            // Under the scene's turn from game space, as every body is.
+            let scene = app.world_mut().spawn(Transform::from_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2))).id();
+            let mut commands = app.world_mut().commands();
+            let actor = spawn_actor(&mut commands, scene, Transform::from_translation(at), &skel, &[]);
+            commands.entity(actor.root).insert(ActorRig {
+                reference, base: 1, body: 1, skeleton: "npc.nif".into(), skel: skel.clone(), nodes: actor.nodes.clone(), base_scale: 1.0,
+            });
+            app.world_mut().flush();
+            actor.nodes
+        };
+        let friend = spawn(&mut app, FRIEND, Vec3::ZERO);
+        let npc = spawn(&mut app, NPC, Vec3::new(400.0, 0.0, 0.0));
+
+        // The friend rides; the NPC's hips are held low by a mod's pose.
+        let frame = Quat::from_rotation_z(0.7);
+        let origin = Vec3::new(100.0, 40.0, 0.0);
+        let at = |x: f32, y: f32, z: f32| origin + frame * Vec3::new(x, y, z);
+        let bars = [at(-24.0, 30.0, 75.0), at(24.0, 30.0, 75.0)];
+        let rider = at(0.0, -10.0, 55.0);
+        let pose = RidePose {
+            bike_origin: origin, rider, bike_frame: frame, grips: bars.map(Some),
+            pegs: [Some(at(-14.0, -8.0, 22.0)), Some(at(14.0, -8.0, 22.0))],
+            ..default()
+        }.at_the_bars(bike_rotation_from_frame(frame), 900.0, (0.0, 0.0), 2.0);
+        let bike = app.world_mut().spawn(Transform::IDENTITY).id();
+        let nodes = bars.map(|p| Some(app.world_mut().spawn((Transform::from_translation(space::to_bevy(p.to_array())), ChildOf(bike))).id()));
+        let mut grips = SeatGrips::new(bike, nodes, pose.hands).unwrap();
+        grips.ride = Some(pose);
+        app.world_mut().entity_mut(friend[0]).insert(VehicleSeatedPose {
+            clip: None, elapsed: 0.0, bip01_z: 0.0, marker: rider, frame, grips: Some(grips),
+        });
+        let pelvis = bone("Bip01 Pelvis");
+        let low = Transform::from_translation(skel.locals[pelvis].translation - Vec3::Z * 20.0);
+        app.world_mut().resource_mut::<BoneOverrides>().set_local_override("pose", 0, npc[0], pelvis as u32, low);
+
+        let place = |app: &App, node: Entity| Vec3::from_array(space::to_game(app.world().get::<GlobalTransform>(node).unwrap().translation()));
+        let owner = OwnerScope::new(SessionEpoch::FIRST, "legs", InstanceGeneration(1), TierKind::Gameplay);
+        let layer = LayerName::new("slide-leg").unwrap();
+        let act = |command: Phase3eCommand| bridge.apply_actions(&[Phase3eAction::Command { owner: owner.clone(), command }]);
+        let (knee, foot) = (bone("Bip01 R Calf"), bone("Bip01 R Foot"));
+        app.update();
+        for (what, actor, nodes, by) in [
+            ("a friend at the bars", FRIEND, &friend, frame * Vec3::new(10.0, -6.0, -8.0)),
+            ("an NPC on foot", NPC, &npc, Vec3::new(6.0, 12.0, 18.0)),
+        ] {
+            app.update();
+            let (seat, bent) = (place(&app, nodes[foot]), place(&app, nodes[knee]));
+            let target = seat + by;
+            for _ in 0..4 {
+                // As a mod does it: the last frame's layer cleared, this frame's set.
+                act(Phase3eCommand::ClearIkTarget { layer: layer.clone() });
+                act(Phase3eCommand::SetIkTarget {
+                    layer: layer.clone(),
+                    spec: IkTargetSpec {
+                        subject: IkSubject::Actor(actor), solver: IkSolver::TwoBone, limb: IkLimb::RightLeg, chain_bones: Vec::new(),
+                        target_pos: target.to_array(), pole_vec: Some((bent + frame * Vec3::Y * 40.0).to_array()), weight: 1.0, iterations: 10,
+                    },
+                });
+                app.update();
+                let drawn = place(&app, nodes[foot]);
+                assert!(drawn.distance(target) < 0.5, "{what}: the foot is drawn at {drawn}, its target {target}, the seat has it at {seat}");
+            }
+            act(Phase3eCommand::ClearIkTarget { layer: layer.clone() });
+            app.update();
+            let drawn = place(&app, nodes[foot]);
+            assert!(drawn.distance(seat) < 1.0, "{what}: back in its own pose at {seat}, not {drawn}");
+        }
+    }
 }

@@ -35,10 +35,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use fnv_codemod::modifiers::OwnerScope;
 use fnv_codemod::owned_handles::HandleToken;
 use fnv_codemod::phase3e::{
-    IkLimb, IkSolver, IkSubject, RagdollBoneGroup, RigDrawing, MAX_ACTIVE_CLIPS_PER_RIG,
+    IkLimb, IkSolver, IkSubject, IkTargetSpec, RagdollBoneGroup, RigDrawing, MAX_ACTIVE_CLIPS_PER_RIG,
 };
 
 mod chains;
+pub(crate) mod drawn;
 mod ties;
 
 const PLAYER_REF: u32 = FormId::PLAYER_REF.0;
@@ -52,7 +53,7 @@ impl Plugin for CodemodAnimIkPlugin {
         if !app.is_plugin_added::<BoneOverridePlugin>() {
             app.add_plugins(BoneOverridePlugin);
         }
-        app.init_resource::<AnimIkRuntime>()
+        app.add_plugins(drawn::DrawnIkPlugin)
             .init_resource::<AnimIkV04Runtime>()
             .add_systems(
                 Update,
@@ -559,6 +560,26 @@ pub struct AnimIkRuntime {
     pub active_override_mods: HashSet<String>,
     pub retired_override_mods: Vec<String>,
     next_rig_ref_seq: u32,
+    /// The IK layers told of in the log: by mod, layer, actor and what was in the way.
+    told: HashSet<(String, String, u32, &'static str)>,
+}
+
+/// What can keep an IK layer off an actor.
+const NO_BODY: &str = "the actor has no living body here";
+const NO_BONES: &str = "its body has fewer than two of the bones named";
+const NO_PLACE: &str = "its bones have no place yet";
+
+/// The most IK layers [`AnimIkRuntime::tell_unapplied`] tells of.
+const MAX_TOLD: usize = 256;
+
+impl AnimIkRuntime {
+    /// Say once in the log that `layer` does nothing, and why: the call itself was accepted.
+    fn tell_unapplied(&mut self, layer: &ActiveIkLayer, actor: u32, why: &'static str) {
+        let mod_id = layer.owner.mod_id.to_string();
+        if self.told.len() < MAX_TOLD && self.told.insert((mod_id, layer.layer.as_str().to_owned(), actor, why)) {
+            warn!("codemod[{}]: IK layer {} on actor {actor:08X} is not applied: {why}", layer.owner.mod_id, layer.layer.as_str());
+        }
+    }
 }
 
 fn game_transform_to_bevy(pos: [f32; 3], rot: [f32; 4], scale: f32) -> Transform {
@@ -1040,6 +1061,52 @@ type LivingActorRigQuery<'w, 's> = Query<
 /// Everyone with a skeleton of their own, those who lie as a ragdoll too.
 type ActorRigQuery<'w, 's> = Query<'w, 's, (Entity, &'static ActorRig), (With<LiveSkeleton>, Without<DrawOnly>)>;
 
+fn world_ref(actor: u32, p2c: Option<&Phase2cBridge>) -> u32 {
+    p2c.map_or(actor, |b| b.resolve_world_ref(actor))
+}
+
+/// The bones `spec` bends, as far as the skeleton has them. `None` for less than a chain.
+fn chain_bones(skel: &LiveSkeleton, spec: &IkTargetSpec) -> Option<Vec<u32>> {
+    let find = |name: &str| find_live_bone_index(skel, name);
+    let bones: Vec<u32> = if spec.chain_bones.is_empty() {
+        default_limb_bones(spec.limb).iter().filter_map(|name| find(name)).collect()
+    } else {
+        spec.chain_bones.iter().filter_map(|name| find(name)).collect()
+    };
+    (bones.len() >= 2).then_some(bones)
+}
+
+/// What brings a chain to its target: how each bone but the last turns, in its parent's frame.
+/// `world` is where the bones are, `locals` the same places under their parents.
+fn chain_turns(spec: &IkTargetSpec, world: &[Transform], locals: &[Transform]) -> Vec<Quat> {
+    let orig_pos: Vec<Vec3> = world.iter().map(|t| t.translation).collect();
+    let target = nvf_play::space::to_bevy(spec.target_pos);
+    let pole = spec.pole_vec.map(nvf_play::space::to_bevy);
+    let solved_pos: Vec<Vec3> = match spec.solver {
+        IkSolver::TwoBone if orig_pos.len() >= 3 => {
+            let (new_mid, new_end) = solve_two_bone_ik(orig_pos[0], orig_pos[1], orig_pos[2], target, pole);
+            vec![orig_pos[0], new_mid, new_end]
+        }
+        _ => solve_fabrik_ik(&orig_pos, target, pole, spec.iterations),
+    };
+    let mut accum_world_rot = Quat::IDENTITY;
+    chain_world_deltas(&orig_pos, &solved_pos)
+        .into_iter()
+        .zip(world.iter().zip(locals))
+        .map(|(delta_world, (world, local))| {
+            let base_parent_world_rot = (world.rotation * local.rotation.inverse()).normalize();
+            let parent_world_rot = (accum_world_rot * base_parent_world_rot).normalize();
+            accum_world_rot = (delta_world * accum_world_rot).normalize();
+            (parent_world_rot.inverse() * delta_world * parent_world_rot).normalize()
+        })
+        .collect()
+}
+
+/// `rotation` turned `by` in its parent's frame, as far as `weight`.
+fn turned(rotation: Quat, by: Quat, weight: f32) -> Quat {
+    rotation.slerp((by * rotation).normalize(), weight).normalize()
+}
+
 fn resolve_actor_entity(
     actor_ref: u32,
     p2c: Option<&Phase2cBridge>,
@@ -1047,7 +1114,7 @@ fn resolve_actor_entity(
     player: Option<&PlayerBody>,
     skeletons: &Query<(), (With<LiveSkeleton>, Without<Corpse>)>,
 ) -> Option<Entity> {
-    let resolved = p2c.map_or(actor_ref, |b| b.resolve_world_ref(actor_ref));
+    let resolved = world_ref(actor_ref, p2c);
     if resolved == PLAYER_REF {
         return player
             .and_then(PlayerBody::third_person_root)
@@ -1333,6 +1400,7 @@ fn drain_anim_ik_ops(
                         p4b.unbind_rig_ref(key.1);
                     }
                 }
+                runtime.told.retain(|(mod_id, ..)| mod_id.as_str() != &*owner.mod_id);
                 let mod_key = format!("{ANIM_IK_OVERRIDE_PREFIX}{}", owner.mod_id);
                 runtime.retired_override_mods.push(mod_key);
             }
@@ -1809,6 +1877,9 @@ fn prepare_anim_ik_actors(
     let mut needed_actors = HashSet::new();
     for layer in bridge.active_ik_layers() {
         if let IkSubject::Actor(actor_ref) = layer.spec.subject {
+            if world_ref(actor_ref, p2c.as_deref()) != PLAYER_REF {
+                continue;
+            }
             if let Some(root) = resolve_actor_entity(
                 actor_ref,
                 p2c.as_deref(),
@@ -1821,6 +1892,9 @@ fn prepare_anim_ik_actors(
         }
     }
     for layer in bridge.active_ragdoll_layers() {
+        if world_ref(layer.spec.actor, p2c.as_deref()) != PLAYER_REF {
+            continue;
+        }
         if let Some(root) = resolve_actor_entity(
             layer.spec.actor,
             p2c.as_deref(),
@@ -1838,6 +1912,7 @@ fn prepare_anim_ik_actors(
     runtime.tracked_actors = needed_actors;
 }
 
+/// The layers on the player's own body. Everyone else's are laid by [`drawn`].
 #[allow(clippy::too_many_arguments)]
 fn apply_anim_ik_actor_overrides(
     bridge: Option<Res<Phase3eBridge>>,
@@ -1873,6 +1948,10 @@ fn apply_anim_ik_actor_overrides(
         let IkSubject::Actor(actor_ref) = layer.spec.subject else {
             continue;
         };
+        let weight = layer.spec.weight.clamp(0.0, 1.0);
+        if world_ref(actor_ref, p2c.as_deref()) != PLAYER_REF || weight <= 1e-5 {
+            continue;
+        }
         let Some(root) = resolve_actor_entity(
             actor_ref,
             p2c.as_deref(),
@@ -1880,81 +1959,32 @@ fn apply_anim_ik_actor_overrides(
             player.as_deref(),
             &skeletons_flag,
         ) else {
+            runtime.tell_unapplied(layer, PLAYER_REF, NO_BODY);
             continue;
         };
         let Ok(skel) = live_skels.get(root) else {
             continue;
         };
-        let bone_names: Vec<&str> = if !layer.spec.chain_bones.is_empty() {
-            layer.spec.chain_bones.iter().map(String::as_str).collect()
-        } else {
-            default_limb_bones(layer.spec.limb).to_vec()
+        let Some(bone_indices) = chain_bones(skel, &layer.spec) else {
+            runtime.tell_unapplied(layer, PLAYER_REF, NO_BONES);
+            continue;
         };
-        let bone_indices: Vec<u32> = bone_names
-            .iter()
-            .filter_map(|name| find_live_bone_index(skel, name))
-            .collect();
-        if bone_indices.len() < 2 {
+        let world: Option<Vec<Transform>> = bone_indices.iter().map(|&i| overrides.world_transform(root, i)).collect();
+        let locals: Option<Vec<Transform>> = bone_indices.iter().map(|&i| overrides.local_transform(root, i)).collect();
+        let Some((world, locals)) = world.zip(locals) else {
+            runtime.tell_unapplied(layer, PLAYER_REF, NO_PLACE);
             continue;
-        }
-        let mut world_tfs = Vec::with_capacity(bone_indices.len());
-        let mut valid = true;
-        for &idx in &bone_indices {
-            if let Some(tf) = overrides.world_transform(root, idx) {
-                world_tfs.push(tf);
-            } else {
-                valid = false;
-                break;
-            }
-        }
-        if !valid {
-            continue;
-        }
-        let orig_pos: Vec<Vec3> = world_tfs.iter().map(|t| t.translation).collect();
-        let target_bevy = nvf_play::space::to_bevy(layer.spec.target_pos);
-        let pole_bevy = layer.spec.pole_vec.map(nvf_play::space::to_bevy);
-        let weight = layer.spec.weight.clamp(0.0, 1.0);
-        if weight <= 1e-5 {
-            continue;
-        }
-
-        let solved_pos: Vec<Vec3> = match layer.spec.solver {
-            IkSolver::TwoBone if orig_pos.len() >= 3 => {
-                let (new_mid, new_end) = solve_two_bone_ik(
-                    orig_pos[0],
-                    orig_pos[1],
-                    orig_pos[2],
-                    target_bevy,
-                    pole_bevy,
-                );
-                vec![orig_pos[0], new_mid, new_end]
-            }
-            _ => solve_fabrik_ik(&orig_pos, target_bevy, pole_bevy, layer.spec.iterations),
         };
-
-        let deltas = chain_world_deltas(&orig_pos, &solved_pos);
         let mod_key = format!("{ANIM_IK_OVERRIDE_PREFIX}{}", layer.owner.mod_id);
         runtime.active_override_mods.insert(mod_key.clone());
 
-        let mut accum_world_rot = Quat::IDENTITY;
-        for (i, &delta_world) in deltas.iter().enumerate() {
-            let bone_idx = bone_indices[i];
-            let Some(base_local_tf) = overrides.local_transform(root, bone_idx) else {
-                accum_world_rot = (delta_world * accum_world_rot).normalize();
-                continue;
-            };
+        let turns = chain_turns(&layer.spec, &world, &locals);
+        for ((&bone_idx, &base), by) in bone_indices.iter().zip(&locals).zip(turns) {
             let key = (mod_key.clone(), root, bone_idx);
-            let mut local_tf = staged.get(&key).copied().unwrap_or(base_local_tf);
-            let base_parent_world_rot =
-                (world_tfs[i].rotation * base_local_tf.rotation.inverse()).normalize();
-            let parent_world_rot = (accum_world_rot * base_parent_world_rot).normalize();
-            let local_delta =
-                (parent_world_rot.inverse() * delta_world * parent_world_rot).normalize();
-            let target_rot = (local_delta * local_tf.rotation).normalize();
-            local_tf.rotation = local_tf.rotation.slerp(target_rot, weight).normalize();
+            let mut local_tf = staged.get(&key).copied().unwrap_or(base);
+            local_tf.rotation = turned(local_tf.rotation, by, weight);
             staged.insert(key, local_tf);
             overrides.set_local_override(&mod_key, 1000, root, bone_idx, local_tf);
-            accum_world_rot = (delta_world * accum_world_rot).normalize();
         }
     }
 
@@ -1963,6 +1993,9 @@ fn apply_anim_ik_actor_overrides(
         let resolved = p2c
             .as_deref()
             .map_or(layer.spec.actor, |b| b.resolve_world_ref(layer.spec.actor));
+        if resolved != PLAYER_REF {
+            continue;
+        }
         let Some(spring) = runtime.springs.get(&(resolved, layer.spec.bone_group)) else {
             continue;
         };
