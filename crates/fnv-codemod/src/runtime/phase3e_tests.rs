@@ -304,6 +304,7 @@ function on_init()
     assert(type(anim_ik.spawn_skinned_rig) == "function")
     assert(anim_ik.spawn_nif_rig == nil)
     assert(anim_ik.set_rig_cutouts == nil)
+    assert(anim_ik.set_rig_photo_cutouts == nil)
     assert(not rig_collision or (not rig_collision.enter_space and not rig_collision.drive_space
         and not rig_collision.space_state and not rig_collision.leave_space and not rig_collision.draw_walker))
     assert(anim_ik.set_rig_chain == nil)
@@ -575,6 +576,40 @@ end
         assert!(validate_cutouts(&[RigCutout { half_extents: [invalid; 3], ..b }]).is_err());
     }
     assert!(validate_cutouts(&[RigCutout { center: [f32::NAN; 3], ..b }]).is_err());
+}
+
+#[test]
+fn photo_cutouts_validate_the_owned_rig_and_stage_separately_from_normal_cutouts() {
+    use crate::phase3e::RigCutout;
+    let tmp = tempdir().unwrap();
+    let pkg = write_p5_package(tmp.path(), "photo-openings", "0.4", r#""anim.rig""#, GuestKind::Luau,
+        Some(r#"
+function on_init()
+    local p = {x=0,y=0,z=0}
+    local r = assert(anim_ik.spawn_nif_rig({asset_path="meshes/panel.nif", pos=p}))
+    local b = {center=p,half_extents={x=2,y=3,z=4}}
+    local set = anim_ik.set_rig_photo_cutouts
+    assert(not set(r,"",{b}))
+    assert(not set(r,"Panel",{b,b,b,b,b}))
+    assert(not set(r,"Panel",{{center=p,half_extents=p}}))
+    assert(not pcall(function() set(r,"Panel",{[2]=b}) end))
+    assert(set(r,"Panel",{b,b,b,b}))
+    assert(anim_ik.set_rig_cutouts(r,"Door",{b}))
+    assert(set(r,"Panel",{}))
+    assert(anim_ik.destroy_skinned_rig(r))
+    assert(not set(r,"Panel",{b}))
+end
+"#));
+    let (_, rec, _) = run_pkg(tmp.path(), pkg);
+    let commands = rec.commands();
+    let [Phase3eCommand::SpawnSkinnedRig { token, .. },
+         Phase3eCommand::SetRigPhotoCutouts { token: cut, joint, volumes },
+         Phase3eCommand::SetRigCutouts { joint: normal, .. },
+         Phase3eCommand::SetRigPhotoCutouts { token: clear, volumes: empty, .. },
+         Phase3eCommand::DestroySkinnedRig { .. }] = commands.as_slice()
+    else { panic!("{commands:?}") };
+    assert!(token == cut && token == clear && joint == "Panel" && normal == "Door" && empty.is_empty());
+    assert_eq!(volumes.as_slice(), &[RigCutout { center: [0.; 3], half_extents: [2., 3., 4.] }; 4]);
 }
 
 #[test]

@@ -1674,6 +1674,8 @@ declare anim_ik: {
     set_rig_morph: (rig: AnimIkOwnedHandle, name: string, weight: number) -> (boolean?, HostError?),
     clear_rig_morph: (rig: AnimIkOwnedHandle, name: string) -> (boolean?, HostError?),
     set_rig_cutouts: (rig: AnimIkOwnedHandle, joint: string, volumes: {RigCutout}) -> (boolean?, HostError?),
+    -- Independent photo mode list. An empty array shows the whole rig.
+    set_rig_photo_cutouts: (rig: AnimIkOwnedHandle, joint: string, volumes: {RigCutout}) -> (boolean?, HostError?),
     spawn_nif_rig: (spec: NifRigSpec) -> (AnimIkOwnedHandle?, HostError?),
     spawn_skinned_rig: (spec: SkinnedRigSpec) -> (AnimIkOwnedHandle?, HostError?),
     set_rig_transform: (handle: AnimIkOwnedHandle, pos: Vec3, rot: Quat, scale: number) -> (boolean?, HostError?),

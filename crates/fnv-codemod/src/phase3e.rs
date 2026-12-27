@@ -334,6 +334,7 @@ pub enum Phase3eCommand {
     },
     RigChain { token: HandleToken, id: String, change: ChainChange },
     SetRigCutouts { token: HandleToken, joint: String, volumes: Vec<RigCutout> },
+    SetRigPhotoCutouts { token: HandleToken, joint: String, volumes: Vec<RigCutout> },
     SetRigDrawing { token: HandleToken, drawing: RigDrawing },
     /// What the rig is struck as ([`crate::phase2d::hit_material`]).
     SetRigHitMaterial { token: HandleToken, material: Option<&'static str> },

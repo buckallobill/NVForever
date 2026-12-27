@@ -70,6 +70,13 @@ impl Plugin for CodemodAnimIkPlugin {
             )
             .add_systems(
                 PostUpdate,
+                // Photo mode toggles in Update, even when no mod ticks.
+                cutouts::sync
+                    .before(bevy::camera::visibility::VisibilitySystems::CalculateBounds)
+                    .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
+            )
+            .add_systems(
+                PostUpdate,
                 prepare_anim_ik_actors
                     .after(crate::nif_mirror::MirrorSystems)
                     .in_set(BoneOverrideSystems::BeforeRecord),
@@ -1118,6 +1125,8 @@ fn drain_anim_ik_ops(
     let Some(bridge) = bridge else {
         return;
     };
+    // Both lists can arrive before deferred commands install the shared source.
+    let mut reloaded = HashSet::new();
     for op in bridge.drain_engine_ops() {
         match op {
             Phase3eEngineOp::SpawnSkinnedRig { owner, token, spec, nif } => {
@@ -1282,21 +1291,27 @@ fn drain_anim_ik_ops(
                     rig.tracks.drawing = drawing;
                 }
             }
-            Phase3eEngineOp::SetRigCutouts { owner, token, joint, volumes } => {
+            Phase3eEngineOp::SetRigCutouts { owner, token, joint, volumes, photo } => {
                 let Some(rig) = runtime.rigs.get(&(owner, token)) else { continue };
                 let Some(node) = rig.find_node_index(&joint) else {
                     warn!("codemod[anim-ik]: unknown cutout joint {joint:?}");
                     continue;
                 };
                 let cached = cut_sources.get(rig.root).ok();
-                if cached.is_some_and(|c| c.matches(node, &volumes)) { continue; }
+                if cached.is_some_and(|c| c.matches(photo, node, &volumes)) { continue; }
+                if !photo && volumes.is_empty() && cached.is_none() { continue; }
                 // A cut in the spawn callback can read the fresh meshes directly.
                 let mut reload = None;
                 if let Some((path, selection)) = &rig.tracks.nif {
-                    if !volumes.is_empty() && cached.is_none() && transforms.get(rig.root).is_ok() {
+                    if !volumes.is_empty() && !cached.is_some_and(cutouts::Originals::has_source)
+                        && transforms.get(rig.root).is_ok() && !reloaded.contains(&rig.root)
+                    {
                         let Some(b2a) = p2a.as_deref() else { continue };
                         match nif_assets.prepare(b2a, &rig.owner.mod_id, path, selection, &mut images) {
-                            Ok(model) => reload = Some(model.parts),
+                            Ok(model) => {
+                                reload = Some(model.parts);
+                                reloaded.insert(rig.root);
+                            }
                             Err(e) => {
                                 warn!("codemod[anim-ik]: cannot reopen {path:?} for cutouts: {e}");
                                 continue;
@@ -1304,7 +1319,7 @@ fn drain_anim_ik_ops(
                         }
                     }
                 }
-                cutouts::queue(&mut commands, rig, node, volumes, reload);
+                cutouts::queue(&mut commands, rig, photo, node, volumes, reload);
             }
             Phase3eEngineOp::SetRigHitMaterial { owner, token, material } => {
                 if let Some(rig) = runtime.rigs.get_mut(&(owner, token)) {

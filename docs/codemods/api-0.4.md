@@ -762,7 +762,7 @@ combined budget per rig, 4096 pixels per side (1024 for cubes).
 
 ## Rig cutouts
 
-[documented: `rig-joints.set-rig-cutouts` in `schemas/codemod/wit-v04/world.wit`,
+[documented: `rig-joints` in `schemas/codemod/wit-v04/world.wit`,
 `engine/nvforever/src/codemod_anim_ik/cutouts.rs`] Gameplay 0.4 with
 `anim.rig` in both lists. Use a local owned rig on each machine.
 
@@ -773,18 +773,27 @@ type RigCutout = {center: Vec3, half_extents: Vec3}
 local ok, err = anim_ik.set_rig_cutouts(rig, "Panel", {
     {center={x=0,y=0,z=20}, half_extents={x=10,y=3,z=16}},
 })
--- Restore the original meshes.
-anim_ik.set_rig_cutouts(rig, "Panel", {})
+-- Show the whole cabin in photo mode. Keep the opening for the seated camera.
+anim_ik.set_rig_photo_cutouts(rig, "Panel", {})
 ```
 
-[documented: `crates/fnv-codemod/src/phase3e.rs`] Each call replaces the
-rig's entire list with up to four axis-aligned boxes. Use finite centers
+[documented: `engine/nvforever/src/codemod_anim_ik/cutouts.rs`] Both functions
+take the same arguments and return the same result. Each replaces only its
+own list. Until you call `anim_ik.set_rig_photo_cutouts`, the normal list
+applies in every view. Once set, the photo list takes over on the frame
+photo mode opens, solo or in co-op. Set it in advance so it works while
+scripts are frozen. Closing photo mode immediately restores the latest
+normal list, including writes made during co-op photo mode. Pass `{}` to
+either function to draw the uncut rig in that view.
+
+[documented: `crates/fnv-codemod/src/phase3e.rs`] Each list accepts up to
+four axis-aligned boxes in a dense array. Use finite centers
 within ±100000 per axis and half extents from 0.001 to 8192. Include the
 joint in the NIF spawn selection. Coordinates use the joint's original local
 axes and units (Z up for NIF, Y up for glTF), before the rig's scale and pose.
 
 [documented: `cutouts.rs`, `engine/nvf-play/src/codemod_p3e.rs`] The last
-write per rig before a draw wins. Success acknowledges staging. The renderer
+write per list on each rig before a draw wins. Success acknowledges staging. The renderer
 clips rigid triangle lists under the joint in bind pose and interpolates
 vertex attributes on the edges. The openings move with the parts in colour,
 depth and shadow passes. Skinned and morphing primitives are skipped. No
@@ -792,8 +801,9 @@ caps are added. Specify collision shapes separately. Weapon target bounds
 are unchanged. Unknown joints, unsupported streams or exceeding the budget
 (120000 source vertices, 240000 triangles, 120000 new vertices per edit)
 log a warning and leave the previous result in place. Submit at spawn when
-possible. A later first edit can reopen the NIF. Clearing or destroying the
-rig releases its cached originals. No save or network state is added.
+possible. A later first nonempty edit can reopen the NIF. Both lists share
+the original geometry. Switching views reuses the cached meshes. Destroying
+the rig releases both lists and the originals. No save or network state is added.
 
 ## Rigs drawn between writes, and joints held at a bone
 

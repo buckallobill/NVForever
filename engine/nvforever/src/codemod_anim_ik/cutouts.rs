@@ -1,8 +1,9 @@
-//! One replacement mesh per affected rigid primitive. Render passes all see
+//! One replacement mesh per list and affected rigid primitive. Render passes all see
 //! the same indices. Work in source rest space, independent of pose writes.
 use super::*;
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use fnv_codemod::phase3e::RigCutout;
+use nvf_play::photo_mode::PhotoMode;
 
 // Split the remaining polygon at each face. Emit the outside immediately
 // and pass only the inside to the next plane. The final inside disappears.
@@ -167,26 +168,73 @@ struct Part {
     source: Option<Mesh>,
 }
 
-#[derive(Component)]
-pub(super) struct Originals {
+struct CutList {
     node: usize,
     boxes: Vec<RigCutout>,
+    // Index in the shared originals and the replacement. None hides the part.
+    edits: Vec<(usize, Option<Handle<Mesh>>)>,
+}
+
+#[derive(Component, Default)]
+pub(super) struct Originals {
     parts: Vec<Part>,
-    changed: HashSet<Entity>,
+    normal: Option<CutList>,
+    // Some with no boxes explicitly draws the uncut rig.
+    photo: Option<CutList>,
+    // None forces a refresh after replacing the displayed list.
+    showing_photo: Option<bool>,
+    changed: Vec<usize>,
 }
 
 impl Originals {
-    pub(super) fn matches(&self, node: usize, boxes: &[RigCutout]) -> bool {
-        self.node == node && self.boxes == boxes
+    pub(super) fn has_source(&self) -> bool {
+        !self.parts.is_empty()
     }
 
-    fn restore(&mut self, world: &mut World) {
-        for part in &self.parts {
-            if self.changed.remove(&part.entity) {
-                if let Ok(mut entity) = world.get_entity_mut(part.entity) {
-                    entity.insert((Mesh3d(part.mesh.clone()), part.visibility));
-                }
+    pub(super) fn matches(&self, photo: bool, node: usize, boxes: &[RigCutout]) -> bool {
+        let list = if photo { &self.photo } else { &self.normal };
+        match list {
+            Some(l) => l.node == node && l.boxes == boxes,
+            None => !photo && boxes.is_empty(),
+        }
+    }
+}
+
+// Runs after both the mode toggle and the queued edits. A switch only swaps
+// handles and visibility, including when the gameplay schedule is paused.
+pub(super) fn sync(
+    photo: Option<Res<PhotoMode>>,
+    mut rigs: Query<(Entity, &mut Originals)>,
+    mut meshes: Query<(&mut Mesh3d, &mut Visibility)>,
+    mut commands: Commands,
+) {
+    let on = photo.is_some_and(|p| p.on);
+    for (root, mut state) in &mut rigs {
+        let use_photo = on && state.photo.is_some();
+        if state.showing_photo == Some(use_photo) { continue; }
+        let state = &mut *state;
+        for i in state.changed.drain(..) {
+            let part = &state.parts[i];
+            if let Ok((mut mesh, mut visibility)) = meshes.get_mut(part.entity) {
+                mesh.0 = part.mesh.clone();
+                *visibility = part.visibility;
             }
+        }
+        let selected = if use_photo { &state.photo } else { &state.normal };
+        if let Some(list) = selected {
+            for (i, replacement) in &list.edits {
+                let Ok((mut mesh, mut visibility)) = meshes.get_mut(state.parts[*i].entity) else { continue };
+                if let Some(handle) = replacement {
+                    mesh.0 = handle.clone();
+                } else {
+                    *visibility = Visibility::Hidden;
+                }
+                state.changed.push(*i);
+            }
+        }
+        state.showing_photo = Some(use_photo);
+        if state.normal.is_none() && state.photo.is_none() {
+            commands.entity(root).remove::<Originals>();
         }
     }
 }
@@ -194,7 +242,7 @@ impl Originals {
 fn originals(
     world: &World, nodes: &BTreeMap<usize, Entity>, is_nif: bool,
     reload: Option<Vec<nvf_assets::nif_spawn::rig::Part>>,
-) -> Option<Originals> {
+) -> Option<Vec<Part>> {
     let late = reload.is_some();
     let mut sources: HashMap<usize, Vec<Mesh>> = HashMap::new();
     // spawn_parts appends primitives in file order within each parent.
@@ -227,39 +275,31 @@ fn originals(
         }
     }
     if sources.values().any(|m| !m.is_empty()) { return None; }
-    Some(Originals { parts, node: 0, boxes: Vec::new(), changed: HashSet::new() })
+    Some(parts)
 }
 
 fn plan(
     originals: &Originals, meshes: &Assets<Mesh>, frames: &HashMap<usize, Mat4>, boxes: &[RigCutout],
-) -> Option<Vec<(Entity, Change)>> {
+) -> Option<Vec<(usize, Change)>> {
     let mut budget = Budget::default();
     let mut edits = Vec::new();
-    for part in &originals.parts {
+    for (i, part) in originals.parts.iter().enumerate() {
         let Some(frame) = frames.get(&part.parent) else { continue };
         let mesh = part.source.as_ref().or_else(|| meshes.get(&part.mesh))?;
         let change = clip(mesh, *frame * part.transform, boxes, &mut budget)?;
-        if !matches!(change, Change::Keep) { edits.push((part.entity, change)); }
+        if !matches!(change, Change::Keep) { edits.push((i, change)); }
     }
     Some(edits)
 }
 
 pub(super) fn queue(
-    commands: &mut Commands, rig: &LiveSkinnedRig, node: usize, boxes: Vec<RigCutout>,
+    commands: &mut Commands, rig: &LiveSkinnedRig, photo: bool, node: usize, boxes: Vec<RigCutout>,
     reload: Option<Vec<nvf_assets::nif_spawn::rig::Part>>,
 ) {
     let root = rig.root;
-    if boxes.is_empty() {
-        commands.queue(move |world: &mut World| {
-            if let Ok(mut entity) = world.get_entity_mut(root) {
-                if let Some(mut old) = entity.take::<Originals>() { old.restore(world); }
-            }
-        });
-        return;
-    }
     let is_nif = rig.tracks.nif.is_some();
     let basis = if is_nif { Mat4::from_quat(nif::basis().conjugate()) } else { Mat4::IDENTITY };
-    let nodes = rig.node_entities.clone();
+    let nodes = if boxes.is_empty() { BTreeMap::new() } else { rig.node_entities.clone() };
     let mut frames = HashMap::new();
     for &idx in nodes.keys() {
         let mut ancestor = idx;
@@ -276,33 +316,40 @@ pub(super) fn queue(
     // Spawn and all ChildOf links must exist, even for same-callback edits.
     commands.queue(move |world: &mut World| {
         let Ok(mut entity) = world.get_entity_mut(root) else { return };
-        let previous = entity.take::<Originals>();
-        let fresh = previous.is_none();
-        let Some(mut state) = previous.or_else(|| originals(world, &nodes, is_nif, reload)) else {
-            warn!("codemod[anim-ik]: missing cutout geometry");
-            return;
-        };
-        // Build the entire replacement before touching a single visible part.
-        let Some(edits) = plan(&state, world.resource::<Assets<Mesh>>(), &frames, &boxes) else {
-            if !fresh { world.entity_mut(root).insert(state); }
-            warn!("codemod[anim-ik]: cutout mesh unsupported or over budget");
-            return;
-        };
-        state.restore(world);
-        for (id, change) in edits {
-            if world.get::<Mesh3d>(id).is_none() { continue; }
-            match change {
-                Change::Keep => continue,
-                Change::Hide => { world.entity_mut(id).insert(Visibility::Hidden); }
-                Change::Replace(mesh) => {
-                    let handle = world.resource_mut::<Assets<Mesh>>().add(*mesh);
-                    world.entity_mut(id).insert(Mesh3d(handle));
-                }
-            }
-            state.changed.insert(id);
+        let mut state = entity.take::<Originals>().unwrap_or_default();
+        if !boxes.is_empty() && !state.has_source() {
+            let Some(parts) = originals(world, &nodes, is_nif, reload) else {
+                world.entity_mut(root).insert(state);
+                warn!("codemod[anim-ik]: missing cutout geometry");
+                return;
+            };
+            state.parts = parts;
         }
-        state.node = node;
-        state.boxes = boxes;
+        // Build the entire replacement before touching a single visible part.
+        let mut edits = Vec::new();
+        if !boxes.is_empty() {
+            let Some(changes) = plan(&state, world.resource::<Assets<Mesh>>(), &frames, &boxes) else {
+                world.entity_mut(root).insert(state);
+                warn!("codemod[anim-ik]: cutout mesh unsupported or over budget");
+                return;
+            };
+            let mut meshes = world.resource_mut::<Assets<Mesh>>();
+            for (i, change) in changes {
+                let replacement = match change {
+                    Change::Keep => continue,
+                    Change::Hide => None,
+                    Change::Replace(mesh) => Some(meshes.add(*mesh)),
+                };
+                edits.push((i, replacement));
+            }
+        }
+        let list = CutList { node, boxes, edits };
+        if photo {
+            state.photo = Some(list);
+        } else {
+            state.normal = (!list.boxes.is_empty()).then_some(list);
+        }
+        if state.showing_photo == Some(photo) { state.showing_photo = None; }
         world.entity_mut(root).insert(state);
     });
 }
@@ -311,6 +358,7 @@ pub(super) fn queue(
 mod tests {
     use super::*;
     use bevy::asset::RenderAssetUsages;
+    use bevy::ecs::system::RunSystemOnce;
     use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
 
     fn panel() -> Mesh {
@@ -353,40 +401,119 @@ mod tests {
         assert!(matches!(clip(&mesh, away, &[a], &mut Budget::default()), Some(Change::Keep)));
     }
 
-    #[test]
-    fn nif_axes_same_callback_replacement_and_clear_leave_another_instance_untouched() {
-        let mut world = World::new();
+    const OPENING: RigCutout = RigCutout { center: [0., 0., 8.], half_extents: [1.; 3] };
+
+    fn nif_panel(world: &mut World) -> (LiveSkinnedRig, Entity, Handle<Mesh>) {
         world.init_resource::<Assets<Mesh>>();
+        world.init_resource::<PhotoMode>();
         let handle = world.resource_mut::<Assets<Mesh>>().add(panel());
-        let other = world.spawn(Mesh3d(handle.clone())).id();
         let owner = OwnerScope::new(SessionEpoch(1), "test", InstanceGeneration(1), TierKind::Gameplay);
         let mut rig = super::super::tests::bare_rig(owner);
         rig.tracks.nif = Some(("meshes/panel.nif".into(),
             fnv_codemod::phase3e::NifSelection { root_node: None, joints: None }));
-        let a = RigCutout { center: [0., 0., 8.], half_extents: [1.; 3] };
-        let child = {
-            let mut commands = world.commands();
-            rig.root = commands.spawn_empty().id();
-            let node = commands.spawn(ChildOf(rig.root)).id();
-            rig.node_entities.insert(1, node);
-            let local = Transform::from_rotation(nif::basis()) * Transform::from_xyz(0.,0.,8.);
-            let child = commands.spawn((ChildOf(node), local, Visibility::Inherited, Mesh3d(handle.clone()))).id();
-            queue(&mut commands, &rig, 1, vec![a], None);
-            child
-        };
+        let mut commands = world.commands();
+        rig.root = commands.spawn_empty().id();
+        let node = commands.spawn(ChildOf(rig.root)).id();
+        rig.node_entities.insert(1, node);
+        let local = Transform::from_rotation(nif::basis()) * Transform::from_xyz(0.,0.,8.);
+        let child = commands.spawn((ChildOf(node), local, Visibility::Inherited, Mesh3d(handle.clone()))).id();
+        (rig, child, handle)
+    }
+
+    fn draw(world: &mut World, on: bool) {
         world.flush();
+        world.resource_mut::<PhotoMode>().on = on;
+        world.run_system_once(sync).unwrap();
+    }
+
+    #[test]
+    fn nif_axes_same_callback_replacement_and_clear_leave_another_instance_untouched() {
+        let mut world = World::new();
+        let (rig, child, handle) = nif_panel(&mut world);
+        let other = world.commands().spawn(Mesh3d(handle.clone())).id();
+        queue(&mut world.commands(), &rig, false, 1, vec![OPENING], None);
+        draw(&mut world, false);
         let cut = &world.get::<Mesh3d>(child).unwrap().0;
         assert_ne!(cut, &handle);
         assert!((area(world.resource::<Assets<Mesh>>().get(cut).unwrap())-12.).abs() < 1e-4);
         assert_eq!(world.get::<Mesh3d>(other).unwrap().0, handle);
-        let all = RigCutout { half_extents: [4.; 3], ..a };
-        queue(&mut world.commands(), &rig, 1, vec![all], None);
-        world.flush();
+        let all = RigCutout { half_extents: [4.; 3], ..OPENING };
+        queue(&mut world.commands(), &rig, false, 1, vec![all], None);
+        draw(&mut world, false);
         assert_eq!(world.get::<Visibility>(child), Some(&Visibility::Hidden));
-        queue(&mut world.commands(), &rig, 1, vec![], None);
-        world.flush();
+        queue(&mut world.commands(), &rig, false, 1, vec![], None);
+        draw(&mut world, false);
         assert_eq!(world.get::<Visibility>(child), Some(&Visibility::Inherited));
         assert_eq!(world.get::<Mesh3d>(child).unwrap().0, handle);
         assert!(world.get::<Originals>(rig.root).is_none());
+    }
+
+    #[test]
+    fn toggling_without_mod_commands_reuses_both_meshes_and_defaults_to_normal() {
+        let mut world = World::new();
+        let (rig, child, original) = nif_panel(&mut world);
+        queue(&mut world.commands(), &rig, false, 1, vec![OPENING], None);
+        draw(&mut world, false);
+        let normal = world.get::<Mesh3d>(child).unwrap().0.clone();
+        draw(&mut world, true);
+        assert_eq!(world.get::<Mesh3d>(child).unwrap().0, normal);
+
+        // A later list must still clip the original after NIF upload drops CPU data.
+        assert!(world.resource_mut::<Assets<Mesh>>().remove(original.id()).is_some());
+        let smaller = RigCutout { half_extents: [0.5; 3], ..OPENING };
+        queue(&mut world.commands(), &rig, true, 1, vec![smaller], None);
+        draw(&mut world, true);
+        let photo = world.get::<Mesh3d>(child).unwrap().0.clone();
+        assert!((area(world.resource::<Assets<Mesh>>().get(&photo).unwrap()) - 15.).abs() < 1e-4);
+        draw(&mut world, false);
+        assert_eq!(world.get::<Mesh3d>(child).unwrap().0, normal);
+        draw(&mut world, true);
+        assert_eq!(world.get::<Mesh3d>(child).unwrap().0, photo);
+        draw(&mut world, false);
+        assert_eq!(world.get::<Mesh3d>(child).unwrap().0, normal);
+    }
+
+    #[test]
+    fn clearing_normal_and_replacing_photo_only_change_the_requested_view() {
+        let mut world = World::new();
+        let (rig, child, original) = nif_panel(&mut world);
+        let all = RigCutout { half_extents: [4.; 3], ..OPENING };
+        queue(&mut world.commands(), &rig, false, 1, vec![OPENING], None);
+        queue(&mut world.commands(), &rig, true, 1, vec![all], None);
+        draw(&mut world, false);
+        assert_ne!(world.get::<Mesh3d>(child).unwrap().0, original);
+        assert_eq!(world.get::<Visibility>(child), Some(&Visibility::Inherited));
+        queue(&mut world.commands(), &rig, false, 1, vec![], None);
+        draw(&mut world, false);
+        assert_eq!(world.get::<Mesh3d>(child).unwrap().0, original);
+        draw(&mut world, true);
+        assert_eq!(world.get::<Visibility>(child), Some(&Visibility::Hidden));
+        queue(&mut world.commands(), &rig, true, 1, vec![], None);
+        draw(&mut world, true);
+        assert_eq!(world.get::<Visibility>(child), Some(&Visibility::Inherited));
+        assert_eq!(world.get::<Mesh3d>(child).unwrap().0, original);
+    }
+
+    #[test]
+    fn empty_photo_list_restores_hidden_parts_and_defers_coop_normal_writes() {
+        let mut world = World::new();
+        let (rig, child, original) = nif_panel(&mut world);
+        world.resource_mut::<PhotoMode>().coop = true;
+        let all = RigCutout { half_extents: [4.; 3], ..OPENING };
+        queue(&mut world.commands(), &rig, true, 1, vec![], None);
+        queue(&mut world.commands(), &rig, false, 1, vec![all], None);
+        draw(&mut world, false);
+        assert_eq!(world.get::<Visibility>(child), Some(&Visibility::Hidden));
+        draw(&mut world, true);
+        assert_eq!(world.get::<Visibility>(child), Some(&Visibility::Inherited));
+        assert_eq!(world.get::<Mesh3d>(child).unwrap().0, original);
+        queue(&mut world.commands(), &rig, false, 1, vec![OPENING], None);
+        draw(&mut world, true);
+        assert_eq!(world.get::<Mesh3d>(child).unwrap().0, original);
+        draw(&mut world, false);
+        let cut = &world.get::<Mesh3d>(child).unwrap().0;
+        assert!((area(world.resource::<Assets<Mesh>>().get(cut).unwrap()) - 12.).abs() < 1e-4);
+        draw(&mut world, true);
+        assert_eq!(world.get::<Mesh3d>(child).unwrap().0, original);
     }
 }

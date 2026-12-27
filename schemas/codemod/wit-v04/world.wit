@@ -1557,6 +1557,9 @@ interface rig-joints {
         half-extents: vec3,
     }
     set-rig-cutouts: func(rig: owned-handle, joint: string, volumes: list<rig-cutout>) -> result<_, error>;
+    /// Replace the independent photo mode list. Empty shows the whole rig.
+    /// Until first set, photo mode uses the normal list.
+    set-rig-photo-cutouts: func(rig: owned-handle, joint: string, volumes: list<rig-cutout>) -> result<_, error>;
 
     /// Where the rig is drawn between the mod's writes (its place, joints and IK targets).
     enum rig-drawing {
