@@ -137,17 +137,20 @@ impl ObjectAnims {
     /// activates itself, which asks its "Open" sequence (`Game::set_ref_open`), a name
     /// `tripwire01.nif` does not have: drawn again after a cell load, the sprung wire
     /// showed whole and armed (issue #2420) [design].
-    pub fn not_in_model(&mut self, on: FormId, name: &str) {
+    /// Returns whether a previous group was put back.
+    pub fn not_in_model(&mut self, on: FormId, name: &str) -> bool {
         if self.asked.get(&on).is_some_and(|(_, n)| n.eq_ignore_ascii_case(name)) {
             match self.replaced.remove(&on) {
                 Some(before) => {
                     self.asked.insert(on, before);
+                    return true;
                 }
                 None => {
                     self.asked.remove(&on);
                 }
             }
         }
+        false
     }
 
     /// The last group asked of `on` (code, name), until a reset ([`ObjectAnims::reset`]).

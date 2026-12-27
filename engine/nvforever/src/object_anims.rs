@@ -301,6 +301,23 @@ fn hold_for_talk<'a>(open: bool, rigs: impl Iterator<Item = (Mut<'a, GroupRig>, 
     n
 }
 
+/// A guest may never have drawn the group put back by #2420. Give it the usual
+/// snapshot handling on the next frame, even if this rig has already been seen.
+fn missing_group(game: &mut fnv_game::Game<'_>, rig: &GroupRig, name: &str) {
+    let on = FormId(rig.form_id);
+    let restored = game.anims.not_in_model(on, name);
+    if !game.coop_guest || !restored {
+        return;
+    }
+    let Some(i) = game.anims.asked(on).and_then(|(_, n)| rig.find(n)) else { return };
+    if rig.selected == Some(i) && !game.anims.resets.contains(&on) {
+        // A failed live request cleared the report, but the clip kept playing.
+        game.anims.set_playing(on, rig.current.map(|(group, _)| group));
+    } else if !game.anims.reshow.contains(&on) {
+        game.anims.reshow.push(on);
+    }
+}
+
 /// Take the game's requests and play them; follow each playing group's end and its sound
 /// keys. The sound keys of an object in the place staged behind a
 /// seamless door are not sent: nobody hears that place, whose coordinates the listener's
@@ -384,7 +401,7 @@ pub fn drive(
             let Some(i) = rig.find(name) else {
                 // A group its model lacks (an older save's): not what it shows (#2420).
                 let name = name.to_string();
-                game.anims.not_in_model(on, &name);
+                missing_group(game, &rig, &name);
                 continue;
             };
             if snapshot {
@@ -420,7 +437,12 @@ pub fn drive(
             continue;
         };
         let Some(name) = r.name.as_deref() else { continue };
-        let Some(i) = rig.find(name) else { continue };
+        let Some(i) = rig.find(name) else {
+            if game.coop_guest {
+                missing_group(game, &rig, name);
+            }
+            continue;
+        };
         let once = rig.clip(i).is_some_and(|c| c.cycle_type == CLAMP);
         let from = match (once, rig.run_time) {
             (false, _) => StartAt::Start,
@@ -489,7 +511,7 @@ pub fn drive(
             game.anims.set_playing(r.on, None);
             // Not what it shows when drawn again (#2420).
             if let Some(n) = r.name.as_deref() {
-                game.anims.not_in_model(r.on, n);
+                missing_group(game, rig, n);
             }
             continue;
         };
@@ -1023,6 +1045,116 @@ mod tests {
             assert_eq!(app.world().get::<Playing>(root).unwrap().name, "Left", "its end is held");
             assert!(app.world().get::<GroupRig>(root).unwrap().current.is_none());
         }
+    }
+
+    #[test]
+    fn a_reset_removes_even_a_matching_clip_before_the_fallback_is_drawn() {
+        let (mut app, root) = field_app();
+        snapshot(&mut app, 4, "Backward");
+        step_app(&mut app, 0.0);
+        field_game(&mut app).anims.reset(FormId(FIELD));
+        snapshot(&mut app, 4, "Backward");
+        snapshot(&mut app, 6, "Right");
+        step_app(&mut app, 0.0);
+        assert!(app.world().get::<Playing>(root).is_none());
+        step_app(&mut app, 0.0);
+        field_shows(&app, root, "Backward", 7.0);
+    }
+
+    #[test]
+    fn a_missing_snapshot_on_first_draw_shows_the_previous_stop() {
+        let (mut app, root) = field_app();
+        snapshot(&mut app, 4, "Backward");
+        snapshot(&mut app, 6, "Right");
+        step_app(&mut app, 0.0);
+        step_app(&mut app, 0.0);
+        field_shows(&app, root, "Backward", 7.0);
+        assert!(field_game(&mut app).anims.reshow.is_empty());
+        step_app(&mut app, 0.0);
+        assert_eq!(app.world().resource::<ObjectAnims>().stats.sounds, 0);
+    }
+
+    fn ask_missing_group(app: &mut App) {
+        field_game(app).ask_anim(AnimRequest {
+            on: FormId(FIELD), group: 6, name: Some("Right".into()), start: Start::Immediate,
+        });
+    }
+
+    #[test]
+    fn solo_and_host_draw_a_saved_stop_silently_and_play_live_after_reset() {
+        for host in [false, true] {
+            let (mut app, root) = field_app();
+            let game = field_game(&mut app);
+            game.coop_effects = host.then(Vec::new);
+            let on = FormId(FIELD);
+            game.anims.restore_asked(BTreeMap::from([(on, (4, "Backward".into()))]));
+            step_app(&mut app, 0.0);
+            step_app(&mut app, 0.0);
+            field_shows(&app, root, "Backward", 7.0);
+            assert_eq!(app.world().resource::<ObjectAnims>().stats.sounds, 0);
+            field_game(&mut app).anims.reset(on);
+            step_app(&mut app, 0.0);
+            assert!(app.world().get::<Playing>(root).is_none());
+            field_game(&mut app).ask_anim(AnimRequest {
+                on, group: 4, name: Some("Backward".into()), start: Start::Immediate,
+            });
+            step_app(&mut app, 0.5);
+            ask_missing_group(&mut app);
+            step_app(&mut app, 0.5);
+            field_shows(&app, root, "Backward", 1.0);
+            assert_eq!(app.world().resource::<ObjectAnims>().stats.sounds, 1);
+            assert!(field_game(&mut app).anims.reshow.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_missing_live_group_does_not_swallow_a_pending_stop() {
+        let (mut app, root) = field_app();
+        step_app(&mut app, 0.0);
+        snapshot(&mut app, 4, "Backward");
+        ask_missing_group(&mut app);
+        step_app(&mut app, 0.0);
+        step_app(&mut app, 0.0);
+        field_shows(&app, root, "Backward", 7.0);
+        assert_eq!(field_game(&mut app).anims.playing(FormId(FIELD)), None);
+    }
+
+    #[test]
+    fn a_missing_group_received_while_away_restores_the_stop_on_a_new_rig() {
+        for live in [false, true] {
+            let (mut app, root) = field_app();
+            snapshot(&mut app, 3, "Forward");
+            step_app(&mut app, 0.5);
+            let rig = app.world_mut().entity_mut(root).take::<GroupRig>().unwrap();
+            app.world_mut().despawn(root);
+            snapshot(&mut app, 4, "Backward");
+            step_app(&mut app, 0.0);
+            if live {
+                ask_missing_group(&mut app);
+            } else {
+                snapshot(&mut app, 6, "Right");
+            }
+            step_app(&mut app, 0.0);
+            let drawn = GroupRig::new(FIELD, rig.model, "test.nif", HashMap::new());
+            let back = app.world_mut().spawn((drawn, GlobalTransform::default())).id();
+            step_app(&mut app, 0.0);
+            step_app(&mut app, 0.0);
+            field_shows(&app, back, "Backward", 7.0);
+            assert_eq!(field_game(&mut app).anims.asked(FormId(FIELD)), Some((4, "Backward")));
+            assert!(field_game(&mut app).anims.reshow.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_missing_live_group_keeps_the_running_loop_and_its_report() {
+        let (mut app, root) = field_app();
+        snapshot(&mut app, 3, "Forward");
+        step_app(&mut app, 0.5);
+        ask_missing_group(&mut app);
+        step_app(&mut app, 0.5);
+        field_shows(&app, root, "Forward", 1.0);
+        assert_eq!(field_game(&mut app).anims.playing(FormId(FIELD)), Some(3));
+        assert!(field_game(&mut app).anims.reshow.is_empty());
     }
 
     #[test]
