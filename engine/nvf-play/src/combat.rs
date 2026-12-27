@@ -4631,7 +4631,7 @@ fn world_only() -> Filter {
 
 /// The first wall, rock, floor or wreck ([`world_only`]) on the line from `from` along
 /// `dir` within `reach` units: its point and normal (game space).
-fn world_surface(phys: &mut PhysState, from: V3, dir: V3, reach: f32) -> Option<(V3, V3)> {
+pub fn world_surface(phys: &mut PhysState, from: V3, dir: V3, reach: f32) -> Option<(V3, V3)> {
     let h = phys.world.queries().ray(from, dir, reach, &world_only())?;
     Some((h.point, h.normal))
 }
