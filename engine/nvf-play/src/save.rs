@@ -327,7 +327,7 @@ pub struct OrderChange {
 #[derive(Default)]
 pub(crate) struct ParkedContainers {
     refs: BTreeMap<fnv_sim::FormId, fnv_sim::world::RefState>,
-    /// What the player carries of those mods and does not wear.
+    /// What the player carries of those mods, worn or not.
     pack: fnv_sim::Inventory,
     /// The mods' forms that these, or saved vehicles and their cargo, name.
     bindings: Vec<fnv_save::RuntimeFormBinding>,
@@ -349,7 +349,7 @@ impl ParkedContainers {
         let mut needed = std::collections::BTreeSet::new();
         if !gone.is_empty() {
             if let Some(pack) = game.sim.refs.get(&fnv_sim::FormId::PLAYER_REF).and_then(|r| r.inventory.as_ref()) {
-                for (item, extra, n) in pack.groups().filter(|(id, e, _)| gone.contains(&id.0) && !e.live && !e.equipped) {
+                for (item, extra, n) in pack.groups().filter(|(id, e, _)| gone.contains(&id.0) && !e.live) {
                     parked.pack.add_extra(item, n, extra);
                     needed.insert(item.0);
                     needed.extend(extra.owner.map(|id| id.0));
@@ -473,6 +473,8 @@ impl ParkedContainers {
                 if gone.contains(&item.0) || present.contains(&remap(item)) {
                     continue;
                 }
+                // It comes back into the pack: the player may wear something else by now.
+                extra.equipped = false;
                 extra.owner = extra.owner.map(remap);
                 let id = remap(item);
                 if pack.count(id).checked_add(n).is_some() {

@@ -301,6 +301,7 @@ fn parked_world_ref_and_rescued_pack_survive_another_disabled_load() {
     let mut pack = fnv_sim::Inventory::new();
     let extra = fnv_sim::inventory::Extra { mods: 3, magazine: Some(2), ..Default::default() };
     pack.add_extra(FormId(base + 1), 7, extra);
+    pack.add_extra(FormId(base + 1), 1, fnv_sim::inventory::Extra { equipped: true, ..extra });
     let player: fnv_sim::world::RefState = serde_json::from_value(serde_json::json!({
         "base": FormId::PLAYER_BASE, "cell": null, "pos": [0,0,0], "rot": [0,0,0],
         "enabled": true, "deleted": false, "count": 1, "open": false, "inventory": pack
@@ -334,7 +335,7 @@ fn parked_world_ref_and_rescued_pack_survive_another_disabled_load() {
     parked.merge(&mut body);
     let saved: SaveBody = serde_json::from_slice(&serde_json::to_vec(&body).unwrap()).unwrap();
     let pack = saved.game.sim.refs[&FormId::PLAYER_REF].inventory.as_ref().unwrap();
-    assert_eq!(pack.groups().collect::<Vec<_>>(), [(FormId(base + 2), extra, 7)]);
+    assert_eq!(pack.groups().collect::<Vec<_>>(), [(FormId(base + 2), extra, 8)]);
     assert_eq!(saved.runtime_forms_v1.unwrap().bindings.len(), 3);
 }
 
