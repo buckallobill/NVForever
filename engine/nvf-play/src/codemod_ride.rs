@@ -910,9 +910,10 @@ struct RemoteBike {
     skid: [f32; 2],
     /// The way it flies, while both wheels are off the ground.
     flight_yaw: Option<f32>,
-    /// How it was drawn last and its heading there: standing on its tail or upside down, the
-    /// heading cannot be read back from the turn.
-    drawn: Option<(Quat, f32)>,
+    /// Seeded once from the parked bike. A flip can reverse the drawn forward vector.
+    yaw: Option<f32>,
+    /// Only remove wobble while waiting for road if this is still the pose we wrote.
+    last_rotation: Option<Quat>,
     burnout: Burnout,
     mode: WheelMode,
     slide: Slide,
@@ -4006,13 +4007,15 @@ fn step_parked(
         if *vis == Visibility::Hidden {
             continue;
         }
-        let forward = tf.rotation * Vec3::X;
-        let yaw = (-forward.z).atan2(forward.x);
+        let parked_yaw = || {
+            let forward = tf.rotation * Vec3::X;
+            (-forward.z).atan2(forward.x)
+        };
         let pos = Vec3::from_array(space::to_game(tf.translation));
         let bike = chassis.get(&root).copied();
         if let Some(r) = remote_bikes.get_mut(&root) {
             phys.bike_anchors.push(pos.to_array());
-            let yaw = r.drawn.filter(|(turn, _)| *turn == tf.rotation).map_or(yaw, |(_, yaw)| yaw);
+            let yaw = *r.yaw.get_or_insert_with(parked_yaw);
             let dt = time.delta_secs().min(MAX_DT);
             r.age += dt;
             let limit = vehicles.as_deref().and_then(|b| {
@@ -4136,9 +4139,9 @@ fn step_parked(
             if r.waiting_for_road {
                 // The bike waits here for collision. Leave no kick to resume on the next road.
                 r.wobble = default();
-                if r.drawn.is_some_and(|(turn, _)| turn == tf.rotation) {
+                if r.last_rotation == Some(tf.rotation) {
                     tf.rotation = bike_rotation(yaw, suspension.pitch, r.lean);
-                    r.drawn = Some((tf.rotation, yaw));
+                    r.last_rotation = Some(tf.rotation);
                 }
                 draw_bars(r.bar_angle);
                 r.speed = 0.0;
@@ -4289,7 +4292,8 @@ fn step_parked(
             }
             tf.translation = space::to_bevy(to.to_array());
             tf.rotation = bike_rotation(heading, suspension.pitch, r.lean + r.wobble.lean());
-            r.drawn = Some((tf.rotation, heading));
+            r.yaw = Some(heading);
+            r.last_rotation = Some(tf.rotation);
             r.roll(suspension.comp, c.handbrake, dt);
             if burning {
                 r.wheel_speed = [0.0, BURN_SPIN];
@@ -4302,6 +4306,7 @@ fn step_parked(
             }
             continue;
         }
+        let yaw = parked_yaw();
         let (road, normal, _) = probe_axles_with_normal(
             &mut phys,
             pos,
@@ -13367,7 +13372,7 @@ mod tests {
         assert_eq!(ride.handling, base);
         assert_eq!(guest.bank.handling, local.handling);
         assert!((guest.speed - speed).abs() < 1e-3);
-        assert!((guest.drawn.unwrap().1 - yaw).abs() < 1e-5);
+        assert!((guest.yaw.unwrap() - yaw).abs() < 1e-5);
         assert!((guest.bank.angle - local.angle).abs() < 1e-5);
         assert!((guest.bank.velocity - local.velocity).abs() < 1e-5);
     }
@@ -13780,6 +13785,62 @@ mod tests {
             turned |= (world.get::<Transform>(root).unwrap().rotation * Vec3::Y).y < 0.0;
         }
         assert!(turned, "it went upside down");
+    }
+
+    #[test]
+    fn a_guests_flip_keeps_its_heading_when_the_drawn_root_moves() {
+        use std::f32::consts::{PI, TAU};
+        use std::time::Duration;
+
+        for relaunch in [false, true] {
+            let floor = [(900, [0.0, 0.0, -5.0], [4000.0, 4000.0, 5.0])];
+            let (mut world, root) = bare_bike_world(&floor, Vec3::Z * 120.0);
+            let mut time = Time::<Fixed>::from_duration(Duration::from_millis(10));
+            time.accumulate_overstep(Duration::from_millis(5));
+            world.insert_resource(time);
+            let start = Quat::from_rotation_y(0.7);
+            world.get_mut::<Transform>(root).unwrap().rotation = start;
+            let mut ride = world.resource_mut::<RideToggle>();
+            ride.parked.insert(root, Suspension::default());
+            assert!(ride.reserve_driver(root, 42));
+            ride.remote_bikes.get_mut(&root).unwrap().speed = 600.0;
+            tick_riderless(&mut world);
+
+            // Sample either side of inversion, then move only the interpolated position.
+            world.resource_mut::<RideToggle>().parked.get_mut(&root).unwrap().pitch = PI - 0.1;
+            tick_riderless(&mut world);
+            world.run_system_cached(draw_between_steps).unwrap();
+            world.run_system_cached(restore_step_pose).unwrap();
+            world.resource_mut::<RideToggle>().parked.get_mut(&root).unwrap().pitch = PI + 0.1;
+            tick_riderless(&mut world);
+            world.run_system_cached(keep_step_pose).unwrap();
+            world.run_system_cached(draw_between_steps).unwrap();
+            let d = world.get::<DrawnSteps>(root).unwrap();
+            assert_ne!(d.shown.rotation, d.cur.rotation);
+            assert!((d.shown.rotation * Vec3::Y).y < -0.99);
+            if relaunch {
+                let (_, lift) = world.resource_mut::<RideToggle>().launch_remote(42, 0.0, 240.0).unwrap();
+                world.get_mut::<Transform>(root).unwrap().translation.y += lift;
+            } else {
+                world.get_mut::<Transform>(root).unwrap().translation.x += 1.0;
+            }
+            world.run_system_cached(restore_step_pose).unwrap();
+
+            // Finish the turn and let the suspension land. Travel alone can mask reversed yaw.
+            world.resource_mut::<RideToggle>().parked.get_mut(&root).unwrap().pitch = TAU;
+            for _ in 0..120 {
+                world.resource_mut::<RideToggle>().drive_remote(root, 0.0, 0.0, 0.0, false);
+                tick_riderless(&mut world);
+                let ride = world.resource::<RideToggle>();
+                assert_eq!(ride.remote_driver(root), Some(42));
+                let forward = world.get::<Transform>(root).unwrap().rotation * Vec3::X;
+                assert!(forward.dot(start * Vec3::X) > 0.99, "relaunch={relaunch}");
+                if !ride.parked[&root].airborne() {
+                    break;
+                }
+            }
+            assert!(!world.resource::<RideToggle>().parked[&root].airborne());
+        }
     }
 
     #[test]
