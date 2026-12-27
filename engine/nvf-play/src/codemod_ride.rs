@@ -975,8 +975,8 @@ impl RemoteBike {
     }
 }
 
-/// Somebody thrown off a bike this game moves for another player: that player, or whoever sat
-/// behind them, the local player too.
+/// Somebody thrown off a bike this game moves: another player who drove it, or whoever sat behind
+/// the driver, the local player too. Not the local player at the bars, who has [`RideCrash`].
 #[derive(Clone, Copy, Debug)]
 pub struct ThrownGuest {
     pub root: Entity,
@@ -1059,7 +1059,7 @@ struct HostPillion {
 
 #[derive(Resource, Default)]
 pub struct RideToggle {
-    /// Riders thrown off other players' bikes since [`RideToggle::take_thrown_guests`].
+    /// Riders thrown off bikes since [`RideToggle::take_thrown_guests`].
     thrown_guests: Vec<ThrownGuest>,
     /// Wheelbases of the bikes that lie where they fell, for whoever stands one up.
     lying: std::collections::HashMap<Entity, f32>,
@@ -1959,7 +1959,12 @@ impl RideToggle {
         !self.thrown_guests.is_empty()
     }
 
-    /// The riders thrown off other players' bikes since the last call.
+    /// Whether `actor` was thrown off a bike and has not been taken off it yet.
+    pub fn is_being_thrown(&self, actor: u32) -> bool {
+        self.thrown_guests.iter().any(|t| t.actor == actor)
+    }
+
+    /// The riders thrown off bikes since the last call.
     pub fn take_thrown_guests(&mut self) -> Vec<ThrownGuest> {
         std::mem::take(&mut self.thrown_guests)
     }
@@ -6736,6 +6741,18 @@ fn crash_mounted(
         });
         ride.crash_monitor = chassis_id.map(CrashMonitor::new);
     }
+    // Whoever sits behind comes off with the driver, as fast. On a guest the host says so.
+    let behind = ride.pillion(m.root).filter(|&actor| !ride.coop_guest && actor != FormId::PLAYER_REF.0);
+    if let Some(actor) = behind {
+        let out = crash_push_dir(kinematics.throw_vel, forward);
+        ride.thrown_guests.push(ThrownGuest {
+            root: m.root,
+            actor,
+            velocity: throw,
+            spin: kinematics.angvel.to_array(),
+            out: [out.x, out.y],
+        });
+    }
     let height = crash_fall_height(lost);
     if height > 0.0 {
         if let Some(fell) = fell {
@@ -9814,6 +9831,25 @@ mod tests {
         assert!(app.world().resource::<crate::combat::HitFeedback>().ride_knocks.is_empty());
     }
 
+    #[test]
+    fn a_crash_of_the_own_bike_throws_whoever_sits_behind_too() {
+        for behind in [None, Some(43)] {
+            let (mut app, root) = aimed_owner_bike();
+            assert_eq!(console_reply(app.world_mut(), "mount".into()), "bike: mounted");
+            app.world_mut().resource_mut::<RideToggle>().set_pillion(root, behind);
+            app.world_mut().resource_mut::<RideToggle>().mounted.as_mut().unwrap().speed = 900.0;
+            assert!(console_reply(app.world_mut(), "crash".into()).contains("crashed"));
+            let mut ride = app.world_mut().resource_mut::<RideToggle>();
+            assert_eq!(behind.map(|actor| ride.is_being_thrown(actor)), behind.map(|_| true));
+            let off = ride.take_thrown_guests();
+            assert_eq!(off.iter().map(|t| (t.root, t.actor)).collect::<Vec<_>>(),
+                behind.map(|actor| (root, actor)).into_iter().collect::<Vec<_>>());
+            for t in off {
+                assert!(Vec3::from(t.velocity).length() > 100.0, "as fast as the driver: {:?}", t.velocity);
+            }
+        }
+    }
+
     /// A blast right under the rider, as strong as a frag grenade's: combat is told to leave the fall to
     /// the bike, which throws the rider well clear of it and not straight up.
     #[test]
@@ -9829,8 +9865,11 @@ mod tests {
         assert!(on_bike(&mut app));
         let blast = RideKnock { dir: [0.0, 0.0, 1.0], ..console_knock(true, 0.0, 80.0, 375.0) };
         app.world_mut().resource_mut::<crate::combat::HitFeedback>().ride_knocks.push(blast);
+        app.world_mut().resource_mut::<RideToggle>().set_pillion(root, Some(43));
         let _ = app.world_mut().run_system_cached(knock_off);
         assert!(app.world().resource::<RideToggle>().downed.contains_key(&root));
+        let off = app.world_mut().resource_mut::<RideToggle>().take_thrown_guests();
+        assert_eq!(off.iter().map(|t| (t.root, t.actor)).collect::<Vec<_>>(), [(root, 43)], "and whoever sits behind");
         assert!(!on_bike(&mut app));
 
         let thrown = knock_throw(Vec3::ZERO, Vec3::Z * 60.0, Vec3::ZERO, Vec3::ZERO, Vec3::X, &blast).throw_vel;

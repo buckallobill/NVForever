@@ -3165,6 +3165,8 @@ fn drive_companions(
     desired_followers.retain(|cid, _| !state.ejected.contains_key(cid));
 
     // Release companions whose driver exited, who stopped following, or whose vehicle disappeared.
+    // Not yet one the crash of the bike throws: `throws` takes them off it.
+    let thrown = |cid| world_p.ride.as_deref().is_some_and(|r| r.is_being_thrown(cid));
     let to_release: Vec<u32> = state
         .companions
         .iter()
@@ -3175,8 +3177,9 @@ fn drive_companions(
                 | CompanionStage::Seated { vehicle_id, .. }
                 | CompanionStage::FollowOnFoot { vehicle_id, .. } => vehicle_id,
             };
-            desired_followers.get(&cid) != Some(&cur_vid)
-                || !vehicles.iter().any(|v| v.vehicle_id == cur_vid)
+            !thrown(cid)
+                && (desired_followers.get(&cid) != Some(&cur_vid)
+                    || !vehicles.iter().any(|v| v.vehicle_id == cur_vid))
         })
         .map(|(&cid, _)| cid)
         .collect();

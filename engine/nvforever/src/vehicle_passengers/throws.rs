@@ -2,7 +2,8 @@
 //!
 //! The seat is freed and the knockdown started before `player_knockdown::watch` sees it, so the
 //! body goes from its seated pose straight into the ragdoll, and the player's camera follows as it
-//! does after a bike crash. A guest off the bike the host moves for them goes the same way.
+//! does after a bike crash. A guest off the bike the host moves for them goes the same way, and so
+//! does whoever sat behind the driver of a bike that crashed.
 //! In co-op the host throws; a guest asks for it with [`SeatWireMsg::Throw`]
 //! and falls when the host says so. A throw that can no longer be done is an ordinary way out.
 
@@ -317,18 +318,23 @@ impl ThrowWorld<'_, '_> {
         }
     }
 
-    /// On the host: a player whose bike it moves came off it, or somebody behind them.
+    /// Solo and on the host: another player whose bike this game moves came off it, or somebody
+    /// behind the driver, a companion too.
     fn guest_off(&mut self, bridge: &Phase2dBridge, thrown: ThrownGuest) {
         let ThrownGuest { root, actor, velocity, spin, out } = thrown;
         let own = actor == PLAYER_REF;
         if own && !self.ride.as_deref().is_some_and(|r| r.host_pillion_thrown(root)) {
             return;
         }
-        let Some(peer) = (if own { Some(0) } else { self.state.peer_of(actor) }) else { return };
+        let peer = if own { Some(0) } else { self.state.peer_of(actor) };
         let key = self.tokens.get(root).ok().and_then(|t| bridge.bound_ride_key(t.0));
-        let seat = VehicleOccupant::Player(peer);
+        let seat = peer.map_or(VehicleOccupant::Npc(actor), VehicleOccupant::Player);
         let vehicle_id = key.map(|key| mount_seat_id(&key))
-            .or_else(|| self.state.seats.iter().find_map(|(&(vid, sidx), &occ)| (sidx == 0 && occ == seat).then_some(vid)));
+            .or_else(|| self.state.seats.iter().find_map(|(&(vid, _), &occ)| (occ == seat).then_some(vid)));
+        let Some(peer) = peer else {
+            self.companion_off(vehicle_id, thrown);
+            return;
+        };
         // Not knocked down, they step off as from a bike that stands.
         if own && (vehicle_id.is_none() || !self.knock_down(PLAYER_REF, velocity)) {
             if let Some(ride) = self.ride.as_deref_mut() {
@@ -361,6 +367,35 @@ impl ThrowWorld<'_, '_> {
                 t.replica_shoves.insert(actor, (velocity, 2.0));
             }
             let msg = SeatWireMsg::Throw { vehicle_id, peer, actor, velocity, spin, out };
+            t.send(game::EVERYONE, game::VEHICLE_SEATS, msg.encode());
+        }
+    }
+
+    /// An NPC behind a driver who crashed.
+    fn companion_off(&mut self, vehicle_id: Option<u32>, thrown: ThrownGuest) {
+        let ThrownGuest { root, actor, velocity, spin, out } = thrown;
+        if let Some(ride) = self.ride.as_deref_mut().filter(|r| r.pillion(root) == Some(actor)) {
+            ride.set_pillion(root, None);
+        }
+        let seat = self.state.seats.iter()
+            .find_map(|(&key, &occ)| (occ == VehicleOccupant::Npc(actor) && Some(key.0) == vehicle_id).then_some(key));
+        if let Some(seat) = seat {
+            self.state.seats.remove(&seat);
+        }
+        // One that cannot be knocked down gets off beside the bike, as from one whose driver left.
+        if !self.knock_down(actor, velocity) {
+            info!("vehicle seat: {actor:08X} cannot be thrown now, leaves the usual way");
+            return;
+        }
+        if let Some(seat) = seat {
+            self.state.motion.flung.insert(seat, 0.0);
+        }
+        info!("vehicle seat: {actor:08X} thrown off their bike at ({:.0}, {:.0}, {:.0}) units/s", velocity[0], velocity[1], velocity[2]);
+        let chassis = self.ride.as_deref().and_then(|r| r.chassis_ref(root));
+        self.mark(actor, chassis, out, spin);
+        let Some(vehicle_id) = vehicle_id else { return };
+        if let Some(t) = self.tables.as_deref_mut().filter(|t| t.on && t.host) {
+            let msg = SeatWireMsg::Throw { vehicle_id, peer: NO_PEER, actor, velocity, spin, out };
             t.send(game::EVERYONE, game::VEHICLE_SEATS, msg.encode());
         }
     }
@@ -553,6 +588,43 @@ mod tests {
         world.run_system_once(throw_people).unwrap();
         assert_eq!(shove(&mut world), None);
         assert!(world.resource::<crate::ragdoll::Ragdolls>().thrown.is_empty());
+    }
+
+    #[test]
+    fn whoever_sat_behind_a_driver_who_crashed_comes_off_the_bike() {
+        use bevy::ecs::system::RunSystemOnce;
+        // A friend, and a companion: seat 1 of a bike no mod has bound.
+        for (actor, occupant) in [(42, VehicleOccupant::Player(2)), (77, VehicleOccupant::Npc(77))] {
+            let mut world = World::new();
+            let root = world.spawn_empty().id();
+            let mut state = VehiclePassengersState::default();
+            state.set_coop_role::<true>(true, true, 0);
+            state.set_peer_refs(HashMap::from([(2, 42)]));
+            state.put_in_seat((7, 0), VehicleOccupant::Player(0));
+            state.put_in_seat((7, 1), occupant);
+            let mut ride = RideToggle::default();
+            ride.set_pillion(root, Some(actor));
+            world.insert_resource(ride);
+            world.insert_resource(state);
+            world.insert_resource(Tables { on: true, host: true, ..Default::default() });
+            world.insert_resource(ScriptState::over_plugins(&[]));
+            world.init_resource::<Time>();
+            world.init_resource::<crate::ragdoll::Ragdolls>();
+            let velocity = [900., 0., 200.];
+            world.run_system_once(move |mut w: ThrowWorld| {
+                let bridge = Phase2dBridge::new();
+                w.guest_off(&bridge, ThrownGuest { root, actor, velocity, spin: [0.; 3], out: [0.4, 0.] });
+            }).unwrap();
+            assert_eq!(world.resource::<RideToggle>().pillion(root), None, "{actor}");
+            let state = world.resource::<VehiclePassengersState>();
+            assert_eq!(state.seats.keys().copied().collect::<Vec<_>>(), [(7, 0)], "{actor}: the driver's is the crash's own");
+            if actor == 42 {
+                assert!(state.thrown_stand_ins.contains_key(&42));
+                let tables = world.resource::<Tables>();
+                assert_eq!(tables.replica_shoves[&42].0, velocity);
+                assert_eq!(tables.actions_out.len(), 1, "their own game falls");
+            }
+        }
     }
 
     #[test]
