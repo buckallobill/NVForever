@@ -502,6 +502,8 @@ enum CompanionStage {
         vehicle_id: u32,
         pos: [f32; 3],
         heading: f32,
+        /// Only for want of a seat: they get in once one is free. Others cannot sit in it.
+        full: bool,
     },
 }
 
@@ -3269,6 +3271,14 @@ fn reserve_entry(v: &LiveVehicleInfo, i: usize, reserved: &mut BTreeSet<(u32, us
     }
 }
 
+// Whether somebody on foot because `v` was full can look for a seat again: it stands, and one
+// is neither taken nor on its way to be.
+fn seat_came_free(stage: &CompanionStage, v: &LiveVehicleInfo, reserved: &BTreeSet<(u32, usize)>) -> bool {
+    matches!(*stage, CompanionStage::FollowOnFoot { vehicle_id, full: true, .. } if vehicle_id == v.vehicle_id)
+        && v.speed_kmh.abs() < 1.0 && v.velocity[0].hypot(v.velocity[1]) <= 12.0
+        && v.seats.iter().any(|s| s.role != SeatRole::Driver && !reserved.contains(&(v.vehicle_id, s.index)))
+}
+
 fn drive_companions(
     state: &mut VehiclePassengersState,
     world_p: &mut PassengerWorldParams,
@@ -3476,12 +3486,12 @@ fn drive_companions(
 
     // Register newly active followers for driven vehicles.
     for (&cid, &vid) in &desired_followers {
-        if state.companions.contains_key(&cid) {
-            continue;
-        }
         let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vid) else {
             continue;
         };
+        if state.companions.get(&cid).is_some_and(|t| !seat_came_free(&t.stage, v, &reserved_seats)) {
+            continue;
+        }
         let pos = actor_p
             .residents
             .as_deref()
@@ -3552,6 +3562,7 @@ fn drive_companions(
                                 vehicle_id: vid,
                                 pos,
                                 heading,
+                                full: true,
                             },
                         },
                     );
@@ -3567,6 +3578,7 @@ fn drive_companions(
                             vehicle_id: vid,
                             pos,
                             heading,
+                            full: false,
                         },
                     },
                 );
@@ -4921,6 +4933,22 @@ mod tests {
         car.motions = std::sync::Arc::new(BTreeMap::from([((2, true), std::sync::Arc::new(way))]));
         assert!(row_entry(&car));
         assert_eq!(held(&car), [2, 3]);
+    }
+
+    #[test]
+    fn who_was_left_on_foot_by_a_full_vehicle_gets_the_seat_that_comes_free() {
+        for kind in [LiveVehicleRef::Bike(Entity::PLACEHOLDER), LiveVehicleRef::Car(HandleToken::new(1).unwrap())] {
+            let mut v = passenger_vehicle(kind);
+            let on_foot = |full| CompanionStage::FollowOnFoot { vehicle_id: 7, pos: [0.; 3], heading: 0., full };
+            let none = BTreeSet::new();
+            assert!(seat_came_free(&on_foot(true), &v, &none));
+            // Not one who cannot sit, nor into a seat taken or promised, nor while it drives.
+            assert!(!seat_came_free(&on_foot(false), &v, &none));
+            assert!(!seat_came_free(&on_foot(true), &v, &BTreeSet::from([(7, 1)])));
+            assert!(!seat_came_free(&approaching(1).stage, &v, &none));
+            v.speed_kmh = 20.;
+            assert!(!seat_came_free(&on_foot(true), &v, &none));
+        }
     }
 
     fn approaching(index: usize) -> TrackedCompanion {
