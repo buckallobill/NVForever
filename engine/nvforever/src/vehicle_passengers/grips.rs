@@ -1,9 +1,12 @@
 //! The hands of a driver who is not the local player: another player's body, a companion or
 //! an NPC sits by a clip, and holds its vehicle's `grip_l` and `grip_r` nodes with the arms the
 //! player's own body has there. A model without them leaves the body to its clip.
+//!
+//! Another player at a bike's bars is posed whole, as their own game poses them: the clip is a chair's.
 use super::*;
-use crate::player_body::{ride::hold_grips, PlayerBody};
+use crate::player_body::{ride::{hold_grips, seat_target, sit_at_the_bars}, ClipInfo, PlayerBody};
 use crate::ragdoll::Corpse;
+use nvf_assets::actor::PreparedSkeleton;
 use nvf_assets::anim_blend::Animator;
 use nvf_play::codemod_p4a::Phase4aBridge;
 use nvf_play::codemod_ride::GripHold;
@@ -14,12 +17,14 @@ pub(crate) struct SeatGrips {
     vehicle: Entity,
     nodes: [Option<Entity>; 2],
     hands: [GripHold; 2],
+    /// The rider's whole pose, for a player who drives a bike.
+    pub(super) ride: Option<RidePose>,
 }
 
 impl SeatGrips {
     /// `None` for a model with no grips.
     pub(super) fn new(vehicle: Entity, nodes: [Option<Entity>; 2], hands: [GripHold; 2]) -> Option<Self> {
-        nodes.iter().any(Option::is_some).then_some(Self { vehicle, nodes, hands })
+        nodes.iter().any(Option::is_some).then_some(Self { vehicle, nodes, hands, ride: None })
     }
 }
 
@@ -48,7 +53,45 @@ fn reach(was: Option<f32>, holding: bool, left: Option<f32>, dt: f32) -> Option<
 struct Reaching {
     amount: f32,
     /// How each bone it moves is moved and turned from where the body itself has it.
-    moved: Vec<(usize, Vec3, Quat)>,
+    moved: Vec<Moved>,
+}
+
+/// A bone, how far it is moved and how it is turned; bone 0 is the body's root, moved in its own frame.
+type Moved = (usize, Vec3, Quat);
+
+/// A place `share` of the way from `own` to where `moved` puts the bone.
+fn part_way(own: Transform, (bone, shift, turn): Moved, share: f32) -> Transform {
+    let shift = if bone == 0 { own.rotation * shift } else { shift };
+    Transform {
+        translation: own.translation + shift * share,
+        rotation: (own.rotation * Quat::IDENTITY.slerp(turn, share)).normalize(),
+        scale: own.scale,
+    }
+}
+
+/// What it takes to have the body `own`, which `stands` there, ride as `pose` has it. The hips stay where the body
+/// has them: on the seat, or on their way to it. `None` for a body without a person's limbs.
+fn ridden(
+    skel: &Arc<PreparedSkeleton>, nodes: &[Entity], own: &[Transform], stands: Transform, pose: RidePose, curl: Option<&ClipInfo>,
+) -> Option<Vec<Moved>> {
+    let mut a = Animator::new(skel.clone(), nodes.to_vec(), None);
+    let &pelvis = skel.by_name.get("Bip01 Pelvis")?;
+    if a.locals.len() != own.len() {
+        return None;
+    }
+    a.locals.copy_from_slice(own);
+    let hips = stands.transform_point(a.model_space(pelvis).translation.into());
+    let pose = RidePose { rider: pose.rider + hips - seat_target(pose), ..pose };
+    let root = sit_at_the_bars(&mut a, pose, curl, stands.scale.x)?;
+    let back = stands.rotation.inverse();
+    let mut moved = vec![(0, back * (root.translation - stands.translation), back * root.rotation)];
+    // A gun stays in the holster the body has it in, and what is no bone where it is.
+    moved.extend(a.locals.iter().zip(own).enumerate().skip(1)
+        .filter(|(i, (now, own))| {
+            now != own && skel.names.get(*i).and_then(Option::as_deref).is_some_and(|n| n.starts_with("Bip01") && !n.contains("Weapon"))
+        })
+        .map(|(i, (now, own))| (i, now.translation - own.translation, own.rotation.inverse() * now.rotation)));
+    Some(moved)
 }
 
 #[derive(Resource, Default)]
@@ -125,9 +168,9 @@ pub(crate) fn hold(
         let own: Vec<Transform> = rig.nodes.iter().zip(&rig.skel.locals).enumerate()
             .map(|(i, (&node, &bind))| if i == 0 { bind } else { transforms.get(node).copied().unwrap_or(bind) })
             .collect();
+        let Ok(&stands) = transforms.get(root) else { continue };
         let moved = match seat.zip(grips) {
             Some((seat, grips)) => {
-                let Ok(&stands) = transforms.get(root) else { continue };
                 let at = |node: Option<Entity>| {
                     marker_world_bevy(grips.vehicle, node?, &transforms, &parents).map(|p| Vec3::from_array(space::to_game(p)))
                 };
@@ -137,8 +180,13 @@ pub(crate) fn hold(
                     seconds: time.elapsed_secs(),
                     grips: grips.nodes.map(at),
                     hands: grips.hands,
-                    ..default()
+                    ..grips.ride.unwrap_or_default()
                 };
+                let whole = grips.ride.and_then(|_| ridden(&rig.skel, &rig.nodes, &own, stands, pose, curl.as_deref()));
+                if let Some(moved) = whole {
+                    lay(&mut hands, &mut transforms, rig, &own, stands, (amount, moved));
+                    continue;
+                }
                 let mut a = Animator::new(rig.skel.clone(), rig.nodes.clone(), None);
                 if a.locals.len() != own.len() {
                     continue;
@@ -155,15 +203,22 @@ pub(crate) fn hold(
             // Getting up: the hands leave the wheel for wherever the body has them.
             None => was.map(|w| w.moved).unwrap_or_default(),
         };
-        let share = smoothstep01(amount);
-        for &(i, shift, turn) in &moved {
-            let Some((&node, own)) = rig.nodes.get(i).zip(own.get(i)) else { continue };
-            if let Ok(mut t) = transforms.get_mut(node) {
-                hands.original.push((node, *t));
-                t.translation = own.translation + shift * share;
-                t.rotation = (own.rotation * Quat::IDENTITY.slerp(turn, share)).normalize();
-            }
+        lay(&mut hands, &mut transforms, rig, &own, stands, (amount, moved));
+    }
+}
+
+/// Put `moved` on the body's bones, as far as it has come.
+fn lay(hands: &mut Hands, transforms: &mut Query<&mut Transform>, rig: &ActorRig, own: &[Transform], stands: Transform, (amount, moved): (f32, Vec<Moved>)) {
+    let share = smoothstep01(amount);
+    for &bone in &moved {
+        let Some((&node, own)) = rig.nodes.get(bone.0).zip(own.get(bone.0)) else { continue };
+        if let Ok(mut t) = transforms.get_mut(node) {
+            hands.original.push((node, *t));
+            let to = part_way(if bone.0 == 0 { stands } else { *own }, bone, share);
+            (t.translation, t.rotation) = (to.translation, to.rotation);
         }
+    }
+    if let Some(&root) = rig.nodes.first() {
         hands.bodies.insert(root, Reaching { amount, moved });
     }
 }
@@ -171,6 +226,74 @@ pub(crate) fn hold(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::player_body::ride::rider_test_skeleton;
+
+    /// Where every bone of a body is, game space.
+    fn bones(skel: &Arc<PreparedSkeleton>, nodes: &[Entity], locals: &[Transform], root: Transform) -> Vec<Vec3> {
+        let mut a = Animator::new(skel.clone(), nodes.to_vec(), None);
+        a.locals.copy_from_slice(locals);
+        (0..locals.len()).map(|i| root.transform_point(a.model_space(i).translation.into())).collect()
+    }
+
+    /// Standing, riding and leaning, a friend's body drawn from a chair's clip is bone for bone where their own game
+    /// has it, and a chair's body with its hands on the bars is not.
+    #[test]
+    fn a_friend_at_the_bars_sits_as_on_their_own_screen() {
+        let skel = rider_test_skeleton();
+        let nodes = vec![Entity::PLACEHOLDER; skel.locals.len()];
+        let bone = |name: &str| skel.by_name[name];
+        // On a chair: the thighs out in front, the shins down.
+        let mut chair = skel.locals.clone();
+        for side in ["L", "R"] {
+            chair[bone(&format!("Bip01 {side} Thigh"))].rotation = Quat::from_rotation_x(1.4);
+            chair[bone(&format!("Bip01 {side} Calf"))].rotation = Quat::from_rotation_x(-1.4);
+        }
+        let ground = Vec3::new(80.0, 20.0, 0.0);
+        for (what, lean, speed, left_ground) in [
+            ("standing", 0.0, 0.0, Some((ground, 1.0))), ("riding", 0.0, 900.0, None), ("leaning", 0.5, 900.0, None),
+        ] {
+            let frame = Quat::from_rotation_z(0.7) * Quat::from_rotation_y(lean);
+            let origin = Vec3::new(100.0, 40.0, 0.0);
+            let at = |x: f32, y: f32, z: f32| Some(origin + frame * Vec3::new(x, y, z));
+            let rider = origin + frame * Vec3::new(0.0, -10.0, 55.0);
+            let pose = RidePose {
+                bike_origin: origin, rider, bike_frame: frame, left_ground,
+                grips: [at(-24.0, 30.0, 75.0), at(24.0, 30.0, 75.0)],
+                pegs: [at(-14.0, -8.0, 22.0), at(14.0, -8.0, 22.0)],
+                ..default()
+            }.at_the_bars(bike_rotation_from_frame(frame), speed, (0.0, 0.0), 2.0);
+
+            let mut own = Animator::new(skel.clone(), nodes.clone(), None);
+            let own_root = sit_at_the_bars(&mut own, pose, None, 1.0).unwrap();
+            let theirs = bones(&skel, &nodes, &own.locals, own_root);
+
+            let hip = {
+                let mut a = Animator::new(skel.clone(), nodes.clone(), None);
+                a.locals.copy_from_slice(&chair);
+                a.model_space(bone("Bip01 Pelvis")).translation.into()
+            };
+            let mut stands = Transform::IDENTITY;
+            align_seated_root(&mut stands, hip, rider, frame);
+            let knee = bone("Bip01 L Calf");
+            let sat = bones(&skel, &nodes, &chair, stands);
+            assert!(sat[knee].distance(theirs[knee]) > 5.0, "{what}: a chair's knees are elsewhere");
+
+            let moved = ridden(&skel, &nodes, &chair, stands, pose, None).unwrap();
+            let lay = |share: f32| {
+                let (mut locals, mut root) = (chair.clone(), stands);
+                for &m in &moved {
+                    if m.0 == 0 { root = part_way(stands, m, share) } else { locals[m.0] = part_way(chair[m.0], m, share) }
+                }
+                bones(&skel, &nodes, &locals, root)
+            };
+            for (i, (drawn, theirs)) in lay(1.0).iter().zip(&theirs).enumerate() {
+                assert!(drawn.distance(*theirs) < 0.05, "{what}: {:?} at {drawn}, theirs {theirs}", skel.names[i]);
+            }
+            // On the way there the hips stay on the seat.
+            let pelvis = bone("Bip01 Pelvis");
+            assert!(lay(0.5)[pelvis].distance(sat[pelvis]) < 0.5, "{what}: half way");
+        }
+    }
 
     #[test]
     fn hands_are_on_the_wheel_at_once_or_reach_for_it_without_a_jump() {

@@ -1112,6 +1112,8 @@ pub struct RideToggle {
     /// Local rear seat, or the shared pose path for a guest at the bars.
     local_pillion: Option<Entity>,
     guest_foot: GuestFoot,
+    /// The same for the other players' bodies, by the bike each drives.
+    driver_feet: std::collections::HashMap<Entity, GuestFoot>,
     /// Who drives the bike the player sits behind, as an actor on this screen.
     pillion_driver: Option<u32>,
     /// Seated pose when the local player is riding as a pillion passenger.
@@ -2102,24 +2104,26 @@ impl RideToggle {
     /// A co-op guest at the bars of `root` stands on the left foot when the bike stops, as the
     /// rider of an own bike does: `pose` with that foot on the ground. `speed` in game units a
     /// second.
-    pub fn rest_on_foot(&mut self, phys: Option<&mut PhysState>, root: Entity, mut pose: RidePose, speed: f32, dt: f32) -> RidePose {
+    pub fn rest_on_foot(&mut self, phys: Option<&mut PhysState>, root: Entity, pose: RidePose, speed: f32, dt: f32) -> RidePose {
         let bike = self.chassis_ref(root);
-        let foot = &mut self.guest_foot;
-        // The speed comes smoothed from the host's packets: near nothing is a stop.
-        let speed = if speed.abs() < 1.0 { 0.0 } else { speed };
-        let left = (pose.bike_frame * Vec3::NEG_X).with_z(0.0).normalize_or_zero();
-        let hit = phys
-            .filter(|_| comes_to_rest(speed, foot.speed))
-            .and_then(|phys| foot_ground(phys, pose.bike_origin, pose.pegs[0], left, bike));
-        // A foot coming up goes along with the bike.
-        if let (None, Some(ground)) = (hit, &mut foot.stop.ground) {
-            *ground += pose.bike_origin - foot.at;
-        }
-        foot.stop.step(hit, dt);
-        foot.speed = speed;
-        foot.at = pose.bike_origin;
-        pose.left_ground = foot.stop.ground.map(|ground| (ground, foot.stop.blend()));
-        pose
+        self.guest_foot.rest(phys, bike, pose, speed, dt)
+    }
+
+    /// [`Self::rest_on_foot`] for the body of another player who drives `root`, on this screen.
+    pub fn rest_driver_on_foot(&mut self, phys: Option<&mut PhysState>, root: Entity, pose: RidePose, speed: f32, dt: f32) -> RidePose {
+        let bike = self.chassis_ref(root);
+        self.driver_feet.entry(root).or_default().rest(phys, bike, pose, speed, dt)
+    }
+
+    /// Forget the feet of drivers who are on none of `driven` any more.
+    pub fn keep_driver_feet(&mut self, driven: &[Entity]) {
+        self.driver_feet.retain(|root, _| driven.contains(root));
+    }
+
+    /// The gas and brake another player holds on the bike this game moves for them. A guest is
+    /// not told them: none.
+    pub fn remote_held(&self, root: Entity) -> (f32, f32) {
+        self.remote_bikes.get(&root).map_or((0.0, 0.0), |r| (r.controls.gas, r.controls.brake))
     }
 
     /// Who drives `root`, on a co-op guest by the host's word.
@@ -6161,6 +6165,26 @@ struct GuestFoot {
     stop: Stop,
     speed: f32,
     at: Vec3,
+}
+
+impl GuestFoot {
+    fn rest(&mut self, phys: Option<&mut PhysState>, bike: Option<u32>, mut pose: RidePose, speed: f32, dt: f32) -> RidePose {
+        // The speed comes smoothed from the host's packets: near nothing is a stop.
+        let speed = if speed.abs() < 1.0 { 0.0 } else { speed };
+        let left = (pose.bike_frame * Vec3::NEG_X).with_z(0.0).normalize_or_zero();
+        let hit = phys
+            .filter(|_| comes_to_rest(speed, self.speed))
+            .and_then(|phys| foot_ground(phys, pose.bike_origin, pose.pegs[0], left, bike));
+        // A foot coming up goes along with the bike.
+        if let (None, Some(ground)) = (hit, &mut self.stop.ground) {
+            *ground += pose.bike_origin - self.at;
+        }
+        self.stop.step(hit, dt);
+        self.speed = speed;
+        self.at = pose.bike_origin;
+        pose.left_ground = self.stop.ground.map(|ground| (ground, self.stop.blend()));
+        pose
+    }
 }
 
 // [owner-feel] Rider pose channels settle to ~95% of a step in this time, with no overshoot.
@@ -13369,7 +13393,24 @@ mod tests {
             step(&mut ride, 50.0, 400.0);
         }
         assert_eq!(step(&mut ride, 50.0, 400.0), None);
+        // The same bike's driver as another screen draws them puts the same foot down as fast.
+        let mut own = RideToggle::default();
+        own.set_local_pillion(Some(root), None);
+        for (x, speed) in [(0.0, 400.0), (0.0, 0.0), (0.0, 0.0), (9.0, 200.0), (30.0, 400.0)] {
+            let pose = RidePose { bike_origin: Vec3::X * x, bike_frame: Quat::IDENTITY, ..default() };
+            let mut phys = world.resource_mut::<PhysState>();
+            let here = own.rest_on_foot(Some(&mut *phys), root, pose, speed, 1.0 / 60.0).left_ground;
+            let there = own.rest_driver_on_foot(Some(&mut *phys), root, pose, speed, 1.0 / 60.0).left_ground;
+            assert_eq!(here, there, "at {speed}");
+        }
+        own.keep_driver_feet(&[]);
+        assert!(own.driver_feet.is_empty());
         // Getting off forgets it.
+        let mut step = |ride: &mut RideToggle, x: f32, speed: f32| {
+            let pose = RidePose { bike_origin: Vec3::X * x, bike_frame: Quat::IDENTITY, ..default() };
+            let mut phys = world.resource_mut::<PhysState>();
+            ride.rest_on_foot(Some(&mut *phys), root, pose, speed, 1.0 / 60.0).left_ground
+        };
         step(&mut ride, 50.0, 0.0);
         ride.set_local_pillion(None, None);
         assert!(ride.guest_foot.stop.ground.is_none());

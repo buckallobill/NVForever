@@ -1056,6 +1056,29 @@ fn pose_third_body(
     (true, check)
 }
 
+/// Every bone at the skeleton's own place, the body's own turn and height out of it: what a rider is posed from.
+fn unposed(a: &mut Animator) {
+    let bones = a.skel.locals.len();
+    a.locals[..bones].copy_from_slice(&a.skel.locals);
+    if let Some(&i) = a.skel.by_name.get("Bip01") {
+        a.locals[i] = Transform::IDENTITY;
+    }
+}
+
+/// The way the rider looks.
+fn looks(pose: RidePose) -> Quat {
+    Quat::from_rotation_z(-pose.heading) * Quat::from_rotation_x(pose.pitch)
+}
+
+/// Pose the body of another player who drives a bike as their own game does ([`pose`]), and give where it stands.
+/// `None` for a skeleton without a person's limbs.
+pub(crate) fn sit_at_the_bars(a: &mut Animator, pose: RidePose, hold: Option<&ClipInfo>, scale: f32) -> Option<Transform> {
+    unposed(a);
+    let mut root = Transform::from_scale(Vec3::splat(scale));
+    let view = RiderView { facing: looks(pose), scale };
+    pose_third_body(a, &mut root, pose, None, hold, view, None).0.then_some(root)
+}
+
 /// The fingers close round a grip as round a rifle.
 pub(super) const GRIP_CLIP: ClipKey = ClipKey::Aim(Stance::Stand, "2hr", Aim::Level, false);
 
@@ -1074,15 +1097,12 @@ pub(super) fn pose(
     let hold = rig.clip(ctx, GRIP_CLIP);
     let a = &mut rig.animator;
     // Start fresh each frame without advancing or replacing the on-foot layers.
-    a.locals[..a.skel.locals.len()].copy_from_slice(&a.skel.locals);
+    unposed(a);
     // A holstered gun hangs from its holster bone: at the node's bind place it stood upright beside the head.
     if let Some((node, place)) = rig.weapon_node.zip(rig.holstered_weapon) {
         a.locals[node] = place;
     }
-    if let Some(&i) = a.skel.by_name.get("Bip01") {
-        a.locals[i] = Transform::IDENTITY;
-    }
-    let facing = Quat::from_rotation_z(-pose.heading) * Quat::from_rotation_x(pose.pitch);
+    let facing = looks(pose);
     let banked = pose.bike_frame;
     let mut root = Transform {
         rotation: banked,
@@ -2307,7 +2327,7 @@ fn pelvis_stays_on_seat_in_both_turns_and_upright() {
 }
 
 #[cfg(test)]
-fn rider_test_skeleton() -> Arc<PreparedSkeleton> {
+pub(crate) fn rider_test_skeleton() -> Arc<PreparedSkeleton> {
     let nodes: [(&str, Option<usize>, Vec3); 29] = [
         ("Bip01", None, Vec3::ZERO),
         ("Bip01 NonAccum", Some(0), Vec3::ZERO),

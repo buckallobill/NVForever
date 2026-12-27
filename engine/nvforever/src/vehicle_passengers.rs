@@ -2283,6 +2283,36 @@ fn carried(point: [f32; 3], from: (Vec3, Quat), to: (Vec3, Quat)) -> [f32; 3] {
 }
 
 impl LiveVehicleInfo {
+    /// A body on this bike's seat at `seat`, as the bike is drawn.
+    fn rider_pose(&self, seat: [f32; 3]) -> RidePose {
+        let rider = Vec3::from_array(seat);
+        RidePose {
+            bike_origin: Vec3::from_array(self.pos_game),
+            rider,
+            eye: rider + self.up_game * 49.0,
+            heading: self.heading,
+            bike_frame: self.frame,
+            ..Default::default()
+        }
+    }
+
+    /// `pose` at the bars and on the pegs of this bike, `held` the gas and brake: a co-op guest's own
+    /// body on their screen, and the same one on everybody else's.
+    fn driver_pose(
+        &self, pose: RidePose, (root, mesh): (Entity, &RideMesh), held: (f32, f32), seconds: f32,
+        (transforms, parents): (&Query<&mut Transform>, &Query<&ChildOf>),
+    ) -> RidePose {
+        let at = |node: Option<Entity>| {
+            marker_world_bevy(root, node?, transforms, parents).map(|p| Vec3::from_array(space::to_game(p)))
+        };
+        let speed = self.speed_kmh / 3.6 * UNITS_PER_M;
+        RidePose {
+            grips: [mesh.grip_l, mesh.grip_r].map(at),
+            pegs: [mesh.peg_l, mesh.peg_r].map(at),
+            ..pose.at_the_bars(bike_rotation_from_frame(self.frame), speed, held, seconds)
+        }
+    }
+
     /// A bike's seats and whoever sits on them, at `pos` and turned as `frame`.
     fn turn_seats(&mut self, pos: Vec3, frame: Quat) {
         let from = (Vec3::from_array(self.pos_game), self.frame);
@@ -2794,32 +2824,15 @@ fn handle_guest_coop_sync(
                         }
                     }
                     if let Some(seat_info) = v.seats.get(sidx) {
-                        let rider_pos = Vec3::from_array(seat_info.seat_world_game);
-                        let pose = RidePose {
-                            bike_origin: Vec3::from_array(v.pos_game),
-                            rider: rider_pos,
-                            eye: rider_pos + v.up_game * 49.0,
-                            heading: v.heading,
-                            bike_frame: v.frame,
-                            ..Default::default()
-                        };
+                        let pose = v.rider_pose(seat_info.seat_world_game);
                         // The driver holds the bars and stands on the pegs, on the bike as drawn now.
                         let pose = match world_p.ride_meshes.get(root) {
                             Ok((_, mesh, _)) if sidx == 0 => {
-                                let at = |node: Option<Entity>| {
-                                    marker_world_bevy(root, node?, transforms, parents)
-                                        .map(|p| Vec3::from_array(space::to_game(p)))
-                                };
                                 let held = world_p.ride.as_deref().map_or((0.0, 0.0), |r| {
                                     let (gas, _, brake, _) = r.bike_input();
                                     (gas, brake)
                                 });
-                                let speed = v.speed_kmh / 3.6 * UNITS_PER_M;
-                                RidePose {
-                                    grips: [mesh.grip_l, mesh.grip_r].map(at),
-                                    pegs: [mesh.peg_l, mesh.peg_r].map(at),
-                                    ..pose.at_the_bars(bike_rotation_from_frame(v.frame), speed, held, now as f32)
-                                }
+                                v.driver_pose(pose, (root, mesh), held, now as f32, (&*transforms, parents))
                             }
                             _ => pose,
                         };
@@ -3522,6 +3535,8 @@ fn apply_seated_actor_poses(
     let mut targets: HashMap<u32, ([f32; 3], Quat, f32, bool)> = HashMap::new();
     let mut held: HashMap<u32, grips::SeatGrips> = HashMap::new();
 
+    let mut driven: Vec<Entity> = Vec::new();
+
     state.player_car_seat = None;
     for (&(vid, sidx), &occ) in &state.seats {
         let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vid) else {
@@ -3574,9 +3589,22 @@ fn apply_seated_actor_poses(
             }
         }
         targets.insert(actor_ref, (pos, rot, heading, true));
-        if let Some(grips) = seat_info.grips {
+        if let Some(mut grips) = seat_info.grips {
+            // Another player at the bars sits there as on their own screen, not as on a chair.
+            if let (LiveVehicleRef::Bike(root), VehicleOccupant::Player(_), 0) = (v.kind, occ, sidx) {
+                if let (Ok((_, mesh, _)), Some(ride)) = (world_p.ride_meshes.get(root), world_p.ride.as_deref_mut()) {
+                    let pose = v.driver_pose(v.rider_pose(pos), (root, mesh), ride.remote_held(root), now, (&q.transforms, &q.parents));
+                    let speed = v.speed_kmh / 3.6 * UNITS_PER_M;
+                    grips.ride = Some(ride.rest_driver_on_foot(world_p.phys.as_deref_mut(), root, pose, speed, dt));
+                    driven.push(root);
+                }
+            }
             held.insert(actor_ref, grips);
         }
+    }
+
+    if let Some(ride) = world_p.ride.as_deref_mut() {
+        ride.keep_driver_feet(&driven);
     }
 
     let local = world_p.bridge2d.as_deref().filter(|b| b.attachments_active());
