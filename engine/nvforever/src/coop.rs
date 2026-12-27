@@ -924,7 +924,7 @@ impl Plugin for CoopPlugin {
             .add_systems(Update, (replication::blasts_out.before(replication::replicate), replication::blasts_in.after(replication::replicate)).run_if(coop_runs))
             .add_systems(Update, (replication::shots_out.before(replication::replicate), replication::shots_in.after(replication::replicate)).run_if(coop_runs))
             .add_systems(Update, (replication::impacts_out.before(replication::replicate), replication::impacts_in.after(replication::replicate)).run_if(coop_runs))
-            .add_systems(Update, (replication::corpses_out.before(replication::replicate), replication::corpses_in.after(replication::replicate)).run_if(coop_runs))
+            .add_systems(Update, (replication::corpses_out.after(crate::ragdoll::pose).before(replication::replicate), replication::corpses_in.after(late_throws).before(crate::ragdoll::lie_still)).run_if(coop_runs))
             .add_systems(Update, far_combat::far_fights.after(areas::coop_areas).before(replication::replicate).run_if(coop_runs))
             // On the slide marker before the camera is placed, so the frame shows its view.
             .add_systems(Update, scene::slide_spot.in_set(nvf_play::PlaySet::Physics).before(nvf_play::control::place_camera).run_if(coop_runs))
@@ -1588,6 +1588,7 @@ impl Coop {
         self.joining = Joining::Idle;
         self.host = None;
         self.host_lost = false;
+        self.repl.leave_rests();
         self.forget_peers();
         self.progress.reset();
         self.story = Default::default();
@@ -5020,7 +5021,7 @@ fn follow_npcs(
 
 /// The host's knockdowns whose throw reached this guest after its copy began to fall
 /// ([`acts::throw_lying`]). Apart from [`follow_npcs`], which gives the others theirs.
-fn late_throws(time: Res<Time>, mut coop: ResMut<Coop>, mut script: Option<ResMut<nvf_play::script::ScriptState>>, mut phys: Option<ResMut<nvf_play::phys::PhysState>>, mut corpses: Query<(&RefVisual, &mut crate::ragdoll::Corpse)>) {
+fn late_throws(time: Res<Time>, mut coop: ResMut<Coop>, mut script: Option<ResMut<nvf_play::script::ScriptState>>, mut phys: Option<ResMut<nvf_play::phys::PhysState>>, mut corpses: Query<(&RefVisual, &mut crate::ragdoll::Corpse)>, ragdolls: Option<Res<crate::ragdoll::Ragdolls>>) {
     if !coop.npcs.values().any(|t| t.acts.throw_waits()) {
         return;
     }
@@ -5029,6 +5030,9 @@ fn late_throws(time: Res<Time>, mut coop: ResMut<Coop>, mut script: Option<ResMu
         let Some((_, mut body)) = corpses.iter_mut().find(|(b, _)| b.0 == r) else { return false };
         match v {
             None => true,
+            // Consume a delayed initial launch already included in the host's
+            // pose. A second push goes through the knockout's shove as usual.
+            Some(_) if ragdolls.as_deref().is_some_and(|b| b.from_host.contains(&r)) => true,
             Some(v) if body.live => phys.as_deref_mut().is_some_and(|p| p.world.launch_ragdoll(r, v)),
             Some(v) => {
                 body.velocity = v;
@@ -7046,7 +7050,7 @@ mod tests {
         assert_eq!(coop.joining, Joining::Failed("That is not a lobby code: check it with the host.".into()));
     }
 
-    struct NoTransport;
+    pub(super) struct NoTransport;
     impl nvf_coop::seam::Transport for NoTransport {
         fn send_to(&self, bytes: &[u8], _to: std::net::SocketAddr) -> std::io::Result<usize> {
             Ok(bytes.len())

@@ -211,6 +211,7 @@ fn show_knockouts(
             if let Some(mut c) = body {
                 // Not falling, it lies without its ragdoll already (`ragdoll::unbuilt`).
                 c.laid_out = !falls;
+                c.fell_here = true;
                 ec.insert(c);
             }
             continue;
@@ -234,6 +235,7 @@ fn show_knockouts(
                 ec.insert(Dying { clip, t: 0.0 });
                 if let Some(mut c) = body {
                     c.laid_out = !falls;
+                    c.fell_here = true;
                     ec.insert(c);
                 }
             }
@@ -271,6 +273,7 @@ fn show_knockouts(
                         p.world.remove_ragdoll(r.0);
                     }
                     ragdolls.rest.remove(&r.0);
+                    ragdolls.from_host.remove(&r.0);
                     commands.entity(e).remove::<Corpse>();
                 }
                 let side = usize::from(ko.face_up == Some(false));

@@ -545,7 +545,7 @@ pub(super) fn own_shoves(time: Res<Time>, mut coop: ResMut<Coop>, phys: Option<R
 }
 
 /// A guest's: a body the host's blow threw is shoved here too, once it falls as a ragdoll.
-pub(super) fn kill_shoves(time: Res<Time>, mut coop: ResMut<Coop>, script: Option<Res<nvf_play::script::ScriptState>>, phys: Option<Res<nvf_play::phys::PhysState>>, mut out: MessageWriter<nvf_play::combat::ActorPush>) {
+pub(super) fn kill_shoves(time: Res<Time>, mut coop: ResMut<Coop>, script: Option<Res<nvf_play::script::ScriptState>>, phys: Option<Res<nvf_play::phys::PhysState>>, ragdolls: Option<Res<crate::ragdoll::Ragdolls>>, mut out: MessageWriter<nvf_play::combat::ActorPush>) {
     if coop.killed.is_empty() {
         return;
     }
@@ -556,6 +556,10 @@ pub(super) fn kill_shoves(time: Res<Time>, mut coop: ResMut<Coop>, script: Optio
         dead && phys.as_deref().is_some_and(|p| p.world.ragdoll_nodes(r).is_some())
     };
     killed.retain(|&form_id, k| {
+        // The host's resting pose can beat the killing blow here.
+        if ragdolls.as_deref().is_some_and(|r| r.from_host.contains(&form_id)) {
+            return false;
+        }
         if !falls(form_id) {
             return now - k.at < SHOVE_WAIT;
         }
@@ -1113,7 +1117,9 @@ mod tests {
         app.init_resource::<Time>().add_message::<ActorPush>().add_systems(Update, kill_shoves);
         let mut coop = Coop::new("Guest".into());
         let killed = |at| Killed { at, location: 1, point: [0.0; 3], dv: [9.0, 0.0, 0.0] };
-        coop.killed = [(7, killed(0.0)), (8, killed(-SHOVE_WAIT))].into();
+        coop.killed = [(7, killed(0.0)), (8, killed(-SHOVE_WAIT)), (9, killed(0.0))].into();
+        app.init_resource::<crate::ragdoll::Ragdolls>();
+        app.world_mut().resource_mut::<crate::ragdoll::Ragdolls>().from_host.insert(9);
         app.insert_resource(coop);
         app.update();
         assert!(app.world().resource::<Coop>().killed.keys().eq([&7]));
