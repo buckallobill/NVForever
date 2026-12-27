@@ -3034,7 +3034,15 @@ impl Plugin for PlayerBodyPlugin {
                     .before(bevy::transform::TransformSystems::Propagate),
             )
             .add_systems(PostUpdate, fade_own_body.run_if(resource_exists::<nvf_play::codemod_p2d::Phase2dBridge>).after(ViewEaseSet).before(VisibilitySystems::CheckVisibility))
-            .add_systems(PostUpdate, ride::lock_rendered_seat.after(crate::nif_mirror::MirrorSystems).after(follow_script_nodes).before(bevy::transform::TransformSystems::Propagate))
+            .add_systems(
+                PostUpdate,
+                ride::lock_rendered_seat
+                    .after(crate::nif_mirror::MirrorSystems)
+                    .after(follow_script_nodes)
+                    // A mod's pose may turn the back: the hands go back to the bars after it.
+                    .after(nvf_assets::bone_overrides::BoneOverrideSystems::Apply)
+                    .before(bevy::transform::TransformSystems::Propagate),
+            )
             .add_systems(PostUpdate, follow_script_nodes.after(crate::nif_mirror::MirrorSystems).before(bevy::transform::TransformSystems::Propagate))
             .add_systems(PostUpdate, near_shade_casters.after(bevy::light::SimulationLightSystems::CheckLightVisibility))
             .add_systems(PostUpdate, sequence_pose_aid::observe.after(bevy::transform::TransformSystems::Propagate))

@@ -177,8 +177,12 @@ pub(crate) fn lock_rendered_seat(
     let Some(pose) = toggle.pose() else { return };
     let Some(bike) = toggle.mounted_root() else {
         // A co-op guest's seat was moved to the host's newest pose after the body was solved.
-        if let (Some(from), Some(root), Ok(mut actual)) = (ridden, rig.posed_root, transforms.get_mut(rig.root)) {
-            *actual = carried_root(root, from, pose);
+        if let (Some(from), Some(root)) = (ridden, rig.posed_root) {
+            let drawn = carried_root(root, from, pose);
+            if let Ok(mut actual) = transforms.get_mut(rig.root) {
+                *actual = drawn;
+            }
+            lock_rendered_grips(a, (root, from), (drawn, pose.bike_frame, pose.grips), &parents, &mut transforms);
         }
         return;
     };
@@ -206,6 +210,91 @@ pub(crate) fn lock_rendered_seat(
         }
         if error.length_squared() > 0.01_f32.powi(2) {
             actual.translation += error;
+        }
+    }
+    let (Some(from), Ok(&drawn)) = (ridden, transforms.get(rig.root)) else { return };
+    let grips = [mesh.grip_l, mesh.grip_r].map(|node| {
+        let p = crate::vehicle_passengers::point_in_root(bike, node?, &transforms, &parents)?;
+        Some(Vec3::from_array(nvf_play::space::to_game(tf.transform_point(p))))
+    });
+    let frame = nvf_play::codemod_ride::bike_frame_from_rotation(tf.rotation);
+    lock_rendered_grips(a, (root, from), (drawn, frame, grips), &parents, &mut transforms);
+}
+
+/// The hands back on the bars after a mod's pose. The body was solved before it: a mod that
+/// turns the back takes both arms along, and the hands left the grips. Each drawn grip is put
+/// in the solver's frame through the shoulder's parent as it is drawn, and only the arm moves.
+fn lock_rendered_grips(
+    a: &Animator,
+    (posed, from): (Transform, RidePose),
+    (drawn, frame, grips): (Transform, Quat, [Option<Vec3>; 2]),
+    parents: &Query<&ChildOf>,
+    transforms: &mut Query<&mut Transform>,
+) {
+    let live_parent = |upper: Entity, transforms: &Query<&mut Transform>| {
+        let mut node = parents.get(upper).ok()?.parent();
+        let mut m = Affine3A::IDENTITY;
+        for _ in 0..256 {
+            if node == a.nodes[0] {
+                return Some(m);
+            }
+            m = affine(*transforms.get(node).ok()?) * m;
+            node = parents.get(node).ok()?.parent();
+        }
+        None
+    };
+    let arms = [
+        chain(a, ["Bip01 L UpperArm", "Bip01 L Forearm", "Bip01 L Hand"]),
+        chain(a, ["Bip01 R UpperArm", "Bip01 R Forearm", "Bip01 R Hand"]),
+    ];
+    let mut scratch = None;
+    for ((arm, old), now) in arms.into_iter().zip(from.grips).zip(grips) {
+        let (Some(arm), Some(old), Some(now)) = (arm, old, now) else { continue };
+        let [upper, _, hand] = arm;
+        // Respect an explicit pose of the arm itself. Only compensate its ancestors.
+        if arm.iter().any(|&i| transforms.get(a.nodes[i]).ok() != Some(&a.locals[i])) {
+            continue;
+        }
+        let Some(parent) = a.skel.parents[upper] else { continue };
+        let Some(live) = live_parent(a.nodes[upper], transforms) else { continue };
+        if live.matrix3.determinant().abs() < 1e-8 {
+            continue;
+        }
+        let back = a.model_space(parent) * live.inverse();
+        let grip = back.transform_point3(affine(drawn).inverse().transform_point3(now));
+        let original = affine(posed).inverse().transform_point3(old);
+        if !grip.is_finite() || grip.distance_squared(original) < 0.05_f32.powi(2) {
+            continue;
+        }
+
+        // Preserve the solved wrist offset and orientation relative to the mount,
+        // including throttle and palm roll. Do not apply the finger clip twice.
+        let undo = (back.to_scale_rotation_translation().1 * drawn.rotation.inverse()
+            * frame * from.bike_frame.inverse() * posed.rotation).normalize();
+        let [s, e, h] = arm.map(|i| point(a, i));
+        let target = grip + undo * (h - original);
+        let wanted = undo * model_rot(a, hand);
+        let work = scratch.get_or_insert_with(|| {
+            let mut work = Animator::new(a.skel.clone(), Vec::new(), None);
+            let n = work.locals.len();
+            work.locals.copy_from_slice(&a.locals[..n]);
+            work
+        });
+        // Use the original elbow plane. Let the shoulder give only for remaining
+        // reach, starting from its unshifted joint rather than adding a second shove.
+        work.locals[upper].translation = a.skel.locals[upper].translation;
+        let d = target - point(work, upper);
+        let span = arm_span(s, e, h, 25.0 + life(from).tuck * 12.0);
+        let shift = d - d.clamp_length_max(span);
+        work.locals[upper].translation += a.model_space(parent).inverse().transform_vector3(shift);
+        let bend = (e - s).reject_from_normalized((h - s).normalize_or(Vec3::Y));
+        reach(work, arm, target, bend);
+        let current = model_rot(work, hand);
+        turn(work, hand, wanted * current.inverse());
+        for i in arm {
+            if let Ok(mut t) = transforms.get_mut(a.nodes[i]) {
+                *t = work.locals[i];
+            }
         }
     }
 }
@@ -1785,6 +1874,56 @@ fn test_palm(a: &Animator, side: f32) -> (Vec3, Vec3) {
     let along = line.normalize();
     let palm = along.cross((little - index) * side).normalize();
     (hand + along * (0.6 * line.length()) + palm * 3.0, palm)
+}
+
+#[cfg(test)]
+fn turned_seat(degrees: f32) -> RidePose {
+    let bike_frame = Quat::from_rotation_z(0.73) * Quat::from_rotation_y(0.105);
+    let bike_origin = Vec3::new(321.0, -120.0, 73.0);
+    let rider = bike_origin + bike_frame * Vec3::new(0.0, -30.0, 60.0);
+    let steer = Quat::from_axis_angle(Vec3::new(0.0, -0.35, 0.94).normalize(), degrees.to_radians());
+    let grips = [-25.0, 25.0].map(|x| {
+        Some(rider + bike_frame * (Vec3::new(0.0, 59.0, 19.0) + steer * Vec3::new(x, -7.0, 0.0)))
+    });
+    RidePose { bike_origin, bike_frame, rider, grips, ..default() }
+}
+
+#[test]
+fn a_late_chest_turn_keeps_both_palms_on_the_drawn_grips() {
+    use bevy::ecs::system::RunSystemOnce;
+
+    for degrees in [-24.0, 24.0] {
+        let pose = turned_seat(degrees);
+        let (mut a, root) = posed_test_rider(pose);
+        let mut world = World::new();
+        a.nodes[0] = world.spawn(root).id();
+        for i in 1..a.locals.len() {
+            let parent = a.nodes[a.skel.parents[i].unwrap()];
+            a.nodes[i] = world.spawn((a.locals[i], ChildOf(parent))).id();
+        }
+        let mut live = Animator::new(a.skel.clone(), a.nodes.clone(), None);
+        live.locals.copy_from_slice(&a.locals);
+        // An edit to the actual chest after the animator logged the wrists.
+        turn(&mut live, 5, Quat::from_rotation_z(0.22 * degrees.signum()));
+        let chest = live.locals[5];
+        *world.get_mut::<Transform>(live.nodes[5]).unwrap() = chest;
+        let errors = |body: &Animator| [-1.0, 1.0].map(|side| {
+            let palm = root.transform_point(test_palm(body, side).0);
+            palm.distance(pose.grips[usize::from(side > 0.0)].unwrap())
+        });
+        assert!(errors(&a).into_iter().all(|off| off < 1.0));
+        assert!(errors(&live).into_iter().all(|off| off > 5.0));
+        world.run_system_once(move |parents: Query<&ChildOf>, mut transforms: Query<&mut Transform>| {
+            lock_rendered_grips(&a, (root, pose), (root, pose.bike_frame, pose.grips), &parents, &mut transforms);
+        }).unwrap();
+        for i in 1..live.locals.len() {
+            live.locals[i] = *world.get::<Transform>(live.nodes[i]).unwrap();
+        }
+        assert_eq!(live.locals[5], chest);
+        for off in errors(&live) {
+            assert!(off < 1.0, "{degrees} degrees: {off} units off the grip");
+        }
+    }
 }
 
 #[test]
