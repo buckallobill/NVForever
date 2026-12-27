@@ -3143,6 +3143,10 @@ fn companion_driver(v: &LiveVehicleInfo) -> Option<u32> {
     v.seats.iter().find(|s| s.role == SeatRole::Driver)?.occupant
 }
 
+fn seated_elsewhere(vehicles: &[LiveVehicleInfo], cid: u32, planned: u32) -> bool {
+    vehicles.iter().any(|v| v.vehicle_id != planned && v.seats.iter().any(|s| s.occupant == Some(cid)))
+}
+
 impl VehiclePassengersState {
     // The same actor and vehicle numbers can be used again after loading. Never write
     // a previous world's exit point into the new world, or drive a guest's old walker.
@@ -3173,6 +3177,11 @@ impl VehiclePassengersState {
                 | CompanionStage::Seated { vehicle_id, seat_index } => (vehicle_id, Some(seat_index), true),
                 CompanionStage::FollowOnFoot { vehicle_id, .. } => (vehicle_id, None, false),
             };
+            // A mod moved this actor. Give up the old hold without a second dismount.
+            if seated_elsewhere(vehicles, cid, vid) {
+                release(cid);
+                return false;
+            }
             let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vid) else { return true };
             if let Some(s) = v.seats.iter().find(|s| s.occupant == Some(cid)) {
                 if !aboard || planned != Some(s.index) {
@@ -3250,6 +3259,7 @@ fn drive_companions(
             at.interior.unwrap_or(at.world)
         });
         for follower_id in active_followers_for_driver(driver_ref, &mut actor_p.script, &mut actor_p.sim) {
+            if seated_elsewhere(vehicles, follower_id, v.vehicle_id) { continue; }
             // Keep a passenger already crossing a door with the vehicle. Foot
             // positions in unrelated interiors/worldspaces cannot be compared.
             if !v.seats.iter().any(|s| s.occupant == Some(follower_id)) {
@@ -4826,6 +4836,26 @@ mod tests {
             rebuild_authoritative_seat_table(&mut state, &[v]);
             assert_eq!(state.seats[&(7, 1)], VehicleOccupant::Player(2));
         }
+    }
+
+    #[test]
+    fn a_live_seat_in_another_vehicle_wins_over_an_approach() {
+        let bike = passenger_vehicle(LiveVehicleRef::Bike(Entity::PLACEHOLDER));
+        let mut car = passenger_vehicle(LiveVehicleRef::Car(HandleToken::new(1).unwrap()));
+        car.vehicle_id = 8;
+        car.seats[0].occupant = None;
+        car.seats[1].occupant = Some(41);
+        let vehicles = [bike, car];
+        let mut state = VehiclePassengersState::default();
+        state.companions.insert(41, approaching(1));
+        let mut released = Vec::new();
+        state.reconcile_companions(&vehicles, |id| released.push(id));
+        assert_eq!(released, [41]);
+        assert!(state.companions.is_empty() && state.ejected.is_empty());
+        assert!(seated_elsewhere(&vehicles, 41, 7));
+        assert!(!seated_elsewhere(&vehicles, 41, 8));
+        rebuild_authoritative_seat_table(&mut state, &vehicles);
+        assert_eq!(state.npc_seats(), [((8, 1), 41)]);
     }
 
     #[test]
