@@ -2452,6 +2452,12 @@ impl RideToggle {
 
     /// Mark whether this client is a co-op guest so bike activation routes through the host.
     pub fn set_coop_guest(&mut self, guest: bool) {
+        if self.coop_guest && !guest {
+            // The guest mirrors every rear seat, including NPCs. None of
+            // those assignments belongs to the world we now simulate.
+            self.pillion.clear();
+            self.passenger_generations.clear();
+        }
         self.coop_guest = guest;
         if !guest {
             self.guest_bike_toggle = None;
@@ -10311,6 +10317,29 @@ mod tests {
         set(VehicleUsePrompt::Default);
         use_frame(&mut app, true);
         assert_eq!(app.world().resource::<RideToggle>().mounted_root(), Some(root));
+    }
+
+    #[test]
+    fn leaving_a_guest_world_drops_its_mirrored_rear_seats_once() {
+        let mut ride = RideToggle::default();
+        let mut world = World::new();
+        let a = world.spawn_empty().id();
+        let b = world.spawn_empty().id();
+        ride.set_coop_guest(true);
+        ride.set_pillion(a, Some(42));
+        ride.set_pillion(b, Some(FormId::PLAYER_REF.0));
+        ride.set_local_pillion(Some(b), None);
+        ride.set_coop_guest(true);
+        assert_eq!(ride.pillion(a), Some(42));
+        ride.set_coop_guest(false);
+        assert!(!ride.carries_player());
+        for root in [a, b] {
+            assert_eq!(ride.pillion(root), None);
+            assert_eq!(ride.passenger_generation(root), None);
+        }
+        ride.set_pillion(a, Some(43));
+        ride.set_coop_guest(false);
+        assert_eq!(ride.pillion(a), Some(43));
     }
 
     #[test]
