@@ -373,8 +373,21 @@ fn changes<K: Copy + Ord>(told: &BTreeMap<K, i32>, now: &BTreeMap<K, i32>) -> Ve
     v
 }
 
+/// Split counts in both directions before dividing the list into packets.
+fn steps<K: Copy>(moved: impl IntoIterator<Item = (K, i32)>) -> Vec<(K, i32)> {
+    let mut moves = Vec::new();
+    for (what, mut d) in moved {
+        while d != 0 {
+            let step = d.clamp(-COUNT_MAX, COUNT_MAX);
+            moves.push((what, step));
+            d -= step;
+        }
+    }
+    moves
+}
+
 fn stock(reference: u32, items: &BTreeMap<u32, i32>) -> Vec<Loot> {
-    let all: Vec<Move> = items.iter().map(|(&b, &n)| (b, n)).collect();
+    let all = steps(items.iter().map(|(&b, &n)| (b, n)));
     let mut chunks: Vec<&[Move]> = all.chunks(STOCK_MAX).collect();
     if chunks.is_empty() {
         chunks.push(&[]);
@@ -384,7 +397,7 @@ fn stock(reference: u32, items: &BTreeMap<u32, i32>) -> Vec<Loot> {
 }
 
 fn deltas(reference: u32, to: &BTreeSet<u8>, moves: Vec<Move>, out: &mut Vec<Out>) {
-    for chunk in moves.chunks(MOVES_MAX) {
+    for chunk in steps(moves).chunks(MOVES_MAX) {
         for &g in to {
             out.push((g, Loot::Delta { reference, moves: chunk.to_vec() }));
         }
@@ -399,7 +412,8 @@ fn tell_groups(h: &mut impl Holder, reference: u32, w: &mut Watch, opened: Optio
     if to.is_empty() {
         return;
     }
-    let all: Vec<GroupMove> = now.iter().map(|(&(base, worn), &n)| (base, worn, n.min(COUNT_MAX))).collect();
+    let all: Vec<GroupMove> = steps(now.iter().map(|(&key, &n)| (key, n)))
+        .into_iter().map(|((base, worn), n)| (base, worn, n)).collect();
     let mut chunks: Vec<&[GroupMove]> = all.chunks(MOVES_MAX).collect();
     if chunks.is_empty() {
         chunks.push(&[]);
@@ -756,17 +770,6 @@ impl Guest {
     }
 
     fn ask(&mut self, reference: u32, copy: &BTreeMap<u32, i32>, groups: Option<&Groups>) -> Vec<Loot> {
-        fn steps<K: Copy>(moved: Vec<(K, i32)>) -> Vec<(K, i32)> {
-            let mut moves = Vec::new();
-            for (what, mut d) in moved {
-                while d != 0 {
-                    let step = d.clamp(-COUNT_MAX, COUNT_MAX);
-                    moves.push((what, step));
-                    d -= step;
-                }
-            }
-            moves
-        }
         let Some(s) = self.seen.get_mut(&reference).filter(|s| !s.closed && !s.refused) else { return Vec::new() };
         let named = groups.is_some() && (self.early_groups || s.exact);
         let mut exact: Vec<GroupMove> = Vec::new();
@@ -874,7 +877,12 @@ impl Guest {
             Loot::Open { .. } | Loot::Close { .. } | Loot::Request { .. } | Loot::RequestGroups { .. } => Vec::new(),
             Loot::Groups { reference, last, items } => {
                 let Some(s) = self.seen.get_mut(reference).filter(|s| !s.closed && !s.refused) else { return Vec::new() };
-                s.building_groups.extend(items.iter().filter(|i| i.1 != Worn::PLAIN).map(|&(base, worn, n)| ((base, worn), n.max(0))));
+                for &(base, worn, n) in items {
+                    if worn != Worn::PLAIN {
+                        let total = s.building_groups.entry((base, worn)).or_default();
+                        *total = total.saturating_add(n.max(0));
+                    }
+                }
                 if *last {
                     s.host_groups = std::mem::take(&mut s.building_groups);
                     s.exact = true;
@@ -1812,6 +1820,27 @@ mod tests {
         assert_eq!(k.container, BTreeMap::from([(CAPS, 50)]), "container restored to intact local copy");
         assert!(k.player.is_empty(), "taken caps returned from pockets");
         assert_eq!(host.count(SAFE, CAPS), 10, "host untouched");
+    }
+
+    #[test]
+    fn a_large_stack_does_not_drop_the_stock_or_delta_beside_it() {
+        let worn = Worn::new(Some(0.5), 2);
+        let all = Groups::from([((CAPS, Worn::PLAIN), 70_000), ((PISTOL, worn), 70_001), ((STIMPAK, Worn::PLAIN), 1)]);
+        let mut host = Exact(all.clone());
+        let mut shared = Shared::default();
+        let mut guest = Guest::default();
+        guest.open(SAFE, BTreeMap::new());
+        let deliver = |guest: &mut Guest, out: Vec<Out>| {
+            for (_, msg) in out {
+                let decoded = unpack_loot(&pack_loot(&msg)).expect("wire-valid host message");
+                guest.hear(&decoded);
+            }
+        };
+        deliver(&mut guest, shared.open(&mut host, 1, SAFE));
+        assert_eq!(guest.groups(SAFE), Some(all));
+        host.0.clear();
+        deliver(&mut guest, shared.sweep(&mut host));
+        assert_eq!(guest.groups(SAFE), Some(Groups::new()));
     }
 
     #[test]
