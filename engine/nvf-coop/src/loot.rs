@@ -36,11 +36,17 @@
 //! guest's pockets via [`Loot::Result`], so nothing is silently lost) and LOOT messages are
 //! rate-limited.
 //!
+//! **Condition and mods [design].** The counts above say nothing of a worn or modded weapon. A
+//! host also says which units of its container are not plain ([`Loot::Groups`], [`Worn`]), after
+//! the counts they are part of, and a guest that has heard so asks for its moves of such items by
+//! group ([`Loot::RequestGroups`]). A game from before this skips the first, so it is never sent
+//! the second, and both go on by count alone.
+//!
 //! Wire: a [`crate::repl::kind::LOOT`] item, a tag byte, then little-endian words; every list
 //! is bounded and a count is never 0. Items only the host sends (`Stock`,
-//! `Result`, `Delta`, `Refused`) are dropped from a guest (`crate::world`).
+//! `Result`, `Delta`, `Refused`, `Groups`) are dropped from a guest (`crate::world`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::repl::{kind, Reader};
 
@@ -60,6 +66,51 @@ pub const STOCK_MAX: usize = 100;
 /// One move of a request: `delta` of `base` out of the container (negative: a take) or into
 /// it (positive: a put).
 pub type Move = (u32, i32);
+
+/// What tells units of one item apart in a menu: their condition and their weapon mods.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Worn {
+    /// The bits of the condition (0 to 1); [`Worn::PLAIN`]'s for a unit without one.
+    condition: u32,
+    mods: u8,
+}
+
+impl Worn {
+    /// No condition of its own, and no mods.
+    pub const PLAIN: Worn = Worn { condition: u32::MAX, mods: 0 };
+
+    pub fn new(condition: Option<f32>, mods: u8) -> Worn {
+        // Adding 0 leaves one zero.
+        let condition = condition.filter(|c| c.is_finite()).map_or(u32::MAX, |c| (c.clamp(0.0, 1.0) + 0.0).to_bits());
+        Worn { condition, mods: mods & 7 }
+    }
+
+    pub fn condition(self) -> Option<f32> {
+        (self.condition != u32::MAX).then(|| f32::from_bits(self.condition))
+    }
+
+    pub fn mods(self) -> u8 {
+        self.mods
+    }
+
+    /// Its 5 bytes on the wire.
+    pub fn bytes(self) -> [u8; 5] {
+        let [a, b, c, d] = self.condition.to_le_bytes();
+        [a, b, c, d, self.mods]
+    }
+
+    /// None: a condition that is not from 0 to 1, or mods no weapon has.
+    pub fn read(condition: u32, mods: u8) -> Option<Worn> {
+        let w = Worn { condition, mods };
+        (w == Worn::new(w.condition(), mods)).then_some(w)
+    }
+}
+
+/// `delta` of the units of `base` that are so worn, as [`Move`].
+pub type GroupMove = (u32, Worn, i32);
+
+/// How many a container holds of each item, by condition and mods.
+pub type Groups = BTreeMap<(u32, Worn), i32>;
 
 /// A message of shared loot (module notes).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,6 +134,12 @@ pub enum Loot {
     /// Host to guest: the guest's open was refused (locked, alive, out of reach); the guest
     /// keeps its own local copy intact and read-only.
     Refused { reference: u32 },
+    /// Host to guest, after the counts they are part of: every unit in the container that is not
+    /// [`Worn::PLAIN`], in items of at most [`MOVES_MAX`], taken up when `last` arrives. Sent for
+    /// every open, also when there are none.
+    Groups { reference: u32, last: bool, items: Vec<GroupMove> },
+    /// Guest to a host that sends [`Loot::Groups`]: a [`Loot::Request`] for these very units.
+    RequestGroups { reference: u32, moves: Vec<GroupMove> },
 }
 
 fn write_moves(b: &mut Vec<u8>, moves: &[Move]) {
@@ -105,6 +162,31 @@ fn read_moves(r: &mut Reader, max: usize, nonzero: bool) -> Option<Vec<Move>> {
             return None;
         }
         v.push((base, count));
+    }
+    Some(v)
+}
+
+fn write_groups(b: &mut Vec<u8>, moves: &[GroupMove]) {
+    b.extend_from_slice(&(moves.len() as u32).to_le_bytes());
+    for &(base, worn, n) in moves {
+        b.extend_from_slice(&base.to_le_bytes());
+        b.extend_from_slice(&worn.bytes());
+        b.extend_from_slice(&n.to_le_bytes());
+    }
+}
+
+fn read_groups(r: &mut Reader) -> Option<Vec<GroupMove>> {
+    let n = r.u32()? as usize;
+    if n > MOVES_MAX {
+        return None;
+    }
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (base, worn, count) = (r.u32()?, Worn::read(r.u32()?, r.u8()?)?, r.i32()?);
+        if count == 0 || count.unsigned_abs() > COUNT_MAX as u32 {
+            return None;
+        }
+        v.push((base, worn, count));
     }
     Some(v)
 }
@@ -141,6 +223,15 @@ pub fn pack_loot(l: &Loot) -> Vec<u8> {
             write_moves(&mut b, moves);
         }
         Loot::Refused { reference } => tag(&mut b, 7, *reference),
+        Loot::Groups { reference, last, items } => {
+            tag(&mut b, 8, *reference);
+            b.push(u8::from(*last));
+            write_groups(&mut b, items);
+        }
+        Loot::RequestGroups { reference, moves } => {
+            tag(&mut b, 9, *reference);
+            write_groups(&mut b, moves);
+        }
     }
     b
 }
@@ -185,6 +276,15 @@ pub fn unpack_loot(item: &[u8]) -> Option<Loot> {
         }
         6 => Loot::Delta { reference: r.u32()?, moves: read_moves(&mut r, MOVES_MAX, true)? },
         7 => Loot::Refused { reference: r.u32()? },
+        8 => {
+            let (reference, last) = (r.u32()?, r.u8()? != 0);
+            let items = read_groups(&mut r)?;
+            if items.iter().any(|&(_, worn, n)| n < 0 || worn == Worn::PLAIN) {
+                return None;
+            }
+            Loot::Groups { reference, last, items }
+        }
+        9 => Loot::RequestGroups { reference: r.u32()?, moves: read_groups(&mut r)? },
         _ => return None,
     };
     r.0.is_empty().then_some(l)
@@ -200,6 +300,19 @@ pub trait Holder {
     fn take(&mut self, reference: u32, base: u32, n: i32) -> i32;
     /// Put `n` of `base` in; how many went in.
     fn put(&mut self, reference: u32, base: u32, n: i32) -> i32;
+    /// What `reference` holds by condition and mods, the plain units too; None: not known here,
+    /// and the guests are told the counts alone.
+    fn groups(&mut self, _reference: u32) -> Option<Groups> {
+        None
+    }
+    /// As [`Holder::take`], of the units that are so worn and no other.
+    fn take_group(&mut self, reference: u32, base: u32, _worn: Worn, n: i32) -> i32 {
+        self.take(reference, base, n)
+    }
+    /// As [`Holder::put`], so worn.
+    fn put_group(&mut self, reference: u32, base: u32, _worn: Worn, n: i32) -> i32 {
+        self.put(reference, base, n)
+    }
 }
 
 /// What the host knows of a container some guests are looking at.
@@ -208,6 +321,8 @@ struct Watch {
     watchers: BTreeSet<u8>,
     /// What the guests were last told it holds.
     told: BTreeMap<u32, i32>,
+    /// Of those, the ones that are not plain ([`Loot::Groups`]).
+    told_groups: Groups,
 }
 
 /// A message for a guest.
@@ -220,7 +335,7 @@ pub struct Shared {
     watches: BTreeMap<u32, Watch>,
 }
 
-fn changes(told: &BTreeMap<u32, i32>, now: &BTreeMap<u32, i32>) -> Vec<Move> {
+fn changes<K: Copy + Ord>(told: &BTreeMap<K, i32>, now: &BTreeMap<K, i32>) -> Vec<(K, i32)> {
     let mut v = Vec::new();
     for (&base, &n) in now {
         let was = told.get(&base).copied().unwrap_or(0);
@@ -254,6 +369,27 @@ fn deltas(reference: u32, to: &BTreeSet<u8>, moves: Vec<Move>, out: &mut Vec<Out
     }
 }
 
+/// The guests looking hear of the units that are not plain when those changed, and `opened` in any case.
+fn tell_groups(h: &mut impl Holder, reference: u32, w: &mut Watch, opened: Option<u8>, out: &mut Vec<Out>) {
+    let Some(mut now) = h.groups(reference) else { return };
+    now.retain(|k, n| k.1 != Worn::PLAIN && *n > 0);
+    let to: Vec<u8> = if now == w.told_groups { opened.into_iter().collect() } else { w.watchers.iter().copied().collect() };
+    if to.is_empty() {
+        return;
+    }
+    let all: Vec<GroupMove> = now.iter().map(|(&(base, worn), &n)| (base, worn, n.min(COUNT_MAX))).collect();
+    let mut chunks: Vec<&[GroupMove]> = all.chunks(MOVES_MAX).collect();
+    if chunks.is_empty() {
+        chunks.push(&[]);
+    }
+    for g in to {
+        for (i, c) in chunks.iter().enumerate() {
+            out.push((g, Loot::Groups { reference, last: i + 1 == chunks.len(), items: c.to_vec() }));
+        }
+    }
+    w.told_groups = now;
+}
+
 impl Shared {
     /// The containers some guest is looking at.
     pub fn watched(&self) -> impl Iterator<Item = u32> + '_ {
@@ -281,6 +417,7 @@ impl Shared {
         }
         w.watchers.insert(guest);
         out.extend(stock(reference, &now).into_iter().map(|l| (guest, l)));
+        tell_groups(h, reference, w, Some(guest), &mut out);
         out
     }
 
@@ -328,6 +465,17 @@ impl Shared {
     /// hears the changes in the order they happened. `is_item`: whether a form is an item the
     /// load order has.
     pub fn request(&mut self, h: &mut impl Holder, guest: u8, reference: u32, moves: &[Move], is_item: impl Fn(u32) -> bool) -> Vec<Out> {
+        let moves: Vec<_> = moves.iter().map(|&(base, delta)| (base, None, delta)).collect();
+        self.decide(h, guest, reference, &moves, is_item)
+    }
+
+    /// As [`Shared::request`], for the units a [`Loot::RequestGroups`] names.
+    pub fn request_groups(&mut self, h: &mut impl Holder, guest: u8, reference: u32, moves: &[GroupMove], is_item: impl Fn(u32) -> bool) -> Vec<Out> {
+        let moves: Vec<_> = moves.iter().map(|&(base, worn, delta)| (base, Some(worn), delta)).collect();
+        self.decide(h, guest, reference, &moves, is_item)
+    }
+
+    fn decide(&mut self, h: &mut impl Holder, guest: u8, reference: u32, moves: &[(u32, Option<Worn>, i32)], is_item: impl Fn(u32) -> bool) -> Vec<Out> {
         let mut out = Vec::new();
         let watching = self.watching(guest, reference);
         if watching {
@@ -340,7 +488,7 @@ impl Shared {
         let mut result = Vec::with_capacity(moves.len());
         let mut applied_all: Vec<Move> = Vec::new();
         let mut put_budget = PUT_MAX;
-        for &(base, delta) in moves.iter().take(MOVES_MAX) {
+        for &(base, worn, delta) in moves.iter().take(MOVES_MAX) {
             // A count no guest's item carries (the wire refuses it first): not answered.
             if delta == 0 || delta.unsigned_abs() > COUNT_MAX as u32 {
                 continue;
@@ -350,11 +498,19 @@ impl Shared {
             let applied = if !valid {
                 0
             } else if delta < 0 {
-                -h.take(reference, base, n).clamp(0, n)
+                let taken = match worn {
+                    Some(worn) => h.take_group(reference, base, worn, n),
+                    None => h.take(reference, base, n),
+                };
+                -taken.clamp(0, n)
             } else {
                 let cap = n.min(put_budget);
                 if cap > 0 {
-                    let added = h.put(reference, base, cap).clamp(0, cap);
+                    let added = match worn {
+                        Some(worn) => h.put_group(reference, base, worn, cap),
+                        None => h.put(reference, base, cap),
+                    };
+                    let added = added.clamp(0, cap);
                     put_budget -= added;
                     added
                 } else {
@@ -378,6 +534,9 @@ impl Shared {
             let others: BTreeSet<u8> = w.watchers.iter().copied().filter(|&g| g != guest).collect();
             deltas(reference, &others, applied_all, &mut out);
         }
+        if let Some(w) = self.watches.get_mut(&reference) {
+            tell_groups(h, reference, w, None, &mut out);
+        }
         out
     }
 
@@ -397,6 +556,7 @@ impl Shared {
             };
             let to = w.watchers.clone();
             deltas_flush(reference, &to, &mut w.told, &now, &mut out);
+            tell_groups(h, reference, w, None, &mut out);
         }
         for r in gone {
             self.watches.remove(&r);
@@ -423,6 +583,8 @@ pub enum Fix {
     /// guest put in and the host refused; negative: take out items it took and the host
     /// refused).
     Player { base: u32, delta: i32 },
+    /// The same for units that are so worn.
+    PlayerGroup { base: u32, worn: Worn, delta: i32 },
 }
 
 /// What a guest keeps of one container it looks at.
@@ -437,6 +599,15 @@ struct Seen {
     pending: BTreeMap<u32, i32>,
     /// What this guest's copy held as of the last frame this side read or wrote it.
     copy: BTreeMap<u32, i32>,
+    /// The host tells its units apart ([`Loot::Groups`]).
+    exact: bool,
+    /// The host's units that are not plain, and such a list in several items, building.
+    host_groups: Groups,
+    building_groups: Groups,
+    /// `copy`, by condition and mods.
+    copy_groups: Groups,
+    /// Every move asked for and not answered, in order; which units, when it said so.
+    asked: VecDeque<(u32, Option<Worn>, i32)>,
     /// The menu is closed: kept until every ask is answered.
     closed: bool,
     /// The host refused this open: keep the guest's local copy intact and read-only.
@@ -451,6 +622,11 @@ pub struct Guest {
 }
 
 impl Seen {
+    /// Whether the host has yet to answer something.
+    fn waits(&self) -> bool {
+        !self.pending.is_empty() || self.asked.iter().any(|a| a.1.is_some())
+    }
+
     /// What the copy should hold of `base`: the host's word plus what this guest asked for
     /// since, never below 0.
     fn target(&self, base: u32) -> i32 {
@@ -504,7 +680,7 @@ impl Guest {
         let s = self.seen.get_mut(&reference).filter(|s| !s.closed)?;
         s.closed = true;
         let refused = s.refused;
-        if s.pending.is_empty() {
+        if !s.waits() {
             self.seen.remove(&reference);
         }
         (!refused).then_some(Loot::Close { reference })
@@ -520,24 +696,82 @@ impl Guest {
     /// [`MOVES_MAX`] moves each. Moves larger than [`COUNT_MAX`] are split into wire-valid
     /// steps so large stacks are never dropped silently.
     pub fn frame(&mut self, reference: u32, copy: &BTreeMap<u32, i32>) -> Vec<Loot> {
-        let Some(s) = self.seen.get_mut(&reference).filter(|s| !s.closed && !s.refused) else { return Vec::new() };
-        let mut moves = Vec::new();
-        for (base, mut d) in changes(&s.copy, copy) {
-            while d != 0 {
-                let step = d.clamp(-COUNT_MAX, COUNT_MAX);
-                moves.push((base, step));
-                d -= step;
+        self.ask(reference, copy, None)
+    }
+
+    /// As [`Guest::frame`], with the copy by condition and mods too: a host that tells them apart is
+    /// asked for the very units, of every item that is not all plain.
+    pub fn frame_groups(&mut self, reference: u32, copy: &BTreeMap<u32, i32>, groups: &Groups) -> Vec<Loot> {
+        self.ask(reference, copy, Some(groups))
+    }
+
+    fn ask(&mut self, reference: u32, copy: &BTreeMap<u32, i32>, groups: Option<&Groups>) -> Vec<Loot> {
+        fn steps<K: Copy>(moved: Vec<(K, i32)>) -> Vec<(K, i32)> {
+            let mut moves = Vec::new();
+            for (what, mut d) in moved {
+                while d != 0 {
+                    let step = d.clamp(-COUNT_MAX, COUNT_MAX);
+                    moves.push((what, step));
+                    d -= step;
+                }
             }
+            moves
         }
+        let Some(s) = self.seen.get_mut(&reference).filter(|s| !s.closed && !s.refused) else { return Vec::new() };
+        let mut uneven = BTreeSet::new();
+        let mut exact: Vec<GroupMove> = Vec::new();
+        if let Some(groups) = groups {
+            if s.exact {
+                uneven.extend(s.host_groups.keys().chain(s.copy_groups.keys()).chain(groups.keys()).filter(|k| k.1 != Worn::PLAIN).map(|k| k.0));
+                let mut moved = changes(&s.copy_groups, groups);
+                moved.retain(|(k, _)| uneven.contains(&k.0));
+                exact.extend(steps(moved).into_iter().map(|((base, worn), d)| (base, worn, d)));
+            }
+            s.copy_groups = groups.clone();
+        }
+        let mut moved = changes(&s.copy, copy);
+        moved.retain(|(base, _)| !uneven.contains(base));
+        let moves: Vec<Move> = steps(moved);
         s.copy = copy.clone();
-        for &(base, d) in &moves {
+        s.asked.extend(moves.iter().map(|&(base, d)| (base, None, d)));
+        s.asked.extend(exact.iter().map(|&(base, worn, d)| (base, Some(worn), d)));
+        for (base, d) in moves.iter().copied().chain(exact.iter().map(|&(base, _, d)| (base, d))) {
             let p = s.pending.entry(base).or_insert(0);
             *p += d;
             if *p == 0 {
                 s.pending.remove(&base);
             }
         }
-        moves.chunks(MOVES_MAX).map(|c| Loot::Request { reference, moves: c.to_vec() }).collect()
+        moves.chunks(MOVES_MAX).map(|c| Loot::Request { reference, moves: c.to_vec() })
+            .chain(exact.chunks(MOVES_MAX).map(|c| Loot::RequestGroups { reference, moves: c.to_vec() })).collect()
+    }
+
+    /// What this guest's copy should hold by condition and mods, its counts being as the last fixes
+    /// left them (None: the host does not say).
+    pub fn groups(&self, reference: u32) -> Option<Groups> {
+        let s = self.seen.get(&reference).filter(|s| s.exact && !s.closed && !s.refused)?;
+        let mut left: BTreeMap<u32, i32> = s.host.as_ref()?.keys().chain(s.pending.keys()).map(|&base| (base, s.target(base))).collect();
+        let mut want = s.host_groups.clone();
+        for &(base, worn, d) in &s.asked {
+            if let Some(worn) = worn.filter(|&w| w != Worn::PLAIN) {
+                *want.entry((base, worn)).or_insert(0) += d;
+            }
+        }
+        for (&(base, _), n) in &mut want {
+            let left = left.entry(base).or_insert(0);
+            *n = (*n).clamp(0, *left);
+            *left -= *n;
+        }
+        want.extend(left.into_iter().map(|(base, n)| ((base, Worn::PLAIN), n)));
+        want.retain(|_, n| *n > 0);
+        Some(want)
+    }
+
+    /// The guest's copy of `reference` holds `groups` now, by no move of its player's.
+    pub fn wrote_groups(&mut self, reference: u32, groups: Groups) {
+        if let Some(s) = self.seen.get_mut(&reference) {
+            s.copy_groups = groups;
+        }
     }
 
     /// If `reference` is open in refused (read-only) mode and the local copy changed since
@@ -571,7 +805,16 @@ impl Guest {
     /// A message from the host: what the guest's copies must do.
     pub fn hear(&mut self, l: &Loot) -> Vec<Fix> {
         match l {
-            Loot::Open { .. } | Loot::Close { .. } | Loot::Request { .. } => Vec::new(),
+            Loot::Open { .. } | Loot::Close { .. } | Loot::Request { .. } | Loot::RequestGroups { .. } => Vec::new(),
+            Loot::Groups { reference, last, items } => {
+                let Some(s) = self.seen.get_mut(reference).filter(|s| !s.closed && !s.refused) else { return Vec::new() };
+                s.building_groups.extend(items.iter().filter(|i| i.1 != Worn::PLAIN).map(|&(base, worn, n)| ((base, worn), n.max(0))));
+                if *last {
+                    s.host_groups = std::mem::take(&mut s.building_groups);
+                    s.exact = true;
+                }
+                Vec::new()
+            }
             Loot::Stock { reference, last, items } => {
                 let Some(s) = self.seen.get_mut(reference).filter(|s| !s.closed && !s.refused) else { return Vec::new() };
                 for &(base, n) in items {
@@ -617,6 +860,12 @@ impl Guest {
                 let Some(s) = self.seen.get_mut(reference) else { return Vec::new() };
                 let mut fixes = Vec::new();
                 for &(base, asked, applied) in moves {
+                    // The host answers in the order it was asked.
+                    let worn = s.asked.iter().position(|a| a.0 == base && a.2 == asked).and_then(|i| s.asked.remove(i)).and_then(|a| a.1);
+                    if let Some(worn) = worn.filter(|&w| w != Worn::PLAIN) {
+                        let n = s.host_groups.entry((base, worn)).or_insert(0);
+                        *n = (*n + applied).max(0);
+                    }
                     // The guest's pending ask is answered: what the host did is the host's
                     // word now; what it did not is given back from the guest's pockets.
                     if let Some(p) = s.pending.get_mut(&base) {
@@ -633,11 +882,12 @@ impl Guest {
                         }
                     }
                     if asked != applied {
-                        fixes.push(Fix::Player { base, delta: asked - applied });
+                        let delta = asked - applied;
+                        fixes.push(worn.map_or(Fix::Player { base, delta }, |worn| Fix::PlayerGroup { base, worn, delta }));
                     }
                 }
                 if s.closed {
-                    if s.pending.is_empty() {
+                    if !s.waits() {
                         self.seen.remove(reference);
                     }
                 } else {
@@ -730,6 +980,9 @@ mod tests {
             Loot::Result { reference: SAFE, moves: vec![(CAPS, -50, -20), (STIMPAK, 2, 2), (PISTOL, -1, 0)] },
             Loot::Delta { reference: SAFE, moves: vec![(CAPS, -30), (PISTOL, 1)] },
             Loot::Refused { reference: SAFE },
+            Loot::Groups { reference: SAFE, last: true, items: vec![] },
+            Loot::Groups { reference: SAFE, last: false, items: vec![(PISTOL, Worn::new(Some(0.4), 0), 1), (PISTOL, Worn::new(None, 4), 2)] },
+            Loot::RequestGroups { reference: SAFE, moves: vec![(PISTOL, Worn::new(Some(0.4), 4), -1), (PISTOL, Worn::PLAIN, 1)] },
         ];
         for l in all {
             let b = pack_loot(&l);
@@ -743,6 +996,10 @@ mod tests {
         }
         assert_eq!(unpack_loot(&[]), None);
         assert_eq!(unpack_loot(&[kind::LOOT, 99]), None, "an unknown tag");
+        let groups = |worn, n| Loot::Groups { reference: SAFE, last: true, items: vec![(PISTOL, worn, n)] };
+        for bad in [groups(Worn::PLAIN, 1), groups(Worn::new(None, 1), -1), groups(Worn { condition: 2.0f32.to_bits(), mods: 0 }, 1), groups(Worn { condition: 0, mods: 8 }, 1)] {
+            assert_eq!(unpack_loot(&pack_loot(&bad)), None, "{bad:?}");
+        }
         assert_eq!(unpack_loot(&[kind::LOOSE, 0, 1]), None, "another kind");
     }
 
@@ -936,6 +1193,114 @@ mod tests {
         assert_eq!(s.watched().count(), 0);
     }
 
+    /// A host that knows its units' condition and mods.
+    struct Exact(Groups);
+
+    impl Holder for Exact {
+        fn items(&mut self, _: u32) -> Option<BTreeMap<u32, i32>> {
+            Some(counts(&self.0))
+        }
+        fn take(&mut self, reference: u32, base: u32, n: i32) -> i32 {
+            let Some(worn) = self.0.keys().find(|k| k.0 == base).map(|k| k.1) else { return 0 };
+            self.take_group(reference, base, worn, n)
+        }
+        fn put(&mut self, reference: u32, base: u32, n: i32) -> i32 {
+            self.put_group(reference, base, Worn::PLAIN, n)
+        }
+        fn groups(&mut self, _: u32) -> Option<Groups> {
+            Some(self.0.clone())
+        }
+        fn take_group(&mut self, _: u32, base: u32, worn: Worn, n: i32) -> i32 {
+            let have = self.0.get(&(base, worn)).copied().unwrap_or(0);
+            let t = have.min(n);
+            self.0.insert((base, worn), have - t);
+            self.0.retain(|_, n| *n > 0);
+            t
+        }
+        fn put_group(&mut self, _: u32, base: u32, worn: Worn, n: i32) -> i32 {
+            *self.0.entry((base, worn)).or_insert(0) += n;
+            n
+        }
+    }
+
+    fn counts(groups: &Groups) -> BTreeMap<u32, i32> {
+        let mut all = BTreeMap::new();
+        for (&(base, _), &n) in groups {
+            *all.entry(base).or_insert(0) += n;
+        }
+        all
+    }
+
+    #[test]
+    fn a_guest_sees_and_takes_the_very_units() {
+        let (worn, modded) = (Worn::new(Some(0.4), 0), Worn::new(None, 4));
+        let all = Groups::from([((CAPS, Worn::PLAIN), 9), ((PISTOL, worn), 1), ((PISTOL, modded), 1)]);
+        let mut host = Exact(all.clone());
+        let mut shared = Shared::default();
+        let mut guests: BTreeMap<u8, Guest> = [1, 2].map(|g| (g, Guest::default())).into();
+        fn hears(guests: &mut BTreeMap<u8, Guest>, out: Vec<Out>) -> Vec<(u8, Fix)> {
+            let mut fixes = Vec::new();
+            for (to, l) in out {
+                let g = guests.get_mut(&to).unwrap();
+                fixes.extend(g.hear(&l).into_iter().filter(|f| !matches!(f, Fix::Container { .. })).map(|f| (to, f)));
+                if let Some(copy) = g.groups(SAFE) {
+                    g.wrote(SAFE, &counts(&copy));
+                    g.wrote_groups(SAFE, copy);
+                }
+            }
+            fixes
+        }
+        for id in [1, 2] {
+            guests.get_mut(&id).unwrap().open(SAFE, BTreeMap::from([(PISTOL, 2)]));
+            let out = shared.open(&mut host, id, SAFE);
+            assert!(hears(&mut guests, out).is_empty());
+            assert_eq!(guests[&id].groups(SAFE), Some(all.clone()), "as the host has it");
+        }
+        // Both take the modded one: it is asked for by name, the first gets it, the second gives it back.
+        let mut left = all.clone();
+        left.remove(&(PISTOL, modded));
+        let ask = Loot::RequestGroups { reference: SAFE, moves: vec![(PISTOL, modded, -1)] };
+        for id in [1, 2] {
+            assert_eq!(guests.get_mut(&id).unwrap().frame_groups(SAFE, &counts(&left), &left), vec![ask.clone()]);
+        }
+        for (id, fixes) in [(1, vec![]), (2, vec![(2, Fix::PlayerGroup { base: PISTOL, worn: modded, delta: -1 })])] {
+            let out = shared.request_groups(&mut host, id, SAFE, &[(PISTOL, modded, -1)], items);
+            assert_eq!(hears(&mut guests, out), fixes);
+            assert_eq!(host.0, left, "the worn one stays");
+            assert_eq!(guests[&id].groups(SAFE), Some(left.clone()));
+        }
+        // One puts it back in: it is there as it was, for the other too.
+        assert_eq!(guests.get_mut(&1).unwrap().frame_groups(SAFE, &counts(&all), &all), vec![Loot::RequestGroups { reference: SAFE, moves: vec![(PISTOL, modded, 1)] }]);
+        let out = shared.request_groups(&mut host, 1, SAFE, &[(PISTOL, modded, 1)], items);
+        assert!(hears(&mut guests, out).is_empty());
+        assert_eq!(guests[&2].groups(SAFE), Some(all.clone()));
+        // Plain items go by count, as they always did.
+        let mut fewer = all.clone();
+        fewer.insert((CAPS, Worn::PLAIN), 4);
+        assert_eq!(guests.get_mut(&1).unwrap().frame_groups(SAFE, &counts(&fewer), &fewer), vec![Loot::Request { reference: SAFE, moves: vec![(CAPS, -5)] }]);
+        // The host's own repair changes no count, and is told all the same.
+        host.0.remove(&(PISTOL, worn));
+        host.0.insert((PISTOL, Worn::new(Some(0.9), 0)), 1);
+        let out = shared.sweep(&mut host);
+        assert!(out.iter().all(|(_, l)| matches!(l, Loot::Groups { .. })) && out.len() == 2, "{out:?}");
+        assert!(shared.sweep(&mut host).is_empty());
+    }
+
+    /// A host from before [`Loot::Groups`]: nothing it does not know is ever sent to it.
+    #[test]
+    fn a_host_that_tells_counts_alone_is_asked_by_count() {
+        let mut g = Guest::default();
+        let (worn, mut copy) = ((PISTOL, Worn::new(Some(0.4), 0)), Groups::new());
+        copy.insert(worn, 2);
+        g.open(SAFE, counts(&copy));
+        g.wrote_groups(SAFE, copy.clone());
+        g.hear(&Loot::Stock { reference: SAFE, last: true, items: vec![(PISTOL, 2)] });
+        assert_eq!(g.groups(SAFE), None);
+        copy.insert(worn, 1);
+        assert_eq!(g.frame_groups(SAFE, &counts(&copy), &copy), vec![Loot::Request { reference: SAFE, moves: vec![(PISTOL, -1)] }]);
+        assert_eq!(g.hear(&Loot::Result { reference: SAFE, moves: vec![(PISTOL, -1, 0)] })[0], Fix::Player { base: PISTOL, delta: -1 });
+    }
+
     /// A guest's two copies as the game keeps them, followed by [`Fix`]es.
     #[derive(Default)]
     struct Pockets {
@@ -962,6 +1327,7 @@ mod tests {
                             self.player.remove(&base);
                         }
                     }
+                    Fix::PlayerGroup { .. } => panic!("this host tells the counts alone"),
                 }
             }
         }

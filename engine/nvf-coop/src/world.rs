@@ -269,7 +269,8 @@ pub fn check_loot(ctx: &Ctx, l: &Loot) -> Verdict {
             }
             Verdict::Accept
         }
-        Loot::Stock { .. } | Loot::Result { .. } | Loot::Delta { .. } | Loot::Refused { .. } => Verdict::Drop(Reason::HostOnly),
+        Loot::RequestGroups { reference, moves } => check_loot(ctx, &Loot::Request { reference: *reference, moves: moves.iter().map(|&(base, _, n)| (base, n)).collect() }),
+        Loot::Stock { .. } | Loot::Result { .. } | Loot::Delta { .. } | Loot::Refused { .. } | Loot::Groups { .. } => Verdict::Drop(Reason::HostOnly),
     }
 }
 
@@ -834,8 +835,13 @@ mod tests {
         assert_eq!(check_loot(&c, &req(vec![(0xF, i32::MIN)])), Verdict::Drop(Reason::Bounds));
         assert_eq!(check_loot(&c, &req(vec![(0xF, 1); loot::MOVES_MAX + 1])), Verdict::Drop(Reason::Bounds));
         assert_eq!(check_loot(&c, &Loot::Request { reference: 0, moves: vec![(0xF, 1)] }), refused(why::LOOT_REFERENCE));
+        let named = |base, n| Loot::RequestGroups { reference: 1, moves: vec![(base, loot::Worn::PLAIN, n)] };
+        assert_eq!(check_loot(&c, &named(0xF, -1)), Verdict::Accept);
+        assert_eq!(check_loot(&c, &named(BAD, 1)), refused(why::LOOT_ITEM));
+        assert_eq!(check_loot(&c, &named(0xF, 0)), Verdict::Drop(Reason::Bounds));
         // The host's own messages are not a guest's to send.
         for host_only in [
+            Loot::Groups { reference: 1, last: true, items: vec![] },
             Loot::Stock { reference: 1, last: true, items: vec![(0xF, 100)] },
             Loot::Result { reference: 1, moves: vec![(0xF, -1, -1)] },
             Loot::Delta { reference: 1, moves: vec![(0xF, 1)] },

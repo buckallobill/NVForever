@@ -15,7 +15,8 @@
 //! the copy of every open container is read, and what changed since the last read is the
 //! player's take or put: it goes to the host as a request. The host's words (the contents on
 //! open, the answer to a request, what the others did) become fixes of the guest's copies, and
-//! the open menu is listed again. A take the host refuses is taken out of the guest's pockets
+//! the open menu is listed again. The units' condition and mods follow the host's too
+//! (`nvf_coop::loot::Loot::Groups`), and a take or put names them. A take the host refuses is taken out of the guest's pockets
 //! again, as a pickup of a dropped item is (`Loose::Refused`).
 //!
 //! **A body's worn items.** The host's look of an actor dresses a guest's copy of it
@@ -31,10 +32,12 @@
 
 use super::*;
 use fnv_extender::nvse_data::is_clone_alias;
-use nvf_coop::loot::{self as wire, Fix, Holder, Loot, Out};
+use fnv_sim::inventory::{Extra, Inventory};
+use nvf_coop::loot::{self as wire, Fix, Groups, Holder, Loot, Out, Worn};
 use nvf_play::menu::model::Mode;
 use nvf_play::menu::ActiveMenu;
 use nvf_play::lobby_settings::LobbySettings;
+use std::collections::BTreeSet;
 
 /// What this game keeps of shared loot (`replication::Repl::loot`).
 #[derive(Default)]
@@ -95,6 +98,95 @@ impl Holder for Inventories<'_> {
     fn put(&mut self, reference: u32, base: u32, n: i32) -> i32 {
         self.0.add_item(FormId(reference), FormId(base), n).map_or(0, |added| added.iter().map(|&(_, c)| c).sum())
     }
+
+    fn groups(&mut self, reference: u32) -> Option<Groups> {
+        self.0.inspect_inventory(FormId(reference)).ok().map(groups_of)
+    }
+
+    fn take_group(&mut self, reference: u32, base: u32, worn: Worn, n: i32) -> i32 {
+        self.0.inventory_mut(FormId(reference)).map_or(0, |inv| take_units(inv, FormId(base), worn, n).iter().map(|g| g.1).sum())
+    }
+
+    fn put_group(&mut self, reference: u32, base: u32, worn: Worn, n: i32) -> i32 {
+        self.0.add_item_extra(FormId(reference), FormId(base), n, extra_of(worn)).map_or(0, |_| n)
+    }
+}
+
+fn worn_of(e: &Extra) -> Worn {
+    Worn::new(e.condition, e.mods)
+}
+
+fn extra_of(worn: Worn) -> Extra {
+    Extra { condition: worn.condition(), mods: worn.mods(), ..Default::default() }
+}
+
+/// What `inv` holds by condition and mods, of what [`Holder::items`] counts.
+fn groups_of(inv: &Inventory) -> Groups {
+    let mut all = Groups::new();
+    for (item, extra, n) in inv.groups().filter(|g| !g.1.live && g.2 > 0 && !is_clone_alias(g.0)) {
+        *all.entry((item.0, worn_of(&extra))).or_insert(0) += n;
+    }
+    all
+}
+
+/// Take up to `n` units of `item` that are so worn out of `inv`, the equipped ones last.
+fn take_units(inv: &mut Inventory, item: FormId, worn: Worn, n: i32) -> Vec<(Extra, i32)> {
+    let mut held: Vec<Extra> = inv.groups().filter(|g| g.0 == item && !g.1.live && worn_of(&g.1) == worn).map(|g| g.1).collect();
+    held.sort_by_key(|e| e.equipped);
+    let (mut left, mut out) = (n, Vec::new());
+    for extra in held {
+        if left <= 0 {
+            break;
+        }
+        let have = inv.take_group(item, extra);
+        let taken = have.min(left);
+        if have > taken {
+            inv.add_extra(item, have - taken, extra);
+        }
+        if taken > 0 {
+            out.push((extra, taken));
+        }
+        left -= taken;
+    }
+    out
+}
+
+/// Make the units in `inv` as worn as `want` says, of each item it holds as many of. A unit keeps the
+/// rest of what it is (its owner, and that a body wears it). Whether anything changed.
+fn set_groups(inv: &mut Inventory, want: &Groups) -> bool {
+    let have = groups_of(inv);
+    let bases: BTreeSet<u32> = have.keys().chain(want.keys()).map(|k| k.0).collect();
+    let mut changed = false;
+    for base in bases {
+        let of = |all: &Groups| all.iter().filter(|(k, _)| k.0 == base).map(|(k, &n)| (k.1, n)).collect::<BTreeMap<_, _>>();
+        let (old, new) = (of(&have), of(want));
+        if old == new || old.values().sum::<i32>() != new.values().sum::<i32>() {
+            continue;
+        }
+        changed = true;
+        let mut free = Vec::new();
+        for (&worn, &n) in &old {
+            free.extend(take_units(inv, FormId(base), worn, n - new.get(&worn).copied().unwrap_or(0)));
+        }
+        for (&worn, &n) in &new {
+            let mut left = n - old.get(&worn).copied().unwrap_or(0);
+            while left > 0 {
+                let Some((extra, spare)) = free.pop() else { break };
+                let now = spare.min(left);
+                if spare > now {
+                    free.push((extra, spare - now));
+                }
+                inv.add_extra(FormId(base), now, Extra { condition: worn.condition(), mods: worn.mods(), ..extra });
+                left -= now;
+            }
+        }
+    }
+    changed
+}
+
+/// What this game's copy of `reference` holds, by condition and mods.
+fn local_groups(world: &mut fnv_sim::World<'static>, reference: u32) -> Groups {
+    Inventories(world).groups(reference).unwrap_or_default()
 }
 
 /// What this game's copy of `reference` holds, by item.
@@ -229,16 +321,24 @@ fn host_decide(st: &mut State, checks: &mut checks::HostChecks, guests: &[(u8, P
                 }
             }
             Loot::Close { reference } => st.shared.close(id, reference),
-            Loot::Request { reference, moves } => {
+            Loot::Request { .. } | Loot::RequestGroups { .. } => {
+                let (reference, counted, named) = match l {
+                    Loot::Request { reference, moves } => (reference, moves, None),
+                    Loot::RequestGroups { reference, moves } => (reference, moves.iter().map(|m| (m.0, m.2)).collect(), Some(moves)),
+                    _ => continue,
+                };
                 let verdict = match &guest {
                     Some(g) => checks::loot(&checks::SimWorld { sim, combat: None, phys: None }, g, reference, dead(FormId(reference))),
                     None => Err(checks::why::LOOT_TARGET),
                 };
                 let answer = match verdict {
-                    Ok(()) => st.shared.request(&mut Inventories(&mut sim.world), id, reference, &moves, is_item),
+                    Ok(()) => match &named {
+                        Some(moves) => st.shared.request_groups(&mut Inventories(&mut sim.world), id, reference, moves, is_item),
+                        None => st.shared.request(&mut Inventories(&mut sim.world), id, reference, &counted, is_item),
+                    },
                     Err(why) => {
                         super::refused_by(checks, id, why, now);
-                        st.shared.refuse(id, reference, &moves)
+                        st.shared.refuse(id, reference, &counted)
                     }
                 };
                 note_moves(st, sim, id, reference, &answer);
@@ -248,7 +348,7 @@ fn host_decide(st: &mut State, checks: &mut checks::HostChecks, guests: &[(u8, P
                 out.extend(answer);
             }
             // The host's own messages: a guest's are dropped before they get here.
-            Loot::Stock { .. } | Loot::Result { .. } | Loot::Delta { .. } | Loot::Refused { .. } => {}
+            Loot::Stock { .. } | Loot::Result { .. } | Loot::Delta { .. } | Loot::Refused { .. } | Loot::Groups { .. } => {}
         }
     }
     for reference in changed {
@@ -295,7 +395,7 @@ fn apply_fixes(st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Op
     let mut touched: Vec<u32> = Vec::new();
     for f in fixes {
         match *f {
-            Fix::Container { base, .. } | Fix::Player { base, .. } if is_clone_alias(FormId(base)) => continue,
+            Fix::Container { base, .. } | Fix::Player { base, .. } | Fix::PlayerGroup { base, .. } if is_clone_alias(FormId(base)) => continue,
             Fix::Container { reference, base, to } => {
                 let (rf, b) = (FormId(reference), FormId(base));
                 let have = sim.world.item_count(rf, b).unwrap_or(0);
@@ -317,17 +417,55 @@ fn apply_fixes(st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Op
                     info!("replication: the host refused a take of {} x{}: {back} given back", sim.name(b).as_deref().unwrap_or("?"), -delta);
                 }
             }
+            Fix::PlayerGroup { base, worn, delta } => {
+                let b = FormId(base);
+                if delta > 0 {
+                    let _ = sim.world.add_item_extra(FormId::PLAYER_REF, b, delta, extra_of(worn));
+                } else if delta < 0 {
+                    let mut back = Inventories(&mut sim.world).take_group(FormId::PLAYER_REF.0, base, worn, -delta);
+                    if back < -delta {
+                        // Repaired or modded since: out all the same.
+                        back += sim.world.remove_item(FormId::PLAYER_REF, b, -delta - back).unwrap_or(0);
+                    }
+                    info!("replication: the host refused a take of {} x{}: {back} given back", sim.name(b).as_deref().unwrap_or("?"), -delta);
+                }
+            }
         }
     }
     for reference in touched {
         let local = local_items(&mut sim.world, reference);
         st.guest.wrote(reference, &local);
+        st.guest.wrote_groups(reference, local_groups(&mut sim.world, reference));
         if let Some(m) = active.as_deref_mut().and_then(|a| a.0.as_mut()).filter(|m| m.mode == Mode::Container(FormId(reference))) {
             if let Err(e) = m.refresh(&mut sim.world) {
                 warn!("replication: the open container {reference:#010X} cannot be listed again: {e}");
             }
         }
     }
+}
+
+/// A guest: one word of the host's, and its copy made to follow.
+fn guest_hears(st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Option<&mut ActiveMenu>, l: &Loot) {
+    let fixes = st.guest.hear(l);
+    apply_fixes(st, sim, active.as_deref_mut(), &fixes);
+    let (Loot::Stock { reference, .. } | Loot::Result { reference, .. } | Loot::Delta { reference, .. } | Loot::Groups { reference, .. }) = *l else { return };
+    let Some(want) = st.guest.groups(reference) else { return };
+    if !sim.world.inventory_mut(FormId(reference)).is_ok_and(|inv| set_groups(inv, &want)) {
+        return;
+    }
+    st.guest.wrote_groups(reference, local_groups(&mut sim.world, reference));
+    if let Some(m) = active.and_then(|a| a.0.as_mut()).filter(|m| m.mode == Mode::Container(FormId(reference))) {
+        if let Err(e) = m.refresh(&mut sim.world) {
+            warn!("replication: the open container {reference:#010X} cannot be listed again: {e}");
+        }
+    }
+}
+
+/// A guest: what its player did at `reference` since the last read, as requests.
+fn guest_asks(st: &mut State, sim: &mut nvf_play::sim::SimState, reference: u32) -> Vec<Loot> {
+    let local = local_items(&mut sim.world, reference);
+    let groups = local_groups(&mut sim.world, reference);
+    st.guest.frame_groups(reference, &local, &groups)
 }
 
 /// A guest: the host's switch and words, what its player did at the containers it has open.
@@ -337,11 +475,17 @@ fn guest_tick(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, mu
         st.guest.clear();
         return;
     }
-    // The host's words first: the copies follow them, and the player's moves since the last
-    // read are read after.
+    // A word of the host's makes the copies follow it: what the player moved since the last read
+    // is asked for first, or it would be taken for the host's.
+    if !words.is_empty() {
+        for reference in st.guest.open_ones().collect::<Vec<_>>() {
+            for l in guest_asks(st, sim, reference) {
+                send(link, None, &l);
+            }
+        }
+    }
     for l in &words {
-        let fixes = st.guest.hear(l);
-        apply_fixes(st, sim, active.as_deref_mut(), &fixes);
+        guest_hears(st, sim, active.as_deref_mut(), l);
     }
     // Any refused open stays intact and read-only: revert local edits before reading/closing.
     for reference in st.guest.open_ones().collect::<Vec<_>>() {
@@ -370,20 +514,19 @@ fn guest_tick(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, mu
 fn guest_reads(st: &mut State, sim: &mut nvf_play::sim::SimState, current: Option<u32>) -> Vec<Loot> {
     let mut out = Vec::new();
     for reference in st.guest.open_ones().filter(|&r| Some(r) != current).collect::<Vec<_>>() {
-        let local = local_items(&mut sim.world, reference);
-        out.extend(st.guest.frame(reference, &local));
+        out.extend(guest_asks(st, sim, reference));
         out.extend(st.guest.close(reference));
     }
     if let Some(reference) = current.filter(|&r| !st.watching(r)) {
         let local = local_items(&mut sim.world, reference);
         let l = st.guest.open(reference, local);
+        st.guest.wrote_groups(reference, local_groups(&mut sim.world, reference));
         info!("replication: this player looks into {} {reference:#010X}: the host's contents are asked for", sim.ref_name(None, reference).as_deref().unwrap_or("?"));
         out.push(l);
     }
     // What the player did since the last read.
     for reference in st.guest.open_ones().collect::<Vec<_>>() {
-        let local = local_items(&mut sim.world, reference);
-        out.extend(st.guest.frame(reference, &local));
+        out.extend(guest_asks(st, sim, reference));
     }
     out
 }
@@ -394,8 +537,7 @@ pub(super) fn flush(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimSta
     if !st.watching(reference) {
         return;
     }
-    let local = local_items(&mut sim.world, reference);
-    for l in st.guest.frame(reference, &local) {
+    for l in guest_asks(st, sim, reference) {
         send(link, None, &l);
     }
 }
@@ -406,6 +548,7 @@ pub(super) fn resync(st: &mut State, sim: &mut nvf_play::sim::SimState, referenc
     if st.watching(reference) {
         let local = local_items(&mut sim.world, reference);
         st.guest.wrote(reference, &local);
+        st.guest.wrote_groups(reference, local_groups(&mut sim.world, reference));
     }
 }
 
@@ -628,6 +771,54 @@ mod tests {
         let out = decide(&mut st, &mut sim, true, vec![(0, Loot::Open { reference: CAN })]);
         let stock = out.iter().find_map(|(to, l)| match l { Loot::Stock { items, .. } if *to == 0 => Some(items.clone()), _ => None });
         assert_eq!(stock, Some(vec![(CAPS, 100), (STIMPAK, 1)]));
+    }
+
+    /// Two of an item, one worn and one modded: a guest sees each as the host has it, takes the one it
+    /// picked and no other, and puts it back as it was.
+    #[test]
+    fn a_guest_sees_and_takes_the_worn_or_the_modded_one() {
+        let (mut host, mut guest) = (host_world(), host_world());
+        let (mut host_st, mut guest_st) = (State::default(), State::default());
+        let (worn, modded) = (Extra { condition: Some(0.4), ..Default::default() }, Extra { condition: Some(0.9), mods: 4, ..Default::default() });
+        host.world.remove_item(FormId(CAN), FormId(STIMPAK), 2).unwrap();
+        for e in [worn, modded] {
+            host.world.add_item_extra(FormId(CAN), FormId(STIMPAK), 1, e).unwrap();
+        }
+        guest.forms.upsert_runtime_base(base(FormId::PLAYER_BASE.0, b"NPC_", BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })));
+        // The guest's own copy has an owner, which is its own game's business.
+        let owned = Extra { owner: Some(FormId(NPC_BODY)), ..Default::default() };
+        guest.world.remove_item(FormId(CAN), FormId(STIMPAK), 2).unwrap();
+        guest.world.add_item_extra(FormId(CAN), FormId(STIMPAK), 2, owned).unwrap();
+        let mut turn = |host: &mut nvf_play::sim::SimState, guest: &mut nvf_play::sim::SimState| {
+            let said = guest_reads(&mut guest_st, guest, Some(CAN));
+            for (_, l) in decide(&mut host_st, host, true, said.iter().cloned().map(|l| (0, l)).collect()) {
+                guest_hears(&mut guest_st, guest, None, &l);
+            }
+            said
+        };
+        turn(&mut host, &mut guest);
+        assert_eq!(local_groups(&mut guest.world, CAN), local_groups(&mut host.world, CAN));
+        assert!(guest.world.inspect_inventory(FormId(CAN)).unwrap().groups().filter(|g| g.0 .0 == STIMPAK).all(|g| g.1.owner == owned.owner));
+        let pick = fnv_sim::inventory::Pick::row(Some(0.9), 4);
+        assert_eq!(guest.world.transfer_at(FormId(CAN), FormId::PLAYER_REF, FormId(STIMPAK), 1, pick).unwrap(), 1);
+        assert_eq!(turn(&mut host, &mut guest), vec![Loot::RequestGroups { reference: CAN, moves: vec![(STIMPAK, worn_of(&modded), -1)] }]);
+        let of = |sim: &mut nvf_play::sim::SimState, r: u32| {
+            local_groups(&mut sim.world, r).into_iter().filter(|(k, _)| k.0 == STIMPAK).map(|(k, n)| (k.1, n)).collect::<Vec<_>>()
+        };
+        assert_eq!(of(&mut host, CAN), [(worn_of(&worn), 1)]);
+        assert_eq!(of(&mut guest, CAN), [(worn_of(&worn), 1)]);
+        assert_eq!(of(&mut guest, FormId::PLAYER_REF.0), [(worn_of(&modded), 1)]);
+        // Back in, as it was.
+        guest.world.transfer_at(FormId::PLAYER_REF, FormId(CAN), FormId(STIMPAK), 1, pick).unwrap();
+        turn(&mut host, &mut guest);
+        assert_eq!(of(&mut host, CAN), [(worn_of(&worn), 1), (worn_of(&modded), 1)]);
+        // Gone at the host before the guest asks: out of its pockets again, and the worn one stays.
+        assert_eq!(Inventories(&mut host.world).take_group(CAN, STIMPAK, worn_of(&modded), 1), 1);
+        guest.world.transfer_at(FormId(CAN), FormId::PLAYER_REF, FormId(STIMPAK), 1, pick).unwrap();
+        turn(&mut host, &mut guest);
+        assert!(of(&mut guest, FormId::PLAYER_REF.0).is_empty());
+        assert_eq!(of(&mut guest, CAN), [(worn_of(&worn), 1)]);
+        assert_eq!(of(&mut host, CAN), [(worn_of(&worn), 1)]);
     }
 
     /// The setting crosses the wire: the host's row goes out with its other lobby rows
