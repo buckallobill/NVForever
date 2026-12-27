@@ -4052,6 +4052,7 @@ fn step_parked(
                     top_speed: top,
                     clutch_pop,
                     lean: if rising { 0.0 } else { r.lean },
+                    flying,
                 },
                 phys.world.params.gravity,
                 dt,
@@ -4396,6 +4397,10 @@ struct PitchInput {
     top_speed: f32,
     clutch_pop: bool,
     lean: f32,
+    /// It came into this step in the air: a wheel that touches in it does not turn the bike yet, so
+    /// that the touchdown is judged on the pitch it flew in with. Turned toward the ground first,
+    /// the wheel can leave it again, and the bike flies on at a pitch it never had.
+    flying: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -4764,7 +4769,8 @@ impl Suspension {
         let mut shift = input.weight_shift.clamp(-1.0, 1.0);
         // A stick held back for a wheelie would spin the bike over as soon as a crest lifts it.
         let held = shift.abs() >= AIR_PITCH_RELEASE_DEADZONE;
-        if !self.airborne() {
+        let flying = input.flying || self.airborne();
+        if !flying {
             self.carried = self.handling.air > 0.0 && held;
         } else if !held {
             self.carried = false;
@@ -4799,7 +4805,7 @@ impl Suspension {
         } else {
             (STUNT_LEAN, STUNT_HOLD)
         };
-        let pulled = stunt && upright && !self.airborne() && gas >= WHEELIE_HARD_THROTTLE && shift <= -stunt_lean;
+        let pulled = stunt && upright && !flying && gas >= WHEELIE_HARD_THROTTLE && shift <= -stunt_lean;
         self.stunt_held = if pulled { self.stunt_held + dt } else { 0.0 };
         let stoppie_from = if stunt { STOPPIE_LONG_SPEED } else { STOPPIE_MIN_SPEED };
         let stoppie_brake_force = if brake >= STOPPIE_HARD_BRAKE && input.speed > stoppie_from
@@ -4853,7 +4859,7 @@ impl Suspension {
         let steps = (dt * 240.0).ceil().max(1.0) as usize;
         let h = dt / steps as f32;
         let mut outcome = PitchStepOutcome::default();
-        if self.airborne() {
+        if flying {
             self.pitch_mode = PitchMode::Grounded;
             self.peak_rel_pitch = 0.0;
             self.nod = None;
@@ -7371,6 +7377,7 @@ fn drive(
                     top_speed: top,
                     clutch_pop,
                     lean: m.pose.lean,
+                    flying: was_airborne,
                 },
                 p.world.params.gravity,
                 dt,
@@ -15605,6 +15612,67 @@ mod tests {
                 last.to_degrees()
             );
         }
+    }
+
+    #[test]
+    fn a_wheel_that_touches_past_a_whole_turn_leaves_the_flown_pitch_alone() {
+        // Measured: 92 degrees past a whole back flip. A fifth of the way back to the road is
+        // the whole turn, with the wheel off the ground again and nobody to judge it.
+        let flown = 452_f32.to_radians();
+        let mut s = Suspension { pitch: flown, handling: handling(), ..default() };
+        let mut z = 40.0;
+        let input = PitchInput { speed: 1800.0, top_speed: MAX_SPEED, flying: true, ..default() };
+        let _ = s.step_with_pitch(&mut z, [Some(0.0); 2], input, 686.0, 1.0 / 64.0);
+        assert!((s.pitch - flown).abs() < 1e-3, "{}", s.pitch.to_degrees());
+        assert!(!s.airborne(), "the touchdown is seen");
+    }
+
+    #[test]
+    fn a_back_flip_turns_no_faster_through_its_touchdown_than_it_spins() {
+        let air = 1.5;
+        let most = AIR_MAX_PITCH_RATE * air / 60.0 + 1e-3;
+        let (mut thrown, mut kept) = (0, 0);
+        // A whole turn and up to 120 degrees either side of it, touching down at any point of a step.
+        for degrees in (240..=480).step_by(8) {
+            let (mut app, _) = air_test_scene();
+            let w = app.world_mut();
+            for _ in 0..30 {
+                step_air_scene(w, RideControls::default());
+            }
+            w.resource_mut::<RideToggle>().handling = RideHandling { air, ..handling() };
+            let rest = w.resource::<RideToggle>().mounted.as_ref().unwrap().pos.z;
+            let reply = console_reply(w, "launch 900 1100".into());
+            assert!(reply.contains("launched"), "{reply}");
+            w.flush();
+            step_air_scene(w, RideControls::default());
+            let mut last = {
+                let mut ride = w.resource_mut::<RideToggle>();
+                let m = ride.mounted.as_mut().unwrap();
+                assert!(m.suspension.airborne());
+                m.pos.z = rest + 90.0;
+                m.suspension.vz = -690.0;
+                m.suspension.pitch = (degrees as f32).to_radians();
+                m.suspension.pitch_rate = 500_f32.to_radians();
+                m.suspension.pitch
+            };
+            let mut survived = true;
+            for _ in 0..90 {
+                step_air_scene(w, RideControls::default());
+                let ride = w.resource::<RideToggle>();
+                let Some(m) = &ride.mounted else {
+                    assert!(wrap_angle(last).abs() > 50_f32.to_radians(),
+                        "{degrees}: thrown at {}", wrap_angle(last).to_degrees());
+                    survived = false;
+                    break;
+                };
+                let now = m.suspension.pitch;
+                let turned = wrap_angle(now - last).abs();
+                assert!(turned <= most, "{degrees}: from {} to {} in one step", last.to_degrees(), now.to_degrees());
+                last = now;
+            }
+            *if survived { &mut kept } else { &mut thrown } += 1;
+        }
+        assert!(thrown > 0 && kept > 0, "{thrown} thrown, {kept} kept");
     }
 
     // One first-person camera frame, as control.rs runs it: the view's pitch and the bike's.
