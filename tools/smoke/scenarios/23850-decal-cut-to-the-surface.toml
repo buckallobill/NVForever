@@ -1,0 +1,14 @@
+[[scenario]]
+name = "decal-cut-to-the-surface"
+source = "issue #10155 (player report R-SQAYNEAB): a blood streak on a rock was drawn past the rock's edge. The decal's shader went on past the square's edges on whatever lay near its endless plane; it now ends at them, and leaves off faces turned away (docs/spec-notes/impact-decals.md §2)"
+note = "the impact-decals-bullets place: the rock NVNRockCanyon12 (00106B0C) 143 units east of the start. The flamer is held at it from 6 s to 8 s: its scorches are 150 to 250 units wide on stone and earth, so on this rock some must reach past an edge. The points are counted on the collision, the cut itself is made on the drawn surface in the shader, so the frames are the check of the picture. Written without the game at hand: the count of cut marks is a guess at least 1"
+areas = ["combat", "effects", "render"]
+paths = ["engine/nvforever/src/decals.rs", "engine/vendor/bevy_pbr/src/decal/*"]
+env = { NVF_PLAY_TEST_EQUIP = "0000432D", NVF_PLAY_TEST_GIVE = "00029371:300", NVF_PLAY_TEST_LOOK = "2:97:-4,8.4:97:-4", NVF_PLAY_TEST_CONTROL = "3:weapon,6:fire,8:fire", NVF_PLAY_TEST_SHOTS = "9.5:decal_cut_rock.png" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--pos=-67900,1400,8500", "--hour", "12"]
+run_seconds = 13
+expect = [
+  { re = 'decals: \w+ at \(-?\d+, -?\d+, -?\d+\), side \d+, reaches past its surface: (?P<n>\d+) of 25 points of it lie on the collision, the rest is cut$', range = [0, 24], label = "a scorch on the rock past its edge, and how much of it lies on a surface" },
+  { re = 'decals: cut to the surface: of the first \d+ on the world, (?P<n>\d+) reach past an edge, the fewest points on the collision \d+ of 25; none refused$', range = [1, 64], label = "the marks cut" },
+]
+manual = "decal_cut_rock.png: the scorches lie on the rock and end with it; no scorch on the ground or on another rock beyond its outline, no streaks down faces turned away"

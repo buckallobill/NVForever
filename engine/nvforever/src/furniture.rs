@@ -181,6 +181,20 @@ impl Plan {
         self.get_on.as_deref().map(clip_ends).unwrap_or_default()
     }
 
+    /// How far a child's root is raised at `phase` (0-1) of `clip`, one of this use's.
+    fn lift(&self, child: Option<ChildSize>, clip: &Clip, phase: f32) -> f32 {
+        let Some(ChildSize(size)) = child else { return 0.0 };
+        let start = self.get_on.as_deref().and_then(|c| pelvis_height(c, c.start));
+        let now = pelvis_height(clip, clip.start + clip.length() * phase);
+        start.zip(now).map_or(0.0, |(start, now)| furn::child_lift(size, start, now))
+    }
+
+    /// The seated frame, a child raised as the getting-on clip's end leaves it.
+    fn seated_frame_of(&self, child: Option<ChildSize>) -> Frame {
+        let up = self.get_on.as_deref().map_or(0.0, |c| self.lift(child, c, 1.0));
+        raised(self.seated_frame(), up)
+    }
+
     fn seated_frame(&self) -> Frame {
         if self.stay.is_some() {
             self.frames.on
@@ -188,6 +202,10 @@ impl Plan {
             Frame { pos: self.frames.clip.point(self.travel.to_array()), heading: self.frames.clip.heading }
         }
     }
+}
+
+fn raised(frame: Frame, up: f32) -> Frame {
+    Frame { pos: frame.point([0.0, 0.0, up]), heading: frame.heading }
 }
 
 /// The IDLE records of a plan's getting-on clip and loop (`None`: no clip, or a test's).
@@ -252,6 +270,19 @@ fn clip_body(clip: &Clip, t: f32) -> BodyAt {
     let yaw = |n: &str| track(n).and_then(|tt| tt.rotation_at(t)).map_or(0.0, yaw_of);
     BodyAt { bip01: track("Bip01").and_then(|tt| tt.translation.sample(t)).unwrap_or([0.0; 3]), yaw: yaw("Bip01") + yaw("Bip01 NonAccum") }
 }
+
+/// The pelvis's height above the root at `t` in a clip, at full size: `Bip01 NonAccum`'s
+/// (docs/spec-notes/actors.md §8.1).
+fn pelvis_height(clip: &Clip, t: f32) -> Option<f32> {
+    let track = clip.tracks.iter().find(|(name, _)| name == "Bip01 NonAccum").map(|(_, t)| t)?;
+    track.translation.sample(t).map(|p| p[2])
+}
+
+/// The height a child is drawn at (1 a grown person's), on its root: furniture raises it
+/// (`furn::child_lift`). Grown people have none, whatever their height: only children were
+/// measured beside one of height 1.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct ChildSize(pub f32);
 
 /// The frame a getting-off clip `off` plays in so that its first `Bip01` position is
 /// where the getting-on clip `on`, played in `clip`, left it.
@@ -747,10 +778,10 @@ pub fn seat_orders(mut commands: Commands, mut f: ResMut<Furnishings>, nav: Opti
 pub struct LeaveNow;
 
 /// What [`drive_actors`] reads and writes of an actor about to begin a use.
-type Starting = (Entity, &'static ActorRig, &'static mut Transform, Option<&'static ChildOf>, &'static SitOn, Option<&'static SitRefused>);
+type Starting = (Entity, &'static ActorRig, &'static mut Transform, Option<&'static ChildOf>, &'static SitOn, Option<&'static SitRefused>, Option<&'static ChildSize>);
 
 /// What [`drive_actors`] reads and writes of an actor on furniture.
-type Seated = (Entity, &'static ActorRig, &'static mut Transform, &'static mut OnFurniture, Option<&'static mut Locomotion>, Has<GetUp>, Has<LeaveNow>);
+type Seated = (Entity, &'static ActorRig, &'static mut Transform, &'static mut OnFurniture, Option<&'static mut Locomotion>, Has<GetUp>, Has<LeaveNow>, Option<&'static ChildSize>);
 
 /// An actor shown dead, or knocked out until it has got up (`deaths.rs`,
 /// `knockouts.rs`): off its furniture at once, without the getting-off clip, and no use
@@ -822,7 +853,7 @@ pub fn drive_actors(
         tell_scripts(&mut script, user, None);
     }
     let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
-    for (e, rig, mut t, child_of, sit, before) in &mut starting {
+    for (e, rig, mut t, child_of, sit, before, child) in &mut starting {
         // Dead or knocked out: no use begins, and the order goes, so that one given before
         // it fell does not seat it once it is up again (#7043).
         if fallen.contains(e) {
@@ -875,7 +906,7 @@ pub fn drive_actors(
                 // update has the actor on, in the loop (scripts are told as for any use).
                 let (stage, pose) = if at_once {
                     tell_scripts(&mut script, rig.reference, Some((&plan, state::GETTING_ON)));
-                    place_actor(&mut script, &mut sim, &mut residents, rig.reference, &mut t, origin, plan.seated_frame());
+                    place_actor(&mut script, &mut sim, &mut residents, rig.reference, &mut t, origin, plan.seated_frame_of(child.copied()));
                     (Stage::Using(Use::begin(FormId(plan.furniture), FormId(plan.base), plan.entry, 0.0)), get_on.clone().map(|c| (c, 0.999)))
                 } else {
                     (Stage::Approach(Approach::new(from, Frame { pos: plan.entry.pos, heading: plan.entry.heading })), None)
@@ -922,7 +953,8 @@ pub fn drive_actors(
         }
     }
 
-    for (e, rig, mut t, mut on, mut lo, get_up, leave_now) in &mut using {
+    for (e, rig, mut t, mut on, mut lo, get_up, leave_now, child) in &mut using {
+        let child = child.copied();
         let on = &mut *on;
         // Dead or knocked out on it: off at once, as for the wait menu, and the body is no
         // longer placed on the seat, so the ragdoll or death pose takes it from where it
@@ -1041,8 +1073,10 @@ pub fn drive_actors(
                 match usage.phase {
                     Phase::GettingOn => {
                         let from = on.start.get_on_from;
-                        on.pose = on.get_on.clone().map(|c| (c, from + (1.0 - from) * phase));
-                        place(Frame { pos: clip_frame.point((on.plan.travel * phase).to_array()), heading: clip_frame.heading });
+                        let at = from + (1.0 - from) * phase;
+                        let up = on.get_on.as_ref().map_or(0.0, |c| on.plan.lift(child, &c.clip, at));
+                        on.pose = on.get_on.clone().map(|c| (c, at));
+                        place(raised(Frame { pos: clip_frame.point((on.plan.travel * phase).to_array()), heading: clip_frame.heading }, up));
                     }
                     Phase::On => {
                         on.pose = match &on.stay {
@@ -1051,14 +1085,15 @@ pub fn drive_actors(
                             // stepped onto a work spot, the standing pose (no clip).
                             None => on.get_on.clone().map(|c| (c, 0.999)),
                         };
-                        place(on.plan.seated_frame());
+                        place(on.plan.seated_frame_of(child));
                     }
                     Phase::GettingOff if ev != Some(UseEvent::GotOff) => {
                         if let Some((clip, ends)) = &on.get_off {
                             let travel = Vec3::from_array(ends.stop.bip01) - Vec3::from_array(ends.start.bip01);
                             on.pose = Some((clip.clone(), phase));
                             let frame = on.exit_frame.unwrap_or(clip_frame);
-                            place(Frame { pos: frame.point([travel.x * phase, travel.y * phase, 0.0]), heading: frame.heading });
+                            let up = on.plan.lift(child, &clip.clip, phase);
+                            place(raised(Frame { pos: frame.point([travel.x * phase, travel.y * phase, 0.0]), heading: frame.heading }, up));
                         }
                     }
                     Phase::GettingOff => {
@@ -1705,6 +1740,44 @@ mod tests {
             assert_eq!(visible.translation + ORIGIN, Vec3::from_array(expected.pos));
             assert!((heading_of(visible) - expected.heading).abs() < 1e-5);
         }
+    }
+
+    /// A child goes up while the clip lowers the body, and keeps the clip's last height once
+    /// seated; anyone without a [`ChildSize`] stays level (#10014, #8727). Made-up numbers.
+    #[test]
+    fn a_child_is_raised_onto_its_seat() {
+        use fnv_nif::anim::{Channel, Key, KeyKind, Keys, TransformTrack};
+        let key = |time: f32, z: f32| Key { time, value: [0.0, 0.0, z], forward: [0.0; 3], backward: [0.0; 3], tbc: [0.0; 3] };
+        let clip = |from: f32, to: f32| {
+            let track = TransformTrack {
+                translation: Channel::Keys(Keys { kind: KeyKind::Linear, keys: vec![key(0.0, from), key(2.0, to)] }),
+                rotation: Channel::Static(None),
+                euler: None,
+                scale: Channel::Static(None),
+                per_cycle: None,
+            };
+            Arc::new(Clip {
+                name: "c".into(), start: 0.0, stop: 2.0, frequency: 1.0, cycle_type: 0, tracks: vec![("Bip01 NonAccum".into(), Arc::new(track))],
+                priorities: vec![0], skipped: 0, accum_root: Some("Bip01".into()), text_keys: Vec::new(), visibility: Vec::new(), emitters: Vec::new(),
+                materials: Vec::new(), free: Vec::new(), free_visibility: Vec::new(), lights: Vec::new(), head_track: None,
+            })
+        };
+        let (on, off) = (clip(60.0, 20.0), clip(20.0, 60.0));
+        let entry = EntryPoint { index: 0, marker_id: 14, pos: [1.0, 2.0, 30.0], heading: 0.0 };
+        let at = Frame { pos: entry.pos, heading: 0.0 };
+        let plan = Plan {
+            furniture: 0x405, base: 0x406, entry, get_on: Some(on.clone()), get_on_path: None, stay: Some(on.clone()), stay_path: None,
+            idles: PlanIdles::default(), frames: UseFrames { clip: at, on: at }, travel: Vec3::ZERO, standing_yaw: 0.0,
+        };
+        let child = Some(ChildSize(0.75));
+        for (clip, phase, up) in [(&on, 0.0, 0.0), (&on, 0.5, 5.0), (&on, 1.0, 10.0), (&off, 0.0, 10.0), (&off, 1.0, 0.0)] {
+            assert!((plan.lift(child, clip, phase) - up).abs() < 1e-3, "{phase}: {}", plan.lift(child, clip, phase));
+            assert_eq!(plan.lift(None, clip, phase), 0.0);
+        }
+        assert!((plan.seated_frame_of(child).pos[2] - 40.0).abs() < 1e-3);
+        assert_eq!(plan.seated_frame_of(None), plan.seated_frame());
+        // Stepped onto, no clip: level.
+        assert_eq!(Plan { get_on: None, ..plan }.seated_frame_of(child).pos[2], 30.0);
     }
 
     /// The numbers of `chair_forwardenter`, `chair_forwardexit` and Doc Mitchell's

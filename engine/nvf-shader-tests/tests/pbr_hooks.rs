@@ -14,8 +14,8 @@
 //! `pbr_functions.wesl` makes it fail, and then this one test (with `legacy_pbr_hooks/`) is to be
 //! deleted; the other tests here keep the hooks checked.
 
-mod legacy_pbr_hooks;
-mod support;
+use crate::legacy_pbr_hooks;
+use crate::support;
 
 use legacy_pbr_hooks::Run;
 use support::production_hook_resolve::resolve;

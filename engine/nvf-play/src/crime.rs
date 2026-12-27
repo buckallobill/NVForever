@@ -193,6 +193,17 @@ fn name(g: &fnv_game::Game, id: FormId) -> String {
     }
 }
 
+/// The corner message for a karma change of `asked`, major from `major` on: its GMSTs (text
+/// and image) and sound.
+fn karma_message(asked: f64, major: f64) -> (&'static str, &'static str, &'static str) {
+    match (asked > 0.0, asked.abs() >= major) {
+        (true, true) => ("sKarmaMajorGained", "sKarmaMajorGainedImage", "UIKarmaUp"),
+        (true, false) => ("sKarmaMinorGained", "sKarmaMinorGainedImage", "UIKarmaUp"),
+        (false, true) => ("sKarmaMajorLost", "sKarmaMajorLostImage", "UIKarmaDown"),
+        (false, false) => ("sKarmaMinorLost", "sKarmaMinorLostImage", "UIKarmaDown"),
+    }
+}
+
 /// Log what the game noted; karma changes on screen and heard.
 fn show_notes(
     mut script: Option<ResMut<ScriptState>>,
@@ -213,26 +224,22 @@ fn show_notes(
     let major = g.crime_settings().killing_evil.abs();
     for n in notes {
         match n {
-            Note::Karma { change, now, why } => {
+            Note::Karma { change, asked, now, why } => {
                 stats.karma_changes += 1;
                 stats.karma_first.get_or_insert(now - change);
                 stats.karma_last = Some(now);
-                info!("crime: karma {change:+} for {why}, now {now}");
+                let cut = if asked == change { String::new() } else { format!(" ({asked:+} asked, at the limit)") };
+                info!("crime: karma {change:+} for {why}, now {now}{cut}");
                 // The player's tweak keeps karma quiet [design: docs/design/tweaks.md].
-                if change == 0.0 || tweaks.as_ref().is_some_and(|t| t.no_karma_messages) {
+                if asked == 0.0 || tweaks.as_ref().is_some_and(|t| t.no_karma_messages) {
                     continue;
                 }
-                let (text, image, sound) = match (change > 0.0, change.abs() >= major) {
-                    (true, true) => ("sKarmaMajorGained", "sKarmaMajorGainedImage", "UIKarmaUp"),
-                    (true, false) => ("sKarmaMinorGained", "sKarmaMinorGainedImage", "UIKarmaUp"),
-                    (false, true) => ("sKarmaMajorLost", "sKarmaMajorLostImage", "UIKarmaDown"),
-                    (false, false) => ("sKarmaMinorLost", "sKarmaMinorLostImage", "UIKarmaDown"),
-                };
+                let (text, image, sound) = karma_message(asked, major);
                 let setting = |n: &str| match sim.world.setting_value(n) {
                     Some(fnv_sim::settings::Setting::Str(s)) => Some(s.clone()),
                     _ => None,
                 };
-                let line = setting(text).unwrap_or_else(|| if change > 0.0 { "You gained Karma".into() } else { "You lost Karma".into() });
+                let line = setting(text).unwrap_or_else(|| if asked > 0.0 { "You gained Karma".into() } else { "You lost Karma".into() });
                 if let Some(c) = corner.as_deref_mut() {
                     c.push(Corner { text: line, icon: setting(image).map(|i| i.to_ascii_lowercase()), ..Corner::default() });
                 }

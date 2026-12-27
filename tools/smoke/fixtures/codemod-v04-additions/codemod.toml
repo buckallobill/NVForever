@@ -1,0 +1,11 @@
+id = "v04-additions"
+name = "0.4 additions (smoke test)"
+version = "0.1.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever"]
+license = "GPL-3.0-or-later"
+description = "Calls each interface the smoke scenario codemod-v04-additions checks and logs the answers."
+permissions = ["events", "game.read", "game.write", "input.bind", "content.define", "ui.overlay", "save"]
+function-prefix = "V04Additions_"

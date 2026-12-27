@@ -3,7 +3,7 @@ name = "vats-classic-queue"
 source = "fork owner 2026-11-09: the original's VATS flow as the default style, the world stopped while targets are chosen (docs/design/vats-classic.md §2 to §7)"
 note = "vats-mode-two-marks's setup in the classic style at its default, a full stop: the player turns to a dog at 9.8 s, V at 10 s finds the targets and stops the clock (speed 0; the aids' clock then counts real time, so the later keys still come); S moves to another part, the left button queues two attacks on it, E plays them at half speed while the player takes fVATSPlayerDamageMult of a hit. 2 x 26 = 52 AP"
 areas = ["combat", "vats"]
-paths = ["engine/nvf-play/src/vats_mode.rs", "engine/nvf-play/src/vats_classic.rs", "crates/fnv-combat/src/vats.rs", "crates/fnv-game/src/vats.rs", "engine/nvf-play/src/pause.rs", "engine/nvf-play/src/player.rs"]
+paths = ["engine/nvf-play/src/vats_mode.rs", "engine/nvf-play/src/vats_classic.rs", "crates/fnv-combat/src/vats.rs", "crates/fnv-game/src/vats.rs", "engine/nvf-play/src/pause.rs", "engine/nvf-play/src/player.rs", "engine/nvf-base/src/player.rs"]
 env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_SCRIPT = "3:combat:0x000F573F:player,3:combat:0x0013E5BB:player", NVF_PLAY_TEST_EQUIP = "0008F216", NVF_PLAY_TEST_GIVE = "0008ED02:24", NVF_PLAY_TEST_CONTROL = "3:weapon,4.5:reload,9.8:aimvats", NVF_PLAY_TEST_KEYS = "10:v,11:s,11.5:mouse-left,12:mouse-left,12.5:e", NVF_PLAY_TEST_VATS_STYLE = "classic" }
 args = ["--cell", "Goodsprings", "--pos=-45600,65000,7000", "--play", "--hour", "12", "--no-voice", "--no-messages", "--npc-packages", "000F573F,0013E5BB"]
 run_seconds = 20

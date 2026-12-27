@@ -88,10 +88,15 @@ fn show(mut commands: Commands, script: Option<Res<ScriptState>>, world: Option<
             let fighting = game.awareness.state(id).in_combat();
             let unequipped = !fighting && game.package_has(id, flags::WEAPONS_UNEQUIPPED);
             let fleeing = fighting && game.awareness.tactics.flights.contains_key(&id);
-            let want = game.wants_weapon_out(id) || (drawn_by_default && !unequipped && !fleeing);
+            // HolsterWeapon puts it away first; an actor that wants it out draws it again
+            // [hypothesis: as the player held drawn does, docs/spec-notes/ext-hud.md §6].
+            let put_away = game.weapon_expected(id) == Some(false);
+            let want = !put_away && (game.wants_weapon_out(id) || (drawn_by_default && !unequipped && !fleeing));
             if hold.test.is_none() && hold.drawn != want {
                 hold.drawn = want;
-                let why = if fleeing {
+                let why = if put_away {
+                    " (a script)"
+                } else if fleeing {
                     " (it flees)"
                 } else if game.active_weapon_use(id).is_some() {
                     " (a weapon use)"

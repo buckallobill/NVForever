@@ -38,7 +38,7 @@ use crate::control::PlayerControl;
 use crate::phys::cells::Space;
 use crate::phys::PhysState;
 use crate::sim::SimState;
-use crate::{space, PlaySet, PlayState, PlayWorld, Travel};
+use crate::{PlaySet, PlayState, PlayWorld, Travel};
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
 use bevy::tasks::{ComputeTaskPool, ParallelSliceMut};
@@ -95,47 +95,10 @@ pub struct IosMouseCapture(pub bool);
 #[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NoClip(pub bool);
 
-/// The player's pose in game space.
-#[derive(Resource, Debug, Clone, Copy)]
-pub struct Player {
-    /// Compass heading, radians (0 north, π/2 east).
-    pub heading: f32,
-    /// Pitch, radians (negative looks down).
-    pub pitch: f32,
-    pub eye_height: f32,
-    /// Feet position, game space (interpolated between fixed steps: where the camera
-    /// shows the player; `PhysState::player` holds the stepped position).
-    pub feet: [f32; 3],
-    /// The eye of the player's body this frame (game space), when a body is drawn
-    /// (nvforever's player body writes it in [`BodySet`]): its head, crouching and
-    /// swaying with the animation.
-    pub body_eye: Option<[f32; 3]>,
-    /// The rotation of the first-person view this frame (game space, of a node looking
-    /// along its +Y with +Z up), when the body's animation turns the view (an idle that
-    /// drives the camera node, a body lying on a bed); the heading and pitch give it
-    /// otherwise. A conversation's close-up eases all but an idle's out as it comes in,
-    /// and back as it goes (nvforever's `player_body::TalkZoom`,
-    /// docs/design/dialogue-play.md §8.8).
-    pub body_view: Option<Quat>,
-    /// Where the game last put the player (the start of a game, a door, a script's
-    /// move), until the player moves by themselves. The collision may have pushed the
-    /// character away from it since (a start marker in a bed): a scripted scene plays
-    /// where the game put the player, not where the collision left them.
-    pub placed: Option<[f32; 3]>,
-}
 
-impl Player {
-    /// Eye position, game space: the body's when one is drawn, else `eye_height` above
-    /// the feet.
-    pub fn eye(&self) -> [f32; 3] {
-        self.body_eye.unwrap_or([self.feet[0], self.feet[1], self.feet[2] + self.eye_height])
-    }
 
-    /// Unit view direction, game space.
-    pub fn look_dir(&self) -> [f32; 3] {
-        space::look_dir(self.heading, self.pitch)
-    }
-}
+// In `nvf-base` (#9334), under its old name here.
+pub use nvf_base::player::Player;
 
 /// Movement speeds, game units per second.
 #[derive(Resource, Debug, Clone, Copy, PartialEq)]
@@ -637,7 +600,7 @@ impl Plugin for PlayerPlugin {
             switch(
                 "advanced-movement",
                 "Global Toggle",
-                "On: the movement switches below act. Off: they don't, as in the original, and each keeps its own choice. Weapon Inertia and Advanced Recoil go by their own switches alone.",
+                "On: the movement switches below act. Off: they don't, as in the original, but keep their choices. Weapon Inertia and Advanced Recoil are separate.",
                 "--no-advanced-movement",
                 |w| w.resource::<Inertia>().advanced,
                 |w, on| w.resource_mut::<Inertia>().advanced = on,
@@ -3799,11 +3762,47 @@ mod tests {
             assert!((turn.1 / (sight * 0.5).tan() - hip_vel_y).abs() < 1e-5);
         }
 
+        // One mouse count at the default sensitivity, on a picture 1,000 pixels high: through a
+        // scope it moves the picture several pixels, the smallest step there is, with the match
+        // on no further than unzoomed (#8269; docs/spec-notes/weapon-scopes.md §5a).
+        let sight = vertical_fov(20.0);
+        let pixels = |turn: f32, fov: f32| turn / 80.0 * 500.0 / (fov * 0.5).tan();
+        let scope = crate::aim_zoom::AimZoom::down_the_sights(base, sight);
+        let unzoomed = pixels(hip.0, base);
+        assert!(unzoomed < 2.0, "{unzoomed}");
+        assert!(pixels(turned(false, 1.0, scope).0, sight) > 4.0 * unzoomed);
+        assert!((pixels(turned(true, 1.0, scope).0, sight) - unzoomed).abs() < 1e-3);
+
         // Turning Pixel Velocity Match off reverts to manual Aim Sensitivity (2.5x).
         let sight = vertical_fov(20.0);
         let manual = turned(false, 2.5, crate::aim_zoom::AimZoom::down_the_sights(base, sight));
         assert!((manual.0 - hip.0 * 2.5).abs() < 1e-6);
         assert!((manual.1 - hip.1 * 2.5).abs() < 1e-6);
+    }
+
+    /// Through a scope the view turns by the same angle for every mouse count, whatever the
+    /// frame's length and however many counts it got, all of them in that frame: the look adds
+    /// no uneven steps to the frame pacing's own (#8269).
+    #[test]
+    fn a_scoped_look_follows_the_mouse_evenly_at_uneven_frame_times() {
+        let zoom = crate::aim_zoom::AimZoom::down_the_sights(crate::free_cam::vertical_fov(75.0), crate::free_cam::vertical_fov(20.0));
+        for matched in [false, true] {
+            let mut app = gyro_look_app();
+            app.world_mut().remove_resource::<GyroLook>();
+            app.world_mut().resource_mut::<Bindings>().aim_pixel_velocity = [matched, false];
+            app.insert_resource(zoom);
+            let per_count = crate::bindings::MOUSE_SENSITIVITY * if matched { zoom.pixel_velocity_scale() } else { 1.0 };
+            // A mouse moved at a steady 1,000 counts a second, frames of one to three refreshes.
+            for ms in [17_u64, 33, 17, 50, 33, 17, 0, 50] {
+                let counts = ms as f32;
+                app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(ms));
+                app.world_mut().resource_mut::<AccumulatedMouseMotion>().delta = Vec2::new(counts, 0.0);
+                let before = app.world().resource::<Player>().heading;
+                app.update();
+                let turned = app.world().resource::<Player>().heading - before;
+                assert!((turned - counts * per_count).abs() < 1e-6, "match {matched}, {ms} ms: {turned}");
+            }
+        }
     }
 
     fn close(a: [f32; 2], b: [f32; 2]) -> bool {

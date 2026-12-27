@@ -328,7 +328,7 @@ impl crate::game::Game<'_> {
     /// Current Weapon effect ([`REPAIR_KIT_EFFECT`]) [design: a mod's kit that reuses the
     /// effect counts; one with its own effect does not].
     pub fn is_weapon_repair_kit(&self, item: FormId) -> bool {
-        self.data.ingestibles.contains_key(&item) && self.data.effect_items.get(&item).is_some_and(|e| e.iter().any(|e| e.effect == REPAIR_KIT_EFFECT))
+        self.data.ingestibles.contains_key(&item) && self.effect_list(item).iter().any(|e| e.effect == REPAIR_KIT_EFFECT)
     }
 }
 

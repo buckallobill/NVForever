@@ -39,6 +39,7 @@ expect = [
   { json = "observations.?label=milestone: VMQHouse8 80.stage", equals = 80, label = "milestone: VMQHouse8 80: stage = 80" },
   { json = "observations.?label=final: VHDHouseBattle 10.done.10", equals = true, label = "final: VHDHouseBattle 10: done.10 = true" },
   { json = "observations.?label=final: VHDHouseBattle 10.stage", equals = 10, label = "final: VHDHouseBattle 10: stage = 10" },
+  { json = "observations.?label=panel greeting.info", equals = "0x001554D8", label = "house, the dam control-room panel says VHDHouseBattle's greeting, not House's generic one of the same priority (#3199)" },
   { json = "observations.?label=milestone: VHDHouseBattle 20.stage", equals = 20, label = "house, milestone: VHDHouseBattle 20: stage = 20" },
   { json = "observations.?label=milestone: VHDHouseBattle 20.done.20", equals = true, label = "house, milestone: VHDHouseBattle 20: done.20 = true" },
   { json = "observations.?label=milestone: VHDHouseBattle 30.stage", equals = 30, label = "house, milestone: VHDHouseBattle 30: stage = 30" },

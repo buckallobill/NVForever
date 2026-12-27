@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 
+mod pictures;
 mod sources;
 mod store;
 mod toggle;
@@ -28,6 +29,8 @@ enum Tab {
 pub(crate) struct Browser {
     sources: Vec<Repo>,
     catalogs: Vec<(Repo, Result<Catalog, String>)>,
+    extras: Vec<(Repo, SourceExtras)>,
+    pictures: pictures::PictureCache,
     local: Option<Local>,
     refresh: Option<Receiver<Fetched>>,
     /// The sources switched off: not fetched, and their mods are not in Browse.
@@ -57,6 +60,7 @@ pub(crate) struct Browser {
     confirmation: Option<Confirm>,
     search: String,
     source_filter: Option<Repo>,
+    tag_filter: Option<TagFilter>,
     tier_filter: Option<Tier>,
     permission_filter: Option<&'static str>,
     state_filter: StatusFilter,
@@ -89,9 +93,16 @@ struct DeveloperPopup {
 }
 
 /// The filter row's fixed widths, so it stays one row in the smallest window.
-const SOURCE_WIDTH: f32 = 130.0;
-const STATUS_WIDTH: f32 = 140.0;
-const SORT_WIDTH: f32 = 116.0;
+const SOURCE_WIDTH: f32 = 104.0;
+const TAG_WIDTH: f32 = 94.0;
+const STATUS_WIDTH: f32 = 108.0;
+const SORT_WIDTH: f32 = 94.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TagFilter {
+    Untagged,
+    Tag(Tag),
+}
 
 /// A combo box exactly `width` wide, its selected text cut with an ellipsis.
 fn filter_combo(
@@ -143,23 +154,74 @@ struct Done {
     sources_changed: bool,
 }
 
-/// One source's fetch: its catalog or the error, and the saved copy shown in its place.
-/// The last is why the catalog just read could not be kept, if it could not.
-type Fetched = (Repo, Result<Catalog, String>, Option<Offline>, Option<String>);
+/// One source's fetch: its catalog or the error, the saved copy shown in its place,
+/// why the catalog just read could not be kept (if it could not), and its optional extras.
+struct Fetched {
+    repo: Repo,
+    catalog: Result<Catalog, String>,
+    offline: Option<Offline>,
+    kept: Option<String>,
+    extras: SourceExtras,
+}
 
 /// A fetch's outcome as the page keeps it: a catalog just read is saved for later; a failed
 /// fetch is shown from the saved copy when there is a readable one, with why and its date.
-fn fetched(home: &EngineHome, repo: Repo, result: Result<(Catalog, Vec<u8>), String>) -> Fetched {
+fn fetched(
+    home: &EngineHome,
+    repo: Repo,
+    result: Result<(Catalog, Vec<u8>), String>,
+    extras_result: Result<Option<Vec<u8>>, String>,
+) -> Fetched {
     match result {
         Ok((catalog, index)) => {
             // Kept for when a fetch fails; the page says when it could not be.
             let kept = install::save_catalog(home, &repo, &index, &install::today()).err();
             let kept = kept.map(|e| format!("Could not keep a copy of {}'s catalog: {e}", repo.0));
-            (repo, Ok(catalog), None, kept)
+            let extras = match extras_result {
+                Ok(Some(raw_bytes)) => match SourceExtras::parse(&raw_bytes, &repo) {
+                    Ok(extras) => {
+                        let _ = install::save_extras(home, &repo, &raw_bytes);
+                        extras
+                    }
+                    Err(_) => {
+                        install::remove_extras(home, &repo);
+                        SourceExtras::default()
+                    }
+                },
+                Ok(None) => {
+                    install::remove_extras(home, &repo);
+                    SourceExtras::default()
+                }
+                Err(_) => SourceExtras::default(),
+            };
+            Fetched {
+                repo,
+                catalog: Ok(catalog),
+                offline: None,
+                kept,
+                extras,
+            }
         }
         Err(error) => match saved_catalog(home, &repo) {
-            Some((catalog, date)) => (repo, Ok(catalog), Some(Offline { date, error }), None),
-            None => (repo, Err(error), None, None),
+            Some((catalog, date)) => {
+                let extras = install::read_saved_extras(home, &repo)
+                    .and_then(|bytes| SourceExtras::parse(&bytes, &repo).ok())
+                    .unwrap_or_default();
+                Fetched {
+                    repo,
+                    catalog: Ok(catalog),
+                    offline: Some(Offline { date, error }),
+                    kept: None,
+                    extras,
+                }
+            }
+            None => Fetched {
+                repo,
+                catalog: Err(error),
+                offline: None,
+                kept: None,
+                extras: SourceExtras::default(),
+            },
         },
     }
 }
@@ -176,6 +238,8 @@ struct Checked {
     repo: Repo,
     catalog: Catalog,
     index: Vec<u8>,
+    extras: SourceExtras,
+    extras_bytes: Option<Vec<u8>>,
 }
 
 /// The Manage sources panel and its Add part.
@@ -440,6 +504,7 @@ impl Browser {
             ui.label("NVForever needs a home folder before it can manage code mods.");
             return;
         };
+        self.pictures.begin_frame();
         self.poll(ui);
         if self.local.is_none() {
             match developer::read(home) {
@@ -535,7 +600,7 @@ impl Browser {
         self.open_from_aid();
         let action = if self.selected.is_some() {
             ui.separator();
-            self.details(ui)
+            self.details(ui, home)
         } else {
             self.source_note(ui);
             self.filters(ui);
@@ -543,9 +608,10 @@ impl Browser {
             if !self.copies_row(ui) {
                 ui.separator();
             }
-            self.grid(ui);
+            self.grid(ui, home);
             None
         };
+        self.pictures.end_frame();
         if let Some(action) = action {
             self.run(home.clone(), ui.ctx().clone(), ini, action);
         }
@@ -558,28 +624,36 @@ impl Browser {
     }
 
     fn poll(&mut self, ui: &mut egui::Ui) {
+        self.pictures.poll(ui.ctx());
         if let Some(receiver) = &self.refresh {
+            let mut items = Vec::new();
+            let mut disconnected = false;
             loop {
                 match receiver.try_recv() {
-                    Ok((repo, result, offline, kept)) => {
-                        if let Some(kept) = kept {
-                            self.note = Some((kept, true));
-                        }
-                        // Switched off while its fetch ran: its mods stay out of Browse.
-                        if self.is_off(&repo) {
-                            continue;
-                        }
-                        if let Some(offline) = offline {
-                            self.offline.push((repo.clone(), offline));
-                        }
-                        self.catalogs.push((repo, result));
-                    }
+                    Ok(fetched) => items.push(fetched),
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        self.refresh = None;
+                        disconnected = true;
                         break;
                     }
                 }
+            }
+            if disconnected {
+                self.refresh = None;
+            }
+            for fetched in items {
+                if let Some(kept) = fetched.kept {
+                    self.note = Some((kept, true));
+                }
+                // Switched off while its fetch ran: its mods stay out of Browse.
+                if self.is_off(&fetched.repo) {
+                    continue;
+                }
+                if let Some(offline) = fetched.offline {
+                    self.offline.push((fetched.repo.clone(), offline));
+                }
+                self.upsert_extras(fetched.repo.clone(), fetched.extras);
+                self.catalogs.push((fetched.repo, fetched.catalog));
             }
         }
         if let Some(receiver) = &self.operation {
@@ -623,11 +697,32 @@ impl Browser {
         };
     }
 
+    pub(super) fn upsert_extras(&mut self, repo: Repo, extras: SourceExtras) {
+        if let Some((_, slot)) = self.extras.iter_mut().find(|(r, _)| r.matches(&repo)) {
+            *slot = extras;
+        } else {
+            self.extras.push((repo, extras));
+        }
+    }
+
+    pub(super) fn mod_extras(&self, repo: &Repo, id: &str) -> Option<&ModExtras> {
+        self.extras
+            .iter()
+            .find(|(r, _)| r.matches(repo))
+            .and_then(|(_, extras)| extras.mods.get(id))
+    }
+
+    pub(super) fn is_offline(&self, repo: &Repo) -> bool {
+        self.offline.iter().any(|(r, _)| r.matches(repo))
+    }
+
     fn reload(&mut self, home: &EngineHome, ctx: &egui::Context) {
         self.ready = true;
         self.read_sources(home);
         self.catalogs.clear();
+        self.extras.clear();
         self.offline.clear();
+        self.pictures.clear_failed();
         self.source_filter = self
             .source_filter
             .take()
@@ -645,7 +740,13 @@ impl Browser {
         let home = home.clone();
         std::thread::spawn(move || {
             for repo in repos {
-                let fetched = fetched(&home, repo.clone(), fetch_index(&repo));
+                let catalog = fetch_index(&repo);
+                let extras = if catalog.is_ok() {
+                    fetch_extras_raw(&repo)
+                } else {
+                    Ok(None)
+                };
+                let fetched = fetched(&home, repo.clone(), catalog, extras);
                 if send.send(fetched).is_err() {
                     return;
                 }
@@ -684,6 +785,7 @@ impl Browser {
         !self.search.trim().is_empty()
             || self.state_filter != StatusFilter::All
             || self.source_filter.is_some()
+            || self.tag_filter.is_some()
             || self.tier_filter.is_some()
             || self.permission_filter.is_some()
     }
@@ -692,6 +794,7 @@ impl Browser {
         self.search.clear();
         self.state_filter = StatusFilter::All;
         self.source_filter = None;
+        self.tag_filter = None;
         self.tier_filter = None;
         self.permission_filter = None;
     }
@@ -699,6 +802,8 @@ impl Browser {
     fn filters(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().button_padding.x = 6.0;
             let source = self.source_filter.as_ref().map(|r| r.0.clone());
             let shown = source.clone().unwrap_or_else(|| "All sources".to_owned());
             let response = filter_combo(ui, "codemod-source", SOURCE_WIDTH, shown, |ui| {
@@ -710,6 +815,19 @@ impl Browser {
             if let Some(source) = source {
                 response.on_hover_text(source);
             }
+            let tag_shown = match self.tag_filter {
+                None => "All tags",
+                Some(TagFilter::Untagged) => "Untagged",
+                Some(TagFilter::Tag(tag)) => tag.label(),
+            };
+            filter_combo(ui, "codemod-tag", TAG_WIDTH, tag_shown.to_owned(), |ui| {
+                theme::selectable_value(ui, &mut self.tag_filter, None, "All tags");
+                theme::selectable_value(ui, &mut self.tag_filter, Some(TagFilter::Untagged), "Untagged");
+                for tag in Tag::ALL {
+                    theme::selectable_value(ui, &mut self.tag_filter, Some(TagFilter::Tag(tag)), tag.label());
+                }
+            })
+            .on_hover_text(tag_shown);
             let choices = [
                 (StatusFilter::All, "All statuses"),
                 (StatusFilter::Compatible, "Compatible"),

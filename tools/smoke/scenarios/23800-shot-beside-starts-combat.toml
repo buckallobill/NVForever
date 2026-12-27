@@ -1,0 +1,16 @@
+[[scenario]]
+name = "shot-beside-starts-combat"
+source = "issue #10122 (docs/design/alert.md §2) [observed in the original, 2026-12-26, 26 of 26 trials 150 units to one side where the sound reached, p60b_gunfire_at_range_out_9445 and _in]: a shot landing beside an unaware hostile starts Combat, however faint its sound"
+note = "hit-from-range-starts-combat at 1,200 units on open runway, but the player aims at the Fiend's feet, the Fiend is then moved 150 units aside, and the shot lands where it stood (farther north boulders hide the landing)"
+areas = ["detection", "alert", "combat"]
+paths = ["crates/fnv-game/src/awareness.rs", "engine/nvforever/src/detection.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_NO_SPREAD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_CONSOLE = "1:killall;1.3:close", NVF_PLAY_TEST_EQUIP = "000E5B17", NVF_PLAY_TEST_GIVE = "00004240:50", NVF_PLAY_TEST_CONTROL = "2:sneak,3:weapon,6:aimnpc=0:FF000000,6.6:fire,6.8:fire", NVF_PLAY_TEST_SCRIPT = "4:call:GSChetRef:PlaceAtMe:LvlFiendGun:1,4.5:set_av:0xFF000000:SpeedMult:0,5:moveto:0xFF000000:player:0:1200:0,5.2:call:0xFF000000:SetAngle:z:0,6.2:moveto:0xFF000000:player:150:1200:0,6.3:call:0xFF000000:SetAngle:z:0" }
+args = ["--cell", "Goodsprings", "--pos=39511,-116487,6180", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 12
+order = [[
+  { re = 'alert: a shot of .* landed \d+ units from ', label = "for its landing" },
+  { re = 'alert: .*FF000000 \S+ → Combat: heard a \S+ event', label = "into Combat for the shot beside it" },
+]]
+forbid = [
+  { re = 'detection: .*FF000000 → the player: \S+ → detected', until = 'alert: .*FF000000 \S+ → Combat', label = "the player detected before the fight" },
+]

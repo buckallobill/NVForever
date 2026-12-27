@@ -572,6 +572,30 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   `pbr_input_from_standard_material` fills the emissive light in only for lit materials
   [observed: bevy_pbr 0.19 `pbr_fragment.wgsl`], so an unlit shape's stayed black. The
   shader now reads the material's emissive light for unlit shapes itself.
+- **Missing textures** (2026-12-27, #9218). A mod's model can name a texture that is in no
+  archive or folder. [observed: player report R-8XV32ZCA] a mod's `ashpile01.nif` names
+  four that did not load (the pile's diffuse, normal and glow map, and the smoke's own
+  texture), and the pile was a flat glowing patch under a white puff. For what has been
+  measured, the original shows a missing texture as white with full alpha, and the
+  material's own colour, alpha and blending still apply; ours does the same:
+  - **a glow map** (slot 2): the whole surface glows by its emissive colour [observed: the
+    original, `p94b_missing_glow_map_9218`, `p94a_missing_glow_map_9218`]. The heated Cosmic
+    Knife (`NVDLC01WeapSpaceAgeKnifeHeated`), whose glow map is in no archive, glows all
+    over in a black room, its surface texture's pattern still showing;
+  - **an effect shape's own texture** (BSShaderNoLightingProperty): a solid patch with hard
+    edges [observed: the original, `p96a_missing_effect_texture_9218`, two blended shapes:
+    the window cover of `dlc05spacewindowcover01.nif` and the rays of Dead Money's
+    fireworks]. An additive one, the laser detonator's (`p94b_missing_glow_map_9218`),
+    agrees, matched to its shape by place and colour only;
+  - **a particle system's texture**: ours is white too [hypothesis: as the effect shapes; a
+    run on the Dead Money fireworks, `p96b_missing_particle_texture_9218`, could not settle
+    it]; observer check
+    [9218-missing-textures](../handoff/observer-checks/9218-missing-textures.md);
+  - **a lit shape's diffuse**: ours is white under the scene's light [hypothesis: as the
+    others] (distant terrain has its own fallback colour, world.md §7).
+  A pile whose textures are all missing is therefore a white, glowing patch in the original
+  too, as far as its material has an emissive colour [hypothesis: from the rules above, not
+  seen]. What helps such a player is finding the textures.
 - **Unlit shapes that are pictures, and cut-out signs** (2026-11-06, #1540).
   [observed: the original and NVForever compared at matching 1280×720
   views, private jobs `ov_strip_n`, `ov_strip_d`, `ui_talk_house`]: House's screen and
@@ -917,6 +941,43 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   changed; every other lit alpha blend, glass and not glass alone, since #5910 (next
   entry). Open: no frame
   was measured against the game's yet.
+
+  **A particle system's squares lie on one another**, and √alpha was fitted for one sheet
+  (#10052). In display values a stack of n layers of one colour comes to colour × (1 − (1 −
+  alpha)^n) + what is behind × (1 − alpha)^n, so a deep stack comes to the colour itself;
+  with √alpha on every layer it comes to colour × √alpha, about a third of the linear
+  colour at alpha 0.1. No factor on the colour alone mends it: in linear light the share of
+  the frame that a layer hides, as seen, also depends on how bright the layer is (a cover
+  of 0.25 reads as 0.20 for display 20 of 255 and as 0.57 for display 100, over a textured
+  ground of display 60).
+
+  So a square of a blended system reads the opaque frame behind it, as an additive shape
+  does, and takes the colour and the alpha with which n such squares in linear light come
+  to what the display-value blend of n squares comes to (`nif_material.wesl`
+  `stacked_blend`, CPU mirror `nif_material::stacked_blend`) [design; no fitted number].
+  Root mean square error against the display-value blend, over the grid above: none for
+  greys with n right, 0.02 or less with n wrong by a factor of two; √alpha comes to 0.22 for
+  32 layers at alpha 0.1. Squares beyond the depth at which less than one display step
+  (1/255) of the frame is left are not counted: with n far too high (REPCONN's rocket smoke
+  was taken for about 700 deep, the emitter's own movement not being in the estimate) that
+  share was lost in 32-bit floats and the smoke drew as solid lumps. With it, 4 layers
+  taken for 400 come within 0.04 (root mean square). The frame read holds opaque surfaces only, so other smoke or
+  water behind the system is not in it. Additive systems and single sheets (mist, smoke
+  wisps) are not touched.
+
+  n is estimated once, as the file is read (`ParticleSystemDef::squares_deep`; its negative
+  is `NifSurface::emissive_rule` z) [design]: 48 particles of evenly spread ages start and
+  move by the file's emitter, gravity and drag, and the share of each square that the
+  others cover, seen from the side, is taken times the number alive (the births of the
+  life in which the emitter gives the most, by its on/off and rate keys, at most what the
+  system holds). Each starts where the sequence that drives the emitter had moved it when
+  the particle was born, so a rocket's smoke is as deep as it lies along the rocket's way.
+  What moves the whole model is not in it (a missile's trail: the limit above holds
+  there), and a system has one depth for all its squares: `repbay.nif`'s `PCloud02` is
+  about 630 deep, as its rocket smokes on for 10 s where it is parked out of sight. The log
+  says it per file: the middle system's depth, the deepest and its name. How much the
+  smoke hides:
+  particles.md §2 "Alpha counted twice".
 - **Alpha blend of lit glass** (#5910, player report: the Prospector Saloon's drinking
   glasses and a "broken pane" read milky). The glasses on the bar are `DrinkingGlass02`
   (`clutter\junk\drinkingglass01.nif`, e.g. 0x00107CBF) [observed: `fnvtool world refs`]:

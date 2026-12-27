@@ -11,7 +11,7 @@
 //!   only when `SHADE_LIGHT` is defined, leaving world/third-person shaders completely
 //!   unchanged.
 
-mod support;
+use crate::support;
 use support::{Compiled, Compiler};
 
 fn count_calls_to(compiled: &Compiled, caller_part: &str, callee_part: &str) -> usize {

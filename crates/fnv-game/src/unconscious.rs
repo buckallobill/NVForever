@@ -216,9 +216,15 @@ impl KnockOut {
 }
 
 impl crate::game::RefExtra {
-    /// Knocked out, or set unconscious by a script.
+    /// Set unconscious (SetUnconscious's flag), or held down by a code mod
+    /// ([`crate::game::Game::set_codemod_hold`]).
+    pub fn set_unconscious(&self) -> bool {
+        self.unconscious || self.codemod_held
+    }
+
+    /// Knocked out, or set unconscious by a script or a code mod.
     pub fn out_cold(&self) -> bool {
-        self.unconscious || self.knocked_out.is_some()
+        self.set_unconscious() || self.knocked_out.is_some()
     }
 
     /// Dead or knocked out (a knockdown too): its body falls, and it is off any furniture
@@ -265,6 +271,14 @@ impl Game<'_> {
                 self.challenge_knockdown(r);
             }
             return false;
+        }
+        // A co-op host tells the guests, whoever pushed it and whether it falls or lies.
+        if let (Some(v), Some(throws)) = (shove.filter(|_| r != FormId::PLAYER_REF), self.throws.as_mut()) {
+            if v == [0.0; 3] {
+                throws.remove(&r);
+            } else {
+                throws.insert(r, v);
+            }
         }
         let old = self.knockout(r);
         let replaces = match old {
@@ -432,6 +446,13 @@ impl Game<'_> {
         std::mem::take(&mut self.knockout_news)
     }
 
+    /// The velocities knockdowns gave actors' bodies since the last call, the newest of each
+    /// (the player's own not). They are kept from now on while there is somebody to tell
+    /// (`keep`: a co-op host with a guest), and never otherwise.
+    pub fn take_throws(&mut self, keep: bool) -> std::collections::BTreeMap<FormId, [f32; 3]> {
+        std::mem::replace(&mut self.throws, keep.then(Default::default)).unwrap_or_default()
+    }
+
     /// The engine saw the knocked-out body come to rest on its back (`up`) or front.
     pub fn set_knocked_side(&mut self, r: FormId, up: bool) {
         if let Some(k) = self.extra.get_mut(&r).and_then(|e| e.knocked_out.as_mut()) {
@@ -535,7 +556,7 @@ impl Game<'_> {
             // the thugs that fake death, SCPT 0x00118A77, push their actor down, set it
             // unconscious and clear it only when hit].
             // A Paralysis effect holds it down whatever laid it down last (#1847).
-            if !rises || self.paralysis_holds(r) || self.extra.get(&r).is_some_and(|e| e.unconscious) {
+            if !rises || self.paralysis_holds(r) || self.extra.get(&r).is_some_and(|e| e.set_unconscious()) {
                 continue;
             }
             if k.cause == Cause::Essential && self.fight_near(r) {

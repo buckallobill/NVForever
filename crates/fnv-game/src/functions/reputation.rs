@@ -277,9 +277,9 @@ pub fn get_reputation_threshold(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Va
 /// 2 for a theft and 30 for a kill (`Kind::Murder`: any kill of its people, self-defence
 /// too). The kill's points are added once for each of the victim's factions that names the
 /// reputation [observed: 30, 60 and 90 for one, two and three, reputation.md §2]; a
-/// theft's once per reputation [hypothesis: not measured]. The theft, that it must be
-/// seen, and that a kill in self-defence counts [hypothesis: observer check
-/// 9672-infamy-for-thefts-and-kills]. The points are added with [`change`], so up to the
+/// theft's once per reputation [hypothesis: not measured]. The theft and that it must be
+/// seen [hypothesis: observer check 9672-infamy-for-thefts-and-kills]. That a kill in
+/// self-defence counts in full [design; the original gave 2 once, reputation.md §2]. The points are added with [`change`], so up to the
 /// scale. Other crimes change no reputation [hypothesis: the same check].
 pub const THEFT_INFAMY: f64 = 2.0;
 pub const MURDER_INFAMY: f64 = 30.0;

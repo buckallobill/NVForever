@@ -48,6 +48,7 @@
 //! `impact0..5.wav` as a dart lands (never the same twice running), `stab.wav` for a clean
 //! stab.
 
+use crate::sim::RefNames as _;
 use fnv_util::words::{tr, tr_str, trf};
 use crate::darts_foes::{self, DartsOpponent};
 use crate::coop_tables::{game, DartsAction, DartsView, DuelView, FilletAction, FilletView, Tables, DARTS_AI};
@@ -1738,7 +1739,7 @@ fn fillet_keys(
                         if let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) {
                             let before = fillet::player_health(&mut rt.game);
                             // A miss that would kill: the table is left first [observed: Tick].
-                            if before <= fillet::DAMAGE as f64 {
+                            if fnv_game::combat::out_of_health(before - f64::from(fillet::DAMAGE)) {
                                 f.leave = true;
                             }
                             let left = fillet::hurt_player(&mut rt.game, fillet::DAMAGE);

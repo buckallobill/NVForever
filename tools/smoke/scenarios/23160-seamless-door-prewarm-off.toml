@@ -3,7 +3,7 @@ name = "seamless-door-prewarm-off"
 source = "#8317 [design] (docs/design/seamless-doors.md §5): disabling prewarm keeps the original seamless path through both crossings"
 note = "Same start as seamless-door-instant. Enter the unseen Prospector Saloon, then use its inside door to return to Goodsprings. A cut may still have to wait for late pipelines on the original path."
 areas = ["activation", "loading"]
-paths = ["engine/nvforever/src/main.rs", "engine/nvforever/src/door*.rs", "engine/nvforever/src/place_layers.rs", "engine/nvforever/src/physical_aerial.rs", "engine/nvforever/src/world.rs", "engine/nvf-play/src/seamless.rs", "engine/nvf-play/src/seamless/**"]
+paths = ["engine/nvf-shader-types/src/lib.rs", "engine/nvforever/src/main.rs", "engine/nvforever/src/door*.rs", "engine/nvforever/src/place_layers.rs", "engine/nvforever/src/physical_aerial.rs", "engine/nvforever/src/world.rs", "engine/nvf-play/src/seamless.rs", "engine/nvf-play/src/seamless/**"]
 env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_START_SETTINGS = "seamless-doors", NVF_PLAY_TEST_WAIT_READY = "1", NVF_PLAY_TEST_ACTIVATE = "1,7", NVF_PLAY_TEST_FACE = "6:0010618E", NVF_DOOR_PREWARM = "0" }
 args = ["--play", "--pos=-67766,3498,8500", "--heading", "0", "--pitch", "0", "--hour", "12", "--no-voice", "--no-messages", "--no-npc-packages"]
 run_seconds = 14

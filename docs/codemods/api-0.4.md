@@ -36,6 +36,15 @@ checks.
 | `vfx.draw` / `render.material` / `assets.preload` *(0.2+/0.3+/0.3.1+)* | `vfx-render-v04` | Static prop batches, local reflection probes, GPU texture capability queries |
 | `anim.rig` / `combat.vats` *(0.3+/0.4)* | `anim-ik-v04` | `NavGraph` rig locomotion and joint-bound physics/VATS hit proxies |
 | `dialogue.scene` | `dialogue-v04` | Authored modal dialogue scenes (list/wheel choices, optional voice lip-sync) |
+| `game.read` *(0.1+)* | `forms-v04` | Apparel stats of an ARMO form in one call |
+| `content.define` *(0.2+)* | `content-v04` | A registered perk's picture, requirements and "only in co-op" |
+| `game.write` / `game.read` *(0.1+)* | `coop-revive-v04` | The item a co-op revive uses; who is down |
+| `input.bind` *(0.2+)* | `second-action-v04` | A second action on an object, beside its own |
+| `game.read` *(0.1+)* | `world-read-v04` | References near a reference; what a script names |
+| none | `lang-v04` | The mod's own words in the player's language |
+| `content.define` *(0.2+)* | `split-premades-v04` | Premade characters for split screen's player 2 |
+| `game.write` *(0.1+)* | `actor-control-v04` | Knock an actor down and hold it down, the player included |
+| `ui.overlay` *(0.2+)* | `screen-v04` | The screen's size in logical pixels |
 | `events` *(0.1+)* | `events-v04` | Subscribe to `0.4` events (`on-event-v04`) |
 
 ### Character motion tier capabilities (`api = "0.4"`, Wasm-only)
@@ -108,6 +117,15 @@ permissions = ["events", "audio.radio"]
 | `vfx-render-v04` | `nvf.vfx_render_v04` | `v04::vfx_render_v04` |
 | `anim-ik-v04` | `nvf.anim_ik_v04` | `v04::anim_ik_v04` |
 | `dialogue-v04` | `nvf.dialogue_v04` | `v04::dialogue_v04` |
+| `forms-v04` | `nvf.forms_v04` | `v04::forms_v04` |
+| `content-v04` | `nvf.content_v04` | `v04::content_v04` |
+| `coop-revive-v04` | `nvf.coop_revive_v04` | `v04::coop_revive_v04` |
+| `second-action-v04` | `nvf.second_action_v04` | `v04::second_action_v04` |
+| `world-read-v04` | `nvf.world_read_v04` | `v04::world_read_v04` |
+| `lang-v04` | `nvf.lang_v04` | `v04::lang_v04` |
+| `split-premades-v04` | `nvf.split_premades_v04` | `v04::split_premades_v04` |
+| `actor-control-v04` | `nvf.actor_control_v04` | `v04::actor_control_v04` |
+| `screen-v04` | `nvf.screen_v04` | `v04::screen_v04` |
 | `events-v04` | `nvf.events_v04` | `v04::events_v04` |
 
 API `0.4` adds the `on_event_v04(event)` Luau callback (`CodeModV04::on_event_v04`
@@ -245,3 +263,170 @@ are Wasm-only.
   `close-dialogue-scene`.
 - Subscribe to `events-v04::dialogue-choice` and `dialogue-closed`. Modal input
   leases always release cleanly on close, `Esc`, interrupt, or mod unload.
+
+### 11. Apparel stats (`forms-v04`, `game.read`)
+- `apparel(form)` answers for an ARMO form: `damage-threshold`,
+  `damage-resistance` (percent), `slots`, `full-condition` (item health in full
+  repair) and `bonuses`. The figures are the ones the game uses now, so a change
+  that a script made to the form this session shows.
+- Each entry of `bonuses` is one actor value that the piece's enchantment holds
+  changed while it is worn: `actor-value` (a name that `actors.get-av` takes),
+  `magnitude` (negative for a detrimental effect) and `conditional` (the effect
+  has conditions and holds only while they pass). An actor value can come more
+  than once. Effects that restore, damage or run a script are left out.
+- An unknown form answers `not-found`, a form that is no armour `wrong-type`.
+- In Luau, `slots` is a list of names such as `"upper-body"`:
+
+```lua
+local coat, err = nvf.forms_v04.apparel(forms.by_editor_id("MyCoat"))
+if coat then
+    for _, bonus in coat.bonuses do
+        log.info(bonus.actor_value .. " " .. bonus.magnitude)
+    end
+end
+```
+
+### 12. `forms` and `ui` calls new to Luau
+A Luau mod with `api = "0.4"` also has the rest of the `0.1` calls that show a
+form or drive a menu. Wasm mods have had them since `0.1`; older `api` values
+keep their tables as they were. Like the other functions of these two tables,
+they raise an error instead of returning one.
+
+| Luau | Permission | Answer |
+| --- | --- | --- |
+| `forms.name(id)` | `game.read` | The displayed name, or `nil` |
+| `forms.editor_id(id)` | `game.read` | The editor ID, or `nil` |
+| `forms.form_type(id)` | `game.read` | The record type, such as `"ARMO"`; raises for an unknown form |
+| `ui.show_message_box(text, buttons)` | `ui` | The box's id |
+| `ui.set_text(path, value)` | `ui` | |
+| `ui.set_float(path, value)` | `ui` | |
+| `ui.get_float(path)` | `ui` | The number |
+
+`ui.show_message_box` takes `1..=8` buttons (`<= 256` B each, text `<= 4096` B)
+and returns at once. The press comes to `on_event` as `"message-box-answer"`
+with `id` and `answer`, the button counted from 0. It goes only to the mod that
+opened the box and needs no subscription; subscribing to it is an error. Tile
+paths are those of the menu XML, such as `"HUDMainMenu/MyPanel/x"`.
+
+
+### 13. A perk with a picture, requirements and "only in co-op" (`content-v04`, `content.define`)
+- `define-perk-v04(spec, extras)` registers a perk as `content.define-perk` does
+  (same key, form id, quota and save behaviour) and adds what a PERK record has
+  beside its name: `icon`, a `.dds` from the game's files given as a path under
+  `textures\`; `requirements`, up to `8` rows of "the player's permanent actor value
+  `actor-value` is at least `at-least`" (the game's actor value codes, `0` to `72`;
+  `at-least` from `0` to `1000`), all of which must hold; and `coop-only`, which keeps
+  the perk off the level-up list outside a co-op game.
+- With `clone-from`, the extras' requirements replace the source perk's (an empty
+  list means none), and no `icon` keeps the source's picture.
+- Luau: `nvf.content_v04.define_perk({ key = "medic", name = "Medic", min_level = 2,
+  icon = "interface\\icons\\...\\medic.dds",
+  requirements = { { actor_value = 5, at_least = 6 } }, coop_only = true })`.
+- The engine treats the perk as any PERK: the level-up list shows it with its
+  requirement line, the Pip-Boy lists it once taken with its picture, and the perk
+  functions read it. It has no effects of its own (entry points) yet.
+
+### 14. Co-op revives (`coop-revive-v04`, `game.write` / `game.read`, `events`)
+The revive is the engine's: a downed player is revived with a Stimpak, and that works
+with no mod at all. A mod can do two things around it.
+- `set-revive-item(item)` (`game.write`): this player's revives use `item` instead of
+  a Stimpak; `none` takes the claim back. The engine checks it each time it picks an
+  item: an ingestible the player carries, else its own choice stands. One claim per
+  mod; the last mod in load order with a claim wins; it goes when the mod unloads.
+- `downed-peers()` (`game.read`): the co-op players down now (`coop-net` peer ids).
+- Events: `subscribe(kind)` (`events`), then your `on-coop-revive-event(e)` export is
+  called, as is every other subscribed mod's: `player-downed` and `player-up`
+  (`peer-id`), `revive-given` (`target-peer`, `item`: on the reviver's game, once the
+  downed player's game took the revive and the item was used), `revived` (`by-peer`: on
+  the revived player's game as it gets up). They are not `events-v04` kinds.
+- To act on the revived player (for example to cure something), send that player's
+  copy of your mod a `coop-net` message from `revive-given`, and have it act only on a
+  message from the peer its own `revived` just named.
+- Luau: `nvf.coop_revive_v04.set_revive_item(form_id_or_nil)`,
+  `nvf.coop_revive_v04.downed_peers()`, `nvf.coop_revive_v04.subscribe("revived")` and a
+  global `function on_coop_revive_event(e)` (`e.kind` is `"player_downed"`,
+  `"player_up"`, `"revive_given"` or `"revived"`).
+
+### 15. A second action on an object (`second-action-v04`, `input.bind`)
+- `set-second-action(target, word, activate-word)`: while `target` is under the
+  crosshair the prompt shows the object's own action and a second one, `word`, on the
+  Ready Item control as the player bound it. `activate-word`, when given, is what the
+  prompt calls the object's own action meanwhile. Activate still does what it did.
+- One claim per mod, for one reference: claim the reference under the crosshair from
+  `events-v02` `crosshair-target`, and `clear-second-action()` when it no longer
+  applies. Words are 1 to 48 bytes on one line.
+- A press of Ready Item on the claimed reference calls your optional export
+  `on-second-action(target)`; that press does not draw, reload or holster the weapon.
+  Nothing is sent while a script holds the player's movement, and where the object has
+  no prompt of its own (a hostile actor) the press is the weapon's as ever.
+- Luau: `nvf.second_action_v04.set(ref, "Light fire", "Craft")`,
+  `nvf.second_action_v04.clear()`, and a global `function on_second_action(target)`.
+
+### 16. Two reads of the world (`world-read-v04`, `game.read`)
+- `refs-near(of, radius, form-types, max-count)`: the enabled, not deleted references
+  in `of`'s cell within `radius` of it (at most 4096), placed or created, nearest first,
+  at most 256. Unlike `spatial-query.refs-in-radius` it also finds references with no
+  physics body, such as a placed light. `form-types` are record types (`"LIGH"`,
+  `"MSTT"`); empty means any.
+- `script-forms(base)`: the forms the base's script names, at most 256; empty when it
+  has no script.
+- Luau: `nvf.world_read_v04.refs_near(ref, 150, { "LIGH", "MSTT" }, 16)`,
+  `nvf.world_read_v04.script_forms(base)`.
+
+### 17. Your mod's words in the player's language (`lang-v04`, no permission)
+- Put one file per language in the package: `assets/lang/<id>.toml`, with the ids of
+  NVForever's own `lang/` files (`de`, `es`, `fr`, `it`, `ko`, `pt-br`, `ru`, `zh`):
+  ```toml
+  name = "Deutsch"
+  [words]
+  "Light fire" = "Feuer anzünden"
+  ```
+  The English text is the key, so write your mod in English and it shows English
+  wherever a line or a language is missing. A file is at most 256 KiB and 4096 lines.
+- `translate(text)` gives the line for the chosen language, else `text`.
+  `language()` gives the language's id (`"en"` for English).
+- The language is the one chosen when the game session starts.
+- Luau: `nvf.lang_v04.translate("Light fire")`, `nvf.lang_v04.language()`.
+
+### 18. Premade characters for split screen (`split-premades-v04`, `content.define`)
+- `register-premade(spec)`: offer a ready-made character to player 2 of a split-screen
+  game, beside the engine's four and player 1's current character. One with the name of
+  one of the four (`Ranger`, `Bruiser`, `Talker`, `Scout`, in any case) stands in its place.
+- `spec`: `name` (letters, digits, spaces and hyphens, at most 24 bytes: it is part of a
+  save's file name), `special` (seven values of 1 to 10 that add up to 40, Strength to
+  Luck), `tags` (three different skills by actor value code, not Big Guns),
+  `trait-editor-id` (one trait's perk by Editor ID, or none; a perk that is no trait is
+  left out). `Current character` is taken.
+- At most 8 a session, all mods together; the same name again replaces the first; they go
+  with the mod. A ninth is not taken: the call still answers as if it were, and the log
+  says so.
+- What a premade starts with and where is the engine's and follows the game's own
+  opening: level 1, the kit a new character leaves Doc Mitchell's house with for its
+  tags, outside that house with the opening done.
+- Luau: `nvf.split_premades_v04.register({ name = "Medic", special = { 5, 7, 5, 4, 5,
+  8, 6 }, tags = { 41, 43, 45 }, trait = "TriggerDiscipline" })`.
+
+### 19. Laying an actor down (`actor-control-v04`, `game.write`)
+- `knock-down(actor, shove)`: knock an actor down as an explosion does, its body thrown
+  with `shove` (game units a second, at most 2000 on each axis). The player (`0x14`) too,
+  which `physics-movement.set-ragdoll` refuses. It answers false when the actor cannot be
+  knocked down now (dead, seated, in a conversation, or made so it never is). The actor
+  gets up by itself.
+- `set-held-down(actor, held)`: hold a lying actor down, as the game's SetUnconscious
+  does, or let it get up. It takes effect within a frame. Held, it stays down until you
+  call it with false or your mod unloads, unless another mod holds it too. The game's own
+  SetUnconscious is kept apart: it neither ends your hold nor is undone by it, and the
+  actor lies while either says so. No save keeps the hold: after a load, hold it again. A
+  mod holds at most 32 actors; one more is not held, the call still answers as if it were,
+  and the log says so.
+- In co-op these calls act on this game only. On a guest, `knock-down` on one of the
+  host's NPCs answers true, but the host's state gets it up again a few frames later.
+- Luau: `nvf.actor_control_v04.knock_down(0x14, { x = 0, y = -120, z = 60 })`,
+  `nvf.actor_control_v04.set_held_down(0x14, true)`.
+
+### 20. The screen's size (`screen-v04`, `ui.overlay`)
+- `size()`: the width and height of the screen in logical pixels, or nothing before the
+  game has a window. `render-ext`'s lines and circles take their positions as fractions
+  of the screen but their widths and radii in logical pixels; with the size you can
+  convert between the two, for example to place a dot at a given distance inside a circle.
+- Luau: `local s = nvf.screen_v04.size()` then `s.width`, `s.height`.

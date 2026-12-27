@@ -183,6 +183,8 @@ pub struct Mines {
     /// The host's: each guest's stand-in with what its character brings.
     pub coop_skills: HashMap<FormId, CoopSkills>,
     rules: MineRules,
+    /// The [`Combat::settings_revision`] `rules` were read at.
+    rules_at: Option<u64>,
     /// Mines whose fuse burns.
     burning: HashMap<FormId, Burning>,
     /// The live mines of the loaded cells at the last frame, where they lay.
@@ -426,11 +428,14 @@ pub(crate) fn tick(
     let m = &mut *mines;
     // A co-op guest's game only draws the host's mines (module notes).
     let guest = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.coop_guest);
+    if m.rules_at != Some(c.settings_revision) {
+        m.rules = MineRules::from_forms(&c.forms);
+        m.rules_at = Some(c.settings_revision);
+    }
     if m.kinds.is_none() {
         let kinds: HashSet<FormId> = c.forms.projectiles.iter().filter(|(_, p)| is_mine(p)).map(|(&id, _)| id).collect();
         m.placed = sim.refs.refs.values().filter(|r| &r.sig == b"PGRE" && kinds.contains(&r.base)).map(|r| r.id).collect();
         m.items = c.forms.weapons.iter().filter(|(_, w)| w.projectile.is_some_and(|p| kinds.contains(&p))).map(|(&id, _)| id).collect();
-        m.rules = MineRules::from_forms(&c.forms);
         info!("mines: {} mine projectile(s), {} placed mine(s)", kinds.len(), m.placed.len());
         m.kinds = Some(kinds);
     }

@@ -884,7 +884,11 @@ fn fixture() -> Fixture {
 }
 
 fn fixture_bytes(bytes: &[u8]) -> Fixture {
-    let plugins = vec![Plugin::parse(bytes, "Talk.esm".into()).unwrap()];
+    fixture_plugins(&[(bytes, "Talk.esm")])
+}
+
+fn fixture_plugins(plugins: &[(&[u8], &str)]) -> Fixture {
+    let plugins: Vec<Plugin> = plugins.iter().map(|(bytes, name)| Plugin::parse(bytes, (*name).into()).unwrap()).collect();
     let lo = LoadOrder::new(&plugins).unwrap();
     let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
@@ -1050,13 +1054,14 @@ fn a_topic_chosen_says_its_first_line_even_when_that_line_is_a_follow_up_elsewhe
 }
 
 #[test]
-fn the_higher_priority_quest_wins_and_equal_priorities_keep_the_stored_order() {
+fn the_higher_priority_quest_wins_and_a_topic_without_a_quest_list_keeps_the_stored_order() {
     let f = fixture();
     let mut g = game(&f);
     // Both A_FIRST (QA, 50) and A_HIGH (QHi, 80, stored later) qualify.
     set_global(&mut g, G_GATE, 5.0);
     assert_eq!(g.start_dialogue(actor(), None), Ok(FormId(A_HIGH)));
-    // QA and QEq have the same priority: QA's line is stored first.
+    // QA and QEq have the same priority and the topic lists no quest: QA's line is
+    // stored first.
     let mut h = game(&f);
     h.said.insert((actor(), FormId(A_FIRST)));
     assert_eq!(h.start_dialogue(actor(), None), Ok(FormId(A_LATER)));
@@ -1661,14 +1666,14 @@ fn own_lines(f: &Fixture, topic: FormId, lines: &[FormId]) -> Vec<FormId> {
 
 /// Info Index belongs to the listing quest, not the entire topic
 /// (see docs/spec-notes/dialogue.md §1.2). [design] Each shared line goes in among its
-/// listing quest's own lines; the own lines keep their stored order, so equal priorities
-/// try them as `lines_by_priority` does, and the Random pools follow that order as in a
-/// topic without shared lines (`GameData::lines_tried`).
+/// listing quest's own lines, which keep their stored order; the lines are then tried
+/// quest by quest as the topic lists them, and the Random pools follow that order as in
+/// a topic without shared lines (`GameData::lines_tried`, dialogue.md §4).
 #[test]
 fn shared_indices_place_lines_among_their_quests_own_lines_in_stored_order() {
     let line = |id, quest, flags| L {
         id, quest, flags, responses: vec![(1, "A synthetic line", 0)],
-        conds: if quest == QA { vec![gate(EQ, 0.0)] } else { vec![] }, ..L::default()
+        conds: if quest == QEQ { vec![gate(EQ, 0.0)] } else { vec![] }, ..L::default()
     };
     let listing = topic_sharing(
         0xB80, "SharedOrder", "Listing", topic_type::TOPIC, 0, 50.0,
@@ -1682,13 +1687,13 @@ fn shared_indices_place_lines_among_their_quests_own_lines_in_stored_order() {
     let topic = FormId(0xB80);
     // QA's list is B90, B94, B96, B92 and QEQ's B91, B95, B97, B93: each quest's shared
     // lines go just before its second own line.
-    let expected = [0xB90, 0xB91, 0xB94, 0xB96, 0xB92, 0xB95, 0xB97, 0xB93].map(FormId);
-    assert_eq!(f.data.shared_lines[&topic], expected);
-    assert_eq!(f.data.lines_tried(topic), expected);
+    assert_eq!(f.data.shared_lines[&topic], [0xB90, 0xB91, 0xB94, 0xB96, 0xB92, 0xB95, 0xB97, 0xB93].map(FormId));
+    // The topic lists QEQ first.
+    assert_eq!(f.data.lines_tried(topic), [0xB91, 0xB95, 0xB97, 0xB93, 0xB90, 0xB94, 0xB96, 0xB92].map(FormId));
     assert_eq!(own_lines(&f, topic, &f.data.lines_tried(topic)), f.data.lines_by_priority(topic));
     assert_eq!(f.data.topic_defs[&topic].quests, [FormId(QEQ), FormId(QA)]);
-    // The first pool runs B90, B91, B94 (Random End); QA's lines need the gate at 0.
-    for (gate_value, pool) in [(0.0, &[0xB90, 0xB91, 0xB94][..]), (1.0, &[0xB91][..])] {
+    // Each quest's first pool ends at its Random End line; QEQ's lines need the gate at 0.
+    for (gate_value, pool) in [(0.0, &[0xB91, 0xB95][..]), (1.0, &[0xB90, 0xB94][..])] {
         let mut seen = std::collections::BTreeSet::new();
         for seed in 0..64 {
             let mut g = game_seeded(&f, seed);
@@ -1703,11 +1708,12 @@ fn shared_indices_place_lines_among_their_quests_own_lines_in_stored_order() {
     }
 }
 
-/// [design] Own lines of two equal-priority quests stored interleaved (A1, B1, A2) keep
-/// that order when one of the quests also lists a shared line: the shared line goes in
-/// before B1, the quest's first own line, and A2 stays after B1 (dialogue.md §1.2, §4).
+/// [design] Own lines of two equal-priority quests stored interleaved (A1, B1, A2) when
+/// one of the quests also lists a shared line: the shared line goes in before B1, the
+/// quest's first own line. The list names only B's quest, so its lines are tried first
+/// (dialogue.md §1.2, §4).
 #[test]
-fn a_shared_line_leaves_interleaved_own_lines_in_stored_order() {
+fn a_shared_line_goes_among_interleaved_own_lines_and_the_listed_quest_first() {
     let listing = topic_sharing(
         0xB80, "SharedOrder", "Listing", topic_type::TOPIC, 0, 50.0,
         &[(QEQ, 0xB94, 0)],
@@ -1717,7 +1723,8 @@ fn a_shared_line_leaves_interleaved_own_lines_in_stored_order() {
     let topic = FormId(0xB80);
     let tried = f.data.lines_tried(topic);
     assert_eq!(own_lines(&f, topic, &tried), f.data.lines_by_priority(topic));
-    assert_eq!(tried, [0xB90, 0xB94, 0xB91, 0xB92].map(FormId));
+    assert_eq!(f.data.shared_lines[&topic], [0xB90, 0xB94, 0xB91, 0xB92].map(FormId));
+    assert_eq!(tried, [0xB94, 0xB91, 0xB90, 0xB92].map(FormId));
 }
 
 #[test]
@@ -1755,7 +1762,7 @@ fn a_shared_line_is_placed_by_listing_quest_but_keeps_its_own_priority_and_gate(
     let topic = FormId(0xB80);
     // QA's list is B90, B94, B95, B92: both shared lines go just before B92.
     assert_eq!(f.data.shared_lines[&topic], [0xB90, 0xB91, 0xB94, 0xB95, 0xB92].map(FormId));
-    assert_eq!(f.data.lines_tried(topic), [0xB95, 0xB94, 0xB90, 0xB91, 0xB92].map(FormId));
+    assert_eq!(f.data.lines_tried(topic), [0xB95, 0xB94, 0xB90, 0xB92, 0xB91].map(FormId));
     assert_eq!(own_lines(&f, topic, &f.data.lines_tried(topic)), f.data.lines_by_priority(topic));
     assert_eq!(f.data.infos[&FormId(0xB94)].quest, Some(FormId(QHI)));
     assert_eq!(f.data.infos[&FormId(0xB94)].topic, Some(FormId(0xB81)));
@@ -1804,8 +1811,76 @@ fn malformed_shared_entries_keep_their_fallbacks() {
             assert_eq!(defs[2].index, None);
             vec![0xB90, 0xB94, 0xB95, 0xB96, 0xB97, 0xB91, 0xB99]
         };
-        assert_eq!(f.data.lines_tried(FormId(0xB80)), expected.into_iter().map(FormId).collect::<Vec<_>>());
+        assert_eq!(f.data.shared_lines[&FormId(0xB80)], expected.into_iter().map(FormId).collect::<Vec<_>>());
     }
+}
+
+/// A topic (0xB80) with a quest list of its own, under the lines given as (line, quest).
+fn listing_topic(quests: &[u32], lines: &[(u32, u32)]) -> Vec<u8> {
+    let mut s = vec![sub(b"EDID", z("Listed"))];
+    s.extend(quests.iter().map(|q| sub(b"QSTI", u32b(*q))));
+    s.extend([sub(b"FULL", z("Listed")), sub(b"PNAM", f32b(50.0)), sub(b"DATA", vec![topic_type::TOPIC, 0])]);
+    let lines: Vec<u8> = lines.iter().flat_map(|&(id, quest)| info(L { id, quest, responses: vec![(1, "A synthetic line", 0)], ..L::default() })).collect();
+    [record(b"DIAL", 0, 0xB80, &s), group(0xB80u32.to_le_bytes(), 7, &lines)].concat()
+}
+
+fn tried(quests: &[u32], lines: &[(u32, u32)]) -> (Vec<u32>, Fixture) {
+    let f = fixture_bytes(&[plugin_bytes(), top(b"DIAL", &listing_topic(quests, lines))].concat());
+    (f.data.lines_tried(FormId(0xB80)).iter().map(|i| i.0).collect(), f)
+}
+
+/// Between quests of equal priority the one the topic lists first speaks, whatever the
+/// stored order of the lines; one quest's own lines stay as stored [observed: observer
+/// check 248, #3061, #3199; dialogue.md §4 rule 2].
+#[test]
+fn between_quests_of_equal_priority_the_topics_quest_list_decides() {
+    let lines = [(0xB90, QA), (0xB91, QEQ), (0xB92, QA), (0xB93, QEQ)];
+    let (order, f) = tried(&[QEQ, QA], &lines);
+    assert_eq!(order, [0xB91, 0xB93, 0xB90, 0xB92]);
+    // In play too, and the losing quest's line once the other quest is stopped.
+    let mut g = game(&f);
+    let say = |g: &mut Game| g.select_line(actor(), Some(FormId::PLAYER_REF), FormId(0xB80));
+    assert_eq!(say(&mut g), Some(FormId(0xB91)));
+    g.stop_quest(FormId(QEQ));
+    assert_eq!(say(&mut g), Some(FormId(0xB90)));
+    // Listed the other way round; a quest listed twice has its first place.
+    assert_eq!(tried(&[QA, QEQ], &lines).0, [0xB90, 0xB92, 0xB91, 0xB93]);
+    assert_eq!(tried(&[QEQ, QA, QEQ], &lines).0, [0xB91, 0xB93, 0xB90, 0xB92]);
+}
+
+/// The list does not touch priority: the higher one goes first, listed last or not.
+#[test]
+fn the_quest_list_never_beats_quest_priority() {
+    let lines = [(0xB90, QA), (0xB91, QEQ), (0xB92, QHI)];
+    assert_eq!(tried(&[QEQ, QA, QHI], &lines).0, [0xB92, 0xB91, 0xB90]);
+    assert_eq!(tried(&[QEQ, QA], &lines).0, [0xB92, 0xB91, 0xB90]);
+}
+
+/// [design] A quest the list leaves out goes after the listed ones of its priority, and
+/// several left out keep the stored order among themselves.
+#[test]
+fn a_quest_missing_from_the_list_goes_last_in_its_priority() {
+    let lines = [(0xB90, QA), (0xB91, QREP), (0xB92, QEQ), (0xB93, QA)];
+    assert_eq!(tried(&[QEQ], &lines).0, [0xB92, 0xB90, 0xB91, 0xB93]);
+    assert_eq!(tried(&[], &lines).0, [0xB90, 0xB91, 0xB92, 0xB93]);
+}
+
+/// Two add-ons change the topic of a master, each listing the master's quests and its
+/// own: the last one's list decides [hypothesis], and the quest only the other add-on
+/// lists comes after it [design] (dialogue.md §4).
+#[test]
+fn the_last_plugins_list_decides_and_quests_only_others_list_follow() {
+    // An add-on's own forms are 01xxxxxx in its file, 02xxxxxx in the game for the second.
+    let addon = |list: &[u32], line: u32, own: u32| {
+        let hedr = [f32b(1.34), u32b(0), u32b(0x800)].concat();
+        let header = record(b"TES4", 1, 0, &[sub(b"HEDR", hedr), sub(b"MAST", z("Talk.esm")), sub(b"DATA", vec![0; 8])]);
+        [header, top(b"QUST", &quest(own, "QAddon", true, 50)), top(b"DIAL", &listing_topic(list, &[(line, own)]))].concat()
+    };
+    let base = [plugin_bytes(), top(b"DIAL", &listing_topic(&[QEQ, QA], &[(0xB90, QA), (0xB91, QEQ)]))].concat();
+    let (first, second) = (addon(&[0x0100_0900, QEQ, QA], 0x0100_0B90, 0x0100_0900), addon(&[QA, 0x0100_0900, QEQ], 0x0100_0B90, 0x0100_0900));
+    let f = fixture_plugins(&[(&base, "Talk.esm"), (&first, "One.esm"), (&second, "Two.esm")]);
+    assert_eq!(f.data.topic_defs[&FormId(0xB80)].quests, [QA, 0x0200_0900, QEQ].map(FormId), "the winning record's own list");
+    assert_eq!(f.data.lines_tried(FormId(0xB80)), [0xB90, 0x0200_0B90, 0xB91, 0x0100_0B90].map(FormId));
 }
 
 #[test]

@@ -16,6 +16,12 @@ const BROWSER: &str = ".codemod-browser";
 const OFF: &str = "sources-off.json";
 /// Each source's last catalog, one file per source, under `BROWSER` [design].
 const CATALOGS: &str = "catalogs";
+/// Each source's last `codemods-extras.json`, one file per source, under `BROWSER` [design].
+const EXTRAS_DIR: &str = "extras";
+/// Content-addressed picture cache (`<sha256>.img`), under `BROWSER` [design].
+const PICTURES_DIR: &str = "pictures";
+const MAX_PICTURE_CACHE_FILES: usize = 256;
+const MAX_PICTURE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 /// The most a saved catalog's file may hold: the index (at most `MAX_METADATA`) and its date, the
 /// index written as a JSON string. Valid JSON at most doubles when escaped (`"`, `\` and line
 /// breaks become two bytes; anything else stays as it is, a raw control character being invalid),
@@ -81,6 +87,7 @@ pub(super) fn remove_repo(home: &EngineHome, repo: &Repo) -> Result<(), String> 
     })?;
     // What was kept for it is of no use now; a leftover is harmless, so a failure is not one.
     let _ = fs::remove_file(saved_path(home, repo));
+    let _ = fs::remove_file(extras_path(home, repo));
     if sources_off(home).is_ok_and(|off| off.iter().any(|r| r.matches(repo))) {
         let _ = write_off(home, &guard, &[], |off| off.retain(|r| !r.matches(repo)));
     }
@@ -158,6 +165,169 @@ fn saved_path(home: &EngineHome, repo: &Repo) -> PathBuf {
     // Repository names hold only letters, digits and `._-`, so `~` cannot be part of one.
     let name = repo.0.to_ascii_lowercase().replace('/', "~");
     home.root.join(BROWSER).join(CATALOGS).join(format!("{name}.json"))
+}
+
+fn extras_path(home: &EngineHome, repo: &Repo) -> PathBuf {
+    let name = repo.0.to_ascii_lowercase().replace('/', "~");
+    home.root.join(BROWSER).join(EXTRAS_DIR).join(format!("{name}.json"))
+}
+
+pub(super) fn save_extras(home: &EngineHome, repo: &Repo, bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() as u64 > MAX_METADATA {
+        return Err("Code-mod extras exceed their size limit.".into());
+    }
+    make_dir(&home.root.join(BROWSER)).map_err(string)?;
+    make_dir(&home.root.join(BROWSER).join(EXTRAS_DIR)).map_err(string)?;
+    write_atomic(&extras_path(home, repo), bytes).map_err(string)
+}
+
+pub(super) fn read_saved_extras(home: &EngineHome, repo: &Repo) -> Option<Vec<u8>> {
+    read_local(&extras_path(home, repo), MAX_METADATA).ok().flatten()
+}
+
+pub(super) fn remove_extras(home: &EngineHome, repo: &Repo) {
+    let _ = fs::remove_file(extras_path(home, repo));
+}
+
+fn picture_path(home: &EngineHome, sha256: &str) -> Option<PathBuf> {
+    if !valid_hash(sha256) {
+        return None;
+    }
+    Some(
+        home.root
+            .join(BROWSER)
+            .join(PICTURES_DIR)
+            .join(format!("{sha256}.img")),
+    )
+}
+
+/// Reads a cached picture from `.codemod-browser/pictures/<sha256>.img` and verifies its exact
+/// byte length and SHA-256; removes corrupt or mismatched files on sight [design].
+pub(super) fn read_cached_picture(
+    home: &EngineHome,
+    sha256: &str,
+    size_bytes: u64,
+) -> Option<Vec<u8>> {
+    let path = picture_path(home, sha256)?;
+    match read_local(&path, MAX_PICTURE) {
+        Ok(Some(bytes)) => {
+            if bytes.len() as u64 == size_bytes && sha256_hex(&bytes) == sha256 {
+                Some(bytes)
+            } else {
+                let _ = fs::remove_file(&path);
+                None
+            }
+        }
+        Ok(None) => None,
+        Err(_) => {
+            let _ = fs::remove_file(&path);
+            None
+        }
+    }
+}
+
+/// Writes verified picture bytes to `.codemod-browser/pictures/<sha256>.img` and enforces the
+/// file-count and total-byte budget. All disk errors are non-fatal [design].
+pub(super) fn write_cached_picture(home: &EngineHome, sha256: &str, bytes: &[u8]) {
+    let Some(path) = picture_path(home, sha256) else {
+        return;
+    };
+    if !(1..=MAX_PICTURE).contains(&(bytes.len() as u64)) {
+        return;
+    }
+    if read_cached_picture(home, sha256, bytes.len() as u64).is_some() {
+        return;
+    }
+    let browser = home.root.join(BROWSER);
+    let dir = browser.join(PICTURES_DIR);
+    if make_dir(&browser).is_err() || make_dir(&dir).is_err() {
+        return;
+    }
+    if write_atomic(&path, bytes).is_err() {
+        return;
+    }
+    prune_picture_cache(&dir, MAX_PICTURE_CACHE_FILES, MAX_PICTURE_CACHE_BYTES);
+}
+
+fn prune_picture_cache(dir: &Path, max_files: usize, max_bytes: u64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".img") else {
+            continue;
+        };
+        if !valid_hash(stem) {
+            continue;
+        }
+        let Ok(Some(meta)) = metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let len = meta.len();
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        total_bytes = total_bytes.saturating_add(len);
+        files.push((path, len, modified));
+    }
+    if files.len() <= max_files && total_bytes <= max_bytes {
+        return;
+    }
+    files.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+    let mut remaining = files.len();
+    for (path, len, _) in files {
+        if remaining <= max_files && total_bytes <= max_bytes {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            remaining -= 1;
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
+}
+
+/// Removes stale `.codemod-*.tmp` files older than 10 minutes from `.codemod-browser/pictures`
+/// without creating the directory when it does not exist [design].
+pub(super) fn sweep_stale_picture_tmps(home: &EngineHome) {
+    let dir = home.root.join(BROWSER).join(PICTURES_DIR);
+    if !directory_exists(&dir).unwrap_or(false) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    let cutoff = std::time::Duration::from_secs(600);
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with(".codemod-") || !name.ends_with(".tmp") {
+            continue;
+        }
+        let Ok(Some(meta)) = metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age > cutoff)
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 /// Keep `index`, a catalog this fetch read, with the day it was read; replaces the earlier copy whole.

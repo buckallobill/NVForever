@@ -1,0 +1,16 @@
+[package]
+name = "nvf-tool-kit"
+description = "NVForever: egui toolkit for live in-game developer tools (extracted from nvf-play)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+bevy.workspace = true
+bevy_egui.workspace = true
+fnv-util.workspace = true
+nvf-play.workspace = true
+
+[dev-dependencies]
+nvf-play = { path = "../nvf-play", features = ["test-support"] }

@@ -193,7 +193,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
                 2.0
             } else if e.and_then(|e| e.knocked_out.as_ref()).is_some_and(|k| matches!(k.cause, fnv_game::unconscious::Cause::Essential)) {
                 6.0
-            } else if e.is_some_and(|e| e.unconscious || e.knocked_out.is_some()) {
+            } else if e.is_some_and(|e| e.out_cold()) {
                 3.0
             } else if e.is_some_and(|e| e.restrained) {
                 5.0

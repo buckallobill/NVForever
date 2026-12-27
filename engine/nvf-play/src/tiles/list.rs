@@ -451,6 +451,47 @@ pub fn marker_grab_on(ui: &Ui, menu: TileId, owner: TileId, bar: TileId, pointer
     Some(Drag { menu, list: owner, bar, top: placed.top - num(ui, marker, "y"), grab: pointer_y - placed.top })
 }
 
+/// A press beside a scrollbar's marker, within the bar's own width, is a press on the marker:
+/// added to `report`'s clicks as the pointer's (#10129). The marker's picture is 6 units wide in a
+/// bar of 32 (`crate::menu::look`), about 4 pixels at 1280x720 and fewer on the Pip-Boy's screen,
+/// and the page areas stand above and below it only, so a press a few pixels off it did nothing
+/// [design: the hand-built Pip-Boy list's bar takes the marker by its whole width too,
+/// `crate::pipboy::scrollbar`]. A press on anything else, but what the bar stands in, stays that.
+pub(super) fn press_beside_marker(ui: &Ui, menus: &[TileId], input: &fnv_ui::input::Input, report: &mut fnv_ui::input::Report) {
+    use fnv_ui::input::{By, Click};
+    let Some(at) = input.at.filter(|_| input.press) else { return };
+    let hit = report.clicks.iter().rev().find(|c| matches!(c.by, By::Pointer)).map(|c| c.tile);
+    let Some(marker) = menus.iter().rev().find_map(|&m| marker_beside(ui, m, at)) else { return };
+    let mut above = ui.tile(marker).parent;
+    while above.is_some() && above != hit {
+        above = above.and_then(|t| ui.tile(t).parent);
+    }
+    if hit.is_none() || above == hit {
+        report.clicks.push(Click { tile: marker, id: None, by: By::Pointer, stamp: 0 });
+    }
+}
+
+/// The marker under `menu` whose height `at` stands in, within its bar's width (as wide as the
+/// widest of its pieces): of a bar shown, with somewhere to scroll.
+fn marker_beside(ui: &Ui, menu: TileId, (x, y): (f64, f64)) -> Option<TileId> {
+    let mut stack = vec![menu];
+    while let Some(t) = stack.pop() {
+        if !ui.is_live(t) || ui.tile(t).get("visible").is_some_and(|v| !v.truthy()) {
+            continue;
+        }
+        stack.extend(ui.tile(t).children.iter().copied());
+        let Some(marker) = child(ui, t, MARKER).filter(|_| num(ui, t, "_number_of_items") > num(ui, t, "_number_of_visible_items")) else { continue };
+        let placed = |tile| super::layout::tile_box(ui, tile, &|_, _, _| (0.0, 0.0), true).map(|b| b.rect);
+        let Some(own) = placed(marker).filter(|r| r.height > 0.0 && (r.top..r.top + r.height).contains(&y)) else { continue };
+        let pieces = [UP, DOWN, PAGE_UP, PAGE_DOWN].into_iter().filter_map(|name| child(ui, t, name)).filter_map(placed).filter(|r| r.width > 0.0);
+        let (left, right) = pieces.fold((own.left, own.left + own.width), |(l, r), p| (l.min(p.left), r.max(p.left + p.width)));
+        if (left..right).contains(&x) && fnv_ui::input::shown(ui, marker) {
+            return Some(marker);
+        }
+    }
+    None
+}
+
 /// The value for the pointer at `pointer_y` with the marker held: the marker's place over the
 /// file's `_step_height`, whole values [documented: scrollbar_vert.xml's `_drag_value`; design:
 /// the marker's own drag traits are not built, as the wait menu's slider].
@@ -1469,6 +1510,47 @@ mod tests {
         ui.set_trait(down, "clicked", Value::Num(1.0));
         ui.update();
         assert_eq!(value_shown(&ui, list), Some(1.0), "the layout's own, no model write");
+    }
+
+    /// #10129: the marker is a narrow strip in the middle of its bar. A press beside it at its
+    /// height, within the bar, is the marker's; one at another height, past the bar's side, on a
+    /// row or on a piece, one of a list that fits, and a frame without a press are not.
+    #[test]
+    fn a_press_beside_the_marker_within_the_bar_holds_the_marker() {
+        use fnv_ui::input::{By, Click, Input, Report};
+        let xml = XML
+            .replace("<image name=\"scrollbar_vert_down\"/>", "<image name=\"scrollbar_vert_down\"><y>280</y><width>32</width><height>16</height></image>")
+            .replace("<image name=\"scrollbar_vert_marker\">", "<image name=\"scrollbar_vert_marker\"><x>12</x>");
+        let mut ui = Ui::new();
+        ui.load_menu(&MemSource::default().with("m.xml", &xml), "m.xml").unwrap();
+        ui.update();
+        let (list, menu) = (ui.find_tile(LIST).unwrap(), ui.menu("M").unwrap());
+        let bar = child(&ui, list, SCROLLBAR).unwrap();
+        let (marker, down) = (child(&ui, bar, MARKER).unwrap(), child(&ui, bar, DOWN).unwrap());
+        write_counts(&mut ui, list, &Counts { items: 11.0, visible: 1.0, delta: Some(57.0) }, OWN_DELTA);
+        write_value(&mut ui, list, 2.0);
+        ui.update();
+        // The panel stands 40 in; the marker two steps down, 20 high.
+        let y = BAR_TOP + 2.0 * STEP + 5.0;
+        let held = |ui: &Ui, at: (f64, f64), press: bool, on: Option<TileId>| {
+            let mut report = Report { clicks: on.map(|tile| Click { tile, id: None, by: By::Pointer, stamp: 0 }).into_iter().collect(), ..Default::default() };
+            press_beside_marker(ui, &[menu], &Input { at: Some(at), press, ..Default::default() }, &mut report);
+            report.clicks.last().is_some_and(|c| c.tile == marker && c.by == By::Pointer)
+        };
+        assert!(held(&ui, (43.0, y), true, None), "left of the strip");
+        assert!(held(&ui, (69.0, y), true, None), "right of it");
+        assert!(held(&ui, (43.0, y), true, Some(list)), "the list the bar stands in is no control");
+        assert!(!held(&ui, (43.0, y), false, None), "no press");
+        assert!(!held(&ui, (39.0, y), true, None) && !held(&ui, (73.0, y), true, None), "past the bar's sides");
+        assert!(!held(&ui, (43.0, BAR_TOP + 2.0 * STEP - 3.0), true, None), "above the marker");
+        assert!(!held(&ui, (43.0, BAR_TOP + 2.0 * STEP + 23.0), true, None), "below it");
+        assert!(!held(&ui, (43.0, y), true, Some(down)), "a press on another piece stays that piece's");
+        // The drag it starts moves as one from the strip itself.
+        let drag = marker_grab(&ui, menu, list, y).unwrap();
+        assert_eq!(value_under(&ui, drag, y + STEP), Some(3.0));
+        write_counts(&mut ui, list, &Counts { items: 1.0, visible: 1.0, delta: None }, OWN_DELTA);
+        ui.update();
+        assert!(!held(&ui, (43.0, y), true, None), "a list that fits");
     }
 
     #[test]

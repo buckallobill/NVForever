@@ -1313,7 +1313,8 @@ page's:
 | Cancel | `Back` inside a folder; ignored outside one (the button is hidden and does not close the Pip-Boy, #3915) [design] |
 | Equip, Drop (a script's click: not shown) | `One`, `Drop` |
 | Repair, Mod | `RepairInput::Open`, `ModInput::Open` |
-| The bar's arrows, page areas, marker | The list's view, no command of the model's |
+| The bar's arrows, page areas, marker | The list's view, no command of the model's. A press beside the marker at its height, within the bar's width, holds the marker too, in every list drawn from its tiles: its picture is a narrow strip in the middle of the bar. While it is held the pointer chooses no row (`list::press_beside_marker`) [design, #10129] |
+| An item gone or changed (used, sold, bought, repaired) | The selection stays on the same item if it is there under another condition or owner, else goes to the next row that was after it, else to the nearest before it (`menu::model::selection_after`) [design, #10129] |
 
 The keys and the wheel stay `items::keys`', `repair::keys`', `item_mod::keys`' and `pipboy::keys`'
 (`HAND_BUILT_KEYS`): a file's binding acts for a script's tap, not for a physical press, and never
@@ -1349,6 +1350,18 @@ verified when parity is declared.
 rules, tested), `data/read.rs` (records). Sources: `menus\main\map_menu.xml` (places, sizes,
 fonts) and the owner's five DATA screenshots (§1), compared at 1280 × 720 with
 `NVF_PLAY_TEST_SHOTS` runs; px below are those screenshots' pixels, about 0.62 to a unit.
+
+**Social (co-op only, NVForever's own) [design, #6648].** When a co-op session has negotiated
+chat, DATA shows Local Map, World Map, Quests, Social, Misc and Radio (`Page::order`). Social
+uses number 5 (`data::SOCIAL`) so the original tabs keep their numbers. Both tab bars use
+this order, with `_CurrentTab` giving the position in the file's bar. Social itself is drawn
+by hand. The device's knob stays at Quests. Losing chat or leaving the session returns a
+selected Social tab to Quests.
+
+The left list shows the other players. Click Chat or press Y (unless rebound) to open a public line.
+The right pane shows the newest lines that fit, oldest first, with the open line below them. Enter
+sends and Escape closes the line while leaving the Pip-Boy open. Use `NVF_PLAY_TEST_PIPBOY`
+with `page=data` and `tab=5` in a negotiated session.
 
 - **Heading** [documented: map_menu.xml]: the title 70 in after a line of 50; a line from
   180, 470 long; the place right-aligned at 630 and the date and time at 845, both 20 down
@@ -1746,6 +1759,14 @@ fonts) and the owner's five DATA screenshots (§1), compared at 1280 × 720 with
     empty spot, whether it asks first) is [hypothesis] (docs/handoff/observer-checks.md
     #262). Log: `pipboy map: a click on the <world|local>
     map away from any marker: Place Marker`, then Place Marker's own lines.
+  - **A right click** (#10133) [design; hypothesis: a player reports the original's gesture
+    so]: the right button pressed and let go on a map's window under the same rules (6
+    units, no hint, no question box up) does what X does of the place under the highlight
+    box whatever stands there. On the World Map it so marks a place that has a map marker,
+    explored or not, where the left click asks to travel; it summons no companions, asks no
+    travel, and wins over Enter and a left click of the same frame. A right press moved
+    further does nothing (it pans no map). Log: `pipboy map: a right click on the
+    <world|local> map: Place Marker` (`data.rs::clicked_map`, `take_click`).
   - The words are game settings by name: `sSetMarkerQuestion` (no marker yet),
     `sMoveMarkerQuestion` (one placed), `sYes`, `sNo`, `sMoveMarker`, `sRemoveMarker`,
     `sLeaveMarker` [documented: the GECK wiki's Complete List of GameSettings names

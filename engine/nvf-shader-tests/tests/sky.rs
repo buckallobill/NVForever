@@ -6,7 +6,7 @@
 //! `BLEND_PREMULTIPLIED_ALPHA` for the additive stars (`AlphaMode::Add`). No render device is
 //! created; only a run of the game proves the pipeline.
 
-mod support;
+use crate::support;
 use support::{Compiled, Compiler};
 
 /// The material's uniform (group 3, binding 100: sky.rs `SkyDisplay::light`).

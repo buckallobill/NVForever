@@ -1,0 +1,13 @@
+[[scenario]]
+name = "corpse-at-rest-save-load"
+source = "#10151: the second half of corpse-at-rest-save-write: in the loaded game the two ghouls lie where they lay, and their ragdolls do not run again"
+areas = ["save", "world"]
+paths = ["engine/nvforever/src/ragdoll.rs", "engine/nvforever/src/ragdoll/saved.rs", "engine/nvforever/src/deaths.rs", "engine/nvf-play/src/save.rs"]
+env = { NVFOREVER_HOME = "corpse-save-home", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05" }
+args = ["--play", "--load", "corpses-lie", "--no-voice", "--no-messages"]
+run_seconds = 25
+expect = [
+  { re = 'load: (\d+) of the \d+ dead in the save lie where they lay', range = [2, 200], label = "the save has where the dead lie" },
+  { re = 'ragdoll: actor 000CEA6[56] at rest at .*after 0\.0 s of physics', count = 2, label = "both are put back at rest" },
+  { re = 'ragdoll: actor 000CEA6[56] at rest at .*after (\d+\.\d) s of physics', range = [0, 0], all = true, label = "neither runs its ragdoll again (#10151)" },
+]

@@ -505,6 +505,32 @@ fn blend_colour_scale(a: f32) -> f32 {
     return sqrt(saturate(a));
 }
 
+// A particle system's square of colour `colour` and alpha `a`, one of `deep` that lie on one
+// another, over the opaque frame `behind` (NifSurface::emissive_rule.z below 0, the depth
+// negated; CPU mirror and the reasons: nif_material.rs `stacked_blend`, #10052). The colour
+// and the alpha that make Bevy's linear blend of `deep` such squares come to what the same
+// blend of display values comes to. Squares beyond the depth at which less than 1/255 of
+// the frame is left are not counted (STACK_FRAME_LEFT: a deeper stack's share is lost in
+// 32-bit floats).
+fn stacked_blend(colour: vec3<f32>, a: f32, behind: vec3<f32>, estimate: f32) -> vec4<f32> {
+    let b = max(select(vec3(0.0), behind, finite3(behind)), vec3(0.0));
+    let c = max(select(vec3(0.0), colour, finite3(colour)), vec3(0.0));
+    let each = 1.0 - saturate(a);
+    let deep = max(min(estimate, log(1.0 / 255.0) / log(clamp(each, 1e-6, 0.999999))), 1.0);
+    let kept = pow(each, deep);
+    let shown = pow(b, vec3(1.0 / 2.2));
+    let own = pow(c, vec3(1.0 / 2.2));
+    let whole = pow(shown * kept + own * (1.0 - kept), vec3(2.2));
+    // What is left of the difference between the frame and the colour, by channel; where the
+    // two are near one another, the slope there, which is `kept`.
+    // Through the same powers as `whole`, so that their rounding cancels.
+    let c2 = pow(own, vec3(2.2));
+    let apart = pow(shown, vec3(2.2)) - c2;
+    let left = select(vec3(kept), (whole - c2) / select(vec3(1.0), apart, abs(shown - own) > vec3(0.01)), abs(shown - own) > vec3(0.01));
+    let k = clamp(dot(left, vec3(1.0 / 3.0)), 0.0, 0.9999);
+    return vec4(max(whole - b * k, vec3(0.0)) / (1.0 - k), 1.0 - pow(k, 1.0 / deep));
+}
+
 // [design, #6502] Whether a blended fragment of base colour `c` (texture × vertex colour ×
 // material colour, its alpha after the falloff and the soft fade) leaves the frame exactly as
 // it is, so NVF_BLENDED drops it before the lighting (nif_material.rs "Blended fragments
@@ -1830,7 +1856,7 @@ fn nif_fragment(
     // Physical lighting: a blended unlit colour is scaled before the fog and tonemapping
     // (the original-look order scales it after them, below).
     @if(!PREPASS_PIPELINE && !BLEND_MULTIPLY && NVF_PHYSICAL_PBR) let blend_mode = pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS;
-    @if(!PREPASS_PIPELINE && !BLEND_MULTIPLY && NVF_PHYSICAL_PBR) if blend_mode == STANDARD_MATERIAL_FLAGS_ALPHA_MODE_BLEND && (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) != 0u {
+    @if(!PREPASS_PIPELINE && !BLEND_MULTIPLY && NVF_PHYSICAL_PBR) if blend_mode == STANDARD_MATERIAL_FLAGS_ALPHA_MODE_BLEND && (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) != 0u && surface.emissive_rule.z >= 0.0 {
         out.color = vec4(out.color.rgb * blend_colour_scale(out.color.a), out.color.a);
     }
     // The colour is a factor, not light: no fog and no tonemapping. Bevy's multiply blend
@@ -1918,7 +1944,17 @@ fn nif_fragment(
         out.color = main_pass_post_lighting_processing(pbr_input, out.color);
     }
     @if(!PREPASS_PIPELINE && !BLEND_MULTIPLY && !NVF_PHYSICAL_PBR) let blend_mode = pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS;
-    @if(!PREPASS_PIPELINE && !BLEND_MULTIPLY && !NVF_PHYSICAL_PBR) if blend_mode == STANDARD_MATERIAL_FLAGS_ALPHA_MODE_BLEND && (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) != 0u {
+    @if(!PREPASS_PIPELINE && !BLEND_MULTIPLY && !NVF_PHYSICAL_PBR) if blend_mode == STANDARD_MATERIAL_FLAGS_ALPHA_MODE_BLEND && (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) != 0u && surface.emissive_rule.z >= 0.0 {
+        out.color = vec4(out.color.rgb * blend_colour_scale(out.color.a), out.color.a);
+    }
+    // A blended particle system's squares: the original's display-value blend, over the
+    // opaque frame behind them (`stacked_blend`), after the fog in both lighting orders.
+    @if(!PREPASS_PIPELINE && !BLEND_MULTIPLY && !BLEND_PREMULTIPLIED_ALPHA && VIEW_TRANSMISSION_TEXTURE) if surface.emissive_rule.z < 0.0 {
+        let stack_behind = textureSampleLevel(view_transmission_texture, view_transmission_sampler, transmission_uv(frag_coord_to_uv(in.position.xy)), 0.0).rgb;
+        out.color = stacked_blend(out.color.rgb, out.color.a, stack_behind, -surface.emissive_rule.z);
+    }
+    // A view without the copy of the frame: the single sheet's factor.
+    @if(!PREPASS_PIPELINE && !BLEND_MULTIPLY && !BLEND_PREMULTIPLIED_ALPHA && !VIEW_TRANSMISSION_TEXTURE) if surface.emissive_rule.z < 0.0 {
         out.color = vec4(out.color.rgb * blend_colour_scale(out.color.a), out.color.a);
     }
     // Every lit alpha-blended shape, glass and any other (nif_material.rs

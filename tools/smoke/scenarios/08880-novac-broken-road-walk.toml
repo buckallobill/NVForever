@@ -2,7 +2,7 @@
 name = "novac-broken-road-walk"
 source = "owner 2026-11-12, issue #2256 (video NVForever 2026-11-12 21-01-47, docs/spec-notes/physics.md §6.11): walking west over Novac's broken road from the owner's save (cell -13,-13) the view still bobbed: the feet drop off the broken road pieces' edges in quick 8-10 unit drops, eased at a walk as fast as at a run, and every change of the drawn ground (the road model's drawn floor, drawn_sink) moved the view at once and eased it back"
 areas = ["physics", "controls"]
-paths = ["engine/nvf-play/src/phys/step_lift.rs", "engine/nvf-play/src/phys.rs", "engine/nvf-play/src/player.rs"]
+paths = ["engine/nvf-play/src/phys/step_lift.rs", "engine/nvf-play/src/phys.rs", "engine/nvf-play/src/player.rs", "engine/nvf-base/src/player.rs"]
 env = { NVF_PLAY_TEST_MOVE = "8:1:0:walk,18:0:0" }
 args = ["--play", "--pos=-52595,-52475,5810", "--heading", "269.2", "--hour", "12", "--no-actors", "--no-voice", "--no-messages"]
 run_seconds = 20

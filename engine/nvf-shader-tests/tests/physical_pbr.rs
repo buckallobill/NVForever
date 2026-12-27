@@ -4,7 +4,7 @@
 //! `ENVIRONMENT_MAP` IBL and Frostbite specular AO, and `fog.wesl` with linear
 //! Beer-Lambert extinction/inscattering, validated by Naga across all world shaders.
 
-mod support;
+use crate::support;
 use support::{Compiled, Compiler};
 
 /// Whether the composed module declares group 0, binding `binding`.

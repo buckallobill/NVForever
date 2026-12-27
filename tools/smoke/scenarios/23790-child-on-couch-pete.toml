@@ -1,0 +1,14 @@
+[[scenario]]
+name = "child-on-couch-pete"
+source = "#8727 (player report): Pete of the Boomers sat 10 units too low on the Nellis museum's couch 0x0010ABB2. He was drawn at 0.68, his own height times his race's, and level with an adult (docs/spec-notes/actor-flags.md §5, furniture.md §4)"
+note = "Measured in the original, settled: root z 4.87, pelvis 31.32 above it (0.85 of the 36.8 of an adult's). The rule gives a root of about 5.0. Before: root 0.7, scale 0.68"
+areas = ["furniture", "actors"]
+paths = ["engine/nvforever/src/furniture.rs", "engine/nvforever/src/actors.rs", "crates/fnv-actor/src/furniture.rs", "crates/fnv-actor/src/resolve.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_GOD = "1", NVF_TEST_ACTOR_FEET = "40:6000", NVF_TEST_ACTOR_POSE = "40:6000" }
+args = ["--play", "--cell", "NellisMuseum", "--hour", "12", "--no-voice", "--no-messages", "--npc-sit", "NellisPeteREF=0010ABB2"]
+run_seconds = 45
+expect = [
+  { re = 'furniture: 000FF26C is on 0010ABB2', label = "Pete sits down on the couch" },
+  { re = 'actor feet: 000FF26C \S+ at \(-?\d+, -?\d+, (4\.[6-9]|5\.[0-3])\)', label = "his root is raised, as in the original" },
+  { re = 'actor pose: 000FF26C .*scale 0\.85, .*Bip01 Pelvis 3[67]\.\d', label = "drawn at his own height, sitting" },
+]

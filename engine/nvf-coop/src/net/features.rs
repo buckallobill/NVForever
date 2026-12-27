@@ -4,6 +4,8 @@ use super::Reader;
 
 pub(super) const JOIN_DIAG: u32 = 8016;
 pub(super) const VOICE: u32 = 32;
+pub(super) const RADIO_SYNC: u32 = 5462;
+pub(super) const STORY_WAIT: u32 = 6240;
 pub(super) const GUEST_PLACE: u32 = 5942;
 /// The host's restart for a load (#5908): an empty [`super::Msg::Restarting`] on the lane.
 /// A guest without it is never told, and finds the host lost as before.
@@ -12,6 +14,9 @@ pub(super) const PARTY_GUEST_MENU: u32 = 8122;
 pub(super) const ITEM_USE: u32 = 7758;
 pub(super) const SNEAK: u32 = 8176;
 pub(super) const CHAT: u32 = 8124;
+/// A relayed Party-mode box carries its text's numbers (#8621): sent only to a guest that
+/// has it; one without gets the box as before and shows the text as written.
+pub(super) const PARTY_BOX_VARS: u32 = 8621;
 /// Early quest completion rewards (#8652): host-only [`super::Msg::RewardEarly`] on the
 /// kind-32 lane, sent in three copies so guests get quest XP/caps at once, and the award
 /// number on the reliable [`crate::progress::Progress::Reward`] that pays the rest.
@@ -30,6 +35,10 @@ pub(super) const LOCKOUT: u32 = 9277;
 /// The host's out-cold and compass-hidden actors (#9276, [`crate::out_cold`]): host to
 /// guest only. A guest without it draws them from its own game, as before.
 pub(super) const OUT_COLD: u32 = 9276;
+/// The angles of an explosion a script placed at a turned reference (#10059), after the rest
+/// of the reliable [`crate::repl::Blast`]. A peer without it gets the blast without them and
+/// draws it upright, as before.
+pub(super) const BLAST_TURN: u32 = 10059;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
 const _: () = assert!(LOCAL.len() <= LIMIT);
@@ -41,11 +50,14 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         JOIN_DIAG => Some("Join Diagnostics"),
         RESTART => Some("Host Restart Notice"),
         GUEST_PLACE => Some("Guest Placement"),
+        5213 => Some("Casino Tables"),
         6009 => Some("Shared Scene Skip"),
+        STORY_WAIT => Some("Story Wait"),
         6382 => Some("Destroyed Doors"),
         ACTS => Some("Attack and Reload Animations"),
         6661 => Some("Code Mod Sync"),
         7447 => Some("Shared Faction Standing"),
+        7452 => Some("Lobby Password"),
         7518 => Some("Party Force Greet"),
         7747 => Some("Revive Prompt"),
         ITEM_USE => Some("Item Use Animations"),
@@ -64,12 +76,16 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         PARTY_GUEST_MENU => Some("Party Guest Menu"),
         CHAT => Some("Co-op Chat"),
         8167 => Some("Party Host Busy"),
+        RADIO_SYNC => Some("Radio Sync"),
+        PARTY_BOX_VARS => Some("Party Box Numbers"),
+        10012 => Some("Guest Quest Tools"),
         REWARD_EARLY => Some("Early Quest Rewards"),
         VATS_STYLE_LOCK => Some("V.A.T.S. Style Lock"),
         SNEAK => Some("Guest Sneak"),
         STEALTH => Some("Stealth Fields"),
         LOCKOUT => Some("Terminal Lockout"),
         OUT_COLD => Some("Out-Cold Actors"),
+        BLAST_TURN => Some("Placed Explosion Turn"),
         _ => None,
     }
 }
@@ -168,6 +184,10 @@ impl Offer {
 
     pub(crate) fn without(&mut self, id: u32) {
         self.features.retain(|f| f.id != id);
+    }
+
+    pub(crate) fn without_radio_sync(&mut self) {
+        self.features.retain(|f| f.id != RADIO_SYNC);
     }
 
     pub(crate) fn without_join_diag(&mut self) {

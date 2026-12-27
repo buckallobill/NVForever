@@ -419,6 +419,71 @@ fn a_following_teammate_sneaks_with_the_player_and_says_so() {
     assert!(!g.sneaks(c));
 }
 
+/// [design] In co-op a companion imitates the sneak of its own leader, not the host's
+/// (#9094): a guest's companion sneaks with the guest's stand-in, and the host sneaking
+/// leaves it standing.
+#[test]
+fn a_companion_a_guest_leads_sneaks_with_that_guest() {
+    let f = fixture();
+    let mut g = game(&f);
+    let c = companion();
+    let host_mate = FormId(OTHER_REF);
+    let guest = FormId(0x777);
+    for m in [c, host_mate] {
+        g.extra.entry(m).or_default().teammate = true;
+        g.extra.entry(m).or_default().current_package = Some(FormId(FOLLOW));
+    }
+    g.coop_game = true;
+    g.coop_party.stand_ins.insert(7, guest);
+    g.coop_party.claim(c, 7).unwrap();
+    // Stand-in poses arrive before detection has a motion sample for them.
+    g.extra.entry(guest).or_default().force_sneak = true;
+    assert!(g.sneaks(c), "the received guest stance is enough to crouch");
+    assert!(!g.sneaks(host_mate));
+
+    // The guest stands while the host crouches. Detection still has the old guest sample.
+    let sneak = Motion { sneaking: true, ..Motion::default() };
+    g.set_motion(guest, sneak);
+    g.extra.entry(guest).or_default().force_sneak = false;
+    g.set_motion(FormId::PLAYER_REF, sneak);
+    assert!(!g.sneaks(c), "the guest's latest stance wins");
+    assert!(g.sneaks(host_mate), "the host's own companion sneaks with the host");
+}
+
+#[test]
+fn a_guest_companion_with_no_stand_in_does_not_mirror_the_host() {
+    let f = fixture();
+    let mut g = game(&f);
+    let c = companion();
+    let state = g.extra.entry(c).or_default();
+    state.teammate = true;
+    state.current_package = Some(FormId(FOLLOW));
+    g.coop_game = true;
+    g.coop_party.claim(c, 7).unwrap();
+    let sneak = Motion { sneaking: true, ..Motion::default() };
+    g.set_motion(FormId::PLAYER_REF, sneak);
+
+    assert!(!g.sneaks(c), "the stand-in has not been placed yet");
+    let guest = FormId(0x777);
+    g.extra.entry(guest).or_default().force_sneak = true;
+    g.coop_party.stand_ins.insert(7, guest);
+    assert!(g.sneaks(c), "the guest is here and crouching");
+
+    let world = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut loaded = Game::restore(&f.data, world, GameConfig::default(), &g.snapshot()).unwrap();
+    loaded.set_motion(FormId::PLAYER_REF, sneak);
+    assert!(loaded.package_follows_player(c), "the saved Follow package is still active");
+    assert!(loaded.coop_led(c), "the saved guest still owns the companion");
+    assert!(!loaded.sneaks(c), "the stand-in is transient across loads");
+
+    g.coop_party.session_ended();
+    assert!(!g.sneaks(c), "the companion stays claimed after the session ends");
+    let next_stand_in = FormId(0x778);
+    g.coop_party.stand_ins.insert(7, next_stand_in);
+    g.extra.entry(next_stand_in).or_default().force_sneak = true;
+    assert!(g.sneaks(c), "the rejoining guest's new stand-in controls sneak");
+}
+
 /// Fallout 3's Wait, StopWaiting and IsWaiting (`functions::fo3`): only the actor's
 /// current Follow package can be waited in.
 #[test]

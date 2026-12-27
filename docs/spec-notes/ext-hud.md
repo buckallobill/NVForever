@@ -89,8 +89,8 @@ Plain-language notes for `crates/fnv-extender/src/nvse_hud.rs` and the control f
 - `ClearMessageQueue` (JIP) empties the queue: 0 in its frame and the next [observed: hud1].
 - Messages shown without a box (MessageEx, ShowMessage of a non-box message) join the
   queue. `MessageExAlt` also increments the corner-message count for
-  `GetNumQueuedCornerMessages` without enqueueing ShowOff `corner_pending` handlers
-  [design]. In headless `fnv-game`, the one on screen leaves after 2 seconds [hypothesis:
+  `GetNumQueuedCornerMessages`, and runs ShowOff's and ITR's handlers in its call
+  [observed: o49e, #9310; ext-itr.md]. In headless `fnv-game`, the one on screen leaves after 2 seconds [hypothesis:
   the pace was not measured].
 - The 2 messages already queued when hud1 started came from loading the save. A headless run
   starts with none.
@@ -144,4 +144,9 @@ Plain-language notes for `crates/fnv-extender/src/nvse_hud.rs` and the control f
 - NVForever changes IsWeaponOut 12 frames after a scripted draw or holster, a figure that fits
   all three traces [hypothesis: the real length is the animation's]. With the engine running,
   the engine's animation tells the state instead; the engine takes the player's asks as it
-  takes ToggleFirstPerson's.
+  takes ToggleFirstPerson's. Between a script's change and the body following it, the
+  body's old state is not told back, so IsWeaponOut does not flip and each change runs its
+  ShowOff handler once; after 5 seconds, or once the player's controls ask otherwise, the
+  body's word counts again [design, #10037].
+- `HolsterWeapon` on an NPC puts its weapon away; one that still wants it out (fighting, or
+  held by `SetWeaponOut 1`) draws it again [hypothesis: as the player's].

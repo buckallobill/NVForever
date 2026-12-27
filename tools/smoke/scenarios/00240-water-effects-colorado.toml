@@ -2,7 +2,7 @@
 name = "water-effects-colorado"
 source = "[design, #2674] From a fixed noon camera at Cottonwood Cove the water surface in an authored Colorado reach must be drawn with the enhanced effect active. The river-flow tests check downstream velocity; fixed-camera recordings verify the rendered motion."
 areas = ["renderer", "graphics", "water"]
-paths = ["engine/nvforever/src/water*", "engine/nvforever/src/river_flow.rs", "engine/nvforever/src/caustics.wesl", "engine/nvforever/src/underwater*", "engine/nvforever/src/graphics.rs"]
+paths = ["engine/nvf-shader-types/src/lib.rs", "engine/nvforever/src/water*", "engine/nvforever/src/river_flow.rs", "engine/nvforever/src/caustics.wesl", "engine/nvforever/src/underwater*", "engine/nvforever/src/graphics.rs"]
 env = { NVF_PLAY_TEST_PIPELINE_LOG = "1" }
 args = ["--explore", "--sun-shadows", "--pos=70250,-90750,-2100", "--heading", "140", "--pitch=-25", "--hour", "12", "--graphics-only", "water-effects"]
 run_seconds = 20

@@ -329,9 +329,9 @@ fn get_point_ray_cast_pos_uses_right_handed_angles_and_writes_endpoint_on_miss()
     use fnv_game::ray::{with_caster, CastKind, Hit};
     with_game(|g| {
         type CastLog = Vec<([f32; 3], [f32; 3], CastKind)>;
-        let captured: std::cell::RefCell<CastLog> = Default::default();
+        let captured: std::sync::Mutex<CastLog> = Default::default();
         let miss_caster = |from: [f32; 3], to: [f32; 3], kind: CastKind| -> Option<Hit> {
-            captured.borrow_mut().push((from, to, kind));
+            captured.lock().unwrap().push((from, to, kind));
             None
         };
         with_caster(&miss_caster, || {
@@ -376,18 +376,18 @@ fn get_point_ray_cast_pos_uses_right_handed_angles_and_writes_endpoint_on_miss()
                 let XVal::Num(dist) = query(g, "SetFunctionValue (OwnedRefA.AuxVarGetFlt \"*rd\")") else { panic!("distance") };
                 assert!((dist - 300.0).abs() < 1e-2, "angles ({rx}, {rz}) miss distance: {dist}");
             }
-            assert!(captured.borrow().iter().all(|(_, _, k)| *k == CastKind::CameraClearance), "flag 19 maps to CameraClearance");
+            assert!(captured.lock().unwrap().iter().all(|(_, _, k)| *k == CastKind::CameraClearance), "flag 19 maps to CameraClearance");
 
             // Explicit maxRange = 0 yields origin (reach = 0, no physics cast); explicit -1 casts
             // backward 1 unit; omitted maxRange (8-arg and 9-arg) defaults to 50_000 [observed: w6_02].
-            captured.borrow_mut().clear();
+            captured.lock().unwrap().clear();
             let r0 = query(
                 g,
                 "float fX = 111\nfloat fY = 222\nfloat fZ = 333\nint ok = GetPointRayCastPos 10 20 100 90 0 fX fY fZ 19 0\n\
                  OwnedRefA.AuxVarSetFlt \"*rx\" fX\nOwnedRefA.AuxVarSetFlt \"*ry\" fY\nOwnedRefA.AuxVarSetFlt \"*rz\" fZ\nSetFunctionValue ok",
             );
             assert_eq!(r0, XVal::Num(1.0));
-            assert!(captured.borrow().is_empty(), "maxRange=0 must not invoke zero-length cast");
+            assert!(captured.lock().unwrap().is_empty(), "maxRange=0 must not invoke zero-length cast");
             assert_eq!(query(g, "SetFunctionValue (OwnedRefA.AuxVarGetFlt \"*rx\")"), XVal::Num(10.0));
             assert_eq!(query(g, "SetFunctionValue (OwnedRefA.AuxVarGetFlt \"*ry\")"), XVal::Num(20.0));
             assert_eq!(query(g, "SetFunctionValue (OwnedRefA.AuxVarGetFlt \"*rz\")"), XVal::Num(100.0));
@@ -417,7 +417,7 @@ fn get_point_ray_cast_pos_uses_right_handed_angles_and_writes_endpoint_on_miss()
             assert_eq!(query(g, "SetFunctionValue (OwnedRefA.AuxVarGetFlt \"*rz\")"), XVal::Num(50_100.0));
 
             // collisionFlag routing [observed: w6_03]: 0/1/6/-1/omitted -> World; 8/19 -> CameraClearance.
-            captured.borrow_mut().clear();
+            captured.lock().unwrap().clear();
             for (flag, expected_kind) in [
                 (0, CastKind::World),
                 (1, CastKind::World),
@@ -430,7 +430,7 @@ fn get_point_ray_cast_pos_uses_right_handed_angles_and_writes_endpoint_on_miss()
                     g,
                     &format!("float fX\nfloat fY\nfloat fZ\nGetPointRayCastPos 0 0 100 (-90) 0 fX fY fZ ({flag}) 300"),
                 );
-                let got_kind = captured.borrow().last().unwrap().2;
+                let got_kind = captured.lock().unwrap().last().unwrap().2;
                 assert_eq!(got_kind, expected_kind, "collisionFlag {flag}");
             }
         });

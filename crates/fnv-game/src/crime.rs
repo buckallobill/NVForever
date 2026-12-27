@@ -258,8 +258,10 @@ impl Kind {
 /// What happened, for the engine's log, corner messages and summary.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Note {
-    /// The player's karma changed by `change` to `now`.
-    Karma { change: f64, now: f64, why: String },
+    /// The player's karma changed by `change` to `now`; `asked` is what it would have been
+    /// without the limits. The corner message goes by that: a kill at the limit shows it too
+    /// [observed: crime-karma.md §4, Limits, p61f_karma_addiction, a kill at 1000].
+    Karma { change: f64, asked: f64, now: f64, why: String },
     /// A crime: against `victim` (an actor, an NPC base or a faction), seen by `seen_by`,
     /// who turned on the player: `hostile`.
     Crime { kind: Kind, victim: Option<FormId>, seen_by: Vec<FormId>, hostile: Vec<FormId> },
@@ -554,7 +556,7 @@ impl Game<'_> {
         if v != before {
             let _ = crate::functions::actor::shift_base(self, p, KARMA, v - before);
         }
-        self.crimes.notes.push(Note::Karma { change: v - before, now: v, why: why.into() });
+        self.crimes.notes.push(Note::Karma { change: v - before, asked: change, now: v, why: why.into() });
         v
     }
 
@@ -1129,8 +1131,9 @@ impl Game<'_> {
             self.crimes.notes.push(Note::KillJudged { victim, alignment: judged, murder, karma: change, why });
         }
         // Any kill of a reputation's people while someone other than the victim sees the
-        // player [observed: reputation.md §2, #9873], whoever that is and fighting or not
-        // [hypothesis: observer check 9672-infamy-for-thefts-and-kills].
+        // player [observed: reputation.md §2, #9873], whoever that is [hypothesis: observer
+        // check 9672-infamy-for-thefts-and-kills] and fighting or not [design; the original gave
+        // 2 for a victim that was already fighting, reputation.md §2].
         let seen = self.crime_witnesses().iter().any(|&w| w != victim);
         self.crime_infamy(Kind::Murder, victim, seen);
         if !murder {

@@ -1710,6 +1710,7 @@ fn apply_engine(world: &mut World) {
     }
     if let Some(mut c) = world.get_resource_mut::<crate::combat::Combat>() {
         c.restore_chosen_ammo(&e.chosen_ammo);
+        c.forget_weapon_agility();
         if let Some(m) = e.magazine {
             c.restore_magazine(m, e.magazine_ammo);
         }

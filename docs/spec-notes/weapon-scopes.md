@@ -183,6 +183,28 @@ without introducing more scope models [hypothesis].
   NVForever's spread cone around the crosshair stays as it is [design: combat-rules.md,
   the cone stands for the hand's sway elsewhere; through a scope both count].
 
+## 5a. The mouse through a scope (#8269)
+
+- **The turn** [design]: every mouse count turns the view by the same angle, in the frame it
+  arrives in, whatever the frame's length (`nvf_play::player::mouse_look`; no clock, no
+  easing while aiming). The camera is placed from that heading later in the same frame. So
+  the look adds no uneven steps of its own; frames of uneven length still show as uneven
+  steps, larger by the zoom.
+- **The smallest step.** At the default sensitivity a count is 0.002 radians, zoomed or not
+  (Aim Sensitivity 100%). On a picture `H` pixels high that is
+  `0.002 × (H / 2) / tan(vertical FOV / 2)` pixels at its centre: about 1 at 800 pixels and
+  a 74° view, about 5 through a scope of 19°. A slowly moved mouse then moves the scoped
+  picture in jumps of 5 pixels, however even the frames are. Whether that is what #8269's
+  player felt is a [hypothesis]; it follows from the figures alone.
+- **Match Hip-Fire Speed** (off by default; in 0.10.0 and later, not in 0.9.2) scales the
+  turn by `tan(FOV / 2) / tan(unzoomed FOV / 2)`, which makes the step through a scope the
+  unzoomed one again. A lower Aim Sensitivity does the same by hand.
+- Whether the original slows the mouse through a scope: observer check
+  8269-mouse-look-through-a-scope.
+- To measure it: `NVF_PLAY_TEST_MOTION_TRACE=<file>` writes each frame's length, heading,
+  pitch and mouse counts (`mouse_x`, `mouse_y`); heading change over `mouse_x` is constant
+  while the scope is up (the sway, §5, adds its small circle).
+
 ## 6. Logs (smoke)
 
 - `scope: <EDID> (<form>) up: <MOD3>, sight FOV <deg>°, a plain scope` (or `a night-vision

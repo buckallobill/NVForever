@@ -14,7 +14,7 @@
 //!   built-in preset it opens a notice that says why and offers Duplicate (#7667). **Duplicate** writes a new file in the
 //!   Tonemapping folder under a new name and makes it active through the Graphics row, so
 //!   the pick is kept as the row keeps it.
-//! - **The panel** (`panel`, drawn with `nvf_play::tool_kit` on the tool panel,
+//! - **The panel** (`panel`, drawn with `nvf_tool_kit` on the tool panel,
 //!   `crate::tool_panel`) only asks: it pushes [`Intent`]s, which [`apply_intents`]
 //!   carries out at the next frame's `Update`, so every consumer sees a change in the same
 //!   frame. Its tabs come from one table ([`Tab`], [`rows`], `draft::field_mut` by the

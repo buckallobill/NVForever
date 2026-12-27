@@ -217,3 +217,40 @@ fn a_fire_that_fails_to_place_leaves_no_light_and_the_campfire_cold() {
     assert_eq!(g.world.created().count(), 1, "the light was placed first");
     assert!(g.world.created().all(|(_, s)| s.deleted()), "and taken back");
 }
+
+/// The two reads a code mod gets to do the campfire rule itself (`fnv_game::world_read`,
+/// Code Mods 0.4 `world-read-v04`, #9732): what a base's script names, and the
+/// references near a reference whether or not they have a physics body.
+#[test]
+fn a_mod_can_read_what_the_campfire_rule_reads() {
+    let f = fixture(true);
+    let mut g = game(&f);
+    // What a script names: the campfire's names the recipe category, the lever's nothing,
+    // a base with no script nothing.
+    assert_eq!(f.data.script_forms(FormId(CAMPFIRE)), vec![FormId(CATEGORY)]);
+    assert!(f.data.script_forms(FormId(LEVER)).is_empty());
+    assert!(f.data.script_forms(FormId(BARREL)).is_empty());
+
+    // Near the cold campfire: the barrel at 40, then the fire at 400; not itself.
+    assert_eq!(g.refs_near(COLD, 500.0, &[], 16), vec![FormId(0x506), FormId(0x507)]);
+    assert_eq!(g.refs_near(COLD, 150.0, &[], 16), vec![FormId(0x506)]);
+    // By record type: no light and no fire within 150 (it is cold), the fire within 500.
+    assert!(g.refs_near(COLD, 150.0, &[*b"LIGH", *b"MSTT"], 16).iter().all(|r| *r == FormId(0x506)));
+    assert_eq!(g.refs_near(COLD, 500.0, &[*b"LIGH"], 16), Vec::<FormId>::new());
+    // A placed light has no physics body and is found all the same.
+    assert_eq!(g.refs_near(LAMPLIT, 150.0, &[*b"LIGH"], 16), vec![FormId(0x508)]);
+    // The count is held, the nearest kept.
+    assert_eq!(g.refs_near(COLD, 500.0, &[], 1), vec![FormId(0x506)]);
+    // A bad radius, or a reference in no cell: nothing.
+    assert!(g.refs_near(COLD, f32::NAN, &[], 16).is_empty());
+    assert!(g.refs_near(COLD, -1.0, &[], 16).is_empty());
+    assert!(g.refs_near(FormId(0x00DE_AD00), 500.0, &[], 16).is_empty());
+
+    // Created references count: once lit, the fire and the light are found.
+    let placed = g.light_campfire(COLD).expect("lit");
+    let near = g.refs_near(COLD, 150.0, &[*b"LIGH", *b"MSTT"], 16);
+    assert!(placed.iter().all(|p| near.contains(p)), "the created fire and light: {near:?}");
+    // A disabled reference does not.
+    g.world.set_enabled(FormId(0x506), false).unwrap();
+    assert!(!g.refs_near(COLD, 150.0, &[], 16).contains(&FormId(0x506)));
+}

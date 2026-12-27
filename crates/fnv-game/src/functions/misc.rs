@@ -65,6 +65,7 @@ pub fn show_message(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
     if !buttons.is_empty() || (is_box && !choice_waits) {
         let owner = Some(MessageBox::owner_of(ctx.inst, &ctx.unit));
         g.message_box = Some(MessageBox { message: m, buttons: buttons.len(), pressed: None, owner, hidden: hidden.clone() });
+        g.message_box_vars = vars.clone();
     }
     // Player character string codes (`&PCName;` …) [documented: ext-format.md §6].
     let text = text.map(|t| g.expand_codes(&t));
@@ -115,8 +116,8 @@ mod dlc_start_tests {
 /// compiled script passes them as one list (its `format_vars` trailer, `ArgValue::Vars`)
 /// followed by the duration (`Int32`), which is not a variable; source run as text passes
 /// plain values. Before, the list read as one 0, so every compiled ShowMessage printed 0
-/// for its numbers (the concealed mine's "Explosives 0 or higher required", owner's
-/// playtest 2026-10-31; the requirement it tests was 28).
+/// for its numbers (a concealed mine's refusal said that it needed a skill of 0, not the
+/// one it tests: owner's playtest 2026-10-31).
 fn message_vars(a: &Args) -> Vec<f64> {
     let mut out = Vec::new();
     for v in a.0.iter().skip(1) {
@@ -345,9 +346,15 @@ pub fn say(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 /// `Game::hold_force_greet`), or when the speaker has no line to say, does nothing
 /// [hypothesis]. With another actor as the target the two talk to each other and the
 /// player overhears them (`Game::start_actor_conversation`, docs/spec-notes/dialogue.md
-/// §5.1). There `headTrack` 0 turns nobody for the whole conversation [documented:
-/// "Enter 0 to disable" head tracking during the conversation; hypothesis: left out, it
-/// is on] (`Game::facings`). Both stand still while they talk unless `allowMovement` is 1
+/// §5.1). **Called on the player**, with somebody else as the target, it is the player's
+/// conversation with the target, which speaks first, as when the target calls it on the
+/// player; nobody walks up, as the one who would is the player [design, #9932: Arefu's
+/// Ewer door calls it on the player with its talking activator as the target; hypothesis:
+/// that the original opens the same menu].
+///
+/// In a conversation between actors `headTrack` 0 turns nobody for the whole conversation
+/// [documented: "Enter 0 to disable" head tracking during the conversation; hypothesis:
+/// left out, it is on] (`Game::facings`). Both stand still while they talk unless `allowMovement` is 1
 /// [documented: "Enter 1 to enable movement during conversation. Enter 0 to disable";
 /// hypothesis: left out, they stand, as before the parameter was read]
 /// (`Game::conversation_moves`). The location references are not read, nor are
@@ -360,7 +367,21 @@ pub fn start_conversation(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, St
     }
     let speaker = ctx.subject()?;
     let target = a.form(0)?;
-    if target != fnv_sim::FormId::PLAYER_REF {
+    let player = fnv_sim::FormId::PLAYER_REF;
+    // The player calls it on somebody else: the player's conversation with that one, not
+    // a chat between two actors, in which the player would need a line (above).
+    if speaker == player && target != player {
+        if g.world.is_enabled(player).is_ok_and(|on| !on) {
+            return none();
+        }
+        if g.hold_force_greet(target, a.opt_form(1)) {
+            tracing::info!("dialogue: the player's StartConversation with {} is held until the running conversation closes", g.data.name(target));
+        } else if let Err(why) = g.force_greet(target, a.opt_form(1)) {
+            tracing::info!("dialogue: the player's StartConversation with {} refused: {why}", g.data.name(target));
+        }
+        return none();
+    }
+    if target != player {
         // Refusals are not errors of the script, as below, but the reason is told.
         match g.start_actor_conversation(speaker, target, a.opt_form(1)) {
             Ok(_) => {
@@ -1443,13 +1464,13 @@ mod tests {
 
     #[test]
     fn compiled_format_variables_are_unpacked_and_the_duration_skipped() {
-        // ShowMessage TrapLowSkillExplosivesMsg NQlvl.TRAPMineSkillReq, as compiled.
+        // A ShowMessage with one number, as a compiled script passes it.
         let compiled = [ArgValue::Value(Value::Ref(0x38888)), ArgValue::Vars(vec![Value::Num(28.0)]), ArgValue::Int32(0)];
         assert_eq!(message_vars(&Args(&compiled)), [28.0]);
         let text = [ArgValue::Value(Value::Ref(0x38888)), ArgValue::Value(Value::Num(3.0)), ArgValue::Value(Value::Num(5.0))];
         assert_eq!(message_vars(&Args(&text)), [3.0, 5.0]);
-        let msg = "(Explosives %.0f or higher required)";
-        assert_eq!(format_message(msg, &message_vars(&Args(&compiled))).as_deref(), Some("(Explosives 28 or higher required)"));
+        let msg = "Needs %.0f of something.";
+        assert_eq!(format_message(msg, &message_vars(&Args(&compiled))).as_deref(), Some("Needs 28 of something."));
     }
 
     #[test]

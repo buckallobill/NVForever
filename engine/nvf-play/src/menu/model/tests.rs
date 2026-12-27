@@ -1263,6 +1263,67 @@ fn the_pointer_never_scrolls_the_list() {
     assert!(m.visible(Side::Player).contains(&1));
 }
 
+/// A row standing for `item` at condition `at`, for [`selection_after`]'s test.
+fn sample_row(item: u32, at: Option<f32>, bartered: bool) -> Row {
+    Row { item: FormId(item), at, bartered, folder: None, ..Row::of_folder(FolderRow::Back, 1) }
+}
+
+/// #10129: when the selected row is gone the selection goes by what the rows are, not by place.
+#[test]
+fn the_selection_goes_to_the_next_row_that_is_still_there() {
+    let plain = |items: &[u32]| items.iter().map(|&i| sample_row(i, None, false)).collect::<Vec<Row>>();
+    let after = |before: &[Row], selected: usize, now: &[Row]| {
+        let ids: Vec<RowId> = before.iter().map(RowId::of).collect();
+        selection_after(&ids, selected, now).map(|i| now[i].item.0)
+    };
+    let before = plain(&[1, 2, 3, 4, 5]);
+    // The stack of 3 is used up, and the use put another thing at the top of the list: 4, where
+    // the same place would be 2's.
+    assert_eq!(after(&before, 2, &plain(&[9, 1, 2, 4, 5])), Some(4));
+    // The next row went with it; the last row's neighbour is the one before.
+    assert_eq!(after(&before, 2, &plain(&[1, 2, 5])), Some(5));
+    assert_eq!(after(&before, 4, &plain(&[1, 2, 3, 4])), Some(4));
+    // The list read in another order, sorted only later.
+    assert_eq!(after(&before, 1, &plain(&[5, 4, 3, 1])), Some(3));
+    assert_eq!(after(&before, 2, &plain(&[7, 8])), None, "nothing of it is left");
+    // A repaired item is still that item, another of its kind the list had already is not.
+    let guns = [sample_row(1, None, false), sample_row(2, Some(0.4), false), sample_row(2, Some(0.9), false), sample_row(3, None, false)];
+    let repaired = [sample_row(1, None, false), sample_row(2, Some(0.9), false), sample_row(2, Some(1.0), false), sample_row(3, None, false)];
+    let ids: Vec<RowId> = guns.iter().map(RowId::of).collect();
+    assert_eq!(selection_after(&ids, 1, &repaired), Some(2));
+    // A thing bought is the player's own now.
+    let offered = [sample_row(4, Some(0.5), true), sample_row(1, None, false)];
+    let bought = [sample_row(1, None, false), sample_row(4, Some(0.5), false)];
+    let ids: Vec<RowId> = offered.iter().map(RowId::of).collect();
+    assert_eq!(selection_after(&ids, 0, &bought), Some(1));
+}
+
+/// #10129 through the menu: a stack stored whole hands the selection to the next item, although
+/// the lists are sorted by their icons' tags only after they are read.
+#[test]
+fn a_stack_that_goes_hands_the_selection_to_the_next_row_in_a_tag_sorted_list() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    // Tags against the names' order.
+    let tags = |id: FormId| {
+        let tag = match id.0 { AID => "(d)", BULLETS => "(c)", CAPS => "(b)", _ => "(a)" };
+        Some(fnv_game::ui_ysi::YsiItemDisplay { tag: Some(tag.into()), icon: None, template: fnv_game::ui_ysi::YSI_DEFAULT_TEMPLATE.into() })
+    };
+    m.apply_ysi(tags);
+    let order: Vec<u32> = m.list(Side::Player).rows.iter().map(|r| r.item.0).collect();
+    assert_eq!(order, [PISTOL, CAPS, BULLETS, AID]);
+    m.apply(&mut w, Command::Focus(Side::Player));
+    select(&mut m, Side::Player, "Bottle Cap");
+    m.apply(&mut w, Command::Stack);
+    m.apply_ysi(tags);
+    assert_eq!(count(&mut w, 0x14, CAPS), 0);
+    assert_eq!(m.selected_row(Side::Player).unwrap().item, FormId(BULLETS));
+    // Another category starts at its first row, whatever was chosen.
+    m.apply(&mut w, Command::SetCategory(Side::Player, Category::Weapons));
+    assert_eq!(m.selected[Side::Player as usize], 0);
+}
+
 #[test]
 fn stacks_of_more_than_five_ask_how_many() {
     let f = fixture();

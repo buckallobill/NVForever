@@ -54,6 +54,7 @@ use crate::fly::FlyCam;
 use crate::medium_air::{self, AirFog, AirGrid, AirTune, AirView, AirWalkAid, NormedPhase};
 use crate::medium_air_demand::{AirDemandPlugin, AirWanted};
 use crate::sun_visibility::{CloudSourceInUse, CloudVolumeFrame, SunVisibilityUniform, MASK_CLOUD_VOLUME, MASK_CLOUD_VOLUME_ONLY};
+#[cfg(test)]
 use crate::volumetric_clouds_lightvol::LightVolumeWindow;
 use bevy::camera::MainPassResolutionOverride;
 use bevy::core_pipeline::{Core3d, Core3dSystems};
@@ -537,14 +538,7 @@ const CLOUD_MEAN_BYTES: u64 = 16;
 /// its x, which the grid reads.
 pub const CLOUD_MEAN_COPY: u64 = 8;
 
-/// medium_air_grid.wesl `AirLightVolume` (binding 8), field for field.
-#[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
-pub struct AirLightVolume {
-    /// x the strength, y and z the low-sun band, w 1 for the volume alone.
-    pub cloud: Vec4,
-    /// The surfaces' window.
-    pub window: LightVolumeWindow,
-}
+pub use nvf_shader_types::AirLightVolume;
 
 /// The light volume as the surfaces' uniform has it this frame (the same strength, band, window and
 /// presences), or none while they read the weather's layers. Their debug views (the reader's share

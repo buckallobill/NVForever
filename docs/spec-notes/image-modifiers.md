@@ -233,6 +233,13 @@ or the opening's props, enabled with a 2 s fade-in about 1 s before the white st
 lift, are seen arriving in the original too (observer check
 5603-opening-props-under-the-white).
 
+This white is also what takes the intro's black down (issue #8457): the black NVForever
+keeps up from New Game stays over the running opening until the grade hides the world, a
+fade that covers the whole picture or a black screen (`imagespace.rs` `hidden_text`; the
+log's "the world is hidden by a fade over the whole picture (WhiteISFX,
+MQ08AllBlackedOutISFX)"; new-game-start.md, "Nothing of the world before the opening hides
+it").
+
 A black screen names what holds it (issue #7220): "screen black: held by …" when the
 graded picture goes black (the fade covers it in black, or the brightness is at nothing,
 as MQ08AllBlackedOutISFX's Cinematic Brightness Mult 0 makes it), listing the modifiers on

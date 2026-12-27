@@ -2573,10 +2573,10 @@ fn with_lent_queries<R>(f: impl FnOnce(&dyn LivePhase2bQueries) -> R) -> Option<
     })
 }
 
-/// Live query implementation backed by a `RefCell<&mut PhysState>` and pre-collected
+/// Live query implementation backed by a `Mutex<&mut PhysState>` and pre-collected
 /// spatial candidates + `RegionDef` map (zero double-borrow with `with_world`).
 pub struct ScriptTickPhase2bQueries<'a> {
-    phys: &'a std::cell::RefCell<&'a mut PhysState>,
+    phys: &'a std::sync::Mutex<&'a mut PhysState>,
     candidates: &'a [SpatialCandidate],
     worldspace: u32,
     regions: Option<&'a HashMap<FormId, fnv_game::data::RegionDef>>,
@@ -2584,7 +2584,7 @@ pub struct ScriptTickPhase2bQueries<'a> {
 
 impl<'a> ScriptTickPhase2bQueries<'a> {
     pub fn new(
-        phys: &'a std::cell::RefCell<&'a mut PhysState>,
+        phys: &'a std::sync::Mutex<&'a mut PhysState>,
         candidates: &'a [SpatialCandidate],
         worldspace: u32,
         regions: Option<&'a HashMap<FormId, fnv_game::data::RegionDef>>,
@@ -2595,6 +2595,10 @@ impl<'a> ScriptTickPhase2bQueries<'a> {
             worldspace,
             regions,
         }
+    }
+
+    fn lock_phys(&self) -> std::sync::MutexGuard<'_, &'a mut PhysState> {
+        self.phys.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -2746,7 +2750,7 @@ fn phys_owner_ref(owner: fnv_phys::world::Owner) -> Option<u32> {
 
 impl LivePhase2bQueries for ScriptTickPhase2bQueries<'_> {
     fn get_velocity(&self, r: u32) -> Option<[f32; 3]> {
-        self.phys.borrow().codemod_get_velocity(r)
+        self.lock_phys().codemod_get_velocity(r)
     }
 
     fn sweep_capsule(
@@ -2756,7 +2760,7 @@ impl LivePhase2bQueries for ScriptTickPhase2bQueries<'_> {
         radius: f32,
         height: f32,
     ) -> Option<HostSweepHit> {
-        let mut phys = self.phys.borrow_mut();
+        let mut phys = self.lock_phys();
         let hit = phys.codemod_sweep_capsule(from, to, radius, height, Some(FormId::PLAYER_REF.0))?;
         Some(HostSweepHit {
             point: hit.point,
@@ -2774,7 +2778,7 @@ impl LivePhase2bQueries for ScriptTickPhase2bQueries<'_> {
         max_height: f32,
         max_reach: f32,
     ) -> Option<HostLedgeHit> {
-        let mut phys = self.phys.borrow_mut();
+        let mut phys = self.lock_phys();
         let hit = phys.codemod_find_ledge(
             FormId::PLAYER_REF.0,
             [forward[0], forward[1]],
@@ -2789,7 +2793,7 @@ impl LivePhase2bQueries for ScriptTickPhase2bQueries<'_> {
     }
 
     fn ground_info(&self, r: u32) -> Option<HostGroundInfo> {
-        let phys = self.phys.borrow();
+        let phys = self.lock_phys();
         let g = phys.codemod_ground_info(r)?;
         Some(HostGroundInfo {
             grounded: g.grounded,
@@ -2836,7 +2840,7 @@ impl LivePhase2bQueries for ScriptTickPhase2bQueries<'_> {
     }
 
     fn sample_terrain_height(&self, x: f32, y: f32) -> Option<f32> {
-        sample_terrain_height(&self.phys.borrow(), x, y)
+        sample_terrain_height(&self.lock_phys(), x, y)
     }
 
     fn get_biome(&self, pos: [f32; 3]) -> Option<String> {
@@ -2847,7 +2851,7 @@ impl LivePhase2bQueries for ScriptTickPhase2bQueries<'_> {
     }
 
     fn raycast(&self, from: [f32; 3], to: [f32; 3]) -> Option<HostRayHit> {
-        let mut phys = self.phys.borrow_mut();
+        let mut phys = self.lock_phys();
         cast_ray_batch_on_phys(&mut phys, &[RaySegment { from, to }], RayFilter::Sight)
             .into_iter()
             .next()
@@ -2855,7 +2859,7 @@ impl LivePhase2bQueries for ScriptTickPhase2bQueries<'_> {
     }
 
     fn raycast_batch(&self, rays: &[RaySegment], filter: RayFilter) -> Vec<Option<HostRayHit>> {
-        let mut phys = self.phys.borrow_mut();
+        let mut phys = self.lock_phys();
         cast_ray_batch_on_phys(&mut phys, rays, filter)
     }
 
@@ -4853,7 +4857,7 @@ mod tests {
             .ray(from, [1.0, 0.0, 0.0], 500.0, expected_filter)
             .expect("expected static wall behind Actor Zone");
 
-        let phys_cell = std::cell::RefCell::new(&mut phys);
+        let phys_cell = std::sync::Mutex::new(&mut phys);
         let queries = ScriptTickPhase2bQueries::new(&phys_cell, &[], 0, None);
         let single_hit = queries
             .raycast(from, to)

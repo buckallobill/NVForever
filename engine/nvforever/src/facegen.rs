@@ -53,6 +53,9 @@ pub fn make_offset(egt: &Egt, fgts: &[f64]) -> Result<Image, String> {
     offset_image(egt.columns, egt.rows, &offset_planes(egt, fgts))
 }
 
+/// A mesh with a FaceGen morph applied, and its vertex positions.
+pub type Morphed = (Handle<Mesh>, Arc<Vec<[f32; 3]>>);
+
 /// Parsed FaceGen files and the offset images made from them; `None` remembers that a
 /// file is absent or unreadable.
 #[derive(Default)]
@@ -181,7 +184,7 @@ impl FaceGenCache {
     /// `.egm` beside the model: a one-shape part, or a shape with exactly the EGM's
     /// vertex count. Without one: a shape with an `.egm` of its own ([`shape_sibling`])
     /// of exactly its vertex count.
-    pub fn morph(&mut self, ctx: &mut ActorCtx, part: &PreparedPart, model: &str, fg: &FaceGen) -> Vec<Option<Handle<Mesh>>> {
+    pub fn morph(&mut self, ctx: &mut ActorCtx, part: &PreparedPart, model: &str, fg: &FaceGen) -> Vec<Option<Morphed>> {
         let mut out = vec![None; part.shapes.len()];
         let whole = self.egm(&ctx.models.data, &sibling(model, "egm"));
         for (i, s) in part.shapes.iter().enumerate() {
@@ -201,7 +204,8 @@ impl FaceGenCache {
             let mut mesh = (*s.cpu).clone();
             let Some(VertexAttributeValues::Float32x3(p)) = mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION) else { continue };
             egm.apply(p, &fg.fggs, &fg.fgga);
-            out[i] = Some(ctx.models.meshes.add(mesh));
+            let shaped = Arc::new(p.clone());
+            out[i] = Some((ctx.models.meshes.add(mesh), shaped));
             self.morphed_shapes += 1;
         }
         out

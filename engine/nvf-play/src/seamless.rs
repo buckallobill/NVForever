@@ -572,7 +572,7 @@ impl Plugin for SeamlessPlugin {
                 key: "seamless-door-transition",
                 group: crate::pause::GROUP_MENUS,
                 label: "Door transition",
-                note: "Instant: a ready door cuts at once; an unready one fades to black. Fade: every door fades to black and back. Fade, door opens a little: the door opens a little as it fades.",
+                note: "Instant: a ready door cuts at once, others fade to black. Fade: every door fades. Fade, door opens a little: it also opens a little as it fades.",
                 switches: "",
                 get: |_| false,
                 set: |_, _| {},

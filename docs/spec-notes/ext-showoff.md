@@ -80,6 +80,16 @@ this section).
     projectile-impact event, while the shot's reference is still there (its damage readable
     with `GetProjectileRefDamage`) [hypothesis: JIP's before ShowOff's]. The impacted
     reference is `0` for the terrain or anything not placed.
+- **`ShowOff:OnProjectileCreate`** and **`ShowOff:OnProjectileDestroy`** [documented: GECK
+  wiki, their pages, ShowOff 1.50]: run when a projectile is created and when it is about
+  to be destroyed. The calling reference is the projectile; the arguments are its source
+  actor and its source weapon (base form). Filters: `0::` the projectile's type, `1::` (or
+  `"first"::`) the owner. Flushed on load.
+  - NVForever runs the first from `Game::projectile_fired`, for each projectile of a shot,
+    after `ShowOff:OnFireWeapon` [hypothesis: the order], and the second from
+    `Game::projectile_gone` and `retire_deleted_projectile` while the shot's getters still
+    read (#10037). The page says a projectile made with `PlaceAtMe` runs the first too,
+    with no owner; NVForever runs neither for one [gap left].
 - **`ShowOff:OnPreProjectileExplode`** [documented: GECK wiki
   ShowOff:OnPreProjectileExplode, ShowOff 1.70]: runs when a projectile is about to
   explode. The calling reference is the projectile; the arguments are its owner and
@@ -367,7 +377,7 @@ their titles have a space where the name has an underscore).
 | Get/SetPlayerCanPickpocketEquippedItems (Get/SetPCCanStealEqItems) | off by default; on, the pickpocket menu lists the victim's equipped items, never a child's (`Game::pickpocket_worn`, `nvf_play::menu::model::Steal::worn`) [documented] |
 | ClearCinematicTextQueue (ClearQuestMessageQueue) | the quest lines waiting are dropped, as KillQuestUpdates [documented: "Clears the quest message queue"; hypothesis: the line on screen finishes] |
 | ToggleQuestMessages `[bOn]` | 0 hides every quest line (`UiRequests::quest_messages_off`, read by `nvf_play::script`), 1 shows them; 1 when that changed, 0 when unchanged; -1 or nothing reads 1 while they are on and 0 while off [documented; observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + ShowOffNVSE 184, 2026-11-23/24, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, read-only `PrintToConsole` probes `so_07_toggle_quest_messages` (`tools/capture/nvse/catalogs/wave4a_extenders.json`, #3679, calling `ToggleQuestMessages`, `-1`, `0`, `0`, no-arg, `1`, no-arg): `PROBE\|so_07_toggle_quest_messages\|1,1,1,0,0,1,1` and `w6d1_34_showoff_toggle_quest_msg_and_reset_int` (`tools/capture/nvse/catalogs/wave6d1_showoff_xnvse_events_observed.json`): `tqm=1,1,1,0,0,1\|ri=1,0\|fa=0,0,1\|ic(defLen=60,o0=[],ov=[interface\icons\w6d1.dds],clr=[])`; no DLL, PDB, or third-party source consulted] |
-| SetShowOffOnCornerMessageEventHandler (SetOnCornerMessageEventHandler) `1/0 handler [flag]` | each corner message queued (ShowMessage, MessageEx…) reaches the handlers with its text, icon type 0, icon path, sound path and seconds, an empty string as "<void>" [documented; observed: o49e, 2026-12-22]; ours run on the next frame, with the sound always "<void>" and without MessageExAlt's [design], where the original runs them in the frame the message is queued, passes a sound for an item's notice and sends MessageExAlt's too [observed: o49b, o49e; observer check 9041-itr-corner-message-arguments]; the lines `nvf-play`'s systems push straight into the corner (a challenge, a critical hit, a note) too, once each, not a repeat the corner leaves out [design, #9041]; a handler's SetUIString on the shown message's icon (`HUDMainMenu/Messages/*:2` `filename`) holds until the next message in ours [design, #9217]; in the original the message's own icon replaces it when the message comes on (hud.md §14.11) [observed: o49g, 2026-12-22; observer check 9217-corner-message-icon-tile] |
+| SetShowOffOnCornerMessageEventHandler (SetOnCornerMessageEventHandler) `1/0 handler [flag]` | each corner message queued (ShowMessage, MessageEx…) reaches the handlers with its text, icon type 0, icon path, sound path and seconds, an empty string as "<void>" [documented; observed: o49e, 2026-12-22]; run in the frame the message is queued, MessageExAlt's too, and not for quest notices [observed: o49b, o49e, #9310; ours: inside the queueing call]; ours always pass "<void>" for the sound [design], where the original passes one for an item's notice [observed: o49e]; the lines `nvf-play`'s systems push straight into the corner (a challenge, a critical hit, a note) too, once each, not a repeat the corner leaves out [design, #9041]; a handler's SetUIString on the shown message's icon (`HUDMainMenu/Messages/*:2` `filename`) holds until the next message in ours [design, #9217]; in the original the message's own icon replaces it when the message comes on (hud.md §14.11) [observed: o49g, 2026-12-22; observer check 9217-corner-message-icon-tile] |
 | FreezeAmmoRegen `[toggle]` | whether it was frozen; while frozen no regenerating weapon gains rounds (`fnv_combat::attack::Cycle::regen_frozen`) [documented] |
 | PatchFreezeTime | nothing to do: NVForever never stops loading cells while FreezeTime holds the clock [documented: the patch's only effect] |
 | ResetInteriorAlt (IWantThisRoomCleanRightNow) `cell` | ResetInterior that also brings back dead actors flagged to respawn (`FormChanges::expired_cells_full`, `crate::respawn`) [documented]; returns `1` for an interior cell and `0` for a non-cell `WEAP` or null form [observed: 2026-11-24, Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9, ShowOffNVSE 184, `GSDocMitchellHouse` (`0x00103DF9`) / `GSMapMarker` (`0x000CDF51`), 10 official base masters, `tools/capture/nvse/catalogs/wave6d1_showoff_xnvse_events_observed.json` probes `w6d1_34_showoff_toggle_quest_msg_and_reset_int` (`ri=1,0`) and `w6d1p3_34_ext_cell_and_quat_neg` (`ext(t=0,isInt=0,ri=0)`); no DLL, PDB, or third-party source consulted]; an exterior cell refused (0) [hypothesis, as ResetInterior] |
@@ -480,7 +490,14 @@ RemoveAllItemsShowOff.
   action, `set_weapon_out` / `hud_tick` still dispatches PRE-update while `IsWeaponOut`
   reads `0` [design]. Save restore writes `extra` directly without firing a spurious
   unholster event [design].
-- [design] All three events short-circuit on `Game::handled(...)` before allocating
+- **`ShowOff:OnWeaponHolster`** [documented: GECK wiki,
+  [ShowOff:OnWeaponHolster](https://geckwiki.com/index.php?title=ShowOff%3AOnWeaponHolster),
+  ShowOff 1.80]: runs whenever a weapon is holstered; the calling reference is the actor
+  and the single argument the weapon. NVForever runs it as IsWeaponOut goes from 1 to 0
+  (`Game::set_weapon_out`, `hud_tick` for `SetWeaponOut 0`, `HolsterWeapon`), which is
+  when the put-away begins on a drawn body, with IsWeaponOut still 1 inside [hypothesis:
+  from the unholster event's timing], and not for a dead actor [design] (#10037).
+- [design] All these events short-circuit on `Game::handled(...)` before allocating
   argument vectors or resolving weapon forms, leaving unmodded vanilla gameplay
   unchanged with zero allocations. No ShowOff NVSE DLL, PDB, or C++ source code was
   consulted.

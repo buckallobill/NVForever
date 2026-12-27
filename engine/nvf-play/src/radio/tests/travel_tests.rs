@@ -85,7 +85,7 @@ fn app() -> (App, Files) {
             initially_disabled: false,
             enable_parent: None,
         });
-        places.station_ref.insert(base, placed);
+        places.transmitters.insert(base, vec![placed]);
         let broadcast = Broadcast { range: radio::BroadcastRange::Radius, radius: 5000.0, static_percent: 0.0, cell: 1, world: Some(WORLD), exterior: Some((WORLD, exterior)) };
         places.sites.insert(placed, Site { base, initially_disabled: false, broadcast: Some(broadcast) });
     }

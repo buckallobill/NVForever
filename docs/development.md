@@ -343,7 +343,11 @@ engine/         Bevy workspace (its own):
   nvf-viewer    asset viewer
   nvforever     the game: world streaming, terrain, LOD, sky, water, trees, actors, AI,
                 combat, enhanced graphics, crash reports
+  nvf-base      the state every part of the game reads (play state, location, the simulation,
+                the pause clock, loading), below nvf-play and off wasmtime
   nvf-play      --play: player, physics, activation, menus, HUD, dialogue, audio, scripts
+  nvf-shader-types  shared GPU uniform types
+  nvf-tool-kit      shared egui widgets for live tools
 schemas/fnv/    record layouts as data (fnv.schema/1)
 schemas/nif/    NIF block layouts as data (fnv.nif.schema/1)
 schemas/script/ script function catalogue as data

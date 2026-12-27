@@ -3,7 +3,7 @@ name = "free-turn-fire-hold"
 source = "owner 2026-12-16, #8374 (engine/nvf-play/src/control.rs detach_camera, free_mode, fire_hold; Gameplay › Camera): with Detached third-person camera and 360 with the weapon out on, firing the 9mm pistol from the hip while running back towards the camera turns the body to face where the camera looks and the camera goes behind it; the body keeps facing the camera's way for 2 s after the trigger is let go, then turns to the way it runs again"
 note = "In a home of its own (the start's switches are kept in the INI). Both rows on from the start; third person at 3 s; running back towards the camera from 5 s (the body turns to face it), the pistol drawn at 7 s (360 with the weapon out: it still runs facing the camera), Use held from 10 s to 10.3 s, stopped at 15 s. The 2 s hold ends at about 12.3 s"
 areas = ["controls", "player-body"]
-paths = ["engine/nvf-play/src/control.rs"]
+paths = ["engine/nvf-play/src/control.rs", "engine/nvf-base/src/locks.rs"]
 env = { NVFOREVER_HOME = "free-turn-fire-hold-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_EQUIP = "000E3778", NVF_PLAY_TEST_GIVE = "0008ED03:50", NVF_PLAY_TEST_START_SETTINGS = "detached-camera,detached-camera-weapon-out", NVF_PLAY_TEST_CONTROL = "3:view,7:weapon,10:fire,10.3:fire", NVF_PLAY_TEST_MOVE = "5:-1:0,15:0:0" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12"]
 run_seconds = 16

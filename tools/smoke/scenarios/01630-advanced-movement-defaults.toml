@@ -2,7 +2,7 @@
 name = "advanced-movement-defaults"
 source = "owner 2026-11-16 (\"make sure all advanced movement features are off by default except the improved/advanced recoil\"), and 2026-11-30 (Weapon Inertia on by default, #4682 and #4940; engine/nvforever/src/main.rs, nvf_play::inertia::log_switches): with no switch given (an unattended run reads no INI) the Global Toggle, Advanced Recoil and Weapon Inertia are on and Movement Inertia, Weapon Handling, Animation Smoothing and Camera Motion are off: no glide, no eased crouch, the original's draw pace, the arms' sway, no head bob"
 areas = ["player-body", "settings"]
-paths = ["engine/nvforever/src/main.rs", "engine/nvf-play/src/inertia.rs", "engine/nvf-play/src/player.rs", "engine/nvforever/src/settings.rs"]
+paths = ["engine/nvforever/src/main.rs", "engine/nvf-play/src/inertia.rs", "engine/nvf-play/src/player.rs", "engine/nvf-base/src/player.rs", "engine/nvforever/src/settings.rs"]
 env = { NVF_PLAY_TEST_MOVE = "5:1:0,8:0:0", NVF_PLAY_TEST_CONTROL = "10:sneak,12:sneak" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12"]
 run_seconds = 16

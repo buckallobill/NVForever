@@ -41,6 +41,8 @@ use bevy::prelude::*;
 use nvf_play::pause::GROUP_MENUS;
 use nvf_play::settings::{add_choice_list, add_setting, choice_index, ChoiceList, Setting, Slider};
 
+#[cfg(test)]
+mod default_menu;
 mod motion_budget;
 mod shader_budget;
 

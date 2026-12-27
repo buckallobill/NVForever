@@ -1402,13 +1402,14 @@ fn keep_text(ui: &mut Ui, t: TileId, name: &str, want: &str) {
     }
 }
 
-/// The five tabs made from their template under the tab line, each kept for good; whether any was
-/// made.
-fn ensure_tabs(ui: &mut Ui, tabs: &mut Vec<RowTile<usize>>) -> Result<bool, String> {
-    if tabs.len() == 5 && tabs.iter().all(|t| ui.is_live(t.tile)) {
+/// The tabs made from their template under the tab line, in the order shown (`Page::order`: the
+/// five, and the Social tab after Quests in a co-op session), each kept while it is shown;
+/// whether any was made.
+fn ensure_tabs(ui: &mut Ui, tabs: &mut Vec<RowTile<usize>>, social: bool) -> Result<bool, String> {
+    let keys = Page::Data.order(social);
+    if tabs.len() == keys.len() && tabs.iter().zip(keys).all(|(t, k)| t.key == *k && ui.is_live(t.tile)) {
         return Ok(false);
     }
-    let keys = [0, 1, 2, 3, 4];
     let wanted: Vec<Wanted<'_, usize>> = keys.iter().map(|key| Wanted { key, name: TAB_ROW }).collect();
     let tabline = resolve_tile(ui, TABLINE).map(|t| ui.path_of(t)).unwrap_or_else(|| TABLINE.to_string());
     if !list::reconcile(ui, &tabline, TAB_TEMPLATE, tabs, &wanted) {
@@ -1419,13 +1420,13 @@ fn ensure_tabs(ui: &mut Ui, tabs: &mut Vec<RowTile<usize>>) -> Result<bool, Stri
 }
 
 /// What the tab line is told: as ITEMS' tabs (`inventory_menu::write_tabs`), the words the
-/// hand-built page's (`Page::tabs`).
+/// hand-built page's (`Page::tab_name`); the current tab by its place on the line.
 fn write_tabs(ui: &mut Ui, tabs: &[RowTile<usize>], tab: usize) {
-    put(ui, TABLINE, "_ButtonCount", Value::Num(5.0));
-    put(ui, TABLINE, "_CurrentTab", Value::Num(tab as f64));
-    let words = Page::Data.tabs();
+    put(ui, TABLINE, "_ButtonCount", Value::Num(tabs.len() as f64));
+    let at = tabs.iter().position(|r| r.key == tab).unwrap_or(tab);
+    put(ui, TABLINE, "_CurrentTab", Value::Num(at as f64));
     for row in tabs {
-        ui.write_changed(row.tile, "string", text(words[row.key]));
+        ui.write_changed(row.tile, "string", text(Page::Data.tab_name(row.key)));
         if find_named(ui, row.tile, TAB_INNER).is_some() {
             ui.write_changed(row.tile, fnv_ui::input::NO_ORIGIN, Value::Num(1.0));
         }
@@ -1912,6 +1913,9 @@ pub struct MapTiles {
     local_image: Option<Handle<Image>>,
     /// The frames of this visit to a tab drawn from the file, by what drew them ([`settle`]).
     frames: Frames,
+    /// A co-op session is on: the tab line has the Social tab too (`Page::order`), drawn by
+    /// hand when it is the one shown (it is not one of [`TILED_TABS`]).
+    pub social: bool,
     /// [`CUT_AID`] and its time.
     pub cut: Option<String>,
     pub cut_until: Option<f32>,
@@ -1995,7 +1999,7 @@ pub(crate) fn page(ui: &mut Ui, new: Option<Shown>, late: bool, tiles: &mut MapT
         w.checked = check_file(ui, tiles.cut.as_deref(), tab)?;
         w.checked_tab = tab;
     }
-    let made = ensure_tabs(ui, &mut w.tabs)?;
+    let made = ensure_tabs(ui, &mut w.tabs, tiles.social)?;
     let mut changed = false;
     if let Some(s) = new {
         let rows_dead = !w.rows.iter().flatten().all(|r| ui.is_live(r.tile)) || !w.objectives.iter().all(|r| ui.is_live(r.tile)) || !w.world.all_live(ui) || !w.local.all_live(ui);
@@ -2269,6 +2273,7 @@ fn pass(p: &mut MapPage<'_>, late: bool) -> Option<Result<TileId, String>> {
         return None;
     }
     let (tab, device) = (pip.tab(), pip.frame == Frame::Device);
+    p.tiles.social = pip.social;
     let script = p.script.as_mut()?.bypass_change_detection();
     script.rt.as_ref()?.game.ui_files.as_ref()?;
     let data = p.data.as_mut()?;
@@ -2669,8 +2674,9 @@ pub(crate) fn feed(mut script: ResMut<ScriptState>, switch: Res<TileMenus>, from
     let mut input = fnv_ui::input::Input { at, press: mobile.press() || aid_press || devices.mouse.just_pressed(MouseButton::Left), ..Default::default() };
     let pad_menu = crate::pad::MenuAt { code: Some(fnv_game::game::menus::MAP), tab: pip.tab() };
     let physical = frame_keys(&mut input, &devices, game, pad_menu);
-    let report = fnv_game::ui_input::step(game, &[menu], &input, &fnv_ui::input::no_measure);
+    let mut report = fnv_game::ui_input::step(game, &[menu], &input, &fnv_ui::input::no_measure);
     let ui = &game.ui_tree;
+    list::press_beside_marker(ui, &[menu], &input, &mut report);
     log_report(ui, &report);
     let tab = pip.tab();
     // What each click and the pointer's move stand for, read before anything changes.
@@ -2746,7 +2752,7 @@ pub(crate) fn feed(mut script: ResMut<ScriptState>, switch: Res<TileMenus>, from
             data.push_act(Act::PaneTo(v as f32));
         }
     }
-    if let Some((was, is)) = over.filter(|_| !mobile.control) {
+    if let Some((was, is)) = over.filter(|_| !mobile.control && tiles.drag.is_none() && tiles.pane_drag.is_none()) {
         let w = &tiles.written;
         // Off the selected row: no longer boxed, as the hand-built row's pointer leaving.
         if let Some(DataTile::Row(j)) = was.filter(|_| was != is) {

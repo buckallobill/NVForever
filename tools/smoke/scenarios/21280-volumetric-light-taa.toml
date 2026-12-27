@@ -2,7 +2,7 @@
 name = "volumetric-light-taa"
 source = "[design, #3032 stage 3] docs/design/volumetric-medium.md (The near grid and the light in the air), engine/nvforever/src/medium_air*.rs and its shaders: the volumetric-light run under native TAA at a fixed 1280x720, so the depth is single-sampled and the composite's single-sampled variant is the one asked for: the light is wanted, its gate opens, the pipelines compile, the terrain map and the cloud shadow are in use, and the grid pass and the composite draw, without a 'not drawn' reason or a shader, pipeline or rendering error"
 areas = ["renderer", "graphics", "weather"]
-paths = ["engine/nvforever/src/medium_air*", "engine/nvforever/src/graphics.rs", "engine/nvforever/src/terrain_shadows.rs", "engine/nvforever/src/sun_visibility.rs", "engine/nvforever/src/settings.rs", "engine/nvf-play/src/settings_layout.rs", "crates/nvf-settings-layout/src/lib.rs", "engine/nvforever/src/shafts.rs", "engine/nvforever/src/taa.rs"]
+paths = ["engine/nvf-shader-types/src/lib.rs", "engine/nvforever/src/medium_air*", "engine/nvforever/src/graphics.rs", "engine/nvforever/src/terrain_shadows.rs", "engine/nvforever/src/sun_visibility.rs", "engine/nvforever/src/settings.rs", "engine/nvf-play/src/settings_layout.rs", "crates/nvf-settings-layout/src/lib.rs", "engine/nvforever/src/shafts.rs", "engine/nvforever/src/taa.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PIPELINE_LOG = "1" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "17.5", "--weather", "NVWastelandClear", "--size", "1280x720", "--sun-shadows", "--graphics-only", "terrain-shadows,cloud-shadows,volumetric-light,taa"]
 run_seconds = 30

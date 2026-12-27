@@ -48,7 +48,7 @@ pub fn tape_of(data: &GameData, n: &crate::data::NoteDef) -> Option<Tape> {
 
 /// Whether a line names `speaker`: its fixed speaker (ANAM) is the speaker, or one of
 /// its conditions is `GetIsID <speaker> == 1` on the subject.
-fn names(d: &InfoDef, speaker: FormId) -> bool {
+pub fn names(d: &InfoDef, speaker: FormId) -> bool {
     d.speaker == Some(speaker) || d.conditions.iter().any(|c| is_id(c) == Some(speaker))
 }
 
@@ -57,7 +57,8 @@ fn names_any(d: &InfoDef) -> bool {
     d.speaker.is_some() || d.conditions.iter().any(|c| is_id(c).is_some())
 }
 
-fn is_id(c: &Condition) -> Option<FormId> {
+/// The base a `GetIsID <base> == 1` condition on the subject names.
+pub fn is_id(c: &Condition) -> Option<FormId> {
     if c.function != GET_IS_ID || c.run_on != RunOn::Subject || c.cmp != Cmp::Eq || c.rhs != Operand::Value(1.0) {
         return None;
     }

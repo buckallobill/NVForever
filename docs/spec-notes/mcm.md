@@ -137,6 +137,13 @@ tree and functions), **fixed** (wrong before #2298, right now), **partly**, **op
   recalculate that expression before the script reads it, so an override of
   its result alone cannot reliably stand in for a press. Clear the native
   input when MCM opens or the existing timeout expires.
+- [design] A visit whose window never opened says why in the log once
+  (`tiles::mods::blank_visit`, #8720): when the click's time is up, at the same
+  frame when MCM's trigger is not in the start menu at all, or when the page is
+  left before either (players leave a blank page within a second). The line has the
+  frames of the visit, whether the trigger was clicked, MCM's tiles and the UIO entries
+  for it when the trigger is missing, and the last error MCM's script stopped with,
+  which the log itself says only at its 1st, 10th, 100th … time.
 
 ### 2.5 Drawing
 

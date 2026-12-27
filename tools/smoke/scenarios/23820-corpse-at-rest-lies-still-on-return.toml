@@ -1,0 +1,17 @@
+[[scenario]]
+name = "corpse-at-rest-lies-still-on-return"
+source = "#10151: a corpse at rest ran its ragdoll again when its cell loaded, and jumped. The two feral ghouls by McBride House (no script of their own that takes them away) are killed by test hits and left until they lie still; the player goes into the Prospector Saloon (coc) and comes back (cow): both are put back at rest in the pose they lay in, no physics run"
+areas = ["world"]
+paths = ["engine/nvforever/src/ragdoll.rs", "engine/nvforever/src/ragdoll/saved.rs", "engine/nvforever/src/deaths.rs", "crates/fnv-phys/src/ragdoll.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_HIT = "8:0x000CEA65:900:WeapSniperRifle,8.2:0x000CEA66:900:WeapSniperRifle", NVF_PLAY_TEST_CONSOLE = "34:coc GSProspectorSaloonInterior;34.3:close;46:cow WastelandNV 1 -9;46.3:close" }
+args = ["--play", "--world", "WastelandNV", "--pos=4700,-35300,7950", "--heading", "130", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 66
+expect = [
+  { re = 'combat: Feral Ghoul 0x000CEA6[56] killed', count = 2, label = "both ghouls are killed" },
+  { re = 'ragdoll: actor 000CEA6[56] at rest at', until = 'console: Travelling to WastelandNV \(1, -9\)', count = 2, label = "both lie still before the player leaves" },
+  { re = 'ragdoll: actor 000CEA6[56] at rest at .*after 0\.0 s of physics', after = 'console: Travelling to WastelandNV \(1, -9\)', count = 2, label = "both are put back at rest as the player comes back" },
+  { re = 'ragdoll: actor 000CEA6[56] at rest at .*after (\d+\.\d) s of physics', after = 'console: Travelling to WastelandNV \(1, -9\)', range = [0, 0], all = true, label = "neither runs its ragdoll again (#10151)" },
+]
+forbid = [
+  { re = 'ragdoll: actor 000CEA6[56]: nothing within', label = "the ground is still under them" },
+]

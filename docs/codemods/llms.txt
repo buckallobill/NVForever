@@ -10,7 +10,7 @@
 - docs/codemods/blender-glb-workflow.md: Clean-room glTF 2.0 (.glb) asset creation workflow.
 - docs/design/code-mods.md: API 0.1/0.2 platform architecture, sandbox budgets, and config schema.
 - docs/design/code-mods-0.3.md: API 0.3 architecture for all 8 pillars and controller input (coop-net, world-builder, render-fx, mod-interop, anim-ik, ui-menus, dev-tools, world-sim, pad-input, player-facing, visual-share).
-- docs/design/code-mods-0.4.md: API 0.4 architecture for gameplay and world extensions (radio-audio, combat-vats, camera-cinematic, world-destruct, procedural-gfx, external-bridge, world-builder-v04, vfx-render-v04, anim-ik-v04, dialogue-v04, events-v04, API 0.4 Luau host).
+- docs/design/code-mods-0.4.md: API 0.4 architecture for gameplay and world extensions (radio-audio, combat-vats, camera-cinematic, world-destruct, procedural-gfx, external-bridge, world-builder-v04, vfx-render-v04, anim-ik-v04, dialogue-v04, forms-v04, events-v04, API 0.4 Luau host).
 - docs/design/code-mods-0.4-animation.md: Code Mods 0.4 character motion tier (pose and movement claims, physical rigs on living actors, motion kernels, motion events).
 
 ## Canonical WIT Contracts

@@ -1,0 +1,20 @@
+[[scenario]]
+name = "ttw-prime-past-parked-vertibirds"
+source = "#9535: past the second vertibird on Liberty Prime's march he turned round and set out on 208,000 units: the third (0x0A088AF0) cut the ground of the marker he is to shoot it from, and the one at the bridge's end (0x0A079FD1) the lane to the fourth's marker, both by their rotor tips"
+note = "Needs Tale of Two Wastelands' Data folder in NVF_TTW_DATA. The march is taken up at stage 22: the first two vertibirds are shot down and burn some 110 s, until their last damage stage disables them (Disable from the console does nothing on them: they have an enable parent), and he is put short of the second one's marker. He is not named in --npc-packages. The two may go some 0.2 s apart, and asked in between he finds the long way for a moment, so turning round counts once he has set out for the third; a build where he never does fails on the order. The third burns some 100 s before stage 23"
+areas = ["ai", "navmesh", "packages"]
+paths = ["crates/fnv-nav/src/obstacles.rs", "crates/fnv-collide/src/nif.rs", "engine/nvforever/src/nav.rs"]
+requires = ["NVF_TTW_DATA"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.5", NVF_PLAY_TEST_CONSOLE = "4:setstage 0A06023F 1;4.4:close;6:setstage 0A06023F 10;6.4:close;7:setstage 0A06023F 20;7.4:close;7.5:0A07FC39.damageobject 1000;7.9:close;8:setstage 0A06023F 21;8.4:close;8.5:0A07FC3B.damageobject 1000;8.9:close;9:setstage 0A06023F 22;9.4:close;10:0A05FD25.moveto 0A0AE23E -1000 0 0;10.4:close;11:set MQ11.LDSequenceStart to 1;11.4:close;12:0A05FD25.evp;12.4:close;13:player.moveto 0A05FD25 -700 0 0;13.4:close;60:player.moveto 0A05FD25 -700 0 0;60.4:close;90:player.moveto 0A05FD25 -700 0 0;90.4:close;120:player.moveto 0A05FD25 -700 0 0;120.4:close;150:player.moveto 0A05FD25 -700 0 0;150.4:close;180:player.moveto 0A05FD25 -700 0 0;180.4:close;210:player.moveto 0A05FD25 -700 0 0;210.4:close;240:player.moveto 0A05FD25 -700 0 0;240.4:close" }
+args = ["--data", "{env:NVF_TTW_DATA}", "--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--world", "Wasteland", "--pos", "40500,-43400,11700", "--play", "--no-voice", "--no-messages"]
+run_seconds = 280
+timeout = 1500
+order = [[
+  { re = 'MQ11LDPrimeREF: walks to \(50\d\d\d, ', label = "he goes up to the third" },
+  { re = 'script: MQ11LD stage 23 set', label = "the third is shot down" },
+  { re = 'MQ11LDPrimeREF: walks to \(5487\d, -4423\d, ', label = "he goes on to the fourth's marker" },
+]]
+expect = [
+  { re = 'nav: .* ([1-9]\d*) cut less than their bounds, by their collision', range = [1, 1000], label = "obstacles cut by what is solid of them" },
+]
+forbid = [{ re = 'MQ11LDPrimeREF: goes a long way round', after = 'MQ11LDPrimeREF: walks to \(50\d\d\d, ', label = "he turns round" }]

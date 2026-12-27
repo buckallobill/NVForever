@@ -445,12 +445,10 @@ impl Game<'_> {
         if self.is_immune(victim) {
             return false;
         }
-        let data = self.data;
-        let health: Vec<&crate::data::EffectItem> = blast
+        let health: Vec<crate::data::EffectItem> = blast
             .enchantment
-            .and_then(|e| data.effect_items.get(&e))
+            .map_or_else(Vec::new, |e| self.effect_list(e).into_owned())
             .into_iter()
-            .flatten()
             .filter(|ei| {
                 let Some(m) = self.magic_effect_def(ei.effect) else { return false };
                 let harmful = m.has(crate::data::MagicEffectDef::DETRIMENTAL) || m.has(crate::data::MagicEffectDef::HOSTILE);

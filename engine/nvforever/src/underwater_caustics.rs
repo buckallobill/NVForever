@@ -31,31 +31,14 @@ use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::render::camera::TemporalJitter;
 use bevy::render::diagnostic::RecordDiagnostics;
-use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, ExtractComponent, ExtractComponentPlugin, UniformComponentPlugin};
+use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, ExtractComponentPlugin, UniformComponentPlugin};
 use bevy::render::render_resource::binding_types::{sampler, texture_2d, texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer};
 use bevy::render::render_resource::*;
 use bevy::render::renderer::{RenderContext, RenderDevice, ViewQuery};
 use bevy::render::view::{ExtractedView, ViewTarget};
 use bevy::render::{Render, RenderApp, RenderStartup, RenderSystems};
 
-#[derive(Component, ExtractComponent, Clone, Copy, ShaderType)]
-#[extract_app(bevy::render::RenderApp)]
-struct UnderwaterCaustics {
-    world_from_view: Mat4,
-    // Perspective x/y scales, near plane, time.
-    projection: Vec4,
-    viewport: Vec4,
-    sun: Vec4,
-    // Surface height, minimum cell x/y, cell size.
-    water: Vec4,
-    // Effective camera fog near, far and alpha; written by underwater_fog in PostUpdate.
-    fog: Vec4,
-    // Matching-height, loaded water planes, one bit per cell (row-major).
-    wet: UVec4,
-    // xy: the NDC shift the view's jitter gave the depth this frame ([`jitter_ndc`]); zero
-    // without jitter. Written in the render world by [`follow_jitter`].
-    jitter: Vec4,
-}
+use nvf_shader_types::UnderwaterCaustics;
 
 /// The NDC shift the view's [`TemporalJitter`] gives what it draws (the vendored bevy_render:
 /// camera.rs `TemporalJitter::jitter_projection`, applied by view/mod.rs

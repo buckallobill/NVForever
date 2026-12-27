@@ -931,8 +931,8 @@ what the game built. `read-game-clip`: §25. [design]
 - **Seen.** At the gecko spot a gecko's bite reached the motion tier as `melee-start`
   [observed 2026-12-09, smoke `codemod-motion-creatures`]; the mapping has a unit test
   (`npc_attacks_and_reloads_become_motion_events`). [design]
-- **Limits.** An NPC's reload time is its clip's length, not scaled by its reload speed
-  (the player's divides by its weapon's reload rate). An NPC reload was not seen in game
+- **Limits.** An NPC's reload time is its clip's length at its Agility's rate since #10123
+  (the player's divides by its weapon's reload rate, perks included). An NPC reload was not seen in game
   in this run. [hypothesis]
 
 ## 23. Weapon types in the intent (2026-12-09)

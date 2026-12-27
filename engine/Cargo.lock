@@ -5864,6 +5864,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "nvf-base"
+version = "0.10.1"
+dependencies = [
+ "bevy",
+ "fnv-esm",
+ "fnv-game",
+ "fnv-sim",
+ "fnv-ui",
+ "fnv-util",
+ "fnv-vfs",
+ "fnv-world",
+]
+
+[[package]]
 name = "nvf-build"
 version = "0.10.1"
 
@@ -5929,7 +5943,6 @@ version = "0.10.1"
 dependencies = [
  "arboard",
  "bevy",
- "bevy_egui",
  "bevy_winit",
  "directories",
  "fnv-actor",
@@ -5956,6 +5969,7 @@ dependencies = [
  "infinitier_bik_decoder",
  "jiff",
  "nvf-assets",
+ "nvf-base",
  "nvf-build",
  "nvf-coop",
  "nvf-settings-layout",
@@ -6017,6 +6031,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nvf-shader-types"
+version = "0.10.1"
+dependencies = [
+ "bevy",
+]
+
+[[package]]
 name = "nvf-signal"
 version = "0.10.1"
 dependencies = [
@@ -6033,6 +6054,16 @@ dependencies = [
  "getrandom 0.3.4",
  "nvf-signal",
  "tungstenite",
+]
+
+[[package]]
+name = "nvf-tool-kit"
+version = "0.10.1"
+dependencies = [
+ "bevy",
+ "bevy_egui",
+ "fnv-util",
+ "nvf-play",
 ]
 
 [[package]]
@@ -6083,6 +6114,7 @@ dependencies = [
  "fnv-script",
  "fnv-sim",
  "fnv-spt",
+ "fnv-ui",
  "fnv-util",
  "fnv-vfs",
  "fnv-voice",
@@ -6100,8 +6132,10 @@ dependencies = [
  "nvf-play",
  "nvf-rtgi",
  "nvf-rtgi-live",
+ "nvf-shader-types",
  "nvf-signal",
  "nvf-signal-server",
+ "nvf-tool-kit",
  "objc2 0.6.5",
  "objc2-metal 0.3.2",
  "objc2-metal-fx",

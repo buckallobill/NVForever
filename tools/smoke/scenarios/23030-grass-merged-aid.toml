@@ -2,7 +2,7 @@
 name = "grass-merged-aid"
 source = "PR #7488, docs/spec-notes/grass.md [design]: the test aid NVF_GRASS_MERGED=1 keeps the earlier way for the whole run (one merged mesh per cell quadrant and grass type), to compare the two paths; the plants are still made, and none goes into instance records"
 areas = ["renderer", "grass"]
-paths = ["engine/nvforever/src/grass.rs", "engine/nvforever/src/grass.wesl"]
+paths = ["engine/nvf-shader-types/src/lib.rs", "engine/nvforever/src/grass.rs", "engine/nvforever/src/grass.wesl"]
 env = { NVF_GRASS_MERGED = "1", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SHOTS = "12:grass_merged.png" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--pos=-67900,1400,8500", "--hour", "12"]
 run_seconds = 20

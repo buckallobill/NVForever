@@ -1,0 +1,10 @@
+[package]
+name = "nvf-shader-types"
+description = "Shared GPU uniform types for NVForever"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+bevy.workspace = true

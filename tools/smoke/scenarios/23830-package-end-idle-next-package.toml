@@ -1,0 +1,29 @@
+[[scenario]]
+name = "package-end-idle-next-package"
+source = "#9506 (docs/spec-notes/idles.md §15.1): what the next package does to a package's end idle, the three cases measured in the original [observed: p87a_package_end_idle_then_walk_9506, p87c_next_package_during_the_end_idle_9506]"
+note = "Searchlight Airport's runway, cleared, base game only, as in the jobs. A placed Ranger (0x00146AE8) is given a stock Travel package with an end idle (0x00127465), whose target is moved some 350 units ahead of it. FF000000: Must Complete as in the data, the package taken off during the idle: it stands to the idle's end. FF000001: the same, a second package (0x00127A67) added instead: the idle stops. FF000002: Must Complete cleared, the package taken off: the idle does not hold it"
+areas = ["idles", "ai", "packages"]
+paths = ["engine/nvforever/src/end_idles.rs", "engine/nvforever/src/idles.rs", "crates/fnv-game/src/idles.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_CONSOLE = "1:killall;1.3:close", NVF_PLAY_TEST_SCRIPT = "2:moveto:0x00146951:player:-419:405:0,2:moveto:0x00127463:player:161:560:0,2:moveto:0x00127A59:player:837:741:0,3:call:player:PlaceAtMe:0x00146AE8:1:300:0,3.5:moveto:0xFF000000:player:-178:470:0,5:call:0xFF000000:AddScriptPackage:0x00127465,7.7:call:0xFF000000:RemoveScriptPackage,18:call:0xFF000000:Disable,19:call:player:PlaceAtMe:0x00146AE8:1:300:0,19.5:moveto:0xFF000001:player:-178:470:0,21:call:0xFF000001:AddScriptPackage:0x00127465,23.7:call:0xFF000001:AddScriptPackage:0x00127A67,34:call:0xFF000001:Disable,35:call:-:SetPackageFlag:0x00127465:2:0,35:call:player:PlaceAtMe:0x00146AE8:1:300:0,35.5:moveto:0xFF000002:player:-178:470:0,37:call:0xFF000002:AddScriptPackage:0x00127465,39.7:call:0xFF000002:RemoveScriptPackage" }
+args = ["--world", "WastelandNV", "--pos=33601,-118588,6100", "--play", "--plugins", "FalloutNV.esm", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 50
+order = [[
+  { re = 'idle: 0xFF000000 plays LooseWaveHello .*\(PackageEnd\), played out: its package must complete', label = "Must Complete: the idle plays out" },
+  { text = "test aid calls RemoveScriptPackage on 0xFF000000", label = "the package is taken off during it" },
+  { re = 'idle hold: 0xFF000000 .* may walk again: its idle has gone', label = "it walks when the idle has ended" },
+], [
+  { re = 'idle: 0xFF000001 plays LooseWaveHello .*\(PackageEnd\), played out: its package must complete', label = "the second one's idle plays" },
+  { re = 'test aid calls AddScriptPackage on 0xFF000001', label = "a script adds another package during it" },
+  { re = 'idle hold: 0xFF000001 .* does not play its package.s end idle out: a script gave it another package', label = "the idle stops" },
+], [
+  { re = 'idle: 0xFF000002 plays LooseWaveHello .*\(PackageEnd\)\s*$', label = "Must Complete cleared: nothing holds the third one" },
+  { text = "test aid calls RemoveScriptPackage on 0xFF000002", label = "its package is taken off during the idle" },
+]]
+expect = [
+  { gap = ["test aid calls RemoveScriptPackage on 0xFF000000", "0xFF000000 (FF000000) may walk again"], range = [0.8, 3], label = "it stands for the rest of the idle" },
+  { gap = ["idle: 0xFF000000 plays LooseWaveHello", "0xFF000000 (FF000000) may walk again"], range = [3.25, 3.6], label = "3.37 s in all, the clip and both fades (#10179); 3.35 to 3.42 s in the original" },
+  { gap = ["0xFF000001 (FF000001) does not play its package", "0xFF000001 (FF000001) may walk again"], range = [0, 0.5], label = "the second one walks at once" },
+]
+forbid = [
+  { re = 'idle hold: 0xFF000002 .* stands while its idle shows', label = "the third one held in place" },
+]

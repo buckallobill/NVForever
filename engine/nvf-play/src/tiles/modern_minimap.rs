@@ -42,6 +42,8 @@ pub struct Request {
     pub half: f32,
     /// The camera's height over the player, game units (`_CameraOffset`).
     pub offset: f32,
+    /// Counter-clockwise rotation of world displacements into picture space, in radians.
+    pub basis: f32,
 }
 
 /// The render the tiles ask for this frame, if any: `_Render` true, local map mode active
@@ -63,7 +65,10 @@ pub fn request(ui: &Ui) -> Option<Request> {
     }
     let half = get("_FrustumSize").filter(|h| *h > 0.0)? as f32;
     let centre = [get("_PlrX")? as f32, get("_PlrY")? as f32, get("_PlrZ").unwrap_or(0.0) as f32];
-    Some(Request { centre, half, offset: get("_CameraOffset").unwrap_or(10000.0) as f32 })
+    // Match the axes the menu uses for the origin displacement. The image
+    // tile applies its own additional turn around the player's pivot.
+    let basis = get("_CellDeg").unwrap_or_default().rem_euclid(360.0).to_radians() as f32;
+    Some(Request { centre, half, offset: get("_CameraOffset").unwrap_or(10000.0) as f32, basis })
 }
 
 /// After a render: the picture's centre for the file's placement, and the picture's name
@@ -151,7 +156,22 @@ mod tests {
     fn a_render_is_asked_only_while_render_reads_true() {
         assert_eq!(request(&ui("0", [1000.0, -500.0])), None);
         let r = request(&ui("1", [1000.0, -500.0])).unwrap();
-        assert_eq!(r, Request { centre: [1000.0, -500.0, 300.0], half: 2048.0, offset: 10000.0 });
+        assert_eq!(r, Request { centre: [1000.0, -500.0, 300.0], half: 2048.0, offset: 10000.0, basis: 0.0 });
+    }
+
+    #[test]
+    fn request_takes_the_picture_basis_from_the_live_cell_angle_only() {
+        let mut tree = ui("1", [0., 0.]);
+        let root = tree.find_tile(ROOT).unwrap();
+        tree.set_trait(root, "_CellDeg", fnv_ui::Value::Num(-450.));
+        tree.set_trait(root, "_PlrDeg", fnv_ui::Value::Num(34.));
+        tree.update();
+        let r = request(&tree).unwrap();
+        assert!((r.basis.sin() + 1.).abs() < 1e-6);
+        assert!(r.basis.cos().abs() < 1e-6);
+        assert!(tree.set_float(&format!("{ROOT}/_CellDeg"), 0.));
+        tree.update();
+        assert_eq!(request(&tree).unwrap().basis, 0.);
     }
 
     #[test]

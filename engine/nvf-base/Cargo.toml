@@ -1,0 +1,21 @@
+[package]
+name = "nvf-base"
+description = "NVForever: the state every part of the game reads (play state, location, the simulation, the pause clock), below nvf-play"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Nothing here may depend on nvf-play or on fnv-codemod (wasmtime): a crate that needs
+# only this state builds beside nvf-play, not after it (#9334, #9331; tests/below.rs).
+[dependencies]
+bevy.workspace = true
+fnv-esm.workspace = true
+fnv-world.workspace = true
+fnv-sim.workspace = true
+fnv-game.workspace = true
+# The Pip-Boy's labels (labels.rs): the menu files' setting names and our own words.
+fnv-ui.workspace = true
+fnv-util.workspace = true
+# What the game files gave under a loading screen (loading.rs, LoadPhases).
+fnv-vfs.workspace = true

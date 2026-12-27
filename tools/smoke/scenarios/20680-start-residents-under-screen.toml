@@ -3,7 +3,7 @@ name = "start-residents-under-screen"
 source = "a Novac start at 22:00 drew its 15-17 residents in view after the start's loading screen, three a frame (residents.rs SPAWNS_PER_FRAME): a frame of 65-106 ms and about a second of 20-54 ms frames after it [observed 2026-11-19, 0.1 s frame windows]. They are drawn under the screen now, which waits for them; their first package is still chosen on the first frame of play (docs/design/loading-screen.md §1a)"
 note = "passed on #3081's first revision (99ae69440, its description); the count's floor is a third of the 15-17 seen in Novac's start at 22:00. The read-ahead line under the start's screen came with the review fix and is written without running the game"
 areas = ["loading", "ai"]
-paths = ["engine/nvforever/src/residents.rs", "engine/nvf-play/src/loading.rs", "engine/nvforever/src/readahead.rs"]
+paths = ["engine/nvforever/src/residents.rs", "engine/nvf-play/src/loading.rs", "engine/nvf-base/src/loading.rs", "engine/nvforever/src/readahead.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }
 args = ["--cell", "Novac", "--play", "--hour", "22", "--no-voice", "--no-messages"]
 run_seconds = 6

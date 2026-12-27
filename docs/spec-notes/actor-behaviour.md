@@ -328,7 +328,19 @@ watcher 91 in all five pairs (FAIL).
     an ally or was set on it by a script fights it as before [hypothesis for the hit and the
     call: not tried].
   - Applies to every target, not the player alone [hypothesis: only the player was tried].
-  - Different here: a cloak put on in a fight ended it 1 to 2 s later in the original; ours
+  - **Against these trials** [observed: p68a, p68c, p68d, p68f, p68h_0 and _2 to _5, p68i_0 to
+    _6, all `_10085`, 2026-12-27]: a Powder Ganger whose faction a script made the player's
+    enemy does fight a cloaked player who stands still. From 500 units it fought in 30 of 30
+    trials within 1 s, whichever cloak (Stealth Boy, Chameleon 75 or 100, Invisibility 100),
+    before the player read as detected. From 1,500 units it fought in 8 of 24, in none of the
+    five with Chameleon 100. Put on in a fight, no cloak ended it within 25 s (0 of 41), though
+    the player was then undetected most of the time. The item and `SetAV Chameleon 75` read and
+    act the same. A ganger that is not the player's enemy never fought, cloaked or not; the
+    trials above did not record how theirs stood to the player, so that may be the difference
+    [hypothesis]. The rule here is unchanged; #10085 decides.
+  - Different here: a cloak put on in a fight ended it 1 to 2 s later in the original (one
+    capture; not seen again in the 41 trials above, but in 4 of 11 with a Stealth Boy the enemy
+    read as out of combat for one reading, 2 to 3 s in); ours
     keeps the target for 10 s (alert.md §2, #9213). After the shot GetPCDetectionState was 0
     once the player was no longer detected; ours reads 1 while the hostile searches.
   - Not known: a walk (observer check 9149-stealth-boy-walk-and-distance).

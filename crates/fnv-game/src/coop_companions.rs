@@ -807,7 +807,7 @@ impl Game<'_> {
         // lines the host sends the guests (`nvforever::coop`) carry it.
         if let Some(topic) = self.dialogue_view().info(&info).and_then(|d| d.topic) {
             let to = self.coop_party.stand_ins.get(&leader).copied();
-            self.say_line_heard(actor, to, topic, info);
+            self.say_line_heard(actor, to, topic, info, None);
         }
         let joined = self.is_teammate(actor);
         if line.hires {

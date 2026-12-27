@@ -3,6 +3,10 @@
 //! in the world, so a passer-by sees the same spin and result as the player at it.
 
 use super::{reel_positions, Phase, SlotsScreen};
+use crate::coop_tables::slots::SlotsNet;
+use crate::coop_tables::Tables;
+use crate::pause::AidTime;
+use crate::script::ScriptState;
 use bevy::prelude::*;
 use fnv_game::slots::{self as rules, REELS};
 use fnv_sim::FormId;
@@ -46,9 +50,12 @@ impl MachineSpin {
 #[derive(Resource, Default, Debug)]
 pub struct SlotMachines(pub HashMap<FormId, MachineSpin>);
 
-/// Keep [`SlotMachines`]: this player's machine from the open menu.
-pub fn track(screen: Res<SlotsScreen>, mut machines: ResMut<SlotMachines>) {
+/// Keep [`SlotMachines`]: this player's machine from the open menu, and in a co-op session
+/// the machines the others are at, as the host told them (the reels turn on each, so a
+/// passer-by sees every player's spin and result).
+pub fn track(screen: Res<SlotsScreen>, mut machines: ResMut<SlotMachines>, net: Res<SlotsNet>, tables: Option<Res<Tables>>, script: Option<Res<ScriptState>>, time: AidTime) {
     let mut keep: Vec<FormId> = Vec::new();
+    let own = screen.0.as_ref().and_then(|s| s.machine);
     if let Some((m, s)) = screen.0.as_ref().and_then(|s| s.machine.map(|m| (m, s))) {
         keep.push(m);
         let spinning = match s.phase {
@@ -59,6 +66,36 @@ pub fn track(screen: Res<SlotsScreen>, mut machines: ResMut<SlotMachines>) {
         let entry = MachineSpin { casino: s.casino, symbols: s.symbols.clone(), reel: s.reel.clone(), stops: s.stops, spinning, spin: s.spins, paid };
         if machines.0.get(&m) != Some(&entry) {
             machines.0.insert(m, entry);
+        }
+    }
+    let me = tables.as_deref().and_then(|t| t.me);
+    if Tables::in_session(tables.as_deref()) {
+        let now = time.elapsed_secs();
+        let casinos = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game.data.casinos);
+        for (&table, v) in &net.seen {
+            let key = FormId(table);
+            if Some(key) == own || v.player.is_none() || v.player == me {
+                continue;
+            }
+            let Some(def) = casinos.and_then(|c| c.get(&FormId(v.casino))) else { continue };
+            keep.push(key);
+            let to = v.stops.map(|x| x as usize);
+            let m = machines.0.entry(key).or_insert_with(|| MachineSpin { casino: FormId(v.casino), symbols: def.symbols.clone(), reel: rules::reel(&def.reel_stops), stops: to, spinning: None, spin: v.spins, paid: None });
+            if m.spin != v.spins {
+                // A new spin (or another player sat down): the reels turn from where they stood.
+                if v.spins > m.spin && to.iter().all(|&t| t < m.reel.len().max(1)) {
+                    m.spinning = Some((now, m.stops));
+                    m.stops = to;
+                    m.paid = None;
+                } else {
+                    m.stops = to;
+                    m.spinning = None;
+                }
+                m.spin = v.spins;
+            } else if m.spinning.is_some_and(|(since, _)| now - since >= super::REEL_CLIP_END) {
+                m.spinning = None;
+                m.paid = Some(rules::multiple(m.line()));
+            }
         }
     }
     if machines.0.len() != keep.len() {

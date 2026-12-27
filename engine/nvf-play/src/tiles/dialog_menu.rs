@@ -434,9 +434,25 @@ impl SharedWritten {
     }
 }
 
+/// [design] How many tries one view gets to lay out before it is left to the hand-built menu
+/// until it changes. A mod's menu can fail every time (a tile it hides counts as missing), and
+/// each try lays the whole tree out again: 23 ms a frame for as long as a line was said
+/// [observed: Forever-Sunset author's Nuclear Sunset list, DM_TextBackground draws nothing,
+/// 2026-12-11; measurement log/tool not recorded here].
+const FAILED_DRAWS: u32 = 3;
+
+/// A view that did not lay out, and how often.
+struct Failed {
+    view: MenuView,
+    list: ListId,
+    times: u32,
+}
+
 /// What the steps of a frame keep between them and between frames.
 #[derive(Default)]
 pub struct Written {
+    /// The view that last failed to lay out ([`FAILED_DRAWS`]).
+    failed: Option<Failed>,
     /// The speaker's name as last worked out with the world at hand, for a transition with
     /// none ([`boundary`]).
     speaker: Option<(fnv_sim::FormId, String)>,
@@ -477,6 +493,19 @@ impl Written {
         }
     }
 
+    /// Count a try at laying `view` out that failed.
+    fn draw_failed(&mut self, view: &MenuView, list: &ListId) {
+        match self.failed.as_mut().filter(|f| f.list == *list && f.view == *view) {
+            Some(f) => f.times = f.times.saturating_add(1),
+            None => self.failed = Some(Failed { view: view.clone(), list: list.clone(), times: 1 }),
+        }
+    }
+
+    /// Whether this view failed [`FAILED_DRAWS`] times, so it is not tried again.
+    fn gave_up(&self, view: &MenuView, list: &ListId) -> bool {
+        self.failed.as_ref().is_some_and(|f| f.times >= FAILED_DRAWS && f.list == *list && f.view == *view)
+    }
+
     /// The menu stays hand-built for now: nothing of the preparation is left behind, and the
     /// next frame prepares it afresh.
     fn fall_back(&mut self, ui: &mut Ui) {
@@ -492,6 +521,7 @@ impl Written {
 
     /// No conversation any more (no tree at all when `ui` is `None`).
     fn forget(&mut self, ui: Option<&mut Ui>) {
+        self.failed = None;
         match ui {
             Some(ui) => self.fall_back(ui),
             None => {
@@ -1231,13 +1261,17 @@ pub(crate) fn publish_system(mut script: ResMut<crate::script::ScriptState>, swi
     }
     let Ok(mut written) = shared.0.lock() else { return };
     ask_for_menu(game, &files, &mut written);
+    let creating = creator.is_some_and(|c| c.is_open());
+    let view = crate::dialogue::view(game, &sim).filter(|_| !creating);
+    let list = crate::dialogue::list_id(game);
+    keep_speaker(game, view.as_ref(), &mut written);
+    if switch.dialog && view.as_ref().zip(list.as_ref()).is_some_and(|(v, l)| written.gave_up(v, l)) {
+        return;
+    }
     if !prepare(&mut game.ui_tree, &mut written).yes() {
         return;
     }
-    let creating = creator.is_some_and(|c| c.is_open());
-    let view = crate::dialogue::view(game, &sim).filter(|_| !creating);
-    keep_speaker(game, view.as_ref(), &mut written);
-    match (view, crate::dialogue::list_id(game)) {
+    match (view, list) {
         (Some(view), Some(list)) => {
             if publish(&mut game.ui_tree, &view, &list, &mut written).is_err() {
                 written.published = None;
@@ -1285,6 +1319,13 @@ pub(crate) fn write_system(
         return;
     }
     ask_for_menu(game, &files, written);
+    let creating = creator.is_some_and(|c| c.is_open());
+    let (view, list) = (crate::dialogue::view(game, &sim).filter(|_| !creating), crate::dialogue::list_id(game));
+    keep_speaker(game, view.as_ref(), written);
+    if view.as_ref().zip(list.as_ref()).is_some_and(|(v, l)| written.gave_up(v, l)) {
+        state.set_if_neq(DialogTiles::default());
+        return;
+    }
     // One reason for the whole menu to stay hand-built, or none.
     let status = prepare(&mut game.ui_tree, written);
     let menu = game.ui_tree.menu(DIALOG_MENU);
@@ -1294,9 +1335,6 @@ pub(crate) fn write_system(
         state.set_if_neq(DialogTiles::default());
         return;
     };
-    let creating = creator.is_some_and(|c| c.is_open());
-    let (view, list) = (crate::dialogue::view(game, &sim).filter(|_| !creating), crate::dialogue::list_id(game));
-    keep_speaker(game, view.as_ref(), written);
     let (Some(view), Some(list)) = (view, list) else {
         hide(&mut game.ui_tree, written);
         state.set_if_neq(DialogTiles { menu: Some(menu), shown: false, list: None, ..DialogTiles::default() });
@@ -1333,6 +1371,7 @@ fn stage_frame(ui: &mut Ui, now: &Shown, written: &mut Written, state: &mut Dial
             DialogTiles { menu: Some(now.menu), shown: true, list: Some(now.list.clone()), hits, hit_screen }
         }
         Err(reason) => {
+            written.draw_failed(&now.view, &now.list);
             written.warn(&Tiled::No(reason));
             written.fall_back(ui);
             DialogTiles::default()
@@ -1344,7 +1383,26 @@ fn stage_frame(ui: &mut Ui, now: &Shown, written: &mut Written, state: &mut Dial
 mod tests {
     use super::*;
     use crate::dialogue_menu::ChoiceRow;
+
     use fnv_ui::input::{no_measure, Input, Pointer};
+
+    #[test]
+    fn a_view_that_keeps_failing_is_not_tried_again() {
+        let view = |line: &str| MenuView { speaker: "A".into(), line: Some(line.into()), ..MenuView::default() };
+        let list = ListId::for_test(1, &[]);
+        let mut written = Written::default();
+        for _ in 1..FAILED_DRAWS {
+            written.draw_failed(&view("one"), &list);
+            assert!(!written.gave_up(&view("one"), &list));
+        }
+        written.draw_failed(&view("one"), &list);
+        assert!(written.gave_up(&view("one"), &list));
+        // The next line is tried.
+        assert!(!written.gave_up(&view("two"), &list));
+        assert!(!written.gave_up(&view("one"), &ListId::for_test(2, &[])));
+        written.forget(None);
+        assert!(!written.gave_up(&view("one"), &list));
+    }
 
     /// [design] The tree these tests stand on, tile by tile from the paths the code itself looks
     /// up ([`built`]'s list), each with only the plain numbers some test reads; no expressions,

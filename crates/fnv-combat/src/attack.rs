@@ -187,7 +187,7 @@ pub fn npc_clip_timing(clips: &ClipTiming, automatic: bool) -> ClipTiming {
 
 /// How fast an actor reloads, as a multiple of the reload clip's own speed, before its
 /// perks' Reload Speed entry point: 0.5 + 0.1 × Agility, so 1 at Agility 5, 0.6 at 1 and
-/// 1.5 at 10 [hypothesis: observer check 9672-agility-weapon-handling-times; no setting in
+/// 1.5 at 10 [observed: combat-rules.md §2 "Reload speed", #9672; no setting in
 /// the masters names it, observed]. Agility is read within 1 to 10.
 pub fn reload_rate(agility: f32) -> f32 {
     0.5 + 0.1 * agility.clamp(1.0, 10.0)

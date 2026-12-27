@@ -1,0 +1,22 @@
+[[scenario]]
+name = "frame-generation-tool-panel"
+source = "#8789, docs/design/frame-generation.md \"The HUD and menus\": a tool's panel (egui, drawn after the UI) goes over the generated frames too; without it the panel was on the real frames only and flashed"
+manual = "NVF_FRAME_GEN_CAPTURE_DIR=<folder> with NVF_FRAME_GEN_CAPTURE_START between the panel's opening and closing writes the frames: the panel must be on every NNN-1-generated.png as on NNN-2-real.png, and on no NNN-0-hudless.png."
+areas = ["graphics", "ui"]
+paths = ["engine/nvforever/src/fg_ui_layer.rs", "engine/nvforever/src/frame_gen.rs", "engine/nvforever/src/tool_panel.rs", "engine/Cargo.toml"]
+env = { WGPU_BACKEND = "vulkan", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_TOOL_PANEL = "8,18" }
+args = ["--cell", "Goodsprings", "--play", "--size", "1280x720", "--fsr", "quality", "--frame-generation", "--no-voice", "--no-lodgen"]
+run_seconds = 24
+expect = [
+  "frame generation active: 1280x720, generated frame presented first, the real frame second",
+  { text = "tool panel: drawn", label = "egui lays the panel out" },
+  { text = "frame generation: an open tool's panel goes over the generated frames with the UI", count = 1, label = "the panel is drawn alone and put over the UI layer" },
+  { re = 'tool panel: closed \([1-9][0-9]* egui textures released\)', label = "the panel closes" },
+  { re = 'frame generation: \d+ real frames and (\d+) generated in ', range = [100, 1000000], label = "generated frames presented" },
+]
+forbid = [
+  { text = "Validation Error", label = "a Vulkan validation error" },
+  { text = "Caught rendering error", label = "a rendering error" },
+  { text = "such frames take the HUD from the frame without it", label = "the UI layer could not be drawn" },
+  { re = 'stray entity command.*bevy_egui' }, "bevy_egui::render::systems",
+]

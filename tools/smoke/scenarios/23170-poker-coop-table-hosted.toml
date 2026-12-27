@@ -1,0 +1,24 @@
+[[scenario]]
+name = "poker-coop-table-hosted"
+source = "docs/spec-notes/coop-shared-tables.md section 11: in a co-op session the poker menu is at a table the host's game keeps; with no guest the host is the only player: walk up, the host deals a hand, this game plays it on its copy (its seat on auto asks the host for its choices), then the player leaves"
+areas = ["coop", "poker", "menus"]
+paths = ["engine/nvf-play/src/poker.rs", "engine/nvf-play/src/poker/**", "engine/nvf-play/src/coop_tables.rs", "engine/nvf-play/src/coop_tables/poker.rs", "engine/nvforever/src/coop/casino_tables.rs"]
+note = "Written 2026-12-01 beside the code; its first run is the check of its expectations. One game, the host alone at the table with the table's opponents. Poker is shared only with the host's Extra Co-op Games on, so the scenario's home (a fixture, never written) has it on."
+env = { NVFOREVER_HOME = "{repo}/tools/smoke/fixtures/poker-coop-home", NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "28013", NVF_COOP_SIGNAL = "local", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_POKER = "2:seed:7,2:caps:500,16:open:t,18:auto,70:exit" }
+args = ["--cell", "GSHouseInterior02", "--play", "--no-voice"]
+run_seconds = 80
+order = [[
+  "co-op: hosting on UDP port 28013",
+  "poker: at the shared table CA510000: the host deals",
+  "poker: hand 1 at the shared table (seated): dealt",
+  "poker: hand 1 over",
+  "poker: closed",
+]]
+expect = [
+  { re = 'poker: hand 2 at the shared table \(seated\): dealt', label = "the next hand is dealt by the host" },
+]
+forbid = [
+  { text = "does not play on this copy", label = "every choice of the host's log plays on this copy" },
+  { text = "does not deal on this copy", label = "every hand of the host deals on this copy" },
+  { text = "panicked", label = "no panic" },
+]

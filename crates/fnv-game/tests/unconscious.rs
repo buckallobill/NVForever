@@ -588,3 +588,43 @@ fn death_and_mark_for_delete_end_the_actors_look_and_walk_up() {
     assert!(!g.present(HERO_REF));
     assert!(ended(&g, HERO_REF));
 }
+
+/// #10011: DamageActorValue that leaves less than 1 point of Health kills, 1 point does not
+/// [observed: p73b_sliver_of_health_10011, p73c_sliver_of_health_10011]; the dead actor
+/// keeps the fraction and nobody is credited. An essential actor is knocked out at that
+/// limit; the player dies, but not in god mode nor in JIP's immortal mode 1.
+#[test]
+fn damage_actor_value_leaving_less_than_a_point_of_health_kills() {
+    let f = fixture();
+    let to = |g: &mut Game, r: FormId, left: f64| {
+        let now = ask(g, r, GET_ACTOR_VALUE, &[av(HEALTH)]);
+        ask(g, r, DAMAGE_ACTOR_VALUE, &[av(HEALTH), num(now - left)]);
+        let health = ask(g, r, GET_ACTOR_VALUE, &[av(HEALTH)]);
+        assert!((health - left).abs() < 1e-9, "{health} for {left}");
+    };
+    for (left, dead) in [(2.0, false), (1.0, false), (0.99, true), (0.5, true), (0.1, true), (0.0, true)] {
+        let mut g = game(&f);
+        to(&mut g, BOXER_REF, left);
+        assert_eq!(ask(&mut g, BOXER_REF, GET_DEAD, &[]), f64::from(dead), "{left} left");
+        if dead {
+            assert!(g.extra[&BOXER_REF].killer.is_none() && g.player.xp == 0.0);
+            assert!(g.hit(BOXER_REF, 5.0, by_player()).corpse);
+            assert!(g.player.xp == 0.0 && g.extra[&BOXER_REF].killer.is_none(), "no second kill");
+        }
+        let mut g = game(&f);
+        to(&mut g, HERO_REF, left);
+        assert!(!g.is_dead(HERO_REF));
+        assert_eq!(g.knockout(HERO_REF).map(|k| k.cause), dead.then_some(Cause::Essential), "{left} left");
+        let mut g = game(&f);
+        to(&mut g, FormId::PLAYER_REF, left);
+        assert_eq!(g.is_dead(FormId::PLAYER_REF), dead, "{left} left");
+    }
+    let mut g = game(&f);
+    g.toggles.god_mode = true;
+    ask(&mut g, FormId::PLAYER_REF, DAMAGE_ACTOR_VALUE, &[av(HEALTH), num(9999.0)]);
+    assert!(!g.is_dead(FormId::PLAYER_REF));
+    let mut g = game(&f);
+    g.other.jip9.immortal = 1;
+    to(&mut g, FormId::PLAYER_REF, 0.5);
+    assert!(!g.is_dead(FormId::PLAYER_REF));
+}

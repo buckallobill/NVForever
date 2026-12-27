@@ -70,6 +70,7 @@ impl Game<'_> {
     /// The shot is over: its reference goes [observed: proj1, IsFormValid 0 on the kept
     /// reference 30 frames on]. What the scripts left set on it, for the hit.
     pub fn projectile_gone(&mut self, r: FormId) -> Option<Shot> {
+        (crate::ext_calls::EXTENDER.showoff_projectile_destroy)(self, r);
         self.gaps.projs.position_sets.remove(&r);
         let s = self.gaps.projs.shots.remove(&r)?;
         self.retire_projectile(r);

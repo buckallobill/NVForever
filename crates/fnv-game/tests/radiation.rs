@@ -171,7 +171,7 @@ fn markers_and_waters_are_read() {
     assert_eq!(list.len(), 1);
     assert_eq!((list[0].id, list[0].level, list[0].radius), (FormId(MARKER), 10.0, 500.0));
     assert_eq!(f.data.water_effects[&FormId(WATER)], FormId(DIRTY));
-    assert_eq!(fnv_game::radiation::water_rads(&f.data, FormId(WATER)), 20.0);
+    assert_eq!(fnv_game::radiation::water_rads(&game(&f, 0.0, 0.0), FormId(WATER)), 20.0);
 }
 
 #[test]

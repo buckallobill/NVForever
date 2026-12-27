@@ -27,3 +27,24 @@ Steps, in the original:
 
 Report, per run: the flag, whether the target's head and body turned (screenshots before
 and during the line), the target's GetHeadingAngle toward the speaker before and 1 s in.
+
+## Partial answer, 2026-12-15 (open: the target's head)
+
+[observed: capture jobs `o45c_sayto_listener_7902`, `o45j_sayto_listener_7902` and
+`o45t_sayto_heads_7902` (batch o45, #8270), save `nvftest`, `coc GSGasStation`. Easy Pete
+was MoveTo'd 110 units in front of Ringo, both set to heading 0 (Pete facing away), then
+`RingoRef.SayTo PeteRef GREETING 0 <flag>`. Pete's `GetHeadingAngle` to Ringo and his
+position were read at 6-30 frame steps over the line (`IsTalking` on Ringo 1). There
+were 3 runs per flag per job, 18 in all.]
+
+- Pete's **body** turning does not tell the two flags apart. In the last two jobs (12 runs,
+  each started only once Ringo was quiet), it turned 60° to 100° toward Ringo while the
+  line was said in 2 of 6 flag-0 runs and 3 of 6 flag-1 runs. In the other runs it did
+  not turn at all, or walked off on its own package (`GetCurrentAIProcedure` 0, moving
+  10-90 units). In the first job's flag-1 runs Pete did not turn toward Ringo either.
+  Pete's own sandboxing turns him as well, so these turns cannot be put down to SayTo
+  [observed]. The speaker (Ringo, already facing Pete) stayed within 5° of him in every run.
+- The target's **head** was not seen: the frames were from behind Pete or too dark to read
+  his face. Still open: a person at the keyboard, or a lit spot with a target that has no
+  sandbox package (a `PlaceAtMe` actor given `SetRestrained 1`, if that keeps its head
+  free).

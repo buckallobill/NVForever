@@ -523,16 +523,26 @@ highway patrol station; "should be good"). AI observer campaigns `functions_roun
   `RewardKarmaAlt 500` read 1000]. So the two are built-in defaults
   ([builtin-gmst-defaults](builtin-gmst-defaults.md) §2), and a load order's record or a
   script's change of them wins.
-  - **What the probes reach**: RewardKarma at the lower limit and RewardKarmaAlt at the
-    upper one. Kills, thefts, picked pockets, opened locks and a co-op guest's kill credits
-    go through the same change here (`Game::change_karma`) and stop there too [hypothesis].
-  - **SetActorValue, ModActorValue, ForceActorValue** and the like on Karma are not limited
-    [hypothesis: the limits are documented for RewardKarma alone, and no probe set karma
-    another way]. The next change through `Game::change_karma` brings such a karma back
-    within the limits [hypothesis].
-  - **A change cut short** is noted as what it did: at the limit it is 0 and shows no corner
-    message [design]. Whether the original still shows one is not known. All of these are
-    asked in observer check 9148-karma-limits.
+  - **What stops there**: RewardKarma at both limits (−5000 gives −1000, 5000 gives 1000),
+    and a kill: an Evil actor killed gives 100 from −1000 and from 100, 50 from 950 and
+    nothing at 1000 [observed: `p61f_karma_addiction`, 2026-12-26, #9148]. Thefts, picked
+    pockets, opened locks and a co-op guest's kill credits go through the same change here
+    (`Game::change_karma`) and stop there too [hypothesis].
+  - **SetActorValue, ForceActorValue, ModActorValue, DamageActorValue and
+    RestoreActorValue do nothing to the player's karma in the original**, from the console
+    or from a script: it stayed 0 after `SetAV Karma 3000` and 900 after `ModAV Karma 500`,
+    in GetAV and GetPermanentActorValue alike [observed: the same job and
+    `p61d_reads_resist_karma_addiction`]. Ours ignores them too
+    since #10123 (`functions::actor::keeps_karma`), the "Alt" forms and Code Mods' with
+    them [design]; other actors' karma they still change.
+  - **A change cut short** is noted as what it did: at the limit it is 0. The
+    corner message shows all the same: a kill at 1000 did [observed:
+    `p61f_karma_addiction`, pictures], and ours does since #10123, for every change, major
+    or minor by what it would have been (`Note::Karma::asked`) [hypothesis for RewardKarma
+    and thefts, and for major or minor]. Whether a sound plays was not checked; ours plays
+    it.
+    Still open, in observer check 9148-karma-limits: a theft in the game's own
+    cells, and the Speech challenge at 1000.
   - **A save from before this** may hold more (a player's report: 3852.5). It comes to the
     limit once, at the first crime tick after the load (within a quarter second of game
     time, after the scripts ran, so a mod that widens the limits by script keeps it), with

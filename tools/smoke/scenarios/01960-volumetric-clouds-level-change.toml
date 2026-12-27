@@ -2,7 +2,7 @@
 name = "volumetric-clouds-level-change"
 source = "[design, 2026-11-23, #3032] docs/design/volumetric-medium.md (The levels), engine/nvforever/src/volumetric_clouds.rs (CloudLevel), medium.rs (scale_in_force, plan): the Volumetric clouds row's level changed in play at Goodsprings at noon from the pause menu's settings page (NVF_PLAY_TEST_SETTINGS), Normal to High to Performance at a fixed 1280x720: each change makes the far buffer again once at the level's scale (427x240, 512x288, 320x180), hands back to the flat layers once with its reason and takes over again, without a rendering, shader or pipeline error; then Off releases the buffer"
 areas = ["renderer", "graphics", "weather", "settings"]
-paths = ["engine/nvforever/src/medium*", "engine/nvforever/src/volumetric_clouds*", "engine/nvforever/src/graphics.rs", "engine/nvforever/src/settings.rs"]
+paths = ["engine/nvf-shader-types/src/lib.rs", "engine/nvforever/src/medium*", "engine/nvforever/src/volumetric_clouds*", "engine/nvforever/src/graphics.rs", "engine/nvforever/src/settings.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PIPELINE_LOG = "1", NVF_PLAY_TEST_PAUSE = "12:25", NVF_PLAY_TEST_SETTINGS = "13:volumetric-clouds=High,17:volumetric-clouds=Performance,21:volumetric-clouds=Off" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--weather", "NVBlackMountainWeather", "--size", "1280x720", "--graphics-only", "volumetric-clouds"]
 run_seconds = 30

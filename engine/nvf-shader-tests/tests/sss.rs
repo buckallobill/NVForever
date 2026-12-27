@@ -3,7 +3,7 @@
 //! two-sided foliage BSDF (`NVF_FOLIAGE_SSS`), validated by Naga across lighting modes, IBL,
 //! ambient occlusion, and depth-array variants.
 
-mod support;
+use crate::support;
 use support::{Compiled, Compiler};
 
 /// Whether the composed module declares group 0, binding `binding`.

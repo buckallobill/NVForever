@@ -10,7 +10,7 @@
 //! In the additive block the post-lighting run on black is inside its own branch (skipped
 //! where black stays black), with the def or without.
 
-mod support;
+use crate::support;
 use support::{Compiled, Compiler};
 
 fn has_fn(compiled: &Compiled, needle: &str) -> bool {

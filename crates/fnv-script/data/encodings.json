@@ -1,6 +1,6 @@
 {
   "format": "fnv.script.encodings/1",
-  "note": "Bytecode parameter encodings that are not the default tagged value, and the spellings of enumerated codes. Observed in the ten shipped masters by lining up compiled calls with their source (docs/spec-notes/scripts.md section 2.4); names are the ones shipped source uses (alignment: no master calls GetIsAlignment in a script; its codes are the ones mods compiled with the GECK ship, Karmic Balance.esp and Vegas Elysium.esp naming all five, #2275; anim_group aiming entries 18-22 AimUp/AimDown/AimIS/AimISUp/AimISDown: [documented: https://geckwiki.com/index.php?title=AnimGroups]; anim_group entries 167 PipBoy and 178 PipBoyChild: [documented: xEdit wbDefinitionsCommon.pas wbAttackAnimationEnum]; equip_type entries 0-13 BigGuns..Alcohol, confirming 5=ThrowWeapons: [documented: https://geckwiki.com/index.php?title=Equip_Type and https://geckwiki.com/index.php?title=GetIsUsedItemEquipType]). Functions not listed here: every parameter is a tagged value (observed for every other function shipped scripts call). xedit_types: the rule used for functions shipped scripts never call [hypothesis: same encoding as the observed functions with that xEdit parameter type].",
+  "note": "Bytecode parameter encodings that are not the default tagged value, and the spellings of enumerated codes. Observed in the ten shipped masters by lining up compiled calls with their source (docs/spec-notes/scripts.md section 2.4); names are the ones shipped source uses (alignment: no master calls GetIsAlignment in a script; its codes are the ones mods compiled with the GECK ship, Karmic Balance.esp and Vegas Elysium.esp naming all five, #2275; anim_group aiming entries 18-22 AimUp/AimDown/AimIS/AimISUp/AimISDown and jump entries 229, 236-239 and 241-244 JumpLand, JumpLoopForward..Right and JumpLandForward..Right: [documented: https://geckwiki.com/index.php?title=AnimGroups]; anim_group entries 167 PipBoy and 178 PipBoyChild: [documented: xEdit wbDefinitionsCommon.pas wbAttackAnimationEnum]; equip_type entries 0-13 BigGuns..Alcohol, confirming 5=ThrowWeapons: [documented: https://geckwiki.com/index.php?title=Equip_Type and https://geckwiki.com/index.php?title=GetIsUsedItemEquipType]). Functions not listed here: every parameter is a tagged value (observed for every other function shipped scripts call). xedit_types: the rule used for functions shipped scripts never call [hypothesis: same encoding as the observed functions with that xEdit parameter type].",
   "functions": {
     "0x1004": {"name": "Rotate", "params": ["axis", "value"]},
     "0x1006": {"name": "GetPos", "params": ["axis"]},
@@ -80,7 +80,9 @@
       "17": "Aim", "18": "AimUp", "19": "AimDown", "20": "AimIS", "21": "AimISUp", "22": "AimISDown",
       "24": "Equip", "25": "Unequip", "44": "Attack4", "47": "Attack4IS", "50": "Attack5",
       "62": "Attack7", "167": "PipBoy", "178": "PipBoyChild",
-      "201": "JamB", "223": "Stagger", "227": "JumpStart", "228": "JumpLoop"
+      "201": "JamB", "223": "Stagger", "227": "JumpStart", "228": "JumpLoop", "229": "JumpLand",
+      "236": "JumpLoopForward", "237": "JumpLoopBackward", "238": "JumpLoopLeft", "239": "JumpLoopRight",
+      "241": "JumpLandForward", "242": "JumpLandBackward", "243": "JumpLandLeft", "244": "JumpLandRight"
     },
     "sex": {"0": "Male", "1": "Female"},
     "form_type": {"27": "Container"},

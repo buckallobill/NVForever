@@ -77,9 +77,9 @@ pub struct Appearance {
     pub skeleton: String,
     /// The race's height for the actor's sex (DATA).
     pub race_height: f64,
-    /// The NPC's own height (NAM6 of its Traits source [documented: GECK wiki Traits Tab -
-    /// NPC]; 1 when 0 or absent), times the race's in the drawn
-    /// scale (docs/spec-notes/actor-flags.md §5) [hypothesis]. Not part of the appearance
+    /// The height the NPC is drawn at: its own (NAM6 of its Traits source [documented: GECK
+    /// wiki Traits Tab - NPC]), which replaces the race's; the race's when it is 0 or absent
+    /// [observed: docs/spec-notes/actor-flags.md §5, #8727]. Not part of the appearance
     /// report.
     #[serde(skip)]
     pub height: f64,
@@ -673,7 +673,7 @@ impl<'a> Resolver<'a> {
             skeleton,
             race_height: race.height[sex],
             // NAM6 sits on the Traits tab, so it comes from the Traits source (#7380).
-            height: traits.height.filter(|h| *h > 0.0).unwrap_or(1.0),
+            height: traits.height.filter(|h| *h > 0.0).unwrap_or(race.height[sex]),
             parts,
             worn,
             hat,

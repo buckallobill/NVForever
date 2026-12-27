@@ -27,7 +27,10 @@
 //!   another for [`IDLE_LINE_GAP`] seconds, and the actor that said it none for
 //!   [`IDLE_LINE_AGAIN`]. An actor the player comes up to while the area waits has
 //!   missed its hello, as one that has said it (so a crowd does not greet one after
-//!   another once the wait is over). No line said of late is said again, by anyone
+//!   another once the wait is over). So has one in a combat state (Alert, Combat, Lost)
+//!   with the player that close, whoever it fights: it greets neither during the fight
+//!   nor right after it [design: a raider fighting the player said hello as soon as its
+//!   battle cry was over]. No line said of late is said again, by anyone
 //!   (`Game::say_hello_fresh`, `fnv_game::dialogue::IDLE_LINE_MEMORY`) [design: owner's
 //!   playtest 2026-11-11, #2156: NPCs "way too talkative", the same line from everyone
 //!   in the Legion's Fort, idle lines through walls, "the proximity cut down 33%"].
@@ -381,7 +384,17 @@ impl Ai {
         self.face_looks(game, dt);
         let now = game.time;
         let mut free: Vec<Free> = Vec::new();
+        let player = goal::place_of_ref(game, FormId::PLAYER_REF);
         for (&actor, a) in &self.agents {
+            // A moving fighter can finish the fight before it becomes free to greet.
+            if let Some(p) = player.filter(|_| self.is_high(actor) && here(game, actor)) {
+                let away = if a.walker.space == p.space { dist(a.walker.feet, p.pos) } else { f32::INFINITY };
+                if away > HELLO_DISTANCE * HELLO_REARM {
+                    self.social.greeted.remove(&actor);
+                } else if away <= HELLO_DISTANCE && in_combat(game, actor) {
+                    self.social.greeted.insert(actor);
+                }
+            }
             let Some(def) = a.package.and_then(|p| game.package_def(&p)) else { continue };
             let busy = a.activity == Activity::Travelling || a.talk.is_some() || a.chat.is_some() || a.search.is_some() || def.ty == PackageType::Sleep || asleep(game, actor, a);
             // Only actors in the loaded area talk (`crate::process`).
@@ -390,7 +403,6 @@ impl Ai {
             }
             free.push(Free { actor, at: Place { space: a.walker.space, pos: a.walker.feet }, def, seated: a.using.is_some() });
         }
-        let player = goal::place_of_ref(game, FormId::PLAYER_REF);
         let anywhere = self.cfg.chats_anywhere;
         let near_player = |at: &Place| player.is_some_and(|p| p.space == at.space && dist(p.pos, at.pos) <= CHAT_NEAR_PLAYER);
         let near = self.agents.iter().filter(|(id, a)| self.is_high(**id) && here(game, **id) && near_player(&Place { space: a.walker.space, pos: a.walker.feet })).count();
@@ -400,9 +412,6 @@ impl Ai {
         if let Some(p) = player {
             for f in &free {
                 let away = if f.at.space == p.space { dist(f.at.pos, p.pos) } else { f32::INFINITY };
-                if away > HELLO_DISTANCE * HELLO_REARM {
-                    self.social.greeted.remove(&f.actor);
-                }
                 if game.in_menu() || away > HELLO_DISTANCE || self.social.greeted.contains(&f.actor) || !allows(f.def, fallout::HELLOS_TO_PLAYER) || game.is_talking(f.actor) {
                     continue;
                 }

@@ -201,9 +201,49 @@ fn outputs(g: &mut Game, ret: f64, vals: &[f64]) -> XVal {
     list(g, std::iter::once(ret).chain(vals.iter().copied()).map(XVal::Num).collect())
 }
 
-/// A path that stays inside the game's folder: no drive, no leading slash, no `..`.
+/// A path that stays inside the game's folder: no drive, no leading slash, no `.`/`..`,
+/// no control characters, and Windows-safe components [design].
 fn safe(path: &str) -> bool {
-    !path.is_empty() && !path.starts_with(['\\', '/']) && !path.contains(':') && !path.split(['\\', '/']).any(|s| s == "..")
+    if path.is_empty() || path.starts_with(['\\', '/']) || path.contains(':') || path.chars().any(char::is_control) {
+        return false;
+    }
+    let mut any = false;
+    for part in path.split(['\\', '/']).filter(|s| !s.is_empty()) {
+        if part == "." || part == ".." || !fnv_game::mod_files::windows_safe_part(part) {
+            return false;
+        }
+        let mut comps = std::path::Path::new(part).components();
+        if !matches!((comps.next(), comps.next()), (Some(std::path::Component::Normal(_)), None)) {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+/// Whether `path` is a symbolic link or Windows NTFS junction (`is_symlink()` covers both
+/// on Windows without flagging OneDrive cloud-sync reparse points), failing closed on
+/// metadata errors [design].
+fn is_link_or_junction(path: &std::path::Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.file_type().is_symlink(),
+        Err(_) => true,
+    }
+}
+
+/// Read `rel` under `base` only when every path segment is a plain non-link entry [design].
+fn read_no_follow(base: &std::path::Path, rel: &str) -> Option<Vec<u8>> {
+    if !safe(rel) {
+        return None;
+    }
+    let mut cur = base.to_path_buf();
+    for part in rel.split(['\\', '/']).filter(|s| !s.is_empty()) {
+        cur.push(part);
+        if is_link_or_junction(&cur) {
+            return None;
+        }
+    }
+    std::fs::read(&cur).ok()
 }
 
 /// A file "relative to the Fallout folder" [documented: GetPixelFromBMP]: under `Data\`
@@ -218,8 +258,7 @@ fn game_file(path: &str) -> Option<Vec<u8>> {
         return fnv_game::mod_files::read_data_file(&path[path.len() - rest.len()..]);
     }
     let dir = fnv_game::mod_files::data_dir()?;
-    let p = dir.parent()?.join(path.replace('\\', "/"));
-    std::fs::read(p).ok()
+    read_no_follow(dir.parent()?, path)
 }
 
 /// A loose file on disk relative to the Fallout folder (never reading inside BSA
@@ -233,8 +272,7 @@ fn loose_game_file(path: &str) -> Option<Vec<u8>> {
         return fnv_game::mod_files::read_loose_data_file(&path[path.len() - rest.len()..]);
     }
     let dir = fnv_game::mod_files::data_dir()?;
-    let p = dir.parent()?.join(path.replace('\\', "/"));
-    std::fs::read(p).ok()
+    read_no_follow(dir.parent()?, path)
 }
 
 /// MD5 of `data` [documented: RFC 1321].
@@ -619,4 +657,51 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         _ => return None,
     };
     Some(Ok(v))
+}
+
+#[cfg(test)]
+mod path_safety_tests {
+    use super::{read_no_follow, safe};
+
+    #[test]
+    fn safe_rejects_device_names_trailing_dots_and_traversal() {
+        for bad in ["", "NUL", "con.bmp", "COM1", "LPT9.txt", "dir\\aux.bmp", "trail.", "space ", "../x.bmp", "C:\\x.bmp", "/x.bmp", "a\\b:stream", "."] {
+            assert!(!safe(bad), "expected refusal for {bad:?}");
+        }
+        for good in ["Fallout.ini", "Data\\Textures\\test.bmp", "COM10.bmp", "console.txt"] {
+            assert!(safe(good), "expected acceptance for {good:?}");
+        }
+    }
+
+    #[test]
+    fn read_no_follow_rejects_symlinks_and_junctions() {
+        let root = std::env::temp_dir().join(format!("nvf-jg8-nofollow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let base = root.join("game");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(base.join("ok.txt"), b"hello").unwrap();
+        std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
+        assert_eq!(read_no_follow(&base, "ok.txt").as_deref(), Some(&b"hello"[..]));
+
+        let link = base.join("link");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&outside, &link).is_ok();
+        #[cfg(windows)]
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        #[cfg(not(any(unix, windows)))]
+        let made = false;
+
+        if made {
+            assert_eq!(read_no_follow(&base, "link\\secret.txt"), None);
+            let _ = std::fs::remove_dir(&link);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

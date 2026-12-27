@@ -4,7 +4,7 @@
 //! and validated by Naga with ray queries; and without the def, the very text it composed to
 //! before the spike was written. No render device is created.
 
-mod support;
+use crate::support;
 use support::{Compiled, Compiler};
 
 const NIF: &str = "nvf_assets/nif_material.wesl";
