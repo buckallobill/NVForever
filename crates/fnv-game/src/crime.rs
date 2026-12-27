@@ -853,14 +853,24 @@ impl Game<'_> {
         count
     }
 
-    /// Resolve a guest's vehicle theft in the shared world. Player karma, crime
-    /// counts, disguise and the player-specific witness scripts belong to the host.
-    pub fn guest_stole_vehicle(&mut self, thief: FormId, owner: FormId) -> usize {
+    /// Resolve a guest's vehicle theft in the shared world: the witnesses, and the karma
+    /// it costs, which only the thief's own game may apply. Crime counts, disguise and the
+    /// player-specific witness scripts belong to the host.
+    pub fn guest_vehicle_theft(&mut self, thief: FormId, owner: FormId) -> (usize, f64) {
         let o = Ownership { owner, rank: None, from_cell: false };
-        if owner.0 == 0 || thief.0 == 0 || thief == FormId::PLAYER_REF || self.counts_as_owner(thief, &o) {
-            return 0;
+        // A mod can name a player reference directly instead of using a peer owner.
+        if thief.0 == 0 || thief == FormId::PLAYER_REF || !self.is_coop_actor(thief)
+            || owner.0 == 0 || owner == FormId::PLAYER_BASE || self.is_coop_player(owner)
+            || self.counts_as_owner(thief, &o)
+        {
+            return (0, 0.0);
         }
         let seen_by = self.crime_witnesses_of(thief);
+        let karma = if !seen_by.is_empty() && self.karma_for_theft(&o) {
+            self.crime_settings().stealing
+        } else {
+            0.0
+        };
         let tracks = !self.is_faction(owner) || self.faction_flags(owner) & faction_flags::TRACK_CRIME != 0;
         if tracks && !self.tweaks.stealing_no_alarm {
             for &w in &seen_by {
@@ -871,7 +881,7 @@ impl Game<'_> {
                 }
             }
         }
-        seen_by.len()
+        (seen_by.len(), karma)
     }
 
     /// Non-inventory theft uses ordinary alarms without an inventory item to reclaim.

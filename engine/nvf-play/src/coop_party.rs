@@ -681,6 +681,19 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
     }
 }
 
+/// One accepted seat, one private change. Never redirect an old actor's
+/// penalty to a new occupant of the same peer slot.
+pub fn send_vehicle_karma(tables: &mut Tables, peer: u8, thief: FormId, karma: f64) {
+    let karma = karma as f32;
+    if !tables.host || peer == 0 || !tables.names.contains_key(&peer)
+        || tables.actors.get(&peer) != Some(&thief.0) || !karma.is_finite() || karma == 0.0
+    {
+        return;
+    }
+    let msg = Msg::Traits { karma, perks: Vec::new(), reps: Vec::new(), source: None };
+    tables.send(u32::from(peer), game::PARTY, msg.encode());
+}
+
 fn send_traits(g: &mut fnv_game::Game, tables: &mut Tables) {
     for (guest, c) in std::mem::take(&mut g.party.changed) {
         if !tables.names.contains_key(&guest) {
@@ -1400,6 +1413,40 @@ mod tests {
         to.world_mut().resource_mut::<Tables>().actions_in.extend(sent.into_iter().map(|(table, game, blob)| (sender, table, game, blob)));
         to.update();
         msgs
+    }
+
+    #[test]
+    fn vehicle_karma_goes_only_to_the_thief_even_outside_party_mode() {
+        let mut host = player_app(true);
+        let mut guest = player_app(false);
+        guest.world_mut().insert_resource(LobbySettings::default());
+        let karma = |g: &mut fnv_game::Game| {
+            fnv_game::functions::actor_value(g, FormId::PLAYER_REF, fnv_game::actor_values::KARMA).unwrap()
+        };
+        let before = play(&mut guest, karma);
+        let thief = FormId(42);
+        {
+            let mut tables = host.world_mut().resource_mut::<Tables>();
+            tables.actions_out.clear();
+            tables.names.insert(2, "Other".into());
+            tables.actors.insert(1, thief.0);
+            tables.actors.insert(2, 43);
+            send_vehicle_karma(&mut tables, 0, thief, -5.0);
+            send_vehicle_karma(&mut tables, 2, thief, -5.0);
+            send_vehicle_karma(&mut tables, 1, thief, 0.0);
+            send_vehicle_karma(&mut tables, 1, thief, f64::NAN);
+            send_vehicle_karma(&mut tables, 1, thief, -5.0);
+            assert_eq!(tables.actions_out.len(), 1);
+            let (table, channel, blob) = tables.actions_out[0].clone();
+            assert_eq!((table, channel), (1, game::PARTY));
+            // A forged sender and another player's table are both ignored.
+            let mut inbox = guest.world_mut().resource_mut::<Tables>();
+            inbox.actions_in.push((2, 1, channel, blob.clone()));
+            inbox.actions_in.push((0, 2, channel, blob));
+        }
+        deliver_messages(&mut host, 0, &mut guest);
+        guest.update();
+        assert_eq!(play(&mut guest, karma), before - 5.0);
     }
 
     /// The guest talks to the clerk and the host answers; the guest's greeting is skipped over.

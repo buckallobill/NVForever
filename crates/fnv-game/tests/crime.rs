@@ -447,10 +447,23 @@ fn guest_vehicle_theft_uses_the_guests_witnesses_and_leaves_host_karma_alone() {
     let witness = FormId(SHOPKEEPER_REF);
     g.coop_actors.insert(guest, "B".into());
     sees(&mut g, SHOPKEEPER_REF);
-    assert_eq!(g.guest_stole_vehicle(guest, owner), 0);
+    assert_eq!(g.guest_vehicle_theft(guest, owner), (0, 0.0));
     let pair = g.detection.pairs.remove(&(witness, FormId::PLAYER_REF)).unwrap();
     g.detection.pairs.insert((witness, guest), pair);
-    assert_eq!(g.guest_stole_vehicle(guest, owner), 1);
+    let friend = FormId(TOWNSMAN_REF);
+    g.coop_actors.insert(friend, "C".into());
+    for free in [FormId(0), guest, FormId(STRANGER), friend, FormId::PLAYER_REF, FormId::PLAYER_BASE] {
+        assert_eq!(g.guest_vehicle_theft(guest, free), (0, 0.0));
+    }
+    assert_eq!(g.guest_vehicle_theft(FormId::PLAYER_REF, owner), (0, 0.0));
+    g.tweaks.stealing_no_alarm = true;
+    for exempt in [FormId(GANG), FormId(BOSS), FormId(PLAYER_FACTION)] {
+        assert_eq!(g.guest_vehicle_theft(guest, exempt), (1, 0.0));
+    }
+    assert_eq!(g.guest_vehicle_theft(guest, owner), (1, -5.0));
+    assert_ne!(g.combat_target_of(witness), Some(guest));
+    g.tweaks.stealing_no_alarm = false;
+    assert_eq!(g.guest_vehicle_theft(guest, owner), (1, -5.0));
     assert_eq!(g.combat_target_of(witness), Some(guest));
     assert_eq!(karma(&mut g), 0.0);
     assert_eq!(call(&mut g, GET_MINOR_CRIME_COUNT, Some(SHOPKEEPER), &[]), 0.0);

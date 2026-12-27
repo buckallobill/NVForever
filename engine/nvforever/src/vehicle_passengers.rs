@@ -2223,16 +2223,19 @@ fn handle_host_coop_messages(
                             true,
                         )
                     {
-                        let witnesses = if let (Some(rt), Some(sim)) = (
+                        let (witnesses, karma) = if let (Some(rt), Some(sim)) = (
                             actor_p.script.as_deref_mut().and_then(|s| s.rt.as_mut()),
                             actor_p.sim.as_deref_mut(),
                         ) {
                             nvf_play::script::with_world(rt, sim, |rt| {
-                                rt.game.guest_stole_vehicle(FormId(guest_actor), FormId(victim))
+                                rt.game.guest_vehicle_theft(FormId(guest_actor), FormId(victim))
                             })
                         } else {
-                            0
+                            (0, 0.0)
                         };
+                        if let Some(tables) = world_p.tables.as_deref_mut() {
+                            nvf_play::coop_party::send_vehicle_karma(tables, from_peer, FormId(guest_actor), karma);
+                        }
                         info!(
                             "vehicle: steal vehicle={} guest={} owner=0x{:08X} witnesses={}",
                             v.label, guest_name, victim, witnesses
