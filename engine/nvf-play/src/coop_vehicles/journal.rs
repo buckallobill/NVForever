@@ -797,8 +797,8 @@ impl CoopVehicles {
         }
     }
 
-    /// The journal out of a loaded save, and the copies it put into the pack. A row whose
-    /// mod does not run (`enabled`) goes and leaves its copy, if it has one.
+    /// Remove enabled providers' pack copies. With a provider off, keep the
+    /// source fallback playable and retain the destination's replay evidence.
     pub(crate) fn unproject(body: &mut crate::save::SaveBody, enabled: impl Fn(&str) -> bool) {
         body.engine.extra.remove(KEY);
         let Some(value) = body.shared_trunks_v1.take() else { return };
@@ -809,6 +809,12 @@ impl CoopVehicles {
                 // has the units: it stays, and returns them as it would with the mod on.
                 if !fallback.is_empty() {
                     return false;
+                }
+                // A host store decision or guest take receipt owns no fallback.
+                // Losing it lets the other side refund an already delivered item.
+                if r.host == r.ask.store.is_some() && matches!(&r.step, Step::Done(g) if !g.is_empty()) {
+                    r.omitted |= missing_destination(r, body.codemod_vehicles_v1.as_ref());
+                    return true;
                 }
                 if let Step::Returning(g) = &r.step {
                     r.ask.count -= total(g);
@@ -1664,6 +1670,44 @@ mod tests {
         assert_eq!(pack.count(ITEM), i32::MAX);
         assert_eq!(pack.take_group(ITEM, worn()), 5);
         assert!(g.rows.is_empty());
+    }
+
+    #[test]
+    fn a_destination_resaved_while_disabled_can_still_answer_the_source() {
+        for put in [false, true] {
+            let (mut h, mut g, ready) = offered(put);
+            let mut pack = Inventory::new();
+            let accept = g.guest(ready, &mut pack).unwrap();
+            let answer = h.host(1, accept, |_, _| false, |_, _| vec![(worn(), 2)]).unwrap();
+            if !put {
+                // Lose the receipt. For a store lose the decision instead.
+                let _ = g.guest(answer, &mut pack).unwrap();
+            }
+            let mut dest = CoopVehicles { journal: if put { std::mem::take(&mut h) } else { std::mem::take(&mut g) }, ..default() };
+            let mut body = review_body(pack);
+            for enabled in [false, true] {
+                dest.save_trunks(&mut body, &BTreeMap::new());
+                CoopVehicles::unproject(&mut body, |_| enabled);
+                dest.load_trunks(&body.engine);
+                assert_eq!(review_pack(&body).count(ITEM), if put { 0 } else { 2 });
+            }
+            if put {
+                h = dest.journal;
+                // No vehicle in this fixture, so no proof of a saved trunk.
+                assert!(!h.rows[&ID].saved);
+            } else {
+                g = dest.journal;
+            }
+            let mut pack = review_pack(&body).clone();
+            let answer = replay(&mut h, Packet::Poll(ID)).unwrap();
+            let receipt = g.guest(answer, &mut pack).unwrap();
+            replay(&mut h, receipt).unwrap();
+            let mut back = Inventory::new();
+            h.expire(&mut GuestTrunks::default(), &mut back, Instant::now(), now() + WEEK, false);
+            g.expire(&mut GuestTrunks::default(), &mut pack, Instant::now(), now() + WEEK, false);
+            assert_eq!(back.count(ITEM), 0);
+            assert_eq!(pack.count(ITEM), if put { 3 } else { 2 });
+        }
     }
 
     #[test]
