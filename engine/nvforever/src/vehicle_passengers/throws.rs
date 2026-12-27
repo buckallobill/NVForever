@@ -253,6 +253,16 @@ impl ThrowWorld<'_, '_> {
         );
     }
 
+    /// A companion who is down has left the seat for good: their body says where they are, and
+    /// no way out puts them beside the vehicle later.
+    fn no_way_out_owed(&mut self, actor: u32) {
+        if self.state.companions.remove(&actor).is_some() {
+            if let Some(res) = self.residents.as_deref_mut() {
+                res.release_pose(actor);
+            }
+        }
+    }
+
     /// The player, knocked down already, leaves the seat for the ragdoll.
     fn player_falls(
         &mut self, seated: Option<Seated>, vehicle: Option<u32>, out: [f32; 2],
@@ -320,6 +330,11 @@ impl ThrowWorld<'_, '_> {
         if actor == PLAYER_REF {
             self.player_falls(seated, Some(lane.vehicle), out, (lane.velocity, spin), None);
         } else {
+            if self.state.companions.contains_key(&actor) {
+                // Whoever drives on without them is followed on foot.
+                self.state.ejected.insert(actor, vehicle_id);
+                self.no_way_out_owed(actor);
+            }
             self.mark(actor, Some(lane.vehicle), out, spin);
         }
         if let Some(t) = self.tables.as_deref_mut().filter(|t| t.on && t.host) {
@@ -402,12 +417,7 @@ impl ThrowWorld<'_, '_> {
             info!("vehicle seat: {actor:08X} cannot be thrown now, leaves the usual way");
             return;
         }
-        // A normal release places the walker at the door. The ragdoll now owns its position.
-        if self.state.companions.remove(&actor).is_some() {
-            if let Some(res) = self.residents.as_deref_mut() {
-                res.release_pose(actor);
-            }
-        }
+        self.no_way_out_owed(actor);
         if let Some(seat) = seat {
             self.state.motion.flung.insert(seat, 0.0);
         }
