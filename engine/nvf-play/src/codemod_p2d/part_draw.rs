@@ -104,6 +104,10 @@ impl Phase2dBridge {
         for item in snapshot {
             let Some(vehicle) = st.vehicles.get(&item.token) else { continue };
             for (name, track) in &vehicle.part_tracks {
+                // What the mod wrote there before the host turned it.
+                if vehicle.remote_pivots.contains_key(name) {
+                    continue;
+                }
                 let Some(part) = item.part_transforms.get_mut(name) else { continue };
                 let written = *part;
                 if smooth {

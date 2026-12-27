@@ -1197,7 +1197,10 @@ impl Phase2dState {
                 local_scale,
             } => {
                 if let Some(v) = self.vehicles.get_mut(&token).filter(|v| v.owner == owner) {
-                    if v.part_transforms.len() < 64 || v.part_transforms.contains_key(&part_name) {
+                    // The host turns this part ([`RemotePivot`]): a guest's own copy leaves it.
+                    if !v.remote_pivots.contains_key(&part_name)
+                        && (v.part_transforms.len() < 64 || v.part_transforms.contains_key(&part_name))
+                    {
                         let part = PartTransform { local_pos, local_rot, local_scale };
                         v.part_tracks.entry(part_name.clone()).or_default().write(part);
                         v.part_transforms.insert(part_name, part);
@@ -5909,6 +5912,12 @@ mod tests {
         assert!((read("turret") - 3.1).abs() < 1e-5);
         assert!(guest.pivot_angle(&owner("other"), copy, "gun").is_err());
         assert!(guest.pivot_angle(&own, copy, "missing").is_err());
+        guest.lock().apply_command(own.clone(), Phase2dCommand::SetPartTransform {
+            token: copy, part_name: "gun".into(), local_pos: [0.; 3],
+            local_rot: Quat::IDENTITY.to_array(), local_scale: [1.; 3],
+        });
+        let q = Quat::from_array(guest.render_snapshot()[0].part_transforms["gun"].local_rot);
+        assert!(q.dot(Quat::from_rotation_x(read("gun"))).abs() > 0.99999);
 
         let second = sample(-3.1, 0.3);
         assert!(!first.same_look(&second));
