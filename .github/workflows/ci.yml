@@ -428,6 +428,9 @@ jobs:
           # Only main saves (#8815): a pull request's cache is readable by no other pull request
           # and evicts main's from the repo's 10 GB; pull requests restore main's.
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Code mod calls keep no memory (check only)
+        run: cargo test --release --locked -p fnv-codemod --test calls_keep_no_memory
+        timeout-minutes: 40
       - name: Play library tests (Windows-only paths)
         run: cargo test --release --locked -p nvf-play --lib --features nvf-play/test-support,nvf-play/report-test-support,nvf-play/test-fixtures,nvf-play/dev-aids,nvf-assets/test-support -- script_cursor script_input::mcm_page_tests script_switches os_key_layout mem_status clipboard cjk_font full_screen_key pause::fos_import codemods::m3b_tests::codemod_ui_xml stewie_profile_controls
         working-directory: engine
