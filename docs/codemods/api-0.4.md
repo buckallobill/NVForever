@@ -768,6 +768,12 @@ The speeds are in game units per second, measured into the surface with a slope 
 or as speed lost to heavy loose objects. Countersteer or ease off to recover.
 Passing `{ 0 }` or a zero first value with a second value in range cancels active wobbles.
 
+[design] The sixth value of `SetRideHandling`, `air`, is the share of the engine's own controls and
+spin in the air, from 0 (the engine's own) to 1.5. At 1 a held stick turns the bike over at up to
+360 degrees a second, and a full flip takes about 1.3 seconds; at 1.5 up to 540, and about 1.
+Above 1 only flips turn faster: rolling and turning sideways stay at the engine's own fastest.
+How a landing is judged does not change with it.
+
 [design] `SetRideHandling` holds for the player's own bike and names no model, so the host cannot
 know from it how a friend's bike of another model should handle. A file beside the model with
 `.ride.json` after its name (`bike.glb.ride.json`, at most 4,096 bytes) says so, for the bikes other

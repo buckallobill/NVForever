@@ -3356,7 +3356,8 @@ struct RideHandling {
     fall: f32,
     /// Radians a second a held wheelie comes up. Above 0 a wheel only lifts on purpose.
     lift: f32,
-    /// Share of the air controls and spin.
+    /// Share of the air controls and spin. Above 1 it is the flip that turns faster: `step_air_angles`
+    /// keeps its own most sideways.
     air: f32,
     /// Radians off the ground a touchdown survives.
     land: f32,
@@ -4606,9 +4607,15 @@ impl Suspension {
         if retained < 1.0 {
             self.vz = road_vz + (self.vz - road_vz) * retained;
         }
-        self.pitch_rate *= 0.25 * retained;
+        self.pitch_rate = self.landed_spin(retained);
         self.settle(z, road, lean);
         self.land_nose(fall);
+    }
+
+    /// The spin left after a clean landing. One a mod made faster than the engine's own leaves no
+    /// more than that does.
+    fn landed_spin(&self, retained: f32) -> f32 {
+        0.25 * retained * self.pitch_rate.clamp(-AIR_MAX_PITCH_RATE, AIR_MAX_PITCH_RATE)
     }
 
     /// Takes up a clean landing: an end still up falls, and a level landing dips with its weight.
@@ -7439,7 +7446,7 @@ fn drive(
                     if retained < 1.0 {
                         m.suspension.vz = road_vz + (m.suspension.vz - road_vz) * retained;
                     }
-                    m.suspension.pitch_rate *= 0.25 * retained;
+                    m.suspension.pitch_rate = m.suspension.landed_spin(retained);
                     m.pitch_rate = m.suspension.pitch_rate;
                     m.bank.angle = wrap_angle(m.bank.angle);
                     m.bank.velocity *= 0.25 * retained;
@@ -14549,6 +14556,42 @@ mod tests {
         step(&mut s, 0.0, -1.0, 108);
         assert!(s.pitch >= std::f32::consts::TAU, "{}", s.pitch.to_degrees());
         assert!(s.pitch_rate <= 253_f32.to_radians());
+    }
+
+    #[test]
+    fn an_air_share_above_one_only_makes_the_flip_faster() {
+        let asked = |air| RideHandling { air, ..handling() };
+        // The stick held for so many steps from no spin: how far over, and how fast by then.
+        let held = |air, ticks| {
+            let mut s = Suspension { handling: asked(air), ..default() };
+            let mut z = 500.0;
+            for _ in 0..ticks {
+                let input = PitchInput { weight_shift: -1.0, top_speed: MAX_SPEED, ..default() };
+                let _ = s.step_with_pitch(&mut z, [None; 2], input, 686.0, 1.0 / 60.0);
+            }
+            (s.pitch, s.pitch_rate)
+        };
+        let turn = std::f32::consts::TAU;
+        assert!(held(1.0, 72).0 < turn, "1.2 s is not enough at the engine's own");
+        assert!(held(1.4, 64).0 >= turn, "{}", held(1.4, 64).0.to_degrees());
+        assert!(held(1.5, 60).0 >= turn, "{}", held(1.5, 60).0.to_degrees());
+        assert!((held(1.5, 120).1 - 540_f32.to_radians()).abs() < 1e-3);
+
+        // Sideways a full stick is as fast as at 1.
+        let sideways = |air: f32| {
+            let (mut yaw, mut rate, mut bank) = (0.0, 0.0, Bank::default());
+            for _ in 0..90 {
+                step_air_angles(&mut yaw, &mut rate, &mut bank, air, 1.0 / 60.0);
+            }
+            (yaw, bank.angle)
+        };
+        assert_eq!(sideways(1.5), sideways(1.0));
+
+        // A landing keeps no more of the faster spin than of the engine's own.
+        let landed = |rate: f32| Suspension { pitch_rate: rate.to_radians(), ..default() }.landed_spin(1.0).to_degrees();
+        assert!((landed(252.0) - 63.0).abs() < 1e-3);
+        assert!((landed(360.0) - 90.0).abs() < 1e-3);
+        assert!((landed(-540.0) + 90.0).abs() < 1e-3);
     }
 
     #[test]

@@ -344,7 +344,8 @@ impl Game<'_> {
     /// each 0 leaving the engine's own: a share of its acceleration; the most sideways g in a turn and
     /// the speed (units a second) from which it is there; the degrees of wheelie or stoppie that throw
     /// the rider, on the ground only; the degrees a second a held wheelie rises (above 0 a wheel lifts
-    /// only with full throttle and the stick held back, which on keys is Run, and Sneak leans forward); a share of the air controls and spin; and the
+    /// only with full throttle and the stick held back, which on keys is Run, and Sneak leans forward); a share of the air controls and spin
+    /// (up to 1.5; above 1 only a flip turns faster, sideways it stays at the engine's own fastest); and the
     /// degrees off the ground a touchdown survives; the seconds the rear takes to let go under the handbrake,
     /// and to grip again after it; and the radians a second the rear swings round in a burnout, gas and
     /// brake held together at little speed; the degrees of lean at most in a turn (40 unasked, never more than 55); and the
@@ -415,12 +416,12 @@ impl Game<'_> {
             }
             "setridehandling" => {
                 let mut handling = [0.0_f32; 12];
-                let most = [1.5, 3.0, 5000.0, 180.0, 360.0, 1.0, 180.0, 3.0, 3.0, 6.0, 90.0, 3.0];
+                let most = [1.5, 3.0, 5000.0, 180.0, 360.0, 1.5, 180.0, 3.0, 3.0, 6.0, 90.0, 3.0];
                 for (i, (value, most)) in handling.iter_mut().zip(most).enumerate() {
                     match args.get(i) {
                         Some(XVal::Num(n)) if (0.0..=most).contains(n) => *value = *n as f32,
                         None if i > 0 => {}
-                        _ => return Some(Err("SetRideHandling takes accel 0..1.5 [turnG 0..3 turnSpeed 0..5000 fall 0..180 lift 0..360 air 0..1 land 0..180 slide 0..3 regrip 0..3 burn 0..6 lean 0..90 kick 0..3]".to_string())),
+                        _ => return Some(Err("SetRideHandling takes accel 0..1.5 [turnG 0..3 turnSpeed 0..5000 fall 0..180 lift 0..360 air 0..1.5 land 0..180 slide 0..3 regrip 0..3 burn 0..6 lean 0..90 kick 0..3]".to_string())),
                     }
                 }
                 self.gaps.ride_handling_request = Some(handling);

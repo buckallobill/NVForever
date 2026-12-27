@@ -376,6 +376,14 @@ fn a_code_mod_camera_ease_files_the_move() {
     assert_eq!(g.invoke_gameplay_extender("SetRideHandling", &ctx, &handling), Some(Ok(XVal::Num(0.0))));
     assert_eq!(g.gaps.ride_handling_request, Some([0.42, 0.8, 1070.0, 80.0, 55.0, 0.7, 60.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
     assert!(matches!(g.invoke_gameplay_extender("SetRideHandling", &ctx, &[XVal::Num(9.0)]), Some(Err(_))));
+    // The air share goes to 1.5; what is refused changes nothing.
+    let air = |share: f64| [0.42, 0.8, 1070.0, 80.0, 55.0, share, 60.0].map(XVal::Num);
+    assert_eq!(g.invoke_gameplay_extender("SetRideHandling", &ctx, &air(1.5)), Some(Ok(XVal::Num(0.0))));
+    assert_eq!(g.gaps.ride_handling_request.map(|asked| asked[5]), Some(1.5));
+    for bad in [1.51, -0.1] {
+        assert!(matches!(g.invoke_gameplay_extender("SetRideHandling", &ctx, &air(bad)), Some(Err(_))), "{bad}");
+        assert_eq!(g.gaps.ride_handling_request.map(|asked| asked[5]), Some(1.5));
+    }
     assert_eq!(g.gaps.ride_rebound_request, Some(0.6));
     let wobble = [XVal::Num(650.0), XVal::Num(1600.0)];
     assert_eq!(g.invoke_gameplay_extender("SetRideWobble", &ctx, &wobble), Some(Ok(XVal::Num(0.0))));
