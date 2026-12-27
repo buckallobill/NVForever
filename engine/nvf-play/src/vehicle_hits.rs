@@ -381,7 +381,11 @@ fn evaluate_contact(
             let t = ((effective_energy_j - MEDIUM_BAND_ENERGY_J).max(0.0)
                 / (HIGH_BAND_ENERGY_J - MEDIUM_BAND_ENERGY_J))
                 .clamp(0.0, 1.0);
-            15.0 + 135.0 * t.sqrt()
+            // A walking-pace hit injures; the full curve starts at the High band's speed.
+            let pace = ((rel_speed_mps - LOW_BAND_SPEED_MPS)
+                / (HIGH_BAND_MIN_SPEED_MPS - LOW_BAND_SPEED_MPS))
+                .clamp(0.0, 1.0);
+            (15.0 + 135.0 * t.sqrt()) * (0.2 + 0.8 * pace)
         }
         ImpactBand::High => {
             let t = ((effective_energy_j - HIGH_BAND_ENERGY_J).max(0.0)
@@ -1218,6 +1222,29 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_car_injures_a_person_and_a_fast_one_still_kills() {
+        let human = ActorMassClass::Human.mass_kg();
+        let damage = |speed: f32| {
+            evaluate_impact(
+                HIGHWAYMAN_MASS,
+                [0.0, speed, 0.0],
+                [0.0; 3],
+                human,
+                &mut SplitMix(1),
+            )
+            .expect("hit")
+            .damage
+        };
+        assert!(
+            (10.0..30.0).contains(&damage(4.6)),
+            "10 mph: {}",
+            damage(4.6)
+        );
+        assert!(damage(9.0) > 90.0, "20 mph: {}", damage(9.0));
+        assert!(damage(15.5) >= 150.0, "35 mph: {}", damage(15.5));
+    }
+
+    #[test]
     fn band_selection_scales_with_mass_and_speed() {
         let human = ActorMassClass::Human.mass_kg();
         // Low speed (< 3 m/s) stays in Low band even for a heavy car.
@@ -1286,13 +1313,30 @@ mod tests {
         let hits = |mass, speed, on| {
             let mut rng = SplitMix(7);
             (0..400)
-                .filter_map(|_| evaluate_contact(mass, [0.0, speed, 0.0], [0.0; 3], 80.0, Vec3::NEG_Y, on, &mut rng))
+                .filter_map(|_| {
+                    evaluate_contact(
+                        mass,
+                        [0.0, speed, 0.0],
+                        [0.0; 3],
+                        80.0,
+                        Vec3::NEG_Y,
+                        on,
+                        &mut rng,
+                    )
+                })
                 .filter(|hit| hit.gore != GoreOutcome::None)
                 .count()
         };
         assert_eq!(hits(TRUCK_MASS, 25.0, false), 0);
-        assert_eq!(hits(TRUCK_MASS, 5.0, true), 0, "a slow hit leaves a whole body");
-        let (car, truck) = (hits(HIGHWAYMAN_MASS, 15.5, true), hits(TRUCK_MASS, 25.0, true));
+        assert_eq!(
+            hits(TRUCK_MASS, 5.0, true),
+            0,
+            "a slow hit leaves a whole body"
+        );
+        let (car, truck) = (
+            hits(HIGHWAYMAN_MASS, 15.5, true),
+            hits(TRUCK_MASS, 25.0, true),
+        );
         assert!(car < truck && truck > 0 && truck < 400, "{car} {truck}");
     }
 
