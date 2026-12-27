@@ -61,7 +61,10 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
   - An orange sweep (VATS mode's look) is the signal to draw. Each game judges its own shot
     against the other's body, and the challenger's game says who landed first.
   - No damage is done: the host drops hits on the opponent while the duel lasts. The loser is
-    knocked down and thrown back in its own game; the others see it lying through its ordinary state, not thrown the same.
+    knocked down and thrown back in its own game; the others see it lying through its ordinary state,
+    its body thrown there with the velocity its game told (`Msg::Thrown`), so it may land a little
+    differently on each screen. The loser's camera follows the body from the winner's side until
+    it is up.
   - A duel ends when either player goes. There is no stake (that is the minigames' piece).
 - **Trade**:
   - Each player browses what the other carries and asks for items, on the barter menu's
@@ -241,6 +244,11 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
 - Not carried [design]: the hit's projectile, the base weapon damage the scripts' getter
   reads, and an unarmed effect that needs a power attack. Those hits still land with their
   damage and their other effects.
+- [design] The host tells a guest who hit it: a player by its puppet's reference (its id,
+  the host's 0, added to 0xFE00C000; `attacker_out`), since the host's own number for a player, or for a
+  stand-in, means another or nobody in the guest's game; anyone else by reference; 0 for
+  nobody. The guest takes its own id for itself, and 0x14, which a host from before this sends
+  for its own player, for the host's puppet (`hit_on_me`). The message's layout is the same.
 - Single player is unchanged: the new fields are set on every hit (`HitInfo.ammo`, `blast`) but read only by co-op.
 - Smoke: none yet (the test guest has no window); the pieces are unit-tested (the codec, the
   guard's checks, the host's checks, the effects, the push).

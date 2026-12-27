@@ -682,7 +682,7 @@ impl<'a> Game<'a> {
     /// wiki SetUnconscious, unconscious actors "will not use AI behavior"]. Played as the
     /// standing look ([`Game::standing_idle`]), looping until SetUnconscious 0 ends it.
     pub fn unconscious_idle(&mut self, actor: FormId, folder: &str) -> Option<FormId> {
-        if !self.extra.get(&actor).is_some_and(|e| e.unconscious && e.knocked_out.is_none() && !e.dead) {
+        if !self.extra.get(&actor).is_some_and(|e| e.set_unconscious() && e.knocked_out.is_none() && !e.dead) {
             return None;
         }
         let data = self.data;

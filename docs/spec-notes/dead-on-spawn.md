@@ -490,9 +490,14 @@ of the models [observed, private scripts, not committed]:
   of 75 `offrmlightoff01` and is stale on the rest (up to 825 units off).
 - [hypothesis] The editor stores every body's place when the pose is captured, the root
   body's in world space; references swapped to another base keep the old base's entries.
-  Not checked against the original: whether it draws a root body at the reference
-  (`DATA`) or at its entry when the two differ, and whether the five turned globes show
-  their ball turned (observer check `docs/handoff/observer-checks/6068-root-body-pose.md`).
+  The original draws a root body at the reference (`DATA`) where its entry differs: the
+  Whetstone 0x001062BB, whose entry is turned 45° from its `DATA`, lies at the `DATA`
+  angle [observed: capture job `o45s_root_pose_doc_6068`, 2026-12-15]. It turns a
+  globe's ball by its entry: seen from the south at the same distance, both stands at angle 0,
+  0x00103B28 shows Africa and Madagascar in the middle, and the plain 0x00105C95 has Madagascar
+  at its left edge and Australia right of the middle [observed: `p89d_turned_globe_6068`,
+  `p89c_plain_globe_6068`, 2026-12-27]. That is a turn of very roughly 90° by eye; the entry
+  says 75°.
 - **In NVForever** [design, #6068]: a body on the mesh root keeps the reference's place
   and its entry is not used, in the drawing (`clutter_pose::pose`, `BodyNode::Root`) and
   the collision (`NodeTree::pose_objects`); the bodies below it take their entries as in

@@ -216,9 +216,15 @@ impl KnockOut {
 }
 
 impl crate::game::RefExtra {
-    /// Knocked out, or set unconscious by a script.
+    /// Set unconscious (SetUnconscious's flag), or held down by a code mod
+    /// ([`crate::game::Game::set_codemod_hold`]).
+    pub fn set_unconscious(&self) -> bool {
+        self.unconscious || self.codemod_held
+    }
+
+    /// Knocked out, or set unconscious by a script or a code mod.
     pub fn out_cold(&self) -> bool {
-        self.unconscious || self.knocked_out.is_some()
+        self.set_unconscious() || self.knocked_out.is_some()
     }
 
     /// Dead or knocked out (a knockdown too): its body falls, and it is off any furniture
@@ -550,7 +556,7 @@ impl Game<'_> {
             // the thugs that fake death, SCPT 0x00118A77, push their actor down, set it
             // unconscious and clear it only when hit].
             // A Paralysis effect holds it down whatever laid it down last (#1847).
-            if !rises || self.paralysis_holds(r) || self.extra.get(&r).is_some_and(|e| e.unconscious) {
+            if !rises || self.paralysis_holds(r) || self.extra.get(&r).is_some_and(|e| e.set_unconscious()) {
                 continue;
             }
             if k.cause == Cause::Essential && self.fight_near(r) {

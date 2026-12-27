@@ -1,0 +1,17 @@
+[[scenario]]
+name = "karma-at-the-limit"
+source = "issue #10123 (docs/spec-notes/crime-karma.md §4, Limits) [observed in the original, 2026-12-26, p61d_reads_resist_karma_addiction and p61f_karma_addiction]: SetActorValue, ForceActorValue, ModActorValue, DamageActorValue and RestoreActorValue do nothing to the player's karma, and a kill at 1000 shows its corner message"
+note = "karma-fiend's camp. The console gives the player 1000 karma (RewardKarma), then tries to change it five ways and reads it after each; at 14 s the script test aid kills Violet as the player, worth 100."
+areas = ["crime", "karma"]
+paths = ["crates/fnv-game/src/crime.rs", "crates/fnv-game/src/functions/actor.rs", "engine/nvf-play/src/crime.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_CONSOLE = "6:rewardkarma 1000;6.5:player.setav karma 5;7:player.getav karma;7.5:player.forceav karma 6;8:player.getav karma;8.5:player.modav karma -7;9:player.getav karma;9.5:player.damageav karma 8;10:player.getav karma;10.5:player.restoreav karma 9;11:player.getav karma;11.5:close", NVF_PLAY_TEST_SCRIPT = "14:kill:FiendVioletRef" }
+args = ["--cell", "Goodsprings", "--pos=-46800,65000,4600", "--play", "--hour", "12", "--no-voice", "--npc-packages", "FiendVioletRef"]
+run_seconds = 24
+order = [[
+  { re = 'crime: karma \+1000 for .*, now 1000\s*$', label = "RewardKarma goes to the limit" },
+  { re = 'test aid: the player killed ', label = "the player kills Violet" },
+  { re = 'crime: karma \+0 for killing .*, now 1000 \(\+100 asked, at the limit\)', label = "the kill changes nothing at the limit, whatever the scripts did before" },
+]]
+expect = [
+  { re = 'crime: karma sound UIKarmaUp', min = 2, label = "the message and its sound for the reward and for the kill" },
+]

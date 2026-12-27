@@ -34,7 +34,8 @@
 //!   to 2 was removed in the eleventh playtest.)
 //! - **Attributes** ([`MovementInertia::equip_rate`], [`MovementInertia::aim_seconds`]):
 //!   draws and put-aways play at the original's Agility rate, 0.5 + 0.1 × Agility
-//!   [observed: as the reload's; combat-rules.md §2 "Reload speed", #9672].
+//!   [observed: as the reload's; combat-rules.md §2 "Reload speed", #9672], as it was when
+//!   the weapon was equipped, but for the 0.3 s that do not scale ([`EQUIP_FIXED_SECONDS`]).
 //!   With Weapon Handling, Agility counts most for light weapons and Strength most for heavy
 //!   ones ([`attribute_rate`]), and the aim takes a smaller share of the same ([`aim_rate`])
 //!   [design: the owner, 2026-11-15]. The ground speed itself is the original's: its run
@@ -289,6 +290,9 @@ pub struct MovementInertia {
     /// Agility and Strength now, kept by [`follow_weapon`] and `crate::combat`.
     pub weapon_weight: Option<f32>,
     pub agility: f32,
+    /// Its Agility when the weapon in hand was equipped: the original's draw and holster keep
+    /// that rate until it is equipped again [observed: combat-rules.md §2, #10123].
+    pub equip_agility: f32,
     pub strength: f32,
     /// Horizontal velocity (game x, y), units/s, and its rate of change.
     axes: [Spring; 2],
@@ -314,9 +318,15 @@ impl Default for MovementInertia {
     /// What a new game gets: the Global Toggle and Advanced Recoil on, the rest off, so an app
     /// that only adds the resource (a test app, `crate::player::PlayerPlugin`) plays as shipped.
     fn default() -> Self {
-        MovementInertia { advanced: true, on: false, smooth: false, recoil: true, weapon_handling: false, sprint: false, handling: 1.0, weight: 1.0, weapon_weight: None, agility: 5.0, strength: 5.0, axes: [Spring::REST; 2], last_key: [0.0; 2], starting: None, gliding: None, reports: Vec::new(), ran: true, grounded: true, last_feet: None, last_placed: None }
+        MovementInertia { advanced: true, on: false, smooth: false, recoil: true, weapon_handling: false, sprint: false, handling: 1.0, weight: 1.0, weapon_weight: None, agility: 5.0, equip_agility: 5.0, strength: 5.0, axes: [Spring::REST; 2], last_key: [0.0; 2], starting: None, gliding: None, reports: Vec::new(), ran: true, grounded: true, last_feet: None, last_placed: None }
     }
 }
+
+/// How much of a draw and of a holster takes the same time at every Agility, seconds
+/// [observed: combat-rules.md §2, #10123: a pistol's draw 1.02 s at Agility 1 and 0.59 at 10,
+/// its holster 0.84 and 0.55, a shotgun's draw 1.51 and 0.80, so about 0.3 s of each; that it
+/// comes out of the clip's own length, at every weapon, is hypothesis].
+pub const EQUIP_FIXED_SECONDS: f32 = 0.3;
 
 impl MovementInertia {
     /// At rest, Movement Inertia switched on or off, the other parts at their defaults.
@@ -392,18 +402,33 @@ impl MovementInertia {
     }
 
     /// How fast the player draws and puts away the weapon in hand, a multiple of its clips'
-    /// own speed, before the Equip Speed perks: the original's 0.5 + 0.1 × Agility (module
-    /// notes); with Weapon Handling the weapon's weight ([`draw_weight`]) over the attributes
-    /// by its class ([`attribute_rate`]), never quicker than the original's at the same
-    /// Agility, its time over that at the Movement Weight.
+    /// own speed, before the Equip Speed perks: the original's 0.5 + 0.1 × Agility as it was
+    /// when the weapon was equipped (module notes); with Weapon Handling the weapon's weight
+    /// ([`draw_weight`]) over the attributes by its class ([`attribute_rate`]), as they are
+    /// now [design], never quicker than the original's at that Agility, its time over that at
+    /// the Movement Weight.
+    ///
+    /// The original's is that of the part that scales; [`Self::equip_rate_over`] has the whole.
     pub fn equip_rate(&self) -> f32 {
-        let original = 1.0 / fnv_combat::attack::reload_rate(self.agility);
         if !self.handles() {
-            return 1.0 / original;
+            return fnv_combat::attack::reload_rate(self.equip_agility);
         }
+        let original = 1.0 / fnv_combat::attack::reload_rate(self.agility);
         let w = self.held_weight();
         let handled = draw_weight(w) / attribute_rate(w, self.agility, self.strength);
         1.0 / (original + (handled - original).max(0.0) * self.weight())
+    }
+
+    /// [`Self::equip_rate`] over a whole draw or holster of `length` seconds at the clip's own
+    /// speed: without Weapon Handling [`EQUIP_FIXED_SECONDS`] of it take the same time at
+    /// every Agility.
+    pub fn equip_rate_over(&self, length: f32) -> f32 {
+        let rate = self.equip_rate();
+        if self.handles() || length <= 0.0 {
+            return rate;
+        }
+        let fixed = (EQUIP_FIXED_SECONDS / length).min(1.0);
+        1.0 / (fixed + (1.0 - fixed) / rate)
     }
 
     /// Seconds aiming takes to come up (`up`) or go down: with Weapon Handling the slower
@@ -729,9 +754,29 @@ mod tests {
         assert!(!off.sprint_on() && off.sprint, "it keeps its own choice under the Global Toggle");
     }
 
+    /// #10123: 0.3 s of a draw or a holster does not scale, and the rate is the Agility's the
+    /// weapon was equipped at. Made-up lengths beside the original's pistol draw.
+    #[test]
+    fn part_of_a_draw_takes_the_same_time_at_every_agility() {
+        let at = |equip_agility: f32| MovementInertia { weapon_handling: false, equip_agility, agility: 7.0, ..MovementInertia::all_on() };
+        let seconds = |agility: f32, length: f32| length / at(agility).equip_rate_over(length);
+        assert!((seconds(1.0, 1.3) - (0.3 + 1.0 / 0.6)).abs() < 1e-4);
+        assert!((seconds(10.0, 1.8) - (0.3 + 1.0)).abs() < 1e-4);
+        for length in [0.2, 0.7, 2.0] {
+            assert!((seconds(5.0, length) - length).abs() < 1e-5, "Agility 5 plays the clip as it is");
+        }
+        assert!((seconds(1.0, 0.2) - 0.2).abs() < 1e-5, "one shorter than that does not scale");
+        for (agility, read) in [(1.0, 1.02), (3.0, 0.86), (5.0, 0.77), (8.0, 0.64), (10.0, 0.59)] {
+            assert!((seconds(agility, 0.73) - read).abs() < 0.05, "{agility}: {} against {read}", seconds(agility, 0.73));
+        }
+        // Weapon Handling keeps its own rule.
+        let handled = MovementInertia { weapon_weight: Some(2.0), equip_agility: 1.0, agility: 10.0, ..MovementInertia::all_on() };
+        assert_eq!(handled.equip_rate_over(0.7), handled.equip_rate());
+    }
+
     #[test]
     fn draws_follow_the_attributes_by_the_weapons_class() {
-        let at = |weight: f32, agility: f32, strength: f32| MovementInertia { weapon_weight: Some(weight), agility, strength, ..MovementInertia::all_on() };
+        let at = |weight: f32, agility: f32, strength: f32| MovementInertia { weapon_weight: Some(weight), agility, equip_agility: agility, strength, ..MovementInertia::all_on() };
         // The original's Agility rate without Weapon Handling, whatever the weapon.
         for (agility, rate) in [(1.0, 0.6), (5.0, 1.0), (10.0, 1.5)] {
             let off = MovementInertia { weapon_handling: false, ..at(25.0, agility, 1.0) };

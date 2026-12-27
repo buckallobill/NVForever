@@ -787,6 +787,20 @@ not work" on Escort]:
   player standing still 352 units away, not on which side. A rerun with the player
   placed between the settler and the Atrium would settle it.
   The target's own count / distance (256, 800) is not used [hypothesis: unknown meaning].
+- **No complete way to its place yet** (#10114): the package is chosen and walked all the
+  same. Tale of Two Wastelands in the original, a fresh game with Rivet City's bridge never
+  extended, MQ05 set to stage 10 by script: Dad had his escort package 0x0CA77B at once,
+  walked it, stood 804 units ahead of a player left behind for some two minutes with the
+  package still his, and walked on with the player beside him [observed:
+  p82a_dad_leaves_the_pod_10114, the AI observer, 2026-12-26]. Not seen: him leaving the
+  vault, or whether the bridge's navmeshes were off. So how far he goes, and that he waits
+  there for the way, is [hypothesis]. Ours keeps the package, goes to the front of the first closed
+  door on the way, or else to the dry ground it can reach nearest the place (nearest a
+  load door that leads on to the place, for a place in another space;
+  `NavGraph::towards`), stands there, and looks again after 2 seconds, doubled at
+  each failure up to 16: for the whole way, or for how much farther it can go now
+  [design]. A place off the navmesh is no reason to set it aside either. Travel, Sandbox, Sleep, chair and the other packages
+  are set aside as before (§11).
 - **Joining the target's fights** (since 2026-10-20 for Escort, since 2026-11-16 for
   Follow and Accompany too, #2793; `Game::escorts_assist` in `fnv_game::provocation`,
   called with `Game::call_allies`) [documented: Category:Packages, Defensive Combat, "The
@@ -1760,7 +1774,14 @@ PLAYERLAYMINE 56; the other PLAYER… topics have none.
   MoveTo) and every later package are walked as before.
 - **What a player may notice**: people indoors whose first package takes them to another
   building no longer cross the street as the player walks up; they are there already.
-- **Open**: observer check 10008-first-package-of-an-unseen-actor.
+- **Seen in the original** [observed: job `p74a_ttw_unseen_actors_10008`, TTW, the player in
+  Goodsprings]: for the first 64 s none of eleven people of the Capital Wasteland had a
+  package, and all stood where they are placed. Once a script had set the hour, all had one
+  within 0.7 s and those whose package is elsewhere were there in the same reading: Shorty
+  and Red in the police station, Birch (0x0602A2C5) outside the Oasis gate, in another
+  worldspace. None was read on the way.
+- **Open**: the first package without an hour jump (expected within the Low level's 120 s,
+  §9.1 [hypothesis]), and the player walking up to the town.
 
 ## 9. A script moving the clock (issue #2353)
 
@@ -1777,9 +1798,13 @@ PLAYERLAYMINE 56; the other PLAYER… topics have none.
   (`fnv_sim::World::set_global`); before #2353 nobody chose again until its periodic turn
   (§3, up to 10 s on) and then walked from its night place [hypothesis from the code:
   the issue's chain, not seen in a run; players reported Easy Pete out of place].
-- **What the original does**: not known. The GECK wiki's "How Are Packages Evaluated"
-  lists the periodic choice, EvaluatePackage, ResetAI and the end of a wait, and says
-  nothing about a script setting GameHour [documented: GECK wiki]. Observer check 132.
+- **What the original does** [observed: job `p71a_low_process_interval_9141`]: everyone far
+  away chooses at once. After `set GameHour` twelve indoor actors out of the loaded area
+  changed package within 0.7 s, and those of process level 3 were at the new package's
+  place in the same moment. The GECK wiki's "How Are Packages Evaluated" lists the periodic
+  choice, EvaluatePackage, ResetAI and the end of a wait, and says nothing about a script
+  setting GameHour [documented: GECK wiki]. Residents in view were not looked at (observer
+  check 132).
 - **What is built** [design, #2353]: a script's write to GameHour (`set GameHour to`, the
   console's `set`, JIP's SetGameHour) that moves the clock face by more than
   `fnv_game::ai::SCRIPT_HOUR_JUMP` (1 game hour; 23:00 to 01:00 is 2) is noted for the
@@ -1837,6 +1862,23 @@ PLAYERLAYMINE 56; the other PLAYER… topics have none.
      out-of-schedule current package of an actor a script relocated since the package was
      chosen (`RefExtra::package_relocated`); the actor has no package until one of its
      list is in its hours again. Smoke `stalkers-past-midnight`.]
+
+### 9.1 How often an actor out of the loaded area chooses (#9141)
+
+Five people of the Mojave read every 0.5 s with the player indoors far away [observed: jobs
+`p71c_natural_hour_crossing_9141`, `p71d_package_interval_long_9141`]:
+
+| Level (JIP GetActorProcessingLevel) | Between two choices at TimeScale 30 | Seen |
+|---|---|---|
+| 2, Mid-Low | 0.30 game hours, 36 s | 8 of 8 |
+| 3, Low | 1.0 game hour, 120 s | 5 of 5 |
+
+- The Low level's 120 s is the GECK wiki's figure; it calls Mid-Low's unknown [documented].
+  Mid-High (18 s) was not measured.
+- At a fast clock neither period holds: at TimeScale 600 the new package came 0.02 to 0.14
+  game hours after its hour at level 3 and up to 0.30 at level 2, and at 150 within 0.05
+  [observed: the same jobs, p71a]. What shortens it is open.
+- Ours has no Mid-Low level: such an actor goes by the Low level's 120 s [design].
 
 ## 10. A Find package for the player: Cachino in Gomorrah (issue #2473)
 

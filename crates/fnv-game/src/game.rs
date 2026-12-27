@@ -532,6 +532,11 @@ pub struct RefExtra {
     pub woken_until: Option<f64>,
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub unconscious: bool,
+    /// A code mod holds it down ([`Game::set_codemod_hold`]), apart from `unconscious` so
+    /// that neither ends or keeps the other. Read both with [`RefExtra::set_unconscious`].
+    /// In no save.
+    #[serde(skip)]
+    pub codemod_held: bool,
     /// Its own OnLoad block set `unconscious` (SetUnconscious 1), until it is cleared: an
     /// actor whose package is a Sleep on furniture beside it then lies on that furniture
     /// (`fnv_ai`, docs/spec-notes/unconscious.md §5.2 rule 6a, #9541).
@@ -2791,6 +2796,10 @@ pub struct Game<'a> {
     /// The settings row "Light campfires" (`crate::campfire`): while it is off,
     /// [`Game::light_campfire`] does nothing. Off by default; the engine sets it.
     pub light_campfires: bool,
+    /// The premade characters code mods registered for split screen, beside the engine's
+    /// four (`crate::split_premade::offered`, Code Mods 0.4 `split-premades-v04`). Not
+    /// part of a save: the mods register them again each session.
+    pub split_premades: Vec<crate::split_premade::Premade>,
     /// What scripts asked of the engine's combat (`crate::combat::CombatRequest`), for
     /// the engine to take.
     pub combat_requests: Vec<crate::combat::CombatRequest>,
@@ -4961,6 +4970,7 @@ impl<'a> Game<'a> {
             difficulty_request: None,
             tweaks,
             light_campfires: false,
+            split_premades: Vec::new(),
             combat_requests: Vec::new(),
             fire_waiting: Vec::new(),
             pending_scripted_kills: Vec::new(),
@@ -12416,7 +12426,7 @@ impl<'a> Game<'a> {
                     InstKey::Ref { reference } | InstKey::Item { holder: reference, .. } => !self.world.is_transient_reference(reference),
                     _ => true,
                 }).map(|(k, v)| (*k, v.clone())).collect(),
-            extra: self.extra.refs.iter().filter(|(id, _)| !omitted_misc.contains(*id) && !self.world.is_transient_reference(**id) && !self.world.spent_explosion(**id)).map(|(&id, e)| (id, e.clone())).collect(),
+            extra: self.extra.refs.iter().filter(|(id, _)| !omitted_misc.contains(*id) && !self.world.is_transient_reference(**id) && !self.world.spent_explosion(**id)).map(|(&id, e)| (id, RefExtra { codemod_held: false, ..e.clone() })).collect(),
             player: self.player.clone(),
             form_lists: self.form_lists.clone(),
             loaded_cells: self.loaded_cells.clone(),

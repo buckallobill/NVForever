@@ -91,6 +91,21 @@ SetFunctionValue (t.GetAV Health)") else { panic!("health") };
     assert!(h < 1000.0, "the hit took health: {h}");
 }
 
+/// A hit on this player keeps who dealt it: another player's puppet, an NPC, or nobody.
+#[test]
+fn a_hit_on_this_player_keeps_its_attacker() {
+    let puppet = FormId(crate::coop_downed::PUPPET_BASE);
+    for (by, attacker) in [(puppet, Some(puppet)), (SHOOTER, Some(SHOOTER)), (FormId(0), None)] {
+        let mut a = app();
+        let hit = RelayedHit { target: FormId::PLAYER_REF, dealt: 1.0, weapon: Some(GUN), location: -1, critical: false, power: false, limb: None, more: HitMore::default() };
+        a.world_mut().write_message(RemoteHit { from_guest: false, by, hit });
+        a.update();
+        let game = &a.world().resource::<ScriptState>().rt.as_ref().unwrap().game;
+        let last = game.extra[&FormId::PLAYER_REF].last_hit.as_ref().expect("the hit landed");
+        assert_eq!(last.attacker, attacker, "by {by}");
+    }
+}
+
 #[test]
 fn a_hit_with_a_weapon_without_an_object_effect_applies_none() {
     let mut a = app();

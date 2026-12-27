@@ -171,3 +171,30 @@ fn a_walk_into_sight_is_told_once() {
     assert_eq!(ev.iter().filter(|e| matches!(e, AiEvent::Trip { .. })).count(), 1, "{ev:?}");
     assert_eq!(ev.iter().filter(|e| matches!(e, AiEvent::Package { .. })).count(), 1, "{ev:?}");
 }
+
+/// The place staged behind a seamless door gets its arrival after its actors' first update
+/// has put them at their places: the arrival finds them there, moves nobody, and they are
+/// where it would have put them had it come first (#10157).
+#[test]
+fn a_staged_arrival_after_the_first_update_changes_nothing() {
+    let f = two_packages();
+    let not_street = |p: Place| p.space != B;
+    let standing = |s: &Sim| {
+        let w = &s.ai.agents[&ACTOR].walker;
+        (w.space, w.feet, w.heading, s.game.world.peek(ACTOR).unwrap().cell)
+    };
+    let mut first = handed_over(&f, B);
+    assert!(first.ai.arrive_unseen(&mut first.game, &first.nav, ACTOR, &not_street, &not_street).is_some());
+
+    let mut after = unseen(&f, B);
+    assert_eq!(after.ai.process_stats.started_there, 1);
+    assert_eq!(standing(&after), standing(&first));
+    assert!(after.ai.arrive_unseen(&mut after.game, &after.nav, ACTOR, &not_street, &not_street).is_none());
+    assert_eq!(standing(&after), standing(&first));
+
+    // And the other way round: its first update leaves it where the arrival put it.
+    let there = standing(&first);
+    first.run(0.5);
+    assert_eq!(standing(&first), there);
+    assert_eq!(first.ai.process_stats.started_there, 0);
+}

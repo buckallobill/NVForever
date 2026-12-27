@@ -1097,6 +1097,182 @@ interface forms-v04 {
     apparel: func(f: form-id) -> result<apparel-stats, error>;
 }
 
+// Gated by `content.define` (api = "0.4"). Gameplay tier (Wasm & Luau).
+// What a PERK needs beyond 0.2's `define-perk` (#6540): a picture, requirements of
+// its own and "only in co-op".
+interface content-v04 {
+    use nvforever:api/types@0.1.0.{error};
+    use nvforever:api/content@0.2.0.{perk-def, runtime-form-result};
+
+    // The player's permanent actor value (the game's actor value code) must be at
+    // least `at-least`, as the game's own perks write a requirement.
+    record perk-requirement {
+        actor-value: u16,
+        at-least: f32,
+    }
+
+    record perk-extras {
+        // A picture from the game's files: a `.dds` path under `textures\`. None
+        // keeps the picture of the perk `clone-from` names, if any.
+        icon: option<string>,
+        // The perk's requirements, all of which must hold (at most 8). They replace
+        // the requirements of the perk `clone-from` names.
+        requirements: list<perk-requirement>,
+        // Offered only in a co-op game.
+        coop-only: bool,
+    }
+
+    // `content.define-perk` with a picture, requirements and "only in co-op".
+    define-perk-v04: func(spec: perk-def, extras: perk-extras) -> result<runtime-form-result, error>;
+}
+
+// Gated by `game.write` (`set-revive-item`), `game.read` (`downed-peers`) and
+// `events` (`subscribe`), api = "0.4". Gameplay tier (Wasm & Luau). What a co-op
+// revive lets a mod do (#9740); the revive itself is the engine's. Its events come
+// through the optional export `on-coop-revive-event`, not `on-event-v04`: a case
+// added to `event-v04` would stop every mod compiled before it from loading.
+interface coop-revive-v04 {
+    use nvforever:api/types@0.1.0.{form-id, error};
+
+    // This player's revives use `item` in place of the engine's choice (a Stimpak);
+    // none takes the claim back. The engine checks the claim each time it picks: an
+    // ingestible the player carries, else its own choice stands. One claim per mod;
+    // the last mod in load order with a claim wins; it goes with its mod.
+    set-revive-item: func(item: option<form-id>) -> result<_, error>;
+
+    // The co-op players who are down now, as this game sees them (`coop-net` peer ids).
+    downed-peers: func() -> list<u32>;
+
+    // Another co-op player went down or got up, as this game sees it.
+    record coop-peer-event {
+        peer-id: u32,
+    }
+
+    // On the reviver's game: the downed player's game took the revive and `item`
+    // was used.
+    record coop-revive-given-event {
+        target-peer: u32,
+        item: form-id,
+    }
+
+    // On the revived player's game, as the player gets up.
+    record coop-revived-event {
+        by-peer: u32,
+    }
+
+    enum coop-revive-event-kind {
+        player-downed,
+        player-up,
+        revive-given,
+        revived,
+    }
+
+    variant coop-revive-event {
+        player-downed(coop-peer-event),
+        player-up(coop-peer-event),
+        revive-given(coop-revive-given-event),
+        revived(coop-revived-event),
+    }
+
+    // Every mod that subscribed to a kind gets its events (`events`).
+    subscribe: func(kind: coop-revive-event-kind);
+    unsubscribe: func(kind: coop-revive-event-kind);
+}
+
+// Gated by `input.bind` (api = "0.4"). Gameplay tier (Wasm & Luau). A second
+// action beside an object's own activation (#9732): the object keeps what Activate
+// does, and Ready Item on it calls the optional export `on-second-action`.
+interface second-action-v04 {
+    use nvforever:api/types@0.1.0.{ref-id, error};
+
+    // While `target` is under the crosshair the prompt shows its own action (its
+    // word replaced by `activate-word` when given) and a second one, `word`, on the
+    // Ready Item control as the player bound it. One claim per mod, for one
+    // reference: a new call replaces it. Where two mods claim one reference the
+    // last in load order wins. It goes with its mod.
+    set-second-action: func(target: ref-id, word: string, activate-word: option<string>) -> result<_, error>;
+    clear-second-action: func();
+}
+
+// Gated by `game.read` (api = "0.4"). Gameplay tier (Wasm & Luau). Two reads of
+// the world (#9732).
+interface world-read-v04 {
+    use nvforever:api/types@0.1.0.{ref-id, form-id, error};
+
+    // The enabled, not deleted references in `of`'s cell within `radius` of it
+    // (at most 4096), placed or created, with or without a physics body, the
+    // nearest first, at most `max-count` (at most 256). `form-types` are record
+    // types such as "LIGH"; empty means any.
+    refs-near: func(of: ref-id, radius: f32, form-types: list<string>, max-count: u32) -> result<list<ref-id>, error>;
+
+    // The forms the script of `base` names (at most 256); empty with no script.
+    script-forms: func(base: form-id) -> result<list<form-id>, error>;
+}
+
+// Always available (api = "0.4"), no permission: the mod reads only its own
+// package. Gameplay tier (Wasm & Luau). The mod's own words in the player's
+// chosen language (#6540).
+interface lang-v04 {
+    // The chosen language's id, as NVForever's `lang/` files name it ("en", "de",
+    // "pt-br", ...).
+    language: func() -> string;
+
+    // `text` in the chosen language: its line in the package's
+    // `assets/lang/<id>.toml` (`[words]`, "English" = "translation"), else `text`.
+    translate: func(text: string) -> string;
+}
+
+// Gated by `content.define` (api = "0.4"). Gameplay tier (Wasm & Luau). Split
+// screen's premade characters as data (#9735), offered beside the engine's four.
+interface split-premades-v04 {
+    use nvforever:api/types@0.1.0.{error};
+
+    record premade-def {
+        // Shown in player 2's load list and part of a save's file name: letters,
+        // digits, spaces and hyphens, at most 24 bytes.
+        name: string,
+        // Strength, Perception, Endurance, Charisma, Intelligence, Agility, Luck:
+        // seven values of 1 to 10 that add up as the character creator's do (40).
+        special: list<u8>,
+        // Three different skills, by the game's actor value codes.
+        tags: list<u16>,
+        // The one trait, by the perk's Editor ID; none for no trait.
+        trait-editor-id: option<string>,
+    }
+
+    // Offer `spec` to player 2 of a split-screen game. At most 8 a session, one more
+    // is only logged; a second one of the same name replaces the first, and one named
+    // as one of the engine's four stands in its place. They go with their mod.
+    register-premade: func(spec: premade-def) -> result<_, error>;
+}
+
+// Gated by `game.write` (api = "0.4"). Gameplay tier (Wasm & Luau). Laying an
+// actor down, the player included (#7405): `physics-movement.set-ragdoll` refuses the
+// player.
+interface actor-control-v04 {
+    use nvforever:api/types@0.1.0.{ref-id, vec3, error};
+
+    // Knock `actor` down as an explosion does, its body thrown with `shove` (game
+    // units a second, each part at most 2000). False when it cannot be knocked down
+    // now: dead, seated, in a conversation, or made so it never is. It gets up by
+    // itself unless it is held down.
+    knock-down: func(actor: ref-id, shove: vec3) -> result<bool, error>;
+
+    // Hold a lying actor down (true), as the game's SetUnconscious does, or let it get
+    // up (false), unless another mod or the game's own SetUnconscious holds it. A hold
+    // ends with its mod and is in no save; at most 32 a mod, one more is only logged.
+    set-held-down: func(actor: ref-id, held: bool) -> result<_, error>;
+}
+
+interface screen-v04 {
+    // The screen's size in logical pixels, the unit `render-ext`'s stroke widths and
+    // circle radii are in (its positions are fractions of the screen).
+    record screen-size { width: f32, height: f32 }
+
+    // None before the game has a window to draw in.
+    size: func() -> option<screen-size>;
+}
+
 // Host link surface. Optional exports are resolved separately.
 world code-mod-host-v04 {
     include nvforever:api/code-mod-host-v031@0.3.1;
@@ -1119,6 +1295,14 @@ world code-mod-host-v04 {
     import anim-ik-v04;
     import dialogue-v04;
     import forms-v04;
+    import content-v04;
+    import coop-revive-v04;
+    import second-action-v04;
+    import world-read-v04;
+    import lang-v04;
+    import split-premades-v04;
+    import actor-control-v04;
+    import screen-v04;
     import events-v04;
 }
 
@@ -1143,6 +1327,14 @@ world code-mod-v04 {
     import anim-ik-v04;
     import dialogue-v04;
     import forms-v04;
+    import content-v04;
+    import coop-revive-v04;
+    import second-action-v04;
+    import world-read-v04;
+    import lang-v04;
+    import split-premades-v04;
+    import actor-control-v04;
+    import screen-v04;
     import events-v04;
     use motion-types.{actor-frame-in, motion-out, actor-post, pose-out};
     use events-v04.{event-v04};
@@ -1152,4 +1344,10 @@ world code-mod-v04 {
     export on-pose-finalize: func(dt: f32, posts: list<actor-post>) -> list<pose-out>;
     // Gameplay tier 0.4 extension events.
     export on-event-v04: func(e: event-v04);
+    use coop-revive-v04.{coop-revive-event};
+    // Co-op revive events (`coop-revive-v04.subscribe`). Optional, as every export.
+    export on-coop-revive-event: func(e: coop-revive-event);
+    // Ready Item was pressed on the reference this mod claimed with
+    // `second-action-v04.set-second-action`. Optional, as every export.
+    export on-second-action: func(target: u32);
 }

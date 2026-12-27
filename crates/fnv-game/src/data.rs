@@ -1121,6 +1121,8 @@ struct GameDataRuntimeOverlay {
     /// Every definition [`Self::perks`] has held: a perk registered again with the same
     /// values (each game session) takes its entry here and nothing new is kept.
     perk_pool: Vec<&'static PerkDef>,
+    /// The registered perks offered only in a co-op game ([`GameData::perk_coop_only`]).
+    coop_only_perks: std::collections::HashSet<FormId>,
 }
 
 pub struct GameData {
@@ -3152,6 +3154,25 @@ impl GameData {
         ids
     }
 
+    /// Whether a registered perk is offered only in a co-op game (Code Mods 0.4
+    /// `define-perk-v04`, `coop-only`): out of a session the level-up list and the perk
+    /// lists leave it out, so a single player game lists what the original does.
+    pub fn perk_coop_only(&self, id: FormId) -> bool {
+        self.has_runtime_overlay.load(std::sync::atomic::Ordering::Relaxed) && self.runtime_overlay.read().is_ok_and(|ov| ov.coop_only_perks.contains(&id))
+    }
+
+    /// Mark a registered perk as offered only in a co-op game, or not
+    /// ([`Self::perk_coop_only`]). [`Self::remove_runtime_form_meta`] clears the mark.
+    pub fn set_runtime_perk_coop_only(&self, id: FormId, coop_only: bool) {
+        if let Ok(mut ov) = self.runtime_overlay.write() {
+            if coop_only {
+                ov.coop_only_perks.insert(id);
+            } else {
+                ov.coop_only_perks.remove(&id);
+            }
+        }
+    }
+
     /// Register (or replace) a code mod's perk, so the engine treats it as any PERK:
     /// the level-up list, the Pip-Boy, the perk functions. The form's signature, Editor
     /// ID and name go through [`Self::upsert_runtime_form_meta`];
@@ -3243,6 +3264,7 @@ impl GameData {
             ov.actors.remove(&id);
             ov.template_base.remove(&id);
             ov.perks.remove(&id);
+            ov.coop_only_perks.remove(&id);
             ov.edids.retain(|_, v| *v != id);
             let active = !ov.sigs.is_empty()
                 || !ov.actors.is_empty()

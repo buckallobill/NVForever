@@ -787,7 +787,7 @@ impl<'a> Game<'a> {
         if through.is_none() && self.is_out_cold(actor) {
             // Knocked down for a moment (unconscious.md §5): no conversation, but not
             // told as unconscious [design].
-            if self.knockout(actor).is_some_and(|k| k.cause.knockdown()) && !self.extra.get(&actor).is_some_and(|e| e.unconscious) {
+            if self.knockout(actor).is_some_and(|k| k.cause.knockdown()) && !self.extra.get(&actor).is_some_and(|e| e.set_unconscious()) {
                 return Err(format!("{} is knocked down", data.name(actor)));
             }
             if !forced {

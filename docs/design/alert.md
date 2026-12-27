@@ -42,9 +42,9 @@ Tags as in the spec notes: [documented: source], [observed], [hypothesis], and
   documented re-centring). Normal → **Alert**.
 - A hostile **detected** (above 0) goes on the target list. From any state → **Combat**.
 - **Events** (§4) the actor hears and **hurts** from a hostile are alarms too.
-  **The original goes further** [observed: `p60c_hit_from_range_out_9445` and `_in`,
+  Two attacks go **straight to Combat** [observed: `p60c_hit_from_range_out_9445` and `_in`,
   `p60e_far_hits_and_wide_shots_9445`, `p60b_gunfire_at_range_out_9445` and `_in`,
-  2026-12-26, #9445; not built]:
+  2026-12-26, #9445], built in #10122 (`Game::attack_noticed`, below):
   - A **hit** puts an unaware hostile in Combat with the shooter in the same moment (21 of
     21 hits, silent and normal, 1,000 to 3,000 units, indoors and outdoors: in combat
     0.08 to 0.17 s after the shot, before any detection, the shooter its combat target).
@@ -57,6 +57,17 @@ Tags as in the spec notes: [documented: source], [observed], [hypothesis], and
     1 to 7 shots or not within ten. The value is lifted to −19 (just over
     fSneakNoticedMin) for it. That the landing is the cause is [hypothesis]: shots that
     flew on past the hostile did not do it.
+  - **Ours**: a hit (`Game::hurt_by`), and a shot that strikes the world, in the actor's
+    view and within `SHOT_LANDS_BESIDE` (256 units) of its feet or chest
+    (`Game::shot_landed_beside`), put an enemy in Combat with the shooter as its target,
+    undetected, known at the place it stood and held for the 10 s of a detected one
+    (below). How near is near enough was not measured beyond the 150 [design: observer
+    check 10122-how-near-a-shot-lands]. Logged `alert: a shot of X landed N units from Y`.
+  - **Left as they were** [design, none of these was measured]: whoever turns on the
+    shooter only for the attack (neutrals, bystanders, friends) and the player's
+    companions search first; a fighter keeps the foe it knows of; for a landing alone,
+    a cloaked shooter (its shot has the hostile search, #9881), one waiting in ambush and
+    a neutral that keeps to its ground.
 - [design: `Awareness::alarm`] An alarm (noticed, hurt, an ally's call, an event
   heard) runs out `alarm` seconds after refresh. With no alarm left, Alert → Normal.
 - [design, #2010; documented: GECK wiki Combat Search] A previously detected target
@@ -222,7 +233,7 @@ docs/spec-notes/crime-karma.md); the player's reputation does not.
   its EXPL's level, as an Explosion event [hypothesis for all three; detection.md §8].
 - **Hurt**: an actor the player hits (and does not kill) that would attack the player is
   alarmed at the player's position [documented: Normal → Alert when a hostile hurts the
-  detector]. Only the player fires, so the player owns every impact and hit until actors
+  detector]; an enemy by its records goes on into Combat (§2). Only the player fires, so the player owns every impact and hit until actors
   shoot.
 - **Barks** [documented: GECK wiki Detection Tab]: on each change the actor says its line
   of the topic `<From>To<To>` (NormalToAlert, AlertToCombat, CombatToLost …), about the

@@ -5724,7 +5724,7 @@ fn generic_form_lists_and_animation_lists_change_for_the_session() {
 }
 
 // Contested rule, docs/handoff/contested-rules.md (#7902): change it only with newer evidence there.
-// contested-rule: generic-add-form-index [observed: core_13_generic_add_form_split, w4d_04_generic_form_neg_idx, w6t2p3_25_generic_form_real_flst] [hypothesis: which entry a negative GenericDeleteForm takes out]
+// contested-rule: generic-add-form-index [observed: core_13_generic_add_form_split, w4d_04_generic_form_neg_idx, w6t2p3_25_generic_form_real_flst, o45n_generic_form_7902, p89a_generic_form_leveled_spells_7902]
 #[test]
 fn generic_form_lists_validate_target_type_and_past_end_index() {
     // [observed: 2026-11-23, GSDocMitchellHouse (0x00103DF9), Fallout: New Vegas

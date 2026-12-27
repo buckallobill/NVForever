@@ -153,7 +153,9 @@ teleport leads to a third door: REPCONMainDoor 0x00087A6B and 0x000CAEB5. [obser
   interiors behind its doors); the crossing itself moves nobody. It runs in play, so each
   frame places for about 2 ms (`STAGED_ARRIVAL_BUDGET`) and the rest wait for the next:
   Novac's 16 residents took 8.6 ms in one frame [observed 2026-12-06, smoke
-  `seamless-door-arrival`]. [design, #5771]
+  `seamless-door-arrival`]. [design, #5771] A resident whose first update comes before
+  this is at its package's place already (`Ai::start_at_place`, packages.md §8.1): the same
+  place, reached by the same walk skipped, and the arrival leaves it there (#10157).
 - Its residents are in the AI's high process (packages, walks, sandboxes) on its navmesh,
   with no physics character, so a cut finds them where they went; conversations and hellos
   want the player in their place (fnv-ai `social.rs`), so none starts there. An NPC whose

@@ -8,8 +8,8 @@ Spec: #9148, [crime-karma.md](../../spec-notes/crime-karma.md) §4,
 
 `RewardKarma -500` at −1000 stays at −1000 and `RewardKarmaAlt 500` from 750 gives 1000
 [observed: probe `w6d8_29`]. Ours stops every kill, theft, picked pocket, opened lock and
-RewardKarma there, and leaves SetActorValue, ModActorValue and ForceActorValue on Karma
-unlimited; the original ignores those.
+RewardKarma there, and ignores SetActorValue, ModActorValue and ForceActorValue on the player's
+Karma, as the original does (#10123).
 
 Answered 2026-12-26 (jobs p61d_reads_resist_karma_addiction and p61f_karma_addiction,
 crime-karma.md §4): RewardKarma and kills stop at both limits; SetAV, ForceAV, ModAV, DamageAV and

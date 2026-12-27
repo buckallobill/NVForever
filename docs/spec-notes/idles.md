@@ -1154,7 +1154,23 @@ packages.md).
 **Not built:** the end idle of a **Must Complete** package. "On End idle will finish playing
 before starting the next package" [documented: GECK wiki, Category:Packages], but ours is
 still broken out of to walk unless it ends in a pose [design: it reaches many more actors
-than the case above; waits for observer check 9506-package-end-idle-walk, part 3].
+than the case above].
+
+**What the original does** [observed: p87a_package_end_idle_then_walk_9506,
+p87c_next_package_during_the_end_idle_9506, two trials each, one Travel package and one idle]:
+
+- **The next package is the actor's own** (the one with the end idle was removed 0.7 s into it).
+  Must Complete set: the actor stands, with no current package, until the idle has ended 2.7 s
+  later, and only then sets off. Must Complete cleared: it walks at once, while the idle still
+  reads as playing.
+- **The next package is one a script adds**: the idle is cut within a reading (0.1 s) and the
+  actor sets off, with Must Complete set or cleared.
+- Not known: whether that idle poses the legs, and what a package that ends by its schedule or
+  its conditions does.
+- **Dad's scene**, staged by script on TTW, one run [observed: p87b_dads_death_scene_9506]: he
+  walked to his mark, the end idle began, and he stayed in that place. His next package became
+  current 13 s in, during the hold, and did not move him before the script's timer ran out at
+  15 s. The kill did not kill him in that staging, so how the body ends is not seen.
 
 **What lets it go early** [design]: combat (alerted, fighting, searching), a hit, a
 conversation with the player or another actor (a line the actor says by itself does not),
@@ -1165,7 +1181,8 @@ too. `StopIdle` and another idle asked for end it as they end any idle.
 (`deaths.rs`). Any other scripted kill is shown as before: the death pose, or the body
 turned on its back, which would stand a lying body upright.
 
-[hypothesis] that the original plays Dad's death out and he dies on the floor: observer
+[hypothesis] that he dies on the floor in the original (that he stays put until the kill is
+observed, above): observer
 check `docs/handoff/observer-checks/9506-package-end-idle-walk.md`.
 
 **Log**: `..., its legs held, played out to its last pose`; let go early,

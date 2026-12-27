@@ -121,7 +121,8 @@ The peer's save-set and save-read sets, one save made and loaded in the original
   come back empty. The save was made at the end of one run of the game and read in the
   next (`tools/capture/jip_probes.py`, the comment over save-set: the run ends with the
   save, save-read runs on it), so this shows that `*` names are not in the save, and
-  nothing of a load within one run. For that see jip-variable-stores.md §1: NVForever keeps
+  nothing of a load within one run. The original keeps them over that, see
+  jip-variable-stores.md §1 [observed: p80b_temp_vars_after_load_9324]: NVForever keeps
   `*` names (`ExtStore::jip_temp`, never saved) over a load in the same session (#9324).
 - A quest's script variable is kept (an ordinary save).
 - DisablePlayerControlsAlt's locks are cleared by the load; vanilla DisablePlayerControls

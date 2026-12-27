@@ -990,7 +990,9 @@ pub struct NifSurface {
     /// Unlit emissive rules: x 1 skips the image-space scale; y holds each light channel
     /// to that value on the soft path (0: no hold); z 1: the vertex colours are display
     /// values, made linear per fragment (`nif_spawn::unlit_vertex_colors`), z 2 the same of an
-    /// additive shape, by the power [`add_display`] takes back (#9699); w 1 marks a lit
+    /// additive shape, by the power [`add_display`] takes back (#9699), z below 0 a
+    /// blended particle system, its colours linear already, with how
+    /// deep its squares lie negated ([`stacked_blend`], #10052); w 1 marks a lit
     /// material shaded from an authored set (`crate::authored::AUTHORED_MARK`, #2981), 0
     /// otherwise.
     /// Zero keeps the default [hypothesis, nif.md §6 "Unlit shapes that are pictures, and
@@ -2019,6 +2021,41 @@ pub const BLEND_ALPHA_POWER: f32 = 1.5;
 /// blend; the share of what lies behind is kept.
 pub fn blend_colour_scale(a: f32) -> f32 {
     a.clamp(0.0, 1.0).sqrt()
+}
+
+/// The share of the frame behind a stack of squares below which nothing of it shows: one
+/// step of an 8-bit display ([`stacked_blend`]; nif_material.wesl has the same number).
+pub const STACK_FRAME_LEFT: f32 = 1.0 / 255.0;
+
+/// A particle system's square of linear colour `colour` and alpha `a`, one of `deep` that
+/// lie on one another, over the opaque frame `behind`: the colour and the alpha that
+/// Bevy's linear blend (colour × alpha + frame × (1 − alpha)) draws it with
+/// (`NifSurface::emissive_rule` z, the depth negated, set by `crate::particles`; CPU mirror
+/// of nif_material.wesl) [design, #10052: docs/spec-notes/nif.md §6 "Alpha blend of unlit
+/// shapes"].
+///
+/// The game's display-value blend of `deep` squares of one colour comes to colour × (1 −
+/// (1 − alpha)^deep) + behind × (1 − alpha)^deep. Drawn with these two, `deep` squares in
+/// linear light come to exactly that when the three channels lose the same share of the
+/// frame, whatever the colour and the frame behind.
+///
+/// Squares beyond the depth at which less than one display step of the frame is left
+/// ([`STACK_FRAME_LEFT`]) show nothing more and are not counted: the share left of a deeper
+/// stack is lost in 32-bit floats, and its squares came out all of one alpha, or solid
+/// (REPCONN's rocket smoke, taken for about 700 deep).
+pub fn stacked_blend(colour: Vec3, a: f32, behind: Vec3, deep: f32) -> Vec4 {
+    let finite = |v: Vec3| Vec3::from_array(v.to_array().map(|x| if x.is_finite() { x.max(0.0) } else { 0.0 }));
+    let (b, c) = (finite(behind), finite(colour));
+    let each = 1.0 - a.clamp(0.0, 1.0);
+    let deep = deep.min(STACK_FRAME_LEFT.ln() / each.clamp(1e-6, 0.999_999).ln()).max(1.0);
+    let kept = each.powf(deep);
+    let (shown, own) = (b.powf(1.0 / MULTIPLY_GAMMA), c.powf(1.0 / MULTIPLY_GAMMA));
+    let whole = (shown * kept + own * (1.0 - kept)).powf(MULTIPLY_GAMMA);
+    // Through the same powers as `whole`, so that their rounding cancels.
+    let (b2, c2) = (shown.powf(MULTIPLY_GAMMA), own.powf(MULTIPLY_GAMMA));
+    let left = |i: usize| if (shown[i] - own[i]).abs() > 0.01 { (whole[i] - c2[i]) / (b2[i] - c2[i]) } else { kept };
+    let k = ((left(0) + left(1) + left(2)) / 3.0).clamp(0.0, 0.9999);
+    ((whole - b * k).max(Vec3::ZERO) / (1.0 - k)).extend(1.0 - k.powf(1.0 / deep))
 }
 
 pub struct NifMaterialPlugin;
@@ -3478,6 +3515,64 @@ mod tests {
         assert_eq!(blend_colour_scale(1.0), 1.0);
         assert_eq!(blend_colour_scale(0.0), 0.0);
         assert_eq!(blend_colour_scale(2.0), 1.0);
+    }
+
+    #[test]
+    fn stacked_particles_blend_as_in_display_values() {
+        let (display, linear) = (|v: Vec3| v.powf(1.0 / MULTIPLY_GAMMA), |v: Vec3| v.powf(MULTIPLY_GAMMA));
+        let stack = |layers: i32, deep: f32, colour: Vec3, a: f32, behind: Vec3| {
+            let s = stacked_blend(linear(colour), a, linear(behind), deep);
+            display((0..layers).fold(linear(behind), |f, _| s.truncate() * s.w + f * (1.0 - s.w)))
+        };
+        let game = |layers: i32, colour: Vec3, a: f32, behind: Vec3| behind + (colour - behind) * (1.0 - (1.0 - a).powi(layers));
+        // The largest and the mean square error in a channel, over greys and tinted colours.
+        let error = |layers: i32, deep: f32| {
+            let (mut most, mut sum, mut n) = (0.0f32, 0.0f32, 0.0f32);
+            for c in 0..8 {
+                for b in 0..=10 {
+                    for a in [0.02, 0.05, 0.1, 0.2, 0.3, 0.45, 0.6] {
+                        let (colour, behind) = (Vec3::splat(0.15 + 0.1 * c as f32), Vec3::splat(0.1 * b as f32));
+                        let off = (stack(layers, deep, colour, a, behind) - game(layers, colour, a, behind)).x.abs();
+                        (most, sum, n) = (most.max(off), sum + off * off, n + 1.0);
+                    }
+                }
+            }
+            (most, (sum / n).sqrt())
+        };
+        for layers in [1, 2, 4, 8, 16, 32] {
+            // At its own depth the stack is the game's blend; with the depth wrong by a factor
+            // of two it stays near it.
+            let (most, _) = error(layers, layers as f32);
+            assert!(most < 0.012, "{layers} layers: {most}");
+            for wrong in [0.5, 2.0] {
+                let (_, rms) = error(layers, (layers as f32 * wrong).max(1.0));
+                assert!(rms < 0.025, "{layers} layers taken for {wrong} times as many: {rms}");
+            }
+        }
+        // Taken for far deeper than they are (an emitter that moves on), the squares still
+        // blend by their own alpha: neither solid nor gone.
+        let (light, dark, frame) = (Vec3::splat(0.75), Vec3::splat(0.05), Vec3::splat(0.45));
+        for a in [0.05, 0.2, 0.5, 0.9] {
+            assert!((stack(3, 700.0, light, a, frame) - game(3, light, a, frame)).x.abs() < 0.03, "{a}");
+            for colour in [light, dark] {
+                let s = stacked_blend(linear(colour), a, linear(frame), 700.0);
+                assert!(s.w > 0.85 * a && s.w <= 1.0 - (1.0 - a).powf(MULTIPLY_GAMMA) + 1e-3, "{a}: {s}");
+            }
+        }
+        // Tinted, over a tinted frame: near in every channel.
+        let (colour, behind) = (Vec3::new(0.4, 0.35, 0.15), Vec3::new(0.1, 0.12, 0.2));
+        assert!((stack(6, 6.0, colour, 0.1, behind) - game(6, colour, 0.1, behind)).abs().max_element() < 0.02);
+        // No alpha leaves the frame, a whole one is the colour, and no broken value gets out.
+        assert!((stack(8, 8.0, colour, 0.0, behind) - behind).abs().max_element() < 1e-3);
+        assert!((stack(1, 8.0, colour, 1.0, behind) - colour).abs().max_element() < 1e-3);
+        for s in [stacked_blend(Vec3::NAN, 0.3, Vec3::ONE, 4.0), stacked_blend(Vec3::ONE, 0.3, Vec3::INFINITY, 4.0), stacked_blend(Vec3::splat(40.0), 0.3, Vec3::ZERO, 60.0)] {
+            assert!(s.is_finite() && s.min_element() >= 0.0 && s.w <= 1.0, "{s}");
+        }
+        let shader = include_str!("nif_material.wesl");
+        assert!(shader.contains("let whole = pow(shown * kept + own * (1.0 - kept), vec3(2.2));"));
+        assert!(shader.contains("out.color = stacked_blend(out.color.rgb, out.color.a, stack_behind, -surface.emissive_rule.z);"));
+        // The single sheet's factor stays off a system's squares in both lighting orders.
+        assert_eq!(shader.matches("!= 0u && surface.emissive_rule.z >= 0.0 {").count(), 2);
     }
 
     #[test]

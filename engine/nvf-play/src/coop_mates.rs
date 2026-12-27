@@ -133,7 +133,16 @@ pub fn revive_item(data: &fnv_game::data::GameData, carried: impl IntoIterator<I
     carried.into_iter().filter(|(_, n)| *n > 0).map(|(f, _)| f).filter(|f| data.ingestibles.get(f).is_some_and(|i| i.equip_type == fnv_game::data::IngestibleDef::STIMPAK)).min_by_key(|f| f.0)
 }
 
-fn revive_kit(script: Res<crate::script::ScriptState>, sim: Option<Res<crate::sim::SimState>>, mates: Res<SocialMates>, mut kit: ResMut<ReviveKit>) {
+/// What a revive uses when a code mod claimed an item (`coop-revive-v04.set-revive-item`,
+/// #9740): the claimed item when it is an ingestible the player carries, else the
+/// engine's own choice ([`revive_item`]), so a claim on anything else changes nothing.
+pub fn revive_item_with_claim(data: &fnv_game::data::GameData, carried: &[(FormId, i32)], claim: Option<FormId>) -> Option<FormId> {
+    claim
+        .filter(|c| data.ingestibles.contains_key(c) && carried.iter().any(|(f, n)| f == c && *n > 0))
+        .or_else(|| revive_item(data, carried.iter().copied()))
+}
+
+fn revive_kit(script: Res<crate::script::ScriptState>, sim: Option<Res<crate::sim::SimState>>, mates: Res<SocialMates>, mut kit: ResMut<ReviveKit>, p2c: Option<Res<crate::codemod_p2c::Phase2cBridge>>) {
     if !mates.mates.iter().any(|m| m.down) {
         if kit.0.is_some() {
             kit.0 = None;
@@ -142,7 +151,9 @@ fn revive_kit(script: Res<crate::script::ScriptState>, sim: Option<Res<crate::si
     }
     let (Some(rt), Some(sim)) = (script.rt.as_ref(), sim.as_deref()) else { return };
     let carried: Vec<(FormId, i32)> = sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).map(|i| i.iter().collect()).unwrap_or_default();
-    let named = revive_item(rt.game.data, carried).map(|f| (f, rt.game.data.full_names.get(&f).cloned().unwrap_or_else(|| rt.game.data.name(f))));
+    // A code mod's claim is read only here, while a player is down.
+    let claim = p2c.as_deref().and_then(crate::codemod_p2c::Phase2cBridge::revive_item_claim);
+    let named = revive_item_with_claim(rt.game.data, &carried, claim).map(|f| (f, rt.game.data.full_names.get(&f).cloned().unwrap_or_else(|| rt.game.data.name(f))));
     if kit.0 != named {
         info!("co-op: a revive would use {}", named.as_ref().map_or("nothing (no Stimpak)", |(_, n)| n.as_str()));
         kit.0 = named;
@@ -201,6 +212,29 @@ impl Plugin for CoopMatesPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A code mod's claim on the revive's item (`coop-revive-v04`, #9740) is taken only
+    /// when the item is an ingestible the player carries; anything else leaves the
+    /// engine's own choice, a Stimpak or nothing.
+    #[test]
+    fn a_claimed_revive_item_must_be_a_carried_ingestible() {
+        use fnv_game::data::IngestibleDef;
+        const STIMPAK: FormId = FormId(0x100);
+        const DRINK: FormId = FormId(0x200);
+        const ROCK: FormId = FormId(0x300);
+        let script = crate::script::ScriptState::over_plugins_with(&[], |data| {
+            data.ingestibles.insert(STIMPAK, IngestibleDef { equip_type: IngestibleDef::STIMPAK, ..Default::default() });
+            data.ingestibles.insert(DRINK, IngestibleDef::default());
+        });
+        let data = script.rt.as_ref().unwrap().game.data;
+        let all = [(STIMPAK, 1), (DRINK, 2), (ROCK, 5)];
+        assert_eq!(revive_item_with_claim(data, &all, None), Some(STIMPAK), "no claim: the engine's choice");
+        assert_eq!(revive_item_with_claim(data, &all, Some(DRINK)), Some(DRINK));
+        assert_eq!(revive_item_with_claim(data, &all, Some(ROCK)), Some(STIMPAK), "not an ingestible");
+        assert_eq!(revive_item_with_claim(data, &[(STIMPAK, 1), (DRINK, 0)], Some(DRINK)), Some(STIMPAK), "none carried");
+        assert_eq!(revive_item_with_claim(data, &[(DRINK, 1)], Some(DRINK)), Some(DRINK), "a claim can stand in for the Stimpak");
+        assert_eq!(revive_item_with_claim(data, &[(ROCK, 1)], Some(DRINK)), None);
+    }
 
     #[test]
     fn a_ray_meets_a_body_lying_across_it_within_reach_only() {

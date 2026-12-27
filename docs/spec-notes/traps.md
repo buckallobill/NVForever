@@ -32,10 +32,26 @@ trap models read with `fnvtool nif decode`, the placed references read from the 
 ### 1.1 Loose items (#9035, #10030)
 
 - A loose object (a body that physics moves: clutter, a dropped or thrown item) sets off
-  these model volumes as an actor does, with itself as the action reference [hypothesis:
-  not checked in the original, observer check 10030-items-on-traps; wanted either way by
-  the owner, 2026-12-25]. The three kinds go by one rule. Gas clouds and placed primitives
+  these model volumes as an actor does, with itself as the action reference (wanted by the
+  owner, 2026-12-25). The three kinds go by one rule. Gas clouds and placed primitives
   are not set off by objects.
+- **In the original it depends on the item's collision layer** [observed: jobs
+  `p75a_items_on_traps_10030`, `p75b_items_on_traps_by_layer_10030`; items dropped from 15
+  to 100 units on a fresh plate 0x00047A7F, tripwire 0x000290EE and bear trap 0x00028666 in
+  TestTraps; layers and masses from `fnvtool nif decode`]:
+
+  | Layer | Items | Set off |
+  |---|---|---|
+  | 4 | fission battery, garden gnome | 12 of 12 |
+  | 5 | knife, Fat Man | 24 of 24 |
+  | 10 | coffee mug, tin can, brahmin skull | 0 of 30 |
+
+  Mass (the heaviest weighs five times the lightest) and height made no difference, and an item that bounced off had set the trap off.
+  That the layer is what the engine tests is [hypothesis]: it is what splits the seven.
+  Ours still lets items of layer 10 set traps off. Not seen: other layers, thrown or
+  grabbed items, disarmed traps, an item already lying there.
+- The plate's `justPressed` is back to 0 about 1 s after the Fat Man lands, though the gun
+  still lies on it [observed: p75a].
 - **Between two frames.** Each physics step also tests the way every moving body went in
   it against the volumes, so an item that flies through a tripwire's box, or touches a
   plate's volume and bounces off, enters on the next frame and leaves on the one after

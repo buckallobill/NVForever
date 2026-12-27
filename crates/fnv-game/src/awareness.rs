@@ -495,16 +495,24 @@ impl Awareness {
     /// Take up a comrade's fight with `who`, whom it does not detect, at `at`, where the
     /// comrade has it ([`crate::joining`], #9882): into Combat with `who` as its target, held
     /// and lost as one it detected at this moment.
-    pub(crate) fn join(&mut self, actor: FormId, who: FormId, at: [f32; 3], now: f64) -> Change {
-        let e = self.targets.entry(who).or_insert(Target { band: Band::Hidden, value: 0.0, at, detected: None, hidden_since: None });
-        e.at = at;
-        e.detected = Some(now);
-        e.hidden_since = Some(now);
-        self.held.insert(who);
+    ///
+    /// So does one that `who` hit, or whose shot landed beside it ([`Game::attack_noticed`]):
+    /// `cause` says which.
+    pub(crate) fn join(&mut self, actor: FormId, who: FormId, at: [f32; 3], cause: Cause, now: f64) -> Change {
+        self.know(who, at, now);
         (self.fighting, self.fighting_since, self.committed) = (Some(who), now, true);
         let from = std::mem::replace(&mut self.state, State::Combat);
         (self.since, self.combat_began, self.next_idle_bark) = (now, Some(now), None);
-        Change { actor, from, to: State::Combat, time: now, about: Some(who), cause: Some(Cause::Ally), at: Some(at), value: None }
+        Change { actor, from, to: State::Combat, time: now, about: Some(who), cause: Some(cause), at: Some(at), value: None }
+    }
+
+    /// It knows `who` to be at `at` now, detected or not: held as a target from this moment
+    /// ([`TARGET_HOLD`]).
+    fn know(&mut self, who: FormId, at: [f32; 3], now: f64) {
+        let e = self.targets.entry(who).or_insert(Target { band: Band::Hidden, value: 0.0, at, detected: None, hidden_since: None });
+        (e.at, e.detected) = (at, Some(now));
+        e.hidden_since = (e.band != Band::Detected).then_some(now);
+        self.held.insert(who);
     }
 
     /// Every target that is not `measured` any more counts as hidden from `now`: the
@@ -826,6 +834,12 @@ impl Awareness {
         Some(Change { actor, from, to, time: now, about, cause, at, value })
     }
 }
+
+/// How near an enemy a shot must strike the world for it to fight the shooter at once, game
+/// units from its body ([`Game::shot_landed_beside`]) [design: 150 to one side was always
+/// enough (observed, #9445), where along the shot's way it came down was not written down,
+/// and no farther one was tried; observer check 10122-how-near-a-shot-lands].
+pub const SHOT_LANDS_BESIDE: f32 = 256.0;
 
 /// A detection event waiting to be heard: the engine measures who hears it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1349,7 +1363,7 @@ impl Game<'_> {
         let out = |r| self.extra.get(&r).is_some_and(|e| e.out_cold());
         let restrained = |r| self.extra.get(&r).is_some_and(|e| e.restrained);
         // A knocked-down player stays a target (unconscious.md §5.4) [design].
-        let player_down = other == FormId::PLAYER_REF && self.extra.get(&other).is_some_and(|e| e.knocked_out.is_some() && !e.unconscious && !e.restrained);
+        let player_down = other == FormId::PLAYER_REF && self.extra.get(&other).is_some_and(|e| e.knocked_out.is_some() && !e.set_unconscious() && !e.restrained);
         if self.is_dead(actor) || out(actor) || restrained(actor) || (out(other) && !player_down) {
             return Some(Hostile::No);
         }
@@ -1872,7 +1886,8 @@ impl Game<'_> {
 
     /// `actor` was hurt by `by`, who stands at `at`: an alarm at the attacker's position
     /// when the actor would attack it [documented: Normal → Alert when a hostile hurts the
-    /// detector, an event at the hostile's position]. Returns whether it was alarmed.
+    /// detector, an event at the hostile's position]. An enemy by its records goes on into
+    /// Combat at once ([`Game::attack_noticed`]). Returns whether it was alarmed.
     pub fn hurt_by(&mut self, actor: FormId, by: FormId, at: [f32; 3]) -> bool {
         if !self.would_attack(actor, by) {
             return false;
@@ -1880,6 +1895,71 @@ impl Game<'_> {
         let t = self.awareness_timers();
         let now = self.time;
         self.awareness.actors.entry(actor).or_default().alarm(by, at, 0.0, Cause::Hurt, now, &t);
+        self.attack_noticed(actor, by, at, Cause::Hurt);
+        true
+    }
+
+    /// A shot of `by`, who stands at `at`, struck the world `distance` units from `actor`,
+    /// in its view (not a shot that struck someone, nor one that flew on past): within
+    /// [`SHOT_LANDS_BESIDE`] an enemy goes into Combat with the shooter, however faint the
+    /// shot [observed: jobs p60b, p60c and p60e of 2026-12-26, #9445, docs/design/alert.md
+    /// §2: 26 of 26 trials 150 units to one side where the sound reached; hypothesis: that
+    /// the landing is the cause]. Returns whether it began to fight.
+    ///
+    /// Left as they were [design, nothing measured]: a cloaked shooter, whose shot has the
+    /// hostile search ([`Game::fights_cloaked`], #9881), one waiting in ambush, and one that
+    /// keeps to its own ground ([`Game::hear_event`]).
+    pub fn shot_landed_beside(&mut self, actor: FormId, by: FormId, at: [f32; 3], distance: f32) -> bool {
+        if distance > SHOT_LANDS_BESIDE
+            || self.awareness.state(actor) == State::Combat
+            || self.waiting_to_ambush(actor)
+            || !self.would_attack(actor, by)
+            || (self.detection_pair(actor, by).target_invisible && !self.fights_cloaked(actor, by))
+            || self.neutral_out_of_reach(actor, by, at)
+        {
+            return false;
+        }
+        self.attack_noticed(actor, by, at, Cause::Event(EventType::Bullet))
+    }
+
+    /// `actor` was attacked by `by`, who stands at `at`, and knows it: into Combat with it at
+    /// once, detected or not [observed: 21 of 21 hits on an unaware hostile, silent weapons
+    /// too, 1,000 to 3,000 units, 0.08 to 0.17 s after the shot; #9445, docs/design/alert.md
+    /// §2]. Returns whether it began to fight.
+    ///
+    /// Only an enemy by its records or a script's order. One that turned on `by` for this or
+    /// an earlier attack (a grudge: neutrals, bystanders, friends) and the player's
+    /// teammates search first, as before: neither was measured. A fighter keeps the foe it
+    /// knows of; when that is `by`, or it knows of none any more, it knows now where `by` is
+    /// [design].
+    fn attack_noticed(&mut self, actor: FormId, by: FormId, at: [f32; 3], cause: Cause) -> bool {
+        let unmeasured = by == FormId::PLAYER_REF && (self.toggles.detection_off || !self.detection.measures_player);
+        if unmeasured
+            || self.provocations.holds(actor, by)
+            || self.is_teammate(actor)
+            || self.is_coop_player(actor)
+            || self.ai_off(actor)
+            || self.is_fixture(actor)
+            || self.combat_disabled(actor)
+            || self.extra.get(&actor).is_some_and(|e| e.restrained || e.unconscious)
+        {
+            return false;
+        }
+        let now = self.time;
+        let me = position(self, actor);
+        let a = self.awareness.actors.entry(actor).or_default();
+        a.at = me.or(a.at);
+        if a.state == State::Combat {
+            if a.known_target().is_none_or(|(t, _)| t == by) && !a.awaits_target() {
+                a.know(by, at, now);
+                if a.fighting != Some(by) {
+                    (a.fighting, a.fighting_since, a.committed) = (Some(by), now, true);
+                }
+            }
+            return false;
+        }
+        let change = a.join(actor, by, at, cause, now);
+        self.note_change(change);
         true
     }
 
@@ -2660,7 +2740,7 @@ impl Game<'_> {
             || self.is_dead(target)
             || self.is_fixture(actor)
             || self.combat_disabled(actor)
-            || self.extra.get(&actor).is_some_and(|e| e.restrained || e.unconscious)
+            || self.extra.get(&actor).is_some_and(|e| e.restrained || e.set_unconscious())
         {
             return CombatStart::Refused;
         }

@@ -108,10 +108,7 @@ use std::sync::Arc;
 
 use crate::world::WorldRoot;
 
-/// The steps a second a drag modifier's percentage is taken per [hypothesis: fitted so
-/// the flamer's flame, thrown at 2,700 units a second, ends near its projectile's range
-/// of 640 units; docs/spec-notes/particles.md].
-pub const DRAG_STEPS_PER_SECOND: f32 = 30.0;
+pub use nvf_assets::particles::DRAG_STEPS_PER_SECOND;
 
 /// Colliders one particle bounces off in a frame, at most [design].
 const MOST_BOUNCES: usize = 4;

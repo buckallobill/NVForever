@@ -532,11 +532,15 @@ highway patrol station; "should be good"). AI observer campaigns `functions_roun
     RestoreActorValue do nothing to the player's karma in the original**, from the console
     or from a script: it stayed 0 after `SetAV Karma 3000` and 900 after `ModAV Karma 500`,
     in GetAV and GetPermanentActorValue alike [observed: the same job and
-    `p61d_reads_resist_karma_addiction`]. **Ours lets them change it**, past the limits too;
-    the next change through `Game::change_karma` brings such a karma back within them.
-  - **A change cut short** is noted as what it did: at the limit it is 0 and shows no corner
-    message [design]. The original shows its message all the same: a kill at 1000 did
-    [observed: `p61f_karma_addiction`, pictures]. Whether a sound plays was not checked.
+    `p61d_reads_resist_karma_addiction`]. Ours ignores them too
+    since #10123 (`functions::actor::keeps_karma`), the "Alt" forms and Code Mods' with
+    them [design]; other actors' karma they still change.
+  - **A change cut short** is noted as what it did: at the limit it is 0. The
+    corner message shows all the same: a kill at 1000 did [observed:
+    `p61f_karma_addiction`, pictures], and ours does since #10123, for every change, major
+    or minor by what it would have been (`Note::Karma::asked`) [hypothesis for RewardKarma
+    and thefts, and for major or minor]. Whether a sound plays was not checked; ours plays
+    it.
     Still open, in observer check 9148-karma-limits: a theft in the game's own
     cells, and the Speech challenge at 1000.
   - **A save from before this** may hold more (a player's report: 3852.5). It comes to the

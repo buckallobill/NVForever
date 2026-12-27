@@ -18,3 +18,7 @@ Uses World Orientation" stands upright with no turn.
 4. With Tale of Two Wastelands: set off Megaton's bomb from Tenpenny Tower's balcony and take
    screenshots 3, 9, 15, 30 and 45 s after the flash, with the resolution and field of view.
    Report how high the cloud is in pixels.
+
+**Step 4 is answered** [observed: p83a_megaton_from_the_balcony_10059]: the cloud's sizes are in
+explosion-effects.md §10. The explosion was placed by script at its marker, not by the quest.
+Steps 1 to 3 are open.

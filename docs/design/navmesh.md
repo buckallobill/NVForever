@@ -252,7 +252,11 @@ behavior remains observer check 214.
 - `Follower` advances past corners within 16 units (or once passed while close), uses a
   door from within 48 units of the leg's end (in front of the door, where the frame can
   keep a body from the exact point), and arrives within `goal_radius` (1 unit by default;
-  next to an actor target: two capsule radii more).
+  next to an actor target: two capsule radii more). A walk stops right on a widened goal
+  radius, and feet put down there are rounded to the coordinates' own values, 1/256 unit
+  apart from 32,768 units out; so the radius is taken with twice that spacing to spare
+  (0.001 at least). With 0.001 alone a walker 62,800 units out could stand a hair outside,
+  its next step too short to move it, and mark time (#10140) [design].
 - `Unstuck`, for actors moved by physics: when the path's remaining length has dropped by
   less than a fifth of the speed over a second, detour 70° left, then right, then 110°
   each way (0.6 s each); detours count as having helped only after half a second's walk

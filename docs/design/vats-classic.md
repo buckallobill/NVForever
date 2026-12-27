@@ -259,7 +259,8 @@ on meanwhile [design: the fork owner 2026-11-10, "when the target dies, vats sho
 automatically end ... currently the player character keeps shooting the dead body"].
 Dead Eye does the same. The drop comes on the first frame after the killing hit, before
 another attack can leave. An actor with a fraction of a health point left is alive and is
-still shot at; the log's hit lines show that fraction ("health 0.10/100") since #10011,
+still shot at, unlike in the original, where anything under 1 Health is dead [observed:
+36 of 36 left at 0.1 to 0.99 dead, 24 of 24 at 1 and more alive; jobs p73b, p73c, #10011]; the log's hit lines show that fraction ("health 0.10/100") since #10011,
 where a rounded "health 0" made the shot that killed look like one at a corpse. Any started attack that kills its target can trigger the kill
 camera (including an early mark whose remaining queued attacks are dropped), and VATS
 mode stays active until a VATS kill camera finishes before ending immediately.

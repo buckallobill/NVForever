@@ -203,6 +203,14 @@ measured there.
 
 ## 5. Controls turned off by scripts
 
+**The Pip-Boy light follows the Pip-Boy control group, not the Pip-Boy** [observed:
+p86a_pipboy_light_without_a_pipboy_8950, p86b_pipboy_light_without_a_pipboy_8950]. With the group
+free, holding the Pip-Boy key switches the light on and off with the Pip-Boy worn, taken off or
+not in the inventory at all, and so does `TogglePipBoyLight`; taking the Pip-Boy off leaves a lit
+light on. With the group locked (`DisablePlayerControls`) the held key does nothing in all three
+cases. Not tried: a script's switch while locked, the key on a light that is already on while
+locked, and the start of a new game itself (#8950).
+
 Scripts take groups of controls away from the player and give them back:
 `DisablePlayerControls`, `EnablePlayerControls`, and `GetPlayerControlsDisabled` to ask.
 The state is the script runtime's (`fnv_game::functions::player`,

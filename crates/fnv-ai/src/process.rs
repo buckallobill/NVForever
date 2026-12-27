@@ -9,8 +9,8 @@
 //! - **Mid-High**: actors in exterior cells not loaded but visited recently and still
 //!   in memory, "processed every ~18 seconds";
 //! - **Mid-Low**: actors in interiors not visited but reached by doors from the loaded
-//!   cells ("unknown at this time");
-//! - **Low**: everyone else, "every ~120 seconds".
+//!   cells ("unknown at this time"; every 36 s [observed: p71d, packages.md §9.1]);
+//! - **Low**: everyone else, "every ~120 seconds" [observed too: p71d].
 //!
 //! An actor whose base has "No Low Level Processing" "does not update its AI unless it
 //! is in the loaded area of the player" [documented: GECK wiki Category:NPC]; and with
@@ -46,7 +46,7 @@
 //!   issue #2445].
 //!
 //!   The original's Mid-Low (interiors reached by doors from the loaded cells, never
-//!   visited, "unknown" rate) is [`ProcessLevel::Low`] here: the engine hands the AI
+//!   visited, every 36 s [observed: p71d]) is [`ProcessLevel::Low`] here: the engine hands the AI
 //!   the actors of those interiors with the loaded cells' own (Boone leaves his room
 //!   for the dinosaur's mouth at 21:00 without the player having been in; owner
 //!   2026-10-26). Actors farther away join when their cell loads, or a script moves

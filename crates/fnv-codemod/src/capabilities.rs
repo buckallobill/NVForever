@@ -110,12 +110,14 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
             "spatial-query",
             "spatial-query-ext",
             "forms-v04",
+            "coop-revive-v04",
+            "world-read-v04",
         ],
     ),
     v01(
         "game.write",
         "Change the game world",
-        &["refs", "actors", "inventory", "quests", "globals", "script"],
+        &["refs", "actors", "inventory", "quests", "globals", "script", "coop-revive-v04", "actor-control-v04"],
     ),
     v01(
         "events",
@@ -145,10 +147,10 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v02(
         "input.bind",
         "Add controls and camera changes",
-        &["input-camera", "pad-input", "input-camera-ext", "render-ext"],
+        &["input-camera", "pad-input", "input-camera-ext", "render-ext", "second-action-v04"],
     ),
     v02("anim.play", "Play animations", &["animations", "render-ext"]),
-    v02("ui.overlay", "Draw 2D HUD overlays", &["hud-overlay", "render-ext"]),
+    v02("ui.overlay", "Draw 2D HUD overlays", &["hud-overlay", "render-ext", "screen-v04"]),
     v02(
         "combat.write",
         "Modify combat damage and spawn projectiles",
@@ -157,7 +159,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v02(
         "content.define",
         "Add items, actors and world objects",
-        &["content", "quests-world", "rpg-economy", "status-effects"],
+        &["content", "content-v04", "split-premades-v04", "quests-world", "rpg-economy", "status-effects"],
     ),
     v02("ai.control", "Direct actors and companions", &["ai-patrols"]),
     v02("dialogue.write", "Add dialogue", &["dialogue-audio"]),
@@ -406,7 +408,7 @@ const V031_GATED: &[&str] = &[
 
 /// Interfaces in `nvforever:api@0.4.0` that need no manifest token
 /// (`motion-types` holds only types).
-const V04_UNGATED: &[&str] = &["motion-types"];
+const V04_UNGATED: &[&str] = &["motion-types", "lang-v04"];
 
 /// Gated interfaces in `nvforever:api@0.4.0`.
 const V04_GATED: &[&str] = &[
@@ -428,6 +430,13 @@ const V04_GATED: &[&str] = &[
     "anim-ik-v04",
     "dialogue-v04",
     "forms-v04",
+    "content-v04",
+    "coop-revive-v04",
+    "second-action-v04",
+    "world-read-v04",
+    "split-premades-v04",
+    "actor-control-v04",
+    "screen-v04",
     "events-v04",
 ];
 
@@ -623,6 +632,16 @@ pub(crate) fn import_any_permissions(
         },
         "dialogue-v04" => &["dialogue.scene"],
         "forms-v04" => &["game.read"],
+        "content-v04" | "split-premades-v04" => &["content.define"],
+        "second-action-v04" => &["input.bind"],
+        "actor-control-v04" => &["game.write"],
+        "screen-v04" => &["ui.overlay"],
+        "world-read-v04" => &["game.read"],
+        "coop-revive-v04" => match function {
+            Some("set-revive-item") => &["game.write"],
+            Some("subscribe" | "unsubscribe") => &["events"],
+            _ => &["game.read"],
+        },
         "events-v04" => &["events"],
         _ => &[],
     }

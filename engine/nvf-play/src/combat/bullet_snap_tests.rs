@@ -92,6 +92,7 @@ fn combat_snap_app(snap: BulletSnap) -> App {
         tuning: CombatTuning::default(),
         weapon: None,
         equipped: None,
+        weapon_agility: None,
         mods: 0,
         silenced_logged: None,
         interior_sound_logged: None,

@@ -216,8 +216,8 @@ each the identity by default. Reading PERK records is a later step.
     the current value within 1 to 10 [observed: the same]. The body sets the reload layer's rate (`WeaponAnim::reload_rate`), so
     the clip and the cycle end together. Logged `combat: reloads at x<rate> (Agility
     <n>)` when the rate changes. Draws and
-    holsters take the same rate (docs/design/player-body.md). NPCs reload at their clips'
-    own speed.
+    holsters take the same rate, save 0.3 s of each (docs/design/player-body.md). NPCs
+    reload at their own Agility's rate, without the perks (`AttackTimes::reload_rates`).
   - **What the original does** [observed 2026-12-26: the two jobs above,
     p61b_agility_times_pistol_9672 and p61c_agility_times_shotgun_npc_9672, `GetAnimAction` 60 times a
     second]. A 10mm Pistol's reload took 2.17, 1.66, 1.35, 1.06 and 0.94 s at Agility 1, 3,
@@ -229,8 +229,12 @@ each the identity by default. Reading PERK records is a later step.
     Powder Ganger's pistol reload took 2.17 s at Agility 1 and 0.94 at 10. Rapid Reload acts
     at once and on the reload alone. Quick Draw, once the weapon is equipped again, acts on
     draws and holsters alone; added with the weapon in hand it sped the reload to 0.94 s
-    and left the draws, until the weapon was equipped again. Ours reads Agility all the
-    time and leaves NPCs out. Engine: see #9672.
+    and left the draws, until the weapon was equipped again. Ours
+    does as much since #10123 (`combat::agility_at_equip`), but for Quick Draw's odd effect
+    when it is added with the weapon in hand. After a load the weapon counts as equipped at
+    the Agility of then [design]; an NPC's rate is taken when the weapon is first drawn on
+    it [hypothesis: fixed as the player's]; creatures and co-op players' stand-ins reload at
+    their clips' speed [design: not measured].
 - **Round by round** (`Timing::rounds`, `RoundReload`). Some reloads load one round at
   a time and can be stopped:
   - The clips [observed: the base meshes archive, 2026-10-11]. Three reload

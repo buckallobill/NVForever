@@ -504,9 +504,12 @@ sound's reach.
   values, same job].
 - **Ours** gives the same edges on a made-up speaker (`speaker_radius.rs`). The two
   references of the job are measured in game by the smoke test `dead-money-collar-radius`.
-- **Leaving by a door in range** [open]: the script runs only while its reference's cell is
-  loaded, so in ours a player who goes through a door (or is moved) inside a radius stays
-  counted, and the collar goes on beeping in the next place with no speaker near
-  [observed in ours for a MoveTo: mq-walkthrough-2026-10-27.md §8]. That would sound like
-  a range that is too wide [hypothesis]. What the original does then is not known: observer check
-  8275-collar-count-through-a-door.
+- **Moved to another cell in range**: the script runs only while its reference's cell is
+  loaded, so a player who is moved away inside a radius stays counted, with no speaker
+  near. The original does this too, for a radio that is not persistent and a speaker that
+  is [observed in the original: job `p72b_collar_left_in_range_8275`, `coc` between indoor
+  cells, 6 of 6; observed in ours for a MoveTo: mq-walkthrough-2026-10-27.md §8]. In one
+  run the timer ran out in the other cell and the collar went off there, which put the
+  count to 0; back in the first cell, out of range, the radio took its 1 off as well and
+  left -1. Without that, the count was right again at the first reading after coming back.
+  Not tried: a door with a loading screen [hypothesis: the same], and the Villa outdoors.

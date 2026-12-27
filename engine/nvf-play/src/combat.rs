@@ -1745,6 +1745,9 @@ pub struct Combat {
     weapon: Option<FormId>,
     /// The equipped weapon as the simulation has it (None: unarmed).
     equipped: Option<Option<FormId>>,
+    /// The player's Agility when the weapon in hand was equipped, and that weapon: the
+    /// weapon's reload, draw and holster keep the rate it gave ([`agility_at_equip`]).
+    weapon_agility: Option<(FormId, f32)>,
     /// The equipped unit's mod flags (`Extra::mods`): its figures are the modded ones
     /// (docs/spec-notes/weapon-mods.md §2).
     mods: u8,
@@ -1963,6 +1966,7 @@ impl Combat {
             },
             weapon: None,
             equipped: None,
+            weapon_agility: None,
             mods: 0,
             silenced_logged: None,
             interior_sound_logged: None,
@@ -2474,6 +2478,12 @@ impl Combat {
     pub fn magazine_ammo_for_save(&self) -> Option<u32> {
         self.cycle.as_ref().filter(|c| !c.no_ammo)?;
         self.ammo.map(|a| a.0)
+    }
+
+    /// A save was loaded: its weapon counts as equipped at its Agility now, which the save does
+    /// not hold apart [design] ([`agility_at_equip`]).
+    pub(crate) fn forget_weapon_agility(&mut self) {
+        self.weapon_agility = None;
     }
 
     /// A save's magazine and the type of round in it: the rounds go back in when that
@@ -3333,18 +3343,41 @@ fn meltdown_gives(energy: bool, guest: Option<bool>, own: impl FnOnce() -> bool)
     energy && guest.unwrap_or_else(own)
 }
 
+/// The Agility `weapon` was equipped at: the one kept for it, else what `now` reads, kept
+/// from then on. A change of Agility with the weapon in hand or put away does nothing until
+/// it is equipped again [observed: combat-rules.md §2 "Reload speed", #9672, #10123]. Agility
+/// 5 while nothing can be read.
+fn agility_at_equip(kept: &mut Option<(FormId, f32)>, weapon: FormId, now: impl FnOnce() -> Option<f32>) -> f32 {
+    match *kept {
+        Some((w, a)) if w == weapon => a,
+        _ => now().filter(|a| a.is_finite()).map_or(5.0, |a| {
+            *kept = Some((weapon, a));
+            a
+        }),
+    }
+}
+
 /// The player's Modify Run Speed perks (Travel Light, Tunnel Runner, Implant M-5 …,
 /// perk-entry-points.md §8): their factor on the player's movement, walking and running
 /// alike, their conditions (armour, sneaking) asked every frame (`crate::player::PerkSpeed`).
-fn perk_speed(c: Res<Combat>, mut anim: ResMut<WeaponAnim>, mut script: Option<ResMut<ScriptState>>, mut sim: ResMut<SimState>, speed: Option<ResMut<crate::player::PerkSpeed>>, inertia: Option<ResMut<crate::inertia::MovementInertia>>) {
+fn perk_speed(mut c: ResMut<Combat>, mut anim: ResMut<WeaponAnim>, mut script: Option<ResMut<ScriptState>>, mut sim: ResMut<SimState>, speed: Option<ResMut<crate::player::PerkSpeed>>, inertia: Option<ResMut<crate::inertia::MovementInertia>>) {
     // The player's Agility and Strength for the draw's and the aim's pace (the original's
     // Agility rate, Weapon Handling's classes: `crate::inertia::MovementInertia::equip_rate`).
     if let Some(mut inertia) = inertia {
         let mut read = |code| actor_av(script.as_deref_mut(), &mut sim, FormId::PLAYER_REF, code).filter(|v| v.is_finite()).unwrap_or(5.0);
         let (agility, strength) = (read(fnv_game::actor_values::AGILITY), read(fnv_game::actor_values::STRENGTH));
-        if inertia.agility != agility || inertia.strength != strength {
+        let at_equip = match c.weapon {
+            Some(weapon) if c.weapon_agility.is_none_or(|(w, _)| w != weapon) => {
+                let now = actor_av(script.as_deref_mut(), &mut sim, FormId::PLAYER_REF, fnv_game::actor_values::AGILITY);
+                agility_at_equip(&mut c.weapon_agility, weapon, || now)
+            }
+            Some(_) => c.weapon_agility.map_or(5.0, |(_, a)| a),
+            None => agility,
+        };
+        if inertia.agility != agility || inertia.strength != strength || inertia.equip_agility != at_equip {
             inertia.agility = agility;
             inertia.strength = strength;
+            inertia.equip_agility = at_equip;
         }
     }
     // The Equip Speed perks (Quick Draw) on the weapon in hand: the draw and holster
@@ -4150,9 +4183,14 @@ fn sync_equipment(c: &mut Combat, sim: &mut SimState, anim: &mut WeaponAnim, kee
     }
     // A mod put on the weapon in hand (`crate::pipboy::item_mod`): its rounds stay in.
     let kept = (c.equipped == Some(equipped)).then(|| c.cycle.as_ref().map(|cy| cy.magazine)).flatten();
+    let weapon = equipped.or(c.fists);
+    // Another weapon, or the same one equipped again: its speed is the Agility's now. Not a
+    // mod put on it, nor rounds loaded anew for a script's change of its stats.
+    if c.weapon != weapon || c.equipped.is_some_and(|e| e != equipped) {
+        c.weapon_agility = None;
+    }
     c.equipped = Some(equipped);
     c.mods = mods;
-    let weapon = equipped.or(c.fists);
     c.weapon = weapon;
     c.cycle = None;
     c.ammo = None;
@@ -5182,9 +5220,10 @@ pub(crate) fn fire(
         }
         return;
     }
-    // The reload at the player's rate: Agility, then the Reload Speed perks (Rapid
-    // Reload); the body plays the reload clips at the same rate (`WeaponAnim::reload_rate`).
-    let agility = actor_av(script.as_deref_mut(), &mut sim, FormId::PLAYER_REF, fnv_game::actor_values::AGILITY).unwrap_or(5.0);
+    // The reload at the player's rate: Agility as the weapon was equipped, then the Reload
+    // Speed perks as they are now (Rapid Reload); the body plays the reload clips at the same
+    // rate (`WeaponAnim::reload_rate`).
+    let agility = agility_at_equip(&mut c.weapon_agility, id, || actor_av(script.as_deref_mut(), &mut sim, FormId::PLAYER_REF, fnv_game::actor_values::AGILITY));
     let (rate, _) = player_weapon_perk(script.as_deref_mut(), &mut sim, fnv_game::perks::RELOAD_SPEED, id, fnv_combat::attack::reload_rate(agility));
     let rate = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
     if (rate - anim.reload_rate).abs() > 1e-4 {
@@ -6420,7 +6459,8 @@ fn remote_hits(
             _ => 0.0,
         };
         let mut info = HitInfo {
-            attacker: Some(by),
+            // 0: nobody dealt it (the host's word for a trap's hit or an unowned blast).
+            attacker: Some(by).filter(|b| b.0 != 0),
             weapon: hit.weapon,
             location: hit.location,
             critical: hit.critical,
@@ -9952,6 +9992,20 @@ fn sound_edid(sfx: Option<&Sfx>, sound: FormId) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// #10123: the Agility a weapon was equipped at holds until another is, or the same one
+    /// again; one that cannot be read is 5 and is asked for again.
+    #[test]
+    fn a_weapon_keeps_the_agility_it_was_equipped_at() {
+        use super::{agility_at_equip, FormId};
+        let (a, b) = (FormId(1), FormId(2));
+        let mut kept = None;
+        assert_eq!(agility_at_equip(&mut kept, a, || None), 5.0);
+        assert_eq!(agility_at_equip(&mut kept, a, || Some(3.0)), 3.0);
+        assert_eq!(agility_at_equip(&mut kept, a, || Some(9.0)), 3.0, "in hand or put away: no change");
+        assert_eq!(agility_at_equip(&mut kept, b, || Some(9.0)), 9.0);
+        assert_eq!(agility_at_equip(&mut kept, a, || Some(8.0)), 8.0, "equipped again");
+    }
+
     #[test]
     fn blocked_real_time_blows_fall_back_on_either_roll() {
         for lands in [false, true] {
@@ -11377,6 +11431,7 @@ mod tests {
                 blood_chance_logged: false,
                 weapon: Some(FormId(RIFLE)),
                 equipped: Some(Some(FormId(RIFLE))),
+                weapon_agility: None,
                 mods: 0,
                 silenced_logged: None,
             interior_sound_logged: None,
@@ -11669,6 +11724,7 @@ mod tests {
                 blood_chance_logged: false,
                 weapon: None,
                 equipped: None,
+                weapon_agility: None,
                 mods: 0,
                 silenced_logged: None,
             interior_sound_logged: None,
@@ -12110,6 +12166,7 @@ mod tests {
                 blood_chance_logged: false,
                 weapon: None,
                 equipped: None,
+                weapon_agility: None,
                 mods: 0,
                 silenced_logged: None,
             interior_sound_logged: None,
@@ -12463,6 +12520,7 @@ mod tests {
                 blood_chance_logged: false,
                 weapon: Some(FISTS),
                 equipped: Some(None),
+                weapon_agility: None,
                 mods: 0,
                 silenced_logged: None,
             interior_sound_logged: None,

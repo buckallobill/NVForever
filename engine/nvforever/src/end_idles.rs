@@ -6,7 +6,8 @@
 //! moment the package is over, so the next package's walk cut it every time: Dad's death
 //! at Project Purity 0.57 s in [observed: report R-NXC7T555's log]. One whose clip ends in a
 //! held pose is left to play out ([`plays_to_pose`]); every other idle keeps the owner's
-//! rule, a Must Complete package's end idle too (observer check 9506-package-end-idle-walk).
+//! rule, a Must Complete package's end idle too (the original plays that one out before the
+//! actor's own next package [observed: p87c_next_package_during_the_end_idle_9506], #9506).
 
 use fnv_actor::idle_play::IdlePlay;
 use fnv_game::idles::IdleSource;

@@ -19,3 +19,8 @@ In the original, with the default mouse settings and the acceleration of the sys
 
 Report the turn of each in degrees, and each gun's zoom. If the turn is smaller when zoomed, does
 it go with the field of view (by its angle, or by the tangent of half of it) or is it one factor?
+
+**Not for an unattended run** (2026-12-26): the capture plugin sends no mouse movement, and the one
+script function that does (SUP NVSE's `FakeMouseMovement` [documented: GECK wiki]) may move the
+PC's own pointer; its page does not say. A person can do it with a measured stroke of the mouse
+along a ruler, three times for each gun.

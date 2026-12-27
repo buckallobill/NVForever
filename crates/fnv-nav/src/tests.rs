@@ -2424,3 +2424,79 @@ fn room_at_a_spot_reaches_to_the_nearest_closed_edge() {
     assert!((room(190.0, 190.0, &p) - 200f32.sqrt()).abs() < 1e-3, "by its corner");
     assert_eq!(room(100.0, 100.0, &p), 40.0, "in the open, on the edges of open triangles");
 }
+
+/// A step that stops at the goal radius lands a hair outside it far from the origin, where
+/// a coordinate's own values lie further apart than 0.001: it is there all the same, and
+/// does not mark time (#10140).
+#[test]
+fn a_walker_a_rounding_outside_its_goal_radius_has_arrived() {
+    // Values 1/256 apart.
+    let o = [-62_800.0f32, -18_500.0];
+    let g = graph(&[(grid(1, o, 8, 8, 100.0, &[], flat), W)]);
+    let mut stood_outside = 0;
+    for k in 0..60 {
+        let goal = [o[0] + 400.0, o[1] + 400.0, 0.0];
+        let from = [o[0] + 20.0 + 7.3 * k as f32, o[1] + 35.0 + 3.1 * k as f32, 0.0];
+        let mut w = Walker::new(W, from, 0.0, 100.0);
+        w.go_to(&g, Place { space: W, pos: goal }, &PathParams::default()).unwrap();
+        w.follower.as_mut().unwrap().goal_radius = 8.0;
+        let arrived = (0..2000).any(|_| w.update(&g, 1.0 / 60.0) == WalkEvent::Arrived);
+        let left = (w.feet[0] - goal[0]).hypot(w.feet[1] - goal[1]);
+        assert!(arrived, "from {from:?} it marks time {left} from its goal");
+        assert!((left - 8.0).abs() < 0.02, "{left}");
+        stood_outside += usize::from(left > 8.0 + 1e-3);
+    }
+    assert!(stood_outside > 0, "the case is not met: every walk ended inside the radius");
+    // Standing there from the start, too close to get closer.
+    let goal = [o[0] + 400.0, o[1] + 400.0, 0.0];
+    let mut f = Follower::new(one_leg(vec![[goal[0] - 50.0, goal[1], 0.0], goal]));
+    f.goal_radius = 8.0;
+    assert_eq!(f.steer([goal[0] - 8.0 - 1.0 / 256.0, goal[1], 0.0]), Steer::Arrived);
+    // A unit off is not there.
+    assert!(matches!(f.clone().steer([goal[0] - 8.0, goal[1], 200.0]), Steer::OffPath));
+    f.next = 1;
+    assert!(matches!(f.steer([goal[0] - 9.0, goal[1], 0.0]), Steer::Walk { .. }));
+}
+
+/// How far towards a place with no complete way ([`NavGraph::towards`], #10114).
+#[test]
+fn as_far_towards_a_place_as_there_is_a_way() {
+    let inside = Space::Interior(9);
+    // A bank, an island 400 units off, a small pond's worth of water at the bank's end,
+    // and a room a door of the island leads into.
+    let mut bank = grid(1, [0.0, 0.0], 6, 2, 100.0, &[], flat);
+    let wet: Vec<usize> = (0..bank.triangles.len()).filter(|&t| bank.triangles[t].v.iter().all(|&v| bank.vertices[v as usize][0] >= 500.0)).collect();
+    for t in wet {
+        bank.triangles[t].flags |= tri_flags::WATER;
+    }
+    let mut g = graph(&[(bank, W), (grid(2, [1000.0, 0.0], 3, 2, 100.0, &[], flat), W), (grid(3, [0.0, 0.0], 3, 3, 100.0, &[], flat), inside)]);
+    let p = PathParams::default();
+    let from = Place { space: W, pos: [50.0, 50.0, 0.0] };
+    let island = Place { space: W, pos: [1250.0, 50.0, 0.0] };
+    let room = Place { space: inside, pos: [250.0, 250.0, 0.0] };
+    // In its own space: the dry ground nearest the place.
+    let end = g.towards(from, island, &p).unwrap();
+    assert!(end.space == W && (400.0..500.0).contains(&end.pos[0]), "{end:?}");
+    // The room: no door leads to it yet.
+    assert_eq!(g.towards(from, room, &p), None);
+    // A door on the island does: the ground nearest that door.
+    let (out, _) = g.nearest(W, [1050.0, 150.0, 0.0], 64.0).unwrap();
+    let (into, at) = g.nearest(inside, [50.0, 50.0, 0.0], 64.0).unwrap();
+    g.doors.insert(out, vec![crate::graph::DoorEdge { door: 7, to_door: 8, arrival: at, arrival_heading: 0.0, to: into, door_at: None }]);
+    g.doors_into.insert(into, vec![(out, 0)]);
+    g.compute_areas();
+    assert!(g.find_path(from, room, &p).is_err());
+    let end = g.towards(from, room, &p).unwrap();
+    assert!(end.space == W && (400.0..500.0).contains(&end.pos[0]), "{end:?}");
+    assert!(g.find_path(from, end, &p).is_ok());
+    // The island switched off as well: the door still says where the way would go on.
+    assert!(g.set_enabled(2, false));
+    g.compute_areas();
+    assert_eq!(g.towards(from, room, &p).unwrap().space, W);
+    // On the island with the door locked: in front of the door.
+    assert!(g.set_enabled(2, true));
+    g.compute_areas();
+    g.set_door_lock(7, Some(crate::graph::DoorLock { level: 255, key: None }));
+    let end = g.towards(island, room, &p).unwrap();
+    assert!(end.space == W && (end.pos[0] - 1050.0).hypot(end.pos[1] - 150.0) < 100.0, "{end:?}");
+}

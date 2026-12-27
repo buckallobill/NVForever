@@ -1,13 +1,14 @@
 [[scenario]]
 name = "weapon-handling-off-agility"
-source = "owner 2026-11-15 (\"scaled with attributes just like in vanilla\"; docs/design/player-body.md, draws and holsters [observed: combat-rules.md §2 Reload speed, #9672]): without Weapon Handling draws play at 0.5 + 0.1 x Agility, the aim at the game's own pace"
+source = "owner 2026-11-15 (\"scaled with attributes just like in vanilla\"; docs/design/player-body.md, draws and holsters [observed: combat-rules.md §2 Reload speed, #9672]): without Weapon Handling draws play at 0.5 + 0.1 x Agility as the weapon was equipped, the aim at the game's own pace; #10123"
+note = "Agility goes to 10 at 12 s and to 1 at 15 s, the pistol equipped again after each."
 areas = ["player-body", "combat"]
 paths = ["engine/nvf-play/src/inertia.rs", "engine/nvf-play/src/combat.rs", "engine/nvforever/src/player_body.rs"]
-env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_EQUIP = "000E3778", NVF_PLAY_TEST_CONSOLE = "12:player.setav agility 10;12.3:close;15:player.setav agility 1;15.3:close", NVF_PLAY_TEST_CONTROL = "10:weapon" }
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_EQUIP = "000E3778", NVF_PLAY_TEST_CONSOLE = "12:player.setav agility 10;12.3:close;15:player.setav agility 1;15.3:close", NVF_PLAY_TEST_SCRIPT = "12.6:call:player:UnequipItem:WeapNV9mmPistol,13:call:player:EquipItem:WeapNV9mmPistol,15.6:call:player:UnequipItem:WeapNV9mmPistol,16:call:player:EquipItem:WeapNV9mmPistol", NVF_PLAY_TEST_CONTROL = "10:weapon" }
 args = ["--cell", "Goodsprings", "--play", "--hour", "12", "--no-voice", "--no-messages", "--no-weapon-handling", "--movement-inertia", "--animation-smoothing", "--weapon-sway", "--head-bob"]
-run_seconds = 19
+run_seconds = 20
 order = [[
   { re = 'weapon handling: draws at x1\.00 before perks, aims in 0\.35s \(.* lb, Agility 5, .*Weapon Handling off\)', label = "Agility 5: the clip's own speed (logged before the pistol is in hand: the weight does not change the original's rate)" },
   { re = 'weapon handling: draws at x1\.50 before perks, aims in 0\.35s \(1\.5 lb, Agility 10,', label = "Agility 10: 1.5 times, as the original" },
-  { re = 'weapon handling: draws at x0\.60 before perks, aims in 0\.35s \(1\.5 lb, Agility 1,', label = "Agility 1: 0.6 times" },
+  { re = 'weapon handling: draws at x0\.60 before perks, aims in 0\.35s \([\d.]+ lb, Agility 1,', label = "Agility 1: 0.6 times (logged before the pistol is back in hand: the weight does not change the original's rate)" },
 ]]

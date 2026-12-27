@@ -570,6 +570,10 @@ pub enum AiEvent {
     EscortWaits { package: FormId, target: FormId, away: Option<f32> },
     /// The one it leads has come up: it goes on.
     EscortOn { package: FormId, target: FormId },
+    /// An Escort package's place has no complete way yet: the actor keeps the package,
+    /// goes as far as `end` (`None`: it stands where it is) and looks again now and then
+    /// ([`Ai::escort_no_way`], #10114).
+    EscortNoWay { package: FormId, why: String, end: Option<Place> },
     /// A Find package: it sets off to `object`, a way of `length` units (0: it is there).
     FindGoes { package: FormId, object: FormId, length: f32 },
     /// A Find package: it has reached `object` and did `act` with it.
@@ -871,6 +875,8 @@ pub struct Agent {
     /// A moving non-combat package target that a walk found no way after
     /// ([`Ai::follow_no_way`], [`FOLLOW_NO_WAY_GIVE_UP`]).
     pub(crate) follow_no_way: Option<FollowNoWay>,
+    /// An Escort package's place without a complete way yet ([`Ai::escort_no_way`]).
+    pub escort_no_way: Option<crate::errand::EscortNoWay>,
     /// A target its chase found out of its reach on its last tries in a row, and how many
     /// (`Ai::close_in`; `fnv_game::combat_group::OutOfReach` at
     /// [`crate::alert::REACH_TRIES`]). Cleared when returning to `State::Normal` [design].
@@ -1909,7 +1915,7 @@ impl Ai {
         }
         walker.pace = self.paces.get(&actor).copied().unwrap_or(1.0);
         let was_in_combat = game.awareness.state(actor).in_combat();
-        self.agents.insert(actor, Agent { first_low: false, unstarted: true, walker, activity: Activity::None, package: None, goal: None, route_at: 0, route_back: false, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, follow_no_way: None, reach_fails: None, was_in_combat, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false, seat: None, linger: None, follow_doors: FollowDoors::default() });
+        self.agents.insert(actor, Agent { first_low: false, unstarted: true, walker, activity: Activity::None, package: None, goal: None, route_at: 0, route_back: false, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, follow_no_way: None, escort_no_way: None, reach_fails: None, was_in_combat, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false, seat: None, linger: None, follow_doors: FollowDoors::default() });
         Ok(())
     }
 
@@ -4489,6 +4495,8 @@ impl Ai {
     ///   locked or disabled: it is put there and has arrived [hypothesis: the data moves
     ///   such actors only by scripts or not at all, Gomez in the NCR safehouse's side
     ///   room, Malcolm Holmes back to his holding cell; observer check 145];
+    /// - an Escort package is kept, and walked as far as there is a way
+    ///   ([`Ai::escort_no_way`], #10114);
     /// - otherwise the package is set aside ([`Ai::unreachable`]).
     ///
     /// A Find package's walk after an actor ([`Ai::find_chases`]) is not set aside: the
@@ -4497,6 +4505,11 @@ impl Ai {
     fn no_way(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, package: FormId, from: Place, to: Place, patrol_point: Option<FormId>, e: PathError, params: &PathParams) {
         if let Some(after) = self.find_chases(game, actor) {
             return self.follow_no_way(game, nav, actor, package, after, from, to, e);
+        }
+        let escorts = matches!(self.agents[&actor].goal, Some(Goal::Escort(_)));
+        // The place off the navmesh; or the walk as far as there is a way, not found either.
+        if escorts && (matches!(e, PathError::NoTriangle { which: "goal", .. }) || self.escort_goes_short(actor, package, to)) {
+            return self.escort_no_way(game, nav, actor, package, from, to, params, &e);
         }
         if !matches!(e, PathError::Unreachable { .. }) {
             let (why, _) = why_unreachable(game, nav, from, to, params, &e, &[]);
@@ -4515,6 +4528,9 @@ impl Ai {
         };
         if self.put_back(game, nav, actor, package, from, to) {
             return;
+        }
+        if escorts {
+            return self.escort_no_way(game, nav, actor, package, from, to, params, &e);
         }
         if own_place && patrol_point.is_none() && nav.joined_by_doors(from, to) == Some(false) {
             if self.is_high(actor) {
@@ -5669,6 +5685,7 @@ mod tests {
                 search: Some(crate::alert::Search::Holding { target: ENEMY }),
                 no_way_to: Some((ENEMY, 12.0, crate::alert::NO_WAY_RETRY_SECONDS)),
                 follow_no_way: Some(FollowNoWay { package: FOLLOW_PKG, target: LEADER, until: 20.0, wait: 8.0, since: 2.0, short: false }),
+                escort_no_way: None,
                 reach_fails: Some((ENEMY, 1)),
                 was_in_combat: true,
                 face_to: None,
@@ -5736,6 +5753,7 @@ mod tests {
                 search: None,
                 no_way_to: Some((ENEMY, 25.0, crate::alert::NO_WAY_RETRY_SECONDS)),
                 follow_no_way: None,
+                escort_no_way: None,
                 reach_fails: Some((ENEMY, 1)),
                 was_in_combat: false,
                 face_to: None,
@@ -5794,6 +5812,7 @@ mod tests {
                 search: None,
                 no_way_to: Some((ENEMY, 12.0, crate::alert::NO_WAY_RETRY_SECONDS)),
                 follow_no_way: Some(follow),
+                escort_no_way: None,
                 reach_fails: Some((ENEMY, 1)),
                 was_in_combat: true,
                 face_to: None,

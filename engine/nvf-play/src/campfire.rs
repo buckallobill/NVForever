@@ -89,7 +89,7 @@ fn watch(mut campfires: ResMut<Campfires>, state: Res<State<PlayState>>, target:
 
 /// Ready Item on the cold campfire under the crosshair lights it.
 #[allow(clippy::too_many_arguments)]
-fn light(
+pub(crate) fn light(
     input: ControlInput,
     state: Res<State<PlayState>>,
     campfires: Res<Campfires>,

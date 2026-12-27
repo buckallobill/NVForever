@@ -86,6 +86,11 @@ impl Reviving {
         Ok(())
     }
 
+    /// What the revive of `target` that waits here would use; None when none waits.
+    pub(crate) fn waiting_item(&self, target: u8) -> Option<FormId> {
+        self.pending.as_ref().filter(|p| p.target == target).map(|p| p.item)
+    }
+
     /// The downed player waited on, if any.
     #[cfg(test)]
     pub(crate) fn waiting_on(&self) -> Option<u8> {

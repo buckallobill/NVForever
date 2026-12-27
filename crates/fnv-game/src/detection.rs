@@ -868,7 +868,7 @@ impl Game<'_> {
             d.cloaked = false;
             d.band = settings.band(d.value);
         }
-        let out_cold = self.extra.get(&detector).is_some_and(|e| e.unconscious || (detector != FormId::PLAYER_REF && e.knocked_out.is_some()));
+        let out_cold = self.extra.get(&detector).is_some_and(|e| e.set_unconscious() || (detector != FormId::PLAYER_REF && e.knocked_out.is_some()));
         if out_cold || self.ghost_hidden_from(detector, target) {
             d.hide(settings);
         }

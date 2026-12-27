@@ -116,6 +116,16 @@ fn hdist(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
+/// How far over a radius around `q` feet put down right on it can read: twice the spacing
+/// of the coordinates' own values, 0.001 at least. A step that stops at the radius
+/// ([`Walker::update_with`]) is rounded to those values, 1/256 unit apart from 32,768 units
+/// out: with 0.001 alone a walker could stand there a hair outside, with a step left too
+/// short to move it, and mark time for good (#10140) [design].
+fn rounding(feet: [f32; 3], q: [f32; 3]) -> f32 {
+    let far = [feet[0], feet[1], q[0], q[1]].iter().fold(0.0f32, |m, c| m.max(c.abs()));
+    (2.0 * f32::EPSILON * far).max(1e-3)
+}
+
 /// Whether feet are at a height that fits the end of a path `goal` (a point on the
 /// navmesh: the path's own end, where the destination was snapped to) [design,
 /// docs/design/navmesh.md §4.1].
@@ -168,7 +178,7 @@ impl Follower {
                 (feet[0] - q[0]) * sx + (feet[1] - q[1]) * sy >= 0.0
             };
             // A hair over, from a step that stopped at the radius (`Walker::update_with`).
-            if d <= radius + 1e-3 || passed {
+            if d <= radius + rounding(feet, q) || passed {
                 if let Some(s) = stop {
                     self.holding = true;
                     return Steer::OpenDoor { door: s.door, at: q };

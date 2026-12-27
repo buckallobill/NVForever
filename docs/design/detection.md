@@ -333,7 +333,9 @@ Silent (100 / 50 / 10), as a shot's.
   2026-12-26, #9445; the player sneaking, one unaware hostile facing away]: the value of
   the detection rises by **2** × the weapon's level × fSneakSoundsMult × the falloff of
   §2 (ratio 1.98 to 2.07 against one level), so a Loud shot counts as 200 and a Normal one
-  as 100. **Ours counts the level once.** Whether the shot and its report are heard as two
+  as 100. **Ours counts the same**: the shot is an action sound, and fSneakActionMult (2.0)
+  doubles it (§2), so its level is not doubled again (#10122; locked by the test
+  `a_shot_adds_what_it_adds_in_the_original`). Whether the shot and its report are heard as two
   sounds, or the level is doubled, the readings do not tell.
   - Outdoors the reach is 5,000 and indoors 2,500: indoors Normal +60 / +7 / 0 and Loud
     +112 / +12 / 0 at 1,000 / 2,000 / 3,000 units.
@@ -530,7 +532,9 @@ Known differences, nothing changed:
   in 7 of 48. A cloak alone ended no fight within 28 s; with sneaking, 11 of 12 ended after
   about 19 to 25 s. The Stealth Boy captures above say the opposite (no fight began, one under
   way ended in 1 to 2 s), and the rules of #9149, #9881 and #9213 rest on those and on player
-  reports. They stay until the owner decides (#10085).
+  reports. They stay until the owner decides (#10085). The repeat of 2026-12-27 agrees with the
+  first set: a real enemy at 500 units fought a standing, cloaked player in 30 of 30 trials, and
+  no cloak ended a fight within 25 s (actor-behaviour.md, "A cloaked hostile") [observed].
 
 ## 10. Light and noise gauges (owner request 2026-10-24)
 

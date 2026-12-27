@@ -112,6 +112,14 @@ mod bindings {
             "nvforever:api/anim-ik-v04@0.4.0": nvforever_codemod::v04::anim_ik_v04,
             "nvforever:api/dialogue-v04@0.4.0": nvforever_codemod::v04::dialogue_v04,
             "nvforever:api/forms-v04@0.4.0": nvforever_codemod::v04::forms_v04,
+            "nvforever:api/content-v04@0.4.0": nvforever_codemod::v04::content_v04,
+            "nvforever:api/coop-revive-v04@0.4.0": nvforever_codemod::v04::coop_revive_v04,
+            "nvforever:api/second-action-v04@0.4.0": nvforever_codemod::v04::second_action_v04,
+            "nvforever:api/world-read-v04@0.4.0": nvforever_codemod::v04::world_read_v04,
+            "nvforever:api/lang-v04@0.4.0": nvforever_codemod::v04::lang_v04,
+            "nvforever:api/split-premades-v04@0.4.0": nvforever_codemod::v04::split_premades_v04,
+            "nvforever:api/actor-control-v04@0.4.0": nvforever_codemod::v04::actor_control_v04,
+            "nvforever:api/screen-v04@0.4.0": nvforever_codemod::v04::screen_v04,
             "nvforever:api/events-v04@0.4.0": nvforever_codemod::v04::events_v04,
         },
     });
@@ -511,6 +519,33 @@ impl Guest for GuestHost {
                     "on_event_v04",
                     move |lua| {
                         let t = api_v04::event_v04_to_lua(lua, e)?;
+                        Ok(MultiValue::from_iter([LuaValue::Table(t)]))
+                    },
+                    |_, _| Ok(()),
+                )
+            }));
+        }
+    }
+
+    fn on_second_action(target: u32) {
+        if is_v04() {
+            log_error(with_host(|host| {
+                host.callback(
+                    "on_second_action",
+                    move |_| Ok(MultiValue::from_iter([LuaValue::Number(f64::from(target))])),
+                    |_, _| Ok(()),
+                )
+            }));
+        }
+    }
+
+    fn on_coop_revive_event(e: nvforever_codemod::v04::CoopReviveEvent) {
+        if is_v04() {
+            log_error(with_host(|host| {
+                host.callback(
+                    "on_coop_revive_event",
+                    move |lua| {
+                        let t = api_v04::coop_revive_event_to_lua(lua, e)?;
                         Ok(MultiValue::from_iter([LuaValue::Table(t)]))
                     },
                     |_, _| Ok(()),

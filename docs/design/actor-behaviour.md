@@ -318,7 +318,11 @@ plays the run clip faster to match (up to its 2.5 rate limit), so the feet do no
   to an actor (it waits where it stands meanwhile) and a Find package's walk after one
   [design: the same rule on the sibling walks]; a target that is not an actor keeps the
   set-aside. All three give up and set the package aside after three minutes of
-  failures in a row (§5.1, `FOLLOW_NO_WAY_GIVE_UP`).
+  failures in a row (§5.1, `FOLLOW_NO_WAY_GIVE_UP`). An Escort package is never set aside
+  for it: the actor goes as far as there is a way, stands there and looks again within 16
+  seconds (`Ai::escort_no_way`, #10114; packages.md §3.1). A creature that cannot open
+  doors, a search that ran out of its budget and an actor off the navmesh itself still
+  have it set aside.
 - **Arrival** is reported to the game (`package_goal_met`), which lets a Must Complete
   or Must Reach Location package be replaced and runs the end script. It is reported for
   every type that goes somewhere, not only Travel [hypothesis]. A patrol reports it at

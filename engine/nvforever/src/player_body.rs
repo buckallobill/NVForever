@@ -6787,8 +6787,10 @@ fn drive_body(
     // The Equip Speed perks (Quick Draw): the draw and holster take 1 ÷ the rate as long;
     // times the player's Agility (the original's), or with Weapon Handling the weapon's
     // weight and the attributes by its class (`nvf_play::inertia::MovementInertia::equip_rate`).
-    let equip_pace = inertia.as_deref().map_or(1.0, |i| i.equip_rate());
-    let eq = if anim.equip_rate > 0.0 { anim.equip_rate } else { 1.0 } * equip_pace;
+    // Part of each takes the same time at every Agility, so the two have a rate each.
+    let equip_perks = if anim.equip_rate > 0.0 { anim.equip_rate } else { 1.0 };
+    let pace = |t: &fnv_actor::player_clips::Transition| equip_perks * inertia.as_deref().map_or(1.0, |i| i.equip_rate_over(t.length));
+    let (draw_eq, away_eq) = (pace(&draw_t), pace(&away_t));
     // With movement inertia the clip is played along its curve (`equip_curve`, `Frame::equip_at`):
     // the weapon changes hands when the curve reaches the clip's own moment for it.
     let warped = inertia.as_deref().is_some_and(|i| i.smooth_hands());
@@ -6796,13 +6798,13 @@ fn drive_body(
     // done by then.
     let (draw_c, away_c) = (timing_rig.clip(&mut ctx, ClipKey::Equip(stance, prefix, true)), timing_rig.clip(&mut ctx, ClipKey::Equip(stance, prefix, false)));
     let skel = timing_rig.animator.skel.clone();
-    let quick = |t: fnv_actor::player_clips::Transition, c: Option<&Arc<ClipInfo>>| {
+    let quick = |t: fnv_actor::player_clips::Transition, c: Option<&Arc<ClipInfo>>, eq: f32| {
         let length = t.length / eq;
         let moved = |x: f32| c.map_or(x, |c| c.motion(&skel).done_at(x));
         let switch_at = if warped && t.length > 0.0 { length * equip_curve_inv(moved(t.switch_at / t.length)) } else { t.switch_at / eq };
         fnv_actor::player_clips::Transition { length, switch_at }
     };
-    let (draw_t, away_t) = (quick(draw_t, draw_c.as_ref()), quick(away_t, away_c.as_ref()));
+    let (draw_t, away_t) = (quick(draw_t, draw_c.as_ref(), draw_eq), quick(away_t, away_c.as_ref(), away_eq));
     let want_out = control.weapon_out && stance != Stance::Swim;
     let mut events = std::mem::take(&mut m.events);
     m.hands.update(want_out, dt, draw_t, away_t, &mut events);
@@ -6989,7 +6991,7 @@ fn drive_body(
         reload_round_now,
         reload_rate: if anim.reload_rate > 0.0 { anim.reload_rate } else { 1.0 },
         attack_rate: if anim.attack_rate > 0.0 { anim.attack_rate } else { 1.0 },
-        equip_rate: eq,
+        equip_rate: if m.hands.phase == WeaponPhase::Holstering { away_eq } else { draw_eq },
         spin_now,
         wind_now,
         throw_held: anim.throw_held,
