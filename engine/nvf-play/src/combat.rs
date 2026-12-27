@@ -9292,12 +9292,19 @@ fn fly(
                 // docs/design/tweaks.md].
                 let avoid_by = if script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.knockdown_by_strength) { fnv_game::actor_values::STRENGTH } else { fnv_game::actor_values::AGILITY };
                 let agility = actor_av(script.as_deref_mut(), &mut sim, target, avoid_by).unwrap_or(5.0);
-                let chance = if r.died || r.immune {
+                // A relayed hit returns an immune placeholder without a health. Only a real
+                // relay has positive dealt damage; its chance goes by the health the driver
+                // has in this game.
+                let remote_driver = r.immune && r.dealt > 0.0 && feedback.remote_bike_drivers.contains_key(&target.0)
+                    && script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_coop_actor(target));
+                let chance = if r.died || (r.immune && !remote_driver) {
                     0.0
                 } else if always {
                     1.0
                 } else if by_formula {
-                    damage::knockdown_chance(&c.rules, r.dealt as f32, agility, (r.health + r.dealt) as f32, r.max_health as f32)
+                    let (before, full) = script.as_deref_mut().and_then(|s| s.rt.as_mut()).filter(|_| remote_driver)
+                        .map_or((r.health + r.dealt, r.max_health), |rt| with_world(rt, &mut sim, |rt| rt.game.health_now_and_full(target)));
+                    damage::knockdown_chance(&c.rules, r.dealt as f32, agility, before as f32, full as f32)
                 } else {
                     0.0
                 };
@@ -9305,18 +9312,14 @@ fn fly(
                 // The rules lay it down (unconscious.md §5); refused for actors flagged
                 // No Knockdowns and for the player seated or talking.
                 let shove = [b.push[0] * BLAST_KNOCKDOWN_SPEED, b.push[1] * BLAST_KNOCKDOWN_SPEED, b.push[2].max(0.0) * BLAST_KNOCKDOWN_SPEED + BLAST_KNOCKDOWN_SPEED * fnv_game::unconscious::PUSH_LIFT];
-                // A relayed hit returns an immune placeholder here. Only a real relay
-                // has positive dealt damage. Use the host's blast and tuned limits.
-                let remote_driver = r.immune && r.dealt > 0.0 && feedback.remote_bike_drivers.contains_key(&target.0)
-                    && script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_coop_actor(target));
                 let on_bike = (target == FormId::PLAYER_REF && feedback.on_bike) || remote_driver;
                 let down = rolled && !on_bike && script.as_deref_mut().and_then(|s| s.rt.as_mut()).is_some_and(|rt| rt.game.knock_down(target, info.attacker, shove));
                 // A blast that would lay the player down throws them off the bike, and a
                 // tuned ride judges any that could (`crate::codemod_ride`).
-                if ((target == FormId::PLAYER_REF && chance > 0.0) || (remote_driver && (always || by_formula))) && !r.died && script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.codemods.is_some()) {
+                if (target == FormId::PLAYER_REF || remote_driver) && chance > 0.0 && !r.died && script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.codemods.is_some()) {
                     queue_driver_knock(
                         &mut feedback, target,
-                        crate::codemod_ride::RideKnock { kind: crate::codemod_ride::KnockKind::Explosion, dir: b.push, force: b.force, heavy: false, knockdown: rolled || (remote_driver && always), power_attack: false, blast: Some((b.damage, b.distance)) },
+                        crate::codemod_ride::RideKnock { kind: crate::codemod_ride::KnockKind::Explosion, dir: b.push, force: b.force, heavy: false, knockdown: rolled, power_attack: false, blast: Some((b.damage, b.distance)) },
                     );
                 }
                 if down {

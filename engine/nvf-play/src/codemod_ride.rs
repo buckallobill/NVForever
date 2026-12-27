@@ -13415,6 +13415,16 @@ mod tests {
             assert!(world.resource_mut::<RideToggle>().reserve_driver(root, 42));
             world.resource_mut::<RideToggle>().set_pillion(root, Some(43));
             tick_riderless(&mut world);
+            // A blow left over from an earlier ride of the same driver on the same bike.
+            let old = world.resource::<RideToggle>().remote_generation(root).unwrap();
+            crate::combat::queue_driver_knock(&mut world.resource_mut::<crate::combat::HitFeedback>(),
+                FormId(42), console_knock(false, 1., 0., 500.));
+            assert!(world.resource::<crate::combat::HitFeedback>().remote_bike_knocks.contains_key(&(42, old)));
+            world.resource_mut::<RideToggle>().release_driver(root);
+            assert!(world.resource_mut::<RideToggle>().reserve_driver(root, 42));
+            tick_riderless(&mut world);
+            assert_ne!(world.resource::<RideToggle>().remote_generation(root).unwrap(), old);
+            assert!(world.resource_mut::<RideToggle>().take_thrown_guests().is_empty());
             {
                 let mut f = world.resource_mut::<crate::combat::HitFeedback>();
                 let k = RideKnock {

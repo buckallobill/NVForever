@@ -1008,12 +1008,19 @@ pub(crate) fn apply_vehicle_hits(
             [0.0, 1.0, 0.0]
         };
 
-        if hit.source == VehicleHitSource::Motorcycle
-            && outcome.effective_energy_j >= BIKE_THROW_ENERGY_J
-            && outcome.band >= ImpactBand::Medium
-        {
-            crate::combat::queue_ride_knock(
+        let rider = match hit.source {
+            VehicleHitSource::Motorcycle => Some(FormId::PLAYER_REF),
+            VehicleHitSource::RemoteBike(_, generation) => hit
+                .attacker
+                .filter(|id| feedback.remote_bike_drivers.get(&id.0) == Some(&generation)),
+            VehicleHitSource::PhysVehicle(_) => None,
+        };
+        if let Some(rider) = rider.filter(|_| {
+            outcome.effective_energy_j >= BIKE_THROW_ENERGY_J && outcome.band >= ImpactBand::Medium
+        }) {
+            crate::combat::queue_driver_knock(
                 &mut feedback,
+                rider,
                 crate::codemod_ride::RideKnock {
                     kind: crate::codemod_ride::KnockKind::Collision,
                     dir: hit_dir,
