@@ -45,7 +45,7 @@ impl Host for HostState {
         self.calls.push((on, args.to_vec()));
         Some(Ok(match name {
             "getinistring" => XVal::Str("fixture text".into()),
-            "setinifloat" => XVal::Num(0.0),
+            "setinifloat" | "projectuitile" => XVal::Num(0.0),
             _ => XVal::Ref(0x1234),
         }))
     }
@@ -260,4 +260,120 @@ fn shipped_begin_function_decodes_and_dispatches_set_ui_string_with_crlf() {
             (None, vec![XVal::Str("ExampleMenu/Panel/Opt/value".into()), XVal::Num(3.5)]),
         ]
     );
+}
+
+#[test]
+fn project_ui_tile_classic_0x2925_decodes_dispatches_handles_null_ref_and_rejects_malformed_payload() {
+    let table = table();
+    assert_eq!(table.ext_name(0x2925), Some("ProjectUITile"));
+    assert_eq!(table.by_name("ProjectUITile"), None, "remains an extender opcode, not a vanilla numbered function");
+
+    let push_str = |buf: &mut Vec<u8>, text: &str| {
+        buf.extend_from_slice(&(text.len() as u16).to_le_bytes());
+        buf.extend_from_slice(text.as_bytes());
+    };
+    let push_int = |buf: &mut Vec<u8>, v: i32| {
+        buf.push(b'n');
+        buf.extend_from_slice(&v.to_le_bytes());
+    };
+    let push_flt = |buf: &mut Vec<u8>, v: f64| {
+        buf.push(b'z');
+        buf.extend_from_slice(&v.to_le_bytes());
+    };
+    let make_body = |src: &str, block: &str, x: i32, y: f64, w: i32, h: i32| {
+        let mut body = 6u16.to_le_bytes().to_vec();
+        push_str(&mut body, src);
+        push_str(&mut body, block);
+        push_int(&mut body, x);
+        push_flt(&mut body, y);
+        push_int(&mut body, w);
+        push_int(&mut body, h);
+        body
+    };
+    let make_stmt = |opcode: u16, body: &[u8]| {
+        let mut out = opcode.to_le_bytes().to_vec();
+        out.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        out.extend_from_slice(body);
+        out
+    };
+
+    // 1. Explicit receiver (0x001C ref slot 1) + statement opcode 0x2925.
+    let valid_body = make_body("SynthMenu/Panel", "display:0", 16, 32.5, 256, 128);
+    let mut explicit = vec![0x1C, 0x00, 0x01, 0x00];
+    explicit.extend_from_slice(&make_stmt(0x2925, &valid_body));
+
+    let decoded = fnv_script::decode(&explicit, &table);
+    assert_eq!(decoded.report.raw_total(), 0, "{:?}", decoded.report.issues);
+
+    let mut host = HostState { refs: vec![0x14], ..Default::default() };
+    run(&table, &mut host, &explicit).unwrap();
+    assert_eq!(host.call_names, ["projectuitile"]);
+    assert_eq!(
+        host.calls,
+        [(
+            Some(Value::Ref(0x14)),
+            vec![
+                XVal::Str("SynthMenu/Panel".into()),
+                XVal::Str("display:0".into()),
+                XVal::Num(16.0),
+                XVal::Num(32.5),
+                XVal::Num(256.0),
+                XVal::Num(128.0),
+            ],
+        )]
+    );
+
+    // 2. Implicit receiver with 1x1 withdrawal payload.
+    let withdraw = make_stmt(0x2925, &make_body("SynthMenu/Panel", "display:0", -100, -100.0, 1, 1));
+    run(&table, &mut host, &withdraw).unwrap();
+    assert_eq!(host.call_names.len(), 2);
+    assert_eq!(
+        host.calls[1],
+        (
+            None,
+            vec![
+                XVal::Str("SynthMenu/Panel".into()),
+                XVal::Str("display:0".into()),
+                XVal::Num(-100.0),
+                XVal::Num(-100.0),
+                XVal::Num(1.0),
+                XVal::Num(1.0),
+            ],
+        )
+    );
+
+    // 3. Classic numeric Set expression form (`X 0x2925 ...`) reading a local variable operand.
+    let mut expr_body = 6u16.to_le_bytes().to_vec();
+    push_str(&mut expr_body, "SynthMenu/Panel");
+    push_str(&mut expr_body, "display:0");
+    expr_body.extend_from_slice(&[b'f', 0x01, 0x00]); // local var 1
+    push_flt(&mut expr_body, 12.0);
+    push_int(&mut expr_body, 64);
+    push_int(&mut expr_body, 64);
+    let mut expr = vec![b' ', b'X', 0x25, 0x29];
+    expr.extend_from_slice(&(expr_body.len() as u16).to_le_bytes());
+    expr.extend_from_slice(&expr_body);
+    let mut set_body = vec![b'f', 0x01, 0x00];
+    set_body.extend_from_slice(&(expr.len() as u16).to_le_bytes());
+    set_body.extend_from_slice(&expr);
+    let set_stmt = make_stmt(0x0015, &set_body);
+
+    let mut expr_host = HostState { value: Value::Num(42.0), ..Default::default() };
+    run(&table, &mut expr_host, &set_stmt).unwrap();
+    assert_eq!(expr_host.value, Value::Num(0.0));
+    assert_eq!(expr_host.call_names, ["projectuitile"]);
+    assert_eq!(expr_host.calls[0].1[2], XVal::Num(42.0));
+
+    // 4. Null explicit receiver (ref slot 1 == 0) does not abort or dispatch; records no_reference_call.
+    let mut null_host = HostState { refs: vec![0], ..Default::default() };
+    run(&table, &mut null_host, &explicit).unwrap();
+    assert!(null_host.calls.is_empty());
+    assert_eq!(null_host.no_ref_calls, ["projectuitile"]);
+
+    // 5. Truncated/malformed 0x2925 parameter payload refuses execution without dispatching.
+    let truncated_body = &valid_body[..valid_body.len() - 3];
+    let malformed = make_stmt(0x2925, truncated_body);
+    let mut bad_host = HostState::default();
+    assert!(matches!(run(&table, &mut bad_host, &malformed), Err(VmError::Raw("parameter"))));
+    assert!(bad_host.calls.is_empty());
 }

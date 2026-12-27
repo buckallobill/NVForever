@@ -5,6 +5,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
+autotests = false
+
+[[test]]
+name = "main"
+path = "tests/main.rs"
 
 # Direct compiler/asset APIs keep focused shader tests independent of Bevy's
 # graphics/runtime umbrella. All versions already occur in engine/Cargo.lock.
@@ -20,43 +25,3 @@ naga = { version = "=30.0.1", features = ["wgsl-in", "spv-out", "hlsl-out", "msl
 # pbr_hooks.rs: the vendored pbr_functions.wesl's run-wide hooks resolved alone (conditional
 # translation with the other flags kept), as Bevy's shader cache composes it.
 wesl = { version = "=0.6.0", features = ["naga-ext"] }
-
-[[test]]
-name = "depth_invariance"
-path = "tests/depth_invariance.rs"
-
-[[test]]
-name = "pbr_hooks"
-path = "tests/pbr_hooks.rs"
-
-[[test]]
-name = "ambient_occlusion_lighting"
-path = "tests/ambient_occlusion_lighting.rs"
-
-[[test]]
-name = "physical_pbr"
-path = "tests/physical_pbr.rs"
-
-[[test]]
-name = "reflection_gate"
-path = "tests/reflection_gate.rs"
-
-[[test]]
-name = "sky"
-path = "tests/sky.rs"
-
-[[test]]
-name = "rt_spike"
-path = "tests/rt_spike.rs"
-
-[[test]]
-name = "rt_shadows_hook"
-path = "tests/rt_shadows_hook.rs"
-
-[[test]]
-name = "rtgi_sky"
-path = "tests/rtgi_sky.rs"
-
-[[test]]
-name = "surface_buffer"
-path = "tests/surface_buffer.rs"

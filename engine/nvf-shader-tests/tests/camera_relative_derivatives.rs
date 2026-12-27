@@ -21,7 +21,7 @@
 //! mesh_blend_shader_tests.rs, which has the blend's own bindings; the skin curvature's
 //! fallback needs a mesh without `VERTEX_UVS_B`, which this harness always gives.
 
-mod support;
+use crate::support;
 use support::{Compiled, Compiler};
 
 const NIF: &str = "nvf_assets/nif_material.wesl";

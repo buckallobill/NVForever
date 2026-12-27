@@ -29,7 +29,7 @@ use bevy::render::render_resource::{
     AddressMode, BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries,
     CachedComputePipelineId, ComputePassDescriptor, ComputePipelineDescriptor, Extent3d,
     FilterMode, PipelineCache, Sampler, SamplerBindingType, SamplerDescriptor, ShaderStages,
-    ShaderType, StorageTextureAccess, TextureDescriptor, TextureDimension, TextureFormat,
+    StorageTextureAccess, TextureDescriptor, TextureDimension, TextureFormat,
     TextureSampleType, TextureUsages, TextureView, TextureViewDescriptor, UniformBuffer,
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue};
@@ -71,47 +71,7 @@ pub fn shader_in_place() -> bool {
     PATCH_STATE.load(Ordering::Relaxed) == PATCH_IN_PLACE
 }
 
-/// Uniform uploaded for both the compute pass (`physical_aerial_lut.wesl`) and fragment/cloud
-/// readers (`physical_aerial.wesl`, `medium_trace.wesl`). Layout: 304 bytes (std140). Filled from
-/// the air's description ([`medium::PhysicalAir::uniform`]).
-#[derive(Clone, Copy, Debug, Default, ShaderType)]
-pub struct PhysicalAerialUniform {
-    pub world_from_clip: Mat4,
-    pub unjittered_clip_from_world: Mat4,
-    pub sun_dir: Vec4,
-    /// x: the march's farthest distance (game units); y: km per game unit
-    /// ([`effective_km_per_unit`]); z: physical weight [0, 1]; w: weather fog alpha. The LUT
-    /// shader uses y both for each step's optical length and for the sampled position along the
-    /// ray (`mid_km`, hence the altitude and density profile), holding y at least `1e-7`.
-    pub params: Vec4,
-    pub weather_fog: Vec4,
-    pub weather_range: Vec4,
-    /// x: overcast [0, 1], y: rain/precip [0, 1], z: mist extinction (km^-1), w: mist scale height (km).
-    pub mist: Vec4,
-    /// A visual preset's sky terms (`tone_presets.rs`): x its lighting `sky` multiplier for the
-    /// time of day outdoors, y its atmosphere `sky_saturation` (both 1 unchanged); z the twilight
-    /// gate's lower edge for the half of the day (sky.rs `SkyState::twilight_gate_low`, #8403;
-    /// not a preset term, carried in a spare component); w unused. The LUT shader grades the
-    /// air's light by x and y as sky.rs grades the fog colour it replaces
-    /// (`apply_sky_color_preset`); the transmittance is left as it is.
-    pub preset: Vec4,
-    // The air's description (physical_aerial/medium.rs `PhysicalAir`, #6469), appended so the
-    // fields above keep their offsets (distant_lights.wesl reads them).
-    /// rgb: the clouds' haze colour (cloud_archetypes.rs `archetype_sky_horizon`, before the
-    /// preset's grade), w: the sunbeams' Henyey-Greenstein g.
-    pub air_haze: Vec4,
-    /// The aerial table's Mie terms: x scattering per km, y extinction per km, z the
-    /// Cornette-Shanks g, w the direct sun's share.
-    pub air_mie: Vec4,
-    /// The sunbeams below the cloud deck: x extinction per game unit, y scale height (game
-    /// units), z optical depth cap, w phase cap.
-    pub air_beam: Vec4,
-    /// rgb: the beams' light when w is 1; w 0: the clouds' own sun colour (`vc_arch.sun_color`).
-    pub air_sun: Vec4,
-    /// The aerial table's far air floor: x 1 gathers the low air along a rising ray, 0 takes the
-    /// end's height alone (the floor before it, `NVF_PLAY_DEBUG_LOW_AIR=0`); y, z, w unused.
-    pub air_floor: Vec4,
-}
+pub use nvf_shader_types::PhysicalAerialUniform;
 
 /// The main world's side of the LUT: `active` outdoors under Physical lighting with the
 /// atmosphere LUT and the camera's atmospheric fog (cloud_archetypes.rs `CloudMarch` reads it:
@@ -598,7 +558,7 @@ mod tests {
     /// fields appended for the air's description (#6469) land at the same offsets everywhere.
     #[test]
     fn the_wesl_copies_list_the_uniforms_fields_in_order() {
-        let rust = struct_fields(include_str!("physical_aerial.rs"), "pub struct PhysicalAerialUniform {");
+        let rust = struct_fields(include_str!("../../nvf-shader-types/src/lib.rs"), "pub struct PhysicalAerialUniform {");
         assert_eq!(rust.len(), 13, "{rust:?}");
         assert_eq!(rust[8..], ["air_haze", "air_mie", "air_beam", "air_sun", "air_floor"], "appended at the end");
         for (name, text, header) in [

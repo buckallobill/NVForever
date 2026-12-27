@@ -24,31 +24,35 @@ pub(super) struct State {
     pub(super) events_v03_mask: u32,
     pub(super) events_v031_mask: u32,
     pub(super) events_v04_mask: u32,
+    /// `coop-revive-v04.subscribe` (`crate::phase2c::CoopReviveEvent::bit`).
+    pub(super) coop_revive_mask: u32,
     pub(super) pre_damage_subscribed: bool,
     pub(super) hooks: u8,
     schema: ConfigSchema,
     values: BTreeMap<String, ConfigValue>,
+    /// The chosen language and the package's words in it (`lang-v04`).
+    pub(super) language: String,
+    pub(super) words: BTreeMap<String, String>,
 }
 
 impl State {
     pub(super) fn visual_config(&self) -> Self {
         Self {
             values: self.values.clone(),
+            language: self.language.clone(),
+            words: self.words.clone(),
             ..Self::default()
         }
     }
 
-    pub(super) fn from_package(package: &Package, ini: &str) -> anyhow::Result<Self> {
+    pub(super) fn from_package(package: &Package, ini: &str, language: &str) -> anyhow::Result<Self> {
+        let lang = Self { language: language.to_owned(), words: package.lang_words(language), ..Self::default() };
         if !package.manifest.permissions.contains("config") {
-            return Ok(Self::default());
+            return Ok(lang);
         }
         let schema = package.config_schema()?;
         let values = schema.values(&package.manifest.id, ini);
-        Ok(Self {
-            schema,
-            values,
-            ..Self::default()
-        })
+        Ok(Self { schema, values, ..lang })
     }
 }
 
@@ -264,7 +268,7 @@ impl Host {
             &package.manifest,
             source.borrow(),
             None,
-            State::from_package(package, &ini)?,
+            State::from_package(package, &ini, &self.language)?,
             false,
             |engine| super::TICKERS.acquire(engine),
         )?;
@@ -286,7 +290,7 @@ impl Host {
             &package.manifest,
             source.borrow(),
             Some(game),
-            State::from_package(package, &ini)?,
+            State::from_package(package, &ini, &self.language)?,
             false,
             |engine| super::TICKERS.acquire(engine),
         )?;

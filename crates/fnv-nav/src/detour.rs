@@ -97,7 +97,7 @@ impl NavGraph {
             if !mesh.enabled {
                 out.navmeshes.push(mesh.form_id);
             }
-            out.large += usize::from(p.large && tri.has(tri_flags::NO_LARGE_CREATURES));
+            out.large += usize::from(p.large && self.closed_to_large(t));
             out.water += usize::from(tri.has(tri_flags::WATER) && (!p.water || p.water_cost > 1.0));
             out.steep += usize::from(p.max_slope_deg.is_some_and(|m| self.up[t as usize] < m.to_radians().cos() - 1e-4));
             let c = self.centre(t);

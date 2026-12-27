@@ -65,6 +65,8 @@ pub(crate) static CALLS: ExtenderCalls = ExtenderCalls {
     pp_put_session: |g, session| g.pp_put_session(session),
     run_pp_loops: |g| g.run_pp_loops(),
     showoff_on_weapon_unholster: |g, actor| g.showoff_on_weapon_unholster(actor),
+    showoff_on_weapon_holster: |g, actor| g.showoff_on_weapon_holster(actor),
+    showoff_projectile_destroy: |g, projectile| g.showoff_projectile_destroy(projectile),
     showoff_on_fire_weapon: |g, actor, weapon, dedup| g.showoff_on_fire_weapon(actor, weapon, dedup),
     showoff_on_display_objective: |g, quest, index| g.showoff_on_display_objective(quest, index),
     showoff_on_complete_objective: |g, quest, index| g.showoff_on_complete_objective(quest, index),

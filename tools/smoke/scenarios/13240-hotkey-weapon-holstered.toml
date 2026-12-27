@@ -3,7 +3,7 @@ name = "hotkey-weapon-holstered"
 source = "#1106 (the owner 2026-10-31): a weapon from a hotkey with nothing drawn is equipped holstered and Ready Item draws it; #5297 (the owner, 2026-12-13): a swap from a drawn weapon puts it away and draws the new one, no Ready Item needed"
 note = "Written 2026-10-31 by the hotkey-equip-only session; the swap's draw since #5297 (2026-12-13). As weapon-wheel's setup: the revolver in slot 1, the rifle in slot 3. Real keys (NVF_PLAY_TEST_KEYS): 1 at 18 s with nothing drawn (the revolver comes in holstered), R at 20 s draws it, 3 at 23 s swaps to the rifle (the revolver is put away, and only once its holster clip has run is the rifle equipped, the #1258 review, and then drawn, as the revolver was). Until #5297 the rifle came in holstered and R at 26 s drew it; that press is gone (with the rifle out it would reload)"
 areas = ["hotkeys"]
-paths = ["engine/nvf-play/src/weapon_wheel.rs", "engine/nvf-play/src/hotkeys.rs", "engine/nvf-play/src/control.rs"]
+paths = ["engine/nvf-play/src/weapon_wheel.rs", "engine/nvf-play/src/hotkeys.rs", "engine/nvf-play/src/control.rs", "engine/nvf-base/src/locks.rs"]
 env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_GIVE = "0008F216:1,0008ED02:24,0007EA24:1,00004240:40", NVF_PLAY_TEST_HOTKEYS = "16:assign:1:WeapNV357Revolver,16.1:assign:3:WeapNVVarmintRifle", NVF_PLAY_TEST_KEYS = "18:1,20:r,23:3" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--hour", "14", "--no-voice", "--no-messages"]
 run_seconds = 40

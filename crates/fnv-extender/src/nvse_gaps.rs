@@ -1786,6 +1786,9 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             }
             if !text.trim().is_empty() {
                 g.count_corner_message();
+                // ShowOff's and ITR's handlers hear it too, at once [observed: o48a, o49e,
+                // #9310]; no sound is passed [observed: o49e, MessageExAlt 5 "alt probe"].
+                g.notify_corner_message(&text, icon.as_deref().unwrap_or(""), f64::from(seconds));
             }
             g.emit(fnv_game::trace::EventKind::NoteShown { text, icon, seconds });
             zero

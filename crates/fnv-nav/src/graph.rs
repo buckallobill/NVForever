@@ -251,9 +251,14 @@ pub struct NavGraph {
     /// A number no other obstacle state of this process had, taken anew at every change
     /// of `obstacles` ([`NavGraph::obstacles_stamp`]); 0 while none was learnt.
     pub(crate) obstacles_stamp: u64,
+    /// The references of `obstacles` as placed, for [`NavGraph::fit_obstacles`].
+    pub(crate) obstacles_placed: HashMap<u32, crate::obstacles::Obstacle>,
     /// How many enabled obstacles cut each triangle; empty when none does. A cut
     /// triangle takes no part in paths ([`NavGraph::usable`]).
     pub cut: Vec<u16>,
+    /// The triangles under a high solid part of an enabled obstacle, closed to large
+    /// creatures ([`crate::obstacles::ObstacleCut::overhead`]).
+    pub(crate) cut_overhead: std::collections::HashSet<u32>,
     /// Triangle indices in global order per space, built with the area labels [design].
     pub(crate) area_triangles: HashMap<Space, Vec<u32>>,
     /// Retired area IDs available for reuse during space-scoped rebuilds [design].
@@ -922,6 +927,12 @@ impl NavGraph {
         !tri.has(tri_flags::DELETED) && self.meshes[tri.mesh as usize].enabled && self.cut.get(t as usize).is_none_or(|&c| c == 0)
     }
 
+    /// Whether triangle `t` is closed to large creatures: flagged "No Large Creatures", or
+    /// under a high part of an enabled obstacle [design, #9535].
+    pub fn closed_to_large(&self, t: u32) -> bool {
+        self.tris[t as usize].has(tri_flags::NO_LARGE_CREATURES) || self.cut_overhead.contains(&t)
+    }
+
     /// Enable or disable a navmesh (`EnableNavMesh` / `DisableNavmesh`). Returns false
     /// when it is not in the graph.
     pub fn set_enabled(&mut self, navmesh: u32, enabled: bool) -> bool {
@@ -1308,7 +1319,7 @@ mod area_tests {
                 200 => Some((100, [210.0, 10.0, 0.0], 0.0, outside)),
                 _ => None,
             });
-            g.obstacles.insert(300, ObstacleCut { tris: vec![1], enabled: false, placed_enabled: false, cover: 0.0, spread: 0.0 });
+            g.obstacles.insert(300, ObstacleCut { tris: vec![1], overhead: Vec::new(), enabled: false, placed_enabled: false, cover: 0.0, spread: 0.0 });
             g
         };
         let (mut partial, mut full) = (build(), build());

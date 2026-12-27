@@ -18,7 +18,7 @@
 //!   computes, with its kind (solid, or foliage for grass and trees), before the NIF reflection
 //!   writer, which passes the kind through; never for a first-person shape.
 
-mod support;
+use crate::support;
 use support::{Compiled, Compiler};
 
 const DEF: &str = "NVF_SURFACE_BUFFER";

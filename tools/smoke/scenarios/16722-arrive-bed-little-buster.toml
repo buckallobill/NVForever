@@ -1,0 +1,14 @@
+[[scenario]]
+name = "arrive-bed-little-buster"
+source = "#9238 (player report): Little Buster asleep on bare ground beside his bed at Camp McCarran. An actor drawn where it stood and put on its bed by the same loading screen's arrival was drawn as far off the bed as it had been moved, fixed by #9834 (docs/spec-notes/furniture.md §7)"
+note = "In by the gate 0x001287F5 at about 07:28, inside his sleep package (0-8). One read thread and no read-ahead, so that he is drawn before the last cells are in and is moved while drawn, as in the report. On 0.10.2 the log had the report's line, `is back on 000FCE5D ... 323 units away`, and the bed was empty (2026-12-26). The drawn root is what `actor feet` logs; the seat is at (3633, -19693)"
+areas = ["furniture", "residents", "loading"]
+paths = ["engine/nvforever/src/furniture.rs", "engine/nvforever/src/residents.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_READ_THREADS = "1", NVF_PLAY_TEST_NO_READ_AHEAD = "1", NVF_PLAY_TEST_SCRIPT = "10:activate:0x001287F5", NVF_PLAY_TEST_GOTO = "26:3560:-19600:10070", NVF_PLAY_TEST_LOOK = "27:140:-31", NVF_PLAY_TEST_SHOTS = "28:arrive_bed_little_buster.png", NVF_TEST_ACTOR_FEET = "30:400" }
+args = ["--world", "WastelandNV", "--pos=-19472,75750,4400", "--play", "--npc-packages", "all", "--hour", "7.4", "--no-voice", "--no-messages"]
+run_seconds = 44
+order = [[
+  { re = "LittleBusterRef: put at its package.s place on arrival .*, seated on LittleBusterBedRef", label = "put on his bed behind the loading screen" },
+  { text = "furniture: 00127ECB is back on 000FCE5D", label = "at once, no walk up" },
+  { re = 'actor feet: 00127ECB 1ELittleBuster at \(363[2-4], -1969[2-4], 100(68|69)\.\d\)', label = "drawn on the bed" },
+]]

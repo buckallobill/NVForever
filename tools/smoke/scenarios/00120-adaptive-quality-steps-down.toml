@@ -3,7 +3,7 @@ name = "adaptive-quality-steps-down"
 source = "[design] engine/nvforever/src/quality_governor.rs, docs/settings-reference.md (Display › Frame Rate, Adaptive quality): with the test aids NVF_PLAY_TEST_ADAPTIVE_QUALITY=aggressive (the governor runs whatever the row says) and NVF_PLAY_TEST_ADAPTIVE_QUALITY_TARGET=1000 (a 1 ms target no frame meets, frames counted while the window is not in front), the first reading after play settles (3 s, then a 2 s window of at least 30 frames) is heavy load, so the governor takes both steps at once: sun shadows Performance (the mode switched live, its log line), clouds and upscaling mode two lower, without a rendering error; under that target no step is undone"
 note = "A window counts only frames in play with no cells loading or unloading around the player, so a run that keeps streaming cells reads late or never"
 areas = ["renderer", "graphics", "settings"]
-paths = ["engine/nvforever/src/quality_governor.rs", "engine/nvforever/src/mobile_performance_policy.rs", "engine/nvforever/src/shadow_rate.rs", "engine/nvforever/src/volumetric_clouds.rs", "engine/nvforever/src/upscaler.rs"]
+paths = ["engine/nvf-shader-types/src/lib.rs", "engine/nvforever/src/quality_governor.rs", "engine/nvforever/src/mobile_performance_policy.rs", "engine/nvforever/src/shadow_rate.rs", "engine/nvforever/src/volumetric_clouds.rs", "engine/nvforever/src/upscaler.rs"]
 env = { NVF_PLAY_TEST_ADAPTIVE_QUALITY = "aggressive", NVF_PLAY_TEST_ADAPTIVE_QUALITY_TARGET = "1000", NVF_PLAY_TEST_GOD = "1" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--sun-shadows=quality", "--fsr", "quality"]
 run_seconds = 40

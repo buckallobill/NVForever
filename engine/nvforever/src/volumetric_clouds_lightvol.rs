@@ -846,20 +846,7 @@ fn lv_start(i: usize, set: usize, u: &CloudVolumeUniform, (cam, field): (Vec3, D
 /// whole)].
 pub const LVR_ARRIVAL_SECS: f32 = 1.0;
 
-/// light_volume_reader.wesl `LightVolumeWindow`, field for field.
-#[derive(Clone, Copy, Debug, Default, PartialEq, bevy::render::render_resource::ShaderType)]
-pub struct LightVolumeWindow {
-    /// Per level: xy the camera's position in nodes from the front's lowest node, z the spacing
-    /// across, w the spacing up (units).
-    pub near: Vec4,
-    pub far: Vec4,
-    /// x, y: nodes across (near, far); z, w: layers.
-    pub size: Vec4,
-    /// xyz: the camera (world); w: the bend's radius.
-    pub cam: Vec4,
-    /// x: the slab floor (Bevy y), y: the guard band (cells), z, w: the levels' presence (0..1).
-    pub floor: Vec4,
-}
+pub use nvf_shader_types::LightVolumeWindow;
 
 /// One level as the reader sees it this frame: the set to bind, its window vector (the trace's
 /// `lv_near`/`lv_far` for that front: the camera's position in nodes from its corner, across, up),
@@ -1055,7 +1042,7 @@ pub(crate) mod gpu {
     use bevy::render::render_resource::binding_types::{sampler, texture_2d_array, texture_3d, uniform_buffer};
     use bevy::render::render_resource::{
         BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BufferId, CachedRenderPipelineId, ColorTargetState, ColorWrites, DynamicUniformBuffer, Extent3d, FragmentState,
-        LoadOp, Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor, Sampler, SamplerBindingType, SamplerId, ShaderStages, ShaderType,
+        LoadOp, Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor, Sampler, SamplerBindingType, SamplerId, ShaderStages,
         StoreOp, Texture, TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureView, TextureViewDescriptor, TextureViewDimension, TextureViewId, UniformBuffer,
     };
     use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue};
@@ -1068,13 +1055,7 @@ pub(crate) mod gpu {
     /// The trace's shader def for its light-volume variant.
     pub const LV_DEF: &str = "LIGHT_VOLUME";
 
-    /// volumetric_clouds_lightvol.wesl `LvSlice`: the same field.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
-    pub struct LvSliceUniform {
-        /// x: the level (0 near, 1 far), y: the layer written, z: the footprint (units), w: 1 to
-        /// take the far level beyond the window (when the sweep's snapshot has a far set, `lv.z`).
-        pub slot: Vec4,
-    }
+    pub use nvf_shader_types::LvSliceUniform;
 
     /// One set of a level: its texture and views: one attachment view and one sampled one-layer
     /// array view per layer, and the whole array for the readers.

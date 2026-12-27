@@ -431,8 +431,18 @@ interface forms {
 }
 ```
 
+API 0.4 adds `forms-v04` (`game.read`) with one call, `apparel(form)`, for an ARMO form
+[design, #10036]: DT, DR, body slots, full condition, and the actor values that its Apparel
+enchantment holds changed while the piece is worn. It answers with the figures the game
+uses now, script changes of this session included. A bonus is an effect that the engine
+applies as a modifier for as long as it lasts (`Game::apparel_bonuses`, the rule of
+`Game::sync_worn`; aid-items.md §2): a Recover effect, negative when it is Detrimental. An
+effect with conditions is marked `conditional`, and one that restores, damages or runs a
+script is left out.
+
 Writing to base forms (weapon damage and the like) waits for the extender form family
-(extender-compat §7 Phase 3), and is exposed through `script.call` until then.
+(extender-compat §7 Phase 3). `script.call` does not reach the extenders' own setters for
+them (§8.5), leveled lists excepted.
 
 ### 8.4 `refs`, `actors`, `inventory`, `quests`, `globals`
 
@@ -529,9 +539,28 @@ interface script {
 }
 ```
 
-`script.call` gives a code mod the whole function library at once: vanilla, the
-extenders as they are built, and other code mods' functions. The typed interfaces above
-are the fast and convenient path for the common verbs. `call` is the complete one.
+`script.call` reaches vanilla's gameplay functions, other code mods' functions and the
+extender functions listed here. It does not reach the rest of the extender library
+(xNVSE, JIP LN, JohnnyGuitar), which a plugin's scripts can call: a name outside the list
+answers `not-found`, "unknown gameplay function". The typed interfaces above are the fast
+and convenient path for the common verbs.
+
+Extender functions that `script.call` reaches [design; the test
+`script_call_reaches_the_extender_functions_that_the_design_lists` holds this table to
+the code]:
+
+<!-- script-call-extenders: begin -->
+| Family | Functions |
+| --- | --- |
+| Pip-Boy | `TogglePipBoy` |
+| Actor queries | `GetPlayerGrabbedRef`, `GetPackageTarget`, `RemoveMerchantContainer` |
+| Faction reactions | `GetFactionReaction`, `ModFactionReaction` |
+| References | `GetFirstRef`, `GetFirstRefInCell`, `GetNextRef`, `GetNumRefs`, `GetNumRefsInCell`, `GetRefs`, `GetRefsInCell`, `GetParentWorldspace`, `IsPersistent`, `GetOwner` |
+| Leveled lists | `AddNPCToLeveledList`, `AddCreatureToLeveledList`, `GetNumLevItems`, `GetNthLevItem`, `GetNthLevItemCount`, `GetNthLevItemLevel`, `GetLevItemIndexByLevel`, `GetLevItemIndexByForm`, `LeveledListHasFormDeep`, `GetChanceNone`, `SetChanceNone`, `SetChanceNoneGlobal`, `GetLeveledListFlags`, `SetLeveledListFlags`, `LeveledListAddForm`, `LeveledListRemoveForm`, `RemoveFormFromLeveledList`, `LeveledListReplaceForm`, `LeveledListClear`, `RemoveNthLevItem`, `SetNthLevItem`, `SetNthLevItemCount`, `SetNthLevItemLevel` |
+<!-- script-call-extenders: end -->
+
+The gate is `Game::invoke_gameplay_extender`: the unrestricted dispatcher also has disk
+and script-loading commands. Which more to let through is an open question (#10036).
 
 ### 8.6 `events`
 

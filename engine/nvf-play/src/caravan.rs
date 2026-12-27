@@ -48,6 +48,7 @@
 pub mod guide;
 pub mod screen;
 
+use crate::sim::RefNames as _;
 use fnv_util::words::{tr, trf};
 use crate::lockpick::Help;
 use crate::pause::{AidTime, Paused};

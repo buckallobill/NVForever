@@ -1194,6 +1194,27 @@ impl PhysWorld {
         body.colliders().iter().filter_map(|&h| self.w.colliders.get(h)).map(|co| co.compute_aabb()).map(|a| (a.mins, a.maxs)).reduce(|x, y| (x.0.min(y.0), x.1.max(y.1)))
     }
 
+    /// Throw a ragdoll that fell already: every body gets `velocity` (game units per second),
+    /// as [`RagdollStart::velocity`] gives a fresh one. Returns false without an actor's
+    /// fallen ragdoll.
+    pub fn launch_ragdoll(&mut self, form_id: u32, velocity: [f32; 3]) -> bool {
+        if self.ragdolls.get(&form_id).is_none_or(|r| r.object || r.living) {
+            return false;
+        }
+        self.rouse_ragdoll(form_id);
+        self.unsettle_ragdoll(form_id);
+        let Some(r) = self.ragdolls.get(&form_id) else { return false };
+        let velocity = vec3(velocity) * self.k;
+        let mut launched = false;
+        for &h in r.bodies.iter().flatten() {
+            if let Some(body) = self.w.bodies.get_mut(h) {
+                body.set_linvel(velocity, true);
+                launched = true;
+            }
+        }
+        launched
+    }
+
     /// Change the velocity of the ragdoll body nearest to `at` by `dv` (game units per
     /// second), as a hit there does: the body's own velocity changes by `dv` whatever its
     /// mass, and it is turned as a blow at `at` turns it, by at most [`MAX_PUSH_SPIN`] (a

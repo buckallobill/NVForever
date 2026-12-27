@@ -688,6 +688,16 @@ impl ClipEnds {
     }
 }
 
+/// How far a child is raised on furniture: `size` is its height (1 a grown person's),
+/// `start` its pelvis's height above its root at the getting-on clip's start and `now` that
+/// height at this point of the clip, both at full size. The more a clip lowers the body, the
+/// higher the child's root goes, so it lies on the bed and not in it [hypothesis: fitted to
+/// one clip at 0.8, docs/spec-notes/furniture.md §4, #10014; it also gives the 4.3 units
+/// measured for a child of 0.85 on a couch, #8727].
+pub fn child_lift(size: f32, start: f32, now: f32) -> f32 {
+    (1.0 - size) * (start - now)
+}
+
 /// The frames an actor's root takes while using furniture [observed in the clips,
 /// furniture.md §4: a getting-on clip carries the body from the entry point onto the
 /// furniture in the `Bip01` track and turns it in `Bip01 NonAccum`; the loop played on
@@ -1333,6 +1343,17 @@ mod tests {
         // The type bits are not markers.
         assert!(!bed.marker_enabled(31) && !chair_r.marker_enabled(30));
         assert!(f(None).marker_enabled(5) && !f(None).sit());
+    }
+
+    /// Made-up heights: a child's root goes up by its missing share of what the clip lowers
+    /// the body by, a grown person's does not (#10014, #8727).
+    #[test]
+    fn a_child_is_raised_as_the_clip_lowers_the_body() {
+        let lift = |size, now| child_lift(size, 60.0, now);
+        assert_eq!(lift(0.75, 60.0), 0.0, "standing, at the clip's start");
+        assert_eq!(lift(0.75, 20.0), 10.0);
+        assert_eq!(lift(0.5, 20.0), 20.0);
+        assert_eq!(lift(1.0, 20.0), 0.0, "grown");
     }
 
     #[test]

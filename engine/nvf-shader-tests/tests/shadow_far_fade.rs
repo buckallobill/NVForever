@@ -4,7 +4,7 @@
 //! `fetch_directional_shadow` tests the light's far-fade flag bit (bit 6) and fades towards
 //! unshadowed with the overlap share past the last cascade's far bound.
 
-mod support;
+use crate::support;
 use support::Compiler;
 
 /// The composed WGSL of `fetch_directional_shadow` (its name carries WESL's module prefix),

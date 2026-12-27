@@ -134,6 +134,20 @@ class Notes(unittest.TestCase):
             f"- Release v0.9.2 ([ddddddddd](https://github.com/{REPO}/commit/{'d' * 40}))",
         ])
 
+    def test_a_merge_shows_the_pull_requests_title_not_the_mergers_note(self):
+        log = [(A, "Merge pull request #12 from someone/branch", "Reviewed; merged on the owner's word.\n\nSigned-off-by: x"),
+               (B, "Merge pull request #13 from someone/other", "The note of 13")]
+        self.assertEqual(nightly.merged_numbers(log + self.LOG), [12, 13, 7281])
+        self.assertEqual(nightly.change_lines(log, REPO, {12: "The door opens again"}), [
+            f"- The door opens again ([#12](https://github.com/{REPO}/pull/12))",
+            f"- The note of 13 ([#13](https://github.com/{REPO}/pull/13))",
+        ])
+
+    def test_titles_query_asks_for_each_number(self):
+        q = nightly.titles_query("o/n", [12, 13])
+        self.assertIn('repository(owner: "o", name: "n")', q)
+        self.assertIn("p12: pullRequest(number: 12) { title } p13: pullRequest(number: 13) { title }", q)
+
     def test_body_has_both_sections_and_the_marker(self):
         text = nightly.notes_text(A, REPO, ["- one"], "v0.9.2", ["- one", "- two"])
         self.assertIn("These are not release notes", text)

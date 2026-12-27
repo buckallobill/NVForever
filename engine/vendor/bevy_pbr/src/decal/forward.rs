@@ -98,6 +98,10 @@ pub struct ForwardDecalMaterialExt {
     /// it. `None`: `depth_fade_factor`, as upstream (both sides alike). A body lying over a
     /// ground decal stands in front of its plane, so a small value keeps the decal off it.
     pub front_fade_factor: Option<f32>,
+    /// NVForever decal cut: leave the decal off a surface turned about 75 degrees or more from
+    /// its plane (fading from 60), so a mark near an edge does not run down the side past it.
+    /// `false`: as upstream, any surface within the depth shows it.
+    pub facing_limit: bool,
     /// Include this decal in the scene color behind refractive surfaces.
     pub before_transmission: bool,
 }
@@ -107,6 +111,8 @@ pub struct ForwardDecalMaterialExtUniform {
     pub inv_depth_fade_factor: f32,
     /// NVForever decal front fade ([`ForwardDecalMaterialExt::front_fade_factor`]).
     pub inv_front_fade_factor: f32,
+    /// NVForever decal cut ([`ForwardDecalMaterialExt::facing_limit`]): 1 or 0.
+    pub facing_limit: f32,
 }
 
 impl AsBindGroupShaderType<ForwardDecalMaterialExtUniform> for ForwardDecalMaterialExt {
@@ -121,6 +127,7 @@ impl AsBindGroupShaderType<ForwardDecalMaterialExtUniform> for ForwardDecalMater
                     .front_fade_factor
                     .unwrap_or(self.depth_fade_factor)
                     .max(0.001),
+            facing_limit: f32::from(self.facing_limit),
         }
     }
 }
@@ -192,6 +199,7 @@ impl Default for ForwardDecalMaterialExt {
         Self {
             depth_fade_factor: 8.0,
             front_fade_factor: None,
+            facing_limit: false,
             before_transmission: false,
         }
     }

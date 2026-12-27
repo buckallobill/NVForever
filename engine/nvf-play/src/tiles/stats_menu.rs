@@ -2489,8 +2489,9 @@ pub(crate) fn feed(
     let pad_menu = crate::pad::MenuAt { code: Some(fnv_game::game::menus::STATS), tab: pad_tab };
     let physical = frame_keys(&mut input, &devices, game, pad_menu);
     let hardcore = game.hardcore();
-    let report = fnv_game::ui_input::step(game, &[menu], &input, &fnv_ui::input::no_measure);
+    let mut report = fnv_game::ui_input::step(game, &[menu], &input, &fnv_ui::input::no_measure);
     let ui = &game.ui_tree;
+    list::press_beside_marker(ui, &[menu], &input, &mut report);
     // What is under the pointer itself, whatever a key moved the highlight to; looked for again
     // only when the pointer moved or the step's own look changed something.
     let pointer_moved = at != state.last_at;
@@ -2527,7 +2528,7 @@ pub(crate) fn feed(
     let in_sight = tiles.written.geometry.as_ref().map_or(0..usize::MAX, |g| g.top..g.top + g.visible);
     let under_row = row_to_hover(under_row, &in_sight);
     // Only a real change touches the view, which the page's other readers watch.
-    match if mobile.control { None } else { follow_hover(&mut state.acted, under_row, settled) } {
+    match if mobile.control || state.drag.is_some() { None } else { follow_hover(&mut state.acted, under_row, settled) } {
         Some(HoverAct::Select(i)) => {
             view.select(tab, i);
             view.highlight = true;

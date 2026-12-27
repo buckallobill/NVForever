@@ -132,10 +132,6 @@ pub struct ItrState {
     pub tile_tex_gen: u64,
     /// SetWeaponEmissiveColor's red, green, blue and multiplier while it holds.
     pub emissive: Option<[f64; 4]>,
-    /// The corner messages queued since the last frame for `ITR:OnCornerMessage`'s
-    /// handlers: (text, icon path, seconds); filled only while one listens
-    /// (`Game::notify_corner_message`, `Game::corner_handlers_run`).
-    pub corner_pending: Vec<(String, String, f64)>,
 }
 
 impl Game<'_> {

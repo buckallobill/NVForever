@@ -186,17 +186,19 @@ screen's height):
   "You don't have enough caps."]. A sale beyond the merchant's caps goes through at the
   caps it holds, and the figure shows that amount [observed 2026-11-06: section 9].
 - **Quest items** cannot be sold [documented: GECK wiki Category:Items]; the player's are
-  not listed [hypothesis]. A merchant's are listed and bought like its other goods
-  [hypothesis, #10010: a line's result script puts `VNovacSouvenirKeyMisc` 0x00090B7F, a
-  MISC with the Quest Item flag whose OnAdd turns it into a key, in Cliff Briscoe's
-  merchant container, which would do nothing if barter hid it, and that container holds
-  another quest item, `VMS01RocketSouvenir` 0x0008E665, from the start [observed: the
-  maintainer's scan of the base game's merchant containers, #10095]; observed for a
-  merchant's owned loose items, §5.1; observer check 10010-quest-item-in-a-merchants-stock]. A bought item's OnAdd runs
-  with the menu open, and what it gives and takes shows in the lists at once [design].
-- **Keys (`KEYM`)** are not listed on either side of the barter menu (#3432)
-  [hypothesis: issue #3432 reports that keys do not appear in barter in the original
-  engine; not yet captured with a parity probe. Excluded from both player and merchant
+  not listed [observed in the original: job `p69c_quest_item_bought_10010`, a MISC with
+  the Quest Item flag beside an ordinary ashtray that was listed]. A merchant's are listed
+  and bought like its other goods, by name under Misc and in the list of everything
+  [observed in the original: jobs `p69a` to `p69c`, #10010: `VNovacSouvenirKeyMisc`
+  0x00090B7F, a MISC with the Quest Item flag whose OnAdd turns it into a key, in Cliff
+  Briscoe's merchant container; at a price above the item's own value]. Nothing moves until Accept.
+  A bought item's OnAdd runs with the menu open, and what it gives and takes shows in the
+  lists at once [observed: same job; within two frames of Accept the MISC was in neither
+  inventory, the player had the key 0x00090B7E, and neither was in the player's list].
+- **Keys (`KEYM`)** are not listed on either side of the barter menu (#3432) [observed in
+  the original for a merchant's stock under Misc: job `p69d_key_in_stock_10010`, the key
+  0x00090B7E in Cliff Briscoe's container; hypothesis for the list of everything, which was
+  not scrolled that far, and for a key of some value (this one is worthless). Excluded from both player and merchant
   lists regardless of item value or Quest Item flag; keys remain listed in the Pip-Boy
   inventory (`Keyring` folder) and in container/pickpocket menus].
 - **What a script adds to a merchant's container** is offered though the container's cell

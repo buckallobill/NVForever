@@ -2,7 +2,7 @@
 name = "texture-streaming-door-sharp"
 source = "[design] #9020 (engine/nvforever/src/texture_streaming.rs, nvf_play::loading Loading::travels_sent): each loading screen waits for its own textures to sharpen, a door's as the start's. Out of Doc Mitchell's house into Goodsprings with texture streaming on (the door as in load-phases-goodsprings): the start's screen and then the door's each log their textures sharpened behind them"
 areas = ["graphics", "streaming", "loading"]
-paths = ["engine/nvforever/src/texture_streaming.rs", "engine/nvf-play/src/loading.rs"]
+paths = ["engine/nvforever/src/texture_streaming.rs", "engine/nvf-play/src/loading.rs", "engine/nvf-base/src/loading.rs"]
 env = { NVFOREVER_HOME = "texture-streaming-door-home", NVF_TEXTURE_STREAMING = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_FACE = "10:00103E61", NVF_PLAY_TEST_ACTIVATE = "12" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--hour", "12", "--no-voice", "--no-messages"]
 run_seconds = 20

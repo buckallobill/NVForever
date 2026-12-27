@@ -190,6 +190,23 @@ impl Forms {
         out
     }
 
+    /// [`Forms::ench`] with the effects as scripts changed them (#9747).
+    pub fn live_ench(&mut self, game: Option<&fnv_game::Game<'_>>, id: u32) -> Ench {
+        let mut e = self.ench(id);
+        if let Some(g) = game.filter(|g| g.effects_edited(FormId(id))) {
+            (e.changes, e.effects) = g.modifier_effects(FormId(id)).into_iter().map(|(i, code, amount, detrimental)| ((code, amount, detrimental), i)).unzip();
+        }
+        e
+    }
+
+    /// [`Forms::item_ench`], or the one a script gave the item (`SetObjectEffect`, #9747).
+    pub fn live_item_ench(&mut self, game: Option<&fnv_game::Game<'_>>, item: u32) -> Option<u32> {
+        match game.and_then(|g| g.object_effect_override(FormId(item))) {
+            Some(set) => set.map(|e| e.0),
+            None => self.item_ench(item),
+        }
+    }
+
     /// The hints' DOBJ entries ([`HINT_PLACES`]), read once.
     fn hint_slots(&mut self) -> [DobjSlot; 4] {
         let lo = self.lo;
@@ -385,7 +402,8 @@ pub fn snapshot(forms: &mut Forms, sim: &mut SimState, script: Option<&mut Scrip
                 continue;
             }
             let mut t = forms.text(perk.0).clone();
-            // A perk no plugin has (NVForever's co-op perks, `fnv_game::coop_perks`): its
+            // A perk no plugin has (NVForever's co-op perks, `fnv_game::coop_perks`, and
+            // the ones code mods register): its
             // words and picture from the game's data.
             if t.name.is_empty() {
                 if let Some(p) = g.data.perk(perk) {
@@ -476,13 +494,20 @@ pub fn snapshot(forms: &mut Forms, sim: &mut SimState, script: Option<&mut Scrip
             if sig == Some(*b"SPEL") && forms.text(e.source.0).name.trim().is_empty() {
                 continue;
             }
+            let edited = g.effects_edited(e.source);
             let changes: Vec<Change> = g
                 .effects
                 .iter()
                 .filter(|x| x.target == p && x.source == e.source && !x.inactive && x.worn.is_none())
                 .filter_map(|x| {
                     let (modifier, detrimental) = forms.effect(x.effect.0);
-                    let code = forms.ench_code(e.source.0, x.index)?;
+                    // Of an item whose effects a script changed, the value the game changes:
+                    // the record's entry may be another one (#9747). A save keeps the effect
+                    // that started so, not the scripts' changes.
+                    let code = match x.change.filter(|_| edited || x.scripted) {
+                        Some(c) => c.code,
+                        None => forms.ench_code(e.source.0, x.index)?,
+                    };
                     // The amount the game applied (potency included, `fnv_game::aid`).
                     let amount = x.change.map_or(x.magnitude as f64, |c| c.amount.abs());
                     (modifier && shown_change(code, amount)).then(|| Change { value: short(forms, code), amount, detrimental: fnv_game::aid::written_minus(code, detrimental) })

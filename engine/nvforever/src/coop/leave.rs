@@ -117,6 +117,13 @@ pub(super) fn wait(since: f64, now: f64, loading: bool) -> (f64, bool) {
     }
 }
 
+/// Whether a leaving guest goes on now: its autosave is written (`saved`), was waited for
+/// long enough (`late`), or will never be (`dead`: a dead player's game is not saved, and
+/// the autosave asked for is dropped).
+fn goes_on(saved: bool, late: bool, dead: bool) -> bool {
+    saved || late || dead
+}
+
 /// Whether a quit or a load of another save waits for the guest's autosave: only a guest
 /// whose own game is kept (`SoloBase`) has one to save; a host, a game that is no guest and a
 /// guest with nothing kept go as they always did. A guest on its main menu (`at_main_menu`)
@@ -186,7 +193,7 @@ pub(super) fn guest_leaves(
     (mut saves, mut done): (MessageWriter<nvf_play::save::SaveRequest>, MessageReader<nvf_play::save::SaveDone>),
     solo: Option<Res<nvf_play::save::SoloBase>>,
     (loading, mut loads, mut exit): (Option<Res<nvf_play::loading::Loading>>, ResMut<Messages<nvf_play::save::LoadRequest>>, MessageWriter<AppExit>),
-    menu: Option<Res<nvf_play::main_menu::MainMenu>>,
+    (menu, script): (Option<Res<nvf_play::main_menu::MainMenu>>, Option<Res<nvf_play::script::ScriptState>>),
 ) {
     let now = real.elapsed_secs_f64();
     let quit = to_menu.read().last().is_some();
@@ -237,11 +244,13 @@ pub(super) fn guest_leaves(
         saves.write(nvf_play::save::SaveRequest { name: String::new(), kind: fnv_save::SaveKind::Auto });
         return;
     }
-    if saved.is_none() && !late {
+    let dead = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_dead(fnv_sim::FormId::PLAYER_REF));
+    if !goes_on(saved.is_some(), late, dead) {
         return;
     }
     match &saved {
         Some(p) => info!("co-op: autosaved ({}): to the main menu", p.display()),
+        None if dead => info!("co-op: no autosave, the player is dead: going on without it"),
         None => warn!("co-op: no autosave after {SAVE_WAIT} s: to the main menu without it"),
     }
     commands.remove_resource::<nvf_play::save::LeaveSave>();
@@ -346,6 +355,14 @@ mod tests {
         // Player 2 joins from its main menu and picks a premade there (`crate::split`): the
         // load is not held as a leave (no autosave, no lobby ended), so the new run joins again.
         assert!(!waits_for_autosave(true, true, true));
+    }
+
+    #[test]
+    fn a_dead_guests_leave_does_not_wait_for_an_autosave() {
+        assert!(!goes_on(false, false, false), "the save is still coming");
+        assert!(goes_on(true, false, false));
+        assert!(goes_on(false, true, false));
+        assert!(goes_on(false, false, true), "it is never written");
     }
 
     #[test]

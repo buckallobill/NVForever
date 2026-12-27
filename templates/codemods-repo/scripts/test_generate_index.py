@@ -461,6 +461,257 @@ class GeneratorTests(unittest.TestCase):
         self.assertIn("assets/big.glb", str(caught.exception))
         self.assertFalse((self.root / "over").exists())
 
+    @staticmethod
+    def minimal_png(width=4, height=4):
+        ihdr = width.to_bytes(4, "big") + height.to_bytes(4, "big") + bytes([8, 6, 0, 0, 0])
+        return (
+            b"\x89PNG\r\n\x1a\n"
+            + b"\x00\x00\x00\x0dIHDR"
+            + ihdr
+            + b"\x00\x00\x00\x00"
+            + b"\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+
+    @staticmethod
+    def minimal_jpeg(width=4, height=4, marker=0xC0):
+        # SOI + APP0 (length 4: 2 len + 2 pad) + SOFn (length 11) + SOS + EOI
+        sof_body = bytes([8]) + height.to_bytes(2, "big") + width.to_bytes(2, "big") + bytes([1, 1, 0x11, 0])
+        sof = bytes([0xFF, marker]) + (len(sof_body) + 2).to_bytes(2, "big") + sof_body
+        return b"\xff\xd8\xff\xe0\x00\x04\x00\x00" + sof + b"\xff\xda\x00\x02\xff\xd9"
+
+    def test_no_extras_omits_codemods_extras_json(self):
+        folder = self.mod()
+        (folder / "release.toml").write_text(
+            'changelog = "Plain"\ntags = []\n[permission_reasons]\n',
+            encoding="utf-8",
+        )
+        out = self.generate("no-extras")
+        self.assertFalse((out / "codemods-extras.json").exists())
+        self.assertEqual(self.index(out)["schema_version"], 1)
+
+    def test_publishes_extras_picture_tags_and_permission_reasons(self):
+        png_data = self.minimal_png(320, 180)
+        jpg_data = self.minimal_jpeg(640, 360)
+        first = self.mod("alpha-mod", version="1.0.0+build1", permissions='"config", "ui"')
+        (first / "preview.png").write_bytes(png_data)
+        (first / "release.toml").write_text(
+            'picture = "preview.png"\n'
+            'tags = ["visual", "HUD", "Gameplay", "Story", "Tool"]\n'
+            '[permission_reasons]\n'
+            'config = "  Stores HUD offsets.  "\n'
+            'ui = "Draws the compass widget."\n',
+            encoding="utf-8",
+        )
+        second = self.mod("beta-mod", version="2.0.0", permissions='"config"')
+        (second / "cover.JPEG").write_bytes(jpg_data)
+        (second / "release.toml").write_text(
+            'picture = "cover.JPEG"\n',
+            encoding="utf-8",
+        )
+        third = self.mod("gamma-mod")
+        out = self.generate("with-extras")
+        index = self.index(out)
+        self.assertEqual(index["schema_version"], 1)
+        self.assertEqual([m["id"] for m in index["mods"]], ["alpha-mod", "beta-mod", "gamma-mod"])
+        for m in index["mods"]:
+            self.assertNotIn("picture", m)
+            self.assertNotIn("tags", m)
+            self.assertNotIn("permission_reasons", m)
+        extras = json.loads((out / "codemods-extras.json").read_text(encoding="utf-8"))
+        self.assertEqual(extras["schema_version"], 1)
+        self.assertEqual(extras["repo"], REPO)
+        self.assertEqual(sorted(extras["mods"].keys()), ["alpha-mod", "beta-mod"])
+
+        alpha = extras["mods"]["alpha-mod"]
+        self.assertEqual(alpha["tags"], ["Visuals", "Interface", "Gameplay", "Quests", "Tools"])
+        self.assertEqual(
+            alpha["permission_reasons"],
+            {"config": "Stores HUD offsets.", "ui": "Draws the compass widget."},
+        )
+        alpha_asset = "alpha-mod-1.0.0_build1.png"
+        self.assertEqual(
+            alpha["picture"],
+            {
+                "tag": "v1.0.0",
+                "url": f"https://github.com/{REPO}/releases/download/v1.0.0/{alpha_asset}",
+                "sha256": hashlib.sha256(png_data).hexdigest(),
+                "size_bytes": len(png_data),
+            },
+        )
+        self.assertEqual((out / alpha_asset).read_bytes(), png_data)
+
+        beta = extras["mods"]["beta-mod"]
+        self.assertNotIn("tags", beta)
+        self.assertNotIn("permission_reasons", beta)
+        beta_asset = "beta-mod-2.0.0.jpg"
+        self.assertEqual(beta["picture"]["url"], f"https://github.com/{REPO}/releases/download/v1.0.0/{beta_asset}")
+        self.assertEqual((out / beta_asset).read_bytes(), jpg_data)
+
+        checksums = (out / "SHA256SUMS.txt").read_text(encoding="ascii")
+        self.assertIn(f"{hashlib.sha256(png_data).hexdigest()}  {alpha_asset}\n", checksums)
+        self.assertIn(f"{hashlib.sha256(jpg_data).hexdigest()}  {beta_asset}\n", checksums)
+        # Picture sits outside assets/ so it is not duplicated in the mod ZIP.
+        with zipfile.ZipFile(out / "alpha-mod-1.0.0_build1.zip") as archive:
+            self.assertNotIn("preview.png", archive.namelist())
+        self.assertNotIn("gamma-mod", extras["mods"])
+
+    def test_rejects_bad_pictures(self):
+        folder = self.mod()
+        # Dot-prefixed filenames
+        for bad_name in (".png", "..png", ".hidden.png"):
+            (folder / bad_name).write_bytes(self.minimal_png())
+            (folder / "release.toml").write_text(f'picture = "{bad_name}"\n', encoding="utf-8")
+            self.refused("must not start with a dot")
+            (folder / bad_name).unlink()
+
+        # Unsupported extension
+        (folder / "pic.webp").write_bytes(b"RIFF\x00\x00\x00\x00WEBP")
+        (folder / "release.toml").write_text('picture = "pic.webp"\n', encoding="utf-8")
+        self.refused("PNG or JPEG")
+        (folder / "pic.webp").unlink()
+
+        # Oversized (> 512 KiB)
+        (folder / "big.png").write_bytes(self.minimal_png() + b"\x00" * (512 * 1024))
+        (folder / "release.toml").write_text('picture = "big.png"\n', encoding="utf-8")
+        self.refused("524288")
+        (folder / "big.png").unlink()
+
+        # Empty
+        (folder / "empty.png").write_bytes(b"")
+        (folder / "release.toml").write_text('picture = "empty.png"\n', encoding="utf-8")
+        self.refused("empty")
+        (folder / "empty.png").unlink()
+
+        # Wrong magic (JPEG bytes named .png and PNG bytes named .jpg)
+        (folder / "wrong.png").write_bytes(self.minimal_jpeg())
+        (folder / "release.toml").write_text('picture = "wrong.png"\n', encoding="utf-8")
+        self.refused("valid PNG")
+        (folder / "wrong.png").unlink()
+
+        (folder / "wrong.jpg").write_bytes(self.minimal_png())
+        (folder / "release.toml").write_text('picture = "wrong.jpg"\n', encoding="utf-8")
+        self.refused("valid JPEG")
+        (folder / "wrong.jpg").unlink()
+
+        # Oversized PNG IHDR dimensions (> 4096 side and > 8 MP)
+        (folder / "wide.png").write_bytes(self.minimal_png(4097, 10))
+        (folder / "release.toml").write_text('picture = "wide.png"\n', encoding="utf-8")
+        self.refused("dimensions")
+        (folder / "wide.png").write_bytes(self.minimal_png(3000, 3000))
+        self.refused("dimensions")
+        (folder / "wide.png").unlink()
+
+        # Oversized JPEG SOF dimensions, truncated JPEG, SOF-less JPEG
+        (folder / "wide.jpg").write_bytes(self.minimal_jpeg(4097, 10))
+        (folder / "release.toml").write_text('picture = "wide.jpg"\n', encoding="utf-8")
+        self.refused("dimensions")
+        (folder / "wide.jpg").write_bytes(b"\xff\xd8\xff\xe0\x00\x10\x00")
+        self.refused("truncated JPEG")
+        (folder / "wide.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+        self.refused("frame header")
+        (folder / "wide.jpg").unlink()
+
+        # Symlinked picture
+        outside = self.root / "outside.png"
+        outside.write_bytes(self.minimal_png())
+        link = folder / "link.png"
+        try:
+            link.symlink_to(outside)
+        except (OSError, NotImplementedError):
+            pass
+        else:
+            (folder / "release.toml").write_text('picture = "link.png"\n', encoding="utf-8")
+            self.refused("Symbolic link")
+            link.unlink()
+
+    def test_rejects_bad_tags(self):
+        folder = self.mod()
+        # Unknown tag prints canonical 11-tag list
+        (folder / "release.toml").write_text('tags = ["magic"]\n', encoding="utf-8")
+        self.refused("Visuals, Animation, Audio, Interface, Gameplay, Combat, Companions, Quests, World, Vehicles, Tools")
+
+        # More than 5 tags
+        (folder / "release.toml").write_text(
+            'tags = ["Visuals", "Audio", "Interface", "Gameplay", "Combat", "Tools"]\n',
+            encoding="utf-8",
+        )
+        self.refused("At most 5 tags")
+
+        # Duplicate after alias normalization names both and canonical tag
+        (folder / "release.toml").write_text('tags = ["Visuals", "visual"]\n', encoding="utf-8")
+        self.refused(r"Duplicate tag 'visual' and 'Visuals' both normalize to 'Visuals'")
+
+        # Empty / non-string tag
+        (folder / "release.toml").write_text('tags = ["   "]\n', encoding="utf-8")
+        self.refused("non-empty string")
+
+    def test_rejects_bad_permission_reasons(self):
+        folder = self.mod(permissions='"config"')
+        # Undeclared permission
+        (folder / "release.toml").write_text(
+            '[permission_reasons]\nui = "Not declared in codemod.toml"\n',
+            encoding="utf-8",
+        )
+        self.refused("undeclared permission")
+
+        # Unknown permission
+        (folder / "release.toml").write_text(
+            '[permission_reasons]\n"fake.perm" = "Bad"\n',
+            encoding="utf-8",
+        )
+        self.refused("Unknown permission")
+
+        # Over 200 chars
+        long_reason = "a" * 201
+        (folder / "release.toml").write_text(
+            f'[permission_reasons]\nconfig = "{long_reason}"\n',
+            encoding="utf-8",
+        )
+        self.refused("200 characters")
+
+        # Control character
+        (folder / "release.toml").write_text(
+            '[permission_reasons]\nconfig = "line1\\nline2"\n',
+            encoding="utf-8",
+        )
+        self.refused("control or bidi")
+
+        # Bidi override character
+        (folder / "release.toml").write_text(
+            '[permission_reasons]\nconfig = "safe \\u202e evil"\n',
+            encoding="utf-8",
+        )
+        self.refused("control or bidi")
+
+        # Whitespace-only
+        (folder / "release.toml").write_text(
+            '[permission_reasons]\nconfig = "   "\n',
+            encoding="utf-8",
+        )
+        self.refused("must not be empty")
+
+    def test_rejects_symlink_dir_or_oversized_release_toml(self):
+        folder = self.mod()
+        # Directory named release.toml
+        (folder / "release.toml").mkdir()
+        self.refused("regular file")
+        (folder / "release.toml").rmdir()
+
+        # Oversized release.toml (> 64 KiB)
+        (folder / "release.toml").write_bytes(b"#" * (64 * 1024 + 1))
+        self.refused("size limit")
+        (folder / "release.toml").unlink()
+
+        # Symlinked release.toml
+        outside = self.root / "outside.toml"
+        outside.write_text('changelog = "hi"\n', encoding="utf-8")
+        try:
+            (folder / "release.toml").symlink_to(outside)
+        except (OSError, NotImplementedError):
+            pass
+        else:
+            self.refused("regular file")
+
 
 if __name__ == "__main__":
     unittest.main()

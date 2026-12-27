@@ -7,7 +7,7 @@ areas = ["renderer", "graphics"]
 paths = [
   "engine/nvforever/src/rtgi_volume.rs", "engine/nvforever/src/rtgi_volume/entry*", "engine/nvforever/src/rtgi_volume/entry/**", "engine/nvforever/src/rtgi_volume/gpu.rs",
   "engine/nvforever/src/rtgi_volume/admit.rs", "engine/nvforever/src/rtgi_collect/capture.rs", "engine/nvforever/src/rtgi_collect/assemble.rs", "engine/nvf-rtgi-live/src/**",
-  "engine/nvforever/src/flashlight.rs", "engine/nvf-play/src/flashlight.rs", "engine/nvf-play/src/player.rs",
+  "engine/nvforever/src/flashlight.rs", "engine/nvf-play/src/flashlight.rs", "engine/nvf-play/src/player.rs", "engine/nvf-base/src/player.rs",
 ]
 env = { NVF_PLAY_DEBUG_RTGI_ENTRY = "1", NVF_PLAY_DEBUG_RTGI_LIVE_CHECK = "1", NVF_PLAY_DEBUG_RTGI_LIVE_LINES = "1", NVF_PLAY_DEBUG_RTGI_LIVE_TRANSIENT = "full", NVF_PLAY_DEBUG_RTGI_LIVE_RING = "1", NVF_PLAY_DEBUG_RTGI_LIVE_PACE = "0.5", NVF_PLAY_DEBUG_RTGI_LIVE_TORCH = "6:20", NVF_PLAY_DEBUG_RTGI_LIVE_TORCH_TURN = "90", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]

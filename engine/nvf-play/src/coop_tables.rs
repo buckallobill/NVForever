@@ -15,6 +15,9 @@ use bevy::prelude::*;
 use std::collections::HashMap;
 
 pub mod blackjack;
+pub mod poker;
+pub mod roulette;
+pub mod slots;
 pub mod matches;
 pub use matches::*;
 
@@ -23,6 +26,13 @@ pub mod game {
     /// A blackjack table shared by the players at it (`crate::coop_tables::blackjack`;
     /// the table is the one in the world, its reference).
     pub const BLACKJACK: u8 = 1;
+    /// A roulette wheel shared by the players at it (`crate::coop_tables::roulette`).
+    pub const ROULETTE: u8 = 2;
+    /// The slot machines in use by the players (`crate::coop_tables::slots`; the table the
+    /// machine in the world).
+    pub const SLOTS: u8 = 3;
+    /// A poker table shared by the players at it (`crate::coop_tables::poker`).
+    pub const POKER: u8 = 6;
     /// A darts board (`crate::coop_tables::matches::DartsView`; the table the board).
     pub const DARTS: u8 = 20;
     /// A Five Finger Fillet knife (`FilletView`; the table the knife).
@@ -30,6 +40,9 @@ pub mod game {
     /// The interaction wheel's messages between two players (`crate::coop_social::wire`;
     /// their table the player they are for).
     pub const SOCIAL: u8 = 7;
+    /// Music and radio on one timeline (`crate::coop_audio`): the host's clock and line
+    /// per station, the stations a guest hears, a player's Pip-Boy station (table 0).
+    pub const AUDIO: u8 = 13;
     /// A ping (`crate::world_marks`; table [`EVERYONE`]).
     pub const PING: u8 = 10;
     /// An arm wrestling match's messages (`crate::armwrestle_coop::ArmAction`; their table
@@ -81,6 +94,8 @@ pub mod game {
 pub struct Tables {
     /// A co-op session is on.
     pub on: bool,
+    /// Follow the host's programme only on a negotiated radio link.
+    pub radio_sync: bool,
     /// This player's id in it.
     pub me: Option<u8>,
     /// This game hosts the session.
@@ -95,6 +110,9 @@ pub struct Tables {
     pub chat: bool,
     /// The host: players in the session that negotiated text chat (the host too).
     pub chat_peers: Vec<u8>,
+    /// The host: guests that negotiated optional feature 8621 (`nvf_coop::net::PARTY_BOX_VARS_FEATURE`),
+    /// whose Party-mode boxes carry their text's numbers (#8621). Others get the box without them.
+    pub box_vars_peers: Vec<u8>,
     /// Actions to send: table, game, blob.
     pub actions_out: Vec<(u32, u8, Vec<u8>)>,
     /// Actions from the others: from, table, game, blob.

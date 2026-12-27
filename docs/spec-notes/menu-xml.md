@@ -1903,9 +1903,54 @@ from original-game behavior. No mod DLL or source code was consulted. The loader
 tests use synthetic XML and trait values.
 
 [hypothesis] The plugin's camera is orthographic with north up. This has not been observed
-in the original game. Open: the plugin's exact look (classic mode's shading, interiors
-under a ceiling 10,000 over the player) and any other INI settings future versions may add
-are not read; the picture is the lit scene from above.
+in the original game.
+
+[design] Orthographic scale check for the contract above. For a half-extent
+H, a square texture of N texels maps a world displacement d along a camera axis
+to d × N / (2H) texels. Drawing the texture at twice the window width W
+therefore gives d × W / H interface units, the same scale as the marker
+displacement. The clip exposes H world units across the window. Camera
+clearance changes the depth slice only. A second zoom, a perspective field of
+view or a room-dependent fit would break this correspondence. The projection
+onto a model uses the already laid out crop (see `held-ui-projection-state.md`).
+
+[design] A local picture must use the same coordinate basis as its
+origin displacement. In the existing tile adapter, the optional cell angle
+is in degrees. Rotate the capture axes so a displacement (x, y) projects to
+(x cos a − y sin a, x sin a + y cos a) before the screen Y inversion. Leave
+the subsequent picture turn and icon layout to the menu. An absent or
+non-finite angle gives north-up. This choice concerns presentation only.
+It makes no change to the reported cell rotation or the separate probe
+evidence in `jip-world-12.md`.
+
+[design] Interior ceiling clearance and scene-settle gating (`nvforever::minimap_render`):
+in interior cells (`Streamer::interior.is_some()`, falling back to `Location::interior`),
+`camera_for` caps `_CameraOffset` at `INTERIOR_MAX_OFFSET = 120.0` game units above the
+player's feet (just above standing eye height and strictly below low interior shack and
+standard 256-unit ceilings) so high offsets (`10000`, `200`) do not render unlit exterior
+roof/ceiling slabs above the room, while preserving smaller explicit offsets and full
+exterior offsets.
+`minimap_render::update` also defers rendering while a loading screen is active/held
+(`Loading::active() || Loading::world_held()`) or `Streamer::settled` is false, captures
+the `(Request, interior)` pose at staging activation so the camera stays fixed through
+settlement, renders into a separate staging `back` texture while `RuntimeImages` continues
+serving the last completed `front` texture, and uses a bounded `RenderSettle` heuristic
+(requiring at least 3 active frames and 2 consecutive fresh `PipelineGate::frames()` quiet
+samples with `busy == 0 && pending_uploads == 0`, or 3 main-world ticks when `PipelineGate`
+is absent) before swapping `back` into `front` and writing the captured
+`_MapOriginX`/`_MapOriginY`. [design] At the 90-frame limit, if no picture has
+been published yet, swap in the latest staging image with its captured origin even
+if some draws may still be missing. Later timeouts keep the previous front and its
+origin together. Both timeouts deactivate the camera for a 30-frame retry cooldown.
+
+[observed: #2418, Windows Vulkan, FalloutNV.esm, cold pipeline cache, smoke-dev]
+In minimap-rooms the first minimap view requested 34 additional pipelines. The last
+mesh pipeline took 4.930 s to compile, longer than the original four seconds from
+scheduled request to screenshot. The HUD still showed the placeholder at capture.
+The scenario checks publication before the later screenshot. Inspect the floor
+plan separately since publication alone cannot establish that every room drew.
+Open: the plugin's exact look (classic mode's shading) and any other INI settings future
+versions may add are not read; the picture is the lit scene from above.
 
 ## 12. BookMenu layout variants and JIP TextInput layout (`BookMenu`, `TextEditMenu`)
 

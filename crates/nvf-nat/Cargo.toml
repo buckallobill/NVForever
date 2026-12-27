@@ -17,3 +17,6 @@ natsim = []
 # Arbitrary and mutated bytes against the decoders (tests/fuzz.rs, #4948); already in the
 # root lock through fnv-esm. MIT/Apache.
 proptest = "1"
+
+[lints.rust]
+unsafe_code = "forbid"

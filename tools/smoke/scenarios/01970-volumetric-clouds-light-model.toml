@@ -2,7 +2,7 @@
 name = "volumetric-clouds-light-model"
 source = "[design, #3032 stage 2e L2] docs/design/graphics-enhanced.md §3.23, engine/nvforever/src/volumetric_clouds_light.rs and volumetric_clouds_light.wesl: the row on at Goodsprings at noon under a cloudy pinned weather with two of the light model's weights set at the start (NVF_PLAY_DEBUG_VOLUMETRIC_CLOUDS_OCTAVE=2, _BACKSCATTER=0): the log names the default light (two octaves, the floor, the light from above and below) with the changed weights, and the volume's pipeline and the trace's compile with the light's leaf module and the uniform's light block, without a shader, pipeline or rendering error. The look is checked in pictures by hand"
 areas = ["renderer", "graphics", "weather"]
-paths = ["engine/nvforever/src/volumetric_clouds*", "engine/nvforever/src/medium_trace.wesl"]
+paths = ["engine/nvf-shader-types/src/lib.rs", "engine/nvforever/src/volumetric_clouds*", "engine/nvforever/src/medium_trace.wesl"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PIPELINE_LOG = "1", NVF_PLAY_DEBUG_VOLUMETRIC_CLOUDS_OCTAVE = "2", NVF_PLAY_DEBUG_VOLUMETRIC_CLOUDS_BACKSCATTER = "0" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--weather", "NVBlackMountainWeather", "--graphics-only", "volumetric-clouds"]
 note = "needs NVF_SMOKE_DEV_AIDS: an nvforever built with --features dev-aids (a release build does not read the aid)."

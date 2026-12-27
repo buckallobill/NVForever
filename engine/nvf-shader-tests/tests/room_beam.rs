@@ -1,6 +1,6 @@
 //! The room beam passes compile through Bevy's shader cache with either depth format.
 
-mod support;
+use crate::support;
 use support::Compiler;
 
 fn compiler() -> Compiler {

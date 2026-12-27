@@ -84,26 +84,17 @@ pub(crate) fn scan(home: &EngineHome, game: Option<&GameInstall>, names: &[Strin
         part(&mut h);
         print = print.wrapping_add(h.finish());
     };
-    for name in all {
-        let folder = mods.join(&name);
+    // The folders are read side by side (a few threads): a long list is mostly waiting on the
+    // disk. What is read is put in `out` in the rows' order, as one after another gave it.
+    let reads = read_folders(home, &mods, &all);
+    for (name, read) in all.into_iter().zip(reads) {
         let key = name.to_ascii_lowercase();
-        if std::fs::read_dir(&folder).is_err() {
+        let Some(Read { files, kind, note, source, listed, stamps }) = read else {
             let kept: Vec<String> = recorded.get(&key).into_iter().flatten().cloned().collect();
             add(&|h| (&key, &kept).hash(h));
             out.gone.insert(key, kept);
             continue;
-        }
-        let files = mod_file_keys(&folder);
-        let kind = if folder.is_symlink() { "linked" } else { crate::modlist::folder_type(&files, &top_level_names(&folder)) };
-        let note = std::fs::read_to_string(home.root.join("mod-meta").join(&name).join("note.txt")).unwrap_or_default();
-        let source = source_line(home, &name);
-        let found = plugins::plugins_in_tree(&folder);
-        // Name and stamp together, sorted by name: the order the folder was read in must
-        // not change the print. A plugin replaced in place keeps its name: its size and
-        // time say so.
-        let mut stamped: Vec<(String, (u64, Option<std::time::SystemTime>))> = found.iter().map(|(n, p)| (n.clone(), std::fs::metadata(p).map_or((0, None), |m| (m.len(), m.modified().ok())))).collect();
-        stamped.sort();
-        let (listed, stamps): (Vec<String>, Vec<(u64, Option<std::time::SystemTime>)>) = stamped.into_iter().unzip();
+        };
         add(&|h| (&name, &files, kind, &note, &source, &listed, &stamps).hash(h));
         out.folders.insert(name, Folder { files, kind, note, source, plugins: listed });
     }
@@ -119,6 +110,59 @@ pub(crate) fn scan(home: &EngineHome, game: Option<&GameInstall>, names: &[Strin
         out.present = game.and_then(|g| plugins::present_plugins(g, &mods).ok());
     }
     out
+}
+
+/// What reading one mod folder gives, before it is put in a [`Scan`].
+#[derive(Debug, PartialEq)]
+struct Read {
+    files: Vec<String>,
+    kind: &'static str,
+    note: String,
+    source: Option<String>,
+    /// The plugins' names, sorted, and each one's size and time, in the same order.
+    listed: Vec<String>,
+    stamps: Vec<(u64, Option<std::time::SystemTime>)>,
+}
+
+/// Reads one folder: `None` when it cannot be listed (the row's folder is gone).
+fn read_folder(home: &EngineHome, mods: &std::path::Path, name: &str) -> Option<Read> {
+    let folder = mods.join(name);
+    std::fs::read_dir(&folder).ok()?;
+    let files = mod_file_keys(&folder);
+    let kind = if folder.is_symlink() { "linked" } else { crate::modlist::folder_type(&files, &top_level_names(&folder)) };
+    let note = std::fs::read_to_string(home.root.join("mod-meta").join(name).join("note.txt")).unwrap_or_default();
+    let source = source_line(home, name);
+    let found = plugins::plugins_in_tree(&folder);
+    // Name and stamp together, sorted by name: the order the folder was read in must
+    // not change the print. A plugin replaced in place keeps its name: its size and
+    // time say so.
+    let mut stamped: Vec<(String, (u64, Option<std::time::SystemTime>))> = found.iter().map(|(n, p)| (n.clone(), std::fs::metadata(p).map_or((0, None), |m| (m.len(), m.modified().ok())))).collect();
+    stamped.sort();
+    let (listed, stamps) = stamped.into_iter().unzip();
+    Some(Read { files, kind, note, source, listed, stamps })
+}
+
+/// [`read_folder`] for each name, a few threads at once, the results in the names' order.
+fn read_folders(home: &EngineHome, mods: &std::path::Path, names: &[String]) -> Vec<Option<Read>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    // Reading a folder waits on the disk more than it works, so a few more threads than cores help.
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8).min(names.len().max(1));
+    let next = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<Option<Read>>>> = names.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(name) = names.get(i) else { break };
+                let read = read_folder(home, mods, name);
+                if let Ok(mut slot) = slots[i].lock() {
+                    *slot = Some(read);
+                }
+            });
+        }
+    });
+    slots.into_iter().zip(names).map(|(slot, name)| slot.into_inner().ok().flatten().unwrap_or_else(|| read_folder(home, mods, name))).collect()
 }
 
 /// A mod's install source as the table's tooltip shows it.
@@ -496,6 +540,49 @@ mod tests {
         assert_eq!(added, 1);
         let seen: Vec<(&str, bool)> = rows.iter().map(|r| (r.name.as_str(), r.on)).collect();
         assert_eq!(seen, [("foo", true), ("Sep", false), ("New", false)]);
+    }
+
+    /// `NVF_BENCH_MODS=<mods folder> cargo test -p nvf-launcher --profile release-quick read_folders_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs a real mods folder in NVF_BENCH_MODS"]
+    fn read_folders_bench_matches_one_after_another() {
+        let Some(mods) = std::env::var_os("NVF_BENCH_MODS").map(PathBuf::from) else { return };
+        let (home, root) = home("bench");
+        let names: Vec<String> = crate::modlist::mod_folders(&mods).expect("the mods folder is readable");
+        // One untimed pass, so neither timed run pays for a cold disk cache.
+        let _ = read_folders(&home, &mods, &names);
+        let started = Instant::now();
+        let one_by_one: Vec<Option<Read>> = names.iter().map(|n| read_folder(&home, &mods, n)).collect();
+        let serial = started.elapsed();
+        let started = Instant::now();
+        let together = read_folders(&home, &mods, &names);
+        let parallel = started.elapsed();
+        println!("{} folders: one after another {serial:?}, side by side {parallel:?}", names.len());
+        assert_eq!(one_by_one, together);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_folders_side_by_side_matches_one_after_another() {
+        let (home, root) = home("side");
+        let mods = home.mods();
+        // Two folders with one plugin name in different case, a loose plugin at the top of the
+        // mods folder, a skipped `docs` folder, and a name whose folder is gone.
+        for (dir, file) in [("One", "A.esp"), ("Two", "a.ESP"), ("Two", "B.esm"), ("docs", "Skipped.esp")] {
+            std::fs::create_dir_all(mods.join(dir)).unwrap();
+            std::fs::write(mods.join(dir).join(file), dir).unwrap();
+        }
+        std::fs::write(mods.join("Loose.esp"), "top").unwrap();
+        let names: Vec<String> = ["One", "Gone", "Two", "docs"].iter().map(|s| s.to_string()).collect();
+        let together = read_folders(&home, &mods, &names);
+        let one_by_one: Vec<Option<Read>> = names.iter().map(|n| read_folder(&home, &mods, n)).collect();
+        assert_eq!(one_by_one, together);
+        assert!(together[1].is_none(), "the folder that is gone");
+        assert_eq!(together[0].as_ref().map(|r| r.listed.clone()), Some(vec!["A.esp".to_string()]));
+        assert_eq!(together[2].as_ref().map(|r| r.listed.clone()), Some(vec!["B.esm".to_string(), "a.ESP".to_string()]));
+        // A folder named `docs` is read when a row names it; only a walk inside a folder skips one.
+        assert_eq!(together[3].as_ref().map(|r| r.listed.clone()), Some(vec!["Skipped.esp".to_string()]));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

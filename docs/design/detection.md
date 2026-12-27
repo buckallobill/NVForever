@@ -328,6 +328,26 @@ private survey]: WEAP 57 Loud / 119 Normal / 85 Silent; PROJ 1 / 90 / 4; EXPL 71
 8; IPCT 11 / 96 / 18; CREA 0 / 1,554 / 24. A level is worth iSoundLevelLoud, Normal or
 Silent (100 / 50 / 10), as a shot's.
 
+- **How loud a shot is in the original** [observed: `p60b_gunfire_at_range_out_9445` and
+  `_in`, `p60d_firing_from_cover_out_9445` and `_in`, `p60e_far_hits_and_wide_shots_9445`,
+  2026-12-26, #9445; the player sneaking, one unaware hostile facing away]: the value of
+  the detection rises by **2** × the weapon's level × fSneakSoundsMult × the falloff of
+  §2 (ratio 1.98 to 2.07 against one level), so a Loud shot counts as 200 and a Normal one
+  as 100. **Ours counts the same**: the shot is an action sound, and fSneakActionMult (2.0)
+  doubles it (§2), so its level is not doubled again (#10122; locked by the test
+  `a_shot_adds_what_it_adds_in_the_original`). Whether the shot and its report are heard as two
+  sounds, or the level is doubled, the readings do not tell.
+  - Outdoors the reach is 5,000 and indoors 2,500: indoors Normal +60 / +7 / 0 and Loud
+    +112 / +12 / 0 at 1,000 / 2,000 / 3,000 units.
+  - Without a line of sight the whole of it counts for a tenth (fSneakSoundLosMult):
+    Normal +13 / +10 / +6 and Loud +26 / +21 / +12 at 500 / 1,000 / 2,000 outdoors,
+    Normal +10 / +6 / +1 and Loud +20 / +11 / +1 indoors. Ten shots do not add up; the
+    value goes back to rest between them. 19 of 20 such trials of ten shots started no
+    fight; one (Normal, 1,000 units, outdoors, the ninth shot, value −61) did, unexplained.
+  - A sound that lifts the value above 0 is a detection like any other: a hostile was in
+    combat after the first shot in 8 of 8 trials with the bullet landing far from it
+    (Normal at 1,000 and 1,500, Loud at 1,000 and 2,000), and stayed calm below 0 (Loud
+    at 3,000, −32; Normal at 2,000, −21, and at 3,000, −59).
 - **Each shot carries its own level** (#7418, #7364): the firing weapon's sound level as
   fired, its unit's mods on (a Silence mod makes it Silent; weapon-mods.md §7), is set on
   the shot when it leaves (`combat::By::sound`, `combat::shot_level`) and travels with its
@@ -512,7 +532,9 @@ Known differences, nothing changed:
   in 7 of 48. A cloak alone ended no fight within 28 s; with sneaking, 11 of 12 ended after
   about 19 to 25 s. The Stealth Boy captures above say the opposite (no fight began, one under
   way ended in 1 to 2 s), and the rules of #9149, #9881 and #9213 rest on those and on player
-  reports. They stay until the owner decides (#10085).
+  reports. They stay until the owner decides (#10085). The repeat of 2026-12-27 agrees with the
+  first set: a real enemy at 500 units fought a standing, cloaked player in 30 of 30 trials, and
+  no cloak ended a fight within 25 s (actor-behaviour.md, "A cloaked hostile") [observed].
 
 ## 10. Light and noise gauges (owner request 2026-10-24)
 

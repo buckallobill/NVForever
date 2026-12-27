@@ -437,6 +437,15 @@ the bullet and note the ruling in the spec it links to.
   the console. ([shared progress §6](design/coop-shared-progress.md),
   `crates/fnv-game/src/story_guards.rs`)
 
+- **A package's end idle can hold an NPC back from its next walk (#9506): two exceptions to
+  your rule of 2026-10-31.** Your rule: an NPC breaks out of an idle as soon as it has
+  somewhere to go. (1) The end idle of a Must Complete package plays to its end first, as in
+  the original [observed: p87a_package_end_idle_then_walk_9506,
+  p87c_next_package_during_the_end_idle_9506]; few packages have both. (2) An end idle of 15 s
+  or less whose clip ends in a held pose plays to it and holds it up to 15 s [design], or Dad
+  at Project Purity stands up again before he dies. A package a script adds meanwhile cuts
+  both at once [observed: the same jobs]; combat, a hit, a talk, a script's move or Disable
+  end them too [design]. ([idles §15.1](spec-notes/idles.md))
 - **Disarming a mine you put down yourself gives no XP, Mines Disarmed or challenge
   progress (#9239).** [hypothesis; player report R-PX6P2Z7Q] Placing a Bottlecap Mine,
   disarming it and picking it up again farmed XP and the Disarming Personality challenge.
@@ -664,7 +673,8 @@ the bullet and note the ruling in the spec it links to.
 - **A script jumping the clock (#2353).** [design, #2353] A script's GameHour write of more
   than `SCRIPT_HOUR_JUMP` (1 game hour) is handled like the end of a wait: everyone chooses
   its package at once, residents out of sight are put at their new place, those in view
-  walk. The original's handling is unknown (observer check 132); a smaller threshold would
+  walk. The original does the same for actors out of sight [observed: p71a, #9141]; in view
+  is unknown (observer check 132), and so is its threshold; a smaller one would
   catch shorter jumps, a larger one fewer. ([packages §9](spec-notes/packages.md))
 - **Drinking from water holds nothing (#2349).** [design, #2349] Drinking from a sink or
   pump now plays the tree's drinking idle (first or third person), but the player keeps
@@ -1159,7 +1169,8 @@ the bullet and note the ruling in the spec it links to.
   the blend on (#9542), and they lose it as well unless they set the key. (3) The key: it is the
   ray-traced rows' `rt-ignore-known-crash`, so on a Radeon 780M it admits both.
   (4) Surface weather (#8632), left out of the shaders under the same rule: its loss was seen on
-  an RX 9070 XT alone, so the rule could name that card only.
+  an RX 9070 XT alone, so the rule could name that card only. (5) Subsurface scattering in a
+  multisampled view (#9948), the same: seen on that card alone.
   [graphics-enhanced](design/graphics-enhanced.md) §3.14 "The known-crash rule".
 
 - **Quick Loot on a scripted body: its OnActivate block runs at the first take, once per
@@ -1175,15 +1186,16 @@ the bullet and note the ruling in the spec it links to.
 
 - **An actor whose direct way is cut walks any distance round (#9535).** [design, #9535] In
   Tale of Two Wastelands a quest actor set out on 208,000 units for a place 10,800 away.
-  What cuts his direct way is a vertibird that comes and goes, 0x0A07FC3B [observed: fnvtool nav path, 2026-12-24]. Nothing refuses such a walk today;
-  the log now names what cuts the direct way. *Rule otherwise
+  That case is settled: the walk was the wrong one, taken because parked vertibirds cut the
+  ground of the right one by their rotor tips; they now cut by their solid parts that stand on
+  the ground ([navmesh.md §4c](spec-notes/navmesh.md)). Nothing refuses a walk like it today;
+  the log names what cuts the direct way. *Rule otherwise
   on:* where an obstacle that comes and goes, or a closed door, cuts a direct way at most a
   quarter as long, the actor goes up to it and waits there until it opens, then goes on. Its
   effect on ordinary travel: none where nothing of that kind is on the direct way, so long
   walks round mountains, rivers and walls stay; but an actor would then wait for ever at an
-  obstacle no script ever takes away, where today it arrives late. Not known: whether a
-  script takes this vertibird away while he would wait. Recommended: check that before
-  ruling. [navmesh](design/navmesh.md) §3.
+  obstacle no script ever takes away, where today it arrives late. Recommended: leave it as
+  it is until another case turns up. [navmesh](design/navmesh.md) §3.
 
 - **A quest target on another map: its marker stands at the door out (#9772).** [design,
   #9772] With a Mojave quest looked at from Zion, the original's World Map puts the marker
@@ -1350,21 +1362,52 @@ NVForever's own compiler. Hooks for ESP scripts are a third option.
 
 ## Code mods: what moving NVForever's own content needs from you (2026-12-23)
 
-Asked under #6538 Part 2 (your ruling of 2026-12-22, #9668). Nothing below is built.
+Asked under #6538 Part 2 (your ruling of 2026-12-22, #9668).
 
-- **How the first-party mod ships and starts (#6540, step 3).** Proposed: its files are
-  built into the game and written to the home's `codemods` folder at start, it is on
-  with its permissions accepted without the prompt, and the launcher and the Code Mods
-  page list it and turn it off like any mod. Rule otherwise (a folder in the release
-  archive, or the prompt shown once) and the step changes shape, not size.
+- **Ruled 2026-12-23 (owner, in session): the co-op perks leave the engine like the
+  minigames and extras.** Healing Hands and Quack Surgeon become a code mod in the
+  official source (`LootJunkieAzza/NVForever-Codemods`), installed and turned on by the
+  player; nothing is built into the game and co-op does not rely on them. This replaces
+  #6540's "ships with NVForever and is on by default" and the 2026-12-07 note that the
+  two perks' bonuses stay inside the engine's revive: the engine's revive is a plain
+  Stimpak revive, and what the perks add is the mod's to do.
+- **Ruled 2026-12-23 (owner, in session): one code mod for all of it.** The perks, the
+  minigames and the extras (#6538 Part 2's rows) go into a single code mod in the
+  official source, the perks first and each other row as its API lands; a row is a
+  switch in that mod's settings, so one can be off without the others.
+- **Decided in the session without you (2026-12-23); rule otherwise and they change:**
+  - *The mod's licence is GPL-3.0-or-later*, as NVForever's, because its rules, words
+    and translations came out of the engine (it had been MIT OR Apache-2.0, copied from
+    the `hello` example).
+  - *The engine keeps its two co-op perks and its four premade characters for now*
+    (#9750, #9755): they go when the mod can be installed
+    (LootJunkieAzza/NVForever-Codemods#8). Until then what a mod registers comes beside
+    them; a premade with the name of one of the four stands in its place. Once they go,
+    split screen's player 2 has only "Current character" with no mod registering any.
+  - *The engine's own campfire code is not taken out yet* (#9732): the mod's part has
+    not been run in a game, and the smoke scenario `campfire-light-vanilla` also checks
+    created lights and flames, so it has to be reworked with game data first.
+  - *A mod's language files live under its `assets/lang/`* (#9754), so that no
+    packaging tool had to change.
+  - *Registered perks are not told to the other co-op players* (#6540): the ids are
+    numbers each PC hands out by itself, so the same number can be another perk there.
+    A mod's perk counts for its own player, and the host's checks of a guest's perks do
+    not see it. Sending them by (mod id, key), with a co-op feature number of its own,
+    is a later change.
 - **New API areas the other rows need** (AGENTS.md: a new capability domain needs your
-  word). A prompt with a second action beside the original one (campfire, #9732); the
-  cursor's position and models from the game's files as light visuals and hand props
-  (darts, pool, fillet, #9733); created references under a key that is the same on
-  every co-op machine, the player knocked out, an NPC seated on a given chair (arm
-  wrestling, drinking contest, #7405); where grass grows, the grass burn map and an
-  explosion event (grass fires, #9734); premade characters handed over as data
-  (#9735). Say which of these you want built and each gets its design first.
+  word). The cursor's position and models from the game's files as light visuals and hand
+  props (darts, pool, fillet, #9733); created references under a key that is the same on
+  every co-op machine, an NPC seated on a given chair (arm wrestling, drinking contest,
+  #7405); where grass grows, the grass burn map and an explosion event (grass fires,
+  #9734). Say which of these you want built and each gets its design first.
+- **Built on the 0.4 line under permissions a mod already has; say if one should go or
+  needs a permission of its own.** You ruled on the co-op revive (`game.write` for the
+  item) and the second action (`input.bind`). Decided without you: laying an actor or the
+  player down and holding it there (`actor-control-v04`, `game.write`), premade
+  characters for split screen (`split-premades-v04`, `content.define`), two reads of the
+  world (`world-read-v04`, `game.read`), the screen's size (`screen-v04`, `ui.overlay`)
+  and a mod's own language files (`lang-v04`, no permission). A hold is in no save, so a
+  save never keeps the player lying for a mod that is gone.
 
 ## Launcher: the mod list on the game's command line (2026-12-10)
 

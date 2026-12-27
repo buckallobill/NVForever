@@ -229,6 +229,20 @@ pub fn menu_name(code: u16) -> String {
 }
 
 impl Game<'_> {
+    /// Hold `actor` down for the code mods (`actor-control-v04.set-held-down`, #7405), as
+    /// SetUnconscious holds one, or end the hold. The hold stands beside the game's own
+    /// flag (`RefExtra::unconscious`), which goes its own way meanwhile: whoever sets or
+    /// clears that one, the actor lies while either says so, and no save has the hold.
+    pub fn set_codemod_hold(&mut self, actor: FormId, held: bool) {
+        if held {
+            self.extra.entry(actor).or_default().codemod_held = true;
+        } else if let Some(e) = self.extra.get_mut(&actor) {
+            e.codemod_held = false;
+        }
+    }
+}
+
+impl Game<'_> {
     pub fn queue_code_mod_event(&mut self, event: Event) {
         if let Some(state) = &mut self.code_mod_events {
             state.queue(event);
@@ -597,6 +611,55 @@ End
         assert_eq!(g.aggression_of(actor), 0.0);
         g.end_detection_round();
         assert!(!g.would_attack(actor, player));
+    }
+
+    /// `set_codemod_hold` stands beside the game's own flag: it ends without a trace, is in
+    /// no save, and whatever sets or clears the flag meanwhile is neither undone nor
+    /// brought back at its end.
+    #[test]
+    fn a_codemod_hold_leaves_the_games_own_flag_alone_and_is_in_no_save() {
+        use crate::game::{GameConfig, RunCtx};
+        let f = actor_fixture();
+        let mut g = Game::new(&f.data, World::new(&f.forms, &f.refs, fnv_sim::SimConfig::default()), GameConfig { strict: true, ..Default::default() });
+        let npc = LAYER_NPC_REF;
+        let player = fnv_sim::FormId::PLAYER_REF;
+        let down = |g: &Game, r| g.is_out_cold(r);
+        let saved = |g: &Game, r| g.snapshot().extra.iter().any(|(id, e)| *id == r && (e.unconscious || e.codemod_held));
+        g.set_codemod_hold(npc, true);
+        g.set_codemod_hold(npc, true);
+        assert!(down(&g, npc) && !saved(&g, npc), "held, and no save keeps it");
+        let get = |g: &mut Game| g.run_query("Begin Function { }\nSetFunctionValue GetUnconscious\nEnd\n", RunCtx { self_ref: Some(npc), ..Default::default() }).unwrap();
+        assert_eq!(get(&mut g), fnv_script::vm::XVal::Num(1.0), "scripts read it as unconscious");
+        g.set_codemod_hold(npc, false);
+        assert!(!down(&g, npc));
+
+        // The drinking contest (`nvf_play::drink_world`) lays the player down, a mod holds
+        // the player, the contest ends, a save is made, the mod lets go.
+        g.extra.entry(player).or_default().unconscious = true;
+        g.set_codemod_hold(player, true);
+        g.extra.entry(player).or_default().unconscious = false;
+        assert!(down(&g, player), "the mod still holds the player");
+        assert!(!saved(&g, player), "the contest is over: no save has the player down");
+        g.set_codemod_hold(player, false);
+        assert!(!down(&g, player), "nothing holds the player any more");
+
+        // Unconscious before the hold, killed and brought back during it.
+        let set = |g: &mut Game, flag: f64| {
+            g.run_query(&format!("Begin Function {{ }}\nSetUnconscious {flag}\nEnd\n"), RunCtx { self_ref: Some(npc), ..Default::default() }).unwrap();
+        };
+        set(&mut g, 1.0);
+        g.set_codemod_hold(npc, true);
+        g.kill(npc, None);
+        g.resurrect(npc, false);
+        assert!(down(&g, npc) && !saved(&g, npc), "held again, by the mod alone");
+        g.set_codemod_hold(npc, false);
+        assert!(!down(&g, npc), "brought back, it is not unconscious");
+
+        // A script's own SetUnconscious during a hold stays after it.
+        g.set_codemod_hold(npc, true);
+        set(&mut g, 1.0);
+        g.set_codemod_hold(npc, false);
+        assert!(down(&g, npc) && saved(&g, npc));
     }
 
     #[test]

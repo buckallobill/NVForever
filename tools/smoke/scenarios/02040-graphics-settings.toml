@@ -3,6 +3,7 @@ name = "graphics-settings"
 source = "docs/design/graphics-enhanced.md §3.6, §3.9, §3.10: the settings page's anti-aliasing choice (multisampling levels, FXAA, SMAA, TAA), shadow filtering, field of view, display sync (vsync off) and frame-rate limit change while the game runs, without a rendering error"
 areas = ["renderer", "graphics", "settings"]
 paths = [
+  "engine/nvf-shader-types/src/lib.rs",
   "engine/nvforever/src/graphics.rs", "engine/nvforever/src/frame_pace.rs", "engine/nvforever/src/settings.rs",
   "engine/nvforever/src/taa*", "engine/nvf-play/src/settings.rs", "engine/nvf-play/src/pause.rs",
   "engine/nvf-play/src/settings_layout.rs", "engine/vendor/naga/**",

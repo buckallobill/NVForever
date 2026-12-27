@@ -90,8 +90,34 @@ stale/shadowed sources, and `projected_ui::draw` paints each admitted subtree in
 `runtime_images::mark` and `runtime_images::present`). `nvforever::ui_project`
 (`UiProjectPlugin`) binds each published texture onto matching `(reference, block)` mesh
 surfaces in `PostUpdate` after `nif_mirror::MirrorSystems` using an owned unlit
-`NifMaterial` copy with ownership-conditional restoration. Native `0x2925` parameter-frame
-decoding and live GPU held-map captures remain separate follow-up gates.
+`NifMaterial` copy with ownership-conditional restoration.
+
+[design] The crop is in interface units. Its top left maps to the first texel
+of the projected image, independent of window size and HUD scale. The image
+contains the entire requested rectangle, without the native menu canvas padding.
+A display mesh can address only a subrectangle of a texture (see the measured
+screen bounds in `pipboy.md` §1). For a display with readable UV geometry, map
+its full UV bounding box `[lo, hi]` directly to `[0, 1] × [0, 1]` so the
+projected image fills the display surface edge-to-edge without letterboxing or
+pillarboxing borders. Recompute on texture replacement. Leave the source
+material and the native menu mapping alone. Missing or degenerate UV geometry
+keeps the authored mapping. The image sampler uses edge clamping (or transparent
+border outside `[0, 1]`) so opposite-edge repeats cannot bleed into the display.
+This is an NVForever presentation choice.
+
+[hypothesis] / [design] Precompiled classic `SCDA` `0x2925` (`ProjectUITile`):
+`schemas/script/command_opcodes.json` maps `ProjectUITile` to `10533` (`0x2925`), and
+`FunctionTable` derives its classic extender parameter encoding (`[String, String, Value,
+Value, Value, Value]`) from `schemas/script/functions.json` under the classic extender
+layout policy documented in `docs/spec-notes/ext-bytecode.md` (`[hypothesis]` for commands
+whose compiled GECK bytes have not been captured individually). Synthetic `fnv-script`
+(`project_ui_tile_classic_0x2925_decodes_dispatches_handles_null_ref_and_rejects_malformed_payload`)
+and `fnv-game` (`precompiled_scda_0x2925_project_ui_tile_registers_withdraws_and_ignores_null_ref`)
+controls verify pure-`SCDA` (no `SCTX`) decoding and VM-to-`ui_projection` dispatch across
+explicit `0x001C` receivers, implicit `self_ref`, classic `Set` expression `X` calls with
+local-variable operands, `1x1` withdrawal, null-ref non-aborting zero return, and
+malformed/truncated payload refusal. Captured GECK-compiled `0x2925` bytecode from the
+original tool remains unmeasured.
 
 
 [design] When a native wrist screen and a held projection contend for one mesh,

@@ -2,7 +2,7 @@
 name = "heat-haze-interior"
 source = "[design] docs/design/graphics-enhanced.md §3.15 (a prototype), engine/nvforever/src/heat_haze.rs: with the heat haze switched on in an interior (OVNorthSewers01) its strength is 0 (indoors), so its pass does not run, without a rendering error"
 areas = ["renderer", "graphics"]
-paths = ["engine/nvforever/src/heat_haze*", "engine/nvforever/src/graphics.rs"]
+paths = ["engine/nvf-shader-types/src/lib.rs", "engine/nvforever/src/heat_haze*", "engine/nvforever/src/graphics.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }
 args = ["--cell", "OVNorthSewers01", "--play", "--no-voice", "--no-messages", "--graphics-only", "heat-haze"]
 run_seconds = 12

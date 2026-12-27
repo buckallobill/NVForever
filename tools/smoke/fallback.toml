@@ -257,6 +257,10 @@ dir = "engine/nvf-coop"
 baseline = ["coop-online-local-duo-browse"]
 
 [[crate]]
+dir = "engine/nvf-base"
+baseline = ["load-phases-goodsprings", "tiles-hud-hardcore", "save-load", "pipboy-menu-pause"]
+
+[[crate]]
 dir = "engine/nvf-play"
 baseline = ["load-phases-goodsprings", "tiles-hud-hardcore", "tiles-container", "save-write", "save-load", "pause-mods-page"]
 
@@ -269,8 +273,16 @@ dir = "engine/nvf-rtgi-live"
 baseline = ["rtgi-entry-start", "rtgi-window-goodsprings"]
 
 [[crate]]
+dir = "engine/nvf-shader-types"
+baseline = ["water-volumetric-cloud-reflection"]
+
+[[crate]]
 dir = "engine/nvf-shader-tests"
 none = "Shader unit tests only (its tests/ folder); cargo test runs them."
+
+[[crate]]
+dir = "engine/nvf-tool-kit"
+baseline = ["tool-panel", "preset-editor"]
 
 [[crate]]
 dir = "engine/nvf-viewer"

@@ -486,7 +486,8 @@ impl MenuInputs<'_, '_> {
                 st.scroll_to(v);
             }
         }
-        let Some((_, Some(to))) = report.over else { return };
+        // With the marker held the pointer may stray over the rows: the drag chooses none (#10129).
+        let Some((_, Some(to))) = report.over.filter(|_| st.drag.is_none()) else { return };
         let Some(RepairServicesTile::Row(index)) = st.clicked(ui, to) else { return };
         let already = st.selected() == Some(index);
         if !row_acted && super::container_menu::hover_selects(moved, holds, already) && st.row_at(index).is_some() {
@@ -639,7 +640,8 @@ impl MenuInputs<'_, '_> {
                 st.scroll_to(list_at, v);
             }
         }
-        let Some((_, Some(to))) = report.over else { return };
+        // With the marker held the pointer may stray over the rows: the drag chooses none (#10129).
+        let Some((_, Some(to))) = report.over.filter(|_| st.drag.is_none()) else { return };
         let Some(RecipeTile::Row(index)) = st.clicked(ui, to) else { return };
         let already = st.selected() == Some(index);
         if !row_acted && super::container_menu::hover_selects(moved, holds, already) && st.row_at(index).is_some() {
@@ -668,7 +670,8 @@ impl MenuInputs<'_, '_> {
             ContainerTile::Title(side) | ContainerTile::Arrow(side, _) => Some(side),
             _ => None,
         });
-        let Some((_, Some(to))) = report.over else { return };
+        // With the marker held the pointer may stray over the rows: the drag chooses none (#10129).
+        let Some((_, Some(to))) = report.over.filter(|_| st.drag.is_none()) else { return };
         let Some(ContainerTile::Row(side, index)) = st.clicked(ui, to) else { return };
         let Some(m) = self.active.as_ref().and_then(|a| a.0.as_ref()).filter(|m| m.quantity.is_none()) else { return };
         let already = m.focus == side && m.selected[side as usize] == index;
@@ -1205,7 +1208,13 @@ pub(crate) fn feed(
     }
     // A frame's own clicks are for the screen up now; a script's kept theirs when queued.
     rt.game.ui_pointer.stamp = crate::dialogue::stamp_now(&rt.game);
-    let report = fnv_game::ui_input::step(&mut rt.game, &taking, &input, &no_measure);
+    let mut report = fnv_game::ui_input::step(&mut rt.game, &taking, &input, &no_measure);
+    // The lists' menus: beside the narrow scroll marker the press holds it too. Not the Mods page
+    // (placed by another rule), the dialogue menu (its marker is not held) or a finger's event
+    // (it names its own tile).
+    if start_root.is_none() && dialog_menu.is_none() && inputs.normal_event.is_none() && inputs.service_event.is_none() {
+        list::press_beside_marker(&rt.game.ui_tree, &taking, &input, &mut report);
+    }
     let consumed_filter_clicks: Vec<bool> = report
         .clicks
         .iter()

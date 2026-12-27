@@ -85,7 +85,16 @@ on screen).
    GetDead; design: the rest]. KillActor on an essential actor knocks it out too
    [documented: KillActor notes]. It says its KOed line [design: the topic's text names
    fatigue only].
-   **DamageActorValue** on Health that leaves an actor at 0 or less: a non-essential NPC
+   **Less than 1 Health is out of Health** (`combat::out_of_health`, the one rule for a
+   hit, a blast, a fall, drowning, an effect over time and a script's damage) [observed for
+   a script's damage to NPCs: jobs p73b_sliver_of_health_10011 and
+   p73c_sliver_of_health_10011, all 36 left with 0 to 0.99 dead at the first reading, all
+   24 left with 1 or more alive, and the dead one's Health still read as the fraction,
+   #10011; that everything else, the player and an essential actor go by the same limit:
+   hypothesis]. A ten-thousandth of a point under 1 still counts as 1, since Health is a
+   sum of damages [design]. A save from before this rule can hold somebody alive under 1
+   Health: it loads alive, nobody is credited, and the next hit or damage kills it [design].
+   **DamageActorValue** on Health that leaves an actor with less than 1: a non-essential NPC
    dies, an essential actor is knocked out as by KillActor, and the player dies
    [non-essential NPC and player: observed, below; the essential actor: hypothesis,
    observer-checks.md check 89]. In the original, an unarmed NCR trooper alone on the
@@ -116,8 +125,8 @@ on screen).
    in the ScriptEffectStart of an effect the hit brings leaves the death to the hit, which
    credits its attacker [design]. A lasting effect's later script ticks and a Paralyzing
    Palm's effect, which comes after its hit, have no killer.
-   ModActorValue, ForceActorValue and SetActorValue that bring Health to 0 kill nobody
-   [design].
+   ModActorValue, ForceActorValue and SetActorValue that bring Health to 0 or under 1 kill
+   nobody [design], and neither does a timed Health bonus running out (aid-items.md §3).
 2a. **The player's teammate** (SetPlayerTeammate 1, alive; #2623). What the data says:
    - No hired companion's base carries Essential: Cass (NPC_ 0x00133FDD) has ACBS flags
      145 and Boone (0x00092BD2) 144, Essential being 0x02 [observed: `fnvtool esm
@@ -292,6 +301,16 @@ on screen).
   first turned and moved so that the clip's first frame lies where the ragdoll lay:
   pelvis on pelvis, the pelvis → head line along the ragdoll's [design]. Without a clip
   the actor simply stands again. After the clip the actor walks and fights as before.
+  **Height**: it gets up on the ground under the ragdoll's pelvis, however little that
+  differs from where it stood when it fell, and while the clip plays its height goes over
+  to that of the ground under its feet, which on a slope is another one
+  (`knockouts::get_up_ground`) [design]. That ground is followed from the pelvis to the
+  feet in short pieces, so a chair or a counter beside the body is not taken for it. Before,
+  a difference under 48 units kept the old height: a person pushed down a slope got up
+  46 units over the ground, one pushed up it 17 to 48 units in the ground, for the whole
+  clip [observed: this engine at ddbd3c1662, 2026-12-24]. From 48 units on it lies on another level and takes up its package afresh
+  (#7421). With no ground found it keeps the height it stood at. A co-op guest draws it
+  where the host does.
 
 ## 5. Knockdowns: PushActorAway, explosions and SetUnconscious
 

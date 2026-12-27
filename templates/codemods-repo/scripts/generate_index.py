@@ -20,6 +20,11 @@ MAX_COMPONENT = 32 * 1024 * 1024
 MAX_EXPANDED = 64 * 1024 * 1024
 MAX_METADATA = 1024 * 1024
 MAX_MANIFEST = 64 * 1024
+MAX_PICTURE = 512 * 1024
+MAX_PICTURE_SIDE = 4096
+MAX_PICTURE_PIXELS = 8_388_608
+MAX_TAGS = 5
+MAX_REASON_CHARS = 200
 MAX_FILES = 1024
 # The game's script package rules (fnv_codemod::MAX_SCRIPT_*).
 MAX_SCRIPT_FILES = 32
@@ -41,6 +46,28 @@ PERMISSIONS = {
     "audio.control", "anim.pose", "anim.movement", "physics.rig", "debug.draw", "anim.assets",
     "audio.radio", "combat.vats", "camera.cinematic", "world.destruct",
     "vfx.procedural", "net.localhost", "net.http", "dialogue.scene",
+}
+# Canonical tags and accepted case-insensitive aliases; kept identical to
+# crates/nvf-launcher/src/codemods.rs::TAG_ALIASES (verified by test_source_template.py).
+TAG_ALIASES = (
+    ("Visuals", ("visuals", "visual", "graphics")),
+    ("Animation", ("animation", "animations", "anim")),
+    ("Audio", ("audio", "sound", "sounds", "music")),
+    ("Interface", ("interface", "ui", "hud", "menus", "menu")),
+    ("Gameplay", ("gameplay", "mechanics", "mechanic")),
+    ("Combat", ("combat", "weapons", "weapon", "gunplay")),
+    ("Companions", ("companions", "companion", "followers", "follower")),
+    ("Quests", ("quests", "quest", "story")),
+    ("World", ("world", "locations", "location", "environment", "weather")),
+    ("Vehicles", ("vehicles", "vehicle")),
+    ("Tools", ("tools", "tool", "utilities", "utility")),
+)
+CANONICAL_TAGS = tuple(name for name, _ in TAG_ALIASES)
+TAG_LOOKUP = {alias: name for name, aliases in TAG_ALIASES for alias in aliases}
+BIDI_CHARS = {
+    "\u202a", "\u202b", "\u202c", "\u202d", "\u202e",
+    "\u2066", "\u2067", "\u2068", "\u2069",
+    "\u200e", "\u200f", "\u061c",
 }
 ID = re.compile(r"[a-z0-9-]{3,40}")
 TOKEN = re.compile(r"[A-Za-z0-9._-]+")
@@ -373,16 +400,138 @@ def source_settings(path, repo):
     }
 
 
+def picture_dimensions(data, ext):
+    if ext == ".png":
+        expect(
+            len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n" and data[8:16] == b"\x00\x00\x00\x0dIHDR",
+            "Picture is not a valid PNG",
+        )
+        width = int.from_bytes(data[16:20], "big")
+        height = int.from_bytes(data[20:24], "big")
+        return width, height
+    expect(len(data) >= 4 and data[:3] == b"\xff\xd8\xff", "Picture is not a valid JPEG")
+    pos = 2
+    while pos < len(data):
+        expect(data[pos] == 0xFF, "Picture is not a valid JPEG")
+        while pos < len(data) and data[pos] == 0xFF:
+            pos += 1
+        expect(pos < len(data), "Picture is a truncated JPEG")
+        marker = data[pos]
+        pos += 1
+        if marker in (0x00, 0x01, 0xD8) or 0xD0 <= marker <= 0xD7:
+            continue
+        if marker in (0xD9, 0xDA):
+            break
+        expect(pos + 2 <= len(data), "Picture is a truncated JPEG")
+        seg_len = int.from_bytes(data[pos:pos + 2], "big")
+        expect(seg_len >= 2 and pos + seg_len <= len(data), "Picture is a truncated JPEG")
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            expect(seg_len >= 7, "Picture is a truncated JPEG")
+            height = int.from_bytes(data[pos + 3:pos + 5], "big")
+            width = int.from_bytes(data[pos + 5:pos + 7], "big")
+            return width, height
+        pos += seg_len
+    raise ValueError("Picture is missing a JPEG frame header")
+
+
+def validate_picture(folder, pic):
+    expect(isinstance(pic, str) and safe_relative(pic), f"Invalid picture path: {pic}")
+    expect(not Path(pic).name.startswith("."), f"Picture filename must not start with a dot: {pic}")
+    ext = Path(pic).suffix.lower()
+    expect(ext in {".png", ".jpg", ".jpeg"}, f"Picture must be PNG or JPEG: {pic}")
+    expect(not linked(folder, pic), f"Symbolic link in picture: {pic}")
+    pic_path = folder / pic
+    expect(pic_path.is_file(), f"Missing picture file: {pic}")
+    size = pic_path.stat().st_size
+    expect(1 <= size <= MAX_PICTURE, f"Picture exceeds {MAX_PICTURE} bytes or is empty: {pic}")
+    data = pic_path.read_bytes()
+    expect(len(data) == size, f"Picture size changed while reading: {pic}")
+    width, height = picture_dimensions(data, ext)
+    expect(
+        1 <= width <= MAX_PICTURE_SIDE and 1 <= height <= MAX_PICTURE_SIDE
+        and width * height <= MAX_PICTURE_PIXELS,
+        f"Picture dimensions {width}x{height} exceed limits ({MAX_PICTURE_SIDE}px / {MAX_PICTURE_PIXELS} pixels)",
+    )
+    canonical_ext = ".png" if ext == ".png" else ".jpg"
+    return data, canonical_ext
+
+
+def validate_tags(raw_tags):
+    expect(isinstance(raw_tags, list), "tags must be a list of strings")
+    expect(len(raw_tags) <= MAX_TAGS, f"At most {MAX_TAGS} tags are allowed")
+    tags = []
+    seen = {}
+    for item in raw_tags:
+        expect(isinstance(item, str) and bool(item.strip()), "Each tag must be a non-empty string")
+        key = item.strip().lower()
+        canonical = TAG_LOOKUP.get(key)
+        expect(
+            canonical is not None,
+            f"Unknown tag {item!r}; allowed tags: {', '.join(CANONICAL_TAGS)}",
+        )
+        if canonical in seen:
+            raise ValueError(
+                f"Duplicate tag {item!r} and {seen[canonical]!r} both normalize to {canonical!r}"
+            )
+        seen[canonical] = item
+        tags.append(canonical)
+    return tags
+
+
+def validate_permission_reasons(raw_reasons, declared_permissions):
+    expect(isinstance(raw_reasons, dict), "permission_reasons must be a table of permission = reason")
+    declared = set(declared_permissions)
+    reasons = {}
+    for perm, reason in raw_reasons.items():
+        expect(isinstance(perm, str) and perm in PERMISSIONS, f"Unknown permission in permission_reasons: {perm}")
+        expect(perm in declared, f"permission_reasons names undeclared permission: {perm}")
+        expect(isinstance(reason, str), f"Permission reason for {perm} must be a string")
+        expect(
+            not any(ord(c) < 32 or 127 <= ord(c) <= 159 or c in BIDI_CHARS for c in reason),
+            f"Permission reason for {perm} contains disallowed control or bidi characters",
+        )
+        trimmed = reason.strip()
+        expect(bool(trimmed), f"Permission reason for {perm} must not be empty")
+        expect(
+            len(trimmed) <= MAX_REASON_CHARS,
+            f"Permission reason for {perm} exceeds {MAX_REASON_CHARS} characters",
+        )
+        reasons[perm] = trimmed
+    return reasons
+
+
 def release_notes(folder, info):
     path = folder / "release.toml"
-    notes = tomllib.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
-    expect(notes.keys() <= {"tier", "changelog"}, f"Unknown release.toml field in {folder}")
+    if path.exists() or path.is_symlink():
+        expect(
+            not linked(folder, "release.toml") and path.is_file(),
+            f"release.toml must be a regular file in {folder}",
+        )
+        expect(path.stat().st_size <= MAX_MANIFEST, f"release.toml exceeds size limit: {path}")
+        notes = tomllib.loads(path.read_text(encoding="utf-8"))
+    else:
+        notes = {}
+    expect(
+        notes.keys() <= {"tier", "changelog", "picture", "tags", "permission_reasons"},
+        f"Unknown release.toml field in {folder}",
+    )
     visual = any(p.startswith("visual.") for p in info["permissions"])
     gameplay = any(p not in {"config", "ui"} and not p.startswith("visual.") for p in info["permissions"])
+    extras = {}
+    if "picture" in notes:
+        extras["picture"] = validate_picture(folder, notes["picture"])
+    if "tags" in notes:
+        tags = validate_tags(notes["tags"])
+        if tags:
+            extras["tags"] = tags
+    if "permission_reasons" in notes:
+        reasons = validate_permission_reasons(notes["permission_reasons"], info["permissions"])
+        if reasons:
+            extras["permission_reasons"] = reasons
     return {
         "tier": notes.get("tier", "visual" if visual and not gameplay else "gameplay"),
         "changelog": notes.get("changelog", ""),
-    }
+    }, extras
 
 
 def build_wasm(folder, target):
@@ -566,7 +715,9 @@ def generate(root, output, repo, tag, timestamp, *, build=False, fnvtool=None, p
     directories = sorted(p for p in (root / "mods").iterdir() if p.is_dir() and not p.name.startswith("."))
     expect(directories, "Add at least one mod under mods/<id>")
     mods = []
+    extras_mods = {}
     checksums = []
+    staged_assets = set()
     earlier = load_previous(previous, repo)
     expect(not output.exists(), f"Choose a new output directory: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -577,9 +728,11 @@ def generate(root, output, repo, tag, timestamp, *, build=False, fnvtool=None, p
             expect(not folder.is_symlink(), f"Mod directories must be regular directories: {folder}")
             info = manifest(folder)
             id_ = info.pop("id")
-            notes = release_notes(folder, info)
+            notes, raw_extras = release_notes(folder, info)
             key = f"{id_}-{info['version'].replace('+', '_')}.zip"
             expect(token(key, 180), f"Release asset name is too long for {id_}")
+            expect(key.lower() not in staged_assets, f"Duplicate release asset: {key}")
+            staged_assets.add(key.lower())
             if info.get("runtime", "wasm") == "wasm":
                 component = build_wasm(folder, Path(tmp) / "target") if build else folder / info["component"]
             else:
@@ -595,6 +748,29 @@ def generate(root, output, repo, tag, timestamp, *, build=False, fnvtool=None, p
             mods.append(entry)
             checksums.append(f"{digest}  {key}\n")
 
+            mod_extras = {}
+            if "picture" in raw_extras:
+                pic_bytes, pic_ext = raw_extras["picture"]
+                pic_asset = f"{id_}-{info['version'].replace('+', '_')}{pic_ext}"
+                expect(token(pic_asset, 180), f"Picture release asset name is too long for {id_}")
+                expect(pic_asset.lower() not in staged_assets, f"Duplicate release asset: {pic_asset}")
+                staged_assets.add(pic_asset.lower())
+                (staged / pic_asset).write_bytes(pic_bytes)
+                pic_sha = hashlib.sha256(pic_bytes).hexdigest()
+                checksums.append(f"{pic_sha}  {pic_asset}\n")
+                mod_extras["picture"] = {
+                    "tag": tag,
+                    "url": f"https://github.com/{repo}/releases/download/{tag}/{pic_asset}",
+                    "sha256": pic_sha,
+                    "size_bytes": len(pic_bytes),
+                }
+            if "tags" in raw_extras:
+                mod_extras["tags"] = raw_extras["tags"]
+            if "permission_reasons" in raw_extras:
+                mod_extras["permission_reasons"] = raw_extras["permission_reasons"]
+            if mod_extras:
+                extras_mods[id_] = mod_extras
+
         generated_at = datetime.fromtimestamp(timestamp, timezone.utc).strftime(TIME)
         catalog = {
             "schema_version": 1, **source_settings(root / "source.toml", repo),
@@ -604,6 +780,15 @@ def generate(root, output, repo, tag, timestamp, *, build=False, fnvtool=None, p
         index = json.dumps(catalog, sort_keys=True, ensure_ascii=False, indent=2) + "\n"
         expect(len(index.encode("utf-8")) <= MAX_METADATA, "Index exceeds its size limit")
         (staged / "codemods-index.json").write_text(index, encoding="utf-8", newline="\n")
+        if extras_mods:
+            extras_doc = {
+                "schema_version": 1,
+                "repo": repo,
+                "mods": extras_mods,
+            }
+            extras_text = json.dumps(extras_doc, sort_keys=True, ensure_ascii=False, indent=2) + "\n"
+            expect(len(extras_text.encode("utf-8")) <= MAX_METADATA, "Extras index exceeds its size limit")
+            (staged / "codemods-extras.json").write_text(extras_text, encoding="utf-8", newline="\n")
         (staged / "SHA256SUMS.txt").write_text("".join(checksums), encoding="ascii", newline="\n")
         staged.rename(output)
 

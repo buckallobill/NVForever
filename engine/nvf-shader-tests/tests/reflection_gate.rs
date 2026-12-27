@@ -7,7 +7,7 @@
 //! impact decals; terrain, grass, tree leaves; the NIF fragment without the opt-in) compiles
 //! without reading it, as it did without `ENVIRONMENT_MAP`.
 
-mod support;
+use crate::support;
 use support::{Compiled, Compiler};
 
 /// Whether Naga reports static fragment usage of the global at `group`, `binding`.

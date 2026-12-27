@@ -7,7 +7,7 @@ areas = ["renderer", "graphics"]
 paths = [
   "engine/nvforever/src/rtgi_volume.rs", "engine/nvforever/src/rtgi_volume/entry*", "engine/nvforever/src/rtgi_volume/entry/**", "engine/nvforever/src/rtgi_volume/gpu.rs",
   "engine/nvforever/src/rtgi_volume/admit.rs", "engine/nvforever/src/rtgi_volume/plan.rs", "engine/nvforever/src/rtgi_collect*", "engine/nvforever/src/rtgi_collect/**",
-  "engine/nvf-rtgi-live/src/**", "engine/nvf-play/src/loading.rs",
+  "engine/nvf-rtgi-live/src/**", "engine/nvf-play/src/loading.rs", "engine/nvf-base/src/loading.rs",
 ]
 env = { NVF_PLAY_DEBUG_RTGI_ENTRY = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]

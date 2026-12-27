@@ -14,7 +14,7 @@ A live tool is a panel over the running game: the visual preset editor today
   with `--play`. No camera carries an egui context until a tool opens, and the close frees
   what egui left behind (its view link and its textures) [observed: the code; the
   `tool-panel` smoke scenario].
-- **The tool kit** (`engine/nvf-play/src/tool_kit/`, slice 1 of #6016): one egui toolkit
+- **The tool kit** (`engine/nvf-tool-kit/`, slice 1 of #6016): one egui toolkit
   and one look for every tool. A tool asks for a `ToolWindow` and fills it with rows; the
   kit draws them and egui does the interaction [design].
 

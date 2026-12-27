@@ -136,6 +136,16 @@ declare hooks: {
 
 declare ui: {
     show_message: (message: string) -> (),
+    --- API 0.4. 1 to 8 buttons. Returns the box's id at once; the press comes to
+    --- on_event as "message-box-answer" with that `id` and `answer`, the button counted
+    --- from 0. It needs no subscription and no `events` permission.
+    show_message_box: (message: string, buttons: { string }) -> number,
+    --- API 0.4. A menu tile's trait by its path, such as "HUDMainMenu/Box/text".
+    set_text: (path: string, value: string) -> (),
+    --- API 0.4.
+    set_float: (path: string, value: number) -> (),
+    --- API 0.4.
+    get_float: (path: string) -> number,
 }
 
 declare globals: {
@@ -189,6 +199,12 @@ declare forms: {
     resolve: (plugin: string, local_id: number) -> FormId,
     by_editor_id: (name: string) -> FormId?,
     value: (id: FormId) -> { form: FormId },
+    --- API 0.4. The form's displayed name.
+    name: (id: FormId) -> string?,
+    --- API 0.4.
+    editor_id: (id: FormId) -> string?,
+    --- API 0.4. The record's four letters, such as "ARMO". Raises for an unknown form.
+    form_type: (id: FormId) -> string,
 }
 
 export type BlendMode = "add" | "multiply" | "override"
@@ -1696,6 +1712,26 @@ export type DialogueSceneSpec = {
     allow_escape: boolean?,
 }
 
+export type BipedSlot =
+    "head" | "hair" | "upper-body" | "left-hand" | "right-hand" | "weapon" | "pip-boy"
+    | "backpack" | "necklace" | "headband" | "hat" | "eye-glasses" | "nose-ring"
+    | "earrings" | "mask" | "choker" | "mouth-object" | "body-addon1" | "body-addon2"
+    | "body-addon3"
+
+export type ApparelBonus = {
+    actor_value: string,
+    magnitude: number,
+    conditional: boolean,
+}
+
+export type ApparelStats = {
+    damage_threshold: number,
+    damage_resistance: number,
+    slots: { BipedSlot },
+    full_condition: number,
+    bonuses: { ApparelBonus },
+}
+
 declare nvf: {
     hud_overlay: typeof(hud_overlay),
     combat: typeof(combat),
@@ -1770,6 +1806,85 @@ declare nvf: {
         open_dialogue_scene: (spec: DialogueSceneSpec) -> (number?, HostError?),
         set_dialogue_stage: (scene: number, stage: DialogueStageSpec) -> (boolean?, HostError?),
         close_dialogue_scene: (scene: number) -> (boolean?, HostError?),
+    },
+
+    forms_v04: {
+        --- Requires `game.read`. The figures as the game uses them now.
+        apparel: (id: FormId) -> (ApparelStats?, HostError?),
+    },
+
+    -- A co-op revive (the revive itself is the engine's). Its events come to the
+    -- global function on_coop_revive_event(e), with e.kind one of "player_downed" /
+    -- "player_up" ({ peer_id }), "revive_given" ({ target_peer, item }) and
+    -- "revived" ({ by_peer }).
+    coop_revive_v04: {
+        -- This player's revives use `item` (an ingestible carried) instead of a
+        -- Stimpak; nil takes the claim back.
+        set_revive_item: (item: number?) -> (boolean?, HostError?),
+        downed_peers: () -> { number },
+        subscribe: (kind: "player-downed" | "player-up" | "revive-given" | "revived") -> (),
+        unsubscribe: (kind: "player-downed" | "player-up" | "revive-given" | "revived") -> (),
+    },
+
+    -- A second action beside an object's own activation (input.bind). The press of
+    -- Ready Item on the claimed reference calls the global on_second_action(target).
+    second_action_v04: {
+        set: (target: number, word: string, activate_word: string?) -> (boolean?, HostError?),
+        clear: () -> (),
+    },
+
+    -- The mod's own words in the player's language: assets/lang/<id>.toml in the
+    -- package, [words] "English" = "translation". No permission.
+    lang_v04: {
+        language: () -> string,
+        translate: (text: string) -> string,
+    },
+
+    -- A premade character for split screen's player 2 (content.define): seven
+    -- S.P.E.C.I.A.L. values, three tagged skills by actor value code, one trait by
+    -- the perk's Editor ID (or none).
+    split_premades_v04: {
+        register: (spec: { name: string, special: { number }, tags: { number }, trait: string? }) -> (boolean?, HostError?),
+    },
+
+    -- Laying an actor down, the player (0x14) included (game.write).
+    actor_control_v04: {
+        -- False when it cannot be knocked down now. shove: game units a second.
+        knock_down: (actor: number, shove: { x: number, y: number, z: number }?) -> (boolean?, HostError?),
+        -- Held, it stays down until this is called with false, or the mod unloads.
+        set_held_down: (actor: number, held: boolean) -> (boolean?, HostError?),
+    },
+
+    -- The screen's size in logical pixels, the unit of a stroke's width and a
+    -- circle's radius (ui.overlay). nil before there is a window.
+    screen_v04: {
+        size: () -> { width: number, height: number }?,
+    },
+
+    -- Two reads of the world (game.read).
+    world_read_v04: {
+        -- The enabled references in `of`'s cell within `radius`, nearest first,
+        -- whether or not they have a physics body. form_types: {"LIGH", ...}.
+        refs_near: (of: number, radius: number, form_types: { string }?, max_count: number?) -> ({ number }?, HostError?),
+        -- The forms the base's script names.
+        script_forms: (base: number) -> ({ number }?, HostError?),
+    },
+
+    content_v04: {
+        -- content.define_perk's fields (key, name, description, clone_from, min_level,
+        -- ranks, playable) plus a picture, requirements and "only in co-op".
+        define_perk: (spec: {
+            key: string,
+            name: string,
+            description: string?,
+            clone_from: number?,
+            min_level: number?,
+            ranks: number?,
+            playable: boolean?,
+            icon: string?,
+            requirements: { { actor_value: number, at_least: number } }?,
+            coop_only: boolean?,
+        }) -> (RuntimeFormResult?, HostError?),
     },
 
     events_v04: {

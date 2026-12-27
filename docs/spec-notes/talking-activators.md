@@ -50,6 +50,11 @@ package aimed at one: `a_dialogue_package_aimed_at_a_talking_activator_talks_to_
   in GameMode once the message box is closed [observed: `fnvtool script decompile`], so
   it talks to the player after the module is installed (issue #1111; smoke
   `mq-old-world-blues-sink`). A reference never activated still does nothing.
+  In co-op a guest's game briefly runs that GameMode block after use if the script reads
+  no box's button. In Party mode the host looks for a matching activator near the guest
+  when the speaker is out of reach. The host plays the greeting and replies at that
+  activator, in the actor's voice, without running the lines' result scripts again
+  [design, #9917: coop-guest-services.md §3.1, coop-quest-sync.md §8].
 - **Who speaks**: the activator's talking actor while it lives, else the activator itself
   [documented: SetTalkingActivatorActor "makes a talking activator use the dialogue of a
   given actor; with no actor it reverts to normal behaviour"; hypothesis: a dead actor

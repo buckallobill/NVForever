@@ -17,3 +17,6 @@ serde_json.workspace = true
 fnv-extender = { path = "../fnv-extender" }
 fnv-esm = { path = "../fnv-esm" }
 fnv-script = { path = "../fnv-script" }
+
+[lints.rust]
+unsafe_code = "forbid"

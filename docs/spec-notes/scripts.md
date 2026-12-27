@@ -188,7 +188,9 @@ the unknown opcode 0x127C) decodes with values only [observed]. The functions an
   of Project Nevada 2.5's and Unofficial Patch NVSE Plus 1.7.3's compiled scripts beside
   their source, each name with one code in every unit that has it]; 167 PipBoy, 178
   PipBoyChild [documented: xEdit wbDefinitionsCommon.pas wbAttackAnimationEnum], matching
-  `schemas/fnv/gameplay.json`'s `AttackAnimation`).
+  `schemas/fnv/gameplay.json`'s `AttackAnimation`; 229 JumpLand, 236–239 JumpLoopForward,
+  Backward, Left and Right, 241–244 JumpLandForward, Backward, Left and Right
+  [documented: https://geckwiki.com/index.php?title=AnimGroups]).
 - **enum, form type**: GetIsObjectType's parameter, stored as an animation group is
   (xEdit's `ptFormType`). 27 Container [observed: Project Nevada - Core.esm 2.5,
   `obj.GetIsObjectType Container` compiled to `B1 11 04 00 01 00 1B 00`; no shipped unit
@@ -593,7 +595,22 @@ function does. Tests run the VM in strict mode; the game runs it in lenient mode
 - **Step budget**: each statement and call counts; a run stops after
   `RunOpts::max_steps` (100,000) with a `script_error`. Classic scripts have no loops, so
   only a runaway chain through the host (a stage result setting stages) can reach it; the
-  extender's `while` and `foreach` can. Once-per-start setup gets the Script Runner's
+  extender's `while` and `foreach` can. Menu-mode / held-page UI runs (`Game::page_tick`,
+  `Game::page_menu_event`, `MenuMode` blocks, and menu open/close handlers) get a floor
+  of `MENU_MODE_MAX_STEPS` (500,000) so nested `Label`/`GoTo` UI list sorts (such as
+  sorting large mod lists in The Mod Configuration Menu 1.5
+  [<https://www.nexusmods.com/newvegas/mods/42507>]; see `docs/spec-notes/mcm.md` for
+  the documented `MenuMode 1013` / `StartMenu/MCM` contract and form list `0x00000AE6`;
+  no committed mod-list capture [hypothesis]; demonstrated reproducibly by the synthetic
+  80-entry nested `Label`/`GoTo` sort in
+  `crates/fnv-game/tests/menumode_step_budget.rs`, taking ~175,000 steps) complete
+  without tripping the per-frame guard while infinite loops still terminate safely
+  (~37-55 ms per runaway `Label 0; GoTo 0` frame in `--release` on a laptop i7-8750H,
+  vs ~8-12 ms at 100,000 and ~154-163 ms at 2,000,000); ordinary `GameMode` frames,
+  `Game::tick` main-loop/key/delayed callbacks (even while `time_held()` is true),
+  queries, and console runs keep `GameConfig::max_steps` (`100_000` by default)
+  [design].
+  Once-per-start setup gets the Script Runner's
   budget (5,000,000): the files of `nvse\plugins\scripts`, and a run in which
   GetGameRestarted or GetGameLoaded answered true, from that answer to the end of the
   run, its nested runs included. Such setup loops over every loaded form (Vanilla SWEEP's
@@ -1026,8 +1043,8 @@ adds to the damage; RestoreActorValue takes it off, never below zero, so a value
 never restored past its permanent value [documented: the pages of those functions;
 observed: Contreras' supplies (three blocks of `RestoreActorValue <limb> 100`) left a
 head condition damaged by 40 at 100, `L5.quest.effect_start`, layer5-captures.md §9.3 b].
-DamageActorValue that leaves Health at 0 or less kills, or knocks out an essential actor
-[hypothesis: unconscious.md §2.2, whose one sighting in the original is not isolated].
+DamageActorValue that leaves less than 1 Health kills [observed: p73b, p73c, #10011], or
+knocks out an essential actor [hypothesis: unconscious.md §2.2].
 GetBaseActorValue reads the base and GetPermanentActorValue the base plus the permanent
 modifier [documented]. The override, the modifier and the damage are per reference in
 `RefExtra` (`actor_values`, `av_permanent`, `av_damage`); the permanent value of

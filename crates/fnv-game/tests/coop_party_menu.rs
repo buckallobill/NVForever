@@ -60,7 +60,7 @@ fn plugin_bytes() -> Vec<u8> {
             "TestRadioScript",
             "short iBox\nshort iButton\nshort iSmashed\nshort iLeft\nshort iDone\n\
              begin OnActivate\nif IsActionRef player\nShowMessage TestRadioMsg\nset iBox to 1\nendif\nend\n\
-             begin GameMode\nif iBox == 1\nset iButton to GetButtonPressed\nif iButton == 2\nset iSmashed to 1\nplayer.AddItem TestScrap 1\nShowMessage TestRadioDoneMsg\nset iBox to 2\nelseif iButton == 0\nset iLeft to 1\nset iBox to 0\nendif\nelseif iBox == 2\nif GetButtonPressed == 0\nset iDone to 1\nset iBox to 0\nendif\nendif\nend\n",
+             begin GameMode\nif iBox == 1\nset iButton to GetButtonPressed\nif iButton == 2\nset iSmashed to 1\nplayer.AddItem TestScrap 1\nShowMessage TestRadioDoneMsg iButton\nset iBox to 2\nelseif iButton == 0\nset iLeft to 1\nset iBox to 0\nendif\nelseif iBox == 2\nif GetButtonPressed == 0\nset iDone to 1\nset iBox to 0\nendif\nendif\nend\n",
             RADIO_VARS,
         ),
         // A campfire's pattern: a box, its button read in GameMode, then a menu on the screen.
@@ -81,8 +81,9 @@ fn plugin_bytes() -> Vec<u8> {
         MSG,
         &[sub(b"EDID", z("TestRadioMsg")), sub(b"DESC", z("A radio.")), sub(b"ITXT", z("Leave")), sub(b"ITXT", z("Rig")), sub(b"ITXT", z("Smash")), sub(b"DNAM", u32s(&[1]))],
     );
-    // A box with no choices (OK only), shown after button 2.
-    let done = record(b"MESG", 0, DONE_MSG, &[sub(b"EDID", z("TestRadioDoneMsg")), sub(b"DESC", z("Smashed.")), sub(b"DNAM", u32s(&[1]))]);
+    // A box with no choices (OK only), shown after button 2, its text taking a number as a
+    // trap's refusal does (#8621).
+    let done = record(b"MESG", 0, DONE_MSG, &[sub(b"EDID", z("TestRadioDoneMsg")), sub(b"DESC", z("Needs %.0f of something.")), sub(b"DNAM", u32s(&[1]))]);
     let misc = record(b"MISC", 0, SCRAP, &[sub(b"EDID", z("TestScrap"))]);
     // The player's base: the player's inventory (`World::inventory`).
     let npc = record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player"))]);
@@ -155,7 +156,7 @@ fn the_host_runs_a_guests_use_of_the_radio_sends_the_box_and_runs_its_button() {
     let none = BTreeMap::new();
     let mark = g.events.len();
     let r = g.party_activate(1, None, &none, FormId(R_RADIO));
-    assert_eq!(r, MenuReply { then: MenuThen::Shown { message: FormId(MSG), buttons: 3, hidden: vec![] }, items: vec![] });
+    assert_eq!(r, MenuReply { then: MenuThen::Shown { message: FormId(MSG), buttons: 3, hidden: vec![], vars: vec![] }, items: vec![] });
     assert_eq!(var(&g, R_RADIO, "iBox"), 1.0, "the radio's OnActivate ran on the host's world, for the player");
     // Not on the host's screen.
     assert!(g.message_box.is_none() && g.boxes.is_empty() && g.menu.is_none(), "{:?} {:?} {:?}", g.message_box, g.boxes, g.menu);
@@ -163,7 +164,8 @@ fn the_host_runs_a_guests_use_of_the_radio_sends_the_box_and_runs_its_button() {
     // Button 2: the radio's GameMode reads the button now; the scrap is the guest's, not the host's.
     let r = g.party_button(1, None, &none, 2);
     // The box with only OK shown after button 2 goes to the guest too.
-    assert_eq!(r, MenuReply { then: MenuThen::Shown { message: FormId(DONE_MSG), buttons: 0, hidden: vec![] }, items: vec![(FormId(SCRAP), 1)] });
+    // Its number goes with it (#8621).
+    assert_eq!(r, MenuReply { then: MenuThen::Shown { message: FormId(DONE_MSG), buttons: 0, hidden: vec![], vars: vec![2.0] }, items: vec![(FormId(SCRAP), 1)] });
     assert_eq!(var(&g, R_RADIO, "iSmashed"), 1.0);
     assert_eq!(count(&mut g, SCRAP), 0, "the host's own items are untouched");
     assert!(g.message_box.is_none() && g.boxes.is_empty(), "not on the host's screen: {:?} {:?}", g.message_box, g.boxes);
@@ -220,7 +222,7 @@ fn the_guests_game_asks_the_host_shows_its_box_and_sends_the_button() {
     // Asked once until the host answers.
     g.activate(FormId::PLAYER_REF, FormId(R_RADIO), ActMode::Hand).unwrap();
     assert!(g.party.out.is_empty());
-    g.party_menu_reply(MenuReply { then: MenuThen::Shown { message: FormId(MSG), buttons: 3, hidden: vec![1] }, items: vec![] });
+    g.party_menu_reply(MenuReply { then: MenuThen::Shown { message: FormId(MSG), buttons: 3, hidden: vec![1], vars: vec![] }, items: vec![] });
     assert_eq!(g.message_box.as_ref().and_then(|b| b.owner.as_deref()), Some(HOST_BOX));
     assert_eq!(g.boxes, vec![FormId(MSG)], "the box is on the guest's screen");
     assert!(g.press_button(1).is_err(), "a button hidden for the guest");
@@ -228,7 +230,13 @@ fn the_guests_game_asks_the_host_shows_its_box_and_sends_the_button() {
     g.party_menu_tick();
     assert_eq!(std::mem::take(&mut g.party.out), vec![Request::Button { index: 2 }]);
     assert!(g.message_box.is_none() && g.boxes.is_empty());
-    g.party_menu_reply(MenuReply { then: MenuThen::Shown { message: FormId(DONE_MSG), buttons: 0, hidden: vec![] }, items: vec![(FormId(SCRAP), 1)] });
+    let mark = g.events.len();
+    g.party_menu_reply(MenuReply { then: MenuThen::Shown { message: FormId(DONE_MSG), buttons: 0, hidden: vec![], vars: vec![28.0] }, items: vec![(FormId(SCRAP), 1)] });
+    let text = g.events[mark..].iter().find_map(|e| match &e.kind {
+        EventKind::MessageShown { message, text, .. } if *message == FormId(DONE_MSG) => text.clone(),
+        _ => None,
+    });
+    assert_eq!(text.as_deref(), Some("Needs 28 of something."), "formatted with the host's number (#8621)");
     assert_eq!(count(&mut g, SCRAP), 1, "the scrap the host's script gave the guest");
     assert_eq!(g.boxes, vec![FormId(DONE_MSG)], "the box with only OK is on the guest's screen");
     g.press_button(0).unwrap();
@@ -274,7 +282,7 @@ fn menu_wait_uses_real_clock_timeout_and_late_reply_only_applies_items() {
     assert_eq!(g.party.notice, Some(Notice::NoAnswer));
     // A late reply arriving after timeout applies item changes without opening an old box.
     g.party_menu_reply_late(&MenuReply {
-        then: MenuThen::Shown { message: FormId(MSG), buttons: 3, hidden: vec![] },
+        then: MenuThen::Shown { message: FormId(MSG), buttons: 3, hidden: vec![], vars: vec![] },
         items: vec![(FormId(SCRAP), 1)],
     });
     assert!(g.message_box.is_none() && g.boxes.is_empty());
@@ -293,7 +301,7 @@ fn party_off_clears_host_box_and_waiting_without_button_relays_preserving_unrela
     g.show_box_buttons(FormId(DONE_MSG), 1);
     g.party.menu.waiting = Some(4.0);
     g.party_menu_reply(MenuReply {
-        then: MenuThen::Shown { message: FormId(MSG), buttons: 3, hidden: vec![] },
+        then: MenuThen::Shown { message: FormId(MSG), buttons: 3, hidden: vec![], vars: vec![] },
         items: vec![],
     });
     assert_eq!(g.boxes, vec![FormId(DONE_MSG), FormId(MSG)]);
@@ -321,7 +329,7 @@ fn party_off_clears_host_box_and_waiting_without_button_relays_preserving_unrela
 
     // 3. A MenuReply arriving while party is off applies item deltas without reopening the box.
     g.party_menu_reply(MenuReply {
-        then: MenuThen::Shown { message: FormId(MSG), buttons: 3, hidden: vec![] },
+        then: MenuThen::Shown { message: FormId(MSG), buttons: 3, hidden: vec![], vars: vec![] },
         items: vec![(FormId(SCRAP), 2)],
     });
     assert_eq!(g.message_box.as_ref().and_then(|b| b.owner.as_deref()), Some("local"));

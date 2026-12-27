@@ -12,8 +12,15 @@
 //!   the keyboard) only leaves it, or on the controller's classic screen returns
 //!   (`crate::vats_mode::read_keys`) [design, #2311: B is a controller's back button;
 //!   leaving and opening the Pip-Boy on its release was reported as a bug].
-//! - The light is not held by a script's `DisablePlayerControls` (the Pip-Boy flag holds
-//!   only the inventory, `menu::open_menus`) [design].
+//! - While a script's `DisablePlayerControls` holds the Pip-Boy group, as at a new game before
+//!   Doc Mitchell gives the Pip-Boy, the player's key does not switch the light on
+//!   ([`key_may_switch`], #8950); held, it does nothing (the inventory its release asks for
+//!   is held by the same lock, `menu::open_menus`). Whether a Pip-Boy is worn, or carried at
+//!   all, makes no difference [observed: p86a_pipboy_light_without_a_pipboy_8950,
+//!   p86b_pipboy_light_without_a_pipboy_8950]. Not measured, and left free of the lock
+//!   [hypothesis]: switching off a light that is on, and a script's `TogglePipBoyLight`
+//!   ([`script_light`]). The holds that are not a script's (a seamless crossing, a drink)
+//!   leave the light alone [design].
 //! - nvforever draws it (`flashlight.rs`): a spot light on the player's camera while
 //!   [`Flashlight::on`].
 //! - It is the Pip-Boy light of the scripts too: TogglePipBoyLight reads it and switches
@@ -60,6 +67,20 @@ impl Flashlight {
         self.toggles += 1;
         info!("flashlight: {}", if self.on { "on" } else { "off" });
     }
+}
+
+/// Whether the player's key may switch the light: on only while no script holds the Pip-Boy
+/// controls (`locked`) [observed: p86a_pipboy_light_without_a_pipboy_8950,
+/// p86b_pipboy_light_without_a_pipboy_8950], off always [hypothesis: not measured, #8950].
+pub fn key_may_switch(on: bool, locked: bool) -> bool {
+    on || !locked
+}
+
+/// Whether a script holds the Pip-Boy controls now (not a crossing's or a drink's own hold,
+/// `seamless::fade::lock_holder`).
+fn script_holds_pipboy((locks, crossing, idle): &crate::seamless::fade::LockSources) -> bool {
+    use crate::seamless::fade::{lock_holder, LockHolder};
+    locks.as_ref().is_some_and(|l| l.pipboy) && matches!(lock_holder(crossing.as_deref(), idle.as_deref(), crate::control::group::PIPBOY), LockHolder::Script)
 }
 
 /// What the Menu Mode key asks for this frame.
@@ -165,6 +186,7 @@ pub(crate) fn menu_key(
         Option<Res<crate::codemod_p3f::Phase3fBridge>>,
         Option<Res<crate::codemod_p3g::Phase3gBridge>>,
     ),
+    locks: crate::seamless::fade::LockSources,
 ) {
     // The player's Night Vision Toggle tweak: with a night-vision scope up, the light's
     // key switches its night vision instead [design: docs/design/tweaks.md].
@@ -179,7 +201,9 @@ pub(crate) fn menu_key(
     let playing = *state.get() == PlayState::Playing
         && !phase3f.is_some_and(|b| b.has_modal_open())
         && !phase3g.is_some_and(|b| b.is_devtools_open());
-    let light_on_hold = !input.bindings.split_moved(Control::ToggleLight);
+    // The night-vision switch is the scope's, not the Pip-Boy light's: the lock leaves it alone.
+    let may = nv.is_some() || key_may_switch(light.on, script_holds_pipboy(&locks));
+    let light_on_hold = may && !input.bindings.split_moved(Control::ToggleLight);
     let threshold = hold_seconds(sim.as_ref().and_then(|s| s.world.setting_f32("fPlayerPipBoyLightTimer")));
     match hold.step_with_threshold(input.pressed(Control::MenuMode), input.just_pressed(Control::MenuMode), time.delta_secs(), playing, light_on_hold, threshold) {
         KeyOutcome::Nothing => {}
@@ -191,7 +215,11 @@ pub(crate) fn menu_key(
     // The Tweaks tab's own light key [design: docs/design/tweaks.md]; with a controller,
     // Toggle Light's own binding once it has one.
     if playing && input.just_pressed(Control::ToggleLight) {
-        toggle(&mut light);
+        if may {
+            toggle(&mut light);
+        } else {
+            info!("flashlight: Toggle Light ignored, a script has disabled the player's controls (Pip-Boy)");
+        }
     }
 }
 
@@ -272,6 +300,52 @@ mod tests {
         h.step(true, true, 0.016, true);
         h.step(true, false, 0.016, false);
         assert_eq!(h.step(false, false, 0.016, true), KeyOutcome::Nothing);
+    }
+
+    /// The app of [`menu_key`] with the script's Pip-Boy lock on or off and the light on or
+    /// off: Menu Mode held for `secs`, then let go. Gives the light after it and how many
+    /// times the inventory was asked for.
+    fn hold_in_app(locked: bool, on: bool, secs: f32) -> (bool, usize) {
+        use crate::control::ControlLocks;
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin))
+            .init_state::<PlayState>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<crate::bindings::Bindings>()
+            .init_resource::<MenuKeyHold>()
+            .insert_resource(Flashlight { on, toggles: 0 })
+            .insert_resource(ControlLocks { pipboy: locked, ..Default::default() })
+            .add_message::<OpenInventory>()
+            .add_systems(Update, menu_key);
+        app.world_mut().resource_mut::<NextState<PlayState>>().set(PlayState::Playing);
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_millis(50)));
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Tab);
+        for _ in 0..(secs / 0.05).round() as usize {
+            app.update();
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear();
+        }
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::Tab);
+        app.update();
+        let asked = app.world().resource::<Messages<OpenInventory>>().len();
+        (app.world().resource::<Flashlight>().on, asked)
+    }
+
+    /// #8950: with the Pip-Boy controls held by a script, holding Menu Mode lights nothing;
+    /// with them free it does, with no Pip-Boy in the world at all.
+    #[test]
+    fn a_script_lock_keeps_the_key_from_lighting() {
+        assert_eq!(hold_in_app(false, false, 2.0), (true, 0), "free: the hold lights it and opens nothing");
+        assert!(!hold_in_app(true, false, 2.0).0, "locked: the hold lights nothing");
+        assert!(!hold_in_app(true, true, 2.0).0, "locked, already on: the hold still switches it off");
+        assert_eq!(hold_in_app(false, false, 0.3), (false, 1), "a tap opens the inventory");
+    }
+
+    #[test]
+    fn on_needs_the_lock_free_and_off_does_not() {
+        assert!(key_may_switch(false, false) && key_may_switch(true, false) && key_may_switch(true, true));
+        assert!(!key_may_switch(false, true));
     }
 
     #[test]

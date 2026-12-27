@@ -1,0 +1,16 @@
+[[scenario]]
+name = "ttw-megaton-explosion-turn"
+source = "#10059: an explosion a script places takes the rotation of the reference it is placed at (docs/spec-notes/explosion-effects.md section 10). Megaton's nearly flat mushroom cloud, placed at DemoNukeMarker (0x0A01E6FA, turned 55.9 degrees), faces Tenpenny Tower's balcony"
+note = "Needs Tale of Two Wastelands' masters in the Data folder (skipped otherwise; the owner's merged folder, run with --data on it). From the balcony, looking at Megaton 72,600 units away; at 10 s a script call does what the detonator's script does. For the eye, megaton_turn_0 to _4 (3, 9, 15, 30 and 45 s after it): the cloud has a stem and a cap, seen from its face; at this distance about 11 pixels per 1,000 units in a 1,280-pixel picture"
+areas = ["combat", "particles", "ttw"]
+paths = ["engine/nvforever/src/shot_fx.rs", "engine/nvf-play/src/combat.rs", "crates/fnv-game/src/functions/objects.rs"]
+data_files = ["Fallout3.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_UNSEEN = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_LOOK = "5:56:-2", NVF_PLAY_TEST_SCRIPT = "10:call:0x0A01E6FA:PlaceAtMe:MegatonNuke:1", NVF_PLAY_TEST_SHOTS = "13:megaton_turn_0.png,19:megaton_turn_1.png,25:megaton_turn_2.png,40:megaton_turn_3.png,55:megaton_turn_4.png" }
+args = ["--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--world", "Wasteland", "--pos=-62730,-66687,17706", "--hour", "12", "--play", "--no-voice", "--no-messages"]
+run_seconds = 58
+timeout = 900
+expect = [
+  { re = 'combat: explosion MegatonNuke at \(-266\d, -2592\d, 1312\d\)', label = "it goes off at the marker, where Megaton stands" },
+  { re = 'shot fx: explosion MegatonNuke turned \(.*, 55\.\d\) deg as the reference it was placed at', label = "its model is turned as the marker" },
+]
+forbid = ["explosion MegatonNuke always uses the world's orientation"]

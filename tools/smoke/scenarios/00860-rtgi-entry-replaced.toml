@@ -6,7 +6,7 @@ requires = ["NVF_SMOKE_DEV_AIDS"]
 areas = ["renderer", "graphics"]
 paths = [
   "engine/nvforever/src/rtgi_volume.rs", "engine/nvforever/src/rtgi_volume/entry*", "engine/nvforever/src/rtgi_volume/entry/**", "engine/nvforever/src/rtgi_volume/gpu.rs",
-  "engine/nvforever/src/rtgi_volume/plan.rs", "engine/nvforever/src/rtgi_collect/worker.rs", "engine/nvf-play/src/loading.rs",
+  "engine/nvforever/src/rtgi_volume/plan.rs", "engine/nvforever/src/rtgi_collect/worker.rs", "engine/nvf-play/src/loading.rs", "engine/nvf-base/src/loading.rs",
 ]
 env = { NVF_PLAY_DEBUG_RTGI_ENTRY = "1", NVF_PLAY_DEBUG_RTGI_ENTRY_AGAIN = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "12:coc GSProspectorSaloonInterior;22:close" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]

@@ -221,6 +221,25 @@ impl Package {
         Ok(crate::read_bounded_handle(file, meta, max_bytes)?)
     }
 
+    /// The package's own words in language `id` (`assets/lang/<id>.toml`,
+    /// `crate::lang`); empty for English, for a language it has no file for, and for a
+    /// file that cannot be read as one (logged).
+    pub fn lang_words(&self, id: &str) -> std::collections::BTreeMap<String, String> {
+        if id == crate::lang::ENGLISH || !crate::lang::valid_language_id(id) {
+            return Default::default();
+        }
+        let Ok(bytes) = self.read_asset(&format!("assets/lang/{id}.toml"), crate::lang::MAX_LANG_BYTES) else {
+            return Default::default();
+        };
+        match std::str::from_utf8(&bytes).map_err(|e| e.to_string()).and_then(crate::lang::parse) {
+            Ok(words) => words,
+            Err(e) => {
+                tracing::warn!("codemod[{}]: assets/lang/{id}.toml is not read: {e}", self.manifest.id);
+                Default::default()
+            }
+        }
+    }
+
     /// Canonical root directory of this package (for confined sub-asset resolution).
     pub fn folder(&self) -> &Path {
         &self.folder

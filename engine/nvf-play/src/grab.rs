@@ -40,6 +40,7 @@
 //! after the view is turned to that reference's body) while the view turns right by the
 //! degrees, then let go (or, with `throw`, Use pressed first).
 
+use crate::sim::RefNames as _;
 use crate::activate::pick::REACH;
 use crate::activate::{Target, Targeted};
 use crate::bindings::{Control, ControlInput};

@@ -319,6 +319,14 @@ impl RewardLedger {
         }
     }
 
+    /// `items` of the script that runs now are not for the guests, who ask for their own
+    /// (`crate::coop_quest_tools::Supply`).
+    pub fn not_handed_out(&mut self, items: &std::collections::BTreeSet<FormId>) {
+        if let Some(r) = self.scripted.as_mut() {
+            r.giving.retain(|(item, _)| !items.contains(item));
+        }
+    }
+
     /// The script run [`Self::open_script`] opened ended: its hand-outs become one batch
     /// for the guests if it is for a quest and took nothing from the player. The count.
     pub fn close_script(&mut self) -> usize {

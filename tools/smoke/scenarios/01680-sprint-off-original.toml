@@ -2,7 +2,7 @@
 name = "sprint-off-original"
 source = "#3000 (engine/nvf-play/src/sprint.rs, engine/nvf-play/src/bindings.rs): with Sprint off (the default) Left Shift is Run's as in the original: held while running it walks, and nothing sprints or spends AP for it; Sprint has no key"
 areas = ["player-body"]
-paths = ["engine/nvf-play/src/sprint.rs", "engine/nvf-play/src/player.rs", "engine/nvf-play/src/bindings.rs"]
+paths = ["engine/nvf-play/src/sprint.rs", "engine/nvf-play/src/player.rs", "engine/nvf-base/src/player.rs", "engine/nvf-play/src/bindings.rs"]
 env = { NVF_PLAY_TEST_MOVE = "5:1:0,12:0:0", NVF_PLAY_TEST_KEYS = "6:shift:4" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12"]
 run_seconds = 13

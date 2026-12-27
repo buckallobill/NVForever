@@ -1890,8 +1890,8 @@ fn perk_entry_points_change_the_hit() {
 }
 
 /// Reload speed from Agility: 0.5 + 0.1 × Agility times the clip's speed, so a reload
-/// takes 5/3 as long at Agility 1 and 2/3 as long at 10 [hypothesis: observer check
-/// 9672-agility-weapon-handling-times]; a round-by-round reload's parts all scale.
+/// takes 5/3 as long at Agility 1 and 2/3 as long at 10 [observed: combat-rules.md §2
+/// "Reload speed", #9672]; a round-by-round reload's parts all scale.
 #[test]
 fn reload_time_follows_agility() {
     use fnv_combat::attack::reload_rate;

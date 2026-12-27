@@ -344,6 +344,13 @@ expression parser), `vm.rs` (`xeval`).
   Notation; Binary Notation]. `/* … */` comments may span lines [documented: xNVSE 6.1.7].
   `expr.Function args` calls a function on a result or an element [documented: NVSE
   Expressions `.`].
+- **Lines and continuations** (Nuclear Sunset A ports): an open line whose parentheses
+  are unclosed continues on lines starting with `+`, and a closing `)` line continues a
+  line after `+` (parentheses inside quotes do not count) [observed: WordleHack.esm and
+  wGames.esm, 2026-12-13; hypothesis: lines continue only so]. `Begin Function Function {…}`
+  drops the repeated `Function` word [observed: NS.esm ships three such units with compiled
+  bytes, 2026-12-13].
+
 - **User-defined functions** (A11): `Begin Function {a, b}` is a block of event code
   0x7F00, NVForever's own (`ir::FUNCTION_BLOCK`), whose parameter block lists the
   parameter variables [documented: User Defined Function: an object script holding only

@@ -657,6 +657,8 @@ pub fn leave(
     mut winit: ResMut<WinitSettings>,
     _main_thread: NonSendMarker,
 ) {
+    #[cfg(target_os = "android")]
+    let _ = &run_time;
     let handoff = &mut *handoff;
     let why = refused.read().last().map(|r| r.0.clone());
     let request = asked.read().last().cloned().map(Some).or(to_menu.read().last().map(|_| None)).or(why.is_some().then_some(None));

@@ -22,3 +22,6 @@ rayon = "1"
 nvf-test-data = { path = "../nvf-test-data" }
 # The archives, for the real-data test of the `.tri` reader (skipped without game data).
 fnv-vfs = { path = "../fnv-vfs" }
+
+[lints.rust]
+unsafe_code = "forbid"

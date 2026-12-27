@@ -3,7 +3,7 @@ name = "start-residents-after-screen-aid"
 source = "test aid NVF_START_ACTORS_UNDER_SCREEN=0 draws the start's residents after its loading screen, three a frame, as before they were drawn under it (docs/design/loading-screen.md §1a): the twin of start-residents-under-screen"
 note = "passed on #3081's first revision (99ae69440, its description)"
 areas = ["loading", "ai"]
-paths = ["engine/nvforever/src/residents.rs", "engine/nvf-play/src/loading.rs"]
+paths = ["engine/nvforever/src/residents.rs", "engine/nvf-play/src/loading.rs", "engine/nvf-base/src/loading.rs"]
 env = { NVF_START_ACTORS_UNDER_SCREEN = "0", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }
 args = ["--cell", "Novac", "--play", "--hour", "22", "--no-voice", "--no-messages"]
 run_seconds = 6

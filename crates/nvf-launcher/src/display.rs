@@ -183,6 +183,13 @@ pub fn frame_gen_choices() -> Vec<Choice> {
     vec![choice("Off", "off"), choice("FSR 3.1", "fsr"), choice("DLSS", "dlss")]
 }
 
+/// HDR output (hdr.rs `hdr_saved`): Off and On, each keeping the calibration the INI's value
+/// `v` has after them (`On;peak=1000;paper=200`).
+pub fn hdr_choices(v: &str) -> Vec<Choice> {
+    let calibration = v.find(';').map_or("", |i| &v[i..]);
+    ["Off", "On"].map(|w| choice(w, format!("{w}{calibration}"))).to_vec()
+}
+
 /// Shared list aliases for the values that do not depend on a display or language directory.
 pub(crate) fn common_choices(key: &str) -> Option<Vec<Choice>> {
     match key {
@@ -363,6 +370,16 @@ pub fn monitors() -> Vec<Monitor> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hdr_keeps_its_calibration() {
+        let v = "Off;peak=1000;paper=200";
+        let c = hdr_choices(v);
+        assert_eq!(chosen("hdr-output", &c, v), Some(0));
+        assert_eq!((c[1].label.as_str(), c[1].stored.as_str()), ("On", "On;peak=1000;paper=200"));
+        assert_eq!(hdr_choices("On")[0].stored, "Off");
+        assert!(engine("hdr.rs").contains(r#"format!("{};peak={};paper={}""#), "the row's form in the INI");
+    }
 
     fn engine(file: &str) -> String {
         std::fs::read_to_string(format!("{}/../../engine/nvforever/src/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap()

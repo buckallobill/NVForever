@@ -11,7 +11,7 @@ paths = [
   "crates/fnv-extender/src/nvse_jg9.rs",
   "engine/nvf-play/src/phys.rs",
   "engine/nvf-play/src/jip_physics.rs",
-  "engine/nvf-play/src/player.rs",
+  "engine/nvf-play/src/player.rs", "engine/nvf-base/src/player.rs",
   "engine/nvf-play/src/script.rs",
   "engine/nvf-play/src/script_input.rs",
 ]

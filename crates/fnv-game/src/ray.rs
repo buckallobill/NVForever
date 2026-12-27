@@ -40,8 +40,9 @@ pub struct Hit {
 }
 
 /// A cast from one game-space point toward another: the first hit along the segment,
-/// `None` for no hit.
-pub type Cast<'a> = dyn Fn([f32; 3], [f32; 3], CastKind) -> Option<Hit> + 'a;
+/// `None` for no hit. Must be `Sync` because [`crate::Game::nested`] may lend the reference
+/// across an OS thread hop while the calling thread waits.
+pub type Cast<'a> = dyn Fn([f32; 3], [f32; 3], CastKind) -> Option<Hit> + Sync + 'a;
 
 thread_local! {
     static CASTER: Cell<Option<*const Cast<'static>>> = const { Cell::new(None) };
@@ -49,10 +50,9 @@ thread_local! {
 
 /// Run `body` with `caster` answering [`cast`] on this thread.
 pub fn with_caster<R>(caster: &Cast<'_>, body: impl FnOnce() -> R) -> R {
-    // SAFETY: the pointer is only read by `cast` while `body` runs on this thread (or on
-    // a thread a nested script run moved to while this one waits, `Game::nested`), and
-    // `lend` takes it back out when `body` returns or unwinds, so it never outlives the
-    // borrow of `caster`.
+    // SAFETY: `Cast<'_>` is `Sync` so sharing `&Cast<'_>` across a thread hop in
+    // `Game::nested` (while this thread blocks in `join`) is sound, and `lend` restores the
+    // previous TLS slot on return or unwind so the pointer never outlives the borrow.
     let p = unsafe { std::mem::transmute::<*const Cast<'_>, *const Cast<'static>>(caster as *const Cast<'_>) };
     unsafe { lend(Some(p), body) }
 }

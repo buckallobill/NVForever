@@ -498,3 +498,64 @@ fn showoff_on_fire_weapon_engine_dispatch_and_same_frame_force_jam() {
     assert!(!app.world().resource::<Combat>().cycle.as_ref().unwrap().jammed());
     assert_eq!(app.world().resource::<WeaponAnim>().jams, 1);
 }
+
+/// The body's own put-away reaches `ShowOff:OnWeaponHolster` with the weapon equipped, so
+/// the handlers run with the world in place (#10037).
+#[test]
+fn the_bodys_holster_gives_the_equipped_weapon() {
+    let mut app = bridge_app();
+    run_nvse(
+        &mut app,
+        "SetEventHandler \"ShowOff:OnWeaponHolster\" (Begin Function {ref rW}\n\
+           PlayerREF.AuxVarSetFlt \"*holster\" (rW == ShowOffPistol) -1\n\
+           PlayerREF.AuxVarSetFlt \"*rounds\" (PlayerREF.GetItemCount TestAmmo10mm) -1\n\
+         End)",
+    );
+    step_app(&mut app, 0.05);
+    assert_eq!(nvse_num(&mut app, "PlayerREF.AuxVarSize \"*holster\""), 0.0);
+    app.world_mut().resource_mut::<WeaponAnim>().ready = false;
+    step_app(&mut app, 0.05);
+    step_app(&mut app, 0.05);
+    assert_eq!(nvse_num(&mut app, "PlayerREF.AuxVarSize \"*holster\""), 1.0);
+    assert_eq!(nvse_num(&mut app, "PlayerREF.AuxVarGetFlt \"*holster\" 0"), 1.0, "the pistol");
+    assert_eq!(nvse_num(&mut app, "PlayerREF.AuxVarGetFlt \"*rounds\" 0"), 40.0, "the inventory reads");
+}
+
+/// A scripted holster runs one handler while the body still has the weapon out; when the
+/// controls drop the ask, the body's word counts again (#10037).
+#[test]
+fn a_scripted_holster_waits_for_the_body() {
+    let mut app = bridge_app();
+    run_nvse(
+        &mut app,
+        "SetEventHandler \"ShowOff:OnWeaponHolster\" (Begin Function {ref rW}\n PlayerREF.AuxVarSetFlt \"*ev\" 0 -1\n End)\n\
+         SetEventHandler \"ShowOff:OnWeaponUnholster\" (Begin Function {ref rW}\n PlayerREF.AuxVarSetFlt \"*ev\" 1 -1\n End)",
+    );
+    step_app(&mut app, 0.05);
+    let holster = |app: &mut App| {
+        run_nvse(app, "PlayerREF.HolsterWeapon");
+        // The body is posed before the controls take the ask, then lags behind it.
+        step_app(app, 0.05);
+        app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.hud.weapon_asks.clear();
+        app.world_mut().resource_mut::<PlayerControl>().weapon_out = false;
+        for _ in 0..5 {
+            step_app(app, 0.05);
+            assert_eq!(nvse_num(app, "PlayerREF.IsWeaponOut"), 0.0);
+        }
+    };
+    holster(&mut app);
+    app.world_mut().resource_mut::<WeaponAnim>().ready = false;
+    step_app(&mut app, 0.05);
+    assert_eq!(nvse_num(&mut app, "PlayerREF.AuxVarSize \"*ev\""), 1.0, "one holster, no draw");
+
+    app.world_mut().resource_mut::<PlayerControl>().weapon_out = true;
+    app.world_mut().resource_mut::<WeaponAnim>().ready = true;
+    step_app(&mut app, 0.05);
+    holster(&mut app);
+    assert_eq!(nvse_num(&mut app, "PlayerREF.AuxVarSize \"*ev\""), 3.0);
+    // The player asks for it again before it went away.
+    app.world_mut().resource_mut::<PlayerControl>().weapon_out = true;
+    step_app(&mut app, 0.05);
+    assert_eq!(nvse_num(&mut app, "PlayerREF.IsWeaponOut"), 1.0);
+    assert_eq!(nvse_num(&mut app, "PlayerREF.AuxVarSize \"*ev\""), 4.0);
+}

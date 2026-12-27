@@ -351,3 +351,51 @@ fn actor_cell_buckets_match_full_scan_as_cells_and_presence_change() {
     g.extra.get_mut(&ACTOR_B).unwrap().current_package = None;
     check(&mut g, ACTOR_B, true);
 }
+
+/// #10036: what [`Game::apparel_bonuses`] tells of a piece is what wearing it changes.
+#[test]
+fn apparel_bonuses_are_the_modifiers_that_wearing_the_item_holds() {
+    use crate::abilities::ApparelBonus;
+    use crate::cond::{Cmp, Condition, Operand, RunOn};
+    use crate::data::MagicEffectDef;
+    let (perception, threshold) = (6, 76);
+    let mut f = fixture();
+    // Reduced Perception: Recover and Detrimental. MOD_DT without Recover only restores.
+    let reduced = FormId(0x852);
+    let mut m = f.data.magic_effects[&FormId(MOD_PER)].clone();
+    m.flags = MagicEffectDef::RECOVER | MagicEffectDef::DETRIMENTAL;
+    f.data.magic_effects.insert(reduced, m);
+    f.data.magic_effects.get_mut(&FormId(MOD_PER)).unwrap().flags = MagicEffectDef::RECOVER;
+    let effect = f.data.effect_items[&ENCH_APPAREL][0].clone();
+    let with = |id, magnitude, actor_value| crate::data::EffectItem { effect: id, magnitude, actor_value: Some(actor_value), ..effect.clone() };
+    // GetDead == 1: never, for a wearer who lives.
+    let never = Condition { cmp: Cmp::Eq, or: false, run_on: RunOn::Subject, function: 46, params: Vec::new(), rhs: Operand::Value(1.0) };
+    let mut conditional = with(FormId(MOD_PER), 9, threshold);
+    conditional.conditions.push(never);
+    f.data.effect_items.insert(ENCH_APPAREL, vec![with(FormId(MOD_PER), 4, perception), with(reduced, 1, perception), with(FormId(MOD_DT), 5, threshold), conditional]);
+
+    let mut g = game(&f);
+    let bonus = |code, amount, conditional| ApparelBonus { code, amount, conditional };
+    let told = g.apparel_bonuses(HAT_ENCH);
+    assert_eq!(told, [bonus(perception, 4.0, false), bonus(perception, -1.0, false), bonus(threshold, 9.0, true)]);
+
+    // Worn: the active effects that are modifiers, the conditional one listed inactive.
+    g.world.add_item(FormId::PLAYER_REF, HAT_ENCH, 1).unwrap();
+    g.world.equip(FormId::PLAYER_REF, HAT_ENCH).unwrap();
+    g.sync_loaded_actor_effects();
+    let worn: Vec<ApparelBonus> = g
+        .effects
+        .iter()
+        .filter(|e| e.worn == Some(HAT_ENCH))
+        .filter_map(|e| e.change.map(|c| (c, e.inactive)))
+        .filter(|(c, _)| c.kind == crate::aid::ChangeKind::Modifier)
+        .map(|(c, inactive)| bonus(c.code, c.amount, inactive))
+        .collect();
+    assert_eq!(worn, told);
+
+    // None without an enchantment, and none from one of another type.
+    assert_eq!(g.apparel_bonuses(HAT_PLAIN), []);
+    assert_eq!(g.apparel_bonuses(PISTOL_ENCH), []);
+    assert!(g.set_object_effect(HAT_ENCH, None));
+    assert_eq!(g.apparel_bonuses(HAT_ENCH), []);
+}

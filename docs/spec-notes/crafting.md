@@ -109,6 +109,9 @@ filter, what Accept makes, the prompt and every sound. The tiles ask through
 click takes the hand-built button's path. Physical keys stay the model's; a script's MenuTapKey
 still follows the file's `_PCButton_A` and `_PCButton_X`. The wheel moves the selection, as in
 the hand-built menu. The pointer selects only after moving and does not scroll the list.
+The hand-built list's scroll bar takes the mouse (`crafting::scroll_bar`) [design, #10129]: the
+arrows step a row, the track pages, the marker is held by the bar's whole width and drags the
+list; the choice stays.
 
 **The rows**. Each recipe is a row of `RM_list_template` in `RM_Items_InventoryList`, kept by
 its form. `ListItemText` holds the hand-built label, `RM_list_template_ItemValue` is empty, the

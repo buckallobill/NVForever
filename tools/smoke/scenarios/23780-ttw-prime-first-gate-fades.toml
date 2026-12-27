@@ -1,0 +1,14 @@
+[[scenario]]
+name = "ttw-prime-first-gate-fades"
+source = "#9534: the field of the first gate on Liberty Prime's march starts to fade as he steps up to it, not some 16 s later while he shoots at what is behind it"
+note = "Needs Tale of Two Wastelands' Data folder in NVF_TTW_DATA. Take It Back! is brought to the march by its own stages, and he walks to the gate by his own package: he is not named in --npc-packages, so he is managed as in a player's game. Trigger MQ11LDTrigEvent01a (0x0A07FC3A) asks the field for Backward with flag 0 while its Forward loop runs. 0.1 s in the run of 2026-12-26"
+areas = ["animation", "scripts"]
+paths = ["engine/nvforever/src/object_anims.rs"]
+requires = ["NVF_TTW_DATA"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.5", NVF_PLAY_TEST_CONSOLE = "4:setstage 0A06023F 1;4.4:close;6:setstage 0A06023F 10;6.4:close;8:0A05FD25.moveto 0A060A3C -1500 0 0;8.4:close;9:set MQ11.LDSequenceStart to 1;9.4:close;10:0A05FD25.evp;10.4:close" }
+args = ["--data", "{env:NVF_TTW_DATA}", "--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--world", "Wasteland", "--pos", "40500,-43400,11700", "--play", "--no-voice", "--no-messages"]
+run_seconds = 45
+timeout = 1500
+expect = [
+  { gap = ["MQ11LDPrimeREF entered trigger MQ11LDTrigEvent01a", "MQ11FieldFX01L passes the sound key OBJForcefieldShutdown of Backward"], range = [0, 1.5], label = "the field starts to fade as he reaches it" },
+]

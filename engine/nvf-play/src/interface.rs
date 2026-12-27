@@ -63,7 +63,7 @@ pub const AMBER_RGB: [u8; 3] = [255, 182, 66];
 static HUD_RGB: AtomicU32 = AtomicU32::new(pack(AMBER_RGB));
 static PIPBOY_RGB: AtomicU32 = AtomicU32::new(pack(AMBER_RGB));
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 std::thread_local! {
     static TEST_COLOURS: std::cell::Cell<Option<([u8; 3], [u8; 3])>> =
         const { std::cell::Cell::new(None) };
@@ -71,8 +71,8 @@ std::thread_local! {
 
 /// Isolate authored palette changes from other test apps.
 /// Systems that consume the override must run on this thread.
-#[cfg(test)]
-pub(crate) fn colours_at(hud: [u8; 3], pipboy: [u8; 3]) -> impl Drop {
+#[cfg(any(test, feature = "test-support"))]
+pub fn colours_at(hud: [u8; 3], pipboy: [u8; 3]) -> impl Drop {
     struct Restore(Option<([u8; 3], [u8; 3])>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -92,7 +92,7 @@ fn unpack(v: u32) -> [u8; 3] {
 
 /// The HUD's and the menus' colour.
 pub fn hud_rgb() -> [u8; 3] {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Some((hud, _)) = TEST_COLOURS.get() {
         return hud;
     }
@@ -100,7 +100,7 @@ pub fn hud_rgb() -> [u8; 3] {
 }
 
 pub fn set_hud_rgb(rgb: [u8; 3]) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Some((_, pipboy)) = TEST_COLOURS.get() {
         TEST_COLOURS.set(Some((rgb, pipboy)));
         return;
@@ -110,7 +110,7 @@ pub fn set_hud_rgb(rgb: [u8; 3]) {
 
 /// The Pip-Boy screens' colour.
 pub fn pipboy_rgb() -> [u8; 3] {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Some((_, pipboy)) = TEST_COLOURS.get() {
         return pipboy;
     }
@@ -118,7 +118,7 @@ pub fn pipboy_rgb() -> [u8; 3] {
 }
 
 pub fn set_pipboy_rgb(rgb: [u8; 3]) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Some((hud, _)) = TEST_COLOURS.get() {
         TEST_COLOURS.set(Some((hud, rgb)));
         return;

@@ -2,7 +2,7 @@
 name = "wade-in-swim"
 source = "owner's report 2026-10-18 (docs/spec-notes/physics.md §6.6, Walking in again): running east from the Boulder Beach shore into Lake Mead, the player starts swimming once its feet are wade_depth (115) under the surface, and keeps swimming over the deepening bed"
 areas = ["physics", "controls", "player-body"]
-paths = ["crates/fnv-phys/src/character.rs", "crates/fnv-phys/src/water.rs", "crates/fnv-phys/src/swim.rs", "engine/nvf-play/src/player.rs", "engine/nvf-play/src/phys.rs"]
+paths = ["crates/fnv-phys/src/character.rs", "crates/fnv-phys/src/water.rs", "crates/fnv-phys/src/swim.rs", "engine/nvf-play/src/player.rs", "engine/nvf-base/src/player.rs", "engine/nvf-play/src/phys.rs"]
 env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_MOVE = "10:1:0,17:0:0" }
 args = ["--play", "--pos=56992,37536,2745", "--heading", "90", "--hour", "12", "--no-voice", "--no-messages"]
 run_seconds = 20

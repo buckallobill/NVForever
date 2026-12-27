@@ -445,3 +445,77 @@ fn disk_rejects_bad_membership_without_rejecting_base_state() {
         .flags = 0;
     verify(&checkpoint, &incompatible);
 }
+
+fn script(g: &mut Game, body: &str) {
+    g.run_query(
+        &format!("Begin Function {{}}\n{body}\nEnd"),
+        Default::default(),
+    )
+    .unwrap();
+}
+
+/// A script changing the item while its effects run leaves how they end alone (#9747).
+#[test]
+fn a_change_to_the_item_does_not_split_a_running_pair() {
+    let base = format!(
+        "ref r\nlet r := StringToRef \"{MOD_STR:08X}\"\nSetNthEffectBase DualBuff 1 r"
+    );
+    for change in [
+        "",
+        "SetNthEffectTraitNumeric DualBuff 1 2 0",
+        "SetNthEffectTraitNumeric DualBuff 1 0 0",
+        "RemoveNthEffect DualBuff 1",
+        base.as_str(),
+    ] {
+        let f = timed(true, (9, 9));
+        let mut g = game(&f);
+        let r = actor(&mut g, true);
+        g.ingest(r, FormId(DUAL_BUFF));
+        damage(&mut g, r, 140.);
+        script(&mut g, change);
+        g.cfg.frame_seconds = 9.;
+        g.tick();
+        check(&mut g, r, (16., 84.), change);
+        assert_eq!(pools(&g, r), (0., 0.));
+    }
+}
+
+/// A pair whose figures or base effect came from a script keeps its group in a save. The
+/// loading game does not know the scripts' changes, as after a restart (#9747).
+#[test]
+fn disk_keeps_a_pair_that_started_from_scripted_entries() {
+    let figures = "SetNthEffectTraitNumeric DualBuff 0 0 60\nSetNthEffectTraitNumeric DualBuff 1 0 3\nSetNthEffectTraitNumeric DualBuff 1 2 9";
+    let base = format!(
+        "ref r\nlet r := StringToRef \"{TEST_END_MOD:08X}\"\nSetNthEffectBase DualBuff 1 r"
+    );
+    for (case, change) in [("figures", figures), ("base effect", base.as_str())] {
+        let mut f = timed(true, (9, 9));
+        let own = f.data.effect_items.get_mut(&FormId(DUAL_BUFF)).unwrap();
+        if case == "figures" {
+            own[0].magnitude = 1;
+            own[1].magnitude = 1;
+            own[1].duration = 0;
+        } else {
+            own[1].effect = FormId(MOD_STR);
+            own[1].actor_value = Some(STRENGTH);
+        }
+        let mut g = game(&f);
+        let r = actor(&mut g, true);
+        script(&mut g, change);
+        let ids = g.ingest(r, FormId(DUAL_BUFF)).effects;
+        assert_eq!(pools(&g, r), (60., 3.), "{case}");
+        damage(&mut g, r, 140.);
+        for _ in 0..2 {
+            g = disk(&f, g.cfg, &body(&g));
+            assert_eq!(
+                g.snapshot().aid_ingestions_v1,
+                [(ids[0], ids[0]), (ids[1], ids[0])],
+                "{case}"
+            );
+        }
+        g.cfg.frame_seconds = 9.;
+        g.tick();
+        check(&mut g, r, (16., 84.), case);
+        assert_eq!(pools(&g, r), (0., 0.));
+    }
+}

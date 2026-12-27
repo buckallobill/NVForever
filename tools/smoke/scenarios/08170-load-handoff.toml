@@ -2,7 +2,7 @@
 name = "load-handoff"
 source = "[design] loading a save while playing keeps the window: the old run's loading screen stays up while a new run starts behind it with its window hidden, then the new window takes over (engine/nvforever/src/handoff.rs); (#1357) the new window takes over as soon as its own loading screen is up, and the old run ends then instead of holding its game through the whole load; [design]: the old run ends before the new run opens its GPU device, so the two never have one each"
 areas = ["save"]
-paths = ["engine/nvforever/src/handoff.rs", "engine/nvforever/src/handoff/cover.rs", "engine/nvf-play/src/loading.rs", "engine/nvf-play/src/save.rs", "engine/nvf-play/src/pause.rs", "engine/nvforever/src/readahead.rs"]
+paths = ["engine/nvforever/src/handoff.rs", "engine/nvforever/src/handoff/cover.rs", "engine/nvf-play/src/loading.rs", "engine/nvf-base/src/loading.rs", "engine/nvf-play/src/save.rs", "engine/nvf-play/src/pause.rs", "engine/nvforever/src/readahead.rs"]
 # The save waits past the add-on packs' message boxes (each held 0.3 s), which run to about 13 s.
 env = { NVFOREVER_HOME = "handoff-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "20:save handoff-test;22:load handoff-test", NVF_PLAY_TEST_HANDOFF_EXIT = "1" }
 args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700"]

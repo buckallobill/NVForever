@@ -9,7 +9,7 @@
 //! `the_mirror_copies_the_wesl_lines`) against the f64 ray-plane hit of each pixel's ray, for
 //! the projections and views the engine draws with.
 
-mod support;
+use crate::support;
 use glam::camera::rh::proj::directx as proj;
 use glam::{vec2, DMat4, DVec2, DVec3, DVec4, EulerRot, Mat4, Quat, Vec2, Vec3, Vec4, Vec4Swizzles};
 use support::{Compiled, Compiler};

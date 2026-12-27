@@ -1,10 +1,10 @@
 [[scenario]]
 name = "traps-bear-moved"
 source = "#1091: a trigger a script moves keeps testing at its new pose, not the one its volumes were first built at (engine/nvf-play/src/script_trigger.rs)"
-note = "South of Goodsprings, as traps-bear. The untouched bear trap 0x0015834C is moved by script 400 units from the player at 12 s; at 17 s the player is put on it: its trigger box, built at the old place when the cell loaded, must be built again where the trap now is, and its OnTriggerEnter fires there"
+note = "South of Goodsprings, as traps-bear; the gecko hunters and geckos are disabled, or they knock the player about and the trap lands elsewhere (#10183). The untouched bear trap 0x0015834C is moved by script 400 units from the player and 28 up, onto the ground there, at 12 s; at 17 s the player is put on it: its trigger box, built at the old place when the cell loaded, must be built again where the trap now is, and its OnTriggerEnter fires there"
 areas = ["traps", "scripts"]
 paths = ["engine/nvf-play/src/script_trigger.rs"]
-env = { NVF_PLAY_TEST_SCRIPT = "12:moveto:0x0015834C:player:0:400:0,17:moveto:player:0x0015834C" }
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT = "1:call:0x00165185:Disable,1:call:0x00165186:Disable,1:call:0x00165187:Disable,1:call:0x00157B3D:Disable,1:call:0x00157B3E:Disable,12:moveto:0x0015834C:player:0:400:28,17:moveto:player:0x0015834C" }
 args = ["--play", "--pos=-68124,-17000,9100", "--hour", "12", "--no-voice"]
 run_seconds = 22
 order = [[

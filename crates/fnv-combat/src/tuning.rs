@@ -221,6 +221,17 @@ const SETTINGS: &[(&str, f32)] = &[
     ("fVATSPlayerDamageMult", 0.75),
 ];
 
+/// The settings combat reads beside [`Rules`]: mines (`crate::mine::MineRules`),
+/// dismemberment (`crate::dismember::Settings`), and the engine's grenade bounce and
+/// water splash.
+const OTHER_SETTINGS: &[&str] = &["fMinesDelayMin", "fMineExteriorRadiusMult", "fExplodeLimbRemovalDelay", "fGrenadeRestitution", "fExplosionSplashRadius"];
+
+/// Every game setting combat reads from [`CombatForms`], with the default the rules use
+/// where the load order has none.
+pub fn settings_read() -> impl Iterator<Item = (&'static str, Option<f32>)> {
+    SETTINGS.iter().map(|&(name, d)| (name, Some(d))).chain(OTHER_SETTINGS.iter().map(|&name| (name, None)))
+}
+
 impl Rules {
     /// The documented defaults only (no load order).
     pub fn defaults() -> Rules {
@@ -230,6 +241,19 @@ impl Rules {
     /// The load order's settings, defaults where it has none.
     pub fn from_forms(c: &CombatForms) -> Rules {
         Rules::with(|name| c.setting(name))
+    }
+
+    /// These rules with the settings `c` has now; what no setting covers (the tweaks and
+    /// JIP's setters write those each frame) stays.
+    pub fn reread(&self, c: &CombatForms) -> Rules {
+        Rules {
+            condition_damage_penalty: self.condition_damage_penalty,
+            condition_damage_threshold: self.condition_damage_threshold,
+            crit_ignores_fire_rate: self.crit_ignores_fire_rate,
+            crit_damage_scale: self.crit_damage_scale,
+            damage_to_armor_max: self.damage_to_armor_max,
+            ..Rules::from_forms(c)
+        }
     }
 
     fn with(get: impl Fn(&str) -> Option<f32>) -> Rules {
@@ -482,5 +506,77 @@ impl Default for CombatTuning {
             jam_curve: 1.5,
             jam_fallback: 1.5,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #9717: a script can change a setting only if a master sets it or `fnv_sim` seeds its
+    /// default, so a setting the rules read must be one or the other, and a seeded default
+    /// must be the rules' own.
+    #[test]
+    fn every_setting_of_the_rules_can_be_changed_at_run_time() {
+        // Each is a GMST record of FalloutNV.esm [observed: 2026-12-23, fnvtool esm
+        // inventory].
+        const IN_MASTERS: &[&str] = &[
+        "fDamageSkillBase",
+        "fDamageSkillMult",
+        "fAVDMeleeDamageStrengthMult",
+        "fAVDMeleeDamageStrengthOffset",
+        "fAVDUnarmedDamageBase",
+        "fAVDUnarmedDamageMult",
+        "fCombatDamageBonusSneakingMult",
+        "fAVDCritLuckBase",
+        "fVATSCriticalChanceBonus",
+        "fMaxArmorRating",
+        "fWeapStrengthReqPenalty",
+        "fWeapSkillReqPenalty",
+        "fNPCMaxGunWobbleAngle",
+        "fKnockdownCurrentHealthThreshold",
+        "fKnockbackForceMax",
+        "fGunShellEjectSpeed",
+        "fDamageToWeaponValue",
+        "fDamageToArmorPercentage",
+        "fDamagePowerAttackStandBonus",
+        "fDamagePowerAttackForwardBonus",
+        "fDamagePowerAttackBackBonus",
+        "fDamagePowerAttackSideBonus",
+        "fMove2HBigPenalty",
+        "fActionPointsAttackPistol",
+        "fActionPointsAttackRifle",
+        "fActionPointsAttackHandle",
+        "fActionPointsAttackLauncher",
+        "fActionPointsAttackOneHandMelee",
+        "fActionPointsAttackTwoHandMelee",
+        "fActionPointsAttackUnarmed",
+        "fActionPointsAttackGrenade",
+        "fActionPointsAttackMine",
+        "fActionPointsRestoreRate",
+        "fVATSDistanceFactor",
+        "fVATSSpreadMult",
+        "fVATSPlayerDamageMult",
+        ];
+        for &(name, default) in SETTINGS {
+            let seeded = fnv_sim::settings::builtin_default(name).map(|s| s.as_f32().expect("a number"));
+            match IN_MASTERS.contains(&name) {
+                true => assert_eq!(seeded, None, "{name}: a master sets it"),
+                false => assert_eq!(seeded, Some(default), "{name}: seed it in fnv_sim::settings::BUILTIN_DEFAULTS"),
+            }
+        }
+    }
+
+    #[test]
+    fn reread_takes_the_settings_and_keeps_what_no_setting_covers() {
+        let mut c = CombatForms::default();
+        let mut r = Rules::from_forms(&c);
+        (r.condition_damage_penalty, r.condition_damage_threshold, r.crit_ignores_fire_rate) = (0.25, 0.5, true);
+        (r.crit_damage_scale, r.damage_to_armor_max) = (3.0, 0.125);
+        c.settings.insert("fcombatdamagebonussneakingmult".into(), fnv_sim::settings::Setting::Float(20.0));
+        let n = r.reread(&c);
+        assert_eq!((n.sneak_mult_gun, n.sneak_mult_melee), (20.0, 5.0));
+        assert_eq!((n.condition_damage_penalty, n.condition_damage_threshold, n.crit_ignores_fire_rate), (0.25, 0.5, true));
+        assert_eq!((n.crit_damage_scale, n.damage_to_armor_max), (3.0, 0.125));
     }
 }

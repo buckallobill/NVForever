@@ -2,7 +2,7 @@
 name = "texture-streaming-start-sharp"
 source = "[design] #9020 (engine/nvforever/src/texture_streaming.rs, nvf_play::loading Loading::textures_busy, textures_turn): with texture streaming on, the start's loading screen waits, as its last wait (once it waits for nothing else), while the textures in view are reloaded sharper behind it, so the first view is not soft; the wait ends on a sweep that leaves nothing below its target, before its 3 s cap"
 areas = ["graphics", "streaming", "loading"]
-paths = ["engine/nvforever/src/texture_streaming.rs", "engine/nvf-play/src/loading.rs"]
+paths = ["engine/nvforever/src/texture_streaming.rs", "engine/nvf-play/src/loading.rs", "engine/nvf-base/src/loading.rs"]
 env = { NVF_TEXTURE_STREAMING = "1" }
 args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700", "--no-voice", "--no-messages"]
 run_seconds = 10

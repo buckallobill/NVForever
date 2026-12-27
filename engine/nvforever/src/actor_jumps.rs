@@ -158,11 +158,22 @@ fn in_air(phys: Option<Res<PhysState>>, mut actors: Query<(&ActorRig, &mut Locom
     let Some(phys) = phys else { return };
     for (rig, mut lo) in &mut actors {
         let Some(b) = phys.npcs.get(&rig.reference) else { continue };
-        let c = &b.ch;
-        let off = !c.grounded && !c.swimming;
-        let air = off && (lo.jump.falling() || c.vertical_speed > RISING || c.ground_gap.is_none_or(|g| g > FALL_GAP));
-        lo.in_air = air;
+        lo.in_air = off_ground(&b.ch, lo.jump.falling());
     }
+}
+
+/// Whether a character is in the air as its body shows it: off the ground and rising, or
+/// further above it than a step, or already falling (`falling`); not on a stair or a slope
+/// it leaves for a moment, nor swimming. A co-op player's own game tells the others by the
+/// same rule (`coop.rs`, #6391).
+pub(crate) fn off_ground(c: &fnv_phys::Character, falling: bool) -> bool {
+    in_air_at(!c.grounded && !c.swimming, falling, c.vertical_speed, c.ground_gap)
+}
+
+/// [`off_ground`] by its numbers: `off` the ground, its speed upwards (units/s), and the
+/// ground's distance below it (`None`: out of reach).
+fn in_air_at(off: bool, falling: bool, vertical_speed: f32, ground_gap: Option<f32>) -> bool {
+    off && (falling || vertical_speed > RISING || ground_gap.is_none_or(|g| g > FALL_GAP))
 }
 
 fn count(mut stats: ResMut<JumpStats>, actors: Query<(&ActorRig, &Locomotion)>) {
@@ -203,5 +214,22 @@ fn report(mut exit: MessageReader<AppExit>, stats: Res<JumpStats>) {
             stats.landings,
             stats.no_clips.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #6391: off the ground for a moment on a stair or a slope is not in the air; rising, a
+    /// real drop, or a fall already begun is.
+    #[test]
+    fn a_step_off_a_stair_is_not_in_the_air() {
+        assert!(!in_air_at(true, false, -40.0, Some(16.0)), "a stair down");
+        assert!(!in_air_at(false, true, 0.0, Some(0.0)), "on the ground again");
+        assert!(in_air_at(true, false, 290.0, Some(1.0)), "a jump");
+        assert!(in_air_at(true, false, -10.0, Some(FALL_GAP + 1.0)), "over a drop");
+        assert!(in_air_at(true, false, -10.0, None), "no ground in reach");
+        assert!(in_air_at(true, true, -300.0, Some(5.0)), "about to land");
     }
 }

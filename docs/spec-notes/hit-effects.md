@@ -112,7 +112,8 @@ The hit's own damage keeps the weapon's resistance as before (combat-rules.md).
 ## 4. Deaths
 
 - Health drained by an effect is damage as a hit's is: an essential actor keeps 1 and
-  falls unconscious, anyone else dies at 0 with the effect's caster as the killer, and
+  falls unconscious, anyone else dies with less than 1 left (unconscious.md §2.2) with
+  the effect's caster as the killer, and
   the player gets the kill's XP for its own effects (combat.rs `effect_health_damage`)
   [design: as a hit, `Game::hit`].
 - **A death ends the actor's effects** but those whose base effect has the MGEF flag

@@ -2155,6 +2155,12 @@ fn an_arrow_lambda_may_span_lines() {
 }
 
 #[test]
+fn multiline_sum_with_trailing_close() {
+    let (_, p) = mod_ok("begin GameMode\nSetFunctionValue (1\n + 2\n )\nend");
+    assert_eq!(call_args(&p, "SetFunctionValue"), Some(1));
+}
+
+#[test]
 fn an_if_with_open_parentheses_takes_the_lines_that_continue_it() {
     // [observed: NpcCombatChem.esp, `If (( … )` and `|| ( … )` lines below it.]
     let (_, p) = mod_ok("short a\nshort b\nbegin GameMode\nIf (( a == 4 && b < 1 )\n || ( a == 3 && b < 2 ) )\n set a to 1\nendif\nend");
@@ -3202,8 +3208,20 @@ end
 #[test]
 fn idle_and_pipboy_anim_group_names_compile_with_expected_codes() {
     // DynamicIdle: see scripts.md section 2.4. PipBoy groups [documented: xEdit wbDefinitionsCommon.pas wbAttackAnimationEnum].
+    // The jumps [documented: GECK wiki AnimGroups].
     let t = table();
-    for (group, code) in [("DynamicIdle", 1u16), ("Idle", 0), ("SpecialIdle", 2), ("PipBoy", 167u16), ("PipBoyChild", 178u16)] {
+    for (group, code) in [
+        ("DynamicIdle", 1u16),
+        ("Idle", 0),
+        ("SpecialIdle", 2),
+        ("PipBoy", 167u16),
+        ("PipBoyChild", 178u16),
+        ("JumpLand", 229),
+        ("JumpLoopForward", 236),
+        ("JumpLoopRight", 239),
+        ("JumpLandForward", 241),
+        ("JumpLandRight", 244),
+    ] {
         let play = compile(&format!("begin GameMode\nPlayGroup {group} 1\nend"), &t, &World, None);
         assert_eq!(play.errors().count(), 0, "{group}: {:?}", play.diags);
         assert!(warnings(&play, "unknown_enum_name").is_empty(), "{group}: {:?}", play.diags);

@@ -1,0 +1,15 @@
+[[scenario]]
+name = "script-weapon-holster"
+source = "docs/spec-notes/ext-hud.md §6 and ext-showoff.md §10 (one handler for each scripted draw and holster), #10037"
+note = "The player and Chet each draw by SetWeaponOut 1, holster by HolsterWeapon (held drawn, the weapon comes out again) and by SetWeaponOut 0: two draws and two holsters each, no more"
+areas = ["scripts", "actors"]
+paths = ["crates/fnv-extender/src/nvse_hud.rs", "crates/fnv-game/src/ext_state/nvse_hud.rs", "crates/fnv-game/src/combat.rs", "engine/nvf-play/src/combat.rs", "engine/nvforever/src/alert.rs", "engine/nvforever/src/idles.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_EQUIP = "0000434F", NVF_PLAY_TEST_CONSOLE = "5:SetEventHandler \"ShowOff:OnWeaponHolster\" ({ref rW} => PrintC \"nvf away %i by %i\", rW, (GetSelfAlt));SetEventHandler \"ShowOff:OnWeaponUnholster\" ({ref rW} => PrintC \"nvf drawn %i by %i\", rW, (GetSelfAlt));player.SetWeaponOut 1;GSChetRef.SetWeaponOut 1;5.2:close;10:player.HolsterWeapon;GSChetRef.HolsterWeapon;10.2:close;17:player.SetWeaponOut 0;GSChetRef.SetWeaponOut 0;17.2:close" }
+args = ["--cell", "GSGeneralStore", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 24
+expect = [
+  { re = 'nvf drawn [0-9A-F]{8} by 00000014"', count = 2, label = "the player draws twice" },
+  { re = 'nvf away [0-9A-F]{8} by 00000014"', count = 2, label = "and holsters twice" },
+  { re = 'nvf drawn [0-9A-F]{8} by (?!00000014)[0-9A-F]{8}"', count = 2, label = "Chet draws twice" },
+  { re = 'nvf away [0-9A-F]{8} by (?!00000014)[0-9A-F]{8}"', count = 2, label = "and holsters twice" },
+]

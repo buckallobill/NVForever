@@ -2,14 +2,16 @@
 //! Luau API 0.4 bindings (Cut 4A + Cut 4B + Cut 4C non-motion interfaces),
 //! installed strictly when `codemod.api-version() == "0.4"`.
 
+use crate::api;
 use crate::api_v02::{multi_err, multi_ok_unit};
 use mlua::{Error, Lua, LuaString, MultiValue, Result, Table, Value};
 use nvforever_codemod::types::{Error as HostError, Vec3};
+use nvforever_codemod::{forms, ui};
 use nvforever_codemod::v02::weather_sky::Rgb;
 use nvforever_codemod::v031::BodyVisibility;
 use nvforever_codemod::v04::{
     anim_ik_v04, camera_cinematic, combat_vats, dialogue_v04, events_v04, external_bridge,
-    procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04, world_destruct, ActorCue,
+    forms_v04, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04, world_destruct, ActorCue,
     BatchInstance, BlitOp, CameraKeyframe, CanvasOp, CellDefSpec, CircleOp, CutsceneSpec,
     CutsceneState, DebrisSpec, DestructTarget, DestructibleSpec, DialogueChoiceSpec,
     DialogueCloseReason, DialogueLayout, DialogueSceneSpec, DialogueStageSpec, EventV04,
@@ -192,6 +194,8 @@ pub fn install(lua: &Lua) -> Result<()> {
     let globals = lua.globals();
     let nvf: Table = globals.get("nvf")?;
 
+    install_forms_and_ui(lua)?;
+    install_forms_v04(lua, &nvf)?;
     install_radio_audio(lua, &nvf)?;
     install_combat_vats(lua, &nvf)?;
     install_camera_cinematic(lua, &nvf)?;
@@ -202,6 +206,9 @@ pub fn install(lua: &Lua) -> Result<()> {
     install_vfx_render_v04(lua, &nvf)?;
     install_anim_ik_v04(lua, &nvf)?;
     install_dialogue_v04(lua, &nvf)?;
+    install_content_v04(lua, &nvf)?;
+    install_coop_revive_v04(lua, &nvf)?;
+    install_second_action_and_world_read(lua, &nvf)?;
     install_events_v04(lua, &nvf)?;
     Ok(())
 }
@@ -1097,6 +1104,371 @@ fn install_dialogue_v04(lua: &Lua, nvf: &Table) -> Result<()> {
         })?,
     )?;
     nvf.set("dialogue_v04", m)?;
+    Ok(())
+}
+
+/// The 0.1 `forms` and `ui` calls that Luau had no name for (#10036). They join the
+/// tables 0.1 made, and raise an error as those tables' other functions do. Only a 0.4
+/// mod gets them: 0.1 is frozen.
+fn install_forms_and_ui(lua: &Lua) -> Result<()> {
+    let globals = lua.globals();
+    let t: Table = globals.get("forms")?;
+    t.set("name", lua.create_function(|_, id: u32| Ok(forms::name(id)))?)?;
+    t.set(
+        "editor_id",
+        lua.create_function(|_, id: u32| Ok(forms::editor_id(id)))?,
+    )?;
+    t.set(
+        "form_type",
+        lua.create_function(|_, id: u32| api::host(forms::form_type(id)))?,
+    )?;
+
+    let t: Table = globals.get("ui")?;
+    t.set(
+        "show_message_box",
+        lua.create_function(|_, (message, buttons): (LuaString, Vec<String>)| {
+            api::host(ui::show_message_box(&api::text(&message)?, &buttons))
+        })?,
+    )?;
+    t.set(
+        "set_text",
+        lua.create_function(|_, (path, value): (LuaString, LuaString)| {
+            api::host(ui::set_text(&api::text(&path)?, &api::text(&value)?))
+        })?,
+    )?;
+    t.set(
+        "set_float",
+        lua.create_function(|_, (path, value): (LuaString, f64)| {
+            api::host(ui::set_float(
+                &api::text(&path)?,
+                checked_f32(value, "value")?,
+            ))
+        })?,
+    )?;
+    t.set(
+        "get_float",
+        lua.create_function(|_, path: LuaString| api::host(ui::get_float(&api::text(&path)?)))?,
+    )?;
+    Ok(())
+}
+
+const BIPED_SLOTS: [(forms_v04::BipedSlots, &str); 20] = [
+    (forms_v04::BipedSlots::HEAD, "head"),
+    (forms_v04::BipedSlots::HAIR, "hair"),
+    (forms_v04::BipedSlots::UPPER_BODY, "upper-body"),
+    (forms_v04::BipedSlots::LEFT_HAND, "left-hand"),
+    (forms_v04::BipedSlots::RIGHT_HAND, "right-hand"),
+    (forms_v04::BipedSlots::WEAPON, "weapon"),
+    (forms_v04::BipedSlots::PIP_BOY, "pip-boy"),
+    (forms_v04::BipedSlots::BACKPACK, "backpack"),
+    (forms_v04::BipedSlots::NECKLACE, "necklace"),
+    (forms_v04::BipedSlots::HEADBAND, "headband"),
+    (forms_v04::BipedSlots::HAT, "hat"),
+    (forms_v04::BipedSlots::EYE_GLASSES, "eye-glasses"),
+    (forms_v04::BipedSlots::NOSE_RING, "nose-ring"),
+    (forms_v04::BipedSlots::EARRINGS, "earrings"),
+    (forms_v04::BipedSlots::MASK, "mask"),
+    (forms_v04::BipedSlots::CHOKER, "choker"),
+    (forms_v04::BipedSlots::MOUTH_OBJECT, "mouth-object"),
+    (forms_v04::BipedSlots::BODY_ADDON1, "body-addon1"),
+    (forms_v04::BipedSlots::BODY_ADDON2, "body-addon2"),
+    (forms_v04::BipedSlots::BODY_ADDON3, "body-addon3"),
+];
+
+fn install_forms_v04(lua: &Lua, nvf: &Table) -> Result<()> {
+    let m = lua.create_table()?;
+    m.set(
+        "apparel",
+        lua.create_function(|lua, id: u32| {
+            let stats = match forms_v04::apparel(id) {
+                Ok(stats) => stats,
+                Err(e) => return multi_err(lua, e),
+            };
+            let t = lua.create_table()?;
+            t.set("damage_threshold", stats.damage_threshold)?;
+            t.set("damage_resistance", stats.damage_resistance)?;
+            t.set("full_condition", stats.full_condition)?;
+            t.set(
+                "slots",
+                BIPED_SLOTS
+                    .iter()
+                    .filter(|(slot, _)| stats.slots.contains(*slot))
+                    .map(|(_, name)| *name)
+                    .collect::<Vec<_>>(),
+            )?;
+            let bonuses = lua.create_table()?;
+            for bonus in stats.bonuses {
+                let b = lua.create_table()?;
+                b.set("actor_value", bonus.actor_value)?;
+                b.set("magnitude", bonus.magnitude)?;
+                b.set("conditional", bonus.conditional)?;
+                bonuses.push(b)?;
+            }
+            t.set("bonuses", bonuses)?;
+            Ok(MultiValue::from_iter([Value::Table(t)]))
+        })?,
+    )?;
+    nvf.set("forms_v04", m)?;
+    Ok(())
+}
+
+/// `nvf.second_action_v04` (`set(target, word, activate_word?)`, `clear()`) and
+/// `nvf.world_read_v04` (`refs_near(of, radius, form_types?, max_count?)`,
+/// `script_forms(base)`), #9732. The press comes to a global `on_second_action(target)`.
+fn install_second_action_and_world_read(lua: &Lua, nvf: &Table) -> Result<()> {
+    use nvforever_codemod::v04::{second_action_v04, world_read_v04};
+    let m = lua.create_table()?;
+    m.set(
+        "set",
+        lua.create_function(|lua, (target, word, activate_word): (f64, String, Option<String>)| {
+            let target = checked_u32(target, "target")?;
+            match second_action_v04::set_second_action(target, &word, activate_word.as_deref()) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    m.set(
+        "clear",
+        lua.create_function(|_, ()| {
+            second_action_v04::clear_second_action();
+            Ok(())
+        })?,
+    )?;
+    nvf.set("second_action_v04", m)?;
+
+    let list = |lua: &Lua, ids: Vec<u32>| -> Result<MultiValue> {
+        let t = lua.create_table()?;
+        for (i, id) in ids.into_iter().enumerate() {
+            t.set(i + 1, id)?;
+        }
+        Ok(MultiValue::from_iter([Value::Table(t)]))
+    };
+    let m = lua.create_table()?;
+    m.set(
+        "refs_near",
+        lua.create_function(move |lua, (of, radius, form_types, max_count): (f64, f64, Option<Table>, Option<f64>)| {
+            let mut types = Vec::new();
+            if let Some(t) = form_types {
+                for v in t.sequence_values::<String>() {
+                    types.push(v?);
+                }
+            }
+            let max = max_count.map(|m| checked_u32(m, "max_count")).transpose()?.unwrap_or(64);
+            match world_read_v04::refs_near(checked_u32(of, "of")?, checked_f32(radius, "radius")?, &types, max) {
+                Ok(ids) => list(lua, ids),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    m.set(
+        "script_forms",
+        lua.create_function(move |lua, base: f64| match world_read_v04::script_forms(checked_u32(base, "base")?) {
+            Ok(ids) => list(lua, ids),
+            Err(e) => multi_err(lua, e),
+        })?,
+    )?;
+    nvf.set("world_read_v04", m)?;
+
+    // `nvf.lang_v04`: the mod's own words in the chosen language (#6540).
+    let m = lua.create_table()?;
+    m.set("language", lua.create_function(|_, ()| Ok(nvforever_codemod::v04::lang_v04::language()))?)?;
+    m.set("translate", lua.create_function(|_, text: String| Ok(nvforever_codemod::v04::lang_v04::translate(&text)))?)?;
+    nvf.set("lang_v04", m)?;
+
+    // `nvf.screen_v04.size()`: `{ width, height }` in logical pixels, or nil (#7405).
+    let m = lua.create_table()?;
+    m.set(
+        "size",
+        lua.create_function(|lua, ()| match nvforever_codemod::v04::screen_v04::size() {
+            Some(s) => {
+                let t = lua.create_table()?;
+                t.set("width", s.width)?;
+                t.set("height", s.height)?;
+                Ok(Some(t))
+            }
+            None => Ok(None),
+        })?,
+    )?;
+    nvf.set("screen_v04", m)?;
+
+    // `nvf.split_premades_v04.register({ name, special = {7}, tags = {3}, trait = "EditorID"? })`
+    // (#9735).
+    let m = lua.create_table()?;
+    m.set(
+        "register",
+        lua.create_function(|lua, t: Table| {
+            let numbers = |key: &str| -> Result<Vec<u32>> {
+                let list: Table = t.get(key)?;
+                list.sequence_values::<f64>().map(|v| checked_u32(v?, key)).collect()
+            };
+            let spec = nvforever_codemod::v04::PremadeDef {
+                name: text(&t, "name")?,
+                special: numbers("special")?.into_iter().map(|v| u8::try_from(v).unwrap_or(u8::MAX)).collect(),
+                tags: numbers("tags")?.into_iter().map(|v| u16::try_from(v).unwrap_or(u16::MAX)).collect(),
+                trait_editor_id: opt_str(&t, "trait")?,
+            };
+            match nvforever_codemod::v04::split_premades_v04::register_premade(&spec) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    nvf.set("split_premades_v04", m)?;
+
+    // `nvf.actor_control_v04`: `knock_down(actor, { x, y, z })`, `set_held_down(actor, held)`
+    // (#7405).
+    let m = lua.create_table()?;
+    m.set(
+        "knock_down",
+        lua.create_function(|lua, (actor, shove): (f64, Option<Table>)| {
+            let shove = match shove {
+                Some(t) => parse_vec3(&t)?,
+                None => Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            };
+            map_bool(lua, nvforever_codemod::v04::actor_control_v04::knock_down(checked_u32(actor, "actor")?, shove))
+        })?,
+    )?;
+    m.set(
+        "set_held_down",
+        lua.create_function(|lua, (actor, held): (f64, bool)| {
+            match nvforever_codemod::v04::actor_control_v04::set_held_down(checked_u32(actor, "actor")?, held) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    nvf.set("actor_control_v04", m)?;
+    Ok(())
+}
+
+/// `nvf.coop_revive_v04`: `set_revive_item(item or nil)` and `downed_peers()` (#9740).
+fn install_coop_revive_v04(lua: &Lua, nvf: &Table) -> Result<()> {
+    use nvforever_codemod::v04::coop_revive_v04;
+    let m = lua.create_table()?;
+    m.set(
+        "set_revive_item",
+        lua.create_function(|lua, item: Option<f64>| {
+            let item = item.map(|v| checked_u32(v, "item")).transpose()?;
+            match coop_revive_v04::set_revive_item(item) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    m.set(
+        "downed_peers",
+        lua.create_function(|lua, ()| {
+            let t = lua.create_table()?;
+            for (i, peer) in coop_revive_v04::downed_peers().into_iter().enumerate() {
+                t.set(i + 1, peer)?;
+            }
+            Ok(t)
+        })?,
+    )?;
+    for (name, on) in [("subscribe", true), ("unsubscribe", false)] {
+        m.set(
+            name,
+            lua.create_function(move |_, kind: String| {
+                let kind = parse_coop_revive_kind(&kind)?;
+                if on {
+                    coop_revive_v04::subscribe(kind);
+                } else {
+                    coop_revive_v04::unsubscribe(kind);
+                }
+                Ok(())
+            })?,
+        )?;
+    }
+    nvf.set("coop_revive_v04", m)?;
+    Ok(())
+}
+
+fn parse_coop_revive_kind(name: &str) -> Result<nvforever_codemod::v04::CoopReviveEventKind> {
+    use nvforever_codemod::v04::CoopReviveEventKind as K;
+    match name {
+        "player_downed" | "player-downed" => Ok(K::PlayerDowned),
+        "player_up" | "player-up" => Ok(K::PlayerUp),
+        "revive_given" | "revive-given" => Ok(K::ReviveGiven),
+        "revived" => Ok(K::Revived),
+        other => Err(Error::runtime(format!("unknown coop_revive_v04 kind {other:?}"))),
+    }
+}
+
+/// A co-op revive event as the Luau callback `on_coop_revive_event(e)` gets it.
+pub fn coop_revive_event_to_lua(lua: &Lua, event: nvforever_codemod::v04::CoopReviveEvent) -> Result<Table> {
+    use nvforever_codemod::v04::CoopReviveEvent as E;
+    let t = lua.create_table()?;
+    match event {
+        E::PlayerDowned(e) => {
+            t.set("kind", "player_downed")?;
+            t.set("peer_id", e.peer_id)?;
+        }
+        E::PlayerUp(e) => {
+            t.set("kind", "player_up")?;
+            t.set("peer_id", e.peer_id)?;
+        }
+        E::ReviveGiven(e) => {
+            t.set("kind", "revive_given")?;
+            t.set("target_peer", e.target_peer)?;
+            t.set("item", e.item)?;
+        }
+        E::Revived(e) => {
+            t.set("kind", "revived")?;
+            t.set("by_peer", e.by_peer)?;
+        }
+    }
+    Ok(t)
+}
+
+/// `nvf.content_v04.define_perk(spec)`: 0.2's `content.define_perk` fields plus
+/// `icon`, `requirements` (`{ { actor_value = n, at_least = x }, ... }`) and
+/// `coop_only` (#6540).
+fn install_content_v04(lua: &Lua, nvf: &Table) -> Result<()> {
+    use nvforever_codemod::v02::PerkDef;
+    use nvforever_codemod::v04::{content_v04, PerkExtras, PerkRequirement};
+    let m = lua.create_table()?;
+    m.set(
+        "define_perk",
+        lua.create_function(|lua, t: Table| {
+            let small = |key: &str, default: u8| -> Result<u8> {
+                match opt_u32(&t, key)? {
+                    None => Ok(default),
+                    Some(v) => u8::try_from(v).map_err(|_| Error::runtime(format!("{key} must be 0 to 255"))),
+                }
+            };
+            let spec = PerkDef {
+                key: text(&t, "key")?,
+                clone_from: opt_u32(&t, "clone_from")?,
+                name: text(&t, "name")?,
+                description: opt_str(&t, "description")?.unwrap_or_default(),
+                min_level: small("min_level", 1)?,
+                ranks: small("ranks", 1)?,
+                playable: opt_bool(&t, "playable")?.unwrap_or(true),
+            };
+            let mut requirements = Vec::new();
+            if let Some(list) = t.get::<Option<Table>>("requirements")? {
+                for row in list.sequence_values::<Table>() {
+                    let row = row?;
+                    let code = opt_u32(&row, "actor_value")?.ok_or_else(|| Error::runtime("a requirement needs actor_value"))?;
+                    requirements.push(PerkRequirement {
+                        actor_value: u16::try_from(code).map_err(|_| Error::runtime("actor_value must be an actor value code"))?,
+                        at_least: opt_f32(&row, "at_least")?.ok_or_else(|| Error::runtime("a requirement needs at_least"))?,
+                    });
+                }
+            }
+            let extras = PerkExtras {
+                icon: opt_str(&t, "icon")?,
+                requirements,
+                coop_only: opt_bool(&t, "coop_only")?.unwrap_or(false),
+            };
+            match content_v04::define_perk_v04(&spec, &extras) {
+                Ok(res) => crate::api_v02::wrap_runtime_form(lua, res),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    nvf.set("content_v04", m)?;
     Ok(())
 }
 

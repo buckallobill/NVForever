@@ -35,8 +35,9 @@ use std::collections::{BTreeSet, HashMap};
 use bevy::prelude::*;
 
 use crate::audio_out::{stop_sound, AddAudioSource, KeepsSpeed, SoundCategory, StopReason};
-use crate::bindings::{Control, ControlInput};
+use crate::bindings::{keys_with_pad, pad_binding_held, Control, ControlInput};
 use crate::coop_mates::SocialMates;
+use crate::pad::{binding::PadBinding, PadInput};
 use crate::player::Player;
 use crate::sfx::{Panned, SecondListener, SoundAt};
 use jitter::{JitterBuffer, Playout};
@@ -249,6 +250,34 @@ struct Sender {
     announced: bool,
 }
 
+/// Whether the Push to Talk control is down this frame, on the device in use: its key, or its
+/// controller binding as worked out (a press, a hold past the Hold time, a combo;
+/// `crate::pad::resolver`). Split screen's second player runs this in its own game, which
+/// reads that player's own controller (relayed to it) and its own bindings.
+/// ([`ControlInput::held`] is something else: a screen or the kill camera holding the control
+/// back from the player, which is false for a player pressing the button.)
+fn push_to_talk_down(input: &ControlInput) -> bool {
+    let control = Control::VoicePushToTalk;
+    if !input.controller() {
+        return input.pressed(control);
+    }
+    if keys_with_pad() && input.physical_pressed(control) {
+        return true;
+    }
+    if !input.pad_pressed(control) {
+        return false;
+    }
+
+    // The resolver can pulse a press on release or keep a combo active after its
+    // modifier comes up. Voice needs the physical inputs to still be down.
+    let down = |p| pad_binding_held(p, &input.pads, input.sticks.as_deref());
+    down(input.bindings.pad(control))
+        && match input.bindings.pad_binding(control) {
+            Some(PadBinding::Combo { modifier, .. }) => down(Some(PadInput::Button(modifier))),
+            _ => true,
+        }
+}
+
 /// Microphone to [`VoiceOut`].
 #[allow(clippy::too_many_arguments)]
 fn send(
@@ -338,7 +367,7 @@ fn send(
             frames.extend(c.frames.try_iter().take(10));
         }
     }
-    let held = test.is_some() || input.held(Control::VoicePushToTalk);
+    let held = test.is_some() || push_to_talk_down(&input);
     let gain = chat.mic_gain();
     for frame in frames {
         let mut pcm: Vec<i16> = Vec::with_capacity(frame.len());
@@ -624,6 +653,141 @@ mod tests {
         }
     }
 
+    #[derive(Resource, Default)]
+    struct Talking(bool);
+
+    fn read(input: ControlInput, mut talking: ResMut<Talking>) {
+        talking.0 = push_to_talk_down(&input);
+    }
+
+    /// A game with the bindings `b` and one controller, as the voice's sender reads them.
+    fn talk_game(b: crate::bindings::Bindings) -> (App, Entity) {
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<Time<Real>>()
+            .insert_resource(b)
+            .init_resource::<crate::pad::StickButtons>()
+            .init_resource::<crate::pad::resolver::PadResolver>()
+            .init_resource::<Talking>()
+            .add_systems(PreUpdate, crate::pad::resolver::resolve)
+            .add_systems(Update, read);
+        let pad = app.world_mut().spawn(Gamepad::default()).id();
+        app.update();
+        (app, pad)
+    }
+
+    fn talking(app: &App) -> bool {
+        app.world().resource::<Talking>().0
+    }
+
+    /// Push to Talk on a controller: the bound button held opens the microphone, and it closes
+    /// when the button is let go (the sender used to ask [`ControlInput::held`], the game's
+    /// hold on a control, so no button ever opened it).
+    #[test]
+    fn push_to_talk_is_down_while_its_controller_button_is_held() {
+        use crate::bindings::{Bindings, InputDevice};
+        let mut b = Bindings::game_defaults();
+        b.device = InputDevice::Controller;
+        b.set_pad_binding(Control::VoicePushToTalk, Some(PadBinding::Press(PadInput::Button(GamepadButton::RightThumb))));
+        let (mut app, pad) = talk_game(b);
+        assert!(!talking(&app), "nothing held");
+        app.world_mut().get_mut::<Gamepad>(pad).unwrap().digital_mut().press(GamepadButton::RightThumb);
+        app.update();
+        assert!(talking(&app), "the bound button is down");
+        app.world_mut().get_mut::<Gamepad>(pad).unwrap().digital_mut().clear();
+        app.update();
+        assert!(talking(&app), "still held on the next frame");
+        app.world_mut().get_mut::<Gamepad>(pad).unwrap().digital_mut().release(GamepadButton::RightThumb);
+        app.update();
+        assert!(!talking(&app), "let go");
+    }
+
+    #[test]
+    fn push_to_talk_on_a_combo_modifier_sends_while_held() {
+        use crate::bindings::{Bindings, InputDevice};
+        use GamepadButton::{LeftTrigger, RightThumb};
+
+        let mut b = Bindings::game_defaults();
+        b.device = InputDevice::Controller;
+        b.rebind_pad_binding(Control::VoicePushToTalk, PadBinding::Press(PadInput::Button(LeftTrigger)));
+        b.rebind_pad_binding(Control::TogglePov, PadBinding::Combo { modifier: LeftTrigger, button: RightThumb });
+        let (mut app, pad) = talk_game(b);
+
+        app.world_mut().get_mut::<Gamepad>(pad).unwrap().digital_mut().press(LeftTrigger);
+        app.update();
+        assert!(!talking(&app), "inside the combo window");
+        app.world_mut().get_mut::<Gamepad>(pad).unwrap().digital_mut().clear();
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(std::time::Duration::from_secs(1));
+        app.update();
+        assert!(talking(&app), "held past the combo window");
+        app.world_mut().get_mut::<Gamepad>(pad).unwrap().digital_mut().release(LeftTrigger);
+        app.update();
+        assert!(!talking(&app), "released after talking");
+    }
+
+    #[test]
+    fn push_to_talk_ignores_a_shared_press_pulse_on_release() {
+        use crate::bindings::{Bindings, InputDevice};
+        use GamepadButton::Select;
+
+        let mut b = Bindings::game_defaults();
+        b.device = InputDevice::Controller;
+        b.rebind_pad_binding(Control::VoicePushToTalk, PadBinding::Press(PadInput::Button(Select)));
+        b.rebind_pad_binding(Control::Rest, PadBinding::Hold(Select));
+        let (mut app, pad) = talk_game(b);
+
+        app.world_mut().get_mut::<Gamepad>(pad).unwrap().digital_mut().press(Select);
+        app.update();
+        assert!(!talking(&app), "the press is deferred by the shared hold");
+        let mut gamepad = app.world_mut().get_mut::<Gamepad>(pad).unwrap();
+        gamepad.digital_mut().clear();
+        gamepad.digital_mut().release(Select);
+        app.update();
+        assert!(!talking(&app), "a release pulse must not transmit");
+    }
+
+    #[test]
+    fn push_to_talk_combo_stops_when_either_button_is_released() {
+        use crate::bindings::{Bindings, InputDevice};
+        use GamepadButton::{LeftTrigger, RightThumb};
+
+        for released in [LeftTrigger, RightThumb] {
+            let mut b = Bindings::game_defaults();
+            b.device = InputDevice::Controller;
+            b.rebind_pad_binding(Control::VoicePushToTalk, PadBinding::Combo { modifier: LeftTrigger, button: RightThumb });
+            let (mut app, pad) = talk_game(b);
+
+            let mut gamepad = app.world_mut().get_mut::<Gamepad>(pad).unwrap();
+            gamepad.digital_mut().press(LeftTrigger);
+            gamepad.digital_mut().press(RightThumb);
+            app.update();
+            assert!(talking(&app), "both buttons are down");
+            let mut gamepad = app.world_mut().get_mut::<Gamepad>(pad).unwrap();
+            gamepad.digital_mut().clear();
+            gamepad.digital_mut().release(released);
+            app.update();
+            assert!(!talking(&app), "released {released:?}");
+        }
+    }
+
+    /// The same on the keyboard (B at first), and a controller's other buttons do not open it.
+    #[test]
+    fn push_to_talk_is_down_while_its_key_is_held() {
+        use crate::bindings::Bindings;
+        let (mut app, pad) = talk_game(Bindings::game_defaults());
+        assert!(!talking(&app));
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyB);
+        app.update();
+        assert!(talking(&app), "B held");
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::KeyB);
+        app.world_mut().get_mut::<Gamepad>(pad).unwrap().digital_mut().press(GamepadButton::South);
+        app.update();
+        assert!(!talking(&app), "B let go; a controller button does nothing on the keyboard's device");
+    }
+
     #[test]
     fn the_lane_frame_limit_is_the_codecs() {
         assert_eq!(VOICE_FRAME_MAX, 512);
@@ -713,5 +877,105 @@ mod tests {
         app.world_mut().resource_mut::<SfxSettings>().occlusion = false;
         tick(&mut app);
         assert_eq!(pan.muffle(), 0.0, "switched off behind the wall: clear again");
+    }
+
+    #[test]
+    fn two_players_exchange_speech_in_both_directions_over_codec_and_jitter() {
+        use bevy::audio::Decodable;
+        // Two independent voice peers speaking simultaneously in opposite directions:
+        // host (player 1, 200 Hz voiced carrier) <-> guest (player 2, 330 Hz voiced carrier),
+        // exercising Encoder -> JitterBuffer -> Decoder -> VoiceLine -> VoiceStreamDecoder,
+        // including single-frame loss (FEC recovery) and two-frame loss (PLC + FEC recovery).
+        let voiced = |freq: f32, frame_no: usize| -> Vec<i16> {
+            (0..codec::FRAME)
+                .map(|i| {
+                    let t = (frame_no * codec::FRAME + i) as f32 / codec::RATE as f32;
+                    ((t * freq * std::f32::consts::TAU).sin() * (0.6 + 0.3 * (t * 5.0 * std::f32::consts::TAU).sin()) * 12000.0) as i16
+                })
+                .collect()
+        };
+        let mut p1_enc = codec::Encoder::new().unwrap();
+        let mut p2_enc = codec::Encoder::new().unwrap();
+        let mut p1_jb = JitterBuffer::new();
+        let mut p2_jb = JitterBuffer::new();
+        let mut p1_dec = codec::Decoder::new().unwrap();
+        let mut p2_dec = codec::Decoder::new().unwrap();
+        let p1_line = VoiceLine::default();
+        let p2_line = VoiceLine::default();
+        p1_line.set_gain(1.0);
+        p2_line.set_gain(1.0);
+        let mut p1_stream = VoiceStream(p1_line.clone()).decoder();
+        let mut p2_stream = VoiceStream(p2_line.clone()).decoder();
+
+        let mut p1_decoded = 0usize;
+        let mut p2_decoded = 0usize;
+        let mut p1_recovered_ok = 0usize;
+        let mut p2_recovered_ok = 0usize;
+        let mut p1_concealed_ok = 0usize;
+        let mut p1_heard = Vec::new();
+        let mut p2_heard = Vec::new();
+        for seq in 0u16..40 {
+            let pkt_1_to_2 = p1_enc.encode(&voiced(200.0, seq as usize)).unwrap();
+            let pkt_2_to_1 = p2_enc.encode(&voiced(330.0, seq as usize)).unwrap();
+            assert!(!pkt_1_to_2.is_empty() && pkt_1_to_2.len() <= VOICE_FRAME_MAX);
+            assert!(!pkt_2_to_1.is_empty() && pkt_2_to_1.len() <= VOICE_FRAME_MAX);
+
+            // Drop seq 15 on P1->P2 (FEC recovery), and seq 20..=21 on P2->P1 (PLC + FEC).
+            if seq != 15 {
+                p2_jb.push(seq, pkt_1_to_2);
+            }
+            if seq != 20 && seq != 21 {
+                p1_jb.push(seq, pkt_2_to_1);
+            }
+
+            let step = |jb: &mut JitterBuffer,
+                        dec: &mut codec::Decoder,
+                        line: &VoiceLine,
+                        stream: &mut stream::VoiceStreamDecoder,
+                        count: &mut usize,
+                        recovered_ok: &mut usize,
+                        concealed_ok: &mut usize,
+                        heard: &mut Vec<f32>| {
+                let samples = match jb.pop() {
+                    Playout::Frame(p) => dec.decode(&p).expect("peer Opus frame must decode cleanly"),
+                    Playout::Recover(p) => {
+                        let s = dec.recover(&p).expect("peer FEC recovery must succeed");
+                        let frame_energy: f64 = s.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / s.len() as f64;
+                        assert!(frame_energy > 100.0, "FEC recovered frame should carry speech energy ({frame_energy})");
+                        *recovered_ok += 1;
+                        s
+                    }
+                    Playout::Conceal => {
+                        let s = dec.conceal().expect("peer PLC concealment must succeed");
+                        let frame_energy: f64 = s.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / s.len() as f64;
+                        assert!(frame_energy > 100.0, "PLC concealed frame should carry speech energy ({frame_energy})");
+                        *concealed_ok += 1;
+                        s
+                    }
+                    Playout::Silence => return,
+                };
+                let f32s: Vec<f32> = samples.iter().map(|&s| s as f32 / 32768.0).collect();
+                line.push(&f32s);
+                *count += 1;
+                for _ in 0..codec::FRAME {
+                    heard.push(stream.next().unwrap_or(0.0));
+                }
+            };
+            step(&mut p2_jb, &mut p2_dec, &p2_line, &mut p2_stream, &mut p2_decoded, &mut p2_recovered_ok, &mut 0usize, &mut p2_heard);
+            step(&mut p1_jb, &mut p1_dec, &p1_line, &mut p1_stream, &mut p1_decoded, &mut p1_recovered_ok, &mut p1_concealed_ok, &mut p1_heard);
+        }
+
+        assert!(p1_decoded >= 30, "player 1 decoded {p1_decoded} frames from player 2");
+        assert!(p2_decoded >= 30, "player 2 decoded {p2_decoded} frames from player 1");
+        assert!(p2_recovered_ok >= 1 && p2_jb.stats.recovered == p2_recovered_ok as u32, "player 2 FEC recovery: ok={p2_recovered_ok} stats={:?}", p2_jb.stats);
+        assert!(
+            p1_concealed_ok >= 1 && p1_recovered_ok >= 1 && p1_jb.stats.concealed == p1_concealed_ok as u32 && p1_jb.stats.recovered == p1_recovered_ok as u32,
+            "player 1 PLC+FEC: concealed_ok={p1_concealed_ok} recovered_ok={p1_recovered_ok} stats={:?}",
+            p1_jb.stats
+        );
+
+        let energy = |samples: &[f32]| -> f64 { samples.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>() / samples.len().max(1) as f64 };
+        assert!(energy(&p1_heard) > 0.005, "player 1 heard non-silent speech from player 2: {}", energy(&p1_heard));
+        assert!(energy(&p2_heard) > 0.005, "player 2 heard non-silent speech from player 1: {}", energy(&p2_heard));
     }
 }

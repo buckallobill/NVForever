@@ -36,6 +36,7 @@
 //!
 //! Log lines start `arm wrestle:`.
 
+use crate::sim::RefNames as _;
 use crate::armwrestle_coop::{seed, ArmBodies, ArmSeat, Wrestler};
 use crate::bindings::{Bindings, Control, ControlInput};
 use crate::casino_hud::{row, CardText, CasinoFaces};

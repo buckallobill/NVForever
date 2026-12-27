@@ -40,6 +40,58 @@ pub(crate) fn write_ini(
     fnv_install::write_whole(&path, text.as_bytes()).map_err(|e| e.to_string())
 }
 
+/// The home's `NVForever.ini` made when there is none (#9903), so the settings can be changed
+/// before the game's first start; whether it was made. It holds what the game's own first
+/// write would (`Config::to_ini`: the heading, the folder of an earlier build's file if one is
+/// there, the first-start mark) and no settings, so the game's defaults, a Steam Deck's preset
+/// and the question about reports are left to its first start [design].
+///
+/// `legacy`: the home of earlier builds (`EngineHome::legacy`). The game brings its settings
+/// and saves over only while the new home has no INI, so with something in it that is done
+/// here first, the way the game does it.
+///
+/// An INI that is there, even an empty one, is never written to: the new file is opened only
+/// if none exists (`create_new`), so one the game makes in the same moment stays.
+#[cfg(feature = "desktop")]
+pub(crate) fn ensure_ini(home: &fnv_install::EngineHome, legacy: Option<&fnv_install::EngineHome>) -> Result<bool, String> {
+    use std::io::Write;
+    let path = home.config_file();
+    if std::fs::symlink_metadata(&path).is_ok() {
+        return Ok(false);
+    }
+    let config = fnv_install::Config::load(home).map_err(|e| e.to_string())?;
+    let game = config.game_dir.as_deref().and_then(|p| fnv_install::GameInstall::open(p).ok());
+    fnv_install::guard_write(&path, game.as_ref()).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&home.root).map_err(|e| format!("{}: {e}", home.root.display()))?;
+    let _lock = crate::codemods::lock_home(home)?;
+    if let Some(old) = legacy.filter(|old| holds_a_game(old)) {
+        home.adopt_legacy(old).map_err(|e| e.to_string())?;
+        if std::fs::symlink_metadata(&path).is_ok() {
+            return Ok(true);
+        }
+    }
+    let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let written = file.write_all(config.to_ini("").as_bytes()).and_then(|()| file.sync_all());
+    drop(file);
+    written.map(|()| true).map_err(|e| {
+        // A cut file of this call's own making (a full disk): gone, so the next start makes it.
+        let _ = std::fs::remove_file(&path);
+        format!("{}: {e}", path.display())
+    })
+}
+
+/// Whether an earlier build's home `old` has anything to bring over: its settings or a save.
+#[cfg(feature = "desktop")]
+fn holds_a_game(old: &fnv_install::EngineHome) -> bool {
+    old.config_file().is_file()
+        || old.root.join(fnv_install::LEGACY_CONFIG_FILE).is_file()
+        || std::fs::read_dir(old.saves()).is_ok_and(|d| d.flatten().any(|e| e.path().is_file()))
+}
+
 #[cfg(windows)]
 pub const GAME_EXE: &str = "nvforever.exe";
 #[cfg(not(windows))]
@@ -263,6 +315,118 @@ fn open(target: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "desktop")]
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nvf-launcher-ini-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// A first launch (#9903): no home folder yet. The INI is what the game's own first write
+    /// makes, with no settings and no word on reports.
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn a_first_launch_makes_the_ini_the_game_would() {
+        use fnv_install::{first_start_pending, ini_get, ini_pairs, reports::Reports, Config, EngineHome};
+        let dir = temp("first");
+        let home = EngineHome::new(dir.join("home"));
+        assert_eq!(ensure_ini(&home, None), Ok(true));
+        let text = std::fs::read_to_string(home.config_file()).unwrap();
+        // The game's, written by its own code into another home.
+        let games = EngineHome::new(dir.join("games"));
+        Config::default().save(&games, None).unwrap();
+        assert_eq!(text, std::fs::read_to_string(games.config_file()).unwrap());
+        assert!(first_start_pending(&text), "{text}");
+        assert!(ini_pairs(&text, "Settings").is_empty() && !text.contains("[Settings]"), "{text}");
+        assert_eq!((Reports::from_ini(&text).send, ini_get(&text, "Reports", "Send")), (None, None), "not asked yet");
+        assert_eq!(Config::load(&home).unwrap(), Config::default(), "no folder: the game still asks for it");
+        assert_eq!(ensure_ini(&home, None), Ok(false), "once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An INI that is there is never touched, even an empty one or one with a hand's own text.
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn an_ini_that_is_there_is_left_as_it_is() {
+        let dir = temp("there");
+        let old = fnv_install::EngineHome::new(dir.join("old"));
+        std::fs::create_dir_all(&old.root).unwrap();
+        std::fs::write(old.config_file(), "[Game]\nPath=somewhere\n").unwrap();
+        for (i, text) in ["", "; mine\r\n[Game]\r\nPath=\r\n[Settings]\r\nbloom=0"].iter().enumerate() {
+            let home = fnv_install::EngineHome::new(dir.join(i.to_string()));
+            std::fs::create_dir_all(&home.root).unwrap();
+            std::fs::write(home.config_file(), text).unwrap();
+            assert_eq!(ensure_ini(&home, Some(&old)), Ok(false));
+            assert_eq!(std::fs::read_to_string(home.config_file()).unwrap(), *text);
+            assert_eq!(std::fs::read_dir(&home.root).unwrap().count(), 1, "nothing beside it either");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A row changed before the first start: only it is written, and the mark stays, so the
+    /// game's first start reads it and still knows it is the first.
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn a_row_changed_before_the_first_start() {
+        use crate::catalog::{take_edit, with_edits, Catalog};
+        let dir = temp("row");
+        let home = fnv_install::EngineHome::new(dir.join("home"));
+        ensure_ini(&home, None).unwrap();
+        let made = std::fs::read_to_string(home.config_file()).unwrap();
+        let rows = Catalog::load(Some(&home.config_file())).rows;
+        let row = rows.iter().find(|r| r.key == "borderless").unwrap();
+        let start = row.start_value().expect("a default");
+        let other = if start == "1" { "0" } else { "1" };
+        let mut edits = std::collections::BTreeMap::new();
+        take_edit(&mut edits, &Default::default(), row.start_value(), &row.key, other.into());
+        write_ini(&home, true, |t| with_edits(t, &edits)).unwrap();
+        let text = std::fs::read_to_string(home.config_file()).unwrap();
+        assert_eq!(fnv_install::ini_pairs(&text, "Settings"), [("borderless".to_string(), other.to_string())]);
+        assert!(fnv_install::first_start_pending(&text) && text.starts_with(made.trim_end()), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A home of an earlier build is brought over as the game would (it no longer does once
+    /// the INI is there); one with nothing in it is a first start.
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn an_earlier_builds_home_still_comes_over() {
+        use fnv_install::{first_start_pending, EngineHome};
+        let dir = temp("legacy");
+        let old = EngineHome::new(dir.join("old"));
+        let home = EngineHome::new(dir.join("new"));
+        old.create().unwrap();
+        assert_eq!(ensure_ini(&home, Some(&old)), Ok(true));
+        assert!(first_start_pending(&std::fs::read_to_string(home.config_file()).unwrap()), "an empty old home");
+        std::fs::remove_file(home.config_file()).unwrap();
+        std::fs::write(old.root.join(fnv_install::LEGACY_CONFIG_FILE), r#"{"game_dir":"somewhere"}"#).unwrap();
+        std::fs::write(old.saves().join("a.nvfsave"), b"1").unwrap();
+        assert_eq!(ensure_ini(&home, Some(&old)), Ok(true));
+        let text = std::fs::read_to_string(home.config_file()).unwrap();
+        assert!(!first_start_pending(&text) && text.contains("Path=somewhere"), "{text}");
+        assert!(home.saves().join("a.nvfsave").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Never inside the game folder: refused, and nothing made there.
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn no_ini_inside_the_game_folder() {
+        let dir = temp("game");
+        let game = dir.join("game");
+        std::fs::create_dir_all(game.join("Data")).unwrap();
+        std::fs::write(game.join("Data").join("FalloutNV.esm"), b"x").unwrap();
+        let home = fnv_install::EngineHome::new(game.join("home"));
+        std::fs::create_dir_all(&home.root).unwrap();
+        // An earlier build's file names the game the home is inside of.
+        let config = serde_json::json!({ "game_dir": game }).to_string();
+        std::fs::write(home.root.join(fnv_install::LEGACY_CONFIG_FILE), config).unwrap();
+        assert!(ensure_ini(&home, None).is_err());
+        assert_eq!(std::fs::read_dir(&home.root).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 
     #[test]
     fn the_command_line_counts_every_mod_folder() {

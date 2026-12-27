@@ -713,6 +713,33 @@ pub fn collision_objects(file: &NifFile, dec: &Decoded) -> (Vec<crate::shape::Co
     (objs, ex.problems)
 }
 
+/// The bounds of each solid shape of a mesh (a compound's parts one by one), in the mesh
+/// root's frame (game units); `None` when it has none, or when it holds animation
+/// sequences: its stored pose need not be where it comes to stand.
+pub fn still_parts(bytes: &[u8], schema: &fnv_nif::Schema) -> Option<Vec<([f32; 3], [f32; 3])>> {
+    let file = NifFile::parse(bytes, Some(schema)).ok()?;
+    if file.blocks.iter().any(|b| b.type_name == "NiControllerSequence") {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for o in collision_objects(&file, &Decoded::new(&file, bytes, schema)).0 {
+        part_bounds(&o.shape, &o.node_transform.compose(&o.body_transform), &mut parts);
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// The bounds of each part of a shape placed by `iso` ([`still_parts`]).
+fn part_bounds(shape: &crate::shape::Shape, iso: &Iso, out: &mut Vec<([f32; 3], [f32; 3])>) {
+    if let crate::shape::Shape::Compound { children } = shape {
+        return children.iter().for_each(|(c, s)| part_bounds(s, &iso.compose(c), out));
+    }
+    let mut b = Aabb::empty();
+    shape.bound_points(iso, &mut |p| b.add(p));
+    if b.is_valid() {
+        out.push((b.min, b.max));
+    }
+}
+
 /// Solid collision objects and phantom volumes of a mesh in game units, with the problems
 /// met while reading (one parse for both).
 pub fn collision_and_phantoms(

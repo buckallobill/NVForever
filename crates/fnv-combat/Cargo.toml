@@ -12,3 +12,6 @@ fnv-sim = { path = "../fnv-sim" }
 serde.workspace = true
 serde_json.workspace = true
 rayon = "1"
+
+[lints.rust]
+unsafe_code = "forbid"

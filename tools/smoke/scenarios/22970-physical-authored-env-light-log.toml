@@ -2,7 +2,7 @@
 name = "physical-authored-env-light-log"
 source = "[design, #6467 slice S0] docs/spec-notes/pbr-materials.md \"Measuring the environment light\": the developer aid NVF_PLAY_DEBUG_ENV_LIGHT_LOG=1 (env_light_log.rs) logs, under Physical lighting with an authored set in the mount, the sky's diffuse and specular cubes and the synthetic cube up, toward the horizon and down in one unit, and the synthetic cube against the sky; it reads no texture back, so the scene capture has no value"
 areas = ["renderer", "graphics"]
-paths = ["engine/nvforever/src/env_light_log.rs", "engine/nvforever/src/physical_ibl.rs", "engine/nvf-assets/src/reflection_cube.rs", "engine/nvforever/src/environment_light.rs"]
+paths = ["engine/nvf-shader-types/src/lib.rs", "engine/nvforever/src/env_light_log.rs", "engine/nvforever/src/physical_ibl.rs", "engine/nvf-assets/src/reflection_cube.rs", "engine/nvforever/src/environment_light.rs"]
 requires = ["NVF_SMOKE_DEV_AIDS"]
 env = { NVF_PLAY_TEST_PBR_MOUNT_PACK = "1", NVFOREVER_HOME = "physical-reflect-home", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_DEBUG_ENV_LIGHT_LOG = "1" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--size", "1280x720", "--graphics-only", "physical-pbr,authored-materials,authored-reflections"]

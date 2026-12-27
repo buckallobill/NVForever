@@ -240,6 +240,12 @@ impl Props {
         self.refraction.unwrap_or(0.0)
     }
 
+    /// Whether the shape tests alpha (NiAlphaProperty flags bit 9) [documented: nif.xml
+    /// AlphaFlags].
+    pub(crate) fn tests_alpha(&self) -> bool {
+        self.alpha.is_some_and(|(flags, _)| flags & 0x200 != 0)
+    }
+
     /// The stored material alpha (1 when none).
     pub(crate) fn alpha_part(&self) -> f32 {
         self.material_alpha.unwrap_or(1.0)
@@ -2691,6 +2697,37 @@ mod tests {
         assert!(m.base.double_sided && m.base.cull_mode.is_none());
         let (m, _) = shape_material_with(&Props { double_sided: false, ..cap }, &mut tri, &mut NoTextures, Tangents::Generate);
         assert!(!m.base.double_sided && m.base.cull_mode.is_some());
+    }
+
+    /// #9218, a made-up lamp: a lit shape whose glow map does not load still glows over its
+    /// whole surface, by its emissive colour, as one that names no glow map does; the
+    /// original does so [observed: p94b_missing_glow_map_9218].
+    #[test]
+    fn a_missing_glow_map_still_glows_all_over() {
+        let build = |p: &Props| shape_material_with(p, &mut crate::texture::bc5_tests::triangle(), &mut NoTextures, Tangents::Generate).0;
+        let lamp = Props { textures: vec!["lamp.dds".into(), String::new(), "lamp_g.dds".into()], glow: Some("lamp_g.dds".into()), emissive: Some([1.0, 0.5, 0.25]), ..Default::default() };
+        let (m, none) = (build(&lamp), build(&Props { glow: None, ..lamp.clone() }));
+        assert_eq!(m.base.emissive_texture, None, "nothing masks the glow");
+        assert!(m.base.emissive.red > 0.0 && m.base.emissive == none.base.emissive, "{:?}", m.base.emissive);
+        assert_eq!(build(&Props { emissive: None, animated_emissive: true, ..lamp }).base.emissive_texture, None, "one a clip lights too");
+    }
+
+    /// #9218, a made-up card: an effect shape whose own texture does not load is drawn as if
+    /// it were white and solid, by its material's colour, alpha and blending; the original
+    /// does so [observed: p96a_missing_effect_texture_9218, blended and additive shapes].
+    #[test]
+    fn a_missing_effect_texture_is_drawn_white() {
+        let card = Props { unlit: true, textures: vec!["card.dds".into()], emissive: Some([1.0, 0.5, 0.25]), material_alpha: Some(0.5), ..Default::default() };
+        for (alpha, mode) in [((0x10ED, 0), "blended"), ((0x1001, 0), "additive")] {
+            let card = Props { alpha: Some(alpha), ..card.clone() };
+            let (m, missing) = shape_material_with(&card, &mut crate::texture::bc5_tests::triangle(), &mut NoTextures, Tangents::Generate);
+            let (loaded, _) = shape_material_with(&card, &mut crate::texture::bc5_tests::triangle(), &mut AllTextures, Tangents::Generate);
+            assert_eq!(missing.as_deref(), Some("card.dds"), "{mode}: told as missing");
+            assert_eq!(m.base.base_color_texture, None, "{mode}: no texture counts as white");
+            assert!(loaded.base.base_color_texture.is_some(), "{mode}");
+            assert_eq!((m.base.base_color, m.base.alpha_mode), (loaded.base.base_color, loaded.base.alpha_mode), "{mode}: the material's own colour, alpha and blending");
+            assert!(m.base.base_color.alpha() > 0.0, "{mode}: seen");
+        }
     }
 
     #[test]

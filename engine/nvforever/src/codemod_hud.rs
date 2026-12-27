@@ -547,6 +547,8 @@ pub fn drive_codemod_hud(
     };
 
     let viewport = window_q.single().map_or(Vec2::new(1280.0, 720.0), |w| Vec2::new(w.width(), w.height()));
+    // Every frame, not only on a change: the bridge may be a new one (`screen-v04.size`).
+    bridge.publish_screen_size([viewport.x, viewport.y]);
     if viewport != state.stroke_viewport {
         state.stroke_viewport = viewport;
         for element in state.elements.values() {

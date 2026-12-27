@@ -341,7 +341,7 @@ pub fn register(app: &mut App) {
             // (0000017D) and `HelpVATS2`, whose names are "V.A.T.S." and "V.A.T.S. --
             // Advanced" (`fnvtool esm inventory`); #1740, LEGAL.md]; "style" is ours.
             label: "V.A.T.S. style",
-            note: "What the V.A.T.S. key starts. Classic: the world stops while you pick body parts. Mark and Fire: time runs very slowly while you mark. Real Time: you move and your attacks auto-aim at the lit part.",
+            note: "Classic: the world stops while you pick body parts. Mark and Fire: time crawls while you mark. Real Time: you move, and your attacks auto-aim at the lit part.",
             switches: "",
             get: |_| false,
             set: |_, _| {},

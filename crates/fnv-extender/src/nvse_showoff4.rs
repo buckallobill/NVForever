@@ -319,52 +319,32 @@ pub fn dump_lines(id: u32, m: Option<&Matrix>) -> Vec<String> {
 
 /// The `Game` methods of this module that only this crate uses.
 pub(crate) trait NvseShowoff4Own {
-    fn corner_handlers_run(&mut self);
-    fn itr_corner_messages_run(&mut self);
+    fn showoff_corner_message(&mut self, msg: &str, icon: &str, secs: f64);
     fn enable_change(&mut self, r: FormId, change: impl FnOnce(&mut Game) -> Result<(), String>) -> Result<(), String>;
 }
 
 impl NvseShowoff4Own for Game<'_> {
-    /// Each frame (`Game::hud_tick`): SetShowOffOnCornerMessageEventHandler's functions
-    /// get the corner messages queued since the last frame: the text, the icon type (0),
-    /// the icon path, the sound path and the seconds, a string that is empty passed as
-    /// "<void>" [documented: SetShowOffOnCornerMessageEventHandler]. The sound path is
-    /// always "<void>": NVForever's corner messages carry no sound [hypothesis: the page
-    /// says it is "usually null"]. Run on the next frame rather than inside the queueing
-    /// call [hypothesis: the page says only "whenever a corner message is appended"].
-    ///
-    /// Then `ITR:OnCornerMessage` for the same messages, in their order, with six
-    /// arguments: the text, the type, the icon path, the sound path, the seconds and the
-    /// meta value [observed: ELMO 1.2.0's `ln_ELMO.txt` handler takes `string text, int
-    /// type, string icon, string sound, float seconds, int meta` (#9041)]. The type and the
-    /// meta value are 0, the sound "" and an empty icon "" (not "<void>") [hypothesis:
-    /// no page gives their meaning; ext-itr.md, observer check
-    /// 9041-itr-corner-message-arguments]. Next frame, as ShowOff's [hypothesis].
-    fn corner_handlers_run(&mut self) {
-        self.itr_corner_messages_run();
-        if self.showoff.corner_pending.is_empty() {
+    /// SetShowOffOnCornerMessageEventHandler's functions for one corner message: the text,
+    /// the icon type (0), the icon path, the sound path and the seconds, a string that is
+    /// empty passed as "<void>" [documented: SetShowOffOnCornerMessageEventHandler]. Run
+    /// inside the call that queued it, for MessageExAlt's messages too [observed:
+    /// o49e_quest_or_challenge_9041, ShowOff 184: its count moved with ITR's, in the frame,
+    /// for every message (#9310)]. The type 0 and an icon or sound that is none "<void>"
+    /// [observed: o49e, MessageEx and MessageExAlt]. The sound is always "<void>":
+    /// NVForever's corner lines carry none, where the original passes one for an item
+    /// notice [observed: o49e, `player.AddItem f 7`, a 15-character sound; design: which
+    /// sound is not known] (`Game::notify_corner_message`).
+    fn showoff_corner_message(&mut self, msg: &str, icon: &str, secs: f64) {
+        if self.showoff.corner_handlers.is_empty() {
             return;
         }
-        let pending = std::mem::take(&mut self.showoff.corner_pending);
         let handlers = self.showoff.corner_handlers.clone();
         let void = |s: &str| XVal::Str(if s.is_empty() { "<void>".to_string() } else { s.to_string() });
-        for (msg, icon, secs) in pending {
-            for f in &handlers {
-                let args = vec![void(&msg), XVal::Num(0.0), void(&icon), void(""), XVal::Num(secs)];
-                if let Err(error) = self.run_function(f, None, args, None, RunCtx::default()) {
-                    self.handler_failed("corner message handler".into(), error);
-                }
+        for f in &handlers {
+            let args = vec![void(msg), XVal::Num(0.0), void(icon), void(""), XVal::Num(secs)];
+            if let Err(error) = self.run_function(f, None, args, None, RunCtx::default()) {
+                self.handler_failed("corner message handler".into(), error);
             }
-        }
-    }
-
-    fn itr_corner_messages_run(&mut self) {
-        if self.other.itr.corner_pending.is_empty() {
-            return;
-        }
-        for (text, icon, seconds) in std::mem::take(&mut self.other.itr.corner_pending) {
-            let args = vec![XVal::Str(text), XVal::Num(0.0), XVal::Str(icon), XVal::Str(String::new()), XVal::Num(seconds), XVal::Num(0.0)];
-            self.dispatch_event("ITR:OnCornerMessage", args, None);
         }
     }
 

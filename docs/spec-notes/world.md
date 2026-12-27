@@ -462,6 +462,18 @@ apart and the last row/column coincides with the neighbour's first.
   on get one, cells unloaded or hidden lose theirs; off, nothing is built, kept, uploaded
   or drawn (12,416 edges a cell at 2 × 2, 49,408 at 4 × 4, 3,136 stored).
 
+### Ground below a mesh's open back edge is drawn as it is (#5682, 2026-12-15)
+
+Where the stored LAND drops below the back edge of a placed mesh with no back face, the
+original draws the gap; it does not raise or fill the ground. Behind the retaining wall at
+WastelandNV (-26 900, 50 460)-(-26 960, 50 680), cell (-7, 12): the straight piece
+0x000EC9DD ends 128 units behind its face at z 4 320..4 327, the ground there is 30-80
+units lower, and no `SWSingleRubble` square covers the stretch [observed: `fnvtool world
+refs`/`world land`, `fnvtool nif decode`]. The original shows a dark V-shaped hollow under
+the cap's back edge there, seen from (-26 664, 50 621, 4 345), heading 255°, 30° down
+[observed: capture job `o45m_wall_gap_5682`, noon, clear]. NVForever draws the same slit,
+so nothing is changed.
+
 ## 4. Reference rotation convention
 
 Matrices below rotate column vectors (the NIF convention, nif.md §6); `Rx(a)` etc. are

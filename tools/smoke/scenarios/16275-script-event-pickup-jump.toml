@@ -1,0 +1,21 @@
+[[scenario]]
+name = "script-event-pickup-jump"
+source = "docs/spec-notes/ext-events.md (OnAdd: a pickup from the world only) jip-events.md §5 (playgroup) and ext-showoff.md §2a, §10 (projectiles, holster), #10037"
+note = "A Stimpak given by script and dropped is silent, picked up again it runs OnAdd once; two jumps, standing and running, and the pistol drawn and put away reach SetOnPlayGroupEventHandler; one shot is created and destroyed, and the pistol's put-away reaches ShowOff:OnWeaponHolster"
+areas = ["scripts", "actors"]
+paths = ["crates/fnv-game/src/anim_state.rs", "crates/fnv-game/src/game.rs", "engine/nvforever/src/anim_state.rs", "crates/fnv-extender/src/nvse_proj.rs", "crates/fnv-extender/src/nvse_showoff.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_EQUIP = "0000434F", NVF_PLAY_TEST_CONSOLE = "5:SetEventHandler \"OnAdd\" ({ref rI, ref rC} => PrintC \"nvf pickup %i by %i\", rI, rC);SetOnPlayGroupEventHandler ({int iG} => PrintC \"nvf jumploop %g\", iG) 1 player JumpLoop;SetOnPlayGroupEventHandler ({int iG} => PrintC \"nvf jumpland %g\", iG) 1 player JumpLand;SetOnPlayGroupEventHandler ({int iG} => PrintC \"nvf jumploopforward %g\", iG) 1 player JumpLoopForward;SetOnPlayGroupEventHandler ({int iG} => PrintC \"nvf jumplandforward %g\", iG) 1 player JumpLandForward;SetOnPlayGroupEventHandler ({int iG} => PrintC \"nvf equip %g\", iG) 1 player Equip;SetOnPlayGroupEventHandler ({int iG} => PrintC \"nvf unequip %g\", iG) 1 player Unequip;SetEventHandler \"ShowOff:OnProjectileCreate\" ({ref rO, ref rW} => PrintC \"nvf created by %i with %i\", rO, rW);SetEventHandler \"ShowOff:OnProjectileDestroy\" ({ref rO, ref rW} => PrintC \"nvf destroyed by %i with %i\", rO, rW);SetEventHandler \"ShowOff:OnWeaponHolster\" ({ref rW} => PrintC \"nvf holster %i\", rW);5.5:player.AddItem Stimpak 1;player.Drop Stimpak 1;6.5:FF000000.Activate player;7:close", NVF_PLAY_TEST_MOVE = "11:1:0,15:0:0", NVF_PLAY_TEST_CONTROL = "8:jump,12.5:jump,17:weapon,19:fire,21:weapon" }
+args = ["--cell", "Goodsprings", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 24
+expect = [
+  { re = 'script: print "nvf pickup FF000000 by 00000014"', count = 1, label = "OnAdd: the item's reference and the player, for the pickup only" },
+  { re = 'script: print "nvf jumploop 228"', count = 1, label = "a standing jump plays JumpLoop" },
+  { re = 'script: print "nvf jumpland 229"', count = 1, label = "and lands on JumpLand" },
+  { re = 'script: print "nvf jumploopforward 236"', count = 1, label = "a running jump plays JumpLoopForward" },
+  { re = 'script: print "nvf jumplandforward 241"', count = 1, label = "and lands on JumpLandForward" },
+  { re = 'script: print "nvf equip 24"', count = 1, label = "the pistol drawn" },
+  { re = 'script: print "nvf unequip 25"', count = 1, label = "and put away" },
+  { re = 'script: print "nvf created by 00000014 with 0000434F"', count = 1, label = "the shot's projectile is created" },
+  { re = 'script: print "nvf destroyed by 00000014 with 0000434F"', count = 1, label = "and destroyed" },
+  { re = 'script: print "nvf holster 0000434F"', count = 1, label = "ShowOff:OnWeaponHolster gives the pistol" },
+]
