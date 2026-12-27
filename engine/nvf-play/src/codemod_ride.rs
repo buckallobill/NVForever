@@ -151,6 +151,11 @@ const CHASE_AIR_LEVEL_TAU: f32 = 0.22;
 /// [design] The first-person view takes the ground's slope through this ease as well, so a climb
 /// tilts it and rolling ground at speed hardly does.
 const FP_HILL_TAU: f32 = 0.3;
+/// [design] A stoppie past this lift tips the first-person view with the bike, else the bars and
+/// the hands leave it. It lags by that lift and stops at the most, so the horizon stays calmer.
+const FP_TIP_FROM: f32 = 12.0_f32.to_radians();
+const FP_TIP_MOST: f32 = 35.0_f32.to_radians();
+const FP_TIP_TAU: f32 = 0.18;
 
 /// Fallback pillion seat offset behind `rider` marker in bike-local metres (`-X`) when
 /// `moto.glb` lacks a `seat_rear` node.
@@ -757,6 +762,8 @@ struct Mount {
     fp_air_pitch: f32,
     /// The slope the first-person view lies along.
     fp_hill: f32,
+    /// How far a stoppie tips that view nose down past the hill, zero or less.
+    fp_tip: f32,
     /// How far that view may trail the bike just now; zero on the ground.
     fp_air_limit: f32,
     /// The bike's drawn pitch at the last first-person picture of a flight, and the view since it ended.
@@ -1778,6 +1785,7 @@ impl RideToggle {
                     m.fp_air_limit = 0.0;
                 } else {
                     m.fp_air_pitch = m.fp_hill;
+                    m.fp_tip = m.stoppie_tip();
                 }
             }
             m.motion = default();
@@ -1788,6 +1796,8 @@ impl RideToggle {
             let hill = m.fp_hill;
             if m.suspension.airborne() {
                 let pitch = m.drawn_pitch();
+                // Off the ground out of a stoppie the view goes on from where it was.
+                m.fp_air_pitch += std::mem::take(&mut m.fp_tip);
                 m.fp_air_pitch = follow_air_pitch(m.fp_air_pitch, &mut m.fp_air_limit, pitch, dt);
                 (m.fp_flown, m.fp_landing) = (Some(pitch), None);
             } else if let Some(pitch) = m.fp_flown.take() {
@@ -1808,6 +1818,9 @@ impl RideToggle {
             // The next takeoff takes its own limit, wherever the view is then.
             if !m.suspension.airborne() {
                 m.fp_air_limit = 0.0;
+                // A view still coming down with the bike is tipped by that already.
+                let tip = if m.fp_landing.is_some() { 0.0 } else { m.stoppie_tip() };
+                m.fp_tip += (tip - m.fp_tip) * (1.0 - (-dt / FP_TIP_TAU).exp());
             }
             t.translation = space::to_bevy(m.pose.eye.to_array());
             // [design] One third of the rider's bank.
@@ -1818,7 +1831,7 @@ impl RideToggle {
             // side on a hill leans with the bike and does not point at the sky.
             let bike = space::look_rotation(std::f32::consts::FRAC_PI_2 - m.drawn_yaw(), 0.0);
             t.rotation = bike
-                * Quat::from_rotation_x(m.fp_air_pitch)
+                * Quat::from_rotation_x(m.fp_air_pitch + m.fp_tip)
                 * bike.inverse()
                 * space::look_rotation(player.heading, pitch)
                 * Quat::from_rotation_z(roll);
@@ -1826,6 +1839,7 @@ impl RideToggle {
             return;
         }
         m.fp_air_pitch = 0.0;
+        m.fp_tip = 0.0;
         m.fp_air_limit = 0.0;
         (m.fp_flown, m.fp_landing) = (None, None);
         let yaw = m.drawn_yaw();
@@ -2507,6 +2521,15 @@ impl Mount {
             (Some(before), Some(alpha)) => before.2 + (now - before.2) * alpha,
             _ => now,
         }
+    }
+
+    /// How far the first-person view tips with a stoppie, zero or less: only under a mod's own
+    /// handling, which holds the rear up long and high.
+    fn stoppie_tip(&self) -> f32 {
+        if self.suspension.handling.lift <= 0.0 {
+            return 0.0;
+        }
+        (self.drawn_pitch() - self.suspension.grade + FP_TIP_FROM).clamp(-FP_TIP_MOST, 0.0)
     }
 }
 
@@ -8386,6 +8409,7 @@ impl DoorPlacement<'_, '_> {
             m.air_elapsed = 0.;
             m.air_yaw_rate = 0.;
             m.fp_air_pitch = 0.;
+            m.fp_tip = 0.;
             m.fp_air_limit = 0.;
             (m.fp_flown, m.fp_landing) = (None, None);
             m.motion = default();
@@ -8827,6 +8851,7 @@ fn mount(
         air_yaw_rate: 0.0,
         fp_air_pitch: 0.0,
         fp_hill: 0.0,
+        fp_tip: 0.0,
         fp_air_limit: 0.0,
         fp_flown: None,
         fp_landing: None,
@@ -15436,6 +15461,33 @@ mod tests {
             }
             assert!((view - grade).abs() < 0.001, "{grade}: {view}");
         }
+    }
+
+    #[test]
+    fn a_stoppie_tips_the_first_person_view_and_gives_it_back() {
+        let (mut app, _) = air_test_scene();
+        let w = app.world_mut();
+        for _ in 0..30 {
+            step_air_scene(w, RideControls::default());
+        }
+        let hold = |w: &mut World, lift: f32, frames: usize| {
+            let mut ride = w.resource_mut::<RideToggle>();
+            let m = ride.mounted.as_mut().unwrap();
+            m.draw_alpha = None;
+            m.suspension.pitch = m.suspension.grade - lift.to_radians();
+            for _ in 0..frames {
+                first_person_frame(w, 0.016);
+            }
+            w.resource::<RideToggle>().mounted.as_ref().unwrap().fp_tip.to_degrees()
+        };
+        assert_eq!(hold(w, 45.0, 60), 0.0, "a bike without a mod's handling, as before");
+        w.resource_mut::<RideToggle>().mounted.as_mut().unwrap().suspension.handling = handling();
+        assert_eq!(hold(w, 10.0, 60), 0.0, "a low one shows the bike as it is");
+        let first = hold(w, 45.0, 1);
+        assert!(first < 0.0 && first > -5.0, "it snapped to {first}");
+        assert!((hold(w, 45.0, 120) + 33.0).abs() < 0.1);
+        assert!((hold(w, 65.0, 120) + 35.0).abs() < 0.1, "no further than this");
+        assert!(hold(w, -40.0, 120).abs() < 0.1, "a wheelie keeps the road in view");
     }
 
     #[test]
