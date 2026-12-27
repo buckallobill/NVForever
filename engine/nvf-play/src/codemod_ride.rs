@@ -7870,8 +7870,8 @@ impl Bikes<'_, '_> {
     }
 
     // At arm's length the third-person reticle can pass over the entire bike.
-    // Use the live replica, never the mod's cached spawn or refuel position.
-    fn nearby_guest_bike(
+    // Offered in third person, and to a guest. Use the live replica, never the mod's cached spawn or refuel position.
+    fn nearby_bike(
         &self,
         player: &Player,
         ride: &RideToggle,
@@ -8576,10 +8576,11 @@ fn activate(
         let other = target.0.as_ref().filter(|t| !ride.chassis.values().any(|id| *id == t.form_id));
         bikes.underfoot(player, &ride).filter(|(root, _)| other.is_none_or(|t| ride.seat_left_beside(t.form_id) == Some(*root)))
     }).or_else(|| {
-        if !ride.coop_guest || target.0.is_some() {
+        let third = rider.view.pov == crate::control::Pov::Third;
+        if !(third || ride.coop_guest) || target.0.is_some() {
             return None;
         }
-        bikes.nearby_guest_bike(player, &ride, phys, rider.vehicles.as_deref())
+        bikes.nearby_bike(player, &ride, phys, rider.vehicles.as_deref())
     });
     let Some((root, distance)) = picked else {
         return false;
@@ -9863,6 +9864,20 @@ mod tests {
             Visibility::Inherited,
         ));
         (app, root)
+    }
+
+    /// Third person beside a bike with the reticle past it: the prompt and Activate were dead for the host.
+    #[test]
+    fn a_bike_beside_the_player_is_offered_in_third_person_with_the_reticle_past_it() {
+        let (mut app, root) = aimed_owner_bike();
+        app.world_mut().resource_mut::<Player>().heading = std::f32::consts::PI;
+        app.update();
+        assert!(app.world().resource::<Target>().0.is_none(), "first person looks away from it");
+        app.world_mut().resource_mut::<PlayerControl>().pov = crate::control::Pov::Third;
+        app.update();
+        let w = app.world();
+        let hit = w.resource::<Target>().0.as_ref().expect("offered in third person");
+        assert_eq!(hit.form_id, w.resource::<RideToggle>().chassis[&root]);
     }
 
     #[test]
