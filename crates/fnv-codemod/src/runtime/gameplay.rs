@@ -997,9 +997,10 @@ impl script::Host for Data {
             return Ok(Err(e));
         }
         // Resolve owned tokens here, before the generic VM loses the caller's scope.
-        let bike = name.eq_ignore_ascii_case("GetRemoteRideStep");
-        if bike || name.eq_ignore_ascii_case("GetRemotePedals") {
-            return Ok(self.remote_drive_read(bike, on, &args));
+        if name.eq_ignore_ascii_case("GetRemoteRideStep") || name.eq_ignore_ascii_case("GetRemotePedals")
+            || name.eq_ignore_ascii_case("GetRemotePivot")
+        {
+            return Ok(self.remote_drive_read(&name, on, &args));
         }
         let ctx = context(format!("codemod[{}]", self.id), on);
         let instance_id = self.instance_id;

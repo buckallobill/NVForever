@@ -158,13 +158,25 @@ fn scope_error(err: ScopeError) -> types::Error {
 }
 
 impl Data {
-    pub(super) fn remote_drive_read(&self, bike: bool, on: Option<u32>, args: &[types::Value])
+    pub(super) fn remote_drive_read(&self, name: &str, on: Option<u32>, args: &[types::Value])
         -> Result<types::Value, types::Error>
     {
         self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
         self.permit("script.functions")?;
         if on.is_some() { return Err(invalid_arg("expected no calling reference")); }
         if args.is_empty() { return Ok(types::Value::Number(1.)); }
+        let bike = name.eq_ignore_ascii_case("GetRemoteRideStep");
+        let (args, pivot) = if name.eq_ignore_ascii_case("GetRemotePivot") {
+            let [_, types::Value::Text(node)] = args else {
+                return Err(invalid_arg("expected a vehicle token and pivot name"));
+            };
+            if node.is_empty() || node.len() > 44 || node.contains(char::is_control) {
+                return Err(invalid_arg("invalid pivot name"));
+            }
+            (&args[..1], Some(node.as_str()))
+        } else {
+            (args, None)
+        };
         let raw = match args {
             [types::Value::Int(n)] if *n > 0 => *n as u64,
             [types::Value::Number(n)] if (1.0..=9_007_199_254_740_991.0).contains(n) && n.fract() == 0.0 => *n as u64,
@@ -179,6 +191,11 @@ impl Data {
             if bike && entry.resource.backend != 0 { return Err(invalid_arg("expected a root mesh")); }
             state.phase2d().ok_or_else(|| invalid_arg("vehicle host unavailable"))?
         };
+        if let Some(node) = pivot {
+            if !host.is_guest() { return Ok(types::Value::None); }
+            return Ok(host.pivot_angle(owner, token, node).ok()
+                .map_or(types::Value::None, |angle| types::Value::Number(f64::from(angle))));
+        }
         if host.is_guest() { return Ok(types::Value::None); }
         let value = if bike {
             host.remote_ride_step(owner, token).map(|s| format!("{}|{}|{}|{}|{}|{}|{}|{}",

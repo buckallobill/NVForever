@@ -797,6 +797,12 @@ returns nil. The host reads the latest simulation sample without consuming it.
   The remaining text after the seventh separator is the ride power key, possibly
   empty. A timed-out or held rider supplies zero gas.
 
+A guest can read a received vehicle pivot with the same permissions. Probe
+`pcall(script.call, "GetRemotePivot")` for version 1 first. Then
+`script.call("GetRemotePivot", nil, {token, "turret"})` returns the displayed
+local angle in radians (X pitch or Z yaw, wrapped to ±π). It returns nil on
+the host or before the first sample. It never sets a target.
+
 [design] `script.call("GetRideLandingSpeed")` reads how fast the bike the local player is on came
 down at its last touchdown, in game units per second: 0 while it is in the air, and the same value
 from the touchdown to the next take-off. Read it when `get_ride_state()` goes from `airborne` to not.

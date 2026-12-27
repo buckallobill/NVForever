@@ -69,7 +69,7 @@ const TRUNK_GROUPS_MAX: usize = 64;
 /// Most units one take or store moves.
 pub const TRANSFER_MAX: i32 = 1_000_000;
 /// How often the host looks for new, changed and gone vehicles (seconds).
-const RECORD_EVERY: f32 = 0.2;
+pub(crate) const RECORD_EVERY: f32 = 0.2;
 /// How often the host sends every vehicle again whole (seconds), so a word lost on the
 /// way (a guest not yet taking actions) is made good.
 const RESEND_EVERY: f32 = 5.0;

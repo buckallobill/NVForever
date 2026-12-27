@@ -345,6 +345,10 @@ fn run_guest(guest: Guest) -> Vec<String> {
 
 /// A Luau mod that walks the player to its ride and seats them, with these permissions.
 fn load_walk_up(permissions: &str, body: &str) -> Vec<Phase2dAction> {
+    load_walk_up_with_role(permissions, body, false)
+}
+
+fn load_walk_up_with_role(permissions: &str, body: &str, guest: bool) -> Vec<Phase2dAction> {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::write(root.join("codemod.toml"), format!(r#"id = "walk-up"
@@ -372,7 +376,7 @@ end
     let fixture = WorldFixture::new();
     let mut game = fixture.game();
     let mut h = host();
-    let rec = Arc::new(RecordingPhase2dHost::default());
+    let rec = Arc::new(RecordingPhase2dHost { guest, ..Default::default() });
     h.set_phase2a_host(Arc::new(crate::phase2a::RecordingPhase2aHost::default())).unwrap();
     h.set_phase2d_host(rec.clone()).unwrap();
     h.set_phase4a_host(Arc::new(super::phase4a_tests::RecordingPhase4aHost::default())).unwrap();
@@ -410,6 +414,20 @@ fn a_luau_mod_may_ask_for_every_permission_of_a_walk_up() {
 }
 
 #[test]
+fn guest_pivot_read_is_scoped_and_cannot_steer() {
+    let actions = load_walk_up_with_role(r#""vfx.draw", "vehicles.control", "game.write", "script.functions""#, r#"
+    local h = assert(vehicles.spawn_vehicle("crawler", {x=0,y=0,z=50}))
+    local t = mod_scope.token(h)
+    assert(script.call("GetRemotePivot") == 1)
+    assert(script.call("GetRemotePivot", nil, {t, "turret"}) == 0.25)
+    assert(not pcall(script.call, "GetRemotePivot", nil, {t + 0.5, "turret"}))
+    assert(vehicles.set_pivot_target(h, "turret", {pitch=false, lower=-1, upper=1, rate=1, target=1}) == nil)
+"#, true);
+    assert!(!actions.iter().any(|a| matches!(a,
+        Phase2dAction::Command { command: Phase2dCommand::SetPivot { .. }, .. })));
+}
+
+#[test]
 fn remote_drive_reads_require_all_three_permissions_even_for_probes() {
     for permissions in [
         r#""vfx.draw", "vehicles.control", "game.write""#,
@@ -417,7 +435,7 @@ fn remote_drive_reads_require_all_three_permissions_even_for_probes() {
         r#""vfx.draw", "game.write", "script.functions""#,
     ] {
         load_walk_up(permissions, r#"
-    for _, name in {"GetRemoteRideStep", "GetRemotePedals"} do
+    for _, name in {"GetRemoteRideStep", "GetRemotePedals", "GetRemotePivot"} do
         assert(not pcall(script.call, name))
     end
     assert(not pcall(script.call, "GetRemoteRideStep", nil, {mod_scope.token(bike)}))
@@ -550,6 +568,10 @@ function on_init()
     assert(place.pos.y == 2 and place.heading == 0.5 and #place.seats == 2 and place.seats[2].z == 5)
     assert(script.call("GetRemoteRideStep") == 1 and script.call("GetRemotePedals") == 1)
     local carToken, bikeToken = mod_scope.token(h), mod_scope.token(bike)
+    assert(script.call("GetRemotePivot") == 1)
+    assert(script.call("GetRemotePivot", nil, {carToken, "mount"}) == nil)
+    assert(not pcall(script.call, "GetRemotePivot", nil, {bikeToken, "mount"}))
+    assert(not pcall(script.call, "GetRemotePivot", nil, {carToken, ""}))
     assert(script.call("GetRemotePedals", nil, {carToken}) == "-0.5|0.25|1")
     assert(script.call("GetRemoteRideStep", nil, {bikeToken}) == "7|0|36|0.5|1|-0.25|0|object:ride/a")
     assert(not pcall(script.call, "GetRemotePedals", nil, {bikeToken}))

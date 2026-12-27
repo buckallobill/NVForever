@@ -197,10 +197,34 @@ fn pivot_rate_limits_and_wrap() {
     assert!((p.angle + 3.1).abs() < 0.001);
 }
 
+/// A co-op guest's: a part the host turns, on its way from one of the host's records to the
+/// next, and what the guest's own copy had there.
+#[derive(Clone, Debug)]
+struct RemotePivot {
+    original: Option<PartTransform>,
+    shown: Quat,
+    target: Quat,
+    remaining: f32,
+}
+
+impl RemotePivot {
+    fn part(&self) -> PartTransform {
+        PartTransform { local_pos: [0.; 3], local_rot: self.shown.to_array(), local_scale: [1.; 3] }
+    }
+
+    fn angle(&self) -> f32 {
+        // Pivot::advance uses only X (pitch) or Z (yaw). q and -q mean the same turn.
+        let q = self.shown;
+        let s = if q.x.abs() > q.z.abs() { q.x } else { q.z };
+        (2. * s * q.w).atan2(q.w * q.w - s * s)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct LiveVehicle {
     remote_riders: BTreeMap<u8, u32>,
     pivots: Option<BTreeMap<String, Pivot>>,
+    remote_pivots: BTreeMap<String, RemotePivot>,
     power_limit: f32,
     object: Option<SavedObject>,
     parked: bool,
@@ -473,6 +497,7 @@ impl LiveVehicle {
             grips: None,
             remote_riders: BTreeMap::new(),
             pivots: None,
+            remote_pivots: BTreeMap::new(),
             part_transforms: BTreeMap::new(),
             part_tracks: BTreeMap::new(),
             props: Arc::default(),
@@ -509,10 +534,37 @@ impl LiveVehicle {
         !self.parked || self.object.as_ref().is_some_and(|o| !o.held && o.space.is_some())
     }
 
+    fn clear_remote_pivots(&mut self) {
+        for (name, pivot) in std::mem::take(&mut self.remote_pivots) {
+            if let Some(part) = pivot.original {
+                self.part_transforms.insert(name, part);
+            } else {
+                self.part_transforms.remove(&name);
+            }
+        }
+    }
+
+    fn advance_remote_pivots(&mut self, dt: f32) {
+        for (name, pivot) in &mut self.remote_pivots {
+            if pivot.remaining <= 0. { continue; }
+            let step = dt.clamp(0., pivot.remaining);
+            pivot.shown = if step == pivot.remaining {
+                pivot.target
+            } else {
+                pivot.shown.slerp(pivot.target, step / pivot.remaining).normalize()
+            };
+            pivot.remaining -= step;
+            if let Some(part) = self.part_transforms.get_mut(name) {
+                *part = pivot.part();
+            }
+        }
+    }
+
     fn apply_host_look(&mut self, rec: &CoopVehicle) {
         // Stop at the host's final pose. A later repaint or periodic resend of a moving
         // vehicle must never rewind the guest's interpolated pose.
         if rec.parked || self.parked || self.coop_space != rec.space {
+            self.clear_remote_pivots();
             self.remote_pose_override = None;
             self.last_state.pos = rec.pos;
             self.last_state.rot = rec.rot;
@@ -527,11 +579,24 @@ impl LiveVehicle {
         self.coop_space = rec.space;
         self.parked = rec.parked;
         for (name, rot) in &rec.pivots {
-            if self.part_transforms.len() < 64 || self.part_transforms.contains_key(name) {
-                self.part_transforms.insert(name.clone(), PartTransform {
-                    local_pos: [0.; 3], local_rot: *rot, local_scale: [1.; 3],
-                });
+            if self.part_transforms.len() >= 64 && !self.part_transforms.contains_key(name) {
+                continue;
             }
+            if self.remote_pivots.len() >= 16 && !self.remote_pivots.contains_key(name) {
+                continue;
+            }
+            let target = Quat::from_array(*rot).normalize();
+            let original = self.part_transforms.get(name).copied();
+            // First sight snaps. Rebinds, resends and the empty half of a split record
+            // must not restart a turn. Retarget from what is currently visible.
+            let pivot = self.remote_pivots.entry(name.clone()).or_insert(RemotePivot {
+                original, shown: target, target, remaining: 0.,
+            });
+            if pivot.target != target {
+                pivot.target = target;
+                pivot.remaining = crate::coop_vehicles::RECORD_EVERY;
+            }
+            self.part_transforms.insert(name.clone(), pivot.part());
         }
         self.power_limit = rec.power_limit;
         self.host_object.clone_from(&rec.object);
@@ -1591,6 +1656,7 @@ impl Phase2dBridge {
         if proxy {
             st.retire_vehicle(tok);
         } else if let Some(v) = st.vehicles.get_mut(&tok) {
+            v.clear_remote_pivots();
             v.coop_net = None;
             v.coop_space = None;
             v.parked = false;
@@ -1853,6 +1919,7 @@ impl Phase2dBridge {
                 }
                 for v in st.vehicles.values_mut() {
                     v.remote_pose_override = None;
+                    v.clear_remote_pivots();
                     v.coop_net = None;
                     v.coop_space = None;
                     if let Some((limit, owner)) = v.local_drive.take() {
@@ -2736,6 +2803,9 @@ impl Phase2dHost for Phase2dBridge {
     fn pivot_angle(&self, owner: &OwnerScope, token: HandleToken, node: &str) -> Result<f32, String> {
         let st = self.lock();
         let v = st.vehicles.get(&token).filter(|v| &v.owner == owner).ok_or("vehicle unavailable")?;
+        if st.coop_guest_mode {
+            return v.remote_pivots.get(node).map(RemotePivot::angle).ok_or_else(|| "no host pivot".into());
+        }
         if let Some(p) = v.pivots.as_ref() {
             if let Some(value) = p.get(node) { return Ok(value.angle); }
             if p.len() >= 16 { return Err("pivot limit reached".into()); }
@@ -4015,6 +4085,9 @@ pub(crate) fn post_physics_vehicles(
             // 1. Read committed telemetry from PhysWorld.
             for v in vehicles.values_mut() {
                 v.contact = None;
+                if guest {
+                    v.advance_remote_pivots(time.delta_secs());
+                }
                 if v.remote_controls.is_some() {
                     v.remote_age += time.delta_secs();
                     if v.remote_age > 0.4 {
@@ -5805,6 +5878,64 @@ mod tests {
                 other => panic!("not a vehicle: {other:?}"),
             })
             .collect()
+    }
+
+    #[test]
+    fn guest_pivots_follow_the_short_arc_and_forget_the_previous_binding() {
+        let own = owner("veh-mod");
+        let host = Phase2dBridge::new();
+        define(&host, &own, false);
+        let car = spawn(&host, &own, 40);
+        let guest = Phase2dBridge::new();
+        define(&guest, &own, false);
+        let copy = spawn(&guest, &own, 3);
+        guest.set_coop_guest_mode(true);
+        let sample = |yaw: f32, pitch: f32| {
+            let mut st = host.lock();
+            for (node, tilt, target) in [("turret", false, yaw), ("gun", true, pitch)] {
+                st.apply_command(own.clone(), Phase2dCommand::SetPivot {
+                    token: car, node: node.into(), pitch: tilt, lower: -std::f32::consts::PI, upper: std::f32::consts::PI, rate: 10., target,
+                });
+                let v = st.vehicles.get_mut(&car).unwrap();
+                let p = v.pivots.as_mut().unwrap().get_mut(node).unwrap();
+                *v.part_transforms.get_mut(node).unwrap() = p.advance(1.);
+            }
+            drop(st);
+            heard_from(&host).remove(0)
+        };
+        let first = sample(3.1, -0.1);
+        assert_eq!(guest.coop_apply_host_vehicle(&first), CoopBind::Bound(copy));
+        let read = |node| guest.pivot_angle(&own, copy, node).unwrap();
+        assert!((read("turret") - 3.1).abs() < 1e-5);
+        assert!(guest.pivot_angle(&owner("other"), copy, "gun").is_err());
+        assert!(guest.pivot_angle(&own, copy, "missing").is_err());
+
+        let second = sample(-3.1, 0.3);
+        assert!(!first.same_look(&second));
+        guest.coop_apply_host_vehicle(&second);
+        let advance = |dt| guest.lock().vehicles.get_mut(&copy).unwrap().advance_remote_pivots(dt);
+        advance(0.05);
+        assert!(read("turret") > 3.1);
+        guest.coop_apply_host_vehicle(&second); // Duplicate during the turn.
+        advance(0.05);
+        assert!((read("turret").abs() - std::f32::consts::PI).abs() < 1e-4);
+        assert!((read("gun") - 0.1).abs() < 1e-4);
+        let drawn = guest.render_snapshot();
+        let q = Quat::from_array(drawn[0].part_transforms["gun"].local_rot);
+        assert!(q.dot(Quat::from_rotation_x(read("gun"))).abs() > 0.99999);
+        advance(1.);
+        assert!((read("turret") + 3.1).abs() < 1e-5);
+        assert!((read("gun") - 0.3).abs() < 1e-5);
+        assert!(guest.coop_remove_host_vehicle(first.net));
+        assert!(guest.pivot_angle(&own, copy, "turret").is_err());
+        let mut legacy = first.clone();
+        legacy.pivots.clear();
+        guest.coop_apply_host_vehicle(&legacy);
+        assert!(!guest.render_snapshot()[0].part_transforms.contains_key("turret"));
+        guest.coop_apply_host_vehicle(&first);
+        assert!((read("turret") - 3.1).abs() < 1e-5);
+        guest.set_coop_guest_mode(false);
+        assert_eq!(guest.pivot_angle(&own, copy, "turret"), Ok(0.));
     }
 
     #[test]
