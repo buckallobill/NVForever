@@ -248,7 +248,7 @@ pub fn hit(w: &dyn HostWorld, g: &Guest, h: &HitView) -> Verdict {
     if h.dealt > most {
         return Err(why::HIT_DEALT);
     }
-    // (A weapon this world cannot resolve gives a hit no effects either way.)
+    // With an unresolved weapon the damage still lands. remote_hits drops the ammo.
     if h.ammo != 0 && weapon.is_some() && !w.fires(h.weapon, h.ammo) {
         return Err(why::HIT_AMMO);
     }
@@ -661,6 +661,9 @@ mod tests {
         let mut near = world();
         near.things.insert(NPC, thing(ThingKind::Actor, [120.0, 0.0, 0.0]));
         assert_eq!(hit(&near, &guest(), &HitView { ammo: ROUND, ..shot(NPC, KNIFE, 10.0) }), Err(why::HIT_AMMO));
+        for weapon in [0, 0x7777] {
+            assert_eq!(hit(&near, &guest(), &HitView { ammo: ROUND, ..shot(NPC, weapon, 10.0) }), Ok(()));
+        }
         // The damage bound stands whatever the ammunition.
         assert_eq!(hit(&w, &guest(), &HitView { ammo: ROUND, ..shot(NPC, PISTOL, 1.0e6) }), Err(why::HIT_DEALT));
     }
