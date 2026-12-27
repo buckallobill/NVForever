@@ -1250,6 +1250,34 @@ pub(crate) fn queue_driver_knock(feedback: &mut HitFeedback, actor: FormId, knoc
     list.push(knock);
 }
 
+/// Called for a mounted driver only. A formula blast is eligible even when the
+/// on-foot health threshold makes its chance zero. Untuned rides still need the roll.
+fn queue_driver_blast(
+    feedback: &mut HitFeedback,
+    target: FormId,
+    hit: &HitResult,
+    blast: &fnv_combat::projectile::BlastHit,
+    always: bool,
+    by_formula: bool,
+    rolled: bool,
+) -> bool {
+    // Only verified co-op relays reach here with an immune placeholder.
+    let remote = target != FormId::PLAYER_REF;
+    if hit.died || (hit.immune && !remote) || !(always || by_formula) {
+        return false;
+    }
+    queue_driver_knock(feedback, target, crate::codemod_ride::RideKnock {
+        kind: crate::codemod_ride::KnockKind::Explosion,
+        dir: blast.push,
+        force: blast.force,
+        heavy: false,
+        knockdown: rolled,
+        power_attack: false,
+        blast: Some((blast.damage, blast.distance)),
+    });
+    true
+}
+
 /// Queues `knock` for the ride, the oldest dropped past `RIDE_KNOCKS_KEPT`; only hits
 /// strong enough to throw a rider off are kept, and every blast that can knock down (a
 /// tuned ride decides those by its own limits).
@@ -9314,14 +9342,9 @@ fn fly(
                 let shove = [b.push[0] * BLAST_KNOCKDOWN_SPEED, b.push[1] * BLAST_KNOCKDOWN_SPEED, b.push[2].max(0.0) * BLAST_KNOCKDOWN_SPEED + BLAST_KNOCKDOWN_SPEED * fnv_game::unconscious::PUSH_LIFT];
                 let on_bike = (target == FormId::PLAYER_REF && feedback.on_bike) || remote_driver;
                 let down = rolled && !on_bike && script.as_deref_mut().and_then(|s| s.rt.as_mut()).is_some_and(|rt| rt.game.knock_down(target, info.attacker, shove));
-                // A blast that would lay the player down throws them off the bike, and a
-                // tuned ride judges any that could (`crate::codemod_ride`).
-                if (target == FormId::PLAYER_REF || remote_driver) && chance > 0.0 && !r.died && script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.codemods.is_some()) {
-                    queue_driver_knock(
-                        &mut feedback, target,
-                        crate::codemod_ride::RideKnock { kind: crate::codemod_ride::KnockKind::Explosion, dir: b.push, force: b.force, heavy: false, knockdown: rolled, power_attack: false, blast: Some((b.damage, b.distance)) },
-                    );
-                }
+                let queued = on_bike
+                    && script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.codemods.is_some())
+                    && queue_driver_blast(&mut feedback, target, &r, &b, always, by_formula, rolled);
                 if down {
                     stats.knockdowns += 1;
                     // Laid down, it does not also stagger from the limbs the blast crippled.
@@ -9341,7 +9364,7 @@ fn fly(
                     r.dealt,
                     r.health,
                     r.max_health,
-                    if down { ", knocked down" } else if on_bike && chance > 0.0 { ", on a bike: thrown off it if it is enough for that" } else if rolled { ", knockdown refused (No Knockdowns, or the player seated or talking)" } else { "" }
+                    if down { ", knocked down" } else if queued { ", on a bike: thrown off it if it is enough for that" } else if rolled { ", knockdown refused (No Knockdowns, or the player seated or talking)" } else { "" }
                 );
             }
             if let Some(h) = hit {
@@ -10015,6 +10038,40 @@ fn sound_edid(sfx: Option<&Sfx>, sound: FormId) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn formula_blast_below_half_health_reaches_the_ride_without_forcing_a_throw() {
+        let mut feedback = HitFeedback { on_bike: true, ..Default::default() };
+        let player = FormId::PLAYER_REF;
+        let mut hit = HitResult { dealt: 85.0, health: 115.0, max_health: 200.0, ..Default::default() };
+        let blast = fnv_combat::projectile::BlastHit {
+            actor: PLAYER, distance: 38.0, damage: 85.0, push: [0.0, 0.0, 1.0], force: 375.0,
+        };
+        let chance = damage::knockdown_chance(&Rules::defaults(), 85.0, 5.0, 200.0, 200.0);
+        assert_eq!(chance, 0.0);
+        assert!(queue_driver_blast(&mut feedback, player, &hit, &blast, false, true, false));
+        let knock = feedback.ride_knocks.pop().unwrap();
+        assert_eq!(knock.blast, Some((85.0, 38.0)));
+        assert!(!knock.knocks_off(), "untuned rides still use the on-foot result");
+
+        assert!(!queue_driver_blast(&mut feedback, player, &hit, &blast, false, false, false));
+        hit.immune = true;
+        assert!(!queue_driver_blast(&mut feedback, player, &hit, &blast, true, false, false));
+        hit.immune = false;
+        hit.died = true;
+        assert!(!queue_driver_blast(&mut feedback, player, &hit, &blast, false, true, false));
+        assert!(feedback.ride_knocks.is_empty());
+
+        // A friend's hit is an immune placeholder, and goes to their own ride.
+        let friend = FormId(42);
+        feedback.remote_bike_drivers.insert(friend.0, 3);
+        let relayed = HitResult { dealt: 85.0, immune: true, ..Default::default() };
+        assert!(queue_driver_blast(&mut feedback, friend, &relayed, &blast, false, true, false));
+        let knocks = &feedback.remote_bike_knocks[&(friend.0, 3)];
+        assert_eq!(knocks.len(), 1);
+        assert_eq!(knocks[0].blast, Some((85.0, 38.0)));
+        assert!(!knocks[0].knocks_off() && feedback.ride_knocks.is_empty());
+    }
+
     /// A blast throws whom it kills away and up, harder the nearer, and never slower than its knockdown.
     #[test]
     fn a_blast_throws_the_dead_harder_the_nearer() {
