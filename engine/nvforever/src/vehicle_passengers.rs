@@ -3215,6 +3215,60 @@ fn can_approach(vehicle_space: u32, walker: Option<fnv_nav::Space>, reference_sp
     space == 0 || vehicle_space == 0 || space == vehicle_space
 }
 
+// A keyed multi-row car can share one doorway between several seats.
+// Keep this distinct from bikes and vehicles with plain boarding.
+fn row_entry(v: &LiveVehicleInfo) -> bool {
+    matches!(v.kind, LiveVehicleRef::Car(_)) && v.seats.len() > 2
+        && v.motions.keys().any(|&(seat, entering)| seat >= 2 && entering)
+}
+
+// Whether nothing fixed stands where somebody gets into seat `i`.
+fn entry_clear(v: &LiveVehicleInfo, i: usize, phys: Option<&mut PhysState>) -> bool {
+    if i >= v.seats.len() { return false }
+    // Without a drawn way in there is no doorway: the seat is taken from close by.
+    if !v.shows_way_in(i) { return true }
+    let Some(phys) = phys else { return true };
+    let at = Vec3::from_array(v.seats[i].exit_offset);
+    let (axis, half) = if at.x.abs() < v.half_extents.x && at.y.abs() >= v.half_extents.y {
+        (Vec3::Y * at.y.signum(), v.half_extents.y)
+    } else {
+        (Vec3::X * at.x.signum(), v.half_extents.x)
+    };
+    let span = at.dot(axis) - half;
+    let origin = Vec3::from_array(v.pos_game);
+    let dir = v.frame * axis;
+    // Trace from the sill through the standing space. The rays start in the car, so its own
+    // target box has to be left out with its body.
+    let filter = fnv_phys::Filter {
+        no_actors: true, no_dynamic: true,
+        exclude: phys.world.vehicle_query_keys().collect(),
+        exclude_layers: fnv_phys::layers::melee_ignores(), ..Default::default()
+    };
+    for z in [32.0, 85.0] {
+        for offset in [-18.0, 0.0, 18.0] {
+            let mut local = at - axis * (span + 4.0) + axis.cross(Vec3::Z) * offset;
+            local.z = z;
+            let start = origin + v.frame * local;
+            if phys.ray(start.to_array(), dir.to_array(), span.max(34.0) + 26.0, filter.clone()).is_some() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn reserve_entry(v: &LiveVehicleInfo, i: usize, reserved: &mut BTreeSet<(u32, usize)>) {
+    reserved.insert((v.vehicle_id, i));
+    if !row_entry(v) { return }
+    let Some(seat) = v.seats.get(i) else { return };
+    let stand = Vec3::from_array(seat.exit_offset);
+    for other in &v.seats {
+        if stand.distance(Vec3::from_array(other.exit_offset)) < 12.0 {
+            reserved.insert((v.vehicle_id, other.index));
+        }
+    }
+}
+
 fn drive_companions(
     state: &mut VehiclePassengersState,
     world_p: &mut PassengerWorldParams,
@@ -3281,6 +3335,26 @@ fn drive_companions(
     }
     state.ejected.retain(|cid, vid| desired_followers.get(cid) == Some(&*vid));
     desired_followers.retain(|cid, _| !state.ejected.contains_key(cid));
+    // Never take over a fighting walker or pull them into a departing car.
+    // A seat already committed remains under the usual pose and exit rules.
+    desired_followers.retain(|&cid, vid| {
+        let Some(v) = vehicles.iter().find(|v| v.vehicle_id == *vid) else { return false };
+        if !row_entry(v) || v.seats.iter().any(|s| s.occupant == Some(cid)) { return true }
+        if actor_p.script.as_deref().and_then(|s| s.rt.as_ref())
+            .is_some_and(|rt| rt.game.awareness.state(FormId(cid)).in_combat()) {
+            return false;
+        }
+        if matches!(state.companions.get(&cid).map(|t| &t.stage), Some(CompanionStage::FollowOnFoot { .. })) {
+            return true;
+        }
+        if v.speed_kmh.abs() >= 1.0 || v.velocity[0].hypot(v.velocity[1]) > 12.0 {
+            return false;
+        }
+        if let Some(CompanionStage::Approaching { vehicle_id, seat_index, .. }) = state.companions.get(&cid).map(|t| &t.stage) {
+            return *vehicle_id != *vid || entry_clear(v, *seat_index, world_p.phys.as_deref_mut());
+        }
+        true
+    });
 
     // Release companions whose driver exited, who stopped following, or whose vehicle disappeared.
     // Not yet one the crash of the bike throws: `throws` takes them off it.
@@ -3388,8 +3462,12 @@ fn drive_companions(
     for tracked in state.companions.values() {
         match tracked.stage {
             CompanionStage::Approaching { vehicle_id, seat_index, .. }
-            | CompanionStage::Entering { vehicle_id, seat_index, .. }
-            | CompanionStage::Seated { vehicle_id, seat_index } => {
+            | CompanionStage::Entering { vehicle_id, seat_index, .. } => {
+                if let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vehicle_id) {
+                    reserve_entry(v, seat_index, &mut reserved_seats);
+                }
+            }
+            CompanionStage::Seated { vehicle_id, seat_index } => {
                 reserved_seats.insert((vehicle_id, seat_index));
             }
             CompanionStage::FollowOnFoot { .. } => {}
@@ -3438,12 +3516,14 @@ fn drive_companions(
                     .map(|s| SeatCandidate {
                         index: s.index,
                         role: s.role,
-                        world_pos: s.seat_world_game,
-                        occupied: reserved_seats.contains(&(vid, s.index)),
+                        world_pos: if row_entry(v) { v.boards_from(s.index, pos) } else { s.seat_world_game },
+                        occupied: reserved_seats.contains(&(vid, s.index))
+                            || (row_entry(v) && s.role != SeatRole::Driver
+                                && !entry_clear(v, s.index, world_p.phys.as_deref_mut())),
                     })
                     .collect();
                 if let Some(seat_index) = choose_nearest_free_seat(&candidates, pos, false) {
-                    reserved_seats.insert((vid, seat_index));
+                    reserve_entry(v, seat_index, &mut reserved_seats);
                     state.companions.insert(
                         cid,
                         TrackedCompanion {
@@ -3458,6 +3538,11 @@ fn drive_companions(
                         },
                     );
                 } else {
+                    // A blocked door or a shared ramp in use can clear next frame.
+                    // Do not commit this walker permanently to FollowOnFoot.
+                    if row_entry(v) && v.seats.iter().any(|s| s.role != SeatRole::Driver && s.occupant.is_none()) {
+                        continue;
+                    }
                     info!("vehicle seat: {} follows on foot (no free seat)", name);
                     state.companions.insert(
                         cid,
@@ -3526,7 +3611,8 @@ fn drive_companions(
                     continue;
                 };
                 // Getting in is drawn from beside the door, so they walk up to it, round the vehicle if need be.
-                let by_the_door = v.shows_way_in(sidx) && v.speed_kmh <= 4.0 && *waited < WALK_ROUND_FOR;
+                let rows = row_entry(v) && v.shows_way_in(sidx);
+                let by_the_door = rows || (v.shows_way_in(sidx) && v.speed_kmh <= 4.0 && *waited < WALK_ROUND_FOR);
                 let door = if by_the_door { v.boards_from(sidx, *pos) } else { seat_info.door_world_game };
                 let to_door = Vec3::from_array(*pos) - Vec3::from_array(door);
                 let dist_to_door = to_door.length();
@@ -3547,7 +3633,11 @@ fn drive_companions(
                     *pos = [target_pos[0], target_pos[1], gz];
                 }
 
-                let there = if by_the_door { to_door.truncate().length() <= STEP_IN_REACH }
+                let there = if rows {
+                    // Even on timeout, finish the detour on the correct side.
+                    let reach = if *waited >= WALK_ROUND_FOR { 65.0 } else { STEP_IN_REACH };
+                    target == door && to_door.truncate().length() <= reach
+                } else if by_the_door { to_door.truncate().length() <= STEP_IN_REACH }
                     else { dist_to_door <= BOARD_REACH_U || dist_to_seat <= BOARD_REACH_U };
                 if there {
                     // Mount in vehicle physics/state now so collision turns off and seat is locked.
@@ -3634,7 +3724,10 @@ fn drive_companions(
                 if let Some(p) = world_p.phys.as_deref_mut() {
                     p.remove_npc(cid);
                 }
-                if *elapsed >= GET_IN_DURATION {
+                let duration = vehicles.iter().find(|v| v.vehicle_id == *vehicle_id && row_entry(v))
+                    .and_then(|v| v.motions.get(&(*seat_index as u8, true)))
+                    .map_or(GET_IN_DURATION, |m| m.duration);
+                if *elapsed >= duration {
                     let (vid, sidx) = (*vehicle_id, *seat_index);
                     tracked.stage = CompanionStage::Seated {
                         vehicle_id: vid,
@@ -4805,6 +4898,29 @@ mod tests {
             motions: Default::default(), moves: Default::default(), exits: Default::default(),
             seats: vec![seat(0, SeatRole::Driver, Some(PLAYER_REF)), seat(1, SeatRole::Passenger, None)],
         }
+    }
+
+    /// Two back seats behind one opening are taken in turn, and only a car with a drawn way
+    /// into a back seat is boarded by rows.
+    #[test]
+    fn a_shared_back_door_is_held_for_one_companion_at_a_time() {
+        let mut car = passenger_vehicle(LiveVehicleRef::Car(HandleToken::new(1).unwrap()));
+        for index in [2, 3] {
+            let exit_offset = [-90., -50., 0.];
+            car.seats.push(LiveSeatInfo { index, occupant: None, exit_offset, ..car.seats[1].clone() });
+        }
+        car.seats[1].exit_offset = [90., 0., 0.];
+        let held = |car: &LiveVehicleInfo| {
+            let mut reserved = BTreeSet::new();
+            reserve_entry(car, 2, &mut reserved);
+            reserved.into_iter().map(|(_, seat)| seat).collect::<Vec<_>>()
+        };
+        assert_eq!(held(&car), [2]);
+        assert!(entry_clear(&car, 2, None) && !entry_clear(&car, 4, None));
+        let way = nvf_play::codemod_p2a::fnv_codemod::phase2d::SeatMotion { duration: 1.0, keys: Vec::new() };
+        car.motions = std::sync::Arc::new(BTreeMap::from([((2, true), std::sync::Arc::new(way))]));
+        assert!(row_entry(&car));
+        assert_eq!(held(&car), [2, 3]);
     }
 
     fn approaching(index: usize) -> TrackedCompanion {

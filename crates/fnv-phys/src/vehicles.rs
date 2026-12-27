@@ -899,6 +899,13 @@ impl PhysWorld {
         self.vehicles.iter().filter(|(_, v)| v.proxy).map(|(&id, _)| crate::Key::Ref(id))
     }
 
+    /// What a ray meant to miss every vehicle has to leave out besides dynamic bodies: the
+    /// proxies, and the fixed target boxes round the vehicles ([`Self::set_vehicle_own_refs`]).
+    pub fn vehicle_query_keys(&self) -> impl Iterator<Item = crate::Key> + '_ {
+        self.vehicle_proxies()
+            .chain(self.vehicles.values().flat_map(|v| v.own_refs.iter().map(|&id| crate::Key::Ref(id))))
+    }
+
     /// Put `vehicle_id` at `position` (game units) and `rotation` (quaternion xyzw) at rest,
     /// keeping its joints, occupants and tuning. False when there is no such vehicle, it is a
     /// co-op proxy or the pose is not finite.

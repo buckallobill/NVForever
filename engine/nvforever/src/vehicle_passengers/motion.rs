@@ -633,7 +633,19 @@ pub(crate) fn draw(
         if let (true, VehicleOccupant::Npc(_), Some(key)) = (before.is_none(), who, seat) {
             let sat_down = seated.get(root).is_ok_and(|s| s.elapsed <= 0.0) && keyed_for(key, true).is_some();
             before = sat_down.then(|| last_drawn(&pose, hip, &parents, &globals)).flatten()
-                .filter(|stood| stood.hip.distance(pose.hip) < IN_REACH
+                .filter(|stood| (stood.hip.distance(pose.hip) < IN_REACH
+                    // A long rear ramp can begin more than 4.5 m from the seat.
+                    // Accept a body at its first keyed step, never one far from both.
+                    || lookup(key, true).is_some_and(|(v, _)| {
+                        !v.ride && keyed_for(key, true).and_then(|m| m.keys.iter()
+                            .filter(|k| k.part == SeatPart::Hips)
+                            .min_by(|a, b| a.time.total_cmp(&b.time)))
+                            .filter(|k| k.anchor == SeatAnchor::Vehicle)
+                            .is_some_and(|k| {
+                                let start = v.origin + v.frame * Vec3::from_array(k.pos);
+                                stood.hip.distance(start) <= UNITS_PER_M
+                            })
+                    }))
                     // Already on it: heard of only now, with a friend who joins or a save.
                     && stood.hip.truncate().distance(pose.hip.truncate()) > ON_SEAT)
                 .map(|stood| Rider { pose: stood, seat: None, hp, impact, travel: None, moves });
