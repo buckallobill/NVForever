@@ -608,6 +608,17 @@ pub enum VehicleHitSource {
     RemoteBike(Entity, u32),
 }
 
+impl VehicleHitSource {
+    // Contact belongs to the chassis. Generation zero is never a live reservation.
+    fn contact_source(self, local_root: Option<Entity>) -> Self {
+        match self {
+            Self::RemoteBike(root, _) => Self::RemoteBike(root, 0),
+            Self::Motorcycle => local_root.map_or(self, |root| Self::RemoteBike(root, 0)),
+            Self::PhysVehicle(_) => self,
+        }
+    }
+}
+
 /// A queued vehicle-vs-actor collision waiting to be resolved in [`crate::combat::CombatSteps`].
 #[derive(Clone, Debug)]
 pub struct PendingVehicleHit {
@@ -903,7 +914,12 @@ pub(crate) fn apply_vehicle_hits(
         }
 
         // Deduplicate rapid multi-frame overlaps against the same actor.
-        let key = (hit.source, hit.actor_id);
+        let local_root = if hit.source == VehicleHitSource::Motorcycle && tables.as_deref().is_some_and(|t| t.on) {
+            ride.as_deref().and_then(crate::codemod_ride::RideToggle::mounted_root)
+        } else {
+            None
+        };
+        let key = (hit.source.contact_source(local_root), hit.actor_id);
         if state.already_struck(key, now) {
             continue;
         }
@@ -1260,6 +1276,19 @@ mod tests {
         assert_eq!(by, hit.attacker);
         assert_eq!(relayed.target, FormId(42));
         assert!(relayed.dealt > 0.0);
+    }
+
+    #[test]
+    fn a_driver_change_does_not_start_a_second_bike_contact() {
+        let root = Entity::PLACEHOLDER;
+        let mut state = VehicleHitState::default();
+        let first = VehicleHitSource::RemoteBike(root, 10);
+        let next = VehicleHitSource::RemoteBike(root, 11);
+        state.record_strike((first.contact_source(None), 42), 0.0, true);
+        assert!(state.already_struck((next.contact_source(None), 42), 0.1));
+        assert!(state.already_struck((VehicleHitSource::Motorcycle.contact_source(Some(root)), 42), 0.2));
+        assert!(!state.already_struck((first.contact_source(None), 43), 0.2));
+        assert!(!state.already_struck((first.contact_source(None), 42), 1.0));
     }
 
     #[test]
