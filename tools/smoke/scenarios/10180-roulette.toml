@@ -2,7 +2,7 @@
 name = "roulette"
 source = "docs/spec-notes/roulette.md §7: The Tops' roulette table (0x0011ED93 in TOPSCasino) activated with 500 Tops chips: the help the first time, a straight-up on 17 and red, the ball made to stop in 17 (black): 25 x 36 back, 10 lost; screenshots of the felt and the wheel"
 areas = ["roulette"]
-paths = ["crates/fnv-game/src/roulette.rs", "crates/fnv-game/src/casino.rs", "engine/nvf-play/src/roulette*", "engine/nvf-play/src/roulette/**", "engine/nvforever/src/roulette_view.rs", "crates/fnv-nif/src/anim.rs", "engine/nvf-play/src/lockpick/help.rs"]
+paths = ["crates/fnv-game/src/roulette.rs", "crates/fnv-game/src/casino.rs", "engine/nvf-play/src/roulette*", "engine/nvf-play/src/roulette/**", "engine/nvforever/src/roulette_view.rs", "crates/fnv-nif/src/anim.rs", "engine/nvf-play/src/lockpick/help.rs", "engine/nvf-play/src/casino_speed.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_NEAR = "0011ED93", NVF_PLAY_TEST_SCRIPT = "34:activate:0x0011ED93", NVF_PLAY_TEST_ROULETTE = "18:chips:500,36:help,37:bet:25,37.2:at:D12,37.4:place,37.6:bet:10,37.8:at:S08,38:place,38.2:at:C13,39:pocket:17,39.2:spin,53.5:exit", NVF_PLAY_TEST_SHOTS = "35.5:roulette_help.png,38.8:roulette_bets.png,42:roulette_spin.png,46:roulette_ball.png,48:roulette_ball2.png,49.3:roulette_result.png" }
 args = ["--cell", "TOPSCasino", "--play", "--no-voice"]
 run_seconds = 56

@@ -19,7 +19,7 @@
 
 use crate::casino_hud::CasinoFaces;
 use crate::interface::{amber, at, bc_supported, set_marked, Picture, Pictures};
-use crate::sfx::{PlaySound, Sfx};
+use crate::sfx::{PlaySound, RatedSound, Sfx};
 use crate::PlaySet;
 use bevy::asset::RenderAssetUsages;
 use bevy::image::CompressedImageFormatSupport;
@@ -92,6 +92,8 @@ impl Highlight {
 pub struct Flourish {
     pub kind: Highlight,
     pub text: String,
+    /// Playback rate for the stamp and its sound. Ordinary highlights use 1.0.
+    pub rate: f32,
 }
 
 const FALLBACK: &str = "UIPopUpExperienceUp";
@@ -193,6 +195,7 @@ pub fn pose(kind: Highlight, age: f32) -> Pose {
 struct Stamp {
     born: f32,
     kind: Highlight,
+    rate: f32,
 }
 
 /// The stamp's parts, each moved by [`animate`].
@@ -256,7 +259,7 @@ fn poker_wins(time: crate::pause::AidTime, mut poker: ResMut<crate::poker::Poker
     let (due, later): (Vec<_>, Vec<_>) = s.wins.drain(..).partition(|w| w.0 <= now);
     s.wins = later;
     for (_, text) in due {
-        out.write(Flourish { kind: Highlight::HandWon, text });
+        out.write(Flourish { kind: Highlight::HandWon, text, rate: 1.0 });
     }
 }
 
@@ -272,7 +275,7 @@ fn show(
     mut kit: Local<Kit>,
     mut cache: Local<HashMap<&'static str, Option<FormId>>>,
     mut turn: Local<u32>,
-    mut sounds: MessageWriter<PlaySound>,
+    (mut sounds, mut rated): (MessageWriter<PlaySound>, MessageWriter<RatedSound>),
     old: Query<Entity, With<Stamp>>,
 ) {
     let now = time.elapsed_secs();
@@ -328,7 +331,7 @@ fn show(
         let x0 = (CARD - ICON) / 2.0;
         commands
             .spawn((
-                Stamp { born: now, kind: f.kind },
+                Stamp { born: now, kind: f.kind, rate: f.rate },
                 Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), top: crate::interface::u(TOP), justify_content: JustifyContent::Center, ..default() },
                 // Over the card games' screens (106), under message boxes (108) and the
                 // pause menu (110).
@@ -366,7 +369,11 @@ fn show(
         match find(name).or_else(|| find(FALLBACK)) {
             Some(sound) => {
                 info!("flourish: sound {name}");
-                sounds.write(PlaySound { sound, at: None });
+                if f.rate == 1.0 {
+                    sounds.write(PlaySound { sound, at: None });
+                } else {
+                    rated.write(RatedSound { sound, at: None, rate: f.rate });
+                }
             }
             None => warn!("flourish: sound {name} not found"),
         }
@@ -383,7 +390,7 @@ fn animate(
 ) {
     let now = time.elapsed_secs();
     let Some((e, s)) = stamps.iter().next() else { return };
-    let age = now - s.born;
+    let age = (now - s.born) * s.rate;
     if age >= LIFE {
         commands.entity(e).despawn();
         return;
@@ -429,7 +436,7 @@ fn test_aid(time: crate::pause::AidTime, mut due: Local<Option<Vec<(f32, Highlig
             return true;
         }
         info!("test aid: flourish {kind:?} at {t}s");
-        out.write(Flourish { kind, text: kind.words().into() });
+        out.write(Flourish { kind, text: kind.words().into(), rate: 1.0 });
         false
     });
 }
@@ -449,6 +456,18 @@ impl Plugin for FlourishPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_win_stamp_expires_at_its_playback_rate() {
+        for (rate, visible) in [(1.0, true), (3.0, false)] {
+            let mut app = App::new();
+            app.init_resource::<Time<Real>>().add_systems(Update, animate);
+            let stamp = app.world_mut().spawn(Stamp { born: 0.0, kind: Highlight::HandWon, rate }).id();
+            app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs(1));
+            app.update();
+            assert_eq!(app.world().get::<Stamp>(stamp).is_some(), visible);
+        }
+    }
 
     #[test]
     fn a_stamp_comes_in_holds_and_goes() {

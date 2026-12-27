@@ -161,7 +161,7 @@ fn get_up(real: Res<Time<Real>>, time: nvf_play::pause::AidTime, mut slots_seat:
 fn own(
     real: Res<Time<Real>>,
     mut spins: MessageReader<SlotsSpin>,
-    slots_seat: Res<SlotsSeat>,
+    (screen, slots_seat): (Res<SlotsScreen>, Res<SlotsSeat>),
     mut idle: ResMut<SlotIdle>,
     mut clips: ResMut<SlotClips>,
     pi: Option<ResMut<PlayerIdles>>,
@@ -211,7 +211,7 @@ fn own(
             }
         };
         let Some(clip) = clips.get(&mut ctx, act) else { continue };
-        let play = IdlePlay::new(IdleKeys::read(clip.start, clip.stop, &clip.text_keys), Some(passes));
+        let play = slot_play(&screen, IdleKeys::read(clip.start, clip.stop, &clip.text_keys), passes);
         let serial = pi.third.start_clip(IdleSource::Script, clip, play);
         idle.playing = Some((act, serial));
         idle.cheer_until = cheer;
@@ -222,5 +222,23 @@ fn own(
         if !pi.third.cur.as_ref().is_some_and(|c| c.serial == serial && !c.play.ended()) {
             idle.playing = None;
         }
+    }
+}
+
+fn slot_play(screen: &SlotsScreen, keys: IdleKeys, passes: u32) -> IdlePlay {
+    let rate = screen.0.as_ref().map_or(1.0, |s| s.speed.factor());
+    IdlePlay::new(keys, Some(passes)).at_rate(rate)
+}
+
+#[test]
+fn slot_idle_uses_the_open_machines_speed() {
+    use nvf_play::casino_speed::CasinoSpeed;
+    let mut screen = nvf_play::slots::report_progress_fixture(0);
+    let keys = IdleKeys::read(0.0, 2.0, &[]);
+    for speed in CasinoSpeed::ALL {
+        screen.0.as_mut().unwrap().speed = speed;
+        let mut play = slot_play(&screen, keys, 1);
+        play.advance(0.25);
+        assert_eq!(play.time(), speed.clock(0.25));
     }
 }
