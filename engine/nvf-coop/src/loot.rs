@@ -294,6 +294,24 @@ pub fn unpack_loot(item: &[u8]) -> Option<Loot> {
     r.0.is_empty().then_some(l)
 }
 
+/// A reliable item already consumed by the stream, but refused by the guard.
+/// Queue the refusal alongside admitted requests so it cannot overtake their results.
+/// A close can only drop the sender's own watch.
+pub(crate) fn denied(item: &[u8]) -> Option<Vec<u8>> {
+    let reply = match unpack_loot(item)? {
+        Loot::Open { reference } => Loot::Refused { reference },
+        Loot::Close { reference } => Loot::Close { reference },
+        Loot::Request { reference, moves } => Loot::Result {
+            reference, moves: moves.into_iter().map(|(base, n)| (base, n, 0)).collect(),
+        },
+        Loot::RequestGroups { reference, moves } => Loot::Result {
+            reference, moves: moves.into_iter().map(|(base, _, n)| (base, n, 0)).collect(),
+        },
+        _ => return None,
+    };
+    Some(pack_loot(&reply))
+}
+
 /// The host's containers, as the arbiter needs them: what a reference holds, and takes and
 /// puts that report what happened. The game side implements it on the host's world.
 pub trait Holder {

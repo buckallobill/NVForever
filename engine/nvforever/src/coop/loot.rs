@@ -352,8 +352,13 @@ fn host_decide(st: &mut State, checks: &mut checks::HostChecks, guests: &[(u8, P
                 }
                 out.extend(answer);
             }
-            // The host's own messages: a guest's are dropped before they get here.
-            Loot::Stock { .. } | Loot::Result { .. } | Loot::Delta { .. } | Loot::Refused { .. } | Loot::Groups { .. } => {}
+            // The guard drops guest-supplied answers. It substitutes these denials for
+            // rejected reliable items, in order, without admitting a world mutation.
+            Loot::Refused { reference } => out.extend(st.shared.refuse_open(id, reference)),
+            Loot::Result { reference, moves } if moves.iter().all(|m| m.2 == 0) => {
+                out.push((id, Loot::Result { reference, moves }));
+            }
+            Loot::Stock { .. } | Loot::Result { .. } | Loot::Delta { .. } | Loot::Groups { .. } => {}
         }
     }
     for reference in changed {
@@ -738,6 +743,32 @@ mod tests {
 
     fn deltas_to(out: &[Out], guest: u8) -> Vec<(u32, i32)> {
         out.iter().filter_map(|(g, l)| match l { Loot::Delta { moves, .. } if *g == guest => Some(moves.clone()), _ => None }).flatten().collect()
+    }
+
+    #[test]
+    fn guarded_refusals_reach_the_guest_without_a_store_or_a_lingering_watch() {
+        let mut sim = host_world();
+        let mut st = State::default();
+        let mut guest = wire::Guest::default();
+        guest.set_early_groups(true);
+        let open = guest.open(CAN, held(&mut sim, CAN));
+        let mut rows = local_groups(&mut sim.world, CAN);
+        guest.wrote_groups(CAN, rows.clone());
+        let worn = Worn::new(Some(0.4), 2);
+        rows.insert((STIMPAK, worn), 1);
+        let mut counts = held(&mut sim, CAN);
+        counts.insert(STIMPAK, 3);
+        assert_eq!(guest.frame_groups(CAN, &counts, &rows).len(), 1);
+        guest.close(CAN);
+        let denied = Loot::Result { reference: CAN, moves: vec![(STIMPAK, 1, 0)] };
+        let refused = Loot::Refused { reference: CAN };
+        let out = decide(&mut st, &mut sim, true, vec![(1, open), (1, denied), (1, refused.clone())]);
+        assert_eq!(out.last(), Some(&(1, refused)));
+        let fixes: Vec<_> = out.into_iter().flat_map(|(_, l)| guest.hear(&l)).collect();
+        assert_eq!(fixes, [Fix::PlayerGroup { base: STIMPAK, worn, delta: 1 }]);
+        assert!(!guest.knows(CAN));
+        assert!(!st.shared.watching(1, CAN));
+        assert_eq!(held(&mut sim, CAN)[&STIMPAK], 2);
     }
 
     /// Shared loot on, each kind of holder (a container, an NPC's body, an animal's body): a

@@ -2951,6 +2951,8 @@ impl Session {
                         Verdict::Drop(reason) if reason != Reason::Bounds => {
                             if let Some(crate::repl::Trap::Lay { proj, .. }) = crate::repl::unpack_trap(&item) {
                                 self.push_event(Event::Reliable { id, item: crate::repl::pack_trap(&crate::repl::Trap::Returned { item: proj }) });
+                            } else if let Some(item) = crate::loot::denied(&item) {
+                                self.push_event(Event::Reliable { id, item });
                             }
                         }
                         Verdict::Drop(_) => {}
@@ -6487,6 +6489,43 @@ mod tests {
         b.tick(clock);
         let at_b = b.take_events();
         assert!(!at_b.iter().any(|e| matches!(e, Event::State { state, .. } if state.feet[0] > 1000.0)), "{at_b:?}");
+    }
+
+    #[test]
+    fn rate_limited_loot_stays_in_order_as_refusals() {
+        use crate::loot::{pack_loot, unpack_loot, Loot, Worn};
+        let (h, g) = pair(addr(1), addr(2));
+        let mut host = Session::host_on(Box::new(h), Box::new(secret()));
+        crate::world::add_world_rules(&mut |k, r| host.add_rule(k, r));
+        host.set_rate(Kind::Item(crate::repl::kind::LOOT), Rate { burst: 1.0, per_sec: 0.0 });
+        let mut a = Session::join_on(Box::new(g), Box::new(secret()), &[addr(1)], 0, "A", 1);
+        let mut clock = Instant::now();
+        let step = Duration::from_millis(10);
+        run(&mut [&mut host, &mut a], &mut clock, step, |seen| welcomed(&seen[1]));
+        assert!(host.send_reliable(Some(1), vec![1]));
+        run(&mut [&mut host, &mut a], &mut clock, step, |seen| seen[1].iter().any(|e| matches!(e, Event::Reliable { .. })));
+        let reference = 42;
+        for l in [
+            Loot::Open { reference },
+            Loot::RequestGroups { reference, moves: vec![(15, Worn::new(None, 2), 1)] },
+            Loot::Request { reference, moves: vec![(15, -2)] },
+            Loot::Close { reference },
+            Loot::Open { reference },
+        ] {
+            assert!(a.send_reliable(None, pack_loot(&l)));
+        }
+        let seen = run(&mut [&mut host, &mut a], &mut clock, step, |seen| seen[0].iter().filter(|e| matches!(e, Event::Reliable { .. })).count() >= 5);
+        let got: Vec<_> = seen[0].iter().filter_map(|e| match e {
+            Event::Reliable { id: 1, item } => unpack_loot(item),
+            _ => None,
+        }).collect();
+        assert_eq!(got, [
+            Loot::Open { reference },
+            Loot::Result { reference, moves: vec![(15, 1, 0)] },
+            Loot::Result { reference, moves: vec![(15, -2, 0)] },
+            Loot::Close { reference },
+            Loot::Refused { reference },
+        ]);
     }
 
     /// A rule a layer above adds runs on each reliable item by its kind (its first byte),
