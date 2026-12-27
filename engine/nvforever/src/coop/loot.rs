@@ -351,12 +351,16 @@ fn guest_tick(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, mu
         apply_fixes(st, sim, active.as_deref_mut(), &revert);
     }
     // Which container's menu is open.
-    let current = active.as_deref().and_then(|a| a.0.as_ref()).and_then(|m| match m.mode {
-        Mode::Container(rf) if m.steal.is_none() => Some(rf.0),
-        _ => None,
-    });
+    let current = active.as_deref().and_then(|a| a.0.as_ref()).and_then(shared_container);
     for l in guest_reads(st, sim, current) {
         send(link, None, &l);
+    }
+}
+
+fn shared_container(m: &nvf_play::menu::model::MenuModel) -> Option<u32> {
+    match m.mode {
+        Mode::Container(rf) if m.steal.is_none() && !m.companion_pack => Some(rf.0),
+        _ => None,
     }
 }
 
@@ -434,6 +438,17 @@ mod tests {
         assert!(!is_on(Some(&l)), "before the host's word: its defaults");
     }
 
+    #[test]
+    fn a_living_companions_menu_is_left_to_the_companion_exchange() {
+        let mut sim = host_world();
+        let mut st = State::default();
+        let mut menu = nvf_play::menu::model::MenuModel::open_container(&mut sim.world, FormId(NPC_BODY)).unwrap();
+        menu.companion_pack = true;
+        assert!(guest_reads(&mut st, &mut sim, shared_container(&menu)).is_empty());
+        menu.companion_pack = false;
+        assert_eq!(guest_reads(&mut st, &mut sim, shared_container(&menu)), [Loot::Open { reference: NPC_BODY }]);
+    }
+
     use fnv_sim::forms::{ActorBase, BaseData, BaseForm, Container, Item, ItemKind};
 
     const CELL: u32 = 0x0010_C000;
@@ -467,6 +482,7 @@ mod tests {
     fn host_world() -> nvf_play::sim::SimState {
         let mut forms = fnv_sim::forms::FormStore::default();
         for (id, sig, data) in [
+            (FormId::PLAYER_BASE.0, b"NPC_", BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })),
             (CAPS, b"MISC", item()),
             (STIMPAK, b"ALCH", item()),
             (0x0020_0001, b"CONT", BaseData::Container(Container { respawns: false, entries: Vec::new() })),

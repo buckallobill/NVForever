@@ -3134,6 +3134,11 @@ fn take_events(
     let mut notes = Vec::new();
     let mut refusal: Option<nvf_coop::join_error::JoinError> = None;
     for e in link.events() {
+        if !is_host && matches!(e, Event::HostRestarting | Event::RelReset { .. }) {
+            if let Some(t) = tables.as_deref_mut() {
+                t.reset_companion_pack = true;
+            }
+        }
         if let Event::Left(id) | Event::Restarted { id } = &e {
             if let (Some(a), Some(t)) = (audio.as_deref_mut(), tables.as_deref_mut()) {
                 forget_station(*id, is_host, a, t, &mut coop.actions_in);

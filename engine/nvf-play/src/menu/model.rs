@@ -1215,6 +1215,9 @@ pub struct MenuModel {
     /// A co-op guest's container menu: quest items are the host's (it carries the
     /// quests) and are not listed (design).
     pub guest: bool,
+    /// This menu opened on the host's companion list. A later roster change
+    /// must not turn it into a second, shared-loot exchange.
+    pub companion_pack: bool,
     /// Inventory: the folder open, if any ([`Folder`]).
     pub folder: Option<Folder>,
     /// Inventory: active Pip-Boy ySI category & subfolder definitions (empty in vanilla or
@@ -1793,6 +1796,7 @@ impl MenuModel {
             amount: None,
             steal: None,
             guest: false,
+            companion_pack: false,
             folder: None,
             ysi_categories: fnv_game::yui_ini::YsiCategoryIndex::default(),
             ysi_folder_stack: Vec::new(),
@@ -2941,7 +2945,12 @@ impl MenuModel {
                 // order; what is left stays with the player and the line is said once
                 // [hypothesis] (#7067).
                 let mut left = false;
+                let mut skipped = false;
                 for r in &rows {
+                    if self.companion_pack && !fnv_game::coop_companions::count_only_item(world.inventory_mut(PLAYER)?, r.item) {
+                        skipped = true;
+                        continue;
+                    }
                     let fits = self.teammate_fits(world, c, r, r.count);
                     left |= fits < r.count;
                     if fits > 0 {
@@ -2949,7 +2958,9 @@ impl MenuModel {
                     }
                 }
                 out.changed = n > 0;
-                Ok(if left {
+                Ok(if skipped {
+                    format!("Stored {n} items. Items with details this exchange cannot keep stayed with you")
+                } else if left {
                     self.teammate_full_line(world)
                 } else if n == 0 {
                     "Nothing to store".into()
@@ -2963,6 +2974,9 @@ impl MenuModel {
                     Side::Container => (c, PLAYER),
                     Side::Player => (PLAYER, c),
                 };
+                if self.companion_pack && from == PLAYER && !fnv_game::coop_companions::count_only_item(world.inventory_mut(PLAYER)?, r.item) {
+                    return Ok("This exchange cannot keep the item's details".into());
+                }
                 // A live explosive in a pocket is taken by nobody, the player included,
                 // and costs no roll [design, #1640; owner-review.md].
                 if r.live {

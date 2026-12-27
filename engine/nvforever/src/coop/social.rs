@@ -521,6 +521,15 @@ pub(super) fn host_rules(open: Open) -> Actions {
     a
 }
 
+/// Leave only unsent pack moves for the guest to reverse on departure.
+fn disconnected(tables: &mut Tables) {
+    use nvf_play::coop_companions::Msg as Companion;
+    tables.actions_out.retain(|(_, kind, blob)| {
+        *kind == game::COMPANION && matches!(Companion::decode(blob), Some(Companion::InvMoves { .. }))
+    });
+    tables.reset_companion_pack = !tables.actions_out.is_empty();
+}
+
 /// The actions out and in (module notes), and the session [`Tables`] shows.
 pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard: Local<Vec<u8>>, arm: Option<Res<nvf_play::armwrestle_coop::ArmBodies>>) {
     let coop = &mut *coop;
@@ -529,7 +538,10 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
     let inbox = std::mem::take(&mut coop.actions_in);
     let Some(link) = coop.link.as_ref() else {
         if tables.on {
+            let queued = std::mem::take(&mut tables.actions_out);
             *tables = Tables::default();
+            tables.actions_out = queued;
+            disconnected(&mut tables);
         }
         return;
     };
@@ -570,12 +582,17 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
         tables.spots = spots;
     }
     if !on {
-        tables.actions_out.clear();
+        disconnected(&mut tables);
         return;
     }
     // The host's own drinking contest messages, noted for its checks before they go.
     super::drink::note_own(&tables);
     for (table, g, blob) in std::mem::take(&mut tables.actions_out) {
+        if !host && tables.reset_companion_pack && g == game::COMPANION {
+            // Leave unsent moves for the guest to undo before it forgets the old pack.
+            tables.actions_out.push((table, g, blob));
+            continue;
+        }
         // A guest's sender byte is never read: the host stamps it.
         let from = if host { me.unwrap_or(0) } else { ANYONE };
         // The host's own invitations open a duel or trade its checks know of.
@@ -591,9 +608,8 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
             warn!("co-op actions: an action of game {g} is too long to send");
             continue;
         };
-        // A party-mode answer is for the one guest it names (its items are its own), and so
-        // is a chat part: the host sends each negotiated player its own copy (`nvf_play::coop_chat`).
-        let to = (host && (g == game::PARTY || g == game::CHAT)).then(|| u8::try_from(table).ok()).flatten();
+        // Older guests also act on companion replies addressed to somebody else.
+        let to = action_target(host, g, table);
         if host && g == game::CHAT && !to.is_some_and(|target| link.supports_peer(target, nvf_coop::net::CHAT_FEATURE)) {
             continue;
         }
@@ -632,6 +648,14 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
     }
 }
 
+fn action_target(host: bool, game: u8, table: u32) -> Option<u8> {
+    if host && matches!(game, game::PARTY | game::CHAT | game::COMPANION) {
+        u8::try_from(table).ok()
+    } else {
+        None
+    }
+}
+
 /// Whether the host passes a guest's action on to the other guests: not a party-mode request or
 /// a chat part (the host's alone), nor a guest's heard-stations list (only the host reads it).
 fn relays_to_guests(a: &Action) -> bool {
@@ -641,6 +665,26 @@ fn relays_to_guests(a: &Action) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaving_keeps_only_unsent_pack_moves_for_rollback() {
+        use nvf_play::coop_companions::Msg as Companion;
+        let moves = Companion::InvMoves { actor: 1, moves: vec![(2, 1, true)] }.encode();
+        let mut tables = Tables::default();
+        tables.actions_out.push((0, game::COMPANION, moves.clone()));
+        tables.actions_out.push((0, game::COMPANION, Companion::InvOpen { actor: 1 }.encode()));
+        tables.actions_out.push((0, game::SOCIAL, vec![]));
+        disconnected(&mut tables);
+        assert!(tables.reset_companion_pack);
+        assert_eq!(tables.actions_out, [(0, game::COMPANION, moves)]);
+    }
+
+    #[test]
+    fn a_companion_reply_goes_to_one_guest_but_the_roster_goes_to_everyone() {
+        assert_eq!(action_target(true, game::COMPANION, 2), Some(2));
+        assert_eq!(action_target(true, game::COMPANION, game::EVERYONE), None);
+        assert_eq!(action_target(false, game::COMPANION, 0), None);
+    }
 
     #[test]
     fn the_host_keeps_a_guests_heard_list_from_the_other_guests() {
