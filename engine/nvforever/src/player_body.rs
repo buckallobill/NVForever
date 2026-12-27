@@ -6301,7 +6301,7 @@ fn arms_body_step(at: Vec3, eye: Vec3, head: Option<Vec3>, ends: Option<(Vec3, V
 /// [`arms_body_step`] over a whole move, `out` of the eyes or into them: the two rigs change places once. A move that
 /// jumped again on its way put the change farther out for one picture, and the body that had come in was gone in it
 /// (a bike at 33 mph, exe 0187, picture 5231). `last` is the way and the step of the picture before.
-fn one_change(last: &mut Option<(bool, u8)>, out: bool, step: u8) -> u8 {
+fn one_change(last: &mut ArmsStep, out: bool, step: u8) -> u8 {
     let step = match *last {
         Some((was, before)) if was == out => if out { before.max(step) } else { before.min(step) },
         _ => step,
@@ -6401,6 +6401,9 @@ fn fade_own_body_systems() -> bevy::ecs::schedule::ScheduleConfigs<bevy::ecs::sy
         .before(VisibilitySystems::CheckVisibility)
 }
 
+/// Which way the last seat move went (out or not) and the body's step in it, for [`one_change`].
+type ArmsStep = Option<(bool, u8)>;
+
 /// The player's body comes in and goes out softly as the view moves between the eye and outside, and a body
 /// drawn in first person stays out of the way of a camera still closing on the eye.
 fn fade_own_body(
@@ -6410,7 +6413,7 @@ fn fade_own_body(
     cameras: Query<&Transform, With<nvf_play::PlayerCamera>>,
     bones: Query<&GlobalTransform>,
     mut meshes: Query<(Option<&RenderLayers>, &mut bevy::camera::visibility::VisibilityRange)>,
-    (knock, mut last_arms): (Option<Res<crate::player_knockdown::PlayerKnockdown>>, Local<Option<(bool, u8)>>),
+    (knock, mut last_arms): (Option<Res<crate::player_knockdown::PlayerKnockdown>>, Local<ArmsStep>),
 ) {
     let (Some(control), Some(player), Some(body)) = (control, player, body) else { return };
     let crossing = body.crossing;
