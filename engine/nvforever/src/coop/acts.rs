@@ -36,10 +36,12 @@ pub(super) struct NpcActs {
     limped: u16,
     /// Its hit reactions.
     reacted: u16,
-    /// Its throws.
-    thrown: u16,
     /// Its deaths of a blow.
     died: u16,
+    /// Its throws.
+    thrown: u16,
+    /// The places its knocked-down body was told at ([`super::lies`]).
+    pub lied: u16,
 }
 
 impl NpcActs {
@@ -213,6 +215,8 @@ pub(super) struct CopyActs {
     throw: Option<([f32; 3], f32)>,
     /// The fall (`KnockOut::at`) that had its throw: a later one is a push on the body.
     threw: Option<f64>,
+    /// Where its knocked-down body lies on the host.
+    pub lies: lies::Heard,
 }
 
 /// Whether count `a` is past `b` on the wrapping count.
@@ -241,7 +245,13 @@ impl CopyActs {
             // States ([`CopyMoves`], [`remote_limps`]), and what is not its combat's to play.
             What::Moves { .. } | What::Limps { .. } | What::Reacts { .. } | What::Dies { .. } => {}
             What::Thrown { velocity } => self.throw = Some((velocity.map(f32::from), now)),
+            What::Lies(lie) => self.lies.told(&lie, a.count, now),
         }
+    }
+
+    /// Whether the fall that began at `fall` (`KnockOut::at`) had its throw.
+    pub fn had_throw(&self, fall: f64) -> bool {
+        self.threw == Some(fall)
     }
 
     /// A throw waits for its body ([`throw_lying`]).
@@ -311,6 +321,7 @@ pub(super) fn throw_fallen(g: &mut fnv_game::Game, npcs: &mut HashMap<u32, NpcTr
             acts.throw = acts.throw.filter(|(_, at)| *at >= now);
             continue;
         }
+        acts.lies.began(now);
         let Some(k) = g.extra.get_mut(id).and_then(|e| e.knocked_out.as_mut()) else { continue };
         if let Some((v, _)) = acts.throw.take().filter(|(_, at)| now - at < WAIT) {
             k.shove = Some(v);
@@ -344,6 +355,7 @@ pub(super) fn throw_lying(g: &mut fnv_game::Game, npcs: &mut HashMap<u32, NpcTra
         let again = t.acts.threw == Some(k.at) || time - k.at >= f64::from(WAIT);
         if again {
             k.shove = Some(v);
+            t.acts.lies.restart(true, now);
         } else if !body(r, Some(v)) {
             continue;
         }
@@ -354,7 +366,8 @@ pub(super) fn throw_lying(g: &mut fnv_game::Game, npcs: &mut HashMap<u32, NpcTra
     thrown
 }
 
-/// What was told of a state of an actor ([`What::Moves`], [`What::Limps`]).
+/// What was told of a state of an actor ([`What::Moves`], [`What::Limps`], [`What::Lies`] at
+/// rest).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct StateSent {
     count: u16,
@@ -365,7 +378,7 @@ pub(super) struct StateSent {
 
 impl StateSent {
     /// Whether `a` is told now: when it changed, and every [`STATE_AGAIN`] while it lasts
-    /// (swimming, in the air, limping) and for [`STATE_SETTLE`] after it ended. `sent`: what
+    /// (swimming, in the air, limping, lying) and for [`STATE_SETTLE`] after it ended. `sent`: what
     /// was told before.
     pub fn due(sent: &mut Option<Self>, a: &Act, now: f32) -> bool {
         let walks = matches!(a.what, What::Moves { swimming: false, in_air: false } | What::Limps { on: false });
@@ -392,7 +405,7 @@ const STATE_AGAIN: f32 = 1.0;
 const STATE_SETTLE: f32 = 3.0;
 /// How long a copy keeps on with what it was told and is told no more (seconds) [design:
 /// three of those lost in a row].
-const STATE_LOST: f32 = 4.0;
+pub(super) const STATE_LOST: f32 = 4.0;
 
 /// Whether this player limps, and what the others were told of it.
 #[derive(Default)]

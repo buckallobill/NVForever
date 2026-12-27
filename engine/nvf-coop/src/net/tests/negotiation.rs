@@ -220,6 +220,41 @@ fn acts_reach_only_the_guests_that_agreed_to_the_lane() {
     assert!(swung.is_some() && swung < counted, "{swung:?} {counted:?}");
 }
 
+/// Where the host's knocked-down NPCs lie goes to the guest that agreed to the lane, one copy
+/// while they fall, however many there are; one that did not is sent nothing. A guest's own
+/// word on it goes nowhere.
+#[test]
+fn lying_bodies_reach_only_the_guests_that_agreed_to_the_lane() {
+    use crate::acts::{Lie, What};
+    use crate::repl::PoseBone;
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let (mut new, mut old) = (guest(&hub, 2), guest(&hub, 3));
+    old.offer.without_feature(features::ACTS);
+    let mut clock = Instant::now();
+    let welcomed = |events: &[Event]| events.iter().any(|e| matches!(e, Event::Welcomed(_)));
+    run(&mut [&mut host, &mut new, &mut old], &mut clock, Duration::from_millis(10), |seen| seen[1..].iter().all(|s| welcomed(s)));
+    let ids = [&new, &old].map(|g| g.id().unwrap());
+    let heard = |s: &mut Session| s.take_events().into_iter().filter_map(|e| if let Event::Acts { acts, .. } = e { Some(acts) } else { None }).flatten().collect::<Vec<_>>();
+    let lie = Lie { pelvis: PoseBone::new([10.0, 20.0, 30.0], [0.0, 0.0, 0.0, 1.0]), chest: None, at_rest: false, face_up: None, left_up: None };
+    let down: Vec<Act> = (0..40).map(|n| Act { who: Who::Npc(n), count: 1, what: What::Lies(lie) }).collect();
+    let before = host.sent.borrow().clone();
+    for id in ids {
+        host.send_npc_acts_once(id, &down);
+    }
+    assert_eq!(host.sent.borrow().get(&addr(3)), before.get(&addr(3)), "nothing it did not agree to");
+    assert_ne!(host.sent.borrow().get(&addr(2)), before.get(&addr(2)));
+    for g in [&mut new, &mut old] {
+        g.tick(clock);
+    }
+    assert_eq!((heard(&mut new), heard(&mut old)), (down.clone(), vec![]));
+    // A guest cannot place the host's bodies.
+    new.send_npc_acts_once(0, &down);
+    new.send_own_act(1, What::Lies(lie));
+    host.tick(clock);
+    assert_eq!(heard(&mut host), vec![]);
+}
+
 #[test]
 fn mixed_lobby_supports_peer_distinguishes_patched_and_unpatched_guests() {
     let hub = Hub::new();
