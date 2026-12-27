@@ -89,6 +89,7 @@ opt-level = 3
 [patch.crates-io]
 winit = { path = "vendor/winit" }
 rapier3d = { path = "../vendor/rapier3d" }
+wasmtime-internal-fiber = { path = "../vendor/wasmtime-internal-fiber" }
 bevy_winit = { path = "vendor/bevy_winit" }
 gpu-allocator = { path = "vendor/gpu-allocator" }
 bevy_light = { path = "vendor/bevy_light" }

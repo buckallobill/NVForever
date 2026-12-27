@@ -354,6 +354,14 @@ mod tests {
         );
     }
 
+    /// Named by the first long run: every frame's pass name was forgotten with its guard.
+    #[test]
+    fn a_pass_span_frees_its_name() {
+        let source = include_str!("../../vendor/bevy_render/src/diagnostic/mod.rs").replace("\r\n", "\n");
+        let end = source.split("PassSpanGuard<'_, R, P> {").nth(1).and_then(|s| s.split("core::mem::forget(self)").next());
+        assert!(end.is_some_and(|s| s.contains("drop(core::mem::take(&mut self.name));")));
+    }
+
     /// A big block stands for itself, and an address given again counts once.
     #[test]
     fn big_blocks_count_once_and_an_address_is_one_block() {

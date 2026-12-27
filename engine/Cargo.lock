@@ -9068,8 +9068,6 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-fiber"
 version = "51.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98e4b3044447d281eee7c7525622b8ab0c8ca5e26dcd412238c3c3c5811ba782"
 dependencies = [
  "cc",
  "libc",

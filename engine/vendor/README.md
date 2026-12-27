@@ -1920,6 +1920,11 @@ back. `nvforever/src/perf_overlay/split.rs` takes it out while the performance o
 frame split, the only reader that added the render diagnostics, is not shown. With the
 recorder there (every run that does not take it out) the systems do what upstream does.
 
+`NVForever pass name` (`diagnostic/mod.rs`, `PassSpanGuard::end`): the span's name is dropped
+before the guard is forgotten. A name that is a `String` (`fullscreen_material_system`'s, every
+frame, with or without the recorder) stayed allocated for good [observed: a heap log, 100 blocks
+a second]. Drop it when Bevy frees the name itself.
+
 `NVForever recorded instant` (`diagnostic/internal.rs`, `diagnostic/mod.rs`): each frame's
 `FrameData` notes when it began recording, `RenderDiagnostics` carries that instant, and
 `sync_diagnostics` keeps the last pair (the import time its measurements carry in the store,
@@ -2683,6 +2688,11 @@ identifier, and the primary monitor's size, position and scale factor (upstream 
 origin and 1.0 for the last two); exclusive full screen on it becomes borderless on the
 window's own monitor [design]. Its refresh rate and video modes were none already. A valid
 handle answers as before. Drop it when winit handles these errors itself.
+
+## wasmtime-internal-fiber 51.0.2 (Apache-2.0 WITH LLVM-exception, Bytecode Alliance)
+
+Vendored at the repository root for both workspaces: on Windows every call into a code mod
+kept a block of about 90 bytes. See `vendor/wasmtime-internal-fiber/README.nvforever.md`.
 
 ## rapier3d 0.36.1 (Apache-2.0, Dimforge)
 
