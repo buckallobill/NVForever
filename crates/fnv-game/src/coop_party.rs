@@ -196,7 +196,7 @@ pub enum Then {
     Choices { choices: Vec<Choice>, topic_list: bool },
     /// The conversation is over.
     Ended,
-    /// The request was not run.
+    /// The request was refused. A companion result may already have changed items.
     Refused(Refusal),
 }
 
@@ -756,7 +756,10 @@ impl Game<'_> {
                 inv.add(item, n);
             }
         }
-        let host_inv = self.world.get(FormId::PLAYER_REF).ok().and_then(|s| s.inventory.replace(inv));
+        // Removing a guest's last unit prunes locks against the temporary inventory.
+        let (host_inv, locks) = self.world.get(FormId::PLAYER_REF).map(|s| {
+            (s.inventory.replace(inv), std::mem::take(&mut s.equip_locks))
+        }).unwrap_or_default();
         let mark = self.events.len();
         let was_guest = std::mem::replace(&mut self.party.guest_items, true);
         let r = f(self);
@@ -764,6 +767,7 @@ impl Game<'_> {
         let after = counts(self.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()));
         if let Ok(s) = self.world.get(FormId::PLAYER_REF) {
             s.inventory = host_inv;
+            s.equip_locks = locks;
         }
         // Only the guest should see the items it gained or spent.
         self.events.extract_if(mark.., |e| matches!(e.kind,
@@ -1435,7 +1439,7 @@ impl Game<'_> {
             }
             Err(why) => {
                 tracing::info!("party mode: guest {guest} picked {name}'s companion line {info}: refused ({why})");
-                Some(Reply::refused(Refusal::NotAvailable))
+                Some(Reply { items: changes, ..Reply::refused(Refusal::NotAvailable) })
             }
         }
     }
@@ -1888,19 +1892,26 @@ impl Game<'_> {
     /// The host's change to this player's items (a key item delivered, a reward): taken and
     /// given on this game's player as they are. They are the character's own, not the host's
     /// story's, so they are not undone when the guest leaves.
-    pub fn party_apply_items(&mut self, items: &[(FormId, i32)]) {
+    /// Returns whether every cost was paid in full.
+    pub fn party_apply_items(&mut self, items: &[(FormId, i32)]) -> bool {
+        let mut paid = true;
         for &(item, n) in items {
-            let r = if n < 0 { self.world.remove_item(FormId::PLAYER_REF, item, -n).map(|_| ()) } else { self.world.add_item(FormId::PLAYER_REF, item, n).map(|_| ()) };
-            if let Err(e) = r {
+            if n < 0 {
+                let taken = self.world.remove_item(FormId::PLAYER_REF, item, n.saturating_neg()).unwrap_or(0);
+                if -taken != n {
+                    paid = false;
+                    tracing::warn!("party mode: removed {taken} of {} for {item}", n.unsigned_abs());
+                }
+                if taken > 0 {
+                    self.emit(EventKind::ItemRemoved { from: FormId::PLAYER_REF, item, count: taken, silent: false });
+                }
+            } else if let Err(e) = self.world.add_item(FormId::PLAYER_REF, item, n) {
                 tracing::warn!("party mode: the host's change of {item} by {n} did not apply: {e}");
-                continue;
-            }
-            if n > 0 {
-                self.emit(EventKind::ItemAdded { to: FormId::PLAYER_REF, item, count: n, silent: false });
             } else {
-                self.emit(EventKind::ItemRemoved { from: FormId::PLAYER_REF, item, count: -n, silent: false });
+                self.emit(EventKind::ItemAdded { to: FormId::PLAYER_REF, item, count: n, silent: false });
             }
         }
+        paid
     }
 }
 

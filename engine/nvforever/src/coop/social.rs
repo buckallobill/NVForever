@@ -575,21 +575,27 @@ fn companion_seq(a: &Action) -> Option<u32> {
 fn send_action(tables: &mut Tables, failed: &mut Option<(u32, u32)>, a: Action, send: impl FnOnce(Vec<u8>) -> bool) {
     // Parts and the pick are contiguous. Never send the tail after a refused part,
     // even if the stream makes room again during this pump.
-    if failed.is_some_and(|(table, seq)| table == a.table && companion_seq(&a) == Some(seq)) {
-        return;
-    }
-    if let Some(item) = a.encode() {
-        if send(item) {
-            return;
+    let blocked = failed.is_some_and(|(table, seq)| table == a.table && companion_seq(&a) == Some(seq));
+    if !blocked {
+        if let Some(item) = a.encode() {
+            if send(item) {
+                return;
+            }
+            warn!("co-op actions: the stream refused an action of game {} (full)", a.game);
+        } else {
+            warn!("co-op actions: an action of game {} is too long to send", a.game);
         }
-        warn!("co-op actions: the stream refused an action of game {} (full)", a.game);
-    } else {
-        warn!("co-op actions: an action of game {} is too long to send", a.game);
     }
     if let Some(seq) = companion_seq(&a) {
         *failed = Some((a.table, seq));
         if !tables.host {
             tables.refused_companion_line = Some(seq);
+        } else if a.game == game::COMPANION_ITEMS && matches!(nvf_play::coop_party::Msg::decode(&a.blob),
+            Some(nvf_play::coop_party::Msg::Items { entries, .. }) if !entries.is_empty())
+        {
+            // A private send that failed was never numbered. Keep it and its
+            // tail in order. Never replay the accepted prefix or the line.
+            tables.actions_out.push((a.table, a.game, a.blob));
         }
     }
 }
@@ -779,7 +785,12 @@ mod tests {
 
     #[test]
     fn a_refused_change_stops_its_final_but_not_another_guests_reply() {
+        use nvf_coop::rel::{Reliable, MAX_UNACKED};
         use nvf_play::coop_party::Msg as P;
+        let mut stream = Reliable::new();
+        for _ in 1..MAX_UNACKED {
+            assert!(stream.push(Vec::new()));
+        }
         let mut tables = Tables::default();
         tables.companion_items_peers.extend([1, 2]);
         tables.host = true;
@@ -788,7 +799,11 @@ mod tests {
             game: game::COMPANION_ITEMS, from: 0, table,
             blob: P::Items { seq: 4, last, entries: vec![(1, -1)] }.encode(),
         };
-        send_action(&mut tables, &mut failed, part(1, false), |_| false);
+        let mut first = part(1, false);
+        first.blob = P::Items { seq: 4, last: false, entries: vec![(2, 1)] }.encode();
+        send_action(&mut tables, &mut failed, first, |item| stream.push(item));
+        send_action(&mut tables, &mut failed, part(1, false), |item| stream.push(item));
+        stream.acked(MAX_UNACKED as u32);
         send_action(&mut tables, &mut failed, part(1, true), |_| panic!("incomplete payment marked final"));
         let mut sent = Vec::new();
         send_action(&mut tables, &mut failed, part(2, true), |item| {
@@ -797,6 +812,16 @@ mod tests {
         });
         assert_eq!(sent, vec![part(2, true).encode().unwrap()]);
         assert_eq!(tables.refused_companion_line, None);
+        assert_eq!(tables.actions_out, [(1, game::COMPANION_ITEMS, part(1, false).blob),
+            (1, game::COMPANION_ITEMS, part(1, true).blob)]);
+        let mut failed = None;
+        for (table, game, blob) in std::mem::take(&mut tables.actions_out) {
+            send_action(&mut tables, &mut failed, Action { table, game, from: 0, blob }, |item| stream.push(item));
+        }
+        assert!(tables.actions_out.is_empty());
+        assert_eq!(stream.pending(), 2);
+        assert_eq!(stream.frames(Instant::now(), 1)[0].items,
+            [part(1, false).encode().unwrap(), part(1, true).encode().unwrap()]);
     }
 
     #[test]
@@ -937,7 +962,7 @@ mod tests {
         // The guest left co-op and came back: the host's leave handling forgets it (the
         // same call `Event::Left` and `Event::Joined` make), and its counters start again
         // at the same nonce and deal 1.
-        crate::coop::forget_player(&open, 1);
+        crate::coop::forget_player(&open, 1, None);
         open.invited(nonce, 1, 2);
         assert_eq!(ok(buy(1)), Verdict::Accept, "the first buy of the new session passes");
         assert_eq!(ok(buy(1)), replay, "and still only once");
@@ -947,11 +972,29 @@ mod tests {
         let id = crate::coop::guest_started_over(&hello, true).expect("a restarted game starts the guest over");
         // A known token's Hello (the host was silent a while) does not: the session goes on.
         assert_eq!(crate::coop::guest_started_over(&nvf_coop::net::Event::RelReset { id: 1 }, true), None);
-        crate::coop::forget_player(&open, id);
+        crate::coop::forget_player(&open, id, None);
         open.invited(nonce, 1, 2);
         assert_eq!(ok(buy(1)), Verdict::Accept, "the restarted guest's first buy passes");
         assert_eq!(crate::coop::guest_started_over(&hello, false), None, "a guest's own game forgets nothing");
         assert_eq!(crate::coop::guest_started_over(&nvf_coop::net::Event::Restarted { id: 0 }, true), None, "the host's stream is not a guest");
+    }
+
+    #[test]
+    fn a_restarted_guest_does_not_inherit_a_queued_payment() {
+        use nvf_play::coop_party::Msg as P;
+        let mut tables = Tables::default();
+        tables.companion_items_peers.extend([1, 2]);
+        tables.host = true;
+        let mut failed = None;
+        let blob = P::Items { seq: 1, last: true, entries: vec![(2, -1)] }.encode();
+        for table in [1, 2] {
+            let a = Action { game: game::COMPANION_ITEMS, from: 0, table, blob: blob.clone() };
+            send_action(&mut tables, &mut failed, a, |_| false);
+        }
+        let event = nvf_coop::net::Event::Restarted { id: 1 };
+        let id = crate::coop::guest_started_over(&event, true).unwrap();
+        crate::coop::forget_player(&Open::default(), id, Some(&mut tables));
+        assert_eq!(tables.actions_out, [(2, game::COMPANION_ITEMS, blob)]);
     }
 
     #[test]

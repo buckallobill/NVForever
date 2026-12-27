@@ -1445,13 +1445,34 @@ fn a_direct_party_pick_pays_with_the_guests_items() {
 }
 
 #[test]
+fn a_refused_party_hire_keeps_the_changes_its_result_already_made() {
+    let mut f = companion_fixture();
+    let payment = f.data.infos.get_mut(&FormId(I_DELIVER)).unwrap().end.take();
+    let hire = f.data.infos.get_mut(&FormId(I_HIRE)).unwrap();
+    hire.begin = payment;
+    // The result pays first, then targets the player, who cannot become a teammate.
+    f.data.units[hire.end.unwrap()].unit.refs[0] = fnv_script::unit::RefSlot::Form(FormId::PLAYER_REF.0);
+    let (mut host, hirer, _) = host_with_two_guests(&f);
+    let offered = open(&mut host, hirer, &[(KEY, 1)]);
+    let at = choices(&offered).iter().position(|i| *i == FormId(I_HIRE)).unwrap();
+    let mut reply = host.party_pick(1, Some(hirer), &items(&[(KEY, 1)]), at, FormId(I_HIRE));
+    assert_eq!(reply.then, Then::Refused(Refusal::NotAvailable));
+    assert_eq!(host.coop_party.leader_of(clerk()), None);
+    assert_eq!(stage(&host), 10);
+    reply.items.sort();
+    assert_eq!(reply.items, [(FormId(KEY), -1), (FormId(CASH), 50)]);
+}
+
+#[test]
 fn an_advertised_hire_charges_the_guest_after_leaving_the_party_talk() {
+    use fnv_sim::world::EquipLock;
     let mut f = companion_fixture();
     let payment = f.data.infos.get_mut(&FormId(I_DELIVER)).unwrap().end.take();
     f.data.infos.get_mut(&FormId(I_HIRE)).unwrap().begin = payment;
     let (mut host, hirer, _) = host_with_two_guests(&f);
     let mut guest = talking(&f, &mut host, hirer);
     host.world.add_item(FormId::PLAYER_REF, FormId(KEY), 1).unwrap();
+    host.world.lock_equip(FormId::PLAYER_REF, FormId(KEY), Some(EquipLock::NoEquip)).unwrap();
     guest.world.add_item(FormId::PLAYER_REF, FormId(KEY), 1).unwrap();
     guest.coop_view.offers.insert(clerk(), host.coop_offers_for(HIRER, clerk()));
     let at = shown(&guest).iter().position(|i| *i == FormId(I_HIRE)).unwrap();
@@ -1463,6 +1484,7 @@ fn an_advertised_hire_charges_the_guest_after_leaving_the_party_talk() {
     let (result, changes) = host.coop_companion_line_with_items(HIRER, actor, info, &items(&[(KEY, 1)]));
     assert_eq!(result, Ok(true));
     guest.party_apply_items(&changes);
+    assert_eq!(host.world.equip_lock(FormId::PLAYER_REF, FormId(KEY)), Some(EquipLock::NoEquip));
     assert_eq!(count(&mut guest, FormId::PLAYER_REF, KEY), 0);
     assert_eq!(count(&mut guest, FormId::PLAYER_REF, CASH), 50);
     assert_eq!(count(&mut host, FormId::PLAYER_REF, KEY), 1);

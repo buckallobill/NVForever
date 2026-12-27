@@ -1610,9 +1610,12 @@ fn guest_started_over(e: &Event, is_host: bool) -> Option<u8> {
     }
 }
 
-/// A player left or joined: the host forgets its duels, trades and deals (`social::Open`).
-fn forget_player(open: &social::Open, id: u8) {
+/// A new game in the same slot can reuse deal and companion pick numbers.
+fn forget_player(open: &social::Open, id: u8, tables: Option<&mut nvf_play::coop_tables::Tables>) {
     open.forget(id);
+    if let Some(tables) = tables {
+        tables.actions_out.retain(|(to, game, _)| *to != u32::from(id) || *game != nvf_play::coop_tables::game::COMPANION_ITEMS);
+    }
 }
 
 /// What the Co-op page shows of this game's lobby. Split screen's lobby for this PC only
@@ -3075,7 +3078,7 @@ fn take_events(
             }
         }
         if let Some(id) = guest_started_over(&e, is_host) {
-            forget_player(&coop.social_open, id);
+            forget_player(&coop.social_open, id, tables.as_deref_mut());
         }
         match e {
             Event::Welcomed(id) => {

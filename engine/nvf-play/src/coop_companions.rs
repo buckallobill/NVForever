@@ -37,7 +37,7 @@
 //!
 //! Log: `co-op companions: …` (requests, answers, the party's changes).
 
-use crate::coop_party::{item_chunks, items_msgs, Msg as PartyMsg, ITEMS_MAX};
+use crate::coop_party::{item_chunks, items_msgs, spendable_items, Msg as PartyMsg, ITEMS_MAX};
 use crate::coop_progress::CoopProgress;
 use crate::coop_tables::{game, Tables, R, W};
 use crate::script::{with_world, ScriptState};
@@ -471,7 +471,6 @@ struct LineCost {
     seq: u32,
     latest: i32,
     held: i32,
-    remaining: i32,
 }
 
 impl LineItems {
@@ -484,10 +483,9 @@ impl LineItems {
             }
             cost.latest = 0;
             let Some(n) = self.items.get_mut(item) else { return clipped && cost.held > 0 };
-            // Release a late payment when the new count shows the decrease.
-            cost.held = cost.held.min((*n - cost.remaining).max(0));
-            *n -= cost.held;
-            cost.remaining = *n;
+            // A smaller stack can mean unrelated spending. Keep the whole
+            // debt even if the guest replenishes a partly depleted stack.
+            *n = (*n - cost.held).max(0);
             cost.held > 0
         });
         self.items.retain(|_, n| *n > 0);
@@ -500,7 +498,6 @@ impl LineItems {
                 cost.seq = self.seq;
                 cost.latest = -delta;
                 cost.held += cost.latest;
-                cost.remaining = self.items[&item] + delta;
             }
         }
     }
@@ -530,6 +527,7 @@ struct HostSide {
 struct GuestSide {
     seq: u32,
     line_sent: Option<f64>,
+    warned: bool,
     /// First possible late change on the ordered private stream.
     late_from: Option<u32>,
     /// The companion inventory menu this guest has open.
@@ -551,6 +549,7 @@ impl GuestSide {
         }
         self.seq = self.seq.wrapping_add(1);
         self.line_sent = Some(now);
+        self.warned = false;
         Some(self.seq)
     }
 
@@ -974,7 +973,13 @@ fn host(
             }
             (Msg::LineWithItems { actor, info, seq, count }, leader) if with_items => {
                 let snapshot = st.items.remove(&from).filter(|s| s.matches(seq, count));
+                // At most one reply with changes per guest can wait for stream space.
+                let queued = tables.actions_out.iter().any(|(id, channel, blob)| {
+                    *id == u32::from(from) && *channel == game::COMPANION_ITEMS
+                        && matches!(PartyMsg::decode(blob), Some(PartyMsg::Items { entries, .. }) if !entries.is_empty())
+                });
                 let (result, changes) = match (leader, snapshot) {
+                    _ if queued => (Err(Refusal::Conditions("previous item changes still queued".into())), Vec::new()),
                     (Some(ch), Some(mut snapshot)) => {
                         let costs = st.costs.entry(ch).or_default();
                         snapshot.withhold(costs);
@@ -1197,8 +1202,14 @@ fn guest(
                 continue;
             }
             let changes: Vec<_> = entries.into_iter().filter(|&(_, n)| n != i32::MIN).map(|(i, n)| (FormId(i), n)).collect();
-            with_world(rt, sim, |rt| rt.game.party_apply_items(&changes));
+            if !with_world(rt, sim, |rt| rt.game.party_apply_items(&changes)) {
+                say(&mut corner, tr("Some items needed for the companion payment were missing.").to_string());
+            }
         }
+    }
+    if !st.warned && st.line_sent.is_some_and(|at| time.elapsed_secs_f64() - at >= fnv_game::coop_party::WAIT) {
+        st.warned = true;
+        say(&mut corner, tr("The host has not confirmed your companion items. Changes may still arrive.").to_string());
     }
     for (from, _, blob) in tables.take_actions(game::COMPANION) {
         // Only the host speaks to a guest here.
@@ -1417,8 +1428,7 @@ fn guest(
             Request::Inventory { actor } => Msg::InvOpen { actor: actor.0 },
             Request::Line { actor, info } if with_items => {
                 let Some(seq) = st.begin_line(time.elapsed_secs_f64()) else { continue };
-                let items = with_world(rt, sim, |rt| companion_items(&rt.game, FormId::PLAYER_REF));
-                let items: Vec<_> = items.into_iter().filter(|&(_, n)| n > 0).take(ITEMS_MAX).collect();
+                let items = with_world(rt, sim, |rt| spendable_items(&rt.game));
                 for m in items_msgs(seq, &items) {
                     tables.send(0, game::COMPANION_ITEMS, m.encode());
                 }
