@@ -165,6 +165,29 @@ impl Repl {
         self.loot.stream_restarted(id);
     }
 
+    // The solo snapshot can delay decoding until after the link has gone.
+    // Only replies before the first host reset belong to the current journal.
+    fn finish_loot(&mut self, sim: &mut nvf_play::sim::SimState) {
+        let mut answers = std::mem::take(&mut self.loot_in);
+        let mut current = true;
+        self.inbox.retain(|event| {
+            match event {
+                Event::RelReset { id: 0 } => current = false,
+                Event::Reliable { id, item } if item.first() == Some(&repl::kind::LOOT) => {
+                    if current && *id == 0 {
+                        if let Some(msg) = nvf_coop::loot::unpack_loot(item) {
+                            answers.push((0, msg));
+                        }
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+            true
+        });
+        super::loot::finish_stream(&mut self.loot, sim, answers);
+    }
+
     /// A guest's digest goes on its next frame (the syncing screen's ask follows it on
     /// the same stream, so what its own save changed in its area is sent back first).
     pub(super) fn digest_now(&mut self) {
@@ -834,6 +857,7 @@ pub(super) fn replicate(
     let Some(link) = coop.link.as_ref() else {
         if let Some(s) = sim.as_deref_mut() {
             s.world.set_tracking(false);
+            coop.repl.finish_loot(s);
         }
         if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
             rt.game.coop_effects = None;

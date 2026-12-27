@@ -371,8 +371,11 @@ ends. Issue #7762 (superseding #6567).
   Queue all parts of a guest edit together. If they cannot fit, undo just that
   edit and request stock again when there is room. Retry failed closes first.
   A vanished holder sends removals so only an open produces stock. Finish replies
-  already delivered before a reset. After a broken stream or 30 seconds without
-  reply progress, forget that queue and ask for fresh stock on the next view.
+  already delivered before a reset or disconnect. Pause submissions while
+  replication still has a reset waiting. After 30 seconds without
+  progress, pause new edits and opens for that holder. Even an earlier visit's
+  stock page counts as progress. Keep outstanding replies in order until they
+  arrive or the stream ends. A silent peer can leave that holder read-only.
   Never replay a transfer or infer a refund from silence. Stock alone cannot
   identify who moved an item when the answer was lost.
 - **A take or a put** is a request the host validates (the form is an item, the count is there, the
@@ -387,13 +390,18 @@ ends. Issue #7762 (superseding #6567).
   that guest's watch. Malformed bytes and guest-supplied answers are discarded.
   A full host stream keeps the unsent replies and stops taking that peer's loot
   frames until they drain. Changes between replies add up by holder and item.
+  Once changes cancel, drop that item and any empty holder from the queue.
+  Keep replies on their original stream. Switching off closes guest views
+  while still allowing a late result to correct the pack.
 - **Two players taking the last item**: the host decides in the order the requests reach it. The
   loser's take is applied for nothing and its own game gives the item back, so nothing is doubled or
   lost. A take for more than is there is applied for what is there.
   [design] Before applying replies, the guest records local transfers by condition,
   mods, owner and saved rounds. Undo matching groups, preferring unworn copies.
-  Return a deposit that would spend a pending take. The host still decides counts
-  only. An item used or changed before the reply may no longer match.
+  Reserve pending takes in the pack and deposits in their own holder until
+  answered. Undo only the part of a reverse transfer that would use those units.
+  The host still decides counts only. An item used or changed before the reply
+  may no longer match.
 - **Late joiners and reconnects.** A container's contents are never kept by a guest across a session:
   it asks again each time it opens one, so it always sees the host's copy. A guest whose stream starts
   again is forgotten by the host and opens again. Deleted items of the world come with the host's

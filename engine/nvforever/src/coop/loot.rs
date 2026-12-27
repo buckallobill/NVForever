@@ -44,6 +44,8 @@ pub(super) struct State {
     pub shared: wire::Shared,
     /// A guest's: what the host confirmed and what it asked for.
     pub guest: wire::Guest,
+    /// The link has restarted but replication has yet to process the boundary.
+    pub(super) reset_pending: bool,
     /// A failed close must precede a later open on the same stream.
     closing: HashSet<u32>,
     /// Only the guest needs the inventory groups behind count requests.
@@ -73,6 +75,7 @@ impl State {
     /// menu is next up.
     pub fn host_restarted(&mut self) {
         self.guest.clear();
+        self.reset_pending = false;
         self.closing.clear();
         self.rows.clear();
         self.pending.clear();
@@ -141,11 +144,8 @@ pub(super) fn tick(
     coop.repl.shared_items = on && coop.link.is_some();
     let picks: Vec<u32> = picked.read().filter(|c| c.taker == Some(FormId::PLAYER_REF.0) && !c.restored && !c.bought).map(|c| c.form_id).collect();
     let Some(link) = coop.link.as_ref() else {
-        if let Some(mut sim) = sim {
-            finish_stream(&mut coop.repl.loot, &mut sim, std::mem::take(&mut coop.repl.loot_in));
-        } else {
-            coop.repl.loot_in.clear();
-        }
+        // Replication settled delivered replies before replacing its state.
+        coop.repl.loot_in.clear();
         coop.repl.loot.reset();
         return;
     };
@@ -358,12 +358,16 @@ type PendingRows = BTreeMap<(u32, u32), VecDeque<(Extra, i32)>>;
 type Row = (u32, Option<u32>, u8, Option<FormId>, Option<u32>);
 type Rows = BTreeMap<Row, i32>;
 
+fn row_key(base: u32, extra: Extra) -> Row {
+    (base, extra.condition.map(f32::to_bits), extra.mods, extra.owner, extra.magazine)
+}
+
 fn rows(sim: &nvf_play::sim::SimState, reference: u32) -> Rows {
     let mut out = Rows::new();
     if let Ok(inv) = sim.world.inspect_inventory(FormId(reference)) {
         for (item, extra, n) in inv.groups() {
             if !extra.live && !is_clone_alias(item) {
-                *out.entry((item.0, extra.condition.map(f32::to_bits), extra.mods, extra.owner, extra.magazine)).or_default() += n;
+                *out.entry(row_key(item.0, extra)).or_default() += n;
             }
         }
     }
@@ -382,8 +386,8 @@ fn row_edits(before: &Rows, now: &Rows) -> Vec<(u32, Extra, i32)> {
     edits
 }
 
-/// Do not send a put that would leave too few matching units to undo a take.
-/// A different holder, even one already closed, may own the pending take.
+/// Keep enough matching units to undo an unanswered transfer. Takes share
+/// the player's pack across visits, deposits belong to just their holder.
 fn guest_moves(st: &mut State, sim: &mut nvf_play::sim::SimState, reference: u32, send: impl FnOnce(&[Loot]) -> bool) {
     let now = rows(sim, reference);
     let before = st.rows.entry(reference).or_default();
@@ -393,23 +397,27 @@ fn guest_moves(st: &mut State, sim: &mut nvf_play::sim::SimState, reference: u32
     let mut edits = row_edits(before, &now);
     for (base, extra, d) in &mut edits {
         let (base, extra) = (*base, *extra);
-        if *d <= 0 {
-            continue;
-        }
-        let held = st.pending.iter().filter(|((_, b), _)| *b == base).flat_map(|(_, q)| q)
-            .filter(|(p, n)| *p == extra && *n < 0).fold(0_i32, |sum, (_, n)| sum.saturating_sub(*n));
-        let item = FormId(base);
-        let have = sim.world.inspect_inventory(FormId::PLAYER_REF).map_or(0, |i| i.groups()
-            .filter(|&(b, e, _)| b == item && Extra { equipped: false, ..e } == extra)
-            .map(|(_, _, n)| n).sum::<i32>());
-        let back = (*d).min(held - have);
+        let (holder, player, item) = (FormId(reference), FormId::PLAYER_REF, FormId(base));
+        let (reserved, have, from, to) = if *d < 0 {
+            let puts = st.pending.get(&(reference, base)).into_iter().flatten()
+                .filter(|(p, n)| *p == extra && *n > 0).fold(0_i32, |sum, (_, n)| sum.saturating_add(*n));
+            (puts, now.get(&row_key(base, extra)).copied().unwrap_or(0), player, holder)
+        } else {
+            let takes = st.pending.iter().filter(|((_, b), _)| *b == base).flat_map(|(_, q)| q)
+                .filter(|(p, n)| *p == extra && *n < 0).fold(0_i32, |sum, (_, n)| sum.saturating_sub(*n));
+            let have = sim.world.inspect_inventory(player).map_or(0, |i| i.groups()
+                .filter(|&(b, e, _)| b == item && Extra { equipped: false, ..e } == extra)
+                .map(|(_, _, n)| n).sum::<i32>());
+            (takes, have, holder, player)
+        };
+        let back = d.abs().min(reserved - have);
         if back > 0 {
-            let moved = remove_group(sim, FormId(reference), item, back, extra);
+            let moved = remove_group(sim, from, item, back, extra);
             if moved > 0 {
-                let _ = sim.world.add_item_extra(FormId::PLAYER_REF, item, moved, extra);
-                *d -= moved;
+                let _ = sim.world.add_item_extra(to, item, moved, extra);
+                *d -= d.signum() * moved;
+                st.relist = true;
             }
-            st.relist = true;
         }
     }
     let local = local_items(&mut sim.world, reference);
@@ -549,7 +557,9 @@ fn guest_tick(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, ac
 }
 
 fn guest_exchange(st: &mut State, sim: &mut nvf_play::sim::SimState, current: Option<u32>, on: bool, inbox: Vec<Out>, mut send: impl FnMut(&[Loot]) -> bool) {
-    let now = std::time::Instant::now();
+    // Replication can be waiting for the solo snapshot after the link was polled.
+    let pending = st.reset_pending;
+    let mut send = |batch: &[Loot]| !pending && send(batch);
     let current = current.filter(|_| on);
     st.closing.retain(|&reference| !send(&[Loot::Close { reference }]));
     for reference in st.guest.open_ones().collect::<Vec<_>>() {
@@ -567,11 +577,6 @@ fn guest_exchange(st: &mut State, sim: &mut nvf_play::sim::SimState, current: Op
     for (_, l) in inbox {
         let fixes = guest_answer(st, sim, &l);
         apply_fixes(st, sim, &fixes);
-    }
-    for reference in st.guest.expire(now) {
-        st.rows.remove(&reference);
-        st.pending.retain(|&(holder, _), _| holder != reference);
-        warn!("replication: no shared loot answer for {reference:#010X}, asking for fresh stock on the next view");
     }
     if let Some(reference) = current.filter(|&r| st.guest.needs_stock(r)) {
         let local = local_items(&mut sim.world, reference);
@@ -593,7 +598,8 @@ fn guest_reads(st: &mut State, sim: &mut nvf_play::sim::SimState, current: Optio
 /// A guest, about to dress a body, first records the player's edits.
 pub(super) fn flush(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, reference: u32) {
     if st.watching(reference) {
-        guest_moves(st, sim, reference, |batch| link.ask_loot(batch));
+        let pending = st.reset_pending;
+        guest_moves(st, sim, reference, |batch| !pending && link.ask_loot(batch));
     }
 }
 
@@ -994,6 +1000,41 @@ mod tests {
     }
 
     #[test]
+    fn withdrawing_a_pending_deposit_cannot_duplicate_its_mods() {
+        for existing in [0, 1] {
+            let mut sim = host_world();
+            sim.forms.upsert_runtime_base(base(FormId::PLAYER_BASE.0, b"NPC_", BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })));
+            let (player, can, item) = (FormId::PLAYER_REF, FormId(CAN), FormId(STIMPAK));
+            let extra = Extra { mods: 1, magazine: Some(7), ..Default::default() };
+            if existing > 0 {
+                sim.world.add_item_extra(can, item, existing, extra).unwrap();
+            }
+            sim.world.add_item_extra(player, item, 1, extra).unwrap();
+            let plain = rows(&sim, NPC_BODY);
+            let mut st = State::default();
+            guest_reads(&mut st, &mut sim, Some(CAN));
+            let stock = Loot::Stock { reference: CAN, last: true, items: vec![(CAPS, 100), (STIMPAK, 2 + existing)] };
+            guest_exchange(&mut st, &mut sim, Some(CAN), true, vec![(0, stock)], |_| true);
+            sim.world.transfer(player, can, item, 1).unwrap();
+            assert_eq!(guest_reads(&mut st, &mut sim, Some(CAN)).len(), 1);
+            let pick = fnv_sim::inventory::Pick::row(None, 1);
+            assert_eq!(sim.world.transfer_at(can, player, item, 1 + existing, pick).unwrap(), 1 + existing);
+            let sent = guest_reads(&mut st, &mut sim, Some(CAN));
+            let mut replies = vec![(0, Loot::Result { reference: CAN, moves: vec![(STIMPAK, 1, 0)] })];
+            if existing == 0 {
+                assert!(sent.is_empty());
+            } else {
+                assert_eq!(sent, [Loot::Request { reference: CAN, moves: vec![(STIMPAK, -1)] }]);
+                replies.push((0, Loot::Result { reference: CAN, moves: vec![(STIMPAK, -1, -1)] }));
+            }
+            guest_exchange(&mut st, &mut sim, Some(CAN), true, replies, |_| true);
+            assert_eq!(sim.world.inspect_inventory(player).unwrap().groups().collect::<Vec<_>>(), [(item, extra, 1 + existing)]);
+            assert_eq!(rows(&sim, CAN), plain);
+            assert!(st.pending.is_empty());
+        }
+    }
+
+    #[test]
     fn putting_back_a_pending_take_cannot_spend_another_weapon() {
         let mut sim = host_world();
         sim.forms.upsert_runtime_base(base(FormId::PLAYER_BASE.0, b"NPC_", BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })));
@@ -1087,6 +1128,50 @@ mod tests {
     }
 
     #[test]
+    fn a_buffered_reset_blocks_new_asks_until_replication_catches_up() {
+        let mut sim = host_world();
+        sim.forms.upsert_runtime_base(base(FormId::PLAYER_BASE.0, b"NPC_", BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })));
+        let mut st = State::default();
+        guest_reads(&mut st, &mut sim, Some(CAN));
+        st.reset_pending = true;
+        sim.world.transfer(FormId(CAN), FormId::PLAYER_REF, FormId(CAPS), 1).unwrap();
+        assert!(guest_reads(&mut st, &mut sim, Some(CAN)).is_empty());
+        assert_eq!(held(&mut sim, CAN)[&CAPS], 100);
+        assert_eq!(sim.world.item_count(FormId::PLAYER_REF, FormId(CAPS)).unwrap(), 0);
+        finish_stream(&mut st, &mut sim, vec![]);
+        assert_eq!(guest_reads(&mut st, &mut sim, Some(CAN)), [Loot::Open { reference: CAN }]);
+    }
+
+    #[test]
+    fn disconnect_settles_buffered_loot_only_up_to_the_first_reset() {
+        let mut sim = host_world();
+        sim.forms.upsert_runtime_base(base(FormId::PLAYER_BASE.0, b"NPC_", BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })));
+        let mut coop = Coop::new(String::new());
+        let (player, item) = (FormId::PLAYER_REF, FormId(CAPS));
+        sim.world.add_item(player, item, 2).unwrap();
+        let r = &mut coop.repl;
+        guest_reads(&mut r.loot, &mut sim, Some(CAN));
+        for _ in 0..2 {
+            sim.world.transfer(player, FormId(CAN), item, 1).unwrap();
+            assert_eq!(guest_reads(&mut r.loot, &mut sim, Some(CAN)).len(), 1);
+        }
+        r.loot_in.push((0, Loot::Refused { reference: CAN }));
+        let refund = wire::pack_loot(&Loot::Result { reference: CAN, moves: vec![(CAPS, 1, 0)] });
+        r.inbox.push(Event::Reliable { id: 0, item: refund.clone() });
+        r.inbox.push(Event::RelReset { id: 0 });
+        r.inbox.push(Event::Reliable { id: 0, item: refund });
+        let mut app = App::new();
+        app.insert_resource(coop).insert_resource(sim).init_resource::<Time>()
+            .add_message::<nvf_play::RefRepose>().add_message::<nvf_play::RefChanged>()
+            .add_systems(Update, (replication::replicate, tick).chain());
+        app.update();
+        app.update();
+        let mut sim = app.world_mut().resource_mut::<nvf_play::sim::SimState>();
+        assert_eq!(sim.world.item_count(player, item).unwrap(), 1);
+        assert_eq!(held(&mut sim, CAN)[&CAPS], 101);
+    }
+
+    #[test]
     fn reset_settles_a_delivered_refund_then_asks_for_stock_again() {
         let mut sim = host_world();
         sim.forms.upsert_runtime_base(base(FormId::PLAYER_BASE.0, b"NPC_", BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })));
@@ -1142,6 +1227,28 @@ mod tests {
         apply_fixes(&mut guest_st, &mut guest, &revert);
         assert_eq!(held(&mut guest, CAN), BTreeMap::from([(CAPS, 100), (STIMPAK, 2)]), "reverted to read-only local copy");
         assert!(guest_reads(&mut guest_st, &mut guest, Some(CAN)).is_empty(), "no request sent while refused");
+    }
+
+    #[test]
+    fn switching_off_before_a_denial_corrects_both_pockets_once() {
+        let mut sim = host_world();
+        sim.forms.upsert_runtime_base(base(FormId::PLAYER_BASE.0, b"NPC_", BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })));
+        let (player, can) = (FormId::PLAYER_REF, FormId(CAN));
+        let mut st = State::default();
+        sim.world.add_item(player, FormId(CAPS), 1).unwrap();
+        guest_reads(&mut st, &mut sim, Some(CAN));
+        sim.world.transfer(player, can, FormId(CAPS), 1).unwrap();
+        sim.world.transfer(can, player, FormId(STIMPAK), 1).unwrap();
+        let sent = guest_reads(&mut st, &mut sim, Some(CAN));
+        let mut answers = vec![(0, Loot::Refused { reference: CAN })];
+        answers.extend(decide(&mut State::default(), &mut host_world(), false, sent.into_iter().map(|l| (0, l)).collect()));
+        for inbox in [vec![], answers.clone(), answers] {
+            guest_exchange(&mut st, &mut sim, None, false, inbox, |_| true);
+        }
+        assert_eq!(sim.world.item_count(player, FormId(CAPS)).unwrap(), 1);
+        assert_eq!(sim.world.item_count(player, FormId(STIMPAK)).unwrap(), 0);
+        assert_eq!(held(&mut sim, CAN), BTreeMap::from([(CAPS, 100), (STIMPAK, 2)]));
+        assert!(!st.guest.knows(CAN));
     }
 
     #[test]

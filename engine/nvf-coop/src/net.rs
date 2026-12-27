@@ -2421,7 +2421,10 @@ impl Session {
         // behind already accepted items, coalescing repeats while full.
         if self.events.len() >= EVENTS_MAX && !matches!(e, Event::Reliable { .. }) {
             if matches!(e, Event::RelReset { .. } | Event::Left(_)) {
-                self.events.retain(|old| *old != e);
+                // Never move a boundary past an intervening reliable item.
+                if self.events.iter().rev().take_while(|old| !matches!(old, Event::Reliable { .. })).any(|old| *old == e) {
+                    return;
+                }
             } else {
                 self.events_dropped += 1;
                 return;
@@ -6117,13 +6120,15 @@ mod tests {
     fn a_full_event_queue_keeps_the_last_stream_boundary() {
         let (h, _) = pair(addr(1), addr(2));
         let mut host = Session::host_on(Box::new(h), Box::new(secret()));
-        for _ in 0..EVENTS_MAX {
+        host.push_event(Event::RelReset { id: 1 });
+        for _ in 1..EVENTS_MAX {
             host.push_event(Event::Reliable { id: 1, item: vec![1] });
         }
         for _ in 0..8 {
             host.push_event(Event::RelReset { id: 1 });
         }
         assert_eq!(host.events.len(), EVENTS_MAX + 1);
+        assert_eq!(host.events.first(), Some(&Event::RelReset { id: 1 }));
         assert_eq!(host.events.last(), Some(&Event::RelReset { id: 1 }));
     }
 
@@ -6146,6 +6151,53 @@ mod tests {
         guest.rel.acked(1);
         assert!(guest.ask_loot(&batch));
         assert_eq!(guest.rel.pending(), crate::rel::MAX_UNACKED);
+    }
+
+    #[test]
+    fn a_reset_between_poll_and_reply_cannot_charge_the_new_stream() {
+        let (hub, mut host, _guest, clock) = host_with_raw_guest();
+        let hello = Msg::Hello { token: 2, lobby: 0, proof: secret().hello(), name: String::new(), offer: Default::default() };
+        hub.endpoint(addr(2)).send_to(&encode(&hello), addr(1)).unwrap();
+        host.tick(clock + Duration::from_millis(10));
+        // Run the real Link sender without a background tick racing the poll.
+        let link = Link { session: Arc::new(Mutex::new(host)), stop: Arc::new(AtomicBool::new(false)), thread: None, quiet: true };
+        let answer = crate::loot::Loot::Refused { reference: 42 };
+        link.answer_loot(1, answer.clone());
+        assert!(link.events().contains(&Event::RelReset { id: 1 }));
+        assert_eq!(link.traffic()[0].pending, 0);
+        link.answer_loot(1, answer);
+        assert_eq!(link.traffic()[0].pending, 1);
+    }
+
+    #[test]
+    fn a_blocked_mixed_frame_acks_then_retries_both_items_once() {
+        use crate::loot::{Loot, pack_loot};
+        let (_, mut host, mut guest, now) = host_with_raw_guest();
+        let p = &mut host.peers[0];
+        for _ in 0..crate::rel::MAX_UNACKED {
+            assert!(p.rel.push(vec![6]));
+        }
+        p.loot.send(&mut p.rel, Loot::Refused { reference: 42 });
+        let epoch = p.epoch;
+        // Deliver one frame to the guest so its mixed frame can free space.
+        let frame = p.rel.frames(now, 1).pop().unwrap();
+        guest.guest_handle(Msg::Rel { epoch, frame }, addr(1), now);
+        let open = pack_loot(&Loot::Open { reference: 42 });
+        assert!(guest.send_reliable(None, vec![6]));
+        assert!(guest.send_reliable(None, open.clone()));
+        let frame = guest.rel.frames(now, 1).pop().unwrap();
+        host.host_handle(Msg::Rel { epoch, frame }, addr(2), now);
+        assert!(!host.peers[0].loot.blocked());
+        assert!(host.take_events().is_empty());
+        let later = now + Duration::from_secs(1);
+        let frame = guest.rel.frames(later, 1).pop().unwrap();
+        for _ in 0..2 {
+            host.host_handle(Msg::Rel { epoch, frame: frame.clone() }, addr(2), later);
+        }
+        assert_eq!(host.take_events(), [
+            Event::Reliable { id: 1, item: vec![6] },
+            Event::Reliable { id: 1, item: open },
+        ]);
     }
 
     #[test]

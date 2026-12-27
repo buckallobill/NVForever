@@ -296,7 +296,14 @@ impl Backlog {
         if let Loot::Delta { reference, moves } = msg {
             let changes = self.changes.entry(reference).or_default();
             for (base, n) in moves {
-                *changes.entry(base).or_default() += n;
+                let total = changes.entry(base).or_default();
+                *total += n;
+                if *total == 0 {
+                    changes.remove(&base);
+                }
+            }
+            if changes.is_empty() {
+                self.changes.remove(&reference);
             }
         } else {
             self.flush_changes();
@@ -492,8 +499,8 @@ pub enum Fix {
 /// Room for a burst and a Take All spanning several requests.
 pub const REPLIES_MAX: usize = 64;
 
-/// [design] A stalled older peer may never answer. This only invalidates
-/// the view. Elapsed time cannot tell whether a transfer committed.
+/// [design] Pause new asks on a stalled holder. Silence cannot establish
+/// that the next reply belongs to a new visit.
 const STALLED: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Only the expected reply finishes an open or request.
@@ -537,6 +544,10 @@ pub struct Guest {
 }
 
 impl Seen {
+    fn stalled(&self) -> bool {
+        self.waiting.is_some_and(|t| t.elapsed() >= STALLED)
+    }
+
     fn read_only(&self) -> bool {
         !self.closed && (self.refused || self.refresh)
     }
@@ -615,9 +626,9 @@ impl Guest {
     /// A retry never has an answer due until the stream accepts it.
     pub fn try_open(&mut self, reference: u32, copy: BTreeMap<u32, i32>, send: impl FnOnce(&[Loot]) -> bool) {
         let old = self.seen.remove(&reference).unwrap_or_default();
+        let prior = old.due.len();
+        let sent = prior < REPLIES_MAX && !old.stalled() && send(&[Loot::Open { reference }]);
         let mut due = old.due;
-        let prior = due.len();
-        let sent = prior < REPLIES_MAX && send(&[Loot::Open { reference }]);
         let mut waiting = old.waiting;
         if sent {
             due.push_back(Reply::Open);
@@ -637,20 +648,6 @@ impl Guest {
 
     pub fn needs_stock(&self, reference: u32) -> bool {
         self.seen.get(&reference).is_none_or(|s| s.closed || s.refresh)
-    }
-
-    /// Forget stalled visits separately, including closed ones. The game
-    /// clears their local rows and opens the visible holder afresh.
-    pub fn expire(&mut self, now: std::time::Instant) -> Vec<u32> {
-        let mut expired = Vec::new();
-        self.seen.retain(|&reference, s| {
-            if s.waiting.is_some_and(|t| now.saturating_duration_since(t) >= STALLED) {
-                expired.push(reference);
-                return false;
-            }
-            true
-        });
-        expired
     }
 
     /// The row journal must advance only with an accepted result.
@@ -693,8 +690,7 @@ impl Guest {
         if moves.is_empty() {
             return Vec::new();
         }
-        // Do not attach a new edit to a queue about to expire this tick.
-        if s.waiting.is_some_and(|t| t.elapsed() >= STALLED) || moves.len() > (REPLIES_MAX - s.due.len()) * MOVES_MAX {
+        if s.stalled() || moves.len() > (REPLIES_MAX - s.due.len()) * MOVES_MAX {
             s.refresh = true;
             return Vec::new();
         }
@@ -770,7 +766,10 @@ impl Guest {
             let prior = s.prior != 0;
             let before = s.due.len();
             match (s.due.front(), l) {
-                (Some(Reply::Open), Loot::Stock { last: false, .. }) if prior => return Vec::new(),
+                (Some(Reply::Open), Loot::Stock { last: false, .. }) if prior => {
+                    s.waiting = Some(std::time::Instant::now());
+                    return Vec::new();
+                }
                 (Some(Reply::Open), Loot::Stock { last: true, .. } | Loot::Refused { .. }) => {
                     s.prior_refused = matches!(l, Loot::Refused { .. });
                     s.due.pop_front();
@@ -1446,12 +1445,16 @@ mod tests {
             Fix::Player { base: CAPS, delta: 1 },
             Fix::Container { reference: SAFE, base: CAPS, to: 1 },
         ]);
-        assert_eq!(g.expire(std::time::Instant::now()), [SAFE]);
+        g.try_open(SAFE, BTreeMap::from([(CAPS, 1)]), |_| panic!("no progress yet"));
+        assert_eq!(g.hear(&Loot::Result { reference: SAFE, moves: vec![(CAPS, 1, 0)] }), [
+            Fix::Player { base: CAPS, delta: 1 },
+            Fix::Container { reference: SAFE, base: CAPS, to: 0 },
+        ]);
         assert!(g.needs_stock(SAFE));
     }
 
     #[test]
-    fn a_stalled_holder_cannot_block_a_later_open_or_expire_a_neighbour() {
+    fn a_full_holder_waits_for_progress_without_blocking_a_neighbour() {
         let mut g = Guest::default();
         for _ in 0..REPLIES_MAX {
             g.open(SAFE, BTreeMap::new());
@@ -1460,12 +1463,60 @@ mod tests {
         g.try_open(SAFE, BTreeMap::new(), |_| panic!("bounded even across visits"));
         g.open(SAFE + 1, BTreeMap::new());
         g.hear(&Loot::Stock { reference: SAFE + 1, last: true, items: vec![] });
-        assert_eq!(g.expire(std::time::Instant::now() + STALLED), [SAFE]);
         assert!(g.knows(SAFE + 1));
+        g.hear(&Loot::Refused { reference: SAFE });
         g.open(SAFE, BTreeMap::new());
+        for _ in 1..REPLIES_MAX {
+            assert!(g.hear(&Loot::Refused { reference: SAFE }).is_empty());
+        }
         assert_eq!(g.hear(&Loot::Stock { reference: SAFE, last: true, items: vec![(CAPS, 3)] }),
             [Fix::Container { reference: SAFE, base: CAPS, to: 3 }]);
         assert_eq!(g.frame(SAFE, &BTreeMap::new()).len(), 1);
+    }
+
+    #[test]
+    fn late_stock_cannot_answer_a_reopened_holders_identical_transfer() {
+        for n in [-1, 1] {
+            let mut world = World::with(SAFE, &[(CAPS, 2)]);
+            let mut shared = Shared::default();
+            let mut g = Guest::default();
+            g.open(SAFE, world.0[&SAFE].clone());
+            let mut replies = shared.open(&mut world, 1, SAFE);
+            let edited = BTreeMap::from([(CAPS, 2 + n)]);
+            let first = g.frame(SAFE, &edited);
+            let Loot::Request { moves, .. } = &first[0] else { panic!() };
+            replies.extend(shared.request(&mut world, 1, SAFE, moves, items));
+            g.close(SAFE);
+            shared.close(1, SAFE);
+            g.seen.get_mut(&SAFE).unwrap().waiting = Some(std::time::Instant::now() - STALLED);
+            g.try_open(SAFE, edited.clone(), |_| panic!("still waiting for the old open"));
+            assert!(g.read_only(SAFE));
+            // The old stock unblocks a new visit. Its transfer result is still due.
+            assert!(g.hear(&replies[0].1).is_empty());
+            g.open(SAFE, edited);
+            assert_eq!(g.frame(SAFE, &BTreeMap::from([(CAPS, 2 + 2 * n)])), first);
+            assert!(g.hear(&replies[1].1).is_empty());
+            g.hear(&shared.refuse_open(1, SAFE)[0].1);
+            let fixes = g.hear(&shared.request(&mut world, 1, SAFE, moves, items)[0].1);
+            assert!(fixes.contains(&Fix::Player { base: CAPS, delta: n }));
+            assert_eq!(g.seen[&SAFE].copy, world.0[&SAFE]);
+            assert!(g.seen[&SAFE].due.is_empty());
+        }
+    }
+
+    #[test]
+    fn earlier_pages_allow_progress_without_completing_either_open() {
+        let mut g = Guest::default();
+        g.open(SAFE, BTreeMap::new());
+        g.close(SAFE);
+        g.open(SAFE, BTreeMap::new());
+        g.seen.get_mut(&SAFE).unwrap().waiting = Some(std::time::Instant::now() - STALLED);
+        g.hear(&Loot::Stock { reference: SAFE, last: false, items: vec![(CAPS, 3)] });
+        assert_eq!(g.seen[&SAFE].prior, 1);
+        assert_eq!(g.seen[&SAFE].due.len(), 2);
+        assert_eq!(g.frame(SAFE, &BTreeMap::from([(CAPS, 1)])).len(), 1);
+        g.hear(&Loot::Stock { reference: SAFE, last: true, items: vec![] });
+        assert!(g.hear(&Loot::Stock { reference: SAFE, last: true, items: vec![] }).is_empty());
     }
 
     #[test]
@@ -1646,6 +1697,30 @@ mod tests {
         assert_eq!(k.container, BTreeMap::from([(CAPS, 50)]), "container restored to intact local copy");
         assert!(k.player.is_empty(), "taken caps returned from pockets");
         assert_eq!(host.count(SAFE, CAPS), 10, "host untouched");
+    }
+
+    #[test]
+    fn cancelled_sweeps_release_a_full_stream() {
+        let mut world = World::with(SAFE, &[]);
+        let mut shared = Shared::default();
+        shared.open(&mut world, 1, SAFE);
+        let mut stream = crate::rel::Reliable::new();
+        for _ in 0..crate::rel::MAX_UNACKED {
+            assert!(stream.push(vec![1]));
+        }
+        let mut backlog = Backlog::default();
+        for base in 1..=128 {
+            world.put(SAFE, base, 1);
+            for (_, msg) in shared.sweep(&mut world) {
+                backlog.send(&mut stream, msg);
+            }
+            assert!(backlog.blocked());
+            world.take(SAFE, base, 1);
+            for (_, msg) in shared.sweep(&mut world) {
+                backlog.send(&mut stream, msg);
+            }
+            assert!(!backlog.blocked());
+        }
     }
 
     #[test]
