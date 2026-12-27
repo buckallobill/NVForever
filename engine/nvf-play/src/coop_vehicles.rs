@@ -1378,6 +1378,12 @@ pub(crate) fn sync(
         share.role = role;
         return;
     };
+    // A late answer or a timed-out store can land in a different container menu.
+    let other_menu = || active_menu.as_deref().and_then(|m| m.0.as_ref())
+        .is_some_and(|m| matches!(m.mode, Mode::Container(_)));
+    let before = (role == Role::Guest && (share.view.is_some()
+        || (other_menu() && (!share.guest.waiting.is_empty() || share.journal.awaiting_credit()))))
+        .then(|| pack(sim));
     share.journal.sweep(&mut share.guest, sim, false);
     if role != share.role {
         match share.role {
@@ -1401,7 +1407,6 @@ pub(crate) fn sync(
     match role {
         Role::Host => host_tick(share, &mut tables, bridge, sim, active_menu.as_deref_mut(), dt),
         Role::Guest => {
-            let before = share.view.is_some().then(|| pack(sim));
             guest_tick(share, &mut tables, (bridge, sim), active_menu.as_deref_mut(), &mut open_container, (&*state, &mut *next_state), dt);
             if let Some(before) = before {
                 share.note_unheard(&before, sim);
@@ -1885,9 +1890,8 @@ fn reconcile_view(share: &mut CoopVehicles, sim: &mut crate::sim::SimState, menu
             // Put on in the menu, say: out all the same, the host still has them.
             let n = if exact { n } else { sim.world.remove_item(FormId::PLAYER_REF, FormId(base), n).unwrap_or(0) };
             if n > 0 {
-                let mixed = baseline.keys().any(|k| k.0 == base && k.1 != Worn::PLAIN);
-                let which = if mixed { journal::Units::Worn(worn) } else { journal::Units::Any };
-                share.journal.request(&mut share.guest, net, car, base, n, which);
+                // Plain too: another viewer can replace the last plain unit before commit.
+                share.journal.request(&mut share.guest, net, car, base, n, journal::Units::Worn(worn));
             }
             continue;
         }

@@ -51,8 +51,6 @@ pub struct Proposal {
 /// Which units a request is for.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Units {
-    /// A take of any.
-    Any,
     /// A take of those that are so worn.
     Worn(Worn),
     /// A store of these.
@@ -338,6 +336,11 @@ impl Journal {
         oldest.is_some_and(|id| self.rows.remove(&id).is_some())
     }
 
+    pub(super) fn awaiting_credit(&self) -> bool {
+        self.rows.values().any(|r| !r.host && matches!(r.step,
+            Step::Asking | Step::Accepted | Step::Returning(_) | Step::Refund))
+    }
+
     // One bounded request per group. The caller keeps any store excess.
     pub(super) fn request(&mut self, guest: &mut GuestTrunks, net: u64, car: &str, base: u32, count: i32, which: Units) -> i32 {
         let n = count.min(TRANSFER_MAX);
@@ -352,7 +355,6 @@ impl Journal {
 
     fn begin(&mut self, guest: &mut GuestTrunks, net: u64, car: &str, base: u32, count: i32, which: Units) -> bool {
         let (store, take) = match which {
-            Units::Any => (None, None),
             Units::Worn(worn) => (None, Some(worn)),
             Units::Store(extra) => (Some(extra), None),
         };
@@ -1034,7 +1036,7 @@ mod tests {
                 g.rows.insert(id, Row::new(id, ask(true), None));
             }
             let mut out = GuestTrunks::default();
-            assert!(!g.begin(&mut out, ID.net, "cart", ITEM.0, 1, if store { Units::Store(worn()) } else { Units::Any }));
+            assert!(!g.begin(&mut out, ID.net, "cart", ITEM.0, 1, if store { Units::Store(worn()) } else { Units::Worn(Worn::PLAIN) }));
             assert_eq!(g.notice.take(), Some((ID.net, 1, JOURNAL_FULL)));
             assert!(out.out.is_empty());
         }
@@ -1173,9 +1175,15 @@ mod tests {
             }
             // The load it left for did not happen: it is a guest again, and the answer counts.
             world.resource_mut::<CoopVehicles>().stayed();
+            // Another menu has opened while this transfer is still pending.
+            world.insert_resource(ActiveMenu(Some(crate::menu::model::MenuModel::test_empty(
+                Mode::Container(FormId(0x900)),
+            ))));
             world.resource_mut::<Tables>().actions_in.push((0, 0, game::VEHICLES, Msg::Journal(answer).encode()));
             world.run_system_once(sync).unwrap();
             assert!(matches!(world.resource::<CoopVehicles>().journal.rows[&ID].step, Step::Done(_)));
+            assert_eq!(world.resource_mut::<CoopVehicles>().take_unheard().get(&ITEM.0).copied(),
+                Some(if store { 3 } else { 2 }));
             let sim = world.resource::<crate::sim::SimState>();
             assert_eq!(sim.world.inspect_inventory(FormId::PLAYER_REF).unwrap().count(ITEM), if store { 3 } else { 2 });
         }
@@ -1788,7 +1796,7 @@ mod tests {
         assert!(matches!(out.out.pop_front(), Some(Msg::Journal(Packet::Poll(ID)))));
         let g = share.journal;
         let mut next = reload(&g);
-        assert!(next.begin(&mut out, ID.net, "cart", ITEM.0, 1, Units::Any));
+        assert!(next.begin(&mut out, ID.net, "cart", ITEM.0, 1, Units::Worn(Worn::PLAIN)));
         assert_eq!(next.rows.len(), 2);
         assert!(next.rows.keys().all(|id| id.req == 1));
     }
@@ -1865,6 +1873,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn taking_the_only_plain_unit_does_not_take_a_later_replacement() {
+        use crate::sim::test_world::{item_base, sim};
+        let mut sim = sim(vec![item_base(ITEM.0)], vec![]);
+        let container = place_view(&mut sim, 0x1000_0123, "Cart", [0.0; 3]).unwrap();
+        sim.world.inventory_mut(container).unwrap();
+        sim.world.inventory_mut(FormId::PLAYER_REF).unwrap().add(ITEM, 1);
+        let mut share = CoopVehicles {
+            view: Some(View {
+                net: ID.net, journal_key: Some("cart".into()), container,
+                baseline: stacks(&[(ITEM.0, 1)], &[]), uneven: Vec::new(), shown: true, age: 0.0,
+            }),
+            ..default()
+        };
+        reconcile_view(&mut share, &mut sim, None);
+        let Some(Msg::Journal(Packet::Ask(_, ask))) = share.guest.out.pop_front() else { panic!("no take") };
+        let mut trunk = Inventory::new();
+        trunk.add_extra(ITEM, 1, worn());
+        assert!(withdraw(&mut trunk, &ask).is_empty());
+        assert_eq!(trunk.count(ITEM), 1);
     }
 
     #[test]

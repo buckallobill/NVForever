@@ -794,7 +794,10 @@ fn objects(
             }
         }
         for (&item, &n) in before {
-            if n > now.get(&item).copied().unwrap_or(0) {
+            // A first take put back in this frame leaves no entry in now.
+            if n < 0 && !now.contains_key(&item) {
+                moved.push((item, true));
+            } else if n > now.get(&item).copied().unwrap_or(0) {
                 moved.push((item, false));
             }
         }
@@ -1688,7 +1691,13 @@ mod tests {
             carry(app, d);
             app.world_mut().resource_mut::<CoopVehicles>().unheard_for_test(CARTON, d);
         };
+        carry(&mut app, -2);
         assert!(hear(&mut app, &[]).is_empty(), "opened");
+        carry(&mut app, 1);
+        answered(&mut app, -1);
+        assert_eq!(hear(&mut app, &[]), vec![UP], "first take, no stack while waiting");
+        answered(&mut app, 1);
+        assert!(hear(&mut app, &[]).is_empty(), "late grant");
         carry(&mut app, 1);
         assert_eq!(hear(&mut app, &[]), vec![UP], "the take");
         answered(&mut app, -1);
