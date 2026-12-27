@@ -577,6 +577,7 @@ struct Phase2dState {
     /// The rigs only this machine's own player bumps into, on the host and on a guest.
     local_rig_collision: rig_collision::Registry,
     native_view: Option<(u32, NativeRideView)>,
+    remote_steps: BTreeMap<HandleToken, fnv_codemod::phase2d::RemoteRideStep>,
     mesh: mesh_mounts::Seats,
     doors: doors::State,
     crash_limits: BTreeMap<HandleToken, (OwnerScope, fnv_codemod::phase2d::CrashTolerance)>,
@@ -1758,6 +1759,10 @@ impl Phase2dBridge {
         std::mem::take(&mut st.ride_views)
     }
 
+    pub(crate) fn set_remote_steps(&self, steps: BTreeMap<HandleToken, fnv_codemod::phase2d::RemoteRideStep>) {
+        self.lock().remote_steps = steps;
+    }
+
     pub(crate) fn set_ride_state(&self, mut ride: Option<fnv_codemod::phase2d::RideStateSnapshot>) {
         let mut st = self.lock();
         // PostUpdate closes the frame even when a portrait or camera override skipped placement.
@@ -1808,6 +1813,7 @@ impl Phase2dBridge {
             let next = guest.then(|| st.own_objects());
             let own = std::mem::replace(&mut st.own_at_join, next);
             st.coop_guest_mode = guest;
+            st.remote_steps.clear();
             st.surfaces.set_guest(guest);
             self.publish_activity(&st);
             st.mesh = default();
@@ -2732,6 +2738,24 @@ impl Phase2dHost for Phase2dBridge {
 
     fn use_state(&self, owner: &OwnerScope, token: HandleToken) -> fnv_codemod::phase2d::UseState {
         self.lock().read_use(owner, token)
+    }
+
+    fn remote_ride_step(&self, owner: &OwnerScope, token: HandleToken) -> Option<fnv_codemod::phase2d::RemoteRideStep> {
+        let st = self.lock();
+        if st.coop_guest_mode { return None; }
+        let step = st.remote_steps.get(&token)?;
+        st.mesh.live.values().any(|(o, m)| o == owner && m.token == token && m.generation == step.generation)
+            .then(|| step.clone())
+    }
+
+    fn remote_pedals(&self, owner: &OwnerScope, token: HandleToken) -> Option<(f32, f32, bool)> {
+        let st = self.lock();
+        if st.coop_guest_mode { return None; }
+        let v = st.vehicles.get(&token).filter(|v| !v.parked && &v.owner == owner)?;
+        let c = v.remote_controls?;
+        let driver = v.spec.seats.iter().zip(&v.seats)
+            .find(|(s, _)| s.role == fnv_codemod::phase2d::SeatRole::Driver)?.1.as_ref()?;
+        v.remote_riders.values().any(|id| id == driver).then_some((c.throttle, c.brake, c.handbrake))
     }
 
     fn ride_place(&self, owner: &OwnerScope, token: HandleToken) -> Option<fnv_codemod::phase2d::RidePlace> {
@@ -5647,6 +5671,26 @@ mod tests {
         assert_eq!(guest.power_limit(&own, copy), Ok(0.0));
         guest.set_coop_guest_mode(false);
         assert_eq!(guest.power_limit(&own, copy), Ok(1.0));
+    }
+
+    #[test]
+    fn pedals_require_a_bound_driver_on_the_host() {
+        let b = Phase2dBridge::new();
+        let own = owner("car");
+        b.apply_actions(&[Phase2dAction::Command {
+            owner: own.clone(), command: Phase2dCommand::DefineVehicle { spec: sample_spec(false) },
+        }]);
+        let t = spawn(&b, &own, 77);
+        b.engine_mount_actor(t, 0, 42).unwrap();
+        b.set_remote_driver_controls(t, VehicleControls { throttle: -0.5, brake: 0.25, handbrake: true, ..default() });
+        assert_eq!(b.remote_pedals(&own, t), None);
+        b.bind_remote_rider(t, 2, 42);
+        assert_eq!(b.remote_pedals(&owner("other"), t), None);
+        assert_eq!(b.remote_pedals(&own, t), Some((-0.5, 0.25, true)));
+        b.engine_dismount_actor(t, 42).unwrap();
+        assert_eq!(b.remote_pedals(&own, t), None);
+        b.set_coop_guest_mode(true);
+        assert_eq!(b.remote_pedals(&own, t), None);
     }
 
     #[test]

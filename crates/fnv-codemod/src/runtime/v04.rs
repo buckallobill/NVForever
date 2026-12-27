@@ -158,6 +158,37 @@ fn scope_error(err: ScopeError) -> types::Error {
 }
 
 impl Data {
+    pub(super) fn remote_drive_read(&self, bike: bool, on: Option<u32>, args: &[types::Value])
+        -> Result<types::Value, types::Error>
+    {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        if on.is_some() { return Err(invalid_arg("expected no calling reference")); }
+        if args.is_empty() { return Ok(types::Value::Number(1.)); }
+        let raw = match args {
+            [types::Value::Int(n)] if *n > 0 => *n as u64,
+            [types::Value::Number(n)] if (1.0..=9_007_199_254_740_991.0).contains(n) && n.fract() == 0.0 => *n as u64,
+            _ => return Err(invalid_arg("expected one positive handle token")),
+        };
+        let token = HandleToken::new(raw).ok_or_else(|| invalid_arg("invalid token"))?;
+        let kind = if bike { HandleKind::MeshInstance } else { HandleKind::Vehicle };
+        let owner = &self.scope.owner;
+        let host = {
+            let state = self.scope.state();
+            let entry = state.handles().get(owner, token, kind).map_err(|_| invalid_arg("wrong vehicle token"))?;
+            if bike && entry.resource.backend != 0 { return Err(invalid_arg("expected a root mesh")); }
+            state.phase2d().ok_or_else(|| invalid_arg("vehicle host unavailable"))?
+        };
+        if host.is_guest() { return Ok(types::Value::None); }
+        let value = if bike {
+            host.remote_ride_step(owner, token).map(|s| format!("{}|{}|{}|{}|{}|{}|{}|{}",
+                s.generation, u8::from(s.waiting), s.speed_kmh, s.gas, u8::from(s.airborne),
+                s.pitch, s.bank, s.power_key))
+        } else {
+            host.remote_pedals(owner, token).map(|(gas, brake, hand)| format!("{gas}|{brake}|{}", u8::from(hand)))
+        };
+        Ok(value.map_or(types::Value::None, types::Value::Text))
+    }
+
     fn v04_api(&self, interface: &str) -> Result<(), types::Error> {
         if self.api < crate::ApiVersion::V04 {
             return Err(denied(format!(

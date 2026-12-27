@@ -779,6 +779,24 @@ spin in the air, from 0 (the engine's own) to 1.5. At 1 a held stick turns the b
 Above 1 only flips turn faster: rolling and turning sideways stay at the engine's own fastest.
 How a landing is judged does not change with it.
 
+[design] Two optional gameplay reads use the existing script interface. Both require
+API 0.4, `script.functions`, `game.write` and `vehicles.control`. Probe each
+with `local ok, version = pcall(script.call, "GetRemotePedals")` and use it only
+when ok and version is 1. On older engines keep the prior input path. Pass no
+calling reference and one exact positive token from `mod_scope.token(handle)`.
+A foreign, stale or wrong-kind handle is an error. A guest or a missing sample
+returns nil. The host reads the latest simulation sample without consuming it.
+
+* `script.call("GetRemotePedals", nil, {token})` returns the text
+  `throttle|brake|handbrake` for a live car with a confirmed remote driver.
+  Throttle is signed, brake is a fraction and handbrake is 0 or 1. Includes timeout braking.
+* `script.call("GetRemoteRideStep", nil, {token})` takes a root mesh and returns
+  `generation|waiting|kmh|gas|airborne|pitch|bank|powerKey` while a friend drives.
+  The flags are 0 or 1. Discard motion history on generation change or a wait
+  for road collision. Speed is absolute, gas is 0 to 1, angles are radians.
+  The remaining text after the seventh separator is the ride power key, possibly
+  empty. A timed-out or held rider supplies zero gas.
+
 [design] `script.call("GetRideLandingSpeed")` reads how fast the bike the local player is on came
 down at its last touchdown, in game units per second: 0 while it is in the air, and the same value
 from the touchdown to the next take-off. Read it when `get_ride_state()` goes from `airborne` to not.

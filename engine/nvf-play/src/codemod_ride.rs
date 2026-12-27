@@ -892,6 +892,7 @@ impl WheelMode {
 #[derive(Default)]
 struct RemoteBike {
     generation: u32,
+    waiting_for_road: bool,
     actor: u32,
     /// Handle of this ride while the host's seat table confirms this live guest.
     pillion_token: Option<u64>,
@@ -2990,9 +2991,21 @@ fn sync_ride_state(
     if let Some(root) = ride.mounted_root() {
         record(root, FormId::PLAYER_REF.0, ride.driver_generation);
     }
+    let mut steps = std::collections::BTreeMap::new();
     for (&root, driver) in &ride.remote_bikes {
         record(root, driver.actor, driver.generation);
+        let Some(s) = ride.parked.get(&root) else { continue };
+        let Some(token) = tokens.get(root).ok().and_then(|t| fnv_codemod::owned_handles::HandleToken::new(t.0)) else { continue };
+        let held = driver.age > 0.4 || driver.stand.as_ref().is_some_and(Settle::lying);
+        steps.insert(token, fnv_codemod::phase2d::RemoteRideStep {
+            generation: driver.generation, waiting: driver.waiting_for_road,
+            speed_kmh: driver.speed.abs() / UNITS_PER_M * 3.6,
+            gas: if held { 0. } else { driver.controls.gas.clamp(0., 1.) },
+            airborne: s.airborne(), pitch: s.pitch, bank: driver.lean,
+            power_key: ride_power_key(root, &bridge, &tokens, &assets).unwrap_or_default(),
+        });
     }
+    bridge.set_remote_steps(steps);
     for (&root, &actor) in &ride.pillion {
         if let Some(generation) = ride.passenger_generation(root) {
             record(root, actor, generation);
@@ -4113,7 +4126,8 @@ fn step_parked(
                     }
                 }
             };
-            if road == [None; 2] {
+            r.waiting_for_road = road == [None; 2];
+            if r.waiting_for_road {
                 // The bike waits here for collision. Leave no kick to resume on the next road.
                 r.wobble = default();
                 if r.drawn.is_some_and(|(turn, _)| turn == tf.rotation) {
@@ -9879,6 +9893,10 @@ mod tests {
         let told = bridge.take_mount_events(&owner);
         assert!(told.iter().any(|e| e.mounted && e.mount.actor == 42), "{told:?}");
         let m = bridge.actor_ride(&owner, 42).unwrap();
+        let step = bridge.remote_ride_step(&owner, m.token).unwrap();
+        assert_eq!(step.generation, m.generation);
+        assert_eq!(step.speed_kmh, 0.);
+        assert!(!step.waiting);
         assert_eq!(world.resource::<RideToggle>().remote_generation(root), Some(m.generation));
         bridge.apply_actions(&[Phase2dAction::Command {
             owner: owner.clone(),
@@ -9888,6 +9906,7 @@ mod tests {
         // As the host's seats do then (`vehicle_passengers::release_mesh_passengers`).
         world.resource_mut::<RideToggle>().release_driver(root);
         bridge.confirm_mesh_exit(42, m.generation);
+        assert!(bridge.remote_ride_step(&owner, m.token).is_none());
         world.run_system_cached(sync_ride_state).unwrap();
         assert!(bridge.actor_ride(&owner, 42).is_none());
         let told = bridge.take_mount_events(&owner);

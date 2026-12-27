@@ -362,6 +362,19 @@ pub enum UseState {
     Refused,
 }
 
+/// Motion of a mesh driven on the host for another player.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RemoteRideStep {
+    pub generation: u32,
+    pub waiting: bool,
+    pub speed_kmh: f32,
+    pub gas: f32,
+    pub airborne: bool,
+    pub pitch: f32,
+    pub bank: f32,
+    pub power_key: String,
+}
+
 /// Where a held ride stands: ground point, heading (radians clockwise from north), seats.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RidePlace {
@@ -929,6 +942,8 @@ pub trait Phase2dHost: Send + Sync {
     }
     /// Reading a waiting press tells the engine the mod still has it.
     fn use_state(&self, _owner: &OwnerScope, _token: HandleToken) -> UseState { UseState::Idle }
+    fn remote_ride_step(&self, _owner: &OwnerScope, _token: HandleToken) -> Option<RemoteRideStep> { None }
+    fn remote_pedals(&self, _owner: &OwnerScope, _token: HandleToken) -> Option<(f32, f32, bool)> { None }
     fn ride_place(&self, _owner: &OwnerScope, _token: HandleToken) -> Option<RidePlace> { None }
     fn track_speeds(&self, _owner: &OwnerScope, _token: HandleToken) -> Result<[f32; 2], String> {
         Err("tracked vehicle unavailable".into())

@@ -49,6 +49,17 @@ impl Phase2dHost for RecordingPhase2dHost {
         Some(crate::phase2d::RidePlace { pos: [1.0, 2.0, 3.0], rot: [0.0, 0.6, 0.0, 0.8], heading: 0.5, seats: vec![[4.0; 3], [5.0; 3]] })
     }
 
+    fn remote_pedals(&self, _: &OwnerScope, _: HandleToken) -> Option<(f32, f32, bool)> {
+        Some((-0.5, 0.25, true))
+    }
+
+    fn remote_ride_step(&self, _: &OwnerScope, _: HandleToken) -> Option<crate::phase2d::RemoteRideStep> {
+        Some(crate::phase2d::RemoteRideStep {
+            generation: 7, waiting: false, speed_kmh: 36., gas: 0.5, airborne: true,
+            pitch: -0.25, bank: 0., power_key: "object:ride/a".into(),
+        })
+    }
+
     fn remote_seat(&self, _: &OwnerScope, _: HandleToken, peer: u8) -> Option<u8> {
         (peer == 7).then_some(1)
     }
@@ -411,8 +422,8 @@ scripts = ["main.luau"]
 authors = ["Test"]
 license = "MIT"
 description = "Crash tolerance binding"
-permissions = ["vfx.draw", "vehicles.control", "input.bind"]
-script-permissions = ["vfx.draw", "vehicles.control", "input.bind"]
+permissions = ["vfx.draw", "vehicles.control", "input.bind", "game.write", "script.functions"]
+script-permissions = ["vfx.draw", "vehicles.control", "input.bind", "game.write", "script.functions"]
 function-prefix = "RideLimits_"
 "#).unwrap();
     fs::write(root.join("main.luau"), r#"
@@ -521,6 +532,13 @@ function on_init()
     assert(vehicles.seat_player(bike, 2) == nil)
     local place = assert(vehicles.get_ride_place(bike))
     assert(place.pos.y == 2 and place.heading == 0.5 and #place.seats == 2 and place.seats[2].z == 5)
+    assert(script.call("GetRemoteRideStep") == 1 and script.call("GetRemotePedals") == 1)
+    local carToken, bikeToken = mod_scope.token(h), mod_scope.token(bike)
+    assert(script.call("GetRemotePedals", nil, {carToken}) == "-0.5|0.25|1")
+    assert(script.call("GetRemoteRideStep", nil, {bikeToken}) == "7|0|36|0.5|1|-0.25|0|object:ride/a")
+    assert(not pcall(script.call, "GetRemotePedals", nil, {bikeToken}))
+    assert(not pcall(script.call, "GetRemoteRideStep", nil, {carToken}))
+    assert(not pcall(script.call, "GetRemoteRideStep", nil, {0.5}))
     local rot = assert(vehicles.get_ride_rotation(bike))
     assert(math.abs(rot.y - 0.6) < 1e-6 and math.abs(rot.w - 0.8) < 1e-6 and rot.x == 0)
     assert(vehicles.set_ride_rise(bike, {wait=0.25, time=1}))
