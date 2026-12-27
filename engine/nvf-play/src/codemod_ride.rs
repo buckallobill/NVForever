@@ -1990,6 +1990,26 @@ impl RideToggle {
         }
     }
 
+    /// The console's `bike launch` for the bike another player drives, which this game moves:
+    /// the bike and how far to lift it clear of the ground. None: they drive none, or it is
+    /// still being stood up under them.
+    fn launch_remote(&mut self, actor: u32, speed: f32, up: f32) -> Option<(Entity, f32)> {
+        let (&root, bike) = self.remote_bikes.iter_mut().find(|(_, bike)| bike.actor == actor)?;
+        if bike.stand.as_ref().is_some_and(Settle::lying) {
+            return None;
+        }
+        let suspension = self.parked.get_mut(&root)?;
+        let lift = suspension.sag(0).max(suspension.sag(1)) + 2.0;
+        bike.speed = speed;
+        // The next step takes the heading it flies in from the bike.
+        bike.flight_yaw = None;
+        suspension.vz = up;
+        suspension.comp = [0.0; 2];
+        suspension.pitch_mode = PitchMode::Grounded;
+        suspension.peak_rel_pitch = 0.0;
+        Some((root, lift))
+    }
+
     pub fn remote_generation(&self, root: Entity) -> Option<u32> {
         self.remote_bikes.get(&root).map(|r| r.generation)
     }
@@ -8978,6 +8998,8 @@ const SEAT_REACH: f32 = pick::REACH + HALF[0];
 // [design] The console can reach a bike within five metres without aiming.
 const MOUNT_RANGE: f32 = 350.0;
 
+const LAUNCH_USAGE: &str = "bike launch <speed> <up> [player]";
+
 pub(crate) fn console_reply(world: &mut World, args: String) -> String {
     world
         .run_system_cached_with(bike_command, args)
@@ -8989,6 +9011,7 @@ fn bike_command(
     mut ride: ResMut<RideToggle>,
     bikes: Bikes,
     mut rider: Rider,
+    players: Option<Res<crate::codemod_p4b::Phase4bBridge>>,
 ) -> String {
     static ON: std::sync::Once = std::sync::Once::new();
     ON.call_once(|| info!("mod ride: console on"));
@@ -9050,12 +9073,11 @@ fn bike_command(
             "bike: dismounted".into()
         }
         ["launch", speed, up] => {
-            let usage = "bike launch <speed> <up>";
             let (Ok(speed), Ok(up)) = (speed.parse::<f32>(), up.parse::<f32>()) else {
-                return usage.into();
+                return LAUNCH_USAGE.into();
             };
             if !speed.is_finite() || !up.is_finite() || up <= 0.0 {
-                return usage.into();
+                return LAUNCH_USAGE.into();
             }
             let Some(m) = ride.mounted.as_mut() else {
                 return "bike: not mounted".into();
@@ -9084,7 +9106,27 @@ fn bike_command(
             });
             format!("bike: launched speed={speed:.1} u/s up={up:.1} u/s")
         }
-        ["launch", ..] => "bike launch <speed> <up>".into(),
+        // Test aid: another player's bike, on the host, by the player's number (1 for the first
+        // guest).
+        ["launch", speed, up, player] => {
+            let (Ok(speed), Ok(up), Ok(player)) = (speed.parse::<f32>(), up.parse::<f32>(), player.parse::<u8>()) else {
+                return LAUNCH_USAGE.into();
+            };
+            if !speed.is_finite() || !up.is_finite() || up <= 0.0 {
+                return LAUNCH_USAGE.into();
+            }
+            let actor = players.as_deref().and_then(|p| fnv_codemod::phase4b::Phase4bHost::player_actor(p, player));
+            let Some((root, lift)) = actor.and_then(|actor| ride.launch_remote(actor, speed, up)) else {
+                return format!("bike: player {player} drives no bike that this game moves");
+            };
+            rider.commands.queue(move |world: &mut World| {
+                if let Some(mut tf) = world.get_mut::<Transform>(root) {
+                    tf.translation.y += lift;
+                }
+            });
+            format!("bike: launched player {player} speed={speed:.1} u/s up={up:.1} u/s")
+        }
+        ["launch", ..] => LAUNCH_USAGE.into(),
         ["wheelie"] => {
             let Some(m) = ride.mounted.as_mut() else {
                 return "bike: not mounted".into();
@@ -13029,6 +13071,56 @@ mod tests {
         assert!((guest.drawn.unwrap().1 - yaw).abs() < 1e-5);
         assert!((guest.bank.angle - local.angle).abs() < 1e-5);
         assert!((guest.bank.velocity - local.velocity).abs() < 1e-5);
+    }
+
+    /// The console's launch takes a player's number and finds the bike that player drives.
+    #[test]
+    fn the_launch_console_line_names_a_player() {
+        let (mut app, root, _bridge) = guest_at_bars();
+        let world = app.world_mut();
+        let nobody = |n: u8| format!("bike: player {n} drives no bike that this game moves");
+        assert_eq!(console_reply(world, "launch 200 380 1".into()), nobody(1), "no players known");
+        let bridge = crate::codemod_p4b::Phase4bBridge::default();
+        bridge.set_players([(1, 42), (2, 43)].into(), default(), false);
+        world.insert_resource(bridge);
+        assert_eq!(console_reply(world, "launch 200 380 2".into()), nobody(2));
+        for bad in ["launch 200 380 friend", "launch 200 -1 1", "launch 200", "launch 200 380 1 1"] {
+            assert_eq!(console_reply(world, bad.into()), LAUNCH_USAGE, "{bad}");
+        }
+        let before = bike_game_pos(world, root);
+        let reply = console_reply(world, "launch 200 380 1".into());
+        assert!(reply.contains("launched player 1"), "{reply}");
+        world.flush();
+        assert!(bike_game_pos(world, root).z > before.z + 1.0, "clear of the ground");
+        let ride = world.resource::<RideToggle>();
+        assert_eq!((ride.remote_bikes[&root].speed, ride.parked[&root].vz), (200.0, 380.0));
+        assert!(ride.parked[&root].airborne() && ride.mounted.is_none());
+    }
+
+    /// Launched, the bike a friend drives flies on the host by the host's own steps.
+    #[test]
+    fn the_host_launches_the_bike_a_friend_drives() {
+        let floor = [(900, [0.0, 0.0, -5.0], [40000.0, 40000.0, 5.0])];
+        let (mut world, root) = bare_bike_world(&floor, Vec3::ZERO);
+        world.resource_mut::<RideToggle>().parked.insert(root, Suspension::default());
+        tick_riderless(&mut world);
+        assert!(world.resource_mut::<RideToggle>().launch_remote(42, 200.0, 380.0).is_none(), "nobody drives it");
+        assert!(world.resource_mut::<RideToggle>().reserve_driver(root, 42));
+        for _ in 0..60 {
+            guest_steers(&mut world, root, 0.0, true);
+        }
+        let ground = bike_game_pos(&world, root);
+        let (bike, lift) = world.resource_mut::<RideToggle>().launch_remote(42, 200.0, 380.0).unwrap();
+        assert_eq!(bike, root);
+        world.get_mut::<Transform>(root).unwrap().translation.y += lift;
+        let mut top = ground.z;
+        for _ in 0..30 {
+            guest_steers(&mut world, root, 0.0, false);
+            top = top.max(bike_game_pos(&world, root).z);
+        }
+        assert!(top > ground.z + 40.0, "{top} over {}", ground.z);
+        assert!(bike_game_pos(&world, root).x > ground.x + 50.0);
+        assert!(world.resource::<RideToggle>().mounted.is_none());
     }
 
     #[test]
