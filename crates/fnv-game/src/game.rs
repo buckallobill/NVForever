@@ -3059,6 +3059,11 @@ pub struct Game<'a> {
     /// quests, so this player talks only to trade, to play and to change chips at a casino's
     /// cashier ([`Game::guest_lines`]) and no script starts a conversation with it.
     pub coop_guest: bool,
+    /// This guest's host did not agree to casino weapon checks. Local dialogue must skip them too.
+    pub coop_skip_weapon_checks: bool,
+    /// Local multi-type checks that have yet to reach weapons. Restored holds
+    /// lack type history, so they keep the original check's protection.
+    pub(crate) coop_nonweapon_only: BTreeSet<FormId>,
     pub coop_no_friendly_fire: bool,
     /// The host's roster, for hit presentation on a guest.
     pub coop_hit_companions: std::collections::BTreeSet<FormId>,
@@ -3239,12 +3244,15 @@ pub struct Game<'a> {
     /// given back). Taken by the engine each frame.
     pub coop_checkpoints: Vec<(FormId, i32, Option<FormId>, bool)>,
     /// The host's: the containers a checkpoint put the player's items in, until they are
-    /// given back.
+    /// given back. Not kept in a save: a loaded one's is read from the container
+    /// (`Game::coop_host_checked`).
     pub coop_checkpoint_holds: BTreeSet<FormId>,
     /// A guest's: what each checkpoint holds of this player's, by container, until the
     /// host gets its own back (design: guests kept their guns in the
     /// casinos).
     pub coop_checked: BTreeMap<FormId, Vec<(FormId, i32, fnv_sim::inventory::Extra)>>,
+    /// Already checked out, but the inventory rejected these stacks. Retry on load.
+    pub(crate) coop_pending_returns: Vec<(FormId, i32, fnv_sim::inventory::Extra)>,
     /// A co-op guest's: the references whose object script its own dialogue line set
     /// going (a doctor's, `crate::coop_services`), with the seconds left that it runs
     /// here, as a world reference's script otherwise does not on a guest.
@@ -4101,6 +4109,9 @@ pub struct GameSnapshot {
     /// items back at the way out [design]. Absent in older saves.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub coop_checked: BTreeMap<FormId, Vec<(FormId, i32, fnv_sim::inventory::Extra)>>,
+    /// Personal items still owed after checkout, independent of any new hold.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coop_pending_returns: Vec<(FormId, i32, fnv_sim::inventory::Extra)>,
     /// A co-op host's presence record (`crate::coop_joint::SessionPresence`); absent in
     /// a solo save and older saves.
     #[serde(default, skip_serializing_if = "crate::coop_joint::SessionPresence::is_empty")]
@@ -5071,6 +5082,8 @@ impl<'a> Game<'a> {
             coop_trigger_run: None,
             guest_quest_pass: false,
             coop_guest: false,
+            coop_skip_weapon_checks: false,
+            coop_nonweapon_only: BTreeSet::new(),
             coop_no_friendly_fire: false,
             coop_hit_companions: Default::default(),
             coop_disarms: BTreeSet::new(),
@@ -5104,6 +5117,7 @@ impl<'a> Game<'a> {
             coop_checkpoints: Vec::new(),
             coop_checkpoint_holds: BTreeSet::new(),
             coop_checked: BTreeMap::new(),
+            coop_pending_returns: Vec::new(),
             coop_joint_guests: BTreeMap::new(),
             coop_joint_away: false,
             coop_joint_out: Vec::new(),
@@ -12553,6 +12567,7 @@ impl<'a> Game<'a> {
             jip10: self.jip10_saved(),
             script_worn: self.script_worn.clone(),
             coop_checked: self.coop_checked.clone(),
+            coop_pending_returns: self.coop_pending_returns.clone(),
             coop_presence: self.coop_presence.clone(),
             coop_places: self.coop_places.clone(),
             coop_party: self.coop_party.clone(),
@@ -12652,7 +12667,7 @@ impl<'a> Game<'a> {
         g.reconcile_live_explosives();
         g.said = SaidLines::from_pairs(s.said.clone());
         g.script_worn = s.script_worn.clone();
-        g.coop_checked = s.coop_checked.clone();
+        g.coop_restore_checkpoints(s);
         g.coop_presence = s.coop_presence.clone();
         g.coop_places = s.coop_places.clone();
         g.coop_party = s.coop_party.clone();
