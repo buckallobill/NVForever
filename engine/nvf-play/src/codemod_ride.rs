@@ -2769,6 +2769,7 @@ impl Plugin for CodemodRidePlugin {
                     (step_parked, step_downed, knock_off.run_if(resource_exists::<PlayerControl>), drive, sync_chassis)
                         .chain()
                         .run_if(enabled),
+                    tell_combat,
                     keep_step_pose,
                 )
                     .chain()
@@ -6815,6 +6816,14 @@ fn knock_mounted(ride: &mut RideToggle, rider: &mut Rider, knock: RideKnock) -> 
     true
 }
 
+/// Tells combat whether the player drives a bike ([`crate::combat::HitFeedback::on_bike`]), with the ride
+/// switched off too.
+fn tell_combat(ride: Res<RideToggle>, feedback: Option<ResMut<crate::combat::HitFeedback>>) {
+    if let Some(mut feedback) = feedback.filter(|f| f.on_bike != ride.is_mounted()) {
+        feedback.on_bike = ride.is_mounted();
+    }
+}
+
 /// The hits combat queued for the ride: the first that throws a mounted rider off does.
 fn knock_off(
     tokens: Query<&crate::vehicle_custom::VehicleHandleToken>,
@@ -9796,6 +9805,29 @@ mod tests {
         let downed = ride.downed.get(&root).expect("bike downed");
         assert_eq!(downed.target_lean.signum(), -1.0, "tips away from the hit");
         assert!(app.world().resource::<crate::combat::HitFeedback>().ride_knocks.is_empty());
+    }
+
+    /// A blast right under the rider, as strong as a frag grenade's: combat is told to leave the fall to
+    /// the bike, which throws the rider well clear of it and not straight up.
+    #[test]
+    fn a_blast_leaves_the_rider_to_the_bikes_own_throw() {
+        let (mut app, root) = aimed_owner_bike();
+        app.init_resource::<crate::combat::HitFeedback>();
+        let on_bike = |app: &mut App| {
+            app.world_mut().run_system_cached(tell_combat).unwrap();
+            app.world().resource::<crate::combat::HitFeedback>().on_bike
+        };
+        assert!(!on_bike(&mut app));
+        assert_eq!(console_reply(app.world_mut(), "mount".into()), "bike: mounted");
+        assert!(on_bike(&mut app));
+        let blast = RideKnock { dir: [0.0, 0.0, 1.0], ..console_knock(true, 0.0, 80.0, 375.0) };
+        app.world_mut().resource_mut::<crate::combat::HitFeedback>().ride_knocks.push(blast);
+        let _ = app.world_mut().run_system_cached(knock_off);
+        assert!(app.world().resource::<RideToggle>().downed.contains_key(&root));
+        assert!(!on_bike(&mut app));
+
+        let thrown = knock_throw(Vec3::ZERO, Vec3::Z * 60.0, Vec3::ZERO, Vec3::ZERO, Vec3::X, &blast).throw_vel;
+        assert!(thrown.x > thrown.z && thrown.z > 100.0, "{thrown}");
     }
 
     fn owner_drive_scene() -> (App, Entity) {

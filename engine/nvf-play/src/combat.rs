@@ -1229,6 +1229,9 @@ pub struct HitFeedback {
     /// Melee blows and blasts on the player that may throw them off the bike
     /// (`crate::codemod_ride::knock_off`), at most `RIDE_KNOCKS_KEPT`.
     pub ride_knocks: Vec<crate::codemod_ride::RideKnock>,
+    /// The player drives a bike: a blast throws them off it by a [`Self::ride_knocks`], and does not
+    /// lay them down itself. Laid down first, they dropped where they sat and the throw came too late.
+    pub on_bike: bool,
     /// Actors a blast killed this frame and the velocity it throws their bodies with
     /// ([`blast_throw`]), with Experimental ragdolls on; nvforever `deaths.rs` empties it.
     pub blown: HashMap<u32, V3>,
@@ -9285,10 +9288,10 @@ fn fly(
                 // The rules lay it down (unconscious.md §5); refused for actors flagged
                 // No Knockdowns and for the player seated or talking.
                 let shove = [b.push[0] * BLAST_KNOCKDOWN_SPEED, b.push[1] * BLAST_KNOCKDOWN_SPEED, b.push[2].max(0.0) * BLAST_KNOCKDOWN_SPEED + BLAST_KNOCKDOWN_SPEED * fnv_game::unconscious::PUSH_LIFT];
-                let down = rolled && script.as_deref_mut().and_then(|s| s.rt.as_mut()).is_some_and(|rt| rt.game.knock_down(target, info.attacker, shove));
+                let on_bike = target == FormId::PLAYER_REF && feedback.on_bike;
+                let down = rolled && !on_bike && script.as_deref_mut().and_then(|s| s.rt.as_mut()).is_some_and(|rt| rt.game.knock_down(target, info.attacker, shove));
                 // A blast that would lay the player down throws them off the bike, and a
-                // tuned ride judges any that could (`crate::codemod_ride`; the rules refuse
-                // the knockdown while seated).
+                // tuned ride judges any that could (`crate::codemod_ride`).
                 if target == FormId::PLAYER_REF && chance > 0.0 && !r.died && script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.codemods.is_some()) {
                     queue_ride_knock(
                         &mut feedback,
@@ -9314,7 +9317,7 @@ fn fly(
                     r.dealt,
                     r.health,
                     r.max_health,
-                    if down { ", knocked down" } else if rolled { ", knockdown refused (No Knockdowns, or the player seated or talking)" } else { "" }
+                    if down { ", knocked down" } else if on_bike && chance > 0.0 { ", on a bike: thrown off it if it is enough for that" } else if rolled { ", knockdown refused (No Knockdowns, or the player seated or talking)" } else { "" }
                 );
             }
             if let Some(h) = hit {

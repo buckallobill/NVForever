@@ -820,6 +820,8 @@ struct Down {
     /// The player's feet as they were thrown from a ride: where they get up if the body
     /// ends up in the air. `None` for any other knockdown.
     fell_from_ride: Option<[f32; 3]>,
+    /// The physics body of what threw them: they do not get up standing on it.
+    ridden: Option<u32>,
     /// The view was first person when the player fell.
     was_first: bool,
     /// The view was from outside when the player fell: the third-person view comes back
@@ -1014,20 +1016,39 @@ fn has_room(p: &mut PhysState, feet: [f32; 3]) -> bool {
     !matches!(p.world.character_spot(c, feet), Err(fnv_phys::SpotRefused::NoRoom))
 }
 
+/// Whether somebody with their feet at `feet` would stand on `ridden`, or with a foot on it.
+fn stands_on(p: &mut PhysState, feet: [f32; 3], ridden: Option<u32>) -> bool {
+    const FOOT: f32 = 15.0;
+    ridden.is_some_and(|id| {
+        [[0.0, 0.0], [FOOT, 0.0], [-FOOT, 0.0], [0.0, FOOT], [0.0, -FOOT]].into_iter().any(|[x, y]| {
+            p.ground_below([feet[0] + x, feet[1] + y, feet[2]], 60.0, 60.0)
+                .is_some_and(|h| matches!(h.owner, fnv_phys::Owner::Ref { form_id, .. } if form_id == id))
+        })
+    })
+}
+
 /// The player, just put down under the body, moved to where there is room to stand if
-/// what the body lies in leaves none (a truck's grille, a wall). How far, along the ground.
-fn stand_clear(p: &mut PhysState, player: &mut Player, from: Option<[f32; 3]>) -> Option<Vec2> {
+/// what the body lies in leaves none (a truck's grille, a wall), and off the bike or car
+/// that threw them (`ridden`). How far, along the ground.
+fn stand_clear(p: &mut PhysState, player: &mut Player, from: Option<[f32; 3]>, ridden: Option<u32>) -> Option<Vec2> {
     let feet = player.feet;
-    if has_room(p, feet) {
+    let on_it = stands_on(p, feet, ridden);
+    if !on_it && has_room(p, feet) {
         return None;
     }
+    // Back the way they came is over the thing itself: all round then.
+    let from = from.filter(|_| !on_it);
     let chest = |at: [f32; 3]| Vec3::new(at[0], at[1], at[2] + 40.0);
     for at in up_spots(feet, from) {
         let Ok(spot) = p.world.character_spot(p.player.as_ref()?, at) else { continue };
+        if stands_on(p, spot, ridden) {
+            continue;
+        }
         // Not thrown, so no side is known to be this one: never through a wall.
         if from.is_none() {
             let to = chest(spot) - chest(feet);
-            let filter = fnv_phys::Filter { no_actors: true, ..Default::default() };
+            let exclude = ridden.map(fnv_phys::Key::Ref).into_iter().collect();
+            let filter = fnv_phys::Filter { no_actors: true, exclude, ..Default::default() };
             if p.world.queries().ray(chest(feet).to_array(), to.to_array(), to.length(), &filter).is_some() {
                 continue;
             }
@@ -1202,6 +1223,7 @@ pub(crate) fn watch(
         control.knockdown_cam = modded && outside_view;
         kd.down = Some(Down {
             fell_from_ride: crash.is_some().then_some(player.feet),
+            ridden: crash.and_then(|cr| cr.chassis),
             was_first: was_first && body.is_some(),
             outside: !was_first,
             outside_view,
@@ -1311,7 +1333,7 @@ pub(crate) fn watch(
                         p.place_player(pelvis, 60.0, 1000.0);
                         player.feet = p.player.as_ref().map_or(pelvis, |c| c.feet);
                         // The body is laid over the clear spot, not back into what it lay in.
-                        let shift_by = d.modded.then(|| stand_clear(p, &mut player, d.fell_from_ride)).flatten();
+                        let shift_by = d.modded.then(|| stand_clear(p, &mut player, d.fell_from_ride, d.ridden)).flatten();
                         if let Some(by) = shift_by {
                             let shift = |a: [f32; 3]| [a[0] + by.x, a[1] + by.y, a[2]];
                             lay = lay.map(|(a, b)| (shift(a), shift(b)));
@@ -2020,6 +2042,7 @@ mod tests {
             down: Some(Down {
                 view: None,
                 fell_from_ride: None,
+                ridden: None,
                 was_first: true,
                 outside: false,
                 outside_view,
@@ -2282,6 +2305,28 @@ mod tests {
         assert!(spots.iter().all(|s| s[1] < feet[1] && s[2] == feet[2]));
         let all = up_spots(feet, None);
         assert!(all.iter().any(|s| s[1] > feet[1] + 30.0) && all.iter().any(|s| s[1] < feet[1] - 30.0));
+    }
+
+    /// A rider whose body came to lie on the fallen bike gets up on the ground beside it.
+    #[test]
+    fn a_thrown_rider_does_not_get_up_on_the_bike() {
+        const BIKE: u32 = 501;
+        let mut p = PhysState::default();
+        assert!(p.world.add_static_box(500, [0.0, 0.0, -5.0], [500.0, 500.0, 5.0]));
+        assert!(p.world.add_static_box(BIKE, [0.0, 0.0, 15.0], [70.0, 25.0, 15.0]));
+        p.world.update_queries();
+        let mut player = Player { feet: [0.0; 3], heading: 0.0, pitch: 0.0, eye_height: 100.0, body_eye: None, body_view: None, placed: None };
+        let mut put = |p: &mut PhysState, at: [f32; 3]| {
+            p.place_player(at, 60.0, 1000.0);
+            player.feet = p.player.as_ref().unwrap().feet;
+            assert!(stands_on(p, player.feet, Some(BIKE)) == (at[1] == 0.0), "{at:?}");
+            let moved = stand_clear(p, &mut player, Some([0.0, 0.0, 0.0]), Some(BIKE));
+            (player.feet, moved)
+        };
+        let (feet, moved) = put(&mut p, [10.0, 0.0, 40.0]);
+        assert!(moved.is_some() && feet[2] < 10.0 && (feet[0].abs() > 70.0 || feet[1].abs() > 25.0), "{feet:?}");
+        let (feet, moved) = put(&mut p, [10.0, 200.0, 40.0]);
+        assert!(moved.is_none() && feet[1] == 200.0, "{feet:?}");
     }
 
     /// General knockdown (solo, co-op duel loser, bike crash): visibility stays outside
