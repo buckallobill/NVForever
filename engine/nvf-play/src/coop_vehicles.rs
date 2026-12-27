@@ -1114,9 +1114,8 @@ impl CoopVehicles {
 
     /// A guest's save is taken now: what it holds for the host goes back to its character.
     pub(crate) fn before_save(&mut self, sim: &mut crate::sim::SimState) {
-        if self.view.as_ref().is_some_and(|v| v.journal_key.is_some()) {
-            reconcile_view(self, sim, None);
-        }
+        // The menu may have moved units since the last tick on either protocol.
+        reconcile_view(self, sim, None);
         self.journal.sweep(&mut self.guest, sim, true);
         let back = self.guest.refund_deposits(&mut PlayerInventory(sim));
         if back > 0 {
@@ -1487,9 +1486,8 @@ fn leave_guest(
     state: &State<crate::PlayState>,
     next: &mut NextState<crate::PlayState>,
 ) {
-    if share.view.as_ref().is_some_and(|v| v.journal_key.is_some()) {
-        reconcile_view(share, sim, None);
-    }
+    // Account for the final edit before discarding the transient view.
+    reconcile_view(share, sim, None);
     share.journal.sweep(&mut share.guest, sim, true);
     let back = share.guest.link_lost(&mut PlayerInventory(sim));
     if back > 0 {
@@ -2518,6 +2516,42 @@ mod tests {
         h.open(&mut again, 1, NET);
         assert_eq!(h.take(&mut again, 1, NET, 5, STIMPAK, 1), 1);
         assert_eq!(h.take(&mut again, 1, NET, 5, STIMPAK, 1), 0);
+    }
+
+    #[test]
+    fn a_legacy_menu_edit_on_the_last_frame_is_reconciled_once() {
+        use fnv_sim::forms::{BaseData, BaseForm};
+        for leave in [false, true] {
+            let mut sim = crate::sim::SimState::over_placed([]);
+            sim.forms.upsert_runtime_base(BaseForm {
+                id: FormId::PLAYER_BASE, sig: *b"CONT", edid: None, name: None,
+                script: None, prompt: None, voice_filter: false,
+                data: BaseData::Container(fnv_sim::forms::Container { respawns: false, entries: Vec::new() }),
+            });
+            let container = place_view(&mut sim, 0x1234, "Truck", [0.; 3]).unwrap();
+            let (take, put) = (FormId(0x2001), FormId(0x2002));
+            sim.forms.upsert_runtime_base(crate::sim::test_world::item_base(take.0));
+            sim.forms.upsert_runtime_base(crate::sim::test_world::item_base(put.0));
+            sim.world.add_item(FormId::PLAYER_REF, take, 1).unwrap();
+            sim.world.add_item(container, put, 2).unwrap();
+            let mut share = CoopVehicles {
+                view: Some(View {
+                    net: NET, journal_key: None, container,
+                    baseline: Stacks::from([((take.0, Worn::PLAIN), 1)]),
+                    uneven: Vec::new(), shown: true, age: 0.,
+                }), ..default()
+            };
+            if leave {
+                leave_guest(&mut share, &mut sim, None, &State::new(crate::PlayState::Playing), &mut NextState::default());
+                assert!(share.view.is_none());
+            } else {
+                share.before_save(&mut sim);
+                share.before_save(&mut sim);
+            }
+            assert_eq!(sim.world.item_count(FormId::PLAYER_REF, take).unwrap(), 0);
+            assert_eq!(sim.world.item_count(FormId::PLAYER_REF, put).unwrap(), 2);
+            assert_eq!(share.guest.waiting(), usize::from(!leave));
+        }
     }
 
     #[test]
