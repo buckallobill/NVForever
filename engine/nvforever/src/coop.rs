@@ -3232,7 +3232,9 @@ fn take_events(
                 }
                 coop.state_logged.remove(&id);
                 coop.checks.forget(id);
-                coop.repl.loot.stream_restarted(id);
+                if is_host {
+                    coop.repl.restart_loot(id);
+                }
                 coop.progress.checks.left(id);
                 if id == 0 {
                     coop.host = None;

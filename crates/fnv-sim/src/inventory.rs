@@ -410,6 +410,29 @@ impl Inventory {
         out
     }
 
+    /// [design] Undo a transfer without substituting another group's weapon.
+    /// Prefer unworn copies, as for a normal take. Never take a planted unit.
+    pub fn remove_matching(&mut self, item: FormId, n: i32, extra: Extra) -> i32 {
+        let Some(s) = self.items.get_mut(&item) else { return 0 };
+        let mut left = n.max(0);
+        for equipped in [false, true] {
+            let wanted = Extra { equipped, live: false, ..extra };
+            for (e, count) in &mut s.groups {
+                if *e == wanted {
+                    let take = left.min(*count);
+                    *count -= take;
+                    left -= take;
+                }
+            }
+        }
+        s.groups.retain(|g| g.1 > 0);
+        if s.groups.is_empty() {
+            self.items.remove(&item);
+        }
+        self.sync_equipped(item);
+        n.max(0) - left
+    }
+
     /// Remove up to `n` of `item`, the units most like `like` first; returns the groups
     /// removed. First those that are `like` itself (worn or not, whatever rounds a stowed
     /// weapon holds), then those with its mods and owner (its condition changed in use),
@@ -813,6 +836,21 @@ pub fn unequipped(groups: Vec<(Extra, i32)>) -> Vec<(Extra, i32)> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn matching_removal_leaves_live_and_worn_copies_until_needed() {
+        let mut inv = Inventory::new();
+        let item = FormId(42);
+        let extra = Extra { magazine: Some(4), ..Default::default() };
+        inv.add_extra(item, 1, Extra { equipped: true, ..extra });
+        inv.add_extra(item, 1, Extra { live: true, ..extra });
+        inv.add_extra(item, 1, extra);
+        assert_eq!(inv.remove_matching(item, 1, extra), 1);
+        assert!(inv.is_equipped(item));
+        assert_eq!(inv.remove_matching(item, 2, extra), 1);
+        assert!(!inv.is_equipped(item));
+        assert_eq!(inv.live_count(item), 1);
+    }
 
     /// #9521: the units like the one named go first, then those with its mods, worn last
     /// among equals.

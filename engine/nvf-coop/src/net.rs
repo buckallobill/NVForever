@@ -1063,6 +1063,7 @@ struct Peer {
     name: String,
     /// The host's reliable stream with this guest, and its number (host only).
     rel: Reliable,
+    loot: crate::loot::Backlog,
     epoch: u16,
     /// The ids of a guest's newest hits, at most [`HITS_KEPT`] (host only).
     hits: VecDeque<u16>,
@@ -1075,7 +1076,7 @@ struct Peer {
 
 impl Peer {
     fn new(id: u8, now: Instant) -> Self {
-        Self { agreed: None, id, addr: None, token: 0, last_heard: now, last_seq: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default(), block_hits: 0 }
+        Self { agreed: None, id, addr: None, token: 0, last_heard: now, last_seq: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), loot: Default::default(), epoch: 0, hits: VecDeque::new(), copies: Copies::default(), block_hits: 0 }
     }
 
     /// Keep `look`; whether it is new.
@@ -1545,6 +1546,17 @@ impl Session {
         } else {
             !spawn && self.rel.push(item)
         }
+    }
+
+    fn ask_loot(&mut self, batch: &[crate::loot::Loot]) -> bool {
+        if self.host_epoch.is_none()
+            || !matches!(self.role, Role::Guest { host_lost: false, gone: false, .. })
+            || self.events.iter().any(|e| matches!(e, Event::RelReset { id: 0 }))
+            || batch.len() > crate::rel::MAX_UNACKED - self.rel.pending()
+        {
+            return false;
+        }
+        batch.iter().all(|l| self.rel.push(crate::loot::pack_loot(l)))
     }
 
     fn radio_sync(&self) -> bool {
@@ -2097,6 +2109,7 @@ impl Session {
             let mut out = Vec::new();
             for p in self.peers.iter_mut() {
                 if let Some(addr) = p.addr.filter(|_| !p.lost) {
+                    p.loot.retry(&mut p.rel);
                     for frame in p.rel.frames(now, REL_PACKETS) {
                         out.push((Msg::Rel { epoch: p.epoch, frame }, addr));
                     }
@@ -2404,10 +2417,15 @@ impl Session {
                 return;
             }
         }
-        // A reliable item is never dropped: frames are not taken while the events are full.
+        // Reliable frames stop at the bound. Keep a reset or departure
+        // behind already accepted items, coalescing repeats while full.
         if self.events.len() >= EVENTS_MAX && !matches!(e, Event::Reliable { .. }) {
-            self.events_dropped += 1;
-            return;
+            if matches!(e, Event::RelReset { .. } | Event::Left(_)) {
+                self.events.retain(|old| *old != e);
+            } else {
+                self.events_dropped += 1;
+                return;
+            }
         }
         self.events.push(e);
     }
@@ -2498,6 +2516,7 @@ impl Session {
                     // again, or lost what was on the way).
                     p.epoch = p.epoch.wrapping_add(1);
                     p.rel = Reliable::new();
+                    p.loot = Default::default();
                     // Its newest hits' ids are kept, so a late copy is not taken twice: a
                     // game started again numbers from a new random start, not likely
                     // among them [design].
@@ -2629,6 +2648,13 @@ impl Session {
                 }
                 p.last_heard = now;
                 let id = p.id;
+                // [design] Back pressure before consuming any more asks. Take the
+                // ack even on a mixed frame so the reply queue can drain.
+                if p.loot.blocked() && frame.items.iter().any(|i| i.first() == Some(&crate::repl::kind::LOOT)) {
+                    p.rel.acked(frame.ack);
+                    p.loot.retry(&mut p.rel);
+                    return;
+                }
                 for item in p.rel.receive_at(frame, now) {
                     if crate::action::is_audio(&item) && !self.supports(from, features::RADIO_SYNC) {
                         continue;
@@ -2638,12 +2664,25 @@ impl Session {
                         Verdict::Accept => self.push_event(Event::Reliable { id, item }),
                         // A thrown mine dropped here (no state yet, too far, too fast) is the
                         // guest's mine lost: the game side is told which, to give it back.
-                        Verdict::Drop(reason) if reason != Reason::Bounds => {
-                            if let Some(crate::repl::Trap::Lay { proj, .. }) = crate::repl::unpack_trap(&item) {
+                        Verdict::Drop(reason) => {
+                            if let Some(crate::repl::Trap::Lay { proj, .. }) = crate::repl::unpack_trap(&item).filter(|_| reason != Reason::Bounds) {
                                 self.push_event(Event::Reliable { id, item: crate::repl::pack_trap(&crate::repl::Trap::Returned { item: proj }) });
+                            } else {
+                                // [design] The stream has consumed this item. Keep a denial
+                                // in its place, behind earlier requests from this guest.
+                                use crate::loot::{Loot, pack_loot, unpack_loot};
+                                let denied = match unpack_loot(&item) {
+                                    Some(Loot::Open { reference }) => Loot::Refused { reference },
+                                    Some(Loot::Close { reference }) => Loot::Close { reference },
+                                    Some(Loot::Request { reference, moves }) => Loot::Result {
+                                        reference,
+                                        moves: moves.into_iter().map(|(base, n)| (base, n, 0)).collect(),
+                                    },
+                                    _ => continue,
+                                };
+                                self.push_event(Event::Reliable { id, item: pack_loot(&denied) });
                             }
                         }
-                        Verdict::Drop(_) => {}
                     }
                 }
             }
@@ -3572,6 +3611,24 @@ impl Link {
     #[must_use = "a full stream refuses the item"]
     pub fn send_reliable(&self, to: Option<u8>, item: Vec<u8>) -> bool {
         self.with(|s| s.send_reliable(to, item))
+    }
+
+    /// [design] Submit a whole guest edit under one lock. A full queue or a
+    /// reset the game has yet to see leaves every part unsent.
+    pub fn ask_loot(&self, batch: &[crate::loot::Loot]) -> bool {
+        self.with(|s| s.ask_loot(batch))
+    }
+
+    /// Host replies stay with this guest's reliable stream, even under pressure.
+    pub fn answer_loot(&self, id: u8, msg: crate::loot::Loot) {
+        self.with(|s| {
+            if s.events.iter().any(|e| matches!(e, Event::RelReset { id: peer } | Event::Left(peer) if *peer == id)) {
+                return;
+            }
+            if let Some(p) = s.peers.iter_mut().find(|p| p.id == id) {
+                p.loot.send(&mut p.rel, msg);
+            }
+        });
     }
 
     /// [`Session::send_codemod_unreliable`].
@@ -6054,6 +6111,86 @@ mod tests {
         b.tick(clock);
         let at_b = b.take_events();
         assert!(!at_b.iter().any(|e| matches!(e, Event::State { state, .. } if state.feet[0] > 1000.0)), "{at_b:?}");
+    }
+
+    #[test]
+    fn a_full_event_queue_keeps_the_last_stream_boundary() {
+        let (h, _) = pair(addr(1), addr(2));
+        let mut host = Session::host_on(Box::new(h), Box::new(secret()));
+        for _ in 0..EVENTS_MAX {
+            host.push_event(Event::Reliable { id: 1, item: vec![1] });
+        }
+        for _ in 0..8 {
+            host.push_event(Event::RelReset { id: 1 });
+        }
+        assert_eq!(host.events.len(), EVENTS_MAX + 1);
+        assert_eq!(host.events.last(), Some(&Event::RelReset { id: 1 }));
+    }
+
+    #[test]
+    fn a_guest_loot_batch_is_queued_whole_or_not_at_all() {
+        use crate::loot::Loot;
+        let (_, g) = pair(addr(1), addr(2));
+        let mut guest = Session::join_on(Box::new(g), Box::new(secret()), &[addr(1)], 0, "", 1);
+        let batch = [Loot::Open { reference: 1 }, Loot::Request { reference: 1, moves: vec![(2, 3)] }];
+        assert!(!guest.ask_loot(&batch));
+        guest.host_epoch = Some(1);
+        guest.push_event(Event::RelReset { id: 0 });
+        assert!(!guest.ask_loot(&batch));
+        guest.take_events();
+        for _ in 1..crate::rel::MAX_UNACKED {
+            assert!(guest.rel.push(vec![1]));
+        }
+        assert!(!guest.ask_loot(&batch));
+        assert_eq!(guest.rel.pending(), crate::rel::MAX_UNACKED - 1);
+        guest.rel.acked(1);
+        assert!(guest.ask_loot(&batch));
+        assert_eq!(guest.rel.pending(), crate::rel::MAX_UNACKED);
+    }
+
+    #[test]
+    fn limited_loot_yields_ordered_denials() {
+        use crate::loot::{Loot, pack_loot, unpack_loot};
+        let (h, g) = pair(addr(1), addr(2));
+        let mut host = Session::host_on(Box::new(h), Box::new(secret()));
+        crate::world::add_world_rules(&mut |k, r| host.add_rule(k, r));
+        host.set_rate(Kind::Item(crate::repl::kind::LOOT), Rate { burst: 4.0, per_sec: 0.0 });
+        let mut a = Session::join_on(Box::new(g), Box::new(secret()), &[addr(1)], 0, "", 1);
+        let mut clock = Instant::now();
+        let step = Duration::from_millis(10);
+        run(&mut [&mut host, &mut a], &mut clock, step, |seen| welcomed(&seen[1]));
+        assert!(host.send_reliable(Some(1), vec![1]));
+        run(&mut [&mut host, &mut a], &mut clock, step, |seen| seen[1].iter().any(|e| matches!(e, Event::Reliable { .. })));
+        let reference = 42;
+        for msg in [
+            Loot::Open { reference },
+            Loot::Request { reference: 0, moves: vec![(15, -1)] },
+            Loot::Open { reference: 0 },
+            Loot::Result { reference, moves: vec![(15, 1, 0)] },
+            Loot::Request { reference, moves: vec![(15, 1), (16, -2)] },
+            Loot::Close { reference },
+            Loot::Open { reference },
+            Loot::Result { reference, moves: vec![(15, 1, 1)] },
+        ] {
+            assert!(a.send_reliable(None, pack_loot(&msg)));
+        }
+        // A different kind marks the end even on a host that silently drops loot.
+        assert!(a.send_reliable(None, vec![6, 7]));
+        let seen = run(&mut [&mut host, &mut a], &mut clock, step, |seen| {
+            seen[0].iter().any(|e| matches!(e, Event::Reliable { item, .. } if item == &[6, 7]))
+        });
+        let got: Vec<_> = seen[0].iter().filter_map(|e| match e {
+            Event::Reliable { id: 1, item } => unpack_loot(item),
+            _ => None,
+        }).collect();
+        assert_eq!(got, [
+            Loot::Open { reference },
+            Loot::Result { reference: 0, moves: vec![(15, -1, 0)] },
+            Loot::Refused { reference: 0 },
+            Loot::Result { reference, moves: vec![(15, 1, 0), (16, -2, 0)] },
+            Loot::Close { reference },
+            Loot::Refused { reference },
+        ]);
     }
 
     /// A rule a layer above adds runs on each reliable item by its kind (its first byte),
