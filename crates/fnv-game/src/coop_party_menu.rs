@@ -53,7 +53,7 @@ use std::collections::BTreeMap;
 
 /// `GetButtonPressed`'s opcode (`crate::functions`): an object whose script calls it reads
 /// the player's button.
-const GET_BUTTON_PRESSED: u16 = 0x101F;
+pub(crate) const GET_BUTTON_PRESSED: u16 = 0x101F;
 /// SetStage, StartQuest, StopQuest, SetObjectiveDisplayed, SetObjectiveCompleted,
 /// CompleteQuest, CompleteAllObjectives, ResetQuest (`crate::functions`): what changes the
 /// quest they name.

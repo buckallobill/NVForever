@@ -347,11 +347,12 @@ fn a_scripts_activate_player_on_a_story_npc_is_not_held() {
     // By hand: no scripted talk is noted, and the talk waits.
     g.activate(FormId::PLAYER_REF, cashier, fnv_game::game::ActMode::Hand).unwrap();
     assert!(g.script_talks.is_empty(), "the player's hand is not a script's");
-    assert!(g.start_dialogue(cashier, None).is_err());
+    assert!(g.start_activated_dialogue(cashier).is_err());
     // A script's Activate with the player: noted, and its conversation opens.
     g.activate(FormId::PLAYER_REF, cashier, fnv_game::game::ActMode::Default).unwrap();
     assert_eq!(g.script_talks, vec![cashier]);
-    assert!(g.start_script_dialogue(cashier, None).is_ok());
+    assert!(g.start_activated_dialogue(cashier).is_ok());
+    assert!(g.script_talks.is_empty());
     assert!(g.dialogue.is_some());
 }
 
