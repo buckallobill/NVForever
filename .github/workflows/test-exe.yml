@@ -59,6 +59,7 @@ jobs:
         run: |
           mkdir -p out
           cp engine/target/release-quick/nvforever.exe out/
+          cp engine/target/release-quick/nvforever.pdb out/
           cp -r schemas out/schemas
           git rev-parse HEAD > out/BUILD-COMMIT.txt
           h=$(sha256sum out/nvforever.exe | cut -d' ' -f1)
