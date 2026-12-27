@@ -5560,7 +5560,7 @@ mod tests {
         w.resource_mut::<Coop>().repl.slow.remove(&BODY);
         w.despawn(body);
         // A forced repeat in transit must not turn that waiting pose into a first sighting.
-        w.resource_mut::<Coop>().repl.poses_in.push((BODY, Vec::new()));
+        tell_pose(&mut w, Vec::new());
         assert!(!frame(&mut w, 60.0));
         assert!(w.resource::<Coop>().repl.rest_to_lay.is_empty());
     }

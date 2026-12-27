@@ -1,0 +1,25 @@
+[[scenario]]
+name = "coop-scripted-death"
+source = "[design, #6601] A local host respawns after a scripted kill. DeadMoney.esm QUST xx006E93 and SCPT xx006E92. The counter selector comes from the dead-money-heist walkthrough."
+note = "Start the quest indoors, set the count to two and let the timer expire. Press Activate to respawn, read the restored count during the hold, then clear it before the script resumes. No second player is needed."
+areas = ["coop", "quests", "scripts"]
+paths = ["crates/fnv-game/tests/coop_scripted_death.rs", "crates/fnv-game/src/resurrect.rs", "crates/fnv-game/src/game.rs", "crates/fnv-game/src/functions/actor.rs", "crates/fnv-game/src/combat.rs", "crates/fnv-game/src/coop.rs", "crates/fnv-script/src/vm.rs", "engine/nvforever/src/coop.rs"]
+data_files = ["DeadMoney.esm"]
+env = { NVFOREVER_HOME = "coop-scripted-death-home", NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "27995", NVF_COOP_SIGNAL = "local", NVF_PLAY_TEST_LOBBY = "6:setting=respawn-wait=0", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SCRIPT = "10:start:0x01006E93,13:var:0x01006E93:inumradii:2,41:var:0x01006E93:inumradii:0", NVF_PLAY_TEST_KEYS = "35:e", NVF_PLAY_TEST_CONSOLE = "38:sqv 01006E93;38.5:close" }
+args = ["--plugins", "FalloutNV.esm", "DeadMoney.esm", "--cell", "GSGeneralStore", "--play", "--no-voice", "--no-messages"]
+run_seconds = 58
+order = [[
+  "co-op: hosting on UDP port 27995",
+  "co-op: you are down",
+  "co-op: you can respawn",
+  { re = 'resurrect: .*quest .*006[Ee]93 .*running false -> true', label = "the quest starts again" },
+  { re = 'resurrect: .*quest:.*006[Ee]93.*held for 10 s', label = "the killing instance is held" },
+  { re = '(?i)console: +inumradii = 2$', label = "the counter is back during the hold" },
+  { re = 'resurrect: .*quest:.*006[Ee]93.*runs again', label = "the hold ends" },
+]]
+expect = [
+  { text = "co-op: you are down", count = 1, label = "the host stays alive after respawning" },
+]
+forbid = [
+  { text = "panicked", label = "no panic" },
+]
