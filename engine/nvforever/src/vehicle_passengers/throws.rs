@@ -606,7 +606,10 @@ mod tests {
             ride.set_pillion(root, Some(actor));
             world.insert_resource(ride);
             world.insert_resource(state);
-            world.insert_resource(Tables { on: true, host: true, ..Default::default() });
+            world.init_resource::<Tables>();
+            let mut tables = world.resource_mut::<Tables>();
+            tables.on = true;
+            tables.host = true;
             world.insert_resource(ScriptState::over_plugins(&[]));
             world.init_resource::<Time>();
             world.init_resource::<crate::ragdoll::Ragdolls>();
