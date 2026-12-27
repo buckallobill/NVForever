@@ -520,6 +520,10 @@ fn talks(
         held.menu_pending = None;
         return;
     };
+    // On the host too: how often a guest's quest weapon may go off here is counted on it.
+    if let Some(time) = time.as_deref() {
+        g.party.clock = time.elapsed_secs_f64();
+    }
     if tables.host {
         // Where each actor is drawn in the host's current place (`phys.location()`), for the
         // reach checks: only while a guest's request waits. Keyed by reference, so an actor's
@@ -539,8 +543,6 @@ fn talks(
             g.party.drawn = phys.standing_drawn().map(|(id, f)| (FormId(id), f)).collect();
             g.party.drawn.extend(phys.npcs.keys().filter_map(|&id| phys.npc_drawn_feet(id).map(|f| (FormId(id), f))));
         }
-    } else if let Some(time) = time.as_deref() {
-        g.party.clock = time.elapsed_secs_f64();
     }
     // In the played world: outside it the game holds an empty stand-in, so the items a guest
     // told the host of were none, and what the host's scripts gave or took never reached it.
@@ -1345,6 +1347,22 @@ mod tests {
 
     fn carried(app: &mut App, item: FormId) -> i32 {
         app.world_mut().resource_mut::<SimState>().world.item_count(FormId::PLAYER_REF, item).unwrap()
+    }
+
+    /// A stopped clock would hold back every quest weapon blast of a guest after its first
+    /// ([`BLAST_EVERY`]).
+    #[test]
+    fn the_party_clock_runs_in_the_hosts_game_as_in_a_guests() {
+        for host in [true, false] {
+            let mut app = player_app(host);
+            app.init_resource::<Time<Real>>();
+            app.update();
+            let before = play(&mut app, |g| g.party.clock);
+            app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs_f64(BLAST_EVERY));
+            app.update();
+            let after = play(&mut app, |g| g.party.clock);
+            assert!((after - before - BLAST_EVERY).abs() < 1e-3, "host {host}: {before} then {after}");
+        }
     }
 
     #[test]
