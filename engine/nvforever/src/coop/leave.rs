@@ -36,7 +36,7 @@
 //!   [`SAVE_WAIT`], up to [`LEAVE_LIMIT`] in all [design]. A dead player is still not saved.
 //!
 //! Log: `co-op: the host ends the lobby (<why>)`, `co-op: the host ended the lobby:
-//! autosaving this player's own game`, `co-op: autosaved (<path>): to the main menu`,
+//! autosaving this player's own game`, `co-op: autosaved (<path>)`,
 //! `co-op: the main menu says "<text>"`.
 
 use super::*;
@@ -180,7 +180,14 @@ pub(super) fn guest_exit_hold(
     }
 }
 
-/// A guest leaves (module notes): autosave, then the main menu.
+/// Catch the pause menu and quickload in the frame they ask, before either the
+/// save queue or the handoff can act on that frame's requests.
+pub(super) fn add_guest_leaves(app: &mut App) {
+    app.add_systems(Update, guest_leaves.after(take_events).after(nvf_play::PlaySet::Ui)
+        .before(nvf_play::save::SaveSnapshotSystems).before(crate::handoff::leave).run_if(coop_runs));
+}
+
+/// A guest leaves (module notes).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn guest_leaves(
     mut commands: Commands,
@@ -242,7 +249,7 @@ pub(super) fn guest_leaves(
         return;
     }
     match &saved {
-        Some(p) => info!("co-op: autosaved ({}): to the main menu", p.display()),
+        Some(p) => info!("co-op: autosaved ({})", p.display()),
         None if dead => info!("co-op: no autosave, the player is dead: going on without it"),
         None => warn!("co-op: leave timed out after {:.1} s without an autosave", now - *since),
     }
@@ -332,6 +339,7 @@ mod tests {
         use nvf_play::save::{LoadRequest, SaveDone, SaveRequest};
         let mut app = App::new();
         let mut coop = Coop::new(String::new());
+        coop.session_seen = true;
         coop.joined_code = Some("test".into());
         coop.leaving = Leaving::Load { since: 0.0, asked: false, path: "chosen".into() };
         app.insert_resource(coop)
@@ -340,23 +348,46 @@ mod tests {
             .add_message::<nvf_play::pause::MainMenuRequest>()
             .add_message::<LoadRequest>()
             .add_message::<SaveRequest>()
-            .add_message::<SaveDone>()
-            .add_systems(Update, guest_leaves);
+            .add_message::<SaveDone>();
+        add_guest_leaves(&mut app);
         app
+    }
+
+    #[test]
+    fn lobby_leave_asks_before_the_snapshot_and_ignores_an_older_manual_save() {
+        use nvf_play::save::{LeaveSave, LoadRequest, SaveDone, SaveSnapshotSystems};
+        let mut app = leaving_app();
+        app.world_mut().resource_mut::<Coop>().leaving = Leaving::No;
+        app.add_systems(Update, (|mut coop: ResMut<Coop>| {
+            if matches!(coop.leaving, Leaving::No) {
+                coop.leaving = Leaving::Left { since: 0.0, asked: false };
+            }
+        }).in_set(nvf_play::PlaySet::Ui));
+        app.add_systems(Update, (|request: Option<Res<LeaveSave>>| {
+            assert!(request.is_some());
+        }).in_set(SaveSnapshotSystems));
+        app.update();
+        app.world_mut().write_message(SaveDone { path: "earlier".into(), result: Ok(()) });
+        app.update();
+        assert!(matches!(app.world().resource::<Coop>().leaving, Leaving::Left { asked: true, .. }));
+        assert!(app.world().resource::<Messages<LoadRequest>>().is_empty());
     }
 
     #[test]
     fn a_late_save_done_does_not_release_the_guests_load() {
         use nvf_play::save::{LoadRequest, SaveDone};
         let mut app = leaving_app();
+        app.world_mut().resource_mut::<HoldLeave>().guest = true;
         app.update();
         app.world_mut().write_message(SaveDone { path: "earlier".into(), result: Ok(()) });
         app.update();
+        assert!(app.world().resource::<HoldLeave>().holds());
         assert!(matches!(app.world().resource::<Coop>().leaving, Leaving::Load { asked: true, .. }));
         assert!(app.world().resource::<Messages<LoadRequest>>().is_empty());
         app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs(10));
         app.update();
         assert!(!app.world().contains_resource::<nvf_play::save::LeaveSave>());
+        assert!(!app.world().resource::<HoldLeave>().holds());
         let loads: Vec<_> = app.world_mut().resource_mut::<Messages<LoadRequest>>().drain().collect();
         assert_eq!(loads.len(), 1);
         assert_eq!(loads[0].path, std::path::Path::new("chosen"));
@@ -411,6 +442,7 @@ mod tests {
     fn a_kick_during_the_load_autosave_ends_the_lobby() {
         let mut leaving = Leaving::Load { since: 1.0, asked: true, path: "menu-save.fos".into() };
         assert!(leaving.lobby_ended(2.0));
+        assert!(!leaving.lobby_ended(3.0), "a repeated notice cannot restart the wait");
         let Leaving::Ended { since, asked } = leaving else { panic!("the pending load should be replaced") };
         assert_eq!(since, 1.0);
         assert!(asked, "the autosave already in flight still counts");

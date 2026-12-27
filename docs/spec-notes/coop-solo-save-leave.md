@@ -17,8 +17,9 @@ NVForever's own design: the original has one player [design]. Companion to
 3. **The autosave is not held up** [design]. A leaving guest's autosave ignores an open Pip-Boy or
    other menu, a conversation, a script's message box and a script that turned saving off
    (`nvf_play::save::LeaveSave`). Loading, death and a seamless door crossing still block
-   saving. The ten-second wait restarts under a loading
-   screen, with a two-minute limit from the first request even if loading never ends [design].
+   saving. Each loading frame restarts the ten-second wait. On the first update at or after
+   two minutes from the start of leaving, the guest stops waiting even under a loading screen.
+   This drops a blocked request. A write already started can still delay handoff or exit [design].
    Only a successful write of this leave's snapshot counts. An older save can finish while the
    guest waits, even in the same slot. A later leave gets its own confirmation [design].
 4. **Quit and load another save** [design]. A guest in the host's world that quits the game, or
@@ -27,3 +28,6 @@ NVForever's own design: the original has one player [design]. Companion to
    save. A host's quit, single player, and a guest with no game of its own kept go as before. A
    guest that crashes has the save of the last time its game saved (the host's saves reach guests,
    `nvf_coop::progress::SaveForward`).
+   Handle the menu and quickload requests before taking snapshots or handing over. A load
+   keeps its chosen path. If the lobby ends during that wait, keep the same request and
+   deadline and go to the main menu instead [design].

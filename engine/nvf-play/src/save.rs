@@ -2043,6 +2043,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_blocked_leave_cannot_save_after_its_wait_ends() {
+        let (mut world, path, before) = csty_save_world(fnv_save::AUTO_NAME, "");
+        world.init_resource::<crate::loading::Loading>();
+        world.init_resource::<SaveQueue>();
+        join(&mut world);
+        world.init_resource::<LeaveSave>();
+        world.resource_mut::<crate::loading::Loading>().cover = true;
+        write_saves(&mut world);
+        assert!(world.resource::<SaveWrites>().waiting.is_empty());
+        assert!(world.resource::<LeaveSave>().receipt.is_none());
+        world.remove_resource::<LeaveSave>();
+        world.resource_mut::<crate::loading::Loading>().cover = false;
+        write_saves(&mut world);
+        assert!(world.resource::<SaveWrites>().waiting.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
     fn only_the_leave_snapshot_can_confirm_its_write() {
         let (mut world, path, _) = csty_save_world(fnv_save::AUTO_NAME, "");
         world.init_resource::<crate::loading::Loading>();
