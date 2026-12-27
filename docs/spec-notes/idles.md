@@ -148,8 +148,9 @@ below 30).
   **Not measured, left as it was**: two idles that change how a fight plays, whose clip runs
   from the first moment and whose `Blend:N` gives the fade in only. An NPC's stimpak: it heals
   at a share of its clip. And the player's getting up after a knockdown (`GetUpFaceUp`,
-  `GetUpFaceDown`), which starts from the ragdoll's pose, so that a held first pose may not
-  apply; an NPC gets up on a clip of its movement set, no idle here. Observer check
+  `GetUpFaceDown`), which starts from the ragdoll's pose. [design] During the rise this
+  clip has no fade-in over the standing pose (unconscious.md §5.4). An NPC gets up on
+  a clip of its movement set, no idle here. Observer check
   `docs/handoff/observer-checks/10179-get-up-and-stimpak-idles.md`.
 - **End**: `IsIdlePlaying` holds to the end of the fade-out [observed: as above], unless the
   idle is stopped. One stopped before its clip's end fades out over its `BlendOut:N`, or

@@ -996,7 +996,12 @@ fn load(ctx: &mut ActorCtx, game: &Game, actor: FormId, pov: Option<IdlePov>, id
     let clip = ctx.clip(&path).ok_or_else(|| format!("{path} does not load"))?;
     let whole = lasts_its_fades(game, actor, idle, source);
     let read = if whole { IdleKeys::of_record } else { IdleKeys::read };
-    let keys = read(clip.start, clip.stop, &clip.text_keys);
+    let mut keys = read(clip.start, clip.stop, &clip.text_keys);
+    // Only the player's get-up starts directly in the lying pose. Fading it over
+    // the standing pose would stand the player up for a moment first.
+    if !whole && source != IdleSource::Stimpak && game.knockout(actor).is_some_and(|k| !k.lying()) {
+        keys.blend_in = 0.0;
+    }
     let passes = match def.loops(|n| rng.below(n)) {
         _ if source == IdleSource::Standing => None,
         Loops::Forever => None,
