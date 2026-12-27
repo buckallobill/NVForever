@@ -14490,11 +14490,15 @@ mod tests {
 
     /// Brakes full from `speed` with the stick at `weight_shift`, until the bike has stood for a
     /// second and a half. The highest lift in degrees, the seconds the rear was up, and the lift
-    /// at the end, and the time up while still moving. Nobody is thrown.
+    /// at the end, and the time up while still moving. Nobody is thrown. The bike has the vehicle
+    /// mod's springs: stock ones leave a falling road at speed, and a bike in the air may go over.
     fn full_stoppie(weight_shift: f32, speed: f32, slope: f32) -> (f32, f32, f32, f32) {
         let dt = 1.0 / 60.0;
         let mut s = Suspension { comp: SAG, handling: handling(), grade: slope, pitch: slope, ..default() };
-        let mut z = 0.0;
+        (s.feel.stiffness, s.feel.damping, s.feel.travel) = (0.95, 1.1, 1.25);
+        (s.feel.rough_absorption, s.feel.air_pitch, s.feel.air_gravity) = (0.7, 1.1, 0.9);
+        s.vz = speed * slope.tan();
+        let (mut z, mut base) = (0.0, 0.0);
         let mut input = PitchInput { brake: 1.0, weight_shift, speed, top_speed: DEFAULT_TOP_SPEED, ..default() };
         let (mut most, mut up, mut stood) = (0.0_f32, 0.0, 0.0);
         let mut moving = 0.0;
@@ -14502,14 +14506,18 @@ mod tests {
             // Match the axle probes and the brake share at the start of the drive step.
             let rise = s.half_wheelbase_u() * s.pitch.cos() * slope.tan();
             let brake = input.brake * s.brake_share();
-            let out = s.step_with_pitch(&mut z, [Some(rise), Some(-rise)], input, 686.0, dt);
+            let next = next_speed(input.speed, 0.0, brake, false, input.top_speed, dt);
+            // The road rises or falls under the bike as it moves on.
+            base += next * dt * slope.tan();
+            let road = [Some(base + rise), Some(base - rise)];
+            let out = s.step_with_pitch(&mut z, road, input, 686.0, dt);
             assert_eq!(out.flip, None, "stick {weight_shift} from {speed} on {slope}: {} u/s", input.speed);
             assert!(!out.landing_crash, "stick {weight_shift} from {speed} on {slope}");
             most = most.max(-s.rel_pitch().to_degrees());
             up += if s.is_stoppie() { dt } else { 0.0 };
             moving += if s.is_stoppie() && input.speed > 0.0 { dt } else { 0.0 };
             stood += if input.speed <= 0.0 { dt } else { 0.0 };
-            input.speed = next_speed(input.speed, 0.0, brake, false, input.top_speed, dt);
+            input.speed = next;
         }
         (most, up, -s.rel_pitch().to_degrees(), moving)
     }
