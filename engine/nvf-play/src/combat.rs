@@ -4892,11 +4892,12 @@ pub(crate) fn player_weapon_perk(script: Option<&mut ScriptState>, sim: &mut Sim
 }
 
 /// [`player_weapon_perk`] for any owner: the player, or a teammate with the teammate
-/// perks (`fnv_game::Game::held_perks`); others hold none.
+/// perks (`fnv_game::Game::held_perks`), or a guest's reported Knockdown Chance perks.
 pub(crate) fn owner_weapon_perk(script: Option<&mut ScriptState>, sim: &mut SimState, owner: FormId, point: u8, weapon: FormId, v: f32) -> (f32, Vec<String>) {
     use damage::PerkHooks;
     let Some(rt) = script.and_then(|s| s.rt.as_mut()) else { return (v, Vec::new()) };
-    if owner != FormId::PLAYER_REF && !rt.game.is_teammate(owner) {
+    let guest_hit = point == fnv_game::perks::KNOCKDOWN_CHANCE && rt.game.is_coop_actor(owner);
+    if owner != FormId::PLAYER_REF && !guest_hit && !rt.game.is_teammate(owner) {
         return (v, Vec::new());
     }
     let ops = with_world(rt, sim, |rt| entry_ops(&mut rt.game, owner, &[point], &[Some(weapon)], None));
@@ -6462,7 +6463,12 @@ fn remote_hits(
         // The hit as this game's own would be (module notes, "A hit from another game"):
         // what the scripts' hit blocks read, and the effects this game's records give the
         // weapon, the ammunition or the blast.
-        let more = hit.more;
+        let mut more = hit.more;
+        // A guest's unresolved weapon still deals bounded damage, but the
+        // ammunition alone must not run an impact script or go on to a guest.
+        if from_guest {
+            more.ammo = more.ammo.filter(|_| hit.weapon.zip(combat.as_deref()).is_some_and(|(w, c)| c.forms.weapons.contains_key(&w)));
+        }
         let fatigue = match (combat.as_deref(), hit.weapon, more.ammo) {
             (Some(c), Some(w), Some(a)) if more.blast.is_none() => ammo_fatigue(&c.forms, w, a),
             _ => 0.0,
@@ -6542,7 +6548,7 @@ fn remote_hits(
         if from_guest && blast.is_none() {
             info.blast = None;
         }
-        let push = remote_blast_push(&sim, by, &hit);
+        let push = remote_push_dir(&sim, by, &hit);
         // On another player's actor it goes on to that player's game, with its push.
         stats.relay_push = blast.as_ref().map(|_| (more.hit_pos.or_else(|| sim.world.peek(hit.target).map(|s| s.pos)).unwrap_or_default(), push));
         let mut reflected = Vec::new();
@@ -6572,6 +6578,15 @@ fn remote_hits(
                 let target = hit.target;
                 with_world(rt, &mut sim, |rt| rt.game.damage_fatigue(target, f64::from(fatigue)));
                 info!("combat: {target} loses {fatigue:.0} fatigue to {by}'s ammo (another game's hit)");
+            }
+        }
+        // The guest's local hit returned before the roll. The host alone knows
+        // whether the NPC survived, and rolls once per direct hit (including pellets).
+        if from_guest && more.blast.is_none() && hit.target != FormId::PLAYER_REF && r.as_ref().is_some_and(|r| !r.died && !r.immune && !r.corpse) {
+            if let (Some(c), Some(w)) = (combat.as_deref_mut(), hit.weapon) {
+                if c.forms.weapons.contains_key(&w) && script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_coop_actor(by)) {
+                    perk_knockdown(c, script.as_deref_mut(), &mut sim, by, w, hit.target, push);
+                }
             }
         }
     }
@@ -6663,10 +6678,10 @@ fn remote_blast(forms: &CombatForms, hit: &RelayedHit, from_guest: bool) -> Opti
     forms.explosions.get(&blast).filter(|_| !from_guest || sets_off(forms, hit.weapon, blast)).cloned()
 }
 
-/// The way a blast from another game pushes its target here: as the hit says, else (a game
+/// The way a hit from another game pushes its target here: as the hit says, else (a game
 /// that does not say) level away from `by`, else straight up, as a blast right under a body
 /// does [design].
-fn remote_blast_push(sim: &SimState, by: FormId, hit: &RelayedHit) -> V3 {
+fn remote_push_dir(sim: &SimState, by: FormId, hit: &RelayedHit) -> V3 {
     let away = || {
         let (from, to) = (sim.world.peek(by)?.pos, sim.world.peek(hit.target)?.pos);
         fnv_game::combat::unit_hit_dir([to[0] - from[0], to[1] - from[1], 0.0])

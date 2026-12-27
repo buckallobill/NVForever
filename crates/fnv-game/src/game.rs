@@ -3031,6 +3031,8 @@ pub struct Game<'a> {
     /// A co-op host's: the weapon each other player's actor has in hand, as its player last
     /// told it (none: bare hands). Its inventory in this world does not hold it. Not saved.
     pub coop_weapons: BTreeMap<FormId, FormId>,
+    /// Only while testing a guest's knockdown perk conditions, the hit's weapon.
+    pub(crate) coop_perk_weapon: Option<(FormId, FormId)>,
     /// A co-op host's: the player a trigger's script run is on behalf of, while it runs
     /// (another player's actor that walked into a perk trigger or a trigger that only sets
     /// the world up, [`Game::coop_shared_trigger`]): the script's `player` is
@@ -5105,6 +5107,7 @@ impl<'a> Game<'a> {
             coop_actors: BTreeMap::new(),
             coop_player_perks: BTreeMap::new(),
             coop_weapons: BTreeMap::new(),
+            coop_perk_weapon: None,
             coop_acting: None,
             coop_notices: Vec::new(),
             coop_player_vars: BTreeMap::new(),

@@ -525,6 +525,7 @@ impl Game<'_> {
         // queries match zero perks, so avoid `held_perks` Vec/BTreeMap allocations and
         // `PerkDef` clones unless an owned perk actually carries an entry for `point` [design].
         let mut candidates: Vec<(FormId, u8)> = Vec::new();
+        let guest_hit = point == KNOCKDOWN_CHANCE && self.is_coop_actor(actor);
         let data = self.data;
         let has_point = |perk: FormId, rank: u8| -> bool {
             let Some(def) = self.lu3.perk_edits.get(&perk).or_else(|| data.perk(perk)) else {
@@ -542,6 +543,13 @@ impl Game<'_> {
             for (&perk, &rank) in &self.player.perks {
                 if has_point(perk, rank) {
                     candidates.push((perk, rank));
+                }
+            }
+        } else if guest_hit {
+            // The list carries ids only. Never borrow teammate perks or assume a higher rank.
+            for &perk in self.coop_player_perks.get(&actor).into_iter().flatten() {
+                if has_point(perk, 1) {
+                    candidates.push((perk, 1));
                 }
             }
         } else {
@@ -615,7 +623,16 @@ impl Game<'_> {
                             },
                             _ => continue 'entry,
                         };
-                        if !self.conditions_pass(&list, subject, target, &label) {
+                        // Owner conditions such as IsWeaponInList read equipment, but the
+                        // stand-in has no inventory. The accepted weapon may have switched
+                        // since this hit. Scope it to the condition, not event handlers.
+                        let previous = self.coop_perk_weapon;
+                        if guest_hit {
+                            self.coop_perk_weapon = tabs.first().copied().flatten().map(|w| (actor, w));
+                        }
+                        let passed = self.conditions_pass(&list, subject, target, &label);
+                        self.coop_perk_weapon = previous;
+                        if !passed {
                             continue 'entry;
                         }
                     }

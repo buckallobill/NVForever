@@ -497,6 +497,9 @@ impl Game<'_> {
 
 /// The weapon an actor has equipped, if any (including `TempCloneForm` weapons).
 pub fn equipped_weapon(g: &mut Game, actor: FormId) -> Option<FormId> {
+    if let Some((_, weapon)) = g.coop_perk_weapon.filter(|&(owner, _)| owner == actor) {
+        return Some(weapon);
+    }
     let forms = g.world.forms;
     let clones = &g.clones;
     let s = g.world.get(actor).ok()?;
