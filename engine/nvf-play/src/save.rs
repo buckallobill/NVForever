@@ -664,8 +664,27 @@ fn player_dead(world: &World) -> bool {
 /// menu, a conversation or a script that turned saving off, so what it earned beside the host
 /// (XP, level, perks) reaches its own save [design]. Still refused: a loading screen, a
 /// dead player. Present only while that autosave is asked for.
-#[derive(Resource, Default)]
-pub struct LeaveSave;
+#[derive(Resource)]
+pub struct LeaveSave {
+    asked: std::time::Instant,
+    /// The autosave taken since, once it is on disk.
+    pub written: Option<PathBuf>,
+}
+
+impl LeaveSave {
+    /// The leave autosave is asked for now.
+    pub fn now() -> LeaveSave {
+        LeaveSave { asked: std::time::Instant::now(), written: None }
+    }
+
+    /// Any autosave taken since then has all the player did here. An earlier one lacks some
+    /// of it, and a manual save is another file.
+    fn complete(&mut self, kind: SaveKind, start: std::time::Instant, path: &std::path::Path) {
+        if kind == SaveKind::Auto && start >= self.asked {
+            self.written = Some(path.to_owned());
+        }
+    }
+}
 
 /// Which of the play states the game is in, for [`refusal`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1397,6 +1416,9 @@ fn report_written(world: &mut World) {
         world.resource_mut::<SaveWrites>().in_flight -= 1;
         let line = match &d.result {
             Ok((bytes, shot)) => {
+                if let Some(mut leave) = world.get_resource_mut::<LeaveSave>() {
+                    leave.complete(d.kind, d.t0, &d.path);
+                }
                 let kind = format!("{:?}", d.kind).to_lowercase();
                 let thumb = if *shot > 0 { format!("thumbnail {THUMB_W}x{THUMB_H} ({shot} bytes PNG)") } else { "no thumbnail".into() };
                 info!("save: wrote {} ({kind}, {bytes} bytes, {} changed references), {thumb} in {:.0} ms (snapshot {:.0} ms)", d.path.display(), d.refs, d.t0.elapsed().as_secs_f64() * 1e3, d.snapshot_ms);
@@ -2012,6 +2034,20 @@ mod lambda_remap_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_autosave_taken_since_the_request_completes_a_leave() {
+        let old = std::time::Instant::now();
+        let new = old + std::time::Duration::from_secs(1);
+        let mut leave = LeaveSave { asked: new, written: None };
+        let slot = std::path::Path::new("auto");
+        leave.complete(SaveKind::Auto, old, slot);
+        leave.complete(SaveKind::Manual, new, slot);
+        assert!(leave.written.is_none());
+        // A travel autosave taken after the request, then the leave's own: either will do.
+        leave.complete(SaveKind::Auto, new + std::time::Duration::from_millis(5), slot);
+        assert_eq!(leave.written.as_deref(), Some(slot));
+    }
 
     fn engine_with_found(ids: &[u32]) -> EngineSnapshot {
         let mut e = EngineSnapshot::default();
