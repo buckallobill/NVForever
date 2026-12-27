@@ -614,7 +614,8 @@ impl LiveVehicleInfo {
         let x = if at.y.abs() < half.y + WALK_ROUND_CLEAR * 0.5 {
             (half.x + WALK_ROUND_CLEAR).copysign(at.x)
         } else {
-            to.x
+            // Clear of the side: a walker stops a little short, and must be past it by then.
+            to.x.abs().max(half.x + WALK_ROUND_CLEAR * 0.5) * side
         };
         world(x, end)
     }
@@ -5073,8 +5074,9 @@ mod tests {
             exits: Default::default(), moves: Default::default(), seats: Vec::new(),
         };
         let world = |x: f32, y: f32| (origin + turn * Vec3::new(x, y, 0.0)).to_array();
-        for side in [-1.0, 1.0] {
-            let door = world(side * 110.0, 0.0);
+        // The nearer door is closer to the side than a walker stops short.
+        for (side, out) in [(-1.0, 110.0), (1.0, 110.0), (-1.0, 70.0), (1.0, 70.0)] {
+            let door = world(side * out, 0.0);
             for start in [(200.0, 0.0), (90.0, -120.0), (0.0, 300.0), (-140.0, 60.0), (30.0, -260.0)] {
                 let mut at = world(start.0 * -side, start.1);
                 for _ in 0..400 {
