@@ -83,7 +83,11 @@ impl VehiclePassengersState {
             id if id == self.local_peer_id => (VehicleOccupant::Player(id), PLAYER_REF),
             id => (VehicleOccupant::Player(id), nvf_play::coop_downed::PUPPET_BASE + u32::from(id)),
         };
-        let current = self.seats.iter().find_map(|(&key, &occ)| (occ == who).then_some(key));
+        let current = self.seats.iter().find_map(|(&key, &occ)| (occ == who).then_some(key))
+            .or_else(|| match who {
+                VehicleOccupant::Npc(npc) => self.boarding.get(&npc).map(|&(_, seat)| seat),
+                VehicleOccupant::Player(_) => None,
+            });
         if current.is_some_and(|(id, _)| id != vehicle_id)
             || (actor == PLAYER_REF && self.travelled_out.is_some())
             || self.heard_throws.len() >= 32
@@ -116,7 +120,16 @@ impl VehiclePassengersState {
     /// ride, including a return to the same seat after an empty snapshot.
     pub(super) fn discard_reseated_throws(&mut self, next: &BTreeMap<(u32, usize), VehicleOccupant>) {
         self.heard_throws.retain(|h| {
-            !next.iter().any(|(key, who)| *who == h.who && self.seats.get(key) != Some(who))
+            !next.iter().any(|(key, who)| {
+                if *who != h.who { return false }
+                // The host may still have the NPC seated while we draw the approach,
+                // or already have it off while we finish drawing the exit.
+                if let VehicleOccupant::Npc(npc) = who {
+                    if self.boarding.get(npc).is_some_and(|(_, seat)| seat == key) { return false }
+                    if self.leaving.contains_key(npc) { return true }
+                }
+                self.seats.get(key) != Some(who)
+            })
         });
     }
 
@@ -208,6 +221,7 @@ pub struct ThrowWorld<'w, 's> {
     script: Option<ResMut<'w, ScriptState>>,
     ride: Option<ResMut<'w, RideToggle>>,
     tables: Option<ResMut<'w, Tables>>,
+    residents: Option<ResMut<'w, Residents>>,
     ragdolls: ResMut<'w, crate::ragdoll::Ragdolls>,
     globals: Query<'w, 's, &'static GlobalTransform>,
     tokens: Query<'w, 's, &'static nvf_play::vehicle_custom::VehicleHandleToken>,
@@ -387,6 +401,12 @@ impl ThrowWorld<'_, '_> {
         if !self.knock_down(actor, velocity) {
             info!("vehicle seat: {actor:08X} cannot be thrown now, leaves the usual way");
             return;
+        }
+        // A normal release places the walker at the door. The ragdoll now owns its position.
+        if self.state.companions.remove(&actor).is_some() {
+            if let Some(res) = self.residents.as_deref_mut() {
+                res.release_pose(actor);
+            }
         }
         if let Some(seat) = seat {
             self.state.motion.flung.insert(seat, 0.0);
@@ -637,10 +657,47 @@ mod tests {
     }
 
     #[test]
+    fn repeated_host_seats_during_boarding_keep_a_queued_throw_until_a_real_reseat() {
+        let mut host = VehiclePassengersState::default();
+        host.set_coop_role::<true>(true, true, 0);
+        host.put_in_seat((7, 1), VehicleOccupant::Npc(77));
+        let wire = host.wire_seat_entries();
+        let mut guest = VehiclePassengersState::default();
+        guest.set_coop_role::<true>(true, false, 3);
+        let behind = |_| Some(NpcSeen { drawn_at: 0.8, states: vec![(0.9, [0.; 3])], down: false });
+        guest.guest_show_host_seats(&wire, 1.0, behind);
+        assert!(guest.seats.is_empty());
+        guest.queue_throw(SeatWireMsg::Throw {
+            vehicle_id: 7, peer: NO_PEER, actor: 77, velocity: [500., 0., 50.], spin: [0.; 3], out: [1., 0.],
+        });
+        guest.guest_show_host_seats(&wire, 1.01, behind);
+        assert_eq!(guest.heard_throws.len(), 1);
+        assert_eq!(guest.heard_throws[0].seat, Some(1));
+        guest.guest_show_host_seats(&[], 1.02, behind);
+        assert_eq!(guest.heard_throws.len(), 1);
+        guest.guest_show_host_seats(&wire, 1.03, behind);
+        assert!(guest.heard_throws.is_empty());
+    }
+
+    #[test]
     fn whoever_sat_behind_a_driver_who_crashed_comes_off_the_bike() {
         use bevy::ecs::system::RunSystemOnce;
-        // A friend, and a companion: seat 1 of a bike no mod has bound.
-        for (actor, occupant) in [(42, VehicleOccupant::Player(2)), (77, VehicleOccupant::Npc(77))] {
+        use crate::authored_test_records::{group, record, sub, tes4, top, u32s};
+        let cell = 0x803_u32;
+        let npc = record(b"NPC_", 0, 0x801, &[
+            sub(b"EDID", b"Rider\0".to_vec()),
+            sub(b"DATA", [100_i32.to_le_bytes().as_slice(), &[5; 7]].concat()),
+        ]);
+        let placed = record(b"ACHR", 0, 0x802, &[sub(b"NAME", u32s(&[0x801])), sub(b"DATA", vec![0; 24])]);
+        let cells = [
+            record(b"CELL", 0, cell, &[sub(b"DATA", vec![1])]),
+            group(cell.to_le_bytes(), 6, &group(cell.to_le_bytes(), 9, &placed)),
+        ].concat();
+        let bytes = [tes4(), top(b"NPC_", &npc), top(b"CELL", &group([0; 4], 2, &group([0; 4], 3, &cells)))].concat();
+        let plugin = fnv_esm::Plugin::parse(&bytes, "Rider.esm".into()).unwrap();
+        for (actor, occupant) in [
+            (42, VehicleOccupant::Player(2)), (77, VehicleOccupant::Npc(77)), (0x802, VehicleOccupant::Npc(0x802)),
+        ] {
             let mut world = World::new();
             let root = world.spawn_empty().id();
             let mut state = VehiclePassengersState::default();
@@ -648,6 +705,11 @@ mod tests {
             state.set_peer_refs(HashMap::from([(2, 42)]));
             state.put_in_seat((7, 0), VehicleOccupant::Player(0));
             state.put_in_seat((7, 1), occupant);
+            if let VehicleOccupant::Npc(id) = occupant {
+                state.companions.insert(id, TrackedCompanion {
+                    name: "Rider".into(), stage: CompanionStage::Seated { vehicle_id: 7, seat_index: 1 },
+                });
+            }
             let mut ride = RideToggle::default();
             ride.set_pillion(root, Some(actor));
             world.insert_resource(ride);
@@ -656,7 +718,7 @@ mod tests {
             let mut tables = world.resource_mut::<Tables>();
             tables.on = true;
             tables.host = true;
-            world.insert_resource(ScriptState::over_plugins(&[]));
+            world.insert_resource(ScriptState::over_plugins(std::slice::from_ref(&plugin)));
             world.init_resource::<Time>();
             world.init_resource::<crate::ragdoll::Ragdolls>();
             let velocity = [900., 0., 200.];
@@ -672,6 +734,16 @@ mod tests {
                 let tables = world.resource::<Tables>();
                 assert_eq!(tables.replica_shoves[&42].0, velocity);
                 assert_eq!(tables.actions_out.len(), 1, "their own game falls");
+            } else if actor == 0x802 {
+                assert!(!state.companions.contains_key(&actor), "no second exit at the door");
+                assert!(state.motion.flung.contains_key(&(7, 1)));
+                assert!(world.resource::<crate::ragdoll::Ragdolls>().thrown.contains_key(&actor));
+                assert_eq!(world.resource::<Tables>().actions_out.len(), 1);
+                assert_eq!(world.resource_mut::<ScriptState>().rt.as_mut().unwrap().game.take_shove(FormId(actor)), Some(velocity));
+            } else {
+                assert!(state.companions.contains_key(&actor), "ordinary exit still owed");
+                assert!(world.resource::<crate::ragdoll::Ragdolls>().thrown.is_empty());
+                assert!(world.resource::<Tables>().actions_out.is_empty());
             }
         }
     }

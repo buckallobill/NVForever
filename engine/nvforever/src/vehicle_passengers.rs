@@ -680,7 +680,7 @@ pub struct VehiclePassengersState {
     seat_marks: BTreeMap<(u32, usize), [f32; 3]>,
     /// Guest only: NPCs the host has in a seat, or out of one, who are not drawn there yet, and when
     /// this game heard of it ([`Self::guest_show_host_seats`]).
-    boarding: BTreeMap<u32, f32>,
+    boarding: BTreeMap<u32, (f32, (u32, usize))>,
     leaving: BTreeMap<u32, f32>,
     /// Active companion state machines keyed by companion FormID (solo & host only).
     companions: BTreeMap<u32, TrackedCompanion>,
@@ -889,6 +889,8 @@ impl VehiclePassengersState {
         }
         if was_guest && (!connected || is_host || changed_peer) {
             self.clear_throws();
+            self.boarding.clear();
+            self.leaving.clear();
             self.sent_weight = (0, WEIGHT_INTERVAL);
             self.replicas.clear();
             self.newest_pose = None;
@@ -1040,6 +1042,7 @@ impl VehiclePassengersState {
         }
         self.decline_disabled_seat(entries);
         self.discard_reseated_throws(&next);
+        self.boarding.retain(|npc, (_, seat)| next.get(seat) == Some(&VehicleOccupant::Npc(*npc)));
         self.seats = next;
         if let Some(left) = self.travelled_out {
             if self.seats.get(&left.seat) == Some(&VehicleOccupant::Player(self.local_peer_id)) {
@@ -1062,10 +1065,15 @@ impl VehiclePassengersState {
         self.leaving.retain(|npc, _| shown.contains_key(npc) && !told.contains_key(npc));
         for (npc, seat) in &told {
             if shown.contains_key(npc) { continue }
-            let heard = *self.boarding.entry(*npc).or_insert(now);
+            let heard = self.boarding.get(npc).map_or(now, |&(at, _)| at);
             let mark = self.seat_marks.get(seat).copied();
             let waits = seen(*npc).is_some_and(|s| !s.down && s.stood_until(heard, mark).is_some_and(|at| s.drawn_at < at));
-            if waits { self.seats.remove(seat); }
+            if waits {
+                self.boarding.insert(*npc, (heard, *seat));
+                self.seats.remove(seat);
+            } else {
+                self.boarding.remove(npc);
+            }
         }
         for (npc, seat) in &shown {
             if told.contains_key(npc) { continue }
