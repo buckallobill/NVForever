@@ -1489,6 +1489,9 @@ pub(crate) fn activate(
                         .map(|c| crate::codemod_p2c::evaluate_dialogue_choice(c, &mut rt.game))
                         .collect::<Vec<_>>()
                 });
+                if !bridge2c.is_talking(guest_ref_id) {
+                    bridge2c.push_active_voice(root.owner.mod_id.to_string(), guest_ref_id, root.greeting.clone(), crate::codemod_p2c::reading_secs(&root.greeting), Vec::new());
+                }
                 bridge2c.set_active_dialogue(Some(crate::codemod_p2c::ActiveCodemodDialogue {
                     owner_mod_id: root.owner.mod_id.to_string(),
                     root_token: Some(root.token.get()),

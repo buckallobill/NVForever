@@ -124,6 +124,9 @@ pub struct CodemodVoiceRequest {
     pub duration_secs: f32,
 }
 
+/// The loudness that opens a mouth fully: ordinary speech, not a shout [design].
+const FULL_VOICE: f32 = 0.35;
+
 /// Active subtitle + PCM jaw-motion state for a spoken `say-line` or dialogue response.
 #[derive(Clone, Debug)]
 pub struct ActiveCodemodVoice {
@@ -134,17 +137,29 @@ pub struct ActiveCodemodVoice {
     pub duration: f32,
     /// Normalized 0.0..=1.0 amplitude envelope sampled at ~30 Hz for jaw lip-sync fallback.
     pub envelope: Vec<f32>,
+    mouth: crate::codemod_mouth::MouthTrack,
+    /// Tells this line's sound from the actor's other ones ([`CodemodVoiceSound`]).
+    serial: u64,
 }
 
 impl ActiveCodemodVoice {
-    pub fn jaw_open(&self) -> f32 {
-        if self.duration <= 0.0 || self.elapsed >= self.duration {
-            return 0.0;
+    /// The mouth now: the line's letters shape it, as far as its sound is loud.
+    pub fn mouth(&self) -> crate::codemod_mouth::Mouth {
+        if self.elapsed >= self.duration {
+            return Default::default();
         }
-        if self.envelope.is_empty() {
-            // Smooth synthetic speech cadence fallback when no PCM audio asset was provided.
-            let t = self.elapsed;
-            return ((t * 14.0).sin().abs() * 0.55 + (t * 7.3).cos().abs() * 0.25).clamp(0.0, 0.85);
+        let mut mouth = self.mouth.at(self.elapsed);
+        if !self.envelope.is_empty() {
+            let loud = (self.jaw_open() / FULL_VOICE).min(1.0);
+            mouth.iter_mut().for_each(|x| *x *= loud);
+        }
+        mouth
+    }
+
+    /// How far the sound opens the jaw; 0 for a line without one.
+    pub fn jaw_open(&self) -> f32 {
+        if self.duration <= 0.0 || self.elapsed >= self.duration || self.envelope.is_empty() {
+            return 0.0;
         }
         let frac = (self.elapsed / self.duration).clamp(0.0, 0.999);
         let idx = ((frac * self.envelope.len() as f32) as usize).min(self.envelope.len() - 1);
@@ -293,6 +308,9 @@ struct Phase2cState {
     /// Pending & active `say-line` voice playback + jaw lip-sync state.
     pending_voice: Vec<CodemodVoiceRequest>,
     active_voices: BTreeMap<u32, ActiveCodemodVoice>,
+    voice_serial: u64,
+    /// Lines cut short since [`stop_ended_voices`] last looked.
+    ended_voices: Vec<u64>,
     /// Own pictures of runtime items (`item-looks.set-item-icon`), by form.
     item_icons: BTreeMap<u32, String>,
     /// Counts the changes of what [`Phase2cBridge::defined_looks`] gives.
@@ -945,6 +963,29 @@ impl Phase2cBridge {
     /// Return active PCM amplitude jaw-open amount (`0.0..=1.0`) for `actor`, if speaking a
     /// Code Mod `say-line` / dialogue response (resolving bridge/world ref aliases).
     pub fn jaw_open(&self, actor: u32) -> Option<f32> {
+        self.with_voice(actor, ActiveCodemodVoice::jaw_open)
+    }
+
+    /// The mouth of an actor saying a code mod's line.
+    pub fn mouth(&self, actor: u32) -> Option<crate::codemod_mouth::Mouth> {
+        self.with_voice(actor, ActiveCodemodVoice::mouth)
+    }
+
+    /// End what the actor is saying, its sound too: the line was skipped.
+    fn end_voice(&self, actor: u32) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let live = st.bridge_to_world.get(&actor).copied().unwrap_or(actor);
+        if let Some(v) = st.active_voices.remove(&live) {
+            st.ended_voices.push(v.serial);
+        }
+    }
+
+    /// Whether the actor is saying a code mod's line now.
+    pub(crate) fn is_talking(&self, actor: u32) -> bool {
+        self.with_voice(actor, |_| ()).is_some()
+    }
+
+    fn with_voice<T>(&self, actor: u32, f: impl Fn(&ActiveCodemodVoice) -> T) -> Option<T> {
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.active_voices
             .get(&actor)
@@ -958,7 +999,7 @@ impl Phase2cBridge {
                     .get(&actor)
                     .and_then(|w| st.active_voices.get(w))
             })
-            .map(ActiveCodemodVoice::jaw_open)
+            .map(f)
     }
 
     /// Return the most recent active subtitle from `say-line`, if any.
@@ -981,7 +1022,7 @@ impl Phase2cBridge {
         text: String,
         duration: f32,
         envelope: Vec<f32>,
-    ) {
+    ) -> u64 {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let live_actor = st.bridge_to_world.get(&actor).copied().unwrap_or(actor);
         if !st.active_voices.contains_key(&live_actor) && st.active_voices.len() >= MAX_ACTIVE_VOICES {
@@ -994,17 +1035,30 @@ impl Phase2cBridge {
                 st.active_voices.remove(&evict);
             }
         }
-        st.active_voices.insert(
+        st.voice_serial += 1;
+        let serial = st.voice_serial;
+        let said = st.active_voices.insert(
             live_actor,
             ActiveCodemodVoice {
                 owner_mod_id,
                 actor: live_actor,
+                mouth: if envelope.is_empty() {
+                    crate::codemod_mouth::MouthTrack::silent(&text, duration)
+                } else {
+                    crate::codemod_mouth::MouthTrack::voiced(&text, duration)
+                },
+                serial,
                 text,
                 elapsed: 0.0,
                 duration: duration.max(0.25),
                 envelope,
             },
         );
+        // Nobody says two lines at once.
+        if let Some(v) = said {
+            st.ended_voices.push(v.serial);
+        }
+        serial
     }
 
     /// Advance active voice timers and retire finished lines.
@@ -2171,6 +2225,7 @@ pub(crate) fn sync_phase2c_world(
     // 4. Play any queued `say-line` voice clips + compute PCM amplitude envelope for `lips.rs`.
     for req in voices {
         let mut envelope = Vec::new();
+        let mut sound = None;
         if let (Some(ref asset_path), Some(ref b2a)) = (&req.audio_asset, &bridge2a) {
             if let Ok(bytes) = b2a.read_mod_asset(
                 &req.owner_mod_id,
@@ -2187,19 +2242,40 @@ pub(crate) fn sync_phase2c_world(
                     envelope = pcm.pcm_envelope_30hz();
                     if let Some(ref mut assets) = pcm_assets {
                         let handle = assets.add(pcm);
-                        commands.spawn((
-                            bevy::audio::AudioPlayer(handle),
-                            bevy::audio::PlaybackSettings {
-                                mode: bevy::audio::PlaybackMode::Despawn,
-                                ..default()
-                            },
-                            crate::audio_out::SoundCategory::Voice,
-                        ));
+                        sound = Some(handle);
                     }
                 }
             }
         }
-        bridge.push_active_voice(req.owner_mod_id, req.actor, req.text, req.duration_secs, envelope);
+        let serial = bridge.push_active_voice(req.owner_mod_id, req.actor, req.text, req.duration_secs, envelope);
+        if let Some(handle) = sound {
+            commands.spawn((
+                bevy::audio::AudioPlayer(handle),
+                bevy::audio::PlaybackSettings {
+                    mode: bevy::audio::PlaybackMode::Despawn,
+                    ..default()
+                },
+                crate::audio_out::SoundCategory::Voice,
+                CodemodVoiceSound(serial),
+            ));
+        }
+    }
+}
+
+/// The sound of a code mod's spoken line.
+#[derive(Component)]
+struct CodemodVoiceSound(u64);
+
+/// Silence the lines that were skipped, or that the actor's next line cut short.
+fn stop_ended_voices(bridge: Res<Phase2cBridge>, sounds: Query<(Entity, &CodemodVoiceSound)>, mut commands: Commands) {
+    let ended = std::mem::take(&mut bridge.state.lock().unwrap_or_else(PoisonError::into_inner).ended_voices);
+    if ended.is_empty() {
+        return;
+    }
+    for (e, sound) in &sounds {
+        if ended.contains(&sound.0) {
+            commands.entity(e).despawn();
+        }
     }
 }
 
@@ -2500,6 +2576,10 @@ fn codemod_dialogue_input(
                         .map(|c| evaluate_dialogue_choice(c, &mut rt.game))
                         .collect::<Vec<_>>()
                 });
+                // The mod may be saying it with a sound of its own (`say-line`).
+                if !bridge.is_talking(npc) {
+                    bridge.push_active_voice(owner_mod_id.clone(), npc, root.greeting.clone(), reading_secs(&root.greeting), Vec::new());
+                }
                 bridge.set_active_dialogue(Some(ActiveCodemodDialogue {
                     owner_mod_id,
                     root_token: Some(root.token.get()),
@@ -2534,6 +2614,9 @@ fn codemod_dialogue_input(
             || pad_east;
         active.line_remaining = if skip { 0.0 } else { (active.line_remaining - dt).max(0.0) };
         if active.line_remaining <= 0.0 {
+            if skip {
+                bridge.end_voice(active.npc);
+            }
             if active.close_after_line {
                 bridge.set_active_dialogue(None);
                 menu.view = None;
@@ -2692,7 +2775,7 @@ impl Plugin for Phase2cPlugin {
         app.init_resource::<Phase2cBridge>()
             .add_systems(
                 Update,
-                (sync_phase2c_world, codemod_dialogue_input)
+                (sync_phase2c_world, codemod_dialogue_input, stop_ended_voices)
                     .chain()
                     .in_set(crate::ScriptStep::CodeModForms)
                     .run_if(in_playing_or_dialogue)
@@ -2945,6 +3028,45 @@ mod tests {
         })]);
         assert!(bridge.active_dialogue().is_none());
         assert!(bridge.find_dialogue_root(0x14, None, Some("root")).is_none());
+    }
+
+    #[test]
+    fn a_line_without_a_sound_moves_the_mouth_by_its_letters_until_it_is_skipped() {
+        let bridge = Phase2cBridge::default();
+        bridge.push_active_voice("mod-a".into(), 0x100, "Hey. What's up?".into(), 3.0, Vec::new());
+        let moved = |b: &Phase2cBridge| b.mouth(0x100).is_some_and(|m| m.iter().sum::<f32>() > 0.1);
+        let mut seen = false;
+        for _ in 0..30 {
+            bridge.tick_voices(0.02);
+            seen |= moved(&bridge);
+            assert_eq!(bridge.jaw_open(0x100), Some(0.0));
+        }
+        assert!(seen);
+        bridge.end_voice(0x100);
+        assert!(!bridge.is_talking(0x100) && bridge.mouth(0x100).is_none());
+    }
+
+    #[test]
+    fn a_line_with_a_sound_moves_the_mouth_as_loud_as_it_is_and_the_next_line_ends_it() {
+        let bridge = Phase2cBridge::default();
+        let ended = |b: &Phase2cBridge| std::mem::take(&mut b.state.lock().unwrap().ended_voices);
+        // Loud, then silent.
+        let first = bridge.push_active_voice("mod-a".into(), 0x100, "aaaaaaaa".into(), 2.0, vec![1.0, 0.0]);
+        let open = |b: &Phase2cBridge| b.mouth(0x100).unwrap().iter().sum::<f32>();
+        bridge.tick_voices(0.5);
+        assert!(open(&bridge) > 0.3);
+        bridge.tick_voices(1.0);
+        assert_eq!(open(&bridge), 0.0);
+        assert!(ended(&bridge).is_empty());
+        let second = bridge.push_active_voice("mod-a".into(), 0x100, "bb".into(), 2.0, Vec::new());
+        assert_eq!(ended(&bridge), [first]);
+        bridge.end_voice(0x100);
+        assert_eq!(ended(&bridge), [second]);
+        // One that ran out has nothing to stop.
+        bridge.push_active_voice("mod-a".into(), 0x100, "c".into(), 1.0, Vec::new());
+        bridge.tick_voices(1.1);
+        bridge.end_voice(0x100);
+        assert!(ended(&bridge).is_empty());
     }
 
     #[test]
