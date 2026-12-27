@@ -255,7 +255,7 @@ impl Phase2dState {
             .bindings
             .values()
             .any(|b| b.owner.mod_id == owner.mod_id && b.object.persist_id == id)
-            || self.vehicles.values().any(|v| {
+            || self.vehicles.values().chain(&self.returning).any(|v| {
                 v.owner.mod_id == owner.mod_id
                     && v.object.as_ref().is_some_and(|o| o.persist_id == id)
             })
@@ -265,6 +265,7 @@ impl Phase2dState {
         let claimed = self
             .vehicles
             .values()
+            .chain(&self.returning)
             .filter(|v| v.object.is_some())
             .count();
         let others = self

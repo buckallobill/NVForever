@@ -817,6 +817,21 @@ impl Phase2dState {
         }
     }
 
+    /// `token`, which cannot be drawn or has no room in the physics world, goes; its mod did
+    /// not give it up, so it is saved with its cargo, and is there for the mod's next try.
+    fn failed_vehicle(&mut self, token: HandleToken) {
+        if !self.coop_guest_mode {
+            if let Some(v) = self.vehicles.get(&token).filter(|v| !v.coop_proxy) {
+                if v.trunk_initialized {
+                    self.returning.push(v.clone());
+                } else if v.object.is_some() || !v.restored_trunk_items.is_empty() {
+                    self.saved_vehicles.push(objects::vehicle_snapshot(v, v.restored_trunk_items.clone()));
+                }
+            }
+        }
+        self.retire_vehicle(token);
+    }
+
     fn retire_vehicle(&mut self, token: HandleToken) {
         self.doors.remove(token);
         let coupled_joints: Vec<HandleToken> = self
@@ -2567,7 +2582,7 @@ impl Phase2dBridge {
         let mut st = self.lock();
         if let Some(owner) = st.vehicles.get(&token).map(|v| v.owner.clone()) {
             st.finished_handles.push((owner, token));
-            st.retire_vehicle(token);
+            st.failed_vehicle(token);
         }
     }
 
@@ -3680,7 +3695,7 @@ pub(crate) fn pre_physics_vehicles(
                     }
                     let owner = v.owner.clone();
                     st.finished_handles.push((owner, tok));
-                    st.retire_vehicle(tok);
+                    st.failed_vehicle(tok);
                     continue;
                 }
                 v.spawned_in_phys = true;

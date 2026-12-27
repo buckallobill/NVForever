@@ -60,6 +60,29 @@ fn trunk_round_trip_keeps_separate_item_groups() {
 }
 
 #[test]
+fn failed_model_keeps_claimed_cargo() {
+    for opened in [false, true] {
+        let play = crate::script_draw::tests::play_over(&[]);
+        let mut sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+        let item = FormId(0x1234);
+        sim.forms.upsert_runtime_base(misc_item(item));
+        let b = Phase2dBridge::new();
+        let own = owner("objects");
+        define(&b, &own, true);
+        let t = persistent(&b, &own, 1, "cart");
+        let cargo = SavedVehicleTrunkItem { item: item.0, count: 2, mods: 3, condition: Some(0.25), magazine: Some(4), ..Default::default() };
+        b.lock().vehicles.get_mut(&t).unwrap().restored_trunk_items.push(cargo.clone());
+        if opened { ensure_vehicle_trunk(&b, &mut sim, t, None).unwrap(); }
+        b.report_load_failed(t);
+        b.keep_own_trunks(&sim);
+        let records = b.build_save_section(&sim).unwrap().vehicles;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].trunk_items, vec![cargo]);
+        assert_eq!(records[0].object.as_ref().unwrap().persist_id, "cart");
+    }
+}
+
+#[test]
 fn an_omitted_trunk_rescues_unopened_cargo_and_an_unanswered_legacy_take() {
     let play = crate::script_draw::tests::play_over(&[]);
     let mut sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
