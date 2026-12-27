@@ -831,7 +831,7 @@ fn spawn_preview_stage(
                 let reuse = cache.map(|c| crate::codemod_gltf::GltfImageReuse::from_cache(
                     c, mod_id, limits.legacy_gltf_import,
                 )).unwrap_or_default();
-                let (uploaded, _) = reuse.upload(asset.images, &asset.roots, images);
+                let (uploaded, _) = reuse.upload(asset.images, images);
                 let root = commands
                     .spawn((
                         Name::new(format!("CodemodUiPreviewModel {mod_id}:{widget_id}")),

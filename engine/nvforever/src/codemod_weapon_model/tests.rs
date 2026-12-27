@@ -114,7 +114,7 @@ fn pictures_become_textures_and_normal_maps_turn_over() {
         mip_kind: crate::codemod_gltf_pbr::MipKind::NormalMap,
         sampler: Default::default(),
     };
-    asset.images.insert(key, picture(vec![10, 20, 30, 255]));
+    asset.images.insert(key, picture(vec![10, 20, 30, 255]).into());
     let part = &mut asset.roots[0].primitives[0];
     part.normal_image = Some(key);
     part.material.perceptual_roughness = 0.0;

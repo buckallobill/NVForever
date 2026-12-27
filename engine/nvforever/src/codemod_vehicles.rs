@@ -1036,6 +1036,50 @@ mod tests {
     use nvf_play::codemod_p2a::fnv_codemod::ScopeEvent;
 
     #[test]
+    fn a_model_read_finishing_after_eviction_cannot_seed_image_reuse() {
+        let mut cache = CodemodAssetCache::default();
+        let key = AssetCacheKey {
+            mod_id: "owner".into(), asset_path: "assets/car.glb".into(), legacy_profile: false,
+        };
+        let mut reads = ModelReads::default();
+        let mut images = Assets::<Image>::default();
+        for stale in [true, false] {
+            let (release, wait) = std::sync::mpsc::channel();
+            let job = std::thread::spawn(move || {
+                let glb = crate::codemod_gltf::tests::textured_glb(false);
+                let parsed = crate::codemod_gltf::parse_gltf_bytes(
+                    &glb, true, "assets", None, &|_, _| Err("none".into()),
+                );
+                wait.recv().unwrap();
+                parsed
+            });
+            reads.reading = Some(Reading {
+                reloads: cache.reloads_of(&key.mod_id), key: key.clone(), job,
+            });
+            if stale {
+                cache.evict_mod(&key.mod_id);
+            }
+            release.send(()).unwrap();
+            while !reads.ready() {
+                std::thread::yield_now();
+            }
+            reads.keep(
+                &mut cache, &mut Assets::default(), &mut Assets::default(),
+                &mut Assets::default(), &mut images, &mut Assets::default(),
+            );
+            assert!(reads.failed.is_empty());
+            if stale {
+                assert!(cache.entries.is_empty());
+                assert_eq!(cache.total_resident_bytes, 0);
+                assert!(images.is_empty());
+            } else {
+                assert_eq!(cache.entries[&key].image_digests.len(), 1);
+                assert_eq!(images.len(), 1);
+            }
+        }
+    }
+
+    #[test]
     fn detect_model_convention_scales_metre_blender_exports_and_preserves_legacy_units() {
         // Metre-scale +X-forward Blender export (matching truck.glb wheel hubs).
         let mut blender_parts = BTreeMap::new();
