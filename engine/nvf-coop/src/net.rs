@@ -2750,7 +2750,7 @@ impl Session {
     }
 
     fn guest_handle(&mut self, msg: Msg, from: SocketAddr, now: Instant) {
-        let Role::Guest { host, token, id, last_heard, host_lost, restarting, gone, .. } = &mut self.role else { return };
+        let Role::Guest { host, token, id, last_heard, last_hello, host_lost, restarting, asked, gone, .. } = &mut self.role else { return };
         if *gone {
             return;
         }
@@ -2823,6 +2823,15 @@ impl Session {
                 self.host_build = Some(build.clone());
                 return;
             }
+            // Who or a restart requested a new Hello. Until it goes out, even a valid
+            // answer must belong to an earlier exchange.
+            Msg::Welcome { .. } if *asked => return,
+            // A late repeat after we acknowledged part of the stream must not rewind
+            // it to an item the host has discarded (#10015). A fresh handshake clears
+            // the agreement, and a new Rel epoch resets the stream independently.
+            // [design] A delayed answer from before reassignment may even name
+            // another slot. Keep the agreement during profile verification too.
+            Msg::Welcome { .. } if (id.is_some() || self.pending_welcome.is_some()) && self.host_agreement.is_some() => return,
             Msg::Welcome { agreed, .. } => self.host_agreement = Some(agreed.clone()),
             Msg::Full { .. } | Msg::Kicked { .. } => {}
             Msg::Bye { id: 0 } if *restarting => {}
@@ -2835,6 +2844,8 @@ impl Session {
             // the game need a restart notice; first-time guests simply resume joining.
             if id.is_some() || self.pending_welcome.is_some() {
                 *restarting = true;
+                *asked = true;
+                *last_hello = None;
                 *last_heard = now;
                 self.pending_welcome = None;
                 self.host_agreement = None;
@@ -2857,9 +2868,6 @@ impl Session {
             if (was_restarting || *host_lost || *id != Some(*given)) && self.verify_host_profile && agreed.has(features::JOIN_DIAG) {
                 // The old slot may now belong to another guest. Do not send its state or
                 // report HostBack while the new host's profile can still be rejected.
-                if self.pending_welcome.as_ref().is_some_and(|p| p.given == *given) {
-                    return;
-                }
                 let same_slot = id.take() == Some(*given);
                 self.pending_welcome = Some(PendingWelcome { given: *given, same_slot, requested: now, assembler: None });
                 self.hear_anew();
@@ -2885,9 +2893,6 @@ impl Session {
                     }
                     self.push_event(Event::Welcomed(given));
                 }
-                // A Welcome answers a Hello, and the host starts this guest's stream again
-                // for each one (a known token), or never had it (a host started again): so
-                // does this game.
                 self.hear_anew();
             }
             Msg::Full { .. } => {
