@@ -42,6 +42,12 @@ struct Stats {
 }
 
 impl AnimObjects {
+    /// Find the actual IDLE linked by an ANIO in this load order. Two records
+    /// playing the same clip need not hold the same prop.
+    pub(crate) fn idle_for_object(&self, edid: &str) -> Option<u32> {
+        self.by_idle.iter().find_map(|(&idle, objects)| objects.iter().any(|(name, _)| name.eq_ignore_ascii_case(edid)).then_some(idle))
+    }
+
     pub fn build(world: &WorldData) -> AnimObjects {
         let mut issues = fnv_sim::extract::Issues::default();
         let all = fnv_actor::idle::anim_objects(world.lo, world.schema, &mut issues);
@@ -352,6 +358,16 @@ mod tests {
     use fnv_nif::anim::{Channel, Sequence, Track, TrackData, ValueTrack};
     use nvf_assets::anim_play::Clip;
     use nvf_assets::model::{PreparedModel, Rig, RigNode, RigShape};
+
+    #[test]
+    fn the_hand_prop_selects_its_own_idle_from_the_loaded_records() {
+        let objects = AnimObjects {
+            by_idle: HashMap::from([(41, vec![("Cup".into(), "cup.nif".into())]), (42, vec![("Flask".into(), "flask.nif".into())])]),
+            ..default()
+        };
+        assert_eq!(objects.idle_for_object("FLASK"), Some(42));
+        assert_eq!(objects.idle_for_object("missing"), None);
+    }
 
     /// #3610, #6944: a meal hung from `Bip01`, the accumulation root the animator holds
     /// at the identity, hangs from `Bip01 NonAccum`, which the eating clip poses; a
