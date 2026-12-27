@@ -87,6 +87,7 @@ fn plugin_bytes() -> Vec<u8> {
         glob(0x902, "GameDay", 19.0),
         glob(0x903, "GameHour", 9.0),
         glob(0x904, "GameDaysPassed", 1.0),
+        glob(0x905, "ResetCount", 0.0),
     ]
     .concat();
     let refs = [placed(GUARD_REF, GUARD, 0.0), placed(RAIDER_REF, RAIDER, 300.0)].concat();
@@ -302,6 +303,34 @@ fn a_cell_reset_runs_on_reset_and_a_plain_reload_does_not() {
     g.player_entered(Some(FormId(CELL_A)));
     assert_eq!(g.take_cell_resets().len(), 1);
     assert_eq!(local(&g, 3), 1.0, "OnReset after the reset");
+}
+
+#[test]
+fn a_guest_resets_the_cell_without_running_world_reset_blocks() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.world_logic_off = true;
+    g.player_entered(Some(FormId(CELL_B)));
+    g.world.advance_hours(72.0).unwrap();
+    g.player_entered(Some(FormId(CELL_A)));
+    assert_eq!(g.take_cell_resets().len(), 1, "the cell still resets");
+    assert_eq!(local(&g, 3), 0.0, "the host owns the script");
+}
+
+#[test]
+fn a_connected_guest_hears_the_local_reset_event_once() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.coop_guest = true;
+    g.world_logic_off = true;
+    g.run_source(r#"SetEventHandler "OnReset" (Begin Function {}
+Set ResetCount To ResetCount + 1
+End)"#, Default::default()).unwrap();
+    g.player_entered(Some(FormId(CELL_B)));
+    g.world.advance_hours(72.0).unwrap();
+    g.player_entered(Some(FormId(CELL_A)));
+    assert_eq!(g.world.global(FormId(0x905)).unwrap(), 1.0);
+    assert_eq!(local(&g, 3), 0.0);
 }
 
 #[test]

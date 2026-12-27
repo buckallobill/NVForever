@@ -236,7 +236,14 @@ impl Game<'_> {
         refs.dedup();
         for r in refs {
             if self.present(r) {
-                self.ref_event(r, crate::game::event::ON_RESET, Some(fnv_script::vm::Value::Ref(r.0)), None);
+                // [design] Local handlers still hear the reset. Only the host
+                // runs the placed reference's own world script.
+                let subject = Some(fnv_script::vm::Value::Ref(r.0));
+                if self.world_logic_off {
+                    self.ext_event(crate::game::event::ON_RESET, r, subject);
+                } else {
+                    self.ref_event(r, crate::game::event::ON_RESET, subject, None);
+                }
             }
         }
     }
