@@ -3103,7 +3103,7 @@ fn take_events(
     let mut notes = Vec::new();
     let mut refusal: Option<nvf_coop::join_error::JoinError> = None;
     // The guests that will say which run they are on a new stream ([`Event::Run`]).
-    let says_run: Vec<u8> = if is_host {
+    let says_run: Vec<u8> = if is_host && coop.share_poses.is_some() {
         (1..=net::MAX_GUESTS as u8).filter(|&id| link.supports_peer(id, net::CHARACTER_FEATURE)).collect()
     } else {
         Vec::new()
@@ -3212,10 +3212,10 @@ fn take_events(
                     p.reset_reload();
                 }
                 note_loading(p, state.loading(), now);
-                p.samples.push_back((now, state));
-                while p.samples.len() > 16 {
+                while p.samples.len() >= 16 {
                     p.samples.pop_front();
                 }
+                p.samples.push_back((now, state));
                 // A pose a mod holds on it: kept to blend between; none once it rides no more.
                 if p.rider.is_some() && (state.loading() || state.more & net::more_flag::RIDING == 0
                     || p.samples.iter().rev().nth(1).is_some_and(|(_, s)| s.place != state.place)) {

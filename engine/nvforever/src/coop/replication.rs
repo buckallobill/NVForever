@@ -834,6 +834,7 @@ pub(super) fn replicate(
     player: Option<Res<Player>>,
     (grab, mut phys, mut repose, mut changed): (Option<Res<nvf_play::grab::GrabState>>, Option<ResMut<nvf_play::phys::PhysState>>, MessageWriter<nvf_play::RefRepose>, MessageWriter<nvf_play::RefChanged>),
     (solo, nav): (Option<Res<nvf_play::save::SoloBase>>, Option<Res<crate::nav::NavState>>),
+    hooks: Option<Res<nvf_play::codemod_p2b::Phase2bEventQueue>>,
 ) {
     let started = Instant::now();
     let now = time.elapsed_secs();
@@ -867,7 +868,8 @@ pub(super) fn replicate(
     // the host's to every guest.
     send_carry(coop, &sim.world, grab.as_deref(), phys.as_deref(), now);
     let moved = if host {
-        host_side(coop, sim, script.as_deref_mut(), (actor_world.as_deref(), nav.as_deref().map(|n| n.graph.as_ref())), phys.as_deref(), now)
+        let hear_blasts = hooks.is_some_and(|q| q.wants(nvf_play::codemod_p2b::Phase2bHook::Explosion));
+        host_side(coop, sim, script.as_deref_mut(), (actor_world.as_deref(), nav.as_deref().map(|n| n.graph.as_ref()), hear_blasts), phys.as_deref(), now)
     } else if solo.is_none() {
         // Not before this game is kept as the guest's own (`nvf_play::save::SoloBase`,
         // coop.rs module notes): what the host's stream changes here (an NPC dressed as the
@@ -968,7 +970,7 @@ fn send_carry(coop: &mut Coop, world: &fnv_sim::World, grab: Option<&nvf_play::g
 }
 
 /// The host's side; the references a guest's carry moved (their collision follows).
-fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Option<&mut nvf_play::script::ScriptState>, (aw, nav): (Option<&ActorWorld>, Option<&fnv_nav::NavGraph>), phys: Option<&nvf_play::phys::PhysState>, now: f32) -> Vec<u32> {
+fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Option<&mut nvf_play::script::ScriptState>, (aw, nav, hear_blasts): (Option<&ActorWorld>, Option<&fnv_nav::NavGraph>, bool), phys: Option<&nvf_play::phys::PhysState>, now: f32) -> Vec<u32> {
     let mut moved = Vec::new();
     let Some(link) = coop.link.as_ref() else { return moved };
     let r = &mut coop.repl;
@@ -1277,7 +1279,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                         r.blasts_in.push(b);
                     }
                     // The water a blast throws up is not an explosion of its own.
-                    if b.look != Blast::SURFACE && r.guest_booms.len() < GUEST_BOOMS_MAX {
+                    if hear_blasts && b.look != Blast::SURFACE && r.guest_booms.len() < GUEST_BOOMS_MAX {
                         r.guest_booms.push((id, b));
                     }
                     r.blasts.push((Some(id), None, b));
