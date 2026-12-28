@@ -2639,3 +2639,63 @@ still need runtime checks after this review revision.
     while cold (no previous outline image on screen yet) with `res_scale > 1` scales the
     per-frame budget by `res_scale^2` clamped to `6x` (`1..=6`).
 
+### First-person Pip-Boy blended/additive glow depth-write
+
+- [design] In `nvforever::player_body` (`pipboy_arms_material`),
+  `nvf_assets::nif_material` (`FIRST_PERSON_DEPTH_CUT`), and
+  `nvf_assets::nif_material.wesl`, non-refracting `AlphaMode::Blend` and `AlphaMode::Add`
+  shapes qualify only if a first-person rig has an unbacked `PipBoyPart::Screen`
+  (see below), even if the screen and floating panels are separate parts.
+  A material-backed CRT alone keeps the original depth and alpha cut on soft
+  button glows and other blends. On a transmitting rig, shapes in the Pip-Boy
+  biped slot (`1 << 6`), `PipBoyPart::Glow(_)` and bound glow siblings — excluding `PipBoyPart::Screen` and `PipBoyPart::Glare`, which
+  are handled separately — enable squeezed first-person `depth_write = true`
+  with `alpha_cut = alpha_cut.max(BLEND_DEPTH_CUT)` (`0.05`). On forward first-person
+  depth-writing pipelines (`FIRST_PERSON_DEPTH_CUT`), `AlphaMode::Add` defers the
+  `alpha_cut` test to post-lighting/emissive evaluation (`pow(max(out.color.rgb), 1/2.2) *
+  saturate(add_a) < alpha_cut`, using the final `add_whole`/`falloff` alpha convention),
+  discarding transparent corners while preserving dark lit highlights, reflections, and
+  emissive glows and leaving ordinary world additive materials unchanged.
+- [hypothesis] Original-game depth-write behavior for additive Pip-Boy subshapes is
+  inferred from NIF `BSShaderFlags2::ZBuffer_Write` and visual comparison; no game
+  executable was inspected.
+
+
+### Unbacked device screens (#5474)
+
+- [documented: nif.xml, NiAVObject Properties, NiMaterialProperty Alpha,
+  NiAlphaProperty Flags and BSShaderNoLightingProperty] The shader, material
+  and blend properties are separate references on a shape. Alpha one on
+  an existing material and an absent material can be distinguished.
+- [design] On a claimed first-person menu display only, NVForever treats
+  an unlit surface without either material or alpha property as transmitting
+  the scene. A backed display keeps its opaque undercoat. This is a renderer
+  choice, not a general transparency rule for unlit NIF geometry.
+- [design] Clear the transmitting canvas to transparent black. Retain the
+  actual background, scanline and UI coverage drawn into it. Combine its
+  light with the uncovered share of the opaque scene copy, filtered at the
+  current image-space blur radius. Replace the scene once at the far
+  end of first-person depth before blending the model's other layers.
+  Keep the sharp foreground depth and
+  screen grade marker separate from canvas alpha. The screen has no built-in
+  frame or controls. The model supplies those layers.
+- [design] Evaluate coverage of depth-writing additive cards in the same
+  display units as their blend. Applying a linear-light threshold to their
+  display contribution erased low-coverage edges before blending.
+- [design] For an unbacked display, a separate initially hidden lit
+  shape under the same source parent with the same base texture and
+  no explicit blend is treated as a shade when revealed. Use the
+  background layer's opacity as the shade strength. No sibling is
+  invented and visibility still comes from the model and script.
+- [design] A visible additive sibling of a page glow under the same
+  source parent in an unbacked display part follows the page's visibility
+  and culling policy. It adds no pointer hit target. Hidden inputs and
+  live hide flags stay under script control.
+- [design] The transmitted scene uses a normalized nine-by-nine tent
+  over the blur reach, with a half-texel paired sample footprint to
+  avoid repeating sharp edges on a coarse regular grid.
+- [design] The beam and particle near-eye fade belongs to effects in
+  the world. A first-person page's additive companion retains the
+  texture's coverage at the arm's distance, as does the glare layer.
+  Its material alpha, visibility, depth test and contribution cutoff
+  still apply.

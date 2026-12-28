@@ -576,6 +576,12 @@ fn item_sound(ws: &mut WorldSounds, sfx: Option<&Sfx>, item: FormId, up: bool) -
 }
 
 impl WorldSounds {
+    /// Whether an activation of `reference` by hand plays its own activation sound
+    /// ([`Activated`]).
+    pub fn activation_sounds(&self, sim: &SimState, reference: u32) -> bool {
+        sim.base_of(reference).is_some_and(|b| self.forms.activators.contains_key(&b))
+    }
+
     /// The sound an item makes when picked up (`up`) or put down, for the menus
     /// (`crate::ui_sounds`): as [`item_sound`] picks it.
     pub fn item_sound_of(&mut self, sfx: Option<&Sfx>, item: FormId, up: bool) -> Option<FormId> {
@@ -586,6 +592,11 @@ impl WorldSounds {
     /// weapon firing sounds).
     pub fn sound_extender(&self) -> &fnv_game::sound_extender::SoundExtenderTable {
         &self.sound_extender
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_forms(forms: SoundForms) -> Self {
+        Self { forms, ..Default::default() }
     }
 
     #[cfg(test)]

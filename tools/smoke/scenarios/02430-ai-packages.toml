@@ -13,8 +13,13 @@ expect = [
   # actor-behaviour.md §5.3 (2026-10-10). Main gave other figures on 2026-10-11 (below);
   # the doc's need an update or an explanation (docs/owner-review.md, "Smoke tests reworked").
   { json = "actor_package_pairs", schema = "fnv.ai.reach/1", equals = 15603, known_failing = "main 2026-10-11: 16,935" },
-  { json = "verdicts.reachable", schema = "fnv.ai.reach/1", equals = 9488, known_failing = "main 2026-10-11: 10,258" },
-  { json = "verdicts.reachable with a key the actor carries", schema = "fnv.ai.reach/1", equals = 18 },
+  { json = "verdicts.reachable", schema = "fnv.ai.reach/1", equals = 9488, known_failing = "main 2026-10-11: 10,258; main 2026-12-28: 10,481 (#10219)" },
+  # 18 -> 31, and the 61 below, since fb272f4518 (#10219): a locked door that opens in place
+  # is judged too. Of the 10,555 pairs "reachable" before it, 13 need a key the actor carries,
+  # 61 pass only while the door is open, and 10,481 stay; no other verdict changes (measured
+  # 2026-12-28: the 0.10.2 fnvtool against one of main)
+  { json = "verdicts.reachable with a key the actor carries", schema = "fnv.ai.reach/1", equals = 31 },
+  { json = "verdicts.only past a locked door that opens in place (shut only while a player is there)", schema = "fnv.ai.reach/1", equals = 61 },
   { json = "verdicts.stays where it is", schema = "fnv.ai.reach/1", equals = 1571, known_failing = "main 2026-10-11: 1,602" },
   { json = "verdicts.never chosen: needs a linked reference the actor lacks", schema = "fnv.ai.reach/1", equals = 2810, known_failing = "main 2026-10-11: 3,185" },
   { json = "verdicts.nowhere to go: the location is the player, who is nowhere yet", schema = "fnv.ai.reach/1", equals = 177, known_failing = "main 2026-10-11: 182" },
@@ -25,13 +30,13 @@ expect = [
   { json = "verdicts.reachable from where a script moves it (MoveTo)", schema = "fnv.ai.reach/1", equals = 122, label = "reached from a script's MoveTo target: 122 pairs" },
   # main on 2026-10-11, so any change shows here and gets explained
   { json = "actor_package_pairs", schema = "fnv.ai.reach/1", equals = 16935, label = "pairs as on main 2026-10-11: 16,935" },
-  { json = "verdicts.reachable", schema = "fnv.ai.reach/1", equals = 10258, label = "reachable as on main 2026-10-11: 10,258", known_failing = "main 2026-10-17 (6a53e8e7): 10,403; with every package type carried out (Escort, Find, Use Item At, Ambush, Flee, actor-behaviour.md §5.10): 10,620" },
+  { json = "verdicts.reachable", schema = "fnv.ai.reach/1", equals = 10258, label = "reachable as on main 2026-10-11: 10,258", known_failing = "main 2026-10-17 (6a53e8e7): 10,403; with every package type carried out (Escort, Find, Use Item At, Ambush, Flee, actor-behaviour.md §5.10): 10,620; main 2026-12-28: 10,481 (#10219)" },
   { json = "verdicts.stays where it is", schema = "fnv.ai.reach/1", equals = 1602, label = "staying as on main 2026-10-11: 1,602", known_failing = "main 2026-10-17 (6a53e8e7): 1,691; with every package type carried out (Finds near the current location, Flees without a destination, §5.10): 1,835" },
   # actor-behaviour.md §5.10 (2026-10-17): no package type is left "not carried out".
   { json = "verdicts.not carried out yet: an ambush or flee package", schema = "fnv.ai.reach/1", count = 0, label = "Ambush and Flee Not Combat carried out" },
   { json = "verdicts.not carried out yet: a package that searches for or uses an object", schema = "fnv.ai.reach/1", count = 0, label = "Find and Use Item At carried out" },
   { json = "verdicts.not carried out yet: a package that leads its target", schema = "fnv.ai.reach/1", count = 0, label = "Escort carried out" },
-  { json = "verdicts.reachable", schema = "fnv.ai.reach/1", equals = 10258, label = "reachable as on main 2026-10-11: 10,258", known_failing = "main b762654e 2026-10-17: a fnvtool built from origin/main gives 10,403 reachable and 1,691 staying (the Oct 16 build gave 10,258 / 1,602); the change came with a main merge after 2026-10-16, not looked at (claude/flee-hide does not change the counts)" },
+  { json = "verdicts.reachable", schema = "fnv.ai.reach/1", equals = 10258, label = "reachable as on main 2026-10-11: 10,258", known_failing = "main b762654e 2026-10-17: a fnvtool built from origin/main gives 10,403 reachable and 1,691 staying (the Oct 16 build gave 10,258 / 1,602); the change came with a main merge after 2026-10-16, not looked at (claude/flee-hide does not change the counts); main 2026-12-28: 10,481 (#10219)" },
   { json = "verdicts.stays where it is", schema = "fnv.ai.reach/1", equals = 1602, label = "staying as on main 2026-10-11: 1,602", known_failing = "main b762654e 2026-10-17: a fnvtool built from origin/main gives 10,403 reachable and 1,691 staying (the Oct 16 build gave 10,258 / 1,602); the change came with a main merge after 2026-10-16, not looked at (claude/flee-hide does not change the counts)" },
   { json = "verdicts.never chosen: needs a linked reference the actor lacks", schema = "fnv.ai.reach/1", equals = 3185, label = "never chosen as on main 2026-10-11: 3,185", known_failing = "main 2026-12-14 (185143dfbb, #7659): 3,134; a Follow package aimed at a linked reference the actor lacks is chosen and the actor stays (observed, issue #6030, packages.md §3): 51 pairs went from never chosen to stays where it is (1,872 to 1,923), read from fnvtool built at 185143dfbb and at its parent (#8851)" },
   { json = "verdicts.nowhere to go: the location is the player, who is nowhere yet", schema = "fnv.ai.reach/1", equals = 182, label = "at the player as on main 2026-10-11: 182" },

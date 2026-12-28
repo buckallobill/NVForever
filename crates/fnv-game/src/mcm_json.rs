@@ -203,14 +203,13 @@ fn json_f64(v: Option<&Json>, default: f64) -> f64 {
     if raw.is_finite() { raw } else { default }
 }
 
-fn json_version_str(v: Option<&Json>) -> Option<String> {
+// Only an omitted version permits a presence-only requirement [design].
+fn json_version_str(v: Option<&Json>) -> Result<Option<String>, String> {
     match v {
-        Some(Json::String(s)) => {
-            let t = s.trim();
-            (!t.is_empty()).then(|| t.to_owned())
-        }
-        Some(Json::Number(n)) => Some(n.to_string()),
-        _ => None,
+        None => Ok(None),
+        Some(Json::String(s)) if !s.trim().is_empty() => Ok(Some(s.trim().to_owned())),
+        Some(Json::Number(n)) => Ok(Some(n.to_string())),
+        _ => Err("invalid requirement version".into()),
     }
 }
 
@@ -240,10 +239,10 @@ pub fn parse_mcm_json(json_text: &str, translations: &BTreeMap<String, String>) 
             let kind = r.get("type").and_then(Json::as_str).unwrap_or("");
             match kind.to_ascii_lowercase().as_str() {
                 "dll" => {
-                    if let Some(f) = json_str(r.get("file")).or_else(|| json_str(r.get("name"))) {
-                        let min_version = json_version_str(r.get("version"));
-                        requirements.push(McmJsonRequirement::Dll { file: f, min_version });
-                    }
+                    let file = json_str(r.get("file")).or_else(|| json_str(r.get("name")))
+                        .ok_or("missing DLL requirement name")?;
+                    let min_version = json_version_str(r.get("version"))?;
+                    requirements.push(McmJsonRequirement::Dll { file, min_version });
                 }
                 "file" => {
                     if let Some(f) = json_str(r.get("file")) {
@@ -256,7 +255,7 @@ pub fn parse_mcm_json(json_text: &str, translations: &BTreeMap<String, String>) 
                     }
                 }
                 "nvse" => {
-                    let v = json_version_str(r.get("version")).unwrap_or_default();
+                    let v = json_version_str(r.get("version"))?.unwrap_or_default();
                     requirements.push(McmJsonRequirement::Nvse(v));
                 }
                 _ => {}
@@ -534,16 +533,20 @@ const SUPPORTED_NVSE_VERSION: (u32, u32, u32) = (6, 4, 9);
 /// Parse an NVSE version string (`"6"`, `"6.3"`, `"6.49"`, `"6.4.9"`) and verify that
 /// NVForever's reported xNVSE `6.4.9` satisfies it [design].
 pub fn nvse_version_satisfied(raw: &str) -> bool {
-    let trimmed = raw.trim().trim_matches('"').trim_start_matches(['v', 'V']);
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
         return true;
     }
+    let trimmed = trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed);
     let parts: Vec<&str> = trimmed.split('.').collect();
     if parts.is_empty() || parts.len() > 3 {
         return false;
     }
     let mut nums = [0u32; 3];
     for (i, part) in parts.iter().enumerate() {
+        if !part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
         let Ok(n) = part.parse::<u32>() else {
             return false;
         };
@@ -558,48 +561,31 @@ pub fn nvse_version_satisfied(raw: &str) -> bool {
     SUPPORTED_NVSE_VERSION >= req
 }
 
-/// Support status of an extender DLL in NVForever [design].
-///
-/// Separates plugins with an observed/known numeric version from plugins whose presence
-/// NVForever implements (`fnv_script::vm::jip::PLUGINS`, `UNOBSERVED_VERSION`) without an
-/// observed version number. Versioned requirements (`version: Some(_)`) are rejected for
-/// `PresentUnversioned` plugins rather than spoofing an unbounded version.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum PluginSupport {
-    Versioned(f64),
-    PresentUnversioned,
-}
+pub use fnv_script::vm::PluginSupport;
 
-/// Resolve a DLL requirement filename (with or without path or `.dll` suffix) against
-/// NVForever's actual implemented extender plugins (`nvse_plugins::DLLS` and
-/// `fnv_script::vm::jip::PLUGINS`). Unknown or unsupported DLLs return `None` [design].
+/// Native requirements accept registered names and DLL paths. Keep the game-dependent
+/// MCM shim distinct from the registered MCM Extensions plugin [design].
 pub fn supported_dll(g: &Game<'_>, raw_name: &str) -> Option<PluginSupport> {
-    let norm = raw_name.trim().replace('\\', "/");
-    let file = norm.rsplit('/').next().unwrap_or(&norm);
-    let stem = file
-        .strip_suffix(".dll")
-        .or_else(|| file.strip_suffix(".DLL"))
-        .unwrap_or(file)
-        .to_ascii_lowercase();
-    match stem.as_str() {
-        "jip_nvse" => Some(PluginSupport::Versioned(57.30)),
-        "johnnyguitar" | "johnnyguitarnvse" => Some(PluginSupport::Versioned(528.0)),
-        "showoffnvse" | "showoff_nvse" => Some(PluginSupport::Versioned(184.0)),
-        "knvse" => Some(PluginSupport::Versioned(37.0)),
+    let file = raw_name.trim().rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+    let stem = file.strip_suffix(".dll").unwrap_or(&file);
+    match stem {
         "mcm" => crate::mcm_shim::effective_mcm_mod_index(g)
             .map(|_| PluginSupport::Versioned(crate::mcm_shim::MCM_VERSION_VALUE)),
         "nvse_1_4" | "nvse_steam_loader" => Some(PluginSupport::Versioned(6.49)),
-        "nvse_stewie_tweaks" | "stewie_tweaks" => Some(PluginSupport::Versioned(975.0)),
-        "ui_organizer" | "uio" => Some(PluginSupport::PresentUnversioned),
-        "supnvse" | "sup_nvse" => Some(PluginSupport::PresentUnversioned),
-        "climatecontrol" => Some(PluginSupport::PresentUnversioned),
-        "anhnvse" => Some(PluginSupport::PresentUnversioned),
-        "improvedconsole" => Some(PluginSupport::Versioned(3.0)),
-        "nvse_engine_optimizations" => Some(PluginSupport::Versioned(100.0)),
-        "highreslocalmaps" => Some(PluginSupport::Versioned(12.0)),
-        "ttw_nvse" => Some(PluginSupport::Versioned(1.0)),
-        _ => None,
+        _ => fnv_script::vm::plugin_support(stem)
+            .or_else(|| g.dynamic_plugin_version(stem).map(PluginSupport::Versioned)),
     }
+}
+
+/// Accept a nonnegative integer or decimal with one optional version prefix [design].
+fn dll_minimum(raw: &str) -> Option<f64> {
+    let raw = raw.trim();
+    let digits = raw.strip_prefix(['v', 'V']).unwrap_or(raw);
+    let valid = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    if !digits.split('.').all(valid) {
+        return None;
+    }
+    digits.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 /// Check whether a JSON mod's `requirements[]` are satisfied against the active `Game`
@@ -634,10 +620,10 @@ pub fn requirements_met(
                     let PluginSupport::Versioned(have) = support else {
                         return false;
                     };
-                    let Ok(need) = req_ver.trim().trim_start_matches(['v', 'V']).parse::<f64>() else {
+                    let Some(need) = dll_minimum(req_ver) else {
                         return false;
                     };
-                    if !need.is_finite() || have < need {
+                    if have < need {
                         return false;
                     }
                 }
@@ -1263,6 +1249,8 @@ mod tests {
         assert!(!nvse_version_satisfied("6.5.0"));
         assert!(!nvse_version_satisfied("7.0"));
         assert!(!nvse_version_satisfied("not-a-version"));
+        assert!(!nvse_version_satisfied("vv6"));
+        assert!(!nvse_version_satisfied("+6"));
     }
 
     #[test]

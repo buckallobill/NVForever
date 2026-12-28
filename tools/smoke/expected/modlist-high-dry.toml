@@ -12,11 +12,17 @@
 # before raising anything). A change to the mod list itself changes these too: write the
 # new summary here.
 
+# 1730 -> 1699 picked, 1695 from source (31 fewer units, #10269), measured 2026-12-28. The list is as it
+# was: a fnvtool of 2026-11-30 still picks 1730 of it. A unit is picked when its compiled bytes
+# hold a call the function table lacks or cannot read; the table now has the layout of many
+# more extender calls, so these units run from their own bytes. In every plugin that lost
+# units at least as many became readable. The 3 whose plugin lost just what became readable
+# recompile to the text of their bytes (fnvtool script compile --unit).
 [summary]
-units_picked = 1730
-units_from_source = 1721
-units_kept_bytes = 9
+units_picked = 1699
+units_from_source = 1695
+units_kept_bytes = 4
 # Functions the scripts call that NVForever has no entry for (their calls do nothing).
 # -> 10 measured after the base took in #2320's unlisted JIP commands and #2335's
 # MoveToMarker alias; the 10 left are Blue Moon's 11 without fLuckSaveMult.
-"unknown_functions.#" = 10
+"unknown_functions.#" = 3

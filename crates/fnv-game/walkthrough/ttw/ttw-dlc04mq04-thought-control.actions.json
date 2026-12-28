@@ -17,7 +17,7 @@
     {"op": "get_quest", "quest": "DLC04MQ04", "fields": ["running", "stage", "objective.10.displayed"], "label": "milestone: DLC04MQ04 10, talk to Desmond"},
     {"op": "note", "text": "Travel stand-in: up the road to Calvert Mansion and Desmond."},
     {"op": "move_player", "to": "DLC04DesmondREF"},
-    {"op": "talk", "actor": "DLC04DesmondREF", "label": "desmond: I knew it was that little bastard"},
+    {"op": "talk", "actor": "DLC04DesmondREF", "label": "desmond: knows his enemy now"},
     {"op": "choose", "topic": "DLC04MQ01DesmondST10Greeting3", "label": "you want me to do something else"},
     {"op": "choose", "topic": "DLC04MQ01DesmondST10Greeting3b", "label": "you're damn right"},
     {"op": "choose", "topic": "DLC04MQ01DesmondST10Greeting3a1", "label": "the professor's messages"},

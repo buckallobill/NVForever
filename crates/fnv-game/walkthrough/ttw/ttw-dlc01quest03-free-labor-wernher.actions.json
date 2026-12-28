@@ -28,7 +28,7 @@
     {"op": "advance_seconds", "seconds": 1},
     {"op": "get_quest", "quest": "DLC01Quest03", "fields": ["stage", "objective.10.displayed"], "label": "milestone: DLC01Quest03 10, talk to Ashur"},
     {"op": "move_player", "to": "DLC01AshurREF"},
-    {"op": "talk", "actor": "DLC01AshurREF", "label": "ashur: nice work in the hole, new blood"},
+    {"op": "talk", "actor": "DLC01AshurREF", "label": "ashur: praises the fights in the Hole"},
     {"op": "choose", "topic": "DLC01AshurMeeting01A", "label": "I heard you're looking for help"},
     {"op": "note", "text": "Ashur's two ways of asking about Wernher by a lie (DLC01AshurMeeting02A and 02B) are Fallout 3 style Speech challenges (INFO 0x0C001863 Very Hard, 0x0C00185F Average [observed]): failed, Ashur answers with SpeechChallengeFailure INFO 0x0C00185A, whose choices are the WernherOffer topics. The chain takes the honest answer (DLC01AshurMeeting02C, no challenge) to the same choices, so the run does not hang on a roll."},
     {"op": "choose", "topic": "DLC01AshurMeeting02C", "label": "yes, I know Wernher"},

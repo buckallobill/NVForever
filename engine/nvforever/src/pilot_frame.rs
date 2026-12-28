@@ -14,14 +14,6 @@ use std::time::{Duration, Instant};
 const TICK: Duration = Duration::from_nanos(16_666_667);
 const DRAW_INTERVAL: Duration = Duration::from_nanos(66_666_667);
 pub const FRAME_CAP: u32 = 60;
-const MAX_SPEED: u32 = 12;
-
-pub fn parse_speed(text: &str) -> Result<f64, String> {
-    text.parse::<f64>()
-        .ok()
-        .filter(|speed| (1.0..=f64::from(MAX_SPEED)).contains(speed))
-        .ok_or_else(|| format!("pilot speed must be a number from 1 to {MAX_SPEED}"))
-}
 
 #[derive(ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash)]
 struct PilotFrame;
@@ -120,16 +112,6 @@ mod tests {
     use clap::Parser;
 
     #[test]
-    fn speed_accepts_only_the_bounded_finite_range() {
-        for value in ["1", "2.5", "4.0", "6", "8", "12"] {
-            assert!(parse_speed(value).is_ok());
-        }
-        for value in ["0", "12.01", "NaN", "inf", "garbage"] {
-            assert!(parse_speed(value).is_err());
-        }
-    }
-
-    #[test]
     fn flags_require_the_pilot_and_fast_voice_requires_silence() {
         for flag in [
             "--pilot-fast-voice",
@@ -176,7 +158,7 @@ mod tests {
     #[test]
     fn fixed_main_substeps_share_one_extraction_and_keep_messages() {
         check_substeps(2.5, [2, 3]);
-        check_substeps(f64::from(MAX_SPEED), [12, 12]);
+        check_substeps(f64::from(nvf_cli::MAX_SPEED), [12, 12]);
     }
 
     fn check_substeps(speed: f64, steps: [usize; 2]) {

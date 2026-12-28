@@ -1,17 +1,13 @@
-# How long does a get-up last, and when does a stimpak heal within its idle?
+# How long does a get-up last, and when can the actor act again?
 
 Priority: P2
 Needs: base game only; a job script on the airport save, as p98e_idle_length_and_fades_9506's.
-Spec: #10179; [idles.md §3](../../spec-notes/idles.md); `engine/nvforever/src/idles.rs` (`lasts_its_fades`), `engine/nvforever/src/player_knockdown.rs`, `engine/nvforever/src/npc_stimpaks.rs`
+Spec: #10179; [idles.md §3](../../spec-notes/idles.md); `engine/nvforever/src/idles.rs` (`lasts_its_fades`), `engine/nvforever/src/player_knockdown.rs`
 
-An idle played by `PlayIdle` on a standing actor holds its first pose while it fades in, plays its clip, and holds its last pose while it fades out. Whether that holds for these two was not measured. Both change how a fight plays, so NVForever has left them as they were.
+An idle played by `PlayIdle` on a standing actor holds its first pose while it fades in, plays its clip, and holds its last pose while it fades out. Whether that holds for getting up after a knockdown was the question. (The stimpak of the file's name is settled: idles.md §3, #10288.)
 
-In the original, with samples every few frames and three trials each:
+**Partial answer, 2026-12-27** [observed: p117a_npc_get_up_10179, p117b_player_get_up_10179; six trials each, `PushActorAway`]: the get-up idle lasts 2.18 to 2.27 s for a 2.0 s clip, for an NPC and for the player, whichever side they were pushed from. The first pose is not held for long: the body is clearly moving within 0.15 s. The player walks within one or two samples of the idle's end, an NPC about 0.3 s after it.
 
-1. **An NPC gets up.** Knock one down (`PushActorAway` or a fatigue knockout) and sample its knocked state (`GetKnockedState`), `IsIdlePlaying`, its position and the angles of a few bones from before it rises until it stands. When does the get-up clip start, how long does it run against its file's length, and is the first pose held or does the body go straight from the ragdoll's pose into the movement?
-2. **When can it act again?** The first moment it walks or attacks, against the end of the clip.
-3. **The player gets up**, the same samples: how long until control comes back? Both sides, face up and face down.
-4. **An NPC's stimpak.** Hurt an NPC that carries one in a fight, and sample its health and `IsIdlePlaying`: how long after the idle begins does the health rise, at once or over time, and how long does the idle last against its clip?
-5. The same with the NPC walking: is it any different?
+**Still open:** when an NPC can attack again after it got up.
 
-NVForever now: 1 to 3, the clip runs from the first moment and fades in over the ragdoll's pose, and the actor is up when the clip ends; 4, the health rises at half of the clip [hypothesis], and the NPC is done with the stimpak when the clip ends.
+NVForever now: the player's clip runs from the first moment, laid where the ragdoll lay with no fade-in (unconscious.md §5.4), and the actor is up when the clip ends, about 0.2 s before the original's.

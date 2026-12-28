@@ -20,8 +20,10 @@
 //!   start does not wait on a driver that hangs.
 //!
 //! On DX12 it adds which shader compiler wgpu was given, read as Bevy reads it
-//! (`WGPU_DX12_COMPILER`, else DXC when `dxcompiler.dll` is in the working folder, else FXC)
-//! [documented: vendored bevy_render `settings.rs`].
+//! (`WGPU_DX12_COMPILER`, else DXC when `dxcompiler.dll` is beside the exe, else FXC)
+//! [documented: vendored bevy_render `settings.rs`, `dx12_compiler_choice`]. Only the exe's
+//! own folder is looked at, never the working folder, which whoever starts the game picks
+//! (#10259); the Windows release ships the file there (docs/releasing.md).
 
 use bevy::prelude::*;
 use bevy::render::renderer::RenderAdapterInfo;
@@ -60,12 +62,13 @@ fn explain(backend: wgpu::Backend, chosen: &str, env: Option<&str>, probe: impl 
     })
 }
 
-/// The DX12 shader compiler wgpu was given, as Bevy chooses it (module notes).
-fn dx12_compiler(env: Option<&str>, dxc_here: bool) -> String {
-    match env {
-        Some(v) => format!("WGPU_DX12_COMPILER={v}"),
-        None if dxc_here => "DXC (dxcompiler.dll in the working folder)".into(),
-        None => "FXC (no dxcompiler.dll in the working folder)".into(),
+/// The DX12 shader compiler wgpu was given, as Bevy chooses it (module notes): `env` is
+/// `WGPU_DX12_COMPILER`, `dxc` the `dxcompiler.dll` found beside the exe.
+fn dx12_compiler(env: Option<&str>, dxc: Option<&std::path::Path>) -> String {
+    match (env, dxc) {
+        (Some(v), _) => format!("WGPU_DX12_COMPILER={v}"),
+        (None, Some(p)) => format!("DXC ({})", p.display()),
+        (None, None) => "FXC (no dxcompiler.dll beside the exe)".into(),
     }
 }
 
@@ -87,7 +90,11 @@ fn note(info: Option<Res<RenderAdapterInfo>>) {
         return;
     }
     let env = std::env::var("WGPU_BACKEND").ok();
-    let dx12 = (backend == wgpu::Backend::Dx12).then(|| dx12_compiler(std::env::var("WGPU_DX12_COMPILER").ok().as_deref(), std::fs::metadata("dxcompiler.dll").is_ok()));
+    let dx12 = (backend == wgpu::Backend::Dx12).then(|| {
+        let exe = std::env::current_exe().ok();
+        let dxc = bevy::render::settings::dxc_beside(exe.as_deref(), |p| std::fs::metadata(p).is_ok_and(|m| m.is_file()));
+        dx12_compiler(std::env::var("WGPU_DX12_COMPILER").ok().as_deref(), dxc.as_deref())
+    });
     // On a thread: a driver that hangs must not hold the start.
     let spawned = std::thread::Builder::new().name("nvf-backend-note".into()).spawn(move || {
         if let Some(line) = explain(backend, &name, env.as_deref(), vulkan_adapters) {
@@ -127,8 +134,63 @@ mod tests {
 
     #[test]
     fn the_dx12_compiler_is_read_as_bevy_reads_it() {
-        assert_eq!(dx12_compiler(Some("dxc"), false), "WGPU_DX12_COMPILER=dxc");
-        assert!(dx12_compiler(None, true).starts_with("DXC"));
-        assert!(dx12_compiler(None, false).starts_with("FXC"));
+        let dll = std::path::Path::new("C:/Games/NVForever/dxcompiler.dll");
+        assert_eq!(dx12_compiler(Some("fxc"), Some(dll)), "WGPU_DX12_COMPILER=fxc");
+        assert_eq!(dx12_compiler(Some("dxc"), None), "WGPU_DX12_COMPILER=dxc");
+        assert_eq!(dx12_compiler(None, Some(dll)), "DXC (C:/Games/NVForever/dxcompiler.dll)");
+        assert_eq!(dx12_compiler(None, None), "FXC (no dxcompiler.dll beside the exe)");
+    }
+
+    // The renderer's choice (vendored bevy_render `dx12_compiler_choice`, #10259). Tested
+    // here: the patched crate is no workspace member, so its own tests do not run.
+    mod renderer_choice {
+        use bevy::render::settings::{dx12_compiler_choice, Dx12Compiler};
+        use std::path::{Path, PathBuf};
+
+        const EXE: &str = "C:/Games/NVForever/nvforever.exe";
+
+        fn beside() -> PathBuf {
+            Path::new("C:/Games/NVForever").join("dxcompiler.dll")
+        }
+
+        #[test]
+        fn dxc_beside_the_exe_is_taken_by_its_full_path() {
+            let want = beside();
+            match dx12_compiler_choice(None, false, true, Some(Path::new(EXE)), |p| p == want) {
+                Dx12Compiler::DynamicDxc { dxc_path } => assert_eq!(dxc_path, want.to_string_lossy()),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        #[test]
+        fn without_the_file_beside_the_exe_it_is_fxc() {
+            // A dxcompiler.dll in the working folder only is not looked at.
+            let got = dx12_compiler_choice(None, false, true, Some(Path::new(EXE)), |p| p == Path::new("dxcompiler.dll"));
+            assert!(matches!(got, Dx12Compiler::Fxc), "{got:?}");
+            assert!(matches!(dx12_compiler_choice(None, false, true, None, |_| true), Dx12Compiler::Fxc));
+        }
+
+        #[test]
+        fn wgpu_dx12_compiler_still_wins() {
+            let got = dx12_compiler_choice(Some(Dx12Compiler::Fxc), false, true, Some(Path::new(EXE)), |_| true);
+            assert!(matches!(got, Dx12Compiler::Fxc), "{got:?}");
+            let got = dx12_compiler_choice(Some(Dx12Compiler::default_dynamic_dxc()), false, true, None, |_| false);
+            assert!(matches!(got, Dx12Compiler::DynamicDxc { .. }), "{got:?}");
+        }
+
+        #[test]
+        fn only_windows_uses_the_dll_and_static_dxc_comes_first() {
+            assert!(matches!(dx12_compiler_choice(None, false, false, Some(Path::new(EXE)), |_| true), Dx12Compiler::Fxc));
+            assert!(matches!(dx12_compiler_choice(None, true, true, Some(Path::new(EXE)), |_| false), Dx12Compiler::StaticDxc));
+        }
+    }
+
+    #[test]
+    fn the_note_looks_where_bevy_looks() {
+        // The same lookup as the renderer's: the exe's folder, not the working folder.
+        let exe = std::path::Path::new("C:/Games/NVForever/nvforever.exe");
+        let found = bevy::render::settings::dxc_beside(Some(exe), |p| p.ends_with("NVForever/dxcompiler.dll"));
+        assert_eq!(found.as_deref(), Some(std::path::Path::new("C:/Games/NVForever/dxcompiler.dll")));
+        assert_eq!(bevy::render::settings::dxc_beside(Some(exe), |p| p == std::path::Path::new("dxcompiler.dll")), None);
     }
 }

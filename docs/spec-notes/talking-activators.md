@@ -124,6 +124,10 @@ package aimed at one: `a_dialogue_package_aimed_at_a_talking_activator_talks_to_
   hearing; the player tried again, got "Stop messing around with the intercom", and that
   conversation cut the silent line before its end script ran (owner playtest 2026-10-22;
   smoke `intercom-goodbye-line`).
+- **The actor's own Dialogue package** at the player is not finished by a talk through an
+  activator: he still comes to talk in person (Chris Haversam after both REPCONN intercoms)
+  [observed: p146_chris_after_both_intercoms_10301, packages.md §3, #10301; smoke
+  `haversam-greets-after-intercoms`].
 - **Say and SayTo on a talking activator** with a talking actor (the one set by
   SetTalkingActivatorActor, else the one its scripts name, as above) say that actor's
   lines: the line is chosen with the actor as the speaker (GetIsID, faction, voice type

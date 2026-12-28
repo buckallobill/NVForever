@@ -26,9 +26,13 @@
 //!   [observed]) it drops what it searched for.
 //!
 //! On top, NVForever's own design [design]:
-//! - an actor that **notices** a hostile (Normal → Alert) alarms its allies near it too,
-//!   so a camp wakes as one (the owner's list 2: "alerting their friends when they sense
-//!   an enemy presence");
+//! - an actor that only **notices** a hostile (Normal → Alert) calls nobody [observed:
+//!   capture jobs `p116a_notice_calls_out_8021_0` and `_1`, `p116b_notice_calls_in_8021_0`
+//!   and `_1`, `p116c_helios_stasis_8021`, #8021: an enemy that noticed the player and did
+//!   not detect them brought in none of its kind in 21 trials, 500 to 6,000 units away;
+//!   the same helpers came once it detected the player]. Detecting is what puts an actor
+//!   in Combat here, so only a start of Combat raises the alarm. The same for one made
+//!   Alert by a noise or a hit [design: not tried];
 //! - an actor whose current package skips Fallout behaviour without Observe Combat
 //!   Behavior takes no alarm [observed: HELIOS One's stasis protectrons on
 //!   ProtectronNotActive stay on their pods while one of them fights, #1977];
@@ -133,6 +137,10 @@ pub struct OutOfReach {
     pub since: f64,
     /// When the AI looks for a way to it again (game seconds).
     pub probe_at: f64,
+    /// Nor can it strike it from where it stands (a melee fighter; a gun out of range or
+    /// with no line of fire): set by the engine's combat AI while it is so. The AI then
+    /// looks for another enemy that it can reach ([`crate::awareness::Awareness::turn_from`]).
+    pub helpless: bool,
 }
 
 /// While a fighter's target is out of its reach, a way to it is looked for this often,
@@ -191,9 +199,8 @@ pub struct Flight {
 /// What happened, for the engine's log and the fight summary.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum GroupNote {
-    /// `sender` alarmed `receiver` about `about` (`combat`: the sender started fighting;
-    /// else it noticed it).
-    Alarm { sender: FormId, receiver: FormId, about: FormId, combat: bool },
+    /// `sender`, which started fighting, alarmed `receiver` about `about`.
+    Alarm { sender: FormId, receiver: FormId, about: FormId },
     /// `sender` sent no alarm: its group outmatches its foe.
     NoAlarm { sender: FormId, about: FormId, ratio: f64, alarm_confidence: f64 },
     /// `sender` and `about` share `faction`, flagged Special Combat: their fight sends no
@@ -268,13 +275,29 @@ impl GroupSettings {
     }
 }
 
-/// Allies within this distance of an actor that starts fighting or notices a hostile hear
-/// its alarm, game units [design: the wiki gives none. Half a cell (2,048) until the
-/// owner's playtest list 5 item 31, a whole cell (4,096) until #972; now the farthest
-/// pair of combat allies the original listed in the Goodsprings gunfight, 9,026 units
-/// (median 1,044, 95th percentile 4,864) [observed: observer-jip-audit-2026-10-25.md
-/// §3.5], rounded up to a quarter cell; docs/spec-notes/combat-groups.md §1].
-pub const ALARM_RADIUS: f32 = 9216.0;
+/// How far an actor's alarm reaches outdoors, game units, from the actor that sends it
+/// [observed: capture jobs `p53A_alarm_reach_8021` and `p53B_alarm_pinned_8021`,
+/// 2026-12-24, docs/spec-notes/combat-groups.md §1: a lone comrade joined in all 10 trials
+/// from 2,000 to 3,000 units, in 4 of 9 from 3,200 to 3,600, in none while it stood 4,000
+/// or more away; design: one sharp distance, the farthest at which all came].
+pub const ALARM_REACH_EXTERIOR: f32 = 3000.0;
+
+/// How far it reaches in an interior [observed: capture jobs `p53C_indoors_8021_9443` and
+/// `p53D_indoor_reach_8021`, 2026-12-24, combat-groups.md §1: comrades joined from about
+/// 1,000 to 1,640 units, none of 9 from 1,750 to 4,110; design: one sharp distance between
+/// the 1,390 at which all came and the 1,640 of a single trial].
+pub const ALARM_REACH_INTERIOR: f32 = 1500.0;
+
+/// The reach the combat alarm had until #8021, game units, kept for what is not the combat
+/// alarm: the foes a teammate takes up against (`Game::teammates_assist`, #3456), an Evil
+/// faction's area (`crate::provocation`, the owner's decision on #1538) and how near an
+/// actor in a fight beside the player holds the level-up menu (`Game::in_players_fight`,
+/// #9444). [design: the farthest pair of combat allies the
+/// original listed in the Goodsprings gunfight, 9,026 units (median 1,044, 95th
+/// percentile 4,864) [observed: observer-jip-audit-2026-10-25.md §3.5], rounded up to a
+/// quarter cell. That measures who was in one combat group, not how far one alarm
+/// carries; docs/spec-notes/combat-groups.md §1]
+pub const FAR_ALARM_RADIUS: f32 = 9216.0;
 
 /// The groups' state: strengths, posts, flights, boosts, searches done. Not saved
 /// (fights are not saved).
@@ -437,6 +460,18 @@ impl Game<'_> {
                 self.awareness.tactics.settings = Some(s);
                 s
             }
+        }
+    }
+
+    /// How far `actor`'s alarm reaches from where it stands, game units (#8021):
+    /// [`ALARM_REACH_INTERIOR`] in an interior, [`ALARM_REACH_EXTERIOR`] outdoors or where
+    /// its cell is not known. Only one that starts fighting sends it; one that only notices a
+    /// hostile calls nobody (module notes).
+    pub fn alarm_reach(&self, actor: FormId) -> f32 {
+        if self.cell_of(actor).is_none_or(|c| crate::functions::fo3::exterior(self, c)) {
+            ALARM_REACH_EXTERIOR
+        } else {
+            ALARM_REACH_INTERIOR
         }
     }
 
@@ -783,14 +818,13 @@ impl Game<'_> {
     }
 
     /// After a round of measurements and [`Game::settle_awareness`]: every actor that
-    /// started fighting (→ Combat) or noticed a hostile (Normal → Alert) since the
-    /// engine last took the changes alarms its comrades within [`ALARM_RADIUS`] (module
-    /// notes): those measured in this round (`near`: drawn, in the high process) and the
+    /// started fighting (→ Combat) since the engine last took the changes alarms its comrades within [`Game::alarm_reach`]
+    /// (module notes): those measured in this round (`near`: drawn, in the high process) and the
     /// other actors of the loaded cells (`alarm_hearers`). The alarm names the
     /// first of the foe's side to start ([`Game::first_starter`]). An alarm passed on by
     /// an ally is not passed on again. Returns how many were alarmed.
     pub fn raise_alarms(&mut self, near: &BTreeMap<FormId, [f32; 3]>) -> usize {
-        let mut changes: Vec<_> = self.awareness.changes.iter().filter(|c| matches!(c.to, State::Combat | State::Alert) && c.from != State::Combat && c.cause != Some(Cause::Ally)).copied().collect();
+        let mut changes: Vec<_> = self.awareness.changes.iter().filter(|c| c.to == State::Combat && c.from != State::Combat && c.cause != Some(Cause::Ally)).copied().collect();
         self.end_waits();
         let mut alarmed = 0;
         // Alarms held back while the sender's allies stayed out of its scripted fight go out
@@ -818,33 +852,29 @@ impl Game<'_> {
             // "Assistance").
             // Nor before it has the target a script's StartCombat gave it (#10064).
             if self.allies_stay_out(c.actor, about) || self.awaits_target(c.actor) {
-                if c.to == State::Combat {
-                    self.provocations.held_alarms.insert((c.actor, about));
-                }
+                self.provocations.held_alarms.insert((c.actor, about));
                 continue;
             }
             let at = c.at.or_else(|| near.get(&about).copied()).unwrap_or(from);
             let starter = self.first_starter(about);
             let starter_at = hearers.get(&starter).copied().unwrap_or(at);
-            let combat = c.to == State::Combat;
             // "If a faction is flagged as Special Combat, members can attack one another
             // without sending a combat alarm" [documented: GECK wiki Category:Factions].
             if let Some(faction) = self.special_combat_faction(c.actor, about) {
                 self.awareness.tactics.notes.push(GroupNote::SpecialCombat { sender: c.actor, about, faction });
                 continue;
             }
-            // Fighting: an alarm only when the foe is more than a minimal threat.
-            if combat {
-                let ratio = self.alarm_ratio(c.actor);
-                let threshold = self.confidence_threshold(c.actor);
-                let ac = alarm_confidence(threshold, s.alarm_confidence_mult);
-                if let Some(r) = ratio.filter(|r| *r >= ac) {
-                    self.awareness.tactics.notes.push(GroupNote::NoAlarm { sender: c.actor, about, ratio: r, alarm_confidence: ac });
-                    continue;
-                }
+            // An alarm only when the foe is more than a minimal threat.
+            let ratio = self.alarm_ratio(c.actor);
+            let threshold = self.confidence_threshold(c.actor);
+            let ac = alarm_confidence(threshold, s.alarm_confidence_mult);
+            if let Some(r) = ratio.filter(|r| *r >= ac) {
+                self.awareness.tactics.notes.push(GroupNote::NoAlarm { sender: c.actor, about, ratio: r, alarm_confidence: ac });
+                continue;
             }
+            let reach = self.alarm_reach(c.actor);
             for (&receiver, &where_) in &hearers {
-                if receiver == c.actor || receiver == about || receiver == FormId::PLAYER_REF || (where_[0] - from[0]).hypot(where_[1] - from[1]) > ALARM_RADIUS {
+                if receiver == c.actor || receiver == about || receiver == FormId::PLAYER_REF || (where_[0] - from[0]).hypot(where_[1] - from[1]) > reach {
                     continue;
                 }
                 if self.is_dead(receiver) || !self.present(receiver) || self.awareness.state(receiver) == State::Combat || self.combat_disabled(receiver) || self.is_frenzied(receiver) {
@@ -913,7 +943,7 @@ impl Game<'_> {
                     let now = self.time;
                     self.awareness.actors.entry(receiver).or_default().alarm(about, at, 0.0, Cause::Ally, now, &t);
                 }
-                self.awareness.tactics.notes.push(GroupNote::Alarm { sender: c.actor, receiver, about, combat });
+                self.awareness.tactics.notes.push(GroupNote::Alarm { sender: c.actor, receiver, about });
                 alarmed += 1;
             }
         }

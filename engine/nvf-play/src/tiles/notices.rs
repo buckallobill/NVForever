@@ -549,13 +549,13 @@ mod tests {
     fn a_scripts_icon_for_the_shown_message_is_kept_until_the_next_message() {
         let mut ui = hud();
         let icon = |ui: &Ui| ui.get_string("HUDMainMenu/Messages/*:2/filename");
-        write(&mut ui, &message("Critical hit on Radroach's torso", 0.2), &lines);
+        write(&mut ui, &message("Critical hit on Mudroach's torso", 0.2), &lines);
         assert_eq!(icon(&ui).as_deref(), Some("interface\\icons\\message icons\\glow_message_vaultboy_neutral.dds"));
         let tile = ui.find_tile("HUDMainMenu/Messages/*:2").unwrap();
         ui.set_trait(tile, "filename", Value::Str("interface\\icons\\mod\\crit.dds".into()));
         // The frames after: the same message fades in and out, the script's icon drawn.
         for strength in [0.6, 1.0, 1.0, 0.4] {
-            write(&mut ui, &message("Critical hit on Radroach's torso", strength), &lines);
+            write(&mut ui, &message("Critical hit on Mudroach's torso", strength), &lines);
             assert_eq!(icon(&ui).as_deref(), Some("interface\\icons\\mod\\crit.dds"));
             assert_eq!(f(&ui, "Messages/*:2/alpha"), 255.0 * strength);
         }
@@ -682,7 +682,7 @@ mod tests {
         let added = Quest::Banner { label: "Quest added".into(), name: "Dust on the Boots".into(), strength: 1.0, discovered: false };
         write(&mut ui, &Notices { quest: Some(added.clone()), ..Default::default() }, &lines);
         assert!(copies(&ui, "Region_Location", "label").is_empty());
-        write(&mut ui, &discovery("Goodsprings", 0.5), &lines);
+        write(&mut ui, &discovery("Dustyhollow", 0.5), &lines);
         let label = copies(&ui, "Region_Location", "label")[0];
         let title = copies(&ui, "Region_Location", "title")[0];
         fn traits(ui: &Ui, t: TileId) -> [f64; 4] {
@@ -693,7 +693,7 @@ mod tests {
         assert_eq!(traits(&ui, label), [0.0, -505.0, 127.5, 0.0]);
         assert_eq!(traits(&ui, title), [-1.5, -447.0, 127.5, 0.0]);
         assert_eq!(ui.tile(label).get("string").unwrap().text(), "You have discovered");
-        assert_eq!((ui.tile(title).get("string").unwrap().text(), ui.tile(title).get("font").unwrap().num()), ("GOODSPRINGS".into(), 8.0));
+        assert_eq!((ui.tile(title).get("string").unwrap().text(), ui.tile(title).get("font").unwrap().num()), ("DUSTYHOLLOW".into(), 8.0));
         // QuestReminder's banner holds the same and is the one shown.
         let shown = copies(&ui, "QuestReminder", "label")[0];
         assert_eq!((ui.tile(shown).get("string").unwrap().text(), ui.tile(shown).get("visible").unwrap().num()), ("You have discovered".into(), 1.0));
@@ -709,7 +709,7 @@ mod tests {
         // Another notice, then none: alpha 0, the discovery held, no more copies.
         write(&mut ui, &Notices { quest: Some(added), ..Default::default() }, &lines);
         assert_eq!((traits(&ui, label)[2], traits(&ui, title)[2]), (0.0, 0.0));
-        assert_eq!(ui.tile(title).get("string").unwrap().text(), "GOODSPRINGS");
+        assert_eq!(ui.tile(title).get("string").unwrap().text(), "DUSTYHOLLOW");
         write(&mut ui, &Notices::default(), &lines);
         assert_eq!(traits(&ui, label)[2], 0.0);
         assert_eq!(ui.tile(ui.find_tile("HUDMainMenu/Region_Location").unwrap()).children.len(), 2);
@@ -754,8 +754,8 @@ mod tests {
         // name there, once however often it is written.
         let region = ui.find_tile("HUDMainMenu/Region_Location").unwrap();
         assert!(ui.tile(region).children.is_empty());
-        write(&mut ui, &discovery("Goodsprings", 1.0), &lines);
-        write(&mut ui, &discovery("Goodsprings", 1.0), &lines);
+        write(&mut ui, &discovery("Dustyhollow", 1.0), &lines);
+        write(&mut ui, &discovery("Dustyhollow", 1.0), &lines);
         assert_eq!((copies(&ui, "Region_Location", "label").len(), copies(&ui, "Region_Location", "title").len()), (1, 1));
         assert_eq!(ui.tile(region).children.len(), 2);
         // No HUD: nothing, quietly.
@@ -830,15 +830,15 @@ mod tests {
     fn the_log_names_what_each_area_shows() {
         let n = Notices {
             message: Some(Message { text: "Two\nlines".into(), icon: String::new(), strength: 1.0, source: Some("message 0000ABCD".into()) }),
-            quest: Some(Quest::Banner { label: "You have discovered".into(), name: "Goodsprings".into(), strength: 1.0, discovered: true }),
+            quest: Some(Quest::Banner { label: "You have discovered".into(), name: "Dustyhollow".into(), strength: 1.0, discovered: true }),
             subtitles: vec!["Hi.".into()],
         };
         assert_eq!(
             describe(&n),
             [
                 Some("tiles: Messages text \"Two / lines\" [message 0000ABCD]".to_string()),
-                Some("tiles: QuestReminder banner You have discovered: GOODSPRINGS".to_string()),
-                Some("tiles: Region_Location banner You have discovered: GOODSPRINGS (not drawn)".to_string()),
+                Some("tiles: QuestReminder banner You have discovered: DUSTYHOLLOW".to_string()),
+                Some("tiles: Region_Location banner You have discovered: DUSTYHOLLOW (not drawn)".to_string()),
                 Some("tiles: Subtitles text \"Hi.\"".to_string()),
             ]
         );

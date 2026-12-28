@@ -1,6 +1,6 @@
 [[scenario]]
 name = "wait-residents"
-source = "CLAUDE.md: after changes to the Wait and Sleep menu or the people during a wait, the wait with residents"
+source = "CLAUDE.md: after changes to the Wait and Sleep menu or the people during a wait, the wait with residents. The walks were 2 until #10115 (a bed far from where its package has the person is walked to first) made it 3, GSChetRef's being the third: GSChetRef walks 672 units to his bed 0x00168FAA in the general store, GoodspringsSettler04Ref 628 to the bed 0x0010B20D in GSHouseInterior02 [observed: the same numbers on a build of main without #10201's change, 2026-12-27]"
 areas = ["wait", "residents"]
 paths = ["engine/nvf-play/src/wait*", "crates/fnv-game/src/rest.rs", "crates/fnv-ai/src/carry.rs", "engine/nvforever/src/residents.rs", "engine/nvf-play/src/ui_sounds.rs"]
 env = { NVF_PLAY_TEST_WAIT = "30:open,31:hours=4,32:accept" }
@@ -8,6 +8,6 @@ args = ["--cell", "Goodsprings", "--play", "--npc-packages", "EasyPeteRef,GSChet
 run_seconds = 50
 expect = [
   { re = 'ai summary.*\b3 there, 0 on their way' },
-  { re = 'ai summary.*\b4 hours passed in the wait menu \(2 walks in them\)' },
+  { re = 'ai summary.*\b4 hours passed in the wait menu \(3 walks in them\)' },
   "wait slider moved: UIMenuPrevNext",
 ]

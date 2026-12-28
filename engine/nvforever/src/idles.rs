@@ -275,7 +275,7 @@ impl<C> IdleSlot<C> {
     /// newcomer goes [design: #1355, the opening's mirror hand-over, where Doc's chair
     /// fidget started in the step the scripted idle ended and the next line's speaker
     /// idle, asked for a frame later, handed the mirror over a second time].
-    fn start(&mut self, idle: u32, source: IdleSource, owner: Option<FormId>, clip: C, play: IdlePlay) -> bool {
+    pub(crate) fn start(&mut self, idle: u32, source: IdleSource, owner: Option<FormId>, clip: C, play: IdlePlay) -> bool {
         self.start_file(idle, source, owner, clip, play, None)
     }
 
@@ -334,7 +334,7 @@ impl<C> IdleSlot<C> {
 
     /// The idle that lasts, its fade-out included (`IdlePlay::lasts`): what the rules are
     /// told plays (`IsIdlePlaying`, #10179).
-    fn lasting(&self) -> Option<&Playing<C>> {
+    pub(crate) fn lasting(&self) -> Option<&Playing<C>> {
         self.cur.as_ref().filter(|c| c.play.lasts())
     }
 
@@ -994,9 +994,14 @@ fn load(ctx: &mut ActorCtx, game: &Game, actor: FormId, pov: Option<IdlePov>, id
     let def = game.idle_def(idle).ok_or("not an idle animation")?;
     let path = clip_path_for(game, actor, pov, idle, |p| ctx.models.data.vfs.exists(p)).ok_or("it names no file")?;
     let clip = ctx.clip(&path).ok_or_else(|| format!("{path} does not load"))?;
-    let whole = lasts_its_fades(game, actor, idle, source);
+    let whole = lasts_its_fades(game, actor, idle);
     let read = if whole { IdleKeys::of_record } else { IdleKeys::read };
-    let keys = read(clip.start, clip.stop, &clip.text_keys);
+    let mut keys = read(clip.start, clip.stop, &clip.text_keys);
+    // Only the player's get-up starts directly in the lying pose. Fading it over
+    // the standing pose would stand the player up for a moment first.
+    if !whole && source != IdleSource::Stimpak && game.knockout(actor).is_some_and(|k| !k.lying()) {
+        keys.blend_in = 0.0;
+    }
     let passes = match def.loops(|n| rng.below(n)) {
         _ if source == IdleSource::Standing => None,
         Loops::Forever => None,
@@ -1009,13 +1014,10 @@ fn load(ctx: &mut ActorCtx, game: &Game, actor: FormId, pov: Option<IdlePov>, id
 }
 
 /// Whether an idle lasts its fade-in, its clip and its fade-out (idles.md §3, #10179). Not
-/// an NPC's stimpak, whose heal comes at a share of its clip, nor the player's getting up
-/// after a knockdown, which starts from the ragdoll's pose: they change how a fight plays
-/// and were not measured, so they keep their timing (observer check
-/// 10179-get-up-and-stimpak-idles).
-fn lasts_its_fades(game: &Game, actor: FormId, idle: FormId, source: IdleSource) -> bool {
-    let gets_up = || actor == FormId::PLAYER_REF && crate::player_knockdown::GETUP_IDLES.iter().any(|n| game.data.by_edid(n) == Some(idle));
-    source != IdleSource::Stimpak && !gets_up()
+/// the player's getting up after a knockdown, which starts from the ragdoll's pose and
+/// keeps its timing (observer check 10179-get-up-and-stimpak-idles).
+fn lasts_its_fades(game: &Game, actor: FormId, idle: FormId) -> bool {
+    actor != FormId::PLAYER_REF || !crate::player_knockdown::GETUP_IDLES.iter().any(|n| game.data.by_edid(n) == Some(idle))
 }
 
 /// [design, #2685] CLAMP effect tracks keep their final values until replacement.
@@ -1096,6 +1098,33 @@ fn describe(game: &Game, idle: FormId, play: &IdlePlay) -> String {
     let loops = if play.endless() { ", looping until replaced" } else { "" };
     let range = k.loop_range.map_or(String::new(), |(a, b)| format!(", loop {a:.2}-{b:.2} s"));
     format!("{} ({:.2} s{range}{loops}, fades {:.2} / {:.2} s)", game.data.name(idle), k.length, k.blend_in, k.blend_out)
+}
+
+/// What `clip` says of the weapon in the hand it plays over, for the log (#9284): whether
+/// it moves the `Weapon` node, the smallest scale it gives it, and the nodes it switches
+/// off at any time. So a report where the weapon shows through a mod's idle tells whether
+/// the clip itself asked for it to be hidden.
+fn weapon_word(clip: &Clip) -> String {
+    let node = crate::weapons::WEAPON_NODE;
+    let mut said = Vec::new();
+    match clip.tracks.iter().find(|(n, _)| n == node) {
+        Some((_, track)) => {
+            let steps = 30;
+            let scale = (0..=steps).filter_map(|i| track.scale.sample(clip.start + clip.length() * i as f32 / steps as f32)).map(|[s]| s).reduce(f32::min);
+            said.push(scale.map_or("it moves the Weapon node".to_string(), |s| format!("it moves the Weapon node, scale down to {s:.2}")));
+        }
+        None => said.push("it leaves the Weapon node alone".into()),
+    }
+    let mut off: Vec<&str> = clip.visibility.iter().filter(|(_, _, t)| if t.keys.is_empty() { t.value == Some(false) } else { t.keys.iter().any(|(_, on)| !on) }).map(|(n, ..)| n.as_str()).collect();
+    // A weapon type's clip names the parts of every weapon of the type (animation.md §9.8).
+    let more = off.len().saturating_sub(8);
+    off.truncate(8);
+    said.push(match (off.is_empty(), more) {
+        (true, _) => "it switches no node off".into(),
+        (false, 0) => format!("it switches off {}", off.join(", ")),
+        (false, n) => format!("it switches off {} and {n} more", off.join(", ")),
+    });
+    said.join("; ")
 }
 
 /// Dead, knocked out (a knockdown too) or set unconscious: no fidget starts on it, as no
@@ -2149,6 +2178,7 @@ pub fn drive(
                 // B42 Loot) holds nothing either: a position hold needs movement locked
                 // in this same frame [design, #5506].
                 let movement_locked = game.controls_locked()[nvf_play::control::group::MOVEMENT];
+                let says_of_weapon = (source == IdleSource::Script).then(|| weapon_word(&clip));
                 let started = if first { &mut pi.first } else { &mut pi.third }.start_file(idle.0, source, owner, clip, play, file);
                 if first {
                     if let Some(current) = pi.first.cur.as_mut() {
@@ -2170,6 +2200,9 @@ pub fn drive(
                 });
                 let again = if started { "" } else { " again: not started over" };
                 info!("idle: the player plays {what}{again} on the {} rig ({source:?}){facing}", if first { "first-person" } else { "third-person" });
+                if let Some(word) = says_of_weapon.filter(|_| first) {
+                    info!("idle: {} says of the held weapon: {word}", game.data.name(idle));
+                }
                 continue;
             }
             let Ok((e, _, rig, slot, lo, _)) = actors.get_mut(drawn[&actor.0]) else { continue };
@@ -2270,7 +2303,11 @@ pub fn drive(
         // A script's idle (`PlayIdle`) logs its clip's start and its end (#10179).
         let of_script = |i: &ActorIdle| i.0.cur.as_ref().filter(|c| c.source == IdleSource::Script && c.group.is_none()).map(|c| (c.serial, c.idle, c.play.begun(), c.play.lasts()));
         let before = of_script(&idle);
+        let stimpak = crate::npc_stimpaks::clip_under_way(&idle.0);
         idle.0.advance(actor_dt);
+        if stimpak && !crate::npc_stimpaks::clip_under_way(&idle.0) {
+            game.stimpak_clip_played(FormId(v.0));
+        }
         if let Some((serial, played, begun, true)) = before {
             let after = of_script(&idle).filter(|a| a.0 == serial);
             if !begun && after.is_some_and(|a| a.2) {
@@ -3014,17 +3051,14 @@ mod tests {
             (slot.playing().is_none(), waiting.is_empty())
         }
 
-        /// Every idle record's idle lasts its fades (#10179) but the two left as they were.
+        /// Every idle record's idle lasts its fades (#10179) but the player's getting up.
         #[test]
-        fn a_stimpak_and_the_players_getting_up_keep_their_timing() {
+        fn the_players_getting_up_keeps_its_timing() {
             let g = game();
             let (npc, player) = (FormId(ACTOR), FormId::PLAYER_REF);
-            for source in [IdleSource::Script, IdleSource::PackageEnd, IdleSource::Speaker, IdleSource::HolsteredFidget] {
-                assert!(lasts_its_fades(&g, npc, FormId(IDLE), source) && lasts_its_fades(&g, player, FormId(IDLE), source), "{source:?}");
-            }
-            assert!(!lasts_its_fades(&g, npc, FormId(IDLE), IdleSource::Stimpak));
-            assert!(!lasts_its_fades(&g, player, FormId(GETUP), IdleSource::Script));
-            assert!(lasts_its_fades(&g, npc, FormId(GETUP), IdleSource::Script), "another actor's is a script's PlayIdle");
+            assert!(lasts_its_fades(&g, npc, FormId(IDLE)) && lasts_its_fades(&g, player, FormId(IDLE)));
+            assert!(!lasts_its_fades(&g, player, FormId(GETUP)));
+            assert!(lasts_its_fades(&g, npc, FormId(GETUP)), "another actor's is a script's PlayIdle");
         }
 
         #[test]
@@ -3388,6 +3422,25 @@ mod tests {
             assert_eq!(idle.gameplay_overlay, overlay, "{path}");
             assert_eq!(idles.holds_camera(), !overlay, "{path}");
         }
+    }
+
+    #[test]
+    fn a_script_idle_s_word_on_the_held_weapon_is_told() {
+        use fnv_nif::anim::{BoolTrack, Channel, TransformTrack};
+        let mut clip = (*inspect_test_clip()).clone();
+        assert_eq!(weapon_word(&clip), "it leaves the Weapon node alone; it switches no node off");
+        let mut track = TransformTrack { translation: Channel::Static(None), rotation: Channel::Static(None), euler: None, scale: Channel::Static(None), per_cycle: None };
+        clip.tracks = vec![("Weapon".into(), Arc::new(track.clone()))];
+        clip.visibility = vec![
+            ("##OwnShown".into(), 0, BoolTrack { value: Some(true), keys: vec![] }),
+            ("Weapon".into(), 0, BoolTrack { value: None, keys: vec![(0.0, true), (0.4, false)] }),
+        ];
+        assert_eq!(weapon_word(&clip), "it moves the Weapon node; it switches off Weapon");
+        track.scale = Channel::Static(Some([0.0]));
+        clip.tracks = vec![("Weapon".into(), Arc::new(track))];
+        clip.visibility = (0..10).map(|i| (format!("##OwnPart{i}"), 0, BoolTrack { value: Some(false), keys: vec![] })).collect();
+        let word = weapon_word(&clip);
+        assert!(word.starts_with("it moves the Weapon node, scale down to 0.00; it switches off ##OwnPart0, ") && word.ends_with(" and 2 more"), "{word}");
     }
 
     fn inspect_test_clip() -> Arc<Clip> {

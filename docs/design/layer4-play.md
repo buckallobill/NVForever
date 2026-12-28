@@ -371,7 +371,8 @@ identical to main's `fnvtool`.
 Input audit (2026-10-09, `claude/l4-play-closeout`; reading the code against the
 original's control map, plus the coordinator's first hands-on run with real OS input on
 main 9be35d7). The original's bindings [observed: the owner's `FalloutPrefs.ini`
-[Controls], read-only; each value's second byte is a DirectInput scan code]: Forward W,
+[Controls], read-only; each value's second byte is a DirectInput scan code; the owner's
+decision, 2026-12-27, #9668: these defaults stay]: Forward W,
 Back S, Slide Left A, Slide Right D, Activate E, Crouch/Sneak left Ctrl, Run left Shift,
 Always Run Caps Lock, Auto Move Q, Jump Space, Menu Mode (Pip-Boy) Tab, Ready Item R,
 Grab Z, Toggle POV F, VATS V, Rest T, QuickSave F5, QuickLoad F9, Use left mouse, Block
@@ -458,8 +459,9 @@ keep the positions. Changed in `nvf-play` (`player.rs` `keys`, `read_keys`):
 - Menu errors name items in words ("Cannot equip or use 10mm Round") instead of
   "Cannot: 0x00004241 cannot be equipped" (`menu/model.rs` `plain_error`).
 - Lock prompts name the level: Very Easy, Easy, Average, Hard, Very Hard, Requires Key
-  for 0/25/50/75/100/255 [documented: GECK "Non-NPC population", level-design.md §7;
-  255 = Requires Key hypothesis], other levels as numbers.
+  for 0/25/50/75/100/255 [observed: p132_lock_level_names_9668,
+  p132b_lock_level_names_9668, the original's prompt (#9668); documented: GECK "Non-NPC
+  population", level-design.md §7], other levels as numbers.
 Kept, with the reason: mouse look stays 0.0025 rad per count (what the original's
 `fMouseSensitivity` 0.002 measures is not known) and is not inverted (the original's
 default); F9 stays the test aid that opens the nearest container (in the original it is

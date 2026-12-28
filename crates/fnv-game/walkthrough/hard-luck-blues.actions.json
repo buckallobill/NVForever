@@ -11,7 +11,7 @@
     {"op": "choose", "topic": "VES34Vault1ESharecropperMorganBlakeTopic002", "label": "help offered"},
     {"op": "wait_talk"},
     {"op": "get_quest", "quest": "VES34Vault", "fields": ["stage", "var.hasquest", "objective.10.displayed"], "label": "milestone: VES34Vault 10"},
-    {"op": "note", "text": "The East Pump Station terminal's repair entry needs Science 50 (EastPumpStationTermMsg, '[Science of 50 or greater required...', its button hidden by its conditions) [observed: pilot rerun log]. Stand-in for a player who has the skill: Science 50."},
+    {"op": "note", "text": "The East Pump Station terminal's repair entry needs Science 50 (EastPumpStationTermMsg, the choice that names the skill, its button hidden by its conditions) [observed: pilot rerun log]. Stand-in for a player who has the skill: Science 50."},
     {"op": "set_av", "of": "player", "name": "Science", "value": 50},
     {"op": "note", "text": "Stand-in for the trip to the East Pump Station."},
     {"op": "move_player", "to": "placed:EastPumpStationTerminal"},

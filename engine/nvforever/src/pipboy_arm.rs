@@ -78,6 +78,8 @@ pub enum PipBoyPart {
     /// The glare sheet (`glare:0`), drawn over the menus ([`glare_material`]).
     Glare,
     Glow(Page),
+    /// A visible additive sibling. It follows the page without overriding script flags.
+    GlowLayer(Page),
     Button(Page),
     /// The rad meter's needle (`RadNeedle:0`, `:1`), the tab knob and the scroll wheel
     /// (`pipboy_controls.rs`).
@@ -140,6 +142,7 @@ impl Plugin for PipBoyArmPlugin {
         install_screen_and_pointer(app);
         app.init_resource::<crate::pipboy_controls::ControlAngles>()
             .init_resource::<MenusWorn>()
+            .init_resource::<nvf_play::pipboy::TransmittingDisplay>()
             // The look after the frame's page change and its transition are decided, so the
             // new page never shows a frame under the last look (`upload_look`).
             .add_systems(Update, upload_look.after(nvf_play::pipboy::transition::run).after(show_screen))
@@ -429,6 +432,7 @@ pub(crate) fn glare_material(own: &NifMaterial) -> NifMaterial {
     m.extension.add_linear = true;
     m.extension.add_whole = 0.0;
     m.extension.alpha_cut = 0.0;
+    m.extension.depth_write = false;
     m.extension.falloff = Falloff::NONE.params;
     m.extension.soft = Vec4::ZERO;
     nvf_assets::authored::clear_for_unlit_copy(&mut m);
@@ -445,7 +449,15 @@ pub(crate) fn menus_material(own: &NifMaterial, image: Handle<Image>) -> NifMate
     m.base.emissive_texture = None;
     m.base.normal_map_texture = None;
     m.base.unlit = true;
-    m.base.alpha_mode = AlphaMode::Opaque;
+    // Only the menu binding of a bare unlit display reads the scene copy.
+    // A material-backed CRT, dialogue camera or external app stays opaque.
+    let transmit = own.extension.first_person && own.extension.unbacked && own.base.alpha_mode == AlphaMode::Opaque;
+    m.base.alpha_mode = if transmit { AlphaMode::Blend } else { AlphaMode::Opaque };
+    m.extension.depth_write = transmit;
+    if transmit {
+        m.base.depth_bias = nvf_assets::nif_material::sort_first(0.0);
+        m.base.fog_enabled = false;
+    }
     m.base.uv_transform = bevy::math::Affine2::from_scale(scale);
     m.extension.pipboy_screen = true;
     (m.extension.pipboy_a, m.extension.pipboy_b) = ScreenLook::default().surface();
@@ -462,17 +474,21 @@ pub(crate) struct MenusWorn(Option<Handle<NifMaterial>>);
 /// transition ran (`pipboy::transition::run`, in `PlaySet::Ui`): put on in `show_screen`, which
 /// runs before that set, a new page was drawn for a frame under the last look (unwashed) and
 /// the end of a change came a frame late.
-fn upload_look(worn: Res<MenusWorn>, look: Option<Res<ScreenLook>>, mut materials: ResMut<Assets<NifMaterial>>) {
+fn upload_look(worn: Res<MenusWorn>, look: Option<Res<ScreenLook>>, grades: Query<&crate::imagespace::ImageSpaceGrade, Without<crate::imagespace::LensGrade>>, mut materials: ResMut<Assets<NifMaterial>>) {
     if let (Some(menus), Some(look)) = (worn.0.as_ref(), look) {
-        put_look(menus, &look, &mut materials);
+        let blur = grades.iter().find(|g| g.sharp > 0.0).map_or(0.0, |g| g.blur);
+        put_look(menus, &look, blur, &mut materials);
     }
 }
 
 /// The screen's picture as `look` says it is now (nvf-play `pipboy/transition.rs`: the page
 /// change's roll and wash, the softening and the noise), on the menus' copy of the material,
 /// written only when it changed: a material changed is sent to the GPU again with its slab.
-fn put_look(menus: &Handle<NifMaterial>, look: &ScreenLook, materials: &mut Assets<NifMaterial>) -> bool {
-    let (a, b) = look.surface();
+fn put_look(menus: &Handle<NifMaterial>, look: &ScreenLook, blur: f32, materials: &mut Assets<NifMaterial>) -> bool {
+    let (a, mut b) = look.surface();
+    if materials.get(menus).is_some_and(|m| m.extension.unbacked) {
+        b.w = blur;
+    }
     if materials.get(menus).is_none_or(|m| (m.extension.pipboy_a, m.extension.pipboy_b) == (a, b)) {
         return false;
     }
@@ -630,6 +646,7 @@ pub(crate) fn show_screen(
     mut materials: ResMut<Assets<NifMaterial>>,
     mut swapped: Local<Swapped>,
     worn: Option<ResMut<MenusWorn>>,
+    transmitting: Option<ResMut<nvf_play::pipboy::TransmittingDisplay>>,
     (fx, bridge): (Option<Res<crate::codemod_render_fx::CodemodRenderFxState>>, Option<Res<nvf_play::codemod_p3c::Phase3cBridge>>),
     (projected, claim): (Option<Res<crate::ui_project::BoundSurfaces>>, Option<Res<ModelScreenClaim>>),
 ) {
@@ -671,12 +688,19 @@ pub(crate) fn show_screen(
                     );
                     material.base.base_color = Color::WHITE;
                     material.extension.pipboy_screen = false;
+                    material.extension.depth_write = false;
+                    material.base.depth_bias = 0.0;
+                    material.base.alpha_mode = AlphaMode::Opaque;
                 }
             }
         }
     }
+    let now = swapped.menus.as_ref().filter(|_| image == &screen.image && swapped.screen.is_some()).map(|c| c.worn.clone());
+    if let Some(mut transmitting) = transmitting {
+        let active = now.as_ref().and_then(|h| materials.get(h)).is_some_and(|m| m.extension.unbacked && m.extension.depth_write);
+        transmitting.set_if_neq(nvf_play::pipboy::TransmittingDisplay(active));
+    }
     if let Some(mut worn) = worn {
-        let now = swapped.menus.as_ref().filter(|_| image == &screen.image && swapped.screen.is_some()).map(|c| c.worn.clone());
         if worn.0 != now {
             worn.0 = now;
         }
@@ -709,7 +733,7 @@ pub(crate) fn show_screen(
     let mut keep_unhidden: std::collections::HashSet<Entity> = default();
     for (e, p, _) in &parts {
         let shown = match *p {
-            PipBoyPart::Glow(page) => glow_lit(&pip, page),
+            PipBoyPart::Glow(page) | PipBoyPart::GlowLayer(page) => glow_lit(&pip, page),
             PipBoyPart::ScreenLit => !screen.on_model,
             _ => continue,
         };
@@ -1564,11 +1588,11 @@ pub(crate) mod tests {
         assert_eq!((own.extension.pipboy_a, own.extension.pipboy_b), (Vec4::ZERO, Vec4::ZERO), "the source left alone");
         let mut materials = Assets::<NifMaterial>::default();
         let menus = materials.add(m);
-        assert!(!put_look(&menus, &ScreenLook::default(), &mut materials), "the same look writes nothing");
+        assert!(!put_look(&menus, &ScreenLook::default(), 0.0, &mut materials), "the same look writes nothing");
         let washed = ScreenLook::during(nvf_play::pipboy::transition::Kind::VerticalHold, 100.0);
-        assert!(put_look(&menus, &washed, &mut materials));
+        assert!(put_look(&menus, &washed, 0.0, &mut materials));
         assert_eq!((materials.get(&menus).unwrap().extension.pipboy_a, materials.get(&menus).unwrap().extension.pipboy_b), washed.surface());
-        assert!(!put_look(&menus, &washed, &mut materials));
+        assert!(!put_look(&menus, &washed, 0.0, &mut materials));
     }
 
     #[test]

@@ -1058,7 +1058,7 @@ mod tests {
 
     #[test]
     fn an_image_note_shows_its_xnam_picture_and_a_text_note_its_text() {
-        let image = NoteDef { name: Some("The settlement of Megaton".into()), kind: 2, texture: Some("Interface\\Notes\\CG04ReconNote.dds".into()), ..Default::default() };
+        let image = NoteDef { name: Some("The settlement of Millford".into()), kind: 2, texture: Some("Interface\\Notes\\CG04ReconNote.dds".into()), ..Default::default() };
         assert_eq!(note_picture(Some(&image)).as_deref(), Some("textures\\interface\\notes\\cg04reconnote.dds"));
         let text = NoteDef { name: Some("Log".into()), kind: 1, text: Some("Day one.\r\nDay two.".into()), ..Default::default() };
         assert_eq!(note_picture(Some(&text)), None);

@@ -24,12 +24,9 @@ why = "the lane's per-batch GPU stamps read 0.000 ms on the bench's card. The bo
 scenario = "ai-packages"
 labels = [
   "fnv.ai.reach/1 actor_package_pairs = 15603",
-  "fnv.ai.reach/1 verdicts.reachable = 9488",
   "fnv.ai.reach/1 verdicts.stays where it is = 1571",
   "fnv.ai.reach/1 verdicts.never chosen: needs a linked reference the actor lacks = 2810",
   "fnv.ai.reach/1 verdicts.nowhere to go: the location is the player, who is nowhere yet = 177",
-  "reachable as on main 2026-10-11: 10,258",
-  "reachable as on main 2026-10-11: 10,258",
   "staying as on main 2026-10-11: 1,602",
   "staying as on main 2026-10-11: 1,602",
 ]

@@ -1,22 +1,32 @@
-//! xNVSE's token functions (docs/handoff/xnvse-remaining.md §3, "tokens"): a number and
-//! a form kept on a token item in an actor's inventory [documented: GetTokenValue;
-//! GetTokenRef; SetTokenValue; SetTokenRef; SetTokenValueAndRef]. The wiki's page on what
-//! makes an item a token (Category:Tokens) is not in the export, and the base game has
-//! no item that takes a token value: on a carried stimpak every setter is ignored and
-//! both getters read 0 [observed: nvse-sixth, token.* rows]. So no item is a token here
-//! until that page or a probe on a real token says how one is marked (owner-review).
+//! Inventory tokens (docs/spec-notes/ext-unlisted-rest.md, "Inventory tokens").
+//! [observed: nvse-sixth, token.*] A carried stimpak ignores setters and reads zero.
+//! A token needs health and ownership support. Ownership is available on inventory
+//! groups generally, but only health-bearing items have effective health.
 
 use fnv_game::game::Game;
 use fnv_script::vm::XVal;
 use fnv_sim::FormId;
 
-/// The functions of this file; `None` for any other name.
-pub(crate) fn call(_g: &mut Game, name: &str, _subject: Option<FormId>, _args: &[XVal]) -> Option<Result<XVal, String>> {
-    let v = match name {
-        "gettokenvalue" => XVal::Num(0.0),
+pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XVal]) -> Option<Result<XVal, String>> {
+    let absent = match name {
         "gettokenref" => XVal::Ref(0),
-        "settokenvalue" | "settokenref" | "settokenvalueandref" => XVal::Num(0.0),
+        "gettokenvalue" | "settokenvalue" | "settokenref" | "settokenvalueandref" => XVal::Num(0.0),
         _ => return None,
     };
-    Some(Ok(v))
+    let (Some(actor), Some(XVal::Ref(id))) = (subject, args.first()) else { return Some(Ok(absent)) };
+    let item = FormId(*id);
+    if !crate::nvse::actor_receiver(g, actor) || g.world.effective_health(item).is_none() {
+        return Some(Ok(absent));
+    }
+    let Ok(inv) = g.world.inventory_mut(actor) else { return Some(Ok(absent)) };
+    let (value, form) = inv.token(item).unwrap_or((0.0, FormId(0)));
+    match (name, &args[1..]) {
+        ("gettokenvalue", []) => return Some(Ok(XVal::Num(value))),
+        ("gettokenref", []) => return Some(Ok(XVal::Ref(form.0))),
+        ("settokenvalue", [XVal::Num(n)]) => inv.set_token(item, *n, form),
+        ("settokenref", [XVal::Ref(r)]) => inv.set_token(item, value, FormId(*r)),
+        ("settokenvalueandref", [XVal::Num(n), XVal::Ref(r)]) => inv.set_token(item, *n, FormId(*r)),
+        _ => {}
+    }
+    Some(Ok(absent))
 }

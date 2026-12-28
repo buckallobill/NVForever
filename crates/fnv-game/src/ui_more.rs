@@ -806,8 +806,8 @@ mod tests {
 
     #[test]
     fn item_names_lose_quantity_and_mod_marks() {
-        assert_eq!(bare_item_name("9mm Pistol (2)"), "9mm Pistol");
-        assert_eq!(bare_item_name("9mm Pistol+"), "9mm Pistol");
+        assert_eq!(bare_item_name("7mm Pistol (2)"), "7mm Pistol");
+        assert_eq!(bare_item_name("7mm Pistol+"), "7mm Pistol");
         assert_eq!(bare_item_name("Pipe (Long)"), "Pipe (Long)");
     }
 

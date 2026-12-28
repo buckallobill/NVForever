@@ -809,8 +809,8 @@ end)"#,
 
     #[test]
     fn the_question_names_the_marker() {
-        assert_eq!(question(OWN_QUESTION, "Goodsprings Cemetery"), "Do you want to travel to Goodsprings Cemetery?");
-        assert_eq!(question("Travel to", "Primm"), "Travel to Primm?");
+        assert_eq!(question(OWN_QUESTION, "Dustyhollow Cemetery"), "Do you want to travel to Dustyhollow Cemetery?");
+        assert_eq!(question("Travel to", "Brack"), "Travel to Brack?");
     }
 
     #[test]

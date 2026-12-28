@@ -54,15 +54,21 @@ fn plugin_bytes() -> Vec<u8> {
         tes4(),
         top(b"WEAP", &gun),
         top(b"ARMO", &vest),
-        top(b"NPC_", &record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player"))])),
+        top(b"NPC_", &[
+            record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player"))]),
+            record(b"NPC_", 0, 0x852, &[sub(b"EDID", z("TestRunner")), sub(b"DATA", [80i32.to_le_bytes().to_vec(), vec![5; 7]].concat())]),
+        ].concat()),
         top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &[cell, children].concat()))),
     ]
     .concat()
 }
 
 fn fixture() -> Fixture {
-    let plugins = vec![Plugin::parse(&plugin_bytes(), "ItemRefHealth.esm".into()).unwrap()];
-    let lo = LoadOrder::new(&plugins).unwrap();
+    from_plugins(&[Plugin::parse(&plugin_bytes(), "ItemRefHealth.esm".into()).unwrap()])
+}
+
+fn from_plugins(plugins: &[Plugin]) -> Fixture {
+    let lo = LoadOrder::new(plugins).unwrap();
     let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
     let j: Json = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
@@ -95,6 +101,129 @@ fn run(g: &mut Game, r: u32, body: &str) {
 
 fn close(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-3
+}
+
+fn place(g: &mut Game, args: &str) -> u32 {
+    let src = format!("Begin Function {{}}\nref made\nlet made := Player.PlaceAtMeHealthPercent {args}\nSetFunctionValue made\nEnd\n");
+    let XVal::Ref(id) = g.run_query(&src, RunCtx::default()).unwrap() else { panic!("expected reference for {args}") };
+    id
+}
+
+#[test]
+fn placed_condition_is_per_item_and_returns_the_last_reference() {
+    let f = fixture();
+    let mut g = game(&f, World::new(&f.forms, &f.refs, SimConfig::default()));
+    let last = place(&mut g, "TestGun 0.5 2 12 3");
+    let guns: Vec<_> = g.world.created().filter(|(_, s)| s.base == FormId(GUN)).map(|(r, s)| (r.0, s.count)).collect();
+    assert_eq!(guns.len(), 2);
+    assert_eq!(guns[1].0, last);
+    for (r, count) in guns {
+        assert_eq!(count, 1);
+        assert!(close(on(&mut g, r, "GetCurrentHealth"), 100.0));
+    }
+    for (args, hp) in [("TestGun 0.4 1", 80.0), ("TestVest 0.0 1", 0.0), ("TestVest 1.5 1", 75.0)] {
+        let r = place(&mut g, args);
+        assert!(close(on(&mut g, r, "GetCurrentHealth"), hp));
+    }
+    let before = g.world.last_created();
+    for args in ["TestCell 0.5 1", "0 0.5 1"] {
+        assert_eq!(place(&mut g, args), 0);
+        assert_eq!(g.world.last_created(), before);
+    }
+}
+
+#[test]
+fn winning_health_and_remapped_base_drive_the_same_command() {
+    let header = record(b"TES4", 0, 0, &[
+        sub(b"HEDR", [1.34_f32.to_le_bytes(), 0_u32.to_le_bytes(), 0x800_u32.to_le_bytes()].concat()),
+        sub(b"MAST", z("ItemRefHealth.esm")), sub(b"DATA", vec![0; 8]),
+    ]);
+    let armour = |id, name: &str, hp: i32| record(b"ARMO", 0, id, &[
+        sub(b"EDID", z(name)), sub(b"BMDT", vec![0; 8]),
+        sub(b"DATA", [5i32.to_le_bytes(), hp.to_le_bytes(), 1.0f32.to_le_bytes()].concat()),
+    ]);
+    let patch = [header, top(b"ARMO", &[armour(VEST, "NeueWeste", 90), armour(0x0100_0B51, "AndereWeste", 120)].concat())].concat();
+    let f = from_plugins(&[
+        Plugin::parse(&plugin_bytes(), "ItemRefHealth.esm".into()).unwrap(),
+        Plugin::parse(&tes4(), "Spacer.esm".into()).unwrap(),
+        Plugin::parse(&patch, "Changed.esp".into()).unwrap(),
+    ]);
+    let mut g = game(&f, World::new(&f.forms, &f.refs, SimConfig::default()));
+    for (args, base, hp) in [("NeueWeste 0.5 1", VEST, 45.0), ("AndereWeste 0.5 1", 0x0200_0B51, 60.0)] {
+        let r = place(&mut g, args);
+        assert_eq!(g.world.peek(FormId(r)).unwrap().base, FormId(base));
+        assert!(close(on(&mut g, r, "GetCurrentHealth"), hp));
+    }
+}
+
+#[test]
+fn actor_health_is_untouched_and_force_run_survives_reload() {
+    let f = fixture();
+    let mut g = game(&f, World::new(&f.forms, &f.refs, SimConfig::default()));
+    for pct in ["0.0", "0.5", "1.5"] {
+        let r = place(&mut g, &format!("TestRunner {pct} 1"));
+        assert!(close(on(&mut g, r, "GetDead"), 0.0));
+        assert!(close(on(&mut g, r, "GetHealthPercentage"), 1.0));
+        assert_eq!(g.world.peek(FormId(r)).unwrap().extra.condition, None);
+    }
+    let actors = [FormId::PLAYER_REF.0, g.world.last_created().unwrap().0];
+    for r in actors {
+        assert!(close(on(&mut g, r, "GetForceRun"), 0.0));
+        for (flag, expected) in [(1, 1.0), (0, 0.0), (2, 1.0)] {
+            assert!(close(on(&mut g, r, &format!("SetForceRun {flag}")), 1.0));
+            assert!(close(on(&mut g, r, "GetForceRun"), expected));
+        }
+    }
+    let bytes = serde_json::to_vec(&g.checked_snapshot().unwrap()).unwrap();
+    let snap: fnv_game::game::GameSnapshot = serde_json::from_slice(&bytes).unwrap();
+    let world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
+    let mut loaded = fnv_extender::restore(&f.data, world, g.cfg, &snap).unwrap();
+    for r in actors {
+        assert!(close(on(&mut loaded, r, "GetForceRun"), 1.0));
+    }
+    loaded.run_console_line("Player.SetForceRun 0", RunCtx::default()).unwrap();
+    assert!(close(on(&mut loaded, actors[0], "GetForceRun"), 0.0));
+    assert!(close(on(&mut loaded, actors[1], "GetForceRun"), 1.0));
+}
+
+#[test]
+fn console_words_resolve_the_vanilla_opcodes_and_reject_an_absent_base() {
+    use fnv_game::functions::console::call_words;
+    use fnv_script::vm::Value;
+
+    let f = fixture();
+    let mut g = game(&f, World::new(&f.forms, &f.refs, SimConfig::default()));
+    let player = Some(FormId::PLAYER_REF);
+    let before = g.world.last_created();
+    let args = ["0100ABCD".to_owned(), "0.5".into(), "2".into()];
+    let result = call_words(&mut g, player, "PlaceAtMeHealthPercent", &args, "console").unwrap();
+    assert_eq!((result.opcode, result.value), (0x11BD, Value::NONE));
+    assert_eq!(g.world.last_created(), before);
+    for (name, opcode, args, expected) in [
+        ("SetForceRun", 0x10D1, vec!["2".to_owned()], Value::Num(1.0)),
+        ("GetForceRun", 0x10D0, vec![], Value::Num(1.0)),
+        ("ResetFallDamageTimer", 0x1134, vec![], Value::ZERO),
+    ] {
+        let result = call_words(&mut g, player, name, &args, "console").unwrap();
+        assert_eq!((result.opcode, result.value, result.stub), (opcode, expected, None));
+    }
+    assert!(g.unhandled.is_empty());
+}
+
+#[test]
+fn vanilla_fall_reset_returns_zero_without_requesting_a_physics_reset() {
+    let f = fixture();
+    let mut g = game(&f, World::new(&f.forms, &f.refs, SimConfig::default()));
+    let r = FormId::PLAYER_REF;
+    g.gaps.air_times.insert(r, 0.25);
+    g.other.jip11.fall_time_remaining.insert(r, 3.5);
+    assert!(close(on(&mut g, r.0, "ResetFallDamageTimer"), 0.0));
+    g.run_console_line("Player.ResetFallDamageTimer", RunCtx::default()).unwrap();
+    assert!(close(on(&mut g, r.0, "GetFallTimeElapsed"), 0.25));
+    assert!(close(on(&mut g, r.0, "GetFallTimeRemaining"), 3.5));
+    assert!(!g.other.jip11.fall_resets.contains(&r));
+    run(&mut g, r.0, "ResetFallTime");
+    assert!(g.other.jip11.fall_resets.contains(&r));
 }
 
 #[test]

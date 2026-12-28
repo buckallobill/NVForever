@@ -638,6 +638,27 @@ fn cached_ini_file_quotes_are_removed_without_changing_default_or_cached_values(
 }
 
 #[test]
+fn cached_ini_float_creation_keeps_the_first_value() {
+    files();
+    let f = fixture();
+    let mut g = game(&f);
+    assert_eq!(q(&mut g, r#"SetFunctionValue (GetINIFloatOrCreate_Cached "Main:New" "OwnedLocal.ini" 2.5 "example")"#), n(2.5));
+    assert_eq!(q(&mut g, r#"SetFunctionValue (GetINIFltOrCreateC "Main:New" "OwnedLocal.ini" 8)"#), n(2.5));
+    assert_eq!(q(&mut g, r#"SetFunctionValue (GetINIFloatOrCreate_Cached "Main:Value" "OwnedLocal.ini" 8)"#), n(41.0));
+}
+
+#[test]
+fn clear_file_cache_reports_whether_a_matching_entry_was_evicted() {
+    files();
+    let f = fixture();
+    let mut g = game(&f);
+    assert_eq!(q(&mut g, r#"SetFunctionValue (GetINIFloat_Cached "Main:Value" "OwnedLocal.ini" -1)"#), n(41.0));
+    assert_eq!(q(&mut g, r#"SetFunctionValue (ClearFileCacheShowOff "Other.ini" 0)"#), n(0.0));
+    assert_eq!(q(&mut g, r#"SetFunctionValue (CloseFileSO "OwnedLocal.ini" 0)"#), n(1.0));
+    assert_eq!(q(&mut g, r#"SetFunctionValue (ClearFileCacheShowOff "OwnedLocal.ini" 0)"#), n(0.0));
+}
+
+#[test]
 fn ini_sibling_paths_read_owned_files_and_share_session_cache_values() {
     files();
     let f = fixture();

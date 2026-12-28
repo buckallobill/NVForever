@@ -6,7 +6,10 @@ paths = ["crates/fnv-ai/", "engine/nvforever/src/residents.rs", "crates/fnv-game
 args = ["--cell", "Goodsprings", "--npc-packages", "EasyPeteRef,GSChetRef,GoodspringsSettler04Ref", "--hour", "21.9", "--follow-npc"]
 run_seconds = 150
 expect = [
-  "ai summary … 3 residents, 6 packages chosen, 4 trips, 4 arrivals, 0 unreachable",
+  # Two of the six are walks to a bed inside the place already reached: GSChetRef's is 533
+  # units off, GoodspringsSettler04Ref's 621, and since #10115 an actor walks to furniture
+  # that far away instead of being told to use it from there (#10311; four trips before).
+  "ai summary … 3 residents, 6 packages chosen, 6 trips, 6 arrivals, 0 unreachable",
   # PR #229 (NPC turn rate, owner-review "Playtest fixes: …" C §3): walking turns at most 180°/s.
   { re = 'turn summary: the fastest turn of a drawn resident was (?P<n>\d+)°/s', range = [0, 180], label = "turn summary: fastest turn at most 180°/s" },
   { re = 'turn summary: .*; 0 frames with a turn faster than', label = "turn summary: no frame with a snap turn" },

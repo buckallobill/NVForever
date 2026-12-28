@@ -95,6 +95,18 @@ pub const TIMEOUT_SECS: f64 = 120.0;
 /// hold the game for [`TIMEOUT_SECS`] [engineering choice: about four times the longest
 /// wait measured, a Goodsprings start's 3.7 s].
 pub const PIPELINE_CAP_SECS: f64 = 15.0;
+/// The same for the start's screen, which a loaded save comes up behind, and for the opening
+/// after New Game (`crate::intro`). Longer, since all the view's pipelines may still be to
+/// compile there and the view is one flat colour without them: on DX12 with FXC one mesh
+/// pipeline took 14.9 s to create, and the cheap ones queued behind such compiles another
+/// 15.4 s, so no pipeline came for 15.3 s while all were compiling [observed 2026-12-10,
+/// smoke new-game-pipeline-gate-dx12 with NVF_PLAY_TEST_PIPELINE_LOG, RTX 4070,
+/// `pbr_multiply_mesh_pipeline`]; a player's save load on DX12 passed the 15 s with 124 left
+/// [observed: #10203]. Pipelines Bevy keeps retrying are dropped by the gate itself
+/// (nvforever `pipeline_gate`), so this guards only a compile that never returns
+/// [engineering choice: four such compiles]. [`TIMEOUT_SECS`] still ends the screen.
+pub const START_PIPELINE_CAP_SECS: f64 = 60.0;
+const _: () = assert!(START_PIPELINE_CAP_SECS < TIMEOUT_SECS);
 /// Render frames the start's screen is given to reach the window, the pipelines it is
 /// drawn with ready,
 /// before the world starts loading behind it [engineering choice: the frame that asks for
@@ -678,10 +690,10 @@ fn cap_placing(since: &mut Option<f64>, capped: &mut bool, wait: &mut Vec<&'stat
     !std::mem::replace(capped, true)
 }
 
-/// Take pipelines off `wait` once they alone have held the screen for [`PIPELINE_CAP_SECS`]
+/// Take pipelines off `wait` once they alone have held the screen for `cap` ([`pipeline_cap`])
 /// (the bounce light beside them does not count against them: it has its own limit). Returns
 /// whether that has just happened.
-fn cap_pipelines(since: &mut Option<f64>, capped: &mut bool, wait: &mut Vec<&'static str>, now: f64) -> bool {
+fn cap_pipelines(since: &mut Option<f64>, capped: &mut bool, wait: &mut Vec<&'static str>, now: f64, cap: f64) -> bool {
     // The bounce light alone, between its pipelines and its draw: the count is held ([`carry_pipelines`]).
     if wait.as_slice() == [BOUNCE_LIGHT] {
         return false;
@@ -690,11 +702,18 @@ fn cap_pipelines(since: &mut Option<f64>, capped: &mut bool, wait: &mut Vec<&'st
         *since = None;
         return false;
     }
-    if now - *since.get_or_insert(now) < PIPELINE_CAP_SECS {
+    if now - *since.get_or_insert(now) < cap {
         return false;
     }
     wait.retain(|w| *w != PIPELINES);
     !std::mem::replace(capped, true)
+}
+
+/// How long the screen that is up waits for pipelines without one more ready: the start's
+/// (a save loaded, a travel under it) [`START_PIPELINE_CAP_SECS`], a travel's
+/// [`PIPELINE_CAP_SECS`].
+fn pipeline_cap(loading: &Loading) -> f64 {
+    if loading.starting() { START_PIPELINE_CAP_SECS } else { PIPELINE_CAP_SECS }
 }
 
 /// The pipelines' count across frames that wait for the bounce light alone (its solve, between the
@@ -719,8 +738,10 @@ fn waiting_for(loading: &mut Loading, phys: Option<&PhysState>, scripts: Option<
         warn!("loading screen: {left} residents in view still not drawn after {PLACE_CAP_SECS:.0} s; going on without them (drawn after the screen)");
     }
     carry_pipelines(&mut loading.pipelines_since, &mut loading.pipelines_paused, &wait, now);
-    if cap_pipelines(&mut loading.pipelines_since, &mut loading.pipelines_capped, &mut wait, now) {
-        warn!("loading screen: pipelines not ready after {PIPELINE_CAP_SECS:.0} s; going on without them");
+    let cap = pipeline_cap(loading);
+    if cap_pipelines(&mut loading.pipelines_since, &mut loading.pipelines_capped, &mut wait, now, cap) {
+        let left = loading.pipelines_waiting;
+        warn!("loading screen: pipelines not ready after {cap:.0} s without one more made ({left} left); going on without them");
         loading.pipeline_cap_note = true;
     }
     wait
@@ -877,6 +898,7 @@ fn finish(
         if !settled(&mut hold.ready, wait.is_empty(), now) {
             if !wait.is_empty() && waited >= TIMEOUT_SECS {
                 warn!("loading screen: the start still waits for {} after {waited:.0} s; going on without it", wait.join(", "));
+                loading.pipeline_cap_note |= wait.contains(&PIPELINES);
             } else {
                 return;
             }
@@ -989,17 +1011,17 @@ mod tests {
         assert_eq!(missing(&loading, None, None, false), vec![PIPELINES], "named once");
         let (mut since, mut capped) = (None, false);
         let mut wait = vec![PIPELINES, BOUNCE_LIGHT];
-        assert!(!cap_pipelines(&mut since, &mut capped, &mut wait, 1.0));
+        assert!(!cap_pipelines(&mut since, &mut capped, &mut wait, 1.0, PIPELINE_CAP_SECS));
         let mut wait = vec![PIPELINES];
-        assert!(!cap_pipelines(&mut since, &mut capped, &mut wait, 1.0 + PIPELINE_CAP_SECS - 0.1), "not started again");
-        assert!(cap_pipelines(&mut since, &mut capped, &mut wait, 1.0 + PIPELINE_CAP_SECS));
+        assert!(!cap_pipelines(&mut since, &mut capped, &mut wait, 1.0 + PIPELINE_CAP_SECS - 0.1, PIPELINE_CAP_SECS), "not started again");
+        assert!(cap_pipelines(&mut since, &mut capped, &mut wait, 1.0 + PIPELINE_CAP_SECS, PIPELINE_CAP_SECS));
         assert!(wait.is_empty());
         let mut wait = vec![PIPELINES, BOUNCE_LIGHT];
         let (mut since, mut capped) = (Some(0.0), false);
-        assert!(cap_pipelines(&mut since, &mut capped, &mut wait, PIPELINE_CAP_SECS));
+        assert!(cap_pipelines(&mut since, &mut capped, &mut wait, PIPELINE_CAP_SECS, PIPELINE_CAP_SECS));
         assert_eq!(wait, [BOUNCE_LIGHT], "the bounce light keeps its own limit");
         let mut wait = vec![PIPELINES, "cells to draw"];
-        assert!(!cap_pipelines(&mut since, &mut capped, &mut wait, 99.0) && since.is_none(), "other waits start it again");
+        assert!(!cap_pipelines(&mut since, &mut capped, &mut wait, 99.0, PIPELINE_CAP_SECS) && since.is_none(), "other waits start it again");
     }
 
     /// Pipelines compiled while the bounce light is still being solved, then its draw: the frames
@@ -1009,7 +1031,7 @@ mod tests {
         let frame = |since: &mut Option<f64>, capped: &mut bool, paused: &mut Option<f64>, waits: &[&'static str], now: f64| {
             let mut wait = waits.to_vec();
             carry_pipelines(since, paused, &wait, now);
-            let noted = cap_pipelines(since, capped, &mut wait, now);
+            let noted = cap_pipelines(since, capped, &mut wait, now, PIPELINE_CAP_SECS);
             (noted, wait)
         };
         let (mut since, mut capped, mut paused) = (None, false, None);
@@ -1350,11 +1372,15 @@ mod tests {
         }
     }
 
+    /// A travel sent, its screen up.
+    fn trip() -> Trip {
+        Trip { travel: Travel { world: None, interior: None, feet: [0.0; 3], heading_deg: 0.0, pitch_deg: None }, sent: true, frames: 0, started: 0.0, ready: None, black: false, told: 0.0 }
+    }
+
     /// The screens that only take the player elsewhere, behind which the Pip-Boy radio plays
     /// on: a travel's, its wait for a press too; not the start's nor a cover's (#8039).
     #[test]
     fn only_a_travels_screen_moves_the_player() {
-        let trip = || Trip { travel: Travel { world: None, interior: None, feet: [0.0; 3], heading_deg: 0.0, pitch_deg: None }, sent: true, frames: 0, started: 0.0, ready: None, black: false, told: 0.0 };
         assert!(!Loading::default().moves_player(), "no screen");
         assert!(Loading { trip: Some(trip()), ..default() }.moves_player());
         assert!(Loading { waiting_click: true, clicked_after_travel: true, ..default() }.moves_player());
@@ -1371,41 +1397,66 @@ mod tests {
     fn pipelines_hold_the_screen_up_to_their_cap_once_all_else_is_in() {
         let (mut since, mut capped) = (None, false);
         let mut wait = vec![PIPELINES];
-        assert!(!cap_pipelines(&mut since, &mut capped, &mut wait, 10.0));
+        assert!(!cap_pipelines(&mut since, &mut capped, &mut wait, 10.0, PIPELINE_CAP_SECS));
         assert_eq!(wait, [PIPELINES], "held at first");
-        assert!(!cap_pipelines(&mut since, &mut capped, &mut wait, 10.0 + PIPELINE_CAP_SECS - 0.1));
+        assert!(!cap_pipelines(&mut since, &mut capped, &mut wait, 10.0 + PIPELINE_CAP_SECS - 0.1, PIPELINE_CAP_SECS));
         assert_eq!(wait, [PIPELINES], "held just before the cap");
-        assert!(cap_pipelines(&mut since, &mut capped, &mut wait, 10.0 + PIPELINE_CAP_SECS), "the cap is noted once");
+        assert!(cap_pipelines(&mut since, &mut capped, &mut wait, 10.0 + PIPELINE_CAP_SECS, PIPELINE_CAP_SECS), "the cap is noted once");
         assert!(wait.is_empty(), "let go at the cap");
         let mut wait = vec![PIPELINES];
-        assert!(!cap_pipelines(&mut since, &mut capped, &mut wait, 30.0), "not noted twice");
+        assert!(!cap_pipelines(&mut since, &mut capped, &mut wait, 30.0, PIPELINE_CAP_SECS), "not noted twice");
         assert!(wait.is_empty(), "still let go");
+    }
+
+    /// #10203: a save loaded on DX12 went 15 s without one more pipeline and came up on a flat
+    /// picture. The start's screen waits as the opening after New Game does; a travel's as before.
+    #[test]
+    fn a_loaded_saves_screen_waits_longer_for_pipelines_but_not_for_ever() {
+        let screen = |start: bool| {
+            let base = if start { Loading::starting_for_test(false) } else { Loading { trip: Some(trip()), ..default() } };
+            Loading { pipelines_busy: true, pipelines_waiting: 124, ..base }
+        };
+        let mut travel = screen(false);
+        assert_eq!(waiting_for(&mut travel, None, None, false, 0.0), [PIPELINES]);
+        assert!(waiting_for(&mut travel, None, None, false, PIPELINE_CAP_SECS).is_empty() && travel.pipeline_cap_note);
+
+        let mut load = screen(true);
+        assert_eq!(waiting_for(&mut load, None, None, false, 0.0), [PIPELINES]);
+        assert_eq!(waiting_for(&mut load, None, None, false, PIPELINE_CAP_SECS), [PIPELINES], "held past a travel's cap");
+        // One more is ready: the count starts again.
+        load.pipelines_progressed();
+        let from = 20.0;
+        assert_eq!(waiting_for(&mut load, None, None, false, from), [PIPELINES]);
+        assert_eq!(waiting_for(&mut load, None, None, false, from + START_PIPELINE_CAP_SECS - 0.1), [PIPELINES]);
+        assert!(!load.pipeline_cap_note);
+        assert!(waiting_for(&mut load, None, None, false, from + START_PIPELINE_CAP_SECS).is_empty(), "one that never comes lets go");
+        assert!(load.pipeline_cap_note, "and the late ones are listed");
     }
 
     #[test]
     fn progress_restarts_the_pipeline_cap() {
         let mut loading = Loading::default();
         let mut wait = vec![PIPELINES];
-        assert!(!cap_pipelines(&mut loading.pipelines_since, &mut loading.pipelines_capped, &mut wait, 0.0));
+        assert!(!cap_pipelines(&mut loading.pipelines_since, &mut loading.pipelines_capped, &mut wait, 0.0, PIPELINE_CAP_SECS));
         loading.pipelines_progressed();
         let mut wait = vec![PIPELINES];
-        assert!(!cap_pipelines(&mut loading.pipelines_since, &mut loading.pipelines_capped, &mut wait, PIPELINE_CAP_SECS));
+        assert!(!cap_pipelines(&mut loading.pipelines_since, &mut loading.pipelines_capped, &mut wait, PIPELINE_CAP_SECS, PIPELINE_CAP_SECS));
         assert_eq!(wait, [PIPELINES], "still held: the clock started again at the progress");
         let mut wait = vec![PIPELINES];
-        assert!(cap_pipelines(&mut loading.pipelines_since, &mut loading.pipelines_capped, &mut wait, 2.0 * PIPELINE_CAP_SECS));
+        assert!(cap_pipelines(&mut loading.pipelines_since, &mut loading.pipelines_capped, &mut wait, 2.0 * PIPELINE_CAP_SECS, PIPELINE_CAP_SECS));
         assert!(wait.is_empty(), "let go after a whole cap without progress");
     }
 
     #[test]
     fn the_cap_counts_only_while_pipelines_alone_are_waited_for() {
         let (mut since, mut capped) = (None, false);
-        assert!(!cap_pipelines(&mut since, &mut capped, &mut vec![PIPELINES], 0.0));
+        assert!(!cap_pipelines(&mut since, &mut capped, &mut vec![PIPELINES], 0.0, PIPELINE_CAP_SECS));
         let mut others = vec!["cells to draw", PIPELINES];
-        assert!(!cap_pipelines(&mut since, &mut capped, &mut others, 100.0));
+        assert!(!cap_pipelines(&mut since, &mut capped, &mut others, 100.0, PIPELINE_CAP_SECS));
         assert_eq!(others, ["cells to draw", PIPELINES], "other waits keep the whole list");
         assert_eq!(since, None, "and start the count again");
         let mut wait = vec![PIPELINES];
-        assert!(!cap_pipelines(&mut since, &mut capped, &mut wait, 101.0));
+        assert!(!cap_pipelines(&mut since, &mut capped, &mut wait, 101.0, PIPELINE_CAP_SECS));
         assert_eq!(wait, [PIPELINES]);
     }
 

@@ -2,7 +2,7 @@
 name = "held-weather-worldspace-load"
 source = "[design, #1997: sky.rs SAVE_HOOK / restore_saved] Load the save from held-weather-worldspace-write after its Freeside-to-Strip door; the weather remains held from first placement."
 areas = ["sky", "weather", "save"]
-paths = ["engine/nvforever/src/worldspace.rs", "engine/nvforever/src/sky.rs", "engine/nvforever/src/main.rs", "engine/nvf-play/src/save.rs"]
+paths = ["engine/nvforever/src/worldspace.rs", "engine/nvforever/src/sky.rs", "engine/nvforever/src/main.rs", "engine/nvf-cli/src/**", "engine/nvforever/src/cli.rs", "engine/nvf-play/src/save.rs"]
 env = { NVFOREVER_HOME = "held-weather-worldspace-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_CONSOLE = "14:GetIsCurrentWeather NVHooverDamWeather;15:close" }
 args = ["--play", "--load", "smoke-weather-worldspace", "--no-voice", "--no-messages"]
 run_seconds = 19

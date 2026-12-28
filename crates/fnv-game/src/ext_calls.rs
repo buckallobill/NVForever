@@ -110,7 +110,9 @@ pub struct ExtenderCalls {
     pub showoff_on_weapon_unholster: fn(&mut Game<'_>, FormId),
     /// An actor puts away their weapon.
     pub showoff_on_weapon_holster: fn(&mut Game<'_>, FormId),
-    /// A shot's reference is about to go.
+    /// A projectile reference was created.
+    pub showoff_projectile_create: fn(&mut Game<'_>, FormId),
+    /// A projectile reference is about to go.
     pub showoff_projectile_destroy: fn(&mut Game<'_>, FormId),
     /// An actor fires a weapon; the number of handlers run.
     pub showoff_on_fire_weapon: fn(&mut Game<'_>, FormId, FormId, bool) -> usize,

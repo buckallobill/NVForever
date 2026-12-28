@@ -85,7 +85,11 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
-    let plugins = vec![Plugin::parse(&plugin_bytes(), "Unlisted.esm".into()).unwrap()];
+    fixture_from(&plugin_bytes())
+}
+
+fn fixture_from(bytes: &[u8]) -> Fixture {
+    let plugins = vec![Plugin::parse(bytes, "Unlisted.esm".into()).unwrap()];
     let lo = LoadOrder::new(&plugins).unwrap();
     let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
@@ -453,6 +457,7 @@ fn knvse_answers_and_play_group_alt() {
     for (call, want) in [
         ("NpcRef.GetAnimWeight \"characters/_male/locomotion/mtidle.kf\"", 0.0),
         ("NpcRef.GetAnimHandType \"characters/_male/locomotion/mtidle.kf\"", -1.0),
+        ("NpcRef.SetAnimInterpPriority \"characters/_male/locomotion/mtidle.kf\" \"Bip01 Head\" 70", 0.0),
         ("NpcRef.GetAnimInterpPriority \"characters/_male/locomotion/mtidle.kf\" \"Bip01 Head\"", -1.0),
         ("NpcRef.GetAnimTextKeyTime \"characters/_male/locomotion/mtidle.kf\" \"Start\"", -1.0),
         ("NpcRef.IsAnimQueued \"x.kf\"", 0.0),
@@ -471,6 +476,52 @@ fn knvse_answers_and_play_group_alt() {
     // No read roots here: a wildcard finds only `.` and `..`, in reverse order.
     assert_eq!(s(&mut g, "sv_Join (GetDirectoryFiles \"Data\\NoFolder\\*\") \"|\""), "Data\\NoFolder\\..|Data\\NoFolder\\.");
     assert_eq!(n(&mut g, "ar_Size (GetDirectoryFiles \"Data\\NoFolder\")"), 0.0);
+}
+
+#[test]
+fn inventory_tokens_follow_the_actor_and_stack_through_a_save() {
+    let token = |id, name| {
+        let data = [0i32.to_le_bytes(), 100i32.to_le_bytes(), 0f32.to_le_bytes()].concat();
+        edid(b"ARMO", id, name, &[sub(b"BMDT", vec![0; 8]), sub(b"DATA", data)])
+    };
+    let armor = [token(0x981, "FirstMark"), token(0x982, "OtherMark")].concat();
+    let aid = edid(b"ALCH", 0x983, "TestAid", &[sub(b"DATA", f32b(1.0))]);
+    let f = fixture_from(&[plugin_bytes(), top(b"ARMO", &armor), top(b"ALCH", &aid)].concat());
+    let mut g = game(&f);
+    q(&mut g, "NpcRef.SetTokenValueAndRef FirstMark 9 BoxRef\nNpcRef.AddItem FirstMark 1");
+    assert_eq!(n(&mut g, "NpcRef.GetTokenValue FirstMark"), 0.0);
+    assert_eq!(n(&mut g, "NpcRef.GetTokenRef FirstMark"), 0.0);
+    q(&mut g, "NpcRef.SetTokenValueAndRef FirstMark 2.5 BoxRef\nNpcRef.AddItem OtherMark 1\nNpcRef.SetTokenValue OtherMark 8");
+    q(&mut g, "PlayerREF.AddItem FirstMark 1\nPlayerREF.SetTokenRef FirstMark NpcRef");
+    q(&mut g, "NpcRef.AddItem TestAid 1\nNpcRef.SetTokenValueAndRef TestAid 4 BoxRef");
+    assert_eq!(n(&mut g, "NpcRef.GetTokenValue TestAid"), 0.0);
+    assert_eq!(n(&mut g, "NpcRef.GetTokenRef TestAid"), 0.0);
+    q(&mut g, "BoxRef.AddItem OtherMark 1\nBoxRef.SetTokenValue OtherMark 5");
+    assert_eq!(n(&mut g, "BoxRef.GetTokenValue OtherMark"), 0.0);
+    let invalid = [XVal::Ref(0x981), XVal::Num(f64::INFINITY), XVal::Ref(WEAP)];
+    let rejected = fnv_extender::nvse::call(&mut g, &RunCtx::default(), "settokenvalueandref", Some(FormId(NPC_REF)), &invalid);
+    assert_eq!(rejected, Some(Ok(XVal::Num(0.0))));
+    let bytes = serde_json::to_vec(&g.snapshot()).unwrap();
+    let snap: fnv_game::game::GameSnapshot = serde_json::from_slice(&bytes).unwrap();
+    let world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
+    let mut g = fnv_extender::restore(&f.data, world, g.cfg, &snap).unwrap();
+    assert_eq!(n(&mut g, "NpcRef.GetTokenValue FirstMark"), 2.5);
+    assert_eq!(n(&mut g, "NpcRef.GetTokenRef FirstMark"), f64::from(BOX_REF));
+    assert_eq!(n(&mut g, "NpcRef.GetTokenValue OtherMark"), 8.0);
+    assert_eq!(n(&mut g, "PlayerREF.GetTokenValue FirstMark"), 0.0);
+    assert_eq!(n(&mut g, "PlayerREF.GetTokenRef FirstMark"), f64::from(NPC_REF));
+    q(&mut g, "NpcRef.SetTokenValue FirstMark 3");
+    assert_eq!(n(&mut g, "NpcRef.GetTokenRef FirstMark"), f64::from(BOX_REF));
+    q(&mut g, "NpcRef.SetTokenRef FirstMark TestGun");
+    assert_eq!(n(&mut g, "NpcRef.GetTokenValue FirstMark"), 3.0);
+    assert_eq!(n(&mut g, "NpcRef.GetTokenRef FirstMark"), f64::from(WEAP));
+    q(&mut g, "NpcRef.AddItem FirstMark 1\nNpcRef.SetTokenValue FirstMark 7");
+    assert_eq!(n(&mut g, "NpcRef.GetTokenValue FirstMark"), 0.0);
+    q(&mut g, "NpcRef.RemoveItem FirstMark 1");
+    assert_eq!(n(&mut g, "NpcRef.GetTokenValue FirstMark"), 3.0);
+    q(&mut g, "NpcRef.RemoveItem FirstMark 1\nNpcRef.AddItem FirstMark 1");
+    assert_eq!(n(&mut g, "NpcRef.GetTokenValue FirstMark"), 0.0);
+    assert_eq!(n(&mut g, "NpcRef.GetTokenRef FirstMark"), 0.0);
 }
 
 // ---- #2326, batch 4: ShowOff, SUP, One111, ITR, JohnnyGuitar ----
@@ -500,6 +551,69 @@ fn batch_four_answers() {
 }
 
 // ---- #2326, batch 5: JIP ----
+
+#[test]
+fn extended_skill_budget_keeps_level_and_perk_page() {
+    use fnv_game::levelup::{perk_due, points_for, SkillSheet};
+
+    let f = fixture();
+    for (level, perk) in [(2, true), (3, false)] {
+        let mut g = game(&f);
+        g.player.level = Some(level);
+        for (input, budget) in [(0, 0), (1, 1), (15, 15), (-1, 0)] {
+            assert_eq!(n(&mut g, &format!("ShowLevelUpMenuEx {input}")), 0.0);
+            assert_eq!(g.open_menu_code(), Some(fnv_game::game::menus::LEVEL_UP));
+            assert_eq!(g.player_level(), f64::from(level));
+            let sheet = SkillSheet::of_player(&mut g, level);
+            assert_eq!(sheet.remaining(), budget);
+            assert_eq!(perk_due(&g, level), perk);
+            if budget == 0 {
+                assert!(sheet.complete());
+            }
+            g.close_menu();
+        }
+        n(&mut g, "ShowLevelUpMenuEx 1");
+        assert_eq!(g.drop_undrawn_menus(), Some(fnv_game::game::menus::LEVEL_UP));
+        q(&mut g, "ShowLevelUpMenu");
+        let normal = points_for(&mut g, level);
+        assert_eq!(SkillSheet::of_player(&mut g, level).points, normal);
+    }
+}
+
+#[test]
+fn combat_movement_toggle_swaps_one_session_flag() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert_eq!(n(&mut g, "PlayerREF.ToggleNoMovementCombat 1"), 0.0);
+    assert_eq!(n(&mut g, "NpcRef.ToggleNoMovementCombat"), 1.0);
+    assert_eq!(n(&mut g, "BoxRef.ToggleNoMovementCombat"), 1.0);
+    assert_eq!(n(&mut g, "NpcRef.ToggleNoMovementCombat 0"), 1.0);
+    assert_eq!(n(&mut g, "PlayerREF.ToggleNoMovementCombat"), 0.0);
+    assert_eq!(n(&mut g, "BoxRef.ToggleNoMovementCombat 2"), 0.0);
+    assert_eq!(n(&mut g, "PlayerREF.ToggleNoMovementCombat"), 1.0);
+    assert_eq!(n(&mut game(&f), "PlayerREF.ToggleNoMovementCombat"), 0.0);
+}
+
+#[test]
+fn controller_reload_clears_only_actor_fall_readings() {
+    let f = fixture();
+    let mut g = game(&f);
+    for (name, actor) in [("PlayerREF", FormId::PLAYER_REF), ("NpcRef", FormId(NPC_REF))] {
+        g.set_fall_time_remaining(actor, Some(3.5));
+        g.gaps.air_times.insert(actor, 0.25);
+        g.senses.motion.entry(actor).or_default().in_air = true;
+        assert_eq!(n(&mut g, &format!("{name}.ReloadCharController")), 0.0);
+        for getter in ["GetFallTimeRemaining", "GetFallTimeElapsed", "IsInAir"] {
+            assert_eq!(n(&mut g, &format!("{name}.{getter}")), 0.0);
+        }
+        assert_eq!(g.take_fall_resets(), [actor]);
+        assert!(g.take_fall_resets().is_empty());
+    }
+    g.set_fall_time_remaining(FormId(BOX_REF), Some(2.5));
+    assert_eq!(n(&mut g, "BoxRef.ReloadCharController"), 0.0);
+    assert_eq!(g.fall_time_remaining(FormId(BOX_REF)), 2.5);
+    assert!(g.take_fall_resets().is_empty());
+}
 
 #[test]
 fn batch_five_answers() {

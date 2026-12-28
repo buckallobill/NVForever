@@ -127,6 +127,11 @@ fn apply(
             PhysRequest::Velocity { r, body, linvel, angvel } => {
                 p.world.set_script_velocity(r.0, body, linvel, angvel);
             }
+            PhysRequest::RigidBodyMass { r, mass } => {
+                if !is_character(p, r) {
+                    p.world.set_ref_mass(r.0, mass);
+                }
+            }
             PhysRequest::Property { r, body, property, value } => {
                 if let Some(prop) = BodyProperty::from_index(property) {
                     p.world.set_script_property(r.0, body, prop, value);

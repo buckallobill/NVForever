@@ -136,6 +136,14 @@ fn script_writes_between_two_looks_are_one_jump() {
     assert_eq!(g.take_hour_jump(), None);
 }
 
+#[test]
+fn game_days_passed_counts_fractional_days_from_the_requested_date() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert_eq!(q(&mut g, "SetFunctionValue (GetGameDaysPassed)"), XVal::Num(5.5));
+    assert_eq!(q(&mut g, "SetFunctionValue (GetGameDaysPassed 2281 10 19)"), XVal::Num(-0.5));
+}
+
 /// JIP's SetGameHour moves the clock as a wait does: a jump too.
 #[test]
 fn set_game_hour_function_is_a_jump() {

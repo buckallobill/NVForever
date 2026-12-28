@@ -614,8 +614,8 @@ impl Commits<'_,'_> {
             s.cancel();
         }
     }
-    pub(crate) fn resolve(&mut self,token:u64,m:&mut MenuModel,world:&mut fnv_sim::World<'_>,
-        script:Option<&crate::script::ScriptState>)->Option<[Option<Command>;2]> {
+    pub(crate) fn resolve(&mut self,token:u64,m:&mut MenuModel,world:&mut fnv_sim::World<'static>,
+        mut script:Option<&mut crate::script::ScriptState>)->Option<[Option<Command>;2]> {
         let s=self.state.as_mut()?;
         if s.armed.as_ref()?.token!=token{return None}
         let a=s.armed.take()?;*self.applied=None;
@@ -623,22 +623,33 @@ impl Commits<'_,'_> {
             && s.stamp==Some(Stamp::of(a.tap.frame,self.geometry.text_size_for(Some(m))))
             && self.options.as_ref().is_none_or(|o|o.enabled)
             && self.live.allows(a.tap.frame,a.tap.id)
-            && super::barter_touch::menu_allows(script,self.creator.as_deref(),m);
+            && super::barter_touch::menu_allows(script.as_deref(),self.creator.as_deref(),m);
         if !live {if a.tap.meter.is_some(){s.cancel();}return None}
-        let refreshed=m.refresh(world).is_ok() && a.tap.guard.matches(m);
+        let refreshed = match script.as_mut().and_then(|s| s.rt.as_mut()) {
+            Some(rt) => {
+                let mut q = |w: &mut fnv_sim::World<'static>, v: fnv_sim::FormId, i: fnv_sim::FormId, b: bool, c: f32| -> f32 {
+                    std::mem::swap(&mut rt.game.world, w);
+                    let r = rt.game.barter_quote(v, i, b, f64::from(c)) as f32;
+                    std::mem::swap(&mut rt.game.world, w);
+                    r
+                };
+                m.refresh_with_quote(world, &mut q).is_ok()
+            }
+            None => m.refresh(world).is_ok(),
+        } && a.tap.guard.matches(m);
         let source_matches = |actual: Source, expected: Source| {
             actual == expected
                 || matches!((actual, expected), (Source::Tile(m1, t1), Source::Direct(m2, t2)) if m1 == m2 && t1 == t2)
         };
         let geometry=refreshed && if let Some(request)=a.tap.meter {
-            self.geometry.meter(script,a.tap.frame,m,request.origin,a.tap.point)
+            self.geometry.meter(script.as_deref(),a.tap.frame,m,request.origin,a.tap.point)
                 .is_some_and(|(h,shape)|source_matches(h.source,a.tap.source) && shape==request.shape
                     && same_target(h.target,a.tap.target) && commands(h.target,m)==a.tap.commands)
         } else if a.tap.swipe {
-            self.geometry.hit(script,a.tap.frame,m,a.tap.origin)
+            self.geometry.hit(script.as_deref(),a.tap.frame,m,a.tap.origin)
                 .is_some_and(|h|source_matches(h.source,a.tap.source) && same_target(h.target,a.tap.target))
         } else {
-            self.geometry.hit(script,a.tap.frame,m,a.tap.point)
+            self.geometry.hit(script.as_deref(),a.tap.frame,m,a.tap.point)
                 .is_some_and(|h|source_matches(h.source,a.tap.source) && same_target(h.target,a.tap.target))
         };
         if !geometry {

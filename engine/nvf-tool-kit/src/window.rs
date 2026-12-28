@@ -50,7 +50,7 @@
 use super::look::*;
 use super::rows::{Nav, RowInfo, RowKind, Rows};
 use super::theme::bold;
-use nvf_play::interface;
+use nvf_ui::interface;
 use bevy_egui::egui::{self, epaint::RectShape, Align2, Color32, FontId, Frame, Id, Label, Order, Rect, RichText, Sense, Shape, Stroke, StrokeKind, TextStyle, Ui, Vec2};
 
 /// The room left under a tool's body for its buttons and notice lines until the window has

@@ -197,8 +197,11 @@ The light level decides most of the visual term, and its measure is a hypothesis
   The distance and sound settings are read: fSneakMaxDistance 2500,
   fSneakExteriorDistanceMult 2, fSneakDistanceAttenuationExponent 2, fSneakSoundsMult
   1.6, fSneakSoundLosMult 0.1, iSoundLevelLoud / Normal / Silent 100 / 50 / 10, all as
-  ours [observed: capture o49a, 2026-12-21; observer check
-  9445-detection-settings-in-play].
+  ours [observed: capture o49a_detection_settings_9445, 2026-12-21: each setting read
+  on its own in play, vanilla load order]. Which of them the masters set, by
+  `fnvtool esm decode`: fSneakMaxDistance, fSneakExteriorDistanceMult,
+  fSneakSoundLosMult and iSoundLevelSilent, all in FalloutNV.esm; the other four are
+  built in. So the slow detection of a shooter at range (#9445) came from none of them.
   The fSneakCombatMod direction capture is taken: the sneaking, stationary player
   read higher to its own fighter and lower to one fighting someone else [observed:
   captures run15b_t1 and run15b_t2, 2026-11-15; actor-behaviour.md §2.1a; answered

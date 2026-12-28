@@ -2399,7 +2399,7 @@ pub(crate) fn pad_control_held(b: &Bindings, c: Control, resolver: Option<&crate
     }
 }
 
-pub(crate) fn pad_binding_held(binding: Option<PadInput>, pads: &crate::pad::ActionPads, sticks: Option<&crate::pad::StickButtons>) -> bool {
+pub fn pad_binding_held(binding: Option<PadInput>, pads: &crate::pad::ActionPads, sticks: Option<&crate::pad::StickButtons>) -> bool {
     match binding {
         Some(PadInput::Button(b)) => pads.iter().any(|g| g.pressed(b)),
         Some(PadInput::Stick(d)) => sticks.is_some_and(|s| s.pressed(d) && pads.iter().any(|g| d.amount(g.left_stick()) >= crate::pad::STICK_PRESS)),
@@ -2520,7 +2520,7 @@ impl ControlInput<'_, '_> {
 
     /// Controller gesture ownership excludes physical keyboard/mouse contributions
     /// admitted by Keys With Pad. It retains the same device/action/capture gates.
-    pub(crate) fn pad_pressed(&self, c:Control)->bool {
+    pub fn pad_pressed(&self, c:Control)->bool {
         self.controller() && !self.suppressed() && !self.held(c) && self.pad_is(c,Ask::Pressed)
     }
     pub(crate) fn pad_just_pressed(&self, c:Control)->bool {

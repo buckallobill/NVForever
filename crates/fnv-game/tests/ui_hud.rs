@@ -641,7 +641,7 @@ fn bar_copies_follow_captured_tick_and_condition_widths() {
 
 fn prompt(height: f64) -> ui_hud::Prompt {
     ui_hud::Prompt {
-        name: "Goodsprings Settler".into(),
+        name: "Dustyhollow Settler".into(),
         weight: "--".into(),
         value: "--".into(),
         empty: false,
@@ -663,7 +663,7 @@ fn prompt_and_reticle_copies_change_and_keep_absent_strings() {
     input.frame.prompt = Some(prompt(42.0));
     ui_hud::write(&mut ui, all_shown(), &input);
     ui.update();
-    for (i, value) in ["VAL", "--", "WG", "--", "[EMPTY]", "Locked", "Goodsprings Settler", "Talk"].iter().enumerate() {
+    for (i, value) in ["VAL", "--", "WG", "--", "[EMPTY]", "Locked", "Dustyhollow Settler", "Talk"].iter().enumerate() {
         assert_eq!(ui.get_string(&format!("HUDMainMenu/Info/*:{}/string", i + 1)).as_deref(), Some(*value));
     }
     for i in [5, 6] {
@@ -678,7 +678,7 @@ fn prompt_and_reticle_copies_change_and_keep_absent_strings() {
     assert_eq!(ui.get_float("HUDMainMenu/ReticleCenter/*:0/depth"), Some(1.0));
     ui_hud::write(&mut ui, Shown { info: false, ..all_shown() }, &texts());
     ui.update();
-    assert_eq!(ui.get_string("HUDMainMenu/Info/*:7/string").as_deref(), Some("Goodsprings Settler"));
+    assert_eq!(ui.get_string("HUDMainMenu/Info/*:7/string").as_deref(), Some("Dustyhollow Settler"));
     assert_eq!(ui.get_string("HUDMainMenu/Info/*:8/string").as_deref(), Some("Talk"));
     assert_eq!(ui.get_float("HUDMainMenu/Info/*:7/visible"), Some(0.0));
     assert_eq!(ui.get_string("HUDMainMenu/ReticleCenter/reticle_center/filename").as_deref(), Some("plain.dds"));
@@ -935,7 +935,7 @@ fn prompt_item_empty_and_lock_copies_match_the_captured_paths() {
     let mut input = texts();
     let mut p = prompt(42.0);
     p.item = true;
-    p.name = "9mm Pistol".into();
+    p.name = "7mm Pistol".into();
     p.weight = "1.5".into();
     p.value = "100".into();
     input.frame.prompt = Some(p.clone());
@@ -1151,12 +1151,16 @@ fn script_moved_info_and_reticle_positions_persist_until_screen_or_scale_changes
     // One-shot script relocation (e.g. moving HUDMainMenu/Info offscreen to replace the prompt).
     assert!(ui.set_float("HUDMainMenu/Info/x", -5000.0));
     assert!(ui.set_float("HUDMainMenu/ReticleCenter/x", -5000.0));
+    // A mod that shows the corner messages itself moves the original's off the screen once.
+    assert!(ui.set_float("HUDMainMenu/Messages/y", -2000.0));
     for _ in 0..3 {
         ui_hud::write(&mut ui, all_shown(), &texts());
         ui.update();
     }
     assert_eq!(ui.get_float("HUDMainMenu/Info/x"), Some(-5000.0));
     assert_eq!(ui.get_float("HUDMainMenu/ReticleCenter/x"), Some(-5000.0));
+    assert_eq!(ui.get_float("HUDMainMenu/Messages/y"), Some(-2000.0));
+    assert_eq!(ui.get_float("HUDMainMenu/Messages/x"), Some(25.0));
     // A screen-size change recomputes the layout and updates the coordinates.
     screen(&mut ui, 1920.0, 1080.0);
     ui_hud::write(&mut ui, all_shown(), &texts());

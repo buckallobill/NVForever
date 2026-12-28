@@ -93,9 +93,98 @@ fn new_condition() -> Condition {
 
 const CMPS: [Cmp; 6] = [Cmp::Eq, Cmp::Ne, Cmp::Gt, Cmp::Ge, Cmp::Lt, Cmp::Le];
 
+/// One111's events of a hit's damage calculation that the engine raises, in their order
+/// [documented: GetOnDamageCalcNumb, GetOnDamageCalcFlag, GetOnDamageCalcAdditionalNumb:
+/// what is ready in which event; hypothesis: the rest of the order, from the pages' lists]
+/// (ext-one111.md §2.1). One:OnCancelHit and One:OnHitApplyEnchantmentEffect are named
+/// there too, but not where they run: they are not raised.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DamageEvent {
+    Pre,
+    CritChance,
+    CritDamage,
+    DtGet,
+    DtCalc,
+    AfterArmour,
+    Calc,
+    Limb,
+    LimbExplosion,
+}
+
+impl DamageEvent {
+    pub const ALL: [DamageEvent; 9] = [Self::Pre, Self::CritChance, Self::CritDamage, Self::DtGet, Self::DtCalc, Self::AfterArmour, Self::Calc, Self::Limb, Self::LimbExplosion];
+
+    /// The name a script gives SetEventHandler.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Pre => "One:OnPreDamageCalc",
+            Self::CritChance => "One:OnCritChanceCalc",
+            Self::CritDamage => "One:OnCritDamageCalc",
+            Self::DtGet => "One:OnDamageCalcDTGet",
+            Self::DtCalc => "One:OnDamageCalcDTCalc",
+            Self::AfterArmour => "One:OnAfterArmorHitDamageCalc",
+            Self::Calc => "One:OnDamageCalc",
+            Self::Limb => "One:OnDamageLimbCalc",
+            Self::LimbExplosion => "One:OnHitLimbExpl",
+        }
+    }
+
+    /// The name as the handlers are kept: lower case.
+    fn key(self) -> &'static str {
+        match self {
+            Self::Pre => "one:onpredamagecalc",
+            Self::CritChance => "one:oncritchancecalc",
+            Self::CritDamage => "one:oncritdamagecalc",
+            Self::DtGet => "one:ondamagecalcdtget",
+            Self::DtCalc => "one:ondamagecalcdtcalc",
+            Self::AfterArmour => "one:onafterarmorhitdamagecalc",
+            Self::Calc => "one:ondamagecalc",
+            Self::Limb => "one:ondamagelimbcalc",
+            Self::LimbExplosion => "one:onhitlimbexpl",
+        }
+    }
+}
+
+/// GetOnDamageCalcNumb's IDs [documented].
+pub mod number {
+    pub const HEALTH_DAMAGE: usize = 0;
+    pub const BASE_DAMAGE: usize = 1;
+    pub const LOCATION: usize = 2;
+    pub const FATIGUE: usize = 3;
+    pub const LIMB_DAMAGE: usize = 4;
+    pub const LIMB_MULT: usize = 5;
+    pub const ARMOUR_DAMAGE: usize = 6;
+    pub const VATS: usize = 7;
+    /// The running event's own value.
+    pub const EVENT: usize = 9;
+}
+
+/// GetOnDamageCalcAdditionalNumb's IDs [documented].
+pub mod additional {
+    pub const CRIT_CHANCE: usize = 0;
+    pub const CRIT_DAMAGE: usize = 1;
+    pub const DT: usize = 2;
+    /// A fraction.
+    pub const DR: usize = 3;
+    pub const AFTER_ARMOUR: usize = 4;
+    pub const EXPLOSION_LIMB: usize = 5;
+}
+
+/// GetOnDamageCalcFlag's bits [documented].
+pub mod flag {
+    pub const TARGET_BLOCKING: u32 = 1 << 0;
+    pub const TARGET_WEAPON_OUT: u32 = 1 << 1;
+    pub const CRITICAL: u32 = 1 << 2;
+    pub const SNEAK_ATTACK: u32 = 1 << 10;
+    pub const EXPLOSION: u32 = 1 << 13;
+    pub const ARMOUR_PENETRATED: u32 = 1 << 31;
+}
+
 /// What this module adds to `Game`.
 pub trait NvseOne111Game {
     fn one111_list(&self, key: ListKey) -> Option<Vec<Condition>>;
+    fn one111_damage_heard(&self) -> bool;
+    fn one111_damage_event(&mut self, event: DamageEvent, target: FormId, d: &mut DamageCalc);
     fn one111_damage_calc_begin(&mut self, d: DamageCalc);
     fn one111_damage_calc_end(&mut self) -> Option<DamageCalc>;
     fn one111_vector_at(&self, weapon: FormId, kind: u8, health: f64) -> Option<f64>;
@@ -169,9 +258,31 @@ impl NvseOne111Game for Game<'_> {
         }
     }
 
-    /// The engine starts One111's damage events for a hit: the values the handlers read
-    /// and may change (GetOnDamageCalc…, SetOnDamageCalcNumb). Follow-up: the engine's
-    /// damage calculation does not call this yet (ext-one111.md §2).
+    /// Whether a script listens for any of One111's damage events ([`DamageEvent`]); the
+    /// engine looks once a hit and does nothing more when none does.
+    fn one111_damage_heard(&self) -> bool {
+        DamageEvent::ALL.iter().any(|e| self.handled(e.key()))
+    }
+
+    /// One of a hit's damage events, with the hit's values as far as they are known: the
+    /// handlers read them (GetOnDamageCalc…) and change its numbers (SetOnDamageCalcNumb),
+    /// which `d` holds afterwards. A handler's calling reference is the actor hit, and it
+    /// is given no arguments [hypothesis: no page gives them; GetOnDamageCalcRef has the
+    /// actors and forms of the hit; observer check 9204-one111-damage-events]. A hit that a
+    /// handler causes has its own values, and this one's are back after it.
+    fn one111_damage_event(&mut self, event: DamageEvent, target: FormId, d: &mut DamageCalc) {
+        if !self.handled(event.key()) {
+            return;
+        }
+        let outer = self.one111_damage_calc_end();
+        self.one111_damage_calc_begin(std::mem::take(d));
+        self.dispatch_event(event.name(), Vec::new(), Some(target));
+        *d = self.one111_damage_calc_end().unwrap_or_default();
+        self.one111.damage_calc = outer;
+    }
+
+    /// The values a damage event's handlers read and may change (GetOnDamageCalc…,
+    /// SetOnDamageCalcNumb), for as long as it runs ([`Self::one111_damage_event`]).
     fn one111_damage_calc_begin(&mut self, d: DamageCalc) {
         self.one111.damage_calc = Some(d);
     }

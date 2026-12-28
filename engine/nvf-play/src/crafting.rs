@@ -1845,8 +1845,8 @@ mod tests {
             f
         };
         for f in [face(24.0, 26.0, 1.0), face(22.0, 22.0, 1.0), face(22.0, 22.0, 1.5)] {
-            let height = recipe_row_height(&f, ".308 Round");
-            let base = row_text_top(&f, ".308 Round", height) + f.font.size * 0.8 * f.scale;
+            let height = recipe_row_height(&f, ".291 Round");
+            let base = row_text_top(&f, ".291 Round", height) + f.font.size * 0.8 * f.scale;
             // The capitals' middle on the box's, inside its border.
             assert!((base - 11.0 * f.scale - (height / 2.0 - LINE)).abs() < 1e-4, "{base} in {height}");
         }
@@ -2048,7 +2048,7 @@ mod tests {
     #[test]
     fn a_label_says_how_many_are_made_once() {
         let r = |name: &str, n: i32| RecipeDef { name: name.into(), outputs: vec![(FormId(1), n)], ..Default::default() };
-        assert_eq!(label(&r("Antivenom", 2)), "Antivenom (2)");
+        assert_eq!(label(&r("Sting-Eze", 2)), "Sting-Eze (2)");
         assert_eq!(label(&r("Conversion, Fission Battery to SEC (25)", 25)), "Conversion, Fission Battery to SEC (25)");
         assert_eq!(label(&r("Battle Brew", 1)), "Battle Brew");
         assert_eq!(label(&r("Negated Output", -5)), "Negated Output");

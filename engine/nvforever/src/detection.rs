@@ -1497,8 +1497,7 @@ fn measure(
         // Allies that see one of their own fighting take up the fight (Assistance).
         g.call_allies();
         g.settle_awareness();
-        // Who started fighting or noticed a hostile alarms its comrades near it
-        // (`fnv_game::combat_group`); only those measured here: drawn (the loaded area).
+        // Who started fighting alarms its comrades near it (`fnv_game::combat_group`); only those measured here: drawn (the loaded area).
         let near: std::collections::BTreeMap<FormId, [f32; 3]> = people.iter().map(|p| (FormId(p.id), p.feet)).collect();
         g.raise_alarms(&near);
         g.end_detection_round();

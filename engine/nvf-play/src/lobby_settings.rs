@@ -1029,16 +1029,16 @@ mod tests {
         let cut = r.normalize(&"\u{e9}".repeat(40)).unwrap();
         assert_eq!(cut.len(), 32);
         let mut s = LobbySettings::default();
-        assert!(s.set_own("username", "Boone"));
+        assert!(s.set_own("username", "Brock"));
         assert!(!s.host_rows().iter().any(|(k, _)| k == "username"), "the host does not send it");
         s.set_host(Some(vec![("username".into(), "Host".into())]));
-        assert_eq!(s.choice("username"), "Boone", "a guest keeps its own");
+        assert_eq!(s.choice("username"), "Brock", "a guest keeps its own");
         assert_eq!(status_of(&s, false, "username"), Some(USERNAME_LOCKED));
         s.set_host(None);
         assert_eq!(status_of(&s, true, "username"), Some(USERNAME_LOCKED));
         assert_eq!(status_of(&s, false, "username"), None);
         let v = views(&s, false).into_iter().find(|v| ROWS[v.row].key == "username").unwrap();
-        assert_eq!(v.text, "Boone");
+        assert_eq!(v.text, "Brock");
         assert_eq!(pressed(&v), None, "typed into, not pressed");
     }
 

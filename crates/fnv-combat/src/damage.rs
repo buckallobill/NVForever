@@ -350,6 +350,46 @@ pub fn crit_chance(r: &Rules, w: &WeaponStats, a: &Attacker, attacker: &dyn Perk
     target.enemy_crit_chance(c)
 }
 
+/// A hit's damage while it is worked out, as [`HitSteps`] sees and changes it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Running {
+    /// The damage as far as it is worked out.
+    pub damage: f32,
+    /// What the armour floor is a share of: the damage without the ammunition's Damage Mod.
+    pub floor_base: f32,
+}
+
+/// The places in a hit's calculation where something else may read and change it (One111's
+/// damage events, docs/spec-notes/ext-one111.md §2.1), in the order they come. Each does
+/// nothing by default, and a hit nothing changes is worth to the bit what it is without
+/// them ([`NoSteps`]).
+pub trait HitSteps {
+    /// Before anything else: the damage with skill, condition, perks and sneaking in it.
+    fn begin(&mut self, _run: &mut Running) {}
+    /// The critical chance, percent, before the roll.
+    fn crit_chance(&mut self, _run: &mut Running, chance: f32) -> f32 {
+        chance
+    }
+    /// The critical damage, of a hit that is a critical, before it is added.
+    fn crit_damage(&mut self, _run: &mut Running, bonus: f32) -> f32 {
+        bonus
+    }
+    /// The target's DT, before the ammunition and the perks.
+    fn dt_get(&mut self, _run: &mut Running, dt: f32) -> f32 {
+        dt
+    }
+    /// The DT the hit meets, with the DR (percent) known.
+    fn dt_calc(&mut self, _run: &mut Running, dt: f32, _dr: f32) -> f32 {
+        dt
+    }
+    /// The damage left after the armour, of a hit that got through it.
+    fn after_armour(&mut self, _run: &mut Running) {}
+}
+
+/// Nothing looks into the hit.
+pub struct NoSteps;
+impl HitSteps for NoSteps {}
+
 /// One hit. `crit_roll` is uniform in [0, 1).
 #[allow(clippy::too_many_arguments)]
 pub fn hit(
@@ -361,6 +401,22 @@ pub fn hit(
     attacker_perks: &dyn PerkHooks,
     target_perks: &dyn PerkHooks,
     crit_roll: f32,
+) -> Damage {
+    hit_with_steps(r, t, h, a, target, attacker_perks, target_perks, crit_roll, &mut NoSteps)
+}
+
+/// [`hit`], with `steps` called on the way.
+#[allow(clippy::too_many_arguments)]
+pub fn hit_with_steps<S: HitSteps>(
+    r: &Rules,
+    t: &CombatTuning,
+    h: &HitInput,
+    a: &Attacker,
+    target: &Target,
+    attacker_perks: &dyn PerkHooks,
+    target_perks: &dyn PerkHooks,
+    crit_roll: f32,
+    steps: &mut S,
 ) -> Damage {
     let w = h.weapon;
     let kind = AttackKind::of(w);
@@ -387,33 +443,44 @@ pub fn hit(
         (true, _) => r.sneak_mult_melee,
     };
     let part_mult = h.part.damage_mult;
-    let crit_chance = crit_chance(r, w, a, attacker_perks, target_perks);
+    let start = Running { damage: apply_effects(plain * sneak_mult, h.ammo_effects, "Damage Mod").max(0.0), floor_base: plain * sneak_mult };
+    let mut run = start;
+    steps.begin(&mut run);
+    let crit_chance = steps.crit_chance(&mut run, crit_chance(r, w, a, attacker_perks, target_perks));
     let critical = !miss
         && w.crit_mult > 0.0
         && (a.sneaking || (t.headshot_unaware_crit && h.part.head && target.unaware) || crit_roll * 100.0 < crit_chance);
     // Critical damage is added before armour [documented], whole for each projectile:
     // a Hunting Shotgun pellet's critical added the weapon's 10, not a seventh of it
     // [observed 2026-11-21, docs/spec-notes/damage-armour.md §3].
-    let crit_bonus = if critical { attacker_perks.crit_damage(w.crit_damage as f32) * r.crit_damage_scale } else { 0.0 };
+    let crit_bonus = if critical { steps.crit_damage(&mut run, attacker_perks.crit_damage(w.crit_damage as f32) * r.crit_damage_scale) } else { 0.0 };
     // The ammunition's Damage Mod scales the hit with its critical bonus in it: a
     // Hunting Rifle critical dealt (39 + 52) x 1.75 with Hollow Point [observed, §3].
     let before_ammo = plain * sneak_mult + crit_bonus;
-    let raw = apply_effects(before_ammo, h.ammo_effects, "Damage Mod").max(0.0);
+    // What the steps so far changed is kept as a difference, so a hit nothing changed is
+    // worked out as it is without them.
+    run = Running {
+        damage: (apply_effects(before_ammo, h.ammo_effects, "Damage Mod").max(0.0) + (run.damage - start.damage)).max(0.0),
+        floor_base: (before_ammo + (run.floor_base - start.floor_base)).max(0.0),
+    };
 
     let ignores_armour = w.flags.iter().any(|f| f == "Ignores Normal Weapon Resistance");
     // Companion Nerve: 5 % more armour per point of the player's Charisma, read as the
     // target's DT and DR before ammo effects and perks [hypothesis: observer check
     // 9672-companion-nerve].
     let armour = 1.0 + target.nerve.max(0.0);
+    let own_dt = steps.dt_get(&mut run, if ignores_armour { 0.0 } else { target.dt * armour });
     let dt = if ignores_armour {
-        0.0
+        own_dt
     } else {
         // The target's own DT with its perks, less what the attacker's perks ignore
         // [hypothesis: in this order].
-        (target_perks.dt_defender(apply_effects(target.dt * armour, h.ammo_effects, "DT Mod")) - attacker_perks.dt_attacker(0.0)).max(0.0)
+        (target_perks.dt_defender(apply_effects(own_dt, h.ammo_effects, "DT Mod")) - attacker_perks.dt_attacker(0.0)).max(0.0)
     };
     // DR cuts every weapon's hit, a laser's and a plasma rifle's too [observed, §4].
     let dr = if ignores_armour { 0.0 } else { apply_effects(target.dr * armour, h.ammo_effects, "DR Mod").clamp(0.0, r.max_armor_rating) };
+    let dt = steps.dt_calc(&mut run, dt, dr);
+    let raw = run.damage;
     // A named damage-type resistance other than DR (EMP, Fire, Poison, Energy, Electric):
     // scales post-armour damage up to full immunity (100%), bypassing fMaxArmorRating (85%)
     // and the normal DT/DR 20% floor, and is not bypassed by "Ignores Normal Weapon
@@ -429,9 +496,13 @@ pub fn hit(
     // [observed 2026-12-07: w6d14_named_resist_cap, w6d14_energy_resist_cap]. The body
     // part's multiplier comes last.
     let through_armour = (raw - dt) * (1.0 - dr / 100.0);
-    let floor = before_ammo * t.dt_floor;
+    let floor = run.floor_base * t.dt_floor;
     let armour_penetrated = !target.child && !miss && resist < 100.0 && through_armour > floor;
-    let after_resist = through_armour.max(floor) * (1.0 - resist / 100.0);
+    run.damage = through_armour.max(floor);
+    if armour_penetrated {
+        steps.after_armour(&mut run);
+    }
+    let after_resist = run.damage * (1.0 - resist / 100.0);
     let dealt = if target.child || miss { 0.0 } else { after_resist * part_mult };
     Damage { kind, base, modified, sneak_mult, part_mult, crit_chance, critical, crit_bonus, raw, dt, dr, dealt, armour_penetrated, miss }
 }
@@ -563,10 +634,24 @@ pub struct BlastHit {
 /// part (docs/spec-notes/perk-entry-points.md §2) [design; hypothesis: that the original
 /// runs these entries in this order].
 pub fn blast_hit(r: &Rules, t: &CombatTuning, damage: f32, dt: f32, dr: f32, attacker: &dyn PerkHooks, target: &dyn PerkHooks) -> BlastHit {
+    blast_hit_with_steps(r, t, damage, (dt, dr), attacker, target, &mut NoSteps)
+}
+
+/// [`blast_hit`], with `steps` called on the way: none of the critical's, a blast here has
+/// none [design]. `armour` is the target's DT and DR.
+pub fn blast_hit_with_steps<S: HitSteps>(r: &Rules, t: &CombatTuning, damage: f32, armour: (f32, f32), attacker: &dyn PerkHooks, target: &dyn PerkHooks, steps: &mut S) -> BlastHit {
     let modified = attacker.weapon_damage(damage).max(0.0);
+    let mut run = Running { damage: modified, floor_base: modified };
+    steps.begin(&mut run);
+    let dt = steps.dt_get(&mut run, armour.0);
     let dt = (target.dt_defender(dt) - attacker.dt_attacker(0.0)).max(0.0);
-    let dr = dr.clamp(0.0, r.max_armor_rating);
-    let dealt = (modified - dt).max(modified * t.dt_floor) * (1.0 - dr / 100.0);
-    BlastHit { base: damage, modified, dt, dr, dealt }
+    let dr = armour.1.clamp(0.0, r.max_armor_rating);
+    let dt = steps.dt_calc(&mut run, dt, dr);
+    let (through, floor) = (run.damage - dt, run.floor_base * t.dt_floor);
+    run.damage = through.max(floor) * (1.0 - dr / 100.0);
+    if through > floor {
+        steps.after_armour(&mut run);
+    }
+    BlastHit { base: damage, modified, dt, dr, dealt: run.damage }
 }
 

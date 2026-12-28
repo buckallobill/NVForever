@@ -35,7 +35,7 @@
     {"op": "add_item", "to": "player", "item": "MS05NukaColaQtm", "count": 30},
     {"op": "move_player", "to": "SierraRef"},
     {"op": "talk", "actor": "SierraRef", "label": "sierra greeting (counts the bottles)"},
-    {"op": "choose", "topic": "MS05TLNukaCola", "label": "sierra: I have the last of the Quantum"},
+    {"op": "choose", "topic": "MS05TLNukaCola", "label": "sierra: hand over the last Quantum"},
     {"op": "wait_talk"},
     {"op": "end_talk"},
     {"op": "advance_seconds", "seconds": 2},

@@ -318,7 +318,7 @@ mod tests {
         assert!(!text("fr", "Stimulant Sacoche de médecin, très utile", Windows1252).looks_cyrillic());
         assert!(!text("de", "Größe Ärztetasche für Überlebende", Windows1252).looks_cyrillic());
         assert!(!text("pl", "Torba lekarska, żółć i źdźbło", Windows1250).looks_cyrillic());
-        assert!(!text("en", "Stimpak Doctor's Bag", Windows1252).looks_cyrillic());
+        assert!(!text("en", "Stimlet Healer's Kit", Windows1252).looks_cyrillic());
         let russian = text(
             "park",
             "«Утром я видел ёжика, а вечером — лису».",
@@ -332,7 +332,7 @@ mod tests {
     #[test]
     fn the_larger_text_decides() {
         use CodePage::*;
-        let en = text("FalloutNV.esm", "Stimpak Doctor's Bag Café", Windows1252);
+        let en = text("FalloutNV.esm", "Stimlet Healer's Kit Café", Windows1252);
         let ru = text("FalloutNV_lang.esp", "Стимулятор Докторский саквояж", Windows1251);
         let fr = text("Mod.esp", "Sacoche de médecin, très utile, déjà vu, à côté, où", Windows1252);
         assert_eq!(decide(std::slice::from_ref(&en)), None);
@@ -455,7 +455,7 @@ mod tests {
             "¿Dónde está el médico? ¡Señor! El 1º y la 2ª vez, cuesta £5 o ¥300.",
             "Più così, città e perché: è già là.",
             "Não há pão; ação, coração e Avó à mão.",
-            "Stimpak Doctor's Bag",
+            "Stimlet Healer's Kit",
         ];
         for line in western {
             let sample = text("Western.esp", line, Windows1252);
@@ -472,7 +472,7 @@ mod tests {
     fn polish_text_needs_the_larger_share() {
         use CodePage::*;
         let pl = text("FalloutNV.esm", "Mały żółw szedł wolno przez głęboką łąkę.", Windows1250);
-        let en = text("Mod.esp", "Stimpak Doctor's Bag", Windows1252);
+        let en = text("Mod.esp", "Stimlet Healer's Kit", Windows1252);
         let fr = text("Mod.esp", "Sacoche de médecin, très utile, déjà vu, à côté, où", Windows1252);
         assert_eq!(decide(&[en, pl.clone()]), Some(Windows1250));
         let big_fr = PluginText { gbk: GbkSample { non_ascii: pl.gbk.non_ascii + 1, ..Default::default() }, ..fr };

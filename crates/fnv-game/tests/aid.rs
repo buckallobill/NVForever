@@ -1957,3 +1957,41 @@ fn an_item_s_changed_effects_apply() {
     assert_eq!(shown(&mut g, STRENGTH), None);
     assert!(g.effects_edited(FormId(BUFF)) && !g.effects_edited(FormId(STIM)));
 }
+
+/// #10288: an NPC's stimpak heals once its idle is over and its clip has played to the end;
+/// cut short, or with its user dead by then, nothing is used.
+#[test]
+fn an_npcs_stimpak_heals_when_its_idle_ends() {
+    let f = fixture();
+    let stim = FormId(STIM_ETYP11);
+    for (played, dead) in [(true, false), (false, false), (true, true)] {
+        let mut g = game(&f);
+        g.world.add_item(P, stim, 2).unwrap();
+        add_actor_value_damage(&mut g, P, HEALTH, 60.0);
+        let before = av(&mut g, HEALTH);
+        g.begin_stimpak(P, stim, FormId(0xFFF));
+        assert!(g.using_stimpak(P), "it holds its fire");
+        if played {
+            g.stimpak_clip_played(P);
+        }
+        assert!(near(av(&mut g, HEALTH), before), "nothing before the idle ends");
+        assert_eq!(g.world.item_count(P, stim).unwrap(), 2);
+        assert!(g.using_stimpak(P), "until the idle ends");
+        if dead {
+            g.kill(P, None);
+        }
+        let healed = g.finish_stimpak(P);
+        assert!(!g.using_stimpak(P));
+        if played && !dead {
+            // All at once, with the user's Medicine: 30 at the skill's least.
+            let (was, now) = healed.expect("healed");
+            assert!(near(was, before) && now >= before + 30.0, "{was} -> {now}");
+            assert!(near(av(&mut g, HEALTH), now));
+            assert_eq!(g.world.item_count(P, stim).unwrap(), 1);
+        } else {
+            assert_eq!(healed, None, "played {played}, dead {dead}");
+            assert_eq!(g.world.item_count(P, stim).unwrap(), 2);
+        }
+        assert_eq!(g.finish_stimpak(P), None, "once");
+    }
+}

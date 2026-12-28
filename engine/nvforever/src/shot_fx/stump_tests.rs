@@ -10,7 +10,7 @@ const SPRAY: FormId = FormId(0x2222);
 /// A world with a body's bone (turned, at an actor's scale) in it, an explosion and an
 /// impact that show the fixture's model.
 fn scene() -> (App, Entity, Entity, crate::outfits::tests::TestFiles) {
-    let (mut app, files) = crate::outfits::tests::asset_fixture();
+    let (mut app, files) = crate::outfits::tests::asset_fixture_with(|dir| std::fs::write(dir.join("meshes/blast.nif"), crate::outfits::tests::blast_nif(100.0)).unwrap());
     let model = || Some("weapon.nif".to_string());
     let mut fx = fnv_combat::fx::FxForms::default();
     fx.explosions.insert(BOOM, fnv_combat::fx::ExplosionFx { model: model(), ..Default::default() });
@@ -103,6 +103,36 @@ fn an_effect_off_a_body_stays_where_it_went_off() {
     assert_eq!(emitters(&mut app, root), all);
 }
 
+/// #10168, a made-up model for a blast of 100 units under a record of 300: three times its
+/// size where it went off and on a stump, its emitters too; the record's radius 0, and
+/// another explosion's model, at their own size.
+#[test]
+fn an_explosion_is_scaled_by_its_blast_radius() {
+    let (mut app, root, bone, _files) = scene();
+    let blast = |app: &mut App, model: &str, radius: f32, stump: Option<Entity>| {
+        let mut forms = fnv_combat::fx::FxForms::default();
+        forms.explosions.insert(BOOM, fnv_combat::fx::ExplosionFx { model: Some(model.into()), ..Default::default() });
+        app.insert_resource(Sfx::new(forms));
+        app.world_mut().resource_mut::<Combat>().forms.explosions.insert(BOOM, fnv_combat::data::ExplosionStats { radius, ..Default::default() });
+        play(app, stump);
+        let world = app.world_mut();
+        let drawn: Vec<f32> = world.query_filtered::<(&Transform, &ChildOf), With<Flash>>().iter(world).filter(|(_, p)| p.parent() == root).map(|(t, _)| t.scale.x).collect();
+        let sizes: Vec<f32> = world.query::<&crate::particles::ModelEmitter>().iter(world).map(|e| e.effect).collect();
+        let places: Vec<f32> = emitters(app, root).iter().map(|(_, _, at)| (at.matrix3.x_axis.length() * 100.0).round() / 100.0).collect();
+        app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs(60));
+        app.world_mut().run_system_once(age_flashes).unwrap();
+        (drawn, sizes, places)
+    };
+    for stump in [None, Some(bone)] {
+        let (drawn, sizes, places) = blast(&mut app, "blast.nif", 300.0, stump);
+        assert_eq!(drawn, [3.0], "{stump:?}");
+        assert_eq!(sizes, [3.0], "{stump:?}");
+        assert_eq!(places, [3.0], "{stump:?}: the emitter stands at the blast's scale, not the bone's");
+    }
+    assert_eq!(blast(&mut app, "blast.nif", 0.0, None), (vec![1.0], vec![1.0], vec![1.0]));
+    assert_eq!(blast(&mut app, "weapon.nif", 300.0, None), (vec![1.0], vec![1.0], vec![1.0]));
+}
+
 #[test]
 fn a_stumps_add_on_nodes_bleed_from_the_bone_too() {
     let node = |parent, z: f32, addon| nvf_assets::model::ModelNode { name: None, parent, local: Affine3A::from_translation(Vec3::Z * z), billboard: None, addon, damage_stages: None };
@@ -115,4 +145,17 @@ fn a_stumps_add_on_nodes_bleed_from_the_bone_too() {
     world.flush();
     let (t, parent, a) = world.query::<(&Transform, &ChildOf, &crate::particles::AddonEmitter)>().single(&world).unwrap();
     assert_eq!((t.translation, parent.parent(), a.index), (Vec3::Z * 7.0, emitter, 12));
+}
+
+/// #10052: an impact's puff from add-on nodes ends with its model's clip, whatever the
+/// record's duration; any other model stays for that duration.
+#[test]
+fn a_puff_lasts_as_long_as_its_models_clip() {
+    let node = |addon| nvf_assets::model::ModelNode { name: None, parent: None, local: Affine3A::IDENTITY, billboard: None, addon, damage_stages: None };
+    let model = |addon| PreparedModel { nodes: vec![node(None), node(addon)], ..Default::default() };
+    for duration in [0.05, 0.3, 4.0] {
+        assert_eq!(impact_secs(&model(Some(12)), 0.2, duration), 0.2);
+        assert_eq!(impact_secs(&model(Some(12)), 0.0, duration), duration);
+        assert_eq!(impact_secs(&model(None), 0.2, duration), duration);
+    }
 }

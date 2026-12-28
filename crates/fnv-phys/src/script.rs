@@ -121,6 +121,44 @@ impl PhysWorld {
         true
     }
 
+    /// SetRigidBodyMass pins at 100. Smaller positive values restore motion and
+    /// set kilograms per body [design: physics.md, Scripted reference mass].
+    /// Returns the number of bodies changed.
+    pub fn set_ref_mass(&mut self, form_id: u32, mass: f32) -> usize {
+        if !mass.is_finite() || mass <= 0.0 {
+            return 0;
+        }
+        let count = self.refs.get(&form_id).map_or(0, Vec::len);
+        let mut changed = 0;
+        for i in 0..count {
+            let h = self.refs[&form_id][i];
+            let Some(body) = self.w.bodies.get_mut(h) else { continue };
+            if mass >= 100.0 {
+                if !body.is_dynamic() {
+                    continue;
+                }
+                // Rapier clears linear and angular velocity on transition to Fixed.
+                body.set_body_type(RigidBodyType::Fixed, false);
+                self.script_pins.insert(h);
+                if self.grip.as_ref().is_some_and(|g| g.on == crate::GripOn::Ref(form_id) && g.body == i) {
+                    self.grip = None;
+                }
+                self.drop_mod_grabs_on(h);
+                self.mark_dirty_bodies();
+                changed += 1;
+            } else {
+                if self.script_pins.remove(&h) {
+                    body.set_body_type(RigidBodyType::Dynamic, true);
+                    self.mark_dirty_bodies();
+                }
+                if self.set_script_property(form_id, i, BodyProperty::Mass, mass) {
+                    changed += 1;
+                }
+            }
+        }
+        changed
+    }
+
     /// Set a surface or mass property of the reference's `index`-th body; whether it was
     /// set. Friction and restitution are its colliders'; damping and mass its own (a
     /// moving body's); the inertia is not set.
@@ -130,10 +168,9 @@ impl PhysWorld {
         }
         let Some(&h) = self.refs.get(&form_id).and_then(|v| v.get(index)) else { return false };
         let Some(b) = self.w.bodies.get(h) else { return false };
-        let colliders: Vec<ColliderHandle> = b.colliders().to_vec();
         match prop {
             BodyProperty::Friction | BodyProperty::Restitution => {
-                for c in colliders {
+                for &c in b.colliders() {
                     if let Some(c) = self.w.colliders.get_mut(c) {
                         if prop == BodyProperty::Friction {
                             c.set_friction(value.max(0.0));
@@ -143,7 +180,16 @@ impl PhysWorld {
                     }
                 }
             }
-            BodyProperty::Mass => self.set_mass(h, value),
+            BodyProperty::Mass => {
+                if value <= 0.0 || !b.is_dynamic() || b.mass() <= 0.0 {
+                    return false;
+                }
+                self.set_mass(h, value);
+                self.update_push_groups(h);
+                if let Some(grip) = self.grip.as_mut().filter(|g| g.on == crate::GripOn::Ref(form_id) && g.body == index) {
+                    grip.mass = self.w.bodies[h].mass();
+                }
+            }
             _ => {
                 let Some(b) = self.w.bodies.get_mut(h).filter(|b| b.is_dynamic()) else { return false };
                 match prop {

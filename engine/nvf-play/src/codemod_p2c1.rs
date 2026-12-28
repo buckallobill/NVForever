@@ -1750,7 +1750,7 @@ mod tests {
                 token: q_tok,
                 spec: QuestSpec {
                     quest_key: "bounty_01".into(),
-                    title: "Goodsprings Bounty".into(),
+                    title: "Dustyhollow Bounty".into(),
                     description: "Track down the rogue.".into(),
                     priority: 50,
                     active: true,
@@ -1835,7 +1835,7 @@ mod tests {
                 token: q_tok,
                 spec: QuestSpec {
                     quest_key: "bounty_01".into(),
-                    title: "Goodsprings Bounty".into(),
+                    title: "Dustyhollow Bounty".into(),
                     description: "Track down the rogue.".into(),
                     priority: 50,
                     active: true,

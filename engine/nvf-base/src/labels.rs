@@ -123,7 +123,7 @@ mod tests {
         assert_eq!(no_colon("Xyzzy:"), "Xyzzy");
         assert_eq!(no_colon("Plugh: "), "Plugh");
         assert_eq!(no_colon("Open"), "Open");
-        assert_eq!(no_colon("Open: Goodsprings"), "Open: Goodsprings");
+        assert_eq!(no_colon("Open: Dustyhollow"), "Open: Dustyhollow");
         // Before the settings are read: our word.
         assert_eq!(verb("sTargetTypeOpen", "Open"), "Open");
     }

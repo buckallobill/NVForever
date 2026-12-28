@@ -333,6 +333,7 @@ impl NavGraph {
             self.in_place.insert(d.door, d);
         }
         self.stats.in_place_doors = self.in_place.len();
+        self.ways_changed();
     }
 
     /// [`NavGraph::set_in_place_doors`] with every DOOR reference without XTEL of the
@@ -349,7 +350,8 @@ impl NavGraph {
         if p.open_doors.contains(&d) || self.disabled_doors.contains(&d) {
             return true;
         }
-        if p.refused_doors.contains(&d) {
+        // [design, #10153] One that opens no doors does not open a shut gate either.
+        if !p.opens_doors || p.refused_doors.contains(&d) {
             return false;
         }
         match self.door_locks.get(&d) {

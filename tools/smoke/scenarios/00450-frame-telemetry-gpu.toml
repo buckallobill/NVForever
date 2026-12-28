@@ -2,7 +2,7 @@
 name = "frame-telemetry-gpu"
 source = "docs/design/frame-telemetry.md sections 1-5 and issue #1276: log checks for a render-timing start and complete duration/byte-limit summary with nonzero GPU observations; does not validate JSONL"
 areas = ["renderer", "graphics", "profiling"]
-paths = ["engine/nvforever/src/frame_telemetry/", "engine/nvforever/build.rs", "engine/nvforever/src/main.rs"]
+paths = ["engine/nvforever/src/frame_telemetry/", "engine/nvforever/build.rs", "engine/nvforever/src/main.rs", "engine/nvf-cli/src/**", "engine/nvforever/src/cli.rs"]
 env = { NVF_PLAY_TEST_FRAME_TELEMETRY = "18", NVF_PLAY_TEST_FRAME_TELEMETRY_GPU = "1" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 25

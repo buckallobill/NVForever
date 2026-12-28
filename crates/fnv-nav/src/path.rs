@@ -29,6 +29,22 @@ pub mod probe {
         if found {
             FOUND.fetch_add(1, Relaxed);
         }
+        HERE.set(HERE.get() + 1);
+    }
+
+    pub(crate) fn expanded(triangles: usize) {
+        EXPANDED_HERE.set(EXPANDED_HERE.get() + triangles as u64);
+    }
+
+    thread_local! {
+        static HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        static EXPANDED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// (searches, triangles they expanded) of this thread so far: what a test holds an
+    /// actor's planning to, whatever the machine's speed (#10300).
+    pub fn on_this_thread() -> (u64, u64) {
+        (HERE.get(), EXPANDED_HERE.get())
     }
 
     /// (searches, searches that found a path) so far.
@@ -95,8 +111,8 @@ pub struct PathParams {
     /// in front of it ([`NavGraph::square_approach`]).
     pub open_doors: Vec<u32>,
     /// Whether the actor opens doors. One that does not (a creature flagged "Can't Open
-    /// Doors") uses no teleport door; doors that open in place are left to how it is
-    /// walked (docs/spec-notes/packages.md §7.1).
+    /// Doors") uses no teleport door, and a door that opens in place only while it stands
+    /// open ([`PathParams::open_doors`]) (docs/spec-notes/packages.md §7.1).
     pub opens_doors: bool,
     /// Doors whose script did not let this actor through when it last tried (a door's
     /// OnActivate block that called no `Activate` for it): closed to its paths as a
@@ -1134,17 +1150,26 @@ impl NavGraph {
         if self.passable_for_path(u, ue, p, door_endpoints).is_none() {
             return false;
         }
-        let (l, r) = self.portal(u, ue);
-        let tri = &self.tris[u as usize];
-        let tight = self.boundary_vertex[tri.v[ue] as usize] && self.boundary_vertex[tri.v[(ue + 1) % 3] as usize];
         // The same narrow-edge rule `search` applies to each edge it takes.
-        !(tight && dist(l, r) < p.radius && v != goal)
+        v == goal || !self.too_narrow(u, ue, p.radius)
     }
 
     /// A* from triangle `start` (entered at `s_at`) to `goal` (`g_at`, in `goal_space`):
     /// the triangles and how each was entered, and how many were expanded.
     #[allow(clippy::too_many_arguments)]
     fn search(&self, start: u32, s_at: [f32; 3], goal: u32, g_at: [f32; 3], goal_space: Space, p: &PathParams, door_endpoints: &[u32], greed: f32) -> Result<(Vec<(u32, Via)>, usize), PathError> {
+        let found = self.search_triangles(start, s_at, goal, g_at, goal_space, p, door_endpoints, greed);
+        probe::expanded(match &found {
+            Ok((_, n)) => *n,
+            Err(PathError::Unreachable { expanded } | PathError::TooFar { expanded }) => *expanded,
+            Err(PathError::NoTriangle { .. }) => 0,
+        });
+        found
+    }
+
+    /// [`NavGraph::search`], not counted.
+    #[allow(clippy::too_many_arguments)]
+    fn search_triangles(&self, start: u32, s_at: [f32; 3], goal: u32, g_at: [f32; 3], goal_space: Space, p: &PathParams, door_endpoints: &[u32], greed: f32) -> Result<(Vec<(u32, Via)>, usize), PathError> {
         let min_factor = p.preferred_cost.min(1.0).min(p.water_cost).max(0.01);
         let h = |t: u32, at: [f32; 3]| {
             if self.space_of_tri(t) == Some(goal_space) {
@@ -1153,6 +1178,10 @@ impl NavGraph {
                 0.0
             }
         };
+        // Known from an earlier long search to be out of its reach over the ground.
+        if self.grounds_apart(start, goal, goal_space, p, false) {
+            return Err(PathError::Unreachable { expanded: 0 });
+        }
         let mut nodes: HashMap<u32, Node> = HashMap::new();
         let mut open = BinaryHeap::new();
         nodes.insert(start, Node { g: 0.0, via: Via::Start, at: s_at, closed: false });
@@ -1186,6 +1215,10 @@ impl NavGraph {
                 if self.cannot_reach_from_behind(start, goal, p, false, door_endpoints, REVERSE_CHECK_CAP) {
                     return Err(PathError::Unreachable { expanded });
                 }
+                // The goal's side is large too (two banks of a river, #10300).
+                if self.grounds_apart(start, goal, goal_space, p, true) {
+                    return Err(PathError::Unreachable { expanded });
+                }
             }
             let factor = self.cost_factor(t, p);
             let mut relax = |n: u32, via: Via, at: [f32; 3], step: f32, nodes: &mut HashMap<u32, Node>| {
@@ -1198,14 +1231,10 @@ impl NavGraph {
             };
             for e in 0..3 {
                 let Some(n) = self.passable_for_path(t, e, p, door_endpoints) else { continue };
-                let (l, r) = self.portal(t, e);
                 // Too narrow for the actor: an edge between two outline vertices that is
                 // narrower than the actor's clearance radius. The backwards search applies
-                // the same rule (`back_step`).
-                let tri = &self.tris[t as usize];
-                let width = dist(l, r);
-                let tight = self.boundary_vertex[tri.v[e] as usize] && self.boundary_vertex[tri.v[(e + 1) % 3] as usize];
-                if tight && width < p.radius && n != goal {
+                // the same rule (`back_step`), and the grounds do ([`crate::ground`]).
+                if n != goal && self.too_narrow(t, e, p.radius) {
                     continue;
                 }
                 // Costs run between the middles of the portals (kept clear of outline

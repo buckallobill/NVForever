@@ -92,10 +92,72 @@ numbers read INT_MIN, the additional numbers 0, the flags −1, the references n
 SetOnDamageCalcNumb 0 [observed: one.damage.*]; in an event a number not calculated
 reads INT_MIN and SetOnDamageCalcNumb 1 [hypothesis].
 
-The game keeps the hit (`One111State::damage_calc`) between
-`Game::one111_damage_calc_begin` and `one111_damage_calc_end`. **Follow-up (engine)**: the
-engine's damage calculation (`nvf_play::combat`) does not dispatch One111's `One:On…`
-events nor call these yet, so in play the getters read the outside values.
+The game keeps the hit (`One111State::damage_calc`) while an event runs
+(`Game::one111_damage_event`); a hit that a handler causes has values of its own, and the
+outer one's are back after it.
+
+### 2.1 The events of a hit (#9204)
+
+What the pages of the five functions say of the events, read by the maintainer in a local
+export of the GECK wiki on 2026-12-27 (issue #9204). The wiki has no page for the events
+themselves. The order below is that of the pages' lists of links [hypothesis]; the table's
+"ready" facts, which confirm parts of it, are [documented: GetOnDamageCalcNumb,
+SetOnDamageCalcNumb, GetOnDamageCalcFlag, GetOnDamageCalcRef,
+GetOnDamageCalcAdditionalNumb].
+
+| Event | Ready from here on | Number 9 |
+|---|---|---|
+| `One:OnPreDamageCalc` | location (2), VATS (7), shots in the VATS burst (8); flags 11-13 | - |
+| `One:OnCritChanceCalc` | the critical chance (additional 0), final after it; IsSneakAttack (flag 10) after it, IsCritical (flag 2) after it when the roll succeeds | the chance |
+| `One:OnCritDamageCalc` | the critical damage (additional 1), final after it | the critical damage |
+| `One:OnDamageCalcDTGet` | the DT (additional 2); TargetIsBlocking and TargetWeaponOut (flags 0, 1) after it | the DT |
+| `One:OnDamageCalcDTCalc` | the DR as a fraction (additional 3); DT and DR final after it; ArmorPenetrated (flag 31) after it | the DT |
+| `One:OnAfterArmorHitDamageCalc` | only for a hit with flag 31: the after-armour multiplier (additional 4) | - |
+| `One:OnDamageCalc` | the armour damage (6), always 0 with fatigue damage | - |
+| `One:OnDamageLimbCalc` | the limb damage and its multiplier (4, 5) | - |
+| `One:OnHitLimbExpl` | the explosion's limb (additional 5), inside it only | that limb's damage |
+
+Number 0 is the health damage, 1 the weapon's base damage, which is the base of the minimum
+damage and so of whether armour was penetrated, 3 the fatigue damage. Death, dismemberment,
+crippling and a broken weapon (flags 3-9) are set after all events, so no handler sees them
+[all documented].
+
+**In NVForever** (`fnv_combat::damage::HitSteps`, `nvf_play::combat::one111_damage`): the
+player's and the actors' shots and blows and the blasts raise the events as the hit is
+worked out. When no script listens for any of them, a hit is worked out as it was before; it
+only looks for a handler once. Not known, and chosen here [hypothesis; observer check
+9204-one111-damage-events]:
+
+- A handler's calling reference is the actor hit, and it is given no arguments.
+- Number 0 reads the damage as far as it is worked out: before the critical damage in the
+  first three events, before the armour in the two of the DT, after it in the next, and what
+  is to be dealt in `One:OnDamageCalc`. A change goes on from there. Number 1 reads the
+  damage without the ammunition's Damage Mod, which the armour floor is a share of here
+  (damage-armour.md §1); a change moves the floor only.
+- Setting number 9 changes the event's own value; 3, 4 and 6 the fatigue, limb and armour
+  damage. Setting 2, 5, 7 or 8 changes nothing. The armour damage is what the hit takes off
+  all the struck pieces together, and counts for the player only, whose armour alone wears.
+- `One:OnCritDamageCalc` runs for a critical only. A blast has no critical here, so it raises
+  neither critical event, and `One:OnDamageLimbCalc` is not raised for it either. A sneak
+  attack is a critical whatever the chance.
+- The DT of `One:OnDamageCalcDTGet` is the target's, before the ammunition and the perks;
+  that of `One:OnDamageCalcDTCalc` is with them.
+- The critical chance is in percent. The explosion's limb is the limb condition's actor value
+  (25-30). The after-armour multiplier reads 1: none is applied yet (§3.1, type 3).
+
+A block takes its part before `One:OnDamageCalc`, so that number 0 there is what is dealt;
+the difficulty's multiplier and the limits of `Game::hit` come after all the events
+[design]. A value below 0 counts as 0, and one that is no number is ignored [design].
+
+Not built: `One:OnCancelHit` and `One:OnHitApplyEnchantmentEffect` (the pages name them, not
+their place), what cancels a hit in `One:OnPreDamageCalc` and so flag 30, the shots of a VATS
+burst (number 8 reads INT_MIN), and flags 11 and 12: VATS' prediction raises no events here.
+
+**In co-op** the game whose combat works the hit out raises them: a player's own game for that
+player's shots, blows and blasts, the host for its actors'. The host takes a guest's hit as
+damage already worked out and raises none for it, and nor does a guest for a hit the host
+sends it [design]. So a mod that changes damage this way has to be loaded in each player's
+game, as the co-op load-order check asks anyway.
 
 ## 3. The weapons' additional stats
 

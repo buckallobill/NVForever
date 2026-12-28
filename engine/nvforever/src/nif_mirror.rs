@@ -144,6 +144,7 @@ struct Memory {
     /// `>= 1.0` restores `AlphaMode::Opaque` [hypothesis, #6760].
     alpha_promoted_opaque: HashSet<Entity>,
     attachment_materials: HashMap<Entity, [f32; 9]>,
+    shared_materials: HashMap<Entity, [f32; 9]>,
     attachment_alpha: HashMap<Entity, [f32; 2]>,
     attachment_stencil: HashMap<Entity, [f32; 3]>,
     /// Each model's shapes' NiAlphaProperty and NiStencilProperty values, by shape name.
@@ -1092,7 +1093,7 @@ fn apply_held(root: Entity, node: &str, held: Held, nodes: &mut NodeQuery, rig: 
 }
 
 /// The material side of [`mirror`]: the data files, the shapes' materials, the assets.
-type Materials<'w, 's> = (Option<Res<'w, GameData>>, DrawnMaterials<'w, 's>, Option<ResMut<'w, Assets<NifMaterial>>>);
+type Materials<'w, 's> = (Option<Res<'w, GameData>>, DrawnMaterials<'w, 's>, Option<ResMut<'w, Assets<NifMaterial>>>, Query<'w, 's, &'static nvf_assets::actor::SharedMaterialBlock>);
 
 /// The roots of created items (`nvf_play::dropped`) and the entities with children: an
 /// item whose shapes hang straight from its root is drawn flat.
@@ -1487,7 +1488,7 @@ fn mirror_game_impl(
     removed_nodes: Option<&mut RemovedNodes>,
     mut commands: Commands,
     mem: &mut Memory,
-    (data, drawn, mut assets): Materials,
+    (data, drawn, mut assets, shared_blocks): Materials,
     (shapes, meshes): Shapes,
     (globals, boxes, mut particles, world, sim): Extra,
     dropped: Dropped,
@@ -1506,6 +1507,7 @@ fn mirror_game_impl(
         owned,
         alpha_promoted_opaque,
         attachment_materials,
+        shared_materials,
         attachment_alpha,
         attachment_stencil,
         props,
@@ -1675,23 +1677,13 @@ fn mirror_game_impl(
             SceneEdit::ForModel { .. } => {}
             SceneEdit::Translation { .. } | SceneEdit::Rotation { .. } | SceneEdit::Scale { .. } => {}
             // Published ChildFlags captures the actual child identity; the cold
-            // compatibility branch resolves its name/index once above.
+            // compatibility branch resolves its name/index once above. When the target
+            // is a hidden-ancestor wrapper carrying `NifHiddenGroup`, synchronize every
+            // replica of that logical source block across distinct attachment bases.
             SceneEdit::Flags { flags, .. } | SceneEdit::ChildFlags { flags, .. } => {
                 if let Some(entity) = entity {
                     commands.queue(move |world: &mut World| {
-                        let Ok(mut node) = world.get_entity_mut(entity) else { return };
-                        let visibility = if flags & 1 != 0 {
-                            node.insert(NifHidden);
-                            Visibility::Hidden
-                        } else {
-                            node.remove::<NifHidden>();
-                            Visibility::Inherited
-                        };
-                        let next_rev = node.get::<NifHiddenRevision>().map_or(1, |r| r.0.wrapping_add(1));
-                        node.insert(NifHiddenRevision(next_rev));
-                        if !node.get_mut::<crate::player_body::BipedShape>().is_some_and(|mut shape| shape.remember_visibility(visibility)) {
-                            node.insert(visibility);
-                        }
+                        apply_nif_hidden_flags(world, entity, flags);
                     });
                 }
             }
@@ -1782,7 +1774,24 @@ fn mirror_game_impl(
                 // The player's base MODL is not an owned first-person shape source.
                 // Refuse this unqualified path instead of borrowing third-person data.
                 let attached = entity.and_then(|e| nodes.get(e).ok()).and_then(|n| n.5).cloned();
-                let vals = if let Some(attached) = attached {
+                // Use the instance's actual property, not a name shared with another
+                // part or a color already transformed for the GPU. Each draw keeps
+                // its private texture and any active effect or fade.
+                let group = entity.and_then(|e| shared_blocks.get(e).ok());
+                let vals = if let (Some(group), Some(e)) = (group, entity) {
+                    let Some(mut values) = shared_materials.get(&e).copied().or_else(|| {
+                        let mut v = live_material_values(e, &drawn, assets.as_deref())?;
+                        v[3..6].copy_from_slice(&group.colour);
+                        v[8] = group.mult;
+                        Some(v)
+                    }) else { continue };
+                    values[id] = v;
+                    for &member in group.members.iter() {
+                        shared_materials.insert(member, values);
+                    }
+                    *flat_revision = flat_revision.wrapping_add(1);
+                    values
+                } else if let Some(attached) = attached {
                     let Some(initial) = attached.material else { continue };
                     let values = attachment_materials.entry(entity.expect("attached entity")).or_insert(initial);
                     values[id] = v;
@@ -1806,14 +1815,20 @@ fn mirror_game_impl(
                     *vals
                 };
                 let Some(e) = entity else { continue };
-                let mut promoted = alpha_promoted_opaque.contains(&e);
-                mutate_shape_material(e, &drawn, assets.as_deref_mut(), owned, &mut made_now, &mut commands, |m| {
-                    set_material(m, &vals, id, &mut promoted);
-                });
-                if promoted {
-                    alpha_promoted_opaque.insert(e);
-                } else {
-                    alpha_promoted_opaque.remove(&e);
+                let members = group.map_or(std::slice::from_ref(&e), |g| g.members.as_ref());
+                for &member in members {
+                    let mut promoted = alpha_promoted_opaque.contains(&member);
+                    mutate_shape_material(member, &drawn, assets.as_deref_mut(), owned, &mut made_now, &mut commands, |m| {
+                        set_material(m, &vals, id, &mut promoted);
+                        if group.is_some() && m.base.unlit && m.base.alpha_mode == AlphaMode::Add {
+                            m.base.emissive = nvf_assets::nif_spawn::unlit_additive_emission([vals[3], vals[4], vals[5]], vals[8]);
+                        }
+                    });
+                    if promoted {
+                        alpha_promoted_opaque.insert(member);
+                    } else {
+                        alpha_promoted_opaque.remove(&member);
+                    }
                 }
             }
             // Live NiAlphaProperty override (JohnnyGuitar's SetAlphaPropertyValue):
@@ -1944,6 +1959,7 @@ fn mirror_game_impl(
     // and would hold the copy and its images for the session (#5134).
     prune_owned(owned, |e, h| made_now.contains_key(&e) || wears(&drawn, e, h));
     alpha_promoted_opaque.retain(|e| owned.contains_key(e));
+    shared_materials.retain(|e, _| shared_blocks.contains(*e));
     // The trees of the references scripts asked about.
     // Once scripts use the NIF functions (a reference was asked about; the set never
     // shrinks), the player's tree and those of references scripts created (actors placed
@@ -2234,7 +2250,9 @@ fn mirror_game_impl(
                 let (z, y, x) = t.rotation.inverse().to_euler(EulerRot::ZYX);
                 let euler = [x.to_degrees(), y.to_degrees(), z.to_degrees()];
                 let mut uses_live_material = false;
-                let material = if let Some(attached) = attached {
+                let material = if let Some(shared) = shared_materials.get(&e) {
+                    Some(*shared)
+                } else if let Some(attached) = attached {
                     attachment_materials.get(&e).copied().or(attached.material)
                 } else if view == ModelView::FirstPerson {
                     uses_live_material = drawn.get(e).is_ok_and(|(m, blend, ..)| m.is_some() || blend.is_some());
@@ -2400,6 +2418,34 @@ mod camera_overlay_tests;
 #[cfg(test)]
 #[path = "nif_mirror/visual_index_tests.rs"]
 mod visual_index_tests;
+
+/// Apply a `SceneEdit::Flags` / `SceneEdit::ChildFlags` bit-0 visibility edit to `entity`
+/// and, when `entity` is a hidden-ancestor wrapper carrying [`nvf_assets::actor::NifHiddenGroup`],
+/// synchronize every replica of that logical `(actor_root, part_instance, block)` across
+/// distinct attachment bases [design].
+fn apply_nif_hidden_flags(world: &mut World, entity: Entity, flags: u32) {
+    let targets: Vec<Entity> = if let Some(&group) = world.get::<nvf_assets::actor::NifHiddenGroup>(entity) {
+        let mut q = world.query::<(Entity, &nvf_assets::actor::NifHiddenGroup)>();
+        q.iter(world).filter(|&(_, &g)| g == group).map(|(e, _)| e).collect()
+    } else {
+        vec![entity]
+    };
+    for target in targets {
+        let Ok(mut node) = world.get_entity_mut(target) else { continue };
+        let visibility = if flags & 1 != 0 {
+            node.insert(NifHidden);
+            Visibility::Hidden
+        } else {
+            node.remove::<NifHidden>();
+            Visibility::Inherited
+        };
+        let next_rev = node.get::<NifHiddenRevision>().map_or(1, |r| r.0.wrapping_add(1));
+        node.insert(NifHiddenRevision(next_rev));
+        if !node.get_mut::<crate::player_body::BipedShape>().is_some_and(|mut shape| shape.remember_visibility(visibility)) {
+            node.insert(visibility);
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -3153,5 +3199,36 @@ mod tests {
             app.world().resource::<ScriptState>().separate_player_models_enabled(),
             "NifMirrorPlugin::enable_separate_player_models must record separate player models even while ScriptState::rt is None"
         );
+    }
+
+    #[test]
+    fn apply_nif_hidden_flags_synchronizes_only_matching_hidden_group_replicas() {
+        use nvf_assets::actor::NifHiddenGroup;
+        let mut world = World::new();
+        let actor_a = world.spawn_empty().id();
+        let actor_b = world.spawn_empty().id();
+
+        let group = NifHiddenGroup { actor_root: actor_a, part_instance: 1, block: 10 };
+        let replica_1 = world.spawn((NifHidden, Visibility::Hidden, group)).id();
+        let replica_2 = world.spawn((NifHidden, Visibility::Hidden, group)).id();
+        let other_part = world.spawn((NifHidden, Visibility::Hidden, NifHiddenGroup { actor_root: actor_a, part_instance: 2, block: 10 })).id();
+        let other_block = world.spawn((NifHidden, Visibility::Hidden, NifHiddenGroup { actor_root: actor_a, part_instance: 1, block: 20 })).id();
+        let other_actor = world.spawn((NifHidden, Visibility::Hidden, NifHiddenGroup { actor_root: actor_b, part_instance: 1, block: 10 })).id();
+
+        apply_nif_hidden_flags(&mut world, replica_1, 0);
+        for &e in &[replica_1, replica_2] {
+            assert!(!world.entity(e).contains::<NifHidden>());
+            assert_eq!(world.get::<Visibility>(e), Some(&Visibility::Inherited));
+        }
+        for &e in &[other_part, other_block, other_actor] {
+            assert!(world.entity(e).contains::<NifHidden>());
+            assert_eq!(world.get::<Visibility>(e), Some(&Visibility::Hidden));
+        }
+
+        apply_nif_hidden_flags(&mut world, replica_2, 1);
+        for &e in &[replica_1, replica_2] {
+            assert!(world.entity(e).contains::<NifHidden>());
+            assert_eq!(world.get::<Visibility>(e), Some(&Visibility::Hidden));
+        }
     }
 }

@@ -86,6 +86,8 @@ pub struct Dressed {
     /// (`SpawnedActor::rigid_roots`), tracked separately from [`Self::parts`] so `parts`
     /// holds strictly mesh shapes while removed rigid subtrees are torn down cleanly.
     pub rigid_roots: Vec<(String, Vec<Entity>)>,
+    /// Hidden ancestors in spawn order, including wrappers outside rigid subtrees.
+    hidden_wrappers: Vec<(String, Vec<Entity>)>,
 }
 
 /// The simulation's drawable equipment, shared by spawning, prefetch and reconciliation.
@@ -218,31 +220,18 @@ impl Dressed {
             worn: a.worn.clone(),
             weapon: a.weapon,
             weapon_mods: a.weapon_mods,
-            parts: grouped(a, part_index, spawned, pipboy),
-            rigid_roots: grouped_rigid_roots(a, part_index, spawned, pipboy),
+            parts: grouped(a, part_index, pipboy, spawned.part_of.iter().copied().zip(spawned.drawn.iter().copied())),
+            hidden_wrappers: grouped(a, part_index, pipboy, spawned.hidden_wrappers.iter().copied()),
+            rigid_roots: grouped(a, part_index, pipboy, spawned.rigid_roots.iter().copied()),
         }
     }
 }
 
-/// The drawn mesh shapes of `spawned` grouped by part (`part_index`: the index in `a.parts`
-/// of each part given to the spawn).
-fn grouped(a: &Appearance, part_index: &[usize], spawned: &SpawnedActor, pipboy: bool) -> Vec<(String, Vec<Entity>)> {
+/// Group one kind of owned entity by the same key at spawn and redress.
+/// `part_index` maps each spawned part to its index in the appearance.
+fn grouped(a: &Appearance, part_index: &[usize], pipboy: bool, entities: impl Iterator<Item = (usize, Entity)>) -> Vec<(String, Vec<Entity>)> {
     let mut out: Vec<(String, Vec<Entity>)> = Vec::new();
-    for (k, e) in spawned.drawn.iter().enumerate() {
-        let key = part_key(a, &a.parts[part_index[spawned.part_of[k]]], pipboy);
-        match out.iter_mut().find(|(n, _)| *n == key) {
-            Some((_, v)) => v.push(*e),
-            None => out.push((key, vec![*e])),
-        }
-    }
-    out
-}
-
-/// Top-level rigid `NiNode` roots of `spawned` grouped by part key so outfit replacement
-/// despawns removed subtrees without mixing non-mesh nodes into [`Dressed::parts`].
-fn grouped_rigid_roots(a: &Appearance, part_index: &[usize], spawned: &SpawnedActor, pipboy: bool) -> Vec<(String, Vec<Entity>)> {
-    let mut out: Vec<(String, Vec<Entity>)> = Vec::new();
-    for &(pi, e) in &spawned.rigid_roots {
+    for (pi, e) in entities {
         let key = part_key(a, &a.parts[part_index[pi]], pipboy);
         match out.iter_mut().find(|(n, _)| *n == key) {
             Some((_, v)) => v.push(e),
@@ -368,7 +357,7 @@ fn follow_inventory(
             }
         };
         let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
-        let mut spawned = SpawnedActor { root: rig.nodes[0], nodes: rig.nodes.clone(), drawn: Vec::new(), part_of: Vec::new(), shape_of: Vec::new(), unbound: 0, part_nodes: Vec::new(), rigid_roots: Vec::new() };
+        let mut spawned = SpawnedActor { root: rig.nodes[0], nodes: rig.nodes.clone(), drawn: Vec::new(), part_of: Vec::new(), shape_of: Vec::new(), unbound: 0, part_nodes: Vec::new(), hidden_wrappers: Vec::new(), rigid_roots: Vec::new() };
         if !same_weapon {
             // The old hold goes, the weapon's or the fists' (`actors::arm`).
             for (e, _) in held.iter().filter(|(_, h)| h.reference == rig.reference) {
@@ -412,30 +401,21 @@ fn follow_inventory(
         let new_keys: Vec<String> = new.parts.iter().map(|p| part_key(&new, p, pipboy)).collect();
         // Parts no longer drawn come off (or all parts when ReloadEquippedModels forces
         // an armour/body reload so updated models/textures respawn fresh).
-        let mut kept = Vec::new();
-        for (key, shapes) in std::mem::take(&mut dressed.parts) {
-            if !force_worn && new_keys.contains(&key) {
-                kept.push((key, shapes));
-            } else {
-                for e in shapes {
-                    commands.entity(e).despawn();
+        // Remove leaves first. Hidden ancestors spawn outermost first, so visit
+        // them in reverse before removing the rigid trees they can hang from.
+        for groups in [&mut dressed.parts, &mut dressed.hidden_wrappers, &mut dressed.rigid_roots] {
+            groups.retain(|(key, entities)| {
+                if !force_worn && new_keys.contains(key) {
+                    return true;
                 }
-            }
-        }
-        // Despawn removed rigid NiNode subtrees after their leaf shapes so no empty
-        // NiNode entities remain under the bone and no entity is despawned twice.
-        let mut kept_roots = Vec::new();
-        for (key, roots) in std::mem::take(&mut dressed.rigid_roots) {
-            if !force_worn && new_keys.contains(&key) {
-                kept_roots.push((key, roots));
-            } else {
-                for e in roots {
-                    commands.entity(e).despawn();
+                for &e in entities.iter().rev() {
+                    commands.entity(e).try_despawn();
                 }
-            }
+                false
+            });
         }
         // Parts drawn now that were not: on the same skeleton.
-        let have: Vec<String> = kept.iter().map(|(k, _)| k.clone()).collect();
+        let have: Vec<String> = dressed.parts.iter().map(|(k, _)| k.clone()).collect();
         let mut put_on = new.clone();
         put_on.parts = new.parts.iter().zip(&new_keys).filter(|(_, k)| !have.contains(k)).map(|(p, _)| p.clone()).collect();
         let mut st = ActorStats::default();
@@ -452,7 +432,7 @@ fn follow_inventory(
         // comes out of a closed helmet can speak, and no rig keeps a despawned shape.
         let facegen = new.shape_facegen(world.race_facegen).filter(|_| world.facegen_enabled);
         let face = crate::lips::rig(&put_on, &part_index, &uses, &spawned, &ctx.models.data, facegen);
-        match crate::lips::redressed(lip_rig, |e| kept.iter().any(|(_, shapes)| shapes.contains(&e)), face) {
+        match crate::lips::redressed(lip_rig, |e| dressed.parts.iter().any(|(_, shapes)| shapes.contains(&e)), face) {
             Some(face) => {
                 commands.entity(entity).insert(face);
             }
@@ -461,13 +441,11 @@ fn follow_inventory(
             }
             None => {}
         }
-        let added = grouped(&put_on, &part_index, &spawned, pipboy);
-        let added_roots = grouped_rigid_roots(&put_on, &part_index, &spawned, pipboy);
+        let added = grouped(&put_on, &part_index, pipboy, spawned.part_of.into_iter().zip(spawned.drawn));
         stats.parts_on += added.len();
-        kept.extend(added);
-        kept_roots.extend(added_roots);
-        dressed.parts = kept;
-        dressed.rigid_roots = kept_roots;
+        dressed.parts.extend(added);
+        dressed.hidden_wrappers.extend(grouped(&put_on, &part_index, pipboy, spawned.hidden_wrappers.into_iter()));
+        dressed.rigid_roots.extend(grouped(&put_on, &part_index, pipboy, spawned.rigid_roots.into_iter()));
         let off: Vec<FormId> = dressed.worn.iter().copied().filter(|a| !worn.contains(a)).collect();
         let on: Vec<FormId> = worn.iter().copied().filter(|a| !dressed.worn.contains(a)).collect();
         stats.armour_off += off.len();
@@ -555,7 +533,7 @@ fn arm_creatures(
         }
         let Some(w) = weapon else { continue };
         let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
-        let spawned = SpawnedActor { root: rig.nodes[0], nodes: rig.nodes.clone(), drawn: Vec::new(), part_of: Vec::new(), shape_of: Vec::new(), unbound: 0, part_nodes: Vec::new(), rigid_roots: Vec::new() };
+        let spawned = SpawnedActor { root: rig.nodes[0], nodes: rig.nodes.clone(), drawn: Vec::new(), part_of: Vec::new(), shape_of: Vec::new(), unbound: 0, part_nodes: Vec::new(), hidden_wrappers: Vec::new(), rigid_roots: Vec::new() };
         let mut st = ActorStats::default();
         let name = world.actors.weapons.get(&w).and_then(|x| x.edid.clone()).unwrap_or_default();
         let kind = world.actors.weapons.get(&w).and_then(|x| x.anim_type.clone()).unwrap_or_default();
@@ -764,6 +742,10 @@ pub(crate) mod tests {
     }
 
     fn model_nif(shape: Option<&str>) -> Vec<u8> {
+        weapon_fixture_nif(shape, false, false)
+    }
+
+    fn weapon_fixture_nif(shape: Option<&str>, hidden_root: bool, hidden_leaf: bool) -> Vec<u8> {
         let mut node = av_object(0);
         let Some(shape) = shape else {
             words(&mut node, &[1, 1, 0]); // one child, effects
@@ -773,6 +755,8 @@ pub(crate) mod tests {
         };
         words(&mut node, &[1, 1, 0]); // one child, effects
         let mut mesh = av_object(1);
+        node[12] |= u8::from(hidden_root);
+        mesh[12] |= u8::from(hidden_leaf);
         words(&mut mesh, &[2, u32::MAX, 0, u32::MAX]); // data, skin, materials, active
         mesh.push(0); // material needs update
         let mut data = vec![];
@@ -791,6 +775,15 @@ pub(crate) mod tests {
         data.push(1); // has points
         for v in [0u16, 1, 2, 3] { data.extend(v.to_le_bytes()); }
         nif(&[("NiNode", node), ("NiTriStrips", mesh), ("NiTriStripsData", data)], &["Root", shape])
+    }
+
+    /// An explosion's model: a `BlastRadiusNode` `at` units from its origin.
+    pub(crate) fn blast_nif(at: f32) -> Vec<u8> {
+        let mut root = av_object(0);
+        words(&mut root, &[1, 1, 0]); // one child, effects
+        let mut node = av_object_at(1, [at, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        words(&mut node, &[0, 0]); // children, effects
+        nif(&[("NiNode", root), ("NiNode", node)], &["Root", "BlastRadiusNode"])
     }
 
     fn idle_kf() -> Vec<u8> {
@@ -915,6 +908,25 @@ pub(crate) mod tests {
         let (held, shape) = w.query::<(&HeldWeapon, &nvf_assets::actor::ShapeName)>().single(w).unwrap();
         assert_eq!((held.reference, held.weapon, shape.0.as_str()), (id.0, WEAPON, "modded"));
         (app, actor, dir)
+    }
+
+    #[test]
+    fn hidden_weapon_shape_and_parent_survive_draw_cycle_reset() {
+        for (root, leaf) in [(false, true), (true, false), (false, false)] {
+            let (mut app, actor, _files) = spawn_fixture_with(false, equipped(), |dir| {
+                std::fs::write(dir.join("meshes/modded.nif"), weapon_fixture_nif(Some("modded"), root, leaf)).unwrap();
+            }, |_| {});
+            let w = app.world_mut();
+            let held = w.query_filtered::<Entity, With<HeldWeapon>>().single(w).unwrap();
+            let check = |app: &App| assert_eq!(app.world().get::<Visibility>(held) == Some(&Visibility::Hidden), root || leaf);
+            check(&app);
+            app.add_systems(Update, crate::weapons::reparent);
+            for stage in [fnv_actor::weapon::Stage::Drawn, fnv_actor::weapon::Stage::Holstered] {
+                app.world_mut().get_mut::<WeaponHold>(actor).unwrap().anim.stage = stage;
+                app.update();
+                check(&app);
+            }
+        }
     }
 
     #[test]
@@ -1821,6 +1833,235 @@ pub(crate) mod tests {
         app.update();
         assert_eq!(app.world().get::<CreatureArms>(creature), Some(&CreatureArms { weapon: None, weapon_mods: 0 }));
         assert_eq!(app.world().resource::<OutfitStats>().creatures_armed, 2);
+    }
+
+    fn model_nif_with_nested_hidden_ancestors(shape: &str) -> Vec<u8> {
+        let mut root = av_object(0);
+        words(&mut root, &[1, 1, 0]); // child = block 1 (HiddenOuter)
+        let mut hidden_outer = av_object(1);
+        hidden_outer[12..16].copy_from_slice(&15u32.to_le_bytes()); // flags = 14 | 1 (hidden)
+        words(&mut hidden_outer, &[1, 2, 0]); // child = block 2 (HiddenInner)
+        let mut hidden_inner = av_object(2);
+        hidden_inner[12..16].copy_from_slice(&15u32.to_le_bytes()); // flags = 14 | 1 (hidden)
+        words(&mut hidden_inner, &[1, 3, 0]); // child = block 3 (NiTriStrips)
+        let mut mesh = av_object(3);
+        words(&mut mesh, &[4, u32::MAX, 0, u32::MAX]); // data = block 4, skin, materials, active
+        mesh.push(0);
+        let mut data = vec![];
+        words(&mut data, &[0]);
+        data.extend(4u16.to_le_bytes());
+        data.extend([0, 0, 1]);
+        floats(&mut data, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, -2.0]);
+        data.extend(1u16.to_le_bytes());
+        data.push(0);
+        floats(&mut data, &[0.5, 0.5, 0.0, 1.0]);
+        data.push(0);
+        floats(&mut data, &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        data.extend(0u16.to_le_bytes());
+        words(&mut data, &[u32::MAX]);
+        for v in [2u16, 1, 4] { data.extend(v.to_le_bytes()); }
+        data.push(1);
+        for v in [0u16, 1, 2, 3] { data.extend(v.to_le_bytes()); }
+        nif(
+            &[
+                ("NiNode", root),
+                ("NiNode", hidden_outer),
+                ("NiNode", hidden_inner),
+                ("NiTriStrips", mesh),
+                ("NiTriStripsData", data),
+            ],
+            &["Root", "HiddenOuter", "HiddenInner", shape],
+        )
+    }
+
+    #[test]
+    fn rigid_roots_and_hidden_wrappers_despawn_on_reload_swap_and_unequip() {
+        use fnv_game::game::RunCtx;
+        use fnv_script::vm::XVal;
+        use nvf_assets::actor::{DEFAULT_RIGID_BONE, NifHiddenGroup};
+
+        // Two distinct outfits use the same model. Neither a cached model nor
+        // a shared skeleton makes the first outfit's entities reusable.
+        let replacement = FormId(26);
+        let (mut app, actor, _files) = spawn_fixture_with(
+            false,
+            equipped(),
+            |dir| {
+                let meshes = dir.join("meshes");
+                std::fs::write(meshes.join("skeleton.nif"), super::rigid_roots_tests::head_and_foretwist_skeleton_nif()).unwrap();
+                std::fs::write(meshes.join("armour.nif"), model_nif_with_nested_hidden_ancestors("armour")).unwrap();
+            },
+            |world| {
+                let other = world.actors.armors[&ARMOUR].clone();
+                world.actors.armors.insert(replacement, other);
+            },
+        );
+        let rig = app.world().get::<ActorRig>(actor).unwrap();
+        let id = FormId(rig.reference);
+        let bones = rig.nodes.clone();
+        let head = bones[rig.skel.by_name[DEFAULT_RIGID_BONE]];
+        let w = app.world_mut();
+        let weapon = w.query_filtered::<Entity, With<HeldWeapon>>().single(w).unwrap();
+        let check = |app: &mut App, old: &[Entity], hidden: usize| {
+            let w = app.world_mut();
+            for &e in old {
+                assert!(w.get_entity(e).is_err(), "stale outfit entity {e}");
+            }
+            assert_eq!(w.get::<ActorRig>(actor).unwrap().nodes, bones);
+            assert!(bones.iter().all(|&e| w.get_entity(e).is_ok()));
+            assert_eq!(w.query_filtered::<Entity, With<HeldWeapon>>().single(w).unwrap(), weapon);
+            assert_eq!(w.query_filtered::<Entity, With<NifHiddenGroup>>().iter(w).count(), hidden);
+            let dressed = w.get::<Dressed>(actor).unwrap();
+            let roots: Vec<_> = dressed.rigid_roots.iter().flat_map(|(_, v)| v.iter().copied()).collect();
+            assert_eq!(roots.len(), 1);
+            assert_eq!(w.get::<Children>(head).unwrap().iter().collect::<Vec<_>>(), roots);
+            let mut owned = roots;
+            for (_, wrappers) in &dressed.hidden_wrappers {
+                assert!(wrappers.iter().all(|&e| w.get::<NifHiddenGroup>(e).is_some()));
+                owned.extend_from_slice(wrappers);
+            }
+            assert_eq!(owned.len(), 1 + hidden);
+            for (_, shapes) in &dressed.parts {
+                assert!(shapes.iter().all(|&e| w.get::<Mesh3d>(e).is_some()));
+                owned.extend_from_slice(shapes);
+            }
+            assert!(owned.len() > 1 + hidden);
+            owned
+        };
+        let initial = check(&mut app, &[], 2);
+        app.insert_resource(ScriptState::over_plugins(&[]));
+        crate::nif_mirror::install_test_mirror(&mut app);
+        let call = |app: &mut App, command: &str, args: &[XVal]| {
+            let mut script = app.world_mut().resource_mut::<ScriptState>();
+            fnv_extender::nvse::call(&mut script.rt.as_mut().unwrap().game, &RunCtx::default(), command, Some(id), args).unwrap().unwrap()
+        };
+        call(&mut app, "getchildblocks", &[XVal::Str(String::new())]);
+        app.update();
+        let w = app.world_mut();
+        let mesh = w.query_filtered::<(Entity, &Name), With<Mesh3d>>().iter(w).find(|(_, n)| n.as_str() == "armour").unwrap().0;
+        for (name, still_hidden) in [("HiddenOuter", true), ("HiddenInner", false)] {
+            let args = [XVal::Str(name.into()), XVal::Num(0.0), XVal::Num(0.0)];
+            assert_eq!(call(&mut app, "getnifblockflag", &args[..2]), XVal::Num(1.0));
+            call(&mut app, "setnifblockflag", &args);
+            app.update();
+            let w = app.world();
+            let mut e = mesh;
+            let mut hidden = false;
+            while let Some(parent) = w.get::<ChildOf>(e) {
+                e = parent.parent();
+                hidden |= w.get::<Visibility>(e) == Some(&Visibility::Hidden);
+            }
+            assert_eq!(hidden, still_hidden);
+            // The mirror queues the ECS edit after reading this frame's tree.
+            // The next publication reflects the applied flag.
+            app.update();
+            assert_eq!(call(&mut app, "getnifblockflag", &args[..2]), XVal::Num(0.0));
+        }
+        let mut script = ScriptState::over_plugins(&[]);
+        assert_eq!(
+            script.rt.as_mut().unwrap().game.run_query(
+                "Begin Function {}\nSetFunctionValue (ReloadEquippedModels 2)\nEnd",
+                RunCtx { self_ref: Some(id), ..Default::default() },
+            ),
+            Ok(XVal::Num(0.0))
+        );
+        app.insert_resource(script);
+        app.add_systems(Update, follow_inventory);
+        app.update();
+        let reloaded = check(&mut app, &initial, 2);
+
+        let change = |app: &mut App, armour: Option<FormId>| {
+            let mut inv = Inventory::new();
+            inv.add_extra(WEAPON, 1, Extra { mods: 5, ..Default::default() });
+            inv.set_equipped(WEAPON);
+            if let Some(item) = armour {
+                inv.add(item, 1);
+                inv.set_equipped(item);
+            }
+            app.world_mut().resource_mut::<SimState>().world.get(id).unwrap().inventory = Some(inv);
+            app.update();
+        };
+        change(&mut app, Some(replacement));
+        let swapped = check(&mut app, &reloaded, 2);
+        change(&mut app, None);
+        check(&mut app, &swapped, 0);
+    }
+
+    #[test]
+    fn hidden_wrappers_despawn_on_unequip_and_reload_without_accumulating() {
+        use fnv_game::game::RunCtx;
+        use fnv_script::vm::XVal;
+        use nvf_assets::actor::NifHiddenGroup;
+
+        let (mut app, actor, _files) = spawn_fixture_with(
+            false,
+            equipped(),
+            |dir| {
+                std::fs::write(
+                    dir.join("meshes").join("armour.nif"),
+                    model_nif_with_nested_hidden_ancestors("armour"),
+                )
+                .unwrap();
+            },
+            |_| {},
+        );
+        let reference = app.world().get::<ActorRig>(actor).unwrap().reference;
+        let skel_root = actor;
+        let held_weapon = {
+            let w = app.world_mut();
+            w.query_filtered::<Entity, With<HeldWeapon>>().single(w).unwrap()
+        };
+        let wrappers_of = |app: &mut App| -> Vec<Entity> {
+            let w = app.world_mut();
+            let mut v: Vec<Entity> = w.query_filtered::<Entity, With<NifHiddenGroup>>().iter(w).collect();
+            v.sort();
+            v
+        };
+
+        let initial_wrappers = wrappers_of(&mut app);
+        assert_eq!(initial_wrappers.len(), 2, "armour.nif spawns nested HiddenOuter + HiddenInner wrappers");
+
+        // Forced reload via ReloadEquippedModels 2 despawns old wrappers and spawns fresh ones without accumulation.
+        let mut script = ScriptState::over_plugins(&[]);
+        assert_eq!(
+            script.rt.as_mut().unwrap().game.run_query(
+                "Begin Function {}\nSetFunctionValue (ReloadEquippedModels 2)\nEnd",
+                RunCtx { self_ref: Some(FormId(reference)), ..Default::default() },
+            ),
+            Ok(XVal::Num(0.0))
+        );
+        app.insert_resource(script);
+        app.add_systems(Update, follow_inventory);
+        app.update();
+
+        for e in &initial_wrappers {
+            assert!(app.world().get_entity(*e).is_err(), "old hidden wrapper {e} must be despawned on reload");
+        }
+        let reloaded_wrappers = wrappers_of(&mut app);
+        assert_eq!(reloaded_wrappers.len(), 2, "reloaded armour keeps exact wrapper count");
+        assert!(reloaded_wrappers.iter().all(|e| !initial_wrappers.contains(e)), "fresh wrapper entities spawned");
+        assert!(app.world().get_entity(skel_root).is_ok(), "skeleton root survives reload");
+        assert!(app.world().get_entity(held_weapon).is_ok(), "retained weapon survives slot 2 reload");
+
+        // Unequipping ARMOUR removes its owned hidden wrappers while keeping the skeleton and weapon.
+        let mut weapon_only = Inventory::new();
+        weapon_only.add_extra(WEAPON, 1, Extra { mods: 5, ..Default::default() });
+        weapon_only.set_equipped(WEAPON);
+        app.world_mut().resource_mut::<SimState>().world.get(FormId(reference)).unwrap().inventory = Some(weapon_only);
+        app.update();
+
+        for e in &reloaded_wrappers {
+            assert!(app.world().get_entity(*e).is_err(), "unequipped hidden wrapper {e} must be despawned");
+        }
+        assert!(wrappers_of(&mut app).is_empty(), "no stale hidden wrappers remain after unequip");
+        assert!(app.world().get_entity(skel_root).is_ok(), "skeleton root survives unequip");
+        assert!(app.world().get_entity(held_weapon).is_ok(), "retained weapon survives armour unequip");
+
+        // Re-equipping ARMOUR spawns fresh wrappers with no accumulation across cycles.
+        app.world_mut().resource_mut::<SimState>().world.get(FormId(reference)).unwrap().inventory = Some(equipped());
+        app.update();
+        let reequipped_wrappers = wrappers_of(&mut app);
+        assert_eq!(reequipped_wrappers.len(), 2, "re-equipping armour restores exact wrapper count without leaking");
     }
 }
 

@@ -80,8 +80,8 @@ mod tests {
 
     #[test]
     fn the_line_names_the_place_under_the_tweak() {
-        assert_eq!(line(Some("Goodsprings"), true), "Map marker added: Goodsprings");
-        assert_eq!(line(Some("Goodsprings"), false), "Map marker added");
+        assert_eq!(line(Some("Dustyhollow"), true), "Map marker added: Dustyhollow");
+        assert_eq!(line(Some("Dustyhollow"), false), "Map marker added");
         assert_eq!(line(None, true), "Map marker added");
     }
 }

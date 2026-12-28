@@ -15,6 +15,40 @@ pub use wgpu::{
     Limits as WgpuLimits, MemoryHints, PowerPreference,
 };
 
+/// The DX12 shader compiler (NVForever patch, #10259): the one `WGPU_DX12_COMPILER` names
+/// (`from_env`, `Dx12Compiler::from_env`) when it is set; else the statically linked DXC when built with it; on Windows, DXC from `dxcompiler.dll`
+/// beside `exe` (the running program's path) by its full path when `exists` finds it
+/// there; FXC otherwise. Upstream looked for the file in the working folder.
+pub fn dx12_compiler_choice(
+    from_env: Option<Dx12Compiler>,
+    static_dxc: bool,
+    windows: bool,
+    exe: Option<&std::path::Path>,
+    exists: impl Fn(&std::path::Path) -> bool,
+) -> Dx12Compiler {
+    if let Some(chosen) = from_env {
+        return chosen;
+    }
+    if static_dxc {
+        return Dx12Compiler::StaticDxc;
+    }
+    match dxc_beside(exe, exists) {
+        Some(path) if windows => Dx12Compiler::DynamicDxc {
+            dxc_path: path.to_string_lossy().into_owned(),
+        },
+        _ => Dx12Compiler::Fxc,
+    }
+}
+
+/// `dxcompiler.dll` in the folder of `exe`, when `exists` finds it (NVForever patch, #10259).
+pub fn dxc_beside(
+    exe: Option<&std::path::Path>,
+    exists: impl Fn(&std::path::Path) -> bool,
+) -> Option<std::path::PathBuf> {
+    let path = exe?.parent()?.join("dxcompiler.dll");
+    exists(&path).then_some(path)
+}
+
 /// Configures the priority used when automatically configuring the features/limits of `wgpu`.
 #[derive(Clone)]
 pub enum WgpuSettingsPriority {
@@ -122,20 +156,16 @@ impl Default for WgpuSettings {
             limits
         };
 
-        let dx12_shader_compiler =
-            Dx12Compiler::from_env().unwrap_or(if cfg!(feature = "statically-linked-dxc") {
-                Dx12Compiler::StaticDxc
-            } else {
-                let dxc = "dxcompiler.dll";
-
-                if cfg!(target_os = "windows") && std::fs::metadata(dxc).is_ok() {
-                    Dx12Compiler::DynamicDxc {
-                        dxc_path: String::from(dxc),
-                    }
-                } else {
-                    Dx12Compiler::Fxc
-                }
-            });
+        // NVForever patch (#10259): DXC is looked for beside the running exe and given to
+        // wgpu by its full path, never in the working folder (which a mod manager or
+        // another program starting the game chooses). `dx12_compiler_choice` above.
+        let dx12_shader_compiler = dx12_compiler_choice(
+            Dx12Compiler::from_env(),
+            cfg!(feature = "statically-linked-dxc"),
+            cfg!(target_os = "windows"),
+            std::env::current_exe().ok().as_deref(),
+            |p| std::fs::metadata(p).is_ok_and(|m| m.is_file()),
+        );
 
         let gles3_minor_version = Gles3MinorVersion::from_env().unwrap_or_default();
 
@@ -346,3 +376,4 @@ pub fn settings_priority_from_env() -> Option<WgpuSettingsPriority> {
         },
     )
 }
+

@@ -1,5 +1,6 @@
 ;; Synthetic component for the live gameplay hooks. It verifies the input IDs
-;; and changes VATS chance and landing damage to different values.
+;; and changes VATS chance, landing damage and barter price (doubled) to different
+;; values.
 (component
   (import "nvforever:api/types@0.1.0" (instance $types
     (type $code (enum "not-found" "wrong-type" "not-loaded" "invalid-arg" "denied" "wrong-stage" "failed"))
@@ -27,20 +28,33 @@
       i32.const 64 i32.load8_u if unreachable end
       i32.const 5 i32.const 64 call $register
       i32.const 64 i32.load8_u if unreachable end
+      i32.const 2 i32.const 64 call $register
+      i32.const 64 i32.load8_u if unreachable end
       i32.const 0)
     (func (export "shutdown"))
     (func (export "hook") (param $kind i32) (param $input i32) (param $len i32) (result i32)
       i32.const 128 i32.const 1 i32.store8
-      local.get $input i32.load offset=9 i32.const 20 i32.ne if unreachable end
       local.get $kind i32.const 1 i32.eq
       if
+        local.get $input i32.load offset=9 i32.const 20 i32.ne if unreachable end
         local.get $len i32.const 17 i32.ne if unreachable end
         local.get $input i32.load offset=13 i32.const 14 i32.ne if unreachable end
         i32.const 128 f64.const 37.5 f64.store offset=1
       else
-        local.get $kind i32.const 5 i32.ne if unreachable end
-        local.get $len i32.const 13 i32.ne if unreachable end
-        i32.const 128 f64.const 12.25 f64.store offset=1
+        local.get $kind i32.const 5 i32.eq
+        if
+          local.get $input i32.load offset=9 i32.const 20 i32.ne if unreachable end
+          local.get $len i32.const 13 i32.ne if unreachable end
+          i32.const 128 f64.const 12.25 f64.store offset=1
+        else
+          local.get $kind i32.const 2 i32.ne if unreachable end
+          local.get $len i32.const 18 i32.ne if unreachable end
+          i32.const 128
+          local.get $input f64.load offset=1
+          f64.const 2
+          f64.mul
+          f64.store offset=1
+        end
       end
       i32.const 144 i32.const 128 i32.store
       i32.const 148 i32.const 9 i32.store

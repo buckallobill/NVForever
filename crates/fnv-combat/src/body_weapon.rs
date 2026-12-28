@@ -17,6 +17,24 @@
 //!   fire within its 1000-unit blast and never took up its minigun again, observed
 //!   2026-11-05, #1621]. A fresh choice wants the target beyond the blast by
 //!   [`KEEP_SLACK`]; the arm in use is kept down to the blast itself, never within it.
+//! - A gun's Max Range is taken times its creature's combat style's Ranged Weapon Max
+//!   Range Mult ([`max_range`], #7143): the style's multipliers "modify the
+//!   minimum/maximum range value on the combatant's weapon when doing range calculations"
+//!   [documented: GECK wiki Combat Style], and `npc_combat` fires and closes in by that
+//!   range. The Min Range is taken as it is [design: with the Strip securitrons' multiplier a
+//!   launcher would suit near targets, where the original's never fired it; what the
+//!   observer's table says for and against: docs/spec-notes/creature-weapon-list.md §5].
+//! - A gun that lobs its rounds ([`Arm::lobs`]) is for a target no straight-shooting gun
+//!   suits: once one does, it is put away at once, not kept to the edge of its band, and it
+//!   gets no turn ([`next_turn`]) [observed: the original's Securitron Mk I launched
+//!   grenades at 1,286 and 1,094 units on its way in, changed to its submachine gun at
+//!   about 1,024 and kept to it, and from 200 and 800 units never launched one; the Mk II's
+//!   missiles and laser, and a sentry bot's missiles and gun, did mix (observer checks
+//!   7143-securitron-mk1-grenade-launcher and 221)]. Gravity pulls on the Mk II's missile
+//!   too, but less than on things in the world, and on the Mk I's grenade more [observed:
+//!   `fnvtool esm decode`], so a missile counts as lobbed only from the world's own gravity
+//!   on [design]. That the lobbed flight is what tells the two apart, and that the line runs
+//!   there, are hypotheses: no page we have says.
 //! - The arm in use is kept while the target stays within its band widened by
 //!   [`KEEP_SLACK`], so a target on the edge does not make it switch back and forth.
 //! - A creature's own attack goes before the gun in use once the target is within the
@@ -35,12 +53,15 @@
 //!   arms out while a gun can be used ([`restrict_ranged`]). Its Melee Only leaves out the
 //!   guns or the melee arms, by the distance and the last shot ([`restrict_melee_first`]).
 
+use crate::data::WeaponStats;
+
 /// One arm as the choice sees it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Arm {
     /// A blow (a melee weapon, or the creature's own attack) rather than a shot.
     pub melee: bool,
-    /// WEAP DNAM Min Range and Max Range, units (0: no limit); unused for melee.
+    /// WEAP DNAM Min Range, and Max Range by its combat style ([`max_range`]), units (0:
+    /// no limit); unused for melee.
     pub min_range: f32,
     pub max_range: f32,
     /// A creature's own attack: the distance it strikes from, units; 0 when not known, and
@@ -52,6 +73,9 @@ pub struct Arm {
     pub blast: f32,
     /// Damage per second ([`damage_per_second`]), to rank guns that both suit.
     pub dps: f32,
+    /// Its round is lobbed: it falls as fast as things in the world do (a grenade
+    /// launcher's). It gives way to a gun that shoots straight (module notes).
+    pub lobs: bool,
     pub usable: bool,
 }
 
@@ -94,6 +118,26 @@ pub fn damage_per_second(base_damage: i32, projectiles: u32, shots_per_sec: f32,
         1.0
     };
     base_damage.max(0) as f32 * projectiles.max(1) as f32 * rate
+}
+
+/// Gun `ws`'s Max Range in a fight: its DNAM Max Range times the combat style's Ranged
+/// Weapon Max Range Mult (`style_mult`; 0 or less counts as 1, as `npc_combat` reads it),
+/// not for a weapon flagged Range - Fixed (docs/spec-notes/weapon-data-fields.md §2); 0
+/// stays "no limit".
+pub fn max_range(ws: &WeaponStats, style_mult: f32) -> f32 {
+    if style_mult > 0.0 && !ws.has_flag("Range - Fixed") {
+        ws.max_range * style_mult
+    } else {
+        ws.max_range
+    }
+}
+
+/// Gun `ws` as an arm: `blast` its projectile's explosion radius (0 when its creature's
+/// combat style ignores damaging itself), `lobs` whether gravity bends its round's flight,
+/// `style_mult` as [`max_range`] takes it.
+pub fn gun_arm(ws: &WeaponStats, blast: f32, lobs: bool, style_mult: f32) -> Arm {
+    let dps = damage_per_second(ws.base_damage, ws.projectile_count, ws.attack_shots_per_sec, ws.fire_rate);
+    Arm { melee: false, min_range: ws.min_range, max_range: max_range(ws, style_mult), strike: 0.0, blast, dps, lobs, usable: true }
 }
 
 /// Whether arm `a` suits a target `d` units away, its band widened by `slack`.
@@ -186,17 +230,25 @@ pub fn restrict_melee_first(arms: &mut [Arm], d: f32, current: Option<usize>, si
 /// creature with several guns so takes turns with them, a turn lasting one magazine
 /// [hypothesis, #2739, fitted to observer check 221: a sentry bot's missile launcher
 /// (Clip Size 1) gives one missile a turn, its laser gatling (40) about two bursts, its
-/// minigun (255) 6-18 s; combat-rules.md §4.1].
+/// minigun (255) 6-18 s; combat-rules.md §4.1]. A gun that lobs gets none while one that
+/// shoots straight, the spent one included, suits (module notes).
 pub fn next_turn(arms: &[Arm], d: f32, current: Option<usize>) -> Option<usize> {
+    let straight = straight_suits(arms, d, KEEP_SLACK);
     (0..arms.len())
-        .filter(|&i| Some(i) != current && arms[i].usable && !arms[i].melee && suits(&arms[i], d, KEEP_SLACK))
+        .filter(|&i| Some(i) != current && arms[i].usable && !arms[i].melee && !(arms[i].lobs && straight) && suits(&arms[i], d, KEEP_SLACK))
         .max_by(|&a, &b| arms[a].dps.total_cmp(&arms[b].dps))
 }
 
 /// Whether a creature with `arms` takes turns with its guns ([`next_turn`]): it can use
-/// more than one.
+/// more than one that shoots straight, or more than one that lobs; the two kinds take none
+/// with each other.
 pub fn takes_turns(arms: &[Arm]) -> bool {
-    arms.iter().filter(|a| a.usable && !a.melee).count() > 1
+    [false, true].iter().any(|lobs| arms.iter().filter(|a| a.usable && !a.melee && a.lobs == *lobs).count() > 1)
+}
+
+/// Whether a usable gun that shoots straight suits a target `d` units away.
+fn straight_suits(arms: &[Arm], d: f32, slack: f32) -> bool {
+    arms.iter().any(|a| a.usable && !a.melee && !a.lobs && suits(a, d, slack))
 }
 
 /// The arm (index into `arms`) to fight a target `d` units away with, `current` the one
@@ -209,7 +261,9 @@ pub fn choose(arms: &[Arm], d: f32, current: Option<usize>) -> Option<usize> {
     if let Some(own) = usable.iter().copied().find(|&i| arms[i].melee && d <= arms[i].strike) {
         return Some(own);
     }
-    if let Some(c) = current.filter(|c| usable.contains(c) && suits(&arms[*c], d, KEEP_SLACK)) {
+    // A lobbing gun gives way to one that shoots straight as soon as that one suits.
+    let straight = straight_suits(arms, d, 0.0);
+    if let Some(c) = current.filter(|c| usable.contains(c) && !(arms[*c].lobs && straight) && suits(&arms[*c], d, KEEP_SLACK)) {
         return Some(c);
     }
     let melee = usable.iter().copied().find(|&i| arms[i].melee);
@@ -218,7 +272,7 @@ pub fn choose(arms: &[Arm], d: f32, current: Option<usize>) -> Option<usize> {
     }
     let guns: Vec<usize> = usable.iter().copied().filter(|&i| !arms[i].melee).collect();
     let by = |key: &dyn Fn(&Arm) -> f32, among: &mut dyn Iterator<Item = usize>| among.max_by(|&a, &b| key(&arms[a]).total_cmp(&key(&arms[b])));
-    if let Some(g) = by(&|a| a.dps, &mut guns.iter().copied().filter(|&i| suits(&arms[i], d, 0.0))) {
+    if let Some(g) = by(&|a| a.dps, &mut guns.iter().copied().filter(|&i| !(arms[i].lobs && straight) && suits(&arms[i], d, 0.0))) {
         return Some(g);
     }
     let reach = |a: &Arm| if a.max_range <= 0.0 { f32::INFINITY } else { a.max_range };
@@ -234,10 +288,10 @@ mod tests {
     use super::*;
 
     fn gun(min: f32, max: f32, dps: f32) -> Arm {
-        Arm { melee: false, min_range: min, max_range: max, strike: 0.0, blast: 0.0, dps, usable: true }
+        Arm { melee: false, min_range: min, max_range: max, strike: 0.0, blast: 0.0, dps, lobs: false, usable: true }
     }
     fn blade() -> Arm {
-        Arm { melee: true, min_range: 0.0, max_range: 0.0, strike: 0.0, blast: 0.0, dps: 0.0, usable: true }
+        Arm { melee: true, min_range: 0.0, max_range: 0.0, strike: 0.0, blast: 0.0, dps: 0.0, lobs: false, usable: true }
     }
 
     /// #2739: a sentry bot's launcher (blast 1000) and gatling take turns where both suit
@@ -305,6 +359,63 @@ mod tests {
     /// FalloutNV.esm].
     fn gutsy() -> Vec<Arm> {
         vec![gun(512.0, 1024.0, damage_per_second(60, 1, 2.5, 1.0)), gun(128.0, 600.0, damage_per_second(6, 1, 8.0, 8.0))]
+    }
+
+    /// #7143. Made-up guns, not the records' values: a quicker short gun, and a grenade
+    /// launcher that reaches 2000, whose Min Range and small blast both lie well inside the
+    /// short gun's reach, so that nothing but its lobbed round takes it out of the choice
+    /// there.
+    fn short_and_launcher(style_mult: f32) -> Vec<Arm> {
+        let short = WeaponStats { max_range: 1000.0, base_damage: 10, attack_shots_per_sec: 10.0, ..WeaponStats::default() };
+        let launcher = WeaponStats { min_range: 250.0, max_range: 2000.0, base_damage: 20, attack_shots_per_sec: 1.0, ..WeaponStats::default() };
+        vec![gun_arm(&short, 0.0, false, style_mult), gun_arm(&launcher, 150.0, true, style_mult)]
+    }
+
+    #[test]
+    fn a_launcher_is_for_a_target_beyond_the_short_guns_range() {
+        let a = short_and_launcher(1.0);
+        for (d, want) in [(200.0, 0), (800.0, 0), (1100.0, 1), (1300.0, 1), (2000.0, 1)] {
+            assert_eq!(choose(&a, d, None), Some(want), "at {d}");
+        }
+        // Closing in with the launcher, it takes up the short gun as soon as that one
+        // suits, and keeps to it.
+        assert_eq!(choose(&a, 1010.0, Some(1)), Some(1));
+        assert_eq!(choose(&a, 990.0, Some(1)), Some(0));
+        assert_eq!(choose(&a, 1100.0, Some(0)), Some(0));
+        // Its magazine spent, it reloads: the launcher gets no turn, though it suits.
+        assert!(suits(&a[1], 800.0, 0.0));
+        assert_eq!(next_turn(&a, 800.0, Some(0)), None);
+        assert!(!takes_turns(&a));
+        // With the short gun crippled the launcher serves at 800 too.
+        let lame = [Arm { usable: false, ..a[0] }, a[1]];
+        assert_eq!(choose(&lame, 800.0, None), Some(1));
+        // The same two, the second one's round flying straight (a missile): they mix.
+        let missile = [a[0], Arm { lobs: false, ..a[1] }];
+        assert_eq!(choose(&missile, 990.0, Some(1)), Some(1));
+        assert_eq!(next_turn(&missile, 800.0, Some(0)), Some(1));
+        assert!(takes_turns(&missile));
+    }
+
+    #[test]
+    fn a_styles_max_range_mult_scales_the_choice() {
+        // A style that lengthens the ranges carries the short gun further; the launcher
+        // still suits beyond that.
+        let long = short_and_launcher(1.25);
+        assert_eq!(choose(&long, 1200.0, None), Some(0));
+        assert_eq!(choose(&long, 1300.0, None), Some(1));
+        // A style that halves the ranges: the launcher does not suit where it holds its fire.
+        let short = short_and_launcher(0.5);
+        assert_eq!(short[1].max_range, 1000.0);
+        assert!(!suits(&short[1], 1300.0, KEEP_SLACK));
+    }
+
+    #[test]
+    fn the_max_range_mult_leaves_fixed_and_unlimited_ranges() {
+        let w = WeaponStats { max_range: 600.0, ..WeaponStats::default() };
+        assert_eq!(max_range(&w, 1.5), 900.0);
+        assert_eq!(max_range(&w, 0.0), 600.0);
+        assert_eq!(max_range(&WeaponStats { flags: vec!["Range - Fixed".into()], ..w }, 1.5), 600.0);
+        assert_eq!(max_range(&WeaponStats::default(), 1.5), 0.0);
     }
 
     #[test]

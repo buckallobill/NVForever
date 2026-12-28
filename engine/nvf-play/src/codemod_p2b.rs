@@ -3989,7 +3989,7 @@ mod tests {
                 world: Some(FormId(0x3C)),
                 areas: vec![vec![[-100.0, -100.0], [100.0, -100.0], [100.0, 100.0], [-100.0, 100.0]]],
                 weathers: None,
-                map: Some(("Goodsprings Valley".to_string(), 50)),
+                map: Some(("Dustyhollow Valley".to_string(), 50)),
                 border: false,
             },
         );
@@ -3999,7 +3999,7 @@ mod tests {
         let biome = get_biome(0x3C, [10.0, 20.0, 0.0], &[rw], Some(&defs), Some(&edids)).expect("inside region");
         assert_eq!(biome.region_id, FormId(0x000A_0001));
         assert_eq!(biome.edid.as_deref(), Some("WeatherGoodsprings"));
-        assert_eq!(biome.map_name.as_deref(), Some("Goodsprings Valley"));
+        assert_eq!(biome.map_name.as_deref(), Some("Dustyhollow Valley"));
         assert_eq!(biome.priority, 50);
         assert!(!biome.is_border);
     }

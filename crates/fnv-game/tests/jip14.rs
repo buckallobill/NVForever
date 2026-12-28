@@ -382,6 +382,12 @@ fn projectile_ref_impact_material_returns_0_on_non_projectile_and_minus_1_on_liv
     // Live unimpacted projectile ref returns -1 [observed: w6d6p2_38_proj_ref_live_shot].
     let r = g.projectile_fired(FormId(ACTI), FormId(NPC_REF), FormId(WEAP), 10.0, [0.0; 3]).expect("a shot");
     let on = RunCtx { self_ref: Some(r), ..RunCtx::default() };
+    let source = g.run_query("Begin Function { }\nSetFunctionValue (GetProjectileRefSource)\nEnd\n", on).unwrap();
+    assert_eq!(source, XVal::Ref(NPC_REF));
+    let weapon = g.run_query("Begin Function { }\nSetFunctionValue (GetProjectileRefWeapon)\nEnd\n", on).unwrap();
+    assert_eq!(weapon, XVal::Ref(WEAP));
+    let changed = g.run_query("Begin Function { }\nSetProjectileRefSource PlayerREF\nSetFunctionValue (GetProjectileRefSource)\nEnd\n", on).unwrap();
+    assert_eq!(changed, XVal::Ref(FormId::PLAYER_REF.0));
     let got = g.run_query("Begin Function { }\nSetFunctionValue (GetProjectileRefImpactMaterial)\nEnd\n", on).unwrap();
     assert_eq!(got, XVal::Num(-1.0));
 }
@@ -404,4 +410,19 @@ fn set_no_gun_wobble_takes_its_unnamed_argument() {
     assert!(!g.gun_wobble_off(a), "the alias, 0: the wobble again");
     q(&mut g, "set fX to 0\nNpcRef.SetNoGunWobble fX");
     assert!(!g.gun_wobble_off(a), "a variable holding 0");
+}
+
+#[test]
+fn impact_callback_runs_on_the_live_projectile() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, r#"SetOnProjectileImpactEventHandler (Begin Function { }
+    PlayerREF.AuxVarSetRef "*impactShot" GetSelfAlt
+End) 1"#);
+    let shot = g.projectile_fired(FormId(ACTI), FormId(NPC_REF), FormId(WEAP), 10.0, [0.0; 3]).unwrap();
+    g.projectile_impact(shot, FormId(NPC_REF), None).unwrap();
+    let on = RunCtx { self_ref: Some(shot), ..RunCtx::default() };
+    let hit = g.run_query("Begin Function { }\nSetFunctionValue (GetProjectileRefImpactRef)\nEnd\n", on).unwrap();
+    assert_eq!(hit, XVal::Ref(NPC_REF));
+    assert_eq!(n(&mut g, r#"PlayerREF.AuxVarGetRef "*impactShot""#), f64::from(shot.0));
 }

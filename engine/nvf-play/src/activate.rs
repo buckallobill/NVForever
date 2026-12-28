@@ -290,7 +290,11 @@ pub struct InPlace<'s> {
     sim: &'s SimState,
 }
 
-impl InPlace<'_> {
+impl<'s> InPlace<'s> {
+    pub fn new(here: crate::Location, sim: &'s SimState) -> InPlace<'s> {
+        InPlace { here, sim }
+    }
+
     /// Whether reference `id` stands in the current place (`pick::in_place`): by its cell in
     /// the simulation now (a reference moved or created in play), else where it was placed.
     pub fn holds(&self, id: u32) -> bool {
@@ -960,7 +964,10 @@ fn actor_action_in(g: &mut fnv_game::Game, creature: bool, id: u32, talkers: &mu
     // buckallobill, in game, NVForever co-op: the Powder Gangers fighting in Goodsprings
     // offered Talk on the guest], and its scripts make factions neutral the guest's table
     // keeps hostile (Hidden Valley's Brotherhood, #8264).
-    if fighting_player || g.would_attack_player_in_view(r) {
+    // One lying pushed down and in no fight with the player can be searched
+    // (unconscious.md §5.2 rule 7), an enemy too (#10202: it still counts as one).
+    let searchable = !g.coop_guest && g.knockout(r).is_some_and(|k| k.pushed && k.lying());
+    if fighting_player || (!searchable && g.would_attack_player_in_view(r)) {
         return Action::Hostile;
     }
     // In a conversation with another player (co-op): no second one, "Wait for <them>"
@@ -1176,7 +1183,20 @@ impl SipPace {
         self.last = None;
     }
 
-    /// Activate let go or the crosshair off the water: a hold no longer goes on drinking.
+    /// The crosshair is on no water. While the last drink's animation holds the player
+    /// (`locked`) and Activate stays `down`, the hold goes on: the animation moves the view,
+    /// and with it the crosshair, so the same water may be the target again when it lets go
+    /// (#10229). Otherwise the hold ends. Returns whether it goes on.
+    pub fn off_water(&mut self, down: bool, locked: bool) -> bool {
+        let goes_on = down && locked;
+        if !goes_on {
+            self.release();
+        }
+        goes_on
+    }
+
+    /// Activate let go, or the crosshair off the water with the player free
+    /// ([`SipPace::off_water`]): a hold no longer goes on drinking.
     pub fn release(&mut self) {
         if let Some((_, at)) = self.last {
             // Keeps the time, so a fresh press waits out the sip in progress.
@@ -1238,17 +1258,24 @@ fn recipe_request_count(script: Option<&crate::script::ScriptState>) -> usize {
 fn log_refused_activation(target: &Targeted, script: Option<&mut crate::script::ScriptState>, sim: &mut SimState, recipes_before: usize) {
     let recipe_queued = recipe_request_count(script.as_deref()) > recipes_before;
     let id = FormId(target.form_id);
-    let (destroyed, intercepted) = script.and_then(|s| s.rt.as_mut()).map_or((false, false), |rt| {
+    let (left, destroyed, intercepted) = script.and_then(|s| s.rt.as_mut()).map_or((false, false, false), |rt| {
         crate::script::with_world(rt, sim, |rt| {
             let game = &rt.game;
+            // Said already, with why (`Runtime::out_of_hand`).
+            if game.left_the_player(id) {
+                return (true, false, false);
+            }
             let destroyed = game.activation_refused(id);
             // For a reference with an OnActivate block, the other refusal is a
             // pre-activation veto. The callback may replay Activate on a later frame.
             let intercepted = !destroyed && !game.parent_activate_only(id)
                 && game.ref_script(id).and_then(|s| game.data.script(s)).is_some_and(|u| u.has_block(fnv_game::game::event::ON_ACTIVATE));
-            (destroyed, intercepted)
+            (false, destroyed, intercepted)
         })
     });
+    if left {
+        return;
+    }
     if destroyed {
         info!("activate 0x{:08X} {}: destroyed or prevented, it cannot be activated", target.form_id, target.name);
         if recipe_queued {
@@ -1281,9 +1308,10 @@ pub(crate) fn activate(
     mut travel: MessageWriter<TravelRequest>,
     mut open: MessageWriter<OpenContainer>,
     mut changed: MessageWriter<RefChanged>,
-    (mut sit, mut sounds, mut terminals, mut lockpicks): (
+    (mut sit, mut sounds, world_sounds, mut terminals, mut lockpicks): (
         MessageWriter<crate::furniture::UseFurniture>,
         MessageWriter<crate::world_sounds::Activated>,
+        Option<Res<crate::world_sounds::WorldSounds>>,
         MessageWriter<crate::terminal::OpenTerminal>,
         MessageWriter<crate::lockpick::OpenLockpick>,
     ),
@@ -1344,13 +1372,14 @@ pub(crate) fn activate(
         *hold = None;
     }
     // Drinking is paced, and goes on while Activate is held on the water ([`SipPace`],
-    // #5896). After the Hold to Activate tweak: its completed hold is the press.
+    // #5896), also when the drinking animation takes the crosshair off it (#10229). After the Hold to Activate tweak: its completed hold is the press.
+    let locked = locks.as_deref().is_some_and(|l| l.movement);
     match target.0.as_ref().filter(|t| t.action == Action::Drink && queued.is_none() && touched.is_none() && !fired) {
         Some(t) => {
             let down = input.pressed(crate::bindings::Control::Activate);
             let now = elapsed;
             let pressed = pressed_now;
-            pressed_now = sips.sip(t.form_id, pressed, down && needs_hold.is_none(), locks.as_deref().is_some_and(|l| l.movement), now);
+            pressed_now = sips.sip(t.form_id, pressed, down && needs_hold.is_none(), locked, now);
             if pressed && !pressed_now {
                 debug!("activate 0x{:08X} {}: still drinking ({SIP_SECONDS} s a sip)", t.form_id, t.name);
             } else if pressed_now && !pressed {
@@ -1365,8 +1394,11 @@ pub(crate) fn activate(
             }
         }
         None => {
-            end_drink_hold(&mut script);
-            sips.release();
+            // A press here is on something else, a new hold.
+            let down = input.pressed(crate::bindings::Control::Activate) && !input.just_pressed(crate::bindings::Control::Activate);
+            if !sips.off_water(down, locked) {
+                end_drink_hold(&mut script);
+            }
         }
     }
     // Quick Loot has Activate while its list shows (it takes); its Wait asks for the
@@ -1739,6 +1771,11 @@ pub(crate) fn activate(
         }
     };
     info!("activate 0x{:08X} {} ({}): {:?}", t.form_id, t.name, t.action.label(), a);
+    // "Nothing happens" only when nothing did: no drink, nothing set off, no sequence of its
+    // own and no sound (`outcome::did_something`, #10266).
+    let did_something = t.action == Action::Drink
+        || world_sounds.as_deref().is_some_and(|ws| ws.activation_sounds(&sim, t.form_id))
+        || script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| outcome::did_something(&rt.game, &sim.world, &a, FormId(t.form_id)));
     // Quick Use: a weapon taken goes in hand, an aid item is used, apparel but armour goes
     // on, as its hotkey would (`crate::hotkeys::use_slot`) [design: docs/design/tweaks.md].
     if let (true, Outcome::PickedUp { item, .. }) = (quick, &a.outcome) {
@@ -1787,8 +1824,8 @@ pub(crate) fn activate(
     }
     let name_of = |id: FormId| sim.name(id).map_or_else(|| id.to_string(), std::borrow::Cow::into_owned);
     let mut effects = outcome::effects(&a, t.form_id, &t.name, play.index, name_of);
-    if t.action == Action::Drink {
-        outcome::drank(&mut effects);
+    if did_something {
+        outcome::not_nothing(&mut effects);
     }
     // Deferred through a seamless door: the crossing moves the player, so no travel and
     // no loading screen, and the pose stays as it was until then.

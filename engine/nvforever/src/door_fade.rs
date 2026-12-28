@@ -7,7 +7,7 @@
 //!   [`FADE_SECONDS`] while it fades out; then it is gone. It does not walk on: carried
 //!   along its old heading it slid past the frame of a door it came at from the side
 //!   (#1472). It is no longer the actor's body meanwhile (it has
-//!   neither `RefVisual` nor `ActorRig`), so nothing else takes it for the actor.
+//!   neither `RefVisual`, on itself or its parts, nor `ActorRig`), so nothing else takes it for the actor.
 //! - **In**: the actor's body drawn at the other side (when that place is drawn) fades
 //!   in over the same time.
 //! - **Sound**: the door's open sound (DOOR `SNAM`, as the player's load doors,

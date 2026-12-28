@@ -41,3 +41,11 @@ negative SetPos/SetAngle pairs, the complete remaining expression budget, word c
 after that budget, and an unquoted hyphen/slash argument with a single host refusal.
 At initial source preparation these controls were authored; subsequent source-bound
 execution results are recorded in the PR.
+
+[design] Console form-word resolution (`fnv_game::runner::resolve`) checks live
+`SetEditorID` runtime names (`Game::other.edids`, case-insensitive, non-empty,
+deterministic smallest-`FormId` tie-break, matching `EditorIDToFormID`) ahead of
+static plugin `placed.by_edid` and `data.by_edid`. Console commands (`AddItem`,
+`EquipItem`, `IMOD`, `RIMOD`, `Dispel`, etc.) can therefore target dynamically
+named or `TempCloneForm` records while leaving static vanilla resolution unchanged
+when no runtime EditorID matches.

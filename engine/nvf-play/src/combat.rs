@@ -165,8 +165,11 @@ mod script_weapon_stats;
 mod session_effects;
 mod turret_death;
 mod projectile_launch_probe;
+mod one111_damage;
 mod one111_vectors;
 mod script_armor_stats;
+#[cfg(test)]
+mod one111_damage_tests;
 #[cfg(test)]
 mod one111_vectors_tests;
 #[cfg(test)]
@@ -6118,18 +6121,20 @@ fn hit_on_corpse(r: Option<&HitResult>) -> bool {
 /// player's only. Another actor's armour keeps its condition [observed: Cook-Cook's
 /// armour stayed at health 85 and his DT at 13 through 60 hits, and the troopers' and
 /// Fiends' through theirs, AI observer campaign fight_stats_round 2026-10-19,
-/// npc-behaviour-compare.md §9].
-fn wear_armor(c: &Combat, script: Option<&mut ScriptState>, sim: &mut SimState, stats: &mut CombatStats, target: FormId, zone: Zone, through: f32) {
+/// npc-behaviour-compare.md §9]. `wear`: the points a handler of One111's damage events
+/// left in place of the rule's (`one111_damage`).
+#[allow(clippy::too_many_arguments)]
+fn wear_armor(c: &Combat, script: Option<&mut ScriptState>, sim: &mut SimState, stats: &mut CombatStats, target: FormId, zone: Zone, through: f32, wear: Option<f32>) {
     if target != FormId::PLAYER_REF || keeps_condition(target, god_mode()) {
         return;
     }
     let worn: Vec<FormId> = worn_armor(&c.forms, sim, target).into_iter().map(|w| w.0).collect();
     let struck = c.forms.armor_struck(&worn, zone);
-    if struck.is_empty() || through <= 0.0 {
+    if struck.is_empty() || (through <= 0.0 && wear.is_none()) {
         return;
     }
     let total_dt = target_armor(c, script, sim, target).0;
-    let points = condition::armor_wear(&c.rules, through, total_dt) / struck.len() as f32;
+    let points = wear.unwrap_or_else(|| condition::armor_wear(&c.rules, through, total_dt)) / struck.len() as f32;
     for item in struck {
         let health = c.forms.item_health(item);
         let points = condition::armor_wear_capped(&c.rules, points, health);
@@ -6488,9 +6493,20 @@ fn remote_hits(
             Some(c) => (remote_hit_items(c, script.as_deref_mut(), &mut sim, &mut stats, by, &hit), crit_effect(c, hit.weapon).filter(|_| more.blast.is_none())),
             None => (Vec::new(), None),
         };
-        // The shove on the body part struck, as a shot's or a blow's of this game's own:
-        // a dead actor's ragdoll falls the way the hit went.
-        if let (Some(point), Some(dir), false) = (info.hit_pos, info.hit_dir, hit.target == FormId::PLAYER_REF) {
+        if hit.target == FormId::PLAYER_REF {
+            // As with local hits, record the point for Get3DDistanceFromHitToNiNode.
+            // A hit that tells none does not leave the one before's to be read as its own.
+            match info.hit_pos {
+                Some(point) => note_hit_point(script.as_deref_mut(), hit.target, point),
+                None => forget_hit_point(script.as_deref_mut(), hit.target),
+            }
+            match (info.hit_pos, info.hit_dir) {
+                (Some(p), d) => debug!("combat: {by}'s hit (another game's) on the player struck at ({:.0}, {:.0}, {:.0}), heading {}", p[0], p[1], p[2], d.map_or("unknown".to_string(), |d| format!("({:.2}, {:.2}, {:.2})", d[0], d[1], d[2]))),
+                (None, _) => debug!("combat: {by}'s hit (another game's) on the player carried no point"),
+            }
+        } else if let (Some(point), Some(dir)) = (info.hit_pos, info.hit_dir) {
+            // The shove on the body part struck, as a shot's or a blow's of this game's own:
+            // a dead actor's ragdoll falls the way the hit went.
             let swung = combat.as_deref().is_some_and(|c| is_blow(&c.forms, hit.weapon));
             pushes.write(ActorPush { form_id: hit.target.0, point, dv: vec::scale(dir, if swung { MELEE_PUSH } else { SHOT_PUSH }) });
             note_hit_point(script.as_deref_mut(), hit.target, point);
@@ -6561,7 +6577,7 @@ fn remote_hits(
         // wears nothing, so the hit's wear is done here, on the guest's own inventory [design].
         if hit.target == FormId::PLAYER_REF && hit_deals_damage(r.as_ref(), dealt) {
             if let Some(c) = combat.as_deref() {
-                wear_armor(c, script.as_deref_mut(), &mut sim, &mut stats, FormId::PLAYER_REF, relayed_zone(&hit), through);
+                wear_armor(c, script.as_deref_mut(), &mut sim, &mut stats, FormId::PLAYER_REF, relayed_zone(&hit), through, None);
             }
         }
         if more.blast.is_none() {
@@ -6839,6 +6855,13 @@ fn remote_push(phys: &mut PhysState, c: &Combat, sim: &SimState, by: FormId, r: 
 fn note_hit_point(script: Option<&mut ScriptState>, target: FormId, at: [f32; 3]) {
     if let Some(rt) = script.and_then(|s| s.rt.as_mut()) {
         rt.game.note_hit_point(target, at);
+    }
+}
+
+/// The last hit on `target` told no place it struck ([`note_hit_point`]).
+fn forget_hit_point(script: Option<&mut ScriptState>, target: FormId) {
+    if let Some(e) = script.and_then(|s| s.rt.as_mut()).and_then(|rt| rt.game.extra.get_mut(&target)) {
+        e.hit_point = None;
     }
 }
 
@@ -7699,7 +7722,17 @@ fn melee(
             }
             let resist = target_resist(script.as_deref_mut(), &mut sim, target, &w);
             let nerve = companion_nerve(script.as_deref_mut(), &mut sim, target);
-            let mut d = damage::hit(&c.rules, &c.tuning, &h, &a, &Target { dt: dt_v, dr, resist, nerve, ..Target::default() }, &ap, &tp, roll);
+            let about = one111_damage::About {
+                source: Some(FormId::PLAYER_REF),
+                weapon: Some(id),
+                location: bp.as_ref().map_or(0, BodyPart::location),
+                vats: vats_mark.is_some(),
+                sneak_attack: a.sneaking,
+                blocking: c.guarding.contains_key(&target),
+                ..one111_damage::About::on(target)
+            };
+            let mut events = one111_damage::Events::of(script.as_deref(), about);
+            let mut d = damage::hit_with_steps(&c.rules, &c.tuning, &h, &a, &Target { dt: dt_v, dr, resist, nerve, ..Target::default() }, &ap, &tp, roll, &mut events.steps(script.as_deref_mut(), &mut sim));
             log_hit_perks(FormId::PLAYER_REF, Some(target), &ap, &tp, &d);
             // A person blocking it from the front stops part of it (combat-ai.md §14.3); a
             // power attack breaks through and staggers it (combat-rules.md §12).
@@ -7722,9 +7755,12 @@ fn melee(
                 }
             }
             let agility = actor_av(script.as_deref_mut(), &mut sim, target, fnv_game::actor_values::AGILITY).unwrap_or(5.0);
+            let armour_wear;
+            (d.dealt, armour_wear) = events.dealt(script.as_deref_mut(), &mut sim, d.dealt, || condition::armor_wear(&c.rules, d.through_armour(), dt_v));
             let push = damage::knockback_force(&c.rules, d.dealt, agility);
             let location = bp.as_ref().map_or(0, BodyPart::location);
-            let limb = limb_hit(bp.as_ref(), &d, &w);
+            let mut limb = limb_hit(bp.as_ref(), &d, &w);
+            events.limb(script.as_deref_mut(), &mut sim, &mut limb, w.limb_dmg_mult);
             let info = HitInfo {
                 attacker: Some(FormId::PLAYER_REF),
                 weapon: Some(id),
@@ -7801,7 +7837,7 @@ fn melee(
                 dm.checks.push(check);
             }
             if hit_deals_damage(r.as_ref(), d.dealt) {
-                wear_armor(c, script.as_deref_mut(), &mut sim, &mut stats, target, Zone::of(bp.as_ref()), d.through_armour());
+                wear_armor(c, script.as_deref_mut(), &mut sim, &mut stats, target, Zone::of(bp.as_ref()), d.through_armour(), armour_wear);
             }
             match r {
                 Some(r) => info!(
@@ -8228,7 +8264,16 @@ fn actor_attacks(
         let (ap, tp) = hit_perks(script.as_deref_mut(), &mut sim, b.attacker, id, Some(b.target));
         let resist = target_resist(script.as_deref_mut(), &mut sim, b.target, &w);
         let nerve = companion_nerve(script.as_deref_mut(), &mut sim, b.target);
-        let mut d = damage::hit(&c.rules, &c.tuning, &h, &a, &Target { dt: dt_v, dr, resist, nerve, ..Target::default() }, &ap, &tp, roll);
+        let about = one111_damage::About {
+            source: Some(b.attacker),
+            weapon: b.weapon,
+            location: bp.as_ref().map_or(0, BodyPart::location),
+            sneak_attack: a.sneaking,
+            blocking: if b.target == FormId::PLAYER_REF { player_guard.is_some() } else { c.guarding.contains_key(&b.target) },
+            ..one111_damage::About::on(b.target)
+        };
+        let mut events = one111_damage::Events::of(script.as_deref(), about);
+        let mut d = damage::hit_with_steps(&c.rules, &c.tuning, &h, &a, &Target { dt: dt_v, dr, resist, nerve, ..Target::default() }, &ap, &tp, roll, &mut events.steps(script.as_deref_mut(), &mut sim));
         log_hit_perks(b.attacker, Some(b.target), &ap, &tp, &d);
         // A blocker facing the blow stops part of it (docs/design/combat-ai.md §14.3); a
         // power attack (a creature's, `ActorStrike::anim`) breaks through (combat-rules.md
@@ -8267,6 +8312,10 @@ fn actor_attacks(
                 }
             }
         }
+        let armour_wear;
+        (d.dealt, armour_wear) = events.dealt(script.as_deref_mut(), &mut sim, d.dealt, || condition::armor_wear(&c.rules, d.through_armour(), dt_v));
+        let mut limb = limb_hit(bp.as_ref(), &d, &w);
+        events.limb(script.as_deref_mut(), &mut sim, &mut limb, w.limb_dmg_mult);
         // [hypothesis] Melee's part multipliers are unmeasured (combat-rules.md §12):
         // keep Health on HitPart::default(), but give player blows a location and limb.
         // A creature uses this path's Fists Limb Dmg Mult in the absence of its own weapon.
@@ -8280,7 +8329,7 @@ fn actor_attacks(
             base_weapon_damage: f64::from(d.base + d.crit_bonus),
             hit_pos: Some(b.point),
             hit_dir: fnv_game::combat::unit_hit_dir(b.dir),
-            limb: limb_hit(bp.as_ref(), &d, &w),
+            limb,
             ..HitInfo::default()
         };
         if b.target != FormId::PLAYER_REF {
@@ -8333,7 +8382,7 @@ fn actor_attacks(
         }
         spread_hit_areas(script.as_deref_mut(), &mut sim, &mut stats, b.target, &items, info.attacker);
         if hit_deals_damage(r.as_ref(), d.dealt) {
-            wear_armor(c, script.as_deref_mut(), &mut sim, &mut stats, b.target, Zone::Body, d.through_armour());
+            wear_armor(c, script.as_deref_mut(), &mut sim, &mut stats, b.target, Zone::Body, d.through_armour(), armour_wear);
         }
         // A living actor struck (the player too) is pushed back by the knockback; not the
         // player in god mode (`tgm`), which captures and smoke tests keep in place.
@@ -9270,9 +9319,20 @@ fn fly(
                 raw
             };
             let (ap, tp) = blast_perks(script.as_deref_mut(), &mut sim, cause, target);
-            let d = damage::blast_hit(&c.rules, &c.tuning, raw, dt_v, dr, &ap, &tp);
+            let about = one111_damage::About {
+                source: source_actor,
+                weapon: cause.map(|c| c.weapon),
+                projectile: expl_ref,
+                location: -1,
+                vats: cause.is_some_and(|c| c.vats),
+                explosion: true,
+                blocking: c.guarding.contains_key(&target),
+                ..one111_damage::About::on(target)
+            };
+            let mut events = one111_damage::Events::of(script.as_deref(), about);
+            let d = damage::blast_hit_with_steps(&c.rules, &c.tuning, raw, (dt_v, dr), &ap, &tp, &mut events.steps(script.as_deref_mut(), &mut sim));
             log_blast_perks(cause, target, &ap, &tp, &d);
-            let dealt = d.dealt;
+            let (dealt, armour_wear) = events.dealt(script.as_deref_mut(), &mut sim, d.dealt, || condition::armor_wear(&c.rules, d.dealt, dt_v));
             // Wave 4D w4d_13_explosion_falloff_outdoor [observed]: GetHitBaseWeaponDamage
             // includes explosion distance falloff (before difficulty scaling).
             let info = HitInfo { blast: Some(id), ..blast_hit_info(cause, expl_ref, f64::from(raw)) };
@@ -9280,7 +9340,8 @@ fn fly(
             let items: Vec<FormId> = x.enchantment.into_iter().collect();
             // Its limb damage, on the torso and legs (crippled-limbs.md §5): from the damage
             // after armour; `Game::blast_limbs` applies the difficulty, as `hit` does to Health.
-            let limbs = blast_limb_hits(c, &parts, target, dealt, cause.and_then(|k| c.forms.weapons.get(&k.weapon)));
+            let mut limbs = blast_limb_hits(c, &parts, target, dealt, cause.and_then(|k| c.forms.weapons.get(&k.weapon)));
+            events.blast_limbs(script.as_deref_mut(), &mut sim, &mut limbs);
             let mut reflected = Vec::new();
             stats.relay_push = Some((at, b.push));
             let (r, hit) = hit_actor_inner(script.as_deref_mut(), &mut sim, target, dealt, info, &mut stats, &mut feedback, hud.as_deref_mut(), &items, false, None, &limbs, cause.is_some_and(|c| c.vats), true, Some(&mut reflected)).unzip();
@@ -9290,7 +9351,7 @@ fn fly(
             }
             let mut hit = hit.flatten();
             if hit_deals_damage(r.as_ref(), dealt) {
-                wear_armor(c, script.as_deref_mut(), &mut sim, &mut stats, target, Zone::All, dealt);
+                wear_armor(c, script.as_deref_mut(), &mut sim, &mut stats, target, Zone::All, dealt, armour_wear);
             }
             // A blast that kills (or hits a corpse) may dismember the part facing it, by
             // its weapon's On Hit (dismemberment.md §4, §7): most grenades and every mine are
@@ -9656,8 +9717,6 @@ fn fly(
         let (dt_v, dr) = target_armor_for_zone(c, script.as_deref_mut(), &mut sim, target, Some(Zone::of(bp.as_ref())));
         let resist = target_resist(script.as_deref_mut(), &mut sim, target, &w);
         let nerve = companion_nerve(script.as_deref_mut(), &mut sim, target);
-        let d = damage::hit(&c.rules, &c.tuning, &h, &a, &Target { dt: dt_v, dr, resist, nerve, ..Target::default() }, &ap, &tp, roll);
-        log_hit_perks(shooter, Some(target), &ap, &tp, &d);
         // The ammo's Fatigue Mod (AMEF type 5: the bean bag's 250) takes that much fatigue,
         // once a hit [documented: GECK wiki GetAmmoEffectTraitNumeric effect types;
         // hypothesis: from 0, once a hit; logic-fields.md §3]. Computed before `HitInfo` so
@@ -9665,7 +9724,26 @@ fn fly(
         let fatigue = damage::apply_effects(0.0, &ammo_effects, "Fatigue Mod").max(0.0);
         // [design] Missing body part data keeps the whole-capsule fallback (location 0).
         let location = bp.as_ref().map_or(0, BodyPart::location);
-        let limb = limb_hit(bp.as_ref(), &d, &w);
+        let about = one111_damage::About {
+            source: Some(shooter),
+            target,
+            weapon: Some(id),
+            projectile: p.rref,
+            location,
+            fatigue,
+            vats: p.by.vats,
+            explosion: false,
+            sneak_attack: a.sneaking,
+            blocking: c.guarding.contains_key(&target),
+        };
+        let mut events = one111_damage::Events::of(script.as_deref(), about);
+        let mut d = damage::hit_with_steps(&c.rules, &c.tuning, &h, &a, &Target { dt: dt_v, dr, resist, nerve, ..Target::default() }, &ap, &tp, roll, &mut events.steps(script.as_deref_mut(), &mut sim));
+        let armour_wear;
+        (d.dealt, armour_wear) = events.dealt(script.as_deref_mut(), &mut sim, d.dealt, || condition::armor_wear(&c.rules, d.through_armour(), dt_v));
+        log_hit_perks(shooter, Some(target), &ap, &tp, &d);
+        let mut limb = limb_hit(bp.as_ref(), &d, &w);
+        events.limb(script.as_deref_mut(), &mut sim, &mut limb, w.limb_dmg_mult);
+        let fatigue = events.fatigue(fatigue);
         let info = HitInfo {
             attacker: Some(shooter),
             weapon: Some(id),
@@ -9749,7 +9827,7 @@ fn fly(
             }
         }
         if deals {
-            wear_armor(c, script.as_deref_mut(), &mut sim, &mut stats, target, Zone::of(bp.as_ref()), d.through_armour());
+            wear_armor(c, script.as_deref_mut(), &mut sim, &mut stats, target, Zone::of(bp.as_ref()), d.through_armour(), armour_wear);
         }
         match r {
             Some(r) => info!(
@@ -12007,9 +12085,9 @@ mod tests {
                 }
             );
             assert_eq!(
-                critical_hit_note("Easy Pete", Some("torso")),
+                critical_hit_note("Idle Walt", Some("torso")),
                 fnv_game::trace::EventKind::NoteShown {
-                    text: "Critical hit on Easy Pete's torso".into(),
+                    text: "Critical hit on Idle Walt's torso".into(),
                     icon: None,
                     seconds: CRIT_NOTE_SECONDS,
                 }

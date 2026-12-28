@@ -20,20 +20,23 @@
 //!   laid over the fight's pose (`locomotion::drive`); the stempak clip's own arm
 //!   priority (30) [observed] lost to the run. The syringe (ANIO `AnimStempax`,
 //!   `stempax.nif`) is drawn by `anim_objects.rs` for the stempak idle.
-//! - **The injection**: at [`INJECT_SHARE`] of the clip [hypothesis: neither clip has a
-//!   text key for it, only `start` and `end`, observed], the rules take one stimpak and
-//!   use it. Stopped before that (killed, knocked out, another idle asked for), nothing
-//!   is used. The combat AI holds its fire for as long as the idle plays.
+//! - **The heal**: when the idle ends, its fades included, the rules take one stimpak and
+//!   use it, all at once; the idle lasts as every idle record's does, 5.4 s for the stempak
+//!   clip [observed: p117c_npc_stimpak_10179, 5.41 to 5.42 s in four trials; idles.md §3].
+//!   Cut short before its clip was over (killed, knocked out, another idle asked for),
+//!   nothing is used [design: not tried]. One that something else takes over while it only
+//!   fades out ends there, and heals [design]. The combat AI holds its fire until the idle
+//!   ends [observed: as above, no new attack before it].
 //!
 //! Log: `npc stimpak: <name> <ref> uses <item> (health <h>/<max>): <idle>` when it starts,
-//! `… injects <item>: health <before> -> <after>, moving at <speed> units/s` and `… stopped before the injection`;
+//! `… injects <item>: health <before> -> <after>, moving at <speed> units/s` and `… stopped before its idle was over`;
 //! at the end `npc stimpaks summary: …`.
 //!
 //! Not done: the two-handed heavy idle draws no syringe (no ANIO names it), the clips'
 //! visibility track of the syringe is not played (it shows for the whole idle), NPCs
 //! not drawn do not heal.
 
-use crate::idles::ActorIdle;
+use crate::idles::{ActorIdle, IdleSlot};
 use crate::limbs::ActorRig;
 use crate::locomotion::{Flinch, Locomotion};
 use crate::npc_combat::Fighters;
@@ -44,9 +47,6 @@ use nvf_assets::anim_play::BoundClip;
 use nvf_play::script::{with_world, ScriptState};
 use nvf_play::sim::SimState;
 use std::collections::{HashMap, HashSet};
-
-/// The share of the clip at which the stimpak takes effect [hypothesis: module notes].
-pub const INJECT_SHARE: f32 = 0.5;
 
 /// The track priority of the clip's upper body (module notes) [design].
 pub const UPPER_PRIORITY: i32 = 57;
@@ -76,6 +76,16 @@ fn keep_upper<T>(tracks: &mut Vec<(usize, T, i32)>, names: &[Option<String>]) {
     for t in tracks.iter_mut() {
         t.2 = t.2.max(UPPER_PRIORITY);
     }
+}
+
+/// Whether the clip of a stimpak's idle is still to come or under way (not fading out).
+pub(crate) fn clip_under_way<C>(slot: &IdleSlot<C>) -> bool {
+    slot.playing().is_some_and(|p| p.source == IdleSource::Stimpak)
+}
+
+/// Whether the stimpak idle `idle` lasts, its fade-out included.
+fn lasts<C>(slot: &IdleSlot<C>, idle: u32) -> bool {
+    slot.lasting().is_some_and(|p| p.source == IdleSource::Stimpak && p.idle == idle)
 }
 
 /// A stimpak being used, as this module follows it.
@@ -141,37 +151,27 @@ fn drive(
             let a = FormId(me);
             let shown = idle.and_then(|i| i.0.cur.as_ref());
             if let Some(u) = st.using.get_mut(&me) {
-                let ours = shown.filter(|p| p.source == IdleSource::Stimpak && p.idle == u.idle && p.group.is_none());
-                let name = g.data.name(a);
-                match ours {
-                    Some(p) => {
-                        u.seen = true;
-                        let due = p.play.time() >= p.play.keys.length * INJECT_SHARE;
-                        if due && g.npc_stimpaks.using.get(&a).is_some_and(|x| !x.injected) {
-                            match g.inject_stimpak(a) {
-                                Some((before, after)) => {
-                                    st.injected += 1;
-                                    st.healed += after - before;
-                                    let speed = lo.map_or(0.0, |l| l.velocity[0].hypot(l.velocity[1]));
-                                    info!("npc stimpak: {name} {me:08X} injects {}: health {before:.0} -> {after:.0}, moving at {speed:.0} units/s", g.data.name(u.item));
-                                }
-                                None => info!("npc stimpak: {name} {me:08X} no longer carries {} or cannot use it", g.data.name(u.item)),
-                            }
+                if idle.is_some_and(|i| lasts(&i.0, u.idle)) {
+                    u.seen = true;
+                } else if u.seen || u.waited >= START_FRAMES {
+                    let (name, item) = (g.data.name(a), g.data.name(u.item));
+                    let played = g.npc_stimpaks.using.get(&a).is_some_and(|x| x.played);
+                    match g.finish_stimpak(a) {
+                        Some((before, after)) => {
+                            st.injected += 1;
+                            st.healed += after - before;
+                            let speed = lo.map_or(0.0, |l| l.velocity[0].hypot(l.velocity[1]));
+                            info!("npc stimpak: {name} {me:08X} injects {item}: health {before:.0} -> {after:.0}, moving at {speed:.0} units/s");
                         }
-                        if p.play.ended() {
-                            g.end_stimpak(a);
-                            st.using.remove(&me);
-                        }
-                    }
-                    None if u.seen || u.waited >= START_FRAMES => {
-                        if g.npc_stimpaks.using.get(&a).is_some_and(|x| !x.injected) {
+                        None if played => info!("npc stimpak: {name} {me:08X} no longer carries {item} or cannot use it"),
+                        None => {
                             st.stopped += 1;
-                            info!("npc stimpak: {name} {me:08X} stopped before the injection: {} not used", g.data.name(u.item));
+                            info!("npc stimpak: {name} {me:08X} stopped before its idle was over: {item} not used");
                         }
-                        g.end_stimpak(a);
-                        st.using.remove(&me);
                     }
-                    None => u.waited += 1,
+                    st.using.remove(&me);
+                } else {
+                    u.waited += 1;
                 }
                 continue;
             }
@@ -193,12 +193,54 @@ fn report(mut exit: MessageReader<AppExit>, st: Res<NpcStimpaks>) {
     if exit.read().next().is_none() {
         return;
     }
-    info!("npc stimpaks summary: {} stimpak idles started, {} injected ({:.0} health restored), {} stopped before the injection", st.started, st.injected, st.healed, st.stopped);
+    info!("npc stimpaks summary: {} stimpak idles started, {} injected ({:.0} health restored), {} stopped before their end", st.started, st.injected, st.healed, st.stopped);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fnv_actor::idle_play::{IdleKeys, IdlePlay};
+
+    /// A stimpak's idle as `idles.rs` starts it: a 5 s clip with no fade keys.
+    fn started() -> IdleSlot<u8> {
+        let keys = IdleKeys::of_record(0.0, 5.0, &[(0.0, "start".into()), (5.0, "end".into())]);
+        let mut slot = IdleSlot::default();
+        slot.start(7, IdleSource::Stimpak, None, 1, IdlePlay::new(keys, Some(1)).after_fade_in(keys.blend_out));
+        slot
+    }
+
+    /// Advance by 60ths of a second until `done`; the seconds it took.
+    fn until(slot: &mut IdleSlot<u8>, done: impl Fn(&IdleSlot<u8>) -> bool) -> f32 {
+        for n in 0..1000 {
+            if done(slot) {
+                return n as f32 / 60.0;
+            }
+            slot.advance(1.0 / 60.0);
+        }
+        panic!("it never ends");
+    }
+
+    #[test]
+    fn the_stempak_idle_lasts_its_clip_and_both_fades() {
+        // Measured 5.41 to 5.42 s, samples up to 0.08 s apart (#10288).
+        let clip = until(&mut started(), |s| !clip_under_way(s));
+        assert!((clip - 5.2).abs() < 0.04, "{clip}");
+        let whole = until(&mut started(), |s| !lasts(s, 7));
+        assert!((whole - 5.4).abs() < 0.05, "{whole}");
+    }
+
+    #[test]
+    fn a_stimpak_idle_stopped_or_replaced_lasts_no_longer() {
+        let mut s = started();
+        s.advance(1.0);
+        assert!(lasts(&s, 7) && !lasts(&s, 8));
+        s.cur.as_mut().unwrap().play.stop();
+        assert!(!lasts(&s, 7));
+        let mut s = started();
+        s.advance(1.0);
+        s.start(8, IdleSource::Script, None, 2, IdlePlay::new(IdleKeys { length: 1.0, loop_range: None, blend_in: 0.2, blend_out: 0.2 }, Some(1)));
+        assert!(!lasts(&s, 7) && !clip_under_way(&s));
+    }
 
     #[test]
     fn the_upper_body_keeps_spine_arms_and_head_above_the_run() {

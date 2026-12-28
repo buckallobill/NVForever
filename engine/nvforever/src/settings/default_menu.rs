@@ -105,7 +105,7 @@ fn player_app() -> App {
     app.insert_resource(body);
     app.insert_resource(args);
     // The rows other plugins of the game register.
-    app.add_plugins((crate::hdr::HdrPlugin, crate::tone_presets::TonePresetsPlugin, nvf_play::PlayPlugin(stub_data())));
+    app.add_plugins((crate::hdr::HdrPlugin, crate::tone_presets::TonePresetsPlugin, nvf_play::PlayPlugin(stub_data()), nvf_coop_voice::CoopVoicePlugin));
     nvf_play::split_screen::register_layout(&mut app, "Display");
     crate::coop::net_settings::register(&mut app);
     register(&mut app);

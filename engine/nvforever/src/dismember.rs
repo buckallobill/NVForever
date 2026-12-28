@@ -612,6 +612,8 @@ fn apply_skins(
     mut late: Option<ResMut<crate::world::LateMeshes>>,
     mut events: MessageReader<Dismembered>,
     worn: Query<Worn>,
+    parents: Query<&ChildOf>,
+    visibility: Query<&Visibility>,
 ) {
     let Some(game) = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game) else { return };
     gore.cuts.retain(|_, c| {
@@ -721,9 +723,13 @@ fn apply_skins(
             }
             let binds = was_cut.map_or_else(|| skin.as_ref().map(|s| s.inverse_bindposes.clone()), |w| w.binds.clone());
             // How the shape is worn, to fall so: beneath a fade, a cloak or an effect's copy.
-            let look = worn.get(e).ok().and_then(|(material, over, fading, holed, projected, no_shadow, vis)| {
+            let look = worn.get(e).ok().and_then(|(material, over, fading, holed, projected, no_shadow)| {
+                // Detached meshes no longer inherit the live model's hidden ancestors.
+                if std::iter::once(e).chain(parents.iter_ancestors(e)).any(|node| matches!(visibility.get(node), Ok(Visibility::Hidden))) {
+                    return None;
+                }
                 let material = nvf_play::fade::persistent_material(&material?.0, over, fading, holed, projected).clone();
-                (vis != Some(&Visibility::Hidden)).then_some((material, no_shadow))
+                Some((material, no_shadow))
             });
             let node_of = |b: &String| node(rig, b);
             if let Some((mut groups, side, fallback, above, dropped)) = sever_groups(rig, shape, &sides, &exploded, &severed, unseen).filter(|_| !torso_gone) {
@@ -851,7 +857,7 @@ fn apply_skins(
 }
 
 /// How a shape is drawn: its material and what may lie over it
-/// (`nvf_play::fade::persistent_material`), whether it casts no shadow, and is hidden.
+/// (`nvf_play::fade::persistent_material`), and whether it casts no shadow.
 type Worn = (
     Option<&'static MeshMaterial3d<NifMaterial>>,
     Option<&'static MaterialOverride>,
@@ -859,7 +865,6 @@ type Worn = (
     Option<&'static HoledCopy>,
     Option<&'static ProjectedCopy>,
     Has<NotShadowCaster>,
-    Option<&'static Visibility>,
 );
 
 /// A shape of a severed part, to fall with it ([`drop_part`]).
@@ -2159,6 +2164,21 @@ mod tests {
         assert!(sever_groups(rig, shape, &sides, &BTreeSet::new(), &severed, false).is_none(), "with a ragdoll each bone carries its own");
         let (groups, ..) = sever_groups(rig, shape, &sides, &BTreeSet::new(), &severed, true).unwrap();
         assert_eq!(groups.iter().map(|g| g.1.len() / 3).collect::<Vec<_>>(), [1, 2, 1], "the stump's cap; the head and its section cap; the other part");
+    }
+
+    #[test]
+    fn a_severed_part_excludes_a_skin_below_a_hidden_wrapper() {
+        let (mut app, actor, shapes) = beheadable();
+        let wrapper = app.world_mut().spawn((Visibility::Hidden, nvf_assets::NifHidden)).id();
+        let inner = app.world_mut().spawn((Visibility::Inherited, ChildOf(wrapper))).id();
+        app.world_mut().entity_mut(shapes[1]).insert((Visibility::Inherited, ChildOf(inner)));
+        drawn(&mut app, shapes);
+        app.world_mut().get_mut::<Corpse>(actor).unwrap().give_up();
+        app.update();
+        let world = app.world_mut();
+        let holder = world.resource::<Gore>().parts[&(CHET, 1)].1;
+        let count = world.query_filtered::<&ChildOf, With<SkinnedMesh>>().iter(world).filter(|p| p.parent() == holder).count();
+        assert_eq!(count, 3, "only the three uncovered skins fall");
     }
 
     /// The head falls from where it was, as one box around it, in the corpse's name; it comes to

@@ -13,13 +13,19 @@
 # report's per_plugin list before raising anything). A change to the mod list itself
 # changes these too: write the new summary here.
 
+# 934 -> 906 picked, 906 from source (28 fewer units, #10269), measured 2026-12-28. The list is as it
+# was: a fnvtool of 2026-11-30 still picks 934 of it. A unit is picked when its compiled bytes
+# hold a call the function table lacks or cannot read; the table now has the layout of many
+# more extender calls, so these units run from their own bytes. In every plugin that lost
+# units at least as many became readable. The 5 whose plugin lost just what became readable
+# recompile to the text of their bytes (fnvtool script compile --unit).
 [summary]
-units_picked = 934
-units_from_source = 934
+units_picked = 906
+units_from_source = 906
 units_kept_bytes = 0
 # Functions the scripts call that NVForever has no entry for (their calls do nothing).
 # 12 -> 7 after merging the base with #2297 and #2320 and this branch's PC1st alias; the 7
 # left: ySIGetTagTrait, dATan2, GetVATSLeftAreaFree, GetVATSRightAreaFree (no installed
 # plugin registers them on Blue Moon either), Fists (a form, no command),
 # EnableImprovedRecipeMenu and InitRockItLauncher (JIP commands not catalogued yet).
-"unknown_functions.#" = 7
+"unknown_functions.#" = 0

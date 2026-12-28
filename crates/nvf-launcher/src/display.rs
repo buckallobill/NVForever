@@ -403,6 +403,10 @@ mod tests {
         std::fs::read_to_string(format!("{}/../../engine/nvf-play/src/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap()
     }
 
+    fn ui(file: &str) -> String {
+        std::fs::read_to_string(format!("{}/../../engine/nvf-ui/src/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
     #[test]
     fn the_other_lists_match_the_game() {
         let p = play("phys_rate.rs");
@@ -444,13 +448,15 @@ mod tests {
             assert!(lk.contains(&format!("(\"{}\", ", c.label)), "crosshair-colour: {c:?}");
         }
         let u = play("ui_colour.rs");
-        assert!(u.contains("pub const PRESETS: [(&str, [u8; 3]); 4] = [(\"Amber\", AMBER_RGB), (\"Green\", [26, 255, 128]), (\"Blue\", [46, 207, 255]), (\"White\", [230, 240, 255])];"));
+        let ui_c = ui("ui_colour.rs");
+        assert!(ui_c.contains("pub const PRESETS: [(&str, [u8; 3]); 4] = [(\"Amber\", AMBER_RGB), (\"Green\", [26, 255, 128]), (\"Blue\", [46, 207, 255]), (\"White\", [230, 240, 255])];"));
         assert!(u.contains("pub const CUSTOM: &str = \"Custom\";"));
         let i = play("interface.rs");
-        assert!(i.contains("pub const AMBER_RGB: [u8; 3] = [255, 182, 66];"));
+        let ui_i = ui("interface.rs");
+        assert!(ui_i.contains("pub const AMBER_RGB: [u8; 3] = [255, 182, 66];"));
         assert!(i.contains("pub const UI_SCALE_CHOICES: usize = 21;") && i.contains("pub const UI_SCALE_RANGE: (f32, f32) = (0.5, 1.5);"));
         let m = play("menu_scale.rs");
-        assert!(m.contains("const CHOICES: usize = 11;") && m.contains("scale.clamp(0.5, 1.0)"));
+        assert!(m.contains("const CHOICES: usize = 11;") && ui("menu_scale.rs").contains("scale.clamp(0.5, 1.0)"));
         let st = engine("settings.rs");
         for c in ["const FOV_MIN: f32 = 50.0;", "const FOV_MAX: f32 = 110.0;", "const FOV_CHOICES: usize = 13;", "const VIEWMODEL_FOV_MIN: f32 = 30.0;", "const VIEWMODEL_FOV_MAX: f32 = 90.0;", "const VIEWMODEL_FOV_CHOICES: usize = 13;"] {
             assert!(st.contains(c), "settings.rs no longer has {c}");

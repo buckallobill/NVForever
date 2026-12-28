@@ -206,6 +206,11 @@ pub trait EffectCtx {
         None
     }
     fn destination(&self, cell: Option<FormId>) -> Destination;
+    /// Whether `actor` is in the player's place (the interior, or outside in the
+    /// worldspace), which `going` becomes for one this batch moves the player to.
+    fn with_player(&self, _actor: FormId, _going: Option<Destination>) -> bool {
+        true
+    }
     /// The effects of an activation's outcome (`activate::outcome::effects`).
     fn activation_effects(&self, a: &Activation, target: FormId) -> Vec<Effect>;
     /// Whether the reference's base is a piece of furniture.
@@ -345,6 +350,18 @@ pub fn effects_with_corner_clear(events: &[Event], skip: &BTreeSet<usize>, clear
             _ => None,
         })
         .collect();
+    // Where this batch leaves the player, when it moves them: a script's MoveTo, or a door
+    // they went through (by hand too, whose effects are the caller's).
+    let going = || {
+        events.iter().rev().find_map(|e| match &e.kind {
+            EventKind::Moved { reference, cell, .. } if *reference == player => Some(ctx.destination(*cell)),
+            EventKind::Activated { by, outcome: Some(o), .. } if *by == player => match activation_from_json(o)?.outcome {
+                Outcome::Teleported { cell, .. } => Some(ctx.destination(cell)),
+                _ => None,
+            },
+            _ => None,
+        })
+    };
     let mut caps_sound = false;
     let mut announced = BTreeSet::new();
     let changed = |out: &mut Vec<ScriptEffect>, r: FormId| {
@@ -436,6 +453,9 @@ pub fn effects_with_corner_clear(events: &[Event], skip: &BTreeSet<usize>, clear
             // unconscious one: "<Name> is unconscious." (docs/spec-notes/unconscious.md
             // §4); a fatigue knockout shows nothing [owner request 2026-10-17].
             // The player's tweak keeps this line off [design: docs/design/tweaks.md].
+            // Not for one the player is not with: a script that downs the actors of a place as
+            // the player leaves it [design, #10302].
+            EventKind::KnockedOut { actor, cause: "essential" } if !ctx.with_player(*actor, going()) => {}
             EventKind::KnockedOut { cause: "essential", .. } | EventKind::TalkedToUnconscious { .. } if ctx.tweaks().is_some_and(|t| t.no_unconscious_message) => {}
             EventKind::KnockedOut { actor, cause: "essential" } | EventKind::TalkedToUnconscious { actor } => push_notify(&mut out, i, Note { text: unconscious_line(ctx, *actor), source: Note::setting_source(UNCONSCIOUS_SETTING), ..Note::default() }),
             EventKind::MessageShown { message, text, buttons, hidden } => {
@@ -692,6 +712,13 @@ impl TriggerShape {
                 d2 <= reach * reach
             }
             TriggerKind::Box { half_extents: h } => {
+                // A capsule whose axis AABB, widened by its radius, misses the box's
+                // cannot touch it: skip the search below for the far-away pairs that are
+                // most of the work (the same answer: no point of the axis is then within
+                // `r` of the box).
+                if (0..3).any(|i| a[i].min(b[i]) - r > h[i] || a[i].max(b[i]) + r < -h[i]) {
+                    return false;
+                }
                 // The distance from a point of the axis to the box is convex along the
                 // axis: a golden-section search finds its minimum.
                 let dist2 = |t: f32| -> f32 {
@@ -1000,6 +1027,8 @@ mod tests {
     const WORLD: u32 = 0xDA726;
     const EXTERIOR: u32 = 0x200;
     const TERMINAL: FormId = FormId(0x14B0A7);
+    const GUARD: FormId = FormId(0x600);
+    const SLEEPER: FormId = FormId(0x601);
 
     struct Fake;
 
@@ -1063,6 +1092,13 @@ mod tests {
         fn is_terminal(&self, r: FormId) -> bool {
             r == TERMINAL
         }
+        /// The guard is outside with the player; the sleeper is in the interior.
+        fn with_player(&self, actor: FormId, going: Option<Destination>) -> bool {
+            match going.unwrap_or(Destination::Exterior { world: WORLD }) {
+                Destination::Interior(c) => c == INTERIOR && actor == SLEEPER,
+                _ => actor == GUARD,
+            }
+        }
     }
 
     fn ev(kind: EventKind) -> Event {
@@ -1072,6 +1108,38 @@ mod tests {
     fn run(events: Vec<EventKind>) -> Vec<ScriptEffect> {
         let events: Vec<Event> = events.into_iter().map(ev).collect();
         effects(&events, &BTreeSet::new(), &Fake)
+    }
+
+    /// #10302: a script downed the essential actors of the place the player was leaving, and
+    /// the line was shown for each.
+    #[test]
+    fn an_essential_knockout_is_said_only_where_the_player_is() {
+        let out = |actor| EventKind::KnockedOut { actor, cause: "essential" };
+        let said = |events: Vec<EventKind>| -> Vec<String> {
+            let line = |e| if let ScriptEffect::Notify(n) = e { Some(n.text) } else { None };
+            run(events).into_iter().filter_map(line).collect()
+        };
+        let line = |actor: FormId| format!("form {:X} is unconscious.", actor.0);
+        assert_eq!(said(vec![out(GUARD), out(SLEEPER)]), [line(GUARD)]);
+        // The script moves the player inside, before or after the knockouts.
+        let moved = || EventKind::Moved { reference: FormId::PLAYER_REF, cell: Some(FormId(INTERIOR)), pos: [0.0; 3] };
+        assert_eq!(said(vec![out(GUARD), moved()]), Vec::<String>::new());
+        assert_eq!(said(vec![moved(), out(GUARD), out(SLEEPER)]), [line(SLEEPER)]);
+        // So does a door the player uses.
+        let door = Activation { outcome: Outcome::Teleported { to_door: DOOR, cell: Some(FormId(INTERIOR)), pos: [0.0; 3], rot: [0.0; 3] }, unlocked_with: None, script: None };
+        let used = EventKind::Activated { reference: DOOR, by: FormId::PLAYER_REF, outcome: Some(serde_json::to_value(&door).unwrap()) };
+        assert_eq!(said(vec![out(GUARD), used]), Vec::<String>::new());
+        // Trying to talk to one is by hand, and always answered.
+        assert_eq!(said(vec![EventKind::TalkedToUnconscious { actor: SLEEPER }]), [line(SLEEPER)]);
+    }
+
+    /// The player's place after a move, by its destination.
+    #[test]
+    fn a_destination_is_the_players_place_from_then_on() {
+        let here = crate::Location { world: WORLD, interior: Some(INTERIOR) };
+        assert_eq!(Destination::Interior(0x9).from_here(here), crate::Location { world: WORLD, interior: Some(0x9) });
+        assert_eq!(Destination::Exterior { world: 0x3C }.from_here(here), crate::Location { world: 0x3C, interior: None });
+        assert_eq!(Destination::Unknown.from_here(here), here);
     }
 
     #[test]
@@ -1498,6 +1566,81 @@ mod tests {
         assert_eq!(ch.entered, vec![(FormId(2), FormId(7))]);
         assert_eq!(ch.inside, vec![(FormId(1), FormId(8)), (FormId(2), FormId(7))]);
         assert_eq!(ch.left, vec![(FormId(1), FormId(7))]);
+    }
+
+    /// The box contact test before the capsule-AABB early-out in [`TriggerShape::touches`]:
+    /// the golden-section search over the capsule's axis.
+    fn box_touches_before_aabb(t: &TriggerShape, c: &Capsule) -> bool {
+        let TriggerKind::Box { half_extents: h } = t.kind else { return t.touches(c) };
+        let (a, b) = c.axis();
+        let (a, b) = (t.local(a), t.local(b));
+        let r = c.radius.max(0.0) / t.scale_or_one();
+        let at = |u: f32| [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u];
+        let dist2 = |u: f32| -> f32 {
+            let p = at(u);
+            (0..3).map(|i| (p[i].abs() - h[i]).max(0.0)).map(|v| v * v).sum()
+        };
+        let (mut lo, mut hi) = (0.0f32, 1.0f32);
+        const G: f32 = 0.618_034;
+        let (mut x1, mut x2) = (hi - G * (hi - lo), lo + G * (hi - lo));
+        let (mut f1, mut f2) = (dist2(x1), dist2(x2));
+        for _ in 0..40 {
+            if f1 <= f2 {
+                hi = x2;
+                (x2, f2) = (x1, f1);
+                x1 = hi - G * (hi - lo);
+                f1 = dist2(x1);
+            } else {
+                lo = x1;
+                (x1, f1) = (x2, f2);
+                x2 = lo + G * (hi - lo);
+                f2 = dist2(x2);
+            }
+        }
+        let best = [dist2(0.0), dist2(1.0), f1, f2].into_iter().fold(f32::INFINITY, f32::min);
+        best <= r * r + 1e-4
+    }
+
+    #[test]
+    fn box_touches_aabb_early_out_agrees_with_the_axis_search() {
+        let shapes = [
+            TriggerShape {
+                pos: [10.0, -5.0, 20.0],
+                rot: ref_rotation([0.0; 3]),
+                scale: 1.0,
+                kind: TriggerKind::Box { half_extents: [216.0, 92.8, 100.0] },
+            },
+            TriggerShape {
+                pos: [10.0, -5.0, 20.0],
+                rot: ref_rotation([0.3, 0.7, 1.1]),
+                scale: 1.75,
+                kind: TriggerKind::Box { half_extents: [12.0, 40.0, 7.0] },
+            },
+            TriggerShape {
+                pos: [0.0; 3],
+                rot: ref_rotation([0.0, 0.0, std::f32::consts::FRAC_PI_2]),
+                scale: 2.0,
+                kind: TriggerKind::Box { half_extents: [5.0, 30.0, 8.0] },
+            },
+        ];
+        let mut checked = 0;
+        for t in &shapes {
+            for &x in &[-260.0f32, -120.0, -20.0, 0.0, 15.0, 60.0, 130.0, 260.0] {
+                for &y in &[-160.0f32, -100.0, -8.0, 0.0, 25.0, 100.0, 160.0] {
+                    for &z in &[-80.0f32, 0.0, 45.0, 140.0] {
+                        for &(radius, height) in &[(22.0f32, 128.0f32), (0.0, 0.0), (5.0, 10.0)] {
+                            let cap = Capsule { feet: [t.pos[0] + x, t.pos[1] + y, t.pos[2] + z], radius, height };
+                            assert_eq!(t.touches(&cap), box_touches_before_aabb(t, &cap), "{t:?} {cap:?}");
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 3 * 8 * 7 * 4 * 3);
+        // Clearly outside the box's capsule AABB: the early-out takes this path.
+        let far = Capsule { feet: [400.0, 400.0, 400.0], radius: 22.0, height: 128.0 };
+        assert!(!shapes[0].touches(&far));
     }
 
     #[test]

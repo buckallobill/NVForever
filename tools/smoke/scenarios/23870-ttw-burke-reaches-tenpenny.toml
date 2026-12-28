@@ -1,0 +1,18 @@
+[[scenario]]
+name = "ttw-burke-reaches-tenpenny"
+source = "issue #10201 (TTW report, 0.10.2), docs/spec-notes/packages.md §8.1: Mister Burke (MisterBurkeRef 0x0A014F77) gets from Megaton to his package's place in Tenpenny Tower while the player is elsewhere. The one closed door on his way, 0x0A067930 in Tenpenny03, opens in place; he has no key and does not own it"
+note = "Needs Tale of Two Wastelands' masters in the Data folder (skipped otherwise). The player stands in the open Wasteland, far from both places. At 8 s, after his first update has found him at work in Megaton, the console gives MS11's BlowUp the value the rigged charge gives it, which MS11MisterBurkeTravelTenpenny (0x0A014F8D) asks for; MS11Fin (0x0A03DA2A) is stopped first: its script would move him to the tower as soon as he is out of Megaton, and he is to walk the whole way. Twelve hours of the Wait menu are his walk. The rest of the quest is left out: past stage 40 other packages keep him there. Before: 'cannot reach the place of MS11MisterBurkeTravelTenpenny … the way is closed by door 0x0A067930'"
+areas = ["ai", "packages", "quests", "nav"]
+paths = ["crates/fnv-ai/src/process.rs", "crates/fnv-ai/src/carry.rs", "crates/fnv-ai/tests/carry/unseen_doors.rs"]
+data_files = ["Fallout3.esm", "BrokenSteel.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_CONSOLE = "8:stopquest MS11Fin;set MS11.BlowUp to 3;MisterBurkeRef.evp;8.4:close;55:MisterBurkeRef.getdistance 0A01E95D;55.5:close", NVF_PLAY_TEST_WAIT = "20:open,21:hours=12,22:accept" }
+args = ["--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--world", "Wasteland", "--pos", "54000,-65000,11000", "--hour", "8", "--play", "--no-voice", "--no-messages", "--npc-packages", "MisterBurkeRef"]
+run_seconds = 60
+timeout = 900
+expect = [
+  { re = 'MisterBurkeRef: package MS11MisterBurkeTravelTenpenny', label = "Burke takes up the walk to Tenpenny Tower" },
+  { re = 'console: GetDistance on MisterBurkeRef >> (?P<n>[\d.]+)', range = [0, 64], label = "and stands at its place (xMS11BurkeStandHere) after the twelve hours" },
+]
+forbid = [
+  { re = 'MisterBurkeRef: cannot reach the place of MS11MisterBurkeTravelTenpenny', label = "the locked door closes his way" },
+]

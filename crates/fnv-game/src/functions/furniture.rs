@@ -213,6 +213,15 @@ mod tests {
     use crate::functions::ai_state::package_procedure;
     use crate::package::PackageType;
 
+    /// A Use Item At on its seat is under way (28), a Travel there done (17); with nothing
+    /// to use, standing, it is done too [observed: packages.md §4].
+    #[test]
+    fn a_use_item_at_on_its_seat_is_not_done() {
+        assert_eq!(package_procedure(PackageType::UseItemAt, None, Some((SEATED, false)), true), 28);
+        assert_eq!(package_procedure(PackageType::Travel, None, Some((SEATED, false)), true), 17);
+        assert_eq!(package_procedure(PackageType::UseItemAt, None, None, true), 17);
+    }
+
     /// A work spot's user reads 4 while on it, and so procedure 21 (GET_UP) under its
     /// package, as Gomorrah's bartenders did [observed: npc-behaviour-compare.md §15.8,
     /// #5550]; getting on, getting off and seats read their own state.

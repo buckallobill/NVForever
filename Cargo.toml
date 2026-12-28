@@ -15,7 +15,9 @@ repository = "https://github.com/LootJunkieAzza/NVForever"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+# float_roundtrip: a save (fnv-save writes JSON) loads the very numbers it wrote; without it a
+# long one can come back a unit in the last place off, script timers among them (#9815).
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 thiserror = "2"
 wasmtime = { version = "=51.0.2", default-features = false, features = ["anyhow", "std", "runtime", "cranelift", "component-model", "gc-drc", "backtrace", "demangle"] }
 wasmtime-wasi = { version = "=51.0.2", default-features = false, features = ["p2"] }

@@ -1,0 +1,14 @@
+[[scenario]]
+name = "boxcars-vilified-man"
+kind = "tool"
+source = "#10154: Boxcars in Nipton greets a man the Powder Gangers vilify with 0x0015B7C7, the first time they talk; a game that gives him 0x0013AC19 has lost the reputation level or spent the line early"
+note = "a headless new game with 30 infamy with the Powder Gangers talks to vNiptonBoxcarsREF at once"
+areas = ["dialogue"]
+paths = ["crates/fnv-game/src/dialogue.rs", "crates/fnv-game/src/functions/reputation.rs"]
+commands = [
+  ["dialogue", "talk", "--schema", "schemas/fnv", "--actions", "tools/smoke/actions/boxcars-vilified-man.actions.json", "{data}", "FalloutNV.esm"],
+]
+expect = [
+  { json = "events.?kind=line_started.info", equals = "0x0015B7C7", count = 1, label = "his greeting" },
+  { json = "events.?kind=line_started.info", equals = "0x0013AC19", count = 0, label = "not his plain one" },
+]

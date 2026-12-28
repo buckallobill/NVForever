@@ -37,8 +37,10 @@ pub enum Request {
     RollCredits,
     /// StopVATSCam.
     StopVatsCamera,
-    /// SetCameraShake: multiplier, seconds.
-    CameraShake(f64, f64),
+    /// SetCameraShake (`hud` true) and SetCameraShakeNoHUDShudder (`hud` false): the
+    /// multiplier and the seconds. The engine's view shake takes them
+    /// (`Game::take_camera_shakes`, #10355).
+    CameraShake { multiplier: f64, seconds: f64, hud: bool },
     /// SetHUDShudderPower.
     HudShudder(f64),
 }

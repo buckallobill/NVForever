@@ -147,7 +147,29 @@ pub const AREA_REACH: f32 = 1024.0;
 /// Named area queries implemented by the source host (also reached by the
 /// console's existing unnumbered-function compiler fallback).
 pub fn handles_area_query(name: &str) -> bool {
-    name.eq_ignore_ascii_case("GetVATSLeftAreaFree") || name.eq_ignore_ascii_case("GetVATSRightAreaFree")
+    area_direction(name).is_some()
+}
+
+#[derive(Clone, Copy)]
+pub enum AreaDirection {
+    Left,
+    Right,
+    Front,
+    Back,
+}
+
+pub fn area_direction(name: &str) -> Option<AreaDirection> {
+    if name.eq_ignore_ascii_case("GetVATSLeftAreaFree") {
+        Some(AreaDirection::Left)
+    } else if name.eq_ignore_ascii_case("GetVATSRightAreaFree") {
+        Some(AreaDirection::Right)
+    } else if name.eq_ignore_ascii_case("GetVATSFrontAreaFree") {
+        Some(AreaDirection::Front)
+    } else if name.eq_ignore_ascii_case("GetVATSBackAreaFree") {
+        Some(AreaDirection::Back)
+    } else {
+        None
+    }
 }
 
 /// The VATS area condition functions, by condition index [documented: xEdit
@@ -179,9 +201,9 @@ pub fn area_value(g: &Game, f: u16) -> f64 {
     v as f64
 }
 
-/// Named source-query mapping for ordinary lateral clearance. This is independent
+/// Named source-query mapping for ordinary actor clearance. This is independent
 /// of the CPTH/kill-camera room above; see vats-script-clearance.md.
-pub fn script_area(g: &Game, subject: Option<FormId>, left: bool) -> f64 {
+pub fn script_area(g: &Game, subject: Option<FormId>, direction: AreaDirection) -> f64 {
     let Some(r) = subject else { return 0.0 };
     let Some(base) = crate::functions::base_of(g, r) else { return 0.0 };
     if g.template_source(base, r, |_| false).is_none() || crate::ray::lent().is_none() {
@@ -194,9 +216,14 @@ pub fn script_area(g: &Game, subject: Option<FormId>, left: bool) -> f64 {
         return 0.0;
     }
     let (sin, cos) = rot[2].sin_cos();
-    let sign = if left { -1.0 } else { 1.0 };
+    let (dx, dy) = match direction {
+        AreaDirection::Left => (-cos, sin),
+        AreaDirection::Right => (cos, -sin),
+        AreaDirection::Front => (sin, cos),
+        AreaDirection::Back => (-sin, -cos),
+    };
     let from = [pos[0], pos[1], pos[2] + crate::ray::ACTOR_RAY_EYE_HEIGHT];
-    let to = [from[0] + sign * cos * AREA_REACH, from[1] - sign * sin * AREA_REACH, from[2]];
+    let to = [from[0] + dx * AREA_REACH, from[1] + dy * AREA_REACH, from[2]];
     let distance = crate::ray::cast(from, to, crate::ray::CastKind::CameraClearance).unwrap_or(AREA_REACH);
     if distance.is_finite() && (0.0..=AREA_REACH).contains(&distance) {
         f64::from(distance)

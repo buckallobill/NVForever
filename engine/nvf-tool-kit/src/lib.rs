@@ -12,7 +12,7 @@
 //!   beside it un-vignetted. Both share the HUD colour at four brightnesses ([`Tone`]),
 //!   Roboto Condensed and the same focus/row model.
 //! - **The HUD colour, always** [design]: every colour is the live HUD colour
-//!   ([`nvf_play::interface::hud_rgb`]) at a brightness or under an alpha, or black; egui's
+//!   ([`nvf_ui::interface::hud_rgb`]) at a brightness or under an alpha, or black; egui's
 //!   own greys and blues are replaced ([`theme::style`]).
 //! - **One egui point is one interface unit** [design]: [`theme::keep`] sets egui's pixels
 //!   per point to the view's height over 960 times the menu scale, the scale Photo Mode

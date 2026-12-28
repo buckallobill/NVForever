@@ -678,7 +678,7 @@ mod tests {
         let bar = |l| (l, 0.5, "100%".to_string());
         let weapon = HubView {
             kind: "Weapons".into(),
-            name: "Sturdy Caravan Shotgun".into(),
+            name: "Sturdy Wayside Shotgun".into(),
             bars: vec![bar("DAM"), bar("DPS"), bar("WG"), bar("VAL"), bar("CND")],
             ammo: Some(("20ga".into(), "2 / 40".into())),
             ..default()
@@ -692,7 +692,7 @@ mod tests {
         };
         let long = HubView {
             kind: "Apparel".into(),
-            name: "Lucky Shades of the Very Long Mod Name Collection".into(),
+            name: "Smoky Shades of the Very Long Mod Name Collection".into(),
             bars: vec![bar("DT"), bar("WG"), bar("VAL"), bar("CND")],
             note: Some("Not carried".into()),
             ..default()
@@ -705,7 +705,7 @@ mod tests {
         let texts = |h: &HubView| -> Vec<String> {
             hub_layout(h, &large, &medium, r).into_iter().filter_map(|p| if let Piece::Text { s, .. } = p { Some(s) } else { None }).collect()
         };
-        assert_eq!(texts(&weapon), ["WEAPONS", "Sturdy Caravan", "Shotgun", "<  20ga  >", "2 / 40"]);
+        assert_eq!(texts(&weapon), ["WEAPONS", "Sturdy Wayside", "Shotgun", "<  20ga  >", "2 / 40"]);
         assert_eq!(hub_layout(&weapon, &large, &medium, r).iter().filter(|p| matches!(p, Piece::Bar { .. })).count(), 5);
         assert!(texts(&empty).iter().all(|l| !l.ends_with("...")), "{:?}", texts(&empty));
     }

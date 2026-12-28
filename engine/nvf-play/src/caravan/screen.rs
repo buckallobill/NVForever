@@ -1004,7 +1004,7 @@ mod value_colour_tests {
     #[test]
     fn the_guide_box_holds_the_tie_notes_clear_of_the_buttons_and_the_thinking_line() {
         let width = |k: FontKind, t: &str| t.chars().count() as f32 * if k == FontKind::Body { 10.5 } else { 13.0 };
-        let thinking = width(FontKind::Menu, "Benny is thinking…");
+        let thinking = width(FontKind::Menu, "Lenny is thinking…");
         let labels = width(FontKind::Menu, "Discard Track");
         let w = guide_width(labels, thinking);
         assert!(GUIDE_X + w + GUIDE_GAP <= BUTTONS_RIGHT - thinking, "left of the thinking line");

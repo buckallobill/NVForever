@@ -2787,7 +2787,7 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   voices play from their characters through the world's sound and the room's reverb.
   docs/design/coop-voice.md
 - Greyed while Co-op is off.
-- Registered in `engine/nvf-play/src/coop_voice/settings.rs`
+- Registered in `engine/nvf-coop-voice/src/settings.rs`
 
 ### `coop-voice-input`: Input device
 
@@ -2796,7 +2796,7 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 - Its choices: the system's microphones, the first (the default) kept as "the default" so a new
   default follows.
 - Greyed while Voice chat is off.
-- Registered in `engine/nvf-play/src/coop_voice/settings.rs`
+- Registered in `engine/nvf-coop-voice/src/settings.rs`
 
 ### `coop-voice-mode`: Talk mode
 
@@ -2805,27 +2805,27 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 - Its choices: Push to Talk (the default), Open Mic. The Push to Talk control starts on B
   (V is the original's V.A.T.S. key and a control never shares its key).
 - Greyed while Voice chat is off.
-- Registered in `engine/nvf-play/src/coop_voice/settings.rs`
+- Registered in `engine/nvf-coop-voice/src/settings.rs`
 
 ### `coop-voice-threshold`: Open mic threshold
 
 - On the page: How loud you must be for Open Mic to send, on the level meter's scale. Sending carries on
   a moment after you stop.
 - Shown only with Open Mic; greyed while Voice chat is off. Default 20%; 200 ms hang.
-- Registered in `engine/nvf-play/src/coop_voice/settings.rs`
+- Registered in `engine/nvf-coop-voice/src/settings.rs`
 
 ### `coop-voice-mic`: Mic volume
 
 - On the page: How loud your voice is sent: half is the microphone as it is, full is twice that.
 - A slider, default 50%. Greyed while Voice chat is off.
-- Registered in `engine/nvf-play/src/coop_voice/settings.rs`
+- Registered in `engine/nvf-coop-voice/src/settings.rs`
 
 ### `coop-voice-volume`: Voice volume
 
 - On the page: How loud the other players' voices are, before their distance. Dialogue has its own Voice
   volume in Sound.
 - A slider, default 100%. Greyed while Voice chat is off.
-- Registered in `engine/nvf-play/src/coop_voice/settings.rs`
+- Registered in `engine/nvf-coop-voice/src/settings.rs`
 
 ### `coop-skip-scenes`: Who can skip scenes
 

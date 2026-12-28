@@ -25,7 +25,7 @@ use fnv_script::vm::Value;
 use fnv_sim::FormId;
 
 use crate::awareness::Cause;
-use crate::combat_group::ALARM_RADIUS;
+use crate::combat_group::FAR_ALARM_RADIUS;
 use crate::detection::Band;
 use crate::functions::{Args, Ctx};
 use crate::game::Game;
@@ -327,6 +327,18 @@ impl Game<'_> {
         matches!((self.space_of(a), self.space_of(b)), (Some(x), Some(y)) if x != y)
     }
 
+    /// Whether `r` is a living actor known to be in another space than the player
+    /// ([`Game::apart`]): it went through a load door, or a script moved it. The player's
+    /// own hand cannot reach it, whatever still named it as the target [design, #10267: a
+    /// player talked to a woman 0.3 s after she had left the house, and the conversation
+    /// opened on an empty hall].
+    pub fn left_the_player(&self, r: FormId) -> bool {
+        r != FormId::PLAYER_REF
+            && crate::functions::base_of(self, r).is_some_and(|b| crate::ai::is_actor_base(self.world.forms, b))
+            && !self.is_dead(r)
+            && self.apart(FormId::PLAYER_REF, r)
+    }
+
     /// Whether an enabled reference is in the loaded area and, when known, in the
     /// requested space. Headless runs can supply positions before loading any cells.
     pub fn present_in_loaded_space(&self, r: FormId, space: Option<FormId>) -> bool {
@@ -365,10 +377,10 @@ impl Game<'_> {
     /// in the player faction for the purposes of combat"; design: the alarm, as for an
     /// ally's assistance, without the Assistance check]. Called with
     /// `Game::call_allies`. Only foes it could know of count: in the teammate's own space
-    /// (worldspace, or interior cell) and within [`ALARM_RADIUS`] of the teammate or of
-    /// the player [design, #3456: the wiki gives no reach for a teammate's help; this is
-    /// the reach within which comrades hear an actor's alarm, the one radius the code
-    /// already has for allies taking up a fight. Without it ED-E went Alert for a coyote
+    /// (worldspace, or interior cell) and within [`FAR_ALARM_RADIUS`] of the teammate or of
+    /// the player [design, #3456: the wiki gives no reach for a teammate's help; this was
+    /// the reach within which comrades heard an actor's alarm until #8021 narrowed that
+    /// one, kept here unchanged. Without it ED-E went Alert for a coyote
     /// left 89,686 units away in another worldspace and never walked to her Lonesome Road
     /// marker (observed: quest pilot, TTW sweep)]. Returns how many alarms were given.
     pub fn teammates_assist(&mut self) -> usize {
@@ -406,7 +418,7 @@ impl Game<'_> {
             })
             .collect();
         let pos = |g: &Self, r: FormId| g.world.peek(r).map(|s| s.pos).or_else(|| g.world.placed.get(r).map(|p| p.pos));
-        let within = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).hypot(a[1] - b[1]) <= ALARM_RADIUS;
+        let within = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).hypot(a[1] - b[1]) <= FAR_ALARM_RADIUS;
         let player_at = self.space_of(FormId::PLAYER_REF).zip(pos(self, FormId::PLAYER_REF));
         let mut given = 0;
         for t in mates {

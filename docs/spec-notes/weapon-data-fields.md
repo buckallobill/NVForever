@@ -165,7 +165,8 @@ over the ten masters [observed: WEAP `DNAM`, `NNAM`].
   Embedded guns were never fired before this: a creature fought with a gun only when a
   weapon model was drawn in its hands, so the sentry bot only struck [observed: smoke
   `creature-embedded-muzzle`, 2026-10-24]. Now a creature with nothing in its hands fights
-  with the first embedded gun among its items whose node its skeleton has [design];
+  with an embedded gun among its items whose node its skeleton has, of several the one for
+  its target's distance (#7143, creature-weapon-list.md §5) [design];
   creatures whose node is not in the skeleton keep their own attack.
 - **Hide Backpack** (`DNAM` flags1 bit 4, 16 weapons: the miniguns, flamers, Gatling
   lasers, grenade machine guns, Shishkebabs, the Cyberdog guns, the arc welder): "Hides

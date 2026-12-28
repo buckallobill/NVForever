@@ -74,7 +74,7 @@ fn say(ui: &mut Ui, words: &str) {
 fn nested_texts_are_sized_and_placed_in_the_frame_the_words_change() {
     let mut ui = hud(NESTED);
     with_fonts(|kit| {
-        for (words, wrap) in [("Tin Can", 400.0), ("Broken Radio Cabinet", 90.0), ("Tin Can", 400.0)] {
+        for (words, wrap) in [("Tin Lid", 400.0), ("Broken Radio Cabinet", 90.0), ("Tin Lid", 400.0)] {
             say(&mut ui, words);
             kit.write_widths(&mut ui);
             let height = measure(&font(), 3, words, Some(wrap)).1;

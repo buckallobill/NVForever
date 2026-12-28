@@ -151,7 +151,7 @@
     {"op": "note", "text": "Stand-in for the walk to Rivet City: Seagrave Holmes in the market is asked about the city's history (his MS03RCHistory1 line's end script: MS03c1 2)."},
     {"op": "move_player", "to": "SeagraveHolmesRef"},
     {"op": "talk", "actor": "SeagraveHolmesRef", "label": "seagrave greeting"},
-    {"op": "choose", "topic": "RCSeagraveRipoff", "label": "seagrave: how do I know you won't rip me off"},
+    {"op": "choose", "topic": "RCSeagraveRipoff", "label": "seagrave: he doubts the player"},
     {"op": "choose", "topic": "MS03RCHistory1", "label": "seagrave: Rivet City's history"},
     {"op": "wait_talk"},
     {"op": "end_talk"},

@@ -1192,13 +1192,17 @@ pub fn get_unconscious(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, Stri
 /// `SetUnconscious flag`. On a dead actor it brings it back first, with no get-up
 /// animation [documented: GECK wiki SetUnconscious notes, "Using this on dead actors will
 /// cause them to be resurrected, but will not cause them to play a "get up" animation"];
-/// that it then lies unconscious under a flag of 1 is [hypothesis]. Unconscious, it
-/// detects no one from this call on (`Game::forget_detected_by`). Set by the actor's own
-/// OnLoad block it is noted as such (`RefExtra::unconscious_on_load`, #9541); a later 1
-/// from elsewhere keeps the note, a 0 from anywhere ends it.
+/// a flag of 1 leaves it back and unconscious [observed: capture
+/// w6d7_40_set_unconscious_dead_and_get_life_state_all]. A flag of 0 leaves the dead dead:
+/// it changes nothing on them [observed: capture p123a_set_unconscious_0_on_the_dead_10223;
+/// #10223: Tale of Two Wastelands' lab Protectrons run it in every frame of a fight,
+/// observed: SCPT 0A00B855]. Unconscious, an actor detects no one from this call on
+/// (`Game::forget_detected_by`). Set by the actor's own OnLoad block it is noted as such
+/// (`RefExtra::unconscious_on_load`, #9541); a later 1 from elsewhere keeps the note, a 0
+/// from anywhere ends it.
 pub fn set_unconscious(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
-    if g.is_dead(r) {
+    if a.num_or(0, 1.0) != 0.0 && g.is_dead(r) {
         g.resurrect(r, false);
     }
     let done = set_unconscious_flag(g, ctx, a)?;

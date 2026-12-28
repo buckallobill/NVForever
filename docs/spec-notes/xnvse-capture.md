@@ -197,7 +197,7 @@ Scripts given to `CompileScript` on the owner's install (xNVSE 6.4.9, game 1.4.0
   [observed: jip_ev_trial2, jip_ev_trial3; jip-events set].
 - Globals are set with console lines (`set <Global> to <n>`), as a player would.
 - **Crash when the clock moves at a low TimeScale**: with TimeScale 1 the game crashed
-  (access violation, FalloutNV.exe+0x477C6D, every time) when `set GameHour` moved the
+  (an access violation in the game itself, every time) when `set GameHour` moved the
   clock back (crash test 3, freshly loaded save) and at the end of a 6-hour Wait (a 24-hour
   Wait just before had worked); TimeScale 0 crashed the same way. Lowering TimeScale
   alone (30, 10, 5, 2, 1) never crashed, and at TimeScale 30 setting the clock back and

@@ -1,0 +1,20 @@
+[[scenario]]
+name = "ttw-temple-yard-door-and-back"
+source = "#10248 (player report R-3EMPKD8Z, TTW): the Temple of the Union turned hostile before MS06 could start. Its box round the yard (0x0A05F702, Fallout3.esm, overridden by TaleOfTwoWastelands.esm) turns the Temple against the player who leaves it; the engine gave the player a Leave as the box's cell unloaded behind a door. The original keeps the player inside while away and settles it on the return (p129a_leave_of_a_box_in_another_cell_10248): back in the box, neither a Leave nor a new Enter"
+note = "Needs Tale of Two Wastelands' masters in the Data folder (skipped otherwise). The player starts west of the front gate (0x0A02EE70, x 54792), outside the box (west side x 54790), is walked into the box at 4 s, moved far off (Liberty Prime's place in the Citadel, the yard's cells unload) at 10 s, and walked back into the box at 18 s; god mode. The house door is stood in for by the move: the engine's rule is the trigger's cell unloading, by a door or any other way; to go through the house's own door instead, replace the 10 s move by the door's activate aid and a walk back out. The expectations are unrun (no game data where it was written)"
+areas = ["scripts"]
+paths = ["engine/nvf-play/src/script_trigger.rs"]
+data_files = ["Fallout3.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SCRIPT = "4:walk:0x0A05F702,18:walk:0x0A05F702", NVF_PLAY_TEST_CONSOLE = "10:player.moveto 0A05FD25 0 -1500 0;10.5:close" }
+args = ["--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--world", "Wasteland", "--pos", "54400,64387,13300", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 36
+timeout = 900
+order = [[
+  { re = 'script: player entered trigger (0x0A05F702|0A05F702)', label = "walked into the Temple's yard: the player enters its box" },
+  { re = 'script: player kept inside trigger (0x0A05F702|0A05F702) while its cell is not loaded', label = "gone from the yard: kept inside the box, no Leave (p129a)" },
+]]
+expect = [
+  { re = 'script: player left trigger (0x0A05F702|0A05F702)', max = 0, label = "no Leave, neither on going away nor on coming back into the box (p129a)" },
+  { re = 'script: player entered trigger (0x0A05F702|0A05F702)', max = 1, label = "no second Enter on coming back into the box (p129a)" },
+  { re = 'npc combat: ', max = 0, label = "nobody fights: the Temple stays friendly" },
+]

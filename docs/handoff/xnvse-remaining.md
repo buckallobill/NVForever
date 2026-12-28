@@ -297,8 +297,9 @@ Probed first in the original game (set nvse-sixth of tools/capture/jip_probes.py
   `iSize H:Display` read the live window's size once the engine tells it, above the INI
   text (the original sizes its window from them; NVForever does not) [design]. Not built:
   SetStringGameSettingEx (the original refuses it at compile: it is deprecated).
-- **Tokens** (`nvse_tokens.rs`): the five functions, with no item a token (a carried
-  stimpak keeps 0 in the game; the Category:Tokens page is missing). GetPaired: not built.
+- **Tokens** (`nvse_tokens.rs`): the five accessors use unique held items with health
+  (a carried stimpak still reads 0). See docs/spec-notes/ext-unlisted-rest.md.
+  GetPaired: not built.
 - **Event-handler lists** (`nvse_handler_lists.rs`): GetEventHandlers (StringMap /
   priority Map / ar_Null for an event nobody knows), DumpEventHandlers,
   GetHigher/LowerPriorityEventHandlers, IsEventHandlerFirst/Last.

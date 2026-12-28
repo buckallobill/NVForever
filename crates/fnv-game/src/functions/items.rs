@@ -4,7 +4,7 @@
 use super::{none, yes, Args, Ctx};
 use crate::game::{event, menus, Game, InstKey};
 use crate::trace::EventKind;
-use fnv_script::vm::Value;
+use fnv_script::vm::{Value, XVal};
 use fnv_sim::forms::ItemKind;
 use fnv_sim::inventory::Extra;
 use fnv_sim::world::EquipLock;
@@ -30,6 +30,85 @@ fn items(g: &Game, item: FormId) -> Vec<FormId> {
 /// AddItemHealthPercent MessageHiddenFlag, RemoveAllItems hideMessages].
 fn hide_flag(a: &Args, i: usize) -> bool {
     a.num_or(i, 0.0) != 0.0
+}
+
+pub(crate) fn handles_source(name: &str) -> bool {
+    name.eq_ignore_ascii_case("DuplicateAllItems")
+}
+
+// Catalogue-unnumbered. FunctionTable::ext_name also maps the measured command
+// (schemas/script/command_opcodes.json) to this same named handler.
+pub(crate) fn call_source(
+    g: &mut Game,
+    ctx: &Ctx,
+    receiver: Option<Value>,
+    name: &str,
+    values: &[XVal],
+) -> Option<Result<XVal, String>> {
+    if !handles_source(name) {
+        return None;
+    }
+    Some((|| {
+        let from = match receiver {
+            Some(value) => value.as_form().map(FormId).ok_or("invalid calling reference")?,
+            None => ctx.self_ref.ok_or("DuplicateAllItems requires a calling reference")?,
+        };
+        let [XVal::Ref(to)] = values else {
+            return Err("DuplicateAllItems expects one target reference".into());
+        };
+        let to = FormId(*to);
+        let to_player = to == FormId::PLAYER_REF;
+        // As with AddItem, the player already received the items during live play.
+        if g.coop_replaying && to_player {
+            return Ok(XVal::Num(0.0));
+        }
+        no_hand_out(g, to_player, |g| {
+            story_items(g, ctx, |g| {
+                duplicate_all_items(g, from, to)?;
+                none()
+            })
+        })?;
+        Ok(XVal::Num(0.0))
+    })())
+}
+
+/// Copy all items to the one named target [documented: GECK wiki DuplicateAllItems].
+/// FNV 1.4.0.525 retained both inventories (docs/spec-notes/ext-showoff.md,
+/// w6d9_33_container_removeall_duplicateall_showoff_and_reset). That probe measures
+/// counts only. Preserve ownership and condition, include quest and non-playable
+/// items, clear worn state and run OnAdd once per base as for RemoveAllItems
+/// [hypothesis]. Keep the existing item identity and save representation [design]:
+/// scripted base cloning and the wiki's FO3 reload bug are not established for FNV.
+pub(super) fn duplicate_all_items(g: &mut Game, from: FormId, to: FormId) -> Result<(), String> {
+    g.settle_actor_sources();
+    // Snapshot before any writes, including when both references are the same.
+    // A planted explosive is reserved for its pending blast (Extra::live) [design].
+    let source = g.world.inventory_mut(from).map_err(|e| e.to_string())?;
+    let stacks: Vec<_> = source.free_iter().collect();
+    let groups: Vec<_> = source.groups().filter(|(_, extra, _)| !extra.live).collect();
+    let target = g.world.inventory_mut(to).map_err(|e| e.to_string())?;
+    for &(item, count) in &stacks {
+        target.count(item).checked_add(count).ok_or("DuplicateAllItems count overflow")?;
+    }
+    if stacks.is_empty() {
+        return Ok(());
+    }
+    if stacks.iter().any(|&(item, _)| g.world.resolve_item(item).is_none()) {
+        return Err("DuplicateAllItems encountered an unresolved item".into());
+    }
+    for (item, mut extra, count) in groups {
+        extra.equipped = false;
+        g.world.add_item_extra(to, item, count, extra).map_err(|e| e.to_string())?;
+    }
+    // Let even a reentrant handler see the complete copy.
+    for &(item, count) in &stacks {
+        g.emit(EventKind::ItemAdded { to, item, count, silent: false });
+    }
+    for (item, _) in stacks {
+        g.item_event(to, item, event::ON_ADD, Some(Value::Ref(to.0)));
+    }
+    mark_item_menu_refresh(g);
+    Ok(())
 }
 
 /// `Container.AddItem item count [silent]`: leveled lists resolve as in Layer 4; OnAdd
@@ -85,8 +164,8 @@ fn mark_item_menu_refresh(g: &mut Game) {
 }
 
 /// An actor given something by AddItem equips the best armour and weapon it has
-/// (`fnv_sim::World::review_equipment`) [documented: GECK wiki AddItem notes]: OnEquip and
-/// OnUnequip run for what changed (owner's playtest list 7 item 12: Trudy is given a
+/// (`fnv_sim::World::review_equipment`) [documented: GECK wiki AddItem notes], and by
+/// AddItemHealthPercent too [hypothesis, #10225]: OnEquip and OnUnequip run for what changed (owner's playtest list 7 item 12: Trudy is given a
 /// shotgun by VMS16 stage 70 and fought unarmed).
 pub fn review_equipment(g: &mut Game, actor: FormId) {
     review_equipment_for(g, actor, "given an item");
@@ -594,7 +673,10 @@ pub fn remove_all(g: &mut Game, from: FormId, how: &RemoveAll) -> Result<(), Str
 /// leveled list resolves as AddItem, its items at the given condition rather than the
 /// list's own (`World::add_item_at_condition`). A `count` of `0` adds nothing and is a
 /// silent no-op [hypothesis: matching RemoveItem count 0, #1113]; negative counts still
-/// fail with `BadCount`.
+/// fail with `BadCount`. An actor given an item so reviews what it wears as after AddItem
+/// ([`review_equipment`]) [hypothesis: the wiki writes the review for AddItem only; Tale of
+/// Two Wastelands' DLC04NadineToCathDoor package takes Nadine's outfit and gives another
+/// with this function, and no script equips it, observed; #10225].
 pub fn add_item_health_percent(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     // Muted while co-op replays claimed stages, as [`add_item`] is: given live already
     // (`crate::coop_joint`) [design].
@@ -619,6 +701,7 @@ fn add_item_health_percent_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Valu
             g.emit(EventKind::ItemAdded { to, item: i, count: n, silent });
             g.item_event(to, i, event::ON_ADD, Some(Value::Ref(to.0)));
         }
+        review_equipment(g, to);
         mark_item_menu_refresh(g);
         return none();
     }
@@ -626,6 +709,7 @@ fn add_item_health_percent_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Valu
     g.world.add_item_extra(to, item, count, extra).map_err(|e| e.to_string())?;
     g.emit(EventKind::ItemAdded { to, item, count, silent: hide_flag(a, 3) });
     g.item_event(to, item, event::ON_ADD, Some(Value::Ref(to.0)));
+    review_equipment(g, to);
     mark_item_menu_refresh(g);
     none()
 }

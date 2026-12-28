@@ -62,7 +62,8 @@
 //!   [design: the skeleton's nodes are the ones spawned]. Without either, from the eyes. A
 //!   creature with no weapon drawn in its hands fights with such an embedded gun when its
 //!   skeleton has the gun's node (before 2026-10-24 embedded guns were never fired: the
-//!   sentry bot only struck) [design: which of several; the first equipped or carried].
+//!   sentry bot only struck) [design: which of several,
+//!   by its target's distance: [`embedded_gun`], #7143].
 //!   A round gravity bends (a Securitron's grenade launcher) goes up on the low arc
 //!   that lands it on that point ([`gun_shot`]; combat-rules.md "An NPC's lobbed shot").
 //!   Inside its spread: the documented actor
@@ -133,6 +134,11 @@
 //!   on this until their pace is measured in the original (observer check 244). A
 //!   creature's key, combo window and clip end are divided by its blow's attack speed (1
 //!   today), in the manner of the guns' `a:` key (#2739) [design, #2535 review].
+//! - **The recovery after a run of blows** (docs/design/combat-ai.md §15.1, #6083): after
+//!   a blow, or a combo of [`MAX_COMBO_BLOWS`], its next melee decision first waits a
+//!   time drawn from its style's Hold Timer, as a hold (with the maneuver decision);
+//!   a blow decided in its clip's `a:` window goes on the combo without one [design: a
+//!   style whose Attack % reaches 100 otherwise struck every 1.2 s while in reach].
 //!
 //! - **Swimming** (#7535): a melee fighter whose character swims strikes no blow, power
 //!   attacks and lunges included, and blocks none, until it wades or stands again
@@ -216,6 +222,7 @@ use crate::limbs::ActorRig;
 use crate::locomotion::{Dying, Flinch, Locomotion};
 use crate::ragdoll::Corpse;
 use crate::body_weapons::{BodyMelee, BodyWeapon, BodyWeaponsAway};
+use fnv_combat::body_weapon;
 use crate::weapons::{HeldWeapon, Muzzle, WeaponHold};
 use crate::world::bevy_to_game;
 use bevy::prelude::*;
@@ -251,6 +258,51 @@ pub const SETTLE_DEGREES: f32 = 4.0;
 pub const SETTLE_SECONDS: f32 = 3.0;
 /// Seconds between two blows at attack speed 1 [design].
 pub const STRIKE_SECONDS: f32 = 1.2;
+/// The most blows in one combo: a run this long ends, and the fighter recovers before
+/// its next melee decision ([`owes_recovery`], #6083) [design: right, left, right; the
+/// original's rule for how long an NPC chains is not documented].
+pub const MAX_COMBO_BLOWS: u32 = 3;
+/// The hold and the recovery of a fighter without a combat style, seconds [design].
+const DEFAULT_HOLD: (f32, f32) = (0.5, 1.5);
+
+/// Seconds a melee hold or recovery lasts: within the combat style's Hold Timer (min,
+/// max) at `u` (0..1), at least 0.1 s [documented: GECK wiki Combat Style, Hold Timer;
+/// the floor design].
+fn hold_seconds(hold: (f32, f32), u: f32) -> f32 {
+    (hold.0 + (hold.1 - hold.0).max(0.0) * u).max(0.1)
+}
+
+/// Whether the melee decision due now first waits out the fighter's recovery (#6083,
+/// docs/design/combat-ai.md §15.1): it has struck since its last hold, block or recoil
+/// (`recover`), and its blow does not go on a combo now (its swing's `a:` window is shut,
+/// or its run has [`MAX_COMBO_BLOWS`]). The recovery lasts the style's Hold Timer
+/// ([`hold_seconds`]) and is a hold: the maneuver decision is made with it, and the
+/// attack chance is rolled after it [design: the attack chance alone never stops a style
+/// whose roll cannot fail, as CSSupermutantMelee's and CSDeathclaw's].
+fn owes_recovery(recover: bool, swing: Option<&NpcSwing>) -> bool {
+    recover && !in_combo_window(swing)
+}
+
+/// Whether a blow decided now goes on its last swing's combo: the clip's `a:` window is
+/// open and the run is shorter than [`MAX_COMBO_BLOWS`]. Such a blow is never a power
+/// attack (#6083: a power attack cut in at the key began a new run without a recovery).
+fn in_combo_window(swing: Option<&NpcSwing>) -> bool {
+    swing.is_some_and(|s| !s.power && s.run < MAX_COMBO_BLOWS && s.next().is_some())
+}
+
+/// Seconds of its last swing still to play before its recovery begins (#6083): to the
+/// clip's end, and at least to the base pace ([`STRIKE_SECONDS`] over its attack speed),
+/// so a run cut off at a creature's early `a:` key does not recover from mid-swing. A
+/// swing whose clip is not known (none reported yet, or a power attack's left unused)
+/// plays to the base pace only: not to [`NpcSwing::ends_at`]'s fallback of twice it,
+/// which would add a base pace of rest no clip asked for (peer review on #7297).
+fn swing_rest(swing: Option<&NpcSwing>) -> f32 {
+    swing.map_or(0.0, |s| {
+        let base = STRIKE_SECONDS / if s.speed > 0.0 { s.speed } else { 1.0 };
+        let end = s.clip.map_or(base, |c| c.end_at(s.rate()).max(base));
+        (end - s.t).max(0.0)
+    })
+}
 /// A gun's engage distance: its max range (WEAP DNAM) times this, within these bounds;
 /// without a max range the upper bound [design].
 pub const GUN_RANGE_SHARE: f32 = 0.8;
@@ -664,6 +716,11 @@ struct Fighter {
     no_blow_for: f32,
     /// Its last melee blow's swing, for a combo (module notes).
     swing: Option<NpcSwing>,
+    /// It has struck since its last hold, block or recoil: its next melee decision that
+    /// does not go on a combo first waits out its recovery ([`owes_recovery`], #6083).
+    recover: bool,
+    /// When (clock) its last melee blow began, for the pace summary.
+    last_blow_at: Option<f32>,
     /// Its feet last frame and its horizontal velocity (units/s, game space), for a power
     /// attack chosen by movement (docs/spec-notes/combat-rules.md §10.1).
     walk_feet: Option<V3>,
@@ -1178,6 +1235,11 @@ struct Stats {
     /// Blows that went on a combo, and the longest combo.
     chained: usize,
     longest_combo: u32,
+    /// Recoveries waited out after a run of blows (#6083); seconds between a fighter's
+    /// blows that began a new run and that went on a combo.
+    recoveries: usize,
+    run_gaps: Vec<f32>,
+    combo_gaps: Vec<f32>,
     /// Feet-to-feet distances (2D, centre to centre) to the target when each melee blow
     /// began, and the closest a melee fighter came to its target: to compare with the AI
     /// observer's melee spacing in the original (docs/spec-notes/npc-behaviour-compare.md).
@@ -1856,6 +1918,30 @@ pub(crate) fn gun_reach_of(c: &Combat, id: FormId, ws: &WeaponStats, range_mult:
     GunReach { flame, ..gun_reach(ws.max_range, range_mult, projectile.map_or(0.0, |p| p.range), blast) }
 }
 
+/// Whether weapon `id` lobs the round its default ammo fires (a Securitron's grenades; not a
+/// missile that only sinks a little, a hitscan shot, a beam or a flame):
+/// `fnv_combat::body_weapon::Arm::lobs`.
+pub(crate) fn lobs(c: &Combat, id: FormId) -> bool {
+    let projectile = c.forms.chain(id, None).and_then(|ch| ch.projectile).and_then(|p| c.forms.projectiles.get(&p));
+    projectile.is_some_and(lobbed)
+}
+
+/// The gravity factor from which a Missile's flight counts as lobbed ([`lobbed`]) [design:
+/// the Mk I launcher's round is above it and the Mk II's missile below, observed: `fnvtool esm
+/// decode`; where between the two the line runs is a hypothesis].
+const LOB_GRAVITY: f32 = 1.0;
+
+/// Whether this projectile is lobbed ([`lobs`]): a Lobber, or a Missile that falls at least as
+/// fast as the world's gravity has things fall.
+fn lobbed(p: &fnv_combat::data::ProjectileStats) -> bool {
+    !p.has("Hitscan")
+        && match p.kind.as_deref() {
+            Some("Lobber") => true,
+            Some("Missile") => p.gravity >= LOB_GRAVITY,
+            _ => false,
+        }
+}
+
 /// An attacker's (stop, close in again beyond) distances: a gun's by its [`GunReach`],
 /// else by its melee reach (`arm_reach`, a creature's fallback without one).
 pub fn engage(arm_reach: Option<f32>, gun: Option<GunReach>) -> (f32, f32) {
@@ -1985,15 +2071,41 @@ fn pace(two_handed_drawn: bool, penalty: f32) -> f32 {
 
 /// The embedded gun (WEAP Embedded Weapon, a projectile) among `me`'s items whose NNAM
 /// node is in its skeleton (`names`) and which its weapon list lets it fight with
-/// (`Game::may_fight_with`, #6656): the one it shoots with.
-fn embedded_gun(c: &Combat, g: &fnv_game::Game, me: FormId, names: &[Option<String>]) -> Option<FormId> {
+/// (`Game::may_fight_with`, #6656): the one it shoots with at a target `distance` away,
+/// `current` in use (#7143). A creature with body arms (`body_weapons.rs`: every one whose
+/// skeleton has its weapons' stances, the securitrons' too) has a gun drawn by the same
+/// rule and does not come here.
+fn embedded_gun(c: &Combat, g: &fnv_game::Game, me: FormId, names: &[Option<String>], style: Option<&fnv_game::data::CombatStyleDef>, distance: f32, current: Option<FormId>) -> Option<FormId> {
     let usable = |id: &FormId| {
         c.forms.weapons.get(id).is_some_and(|ws| ws.embedded && is_gun(c, ws, *id) && ws.embedded_node.as_deref().is_some_and(|n| embedded_node_index(names, n).is_some())) && g.may_fight_with(me, *id)
     };
     let world = &g.world;
     let equipped = world.equipment(me).unwrap_or_default();
     let carried: Vec<FormId> = world.peek(me).and_then(|s| s.inventory.as_ref()).map(|inv| inv.iter().map(|(id, _)| id).collect()).unwrap_or_default();
-    equipped.into_iter().chain(carried).find(usable)
+    let guns: Vec<FormId> = equipped.into_iter().chain(carried).filter(usable).collect();
+    // SetPreventWeaponSwitch: the gun in use stays (`Game::prevent_weapon_switch`).
+    if let Some(gun) = current.filter(|w| guns.contains(w) && g.prevent_weapon_switch(me)) {
+        return Some(gun);
+    }
+    let arms: Vec<(FormId, body_weapon::Arm)> = guns
+        .into_iter()
+        .filter_map(|id| {
+            let ws = c.forms.weapons.get(&id)?;
+            let blast = if style.is_some_and(|s| s.ignore_damaging_self) { 0.0 } else { gun_reach_of(c, id, ws, 1.0).blast };
+            Some((id, body_weapon::gun_arm(ws, blast, lobs(c, id), style.map_or(1.0, |s| s.range_mult.1))))
+        })
+        .collect();
+    embedded_choice(arms, distance, current)
+}
+
+/// Of the embedded `guns`, equipped first, then as carried, the one for a target
+/// `distance` away (`fnv_combat::body_weapon::choose`); the first of equals.
+fn embedded_choice(mut guns: Vec<(FormId, body_weapon::Arm)>, distance: f32, current: Option<FormId>) -> Option<FormId> {
+    // The rule takes the last of equals.
+    guns.reverse();
+    let arms: Vec<body_weapon::Arm> = guns.iter().map(|g| g.1).collect();
+    let current = guns.iter().position(|g| Some(g.0) == current);
+    body_weapon::choose(&arms, distance, current).map(|i| guns[i].0)
 }
 
 /// The index of the skeleton node named `node` (an embedded weapon's NNAM), matched
@@ -2101,6 +2213,9 @@ fn keep_fighter_while_target_absent(fighter: &mut Fighter, state: State, target_
 fn hold_for_use(x: &mut Fighter) {
     x.blows.clear();
     x.swing = None;
+    x.recover = false;
+    // The pause is not a gap between its blows (the pace summary's).
+    x.last_blow_at = None;
     x.block = None;
     x.react = None;
     x.opp_blows_unseen = true;
@@ -2256,6 +2371,8 @@ pub(crate) fn fight(
                 x.recoil_until = clock + stance::RECOIL_SECONDS;
                 x.blows.clear();
                 x.swing = None;
+                x.recover = false;
+                x.last_blow_at = None;
                 f.stats.recoils += 1;
                 info!("npc combat: {} recoils: its blow was blocked by {}", tactics::who(g, b.attacker), tactics::who(g, b.blocker));
                 anims.write(PlayAttack { actor: b.attacker.0, weapon: weapons.get(&b.attacker.0).copied(), melee: true, sights: false, kind: Move::Recoil, power: None, swing: None });
@@ -2391,7 +2508,11 @@ pub(crate) fn fight(
             let ranged_only = style.is_some_and(|s| s.weapon_restrictions == 2);
             // A creature with nothing in its hands fights with an embedded gun whose node its
             // skeleton has (WEAP NNAM; module notes), unless it chose to put it away.
-            let held = weapons.get(&id).copied().or_else(|| rigs.get(&id).filter(|_| !guns_away.contains(&id)).and_then(|rig| embedded_gun(c, g, me, &rig.skel.names)));
+            let in_use = f.fighters.get(&id).and_then(|x| if let Arm::Gun(w) = x.arm { Some(w) } else { None });
+            let held = weapons
+                .get(&id)
+                .copied()
+                .or_else(|| rigs.get(&id).filter(|_| !guns_away.contains(&id)).and_then(|rig| embedded_gun(c, g, me, &rig.skel.names, style, flat(feet, tfeet), in_use)));
             let arm = arm_of(c, g, held, me, scale, melee_only && !fires_closing_in, rigs.get(&id).map(|r| r.skeleton.as_str()));
             // Its strength, and its target's, for the threat ratios.
             let (health, full) = g.health_now_and_full(me);
@@ -2518,6 +2639,8 @@ pub(crate) fn fight(
                         recoil_until: 0.0,
                         approach,
                         swing: None,
+                        recover: false,
+                        last_blow_at: None,
                         walk_feet: None,
                         velocity: [0.0, 0.0],
                         hiding: false,
@@ -2852,6 +2975,10 @@ pub(crate) fn fight(
             };
             let gun_reaches = far.map(|far| GunShot { in_range: !far, blind_for: fighter.gun_blind_for });
             let unreachable = hides_out_of_reach(marked, gun_reaches);
+            // The AI looks for another enemy it can reach meanwhile (#10227).
+            if let Some(o) = g.awareness.tactics.out_of_reach.get_mut(&me).filter(|o| o.target == target) {
+                o.helpless = unreachable;
+            }
             if !unreachable && fighter.reach_hide.take().is_some() {
                 f.stats.reach_again += 1;
                 if marked {
@@ -3574,10 +3701,16 @@ pub(crate) fn fight(
             // Off its feet in a code mod's physical rig (`codemod_rig.rs`): no attack
             // until it stands again (code-mods-0.4-animation.md §6.5) [design].
             let rig_stunned = motion.as_deref().is_some_and(|m| m.stunned.contains(&id));
+            // Its body still turned aside by the unarmed step it drew its gun in: the shot
+            // waits the part of a second until the gun's own step has faded in (#10252)
+            // [design: what the original does with its legs during a draw is not measured;
+            // observer check 10252-side-step-while-drawing].
+            let turned_aside = person && matches!(arm, Arm::Gun(_)) && hold.zip(loco).is_some_and(|(h, l)| l.unarmed_side_step_shows(&h.stance.moves));
             let ready = sees
                 && !in_water_hold
                 && !rig_stunned
                 && facing
+                && !turned_aside
                 && !hold_fire
                 && staggering.is_none()
                 && !g.using_stimpak(me)
@@ -3834,6 +3967,10 @@ pub(crate) fn fight(
                                     fighter.opened_fire = true;
                                     let node = embedded.and(ws.embedded_node.as_deref()).map_or(String::new(), |n| format!(", shooting from its embedded weapon's node {n}"));
                                     info!("npc combat: {me_name} opens fire on {target_name} from {shot_distance:.0} units (reach {:.0}){node}", gun.and_then(|r| r.reach).unwrap_or(f32::INFINITY));
+                                    // What its body does in the frame of its first shot (#10252).
+                                    if let (Some(l), true) = (loco, person) {
+                                        info!("npc combat: {me_name} first shot: facing {:.1}° off {target_name}, {}, {}", off.to_degrees(), hold.map_or("no weapon model".to_string(), |h| format!("weapon {:?} for {:.2} s", h.anim.stage, h.anim.time)), l.pose_news());
+                                    }
                                 }
                                 let first = f.stats.from_muzzle + f.stats.from_eyes == 0 || fighter.firing_for <= dt;
                                 match muzzle {
@@ -3982,6 +4119,24 @@ pub(crate) fn fight(
                             f.stats.missed += 1;
                         }
                     }
+                    // The recovery after a run of blows (#6083, `owes_recovery`): out of
+                    // reach it is waited out at once (a chase counts towards it); in reach
+                    // it is the decision's hold, below. Reach alone decides which: a
+                    // fighter in reach that is not ready this frame (turning to its
+                    // target, staggered) keeps its recovery owed for that decision
+                    // (peer review on #7297).
+                    let in_reach = near && (feet[2] - tfeet[2]).abs() < 128.0;
+                    let decides_near = ready && in_reach;
+                    let recovering = fighter.strike_in <= 0.0 && owes_recovery(fighter.recover, fighter.swing.as_ref());
+                    if recovering && !in_reach {
+                        let (rest, held) = (swing_rest(fighter.swing.as_ref()), hold_seconds(style.map_or(DEFAULT_HOLD, |s| s.hold_timer), next_unit(&mut f.rng)));
+                        fighter.strike_in = rest + held;
+                        fighter.recover = false;
+                        fighter.swing = None;
+                        f.stats.recoveries += 1;
+                        info!("npc combat: {me_name} recovers from its blows for {held:.2} s after its swing's last {rest:.2} s (its target out of reach)");
+                    }
+                    let recovering = recovering && decides_near;
                     // The melee decision: block (against close combat, §14.3), attack, or
                     // hold for the style's hold timer [documented: the order].
                     // A rushing attack (§17.2): rolled once as its target comes within the
@@ -4100,13 +4255,14 @@ pub(crate) fn fight(
                         );
                     }
                     let mut blocks = false;
-                    if decide && can_block && !rushing {
+                    if decide && can_block && !rushing && !recovering {
                         let chance = style.map_or(0.0, |s| melee_block_chance(s, under_attack));
                         if next_unit(&mut f.stance_rng) * 100.0 < chance {
                             let held = stance::between(style.map_or((0.5, 1.5), |s| s.hold_timer), next_unit(&mut f.stance_rng)).max(stance::BLOCK_MIN);
                             fighter.block = Some((clock + held, false));
                             fighter.strike_in = held;
                             fighter.swing = None;
+                            fighter.recover = false;
                             blocks = true;
                             f.stats.blocks += 1;
                             info!("npc combat: {me_name} blocks {target_name}'s blow (decided, {held:.1} s; {chance:.0} %)");
@@ -4115,6 +4271,7 @@ pub(crate) fn fight(
                     }
                     let attack = decide
                         && !blocks
+                        && !recovering
                         && (early.is_some() || rushing || style.is_none_or(|s| {
                             let (skill_name, h2h) = match &arm {
                                 Arm::Melee(Some(w)) => (c.forms.weapons.get(w).and_then(|ws| ws.skill.clone()).unwrap_or_else(|| "Melee Weapons".into()), false),
@@ -4124,13 +4281,22 @@ pub(crate) fn fight(
                             let skill = fnv_game::functions::av_by_name(&skill_name).map_or(50.0, |code| fnv_game::functions::actor_value_capped(g, me, code)) as f32;
                             next_unit(&mut f.rng) * 100.0 < melee_attack_chance(s, skill, h2h, opponent)
                         }));
-                    if decide && rushing {
+                    if decide && rushing && !recovering {
                         fighter.rush = Some(false);
                     }
                     if decide && !blocks && !attack {
-                        let (lo, hi) = style.map_or((0.5, 1.5), |s| s.hold_timer);
-                        fighter.strike_in = (lo + (hi - lo).max(0.0) * next_unit(&mut f.rng)).max(0.1);
-                        f.stats.holds += 1;
+                        let held = hold_seconds(style.map_or(DEFAULT_HOLD, |s| s.hold_timer), next_unit(&mut f.rng));
+                        // A hold decided in the combo window (its attack roll failed) also
+                        // ends the run: it too waits for the swing to play out (#6083).
+                        let rest = swing_rest(fighter.swing.as_ref());
+                        fighter.strike_in = rest + held;
+                        if recovering {
+                            f.stats.recoveries += 1;
+                            info!("npc combat: {me_name} recovers from its blows for {held:.2} s after its swing's last {rest:.2} s");
+                        } else {
+                            f.stats.holds += 1;
+                        }
+                        fighter.recover = false;
                         fighter.swing = None;
                         // The maneuver decision (§17.1): dodge or idle, unless the last one
                         // still runs.
@@ -4186,8 +4352,10 @@ pub(crate) fn fight(
                         // With a crippled leg it does not leap: no forward power attack
                         // (crippled-limbs.md §4).
                         let lame = g.is_crippled(me, fnv_game::combat::LEFT_MOBILITY) || g.is_crippled(me, fnv_game::combat::RIGHT_MOBILITY);
+                        // A blow on a combo is never a power attack (`in_combo_window`).
+                        let combo = early.is_none() && in_combo_window(fighter.swing.as_ref());
                         let power = match (&arm, times.powers.get(&id)) {
-                            (Arm::Creature(..), Some(have)) if !have.is_empty() => {
+                            (Arm::Creature(..), Some(have)) if !have.is_empty() && !combo => {
                                 let (u, v) = (next_unit(&mut f.power_rng), next_unit(&mut f.power_rng));
                                 // On the run: a lunge or nothing of the power attacks; a lunge
                                 // alone was rolled already.
@@ -4210,7 +4378,7 @@ pub(crate) fn fight(
                         };
                         // A person's power attack (docs/spec-notes/combat-rules.md §10.1).
                         let people = match (&arm, times.people_powers.get(&id)) {
-                            (Arm::Melee(w), Some((had, have))) if had == w => {
+                            (Arm::Melee(w), Some((had, have))) if had == w && !combo => {
                                 let rolls = [next_unit(&mut f.people_power_rng), next_unit(&mut f.people_power_rng)];
                                 let moving = local_motion(fighter.velocity, heading(global));
                                 let both_lame = g.is_crippled(me, fnv_game::combat::LEFT_MOBILITY) && g.is_crippled(me, fnv_game::combat::RIGHT_MOBILITY);
@@ -4240,7 +4408,7 @@ pub(crate) fn fight(
                         fighter.blows.push((delay, ActorStrike { attacker: me, target, weapon, creature_damage, point: tchest, dir, anim }));
                         // Going on a combo, or the first swing of one (module notes); a power attack
                         // plays its own clip and starts a new run [design].
-                        let next = fighter.swing.filter(|_| power.is_none()).and_then(|s| s.next());
+                        let next = fighter.swing.filter(|s| power.is_none() && s.run < MAX_COMBO_BLOWS).and_then(|s| s.next());
                         let run = next.map_or(1, |_| fighter.swing.map_or(0, |s| s.run) + 1);
                         if let Some(n) = next {
                             f.stats.chained += 1;
@@ -4250,12 +4418,18 @@ pub(crate) fn fight(
                         times.swings.remove(&id);
                         let creature = matches!(arm, Arm::Creature(..));
                         fighter.swing = Some(NpcSwing { t: 0.0, clip: None, run, power: power.is_some(), speed, creature });
+                        fighter.recover = true;
+                        let since = fighter.last_blow_at.replace(clock).map(|at| clock - at);
+                        if let Some(gap) = since {
+                            (if next.is_some() { &mut f.stats.combo_gaps } else { &mut f.stats.run_gaps }).push(gap);
+                        }
                         let swing = SwingPick { next, rolls: [next_unit(&mut f.swing_rng), next_unit(&mut f.swing_rng)], turn: None };
                         anims.write(PlayAttack { actor: id, weapon, melee: true, sights: false, kind: Move::Attack, power: power.map(|p| p.0), swing: power.is_none().then_some(swing) });
                         f.stats.strikes += 1;
                         f.stats.swing_distances.push(away);
-                        info!("npc combat: {me_name} swings at {target_name} from {away:.0} units (feet to feet, {})",
-                              gap.map_or_else(|| format!("reach {reach:.0}"), |x| format!("bodies' gap {x:.0}, reach {reach:.0}")));
+                        info!("npc combat: {me_name} swings at {target_name} from {away:.0} units (feet to feet, {}){}",
+                              gap.map_or_else(|| format!("reach {reach:.0}"), |x| format!("bodies' gap {x:.0}, reach {reach:.0}")),
+                              since.map_or(String::new(), |t| format!("; {t:.2} s after its last blow")));
                         fighter.blows_begun += 1;
                         g.attack_line(me, Some(target), people.is_some(), false);
                     }
@@ -4401,6 +4575,24 @@ fn report(mut exit: MessageReader<AppExit>, fighters: Res<Fighters>, stats: Opti
             d[d.len() - 1],
             d[d.len() / 2],
             s.melee_closest.unwrap_or(0.0),
+        );
+    }
+    let pace = |v: &[f32]| {
+        let mut v = v.to_vec();
+        v.sort_by(f32::total_cmp);
+        match v.len() {
+            0 => "none".to_string(),
+            n => format!("median {:.2} s, least {:.2} s", v[n / 2], v[0]),
+        }
+    };
+    if !s.run_gaps.is_empty() || !s.combo_gaps.is_empty() || s.recoveries > 0 {
+        info!(
+            "npc melee pace: {} blows began a new run ({}), {} went on a combo ({}); {} recoveries after a run of blows",
+            s.run_gaps.len(),
+            pace(&s.run_gaps),
+            s.combo_gaps.len(),
+            pace(&s.combo_gaps),
+            s.recoveries,
         );
     }
     info!(
@@ -4731,6 +4923,42 @@ mod tests {
         assert_eq!(embedded_node_index(&names, "ProjectileNode_RGatling"), Some(2));
         assert_eq!(embedded_node_index(&names, "projectilenode_rgatling"), Some(2));
         assert_eq!(embedded_node_index(&names, "ProjectileNode_HeadLaser"), None);
+    }
+
+    /// #7143: a grenade launcher's round and a thrown one lob; a missile that sinks slower than
+    /// the world's gravity, or not at all, a bullet, a beam and a flame do not. Made-up factors.
+    #[test]
+    fn a_round_that_falls_as_fast_as_the_world_does_is_lobbed() {
+        let round = |kind: &str, gravity: f32, flags: &[&str]| fnv_combat::data::ProjectileStats { kind: Some(kind.into()), gravity, flags: flags.iter().map(|f| f.to_string()).collect(), ..Default::default() };
+        for (gravity, lobs) in [(0.0, false), (0.4, false), (0.9, false), (1.0, true), (1.6, true)] {
+            assert_eq!(lobbed(&round("Missile", gravity, &[])), lobs, "a missile of {gravity}");
+        }
+        for gravity in [0.0, 0.4, 1.6] {
+            assert!(lobbed(&round("Lobber", gravity, &[])), "a lobber of {gravity}");
+        }
+        assert!(!lobbed(&round("Missile", 1.6, &["Hitscan"])));
+        assert!(!lobbed(&round("Beam", 1.6, &[])));
+        assert!(!lobbed(&round("Flame", 1.6, &[])));
+    }
+
+    /// #7143: made-up guns; the rule itself is tested in `fnv_combat::body_weapon`.
+    #[test]
+    fn an_embedded_gun_is_chosen_by_distance() {
+        let gun = |min_range: f32, max_range: f32, dps: f32| body_weapon::Arm { melee: false, min_range, max_range, strike: 0.0, blast: 0.0, dps, lobs: false, usable: true };
+        let (launcher, short) = (FormId(1), FormId(2));
+        let guns = vec![(launcher, gun(950.0, 2000.0, 20.0)), (short, gun(0.0, 1000.0, 100.0))];
+        // The first equipped or carried no longer wins at every distance.
+        assert_eq!(embedded_choice(guns.clone(), 200.0, None), Some(short));
+        assert_eq!(embedded_choice(guns.clone(), 1300.0, None), Some(launcher));
+        // The gun in use is kept at the edge of its band.
+        assert_eq!(embedded_choice(guns.clone(), 1100.0, Some(short)), Some(short));
+        assert_eq!(embedded_choice(guns.clone(), 900.0, Some(launcher)), Some(launcher));
+        // Equal guns: the first; one gun: that one at any distance, as before.
+        assert_eq!(embedded_choice(vec![(launcher, gun(0.0, 1000.0, 5.0)), (short, gun(0.0, 1000.0, 5.0))], 300.0, None), Some(launcher));
+        for d in [10.0, 1300.0, 9000.0] {
+            assert_eq!(embedded_choice(guns[..1].to_vec(), d, None), Some(launcher), "at {d}");
+        }
+        assert_eq!(embedded_choice(Vec::new(), 300.0, None), None);
     }
 
     #[test]
@@ -5170,8 +5398,8 @@ mod tests {
         let (stop, strike) = fire_closing_in(Some(flame), Some(own), true).expect("it closes in");
         assert_eq!((stop, strike), own);
         assert!(stop < strike);
-        let melee = Rule { melee: true, min_range: 0.0, max_range: 0.0, strike, blast: 0.0, dps: 0.0, usable: true };
-        let breath = Rule { melee: false, min_range: 0.0, max_range: 600.0, strike: 0.0, blast: 0.0, dps: 30.0, usable: true };
+        let melee = Rule { melee: true, min_range: 0.0, max_range: 0.0, strike, blast: 0.0, dps: 0.0, lobs: false, usable: true };
+        let breath = Rule { melee: false, min_range: 0.0, max_range: 600.0, strike: 0.0, blast: 0.0, dps: 30.0, lobs: false, usable: true };
         assert_eq!(choose(&[melee, breath], stop, Some(1)), Some(0));
         assert_eq!(choose(&[melee, breath], flame.engage().0, Some(1)), Some(1));
         // A creature with no attack of its own, and one with another gun, keep the gun's distance.
@@ -5182,6 +5410,68 @@ mod tests {
         assert_eq!(fire_closing_in(Some(spit), Some(own), false), None);
         // With any gun when it does (Melee Only, #9851).
         assert_eq!(fire_closing_in(Some(spit), Some(own), true), Some(own));
+    }
+
+    /// #6083: a fighter that has struck recovers before a decision that does not go on a
+    /// combo, and a combo ends after [`MAX_COMBO_BLOWS`].
+    #[test]
+    fn a_run_of_blows_ends_in_a_recovery() {
+        use fnv_combat::melee::NextAttack;
+        let clip = crate::attack_anims::SwingClip { hit: 0.30, chain: Some((0.63, NextAttack::Left)), len: 1.43 };
+        let swing = |t, run| NpcSwing { t, clip: Some(clip), run, power: false, speed: 1.0, creature: false };
+        // Nothing struck since the last hold: no recovery.
+        assert!(!owes_recovery(false, None));
+        assert!(!owes_recovery(false, Some(&swing(1.2, 1))));
+        // Struck, the swing over (or none kept): it recovers.
+        assert!(owes_recovery(true, None));
+        // Struck, at 1.2 s, within the clip's `a:` window: the decision goes on the combo.
+        assert!(!owes_recovery(true, Some(&swing(1.2, 1))));
+        assert!(!owes_recovery(true, Some(&swing(1.2, MAX_COMBO_BLOWS - 1))));
+        // The combo has its most blows: it recovers, even in the window.
+        assert!(owes_recovery(true, Some(&swing(1.2, MAX_COMBO_BLOWS))));
+        // Before the key (a keyless clip, a person's 1.2 s base before a late key): it recovers.
+        assert!(owes_recovery(true, Some(&swing(0.5, 1))));
+        let keyless = NpcSwing { clip: Some(crate::attack_anims::SwingClip { chain: None, ..clip }), ..swing(1.2, 1) };
+        assert!(owes_recovery(true, Some(&keyless)));
+        // A blow on a combo is never a power attack; a power swing has no combo window.
+        assert!(in_combo_window(Some(&swing(1.2, 1))));
+        assert!(!in_combo_window(Some(&NpcSwing { power: true, ..swing(1.2, 1) })));
+        // The recovery starts once the swing has played out: a creature's run cut at its
+        // `a:` key at 0.63 s waits for the clip's end (1.43) and the base 1.2 s first.
+        let creature = NpcSwing { creature: true, ..swing(0.63, MAX_COMBO_BLOWS) };
+        assert!((swing_rest(Some(&creature)) - 0.80).abs() < 1e-5);
+        // A person deciding at the base 1.2 s, its clip ended at 1.0: nothing left.
+        let short = NpcSwing { clip: Some(crate::attack_anims::SwingClip { len: 1.0, ..clip }), ..swing(1.2, 1) };
+        assert_eq!(swing_rest(Some(&short)), 0.0);
+        // A person at its early key (0.63), a clip of 1.43: the rest of the clip.
+        assert!((swing_rest(Some(&swing(0.63, MAX_COMBO_BLOWS))) - 0.80).abs() < 1e-5);
+        // At attack speed 2 a keyless person's base is 0.6 s.
+        let fast = NpcSwing { speed: 2.0, clip: Some(crate::attack_anims::SwingClip { chain: None, len: 0.5, ..clip }), ..swing(0.3, 1) };
+        assert!((swing_rest(Some(&fast)) - 0.3).abs() < 1e-5);
+        assert_eq!(swing_rest(None), 0.0);
+        // No clip known: the base pace only, never `ends_at`'s twice-the-base fallback.
+        let unclipped = NpcSwing { clip: None, ..swing(STRIKE_SECONDS, 1) };
+        assert_eq!(swing_rest(Some(&unclipped)), 0.0);
+        assert!((swing_rest(Some(&NpcSwing { t: 0.5, ..unclipped })) - (STRIKE_SECONDS - 0.5)).abs() < 1e-5);
+        assert!((swing_rest(Some(&NpcSwing { t: 0.2, speed: 2.0, creature: true, ..unclipped })) - (STRIKE_SECONDS / 2.0 - 0.2)).abs() < 1e-5);
+    }
+
+    /// #6083: the recovery and the hold last the combat style's Hold Timer, so a style
+    /// whose Attack % reaches 100 still spaces its runs of blows.
+    #[test]
+    fn the_recovery_lasts_the_styles_hold_timer() {
+        // Made-up timers, not a record's.
+        let style = (0.6, 1.0);
+        assert_eq!(hold_seconds(style, 0.0), 0.6);
+        assert!((hold_seconds(style, 1.0) - 1.0).abs() < 1e-6);
+        // Blows come 1.2 s apart at attack speed 1; the recovery comes on top.
+        assert!((STRIKE_SECONDS + hold_seconds(style, 0.5) - 2.0).abs() < 1e-5);
+        assert!((hold_seconds((0.15, 0.3), 1.0) - 0.3).abs() < 1e-6);
+        assert!((hold_seconds((1.0, 3.0), 0.5) - 2.0).abs() < 1e-6);
+        // A reversed or zero timer: its minimum, never under 0.1 s.
+        assert_eq!(hold_seconds((0.8, 0.2), 0.7), 0.8);
+        assert_eq!(hold_seconds((0.0, 0.0), 0.5), 0.1);
+        assert_eq!(hold_seconds(DEFAULT_HOLD, 0.0), 0.5);
     }
 
     #[test]
@@ -5796,6 +6086,8 @@ mod tests {
             recoil_until: 0.0,
             approach: Default::default(),
             swing: None,
+            recover: false,
+            last_blow_at: None,
             walk_feet: None,
             velocity: [0.0, 0.0],
             hiding: false,

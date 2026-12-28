@@ -171,3 +171,73 @@ End
     ).unwrap();
     assert_eq!(num_q(&mut g, "GetCurrentObjective"), 30.0);
 }
+/// Shows 10 and then 30 and makes the quest the active one: the answer is 30 (the one first
+/// touched most recently), where the active quest's lowest open objective is 10.
+fn shown_10_then_30(data: &GameData, forms: &FormStore, placed: &RefTable) -> crate::game::GameSnapshot {
+    let world = World::new(forms, placed, SimConfig::default());
+    let mut g = Game::new(data, world, GameConfig::default());
+    g.run_query(
+        "Begin Function { }\nStartQuest W6D9CurObjQ\nSetObjectiveDisplayed W6D9CurObjQ 10 1\nSetObjectiveDisplayed W6D9CurObjQ 30 1\nForceActiveQuest W6D9CurObjQ\nEnd\n",
+        RunCtx::default(),
+    )
+    .unwrap();
+    assert_eq!(num_q(&mut g, "GetCurrentObjective"), 30.0);
+    let snap = g.snapshot();
+    // Through the save's serialised form.
+    serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap()
+}
+
+/// A load as the engine makes one: the game from the snapshot, then the active quest put
+/// back with its refresh (nvf-play `DataState::restore_active_quest`).
+fn load<'a>(data: &'a GameData, forms: &'a FormStore, placed: &'a RefTable, snap: &crate::game::GameSnapshot) -> Game<'a> {
+    let world = World::restore(forms, placed, &snap.sim).unwrap();
+    let mut g = Game::restore(data, world, GameConfig::default(), snap).unwrap();
+    g.ui.active_quest = Some(fnv_sim::FormId(QUST));
+    g.refresh_current_objective();
+    g
+}
+
+/// #9930: the answer is kept in a save, so a load answers as before it, not the active
+/// quest's lowest open objective; a refresh after the load's own one works as before.
+#[test]
+fn getcurrentobjective_is_kept_in_a_save() {
+    let (data, forms, placed) = make_game();
+    let snap = shown_10_then_30(&data, &forms, &placed);
+    assert_eq!(snap.current_objective, Some(30));
+    let mut g = load(&data, &forms, &placed, &snap);
+    assert_eq!(num_q(&mut g, "GetCurrentObjective"), 30.0, "the saved answer, not the lowest open one");
+    g.refresh_current_objective();
+    assert_eq!(num_q(&mut g, "GetCurrentObjective"), 10.0, "a later refresh (a test's Given, an import) is not held back");
+}
+
+/// #9930: a save from before the answer was kept still loads, and answers the active
+/// quest's lowest open objective, as such saves did.
+#[test]
+fn an_older_save_without_the_answer_gives_the_lowest_open_objective() {
+    let (data, forms, placed) = make_game();
+    let mut snap = shown_10_then_30(&data, &forms, &placed);
+    snap.current_objective = None;
+    let json = serde_json::to_value(&snap).unwrap();
+    assert!(json.get("current_objective").is_none(), "an older save has no such field");
+    let snap: crate::game::GameSnapshot = serde_json::from_value(json).unwrap();
+    let mut g = load(&data, &forms, &placed, &snap);
+    assert_eq!(num_q(&mut g, "GetCurrentObjective"), 10.0);
+}
+
+/// #9930: CompleteAllObjectives completes objectives that were never shown, and none of
+/// those becomes the answer [hypothesis: the capture p55e did not cover it]. Before, the
+/// last never-shown one in the record's order (10 here) did.
+#[test]
+fn complete_all_objectives_does_not_make_a_never_shown_objective_the_answer() {
+    let (data, forms, placed) = make_game();
+    let world = World::new(&forms, &placed, SimConfig::default());
+    let mut g = Game::new(&data, world, GameConfig::default());
+    g.run_query("Begin Function { }\nStartQuest W6D9CurObjQ\nSetObjectiveDisplayed W6D9CurObjQ 30 1\nEnd\n", RunCtx::default()).unwrap();
+    assert_eq!(num_q(&mut g, "GetCurrentObjective"), 30.0);
+    g.run_query("Begin Function { }\nCompleteAllObjectives W6D9CurObjQ\nEnd\n", RunCtx::default()).unwrap();
+    assert_eq!(num_q(&mut g, "GetObjectiveCompleted W6D9CurObjQ 10"), 1.0, "the never-shown one is completed");
+    assert_eq!(num_q(&mut g, "GetCurrentObjective"), 30.0, "and is not the answer");
+    // Shown afterwards, it is touched already: showing it again does not count (p55c).
+    g.run_query("Begin Function { }\nSetObjectiveDisplayed W6D9CurObjQ 10 1\nEnd\n", RunCtx::default()).unwrap();
+    assert_eq!(num_q(&mut g, "GetCurrentObjective"), 30.0);
+}

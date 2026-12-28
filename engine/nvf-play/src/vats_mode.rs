@@ -8756,7 +8756,7 @@ End)"#,
         dest_base.name = Some("Explosive Barrel".into());
         let mut mine_base = test_world::item_base(MINE_BASE.0);
         mine_base.sig = *b"PROJ";
-        mine_base.name = Some("Frag Mine".into());
+        mine_base.name = Some("Clod Mine".into());
 
         let dest_ref = test_world::placed(DEST_REF, DEST_BASE.0);
         let mut mine_ref = test_world::placed(MINE_REF, MINE_BASE.0);
@@ -8865,7 +8865,7 @@ End)"#,
             let view = v.classic_view().expect("classic_view ready for mine");
             assert_eq!(view.parts.len(), 1);
             assert!(view.parts[0].chance > 0.0);
-            assert_eq!(v.classic_header().map(|(n, _)| n).as_deref(), Some("Frag Mine"));
+            assert_eq!(v.classic_header().map(|(n, _)| n).as_deref(), Some("Clod Mine"));
         }
 
         // Queue Mine, switch right to Grenade and queue, switch right (wrap) to Destructible and queue.
@@ -8893,7 +8893,7 @@ End)"#,
         assert_eq!(v.spots[1].name, "Grenade", "queued grenade name matches preview/header");
         assert_eq!(v.queue.marks()[2].target, FormId(DEST_REF));
         assert_eq!(v.spots[2].part, "object");
-        assert_eq!(v.classic_view().unwrap().queue, vec!["Frag Mine", "Grenade", "Explosive Barrel"]);
+        assert_eq!(v.classic_view().unwrap().queue, vec!["Clod Mine", "Grenade", "Explosive Barrel"]);
     }
 
     #[test]
@@ -9443,7 +9443,7 @@ End)"#,
         v.spots.push(Spot { name: "Broken Barrel".into(), part: "object".into(), ..Default::default() });
         // Mark 2: detonated mine (dropped).
         v.queue.push(FormId(MINE_REF), None, f32::INFINITY).unwrap();
-        v.spots.push(Spot { name: "Frag Mine".into(), part: "object".into(), mine: true, ..Default::default() });
+        v.spots.push(Spot { name: "Clod Mine".into(), part: "object".into(), mine: true, ..Default::default() });
         // Mark 3: gone projectile (dropped).
         v.queue.push(FormId(0), None, f32::INFINITY).unwrap();
         v.spots.push(Spot { name: "Grenade".into(), part: "projectile".into(), projectile: Some(88), lost: true, ..Default::default() });

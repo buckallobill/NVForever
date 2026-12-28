@@ -1,0 +1,19 @@
+[[scenario]]
+name = "ttw-janet-offers-speech-challenge"
+source = "issue #10268 (player report R-MZTNWVCP, Tale of Two Wastelands): with MQ04 at 25 Janet Rockwell gave no choice about her husband; by the data MQ04JanetSPEECHCHALLENGE (INFO 0x0A027F62) and MQ04RockwellsInformation (INFO 0x0A095B46) ask only for her and that stage"
+note = "Needs Tale of Two Wastelands' masters in the Data folder (skipped otherwise). --cell Vault112a stands in for the pod. The stage is set at 4 s, the player is put beside Janet at 6 s and talks to her at 25 s; the aid leaves at the choices. Stage 25 is set straight away, not played up to. Passes in the game (2026-12-28, build 44c36f7748)."
+areas = ["dialogue", "quests", "ttw"]
+paths = ["crates/fnv-game/src/dialogue.rs", "crates/fnv-game/src/cond.rs", "engine/nvf-play/src/dialogue.rs"]
+data_files = ["Fallout3.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "4:setstage MQ04 25;6:player.moveto JanetRockwellRef 0 100 0;6.5:close", NVF_PLAY_TEST_TALK = "25:JanetRockwellRef=leave" }
+args = ["--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--cell", "Vault112a", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 45
+timeout = 900
+order = [[
+  { re = 'script: MQ04 stage 25 set', label = "Betty's task is on" },
+  { re = 'dialogue: conversation with Janet\S* started', label = "Janet talks" },
+]]
+expect = [
+  { re = 'dialogue: Janet\S* offers \d+ choices: .*\[MQ04JanetSPEECHCHALLENGE\]', label = "she offers the speech challenge" },
+  { re = 'dialogue: Janet\S* offers \d+ choices: .*\[MQ04RockwellsInformation\]', label = "and the question about the two of them" },
+]

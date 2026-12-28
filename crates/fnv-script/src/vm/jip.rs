@@ -119,6 +119,18 @@ pub const JIP_VERSION: f64 = 57.3;
 /// The plugin names JIP LN registers [documented: ext-version.md §2a].
 pub const JIP_NAMES: [&str; 1] = ["JIP NVSE Plugin"];
 
+/// Native capability independent of the script-only compatibility version [design].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PluginSupport {
+    /// A numeric minimum can be checked against this version.
+    Versioned(f64),
+    /// Only presence is known.
+    PresentUnversioned,
+}
+
+use PluginSupport::{PresentUnversioned, Versioned};
+
+/// Registered names, additional DLL stems for file requirements, and support [design].
 /// The extender plugins NVForever reports as installed, by the name each registers, at
 /// the version the owner's game reports (the one whose behaviour NVForever's functions
 /// follow, extender-compat.md §5.7) [observed: the peer's lu-leveled and mcm sets,
@@ -155,8 +167,17 @@ pub const JIP_NAMES: [&str; 1] = ["JIP NVSE Plugin"];
 ///   1.2 for both; GetPluginVersion, "usually the version times 100"]. The numbers read
 ///   on the owner's install for the plugins above are at or over the same figure for
 ///   theirs (JIP 57.30 = 57.30, JohnnyGuitar 528 = 5.28, ShowOff 184 ≥ 1.83, kNVSE 37 ≥ 30).
-/// - SUP, JIP PP LN, AnhNVSE, NX, UIO and ClimateControl at [`UNOBSERVED_VERSION`]:
+/// - SUP, JIP PP LN, AnhNVSE, NX and ClimateControl at [`UNOBSERVED_VERSION`]:
 ///   their catalogue functions have no documented version floor or observed version.
+/// - UI Organizer (`"UI Organizer Plugin"`) at `230.0` [documented: ext-version.md §2a
+///   registered name `"UI Organizer Plugin"`; observed: 2026-12-27, Fallout: New Vegas
+///   1.4.0.525 (040020D0) + xNVSE 6.4.9 + UIO - User Interface Organizer v2.30 (Nexus
+///   57174), 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated
+///   staging copy, probe `w4c_b4_10_optional_dll_versions` in
+///   `tools/capture/nvse/catalogs/wave4c_extenders.json`
+///   (`GetPluginVersion "UI Organizer Plugin"` returned `230`); zero DLL or source consulted].
+///   UIO has no script functions of its own; the engine reads `uio\supported.txt` and
+///   `uio\public\*.txt` directly (`menu-xml.md`).
 /// - Improved Console (`"Improved Console"`) at `3.0` [documented: ext-version.md §2a
 ///   registered name `"Improved Console"`; observed: Fallout: New Vegas 1.4.0.525 +
 ///   xNVSE 6.4.9 + Improved Console v3 (10 official masters), `nvse.log` version `3`,
@@ -180,9 +201,9 @@ pub const JIP_NAMES: [&str; 1] = ["JIP NVSE Plugin"];
 ///
 /// Still not reported: the plugins whose registered name no page gives (One111, ppNVSE,
 /// vheyes-nvse and the smaller ones): ext-version.md §6.
-pub const PLUGINS: [(&str, f64); 22] = [
-    ("JIP NVSE Plugin", JIP_VERSION),
-    ("JIP LN NVSE", JIP_VERSION),
+pub const PLUGINS: &[(&str, &[&str], PluginSupport)] = &[
+    ("JIP NVSE Plugin", &["jip_nvse"], Versioned(JIP_VERSION)),
+    ("JIP LN NVSE", &[], Versioned(JIP_VERSION)),
     // Legacy Lutana NVSE alias: Lutana NVSE was merged into JIP LN NVSE in v40.00
     // (2017-03-21) [documented: JIP LN NVSE Nexus mod 58277 changelog, v40.00].
     // [observed: JIP Selective-Fire.esm v1.21 (Nexus mod 49478), QUST JIPSFMain
@@ -192,35 +213,40 @@ pub const PLUGINS: [(&str, f64); 22] = [
     // unobserved here [hypothesis]; reporting `1` / `19.0` alongside JIP LN is an
     // explicit compatibility choice [design: any version above 12 passes the JIP
     // Selective-Fire gate; 19 is NVForever's pick].
-    ("lutana_nvse", 19.0),
-    ("ShowOffNVSE Plugin", 184.0),
-    ("kNVSE", 37.0),
-    ("JohnnyGuitarNVSE", 528.0),
-    ("MCM Extensions", 1.0),
-    ("lStewieAl's Tweaks", 975.0),
-    ("ttw_nvse", 1.0),
-    ("CUI", 120.0),
-    ("hNVSE", 120.0),
-    ("SUP NVSE Plugin", UNOBSERVED_VERSION),
-    ("JIP PP LN", UNOBSERVED_VERSION),
-    ("AnhNVSE", UNOBSERVED_VERSION),
-    ("Extensions for NVSE", UNOBSERVED_VERSION),
-    ("UI Organizer Plugin", UNOBSERVED_VERSION),
-    ("ClimateControl", UNOBSERVED_VERSION),
-    ("Improved Console", 3.0),
+    ("lutana_nvse", &[], Versioned(19.0)),
+    ("ShowOffNVSE Plugin", &["showoffnvse", "showoff_nvse"], Versioned(184.0)),
+    ("kNVSE", &[], Versioned(37.0)),
+    ("JohnnyGuitarNVSE", &["johnnyguitar"], Versioned(528.0)),
+    ("MCM Extensions", &[], Versioned(1.0)),
+    ("lStewieAl's Tweaks", &["nvse_stewie_tweaks", "stewie_tweaks"], Versioned(975.0)),
+    ("ttw_nvse", &[], Versioned(1.0)),
+    ("CUI", &[], Versioned(120.0)),
+    ("hNVSE", &[], Versioned(120.0)),
+    ("SUP NVSE Plugin", &["supnvse", "sup_nvse"], PresentUnversioned),
+    ("JIP PP LN", &[], PresentUnversioned),
+    ("AnhNVSE", &[], PresentUnversioned),
+    ("Extensions for NVSE", &[], PresentUnversioned),
+    // UIO v2.30 (Nexus 57174) [observed: 2026-12-27, FNV 1.4.0.525 (040020D0) +
+    // xNVSE 6.4.9 + UIO v2.30, 10 official base masters, `GSDocMitchellHouse`,
+    // probe `w4c_b4_10_optional_dll_versions` in `tools/capture/nvse/catalogs/wave4c_extenders.json`
+    // (`GetPluginVersion "UI Organizer Plugin"` returned `230`);
+    // zero DLL or source consulted].
+    ("UI Organizer Plugin", &["ui_organizer", "uio"], Versioned(230.0)),
+    ("ClimateControl", &[], PresentUnversioned),
+    ("Improved Console", &["improvedconsole"], Versioned(3.0)),
     // No script functions of their own; their work (engine speed-ups, a sharper local map)
     // is the engine's own here, as UIO's lists are (ext-version.md §4). Nuclear Sunset's
     // start-up Script Runner check shows "Outdated xNVSE plugins detected!" without them
     // [observed in FadedLight's Nuclear Sunset fork: an installed copy's nvse.log,
     // "Engine Optimizations; version 100", "HighResLocalMaps; version 12" (#4491)].
-    ("Engine Optimizations", 100.0),
-    ("HighResLocalMaps", 12.0),
+    ("Engine Optimizations", &["nvse_engine_optimizations"], Versioned(100.0)),
+    ("HighResLocalMaps", &[], Versioned(12.0)),
     // `"Plugins+"` (registered name in `docs/spec-notes/ext-version.md` §2a;
     // correspondence with `ppNVSE` is [hypothesis]). Reports `UNOBSERVED_VERSION`
     // pending an original-game capture [design].
-    ("Plugins+", UNOBSERVED_VERSION),
+    ("Plugins+", &[], PresentUnversioned),
     // ITR NVSE 2.3.0 [observed, operator report: itr230 capture, `itr-nvse` 20300].
-    ("itr-nvse", 20300.0),
+    ("itr-nvse", &[], Versioned(20300.0)),
 ];
 
 /// The version reported for a plugin the engine builds whose own number is neither

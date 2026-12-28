@@ -17,7 +17,7 @@
 //!   the pass drawn at the old scale is laid out again).
 
 use super::look::*;
-use nvf_play::vector_font;
+use nvf_ui::vector_font;
 use bevy_egui::egui::{self, epaint::text::VariationCoords, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, FontTweak, Margin, Shadow, Stroke, Style, TextStyle, Theme, Visuals};
 use std::sync::Arc;
 
@@ -172,7 +172,7 @@ pub fn keep(ctx: &egui::Context, physical_height: f32, last: &mut Option<Look>) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nvf_play::interface;
+    use nvf_ui::interface;
 
     fn every_colour(s: &Style) -> Vec<Color32> {
         let v = &s.visuals;
@@ -213,7 +213,7 @@ mod tests {
 
     #[test]
     fn no_egui_grey_or_blue() {
-        for (name, rgb) in nvf_play::ui_colour::PRESETS {
+        for (name, rgb) in nvf_ui::ui_colour::PRESETS {
             let s = style(&Look { rgb, ppu: 1.0 });
             let shades: Vec<Color32> = [BRIGHT, NORMAL, DIM, DISABLED].map(|b| shade(rgb, b)).into();
             let faints: Vec<Color32> = [HOVER_ALPHA, PRESS_ALPHA, SELECT_ALPHA, 0.05].map(|a| faint(rgb, a)).into();

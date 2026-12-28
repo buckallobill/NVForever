@@ -2,7 +2,7 @@
 name = "load-refused-late"
 source = "#1590: should a restore fail after the save was read (test aid NVF_PLAY_TEST_LOAD_FAILS_LATE: no save reaches this now), no game goes on: the run starts again on the main menu and the player is told why"
 areas = ["save"]
-paths = ["engine/nvf-play/src/save.rs", "engine/nvf-play/src/script.rs", "engine/nvforever/src/main.rs", "engine/nvforever/src/handoff.rs"]
+paths = ["engine/nvf-play/src/save.rs", "engine/nvf-play/src/script.rs", "engine/nvforever/src/main.rs", "engine/nvf-cli/src/**", "engine/nvforever/src/cli.rs", "engine/nvforever/src/handoff.rs"]
 env = { NVFOREVER_HOME = "save-refused-home", NVF_PLAY_TEST_LOAD_FAILS_LATE = "1", NVF_PLAY_TEST_HANDOFF_EXIT = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }
 args = ["--play", "--load", "smoke-good", "--no-voice"]
 messages = true  # its checks read message boxes: no --no-messages added (smoke/scenarios.py)

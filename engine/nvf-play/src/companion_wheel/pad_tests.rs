@@ -41,7 +41,7 @@ fn scene() -> (App, Entity) {
     let unavailable = vec![None; buttons.len()];
     app.insert_resource(WheelScreen(Some(Session {
         companion: FormId(0x001732D1),
-        name: "ED-E".into(),
+        name: "BO-T".into(),
         buttons,
         unavailable,
         selected: None,

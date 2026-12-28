@@ -25,7 +25,9 @@
 //! (`crate::cursor`). The Pip-Boy device's background follows its colour by its own owner,
 //! whose nodes are left alone here (`crate::pipboy::device_screen`).
 
-use crate::interface::{hud_rgb, pipboy_rgb, set_hud_rgb, set_pipboy_rgb, AMBER_RGB};
+use crate::interface::{hud_rgb, pipboy_rgb, set_hud_rgb, set_pipboy_rgb};
+#[cfg(test)]
+use crate::interface::AMBER_RGB;
 use crate::settings::{add_choice_list, add_setting, ChoiceList, Setting, Slider};
 use bevy::prelude::*;
 
@@ -33,8 +35,7 @@ use bevy::prelude::*;
 /// `crate::settings_layout`).
 pub const GROUP: &str = "Interface";
 
-/// The named colours, the default first [design, module notes].
-pub const PRESETS: [(&str, [u8; 3]); 4] = [("Amber", AMBER_RGB), ("Green", [26, 255, 128]), ("Blue", [46, 207, 255]), ("White", [230, 240, 255])];
+pub use nvf_ui::ui_colour::PRESETS;
 
 /// What the list shows for a colour that is none of [`PRESETS`].
 pub const CUSTOM: &str = "Custom";

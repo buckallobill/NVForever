@@ -51,7 +51,11 @@ behind the screen).
 6. If loading has not finished after 120 s (`TIMEOUT_SECS`) the screen comes down with a
    warning, so an unattended run cannot hang there.
    Pipelines have a shorter limit of their own: 15 s (`PIPELINE_CAP_SECS`) once they alone
-   are waited for, with a warning naming those still waiting. One that has failed for good,
+   are waited for and none has become ready, with a warning naming those still waiting. The
+   start's screen, which a loaded save comes up behind, gives them 60 s
+   (`START_PIPELINE_CAP_SECS`), as the opening after New Game does: everything the view needs
+   may still be to compile there, and on DX12 none became ready for over 15 s while all were
+   compiling, so a loaded save came up flat brown [observed: #10203, #7294]. One that has failed for good,
    or is still being retried 15 s after it was asked for, is logged with its label and not
    waited for again.
 

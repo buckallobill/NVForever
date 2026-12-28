@@ -118,7 +118,7 @@
 //!   player at once, whether or not it saw the attack: it holds a grudge against the
 //!   player and is alarmed at the player's position. The area is the loaded cells: the
 //!   victim's own cell when that is an interior, else the exterior within
-//!   [`crate::combat_group::ALARM_RADIUS`] of the victim. A faction that tracks crime
+//!   [`crate::combat_group::FAR_ALARM_RADIUS`] of the victim. A faction that tracks crime
 //!   also makes the player its enemy from then on (`Game::crime_enemy`), so its members
 //!   elsewhere are hostile too. Before this an ally's first hits were tolerated,
 //!   assistance never fought the helper's own ally, and an Evil victim's kill was no
@@ -571,7 +571,7 @@ impl Game<'_> {
                 let near = if indoors {
                     self.cell_of(m) == cell
                 } else {
-                    self.cell_of(m).is_some_and(|c| crate::functions::fo3::exterior(self, c)) && (at[0] - victim_at[0]).hypot(at[1] - victim_at[1]) <= crate::combat_group::ALARM_RADIUS
+                    self.cell_of(m).is_some_and(|c| crate::functions::fo3::exterior(self, c)) && (at[0] - victim_at[0]).hypot(at[1] - victim_at[1]) <= crate::combat_group::FAR_ALARM_RADIUS
                 };
                 if !near || !factions_of(self, m).contains(&faction) || self.provocations.holds(m, FormId::PLAYER_REF) {
                     continue;

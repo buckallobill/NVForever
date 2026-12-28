@@ -1271,7 +1271,7 @@ fn predicate_fixture() -> Fixture {
         0x865,
         &[
             sub(b"EDID", z("OwnYsiPoison")),
-            sub(b"FULL", z("Viper Venom")),
+            sub(b"FULL", z("Asp Venom")),
             sub(b"DATA", 0.5f32.to_le_bytes().to_vec()),
             sub(b"ENIT", enit_poison),
             sub(b"EFID", 0x861u32.to_le_bytes().to_vec()),

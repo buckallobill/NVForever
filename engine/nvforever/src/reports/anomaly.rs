@@ -575,7 +575,7 @@ mod tests {
         assert_eq!(kind("WARN", "player fell through at (1, 2, -900), terrain z 100: back on the ground"), Some("fell_out_of_world"));
         assert_eq!(kind("WARN", "player fell out of interior 00106185 at (1, 2, 3), lowest collision z -40: back to where they last stood"), Some("fell_out_of_world"));
         assert_eq!(kind("WARN", "player stood at the world origin (0, 0, 2), terrain z 7256, not where the game put them: back to (-68375, 4800, 8650.0)"), Some("fell_out_of_world"));
-        assert_eq!(kind("INFO", "ai [12.0] Sunny: cannot reach the place of 0012AB34: no path"), Some("path_failure"));
+        assert_eq!(kind("INFO", "ai [12.0] Penny: cannot reach the place of 0012AB34: no path"), Some("path_failure"));
         assert_eq!(kind("WARN", "model not loaded: meshes\\x.nif: broken"), Some("missing_asset"));
         // #3045: whose file a missing model is, and the base game's own dangling names.
         let mut sources = crate::reports::asset_sources::Sources::default();

@@ -197,7 +197,7 @@ mod tests {
     use nvf_signal::wire::BrowseRow;
 
     fn row(code: &str, protocol: u32, hash: &str, km: Option<u32>) -> BrowseRow {
-        BrowseRow { code: code.into(), title: "t".into(), host_name: "h".into(), host_fp: "0123456789abcdef".into(), place: "Goodsprings".into(), players: 2, max_players: 6, locked: false, friendly_fire: false, plugins: 3, region: "OC/AU".into(), km, age: 5, protocol, build: "0.8.1".into(), origin: "lootjunkieazza/nvforever".into(), load_order_hash: hash.into() }
+        BrowseRow { code: code.into(), title: "t".into(), host_name: "h".into(), host_fp: "0123456789abcdef".into(), place: "Dustyhollow".into(), players: 2, max_players: 6, locked: false, friendly_fire: false, plugins: 3, region: "OC/AU".into(), km, age: 5, protocol, build: "0.8.1".into(), origin: "lootjunkieazza/nvforever".into(), load_order_hash: hash.into() }
     }
 
     #[test]
@@ -220,10 +220,10 @@ mod tests {
     #[test]
     fn a_listing_only_for_public_or_locked_lobbies() {
         let private = HostOptions::default();
-        assert!(listing_for(&private, "Veronica", "Goodsprings", false, 3).is_none() && !listed(&private));
+        assert!(listing_for(&private, "Valentia", "Dustyhollow", false, 3).is_none() && !listed(&private));
         let public = HostOptions { public: true, ..Default::default() };
-        let l = listing_for(&public, "Veronica", "Goodsprings", true, 3).unwrap();
-        assert_eq!((l.title.as_str(), l.locked, l.public), ("Veronica's game", false, true));
+        let l = listing_for(&public, "Valentia", "Dustyhollow", true, 3).unwrap();
+        assert_eq!((l.title.as_str(), l.locked, l.public), ("Valentia's game", false, true));
         let locked = HostOptions { password: "x".into(), ..Default::default() };
         let l = listing_for(&locked, "V", "", false, 0).unwrap();
         assert!(l.locked && !l.public && listed(&locked), "a private lobby with a password is made locked, not listed");

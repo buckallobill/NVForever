@@ -1,0 +1,92 @@
+name: dxc
+
+# Builds dxcompiler.dll, Microsoft's DirectX shader compiler, from its open source for the
+# Windows packages (#10259). Started by hand only (Actions tab > dxc > Run workflow); it is
+# not one of the checks. The owner decided on 2026-12-27 to ship DXC once its licence was
+# confirmed: Microsoft's ready-made DLL is not shipped (its licence terms could not be
+# confirmed), the source at the pinned tag is under the University of Illinois/NCSA licence,
+# so the DLL is built here from that source alone. dxil.dll is not needed (the compiler
+# validates by itself since v1.8.2505, #10259).
+#
+# The tag and its full commit id are pinned in tools/release/dxc/dxc.json; the job checks
+# the tag still names that commit. It keeps dxcompiler.dll, dxcompiler.dll.sha256,
+# BUILD-INFO.txt, LICENSE.TXT and ThirdPartyNotices.txt as the artifact `dxc-<tag>`.
+# Putting the checksum in dxc.json and the file where release.yml and nightly.yml fetch it
+# (the DXC_URL variable) is a step for a person after review: docs/releasing.md.
+# No secrets; read-only token.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Pinned tag and commit
+        id: pin
+        shell: bash
+        run: python tools/release/dxc.py pin | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          repository: microsoft/DirectXShaderCompiler
+          ref: ${{ steps.pin.outputs.commit }}
+          path: dxc-src
+          submodules: recursive
+          persist-credentials: false
+      # The checkout is by commit; the tag must still name that commit (an annotated tag is
+      # read through its peeled line).
+      - name: The tag names the pinned commit
+        shell: bash
+        env:
+          TAG: ${{ steps.pin.outputs.tag }}
+          COMMIT: ${{ steps.pin.outputs.commit }}
+        run: |
+          head=$(git -C dxc-src rev-parse HEAD)
+          tagged=$(git ls-remote https://github.com/microsoft/DirectXShaderCompiler "refs/tags/$TAG" "refs/tags/$TAG^{}" | awk '{print $1}' | tail -1)
+          echo "checked out $head; $TAG names $tagged; pinned $COMMIT"
+          if [ "$head" != "$COMMIT" ] || [ "$tagged" != "$COMMIT" ]; then
+            echo "::error file=tools/release/dxc/dxc.json::$TAG names $tagged, checkout $head, pinned $COMMIT"
+            exit 1
+          fi
+      # The project's own CMake steps (docs/BuildingAndTestingDXC.rst at the tag): its
+      # predefined cache, a Release build, the Visual Studio generator; x64. Only the
+      # dxcompiler target is built.
+      # The tests and the DXBC converter are turned off after the cache (a -D after -C
+      # wins). The cache turns HLSL_INCLUDE_TESTS and SPIRV_BUILD_TESTS on, and on Windows
+      # the HLSL tests add projects/dxilconv/unittests, which need Microsoft's TAEF test
+      # framework: run 52210314081 stopped at Configure with "Unable to find TAEF
+      # binaries" [observed]. LLVM_INCLUDE_TESTS is on by default. HLSL_BUILD_DXILCONV adds
+      # projects/dxilconv, the old DXBC-to-DXIL converter, which dxcompiler does not link
+      # [documented: tools/clang/tools/dxcompiler/CMakeLists.txt and projects/CMakeLists.txt
+      # at the pinned commit]. None of them is needed for dxcompiler.dll (#10259).
+      - name: Configure
+        shell: bash
+        run: >-
+          cmake -S dxc-src -B build -C dxc-src/cmake/caches/PredefinedParams.cmake
+          -DCMAKE_BUILD_TYPE=Release -A x64
+          -DHLSL_INCLUDE_TESTS=OFF -DSPIRV_BUILD_TESTS=OFF -DLLVM_INCLUDE_TESTS=OFF
+          -DHLSL_BUILD_DXILCONV=OFF
+      - name: Build dxcompiler.dll
+        shell: bash
+        run: cmake --build build --config Release --target dxcompiler --parallel
+      - name: Artifact files
+        shell: bash
+        run: |
+          info="runner: ${ImageOS:-?} ${ImageVersion:-?}; $(cmake --version | head -1)"
+          # With the Visual Studio generator the DLL is in build/Release/bin (LLVM_RUNTIME_OUTPUT_INTDIR
+          # is <build>/<config>/bin on Windows [documented: CMakeLists.txt at the pinned
+          # commit]); the whole build folder is searched, and anything but one copy fails.
+          python tools/release/dxc.py artifact --src dxc-src --build build --out dxc-out --info "$info"
+          cat dxc-out/BUILD-INFO.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dxc-${{ steps.pin.outputs.tag }}
+          path: dxc-out/*
+          if-no-files-found: error
+          retention-days: 90

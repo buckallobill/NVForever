@@ -50,7 +50,7 @@
     {"op": "advance_seconds", "seconds": 2},
     {"op": "get_quest", "quest": "DLC03WQ01", "fields": ["stage", "objective.100.displayed"], "label": "milestone: DLC03WQ01 100, report to Lepelletier"},
     {"op": "move_player", "to": "DLC03LepelletierRef"},
-    {"op": "talk", "actor": "DLC03LepelletierRef", "label": "lepelletier: did you take care of them"},
+    {"op": "talk", "actor": "DLC03LepelletierRef", "label": "lepelletier: asks about the raiders"},
     {"op": "choose", "topic": "DLC03WQ01Completed2", "label": "dealt with the ringleader"},
     {"op": "choose", "topic": "DLC03WQ01RewardA1", "label": "reward? (stage 150)"},
     {"op": "wait_talk"},

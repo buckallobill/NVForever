@@ -184,6 +184,27 @@ fn a_placed_clone_placed_again_after_set_model_path_draws_the_new_model() {
     assert!(!g.events.iter().any(|e| matches!(e.kind, fnv_game::trace::EventKind::CallFailed { .. })));
 }
 
+/// #9453: several pickups in a row with the one clone, its model set to the taken item's
+/// before each placement and the reference taken away again before the next. Each is placed
+/// with its own item's model from the start, never with the one before it.
+#[test]
+fn each_pickup_with_one_clone_is_placed_with_its_own_item_s_model() {
+    let f = fixture();
+    let mut g = game(&f);
+    let clone = "ref ownBase\nBegin Function {}\nlet ownBase := TempCloneForm OwnedProjectileBase 1\nSetFunctionValue ownBase\nEnd";
+    let XVal::Ref(base) = g.run_query(clone, Default::default()).unwrap() else { panic!("expected a form") };
+    let mut placed_ids = std::collections::BTreeSet::new();
+    for item in ["rifle", "mine", "grenade", "book", "mine"] {
+        let path = format!("owned\\{item}.nif");
+        let set = fnv_extender::nvse::call(&mut g, &Default::default(), "setmodelpath", None, &[XVal::Str(path.clone()), XVal::Ref(base)]).unwrap();
+        assert_eq!(set, Ok(XVal::Num(1.0)), "{item}");
+        let placed = g.create_at(FormId(base), None, [0.0; 3], [0.0; 3]).unwrap();
+        assert!(placed_ids.insert(placed), "a reference of its own, not the last pickup's");
+        assert_eq!(g.world.temporary_scene_placement(placed).unwrap().model_override, Some(path));
+        g.world.set_deleted(placed, true).unwrap();
+    }
+}
+
 #[test]
 fn deleting_a_scene_clone_preserves_its_tombstone_through_the_save_boundary() {
     let f = fixture();

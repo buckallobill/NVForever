@@ -1,4 +1,4 @@
-# Co-op: a guest who enters a place before the host (#6200)
+# Co-op: a guest who enters a place before the host (#6200, #8260)
 
 The host's world runs every script and trigger of a co-op game; each other player is a
 stand-in actor in it (`fnv_game::Game::coop_actors`). A guest's own game holds its placed
@@ -52,6 +52,14 @@ A script **only sets the world up** when all of it, not the trigger block alone,
 A script that fails one of these waits for the host, as every trigger did before. So a mistake
 in this rule leaves a place as it was, and does not move the host's story or player.
 
+**Random encounters** (#8260). The trigger of a random encounter (`Game::coop_encounters`: an
+ambush brought in, or the trigger that tells a den somebody came) passes by the same tests,
+with one difference: it may name the encounters' own quests, where those quests' scripts pass
+the first two tests, and whom such a quest names is not the story's. A shared encounter runs
+in the host's world, with its variables there, so every player meets the same one. A perk
+trigger keeps its per-player rule even in an ambush. Other triggers that act on the player
+stay the host's.
+
 ## How it runs [design]
 
 - `OnTriggerEnter player`, `OnTrigger player` and `OnTriggerLeave player` take the guest's
@@ -72,7 +80,8 @@ in this rule leaves a place as it was, and does not move the host's story or pla
 - A guest is in a trigger only in the trigger's own worldspace or interior: the host has the
   cells round every player loaded at once, and two places can share coordinates.
 - A guest whose cell unloads behind it, or whose game ends, leaves the trigger with its Leave,
-  as the host's player does (#2449).
+  as the host's player did until #10248 (#2449); the host's player is now kept inside while
+  away (trigger-occupancy.md §5).
 
 ## Facts from the game's data
 
@@ -87,7 +96,9 @@ in this rule leaves a place as it was, and does not move the host's story or pla
 
 ## Not covered
 
-- Random encounters' triggers: #8260.
+- What a random encounter shows from a GameMode block is shown to the host: nobody walked into
+  anything. The block's distance and cell questions already take the nearest player.
+- An encounter's trigger that starts a quest (StartQuest) waits for the host.
 - A trigger whose script makes somebody speak (Say, SayTo) waits for the host.
 - A trigger with a message box, or a message with buttons or variables to fill in, waits for the
   host. (In a perk trigger such a message is dropped for a guest, as before.)

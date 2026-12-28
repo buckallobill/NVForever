@@ -54,7 +54,14 @@ total = 3488
 # its own milestones.
 # lines.said 2507 -> 2508, results info 1673 -> 1675 (#1113): that-lucky-old-sun says goodbye
 # to Fantastic, whose GOODBYE line 0x000E360D (begin and end scripts) gives the password note.
-touched = 1208
+# 1208 -> 1193 (blocks.run 1665 -> 1644): #9001 (d74695d21, #6018), a disabled actor runs no
+# OnLoad when its cell loads, only when it is enabled (docs/spec-notes/scripts.md §7.2). The
+# 21 blocks lost are all OnLoad blocks of NPC and creature scripts, none is gained, and every
+# one of those scripts has placed actors that start disabled, by their own flag or an enable
+# parent. No stage, completed quest or result script is
+# lost [measured 2026-12-28: fnvtool script cover --log-dir, builds of 2026-12-20
+# and 2026-12-27 over the same chains] (#9815).
+touched = 1193
 
 [summary.blocks]
 total = 5690
@@ -70,7 +77,8 @@ total = 5690
 # 1662 -> 1665 (#5948): main dbe5def64 runs more since 3c64e25a9, merged through dialogue,
 # runner and walkthrough changes (#5761 the Hoover Dam panel's dead actor, #5479 Crocker's
 # force greet, #5482 Edwards's escort, #5494, #5472 and others); not traced line by line.
-run = 1665
+# 1665 -> 1644: #9001, under summary.scripts.
+run = 1644
 
 [summary.lines]
 total = 28896
@@ -108,7 +116,9 @@ total = 28896
 # fnvtool script run on b93e6d606 against c47bd5779]. fail-killed-givers-2 now says
 # 0x00175180 where it said 0x00175187 (same count).
 # 2512 -> 2558: #8178, the Think Tank's first talk (under summary.stages).
-said = 2558
+# 2558 -> 2559: the chain boone-bill-of-sale-first (#9780) says 0x0015E42C, which no other
+# chain says [measured 2026-12-28, as under summary.scripts].
+said = 2559
 
 [summary.actors]
 with_lines = 704

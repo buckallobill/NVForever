@@ -14,6 +14,7 @@ NVForever only reads the game's `Data` folder and never writes into the game fol
 | `nvf-viewer(.exe)` | the asset viewer: meshes, textures and animations from your data |
 | `fnvtool(.exe)` | the command-line tool: setup, paths, archive and plugin inspection as JSON |
 | `nvforever.cmd` / `.sh`, `nvf-viewer.cmd` / `.sh` | launchers that point the programs at `schemas/` beside them |
+| `dxcompiler.dll` (Windows, when present) | the DirectX shader compiler, built by the project from Microsoft's open source (NCSA licence: `DXC-LICENSE.TXT`, `DXC-ThirdPartyNotices.txt`); on DX12 the game compiles its shaders with it, with Windows' own compiler without it |
 | `schemas/` | record, NIF and script-function schemas the programs read at start-up |
 
 ## Running

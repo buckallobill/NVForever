@@ -324,7 +324,7 @@ pub(super) fn game_allows(game:Option<&fnv_game::Game<'_>>,creator:Option<&crate
 }
 #[derive(SystemParam)]
 struct Admission<'w,'s> {
-    live: LiveAdmission<'w,'s>, script: Option<Res<'w,crate::script::ScriptState>>,
+    live: LiveAdmission<'w,'s>, script: Option<ResMut<'w,crate::script::ScriptState>>,
 }
 impl Admission<'_,'_> {
     fn allows(&self, frame:Frame, id:u64)->bool { self.live.allows(frame,id) }
@@ -366,8 +366,26 @@ fn available(world: &mut fnv_sim::World<'_>, m: &MenuModel, token: RowToken, amo
     let reserved = if row.bartered { 0 } else { t.offered[source as usize].get(&row.units()).copied().unwrap_or(0) };
     world.inventory_mut(holder).is_ok_and(|inventory| inventory.count_at(row.item, row.pick()) >= amount.saturating_add(reserved))
 }
+/// Re-read the trade through the Code Mods `barter-price` hook when a runtime is
+/// present, so a held tap compares against the same hooked prices the player was
+/// shown (#9718). Without a runtime it is the plain refresh.
+fn refresh_dispatched(m: &mut MenuModel, sim: &mut crate::sim::SimState, mut script: Option<&mut crate::script::ScriptState>) -> Result<(), fnv_sim::world::SimError> {
+    match script.as_mut().and_then(|s| s.rt.as_mut()) {
+        Some(rt) => {
+            let mut quote = |w: &mut fnv_sim::World<'static>, vendor: fnv_sim::FormId, item: fnv_sim::FormId, buying: bool, caps: f32| -> f32 {
+                std::mem::swap(&mut rt.game.world, w);
+                let quoted = rt.game.barter_quote(vendor, item, buying, f64::from(caps)) as f32;
+                std::mem::swap(&mut rt.game.world, w);
+                quoted
+            };
+            m.refresh_with_quote(&mut sim.world, &mut quote)
+        }
+        None => m.refresh(&mut sim.world),
+    }
+}
+
 fn dispatch(mut state: ResMut<TouchBarter>, options: Res<Options>, mut active: ResMut<ActiveMenu>,
-    mut sim: ResMut<crate::sim::SimState>, admission: Admission, mut guards: ResMut<commit::Guards>, mut out: MessageWriter<MenuInput>) {
+    mut sim: ResMut<crate::sim::SimState>, mut admission: Admission, mut guards: ResMut<commit::Guards>, mut out: MessageWriter<MenuInput>) {
     let Some(pending) = state.pending.take() else { return };
     let Some(frame) = state.frame.filter(|_| options.enabled && state.visible()) else { return };
     let Some(m) = active.0.as_mut().filter(|m| session(m) == Some(pending.identity.session)) else { return };
@@ -379,7 +397,7 @@ fn dispatch(mut state: ResMut<TouchBarter>, options: Res<Options>, mut active: R
     let stage = matches!(&pending.action, Action::Stage(..));
     match pending.action {
         Action::Select(t) | Action::Stage(t, _) => {
-            if m.quantity.is_some() || m.refresh(&mut sim.world).is_err() || !t.same(m)
+            if m.quantity.is_some() || refresh_dispatched(m, &mut sim, admission.script.as_deref_mut()).is_err() || !t.same(m)
                 || (stage && !available(&mut sim.world, m, t, if all { t.count } else { 1 })) { changed(m); return; }
             out.write(MenuInput(Command::Expect(t.guard(m, stage))));
             let token = guards.arm(pending.id, frame, pending.identity, state.revision,
@@ -387,7 +405,7 @@ fn dispatch(mut state: ResMut<TouchBarter>, options: Res<Options>, mut active: R
             out.write(MenuInput(Command::CommitBarter(token)));
         }
         Action::Accept(quote) => {
-            if m.quantity.is_some() || m.refresh(&mut sim.world).is_err() || Quote::of(m).as_ref() != Some(&quote) { changed(m); return; }
+            if m.quantity.is_some() || refresh_dispatched(m, &mut sim, admission.script.as_deref_mut()).is_err() || Quote::of(m).as_ref() != Some(&quote) { changed(m); return; }
             let token = guards.arm(pending.id, frame, pending.identity, state.revision, commit::Expected::Accept(quote));
             out.write(MenuInput(Command::CommitBarter(token)));
         }
@@ -407,7 +425,7 @@ fn dispatch(mut state: ResMut<TouchBarter>, options: Res<Options>, mut active: R
             if amount.is_some_and(|amount| m.quantity.is_none_or(|q| q.amount != amount)) { changed(m); return; }
             if cmd == Command::AmountOk && !RowToken::at(m, expected.side, expected.row)
                 .is_some_and(|row| available(&mut sim.world, m, row, m.quantity.unwrap().amount)) {
-                m.quantity = None; let _ = m.refresh(&mut sim.world); changed(m); return;
+                m.quantity = None; let _ = refresh_dispatched(m, &mut sim, admission.script.as_deref_mut()); changed(m); return;
             }
             let Some(row) = RowToken::at(m, expected.side, expected.row) else { return; };
             let token = guards.arm(pending.id, frame, pending.identity, state.revision,

@@ -208,8 +208,18 @@ pub fn complete_all_objectives(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Val
         def.objective_order.iter().copied().filter(|i| seen.insert(*i)).collect()
     };
     for i in ids {
+        // An objective never shown (nor touched) before is only completed here: it does not
+        // become GetCurrentObjective's answer, which follows objectives as they are first
+        // shown or set (#9930) [hypothesis: the capture p55e did not complete objectives
+        // that were never shown]. No callback runs for one not displayed, so nothing else
+        // can change the answer meanwhile.
+        let fresh = !g.quest_state(q).objectives.contains_key(&i);
+        let answer = g.other.last_current_objective;
         // Also on a completed or failed quest (`Game::set_objective_whatever`).
         g.set_objective_whatever(q, i, None, Some(true));
+        if fresh {
+            g.other.last_current_objective = answer;
+        }
     }
     none()
 }

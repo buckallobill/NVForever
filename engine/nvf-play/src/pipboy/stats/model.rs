@@ -324,7 +324,7 @@ mod tests {
         assert_eq!(modified_mark(34.0, 32.0), Some("(+)"));
         assert_eq!(modified_mark(30.0, 32.0), Some("(-)"));
         assert_eq!(modified_mark(32.2, 32.0), None);
-        assert_eq!(hint_text("Stimpak", 9), "(9) Stimpak");
+        assert_eq!(hint_text("Stimlet", 9), "(9) Stimlet");
     }
 
     #[test]
@@ -352,7 +352,7 @@ mod tests {
         assert_eq!(refusal(DOCTORS_BAG, Some(2), 1, (100.0, 100.0), &arm, true), None);
         assert_eq!(refusal(DOCTORS_BAG, Some(3), 1, (100.0, 100.0), &arm, true).as_deref(), Some("the right arm is not hurt"));
         assert_eq!(refusal_with(DOCTORS_BAG, Some(3), 1, (100.0, 100.0), &arm, true, true), None);
-        assert_eq!(hint_text("RadAway", 0), "RadAway");
+        assert_eq!(hint_text("Raygone", 0), "Raygone");
     }
 
     #[test]

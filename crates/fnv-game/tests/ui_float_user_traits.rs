@@ -511,10 +511,10 @@ fn string_setters_materialize_user_traits_and_refresh_template_text_copies() {
     assert_eq!(get_str(&mut game, r"HudMainMenu\NotifHost\_i"), "");
 
     // Materialize `_s` and `_i` on NotifHost via SetUIString and verify `<copy src="parent()" .../>` updates.
-    assert_eq!(call(&mut game, "SetUIString", &[path(r"HudMainMenu\NotifHost\_s"), path("10mm Round (10) added")]), 1.0);
+    assert_eq!(call(&mut game, "SetUIString", &[path(r"HudMainMenu\NotifHost\_s"), path("11mm Round (10) added")]), 1.0);
     assert_eq!(call(&mut game, "SetUIString", &[path(r"HudMainMenu\NotifHost\_i"), path(r"Interface\Icons\ammo.dds")]), 1.0);
-    assert_eq!(get_str(&mut game, r"HudMainMenu\NotifHost\_s"), "10mm Round (10) added");
-    assert_eq!(get_str(&mut game, r"HudMainMenu\NotifHost\s\string"), "10mm Round (10) added");
+    assert_eq!(get_str(&mut game, r"HudMainMenu\NotifHost\_s"), "11mm Round (10) added");
+    assert_eq!(get_str(&mut game, r"HudMainMenu\NotifHost\s\string"), "11mm Round (10) added");
     assert_eq!(get_str(&mut game, r"HudMainMenu\NotifHost\i\string"), r"Interface\Icons\ammo.dds");
 
     // Instantiate template clone with trailing backslash, then materialize `_s` on the
@@ -525,9 +525,9 @@ fn string_setters_materialize_user_traits_and_refresh_template_text_copies() {
     let icon = get_str(&mut game, r"HudMainMenu\NotifHost\_i");
     assert_eq!(call(&mut game, "SetUIString", &[path(r"HudMainMenu\NotifHost\1\_s"), path(&msg)]), 1.0);
     assert_eq!(call(&mut game, "SetUIString", &[path(r"HudMainMenu\NotifHost\1\_i"), path(&icon)]), 1.0);
-    assert_eq!(get_str(&mut game, r"HudMainMenu\NotifHost\1\_s"), "10mm Round (10) added");
-    assert_eq!(get_str(&mut game, r"HudMainMenu\NotifHost\1\txt\string"), "10mm Round (10) added");
-    assert_eq!(get_str(&mut game, r"HudMainMenu\NotifHost\1\shd\string"), "10mm Round (10) added");
+    assert_eq!(get_str(&mut game, r"HudMainMenu\NotifHost\1\_s"), "11mm Round (10) added");
+    assert_eq!(get_str(&mut game, r"HudMainMenu\NotifHost\1\txt\string"), "11mm Round (10) added");
+    assert_eq!(get_str(&mut game, r"HudMainMenu\NotifHost\1\shd\string"), "11mm Round (10) added");
     assert_eq!(get_str(&mut game, r"HudMainMenu\NotifHost\1\ico\filename"), r"Interface\Icons\ammo.dds");
 
     // SetUIStringEx and SetUIStringAlt also materialize missing underscore-prefixed user traits.

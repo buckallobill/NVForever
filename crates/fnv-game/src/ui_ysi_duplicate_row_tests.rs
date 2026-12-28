@@ -83,13 +83,13 @@ fn duplicate_named_sibling_rows_each_get_one_icon_and_never_pile_up_on_first_row
     // at different conditions in Pip-Boy Weapons).
     let list = "InventoryMenu/IM_InventoryList";
     let r0 = ui
-        .add_code_tile_from_template(&src, list, "IM_InventoryListTemplate", Some("Varmint Rifle"))
+        .add_code_tile_from_template(&src, list, "IM_InventoryListTemplate", Some("Varnish Rifle"))
         .unwrap();
     let r1 = ui
-        .add_code_tile_from_template(&src, list, "IM_InventoryListTemplate", Some("Varmint Rifle"))
+        .add_code_tile_from_template(&src, list, "IM_InventoryListTemplate", Some("Varnish Rifle"))
         .unwrap();
     let r2 = ui
-        .add_code_tile_from_template(&src, list, "IM_InventoryListTemplate", Some("Varmint Rifle"))
+        .add_code_tile_from_template(&src, list, "IM_InventoryListTemplate", Some("Varnish Rifle"))
         .unwrap();
 
     let d0 = YsiItemDisplay {
@@ -222,7 +222,7 @@ fn sync_row_icon_x_aligns_fresh_expression_row_after_update_and_is_idempotent() 
             &src,
             "InventoryMenu/IM_InventoryList",
             "IM_InventoryListTemplate",
-            Some("9mm Pistol"),
+            Some("7mm Pistol"),
         )
         .unwrap();
     let disp = YsiItemDisplay {

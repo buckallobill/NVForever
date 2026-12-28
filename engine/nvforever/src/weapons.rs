@@ -6,7 +6,7 @@
 
 use bevy::math::Affine3A;
 use bevy::prelude::*;
-use fnv_actor::weapon::{clip_path, mount_bones, sneak_clip_path, EquipClip, StanceFacts, WeaponAnim};
+use fnv_actor::weapon::{clip_path, mount_bones, power_armor_clip, sneak_clip_path, EquipClip, StanceFacts, WeaponAnim};
 use nvf_assets::actor::{bind_clip, ClipSource, PreparedPart, PreparedSkeleton, SpawnedActor};
 use nvf_assets::anim_play::{BlendPlayer, BoundClip, Layer};
 use nvf_play::combat::WeaponBroken;
@@ -76,7 +76,8 @@ pub struct Stance {
     /// The facts of the crouched draw cycle: each clip's crouched form where there is one,
     /// else the standing clip's.
     pub sneak_facts: StanceFacts,
-    /// The files of the clips an actor's kNVSE replacements gave ([`Stance::with_replacements`]),
+    /// The files of the clips an actor's kNVSE replacements or its power armour gave
+    /// ([`Stance::with_replacements`]),
     /// by clip and whether it is the crouched form; empty on the shared stance.
     pub replaced: BTreeMap<(EquipClip, bool), String>,
 }
@@ -201,14 +202,27 @@ impl Stance {
     /// Which of `files` (an actor's kNVSE replacements, `anim_paths::ActorAnimFiles`) take
     /// this shared stance's clips: the draw cycle's by file name (`anim_paths::replaced`),
     /// only where the stance has the clip [design], and the armed walks', runs' and turns'.
-    /// `exists`: whether the game has a file at a path.
-    pub fn replacements(&self, files: &[String], exists: impl Fn(&str) -> bool) -> StanceFiles {
+    /// In `power_armor` a clip's `pa*` form ([`power_armor_clip`]) comes before the clip
+    /// itself, among the actor's files and then among the game's, whose crouched holster
+    /// clips are of that form only (`pasneak2haholster.kf`); a file of the actor's for the
+    /// clip itself plays before the game's `pa*` one [design: a mod's clip for the weapon
+    /// stays in power armour]. `exists`: whether the game has a file at a path.
+    pub fn replacements(&self, files: &[String], power_armor: bool, exists: impl Fn(&str) -> bool) -> StanceFiles {
         let mut out = StanceFiles::default();
         for (crouched, clips) in [(false, &self.clips), (true, &self.sneak)] {
             for c in clips.keys() {
-                if let Some(f) = crate::anim_paths::replaced(files, &self.path_for(*c, crouched), &exists) {
+                let path = self.path_for(*c, crouched);
+                let armored = power_armor_clip(&path).filter(|_| power_armor);
+                let replaced = |p: &str| crate::anim_paths::replaced(files, p, &exists);
+                if let Some(f) = armored.as_deref().and_then(replaced).or_else(|| replaced(&path)).or_else(|| armored.clone().filter(|p| exists(p))) {
                     out.clips.insert((*c, crouched), f);
                 }
+            }
+        }
+        if power_armor && !self.sneak.is_empty() && !self.sneak.contains_key(&EquipClip::Holster) {
+            let path = format!("{}\\pasneak{}{}.kf", self.folder, self.prefix, EquipClip::Holster.stem());
+            if let Some(f) = crate::anim_paths::replaced(files, &path, &exists).or_else(|| exists(&path).then_some(path)) {
+                out.clips.insert((EquipClip::Holster, true), f);
             }
         }
         out.stand = crate::locomotion::replacement_files(files, &[&self.prefix]).into_iter().map(|(_, f)| f).collect();
@@ -642,6 +656,11 @@ pub fn spawn_model(
 ) -> SpawnedWeapon {
     let mut out = SpawnedWeapon::default();
     for s in part.shapes.iter().filter(|s| !s.cap) {
+        // No clip can reveal a block without a target name.
+        let unnamed = |n: &Option<String>| n.as_deref().is_none_or(str::is_empty);
+        if (s.initial_hidden && unnamed(&s.name)) || s.hidden_ancestors.iter().any(|a| unnamed(&a.name)) {
+            continue;
+        }
         let names = || s.ancestors.iter().filter_map(|(n, _)| n.as_deref()).chain(s.name.as_deref());
         let bone = names().find_map(|n| nvf_assets::actor::upb_bone(bones, n, &skel.by_name));
         let tr = Transform::from_matrix(Mat4::from(s.transform));
@@ -661,7 +680,14 @@ pub fn spawn_model(
         } else if let Some(g) = names().find_map(|n| gun_nodes.iter().find(|g| g.eq_ignore_ascii_case(n))) {
             out.gun.push((e, g.clone()));
         }
-        out.visibility.add_shape(e, names());
+        if s.is_initially_hidden() {
+            commands.entity(e).insert(Visibility::Hidden);
+        }
+        // The root transform is omitted from ancestors, but its hidden bit still applies.
+        let hidden = s.hidden_ancestors.iter().filter_map(|a| a.name.as_deref());
+        let ancestors = s.ancestors.iter().filter_map(|(n, _)| n.as_deref()).chain(hidden.clone());
+        let defaults = ancestors.map(|name| (name, !hidden.clone().any(|n| n == name)));
+        out.visibility.bind_shape(e, defaults.chain(s.name.as_deref().map(|name| (name, !s.initial_hidden))));
         if let Some(drawn) = bone.is_none().then(|| drawn_place(held, s)).flatten() {
             out.posed.push((e, tr, Transform::from_matrix(Mat4::from(drawn))));
         }
@@ -710,20 +736,26 @@ pub fn gun_shown(hold: &WeaponHold, name: &str, last: Option<bool>) -> bool {
 }
 
 /// [design, #2512] Visibility of model targets, shared by all shapes below each target.
-/// `PreparedPart` drops model-hidden geometry (`nvf-assets/src/actor.rs::prepare_part`),
-/// so retained shapes and their ancestors have a shown model default.
+/// Keep distinct defaults for identically named blocks. A matching clip drives both.
 #[derive(Default)]
 pub struct WeaponVisibility {
     nodes: Vec<(String, bool)>,
+    defaults: Vec<bool>,
     shapes: Vec<(Entity, Vec<usize>, Option<bool>)>,
 }
 
 impl WeaponVisibility {
+    #[cfg(test)]
     fn add_shape<'a>(&mut self, entity: Entity, names: impl Iterator<Item = &'a str>) {
+        self.bind_shape(entity, names.map(|n| (n, true)));
+    }
+
+    fn bind_shape<'a>(&mut self, entity: Entity, names: impl Iterator<Item = (&'a str, bool)>) {
         let mut targets = Vec::new();
-        for name in names {
-            let i = self.nodes.iter().position(|(n, _)| n.eq_ignore_ascii_case(name)).unwrap_or_else(|| {
-                self.nodes.push((name.to_string(), true));
+        for (name, shown) in names {
+            let i = self.nodes.iter().zip(&self.defaults).position(|((n, _), default)| *default == shown && n.eq_ignore_ascii_case(name)).unwrap_or_else(|| {
+                self.nodes.push((name.to_string(), shown));
+                self.defaults.push(shown);
                 self.nodes.len() - 1
             });
             if !targets.contains(&i) {
@@ -751,8 +783,8 @@ impl WeaponHold {
         let before: Vec<bool> = self.visibility.nodes.iter().map(|(_, shown)| *shown).collect();
         let stage = self.anim.stage;
         if self.visibility_stage != Some(stage) && stage != Stage::Drawn {
-            for (_, shown) in &mut self.visibility.nodes {
-                *shown = true;
+            for ((_, shown), default) in self.visibility.nodes.iter_mut().zip(&self.visibility.defaults) {
+                *shown = *default;
             }
         }
         self.visibility_stage = Some(stage);
@@ -779,7 +811,7 @@ pub fn reparent(mut commands: Commands, mut q: Query<ReparentItem>, parents: Que
         for (node, shown) in w.part_visibility(pose.and_then(|p| p.weapon_visibility.as_ref())) {
             info!("npc weapon part: {} {node} {}", name.map_or("actor", |n| n.as_str()), if shown { "shown" } else { "hidden" });
         }
-        let WeaponVisibility { nodes, shapes } = &mut w.visibility;
+        let WeaponVisibility { nodes, shapes, .. } = &mut w.visibility;
         for (e, targets, last) in shapes {
             // [design, #2512] Package hiding masks clip state without changing it;
             // back-mounted shapes do not inherit the Weapon node's visibility.
@@ -947,10 +979,10 @@ pub(crate) mod tests {
         ]
         .map(String::from)
         .to_vec();
-        let want = shared.replacements(&files, |_| false);
+        let want = shared.replacements(&files, false, |_| false);
         assert_eq!(want.clips.keys().copied().collect::<Vec<_>>(), [(EquipClip::Equip, false), (EquipClip::Aim, false), (EquipClip::Unequip, false)]);
         assert_eq!((want.stand.len(), want.sneak.len()), (1, 1));
-        assert!(shared.replacements(&files[3..5], |_| false).is_empty(), "nothing of this stance");
+        assert!(shared.replacements(&files[3..5], false, |_| false).is_empty(), "nothing of this stance");
 
         let at = |f: &str| fnv_vfs::normalize(&format!(r"meshes\AnimGroupOverride\Mod\_male\{f}"));
         let (aim, equip) = (kf("mod aim", 3.0, &[]), kf("mod equip", 0.8, &[(0.0, "prn: Bip01 R Hand"), (0.2, "Attach")]));
@@ -976,6 +1008,32 @@ pub(crate) mod tests {
         assert!(shared.replaced.is_empty() && shared.moves.is_empty());
     }
 
+    /// In power armour: the `pa*` files, the actor's own before the game's, and the clip
+    /// itself where there is none.
+    #[test]
+    fn power_armour_takes_the_pa_forms_of_the_stances_clips() {
+        let skel = skeleton();
+        let mut shared = Arc::try_unwrap(stance()).ok().expect("one owner");
+        for c in EquipClip::ALL {
+            shared.clips.insert(c, Arc::new(bind_clip(&skel, kf(c.stem(), 1.0, &[]))));
+        }
+        shared.sneak.insert(EquipClip::Aim, Arc::new(bind_clip(&skel, kf("sneakaim", 1.0, &[]))));
+        let stock = ["pa1hpaim.kf", "pa1hpequip.kf", "pa1hpunequip.kf", "pasneak1hpholster.kf"].map(|f| format!(r"meshes\characters\_male\{f}"));
+        let exists = |p: &str| stock.iter().any(|s| s == p);
+        let files = ["M\\_male\\pa1hpEquip.kf", "M\\_male\\1hpEquip.kf", "M\\_male\\1hpUnequip.kf"].map(String::from).to_vec();
+        let got = |files: &[String], armored| shared.replacements(files, armored, exists).clips.into_iter().map(|(k, f)| (k, f.to_ascii_lowercase())).collect::<Vec<_>>();
+        let of = |c, crouched, f: &str| ((c, crouched), f.to_string());
+        let (holster, aim) = (of(EquipClip::Holster, true, &stock[3]), of(EquipClip::Aim, false, &stock[0]));
+        let mut want = vec![holster.clone(), of(EquipClip::Equip, false, &stock[1]), aim.clone(), of(EquipClip::Unequip, false, &stock[2])];
+        want.sort();
+        assert_eq!(got(&[], true), want, "no pa1hpholster and no pasneak1hpaim: those stay");
+        let mut want = vec![holster, of(EquipClip::Equip, false, r"meshes\m\_male\pa1hpequip.kf"), aim, of(EquipClip::Unequip, false, r"meshes\m\_male\1hpunequip.kf")];
+        want.sort();
+        assert_eq!(got(&files, true), want);
+        assert!(got(&[], false).is_empty(), "no power armour: the shared clips");
+        assert_eq!(got(&files, false).len(), 2, "and the pa files of a mod are left out");
+    }
+
     /// #9842: files with more in their name than the stance's clips (`1hpAim v1.9.kf`).
     #[test]
     fn a_stance_takes_replacements_with_more_in_their_names() {
@@ -988,7 +1046,7 @@ pub(crate) mod tests {
         let files: Vec<String> = ["M\\_male\\1hpAim v1.9.kf", "M\\_male\\sneak1hpAim v1.9.kf", "M\\_male\\1hpAimUp v1.9.kf", "M\\_male\\1hpEquip_a.kf", "M\\_male\\1hpUnequip_partial.kf", "M\\_male\\1hpForward v1.9.kf"]
             .map(String::from)
             .to_vec();
-        let want = shared.replacements(&files, |p| p.eq_ignore_ascii_case(r"meshes\characters\_male\1hpequip_a.kf"));
+        let want = shared.replacements(&files, false, |p| p.eq_ignore_ascii_case(r"meshes\characters\_male\1hpequip_a.kf"));
         assert_eq!(
             want.clips.iter().map(|(k, f)| (*k, f.to_ascii_lowercase())).collect::<Vec<_>>(),
             [((EquipClip::Aim, false), "meshes\\m\\_male\\1hpaim v1.9.kf".to_string()), ((EquipClip::Aim, true), "meshes\\m\\_male\\sneak1hpaim v1.9.kf".to_string())],
@@ -1216,6 +1274,16 @@ pub(crate) mod tests {
         app.update();
         assert_eq!(visibility(&app, back), Visibility::Inherited);
         assert_eq!(visibility(&app, covered), Visibility::Hidden);
+    }
+
+    #[test]
+    fn hidden_weapon_targets_can_be_revealed_until_reset() {
+        let mut w = WeaponHold::new(stance(), true, 7);
+        w.visibility.bind_shape(Entity::PLACEHOLDER, [("Panel", false), ("Cover", false)].into_iter());
+        let show = visibility_clip(0.0, vec![("panel", vec![(0.0, true)]), ("cover", vec![(0.0, true)])]);
+        assert_eq!(w.part_visibility(Some(&(show, 0.0))), [("Panel".into(), true), ("Cover".into(), true)]);
+        w.anim.stage = Stage::Holstered;
+        assert_eq!(w.part_visibility(None), [("Panel".into(), false), ("Cover".into(), false)]);
     }
 
     #[test]

@@ -375,7 +375,7 @@ fn roles(binds: &[(Control, PadBinding)]) -> HashMap<GamepadButton, Roles> {
 
 /// Step the resolver each frame from the filtered controllers (`PreUpdate`, after the
 /// switching filter and before every reader).
-pub(crate) fn resolve(bindings: Option<Res<crate::bindings::Bindings>>, pads: super::ActionPads, time: Res<Time<Real>>, state: Option<Res<State<crate::PlayState>>>, mut r: ResMut<PadResolver>) {
+pub fn resolve(bindings: Option<Res<crate::bindings::Bindings>>, pads: super::ActionPads, time: Res<Time<Real>>, state: Option<Res<State<crate::PlayState>>>, mut r: ResMut<PadResolver>) {
     let Some(b) = bindings else { return };
     if b.device != crate::bindings::InputDevice::Controller || state.as_ref().is_some_and(|s| s.is_changed()) {
         r.clear();

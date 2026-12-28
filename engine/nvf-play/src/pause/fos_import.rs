@@ -18,7 +18,6 @@ use bevy::window::PrimaryWindow;
 #[cfg(windows)]
 use bevy::window::RawHandleWrapper;
 
-use fnv_save_convert::fos_convert::{convert_fos, ConvertOptions};
 use fnv_save::fos::{self, Fos, FosHeader};
 use fnv_util::words::{tr, trf};
 
@@ -149,7 +148,28 @@ fn scan(dirs: &[PathBuf]) -> Vec<Original> {
     saves
 }
 
+/// The host supplies conversion only. Play owns source access, validation and publication.
+pub type FosConversion = fn(&Fos, FosInputs, bool) -> Result<FosOutput, Box<dyn std::error::Error>>;
+
+#[derive(Resource, Clone, Copy)]
+pub struct FosImporter(pub FosConversion);
+
+pub struct FosOutput {
+    pub header: fnv_save::SaveHeader,
+    pub shot: Vec<u8>,
+    pub body: crate::save::SaveBody,
+    pub warnings: Vec<String>,
+    pub skipped: std::collections::BTreeMap<String, usize>,
+    pub missing_plugins: usize,
+    pub cosave_ignored: bool,
+}
+
 struct Context {
+    importer: FosImporter,
+    inputs: FosInputs,
+}
+
+pub struct FosInputs {
     pub data: &'static fnv_game::GameData,
     pub forms: &'static fnv_sim::FormStore,
     pub refs: &'static fnv_sim::RefTable,
@@ -157,15 +177,19 @@ struct Context {
 }
 
 fn context(
+    importer: FosImporter,
     play: &crate::PlayWorld,
     sim: &crate::sim::SimState,
     scripts: &crate::script::ScriptState,
 ) -> Option<Context> {
     Some(Context {
-        data: scripts.rt.as_ref()?.game.data,
-        forms: sim.forms,
-        refs: sim.refs,
-        plugins: crate::save::plugin_list(&play.0),
+        importer,
+        inputs: FosInputs {
+            data: scripts.rt.as_ref()?.game.data,
+            forms: sim.forms,
+            refs: sim.refs,
+            plugins: crate::save::plugin_list(&play.0),
+        },
     })
 }
 
@@ -197,17 +221,11 @@ fn convert(source: &Path, dir: &Path, context: Context) -> Result<Imported, Box<
     }
 
     let fos = Fos::parse(&fs::read(source)?)?;
-    let options = ConvertOptions {
-        plugins: context.plugins,
-        cosave_present: source.with_extension("nvse").is_file(),
-        ..Default::default()
-    };
-    let converted = convert_fos(&fos, context.data, context.forms, context.refs, &options)?;
+    let converted = (context.importer.0)(&fos, context.inputs, source.with_extension("nvse").is_file())?;
     let body = fnv_game::snapshot_serde::save_body_to_vec(&converted.body)?;
     let verified = fnv_game::snapshot_serde::save_body_from_slice(&body)?;
     verified.game.check()?;
 
-    let report = converted.report;
     let path = publish(
         dir,
         source,
@@ -217,15 +235,15 @@ fn convert(source: &Path, dir: &Path, context: Context) -> Result<Imported, Box<
         "save import: copied {} to {}; warnings: {:?}; skipped: {:?}",
         source.display(),
         path.display(),
-        report.warnings,
-        report.skipped,
+        converted.warnings,
+        converted.skipped,
     );
     Ok(Imported {
         path,
-        limited: !report.skipped.is_empty() || !report.warnings.is_empty(),
-        lost_inventory: lost_inventory(&report.skipped),
-        missing_plugins: report.missing_plugins.len(),
-        ignored_cosave: report.cosave_ignored,
+        limited: !converted.skipped.is_empty() || !converted.warnings.is_empty(),
+        lost_inventory: lost_inventory(&converted.skipped),
+        missing_plugins: converted.missing_plugins,
+        ignored_cosave: converted.cosave_ignored,
     })
 }
 
@@ -478,6 +496,7 @@ pub(super) struct Inputs<'w, 's> {
     windows: Query<'w, 's, (), With<PrimaryWindow>>,
     #[cfg(not(any(windows, target_os = "macos")))]
     _state: std::marker::PhantomData<&'s ()>,
+    importer: Option<Res<'w, FosImporter>>,
     play: Option<Res<'w, crate::PlayWorld>>,
     sim: Option<Res<'w, crate::sim::SimState>>,
     scripts: Option<Res<'w, crate::script::ScriptState>>,
@@ -485,7 +504,7 @@ pub(super) struct Inputs<'w, 's> {
 
 impl Inputs<'_, '_> {
     fn context(&self) -> Option<Context> {
-        context(self.play.as_deref()?, self.sim.as_deref()?, self.scripts.as_deref()?)
+        context(**self.importer.as_ref()?, self.play.as_deref()?, self.sim.as_deref()?, self.scripts.as_deref()?)
     }
 }
 
@@ -813,10 +832,24 @@ mod tests {
     fn test_context() -> Context {
         let game = crate::script::ScriptState::over_no_plugins().rt.unwrap().game;
         Context {
-            data: game.data,
-            forms: game.world.forms,
-            refs: game.world.placed,
-            plugins: Vec::new(),
+            importer: FosImporter(|_, _, cosave_ignored| {
+                let game = crate::script::ScriptState::over_no_plugins().rt.unwrap().game;
+                Ok(FosOutput {
+                    header: fnv_save::SaveHeader::new(fnv_save::SaveKind::Manual),
+                    shot: Vec::new(),
+                    body: crate::save::SaveBody::new(game.snapshot(), default()),
+                    warnings: default(),
+                    skipped: default(),
+                    missing_plugins: 0,
+                    cosave_ignored,
+                })
+            }),
+            inputs: FosInputs {
+                data: game.data,
+                forms: game.world.forms,
+                refs: game.world.placed,
+                plugins: Vec::new(),
+            },
         }
     }
 

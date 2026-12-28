@@ -21,7 +21,7 @@ impl CodeModV02 for P2c1Fixture {
 
         let _ = quests_world::register_quest(&QuestSpec {
             quest_key: "q_bounty".into(),
-            title: "Goodsprings Bounty".into(),
+            title: "Dustyhollow Bounty".into(),
             description: "Inspect the bounty board.".into(),
             priority: 60,
             active: true,
@@ -57,7 +57,7 @@ impl CodeModV02 for P2c1Fixture {
 
         let _ = rpg_economy::define_recipe(&RecipeSpec {
             recipe_key: "r_stim".into(),
-            name: "Bounty Stimpak".into(),
+            name: "Bounty Stimlet".into(),
             station: CraftingStation::Workbench,
             ingredients: vec![RecipeItem {
                 item: 0x253B5,
@@ -89,7 +89,7 @@ impl CodeModV02 for P2c1Fixture {
         if let Ok(term) = rpg_economy::open_terminal(&TerminalSpec {
             page_id: "root".into(),
             title: "BOUNTY BOARD".into(),
-            header: "GOODSPRINGS".into(),
+            header: "DUSTYHOLLOW".into(),
             body: "Choose an option.".into(),
             entries: vec![TerminalEntry {
                 id: "accept".into(),

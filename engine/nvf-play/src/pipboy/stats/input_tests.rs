@@ -214,7 +214,7 @@ fn hardcore_use_hints_targets_selected_hurt_limb_and_refuses_unhurt_limb() {
     ] {
         forms.bases.insert(id, BaseForm {
             id, sig: if id == DRBAG { *b"ALCH" } else { *b"NPC_" },
-            edid: None, name: Some("Doctor's Bag".into()), script: None,
+            edid: None, name: Some("Healer's Kit".into()), script: None,
             prompt: None, voice_filter: false, data,
         });
     }

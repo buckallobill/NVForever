@@ -9,6 +9,7 @@ args = ["--cell", "GSGeneralStore", "--play", "--no-voice", "--no-messages", "--
 run_seconds = 24
 expect = [
   { re = 'menu: open Barter', label = "the barter menu opens" },
-  { re = 'menu: meter of 10mm Pistol Condition at \d+ in, \d+ wide: clear of its title', label = "the condition meter stands past its label" },
+  # The card's label is CND since #7619, before that Condition (#10269).
+  { re = 'menu: meter of 10mm Pistol CND at \d+ in, \d+ wide: clear of its title', label = "the condition meter stands past its label" },
   { re = 'menu: meter of .* over its title', count = 0, label = "no meter covers its label" },
 ]

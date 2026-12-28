@@ -2,7 +2,7 @@
 name = "frame-telemetry-bad-aid"
 source = "docs/design/frame-telemetry.md section 1 and issue #1276: invalid capture seconds produce one warning and leave capture off"
 areas = ["renderer", "graphics", "profiling"]
-paths = ["engine/nvforever/src/frame_telemetry/", "engine/nvforever/build.rs", "engine/nvforever/src/main.rs"]
+paths = ["engine/nvforever/src/frame_telemetry/", "engine/nvforever/build.rs", "engine/nvforever/src/main.rs", "engine/nvf-cli/src/**", "engine/nvforever/src/cli.rs"]
 env = { NVF_PLAY_TEST_FRAME_TELEMETRY = "abc" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 15

@@ -21,6 +21,12 @@ Also print `GetModelPath` on both references.
 Report which model each reference draws before and after the cell reload, and the two
 printed paths.
 
+Also (#9453), the other order, in one script with no frame between: `SetModelPath` the clone
+to A and place it once, then `player.PlaceAtMe` it again and only then `SetModelPath` it to
+B. Which model does the second reference draw, on its first frame and a second later? Ours
+draws A, the model at the moment of placing [hypothesis]; a mod that places first and sets
+the model after would show the item before for as long as the reference stands.
+
 ## Answer in part, 2026-12-20 (capture job o48b_clone_model_change_9132) [observed]
 
 Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9, JIP LN 57.30, the 10 official masters, save nvftest, in GSDocMitchellHouse. `TempCloneForm` of `Barrel03static`

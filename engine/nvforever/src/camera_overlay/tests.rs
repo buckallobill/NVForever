@@ -918,7 +918,7 @@ fn attached_overlay_particle_consumer_reads_mutates_and_isolates_from_placed_sys
 
     // Seed two distinct live ParticleSystemDefs sharing the same name "OverlayEmitter":
     // one owned by the attached overlay entity, one owned by the placed reference.
-    let make_def = |rate: f32, life: f32| ParticleSystemDef {
+    let make_def = |rate: f32, life: f32| ParticleSystemDef { alpha_twice: false,
         name: "OverlayEmitter".into(),
         max: 32,
         material: Handle::default(),

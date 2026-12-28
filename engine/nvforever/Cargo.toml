@@ -38,11 +38,13 @@ nvf-dlss-files.workspace = true
 # Which build this is: stable or nightly, and the nightly's id (docs/design/nightly-channel.md §3).
 nvf-build.workspace = true
 fnv-save.workspace = true
+fnv-save-convert.workspace = true
 texpresso.workspace = true
 fnv-spt.workspace = true
 fnv-font.workspace = true
 nvf-play.workspace = true
 nvf-tool-kit.workspace = true
+nvf-coop-voice.workspace = true
 # Split screen asks which controllers connected with no mapping (split.rs, #6303); the
 # vendored gilrs bevy_gilrs already builds (engine/vendor/README.md). Apache-2.0/MIT.
 gilrs = "0.11"
@@ -70,6 +72,7 @@ fnv-extender.workspace = true
 fnv-script.workspace = true
 fnv-voice.workspace = true
 clap.workspace = true
+nvf-cli.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 same-file = "1"
@@ -179,6 +182,7 @@ libc = "0.2"
 winresource = "0.1"
 
 [dev-dependencies]
+nvf-cli = { workspace = true, features = ["test-support"] }
 tempfile = "3"
 wat = "=1.263.0"
 fnv-ui.workspace = true
@@ -209,7 +213,7 @@ default = ["intro-video"]
 intro-video = ["nvf-play/intro-video"]
 # The developer aids of src/dev_aids.rs (the debug variables and tune files of the volumetric clouds
 # and the light in the air, `--preview-weather`, nvf-play's `NVF_PLAY_TEST_SHOT_DIFF`), which tests and debug builds have anyway; not for release builds.
-dev-aids = ["nvf-play/dev-aids"]
+dev-aids = ["nvf-cli/dev-aids", "nvf-play/dev-aids"]
 # Bevy's spans for the in-engine span profile (profile.rs, NVF_PLAY_TEST_PROFILE); not for
 # release builds.
 profile = ["bevy/trace", "fnv-phys/solver-timers"]

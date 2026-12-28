@@ -3,7 +3,7 @@ name = "save-days-write"
 source = "#1607: a new game starts at --day 30, then GameDaysPassed is set to 25.375 and saved; save-days-load reads it back, so run them together"
 note = "GameDaysPassed runs on with the clock, a hundredth of a day in 28.8 s of play at TimeScale 30, so the patterns leave it room. The fraction is on purpose: the residents' start clock is in whole days, so a write of it over the save shows as 25.0x (or the plugins' 5.00)"
 areas = ["save", "ai"]
-paths = ["engine/nvforever/src/residents.rs", "engine/nvforever/src/main.rs", "engine/nvforever/src/sky.rs", "engine/nvf-play/src/script.rs", "engine/nvf-play/src/save.rs", "crates/fnv-save/"]
+paths = ["engine/nvforever/src/residents.rs", "engine/nvforever/src/main.rs", "engine/nvf-cli/src/**", "engine/nvforever/src/cli.rs", "engine/nvforever/src/sky.rs", "engine/nvf-play/src/script.rs", "engine/nvf-play/src/save.rs", "crates/fnv-save/"]
 env = { NVFOREVER_HOME = "save-days-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_CONSOLE = "19:getglobalvalue GameDaysPassed;20:set GameDaysPassed to 25.375;21:getglobalvalue GameDaysPassed;save smoke-days;22:close" }
 args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700", "--no-voice", "--day", "30"]
 run_seconds = 26

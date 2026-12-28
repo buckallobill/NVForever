@@ -963,9 +963,9 @@ fn an_actor_hit_by_another_fights_it_but_not_an_ally() {
 fn an_actor_that_starts_fighting_alarms_its_allies_near_it() {
     // Alarms (combat-ai.md §12.3): Own starts fighting the player; the helper, its ally
     // that Helps Allies, 1,000 units off, is alarmed (Cause::Ally) and takes up the fight;
-    // a second rat 3,000 units off is beyond ALARM_RADIUS.
+    // a second rat is just beyond its alarm reach (`Game::alarm_reach`).
     use fnv_game::awareness::Change;
-    use fnv_game::combat_group::{GroupNote, ALARM_RADIUS};
+    use fnv_game::combat_group::GroupNote;
     let f = fixture();
     let mut g = game(&f);
     let (own, helper, far, player) = (FormId(OWN_REF), FormId(HELPER_REF), FormId(SPAWN_HIGH_REF), FormId::PLAYER_REF);
@@ -975,17 +975,80 @@ fn an_actor_that_starts_fighting_alarms_its_allies_near_it() {
     let now = g.time;
     g.awareness.changes.push(Change { actor: own, from: State::Normal, to: State::Combat, time: now, about: Some(player), cause: None, at: Some([500.0, 0.0, 0.0]), value: Some(5.0) });
     let near: std::collections::BTreeMap<FormId, [f32; 3]> =
-        [(own, [0.0, 0.0, 0.0]), (helper, [1000.0, 0.0, 0.0]), (far, [ALARM_RADIUS + 1000.0, 0.0, 0.0]), (player, [500.0, 0.0, 0.0])].into_iter().collect();
+        [(own, [0.0, 0.0, 0.0]), (helper, [1000.0, 0.0, 0.0]), (far, [g.alarm_reach(own) + 1000.0, 0.0, 0.0]), (player, [500.0, 0.0, 0.0])].into_iter().collect();
     assert_eq!(g.raise_alarms(&near), 1);
     assert!(g.awareness.get(helper).is_some_and(|a| a.alarms.iter().any(|x| x.owner == player && x.cause == Cause::Ally)));
     assert!(g.would_attack(helper, player));
     assert!(g.awareness.get(far).is_none());
-    assert!(g.awareness.tactics.take_notes().iter().any(|n| matches!(n, GroupNote::Alarm { receiver, combat: true, .. } if *receiver == helper)));
+    assert!(g.awareness.tactics.take_notes().iter().any(|n| matches!(n, GroupNote::Alarm { receiver, .. } if *receiver == helper)));
     // The helper's own change (cause Ally) is not passed on again.
     g.awareness.changes.clear();
     g.settle_awareness();
     assert_eq!(g.awareness.state(helper), State::Alert);
     assert_eq!(g.raise_alarms(&near), 0);
+}
+
+#[test]
+fn an_alarm_stops_at_the_measured_distance() {
+    // #8021 (#2341's check): one enemy pulled every one of its kind within 9,216 units. A
+    // kinsman just inside the reach is alarmed when Own starts fighting, one just beyond it
+    // is not, whether the kinsman was measured this round or is only placed in a loaded cell. The distance counts from Own: the player
+    // stands beyond the reach of the kinsman that hears it.
+    use fnv_game::awareness::Change;
+    use fnv_game::combat_group::{ALARM_REACH_EXTERIOR, ALARM_REACH_INTERIOR};
+    let (own, helper, player) = (FormId(OWN_REF), FormId(HELPER_REF), FormId::PLAYER_REF);
+    // The fixture's cell is an interior.
+    assert_eq!((ALARM_REACH_INTERIOR, ALARM_REACH_EXTERIOR), (1500.0, 3000.0));
+    for measured in [true, false] {
+        for (distance, alarmed) in [(1450.0, true), (1550.0, false)] {
+            let what = format!("measured {measured}, {distance} units");
+            let f = fixture();
+            let mut g = game(&f);
+            only_near(&mut g, &[OWN_REF, HELPER_REF]);
+            assert!(g.kin(helper, own), "kin");
+            assert_eq!(g.alarm_reach(own), ALARM_REACH_INTERIOR);
+            g.world.get(helper).unwrap().pos = [distance, 0.0, 0.0];
+            assert!(g.attacked_by(own, player));
+            fighting(&mut g, OWN_REF, PLAYER);
+            g.awareness.changes.clear();
+            let now = g.time;
+            g.awareness.changes.push(Change { actor: own, from: State::Normal, to: State::Combat, time: now, about: Some(player), cause: None, at: Some([-500.0, 0.0, 0.0]), value: Some(5.0) });
+            let mut near: std::collections::BTreeMap<FormId, [f32; 3]> = [(own, [0.0; 3]), (player, [-500.0, 0.0, 0.0])].into_iter().collect();
+            if measured {
+                near.insert(helper, [distance, 0.0, 0.0]);
+            }
+            assert_eq!(g.raise_alarms(&near), usize::from(alarmed), "{what}");
+            assert_eq!(g.awareness.get(helper).is_some_and(|a| a.alarms.iter().any(|x| x.owner == player && x.cause == Cause::Ally)), alarmed, "{what}");
+        }
+    }
+}
+
+#[test]
+fn an_actor_that_only_notices_calls_nobody_until_it_detects() {
+    // #8021 (combat-groups.md §1): Own, at whose side the helper stands, notices the player
+    // (above -20, not detected) and goes Alert: the helper stays out. Once Own detects the
+    // player it goes to Combat and the same helper is called.
+    let f = fixture();
+    let mut g = game(&f);
+    let (own, helper, player) = (FormId(OWN_REF), FormId(HELPER_REF), FormId::PLAYER_REF);
+    only_near(&mut g, &[OWN_REF, HELPER_REF]);
+    g.world.get(helper).unwrap().pos = [500.0, 0.0, 0.0];
+    assert!(g.attacked_by(own, player), "an enemy of the player's");
+    g.awareness.actors.clear();
+    g.awareness.changes.clear();
+    let at = [-500.0, 0.0, 0.0];
+    let near: std::collections::BTreeMap<FormId, [f32; 3]> = [(own, [0.0; 3]), (helper, [500.0, 0.0, 0.0]), (player, at)].into_iter().collect();
+    let called = |g: &Game| g.awareness.get(helper).is_some_and(|a| a.alarms.iter().any(|x| x.owner == player && x.cause == Cause::Ally));
+    g.observe_threat(own, player, &Detection { value: -10.0, band: Band::Noticed, ..Default::default() }, at);
+    g.settle_awareness();
+    assert_eq!(g.awareness.state(own), State::Alert);
+    assert_eq!((g.raise_alarms(&near), called(&g)), (0, false), "noticed");
+    assert!(!g.would_attack(helper, player), "no grudge either");
+    g.awareness.changes.clear();
+    g.observe_threat(own, player, &Detection { value: 10.0, band: Band::Detected, ..Default::default() }, at);
+    g.settle_awareness();
+    assert_eq!(g.awareness.state(own), State::Combat);
+    assert_eq!((g.raise_alarms(&near), called(&g)), (1, true), "detected");
 }
 
 #[test]
@@ -1040,23 +1103,24 @@ fn an_ally_on_a_package_without_observe_combat_takes_no_alarm() {
 
 #[test]
 fn an_alarm_reaches_far_allies_and_those_not_measured() {
-    // #972 (docs/spec-notes/combat-groups.md §1): the helper 6,000 units off, beyond the
-    // old 4,096, hears Own's alarm; so does it when the round did not measure it (not in
-    // `near`), from where the world has it.
+    // #972 (docs/spec-notes/combat-groups.md §1): the helper near the edge of Own's alarm
+    // reach (`Game::alarm_reach`, #8021) hears Own's alarm; so does it when the round did
+    // not measure it (not in `near`), from where the world has it.
     use fnv_game::awareness::Change;
     let (own, helper, player) = (FormId(OWN_REF), FormId(HELPER_REF), FormId::PLAYER_REF);
     for measured in [true, false] {
         let f = fixture();
         let mut g = game(&f);
         only_near(&mut g, &[OWN_REF, HELPER_REF]);
-        g.world.get(helper).unwrap().pos = [6000.0, 0.0, 0.0];
+        let edge = g.alarm_reach(own) - 100.0;
+        g.world.get(helper).unwrap().pos = [edge, 0.0, 0.0];
         assert!(g.attacked_by(own, player));
         fighting(&mut g, OWN_REF, PLAYER);
         let now = g.time;
         g.awareness.changes.push(Change { actor: own, from: State::Normal, to: State::Combat, time: now, about: Some(player), cause: None, at: Some([500.0, 0.0, 0.0]), value: Some(5.0) });
         let mut near: std::collections::BTreeMap<FormId, [f32; 3]> = [(own, [0.0; 3]), (player, [500.0, 0.0, 0.0])].into_iter().collect();
         if measured {
-            near.insert(helper, [6000.0, 0.0, 0.0]);
+            near.insert(helper, [edge, 0.0, 0.0]);
         }
         assert_eq!(g.raise_alarms(&near), 1, "measured: {measured}");
         assert!(g.awareness.get(helper).is_some_and(|a| a.alarms.iter().any(|x| x.owner == player && x.cause == Cause::Ally)));
@@ -1346,7 +1410,7 @@ fn a_teammates_stray_hit_counts_as_the_players_friendly_fire() {
 #[test]
 fn a_teammate_takes_up_only_the_fights_within_its_reach() {
     // #3456: a foe of the player's in another space, or in the same one but beyond
-    // `ALARM_RADIUS` of both the teammate and the player, gives the teammate no alarm; a
+    // `FAR_ALARM_RADIUS` of both the teammate and the player, gives the teammate no alarm; a
     // near one does, near the teammate or near the player only.
     let f = fixture();
     let (loafer, own, player) = (FormId(LOAFER_REF), FormId(OWN_REF), FormId::PLAYER_REF);
@@ -1431,7 +1495,7 @@ fn a_teammate_takes_up_a_fight_against_another_teammate() {
 #[test]
 fn a_teammate_does_not_go_for_a_foe_left_behind_for_good() {
     // #3390: the foe fighting the player is measured no more (its cell unloaded, here within
-    // `ALARM_RADIUS` in the same space). It loses the player and calms down on the timers,
+    // `FAR_ALARM_RADIUS` in the same space). It loses the player and calms down on the timers,
     // and with it the alarms that send the teammate after it end.
     let f = fixture();
     let mut g = game(&f);
@@ -3356,8 +3420,8 @@ fn a_flag_on_the_friendly_faction_itself_still_counts() {
 fn an_alarm_about_a_disguised_player_turns_nobody_the_disguise_fools() {
     // #2611: Own (Rats, and GangA, flagged) would attack the player and notices it; the
     // helper (Rats too, Helps Allies) is in the disguise faction (Idlers here, the
-    // player's friend), so it takes the player for a friend: neither the noticed alarm
-    // nor the fight's gives it a grudge (`comrades`). Without the disguise faction the same
+    // player's friend), so it takes the player for a friend: neither Own's notice, which
+    // calls nobody, nor the fight's alarm gives it a grudge (`comrades`). Without the disguise faction the same
     // fight's alarm brings it in (an_actor_that_starts_fighting_alarms_its_allies_near_it).
     use fnv_game::awareness::Change;
     let f = fixture();
@@ -3649,22 +3713,23 @@ fn shared_faction_bridge_does_not_relay_assist_fight_to_neutral_third_party_fact
     call(&mut g, SET_AV, HELPER_REF, &[ArgValue::Enum(av::ASSISTANCE), ArgValue::Value(Value::Num(2.0))]);
     g.extra.entry(mate).or_default().teammate = true;
     g.world.get(hound).unwrap().pos = [0.0, 0.0, 0.0];
-    g.world.get(bridge).unwrap().pos = [6000.0, 0.0, 0.0];
-    g.world.get(pack_mate).unwrap().pos = [10000.0, 0.0, 0.0];
-    g.world.get(trooper).unwrap().pos = [6200.0, 0.0, 0.0];
-    g.world.get(player).unwrap().pos = [5600.0, 0.0, 0.0];
-    g.world.get(mate).unwrap().pos = [5650.0, 0.0, 0.0];
+    g.world.get(bridge).unwrap().pos = [1000.0, 0.0, 0.0];
+    g.world.get(pack_mate).unwrap().pos = [2200.0, 0.0, 0.0];
+    g.world.get(trooper).unwrap().pos = [1100.0, 0.0, 0.0];
+    g.world.get(player).unwrap().pos = [700.0, 0.0, 0.0];
+    g.world.get(mate).unwrap().pos = [750.0, 0.0, 0.0];
 
     assert!(!g.would_attack(bridge, player) && !g.would_attack(trooper, player) && !g.would_attack(pack_mate, player));
     assert!(!g.would_attack(trooper, hound));
 
     // Step 1: hound enters Combat against the player and alarms its HOUNDS ally `bridge`
-    // (within ALARM_RADIUS), not `trooper` (Neutral) and not `pack_mate` (out of hound's
-    // 9,216-unit alarm radius).
+    // (within its alarm reach), not `trooper` (Neutral) and not `pack_mate` (out of hound's
+    // 1,500-unit alarm reach in the fixture's interior, #8021).
+    assert_eq!(g.alarm_reach(hound), 1500.0);
     let seen = Detection { value: 85.0, band: Band::Detected, ..Default::default() };
     let near: std::collections::BTreeMap<FormId, [f32; 3]> =
-        [(hound, [0.0, 0.0, 0.0]), (bridge, [6000.0, 0.0, 0.0]), (pack_mate, [10000.0, 0.0, 0.0]), (trooper, [6200.0, 0.0, 0.0]), (player, [5600.0, 0.0, 0.0]), (mate, [5650.0, 0.0, 0.0])].into_iter().collect();
-    g.observe_threat(hound, player, &seen, [5600.0, 0.0, 0.0]);
+        [(hound, [0.0, 0.0, 0.0]), (bridge, [1000.0, 0.0, 0.0]), (pack_mate, [2200.0, 0.0, 0.0]), (trooper, [1100.0, 0.0, 0.0]), (player, [700.0, 0.0, 0.0]), (mate, [750.0, 0.0, 0.0])].into_iter().collect();
+    g.observe_threat(hound, player, &seen, [700.0, 0.0, 0.0]);
     g.settle_awareness();
     assert_eq!(g.awareness.state(hound), State::Combat);
     assert_eq!(g.raise_alarms(&near), 1, "hound alarms bridge (shared HOUNDS)");
@@ -3677,8 +3742,8 @@ fn shared_faction_bridge_does_not_relay_assist_fight_to_neutral_third_party_fact
     g.settle_awareness();
     assert_eq!(g.awareness.state(bridge), State::Alert);
     g.awareness.changes.clear();
-    g.observe_threat(bridge, player, &seen, [5600.0, 0.0, 0.0]);
-    g.observe_threat(bridge, mate, &seen, [5650.0, 0.0, 0.0]);
+    g.observe_threat(bridge, player, &seen, [700.0, 0.0, 0.0]);
+    g.observe_threat(bridge, mate, &seen, [750.0, 0.0, 0.0]);
     g.settle_awareness();
     assert_eq!(g.awareness.state(bridge), State::Combat);
 
@@ -3743,7 +3808,7 @@ fn shared_faction_bridge_does_not_relay_assist_fight_to_neutral_third_party_fact
     g3.world.get(player).unwrap().pos = [600.0, 0.0, 0.0];
     let near3: std::collections::BTreeMap<FormId, [f32; 3]> =
         [(raider_npc, [0.0, 0.0, 0.0]), (bridge_npc, [1000.0, 0.0, 0.0]), (trooper, [1200.0, 0.0, 0.0]), (player, [600.0, 0.0, 0.0])].into_iter().collect();
-    g3.awareness.changes.push(Change { actor: raider_npc, from: State::Normal, to: State::Alert, time: g3.time, about: Some(player), cause: Some(Cause::Noticed), at: Some([600.0, 0.0, 0.0]), value: Some(-10.0) });
+    g3.awareness.changes.push(Change { actor: raider_npc, from: State::Normal, to: State::Combat, time: g3.time, about: Some(player), cause: None, at: Some([600.0, 0.0, 0.0]), value: Some(10.0) });
     assert_eq!(g3.raise_alarms(&near3), 1, "raider NPC alarms bridge NPC");
     g3.awareness.changes.clear();
     g3.settle_awareness();

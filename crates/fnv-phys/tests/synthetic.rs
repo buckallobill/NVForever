@@ -4080,3 +4080,73 @@ fn a_keyframed_leafs_box_is_where_the_leaf_stands() {
     assert!(near(x0, 98.0) && near(x1, 102.0) && near(y0, 0.0) && near(y1, 100.0), "{b:?}");
     assert!(w.ref_keyframed_boxes(71).is_empty());
 }
+
+#[test]
+fn scripted_mass_changes_impulse_response_and_expires_with_the_body() {
+    let mut w = ground();
+    let pos = [100.0, 100.0, 20.0];
+    let add = |w: &mut PhysWorld, id, motion| {
+        w.add_ref(&at(id, pos), &[object(boxed([5.0; 3]), motion)]);
+    };
+    add(&mut w, 1, Motion::Dynamic);
+    add(&mut w, 2, Motion::Dynamic);
+    add(&mut w, 3, Motion::Static);
+    add(&mut w, 4, Motion::Keyframed);
+    for id in [3, 4, 5] {
+        assert_eq!(w.set_ref_mass(id, 100.0), 0);
+        assert_eq!(w.set_ref_mass(id, 2.0), 0);
+        assert_eq!(w.ref_mass(id), None);
+    }
+    assert_eq!(w.set_ref_mass(1, 2.0), 1);
+    assert_eq!(w.set_ref_mass(2, 3.0), 1);
+    assert!(w.grab(GripOn::Ref(2), pos, HoldParams::default()).is_some());
+    assert_eq!(w.set_ref_mass(2, 8.0), 1);
+    assert!((w.release_grip(None).unwrap().mass - 8.0).abs() < 0.001);
+    for bad in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(w.set_ref_mass(2, bad), 0);
+    }
+    for (id, expected) in [(1, 200.0), (2, 50.0)] {
+        w.push_ref(id, pos, [400.0, 0.0, 0.0], 1000.0).unwrap();
+        assert!((w.ref_bodies(id)[0].linvel[0] - expected).abs() < 0.01);
+    }
+    assert_eq!(w.set_ref_mass(2, 100.0), 1);
+    assert!(w.remove_ref(2));
+    assert_eq!(w.set_ref_mass(2, 1.0), 0);
+    add(&mut w, 2, Motion::Dynamic);
+    assert!((w.ref_mass(2).unwrap() - 10.0).abs() < 0.001);
+}
+
+#[test]
+fn scripted_mass_pins_against_grabs_impulses_and_character_pushes_until_restored() {
+    let mut w = ground();
+    let pos = [100.0, 0.0, 30.5];
+    w.add_ref(&at(1, pos), &[object(boxed([60.0, 120.0, 30.0]), Motion::Dynamic)]);
+    let mut c = w.add_character(1, CharacterParams::default(), [0.0, 0.0, 1.0]);
+    let on = GripOn::Ref(1);
+    assert!(w.grab(on, pos, HoldParams::default()).is_some());
+    let handle = w.grab_ref("test", 1, pos, 12.0, 10.0).unwrap();
+    let impulse = [400.0, 0.0, 0.0];
+    w.push_ref(1, pos, impulse, 1000.0).unwrap();
+    let before = w.ref_bodies(1)[0].translation;
+    assert_eq!(w.set_ref_mass(1, 100.0), 1);
+    assert!(w.held_key().is_none());
+    assert!(!w.has_mod_grab(handle));
+    for bad in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(w.set_ref_mass(1, bad), 0);
+    }
+    assert!(w.ref_mass(1).is_none());
+    assert!(w.grab(on, pos, HoldParams::default()).is_none());
+    assert!(w.grab_ref("test", 1, pos, 12.0, 10.0).is_err());
+    assert!(w.push_ref(1, pos, impulse, 1000.0).is_none());
+    settle(&mut w, &mut c, 30);
+    walk(&mut w, &mut c, [400.0, 0.0], 120);
+    assert_eq!(w.ref_bodies(1)[0].translation, before);
+    assert!(c.feet[0] < 40.0 - c.params.radius + 1.0);
+
+    assert_eq!(w.set_ref_mass(1, 50.0), 1);
+    assert!((w.ref_mass(1).unwrap() - 50.0).abs() < 0.001);
+    assert!(w.grab(on, pos, HoldParams::default()).is_some());
+    w.release_grip(None).unwrap();
+    w.push_ref(1, pos, impulse, 1000.0).unwrap();
+    assert!((w.ref_bodies(1)[0].linvel[0] - 8.0).abs() < 0.01);
+}

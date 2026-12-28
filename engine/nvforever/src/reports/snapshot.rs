@@ -96,7 +96,7 @@ pub fn build(g: &mut fnv_game::game::Game, defaults: &[(FormId, f32)], dt: Optio
         .player
         .reputation
         .iter()
-        .map(|(f, [fame, infamy])| json!({ "faction": hex(*f), "name": label(g, *f), "fame": fame, "infamy": infamy }))
+        .map(|(f, values)| reputation(hex(*f), label(g, *f), *values))
         .collect();
     let quests: Vec<Value> = g
         .quests
@@ -205,9 +205,22 @@ pub fn keep(mut v: Value) {
     *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = text;
 }
 
+/// One reputation of the snapshot. The game keeps infamy first, then fame
+/// (`PlayerState::reputation`); up to 0.10.2 the two were written under each other's name
+/// (#10154).
+fn reputation(faction: String, name: Option<String>, [infamy, fame]: [f64; 2]) -> Value {
+    json!({ "faction": faction, "name": name, "fame": fame, "infamy": infamy })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn infamy_and_fame_go_under_their_own_names() {
+        let v = reputation("00000001".into(), Some("Made up".into()), [30.0, 5.0]);
+        assert_eq!((v["infamy"].as_f64(), v["fame"].as_f64()), (Some(30.0), Some(5.0)));
+    }
 
     #[test]
     fn a_large_snapshot_is_cut_to_the_cap() {

@@ -1,0 +1,17 @@
+[[scenario]]
+name = "script-camera-shake"
+source = "#10355: JohnnyGuitar's SetCameraShake `multiplier seconds` shakes the view and the whole HUD, JIP's SetCameraShakeNoHUDShudder (CamShakeNHUD) the view alone [documented: their pages]; in the original the HUD jumps 20 of its units from its rest in a changing direction, without fading in the 2 s watched [observed: p147_hud_shudder_with_control_10321, docs/spec-notes/ext-jg7.md]. NVForever puts the HUD back at its rest exactly when the seconds are up (engine/nvf-play/src/shake.rs)"
+note = "Outdoors in Goodsprings at noon. SetCameraShake 2 3 from the console at 5 s (closed at 5.3), the HUD shaking from about 5.3 s to 8.3 s; CamShakeNHUD 1 2 at 12 s (closed at 12.3), the view alone until about 14.3 s. The pictures: 6.5 s the HUD off its rest, 10 s back at rest, 13 s the view shaking with the HUD at rest. The expectations are unrun (no game data where it was written)"
+areas = ["scripts", "hud"]
+paths = ["engine/nvf-play/src/shake.rs", "crates/fnv-extender/src/nvse_jg7.rs", "crates/fnv-extender/src/nvse_jip2.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "5:SetCameraShake 2 3;5.3:close;12:CamShakeNHUD 1 2;12.3:close", NVF_PLAY_TEST_SHOTS = "6.5:script_shake_hud.png,10:script_shake_rest.png,13:script_shake_no_hud.png" }
+args = ["--cell", "Goodsprings", "--pos=-69290,2800,8700", "--heading", "0", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 18
+order = [[
+  { re = 'shake: a script shakes the view and the HUD for 3\.00 s \(multiplier 2\)', label = "SetCameraShake 2 3 shakes the view and the HUD" },
+  { re = 'shake: the HUD is back at rest', label = "the HUD is put back at its rest when the 3 s are up" },
+  { re = 'shake: a script shakes the view for 2\.00 s \(multiplier 1\)', label = "CamShakeNHUD 1 2 shakes the view alone" },
+]]
+expect = [
+  { re = 'shake: the HUD is back at rest', max = 1, label = "the view-only shake never moves the HUD" },
+]

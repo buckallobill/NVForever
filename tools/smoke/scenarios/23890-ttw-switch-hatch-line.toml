@@ -1,0 +1,17 @@
+[[scenario]]
+name = "ttw-switch-hatch-line"
+source = "#10266: the player's activation of an electrical switch without a script that sets a hatch off through its activate parents (XAPR) shows no \"nothing happens\" line (engine/nvf-play/src/activate/outcome.rs did_something; the pure rule and E itself are covered by activate/tests/nothing_happens_tests.rs)"
+note = "Needs Tale of Two Wastelands' masters in the Data folder (skipped otherwise). RooseveltHS02's tunnel-side switch 0x0A03BCC8 opens the hatch 0x0A03BCB1 after 1.5 s (docs/spec-notes/traps.md section 2, #9266); the aid activates it at 9 s as the player does, wherever the player stands. Expectations written without a run of this scenario (2026-12-27)."
+areas = ["activation", "traps"]
+paths = ["engine/nvf-play/src/activate/outcome.rs", "crates/fnv-game/src/traps.rs"]
+data_files = ["Fallout3.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT = "9:activate:0x0A03BCC8" }
+args = ["--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--cell", "RooseveltHS02", "--play", "--hour", "12", "--no-voice"]
+run_seconds = 16
+timeout = 900
+expect = [
+  { re = 'script: activate parent \S+ sets off \S+ after 1\.50 s', label = "the switch sets the hatch off" },
+]
+forbid = [
+  { re = 'on screen: .*: nothing happens', label = "and does not say that nothing happens" },
+]

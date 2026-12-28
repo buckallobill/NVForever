@@ -3936,7 +3936,7 @@ mod tests {
         let mut h = Build { b: Vec::new() };
         h.u32(0x30).bar();
         h.b.extend([0u8; 64]);
-        h.bar().u32(2).bar().u32(1).bar().u32(15).bar().s("Courier").bar().s("Drifter").bar().u32(3).bar().s("Goodsprings").bar().s("000.11.50");
+        h.bar().u32(2).bar().u32(1).bar().u32(15).bar().s("Courier").bar().s("Drifter").bar().u32(3).bar().s("Dustyhollow").bar().s("000.11.50");
         let mut b = MAGIC.to_vec();
         b.extend((h.b.len() as u32).to_le_bytes());
         b.extend(&h.b);
@@ -4000,7 +4000,7 @@ mod tests {
         let f = Fos::parse(&save()).unwrap();
         assert_eq!(f.header.player_name, "Courier");
         assert_eq!(f.header.level, 3);
-        assert_eq!(f.header.location, "Goodsprings");
+        assert_eq!(f.header.location, "Dustyhollow");
         assert_eq!(f.plugins, ["FalloutNV.esm"]);
         assert_eq!(f.worlds, [0xDA726]);
         assert_eq!(f.changed.len(), 4);

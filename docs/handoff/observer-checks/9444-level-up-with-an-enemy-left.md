@@ -8,8 +8,8 @@ state after a kill)
 
 Ours since #9444 [design]: the menu (and the reputation box) waits until no drawn actor is
 in the player's fight and 2 s of play have passed. In the fight: each actor that fights or
-searches for the player, and each that would attack the player, stands within the alarms'
-reach (9,216 units) and fights or searches for the player's companion, or was called by an
+searches for the player, and each that would attack the player, stands within
+9,216 units of the player and fights or searches for the player's companion, or was called by an
 ally. A hostile that the fight never alarmed, or whose alarm ran out, does not hold it.
 
 In the original, earning the level with the kill each time:

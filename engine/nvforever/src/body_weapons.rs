@@ -33,7 +33,8 @@
 //!   (`npc_combat::fire_closing_in`, #9836). With ITR's SetPreventWeaponSwitch (`Game::prevent_weapon_switch`) the
 //!   drawn arm stays and a spent gun reloads; the first arm is still chosen. A gun whose projectile explodes suits no target within its blast (the
 //!   rule's `Arm::blast`, `npc_combat` holding fire there), unless the creature's combat
-//!   style has Ignore Damaging Self: a sentry bot keeps its minigun inside its missile
+//!   style has Ignore Damaging Self (its Ranged Weapon Max Range Mult scales the guns' Max
+//!   Range too, #7143): a sentry bot keeps its minigun inside its missile
 //!   launcher's 1000 units (#1621). Its first choice in a fight is made at once (the arm drawn before the fight
 //!   was chosen for [`FIRST_DISTANCE`]), so a Mister Handy that fights at its target's
 //!   feet takes up its saw rather than stepping back with its flamer; and a creature with
@@ -55,7 +56,9 @@
 //!   gun arm gives each a magazine of its Clip Size, reload clip or not; once the one in
 //!   use is spent it takes up the best other gun that suits its target's distance at
 //!   once, instead of reloading (with none, it reloads) [hypothesis: observer check 221,
-//!   a sentry bot fires one missile, then its gun, a turn each].
+//!   a sentry bot fires one missile, then its gun, a turn each]. A gun that lobs its
+//!   rounds takes no turns with one that shoots straight: a Securitron Mk I launches
+//!   grenades only at a target beyond its submachine gun's reach (#7143).
 //! - Body weapons do not wear (`nvf_play::combat::wear_weapon`) [design], and slow
 //!   nothing (the two-handed run penalty is for weapons in hand). A body gun reloads
 //!   (`npc_combat`) only where its creature's folder has the weapon's reload clip
@@ -66,7 +69,7 @@ use crate::actors::ActorWorld;
 use crate::creature_stance::{CreatureClips, CreatureStance, NoStance, StanceAttach};
 use crate::limbs::ActorRig;
 use crate::locomotion::Dying;
-use crate::npc_combat::{gun_reach_of, is_gun, Fighters};
+use crate::npc_combat::{gun_reach_of, is_gun, lobs, Fighters};
 use crate::outfits::CreatureArms;
 use crate::weapons::{Muzzle, Stance, WeaponHold, WeaponMode};
 use bevy::prelude::*;
@@ -390,10 +393,9 @@ fn attach(
                 *stats.no_stance.entry(format!("{folder} {prefix}")).or_default() += 1;
                 continue;
             };
-            let dps = body_weapon::damage_per_second(ws.base_damage, ws.projectile_count, ws.attack_shots_per_sec, ws.fire_rate);
             let name = ws.edid.clone().unwrap_or_else(|| item.to_string());
             let blast = if gun { gun_reach_of(&combat, item, ws, 1.0).blast } else { 0.0 };
-            arms.push(BodyArm { weapon: Some(item), name, stance: Some(stance), limb: ws.embedded_limb, blast, rule: Arm { melee: !gun, min_range: ws.min_range, max_range: ws.max_range, strike: 0.0, blast, dps, usable: true } });
+            arms.push(BodyArm { weapon: Some(item), name, stance: Some(stance), limb: ws.embedded_limb, blast, rule: Arm { melee: !gun, ..body_weapon::gun_arm(ws, blast, gun && lobs(&combat, item), 1.0) } });
         }
         commands.entity(e).insert(BodyChecked);
         if arms.is_empty() {
@@ -401,7 +403,7 @@ fn attach(
         }
         // Its own attack, where its folder has clips for it.
         if has_own {
-            arms.push(BodyArm { weapon: None, name: "its own attack".into(), stance: None, limb: None, blast: 0.0, rule: Arm { melee: true, min_range: 0.0, max_range: 0.0, strike: 0.0, blast: 0.0, dps: 0.0, usable: true } });
+            arms.push(BodyArm { weapon: None, name: "its own attack".into(), stance: None, limb: None, blast: 0.0, rule: Arm { melee: true, min_range: 0.0, max_range: 0.0, strike: 0.0, blast: 0.0, dps: 0.0, lobs: false, usable: true } });
         }
         let rules: Vec<Arm> = arms.iter().map(|a| a.rule).collect();
         let first = body_weapon::choose(&rules, FIRST_DISTANCE, None).unwrap_or(0);
@@ -506,8 +508,7 @@ fn switch(
             .map(|a| {
                 let (w, c) = (a.weapon?, combat.as_deref()?);
                 let ws = c.forms.weapons.get(&w)?;
-                let mult = if range_mult > 0.0 && !ws.has_flag("Range - Fixed") { range_mult } else { 1.0 };
-                gun_reach_of(c, w, ws, 1.0).flame.then(|| body_weapon::short_flame(true, ws.max_range * mult))
+                gun_reach_of(c, w, ws, 1.0).flame.then(|| body_weapon::short_flame(true, body_weapon::max_range(ws, range_mult)))
             })
             .collect();
         let short_flames = !flames.is_empty() && flames.iter().all(|f| *f == Some(true));
@@ -523,6 +524,8 @@ fn switch(
             a.rule.blast = if ignores_self { 0.0 } else { a.blast };
             if a.weapon.is_none() {
                 a.rule.strike = own_strike;
+            } else if let Some(ws) = a.weapon.and_then(|w| combat.as_deref()?.forms.weapons.get(&w)) {
+                a.rule.max_range = body_weapon::max_range(ws, range_mult);
             }
         }
         let mut rules: Vec<Arm> = body.arms.iter().map(|a| a.rule).collect();

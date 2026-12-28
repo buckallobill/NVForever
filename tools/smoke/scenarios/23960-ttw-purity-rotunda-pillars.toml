@@ -1,0 +1,19 @@
+[[scenario]]
+name = "ttw-purity-rotunda-pillars"
+source = "issue #9495 (three player reports, Tale of Two Wastelands): R-T7X59FDF, at the corner of the rotunda's pillars, on both sides, the floor does not let the player on: PPurity01, held at (3039, -1, 7968) and at the mirrored place (3038 to 3050, -175 to -190)"
+note = "Needs Tale of Two Wastelands' masters in the Data folder (skipped otherwise). The player runs over both reported places, along the wall's line (y) and across it (x), from 100 units short of each to 60 or more past it. From the report: the two places. Run once (2026-12-28, build 44c36f7748): no pillar stands in the way. Going north and south the player is held at (3040, -3) and (3041, -184), the report's own two places, and going east at (3064, -17), between the pillar's face and a low raised plate, 21 units high, beside it; the other three legs slide past."
+areas = ["physics", "controls", "ttw"]
+paths = ["crates/fnv-phys/src/character.rs", "engine/nvf-play/src/phys.rs", "engine/nvf-play/src/player.rs", "engine/nvf-base/src/player.rs"]
+data_files = ["Fallout3.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_WAIT_READY = "1", NVF_PLAY_TEST_GOTO = "6:3039:-96:7975,10:3044:-96:7975,14:3140:-1:7975,18:2940:-1:7975,22:3140:-182:7975,26:2940:-182:7975", NVF_PLAY_TEST_LOOK = "6.5:0:0,10.5:180:0,14.5:270:0,18.5:90:0,22.5:270:0,26.5:90:0", NVF_PLAY_TEST_MOVE = "7:1:0,7.3:1:0,7.6:1:0,7.9:0:0,11:1:0,11.3:1:0,11.6:1:0,11.9:0:0,15:1:0,15.3:1:0,15.6:1:0,15.9:0:0,19:1:0,19.3:1:0,19.6:1:0,19.9:0:0,23:1:0,23.3:1:0,23.6:1:0,23.9:0:0,27:1:0,27.3:1:0,27.6:1:0,27.9:0:0" }
+args = ["--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--cell", "PPurity01", "--pos=3039,-96,7985", "--heading", "0", "--play", "--no-voice", "--no-messages"]
+run_seconds = 29
+timeout = 900
+expect = [
+  { re = 'movement keys forward 0 right 0, feet at \(-?\d+, (?P<n>-?\d+), ', range = [60, 400], after = 'test aid: go to \(3039, -96, 7975\)', until = 'test aid: go to \(3044, -96, 7975\)', known_failing = "#9495: held at (3040, -3) between the pillar and the raised plate beside it", label = "north over the first place" },
+  { re = 'movement keys forward 0 right 0, feet at \(-?\d+, (?P<n>-?\d+), ', range = [-600, -250], after = 'test aid: go to \(3044, -96, 7975\)', until = 'test aid: go to \(3140, -1, 7975\)', known_failing = "#9495: held at (3041, -184) between the pillar and the raised plate beside it", label = "south over the mirrored one" },
+  { re = 'movement keys forward 0 right 0, feet at \((?P<n>-?\d+), ', range = [2600, 2980], after = 'test aid: go to \(3140, -1, 7975\)', until = 'test aid: go to \(2940, -1, 7975\)', label = "west over the first place" },
+  { re = 'movement keys forward 0 right 0, feet at \((?P<n>-?\d+), ', range = [3100, 3500], after = 'test aid: go to \(2940, -1, 7975\)', until = 'test aid: go to \(3140, -182, 7975\)', known_failing = "#9495: held at (3064, -17) between the pillar and the raised plate beside it", label = "east over the first place" },
+  { re = 'movement keys forward 0 right 0, feet at \((?P<n>-?\d+), ', range = [2600, 2985], after = 'test aid: go to \(3140, -182, 7975\)', until = 'test aid: go to \(2940, -182, 7975\)', label = "west over the mirrored one" },
+  { re = 'movement keys forward 0 right 0, feet at \((?P<n>-?\d+), ', range = [3105, 3500], after = 'test aid: go to \(2940, -182, 7975\)', label = "east over the mirrored one" },
+]

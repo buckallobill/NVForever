@@ -115,7 +115,7 @@ fn placed_ref_set_tracks_only_placed_particle_owners() {
     let attached_owner = world.spawn_empty().id();
     let e1 = world.spawn_empty().id();
     let e2 = world.spawn_empty().id();
-    let def = ParticleSystemDef {
+    let def = ParticleSystemDef { alpha_twice: false,
         name: "Smoke".into(),
         max: 16,
         material: Handle::default(),
@@ -260,7 +260,7 @@ fn mirror_published_cache_clears_stale_emitter_when_placed_particles_disappear()
     let placed_owner = app.world_mut().spawn_empty().id();
     let particle_entity = app.world_mut().spawn_empty().id();
     let mut particles = crate::particles::Particles::default();
-    let def = ParticleSystemDef {
+    let def = ParticleSystemDef { alpha_twice: false,
         name: "NodeA".into(),
         max: 16,
         material: Handle::default(),

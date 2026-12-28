@@ -230,12 +230,14 @@ fn add_spell_propagates_to_siblings_creatures_and_newly_spawned_actors() {
     // Pre-sync RefB so its `abilities_given` fast path is already warm before RefA.AddSpell.
     g.sync_actor_effects(FormId(REF_B));
     assert_eq!(n(&mut g, "RefB.IsSpellTarget BuffAbility"), 0.0);
+    assert_eq!(n(&mut g, "RefB.IsSpellTargetAlt BuffAbility"), 0.0);
     assert_eq!(n(&mut g, "RefB.GetAV DamageThreshold"), 0.0);
 
     q(&mut g, "RefA.AddSpell BuffAbility");
     assert_eq!(n(&mut g, "RefA.IsSpellTarget BuffAbility"), 1.0);
     assert_eq!(n(&mut g, "RefA.GetAV DamageThreshold"), 15.0);
     assert_eq!(n(&mut g, "RefB.IsSpellTarget BuffAbility"), 1.0);
+    assert_eq!(n(&mut g, "RefB.IsSpellTargetAlt BuffAbility"), 1.0);
     assert_eq!(n(&mut g, "RefB.GetAV DamageThreshold"), 15.0);
     assert_eq!(n(&mut g, "GetNumActorEffects SharedNpc"), 1.0);
     assert_eq!(n(&mut g, "GetNthActorEffect 0 SharedNpc"), f64::from(BUFF_ABILITY));

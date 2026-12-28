@@ -448,8 +448,8 @@ on the player as soon as the player attacks one. Built as `Game::evil_area_alert
 - **The area**: the loaded cells. Indoors the victim's own cell (Vault 3 is three
   interior cells, Vault3a Recreation Area, Vault3b Living Quarters, Vault3c Maintenance
   Wing [observed: `fnvtool world cells`], and only the one the player is in is loaded);
-  outdoors the exterior within the alarm radius (9,216 units, combat-groups.md §1) of
-  the victim.
+  outdoors the exterior within `FAR_ALARM_RADIUS` (9,216 units, the combat alarm's reach
+  before #8021, combat-groups.md §1) of the victim.
 - **What they do**: each holds a grudge against the player (`Assist`) and gets an alarm
   at the player's position (`Cause::Ally`), as an assisting ally does (§10.3), so it is
   Alert at once and fights when it detects the player:
@@ -884,11 +884,12 @@ are rated by the damage they do, the Fists weapon's with the actor's Unarmed Dam
 [observed: capture job p53G, 2026-12-24, #9892, 3 of 3 trials, as with a pistol,
 combat-groups.md §1; not rating such a player: design]; a foe whose damage is not known is left
 out, and with no other the comrades are called [design]. An actor that
-**noticed** a hostile (Normal → Alert) alarms them too [design: the owner's "alerting
-their friends when they sense an enemy presence"]. Who hears it: the actors measured in
+only **noticed** a hostile (Normal → Alert) alarms nobody [observed: 21 trials,
+combat-groups.md §1, #8021]; until then it did, for the owner's "alerting their friends when
+they sense an enemy presence". Who hears it: the actors measured in
 that round (drawn, near the player) and the other actors of the loaded cells, within
-`ALARM_RADIUS` (9,216 units [design on the original's farthest combat allies, 9,026];
-2,048 until the owner's playtest list 5 item 31, 4,096 until #972), that are
+`Game::alarm_reach` of the sender: 3,000 units outdoors, 1,500 indoors [observed: where the
+original's comrades joined a fight, 2026-12-24, #8021]; 9,216 units until #8021 (combat-groups.md §1), that are
 its own kind (§12.4) or an ally or friend whose Assistance helps it; never against their
 own ally or friend. Its own kind that never starts a fight and helps nobody (Aggression
 Unaggressive, Assistance Helps Nobody) does not hear it: it fights only for itself
@@ -899,7 +900,7 @@ it (docs/spec-notes/combat-groups.md). An alarmed actor gets an alarm at the foe
 and holds a grudge (`Assist`) when its records would not attack the foe; it goes Alert,
 searches, and fights when it detects the foe. An alarm passed on by an ally is not passed
 on again. This is in addition to §10.3 (an ally that sees a fight joins it). Log:
-`combat group: A alarms B about C (noticed it | started fighting)`, `… sends no alarm …`.
+`combat group: A alarms B about C (started fighting)`, `… sends no alarm …`.
 
 **What the original does when the first fighter dies** [observed: capture jobs
 `p52d_sneak_group_9443` and `p52j_sneak_group_late_9443`, 2026-12-24, save nvfairport, #9443].
@@ -1292,7 +1293,7 @@ Smoke scenarios (`tools/smoke/scenarios/`), observed on this branch 2026-10-12:
 - `battle-ncr-fiends`, `combat-cover`, `allies-alerted` (one run): six NCR troopers put
   1,900 units south of Cook-Cook's camp, the player unseen. The troopers notice the camp
   and alarm each other (`combat group: LvlNCRTrooper 0x0015CE0A alarms LvlNCRTrooperGun …
-  (noticed it)`), Cook-Cook alarms his four Fiends when he starts fighting, the Fiends
+  (noticed it)`; since #8021 only one that fights does), Cook-Cook alarms his four Fiends when he starts fighting, the Fiends
   attack the troopers on sight as neutrals (§12.4). One run: `battle summary: 2 sides, 11
   actors; FiendsFactionNV (5): 3 standing, 2 dead, 61 hits, 6 kills; NCRFactionNV (6): 0
   standing, 6 dead, 33 hits, 2 kills; … 2 cover taken; 60 flank posts …; 9 alarms, 9 not
@@ -1305,7 +1306,8 @@ Smoke scenarios (`tools/smoke/scenarios/`), observed on this branch 2026-10-12:
 - `group-search`: the player sneaks 3,700 units south of the camp and fires once;
   Cook-Cook notices the player and alarms the four Fiends, which go Alert (`saw an ally
   fight the player`), search each in their own sector and log `has searched its share for
-  the player (1 of 2 complete searches)` (four lines in one run).
+  the player (1 of 2 complete searches)` (four lines in one run). Since #8021 one that only
+  notices calls nobody: the scene now shows that Cook-Cook alarms none of them.
 
 ### 12.10 The gap table, updated
 
@@ -1762,9 +1764,9 @@ animation combos". The player's swings already follow the attack clips' `a:` tex
 - **The original's pace** [observed: campaign `creature_blows`, 2026-12-24, #9452; table in
   combat-rules.md §10.2]: against a player standing still, medians of 1.6 s (cazador,
   deathclaw) to 3.4 s (mole rat) between a creature's blows, a sledgehammer mutant 2.2 s,
-  with pauses that vary from blow to blow. Ours is the 1.2 s timer or the clip, so the
-  mole rat, the rat, the gecko and the mutant land 1.7 to 2.7 times the blows a second. Whether
-  to follow the original is the owner's call (docs/owner-review.md; #6083, #7297).
+  with pauses that vary from blow to blow. Ours was the 1.2 s timer or the clip, so the
+  mole rat, the rat, the gecko and the mutant landed 1.7 to 2.7 times the blows a second; now a
+  recovery follows each run of blows (§15.1).
 - **Variants**: each swing takes its `_a` or `_b` clip by a roll of its own (as the
   player's, `fnv_combat::melee::swing_stem`), on a random sequence of its own so other
   fights roll as before.
@@ -1784,6 +1786,53 @@ animation combos". The player's swings already follow the attack clips' `a:` tex
 - Checks: unit tests in `npc_combat.rs` (the combo window, people's power attacks) and `attack_anims.rs` (a
   creature's chained clip first); smoke scenario `combat-melee-combo` (the `combat-block`
   fist fight: blows go on combos, `attackleft` clips play).
+
+### 15.1 The recovery after a run of blows (#6083, player report)
+
+A player found melee enemies relentless: a melee super mutant with a Super Sledge swung
+14 times 1.14-1.35 s apart, never holding back while in reach [observed: player report
+R-6U2SY7BV, 0.9.1, quoted in #6083]. The cause: every fighter in reach made the melee
+decision each 1.2 s (÷ attack speed; a creature's at its clip's key or end), and the
+Hold Timer came only after a failed attack roll. The attack roll of
+CSSupermutantMelee and CSDeathclaw cannot fail, so they never held; CSNVGecko's seldom
+does, and it holds the shortest of the styles compared here [observed: FalloutNV.esm,
+`fnvtool esm decode`].
+
+Now [design; combat is not a parity target, combat.md]: after a **run of blows** (a blow,
+or a combo of up to `MAX_COMBO_BLOWS`, 3) the fighter **recovers** for a time drawn from
+its own style's Hold Timer before its next melee decision (`npc_combat::owes_recovery`,
+`hold_seconds`). The recovery is a hold: in reach it makes the maneuver decision (§17.1:
+a dodge or an idle, by the style's dodge chance), and the attack chance (§10.4) is rolled
+after it as before; out of reach (a chase) it runs at once, so a chase counts towards it.
+A blow decided in its clip's `a:` window still goes on the combo without one, and is never
+a power attack (`in_combo_window`; a power attack cut in at the key began a new run
+without a recovery); a hold, a block or a recoil clears it. The recovery begins once the
+swing has played out (`swing_rest`: the rest of its clip, and at least the base 1.2 s ÷
+attack speed), so a run cut off at a creature's early `a:` key (a gecko's at about 0.5 s)
+does not recover from mid-swing; a hold decided in the window (a failed attack roll) ends
+the run the same way, after the swing. So the pace comes from the records: a super mutant begins
+a new run once its swing has played out and its style's Hold Timer has passed, 2.2-2.4 s
+after its last blow [observed: smoke melee-pace-recovery, CrSuperMutant3MeleeA,
+2026-12-10]. A deathclaw holds for less than the mutant, a gecko for the shortest time of
+the four, and a mole rat is much the slowest: it can hold the longest and its attack roll
+fails the most often [observed: the records, as above]. The original's pause after a radscorpion's
+attack (observer check 244: 0.1-2.1 s after its follow-through) fits a Hold-Timer pause
+[hypothesis].
+
+Against the original (the owner's ruling of 2026-12-11: match it): a super mutant with a
+super sledge struck every 2.24 s in the median, 1.64 to 6.81, over three fights of 60 s
+[observed: campaign `creature_blows`, 2026-12-24, combat-rules.md §10.2]; the smoke
+scenario's mutant is the same base. An earlier single fight of 8 blows with a sledgehammer
+gave 1.87 s [observed: campaign `o38_melee_pace`, 2026-12-11, observer check
+6083-melee-attack-pace]; the 1.9 s of the ruling is that one. **Ruled by the owner on
+2026-12-27: the pace stays as built, 2.2 to 2.4 s, as the longer measurement.** Whether the
+weapon or the short run makes the difference is not known. The original's long pauses, and the mole rat's
+and the gecko's slow pace, are not reproduced: what sets them was not found.
+
+Log: `npc combat: … recovers from its blows for … s after its swing's last … s`, the swing line's `…; N s
+after its last blow`, and the summary `npc melee pace: N blows began a new run (median …,
+least …), M went on a combo (…); K recoveries after a run of blows`. Smoke scenario
+`melee-pace-recovery` (a super mutant on a standing god-mode player) and `melee-pace-recovery-gecko`.
 
 ## 16. A gun's reach and the distance it fights from (owner request 2026-10-18)
 
@@ -2159,7 +2208,10 @@ that review was not built, so an outfitted NPC kept its empty hands until a Comb
 made `style_weapon` arm it; in the gunfight she stood with her fists drawn [hypothesis:
 alerted but not in Combat]. Now AddItem on any actor but the player runs
 `fnv_sim::World::review_equipment` (the outfitting's own choice of best weapon and
-armour; OnEquip/OnUnequip run; log `equipment review: … equips …`). Smoke
+armour; OnEquip/OnUnequip run; log `equipment review: … equips …`). AddItemHealthPercent
+runs the same review (#10225: Tale of Two Wastelands' ferry package takes Nadine's outfit
+and gives her another with it, observed: script; whether the original reviews after this
+function too is [hypothesis], the wiki says it of AddItem only). Smoke
 `trudy-gunfight-armed`. Open: stage 70 run from outside (`stage:VMS16:70`) moved her out
 of the saloon by MoveTo and she was never drawn outside in that run (not chased).
 
@@ -2405,6 +2457,23 @@ bloatfly and protectron folders also keep stance clips there.
   holds for every Melee Only creature is a [hypothesis]. Other styles are left out:
   Securitrons and holograms (Ranged Only) can never carry rounds for their guns, and do
   fire them.
+- **The combat style's Max Range multiplier** (#7143): a gun's Max Range in this choice is
+  multiplied by its style's Ranged Weapon Max Range Mult, as the reach it fires and closes
+  in by already was (§16) [documented: GECK wiki Combat Style], not for a Range - Fixed
+  weapon. Before, a style that shortens the ranges could choose a launcher where it then
+  held its fire. The Min Range multiplier is left out [design]. A creature without its
+  weapons' stances (`npc_combat::embedded_gun`) chooses by the same rule instead of taking
+  its first gun.
+- **A gun that lobs its rounds gives way to one that shoots straight** (#7143,
+  `body_weapon::Arm::lobs`: a Lobber, or a Missile that falls at least as fast as the world's
+  gravity has things fall [design]):
+  it is chosen only for a target no straight-shooting gun suits, put away as soon as one does,
+  and takes no turns with it. So a Securitron Mk I launches grenades from beyond its submachine
+  gun's reach and then keeps to that gun, as the original's did [observed: observer check
+  7143-securitron-mk1-grenade-launcher]; missiles, which sink slower than that, still take turns with a
+  second gun. That the lobbed flight is what the original goes by is a [hypothesis]. How
+  this stands against the securitrons watched in the original, and the row it misses:
+  spec-notes/creature-weapon-list.md §5.
 - **A gun suits no target within its own blast** [design, #1621]: a gun whose projectile
   explodes counts its explosion radius as one more Min Range (a fresh choice wants the
   target 15 % beyond it, the arm in use keeps to the radius itself), unless the
@@ -2587,12 +2656,16 @@ is not a parity target; the rules are **[design]** unless tagged. Rules:
   idle is laid over the fight's pose. So the legs walk, run and strafe while the arms
   inject. The stempak clip itself drives the left arm at 30 [observed], which the run
   would beat.
-- **The injection** at half the clip [hypothesis: the clips carry only `start` and `end`
-  keys, observed]: one stimpak leaves the inventory and is used (`Game::ingest`, so the
-  potency, the trace and the addiction rules are the player's), and the sound
-  `NPCHumanUsingStimpak` (0x000296B9) plays at the NPC [hypothesis: its use, by its
-  name]. Stopped before then (killed, knocked out, a scripted idle), nothing is used.
-- **Fire held** for as long as the idle plays (`npc_combat`'s `ready`).
+- **The heal** comes when the idle ends, all at once [observed: p117c_npc_stimpak_10179,
+  four trials, #10288; until then it came at half the clip]: one stimpak leaves the
+  inventory and is used (`Game::finish_stimpak`, `Game::ingest`, so the potency, the trace
+  and the addiction rules are the player's), and the sound `NPCHumanUsingStimpak`
+  (0x000296B9) plays at the NPC [hypothesis: its use, by its name]. The idle lasts its fades
+  and its clip, as every idle record's (idles.md §3): 5.4 s, or 4.2 s for the two-handed one
+  [hypothesis: not measured]. Cut short before its clip is over (killed, knocked out, a
+  scripted idle), nothing is used [design: not tried in the original].
+- **Fire held** until the idle ends (`npc_combat`'s `ready`) [observed: as above, no new
+  attack begins before it].
 
 **Checks**: unit tests `fnv_game::npc_stimpaks` (the waste rule) and
 `npc_stimpaks::the_upper_body_keeps_spine_arms_and_head_above_the_run`; smoke
@@ -2786,6 +2859,13 @@ target through every phase of the attack and fired only once turned to it
 - **Fire arc**: a gun fires only within 3° of straight ahead (`FIRE_FACING`, was 30°), or
   its weapon's Aim Arc when above 0. A scripted weapon use's shots have the same arc
   (`use_weapon::shot_facing`, issue #2725); its blows keep 30° (`USE_FACING`).
+- **Side-stepping out of the draw** (#10252): the unarmed moves play until the draw ends, and
+  the unarmed step to the left turns the body 76° or 90° (above). Cook-Cook, stepping aside
+  as he drew, fired in the frame his draw ended: his facing 0.1° off the player, `mtleft.kf`
+  showing in full, his flash 80° and 84° off the shot; standing (`mtidle.kf`), 4° [observed
+  in NVForever: smoke `npc-muzzle-flash-flamer`, 2026-12-27]. So a person's gun waits until
+  that step has faded out for the weapon's own (`Locomotion::unarmed_side_step_shows`)
+  [design: observer check 10252-side-step-while-drawing].
 - **Measured**: the `npc combat facing` line at exit (how far off its target a gunman faced
   at each shot, and a person the AI runs in each frame it was locked on); `battle-ncr-fiends`
   and `combat-violet` check it. Before: a 2-minute NCR–Fiend battle had 84 frames over 10°
@@ -2841,6 +2921,37 @@ fighter or a creature had no answer at all.
   reaches (the chase's own aim, `chase_goal`, searched with `NavGraph::can_reach`, not
   walked). With one it drops its hiding post, logs `can reach … again: it closes in`, and
   chases as before. Another target ends it too.
+- **The look for a way** asks the walkable areas first (`NavGraph::can_reach`, cheap) and then
+  searches the way itself (`alert::find_way`). The areas alone say nothing of ground closed
+  to a large body, a closed gate, deep water or a steep slope, so a behemoth could reach its
+  target `again` every 2 s and had no way to it, twice, right after [observed: player reports,
+  #10153; hypothesis: that this is why].
+- **A way not found is not searched for again while nothing has changed** (#10300,
+  `fnv_ai::lost_way`): a search that fails is the dear kind, and in a fight across a river
+  each fighter asked for the same one again and again, from the chase, the 2 s look, the
+  enemies it could turn to and the posts to flank or take cover at. Each fighter's last 12
+  failed searches of 1,000 triangles or more (`DEAR`) are kept, with their ends, what the path was allowed (the keys and open
+  doors that matter to the graph) and `NavGraph::ways_stamp`, a number that changes with the
+  navmeshes switched, the obstacles and any door's lock or presence. The same question gets
+  the same answer without a search, for at most 16 s (`LOST_WAY_SECONDS`): both ends within
+  128 units (`SAME_ENDS`) of where they were. So a gate that opens or a target that comes
+  over is found at the next look, as before.
+- **What one search may cost** (#10300): in a fight a leg gives up after 50,000 triangles
+  (`FIGHT_SEARCH_LIMIT`), one to a combat post after 20,000 (`POST_SEARCH_LIMIT`), instead
+  of a journey's 400,000. Two large banks parted by water, a slope or a gap the actor
+  cannot cross are told apart after 10,000 (navmesh.md, "Ground one kind of actor can
+  cross"), and after that at once for every fighter of that kind.
+- **Another enemy in reach** (#10227, #10153): a fighter that can neither reach its target nor
+  strike it from where it stands (`OutOfReach::helpless`, set by `npc_combat` when
+  `hides_out_of_reach`) looks, at the same 2 s, for an enemy it has a way to: of those it
+  detects, or that hit it within `STRUCK_LATELY` (10 s), in its space, first those hitting it,
+  then the nearest, at most `TURN_TRIES` (3) at a time. With one it turns to it
+  (`Awareness::turn_from`), its hiding post goes, log `turns from …, out of its reach, to …`
+  (`, who is hitting it`). It passes the first one over (`Awareness::passed_over`) while it
+  has another, however well it detects it, and looks for a way to it every
+  `PASSED_OVER_PROBE_SECONDS` (5); with one, that is a target as any other. With nobody in
+  reach it hides, as below. A gunman that still has its shot does not turn. A hit from an
+  enemy it did not detect tells such a fighter where that one is.
 - **A gunman whose gun still reaches** (`npc_combat::hides_out_of_reach`): no path is no
   reason to stop shooting. A gunman so marked hides only when its gun cannot reach the
   target from where it stands: beyond its gun's reach (`GunReach::holds` says `Far`), or no
@@ -2879,6 +2990,9 @@ fighter or a creature had no answer at all.
   again …: it leaves its hiding place to attack` and the fighter fights as usual.
 - **Summary**: the `npc combat summary` line ends `N hid from a target out of reach (M moved
   to a new spot, K moved away with nowhere to hide, J reached it again)`.
+- **Checks** for the turn to another enemy and the closed gate:
+  `crates/fnv-ai/tests/carry/turn_from_unreachable.rs`; smoke
+  `combat-out-of-reach-turns-to-attacker`.
 - **Checks**: unit tests in `crates/fnv-ai/tests/carry.rs` (a target off the navmesh and one
   on a roof over it: out of reach only on the second try, no more closing in, a hiding post
   walked to, a new one taken, attacked once it comes down; a target running about on the

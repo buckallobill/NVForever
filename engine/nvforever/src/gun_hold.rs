@@ -60,7 +60,8 @@ pub fn crossing(a: &mut Animator, gun: (usize, usize), aims: impl Fn(&Layer) -> 
     let straight: Vec3 = clips.iter().map(|(share, p)| *share * p.0).sum();
     // Each turn on the blend's side of the sphere.
     let turned: Vec4 = clips.iter().map(|(share, p)| *share * if p.1.dot(turn) < 0.0 { -Vec4::from(p.1) } else { Vec4::from(p.1) }).sum();
-    if keep <= 0.0 || !straight.is_finite() || turned.length_squared() < 1e-6 {
+    // An idle that scales the gun to nothing while the aims cross leaves no frame to hold on to (#9284).
+    if keep <= 0.0 || !at.is_finite() || !turn.is_finite() || !turned.is_finite() || !straight.is_finite() || turned.length_squared() < 1e-6 {
         return None;
     }
     let off = (Quat::from_vec4(turned).normalize() * turn.inverse()).normalize();
@@ -74,6 +75,9 @@ impl Hold {
         let Some([upper, fore, hand]) = arm(a) else { return };
         let frame = gun_frame(a, gun);
         let (at, turn) = on_gun(a, gun, hand);
+        if !at.is_finite() || !turn.is_finite() {
+            return;
+        }
         let place = |a: &Animator, n: usize| Vec3::from(a.model_space(n).translation);
         let (s, e, h) = (place(a, upper), place(a, fore), place(a, hand));
         let (elbow, wrist) = solve_two_bone_ik(s, e, h, frame.transform_point3(at + self.shift), None);
@@ -166,6 +170,16 @@ mod tests {
         let (at, turn) = on_gun(&a, GUN, L_HAND);
         assert!(at.distance(hold.0) < 1e-3 && turn.angle_between(hold.1) < 2e-3, "the left hand reaches the gun: {at}, not {}", hold.0);
         a
+    }
+
+    /// The gun scaled to nothing by an idle (#9284): no hold, and applying one leaves the arm as it is.
+    #[test]
+    fn a_gun_of_no_size_leaves_the_left_arm_alone() {
+        let [mut a, _] = hip_and_sights();
+        a.locals[WEAPON].scale = Vec3::ZERO;
+        let before = a.locals.clone();
+        Hold { shift: Vec3::new(1.0, 2.0, 0.0), turn: Quat::from_rotation_x(0.2) }.apply(&mut a, GUN);
+        assert_eq!(a.locals, before);
     }
 
     /// The hold and the sights: the right upper arm 62° apart and the hand 63°, the left hand near one place on the gun.

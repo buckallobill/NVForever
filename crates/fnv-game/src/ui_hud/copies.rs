@@ -195,12 +195,12 @@ pub fn build(ui: &mut Ui) {
 /// NVForever's own word): the load order's setting when it defines one, else ours in the
 /// language shown, as `crate::ui_loading::load` does it (#5956) [design].
 pub fn build_named(ui: &mut Ui, word: &dyn Fn(&str, &'static str) -> String) {
-    // Seed engine-owned `x`/`y` layout traits on `Info`, `InfoWrap`, and `ReticleCenter`
+    // Seed engine-owned `x`/`y` layout traits on `Info`, `InfoWrap`, `ReticleCenter`, `Messages`
     // when omitted from `hud_main_menu.xml`, so startup scripts
     // (`SetUIFloatMultiple "HUDMainMenu/Info" "x" -5000`) running before the first HUD
     // write find and override them cleanly [design].
     if let Some(root) = ui.find_tile("HUDMainMenu") {
-        for name in ["Info", "InfoWrap", "ReticleCenter"] {
+        for name in ["Info", "InfoWrap", "ReticleCenter", "Messages"] {
             if let Some(tile) = ui.find_child_path(root, name) {
                 ui.seed_code_trait(tile, "x", Value::Num(0.0));
                 ui.seed_code_trait(tile, "y", Value::Num(0.0));
@@ -287,6 +287,9 @@ pub fn build_named(ui: &mut Ui, word: &dyn Fn(&str, &'static str) -> String) {
     // The settings a localized install's language plugin defines for these words
     // [observed: the GMST records of a Russian install's `FalloutNV_lang.esp`, read with `fnvtool esm decode --edid`, 2026-12-14, #5956;
     // hypothesis: which setting is which word, by their names, as the menu file names none].
+    // The words themselves, the dashes and "VAL" and "WG", which no such setting is known
+    // for, are the original's [observed: its HUD's texts read in the running game,
+    // docs/spec-notes/hud.md §14.2, 2026-10-29].
     for (path, setting, text) in [
         ("HitPoints/justify_left_text", "sHitPointsShort", "HP"),
         ("ActionPoints/justify_right_text:0", "sStatsCNDAbbrev", "CND"),

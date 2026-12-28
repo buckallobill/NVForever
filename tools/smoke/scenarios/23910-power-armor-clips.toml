@@ -1,0 +1,20 @@
+[[scenario]]
+name = "power-armor-clips"
+source = "docs/spec-notes/actors.md §9.1: an actor in power armour plays the pa* forms of its weapon clips, the player and NPCs alike, and the plain ones where there is no pa* form or no power armour"
+note = "the player puts on T-45d and holds an assault carbine (2ha) in third person, fires, reloads and takes the armour off at 16 s; Violet (FiendVioletRef), 810 units off with a rifle (2hr), gets the same armour at 3 s and fires an assault carbine at the player at 8 s, from the hip at that distance. There is a pa2haaim.kf, pa2haequip.kf and pa2haattackloop.kf, but no pa2hareloadf.kf, so the reload is the plain one"
+areas = ["actors", "weapons", "combat"]
+paths = ["crates/fnv-actor/src/weapon.rs", "engine/nvforever/src/anim_paths.rs", "engine/nvforever/src/weapons.rs", "engine/nvforever/src/attack_anims.rs", "engine/nvforever/src/player_body.rs"]
+env = { RUST_LOG = "info,nvforever::player_body=debug", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_UNSEEN = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_GIVE = "0008F21E:1,0006B53D:200", NVF_PLAY_TEST_EQUIP = "0008F21E", NVF_PLAY_TEST_CONTROL = "2:view,6:weapon,9:fire,12:reload", NVF_PLAY_TEST_SCRIPT = "3:call:FiendVioletRef:AddItem:ArmorPowerT45d:1,3.5:call:FiendVioletRef:EquipItem:ArmorPowerT45d,8:call:FiendVioletRef:UseWeapon:WeapNVAssaultCarbine:FiendVioletRef:player:3:1:0:1:1", NVF_PLAY_TEST_CONSOLE = "3:SetPCCanUsePowerArmor 1;3.1:player.AddItem ArmorPowerT45d 1;3.2:player.EquipItem ArmorPowerT45d;3.5:close;16:player.UnequipItem ArmorPowerT45d;16.2:close" }
+args = ["--cell", "Goodsprings", "--pos=-46100,64897,7000", "--play", "--hour", "12", "--no-voice", "--no-messages", "--npc-packages", "FiendVioletRef"]
+run_seconds = 22
+expect = [
+  "player Third rig: takes power armour's weapon clips",
+  { re = 'player Third rig: Aim\(.*\) plays meshes\\characters\\_male\\pa2haaim\.kf', label = "in power armour the player aims an automatic rifle with pa2haaim.kf" },
+  { re = 'player Third rig: Equip\(.*\) plays meshes\\characters\\_male\\pa2haequip\.kf', label = "and draws it with pa2haequip.kf" },
+  { re = 'player Third rig: Aim\(.*\) plays meshes\\characters\\_male\\2haaim\.kf', label = "the armour off: 2haaim.kf again" },
+  { re = 'power armour: 000F570B takes its weapon clips for it', label = "Violet's armour is seen" },
+  { re = 'player Third rig: Attack\(.*\) plays meshes\\characters\\_male\\pa2haattackloop\.kf', label = "and fires it with pa2haattackloop.kf" },
+  { re = 'player Third rig: Reload\(.*\) plays meshes\\characters\\_male\\2hareloadf\.kf', label = "no pa* reload F: the plain one" },
+  { re = 'anim paths: 000F570B holds its 2hr .*pa2hraim\.kf', label = "Violet holds her own rifle in the pa* clips" },
+  { re = 'attack anims: 000F570B plays meshes\\characters\\_male\\pa2haattackloop\.kf', label = "and fires it from the hip with the pa* attack" },
+]

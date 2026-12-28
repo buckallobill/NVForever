@@ -4,7 +4,7 @@ source = "[design, #3009, #8527] engine/nvforever/src/rtgi_volume/entry/device.r
 note = "needs a GPU with ray queries. No developer aid. The same paths as rt-bounce-light-row, so a change that selects that one selects this one, which leaves the pipeline cache it starts from; with --only, name both. How long the kernels take here is outside the run's control (the driver's shader cache on the machine): on a cold one they took about 2.5 s on an RTX 5070 Ti, past the 1.5 s the loading screen waits for the room (#8527)."
 areas = ["renderer", "graphics"]
 paths = [
-  "engine/nvforever/src/rt_settings.rs", "engine/nvforever/src/graphics.rs", "engine/nvforever/src/main.rs", "engine/nvforever/src/rtgi_volume/entry.rs", "engine/nvforever/src/rtgi_volume/entry/**",
+  "engine/nvforever/src/rt_settings.rs", "engine/nvforever/src/graphics.rs", "engine/nvforever/src/main.rs", "engine/nvf-cli/src/**", "engine/nvforever/src/cli.rs", "engine/nvforever/src/rtgi_volume/entry.rs", "engine/nvforever/src/rtgi_volume/entry/**",
   "engine/nvforever/src/rtgi_window.rs", "engine/nvforever/src/rtgi_window/**", "crates/nvf-settings-layout/src/lib.rs",
   "engine/nvforever/src/pipeline_disk_cache.rs",
 ]

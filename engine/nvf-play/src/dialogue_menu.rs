@@ -998,7 +998,7 @@ mod tests {
     }
 
     fn choices(labels: &[&str]) -> MenuView {
-        MenuView { speaker: "Trudy".into(), line: None, choices: labels.iter().map(|l| ChoiceRow { label: l.to_string(), ..default() }).collect(), goodbye: false }
+        MenuView { speaker: "Wanda".into(), line: None, choices: labels.iter().map(|l| ChoiceRow { label: l.to_string(), ..default() }).collect(), goodbye: false }
     }
 
     fn lay(v: &MenuView, width: f32, hint: bool) -> Layout {
@@ -1117,7 +1117,7 @@ mod tests {
     fn the_goodbye_hint_never_covers_a_choice_or_the_scroll_bar() {
         // Six long choices scroll (the list at its tallest); 5:4, 4:3, wider screens, the
         // selection at both ends, the tall glyphs and the stand-in.
-        let long = "Tell me everything you know about the people who attacked the town last night";
+        let long = "Tell me everything you know about the tinkers who crossed the river last night";
         let v = goodbye(&[long, long, long, long, long, "Goodbye."]);
         for (body, up, down) in [(pictured(), 40.0, 12.0), (font(34.0), 17.0, 0.0)] {
             for width in [1200.0, 1280.0, 1440.0, 1707.0, 2560.0] {
@@ -1159,7 +1159,7 @@ mod tests {
         assert!(on.band.unwrap()[3] > off.band.unwrap()[3]);
         // But a list at its tallest moves up for the room: turning the hint on moves it up
         // by up to the room (19 for the stand-in's ink).
-        let long = "Tell me everything you know about the people who attacked the town last night";
+        let long = "Tell me everything you know about the tinkers who crossed the river last night";
         let v = goodbye(&[long, long, long, long, long, "Goodbye."]);
         let (on, off) = (lay(&v, 1280.0, true), lay(&v, 1280.0, false));
         let shift = off.list.unwrap().area[1] - on.list.unwrap().area[1];
@@ -1194,7 +1194,7 @@ mod tests {
     fn the_line_is_centred_on_its_band() {
         // Two lines on a 16:9 screen, as the owner's screenshot of Bruce Isaac.
         let text = format!("{} {}", "a".repeat(55), "b".repeat(5));
-        let v = MenuView { speaker: "Bruce Isaac".into(), line: Some(text), choices: Vec::new(), goodbye: false };
+        let v = MenuView { speaker: "Basil Ingram".into(), line: Some(text), choices: Vec::new(), goodbye: false };
         let width = 960.0 * 16.0 / 9.0;
         let l = original_layout(&v, 0, 0, width, true, &font(34.0), &font(36.0), &no_glyphs());
         assert_eq!(l.text.len(), 2);
@@ -1304,7 +1304,7 @@ mod tests {
         // Menu Font Original (no test turns Sharp on): `layout` is upstream's, which reads
         // neither the Box Background nor the Subtitle Position row.
         assert!(!crate::vector_font::sharp());
-        for v in [goodbye(&["What happened here?", "Goodbye."]), MenuView { speaker: "Bruce Isaac".into(), line: Some("Hello.".into()), choices: Vec::new(), goodbye: false }] {
+        for v in [goodbye(&["What happened here?", "Goodbye."]), MenuView { speaker: "Basil Ingram".into(), line: Some("Hello.".into()), choices: Vec::new(), goodbye: false }] {
             for width in [1280.0, 1707.0] {
                 assert_eq!(layout(&v, 0, 0, width, true, &font(34.0), &font(36.0), &no_glyphs()), lay(&v, width, true));
             }
@@ -1344,7 +1344,7 @@ mod tests {
     #[test]
     fn sharp_the_spoken_line_is_centred_with_the_name_over_it() {
         let text = format!("{} {}", "a".repeat(55), "b".repeat(5));
-        let v = MenuView { speaker: "Bruce Isaac".into(), line: Some(text), choices: Vec::new(), goodbye: false };
+        let v = MenuView { speaker: "Basil Ingram".into(), line: Some(text), choices: Vec::new(), goodbye: false };
         let width = 960.0 * 16.0 / 9.0;
         let l = sharp_layout(&v, 0, 0, width, true, &font(34.0), &font(36.0), &no_glyphs());
         let middle = width / 2.0;
@@ -1382,13 +1382,13 @@ mod tests {
         assert_eq!((b.weight, b.em, b.shift, b.caps, bold.font.size), (crate::vector_font::BOLD, r.em, r.shift, r.caps, regular.font.size));
         let width = |f: &Face, s: &str| f.font.lines(s, None).remove(0).width;
         let bold_table = crate::vector_font::metric_table(m, 30.0, 36.0, crate::vector_font::BOLD);
-        assert!((width(&bold, "Easy Pete") - bold_table.width("Easy Pete")).abs() < 1e-3, "measured bold");
-        assert_ne!(width(&bold, "Easy Pete"), width(&regular, "Easy Pete"));
+        assert!((width(&bold, "Idle Walt") - bold_table.width("Idle Walt")).abs() < 1e-3, "measured bold");
+        assert_ne!(width(&bold, "Idle Walt"), width(&regular, "Idle Walt"));
         let w = 960.0 * 16.0 / 9.0;
-        let line = MenuView { speaker: "Chet".into(), line: Some("I've got plenty of supplies for sale.".into()), choices: Vec::new(), goodbye: false };
+        let line = MenuView { speaker: "Hank".into(), line: Some("There's rope and lamp oil on the shelf.".into()), choices: Vec::new(), goodbye: false };
         let l = sharp_layout(&line, 0, 0, w, true, &font(34.0), &bold.font, &no_glyphs());
         let name = l.name.unwrap();
-        assert!((name.line.width - width(&bold, "Chet")).abs() < 1e-3);
+        assert!((name.line.width - width(&bold, "Hank")).abs() < 1e-3);
         assert!((name.x + name.line.width / 2.0 - w / 2.0).abs() < 1e-3, "centred by the bold width");
         let list = goodbye(&["What happened here?", "Goodbye."]);
         let l = sharp_layout(&list, 0, 0, w, true, &font(34.0), &bold.font, &no_glyphs());
@@ -1411,11 +1411,11 @@ mod tests {
 
     #[test]
     fn sharp_the_selected_frame_has_the_same_room_on_every_side() {
-        // As seen in play: Easy Pete's four one-line choices at 16:9, the first and the last
+        // As seen in play: a townsman's four one-line choices at 16:9, the first and the last
         // selected; one choice alone (shorter than the list's least height upstream); a
         // two-line choice last; six two-line choices that scroll, at both ends of the list.
-        let long = "Tell me everything you know about the people who attacked the town last night";
-        let pete = ["Do you know anything about the people who attacked me?", "Why are you called Easy Pete?", "Do you know anything about Victor?", "Goodbye."];
+        let long = "Tell me everything you know about the tinkers who crossed the river last night";
+        let pete = ["Did you happen to see which way the tinkers went today?", "Why are you called Idle Walt?", "Did you ever ride the old ferry?", "Goodbye."];
         assert_eq!(SHARP_GAP, 15.5);
         let cases: [(&[&str], usize); 6] = [(&pete, 0), (&pete, 3), (&["Goodbye."], 0), (&["Hello.", long], 1), (&[long; 6], 0), (&[long; 6], 5)];
         for width in [1280.0, 960.0 * 16.0 / 9.0] {
@@ -1445,7 +1445,7 @@ mod tests {
         // The text stands in its row as upstream's does (centred in the frame by eye on a
         // screenshot), whatever moved around the rows.
         let long = "abcde ".repeat(12);
-        let v = goodbye(&[&long, "Why are you called Easy Pete?", &long, "Goodbye."]);
+        let v = goodbye(&[&long, "Why are you called Idle Walt?", &long, "Goodbye."]);
         for selected in 0..4 {
             let s = sharp_layout(&v, 0, selected, 1280.0, true, &font(34.0), &font(36.0), &no_glyphs());
             let o = original_layout(&v, 0, selected, 1280.0, true, &font(34.0), &font(36.0), &no_glyphs());
@@ -1467,8 +1467,8 @@ mod tests {
         // and the hint's letters (27 and 25.5 over their foot in these fonts) and the band stay
         // SUBTITLE_EDGE inside the view.
         let edge = crate::interface::SUBTITLE_EDGE;
-        let list = goodbye(&["Do you know anything about Victor?", "Goodbye."]);
-        let line = MenuView { speaker: "Easy Pete".into(), line: Some("Keep your gun handy.".into()), choices: Vec::new(), goodbye: false };
+        let list = goodbye(&["Did you ever ride the old ferry?", "Goodbye."]);
+        let line = MenuView { speaker: "Idle Walt".into(), line: Some("Mind the third step.".into()), choices: Vec::new(), goodbye: false };
         for scale in [1.0, 0.5] {
             // The view's top and foot in the menu's frame (kept at the view's bottom middle).
             let (view_top, view_foot) = ((0.0 - (1.0 - scale)) * 960.0 / scale, 960.0);
@@ -1527,7 +1527,7 @@ mod tests {
     fn sharp_the_line_is_centred_on_its_band() {
         // Two lines on a 16:9 screen, as the owner's screenshot of Bruce Isaac.
         let text = format!("{} {}", "a".repeat(55), "b".repeat(5));
-        let v = MenuView { speaker: "Bruce Isaac".into(), line: Some(text), choices: Vec::new(), goodbye: false };
+        let v = MenuView { speaker: "Basil Ingram".into(), line: Some(text), choices: Vec::new(), goodbye: false };
         let width = 960.0 * 16.0 / 9.0;
         let l = sharp_layout(&v, 0, 0, width, true, &font(34.0), &font(36.0), &no_glyphs());
         assert_eq!(l.text.len(), 2);

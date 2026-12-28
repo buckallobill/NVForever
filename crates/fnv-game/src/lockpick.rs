@@ -46,7 +46,7 @@ pub const PIN_HEALTH: f32 = 1.0;
 
 /// A lock's difficulty [documented: GECK wiki GetLockLevel and Bethsoft Tutorial
 /// Non-NPC population: 0 Very Easy, 25 Easy, 50 Average, 75 Hard, 100 Very Hard, 255
-/// impossible ("Requires Key")].
+/// impossible ("Requires Key")]; the same names on the original's screen ([`Level::name`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
     VeryEasy,
@@ -90,9 +90,11 @@ impl Level {
         }
     }
 
-    /// The name the menu shows: the level's name as the GECK wiki's GetLockLevel and the
-    /// Bethsoft tutorial name the levels [documented: see [`Level`]], not read off a screen
-    /// (#2984).
+    /// The name the menu and the prompt show [observed: p132_lock_level_names_9668,
+    /// p132b_lock_level_names_9668: read off the original's screen, 1.4.0.525 English, one
+    /// container set to each level. 0, 25, 50, 75 and 100 read the same in the prompt under
+    /// the crosshair and on the lockpicking screen; 255 reads "Requires Key" in the prompt,
+    /// and the lockpicking screen does not open for it (#9668, #2984)].
     pub fn name(self) -> &'static str {
         match self {
             Level::VeryEasy => "Very Easy",

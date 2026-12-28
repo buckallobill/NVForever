@@ -9,12 +9,12 @@
     {"kind": "place", "ref": "player", "cell": "DLC4Pointlookout", "pos": [-2853.26, -7405.28, -1603.47]}
   ],
   "actions": [
-    {"op": "note", "text": "Given: the player out of Vault 101 (MQ01 10), across to Point Lookout with The Local Flavor done (DLC04MQ01 200: its chain), standing on Point Lookout's landing (where the voyage puts the player [observed]), with 1000 caps for the safari's fee (Plik's 'That's the spirit' line needs them [observed]). Plik's Safari (DLC04FF06) runs from the start [observed]."},
+    {"op": "note", "text": "Given: the player out of Vault 101 (MQ01 10), across to Point Lookout with The Local Flavor done (DLC04MQ01 200: its chain), standing on Point Lookout's landing (where the voyage puts the player [observed]), with 1000 caps for the safari's fee (Plik's line taking the fee needs them [observed]). Plik's Safari (DLC04FF06) runs from the start [observed]."},
     {"op": "note", "text": "Path: Plik at his safari (his greeting, DLC04FF06HostReg01, the fee paid: DLC04FF06hostPayEnter, stage 50, the arena door unlocked), the arena's button (DLC04FF06startButtonSCRIPT: 51, the ghoul cages open), the ghouls of all the waves killed (each death adds to BodyCount; at 26 the script sets 70) [observed], and Plik's congratulations (100: the quest done, the Dismemberer)."},
     {"op": "get_quest", "quest": "DLC04FF06", "fields": ["running", "stage"], "label": "DLC04FF06 running"},
     {"op": "note", "text": "Travel stand-in: to Plik's Safari."},
     {"op": "move_player", "to": "DLC04FF06HostREF"},
-    {"op": "talk", "actor": "DLC04FF06HostREF", "label": "plik: welcome to my extraordinary safari"},
+    {"op": "talk", "actor": "DLC04FF06HostREF", "label": "plik: welcomes the player"},
     {"op": "choose", "topic": "DLC04FF06HostReg01", "label": "what's this"},
     {"op": "choose", "topic": "DLC04FF06hostPayEnter", "label": "pay the fee (stage 50)"},
     {"op": "wait_talk"},

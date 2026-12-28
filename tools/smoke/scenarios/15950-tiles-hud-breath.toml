@@ -3,7 +3,7 @@ name = "tiles-hud-breath"
 source = "[design] T12 leftovers (docs/spec-notes/hud.md §14.12): drowning with [UI] TileMenus=HUDMainMenu: the breath meter drawn from BreathMeter's nif tile (Interface\\HUD\\AirTimer01.NIF, animation Forward [documented: hud_main_menu.xml]) with the hand-built meter's model reader, its ticks going out with the breath used, the hand-built meter hidden"
 note = "as drowning: a new character (Endurance 5) on the Lake Mead bed, 10 s of breath; the shot about half way through it; the run ends about when the player drowns"
 areas = ["ui", "hud", "drowning"]
-paths = ["engine/nvf-play/src/tiles/model.rs", "engine/nvf-play/src/tiles/draw.rs", "engine/nvf-play/src/tiles/layout.rs", "engine/nvf-play/src/tiles/vanilla.rs", "engine/nvf-play/src/tiles/mod.rs", "engine/nvf-play/src/hud_breath.rs"]
+paths = ["engine/nvf-play/src/tiles/model.rs", "engine/nvf-play/src/tiles/draw.rs", "engine/nvf-ui/src/tiles/layout.rs", "engine/nvf-play/src/tiles/vanilla.rs", "engine/nvf-play/src/tiles/mod.rs", "engine/nvf-play/src/hud_breath.rs"]
 env = { NVF_PLAY_TEST_TILE_MENUS = "HUDMainMenu", NVF_PLAY_TEST_SHOTS = "6:tiles_hud_breath.png" }
 args = ["--play", "--pos=59500,38500,1820", "--heading", "90", "--hour", "12", "--no-voice", "--no-messages"]
 run_seconds = 15

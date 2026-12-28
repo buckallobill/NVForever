@@ -958,12 +958,21 @@ mod tests {
         std::fs::write(&len_path, serde_json::to_vec(&bad_len).unwrap()).unwrap();
         assert!(matches!(load_preset_file(&len_path), Err(PresetError::InvalidFaceGenLength)));
 
-        // Non-finite float (1e50 parses as f32::INFINITY in JSON).
+        // A number no f32 holds fails JSON parse (serde_json's float_roundtrip reads an f32 as
+        // one, so it is out of range and never becomes an infinity).
         let mut json_val: serde_json::Value = serde_json::from_slice(&std::fs::read(&saved.entry.path).unwrap()).unwrap();
         json_val["look"]["fgts"][0] = serde_json::json!(1e50_f64);
         let inf_path = dir.join("inf.json");
         std::fs::write(&inf_path, serde_json::to_vec(&json_val).unwrap()).unwrap();
-        assert!(matches!(load_preset_file(&inf_path), Err(PresetError::NonFiniteFloat)));
+        assert!(matches!(load_preset_file(&inf_path), Err(PresetError::Json(_))));
+
+        // JSON cannot carry a non-finite float, so the check itself takes a file built in memory.
+        assert!(validate_preset_file(&saved.entry.file).is_ok());
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let mut file = saved.entry.file.clone();
+            file.look.fgts[0] = bad;
+            assert!(matches!(validate_preset_file(&file), Err(PresetError::NonFiniteFloat)), "{bad}");
+        }
 
         // NaN literal fails JSON parse.
         let nan_path = dir.join("nan.json");

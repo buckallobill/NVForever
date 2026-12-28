@@ -152,7 +152,8 @@ the actor jumps or drops over them (actor-jumps.md §3).
   193 areas); Zion 95.7%, Big MT 97.5%.
 - **Door locks**: a door reference with XLOC lock data [documented: xEdit REFR XLOC] starts
   locked [hypothesis, as `fnv_sim::world` assumes]. Paths go through a locked door only
-  for an actor holding its key (or allowed to open locks). Example: the Freeside gate to
+  for an actor holding its key (or allowed to open locks), except one that opens in place
+  where no player is: it closes nobody's way (packages.md §8.1, #10201). Example: the Freeside gate to
   the Strip (0x00116425) has lock level 255 and key 0x00119875 [observed].
   Whether the original lets an actor through a lock it has no key for is open: Fallout 3's
   `CG04AmataCower` (TTW) sends Amata behind the Overseer's office door, Very Easy, whose
@@ -191,7 +192,8 @@ the actor jumps or drops over them (actor-jumps.md §3).
   `fnvtool nav graph`, `stats.in_place_doors`]. Others stand where no navmesh runs (a
   closet door at the navmesh's edge, e.g. 0x0010618E in GSProspectorSaloonInterior)
   [observed: `nav near`]. A closed locked one closes passing triangles to actors without
-  its key [design, #2716; endpoint and open-state exceptions below]. Their
+  its key [design, #2716; endpoint and open-state exceptions below], but only where a
+  player is [observed: packages.md §8.1]. Their
   models and animation: docs/spec-notes/doors.md.
 - **The triangles a door closes are those its line meets** [design, #6065]: the line runs
   the bounds' whole width through the model's origin on their thin axis (kept within the

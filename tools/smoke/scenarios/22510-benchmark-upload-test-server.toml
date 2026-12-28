@@ -3,7 +3,7 @@ name = "benchmark-upload-test-server"
 source = "[design, #5090] docs/design/player-reports.md section 3.4; #5219's wire format: with reports on, the result is written to <home>/reports/pending, /v1/config is asked first and the result is posted once; a result for a test server (NVF_REPORTS_ENDPOINT) from a developer run (--data) that the server did not take is deleted, never kept for a later start (engine/nvforever/src/reports/bench_upload.rs)"
 note = "NVF_REPORTS=1 turns reports on in this home without asking and sends only to NVF_REPORTS_ENDPOINT: the runner's loopback server (serve), never the project's. It answers GET /v1/config with benchmark: true; it has no POST, so Python's server answers the post 501 (or drops it: no answer)"
 areas = ["benchmark", "reports"]
-paths = ["engine/nvforever/src/benchmark/upload.rs", "engine/nvforever/src/reports/bench_upload.rs", "engine/nvforever/src/reports/upload.rs", "engine/nvforever/src/reports/mod.rs", "engine/nvforever/src/benchmark/mod.rs", "engine/nvforever/src/main.rs"]
+paths = ["engine/nvforever/src/benchmark/upload.rs", "engine/nvforever/src/reports/bench_upload.rs", "engine/nvforever/src/reports/upload.rs", "engine/nvforever/src/reports/mod.rs", "engine/nvforever/src/benchmark/mod.rs", "engine/nvforever/src/main.rs", "engine/nvf-cli/src/**", "engine/nvforever/src/cli.rs"]
 serve = { status = 200, body = '{"kill":false,"benchmark":true}' }
 env = { NVFOREVER_HOME = "benchmark-upload-home", NVF_REPORTS = "1", NVF_REPORTS_ENDPOINT = "{serve}" }
 args = ["--benchmark", "saloon-interior", "--size", "960x540", "--benchmark-upload"]

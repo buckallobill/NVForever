@@ -566,7 +566,7 @@ mod tests {
     fn validates_interior_cell_and_asset_leading_dots() {
         let mut spec = InteriorCellSpec {
             cell_key: "bunker_01".into(),
-            name: "Goodsprings Vault Bunker".into(),
+            name: "Dustyhollow Vault Bunker".into(),
             bounds_min: [-512.0, -512.0, -128.0],
             bounds_max: [512.0, 512.0, 384.0],
             ambient_color: Rgba { r: 0.2, g: 0.3, b: 0.4, a: 1.0 },

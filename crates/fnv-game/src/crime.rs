@@ -1683,9 +1683,9 @@ pub const ASSAULT_ALARM_REACH: f32 = 1900.0;
 /// FormID order could stand in an unloaded cell across the map, or ignore crime, and the
 /// members by the player stayed calm). The first of them is the crime's victim and says
 /// Assault; the others turn with it. The combat-group alarm is not relied on to reach
-/// them: it spreads [`crate::combat_group::ALARM_RADIUS`] (9,216 units) from a fighter
-/// in the high process, far past the members check 241 saw stay out, and only once that
-/// fighter starts fighting.
+/// them: it spreads [`crate::game::Game::alarm_reach`] (1,500 units in an interior) from
+/// a fighter in the high process, not from the player, and only once that fighter starts
+/// fighting.
 ///
 /// With a faction given and no such member, nobody is the victim and nothing happens:
 /// the caller is no member, so it is never picked [documented: the wiki's "an NPC in the

@@ -35,8 +35,8 @@ impl Commits<'_, '_> {
             if guards.armed.as_ref().is_some_and(|armed| armed.token == token) { guards.armed = None; }
         }
     }
-    pub(crate) fn resolve(&mut self, token: u64, m: &mut MenuModel, world: &mut fnv_sim::World<'_>,
-        script: Option<&crate::script::ScriptState>) -> Option<[Option<Command>; 2]> {
+    pub(crate) fn resolve(&mut self, token: u64, m: &mut MenuModel, world: &mut fnv_sim::World<'static>,
+        mut script: Option<&mut crate::script::ScriptState>) -> Option<[Option<Command>; 2]> {
         // An obsolete queued token must not discard a newer live proposal.
         let guards = self.guards.as_mut()?;
         if guards.armed.as_ref()?.token != token { return None; }
@@ -49,11 +49,15 @@ impl Commits<'_, '_> {
             && state.revision == armed.revision
             && session(m) == Some(armed.identity.session) && m.category == armed.identity.category
             && prompt(m) == armed.identity.prompt && self.live.allows(armed.frame, armed.id)
-            && menu_allows(script, self.live.creator.as_deref(), m);
+            && menu_allows(script.as_deref(), self.live.creator.as_deref(), m);
         if !valid { return None; }
         let command = match armed.expected {
             Expected::Row { row, stage } => {
-                if m.quantity.is_some() || m.refresh(world).is_err() || !row.same(m)
+                let ok = match script.as_mut().and_then(|s| s.rt.as_mut()) {
+                    Some(rt) => { let mut q = |w: &mut fnv_sim::World<'static>, v: fnv_sim::FormId, i: fnv_sim::FormId, b: bool, c: f32| -> f32 { std::mem::swap(&mut rt.game.world, w); let r = rt.game.barter_quote(v, i, b, f64::from(c)) as f32; std::mem::swap(&mut rt.game.world, w); r }; m.refresh_with_quote(world, &mut q).is_ok() }
+                    None => m.refresh(world).is_ok(),
+                };
+                if m.quantity.is_some() || !ok || !row.same(m)
                     || stage.is_some_and(|all| !m.row_is(&row.guard(m, true))
                         || !available(world, m, row, if all { row.count } else { 1 })) { None }
                 else { Some(stage.map_or(Command::Hover(row.side, row.index), |all| if all { Command::Stack } else { Command::One })) }
@@ -63,7 +67,11 @@ impl Commits<'_, '_> {
                 return m.quantity.is_none().then_some([Some(Command::Focus(side)), Some(Command::Scroll(by))]);
             }
             Expected::Accept(expected) => {
-                if m.quantity.is_some() || m.refresh(world).is_err() || Quote::of(m).as_ref() != Some(&expected) { None }
+                let ok = match script.as_mut().and_then(|s| s.rt.as_mut()) {
+                    Some(rt) => { let mut q = |w: &mut fnv_sim::World<'static>, v: fnv_sim::FormId, i: fnv_sim::FormId, b: bool, c: f32| -> f32 { std::mem::swap(&mut rt.game.world, w); let r = rt.game.barter_quote(v, i, b, f64::from(c)) as f32; std::mem::swap(&mut rt.game.world, w); r }; m.refresh_with_quote(world, &mut q).is_ok() }
+                    None => m.refresh(world).is_ok(),
+                };
+                if m.quantity.is_some() || !ok || Quote::of(m).as_ref() != Some(&expected) { None }
                 else { Some(Command::Accept) }
             }
             Expected::Amount { prompt: expected, row, amount, command } => {

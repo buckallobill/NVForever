@@ -2,7 +2,7 @@
 name = "modded-weapon-model-missing"
 source = "#6087 (player report R-KPCJHM45): the Classic Pack's Weathered 10mm Pistol (WeapPreord10mmPistol) names MWD1-MWD7 meshes no archive holds; with the 10mm Pistol Laser Sight attached it drew nothing. A combination whose model is missing draws the plain model: one warning per missing path at the start; with the sight's flag on (NVSE SetEquippedWeaponModFlags 2) the pistol in hand is the plain Weathered 10mm model, loaded"
 areas = ["combat"]
-paths = ["crates/fnv-actor/src/records.rs", "engine/nvforever/src/main.rs", "engine/nvf-play/src/dropped.rs"]
+paths = ["crates/fnv-actor/src/records.rs", "engine/nvforever/src/main.rs", "engine/nvf-cli/src/**", "engine/nvforever/src/cli.rs", "engine/nvf-play/src/dropped.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_SCRIPT = "6:call:player:AddItem:WeapPreord10mmPistol:1,6.3:call:player:EquipItem:WeapPreord10mmPistol,8:call:player:SetEquippedWeaponModFlags:2" }
 args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700", "--no-voice"]
 run_seconds = 14

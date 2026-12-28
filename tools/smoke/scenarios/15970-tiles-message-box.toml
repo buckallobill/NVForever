@@ -5,7 +5,7 @@ note = "the console opens the box at 24 s and closes at 24.3 s (the open console
 areas = ["ui", "scripts", "console"]
 paths = [
   "engine/nvf-play/src/tiles/menus.rs", "engine/nvf-play/src/tiles/draw.rs", "engine/nvf-play/src/tiles/input.rs",
-  "engine/nvf-play/src/tiles/layout.rs", "engine/nvf-play/src/tiles/mod.rs", "engine/nvf-play/src/tiles/vanilla.rs",
+  "engine/nvf-ui/src/tiles/layout.rs", "engine/nvf-play/src/tiles/mod.rs", "engine/nvf-play/src/tiles/vanilla.rs",
   "engine/nvf-play/src/message_menu.rs", "engine/nvf-play/src/script_hud.rs", "engine/nvf-play/src/script.rs",
   "crates/fnv-game/src/game.rs",
   "crates/fnv-ui/src/tree.rs", "crates/fnv-ui/src/input.rs",

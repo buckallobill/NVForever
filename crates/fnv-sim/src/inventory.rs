@@ -142,6 +142,8 @@ impl Pick {
 /// plain group (if any) first.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Stack {
+    // Actor-local token data belongs to the stack, not to groups transferred to another inventory.
+    token: Option<(f64, FormId)>,
     groups: Vec<(Extra, i32)>,
 }
 
@@ -197,7 +199,12 @@ pub struct Inventory {
 #[serde(untagged)]
 enum StackRepr {
     Plain(i32),
-    Detailed { count: i32, groups: Vec<GroupRepr> },
+    Detailed {
+        count: i32,
+        groups: Vec<GroupRepr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<(f64, FormId)>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -213,9 +220,10 @@ impl From<Inventory> for BTreeMap<FormId, StackRepr> {
             .into_iter()
             .map(|(id, s)| {
                 let r = match s.groups.as_slice() {
-                    [(e, n)] if e.is_plain() => StackRepr::Plain(*n),
+                    [(e, n)] if e.is_plain() && s.token.is_none() => StackRepr::Plain(*n),
                     g => StackRepr::Detailed {
                         count: s.total(),
+                        token: s.token,
                         groups: g.iter().map(|&(extra, count)| GroupRepr { count, extra }).collect(),
                     },
                 };
@@ -232,9 +240,12 @@ impl From<BTreeMap<FormId, StackRepr>> for Inventory {
             match r {
                 StackRepr::Plain(n) if n > 0 => inv.add(id, n),
                 StackRepr::Plain(_) => 0,
-                StackRepr::Detailed { groups, .. } => {
+                StackRepr::Detailed { groups, token, .. } => {
                     for g in groups.into_iter().filter(|g| g.count > 0) {
                         inv.add_extra(id, g.count, g.extra);
+                    }
+                    if let Some(stack) = inv.items.get_mut(&id) {
+                        stack.token = token;
                     }
                     0
                 }
@@ -458,6 +469,18 @@ impl Inventory {
             }
         }
         equipped && remaining > 0
+    }
+
+    /// The saved pair for a unique token. No item is created for a missing stack.
+    pub fn token(&self, item: FormId) -> Option<(f64, FormId)> {
+        self.items.get(&item).filter(|s| s.total() == 1)?.token
+    }
+
+    /// Keep the pair until the last item leaves this inventory (ext-unlisted-rest.md).
+    pub fn set_token(&mut self, item: FormId, number: f64, form: FormId) {
+        if let Some(stack) = self.items.get_mut(&item).filter(|s| s.total() == 1 && number.is_finite()) {
+            stack.token = Some((number, form));
+        }
     }
 
     /// Every unit of `item` carried, live ones ([`Extra::live`]) included.

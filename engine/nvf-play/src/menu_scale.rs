@@ -2,14 +2,15 @@
 //! Policy and limits: docs/spec-notes/hud-menu-scale.md (#2519).
 use crate::settings::{self, Setting};
 use bevy::prelude::*;
-use std::sync::atomic::{AtomicU32, Ordering};
+pub(crate) use nvf_ui::menu_scale::{drawing, publish};
+use nvf_ui::menu_scale::fit_for;
+#[cfg(test)]
+use nvf_ui::menu_scale::fit;
 
 pub const KEY: &str = "menu-scale";
 /// The older slider's choices (50% to 100% in 5% steps), as an INI may still keep its part.
 #[cfg(test)]
 const CHOICES: usize = 11;
-static DRAW_SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000);
-
 /// Pending next-start menu scale. It never follows later HUD setting edits.
 #[derive(Resource, Clone, Copy)]
 pub struct MenuScale(f32);
@@ -20,16 +21,6 @@ impl Default for MenuScale {
 
 impl MenuScale {
     pub fn scale(self) -> f32 { self.0 }
-}
-
-fn fit_for(scale: f32, android: bool) -> f32 {
-    if !scale.is_finite() { return 1.0; }
-    let clamped = if android { scale.clamp(0.5, 2.0) } else { scale.clamp(0.5, 1.0) };
-    (clamped * 100.0).round() / 100.0
-}
-
-fn fit(scale: f32) -> f32 {
-    fit_for(scale, cfg!(target_os = "android"))
 }
 
 fn part(scale: f32) -> f32 { ((fit_for(scale, false) - 0.5) * 2.0 * 1000.0).round() / 1000.0 }
@@ -133,9 +124,6 @@ fn take(w: &mut World, text: &str) -> bool {
         None => false,
     }
 }
-
-pub(crate) fn publish(scale: f32) { DRAW_SCALE.store(fit(scale).to_bits(), Ordering::Relaxed); }
-pub(crate) fn drawing() -> f32 { f32::from_bits(DRAW_SCALE.load(Ordering::Relaxed)) }
 
 #[cfg(test)]
 mod tests {

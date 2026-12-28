@@ -98,11 +98,11 @@ split between the two coordinator machines below. Lists 1–4 are merged
 34. Sunny runs to the geckos without her weapon drawn: package weapon-drawn flag; check all flags.
 35. Sunny doesn't help clear the geckos (help allies / aggro range); she and her dog should fight
     as soon as the geckos aggro on the player.
-36. Sunny should sneak towards the geckos before "OK, you're on".
+36. Sunny should sneak towards the geckos before the line in which she (GSSunnySmiles 0x00104E84) hands the hunt over.
 37. NPCs sneak like the player (Always Sneak package flag and script hooks).
 38. The SwapTexture hook.
 39. Vigor Tester sounds moving between SPECIAL screens and raising/lowering stats.
-40. Doc Mitchell gets off the chair after "the stuff that mattered" to its front right; the
+40. Doc Mitchell gets off the chair after his line on the injuries he treated to its front right; the
     animation goes to his left.
 41. Skill select: hover and select sounds, Accept/Reset too.
 42. Trait select: the same.

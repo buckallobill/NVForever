@@ -453,6 +453,11 @@ fn script_moves(
         st.grenade_hold = c.grenade_hold;
     }
     st.third_person = control.as_deref().is_some_and(|c| c.pov != crate::control::Pov::First);
+    // Request a gait after movement input, before aiming and encumbrance restrict it.
+    if let Some(mut i) = intent.filter(|_| rt.game.force_run(FormId::PLAYER_REF)) {
+        i.walk = false;
+        i.walk_by_push = false;
+    }
 }
 
 /// SetVelEx's velocity on `who`: "Same as SetVel but accepts all three axes at once"

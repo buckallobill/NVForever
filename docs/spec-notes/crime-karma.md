@@ -271,7 +271,7 @@ the player and does not ignore crime; the first of them (placed ones by FormID, 
 made ones) is the crime's victim and says Assault (#7055) [observed for Techatticup;
 that a fixed reach from the player decides it everywhere: hypothesis]. Before #7055 it
 turned only the faction's first member in FormID order, wherever it stood, and left the
-rest to the combat-group alarm (combat-groups.md §1), which reaches 9,216 units, not the
+rest to the combat-group alarm (combat-groups.md §1), which reached 9,216 units then, not the
 check's 1,900, and only from a fighter that starts fighting; a first member in an
 unloaded cell or ignoring crime turned nobody. With a faction given and no such member,
 nobody turns and no crime is counted: the calling actor is no member of the faction, so

@@ -44,7 +44,7 @@ fn fixture(enabled: bool, frame: Frame) -> App {
         game.small.ysi_tag.insert(id, "(fixture-med)".into());
     }
 
-    let bases = [(STIM, "Stimpak"), (PSYCHO, "Psycho")]
+    let bases = [(STIM, "Stimlet"), (PSYCHO, "Pepgum")]
         .into_iter()
         .map(|(id, name)| {
             let mut base = crate::sim::test_world::item_base(id.0);
@@ -520,7 +520,7 @@ fn disabled_search_leaves_published_traits_and_rows_alone() {
         Some("untouched")
     );
     assert_eq!(ui(&app).get_float(&format!("{BAR}/visible")), Some(0.0));
-    assert_eq!(rows(&app), ["Back", "Psycho", "Stimpak"]);
+    assert_eq!(rows(&app), ["Back", "Pepgum", "Stimlet"]);
 }
 
 #[test]
@@ -534,12 +534,12 @@ fn both_control_keys_filter_medicines_in_both_views() {
         assert_query(&app, true, true, "");
         stim(&mut app);
         assert_query(&app, true, true, "Stim");
-        assert_eq!(rows(&app), ["Back", "Stimpak"]);
+        assert_eq!(rows(&app), ["Back", "Stimlet"]);
         for _ in 0..4 {
             tap(&mut app, KeyCode::Backspace, None);
         }
         assert_query(&app, true, true, "");
-        assert_eq!(rows(&app), ["Back", "Psycho", "Stimpak"]);
+        assert_eq!(rows(&app), ["Back", "Pepgum", "Stimlet"]);
     }
 }
 
@@ -597,7 +597,7 @@ fn editing_and_release_keys_do_not_reach_inventory_actions() {
     tap(&mut app, KeyCode::ArrowDown, None);
     assert_eq!(
         model(&app).selected_row(Side::Player).unwrap().name,
-        "Stimpak"
+        "Stimlet"
     );
 }
 
@@ -615,7 +615,7 @@ fn leaving_items_or_putting_away_clears_the_query() {
         }
         app.update();
         assert_query(&app, false, false, "");
-        assert_eq!(rows(&app), ["Back", "Psycho", "Stimpak"]);
+        assert_eq!(rows(&app), ["Back", "Pepgum", "Stimlet"]);
     }
 }
 
@@ -701,5 +701,5 @@ fn the_search_switch_holds_from_startup_through_every_finish() {
         assert_eq!(ui(&app).find_tile(BAR), Some(bar), "the same bar tile");
         assert_query(&app, true, true, "Stim");
     }
-    assert_eq!(rows(&app), ["Back", "Stimpak"]);
+    assert_eq!(rows(&app), ["Back", "Stimlet"]);
 }

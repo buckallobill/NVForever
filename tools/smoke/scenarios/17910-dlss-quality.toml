@@ -3,7 +3,7 @@ name = "dlss-quality"
 source = "#2198, docs/design/dlss-upscaling.md: DLSS Quality at 1280x720 outdoors: Streamline loaded and its device check passed, the instance made through the interposer, DLSS drawing the camera in its own pass at the size DLSS reports, every evaluate ok, and Streamline shut down in order"
 note = "needs NVF_DLSS_DIR (NVIDIA's files). 853x480 is the render size DLSS reported for Quality at 1280x720 in the spike's runs (2026-11-12)."
 areas = ["graphics"]
-paths = ["engine/nvforever/src/dlss/**", "crates/nvf-dlss-files/**", "engine/nvforever/src/upscaler*", "engine/nvforever/src/upscaler/**", "engine/nvforever/src/graphics.rs", "engine/nvforever/src/main.rs", "engine/nvforever/src/ssao.rs"]
+paths = ["engine/nvforever/src/dlss/**", "crates/nvf-dlss-files/**", "engine/nvforever/src/upscaler*", "engine/nvforever/src/upscaler/**", "engine/nvforever/src/graphics.rs", "engine/nvforever/src/main.rs", "engine/nvf-cli/src/**", "engine/nvforever/src/cli.rs", "engine/nvforever/src/ssao.rs"]
 requires = ["NVF_DLSS_DIR"]
 env = { WGPU_BACKEND = "vulkan" }
 args = ["--cell", "Goodsprings", "--size", "1280x720", "--upscaler", "dlss", "--upscaler-quality", "quality", "--graphics", "enhanced", "--no-voice", "--no-lodgen"]

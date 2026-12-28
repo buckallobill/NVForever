@@ -2,7 +2,7 @@
 name = "pause-quit-to-main-menu"
 source = "issue #1593: the pause menu's Quit, then Main Menu, goes back to the main menu (a new run opened with --menu takes the window over) instead of closing the game"
 areas = ["save", "menus"]
-paths = ["engine/nvforever/src/handoff.rs", "engine/nvf-play/src/pause.rs", "engine/nvf-play/src/main_menu.rs"]
+paths = ["engine/nvforever/src/handoff.rs", "engine/nvf-cli/src/**", "engine/nvforever/src/cli.rs", "engine/nvf-play/src/pause.rs", "engine/nvf-play/src/main_menu.rs"]
 env = { NVFOREVER_HOME = "quit-menu-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "20:80", NVF_PLAY_TEST_PAUSE_MENU = "21:quit,21.5:up,22:up,22.5:pick", NVF_PLAY_TEST_HANDOFF_EXIT = "1" }
 args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700"]
 run_seconds = 90

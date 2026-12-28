@@ -777,7 +777,7 @@ mod tests {
         vec![
             Drinker { who: Who::Player(0), name: "You".into(), endurance: 6 },
             Drinker { who: Who::Npc(0x0010_0A01), name: "Settler".into(), endurance: 5 },
-            Drinker { who: Who::Npc(0x0010_0A02), name: "Trudy".into(), endurance: 4 },
+            Drinker { who: Who::Npc(0x0010_0A02), name: "Wanda".into(), endurance: 4 },
         ]
     }
 
@@ -834,7 +834,7 @@ mod tests {
         list.push(Drinker { who: Who::Npc(0x7), name: "Dog".into(), endurance: 5 });
         let kept = keep_people(list, |r| Fit { creature: r == 0x7, child: r == 0x0010_0A02, ..Fit::default() });
         let names: Vec<&str> = kept.iter().map(|d| d.name.as_str()).collect();
-        assert!(!names.contains(&"Dog") && !names.contains(&"Trudy"), "{names:?}");
+        assert!(!names.contains(&"Dog") && !names.contains(&"Wanda"), "{names:?}");
         assert!(names.contains(&"Settler"), "{names:?}");
         assert_eq!(kept.len(), drinkers().len() - 1);
     }

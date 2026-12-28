@@ -98,6 +98,14 @@ pub struct PhysState {
     /// `None` until then: the character's position may still be a default, and the
     /// fall-through rule waits for it (#6805).
     pub placed_at: Option<[f32; 3]>,
+    /// The game's own placement ([`PhysState::put_by_game`]), until the player has stood
+    /// over the fall-through rule's depth: the rule leaves a player put under the land
+    /// there (#9615, `crate::player`'s `fall_check`).
+    pub(crate) put_there: Option<crate::player::PutThere>,
+    /// The feet a line typed at the console asked for: nobody moves the player back from
+    /// there, so the fall-through rule catches them at once, as before (#9615). Taken by
+    /// the travel it makes.
+    pub(crate) typed_move: Option<[f32; 3]>,
     /// A script moved the player within the interior they are in, with no travel
     /// (`crate::script`, #9289): the interior safety net counts it as an arrival, as it
     /// does a [`Travel`] (#9791). Taken by the net (`crate::player`'s `interior_net`).
@@ -113,6 +121,10 @@ pub struct PhysState {
     pub worldspace: u32,
     /// The worldspace or the interior being played.
     pub space: Space,
+    /// Placed objects whose bodies were let go a second time (nvforever `swing_traps.rs`:
+    /// drawn again after they had fallen): they enter no trigger by it
+    /// ([`crate::script_trigger::objects_on_traps`], #10116).
+    pub let_go_again: HashSet<u32>,
     /// Loaded cells.
     pub cells: BTreeMap<PhysCell, LoadedCell>,
     /// The cell of every reference of the loaded cells, in the world or not (so a
@@ -293,6 +305,8 @@ impl PhysState {
         PhysState {
             travel_serial: 0,
             placed_at: None,
+            put_there: None,
+            typed_move: None,
             moved_within: false,
             script_move: None,
             world: world.into(),
@@ -303,6 +317,7 @@ impl PhysState {
             npcs: BTreeMap::new(),
             worldspace: 0,
             space: Space::Exterior,
+            let_go_again: HashSet::new(),
             cells: BTreeMap::new(),
             ref_cell: HashMap::new(),
             created: BTreeMap::new(),
@@ -3208,6 +3223,13 @@ impl PhysState {
         hit
     }
 
+    /// The game itself (a travel, a script's move, a co-op summons) has put the player at
+    /// `feet`: where they are is meant, however far under the land (#9615).
+    pub fn put_by_game(&mut self, feet: [f32; 3]) {
+        self.placed_at = Some(feet);
+        self.put_there = Some(Default::default());
+    }
+
     /// A player put on something stands on it: it counts as on the ground until its next
     /// physics step says otherwise. Placed characters start in the air (`fnv_phys`), and
     /// the steps wait behind a loading screen, dialogue or menus: the body played the
@@ -3431,7 +3453,9 @@ impl PhysState {
             None => "put down by the arrival rule, no floor found".to_string(),
         };
         self.stepper = clock;
-        self.placed_at = self.player.as_ref().map(|c| c.feet);
+        if let Some(at) = self.player.as_ref().map(|c| c.feet) {
+            self.put_by_game(at);
+        }
         for id in staged.npcs.keys().copied().collect::<Vec<_>>() {
             staged.remove_npc(id);
         }
@@ -3682,7 +3706,10 @@ fn travel(
     }
     player.feet = feet;
     player.placed = Some(feet);
-    phys.placed_at = Some(feet);
+    phys.put_by_game(feet);
+    if phys.typed_move.take() == Some(t.feet) {
+        phys.put_there = None;
+    }
     phys.travel_serial = phys.travel_serial.wrapping_add(1);
     if let Some(c) = phys.player.as_mut() {
         c.detach_tether();

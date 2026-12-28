@@ -1,0 +1,26 @@
+{
+  "format": "fnv.dialogue.actions/1",
+  "title": "Boxcars in Nipton greets a woman the Powder Gangers vilify, the first time they talk (#10154)",
+  "new_game": true,
+  "given": [
+    {
+      "kind": "player_sex",
+      "female": true
+    },
+    {
+      "kind": "reputation",
+      "rep": "RepNVPowderGanger",
+      "fame": 0,
+      "infamy": 30
+    }
+  ],
+  "actions": [
+    {
+      "op": "talk",
+      "actor": "vNiptonBoxcarsREF"
+    },
+    {
+      "op": "wait_talk"
+    }
+  ]
+}

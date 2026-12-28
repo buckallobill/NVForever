@@ -454,10 +454,10 @@ mod tests {
         assert_eq!(subs[1].data, z("Dez"));
         assert_eq!(subs[3].data, z("Vinte"));
 
-        let e = entry(r#"{"REFR":[{"FORM":"@Test.esm:000003","XMRK":"Cofre 3"}]}"#);
-        let mut subs = vec![sub(b"NAME", &[1, 0, 0, 0]), sub(b"XMRK", &[]), sub(b"FULL", &z("Vault 3"))];
+        let e = entry(r#"{"REFR":[{"FORM":"@Test.esm:000003","XMRK":"Molino 3"}]}"#);
+        let mut subs = vec![sub(b"NAME", &[1, 0, 0, 0]), sub(b"XMRK", &[]), sub(b"FULL", &z("Mill 3"))];
         patch(&mut subs, &e, &mut Report::default());
-        assert_eq!(subs[2].data, z("Cofre 3"));
+        assert_eq!(subs[2].data, z("Molino 3"));
 
         // A voice note's TNAM is a topic, not text: left alone.
         let e = entry(r#"{"NOTE":[{"FORM":"@Test.esm:000004","TNAM":"texto"}]}"#);

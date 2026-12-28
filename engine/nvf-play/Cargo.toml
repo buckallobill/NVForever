@@ -21,6 +21,7 @@ bevy.workspace = true
 nvf-assets.workspace = true
 # The shared state this crate shows under its old names (lib.rs, sim.rs, pause.rs; #9334).
 nvf-base.workspace = true
+nvf-ui.workspace = true
 fnv-nif.workspace = true
 fnv-esm.workspace = true
 fnv-world.workspace = true
@@ -35,7 +36,6 @@ nvf-coop = { path = "../nvf-coop" }
 semver = "1"
 fnv-ui.workspace = true
 fnv-save.workspace = true
-fnv-save-convert.workspace = true
 infinitier_bik_decoder = { workspace = true, optional = true }
 fnv-install.workspace = true
 fnv-util.workspace = true
@@ -71,10 +71,6 @@ png = "0.18"
 # Photo mode names its pictures by the local date and time (photo_mode.rs); the version
 # fnv-game already builds (docs/design/dependencies.md), no second copy.
 jiff = "1"
-# Co-op proximity voice chat (coop_voice/, #5224, #9995): pure-Rust `#![forbid(unsafe_code)]`
-# Opus codec (vendored at restsend/opus-rs commit 91f7e865; BSD-3-Clause;
-# docs/design/dependencies.md, engine/vendor/README.md).
-opus-rs = { path = "../vendor/opus-rs" }
 
 # Reuse fnv-install's known-folder lookup dependency and the engine's tempfile
 # for atomic, no-replace publication of imported saves.
@@ -108,12 +104,13 @@ report-test-support = []
 test-fixtures = []
 default = ["intro-video"]
 # [design, #2652] Synthetic runtime fixtures for downstream engine tests.
-test-support = ["fnv-codemod/test-support"]
+test-support = ["fnv-codemod/test-support", "nvf-ui/test-support"]
 # The intro film before a new game (src/intro.rs); its Bink decoder is GPL-3.0-or-later,
 # as NVForever is (owner decision 2026-10-15).
 intro-video = ["dep:infinitier_bik_decoder"]
 
 [dev-dependencies]
+nvf-ui = { workspace = true, features = ["test-support"] }
 # [#8394] The audio-decide time limit's lift for the voice and audio-live tests
 # (`Host::lift_audio_time_limit`), whatever features the test run turns on.
 fnv-codemod = { path = "../../crates/fnv-codemod", features = ["test-support"] }

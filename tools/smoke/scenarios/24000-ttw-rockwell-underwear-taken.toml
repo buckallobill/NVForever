@@ -1,0 +1,18 @@
+[[scenario]]
+name = "ttw-rockwell-underwear-taken"
+source = "issue #10268 (player report R-MZTNWVCP, Tale of Two Wastelands): the player found no underwear to plant; it is placed upstairs in the Simpson house (TLSimpsonHouse), 0x0A09CCBA at (2819, 1947, 7678) beside the bed"
+note = "Needs Tale of Two Wastelands' masters in the Data folder (skipped otherwise). NVF_PLAY_TEST_NEAR stands the player where the item can be activated, looking at it, once it has settled as it does at the start; E at 12 s takes it by the crosshair, so an item inside or under the bed fails here. The stage is set at 4 s. Passes in the game (2026-12-28, build 44c36f7748)."
+areas = ["activation", "quests", "ttw"]
+paths = ["engine/nvf-play/src/activate.rs", "engine/nvf-play/src/player.rs", "engine/nvf-play/src/clutter_pose.rs", "engine/nvf-play/src/phys.rs"]
+data_files = ["Fallout3.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_NEAR = "0A09CCBA", NVF_PLAY_TEST_CONSOLE = "4:setstage MQ04 25;4.5:close", NVF_PLAY_TEST_SHOTS = "11:ttw_rockwell_underwear.png", NVF_PLAY_TEST_ACTIVATE = "12" }
+args = ["--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--cell", "TLSimpsonHouse", "--play", "--no-voice", "--no-messages"]
+run_seconds = 16
+timeout = 900
+manual = "ttw_rockwell_underwear.png: the underwear lies in plain sight beside the bed, not in it or under it"
+expect = [
+  { re = 'activate 0x0A09CCBA .* \(Take.*\): .*PickedUp', label = "E at the crosshair picks it up" },
+]
+forbid = [
+  { re = 'NVF_PLAY_TEST_NEAR: no standing spot within reach', label = "nowhere to stand to reach it" },
+]

@@ -529,11 +529,11 @@ mod tests {
 
     #[test]
     fn the_warning_names_the_quests_and_what_happens() {
-        let w = warning(&["Heartache by the Number".into(), "Ring-a-Ding-Ding!".into()], None);
-        assert!(w.contains("Heartache by the Number, Ring-a-Ding-Ding!"));
+        let w = warning(&["A Made-Up Errand".into(), "Second Errand!".into()], None);
+        assert!(w.contains("A Made-Up Errand, Second Errand!"));
         assert!(w.contains("stay at their current stage"));
         assert!(w.contains("stop following the host"));
-        let w = warning(&["The House Always Wins, I".into()], Some("Mr. House"));
+        let w = warning(&["Third Errand, I".into()], Some("Mr. House"));
         assert!(w.contains("If you sit out Mr. House now"));
         assert!(w.contains("stays at its current stage"));
     }

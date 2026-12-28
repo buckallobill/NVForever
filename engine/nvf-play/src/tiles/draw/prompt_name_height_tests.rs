@@ -6,7 +6,7 @@ use super::*;
 use bevy::ecs::system::SystemState;
 use fnv_ui::MemSource;
 
-const LONG: &str = "Sunset Sarsaparilla Crate";
+const LONG: &str = "Meadow Raspberryade Crate";
 
 /// Font 7 read (a picture), font 1 a stand-in when `stand_in` (no picture).
 fn with_fonts(stand_in: bool, test: impl FnOnce(&mut FontKit<'_>)) {
@@ -43,7 +43,7 @@ fn lines(name: &str, wrap: f32) -> usize {
 fn a_long_name_the_tile_wraps_is_as_tall_as_its_lines() {
     let ui = hud("<font>7</font><wrapwidth>200</wrapwidth>");
     assert!(fnv_game::ui_hud::prompt_name_tile(&ui).is_some(), "the name tile is the third centred copy");
-    // Ten units an advance: "Sunset Sarsaparilla" fits in 200, "Crate" goes under it.
+    // Ten units an advance: "Meadow Raspberryade" fits in 200, "Crate" goes under it.
     assert_eq!((lines("Crate", 200.0), lines(LONG, 200.0)), (1, 2));
     with_fonts(false, |kit| {
         let font = plain_font(42.0, 10.0);

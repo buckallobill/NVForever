@@ -126,6 +126,16 @@ impl Game<'_> {
         crate::functions::base_of(self, speaker).map(|b| self.voice_base(b, speaker))
     }
 
+    /// The placed base and the base whose voice it is ([`Game::response_seconds_voiced`]) of
+    /// a line being said: the speaker's, or the actor's Say had it speak as
+    /// ([`crate::game::Speech::speaks_as`]).
+    pub fn speech_bases(&self, s: &crate::game::Speech) -> (Option<FormId>, Option<FormId>) {
+        match s.speaks_as {
+            Some(b) => (Some(b), Some(self.voice_base(b, s.speaker))),
+            None => (crate::functions::base_of(self, s.speaker), self.speaker_voice_base(s.speaker)),
+        }
+    }
+
     /// The voice type (VTYP) actor `r` speaks with: the player's by sex
     /// ([`Game::voice_override`]), else that of the record supplying its traits (VTCK);
     /// a talking activator's is its base's VNAM (#3060) [hypothesis: as its voice folder

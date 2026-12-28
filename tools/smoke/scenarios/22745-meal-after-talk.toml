@@ -12,6 +12,7 @@ expect = [
   { re = 'idle: EasyPeteRef plays SitTableChairEatB ', label = "Easy Pete eats at his booth table" },
   { re = 'anim object: 00104C80 holds meshes\\animobjects\\aogenericmeal\.nif on Bip01 NonAccum \(aoTableChairEatingGenericMeal', label = "the meal hangs from Bip01 NonAccum" },
   { re = 'anim object: 00104C80 holds meshes\\animobjects\\aogenericmeal\.nif on Bip01 NonAccum \(aoTableChairEatingGenericMealTalk', label = "the talk idle's meal hangs from Bip01 NonAccum too" },
+  { re = 'anim object: 00104C80.s meshes\\animobjects\\aogenericmeal\.nif lies 5[56]\.\d above the root', label = "#8593: the plate at the table top's height (55.2 above the floor), not 37 above it" },
   { re = 'dialogue: choose Some\(\d\) by Tab', label = "Tab says goodbye" },
   { re = 'test aid: screenshot .*meal_after_talk_late\.png', label = "the last frame is saved" },
 ]

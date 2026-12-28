@@ -5,7 +5,7 @@ function on_init()
 
     quests_world.register_quest({
         quest_key = "q_bounty",
-        title = "Goodsprings Bounty",
+        title = "Dustyhollow Bounty",
         description = "Inspect the bounty board.",
         priority = 60,
         active = true,
@@ -30,7 +30,7 @@ function on_init()
 
     rpg_economy.define_recipe({
         recipe_key = "r_stim",
-        name = "Bounty Stimpak",
+        name = "Bounty Stimlet",
         station = "workbench",
         ingredients = { { item = 0x253B5, count = 2 } },
         output = { item = 0x15169, count = 1 },
@@ -52,7 +52,7 @@ function on_init()
     local term = rpg_economy.open_terminal({
         page_id = "root",
         title = "BOUNTY BOARD",
-        header = "GOODSPRINGS",
+        header = "DUSTYHOLLOW",
         body = "Choose an option.",
         entries = { { id = "accept", label = "Accept Contract", enabled = true } },
     })

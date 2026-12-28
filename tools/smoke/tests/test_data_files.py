@@ -12,6 +12,10 @@ from smoke import cli, runner  # noqa: E402
 from smoke.plan import plan  # noqa: E402
 from smoke.scenarios import ScenarioError, load_text  # noqa: E402
 
+REPO = Path(__file__).resolve().parents[3]
+# Plugins no plain Fallout: New Vegas install has: Fallout 3's and Tale of Two Wastelands'.
+TTW_PLUGINS = {"Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm"}
+
 
 def suite(data_files: str = '["JustAssortedMods.esp"]'):
     return load_text("\n".join([
@@ -67,6 +71,15 @@ class DataFilesTests(unittest.TestCase):
         start.assert_not_called()
         self.assertEqual([v.status for v in verdicts], ["SKIP"])
         self.assertIn("JustAssortedMods.esp", verdicts[0].reason)
+
+    def test_scenes_that_load_tale_of_two_wastelands_say_so(self):
+        """Without `data_files` or a variable of their own they fail on the base game instead
+        of being skipped (#10235)."""
+        texts = [p.read_text(encoding="utf-8") for p in sorted((REPO / "tools" / "smoke" / "scenarios").glob("*.toml"))]
+        scenes = [s for t in texts if any(f in t for f in TTW_PLUGINS) for s in load_text(t).scenarios]
+        named = [s for s in scenes if TTW_PLUGINS & {str(a) for a in s.args}]
+        self.assertTrue(named)
+        self.assertEqual([s.name for s in named if not TTW_PLUGINS & set(s.data_files) and not any("TTW" in r for r in s.requires)], [])
 
     def test_unknown_key_still_refused(self):
         with self.assertRaises(ScenarioError):

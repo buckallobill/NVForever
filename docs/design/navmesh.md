@@ -59,6 +59,15 @@ Depends on `fnv-esm` and `fnv-world` only.
    is unreachable with nothing searched [design, #3273: `crate::reach`]. The links are
    built on first use and dropped whenever the areas are labelled again. It stood in for
    400,000-triangle searches of about 95 ms [observed 2026-11-21, issue #3273, soak lap].
+   **Ground one kind of actor can cross** [design, #10300: `crate::ground`]: the walkable
+   areas join over water, steep triangles, ground closed to large creatures and edges
+   narrower than the clearance, so two large banks of a river are one area to an actor with
+   no way over, and too large for the backwards searches. A search that has expanded 10,000
+   triangles therefore has the space's triangles labelled by what that kind of actor can
+   cross (one pass; doors that open in place count as open, a drop as a way both ways, so a
+   way there is is never denied) and ends there when the goal's ground is not the start's.
+   The labels are kept for each kind and space until the ground changes, and later searches
+   ask them first and expand nothing.
 3. **Across areas** (other spaces, or islands of the same space): the **door route**
    first, a Dijkstra over doors between walkable areas, costed by straight lines between
    doors plus a door cost (256 units). This is the "can it get there?" answer

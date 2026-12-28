@@ -40,7 +40,7 @@
     {"op": "get_quest", "quest": "DLC05MZ3", "fields": ["var.DLC05MZ3SallyOpenDoor1", "var.DLC05MZ3SallyOpenDoor2", "var.DLC05MZ3ViewscreenSpeechStep"], "label": "the speech over"},
     {"op": "note", "text": "Somah (with the player since the cells; her follow is the AI's: put by the player) talks about the death ray (ViewscreenSpeechStep -2: her greeting); her answer sets 20, and the lab's second door opens [observed]."},
     {"op": "call", "line": "DLC05SomahREF.MoveTo player"},
-    {"op": "talk", "actor": "DLC05SomahREF", "label": "somah: kind of a stupid move on their part"},
+    {"op": "talk", "actor": "DLC05SomahREF", "label": "somah: on the aliens' mistake"},
     {"op": "choose", "topic": "DLC05MZ3GreetDeathRay2", "label": "what was that (stage 20)"},
     {"op": "wait_talk"},
     {"op": "end_talk"},

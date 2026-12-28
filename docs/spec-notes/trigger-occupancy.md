@@ -58,7 +58,7 @@ else in the masters puts the armour back but OnStartCombat.
   scenario `hv-paladins-dressed`.
 - [design, from the o46 observation below; #9127] The rule now: an actor inside a
   trigger whose cell unloads **stays inside** as far as the scripts know (the player
-  excepted, who leaves it with a Leave, #2449). On the frame the cell loads again, each
+  too since #10248, settled otherwise on the return: §5). On the frame the cell loads again, each
   such actor leaves it, OnTriggerLeave run with the package the actor has by then, and
   one still touching the volume is entered again after it, OnTriggerEnter run. So a
   Paladin whose sleep package ended while the floor was away is dressed even if it still
@@ -123,3 +123,48 @@ else in the masters puts the armour back but OnStartCombat.
   or without a script [documented: any actor fires a trigger, level-design.md §11.2 T1].
   A save with him already at the gate puts itself right when its cell is loaded: he
   enters on the first frame and is gone.
+
+## 5. The player away from a trigger (#10248)
+
+Issue #10248: in Tale of Two Wastelands the Temple of the Union turned hostile before its
+quest could start. Its box round the yard turns the Temple against a player who leaves it
+[observed: the issue, TaleOfTwoWastelands.esm SCPT 0x05F705], and the engine gave the player
+a Leave as the box's cell unloaded behind the door of a house in the yard [observed: the
+report's log].
+
+- [observed: capture job p129a_leave_of_a_box_in_another_cell_10248, 2026-12-27, two
+  ordinary boxes of FalloutNV.esm (0x0010A206 outdoors at Goodsprings, 0x00104C16 in Doc
+  Mitchell's house), xNVSE's handlers, each case twice, the player moved by `coc` and
+  MoveTo] Leaving the box in its own cell is a Leave at once, and coming back an Enter at
+  once. Going from inside the box to another cell (outdoors to the house, or the house to
+  outdoors) gives nothing while away (10 s). Back to a spot beside the box: a Leave, in
+  the first moments back (after the loading screen). Back into the box: neither a Leave
+  nor a new Enter.
+- [observed: capture job p129b_touching_the_edge_of_a_box_10248, same boxes] Touching
+  only a side counts: in steps of 4 units towards each side the Enter came with the
+  player's centre 28 units from the side (not yet at 32), and the Leave at 32 going back;
+  on foot, the Enter at 25 to 31 units and one Leave at 31 to 36 stepping back. So a step
+  up to a side and back is one Enter and one Leave, the player's centre never in the box.
+  The engine's capsule test against the volume (`engine/nvf-play/src/script_trigger.rs`,
+  module notes, "How") does the same.
+- **The rule now** [observed, the two jobs above]: the player inside a trigger whose cell
+  unloads is kept inside, as an NPC is (§2), and the trigger runs nothing for the player
+  meanwhile. On the first frame the cell is loaded again, the player outside the volume
+  leaves it with its Leave; inside it, the player is inside as before, with neither a
+  Leave nor a new Enter. Unlike an NPC (§2, o46a), the player still in the volume is not
+  left and entered again. A second place in between, and a save made while away (the
+  pair is saved with the others), keep it so; a save from before, made while away, holds
+  no pair for the player (the Leave had run), so it loads as before.
+- [hypothesis: not measured] The same for a real load door (the jobs moved the player
+  by `coc` and MoveTo), a longer absence and a cell purged from memory in between, and
+  for the volumes of a trap's model (the jobs used placed boxes).
+- [design, not measured] Another player's actor in a co-op game still leaves a trigger
+  with a Leave as its cell unloads behind it (#2449, `coop-guest-first-triggers.md`); NPCs
+  are as in §2.
+- The Boomers' artillery (#2449): NellisArtilleryScript counts the player in and out
+  until Volare! runs. A player who travels out of the field is now counted out on the
+  return to Nellis outside the field, before reaching Pearl (smoke scenario
+  `nellis-artillery-leave-by-travel`). One who comes back into the field itself is still
+  counted in, as the rule above has it. Whether the original then shells a player who
+  left the field that way and only came back after Volare! started is not known
+  (observer check 10248-player-away-from-a-trigger).

@@ -643,6 +643,11 @@ pub(crate) fn open_menus(
             if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
                 sync_ysi_model(&mut m, &mut rt.game);
             }
+            if m.trade.is_some() {
+                if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+                    price_barter_with_hook(&mut m, rt, &mut sim);
+                }
+            }
             // Scripts run MenuMode 1008 / 1002 / 1053 from now on (layer5-play.md).
             // ShowBarterMenu already dispatched its open callback, which can open
             // a tutorial over Barter before this request reaches the engine.
@@ -1387,6 +1392,9 @@ pub(crate) fn sync_refresh_items_list(
             warn!("menu: RefreshItemsList could not refresh active item list: {e}");
         } else {
             sync_ysi_model(m, &mut rt.game);
+            if m.trade.is_some() {
+                price_barter_with_hook(m, rt, &mut sim);
+            }
         }
     }
     if let Some(open) = recipe.as_deref_mut().and_then(|r| r.0.as_mut()) {
@@ -1500,6 +1508,23 @@ fn publish_menu_picks(
     publish_pipboy_sub_menu_picks(&mut rt.game, repairing.as_deref(), modding.as_deref(), true);
 }
 
+/// Price the open barter menu's rows through the Code Mods `barter-price` hook
+/// (`fnv_game::code_mod::Hook::BarterPrice`, #9697): the shown prices, the trade's balance
+/// and what Accept settles all carry the same quote. `Game::barter_quote` reads the game's
+/// world, so the played world is swapped in for the hook's call; with no code-mod host
+/// the quote is the value it was given.
+fn price_barter_with_hook(m: &mut MenuModel, rt: &mut crate::script::Runtime, sim: &mut SimState) {
+    let mut quote = |world: &mut fnv_sim::World<'static>, vendor: FormId, item: FormId, buying: bool, caps: f32| {
+        std::mem::swap(&mut rt.game.world, world);
+        let quoted = rt.game.barter_quote(vendor, item, buying, f64::from(caps)) as f32;
+        std::mem::swap(&mut rt.game.world, world);
+        quoted
+    };
+    if let Err(e) = m.refresh_with_quote(&mut sim.world, &mut quote) {
+        warn!("barter: the trade cannot be listed again: {e}");
+    }
+}
+
 /// Pull script-set barter price multipliers and hidden-item lists into the open barter
 /// menu before [`apply_input`] runs, so an Accept on the same frame honors them.
 fn apply_jip_barter_overrides(
@@ -1525,6 +1550,7 @@ fn apply_jip_barter_overrides(
             warn!("barter: the trade cannot be listed again: {e}");
         } else {
             sync_ysi_model(m, &mut rt.game);
+            price_barter_with_hook(m, rt, sim);
         }
     }
 }
@@ -1697,11 +1723,13 @@ fn apply_input(
             continue;
         }
         let normal_token=if let Command::CommitNormalBarter(token)=cmd {Some(token)} else {None};
+        // #9718: pass &mut ScriptState so resolve can price through the Code Mod hook
+        // while still checking menu_allows internally.
         let commands = if let Command::CommitBarter(token) = cmd {
-            let Some(commands) = mobile_barter.resolve(token, m, &mut sim.world, script.as_deref()) else { continue };
+            let Some(commands) = mobile_barter.resolve(token, m, &mut sim.world, script.as_deref_mut()) else { continue };
             commands
         } else if let Command::CommitNormalBarter(token) = cmd {
-            let Some(commands) = normal_barter.resolve(token, m, &mut sim.world, script.as_deref()) else { continue };
+            let Some(commands) = normal_barter.resolve(token, m, &mut sim.world, script.as_deref_mut()) else { continue };
             commands
         } else { [Some(cmd), None] };
         for cmd in commands.into_iter().flatten() {
@@ -1827,6 +1855,9 @@ fn apply_input(
             if refreshed_rows {
                 if let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) {
                     sync_ysi_model(m, &mut rt.game);
+                    if m.trade.is_some() {
+                        price_barter_with_hook(m, rt, &mut sim);
+                    }
                 }
             }
             for mut paint in &mut physical_meter {paint.applied(cmd,quantity_before,m);}

@@ -129,7 +129,7 @@ fn fixture(melee_only: bool, projectile: &str) -> World {
     let rig = ActorRig { reference: BEAST.0, base: BASE, body: BASE, skeleton: String::new(), skel: Arc::new(skel), nodes: vec![], base_scale: 1.0 };
     let arm = |weapon, name: &str, stance, melee, max_range, dps| BodyArm {
         weapon, name: name.into(), stance, limb: None, blast: 0.0,
-        rule: Arm { melee, min_range: 0.0, max_range, strike: 0.0, blast: 0.0, dps, usable: true },
+        rule: Arm { melee, min_range: 0.0, max_range, strike: 0.0, blast: 0.0, dps, lobs: false, usable: true },
     };
     let mut body = BodyArms {
         arms: vec![arm(Some(FLAME), "TestFlame", Some(stance()), false, 900.0, 30.0), arm(None, "its own attack", None, true, 0.0, 0.0)],
@@ -182,7 +182,7 @@ fn mark(world: &mut World, on: bool) {
     let marks = &mut script.rt.as_mut().unwrap().game.awareness.tactics.out_of_reach;
     marks.clear();
     if on {
-        marks.insert(BEAST, OutOfReach { target: FormId::PLAYER_REF, since: 0.0, probe_at: f64::MAX });
+        marks.insert(BEAST, OutOfReach { target: FormId::PLAYER_REF, since: 0.0, probe_at: f64::MAX, helpless: false });
     }
 }
 

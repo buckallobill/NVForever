@@ -95,3 +95,56 @@ X-8 cyberdogs do not bark with the sonic weapon. Observer check
   generic two of every gecko (0x00025482, 0x00074FE6), and no script's source names
   either breath (their Editor IDs occur in FalloutNV.esm only in their own records)
   [observed].
+
+## 5. Which of several embedded guns, by distance (#7143)
+
+**The rule NVForever follows** (`fnv_combat::body_weapon::choose`; combat-ai.md §19):
+
+- a gun suits a target between its WEAP Min Range and its Max Range ("they don't need to
+  be closer than this value", "they don't want to be any further away than this value"
+  [documented: GECK wiki Weapons]) and outside its own blast [design];
+- the Max Range is multiplied by the combat style's Ranged Weapon Max Range Mult, which
+  modifies "the minimum/maximum range value on the combatant's weapon when doing range
+  calculations" [documented: GECK wiki Combat Style], except for a weapon flagged
+  Range - Fixed;
+- of the guns that suit, the most damage per second; the gun in use is kept 15 % past its
+  band; guns take turns by the magazine [design; the turns are a hypothesis from observer
+  check 221].
+- a gun that **lobs** its rounds (its projectile, not hitscan, is a Lobber, or a Missile
+  whose gravity factor is 1 or more, so that it falls at least as fast as things in the
+  world) gives way to one that
+  shoots straight: it is for a target none of those suits, is put away as soon as one does, and
+  takes no turns with it [observed for the Securitron Mk I, below; that the lobbed flight
+  decides it is a hypothesis: the ranges do not, see the table]. The line at 1 is [design]: it
+  lies between the only two rounds compared, the Mk I launcher's (above 1) and the Mk II's
+  missile (below 1, but not 0) [observed: `fnvtool esm decode`]; where it runs between them is
+  a hypothesis. With any gravity at all counting as lobbed, the Mk II never fired its missiles
+  [observed: NVForever, smoke `securitron-mk2-missile-turns`, 2026-12-27].
+
+That the original chooses by these ranges at all is a [hypothesis]: no page we have says
+how it picks between embedded weapons. A creature whose skeleton has its weapons' stances
+(the securitrons' folder does, actors.md §10.6) gets this from `body_weapons.rs`; any other
+gets it from `npc_combat::embedded_gun`, which took the first gun equipped or carried at
+every distance before #7143.
+
+**Against the observer's table** (observer check 7143-securitron-mk1-grenade-launcher).
+The four guns, the launcher's and missile's explosions and the combat styles were decoded
+on 2026-12-24 (`fnvtool esm decode`, review of #9631); what follows from them is in the
+table, their values are not copied here. No row has been run in NVForever yet.
+
+| Row | What the original did [observed] | Under the rule |
+|---|---|---|
+| Mk I template (its style leaves the ranges as they are) | SMG at 200 and 800; launcher at 1,094 and 1,286; changed to the SMG at about 1,024 and kept to it | fits: the SMG's Max Range is under about 1,094 [observed: the records], and within it the launcher gives way. **By the ranges alone it did not fit**: the launcher's Min Range and blast are both well below 800 [observed: the records], so it suits there too, would have taken the SMG's turn, and closing in would have stayed in use after the SMG suited |
+| Strip securitron (its style shortens the Min Range and lengthens the Max Range [observed: the records]) | SMG at 200, 800, and at 1,005-1,318 when placed at 2,000; the launcher equipped for part of the 800 and 2,000 runs, never fired | **missed in part**: the longer Max Range carries the SMG further out, but beyond that the launcher suits and would fire while it closes in |
+| Mk II template | laser at every distance; missiles at 748-782 and 1,051, none at 200 | fits as turns: the missile's Min Range or blast lies between 200 and about 750 [observed: the records]. Its missile sinks slower than the world's gravity [observed: the PROJ], so it is not lobbed and keeps its turns |
+
+**The Min Range multiplier is left out of the choice** [design]. The page names both
+multipliers. With its own the Strip's launcher would suit from much nearer, and
+would take turns with the SMG at 800 units. The original had it *equipped* there and not
+on the Mk I, so its choice may well read the multiplier; but it never *fired* it, for a
+reason not known, and NVForever fires what it holds. Applying it would add the grenades
+the original does not fire.
+Accepted as built (owner decision 2026-12-22, #9631): the Max Range multiplier only.
+
+To settle the rows: the three creatures at 200, 800 and 2,000 units in NVForever (smokes
+`securitron-mk1-launcher-from-afar` and `securitron-mk2-missile-turns` for two of them).

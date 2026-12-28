@@ -122,6 +122,41 @@ fn nobody_appears_or_vanishes_in_the_loaded_area() {
     }
 }
 
+/// A co-op guest far from the host (#10218), beside the actor or beside its place: it walks,
+/// and is not taken away from beside the guest or put down there.
+fn walks_with_a_guest_at(guest: Space) {
+    let f = two_packages();
+    let area = |space| fnv_ai::LoadedArea { space, cells: Default::default() };
+    let mut s = handed_over(&f, D);
+    // Not the only place given: every one counts.
+    s.ai.set_also_loaded(vec![area(B), area(guest)]);
+    s.run(1.0);
+    let ev = s.events(R_TRAVEL);
+    assert!(!ev.iter().any(|e| matches!(e, AiEvent::StartedThere { .. })), "{ev:?}");
+    assert!(ev.iter().any(|e| matches!(e, AiEvent::Trip { .. })), "it sets off: {ev:?}");
+    assert_eq!((s.ai.agents[&ACTOR].walker.space, s.ai.process_stats.started_there), (A, 0), "{ev:?}");
+}
+
+#[test]
+fn nobody_vanishes_beside_a_guest() {
+    walks_with_a_guest_at(A);
+}
+
+#[test]
+fn nobody_appears_beside_a_guest() {
+    walks_with_a_guest_at(C);
+}
+
+/// A guest who is at neither end changes nothing, as no guest does.
+#[test]
+fn a_guest_elsewhere_changes_nothing() {
+    let f = two_packages();
+    let mut s = handed_over(&f, D);
+    s.ai.set_also_loaded(vec![fnv_ai::LoadedArea { space: B, cells: Default::default() }]);
+    s.run(0.5);
+    assert_eq!((s.ai.agents[&ACTOR].walker.space, s.ai.process_stats.started_there), (C, 1), "{:?}", s.events(R_TRAVEL));
+}
+
 /// One that is not where it was placed (on its way when a save was made, or moved) goes on
 /// from where it is.
 #[test]
@@ -139,26 +174,35 @@ fn one_away_from_where_it_was_placed_walks_on() {
     assert!(ev.iter().any(|e| matches!(e, AiEvent::Trip { .. })), "{ev:?}");
 }
 
-/// A locked door on the way (Red, a captive behind one): it is there all the same. It is as
-/// closed as ever to a walk, one that is walked because it ends in sight.
+/// A locked door that opens in place on the way (Red, a captive behind one): it is there all
+/// the same, wherever the door stands (here in the street the player is in).
 #[test]
-fn a_locked_door_does_not_keep_it_from_its_first_place() {
-    let f = two_packages();
-    let locked = |s: &mut Sim| s.nav.set_door_lock(DOOR_OUT, Some(DoorLock { level: 255, key: None }));
+fn a_locked_door_that_opens_in_place_does_not_keep_it_from_its_first_place() {
+    let mut f = two_packages();
+    let door = f.refs.refs.get_mut(&FormId(M1)).unwrap();
+    (door.cell, door.pos, door.lock) = (Some(FormId(CELL_B)), [5150.0, 5150.0, 50.0], unseen_doors::lock());
     let mut s = handed_over(&f, B);
-    locked(&mut s);
+    unseen_doors::lock_in_place(&mut s, B, [5150.0, 5150.0, 50.0]);
     s.run(0.5);
     let ev = s.events(R_TRAVEL);
     assert_eq!(s.ai.agents[&ACTOR].walker.space, C, "{ev:?}");
     assert!(!ev.iter().any(|e| matches!(e, AiEvent::Unreachable { .. })), "{ev:?}");
+}
 
-    let mut s = handed_over(&f, C);
-    locked(&mut s);
-    s.run(5.0);
-    let ev = s.events(R_TRAVEL);
-    assert_eq!(s.ai.agents[&ACTOR].walker.space, A, "{ev:?}");
-    assert!(ev.iter().any(|e| matches!(e, AiEvent::Unreachable { package, .. } if *package == TO_STATION)), "{ev:?}");
-    assert!(!ev.iter().any(|e| matches!(e, AiEvent::Trip { .. })), "the way through the lock is not told: {ev:?}");
+/// A locked load door keeps it out, here as anywhere [observed: base game, load door
+/// 0x00158428, docs/spec-notes/packages.md §8.1].
+#[test]
+fn a_locked_load_door_keeps_it_from_its_first_place() {
+    let f = two_packages();
+    for loaded in [B, C] {
+        let mut s = handed_over(&f, loaded);
+        s.nav.set_door_lock(DOOR_OUT, Some(DoorLock { level: 255, key: None }));
+        s.run(5.0);
+        let ev = s.events(R_TRAVEL);
+        assert_eq!(s.ai.agents[&ACTOR].walker.space, A, "{ev:?}");
+        assert!(ev.iter().any(|e| matches!(e, AiEvent::Unreachable { package, .. } if *package == TO_STATION)), "{ev:?}");
+        assert!(!ev.iter().any(|e| matches!(e, AiEvent::Trip { .. })), "the way through the lock is not told: {ev:?}");
+    }
 }
 
 /// The walk of one whose way ends in sight is told once.

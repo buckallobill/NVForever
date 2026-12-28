@@ -1,0 +1,13 @@
+[[scenario]]
+name = "arrival-guards-behind-inner-door"
+source = "#9464 (docs/spec-notes/packages.md §8): the people behind the doors of the place the player comes into are at their posts on arrival, not only those behind the doors of the place left: Camp McCarran's two day guards (0x000FC20A, 0x000FC20C), whose beds are in the next interior, stand at the terminal's monorail door when the player comes in by it at noon"
+note = "By the monorail platform (WastelandNV) at noon; the door 0x001287F6 into CampMCTermInt02 is used at 20 s. The guards' posts are the markers 0x000FC20E and 0x000FC20D beside the door; they are placed in CampMCTermInt01, about 9,000 units of walk away. Before #9464 the arrival began while the player still stood on the platform and looked behind that place's doors: the guards set off only when the player was in"
+areas = ["ai", "loading"]
+paths = ["engine/nvforever/src/residents.rs", "crates/fnv-ai/src/arrive.rs", "engine/nvforever/src/world.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_UNSEEN = "1", NVF_PLAY_TEST_SCRIPT = "20:activate:0x001287F6" }
+args = ["--world", "WastelandNV", "--pos=-9263,70863,4800", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 40
+expect = [
+  { re = "VMcCarranNCRTrooperMonorail1REF: put at its package's place on arrival \\(VMS08McCarranMonorailGuardDayShift\\): \\(5958, 1763, 18672\\) in CampMCTermInt02", label = "the first day guard at the monorail door on arrival" },
+  { re = "VMcCarranNCRTrooperMonorail2REF: put at its package's place on arrival \\(VMS08McCarranMonorailGuardDayShift\\): \\(5977, 2019, 18672\\) in CampMCTermInt02", label = "the second day guard at the monorail door on arrival" },
+]

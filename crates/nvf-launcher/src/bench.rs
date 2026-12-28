@@ -914,9 +914,9 @@ mod tests {
     fn engine_still_takes_these() {
         let engine = concat!(env!("CARGO_MANIFEST_DIR"), "/../../engine/");
         let read = |p: &str| std::fs::read_to_string(format!("{engine}{p}")).unwrap_or_else(|e| panic!("{p}: {e}")).replace("\r\n", "\n");
-        let main = read("nvforever/src/main.rs");
-        for flag in ["benchmark: Option<String>", "#[arg(long = \"mod-layer\")]\n    mod_layers: Vec<PathBuf>","window: window_mode::WindowChoice,", "benchmark_presets: Vec<graphics::Preset>", "benchmark_out: Option<PathBuf>", "benchmark_settings: Option<benchmark::SettingsSource>", "#[arg(long, default_value = \"1280x800\")]"] {
-            assert!(main.contains(flag), "main.rs: {flag}");
+        let cli = read("nvf-cli/src/lib.rs");
+        for flag in ["pub benchmark: Option<String>", "#[arg(long = \"mod-layer\")]\n    pub mod_layers: Vec<PathBuf>", "pub window: WindowChoice,", "pub benchmark_presets: Vec<Preset>", "pub benchmark_out: Option<PathBuf>", "pub benchmark_settings: Option<SettingsSource>", "#[arg(long, default_value = \"1280x800\")]"] {
+            assert!(cli.contains(flag), "nvf-cli/src/lib.rs: {flag}");
         }
         let bench = read("nvforever/src/benchmark/mod.rs");
         for s in [
@@ -940,7 +940,7 @@ mod tests {
         assert!(read("nvforever/src/benchmark/report.rs").contains("File::open(path).map_err(|e| format!(\"{}: {e}\", path.display()))"));
         assert!(bench.contains("report::read_json(&scene.report)?") && bench.contains("report: out.join(format!(\".{}.json\", stem(scene)))"));
         // --benchmark-upload, after the summary, and its one line.
-        assert!(main.contains("benchmark_upload: bool"));
+        assert!(cli.contains("pub benchmark_upload: bool"));
         let after = bench.split_once("eprintln!(\"benchmark complete: {}\", out.display())").map(|(_, a)| a).unwrap_or_default();
         assert!(after.contains("if args.benchmark_upload {"));
         let upload = read("nvforever/src/benchmark/upload.rs");
@@ -977,7 +977,7 @@ mod tests {
     fn engine_still_takes_these_tiers() {
         let engine = concat!(env!("CARGO_MANIFEST_DIR"), "/../../engine/");
         let read = |p: &str| std::fs::read_to_string(format!("{engine}{p}")).unwrap_or_else(|e| panic!("{p}: {e}")).replace("\r\n", "\n");
-        assert!(read("nvforever/src/main.rs").contains("benchmark_quality: Option<benchmark::QualityArg>,"));
+        assert!(read("nvf-cli/src/lib.rs").contains("pub benchmark_quality: Option<QualityArg>,"));
         let bench = read("nvforever/src/benchmark/mod.rs");
         assert!(bench.contains("#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]\npub(crate) enum QualityArg {"));
         for (i, t) in Tier::ALL.into_iter().enumerate() {

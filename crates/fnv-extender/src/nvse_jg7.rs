@@ -40,6 +40,9 @@ pub const MAP_MARKER_ICONS: [&str; 15] =
 /// What this module adds to `Game`.
 pub trait NvseJg7Game {
     fn take_jg7_requests(&mut self) -> Vec<Request>;
+    /// The camera shakes asked for since last time (`multiplier`, `seconds`, `hud`), the
+    /// other requests left queued (#10355).
+    fn take_camera_shakes(&mut self) -> Vec<(f64, f64, bool)>;
     fn barter_hide_flag(&self, item: FormId, vendor: Option<FormId>) -> i64;
     fn barter_hidden_for(&self, vendor: FormId) -> std::collections::BTreeMap<FormId, i64>;
     fn saves_disabled(&self) -> bool;
@@ -52,6 +55,18 @@ impl NvseJg7Game for Game<'_> {
     /// The engine's one-time requests of this batch since the last call.
     fn take_jg7_requests(&mut self) -> Vec<Request> {
         std::mem::take(&mut self.other.jg7.requests)
+    }
+
+    fn take_camera_shakes(&mut self) -> Vec<(f64, f64, bool)> {
+        let mut shakes = Vec::new();
+        self.other.jg7.requests.retain(|r| match *r {
+            Request::CameraShake { multiplier, seconds, hud } => {
+                shakes.push((multiplier, seconds, hud));
+                false
+            }
+            _ => true,
+        });
+        shakes
     }
 
     /// HideItemBarterEx's flag for `item` at `vendor`: 0 shown, 1 shown on the player's
@@ -439,7 +454,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             zero
         }
         "setcamerashake" => {
-            g.other.jg7.requests.push(Request::CameraShake(num(args, 0, 1.0), num(args, 1, 0.0).max(0.0)));
+            g.other.jg7.requests.push(Request::CameraShake { multiplier: num(args, 0, 1.0), seconds: num(args, 1, 0.0).max(0.0), hud: true });
             zero
         }
         "sethudshudderpower" => {

@@ -47,7 +47,7 @@ fn data() -> (GameData, FormStore, RefTable) {
     let forms = FormStore::build(&lo, &schema);
     let refs = RefTable::build(&lo, &schema);
     let mut data = GameData::build(&lo, &schema, FunctionTable::load(&path).unwrap(), &catalog, &refs);
-    for (perk, name, ability) in [(SKILLED, "Skilled", SKILLED_AE), (GOOD_NATURED, "Good Natured", GOOD_NATURED_AE)] {
+    for (perk, name, ability) in [(SKILLED, "Many Trades", SKILLED_AE), (GOOD_NATURED, "Mild Manners", GOOD_NATURED_AE)] {
         data.spell_types.insert(ability, crate::abilities::SPELL_ABILITY);
         data.perks.insert(perk, trait_def(name, ability));
         data.perk_ability_spells.insert(ability);

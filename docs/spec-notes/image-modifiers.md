@@ -360,6 +360,11 @@ the point's distance `z` from the eye along the view, in game units:
   full blur and weights between give a softer one.
 - The weight is the point's own (its depth), so a sharp object in front of a blurred
   background keeps its edges.
+- With multisampling an edge pixel's weight is the mean of its samples' weights, as its
+  colour is the mean of theirs [design, #10228]. By one sample's depth alone a pixel half
+  weapon, half background was wholly blurred or wholly sharp: lines one pixel high along
+  the level edges of a blurred weapon at 4x, where that sample lies near the pixel's top
+  [shown on made-up edges; that it is what player report R-KQPCC6GA saw is a hypothesis].
 - Applied with the modifiers' blur (§5.1) where both are on; what is nearer than the
   Pip-Boy's sharp depth stays sharp.
 - The depth is the main passes' own, read after the blended shapes are drawn, not the
@@ -598,6 +603,19 @@ actual ImageSpaceGrade and ScreenModifiers::hdr output, warm-cache updates, nonf
 and f32-overflow guards, removal, re-entry, lens isolation, missing runtime and fresh
 restore.
 No native, GPU or full installed-mod acceptance follows from CPU controls.
+
+[design] Cloned `IMAD` records (`TempCloneForm` / `Game::clones`):
+`Game::unclone_checked` provides a shared bounded, cycle-detecting ancestry resolver
+(returning `None` on cyclic clone maps). `ApplyImageSpaceModifier` validates
+`Game::unclone_checked(form)` against `data.image_modifiers` (rejecting both non-`IMAD`
+clones and cyclic ancestry). `Game::image_modifier_trait_override` and
+`Game::image_modifier_timing` require acyclic clone ancestry via `unclone_checked`,
+walking clone parents so live `SetImageSpaceModTrait` edits on a clone (or its base)
+apply without mutating the base record, and overlaying live trait `0` (duration) and
+trait `64` (animatable) onto `data.image_modifiers[base]` for `Game::update_image_modifiers`
+timed expiry (`OnRemoveIMOD`) and `nvforever::imagespace::ScreenModifiers` (active,
+forced, and one-shot playback, `modifier_sounds` with runtime EditorID labels,
+`black_text`, `hidden_text`, and `lens_held`).
 
 ## Wave 6D-10 Live Clean-Room ImageSpace Modifier Lifecycle & Trait Baselines
 

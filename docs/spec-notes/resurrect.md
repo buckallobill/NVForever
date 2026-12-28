@@ -78,7 +78,7 @@ from t4b_07, for spells]: `ResurrectActor 0`
 [hypothesis: both captures raised spawned actors with no TPLT, so neither shows what
 flag 1 does to a leveled pick, and the owner's 2026-10-17 "rerolls any level list"
 names no flag; observer check 7395-resurrect-actor-items-and-picks], no items made up or taken, no abilities swapped, actor values, items and spells as
-scripts left them. The engine's own revivals (`Game::resurrect`: SetUnconscious on a
+scripts left them. The engine's own revivals (`Game::resurrect`: SetUnconscious 1 on a
 corpse, ResurrectActorEx, ResurrectAll, a co-op revive, the player's death recovery)
 keep the rules as they were before #7395, points 1 and 2 without 2a [hypothesis: the
 captures tried ResurrectActor only].

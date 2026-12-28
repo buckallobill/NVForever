@@ -172,7 +172,7 @@ mod tests {
         let f = fixture(); let mut g = game(&f);
         g.speech.push(fnv_game::game::Speech { speaker: FormId(0x301), target: Some(FormId(0x303)), topic: FormId(0), info: FormId(0), remaining: 1.0,
             say_to: false, greeting: false, farewell: false, conversation: Some(1), earlier_topics: vec![], hello: false,
-            look: fnv_game::game::LineLook::Both, response: 0, force_subtitles: false, two_d: false, end_ran: false, remote: false, leads_on: false, through: None });
+            look: fnv_game::game::LineLook::Both, response: 0, force_subtitles: false, two_d: false, end_ran: false, remote: false, leads_on: false, through: None, speaks_as: None });
         assert_eq!(query(&mut g, "GetPackageTarget", Some(0x301)), XVal::Ref(0x303));
         assert_eq!(query(&mut g, "GetPackageTarget", Some(0x303)), XVal::Ref(0x301));
     }
@@ -238,7 +238,7 @@ mod tests {
         let f = fixture(); let mut g = game(&f);
         g.speech.push(fnv_game::game::Speech { speaker: FormId(0x301), target: Some(FormId(0x303)), topic: FormId(0), info: FormId(0), remaining: 1.0,
             say_to: false, greeting: false, farewell: false, conversation: Some(2), earlier_topics: vec![], hello: false,
-            look: fnv_game::game::LineLook::Both, response: 0, force_subtitles: false, two_d: false, end_ran: false, remote: false, leads_on: false, through: Some(FormId(0x310)) });
+            look: fnv_game::game::LineLook::Both, response: 0, force_subtitles: false, two_d: false, end_ran: false, remote: false, leads_on: false, through: Some(FormId(0x310)), speaks_as: None });
         // The conversation comes before the listener's own Dialogue package.
         g.extra.entry(FormId(0x303)).or_default().current_package = Some(FormId(0x842));
         assert_eq!(dialogue_roles(&mut g, 0x301), [XVal::Ref(0x303), XVal::Ref(0x301), XVal::Ref(0x301)]);

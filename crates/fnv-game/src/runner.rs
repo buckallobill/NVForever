@@ -169,6 +169,9 @@ pub enum Given {
     },
     /// The player's tag skills (actor value names or codes), replacing the class's.
     TagSkills { skills: Vec<String> },
+    /// The player's sex, as character creation leaves it (a new game's is the player
+    /// record's), for lines whose conditions ask for it.
+    PlayerSex { female: bool },
     /// Skill points the player has spent on a skill.
     SkillPoints { skill: String, value: f64 },
 }
@@ -543,6 +546,7 @@ fn save_and_load(g: &mut Game) -> Result<usize, String> {
     n.coverage = g.coverage.take();
     n.events = std::mem::take(&mut g.events);
     n.unhandled = std::mem::take(&mut g.unhandled);
+    n.unhandled_by = std::mem::take(&mut g.unhandled_by);
     n.stubbed = std::mem::take(&mut g.stubbed);
     n.code_mod_game_loaded();
     *g = n;
@@ -634,6 +638,21 @@ pub fn resolve(g: &Game, s: &str) -> Result<FormId, String> {
         // is still there, as the sim runner names it: its FormID is not known in advance.
         let b = resolve(g, base)?;
         return g.world.newest_created(b).ok_or_else(|| format!("no reference of {base} was created"));
+    }
+    // Runtime EditorIDs assigned via SetEditorID (`other.edids`) resolve ahead of static
+    // plugin EditorIDs, matching `EditorIDToFormID`, with deterministic FormID ordering
+    // [design].
+    if !s.is_empty() {
+        if let Some(id) = g
+            .other
+            .edids
+            .iter()
+            .filter(|(_, e)| e.eq_ignore_ascii_case(s))
+            .map(|(&f, _)| f)
+            .min()
+        {
+            return Ok(id);
+        }
     }
     if let Some(r) = g.world.placed.by_edid(s) {
         return Ok(r);
@@ -1038,6 +1057,7 @@ fn apply_given(g: &mut Game, gv: &Given) -> Result<(), String> {
                 release_quest_controls(g, q);
             }
         }
+        Given::PlayerSex { female } => g.sex_change(FormId::PLAYER_REF, Some(*female), false),
         Given::Global { name, value } => {
             let id = resolve(g, name)?;
             g.world.set_global(id, *value).map_err(|e| e.to_string())?;
@@ -2796,6 +2816,68 @@ mod combat_style_save_tests {
         assert!(g.combat_style_form(FormId(alias)).is_none());
         assert_eq!(g.combat_style_id(FormId::PLAYER_REF), None);
         assert_eq!(*g.combat_style(FormId::PLAYER_REF).unwrap(), f.data.combat_styles[&FormId(0x3D)], "the old authored default remains the fallback");
+    }
+
+    #[test]
+    fn resolve_honors_set_editor_id_precedence_case_determinism_and_rejects_non_imad_clone() {
+        let f = fixture();
+        let mut g = game(&f);
+        let clone_a = FormId(0xFE00_0010);
+        let clone_b = FormId(0xFE00_0020);
+        g.clones.insert(clone_a, FormId(0x3D));
+        g.other.edids.insert(clone_b, "SynthRuntimeForm".into());
+        g.other.edids.insert(clone_a, "synthruntimeform".into());
+        // Case-insensitive match + deterministic lowest-FormId tie break.
+        assert_eq!(super::resolve(&g, "SYNTHRUNTIMEFORM"), Ok(clone_a));
+        // Runtime EditorID takes precedence over static EditorID.
+        g.other.edids.insert(clone_b, "OwnedStyle".into());
+        assert_eq!(super::resolve(&g, "OwnedStyle"), Ok(clone_b));
+        // Empty runtime EditorID never matches empty lookup; unknown name still fails.
+        g.other.edids.insert(FormId(0xFE00_0030), String::new());
+        assert!(super::resolve(&g, "").is_err());
+        assert!(super::resolve(&g, "MissingRuntimeEdid").is_err());
+        // Negative control: ApplyImageSpaceModifier still rejects a non-IMAD TempCloneForm.
+        let err = crate::functions::console::call_words(
+            &mut g,
+            None,
+            "ApplyImageSpaceModifier",
+            &["SynthRuntimeForm".to_string()],
+            "test",
+        );
+        assert!(err.is_err());
+
+        // Cycle controls: self-cycle and two-node cycle must never loop or apply effects.
+        let self_cyc = FormId(0xFE00_0040);
+        g.clones.insert(self_cyc, self_cyc);
+        g.other.edids.insert(self_cyc, "SelfCycleForm".into());
+        assert_eq!(g.unclone_checked(self_cyc), None);
+        assert_eq!(g.image_modifier_timing(self_cyc), None);
+        assert_eq!(g.image_modifier_trait_override(self_cyc, 0), None);
+        assert!(crate::functions::console::call_words(
+            &mut g,
+            None,
+            "ApplyImageSpaceModifier",
+            &["SelfCycleForm".to_string()],
+            "test",
+        )
+        .is_err());
+
+        let cyc_a = FormId(0xFE00_0041);
+        let cyc_b = FormId(0xFE00_0042);
+        g.clones.insert(cyc_a, cyc_b);
+        g.clones.insert(cyc_b, cyc_a);
+        g.other.edids.insert(cyc_a, "TwoCycleForm".into());
+        assert_eq!(g.unclone_checked(cyc_a), None);
+        assert_eq!(g.image_modifier_timing(cyc_a), None);
+        assert_eq!(g.image_modifier_trait_override(cyc_a, 0), None);
+        assert!(crate::functions::console::call_words(
+            &mut g,
+            None,
+            "ApplyImageSpaceModifier",
+            &["TwoCycleForm".to_string()],
+            "test",
+        )
+        .is_err());
     }
 
     #[test]

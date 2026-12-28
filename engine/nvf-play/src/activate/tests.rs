@@ -26,6 +26,7 @@ mod crosshair_sleeper_tests;
 mod crosshair_static_name_tests;
 mod crosshair_water_tests;
 mod handler_activation_tests;
+mod nothing_happens_tests;
 mod open_water_tests;
 mod perk_choice_tests;
 mod recipe_activation_tests;
@@ -121,7 +122,7 @@ fn sim() -> SimState {
     forms.bases.insert(magazine.id, magazine);
     let chest = || BaseData::Container(Container { respawns: false, entries: Vec::new() });
     for mut b in [
-        base(STIMPAK, Some("Stimpak"), item(ItemKind::Aid)),
+        base(STIMPAK, Some("Stimlet"), item(ItemKind::Aid)),
         base(KEY, Some("Safe Key"), item(ItemKind::Key)),
         base(CHEST, Some("Chest"), chest()),
         base(DOOR, Some("Door"), BaseData::Door(Door { automatic: false, minimal_use: false })),
@@ -175,7 +176,7 @@ fn sim() -> SimState {
 fn index() -> &'static WorldIndex {
     let mut ix = WorldIndex::default();
     ix.cells.insert(CELL_EXT, Cell { form_id: CELL_EXT, world: Some(WORLD), grid: Some((0, 0)), ..Default::default() });
-    let int = Cell { form_id: CELL_INT, name: Some("Doc Mitchell's House".into()), ..Default::default() };
+    let int = Cell { form_id: CELL_INT, name: Some("Ned Merrill's House".into()), ..Default::default() };
     ix.cells.insert(CELL_INT, int);
     Box::leak(Box::new(ix))
 }
@@ -280,10 +281,10 @@ fn a_restored_change_still_reaches_the_drawn_world() {
 fn describe_by_type_lock_and_destination() {
     let sim = sim();
     let ix = index();
-    assert_eq!(describe(&sim, ix, STIM_REF), Some(("Stimpak".into(), Action::Take { count: 3 })));
+    assert_eq!(describe(&sim, ix, STIM_REF), Some(("Stimlet".into(), Action::Take { count: 3 })));
     assert_eq!(describe(&sim, ix, CHEST_REF), Some(("Chest".into(), Action::Open)));
     assert_eq!(describe(&sim, ix, SAFE_REF), Some(("Chest".into(), Action::Locked { level: 50 })));
-    assert_eq!(describe(&sim, ix, DOOR_REF), Some(("Door".into(), Action::Travel { to: Some("Doc Mitchell's House".into()) })));
+    assert_eq!(describe(&sim, ix, DOOR_REF), Some(("Door".into(), Action::Travel { to: Some("Ned Merrill's House".into()) })));
     assert_eq!(describe(&sim, ix, TRIGGER_REF), None, "unnamed activators are not offered");
     // With an Activation Prompt it is offered, by the prompt alone (#2160).
     assert_eq!(describe(&sim, ix, 0x777C), Some((String::new(), Action::Activate)));

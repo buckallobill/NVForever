@@ -1,4 +1,4 @@
-//! Integration tests for replaced NVSE stubs: `IsInCharGen` and `HasKeywordCond`.
+//! Integration tests for replaced NVSE stubs: `IsInCharGen` and `HasKeywordCond`, and JIP keywords over a load.
 
 use fnv_extender::traits::*;
 use crate::common::*;
@@ -164,4 +164,40 @@ fn has_keyword_cond_shares_keyword_table_with_has_keyword() {
     call(&mut g, "removekeyword", None, &[XVal::Ref(weap.0), XVal::Str("ownedtag".into())]);
     assert_eq!(n(&mut g, "HasKeyword OwnKeywordWeapon \"OwnedTag\""), 0.0);
     assert_eq!(call(&mut g, "haskeywordcond", Some(weap_ref), &[XVal::Str("OwnedTag".into())]), XVal::Num(0.0));
+}
+
+/// A mod tags its items once a run, on the start menu under GetGameRestarted, before the
+/// save is read: the tags outlast the load, and are not in the save.
+#[test]
+fn assigned_keywords_outlast_a_load_in_the_same_run() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "AssignKeyword OwnKeywordWeapon \"OwnedTag\"\nAssignKeyword OwnKeywordWeapon \"OwnedGone\"\nAssignKeyword OwnKeywordActor \"OwnedActor\"");
+    call(&mut g, "removekeyword", None, &[XVal::Ref(WEAP_ITEM), XVal::Str("OwnedGone".into())]);
+    let XVal::Ref(clone) = call(&mut g, "tempcloneform", None, &[XVal::Ref(WEAP_ITEM), XVal::Num(1.0)]) else {
+        panic!("expected weapon clone");
+    };
+    call(&mut g, "assignkeyword", None, &[XVal::Ref(clone), XVal::Str("OwnedCloneTag".into())]);
+    assert!(g.has_keyword(FormId(clone), "OwnedCloneTag"));
+
+    let snap: fnv_game::game::GameSnapshot = serde_json::from_str(&serde_json::to_string(&g.checked_snapshot().unwrap()).unwrap()).unwrap();
+    let load = || fnv_extender::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), GameConfig { strict: true, ..Default::default() }, &snap).unwrap();
+
+    // Another run of the game reads the save: no keywords.
+    let mut other_run = load();
+    assert_eq!(n(&mut other_run, "HasKeyword OwnKeywordWeapon \"OwnedTag\""), 0.0);
+
+    // The same run does, twice: the first load must not use them up.
+    for _ in 0..2 {
+        let session = g.take_session();
+        let mut loaded = load();
+        loaded.put_session(session);
+        assert_eq!(n(&mut loaded, "HasKeyword OwnKeywordWeapon \"ownedtag\""), 1.0);
+        assert_eq!(n(&mut loaded, "HasKeyword OwnKeywordActor \"OwnedActor\""), 1.0);
+        assert_eq!(n(&mut loaded, "HasKeyword OwnKeywordWeapon \"OwnedGone\""), 0.0);
+        assert!(loaded.has_keyword(FormId(WEAP_REFR), "OwnedTag"), "a placed reference reads its base form's");
+        // The clone is gone, and its id can be another form's.
+        assert!(!loaded.has_keyword(FormId(clone), "OwnedCloneTag"));
+        g = loaded;
+    }
 }

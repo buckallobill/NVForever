@@ -119,6 +119,45 @@ pieces with the character-creation menus (chargen.md).
   experience (`fnv_game::experience::level_up`, experience.md §3) raises the level and
   opens it the same way.
 
+### ShowLevelUpMenuEx
+
+[observed] 2026-12-27, Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9,
+JIP LN NVSE 57.30, JohnnyGuitarNVSE 528, ShowOffNVSE 184, lStewieAl's Tweaks 1005,
+10 official base masters (load order in the catalog), starting in the
+`Goodsprings` exterior cell. No DLL, PDB or third-party source consulted.
+
+Probe `tail_levelup` set the player level before each series. Both commands
+returned 0 and opened menu 1027 on page 0 at the set level. At level 2,
+ShowLevelUpMenu supplied 13 points. ShowLevelUpMenuEx supplied its argument
+as `_MaxPoints` (-1, 0, 1, 2, 15, 20), with `_EndPage` 1. At level 3 the
+extended command supplied 0, 1 or 15 with `_EndPage` 0. Read the denominator
+of `pts` for the budget. For zero, the displayed counter still said 13 or 12.
+
+Use `tools/capture/nvse/catalogs/issue10364_extender_tail.json`.
+Stage one probe at a time in a fresh isolated copy. Replace the generated
+`gr_nvseprobe.txt` with that probe's `script_lines` and stage its helper
+scripts. The callback (interval 4) enters the cell and quits after the test.
+Only the output is read-only (`PrintToConsole`). The scripts change session
+state. The original runner used `WriteStringToFile` to write the following
+lines to `nvseprobe_out.log`.
+
+```text
+PROBE|v7_L2_vanilla|ret=0 mm=1027 lvl=2 curP=0 endP=1 pts=0/13 sk=1 pk=0 pc='ASSIGN 13 SKILL POINTS' hd='WELCOME TO LEVEL 2'
+PROBE|v7_L2_m0|ret=0 mm=1027 lvl=2 curP=0 endP=1 pts=0/0 sk=1 pk=0 pc='ASSIGN 13 SKILL POINTS' hd='WELCOME TO LEVEL 2'
+PROBE|v7_L2_m1|ret=0 mm=1027 lvl=2 curP=0 endP=1 pts=0/1 sk=1 pk=0 pc='ASSIGN 1 SKILL POINT' hd='WELCOME TO LEVEL 2'
+PROBE|v7_L2_m2|ret=0 mm=1027 lvl=2 curP=0 endP=1 pts=0/2 sk=1 pk=0 pc='ASSIGN 2 SKILL POINTS' hd='WELCOME TO LEVEL 2'
+PROBE|v7_L2_m15|ret=0 mm=1027 lvl=2 curP=0 endP=1 pts=0/15 sk=1 pk=0 pc='ASSIGN 15 SKILL POINTS' hd='WELCOME TO LEVEL 2'
+PROBE|v7_L2_m20|ret=0 mm=1027 lvl=2 curP=0 endP=1 pts=0/20 sk=1 pk=0 pc='ASSIGN 20 SKILL POINTS' hd='WELCOME TO LEVEL 2'
+PROBE|v7_L2_mNeg1|ret=0 mm=1027 lvl=2 curP=0 endP=1 pts=0/-1 sk=1 pk=0 pc='ASSIGN -1 SKILL POINTS' hd='WELCOME TO LEVEL 2'
+PROBE|v7_L3_m0|ret=0 mm=1027 lvl=3 curP=0 endP=0 pts=0/0 sk=1 pk=0 pc='ASSIGN 12 SKILL POINTS' hd='WELCOME TO LEVEL 3'
+PROBE|v7_L3_m1|ret=0 mm=1027 lvl=3 curP=0 endP=0 pts=0/1 sk=1 pk=0 pc='ASSIGN 1 SKILL POINT' hd='WELCOME TO LEVEL 3'
+PROBE|v7_L3_m15|ret=0 mm=1027 lvl=3 curP=0 endP=0 pts=0/15 sk=1 pk=0 pc='ASSIGN 15 SKILL POINTS' hd='WELCOME TO LEVEL 3'
+```
+
+[design] Use the supplied budget once when constructing the skill sheet.
+Clamp negative spendable points to zero so the page can complete. Discard
+an unused budget on close. Keep normal perk eligibility and skill caps.
+
 ## 5. Drawing and keys (`nvf_play::levelup`)
 
 - As §2–§3. Without the game's pictures the arrows are drawn as "+" and "−" signs.

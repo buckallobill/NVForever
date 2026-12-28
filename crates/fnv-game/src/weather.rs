@@ -85,6 +85,11 @@ impl WeatherState {
 }
 
 impl Game<'_> {
+    /// Take a pending cloud-layer refresh without changing weather or its overrides.
+    pub fn take_cloud_resets(&mut self) -> bool {
+        std::mem::take(&mut self.other.unlisted2.reset_clouds)
+    }
+
     /// The sky takes the script's weather request, if one is waiting.
     pub fn take_weather_request(&mut self) -> Option<WeatherRequest> {
         self.weather.request.take()

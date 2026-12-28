@@ -2,7 +2,7 @@
 name = "load-handoff-refused"
 source = "owner 2026-11-01 (#1357): a save that cannot be loaded opens the main menu with a message box saying why (the old run of a load no longer stays to fall back on) (engine/nvforever/src/handoff.rs, engine/nvforever/src/main.rs)"
 areas = ["save"]
-paths = ["engine/nvforever/src/handoff.rs", "engine/nvf-play/src/save.rs", "engine/nvf-play/src/main_menu.rs"]
+paths = ["engine/nvforever/src/handoff.rs", "engine/nvf-cli/src/**", "engine/nvforever/src/cli.rs", "engine/nvf-play/src/save.rs", "engine/nvf-play/src/main_menu.rs"]
 # The console's `load` only hands over for a file that is there (`p.exists()`), so it gets one
 # the run itself writes in its home: not a save, and the same path on Windows and Linux (#3488).
 env = { NVFOREVER_HOME = "handoff-refused-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = '20:load handoff-refused-home/settings-menu.json', NVF_PLAY_TEST_HANDOFF_EXIT = "1" }

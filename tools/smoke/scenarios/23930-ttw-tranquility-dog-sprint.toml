@@ -1,0 +1,17 @@
+[[scenario]]
+name = "ttw-tranquility-dog-sprint"
+source = "issue #9489 (player report R-98KNG9CT, Tale of Two Wastelands): in the Tranquility Lane square two sprints from (1865, 3495) got under 20 units on, and the view rose 75 to 85 units at (1938, 3478) and (1956, 3544) as if the player stood on something. The dog stood 70 units from the player"
+note = "Needs Tale of Two Wastelands' masters in the Data folder (skipped otherwise). --cell Vault112a stands in for the pod: the player is put beside the dog MQ04Doc (0x0A06023C) at 5 s, which loads the lane, and the aids go on at 30 s. The dog is restrained and put where it stood in the report, (1861, 3423), 69 units south of the player. First a sprint past it, then a sprint and a run straight at it from (1956, 3544): it may stop the player there, it must not lift them. The ground falls away along that line [2026-12-28, build 44c36f7748, a run without the dog there: -1983 -1983 -1987 -1998 -2011 every 0.2 s of the sprint], so both legs end where it is still within the range; from the dog's own ground a rise of 30 units leaves it. Guess: that a restrained dog stays where it is put. Passes in the game (2026-12-28, build 44c36f7748)."
+areas = ["physics", "controls", "actors", "ttw"]
+paths = ["crates/fnv-phys/src/character.rs", "engine/nvf-play/src/phys.rs", "engine/nvf-play/src/player.rs", "engine/nvf-base/src/player.rs", "engine/nvf-play/src/sprint.rs"]
+data_files = ["Fallout3.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_SPRINT_AP_PER_SECOND = "0", NVF_PLAY_TEST_WAIT_READY = "1", NVF_PLAY_TEST_PAUSE = "1:3", NVF_PLAY_TEST_SETTINGS = "2:bind:Sprint=G", NVF_PLAY_TEST_CONSOLE = "5:player.moveto 0A06023C 0 100 0;5.5:close", NVF_PLAY_TEST_SCRIPT = "28:call:0x0A06023C:SetRestrained:1,30.2:moveto:0x0A06023C:player:-4:-69:0", NVF_PLAY_TEST_GOTO = "30:1865:3492:-1980,34:1956:3544:-1980,38:1956:3544:-1979", NVF_PLAY_TEST_LOOK = "30.5:83:0,34.5:218:0,38.5:218:0", NVF_PLAY_TEST_MOVE = "31:1:0,31.2:1:0,31.4:1:0,31.6:1:0,31.8:0:0,35:1:0,35.2:1:0,35.4:1:0,35.6:0:0,39:1:0,39.2:1:0,39.4:1:0,39.6:1:0,39.8:0:0", NVF_PLAY_TEST_KEYS = "31.05:g:0.8,35.05:g:0.6" }
+args = ["--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--cell", "Vault112a", "--play", "--hour", "12", "--no-voice", "--no-messages", "--sprint"]
+run_seconds = 43
+timeout = 900
+expect = [
+  { re = 'sprint: started', min = 2, label = "both sprints start" },
+  { re = 'script: (MQ04DocRef|0x0A06023C) moved to .*\[186\d(\.\d+)?, 342\d', label = "the dog stands where it stood in the report" },
+  { re = 'movement keys forward 0 right 0, feet at \((?P<n>-?\d+), ', range = [2060, 2500], after = 'test aid: go to \(1865, 3492, -1980\)', until = 'test aid: go to \(1956, 3544, -1980\)', label = "the player sprints past the dog and is not held" },
+  { re = 'test aid: movement keys .*, feet at \(-?\d+, -?\d+, (?P<n>-?\d+)\)', range = [-2000, -1960], all = true, label = "the feet stay on the ground: no ride up onto the dog" },
+]

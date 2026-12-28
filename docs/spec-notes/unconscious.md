@@ -271,6 +271,14 @@ on screen).
   as the scheduled sleepers of §5.1 lie in bed [hypothesis, from those scripts]. Neither
   plays its package's or idle marker's idle collection, and a knocked-out actor's idles
   stop but for one a script asked for (`idles.rs`, #7043).
+- **An enemy on the ground still shows as one** (#10202) [design]: the compass's red tick,
+  the red name and crosshair, the hostile prompt, VATS and the aim aids go by
+  `Game::would_attack_player_in_view`, which counts a downed enemy too
+  (`Game::downed_foe`). One knocked down or paralysed counts when it would attack the
+  player standing; one down for any cause counts while it is still in combat with the
+  player. One dead, restrained, set unconscious by a script, or out cold with its fight
+  over does not. What actors decide by (`would_attack`) is unchanged. How the original
+  marks them was not looked at.
 - Dialogue: `Game::start_dialogue` refuses a knocked-out or SetUnconscious actor; the
   player's activation shows "<Name> is unconscious." in the corner (the GMST's text after
   the name) [hypothesis: what the setting's name says it is for].
@@ -279,8 +287,13 @@ on screen).
 
 - **Corner message**: an essential knockout shows "<Name> is unconscious." at the top
   left (`sNoTalkUnConscious` after the name; "is unconscious." without the masters). A
-  fatigue knockout shows nothing [owner request]. One log line per knockout and per
-  getting up: `knockout: <name> <id> knocked out (essential|fatigue)`,
+  fatigue knockout shows nothing [owner request]. Nor is anything shown for an essential
+  actor who is not in the player's place (the same interior, or outside in the same
+  worldspace), the place a script or a door is moving the player to when that happens at
+  the same moment: a door's script that downs the actors of a place as the player leaves
+  it showed the line for each of them [design, #10302]. **The original does show the line
+  in these cases** (§4.1), so leaving it out is a choice of ours. One log line per knockout
+  and per getting up: `knockout: <name> <id> knocked out (essential|fatigue)`,
   `knockout: <name> <id> gets up`.
 - **Falling**: exactly as if it were killed: the same ragdoll drop as a death
   (ragdoll.md; `engine/nvforever/src/ragdoll.rs`, the `Corpse` deaths.rs gives a dead
@@ -311,6 +324,37 @@ on screen).
   clip [observed: this engine at ddbd3c1662, 2026-12-24]. From 48 units on it lies on another level and takes up its package afresh
   (#7421). With no ground found it keeps the height it stood at. A co-op guest draws it
   where the host does.
+
+### 4.1 The corner line in the original [observed 2026-12-28]
+
+An NPC (`NobarkNoonan`, 0x0008CD23) made essential with SetEssential was downed in several
+ways; the text of the corner message and whether it was visible were read every few frames
+[observed: p140_unconscious_line_free_actors_10302, p142_unconscious_line_other_cell_10302,
+p144_seven_unconscious_lines_10302].
+
+| How | Line, trials | On screen, game seconds |
+|---|---|---|
+| script's `Kill`, beside the player | 2 of 2 | 2.8 |
+| the player's punches | 2 of 2 | 1.4 |
+| `Kill player` (credited to the player) | 2 of 2 | 1.4 |
+| `DamageAV Health 9999` | 2 of 2 | 2.8 |
+| `Kill`, 2,850 units behind the player | 2 of 2 | 2.8 |
+| `Kill`, the player moved to another cell in the same script step | 2 of 2 | 2.6 to 2.8 |
+| `Kill` in a cell the player is not in, been there before or not (0x0008CD24, 0x00104C80) | 4 of 4 | 2.8 |
+| `Kill` on seven of the same name in one step | one line, 2 of 2 | 2.8 |
+
+- An item's pickup message read the same way stayed 2.8 s too. That the two short ones come
+  from the slow motion after a player's kill is a [hypothesis].
+- Beside the player the downed NPC reads GetKnockedState 1, GetLifeState 6, GetDead 0 and
+  GetUnconscious 0. In another cell GetLifeState is 6 and GetKnockedState stays 0.
+- `GetAV Health` did not change in any of these ways, also not under
+  `DamageAV Health 9999` or the punches.
+- GetKnockedState went back to 0 about 10 s after the knockout (4 trials: twice after
+  punches, twice after `Kill`). The two after `Kill` were watched on: they stood about 2 s
+  later.
+- With `SetRestrained 1` the same `Kill` did not down the NPC: health fell and no line came,
+  2 of 2 [observed: p138_unconscious_line_10302].
+- Not checked: an actor essential by its record, and several of different names at once.
 
 ## 5. Knockdowns: PushActorAway, explosions and SetUnconscious
 
@@ -442,7 +486,7 @@ rules), `engine/nvforever/src/player_knockdown.rs` (on screen), `engine/nvf-play
    attackers treat a downed player is not in our notes].
 3. **Controls**: all held (movement, looking, fighting, the Pip-Boy, POV) from the fall
    until the get-up idle is over; log `player controls: all held, the player is knocked
-   down` [design].
+   down` [design]. The mouse wheel does not move the camera either [design].
 4. **The body**: the third-person rig drops as its ragdoll, thrown with the knockdown's
    velocity, as the dead player's does (`death_cam.rs`); a push while it lies shoves it
    again; the side it comes to rest on is told to the game (IsFacingUp, §4's rule).
@@ -451,18 +495,35 @@ rules), `engine/nvforever/src/player_knockdown.rs` (on screen), `engine/nvf-play
    first person (the view leaves first person: the body is drawn whole and seen from
    there), where the third-person camera was in third person. For the getting up the view
    is the ordinary third-person camera behind the player, in first person too; a
-   first-person view comes back once the get-up clip is over.
+   first-person view comes back once the get-up clip is over. The held POV control puts the
+   player's own view in first person meanwhile, so the outside view is a state of its own
+   (`PlayerControl::knockdown_cam`), and the view from before the fall, first or third
+   person, is given back after the held controls have been applied; IsPC1stPerson reads 0
+   while the player is seen from outside [design]. The get-up camera counts the head as at
+   least 55 units above the feet (`KNOCKDOWN_HEAD`) [design]: started from the lying head, it
+   took the ground at the shoulder for a wall and stayed at the head.
+   [design] A temporary scene camera does not change which view comes back. In co-op
+   the camera follows a duel loser from the winner's side and a revived player from
+   the camera's previous side, through the fall and the get-up (#5983).
 6. **Getting up**: after `PLAYER_KNOCKDOWN_DOWN` = 2.4 s [observed; NPCs'
-   `KNOCKDOWN_DOWN` is the same 2.4 s, observed §5.5] (`KnockOut::rising`) the ragdoll
-   leaves the world, the character stands on the ground under the ragdoll's pelvis, and the
+   `KNOCKDOWN_DOWN` is the same 2.4 s, observed §5.5] (`KnockOut::rising`) the
    IDLE `GetUpFaceUp` or `GetUpFaceDown` (§1) is asked for on the player as PlayIdle would
-   (`Game::ask_idle`), so `idles.rs` plays its clip on the third-person body. Two frames
-   into it the character is turned and moved so that the clip's pelvis and pelvis → head
-   line lie where the ragdoll's did (the NPCs' rule, §4); when the idle has played (or
+   (`Game::ask_idle`), so `idles.rs` plays its clip on the third-person body, without its
+   fade in: that would show the body upright first [design]. Once it shows, the ragdoll
+   leaves the world and the character stands on the ground under its pelvis, facing the way
+   the head lies when face down and the way the feet lie when face up [design]. In this
+   engine the two clips lie that way: with the character turned head first for both sides, its
+   log on 2026-12-24 gave a turn onto the ragdoll of about 0° face down and about 180° face up
+   (the latter on main `ddbd3c1662`, issue #9964). The original turns the player too as the
+   get-up begins (the second run below); which way, against how the body lies, was not
+   measured. In that same frame, the camera still held, the
+   character and the drawn body are turned and moved so that the clip's pelvis and pelvis →
+   head line lie where the ragdoll's did (the NPCs' rule, §4); when the idle has played (or
    after 4 s of real time) the rules are told (`finish_getting_up`), and the controls and
    the view are the player's again. Without a ragdoll the player stays where they are
    until the knockdown's time is over.
-7. **Death while down**: the death camera takes over (its own ragdoll drop).
+7. **Death while down**: the death camera takes over (its own ragdoll drop), from outside if
+   the knockdown was seen from outside [design].
 
 Log lines: `player knockdown: the player falls (<cause>, <first|third> person[, the view
 leaves first person]): ragdoll thrown at (x, y, z) units/s`, `player knockdown: the player
@@ -554,6 +615,13 @@ Five pushes: force 10 three times (the session restarted twice for a plugin faul
 
 ### Wave 6D-7 Live Observation (2026-11-25)
 - **`GetLifeState` and `SetUnconscious 1` on dead actors** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `JohnnyGuitarNVSE 528`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, catalog `tools/capture/nvse/catalogs/wave6d7_actors_avs_aid_slots_observed.json`, probe `w6d7_40_set_unconscious_dead_and_get_life_state_all`]: `GetLifeState` returns `0` alive, `2` dead, and `3` unconscious; calling `SetUnconscious 1` on a dead actor transitions it into unconscious state and `Resurrect 0` restores alive state (`ls(init=0,u=3/1,a=0,d=2,td=0.0000,dU=1/3,res=0/0/d=0)`).
+  - **`SetUnconscious 0` on a dead actor leaves it dead** and changes nothing else
+    [observed: capture p123a_set_unconscious_0_on_the_dead_10223, two actors in each of four
+    cases: an ordinary actor, one unconscious when killed, a robot, and a robot on which it
+    was called in every frame; #10223]. The GECK wiki's note ("Using this on dead actors will
+    cause them to be resurrected") names no flag, and holds for 1. Tale of Two Wastelands' lab Protectrons run `SetUnconscious 0` in every GameMode
+    frame while they fight [observed: SCPT 0A00B855]; brought back by it, none of them could
+    be killed.
 
 ## Wave 6D-8 Live Observation (2026-11-25)
 

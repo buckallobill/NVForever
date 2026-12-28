@@ -49,6 +49,11 @@ impl NvseHudGame for Game<'_> {
     fn notify_corner_message(&mut self, text: &str, icon: &str, seconds: f64) {
         self.showoff_corner_message(text, icon, seconds);
         self.itr_corner_message(text, icon, seconds);
+        if self.handled(crate::nvse_showoff::ON_SHOW_CORNER_MESSAGE) {
+            // [hypothesis] Use the displayed default when no icon was supplied.
+            let icon = if icon.is_empty() { r"Interface\Icons\Message Icons\glow_message_vaultboy_neutral.dds" } else { icon };
+            self.dispatch_event("ShowOff:OnShowCornerMessage", vec![XVal::Str(text.into()), XVal::Str(icon.into()), XVal::Str(String::new()), XVal::Num(seconds)], None);
+        }
     }
 }
 
@@ -428,8 +433,8 @@ End)"#;
         eval(&mut g, "MessageEx \"Picked up a stimpak\"\nMessageExAlt 5 \"alt probe\"\nSetFunctionValue 0");
         assert_eq!(g.console_out[2..], ["Picked up a stimpak|0|||2|0", "alt probe|0|||5|0"]);
         // An engine line (nvf-play's corner) runs them at once too.
-        g.notify_corner_message("Critical hit on Radroach's torso", "interface\\icons\\pain.dds", 3.5);
-        assert_eq!(g.console_out[4], "Critical hit on Radroach's torso|0|interface\\icons\\pain.dds||3.5|0");
+        g.notify_corner_message("Critical hit on Mudroach's torso", "interface\\icons\\pain.dds", 3.5);
+        assert_eq!(g.console_out[4], "Critical hit on Mudroach's torso|0|interface\\icons\\pain.dds||3.5|0");
         // Nothing is left for the next frame.
         g.hud_tick();
         assert_eq!(g.console_out.len(), 5, "each message is sent once");
@@ -468,8 +473,8 @@ End)"#;
 PrintC "%z|%z|%g" text icon seconds
 End)"#;
         g.run_source(handler, RunCtx::default()).unwrap();
-        g.notify_corner_message("9mm Round (30) added", "", 2.0);
-        assert_eq!(g.console_out, ["9mm Round (30) added|<void>|2"]);
+        g.notify_corner_message("7mm Round (30) added", "", 2.0);
+        assert_eq!(g.console_out, ["7mm Round (30) added|<void>|2"]);
         assert_eq!(g.hud.corner_queue, 0);
     }
 }

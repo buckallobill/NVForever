@@ -255,3 +255,13 @@ read it (`nvf-play` `dropped::created_model_path`). The alias's descriptor holds
 latest model, which the next placement takes and a retired-scene save keeps. Another
 original under the same alias stays refused. A model change on the original of a
 placed clone stays refused, now with a warning in the log.
+
+[observed in NVForever: the code, #9453] What a pickup's reference shows is settled when it
+is placed: `Game::place_scene_base` reads the clone's model then, `World` keeps it for that
+reference, and both the drawing (`dropped::sync_drawn`) and the collision ask for that
+reference's model, never the base's, so no frame draws the item before. [hypothesis] The
+assault rifle a player saw for a second in place of a frag mine was #9132: their mod sets
+the clone's model before each placement (#9132's log), and until then every set after the
+first placement was refused. Their build was not told.
+A script that places first and sets the model after still shows the model at placing here
+[hypothesis; observer check 9132-placed-clone-model-change].

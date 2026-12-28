@@ -92,14 +92,22 @@ fn of_sig(g: &Game, f: FormId, sigs: &[&[u8; 4]]) -> bool {
 }
 
 /// Where the script functions' Nth entry of a perk is in the record: the entries by rank,
-/// then priority, then kind (quest stages, abilities, entry points), those alike in the
+/// then priority (descending — the original numbers entries by descending priority,
+/// #10147), then kind (quest stages, abilities, entry points), those alike in the
 /// reverse of the record's order [observed: lu3 perkentry, Fast Shot's entry 1 is its
 /// third in the record (entry points 40, 43, 8, 34 in the record, 8 read); gaps4 and
 /// jip2, Toughness's entry 0 is its rank-1 entry, the first of two ranks; L5.ext rerun,
 /// #2040: Small Frame (ability, ability, entry point 6 in the record) reads abilities
-/// at 0 and 1, Built to Last (ability, entry point) its ability at 0; hypothesis: the
-/// kind as the key, the one rule found that fits every perk probed, and the order
-/// between priorities, no perk probed has two].
+/// at 0 and 1, Built to Last (ability, entry point) its ability at 0; #10147: the
+/// issue reporter read JAM's JBTPerk (16 entries, priorities 99 down to 1), JVSPerk
+/// (2, 1, 0) and JHBPerk (3, 2) in the original game at the main menu (xNVSE 6.4.10,
+/// JIP LN NVSE 57.30) with GetNthPerkEntryFunction and GetNthPerkEntryValue1, and all
+/// three read in descending priority, with Fast Shot (all priority 0) as the control
+/// reading the reverse of the record order; the reporter's reading, not a probe in this
+/// repository; hypothesis: Weapon Requirements' migReqsPerk (priorities 255, 254, 3, 2,
+/// 1, 0) reads the same way, not read in the original game; hypothesis: the kind as the
+/// key, the one rule found that fits every perk probed, and where priority ranks against
+/// kind, untested].
 pub(crate) fn nth_entry(def: &PerkDef, i: f64) -> Option<usize> {
     let i = usize::try_from(i as i64).ok()?;
     let kind = |e: &fnv_game::data::PerkEntry| match e.effect {
@@ -109,7 +117,7 @@ pub(crate) fn nth_entry(def: &PerkDef, i: f64) -> Option<usize> {
         PerkEffect::Other => 3,
     };
     let mut order: Vec<usize> = (0..def.entries.len()).collect();
-    order.sort_by_key(|&k| { let e = &def.entries[k]; (e.rank, e.priority, kind(e), std::cmp::Reverse(k)) });
+    order.sort_by_key(|&k| { let e = &def.entries[k]; (e.rank, std::cmp::Reverse(e.priority), kind(e), std::cmp::Reverse(k)) });
     order.get(i).copied()
 }
 
@@ -515,6 +523,11 @@ mod tests {
         (0..d.entries.len()).map(|i| nth_entry(d, i as f64).unwrap()).collect()
     }
 
+    fn perk_with_priority(entries: &[(u8, u8, PerkEffect)]) -> PerkDef {
+        let entries = entries.iter().enumerate().map(|(k, (rank, priority, effect))| PerkEntry { rank: *rank, priority: *priority, effect: effect.clone(), ordinal: k as u32 }).collect();
+        PerkDef { entries, ..Default::default() }
+    }
+
     /// The perks the probes read [observed: lu3 perkentry; gaps4, jip2; L5.ext rerun, #2040].
     #[test]
     fn entries_go_by_rank_then_kind_then_reverse_record_order() {
@@ -530,5 +543,33 @@ mod tests {
         assert_eq!(order(&perk(&[(0, point(56)), (1, point(56))])), vec![0, 1]);
         assert_eq!(nth_entry(&small, 3.0), None);
         assert_eq!(nth_entry(&small, -1.0), None);
+    }
+
+    /// #10147: priority sorts descending — the original numbers entries by descending
+    /// priority, so JAM's JBTPerk (read in the original game, priorities 99 down to 1)
+    /// lands its slots on the entries the original game gives them.
+    #[test]
+    fn priority_sorts_descending() {
+        // Two entries at the same rank and kind, different priorities: higher priority first.
+        let d = perk_with_priority(&[
+            (0, 1, point(8)),
+            (0, 2, point(34)),
+        ]);
+        // Descending priority: entry 1 (priority 2) comes before entry 0 (priority 1).
+        assert_eq!(order(&d), vec![1, 0]);
+        // Three entries: priority 3, 2, 1 in that order.
+        let d = perk_with_priority(&[
+            (0, 1, point(8)),
+            (0, 2, point(34)),
+            (0, 3, point(40)),
+        ]);
+        assert_eq!(order(&d), vec![2, 1, 0]);
+        // Same priority: kind then reverse record order (unchanged).
+        let d = perk_with_priority(&[
+            (0, 1, PerkEffect::Ability(FormId(0))),
+            (0, 1, point(8)),
+        ]);
+        // Ability (kind 1) before entry point (kind 2) at the same priority.
+        assert_eq!(order(&d), vec![0, 1]);
     }
 }

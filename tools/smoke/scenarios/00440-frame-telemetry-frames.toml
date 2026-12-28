@@ -2,7 +2,7 @@
 name = "frame-telemetry-frames"
 source = "docs/design/frame-telemetry.md sections 1-5 and issue #1276: log checks for a frames-only start and a complete duration-limit summary with nonzero frames and a gameplay p50; does not validate JSONL or plugin registration"
 areas = ["renderer", "graphics", "profiling"]
-paths = ["engine/nvforever/src/frame_telemetry/", "engine/nvforever/build.rs", "engine/nvforever/src/main.rs"]
+paths = ["engine/nvforever/src/frame_telemetry/", "engine/nvforever/build.rs", "engine/nvforever/src/main.rs", "engine/nvf-cli/src/**", "engine/nvforever/src/cli.rs"]
 env = { NVF_PLAY_TEST_FRAME_TELEMETRY = "18", NVF_PLAY_TEST_FRAME_TELEMETRY_GPU = "0" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 25

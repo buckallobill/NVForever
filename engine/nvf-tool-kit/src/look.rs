@@ -4,11 +4,11 @@
 //! Lengths are interface units, and one egui point is one unit (`super::theme::keep` sets
 //! egui's pixels per point so), so the values below are Photo Mode's own constants where it
 //! has one (`nvf_play::photo_mode`'s panel) [design]. Colours are the HUD colour
-//! ([`nvf_play::interface::hud_rgb`]) at a brightness, worked out as
-//! [`nvf_play::interface::tint`] does, never a fixed amber [design].
+//! ([`nvf_ui::interface::hud_rgb`]) at a brightness, worked out as
+//! [`nvf_ui::interface::tint`] does, never a fixed amber [design].
 
-use nvf_play::interface;
-use nvf_play::vector_font;
+use nvf_ui::interface;
+use nvf_ui::vector_font;
 use bevy_egui::egui::{Color32, Vec2};
 
 /// The title, the chosen tab, a hovered or focused row, the chosen list item: Photo Mode's
@@ -224,7 +224,7 @@ fn contrast(a: Color32, b: Color32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nvf_play::ui_colour::PRESETS;
+    use nvf_ui::ui_colour::PRESETS;
 
     #[test]
     fn shade_matches_interface_tint() {

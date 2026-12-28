@@ -10748,8 +10748,8 @@ mod tests {
         assert_eq!(bench_scenes_line(false), "The 8 New Vegas scenes.");
         assert!(!bench_scenes_line(false).contains("Tale of Two") && !bench_scenes_line(false).contains("TTW"));
         assert_eq!(bench_scenes_line(true), "The 8 New Vegas scenes, then the 3 Tale of Two Wastelands scenes: two runs, one after the other.");
-        let main = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../engine/nvforever/src/main.rs")).unwrap();
-        let size = main.split_once("\n    size: String,").and_then(|(before, _)| before.lines().last()).and_then(|l| l.split('"').nth(1)).unwrap();
+        let cli = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../engine/nvf-cli/src/lib.rs")).unwrap().replace("\r\n", "\n");
+        let size = cli.split_once("\n    pub size: String,").and_then(|(before, _)| before.lines().last()).and_then(|l| l.split('"').nth(1)).unwrap();
         assert!(size.contains('x') && BENCH_FIXED.contains(&size.replace('x', "×")), "{size}");
         assert!(BENCH_TIME.contains("{n}"));
         // The Quality choice names the game's own row, where it is, and the files the engine reads.
@@ -11213,12 +11213,12 @@ mod tests {
 
     #[test]
     fn only_real_place_names_are_shown() {
-        assert_eq!(shown_place("The Tops Presidential Suite"), Some("The Tops Presidential Suite"));
+        assert_eq!(shown_place("The Kegs Presidential Suite"), Some("The Kegs Presidential Suite"));
         assert_eq!(shown_place("Goodsprings"), None);
         assert_eq!(shown_place("StripFSGate"), None);
         assert_eq!(shown_place("WastelandNV (-15, -13)"), None);
         assert_eq!(shown_place(""), None);
-        assert_eq!(shown_place("Prospector Saloon"), Some("Prospector Saloon"));
+        assert_eq!(shown_place("Pathfinder Saloon"), Some("Pathfinder Saloon"));
     }
 
     #[test]

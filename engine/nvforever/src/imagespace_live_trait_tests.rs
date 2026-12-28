@@ -567,3 +567,98 @@ End)"#,
     assert_eq!(source(&mut a, r#"SetFunctionValue (GetModLocalData "rm.count")"#), XVal::Num(4.0));
     assert!(a.world().resource::<ScreenModifiers>().shown.is_empty());
 }
+
+#[test]
+fn console_resolves_set_editor_id_cloned_imad_with_live_traits_and_timed_expiry() {
+    let (mut a, main, lens) = app();
+    source(
+        &mut a,
+        r#"SetEventHandler "OnRemoveIMOD" (Begin Function {ref rImad}
+SetModLocalData "clone.rm" ((GetModLocalData "clone.rm") + 1)
+End)"#,
+    );
+
+    // Clone a static authored IMAD, assign a runtime EditorID via SetEditorID, override
+    // blur/brightness/contrast/tint via SetImageSpaceModTrait, and apply it by name via Console.
+    source(
+        &mut a,
+        r#"ref rClone
+let rClone := TempCloneForm AuthoredRadiationEffect
+SetEditorID rClone "SyntheticCloneImad"
+SetImageSpaceModTrait rClone 37 0.8
+SetImageSpaceModTrait rClone 41 1.0
+SetImageSpaceModTrait rClone 43 0.75
+SetImageSpaceModTrait rClone 45 3.5
+SetImageSpaceModTrait rClone 47 51
+SetImageSpaceModTrait rClone 48 153
+SetImageSpaceModTrait rClone 49 204
+SetImageSpaceModTrait rClone 50 127.5
+Console "IMOD SyntheticCloneImad""#,
+    );
+    a.update();
+    let g = grade(&a, main);
+    close(g.blur, 3.5);
+    close(g.saturation, 0.8);
+    close(g.brightness, 0.75);
+    tint(g.tint, Vec4::new(0.2, 0.6, 0.8, 0.5));
+    // Lens view remains unaffected unless the clone is explicitly held there.
+    close(grade(&a, lens).blur, 0.0);
+
+    // Base record stays unmodified when applied independently.
+    source(&mut a, r#"Console "RIMOD SyntheticCloneImad""#);
+    a.update();
+    close(grade(&a, main).blur, 0.0);
+    selected(&mut a, "AuthoredRadiationEffect");
+    a.update();
+    close(grade(&a, main).blur, 0.0);
+    tint(grade(&a, main).tint, Vec4::new(0.1, 0.3, 0.8, 0.7));
+    source(&mut a, "RIMOD AuthoredRadiationEffect");
+    a.update();
+
+    // Clone with runtime animatable (trait 64 = 1) and duration (trait 0 = 0.25 s):
+    // applies via Console with runtime EDID, renders while elapsed < 0.25, then expires cleanly.
+    source(
+        &mut a,
+        r#"ref rEnd
+let rEnd := TempCloneForm AuthoredRadiationEffect
+SetEditorID rEnd "SyntheticCloneTimed"
+SetImageSpaceModTrait rEnd 0 0.25
+SetImageSpaceModTrait rEnd 45 2.0
+SetImageSpaceModTrait rEnd 64 1
+Console "IMOD SyntheticCloneTimed""#,
+    );
+    a.update();
+    close(grade(&a, main).blur, 2.0);
+    assert_eq!(a.world().resource::<ScreenModifiers>().shown.len(), 1);
+
+    // Advance game time past 0.25 s; modifier expires and fires OnRemoveIMOD.
+    a.world_mut()
+        .resource_scope(|world, mut script: Mut<ScriptState>| {
+            let mut sim = world.resource_mut::<SimState>();
+            with_world(script.rt.as_mut().unwrap(), &mut sim, |rt| {
+                rt.game.cfg.frame_seconds = 0.3;
+                rt.game.tick();
+            });
+        });
+    a.update();
+    close(grade(&a, main).blur, 0.0);
+    assert!(a.world().resource::<ScreenModifiers>().shown.is_empty());
+    // 1 from RIMOD SyntheticCloneImad + 1 from RIMOD AuthoredRadiationEffect + 1 from timed expiry.
+    assert_eq!(source(&mut a, r#"SetFunctionValue (GetModLocalData "clone.rm")"#), XVal::Num(3.0));
+
+    // Negative controls: absent runtime EditorID fails console resolution cleanly without adding state.
+    let err = a.world_mut().resource_scope(|world, mut script: Mut<ScriptState>| {
+        let mut sim = world.resource_mut::<SimState>();
+        with_world(script.rt.as_mut().unwrap(), &mut sim, |rt| {
+            fnv_game::functions::console::call_words(
+                &mut rt.game,
+                None,
+                "ApplyImageSpaceModifier",
+                &["NoSuchRuntimeImad".to_string()],
+                "test",
+            )
+        })
+    });
+    assert!(err.is_err());
+    assert!(a.world().resource::<ScreenModifiers>().shown.is_empty());
+}

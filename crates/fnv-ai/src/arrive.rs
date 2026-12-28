@@ -197,9 +197,16 @@ impl Ai {
     /// out into Big Town within the distance his homecoming package 0x0602907E asks for, was
     /// home at once and so counted as rescued (#10008). [observed: an unloaded actor was at
     /// its new package's place in the sample the package began, ai-observer.md §7;
-    /// hypothesis: that it is so for the first package too.] A locked door on the way does
-    /// not matter, as nobody walks it: Red (0x06025252) belongs behind one, as a captive
-    /// [design]. Later packages are walked as before (Malcolm Holmes, [`crate::process`]).
+    /// hypothesis: that it is so for the first package too.] A locked door on the way that
+    /// opens in place does not matter: Red (0x06025252) belongs behind one, as a captive. A
+    /// locked load door keeps it out, unless it has the key or owns the door [observed: both,
+    /// base game, packages.md §8.1]. Later packages are walked as before (Malcolm Holmes, [`crate::process`]).
+    ///
+    /// The surroundings of a co-op guest away from the host and the far side of a seamless
+    /// door loaded ahead ([`Ai::set_also_loaded`]) count as the loaded area here, at both
+    /// ends of the walk: nobody vanishes or appears beside a guest [design, #10218]. Behind
+    /// the seamless door the engine's own arrival puts the actors at their places
+    /// ([`Ai::arrive_unseen`]).
     ///
     /// The loaded area ([`Ai::set_loaded`]) decides, not the process level: the engine hands
     /// an actor over and updates it in one frame, and sorts it into its level in the next.
@@ -210,8 +217,8 @@ impl Ai {
             return false;
         }
         let at = Place { space: a.walker.space, pos: a.walker.feet };
-        let Some(loaded) = self.loaded().cloned() else { return false };
-        let unseen = |p: Place| !loaded.holds(p.space, p.pos);
+        let Some(watched) = self.watched() else { return false };
+        let unseen = |p: Place| !watched.iter().any(|l| l.holds(p.space, p.pos));
         // Put somewhere by a script, or on its way when a save was made: it goes on from
         // there.
         let placed = game.world.placed.get(actor).is_some_and(|p| {

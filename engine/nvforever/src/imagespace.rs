@@ -43,7 +43,7 @@ use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, Ex
 use bevy::core_pipeline::prepass::ViewPrepassTextures;
 use bevy::render::render_resource::binding_types::{sampler, texture_2d, texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer};
 use bevy::render::render_resource::{
-    BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedRenderPipelineId, ColorTargetState, ColorWrites, FilterMode, FragmentState,
+    BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedRenderPipelineId, ColorTargetState, ColorWrites, Extent3d, FilterMode, FragmentState,
     Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor, Sampler, SamplerBindingType, SamplerDescriptor,
     ShaderStages, ShaderType, TextureFormat, TextureSampleType,
 };
@@ -277,15 +277,43 @@ impl ScreenModifiers {
     fn record(&mut self, world: &WorldData, form: u32) -> Option<&ImageModifier> {
         self.records.entry(form).or_insert_with(|| image_modifier(world.lo, world.schema, form)).as_ref()
     }
+
+    fn record_for(&mut self, world: &WorldData, game: Option<&fnv_game::Game<'_>>, form: u32) -> Option<&ImageModifier> {
+        let source = match game {
+            Some(g) => g.unclone_checked(fnv_sim::FormId(form))?.0,
+            None => form,
+        };
+        self.record(world, source)
+    }
 }
 
-/// Current assigned trait values for nonanimated records (image-modifiers.md).
+/// Whether `form` has finished playing at `seconds`, honoring live `SetImageSpaceModTrait`
+/// duration (`0`) and animatable (`64`) overrides on base records and `TempCloneForm` clones
+/// [design].
+fn modifier_finished(m: &ImageModifier, form: u32, seconds: f32, game: Option<&fnv_game::Game<'_>>) -> bool {
+    let (animatable, duration) = game
+        .and_then(|g| g.image_modifier_timing(fnv_sim::FormId(form)))
+        .unwrap_or((m.animatable, f64::from(m.duration)));
+    animatable && f64::from(seconds) >= duration
+}
+
+/// Human-readable label for an active IMAD form, preferring runtime `SetEditorID` names
+/// over the base record's Editor ID [design].
+fn modifier_label(mods: &mut ScreenModifiers, world: &WorldData, game: Option<&fnv_game::Game<'_>>, form: u32) -> String {
+    if let Some(edid) = game.and_then(|g| g.other.edids.get(&fnv_sim::FormId(form))).filter(|e| !e.is_empty()) {
+        return edid.clone();
+    }
+    mods.record_for(world, game, form).map_or_else(|| format!("{form:#010x}"), |m| m.edid.clone())
+}
+
+/// Current assigned trait values for nonanimated records (image-modifiers.md), resolving
+/// `TempCloneForm` overrides on `form` ahead of parent overrides.
 /// Keep the decoded record immutable: another session/lens must not inherit edits.
-fn live_modifier_effect(m: &ImageModifier, seconds: f32, game: Option<&fnv_game::Game<'_>>) -> ScreenEffect {
+fn live_modifier_effect(m: &ImageModifier, form: u32, seconds: f32, game: Option<&fnv_game::Game<'_>>) -> ScreenEffect {
     let mut effect = m.at(seconds);
     let Some(game) = game.filter(|g| !m.animatable && !g.traits.values.is_empty()) else { return effect };
     for trait_id in 1..=63 {
-        let Some(value) = game.traits.image_modifier_override(fnv_sim::FormId(m.form_id), trait_id) else { continue };
+        let Some(value) = game.image_modifier_trait_override(fnv_sim::FormId(form), trait_id) else { continue };
         let value = value as f32;
         if !value.is_finite() { continue; }
         match trait_id {
@@ -384,10 +412,18 @@ fn screen_effect(mods: &mut ScreenModifiers, world: &WorldData, script: Option<&
             }
         }
     }
+    let game = script.and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
     for f in mods.forced.clone() {
         let seconds = f.at.unwrap_or_else(|| {
             // Again and again, a second apart.
-            let d = mods.record(world, f.form).filter(|m| m.animatable).map_or(0.0, |m| m.duration);
+            let d = mods
+                .record_for(world, game, f.form)
+                .map(|m| {
+                    game.and_then(|g| g.image_modifier_timing(fnv_sim::FormId(f.form)))
+                        .unwrap_or((m.animatable, f64::from(m.duration)))
+                })
+                .filter(|(animatable, _)| *animatable)
+                .map_or(0.0, |(_, d)| d as f32);
             if d > 0.0 {
                 now % (d + 1.0)
             } else {
@@ -399,14 +435,20 @@ fn screen_effect(mods: &mut ScreenModifiers, world: &WorldData, script: Option<&
     playing.extend(mods.held.iter().map(|&f| (f, 0.0)));
     // Those played once: gone when they have run.
     let mut played = std::mem::take(&mut mods.played);
-    played.retain(|&(form, start)| match mods.record(world, form) {
-        Some(m) if m.animatable => !m.finished(now - start),
-        _ => {
-            if !mods.refused.contains(&form) {
-                mods.refused.push(form);
-                warn!("image space modifier 0x{form:08X} played once is not animatable (or not found): left off the screen");
+    played.retain(|&(form, start)| {
+        let timing = mods.record_for(world, game, form).map(|m| {
+            game.and_then(|g| g.image_modifier_timing(fnv_sim::FormId(form)))
+                .unwrap_or((m.animatable, f64::from(m.duration)))
+        });
+        match timing {
+            Some((true, duration)) => f64::from(now - start) < duration,
+            _ => {
+                if !mods.refused.contains(&form) {
+                    mods.refused.push(form);
+                    warn!("image space modifier 0x{form:08X} played once is not animatable (or not found): left off the screen");
+                }
+                false
             }
-            false
         }
     });
     playing.extend(played.iter().map(|&(form, start)| (form, now - start)));
@@ -414,12 +456,13 @@ fn screen_effect(mods: &mut ScreenModifiers, world: &WorldData, script: Option<&
     let mut effects = Vec::new();
     let mut forms = Vec::new();
     for (form, seconds) in playing {
-        let Some(m) = mods.record(world, form) else { continue };
-        // A looping `--imod` is off the screen in its second apart.
-        if m.finished(seconds) {
+        let Some(m) = mods.record_for(world, game, form) else { continue };
+        // A looping `--imod` is off the screen in its second apart; timed `TempCloneForm`
+        // modifiers respect live trait `0` (duration) and `64` (animatable) overrides.
+        if modifier_finished(m, form, seconds, game) {
             continue;
         }
-        effects.push(live_modifier_effect(m, seconds, script.and_then(|s| s.rt.as_ref()).map(|rt| &rt.game)));
+        effects.push(live_modifier_effect(m, form, seconds, game));
         forms.push(form);
     }
     // The strongest depth of field and motion blur are the ones shown (`combine`).
@@ -428,11 +471,11 @@ fn screen_effect(mods: &mut ScreenModifiers, world: &WorldData, script: Option<&
     for (e, &form) in effects.iter().zip(&forms) {
         if e.dof.strength > top {
             top = e.dof.strength;
-            dof_source = mods.record(world, form).map_or_else(|| format!("{form:#010x}"), |m| m.edid.clone());
+            dof_source = modifier_label(mods, world, game, form);
         }
         if e.motion_blur > top_motion {
             top_motion = e.motion_blur;
-            motion_source = mods.record(world, form).map_or_else(|| format!("{form:#010x}"), |m| m.edid.clone());
+            motion_source = modifier_label(mods, world, game, form);
         }
     }
     (combine(&effects), forms, dof_source, motion_source)
@@ -444,16 +487,16 @@ fn screen_effect(mods: &mut ScreenModifiers, world: &WorldData, script: Option<&
 /// fits, NVDLC03BattleBrewDrinkISFX starts a heartbeat and ends with
 /// NVDLC03RedMistWearOff, the stealth suit's ON and OFF modifiers have UIRadioSignalFound
 /// and UIRadioSignalLost as intro]. Logged as "image space modifier sound: …".
-fn modifier_sounds(mods: &mut ScreenModifiers, world: &WorldData, forms: &[u32], mut sounds: Option<ResMut<Messages<nvf_play::sfx::PlaySound>>>) {
+fn modifier_sounds(mods: &mut ScreenModifiers, world: &WorldData, game: Option<&fnv_game::Game<'_>>, forms: &[u32], mut sounds: Option<ResMut<Messages<nvf_play::sfx::PlaySound>>>) {
     let came: Vec<u32> = forms.iter().copied().filter(|f| !mods.sounded.contains(f)).collect();
     let went: Vec<u32> = mods.sounded.iter().copied().filter(|f| !forms.contains(f)).collect();
     if came.is_empty() && went.is_empty() {
         return;
     }
     let mut play = |mods: &mut ScreenModifiers, form: u32, intro: bool| {
-        let Some(m) = mods.record(world, form) else { return };
-        let Some(sound) = (if intro { m.intro_sound } else { m.outro_sound }) else { return };
-        info!("image space modifier sound: {} {} 0x{sound:08X}", m.edid, if intro { "intro" } else { "outro" });
+        let Some(sound) = mods.record_for(world, game, form).and_then(|m| if intro { m.intro_sound } else { m.outro_sound }) else { return };
+        let edid = modifier_label(mods, world, game, form);
+        info!("image space modifier sound: {edid} {} 0x{sound:08X}", if intro { "intro" } else { "outro" });
         if let Some(s) = sounds.as_deref_mut() {
             s.write(nvf_play::sfx::PlaySound { sound: fnv_sim::FormId(sound), at: None });
         }
@@ -899,8 +942,9 @@ pub(crate) fn update_grade(
         preset_vals.post.imagespace_tint,
     );
     let c = graded(&grade_base, &effect);
+    let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
     if let Some(w) = &world {
-        modifier_sounds(&mut mods, w, &forms, sounds);
+        modifier_sounds(&mut mods, w, game, &forms, sounds);
     }
     let r = &effect.radial;
     // Photo mode's sliders on top of the grade (`nvf_play::photo_mode`), and no motion blur
@@ -977,7 +1021,7 @@ pub(crate) fn update_grade(
     // A black screen says what holds it (issue #7220), once as it goes black, again when
     // that changes, and once as it clears.
     let held = black_text(g.fade.to_array(), g.brightness, || match &world {
-        Some(w) => forms.iter().map(|&f| mods.record(w, f).map_or_else(|| format!("{f:#010x}"), |m| m.edid.clone())).collect(),
+        Some(w) => forms.iter().map(|&f| modifier_label(&mut mods, w, game, f)).collect(),
         None => Vec::new(),
     }, sleep_black, death_black);
     if held != mods.black_shown {
@@ -994,7 +1038,7 @@ pub(crate) fn update_grade(
         None
     } else {
         hidden_text(g.fade.to_array(), held.as_deref(), || match &world {
-            Some(w) => forms.iter().map(|&f| mods.record(w, f).map_or_else(|| format!("{f:#010x}"), |m| m.edid.clone())).collect(),
+            Some(w) => forms.iter().map(|&f| modifier_label(&mut mods, w, game, f)).collect(),
             None => Vec::new(),
         })
     };
@@ -1002,8 +1046,7 @@ pub(crate) fn update_grade(
     // A 3D scope's lens: a neutral grade with only the lens's modifiers on it.
     let lens = match &world {
         Some(w) if !mods.lens_held.is_empty() => {
-            let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
-            let effects: Vec<ScreenEffect> = mods.lens_held.clone().into_iter().filter_map(|f| mods.record(w, f).map(|m| live_modifier_effect(m, 0.0, game))).collect();
+            let effects: Vec<ScreenEffect> = mods.lens_held.clone().into_iter().filter_map(|f| mods.record_for(w, game, f).map(|m| live_modifier_effect(m, f, 0.0, game))).collect();
             let e = combine(&effects);
             let c = graded(&fnv_world::imagespace::Cinematic::default(), &e);
             let r = &e.radial;
@@ -1230,6 +1273,19 @@ fn readable_scene_depth(mut cams: Query<&mut Camera3d, With<ImageSpaceGrade>>) {
     }
 }
 
+/// The log line of what the depth of field reads (#10228), said when it changes.
+fn dof_reads_text(picture: Extent3d, depth: Extent3d, samples: u32, render: Option<UVec2>, main: bool) -> String {
+    format!(
+        "depth of field reads: picture {}x{}, {} depth {}x{} with {samples} samples a pixel, {}",
+        picture.width,
+        picture.height,
+        if main { "main" } else { "prepass" },
+        depth.width,
+        depth.height,
+        render.map_or("not upscaled".to_string(), |r| format!("upscaled from {}x{}", r.x, r.y))
+    )
+}
+
 /// Smear the picture by its motion while a motion blur is on, draw photo mode's lens blur
 /// while its Blur is up, then blur it across and down while a modifier blurs or a depth of
 /// field is on (a view without a depth prepass is not blurred).
@@ -1243,6 +1299,7 @@ pub(crate) fn blur_pass(
     device: Res<RenderDevice>,
     mut depth_shown: Local<Option<bool>>,
     mut expansion_shown: Local<bool>,
+    mut sizes_shown: Local<String>,
     mut ctx: RenderContext,
 ) {
     let (target, index, grade, ids, prepass, main_depth, upscaled) = view.into_inner();
@@ -1283,6 +1340,14 @@ pub(crate) fn blur_pass(
         (None, _) => main_depth.map(|d| &**d),
     };
     let Some(depth) = main_depth.or_else(|| prepass.depth_only_view().map(|d| &**d)) else { return };
+    // What a report of lines in the blur needs (#10228): the sizes, the samples and which depth.
+    if grade.dof.x != 0.0 {
+        let text = dof_reads_text(target.main_texture().size(), depth.texture().size(), depth.texture().sample_count(), upscaled.map(|p| p.render_size), main_depth.is_some());
+        if text != *sizes_shown {
+            info!("{text}");
+            *sizes_shown = text;
+        }
+    }
     let wanted = [smear, bokeh, bokeh, bokeh, blur, blur];
     let mut passes = Vec::with_capacity(wanted.len());
     for (id, on) in ids.0.iter().zip(wanted) {
@@ -1317,11 +1382,22 @@ pub(crate) fn blur_pass(
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_preset_tint, black_over, black_text, bokeh_text, hidden_text, dof_text, effective_grade_base, engine_dof, graded, motion_blur, motion_frames, split_tone_uniforms,
+        apply_preset_tint, black_over, black_text, bokeh_text, dof_reads_text, hidden_text, dof_text, Extent3d, effective_grade_base, engine_dof, graded, motion_blur, motion_frames, split_tone_uniforms,
         tile_menu_blur, tile_menu_blur_text, DofSettings, Hdr, ImageSpaceGrade, LensGrade, ScreenEffect, TileMenuBlur, MOTION_EXPOSURE, PIPBOY_BLUR, TALK_DOF_DISTANCE,
         TALK_DOF_RANGE, TALK_DOF_STRENGTH, WAIT_MENU_BLUR,
     };
     use bevy::prelude::*;
+
+    /// #10228: the log line names what a report of lines in the blur needs.
+    #[test]
+    fn the_log_names_what_the_depth_of_field_reads() {
+        let size = |width, height| Extent3d { width, height, depth_or_array_layers: 1 };
+        assert_eq!(dof_reads_text(size(1280, 800), size(1280, 800), 4, None, true), "depth of field reads: picture 1280x800, main depth 1280x800 with 4 samples a pixel, not upscaled");
+        assert_eq!(
+            dof_reads_text(size(1280, 800), size(1280, 800), 1, Some(UVec2::new(853, 533)), false),
+            "depth of field reads: picture 1280x800, prepass depth 1280x800 with 1 samples a pixel, upscaled from 853x533"
+        );
+    }
 
     /// `imagespace_blur.wesl` `depth_texel`: the texel of the bound depth at the picture's point
     /// `uv`, across the whole texture.

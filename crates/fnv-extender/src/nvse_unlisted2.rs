@@ -557,13 +557,45 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             g.other.unlisted2.improved_recipe_menu = true;
             XVal::Num(0.0)
         }
+        // JIP session and menu probes (ext-unlisted-rest.md §9).
+        "showlevelupmenuex" => {
+            if let Some(points) = num_arg(args, 0) {
+                fnv_game::levelup::open_with_points(g, points as i32);
+            }
+            XVal::Num(0.0)
+        }
+        "togglenomovementcombat" => {
+            let prev = g.other.unlisted2.no_movement_combat;
+            if let Some(enable) = num_arg(args, 0) {
+                g.other.unlisted2.no_movement_combat = enable != 0.0;
+            }
+            XVal::Num(f64::from(u8::from(prev)))
+        }
+        "reloadcharcontroller" => {
+            if let Some(actor) = subject.filter(|&r| {
+                r == FormId::PLAYER_REF || fnv_game::functions::base_of(g, r).is_some_and(|base| g.data.actors.contains_key(&base))
+            }) {
+                g.other.jip11.fall_resets.insert(actor);
+                // Drop the direct reading and its kinematic fallback together.
+                g.set_fall_time_remaining(actor, None);
+                g.gaps.air_times.remove(&actor);
+                if let Some(motion) = g.senses.motion.get_mut(&actor) {
+                    motion.in_air = false;
+                }
+            }
+            XVal::Num(0.0)
+        }
+        "resetclouds" => {
+            g.other.unlisted2.reset_clouds = true;
+            XVal::Num(0.0)
+        }
         // The answers the original gave, effects not seen (§9).
         "getscriptblockdisabled" | "setscriptblockdisabled" | "calculateshotspersec" | "isattackqueued" | "getrecipemenunumsubcategories"
-        | "toggledepthclear" | "togglenomovementcombat" | "togglenozposreset" | "togglenodecollision"
+        | "toggledepthclear" | "togglenozposreset" | "togglenodecollision"
         | "suppressquestmessages" | "unlockrecipemenuquantity" | "setitemfilter" | "settexturetransformkey" | "clearmodelalttextures"
         | "initrockitlauncher" | "setwindspeedmult" | "swapobjectlod" | "scrollmousewheel"
-        | "inititemfilter" | "initminimap" | "updateminimap" | "reloadcharcontroller" | "reloadcloudtextures"
-        | "resetclouds" | "executescript" | "showlevelupmenuex" | "ccctaskpackageflags" | "gettranslatedpos"
+        | "inititemfilter" | "initminimap" | "updateminimap" | "reloadcloudtextures"
+        | "executescript" | "ccctaskpackageflags" | "gettranslatedpos"
         | "transformworldtolocal" => XVal::Num(0.0),
         // `ref.GetWorldMapPosMults fX fY`: returns 0 and writes the reference's normalized
         // world-map `(u, v)` (matching `WorldMap::uv`, `MAP_SPAN = 51/64`, `CELL = 4096.0`)

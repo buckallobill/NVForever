@@ -1411,7 +1411,7 @@ mod tests {
     #[test]
     fn the_sharp_lines_are_centred_by_their_ink() {
         let ink = font7_ink();
-        let p = prompt("Take", "Antivenom", Some(["0.5", "25"]));
+        let p = prompt("Take", "Sting-Eze", Some(["0.5", "25"]));
         let l = layout_inked(&p, &font(), &ink);
         let [key, action, name, ..] = &l.texts[..] else { panic!("{:?}", l.texts) };
         // The row from the key's ink to the action's, and the name's ink, on the middle line.
@@ -1427,7 +1427,7 @@ mod tests {
         assert_eq!(first_capital("WEIGHT"), "Weight");
         // A glyph in the key's place ("Cross)": the glyph, then ")"): the row from the
         // glyph's left edge to the action's ink, and the glyph moved with its ")".
-        let ps = Prompt { key: "Cross)".into(), ..prompt("Take", "Antivenom", None) };
+        let ps = Prompt { key: "Cross)".into(), ..prompt("Take", "Sting-Eze", None) };
         let l = layout_inked(&ps, &font(), &ink);
         let action = &l.texts[1];
         let (_, corner, _) = l.glyph.unwrap();
@@ -1439,7 +1439,7 @@ mod tests {
     #[test]
     fn the_game_fonts_layout_is_untouched_by_the_sharp_pass() {
         // `layout` is the game font's: the places measured on the original's screen.
-        let l = layout(&prompt("Take", "Antivenom", Some(["0.5", "25"])), &font());
+        let l = layout(&prompt("Take", "Sting-Eze", Some(["0.5", "25"])), &font());
         let [_, action, name, ..] = &l.texts[..] else { panic!("{:?}", l.texts) };
         assert_eq!(action.x + action.line.width / 2.0, ACTION_X);
         assert_eq!(name.x + name.line.width / 2.0, NAME_X);
@@ -1464,7 +1464,7 @@ mod tests {
 
     #[test]
     fn an_items_figures_stand_either_side_of_the_stem() {
-        let l = layout(&prompt("Take", "Bottle Cap", Some(["--", "1"])), &font());
+        let l = layout(&prompt("Take", "Button Cap", Some(["--", "1"])), &font());
         let corner = l.divider.unwrap();
         assert_eq!(corner.x + STEM_IN_PICTURE, STEM_X);
         assert_eq!(corner.y, ACTION_BASE + LINE_PITCH + DIVIDER_BELOW);
@@ -1499,7 +1499,7 @@ mod tests {
         // A text's box: its advances across, a font size up from its line.
         let boxed = |s: &Set| (s.x, s.base - f.size, s.x + s.line.width, s.base);
         let meet = |a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)| a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3;
-        for name in ["Sunset Sarsaparilla Crate", "Sunset Sarsaparilla Crate Sunset Sarsaparilla Crate"] {
+        for name in ["Meadow Raspberryade Crate", "Meadow Raspberryade Crate Meadow Raspberryade Crate"] {
             let empty = Prompt { note: Some(EMPTY.into()), ..prompt("Open", name, None) };
             let item = prompt("Take", name, Some(["123.5", "1234"]));
             for p in [empty, item] {
@@ -1530,7 +1530,7 @@ mod tests {
 
     #[test]
     fn the_prompt_steps_aside_for_the_bar_over_the_same_actor() {
-        let t = Targeted { form_id: 0x1234, name: "Cazador".into(), action: Action::Name, distance: 100.0, source: crate::activate::pick::Source::Bounds, crime: false, empty: false, through: None };
+        let t = Targeted { form_id: 0x1234, name: "Stinger".into(), action: Action::Name, distance: 100.0, source: crate::activate::pick::Source::Bounds, crime: false, empty: false, through: None };
         assert!(under_bar(&t, 0x1234));
         assert!(!under_bar(&t, 0x5678));
     }
@@ -1539,7 +1539,7 @@ mod tests {
     /// no word for E); a peaceful creature with nothing to say keeps its name.
     #[test]
     fn a_hostile_actor_has_no_prompt() {
-        let of = |action| Targeted { form_id: 0x1234, name: "Radscorpion".into(), action, distance: 100.0, source: crate::activate::pick::Source::Bounds, crime: false, empty: false, through: None };
+        let of = |action| Targeted { form_id: 0x1234, name: "Fenscorpion".into(), action, distance: 100.0, source: crate::activate::pick::Source::Bounds, crime: false, empty: false, through: None };
         assert!(!of(Action::Hostile).prompted());
         assert_eq!(Action::Hostile.label(), "");
         for shown in [Action::Name, Action::Talk, Action::Steal, Action::Search] {

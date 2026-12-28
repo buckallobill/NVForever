@@ -160,8 +160,8 @@ fn validate_vats_cutscene_and_destructible_bounds() {
         subtitles: vec![SubtitleCue {
             time_secs: 0.5,
             duration_secs: 3.0,
-            speaker: "Doc Mitchell".into(),
-            text: "Welcome back to Goodsprings.".into(),
+            speaker: "Ned Merrill".into(),
+            text: "Welcome back to Dustyhollow.".into(),
             voice_asset: Some("voice/doc.wav".into()),
         }],
         letterbox: true,

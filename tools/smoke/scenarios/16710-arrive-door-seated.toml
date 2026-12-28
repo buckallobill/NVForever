@@ -3,7 +3,7 @@ name = "arrive-door-seated"
 source = "issue #1208 (owner): after a load door or a fast travel the destination's actors are already where their package has them, seated on its furniture, not walking there in front of the player; those loaded before the trip are not moved (docs/spec-notes/packages.md §8)"
 note = "Goodsprings at 20:00, every resident; at 14 s the player goes through the Prospector Saloon's door. GoodspringsSettler04Ref (00104F08) is behind the door on GoodspringsSettlerSaloonPackage, at the bar stool 00106192 (the low process took him there): he is drawn on it at once. Before the change he walked up to it and played SpecialIdle_StoolEnter in front of the player (2026-11-01)"
 areas = ["ai", "residents", "loading"]
-paths = ["crates/fnv-ai/src/arrive.rs", "engine/nvforever/src/residents.rs"]
+paths = ["crates/fnv-ai/src/arrive.rs", "engine/nvforever/src/residents.rs", "engine/nvforever/src/residents/arrival_seat_tests.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_SCRIPT = "14:activate:ProspectorSaloonDoor" }
 args = ["--cell", "Goodsprings", "--play", "--npc-packages", "all,GoodspringsSettler04Ref,TrudyRef,SunnyRef,GSJoeCobbRef,CheyenneREF,EasyPeteRef", "--hour", "20", "--no-voice", "--no-messages"]
 run_seconds = 40

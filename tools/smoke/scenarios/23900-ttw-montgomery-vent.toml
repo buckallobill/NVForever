@@ -1,0 +1,20 @@
+[[scenario]]
+name = "ttw-montgomery-vent"
+source = "#9793 (player report): in The Guns of Anchorage Sergeant Montgomery has to drop from the vent. After his briefing he runs to a climbing marker (DLC02MontgomeryInitiallyLeaves) whose end script disables him, and the scripts after it only move him; the original does not run it on arrival (p118a_montgomery_leaves_9793)"
+note = "Needs Tale of Two Wastelands' masters in the Data folder (skipped otherwise). The player stands at DLC02SimulationStart; DLC02OA1's OA1AnimSetup 1 lets DLC02OA2's own script wake the player and start the briefing, and Montgomery walks off by himself. Then the player is put in the cave, at the vent's trigger, and at last beside him, whom he then speaks to"
+areas = ["ai", "packages", "dialogue"]
+paths = ["crates/fnv-ai/src/errand.rs", "crates/fnv-game/src/ai.rs", "crates/fnv-game/src/anims.rs"]
+data_files = ["Anchorage.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "5:startquest DLC02OA1;5.2:startquest DLC02OA2;5.4:set DLC02OA1.OA1AnimSetup to 1;5.8:close;85:0B0015F1.getdisabled;85.3:close;88:coc DLC02GlacierCave;88.4:close;100:0B0015F1.getdisabled;100.3:player.moveto DLC02TriggRef;100.6:close;106:0B0015F1.getdisabled;106.3:close;114:player.moveto 0B0015F1 60;114.4:close" }
+args = ["--play", "--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--world", "DLC02Glacier", "--pos", "1934,-3388,2419", "--no-voice", "--no-messages", "--npc-packages", "0B0015F1"]
+run_seconds = 135
+timeout = 900
+forbid = ["script: DLC02MontgomeryRef disabled"]
+order = [[
+  { re = 'ai \[[\d:]+\] 0B0015F1: uses 0x0B002D7D', label = "after his briefing he takes to the cliff" },
+  { text = "GetDisabled on DLC02MontgomeryRef >> 0.00", label = "and is still there" },
+  { text = "console: > player.moveto DLC02TriggRef" },
+  { re = 'idle: DLC02MontgomeryRef plays LooseDLCAnchJumpDown', label = "he drops from the vent" },
+  { text = "GetDisabled on DLC02MontgomeryRef >> 0.00" },
+  { re = '0B0015F1: starts a conversation with 0x00000014 from \d+ units \(DLC02MontgomerySecondGreet\)', label = "he speaks to the player who comes up to him" },
+]]

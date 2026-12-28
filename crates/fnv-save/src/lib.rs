@@ -1746,7 +1746,7 @@ mod tests {
     fn coop_players_in_the_header() {
         let mut h = header();
         assert!(!serde_json::to_string(&h).unwrap().contains("coop"));
-        h.coop = vec![CoopEntry { slot: 2, name: "Boone".into(), level: 3 }, CoopEntry { slot: 4, name: "Cass".into(), level: 7 }];
+        h.coop = vec![CoopEntry { slot: 2, name: "Brock".into(), level: 3 }, CoopEntry { slot: 4, name: "Cleo".into(), level: 7 }];
         let d = dir("coop");
         let p = path_of(&d, "coop").unwrap();
         write(&p, &h, b"", b"{}", false).unwrap();
@@ -1997,7 +1997,7 @@ mod tests {
 
     #[test]
     fn names_are_kept_to_safe_characters() {
-        assert!(check_name("Before Primm_2-b").is_ok());
+        assert!(check_name("Before Brack_2-b").is_ok());
         for bad in ["", "../x", "a/b", "c:", " lead", "x".repeat(65).as_str()] {
             assert!(check_name(bad).is_err(), "{bad:?}");
         }
@@ -2313,6 +2313,26 @@ mod tests {
         assert_eq!(back.format, BODY_FORMAT);
         assert_eq!(back.engine.format, ENGINE_FORMAT);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// `float_roundtrip` reads an f32 as one and refuses a number too big for it, where it
+    /// used to become an infinity (#9815). No save holds such a number: an f32 is written
+    /// from an f32, so the largest finite one is the largest in the file, also with the
+    /// longer digits it gets on its way through a `Value`; an infinity is written as `null`.
+    #[test]
+    fn every_f32_a_save_can_hold_reads_back() {
+        let floats = vec![f32::MAX, f32::MIN, f32::MIN_POSITIVE, f32::from_bits(1), 0.1, -0.0];
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let body = SaveBody::new(floats.clone(), EngineSnapshot::new());
+        let direct = serde_json::to_vec(&body).unwrap();
+        let through_value = serde_json::to_vec(&serde_json::to_value(&body).unwrap()).unwrap();
+        assert_ne!(direct, through_value, "a Value writes an f32 with an f64's digits");
+        for bytes in [direct, through_value] {
+            let back: SaveBody<Vec<f32>> = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(bits(&back.game), bits(&floats));
+        }
+        assert_eq!(serde_json::to_string(&[f32::INFINITY, f32::NEG_INFINITY]).unwrap(), "[null,null]");
+        assert!(serde_json::from_str::<f32>("1e50").is_err());
     }
 
     /// A perk a code mod registered and the player took (#6540): loaded with the mod

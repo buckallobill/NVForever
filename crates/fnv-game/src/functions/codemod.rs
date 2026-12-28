@@ -266,12 +266,15 @@ impl Game<'_> {
             Kind::Impl(f) => {
                 let mut ctx = ctx.clone();
                 ctx.opcode = static_opcode(&self.data.table, name).unwrap_or(0);
-                if ctx.opcode == 0x1025
-                    && args.get(1).is_some_and(|arg| match arg {
-                        XVal::Num(n) => !(1.0..=1024.0).contains(n),
-                        _ => true,
-                    })
-                {
+                let placement_count = match ctx.opcode {
+                    0x1025 => args.get(1), // PlaceAtMe
+                    0x11BD => args.get(2), // PlaceAtMeHealthPercent
+                    _ => None,
+                };
+                if placement_count.is_some_and(|arg| match arg {
+                    XVal::Num(n) => !(1.0..=1024.0).contains(n),
+                    _ => true,
+                }) {
                     return Err("placement count must be between 1 and 1024"
                         .to_string()
                         .into());

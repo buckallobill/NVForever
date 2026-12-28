@@ -24,6 +24,7 @@ const REVOLVER_357: u32 = 0x812;
 const KNIFE: u32 = 0x813;
 const GRENADE: u32 = 0x814;
 const BULLET: u32 = 0x818;
+const PLACED_PROJ: u32 = 0x819;
 const TRAP: u32 = 0x820;
 const NPC_LIST: u32 = 0x830;
 const RANGED_LIST: u32 = 0x831;
@@ -95,7 +96,11 @@ fn fixture() -> Fixture {
         weap(GRENADE, "TestGrenade", 10, 0, 1.4),
     ]
     .concat();
-    let proj = record(b"PROJ", 0, BULLET, &[sub(b"EDID", z("TestBullet"))]);
+    let proj = [
+        record(b"PROJ", 0, BULLET, &[sub(b"EDID", z("TestBullet"))]),
+        record(b"PROJ", 0, PLACED_PROJ, &[sub(b"EDID", z("TestProj"))]),
+    ]
+    .concat();
     let trap = record(b"ACTI", 0, TRAP, &[sub(b"EDID", z("TestTrap"))]);
     let scpts = [
         udf(
@@ -468,10 +473,67 @@ fn showoff_projectile_create_and_destroy_run_for_each_projectile() {
     // Expired, and deleted by a script: once each.
     assert!(g.projectile_gone(pellets[0]).is_some());
     assert!(g.projectile_gone(pellets[0]).is_none());
-    g.world.set_deleted(pellets[1], true).unwrap();
+    mark_for_delete(&mut g, pellets[1]);
+    assert_eq!(aux_size(&mut g, "*d_self"), 2.0, "the engine retires deleted shots");
     assert!(g.retire_deleted_projectile(pellets[1]));
     g.retire_deleted_projectile(pellets[1]);
     assert_eq!(aux_size(&mut g, "*d_self"), 3.0);
+}
+
+fn mark_for_delete(g: &mut Game, r: FormId) {
+    g.run_query("Begin Function { }\nMarkForDelete\nEnd\n", RunCtx { self_ref: Some(r), ..Default::default() }).unwrap();
+}
+
+#[test]
+fn showoff_placed_projectiles_have_no_owner_or_weapon() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(
+        &mut g,
+        r#"SetEventHandlerAlt "ShowOff:OnProjectileCreate" (Begin Function {ref rOwner, ref rWeapon}
+             PlayerREF.AuxVarSetRef "*created" (GetSelfAlt) -1
+             PlayerREF.AuxVarSetFlt "*no_owner" (rOwner == 0) -1
+             PlayerREF.AuxVarSetFlt "*no_weapon" (rWeapon == 0) -1
+           End) 0::TestProj
+           SetEventHandlerAlt "ShowOff:OnProjectileCreate" (Begin Function {ref rOwner, ref rWeapon}
+             PlayerREF.AuxVarSetFlt "*wrong_base" 1 -1
+           End) 0::TestBullet
+           SetEventHandlerAlt "ShowOff:OnProjectileCreate" (Begin Function {ref rOwner, ref rWeapon}
+             PlayerREF.AuxVarSetFlt "*player_owned" 1 -1
+           End) 1::Player
+           SetEventHandlerAlt "ShowOff:OnProjectileDestroy" (Begin Function {ref rOwner, ref rWeapon}
+             PlayerREF.AuxVarSetRef "*destroyed" (GetSelfAlt) -1
+             PlayerREF.AuxVarSetFlt "*no_owner" (rOwner == 0) -1
+             PlayerREF.AuxVarSetFlt "*no_weapon" (rWeapon == 0) -1
+           End)"#,
+    );
+
+    let last = q(&mut g, "SetFunctionValue (PlayerREF.PlaceAtMe TestProj 2)");
+    assert_eq!(aux_size(&mut g, "*created"), 2.0);
+    let first = aux_ref(&mut g, "*created", 0);
+    let second = aux_ref(&mut g, "*created", 1);
+    assert_ne!(first, second);
+    assert_eq!(last, XVal::Ref(second.0));
+    for r in [first, second] {
+        let state = g.world.peek(r).unwrap();
+        assert_eq!(state.base, FormId(PLACED_PROJ));
+        assert!(!state.shot);
+    }
+    assert_eq!(aux_size(&mut g, "*wrong_base"), 0.0);
+    assert_eq!(aux_size(&mut g, "*player_owned"), 0.0);
+    mark_for_delete(&mut g, TRAP_REF);
+    assert_eq!(aux_size(&mut g, "*destroyed"), 0.0);
+    mark_for_delete(&mut g, first);
+    assert_eq!(aux_size(&mut g, "*destroyed"), 1.0);
+    assert_eq!(aux_ref(&mut g, "*destroyed", 0), first);
+    assert!(g.world.peek(first).unwrap().deleted());
+    assert!(!g.world.peek(second).unwrap().deleted());
+    mark_for_delete(&mut g, first);
+    assert_eq!(aux_size(&mut g, "*destroyed"), 1.0);
+    for i in 0..3 {
+        assert_eq!(aux_flt(&mut g, "*no_owner", i), 1.0);
+        assert_eq!(aux_flt(&mut g, "*no_weapon", i), 1.0);
+    }
 }
 
 /// `ShowOff:OnWeaponHolster` runs once as a weapon that was out is put away, by the body

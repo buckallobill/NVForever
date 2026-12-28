@@ -7,6 +7,7 @@
 //! - [`load`]: every navmesh record of a load order, last definition winning
 //! - [`graph`]: the nav graph: triangles joined across cells and doors, point lookup
 //! - [`path`]: A* over the graph and the funnel algorithm
+//! - `ground`: the ground one kind of actor can cross, before a costly search
 //! - `reach`: whether any drop or door joins two walkable areas, before a costly search
 //! - [`doors`]: doors that open in place (no XTEL) standing on the navmesh
 //! - [`obstacles`]: objects flagged Obstacle that come and go, cutting the navmesh while
@@ -21,6 +22,7 @@ pub mod detour;
 pub mod doors;
 pub mod follow;
 pub mod graph;
+mod ground;
 pub mod jump;
 pub mod load;
 pub mod obstacles;

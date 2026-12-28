@@ -63,7 +63,7 @@
     {"op": "get_ref", "ref": "ElderLyonsREF", "fields": ["var.ConvFlag2"], "label": "lyons and sarah done (-1)"},
     {"op": "note", "text": "Sarah briefs the player for the assault on Project Purity; asking for more time ends MQ09 [observed] (stage 200, and Take it Back! stage 20). Saying 'ready' instead sets MQ11 25 and leaves MQ09 to be ended by Liberty Prime's start (MQ11's script)."},
     {"op": "move_player", "to": "MQ01SarahREF"},
-    {"op": "talk", "actor": "MQ01SarahREF", "label": "sarah: my father and I have been talking"},
+    {"op": "talk", "actor": "MQ01SarahREF", "label": "sarah: her offer after talking to her father"},
     {"op": "choose", "topic": "MQ11SarahArmorRegular", "label": "armor"},
     {"op": "choose", "topic": "MQ11SarahHandleThisYeah", "label": "handle this"},
     {"op": "choose", "topic": "MQ11SarahReadyNeedMoreTime", "label": "need more time (MQ09 200)"},

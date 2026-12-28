@@ -96,7 +96,7 @@ const BACKGROUND_RED: f32 = 0.7;
 /// How much of the undercoat the picture covers. What it adds stays what it would over
 /// black, its vignette whole; the undercoat shows through [design: the terminal's way,
 /// `terminal::screen::BACKGROUND_ALPHA`; the value is its].
-const BACKGROUND_ALPHA: f32 = 0.4;
+pub const BACKGROUND_ALPHA: f32 = 0.4;
 
 /// The scanlines: the band of `pipboyscanlines.dds`, again every 9.5 of the canvas, dimming
 /// the display values by about 15% at its dark end [observed: pipboy.md §3, the solid

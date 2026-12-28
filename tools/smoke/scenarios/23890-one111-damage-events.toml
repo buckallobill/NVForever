@@ -1,0 +1,15 @@
+[[scenario]]
+name = "one111-damage-events"
+source = "[design, #9204] docs/spec-notes/ext-one111.md §2.1: a mine's blast at the player raises One111's damage events, whose handlers read the hit and set the damage dealt; outside an event the numbers read INT_MIN [observed: one111]"
+note = "The console sets the handlers, as a mod's script would. In god mode the log still gives the damage the hit came to"
+areas = ["scripts", "combat"]
+paths = ["crates/fnv-extender/src/nvse_one111.rs", "crates/fnv-combat/src/damage.rs", "engine/nvf-play/src/combat/one111_damage.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_GOTO = "1:-68375:4800:8600", NVF_PLAY_TEST_CONSOLE = "9:SetEventHandler \"One:OnPreDamageCalc\" ({} => PrintC \"nvf one111 pre flag %g\", (GetOnDamageCalcFlag));SetEventHandler \"One:OnDamageCalc\" ({} => PrintC \"nvf one111 calc set %g\", (SetOnDamageCalcNumb 0 3));9.5:PrintC \"nvf one111 outside unset %g\" ((GetOnDamageCalcNumb 0) < -2000000000);10:close;11:player.PlaceAtMe MineFragExplosion 1;11.5:close" }
+args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700", "--no-voice"]
+run_seconds = 14
+expect = [
+  { re = 'script: print "nvf one111 pre flag 8192"', label = "One:OnPreDamageCalc runs for the blast and says it is an explosion" },
+  { re = 'script: print "nvf one111 calc set 1"', label = "One:OnDamageCalc runs and takes the number it is given" },
+  { re = 'hits the player for 3\.0 \(god mode', label = "the blast deals what the handler set" },
+  { re = 'script: print "nvf one111 outside unset 1"', label = "outside an event the number is not set" },
+]

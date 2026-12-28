@@ -49,7 +49,7 @@
     {"op": "set_ref_var", "ref": "0x0D003223", "var": "trackvariable", "value": 1},
     {"op": "advance_seconds", "seconds": 22},
     {"op": "move_player", "to": "DLC03TristanREF"},
-    {"op": "talk", "actor": "DLC03TristanREF", "label": "tristan: what the hell just happened (stage 30)"},
+    {"op": "talk", "actor": "DLC03TristanREF", "label": "tristan: wants a report (stage 30)"},
     {"op": "choose", "topic": "DLC03BS1TristanStage30Bye", "label": "bye"},
     {"op": "wait_talk"},
     {"op": "end_talk"},

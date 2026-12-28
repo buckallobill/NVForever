@@ -357,12 +357,6 @@ fn place_wait(placed: bool, since: &mut Option<Instant>, now: Instant) -> Option
     (now.duration_since(t).as_secs_f64() >= PLACE_WAIT_SECS).then_some(false)
 }
 
-/// `--window-at X,Y`.
-pub fn parse_at(s: &str) -> Option<IVec2> {
-    let (x, y) = s.split_once(',')?;
-    Some(IVec2::new(x.trim().parse().ok()?, y.trim().parse().ok()?))
-}
-
 /// The new run, while this one waits for it. Dropped while still waiting (this run ending
 /// some other way, as by its window being closed), it ends the new run too.
 #[cfg(not(target_os = "android"))]
@@ -1527,8 +1521,10 @@ mod tests {
         assert_eq!(args, ["--play", "--msaa", "8", "--load", r"C:\saves\quicksave.nvfsave", "--size", "1600x900", "--window-at=-1910,40", "--window-maximized", "--handoff", "ready"]);
         let args = new_run_args(&keep, None, None, Path::new("ready"));
         assert_eq!(args, ["--play", "--msaa", "8", "--menu", "--handoff", "ready"]);
-        assert_eq!(parse_at("-1910,40"), Some(IVec2::new(-1910, 40)));
-        assert_eq!(parse_at("12"), None);
+        use clap::Parser;
+        let parsed = crate::Args::try_parse_from(["nvforever", "--window-at=-1910,40"]).unwrap();
+        assert_eq!(parsed.window_at, Some(IVec2::new(-1910, 40)));
+        assert!(crate::Args::try_parse_from(["nvforever", "--window-at=12"]).is_err());
     }
 
     const BORDERLESS: WindowMode = WindowMode::BorderlessFullscreen(bevy::window::MonitorSelection::Primary);

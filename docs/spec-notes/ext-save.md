@@ -132,6 +132,10 @@ The peer's save-set and save-read sets, one save made and loaded in the original
   not. NVForever keeps a function script's callback without flag 8 over a load
   (`Game::take_session`) [documented: flag 8 "auto-remove on load game"] and drops
   lambdas.
+- AssignKeyword's keywords on loaded plugin forms are kept over a load in the same session
+  (`Session::keywords`) and are not in the save; a runtime clone's go [hypothesis, from how
+  mods use it: Titans of the New West tags its armour once a run, in a MenuMode block under
+  GetGameRestarted, and reads the tags all game]. Not observed in the original yet.
 - Session setters are not kept: SetSoundTraitNumeric, LU LeveledListAddForm and
   LeveledListRemoveForm, ShowOff RemoveFormFromLeveledList (though its page says
   savebaked), LNSetName, SetBaseKarma. NVForever: a load builds a new game, so all are

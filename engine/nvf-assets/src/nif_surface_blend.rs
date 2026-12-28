@@ -568,6 +568,8 @@ impl From<&NifSurfaceBlendColour> for NifSurfaceBlendKey {
             hdr: crate::nif_material::hdr_output(),
             // An actor's head is never blended into the landscape.
             shadow_both_sides: false,
+            may_discard: crate::nif_material::may_discard(s.alpha_cut, s.holes)
+                || crate::nif_material::first_person_depth_cut_eligible(s.first_person, s.depth_write, s.refract),
         }, s.mesh_terrain_layout)
     }
 }

@@ -38,7 +38,7 @@
     {"op": "note", "text": "With the platform destroyed (DLC03PlatformBoom 1), the quest's script [observed] sends Lyons, Rothchild, Tristan and Sarah to their end-game markers. Travel stand-in: the player goes to Elder Lyons there; his greeting sets stage 200."},
     {"op": "advance_seconds", "seconds": 6},
     {"op": "move_player", "to": "ElderLyonsREF"},
-    {"op": "talk", "actor": "ElderLyonsREF", "label": "lyons: when I first met you (stage 200)"},
+    {"op": "talk", "actor": "ElderLyonsREF", "label": "lyons: looks back and thanks the player (stage 200)"},
     {"op": "wait_talk"},
     {"op": "end_talk"},
     {"op": "advance_seconds", "seconds": 1},

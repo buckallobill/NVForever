@@ -683,6 +683,9 @@ struct AttackClips {
     /// Each actor's kNVSE replacement files (`anim_paths::ActorAnimFiles`): its clips are
     /// taken from them where one stands for the clip by its name (module notes).
     files: HashMap<u32, Vec<String>>,
+    /// The actors in power armour (`anim_paths::PowerArmorWearers`): a clip's `pa*` form
+    /// plays before it (`fnv_actor::weapon::power_armor_clip`).
+    power_armor: std::collections::HashSet<u32>,
     /// What `start` reads of each skeleton path every frame, worked out once (#9317).
     skeletons: HashMap<String, Arc<SkeletonFacts>>,
     stats: Stats,
@@ -761,12 +764,19 @@ impl AttackClips {
 
     /// The clip at `path` for `actor` and the path it was read from: a kNVSE replacement
     /// of it (`anim_paths::replaced`) where the actor has one that loads (module notes),
-    /// else the clip itself.
+    /// else the clip itself; in power armour the clip's `pa*` form before the clip, among
+    /// the replacements and then among the game's (as `weapons::Stance::replacements`).
     fn resolve(&mut self, ctx: &mut ActorCtx, actor: u32, skeleton: &str, skel: &PreparedSkeleton, path: &str) -> Option<(String, Arc<BoundClip>)> {
-        if let Some(file) = self.files.get(&actor).and_then(|f| crate::anim_paths::replaced(f, path, |p| ctx.models.data.vfs.exists(p))) {
-            if let Some(c) = self.bind_file(ctx, skeleton, skel, &file) {
-                return Some((file, c));
+        let armored = self.power_armor.contains(&actor).then(|| fnv_actor::weapon::power_armor_clip(path)).flatten();
+        for p in armored.as_deref().into_iter().chain([path]) {
+            if let Some(file) = self.files.get(&actor).and_then(|f| crate::anim_paths::replaced(f, p, |p| ctx.models.data.vfs.exists(p))) {
+                if let Some(c) = self.bind_file(ctx, skeleton, skel, &file) {
+                    return Some((file, c));
+                }
             }
+        }
+        if let Some(found) = armored.and_then(|p| self.bind_file(ctx, skeleton, skel, &p).map(|c| (p, c))) {
+            return Some(found);
         }
         let key = (skeleton.to_string(), fnv_vfs::normalize(path));
         // A creature's clips may be in its `specialanims` folder (Mister Handy and Gutsy,
@@ -786,11 +796,12 @@ impl AttackClips {
 
     /// The up or down form of the attack that plays from `path`: for the clip of `folder` (the
     /// skeleton's) as any clip there; for a kNVSE replacement the one in its own folder
-    /// (`anim_paths::form_beside`, #9842), else the form of the clip it stands for.
+    /// (`anim_paths::form_beside`, #9842), else the form of the clip it stands for. A `pa*`
+    /// clip without the form takes the one of the clip it is a form of.
     #[allow(clippy::too_many_arguments)]
     fn form(&mut self, ctx: &mut ActorCtx, actor: u32, skeleton: &str, skel: &PreparedSkeleton, folder: &str, path: &str, aim: Aim) -> Option<Arc<BoundClip>> {
         if path.rsplit_once('\\').is_some_and(|(f, _)| f == folder) {
-            return self.bind(ctx, actor, skeleton, skel, &aim_variant(path, aim));
+            return self.bind_form(ctx, actor, skeleton, skel, &aim_variant(path, aim));
         }
         let in_folder = format!("{folder}\\");
         let exists = |p: &str| ctx.models.data.vfs.exists(p);
@@ -798,7 +809,12 @@ impl AttackClips {
         let own = aim_variant(&format!("{in_folder}{}.kf", fnv_actor::clip_names::clip_of(path, is_stock)), aim);
         let files = self.files.get(&actor).map(Vec::as_slice).unwrap_or_default();
         let beside = crate::anim_paths::form_beside(|_| files, path, aim, is_stock, exists);
-        beside.and_then(|p| self.bind_file(ctx, skeleton, skel, &p)).or_else(|| self.bind(ctx, actor, skeleton, skel, &own))
+        beside.and_then(|p| self.bind_file(ctx, skeleton, skel, &p)).or_else(|| self.bind_form(ctx, actor, skeleton, skel, &own))
+    }
+
+    /// The clip at `path`, else the one it is the power-armour form of.
+    fn bind_form(&mut self, ctx: &mut ActorCtx, actor: u32, skeleton: &str, skel: &PreparedSkeleton, path: &str) -> Option<Arc<BoundClip>> {
+        self.bind(ctx, actor, skeleton, skel, path).or_else(|| self.bind(ctx, actor, skeleton, skel, &fnv_actor::weapon::without_power_armor(path)?))
     }
 
     /// The first of `paths` (file names in `folder`) that loads, and the path it was read
@@ -899,11 +915,21 @@ fn start(
     mut models: ModelCtx,
     mut rigs: Query<Rigs>,
     blocks: Option<ResMut<nvf_play::blocking::ActorBlocks>>,
-    files: Option<Res<crate::anim_paths::ActorAnimFiles>>,
+    (files, wearers): (Option<Res<crate::anim_paths::ActorAnimFiles>>, Option<Res<crate::anim_paths::PowerArmorWearers>>),
     (mut script, mut sim): (Option<ResMut<nvf_play::script::ScriptState>>, Option<ResMut<nvf_play::sim::SimState>>),
 ) {
     if let Some(f) = files.filter(|f| f.is_changed()) {
         clips.files.clone_from(&f.0);
+    }
+    // Power armour put on or taken off: that actor's clips and their times are looked up again.
+    let mut changed: Vec<u32> = Vec::new();
+    if let Some(w) = wearers.filter(|w| w.is_changed()) {
+        changed.extend(w.0.symmetric_difference(&clips.power_armor));
+        clips.power_armor.clone_from(&w.0);
+        for id in &changed {
+            times.reloads.remove(id);
+            times.people_powers.remove(id);
+        }
     }
     // Who is in an attack now: their body blocks hold still (module notes).
     if let Some(mut b) = blocks {
@@ -943,6 +969,9 @@ fn start(
             Some(p) => p.into_inner(),
             None => fresh.insert(CombatPose::default()),
         };
+        if changed.contains(&id) {
+            new_pose.aim_of = None;
+        }
         new_pose.pitch = pitch;
         new_pose.fighting = fighters.pitch(id).is_some();
         new_pose.sights = fighters.sights(id);

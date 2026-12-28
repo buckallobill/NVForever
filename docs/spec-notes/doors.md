@@ -276,8 +276,8 @@ to the player.
   settled by the block when the actor gets there.
 - Not counted [design: the narrowest rule]: a block that lets everyone but the player
   through without naming anyone (`if IsActionRef player == 0 … Activate`, §5.1's 111
-  doors): its locked doors keep NPCs out as before. Whether the original lets an NPC
-  through such a locked door is open.
+  doors): its locked doors keep NPCs out as before while the player is there. Whether the
+  original lets an NPC through such a locked door then is open.
 - Code: `fnv_game::Game::door_script_admits` (`crates/fnv-game/src/npc_doors.rs`),
   `fnv_ai` `path_params` and `ask_door` (`crates/fnv-ai/src/carry.rs`). Tests (synthetic
   data): `crates/fnv-ai/tests/carry.rs`
@@ -354,8 +354,7 @@ to the player.
   the lock as shut, the package's place was out of reach, and Desmond never set out; the
   player walked through trigger 1 five times, which opens nothing while Desmond lives.
 - The rule [hypothesis: the scene is written for the actor to set out towards the locked
-  door; what the original's path planning makes of a locked door in general is not
-  known]: a locked door is open to an actor's path planning when a scripted reference
+  door; what the original makes of a locked door in general: packages.md §8.1]: a locked door is open to an actor's path planning when a scripted reference
   of the door's cell that is in the world has an OnTriggerEnter block that reaches
   `<door>.Unlock` or `<door>.SetOpenState <not 0>` under conditions that are not false
   for the actor and that name it, read without running it as §5.3 reads a door's own
@@ -372,6 +371,13 @@ to the player.
   trigger stands (it need not lie on the way); triggers of other cells; blocks that open
   the door for anyone without naming the actor; quest stages and other scripts that
   unlock a door.
+- A creature flagged "Can't Open Doors" at a shut door without a lock: the same rule
+  (packages.md §7.1, #10153) [design].
+- The trigger of Evergreen Mills' cage (TTW) keeps `GetActionRef` in a local, compares that with
+  the behemoth, and opens the gate only once the generator's `GetDestroyed` is 1 [observed:
+  its script, read for #10238]; it is the second way out, the first being the end script of the
+  behemoth's own package (packages.md §7.1). So a local that the block sets to `GetActionRef` and to
+  nothing else names the actor, and `GetDestroyed` is read as it is now.
 - Code: `fnv_game::Game::trigger_opens_door_for`, `npc_door_kept_shut`
   (`crates/fnv-game/src/npc_doors.rs`), `fnv_ai` `path_params` and `ask_door`
   (`crates/fnv-ai/src/carry.rs`). Tests (synthetic data): `crates/fnv-ai/tests/carry.rs`

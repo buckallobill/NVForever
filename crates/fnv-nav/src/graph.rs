@@ -264,7 +264,7 @@ pub struct NavGraph {
     /// Retired area IDs available for reuse during space-scoped rebuilds [design].
     free_areas: Vec<u32>,
     /// Spaces with any non-boundary edge crossing into a different space [design].
-    cross_space_edges: HashSet<Option<Space>>,
+    pub(crate) cross_space_edges: HashSet<Option<Space>>,
     /// Triangle lists of each space's buckets ([`BUCKET`]-unit squares).
     pub(crate) buckets: HashMap<Space, HashMap<(i32, i32), Vec<u32>>>,
     /// Existing-triangle `(tri, edge)` links patched to `EdgeKind::Portal` by each
@@ -273,6 +273,11 @@ pub struct NavGraph {
     /// The walkable areas joined by every drop and door, built on first use and dropped
     /// whenever the areas are labelled again ([`crate::reach`], #3273).
     pub(crate) drop_door_links_cache: std::sync::OnceLock<crate::reach::DropDoorLinks>,
+    /// The ground each kind of actor can cross, worked out by a long search and dropped
+    /// with the areas ([`crate::ground`], #10300).
+    pub(crate) grounds: crate::ground::Grounds,
+    /// [`NavGraph::ways_stamp`].
+    pub(crate) ways_stamp: u64,
     pub stats: BuildStats,
 }
 
@@ -623,6 +628,7 @@ impl NavGraph {
     /// navmeshes or joining doors.
     pub fn compute_areas(&mut self) {
         self.drop_door_links_cache.take();
+        self.ways_changed();
         self.area = vec![NONE; self.tris.len()];
         self.area_space.clear();
         self.free_areas.clear();
@@ -696,6 +702,7 @@ impl NavGraph {
             return;
         }
         self.drop_door_links_cache.take();
+        self.ways_changed();
         if self.area.len() != self.tris.len()
             || dirty_spaces.iter().any(|space| self.cross_space_edges.contains(&Some(*space)))
         {
@@ -808,6 +815,7 @@ impl NavGraph {
     /// Set (or clear) a door's lock: the game calls this when a door is unlocked or
     /// locked at run time.
     pub fn set_door_lock(&mut self, door: u32, lock: Option<DoorLock>) {
+        self.ways_changed();
         match lock {
             Some(l) => self.door_locks.insert(door, l),
             None => self.door_locks.remove(&door),
@@ -828,6 +836,9 @@ impl NavGraph {
         }
         let changed = now != self.minimal_use_doors;
         self.minimal_use_doors = now;
+        if changed {
+            self.ways_changed();
+        }
         changed
     }
 
@@ -863,6 +874,9 @@ impl NavGraph {
                 }
             }
         }
+        if !out.is_empty() {
+            self.ways_changed();
+        }
         out
     }
 
@@ -892,6 +906,9 @@ impl NavGraph {
             } else if !present && self.disabled_doors.insert(d) {
                 out.gone.push(d);
             }
+        }
+        if !out.is_empty() {
+            self.ways_changed();
         }
         out
     }

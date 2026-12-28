@@ -24,7 +24,9 @@ pub struct AnimPathsPlugin;
 
 impl Plugin for AnimPathsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<ActorAnimFiles>().add_systems(Update, (apply, apply_stances).chain().before(crate::locomotion::drive));
+        app.init_resource::<ActorAnimFiles>()
+            .init_resource::<PowerArmorWearers>()
+            .add_systems(Update, (apply, find_power_armor, apply_stances).chain().before(crate::locomotion::drive));
     }
 }
 
@@ -34,6 +36,36 @@ impl Plugin for AnimPathsPlugin {
 /// from them ([`replaced`], [`form_beside`]). Empty for an actor with none.
 #[derive(Resource, Default, Debug, PartialEq)]
 pub struct ActorAnimFiles(pub HashMap<u32, Vec<String>>);
+
+/// The drawn actors that wear power armour on the upper body, by reference: their weapon
+/// clips are the `pa*` ones where there are any (`fnv_actor::weapon::power_armor_clip`,
+/// docs/spec-notes/actors.md §9.1).
+#[derive(Resource, Default, Debug, PartialEq)]
+pub struct PowerArmorWearers(pub HashSet<u32>);
+
+/// Each drawn actor's armour is looked at once in this many frames, and when it is first
+/// drawn [design: a quarter second at 60 frames, as the replacement folders'].
+const ARMOR_FRAMES: u32 = 15;
+
+/// Keep [`PowerArmorWearers`], written only when it changes.
+fn find_power_armor(sim: Option<Res<nvf_play::sim::SimState>>, rigs: Query<Ref<ActorRig>>, mut wearers: ResMut<PowerArmorWearers>, mut frame: Local<u32>) {
+    *frame = (*frame + 1) % ARMOR_FRAMES;
+    let Some(sim) = sim else { return };
+    let mut now = HashSet::new();
+    for rig in &rigs {
+        let id = rig.reference;
+        let wears = if rig.is_added() || id % ARMOR_FRAMES == *frame { nvf_play::tweaks::wears_power_armor(&sim.world, FormId(id)) } else { wearers.0.contains(&id) };
+        if wears {
+            now.insert(id);
+        }
+    }
+    if wearers.0 != now {
+        for id in now.symmetric_difference(&wearers.0) {
+            info!("power armour: {id:08X} {} its weapon clips for it", if now.contains(id) { "takes" } else { "leaves" });
+        }
+        wearers.0 = now;
+    }
+}
 
 /// The replacement among `files` for the clip at `path` (`meshes\…`), as a `meshes\` path:
 /// the last file named as the clip, any case, or as it with more after that
@@ -249,25 +281,27 @@ struct Stances {
 
 /// Each frame, after [`apply`]: the draw, aim, holster and armed movement clips of each
 /// drawn actor's weapon stance come from its own replacement files ([`ActorAnimFiles`],
-/// `Stance::with_replacements`, #1461). The stance itself is shared by every actor of a
+/// `Stance::with_replacements`, #1461), and for one in power armour from the game's own `pa*`
+/// files too ([`PowerArmorWearers`]). The stance itself is shared by every actor of a
 /// skeleton and weapon type, so an actor with files takes a stance of its own; it goes
 /// back to the shared one when they are gone. A new weapon brings the shared stance of its
 /// type, replaced in its turn. As in [`apply`], the files are read off the main thread
 /// first and the actor keeps its stance until they are in.
 fn apply_stances(
     files: Res<ActorAnimFiles>,
+    wearers: Res<PowerArmorWearers>,
     parts: Option<ResMut<ActorParts>>,
     mut models: ModelCtx,
     mut holds: Query<(&ActorRig, &mut WeaponHold)>,
     mut state: Local<Stances>,
 ) {
     let Stances { owned, made, settled } = &mut *state;
-    if files.0.is_empty() && owned.is_empty() {
+    if files.0.is_empty() && wearers.0.is_empty() && owned.is_empty() {
         return;
     }
     let Some(mut parts) = parts else { return };
     let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
-    if files.is_changed() {
+    if files.is_changed() || wearers.is_changed() {
         settled.clear();
     }
     let mut seen = HashSet::new();
@@ -282,7 +316,12 @@ fn apply_stances(
             continue;
         }
         let shared = own.map_or_else(|| hold.stance.clone(), |o| o.shared.clone());
-        let want = files.0.get(&actor).map(|f| shared.replacements(f, |p| ctx.models.data.vfs.exists(p))).unwrap_or_default();
+        let (own_files, armored) = (files.0.get(&actor), wearers.0.contains(&actor));
+        let want = if own_files.is_some() || armored {
+            shared.replacements(own_files.map(Vec::as_slice).unwrap_or_default(), armored, |p| ctx.models.data.vfs.exists(p))
+        } else {
+            StanceFiles::default()
+        };
         if own.is_some_and(|o| o.files == want) {
             settled.insert(actor, held);
             continue;
@@ -314,7 +353,7 @@ fn apply_stances(
         seen.insert(actor);
     }
     owned.retain(|a, _| seen.contains(a));
-    settled.retain(|a, _| files.0.contains_key(a));
+    settled.retain(|a, _| files.0.contains_key(a) || wearers.0.contains(a));
     made.retain(|_, s| s.strong_count() > 0);
 }
 
@@ -417,6 +456,7 @@ mod tests {
         let (a, b, other) = (actor(0x2000), actor(0x2001), actor(0x2002));
         let file = vec!["AnimGroupOverride\\M\\_male\\1hpaim.kf".to_string()];
         app.insert_resource(ActorAnimFiles(HashMap::from([(0x2000, file.clone()), (0x2001, file.clone()), (0x2002, vec!["AnimGroupOverride\\M\\_male\\2hraim.kf".into()])])));
+        app.init_resource::<PowerArmorWearers>();
         app.add_systems(Update, apply_stances);
         let held = |app: &App, e: Entity| app.world().get::<WeaponHold>(e).unwrap().stance.clone();
         app.update();
@@ -441,6 +481,46 @@ mod tests {
         app.update();
         assert!(Arc::ptr_eq(&held(&app, a), &shared), "the files gone: the shared stance");
         assert!(Arc::ptr_eq(&held(&app, b), &own));
+    }
+
+    /// An actor in power armour holds its weapon in the game's `pa*` clips, one without it in
+    /// the shared stance, and both in the shared stance once the armour is off.
+    #[test]
+    fn an_actor_in_power_armour_holds_its_weapon_in_the_pa_clips() {
+        use bevy::ecs::system::RunSystemOnce;
+        const PA: &str = "meshes\\characters\\_male\\pa1hpaim.kf";
+        let (mut app, _files) = crate::outfits::tests::asset_fixture_with(|dir| {
+            let people = dir.join("meshes").join("characters").join("_male");
+            std::fs::create_dir_all(&people).unwrap();
+            std::fs::copy(dir.join("meshes").join("mtidle.kf"), people.join("pa1hpaim.kf")).unwrap();
+        });
+        app.world_mut()
+            .run_system_once(|mut parts: ResMut<ActorParts>, mut models: ModelCtx| {
+                let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
+                assert!(ctx.clip(PA).is_some() && ctx.clip_ready(PA));
+            })
+            .unwrap();
+        let skel = Arc::new(PreparedSkeleton { names: vec![Some("Weapon".into())], parents: vec![None], locals: vec![Transform::IDENTITY], by_name: HashMap::from([("Weapon".to_string(), 0)]), ..Default::default() });
+        let shared = crate::weapons::tests::aim_only(&skel);
+        let mut actor = |reference: u32| {
+            app.world_mut()
+                .spawn((
+                    ActorRig { reference, base: 1, body: 1, skeleton: "skeleton.nif".into(), skel: skel.clone(), nodes: vec![], base_scale: 1.0 },
+                    WeaponHold::new(shared.clone(), true, 0),
+                ))
+                .id()
+        };
+        let (armored, other) = (actor(0x2000), actor(0x2001));
+        app.init_resource::<ActorAnimFiles>();
+        app.insert_resource(PowerArmorWearers(HashSet::from([0x2000])));
+        app.add_systems(Update, apply_stances);
+        app.update();
+        let held = |app: &App, e: Entity| app.world().get::<WeaponHold>(e).unwrap().stance.clone();
+        assert_eq!(held(&app, armored).path_for(EquipClip::Aim, false).to_ascii_lowercase(), PA);
+        assert!(Arc::ptr_eq(&held(&app, other), &shared), "no power armour: nothing changes");
+        app.world_mut().resource_mut::<PowerArmorWearers>().0.clear();
+        app.update();
+        assert!(Arc::ptr_eq(&held(&app, armored), &shared), "the armour off: the shared stance");
     }
 
     /// #9842: `1hpAim v2.kf` stands for the level aim; `1hpAim_a.kf` does not where the game
@@ -481,6 +561,7 @@ mod tests {
         let (longer, stock) = (actor(0x2000), actor(0x2001));
         let file = |name: &str| vec![format!("AnimGroupOverride\\M\\_male\\{name}")];
         app.insert_resource(ActorAnimFiles(HashMap::from([(0x2000, file("1hpAim v2.kf")), (0x2001, file("1hpAim_a.kf"))])));
+        app.init_resource::<PowerArmorWearers>();
         app.add_systems(Update, apply_stances);
         app.update();
         let aim = |e: Entity| app.world().get::<WeaponHold>(e).unwrap().stance.path_for(EquipClip::Aim, false).to_ascii_lowercase();

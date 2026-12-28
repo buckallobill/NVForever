@@ -156,6 +156,18 @@ fn forms(g: &mut Game, expr: &str) -> Vec<u32> {
 }
 
 #[test]
+fn modifying_a_base_actor_value_keeps_the_existing_modifier() {
+    let f = fixture();
+    let mut g = game(&f);
+    let base = n(&mut g, "player.GetBaseActorValue Strength");
+    q(&mut g, "player.ModActorValueAlt 5 1");
+    let current = n(&mut g, "player.GetActorValue Strength");
+    q(&mut g, "player.ModBaseActorValue Strength 1");
+    assert_eq!(n(&mut g, "player.GetBaseActorValue Strength"), base + 1.0);
+    assert_eq!(n(&mut g, "player.GetActorValue Strength"), current + 1.0);
+}
+
+#[test]
 fn actor_values_by_code() {
     let f = fixture();
     let mut g = game(&f);
@@ -276,7 +288,9 @@ fn radios_prompts_primitives_shaders() {
     // [documented: GetPlayingEffectShaders; observed: w6d3p2_35 bare returns empty array].
     assert_eq!(n(&mut g, "ar_Size (GetPlayingEffectShaders)"), 0.0);
     assert_eq!(forms(&mut g, "TestPlainRef.GetPlayingEffectShaders"), Vec::<u32>::new());
+    assert_eq!(n(&mut g, "TestPlainRef.HasEffectShader TestShader"), 0.0);
     q(&mut g, "TestPlainRef.PlayMagicShaderVisuals TestShader");
+    assert_eq!(n(&mut g, "TestPlainRef.HasEffectShader TestShader"), 1.0);
     assert_eq!(forms(&mut g, "TestPlainRef.GetPlayingEffectShaders"), vec![EFSH]);
     assert_eq!(n(&mut g, "TestPlainRef.GetMineArmedEx"), 0.0);
 }

@@ -849,9 +849,9 @@ fn notes(mut script: Option<ResMut<ScriptState>>, mut battle: ResMut<Battle>) {
     }
     for n in notes {
         match n {
-            GroupNote::Alarm { sender, receiver, about, combat } => {
+            GroupNote::Alarm { sender, receiver, about } => {
                 battle.alarms += 1;
-                info!("combat group: {} alarms {} about {} ({})", name(sender), name(receiver), name(about), if combat { "started fighting" } else { "noticed it" });
+                info!("combat group: {} alarms {} about {} (started fighting)", name(sender), name(receiver), name(about));
             }
             GroupNote::NoAlarm { sender, about, ratio, alarm_confidence } => {
                 battle.no_alarms += 1;

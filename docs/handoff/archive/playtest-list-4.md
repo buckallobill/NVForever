@@ -84,7 +84,7 @@ coordinator machines below. The previous lists are all merged (`playtest-2026-10
     (`C:\fnv-private\actornameshowingasID`).
 21. NPCs/creatures playing a crippled stagger should not attack until it is complete.
 22. Johnson Nash has no Goodbye in dialogue (missing goodbye topics?); you can Tab out, but
-    Goodbye / "I need to get going" should be shown.
+    Goodbye, or his own topic that ends the talk, should be shown.
 
 ## 5. Outcome (2026-10-13)
 

@@ -171,6 +171,42 @@ impl EquipClip {
     }
 }
 
+/// The stance prefixes of the weapon clips ([`AnimType::prefix`]).
+const PREFIXES: [&str; 11] = ["h2h", "1hm", "2hm", "1hp", "2hr", "2ha", "2hh", "2hl", "1gt", "1lm", "1md"];
+
+/// Whether `stem` (lower case, no `.kf`) is a weapon clip's, standing or crouched.
+fn is_weapon_stem(stem: &str) -> bool {
+    let s = stem.strip_prefix("sneak").unwrap_or(stem);
+    PREFIXES.iter().any(|p| s.starts_with(p))
+}
+
+/// The power-armour form of the weapon clip at `path` (a path or a name), which an actor in
+/// power armour plays where its folder has one: `pa` before the whole name, the posture's
+/// part included (`2haaim.kf` → `pa2haaim.kf`, `sneak2hrequip.kf` → `pasneak2hrequip.kf`)
+/// [observed: the 37 names in `Fallout - Meshes.bsa`, all third person: `pa2ha*`, `pa2hr*`,
+/// `pa2hm*` and `pasneak*` of the three; hypothesis: the armour picks them, by the `Power
+/// Armor` flag]. `None` for any other clip, the unarmed `mt*` ones among them, whose
+/// `pamtidle.kf` and `pamtforward.kf` are not built (docs/spec-notes/actors.md §9.1).
+pub fn power_armor_clip(path: &str) -> Option<String> {
+    let at = crate::clip_names::stem_range(path).start;
+    is_weapon_stem(&crate::clip_names::stem(path)).then(|| format!("{}pa{}", &path[..at], &path[at..]))
+}
+
+/// The clip the power-armour form at `path` ([`power_armor_clip`]) is a form of; `None`
+/// where it is none.
+pub fn without_power_armor(path: &str) -> Option<String> {
+    let at = crate::clip_names::stem_range(path).start;
+    crate::clip_names::stem(path).strip_prefix("pa").is_some_and(is_weapon_stem).then(|| format!("{}{}", &path[..at], &path[at + 2..]))
+}
+
+/// `names` (a clip choice, best first) for an actor in power armour: each after its own
+/// power-armour form, so the posture and the sights still come before the armour
+/// (`sneak2haaim.kf` before `pa2haaim.kf`) [hypothesis: the order; no source at hand says
+/// it].
+pub fn power_armor_clips(names: Vec<String>) -> Vec<String> {
+    names.into_iter().flat_map(|n| [power_armor_clip(&n), Some(n)]).flatten().collect()
+}
+
 /// The clip of a stance in a skeleton folder: `<folder>\<prefix><stem>.kf` [observed:
 /// e.g. `characters\_male\1hpequip.kf`; actors.md §9.1].
 pub fn clip_path(folder: &str, prefix: &str, clip: EquipClip) -> String {
@@ -626,6 +662,24 @@ mod tests {
         // The aim loops; the others hold at their end.
         assert!((WeaponAnim::phase(EquipClip::Aim, 3.0, &facts) - (3.0 / 2.4667 - 1.0)).abs() < 1e-4);
         assert_eq!(WeaponAnim::phase(EquipClip::Equip, 3.0, &facts), 1.0);
+    }
+
+    #[test]
+    fn power_armour_forms_of_the_weapon_clips() {
+        assert_eq!(power_armor_clip("2haaim.kf").as_deref(), Some("pa2haaim.kf"));
+        assert_eq!(power_armor_clip(r"meshes\characters\_male\sneak2hrequip.kf").as_deref(), Some(r"meshes\characters\_male\pasneak2hrequip.kf"));
+        for other in [r"locomotion\mtidle.kf", "sneakmtidle.kf", "mtblockidle.kf", "pa2haaim.kf", r"idleanims\panicgrenadeplant.kf"] {
+            assert_eq!(power_armor_clip(other), None, "{other}");
+        }
+        assert_eq!(without_power_armor(r"x\pa2haattackleftup.kf").as_deref(), Some(r"x\2haattackleftup.kf"));
+        for other in ["2haaim.kf", "pamtidle.kf", "panicgrenadeplant.kf", "pa.kf", ""] {
+            assert_eq!(without_power_armor(other), None, "{other}");
+        }
+        for t in AnimType::ALL {
+            assert!(is_weapon_stem(t.prefix()), "{t:?}");
+        }
+        let names = ["sneak2haaim.kf", "2haaim.kf", "mtblockidle.kf"].map(String::from).to_vec();
+        assert_eq!(power_armor_clips(names), ["pasneak2haaim.kf", "sneak2haaim.kf", "pa2haaim.kf", "2haaim.kf", "mtblockidle.kf"]);
     }
 
     #[test]

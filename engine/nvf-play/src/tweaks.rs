@@ -789,10 +789,13 @@ pub fn sneak_run_ap_rate(base: f32, endurance_mult: f32, endurance: f32) -> f32 
     (base + endurance_mult * (endurance - 5.0)).max(0.0)
 }
 
-/// Whether `actor` wears power armour on the upper body.
+/// Whether `actor` wears power armour on the upper body, by the armour's flags as they are
+/// now (`SetIsPowerArmor`), as `Game::wears_power_armor`.
 pub fn wears_power_armor(world: &fnv_sim::World, actor: fnv_sim::FormId) -> bool {
     use fnv_sim::forms::ItemKind;
-    world.equipment(actor).unwrap_or_default().into_iter().filter_map(|i| world.forms.item(i)).any(|it| it.kind == ItemKind::Armor && it.power_armor && it.slots.is_some_and(|s| s & fnv_game::detection::UPPER_BODY != 0))
+    world.equipment(actor).unwrap_or_default().into_iter().any(|i| {
+        world.resolve_item(i).is_some_and(|it| it.kind == ItemKind::Armor) && world.effective_power_armor(i) && world.effective_slots(i).is_some_and(|s| s & fnv_game::detection::UPPER_BODY != 0)
+    })
 }
 
 /// The perks-per-level choices (1 to 5) and the S.P.E.C.I.A.L. totals (30 to 70 by 2).

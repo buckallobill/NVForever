@@ -1236,7 +1236,7 @@ mod tests {
 
     #[test]
     fn closed_lines_say_why() {
-        assert!(casino::closed_line(Closed::NoChips, "The Tops").contains("The Tops chips"));
-        assert!(casino::closed_line(Closed::Banned, "The Tops").contains("banned"));
+        assert!(casino::closed_line(Closed::NoChips, "The Kegs").contains("The Kegs chips"));
+        assert!(casino::closed_line(Closed::Banned, "The Kegs").contains("banned"));
     }
 }

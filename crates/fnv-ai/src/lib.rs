@@ -8,6 +8,7 @@
 //!   travel, a load door)
 //! - [`furniture`]: which furniture an actor may be given
 //! - [`goal`]: where a package sends its actor
+//! - [`lost_way`]: ways a fighter did not find, not searched for again and again
 //! - [`carry`]: the actors the AI moves: reachability, the walk, arrival
 //! - [`errand`]: Escort, Find, Use Item At, Ambush and Flee Not Combat packages
 //! - [`progress`]: what of an actor's package progress a save keeps
@@ -24,6 +25,7 @@ pub mod carry;
 pub mod errand;
 pub mod furniture;
 pub mod goal;
+pub mod lost_way;
 pub mod process;
 pub mod rearm;
 pub mod progress;

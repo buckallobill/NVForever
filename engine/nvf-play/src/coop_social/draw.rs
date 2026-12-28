@@ -388,7 +388,7 @@ mod tests {
     use crate::coop_social::{Mate, SocialMates};
 
     fn mates() -> SocialMates {
-        SocialMates { me: Some(0), interior: false, mates: vec![Mate { id: 1, name: "Veronica".into(), reference: 1, here: true, feet: [0.0; 3], yaw: 0.0, down: false, lost: false, ..Mate::default() }] }
+        SocialMates { me: Some(0), interior: false, mates: vec![Mate { id: 1, name: "Valentia".into(), reference: 1, here: true, feet: [0.0; 3], yaw: 0.0, down: false, lost: false, ..Mate::default() }] }
     }
 
     #[test]
@@ -397,12 +397,12 @@ mod tests {
         let mut s = Social::default();
         let mut sink = Vec::new();
         s.invites.heard(0, 1, Kind::Trade, 1 << 12 | 1, 0.0, false, &mut sink);
-        assert_eq!(banner(&s, &m, 0.0), Some(BannerShown { title: "Veronica would like to trade".into(), lower: Lower::Keys }));
+        assert_eq!(banner(&s, &m, 0.0), Some(BannerShown { title: "Valentia would like to trade".into(), lower: Lower::Keys }));
         s.invites.asked.clear();
         let mut d = Duel::new(0, 1, 1, true, 0.0);
-        d.step(0.0, Stance::Facing, "Veronica", 0);
+        d.step(0.0, Stance::Facing, "Valentia", 0);
         s.duel = Some(d);
-        assert_eq!(banner(&s, &m, 0.0), Some(BannerShown { title: "DUEL WITH VERONICA".into(), lower: Lower::Line("Turn your back to Veronica".into()) }));
+        assert_eq!(banner(&s, &m, 0.0), Some(BannerShown { title: "DUEL WITH VALENTIA".into(), lower: Lower::Line("Turn your back to Valentia".into()) }));
         s.duel.as_mut().unwrap().phase = Phase::Countdown { draw_at: 3.0 };
         s.banner = Some(("anything".into(), 99.0));
         assert_eq!(banner(&s, &m, 1.0), None, "the countdown is never shown");

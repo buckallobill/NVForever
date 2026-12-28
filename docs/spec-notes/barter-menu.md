@@ -384,11 +384,18 @@ menus from their files: §8.
   (`menu::model::owned_stock`, `fnv_game::Game::allow_sell_factions`):
   - owned by one of the merchant's factions with Allow Sell (`factions_of`, AddToFaction
     included) [documented: the flag, above]; or
-  - owned by the merchant (its base or its reference) and in a cell other than the one
-    the plugin places it in, that is, moved there by a script [hypothesis: this is how
-    the original reaches Mick's chest, which no Allow Sell faction owns while he lives].
-    The cell now is the reference's saved state and the placed cell is the plugin's, so
-    this holds after a save and load; or
+  - owned by the merchant (its base or its reference) and either in a cell other than
+    the one the plugin places it in, that is, moved there by a script [hypothesis: this
+    is how the original reaches Mick's chest, which no Allow Sell faction owns while he
+    lives], or given to the merchant in place by a script's SetOwnership (its live
+    `extra.owner` differs from the plugin's XOWN), as Fallout 3's `HD01QuestScript`
+    (SCPT 0x0007C2D6) gives `MD01MerchRef` (REFR 0x0007C2D7) and `MD01MerchThemeRef`
+    (REFR 0x0007C2D8) to `MoiraBrown` (NPC_ 0x0002D3C0) in place [observed: Fallout3.esm,
+    SCPT 0x0007C2D6 read with fnvtool script decompile, REFR 0x0007C2D7 and 0x0007C2D8
+    with fnvtool esm decode, 2026-12-24]. The house items and themes reach her barter
+    only through those containers [hypothesis: no other route in the records]. Both the
+    cell and the owner now are the reference's saved state and their authored values are
+    the plugin's, so this holds after a save and load; or
   - owned by the merchant and still in its placed cell, when the CONT record of the
     merchant's stock container lists no items (no CNTO) and the owned container's base has
     the Respawns flag (#9608) [hypothesis: such a shop's goods can only be in what it owns;
@@ -1112,6 +1119,14 @@ unchanged, and physical-phone acceptance remains open.
 [design] The crate-level barter quote uses `BarterPriceInput { vendor: u32,
 item: u32, buying: bool, base: f64 }`, returning
 `BarterPriceOutput { caps: f64 }` in the inclusive range 0–u32::MAX.
+[design, #9697] In the player barter menu every row's price after the trade's rules
+(`Prices`, `SetBarterPriceMult`, the Barter Prices by Kind tweak and the free-item price)
+goes through `Game::barter_quote` once — `buying = true` for the merchant's column (what
+the player pays), `false` for the player's (what the player is paid), `vendor` the
+merchant and `item` the row's item, `base` the computed caps — before the row price goes
+into the trade's lines and balance; the shown row price, the balance and what Accept
+settles all carry the same quoted value. With no Code Mod registering the hook the quote
+is the value it was given.
 
 ### Tiled BarterMenu without filter arrows
 

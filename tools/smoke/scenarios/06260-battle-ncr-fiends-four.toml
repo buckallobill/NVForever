@@ -10,6 +10,6 @@ args = ["--cell", "Goodsprings", "--pos=-43200,72000,7000", "--play", "--hour", 
 run_seconds = 130
 expect = [
   { re = 'npc combat: 0x000(F36F|15CE)\S* 0x\S+ fights (FiendCookCookRef|0x000F9CE)', label = "the NCR troopers fight the Fiends" },
-  { re = 'battle: .* killed by ', min = 3, label = "three or more killed", known_failing = "#1162: the fight's own course: 2 killed in some runs (1 of 4 runs on 2026-11-27; about 1 in 7 when the issue was opened), on main as on branches; the Fiends that stand are fighting on when the run ends at 120 s" },
+  { re = 'battle: .* killed by ', min = 3, label = "three or more killed" },
   { re = 'battle summary: 2 sides, (?P<n>\d+) actors', range = [5, 12], label = "battle summary: 2 sides" },
 ]

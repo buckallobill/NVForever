@@ -661,7 +661,7 @@ mod tests {
     /// A world over the pistol and its mods (leaked: a test's world lives as long).
     fn store() -> fnv_sim::World<'static> {
         let mut f = fnv_sim::forms::FormStore::default();
-        for (id, kind, name) in [(GUN, ItemKind::Weapon, "10mm Pistol"), (MAGS, ItemKind::ItemMod, "10mm Pistol Extended Mags"), (SIGHT, ItemKind::ItemMod, "10mm Pistol Laser Sight"), (SILENCER, ItemKind::ItemMod, "10mm Pistol Silencer")] {
+        for (id, kind, name) in [(GUN, ItemKind::Weapon, "11mm Pistol"), (MAGS, ItemKind::ItemMod, "11mm Pistol Longer Magazine"), (SIGHT, ItemKind::ItemMod, "11mm Pistol Laser Sight"), (SILENCER, ItemKind::ItemMod, "11mm Pistol Silencer")] {
             let it = Item { kind, value: Some(10), money: None, auto_worth: None, weight: Some(1.0), slots: None, projectile: None, health: None, non_playable: false, cant_drop: false, armor_class: Default::default(), power_armor: false, armor_dr: None, armor_dt: None, weapon_damage: None, weight_mods: [0.0; 3], drawable: false, not_for_npcs: false, thrown: false, quest_item: false, icon: Some(format!("{name}.dds")), placed_count: None, teaches: None, cant_be_taken: false, modulates_voice: false, weapon_traits: None };
             f.bases.insert(id, BaseForm { id, sig: *b"WEAP", edid: None, name: Some(name.into()), script: None, prompt: None, voice_filter: false, data: BaseData::Item(it) });
         }
@@ -689,7 +689,7 @@ mod tests {
         // name says so.
         let o = offer(&groups, &forms, &pistol(), GUN, Some(1.0), 1, false).unwrap();
         assert_eq!(o.choices.iter().map(|c| (c.item, c.attached)).collect::<Vec<_>>(), vec![(MAGS, true), (SILENCER, false)]);
-        assert_eq!(o.name, "10mm Pistol +");
+        assert_eq!(o.name, "11mm Pistol +");
         // Nothing carried: the menu still opens, empty. A weapon without slots: no offer.
         let bare = vec![(GUN, on, 1)];
         assert!(offer(&bare, &forms, &pistol(), GUN, Some(1.0), 0, true).unwrap().choices.is_empty());
@@ -746,7 +746,7 @@ mod tests {
         let cmp = |selected: usize| compare(&Session { offer: offer.clone(), first: 0, selected }, &pistol());
         let weapon = cmp(0);
         assert_eq!((weapon.now.map(|f| f.1), weapon.after, weapon.gain, weapon.condition), (Some("22".to_string()), None, None, 1.0));
-        let mags = cmp(at("Mags"));
+        let mags = cmp(at("Magazine"));
         assert_eq!((mags.now.map(|f| f.1), mags.after.flatten().map(|f| f.1), mags.gain.as_deref()), (Some("12".into()), Some("16".into()), Some("+4")));
         let sight = cmp(at("Sight"));
         assert_eq!((sight.now.map(|f| f.1), sight.after.flatten().map(|f| f.1), sight.gain.as_deref()), (Some("0.80".into()), Some("0.40".into()), Some("-0.40")));

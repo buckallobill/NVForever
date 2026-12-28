@@ -375,7 +375,7 @@ mod tests {
     #[test]
     fn writes_both_lists_and_unit_figures() {
         let (mut ui, mut st) = (menu(), ContainerTiles::default());
-        let s = snapshot(&[(1, "9mm Pistol"), (2, "Long|name")], &[(3, "Bottle Cap (25)")], Side::Player, 1);
+        let s = snapshot(&[(1, "7mm Pistol"), (2, "Long|name")], &[(3, "Button Cap (25)")], Side::Player, 1);
         frame(&mut ui, &s, &mut st);
         let left = LISTS[Side::Player as usize];
         let right = LISTS[Side::Container as usize];
@@ -385,7 +385,7 @@ mod tests {
         assert_eq!(ui.tile(rows[1].tile).name, "Item 2");
         assert_eq!(ui.tile(rows[1].tile).get("height").map(Value::num), Some(70.0));
         assert_eq!(ui.tile(rows[1].tile).get("_y").map(Value::num), Some(40.0));
-        assert_eq!(ui.get_string(&format!("{}/{ROW_TEXT}/string", ui.path_of(rows[0].tile))).as_deref(), Some("9mm Pistol"));
+        assert_eq!(ui.get_string(&format!("{}/{ROW_TEXT}/string", ui.path_of(rows[0].tile))).as_deref(), Some("7mm Pistol"));
         // The highlight only in the list with the focus [observed].
         assert_eq!((at(&ui, &format!("{left}/_highlight_y")), at(&ui, &format!("{left}/_selected_height"))), (40.0, 70.0));
         assert_eq!((at(&ui, &format!("{right}/_highlight_y")), at(&ui, &format!("{right}/_selected_height"))), (-1.0, 0.0));
@@ -964,7 +964,7 @@ mod tests {
             icon: Some("icons\\stimpak.dds".into()),
             template: fnv_game::ui_ysi::YSI_DEFAULT_TEMPLATE.into(),
         };
-        let mut s = snapshot(&[(1, "Stimpak"), (2, "Tin Can")], &[], Side::Player, 0);
+        let mut s = snapshot(&[(1, "Stimlet"), (2, "Tin Lid")], &[], Side::Player, 0);
         s.lists[Side::Player as usize].rows[0].ysi = Some(tagged);
 
         // Without ySI.xml: safe fallback, zero ySIImage tiles created.
@@ -1206,7 +1206,7 @@ mod tests {
         let mut m = MenuModel::empty(Mode::Container(container_ref), "Crate".into());
         m.lists = [
             Listing::default(),
-            Listing { rows: vec![make_row(stimpak, "Stimpak"), make_row(rounds, "10mm Round")], ..Default::default() },
+            Listing { rows: vec![make_row(stimpak, "Stimlet"), make_row(rounds, "11mm Round")], ..Default::default() },
         ];
         m.focus = Side::Player;
         m.selected = [0, 0];
@@ -1231,7 +1231,7 @@ mod tests {
 
         // Category change updates the player list and selection under the hovered filter arrow.
         m.category[Side::Player as usize] = Category::Ammo;
-        m.lists[Side::Player as usize].rows = vec![make_row(rounds, "10mm Round")];
+        m.lists[Side::Player as usize].rows = vec![make_row(rounds, "11mm Round")];
         m.selected[Side::Player as usize] = 0;
         let snap_ammo = Snapshot::of(&m, None, None, "[R]".into());
         frame(&mut game.ui_tree, &snap_ammo, &mut st);
@@ -1253,7 +1253,7 @@ mod tests {
         step(game, (150.0, 58.0), false);
         assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(title_tile));
         m.category[Side::Player as usize] = Category::All;
-        m.lists[Side::Player as usize].rows = vec![make_row(stimpak, "Stimpak"), make_row(rounds, "10mm Round")];
+        m.lists[Side::Player as usize].rows = vec![make_row(stimpak, "Stimlet"), make_row(rounds, "11mm Round")];
         let snap_all = Snapshot::of(&m, None, None, "[R]".into());
         frame(&mut game.ui_tree, &snap_all, &mut st);
         st.sync_focus(&m, CARD, game);

@@ -20,11 +20,13 @@
 //!   took effect, so health can show what the last one did.
 //! - **How**: the engine (`npc_stimpaks.rs`) plays the idle the tree has for it and asks
 //!   [`Game::begin_stimpak`]; while it plays the NPC holds `used_item` (GetIsUsedItem
-//!   answers 1 for the stimpak), the combat AI holds its fire, and at the injection
-//!   [`Game::inject_stimpak`] takes one from its inventory and uses it
-//!   ([`Game::ingest`]), playing `NPCHumanUsingStimpak` at it [hypothesis: that sound is
-//!   meant for this, by its name; when it plays]. Stopped before the injection (the NPC
-//!   died, was knocked out), nothing is used.
+//!   answers 1 for the stimpak) and the combat AI holds its fire. When the idle ends
+//!   [`Game::finish_stimpak`] takes one from its inventory and uses it, all at once
+//!   ([`Game::ingest`]) [observed: p117c_npc_stimpak_10179, four trials: health and the
+//!   number of stimpaks change in the sample in which the idle ends], playing
+//!   `NPCHumanUsingStimpak` at it [hypothesis: that sound is meant for this, by its name;
+//!   when it plays]. An idle cut short before its clip was over, or an NPC that died or was
+//!   knocked out, uses nothing [design: not tried in the original].
 //! - **The idle**: the children of `ActStimpakSource` (0x00023035) in the tree's order,
 //!   the first whose own conditions pass: `3rdP2HHStimpak` (GetWeaponAnimType == 7: a
 //!   two-handed heavy weapon) else `3rdPSpecialIdleStimpak` [observed: FalloutNV.esm].
@@ -67,8 +69,9 @@ const EQUIP_STIMPAK: i64 = 11;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StimpakUse {
     pub item: FormId,
-    /// It took effect (one was used).
-    pub injected: bool,
+    /// Its idle's clip has played to the end ([`Game::stimpak_clip_played`]); the idle
+    /// itself ends once it has faded out.
+    pub played: bool,
 }
 
 /// What the NPCs' stimpak use keeps. Not saved.
@@ -167,18 +170,31 @@ impl Game<'_> {
 
     /// `actor` starts using `item` (it plays `idle`, asked here).
     pub fn begin_stimpak(&mut self, actor: FormId, item: FormId, idle: FormId) {
-        self.npc_stimpaks.using.insert(actor, StimpakUse { item, injected: false });
+        self.npc_stimpaks.using.insert(actor, StimpakUse { item, played: false });
         self.extra.entry(actor).or_default().used_item = Some(item);
         self.ask_idle(actor, idle, crate::idles::IdleSource::Stimpak);
     }
 
-    /// The injection: one stimpak leaves `actor`'s inventory and takes effect. Returns
-    /// the health it had and has now, or `None` when it was not using one or no longer
-    /// carries it.
-    pub fn inject_stimpak(&mut self, actor: FormId) -> Option<(f64, f64)> {
-        let u = self.npc_stimpaks.using.get_mut(&actor).filter(|u| !u.injected)?;
-        u.injected = true;
-        let item = u.item;
+    /// The clip of `actor`'s stimpak idle has played to its end: the idle was not cut short.
+    pub fn stimpak_clip_played(&mut self, actor: FormId) {
+        if let Some(u) = self.npc_stimpaks.using.get_mut(&actor) {
+            u.played = true;
+        }
+    }
+
+    /// `actor`'s stimpak idle is over. If its clip played to the end, one stimpak leaves the
+    /// inventory and takes effect; cut short, nothing is used. Returns the health it had and
+    /// has now, or `None` when nothing was used (cut short, dead or knocked out, or it no
+    /// longer carries one).
+    pub fn finish_stimpak(&mut self, actor: FormId) -> Option<(f64, f64)> {
+        let used = self.npc_stimpaks.using.get(&actor).copied().filter(|u| u.played);
+        let healed = used.and_then(|u| self.use_stimpak(actor, u.item));
+        self.end_stimpak(actor);
+        healed
+    }
+
+    /// One `item` leaves `actor`'s inventory and takes effect ([`Game::finish_stimpak`]).
+    fn use_stimpak(&mut self, actor: FormId, item: FormId) -> Option<(f64, f64)> {
         if self.is_dead(actor) || self.is_out_cold(actor) || self.world.remove_item(actor, item, 1).ok()? < 1 {
             return None;
         }
@@ -198,8 +214,8 @@ impl Game<'_> {
         Some((before, after))
     }
 
-    /// `actor`'s stimpak idle ended or was stopped: it uses nothing more.
-    pub fn end_stimpak(&mut self, actor: FormId) {
+    /// `actor` uses its stimpak no more.
+    fn end_stimpak(&mut self, actor: FormId) {
         if let Some(u) = self.npc_stimpaks.using.remove(&actor) {
             if let Some(e) = self.extra.get_mut(&actor).filter(|e| e.used_item == Some(u.item)) {
                 e.used_item = None;

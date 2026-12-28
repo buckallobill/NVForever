@@ -23,6 +23,11 @@
 //!   is their forward axis]. A beam's model is stretched along y from the muzzle to its
 //!   end by the place of its `BeamEnd` node [hypothesis: the node's meaning, from its
 //!   name and its place at the far end of the beam's geometry].
+//! - **Flames.** A Flame PROJ's model stands where the shot left for one pass of its
+//!   emitters' controllers ([`flame_pass`]), throwing the fire from there, and does not
+//!   fly with the shot [observed: the original's puffs are born at the muzzle, for longer
+//!   than the flight lasts, p120a_flame_single_shot_10206; hypothesis: one pass a shot].
+//!   The shot itself (its hit, damage and sound) is combat's, unchanged.
 //! - **Billboards.** A `NiBillboardNode` of these models turns to the camera each
 //!   frame (`crate::world::face_camera`, with placed models' ones; the turn per mode in
 //!   docs/spec-notes/billboard-nodes.md).
@@ -47,9 +52,11 @@
 //!   EXPL's light (LIGH) fading out over [`EXPLOSION_LIGHT_SECS`] [design: the LIGH's
 //!   time is -1, no duration of its own]. The model stands upright when the EXPL has
 //!   "Always Uses World Orientation", else its +z along the normal of the ground under
-//!   the blast ([`explosion_rotation`]) [documented: the xEdit flag name; hypothesis:
-//!   that the other orientation is the surface's, the audit's reading, and that the
-//!   ground below stands for the surface hit]. One a script placed at a turned reference
+//!   the blast ([`explosion_rotation`]), and is as big as its blast ([`blast_scale`])
+//!   [documented: the xEdit flag name; observed: that the size goes with the radius,
+//!   p95b_explosion_size_in_the_air_10168; hypothesis: that the other
+//!   orientation is the surface's, the audit's reading, and that the ground
+//!   below stands for the surface hit]. One a script placed at a turned reference
 //!   has that reference's rotation instead [hypothesis: explosion-effects.md §10]. The dirt thrown up is the impact of the EXPL's
 //!   data set on the ground below (`nvf_play::combat`), shown as any impact. Seen from
 //!   within the EXPL's image-space radius, its image space modifier plays on the screen
@@ -86,8 +93,10 @@ use nvf_assets::anim_play::MaterialTarget;
 use nvf_assets::material_anim::RigMaterials;
 use nvf_assets::model::{Billboard, ModelCtx, PreparedModel};
 use nvf_assets::nif_material::NifMaterial;
+use nvf_assets::ParticleSystemDef;
 use nvf_play::combat::{CasingFx, Combat, ExplosionFx, ExplosionLook, ImpactFx, ShotFired, ShotVisual, ShotVisuals, WATER_SURFACE_EXPLOSION};
 use nvf_play::phys::PhysState;
+use fnv_combat::data::ProjectileStats;
 use fnv_sim::FormId;
 use nvf_play::sfx::{PlaySound, Sfx};
 use std::collections::{HashMap, HashSet};
@@ -145,10 +154,34 @@ pub fn casing_filter() -> Filter {
     Filter { no_actors: true, no_dynamic: true, exclude_layers: layers::object_ignores(), ..Default::default() }
 }
 
-/// A short-lived effect and how long it has left.
+/// A short-lived effect (a muzzle flash, a standing flame) and how long it has left.
 #[derive(Component)]
 struct Flash {
     left: f32,
+}
+
+/// How long a flame's model stands at the muzzle, seconds: the longest pass among the
+/// `systems` it and its add-on nodes emit ([`ParticleSystemDef::pass`]; module notes,
+/// "Flames"; particles.md §5.1). `None`: the model flies with the shot, as every other
+/// PROJ's does, a flame's whose emitters have no end too [design].
+fn flame_pass<'a>(p: &ProjectileStats, systems: impl Iterator<Item = &'a ParticleSystemDef>) -> Option<f32> {
+    systems.filter(|_| p.kind.as_deref() == Some("Flame")).filter_map(ParticleSystemDef::pass).reduce(f32::max)
+}
+
+/// [`flame_pass`] of PROJ `p` drawn as `pm`, from its model's file and its add-on nodes'.
+fn flame_secs(p: &ProjectileStats, pm: &PreparedModel, model: &str, sfx: Option<&Sfx>, models: &mut ModelCtx) -> Option<f32> {
+    if p.kind.as_deref() != Some("Flame") {
+        return None;
+    }
+    let addons = pm.nodes.iter().filter_map(|n| sfx?.forms.addons.get(&n.addon?)?.model.as_deref());
+    let paths: Vec<String> = std::iter::once(model).chain(addons).map(fnv_actor::resolve::mesh_path).collect();
+    let files: Vec<_> = paths.iter().filter_map(|path| models.particles(path)).collect();
+    flame_pass(p, files.iter().flat_map(|f| &f.systems))
+}
+
+/// Where the shot `v` left: its place drawn back along the way it has flown.
+fn left_from(v: &ShotVisual) -> Vec3 {
+    Vec3::from_array(v.pos) - Vec3::from_array(v.dir) * v.travelled
 }
 
 /// A muzzle flash's light: its full brightness and the flash's length, lit along
@@ -219,6 +252,8 @@ struct ShotFx {
     /// Weapons drawn on other actors whose flash and projectile models were loaded.
     actor_weapons_loaded: HashSet<fnv_sim::FormId>,
     projectiles: u32,
+    /// Of those, the flames that stood at the muzzle ([`flame_pass`]).
+    flames: u32,
     no_model: u32,
     casings: u32,
     casing_knocks: u32,
@@ -325,11 +360,12 @@ fn first_person_model(pm: &PreparedModel, materials: &mut Assets<NifMaterial>) -
 /// Its billboards turn and its add-on nodes emit either way. Returns the entity above it
 /// and the length of its clip in seconds (0: none). `beam`: a beam, which fades with its
 /// [`ShotVisual::strength`] ([`Fade`]).
-fn spawn_effect(commands: &mut Commands, fx: &mut ShotFx, parent: Entity, pm: &PreparedModel, place: Transform, source: &str, beam: bool) -> (Entity, f32) {
+#[allow(clippy::too_many_arguments)]
+fn spawn_effect(commands: &mut Commands, fx: &mut ShotFx, parent: Entity, pm: &PreparedModel, place: Transform, source: &str, beam: bool, lasts: Option<f32>) -> (Entity, f32) {
     let Some((rig, clip)) = pm.rig.as_ref().and_then(|r| Some((r, r.effect.as_ref()?))) else {
         return (spawn_model(commands, parent, pm, place), 0.0);
     };
-    let (holder, root, drawn) = spawn_rig(commands, parent, pm, rig, clip, place, source);
+    let (holder, root, drawn) = spawn_rig(commands, parent, pm, rig, clip, place, source, lasts);
     if beam {
         // Every shape gets a material of its own to fade, not only those the clip drives
         // (the laser beam's white core is not).
@@ -342,13 +378,19 @@ fn spawn_effect(commands: &mut Commands, fx: &mut ShotFx, parent: Entity, pm: &P
         fx.beams_animated += 1;
     }
     fx.animated += 1;
-    (holder, clip.length() / clip.frequency.max(1e-6))
+    (holder, clip_secs(pm))
+}
+
+/// The length of a model's own effect clip, in seconds: 0 without one.
+fn clip_secs(pm: &PreparedModel) -> f32 {
+    pm.rig.as_ref().and_then(|r| r.effect.as_ref()).map_or(0.0, |c| c.length() / c.frequency.max(1e-6))
 }
 
 /// Spawn `rig` under a holder at `place` playing `clip`, with the billboards, add-on
 /// nodes and visibility tracks of [`spawn_effect`]; returns the holder, the rig's root
 /// and its drawn shapes.
-fn spawn_rig(commands: &mut Commands, parent: Entity, pm: &PreparedModel, rig: &nvf_assets::model::Rig, clip: &nvf_assets::anim_play::Clip, place: Transform, source: &str) -> (Entity, Entity, Vec<Entity>) {
+#[allow(clippy::too_many_arguments)]
+fn spawn_rig(commands: &mut Commands, parent: Entity, pm: &PreparedModel, rig: &nvf_assets::model::Rig, clip: &nvf_assets::anim_play::Clip, place: Transform, source: &str, lasts: Option<f32>) -> (Entity, Entity, Vec<Entity>) {
     // Under a holder at the place: a track of the clip may drive the file's root node.
     let holder = commands.spawn((place, Visibility::Inherited, ChildOf(parent))).id();
     let (root, drawn, by_name) = rig.spawn_playing(commands, holder, Transform::IDENTITY, source, 0.0, Some(clip));
@@ -359,7 +401,7 @@ fn spawn_rig(commands: &mut Commands, parent: Entity, pm: &PreparedModel, rig: &
         // Its billboards come with the rig (`Rig::spawn_playing`).
         let Some(&e) = n.name.as_ref().and_then(|k| by_name.get(k)) else { continue };
         if let Some(index) = n.addon {
-            commands.entity(e).insert(crate::particles::AddonEmitter::new(index));
+            commands.entity(e).insert(lasts.map_or_else(|| crate::particles::AddonEmitter::new(index), |s| crate::particles::AddonEmitter::puff(index, s)));
         }
     }
     (holder, root, drawn)
@@ -374,7 +416,7 @@ pub(crate) fn spawn_attached(commands: &mut Commands, parent: Entity, pm: &Prepa
     let Some((rig, clip)) = pm.rig.as_ref().and_then(|r| Some((r, r.effect.as_ref()?))) else {
         return (spawn_model(commands, parent, pm, place), None);
     };
-    let (holder, root, drawn) = spawn_rig(commands, parent, pm, rig, clip, place, source);
+    let (holder, root, drawn) = spawn_rig(commands, parent, pm, rig, clip, place, source, None);
     if clip.materials.iter().any(|t| t.target == MaterialTarget::Alpha) {
         return (holder, None);
     }
@@ -394,7 +436,7 @@ pub(crate) fn spawn_playing_itself(commands: &mut Commands, parent: Entity, pm: 
         let holder = spawn_model(commands, parent, pm, place);
         return (holder, Vec::new());
     };
-    let (holder, _, drawn) = spawn_rig(commands, parent, pm, rig, clip, place, source);
+    let (holder, _, drawn) = spawn_rig(commands, parent, pm, rig, clip, place, source, None);
     (holder, drawn)
 }
 
@@ -538,7 +580,7 @@ fn flash(
             };
             fx.first_person_flashes += 1;
         }
-        let (holder, _) = spawn_effect(&mut commands, &mut fx, parent, &pm, place, model, false);
+        let (holder, _) = spawn_effect(&mut commands, &mut fx, parent, &pm, place, model, false, None);
         // Made after this frame's flashes were aged: it is drawn this frame whatever
         // its duration, and goes in the first frame its time is up.
         commands.entity(holder).insert((Flash { left: p.muzzle_flash_duration }, crate::particles::ModelEmitter::new(fnv_actor::resolve::mesh_path(model))));
@@ -588,6 +630,7 @@ fn draw_flying(
     mut transforms: Query<&mut Transform>,
     fading: Query<&Fade>,
     mut materials: Query<&mut RigMaterials>,
+    sfx: Option<Res<Sfx>>,
 ) {
     let Ok(world_root) = root.single() else { return };
     let fx = &mut *fx;
@@ -633,7 +676,11 @@ fn draw_flying(
                         v.beam.map_or(String::new(), |l| format!(", a beam {l:.0} units long"))
                     );
                     let tail = pm.bounds.map_or(0.0, |(lo, _)| (-lo.y).max(0.0));
-                    let placed = place(end);
+                    let stands = p.and_then(|p| flame_secs(p, &pm, model.unwrap_or_default(), sfx.as_deref(), &mut models)).filter(|_| v.beam.is_none());
+                    let mut placed = place(end);
+                    if stands.is_some() {
+                        placed.translation = left_from(v);
+                    }
                     // Once a PROJ: the way its model points against the shot's (smoke
                     // `missile-shot-one-model`, #2470).
                     if fx.headed.insert(v.projectile) {
@@ -644,18 +691,29 @@ fn draw_flying(
                             fnv_actor::resolve::mesh_path(model.unwrap_or_default()),
                             long_axis(pm.bounds)
                         );
+                        if let Some(secs) = stands {
+                            info!("shot fx: projectile {} is a flame: it stands at the muzzle for one pass of its emitters, {secs:.3} s", p.and_then(|p| p.edid.as_deref()).unwrap_or("?"));
+                        }
                     }
-                    let (e, _) = spawn_effect(&mut commands, fx, world_root, &pm, placed, model.unwrap_or_default(), v.beam.is_some());
+                    let (e, _) = spawn_effect(&mut commands, fx, world_root, &pm, placed, model.unwrap_or_default(), v.beam.is_some(), None);
                     // Its own particle systems too (the flamer's flame strips, the laser's
                     // sparks; particles.md §6.2).
-                    commands.entity(e).insert((out(tail), crate::particles::ModelEmitter::new(fnv_actor::resolve::mesh_path(model.unwrap_or_default()))));
-                    (e, end, tail)
+                    let seen = if stands.is_some() { Visibility::Inherited } else { out(tail) };
+                    commands.entity(e).insert((seen, crate::particles::ModelEmitter::new(fnv_actor::resolve::mesh_path(model.unwrap_or_default()))));
+                    // A flame goes when its own time is up, as a flash does.
+                    if let Some(left) = stands {
+                        commands.entity(e).insert(Flash { left });
+                        crate::particles::emit_once(&mut commands, e);
+                        fx.flames += 1;
+                    }
+                    (e, end, tail, stands.is_some())
                 });
                 match spawned {
                     Some(_) => fx.projectiles += 1,
                     None => fx.no_model += 1,
                 }
-                fx.flying.insert(v.id, spawned);
+                // A standing flame is no longer the shot's: neither moved nor taken with it.
+                fx.flying.insert(v.id, spawned.filter(|s| !s.3).map(|(e, end, tail, _)| (e, end, tail)));
             }
         }
     }
@@ -799,7 +857,17 @@ fn without_addons(pm: &Arc<PreparedModel>) -> Arc<PreparedModel> {
     Arc::new(still)
 }
 
-/// Impact effects: the IPCT's model where a shot landed, for the IPCT's duration.
+/// How long an impact's model stays and gives off particles. One whose puff comes from its
+/// add-on nodes: for its own clip's length (`clip` seconds, 0: none) [observed:
+/// p97b_impact_dirt_still_10052, p97c_impact_con_still_10052, p97d_impact_wood_still_10052],
+/// which the record's `duration` neither cuts nor stretches [observed:
+/// p84a_sword_impact_dust_10052]. Any other: the record's duration
+/// [documented: xEdit IPCT "Effect - Duration"]. docs/spec-notes/particles.md §2 (#10052).
+fn impact_secs(pm: &PreparedModel, clip: f32, duration: f32) -> f32 {
+    if clip > 0.0 && pm.nodes.iter().any(|n| n.addon.is_some()) { clip } else { duration }
+}
+
+/// Impact effects: the IPCT's model where a shot landed, for [`impact_secs`].
 fn impacts(
     mut commands: Commands,
     mut landed: MessageReader<ImpactFx>,
@@ -834,16 +902,31 @@ fn impacts(
         let place = Transform { translation: Vec3::from_array(hit.point), rotation: Quat::from_rotation_arc(Vec3::Z, along), scale: Vec3::ONE };
         // Its own particle systems, if any (the debris of an explosion's dirt impact).
         let path = fnv_actor::resolve::mesh_path(model);
-        let left = i.effect_duration;
+        let left = impact_secs(&pm, clip_secs(&pm), i.effect_duration);
         if let Some((bone, at)) = hit.stump.and_then(|b| Some((b, bones.get(b).ok()?))) {
-            let (holder, _) = spawn_effect(&mut commands, &mut fx, world_root, &without_addons(&pm), place, model, false);
+            let (holder, _) = spawn_effect(&mut commands, &mut fx, world_root, &without_addons(&pm), place, model, false, None);
             commands.entity(holder).insert(Flash { left });
             bleed_from(&mut commands, bone, at, root_place, &pm, &path, place, left);
         } else {
-            let (holder, _) = spawn_effect(&mut commands, &mut fx, world_root, &pm, place, model, false);
+            let (holder, _) = spawn_effect(&mut commands, &mut fx, world_root, &pm, place, model, false, Some(left));
             commands.entity(holder).insert((Flash { left }, crate::particles::ModelEmitter::new(path)));
         }
         fx.impacts += 1;
+    }
+}
+
+/// How many times its file's size an explosion's model is drawn: its record's blast radius
+/// (`radius`) over the distance of the model's `BlastRadiusNode` from its origin (`node`;
+/// `nvf_assets::model::blast_radius_node`) [observed: the original,
+/// p95b_explosion_size_in_the_air_10168, two models at two radii each, and
+/// p121a_mini_nuke_size_10168; drawn so, a missile's and a mini nuke's blast are near the
+/// widths seen there, 2026-12-27; #10168, explosion-effects.md §11].
+/// A model without the node and a record without a radius stay as they are, and so does a
+/// node within a unit of the origin, which measures nothing [design].
+fn blast_scale(radius: f32, node: Option<f32>) -> f32 {
+    match node {
+        Some(at) if at >= 1.0 && radius > 0.0 && (radius / at).is_finite() => radius / at,
+        _ => 1.0,
     }
 }
 
@@ -917,13 +1000,23 @@ fn explosions(
         let (holder, length) = match model.and_then(|m| load(&mut models, &mut fx, "explosion", m).map(|pm| (m, pm))) {
             Some((m, pm)) => {
                 let path = fnv_actor::resolve::mesh_path(m);
+                // A water surface thrown up is our own choice of model, not the record's.
+                let stats = combat.forms.explosions.get(&b.explosion).filter(|_| b.look == ExplosionLook::Own);
+                let scale = stats.map_or(1.0, |s| blast_scale(s.radius, nvf_assets::model::blast_radius_node(&pm.nodes)));
+                let place = place.with_scale(Vec3::splat(scale));
+                if scale != 1.0 && fx.reported.insert(format!("{path} as {}", b.explosion)) {
+                    let name = stats.and_then(|s| s.edid.as_deref()).unwrap_or("?");
+                    info!("shot fx: explosion {name} drawn at {scale:.2} times the size of {path}, by its blast radius");
+                }
                 if let Some((bone, at)) = b.stump.and_then(|s| Some((s, bones.get(s).ok()?))) {
-                    let (h, length) = spawn_effect(&mut commands, &mut fx, world_root, &without_addons(&pm), place, m, false);
-                    bleed_from(&mut commands, bone, at, root_place, &pm, &path, place, explosion_secs(length));
+                    let (h, length) = spawn_effect(&mut commands, &mut fx, world_root, &without_addons(&pm), place, m, false, None);
+                    let emitter = bleed_from(&mut commands, bone, at, root_place, &pm, &path, place, explosion_secs(length));
+                    crate::particles::size_emitters(&mut commands, emitter, scale);
                     (h, length)
                 } else {
-                    let (h, length) = spawn_effect(&mut commands, &mut fx, world_root, &pm, place, m, false);
+                    let (h, length) = spawn_effect(&mut commands, &mut fx, world_root, &pm, place, m, false, None);
                     commands.entity(h).insert(crate::particles::ModelEmitter::new(path));
+                    crate::particles::size_emitters(&mut commands, h, scale);
                     (h, length)
                 }
             }
@@ -993,7 +1086,7 @@ fn temp_particles(
         let place = Transform::from_translation(Vec3::from_array(request.position))
             .with_rotation(Quat::from_rotation_arc(Vec3::Z, normal))
             .with_scale(Vec3::splat(request.scale));
-        let (holder, _) = spawn_effect(&mut commands, &mut fx, root, &model, place, path, false);
+        let (holder, _) = spawn_effect(&mut commands, &mut fx, root, &model, place, path, false, None);
         let duration = f64::from(request.duration).clamp(0.0, MAX_TEMP_PARTICLE_SECONDS);
         commands.entity(holder).insert((TempParticleExpiry(now + duration), crate::particles::ModelEmitter::new(path.clone())));
     }
@@ -1032,6 +1125,9 @@ fn report(mut exit: MessageReader<AppExit>, fx: Res<ShotFx>) {
             "shot fx: {} muzzle flashes ({} with a light), {} projectile models drawn, {} projectiles without a model, {} shell casings, {} impact effects, {} explosions, {} casing knocks heard",
             fx.flashes, fx.lights, fx.projectiles, fx.no_model, fx.casings, fx.impacts, fx.explosions, fx.casing_knocks
         );
+        if fx.flames > 0 {
+            info!("shot fx: {} flames stood at the muzzle", fx.flames);
+        }
         info!("shot fx: {} effect models played their own animation, {} explosion screen effects", fx.animated, fx.screen_effects);
         if fx.explosions > 0 {
             info!("shot fx: {} explosions turned to the ground under them, {} upright", fx.explosions_aligned, fx.explosions - fx.explosions_aligned - fx.explosions_placed_turned);
@@ -1084,6 +1180,35 @@ mod tests {
             last = s;
         }
         assert_eq!(flash_light_share(0.05, 0.0), 0.0);
+    }
+
+    /// #10206, made-up numbers: a flame's model stands for the longest pass of its
+    /// emitters where the shot left; every other PROJ's flies.
+    #[test]
+    fn a_flames_model_stands_where_the_shot_left() {
+        let proj = |kind: &str| ProjectileStats { kind: Some(kind.into()), fade_duration: 9.0, ..Default::default() };
+        let system = |period: f32, active: Vec<(f32, bool)>| ParticleSystemDef { period, active, ..crate::particles::tests::test_def(None) };
+        let on_off = |end: f32| system(end, vec![(0.0, true), (end, false)]);
+        let systems = [on_off(0.7), on_off(1.1), system(5.0, Vec::new())];
+        assert_eq!(flame_pass(&proj("Flame"), systems.iter()), Some(1.1));
+        assert_eq!(flame_pass(&proj("Flame"), systems[2..].iter()), None, "nothing ends it");
+        assert_eq!(flame_pass(&proj("Flame"), [].iter()), None);
+        assert_eq!(flame_pass(&proj("Beam"), systems.iter()), None);
+        assert_eq!(flame_pass(&proj("Missile"), systems.iter()), None);
+        // First drawn a frame into its flight (a co-op copy caught up): still the muzzle.
+        let v = ShotVisual { id: 1, projectile: FormId(0x55), owner: FormId(0x100), pos: [10.0, 250.0, 5.0], dir: [0.0, 1.0, 0.0], beam: None, travelled: 200.0, strength: 1.0, shot: None };
+        assert!(left_from(&v).distance(Vec3::new(10.0, 50.0, 5.0)) < 1e-3);
+    }
+
+    /// #10168, made-up numbers: the record's radius over the node's distance; no node, no
+    /// radius or a node at the origin leaves the model as it is.
+    #[test]
+    fn an_explosion_is_drawn_at_the_size_of_its_blast() {
+        assert_eq!(blast_scale(300.0, Some(100.0)), 3.0);
+        assert_eq!(blast_scale(50.0, Some(100.0)), 0.5);
+        for (radius, node) in [(300.0, None), (0.0, Some(100.0)), (-5.0, Some(100.0)), (300.0, Some(0.0)), (f32::NAN, Some(100.0)), (f32::INFINITY, Some(100.0)), (300.0, Some(f32::NAN))] {
+            assert_eq!(blast_scale(radius, node), 1.0, "{radius} {node:?}");
+        }
     }
 
     /// #10059: turned as the reference a script placed it at, clockwise seen from above as a

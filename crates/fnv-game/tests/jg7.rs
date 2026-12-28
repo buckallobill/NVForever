@@ -176,7 +176,13 @@ fn interface_settings() {
     assert!(g.other.jg7.objectives[0].completed);
     q(&mut g, "SetCameraShake 2 3");
     q(&mut g, "StopVATSCam");
-    assert_eq!(g.take_jg7_requests(), vec![Request::CameraShake(2.0, 3.0), Request::StopVatsCamera]);
+    q(&mut g, "SetCameraShakeNoHUDShudder 1.5 2");
+    // #10355: the engine takes the shakes alone and leaves the other requests queued.
+    assert_eq!(g.take_camera_shakes(), vec![(2.0, 3.0, true), (1.5, 2.0, false)]);
+    assert!(g.take_camera_shakes().is_empty());
+    assert_eq!(g.take_jg7_requests(), vec![Request::StopVatsCamera]);
+    q(&mut g, "CamShakeNHUD 1 0.5");
+    assert_eq!(g.take_jg7_requests(), vec![Request::CameraShake { multiplier: 1.0, seconds: 0.5, hud: false }]);
     assert_eq!(n(&mut g, "RefAddr"), 0.0);
     // [documented: SetCustomMapMarkerIcon / GetCustomMapMarkerIcon; empty string resets].
     q(&mut g, "SetCustomMapMarkerIcon PlayerREF \"icons/camp.dds\"");

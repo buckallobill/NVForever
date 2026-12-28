@@ -4,7 +4,7 @@ Priority: P2
 Needs: any save near open ground (the `nvfstrip` save works: Strip securitrons); tgm on; unattended; a short video or screenshots during each fight; combat log lines if the capture plugin records hits.
 Spec: #7143; the answer goes into docs/design/combat-ai.md (creature weapon choice) and docs/spec-notes/creature-weapon-list.md
 
-NVForever now: a creature with nothing in hand shoots with the first embedded gun it can use, equipped first, then in inventory order (`npc_combat::embedded_gun`); nothing there chooses by range or by combat style [observed: engine/nvforever/src/npc_combat.rs]. The Mk I securitrons carry `WeapNVSecuritronSubmachineGun` 0x0010A709 and `WeapNVSecuritronLauncher` 0x0010A70A, and their weapon list `EmbeddedWeapons` 0x0003A3F1 holds both [observed: FalloutNV.esm, `VSecuritronMk1TEMPLATE` 0x00158646 and `VStreetSecuritron` 0x00112643]. The Mk II template 0x00158647 carries the laser 0x0010A70B and shoulder missiles 0x0010BA90 and no launcher [observed]. The owner reports that in the original only upgraded (Mk II) securitrons launch explosives, and the Mk I does not use the grenade launcher [observed: owner, 2026-12-10, #7143].
+NVForever now: a creature chooses between its embedded guns by its target's distance, their ranges and its combat style's Max Range multiplier, and a gun that lobs its rounds gives way to one that shoots straight (docs/spec-notes/creature-weapon-list.md §5) [observed: crates/fnv-combat/src/body_weapon.rs]. The Mk I securitrons carry `WeapNVSecuritronSubmachineGun` 0x0010A709 and `WeapNVSecuritronLauncher` 0x0010A70A, and their weapon list `EmbeddedWeapons` 0x0003A3F1 holds both [observed: FalloutNV.esm, `VSecuritronMk1TEMPLATE` 0x00158646 and `VStreetSecuritron` 0x00112643]. The Mk II template 0x00158647 carries the laser 0x0010A70B and shoulder missiles 0x0010BA90 and no launcher [observed]. The owner reports that in the original only upgraded (Mk II) securitrons launch explosives, and the Mk I does not use the grenade launcher [observed: owner, 2026-12-10, #7143].
 
 In the original:
 
@@ -49,6 +49,9 @@ OnHit with this securitron as the attacker]
 - Not answered: `inv` (whether the ammo is in the inventory) and pictures.
 
 So the owner's "the Mk I does not use the grenade launcher" holds for the Strip's
-securitrons in these fights, and not for the Mk I template far away. NVForever's first
-embedded gun, equipped first, has no range rule: the original's choice depends on the
-distance (and perhaps the combat style).
+securitrons in these fights, and not for the Mk I template far away. The original's choice
+depends on the distance (and perhaps the combat style).
+
+Still open: why the Strip's securitron holds the launcher at 800 and 2,000 units and does
+not fire it. A run that logs whether it aims, reloads or has a line of fire while the
+launcher is equipped would tell.

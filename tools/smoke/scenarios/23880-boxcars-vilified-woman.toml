@@ -1,0 +1,14 @@
+[[scenario]]
+name = "boxcars-vilified-woman"
+kind = "tool"
+source = "#10154 (player report): Boxcars in Nipton gives a woman the Powder Gangers vilify his plain greeting. Both greetings for a vilified player, 0x0015B7C7 and 0x0015B7C8, ask for a man (GetIsSex on the target) [observed: FalloutNV.esm, fnvtool dialogue lines], and the others for fame or less infamy, so 0x0013AC19 is the only one left"
+note = "a headless new game with 30 infamy with the Powder Gangers talks to vNiptonBoxcarsREF at once"
+areas = ["dialogue"]
+paths = ["crates/fnv-game/src/dialogue.rs", "crates/fnv-game/src/functions/reputation.rs"]
+commands = [
+  ["dialogue", "talk", "--schema", "schemas/fnv", "--actions", "tools/smoke/actions/boxcars-vilified-woman.actions.json", "{data}", "FalloutNV.esm"],
+]
+expect = [
+  { json = "events.?kind=line_started.info", equals = "0x0013AC19", count = 1, label = "his greeting" },
+  { json = "events.?kind=line_started.info", equals = "0x0015B7C8", count = 0, label = "not one for a man" },
+]

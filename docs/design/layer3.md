@@ -172,8 +172,9 @@ What it does now:
   cells are chosen again at once when it moves.
   Load distances follow the owner's `FalloutPrefs.ini` (world.md §7 table): uGridsToLoad
   5 → `--radius 2` (5 × 5 cells, unchanged), fBlockLoadDistance, fBlockLoadDistanceLow,
-  fSplitDistanceMult and fTreeLoadDistance as above. Not applied: uExterior Cell Buffer
-  (no cell cache; cells unload one ring outside the loaded square), uGridDistantCount and
+  fSplitDistanceMult and fTreeLoadDistance as above. Not applied to what is drawn: uExterior Cell
+  Buffer (cells unload one ring outside the loaded square; scripts count it, for OnLoad:
+  scripts.md §7.2.1), uGridDistantCount and
   uGridDistantTreeRange (older distant-land settings [hypothesis]), fLODFadeOutMultObjects,
   fLODMultObjects, fLODFadeOutPercent and fLODMultTrees (objects in loaded cells are not
   faded by distance; level-design.md C5). fGrassStartFadeDistance is `--grass-distance`

@@ -74,11 +74,13 @@ pub enum Action {
     Custom(String),
 }
 
-/// A lock level by the name the game gives it: the levels the editor offers, 0 Very Easy,
-/// 25 Easy, 50 Average, 75 Hard, 100 Very Hard and Requires Key [documented: GECK wiki
-/// "Non-NPC population", docs/spec-notes/level-design.md §7; the only levels placed locks
-/// use, simulation.md §5 [observed]]; 255 is Requires Key [hypothesis, simulation.md §5].
-/// Any other level is shown as a number.
+/// A lock level by the name the game gives it: 0 Very Easy, 25 Easy, 50 Average, 75 Hard,
+/// 100 Very Hard and 255 Requires Key [observed: p132_lock_level_names_9668,
+/// p132b_lock_level_names_9668, the prompt under the crosshair in the original, 1.4.0.525
+/// English (#9668)]: the levels the editor offers [documented: GECK wiki "Non-NPC
+/// population", docs/spec-notes/level-design.md §7] and the only ones placed locks use
+/// [observed: simulation.md §5]. Any other level is shown as a number. A terminal's prompt
+/// ([`terminal_lock_level`]) was not looked at there.
 pub fn lock_text(level: u8) -> String {
     // A localized install's language plugin names the levels (`sLockLevelName*`)
     // [observed: the GMST records of a Russian install's `FalloutNV_lang.esp`, read with `fnvtool esm decode --edid`, 2026-12-14, #5956];
@@ -107,8 +109,8 @@ pub fn terminal_lock_level(code: u8) -> u8 {
 impl Action {
     /// The prompt's verb: plain functional words of NVForever's own ("Take", "Open",
     /// "Talk", ...), no game setting naming them in the data files [design, #4495; LEGAL.md:
-    /// the engine's short functional phrases]. A lock's level is named as the editor's
-    /// documentation names it ([`lock_text`]).
+    /// the engine's short functional phrases]. A lock's level is named as the original's
+    /// prompt names it ([`lock_text`]).
     ///
     /// A localized install's language plugin names most verbs (`sTargetTypeTake`,
     /// `sTargetTypeOpen`, `sSteal`, `sLocked` …) [observed: the GMST records of a Russian install's `FalloutNV_lang.esp`, read with `fnvtool esm decode --edid`, 2026-12-14, #5956],
@@ -177,6 +179,17 @@ pub enum Destination {
     Exterior { world: u32 },
     /// No cell, or a cell the index does not know.
     Unknown,
+}
+
+impl Destination {
+    /// The player's place once there, from `here`: an unknown destination leaves them.
+    pub fn from_here(self, here: crate::Location) -> crate::Location {
+        match self {
+            Destination::Interior(c) => crate::Location { interior: Some(c), ..here },
+            Destination::Exterior { world } => crate::Location { world, interior: None },
+            Destination::Unknown => here,
+        }
+    }
 }
 
 /// Interior cells are those without a worldspace (`fnv_world::Cell::world`), as
@@ -264,9 +277,40 @@ fn effects_dyn(a: &Activation, target: u32, name: &str, index: &WorldIndex, name
     out
 }
 
-/// The effects of a drink from a water source: the drink is what the activation did
-/// (`fnv_game::Game::drink_from`), so no "nothing happens" line follows it (#5896).
-pub fn drank(effects: &mut Vec<Effect>) {
+/// Whether activating `target` did something the player can see or hear by itself, so that
+/// "nothing happens" would be wrong [design, #10266: the line is ours, and is kept for an
+/// activation that did nothing at all]:
+///
+/// - it set off an activate child that is there (`fnv_game::traps`: a switch that opens a
+///   hatch, perhaps a moment later);
+/// - it is a radio receiver, which was switched on or off;
+/// - its model, drawn now, has the "Open" or "Close" sequence it was just asked to play
+///   (`fnv_game::Game::set_ref_open`; the engine tells the sequences as it draws,
+///   `other.jip14.sequences`).
+///
+/// Asked after the activation, whose `open` state is the new one. `world` is the played
+/// one: outside the scripts' run `game.world` is a stand-in (`crate::script::with_world`).
+/// The sound of a press by hand is the caller's to add (`crate::world_sounds`).
+pub fn did_something(game: &fnv_game::Game<'_>, world: &fnv_sim::World<'_>, a: &Activation, target: FormId) -> bool {
+    if world.placed.activate_children.get(&target).into_iter().flatten().any(|&(child, _)| world.present(child)) {
+        return true;
+    }
+    if !matches!(a.outcome, Outcome::Activated) {
+        return false;
+    }
+    let placed = world.placed.get(target).map(|p| p.base);
+    let state = world.peek(target);
+    if state.map(|s| s.base).or(placed).is_some_and(|b| game.data.radio_receivers.contains(&b)) {
+        return true;
+    }
+    let asked = if state.is_some_and(|s| s.open) { "open" } else { "close" };
+    game.other.jip14.sequences.get(&target).is_some_and(|names| names.iter().any(|n| n == asked))
+}
+
+/// The effects of an activation that did something of its own ([`did_something`], a drink
+/// from a water source, `fnv_game::Game::drink_from`, #5896): no "nothing happens" line
+/// follows it.
+pub fn not_nothing(effects: &mut Vec<Effect>) {
     effects.retain(|e| !matches!(e, Effect::Message(m) if m.ends_with(": nothing happens")));
 }
 
@@ -274,12 +318,35 @@ pub fn drank(effects: &mut Vec<Effect>) {
 mod tests {
     use super::*;
 
+    /// #10266: the switch of `nothing_happens_tests`, by the rule alone: what it sets off
+    /// must be there.
+    #[test]
+    fn a_switch_that_sets_something_off_did_something() {
+        use crate::activate::tests::{base, placed};
+        use fnv_sim::forms::BaseData;
+        let mut forms = fnv_sim::FormStore::default();
+        forms.bases.insert(FormId(0x10), base(0x10, Some("Switch"), BaseData::Activator));
+        let mut refs = fnv_sim::RefTable::default();
+        for id in [0x20, 0x21] {
+            refs.refs.insert(FormId(id), placed(id, 0x10, EXTERIOR));
+        }
+        refs.activate_children.insert(FormId(0x20), vec![(FormId(0x21), 1.0)]);
+        let mut world = fnv_sim::World::new(&forms, &refs, Default::default());
+        let script = crate::script::ScriptState::over_no_plugins();
+        let game = &script.rt.as_ref().unwrap().game;
+        let a = act(Outcome::Activated);
+        assert!(did_something(game, &world, &a, FormId(0x20)));
+        assert!(!did_something(game, &world, &a, FormId(0x21)), "the hatch sets nothing off itself");
+        world.set_enabled(FormId(0x21), false).unwrap();
+        assert!(!did_something(game, &world, &a, FormId(0x20)), "what it would set off is not there");
+    }
+
     #[test]
     fn a_drink_says_nothing_happens_no_more() {
         let a = Activation { outcome: Outcome::Activated, unlocked_with: None, script: None };
         let mut e = effects(&a, 1, "Water Fountain", &index(), |_| String::new());
         assert_eq!(e.len(), 1, "an activator with no script: {e:?}");
-        drank(&mut e);
+        not_nothing(&mut e);
         assert!(e.is_empty(), "{e:?}");
     }
     use fnv_world::Cell;
@@ -390,9 +457,9 @@ mod tests {
     #[test]
     fn prompts() {
         let p = |a: &str, b: &str| (a.to_string(), b.to_string());
-        assert_eq!(prompt("Stimpak", &Action::Take { count: 3 }), p("Take", "Stimpak (3)"));
-        assert_eq!(prompt("Stimpak", &Action::Take { count: 1 }), p("Take", "Stimpak"));
-        assert_eq!(prompt("Door", &Action::Travel { to: Some("Goodsprings".into()) }), p("Open", "Goodsprings"));
+        assert_eq!(prompt("Stimlet", &Action::Take { count: 3 }), p("Take", "Stimlet (3)"));
+        assert_eq!(prompt("Stimlet", &Action::Take { count: 1 }), p("Take", "Stimlet"));
+        assert_eq!(prompt("Door", &Action::Travel { to: Some("Dustyhollow".into()) }), p("Open", "Dustyhollow"));
         assert_eq!(prompt("Door", &Action::Travel { to: None }), p("Open", "Door"));
         assert_eq!(prompt("Safe", &Action::Locked { level: 50 }), p("Locked (Average)", "Safe"));
         assert_eq!(Action::Locked { level: 255 }.label(), "Locked (Requires Key)");

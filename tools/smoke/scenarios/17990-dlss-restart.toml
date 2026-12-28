@@ -3,7 +3,7 @@ name = "dlss-restart"
 source = "#2198, docs/design/dlss-upscaling.md \"Switching\": a cold start in dlss-restart-pick's home starts with DLSS Quality from the INI's upscaler and upscaler-quality lines (no --upscaler or --fsr given: in a test run a given switch wins over the INI) and DLSS draws"
 note = "runs after dlss-restart-pick in the same home; needs NVF_DLSS_DIR (NVIDIA's files)."
 areas = ["graphics", "ui"]
-paths = ["engine/nvforever/src/dlss/**", "crates/nvf-dlss-files/**", "engine/nvforever/src/upscaler*", "engine/nvforever/src/upscaler/**", "engine/nvforever/src/settings.rs", "engine/nvf-play/src/settings.rs", "engine/nvforever/src/main.rs"]
+paths = ["engine/nvforever/src/dlss/**", "crates/nvf-dlss-files/**", "engine/nvforever/src/upscaler*", "engine/nvforever/src/upscaler/**", "engine/nvforever/src/settings.rs", "engine/nvf-play/src/settings.rs", "engine/nvforever/src/main.rs", "engine/nvf-cli/src/**", "engine/nvforever/src/cli.rs"]
 requires = ["NVF_DLSS_DIR"]
 env = { WGPU_BACKEND = "vulkan", NVFOREVER_HOME = "dlss-restart-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--size", "1280x720", "--no-voice", "--no-lodgen"]

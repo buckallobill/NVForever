@@ -5,7 +5,7 @@
 
 use super::look::Look;
 use super::theme;
-use nvf_play::interface;
+use nvf_ui::interface;
 use bevy_egui::egui::{self, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Theme};
 
 /// The view's size in units.

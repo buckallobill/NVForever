@@ -297,8 +297,8 @@ fn record_bounds(lo: &LoadOrder, schema: &Schema, fid: u32) -> Option<Bounds> {
     (0..3).all(|k| hi[k] > lo[k]).then_some((lo, hi))
 }
 
-/// A stamp for [`NavGraph::obstacles_stamp`] that no graph of this process had.
-fn next_obstacles_stamp() -> u64 {
+/// A stamp for [`NavGraph::obstacles_stamp`] and [`NavGraph::ways_stamp`] that no graph of this process had.
+pub(crate) fn next_stamp() -> u64 {
     static STAMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     STAMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
@@ -318,7 +318,7 @@ impl NavGraph {
     /// enabled as `enabled` says. Replaces what was learnt before. An obstacle no
     /// triangle lies under is left out.
     pub fn set_obstacles(&mut self, list: Vec<Obstacle>, enabled: impl Fn(&Obstacle) -> bool) {
-        self.obstacles_stamp = next_obstacles_stamp();
+        self.obstacles_stamp = next_stamp();
         self.obstacles.clear();
         self.obstacles_placed.clear();
         for o in list {
@@ -366,7 +366,7 @@ impl NavGraph {
             }
         }
         if fitted > 0 {
-            self.obstacles_stamp = next_obstacles_stamp();
+            self.obstacles_stamp = next_stamp();
             self.recut();
         }
         fitted
@@ -405,7 +405,7 @@ impl NavGraph {
             }
         }
         if !changed.is_empty() {
-            self.obstacles_stamp = next_obstacles_stamp();
+            self.obstacles_stamp = next_stamp();
             if may_recut {
                 self.recut();
             }
@@ -484,6 +484,8 @@ impl NavGraph {
     /// Count the cutting obstacles over each triangle ([`ObstacleCut::cuts_now`]) and,
     /// when that changed, work out the areas again for the affected spaces [design].
     fn recut(&mut self) {
+        // Ground under a high part closes to large creatures without any triangle being cut.
+        self.ways_changed();
         self.cut_overhead = self.obstacles.values().filter(|o| o.cuts_now()).flat_map(|o| o.overhead.iter().copied()).collect();
         let before = std::mem::take(&mut self.cut);
         if self.obstacles.values().any(ObstacleCut::cuts_now) {

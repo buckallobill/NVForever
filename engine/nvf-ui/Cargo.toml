@@ -1,0 +1,15 @@
+[package]
+name = "nvf-ui"
+description = "NVForever: shared interface colours, scale, typography and tile layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+bevy.workspace = true
+fnv-font.workspace = true
+fnv-ui.workspace = true
+
+[features]
+test-support = []

@@ -2,7 +2,7 @@
 name = "frame-telemetry-off"
 source = "docs/design/frame-telemetry.md section 1 and issue #1276: log check for no telemetry output with the aid unset; does not inspect installed systems or plugins"
 areas = ["renderer", "graphics", "profiling"]
-paths = ["engine/nvforever/src/frame_telemetry/", "engine/nvforever/build.rs", "engine/nvforever/src/main.rs"]
+paths = ["engine/nvforever/src/frame_telemetry/", "engine/nvforever/build.rs", "engine/nvforever/src/main.rs", "engine/nvf-cli/src/**", "engine/nvforever/src/cli.rs"]
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 15
 expect = [

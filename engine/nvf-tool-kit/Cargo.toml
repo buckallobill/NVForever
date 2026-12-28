@@ -10,7 +10,7 @@ publish = false
 bevy.workspace = true
 bevy_egui.workspace = true
 fnv-util.workspace = true
-nvf-play.workspace = true
+nvf-ui.workspace = true
 
 [dev-dependencies]
-nvf-play = { path = "../nvf-play", features = ["test-support"] }
+nvf-ui = { workspace = true, features = ["test-support"] }

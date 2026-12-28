@@ -1416,7 +1416,7 @@
     },
     {
       "op": "note",
-      "text": "Mobius: activating him starts the conversation; the player answers that a fight is wanted (Topic000, then LVLTopic002 'I came to kill you', then LVLTopic008). LVLTopic008's end script sets NVDLC03MQ05 35 (stage 40 not yet done), makes Mobius' faction the player's enemy and enables his minions."
+      "text": "Mobius: activating him starts the conversation; the player answers that a fight is wanted (Topic000, then LVLTopic002, the threat, then LVLTopic008). LVLTopic008's end script sets NVDLC03MQ05 35 (stage 40 not yet done), makes Mobius' faction the player's enemy and enables his minions."
     },
     {
       "op": "move_player",
@@ -1524,7 +1524,7 @@
     },
     {
       "op": "note",
-      "text": "The brain tank talks only by its default action (its OnActivate ends with Activate); the runner starts that conversation like the play loop since this branch. The choices walk the brain's three dialogue sequences to 'If the Think Tank won't hold up their bargain' (Topic029), whose follow-up sets NVDLC03MQ05 50 and gives the brain."
+      "text": "The brain tank talks only by its default action (its OnActivate ends with Activate); the runner starts that conversation like the play loop since this branch. The choices walk the brain's three dialogue sequences to the one about the Think Tank breaking the deal (Topic029), whose follow-up sets NVDLC03MQ05 50 and gives the brain."
     },
     {
       "op": "player_activate",

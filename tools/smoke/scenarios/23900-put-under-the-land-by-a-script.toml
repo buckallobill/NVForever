@@ -1,0 +1,14 @@
+[[scenario]]
+name = "put-under-the-land-by-a-script"
+source = "#9615 (player reports): the fall check pulled the player back onto the land from a height of -26000, where the game itself had put them. A place a script chose is no fall: the player is left there until the script moves them back (engine/nvf-play/src/player.rs fall_check). WastelandNV's water lies over that depth (surface z -2300), and a player in water is held up, so the second move, never taken back, is not ended either; the end of a fall with nothing under it (30 s) is in the unit tests (engine/nvf-play/src/phys/tests.rs), a fall itself in reports-anomaly-fell-through"
+areas = ["scripts"]
+paths = ["engine/nvf-play/src/player.rs", "engine/nvf-play/src/phys.rs", "engine/nvf-play/src/script.rs"]
+# Put 30000 units under an outdoor marker at 8 s and back on it at 14 s; under it for good at 20 s,
+# with the run going on for longer than the 30 s a player may be in the air there.
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SCRIPT = "8:moveto:player:GoodspringsArrivalMarker:0:0:-30000,14:moveto:player:GoodspringsArrivalMarker:0:0:20,20:moveto:player:GoodspringsArrivalMarker:0:0:-30000" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--hour", "12"]
+run_seconds = 70
+expect = [
+  { re = 'player put under the land at \(-?\d+, -?\d+, -\d+\) by the game: left there; the last scripted move put the player at', count = 2, label = "both moves leave the player where the script put them" },
+  { re = 'player fell through at', count = 0, label = "nobody is pulled back while the script has them there" },
+]

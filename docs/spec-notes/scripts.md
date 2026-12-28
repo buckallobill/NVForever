@@ -765,7 +765,18 @@ in the 5C captures (layer5-captures.md §5) unless tagged:
   7 at 3.22 s of 3.25, 70 at 0.96 of 1.0, 95, 100 and 105 at 0.96–0.98 of 1.0,
   layer5-captures.md §10.7; `Game::mark_run`]. Round 3 counted the time since the last
   call, which made the walk-through's 85 → 90 countdown expire at once; that rule is
-  gone. **A trigger's OnTrigger** is its per-frame run when the script has no GameMode
+  gone. **A cell that loads again** starts the clocks of its references' scripts again
+  (`Game::restart_clocks_in`): the first run counts the time since the load, not the time the
+  reference was away, whether or not its OnLoad runs [observed so far: capture
+  p123c_seconds_passed_after_a_load_10226, incomplete: 0.015-0.016 s, one frame, after 60 s
+  away, when OnLoad ran again, and after 20 s away, when it did not; #10226], as StartQuest
+  does for a quest's script [observed: layer5-captures.md §5.4]. After PurgeCellBuffers the
+  original is not read yet (observer check 10226-seconds-passed-after-a-cell-load). The
+  Lucky 38 penthouse scene needs it: its script (SCPT 00175D8D) sets its timer to 0 in OnLoad
+  and adds GetSecondsPassed in GameMode [observed], and the time since the last visit took it
+  past all its steps at once. A reference moved or enabled into cells already
+  loaded, and a trigger nobody stood in for a while, still count the time since they last ran.
+  **A trigger's OnTrigger** is its per-frame run when the script has no GameMode
   block (`Game::trigger_frame`); it runs once for each actor inside, and only the
   first run of a frame gets the frame's time, the later ones 0 (`Game::trigger_again`)
   [documented: the GECK wiki's "time since the script last ran"; hypothesis: that the
@@ -851,7 +862,7 @@ the original (test `snapshots_round_trip`).
 | GameMode | every frame: the OnLoad blocks due (below), then running quests whose delay has passed (FormID order), then scripted references in loaded cells, disabled ones included (FormID order), then the scripted items the player carries (FormID order), then active magic effects (§7.6), then dialogue lines (§7.7). A menu opened by one of these scripts holds the ones after it until it closes (§7.7) | quest scripts before object scripts [observed for one pair: BeatrixFX's GameMode moved GameHour on and two Goodsprings windows (WastelandWindowScript, copying GetCurrentTime every frame) saw the new hour in the same frame, `L5.quest.script_order`, layer5-captures.md §9.3 c]; every other part of the order [hypothesis]; delays [observed]; carried items [observed: JarPistolPowder, `L5.quest.onadd_gamemode`; other holders not modelled, hypothesis: the wiki's Scripting for Beginners page says an item's script runs while its holder is loaded, owner export 2026-10-09]; disabled references [documented: GECK wiki Object scripts, owner export 2026-10-09] |
 | MenuMode | instead of GameMode while a menu is open (`Game::menu`, a message box included); a block's menu code must match; quests run it on their delay, counted in menu time only | VCG01's `MenuMode 1036` set stage 40 while the race menu was open [observed: layer5-captures.md §10.3]; the delay counter [hypothesis] |
 | OnActivate | an activation by hand runs the block *instead of* the default action, inside the activation; the default runs only if the block calls `Activate`; a scripted `Activate` (flag 0) runs the default and never the block; with flag 1 the block runs instead, or the default when the target has no block; the block runs on dead actors too; a block parameter (`OnActivate player`) must match the activator | [observed: `L5.quest.ref_activation`, `.dead_activation`, layer5-captures.md §8.3 d, f; documented: GECK wiki Activate] |
-| OnLoad | scripted references in a cell when it becomes loaded (the player's cell, plus the 5×5 grid outdoors), at once; a disabled actor (`ACHR`/`ACRE`, by its own flag or an enable parent) runs none until it is enabled (directly or through its enable parent), while a disabled non-actor still runs at the cell load; a reference enabled in a loaded cell at the start of the next frame, not inside Enable (again, for one that ran it disabled at the cell load) | cell load [hypothesis]; disabled non-actors at the cell load [observed: VMS15's rising plane, a disabled ACTI, had run its OnLoad while disabled, read on the line after its Enable, layer5-captures.md §8.3 d; that it was the cell load and not Enable is the narrowest reading, hypothesis]; disabled actors do not, and run it on Enable (#6018) [documented: GECK wiki OnLoad, "OnLoad blocks won't run on most disabled objects, because their 3D data isn't loaded"; observed: Cottonwood Cove's initially-disabled veterans disabled the early guards when their OnLoad ran at the cell load]; after Enable [observed: jukebox and broken radio, layer5-captures.md §8.3 d] |
+| OnLoad | scripted references in a cell when it is read (the player's cell, plus the 5×5 grid outdoors), at once, not when the player comes back to one still kept (§7.2.1); a disabled actor (`ACHR`/`ACRE`, by its own flag or an enable parent) runs none until it is enabled (directly or through its enable parent), while a disabled non-actor still runs at the cell load; a reference enabled in a loaded cell at the start of the next frame, not inside Enable (again, for one that ran it disabled at the cell load) | cell load [hypothesis]; disabled non-actors at the cell load [observed: VMS15's rising plane, a disabled ACTI, had run its OnLoad while disabled, read on the line after its Enable, layer5-captures.md §8.3 d; that it was the cell load and not Enable is the narrowest reading, hypothesis]; disabled actors do not, and run it on Enable (#6018) [documented: GECK wiki OnLoad, "OnLoad blocks won't run on most disabled objects, because their 3D data isn't loaded"; observed: Cottonwood Cove's initially-disabled veterans disabled the early guards when their OnLoad ran at the cell load]; after Enable [observed: jukebox and broken radio, layer5-captures.md §8.3 d] |
 | OnAdd / OnEquip / OnUnequip | AddItem (each item of a form list), pick-up, EquipItem / UnequipItem, on the item's script, inside the call; the item's GameMode follows by the next frame | [documented: AddItem's OnAdd; per call, not per item, hypothesis; observed: OnAdd then GameMode by the next frame, `L5.quest.onadd_gamemode`] |
 | OnDeath | KillActor | [hypothesis: at once] |
 | SayToDone | when a line said by SayTo or Say ends, after its end result script (§7.7); also the runner input `say_to_done` | after Say too [documented: GECK tutorials, level-design.md §11.2 D1]; the order [hypothesis] |
@@ -916,6 +927,43 @@ A disabled actor does not run it at the cell load (#6018) [documented: GECK wiki
 "OnLoad blocks won't run on most disabled objects, because their 3D data isn't loaded"];
 its OnLoad runs when it is enabled (`Game::note_enabled`).
 Return ends the script for the run, later blocks of the same event included (§4.2).
+
+#### 7.2.1 Cells kept after the player leaves (#10169)
+
+OnLoad runs when a cell is **read again**, not each time it is attached. A cell the player
+leaves stays in a buffer, and coming back to it while it is there runs no OnLoad [observed:
+observer captures p101a-p101e, p103a-p103d, p104a, p104b; base game, the running game's
+exterior buffer 36, interior buffer 3, grid 5; travel by `coc` and `cow`, not through a door]:
+
+| The player | OnLoad again? |
+|---|---|
+| about 10 s indoors; 3 hours passed indoors; one to three rooms in a row, then outside | no |
+| `PurgeCellBuffers` while indoors | yes |
+| 4 cells away in a straight walk, and back | no for the cells up to 4 from the far end, yes for those 5 and more from it |
+| 5 to 10, and 16, cells away and back | yes |
+| three cells east and three north, home by the same end point: along the diagonal | no |
+| the same, round the corner | yes |
+| a first room after one or two others | no |
+| a first room after three others | yes |
+
+- Outdoors it is a count of cells, not a distance [observed: p101c, p103a, p103b, p104a,
+  p104b]: 36 with the 25 attached ones, so the 11 left last [hypothesis: from the INI value;
+  10 or 11 fit the readings]. Indoors three rooms with the current one [hypothesis]. An
+  interior pushes no outdoor cell out.
+- Here (`fnv_game::kept_cells`): the counts are the INI's `uExterior Cell Buffer` and
+  `uInterior Cell Buffer` (section General), by default 36 and 3. Cells left in one step go in
+  FormID order [design: that order is not known]. The attached cells counted are those
+  scripts run in (`Game::own_cells`), not those drawn or in the physics world. With a co-op
+  guest elsewhere, the guest's cells are attached too but take no room [design].
+- On the return to a kept cell those that had no OnLoad yet run it: a reference enabled,
+  created or moved there meanwhile [design: nothing waiting for it is lost]. One that had
+  it and was moved there does not run it again [hypothesis].
+- A loaded save and a new game start with nothing kept. A cell due for its reset (72 hours,
+  ResetInterior) is reset on the return, kept or not, and runs OnReset and OnLoad
+  [hypothesis: what the original does with a kept cell that is due is not known].
+- What OnLoad left stays without it: variables, the animation group last asked of an object
+  (activators.md §5), switched radios, destroyed marks, shaders and limbs are the
+  reference's state, not the drawing's.
 
 ### 7.3 Functions
 
@@ -1568,8 +1616,8 @@ Round 3 of the contract (layer5-captures.md §9.2), frames as there:
 | `go_to_cell` | the player moves to the cell's COCMarkerHeading reference, else (outdoors) the middle of the cell at height 0, and the cells around it load [hypothesis: where `coc` puts the player matters here only for the cells it loads; the Goodsprings exterior cell has no COC marker]; no loading-screen frames |
 | `sample_jumps` | every read once per frame after the frame's scripts ran; a jump is a change of at least `min_step` from the previous sample |
 
-`given` kinds `reputation` (SetReputation) and `actor_value` (the current value, with no
-damage). Actor values are named by their script name (`encodings.json`, e.g. `NightEye`)
+`given` kinds `reputation` (SetReputation), `actor_value` (the current value, with no
+damage) and `player_sex` (`female`: as character creation leaves it). Actor values are named by their script name (`encodings.json`, e.g. `NightEye`)
 or xEdit name, ignoring case and spaces (`Nighteye`). Codes shipped source never spells
 take their AVIF Editor ID without `AV` (`PoisonResist` 19, `CritChance` 14, `FireResist`
 52, `EnergyResist` 60, `DetectLifeRange` 51) [observed: FalloutNV.esm AVIF; the original

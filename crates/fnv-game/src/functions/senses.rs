@@ -460,7 +460,19 @@ pub fn set_force_sneak(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, Strin
     none()
 }
 
+/// [observed] Both setting and clearing succeed, including a nonzero flag of 2.
+pub fn set_force_run(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
+    let r = ctx.subject()?;
+    g.extra.entry(r).or_default().force_run = a.num(0)? != 0.0;
+    yes(true)
+}
+
 impl Game<'_> {
+    /// SetForceRun requests a running gait independently of package flags.
+    pub fn force_run(&self, actor: FormId) -> bool {
+        self.extra.get(&actor).is_some_and(|e| e.force_run)
+    }
+
     /// Whether `actor`'s current package (as last chosen) has the PKDT general flag `flag`
     /// (`crate::package::flags`).
     pub fn package_has(&self, actor: FormId, flag: u32) -> bool {

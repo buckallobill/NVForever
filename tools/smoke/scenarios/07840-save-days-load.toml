@@ -3,7 +3,7 @@ name = "save-days-load"
 source = "#1607: --load keeps the save's GameDaysPassed with the residents running (the default in --play), and the sky starts on the save's day"
 note = "GameDaysPassed runs on with the clock, a hundredth of a day in 28.8 s of play at TimeScale 30, so the patterns leave it room; the residents' start clock written over the save would read 5.00 (25.0x if it held the save's whole day). No check of volatility rolls: every base-game climate's volatility is 0 (docs/spec-notes/world.md §6), so none can fire here. The sky's day line is the check, and engine test a_sky_on_the_games_day_rolls_nothing_following_it covers the rolls"
 areas = ["save", "ai"]
-paths = ["engine/nvforever/src/residents.rs", "engine/nvforever/src/main.rs", "engine/nvforever/src/sky.rs", "engine/nvf-play/src/script.rs", "engine/nvf-play/src/save.rs", "crates/fnv-save/"]
+paths = ["engine/nvforever/src/residents.rs", "engine/nvforever/src/main.rs", "engine/nvf-cli/src/**", "engine/nvforever/src/cli.rs", "engine/nvforever/src/sky.rs", "engine/nvf-play/src/script.rs", "engine/nvf-play/src/save.rs", "crates/fnv-save/"]
 env = { NVFOREVER_HOME = "save-days-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_CONSOLE = "14:getglobalvalue GameDaysPassed;17.5:getglobalvalue GameDaysPassed;18.5:close" }
 args = ["--play", "--load", "smoke-days", "--no-voice"]
 run_seconds = 22

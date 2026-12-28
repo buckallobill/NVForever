@@ -145,7 +145,7 @@
     {
       "op": "talk",
       "actor": "DLC02DefenderMorrillREF",
-      "label": "morrill: mind explaining what you're doing here"
+      "label": "morrill: asks what the player wants"
     },
     {
       "op": "choose",
@@ -184,7 +184,7 @@
     {
       "op": "talk",
       "actor": "DLC02DefenderSibleyREF",
-      "label": "sibley: keep your weapons holstered, follow me"
+      "label": "sibley: leads the player inside"
     },
     {
       "op": "wait_talk"
@@ -199,12 +199,12 @@
     {
       "op": "talk",
       "actor": "DLC02ProtectorMcGrawREF",
-      "label": "mcgraw: so you're the one Morrill sent down"
+      "label": "mcgraw: Morrill sent the player"
     },
     {
       "op": "choose",
       "topic": "DLC02OA1McGrawGreet3",
-      "label": "guilty as charged, but you need help"
+      "label": "admit it and offer help"
     },
     {
       "op": "choose",
@@ -243,7 +243,7 @@
     {
       "op": "talk",
       "actor": "DLC02SpecialistOlinREF",
-      "label": "olin: put this on and get in the chair (stage 45)"
+      "label": "olin: hands over the suit (stage 45)"
     },
     {
       "op": "wait_talk"

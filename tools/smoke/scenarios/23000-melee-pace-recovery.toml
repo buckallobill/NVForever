@@ -1,0 +1,17 @@
+[[scenario]]
+name = "melee-pace-recovery"
+source = "#6083 (player report R-6U2SY7BV, 0.9.1): a melee super mutant (VSpawnTier4SupermutantMelee50, Super Sledge) swung every 1.14-1.35 s for as long as it was in reach; geckos, molerats and deathclaws felt the same. A fighter now recovers for its combat style's Hold Timer after each run of blows (a blow, or a combo of up to 3), once its swing has played out, before its next melee decision (docs/design/combat-ai.md section 15.1)"
+note = "the Searchlight Airport runway of radscorpions-spacing-cadence, cleared; a melee super mutant (CrSuperMutant3MeleeA, ZNAM CSSupermutantMelee, whose attack roll cannot fail) set on the standing god-mode player. Before #6083 the summary had no pace line and its blows came about 1.2 s apart without a hold. [observed: this branch, 2026-12-10] 10 runs 2.19-2.42 s apart (its swing's last 0.43-0.46 s, then 0.51-0.74 s); a gecko placed beside it was its first target, so the gecko has its own scenario, melee-pace-recovery-gecko"
+areas = ["combat", "creatures", "melee"]
+paths = ["engine/nvforever/src/npc_combat.rs", "engine/nvforever/src/attack_anims.rs", "crates/fnv-game/src/combat_style.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_CONSOLE = "1:killall;1.3:close", NVF_PLAY_TEST_LOOK = "2:75:0", NVF_PLAY_TEST_SCRIPT = "3:call:player:PlaceAtMe:CrSuperMutant3MeleeA:1,3.2:moveto:0xFF000000:player:400:100:0,3.5:combat:0xFF000000:player" }
+args = ["--cell", "Goodsprings", "--pos=39511,-116487,6180", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 30
+expect = [
+  { re = 'ai \[[^\]]*\] CrSuperMutant3MeleeA 0xFF000000: created by a script', label = "precondition: the super mutant is 0xFF000000" },
+  { re = 'npc combat: 0xFF000000 swings at the player', min = 4, label = "the super mutant fights the player in melee" },
+  { re = 'npc combat: 0xFF000000 recovers from its blows for (?P<n>[\d.]+) s', range = [0.5, 0.75], all = true, label = "it recovers after its blows, for its style's Hold Timer" },
+  { re = 'npc melee pace: (?P<n>\d+) blows began a new run', range = [4, 30], label = "blows began new runs" },
+  { re = 'npc melee pace: \d+ blows began a new run \(median [\d.]+ s, least (?P<n>[\d.]+) s\)', range = [1.7, 30], label = "no new run of blows sooner than the base 1.2 s plus its least Hold Timer (before #6083 1.14-1.21 s; 2.19 on this branch, its swing played out first)" },
+  { re = 'npc melee pace: .*; (?P<n>\d+) recoveries after a run of blows', range = [3, 100], label = "recoveries counted in the pace summary" },
+]

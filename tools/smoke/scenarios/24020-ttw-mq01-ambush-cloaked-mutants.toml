@@ -1,0 +1,23 @@
+[[scenario]]
+name = "ttw-mq01-ambush-cloaked-mutants"
+source = "issue #9213 (player report R-FA2WX82G, Tale of Two Wastelands): in the MQ01 ambush Paladin Vargas (0x0A01D42D) never fired and Sentinel Lyons (0x0A01D44F) stopped firing at the super mutants 0x0A023836 and 0x0A023835, which wore a stealth field from a mod (Chameleon 95); #9813 keeps a cloaked foe in plain view a target between its shots"
+note = "Needs Tale of Two Wastelands' masters in the Data folder (skipped otherwise). Both mutants get the Nightkin's stealth spell at 6 s, for the report's Chameleon 95. The player, in god mode, is walked into the ambush's trigger (MQ01cityAmbushSCRIPT) at 8 s and then put where the report's player stood, (55820, -18050). A gunman who has not seen its target for 2 s says why it holds fire: behind something or outside its view is allowed, in plain view is not. 'Until those die' is read as: each of the three opens fire, and both mutants fall to one of them. Passes in the game (2026-12-28, build 44c36f7748). A spell added to one mutant may also reach others of the same base."
+areas = ["combat", "alert", "detection", "ttw", "actors"]
+paths = ["engine/nvforever/src/npc_combat.rs", "crates/fnv-game/src/awareness.rs", "crates/fnv-game/src/detection.rs", "crates/fnv-game/src/combat_group.rs", "engine/nvforever/src/stealth_field.rs"]
+data_files = ["Fallout3.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SCRIPT = "6:call:0x0A023836:AddSpell:StealthBoyInvisibilitySpell,6:call:0x0A023835:AddSpell:StealthBoyInvisibilitySpell,8:walk:scripted:MQ01cityAmbushSCRIPT", NVF_PLAY_TEST_CONSOLE = "11:player.setpos x 55820;player.setpos y -18050;player.setpos z 11612;11.5:close" }
+args = ["--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--world", "DCworld01", "--pos", "55820,-18050,11612", "--play", "--hour", "0", "--no-voice", "--no-messages", "--npc-packages", "all"]
+run_seconds = 98
+timeout = 900
+expect = [
+  { re = 'stealth field: \S+ 0x0A023836 on \(Chameleon 95: from StealthBoyInvisibilitySpell', label = "0x0A023836 has the stealth field" },
+  { re = 'stealth field: \S+ 0x0A023835 on \(Chameleon 95: from StealthBoyInvisibilitySpell', label = "0x0A023835 has the stealth field" },
+  { re = 'npc combat: (\S+ )?0x0A01D42D opens fire on (MQ01\S+ )?0x0A0238(35|36)', label = "Paladin Vargas fires at the ambush mutants" },
+  { re = 'npc combat: (\S+ )?0x0A01D44F opens fire on (MQ01\S+ )?0x0A0238(35|36)', label = "Sentinel Lyons fires at the ambush mutants" },
+  { re = 'npc combat: (\S+ )?0x0A01D42E opens fire on (MQ01\S+ )?0x0A0238(35|36)', label = "Initiate Reddin fires at the ambush mutants" },
+  { re = 'combat: .* 0x0A023836 killed by 0x0A01D4(2D|2E|4F)', label = "0x0A023836 is shot dead by one of them" },
+  { re = 'combat: .* 0x0A023835 killed by 0x0A01D4(2D|2E|4F)', label = "0x0A023835 is shot dead by one of them" },
+]
+forbid = [
+  { re = 'npc combat: (\S+ )?0x0A01D4(2D|2E|4F) holds fire: (MQ01\S+ )?0x0A0238(35|36) (is in plain view but undetected|is not measured)', label = "one of them holds fire at a mutant in plain view" },
+]

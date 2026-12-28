@@ -2629,6 +2629,7 @@ fn a_farewell_ending_inside_another_farewells_end_script_keeps_the_outer_hand_of
         end_ran: false,
         leads_on: false,
         through: None,
+        speaks_as: None,
     });
     for _ in 0..20_000 {
         if !g.speech.iter().any(|s| s.farewell && s.speaker == actor()) {
@@ -2685,6 +2686,7 @@ fn a_farewell_ending_inside_a_conversation_lines_end_script_leaves_the_conversat
         end_ran: false,
         leads_on: false,
         through: None,
+        speaks_as: None,
     });
     listen(&mut g);
     // ChatterREF's farewell ended as said inside the conversation's end script, its Add
@@ -4421,6 +4423,7 @@ fn the_hosts_lines_are_said_without_their_scripts() {
         target: None,
         leads_on: false,
         through: None,
+        speaks_as: None,
         topic: FormId(GREETING),
         info: FormId(A_BARK),
         remaining,
@@ -4466,6 +4469,7 @@ fn a_hosts_line_come_late_is_not_said_again() {
         target: None,
         leads_on: false,
         through: None,
+        speaks_as: None,
         topic: FormId(GREETING),
         info: FormId(A_BARK),
         remaining,

@@ -833,7 +833,7 @@ mod tests {
         use fnv_sim::forms::{ActorBase, ItemKind};
         let mut forms = fnv_sim::FormStore::default();
         for b in [
-            base(0x433C, Some("Frag Mine"), item(ItemKind::Weapon)),
+            base(0x433C, Some("Clod Mine"), item(ItemKind::Weapon)),
             base(0x4300, None, BaseData::Projectile { item: Some(FormId(0x433C)), can_be_disabled: true }),
             base(0x171, Some("Stand-in"), BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })),
         ] {

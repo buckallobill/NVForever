@@ -1590,7 +1590,16 @@ first, and the character waits while its cell is not loaded; the start drops the
 character on whatever a downward ray from the start eye finds (outdoors from far above if
 nothing; indoors the start moves to a door arrival, §6.7), on the hit's contact shell (§6.2); `Travel` puts the character where the arrival rule of
 §6.2 says (`PhysState::arrive_player` → `PhysWorld::arrival`); a character more than 1,000 units below the
-terrain is put back on the ground (logged as a warning); indoors, §6.7.
+terrain is put back on the ground (logged as a warning), unless the game itself put it
+there (a script's `MoveTo` or `SetPos`, a door, a co-op summons to a host moved so): then it
+is left there while it stands or swims, and for 30 s in the air (`fall_check`, #9615); water
+under the land counts, so in WastelandNV, where whoever sinks far enough ends in the
+worldspace's water (surface z -2300) [observed: NVForever's own run of smoke
+`put-under-the-land-by-a-script`, 2026-12-28], the 30 s do not end such a stay
+[hypothesis: scripts park the player far under the map for a scene, and the original has no
+such check]. A save made there keeps it (`player_put_there`): the load puts the player back
+there, not on the land above; a co-op guest whose host leaves meanwhile has the same 30 s,
+and its save is its own game's place [design]. A move typed at the console is caught at once; indoors, §6.7.
 
 References get collision by the same rule as `fnvtool phys cell`
 (`fnv_phys::ref_collision`); whether one is in the world is the simulation's: not
@@ -4190,3 +4199,25 @@ actor and power-armor multipliers, before the engine applies damage.
 `FallDamageInput` carries the landing actor's form ID and the resulting damage
 in health points. The output must be finite and within `0..=f32::MAX` health
 points.
+
+## Scripted reference mass
+
+[documented: schemas/script/functions.json and schemas/script/notes.json,
+SetRigidBodyMass, schemas/script/command_opcodes.json, 4438] The calling
+object takes one float in the range 0 to 100. At 100 the object does not
+move. The command map identifies 0x1156. The catalogue has no observed
+script calls.
+
+[design] Treat values strictly between 0 and 100 as kilograms per dynamic
+body. Ignore non-finite and non-positive inputs, including zero until its
+effect is known. Clamp larger finite values to 100. At 100, release grabs
+and fix each dynamic body in place. A later positive value below 100
+restores only bodies pinned by this command to dynamic motion at the new
+mass. Ordinary mass changes update an existing grip. The separate collision
+object mass property remains in kilograms without this endpoint.
+
+[design] Named source, classic calls and console commands enqueue the same
+change for the current physics world. Skip actors, disabled or deleted
+references and missing, authored fixed or keyframed bodies. Removing the
+body loses the change. Rebuilding it uses its loaded motion and mass again.
+There is no saved override or retry on later spawn.

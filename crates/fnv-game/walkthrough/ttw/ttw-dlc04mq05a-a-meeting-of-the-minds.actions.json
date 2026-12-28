@@ -23,7 +23,7 @@
     {"op": "player_activate", "target": "0x0E011D64", "label": "the hatch into the panic room"},
     {"op": "advance_seconds", "seconds": 3},
     {"op": "move_player", "to": "DLC04DesmondREF"},
-    {"op": "talk", "actor": "DLC04DesmondREF", "label": "desmond: that bastard killed my pups"},
+    {"op": "talk", "actor": "DLC04DesmondREF", "label": "desmond: his dogs are dead"},
     {"op": "choose", "topic": "DLC04MQ04DesmondST10Greeting1", "label": "the game is almost done"},
     {"op": "choose", "topic": "DLC04MQ04DesmondST10Greeting1b", "label": "lead the way (stage 50)"},
     {"op": "wait_talk"},

@@ -1370,12 +1370,18 @@ pub fn owned_shop(world: &World<'_>, merchant: FormId) -> Option<FormId> {
 /// - owned by one of `factions` (the merchant's factions with the Allow Sell flag)
 ///   [documented: GECK Category:Factions, Allow Sell, "vendors of the faction may sell
 ///   items the faction owns" (docs/spec-notes/actor-behaviour.md §3)]; or
-/// - owned by the merchant (its base or its reference) and in a cell other than the one
-///   the plugin places them in: a script moved them there (MoveTo), as Gun Runners'
-///   Arsenal moves Mick's chest (`NVDLC05VendorContainerMickAndRalphREF`, owned by
-///   VFSMick, placed in the holding cell `NVDLC05VendorChestsCell`) to his shop
-///   [observed: fnvtool on the owner's GunRunnersArsenal.esm, 2026-12-06]. The cell now
-///   is the reference's saved state, so it holds after a save and load; or
+/// - owned by the merchant (its base or its reference) and either in a cell other than
+///   the one the plugin places them in — a script moved them there (MoveTo), as Gun
+///   Runners' Arsenal moves Mick's chest (`NVDLC05VendorContainerMickAndRalphREF`, owned
+///   by VFSMick, placed in the holding cell `NVDLC05VendorChestsCell`) to his shop
+///   [observed: fnvtool on the owner's GunRunnersArsenal.esm, 2026-12-06] — or given to
+///   the merchant at run time by a script's SetOwnership (`extra.owner` differs from the
+///   plugin's XOWN), as Fallout 3's `HD01QuestScript` gives `MD01MerchRef` (REFR
+///   0x0007C2D7) and `MD01MerchThemeRef` (REFR 0x0007C2D8) to `MoiraBrown` (NPC_
+///   0x0002D3C0) in place (#8955) [observed: Fallout3.esm, SCPT 0x0007C2D6 read with
+///   fnvtool script decompile, REFR 0x0007C2D7 and 0x0007C2D8 with fnvtool esm decode,
+///   2026-12-24]. The cell and owner now are the reference's saved state, so this holds
+///   after a save and load; or
 /// - owned by the merchant and still where the plugin places them, when the merchant's own
 ///   container is authored empty and they respawn ([`stock_authored_empty`], #9608)
 ///   [hypothesis: the shop's goods can then only be in what it owns]. So the Sink CIU of Old
@@ -1407,10 +1413,13 @@ pub fn owned_stock(world: &World<'_>, merchant: FormId, stock: FormId, factions:
         if r == stock || r == merchant {
             return false;
         }
-        let (item, gone, owner) = match world.peek(r) {
-            Some(s) => (s.base, s.deleted(), s.extra.owner),
+        let (item, gone, owner, runtime_owned) = match world.peek(r) {
+            Some(s) => {
+                let authored = placed.get(r).and_then(|p| p.owner);
+                (s.base, s.deleted(), s.extra.owner, s.extra.owner != authored)
+            }
             None => match placed.get(r) {
-                Some(p) => (p.base, false, p.owner),
+                Some(p) => (p.base, false, p.owner, false),
                 None => return false,
             },
         };
@@ -1418,7 +1427,9 @@ pub fn owned_stock(world: &World<'_>, merchant: FormId, stock: FormId, factions:
         let moved = placed.get(r).is_some_and(|p| p.cell != Some(cell));
         // In place, but the shop's goods: its merchant container has none of its own (#9608).
         let shop_goods = empty_stock && world.container_respawns(item);
-        let sold = owner.is_some_and(|o| factions.contains(&o) || ((moved || shop_goods) && (o == base || o == merchant)));
+        let sold = owner.is_some_and(|o| {
+            factions.contains(&o) || ((moved || runtime_owned || shop_goods) && (o == base || o == merchant))
+        });
         sold && !gone && world.forms.sig(item) == Some(*b"CONT") && world.is_enabled(r).unwrap_or(false)
     });
     here
@@ -1614,6 +1625,13 @@ pub fn steal_seed_now(victim: FormId) -> u64 {
 const PLAYER: FormId = FormId::PLAYER_REF;
 
 type PickupGuard<'a, 'w> = dyn FnMut(&mut World<'w>, FormId, Option<FormId>) -> Option<bool> + 'a;
+
+/// The Code Mods `barter-price` hook (`fnv_game::code_mod::Hook::BarterPrice`,
+/// docs/design/code-mods.md §8.7) for a trade's listing (#9697): a row's price in caps
+/// after the trade's rules, the vendor and item it is for, and `buying` (the player
+/// pays; `false` selling). The quote swaps the played world in for the call, as
+/// `Game::barter_quote` reads the game's world (the engine's closure does).
+type BarterQuote<'a, 'w> = dyn FnMut(&mut World<'w>, FormId, FormId, bool, f32) -> f32 + 'a;
 
 impl MenuModel {
     /// Open the container menu. Fails when the reference has no inventory.
@@ -1837,12 +1855,24 @@ impl MenuModel {
     /// the same item when it is still there, else on the row after it ([`selection_after`]);
     /// in another category or folder than before, else on the same position.
     pub fn refresh(&mut self, world: &mut World<'_>) -> Result<(), SimError> {
+        self.refresh_with(world, None)
+    }
+
+    /// [`MenuModel::refresh`] with the Code Mods `barter-price` hook applied to the trade's
+    /// row prices, and so to its balance and what Accept settles (#9697): each row's price
+    /// after the trade's rules goes through the chain once, `buying` for the merchant's
+    /// column and selling for the player's.
+    pub fn refresh_with_quote<'w>(&mut self, world: &mut World<'w>, quote: &mut BarterQuote<'_, 'w>) -> Result<(), SimError> {
+        self.refresh_with(world, Some(quote))
+    }
+
+    fn refresh_with<'w>(&mut self, world: &mut World<'w>, mut quote: Option<&mut BarterQuote<'_, 'w>>) -> Result<(), SimError> {
         let keep = [Side::Container, Side::Player].map(|s| self.selected_row(s).map(RowId::of));
         let same_list = std::mem::replace(&mut self.read_for, (self.category, self.folder)) == (self.category, self.folder);
         let before = [Side::Container, Side::Player].map(|s| if same_list { self.lists[s as usize].rows.iter().map(RowId::of).collect() } else { Vec::new() });
         let search_keep = [Side::Container, Side::Player].map(|s| self.search.capture(self, s));
         if self.trade.is_some() {
-            self.refresh_trade(world)?;
+            self.refresh_trade(world, quote.take())?;
         } else {
             for &side in self.columns() {
                 let holder = match (side, self.mode) {
@@ -2274,7 +2304,7 @@ impl MenuModel {
 
     /// The barter lists: each side's own rows less what it put up, and what the other
     /// side put up; prices; the caps on each side and the trade's balance.
-    fn refresh_trade(&mut self, world: &mut World<'_>) -> Result<(), SimError> {
+    fn refresh_trade<'w>(&mut self, world: &mut World<'w>, mut quote: Option<&mut BarterQuote<'_, 'w>>) -> Result<(), SimError> {
         let both_sides = self.vendor_lists_both;
         let hide_equipped = self.hide_equipped_barter;
         let hotkeyed: Vec<FormId> = if self.hide_hotkeyed_barter { self.hotkeyed.clone() } else { Vec::new() };
@@ -2298,7 +2328,7 @@ impl MenuModel {
             let prices = t.prices;
             let vectors = &t.value_vectors;
             let mut withheld = Vec::new();
-            own[i] = l
+            let mut rows: Vec<Row> = l
                 .rows
                 .into_iter()
                 // Caps, the player's quest items, keys (`ItemKind::Key`, #3432), and live explosives
@@ -2328,18 +2358,27 @@ impl MenuModel {
                     }
                     why.is_none()
                 })
-                .map(|mut r| {
-                    // The player's Barter Prices by Kind tweak: the merchant's things are
-                    // bought, the player's sold [design: docs/design/tweaks.md].
-                    let kind = kind_mults.map_or(1.0, |k| {
-                        let water = world.forms.get(r.item).as_deref().and_then(|f| f.edid.as_deref()).is_some_and(|e| e.eq_ignore_ascii_case(PURIFIED_WATER));
-                        k.of(side == Side::Container, r.kind, water)
-                    });
-                    // The player's tweak puts a price on things that are worth nothing [design: docs/design/tweaks.md].
-                    r.price = worth_with_vectors(vectors, &prices, &r).map(|v| v * kind * mult).map(|p| if p <= 0.0 && free_price > 0.0 { free_price } else { p });
-                    r
-                })
                 .collect();
+            let (merchant, buying) = (t.merchant, side == Side::Container);
+            for r in &mut rows {
+                // The player's Barter Prices by Kind tweak: the merchant's things are
+                // bought, the player's sold [design: docs/design/tweaks.md].
+                let kind = kind_mults.map_or(1.0, |k| {
+                    let water = world.forms.get(r.item).as_deref().and_then(|f| f.edid.as_deref()).is_some_and(|e| e.eq_ignore_ascii_case(PURIFIED_WATER));
+                    k.of(buying, r.kind, water)
+                });
+                // The player's tweak puts a price on things that are worth nothing [design: docs/design/tweaks.md].
+                let price = worth_with_vectors(vectors, &prices, r).map(|v| v * kind * mult).map(|p| if p <= 0.0 && free_price > 0.0 { free_price } else { p });
+                // The Code Mods `barter-price` hook (#9697): the row's price after the
+                // trade's rules goes through the chain once — buying for the merchant's
+                // column, selling for the player's — so the shown price, the balance and
+                // what Accept settles carry the same quote.
+                r.price = match (price, quote.as_deref_mut()) {
+                    (Some(p), Some(q)) => Some(q(world, merchant, r.item, buying, p)),
+                    (p, _) => p,
+                };
+            }
+            own[i] = rows;
             if side == Side::Container {
                 t.withheld = withheld;
             }

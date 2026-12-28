@@ -11,6 +11,7 @@ mod upper_body_rating;
 
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
+use fnv_extender::traits::*;
 use fnv_game::combat::worn_armor_class;
 use fnv_game::functions::repair_list;
 use fnv_game::game::{Game, GameConfig, RunCtx};
@@ -39,6 +40,7 @@ const CONTAINER_BASE: u32 = 0x821;
 const CONTAINER_REF: FormId = FormId(0x302);
 const NPC_LIST: u32 = 0x822;
 const LEVELED_NPC_REF: FormId = FormId(0x303);
+const ARMOR_LIST: u32 = 0x823;
 
 const SLOT_UPPER_BODY: u32 = 1 << 2; // 4
 const SLOT_HAT: u32 = 1 << 10; // 1024
@@ -144,6 +146,8 @@ fn plugin_bytes() -> Vec<u8> {
     );
     let lvlo = [1u32.to_le_bytes(), NPC_BASE.to_le_bytes(), 1u32.to_le_bytes()].concat();
     let npc_list = record(b"LVLN", 0, NPC_LIST, &[sub(b"LVLO", lvlo)]);
+    let armor_entry = [1u32.to_le_bytes(), ARMOR_C.to_le_bytes(), 1u32.to_le_bytes()].concat();
+    let armor_list = record(b"LVLI", 0, ARMOR_LIST, &[sub(b"EDID", z("TestArmorList")), sub(b"LVLD", vec![0]), sub(b"LVLF", vec![0]), sub(b"LVLO", armor_entry)]);
     let refs = [
         placed_npc(NPC_REF, NPC_BASE, "TestOutfitNpcRef"),
         placed_npc(LEVELED_NPC_REF, NPC_LIST, "TestLeveledNpcRef"),
@@ -159,6 +163,7 @@ fn plugin_bytes() -> Vec<u8> {
         top(b"FLST", &lists),
         top(b"NPC_", &npcs),
         top(b"LVLN", &npc_list),
+        top(b"LVLI", &armor_list),
         top(b"CONT", &container),
         top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cells))),
     ]
@@ -201,6 +206,31 @@ fn num(g: &mut Game, expr: &str) -> f64 {
         XVal::Num(x) => x,
         other => panic!("{expr} returned {other:?}"),
     }
+}
+
+#[test]
+fn formatted_biped_path_reaches_the_selected_worn_model() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, r#"SetBipedModelPathAlt TestArmorA 1 "armor%g.nif" 7"#);
+    assert_eq!(g.biped_model_path_overrides(FormId(ARMOR_A)), [None, Some("armor7.nif")]);
+    assert_eq!(q(&mut g, "SetFunctionValue (GetBipedModelPath 1 TestArmorA)"), XVal::Str("armor7.nif".into()));
+}
+
+#[test]
+fn alternate_inventory_commands_add_equip_and_transfer_items() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "player.AddItemAlt TestHat 3 100 0 1");
+    assert_eq!(num(&mut g, "player.GetItemCount TestHat"), 3.0);
+    q(&mut g, "player.EquipItemAlt TestHat 0 1");
+    assert_eq!(num(&mut g, "player.GetEquipped TestHat"), 1.0);
+    q(&mut g, "player.RemoveItemTarget TestHat TestOutfitNpcRef 2");
+    assert_eq!(num(&mut g, "player.GetItemCount TestHat"), 1.0);
+    assert_eq!(num(&mut g, "TestOutfitNpcRef.GetItemCount TestHat"), 2.0);
+    q(&mut g, "player.RemoveItemTarget TestHat TestOutfitNpcRef 0");
+    assert_eq!(num(&mut g, "player.GetItemCount TestHat"), 0.0);
+    assert_eq!(num(&mut g, "TestOutfitNpcRef.GetItemCount TestHat"), 3.0);
 }
 
 #[test]
@@ -453,6 +483,28 @@ fn npc_add_item_reviews_an_existing_outfit_and_skips_broken_armor() {
     assert_eq!(num(&mut g, "TestOutfitNpcRef.GetEquipped TestArmorB"), 1.0);
 }
 
+/// #10225: an NPC whose outfit a script takes away puts on what AddItemHealthPercent gives
+/// it, as with AddItem: an item given by itself, and one that comes out of a leveled list.
+#[test]
+fn an_npc_puts_on_what_add_item_health_percent_gives_it() {
+    for (gift, worn) in [("TestArmorC", "TestArmorC"), ("TestArmorList", "TestArmorC"), ("TestArmorB", "TestArmorB")] {
+        let f = fixture();
+        let mut g = game(&f);
+        g.cfg.strict = true;
+        g.world.remove_item(NPC_REF, FormId(ARMOR_B), 1).unwrap();
+        g.set_loaded([FormId(CELL_UNVISITED)].into());
+        assert_eq!(num(&mut g, "TestOutfitNpcRef.GetEquipped TestArmorA"), 1.0, "{gift}: dressed at first");
+        q(&mut g, &format!("TestOutfitNpcRef.RemoveItem TestArmorA 1\nTestOutfitNpcRef.AddItemHealthPercent {gift} 1 0.7"));
+        assert_eq!(num(&mut g, &format!("TestOutfitNpcRef.GetItemCount {worn}")), 1.0, "{gift}: given");
+        assert_eq!(num(&mut g, &format!("TestOutfitNpcRef.GetEquipped {worn}")), 1.0, "{gift}: put on");
+    }
+    // The player and a container wear nothing they are given.
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "player.AddItemHealthPercent TestArmorA 1 0.7\nTestContainerRef.AddItemHealthPercent TestArmorA 1 0.7");
+    assert_eq!(num(&mut g, "player.GetEquipped TestArmorA"), 0.0);
+}
+
 #[test]
 fn scripted_equip_item_continues_after_power_armor_refusal() {
     let f = fixture();
@@ -521,4 +573,22 @@ fn get_armor_rating_counts_armour_condition_and_the_damage_resist_actor_value() 
     assert_eq!(num(&mut g, "player.GetArmorRating"), 8.0);
     // The combat AI's armour rating reads the same scaled sum, unrounded.
     assert!((g.armour_rating(FormId::PLAYER_REF) - 8.0).abs() < 1e-6);
+}
+
+#[test]
+fn equipped_reference_and_health_follow_the_worn_stack() {
+    let f = fixture();
+    let mut g = game(&f);
+    let slot = "SetFunctionValue (player.GetEquippedItemRef 2)";
+    assert_eq!(q(&mut g, slot), XVal::Ref(0));
+    q(&mut g, "player.AddItemHealthPercent TestArmorA 1 0.5\nplayer.EquipItem TestArmorA");
+    let XVal::Ref(id) = q(&mut g, slot) else { panic!("expected inventory reference") };
+    assert_eq!(g.temp_item(FormId(id)), Some((FormId::PLAYER_REF, FormId(ARMOR_A))));
+    assert_eq!(num(&mut g, "player.GetEquippedCurrentHealth 2"), 50.0);
+    assert_eq!(q(&mut g, "ref rInv\nlet rInv := player.GetEquippedItemRef 2\nSetFunctionValue (rInv.GetItemRefCurrentHealth 1)"), XVal::Num(0.5));
+    q(&mut g, "player.SetEquippedCurrentHealth 25 2");
+    assert_eq!(num(&mut g, "player.GetEquippedCurrentHealth 2"), 25.0);
+    q(&mut g, "player.UnequipItem TestArmorA");
+    assert_eq!(q(&mut g, slot), XVal::Ref(0));
+    assert_eq!(num(&mut g, "player.GetEquippedCurrentHealth 2"), 0.0);
 }

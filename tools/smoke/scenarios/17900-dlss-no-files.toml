@@ -8,7 +8,7 @@ name = "dlss-no-files"
 source = "#2198, docs/design/dlss-upscaling.md: DLSS asked for with a DLSS folder that holds none of its files: the loader says so, the status says DLSS is unavailable and why, Streamline is never initialised and the camera draws natively"
 note = "NVF_DLSS_DIR names the empty fixture folder (tools/smoke/fixtures/dlss-empty) and NVF_DLSS_PRELOAD=0 keeps a preload in the runner's environment out. On Windows the loader finds the four files missing (dlss/win.rs `start`); elsewhere DLSS is Windows only (dlss/mod.rs `start`), so each expectation takes either reason"
 areas = ["graphics"]
-paths = ["engine/nvforever/src/dlss/**", "crates/nvf-dlss-files/**", "engine/nvforever/src/upscaler*", "engine/nvforever/src/upscaler/**", "engine/nvforever/src/graphics.rs", "engine/nvforever/src/main.rs"]
+paths = ["engine/nvforever/src/dlss/**", "crates/nvf-dlss-files/**", "engine/nvforever/src/upscaler*", "engine/nvforever/src/upscaler/**", "engine/nvforever/src/graphics.rs", "engine/nvforever/src/main.rs", "engine/nvf-cli/src/**", "engine/nvforever/src/cli.rs"]
 env = { WGPU_BACKEND = "vulkan", NVF_DLSS_DIR = "{repo}/tools/smoke/fixtures/dlss-empty", NVF_DLSS_PRELOAD = "0", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SHOT_FLATNESS = "1", NVF_PLAY_TEST_SHOTS = "8:dlss-no-files.png" }
 args = ["--cell", "Goodsprings", "--play", "--hour", "12", "--size", "1280x720", "--upscaler", "dlss", "--upscaler-quality", "quality", "--no-voice", "--no-messages", "--no-lodgen"]
 run_seconds = 10

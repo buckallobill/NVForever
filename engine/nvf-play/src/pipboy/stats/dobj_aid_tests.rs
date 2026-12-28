@@ -71,15 +71,15 @@ fn dobj(slots: &[(usize, FormId)]) -> Vec<u8> {
 
 fn build_load_order(dobj_slots: Option<&[(usize, FormId)]>) -> (&'static [Plugin], &'static LoadOrder<'static>) {
     let alchs = [
-        alch(VANILLA_STIMPAK, "Stimpak", "Stimpak"),
-        alch(VANILLA_DRBAG, "NVDoctorBag", "Doctor's Bag"),
-        alch(VANILLA_RADAWAY, "RadAway", "RadAway"),
-        alch(VANILLA_RADX, "RadX", "Rad-X"),
-        alch(CUSTOM_STIMPAK, "CustomStimpak", "Custom Stimpak"),
+        alch(VANILLA_STIMPAK, "Stimpak", "Stimlet"),
+        alch(VANILLA_DRBAG, "NVDoctorBag", "Healer's Kit"),
+        alch(VANILLA_RADAWAY, "RadAway", "Raygone"),
+        alch(VANILLA_RADX, "RadX", "Ray-Z"),
+        alch(CUSTOM_STIMPAK, "CustomStimpak", "Custom Stimlet"),
         alch(CUSTOM_DRBAG, "CustomDoctorBag", "Custom Bag"),
-        alch(CUSTOM_RADAWAY, "CustomRadAway", "Custom RadAway"),
-        alch(CUSTOM_RADX, "CustomRadX", "Custom Rad-X"),
-        alch(ALT_RADAWAY, "AltRadAway", "Alt RadAway"),
+        alch(CUSTOM_RADAWAY, "CustomRadAway", "Custom Raygone"),
+        alch(CUSTOM_RADX, "CustomRadX", "Custom Ray-Z"),
+        alch(ALT_RADAWAY, "AltRadAway", "Alt Raygone"),
     ]
     .concat();
     let miscs = misc(MISC_ITEM, "CustomMisc", "Custom Misc");
@@ -170,7 +170,7 @@ fn press_key(app: &mut App, key: KeyCode) {
 fn redirected_dobj_radaway_only_custom_carried_displays_and_activates_custom() {
     let mut app = stats_app(Some(&[(3, CUSTOM_RADAWAY)]), 1, &[(CUSTOM_RADAWAY, 2)], false, None);
     let snap = app.world().resource::<Prepared>().snap.as_ref().unwrap();
-    assert_eq!(snap.hints.texts[model::RADAWAY], "(2) Custom RadAway");
+    assert_eq!(snap.hints.texts[model::RADAWAY], "(2) Custom Raygone");
     assert_eq!(snap.hints.counts[model::RADAWAY], 2);
     assert!(snap.hints.lit[model::RADAWAY]);
 
@@ -186,7 +186,7 @@ fn redirected_dobj_radaway_only_custom_carried_displays_and_activates_custom() {
 fn redirected_dobj_radaway_with_both_carried_consumes_custom_leaving_vanilla_untouched() {
     let mut app = stats_app(Some(&[(3, CUSTOM_RADAWAY)]), 1, &[(CUSTOM_RADAWAY, 2), (VANILLA_RADAWAY, 3)], false, None);
     let snap = app.world().resource::<Prepared>().snap.as_ref().unwrap();
-    assert_eq!(snap.hints.texts[model::RADAWAY], "(2) Custom RadAway");
+    assert_eq!(snap.hints.texts[model::RADAWAY], "(2) Custom Raygone");
     assert_eq!(snap.hints.counts[model::RADAWAY], 2);
 
     press_key(&mut app, KeyCode::KeyA);
@@ -203,7 +203,7 @@ fn empty_or_absent_dobj_falls_back_to_vanilla_edid() {
     for dobj_slots in [Some(&[][..]), None] {
         let mut app = stats_app(dobj_slots, 1, &[(VANILLA_RADAWAY, 2), (CUSTOM_RADAWAY, 4)], false, None);
         let snap = app.world().resource::<Prepared>().snap.as_ref().unwrap();
-        assert_eq!(snap.hints.texts[model::RADAWAY], "(2) RadAway");
+        assert_eq!(snap.hints.texts[model::RADAWAY], "(2) Raygone");
         assert_eq!(snap.hints.counts[model::RADAWAY], 2);
 
         press_key(&mut app, KeyCode::KeyA);
@@ -226,7 +226,7 @@ fn redirected_dobj_stimpak_and_doctors_bag_agree_between_display_and_activation(
         Some(2),
     );
     let snap = app.world().resource::<Prepared>().snap.as_ref().unwrap();
-    assert_eq!(snap.hints.texts[model::STIMPAK], "(2) Custom Stimpak");
+    assert_eq!(snap.hints.texts[model::STIMPAK], "(2) Custom Stimlet");
     assert_eq!(snap.hints.counts[model::STIMPAK], 2);
     assert!(snap.hints.lit[model::STIMPAK]);
     assert_eq!(snap.hints.texts[model::DOCTORS_BAG], "(2) Custom Bag");
@@ -250,7 +250,7 @@ fn redirected_dobj_stimpak_and_doctors_bag_agree_between_display_and_activation(
 fn redirected_dobj_radx_remains_unbuilt_for_activation() {
     let mut app = stats_app(Some(&[(2, CUSTOM_RADX)]), 1, &[(CUSTOM_RADX, 3)], false, None);
     let snap = app.world().resource::<Prepared>().snap.as_ref().unwrap();
-    assert_eq!(snap.hints.texts[3], "(3) Custom Rad-X");
+    assert_eq!(snap.hints.texts[3], "(3) Custom Ray-Z");
     assert_eq!(snap.hints.counts[3], 3);
     assert!(!snap.hints.lit[3]);
 
@@ -303,7 +303,7 @@ fn redirected_dobj_alch_not_carried_shows_zero_and_does_not_fall_back_to_vanilla
     let snap = app.world().resource::<Prepared>().snap.as_ref().unwrap();
     assert_eq!(snap.hints.counts[model::RADAWAY], 0);
     assert!(!snap.hints.lit[model::RADAWAY]);
-    assert_eq!(snap.hints.texts[model::RADAWAY], "Custom RadAway");
+    assert_eq!(snap.hints.texts[model::RADAWAY], "Custom Raygone");
 
     press_key(&mut app, KeyCode::KeyA);
     assert!(app.world_mut().resource_mut::<Messages<crate::ItemUsed>>().drain().next().is_none());
@@ -319,7 +319,7 @@ fn replacing_play_world_updates_both_display_and_activation_dobj_cache() {
         (pw.schema, pw.index)
     };
     let snap = app.world().resource::<Prepared>().snap.as_ref().unwrap();
-    assert_eq!(snap.hints.texts[model::RADAWAY], "(2) Custom RadAway");
+    assert_eq!(snap.hints.texts[model::RADAWAY], "(2) Custom Raygone");
     assert_eq!(snap.hints.counts[model::RADAWAY], 2);
     assert!(snap.hints.lit[model::RADAWAY]);
 
@@ -340,7 +340,7 @@ fn replacing_play_world_updates_both_display_and_activation_dobj_cache() {
     app.update();
 
     let snap = app.world().resource::<Prepared>().snap.as_ref().unwrap();
-    assert_eq!(snap.hints.texts[model::RADAWAY], "(3) Alt RadAway");
+    assert_eq!(snap.hints.texts[model::RADAWAY], "(3) Alt Raygone");
     assert_eq!(snap.hints.counts[model::RADAWAY], 3);
     assert!(snap.hints.lit[model::RADAWAY]);
 
@@ -364,7 +364,7 @@ fn replacing_play_world_updates_both_display_and_activation_dobj_cache() {
     app.world_mut().resource_mut::<PipBoy>().phase = super::super::Phase::Up;
     app.update();
     let snap = app.world().resource::<Prepared>().snap.as_ref().unwrap();
-    assert_eq!(snap.hints.texts[model::RADAWAY], "(1) Custom RadAway");
+    assert_eq!(snap.hints.texts[model::RADAWAY], "(1) Custom Raygone");
     assert_eq!(snap.hints.counts[model::RADAWAY], 1);
     assert!(snap.hints.lit[model::RADAWAY]);
 

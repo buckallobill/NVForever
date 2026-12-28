@@ -3736,19 +3736,19 @@ mod tests {
 
     #[test]
     fn help_matches_names_and_editor_ids_without_case_and_phrases_narrow() {
-        let rifle = Found { id: FormId(1), sig: *b"WEAP", edid: Some("WeapNVVarmintRifle".into()), name: Some("Varmint Rifle".into()) };
-        let ammo = Found { id: FormId(2), sig: *b"AMMO", edid: Some("Ammo556mm".into()), name: Some("5.56mm Round (Varmint)".into()) };
-        assert_eq!(query_terms("VARMINT"), ["varmint"]);
-        assert_eq!(query_terms("\"varmint rifle\""), ["varmint rifle"]);
-        assert!(matches(&rifle, &query_terms("varmint")) && matches(&ammo, &query_terms("Varmint")));
-        assert!(matches(&rifle, &query_terms("\"varmint rifle\"")));
-        assert!(!matches(&ammo, &query_terms("\"varmint rifle\"")));
+        let rifle = Found { id: FormId(1), sig: *b"WEAP", edid: Some("TestBurrowRifle".into()), name: Some("Burrow Rifle".into()) };
+        let ammo = Found { id: FormId(2), sig: *b"AMMO", edid: Some("TestBurrowAmmo".into()), name: Some("4.32mm Round (Burrow)".into()) };
+        assert_eq!(query_terms("BURROW"), ["burrow"]);
+        assert_eq!(query_terms("\"burrow rifle\""), ["burrow rifle"]);
+        assert!(matches(&rifle, &query_terms("burrow")) && matches(&ammo, &query_terms("Burrow")));
+        assert!(matches(&rifle, &query_terms("\"burrow rifle\"")));
+        assert!(!matches(&ammo, &query_terms("\"burrow rifle\"")));
         // By Editor ID: the phrase without its spaces.
         let by_edid = Found { name: None, ..rifle.clone() };
-        assert!(matches(&by_edid, &query_terms("\"Varmint Rifle\"")));
+        assert!(matches(&by_edid, &query_terms("\"Burrow Rifle\"")));
         // Several words: all must be there, in any order.
-        assert!(matches(&ammo, &query_terms("round varmint")));
-        assert!(!matches(&rifle, &query_terms("round varmint")));
+        assert!(matches(&ammo, &query_terms("round burrow")));
+        assert!(!matches(&rifle, &query_terms("round burrow")));
     }
 
     #[test]

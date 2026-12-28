@@ -3,7 +3,7 @@ name = "exit-race-aid"
 source = "#5282 part 3: a thread still calling the GPU driver while the process exits must not crash it (#1825, #4997); the test aid stands in for any such thread on every launch (engine/nvforever/src/gpu_poll.rs start_exit_race)"
 note = "Linux with NVIDIA's driver only (requires NVF_SMOKE_NVIDIA): there exit() runs the driver's teardown under the aid's thread, which is the known failure; elsewhere a pass would say nothing. The aid does not reproduce the races in the App's own drop (#5282, crashes 1 and 2). Baseline 2026-12-01 (RTX 4060, 615.78.08): 9 of 10 launches crashed (SIGSEGV 0xa0 at libnvidia-glcore+0x98bcfd), so one pass is chance: drop the marks only after 10 passes in a row."
 areas = ["crash"]
-paths = ["engine/nvforever/src/gpu_poll.rs", "engine/nvforever/src/main.rs", "engine/nvforever/src/bin/nvforever.rs", "engine/nvforever/src/crash.rs", "engine/nvforever/src/handoff.rs", "engine/nvforever/src/exit_wait.rs"]
+paths = ["engine/nvforever/src/gpu_poll.rs", "engine/nvforever/src/main.rs", "engine/nvf-cli/src/**", "engine/nvforever/src/cli.rs", "engine/nvforever/src/bin/nvforever.rs", "engine/nvforever/src/crash.rs", "engine/nvforever/src/handoff.rs", "engine/nvforever/src/exit_wait.rs"]
 platforms = ["linux"]
 requires = ["NVF_SMOKE_NVIDIA"]
 env = { NVFOREVER_HOME = "exit-race-aid-home", NVF_PLAY_TEST_EXIT_RACE = "1" }

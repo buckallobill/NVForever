@@ -49,6 +49,9 @@ Source: crates.io `bevy_winit` 0.20.1, archive SHA-256
 
 ## gilrs 0.11.2 (Apache-2.0 OR MIT, gilrs authors)
 
+The published crate carries no licence files; `LICENSE-APACHE` and `LICENSE-MIT` here are
+the gilrs repository's own, at the commit the crate was published from (07e286e2).
+
 Gamepad input under bevy_gilrs. One change (#3097), marked `NVForever patch` in
 `src/gamepad.rs` `Gilrs::next_event_priv`: a raw event for a pad id gilrs holds no data
 for (anything but the `Connected` that adds the next pad) is dropped, with one warning
@@ -868,7 +871,11 @@ marked `NVForever sun visibility`, for nvforever's `sun_visibility.rs`:
   sets `DirectionalLightFlags::NVF_PRIMARY_KEY` (bit 5; `mesh_view_types.wesl`
   `DIRECTIONAL_LIGHT_FLAGS_NVF_PRIMARY_KEY_BIT`) for the scene's primary key directional
   light (outdoor sun/moon or interior key light, never `ArmsShade` or auxiliary lights), so
-  screen-space contact shadows do not assume directional light index 0.
+  screen-space contact shadows do not assume directional light index 0. The companion
+  component `NvfArmsShade` (#5883) sets `DirectionalLightFlags::NVF_ARMS_SHADE` (bit 7;
+  `mesh_view_types.wesl` `DIRECTIONAL_LIGHT_FLAGS_NVF_ARMS_SHADE_BIT`) for the
+  `player_body::ArmsShade` light; `pbr_functions.wesl` skips that light before its shadow
+  fetch and lighting unless the material defines `SHADE_LIGHT`.
 - `src/render/mesh_view_bindings.rs`: the render-world view component
   `NvfSunVisibilityBindings` (a uniform buffer, a filterable float 2D texture for the
   clouds, an unfilterable float 2D texture for the terrain shadow-height map and a
@@ -1728,6 +1735,15 @@ envelope (`build_active_ortho_envelope`) when they support it.
 
 ## bevy_render 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
+[design] DX12 shader compiler (#10259), marked `NVForever patch (#10259)` in
+`src/settings.rs`: `WgpuSettings::default` takes `dxcompiler.dll` from the folder of the
+running exe (`std::env::current_exe`) and gives wgpu its full path, through the public
+`dx12_compiler_choice` and `dxc_beside`. Upstream looked for the file in the working
+folder, which is whatever folder the program starting the game chose, and passed wgpu the
+bare name. `WGPU_DX12_COMPILER` still comes first and the `statically-linked-dxc` feature
+second, as upstream; without the file it is FXC, as upstream. Tested in nvforever's
+`backend_note.rs` (this crate is no workspace member, so its own tests do not run).
+
 [design] Preserve the fourth global uniform word across Bevy upgrades.
 In `src/globals.rs`, `extract_time` copies the optional `SurfaceWeather` resource
 into the render world each frame. `GlobalsUniform::surface_weather` carries
@@ -1933,6 +1949,10 @@ driver checks `contains_resource`), so without it no timestamp is written, resol
 back. `nvforever/src/perf_overlay/split.rs` takes it out while the performance overlay's
 frame split, the only reader that added the render diagnostics, is not shown. With the
 recorder there (every run that does not take it out) the systems do what upstream does.
+
+`NVForever pass name` (`diagnostic/mod.rs`): `PassSpanGuard::end` drops the name before
+forgetting the guard. Otherwise each fullscreen material pass leaks its owned label even
+without a recorder. Remove this change when Bevy releases owned names on span completion.
 
 `NVForever recorded instant` (`diagnostic/internal.rs`, `diagnostic/mod.rs`): each frame's
 `FrameData` notes when it began recording, `RenderDiagnostics` carries that instant, and
@@ -2716,7 +2736,7 @@ rationale, and test notes are in `vendor/rapier3d/README.nvforever.md`.
 ## opus-rs 0.1.42+91f7e865 (BSD-3-Clause, restsend/opus-rs)
 
 Pure-Rust `#![forbid(unsafe_code)]` Opus audio codec used by co-op proximity voice chat
-(`engine/nvf-play/src/coop_voice/codec.rs`, #9995). Replaces `unsafe-libopus` 0.2.0
+(`engine/nvf-coop-voice/src/codec.rs`, #9995). Replaces `unsafe-libopus` 0.2.0
 (c2rust-transpiled libopus 1.3.1) so peer-supplied voice packets are decoded entirely in
 safe Rust without introducing a C toolchain or system library.
 
@@ -2724,7 +2744,7 @@ Vendored from `https://github.com/restsend/opus-rs` at commit
 `91f7e8651f6a758b8a2e892b8641b6b2f53a220c` (post-PR #119, which added
 `#![forbid(unsafe_code)]` and bit-for-bit parity fixes against libopus `f1afc4222a`;
 crates.io `0.1.42` predates PR #119 and `deny.toml` disallows git dependencies).
-`engine/Cargo.toml` excludes `vendor/opus-rs` and `engine/nvf-play/Cargo.toml` depends
+`engine/Cargo.toml` excludes `vendor/opus-rs` and `engine/nvf-coop-voice/Cargo.toml` depends
 on it by path (`opus-rs = { path = "../vendor/opus-rs" }`), matching the `wgpu-ffx`
 convention.
 
@@ -2735,5 +2755,5 @@ convention.
   `opusic-sys`) and `[[bench]]` (`benches/opus_bench.rs`), and the repository's non-library
   directories (`benches/`, `capi/`, `dnn-weights/`, `examples/`, `fixtures/`, `fuzz/`,
   `scripts/`, `tests/`) are omitted. Default features (`std`, `heap`) do not enable `dnn`.
-- Drop this vendor directory and switch `engine/nvf-play/Cargo.toml` to a crates.io
+- Drop this vendor directory and switch `engine/nvf-coop-voice/Cargo.toml` to a crates.io
   version once `restsend/opus-rs` publishes a post-`91f7e865` release (`0.1.43+`).

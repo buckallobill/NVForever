@@ -42,6 +42,13 @@
 //!   frames enters it on the next frame and leaves it on the one after
 //!   ([`fnv_phys::trap_zones`]); one that was lying there before does not enter [design,
 //!   #10030].
+//!   A placed volume is entered by an object that one of its trigger blocks names (`Begin
+//!   OnTriggerEnter <reference>`), when a moving body of it overlaps the volume
+//!   ([`Named`], #10116) [observed: `fnvtool script decompile`, Fallout3.esm: the trigger
+//!   under the chandelier in Tranquility Lane has such a block for the chandelier;
+//!   hypothesis: that a held object does not count until it is let go]. Objects no block
+//!   names are not looked at [engineering choice: the cost], so a block without a
+//!   parameter, or one naming a form list, does not run for them.
 //! - **How**: the actor's collision capsule against the volume ([`Capsule`],
 //!   [`crate::script_events::TriggerShape::touches`]) [documented: a collision check of
 //!   the object against the volume, T2; hypothesis: the capsule sizes, the player's
@@ -56,11 +63,24 @@
 //!   without a Leave; an actor that is disabled, dies or leaves the loaded cells leaves
 //!   its triggers with one [hypothesis]. A trigger whose cell unloads is left without a
 //!   Leave by the actors still in it (they stay inside, the cell only went out of reach),
-//!   but **the player** leaves it with one: the cell unloads because the player went
-//!   away (fast travel, a door, a script's MoveTo) [design, #2449: the Boomers'
-//!   NellisArtilleryScript counts the actors in its field in and out, and a player who
-//!   fast-travelled out of the field stayed counted, so the barrage never stopped after
-//!   the Boomers took the player in; [`leave_reported`]].
+//!   **the player included**: the player who went away (a door, fast travel, a script's
+//!   MoveTo) is kept inside while away and settled on coming back ([`Triggers::away`],
+//!   "The player away" below, #10248). Another player's actor in co-op still leaves with
+//!   a Leave as its cell unloads behind it [design, #2449, not measured; [`settle`]].
+//! - **The player away** (#10248) [observed: p129a_leave_of_a_box_in_another_cell_10248,
+//!   2026-12-27, two ordinary boxes of FalloutNV.esm, the player moved by `coc` and
+//!   MoveTo]: while the player is in another cell, the trigger runs nothing for them.
+//!   On the first frame its cell is loaded again, one back outside the volume leaves it
+//!   then, with its OnTriggerLeave; one back inside it gets neither a Leave nor a new
+//!   Enter, and is inside as before. A second place in between, and a save made while
+//!   away, keep it so (the away pair is saved). Until #10248 the player left with a Leave
+//!   as the cell unloaded [design, #2449]: going from the Temple of the Union's yard into
+//!   a house turned the Temple hostile in TTW, whose MS06TempleBorderScript treats the
+//!   player's leaving its box as leaving the yard. A trigger whose cell was purged from
+//!   memory meanwhile is settled the same way [hypothesis: not measured]. Touching only a
+//!   side with the body counts as entering, stepping back as one leave [observed:
+//!   p129b_touching_the_edge_of_a_box_10248: the enter came with the player's centre 28
+//!   units from the side, the leave at 32], which the capsule test already does.
 //! - **Co-op**: another player's actor (`Game::coop_actors`) that is dead or disabled because
 //!   that player is down, out of touch or loading stays in the triggers it was in
 //!   ([`kept_by_stand_ins`]); one whose player left the game leaves them.
@@ -123,9 +143,9 @@ pub struct Triggers {
     actors_by_cell: HashMap<FormId, Vec<FormId>>,
     /// (trigger, actor) pairs touching after the last frame.
     pub inside: BTreeSet<(FormId, FormId)>,
-    /// (trigger, actor) pairs that were inside when the trigger's cell unloaded, the
-    /// player's left out: still inside as far as the scripts know, judged again when the
-    /// cell loads (module notes, "Away").
+    /// (trigger, actor) pairs that were inside when the trigger's cell unloaded: still
+    /// inside as far as the scripts know, judged again when the cell loads (module notes,
+    /// "Away" and "The player away"). Another player's actor in co-op is not kept.
     pub away: BTreeSet<(FormId, FormId)>,
     /// A save from before the away pairs were kept was loaded: once the first frame's
     /// triggers have run, actors a lost Leave left undressed are dressed
@@ -153,12 +173,28 @@ pub struct Triggers {
     from_model: std::collections::HashSet<FormId>,
     /// The loose objects that were on a trap before the player came ([`objects_on_traps`]).
     lying: Lying,
+    /// The placed volumes whose blocks name objects ([`Named`]).
+    named: Named,
     /// Number of `XPRM` decodes performed for `projectile_zones` (test aid).
     #[cfg(test)]
     projectile_zone_decodes: u64,
     /// OnTriggerLeave runs so far (test aid, the counterpart of [`Triggers::entered`]).
     #[cfg(test)]
     left: u64,
+    /// Buffers reused by [`update`] each frame (taken out of this struct while it runs).
+    scratch: TriggerScratch,
+}
+
+/// Buffers [`update`] fills each frame, kept between frames so the trigger search does
+/// not allocate its candidate, shape and actor lists again.
+#[derive(Default)]
+struct TriggerScratch {
+    candidates: Vec<FormId>,
+    hit_candidates: Vec<FormId>,
+    shapes: Vec<(FormId, TriggerShape)>,
+    ids: BTreeSet<FormId>,
+    here: Vec<FormId>,
+    who: Vec<(FormId, Capsule)>,
 }
 
 /// Cached Projectile Zone (`XTRI 23`) lookup state for a scripted non-actor reference (#3662).
@@ -333,29 +369,32 @@ pub fn model_shapes(objects: &[fnv_collide::CollisionObject], pos: [f32; 3], rot
         .collect()
 }
 
-/// The actors that can fire triggers now, with their capsules: the player (its physics
-/// capsule, `player`) and the present, living NPCs and creatures of the loaded cells.
-fn actors(rt: &mut Runtime, phys: &PhysState, player: Capsule) -> Vec<(FormId, Capsule)> {
+/// Fill `scratch.who` with the actors that can fire triggers now and their capsules: the
+/// player (its physics capsule, `player`) and the present, living NPCs and creatures of
+/// the loaded cells, then the other players' actors of a co-op host
+/// ([`coop_players_into`]).
+fn actors_into(rt: &mut Runtime, phys: &PhysState, player: Capsule, scratch: &mut TriggerScratch) {
+    scratch.who.clear();
+    scratch.ids.clear();
+    scratch.here.clear();
     let placed = rt.game.world.placed;
-    let mut ids: BTreeSet<FormId> = BTreeSet::new();
     for c in &rt.game.loaded_cells {
         let list = rt.triggers.actors_by_cell.entry(*c).or_insert_with(|| {
             placed.by_cell.get(c).map_or_else(Vec::new, |v| v.iter().copied().filter(|r| placed.get(*r).is_some_and(|p| is_actor(&p.sig))).collect())
         });
-        ids.extend(list.iter().copied());
+        scratch.ids.extend(list.iter().copied());
     }
     let g = &rt.game;
     // Actors standing in these cells now who were placed elsewhere: walked in, or moved in
     // by a script, whether or not they have a script of their own (`Game::moved` lists only
     // those that do: #9861).
-    let mut here = Vec::new();
     for &c in &g.loaded_cells {
-        g.world.changed_in_cell(c, &mut here);
+        g.world.changed_in_cell(c, &mut scratch.here);
     }
-    ids.extend(here.into_iter().filter(|r| placed.get(*r).is_some_and(|p| is_actor(&p.sig))));
+    scratch.ids.extend(scratch.here.iter().copied().filter(|r| placed.get(*r).is_some_and(|p| is_actor(&p.sig))));
     let npc = CharacterParams::default();
-    let mut out = vec![(FormId::PLAYER_REF, player)];
-    for r in ids {
+    scratch.who.push((FormId::PLAYER_REF, player));
+    for &r in &scratch.ids {
         if !g.present(r) || g.extra.get(&r).is_some_and(|e| e.dead) || !g.cell_of(r).is_some_and(|c| g.loaded_cells.contains(&c)) {
             continue;
         }
@@ -364,10 +403,9 @@ fn actors(rt: &mut Runtime, phys: &PhysState, player: Capsule) -> Vec<(FormId, C
         // position. Sized by its scale now, SetScale's included (#1091).
         let feet = phys.npcs.get(&r.0).map(|b| b.ch.feet).unwrap_or_else(|| g.world.peek(r).map_or(p.pos, |s| s.pos));
         let k = (fnv_game::functions::scale_of(g, r) as f32).max(0.0);
-        out.push((r, Capsule { feet, radius: npc.radius * k, height: npc.height * k }));
+        scratch.who.push((r, Capsule { feet, radius: npc.radius * k, height: npc.height * k }));
     }
-    out.extend(coop_players(rt));
-    out
+    coop_players_into(rt, &mut scratch.who);
 }
 
 /// Whether another player's actor can walk into a trigger now: present, living and in the
@@ -398,21 +436,19 @@ fn kept_by_stand_ins(g: &fnv_game::Game, before: &BTreeSet<(FormId, FormId)>) ->
     before.iter().copied().filter(|&(t, a)| g.is_coop_actor(a) && !stand_in_counts(g, a) && g.present(t) && same_space(g, t, a)).collect()
 }
 
-/// The other players' actors of a co-op host's world with their capsules, those that count
-/// ([`stand_in_counts`]). They set off only the triggers `fnv_game::Game::trigger_admits`
-/// lets them.
-fn coop_players(rt: &Runtime) -> Vec<(FormId, Capsule)> {
+/// Push the other players' actors of a co-op host's world with their capsules, those that
+/// count ([`stand_in_counts`]). They set off only the triggers
+/// `fnv_game::Game::trigger_admits` lets them.
+fn coop_players_into(rt: &Runtime, out: &mut Vec<(FormId, Capsule)>) {
     let g = &rt.game;
     let npc = CharacterParams::default();
-    g.coop_actors
-        .keys()
-        .copied()
-        .filter(|&r| stand_in_counts(g, r))
-        .filter_map(|r| {
-            let feet = g.world.peek(r)?.pos;
-            Some((r, Capsule { feet, radius: npc.radius, height: npc.height }))
-        })
-        .collect()
+    for &r in g.coop_actors.keys() {
+        if !stand_in_counts(g, r) {
+            continue;
+        }
+        let Some(p) = g.world.peek(r) else { continue };
+        out.push((r, Capsule { feet: p.pos, radius: npc.radius, height: npc.height }));
+    }
 }
 
 /// Decode a reference's Projectile Zone primitive (`XPRM` with `XTRI == PROJECTILE_ZONE`
@@ -490,7 +526,102 @@ pub fn crossed_projectile_zones(vols: &[(FormId, TriggerShape)], from: [f32; 3],
 /// collision layer 10 sets off none ([`fnv_phys::trap_zones::layer_sets_off_traps`]). One already lying in a volume
 /// when the trap or the object came into the world is not, until it has been out of it
 /// ([`Lying`]).
+///
+/// With them come the objects in the placed volumes whose blocks name them ([`Named`]). A
+/// volume is one or the other, so no object enters one twice.
 pub fn objects_on_traps(t: &mut Triggers, game: &fnv_game::Game, phys: &mut PhysState) -> Vec<(FormId, FormId)> {
+    let mut on = on_plates(t, game, phys);
+    on.extend(in_named(t, game, phys));
+    on
+}
+
+/// The placed volumes whose OnTriggerEnter, OnTrigger or OnTriggerLeave blocks name
+/// objects, and what was seen of those objects (#10116). Only these volumes and objects
+/// are tested, so a cell without one costs nothing.
+#[derive(Default)]
+struct Named {
+    /// Per trigger, the placed references its blocks name, actors left out.
+    names: HashMap<FormId, Vec<FormId>>,
+    /// The named objects that had collision on the last frame.
+    seen: BTreeSet<FormId>,
+    /// Those that came into the world inside a volume: they do not enter it, as on a
+    /// trap's plate [design, #10030]. So one in a volume whose cell unloads leaves it
+    /// without a Leave and does not enter again when the cell is back: the chandelier's
+    /// block kills by script, and would do it once more [design].
+    lying: Lying,
+}
+
+/// The placed references, actors left out, that the trigger blocks of script `u` name.
+fn named_objects(g: &fnv_game::Game, u: &fnv_game::data::Compiled) -> Vec<FormId> {
+    let mut out: Vec<FormId> = u
+        .program
+        .blocks
+        .iter()
+        .filter(|b| TRIGGER_BLOCKS.contains(&b.event))
+        .filter_map(|b| match b.params.as_ref()?.first()? {
+            fnv_script::ir::Arg::Ref(i) => match u.unit.slot(*i)? {
+                fnv_script::unit::RefSlot::Form(f) => Some(FormId(f)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .filter(|&r| r != FormId::PLAYER_REF && g.world.placed.get(r).is_some_and(|p| !is_actor(&p.sig)))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The (trigger, object) pairs of [`Named`]: a moving body of the object overlaps the
+/// volume. An object held where it was placed has none until it is let go, and enters a
+/// volume it hangs in then; one let go again after it had fallen
+/// ([`PhysState::let_go_again`]) does not.
+fn in_named(t: &mut Triggers, game: &fnv_game::Game, phys: &mut PhysState) -> Vec<(FormId, FormId)> {
+    if t.guest || t.named.names.is_empty() {
+        return Vec::new();
+    }
+    let (mut watched, mut there, mut on) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let filter = fnv_phys::world::Filter { no_actors: true, only_dynamic: true, ..Default::default() };
+    for (&trap, names) in &t.named.names {
+        if !game.present(trap) || !trigger_cell_loaded(game, trap) {
+            continue;
+        }
+        watched.insert(trap);
+        let near: Vec<FormId> = names.iter().copied().filter(|&o| game.present(o) && phys.world.ref_has_body(o.0)).collect();
+        if near.is_empty() {
+            continue;
+        }
+        there.extend(near.iter().copied());
+        let Some((_, _, shapes)) = t.shapes.get(&trap) else { continue };
+        let q = phys.world.queries();
+        for s in shapes {
+            let (shape, at) = solid(s);
+            for o in q.overlap(&shape, &at, &filter).unwrap_or_default() {
+                if let fnv_phys::world::Owner::Ref { form_id, .. } = o {
+                    if near.contains(&FormId(form_id)) {
+                        on.insert((trap, FormId(form_id)));
+                    }
+                }
+            }
+        }
+    }
+    let seen = std::mem::replace(&mut t.named.seen, there);
+    let again = &phys.let_go_again;
+    t.named.lying.entering(&watched, &t.inside, on, BTreeSet::new(), |o| !seen.contains(&o) || again.contains(&o.0))
+}
+
+/// A trigger volume as a shape and its place, for the physics queries.
+fn solid(s: &TriggerShape) -> (fnv_collide::Shape, fnv_collide::Iso) {
+    let k = s.scale_or_one();
+    let shape = match s.kind {
+        TriggerKind::Box { half_extents: h } => fnv_collide::Shape::Box { half_extents: h.map(|v| v * k) },
+        TriggerKind::Sphere { radius } => fnv_collide::Shape::Sphere { radius: radius * k },
+    };
+    (shape, fnv_collide::Iso { translation: s.pos, rotation: s.rot })
+}
+
+/// The loose objects on the traps' plates ([`objects_on_traps`]).
+fn on_plates(t: &mut Triggers, game: &fnv_game::Game, phys: &mut PhysState) -> Vec<(FormId, FormId)> {
     let traps: Vec<(FormId, TriggerShape)> = if t.guest {
         Vec::new()
     } else {
@@ -503,12 +634,8 @@ pub fn objects_on_traps(t: &mut Triggers, game: &fnv_game::Game, phys: &mut Phys
     let mut zones: Vec<(u32, fnv_collide::Shape, fnv_collide::Iso)> = traps
         .into_iter()
         .map(|(trap, s)| {
-            let k = s.scale_or_one();
-            let shape = match s.kind {
-                TriggerKind::Box { half_extents: h } => fnv_collide::Shape::Box { half_extents: h.map(|v| v * k) },
-                TriggerKind::Sphere { radius } => fnv_collide::Shape::Sphere { radius: radius * k },
-            };
-            (trap.0, shape, fnv_collide::Iso { translation: s.pos, rotation: s.rot })
+            let (shape, at) = solid(&s);
+            (trap.0, shape, at)
         })
         .collect();
     // In one order from frame to frame, so the same volumes read as the same.
@@ -584,28 +711,30 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, assets: Opti
     rt.game.player.live_capsule = player.map(|c| [c.radius, c.height]);
     let guest = rt.triggers.held_for_guest(rt.game.coop_guest, joining);
     let data = rt.game.data;
-    let mut candidates: Vec<FormId> = Vec::new();
-    let mut hit_candidates: Vec<FormId> = Vec::new();
+    let mut scratch = std::mem::take(&mut rt.triggers.scratch);
+    scratch.candidates.clear();
+    scratch.hit_candidates.clear();
+    scratch.shapes.clear();
+    scratch.who.clear();
     for c in &rt.game.loaded_cells {
         for &r in data.scripted_by_cell.get(c).map_or(&[][..], |v| v.as_slice()) {
             let Some(placed) = rt.game.world.placed.get(r) else { continue };
             let Some(script) = data.script_of_base(placed.base) else { continue };
             let has = *rt.triggers.has_blocks.entry(script).or_insert_with(|| data.script(script).is_some_and(|u| TRIGGER_BLOCKS.iter().any(|&b| u.has_block(b))));
             if has {
-                candidates.push(r);
+                scratch.candidates.push(r);
             }
             // Only non-actor references (`REFR`) can carry `XPRM` primitives; skip
             // `ACHR`/`ACRE` up front so moving scripted actors are never probed (#3662).
             if !is_actor(&placed.sig) {
                 let has_hit = *rt.triggers.has_hit_blocks.entry(script).or_insert_with(|| data.script(script).is_some_and(|u| HIT_BLOCKS.iter().any(|&b| u.has_block(b))));
                 if has_hit {
-                    hit_candidates.push(r);
+                    scratch.hit_candidates.push(r);
                 }
             }
         }
     }
-    let mut shapes = Vec::new();
-    for r in candidates {
+    for &r in &scratch.candidates {
         if !rt.game.present(r) {
             continue;
         }
@@ -634,6 +763,12 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, assets: Opti
                 Lookup::Shapes(s) => {
                     rt.triggers.from_model.remove(&r);
                     rt.triggers.shapes.insert(r, (pose, prim, s));
+                    let script = rt.game.world.placed.get(r).and_then(|p| data.script_of_base(p.base)).and_then(|s| data.script(s));
+                    let names = script.map_or_else(Vec::new, |u| named_objects(&rt.game, u));
+                    if !names.is_empty() {
+                        bevy::log::info!("script: trigger {} waits for {} object(s) its blocks name", rt.game.data.name(r), names.len());
+                        rt.triggers.named.names.insert(r, names);
+                    }
                     if guest {
                         continue;
                     }
@@ -661,10 +796,10 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, assets: Opti
                 }
             }
         }
-        shapes.extend(rt.triggers.shapes[&r].2.iter().map(|s| (r, *s)));
+        scratch.shapes.extend(rt.triggers.shapes[&r].2.iter().map(|s| (r, *s)));
     }
     rt.triggers.prune_unloaded_projectile_zones(&rt.game);
-    for r in hit_candidates {
+    for &r in &scratch.hit_candidates {
         if !rt.game.present(r) {
             continue;
         }
@@ -696,26 +831,36 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, assets: Opti
             }
         }
     }
-    let Some(player) = player else { return };
+    let Some(player) = player else {
+        rt.triggers.scratch = scratch;
+        return;
+    };
     let mut now = BTreeSet::new();
-    if !shapes.is_empty() {
+    if !scratch.shapes.is_empty() {
         // A co-op guest's game: only its own player, in the traps' volumes (above).
-        let who = if guest { vec![(FormId::PLAYER_REF, player)] } else { actors(rt, phys, player) };
-        for (a, cap) in who {
-            for (t, s) in &shapes {
-                if s.touches(&cap) && rt.game.trigger_admits(*t, a, rt.triggers.from_model.contains(t)) && (!rt.game.is_coop_actor(a) || same_space(&rt.game, *t, a)) {
-                    now.insert((*t, a));
+        if guest {
+            scratch.who.push((FormId::PLAYER_REF, player));
+        } else {
+            actors_into(rt, phys, player, &mut scratch);
+        }
+        for &(a, cap) in &scratch.who {
+            for &(t, s) in &scratch.shapes {
+                if s.touches(&cap) && rt.game.trigger_admits(t, a, rt.triggers.from_model.contains(&t)) && (!rt.game.is_coop_actor(a) || same_space(&rt.game, t, a)) {
+                    now.insert((t, a));
                 }
             }
         }
-        // Loose objects on the traps' plates ([`objects_on_traps`]).
+        // Loose objects on the traps' plates, and those that placed volumes' blocks name
+        // ([`objects_on_traps`]).
         if !guest {
-            now.extend(objects.iter().copied().filter(|(t, o)| rt.triggers.from_model.contains(t) && rt.game.present(*o)));
+            now.extend(objects.iter().copied().filter(|(t, o)| (rt.triggers.from_model.contains(t) || rt.triggers.named.names.contains_key(t)) && rt.game.present(*o)));
         }
     }
-    // The pairs kept while their trigger's cell was out of reach: those whose cell is
+    // The pairs kept while their trigger's cell was out of reach: an NPC's whose cell is
     // loaded again come back now (below: a Leave, then an Enter for one still touching);
-    // the rest still count as inside, so their trigger's cell staying away keeps them.
+    // the player's stay in `before` and are judged as any pair inside (a Leave if not
+    // touching, nothing if touching, #10248); the rest still count as inside, so their
+    // trigger's cell staying away keeps them.
     let back = returning(&mut rt.triggers.away, |t| trigger_cell_loaded(&rt.game, t));
     let mut before: BTreeSet<(FormId, FormId)> = rt.triggers.inside.union(&rt.triggers.away).copied().collect();
     // [design] Losing permission is not a physical exit. Neither a held
@@ -801,9 +946,20 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, assets: Opti
     for &(t, a) in &ch.left {
         let loaded = trigger_cell_loaded(g, t);
         let present = g.present(t);
-        // Another player goes away as the host's own does (`as_player`): it leaves with a
-        // Leave though the cell unloads behind it.
+        // Another player's actor goes away as the host's own did before #10248
+        // (`as_player`): it leaves with a Leave though the cell unloads behind it.
         let side = g.as_player(a);
+        let end = settle(a, side, present, loaded);
+        // The player went where the trigger's cell is not loaded: kept inside, settled on
+        // coming back (module notes, "The player away", #10248). Before the players'
+        // rules below: it has not left, so it takes no other player's Leave.
+        if a == FormId::PLAYER_REF && end == Gone::KeepAway {
+            if !rt.triggers.away.contains(&(t, a)) {
+                bevy::log::info!("script: player kept inside trigger {} while its cell is not loaded", g.data.name(t));
+            }
+            away.insert((t, a));
+            continue;
+        }
         // One that left the game inside a trigger the players set off as one side leaves
         // it as the player: its actor is no player's any more.
         let gone = rt.triggers.stand_ins.contains(&a) && !g.is_coop_actor(a) && g.coop_shared_triggers().contains(&t);
@@ -826,14 +982,17 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, assets: Opti
             }
             continue;
         }
-        if leave_reported(side, present, loaded) {
+        if end == Gone::Leave {
             #[cfg(test)]
             {
                 rt.triggers.left += 1;
             }
             bevy::log::info!("script: {} left trigger {}", who(g, a), g.data.name(t));
             g.ref_event(t, event::ON_TRIGGER_LEAVE, Some(Value::Ref(a.0)), Some(a));
-        } else if kept_away(side, present, loaded) {
+        } else if rt.triggers.named.names.get(&t).is_some_and(|n| n.contains(&a)) {
+            // An object is not kept: back with the cell it would enter a second time.
+            continue;
+        } else if end == Gone::KeepAway {
             if !rt.triggers.away.contains(&(t, a)) {
                 bevy::log::info!("script: {} kept inside trigger {} while its cell is not loaded", who(g, a), g.data.name(t));
             }
@@ -853,6 +1012,7 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, assets: Opti
             );
         }
     }
+    rt.triggers.scratch = scratch;
 }
 
 /// The (trigger, actor) pairs inside, kept with the save (module notes, #7353).
@@ -950,29 +1110,45 @@ fn trigger_cell_loaded(g: &fnv_game::Game, t: FormId) -> bool {
     g.cell_of(t).is_some_and(|c| g.loaded_cells.contains(&c))
 }
 
-/// Takes out of `away` the pairs whose trigger's cell `loaded` says is back, and returns
-/// them: each is left with an OnTriggerLeave and, if still touching, entered again on
-/// this frame (module notes, "Away"); the pairs still away stay kept.
+/// Takes out of `away` the pairs of NPCs whose trigger's cell `loaded` says is back, and
+/// returns them: each is left with an OnTriggerLeave and, if still touching, entered
+/// again on this frame (module notes, "Away"); the pairs still away stay kept. The
+/// player's pairs stay too: they count as inside on this frame, so one touching the
+/// volume again gets neither a Leave nor an Enter, and one that is not leaves it with
+/// its Leave (module notes, "The player away", #10248).
 fn returning(away: &mut BTreeSet<(FormId, FormId)>, loaded: impl Fn(FormId) -> bool) -> Vec<(FormId, FormId)> {
-    let back: Vec<_> = away.iter().copied().filter(|&(t, _)| loaded(t)).collect();
+    let back: Vec<_> = away.iter().copied().filter(|&(t, a)| a != FormId::PLAYER_REF && loaded(t)).collect();
     for p in &back {
         away.remove(p);
     }
     back
 }
 
-/// Whether `actor` leaving trigger `t` runs its OnTriggerLeave (module notes): not when
-/// the trigger was disabled or deleted (`present` false); when the trigger's cell is no
-/// longer loaded, only for the player, who is the one that went away (#2449).
-fn leave_reported(actor: FormId, present: bool, loaded: bool) -> bool {
-    present && (loaded || actor == FormId::PLAYER_REF)
+/// How a pair that no longer touches its trigger ends this frame ([`settle`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gone {
+    /// It leaves, with the trigger's OnTriggerLeave.
+    Leave,
+    /// It is kept as inside while the trigger's cell is not loaded ([`Triggers::away`]).
+    KeepAway,
+    /// It is forgotten without a Leave: the trigger was disabled or deleted.
+    Drop,
 }
 
-/// Whether `actor`, no longer touching trigger `t`, is kept as inside it
-/// ([`Triggers::away`]): the trigger is still there but its cell is not loaded, and the
-/// actor is not the player (who left it with a Leave, [`leave_reported`]).
-fn kept_away(actor: FormId, present: bool, loaded: bool) -> bool {
-    present && !loaded && actor != FormId::PLAYER_REF
+/// How `actor` (`side`: `Game::as_player`'s answer for it), no longer touching a trigger
+/// that is `present` and whose cell is `loaded` or not, ends (module notes): without a
+/// Leave when the trigger was disabled or deleted; with one when its cell is loaded; kept
+/// as inside when it is not, the player included (#10248), except another player's actor
+/// in co-op, which goes away as the player did before #10248 and leaves (#2449) [design:
+/// the other players were not measured].
+fn settle(actor: FormId, side: FormId, present: bool, loaded: bool) -> Gone {
+    if !present {
+        Gone::Drop
+    } else if loaded || (side == FormId::PLAYER_REF && actor != FormId::PLAYER_REF) {
+        Gone::Leave
+    } else {
+        Gone::KeepAway
+    }
 }
 
 #[cfg(test)]
@@ -1039,37 +1215,44 @@ mod tests {
         assert_eq!(trigger_changes(&BTreeSet::new(), &now).entered, vec![(field, player)]);
     }
 
-    /// #2449: the player fast-travelling out of the Boomers' artillery field (its cell
-    /// unloads) leaves the trigger with an OnTriggerLeave, so the script counts the
-    /// player out; an NPC left behind in an unloaded cell is still inside; a disabled
-    /// trigger reports no leave.
+    /// #10248 (p129a): the player no longer touching a trigger whose cell is not loaded
+    /// is kept inside, as an NPC is (#8724); with the cell loaded both leave with a
+    /// Leave; a disabled trigger gives none. Another player's actor in co-op still leaves
+    /// as its cell unloads behind it (#2449, not measured, left as it was).
     #[test]
-    fn the_player_leaves_a_trigger_whose_cell_unloads() {
-        let npc = FormId(0x0010_0000);
-        assert!(leave_reported(FormId::PLAYER_REF, true, true));
-        assert!(leave_reported(npc, true, true));
-        assert!(leave_reported(FormId::PLAYER_REF, true, false), "the player went away: the leave runs");
-        assert!(!leave_reported(npc, true, false), "an NPC in an unloaded cell stays inside");
-        assert!(!leave_reported(FormId::PLAYER_REF, false, true), "a disabled trigger reports none");
-        assert!(!leave_reported(FormId::PLAYER_REF, false, false));
+    fn who_leaves_who_is_kept_and_who_is_dropped() {
+        let (p, npc, guest) = (FormId::PLAYER_REF, FormId(0x0010_0000), FormId(0xFF00_0801));
+        // (actor, its side, present, loaded) -> the end.
+        let rows = [
+            ((p, p, true, true), Gone::Leave),
+            ((p, p, true, false), Gone::KeepAway),
+            ((p, p, false, true), Gone::Drop),
+            ((p, p, false, false), Gone::Drop),
+            ((npc, npc, true, true), Gone::Leave),
+            ((npc, npc, true, false), Gone::KeepAway),
+            ((npc, npc, false, false), Gone::Drop),
+            ((guest, p, true, true), Gone::Leave),
+            ((guest, p, true, false), Gone::Leave),
+            ((guest, p, false, false), Gone::Drop),
+        ];
+        for ((a, side, present, loaded), end) in rows {
+            assert_eq!(settle(a, side, present, loaded), end, "{a} present {present} loaded {loaded}");
+        }
     }
 
     /// #8724, #9127: an NPC inside a trigger whose cell unloads is kept as inside; when
     /// the cell is loaded again every kept one leaves it (its OnTriggerLeave, run with
     /// the package it has by then) and one still touching is entered again after it
-    /// (o46a, o43g). The player is not kept (it left with a Leave), nor anyone in a
-    /// trigger that was disabled.
+    /// (o46a, o43g). Nobody in a trigger that was disabled is kept. (The player is kept
+    /// too, but settled otherwise when back: [`returning`] leaves its pairs out, #10248.)
     #[test]
     fn an_npc_in_a_trigger_whose_cell_unloads_leaves_and_reenters_when_the_cell_is_back() {
         let (dorm, gone, stays) = (FormId(0x000E_297E), FormId(0x000E_2975), FormId(0x000E_2979));
         let (elsewhere, far) = (FormId(0x0001_0000), FormId(0x0001_0001));
+        let kept_away = |a: FormId, present: bool, loaded: bool| settle(a, a, present, loaded) == Gone::KeepAway;
         assert!(kept_away(gone, true, false));
         assert!(!kept_away(gone, true, true), "its cell loaded: it left, with a Leave");
         assert!(!kept_away(gone, false, false), "a disabled trigger keeps no one");
-        assert!(!kept_away(FormId::PLAYER_REF, true, false), "the player left it with a Leave");
-        for (present, loaded) in [(true, true), (true, false), (false, true), (false, false)] {
-            assert!(!(leave_reported(gone, present, loaded) && kept_away(gone, present, loaded)), "never both");
-        }
         // The cell unloads with both inside: nobody touches anything, both are kept.
         let inside = BTreeSet::from([(dorm, gone), (dorm, stays)]);
         let ch = trigger_changes(&inside, &BTreeSet::new());
@@ -1086,6 +1269,10 @@ mod tests {
         assert_eq!(ch.entered, vec![(dorm, stays)], "the one still touching is entered again after its Leave");
         assert_eq!(ch.left, vec![(elsewhere, far)], "the one still away is judged as before");
         assert!(kept_away(far, true, false), "and stays kept");
+        // The player's pair in a trigger whose cell is back is not one of them.
+        let mut away = BTreeSet::from([(dorm, FormId::PLAYER_REF), (dorm, gone)]);
+        assert_eq!(returning(&mut away, |t| t == dorm), vec![(dorm, gone)]);
+        assert_eq!(away, BTreeSet::from([(dorm, FormId::PLAYER_REF)]), "judged as one inside (#10248)");
         // Until #9127: the pairs counted as inside, so the one still there got neither.
         let ch = trigger_changes(&inside, &now);
         assert!(ch.entered.is_empty());
@@ -1128,6 +1315,8 @@ mod tests {
 
         const CELL_A: FormId = FormId(0xA00);
         const CELL_B: FormId = FormId(0xA01);
+        /// A second place for the player to go on to while away (#10248).
+        const CELL_C: FormId = FormId(0xA02);
         const SCPT_HIT: FormId = FormId(0xA10);
         const SCPT_HIT_WITH: FormId = FormId(0xA11);
         const ACTI_BASE: FormId = FormId(0xA20);
@@ -1144,6 +1333,11 @@ mod tests {
         /// no `XTRI`) far from the other references, for #7547.
         const TRIG_REF: FormId = FormId(0xA35);
         const TRIG_AT: [f32; 3] = [1000.0, -1000.0, 0.0];
+        /// A placed trigger whose OnTriggerEnter block names [`PLAIN_REFR`] (#10116).
+        const NAMED_REF: FormId = FormId(0xA37);
+        const NAMED_AT: [f32; 3] = [1000.0, 3000.0, 0.0];
+        const SCPT_NAMED: FormId = FormId(0xA13);
+        const ACTI_NAMED_BASE: FormId = FormId(0xA25);
         const NO_SCRIPT_BASE: FormId = FormId(0xA24);
         /// An NPC without a script, placed in [`CELL_B`], which is not loaded (#9861).
         const NO_SCRIPT_REF: FormId = FormId(0xA36);
@@ -1161,19 +1355,24 @@ mod tests {
         fn grup(label: [u8; 4], gtype: i32, body: &[u8]) -> Vec<u8> {
             [&b"GRUP"[..], &((24 + body.len()) as u32).to_le_bytes(), &label, &gtype.to_le_bytes(), &[0; 8], body].concat()
         }
-        fn scpt_event(id: FormId, edid: &str, ev: u16) -> Vec<u8> {
+        /// A script with one empty `ev` block, for `named` alone when there is one.
+        fn scpt_event(id: FormId, edid: &str, ev: u16, named: Option<FormId>) -> Vec<u8> {
             let st = |op: u16, body: &[u8]| [op.to_le_bytes().to_vec(), (body.len() as u16).to_le_bytes().to_vec(), body.to_vec()].concat();
             let end = st(0x11, &[]);
             let mut scda = st(0x1D, &[]);
-            scda.extend(st(0x10, &[ev.to_le_bytes().to_vec(), (end.len() as u32).to_le_bytes().to_vec()].concat()));
+            // One parameter, the first entry of the reference list.
+            let param = named.map_or_else(Vec::new, |_| vec![1, 0, b'r', 1, 0]);
+            scda.extend(st(0x10, &[ev.to_le_bytes().to_vec(), (end.len() as u32).to_le_bytes().to_vec(), param].concat()));
             scda.extend(end);
             let mut schr = vec![0u8; 4];
-            schr.extend(0u32.to_le_bytes());
+            schr.extend((named.is_some() as u32).to_le_bytes());
             schr.extend((scda.len() as u32).to_le_bytes());
             schr.extend(0u32.to_le_bytes());
             schr.extend(0u16.to_le_bytes());
             schr.extend(1u16.to_le_bytes());
-            record(b"SCPT", 0, id.0, &[sub(b"EDID", z(edid)), sub(b"SCHR", schr), sub(b"SCDA", scda)])
+            let mut subs = vec![sub(b"EDID", z(edid)), sub(b"SCHR", schr), sub(b"SCDA", scda)];
+            subs.extend(named.map(|r| sub(b"SCRO", r.0.to_le_bytes().to_vec())));
+            record(b"SCPT", 0, id.0, &subs)
         }
         fn xprm_box(half: [f32; 3]) -> Subrecord {
             let mut d: Vec<u8> = half.into_iter().flat_map(f32::to_le_bytes).collect();
@@ -1218,12 +1417,14 @@ mod tests {
             let acti = [
                 record(b"ACTI", 0, ACTI_BASE.0, &[sub(b"EDID", z("ScriptedActi")), sub(b"SCRI", SCPT_HIT.0.to_le_bytes().to_vec())]),
                 record(b"ACTI", 0, ACTI_TRIG_BASE.0, &[sub(b"EDID", z("TriggerActi")), sub(b"SCRI", SCPT_TRIG.0.to_le_bytes().to_vec())]),
+                record(b"ACTI", 0, ACTI_NAMED_BASE.0, &[sub(b"EDID", z("NamedActi")), sub(b"SCRI", SCPT_NAMED.0.to_le_bytes().to_vec())]),
             ]
             .concat();
             let scpts = [
-                scpt_event(SCPT_HIT, "HitScript", event::ON_HIT),
-                scpt_event(SCPT_HIT_WITH, "HitWithScript", event::ON_HIT_WITH),
-                scpt_event(SCPT_TRIG, "TriggerScript", event::ON_TRIGGER_ENTER),
+                scpt_event(SCPT_HIT, "HitScript", event::ON_HIT, None),
+                scpt_event(SCPT_HIT_WITH, "HitWithScript", event::ON_HIT_WITH, None),
+                scpt_event(SCPT_TRIG, "TriggerScript", event::ON_TRIGGER_ENTER, None),
+                scpt_event(SCPT_NAMED, "NamedScript", event::ON_TRIGGER_ENTER, Some(PLAIN_REFR)),
             ]
             .concat();
             let cell_a_refs = [
@@ -1233,9 +1434,10 @@ mod tests {
                 placed_rec(b"ACHR", NPC_REF, "NpcRef", NPC_BASE, [300.0, 200.0, 64.0], None, None),
                 placed_rec(b"ACRE", CREA_REF, "CreaRef", CREA_BASE, [400.0, 200.0, 64.0], None, None),
                 placed_rec(b"REFR", TRIG_REF, "TriggerRef", ACTI_TRIG_BASE, TRIG_AT, Some([50.0, 50.0, 50.0]), None),
+                placed_rec(b"REFR", NAMED_REF, "NamedRef", ACTI_NAMED_BASE, NAMED_AT, Some([50.0, 50.0, 50.0]), None),
             ]
             .concat();
-            let cells_inner = [cell_entry(CELL_A, "CacheCellA", &cell_a_refs), cell_entry(CELL_B, "CacheCellB", &cell_b_refs)].concat();
+            let cells_inner = [cell_entry(CELL_A, "CacheCellA", &cell_a_refs), cell_entry(CELL_B, "CacheCellB", &cell_b_refs), cell_entry(CELL_C, "CacheCellC", &[])].concat();
             let cell_top = grup(*b"CELL", 0, &grup(0i32.to_le_bytes(), 2, &grup(0i32.to_le_bytes(), 3, &cells_inner)));
             let raw = [
                 header,
@@ -1350,8 +1552,9 @@ mod tests {
                     if disabled {
                         rt.game.world.set_enabled(NO_SCRIPT_REF, false).unwrap();
                     }
-                    let listed = actors(rt, &phys, far);
-                    assert_eq!(listed.iter().filter(|(a, _)| *a == NPC_REF).count(), 1, "placed there and with a state there: once");
+                    let mut scratch = TriggerScratch::default();
+                    actors_into(rt, &phys, far, &mut scratch);
+                    assert_eq!(scratch.who.iter().filter(|(a, _)| *a == NPC_REF).count(), 1, "placed there and with a state there: once");
                 });
                 let before = rt.triggers.entered;
                 for _ in 0..3 {
@@ -1364,14 +1567,18 @@ mod tests {
 
         /// A co-op guest's stand-in counts for a trigger only while living: a downed one
         /// (`extra.dead`) lying inside a perk trigger does not set it off on the host, as
-        /// `actors` skips any dead actor.
+        /// `actors_into` skips any dead actor.
         #[test]
         fn a_downed_coop_stand_in_does_not_set_off_triggers() {
             let (mut state, mut sim, _play, _phys) = build_harness();
             let rt = state.rt.as_mut().unwrap();
             with_world(rt, &mut sim, |rt| {
                 rt.game.coop_actors.insert(NPC_REF, "Guest".into());
-                let ids = |rt: &Runtime| coop_players(rt).into_iter().map(|(r, _)| r).collect::<Vec<_>>();
+                let ids = |rt: &Runtime| {
+                    let mut scratch = TriggerScratch::default();
+                    coop_players_into(rt, &mut scratch.who);
+                    scratch.who.into_iter().map(|(r, _)| r).collect::<Vec<_>>()
+                };
                 assert_eq!(ids(rt), vec![NPC_REF], "a living stand-in in a loaded cell counts");
                 rt.game.extra.entry(NPC_REF).or_default().dead = true;
                 assert!(ids(rt).is_empty(), "a downed stand-in does not");
@@ -1544,6 +1751,86 @@ mod tests {
             }
         }
 
+        /// #10116: an object that a placed trigger's block names enters the volume once a
+        /// moving body of it is inside, and leaves it. Not while it is held there, nor
+        /// another object, nor one that came into the world inside the volume or was let go
+        /// again; and the cell going out of reach and coming back enters nothing twice.
+        #[test]
+        fn an_object_the_triggers_block_names_enters_a_placed_volume() {
+            use fnv_collide::{CollisionObject, Iso, Motion, Shape};
+            let (mut state, mut sim, play, mut phys) = build_harness();
+            let rt = state.rt.as_mut().unwrap();
+            let far = Capsule { feet: [0.0, 9000.0, 0.0], ..still_player() };
+            let mut look = |rt: &mut Runtime, phys: &mut PhysState, cell: FormId| {
+                let (e, l) = (rt.triggers.entered, rt.triggers.left);
+                with_world(rt, &mut sim, |rt| {
+                    if rt.game.world.get(FormId::PLAYER_REF).unwrap().cell != Some(cell) {
+                        rt.game.world.get(FormId::PLAYER_REF).unwrap().cell = Some(cell);
+                        rt.game.player_entered(Some(cell));
+                    }
+                    let objects = objects_on_traps(&mut rt.triggers, &rt.game, phys);
+                    update(rt, &play, phys, None, Some(far), false, &objects);
+                });
+                (rt.triggers.entered - e, rt.triggers.left - l)
+            };
+            let put = |phys: &mut PhysState, r: FormId, at: [f32; 3], motion: Motion| {
+                let item = CollisionObject {
+                    node: None,
+                    node_block: 0,
+                    node_transform: Iso::IDENTITY,
+                    body_transform: Iso::IDENTITY,
+                    motion,
+                    layer: 10,
+                    mass: 1.0,
+                    friction: 0.5,
+                    restitution: 0.0,
+                    shape: Shape::Box { half_extents: [2.0; 3] }.into(),
+                    shell: 0.0,
+                    material: None,
+                    wind: false,
+                };
+                phys.world.remove_ref(r.0);
+                phys.world.add_ref(&fnv_phys::RefPose { form_id: r.0, position: at, rotation: Iso::IDENTITY.rotation, scale: 1.0 }, &[item]);
+            };
+            let out = [NAMED_AT[0] + 200.0, NAMED_AT[1], NAMED_AT[2]];
+            assert_eq!(look(rt, &mut phys, CELL_A), (0, 0), "the volumes are built");
+            assert_eq!(rt.triggers.named.names, HashMap::from([(NAMED_REF, vec![PLAIN_REFR])]));
+
+            // Hanging in the volume, held; then let go there.
+            put(&mut phys, PLAIN_REFR, NAMED_AT, Motion::Keyframed);
+            put(&mut phys, OTHER_LAYER_REF, NAMED_AT, Motion::Dynamic);
+            for _ in 0..2 {
+                assert_eq!(look(rt, &mut phys, CELL_A), (0, 0), "held, and an object no block names");
+            }
+            put(&mut phys, PLAIN_REFR, NAMED_AT, Motion::Dynamic);
+            assert_eq!(look(rt, &mut phys, CELL_A), (1, 0), "let go");
+            assert_eq!(look(rt, &mut phys, CELL_A), (0, 0), "once");
+
+            // The cell goes out of reach and comes back, the object still in the volume.
+            assert_eq!(look(rt, &mut phys, CELL_B), (0, 0));
+            assert!(rt.triggers.away.is_empty());
+            for _ in 0..2 {
+                assert_eq!(look(rt, &mut phys, CELL_A), (0, 0), "not entered a second time");
+            }
+            // Out of it, and in again.
+            put(&mut phys, PLAIN_REFR, out, Motion::Dynamic);
+            assert_eq!(look(rt, &mut phys, CELL_A), (0, 0), "outside");
+            put(&mut phys, PLAIN_REFR, NAMED_AT, Motion::Dynamic);
+            assert_eq!(look(rt, &mut phys, CELL_A), (1, 0));
+            put(&mut phys, PLAIN_REFR, out, Motion::Dynamic);
+            assert_eq!(look(rt, &mut phys, CELL_A), (0, 1), "left with a Leave");
+
+            // Let go again after it had fallen, and made inside the volume.
+            phys.let_go_again.insert(PLAIN_REFR.0);
+            put(&mut phys, PLAIN_REFR, NAMED_AT, Motion::Dynamic);
+            assert_eq!(look(rt, &mut phys, CELL_A), (0, 0), "let go again");
+            phys.let_go_again.clear();
+            phys.world.remove_ref(PLAIN_REFR.0);
+            assert_eq!(look(rt, &mut phys, CELL_A), (0, 0), "gone");
+            put(&mut phys, PLAIN_REFR, NAMED_AT, Motion::Dynamic);
+            assert_eq!(look(rt, &mut phys, CELL_A), (0, 0), "made in the volume");
+        }
+
         /// #7547: SetPrimitiveBound on a trigger that does not move, with a player who does
         /// not move either, changes the volume the next update tests (the spec note:
         /// "the setter changes a trigger's volume from the next frame",
@@ -1632,6 +1919,161 @@ mod tests {
             assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 1), "left, not entered");
             assert!(rt.triggers.away.is_empty() && !rt.triggers.inside.contains(&(TRIG_REF, NPC_REF)));
             assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 0));
+        }
+
+        /// The player goes to `cell`: its cells load, the others unload.
+        fn player_goes(rt: &mut Runtime, sim: &mut SimState, cell: FormId) {
+            with_world(rt, sim, |rt| {
+                rt.game.world.get(FormId::PLAYER_REF).unwrap().cell = Some(cell);
+                rt.game.player_entered(Some(cell));
+            });
+        }
+
+        /// One update with the player's feet at `feet`: the frame's (entered, left) counts.
+        fn frame_at(rt: &mut Runtime, sim: &mut SimState, play: &PlayWorld, phys: &PhysState, feet: [f32; 3]) -> (u64, u64) {
+            let (e, l) = (rt.triggers.entered, rt.triggers.left);
+            let cap = Capsule { feet, radius: 20.0, height: 128.0 };
+            with_world(rt, sim, |rt| update(rt, play, phys, None, Some(cap), false, &[]));
+            (rt.triggers.entered - e, rt.triggers.left - l)
+        }
+
+        const IN_BOX: [f32; 3] = TRIG_AT;
+        /// Beside the trigger's 50-unit box, clear of it (the capsule's radius is 20).
+        const BESIDE: [f32; 3] = [TRIG_AT[0] + 120.0, TRIG_AT[1], TRIG_AT[2]];
+        const PLAYER_IN: (FormId, FormId) = (TRIG_REF, FormId::PLAYER_REF);
+
+        /// The player enters the box and goes to another cell from inside it: no Leave as
+        /// the box's cell unloads, nothing while away, kept as inside.
+        fn in_and_away(rt: &mut Runtime, sim: &mut SimState, play: &PlayWorld, phys: &PhysState) {
+            assert_eq!(frame_at(rt, sim, play, phys, IN_BOX), (1, 0), "the player enters the box");
+            assert_eq!(frame_at(rt, sim, play, phys, IN_BOX), (0, 0));
+            player_goes(rt, sim, CELL_B);
+            // The player's feet in the other place happen to share the box's coordinates
+            // (two interiors): the box is not loaded, so they touch nothing.
+            assert_eq!(frame_at(rt, sim, play, phys, IN_BOX), (0, 0), "no Leave as the box's cell unloads (p129a)");
+            assert!(rt.triggers.away.contains(&PLAYER_IN) && !rt.triggers.inside.contains(&PLAYER_IN));
+            for _ in 0..3 {
+                assert_eq!(frame_at(rt, sim, play, phys, [0.0; 3]), (0, 0), "nothing while away (p129a)");
+            }
+        }
+
+        /// #10248 (p129a, row "back into the box"): back in the box, the player gets
+        /// neither a Leave nor a new Enter, and is inside as before.
+        #[test]
+        fn the_player_back_into_a_box_after_another_cell_gets_neither_leave_nor_enter() {
+            let (mut state, mut sim, play, phys) = build_harness();
+            let rt = state.rt.as_mut().unwrap();
+            in_and_away(rt, &mut sim, &play, &phys);
+            player_goes(rt, &mut sim, CELL_A);
+            assert_eq!(frame_at(rt, &mut sim, &play, &phys, IN_BOX), (0, 0), "no Leave, no Enter on coming back into the box");
+            assert!(rt.triggers.inside.contains(&PLAYER_IN) && rt.triggers.away.is_empty());
+            assert_eq!(frame_at(rt, &mut sim, &play, &phys, IN_BOX), (0, 0));
+            // Inside as before: walking out is one Leave.
+            assert_eq!(frame_at(rt, &mut sim, &play, &phys, BESIDE), (0, 1), "walking out afterwards leaves once");
+        }
+
+        /// #10248 (p129a, rows "back beside the box", both ways between outdoors and a
+        /// house): back beside the box, the player leaves it then, once, with no Enter.
+        #[test]
+        fn the_player_back_beside_a_box_after_another_cell_leaves_it_then() {
+            let (mut state, mut sim, play, phys) = build_harness();
+            let rt = state.rt.as_mut().unwrap();
+            in_and_away(rt, &mut sim, &play, &phys);
+            player_goes(rt, &mut sim, CELL_A);
+            assert_eq!(frame_at(rt, &mut sim, &play, &phys, BESIDE), (0, 1), "the Leave comes on the first frame back");
+            assert!(!rt.triggers.inside.contains(&PLAYER_IN) && rt.triggers.away.is_empty());
+            assert_eq!(frame_at(rt, &mut sim, &play, &phys, BESIDE), (0, 0), "once");
+        }
+
+        /// #10248 (p129a, row "out of the box, same cell"): leaving the box in its own
+        /// cell is a Leave at once, and coming back an Enter at once, as ever.
+        #[test]
+        fn the_player_out_of_a_box_and_back_in_its_cell_leaves_and_enters_at_once() {
+            let (mut state, mut sim, play, phys) = build_harness();
+            let rt = state.rt.as_mut().unwrap();
+            assert_eq!(frame_at(rt, &mut sim, &play, &phys, IN_BOX), (1, 0));
+            assert_eq!(frame_at(rt, &mut sim, &play, &phys, BESIDE), (0, 1), "a Leave at once");
+            assert_eq!(frame_at(rt, &mut sim, &play, &phys, IN_BOX), (1, 0), "an Enter at once");
+            assert!(rt.triggers.away.is_empty());
+        }
+
+        /// #10248: a second place in between (a house, then another) keeps the player
+        /// inside the box all along; the return settles it as from one place.
+        #[test]
+        fn a_second_place_in_between_keeps_the_player_inside() {
+            for back_in in [true, false] {
+                let (mut state, mut sim, play, phys) = build_harness();
+                let rt = state.rt.as_mut().unwrap();
+                in_and_away(rt, &mut sim, &play, &phys);
+                player_goes(rt, &mut sim, CELL_C);
+                assert_eq!(frame_at(rt, &mut sim, &play, &phys, [0.0; 3]), (0, 0), "on to a second place: still nothing");
+                assert!(rt.triggers.away.contains(&PLAYER_IN));
+                player_goes(rt, &mut sim, CELL_A);
+                let (feet, ends) = if back_in { (IN_BOX, (0, 0)) } else { (BESIDE, (0, 1)) };
+                assert_eq!(frame_at(rt, &mut sim, &play, &phys, feet), ends, "back in the box: {back_in}");
+            }
+        }
+
+        /// #10248: a save made while away keeps the player inside the box (the away pair
+        /// is saved), so the return after the load settles it as without the load; a save
+        /// from before #8724 (the inside pairs alone) loads as before: the player, in no
+        /// pair, is entered when back in the box.
+        #[test]
+        fn a_save_made_while_away_keeps_the_player_inside() {
+            for back_in in [true, false] {
+                let (mut state, mut sim, play, phys) = build_harness();
+                let rt = state.rt.as_mut().unwrap();
+                in_and_away(rt, &mut sim, &play, &phys);
+                let saved = serde_json::from_str::<serde_json::Value>(&occupancy_to_save(&rt.triggers.inside, &rt.triggers.away).to_string()).unwrap();
+                // The load, as `loading` and the save hook put it back.
+                rt.triggers.inside.clear();
+                rt.triggers.away.clear();
+                let (inside, away) = occupancy_from_save(&saved);
+                (rt.triggers.inside, rt.triggers.away) = (inside, away.unwrap());
+                assert!(rt.triggers.away.contains(&PLAYER_IN), "the away pair came back with the save");
+                assert_eq!(frame_at(rt, &mut sim, &play, &phys, [0.0; 3]), (0, 0), "nothing after the load while away");
+                player_goes(rt, &mut sim, CELL_A);
+                let (feet, ends) = if back_in { (IN_BOX, (0, 0)) } else { (BESIDE, (0, 1)) };
+                assert_eq!(frame_at(rt, &mut sim, &play, &phys, feet), ends, "back in the box: {back_in}");
+            }
+            // An old save, made while away under the old rule: the player had left already.
+            let (mut state, mut sim, play, phys) = build_harness();
+            let rt = state.rt.as_mut().unwrap();
+            player_goes(rt, &mut sim, CELL_B);
+            let (inside, away) = occupancy_from_save(&serde_json::json!([]));
+            assert_eq!(away, None, "the old form has no away pairs");
+            rt.triggers.inside = inside;
+            player_goes(rt, &mut sim, CELL_A);
+            assert_eq!(frame_at(rt, &mut sim, &play, &phys, IN_BOX), (1, 0), "back in the box: entered, as before");
+        }
+
+        /// #10248: a trigger disabled while the player is away keeps nobody: back in its
+        /// place, the player gets no Leave (as for an NPC, #8724).
+        #[test]
+        fn a_trigger_disabled_while_the_player_is_away_gives_no_leave() {
+            let (mut state, mut sim, play, phys) = build_harness();
+            let rt = state.rt.as_mut().unwrap();
+            in_and_away(rt, &mut sim, &play, &phys);
+            with_world(rt, &mut sim, |rt| rt.game.world.set_enabled(TRIG_REF, false).unwrap());
+            player_goes(rt, &mut sim, CELL_A);
+            assert_eq!(frame_at(rt, &mut sim, &play, &phys, BESIDE), (0, 0), "no Leave from a disabled trigger");
+            assert!(rt.triggers.away.is_empty() && !rt.triggers.inside.contains(&PLAYER_IN));
+        }
+
+        /// #10248 (p129b): touching only a side of the box with the body enters it, and
+        /// stepping back is one Leave, the player's centre never in the box. The capsule
+        /// (radius 20) against the 50-unit box: its side 15 units into the box, then 5
+        /// units clear of it.
+        #[test]
+        fn touching_a_side_of_a_box_enters_it_and_stepping_back_leaves_it() {
+            let (mut state, mut sim, play, phys) = build_harness();
+            let rt = state.rt.as_mut().unwrap();
+            let at = |dx: f32| [TRIG_AT[0] + dx, TRIG_AT[1], TRIG_AT[2]];
+            assert_eq!(frame_at(rt, &mut sim, &play, &phys, at(80.0)), (0, 0), "clear of the side");
+            assert_eq!(frame_at(rt, &mut sim, &play, &phys, at(65.0)), (1, 0), "the body touches the side: an Enter");
+            assert_eq!(frame_at(rt, &mut sim, &play, &phys, at(65.0)), (0, 0), "once, nothing more while there");
+            assert_eq!(frame_at(rt, &mut sim, &play, &phys, at(75.0)), (0, 1), "a step back: one Leave");
+            assert_eq!(frame_at(rt, &mut sim, &play, &phys, at(75.0)), (0, 0));
         }
 
         /// A guest's stand-in made in the host's world, as the network makes one: a created

@@ -3073,11 +3073,11 @@ mod tests {
     /// #6642: a saved photo's notice names the file in full, below "Photo saved".
     #[test]
     fn saved_notice_names_the_file() {
-        let path = Path::new("/home/p/NVForever/Photos/NVForever 2026-12-07 13-53-46 Goodsprings.png");
+        let path = Path::new("/home/p/NVForever/Photos/NVForever 2026-12-07 13-53-46 Dustyhollow.png");
         let n = saved_notice(path, false);
         let mut lines = n.lines();
         assert_eq!(lines.next(), Some("Photo saved"));
-        assert_eq!(lines.next(), Some("/home/p/NVForever/Photos/NVForever 2026-12-07 13-53-46 Goodsprings.png"));
+        assert_eq!(lines.next(), Some("/home/p/NVForever/Photos/NVForever 2026-12-07 13-53-46 Dustyhollow.png"));
         assert_eq!(lines.next(), None);
         // #6639: a photo the chosen folder could not take says it went to the default.
         let n = saved_notice(path, true);
@@ -3479,14 +3479,14 @@ mod tests {
 
     #[test]
     fn a_photo_is_named_by_date_time_and_place() {
-        assert_eq!(photo_file_name((2026, 11, 10, 1, 2, 3), "Goodsprings"), "NVForever 2026-11-10 01-02-03 Goodsprings.png");
-        assert_eq!(photo_file_name((2026, 1, 9, 23, 59, 0), "The Strip: Lucky 38?"), "NVForever 2026-01-09 23-59-00 The Strip Lucky 38.png");
+        assert_eq!(photo_file_name((2026, 11, 10, 1, 2, 3), "Dustyhollow"), "NVForever 2026-11-10 01-02-03 Dustyhollow.png");
+        assert_eq!(photo_file_name((2026, 1, 9, 23, 59, 0), "The Row: Number 38?"), "NVForever 2026-01-09 23-59-00 The Row Number 38.png");
         assert_eq!(photo_file_name((2026, 1, 9, 0, 0, 0), ""), "NVForever 2026-01-09 00-00-00 Unknown.png");
     }
 
     #[test]
     fn place_names_are_made_safe_for_files() {
-        assert_eq!(file_safe_place("  Vault 21\\Gift  Shop  "), "Vault 21 Gift Shop");
+        assert_eq!(file_safe_place("  Block 21\\Gift  Shop  "), "Block 21 Gift Shop");
         assert_eq!(file_safe_place("a<b>c|d*e\"f/g"), "a b c d e f g");
         assert_eq!(file_safe_place("Dot."), "Dot");
         assert_eq!(file_safe_place("\t\n"), "Unknown");

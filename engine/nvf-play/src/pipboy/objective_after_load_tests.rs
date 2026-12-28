@@ -1,5 +1,6 @@
 //! `DataState::restore_active_quest`, which a loaded save runs (#1610), also gives the game's
-//! current objective: it is not kept in the save (#9930). Made-up plugin, no game data.
+//! current objective when the save does not keep it (a save from before #9930). Made-up
+//! plugin, no game data.
 
 use super::data::DataState;
 use crate::script::ScriptState;
@@ -66,4 +67,26 @@ fn a_loaded_save_has_the_active_quests_lowest_open_objective_as_the_current_one(
     let rt = world.resource::<ScriptState>().rt.as_ref().unwrap();
     assert_eq!(rt.game.ui.active_quest, Some(FormId(QUEST)));
     assert_eq!(rt.game.other.last_current_objective, 10);
+}
+/// #9930: a save that kept the answer (`GameSnapshot::current_objective`) keeps it through
+/// the active quest's restore, though it is not the lowest open objective.
+#[test]
+fn a_loaded_save_that_kept_the_current_objective_keeps_it() {
+    let mut world = World::new();
+    let mut state = state();
+    {
+        let game = &mut state.rt.as_mut().unwrap().game;
+        let q = FormId(QUEST);
+        game.set_objective(q, 10, Some(true), None);
+        game.set_objective(q, 30, Some(true), None);
+        // what `Game::restore` gives for a save with the answer
+        game.other.last_current_objective = 30;
+        game.other.current_objective_saved = true;
+    }
+    world.insert_resource(state);
+
+    DataState::restore_active_quest(&mut world, QUEST);
+
+    let rt = world.resource::<ScriptState>().rt.as_ref().unwrap();
+    assert_eq!(rt.game.other.last_current_objective, 30);
 }

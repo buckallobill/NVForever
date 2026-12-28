@@ -101,7 +101,7 @@ fn seed_recording_host() -> Arc<RecordingPhase2bHost> {
     p2b.set_refs_in_radius(vec![0x200]);
     p2b.set_navmesh_path(vec![[0.0, 0.0, 0.0], [50.0, 0.0, 0.0], [100.0, 0.0, 0.0]]);
     p2b.set_terrain_height(Some(42.0));
-    p2b.set_biome(Some("Goodsprings".into()));
+    p2b.set_biome(Some("Dustyhollow".into()));
     p2b.set_ray_hit(Some(RayHit {
         point: [0.0, 300.0, 300.0],
         normal: [0.0, -1.0, 0.0],

@@ -29,6 +29,8 @@ fn rigid_shape(
         ancestors,
         own,
         geometry_index: 0,
+        initial_hidden: false,
+        hidden_ancestors: Vec::new(),
     }
 }
 

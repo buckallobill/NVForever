@@ -627,6 +627,11 @@ pub enum PipBoyInput {
     StepTab(i32),
 }
 
+/// Set by the first-person model binding before the UI draws. An unbacked
+/// display needs the actual canvas coverage, including its scanlines.
+#[derive(Resource, Default, PartialEq)]
+pub struct TransmittingDisplay(pub bool);
+
 /// The image the menus are drawn into, and where it is shown.
 #[derive(Resource)]
 pub struct PipBoyScreen {
@@ -1306,7 +1311,7 @@ fn advance(time: crate::pause::AidTime, mut pip: ResMut<PipBoy>, mut control: Re
 /// The screen camera draws only while the Pip-Boy shows; in the screen menu onto a clear
 /// image, so the menus lie on the shade behind them and not on a black box; on the device
 /// onto the screen's undercoat (`device_screen.rs`).
-fn camera_on(pip: Res<PipBoy>, screen: Option<Res<PipBoyScreen>>, fx: Res<device_screen::ScreenFx>, mut cams: Query<&mut Camera>) {
+fn camera_on(pip: Res<PipBoy>, screen: Option<Res<PipBoyScreen>>, transmitting: Option<Res<TransmittingDisplay>>, fx: Res<device_screen::ScreenFx>, mut cams: Query<&mut Camera>) {
     let Some(screen) = screen else { return };
     let on = pip.shown();
     if let Ok(mut c) = cams.get_mut(screen.camera) {
@@ -1318,7 +1323,7 @@ fn camera_on(pip: Res<PipBoy>, screen: Option<Res<PipBoyScreen>>, fx: Res<device
         }
         let clear = if !pip.shown() {
             Color::BLACK
-        } else if pip.frame == Frame::Screen {
+        } else if pip.frame == Frame::Screen || (screen.on_model && transmitting.is_some_and(|t| t.0)) {
             Color::NONE
         } else {
             device_screen::undercoat(fx.kept)
@@ -2207,6 +2212,22 @@ mod tests {
                 rt.game.run_query("Begin Function {}\nSetFunctionValue (GetMenuTargetRef 1035)\nEnd", RunCtx::default()).unwrap(),
                 XVal::Ref(0)
             );
+        }
+    }
+
+    #[test]
+    fn transmitting_display_clears_coverage_only_while_bound() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        let camera = world.spawn(Camera::default()).id();
+        world.insert_resource(PipBoyScreen { camera, image: Handle::default(), on_model: true, pointer: None, scale: 1.0 });
+        world.insert_resource(device_screen::ScreenFx::default());
+        world.insert_resource(PipBoy { frame: Frame::Device, warming: Some(warming(true, true)), ..default() });
+        for (bound, alpha) in [(false, 1.0), (true, 0.0), (false, 1.0)] {
+            world.insert_resource(TransmittingDisplay(bound));
+            world.run_system_once(camera_on).unwrap();
+            let ClearColorConfig::Custom(clear) = world.get::<Camera>(camera).unwrap().clear_color else { panic!() };
+            assert_eq!(clear.alpha(), alpha);
         }
     }
 

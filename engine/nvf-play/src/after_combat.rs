@@ -11,8 +11,8 @@
 //!   observer check 9444-level-up-with-an-enemy-left]:
 //!   - it fights the player or searches for the player (Combat, Alert or Lost with the
 //!     player its target, or an alarm the player raised), as IsInCombat reads it; or
-//!   - it would attack the player, stands within the alarms' reach
-//!     (`combat_group::ALARM_RADIUS`) and is in a combat state about the player's
+//!   - it would attack the player, stands within
+//!     `combat_group::FAR_ALARM_RADIUS` and is in a combat state about the player's
 //!     companion (an alarm names the first of the foe's side to start), or was called by
 //!     an ally and cannot go to Alert (its package forbids it) or has not yet.
 //!

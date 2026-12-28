@@ -568,7 +568,13 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // [observed: an unknown stat is -1, and ModExtraMiscStat did not create one]
         "getextramiscstat" => XVal::Num(g.jip2.misc_stats.get(&text(args, 0).to_ascii_lowercase()).copied().unwrap_or(-1.0)),
         // ModExtraMiscStat and InitExtraMiscStat: `crate::nvse_ttw`.
-        "setcamerashakenohudshudder" => zero,
+        // As SetCameraShake with the HUD left still [documented: its page; observed: `2 3`
+        // in the original shook the view and not the HUD, docs/spec-notes/ext-jg7.md]; the
+        // same two values, multiplier and seconds [hypothesis] (#10355).
+        "setcamerashakenohudshudder" => {
+            g.other.jg7.requests.push(fnv_game::ext_state::nvse_jg7::Request::CameraShake { multiplier: num(args, 0, 1.0), seconds: num(args, 1, 0.0).max(0.0), hud: false });
+            zero
+        }
         // Aux timers: per owner (the player when none), counting down in game seconds
         // (`flags & 4 != 0`) or frames (`flags & 4 == 0`) [documented: AuxTimerStart;
         // observed: plugin-odds].

@@ -1,0 +1,17 @@
+[[scenario]]
+name = "haversam-greets-after-intercoms"
+source = "#10301 (docs/spec-notes/packages.md §3): a talk through a talking activator does not finish the speaker's Dialogue package. In the original Chris Haversam, talked to through both REPCONN intercoms, is still in REPCONIntercomDialogPackage as the player comes into RocketLabTop, starts the conversation himself with INFO 0x000CD87F, and VMS01 goes to stage 20 [observed: p146_chris_after_both_intercoms_10301]"
+note = "[design, #10301] Come Fly With Me is put at stage 15; at 8 s the player is put in the lobby intercom's trigger 0x000CD051 (as intercom-trigger-activate), at 26 s uses the upper intercom (as intercom-goodbye-line), whose line unlocks the door taken at 42 s. In ours he walks up until no wall is between and greets then [owner statement 2026-10-23], so the greeting may come some seconds after the entry"
+areas = ["dialogue", "actors", "quests"]
+paths = ["crates/fnv-game/src/ai.rs", "crates/fnv-game/src/dialogue.rs", "crates/fnv-game/src/talking_activators.rs", "crates/fnv-ai/src/carry.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_NEAR = "000CD67C", NVF_PLAY_TEST_SCRIPT = "4:start:VMS01,4.5:stage:VMS01:15,8:walk:0x000CD051", NVF_PLAY_TEST_TALK = "26:REPCONMidToTopDoorIntercom;42:0x00082FF9" }
+args = ["--cell", "RocketLabMid", "--play", "--npc-packages", "all,ChrisHaversamREF", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 90
+order = [[
+  { re = 'dialogue: .* says \[GREETING\] .*000CD87D', label = "the lobby intercom: his first opening line" },
+  { re = 'dialogue: .* says \[GREETING\] .*000CD87E', label = "the upper intercom: his second, which unlocks the door" },
+  { re = 'script: REPCONMidToTopDoor activated by .*"result":"teleported".*"cell":"0x00081CFA"', label = "the player goes up to RocketLabTop" },
+  { re = 'starts a conversation with .*REPCONIntercomDialogPackage', label = "he starts the conversation himself, from his Dialogue package" },
+  { re = 'dialogue: .* says \[GREETING\] .*000CD87F', label = "his third opening line, face to face" },
+  { re = 'script: VMS01 stage 20 set', label = "Come Fly With Me goes to stage 20" },
+]]

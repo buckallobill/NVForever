@@ -131,8 +131,8 @@ fn duplicate_condition_rows_get_one_aligned_icon_each_on_first_settle() {
     let rows = vec![
         RowShown {
             key: RowKey { units: (FormId(0x100), Some(1.0f32.to_bits()), 0), reference: None, nth: 0 },
-            name: "Varmint Rifle".into(),
-            text: "Varmint Rifle".into(),
+            name: "Varnish Rifle".into(),
+            text: "Varnish Rifle".into(),
             equipped: true,
             dim: false,
             ysi: Some(fnv_game::ui_ysi::YsiItemDisplay {
@@ -143,8 +143,8 @@ fn duplicate_condition_rows_get_one_aligned_icon_each_on_first_settle() {
         },
         RowShown {
             key: RowKey { units: (FormId(0x100), Some(0.6f32.to_bits()), 0), reference: None, nth: 0 },
-            name: "Varmint Rifle".into(),
-            text: "Varmint Rifle (CND 60%)".into(),
+            name: "Varnish Rifle".into(),
+            text: "Varnish Rifle (CND 60%)".into(),
             equipped: false,
             dim: false,
             ysi: Some(fnv_game::ui_ysi::YsiItemDisplay {
@@ -205,16 +205,16 @@ fn vanilla_menu_without_ysi_xml_leaves_duplicate_rows_untouched() {
     let rows = vec![
         RowShown {
             key: RowKey { units: (FormId(0x100), Some(1.0f32.to_bits()), 0), reference: None, nth: 0 },
-            name: "Varmint Rifle".into(),
-            text: "Varmint Rifle".into(),
+            name: "Varnish Rifle".into(),
+            text: "Varnish Rifle".into(),
             equipped: false,
             dim: false,
             ysi: None,
         },
         RowShown {
             key: RowKey { units: (FormId(0x100), Some(0.5f32.to_bits()), 0), reference: None, nth: 0 },
-            name: "Varmint Rifle".into(),
-            text: "Varmint Rifle (CND 50%)".into(),
+            name: "Varnish Rifle".into(),
+            text: "Varnish Rifle (CND 50%)".into(),
             equipped: false,
             dim: false,
             ysi: None,

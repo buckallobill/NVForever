@@ -663,7 +663,7 @@ fn browser_listings_passwords_and_reports() {
 
     let public = make(&mut si, "Courier", Some(Listing { public: true, title: "STRIP RUN".into(), place: "The Strip".into(), plugins: 14, ..Listing::default() }));
     let private = make(&mut si, "Six", None);
-    let locked = make(&mut si, "Boone", Some(Listing { public: true, locked: true, ..Listing::default() }));
+    let locked = make(&mut si, "Brock", Some(Listing { public: true, locked: true, ..Listing::default() }));
     // A lobby is listed only while its host's socket is open.
     assert_eq!(browse(&si, "").total, 0);
     let mut hosts = HashMap::new();
@@ -680,9 +680,9 @@ fn browser_listings_passwords_and_reports() {
     assert_eq!((row.title.as_str(), row.place.as_str(), row.plugins, row.players), ("strip run", "The Strip", 14, 1), "capitals lowered");
     assert_eq!((row.host_fp.as_str(), row.km, row.age), (&key(1)[..16], None, 9));
     let lrow = all.lobbies.iter().find(|r| r.code == locked.code).unwrap();
-    assert_eq!((lrow.title.as_str(), lrow.locked), ("Boone's game", true));
+    assert_eq!((lrow.title.as_str(), lrow.locked), ("Brock's game", true));
     assert_eq!(browse(&si, "?q=strip").total, 1);
-    assert_eq!(browse(&si, "?q=BOONE").total, 1);
+    assert_eq!(browse(&si, "?q=BROCK").total, 1);
     assert_eq!(browse(&si, "?protocol=138").total, 0);
     assert_eq!(browse(&si, "?load_order=other").total, 0);
     assert_eq!(browse(&si, "?empty=0").total, 0, "both have only their host");
@@ -722,17 +722,17 @@ fn browser_listings_passwords_and_reports() {
 
     // The host's listing message: a new place, then private (off the list at once).
     let (pubc, pubh) = hosts.get_mut(&public.code).unwrap();
-    pubh.listing(true, "Strip run", "Goodsprings", true);
+    pubh.listing(true, "Strip run", "Dustyhollow", true);
     let pubc = *pubc;
     w.send(&mut si, pubc, pubh.take_outgoing(), t0);
-    let row = browse(&si, "?q=goodsprings").lobbies.remove(0);
-    assert_eq!((row.place.as_str(), row.friendly_fire, row.plugins), ("Goodsprings", true, 14));
+    let row = browse(&si, "?q=dustyhollow").lobbies.remove(0);
+    assert_eq!((row.place.as_str(), row.friendly_fire, row.plugins), ("Dustyhollow", true, 14));
     let (_, pubh) = hosts.get_mut(&public.code).unwrap();
-    pubh.listing(false, "Strip run", "Goodsprings", true);
+    pubh.listing(false, "Strip run", "Dustyhollow", true);
     w.send(&mut si, pubc, pubh.take_outgoing(), t0);
     assert_eq!(browse(&si, "").total, 1);
     let (_, pubh) = hosts.get_mut(&public.code).unwrap();
-    pubh.listing(true, "Strip run", "Goodsprings", true);
+    pubh.listing(true, "Strip run", "Dustyhollow", true);
     w.send(&mut si, pubc, pubh.take_outgoing(), t0);
 
     // Reports: once per reporter; five hide the lobby from browse, not from its code.

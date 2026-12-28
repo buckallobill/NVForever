@@ -637,6 +637,13 @@ impl<'a> Game<'a> {
     /// conversation, packages.md §3] (#6807: four players held in Camp McCarran). A
     /// script package (AddScriptPackage) is left to its own rule (`select_package`).
     ///
+    /// Not after a talk held `through` a talking activator: the package goes on, and its
+    /// talk is still to come. Chris Haversam (0x000840C8) was still in
+    /// REPCONIntercomDialogPackage (0x000CD681) after both his talks through the REPCONN
+    /// intercoms, and opened a conversation as the player came in [observed:
+    /// p146_chris_after_both_intercoms_10301, #10301]; as done, it never came again. He
+    /// then chooses as an actor in any other package does, below.
+    ///
     /// Running anything else, it makes its periodic choice now ([`Game::update_package`], so a
     /// Must Complete package still holds it) rather than up to an interval later
     /// [hypothesis, from the data: Doctor Lesko's line (Fallout 3's INFO 0x000C21CA) sets the
@@ -645,13 +652,13 @@ impl<'a> Game<'a> {
     /// ends; he walked off for 6 s first (#9605)]. With no package valid it keeps the one it
     /// runs until that periodic choice, so a Find on its way to a greeting ends by its own rule
     /// (`fnv-ai`'s talk tests) [design].
-    pub(crate) fn let_go_talked_package(&mut self, actor: FormId) {
+    pub(crate) fn let_go_talked_package(&mut self, actor: FormId, through: Option<FormId>) {
         if !self.runs_packages() || self.is_dead(actor) {
             return;
         }
         let Some(e) = self.extra.get(&actor) else { return };
         let Some(p) = e.current_package.filter(|p| e.script_package != Some(*p)) else { return };
-        if !self.package_def(&p).is_some_and(|d| d.ty == crate::package::PackageType::Dialogue) {
+        if through.is_some() || !self.package_def(&p).is_some_and(|d| d.ty == crate::package::PackageType::Dialogue) {
             if self.present(actor) && !self.ai_off(actor) && self.would_choose(actor).is_some() {
                 self.update_package(actor);
             }
@@ -802,6 +809,23 @@ impl<'a> Game<'a> {
     /// location, not the goal [documented: GECK wiki, Category:Packages, "Must reach
     /// location"].
     pub fn package_goal_met(&mut self, actor: FormId) {
+        self.package_settled(actor, true);
+    }
+
+    /// The actor uses the furniture its Use Item At package sent it to. The package is not
+    /// done while it does: its end script and OnPackageDone do not run [observed:
+    /// packages.md §4, actors on furniture read procedure 28 and never 17;
+    /// p118a_montgomery_leaves_9793, an end script not run in the 61 s after its actor
+    /// stopped at its furniture, nor once another package had followed]. What
+    /// a met goal lets go (Must Complete, Must Reach Location, a script package's hold) it
+    /// lets go too [design: not measured; else an actor with a Must Complete one would
+    /// never leave its furniture].
+    pub fn package_in_use(&mut self, actor: FormId) {
+        self.package_settled(actor, false);
+    }
+
+    /// [`Game::package_goal_met`]; `done` false: without the package's end event.
+    fn package_settled(&mut self, actor: FormId, done: bool) {
         let Some(p) = self.extra.get(&actor).and_then(|e| e.current_package.filter(|_| !e.package_goal_met)) else { return };
         if !self.package_has_done_state(p) {
             if let Some(e) = self.extra.get_mut(&actor) {
@@ -820,7 +844,9 @@ impl<'a> Game<'a> {
             // The goal met is the place reached: the "at location" doors now, before the
             // end script.
             self.package_location_doors(actor, p);
-            self.run_package_event(actor, p, 1);
+            if done {
+                self.run_package_event(actor, p, 1);
+            }
         }
     }
 

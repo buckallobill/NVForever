@@ -362,7 +362,7 @@ docs/handoff/ui-tile-tree-tasks.md]: `x` `y` `width` `height` `depth` `alpha` `v
 
 ### 3.1.1 Layout interpretation (T5 part A)
 
-- [design] `nvf-play/src/tiles/layout.rs` produces screen-unit rectangles without
+- [design] `nvf-ui/src/tiles/layout.rs` produces screen-unit rectangles without
   loading assets or drawing. A subtree root retains the contributions of all its
   ancestors. Hidden items remain in the result with `visible = false`.
 - [hypothesis] `x` and `y` add to the parent's top-left; missing values are zero.
@@ -398,7 +398,7 @@ docs/handoff/ui-tile-tree-tasks.md]: `x` `y` `width` `height` `depth` `alpha` `v
   yellow px, `mean_rgb [157.29, 157.29, 0.0]`) identically (`GetUIFloat` confirmed
   `alpha=0` on the three `alpha=0` parents). A parent `<rect>`'s `alpha` is not passed to
   its children regardless of `locus` or color traits. [design] In
-  `nvf-play/src/tiles/layout.rs`, apply this `<rect>` non-propagation in
+  `nvf-ui/src/tiles/layout.rs`, apply this `<rect>` non-propagation in
   `layout_hud_overlay` (`Locus::ExplicitFalse`, fixing HUD overlays such as Loot Menu for
   FNV, Nexus `#61723`, `menus\prefabs\lootmenu\text_box.xml`, no DLL or source consulted)
   while leaving standard `layout()` (`Locus::Additive`) and `layout_by_locus()`
@@ -778,7 +778,7 @@ What the traits mean, as read:
   turns counter-clockwise on the screen (the view's y runs down). Without the axis traits
   the point is the tile's top left (0, 0) [hypothesis: no file turns a tile without them].
 
-What the code does (`nvf-play/src/tiles/layout.rs` `Turn`, `tiles/draw.rs` `turned`):
+What the code does (`nvf-ui/src/tiles/layout.rs` `Turn`, `tiles/draw.rs` `turned`):
 
 - [design] Layout keeps the tile's unturned box and adds its turn (angle, and the point
   from the box's top left in interface units) to its item; none at angle 0 or an angle that
@@ -1893,14 +1893,19 @@ minimap: window at …"). Open: that this is the fault in report R-JF4JSXE5 is a
 tile's visibility and move it off-screen for a rendering path that depends on
 `Depth Resolve`. The third-party XML interaction is unverified in the original game.
 
-[design] While `Depth Resolve` is absent from NVForever's `PLUGINS` registry, startup
-temporarily disables only an enabled UIO entry that matches all three identifiers:
-`stentorious\realtimepipboymap\modernminimap.xml` as the include,
-`menus\prefabs\stentorious\modernminimap\main.xml` as a prefab target, and
-`modernminimap` as the tile. The HUD prefab retains its layout and other injections
-still apply. This temporary compatibility exception is NVForever behavior, separate
-from original-game behavior. No mod DLL or source code was consulted. The loader
-tests use synthetic XML and trait values.
+[observed: Realtime Pip-Boy Map v1.4.2 (<https://www.nexusmods.com/newvegas/mods/92277>),
+Script Runner input `ln_RealtimePipBoyMap.txt` lines 30–37, inspected as text on
+2026-12-27] The startup check treats a missing Modern Minimap dependency separately.
+Its Depth Resolve warning covers installed versions below 131 and excludes the absent
+result (-1). This is a file observation; original-game rendering remains unverified.
+
+[design] Apply enabled UIO injections in normal order and run matching Script
+Runner files on each applicable load. The former workaround disabled one
+prefab override by name and skipped its initialization file. Neither loader
+should infer dependency requirements from filenames, tile names or placement.
+Leave unknown plugin versions absent (see ext-version.md §4). Synthetic tests
+cover an off-screen override, an independent injection, repeated loads and
+the cases without an override or UIO.
 
 [hypothesis] The plugin's camera is orthographic with north up. This has not been observed
 in the original game.
@@ -2031,3 +2036,26 @@ menu layouts.
   genericmenu` warning. Each menu's `<menu name="...">` entry (`path(name)`) and all 40
   `MENU_CLASSES` lookups (`code_path(code)`) are unchanged, and duplicate `<menu name="...">`
   collisions still emit `duplicate menu ...` warnings as before.
+
+### Pagination and pointer trait ownership
+
+- [documented] The GECK wiki [UI index](https://geckwiki.com/index.php/Category:User_Interface)
+  lists `pagecount`, `dragoffsetx` and `dragoffsety`. An XML read alone does not
+  establish a producer. [observed: Python BSA archive reader, FNV,
+  `Fallout - Misc.bsa`, XML structure only, installed TTW profile, archive
+  revision unknown] Book navigation compares against a paginated body text tile's
+  count. Both scrollbar axes subtract an offset from a drag coordinate. The button
+  prefab reads parent `mousedown` into a separate custom `_mousedown`. This is not
+  evidence that the two names are aliases.
+- [design] The viewer already paginates the loaded body. Its script-phase sync
+  lacked that result. Publish the measured number of individual pages on text
+  with `pagenum` copying the root body directly into `string`, regardless of
+  tile names. Use the next input pass after layout. Do not infer a total from a
+  list, an unrelated text block or an unmeasured book. Leave authored counts
+  alone and withdraw only our own writes when the source goes away.
+- [hypothesis] The offsets could be local grab distances, but the difference
+  alone does not establish either origin or release behavior (observer check 90f).
+  A parent read likewise leaves the ownership, encoding and duration of
+  `mousedown` unresolved. Retain ordinary XML evaluation for those names.
+  Probe both axes on a displaced parent and sample parent and target through
+  press, movement outside and release before adding pointer writes.

@@ -5,7 +5,7 @@
 //!
 //! **The font** is Roboto Condensed (variable, weight axis), SIL Open Font License 1.1,
 //! Copyright 2011 The Roboto Project Authors, from github.com/google/fonts `ofl/robotocondensed`
-//! [documented: its `OFL.txt` beside the file, `engine/nvf-play/assets/fonts/`]; the owner's
+//! [documented: its `OFL.txt` beside the file, `engine/nvf-ui/assets/fonts/`]; the owner's
 //! pick of 2026-11-15 among OFL fonts with Latin and Cyrillic (Fallout 4's own interface
 //! font). The game's Monofonto cannot be shipped (a commercial font; its files are game data).
 //! The OFL lets the font be bundled with any program; NVForever stays GPL-3.0-or-later and the
@@ -31,8 +31,7 @@ use bevy::prelude::*;
 use fnv_font::{Font, Glyph};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-/// The font file, built into the program.
-pub const FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/RobotoCondensed[wght].ttf");
+pub use nvf_ui::vector_font::{BOLD, ENTRY_EM, FONT_BYTES, REGULAR, SMALL_EM};
 
 /// A text in this font whose Chinese and Korean letters come from the player's system.
 pub use crate::cjk_font::FallbackText;
@@ -234,15 +233,6 @@ pub fn sharp_size(raster: &crate::interface::Face, path: &str) -> (f32, u16, boo
     let caps = path.to_ascii_lowercase().contains("futura_caps");
     (em.max(8.0), if caps { BOLD } else { REGULAR }, caps)
 }
-
-/// The em of the entries' and rows' letters and of the small print (the note, the version,
-/// "Report a Bug"), in interface units (module notes): cap heights of about 22 and 17.
-pub const ENTRY_EM: f32 = 31.0;
-pub const SMALL_EM: f32 = 24.0;
-/// The weights drawn: the rows' and the titles' (the column, the categories, the tab rail)
-/// [design: owner 2026-11-15, "make the menu titles and the category titles bold"].
-pub const REGULAR: u16 = 400;
-pub const BOLD: u16 = 700;
 
 /// What the page needs of a TrueType font: its em, the line metrics Bevy's text places a
 /// line by, the cap and x heights, and each character's advance.

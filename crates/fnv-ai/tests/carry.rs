@@ -40,8 +40,20 @@ mod far_furniture;
 #[path = "carry/first_place.rs"]
 mod first_place;
 
+#[path = "carry/arrival_searches.rs"]
+mod arrival_searches;
+
 #[path = "carry/door_swing_goal.rs"]
 mod door_swing_goal;
+
+#[path = "carry/unseen_doors.rs"]
+mod unseen_doors;
+#[path = "carry/turn_from_unreachable.rs"]
+mod turn_from_unreachable;
+#[path = "carry/two_banks.rs"]
+mod two_banks;
+#[path = "carry/shut_gate_creature.rs"]
+mod shut_gate_creature;
 
 // ---- plugin builders ---------------------------------------------------------------
 
@@ -1864,6 +1876,14 @@ fn trigger_opens_door_for_reads_the_guards_of_unlock() {
         ("begin OnTriggerEnter\nif IsActionRef TravellerRef\nM3.Unlock\nUnlock\nendif\nend\n", false, false),
         // A variable that is false now.
         ("begin OnTriggerEnter\nif IsActionRef TravellerRef && TestGlobal == 1\nM1.Unlock\nendif\nend\n", false, false),
+        // The action reference kept in a local and compared (#10153); a local that is set
+        // to anything else too, or never, is read as it stands.
+        ("ref who\nbegin OnTriggerEnter\nset who to GetActionRef\nif who == TravellerRef\nM1.SetOpenState 1\nendif\nend\n", true, false),
+        ("ref who\nbegin OnTriggerEnter\nset who to GetActionRef\nset who to LodgerRef\nif who == TravellerRef\nM1.SetOpenState 1\nendif\nend\n", false, false),
+        ("ref who\nbegin OnTriggerEnter\nif who == TravellerRef\nM1.SetOpenState 1\nendif\nend\n", false, false),
+        // Only once something is destroyed: it is whole here.
+        ("begin OnTriggerEnter\nif IsActionRef TravellerRef && M3.GetDestroyed\nM1.SetOpenState 1\nendif\nend\n", false, false),
+        ("begin OnTriggerEnter\nif IsActionRef TravellerRef && M3.GetDestroyed == 0\nM1.SetOpenState 1\nendif\nend\n", true, false),
         // Another event's block.
         ("begin OnActivate\nif IsActionRef TravellerRef\nM1.Unlock\nendif\nend\n", false, false),
     ];
@@ -9268,6 +9288,13 @@ fn set_package_flag_location_and_travel_to_ref_reach_ai_carry() {
     let mut baseline = sim(&f, &[R_TRAVEL]);
     baseline.run(1.0);
     assert_eq!(trip_running(&baseline), Some(false));
+
+    let mut forced = sim(&f, &[R_TRAVEL]);
+    let ctx = fnv_game::game::RunCtx { self_ref: Some(FormId(R_TRAVEL)), ..Default::default() };
+    forced.game.run_query("Begin Function { }\nSetForceRun 2\nEnd\n", ctx).unwrap();
+    forced.run(1.0);
+    assert_eq!(trip_running(&forced), Some(true));
+    assert!(forced.ai.agents[&FormId(R_TRAVEL)].walker.speed > baseline.ai.agents[&FormId(R_TRAVEL)].walker.speed);
 
     // SetPackageFlag bit 13 (ALWAYS_RUN) + SetPackageLocationReference to MarkA reach Ai::begin and Ai::plan.
     let mut edited = sim(&f, &[R_TRAVEL]);

@@ -1,0 +1,17 @@
+[[scenario]]
+name = "melee-pace-recovery-gecko"
+source = "#6083: as melee-pace-recovery, for a creature whose clips chain (a: keys) and whose style holds briefly: a young gecko (VCrTier1GeckoSmall, CSNVGecko). A combo ends after 3 blows, is never cut into by a power attack, and the recovery waits for the cut clip to play out (docs/design/combat-ai.md section 15.1)"
+note = "the ground and setup of melee-pace-recovery with the gecko alone. [observed: this branch before the clip rest, 2026-12-10] a new run 0.71-0.90 s after a combo's third blow cut at the gecko's a: key, and a power attack cut in at the key 0.82 s after the last blow; both are what the least gap below rules out"
+areas = ["combat", "creatures", "melee"]
+paths = ["engine/nvforever/src/npc_combat.rs", "engine/nvforever/src/attack_anims.rs", "crates/fnv-game/src/combat_style.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_CONSOLE = "1:killall;1.3:close", NVF_PLAY_TEST_LOOK = "2:75:0", NVF_PLAY_TEST_SCRIPT = "3:call:player:PlaceAtMe:VCrTier1GeckoSmall:1,3.2:moveto:0xFF000000:player:400:100:0,3.5:combat:0xFF000000:player" }
+args = ["--cell", "Goodsprings", "--pos=39511,-116487,6180", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 30
+expect = [
+  { re = 'ai \[[^\]]*\] VCrTier1GeckoSmall 0xFF000000: created by a script', label = "precondition: the gecko is 0xFF000000" },
+  { re = 'npc combat: 0xFF000000 swings at the player', min = 6, label = "the gecko fights the player" },
+  { re = 'npc combat: 0xFF000000 recovers from its blows for (?P<n>[\d.]+) s', range = [0.1, 0.35], all = true, label = "it recovers for its own, short Hold Timer" },
+  { re = 'npc combat: 0xFF000000 goes on its combo with \w+ \(blow (?P<n>\d+)\)', range = [2, 3], all = true, label = "its combos end after 3 blows" },
+  { re = 'npc melee pace: \d+ blows began a new run \(median [\d.]+ s, least (?P<n>[\d.]+) s\)', range = [1.25, 30], label = "no new run sooner than the base 1.2 s plus its least Hold Timer (0.71 before the clip rest)" },
+  { re = 'npc melee pace: .*; (?P<n>\d+) recoveries after a run of blows', range = [3, 100], label = "recoveries counted in the pace summary" },
+]

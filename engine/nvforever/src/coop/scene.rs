@@ -396,7 +396,10 @@ pub(super) fn step_beside(phys: &mut nvf_play::phys::PhysState, beside: &Beside)
     }
     let to = beside::choose(phys, beside).feet();
     phys.place_player(to, 60.0, 200.0);
-    Some(phys.player.as_ref().map_or(to, |c| c.feet))
+    let at = phys.player.as_ref().map_or(to, |c| c.feet);
+    // Where the host's script has the host is no fall for the guest either (#9615).
+    phys.put_by_game(at);
+    Some(at)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -550,6 +553,7 @@ pub(super) fn share_scene(
         if let Some(phys) = phys.as_deref_mut().filter(|p| p.player.is_some() && p.ready_at(host.feet)) {
             phys.place_player(host.feet, 60.0, 200.0);
             let feet = phys.player.as_ref().map_or(host.feet, |c| c.feet);
+            phys.put_by_game(feet);
             player.feet = feet;
             player.placed = Some(feet);
             player.heading = host.yaw;
@@ -1071,6 +1075,19 @@ mod tests {
         // Facing east, the right is south (-Y).
         let f = beside_slot([0.0, 0.0, 0.0], std::f32::consts::FRAC_PI_2, 1);
         assert!(f[0].abs() < 1e-3 && (f[1] + BESIDE).abs() < 1e-3);
+    }
+
+    /// #9615: a guest brought to a host whom a script put far under the land is where the
+    /// game put it: the fall-through rule reads `placed_at`, the place it is put at.
+    #[test]
+    fn a_guest_put_beside_a_host_under_the_land_is_placed_there() {
+        let mut phys = nvf_play::phys::PhysState::default();
+        phys.space = nvf_play::phys::cells::Space::Interior(7);
+        phys.cells.insert(nvf_play::phys::cells::PhysCell::Interior(7), Default::default());
+        phys.place_player([0.0; 3], 60.0, 200.0);
+        let at = step_beside(&mut phys, &beside_host([1000.0, 2000.0, -31_000.0], 0.0, 1, &[])).expect("put there");
+        assert_eq!(at[2], -31_000.0);
+        assert_eq!(phys.placed_at, Some(at));
     }
 
     /// #9549: a host in a corridor narrower than the step, with a room behind each wall or

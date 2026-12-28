@@ -39,7 +39,7 @@ fn plugin_bytes() -> Vec<u8> {
     .concat();
     let npcs = [
         record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player")), sub(b"ACBS", acbs(0, 100))]),
-        record(b"NPC_", 0, COMP_BASE, &[sub(b"EDID", z("CompBase")), sub(b"FULL", z("Boone")), sub(b"ACBS", acbs(0, 200))]),
+        record(b"NPC_", 0, COMP_BASE, &[sub(b"EDID", z("CompBase")), sub(b"FULL", z("Brock")), sub(b"ACBS", acbs(0, 200))]),
         record(b"NPC_", 0, UNLISTED_BASE, &[sub(b"EDID", z("UnlistedCompBase")), sub(b"FULL", z("Raider")), sub(b"ACBS", acbs(0, 80))]),
     ]
     .concat();
@@ -161,7 +161,7 @@ fn ccc_hud_bridge_drives_avatar_bar_commands_settings_and_crosshair_tiles() {
     let mut g = game(&f);
 
     // Seed config/ccc_avatars.ini and run CCCOnLoad.
-    assert!(g.mod_files.write_bytes("config\\ccc_avatars.ini", b"; avatars\nBoone=boone\n"));
+    assert!(g.mod_files.write_bytes("config\\ccc_avatars.ini", b"; avatars\nBrock=boone\n"));
     query(&mut g, "CCCOnLoad");
 
     // Configure bar layout and visibility -> AvatarsBar\visible becomes 1.
@@ -177,7 +177,7 @@ fn ccc_hud_bridge_drives_avatar_bar_commands_settings_and_crosshair_tiles() {
     query(&mut g, "CCCSetFloat 30 99\nCompRef.CCCSetTrait 40 0");
     assert_eq!(query(&mut g, "SetFunctionValue (CompRef.CCCSetFollowState 0)"), XVal::Num(0.0));
     query(&mut g, "CompRef.CCCSetTrait 0 0");
-    assert_eq!(g.ui_tree.get_string("HUDMainMenu\\JIPCCCHUDDisplay\\AvatarsBar\\AvatarBox0\\CompName\\string").as_deref(), Some("Boone"));
+    assert_eq!(g.ui_tree.get_string("HUDMainMenu\\JIPCCCHUDDisplay\\AvatarsBar\\AvatarBox0\\CompName\\string").as_deref(), Some("Brock"));
     assert_eq!(
         g.ui_tree.get_string("HUDMainMenu\\JIPCCCHUDDisplay\\AvatarsBar\\AvatarBox0\\CompAvatar\\filename").as_deref(),
         Some("jazzisparis\\ccc\\avatar_boone.dds")
@@ -211,7 +211,7 @@ fn ccc_hud_bridge_drives_avatar_bar_commands_settings_and_crosshair_tiles() {
     assert_eq!(g.ui_tree.get_float("HUDMainMenu\\JIPCCCHUDDisplay\\CommandsBar\\Command0\\_CmdType"), Some(7.0));
     assert_eq!(g.ui_tree.get_string("HUDMainMenu\\JIPCCCHUDDisplay\\CommandsBar\\CommandLabel\\string").as_deref(), Some("Attack Target"));
     assert_eq!(g.ui_tree.get_float("HUDMainMenu\\JIPCCCHUDDisplay\\Crosshair\\_Targeting"), Some(4.0));
-    assert_eq!(g.ui_tree.get_string("HUDMainMenu\\JIPCCCHUDDisplay\\Crosshair\\string").as_deref(), Some("Attack Boone (15 ft.)"));
+    assert_eq!(g.ui_tree.get_string("HUDMainMenu\\JIPCCCHUDDisplay\\Crosshair\\string").as_deref(), Some("Attack Brock (15 ft.)"));
     assert_eq!(g.ui_tree.get_float("HUDMainMenu\\JIPCCCHUDDisplay\\SettingsMenu\\SettingsStats\\STRBar\\_Value"), Some(8.0));
     assert_eq!(g.ui_tree.get_float("HUDMainMenu\\JIPCCCHUDDisplay\\SettingsMenu\\SettingsStats\\HeadLimb\\_Value"), Some(95.0));
     assert_eq!(g.ui_tree.get_string("HUDMainMenu\\JIPCCCHUDDisplay\\SettingsMenu\\SettingsStats\\CompLevel\\string").as_deref(), Some("12"));
@@ -258,7 +258,7 @@ fn ccc_cold_load_reinjects_hud_prefab_and_resolves_avatar_textures() {
     g.ui_tree.load_menu(&src, "menus\\main\\hud_main_menu.xml").unwrap();
     g.ui_tree.update();
     g.ui_files = Some(Box::new(src));
-    assert!(g.mod_files.write_bytes("config\\ccc_avatars.ini", b"Boone=boone\nED-E=eyebot\n"));
+    assert!(g.mod_files.write_bytes("config\\ccc_avatars.ini", b"Brock=boone\nBO-T=eyebot\n"));
 
     // Before any CCC* call (vanilla or cold-load start), prefab is not injected and INI is untouched.
     assert!(!g.ui_tree.is_loaded("HUDMainMenu\\JIPCCCHUDDisplay"));

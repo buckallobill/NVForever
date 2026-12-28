@@ -24,6 +24,9 @@ pub struct OtherState {
     /// completion or ClearActiveQuest until another active quest has an open objective)
     /// [observed: 2026-11-25, FNV 1.4.0.525 + JIP LN 57.30, w6d9p2_05_getcurrentobjective_details].
     pub last_current_objective: i32,
+    /// The loaded save kept `last_current_objective` (`GameSnapshot::current_objective`,
+    /// #9930), so [`crate::game::Game::refresh_current_objective`] leaves it alone. Not saved.
+    pub current_objective_saved: bool,
     /// The plugin and the script whose code made the extender call now running
     /// (`Exec::ext_call`); "" and `None` for the console, a query or a runtime script.
     pub plugin: String,

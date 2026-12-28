@@ -1,0 +1,15 @@
+[[scenario]]
+name = "flamer-flame-from-the-side"
+source = "#10206: the flamer's flame was a sparse run of puffs; its puffs are born at the muzzle, for longer than the projectile's flight (docs/spec-notes/particles.md §5.1)"
+note = "A burst of ten shots, then one single shot, seen from the side at 1,000 units at 01:00. By eye: a dense flame that starts at the muzzle and thins out by about 600 to 800 units, no gaps between puffs, nothing left about 0.9 s after the last shot"
+areas = ["combat", "particles", "shot-fx"]
+paths = ["engine/nvforever/src/shot_fx.rs", "engine/nvforever/src/particles.rs", "engine/nvf-assets/src/particles.rs"]
+env = { NVF_PLAY_TEST_EQUIP = "0000432D", NVF_PLAY_TEST_GIVE = "00029371:200", NVF_PLAY_TEST_LOOK = "2:46:0", NVF_PLAY_TEST_CONTROL = "2.5:view,2.7:zoom=1000,2.9:orbit=90:5,3:weapon,6:fire,6.125:fire,6.25:fire,6.375:fire,6.5:fire,6.625:fire,6.75:fire,6.875:fire,7:fire,7.125:fire,10:fire", NVF_PLAY_TEST_SHOTS = "6.3:flame_side_burst_1.png,6.6:flame_side_burst_2.png,6.9:flame_side_burst_3.png,7.2:flame_side_burst_4.png,8.3:flame_side_after.png,10.15:flame_side_single_1.png,10.3:flame_side_single_2.png,10.5:flame_side_single_3.png,11:flame_side_single_after.png" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--pos=-67900,1400,8500", "--hour", "1"]
+run_seconds = 13
+expect = [
+  { re = 'shot fx: projectile FlameProjectile is a flame: it stands at the muzzle for one pass of its emitters, (?P<n>[\d.]+) s', range = [0.2, 0.4], label = "the flame stands about as long as the original's puffs are born (0.31 s)" },
+  { re = 'shot fx: (?P<n>\d+) flames stood at the muzzle', range = [1, 100], label = "flames stood at the muzzle" },
+  { re = 'particles: add-on node 36 ' },
+  "Screenshot saved to flame_side_single_after.png",
+]

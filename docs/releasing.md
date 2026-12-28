@@ -64,3 +64,45 @@ Notes:
   one, at the same place in the package job.
 - A newly signed program can still meet a SmartScreen warning until the certificate has
   built up download reputation.
+
+## DXC, the DX12 shader compiler (#10259)
+
+On DX12 the game compiles its shaders with `dxcompiler.dll` when the file is beside
+`nvforever.exe`, and with Windows' own FXC otherwise. FXC takes seconds per pipeline, so a
+start without DXC comes up on a mostly flat view (#10259, measured there). The owner decided
+on 2026-12-27 to ship DXC once its licence was confirmed. Microsoft's ready-made DLL is not
+shipped (its terms could not be confirmed). The project builds the DLL itself from the
+NCSA-licensed source; `dxil.dll` is not needed.
+
+1. **Build it, by hand:** Actions → **dxc** → Run workflow (`.github/workflows/dxc.yml`).
+   It checks out microsoft/DirectXShaderCompiler at the tag and full commit pinned in
+   `tools/release/dxc/dxc.json`, with its submodules, checks that the tag still names that
+   commit, and builds the `dxcompiler` target only (x64, Release, the project's predefined
+   CMake cache, with its tests and the DXBC converter turned off). The artifact `dxc-<tag>` holds `dxcompiler.dll`, `dxcompiler.dll.sha256`,
+   `BUILD-INFO.txt`, `LICENSE.TXT` and `ThirdPartyNotices.txt`. No secrets. It is not one
+   of the checks and runs on nothing else.
+2. **Pin its checksum:** put the SHA-256 from `dxcompiler.dll.sha256` in
+   `dxcompiler_sha256` in `tools/release/dxc/dxc.json`, in a pull request.
+3. **Keep the file where the builds find it:** the artifact expires after 90 days, so the
+   zip must be kept somewhere lasting. Then set the repository variable `DXC_URL` (Settings →
+   Secrets and variables → Actions → Variables) to the zip's download address. Where to
+   keep it (for example an asset of a release of its own) is for the owner to decide.
+4. From then on `build.yml`'s package job, and so release.yml, nightly.yml and profiler.yml,
+   fetches the zip, checks `dxcompiler.dll` against the pinned checksum, signs it with the
+   programs when there is a certificate, and puts it in the Windows zip beside the exe with
+   `DXC-LICENSE.TXT` and `DXC-ThirdPartyNotices.txt`. `THIRD-PARTY-LICENSES.txt` names them.
+
+What the step does when something is wrong (`tools/release/dxc.py stage`):
+
+| Case | Result |
+|---|---|
+| `DXC_URL` unset, or the zip has no `dxcompiler.dll` | a warning in the run; the package ships without DXC (DX12 on FXC) |
+| no checksum pinned, no file | a warning; ships without DXC |
+| a file, but no checksum pinned | the build fails: nothing unchecked is shipped |
+| a file that does not match the pinned checksum | the build fails |
+| a file without its licence texts | the build fails |
+| the download itself fails | the build fails |
+
+To update DXC: change the tag and commit in `dxc.json`, set `dxcompiler_sha256` to `null`,
+run **dxc**, and go on from step 2. `WGPU_DX12_COMPILER` (wgpu's own variable) still
+overrides the choice on a player's machine; `fxc` forces the old compiler.

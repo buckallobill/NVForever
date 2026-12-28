@@ -55,7 +55,7 @@ pub mod input;
 pub mod inventory_menu;
 pub mod item_card;
 pub mod item_mod_menu;
-pub mod layout;
+pub use nvf_ui::tiles::layout;
 #[cfg(test)]
 mod global_text_width_tests;
 #[cfg(test)]

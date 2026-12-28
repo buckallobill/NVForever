@@ -6,6 +6,10 @@ use fnv_sim::FormId;
 /// What these commands keep for the session.
 #[derive(Debug, Default)]
 pub struct Unlisted2State {
+    /// Script-visible global toggle. No movement restriction was established.
+    pub no_movement_combat: bool,
+    /// Invalidate the sky layers once, even for repeated requests in one frame.
+    pub reset_clouds: bool,
     /// The game was started from the New Game menu and no save has been loaded since.
     pub new_game: bool,
     /// SetRaceVoice / SetRaceAgeRace for the session: (race, voice, second) -> form.

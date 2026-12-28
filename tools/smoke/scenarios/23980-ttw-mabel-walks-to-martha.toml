@@ -1,0 +1,22 @@
+[[scenario]]
+name = "ttw-mabel-walks-to-martha"
+source = "issue #9491 (player report R-5P5TCUBL, Tale of Two Wastelands): Mabel Henderson (0x0A025090) stuck at (432, 3972) before her chair 0x0A036E2E and began the talk of her package MQ04MabelTalktoMartha with Martha Simpson from 1,759 units; the second half is fixed (#9678), the first is not"
+note = "Needs Tale of Two Wastelands' masters in the Data folder (skipped otherwise). --cell Vault112a stands in for the pod; the player is put in the square (beside the dog MQ04Doc) at 5 s. MQ04 at stage 10 is enough: in the runs so far (2026-12-28, build 44c36f7748) she sets out by herself 6 s in, 5,767 units and a door away, stands still at (568, 3573) for about half a minute, opens the door 0x0A01E8AE of the Simpson house, where Martha is, and is through it at about 58 s. Two people out of the loaded area never begin such a talk (`Ai::talk_step_far`: talking waits for the high process), so the player is put beside Martha, wherever she is by then, at 70 s. What the scene does not show: the talk held out in the square, as in the report, and Mabel getting up from the chair the report has her stuck at, which she was never on. The 150 units are the distance for a package that gives none of its own. Passes in the game (2026-12-28, build 44c36f7748): the talk begins at 77 s, from 150 units."
+areas = ["ai", "dialogue", "packages", "ttw"]
+paths = ["crates/fnv-ai/src/carry.rs", "crates/fnv-ai/src/goal.rs", "engine/nvforever/src/residents.rs", "engine/nvforever/src/furniture.rs", "engine/nvf-play/src/phys.rs"]
+data_files = ["Fallout3.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "4:setstage MQ04 10;5:player.moveto 0A06023C 0 100 0;5.5:close", NVF_PLAY_TEST_SCRIPT = "70:moveto:player:MarthaSimpsonRef:0:100:0" }
+args = ["--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--cell", "Vault112a", "--play", "--hour", "12", "--no-voice", "--no-messages", "--npc-packages", "all"]
+run_seconds = 200
+timeout = 900
+order = [[
+  { re = 'MabelHendersonRef: (walks|runs) up to MarthaSimpsonRef to talk \(MQ04MabelTalktoMartha\)', label = "Mabel sets out for Martha" },
+  { re = 'MabelHendersonRef: starts a conversation with MarthaSimpsonRef from \d+ units \(MQ04MabelTalktoMartha\)', label = "and talks to Martha" },
+  { re = 'MabelHendersonRef: has talked \(MQ04MabelTalktoMartha\)', label = "to the end" },
+]]
+expect = [
+  { re = 'MabelHendersonRef: starts a conversation with MarthaSimpsonRef from (?P<n>\d+) units \(MQ04MabelTalktoMartha\)', range = [0, 150], all = true, label = "never from farther than the standard talking distance (goal::STANDARD_TALK_DISTANCE)" },
+]
+forbid = [
+  { re = 'actor 0A025090 has no room for its body on the way ahead after \d+ tries and no way around', label = "her walk ends where she stands" },
+]

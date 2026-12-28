@@ -597,7 +597,14 @@ pub fn mark_for_delete(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, Stri
         return none();
     }
     let r = ctx.subject()?;
-    g.extra.entry(r).or_default().marked_for_delete = true;
+    // Claim the deletion before running scripts: a handler can call MarkForDelete again.
+    let extra = g.extra.entry(r).or_default();
+    let marked = extra.marked_for_delete;
+    extra.marked_for_delete = true;
+    // Engine shots keep their own retirement path, with owner and weapon still readable.
+    if !marked && g.world.peek(r).is_some_and(|s| !s.deleted() && !s.shot && g.data.sig(s.base) == Some(*b"PROJ")) {
+        (crate::ext_calls::EXTENDER.showoff_projectile_destroy)(g, r);
+    }
     g.world.set_deleted(r, true).map_err(|e| e.to_string())?;
     // Gone for good: what scripts had it do ends, as on Disable (#7043).
     drop_orders(g, r);

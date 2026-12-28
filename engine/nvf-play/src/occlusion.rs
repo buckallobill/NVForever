@@ -207,7 +207,7 @@ fn nearer_eye(eye: [f32; 3], second: Option<&SecondListener>, at: [f32; 3]) -> [
 /// Sets each placed sound's muffle from the rays (see the module notes); runs after every
 /// sound of the frame has been started and panned, before they are handed to the output.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn occlude(
+pub fn occlude(
     settings: Option<Res<SfxSettings>>,
     mut occ: ResMut<Occlusion>,
     phys: Option<ResMut<PhysState>>,

@@ -1482,8 +1482,8 @@ mod tests {
 
     #[test]
     fn refusals_name_the_chip_and_the_casino() {
-        assert_eq!(refusal_line(Closed::NoChips, "Gommorah", "Gomorrah Chip"), "You need Gomorrah Chips to play here.");
-        assert!(refusal_line(Closed::Banned, "The Tops", "x").contains("The Tops"));
+        assert_eq!(refusal_line(Closed::NoChips, "Gallaway", "Gallaway Chip"), "You need Gallaway Chips to play here.");
+        assert!(refusal_line(Closed::Banned, "The Kegs", "x").contains("The Kegs"));
     }
 
     // ---- the menu at a shared table, through the real systems (`follow`, `apply`, `step`),

@@ -201,6 +201,10 @@ mod wake_talk {
     }
 
     fn sleeper() -> Runtime {
+        sleeper_state().rt.unwrap()
+    }
+
+    fn sleeper_state() -> ScriptState {
         let base = record(b"NPC_", 0, 0x801, &[]);
         let actor = record(b"ACHR", 0, NPC.0, &[sub(b"NAME", 0x801u32.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24])]);
         let quest = record(b"QUST", 0, 0xa05, &[sub(b"DATA", vec![1, 50, 0, 0, 0, 0, 0, 0])]);
@@ -213,11 +217,65 @@ mod wake_talk {
         let interior = group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cell(HERE, "Room", &actors)));
         let bytes = [tes4(), top(b"NPC_", &base), top(b"CELL", &interior), top(b"QUST", &quest), top(b"DIAL", &dial)].concat();
         let plugin = fnv_esm::Plugin::parse(&bytes, "Sleeper.esm".into()).unwrap();
-        let mut rt = ScriptState::over_plugins(&[plugin]).rt.unwrap();
+        let mut state = ScriptState::over_plugins(&[plugin]);
+        let rt = state.rt.as_mut().unwrap();
         rt.game.player_entered(Some(HERE));
         rt.game.start_quest(FormId(0xa05));
         rt.game.set_furniture_use(NPC, Some(FurnitureUse { reference: BED, marker_id: 1, state: 3 }));
-        rt
+        state
+    }
+
+    /// The actor awake, with the played world outside the runtime as the engine has it.
+    fn awake(guest: bool) -> (ScriptState, SimState) {
+        let mut state = sleeper_state();
+        let rt = state.rt.as_mut().unwrap();
+        rt.game.set_furniture_use(NPC, None);
+        (rt.game.coop_guest, rt.game.party.remote) = (guest, guest);
+        let (forms, refs) = (rt.game.world.forms, rt.game.world.placed);
+        let mut sim = SimState { forms, refs, world: World::new(forms, refs, fnv_sim::SimConfig::default()) };
+        swap_world(rt, &mut sim);
+        sim.world.get(P).unwrap().cell = Some(HERE);
+        (state, sim)
+    }
+
+    /// #10267: the player's hand on an actor who has just gone through a load door: nothing
+    /// is activated and no conversation opens, straight or through bars. Before the door the
+    /// same press talks. A co-op guest's host is asked for the one and not for the other.
+    #[test]
+    fn an_actor_who_left_through_a_door_is_not_talked_to() {
+        type Press = fn(Option<&mut ScriptState>, &mut SimState, u32) -> Result<ByHand, String>;
+        for press in [activate_by_hand as Press, talk_by_hand as Press] {
+            for guest in [false, true] {
+                let run = |left: bool| {
+                    let (mut state, mut sim) = awake(guest);
+                    sim.world.get(NPC).unwrap().cell = Some(if left { THERE } else { HERE });
+                    let from = state.rt.as_ref().unwrap().game.events.len();
+                    let done = press(Some(&mut state), &mut sim, NPC.0).unwrap();
+                    let g = &state.rt.as_ref().unwrap().game;
+                    let talks = g.dialogue.is_some() || g.party.opening.is_some();
+                    (matches!(done, ByHand::Refused), talks, g.party.out.len(), g.events.len() > from)
+                };
+                let (refused, talks, asked, _) = run(false);
+                assert_eq!((refused, talks, asked), (false, true, usize::from(guest)), "in the room, guest {guest}");
+                assert_eq!(run(true), (true, false, 0, false), "gone, guest {guest}");
+            }
+        }
+    }
+
+    /// The same for one woken who is out of the door before the talk starts.
+    #[test]
+    fn a_woken_actor_who_left_is_not_talked_to() {
+        let mut rt = sleeper();
+        rt.game.world.get(P).unwrap().cell = Some(HERE);
+        assert!(matches!(rt.activate_as_player(NPC).unwrap(), ByHand::Woken(_)));
+        rt.game.set_furniture_use(NPC, None);
+        rt.game.world.get(NPC).unwrap().cell = Some(THERE);
+        rt.talk_when_awake();
+        assert!(rt.game.dialogue.is_none() && rt.game.wake_talk.is_none());
+        // Back in the room it is not owed the talk any more.
+        rt.game.world.get(NPC).unwrap().cell = Some(HERE);
+        rt.talk_when_awake();
+        assert!(rt.game.dialogue.is_none());
     }
 
     fn begin_exit(rt: &mut Runtime) {

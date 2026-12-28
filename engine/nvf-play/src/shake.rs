@@ -49,6 +49,22 @@
 //! [observed: R-TTHWKY4R] logged 19 of a mod's `aaaNudgeExplosion` and
 //! `aaaNudgeExplosion2` within 1.5 s at a corpse, felt as a strong shake after the kill).
 //! An explosion whose EXPL is not loaded shakes as before (by its distance alone).
+//!
+//! A script shakes the view too (#10355): JohnnyGuitar's SetCameraShake `multiplier
+//! seconds` shakes the view and the whole HUD, JIP's SetCameraShakeNoHUDShudder the view
+//! alone [documented: their pages; observed: docs/spec-notes/ext-jg7.md, "Camera shake and
+//! HUD shudder in the original"]. The HUD's part is as measured: every frame it jumps to a
+//! new place [`HUD_JUMP`] interface units from its rest, in a direction that keeps
+//! changing ([`ScriptShake::hud_jump`]), and does not fade [observed: 20.0 units, no fall in
+//! the 2 s watched, `SetCameraShake 2 3`]; when the seconds are up it is put back at its
+//! rest exactly ([`shake_hud`]). The rest is ours [design, not measured; observer check
+//! 10355-script-camera-shake]: the jump is the same whatever the multiplier; the view
+//! shakes as an explosion's shake of strength `multiplier` would (1 a full explosion's, at
+//! most 2), steady for the seconds given and without fading, unscaled by the Scale
+//! Explosion Shake tweak (it is not an explosion); with an explosion's shake under way the
+//! stronger of the two leads; a second call replaces the first (0 seconds or a multiplier
+//! of 0 stops it); a menu holds it as it holds the explosions' shakes, and a shake under
+//! way when a save is loaded runs out on its own.
 
 use crate::combat::{Combat, ExplosionFx};
 use crate::player::Player;
@@ -140,6 +156,129 @@ pub fn felt_radius(e: &ExplosionFx, combat: Option<&fnv_combat::CombatForms>, fx
     Some(x.radius)
 }
 
+/// How far the HUD jumps from its rest during a script's shake, interface units (960 to
+/// the view's height) [observed: 20.0 of HUDMainMenu's units, module notes].
+pub const HUD_JUMP: f32 = 20.0;
+/// How far the HUD's direction turns from one jump to the next, radians (the golden angle,
+/// so no two jumps in a row go the same way) [design].
+const JUMP_TURN: f32 = 2.399_963;
+/// The most seconds a script's shake lasts [design: a bound on what a script asks].
+const MOST_SCRIPT_SECS: f32 = 600.0;
+
+/// A script's camera shake under way (SetCameraShake, SetCameraShakeNoHUDShudder; module
+/// notes).
+#[derive(Resource, Default, Debug, Clone, PartialEq)]
+pub struct ScriptShake {
+    /// The view's shake, as an explosion's strength (0 to 2).
+    strong: f32,
+    /// Seconds left.
+    left: f32,
+    /// Whether the HUD shakes too.
+    hud: bool,
+    /// The HUD's jumps so far, for their direction.
+    jumps: u32,
+}
+
+impl ScriptShake {
+    /// A script asks for a shake of `multiplier` for `seconds`, the HUD with it when `hud`;
+    /// it replaces the one under way (module notes).
+    pub fn ask(&mut self, multiplier: f64, seconds: f64, hud: bool) {
+        let strong = if multiplier.is_finite() { multiplier.clamp(0.0, 2.0) as f32 } else { 0.0 };
+        let secs = if seconds.is_finite() { (seconds as f32).clamp(0.0, MOST_SCRIPT_SECS) } else { 0.0 };
+        *self = Self { strong, left: if strong > 0.0 { secs } else { 0.0 }, hud, jumps: self.jumps };
+    }
+
+    /// Whether a shake is under way.
+    pub fn on(&self) -> bool {
+        self.left > 0.0
+    }
+
+    /// `dt` seconds of play.
+    pub fn age(&mut self, dt: f32) {
+        self.left = (self.left - dt.max(0.0)).max(0.0);
+    }
+
+    /// The view's shake now, as an explosion's strength.
+    pub fn view(&self) -> f32 {
+        if self.on() { self.strong } else { 0.0 }
+    }
+
+    /// The HUD's place for this frame, interface units from its rest (x right, y down), or
+    /// `None` when it rests.
+    pub fn hud_jump(&mut self) -> Option<Vec2> {
+        if !self.on() || !self.hud {
+            return None;
+        }
+        self.jumps = (self.jumps + 1) % 100_000;
+        let a = self.jumps as f32 * JUMP_TURN;
+        Some(Vec2::new(a.cos(), a.sin()) * HUD_JUMP)
+    }
+}
+
+/// The HUD's roots, the ones `tm` hides (`crate::free_cam`'s `hide_menus`), and the tile
+/// HUD's ([`crate::tiles::draw::HudTiles`]).
+type HudRoots = Or<(
+    With<crate::hud::HudRoot>,
+    With<crate::tiles::vanilla::EnemyPiece>,
+    With<crate::reticle::Root>,
+    With<crate::corner_messages::AreaRoot>,
+    With<crate::quest_messages::AreaRoot>,
+    With<crate::tiles::vanilla::LimbRoot>,
+    With<crate::tiles::vanilla::WordsRoot>,
+    With<crate::tiles::vanilla::MeterRoot>,
+    With<crate::tiles::vanilla::BreathRoot>,
+    With<crate::radiation::MeterRoot>,
+    With<crate::tiles::draw::HudTiles>,
+)>;
+
+/// Moves the HUD's roots for a script's shake and puts them back at their rest once it is
+/// over (module notes). `rest` keeps each moved root's own translation; a root with one of
+/// its own (not zero) is left where it is. While the game does not play the HUD holds its
+/// place.
+fn jump_hud<'a>(shake: &mut ScriptShake, playing: bool, rest: &mut Vec<(Entity, Val2)>, roots: impl Iterator<Item = (Entity, Mut<'a, UiTransform>)>) {
+    if !shake.on() || !shake.hud {
+        if rest.is_empty() {
+            return;
+        }
+        for (e, mut t) in roots {
+            if let Some(&(_, was)) = rest.iter().find(|r| r.0 == e) {
+                t.translation = was;
+            }
+        }
+        rest.clear();
+        info!("shake: the HUD is back at rest");
+        return;
+    }
+    if !playing {
+        return;
+    }
+    let Some(jump) = shake.hud_jump() else { return };
+    let _hud = crate::interface::hud_units();
+    let to = Val2::new(crate::interface::u(jump.x), crate::interface::u(jump.y));
+    for (e, mut t) in roots {
+        if !rest.iter().any(|r| r.0 == e) {
+            if !matches!(t.translation, Val2 { x: Val::Px(0.0) | Val::Auto, y: Val::Px(0.0) | Val::Auto }) {
+                continue;
+            }
+            rest.push((e, t.translation));
+        }
+        t.translation = to;
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn shake_hud(
+    state: Res<State<crate::PlayState>>,
+    mut shake: ResMut<ScriptShake>,
+    mut rest: Local<Vec<(Entity, Val2)>>,
+    mut roots: Query<(Entity, &mut UiTransform), (HudRoots, Without<crate::hud_readability::HudSize>)>,
+) {
+    if rest.is_empty() && !(shake.on() && shake.hud) {
+        return;
+    }
+    jump_hud(&mut shake, *state.get() == crate::PlayState::Playing, &mut rest, roots.iter_mut());
+}
+
 /// The shakes under way: strength (0 to 1), seconds left, their whole length.
 #[derive(Resource, Default)]
 struct Shakes(Vec<(f32, f32, f32)>);
@@ -179,7 +318,15 @@ fn shake(
     mut shakes: ResMut<Shakes>,
     mut cams: Query<&mut Transform, With<PlayerCamera>>,
     mut push_logged: Local<bool>,
+    (mut script, mut asked): (Option<ResMut<crate::script::ScriptState>>, ResMut<ScriptShake>),
 ) {
+    if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+        use fnv_extender::traits::NvseJg7Game as _;
+        for (multiplier, seconds, hud) in rt.game.take_camera_shakes() {
+            asked.ask(multiplier, seconds, hud);
+            info!("shake: a script shakes the view{} for {seconds:.2} s (multiplier {multiplier})", if hud { " and the HUD" } else { "" });
+        }
+    }
     for e in booms.read() {
         let Some(p) = player.as_deref() else { continue };
         let d = Vec3::from(p.feet).distance(Vec3::from(e.point));
@@ -210,7 +357,9 @@ fn shake(
         s.1 -= dt;
     }
     shakes.0.retain(|s| s.1 > 0.0);
-    let amount = strength(&shakes.0) * scale.0.max(0.0);
+    let ours = asked.view();
+    asked.age(dt);
+    let amount = (strength(&shakes.0) * scale.0.max(0.0)).max(ours);
     if amount <= 0.0 {
         return;
     }
@@ -223,9 +372,12 @@ pub struct ShakePlugin;
 
 impl Plugin for ShakePlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<ShakeScale>().init_resource::<GoreShake>().init_resource::<Shakes>().add_message::<ExplosionFx>().add_systems(
+        app.init_resource::<ShakeScale>().init_resource::<GoreShake>().init_resource::<Shakes>().init_resource::<ScriptShake>().add_message::<ExplosionFx>().add_systems(
             Update,
-            shake.in_set(PlaySet::Physics).after(crate::control::place_camera).after(crate::script_camera::script_camera).after(crate::free_cam::fly).after(crate::dialogue_orbit::orbit),
+            (
+                shake.in_set(PlaySet::Physics).after(crate::control::place_camera).after(crate::script_camera::script_camera).after(crate::free_cam::fly).after(crate::dialogue_orbit::orbit),
+                shake_hud.in_set(PlaySet::Ui),
+            ),
         );
         crate::settings::add_setting(
             app,
@@ -246,6 +398,92 @@ impl Plugin for ShakePlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #10355: SetCameraShake's HUD jumps always the measured distance, in a direction
+    /// that changes from one frame to the next, for the seconds asked; NoHUDShudder's
+    /// shake leaves the HUD alone.
+    #[test]
+    fn a_scripts_shake_jumps_the_hud_for_its_seconds() {
+        let mut s = ScriptShake::default();
+        assert!(!s.on() && s.view() == 0.0 && s.hud_jump().is_none(), "nothing asked: still");
+        s.ask(2.0, 3.0, true);
+        assert_eq!(s.view(), 2.0);
+        let jumps: Vec<Vec2> = (0..60).map(|_| s.hud_jump().unwrap()).collect();
+        for w in jumps.windows(2) {
+            assert!((w[0].length() - HUD_JUMP).abs() < 1e-3 && (w[1].length() - HUD_JUMP).abs() < 1e-3);
+            assert!(w[0].angle_to(w[1]).abs() > 0.5, "a new direction every jump: {w:?}");
+        }
+        s.age(2.9);
+        assert_eq!(s.view(), 2.0, "no fading");
+        assert!(s.hud_jump().is_some());
+        s.age(0.2);
+        assert!(!s.on() && s.view() == 0.0 && s.hud_jump().is_none(), "over after 3 s");
+        s.ask(1.0, 2.0, false);
+        assert_eq!(s.view(), 1.0);
+        assert!(s.hud_jump().is_none(), "NoHUDShudder: the view alone");
+        // A second call replaces the first; 0 seconds or a multiplier of 0 stops it.
+        s.ask(0.5, 1.0, true);
+        assert_eq!(s.view(), 0.5);
+        s.ask(2.0, 0.0, true);
+        assert!(!s.on());
+        s.ask(0.0, 5.0, true);
+        assert!(!s.on());
+        s.ask(f64::NAN, 5.0, true);
+        assert!(!s.on());
+        s.ask(9.0, f64::INFINITY, true);
+        assert!(!s.on(), "seconds that are no number shake nothing");
+        s.ask(9.0, 1.0, true);
+        assert_eq!(s.view(), 2.0, "at most 2");
+        assert!(turn(s.view(), 0.3).0.abs() <= 2.0 * MOST_TURN);
+    }
+
+    /// #10355: the HUD's roots move while the shake lasts and are back at their exact rest
+    /// after it, a menu holding them where they are; a root with a place of its own stays.
+    #[test]
+    fn the_hud_is_back_at_rest_after_a_scripts_shake() {
+        use bevy::ecs::system::RunSystemOnce as _;
+        let mut world = World::new();
+        let hud = world.spawn((crate::hud::HudRoot, Node::default())).id();
+        let own = world.spawn((crate::reticle::Root, Node::default(), UiTransform::from_translation(Val2::px(3.0, 4.0)))).id();
+        let other = world.spawn(Node::default()).id();
+        let mut shake = ScriptShake::default();
+        shake.ask(2.0, 1.0, true);
+        world.insert_resource(shake);
+        world.insert_resource(Rest::default());
+        #[derive(Resource, Default)]
+        struct Rest(Vec<(Entity, Val2)>);
+        let step = |world: &mut World, playing: bool, dt: f32| {
+            world
+                .run_system_once(move |mut s: ResMut<ScriptShake>, mut rest: ResMut<Rest>, mut roots: Query<(Entity, &mut UiTransform), HudRoots>| {
+                    jump_hud(&mut s, playing, &mut rest.0, roots.iter_mut());
+                    s.age(if playing { dt } else { 0.0 });
+                })
+                .unwrap();
+        };
+        let at = |world: &World, e: Entity| world.get::<UiTransform>(e).unwrap().translation;
+        let mut seen = Vec::new();
+        for _ in 0..10 {
+            step(&mut world, true, 0.05);
+            assert_ne!(at(&world, hud), Val2::ZERO, "moved");
+            seen.push(at(&world, hud));
+        }
+        assert!(seen.windows(2).all(|w| w[0] != w[1]), "a new place each frame");
+        let held = at(&world, hud);
+        step(&mut world, false, 0.05);
+        assert_eq!(at(&world, hud), held, "a menu holds it");
+        assert_eq!(at(&world, own), Val2::px(3.0, 4.0), "a root with a place of its own is left alone");
+        assert_eq!(at(&world, other), Val2::ZERO, "not the HUD's");
+        for _ in 0..30 {
+            step(&mut world, true, 0.05);
+        }
+        assert!(!world.resource::<ScriptShake>().on());
+        assert_eq!(at(&world, hud), Val2::ZERO, "back at its exact rest");
+        assert!(world.resource::<Rest>().0.is_empty());
+        // NoHUDShudder: the view shakes, the HUD stays.
+        world.resource_mut::<ScriptShake>().ask(2.0, 1.0, false);
+        step(&mut world, true, 0.05);
+        assert_eq!(at(&world, hud), Val2::ZERO);
+    }
 
     #[test]
     fn a_shake_dies_away_and_the_strongest_leads() {

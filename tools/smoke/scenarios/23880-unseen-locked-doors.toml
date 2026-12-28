@@ -1,0 +1,17 @@
+[[scenario]]
+name = "unseen-locked-doors"
+source = "[observed: base game, runs p109b to p115a, on issue #10201] docs/spec-notes/packages.md §8.1: with the player away, a locked door that opens in place does not close an actor's way, a locked load door does. Harland (HarlandREF) is behind REPCONStorageRoomDoor (0x0007F39A, opens in place); the ghouls upstairs (Ghoul1 0x00083502) have the load door REPCONMidToBasementDoor (0x000840AC) before them. None of them has a key"
+note = "The player is in Goodsprings. At 8 s the console gives VMS01's NightkinQuest the value that sends both on their way to the basement (REPCONHarlandRocketWalkPackageDUPLICATE000, REPCONGhoulRocketWalkPACKAGE); four hours of the Wait menu are their walks. The ghoul is the control: his line must stay. Before, Harland had the same line for his door"
+areas = ["ai", "packages", "nav"]
+paths = ["crates/fnv-ai/src/process.rs", "crates/fnv-ai/src/carry.rs", "crates/fnv-ai/src/arrive.rs", "crates/fnv-ai/tests/carry/unseen_doors.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.5", NVF_PLAY_TEST_CONSOLE = "8:set VMS01.NightkinQuest to 3;HarlandREF.evp;Ghoul1.evp;8.4:close;45:HarlandREF.getdistance 000CD777;45.2:Ghoul1.getincell RocketLabTop;45.5:close", NVF_PLAY_TEST_WAIT = "20:open,21:hours=4,22:accept" }
+args = ["--cell", "Goodsprings", "--play", "--hour", "10", "--no-voice", "--no-messages", "--npc-packages", "HarlandREF,Ghoul1"]
+run_seconds = 50
+expect = [
+  { re = 'console: GetDistance on HarlandREF >> (?P<n>[\d.]+)', range = [0, 700], label = "Harland is past the locked storage room door, at the rocket hatch" },
+  { re = 'console: GetInCell on Ghoul1 >> 1', label = "the ghoul is still upstairs" },
+  { re = 'Ghoul1: cannot reach the place of REPCONGhoulRocketWalkPACKAGE.*the way is closed by door 0x000840AC', label = "the locked load door still stops the ghoul" },
+]
+forbid = [
+  { re = 'HarlandREF: cannot reach the place of REPCONHarlandRocketWalkPackageDUPLICATE000', label = "the storage room door closes Harland's way" },
+]

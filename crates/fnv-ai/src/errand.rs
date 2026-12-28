@@ -633,7 +633,7 @@ impl Ai {
         for (_, object) in objects.into_iter().take(TRIES) {
             let Some(to) = goal::place_of_ref(game, object) else { continue };
             let params = self.path_params(game, actor);
-            let running = game.package_def(&package).is_some_and(|d| d.has(fnv_game::package::flags::ALWAYS_RUN));
+            let running = game.force_run(actor) || game.package_def(&package).is_some_and(|d| d.has(fnv_game::package::flags::ALWAYS_RUN));
             let speed = self.pace(game, actor, running);
             let own = Ai::walk_pace_of(game, actor, running, speed);
             let a = self.agents.get_mut(&actor).expect("listed");
@@ -885,11 +885,14 @@ impl Ai {
     }
 
     /// At what it uses: furniture it sits (or lies) on, anything else it stands at,
-    /// facing the way the object faces. Its goal is met.
+    /// facing the way the object faces. Its goal is met, but on furniture the package is
+    /// in use, not done ([`Game::package_in_use`], #9793).
     fn use_it(&mut self, game: &mut Game, actor: FormId, package: FormId, thing: Option<FormId>) {
+        let mut on_furniture = false;
         if let Some(t) = thing {
             let base = fnv_game::functions::base_of(game, t);
             if base.is_some_and(|b| game.data.furniture.contains_key(&b)) {
+                on_furniture = true;
                 self.set_using(game, actor, Some(t));
             } else {
                 let h = game.world.peek(t).map(|s| s.rot[2]).or_else(|| game.world.placed.get(t).map(|p| p.rot[2]));
@@ -900,7 +903,11 @@ impl Ai {
             }
         }
         self.log(game, actor, AiEvent::UsesAt { package, thing });
-        game.package_goal_met(actor);
+        if on_furniture {
+            game.package_in_use(actor);
+        } else {
+            game.package_goal_met(actor);
+        }
     }
 
     // ---- Ambush ------------------------------------------------------------------

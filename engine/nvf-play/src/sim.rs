@@ -168,11 +168,11 @@ mod tests {
             voice_filter: false,
             data: BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None }),
         };
-        let sim = test_world::sim(vec![actor(0x10, None), actor(0x11, Some("Deathclaw")), actor(0x12, Some(""))], vec![test_world::placed(0x20, 0x10), test_world::placed(0x21, 0x11), test_world::placed(0x22, 0x12)]);
+        let sim = test_world::sim(vec![actor(0x10, None), actor(0x11, Some("Fenlurker")), actor(0x12, Some(""))], vec![test_world::placed(0x20, 0x10), test_world::placed(0x21, 0x11), test_world::placed(0x22, 0x12)]);
         // The log's name falls back on the Editor ID; the screen's does not.
         assert_eq!(sim.ref_name(None, 0x20).as_deref(), Some("Edid10"));
         assert_eq!(sim.ref_shown_name(None, 0x20), None);
-        assert_eq!(sim.ref_shown_name(None, 0x21).as_deref(), Some("Deathclaw"));
+        assert_eq!(sim.ref_shown_name(None, 0x21).as_deref(), Some("Fenlurker"));
         assert_eq!(sim.ref_shown_name(None, 0x22), None);
         assert_eq!(sim.ref_shown_name(None, 0x99), None);
     }

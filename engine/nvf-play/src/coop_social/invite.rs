@@ -176,7 +176,7 @@ mod tests {
     #[test]
     fn the_prompt_names_the_sender() {
         assert_eq!(invite_line("Courier Six", Kind::Duel), "Courier Six would like to duel");
-        assert_eq!(invite_line("Benny", Kind::Trade), "Benny would like to trade");
+        assert_eq!(invite_line("Lenny", Kind::Trade), "Lenny would like to trade");
         assert_eq!(invite_line("Ana", Kind::Trade), "Ana would like to trade");
         assert_eq!(invite_line("Ana", Kind::Caravan), "Ana would like to play Caravan");
     }

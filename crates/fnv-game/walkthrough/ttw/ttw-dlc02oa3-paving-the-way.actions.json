@@ -34,7 +34,7 @@
     {"op": "get_item_count", "of": "player", "item": "DLC02Charges", "label": "charges (2)"},
     {"op": "note", "text": "Sergeant Montgomery leads the Strike Team (the optional objective 17): the player talks to him before picking the team."},
     {"op": "move_player", "to": "DLC02MontgomeryRef"},
-    {"op": "talk", "actor": "DLC02MontgomeryRef", "label": "montgomery: working together again, sir"},
+    {"op": "talk", "actor": "DLC02MontgomeryRef", "label": "montgomery: together again"},
     {"op": "choose", "topic": "DLC02OA3MontgomeryStart01", "label": "at ease"},
     {"op": "choose", "topic": "DLC02OA3MontgomeryStart05", "label": "all in a day's work"},
     {"op": "choose", "topic": "DLC02OA3MontgomeryStart07", "label": "let's get to it"},

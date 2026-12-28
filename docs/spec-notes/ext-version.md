@@ -203,12 +203,20 @@ low.
     GetPluginVersion, "usually the version times 100"]. For the plugins read on the owner's
     install that figure is at or under the number the game gave (JIP 57.30, JohnnyGuitar
     5.28 → 528, ShowOff 1.83 → 184 read, kNVSE 30 → 37 read), so it is a floor.
-  - `"SUP NVSE Plugin"`, `"JIP PP LN"`, `"AnhNVSE"`, `"Extensions for NVSE"` (NX) and
-    `"UI Organizer Plugin"` at 9999 [design: no page names a version and none was read;
-    §4, too high is safer than too low; `fnv_script::vm::jip::UNOBSERVED_VERSION`], to be
-    replaced by the numbers read in the original (observer check 118). UIO has no script
-    functions; the engine reads its `uio\public` lists itself (menu-xml.md), which is
-    what a mod asking for it needs.
+  - `"SUP NVSE Plugin"`, `"JIP PP LN"`, `"AnhNVSE"`, and `"Extensions for NVSE"` (NX) at
+    9999 [design: no page names a version and none was read; §4, too high is safer than
+    too low; `fnv_script::vm::jip::UNOBSERVED_VERSION`], to be replaced by the numbers
+    read in the original (observer check 118).
+  - `"UI Organizer Plugin"` at `230` [documented: §2a registered name `"UI Organizer
+    Plugin"`; observed: 2026-12-27, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE
+    6.4.9 + UIO - User Interface Organizer v2.30
+    (https://www.nexusmods.com/newvegas/mods/57174), 10 official base masters,
+    `GSDocMitchellHouse` (`0x00103DF9`), isolated staging copy, probe
+    `w4c_b4_10_optional_dll_versions` in `tools/capture/nvse/catalogs/wave4c_extenders.json`
+    (`GetPluginVersion "UI Organizer Plugin"` returned `230`); zero DLL
+    or source consulted]. UIO has no script functions; the engine reads `uio\supported.txt`
+    and `uio\public\*.txt` directly (`menu-xml.md`), which is what mods asking for UIO
+    230 need.
   - [documented: [GECK wiki GetPluginVersion](https://geckwiki.com/index.php/GetPluginVersion),
     §2a] The table pairs “Climate Control NVSE” with “ClimateControl” and
     gives no version for that row. The [public Nexus release](https://www.nexusmods.com/newvegas/mods/77205)
@@ -338,5 +346,5 @@ testing beyond the synthetic clean-room E2E suite.
 
 The version/revision/beta split of 6.4.9; GetPluginVersion's name matching (case,
 spaces); plugins newer than the wiki's list; the versions of SUP, JIP PP LN, AnhNVSE, NX,
-UIO, CacheUI, hNVSE and Plugins+, the registered names and versions of One111,
+CacheUI, hNVSE and Plugins+, the registered names and versions of One111,
 ppNVSE and vheyes-nvse (ITR's raw capture rows: observer check 9040-itr-plugin-version), and IsDLLLoaded's file names for all of them (observer check 118).

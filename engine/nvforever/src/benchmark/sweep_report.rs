@@ -979,40 +979,12 @@ mod tests {
         assert_eq!(report.revision_unavailable.as_deref(), Some("no git"));
     }
 
-    /// `a` and `b` alike, numbers within a relative 1e-12 (`at`: where, for the message).
-    fn same_json(a: &serde_json::Value, b: &serde_json::Value, at: &str) {
-        use serde_json::Value;
-        match (a, b) {
-            (Value::Number(x), Value::Number(y)) => {
-                let (x, y) = (x.as_f64().unwrap(), y.as_f64().unwrap());
-                assert!((x - y).abs() <= 1e-12 * x.abs().max(y.abs()).max(1.0), "{at}: {x} against {y}");
-            }
-            (Value::Array(x), Value::Array(y)) => {
-                assert_eq!(x.len(), y.len(), "{at}: lengths");
-                for (i, (x, y)) in x.iter().zip(y).enumerate() {
-                    same_json(x, y, &format!("{at}[{i}]"));
-                }
-            }
-            (Value::Object(x), Value::Object(y)) => {
-                assert_eq!(x.keys().collect::<Vec<_>>(), y.keys().collect::<Vec<_>>(), "{at}: keys");
-                for (k, v) in x {
-                    same_json(v, &y[k], &format!("{at}.{k}"));
-                }
-            }
-            _ => assert_eq!(a, b, "{at}"),
-        }
-    }
-
     #[test]
     fn the_report_round_trips_and_names_no_path() {
         let report = raw().analyse(Ok("abc".into()));
         let json = serde_json::to_string_pretty(&report).unwrap();
         let back: SweepReport = serde_json::from_str(&json).unwrap();
-        // Equal but for the last bit of a float: serde_json prints each float in its shortest
-        // exact form, but reads a long one back without `float_roundtrip` (not enabled in
-        // this workspace) possibly a unit in the last place off; the noise, a median times
-        // 1.048..., has all seventeen digits.
-        same_json(&serde_json::to_value(&back).unwrap(), &serde_json::to_value(&report).unwrap(), "");
+        assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&report).unwrap());
         assert!(json.contains("\"schema_version\": 1"));
         assert!(json.contains("\"baseline_rows\""));
         assert!(json.contains("\"noise\""));

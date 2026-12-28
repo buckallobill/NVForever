@@ -1,0 +1,15 @@
+[[scenario]]
+name = "ttw-purity-gift-shop-rubble"
+source = "issue #9495 (three player reports, Tale of Two Wastelands): R-PNURXNG4, in Project Purity's gift shop the player bumps into dirt with a raised tile: PPurity02, stopped three times at (2510 to 2517, -2779 to -2774), the nearest piece the rubble NeoRublPileA01 (0x0A09C060) at (2571, -2849)"
+note = "Needs Tale of Two Wastelands' masters in the Data folder (skipped otherwise). The player walks, then runs, in a straight line (heading 143) through the place where the report's player stopped and over the middle of the pile. From the report: that place, the pile and the floor's height (7936). Run once (2026-12-28, build 44c36f7748): both legs stop at (2516, -2777), the report's own place, with the feet 14 units above the floor. Whether the original stops the player there too is not known: the issue asks for the player to get over, and that is what is expected here. Guess: that the floor goes on 50 units past the pile's middle."
+areas = ["physics", "controls", "ttw"]
+paths = ["crates/fnv-phys/src/character.rs", "engine/nvf-play/src/phys.rs", "engine/nvf-play/src/player.rs", "engine/nvf-base/src/player.rs"]
+data_files = ["Fallout3.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_WAIT_READY = "1", NVF_PLAY_TEST_GOTO = "6:2462:-2704:7945,12:2462:-2704:7946", NVF_PLAY_TEST_LOOK = "6.5:143:0,12.5:143:0", NVF_PLAY_TEST_MOVE = "7:1:0:walk,7.5:1:0:walk,8:1:0:walk,8.5:1:0:walk,9:1:0:walk,9.5:1:0:walk,10:1:0:walk,10.5:0:0,13:1:0,13.5:1:0,14:1:0,14.2:0:0" }
+args = ["--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--cell", "PPurity02", "--pos=2462,-2704,7955", "--heading", "143", "--play", "--no-voice", "--no-messages"]
+run_seconds = 16
+timeout = 900
+expect = [
+  { re = 'movement keys forward 0 right 0, feet at \((?P<n>-?\d+), ', range = [2600, 3000], after = 'test aid: go to \(2462, -2704, 7945\)', until = 'test aid: go to \(2462, -2704, 7946\)', known_failing = "#9495: stopped at (2516, -2777) with the feet 14 units up; whether the original stops there too is not known", label = "walking, the player is past the pile's middle (x 2571)" },
+  { re = 'movement keys forward 0 right 0, feet at \((?P<n>-?\d+), ', range = [2600, 3000], after = 'test aid: go to \(2462, -2704, 7946\)', known_failing = "#9495: stopped at (2516, -2777) with the feet 14 units up; whether the original stops there too is not known", label = "running too" },
+]

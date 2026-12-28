@@ -5882,6 +5882,13 @@ name = "nvf-build"
 version = "0.10.1"
 
 [[package]]
+name = "nvf-cli"
+version = "0.10.1"
+dependencies = [
+ "clap",
+]
+
+[[package]]
 name = "nvf-coop"
 version = "0.10.1"
 dependencies = [
@@ -5900,6 +5907,20 @@ dependencies = [
  "socket2",
  "tungstenite",
  "ureq",
+]
+
+[[package]]
+name = "nvf-coop-voice"
+version = "0.10.1"
+dependencies = [
+ "bevy",
+ "fnv-collide",
+ "fnv-phys",
+ "fnv-util",
+ "nvf-play",
+ "opus-rs",
+ "proptest",
+ "rodio",
 ]
 
 [[package]]
@@ -5958,7 +5979,6 @@ dependencies = [
  "fnv-nif",
  "fnv-phys",
  "fnv-save",
- "fnv-save-convert",
  "fnv-script",
  "fnv-sim",
  "fnv-ui",
@@ -5973,7 +5993,7 @@ dependencies = [
  "nvf-build",
  "nvf-coop",
  "nvf-settings-layout",
- "opus-rs",
+ "nvf-ui",
  "png",
  "proptest",
  "rand_chacha",
@@ -6063,7 +6083,16 @@ dependencies = [
  "bevy",
  "bevy_egui",
  "fnv-util",
- "nvf-play",
+ "nvf-ui",
+]
+
+[[package]]
+name = "nvf-ui"
+version = "0.10.1"
+dependencies = [
+ "bevy",
+ "fnv-font",
+ "fnv-ui",
 ]
 
 [[package]]
@@ -6111,6 +6140,7 @@ dependencies = [
  "fnv-nif",
  "fnv-phys",
  "fnv-save",
+ "fnv-save-convert",
  "fnv-script",
  "fnv-sim",
  "fnv-spt",
@@ -6127,7 +6157,9 @@ dependencies = [
  "mimalloc",
  "nvf-assets",
  "nvf-build",
+ "nvf-cli",
  "nvf-coop",
+ "nvf-coop-voice",
  "nvf-dlss-files",
  "nvf-play",
  "nvf-rtgi",

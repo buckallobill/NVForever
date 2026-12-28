@@ -130,7 +130,7 @@ directory's `jobs\`). Results are in the notes named.
 | Job | Purpose | Result (where recorded) |
 |---|---|---|
 | `aa_diag`, `aa_diag2`, `aa_diag3` | what `CompileScript` accepts | rules in xnvse-capture.md §5 |
-| `aa_crash_test`, `aa_crash_test2` (and an unsaved test 3) | isolate the FalloutNV.exe+0x477C6D crash | low TimeScale + clock moving crashes; xnvse-capture.md §5 |
+| `aa_crash_test`, `aa_crash_test2` (and an unsaved test 3) | isolate the crash when the clock moves | low TimeScale + clock moving crashes; xnvse-capture.md §5 |
 | `aa_pickup_followup`, `aa_pickup_followup2` | scripted `Activate` on items; disabled refs; exterior cell asked indoors | simulation.md §5 |
 | `aa_exterior_cell` | `GetParentCell` of a persistent exterior ref, outdoors | grid cell containing the position; simulation.md §5 |
 | `aa_respawn_delay` | `iHoursToRespawnCell`; 1/6/12 h away | 72 in game; merchant box separate rule; simulation.md §3 |

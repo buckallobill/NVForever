@@ -89,7 +89,7 @@
     {"op": "choose", "topic": "DLC04FF05protPassphrase", "label": "the passphrase"},
     {"op": "wait_talk"},
     {"op": "end_talk"},
-    {"op": "note", "text": "Stand-in for the protectron's walk ahead (the AI's escort): it walks into the switch room's trigger (DLC04FF05protectronProdSCRIPT: 85, its 'Please step inside') [observed]."},
+    {"op": "note", "text": "Stand-in for the protectron's walk ahead (the AI's escort): it walks into the switch room's trigger (DLC04FF05protectronProdSCRIPT: 85, its line asking the player in) [observed]."},
     {"op": "trigger_enter", "trigger": "scripted:DLC04FF05protectronProdSCRIPT", "actor": "DLC04FF05ProtectronREF"},
     {"op": "advance_seconds", "seconds": 3},
     {"op": "get_quest", "quest": "DLC04FF05", "fields": ["stage"], "label": "milestone: DLC04FF05 85"},

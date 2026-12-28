@@ -596,7 +596,7 @@ Calls / cond.: the catalogue's script calls and condition uses over the ten mast
 | PlaySound | 0x1026 | 502 / 0 | match | - | - |  |
 | PlaySound3D | 0x10B2 | 120 / 0 | match | - | - |  |
 | PreloadMagicEffect | 0x1163 | 1 / 0 | match | - | - | No-op (script-stubs.md §5). |
-| PurgeCellBuffers | 0x1189 | 32 / 0 | match | - | - | No-op (script-stubs.md §5). |
+| PurgeCellBuffers | 0x1189 | 32 / 0 | match | - | - | Drops the kept cells, so OnLoad runs again (scripts.md §7.2.1). |
 | PushActorAway | 0x118A | 35 / 0 | open | knockdowns and knock-outs | - | Built 2026-10-18 (unconscious.md §5); force scale and time down are design guesses. |
 | ReleaseWeatherOverride | 0x1158 | 11 / 0 | match | - | - |  |
 | RemoveAllItems | 0x10AD | 59 / 0 | match | - | - | retainOwnershipFlag 0 clears moved items' owner [documented]. |
@@ -624,7 +624,7 @@ Calls / cond.: the catalogue's script calls and condition uses over the ten mast
 | RewardKarma | 0x1204 | 163 / 0 | match | - | - |  |
 | RewardXP | 0x1177 | 1303 / 0 | match | - | - | Levelling by experience exists now (experience.rs, levelup.rs); the audit's gap is closed. |
 | Rotate | 0x1004 | 4 / 0 | match | - | - |  |
-| Say | 0x1033 | 623 / 0 | match | - | - | ForceSubtitles shows the subtitle out of hearing; is2D heard flat anywhere [hypothesis]; Actor and isVoice not read (undocumented, never passed). |
+| Say | 0x1033 | 623 / 0 | match | - | - | ForceSubtitles shows the subtitle out of hearing; is2D heard flat anywhere [hypothesis]; Actor: an activator speaks as that actor base, an actor ignores it (#10224) [observed]; isVoice not read (undocumented, never passed). |
 | SayTo | 0x1034 | 994 / 0 | match | - | - |  |
 | ScriptEffectElapsedSeconds | 0x10BA | 20 / 0 | match | - | - |  |
 | SendAssaultAlarm | 0x105F | 93 / 0 | match | - | - |  |
@@ -685,7 +685,7 @@ Calls / cond.: the catalogue's script calls and condition uses over the ten mast
 | SetStage | 0x1039 | 2449 / 0 | match | - | - |  |
 | SetTagSkills | 0x121A | 3 / 0 | match | - | - | addedPoints is the menu's count in all; showInitialTaggedSkills 0 hides the tags before [documented]. |
 | SetTalkingActivatorActor | 0x1171 | 31 / 0 | match | - | - |  |
-| SetUnconscious | 0x10F1 | 199 / 0 | open | knockdowns and knock-outs | - | AI off; holds a lying actor down until cleared; alone lays nobody down (unconscious.md §5.1). |
+| SetUnconscious | 0x10F1 | 199 / 0 | open | knockdowns and knock-outs | - | AI off; holds a lying actor down until cleared; alone lays nobody down (unconscious.md §5.1); 1 brings a dead actor back, 0 does not (#10223). |
 | SetVatsTarget | 0x11EB | 10 / 0 | no-system | VATS | - | Stub. |
 | SetWeaponHealthPerc | 0x11F5 | 1 / 0 | match | - | - |  |
 | SetWeather | 0x1104 | 14 / 0 | match | - | - |  |

@@ -184,7 +184,7 @@
     {"op": "trigger_enter", "trigger": "scripted:0x01012D5D", "event": "inside"},
     {"op": "wait_quest", "quest": "NVDLC03BrainTankOpenTimer", "field": "running", "value": false, "max_frames": 3600, "label": "brain tank opened"},
     {"op": "move_player", "to": "NVDLC03PlayerBrainREF"},
-    {"op": "note", "text": "The brain tank talks only by its default action (its OnActivate ends with Activate); the runner starts that conversation like the play loop since this branch. The choices walk the brain's three dialogue sequences to 'If the Think Tank won't hold up their bargain' (Topic029), whose follow-up sets NVDLC03MQ05 50 and gives the brain."},
+    {"op": "note", "text": "The brain tank talks only by its default action (its OnActivate ends with Activate); the runner starts that conversation like the play loop since this branch. The choices walk the brain's three dialogue sequences to the one about the Think Tank breaking the deal (Topic029), whose follow-up sets NVDLC03MQ05 50 and gives the brain."},
     {"op": "player_activate", "target": "NVDLC03PlayerBrainREF"},
     {"op": "wait_talk", "max_frames": 30000},
     {"op": "choose", "topic": "NVDLC03DialoguePlayerBrainNVDLC03PlayerBrainTankTopic000", "max_frames": 30000},

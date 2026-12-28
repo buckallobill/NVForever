@@ -73,10 +73,10 @@ NOTICES = (
     ),
     Notice(
         name="Roboto Condensed (variable font, weight axis)",
-        what="the menus' sharp letters, engine/nvf-play/assets/fonts/, built into nvforever",
+        what="the menus' sharp letters, engine/nvf-ui/assets/fonts/, built into nvforever",
         licence="OFL-1.1",
         source="https://github.com/google/fonts/tree/main/ofl/robotocondensed",
-        file=REPO / "engine" / "nvf-play" / "assets" / "fonts" / "OFL.txt",
+        file=REPO / "engine" / "nvf-ui" / "assets" / "fonts" / "OFL.txt",
     ),
     Notice(
         name="Qualcomm Snapdragon Game Super Resolution 2",

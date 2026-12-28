@@ -337,6 +337,13 @@ impl Bomb {
     /// the world) [hypothesis: `delta_v` per second away from the object, the line along
     /// its axis or the plane across it, scaled down with the distance by the decay type].
     pub fn push(&self, frame: &Affine3A, pos: Vec3) -> Vec3 {
+        self.push_at(frame, pos, 1.0)
+    }
+
+    /// [`Self::push`] in an effect drawn `size` times its file's size: as hard at `size`
+    /// times the distance, and `size` times as far.
+    pub fn push_at(&self, frame: &Affine3A, pos: Vec3, size: f32) -> Vec3 {
+        let size = if size > 0.0 { size } else { 1.0 };
         let axis = frame.transform_vector3(self.axis).normalize_or(Vec3::Z);
         let off = pos - frame.transform_point3(self.origin);
         let away = match self.symmetry {
@@ -344,13 +351,13 @@ impl Bomb {
             2 => axis * off.dot(axis),
             _ => off,
         };
-        let d = away.length();
+        let d = away.length() / size;
         let k = match self.decay_type {
             1 if self.decay > 0.0 => (1.0 - d / self.decay).max(0.0),
             2 if self.decay > 0.0 => (-d / self.decay).exp(),
             _ => 1.0,
         };
-        away.normalize_or_zero() * self.delta_v * k
+        away.normalize_or_zero() * self.delta_v * k * size
     }
 }
 
@@ -523,18 +530,16 @@ pub struct SimpleColor {
     pub color2_end: f32,
     pub color3_start: f32,
     pub colors: [[f32; 4]; 3],
-    /// The alpha, fades and all, counts twice: a blended system that tests alpha as well
-    /// (NiAlphaProperty bit 9) [hypothesis, from the original's frames of swamp gas, an
-    /// ashtray's smoke and a missile's fire, which have the test, and of a chimney's and a
-    /// missile launcher's smoke, which do not; docs/spec-notes/particles.md §2, #10052].
-    pub alpha_twice: bool,
 }
 
 impl SimpleColor {
     /// The colour at `t`, the share of its life a particle has lived [hypothesis: the
     /// first colour until `color1_end`, a blend to the second by `color2_start`, the
-    /// second until `color2_end`, a blend to the third by `color3_start`; alpha rises
-    /// from nothing over `fade_in` and falls to nothing from `fade_out` to the end].
+    /// second until `color2_end`, a blend to the third by `color3_start`].
+    /// The alpha follows none of those four times: it is the second colour's all through,
+    /// rising from nothing over `fade_in` and falling to nothing from `fade_out` to the end
+    /// [observed: the smoke of thrown dynamite and of a frag grenade in the original;
+    /// docs/spec-notes/particles.md §2, #10200].
     /// With no room for the last blend (`color3_start` not after `color2_end`) the
     /// second colour stays [hypothesis: `mpsdirtdust01.nif` has all four percentages 0
     /// and only its second colour is not blank, so that is the colour meant].
@@ -549,14 +554,12 @@ impl SimpleColor {
         } else {
             mix(c2, c3, share(self.color2_end, self.color3_start))
         };
+        c[3] = c2[3];
         if self.fade_in > 0.0 && t < self.fade_in {
             c[3] *= t / self.fade_in;
         }
         if self.fade_out < 1.0 && t > self.fade_out {
             c[3] *= ((1.0 - t) / (1.0 - self.fade_out)).clamp(0.0, 1.0);
-        }
-        if self.alpha_twice {
-            c[3] *= c[3].clamp(0.0, 1.0);
         }
         c
     }
@@ -575,7 +578,8 @@ pub struct Rotation {
 /// `NiPSysGravityModifier`: a pull along an axis (force type 0) or towards a point.
 #[derive(Debug, Clone)]
 pub struct Gravity {
-    /// The gravity object's axis in the file's frame (unit), and its place.
+    /// The gravity object's axis in the file's frame (unit), taken in the world's axes
+    /// however the effect is turned (particles.md §2), and its place.
     pub direction: Vec3,
     pub origin: Vec3,
     pub strength: f32,
@@ -611,6 +615,7 @@ impl Gravity {
 /// `NiPSysDragModifier`: the share of the velocity along `axis` lost per step.
 #[derive(Debug, Clone)]
 pub struct Drag {
+    /// The drag object's axis in the file's frame (unit): it turns with the effect.
     pub axis: Vec3,
     pub percentage: f32,
     /// The drag object's place in the file, and how far from it the drag acts in full
@@ -688,6 +693,8 @@ fn keys_on(keys: &[(f32, bool)], t: f32, period: f32, loops: bool) -> bool {
 #[derive(Debug, Clone)]
 pub struct ParticleSystemDef {
     pub name: String,
+    /// The shader counts its squares' whole alpha twice ([`count_alpha_twice`]).
+    pub alpha_twice: bool,
     /// The most particles alive at once (the data block's vertex count).
     pub max: usize,
     pub material: Handle<NifMaterial>,
@@ -895,6 +902,17 @@ impl ParticleSystemDef {
         }
     }
 
+    /// The distance its particles fade out over towards the surface behind them, in an
+    /// effect drawn `size` times its file's size: by the width they are drawn at, held to
+    /// the same bounds ([`particle_soft_distance`]; #10168).
+    pub fn soft_at(&self, size: f32) -> f32 {
+        // A keyed radius as it starts, or the field's own if that is larger.
+        let v = self.emitter.values(0.0);
+        // In the system node's units, as drawn (`system_scale`).
+        let k = self.system_scale * size;
+        particle_soft_distance(&EmitterValues { radius: v.radius.max(self.emitter.radius) * k, radius_variation: v.radius_variation.abs().max(self.emitter.radius_variation.abs()) * k, ..v })
+    }
+
     /// How the file's places have moved at the emitter's time `t` (identity without a
     /// [`Mover`]).
     pub fn moved(&self, t: f32) -> Affine3A {
@@ -967,6 +985,19 @@ impl ParticleSystemDef {
     /// length.
     pub fn on_time(&self, from: f32, to: f32) -> f32 {
         span_on(&self.active, self.period, self.loops, from, to)
+    }
+
+    /// How long one pass of the emitter's controller lasts, seconds: its stop time (`None`:
+    /// no on/off keys or no stop time, so nothing ends it).
+    pub fn pass(&self) -> Option<f32> {
+        (!self.active.is_empty() && self.period.is_finite() && self.period > 0.0).then_some(self.period)
+    }
+
+    /// As [`Self::on_time`], over one pass of the controller, whatever its cycle: nothing
+    /// after [`Self::pass`] (a flamer's flame, particles.md §5.1).
+    pub fn on_time_once(&self, from: f32, to: f32) -> f32 {
+        let end = self.pass().unwrap_or(f32::INFINITY);
+        span_on(&self.active, self.period, false, from.min(end), to.min(end))
     }
 
     /// The sequence of the model named `name` that drives this emitter, if any.
@@ -1425,10 +1456,24 @@ fn take_linear_colors(material: &mut NifMaterial) {
     material.extension.emissive_rule.z = 0.0;
 }
 
+/// Mark a blended system's material so that the shader counts its whole alpha, the texture's
+/// and the particle's own, twice; whether it did. For a system that tests alpha as well as
+/// blending (NiAlphaProperty bit 9) [hypothesis, from the original's frames of dirt dust,
+/// swamp gas, an ashtray's smoke and a missile's fire, which have the test, and of concrete
+/// dust, a chimney's and a missile launcher's smoke, which do not;
+/// docs/spec-notes/particles.md §2, #10052].
+fn count_alpha_twice(material: &mut NifMaterial) -> bool {
+    let blended = material.base.alpha_mode == AlphaMode::Blend;
+    if blended {
+        material.extension.emissive_rule.y = -1.0;
+    }
+    blended
+}
+
 /// Mark a blended system's material with how deep its squares lie on one another, so that
 /// the shader blends them as a stack of that depth, not as a single sheet
 /// (`crate::nif_material::stacked_blend`, #10052).
-fn blend_as_stack(material: &mut NifMaterial, deep: f32) {
+pub fn blend_as_stack(material: &mut NifMaterial, deep: f32) {
     if material.base.alpha_mode == AlphaMode::Blend {
         material.extension.emissive_rule.z = -deep.max(1.0);
     }
@@ -1444,6 +1489,14 @@ const DEPTH_SAMPLES: usize = 48;
 const DEPTH_STEPS: usize = 12;
 /// The parts a life is cut into to count its births.
 const BIRTH_STEPS: usize = 32;
+
+/// The moments of a puff looked at by [`ParticleSystemDef::puff_deep`].
+const PUFF_LOOKS: usize = 8;
+
+/// The age of the i-th particle tried of an emitter that has run for long: evenly spread.
+fn aged(i: usize, life: f32) -> f32 {
+    (i as f32 + 0.5) / DEPTH_SAMPLES as f32 * life
+}
 
 /// The births of the `life` seconds in which an emitter gives the most: how many, and when
 /// each of `DEPTH_SAMPLES` evenly picked ones of them came, the last first. `rate` at a time,
@@ -1499,30 +1552,50 @@ impl ParticleSystemDef {
                 let (births, when) = most_births(&|t| s.rate_at(t), &|a, b| s.on_time(a, b), &s.active, s.period, life);
                 // On the sequence's own time: around again, or held at its end.
                 let own = |t: f32| if s.period <= 0.0 { t } else if s.loops { t % s.period } else { t.min(s.period) };
-                self.stacked(births, &when, &|t| travel(&s.sequence, own(t)))
+                self.stacked(births, &when, &|i, _| Some(aged(i, life)), &|t| travel(&s.sequence, own(t))).0
             })
             .fold(0.0, f32::max);
         if driven > 0.0 {
             return driven;
         }
         let (births, when) = most_births(&|t| self.rate_at(t), &|a, b| self.on_time(a, b), &self.active, self.period, life);
-        self.stacked(births, &when, &|t| self.moved(t)).max(1.0)
+        self.stacked(births, &when, &|i, _| Some(aged(i, life)), &|t| self.moved(t)).0.max(1.0)
+    }
+
+    /// [`ParticleSystemDef::squares_deep`] of a puff: an emitter that is there for `secs`
+    /// only (an impact's add-on node), by its own controller. The mean over the time its
+    /// squares are in the air, by how much of them shows. `None` where the puff is no
+    /// different: from a life on it reaches the steady stack.
+    pub fn puff_deep(&self, secs: f32) -> Option<f32> {
+        let life = self.emitter.values(0.0).life.max(0.02);
+        if !secs.is_finite() || secs <= 0.0 || secs >= life {
+            return None;
+        }
+        let (births, when) = most_births(&|t| self.rate_at(t), &|a, b| self.on_time(a.min(secs), b.min(secs)), &self.active, self.period, life);
+        let (mut sum, mut weight) = (0.0, 0.0);
+        for k in 0..PUFF_LOOKS {
+            let at = (secs + life) * (k as f32 + 0.5) / PUFF_LOOKS as f32;
+            let (deep, w) = self.stacked(births, &when, &|_, born| (at >= born && at - born < life).then_some(at - born), &|t| self.moved(t));
+            sum += deep * w;
+            weight += w;
+        }
+        Some(if weight > 0.0 { (sum / weight).max(1.0) } else { 1.0 })
     }
 
     /// [`ParticleSystemDef::squares_deep`] for `births` in one life, picked ones of them at
-    /// the times `when`; 0 without any. [`DEPTH_SAMPLES`] particles of evenly spread ages
-    /// start where the emitter was (`moved`) and move as `nvforever::particles` has them,
-    /// without bombs and colliders; a faded one counts by its alpha.
-    fn stacked(&self, births: f32, when: &[f32], moved: &dyn Fn(f32) -> Affine3A) -> f32 {
+    /// the times `when`; 0 without any. [`DEPTH_SAMPLES`] particles, of the age `aged` gives
+    /// the i-th by its birth (`None`: not in the air), start where the emitter was (`moved`)
+    /// and move as `nvforever::particles` has them, without bombs and colliders; a faded one
+    /// counts by its alpha. Also how much of them shows (their area by their alpha).
+    fn stacked(&self, births: f32, when: &[f32], aged: &dyn Fn(usize, f32) -> Option<f32>, moved: &dyn Fn(f32) -> Affine3A) -> (f32, f32) {
         let m = &self.emitter;
         let v = m.values(0.0);
         let life = v.life.max(0.02);
-        let alive = births.min(self.max as f32);
-        if when.is_empty() || alive.is_nan() || alive <= 0.0 {
-            return 0.0;
-        }
-        if alive <= 1.0 {
-            return 1.0;
+        let ages: Vec<Option<f32>> = when.iter().enumerate().map(|(i, &born)| aged(i, born)).collect();
+        let tried = ages.iter().flatten().count();
+        let alive = (births * tried as f32 / when.len().max(1) as f32).min(self.max as f32);
+        if tried == 0 || alive.is_nan() || alive <= 0.0 {
+            return (0.0, 0.0);
         }
         // A fixed seed: every load comes to the same.
         let mut seed = 0x0001_0052u32;
@@ -1534,7 +1607,7 @@ impl ParticleSystemDef {
         // Its place, half its side and its alpha.
         let mut squares: Vec<(Vec3, f32, f32)> = Vec::with_capacity(DEPTH_SAMPLES);
         for (i, &born) in when.iter().enumerate() {
-            let share = (i as f32 + 0.5) / DEPTH_SAMPLES as f32;
+            let Some(age) = ages[i] else { continue };
             let moved = moved(born);
             let (start, axis) = match &m.mesh {
                 Some(me) if !me.meshes.is_empty() => {
@@ -1561,7 +1634,6 @@ impl ParticleSystemDef {
             let dir = Vec3::new(decl.sin() * planar.cos(), decl.sin() * planar.sin(), decl.cos());
             let mut vel = axis * dir * (v.speed + v.speed_variation * wide(rand()) * 0.5) * self.system_scale;
             let mut pos = start;
-            let age = share * life;
             let dt = age / DEPTH_STEPS as f32;
             for step in 0..DEPTH_STEPS {
                 let t = step as f32 * dt;
@@ -1577,7 +1649,8 @@ impl ParticleSystemDef {
                 pos += vel * dt;
             }
             let half = v.radius.max(m.radius) * self.system_scale * self.scale(age, life);
-            let alpha = self.tint(share)[3].clamp(0.0, 1.0);
+            let alpha = self.tint(age / life)[3].clamp(0.0, 1.0);
+            let alpha = if self.alpha_twice { alpha * alpha } else { alpha };
             if half > 0.0 && alpha > 0.0 && pos.is_finite() {
                 squares.push((pos, half, alpha));
             }
@@ -1594,10 +1667,10 @@ impl ParticleSystemDef {
                     covered += over(h, other, d.z) * 0.5 * (over(h, other, d.x) + over(h, other, d.y)) * b / most;
                 }
             }
-            sum += covered / (DEPTH_SAMPLES - 1) as f32 * h * h * a;
+            sum += covered / (tried - 1).max(1) as f32 * h * h * a;
             weight += h * h * a;
         }
-        if weight > 0.0 { 1.0 + (alive - 1.0) * sum / weight } else { 1.0 }
+        (if weight > 0.0 { 1.0 + (alive - 1.0).max(0.0) * sum / weight } else { 1.0 }, weight)
     }
 }
 
@@ -1674,9 +1747,11 @@ impl ModelCtx<'_> {
             // Its soft distance is set once its emitter's radius is read (below).
             let (mut material, _missing) = shape_material(&props, &mut template, &mut self.textures, &self.data, &mut self.images, self.formats.as_deref());
             take_linear_colors(&mut material);
+            let alpha_twice = props.tests_alpha() && count_alpha_twice(&mut material);
             let data = ps.block_ref("data").and_then(|r| dec.get(r));
             let mut def = ParticleSystemDef {
                 name: ps.text("name").unwrap_or_default().to_string(),
+                alpha_twice,
                 max: (data.and_then(|d| d.int("bs_max_vertices")).unwrap_or(0).max(0) as usize).min(MAX_PARTICLES),
                 material: Handle::default(),
                 look: {
@@ -1932,7 +2007,6 @@ impl ModelCtx<'_> {
                                 color2_end: f("color2_end_percent"),
                                 color3_start: f("color2_start_percent"),
                                 colors: std::array::from_fn(|k| [c[k * 4], c[k * 4 + 1], c[k * 4 + 2], c[k * 4 + 3]]),
-                                alpha_twice: material.base.alpha_mode == AlphaMode::Blend && props.tests_alpha(),
                             });
                         }
                     }
@@ -2062,13 +2136,8 @@ impl ModelCtx<'_> {
             // body drew at a few percent and no hit on an actor showed its spray
             // (#1074; nif.md §6 "Soft intersections of particles").
             if material.extension.soft.x > 0.0 {
-                // A keyed radius as it starts, or the field's own if that is larger.
-                let v = def.emitter.values(0.0);
-                // In the system node's units, as drawn (`system_scale`).
-                let k = def.system_scale;
-                let v = EmitterValues { radius: v.radius.max(def.emitter.radius) * k, radius_variation: v.radius_variation.abs().max(def.emitter.radius_variation.abs()) * k, ..v };
-                material.extension.soft.x = particle_soft_distance(&v);
-                def.soft = material.extension.soft.x;
+                def.soft = def.soft_at(1.0);
+                material.extension.soft.x = def.soft;
             }
             if material.base.alpha_mode == AlphaMode::Blend {
                 let deep = def.squares_deep(&|name, t| seqs.iter().find(|q| q.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name))).map_or(Affine3A::IDENTITY, |q| moved_by(q, &by_block, anchor, t)));
@@ -2104,6 +2173,27 @@ mod tests {
             take_linear_colors(&mut material);
             blend_as_stack(&mut material, 3.0);
             assert_eq!(material.extension.emissive_rule.z, mark, "{mode:?}");
+            // So is the alpha that counts twice: an additive or a cut-out one keeps its own.
+            assert_eq!(count_alpha_twice(&mut material), mark < 0.0, "{mode:?}");
+            assert_eq!(material.extension.emissive_rule.y < 0.0, mark < 0.0, "{mode:?}");
+        }
+    }
+
+    /// #10052: an emitter that is there for a moment stacks what it gave in that moment,
+    /// not what its file would give over a life.
+    #[test]
+    fn a_puff_is_as_deep_as_its_own_births() {
+        let mut d = def();
+        (d.max, d.rate, d.emitter.life, d.grow_time, d.fade_time) = (200, 100.0, 1.0, 0.0, 0.0);
+        d.active = Vec::new();
+        (d.emitter.speed, d.emitter.speed_variation, d.emitter.size) = (0.0, 0.0, Vec3::ZERO);
+        (d.gravity, d.drag) = (Vec::new(), Vec::new());
+        let steady = d.squares_deep(&|_, _| Affine3A::IDENTITY);
+        let puff = d.puff_deep(0.1).unwrap();
+        assert!(steady > 90.0 && (7.0..=10.1).contains(&puff), "{steady} {puff}");
+        assert!(d.puff_deep(0.02).unwrap() < 2.5);
+        for no_puff in [1.0, 5.0, 0.0, f32::NAN] {
+            assert_eq!(d.puff_deep(no_puff), None);
         }
     }
 
@@ -2278,7 +2368,7 @@ mod tests {
     }
 
     fn def() -> ParticleSystemDef {
-        ParticleSystemDef {
+        ParticleSystemDef { alpha_twice: false,
             name: String::new(),
             max: 8,
             material: Handle::default(),
@@ -2388,6 +2478,21 @@ mod tests {
         assert!((always.on_time(3.0, 3.5) - 0.5).abs() < 1e-6);
     }
 
+    /// #10206, made-up numbers: one pass of a looping controller, however long the frames;
+    /// without on/off keys nothing ends it.
+    #[test]
+    fn an_emitter_run_once_stops_after_its_pass() {
+        let d = ParticleSystemDef { active: vec![(0.0, true), (0.7, false)], period: 0.7, loops: true, ..def() };
+        assert_eq!(d.pass(), Some(0.7));
+        assert!((d.on_time_once(0.0, 5.0) - 0.7).abs() < 1e-5);
+        assert!((d.on_time_once(0.6, 0.8) - 0.1).abs() < 1e-5);
+        assert_eq!(d.on_time_once(0.8, 0.9), 0.0);
+        assert!(d.on_time(0.8, 0.9) > 0.05, "looping, it would go on");
+        let endless = ParticleSystemDef { active: Vec::new(), ..d };
+        assert_eq!(endless.pass(), None);
+        assert!((endless.on_time_once(3.0, 3.5) - 0.5).abs() < 1e-6);
+    }
+
     #[test]
     fn particles_fade_over_a_quarter_of_their_width() {
         let v = |radius: f32, radius_variation: f32| EmitterValues { radius, radius_variation, ..Emitter::blank().values(0.0) };
@@ -2401,7 +2506,7 @@ mod tests {
 
     #[test]
     fn simple_colour_over_a_life() {
-        let c = SimpleColor { fade_in: 0.1, fade_out: 0.8, color1_end: 0.2, color2_start: 0.4, color2_end: 0.6, color3_start: 1.0, colors: [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]], alpha_twice: false };
+        let c = SimpleColor { fade_in: 0.1, fade_out: 0.8, color1_end: 0.2, color2_start: 0.4, color2_end: 0.6, color3_start: 1.0, colors: [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]] };
         let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-5);
         assert_eq!(c.at(0.15), [1.0, 0.0, 0.0, 1.0]);
         assert!(near(c.at(0.3), [0.5, 0.5, 0.0, 1.0]), "{:?}", c.at(0.3));
@@ -2411,16 +2516,16 @@ mod tests {
         assert!((late[1] - 0.25).abs() < 1e-5 && (late[2] - 0.75).abs() < 1e-5 && (late[3] - 0.5).abs() < 1e-5);
         assert!((c.at(0.05)[3] - 0.5).abs() < 1e-6);
         // All four percentages 0 (the dirt dust): the second colour throughout.
-        let dust = SimpleColor { fade_in: 0.0, fade_out: 1.0, color1_end: 0.0, color2_start: 0.0, color2_end: 0.0, color3_start: 0.0, ..c };
+        let dust = SimpleColor { fade_in: 0.0, fade_out: 1.0, color1_end: 0.0, color2_start: 0.0, color2_end: 0.0, color3_start: 0.0, ..c.clone() };
         assert_eq!(dust.at(0.0), [0.0, 1.0, 0.0, 1.0]);
         assert_eq!(dust.at(0.7), [0.0, 1.0, 0.0, 1.0]);
-        // Counted twice, the alpha is squared, its fades with it, and the colour stays.
-        let thin = |alpha_twice: bool| SimpleColor { colors: [[0.5, 0.5, 0.5, 0.4]; 3], alpha_twice, ..dust.clone() };
-        assert!(near(thin(false).at(0.5), [0.5, 0.5, 0.5, 0.4]));
-        assert!(near(thin(true).at(0.5), [0.5, 0.5, 0.5, 0.16]));
-        let fading = SimpleColor { fade_in: 0.2, ..thin(true) };
-        assert!(near(fading.at(0.1), [0.5, 0.5, 0.5, 0.04]));
-        assert_eq!(SimpleColor { alpha_twice: true, ..dust.clone() }.at(0.5)[3], 1.0);
+        // The alpha is the second colour's from the first moment to the fade out, whatever
+        // the first and third say (thrown dynamite's smoke, the frag grenade's: #10200).
+        let smoke = SimpleColor { fade_in: 0.0, colors: [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.5], [0.0, 0.0, 1.0, 0.0]], color3_start: 0.7, ..c.clone() };
+        for (t, alpha) in [(0.0, 0.5), (0.3, 0.5), (0.5, 0.5), (0.65, 0.5), (0.75, 0.5), (0.9, 0.25), (1.0, 0.0)] {
+            assert!((smoke.at(t)[3] - alpha).abs() < 1e-5, "{t}: {:?}", smoke.at(t));
+        }
+        assert_eq!(smoke.at(0.75)[2], 1.0, "the colour itself has turned to the third");
     }
 
     /// A unit square in the xy plane, two triangles, normals up.
@@ -2501,6 +2606,8 @@ mod tests {
         let b = Bomb { origin: Vec3::ZERO, axis: Vec3::Z, delta_v: 1000.0, decay: 100.0, decay_type: 1, symmetry: 0, active: ModifierActive::default() };
         assert!((b.push(&I, Vec3::new(25.0, 0.0, 0.0)) - Vec3::new(750.0, 0.0, 0.0)).length() < 1e-3);
         assert_eq!(b.push(&I, Vec3::new(0.0, 200.0, 0.0)), Vec3::ZERO);
+        // In an effect at 4 times its size: 4 times the push at 4 times the distance (#10168).
+        assert!((b.push_at(&I, Vec3::new(100.0, 0.0, 0.0), 4.0) - Vec3::new(3000.0, 0.0, 0.0)).length() < 1e-2);
         // Cylindrical: away from the axis, not along it.
         let c = Bomb { symmetry: 1, ..b.clone() };
         let p = c.push(&I, Vec3::new(0.0, 50.0, 40.0));

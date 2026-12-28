@@ -259,8 +259,16 @@ dir = "engine/nvf-assets"
 baseline = ["auto-fly", "pbr-authored-field", "placed-smoke-scroll"]
 
 [[crate]]
+dir = "engine/nvf-coop-voice"
+baseline = ["coop-voice-settings"]
+
+[[crate]]
 dir = "engine/nvf-coop"
 baseline = ["coop-online-local-duo-browse"]
+
+[[crate]]
+dir = "engine/nvf-cli"
+baseline = ["auto-fly", "codemod-hello"]
 
 [[crate]]
 dir = "engine/nvf-base"
@@ -285,6 +293,10 @@ baseline = ["water-volumetric-cloud-reflection"]
 [[crate]]
 dir = "engine/nvf-shader-tests"
 none = "Shader unit tests only (its tests/ folder); cargo test runs them."
+
+[[crate]]
+dir = "engine/nvf-ui"
+baseline = ["tiles-hud-hardcore", "tiles-container", "pause-mods-page"]
 
 [[crate]]
 dir = "engine/nvf-tool-kit"

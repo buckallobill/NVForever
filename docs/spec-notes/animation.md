@@ -703,9 +703,9 @@ tracks that are not transforms) on `Fallout - Meshes.bsa` and `Update.bsa`.
     A frame crossing the clip's end samples its exact end, including a final show key.
     A missing track (the `_male` aim clip's round track, as documented above) keeps
     the last state. Entering equip, unequip or holster restores the model default
-    before applying that stage's visibility tracks. `PreparedPart` omits model-hidden
-    geometry (`nvf-assets/src/actor.rs::prepare_part`), so all retained shapes start
-    shown. Visibility of every named ancestor and the shape itself is combined; shared
+    before applying that stage's visibility tracks. Each shape and ancestor starts with
+    its own NIF hidden bit. Clips can reveal named targets, while unnamed hidden
+    blocks remain hidden. Visibility of every named ancestor and the shape itself is combined; shared
     nodes change all their shapes together. Package hiding masks this combined state
     without changing the retained clip state, including for parts on separate back
     bones [design, #2512]. `alert::show` runs before `weapons::reparent`, which reads

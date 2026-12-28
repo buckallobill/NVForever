@@ -2517,7 +2517,7 @@ mod tests {
 
         let mut session = Session {
             opponent: FormId(1),
-            opponent_name: "Ringo".into(),
+            opponent_name: "Orrin".into(),
             deck_form: FormId(2),
             opponent_deck: vec![],
             skill: 0.3,

@@ -48,7 +48,7 @@ pub const VOICE_FRAME_MAX: usize = 512;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VoiceFrame { pub player: u8, pub seq: u16, pub data: Vec<u8> }
 
-/// (nvf_play::coop_voice) Written by nvf-play for each encoded frame of the local player's microphone.
+/// (nvf_play::coop_voice) Written by nvf-coop-voice for each encoded frame of the local player's microphone.
 /// The lane numbers it (`seq`) and stamps the local id; frames over the maximum are dropped.
 #[derive(Message, Clone, Debug)]
 pub struct VoiceOut { pub data: Vec<u8> }
@@ -65,7 +65,7 @@ Single player is unchanged. The audio half decides who hears whom (distance, rev
 
 ## Audio
 
-The audio half is `engine/nvf-play/src/coop_voice/`. Every number is NVForever's own [design]; the
+The audio half is `engine/nvf-coop-voice/src/`. Every number is NVForever's own [design]; the
 original has no voice chat, and nothing here is read from it.
 
 - **Off by default.** Voice Chat starts off; with it off the microphone is never opened and nothing
@@ -100,7 +100,7 @@ original has no voice chat, and nothing here is read from it.
   frames held (160 ms behind) skips the oldest to catch up. A frame 32 or more ahead of the next
   one expected, or any frame after the speech ended, starts a new run. Sequence numbers are `u16`
   and wrap. [design]
-- **Playback** (`stream.rs`, `mod.rs`): a speaker who is talking, in the same place as the listener and
+- **Playback** (`stream.rs`, `lib.rs`): a speaker who is talking, in the same place as the listener and
   within the range, gets a sound at their head: `sfx::Panned` over an endless 48 kHz stream that
   plays what the tick decoded. So it goes through `audio_out` like any world sound: panned for the
   listener (`sfx::pan_gains`, the second listener of split screen too), through the room's reverb

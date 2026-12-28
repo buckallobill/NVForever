@@ -682,7 +682,7 @@ mod tests {
 
     #[test]
     fn an_icon_moves_the_text_right_and_keeps_the_buttons_under_it() {
-        let mut v = view(Some("Goodsprings"), "Liked
+        let mut v = view(Some("Dustyhollow"), "Liked
 People like you.", &["Ok"]);
         let plain = layout(&v, &font(31.0), &font(34.0), 0);
         v.icon = Some(r"textures\interface\icons\message icons\glow_message_vaultboy_very_happy.dds".into());

@@ -157,3 +157,51 @@ fn mod_scale_compiled_script_console_and_nonfinite_guards() {
     }
     assert!((super::scale_of(&g, FormId(REF_OBJ)) - 1.25).abs() < 1e-5);
 }
+
+#[test]
+fn rigid_body_mass_uses_the_calling_reference_for_source_and_console() {
+    use crate::ext_state::nvse_jip13::PhysRequest;
+
+    let f = fixture();
+    let mut g = Game::new(
+        &f.data,
+        World::new(&f.forms, &f.refs, SimConfig::default()),
+        GameConfig { strict: true, ..Default::default() },
+    );
+    let r = FormId(REF_OBJ);
+    assert_eq!(g.data.table.ext_name(0x1156), Some("SetRigidBodyMass"));
+    run_ok(&mut g, "TestMiscRef.SetRigidBodyMass 2.5", RunCtx::default());
+    run_ok(&mut g, "SetRigidBodyMass 4", RunCtx { self_ref: Some(r), ..RunCtx::default() });
+    let (_, run) = console::lookup_word(&g.data.table, "setrigidbodymass").unwrap();
+    let ctx = console::ConsoleCtx { on: Some(r), active_quest: None };
+    run(&mut g, &ctx, &["8".into()]).unwrap();
+    run_ok(&mut g, "TestMiscRef.SetRigidBodyMass 100", RunCtx::default());
+    run(&mut g, &ctx, &["101".into()]).unwrap();
+    run_ok(&mut g, "TestMiscRef.SetRigidBodyMass 50", RunCtx::default());
+    assert_eq!(
+        g.other.jip13.requests,
+        [
+            PhysRequest::RigidBodyMass { r, mass: 2.5 },
+            PhysRequest::RigidBodyMass { r, mass: 4.0 },
+            PhysRequest::RigidBodyMass { r, mass: 8.0 },
+            PhysRequest::RigidBodyMass { r, mass: 100.0 },
+            PhysRequest::RigidBodyMass { r, mass: 100.0 },
+            PhysRequest::RigidBodyMass { r, mass: 50.0 },
+        ]
+    );
+    g.other.jip13.requests.clear();
+    for bad in ["0", "-1", "NaN", "inf", "1e60"] {
+        run(&mut g, &ctx, &[bad.into()]).unwrap();
+    }
+    assert!(run(&mut g, &console::ConsoleCtx::default(), &["4".into()]).is_err());
+    assert!(run(&mut g, &ctx, &[]).is_err());
+    for id in [FormId::PLAYER_REF, FormId(0x9999)] {
+        super::set_rigid_body_mass(&mut g, id, 2.0);
+    }
+    g.world.set_enabled(r, false).unwrap();
+    super::set_rigid_body_mass(&mut g, r, 2.0);
+    g.world.set_enabled(r, true).unwrap();
+    g.world.set_deleted(r, true).unwrap();
+    super::set_rigid_body_mass(&mut g, r, 2.0);
+    assert!(g.other.jip13.requests.is_empty());
+}

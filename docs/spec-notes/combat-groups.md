@@ -78,9 +78,44 @@ town's side.
     is not ruled out; `p53A` and `p53B` had 16 and more in a row with no such change.
   - Behind the wagon, with outfit and pistol, both joined in one trial (1.4 and 1.6 s) and
     neither in the other (21 s): as uneven as in §5.
-- **NVForever** [design]: an actor that starts fighting or notices a hostile alarms
-  comrades within `ALARM_RADIUS`, **9,216 units** (the farthest observed pair rounded up
-  to a quarter cell; 2,048 until playtest list 5 item 31, 4,096 until #972).
+- **An enemy that only notices the player calls nobody** (#8021) [observed: capture jobs
+  `p116a_notice_calls_out_8021_0` and `_1`, `p116b_notice_calls_in_8021_0` and `_1`,
+  `p116c_helios_stasis_8021`, posted on #8021 on 2026-12-27; two Powder Gangers (0x0016BA69),
+  the first facing the sneaking player from 1,900 units outdoors or 900 indoors
+  (`HooverDamIntPowerPlant01`), the helper behind it, turned away]:
+
+  | | It only notices the player, 25 s | It detects the player, the next 10 s |
+  |---|---|---|
+  | outdoors | none joined in 9 trials, the helper at 510 to 6,000 units | joined at 290 to 2,280 units (6 trials), not at 2,990 to 6,250 (6) |
+  | indoors | none joined in 12 trials, at 500 to 3,300 units | joined at 530 to 1,270 units (4 trials), not at 1,770 to 3,550 (8) |
+
+  - Noticed: a detection value from -20 to 0, `GetPCDetectionState` 1. The second column
+    shows that the same helpers do come. Its near ones may have seen or heard the player
+    themselves, and it only brackets the reach: between 2,280 and 2,990 units outdoors,
+    between 1,270 and 1,770 indoors, which fits the tables above.
+  - `IsInCombat` reads 1 for the one that only notices, with the player as its combat target,
+    so in the original it does not tell who calls.
+  - HELIOS One, the player standing at (-2987, -648): 0x0009A260 noticed them in 24 of 25
+    readings and never detected them. It brought in none of the four robots at their
+    stations 490 to 1,240 units from the player.
+- **NVForever** (#8021): an alarm reaches **3,000 units outdoors** (also where the sender's
+  cell is not known) and **1,500 units in an interior**, from the actor that sends it
+  (`Game::alarm_reach`, `ALARM_REACH_EXTERIOR`, `ALARM_REACH_INTERIOR`) [observed: the tables
+  above; design: one sharp distance each. The original is not sure from 3,200 to 3,600 units,
+  where ours never calls, and one comrade at about 1,000 units indoors did not join in 20 s,
+  where ours does].
+  - An actor that only **notices** a hostile (Normal → Alert) calls nobody [observed: the
+    table above], nor does one made Alert by a noise or a hit [design: not tried]. Only one
+    that starts Combat calls, which here is one that detects its foe or was put in a fight.
+    Until then it called over the same distances [design].
+  - A receiver that detects the foe itself goes to Combat and sends its own alarm, so a fight
+    still spreads group by group as its members see the player.
+  - Before #8021 both reached 9,216 units (the farthest observed pair rounded up to a quarter
+    cell; 2,048 until playtest list 5 item 31, 4,096 until #972), so one enemy sent every one
+    of its kind in an area to the player. That distance stays, as `FAR_ALARM_RADIUS`, for the
+    foes a teammate takes up against (#3456), an Evil faction's area (#1538, the owner's
+    decision) and how near an actor in a fight beside the player holds the level-up menu
+    (#9444); all three are unchanged.
 - Hearers are the actors measured in that detection round (drawn, in the high process)
   **and** the other actors of the loaded cells, at the position the world keeps for them
   [design: the original's allies reached past the actors near the player; our engine
@@ -285,7 +320,5 @@ killed Gibson's dogs.
   the original [observed: capture job `p53C_indoors_8021_9443`, 2026-12-24, #9892: called
   without having detected the player they joined after about 2 s or more, and stayed out when
   the first was dead by then].
-- **Not as observed yet**: a call reaches everyone within §1's radius, so comrades much
-  farther off than the original's (about 3,000 units, #8021) join as those near do; #8067 is
-  about that. One that joined and never detected the player searches after the fight as any
+- **Not as observed yet**: one that joined and never detected the player searches after the fight as any
   Lost fighter does, up to 5 minutes [hypothesis].

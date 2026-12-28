@@ -2,7 +2,7 @@
 name = "pbr-authored-field-off"
 source = "[design, #2981] docs/spec-notes/pbr-materials.md: the Authored materials setting off: the material path builds no index, loads no textures\\pbr\\ file and leaves every material the game's own"
 areas = ["renderer", "textures", "nif"]
-paths = ["engine/nvf-assets/src/authored.rs", "engine/nvf-assets/src/pbr_field.rs", "engine/nvf-assets/src/nif_spawn.rs", "engine/nvforever/src/graphics.rs", "engine/nvforever/src/settings.rs", "engine/nvforever/src/main.rs"]
+paths = ["engine/nvf-assets/src/authored.rs", "engine/nvf-assets/src/pbr_field.rs", "engine/nvf-assets/src/nif_spawn.rs", "engine/nvforever/src/graphics.rs", "engine/nvforever/src/settings.rs", "engine/nvforever/src/main.rs", "engine/nvf-cli/src/**", "engine/nvforever/src/cli.rs"]
 env = { NVF_PLAY_TEST_PBR_FIELD = "1", NVFOREVER_HOME = "pbr-field-home", NVF_PLAY_TEST_GOD = "1" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--size", "1280x720", "--graphics-only", "no-authored-materials"]
 run_seconds = 20

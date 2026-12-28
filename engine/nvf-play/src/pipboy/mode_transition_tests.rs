@@ -168,7 +168,7 @@ fn engine_menu_open_and_close_run_handlers_with_live_world_and_transition_modes(
             &rec(
                 b"ARMO",
                 TEST_PIPBOY.0,
-                &[sub(b"EDID", z("PipBoy")), sub(b"FULL", z("Pip-Boy 3000")), sub(b"BMDT", bmdt)],
+                &[sub(b"EDID", z("PipBoy")), sub(b"FULL", z("Arm-Pal 4000")), sub(b"BMDT", bmdt)],
             ),
         ),
     ]

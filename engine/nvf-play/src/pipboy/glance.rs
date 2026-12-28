@@ -1411,7 +1411,7 @@ mod tests {
                 &rec(
                     b"ARMO",
                     TEST_PIPBOY.0,
-                    &[sub(b"EDID", z("PipBoy")), sub(b"FULL", z("Pip-Boy 3000")), sub(b"BMDT", bmdt)],
+                    &[sub(b"EDID", z("PipBoy")), sub(b"FULL", z("Arm-Pal 4000")), sub(b"BMDT", bmdt)],
                 ),
             ),
         ]

@@ -42,7 +42,7 @@ pub fn show_message(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
         None => None,
     };
     let hidden = g.hidden_buttons(m, ctx.self_ref);
-    // Run on another player's behalf (a perk trigger it walked into): a corner message
+    // Run on another player's behalf (a trigger it walked into): a corner message
     // without buttons or format arguments is that player's alone, shown on its screen
     // (`crate::coop`, the trigger notes). Message boxes, messages with buttons, and
     // messages with format arguments are out of scope and dropped instead of leaking onto
@@ -320,14 +320,19 @@ pub fn say_to(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 /// shows the line's subtitle even out of hearing (NVForever has no subtitle setting for
 /// it to override); is2D 1 plays it as a 2D sound: at full volume, not panned, heard
 /// wherever the player is (`Speech::force_subtitles`, `Speech::two_d`, read by
-/// `nvf_play::voice` and `script_hud`) [hypothesis: what the names mean; the shipped
-/// calls pass ForceSubtitles 1 and nothing after it, docs/design/script-function-params.md
-/// §3]. Actor and isVoice are not read: no page says what they do and no shipped script
-/// passes them.
+/// `nvf_play::voice` and `script_hud`) [hypothesis: what the names mean; the
+/// base game's calls pass ForceSubtitles 1 and nothing after it,
+/// docs/design/script-function-params.md §3]. Actor names an actor base an activator
+/// speaks as: its lines, in its voice, heard at the caller; for an actor it changes nothing
+/// ([`Game::say_by_script_as`], #10224, with the evidence). isVoice is not read: no page says what it does and no shipped
+/// script passes it.
 pub fn say(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let speaker = ctx.subject()?;
     let topic = a.form(0)?;
-    if g.say_by_script(speaker, None, topic, false).is_some() {
+    // An actor base; a placed actor named in its place speaks by its base [design].
+    let named = a.opt_form(2).map(|f| if matches!(g.data.sig(f).as_ref(), Some(b"NPC_" | b"CREA")) { f } else { crate::functions::base_of(g, f).unwrap_or(f) });
+    let named = named.filter(|&b| matches!(g.data.sig(b).as_ref(), Some(b"NPC_" | b"CREA")));
+    if g.say_by_script_as(speaker, named, None, topic, false).is_some() {
         g.set_line_flags(speaker, a.num_or(1, 0.0) != 0.0, a.num_or(3, 0.0) != 0.0);
     }
     none()
@@ -680,7 +685,10 @@ pub fn show_love_tester_menu(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value
 /// not an image space modifier is an error of the call.
 pub fn apply_image_space_modifier(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let m = a.form(0)?;
-    if !g.data.image_modifiers.contains_key(&m) {
+    let Some(base) = g.unclone_checked(m) else {
+        return Err(format!("{m} has cyclic clone ancestry"));
+    };
+    if !g.data.image_modifiers.contains_key(&base) {
         return Err(format!("{m} is not an image space modifier"));
     }
     g.apply_image_modifier(m);

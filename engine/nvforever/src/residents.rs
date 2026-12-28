@@ -744,12 +744,15 @@ fn loaded_space(space: Space, phys: &PhysState) -> bool {
     }
 }
 
-/// A door known here (drawn, with its animation) is opened and waited for.
-fn open_door(doors: &mut nvf_play::doors::Doors, door: u32) -> bool {
+/// A door known here (drawn, with its animation) is opened for actor `id` and waited for.
+/// Told apart in the log from one a script or an activation opened (#10153).
+fn open_door(doors: &mut nvf_play::doors::Doors, id: u32, door: u32) -> bool {
     if doors.get(door).is_none() {
         return true;
     }
-    doors.set_open(door, true);
+    if doors.set_open(door, true) {
+        info!("actor {id:08X} has door {door:08X} opened on its way");
+    }
     doors.is_open(door) == Some(true)
 }
 
@@ -763,8 +766,8 @@ fn stop_body(phys: Option<&mut PhysState>, id: u32) -> f32 {
 }
 
 impl Mover for PhysMover<'_> {
-    fn open(&mut self, _actor: FormId, door: u32) -> bool {
-        open_door(self.doors, door)
+    fn open(&mut self, actor: FormId, door: u32) -> bool {
+        open_door(self.doors, actor.0, door)
     }
 
     fn walk(&mut self, actor: FormId, walker: &mut Walker, nav: &NavGraph, dt: f32) -> Option<WalkEvent> {
@@ -850,7 +853,8 @@ impl Mover for PhysMover<'_> {
                 return Some(WalkEvent::Arrived);
             }
             Steer::OpenDoor { door, .. } => {
-                if open_door(self.doors, door) {
+                // One that opens no doors has none started for it (`Walker::only_open`, #10153).
+                if walker.may_pass(door) && open_door(self.doors, id, door) {
                     f.door_opened();
                     self.rounds.opened(id, door);
                     (WalkEvent::Moved, [0.0, 0.0])
@@ -1827,11 +1831,27 @@ struct Core {
     /// The arrival of the place drawn ahead behind a seamless door ([`Core::arrive_staged`],
     /// #5771).
     staged_arrival: StagedArrival,
+    /// Co-op, the host's: the arrivals of guests away from it ([`Core::arrive_guests`], #9464).
+    guest_arrivals: Vec<GuestArrival>,
+}
+
+/// A co-op guest's arrival in a place the host simulates for it ([`Core::arrive_guests`]).
+struct GuestArrival {
+    player: u8,
+    /// Its surroundings, and those other guests are in already: nobody there is moved.
+    area: fnv_ai::LoadedArea,
+    others: Vec<fnv_ai::LoadedArea>,
+    trip: Trip,
 }
 
 /// A trip of the player behind a loading screen ([`Core::arrive`]), or the arrival of a
 /// place staged behind a seamless door ([`Core::arrive_staged`]).
 struct Trip {
+    /// The place has been changed: before that (a trip is asked for some frames before its
+    /// `Travel`), "near the player" is still the place left. Taken then, the interiors behind
+    /// the doors were that place's, and nobody behind the new one's was put anywhere: the
+    /// guards of Camp McCarran's monorail, coming in from the platform (#9464).
+    travelled: bool,
     /// The residents in the loaded area before it: they are never moved (a short fast
     /// travel inside the loaded area moves nobody, issue #1208).
     before: HashSet<FormId>,
@@ -1849,6 +1869,36 @@ struct Trip {
     /// all its frames, and in the slowest of them, and those frames (logged when it is over).
     ms: [f64; 2],
     frames: u32,
+    /// Who took longest to look at, and the milliseconds: one actor's path search can take
+    /// more than a frame's budget, and the line that ends the arrival names it.
+    longest: Option<(String, f64)>,
+}
+
+impl Trip {
+    /// Whether `actor`, not drawn yet, is kept from being drawn until this trip has looked at
+    /// it: the player is there, the place around it still loads, and the AI has the actor on
+    /// its furniture already (the low process brought it there). Drawn before the look, it
+    /// was told to walk up to its seat and then counted as on its way to it, so the look
+    /// left it to that (the Goodsprings settler's bar stool in the Prospector Saloon, #10399).
+    /// Only behind the loading screen, which the caller checks: with the screen gone nobody
+    /// is kept away [design]. Not one the trip leaves as it is ([`Trip::before`]).
+    fn looks_first(&self, actor: FormId, agent: &fnv_ai::Agent) -> bool {
+        self.travelled && agent.using.is_some() && agent.activity == Activity::There && !self.before.contains(&actor) && !self.seen.contains(&actor)
+    }
+}
+
+impl Trip {
+    /// `label` took `ms` to look at ([`Trip::longest`]).
+    fn took(&mut self, label: &str, ms: f64) {
+        if self.longest.as_ref().is_none_or(|l| l.1 < ms) {
+            self.longest = Some((label.to_string(), ms));
+        }
+    }
+
+    /// The end of the line of an arrival that is over: who took longest.
+    fn longest_text(&self) -> String {
+        self.longest.as_ref().map_or_else(String::new, |(who, ms)| format!("; the longest for one: {who}, {ms:.1} ms"))
+    }
 }
 
 /// When the place drawn ahead behind a seamless door gets its arrival
@@ -1870,7 +1920,7 @@ impl StagedArrival {
             return None;
         }
         self.dest = render.dest;
-        self.trip = render.dest.map(|_| Trip { before: before(), seen: HashSet::new(), settled: 0, put: [0; 2], doors: None, ms: [0.0; 2], frames: 0 });
+        self.trip = render.dest.map(|_| Trip { travelled: true, before: before(), seen: HashSet::new(), settled: 0, put: [0; 2], doors: None, ms: [0.0; 2], frames: 0, longest: None });
         render.dest
     }
 
@@ -1920,6 +1970,30 @@ fn interiors_behind_doors(world: &WorldData, streamer: &Streamer, refs: &RefTabl
         for r in cell.into_iter().flat_map(|c| c.refs.iter()).chain(persistent.into_iter().flatten()) {
             if let Some(tp) = refs.get(FormId(*r)).and_then(|d| d.teleport.as_ref()) {
                 out.extend(refs.teleport_cell(tp).filter(|c| refs.world_of(*c).is_none() && key != CellKey::Interior(c.0)).map(|c| c.0));
+            }
+        }
+    }
+    out
+}
+
+/// [`interiors_behind_doors`] for a co-op guest's surroundings, which may lie in a
+/// worldspace the host does not draw: `far` is [`Core::take_far_cells`]' table of those
+/// worldspaces' persistent references by grid square.
+fn interiors_behind_area(world: &WorldData, far: &HashMap<u32, HashMap<(i32, i32), Vec<u32>>>, area: &fnv_ai::LoadedArea, refs: &RefTable) -> HashSet<u32> {
+    let mut out = HashSet::new();
+    let mut look = |r: u32| {
+        if let Some(tp) = refs.get(FormId(r)).and_then(|d| d.teleport.as_ref()) {
+            out.extend(refs.teleport_cell(tp).filter(|c| refs.world_of(*c).is_none() && area.space != Space::Interior(c.0)).map(|c| c.0));
+        }
+    };
+    match area.space {
+        Space::Interior(c) => world.index.cells.get(&c).into_iter().flat_map(|c| c.refs.iter()).for_each(|r| look(*r)),
+        Space::World(w) => {
+            let Some(ws) = world.index.worldspaces.get(&w) else { return out };
+            for g in &area.cells {
+                let cell = ws.grid.get(g).and_then(|c| world.index.cells.get(c));
+                let persistent = if w == world.world { world.persistent_by_grid.get(g) } else { far.get(&w).and_then(|f| f.get(g)) };
+                cell.into_iter().flat_map(|c| c.refs.iter()).chain(persistent.into_iter().flatten()).for_each(|r| look(*r));
             }
         }
     }
@@ -2050,6 +2124,13 @@ impl Residents {
     pub fn furniture_of(&self, id: u32) -> Option<u32> {
         let a = self.core.ai.agents.get(&FormId(id))?;
         seated_by_ai(a.activity, a.using.map(|f| f.0))
+    }
+
+    /// Co-op, the host's: a guest has come to `area` through a load door or by travelling;
+    /// `others` are the surroundings of the guests who were away already
+    /// ([`Core::arrive_guests`]).
+    pub fn guest_arrives(&mut self, player: u8, area: fnv_ai::LoadedArea, others: Vec<fnv_ai::LoadedArea>) {
+        self.core.begin_guest_arrival(player, area, others);
     }
 
     /// Co-op replication, the host's: the residents it simulates in its guests'
@@ -2394,6 +2475,7 @@ impl Residents {
             clock_hours: 0.0,
             arrivals: [0; 3],
             staged_arrival: StagedArrival::default(),
+            guest_arrivals: Vec::new(),
         };
         for name in names.iter().flat_map(|n| n.split(',')).map(str::trim).filter(|n| !n.is_empty()) {
             if name.eq_ignore_ascii_case("all") {
@@ -2513,14 +2595,16 @@ impl Residents {
 }
 
 /// A resident went through a load door: the body it leaves at the door is let go (its
-/// `RefVisual` and `ActorRig` taken, so nothing takes it for the resident's any more) and
+/// `RefVisual` and `ActorRig` taken, so nothing takes it for the resident's any more; its
+/// drawn parts carry a `RefVisual` of their own, by which the crosshair went on naming the
+/// resident while the body faded, #10267) and
 /// fades out (`door_fade.rs` despawns it); the resident is drawn anew at the far side
 /// (`nav::show_actor`, which takes the new body as its root). The body faded, if one was
 /// drawn and known.
 fn hand_off_body(commands: &mut Commands, (spawned, root): (&mut bool, &mut Option<Entity>), now: f32) -> Option<Entity> {
     let faded = root.take().filter(|_| *spawned);
     if let Some(e) = faded {
-        commands.entity(e).remove::<(RefVisual, crate::limbs::ActorRig)>().insert(crate::door_fade::DoorFade { since: now, out: true });
+        commands.entity(e).remove_recursive::<Children, RefVisual>().remove::<crate::limbs::ActorRig>().insert(crate::door_fade::DoorFade { since: now, out: true });
     }
     *spawned = false;
     faded
@@ -3405,21 +3489,21 @@ impl Core {
         // A far walk stops where it comes into the loaded area (`fnv_ai::process`).
         // Compare against `self.ai.loaded()` in place before allocating a new `LoadedArea`
         // (avoids per-frame `HashSet` allocation + hashing on steady frames) [design].
-        let loaded_same = match (self.ai.loaded(), streamer.interior) {
-            (Some(prev), Some(c)) => prev.space == Space::Interior(c) && prev.cells.is_empty(),
-            (Some(prev), None) => {
-                prev.space == Space::World(world.world)
-                    && prev.cells.len() == streamer.loaded.len()
-                    && streamer.loaded.keys().all(|k| prev.cells.contains(k))
-            }
-            (None, _) => false,
+        if !self.ai.loaded().is_some_and(|prev| is_area_of(prev, world, streamer)) {
+            self.ai.set_loaded(Some(area_of(world, streamer)));
+        }
+        // Locked doors count where a co-op guest is, and behind a seamless door loaded ahead,
+        // as they do here (#10201).
+        let staged_in = staged.filter(|s| s.interior.is_some() || !s.loaded.is_empty());
+        let guests = &streamer.coop_areas;
+        let same = {
+            let also = self.ai.also_loaded();
+            also.len() == guests.len() + usize::from(staged_in.is_some())
+                && also.starts_with(guests)
+                && staged_in.is_none_or(|s| is_area_of(&also[guests.len()], world, s))
         };
-        if !loaded_same {
-            let loaded = match streamer.interior {
-                Some(c) => fnv_ai::LoadedArea { space: Space::Interior(c), cells: Default::default() },
-                None => fnv_ai::LoadedArea { space: Space::World(world.world), cells: streamer.loaded.keys().copied().collect() },
-            };
-            self.ai.set_loaded(Some(loaded));
+        if !same {
+            self.ai.set_also_loaded(guests.iter().cloned().chain(staged_in.map(|s| area_of(world, s))).collect());
         }
         if let Ok(c) = game.world.calendar() {
             self.clock_hours = c.days_passed as f64 * 24.0;
@@ -3542,11 +3626,12 @@ impl Core {
     /// within [`RECENTLY_LOADED_HOURS`] stays where it is through the trip. The clock is
     /// the last frame's: a fast travel's hours have passed already, so the residents of
     /// the place left are not kept.
-    fn begin_trip(&mut self) {
+    /// `travelled`: the place changes this frame (`Travel`), not only asked for.
+    fn begin_trip(&mut self, travelled: bool) {
         let before = recently_loaded(&self.loaded_at, self.clock_hours);
         info!("ai [{}] trip behind a loading screen: {} residents in the loaded area in the last {RECENTLY_LOADED_HOURS} game hour(s) stay where they are", self.clock_text, before.len());
         self.arrivals[2] += before.len();
-        self.trip = Some(Trip { before, seen: HashSet::new(), settled: 0, put: [0; 2], doors: None, ms: [0.0; 2], frames: 0 });
+        self.trip = Some(Trip { travelled, before, seen: HashSet::new(), settled: 0, put: [0; 2], doors: None, ms: [0.0; 2], frames: 0, longest: None });
     }
 
     /// While a trip is under way: the residents near the player (in the loaded area, the
@@ -3556,13 +3641,14 @@ impl Core {
     /// dinosaur on a fast travel to Novac at 5am, Cass at the Mojave Outpost's bar on
     /// entering) [observed, owner; the placing itself: hypothesis]. They join the AI and
     /// are drawn under the screen, so the screen waits for their bodies
-    /// (`readahead::actors_waiting`). They are put once the cells around the player have
+    /// (`readahead::actors_waiting`); one already on its furniture is drawn only once it
+    /// was looked at here ([`Trip::looks_first`]). They are put once the cells around the player have
     /// all loaded (`Streamer::settled`, which the screen waits for too), each resident
     /// looked at once; the others are not touched (the low process keeps them). A
     /// resident a script moved this frame (MoveTo) stays where it was put. The trip ends
     /// [`TRIP_SETTLE_FRAMES`] after that and the screen let the game go.
     fn arrive(&mut self, game: &mut Game, nav: &NavState, world: &WorldData, streamer: &Streamer, staged: Option<&Streamer>, phys: Option<&mut PhysState>) {
-        if self.trip.is_none() {
+        if !self.trip.as_ref().is_some_and(|t| t.travelled) {
             return;
         }
         self.join(game, Some((world, streamer, staged)));
@@ -3637,11 +3723,60 @@ impl Core {
         (trip.ms, trip.frames) = ([trip.ms[0] + ms, trip.ms[1].max(ms)], trip.frames + 1);
         if trip.settled >= TRIP_SETTLE_FRAMES {
             info!(
-                "ai [{}] staging over: {} residents put at their package's place, {} seated at once, in {:.1} ms over {} frames (slowest {:.1} ms)",
-                self.clock_text, trip.put[0], trip.put[1], trip.ms[0], trip.frames, trip.ms[1]
+                "ai [{}] staging over: {} residents put at their package's place, {} seated at once, in {:.1} ms over {} frames (slowest {:.1} ms{})",
+                self.clock_text, trip.put[0], trip.put[1], trip.ms[0], trip.frames, trip.ms[1], trip.longest_text()
             );
         } else {
             self.staged_arrival.trip = Some(trip);
+        }
+    }
+
+    /// Co-op, the host's: guest `player` has come to `area`, away from the host, through a
+    /// load door or by travelling, not on foot (`coop::areas`). Who was in anybody's loaded
+    /// area within [`RECENTLY_LOADED_HOURS`] stays where it is.
+    fn begin_guest_arrival(&mut self, player: u8, area: fnv_ai::LoadedArea, others: Vec<fnv_ai::LoadedArea>) {
+        let before = recently_loaded(&self.loaded_at, self.clock_hours);
+        self.guest_arrivals.retain(|a| a.player != player);
+        self.guest_arrivals.push(GuestArrival { player, area, others, trip: Trip { travelled: true, before, seen: HashSet::new(), settled: 0, put: [0; 2], doors: None, ms: [0.0; 2], frames: 0, longest: None } });
+    }
+
+    /// A guest's arrival away from the host gets what the host's own does ([`Core::arrive`]):
+    /// the residents of its surroundings, and those of the interiors behind their doors, are
+    /// put at their package's place. Only the host's game runs them, and without this they
+    /// set out as the guest came in: the guards of Camp McCarran's monorail were not at the
+    /// door yet (#9464). Nobody the host, or another guest, has around it is moved or put
+    /// there; such a walk is walked. No screen of the host's hides the work, so a frame
+    /// places for about [`STAGED_ARRIVAL_BUDGET`], as a staged place's does [design].
+    /// The budget is looked at between two residents: one path search is one call and runs to
+    /// its end. The actor's next update would make the same search and does not make it
+    /// again (`arrival_searches` in fnv-ai's tests); one cut short here would be made twice.
+    fn arrive_guests(&mut self, game: &mut Game, nav: &NavState, world: &WorldData, streamer: &Streamer, staged: Option<&Streamer>, mut phys: Option<&mut PhysState>) {
+        if self.guest_arrivals.is_empty() {
+            return;
+        }
+        self.join(game, Some((world, streamer, staged)));
+        self.clock_text = clock_text(game);
+        let deadline = std::time::Instant::now() + STAGED_ARRIVAL_BUDGET;
+        for mut a in std::mem::take(&mut self.guest_arrivals) {
+            let t0 = std::time::Instant::now();
+            let doors = a.trip.doors.take().unwrap_or_else(|| interiors_behind_area(world, &self.far_persistent, &a.area, game.world.placed));
+            let unseen = |p: fnv_nav::Place| drawn_in(world, streamer, staged, p.space, p.pos).is_none() && !a.others.iter().any(|o| o.holds(p.space, p.pos));
+            let near = |p: fnv_nav::Place| unseen(p) && (a.area.holds(p.space, p.pos) || matches!(p.space, Space::Interior(c) if doors.contains(&c)));
+            let all = self.put_arrivals(&mut a.trip, game, nav, world, (&near, &unseen), phys.as_deref_mut(), Some(deadline), "on a guest's arrival");
+            a.trip.doors = Some(doors);
+            if all {
+                a.trip.settled += 1;
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            (a.trip.ms, a.trip.frames) = ([a.trip.ms[0] + ms, a.trip.ms[1].max(ms)], a.trip.frames + 1);
+            if a.trip.settled >= TRIP_SETTLE_FRAMES {
+                info!(
+                    "ai [{}] player {}'s arrival over: {} residents put at their package's place, {} seated at once, in {:.1} ms over {} frames (slowest {:.1} ms{})",
+                    self.clock_text, a.player + 1, a.trip.put[0], a.trip.put[1], a.trip.ms[0], a.trip.frames, a.trip.ms[1], a.trip.longest_text()
+                );
+            } else {
+                self.guest_arrivals.push(a);
+            }
         }
     }
 
@@ -3684,7 +3819,9 @@ impl Core {
                 continue;
             }
             worked = true;
+            let began = std::time::Instant::now();
             let arrival = self.ai.arrive_unseen(game, &nav.graph, r.actor, near, lands);
+            trip.took(&r.label, began.elapsed().as_secs_f64() * 1e3);
             r.present = game.present(r.actor);
             let Some(arr) = arrival else {
                 // Already at its place and on its furniture (the low process had it
@@ -3821,6 +3958,7 @@ impl Core {
             self.after_hour_jump(game, nav, world, streamer, staged, phys.as_deref_mut());
             self.arrive(game, nav, world, streamer, staged, phys.as_deref_mut());
             self.arrive_staged(game, nav, world, streamer, staged, staged_render, phys.as_deref_mut());
+            self.arrive_guests(game, nav, world, streamer, staged, phys.as_deref_mut());
             self.place_bound(game, nav, world, streamer, staged, phys);
         }
         let _span = info_span!("ai::switch_navmeshes").entered();
@@ -4696,6 +4834,7 @@ impl Core {
                         | AiEvent::Cornered { .. }
                         | AiEvent::OutOfReach { .. }
                         | AiEvent::Reachable { .. }
+                        | AiEvent::TurnsTo { .. }
                         | AiEvent::SearchOver { .. }
                         | AiEvent::PackageHolds { .. }
                         | AiEvent::SearchBack { .. }
@@ -5195,6 +5334,10 @@ fn describe(data: &GameData, world: &WorldData, e: &AiEvent) -> String {
             "can reach {} again, {away:.0} units away: it closes in",
             if *target == FormId::PLAYER_REF { "the player".to_string() } else { n(target) }
         ),
+        AiEvent::TurnsTo { from, to, away, struck } => {
+            let who = |r: &FormId| if *r == FormId::PLAYER_REF { "the player".to_string() } else { n(r) };
+            format!("turns from {}, out of its reach, to {}, {away:.0} units away{}", who(from), who(to), if *struck { ", who is hitting it" } else { "" })
+        }
         AiEvent::SearchOver { why } => format!("stops searching: {why}"),
         AiEvent::PackageHolds { package, held: true } => format!("keeps to its package {} in the fight (Continue During Combat)", n(package)),
         AiEvent::PackageHolds { package, held: false } => format!("is let go by its package {} to fight (Continue During Combat)", n(package)),
@@ -5294,6 +5437,22 @@ fn drawn_in(world: &WorldData, streamer: &Streamer, staged: Option<&Streamer>, s
         Some(Root::Staged)
     } else {
         None
+    }
+}
+
+/// The cells `streamer` has loaded, as the AI keeps them.
+fn area_of(world: &WorldData, streamer: &Streamer) -> fnv_ai::LoadedArea {
+    match streamer.interior {
+        Some(c) => fnv_ai::LoadedArea { space: Space::Interior(c), cells: Default::default() },
+        None => fnv_ai::LoadedArea { space: Space::World(world.world), cells: streamer.loaded.keys().copied().collect() },
+    }
+}
+
+/// Whether `area` is still what [`area_of`] would give, without building it.
+fn is_area_of(area: &fnv_ai::LoadedArea, world: &WorldData, streamer: &Streamer) -> bool {
+    match streamer.interior {
+        Some(c) => area.space == Space::Interior(c) && area.cells.is_empty(),
+        None => area.space == Space::World(world.world) && area.cells.len() == streamer.loaded.len() && streamer.loaded.keys().all(|k| area.cells.contains(k)),
     }
 }
 
@@ -5466,10 +5625,13 @@ pub fn drive(
     // after this system has run; the guard started its weapons check in that frame again
     // (#2835, pilot sweep 2026-11-18).
     let asked = asked.is_some_and(|mut t| t.read().count() > 0);
-    if trips.is_some_and(|mut t| t.read().count() > 0) || asked {
+    let travels = trips.is_some_and(|mut t| t.read().count() > 0);
+    if travels || asked {
         let arriving = screen.is_some_and(|mut s| std::mem::take(&mut s.arriving));
         if arriving {
-            res.core.begin_trip();
+            res.core.begin_trip(travels);
+        } else if let (Some(t), true) = (res.core.trip.as_mut(), travels) {
+            t.travelled = true;
         }
         // The player is leaving: nobody thinks this frame (the loading screen holds the
         // game from the next). Gomorrah's inner door resets iInGomorrah as the player
@@ -5593,6 +5755,7 @@ pub fn drive(
                 // placement would move the host's actors even without a think step.
                 if follow {
                     core.trip = None;
+                    core.guest_arrivals.clear();
                     let _ = rt.game.take_hour_jump();
                     core.follow(&mut rt.game, remote, phys, blocks, now);
                     return starting.then(|| core.start_bodies(&rt.game));
@@ -5652,6 +5815,7 @@ pub fn drive(
     // Reuse `core.on_furniture` already populated from `seated` above instead of allocating a duplicate HashSet [design].
     // Above 60 fps a frame gets the same share of itself (stream_pace.rs).
     let mut budget = pace.count(SPAWNS_PER_FRAME);
+    let behind_screen = screen.as_deref().is_some_and(|l| l.active());
     let lying: HashSet<u32> = knocked_out.iter().filter(|(_, k)| k.stays_put()).map(|(v, _)| v.0).collect();
     // Getting up where the ground under the body is not as high as where it will stand:
     // drawn this far over its feet's ground, less and less ([`KnockedOut::lift`]).
@@ -5729,6 +5893,11 @@ pub fn drive(
             (Some(Root::Staged), Some((e, _))) => e,
             _ => root,
         };
+        // On its furniture for the AI, and the arrival has not looked at it yet: drawn once
+        // it has, so on its seat at once ([`Trip::looks_first`]).
+        if visible && !r.spawned && behind_screen && core.trip.as_ref().is_some_and(|t| t.looks_first(r.actor, agent)) {
+            continue;
+        }
         if visible && !r.spawned && !r.at_once {
             if budget == 0 {
                 continue;
@@ -7030,6 +7199,13 @@ pub(crate) mod tests {
             (app, world_root, files)
         }
 
+        /// How many entities under `body` name `BOYD` by a `RefVisual` of their own.
+        pub(super) fn marked_parts(app: &mut App, body: Entity) -> usize {
+            let w = app.world_mut();
+            let under: Vec<Entity> = w.query::<&Children>().query(w).iter_descendants(body).collect();
+            under.into_iter().filter(|&e| w.get::<RefVisual>(e).is_some_and(|v| v.0 == BOYD)).count()
+        }
+
         /// The bodies of `BOYD` (`ActorRig`) and those of them its `RefVisual` marks
         /// under the world root (the root scan's candidates).
         pub(super) fn bodies(app: &mut App, world_root: Entity) -> (Vec<Entity>, Vec<Entity>) {
@@ -7048,10 +7224,11 @@ pub(crate) mod tests {
     #[test]
     fn a_resident_handed_through_a_load_door_keeps_one_body() {
         use bevy::prelude::{Transform, Vec3};
-        use bodies::{app, bodies, frame};
+        use bodies::{app, bodies, frame, marked_parts};
         let (mut app, world_root, _files) = app();
         let state = frame(&mut app, world_root, (false, None), false, [470.0, 1499.0, 18672.0]);
         let (true, Some(first)) = state else { panic!("not drawn: {state:?}") };
+        assert!(marked_parts(&mut app, first) > 0, "its drawn parts name it too");
         let state = frame(&mut app, world_root, state, false, [471.0, 1490.0, 18672.0]);
         assert_eq!(state, (true, Some(first)), "drawn and placed by the same body");
         assert_eq!(bodies(&mut app, world_root), (vec![first], vec![first]));
@@ -7063,6 +7240,9 @@ pub(crate) mod tests {
         let w = app.world();
         assert!(w.get::<crate::door_fade::DoorFade>(first).is_some_and(|f| f.out), "the body left at the door fades out");
         assert!(w.get::<nvf_play::RefVisual>(first).is_none());
+        // Nor by its parts, whose boxes the crosshair picks by (#10267).
+        assert_eq!(marked_parts(&mut app, first), 0, "nothing of the fading body is the resident's");
+        assert!(marked_parts(&mut app, second) > 0, "the new body's parts are");
         // `door_fade.rs` despawns the faded body; the new one goes on being driven.
         app.world_mut().despawn(first);
         let state = frame(&mut app, world_root, state, false, [466.0, 1370.0, 18672.0]);
@@ -7816,9 +7996,34 @@ pub(crate) mod tests {
         residents.core.arrive(&mut g, &nav, &world, &streamer, None, None);
         assert_eq!(residents.core.ai.agents[&sammy].walker.space, Space::World(w_pfalls));
 
+        // Nor by a guest coming to a place another guest is in already (#9464).
+        let gate_area = fnv_ai::LoadedArea { space: Space::World(w_waste), cells: [ext_grid].into() };
+        let pfalls_start = residents.core.ai.agents[&sammy].walker.feet;
+        let pfalls_area = fnv_ai::LoadedArea { space: Space::World(w_pfalls), cells: [fnv_world::cell_of(pfalls_start[0], pfalls_start[1])].into() };
+        streamer.loaded.clear();
+        residents.guest_arrives(1, pfalls_area.clone(), vec![gate_area.clone()]);
+        for _ in 0..super::TRIP_SETTLE_FRAMES {
+            residents.core.arrive_guests(&mut g, &nav, &world, &streamer, None, None);
+        }
+        assert!(residents.core.guest_arrivals.is_empty(), "the arrival ends");
+        assert_eq!(residents.core.ai.agents[&sammy].walker.space, Space::World(w_pfalls), "not put into another guest's sight");
+        // Nor when it was seen within the last game hour.
+        residents.core.loaded_at.insert(sammy, residents.core.clock_hours);
+        residents.guest_arrives(1, pfalls_area.clone(), Vec::new());
+        residents.core.arrive_guests(&mut g, &nav, &world, &streamer, None, None);
+        assert_eq!(residents.core.ai.agents[&sammy].walker.space, Space::World(w_pfalls), "seen just before");
+        residents.core.guest_arrivals.clear();
+        residents.core.loaded_at.clear();
+        streamer.loaded.insert(ext_grid, Entity::PLACEHOLDER);
+
         // The load-door arrival must use the old graph even if a script turns off the
         // destination mesh this frame. The switch still reaches ordinary AI afterwards.
-        residents.core.begin_trip();
+        // Asked for only, the player still in the place left: nobody is put anywhere (#9464).
+        residents.core.begin_trip(false);
+        residents.core.arrive(&mut g, &nav, &world, &streamer, None, None);
+        assert_eq!(residents.core.ai.agents[&sammy].walker.space, Space::World(w_pfalls), "not before the player has moved");
+        assert!(residents.core.trip.as_ref().is_some_and(|t| t.doors.is_none() && t.seen.is_empty()), "nor anybody looked at");
+        residents.core.begin_trip(true);
         g.nav_switches.navmeshes.insert(FormId(m_waste.form_id), false);
         assert!(nav.graph.nearest(Space::World(w_waste), waste_gate_pos, 512.0).is_some());
         residents.core.process_arrivals(&mut g, &mut nav, &world, &streamer, None, default(), None);
@@ -7826,6 +8031,22 @@ pub(crate) mod tests {
 
         assert!(!residents.core.ai.agents.contains_key(&forty));
         assert_eq!(residents.core.ai.agents[&sammy].walker.space, Space::World(w_waste), "child-worldspace Sammy arrives at persistent exterior marker");
+
+        // Back behind the gate, a guest's arrival there does the same, with nobody at the
+        // marker to see it (#9464).
+        g.nav_switches.navmeshes.insert(FormId(m_waste.form_id), true);
+        residents.core.switch_navmeshes(&mut g, &mut nav);
+        let start = pfalls_start;
+        g.set_actor_place(sammy, Some(FormId(c_pfalls_grid)), start, 0.0).unwrap();
+        residents.core.ai.agents.remove(&sammy);
+        residents.core.ai.add(&g, sammy).unwrap();
+        assert_eq!(residents.core.ai.agents[&sammy].walker.space, Space::World(w_pfalls));
+        assert!(nav.graph.nearest(Space::World(w_waste), waste_gate_pos, 512.0).is_some(), "the marker's navmesh is back");
+        streamer.loaded.clear();
+        residents.core.loaded_at.clear();
+        residents.guest_arrives(1, pfalls_area, Vec::new());
+        residents.core.arrive_guests(&mut g, &nav, &world, &streamer, None, None);
+        assert_eq!(residents.core.ai.agents[&sammy].walker.space, Space::World(w_waste), "put at its package's place for a guest");
     }
 }
 
@@ -7839,3 +8060,7 @@ mod wait_door_tests;
 #[cfg(test)]
 #[path = "residents/moved_seat_tests.rs"]
 mod moved_seat_tests;
+
+#[cfg(test)]
+#[path = "residents/arrival_seat_tests.rs"]
+mod arrival_seat_tests;

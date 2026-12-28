@@ -3,7 +3,7 @@ name = "split-screen-p2-picks-and-stays"
 source = "[design] docs/design/split-screen.md (player 2's saves, input): with two stand-in controllers, split screen gives player 2 one of its own and relays its buttons to player 2's game; player 2 picks the first save on its Load Game page (a premade), its game restarts into that save and comes back to the lobby as the same player in the same slot (#9358: every run of player 2's game says Hello with one token), and stays in the game (#5497, #5600: picking no longer ends split screen) until player 1's game quits and tells it to"
 note = "Player 1's log only (player 2's console is in the home's split/p2-console.txt). Both pads are pressed: only player 2's is relayed, the other is player 1's. The pick is player 2's own pause-menu aid, passed as NVF_SPLIT_TEST_P2_PAUSE_MENU. Windows only. The look of the halves and a real second controller are checked by hand (docs/handoff/split-screen-release-check.md)"
 areas = ["coop", "split"]
-paths = ["engine/nvforever/src/split.rs", "engine/nvforever/src/split/**", "engine/nvf-play/src/split_screen.rs", "engine/nvf-coop/src/seam.rs", "engine/nvforever/src/handoff.rs", "crates/fnv-game/src/split_premade.rs"]
+paths = ["engine/nvforever/src/split.rs", "engine/nvforever/src/split/**", "engine/nvf-play/src/split_screen.rs", "engine/nvf-coop/src/seam.rs", "engine/nvforever/src/handoff.rs", "engine/nvf-cli/src/**", "engine/nvforever/src/cli.rs", "crates/fnv-game/src/split_premade.rs"]
 platforms = ["windows"]
 env = { NVFOREVER_HOME = "split-screen-pick-home", NVF_PLAY_TEST_SPLIT_PADS = "2,30:0:South,30.5:1:South,32:0:LeftStickY=1:1,32:1:LeftStickY=1:1", NVF_SPLIT_TEST_P2_PAUSE_MENU = "12:pick" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--split"]

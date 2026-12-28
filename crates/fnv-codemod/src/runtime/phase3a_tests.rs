@@ -260,7 +260,7 @@ fn phase3a_two_way_rust_luau_parity_and_events_v03() {
             EventV03::PeerJoined {
                 peer: PeerInfo {
                     peer_id: 2,
-                    name: "Boone".into(),
+                    name: "Brock".into(),
                     is_host: false,
                     ping_ms: 15,
                 },

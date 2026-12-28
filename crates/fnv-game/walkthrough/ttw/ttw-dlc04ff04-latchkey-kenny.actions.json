@@ -13,7 +13,7 @@
     {"op": "get_quest", "quest": "DLC04FF04", "fields": ["running", "stage"], "label": "DLC04FF04 running"},
     {"op": "note", "text": "Travel stand-in: through the trapped tunnels to Kenny's hideout."},
     {"op": "move_player", "to": "DLC04KennyRef"},
-    {"op": "talk", "actor": "DLC04KennyRef", "label": "kenny: you made it past my traps?"},
+    {"op": "talk", "actor": "DLC04KennyRef", "label": "kenny: wonders about his traps"},
     {"op": "choose", "topic": "DLC04FF04Greeting1a", "label": "the ghost?"},
     {"op": "choose", "topic": "DLC04FF04Greeting2a", "label": "was that a threat"},
     {"op": "choose", "topic": "DLC04FF04Greeting3a", "label": "no funny business"},

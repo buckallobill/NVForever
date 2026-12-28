@@ -380,7 +380,7 @@ fn state_exposes_last_save_preview_with_metadata_and_png_thumbnail() {
     let mut header = fnv_save::SaveHeader::new(fnv_save::SaveKind::Manual);
     header.player_name = "Courier Six".into();
     header.level = 12;
-    header.location = "Goodsprings".into();
+    header.location = "Dustyhollow".into();
     header.play_seconds = 8100.0; // 2h 15m
     header.saved_unix = 1_700_000_000;
     fnv_save::write(&saves.join(format!("0001_CourierSix.{}", fnv_save::EXTENSION)), &header, &png, b"{}", false).unwrap();
@@ -389,9 +389,9 @@ fn state_exposes_last_save_preview_with_metadata_and_png_thumbnail() {
     let preview = &with_save["data"]["savePreview"];
     assert_eq!(preview["name"], "Courier Six");
     assert_eq!(preview["level"], 12);
-    assert_eq!(preview["location"], "Goodsprings");
+    assert_eq!(preview["location"], "Dustyhollow");
     assert_eq!(preview["playtime"], "2h 15m");
-    assert_eq!(preview["detail"], "Level 12 · Goodsprings · 2h 15m");
+    assert_eq!(preview["detail"], "Level 12 · Dustyhollow · 2h 15m");
     assert_eq!(preview["shotBase64"], base64_encode(&png));
     assert_eq!(with_save["data"]["continue"], "Courier Six");
 }

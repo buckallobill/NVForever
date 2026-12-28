@@ -901,6 +901,32 @@ mod tests {
     }
 
     #[test]
+    fn pointer_preserves_authored_values_and_distinct_custom_names() {
+        let xml = r#"<menu name="Panel">
+            <hotrect name="Button"><target>1</target><width>40</width><height>30</height>
+                <mousedown>7</mousedown><_mousedown>11</_mousedown>
+                <dragoffsetx>13</dragoffsetx><dragoffsety>17</dragoffsety>
+                <_sum><copy src="me()" trait="mousedown"/><add src="me()" trait="_mousedown"/>
+                    <add src="me()" trait="dragoffsetx"/><add src="me()" trait="dragoffsety"/></_sum>
+            </hotrect>
+        </menu>"#;
+        let src = MemSource::default().with("panel.xml", xml);
+        let mut ui = Ui::new();
+        let menu = ui.load_menu(&src, "panel.xml").unwrap();
+        ui.update();
+        let mut pointer = Pointer::default();
+        let press = Input { press: true, ..at(5.0, 8.0) };
+        let report = pointer.step(&mut ui, &[menu], &press, &no_measure);
+        assert_eq!(report.clicks.len(), 1);
+        ui.update();
+        assert_eq!(ui.get_float("Panel/Button/_sum"), Some(48.0));
+        ui.set_trait(report.clicks[0].tile, "mousedown", Value::Num(3.0));
+        pointer.step(&mut ui, &[menu], &Input::default(), &no_measure);
+        ui.update();
+        assert_eq!(ui.get_float("Panel/Button/_sum"), Some(44.0));
+    }
+
+    #[test]
     fn the_higher_depth_wins_where_hotrects_overlap() {
         let (ui, menu) = tree();
         let ok = id(&ui, "TestMenu/Main/OkButton");

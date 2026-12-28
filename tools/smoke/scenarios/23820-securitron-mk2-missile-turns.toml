@@ -1,0 +1,17 @@
+[[scenario]]
+name = "securitron-mk2-missile-turns"
+source = "#7143: in the original a Securitron Mk II (VSecuritronMk2TEMPLATE 0x00158647) placed 800 units away fired both its shoulder missiles (at 748 to 782 units) and its laser [observed: observer check 7143-securitron-mk1-grenade-launcher, 2026-12-11]. The rule that puts a lobbing gun away for a straight one must leave its missiles their turns"
+note = "The ground is body-weapons-sentry-turns'. Failed on 2026-12-27 with 0 switches: the missile's PROJ has some gravity, and the rule took any for a lobbed round; now only one that falls at least as fast as the world's gravity (creature-weapon-list.md section 5)"
+areas = ["combat", "creatures"]
+paths = ["engine/nvforever/src/body_weapons.rs", "crates/fnv-combat/src/body_weapon.rs", "engine/nvforever/src/npc_combat.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT = "2:call:VERGSCoyote1REF:Disable,2.1:call:VERGSCoyote2REF:Disable,2.2:call:VERGSCoyote3REF:Disable,2.3:call:VERGSCoyote4REF:Disable,2.4:call:VERGSCoyote5REF:Disable,2.5:call:VERGSCoyote6REF:Disable,3:call:0x00122CCA:PlaceAtMe:VSecuritronMk2TEMPLATE:1,14:moveto:0xFF000000:player:0:800:0,14.5:combat:0xFF000000:player" }
+args = ["--cell", "Goodsprings", "--pos=-61000,4500,8500", "--play", "--hour", "12", "--no-voice"]
+run_seconds = 50
+expect = [
+  { re = 'body weapons: .* fights with .*WeapNVSecuritronMissile', label = "precondition: the Mk II has its missiles among its arms" },
+  { re = 'body weapons: \S+ switches from WeapNVSecuritronLaser to WeapNVSecuritronMissile, .*its turn', label = "its missiles take a turn after the laser" },
+  { re = 'body weapons: \S+ switches from WeapNVSecuritronMissile to WeapNVSecuritronLaser, .*its turn', label = "and the laser after the missiles" },
+]
+forbid = [
+  { text = "panicked", label = "no panic" },
+]

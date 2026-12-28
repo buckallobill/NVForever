@@ -260,6 +260,26 @@ jobs:
           done
           exit $fail
 
+      # DXC, the DirectX shader compiler (#10259): dxcompiler.dll, built by dxc.yml from its
+      # open source, goes beside the programs with its licence texts when it is there and
+      # matches the checksum pinned in tools/release/dxc/dxc.json; the game then compiles
+      # DX12 shaders with it (FXC without it). DXC_URL, a repository variable, names the
+      # zip of dxc.yml's artifact; unset, or a file missing, the step says so and the
+      # package goes on without DXC. A file that does not match fails the build.
+      # tools/release/dxc.py; docs/releasing.md.
+      - name: DXC shader compiler
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          DXC_URL: ${{ vars.DXC_URL }}
+        run: |
+          if [ -n "$DXC_URL" ]; then
+            python tools/release/dxc.py fetch --url "$DXC_URL" --into "$RUNNER_TEMP/dxc"
+          else
+            echo "::warning title=DXC::the DXC_URL variable is not set: the package ships without dxcompiler.dll, DX12 uses FXC"
+          fi
+          python tools/release/dxc.py stage --from "$RUNNER_TEMP/dxc" --into engine/target/release
+
       # Authenticode signing of the four Windows programs, before they are zipped (#6163).
       # Runs only when the repository has a code-signing certificate in its secrets
       # (WINDOWS_CERT_PFX_BASE64, the .pfx file in base64; WINDOWS_CERT_PASSWORD, its
@@ -287,6 +307,8 @@ jobs:
             "engine/target/release/nvf-viewer.exe"
           )
           if ($env:BUNDLE_TRACY -eq "true") { $files += "engine/target/release/tracy-capture.exe" }
+          # DXC, when the step above put it there: our own build of it (#10259).
+          if (Test-Path "engine/target/release/dxcompiler.dll") { $files += "engine/target/release/dxcompiler.dll" }
           # The newest signtool of the Windows SDKs on the runner.
           $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
             Where-Object { $_.Directory.Parent.Name -match '^\d+(\.\d+)+$' } |
@@ -330,6 +352,10 @@ jobs:
           cp engine/target/release/THIRD-PARTY-LICENSES.txt "dist/$name/"
           if [ "${{ runner.os }}" = "Windows" ]; then
             cp tools/release/nvforever.cmd tools/release/nvf-viewer.cmd "dist/$name/"
+            # DXC beside the exe, where the game looks for it (#10259), when it was staged.
+            if [ -f engine/target/release/dxcompiler.dll ]; then
+              cp engine/target/release/dxcompiler.dll engine/target/release/DXC-LICENSE.TXT engine/target/release/DXC-ThirdPartyNotices.txt "dist/$name/"
+            fi
             (cd dist && 7z a -tzip "$name.zip" "$name" > /dev/null)
           else
             cp tools/release/nvforever.sh tools/release/nvf-viewer.sh "dist/$name/"

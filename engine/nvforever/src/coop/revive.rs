@@ -314,7 +314,7 @@ mod tests {
         }
 
         fn kit() -> Option<(FormId, String)> {
-            Some((STIMPAK, "Stimpak".into()))
+            Some((STIMPAK, "Stimlet".into()))
         }
 
         /// The report's case (#7747): pressed again and again on a teammate whose game
@@ -357,7 +357,7 @@ mod tests {
             assert_eq!(r.answered(&mut w, 3, revive_answer::UP), None);
             assert_eq!(carried(&w, STIMPAK), 2);
             let said = r.answered(&mut w, WICK, revive_answer::UP).expect("said once it took");
-            assert_eq!(said, "You revived Wick (Stimpak used, 1 left)");
+            assert_eq!(said, "You revived Wick (Stimlet used, 1 left)");
             assert_eq!(carried(&w, STIMPAK), 1, "one item for one revive");
             assert_eq!(r.answered(&mut w, WICK, revive_answer::UP), None, "a late copy uses nothing more");
             assert_eq!(carried(&w, STIMPAK), 1);

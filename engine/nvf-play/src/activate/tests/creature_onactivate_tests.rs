@@ -117,7 +117,7 @@ End
 
     // The guest test uses the same script and position on a person instead.
     let (base_kind, ref_kind) = if npc { (b"NPC_", b"ACHR") } else { (b"CREA", b"ACRE") };
-    let mut crea_subs = vec![sub(b"EDID", *b"TestBrahmin\0"), sub(b"FULL", *b"Brahmin\0"), sub(b"ACBS", [0u8; 24])];
+    let mut crea_subs = vec![sub(b"EDID", *b"TestBrahmin\0"), sub(b"FULL", *b"Oxmoose\0"), sub(b"ACBS", [0u8; 24])];
     if with_on_activate {
         crea_subs.push(sub(b"SCRI", BRAHMIN_SCRIPT.to_le_bytes()));
     }
@@ -148,7 +148,7 @@ End
 
 fn brahmin_scene(with_on_activate: bool, hostile: bool) -> App {
     let bytes = plugin(with_on_activate, false);
-    let mut script = ScriptState::over_plugins(&[fnv_esm::Plugin::parse(&bytes, "BrahminTest.esm".into()).unwrap()]);
+    let mut script = ScriptState::over_plugins(&[fnv_esm::Plugin::parse(&bytes, "Brahmin Test.esm".into()).unwrap()]);
     let (forms, refs) = {
         let g = &mut script.rt.as_mut().unwrap().game;
         if with_on_activate {

@@ -18,7 +18,7 @@
     {"op": "get_quest", "quest": "DLC02OA4", "fields": ["running", "stage", "objective.10.displayed"], "label": "start: disable the pulse field"},
     {"op": "note", "text": "Sergeant Montgomery goes with the player to the Pulse Field (his greeting's end script: BenjiFollow 1)."},
     {"op": "move_player", "to": "DLC02MontgomeryRef"},
-    {"op": "talk", "actor": "DLC02MontgomeryRef", "label": "montgomery: let's go take down the pulse field"},
+    {"op": "talk", "actor": "DLC02MontgomeryRef", "label": "montgomery: on to the pulse field"},
     {"op": "wait_talk"},
     {"op": "end_talk"},
     {"op": "get_quest", "quest": "DLC02OA4", "fields": ["var.BenjiFollow"], "label": "montgomery follows (1)"},

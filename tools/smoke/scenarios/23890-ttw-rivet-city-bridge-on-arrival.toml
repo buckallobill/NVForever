@@ -1,0 +1,17 @@
+[[scenario]]
+name = "ttw-rivet-city-bridge-on-arrival"
+source = "#10114: with Rivet City's bridge never extended, MQ05's stage 10 asks for it while the player is far away (in Vault 112); the bridge's script swings it once its model is loaded and then enables the two navmeshes across it, so it has to be open soon after the player arrives"
+note = "Needs Tale of Two Wastelands' masters in the Data folder (skipped otherwise). The player starts in Vault 112 (its cell), the stage is set there, and the player is then put beside the bridge's intercom"
+areas = ["navmesh", "world"]
+paths = ["engine/nvforever/src/object_anims.rs", "crates/fnv-game/src/functions/navigation.rs"]
+data_files = ["Fallout3.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "6:setstage MQ05 10;6.5:close;14:player.moveto RCBridgeIntercomRef;14.5:close" }
+args = ["--play", "--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--cell", "Vault112a", "--no-voice", "--no-messages"]
+run_seconds = 60
+timeout = 900
+order = [[
+  { text = "console: > setstage MQ05 10" },
+  { text = "console: > player.moveto RCBridgeIntercomRef" },
+  { re = 'playgroup: RCExBridge1Ref drawn, shows Forward', label = "the bridge swings after the player arrives" },
+  { re = 'nav: navmeshes switched by scripts: [2-9] enabled', label = "then the way across it opens" },
+]]

@@ -4,7 +4,7 @@ use bevy::ecs::system::RunSystemOnce;
 use fnv_sim::inventory::Inventory;
 use nvf_assets::actor::DEFAULT_RIGID_BONE;
 
-fn head_and_foretwist_skeleton_nif() -> Vec<u8> {
+pub(super) fn head_and_foretwist_skeleton_nif() -> Vec<u8> {
     let mut root = av_object(0);
     words(&mut root, &[3, 1, 2, 3, 0]);
     let mut weapon = av_object(1);

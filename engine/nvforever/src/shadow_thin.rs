@@ -39,13 +39,14 @@ use std::collections::HashMap;
 /// default reach (667) and so lay inside it; with the layouts of #2843 the first cascade
 /// ends at 700 on Quality with 2048² maps but at 1,500 on Performance and on Quality with
 /// 4096², so there it reaches past this distance and may lose small far casters near its
-/// edge when thinning is on (off by default, [`DEFAULT_RATIO`]).
+/// edge when thinning is on (off by default, `--shadow-thin 0`).
 pub const NEAR: f32 = 1000.0;
 
 /// The default ratio of bounding radius to distance below which a far object casts
 /// nothing: 0, off (module notes). For scale: 0.006 rad is a radius of about 3 pixels at
 /// 720 lines and a 75° field of view, objects under 12 units at 2,000 and under 48 at
 /// 8,000.
+#[cfg(test)]
 pub const DEFAULT_RATIO: f32 = 0.0;
 
 /// An object that casts nothing casts again at this many times the ratio.

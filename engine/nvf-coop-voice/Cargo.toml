@@ -1,0 +1,23 @@
+[package]
+name = "nvf-coop-voice"
+description = "NVForever: co-op proximity voice chat (Opus codec, mic capture, jitter buffer, spatial playout)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+bevy.workspace = true
+fnv-util.workspace = true
+nvf-play.workspace = true
+# Voice playback stream and microphone capture (cpal): the version and features nvf-play already builds.
+rodio = { version = "0.22", default-features = false, features = ["mp3", "vorbis", "wav", "playback"] }
+# Co-op proximity voice chat (#5224, #9995): pure-Rust `#![forbid(unsafe_code)]`
+# Opus codec (vendored at restsend/opus-rs commit 91f7e865; BSD-3-Clause;
+# docs/design/dependencies.md, engine/vendor/README.md).
+opus-rs = { path = "../vendor/opus-rs" }
+
+[dev-dependencies]
+fnv-collide.workspace = true
+fnv-phys.workspace = true
+proptest = "1"

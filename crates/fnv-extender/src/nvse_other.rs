@@ -531,8 +531,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // [documented: GetSoldItemInvRef; observed: outside an OnSell 00000000]; inside an
         // OnSell handler the sold item's inventory reference (`Game::sold`, #9154).
         "getsolditeminvref" => XVal::Ref(g.sold_item_inv_ref().0),
-        // [documented: GetPaired; observed: 0 in the base game, which has no tokens; no
-        // item is a token here (nvse_tokens.rs)].
+        // [documented: GetPaired; observed: 0 in the base game, which has no tokens].
+        // Pair discovery is still unsupported (independent of the token accessors).
         "getpaired" => zero,
         // The game's folder, ending in "\" [observed: it ends with "Fallout New Vegas\"]:
         // the folder holding Data.

@@ -219,6 +219,8 @@ crashed ran alone]. Code: `crates/fnv-extender/src/nvse_unlisted2.rs`.
 - **SetAnimInterpPriority, CopyAnimPriorities, RemoveAnimTextKey, QueueNextAnim,
   SetAnimAdditiveInterpsWeightMult**: 0, and no getter showed a change (`knv2.setprio` then
   `prio.after` -1; `queue` then `queued.after` 0). NVForever answers 0.
+  [design] Without kNVSE override playback, keep the observed -1 priority after
+  setting 70 on the idle clip node Bip01 Head (kNVSE 37, knv2).
   SetAnimAdditiveInterpsWeightMult takes four numbers and an optional fifth [observed: the
   compile-shape run, §1]. That run used only zeros, so it does not tell an int from a float,
   and no page documents the command. The Additive Hit Reactions mod passes `0.1` to it
@@ -412,12 +414,87 @@ commands that touch the menus, the sky or the minimap ran one per launch].
 
 - **EnableImprovedRecipeMenu**: enables JIP LN's improved Recipe Menu behavior for the session (extending the crafting menu with usability improvements such as preserving menu selection state and streamlining crafting) and returns `0` [documented: https://geckwiki.com/index.php?title=EnableImprovedRecipeMenu (JIP LN NVSE); `0` return observed in the `rest5` probe in this section; no third-party DLL or source consulted]. NVForever's session-flag wiring (`Unlisted2State::improved_recipe_menu`) and concrete menu behavior — per-category filter and selection memory across re-opens, skipping the "How many?" prompt when `most == 1`, resetting on new session/load, and leaving vanilla RecipeMenu behavior unchanged until a script calls `EnableImprovedRecipeMenu` — are [design].
 
+**JIP session and menu commands**
+
+[observed] 2026-12-27, Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9,
+JIP LN NVSE 57.30, JohnnyGuitarNVSE 528, ShowOffNVSE 184, lStewieAl's Tweaks 1005,
+10 official base masters (load order in the catalog), starting in the
+`Goodsprings` exterior cell. No DLL, PDB or third-party source consulted.
+
+- ShowLevelUpMenuEx opened menu 1027 and returned 0. See `tail_levelup` in
+  [levelup.md](levelup.md#showlevelupmenuex) for the full capture.
+- ToggleNoMovementCombat (`tail_session`, `tail_scope_air`) queried one flag
+  across references. Setting 1 on the player returned 0, NPC and item queries
+  returned 1, setting 0 on the NPC returned 1 and the player query returned 0.
+  With 1 set, a combat NPC still moved (+10.2 x, +154.0 y over 25 callback
+  ticks in `tail_combat`). [design] Store a session
+  boolean, treating nonzero as enabled. [hypothesis] Any further effect is unknown.
+- ReloadCharController (`tail_session`, `tail_scope_air`) returned 0. Grounded player and NPC remaining
+  fall times went from 3.678 and 4.907 to zero with unchanged height, scale and
+  grounded state. Airborne player elapsed/remaining fell from 0.2320/3.7230
+  to zero, IsInAir from 1 to 0, with 822.31 landing damage.
+  The 951.97 reading came from a separate `tail_combat` drop using
+  ResetFallDamageTimer. These runs do not isolate a causal effect on damage.
+  The item call returned 0. No item state was measured. [design] Clear actor readings immediately and
+  request a new fall origin through ResetFallTime's queue. Physics supplies
+  subsequent readings. This does not rebuild a native controller.
+- ResetClouds (`tail_session`) returned 0 and preserved the edited weather
+  traits 0 and 1 (0.0204/0.0000 changed to 0.1000/0.1000 before reset).
+  [design] Coalesce requests to invalidate the sky layers' cached weather
+  identities. Refresh from the active weather on the next layer update,
+  retaining overrides and the shared cloud and shadow clock. The original
+  renderer's internal action was not measured.
+
+Use `tools/capture/nvse/catalogs/issue10364_extender_tail.json`.
+Stage one probe at a time in a fresh isolated copy. Replace the generated
+`gr_nvseprobe.txt` with that probe's `script_lines` and stage its helper
+scripts. The callback (interval 4) enters the cell and quits after the test.
+Only the output is read-only (`PrintToConsole`). The scripts change session
+state. The original runner used `WriteStringToFile` to write the following
+lines to `nvseprobe_out.log`. The replays omit unrelated tests and
+placements. Dynamic references, positions and timing can vary.
+
+`tail_session` (flag queries, weather traits and grounded calls)
+
+```text
+PROBE|05_player|q0=0 set1=0 q1=1 set0=1 q2=0
+PROBE|05_npc|ref=FF001322 q0=0 set1=0 q1=1 set0=1 q2=0
+PROBE|05_item|ref=FF001325 q0=0 set1=0 q1=1 set0=1
+PROBE|06_pre|wx=001237D7 t0=0.0204 t1=0.0000 t2=0.0000
+PROBE|06_mut|wx=001237D7 t0=0.1000 t1=0.1000 t2=0.0000
+PROBE|06_post|ret=0 wx=001237D7 t0=0.1000 t1=0.1000 t2=0.0000
+PROBE|07_player|ret=0 ft=3.678->0.000 air=0->0 scale=1.00->1.00 z=8282.89->8282.89
+PROBE|07_npc|ref=FF001322 ret=0 ft=4.907->0.000 air=0->0 scale=1.00->1.00 z=8297.22->8297.22
+PROBE|07_item|ref=FF001325 ret=0
+```
+
+`tail_combat` (first drop and combat windows, with a second drop between them)
+
+```text
+PROBE|03v3_t1_start|z=8281.67 fe=0.0000 ft=4.2760 air=0
+PROBE|03v3_ResetFallDamageTimer|ret=0 fe=0.2590->0.2590 ft=4.0020->4.0020 air=1
+PROBE|03v3_t1_land|hp=9048.03 dmg=951.97 fe=0.0000 ft=2.3020
+PROBE|05v3_m0_start|px=-72151.8 py=643.0 nx=-72139.7 ny=835.7 inCombat=1
+PROBE|05v3_m0_end|cnt=25 nx=-72139.5 ny=835.6 dx=0.2 dy=-0.1 inCombat=1
+PROBE|05v3_m1_start|nx=-72139.5 ny=835.6 inCombat=1
+PROBE|05v3_m1_end|cnt=25 nx=-72129.3 ny=989.5 dx=10.2 dy=154.0 inCombat=1
+```
+
+`tail_scope_air` (cross-reference queries and airborne reload)
+
+```text
+PROBE|v4_toggle_scope|P_set1=0 N_q=1 I_q=1 N_set0=1 P_q=0
+PROBE|v4_cc_start|z=8282.34 fe=0.0000 ft=3.9860 air=0
+PROBE|v4_cc_air|ret=0 fe=0.2320->0.0000 ft=3.7230->0.0000 air=1->0
+PROBE|v4_cc_land|hp=9177.69 dmg=822.31 fe=0.0000 ft=3.0270
+```
+
 **Constant answers** (each [observed] for the inputs probed; what each changes is not seen):
 
 | Answer | Commands |
 |---|---|
 | 1 | GetQuestTargetsChanged |
-| 0 | GetScriptBlockDisabled, SetScriptBlockDisabled, IsAttackQueued, GetRecipeMenuNumSubcategories, SetWaterTrait, ToggleDepthClear, ToggleNoMovementCombat, ToggleNoZPosReset, ToggleNodeCollision, SuppressQuestMessages, UnlockRecipeMenuQuantity, SetItemFilter, InitItemFilter, SetTextureTransformKey, ClearModelAltTextures, InitRockItLauncher, SetWindSpeedMult, SwapObjectLOD, ScrollMouseWheel, InitMiniMap, UpdateMiniMap, ReloadCharController, ReloadCloudTextures, ResetClouds, ShowLevelUpMenuEx |
+| 0 | GetScriptBlockDisabled, SetScriptBlockDisabled, IsAttackQueued, GetRecipeMenuNumSubcategories, SetWaterTrait, ToggleDepthClear, ToggleNoZPosReset, ToggleNodeCollision, SuppressQuestMessages, UnlockRecipeMenuQuantity, SetItemFilter, InitItemFilter, SetTextureTransformKey, ClearModelAltTextures, InitRockItLauncher, SetWindSpeedMult, SwapObjectLOD, ScrollMouseWheel, InitMiniMap, UpdateMiniMap, ReloadCloudTextures |
 | no array | GetObjectiveTeleportLinks (quest VMS01, objective 10) |
 
 Note on **SetWaterTrait**: the historical `rest5` probe observation above (`0` return)
@@ -512,3 +589,18 @@ are from other work. What stays open, by section: the CCC mod's effects
 (`ext-unlisted-commands.md` §5.5); the answers NVForever does not match (§8, §9); the
 shapes no pattern compiled (§8, §9); and the effects of the many commands whose answers
 are constants.
+
+### Inventory tokens
+
+- [documented: GECK wiki, NVSE 3.1, Category:Token Functions rev. 31751
+  (https://geckwiki.com/index.php?title=Tokens), SetTokenValueAndRef rev. 31749]
+  One token per inventory holds a number and a form. It must support health and
+  ownership. Slotless armor is an example. The combined setter takes token, number,
+  then form. GetTokenValue / GetTokenRef and SetTokenValue / SetTokenRef address
+  the two fields separately (schemas/script/functions.json).
+- [design] NVForever uses an actor's single held item with effective health
+  (inventory groups already support ownership). This preserves the carried
+  stimpak negative from nvse-sixth. Duplicate stacks hide the pair and ignore
+  writes until unique again. The pair lives on the saved stack independently of
+  condition and owner. Losing the stack discards it. Missing values read zero
+  or null, and invalid or non-finite writes leave both fields alone.

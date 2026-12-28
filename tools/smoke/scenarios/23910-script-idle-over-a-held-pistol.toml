@@ -1,0 +1,17 @@
+[[scenario]]
+name = "script-idle-over-a-held-pistol"
+source = "#9284 (docs/spec-notes/idles.md, \"The held weapon under a script's first-person idle\"): a script's idle on the first-person rig with a pistol drawn. The log says what the idle's clip says of the weapon, and only a clip that switches the Weapon node off may take it from the hand (player report R-V7RL463Y: a frag mine showed through B42 Loot, Interact and Inject's idles)"
+note = "the pistol drawn at 6 s; the forced idle at 9 s is the game's own first-person brahmin push, which an ordinary install has. Take a picture during it to see whether the pistol is in the hand"
+areas = ["idles", "player-body"]
+paths = ["engine/nvforever/src/player_body.rs", "engine/nvforever/src/idles.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_EQUIP = "000E3778", NVF_PLAY_TEST_CONTROL = "6:weapon", NVF_PLAY_TEST_CONSOLE = "9:player.ForcePlayIdle Loose1stPBrahminPush 2;9.3:close" }
+args = ["--cell", "Goodsprings", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 16
+order = [[
+  { re = 'player First rig: weapon at rest in the hand', label = "the pistol is drawn" },
+  { re = 'idle: the player plays Loose1stPBrahminPush .* on the first-person rig \(Script\)', label = "the script's idle plays on the first-person rig" },
+  { re = 'idle: Loose1stPBrahminPush says of the held weapon: it (moves|leaves) the Weapon node', label = "and the log says what its clip says of the weapon" },
+]]
+expect = [
+  { re = 'panicked at', count = 0, label = "no panic" },
+]

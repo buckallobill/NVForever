@@ -30,6 +30,7 @@ pub const ON_DISPLAY_OBJECTIVE: &str = "showoff:ondisplayobjective";
 pub const ON_WEAPON_UNHOLSTER: &str = "showoff:onweaponunholster";
 pub const ON_WEAPON_HOLSTER: &str = "showoff:onweaponholster";
 pub const ON_FIRE_WEAPON: &str = "showoff:onfireweapon";
+pub const ON_SHOW_CORNER_MESSAGE: &str = "showoff:onshowcornermessage";
 
 /// Safety cap on unconsumed `ForceWeaponJamAnim` requests in headless runs where no engine
 /// drains `ShowOffState::force_jam_requests` [design].
@@ -298,13 +299,19 @@ fn weapon_in_use(g: &mut Game, actor: FormId) -> FormId {
         .unwrap_or(FormId(0))
 }
 
-/// A shot's creation or end: its owner and weapon, on its own reference. Nothing when no
-/// handler is registered or `projectile` is no shot in flight.
+/// A placed projectile has no owner or weapon. A retired shot can still have a PROJ
+/// base, so never treat its reference as a placed projectile (ext-showoff.md §2a).
 fn projectile_event(g: &mut Game, key: &str, event: &str, projectile: FormId) {
     if !g.handled(key) {
         return;
     }
-    let Some((owner, weapon)) = g.gaps.projs.shots.get(&projectile).map(|s| (s.source, s.weapon)) else { return };
+    let (owner, weapon) = if let Some(s) = g.gaps.projs.shots.get(&projectile) {
+        (s.source, s.weapon)
+    } else if g.world.peek(projectile).is_some_and(|s| !s.shot && !s.deleted() && g.data.sig(s.base) == Some(*b"PROJ")) {
+        (FormId(0), FormId(0))
+    } else {
+        return;
+    };
     g.dispatch_event(event, vec![XVal::Ref(owner.0), XVal::Ref(weapon.0)], Some(projectile));
 }
 

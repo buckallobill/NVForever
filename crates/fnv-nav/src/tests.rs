@@ -13,6 +13,7 @@ mod budget;
 mod detour;
 mod dear;
 mod drops;
+mod ground;
 mod reach;
 
 /// A navmesh over a grid of `nx` × `ny` squares of side `size` from `origin`, each
@@ -1158,6 +1159,18 @@ fn open_locked_in_place_door_does_not_refuse_paths_or_raycasts() {
     assert!(g.walkable_line(W, t, from.pos, to.pos, 0.0, &p).is_some());
     let closed = PathParams { open_doors: Vec::new(), ..p };
     assert!(g.find_path(from, to, &closed).is_err());
+}
+
+/// #10153: one that opens no doors goes through an unlocked gate only while it stands open.
+#[test]
+fn a_shut_gate_is_no_way_for_one_that_opens_no_doors() {
+    let g = corridor_with_door(None);
+    let (from, to) = (Place { space: W, pos: [350.0, 50.0, 0.0] }, Place { space: W, pos: [650.0, 50.0, 0.0] });
+    assert!(g.find_path(from, to, &PathParams::default()).is_ok());
+    let shy = PathParams { opens_doors: false, ..Default::default() };
+    assert!(g.find_path(from, to, &shy).is_err());
+    assert_eq!(g.doors_closing(from, to, &shy), Some(vec![0xD00]));
+    assert!(g.find_path(from, to, &PathParams { open_doors: vec![0xD00], ..shy }).is_ok());
 }
 
 #[test]

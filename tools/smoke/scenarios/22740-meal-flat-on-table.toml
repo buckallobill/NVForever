@@ -10,6 +10,7 @@ run_seconds = 30
 expect = [
   { re = 'idle: EasyPeteRef plays SitTableChairEatB ', label = "Easy Pete eats at his booth table" },
   { re = 'anim object: 00104C80 holds meshes\\animobjects\\aogenericmeal\.nif on Bip01 NonAccum \(aoTableChairEatingGenericMeal', label = "the meal hangs from Bip01 NonAccum" },
+  { re = 'anim object: 00104C80.s meshes\\animobjects\\aogenericmeal\.nif lies 5[56]\.\d above the root', label = "#8593: the plate at the table top's height (55.2 above the floor), not 37 above it" },
   { re = 'anim object: \S+ holds meshes\\animobjects\\aogenericmeal\.nif on Bip01 \(', count = 0, label = "no meal on the held Bip01" },
   { re = 'anim object: 00104C80 holds meshes\\animobjects\\aoeatingtablespork\.nif on Bip01 R Hand', label = "the spork in his right hand" },
 ]

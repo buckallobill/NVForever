@@ -550,11 +550,11 @@ fn weapon_sound_sub(id: i64) -> Option<(&'static str, usize)> {
 pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormId>, args: &[XVal]) -> Option<Result<XVal, String>> {
     let base = |g: &Game, f: FormId| fnv_game::functions::base_of(g, f).unwrap_or(f);
     let zero = XVal::Num(0.0);
+    // Ordinary source calls use the current caster, independent of the CPTH room.
+    if let Some(direction) = fnv_game::vats::area_direction(name) {
+        return Some(Ok(XVal::Num(fnv_game::vats::script_area(g, subject, direction))));
+    }
     let v = match name {
-        // Ordinary source calls use the current physical caster, never a stale
-        // CPTH room (vats-script-clearance.md). Generic receiver policy is unchanged.
-        name if fnv_game::vats::handles_area_query(name) =>
-            XVal::Num(fnv_game::vats::script_area(g, subject, name == "getvatsleftareafree")),
         // ---- magic items and effects ----
         // The item's effects in record order [observed: gaps2, the stimpak 4, the first
         // RestoreHealth, past the end 0].

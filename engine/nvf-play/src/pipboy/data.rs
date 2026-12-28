@@ -1507,8 +1507,9 @@ impl DataState {
         if let Some(rt) = world.get_resource_mut::<ScriptState>().and_then(|s| s.into_inner().rt.as_mut()) {
             // The quest is set without counting a ForceActiveQuest.
             rt.game.ui.active_quest = Some(FormId(q));
-            // The current objective is not in the save: it is the active quest's lowest open one
-            // after a load [hypothesis: nothing was captured for it].
+            // A save from before #9930 does not hold the current objective: it is the active
+            // quest's lowest open one after such a load [hypothesis: nothing was captured for
+            // it]. A save that holds it keeps it (`Game::refresh_current_objective`).
             rt.game.refresh_current_objective();
         }
     }
@@ -5511,7 +5512,7 @@ pub fn report_local_map_progress_fixture(step: usize) -> DataState {
 mod tests {
     #[test]
     fn a_head_in_an_interior_says_where_only_with_the_cells_full_name() {
-        assert_eq!(super::inside_line(Some("Prospector Saloon")).as_deref(), Some("In Prospector Saloon"));
+        assert_eq!(super::inside_line(Some("Pathfinder Saloon")).as_deref(), Some("In Pathfinder Saloon"));
         assert_eq!(super::inside_line(None), None, "an editor ID is not shown");
         assert_eq!(super::inside_line(Some("  ")), None);
     }
@@ -5703,7 +5704,7 @@ mod tests {
     fn only_the_audio_meter_moving_is_held_under_a_press() {
         let view = |right: Right, first: usize| View {
             tab: NOTES,
-            place: "Goodsprings".into(),
+            place: "Dustyhollow".into(),
             when: "12:05".into(),
             buttons: Vec::new(),
             body: Body::List { rows: Vec::new(), first, boxed: Some(0), right },
@@ -8474,7 +8475,7 @@ mod tests {
                                                 sub(b"NAME", &STAT.to_le_bytes()),
                                                 sub(b"XMRK", &[]),
                                                 sub(b"FNAM", &[2]),
-                                                sub(b"FULL", b"Hidden Valley Camp\0"),
+                                                sub(b"FULL", b"Hidden Hollow Camp\0"),
                                                 sub(b"TNAM", &[2, 0]),
                                                 sub(b"DATA", &[0; 24]),
                                             ],
@@ -8512,7 +8513,7 @@ mod tests {
         };
 
         let m_vis_travel = read::Marker { form: MARKER_VIS_TRAVEL, world: 1, pos: [0.0; 3], name: "Visible Ridge".into(), kind: 5, flags: 1 | 2, radius: 10.0, reputation: None };
-        let m_travel_only = read::Marker { form: MARKER_TRAVEL_ONLY, world: 1, pos: [4096.0, 0.0, 0.0], name: "Hidden Valley Camp".into(), kind: 2, flags: 2, radius: 10.0, reputation: None };
+        let m_travel_only = read::Marker { form: MARKER_TRAVEL_ONLY, world: 1, pos: [4096.0, 0.0, 0.0], name: "Hidden Hollow Camp".into(), kind: 2, flags: 2, radius: 10.0, reputation: None };
         let m_vis_only = read::Marker { form: MARKER_VIS_ONLY, world: 1, pos: [-4096.0, 0.0, 0.0], name: "Lookout Ridge".into(), kind: 3, flags: 1, radius: 10.0, reputation: None };
         let root = WorldMap { root: 1, transform: MapTransform::default(), texture: "root.dds".into(), usable: [2048.0; 2], nw: [-2, 1], se: [1, -2] };
         let mut st = DataState {
