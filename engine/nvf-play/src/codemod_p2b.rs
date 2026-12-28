@@ -645,7 +645,8 @@ fn snapshot_dynamic_input(
     let allowed = !modal && *state.get() == PlayState::Playing && !control_input.suppressed();
     // A peer resumed play under our still-open menu. The solo closing grace
     // must not keep an old trigger down for the next 29 live snapshots.
-    if hold.world_runs() && matches!(*state.get(), PlayState::Menu | PlayState::Dialogue) {
+    let live_menu = hold.world_runs() && matches!(*state.get(), PlayState::Menu | PlayState::Dialogue);
+    if live_menu {
         registry.held = 0;
     }
     let switching = switching.as_deref().filter(|s| s.has_switch_press());
@@ -706,9 +707,12 @@ fn snapshot_dynamic_input(
         registry.snapshot_filtered(allowed, axes, switching, sample);
     }
     // Swallow the tap itself, but wait for release only if a binding is still physically down.
-    if modal || switching.is_some() {
+    // A button still down when play resumes belongs to the menu. Remember it
+    // just as for a modal panel, without hiding a fresh press after release.
+    let wait_for_release = modal || live_menu;
+    if wait_for_release || switching.is_some() {
         for action in registry.actions.values_mut() {
-            if !action.pressed && (modal || action.waits_up) {
+            if !action.pressed && (wait_for_release || action.waits_up) {
                 let b = action.active_bind;
                 action.waits_up = (allow_keys && (b.key.is_some_and(|k| keys.pressed(k))
                     || b.mouse.is_some_and(|m| mouse.pressed(m))))
@@ -5272,11 +5276,24 @@ mod tests {
         app.update();
         assert!(app.world().resource::<DynamicInputRegistry>().is_pressed("m", "gas"));
         app.insert_resource(crate::coop_hold::CoopHold::of(&[false], true));
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyG);
         app.update();
         let reg = app.world().resource::<DynamicInputRegistry>();
         assert_eq!(reg.axes(), AxisSnapshot::default());
         assert!(!reg.is_pressed("m", "gas") && !reg.just_released("m", "gas"));
         assert!(reg.peek_events().iter().any(|e| e.edge == InputEdge::Released));
+        app.insert_resource(State::new(PlayState::Playing))
+            .insert_resource(crate::pause::Paused(false))
+            .insert_resource(crate::coop_hold::CoopHold::of(&[false], false));
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear();
+        app.update();
+        let reg = app.world().resource::<DynamicInputRegistry>();
+        assert!(!reg.is_pressed("m", "gas") && !reg.just_pressed("m", "gas"));
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::KeyG);
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyG);
+        app.update();
+        assert!(app.world().resource::<DynamicInputRegistry>().just_pressed("m", "gas"));
     }
 
     /// The input system under photo mode and the pause menu: held alone; in co-op, where the
