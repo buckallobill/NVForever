@@ -589,6 +589,10 @@ pub(crate) struct Coop {
     /// [`GUEST_CREATED`] yet.
     looks_taken: HashMap<u32, (u16, bool, u8)>,
     numbered: bool,
+    /// A guest's: when something of its own was taken away for an actor of the host's with the
+    /// same number ([`make_way`]), and when one could last not be made.
+    made_way: HashMap<u32, f32>,
+    not_made: HashMap<u32, f32>,
     /// A guest: what the host's game draws each of its NPCs wearing and holding
     /// (`net::Msg::Wear`), and what this game last dressed each in ([`follow_looks`]).
     wear_heard: HashMap<u32, Vec<u32>>,
@@ -724,6 +728,8 @@ impl Coop {
             doors_made: None,
             looks_taken: HashMap::new(),
             numbered: false,
+            made_way: HashMap::new(),
+            not_made: HashMap::new(),
             wear_heard: HashMap::new(),
             wear_taken: HashMap::new(),
             host_lines: None,
@@ -4564,9 +4570,39 @@ fn share_npcs(
     coop.areas.share_secs += began.elapsed().as_secs_f64();
 }
 
+/// How long something a guest had is gone before an actor of the host's gets its number:
+/// what drew it and what it collided as go first.
+const MAKE_WAY_FOR: f32 = 0.5;
+/// How often an actor that could not be made is tried again.
+const NOT_MADE_FOR: f32 = 1.0;
+
+/// Whether `r` is something this guest's game made before it joined (a dropped item, a mine,
+/// a marker), where the host has an actor of `base`. An actor of its own stays, its resident is
+/// known by the number, and so does what a code mod holds. A shot ends by itself.
+fn in_the_way(world: &fnv_sim::World, r: FormId, base: FormId) -> bool {
+    let actor = |b| fnv_game::ai::is_actor_base(world.forms, b);
+    r.0 < GUEST_CREATED && actor(base) && !world.is_transient_reference(r) && world.peek(r).is_some_and(|s| !s.shot && !actor(s.base))
+}
+
+/// Take away what is [`in_the_way`] of the host's actor `r`: this is the host's world now, and
+/// the guest's own game was kept with it before (`nvf_play::save::SoloBase`). Whether the actor
+/// can be made; `gone` hears what just went.
+fn make_way(world: &mut fnv_sim::World, r: FormId, base: FormId, since: &mut HashMap<u32, f32>, now: f32, gone: impl FnOnce(FormId)) -> bool {
+    if !in_the_way(world, r, base) {
+        return true;
+    }
+    if world.peek(r).is_some_and(|s| !s.deleted()) {
+        let _ = world.set_deleted(r, true);
+        since.insert(r.0, now);
+        gone(r);
+        return false;
+    }
+    now - *since.entry(r.0).or_insert(now) >= MAKE_WAY_FOR
+}
+
 /// A guest can have fired a shot under this number before joining. Once its
 /// flight is over, retire the deleted script reference just as saving would.
-/// A live reference (including a mine at rest) still owns its number.
+/// So with anything else of its own, once [`make_way`] took it away.
 fn ensure_host_actor(g: &mut fnv_game::Game, s: &NpcState, cell: Option<FormId>, name: &str) -> bool {
     let (r, base) = (FormId(s.reference), FormId(s.base));
     if let Some(st) = g.world.peek(r) {
@@ -4574,10 +4610,15 @@ fn ensure_host_actor(g: &mut fnv_game::Game, s: &NpcState, cell: Option<FormId>,
         if local == base {
             return true;
         }
-        let spent = st.shot && st.deleted() && !g.gaps.projs.shots.contains_key(&r);
+        let own = in_the_way(&g.world, r, base);
+        let spent = st.deleted() && (own || st.shot && !g.gaps.projs.shots.contains_key(&r));
         if !spent || !fnv_game::ai::is_actor_base(g.world.forms, base) || !g.world.retire_deleted(r) {
             warn!("co-op: the host's {r} is {name}, this game's own {r} is {}: it is not drawn here", g.data.name(local));
             return false;
+        }
+        if own {
+            g.extra.remove(&r);
+            g.instances.remove(&fnv_game::InstKey::Ref { reference: r });
         }
     }
     match g.create_as(r, base, cell, s.feet, [0.0, 0.0, s.heading], None) {
@@ -4613,12 +4654,16 @@ fn follow_looks(
     (mut script, mut sim, actor_world, mut residents): (Option<ResMut<nvf_play::script::ScriptState>>, Option<ResMut<nvf_play::sim::SimState>>, Option<Res<ActorWorld>>, Option<ResMut<Residents>>),
     main_menu: Option<Res<nvf_play::main_menu::MainMenu>>,
     solo: Option<Res<nvf_play::save::SoloBase>>,
+    (time, mut changed_refs): (Res<Time>, MessageWriter<nvf_play::RefChanged>),
 ) {
     let coop = &mut *coop;
+    let now = time.elapsed_secs();
     let guest = coop.link.as_ref().is_some_and(|l| !l.is_host() && l.id().is_some()) && !at_main_menu(main_menu.as_deref()) && solo.is_some();
     if !guest {
         coop.looks_taken.clear();
         coop.numbered = false;
+        coop.made_way.clear();
+        coop.not_made.clear();
         coop.wear_heard.clear();
         coop.wear_taken.clear();
         return;
@@ -4639,10 +4684,24 @@ fn follow_looks(
             continue;
         }
         let name = rt.game.data.name(FormId(s.base));
-        if r.is_dynamic() && !nvf_play::script::with_world(rt, sim, |rt| ensure_host_actor(&mut rt.game, &s, cell, &name)) {
-            continue;
-        }
         if r.is_dynamic() {
+            if coop.not_made.get(&r.0).is_some_and(|at| now - at < NOT_MADE_FOR) {
+                continue;
+            }
+            let there = sim.world.peek(r).map(|st| st.base);
+            if !make_way(&mut sim.world, r, FormId(s.base), &mut coop.made_way, now, |r| {
+                info!("co-op: the host's {r} is {name}: this game's own {r} ({}) makes way for it", there.map(|b| rt.game.data.name(b)).unwrap_or_default());
+                // As a load says it: nobody took it.
+                changed_refs.write(nvf_play::RefChanged::restored(r.0));
+            }) {
+                continue;
+            }
+            if !nvf_play::script::with_world(rt, sim, |rt| ensure_host_actor(&mut rt.game, &s, cell, &name)) {
+                coop.not_made.insert(r.0, now);
+                continue;
+            }
+            coop.made_way.remove(&r.0);
+            coop.not_made.remove(&r.0);
             if let Some(items) = coop.repl.take_pending_worn(&s) {
                 let _ = sim.world.wear_as(r, &items);
             }

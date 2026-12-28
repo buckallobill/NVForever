@@ -3533,6 +3533,49 @@ mod tests {
         assert_eq!(repl.slow[&mine.0].pending_worn, Some(vec![FormId(0x433C)]));
     }
 
+    /// What a guest had lying about under the number of an actor of the host's kept that actor
+    /// from ever being made there.
+    #[test]
+    fn what_a_guest_had_before_makes_way_for_the_hosts_actor() {
+        use super::super::{ensure_host_actor, make_way, MAKE_WAY_FOR};
+        use fnv_sim::forms::{ActorBase, BaseData, BaseForm};
+        let (_, guest) = two_worlds();
+        let (base, other) = (FormId(0x5020), FormId(0x5021));
+        for id in [base, other] {
+            let data = BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None });
+            guest.forms.upsert_runtime_base(BaseForm { id, sig: *b"NPC_", edid: None, name: None, script: None, prompt: None, voice_filter: false, data });
+        }
+        let mut g = crate::outfits::tests::game(guest.world);
+        let put = |g: &mut fnv_game::Game, base| g.world.place(base, None, [0.0; 3], [0.0; 3], 1).unwrap();
+        let (item, mine, taken) = (put(&mut g, FormId(0x433C)), put(&mut g, FormId(0x4300)), put(&mut g, FormId(0x433C)));
+        let (held, actor) = (put(&mut g, FormId(0x433C)), put(&mut g, base));
+        g.world.mark_transient_reference(held).unwrap();
+        g.world.set_deleted(taken, true).unwrap();
+        g.world.number_created_from(GUEST_CREATED);
+        let later = put(&mut g, FormId(0x433C));
+        let mut since = HashMap::new();
+        for r in [item, mine, taken] {
+            g.extra.entry(r).or_default().dead = true;
+            let mut state = npc(r.0, 0, 0);
+            state.base = base.0;
+            let mut gone = 0;
+            assert!(!make_way(&mut g.world, r, base, &mut since, 10.0, |_| gone += 1));
+            assert!(g.world.peek(r).unwrap().deleted());
+            assert_eq!(gone, i32::from(r != taken));
+            assert!(!make_way(&mut g.world, r, base, &mut since, 10.0 + MAKE_WAY_FOR * 0.5, |_| gone += 1));
+            assert!(make_way(&mut g.world, r, base, &mut since, 10.0 + MAKE_WAY_FOR, |_| gone += 1));
+            assert_eq!(gone, i32::from(r != taken));
+            assert!(ensure_host_actor(&mut g, &state, None, "Guard"));
+            let st = g.world.peek(r).unwrap();
+            assert!(st.base == base && !st.deleted() && !g.is_dead(r));
+        }
+        // What a mod holds, an actor and what it made since stay.
+        for (r, base) in [(held, base), (actor, other), (later, base)] {
+            assert!(make_way(&mut g.world, r, base, &mut since, 20.0, |_| panic!("{r}")));
+            assert!(!g.world.peek(r).unwrap().deleted());
+        }
+    }
+
     #[test]
     fn the_hosts_disarmed_mines_item_reaches_a_guest_which_can_take_it_and_the_mine_is_gone_there() {
         let (mut host, mut guest) = two_worlds();
