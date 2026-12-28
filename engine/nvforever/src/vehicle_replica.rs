@@ -15,6 +15,8 @@ use std::collections::VecDeque;
 pub const RENDER_DELAY: f64 = 0.055;
 /// Longest time to keep guessing ahead with no new packet (seconds).
 pub const MAX_EXTRAPOLATE: f64 = 0.5;
+/// Nominal host cadence shared by the sender and the arrival-time estimator.
+pub(crate) const POSE_SYNC_INTERVAL: f32 = 1.0 / 30.0;
 /// Poses stamped as they arrive ([`VehicleReplica::push_arrival`]): the least time their speed is
 /// taken over, as two alone can be any distance apart, and how long it is kept up with nothing new.
 const ARRIVAL_SPAN: f64 = 0.1;
@@ -51,6 +53,7 @@ struct Snap {
     rot: Quat,
     speed_kmh: f32,
     velocity: Option<Vec3>,
+    arrival_no: u32,
 }
 
 /// Drawn pose for one frame.
@@ -85,7 +88,7 @@ impl VehicleReplica {
                 self.snaps.clear();
             }
         }
-        self.snaps.push_back(Snap { t, pos, rot, speed_kmh, velocity: None });
+        self.snaps.push_back(Snap { t, pos, rot, speed_kmh, velocity: None, arrival_no: 0 });
         while self.snaps.len() > KEEP {
             self.snaps.pop_front();
         }
@@ -94,10 +97,14 @@ impl VehicleReplica {
     /// [`VehicleReplica::push`] for poses with no time of their own, in the order they were sent:
     /// `t` is when this one came. Of several in one frame the last counts.
     pub fn push_arrival(&mut self, t: f64, pos: [f32; 3], rot: [f32; 4]) {
+        let arrival_no = self.snaps.back().map_or(0, |s| s.arrival_no.wrapping_add(1));
         if self.snaps.back().is_some_and(|s| s.t == t) {
             self.snaps.pop_back();
         }
         self.push(t, pos, rot, 0.0);
+        if let Some(s) = self.snaps.back_mut().filter(|s| s.t == t) {
+            s.arrival_no = arrival_no;
+        }
     }
 
     /// [`VehicleReplica::sample`] for those. Past the newest it goes on at the speed of the last
@@ -109,9 +116,21 @@ impl VehicleReplica {
         if ahead <= 0.0 {
             return self.sample(now);
         }
+        // A whole history may be compressed. Count every received pose,
+        // including earlier ones in the same frame, at the nominal send rate.
+        // Only the projection uses this estimate. Keep arrival times for interpolation.
+        let span = |s: &&Snap| last.t - s.t >= ARRIVAL_SPAN;
+        let Some(near) = self.snaps.iter().rfind(span) else {
+            return Some(run_on(last, last, ahead.min(ARRIVAL_AHEAD)));
+        };
+        let estimate = |mut s: Snap| {
+            let intervals = last.arrival_no.wrapping_sub(s.arrival_no);
+            s.t = s.t.min(last.t - f64::from(intervals) * f64::from(POSE_SYNC_INTERVAL));
+            s
+        };
+        let far = estimate(*self.snaps.front()?);
+        let near = estimate(*near);
         let speed = |s: &Snap| f64::from(s.pos.distance(last.pos)) / (last.t - s.t);
-        let far = self.snaps.front().copied().filter(|s| last.t - s.t >= ARRIVAL_SPAN).unwrap_or(last);
-        let near = self.snaps.iter().rfind(|s| last.t - s.t >= ARRIVAL_SPAN).copied().unwrap_or(last);
         let from = if speed(&far) < speed(&near) { far } else { near };
         Some(run_on(from, last, ahead.min(ARRIVAL_AHEAD)))
     }
@@ -258,6 +277,16 @@ mod tests {
         }
         let on = late.sample_arrival(3.0).unwrap().pos.x - 360.0;
         assert!((on - 360.0 / 0.601 * 0.25).abs() < 1.0, "{on}");
+        // Eight frames, two poses each. The entire earlier history is gone.
+        let mut burst = VehicleReplica::default();
+        for frame in 0..8 {
+            for offset in 0..2 {
+                let x = (2 * frame + offset) as f32 * 20.0;
+                burst.push_arrival(f64::from(frame) * 0.015, [x, 0., 0.], q_yaw(0.));
+            }
+        }
+        let extra = burst.sample_arrival(0.5).unwrap().pos.x - 300.0;
+        assert!((extra - speed * 0.25).abs() < 1.0, "{extra}");
         // Too few to tell a speed from: it holds.
         let mut new = VehicleReplica::default();
         new.push_arrival(0.0, [0.0; 3], q_yaw(0.0));

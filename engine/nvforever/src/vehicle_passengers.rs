@@ -104,7 +104,7 @@ const LEFT_SEAT_WAIT: f32 = 0.25;
 const FOLLOW_STOP_DIST_U: f32 = 240.0;
 /// [design] Between two companions who run after a vehicle side by side: room for a super mutant.
 const FOLLOW_LANE_U: f32 = 120.0;
-const POSE_SYNC_INTERVAL: f32 = 1.0 / 30.0;
+const POSE_SYNC_INTERVAL: f32 = crate::vehicle_replica::POSE_SYNC_INTERVAL;
 const DRIVE_INPUT_INTERVAL: f32 = 1.0 / 30.0;
 /// Seconds a guest keeps a door placement it could not follow at once.
 const PLACED_KEPT: f32 = 3.0;
