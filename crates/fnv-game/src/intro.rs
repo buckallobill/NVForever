@@ -87,6 +87,17 @@ fn expr_calls(e: &Expr, out: &mut BTreeMap<u16, u64>) {
 pub fn calls(p: &Program, out: &mut BTreeMap<u16, u64>) {
     let mut st: Vec<&Stmt> = Vec::new();
     p.walk(&mut |s| st.push(s));
+    count_calls(&st, out);
+}
+
+/// [`calls`] in the blocks of the event `event` alone.
+pub fn event_calls(p: &Program, event: u16, out: &mut BTreeMap<u16, u64>) {
+    let mut st: Vec<&Stmt> = Vec::new();
+    p.walk_event(event, &mut |s| st.push(s));
+    count_calls(&st, out);
+}
+
+fn count_calls(st: &[&Stmt], out: &mut BTreeMap<u16, u64>) {
     for s in st {
         match s {
             Stmt::Set { expr, .. } => expr_calls(expr, out),

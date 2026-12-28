@@ -647,8 +647,12 @@ controller type, with the models, bases and references whose sequences have one:
   drinking animation plays, it sets the pace: it holds the player until it ends, about
   2.4 s as built, so nothing can be activated (idles.md §16) [observed: 2026-12-19, that
   the player is held until the drink is over]. A held Activate asks for no sip meanwhile
-  and drinks again when the animation lets go; a tap is turned down (#10051). The 1 s is
-  left for a drink with no animation.
+  and drinks again when the animation lets go; a tap is turned down (#10051). The
+  animation can take the crosshair off the water for a second or two [observed:
+  NVForever's log, player report, #10229]: with Activate still down that does not end the
+  hold, and if the same water is the target once the player is free, they drink again
+  [design]. Letting go, or looking away once free, ends it. The 1 s is left for a drink
+  with no animation.
 - A script may take the drink's place (#9280): an OnActivate observer and a
   `ShowOff:OnPreActivate` handler run for a sink with no script of its own as for any
   hand activation (preactivation-events.md). When the handler refuses the default action

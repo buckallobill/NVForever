@@ -12,6 +12,7 @@ pub(super) const GUEST_PLACE: u32 = 5942;
 pub(super) const RESTART: u32 = 5908;
 pub(super) const PARTY_GUEST_MENU: u32 = 8122;
 pub(super) const ITEM_USE: u32 = 7758;
+pub(super) const SCENE_CLONES: u32 = 9437;
 pub(super) const SNEAK: u32 = 8176;
 pub(super) const CHAT: u32 = 8124;
 /// A relayed Party-mode box carries its text's numbers (#8621): sent only to a guest that
@@ -25,6 +26,10 @@ pub(super) const REWARD_EARLY: u32 = 8652;
 const VATS_STYLE_LOCK: u32 = 5257;
 /// What an attack or a reload was (#6398, [`crate::acts`]). A peer without it plays plain ones.
 pub(super) const ACTS: u32 = 6398;
+/// Party mode: the host opens a talk or a box for the guest whose use of an object led to it
+/// (#9950, `nvf_play::coop_party::Msg::Show`, party message 11). A guest without it is never
+/// sent one.
+pub(super) const PARTY_USE: u32 = 9950;
 /// The host's actors' stealth fields and script shaders (#9147, [`crate::stealth`]): host to
 /// guest only. A guest without it draws them from its own game, as before.
 pub(super) const STEALTH: u32 = 9147;
@@ -74,6 +79,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         8119 => Some("Friendly Fire Effects"),
         8120 => Some("Quest Log Sync"),
         PARTY_GUEST_MENU => Some("Party Guest Menu"),
+        SCENE_CLONES => Some("Temporary Scene Clones"),
         CHAT => Some("Co-op Chat"),
         8167 => Some("Party Host Busy"),
         RADIO_SYNC => Some("Radio Sync"),
@@ -81,6 +87,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         10012 => Some("Guest Quest Tools"),
         REWARD_EARLY => Some("Early Quest Rewards"),
         VATS_STYLE_LOCK => Some("V.A.T.S. Style Lock"),
+        PARTY_USE => Some("Party Talks From Objects"),
         SNEAK => Some("Guest Sneak"),
         STEALTH => Some("Stealth Fields"),
         LOCKOUT => Some("Terminal Lockout"),
@@ -233,6 +240,19 @@ impl Offer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_clones_require_matching_optional_offers() {
+        let current = Offer::default();
+        let mut older = current.clone();
+        older.features.iter_mut().find(|f| f.id == SCENE_CLONES).unwrap().revision = 1;
+        assert!(!older.select(&current).unwrap().has(SCENE_CLONES));
+        assert!(!current.select(&older).unwrap().has(SCENE_CLONES));
+        older.without(SCENE_CLONES);
+        assert!(current.select(&current).unwrap().has(SCENE_CLONES));
+        assert!(!older.select(&current).unwrap().has(SCENE_CLONES));
+        assert!(!current.select(&older).unwrap().has(SCENE_CLONES));
+    }
 
     #[test]
     fn every_local_feature_has_a_name() {

@@ -67,7 +67,8 @@ open and close the runtime's menu), plus `--new-game` in `engine/nvforever/src/m
      including ScriptEffectStart/Update/Finish of effect scripts (scripts.md §7.6).
    - **The player's cell** (`RefState::cell`, kept by `player.rs`): when it changes,
      `Game::player_entered` loads it (the 5×5 grid outdoors [hypothesis, scripts.md
-     §7.2]) and the scripted references now in newly loaded cells get OnLoad, chosen as
+     §7.2]) and the scripted references now in newly loaded cells get OnLoad (not again in a
+     cell still kept since the player left it, scripts.md §7.2.1), chosen as
      `Game::active_refs` chooses those whose GameMode blocks run: a reference moved or
      created there runs it with that cell, and one moved away does not run it with the cell
      it was placed in [design: `Game::scripted_refs_in`; hypothesis: that the original

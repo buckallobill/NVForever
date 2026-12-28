@@ -475,7 +475,8 @@ what writes it now).
 | SetReputation | 0x1238 | 255/0 | writes | — | matches | [observed captures §9.3] |
 | SetRestrained | 0x10F3 | 281/117 | `extra.restrained` | `RefExtra::restrained` → fnv-ai | fixed here | Restrained actors kept walking their packages. Now they stay in place [documented: catalogue summary]; GetRestrained 1 [observed]. |
 | SetScale | 0x113C | 9/- | writes `RefState::scale` | drawn (moved.rs, script_draw.rs, actor_scale.rs) and collided (phys.rs) | fixed 2026-10-18 | spec-notes/misc-stats.md §5. |
-| SetSceneIsComplex / SetRumble / PurgeCellBuffers / PreloadMagicEffect | 0x115D / 0x11FB / 0x1189 / 0x1163 | 2/17/32/1 | NoOp | — | stub | script-stubs.md §5 |
+| SetSceneIsComplex / SetRumble / PreloadMagicEffect | 0x115D / 0x11FB / 0x1163 | 2/17/1 | NoOp | — | stub | script-stubs.md §5 |
+| PurgeCellBuffers | 0x1189 | 32 | `kept_cells` | the game | matches | built 2026-12-27 (#10169): scripts.md §7.2.1 |
 | SetSecuritronExpression | 0x1248 | 37/0 | texture swap | engine | matches |  |
 | SetSPECIALPoints | 0x1218 | 2/- | `ui.special`, open menu | rules / chargen | matches |  |
 | SetStage | 0x1039 | 2449/- | writes `g.quests` | rules | matches | Pure rules state. |

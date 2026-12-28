@@ -3504,6 +3504,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         app.init_resource::<anim_objects::AnimObjects>()
             .add_systems(Startup, anim_objects::read)
             .add_systems(Update, anim_objects::hold.after(idles::drive).before(advance_animations))
+            .add_systems(PostUpdate, anim_objects::keep_height.before(bevy::transform::TransformSystems::Propagate))
             .add_systems(Update, idles::play_npc_sequences.after(idles::drive).before(locomotion::drive))
             .add_systems(Last, anim_objects::report);
     }

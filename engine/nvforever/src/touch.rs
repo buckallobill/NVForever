@@ -4028,6 +4028,18 @@ mod tests {
             }
         }
     }
+    /// The menus draw again when the view's size or the hints' labels change, and both are
+    /// one value for the process: another test's app (a pause page's window, a controller)
+    /// that changed them between a finger's down and up had the button under it made anew,
+    /// and the tap was dropped (#10210). This app has its own for as long as it lives, on
+    /// this thread, where all its systems then run.
+    fn draw_alone(app: &mut App) {
+        struct Own<V, L> { _view: V, _labels: L }
+        app.insert_non_send(Own { _view: nvf_play::interface::view_at(1000.0, 1.0), _labels: nvf_play::pad::labels_at(nvf_play::pad::Labels::Keys) });
+        for (_, schedule) in app.world_mut().resource_mut::<Schedules>().iter_mut() {
+            schedule.set_executor(bevy::ecs::schedule::SingleThreadedExecutor::new());
+        }
+    }
     fn default_menu_touch_scene(page: nvf_play::pipboy::Page, bar_enabled: bool) -> (App, Entity) {
         use nvf_play::pipboy::{self, touch_scroll::TouchPointerPlugin};
         use bevy::app::{HierarchyPropagatePlugin, PropagateSet};
@@ -4081,6 +4093,7 @@ mod tests {
         assert!(!(app.world().resource::<nvf_play::settings::Settings>().list()[row].get)(app.world()),
             "basic menu test must start with actual default-OFF preference");
         if bar_enabled { assert_eq!(nvf_play::settings::flip(app.world_mut(), row), Some(true)); }
+        draw_alone(&mut app);
         app.world_mut().resource_mut::<NextState<nvf_play::PlayState>>().set(nvf_play::PlayState::Menu);
         for _ in 0..4 { app.update(); }
         (app, window)

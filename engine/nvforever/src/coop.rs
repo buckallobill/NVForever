@@ -627,6 +627,8 @@ pub(crate) struct Coop {
     checks: checks::HostChecks,
     /// The players' actions heard on the reliable stream, by sender (`social`).
     actions_in: Vec<(u8, Vec<u8>)>,
+    /// The host: guests that started over ([`guest_started_over`]), for [`social::pump`].
+    started_over: Vec<u8>,
     /// The duels and trades the host's checks know of (`social::Open`).
     social_open: social::Open,
     /// Shared progress's state on this side (`progress`).
@@ -752,6 +754,7 @@ impl Coop {
             sneak: Default::default(),
             checks: Default::default(),
             actions_in: Vec::new(),
+            started_over: Vec::new(),
             social_open: social::Open::default(),
             progress: Default::default(),
             story: Default::default(),
@@ -3076,6 +3079,11 @@ fn take_events(
         }
         if let Some(id) = guest_started_over(&e, is_host) {
             forget_player(&coop.social_open, id);
+            // Only actions after this event belong to the new occupant of the slot.
+            coop.actions_in.retain(|(from, item)| {
+                *from != id || nvf_coop::action::Action::decode(item).is_none_or(|a| a.game != nvf_play::coop_tables::game::PARTY)
+            });
+            coop.started_over.push(id);
         }
         match e {
             Event::Welcomed(id) => {
@@ -3085,6 +3093,9 @@ fn take_events(
                     commands.insert_resource(nvf_play::save::KeepSolo);
                     if let Some(rt) = rt.as_deref_mut() {
                         rt.game.coop_guest = true;
+                        rt.game.coop_scene_partition = coop.link.as_ref().is_some_and(|link| {
+                            link.supports_peer(0, nvf_coop::net::SCENE_CLONES_FEATURE)
+                        });
                     }
                 }
                 coop.joining = Joining::Found;
@@ -4543,7 +4554,7 @@ fn follow_looks(
     for s in newest {
         let r = FormId(s.reference);
         let key = (s.level, s.all_levels, s.rolls);
-        if s.base == 0 || fnv_extender::nvse_data::is_clone_alias(FormId(s.base)) || coop.looks_taken.get(&r.0) == Some(&key) {
+        if s.base == 0 || fnv_game::ext_state::nvse_data::is_clone_alias(FormId(s.base)) || coop.looks_taken.get(&r.0) == Some(&key) {
             continue;
         }
         let name = rt.game.data.name(FormId(s.base));
@@ -4693,7 +4704,13 @@ fn follow_npcs(
             }
             if let Some(g) = game {
                 g.toggles.actors_ai_off = was;
+                if let Some(sim) = sim.as_deref_mut() {
+                    for id in in_world(g, &mut sim.world, |g| g.leave_guest_scenes()) {
+                        changed.write(nvf_play::RefChanged::new(id.0));
+                    }
+                }
                 g.coop_guest = false;
+                g.coop_scene_partition = false;
                 g.coop_disarms.clear();
                 g.world_logic_off = false;
                 g.coop_standing.host_reputation = None;
@@ -4838,6 +4855,7 @@ fn follow_npcs(
     // Kept off (a console `tai` would turn it back on).
     g.toggles.actors_ai_off = true;
     g.coop_guest = true;
+    g.coop_scene_partition = coop.link.as_ref().is_some_and(|l| l.supports_peer(0, nvf_coop::net::SCENE_CLONES_FEATURE));
     // Replication (phase 4): the host runs the world's logic, this game draws it (held
     // already while joining, [`hold_joining_world`]).
     if !g.world_logic_off || std::mem::take(&mut coop.joining_held) {
@@ -8926,6 +8944,28 @@ mod tests {
             assert_eq!(v.weapon, h.weapon.map_or(0, |w| w.0));
             assert_eq!(format!("{:?}", relayed_hit(&v)), format!("{h:?}"));
         }
+    }
+
+    #[test]
+    fn a_far_hits_geometry_survives_the_link_conversion() {
+        let from = [-10.0, 20.0, 30.0];
+        let to = [-10.0, 320.0, 30.0];
+        let hit = RelayedHit {
+            target: FormId(0x100),
+            dealt: 10.0,
+            weapon: None,
+            location: 0,
+            critical: false,
+            power: false,
+            limb: None,
+            more: far_combat::far_hit_more(from, to),
+        };
+        let received = relayed_hit(&hit_view(&hit));
+        assert_eq!(received.more.hit_pos, Some(to));
+        assert_eq!(received.more.hit_dir, Some([0.0, 1.0, 0.0]));
+
+        let coincident = RelayedHit { more: far_combat::far_hit_more(to, to), ..hit };
+        assert!(hit_view(&coincident).at.is_none(), "the link requires a point and a unit direction together");
     }
 
     #[test]

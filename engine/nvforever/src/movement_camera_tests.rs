@@ -119,7 +119,7 @@ impl Fixture {
         Self::walking_on(None)
     }
 
-    /// The fixture with `walk` as the unarmed forward movement clip, walking and running.
+    /// The fixture with `walk` as every unarmed movement clip, walking, running and sneaking.
     fn walking_on(walk: Option<Vec<u8>>) -> Self {
         use crate::outfits::tests::{asset_fixture, empty_world_data, OTHER};
         use crate::residents::{Clock, Residents};
@@ -135,8 +135,11 @@ impl Fixture {
         std::fs::write(dir.join("meshes/mtidle.kf"), clip("Weapon")).unwrap();
         if let Some(walk) = walk {
             std::fs::create_dir_all(dir.join("meshes/locomotion")).unwrap();
-            for name in ["mtforward.kf", "mtfastforward.kf"] {
-                std::fs::write(dir.join("meshes/locomotion").join(name), &walk).unwrap();
+            for way in ["forward", "backward", "left", "right"] {
+                for fast in ["", "fast"] {
+                    std::fs::write(dir.join(format!("meshes/locomotion/mt{fast}{way}.kf")), &walk).unwrap();
+                    std::fs::write(dir.join(format!("meshes/sneakmt{fast}{way}.kf")), &walk).unwrap();
+                }
             }
         }
         app.insert_resource(nvf_assets::GameData::new(Arc::new(fnv_vfs::Vfs::open(dir, &[]).unwrap()), old.schema.clone()));
@@ -556,4 +559,139 @@ fn the_plain_bob_never_adds_to_a_clips_bob_or_to_weapon_inertia() {
     let (range, plain) = arms_range_walking(&mut f);
     assert!(range.y > 0.1, "Weapon Inertia bobs: {range}");
     assert_eq!(plain, Vec2::ZERO);
+}
+
+/// One frame in the game's order: the character's step, then the body posed on it (the other
+/// tests' [`Fixture::frame`] poses first), with the keys and the aim read as in play: none
+/// under a menu (`control::read_controls`, `read_input`).
+fn frame_in_order(f: &mut Fixture, seconds: f32, state: PlayState, forward: f32, right: f32) {
+    let playing = state == PlayState::Playing;
+    let w = f.app.world_mut();
+    w.insert_resource(State::new(state));
+    w.resource_mut::<nvf_play::pause::Paused>().0 = !playing;
+    if !playing {
+        w.resource_mut::<PlayerControl>().drop_aim();
+    }
+    *w.resource_mut::<MoveIntent>() = if playing { MoveIntent { forward, right, ..default() } } else { MoveIntent::default() };
+    w.resource_mut::<Time>().advance_by(Duration::from_secs_f32(seconds));
+    w.run_schedule(Update);
+    w.run_system_once(drive_body).unwrap();
+}
+
+/// What the player sees of the first person: the eye, the view's turn, the arms' node.
+fn view_and_arms(f: &Fixture) -> (Vec3, Quat, Transform) {
+    let w = f.app.world();
+    let p = w.resource::<Player>();
+    let view = p.body_view.unwrap_or_else(|| crate::sprint_view::rolled_view(p.heading, p.pitch, 0.0));
+    (Vec3::from(p.eye()), view, arms_and_eye(f).0)
+}
+
+fn view_apart(a: (Vec3, Quat, Transform), b: (Vec3, Quat, Transform)) -> f32 {
+    let turn = |p: Quat, q: Quat| Vec4::from(p).distance(Vec4::from(q)).min(Vec4::from(p).distance(-Vec4::from(q)));
+    a.0.distance(b.0).max(turn(a.1, b.1)).max(a.2.translation.distance(b.2.translation)).max(turn(a.2.rotation, b.2.rotation))
+}
+
+/// #10249: the pause menu opens and closes without the view or the arms moving, whatever the
+/// player was doing and at whichever point of the stride. The clip that moves the root alone
+/// has the sway or the plain bob move the arms; the other moves them by itself.
+#[test]
+fn the_pause_menu_moves_neither_the_view_nor_the_arms() {
+    const DT: f32 = 1.0 / 41.0;
+    for bobbing in [false, true] {
+        for inertia in [true, false] {
+            for (name, sneak, forward, right, wall) in [
+                ("standing", false, 0.0, 0.0, false),
+                ("sneaking still", true, 0.0, 0.0, false),
+                ("sneaking ahead", true, 1.0, 0.0, false),
+                ("strafing", false, 0.0, 1.0, false),
+                ("sneaking aside at a wall, a gun out", true, 0.0, -1.0, true),
+                ("standing at a wall, a gun out", false, 0.0, 0.0, true),
+            ] {
+                let what = format!("{name}, Weapon Inertia {inertia}, the clip bobs the arms {bobbing}");
+                let mut f = Fixture::walking_on(Some(if bobbing { arms_bob_clip() } else { clip("Root") }));
+                f.app.init_resource::<nvf_play::pause::Paused>();
+                advanced_movement(&mut f, true);
+                {
+                    let w = f.app.world_mut();
+                    let mut body = w.resource_mut::<PlayerBody>();
+                    (body.weapon_sway, body.head_bob, body.weapon_lower) = (inertia, false, true);
+                    if wall {
+                        body.motion.prefix = "2ha";
+                    }
+                    w.resource_mut::<PlayerControl>().sneak = sneak;
+                    w.resource_mut::<PlayerControl>().weapon_out = wall;
+                    w.resource_mut::<crate::weapon_lower::Ahead>().wall = wall.then_some(30.0);
+                }
+                // Turning as it goes, so the arms trail the view when the menu opens.
+                let mut k = 0;
+                let mut live = |f: &mut Fixture| {
+                    f.app.world_mut().resource_mut::<Player>().heading = 0.4 * (k as f32 * 0.09).sin();
+                    k += 1;
+                    frame_in_order(f, DT, PlayState::Playing, forward, right);
+                };
+                for _ in 0..60 {
+                    live(&mut f);
+                }
+                if wall {
+                    assert!(f.app.world().resource::<PlayerBody>().motion.lower.share > 0.0, "{what}: the wall lowers the gun");
+                }
+                for pause in 0..12 {
+                    let before = view_and_arms(&f);
+                    for frame in 0..4 {
+                        frame_in_order(&mut f, 0.0, PlayState::Menu, 0.0, 0.0);
+                        let apart = view_apart(before, view_and_arms(&f));
+                        assert!(apart < 1e-3, "{what}: pause {pause}, its frame {frame} moved the view or the arms by {apart}");
+                    }
+                    // What the log says of it as the menu closes.
+                    let held = f.app.world().resource::<PlayerBody>().motion.pause_held.expect("the pause is watched");
+                    assert!(held.moved.iter().all(|m| *m < 1e-3), "{what}: {}", held.line());
+                    for _ in 0..3 {
+                        live(&mut f);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// #10249: a game paused goes on as if it had not been: the frames after the menu closes are
+/// those of the same game never paused, here in the middle of a draw as well.
+#[test]
+fn after_the_pause_menu_the_arms_go_on_as_if_it_had_not_opened() {
+    const DT: f32 = 1.0 / 41.0;
+    let (mut paused, mut unpaused) = (Fixture::walking_on(Some(clip("Root"))), Fixture::walking_on(Some(clip("Root"))));
+    for f in [&mut paused, &mut unpaused] {
+        f.app.init_resource::<nvf_play::pause::Paused>();
+        advanced_movement(f, true);
+        f.app.world_mut().resource_mut::<PlayerControl>().sneak = true;
+    }
+    for k in 0..90 {
+        if k > 40 && k % 7 == 0 {
+            for _ in 0..3 {
+                frame_in_order(&mut paused, 0.0, PlayState::Menu, 0.0, 0.0);
+            }
+        }
+        for f in [&mut paused, &mut unpaused] {
+            f.app.world_mut().resource_mut::<Player>().heading = 0.4 * (k as f32 * 0.09).sin();
+            f.app.world_mut().resource_mut::<PlayerControl>().weapon_out = k >= 45;
+            frame_in_order(f, DT, PlayState::Playing, 0.0, 1.0);
+        }
+        let apart = view_apart(view_and_arms(&paused), view_and_arms(&unpaused));
+        assert!(apart < 1e-3, "frame {k}: {apart} apart from the game never paused");
+    }
+}
+
+#[test]
+fn the_pause_line_says_how_far_the_picture_moved() {
+    let from = FirstPersonSeen { eye: Vec3::ZERO, view: Quat::IDENTITY, hand: (Vec3::ZERO, Quat::IDENTITY), fov: 1.0 };
+    let mut held = PauseHeld { from, moved: [0.0; 5] };
+    held.see(from);
+    assert_eq!(held.moved, [0.0; 5]);
+    held.see(FirstPersonSeen { eye: Vec3::X * 0.5, view: Quat::from_rotation_z(0.1), hand: (Vec3::Y * 0.25, -Quat::from_rotation_x(0.2)), fov: 1.1 });
+    // The most is kept once it is back.
+    held.see(from);
+    assert_eq!(
+        held.line(),
+        "player view: the pause menu moved the view by 0.500 units and 5.730 degrees, the arms by 0.250 units and 11.459 degrees, the field of view by 5.730 degrees"
+    );
 }

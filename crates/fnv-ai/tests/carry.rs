@@ -43,6 +43,11 @@ mod first_place;
 #[path = "carry/door_swing_goal.rs"]
 mod door_swing_goal;
 
+#[path = "carry/turn_from_unreachable.rs"]
+mod turn_from_unreachable;
+#[path = "carry/shut_gate_creature.rs"]
+mod shut_gate_creature;
+
 // ---- plugin builders ---------------------------------------------------------------
 
 fn sub(sig: &[u8; 4], data: Vec<u8>) -> Subrecord {
@@ -1864,6 +1869,14 @@ fn trigger_opens_door_for_reads_the_guards_of_unlock() {
         ("begin OnTriggerEnter\nif IsActionRef TravellerRef\nM3.Unlock\nUnlock\nendif\nend\n", false, false),
         // A variable that is false now.
         ("begin OnTriggerEnter\nif IsActionRef TravellerRef && TestGlobal == 1\nM1.Unlock\nendif\nend\n", false, false),
+        // The action reference kept in a local and compared (#10153); a local that is set
+        // to anything else too, or never, is read as it stands.
+        ("ref who\nbegin OnTriggerEnter\nset who to GetActionRef\nif who == TravellerRef\nM1.SetOpenState 1\nendif\nend\n", true, false),
+        ("ref who\nbegin OnTriggerEnter\nset who to GetActionRef\nset who to LodgerRef\nif who == TravellerRef\nM1.SetOpenState 1\nendif\nend\n", false, false),
+        ("ref who\nbegin OnTriggerEnter\nif who == TravellerRef\nM1.SetOpenState 1\nendif\nend\n", false, false),
+        // Only once something is destroyed: it is whole here.
+        ("begin OnTriggerEnter\nif IsActionRef TravellerRef && M3.GetDestroyed\nM1.SetOpenState 1\nendif\nend\n", false, false),
+        ("begin OnTriggerEnter\nif IsActionRef TravellerRef && M3.GetDestroyed == 0\nM1.SetOpenState 1\nendif\nend\n", true, false),
         // Another event's block.
         ("begin OnActivate\nif IsActionRef TravellerRef\nM1.Unlock\nendif\nend\n", false, false),
     ];

@@ -1,0 +1,4 @@
+int iKey
+Begin Function {iKey}
+PrintToConsole "K9404 Down37 received %.0f" iKey
+End

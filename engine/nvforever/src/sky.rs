@@ -1774,7 +1774,7 @@ impl SkyState {
 
     /// The list followed now: the region's or the climate's, and its name.
     fn list(&self) -> (&[Choice], String) {
-        match self.source {
+        match self.followed_source() {
             Some(i) => {
                 let r = &self.regions[i].region;
                 (&self.regions[i].choices, format!("region {} (priority {})", r.edid.as_deref().unwrap_or("?"), r.priority))
@@ -1783,9 +1783,25 @@ impl SkyState {
         }
     }
 
+    /// The region whose list is followed: the overriding region here, unless none of its
+    /// weathers is open now (each gated by a global that is 0), when the climate's list is
+    /// followed instead [design]. [hypothesis: Desert Natural Weathers' `WeatherMegaton` in
+    /// the Forever-Sunset author's modlist; exact mod version and reader tool not recorded
+    /// here] lists only `MegatonFalloutDecay`, gated by `MegatonDestroyedWeatherChance` (0
+    /// until Megaton is destroyed); followed regardless, nothing could be rolled and the
+    /// weather the save held stayed for good.
+    fn followed_source(&self) -> Option<usize> {
+        let i = self.source?;
+        (!self.eligible_in(&self.regions[i].choices).is_empty()).then_some(i)
+    }
+
     /// The entries of the list followed that a roll draws from now.
     fn eligible_now(&self) -> Vec<WeatherChoice> {
-        let (list, _) = self.list();
+        self.eligible_in(self.list().0)
+    }
+
+    /// The entries of `list` a roll draws from now ([`eligible`]).
+    fn eligible_in(&self, list: &[Choice]) -> Vec<WeatherChoice> {
         let h = self.real_hour();
         let entries: Vec<WeatherChoice> = list.iter().map(Choice::entry).collect();
         eligible(&entries, |g| {
@@ -1803,7 +1819,7 @@ impl SkyState {
             return;
         }
         let real_hour = self.real_hour();
-        let src = self.source.map(|i| self.regions[i].region.form_id);
+        let src = self.followed_source().map(|i| self.regions[i].region.form_id);
         let el = self.eligible_now();
         let key = (src, el.iter().map(|w| w.weather).collect::<Vec<u32>>());
         // The player's Improved Weather tweak: after a short fast travel nothing rolls,
@@ -5378,6 +5394,19 @@ mod tests {
             choices: vec![Choice { weather: Weather { form_id: 4, ..Default::default() }, chance: 100, global: None }],
         }];
         (sky, vec![region])
+    }
+
+    /// A region whose only weather waits for a global that is 0 (e.g. Desert Natural
+    /// Weathers' `WeatherMegaton`) gives way to the climate: the save's held weather is
+    /// rolled away, not kept for good (`SkyState::followed_source`).
+    #[test]
+    fn weather_region_with_every_weather_closed_follows_the_climate() {
+        let (mut sky, mut regions) = region_test_sky();
+        let gate = Gate { id: GATE, edid: None, stored: Some(0.0) };
+        sky.regions[0].choices = vec![Choice { weather: Weather { form_id: 4, ..Default::default() }, chance: 0, global: Some(gate) }];
+        regions[0].weathers.clear();
+        sky.place_outdoors(&regions, 11, 150.0, 150.0);
+        assert_eq!(sky.weather.form_id, LISTED, "the climate's weather, not the held one");
     }
 
     #[test]

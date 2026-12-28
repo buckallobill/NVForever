@@ -2852,6 +2852,10 @@ pub(crate) fn fight(
             };
             let gun_reaches = far.map(|far| GunShot { in_range: !far, blind_for: fighter.gun_blind_for });
             let unreachable = hides_out_of_reach(marked, gun_reaches);
+            // The AI looks for another enemy it can reach meanwhile (#10227).
+            if let Some(o) = g.awareness.tactics.out_of_reach.get_mut(&me).filter(|o| o.target == target) {
+                o.helpless = unreachable;
+            }
             if !unreachable && fighter.reach_hide.take().is_some() {
                 f.stats.reach_again += 1;
                 if marked {

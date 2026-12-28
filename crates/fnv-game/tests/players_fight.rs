@@ -5,6 +5,7 @@
 
 use crate::common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
+use fnv_game::combat_group::OutOfReach;
 use fnv_game::awareness::{Cause, State, Timers};
 use fnv_game::detection::{Band, Detection, Pair, Settings, Situation, SneakState};
 use fnv_game::experience::hunters;
@@ -708,6 +709,43 @@ fn a_hit_keeps_a_detected_foe_detected() {
     assert!(g.would_attack(FIRST, GUEST) || g.attacked_by(FIRST, GUEST));
     g.hurt_by(FIRST, GUEST, [150.0, 0.0, 0.0]);
     assert_eq!(g.awareness.get(FIRST).unwrap().combat_target().unwrap().0, PLAYER);
+}
+
+/// #10227: a fighter that can neither reach nor strike the foe it has learns of another that
+/// hits it, detected or not, and once it has turned to that one it passes the first over for
+/// as long as it knows of the new one.
+#[test]
+fn a_fighter_out_of_reach_of_its_foe_learns_of_one_that_hits_it() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert!(g.would_attack(FIRST, GUEST) || g.attacked_by(FIRST, GUEST));
+    let foes = [(FIRST, GUEST, Band::Detected), (FIRST, PLAYER, Band::Hidden)];
+    round(&mut g, 0.25, &foes);
+    let target = |g: &Game| g.awareness.get(FIRST).unwrap().combat_target().map(|(t, _)| t);
+    assert_eq!(target(&g), Some(GUEST));
+    // It can strike it: a hit of another changes nothing.
+    let mark = OutOfReach { target: GUEST, since: g.time, probe_at: g.time, helpless: false };
+    g.awareness.tactics.out_of_reach.insert(FIRST, mark);
+    assert!(g.hurt_by(FIRST, PLAYER, AT));
+    assert!(!g.awareness.get(FIRST).unwrap().held.contains(&PLAYER));
+    // It cannot: it knows now where the one that hits it is, and keeps its target until the
+    // AI has found a way to the other.
+    g.awareness.tactics.out_of_reach.insert(FIRST, OutOfReach { helpless: true, ..mark });
+    assert!(g.hurt_by(FIRST, PLAYER, AT));
+    let a = g.awareness.get(FIRST).unwrap();
+    assert!(a.held.contains(&PLAYER) && a.struck_lately(PLAYER, g.time));
+    assert_eq!(target(&g), Some(GUEST));
+    let now = g.time;
+    g.awareness.actors.get_mut(&FIRST).unwrap().turn_from(GUEST, PLAYER, now);
+    for _ in 0..8 {
+        round(&mut g, 1.0, &foes);
+        assert_eq!(target(&g), Some(PLAYER), "still known of, though only the other is detected");
+    }
+    // Lost for good: the other is better than none.
+    for _ in 0..4 {
+        round(&mut g, 1.0, &foes);
+    }
+    assert_eq!(target(&g), Some(GUEST));
 }
 
 /// #10122: one the records would leave the shooter alone turns on it as before: it searches,

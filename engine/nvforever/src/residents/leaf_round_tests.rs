@@ -233,6 +233,23 @@ fn an_open_gate_clear_of_the_way_is_walked_straight_through() {
     assert!(y.rounds.walks.is_empty());
 }
 
+/// #10153: one that opens no doors (`Walker::only_open`) is held at the shut gate on its way,
+/// which stays shut, however its way was planned; one standing open it goes through.
+#[test]
+fn one_that_opens_no_doors_is_held_at_a_shut_gate() {
+    let way = [[-100.0, 400.0, 0.0], [-100.0, 200.0, 0.0], [-100.0, -60.0, 0.0], [-100.0, -400.0, 0.0]];
+    for (only_open, opens) in [(None, true), (Some(Vec::new()), false), (Some(vec![GATE]), true)] {
+        let mut y = yard(&FENCE, Some(OPEN_NORTH), &way, Some(1));
+        y.doors = Doors::default();
+        y.doors.register(GATE, false, DoorTiming::new((0.0, 1.0, &[]), (0.0, 1.0, &[])));
+        y.walker.only_open = only_open.clone();
+        let last = (0..600).fold(None, |_, _| y.frame());
+        let started = y.doors.get(GATE).unwrap().motion.pose().0;
+        assert_eq!((started, last), (opens, Some(WalkEvent::WaitingForDoor(GATE))), "{only_open:?}");
+        assert!(y.walker.feet[1] > 150.0, "{only_open:?} at {:?}", y.walker.feet);
+    }
+}
+
 /// An actor truly stuck is still moved on past what blocks it: at a fence with no gate, and
 /// beside an open leaf whose opening is blocked.
 #[test]

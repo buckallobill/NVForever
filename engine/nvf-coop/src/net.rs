@@ -141,6 +141,12 @@ pub const CHAT_FEATURE: u32 = features::CHAT;
 pub const PARTY_BOX_VARS_FEATURE: u32 = features::PARTY_BOX_VARS;
 /// Negotiated optional early quest reward lane (`engine/nvf-coop/features/reward-early.wire`).
 pub const REWARD_EARLY_FEATURE: u32 = features::REWARD_EARLY;
+/// Temporary scene placements with guest-local base identities.
+pub const SCENE_CLONES_FEATURE: u32 = features::SCENE_CLONES;
+
+/// Negotiated optional Party mode opening of a talk or a box on the screen of the guest whose
+/// use of an object led to it (`engine/nvf-coop/features/party-use-screen.wire`, #9950).
+pub const PARTY_USE_FEATURE: u32 = features::PARTY_USE;
 
 pub const MAX_GUESTS: usize = 5;
 pub const SEND_HZ: u32 = 20;

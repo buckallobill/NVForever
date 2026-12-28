@@ -360,6 +360,11 @@ the point's distance `z` from the eye along the view, in game units:
   full blur and weights between give a softer one.
 - The weight is the point's own (its depth), so a sharp object in front of a blurred
   background keeps its edges.
+- With multisampling an edge pixel's weight is the mean of its samples' weights, as its
+  colour is the mean of theirs [design, #10228]. By one sample's depth alone a pixel half
+  weapon, half background was wholly blurred or wholly sharp: lines one pixel high along
+  the level edges of a blurred weapon at 4x, where that sample lies near the pixel's top
+  [shown on made-up edges; that it is what player report R-KQPCC6GA saw is a hypothesis].
 - Applied with the modifiers' blur (§5.1) where both are on; what is nearer than the
   Pip-Boy's sharp depth stays sharp.
 - The depth is the main passes' own, read after the blended shapes are drawn, not the

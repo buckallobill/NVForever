@@ -118,8 +118,9 @@ pub fn read(mut a: ResMut<AnimObjects>, world: Res<WorldData>) {
 /// else `b`. The animator holds the accumulation root at the identity (anim_blend.rs,
 /// actors.md §7.2) and the clip poses the body through `Bip01 NonAccum`, which in
 /// `SitTableChairEatA.kf` is a constant 36.8 units up and turned; the root rotation of
-/// `aogenericmeal.nif` is exactly that turn's inverse, so under `Bip01 NonAccum` the
-/// plate lies flat, 41.5 units in front of the seated actor and 92.4 above his feet.
+/// `aogenericmeal.nif` is exactly that turn's inverse, so with that turn the plate lies
+/// flat, 41.5 units in front of the seated actor. The height is not the object's: it is
+/// taken off again ([`OnRoot`]).
 /// Under `Bip01`'s bind (#3626) it stood tilted 50° and 70 units out, off the edge of
 /// the Prospector Saloon's booth tables (#6944) [observed: `fnvtool nif decode` of the
 /// meal, the clip and `characters\_male\skeleton.nif`; observed in NVForever: Easy
@@ -139,6 +140,70 @@ fn hang_node(skel: &nvf_assets::actor::PreparedSkeleton, b: usize, clip: &nvf_as
         .unwrap_or(b)
 }
 
+/// An object made for the clip's accumulation root and hung from its `NonAccum` child for
+/// that node's turn ([`hang_node`]): the node's height is not added to its own (#8593).
+/// The eating clip lifts the body by 36.8 and the meal's model holds the plate 55.6 above
+/// its root; the table tops stand 55.2 (the Prospector Saloon's booths) and 56.5 (the
+/// Hoover Dam mess hall) above the floor, so the plate goes by its own height alone, and
+/// with both it hung 37 above the table [observed: `fnvtool nif decode`, `fnvtool phys
+/// cell --ray`; hypothesis: that the original leaves the height out for every such object].
+#[derive(Component)]
+pub struct OnRoot {
+    /// The object's root under the node, as the model has it.
+    local: Transform,
+    /// Its first drawn shape's origin below that root, for the log.
+    shape: Vec3,
+    /// The shape's height last frame and for how many it has not changed, until logged.
+    height: f32,
+    still: u32,
+    label: String,
+}
+
+/// The origin of a model's first drawn shape, below the model's root.
+fn shape_origin(part: &nvf_assets::model::Rig) -> Vec3 {
+    let mut at = Vec3::ZERO;
+    let mut node = part.shapes.first().map_or(0, |s| s.node);
+    while node > 0 {
+        let Some(n) = part.nodes.get(node) else { break };
+        at = n.local.transform_point(at);
+        node = n.parent.unwrap_or(0);
+    }
+    at
+}
+
+/// `local` under `node` with the node's height above its parent taken off again: the turn,
+/// the scale and the shift across the ground stay.
+fn without_height(node: &Transform, local: &Transform) -> Transform {
+    if node.scale.abs().min_element() < 1e-6 {
+        return *local;
+    }
+    let down = node.rotation.inverse() * Vec3::new(0.0, 0.0, -node.translation.z) / node.scale;
+    Transform { translation: local.translation + down, ..*local }
+}
+
+/// Frames an object's height must not change before it is logged: past the idle's fade.
+const STILL_FRAMES: u32 = 30;
+
+/// Keep the objects of the accumulation root at their own height ([`OnRoot`]), by the pose
+/// the node has this frame: after everything that poses it.
+pub fn keep_height(mut objects: Query<(&ChildOf, &mut Transform, &mut OnRoot)>, nodes: Query<&Transform, Without<OnRoot>>) {
+    for (parent, mut transform, mut on) in &mut objects {
+        let Ok(node) = nodes.get(parent.parent()) else { continue };
+        let want = without_height(node, &on.local);
+        if *transform != want {
+            *transform = want;
+        }
+        if on.still < STILL_FRAMES {
+            let height = node.transform_point(want.transform_point(on.shape)).z;
+            on.still = if (height - on.height).abs() < 0.01 { on.still + 1 } else { 0 };
+            on.height = height;
+            if on.still == STILL_FRAMES {
+                info!("anim object: {} lies {height:.1} above the root (the clip lifts the body {:.1})", on.label, node.translation.z);
+            }
+        }
+    }
+}
+
 /// [design, #2685] Spawn one complete ANIO tree under Prn, falling back to root.
 #[allow(clippy::too_many_arguments)]
 fn attach_model(
@@ -155,14 +220,19 @@ fn attach_model(
     if let (Some(name), None) = (prn, found) {
         warn!("anim object: {model}: its parent node {name} is not in the skeleton; hung from the root");
     }
-    let b = hang_node(&rig.skel, found.unwrap_or(0), clip);
+    let asked = found.unwrap_or(0);
+    let b = hang_node(&rig.skel, asked, clip);
     let &parent = rig.nodes.get(b)?;
     let bone_name = rig.skel.names[b].clone().unwrap_or_else(|| "<root>".into());
     let local = rigid_local(&rig.skel, b, &prepared.root, &Affine3A::IDENTITY);
     let part = prepared.rig.as_ref()?;
     // [design, #2685] Preparation also expands tracks to shapes sharing properties.
     let drawn_clip = part.idle.as_ref().unwrap_or(clip);
-    let (root, _, nodes, all_entities) = part.spawn_indexed(commands, parent, Transform::from_matrix(Mat4::from(local)), model, 0.0, Some(drawn_clip));
+    let local = Transform::from_matrix(Mat4::from(local));
+    let (root, _, nodes, all_entities) = part.spawn_indexed(commands, parent, local, model, 0.0, Some(drawn_clip));
+    if b != asked {
+        commands.entity(root).insert(OnRoot { local, shape: shape_origin(part), height: f32::NAN, still: 0, label: format!("{:08X}'s {model}", rig.reference) });
+    }
     match layer {
         AttachLayer::World => {}
         AttachLayer::PlayerFirst => {
@@ -376,17 +446,84 @@ mod tests {
         assert_eq!(hang_node(&bare, 1, &eat), 1, "no NonAccum node: the root itself");
         // The clip's constant `Bip01 NonAccum` pose and the meal's authored root and node
         // offset [observed: SitTableChairEatA.kf, aogenericmeal.nif]: the plate lies flat
-        // in front of the seated actor at the table's height.
+        // in front of the seated actor, at the height of the tables (55.2 and 56.5, #8593).
         let non_accum = Affine3A::from_rotation_translation(Quat::from_xyzw(0.318107, -0.286581, 0.650520, 0.627298).normalize(), Vec3::new(0.0, 0.0, 36.8496));
         let root = Affine3A::from_mat3(Mat3::from_cols_array(&[
             -0.010611, 0.633814, 0.773413, -0.998467, -0.048737, 0.026242, 0.054326, -0.771949, 0.633359,
         ]).transpose());
         let meal = Vec3::new(-1.215, 41.551, 55.598);
-        let placed = non_accum * root;
+        let placed = non_accum * without_height(&Transform::from_matrix(Mat4::from(non_accum)), &Transform::from_matrix(Mat4::from(root))).compute_affine();
         let at = placed.transform_point3(meal);
-        assert!((at - Vec3::new(-1.2, 41.5, 92.4)).length() < 0.5, "{at}");
+        assert!((at - Vec3::new(-1.2, 41.5, 55.6)).length() < 0.5, "{at}");
         let up = placed.transform_vector3(Vec3::Z);
         assert!(up.z > 0.999, "the plate lies flat: {up}");
+    }
+
+    /// #8593, with made-up numbers: a meal modelled 50 above the root and turned back by
+    /// the clip's turn, at the seats and through the fades of a clip that also lifts the body.
+    #[test]
+    fn a_meal_keeps_its_own_height_and_a_held_thing_goes_with_its_hand() {
+        let turn = Quat::from_euler(EulerRot::ZXY, 1.2, 0.7, 0.3);
+        let prepared = |root: Affine3A| PreparedModel { root, rig: Some(Rig {
+            nodes: vec![
+                RigNode { name: Some("AnimObjectRoot".into()), parent: None, local: Transform::IDENTITY, hidden: false, billboard: None },
+                RigNode { name: Some("Plate".into()), parent: Some(0), local: Transform::from_xyz(3.0, 40.0, 50.0), hidden: false, billboard: None },
+            ],
+            shapes: vec![RigShape { node: 1, mesh: default(), material: default(), skin: None, morph: None,
+                look: ("Plate".into(), [0.0; 3], 1.0, 1.0), refraction: 0.0, animated: false, block: 0 }],
+            idle: None, door: None, groups: Vec::new(), effect: None,
+        }), ..default() };
+        let clip = |accum: Option<&str>| Arc::new(Clip::from_sequence(&Sequence {
+            block: 0, name: Some("Eat".into()), start_time: 0.0, stop_time: 1.0,
+            frequency: 1.0, cycle_type: 0, accum_root_name: accum.map(String::from), text_keys: Vec::new(), tracks: Vec::new(),
+        }));
+        // Where the plate is, in the root's frame, for a thing asked to hang from `prn`
+        // while the node is posed as each of `poses`.
+        let plate = |names: &[&str], prn: &str, accum: Option<&str>, root: Affine3A, poses: &[Transform]| -> Vec<Vec3> {
+            let mut world = World::new();
+            crate::particles::model_ctx_resources(&mut world);
+            let bones: Vec<Entity> = names.iter().map(|_| world.spawn(Transform::IDENTITY).id()).collect();
+            let skel = nvf_assets::actor::PreparedSkeleton {
+                names: names.iter().map(|n| Some((*n).into())).collect(),
+                parents: (0..names.len()).map(|i| i.checked_sub(1)).collect(),
+                by_name: names.iter().enumerate().map(|(i, n)| ((*n).into(), i)).collect(),
+                bind_world: vec![Affine3A::IDENTITY; names.len()], ..default()
+            };
+            let rig = ActorRig { reference: 7, base: 8, body: 8, skeleton: "made_up.nif".into(), skel: Arc::new(skel), nodes: bones.clone(), base_scale: 1.0 };
+            let mut queue = CommandQueue::default();
+            let (object, nodes, _) = attach_model(&mut Commands::new(&mut queue, &world), &rig, &prepared(root),
+                "made_up_meal.nif", &clip(accum), Some(prn), 0.0, AttachLayer::World, None).unwrap();
+            queue.apply(&mut world);
+            let hung = world.get::<ChildOf>(object).unwrap().parent();
+            poses.iter().map(|pose| {
+                *world.get_mut::<Transform>(hung).unwrap() = *pose;
+                world.run_system_once(keep_height).unwrap();
+                let object = world.get::<Transform>(object).unwrap();
+                pose.transform_point(object.transform_point(world.get::<Transform>(nodes["Plate"]).unwrap().translation))
+            }).collect()
+        };
+        let near = |at: Vec3, want: Vec3| assert!((at - want).length() < 0.01, "{at}, not {want}");
+        let seat = |height: f32| Transform::from_xyz(0.0, 0.0, height).with_rotation(turn);
+        let back = Affine3A::from_quat(turn.inverse());
+        let body = ["Bip01", "Bip01 NonAccum", "Bip01 R Hand"];
+        // At a table; on a lower and a higher seat, the same object moved from one to the other.
+        for at in plate(&body, "Bip01", Some("Bip01"), back, &[seat(30.0), seat(12.0), seat(45.0)]) {
+            near(at, Vec3::new(3.0, 40.0, 50.0));
+        }
+        // Half way through a fade the turn is not whole, but no height is added.
+        let half = Transform::from_xyz(0.0, 0.0, 20.0).with_rotation(Quat::IDENTITY.slerp(turn, 0.5));
+        near(plate(&body, "Bip01", Some("Bip01"), back, &[half])[0], half.rotation * turn.inverse() * Vec3::new(3.0, 40.0, 50.0));
+        // A shift across the ground stays, and so does a body the clip does not move.
+        near(plate(&body, "Bip01", Some("Bip01"), back, &[Transform::from_xyz(5.0, -6.0, 30.0).with_rotation(turn)])[0], Vec3::new(8.0, 34.0, 50.0));
+        near(plate(&body, "Bip01", Some("Bip01"), Affine3A::IDENTITY, &[Transform::IDENTITY])[0], Vec3::new(3.0, 40.0, 50.0));
+        // No such node in the skeleton: the thing hangs from the root itself, as before.
+        near(plate(&["Bip01"], "Bip01", Some("Bip01"), Affine3A::IDENTITY, &[seat(30.0)])[0], seat(30.0).transform_point(Vec3::new(3.0, 40.0, 50.0)));
+        // A drink, a cigarette, a tool: in the hand, height and all; nor does a clip without
+        // that root change anything.
+        for accum in [Some("Bip01"), None] {
+            near(plate(&body, "Bip01 R Hand", accum, Affine3A::IDENTITY, &[seat(70.0)])[0], seat(70.0).transform_point(Vec3::new(3.0, 40.0, 50.0)));
+        }
+        near(plate(&body, "Bip01", None, Affine3A::IDENTITY, &[seat(9.0)])[0], seat(9.0).transform_point(Vec3::new(3.0, 40.0, 50.0)));
     }
 
     #[test]
