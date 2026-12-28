@@ -939,7 +939,7 @@ impl Plugin for CoopPlugin {
             .add_systems(Update, scene::slide_spot.in_set(nvf_play::PlaySet::Physics).before(nvf_play::control::place_camera).run_if(coop_runs))
             .add_systems(Update, scene::end_own_held_idle.run_if(coop_runs))
             // `tell_ended` always: the main menu's run after a lobby ended has no lobby.
-            .add_systems(Update, (leave::guest_leaves.after(take_events).before(crate::handoff::leave).run_if(coop_runs), leave::tell_ended))
+            .add_systems(Update, leave::tell_ended)
             // Skipped before a lobby, their readers may see the last frame's main menu or quit
             // request on the frame one opens: the game is leaving then anyway.
             .add_systems(Last, (leave::host_ends, leave::guest_exit_hold).run_if(coop_runs))
@@ -958,6 +958,7 @@ impl Plugin for CoopPlugin {
             // After `replicate`: a frame that brings Dead Money's strip and the hand-outs behind
             // it (a guest coming out of a loading screen) has to hold the gear first (`checkpoint`).
             .add_systems(Update, (progress::progress, story::share_story.run_if(coop_runs), codemod_sync::pump, codemod_revive::pump).chain().after(replication::replicate));
+        leave::add_guest_leaves(app);
         add_story_offer(app);
         error_dialog::add(app);
     }
