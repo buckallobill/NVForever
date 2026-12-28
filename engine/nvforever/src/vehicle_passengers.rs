@@ -3245,7 +3245,7 @@ fn entry_clear(v: &LiveVehicleInfo, i: usize, phys: Option<&mut PhysState>) -> b
     if i >= v.seats.len() { return false }
     // Without a drawn way in there is no doorway: the seat is taken from close by.
     if !v.shows_way_in(i) { return true }
-    if !v.door_held_shut(i) && v.door_opens(i).is_some_and(|open| open < DOOR_HALF_OPEN) { return false }
+    if v.door_opens(i).is_some_and(|open| open > 0.0 && open < DOOR_HALF_OPEN) { return false }
     let Some(phys) = phys else { return true };
     let at = Vec3::from_array(v.seats[i].exit_offset);
     let (axis, half) = if at.x.abs() < v.half_extents.x && at.y.abs() >= v.half_extents.y {
@@ -3668,8 +3668,8 @@ fn drive_companions(
                     target == door && to_door.truncate().length() <= reach
                 } else if by_the_door { to_door.truncate().length() <= STEP_IN_REACH }
                     else { dist_to_door <= BOARD_REACH_U || dist_to_seat <= BOARD_REACH_U };
-                // Beside a door its mod holds shut for now they stand and wait.
-                let waits = there && by_the_door && v.door_held_shut(sidx);
+                // Beside a back row's door its mod holds shut for now they stand and wait.
+                let waits = there && rows && v.door_held_shut(sidx);
                 if there && !waits {
                     // Mount in vehicle physics/state now so collision turns off and seat is locked.
                     let mounted = match v.kind {
