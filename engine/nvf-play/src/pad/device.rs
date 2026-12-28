@@ -424,6 +424,13 @@ impl ActionPads<'_, '_> {
         super::stick_vector_at(self.raw.iter().map(|(_, g)| if left { g.left_stick() } else { g.right_stick() }), self.dead_zone(left))
     }
 
+    pub(crate) fn physical_down(&self, input: super::PadInput) -> bool {
+        self.raw.iter().any(|(_, g)| match input {
+            super::PadInput::Button(b) => g.pressed(b),
+            super::PadInput::Stick(d) => d.amount(g.left_stick()) >= super::STICK_PRESS,
+        })
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = ActionPad<'_>> {
         self.raw.iter().map(|(entity, raw)| ActionPad { entity, raw, filter: self.filter.as_deref(), platform: self.platform.as_deref() })
     }

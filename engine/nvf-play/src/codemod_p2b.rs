@@ -700,13 +700,14 @@ fn snapshot_dynamic_input(
     } else {
         registry.snapshot_filtered(allowed, axes, switching, sample);
     }
-    // Latch only buttons already down in the modal. Keep a fresh press on
-    // the first frame back, and never turn a wheel pulse into a hold.
-    if modal {
+    // Swallow the tap itself, but wait for release only if a binding is still physically down.
+    if modal || switching.is_some() {
         for action in registry.actions.values_mut() {
-            let b = action.active_bind;
-            if !action.pressed && b.wheel == 0 && sample(b) {
-                action.waits_up = true;
+            if !action.pressed && (modal || action.waits_up) {
+                let b = action.active_bind;
+                action.waits_up = (allow_keys && (b.key.is_some_and(|k| keys.pressed(k))
+                    || b.mouse.is_some_and(|m| mouse.pressed(m))))
+                    || (is_pad && b.pad.is_some_and(|p| pads.physical_down(p)));
             }
         }
     }
@@ -6879,6 +6880,31 @@ mod tests {
             control_button(&mut app, pad, to, control, false);
             assert_eq!(sample(&mut app), (false, false, true));
         }
+    }
+
+    #[test]
+    fn a_tap_that_ends_with_the_panel_leaves_the_next_press_alone() {
+        let mut app = car_input_app(true);
+        let panel = crate::codemod_p3f::Phase3fBridge::new();
+        panel.set_modal_open(true);
+        app.insert_resource(panel.clone());
+        let pressed = |app: &mut App| {
+            app.update();
+            app.world().resource::<DynamicInputRegistry>().just_pressed("moto-test", "car.enter_kb")
+        };
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.press(KeyCode::KeyE);
+            keys.release(KeyCode::KeyE);
+        }
+        assert!(!pressed(&mut app), "the tap is the panel's");
+        panel.set_modal_open(false);
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.clear();
+            keys.press(KeyCode::KeyE);
+        }
+        assert!(pressed(&mut app), "a press of its own right after");
     }
 
     #[test]
