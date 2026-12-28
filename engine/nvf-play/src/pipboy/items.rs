@@ -392,12 +392,15 @@ pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimSta
         }
         None => w,
     };
-    // A weapon with One111's value vector is worth its Value times the vector at its
-    // condition (ext-one111.md §3.1) [hypothesis].
-    let value_mult = vector_value_mult(r, script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game)).unwrap_or(1.0);
+    // As in barter, One111 replaces the condition curve, and mods add their full value.
+    let worth = match vector_value_mult(r, script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game)) {
+        Some(m) => r.value.map(|v| v as f32 * m + r.mods_value as f32),
+        None if r.condition.is_some() => r.worth(&crate::menu::barter::Prices::from_settings(|n| sim.world.setting_f32(n))),
+        None => r.worth(&Default::default()),
+    };
     let mut i = Info {
         weight: r.weight.filter(|_| !hidden).and_then(|w| figure(unit(w) * n, true)),
-        value: r.value.filter(|_| !hidden).and_then(|v| figure(v as f32 * value_mult * n, false)),
+        value: worth.filter(|_| !hidden).and_then(|v| figure((v * n).round(), false)),
         condition: r.condition.filter(|_| matches!(r.kind, Some(ItemKind::Weapon | ItemKind::Armor))),
         ..Info::default()
     };
@@ -1207,6 +1210,26 @@ mod tests {
 
     fn row(kind: Option<fnv_sim::forms::ItemKind>) -> Row {
         Row { item: FormId(1), at: None, name: "Thing".into(), count: 1, weight: None, value: None, kind, equipped: false, quest: false, condition: None, icon: None, price: None, bartered: false, loaded: false, dim: false, mods: 0, mods_value: 0, folder: None, reference: None, live: false, source: None, ysi: None }
+    }
+
+    #[test]
+    fn pipboy_value_counts_condition_then_mods_then_the_stack() {
+        use fnv_sim::forms::ItemKind;
+        let mut sim = SimState::over_placed([]);
+        let mut r = row(Some(ItemKind::Weapon));
+        r.value = Some(750);
+        r.condition = Some(0.4);
+        // GECK "Item Condition And Value": 750 × 0.0316 × 4^1.5 = 189.6.
+        assert_eq!(info_of(&r, None, &mut sim, None, None).value.as_deref(), Some("190"));
+        r.mods_value = 30;
+        r.count = 2;
+        assert_eq!(info_of(&r, None, &mut sim, None, None).value.as_deref(), Some("439"));
+
+        sim.world.change_setting("fItemConditionValueExp", fnv_sim::settings::Setting::Float(1.0)).unwrap();
+        let mut armor = row(Some(ItemKind::Armor));
+        armor.value = Some(750);
+        armor.condition = Some(0.4);
+        assert_eq!(info_of(&armor, None, &mut sim, None, None).value.as_deref(), Some("95"));
     }
 
     #[test]
