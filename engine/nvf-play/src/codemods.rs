@@ -1899,6 +1899,52 @@ pub(crate) fn console_command(
     None
 }
 
+/// `movetoqt` for the active quest of a code mod: a journey to one of its active objectives
+/// with a target (`args[0]` from 0, else the first), and its name. `None` when the active
+/// quest is not a mod's.
+pub(crate) fn move_to_quest_target(
+    rt: &crate::script::Runtime,
+    active: Option<u32>,
+    args: &[String],
+) -> Option<Result<(String, fnv_game::functions::console::ConsoleRequest), String>> {
+    use fnv_codemod::phase2c1::{ObjectiveState, ObjectiveTarget};
+    use fnv_game::functions::console::ConsoleRequest;
+    let session = rt.codemods.as_deref()?;
+    let quest = session.phase2c1_bridge()?.quest_by_form(active?)?;
+    let g = &rt.game;
+    let mut ways = Vec::new();
+    for o in quest.objectives.values().filter(|o| o.state == ObjectiveState::Active) {
+        let (world, interior, feet, heading_deg) = match o.target {
+            ObjectiveTarget::None => continue,
+            ObjectiveTarget::WorldPos { worldspace, position } => (Some(FormId(worldspace)), None, position, 0.0),
+            ObjectiveTarget::RefTarget(raw) => {
+                let r = FormId(session.phase2c_bridge().map_or(raw, |b| b.resolve_world_ref(raw)));
+                let found = g
+                    .world
+                    .peek(r)
+                    .map(|s| (s.cell, s.pos, s.rot))
+                    .or_else(|| g.world.placed.get(r).map(|p| (p.cell, p.pos, p.rot)));
+                let Some((Some(cell), pos, rot)) = found else { continue };
+                let world = g.world.placed.cell_world.get(&cell).copied();
+                (world, if world.is_some() { None } else { Some(cell) }, pos, rot[2].to_degrees())
+            }
+        };
+        let label = format!("{} objective {}", quest.title, o.obj_id);
+        ways.push((label.clone(), ConsoleRequest::Travel { world, interior, feet, heading_deg, label }));
+    }
+    let i = match args.first() {
+        Some(w) => match w.parse::<usize>() {
+            Ok(i) => i,
+            Err(_) => return Some(Err(format!("{w:?} is not an index"))),
+        },
+        None => 0,
+    };
+    let n = ways.len();
+    Some(ways.into_iter().nth(i).ok_or_else(|| {
+        if n == 0 { "No quest target to move to".to_string() } else { format!("Only {n} quest target(s)") }
+    }))
+}
+
 /// [`begin_frame`]'s set: before the frame's script input (`crate::script_input`, #7899).
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FrameBegin;
