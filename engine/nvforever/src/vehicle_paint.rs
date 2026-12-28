@@ -290,11 +290,19 @@ impl VehiclePaintState {
         let pending = self.loading.keys().filter(|k| k.mod_id == mod_id).count() * 2;
         let existing_mod_tex = self.mod_cached_texture_count(mod_id) + pending;
         let (bridge, limits, owner) = (bridge2a.clone(), *limits, mod_id.to_owned());
-        let job = std::thread::spawn(move || {
+        let job = std::thread::Builder::new().spawn(move || {
             let read = |path: &str| bridge.read_mod_asset(&owner, path, &[".png"], limits.max_file_bytes).map_err(|e| format!("failed to read {path}: {e}"));
             build_paint_stage_images(&read(&paint_path)?, &read(&mrs_path)?, &limits, existing_mod_tex)
         });
-        self.loading.insert(key, Loading::Reading(job));
+        match job {
+            Ok(job) => {
+                self.loading.insert(key, Loading::Reading(job));
+            }
+            Err(e) => {
+                warn!("vehicle_paint[{mod_id}]: cannot start reader for stage {stage}: {e}");
+                self.failed_stages.insert(key);
+            }
+        }
         None
     }
 
