@@ -5567,8 +5567,7 @@ fn place_like_host<'a>(
         // unlike the host's, which disabled it again and the next sample enabled it
         // (a raid's actors, children of its markers, were sent again every 6-9 s) [observed: buckallobill, in game, FNV 1.4.0.525].
         let shown = world.is_enabled(id).unwrap_or(false);
-        let by_parent = world.placed.get(id).is_some_and(|p| p.enable_parent.is_some());
-        let enable = !shown && !by_parent;
+        let enable = !shown && world.enable_source(id).is_none();
         let Ok(st_cell) = world.get(id).map(|st| st.cell) else { continue };
         // Where the host has it (`NpcState::space`, protocol 129): another interior than
         // this player's is that interior; this player's space (or none told) is the cell
@@ -7103,7 +7102,7 @@ mod tests {
         assert_eq!(coop.joining, Joining::Failed("That is not a lobby code: check it with the host.".into()));
     }
 
-    struct NoTransport;
+    pub(super) struct NoTransport;
     impl nvf_coop::seam::Transport for NoTransport {
         fn send_to(&self, bytes: &[u8], _to: std::net::SocketAddr) -> std::io::Result<usize> {
             Ok(bytes.len())
