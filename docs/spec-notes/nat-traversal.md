@@ -28,6 +28,9 @@ from the game. Tags as the charter asks.
 - Two servers that see the same public address mean one public port for every destination.
   Different ports mean a new port per destination (a "symmetric" NAT) [design, the method of
   RFC 4787's terms].
+- [design: #5002, case 6] A missing STUN reply can help explain a failed join.
+  Once the host session has been confirmed through another guest, losing the last
+  relay ends that session even if STUN never answered.
 
 ## PCP MAP (RFC 6887)
 
