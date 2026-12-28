@@ -808,7 +808,8 @@ fn apply(
             // Exit also while a result shows, a win's sequence too: closing ends it (the
             // camera, the seat and the celebration go with the menu).
             SlotsInput::Exit => {
-                if matches!(s.phase, Phase::Betting | Phase::Paid { .. }) {
+                let unpaid = s.coop.as_ref().is_some_and(|c| net.pending.iter().any(|v| c.seen.is_some_and(|n| v.spins > n)));
+                if !unpaid && matches!(s.phase, Phase::Betting | Phase::Paid { .. }) {
                     info!("slots: closed (the player left)");
                     next.set(PlayState::Playing);
                 }
@@ -889,7 +890,7 @@ const ASK_AGAIN: f32 = 2.0;
 /// menu (another is at it) or leaves it playing alone (the host has no such casino).
 #[allow(clippy::too_many_arguments)]
 fn follow(
-    net: Res<SlotsNet>,
+    mut net: ResMut<SlotsNet>,
     mut screen: ResMut<SlotsScreen>,
     mut sim: ResMut<SimState>,
     time: AidTime,
@@ -921,7 +922,11 @@ fn follow(
         return;
     }
     let me = tables.as_deref().and_then(|t| t.me).unwrap_or(0);
-    let (Some(v), Some(c)) = (net.view.as_ref(), s.coop.as_mut()) else { return };
+    if s.phase != Phase::Betting {
+        return;
+    }
+    let Some(c) = s.coop.as_mut() else { return };
+    let Some(v) = net.pending.pop_front().or_else(|| net.view.clone()) else { return };
     if v.player != Some(me) {
         return;
     }
@@ -929,7 +934,14 @@ fn follow(
         c.seen = Some(v.spins);
         return;
     };
-    if v.spins <= seen || s.phase != Phase::Betting {
+    // A replay for the previous visit can reach the reopened menu first.
+    // The new seat starts at zero, even after a larger count for this ID.
+    if v.spins == 0 && seen != 0 {
+        c.seen = Some(0);
+        c.asked = None;
+        return;
+    }
+    if v.spins <= seen {
         return;
     }
     c.seen = Some(v.spins);
@@ -1171,6 +1183,56 @@ pub fn report_progress_fixture(step: usize) -> SlotsScreen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "report-test-support")]
+    #[test]
+    fn a_replayed_count_cannot_hide_the_new_seats_first_spin() {
+        use crate::coop_tables::slots::View;
+        let mut screen = report_progress_fixture(0);
+        screen.0.as_mut().unwrap().coop = Some(Coop { id: 42, seen: None, asked: None });
+        let tables = Tables { on: true, me: Some(1), ..Default::default() };
+        let mut sim = crate::sim::test_world::sim(vec![crate::sim::test_world::item_base(43)], Vec::new());
+        sim.world.add_item(FormId::PLAYER_REF, FormId(43), 100).unwrap();
+        let mut app = App::new();
+        app.init_resource::<Time>().init_resource::<crate::pause::PlayClock>().init_resource::<NextState<PlayState>>()
+            .init_resource::<SlotsStats>().init_resource::<SlotsNet>().insert_resource(screen).insert_resource(tables)
+            .insert_resource(sim).add_message::<PlaySound>().add_message::<SlotsSpin>().add_systems(Update, follow);
+        for (spins, bet) in [(7, 5), (0, 0), (1, 5), (1, 5)] {
+            app.world_mut().resource_mut::<SlotsNet>().view = Some(View { casino: 42, player: Some(1), spins, stops: [1; REELS], bet });
+            app.update();
+        }
+        let s = app.world().resource::<SlotsScreen>().0.as_ref().unwrap();
+        assert_eq!((s.spins, s.chips), (1, 95));
+    }
+
+    #[cfg(feature = "report-test-support")]
+    #[test]
+    fn a_new_counter_and_two_rolls_in_one_update_pay_both_lines_once() {
+        use crate::coop_tables::{game, slots::{pump, Tell, View}};
+        let mut screen = report_progress_fixture(0);
+        screen.0.as_mut().unwrap().coop = Some(Coop { id: 42, seen: Some(7), asked: None });
+        let mut net = SlotsNet::default();
+        net.arrive(42, 42, 1, 10);
+        let mut tables = Tables { on: true, me: Some(1), ..Default::default() };
+        for (spins, bet) in [(0, 0), (1, 5), (1, 5), (2, 10)] {
+            let v = View { casino: 42, player: Some(1), spins, stops: [0, 1, 0], bet };
+            tables.actions_in.push((0, 42, game::SLOTS, Tell::State(v).encode().unwrap()));
+        }
+        let mut sim = crate::sim::test_world::sim(vec![crate::sim::test_world::item_base(43)], Vec::new());
+        sim.world.add_item(FormId::PLAYER_REF, FormId(43), 100).unwrap();
+        let mut app = App::new();
+        app.init_resource::<Time>().init_resource::<Time<Real>>().init_resource::<crate::pause::PlayClock>()
+            .init_resource::<NextState<PlayState>>().init_resource::<SlotsStats>().insert_resource(net)
+            .insert_resource(screen).insert_resource(tables).insert_resource(sim)
+            .add_message::<PlaySound>().add_message::<SlotsSpin>().add_systems(Update, (pump, follow, step).chain());
+        for dt in [0.1, 0.1, REEL_CLIP_END + 0.1, RESULT_SECONDS + 0.1, 0.1, REEL_CLIP_END + 0.1, RESULT_SECONDS + 0.1, 0.1] {
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(dt));
+            app.update();
+        }
+        let s = app.world().resource::<SlotsScreen>().0.as_ref().unwrap();
+        assert_eq!((s.spins, s.chips), (2, 85));
+        assert_eq!(app.world().resource::<SlotsStats>().lost, 15);
+    }
 
     #[test]
     fn the_aid_reads_its_steps() {
