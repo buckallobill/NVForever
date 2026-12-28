@@ -12,6 +12,14 @@ from the host's world, including placed actors. The guest ignores a pose until
 it has the actor's Look/Anim (`Slow`); because Look is forced on entry in the
 same tick, this only delays the first frame.
 
+[design] A host-created actor can reuse a guest shot's number once the shot
+is deleted and its flight has ended. A host enable leaves the shot alone.
+Creating the actor clears the shot's invalid-form marker. Until the guest
+can create the actor, it keeps the latest worn list, including an empty
+list. It applies that list once on creation. Death cancels pending dressing
+so the guest keeps its own corpse loot. The guest rolls death items only
+once the matching actor is present.
+
 [design] Within one exterior worldspace, a guest brings a placed actor without
 a walker from an unloaded cell to the host's position only if the grid maps
 that position to a loaded cell. It reports the move so the resident system can

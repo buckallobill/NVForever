@@ -1630,8 +1630,31 @@ thread_local! {
     static LABELS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static OWN_LABELS: std::cell::Cell<Option<Labels>> = const { std::cell::Cell::new(None) };
+}
+
+/// Until the guard drops, this thread has labels of its own, which [`set_labels`] on this
+/// thread changes: for another crate's tests, where [`labels`] is one value for them all.
+/// The app's systems must run on this thread.
+#[cfg(any(test, feature = "test-support"))]
+pub fn labels_at(l: Labels) -> impl Drop {
+    struct Restore(Option<Labels>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OWN_LABELS.set(self.0);
+        }
+    }
+    Restore(OWN_LABELS.replace(Some(l)))
+}
+
 /// The names hints use now ([`Labels`]).
 pub fn labels() -> Labels {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(l) = OWN_LABELS.get() {
+        return l;
+    }
     #[cfg(not(test))]
     {
         Labels::of(LABELS.load(std::sync::atomic::Ordering::Relaxed))
@@ -1644,6 +1667,11 @@ pub fn labels() -> Labels {
 
 /// Set the names hints use (by [`sync_labels`] each frame; by a test on its own thread).
 pub fn set_labels(l: Labels) {
+    #[cfg(any(test, feature = "test-support"))]
+    if OWN_LABELS.get().is_some() {
+        OWN_LABELS.set(Some(l));
+        return;
+    }
     #[cfg(not(test))]
     LABELS.store(l.code(), std::sync::atomic::Ordering::Relaxed);
     #[cfg(test)]
@@ -2645,5 +2673,20 @@ mod tests {
         ] {
             assert!(fields.contains(&required), "{guid} missing {required} in {line}");
         }
+    }
+
+    /// A guard's labels change on their own thread alone and end with it (#10210).
+    #[test]
+    fn a_threads_own_labels_stay_its_own() {
+        set_labels(Labels::Xbox);
+        {
+            let _labels = labels_at(Labels::Keys);
+            assert_eq!(labels(), Labels::Keys);
+            set_labels(Labels::PlayStation);
+            assert_eq!(labels(), Labels::PlayStation);
+            assert_eq!(std::thread::spawn(labels).join().unwrap(), Labels::Keys);
+        }
+        assert_eq!(labels(), Labels::Xbox);
+        set_labels(Labels::Keys);
     }
 }

@@ -1,0 +1,11 @@
+con_SCOF "key9404.log"
+PrintToConsole "K9404 START"
+SetOnKeyDownEventHandler (CompileScript "kDown36.gek") 1 36
+SetOnKeyDownEventHandler (CompileScript "kDown37.gek") 1 37
+SetOnKeyDownEventHandler (CompileScript "kDown0.gek") 1 38
+SetOnKeyDownEventHandler (CompileScript "kDown38.gek") 1 0
+SetOnKeyUpEventHandler (CompileScript "kUp36.gek") 1 36
+SetOnKeyUpEventHandler (CompileScript "kUp37.gek") 1 37
+SetOnKeyUpEventHandler (CompileScript "kUp0.gek") 1 38
+SetOnKeyUpEventHandler (CompileScript "kUp38.gek") 1 0
+PrintToConsole "K9404 READY"

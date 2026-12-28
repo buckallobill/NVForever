@@ -769,7 +769,7 @@ pub fn registry() -> &'static [(u16, &'static str, Kind)] {
             (0x11A7, "PipBoyRadio", Impl(crate::radio::pipboy_radio)),
             (0x11C4, "SetNPCRadio", Impl(crate::radio::set_npc_radio)),
             (0x11FB, "SetRumble", NoOp("controller rumble: no controller rumble on the PC version")),
-            (0x1189, "PurgeCellBuffers", NoOp("memory: the original's cell buffers; cells here load and unload by distance")),
+            (0x1189, "PurgeCellBuffers", Impl(fo3::purge_cell_buffers)),
             (0x1163, "PreloadMagicEffect", NoOp("loading: effect particles load when drawn")),
             (0x1223, "ForceTerminalBack", Impl(ui::force_terminal_back)),
             // The console's camera (camera.rs; opcodes of our own, fnv_script::table::CONSOLE_OPCODE_BASE).

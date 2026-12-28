@@ -6,6 +6,20 @@ AttachModel specifications but `nvforever::nif_mirror` does not draw them. Modes
 and runtime lists are documented in [ext-jippp.md](ext-jippp.md); this change
 implements the reference attachment consumer, not a native plugin ABI.
 
+## Initially hidden attachment geometry
+
+[documented: nif.xml, NiAVObject flags, as catalogued in nif-engine-gap-audit.md]
+Bit 0 marks an object hidden. A hidden ancestor can hide a visible child.
+
+[design] A script can clear that bit after attaching a model without a
+visibility controller. Keep the mesh and material for eligible attachment
+shapes, including those below hidden nodes. Retain the original flags and
+parent relationships so visibility still starts hidden. Revealing a parent
+does not clear a child's own flag. Continue excluding editor markers, particle
+emitter meshes and helper geometry. Ordinary static preparation keeps its
+existing pruning and cache entry. The synthetic read_again fixture loads both
+variants of the same file and checks block identity and visibility flags.
+
 ## Consumer and ownership
 
 [hypothesis: engineering policy] A reference attachment is a registered structural

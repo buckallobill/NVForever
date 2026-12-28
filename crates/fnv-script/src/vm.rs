@@ -17,11 +17,25 @@ mod itr;
 mod jip;
 mod quat;
 mod route;
-pub use jip::{JipStores, JIP_NAMES, JIP_VERSION};
+pub use jip::{JipStores, PluginSupport, JIP_NAMES, JIP_VERSION};
 
 /// The version NVForever reports for a supported extender plugin, matched case-insensitively.
 pub fn plugin_version(name: &str) -> Option<f64> {
-    jip::PLUGINS.iter().find(|(plugin, _)| plugin.eq_ignore_ascii_case(name)).map(|&(_, version)| version)
+    jip::PLUGINS.iter().find(|(plugin, _, _)| plugin.eq_ignore_ascii_case(name)).map(|&(_, _, support)| {
+        match support {
+            PluginSupport::Versioned(version) => version,
+            PluginSupport::PresentUnversioned => jip::UNOBSERVED_VERSION,
+        }
+    })
+}
+
+/// Resolve a registered name or DLL stem for native requirements. Scripts use only
+/// registered names via [`plugin_version`] and retain their compatibility version [design].
+pub fn plugin_support(stem: &str) -> Option<PluginSupport> {
+    jip::PLUGINS.iter().find_map(|&(name, aliases, support)| {
+        (name.eq_ignore_ascii_case(stem) || aliases.iter().any(|alias| alias.eq_ignore_ascii_case(stem)))
+            .then_some(support)
+    })
 }
 
 /// A script value. Numbers are kept as `f64` [observed: float variables keep

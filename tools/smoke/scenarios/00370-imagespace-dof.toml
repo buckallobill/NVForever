@@ -7,6 +7,9 @@ paths = ["crates/fnv-world/src/image_modifier.rs", "engine/nvforever/src/imagesp
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_SCRIPT = "4:call:-:ApplyImageSpaceModifier:AntNectarISFX,8:call:-:RemoveImageSpaceModifier:AntNectarISFX,10:call:-:ApplyImageSpaceModifier:FlashBangISfx", NVF_PLAY_TEST_SHOTS = "3:dof_before.png,6.5:dof_antnectar.png" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--pos=-67900,1400,8500", "--hour", "12"]
 run_seconds = 24
+expect = [
+  { re = 'depth of field reads: picture \d+x\d+, (main|prepass) depth \d+x\d+ with \d samples a pixel, (not upscaled|upscaled from \d+x\d+)$', label = "the sizes and samples the depth of field reads are logged (#10228)" },
+]
 order = [[
   { re = 'depth of field: strength 0\.[23], distance 64, range 1024 \(AntNectarISFX\)$', label = "Ant Nectar's depth of field: clean to 64, blurred from 1024" },
   { re = 'depth of field: off$', label = "gone when the script removes it" },

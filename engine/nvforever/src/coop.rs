@@ -4515,6 +4515,39 @@ fn share_npcs(
     coop.areas.share_secs += began.elapsed().as_secs_f64();
 }
 
+/// A guest can have fired a shot under this number before joining. Once its
+/// flight is over, retire the deleted script reference just as saving would.
+/// A live reference (including a mine at rest) still owns its number.
+fn ensure_host_actor(g: &mut fnv_game::Game, repl: &mut replication::Repl, s: &NpcState, cell: Option<FormId>, name: &str) -> bool {
+    let (r, base) = (FormId(s.reference), FormId(s.base));
+    if let Some(st) = g.world.peek(r) {
+        let local = st.base;
+        if local == base {
+            return true;
+        }
+        let spent = st.shot && st.deleted() && !g.gaps.projs.shots.contains_key(&r);
+        if !spent || !fnv_game::ai::is_actor_base(g.world.forms, base) || !g.world.retire_deleted(r) {
+            warn!("co-op: the host's {r} is {name}, this game's own {r} is {}: it is not drawn here", g.data.name(local));
+            return false;
+        }
+    }
+    match g.create_as(r, base, cell, s.feet, [0.0, 0.0, s.heading], None) {
+        Ok(_) => {
+            // A finished shot's number was invalid for scripts until it was reused.
+            g.gaps.projs.gone.remove(&r);
+            if let Some(items) = repl.take_worn(s) {
+                let _ = g.world.wear_as(r, &items);
+            }
+            info!("co-op: {name} {r} made here as the host's game made it");
+            true
+        }
+        Err(e) => {
+            warn!("co-op: the host's {name} {r} cannot be made here: {e}");
+            false
+        }
+    }
+}
+
 /// A guest's copies of the host's NPCs, made and drawn as the host's game made and draws
 /// them (module notes): an actor the host's game created (a dynamic reference: Freeside's
 /// thugs, PlaceAtMe'd by a script) is made here under the host's number, of the host's
@@ -4560,21 +4593,8 @@ fn follow_looks(
             continue;
         }
         let name = rt.game.data.name(FormId(s.base));
-        if r.is_dynamic() {
-            match sim.world.peek(r).map(|st| st.base) {
-                None => {
-                    let made = nvf_play::script::with_world(rt, sim, |rt| rt.game.create_as(r, FormId(s.base), cell, s.feet, [0.0, 0.0, s.heading], None));
-                    match made {
-                        Ok(_) => info!("co-op: {name} {r} made here as the host's game made it"),
-                        Err(e) => warn!("co-op: the host's {name} {r} cannot be made here: {e}"),
-                    }
-                }
-                Some(b) if b.0 != s.base => {
-                    warn!("co-op: the host's {r} is {name}, this game's own {r} is {}: it is not drawn here", rt.game.data.name(b));
-                    continue;
-                }
-                Some(_) => {}
-            }
+        if r.is_dynamic() && !nvf_play::script::with_world(rt, sim, |rt| ensure_host_actor(&mut rt.game, &mut coop.repl, &s, cell, &name)) {
+            continue;
         }
         // Taken only once it is known here, so one heard before is taken again.
         let Some(base) = sim.base_of(r.0) else { continue };
@@ -5067,15 +5087,20 @@ fn follow_deaths<'a>(g: &mut fnv_game::Game<'a>, mut world: Option<&mut fnv_sim:
     let mut died = Vec::new();
     for (&r, t) in npcs {
         let Some(&(_, s)) = t.samples.back() else { continue };
-        if !s.has(npc_flag::DEAD) || g.is_dead(FormId(r)) {
+        let id = FormId(r);
+        if !s.has(npc_flag::DEAD) || g.is_dead(id) {
+            continue;
+        }
+        // A death spent on a missing actor or the guest's shot would never roll the body's loot.
+        if id.is_dynamic() && world.as_deref().unwrap_or(&g.world).peek(id).is_none_or(|st| st.base.0 != s.base) {
             continue;
         }
         // Dead here too, with its body's death item (an animal's parts and hides): without
         // it the body lay empty for the guest.
         if let Some(world) = world.as_deref_mut() {
-            in_world(g, world, |g| g.die_as_in_host_game(FormId(r)));
+            in_world(g, world, |g| g.die_as_in_host_game(id));
         } else {
-            g.die_as_in_host_game(FormId(r));
+            g.die_as_in_host_game(id);
         }
         died.push(r);
     }
@@ -8837,6 +8862,20 @@ mod tests {
         assert_eq!(world.item_count(FormId(BEAST), FormId(MEAT)).unwrap(), 1, "death item rolled into the real body");
         assert!(g.world.owed_death_items().is_empty(), "nothing owed on the stand-in world");
         assert_eq!(g.world.item_count(FormId(BEAST), FormId(MEAT)).unwrap(), 0, "stand-in stays untouched");
+
+        // A dynamic creature's death can arrive before its creation. Retry the same pose.
+        let id = FormId::FIRST_DYNAMIC;
+        let mut track = npcs.remove(&BEAST).unwrap();
+        let (_, state) = track.samples.back_mut().unwrap();
+        state.reference = id.0;
+        state.base = CREA;
+        npcs.insert(id.0, track);
+        assert!(follow_deaths(&mut g, Some(&mut world), &npcs).is_empty());
+        assert!(!g.is_dead(id));
+        world.place_as(id, FormId(CREA), Some(FormId(CELL)), [0.0; 3], [0.0; 3]).unwrap();
+        assert_eq!(follow_deaths(&mut g, Some(&mut world), &npcs), vec![id.0]);
+        assert!(follow_deaths(&mut g, Some(&mut world), &npcs).is_empty());
+        assert_eq!(world.item_count(id, FormId(MEAT)).unwrap(), 1);
     }
 
     /// A dead actor revived to match the host restocks its carried items in the real

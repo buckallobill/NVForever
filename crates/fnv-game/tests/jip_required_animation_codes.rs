@@ -134,12 +134,13 @@ fn actor_zero_stays_wildcard_while_xmarker_does_not_wildcard_animaction() {
 }
 
 #[test]
-fn unrelated_scalar_slots_retain_their_existing_zero_filter_policy() {
+fn key_zero_matches_no_key() {
     let f = fixture(); let mut game = game(&f);
-    // This is a compatibility boundary, not a native-parity assertion for key zero.
+    // A key code of 0 is no key, not a wildcard: True Leaning ships KeyLeft = 0 / KeyRight = 0
+    // for "no lean keys" (from forever-sunset c9d232c85).
     let source = "Begin Function {}\nSetFunctionValue (SetOnKeyDownEventHandler (Begin Function {int key}\nSetUIFloat \"HUDMainMenu/Probe/_key_calls\" ((GetUIFloat \"HUDMainMenu/Probe/_key_calls\") + 1)\nSetUIFloat \"HUDMainMenu/Probe/_key_value\" key\nEnd) 1 0)\nEnd";
     assert_eq!(game.run_query(source, RunCtx::default()).unwrap(), XVal::Num(1.0));
-    assert_eq!(game.jip_event("keydown", None, vec![XVal::Num(1.0)]), 1);
-    assert_eq!((read(&game, "key", "calls"), read(&game, "key", "value")), (1.0, 1.0));
+    assert_eq!(game.jip_event("keydown", None, vec![XVal::Num(1.0)]), 0);
+    assert_eq!(read(&game, "key", "calls"), 0.0);
     assert_clean(&game);
 }

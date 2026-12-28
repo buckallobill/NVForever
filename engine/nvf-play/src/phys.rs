@@ -113,6 +113,10 @@ pub struct PhysState {
     pub worldspace: u32,
     /// The worldspace or the interior being played.
     pub space: Space,
+    /// Placed objects whose bodies were let go a second time (nvforever `swing_traps.rs`:
+    /// drawn again after they had fallen): they enter no trigger by it
+    /// ([`crate::script_trigger::objects_on_traps`], #10116).
+    pub let_go_again: HashSet<u32>,
     /// Loaded cells.
     pub cells: BTreeMap<PhysCell, LoadedCell>,
     /// The cell of every reference of the loaded cells, in the world or not (so a
@@ -303,6 +307,7 @@ impl PhysState {
             npcs: BTreeMap::new(),
             worldspace: 0,
             space: Space::Exterior,
+            let_go_again: HashSet::new(),
             cells: BTreeMap::new(),
             ref_cell: HashMap::new(),
             created: BTreeMap::new(),

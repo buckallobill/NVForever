@@ -322,6 +322,34 @@ not take goes through the compiler and runs as a one-line result script
 expression (`set TimeScale to 10 + 2 * 10`) and a call the reader refuses that contains
 an operator or parenthesis. Smoke `console-compiled-source`.
 
+### 7.1 Which plugin an opcode belongs to (#9938)
+
+The GECK wiki's [NVSE Opcode Base](https://geckwiki.com/index.php/NVSE_Opcode_Base) is the
+registry in which extender plugins take their opcode ranges. Its rows used here, both ends
+included [documented: NVSE Opcode Base; NVSE, JIP LN and JohnnyGuitar as cited above, the
+other rows as two web searches quoted the page's table on 2026-12-27, the page itself being
+out of reach of that session, so they were not read on the page]:
+
+| Range | Plugin | Observed opcodes in it (`schemas/script/command_opcodes.json`) |
+|---|---|---|
+| 0x1400–0x1FFF | NVSE | |
+| 0x2200–0x2FFF | JIP LN NVSE | |
+| 0x3100–0x35FF | JohnnyGuitar NVSE | |
+| 0x3800–0x38FF | TTW | 0x3800–0x3808 |
+| 0x3961–0x3A66 | SUP NVSE | every SUP opcode read |
+| 0x3C93–0x3D74 | ShowOff NVSE | 0x3C99–0x3D68, every ShowOff opcode read |
+| 0x3DDD–0x3DEE | MaggotHATE | |
+
+- **0x3D55 is ShowOff NVSE's**: it lies in that range, and between two opcodes the original
+  gave ShowOff's own functions, 0x3D51 (`IsJumping_BROKEN`) and 0x3D67
+  (`GetWorldOffsetPosArray`) [observed: command_opcodes.json, ShowOff 184]. 0x3D00–0x3DFF as
+  a whole is not one plugin's: 0x3D75–0x3DDC and 0x3DEF–0x3DFF are not in the rows quoted.
+- **Which function 0x3D55 is, no documentation read says.** The functions' pages carry no
+  opcode numbers, so it is not built; `GetCommandOpcode` on ShowOff's names in the original,
+  or a script that calls it (its source beside its bytes), would tell.
+- The reports name the plugin and the calling scripts of such an opcode
+  (`fnv_game::script_misses`, player-reports.md §3.1 `unknown_opcodes`).
+
 ## 8. The extender's grammar (tasks A7–A12)
 
 Written from the wiki export's pages (NVSE Expressions, Let, Let Macro, Eval, Inline
