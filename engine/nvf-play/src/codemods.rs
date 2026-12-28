@@ -1277,6 +1277,8 @@ pub(crate) struct Session {
     pinned: BTreeMap<String, PinnedPackage>,
     load_order: Vec<String>,
     dependents: BTreeMap<String, Vec<String>>,
+    phase2c: Option<crate::codemod_p2c::Phase2cBridge>,
+    phase2c1: Option<crate::codemod_p2c1::Phase2c1Bridge>,
     phase3g: Option<crate::codemod_p3g::Phase3gBridge>,
     phase4c_world: Option<crate::codemod_p4c_world::Phase4cWorldBridge>,
     pub(crate) live_pipboy_page: Option<u16>,
@@ -1320,6 +1322,8 @@ impl Session {
             pinned: BTreeMap::new(),
             load_order: Vec::new(),
             dependents: BTreeMap::new(),
+            phase2c: launch.and_then(|l| l.phase2c.clone()),
+            phase2c1: launch.and_then(|l| l.phase2c1.clone()),
             phase3g: launch.and_then(|l| l.phase3g.clone()),
             phase4c_world: launch.and_then(|l| l.phase4c_world.clone()),
             live_pipboy_page: None,
@@ -1910,7 +1914,7 @@ pub(crate) fn move_to_quest_target(
     use fnv_codemod::phase2c1::{ObjectiveState, ObjectiveTarget};
     use fnv_game::functions::console::ConsoleRequest;
     let session = rt.codemods.as_deref()?;
-    let quest = session.phase2c1_bridge()?.quest_by_form(active?)?;
+    let quest = session.phase2c1.as_ref()?.quest_by_form(active?)?;
     let g = &rt.game;
     let mut ways = Vec::new();
     for o in quest.objectives.values().filter(|o| o.state == ObjectiveState::Active) {
@@ -1918,7 +1922,7 @@ pub(crate) fn move_to_quest_target(
             ObjectiveTarget::None => continue,
             ObjectiveTarget::WorldPos { worldspace, position } => (Some(FormId(worldspace)), None, position, 0.0),
             ObjectiveTarget::RefTarget(raw) => {
-                let r = FormId(session.phase2c_bridge().map_or(raw, |b| b.resolve_world_ref(raw)));
+                let r = FormId(session.phase2c.as_ref().map_or(raw, |b| b.resolve_world_ref(raw)));
                 let found = g
                     .world
                     .peek(r)
