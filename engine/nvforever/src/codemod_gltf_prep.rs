@@ -290,10 +290,15 @@ impl CodemodAssetPrepPool {
                                     &job.request.path,
                                     &limits,
                                 ) {
-                                    Ok(parsed) => {
-                                        let est = parsed.upload_bytes();
-                                        if bridge_for_spawn.mark_uploading(job.ticket, est as u64)
-                                        {
+                                    Ok(mut parsed) => {
+                                        let mut est = parsed.upload_bytes();
+                                        let mut accepted = bridge_for_spawn.try_mark_uploading(job.ticket, est as u64, false);
+                                        if !accepted && bridge_for_spawn.is_ticket_active(job.ticket) {
+                                            parsed.discard_far_meshes();
+                                            est = parsed.upload_bytes();
+                                            accepted = bridge_for_spawn.mark_uploading(job.ticket, est as u64);
+                                        }
+                                        if accepted {
                                             Ok(CompletedPayload::Gltf {
                                                 parsed,
                                                 legacy_profile: limits.legacy_gltf_import,

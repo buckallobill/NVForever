@@ -281,8 +281,14 @@ impl Phase3_1AssetsBridge {
     }
 
     pub fn mark_uploading(&self, ticket: u64, cpu_bytes: u64) -> bool {
+        self.try_mark_uploading(ticket, cpu_bytes, true)
+    }
+
+    /// A non-final reservation leaves an over-budget ticket preparing for a smaller payload.
+    pub fn try_mark_uploading(&self, ticket: u64, cpu_bytes: u64, final_attempt: bool) -> bool {
         let mut s = self.lock();
         if s.total_cpu_staging_bytes().saturating_add(cpu_bytes) > s.cpu_staging_cap_bytes {
+            if !final_attempt { return false; }
             let now = Instant::now();
             let owner_mod = s.tickets.get(&ticket).map(|r| r.owner.mod_id.to_string());
             if let Some(m) = owner_mod {
@@ -613,6 +619,9 @@ mod tests {
         // Active ticket cannot be released early.
         assert!(bridge.release(&mod_a, t1).is_err());
 
+        // Too much at first: still preparing, nothing reported, and less may follow.
+        assert!(!bridge.try_mark_uploading(t1, u64::MAX, false));
+        assert_eq!(bridge.get_status(&mod_a, t1).unwrap(), AssetState::Preparing);
         assert!(bridge.mark_uploading(t1, 1024));
         assert_eq!(bridge.budget_snapshot(&mod_a).cpu_staging_bytes, 1024);
         bridge.mark_ready(t1, true);

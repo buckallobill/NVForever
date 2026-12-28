@@ -25,6 +25,23 @@ pub(super) fn finish(
     asset
 }
 
+impl ParsedGltfAsset {
+    pub(crate) fn discard_far_meshes(&mut self) {
+        fn discard(nodes: &mut [ParsedGltfNode], vertices: &mut usize, indices: &mut usize) {
+            for node in nodes {
+                for part in &mut node.primitives {
+                    if let Some(mesh) = part.far_mesh.take() {
+                        *vertices -= mesh.count_vertices();
+                        *indices -= mesh.indices().map_or(0, |ids| ids.len());
+                    }
+                }
+                discard(&mut node.children, vertices, indices);
+            }
+        }
+        discard(&mut self.roots, &mut self.total_vertices, &mut self.total_indices);
+    }
+}
+
 fn prepare(
     root: &GltfRoot,
     buffers: &[Cow<'_, [u8]>],
@@ -255,6 +272,10 @@ mod tests {
         let full = parse(&doc, &limits);
         assert!(full.roots[0].primitives[0].far_mesh.is_none());
         assert!(full.upload_bytes() < both.upload_bytes());
+        let mut slim = parse(&doc, &CodeModAssetBudget::standard());
+        slim.discard_far_meshes();
+        assert_eq!((slim.total_vertices, slim.total_indices, slim.upload_bytes()),
+            (full.total_vertices, full.total_indices, full.upload_bytes()));
         limits = CodeModAssetBudget::standard();
         limits.max_cpu_staging_bytes = full.upload_bytes();
         assert_eq!(parse(&doc, &limits).upload_bytes(), full.upload_bytes());
