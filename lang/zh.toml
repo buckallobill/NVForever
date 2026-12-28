@@ -3877,3 +3877,5 @@ name = "简体中文"
 "{peer} isn't running {id}. It won't sync." = "{peer} 没有运行 {id}。它不会同步。"
 "{peer} has different files for {id}. It won't sync." = "{peer} 的 {id} 文件不同。它不会同步。"
 "{peer} has a different version of {id}. It won't sync." = "{peer} 的 {id} 版本不同。它不会同步。"
+# Co-op: at a door with a script, on a ride the host runs.
+"Use this door on foot" = "请步行使用这扇门"

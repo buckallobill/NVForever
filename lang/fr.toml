@@ -3887,3 +3887,5 @@ name = "Français"
 "{peer} isn't running {id}. It won't sync." = "{peer} n'a pas {id}. Il ne sera pas synchronisé."
 "{peer} has different files for {id}. It won't sync." = "{peer} a d'autres fichiers pour {id}. Il ne sera pas synchronisé."
 "{peer} has a different version of {id}. It won't sync." = "{peer} a une autre version de {id}. Il ne sera pas synchronisé."
+# Co-op: at a door with a script, on a ride the host runs.
+"Use this door on foot" = "Utilisez cette porte à pied"

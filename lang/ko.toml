@@ -3829,3 +3829,5 @@ name = "한국어"
 "{peer} isn't running {id}. It won't sync." = "{peer}: {id} 실행 중이 아닙니다. 동기화되지 않습니다."
 "{peer} has different files for {id}. It won't sync." = "{peer}: {id} 파일이 다릅니다. 동기화되지 않습니다."
 "{peer} has a different version of {id}. It won't sync." = "{peer}: {id} 버전이 다릅니다. 동기화되지 않습니다."
+# Co-op: at a door with a script, on a ride the host runs.
+"Use this door on foot" = "이 문은 걸어서 이용하세요"

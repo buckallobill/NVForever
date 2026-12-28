@@ -1688,7 +1688,7 @@ pub(crate) fn activate(
             if blocked {
                 lockpicks.write(crate::lockpick::OpenLockpick { reference: t.form_id });
             } else if on_foot {
-                hud.show("Use this door on foot".to_string());
+                hud.show(tr("Use this door on foot").to_string());
             } else if matches!(t.action, Action::Unlock) {
                 hud.show("Locked".to_string());
             }

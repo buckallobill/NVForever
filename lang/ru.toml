@@ -3888,3 +3888,5 @@ name = "Русский"
 "{peer} isn't running {id}. It won't sync." = "{peer}: {id} не запущен. Синхронизации не будет."
 "{peer} has different files for {id}. It won't sync." = "{peer}: другие файлы {id}. Синхронизации не будет."
 "{peer} has a different version of {id}. It won't sync." = "{peer}: другая версия {id}. Синхронизации не будет."
+# Co-op: at a door with a script, on a ride the host runs.
+"Use this door on foot" = "Пройдите через эту дверь пешком"
