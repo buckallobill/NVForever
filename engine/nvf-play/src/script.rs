@@ -3320,6 +3320,16 @@ fn near_move(from: [f32; 3], to: [f32; 3]) -> NearMove {
     }
 }
 
+/// Put the player a step away at `t` ([`NearMove::Step`]). What a mod has them ride lets go
+/// if a script moved them (`scripted`), or its next pose would take them back off the spot,
+/// out of a trigger they were moved into. A chair of the world keeps them, as before.
+fn move_step(phys: &mut PhysState, seat: Option<&mut crate::furniture::PlayerSeat>, mounts: Option<&crate::codemod_p2d::Phase2dBridge>, t: &Travel, scripted: bool) {
+    if let Some(seat) = seat.filter(|s| scripted && s.riding()) {
+        crate::phys::release_travel_seat(seat, mounts, t);
+    }
+    phys.arrive_player(t.feet);
+}
+
 /// Put the player at `t` within the loaded interior they are in ([`NearMove::Within`]), as a
 /// travel puts them (`phys::travel`) without the reload: furniture holding them lets go
 /// (kept, the next step put them back on it, #9791), and the interior safety net counts the
@@ -3444,6 +3454,28 @@ mod script_move_tests {
         assert_eq!((seat.hold, seat.moved_away), (None, true));
         assert_eq!((at, player.feet, player.placed), (t.feet, t.feet, Some(t.feet)));
         assert_eq!((player.heading, player.pitch), (90f32.to_radians(), 0.0));
+    }
+
+    #[test]
+    fn short_script_step_releases_only_for_placement() {
+        let bridge = crate::codemod_p2d::Phase2dBridge::new();
+        bridge.set_coop_guest_mode(true);
+        let mut phys = PhysState::default();
+        let mut seat = PlayerSeat { hold: Some(FEET), seated: true, ..Default::default() };
+        let t = to(Some(CELL), None, [FEET[0] + 13., FEET[1], FEET[2]]);
+        assert_eq!(script_move(HERE, &t, Some(FEET), true), NearMove::Step);
+        super::move_step(&mut phys, Some(&mut seat), Some(&bridge), &t, false);
+        assert_eq!(seat.hold, Some(FEET));
+        assert_eq!(bridge.take_guest_placement(), None);
+        super::move_step(&mut phys, Some(&mut seat), Some(&bridge), &t, true);
+        assert!(seat.hold.is_none() && seat.moved_away);
+        assert_eq!(bridge.take_guest_placement(), Some((t.feet, true)));
+        assert_eq!(bridge.take_guest_placement(), None);
+        let chair = PlayerSeat { hold: Some(FEET), on: Some(0x0010_4C13), seated: true, ..Default::default() };
+        let mut seat = chair;
+        super::move_step(&mut phys, Some(&mut seat), Some(&bridge), &t, true);
+        assert_eq!(seat, chair);
+        assert_eq!(bridge.take_guest_placement(), None);
     }
 
     #[test]
@@ -4210,7 +4242,7 @@ pub(crate) fn run_scripts(
                 if near == NearMove::Here {
                     info!("script: the player is moved to where they stand ({:?}); no travel", t.feet);
                 } else if near == NearMove::Step {
-                    phys.arrive_player(t.feet);
+                    move_step(&mut phys, seat.as_deref_mut(), mounts.as_deref(), &t, door.is_none() && mover.is_some());
                     let at = phys.player.as_ref().map_or(t.feet, |c| c.feet);
                     info!("script: the player is moved a step to {:?} (asked {:?}); no travel", at, t.feet);
                 } else if near == NearMove::Within {
