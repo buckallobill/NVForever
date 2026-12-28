@@ -1966,9 +1966,12 @@ pub(crate) fn sync_phase2c_world(
             // A registered perk is a PERK to the game: the level-up list, the Pip-Boy and
             // the perk functions read it from the game's data (#6540).
             if let Some(RuntimeFormSpec::Perk(perk)) = &spec_opt {
-                rt.game
-                    .data
-                    .upsert_runtime_perk(fid, runtime_perk_def(rt.game.data, perk, full_name.as_deref()));
+                let mut def = runtime_perk_def(rt.game.data, perk, full_name.as_deref());
+                // Its own picture (`item-looks.set-item-icon`), as a runtime item's.
+                if let Some(icon) = &look.icon {
+                    def.icon = Some(icon.clone());
+                }
+                rt.game.data.upsert_runtime_perk(fid, def);
             }
             rt.game
                 .data
@@ -3424,6 +3427,15 @@ mod tests {
             let sheet = PerkSheet::of_player(&mut rt.game, 4);
             assert!(sheet.can_take(first) && sheet.perks.contains(&second) && !sheet.can_take(second));
             assert_eq!(fnv_game::perks::gain_rank(&mut rt.game, first), 1);
+        }
+        // Its own picture reaches the game's data once its file is found; the clone keeps its own.
+        bridge.set_resolved_looks([(first.0, ResolvedLook { icon: Some("own.dds".into()), ..Default::default() })].into());
+        world.run_system_once(sync_phase2c_world).unwrap();
+        {
+            let mut script = world.resource_mut::<crate::script::ScriptState>();
+            let rt = script.rt.as_mut().unwrap();
+            assert_eq!(rt.game.data.perk(first).unwrap().icon.as_deref(), Some("own.dds"));
+            assert_eq!(rt.game.data.perk(second).unwrap().icon, None);
         }
         bridge.apply_actions(&[Phase2cAction::Scope(ScopeEvent::OwnerRetired {
             owner,
