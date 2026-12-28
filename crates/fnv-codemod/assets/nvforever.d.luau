@@ -646,7 +646,8 @@ declare input: {
     -- (see hud_overlay.hide_crosshair) and "sights" keeps a gun from being aimed: no sights,
     -- scope or aim zoom while aim is held.
     -- "stance" holds the player standing, "turn" keeps the third-person body turned as it is while
-    -- the camera turns alone, "ride" holds the ridden bike (no gas, steering or lean, handbrake on),
+    -- the camera turns alone, "look" keeps the view still while look axes and pad_axis go on,
+    -- "ride" holds the ridden bike (no gas, steering or lean, handbrake on),
     -- "first-person-arms" draws the first-person arms and gun at a camera of the mod's that stands
     -- for the player's eye (a position and hide-head) while a gun is drawn,
     -- and "pause" keeps Esc (and a controller's Start) from the pause menu for a mod's own open

@@ -1231,6 +1231,7 @@ type LookHolds<'w> = (
     Option<Res<'w, crate::codemod_p3f::Phase3fBridge>>,
     Option<Res<'w, crate::codemod_p3g::Phase3gBridge>>,
     Option<Res<'w, crate::loading::Loading>>,
+    Option<Res<'w, crate::codemod_p2b::ControlConsumeState>>,
 );
 /// The seat, landings, code-mod movement hooks and code-mod root motion (Code Mods 0.4).
 type StepHooks<'w> = (
@@ -1463,7 +1464,7 @@ pub(crate) fn mouse_look(
     mut player: ResMut<Player>,
     mut seat: ResMut<crate::furniture::PlayerSeat>,
     driven: Option<Res<ViewDriven>>,
-    (free_cam, photo, live_tool, phase3f, phase3g, screen): LookHolds<'_>,
+    (free_cam, photo, live_tool, phase3f, phase3g, screen, consumed): LookHolds<'_>,
     kill_cam: Option<Res<crate::kill_cam::KillCam>>,
     assist: Option<Res<crate::aim_assist::AimAssistState>>,
     (talk, switches, mut mouse_guard, gyro, platform, touch_switch, controller_aim, ads): LookContext<'_, '_>,
@@ -1486,7 +1487,7 @@ pub(crate) fn mouse_look(
     // Discard the Smooth Camera remainder when a script locks looking: nothing should
     // turn the player after the lock is released. The frame's input still reaches the
     // scripts' GetCameraMovement below, the view staying where it is (#8451).
-    let held = locks.looking;
+    let held = locks.looking || consumed.is_some_and(|c| c.holds_look());
     if held {
         *smooth = Vec2::ZERO;
     }
@@ -3151,6 +3152,22 @@ mod tests {
         world.resource_mut::<Bindings>().mouse_sensitivity = 0.01;
         world.resource_mut::<AccumulatedMouseMotion>().delta = Vec2::new(10.0, 5.0);
         app
+    }
+
+    #[test]
+    fn padcheck_look_holds_the_view_but_still_reports_motion() {
+        use crate::codemod_p2b::ControlConsumeState;
+        let mut app = consumable_look_app(false);
+        let mut held = ControlConsumeState::default();
+        assert!(held.consume_control("wheel", "look"));
+        app.init_resource::<LookTurn>().insert_resource(held);
+        app.update();
+        let player = app.world().resource::<Player>();
+        assert_eq!((player.heading, player.pitch), (1.0, 0.0));
+        assert!(near_turn(told_turn(&app), [0.1, 0.05]));
+        app.world_mut().resource_mut::<ControlConsumeState>().clear_frame();
+        app.update();
+        assert!((app.world().resource::<Player>().heading - 1.1).abs() < 1e-6);
     }
 
     #[test]

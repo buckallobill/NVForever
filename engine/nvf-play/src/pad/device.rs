@@ -208,6 +208,21 @@ pub struct SwitchingInput {
 impl SwitchingInput {
     pub(crate) fn physical_key_pressed(&self, key: KeyCode) -> bool { self.physical_keys.pressed(key) }
 
+    pub(crate) fn has_switch_press(&self) -> bool {
+        !self.keys.is_empty() || !self.mouse.is_empty() || !self.buttons.is_empty() || self.analog.values().any(|axes| axes[0])
+    }
+
+    pub(crate) fn switched_with(&self, key: Option<KeyCode>, mouse: Option<MouseButton>, pad: Option<super::PadInput>) -> bool {
+        key.is_some_and(|k| self.keys.contains(&k))
+            || mouse.is_some_and(|m| self.mouse.contains(&m))
+            || match pad {
+                Some(super::PadInput::Button(b)) => self.buttons.values().any(|buttons| buttons.contains(&b)),
+                // The action view zeroes the entire switching stick this frame.
+                Some(super::PadInput::Stick(_)) => self.analog.values().any(|axes| axes[0]),
+                None => false,
+            }
+    }
+
     /// Hardware/aids only; translated controller menu keys never enter detection
     /// [design, #2200; crate::test_aid::real_presses, super::menu_keys].
     pub(crate) fn keyboard_input(&mut self, key: KeyCode, pressed: bool) {

@@ -3238,7 +3238,7 @@ fn apply_phase3f_ops_system(
 fn ui_menus_mouse_input_system(
     mut state: ResMut<CodemodUiMenusState>,
     (bridge, photo): (Option<Res<Phase3fBridge>>, Option<Res<nvf_play::photo_mode::PhotoMode>>),
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    (mouse_buttons, filtered): (Res<ButtonInput<MouseButton>>, nvf_play::pad::ActionButtons<MouseButton>),
     mut mouse_motion: MessageReader<MouseMotion>,
     mut wheel_events: MessageReader<MouseWheel>,
     windows: Query<&Window, With<PrimaryWindow>>,
@@ -3256,6 +3256,14 @@ fn ui_menus_mouse_input_system(
     // Photo mode hides the panels and has the mouse. A drag ends where it is: its release would
     // go unseen, and a later click would drop the item.
     if photo.is_some_and(|p| p.on) {
+        mouse_motion.clear();
+        wheel_events.clear();
+        state.end_drags();
+        return;
+    }
+    // Ignore the pointer-state transition from a click that merely selects the mouse.
+    if mouse_buttons.just_pressed(MouseButton::Left) && !filtered.just_pressed(MouseButton::Left)
+    {
         mouse_motion.clear();
         wheel_events.clear();
         state.end_drags();
@@ -3639,9 +3647,9 @@ fn ui_menus_mouse_input_system(
 fn ui_menus_keyboard_gamepad_system(
     mut state: ResMut<CodemodUiMenusState>,
     bridge: Option<Res<Phase3fBridge>>,
-    keys: Res<ButtonInput<KeyCode>>,
+    (keys, switching): (nvf_play::pad::ActionButtons<KeyCode>, Option<Res<nvf_play::pad::SwitchingInput>>),
     mut key_events: MessageReader<KeyboardInput>,
-    gamepads: Query<&Gamepad>,
+    gamepads: nvf_play::pad::ActionPads,
     photo: Option<Res<nvf_play::photo_mode::PhotoMode>>,
     bindings: Option<Res<nvf_play::bindings::Bindings>>,
 ) {
@@ -3674,14 +3682,16 @@ fn ui_menus_keyboard_gamepad_system(
         }
     }
 
-    let pad_south = gamepads.iter().any(|g| g.just_pressed(GamepadButton::South));
-    let pad_east = gamepads.iter().any(|g| g.just_pressed(GamepadButton::East));
-    let pad_up = gamepads.iter().any(|g| g.just_pressed(GamepadButton::DPadUp));
-    let pad_down = gamepads.iter().any(|g| g.just_pressed(GamepadButton::DPadDown));
-    let pad_left = gamepads.iter().any(|g| g.just_pressed(GamepadButton::DPadLeft));
-    let pad_right = gamepads.iter().any(|g| g.just_pressed(GamepadButton::DPadRight));
-    let pad_lb = gamepads.iter().any(|g| g.just_pressed(GamepadButton::LeftTrigger));
-    let pad_rb = gamepads.iter().any(|g| g.just_pressed(GamepadButton::RightTrigger));
+    let switching = switching.as_deref();
+    let pressed = |button| gamepads.iter().any(|g| g.just_pressed(button));
+    let pad_south = pressed(GamepadButton::South);
+    let pad_east = pressed(GamepadButton::East);
+    let pad_up = pressed(GamepadButton::DPadUp);
+    let pad_down = pressed(GamepadButton::DPadDown);
+    let pad_left = pressed(GamepadButton::DPadLeft);
+    let pad_right = pressed(GamepadButton::DPadRight);
+    let pad_lb = pressed(GamepadButton::LeftTrigger);
+    let pad_rb = pressed(GamepadButton::RightTrigger);
 
     // Escape or Gamepad East closes top visible modal panel.
     if keys.just_pressed(KeyCode::Escape) || pad_east {
@@ -3774,7 +3784,7 @@ fn ui_menus_keyboard_gamepad_system(
     }
 
     // Split-work normally returns focus to the list each frame [design].
-    if gamepads.iter().any(|g| g.just_pressed(GamepadButton::North))
+    if pressed(GamepadButton::North)
         && state.panels.get(&panel_key).is_some_and(|p| {
             p.spec.modal && PanelLayoutKind::from_spec(&p.spec) == PanelLayoutKind::SplitWork
                 && p.widgets.get("hex_input").is_some_and(|w| matches!(w.kind, UiWidgetKind::TextInput(_)))
@@ -3805,11 +3815,11 @@ fn ui_menus_keyboard_gamepad_system(
             return;
         }
         let pad_edits = pad_form && !state.pad_rests;
-        let pad_done = pad_edits && (pad_south || gamepads.iter().any(|g| g.just_pressed(GamepadButton::West)));
+        let pad_done = pad_edits && (pad_south || pressed(GamepadButton::West));
         let mut submitted = false;
         let mut changed_text: Option<String> = None;
         for ev in key_events.read() {
-            if ev.state != ButtonState::Pressed {
+            if ev.state != ButtonState::Pressed || switching.is_some_and(|s| !s.allows(ev)) {
                 continue;
             }
             if let Some(panel) = state.panels.get_mut(&(focus.owner.clone(), focus.token)) {
@@ -3927,7 +3937,7 @@ fn ui_menus_keyboard_gamepad_system(
         .is_some_and(|p| PanelLayoutKind::from_spec(&p.spec).is_specialized());
     if is_specialized_panel {
         // Only in a menu: beside a panel that stays up in play, X is the game's own button.
-        let pad_back = gamepads.iter().any(|g| g.just_pressed(GamepadButton::West))
+        let pad_back = pressed(GamepadButton::West)
             && state.panels.get(&panel_key).is_some_and(|p| p.spec.modal);
         if keys.just_pressed(KeyCode::Tab) || pad_back {
             if let Some(panel) = state.panels.get(&panel_key) {
@@ -4458,7 +4468,13 @@ fn sync_dialogue_v04_overlay(
     mut script: Option<ResMut<nvf_play::script::ScriptState>>,
     mut sim: Option<ResMut<nvf_play::sim::SimState>>,
 ) {
-    let Some(p4c) = p4c else { return };
+    let Some(p4c) = p4c else {
+        // A button may have closed a panel since the operation queue was drained.
+        if let Some(bridge) = p3f.as_deref() {
+            bridge.set_modal_open(ui_state.has_modal_open());
+        }
+        return;
+    };
 
     // 1. Forward any optional 0.3.1 voice lip-sync cues into Phase2cBridge.
     let cues = p4c.drain_voice_cues();
@@ -4694,6 +4710,33 @@ mod tests {
             for p in app.world().resource::<CodemodUiMenusState>().panels.values() {
                 assert_eq!(p.pad, pad && p.spec.modal);
             }
+        }
+    }
+
+    #[test]
+    fn padcheck_switching_a_does_not_submit_a_name() {
+        use bevy::input::gamepad::{RawGamepadButtonChangedEvent, RawGamepadEvent};
+        use nvf_play::bindings::{Bindings, InputDevice};
+        let mut state = CodemodUiMenusState::default();
+        state.focus_text_input_for_test();
+        for p in state.panels.values_mut() { p.spec.modal = true; }
+        let bridge = Phase3fBridge::new();
+        let mut app = App::new();
+        let mut bindings = Bindings::game_defaults();
+        bindings.device = InputDevice::KeyboardMouse;
+        bindings.automatic_input_switching = true;
+        app.add_plugins((MinimalPlugins, bevy::input::InputPlugin, nvf_play::pad::InputSwitchPlugin))
+            .insert_resource(bindings).insert_resource(bridge.clone()).insert_resource(state)
+            .add_systems(Update, ui_menus_keyboard_gamepad_system);
+        let pad = app.world_mut().spawn(Gamepad::default()).id();
+        app.update();
+        for (value, expected) in [(1.0, 0), (0.0, 0), (1.0, 1)] {
+            app.world_mut().write_message(RawGamepadEvent::Button(
+                RawGamepadButtonChangedEvent::new(pad, GamepadButton::South, value)));
+            app.update();
+            assert_eq!(app.world().resource::<Bindings>().device, InputDevice::Controller);
+            assert_eq!(bridge.drain_pending_events().iter()
+                .filter(|e| e.kind == UiMenuEventKind::TextSubmitted).count(), expected);
         }
     }
 

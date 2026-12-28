@@ -176,6 +176,10 @@ and the [Render FX design](../design/code-mods-0.3.md) for the budgets and
   `<= 4` global).
 - Modal panels automatically unlock the cursor and isolate gameplay movement,
   look, and controls until closed; interactions emit `events-v03::ui-menu`.
+  Actions made with `register-action` are up too while any mod's modal panel is
+  open, and a button held as it closes counts from its next press: a key that
+  opened a panel does not close it, Escape, the controller's B and the panel's
+  own buttons do.
 
 ### 7. Live mod DevTools & hot-reload (`dev-tools`)
 - Start NVForever with `--codemod-dev` (or `NVF_CODEMOD_DEV=1`) to enable the

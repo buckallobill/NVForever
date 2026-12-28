@@ -510,6 +510,16 @@ impl DynamicInputRegistry {
         &mut self,
         allowed: bool,
         axes: AxisSnapshot,
+        sample_bind: impl FnMut(DynamicBind) -> bool,
+    ) {
+        self.snapshot_filtered(allowed, axes, None, sample_bind);
+    }
+
+    fn snapshot_filtered(
+        &mut self,
+        allowed: bool,
+        axes: AxisSnapshot,
+        switching: Option<&crate::pad::SwitchingInput>,
         mut sample_bind: impl FnMut(DynamicBind) -> bool,
     ) {
         self.events.clear();
@@ -531,6 +541,14 @@ impl DynamicInputRegistry {
             // closed the menu) is no press. Losing the controls (a menu, photo mode in co-op, the
             // window's focus) is no letting go either: up, with the event alone.
             action.waits_up = down && (action.waits_up || back && !action.pressed);
+            // A filtered pad button becomes visible next frame, while keys and
+            // mouse are already down here. Neither edge belongs to this action.
+            if let Some(s) = switching {
+                let b = action.active_bind;
+                if !action.pressed && s.switched_with(b.key, b.mouse, b.pad) {
+                    action.waits_up = true;
+                }
+            }
             let now_pressed = down && !action.waits_up;
             action.just_pressed = now_pressed && (!action.pressed || action.active_bind.wheel != 0);
             let up = !now_pressed && action.pressed;
@@ -581,8 +599,8 @@ fn snapshot_dynamic_input(
     mut registry: ResMut<DynamicInputRegistry>,
     state: Res<State<PlayState>>,
     control_input: ControlInput,
-    keys: Res<ButtonInput<KeyCode>>,
-    mouse: Res<ButtonInput<MouseButton>>,
+    (keys, mouse): (Res<ButtonInput<KeyCode>>, Res<ButtonInput<MouseButton>>),
+    (switching, panel): (Option<Res<crate::pad::SwitchingInput>>, Option<Res<crate::codemod_p3f::Phase3fBridge>>),
     pads: ActionPads,
     motion: Res<AccumulatedMouseMotion>,
     intent: Res<MoveIntent>,
@@ -623,7 +641,9 @@ fn snapshot_dynamic_input(
         }
         return registry.hold();
     }
-    let allowed = *state.get() == PlayState::Playing && !control_input.suppressed();
+    let modal = panel.is_some_and(|p| p.has_modal_open());
+    let allowed = !modal && *state.get() == PlayState::Playing && !control_input.suppressed();
+    let switching = switching.as_deref().filter(|s| s.has_switch_press());
     let (look_x, look_y) = if bindings.device == InputDevice::Controller {
         let right = crate::pad::stick(&pads, false);
         (right.x, if bindings.invert_y { -right.y } else { right.y })
@@ -671,14 +691,24 @@ fn snapshot_dynamic_input(
             pad: activate_pad,
             wheel: 0,
         });
-        registry.snapshot_with(allowed, axes, |mut bind| {
+        registry.snapshot_filtered(allowed, axes, switching, |mut bind| {
             if bind.key == activate.key { bind.key = None; }
             if bind.mouse == activate.mouse { bind.mouse = None; }
             if bind.pad == activate_pad { bind.pad = None; }
             sample(bind)
         });
     } else {
-        registry.snapshot_with(allowed, axes, sample);
+        registry.snapshot_filtered(allowed, axes, switching, sample);
+    }
+    // Latch only buttons already down in the modal. Keep a fresh press on
+    // the first frame back, and never turn a wheel pulse into a hold.
+    if modal {
+        for action in registry.actions.values_mut() {
+            let b = action.active_bind;
+            if !action.pressed && b.wheel == 0 && sample(b) {
+                action.waits_up = true;
+            }
+        }
     }
     let samples = match raw_pad {
         Some(mut r) => raw_sticks.read(r.read()),
@@ -2530,6 +2560,8 @@ pub struct ControlConsumeState {
     stance: Vec<String>,
     /// The mods holding the player's body this frame while the camera turns ([`Self::holds_turn`]).
     turn: Vec<String>,
+    // Freeze world look without losing the raw mod axes used by a HUD picker.
+    look: Vec<String>,
     /// The mods holding the bike the player rides this frame ([`Self::holds_ride`]).
     ride: Vec<String>,
     /// The mods holding the player's shot this frame ([`Self::holds_gunfire`]).
@@ -2571,7 +2603,7 @@ pub const PAUSE_PRESS_WINDOW_SECS: f64 = 3.0;
 
 impl ControlConsumeState {
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.stance.is_empty() && self.turn.is_empty() && self.ride.is_empty() && self.gunfire.is_empty() && self.crosshair.is_empty() && self.prompt.is_empty() && self.prompts.is_empty() && self.sights.is_empty() && self.arms.is_empty() && self.pause.asked.is_empty() && self.pause.held.is_empty() && !self.wheel.contains(&true)
+        self.entries.is_empty() && self.stance.is_empty() && self.turn.is_empty() && self.look.is_empty() && self.ride.is_empty() && self.gunfire.is_empty() && self.crosshair.is_empty() && self.prompt.is_empty() && self.prompts.is_empty() && self.sights.is_empty() && self.arms.is_empty() && self.pause.asked.is_empty() && self.pause.held.is_empty() && !self.wheel.contains(&true)
     }
 
     pub fn wheel_consumed(&self, delta: f32) -> bool {
@@ -2604,6 +2636,8 @@ impl ControlConsumeState {
             Some(&mut self.stance)
         } else if name.eq_ignore_ascii_case("turn") {
             Some(&mut self.turn)
+        } else if name.eq_ignore_ascii_case("look") {
+            Some(&mut self.look)
         } else if name.eq_ignore_ascii_case("ride") {
             Some(&mut self.ride)
         } else if name.eq_ignore_ascii_case("gunfire") {
@@ -2675,6 +2709,10 @@ impl ControlConsumeState {
         !self.turn.is_empty()
     }
 
+    pub(crate) fn holds_look(&self) -> bool {
+        !self.look.is_empty()
+    }
+
     /// A mod holds the bike the player rides (`ride`): no gas, steering or lean, and the
     /// handbrake is on (`crate::codemod_ride`).
     pub fn holds_ride(&self) -> bool {
@@ -2731,6 +2769,7 @@ impl ControlConsumeState {
         self.entries.clear();
         self.stance.clear();
         self.turn.clear();
+        self.look.clear();
         self.ride.clear();
         self.gunfire.clear();
         self.crosshair.clear();
@@ -2752,7 +2791,7 @@ impl ControlConsumeState {
     pub fn retire_owner(&mut self, owner: &str) -> usize {
         let before = self.entries.len();
         self.entries.retain(|(o, _)| o != owner);
-        for holders in [&mut self.stance, &mut self.turn, &mut self.ride, &mut self.gunfire, &mut self.crosshair, &mut self.prompt, &mut self.sights, &mut self.arms] {
+        for holders in [&mut self.stance, &mut self.turn, &mut self.look, &mut self.ride, &mut self.gunfire, &mut self.crosshair, &mut self.prompt, &mut self.sights, &mut self.arms] {
             holders.retain(|o| o != owner);
         }
         self.prompts.retain(|(_, key), _| key != owner);
@@ -6762,6 +6801,84 @@ mod tests {
             .register_action("moto-test", "car.enter_kb", DynamicBind::key(KeyCode::KeyE), &vanilla)
             .expect("register car.enter_kb");
         app
+    }
+
+    #[test]
+    fn padcheck_look_expires_and_retires_per_owner() {
+        let mut c = ControlConsumeState::default();
+        assert!(c.consume_control("wheel", "look") && !c.is_empty());
+        assert!(c.holds_look() && !c.holds_turn());
+        c.consume_control("other", "look");
+        c.retire_owner("wheel");
+        assert!(c.holds_look());
+        c.retire_owner("other");
+        assert!(c.is_empty());
+        c.consume_control("wheel", "look");
+        c.clear_frame();
+        assert!(!c.holds_look());
+    }
+
+    #[test]
+    fn padcheck_panel_does_not_board_on_close_or_repeat() {
+        let mut app = car_input_app(true);
+        let panel = crate::codemod_p3f::Phase3fBridge::new();
+        panel.set_modal_open(true);
+        app.insert_resource(panel.clone());
+        let press = |app: &mut App, down| {
+            {
+                let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+                keys.clear();
+                if down { keys.press(KeyCode::KeyE); } else { keys.release(KeyCode::KeyE); }
+            }
+            app.update();
+            app.world().resource::<DynamicInputRegistry>().just_pressed("moto-test", "car.enter_kb")
+        };
+        assert!(!press(&mut app, true));
+        panel.set_modal_open(false);
+        assert!(!press(&mut app, true));
+        assert!(!press(&mut app, false));
+        assert!(press(&mut app, true));
+        panel.set_modal_open(true);
+        assert!(!press(&mut app, false));
+        panel.set_modal_open(false);
+        assert!(press(&mut app, true), "a fresh press immediately after close");
+    }
+
+    #[test]
+    fn padcheck_switch_press_cannot_become_a_mod_tap() {
+        use crate::pad::device::tests::{playing_app, control_button};
+        use InputDevice::{KeyboardMouse, Controller};
+        for (from, to, control, bind) in [
+            (Controller, KeyboardMouse, Control::Activate, DynamicBind::key(KeyCode::KeyE)),
+            (Controller, KeyboardMouse, Control::Use, DynamicBind::mouse(MouseButton::Left)),
+            (KeyboardMouse, Controller, Control::Activate, DynamicBind::pad(PadInput::Button(GamepadButton::South))),
+        ] {
+            let (mut app, pad) = playing_app(from);
+            let b = Bindings::game_defaults();
+            let mut registry = DynamicInputRegistry::new();
+            registry.register_action("sample", "use", bind, &b).unwrap();
+            registry.register_action("unrelated", "use", bind, &b).unwrap();
+            app.insert_resource(registry).init_resource::<MoveIntent>()
+                .add_message::<WindowFocused>().add_systems(Update, snapshot_dynamic_input);
+            let sample = |app: &mut App| {
+                app.update();
+                let reg = app.world().resource::<DynamicInputRegistry>();
+                (reg.is_pressed("sample", "use"), reg.just_pressed("sample", "use"), reg.just_released("sample", "use"))
+            };
+            control_button(&mut app, pad, to, control, true);
+            assert_eq!(sample(&mut app), (false, false, false));
+            assert_eq!(app.world().resource::<Bindings>().device, to);
+            let other = |app: &App| app.world().resource::<DynamicInputRegistry>().just_pressed("unrelated", "use");
+            assert!(!other(&app));
+            assert_eq!(sample(&mut app), (false, false, false));
+            assert!(!other(&app));
+            control_button(&mut app, pad, to, control, false);
+            assert_eq!(sample(&mut app), (false, false, false));
+            control_button(&mut app, pad, to, control, true);
+            assert_eq!(sample(&mut app), (true, true, false));
+            control_button(&mut app, pad, to, control, false);
+            assert_eq!(sample(&mut app), (false, false, true));
+        }
     }
 
     #[test]

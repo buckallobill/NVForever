@@ -5166,8 +5166,8 @@ fn search_keys(events: &[KeyboardInput], modifiers: bool) -> Vec<SearchKey> {
 pub(crate) struct CaptureText;
 
 /// Text boxes that take the keyboard: a form, the live tool, the character creator, the co-op chat line,
-/// a code mod's box.
-type TypingOver<'w> = (Option<Res<'w, FormOver>>, Option<Res<'w, crate::live_tool::LiveTool>>, Option<Res<'w, crate::creator::CreatorMenu>>, Option<Res<'w, crate::coop_chat::ChatLine>>, Option<Res<'w, crate::bindings::ModTextFocus>>);
+/// a code mod's box or a mod's modal panel.
+type TypingOver<'w> = (Option<Res<'w, FormOver>>, Option<Res<'w, crate::live_tool::LiveTool>>, Option<Res<'w, crate::creator::CreatorMenu>>, Option<Res<'w, crate::coop_chat::ChatLine>>, Option<Res<'w, crate::bindings::ModTextFocus>>, Option<Res<'w, crate::codemod_p3f::Phase3fBridge>>);
 
 /// Every frame, open or not, so nothing typed before the search opened comes in later:
 /// the keyboard's messages read, the search's keys kept for the pause menu while the
@@ -5180,7 +5180,7 @@ fn collect_search_keys(
     paused: Option<Res<Paused>>,
     page: Option<Res<Page>>,
     view: Option<Res<PauseView>>,
-    (form, live_tool, creator, chat, mod_box): TypingOver,
+    (form, live_tool, creator, chat, mod_box, panels): TypingOver,
     mut out: ResMut<SearchKeys>,
     mut capture: ResMut<crate::bindings::KeyboardCapture>,
 ) {
@@ -5197,7 +5197,9 @@ fn collect_search_keys(
     // A live tool's text field (nvforever's visual preset editor) or the character creator's
     // preset name box holds the keys too. So does the co-op chat line (`crate::coop_chat`).
     let typing = live_tool.is_some_and(|t| t.typing()) || creator.is_some_and(|c| c.is_typing()) || chat.is_some_and(|c| c.open) || mod_box.is_some_and(|m| m.0);
-    capture.set_if_neq(crate::bindings::KeyboardCapture(open || form.is_some_and(|f| f.0) || typing));
+    // Modal lists and buttons also own Activate, hotkeys and VATS.
+    let modal = panels.is_some_and(|p| p.has_modal_open());
+    capture.set_if_neq(crate::bindings::KeyboardCapture(open || form.is_some_and(|f| f.0) || typing || modal));
 }
 
 /// A key the pause menu aid presses: its code, what it types and its text.
@@ -9013,6 +9015,26 @@ mod tests {
         let mut schedule = Schedule::default();
         schedule.add_systems((choose, show_status, draw).chain());
         schedule.initialize(&mut world).expect("the schedule builds");
+    }
+
+    #[test]
+    fn padcheck_only_an_open_mod_modal_captures_gameplay_without_text() {
+        use crate::bindings::KeyboardCapture;
+        let mut app = App::new();
+        app.add_message::<KeyboardInput>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<SearchKeys>()
+            .init_resource::<KeyboardCapture>()
+            .add_systems(Update, collect_search_keys);
+        app.update();
+        assert!(!app.world().resource::<KeyboardCapture>().0);
+        for open in [false, true, false] {
+            let panel = crate::codemod_p3f::Phase3fBridge::new();
+            panel.set_modal_open(open);
+            app.insert_resource(panel);
+            app.update();
+            assert_eq!(app.world().resource::<KeyboardCapture>().0, open);
+        }
     }
 
     /// The search's keys and the aid's input build into schedules too.
