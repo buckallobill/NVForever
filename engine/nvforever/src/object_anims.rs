@@ -406,6 +406,11 @@ pub fn drive(
         }
         let Some((r, asked)) = st.waiting.remove(&rig.form_id) else {
             let Some((group, name)) = game.anims.asked(on) else { continue };
+            // Local use may have started since the off-screen snapshot.
+            if !snapshot && game.coop_guest && game.guest_own_refs.contains_key(&on) && !requests.iter().any(|r| r.on == on) {
+                game.anims.reshow.push(on);
+                continue;
+            }
             let Some(i) = rig.find(name) else {
                 // A group its model lacks (an older save's): not what it shows (#2420).
                 let name = name.to_string();
