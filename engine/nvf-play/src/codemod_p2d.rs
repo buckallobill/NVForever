@@ -417,6 +417,12 @@ impl LiveVehicle {
         }
     }
 
+    fn local_driver(&self) -> bool {
+        self.spec.seats.iter().zip(&self.seats).any(|(seat, actor)| {
+            seat.role == fnv_codemod::phase2d::SeatRole::Driver && *actor == Some(PLAYER_REF)
+        })
+    }
+
     fn driving_controls(&self) -> VehicleControls {
         let controls = self.remote_controls.unwrap_or(self.controls);
         if self.spec.drive_kind != DriveKind::Wheeled {
@@ -711,6 +717,7 @@ struct Phase2dState {
     coop_guest_mode: bool,
     guest_seat_requests: Vec<GuestSeatRequest>,
     guest_driver_controls: Option<(HandleToken, VehicleControls)>,
+    driver_menu: bool,
     /// Co-op guest: where a travel of their own put the player ([`Phase2dBridge::take_guest_travel`]).
     guest_travel: Option<[f32; 3]>,
     /// The owner that defined each mod's vehicles, for the guest's co-op proxies.
@@ -741,6 +748,23 @@ fn reference_owner(who: crate::vehicle_custom::VehicleOwner) -> (Option<FormId>,
 }
 
 impl Phase2dState {
+    // Physics consumes the last command before the next movement callback.
+    // Release it here even if the mod sends nothing. A guest must also
+    // replace its unsent sample and keep sending neutral while in the menu.
+    fn set_driver_menu(&mut self, active: bool) {
+        self.driver_menu = active;
+        if active {
+            self.guest_driver_controls = None;
+            for v in self.vehicles.values_mut().filter(|v| v.local_driver()) {
+                if self.coop_guest_mode {
+                    self.guest_driver_controls = Some((v.token, VehicleControls::default()));
+                } else if v.ai_drive.is_none() && v.remote_controls.is_none() {
+                    v.controls = VehicleControls::default();
+                }
+            }
+        }
+    }
+
     fn alloc_phys_id(&mut self) -> u32 {
         for _ in 0..MAX_PHYS_SLOTS {
             let id = VEHICLE_PHYS_ID_BASE + (self.next_phys_offset % MAX_PHYS_SLOTS);
@@ -1102,15 +1126,14 @@ impl Phase2dState {
                 self.spawn_vehicle(owner, token, vehicle_key, (pos, rot), None);
             }
             Phase2dCommand::SetControls { token, controls } => {
+                let Some(v) = self.vehicles.get_mut(&token).filter(|v| v.owner == owner) else { return };
                 if self.coop_guest_mode {
-                    if self.vehicles.get(&token).is_some_and(|v| v.owner == owner
-                        && v.spec.seats.iter().zip(&v.seats).any(|(seat, actor)|
-                            seat.role == fnv_codemod::phase2d::SeatRole::Driver && *actor == Some(PLAYER_REF))) {
-                        self.guest_driver_controls = Some((token, controls));
+                    if v.local_driver() {
+                        let sample = if self.driver_menu { VehicleControls::default() } else { controls };
+                        self.guest_driver_controls = Some((token, sample));
                     }
-                    return;
-                }
-                if let Some(v) = self.vehicles.get_mut(&token).filter(|v| v.owner == owner) {
+                } else if !self.driver_menu || !v.local_driver() {
+                    // Eased pedals written after the input pass must not restart the vehicle.
                     v.controls = controls;
                     if v.ai_drive.is_some() {
                         v.ai_drive = None;
@@ -1936,6 +1959,7 @@ impl Phase2dBridge {
             st.guest_data.clear();
             st.guest_owners.clear();
             st.guest_seat_requests.clear();
+            st.driver_menu = false;
             st.guest_driver_controls = None;
             st.guest_travel = None;
             st.guest_trunk_requests.clear();
@@ -2338,11 +2362,7 @@ impl Phase2dBridge {
             }
         }
         if st.guest_driver_controls.is_some_and(|(t, _)| t == token)
-            && st.vehicles.get(&token).is_none_or(|v| {
-                v.spec.seats.iter().zip(&v.seats).all(|(seat, actor)| {
-                    seat.role != fnv_codemod::phase2d::SeatRole::Driver || *actor != Some(PLAYER_REF)
-                })
-            })
+            && st.vehicles.get(&token).is_none_or(|v| !v.local_driver())
         {
             st.guest_driver_controls = None;
         }
@@ -2833,6 +2853,8 @@ impl Phase2dBridge {
 
     pub fn restore_from_save(&self, section: Option<CodemodVehiclesSection>) {
         let mut st = self.lock();
+        st.driver_menu = false;
+        st.guest_driver_controls = None;
         st.attachments.reset();
         st.rig_collision = Default::default();
         st.local_rig_collision = Default::default();
@@ -3694,10 +3716,16 @@ pub(crate) fn pre_physics_vehicles(
     phys: Option<ResMut<crate::phys::PhysState>>,
     mut seat: ResMut<crate::furniture::PlayerSeat>,
     mut player: ResMut<crate::player::Player>,
+    state: Option<Res<State<crate::PlayState>>>,
+    hold: Option<Res<crate::coop_hold::CoopHold>>,
 ) {
     let Some(bridge) = bridge else { return };
-    let Some(mut phys) = phys else { return };
     let mut st = bridge.lock();
+    let hold = hold.as_deref().copied().unwrap_or_default();
+    st.set_driver_menu(state.is_some_and(|s| {
+        *s.get() != crate::PlayState::Playing && crate::coop_hold::world_goes_on(*s.get(), hold)
+    }));
+    let Some(mut phys) = phys else { return };
 
     let resolve_actor = |raw: u32| -> u32 {
         if raw == PLAYER_REF {
@@ -3946,6 +3974,7 @@ pub(crate) fn pre_physics_vehicles(
     }
 
     // 3. Process pending mounts (refuse overwriting an already-occupied seat).
+    let driver_menu = st.driver_menu && !guest;
     let pending_mounts = std::mem::take(&mut st.pending_mount);
     for (owner, tok, seat_idx, raw_actor) in pending_mounts {
         let actor = resolve_actor(raw_actor);
@@ -3971,6 +4000,12 @@ pub(crate) fn pre_physics_vehicles(
             if let Some(slot) = v.seats.get_mut(seat_idx as usize) {
                 *slot = Some(actor);
                 if actor == PLAYER_REF {
+                    // Boarding can finish after the normal control pass above, in
+                    // the same frame the menu opens. Replace both stored samples.
+                    if driver_menu && v.local_driver() && v.ai_drive.is_none() && v.remote_controls.is_none() {
+                        v.controls = VehicleControls::default();
+                        phys.world.set_vehicle_controls(v.phys_id, PhysVehicleControls::default());
+                    }
                     let seat_local = v
                         .spec
                         .seats
@@ -4104,12 +4139,13 @@ pub(crate) fn post_physics_vehicles(
     mut script: Option<ResMut<crate::script::ScriptState>>,
     mut open_container: MessageWriter<crate::OpenContainer>,
     mut active_menu: Option<ResMut<crate::menu::ActiveMenu>>,
-    state: Res<State<crate::PlayState>>,
+    (state, hold): (Res<State<crate::PlayState>>, Option<Res<crate::coop_hold::CoopHold>>),
     mut next_state: ResMut<NextState<crate::PlayState>>,
     mut car_log_timer: Local<f32>,
     place: crate::script::ScriptPlace,
 ) {
     let Some(bridge) = bridge else { return };
+    let running = crate::coop_hold::world_goes_on(*state.get(), hold.as_deref().copied().unwrap_or_default());
     let mut impacts_to_dispatch: Vec<EventV02> = Vec::new();
     let mut seated_player_tick: Option<([f32; 3], [f32; 3], bool)> = None;
     let mut car_log_sample: Option<CarLogSample> = None;
@@ -4178,7 +4214,7 @@ pub(crate) fn post_physics_vehicles(
                 use crate::codemod_p2b::{Phase2bEvent, Phase2bHook};
                 let tick = a.post_physics(phys, &mut npc_seat_updates, doors);
                 if let (Some((feet, velocity, grounded)), Some(hooks)) = (
-                    tick, hooks.as_mut().filter(|q| *state.get() == crate::PlayState::Playing
+                    tick, hooks.as_mut().filter(|q| running
                         && q.wants(Phase2bHook::MovementTick)),
                 ) {
                     let now = phys.world.steps();
@@ -4476,16 +4512,16 @@ pub(crate) fn post_physics_vehicles(
         }
     }
 
-    // 5. Dispatch vehicle-impact events and seated player movement-tick (only while Playing!).
-    let playing = *state.get() == crate::PlayState::Playing;
+    // A running world still owes seated controllers their steps, just as on foot.
+    // The input snapshot is neutral in Menu and Dialogue.
     let dt = time.delta_secs().clamp(0.0, 0.25);
-    if !impacts_to_dispatch.is_empty() || (playing && seated_player_tick.is_some()) {
+    if !impacts_to_dispatch.is_empty() || (running && seated_player_tick.is_some()) {
         if let (Some(rt), Some(sim)) = (
             script.as_deref_mut().and_then(|s| s.rt.as_mut()),
             sim.as_deref_mut(),
         ) {
             let mut events = impacts_to_dispatch;
-            if playing {
+            if running {
                 if let Some((feet, velocity, grounded)) = seated_player_tick {
                     if let Some(hooks) = hooks.as_mut() {
                         hooks.answer_directly();

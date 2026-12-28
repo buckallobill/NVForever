@@ -2833,6 +2833,18 @@ fn enabled(ride: Res<RideToggle>) -> bool {
     ride.enabled
 }
 
+// FixedUpdate can run before the next input pass, or not at all before
+// the guest sends another sample. Clear both local caches in either case.
+// A remote driver has their own controls, even with the host on the back.
+fn release_menu_controls(state: Res<State<PlayState>>, mut ride: ResMut<RideToggle>) {
+    if *state.get() != PlayState::Playing {
+        ride.guest_controls = default();
+        if let Some(m) = &mut ride.mounted {
+            m.controls = default();
+        }
+    }
+}
+
 pub struct CodemodRidePlugin;
 
 /// Where a bike takes the prompt and the press that gets the player on or off.
@@ -2850,11 +2862,12 @@ impl Plugin for CodemodRidePlugin {
                 RunFixedMainLoop,
                 draw_between_steps
                     .in_set(RunFixedMainLoopSystems::AfterFixedMainLoop)
-                    .run_if(in_state(PlayState::Playing)),
+                    .run_if(crate::coop_hold::world_steps),
             )
             .add_systems(
                 FixedUpdate,
                 (
+                    release_menu_controls,
                     restore_step_pose,
                     register_parked,
                     (step_parked, step_downed, knock_off.run_if(resource_exists::<PlayerControl>), drive, sync_chassis)
@@ -2864,12 +2877,14 @@ impl Plugin for CodemodRidePlugin {
                     keep_step_pose,
                 )
                     .chain()
-                    .run_if(in_state(PlayState::Playing)),
+                    .run_if(crate::coop_hold::world_steps),
             )
             .add_systems(
                 Update,
                 (
+                    release_menu_controls.in_set(PlaySet::Input),
                     read_controls
+                        .run_if(in_state(PlayState::Playing))
                         .in_set(PlaySet::Input)
                         .before(crate::player::read_input),
                     sync_seat
@@ -2880,13 +2895,14 @@ impl Plugin for CodemodRidePlugin {
                     animate_stand.after(PlaySet::Physics),
                     activate
                         .pipe(consume_activate)
+                        .run_if(in_state(PlayState::Playing))
                         .in_set(PlaySet::Activation)
                         .in_set(RideActivate)
                         .after(crate::activate::find_target)
                         .before(crate::quick_loot::follow),
                 )
                     .run_if(enabled)
-                    .run_if(in_state(PlayState::Playing)),
+                    .run_if(crate::coop_hold::world_steps),
             );
     }
 }
@@ -10233,6 +10249,42 @@ mod tests {
     }
 
     #[test]
+    fn ride_menu_host_does_not_park_a_guest_bike() {
+        let (mut app, root) = owner_drive_scene();
+        let w = app.world_mut();
+        settle_owner_bike(w);
+        let mut ride = w.resource_mut::<RideToggle>();
+        assert!(ride.reserve_driver(root, 42));
+        ride.drive_remote(root, 0.8, 0.2, 0.0, false);
+        ride.shift_remote(root, -0.5);
+        w.insert_resource(State::new(PlayState::Menu));
+        w.insert_resource(crate::coop_hold::CoopHold::of(&[true], true));
+        w.run_schedule(FixedUpdate);
+        assert_eq!(w.resource::<RideToggle>().remote_bikes[&root].age, 0.0);
+        w.insert_resource(crate::coop_hold::CoopHold::of(&[false], true));
+        w.run_schedule(FixedUpdate);
+        let bike = &w.resource::<RideToggle>().remote_bikes[&root];
+        assert!(bike.age > 0.0);
+        assert_eq!((bike.controls.gas, bike.controls.steer, bike.weight), (0.8, 0.2, -0.5));
+    }
+
+    #[test]
+    fn ride_menu_guest_sends_neutral_even_without_a_fixed_step() {
+        let (mut app, root) = aimed_owner_bike();
+        let w = app.world_mut();
+        let mut ride = w.resource_mut::<RideToggle>();
+        ride.coop_guest = true;
+        ride.set_local_pillion(Some(root), None);
+        ride.guest_controls = RideControls { gas: 1.0, brake: 0.2, steer: 0.6, weight_shift: -1.0, handbrake: true };
+        w.insert_resource(State::new(PlayState::Dialogue));
+        w.insert_resource(crate::coop_hold::CoopHold::of(&[false], true));
+        w.run_schedule(Update);
+        let ride = w.resource::<RideToggle>();
+        assert_eq!(ride.bike_input(), (0.0, 0.0, 0.0, false));
+        assert_eq!(ride.rider_weight(), 0.0);
+    }
+
+    #[test]
     fn owner_drive_parked_drop() {
         let (mut app, root) = owner_drive_scene();
         let w = app.world_mut();
@@ -16023,6 +16075,22 @@ mod tests {
         w.resource_mut::<Time<Fixed>>()
             .advance_by(std::time::Duration::from_secs_f32(1. / 60.));
         w.run_schedule(FixedUpdate);
+    }
+
+    #[test]
+    fn ride_menu_local_bike_releases_before_the_first_live_step() {
+        let (mut app, _) = air_test_scene();
+        let w = app.world_mut();
+        w.insert_resource(State::new(PlayState::Menu));
+        // No other players. A solo menu neither steps nor erases the held sample.
+        step_air_scene(w, RideControls { gas: 0.5, ..default() });
+        assert_eq!(w.resource::<RideToggle>().mounted.as_ref().unwrap().controls.gas, 0.5);
+        w.insert_resource(crate::coop_hold::CoopHold::of(&[false], true));
+        step_air_scene(w, RideControls { gas: 1.0, steer: -1.0, weight_shift: 1.0, ..default() });
+        assert_eq!(w.resource::<RideToggle>().mounted.as_ref().unwrap().controls, RideControls::default());
+        w.insert_resource(State::new(PlayState::Playing));
+        step_air_scene(w, RideControls { gas: 0.75, ..default() });
+        assert_eq!(w.resource::<RideToggle>().mounted.as_ref().unwrap().controls.gas, 0.75);
     }
 
     #[test]

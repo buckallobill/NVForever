@@ -69,6 +69,44 @@ fn sample(world: &mut World, b: &Phase2dBridge, own: &OwnerScope, pos: [f32; 3],
 }
 
 #[test]
+fn ride_menu_attached_rider_gets_only_live_world_steps() {
+    use crate::codemod_p2b::{
+        DynamicInputRegistry, Phase2bBridge, Phase2bEvent, Phase2bEventQueue,
+        Phase2bHook, sync_phase2b_inputs_and_events,
+    };
+    use crate::{PlayState, coop_hold::CoopHold};
+    let (mut world, b, own) = setup();
+    world.init_resource::<NextState<PlayState>>();
+    world.init_resource::<Messages<crate::OpenContainer>>();
+    world.init_resource::<Phase2bBridge>();
+    world.init_resource::<DynamicInputRegistry>();
+    world.init_resource::<Phase2bEventQueue>();
+    world.resource_mut::<Phase2bEventQueue>().subscribe("horse", Phase2bHook::MovementTick);
+    world.insert_resource(State::new(PlayState::Playing));
+    sample(&mut world, &b, &own, [0., 0., 2.], Quat::IDENTITY);
+    for (state, other_in_menu, steps, expected) in [
+        (PlayState::Menu, false, 2, 2),
+        (PlayState::Dialogue, false, 1, 1),
+        (PlayState::Menu, false, 0, 0),
+        (PlayState::Menu, true, 1, 0),
+        (PlayState::Loading, false, 1, 0),
+        (PlayState::Playing, true, 1, 1),
+    ] {
+        world.insert_resource(State::new(state));
+        world.insert_resource(CoopHold::of(&[other_in_menu], state != PlayState::Playing));
+        world.run_system_once(sync_phase2b_inputs_and_events).unwrap();
+        for _ in 0..steps {
+            world.resource_mut::<PhysState>().world.step();
+        }
+        world.run_system_once(post_physics_vehicles).unwrap();
+        let events = world.resource_mut::<Phase2bEventQueue>().drain();
+        assert_eq!(events.len(), expected, "{state:?}");
+        assert!(events.iter().all(|ev| matches!(ev,
+            Phase2bEvent::MovementTick { actor, .. } if *actor == FormId::PLAYER_REF)));
+    }
+}
+
+#[test]
 fn rotating_rig_locks_capsule_at_both_render_rates() {
     for hz in [30, 120] {
         let (mut world, b, own) = setup();

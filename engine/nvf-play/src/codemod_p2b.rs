@@ -643,6 +643,11 @@ fn snapshot_dynamic_input(
     }
     let modal = panel.is_some_and(|p| p.has_modal_open());
     let allowed = !modal && *state.get() == PlayState::Playing && !control_input.suppressed();
+    // A peer resumed play under our still-open menu. The solo closing grace
+    // must not keep an old trigger down for the next 29 live snapshots.
+    if hold.world_runs() && matches!(*state.get(), PlayState::Menu | PlayState::Dialogue) {
+        registry.held = 0;
+    }
     let switching = switching.as_deref().filter(|s| s.has_switch_press());
     let (look_x, look_y) = if bindings.device == InputDevice::Controller {
         let right = crate::pad::stick(&pads, false);
@@ -4234,7 +4239,7 @@ pub struct Phase2bPlayRuntime {
     actions: BTreeMap<(OwnerScope, HandleToken), String>,
 }
 
-fn sync_phase2b_inputs_and_events(
+pub(crate) fn sync_phase2b_inputs_and_events(
     bridge: Res<Phase2bBridge>,
     mut input: ResMut<DynamicInputRegistry>,
     mut hooks: ResMut<Phase2bEventQueue>,
@@ -5244,6 +5249,34 @@ mod tests {
         frame(&mut reg, true, &[KeyCode::KeyG, KeyCode::KeyJ]);
         assert_eq!(state(&reg, "menu"), (true, true, false), "pressed anew");
         assert_eq!(state(&reg, "swing"), (true, true, false));
+    }
+
+    #[test]
+    fn ride_menu_peer_resuming_ends_the_button_hold_immediately() {
+        let mut app = App::new();
+        app.insert_resource(State::new(PlayState::Menu))
+            .insert_resource(crate::pause::Paused(true))
+            .insert_resource(crate::coop_hold::CoopHold::of(&[true], true))
+            .init_resource::<DynamicInputRegistry>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<AccumulatedMouseMotion>()
+            .init_resource::<MoveIntent>()
+            .init_resource::<Bindings>()
+            .init_resource::<ControlConsumeState>()
+            .add_message::<WindowFocused>()
+            .add_systems(Update, snapshot_dynamic_input);
+        let mut reg = app.world_mut().resource_mut::<DynamicInputRegistry>();
+        reg.register_action("m", "gas", DynamicBind::key(KeyCode::KeyG), &Bindings::game_defaults()).unwrap();
+        reg.snapshot_with(true, AxisSnapshot { move_y: 1.0, ..default() }, |_| true);
+        app.update();
+        assert!(app.world().resource::<DynamicInputRegistry>().is_pressed("m", "gas"));
+        app.insert_resource(crate::coop_hold::CoopHold::of(&[false], true));
+        app.update();
+        let reg = app.world().resource::<DynamicInputRegistry>();
+        assert_eq!(reg.axes(), AxisSnapshot::default());
+        assert!(!reg.is_pressed("m", "gas") && !reg.just_released("m", "gas"));
+        assert!(reg.peek_events().iter().any(|e| e.edge == InputEdge::Released));
     }
 
     /// The input system under photo mode and the pause menu: held alone; in co-op, where the

@@ -505,6 +505,106 @@ fn vehicle_world(b: &Phase2dBridge) -> World {
 }
 
 #[test]
+fn ride_menu_releases_the_local_driver_before_physics_and_rejects_late_writes() {
+    use crate::{PlayState, coop_hold::CoopHold, phys::PhysState};
+    let b = Phase2dBridge::new();
+    let own = owner("driver");
+    define(&b, &own, false);
+    let t = spawn(&b, &own, 1);
+    b.engine_mount_actor(t, 0, PLAYER_REF).unwrap();
+    let mut world = vehicle_world(&b);
+    world.init_resource::<PhysState>();
+    let held = VehicleControls {
+        throttle: 1.0, steer: -0.5, brake: 0.2, handbrake: true,
+        pitch: 0.4, roll: -0.3, lift: 0.8,
+    };
+    let drive = || b.lock().apply_command(own.clone(), Phase2dCommand::SetControls { token: t, controls: held });
+    for (state, others, released) in [
+        (PlayState::Menu, vec![], false),
+        (PlayState::Menu, vec![true], false),
+        (PlayState::Loading, vec![false], false),
+        (PlayState::Menu, vec![false], true),
+        (PlayState::Dialogue, vec![true, false], true),
+    ] {
+        world.insert_resource(CoopHold::of(&others, true));
+        world.insert_resource(State::new(PlayState::Playing));
+        world.run_system_once(pre_physics_vehicles).unwrap();
+        drive();
+        assert_eq!(b.lock().vehicles[&t].controls, held);
+        world.insert_resource(State::new(state));
+        world.run_system_once(pre_physics_vehicles).unwrap();
+        let expected = if released { VehicleControls::default() } else { held };
+        assert_eq!(b.lock().vehicles[&t].controls, expected);
+        drive();
+        assert_eq!(b.lock().vehicles[&t].controls, expected);
+    }
+}
+
+#[test]
+fn ride_menu_guest_refreshes_neutral_and_passengers_leave_the_driver_alone() {
+    let t = HandleToken::new(1).unwrap();
+    let held = VehicleControls { throttle: 1.0, steer: 0.5, ..default() };
+    let b = Phase2dBridge::car_for_test(PLAYER_REF);
+    b.engine_mount_actor(t, 0, 42).unwrap();
+    b.set_remote_driver_controls(t, held);
+    b.lock().set_driver_menu(true);
+    assert_eq!(b.lock().vehicles[&t].driving_controls(), held);
+
+    let guest = Phase2dBridge::car_for_test(42);
+    guest.set_coop_guest_mode(true);
+    let drive = || guest.lock().apply_command(owner("cars"), Phase2dCommand::SetControls { token: t, controls: held });
+    guest.sync_remote_seats(t, &[Some(PLAYER_REF), Some(42)]);
+    drive();
+    assert_eq!(guest.take_guest_driver_controls(), Some((t, held)));
+    drive();
+    for late_write in [false, true] {
+        guest.lock().set_driver_menu(true);
+        if late_write {
+            drive();
+        }
+        assert_eq!(guest.take_guest_driver_controls(), Some((t, VehicleControls::default())));
+    }
+    guest.sync_remote_seats(t, &[Some(42), Some(PLAYER_REF)]);
+    guest.lock().set_driver_menu(true);
+    drive();
+    assert_eq!(guest.take_guest_driver_controls(), None);
+}
+
+#[test]
+fn ride_menu_loading_drops_the_old_seat_sample_and_menu_latch() {
+    let b = Phase2dBridge::car_for_test(42);
+    let t = HandleToken::new(1).unwrap();
+    b.set_coop_guest_mode(true);
+    b.sync_remote_seats(t, &[Some(PLAYER_REF), Some(42)]);
+    b.lock().set_driver_menu(true);
+    assert!(b.lock().guest_driver_controls.is_some());
+    b.restore_from_save(None);
+    assert_eq!(b.take_guest_driver_controls(), None);
+    assert!(!b.lock().driver_menu);
+}
+
+#[test]
+fn ride_menu_boarding_on_the_opening_frame_also_releases_the_pedals() {
+    let b = Phase2dBridge::new();
+    let own = owner("driver");
+    define(&b, &own, false);
+    let t = spawn(&b, &own, 1);
+    b.lock().apply_command(own.clone(), Phase2dCommand::SetControls {
+        token: t, controls: VehicleControls { throttle: 1.0, ..default() },
+    });
+    b.lock().apply_command(own, Phase2dCommand::MountActor {
+        token: t, seat_index: 0, actor: PLAYER_REF,
+    });
+    let mut world = vehicle_world(&b);
+    world.init_resource::<crate::phys::PhysState>();
+    world.insert_resource(State::new(crate::PlayState::Menu));
+    world.insert_resource(crate::coop_hold::CoopHold::of(&[false], true));
+    world.run_system_once(pre_physics_vehicles).unwrap();
+    assert!(b.player_is_driver());
+    assert_eq!(b.lock().vehicles[&t].controls, VehicleControls::default());
+}
+
+#[test]
 fn collision_cell_removal_and_return_streams_the_same_handle_once() {
     use crate::phys::{cells::Space, PhysState};
     let b = Phase2dBridge::new();

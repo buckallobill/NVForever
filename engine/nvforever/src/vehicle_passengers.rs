@@ -1554,6 +1554,8 @@ pub struct PassengerActorParams<'w> {
     pub parts: ResMut<'w, ActorParts>,
     pub models: ModelCtx<'w>,
     coop: Option<Res<'w, crate::coop::Coop>>,
+    play_state: Option<Res<'w, State<nvf_play::PlayState>>>,
+    hold: Option<Res<'w, nvf_play::coop_hold::CoopHold>>,
 }
 
 #[derive(SystemParam)]
@@ -2100,10 +2102,16 @@ fn handle_host_coop_messages(
         .map(|t| t.take_actions(game::VEHICLE_SEATS))
         .unwrap_or_default();
 
+    let running = actor_p.play_state.as_deref().is_some_and(|state| {
+        nvf_play::coop_hold::world_goes_on(*state.get(), actor_p.hold.as_deref().copied().unwrap_or_default())
+    });
     for (from_peer, _table, blob) in actions {
-        let Some(msg) = SeatWireMsg::decode(&blob) else {
+        let Some(mut msg) = SeatWireMsg::decode(&blob) else {
             continue;
         };
+        if let Some(coop) = actor_p.coop.as_deref().filter(|_| running) {
+            coop.filter_guest_ride_input(from_peer, &mut msg);
+        }
         let guest_name = world_p
             .tables
             .as_deref()

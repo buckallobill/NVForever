@@ -1244,6 +1244,28 @@ impl Coop {
         self.link.as_ref().is_some_and(|l| !l.is_host())
     }
 
+    /// Older guests can resend the same bike pedals and lean throughout a menu.
+    /// Only mask actual samples. Silence must still age into the normal safety brake.
+    pub(crate) fn filter_guest_ride_input(&self, id: u8, msg: &mut nvf_play::coop_vehicle_seats::Msg) {
+        use nvf_play::coop_vehicle_seats::Msg;
+        let Some((_, sample)) = self.peers.get(&id).filter(|p| !p.lost).and_then(|p| p.samples.back()) else {
+            return;
+        };
+        if sample.more & net::more_flag::IN_MENU == 0 {
+            return;
+        }
+        match msg {
+            Msg::DriveInput { throttle, steer, brake, handbrake, .. } => {
+                *throttle = 0.0;
+                *steer = 0.0;
+                *brake = 0.0;
+                *handbrake = false;
+            }
+            Msg::RiderWeight { shift, .. } => *shift = 0,
+            _ => {}
+        }
+    }
+
     /// Host: the last half second of player states can establish reach. The seat
     /// request itself carries a preferred marker, which can be anywhere on the vehicle.
     pub(crate) fn guest_can_board(
@@ -7284,6 +7306,32 @@ mod tests {
         if let Some(s) = state {
             peer.samples.push_back((0.0, s));
         }
+    }
+
+    #[test]
+    fn ride_menu_old_guest_repeating_input_is_masked_only_for_that_peer() {
+        use nvf_play::coop_vehicle_seats::Msg;
+        let mut app = App::new();
+        app.insert_resource(Coop::new("Host".into()));
+        let playing = PlayerState::at(Place::Exterior(0xA001), [0.0; 3], 0.0);
+        set_peer(&mut app, Some(PlayerState { more: net::more_flag::IN_MENU, ..playing }));
+        app.world_mut().resource_mut::<Coop>().peers.entry(2).or_default().samples.push_back((0.0, playing));
+        let filter = |app: &App, id, mut msg| {
+            app.world().resource::<Coop>().filter_guest_ride_input(id, &mut msg);
+            msg
+        };
+        let gas = Msg::DriveInput { vehicle_id: 7, throttle: 1.0, steer: -0.5, brake: 0.4, handbrake: true };
+        let lean = Msg::RiderWeight { vehicle_id: 7, shift: -100 };
+        let leave = Msg::Leave { vehicle_id: 7 };
+        assert_eq!(filter(&app, 1, gas), Msg::DriveInput {
+            vehicle_id: 7, throttle: 0.0, steer: 0.0, brake: 0.0, handbrake: false,
+        });
+        assert_eq!(filter(&app, 1, lean), Msg::RiderWeight { vehicle_id: 7, shift: 0 });
+        assert_eq!(filter(&app, 1, leave), leave);
+        assert_eq!(filter(&app, 2, gas), gas);
+        set_peer(&mut app, Some(playing));
+        assert_eq!(filter(&app, 1, gas), gas);
+        assert_eq!(filter(&app, 1, lean), lean);
     }
 
     fn lights(app: &mut App) -> Vec<net::LightLook> {
