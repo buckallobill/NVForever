@@ -16,10 +16,10 @@ expect = [
   { re = 'scripts: \d+ frames, .*; (?P<n>\d+) quests running;', range = [360, 360], label = "the same quests running at the end" },
 ]
 order = [[
-  { text = "game digest t=6: cells 2aae5d495d566c31 residents-high c92291cb133ed36a triggers 1 zone-levels 0 onload 59 end", label = "the game's state at 6 s, the same as with the ring off" },
-  { text = "game digest t=12: cells 24348d698ebfa85f residents-high 5e765febfc3b0e13 triggers 1 zone-levels 0 onload 69 end", label = "the game's state at 12 s, the same as with the ring off" },
-  { text = "game digest t=20: cells 2aae5d495d566c31 residents-high 60fc00e0ae5bc653 triggers 1 zone-levels 0 onload 109 end", label = "the game's state at 20 s, the same as with the ring off" },
-  { text = "game digest t=25: cells 2aae5d495d566c31 residents-high 60fc00e0ae5bc653 triggers 1 zone-levels 0 onload 109 end", label = "the game's state at 25 s, the same as with the ring off" },
+  { text = "game digest t=6: cells 2aae5d495d566c31 residents-high c92291cb133ed36a triggers 1 zone-levels 0 onload 57 end", label = "the game's state at 6 s, the same as with the ring off" },
+  { text = "game digest t=12: cells 24348d698ebfa85f residents-high 5e765febfc3b0e13 triggers 1 zone-levels 0 onload 73 end", label = "the game's state at 12 s, the same as with the ring off" },
+  { text = "game digest t=20: cells 2aae5d495d566c31 residents-high 60fc00e0ae5bc653 triggers 1 zone-levels 0 onload 73 end", label = "the game's state at 20 s, the same as with the ring off" },
+  { text = "game digest t=25: cells 2aae5d495d566c31 residents-high 60fc00e0ae5bc653 triggers 1 zone-levels 0 onload 73 end", label = "the game's state at 25 s, the same as with the ring off" },
 ]]
 forbid = [
   { text = "Caught rendering error", label = "a rendering (validation) error on the 9 x 9 walk" },

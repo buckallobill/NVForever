@@ -19,6 +19,48 @@ fn empty_game() -> (GameData, FormStore, RefTable) {
 }
 
 #[test]
+fn registry_reviews_require_valid_status_and_note() {
+    for line in [
+        "test\tcall",
+        "test\tcall\tunknown\t-",
+        "test\tcall\tpartial\t-",
+        "test\tcall\tstub\t ",
+        "test\tcall\timplemented\t",
+        "test\tcall\tunreviewed\tUnexpected note",
+        "test\tcall\tpartial\tSome behavior\textra",
+    ] {
+        assert!(ExtenderEntry::parse(line).is_err(), "{line:?}");
+    }
+}
+
+#[test]
+fn registry_reviews_are_independent_of_dispatch() {
+    use ExtenderStatus::*;
+    assert!(extender_entry("GetFOSEVersion").is_none());
+    for (name, status, owner) in [
+        ("SetWeight", Implemented, OWNER_CALL),
+        ("GeTStringHash", Stub, "nvse_jip12"),
+        ("GetLocalGravity", Partial, OWNER_SCRIPT),
+        ("GetMDT", SourceText, "nvse_lutana"),
+        ("GetMessageDisplayTime", SourceText, "nvse_lutana"),
+        ("GetSUPVersion", Review, "nvse_sup1"),
+        ("GetNexusModVersion", Intentional, "nvse_sup5"),
+    ] {
+        let entry = extender_entry(name).unwrap();
+        assert_eq!((entry.status, entry.owner), (status, owner), "{name}");
+        assert_eq!(entry.note.is_some(), status != Unreviewed, "{name}");
+    }
+    let (data, forms, refs) = empty_game();
+    let mut g = crate::new_game(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+    // The three components of xNVSE 6.4.9 (docs/spec-notes/ext-version.md §1).
+    for (name, value) in [("GetNVSEVersion", 6.0), ("GetNVSERevision", 4.0), ("GetNVSEBeta", 9.0)] {
+        assert_eq!(extender_entry(name).unwrap().status, Implemented);
+        let src = format!("Begin Function {{}}\nSetFunctionValue ({name})\nEnd");
+        assert_eq!(g.run_query(&src, RunCtx::default()).unwrap(), XVal::Num(value));
+    }
+}
+
+#[test]
 fn discovery_distinguishes_setters_aliases_and_literal_text() {
     let (data, forms, refs) = empty_game();
     let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());

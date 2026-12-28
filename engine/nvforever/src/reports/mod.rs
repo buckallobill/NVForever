@@ -1199,8 +1199,7 @@ fn bring_up_to_date(c: &mut Collector, script: Option<&nvf_play::script::ScriptS
         let g = &rt.game;
         let mut stubs: std::collections::BTreeMap<String, u64> = Default::default();
         for (op, n) in g.stubbed.iter().chain(g.unhandled.iter()) {
-            let name = g.data.table.get(*op).map(|f| f.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("0x{op:04X}"));
-            *stubs.entry(name).or_default() += n;
+            *stubs.entry(fnv_game::script_misses::opcode_name(&g.data.table, *op)).or_default() += n;
         }
         c.summary.script_stubs = stubs.into_iter().collect();
         c.summary.script_misses = Some(fnv_game::script_misses::ScriptMisses::of(g).to_json());

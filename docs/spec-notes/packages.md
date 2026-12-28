@@ -1293,7 +1293,11 @@ the package differences); outdoors "the same cell" also holds within 1,024 units
 whether the place the package sends it to can be reached from where the actor is placed
 (`verdicts`, `by_package_type`, `doors_on_reachable_routes`, `most_doors`, `examples`
 of each kind of failure). Doors and locks as authored; schedules, conditions and quest
-state are ignored.
+state are ignored. A way closed by nothing but locked doors that open in place has a verdict
+of its own ("only past a locked door that opens in place"), as such a door keeps an actor out
+only while a player is there [observed: #10201]; `closed_by_door_in_place` names the doors
+(#10219). A locked load door keeps the verdict "only through a locked door the actor has no
+key for", also where both kinds close the way.
 
 In the engine: `nvforever --npc-packages ACTOR[,ACTOR…] [--npc-timescale T]
 [--follow-npc]` (docs/design/actor-behaviour.md §5.4).
@@ -1434,11 +1438,36 @@ listed record data the engine ignored. What each piece means, and what is built:
 - The wiki says no more than the name. What it means for a path [hypothesis]: such a
   creature goes through no teleport door (load doors): its paths stay in its own space,
   and a place only a load door leads to is unreachable to it, as behind a locked door it
-  has no key for. Doors that open in place (hinged doors and gates without XTEL) are left
-  as they were: the owner saw a Novac pack brahmin (flag set) expected to follow its
-  merchant through the chain-link gate by the motel (smoke `novac-brahmin-gate`), so
-  whether such a creature waits at a shut hinged door, goes round it, or passes one
-  someone else opened is open; not built.
+  has no key for.
+- Doors that open in place (hinged doors and gates without XTEL) [design, #10153; observer
+  check 10153-flagged-creature-at-a-shut-gate]: such a creature never opens a shut one,
+  locked or not, and a shut one is no way for its paths. One that stands open (as placed,
+  or opened by a script, the player or another actor) it passes: a Novac pack brahmin
+  (flag set) follows its merchant through the chain-link gate by the motel (smoke
+  `novac-brahmin-gate`). A package set aside because of a shut gate comes back when the
+  gate opens.
+  - The case [observed: two player reports' logs and `fnvtool`, issue #10153]: TTW's
+    `EvergreenMillsBehemoth` has the flag, and in our game opened the gate of its own cage
+    half a second after it was loaded. The gate's OnActivate block refuses only the player,
+    so the script does not hold the creature back; the flag has to.
+  - It has two ways out in TTW's data [observed: `fnvtool script decompile`, the TTW load order]. **The
+    switch by the gate** is enough: it disables the marker of the fence's power (0x0A01B464),
+    at which TTW's version of the behemoth's script (0x0A01B308) wakes it (Fallout3.esm's
+    waits for the generator's end). Its Travel package 0x0A054F2D then leads to a spot inside
+    the cage, some 200 units before the gate, and that package's end script opens the gate.
+    In two runs here the gate opened about 1.6 s after the marker went, and the behemoth
+    opened no door itself. **The generator destroyed** is the other: a trigger before the gate
+    (0x0A04C682) opens it when the behemoth walks in. For that one a shut
+    gate that a trigger's OnTriggerEnter block opens for the creature by name (doors.md
+    §5.5) is open to its planning. It
+    walks up to the gate, and is turned back if the trigger did not open it [design]. The
+    trigger opens the gate only once the generator is destroyed [observed: its script], so
+    before that no way is planned through the gate; with the power on as well it stays caged.
+  - The rule is held where a door is opened, for every movement: the package's walk, a
+    chase, a search, a post in a fight, a flight. The creature is held at a shut door on
+    its way and turned back on its next step, whatever its way was planned on
+    [design: before, the door was asked only from near the place where the path stops for
+    it, and a chase whose path began further from the feet had it opened unasked].
 - The flag is read from the definition supplying the creature's base data (ACBS
   template flag "Base Data") [hypothesis: the wiki's list of flags Base Data leaves out
   does not name it].

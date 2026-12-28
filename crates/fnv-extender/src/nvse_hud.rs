@@ -49,6 +49,11 @@ impl NvseHudGame for Game<'_> {
     fn notify_corner_message(&mut self, text: &str, icon: &str, seconds: f64) {
         self.showoff_corner_message(text, icon, seconds);
         self.itr_corner_message(text, icon, seconds);
+        if self.handled(crate::nvse_showoff::ON_SHOW_CORNER_MESSAGE) {
+            // [hypothesis] Use the displayed default when no icon was supplied.
+            let icon = if icon.is_empty() { r"Interface\Icons\Message Icons\glow_message_vaultboy_neutral.dds" } else { icon };
+            self.dispatch_event("ShowOff:OnShowCornerMessage", vec![XVal::Str(text.into()), XVal::Str(icon.into()), XVal::Str(String::new()), XVal::Num(seconds)], None);
+        }
     }
 }
 

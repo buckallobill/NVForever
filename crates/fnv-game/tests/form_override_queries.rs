@@ -273,6 +273,11 @@ fn override_queries_report_load_order_winners_for_base_forms_refs_clones_and_mis
     assert_eq!(eval(&mut g, "SetFunctionValue (IsFormOverridden RefOverridden)"), XVal::Num(0.0));
     assert_eq!(eval(&mut g, "SetFunctionValue (RefOverridden.IsFormOverridden)"), XVal::Num(0.0));
 
+    // A later override does not change which plugin introduced the form.
+    assert_eq!(eval(&mut g, "SetFunctionValue (GetSourceModIndex RefOverridden)"), XVal::Num(0.0));
+    assert_eq!(eval(&mut g, "SetFunctionValue (GetSourceModIndex CheckFromPatchB)"), XVal::Num(2.0));
+    assert_eq!(eval(&mut g, "ref c\nlet c := TempCloneForm FormOverriddenTwice\nSetFunctionValue (GetSourceModIndex c)"), XVal::Num(255.0));
+
     // Runtime-cloned form (0xFE...): not overridden, index 255 (matching GetSourceModIndex).
     assert_eq!(eval(&mut g, "ref c\nlet c := TempCloneForm FormOverriddenTwice\nSetFunctionValue (Call CheckFromBase c)"), XVal::Num(0.0));
     assert_eq!(eval(&mut g, "ref c\nlet c := TempCloneForm FormOverriddenTwice\nSetFunctionValue (IsFormOverridden c)"), XVal::Num(0.0));

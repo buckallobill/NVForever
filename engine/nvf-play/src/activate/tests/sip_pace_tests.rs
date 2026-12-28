@@ -52,3 +52,32 @@ fn a_held_key_waits_for_the_animation_and_drinks_again_once_it_lets_go() {
     p.release();
     assert!(p.sip(FOUNTAIN, true, true, false, 4.8), "it did not use up the pace");
 }
+
+/// #10229: the animation takes the crosshair off the water for a while.
+#[test]
+fn a_hold_outlasts_the_animation_taking_the_crosshair_off_the_water() {
+    let mut p = SipPace::default();
+    assert!(p.sip(FOUNTAIN, true, true, false, 0.0));
+    assert!(p.off_water(true, true));
+    assert!(!p.sip(FOUNTAIN, false, true, true, 2.0), "back on it, still held by the animation");
+    assert!(p.sip(FOUNTAIN, false, true, false, 2.4), "drinks again once let go");
+    // Back on other water: the hold was not on that.
+    assert!(p.off_water(true, true));
+    assert!(!p.sip(SINK, false, true, false, 4.8));
+}
+
+#[test]
+fn letting_go_or_looking_away_once_free_ends_the_hold() {
+    // Activate let go during the animation, then down again before the water is back.
+    let mut p = SipPace::default();
+    assert!(p.sip(FOUNTAIN, true, true, false, 0.0));
+    assert!(!p.off_water(false, true));
+    assert!(p.off_water(true, true), "held on nothing");
+    assert!(!p.sip(FOUNTAIN, false, true, false, 2.4));
+    // Off the water with the player free.
+    let mut p = SipPace::default();
+    assert!(p.sip(FOUNTAIN, true, true, false, 0.0));
+    assert!(p.off_water(true, true));
+    assert!(!p.off_water(true, false));
+    assert!(!p.sip(FOUNTAIN, false, true, false, 3.0));
+}

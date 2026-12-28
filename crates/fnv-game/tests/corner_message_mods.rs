@@ -1,0 +1,88 @@
+//! Mods that show the corner messages in tiles of their own: `ShowOff:OnShowCornerMessage`
+//! and a moved `HUDMainMenu/Messages` (docs/spec-notes/ext-showoff.md), on a synthetic
+//! plugin and menu written for the test.
+
+use crate::common;
+
+use common::*;
+use fnv_esm::{LoadOrder, Plugin, Schema};
+use fnv_extender::traits::*;
+use fnv_game::game::{Game, GameConfig, RunCtx};
+use fnv_game::GameData;
+use fnv_script::FunctionTable;
+use fnv_sim::{FormStore, RefTable, SimConfig, World};
+use fnv_ui::MemSource;
+
+struct Fixture {
+    data: GameData,
+    forms: FormStore,
+    refs: RefTable,
+}
+
+fn fixture() -> Fixture {
+    let npcs = top(b"NPC_", &record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player"))]));
+    let plugins = vec![Plugin::parse(&[tes4(), npcs].concat(), "Empty.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+    let j = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let data = GameData::build(&lo, &schema, FunctionTable::load(&p).unwrap(), &j, &refs);
+    Fixture { data, forms, refs }
+}
+
+fn game(f: &Fixture) -> Game<'_> {
+    let mut g = fnv_extender::new_game(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig { strict: true, ..GameConfig::default() });
+    let src = MemSource::default().with(
+        "menus\\hud.xml",
+        r#"<menu name="HUDMainMenu"> <rect name="Messages"> <locus> 1 </locus> </rect>
+             <text name="Mine"> <string> none </string> <filename> none </filename> <user0> 0 </user0> <user1> 0 </user1> </text> </menu>"#,
+    );
+    g.ui_tree.load_menu(&src, "menus\\hud.xml").unwrap();
+    g.ui_tree.update();
+    g.ui_files = Some(Box::new(src));
+    g
+}
+
+const HANDLER: &str = r#"
+SetEventHandlerAlt "ShowOff:OnShowCornerMessage" (Begin Function { string_var sText, string_var sIcon, string_var sSound, float fTime }
+    SetUIString "HUDMainMenu/Mine/string" $sText
+    SetUIString "HUDMainMenu/Mine/filename" $sIcon
+    SetUIFloat "HUDMainMenu/Mine/user0" fTime
+    SetUIFloat "HUDMainMenu/Mine/user1" ((GetUIFloat "HUDMainMenu/Mine/user1") + 1)
+End)
+"#;
+
+/// A listener gets each corner message once: one a script shows (MessageEx, MessageExAlt)
+/// and one NVForever shows itself (a challenge, "Game saved"), with the default icon's path
+/// for a message without one.
+#[test]
+fn a_mod_is_told_of_every_corner_message() {
+    let f = fixture();
+    let mut g = game(&f);
+    let told = |g: &Game| {
+        let get = |t: &str| g.ui_tree.get_string(&format!("HUDMainMenu/Mine/{t}")).unwrap_or_default();
+        (get("string"), get("filename"), g.ui_tree.get_float("HUDMainMenu/Mine/user0"), g.ui_tree.get_float("HUDMainMenu/Mine/user1"))
+    };
+    let default = "Interface\\Icons\\Message Icons\\glow_message_vaultboy_neutral.dds".to_string();
+    // Nothing listens yet: nothing is kept for later.
+    g.notify_corner_message("Too early", "", 2.0);
+    g.run_source(HANDLER, RunCtx::default()).unwrap();
+    g.tick();
+    assert_eq!(told(&g).3, Some(0.0));
+
+    g.notify_corner_message("Trail Walker 3000/10000", "", 2.0);
+    g.tick();
+    g.tick();
+    assert_eq!(told(&g), ("Trail Walker 3000/10000".into(), default.clone(), Some(2.0), Some(1.0)));
+    g.notify_corner_message("With icon", "icons\\own.dds", 4.0);
+    g.tick();
+    assert_eq!(told(&g), ("With icon".into(), "icons\\own.dds".into(), Some(4.0), Some(2.0)));
+    g.run_source("MessageEx \"From a script\"", RunCtx::default()).unwrap();
+    g.tick();
+    assert_eq!((told(&g).0, told(&g).3), ("From a script".to_string(), Some(3.0)));
+    g.run_source("MessageExAlt 5 \"Styled\"", RunCtx::default()).unwrap();
+    g.tick();
+    assert_eq!(told(&g), ("Styled".into(), default, Some(5.0), Some(4.0)));
+}

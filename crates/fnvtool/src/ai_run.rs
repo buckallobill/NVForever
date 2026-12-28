@@ -492,7 +492,8 @@ fn move_to_targets(data: &GameData) -> BTreeMap<FormId, Vec<FormId>> {
 /// and through doors (any number of interiors and worldspaces).
 pub fn reach(lo: &LoadOrder, schema: &Schema, data: &GameData, refs: &RefTable) -> anyhow::Result<Value> {
     use fnv_ai::goal::{self, Goal};
-    use fnv_nav::{PathError, PathParams, Place};
+    use crate::ai_ways::{locked_in_place, way, Traveller, Way};
+    use fnv_nav::{PathParams, Place};
     let stay_places = |g: &Goal| -> Vec<Place> {
         match g {
             Goal::Near { place, .. } => vec![*place],
@@ -505,7 +506,6 @@ pub fn reach(lo: &LoadOrder, schema: &Schema, data: &GameData, refs: &RefTable) 
     let nav = NavGraph::build(lo, schema, &ix, &NavRecords::read(lo));
     let mut game = fnv_extender::new_game(data, World::new(&forms, refs, SimConfig::default()), GameConfig::default());
     let open = PathParams::default();
-    let any_key = PathParams { open_locked: true, ..PathParams::default() };
     // A creature flagged "Can't Open Doors" uses no door (docs/spec-notes/packages.md §7.1).
     let shy = PathParams { opens_doors: false, ..PathParams::default() };
     let mut verdicts: BTreeMap<String, u64> = BTreeMap::new();
@@ -514,6 +514,9 @@ pub fn reach(lo: &LoadOrder, schema: &Schema, data: &GameData, refs: &RefTable) 
     let mut doors_used: BTreeMap<String, u64> = BTreeMap::new();
     // Per load door: the reachable pairs whose way goes through it, and a few of them.
     let mut through: BTreeMap<u32, (u64, Vec<String>)> = BTreeMap::new();
+    // Per locked door that opens in place: the pairs whose way it closes, and a few of them.
+    let mut shut_in_place: BTreeMap<u32, (u64, Vec<String>)> = BTreeMap::new();
+    let locked = locked_in_place(&nav);
     let mut longest: Vec<(usize, String)> = Vec::new();
     let (mut actors, mut with_packages, mut pairs) = (0u64, 0u64, 0u64);
     let moved_to = move_to_targets(data);
@@ -527,6 +530,12 @@ pub fn reach(lo: &LoadOrder, schema: &Schema, data: &GameData, refs: &RefTable) 
         }
         with_packages += 1;
         let from = goal::editor_place(refs, actor);
+        let who = Traveller {
+            keys: game.world.get(actor).ok().and_then(|s| s.inventory.as_ref()).map(|inv| inv.iter().map(|(item, _)| item.0).collect()).unwrap_or_default(),
+            // As the AI has it (`fnv_ai::Ai::path_params`).
+            owned: locked.iter().copied().filter(|&d| game.ownership(FormId(d)).is_some_and(|o| !o.from_cell && game.counts_as_owner(actor, &o))).collect(),
+            cant_open: game.cant_open_doors(actor),
+        };
         let mut seen = std::collections::BTreeSet::new();
         for p in list {
             let Some(def) = data.package_defs.get(&p).filter(|_| seen.insert(p)) else { continue };
@@ -590,60 +599,37 @@ pub fn reach(lo: &LoadOrder, schema: &Schema, data: &GameData, refs: &RefTable) 
                 Some(_) if targets.is_empty() => "stays where it is".to_string(),
                 Some(from) => {
                     // Every target from the actor's place (a patrol: every point).
-                    let mut worst = 0u8;
-                    let mut why = String::new();
-                    let mut most_doors = 0usize;
-                    let cant_open = game.cant_open_doors(actor);
-                    for to in &targets {
-                        let (rank, text) = match nav.door_route(from, *to, &open) {
-                            Ok(_) if cant_open && nav.door_route(from, *to, &shy).is_err() => (2, "only through a door the creature cannot open (Can't Open Doors)".to_string()),
-                            Ok(doors) => {
-                                most_doors = most_doors.max(doors.len());
-                                for d in &doors {
-                                    let e = through.entry(d.door).or_default();
-                                    e.0 += 1;
-                                    if e.1.len() < 5 {
-                                        e.1.push(format!("{} {}", name(data, refs, actor), data.name(p)));
-                                    }
-                                }
-                                (0, String::new())
+                    let ways: Vec<Way> = targets.iter().map(|to| way(&nav, &locked, from, *to, &who)).collect();
+                    let count = |per_door: &mut BTreeMap<u32, (u64, Vec<String>)>, doors: &[u32]| {
+                        for d in doors {
+                            let e = per_door.entry(*d).or_default();
+                            e.0 += 1;
+                            if e.1.len() < 5 {
+                                e.1.push(format!("{} {}", name(data, refs, actor), data.name(p)));
                             }
-                            Err(PathError::NoTriangle { which, .. }) => (4, format!("no navmesh near the {which}")),
-                            Err(PathError::TooFar { .. }) => (3, "search limit".to_string()),
-                            Err(PathError::Unreachable { .. }) => match nav.door_route(from, *to, &any_key) {
-                                Ok(_) => {
-                                    // Locked doors on the way: does the actor carry a key?
-                                    let mut keyed = PathParams::default();
-                                    if let Ok(s) = game.world.get(actor) {
-                                        keyed.keys.extend(s.inventory.iter().flat_map(|inv| inv.iter()).map(|(item, _)| item.0));
-                                    }
-                                    if nav.door_route(from, *to, &keyed).is_ok() {
-                                        (1, "reachable with a key the actor carries".to_string())
-                                    } else {
-                                        (2, "only through a locked door the actor has no key for".to_string())
-                                    }
-                                }
-                                Err(_) => (5, "no way there (no chain of doors joins the two places)".to_string()),
-                            },
-                        };
-                        if rank > worst {
-                            worst = rank;
-                            why = text;
+                        }
+                    };
+                    for w in &ways {
+                        if let Way::Open(doors) = w {
+                            count(&mut through, doors);
                         }
                     }
+                    let most_doors = ways.iter().map(|w| if let Way::Open(d) = w { d.len() } else { 0 }).max().unwrap_or(0);
+                    // The first of the worst.
+                    let worst = ways.iter().rev().max_by_key(|w| w.rank()).expect("targets");
                     // Not from where it is placed, but a script moves it (`<actor>.MoveTo
                     // <marker>`) and from one of those places every target is reached:
                     // a verdict of its own (Yes Man is moved to his penthouse marker
                     // before VMQYesMan01MoveToTerminal can be chosen [observed:
                     // docs/handoff/mq-walkthrough-2026-10-27.md §1]).
-                    let params = if cant_open { &shy } else { &open };
-                    let from_move_to = worst >= 2
+                    let params = if who.cant_open { &shy } else { &open };
+                    let from_move_to = worst.rank() > Way::InPlaceLock(Vec::new()).rank()
                         && moved_to.get(&actor).is_some_and(|ms| {
                             ms.iter().filter_map(|m| goal::editor_place(refs, *m)).any(|m| targets.iter().all(|to| nav.door_route(m, *to, params).is_ok()))
                         });
                     if from_move_to {
                         "reachable from where a script moves it (MoveTo)".to_string()
-                    } else if worst == 0 {
+                    } else if worst.rank() == 0 {
                         let k = match most_doors {
                             0 => "no door",
                             1 => "1 door",
@@ -657,7 +643,11 @@ pub fn reach(lo: &LoadOrder, schema: &Schema, data: &GameData, refs: &RefTable) 
                         }
                         "reachable".to_string()
                     } else {
-                        why
+                        if let Way::InPlaceLock(_) = worst {
+                            let doors: BTreeSet<u32> = ways.iter().flat_map(|w| if let Way::InPlaceLock(d) = w { d.as_slice() } else { &[] }).copied().collect();
+                            count(&mut shut_in_place, &doors.into_iter().collect::<Vec<_>>());
+                        }
+                        worst.text()
                     }
                 }
             };
@@ -672,6 +662,9 @@ pub fn reach(lo: &LoadOrder, schema: &Schema, data: &GameData, refs: &RefTable) 
         }
     }
     longest.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let per_door = |m: &BTreeMap<u32, (u64, Vec<String>)>| {
+        m.iter().map(|(d, (n, ex))| (FormId(*d).to_string(), json!({"door": name(data, refs, FormId(*d)), "pairs": n, "examples": ex}))).collect::<serde_json::Map<_, _>>()
+    };
     Ok(json!({
         "schema": "fnv.ai.reach/1",
         "what": "each placed actor, each package of its list: can it get from where it is placed to where the package sends it (doors as authored; quest state and schedules ignored)",
@@ -681,9 +674,11 @@ pub fn reach(lo: &LoadOrder, schema: &Schema, data: &GameData, refs: &RefTable) 
         "verdicts": verdicts,
         "doors_on_reachable_routes": doors_used,
         "most_doors": longest.iter().take(12).map(|x| x.1.clone()).collect::<Vec<_>>(),
-        // Load doors (teleport doors) only: doors that open in place lie inside a path,
-        // which this search over walkable areas does not walk.
-        "routes_through_door": through.iter().map(|(d, (n, ex))| (FormId(*d).to_string(), json!({"door": name(data, refs, FormId(*d)), "pairs": n, "examples": ex}))).collect::<serde_json::Map<_, _>>(),
+        // Load doors (teleport doors) only: doors that open in place lie inside a path.
+        "routes_through_door": per_door(&through),
+        // The pairs of the verdict that names them: a locked door that opens in place, and no
+        // load door, closes the way.
+        "closed_by_door_in_place": per_door(&shut_in_place),
         "by_package_type": by_type,
         "examples": examples,
     }))

@@ -303,10 +303,15 @@ impl PhysicsHooks for RagdollHooks<'_> {
 impl RagdollHooks<'_> {
     /// Whether body `i` of actor `rag`'s ragdoll has contacts with a collider of `other`:
     /// not with characters or actor hit volumes, nor with a reference set to pass through
-    /// it, nor with one that holds the body off its joint.
+    /// it, nor with one that holds the body off its joint. A placed object's parts do not
+    /// meet the fixed body its reference keeps either, as they do not meet each other: the
+    /// top links of the chandelier in Tranquility Lane start inside it and held the whole
+    /// chain up for seconds (traps.md §4, #10116) [hypothesis: the group's rule, as for
+    /// the parts].
     fn meets(&self, (rag, i): (u32, u16), other: Option<Owner>) -> bool {
         match other {
             Some(Owner::Character { .. } | Owner::Actor { .. }) => false,
+            Some(Owner::Ref { form_id, .. }) if form_id == rag && self.ragdolls.get(&rag).is_some_and(|r| r.object) => false,
             Some(Owner::Ref { form_id, .. }) => self.passes.get(&form_id) != Some(&rag) && !self.ragdolls.get(&rag).is_some_and(|r| r.through.contains(&(i, form_id))),
             _ => true,
         }
