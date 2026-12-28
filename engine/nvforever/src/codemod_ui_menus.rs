@@ -2141,6 +2141,7 @@ fn rebuild_split_work_ui(
 
 /// The brackets over and under a box drawn as one of the game's own.
 fn spawn_brackets(commands: &mut Commands, panel_root: Entity) {
+    use nvf_play::interface::u;
     let line = Val::Px(2.0);
     for top in [true, false] {
         commands.spawn((
@@ -2206,6 +2207,7 @@ fn rebuild_diagram_ui(
     images: &mut Assets<Image>,
     font_handle: &Handle<bevy::text::Font>,
 ) {
+    use bevy::color::Mix;
     use nvf_play::interface::{amber, font_units, u};
     const DIM: Color = Color::srgba(0.6, 0.6, 0.6, 1.0);
     let letters = |units: f32| TextFont { font_size: font_units(units), ..ui_text_font(font_handle, 16.0) };
