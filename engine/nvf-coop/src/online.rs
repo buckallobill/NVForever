@@ -382,6 +382,17 @@ impl Online {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn guest_with_event(event: OnlineEvent) -> Self {
+        let side = Side::Guest {
+            name: String::new(), client: None, me: None, host_key: None, remotes: Vec::new(),
+            agent: None, load_order_hash: String::new(), plugins: Vec::new(), connected: false,
+        };
+        let mut guest = Self::new("", None, side, Vec::new());
+        guest.events.push(event);
+        guest
+    }
+
     pub fn take_events(&mut self) -> Vec<OnlineEvent> {
         std::mem::take(&mut self.events)
     }
