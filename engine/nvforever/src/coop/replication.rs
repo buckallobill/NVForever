@@ -1175,7 +1175,11 @@ fn send_carry(coop: &mut Coop, grab: Option<&nvf_play::grab::GrabState>, phys: O
         _ => {}
     }
     let Some((id, let_go)) = r.carrying else { return };
-    if r.item_conflicts.contains(&id) || r.old_drops.contains(&id) {
+    // send_carry runs before guest_side marks the old copies. The link
+    // can already be sending to a new world that reused this number.
+    if r.item_conflicts.contains(&id) || r.old_drops.contains(&id)
+        || (r.host_items.contains(&id) && r.inbox.iter().any(|e| matches!(e, Event::RelReset { .. })))
+    {
         r.carrying = None;
         return;
     }
@@ -1883,7 +1887,15 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                 // until the fresh stream names them, without reporting a take.
                 for &id in &r.old_drops {
                     let rf = FormId(id);
-                    if sim.world.peek(rf).is_some_and(|s| s.player_drop && s.enabled() && !s.deleted()) {
+                    let Some(s) = sim.world.peek(rf).filter(|s| s.player_drop) else { continue };
+                    if s.deleted() {
+                        // Activation can beat guest_drops to this reset. No request
+                        // has left for a pickup still tracked in shared.
+                        if r.shared.remove(&id).is_some_and(|(base, _)| base == s.base.0) && !r.host_took.remove(&id) {
+                            let (base, extra, count) = (s.base, s.extra, s.count);
+                            let _ = hold_pickup(sim, base, &extra, count, now);
+                        }
+                    } else if s.enabled() {
                         let _ = sim.world.set_enabled(rf, false);
                         r.refreshed.push(id);
                     }
@@ -5547,6 +5559,29 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_reset_stops_a_carry_before_the_guest_reads_the_new_stream() {
+        let mut guest = gun_world();
+        let saved = guest.world.place(FormId(GUN), None, [8.0; 3], [0.0; 3], 1).unwrap();
+        let mut coop = Coop::new(String::new());
+        let transport = Box::new(crate::coop::tests::NoTransport);
+        let admission = Box::new(nvf_coop::seam::SharedSecret::new(7).unwrap());
+        coop.link = Some(Link::new(net::Session::join_on(transport, admission, &[], 0, "", 1)).unwrap());
+        let item = Value::Item { base: GUN, count: 1, cell: 0, pos: [3.0; 3], rot: [0.0; 3], data: ItemData::default() };
+        hear_drop(&mut coop, &mut guest, saved, &[item]);
+        let copy = coop.repl.drop_copies[&saved.0];
+        let phys = nvf_play::phys::PhysState::default();
+        // Inside the send interval the carry normally waits, even with no body.
+        coop.repl.last_carry = 1.0;
+        coop.repl.carrying = Some((copy, Some(1.0)));
+        send_carry(&mut coop, None, Some(&phys), 1.0, &guest.world, None);
+        assert!(coop.repl.carrying.is_some());
+        coop.repl.inbox.push(Event::RelReset { id: 0 });
+        send_carry(&mut coop, None, Some(&phys), 1.0, &guest.world, None);
+        assert!(coop.repl.carrying.is_none());
+        assert!(guest.world.present(saved) && guest.world.present(FormId(copy)));
+    }
+
+    #[test]
     fn a_restart_hides_drops_absent_from_the_new_world() {
         let mut guest = gun_world();
         let saved = guest.world.place(FormId(GUN), None, [8.0; 3], [0.0; 3], 1).unwrap();
@@ -5620,6 +5655,30 @@ mod tests {
         assert_eq!(coop.repl.freed, [id.0, id.0]);
         assert!(guest.world.present(saved) && coop.repl.drops_waiting.is_empty());
         assert_eq!(guest.world.peek(saved).unwrap().count, 2);
+    }
+
+    #[test]
+    fn a_reset_cancels_a_pickup_before_guest_drops_can_queue_it() {
+        for base in [GUN, GUN_MOD] {
+            let mut guest = carrying(&[(damaged(0.5), 1)]);
+            let id = FormId::FIRST_DYNAMIC;
+            let mut coop = Coop::new(String::new());
+            coop.link = Some(drop_link());
+            let item = |base, count| Value::Item { base, count, cell: 0, pos: [3.0; 3], rot: [0.0; 3], data: ItemData::default() };
+            hear_drop(&mut coop, &mut guest, id, &[item(GUN, 1)]);
+            pick_up(&mut guest, id);
+            assert!(coop.repl.shared.contains_key(&id.0) && coop.repl.held.is_empty());
+
+            coop.repl.inbox.push(Event::RelReset { id: 0 });
+            hear_drop(&mut coop, &mut guest, id, &[item(base, 2), Value::Enabled { enabled: true, deleted: false }]);
+            assert!(coop.repl.awaiting_take.is_empty() && coop.repl.held.is_empty());
+            assert_eq!(gun_groups(&guest), [(damaged(0.5), 1)]);
+            assert!(guest.world.present(id));
+            assert_eq!(coop.repl.shared[&id.0], (base, 2));
+            pick_up(&mut guest, id);
+            hear_drop(&mut coop, &mut guest, id, &[]);
+            assert_eq!(coop.repl.held[&id.0].count, 2);
+        }
     }
 
     #[test]
