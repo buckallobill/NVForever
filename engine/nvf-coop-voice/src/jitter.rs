@@ -2,7 +2,7 @@
 //!
 //! Frames come off the lane in sequence order as far as the lane goes (it already drops
 //! late and duplicate ones), but they come in bursts, and some never come. The buffer
-//! holds [`TARGET`] frames (60 ms) before it starts, then hands one frame per 20 ms tick
+//! holds [`TARGET`] frames (80 ms) before it starts, then hands one frame per 20 ms tick
 //! to the decoder ([`Playout`]):
 //!
 //! - the next frame, when it is there ([`Playout::Frame`]);
@@ -18,8 +18,10 @@
 
 use std::collections::VecDeque;
 
-/// Frames held before playing starts: 60 ms [design].
-pub const TARGET: usize = 3;
+/// Frames held before playing starts: 80 ms [design]. The voice's ring then takes a
+/// preroll of them at once (`stream::PREROLL`, 40 ms, #7470), which leaves the 40 ms or so
+/// of slack for a late frame that the buffer had before the ring held any.
+pub const TARGET: usize = 4;
 /// Frames held at most; more are skipped from the old end: 160 ms [design].
 pub const MAX_DEPTH: usize = 8;
 /// Missing frames in a row that are concealed before the stream counts as over [design].
@@ -152,6 +154,24 @@ impl JitterBuffer {
         self.slots.pop_front().flatten()
     }
 
+    /// Whether the next [`pop`](Self::pop) would hand back a frame that has arrived, rather than
+    /// a conceal, a recover or silence.
+    pub fn frame_ready(&self) -> bool {
+        let ready = match self.state {
+            State::Idle => false,
+            State::Filling => self.held() >= TARGET,
+            State::Playing => true,
+        };
+        ready && matches!(self.slots.front(), Some(Some(_)))
+    }
+
+    /// Start a partially filled run after a gap in incoming packets.
+    pub(super) fn release_short_run(&mut self) {
+        if self.state == State::Filling {
+            self.state = State::Playing;
+        }
+    }
+
     /// One 20 ms tick of playout.
     pub fn pop(&mut self) -> Playout {
         match self.state {
@@ -191,6 +211,24 @@ impl JitterBuffer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn frame_ready_is_true_only_for_a_frame_that_has_arrived() {
+        let mut j = JitterBuffer::new();
+        assert!(!j.frame_ready());
+        for n in 0..TARGET as u16 {
+            assert!(!j.frame_ready(), "still filling");
+            j.push(n, pkt(n));
+        }
+        assert!(j.frame_ready());
+        assert!(matches!(j.pop(), Playout::Frame(_)));
+        j = JitterBuffer::new();
+        for n in [0u16, 2, 3, 4] {
+            j.push(n, pkt(n));
+        }
+        assert!(matches!(j.pop(), Playout::Frame(_)));
+        assert!(!j.frame_ready(), "frame 1 is missing, so the next pop recovers");
+    }
+
     use super::*;
 
     fn pkt(n: u16) -> Vec<u8> {
@@ -234,8 +272,8 @@ mod tests {
     fn steady_stream_plays_every_frame_in_order_after_the_target_fills() {
         let arrive: Vec<_> = (0..20).map(|i| Some(i * 20)).collect();
         let (out, b) = run(100, &arrive, 30);
-        // Silence until 3 frames are in (ticks 0..2), then every frame once, in order.
-        assert!(out[..2].iter().all(|p| *p == Playout::Silence));
+        // Silence until TARGET frames are in (ticks 0..3), then every frame once, in order.
+        assert!(out[..TARGET - 1].iter().all(|p| *p == Playout::Silence));
         let got = frames(&out);
         assert_eq!(got, (0..20u16).map(pkt).collect::<Vec<_>>());
         assert_eq!(b.stats.late, 0);
@@ -319,7 +357,7 @@ mod tests {
         assert_eq!(*out.last().unwrap(), Playout::Silence);
         assert!(!b.active());
         // A new run at an unrelated sequence number plays from its own start.
-        for i in 0..3 {
+        for i in 0..TARGET as u16 {
             b.push(40_000 + i, pkt(i));
         }
         assert_eq!(b.pop(), Playout::Frame(pkt(0)));
@@ -341,8 +379,9 @@ mod tests {
         }
         b.push(1000, pkt(1000));
         assert_eq!(b.stats.restarts, 1);
-        b.push(1001, pkt(1001));
-        b.push(1002, pkt(1002));
+        for i in 1001..1000 + TARGET as u16 {
+            b.push(i, pkt(i));
+        }
         assert_eq!(b.pop(), Playout::Frame(pkt(1000)));
     }
 
@@ -363,10 +402,11 @@ mod tests {
     #[test]
     fn nothing_is_played_before_the_target_is_held() {
         let mut b = JitterBuffer::new();
-        b.push(0, pkt(0));
-        b.push(1, pkt(1));
+        for i in 0..TARGET as u16 - 1 {
+            b.push(i, pkt(i));
+        }
         assert_eq!(b.pop(), Playout::Silence);
-        b.push(2, pkt(2));
+        b.push(TARGET as u16 - 1, pkt(TARGET as u16 - 1));
         assert_eq!(b.pop(), Playout::Frame(pkt(0)));
     }
 }
