@@ -289,6 +289,9 @@ fn ask_for_pickups(link: &Link, r: &mut replication::Repl, sim: &mut nvf_play::s
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn host_tick(link: &Link, st: &mut State, checks: &mut checks::HostChecks, guests: &[(u8, Place, [f32; 3])], sim: &mut nvf_play::sim::SimState, active: Option<&mut ActiveMenu>, dead: &dyn Fn(FormId) -> bool, on: bool, inbox: Vec<(u8, Loot)>, now: f32) {
     for (to, l) in host_decide(st, checks, guests, sim, active, dead, on, inbox, now) {
+        if matches!(&l, Loot::Groups { .. }) && !link.supports_peer(to, nvf_coop::net::LOOT_GROUPS_FEATURE) {
+            continue;
+        }
         send(link, Some(to), &l);
     }
 }
