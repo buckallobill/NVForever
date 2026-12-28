@@ -2595,15 +2595,24 @@ impl Host {
 
     /// Optional, generation-scoped callback. Only an explicit negative reply vetoes travel.
     pub fn dispatch_door(&mut self, game: &mut Game<'_>, owner: &crate::modifiers::OwnerScope, e: &crate::phase2d::DoorEvent) -> bool {
-        let Some(index) = self.mods.iter().position(|m| m.gameplay.as_ref().is_some_and(|t| t.on_door_travel.is_some() && &t.store.data().scope.owner == owner)) else { return true };
+        self.dispatch_door_with_fallback(game, owner, e, true)
+    }
+
+    /// A remote preflight cannot infer an owner's permission from a missing
+    /// callback or a failed VM invocation. Local dispatch keeps its old fallback.
+    pub fn dispatch_door_with_fallback(
+        &mut self, game: &mut Game<'_>, owner: &crate::modifiers::OwnerScope,
+        e: &crate::phase2d::DoorEvent, unavailable: bool,
+    ) -> bool {
+        let Some(index) = self.mods.iter().position(|m| m.gameplay.as_ref().is_some_and(|t| t.on_door_travel.is_some() && &t.store.data().scope.owner == owner)) else { return unavailable };
         let allowed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let event = v02::objects::DoorEvent {
             mount: v02::object_handle(e.token, e.kind),
             persist_id:e.persist_id.clone(), door:e.door, from_cell:e.from_cell, to_cell:e.to_cell, to_worldspace:e.to_worldspace,
             phase:e.phase.into(), pos:v02::to_wit_vec3(e.pos), rot:v02::to_wit_quat(e.rot), seat_pos:v02::to_wit_vec3(e.seat_pos),
         };
-        let _ = self.run_gameplay(index,Some(game),GuestCall::EventV02(v02::EventCallback::Door(event,allowed.clone())));
-        allowed.load(std::sync::atomic::Ordering::Relaxed)
+        let delivered = self.run_gameplay(index,Some(game),GuestCall::EventV02(v02::EventCallback::Door(event,allowed.clone())));
+        (unavailable || delivered.is_ok()) && allowed.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// A conservative preflight for the engine's direct vehicle event batch.

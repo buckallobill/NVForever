@@ -1056,8 +1056,14 @@ fn refusal(f: Facts, leaving: bool) -> Option<String> {
     }
 }
 
+/// Also covers the frame after the gate ran but before loading starts.
+fn remote_car_crossing(world: &World) -> bool {
+    world.get_resource::<crate::codemod_p2d::Phase2dBridge>().is_some_and(|b| b.remote_car_crossing())
+}
+
 /// Why saving is not allowed now, if it is not.
 pub fn not_now(world: &World) -> Option<String> {
+    if remote_car_crossing(world) { return Some(tr("A vehicle is crossing a gate.").to_string()) }
     let st = world.get_resource::<ScriptState>()?;
     let Some(rt) = st.rt.as_ref() else { return Some("the scripts are not running yet".into()) };
     // The play state, the pause and the open menu are read only where they are there: a
@@ -1226,6 +1232,8 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
 }
 
 fn snapshot(world: &mut World, r: &SaveRequest, leave: Option<LeaveReply>) -> Result<(), String> {
+    // Exit and followed saves can bypass the ordinary queue.
+    if remote_car_crossing(world) { return Err(tr("A vehicle is crossing a gate.").to_string()) }
     let t0 = std::time::Instant::now();
     let cfg = world.resource::<SaveConfig>().clone();
     let name = match r.kind {

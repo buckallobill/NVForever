@@ -345,8 +345,8 @@ impl GameRule for Party {
             }
             Some(Msg::Terminal { reference: 0, .. } | Msg::Terminal { menu: 0, .. }) => Verdict::Drop(Reason::Bounds),
             Some(Msg::Terminal { .. }) => Verdict::Accept,
-            Some(Msg::Items { .. } | Msg::Stats { .. } | Msg::Pick { .. } | Msg::Leave { .. } | Msg::Button { .. }) => Verdict::Accept,
-            Some(Msg::Reply { .. } | Msg::MenuReply { .. } | Msg::Traits { .. }) => Verdict::Drop(Reason::HostOnly),
+            Some(Msg::GateEnd { .. } | Msg::GateStats { .. } | Msg::Gate { .. } | Msg::Items { .. } | Msg::Stats { .. } | Msg::Pick { .. } | Msg::Leave { .. } | Msg::Button { .. }) => Verdict::Accept,
+            Some(Msg::GateBlocked { .. } | Msg::GateReply { .. } | Msg::Reply { .. } | Msg::MenuReply { .. } | Msg::Traits { .. }) => Verdict::Drop(Reason::HostOnly),
             None => Verdict::Drop(Reason::Rule("party: unreadable")),
         }
     }
@@ -680,6 +680,12 @@ pub(super) fn pump(
     };
     chat_peers.sort_unstable();
     chat_peers.dedup();
+    let gate_peers: Vec<u8> = if host {
+        coop.peers.keys().copied().filter(|&id| link.supports_peer(id, nvf_coop::net::MOUNTED_GATES_FEATURE)).collect()
+    } else if on && link.supports_peer(0, nvf_coop::net::MOUNTED_GATES_FEATURE) {
+        vec![0]
+    } else { Vec::new() };
+    if tables.gate_peers != gate_peers { tables.gate_peers = gate_peers; }
     let terminals = on && !host && link.supports_peer(0, nvf_coop::net::TERMINAL_CHOICE_FEATURE);
     if tables.terminals != terminals {
         tables.terminals = terminals;
@@ -1692,6 +1698,10 @@ mod tests {
         assert_eq!(check(&acts, 1, game::PARTY, 0, zero_ref, now), Verdict::Drop(Reason::Bounds));
         assert_eq!(check(&acts, 1, game::PARTY, 0, button, now), Verdict::Accept);
         assert_eq!(check(&acts, 1, game::PARTY, 0, reply, now), Verdict::Drop(Reason::HostOnly));
+        let tap = Msg::Gate { seq: 1, door: 42, ride: 7, count: 0, choice: None }.encode();
+        assert_eq!(check(&acts, 1, game::PARTY, 0, tap, now), Verdict::Accept);
+        let forged = Msg::GateReply { seq: 1, part: 0, more: false, reply: MenuReply::refused(Refusal::Busy), notice: None }.encode();
+        assert_eq!(check(&acts, 1, game::PARTY, 0, forged, now), Verdict::Drop(Reason::HostOnly));
         let terminal = |reference, menu| Msg::Terminal { seq: 3, reference, menu, item: 0, password: false }.encode();
         assert_eq!(check(&acts, 1, game::PARTY, 0, terminal(0xB10, 0x911), now), Verdict::Accept);
         assert_eq!(check(&acts, 1, game::PARTY, 1, terminal(0xB10, 0x911), now), Verdict::Drop(Reason::Rule("party: not for the host")));

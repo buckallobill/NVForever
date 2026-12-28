@@ -121,6 +121,8 @@ pub struct Tables {
     /// (`nvf_coop::net::TERMINAL_CHOICE_FEATURE`, `fnv_game::coop_terminal`).
     pub terminals: bool,
     pub terminal_peers: Vec<u8>,
+    /// Peers with mounted gates. On guests the host is peer zero.
+    pub gate_peers: Vec<u8>,
     pub party_resets: std::collections::BTreeSet<u8>,
     /// Actions to send: table, game, blob.
     pub actions_out: Vec<(u32, u8, Vec<u8>)>,

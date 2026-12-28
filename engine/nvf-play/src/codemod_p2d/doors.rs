@@ -1,4 +1,8 @@
 //! Mounted XTEL activation. Never hold the bridge lock across a mod callback.
+//! A trip the host is on runs the gate as the host's. A friend travelling
+//! alone uses the same rules as on foot. Their own horse stays local.
+//! Until a solo driver can run a script locally with a reserved landing,
+//! a car may follow a waiting host only through a plain door.
 use super::*;
 use crate::{
     activate::{outcome::Action, pick as aim, Targeted},
@@ -66,10 +70,136 @@ struct Follow {
     travel: Travel,
     replica: Option<(Mount, RiderArrival)>,
 }
+use crate::coop_party::GateNotice;
+use fnv_game::coop_party_menu::GateMove;
+
+/// Both ends bind their own never-reused handle. The client cookie is
+/// compared only for continuity and never indexes the host's resources.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GateSeat {
+    pub(crate) door: u32,
+    origin: u32,
+    token: HandleToken,
+    actor: u32,
+    driver: usize,
+    pub(crate) ride: u64,
+    host_seat: Option<usize>,
+}
+
+#[cfg(test)]
+impl GateSeat {
+    pub(crate) fn for_test() -> Self {
+        Self { door: 42, origin: 1, actor: PLAYER_REF, token: HandleToken::new(7).unwrap(),
+            driver: 0, ride: 7, host_seat: None }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct GateDriver {
+    pub peer: u8,
+    pub actor: u32,
+    pub origin: u32,
+    pub feet: [f32; 3],
+    pub door: u32,
+    pub ride: u64,
+    pub seq: u32,
+}
+
+pub(crate) struct GateWorld<'a> {
+    pub phys: &'a mut PhysState,
+    pub play: &'a crate::PlayWorld,
+    pub data: Option<&'a nvf_assets::GameData>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostAtGate {
+    Aboard,
+    Waiting,
+}
+
+/// The one car policy for both wire generations. Only an actual seat
+/// counts. An unseated host must already simulate the landing.
+fn host_at_gate(v: &LiveVehicle, phys: &PhysState, origin: u32, to: Travel, scripted: bool) -> Result<HostAtGate, GateNotice> {
+    let here = phys.location();
+    if here.interior.is_some() { return Err(GateNotice::Host) }
+    if v.seats.contains(&Some(PLAYER_REF)) {
+        return if here.world == origin { Ok(HostAtGate::Aboard) } else { Err(GateNotice::Retry) };
+    }
+    if to.world != Some(here.world) { return Err(GateNotice::Host) }
+    if scripted { return Err(GateNotice::Foot) }
+    if !phys.ready_around(to.feet) { return Err(GateNotice::Retry) }
+    Ok(HostAtGate::Waiting)
+}
+
+fn driver_seat(v: &LiveVehicle, actor: u32) -> Option<usize> {
+    v.seats.iter().zip(&v.spec.seats).position(|(id, s)| {
+        *id == Some(actor) && s.role == fnv_codemod::phase2d::SeatRole::Driver
+    })
+}
+
+fn gate_travel(world: Option<u32>, m: GateMove) -> Travel {
+    Travel {
+        world, interior: world.is_none().then_some(m.cell.0), feet: m.pos,
+        heading_deg: crate::activate::outcome::heading_deg(m.rot), pitch_deg: None,
+    }
+}
+
+fn gate_trip(sim: &SimState, s: GateSeat, mount: Mount) -> Option<Trip> {
+    let (from_cell, to_cell, to_worldspace) = link(sim, s.door, s.origin)?;
+    let tp = sim.refs.get(FormId(s.door))?.teleport?;
+    let event = DoorEvent {
+        token: s.token, kind: mount.kind(), persist_id: mount.persist_id.clone(), door: s.door,
+        from_cell, to_cell, to_worldspace, phase: "request", pos: mount.pos, rot: mount.rot,
+        seat_pos: mount.riders.get(&s.actor)?.world(mount.pos, mount.rot),
+    };
+    let travel = gate_travel(Some(to_worldspace), GateMove { cell: FormId(to_cell), pos: tp.pos, rot: tp.rot });
+    Some(Trip { departed: false, mount, event, travel, origin: s.origin })
+}
+
+pub(crate) struct PreparedGate {
+    trip: Trip,
+    host: HostAtGate,
+    routes: Vec<(GateMove, GateMove)>,
+}
+
+impl PreparedGate {
+    pub(crate) fn waiting(&self) -> bool { self.host == HostAtGate::Waiting }
+
+    pub(crate) fn start(
+        self, bridge: &Phase2dBridge, rt: &mut crate::script::Runtime, sim: &mut SimState,
+        driver: GateDriver, actual: Option<GateMove>,
+    ) -> Result<(), GateNotice> {
+        let mut trip = self.trip;
+        if let Some(actual) = actual {
+            let (_, landed) = self.routes.into_iter().find(|(expected, _)| *expected == actual)
+                .ok_or(GateNotice::Retry)?;
+            let world = sim.refs.world_of(landed.cell).ok_or(GateNotice::Foot)?.0;
+            trip.travel = gate_travel(Some(world), landed);
+            trip.event.to_cell = landed.cell.0;
+            trip.event.to_worldspace = world;
+            // Keep the original marker for the live line-of-sight check.
+            trip.event.pos = actual.pos;
+            trip.event.rot = Quat::from_rotation_z(-trip.travel.heading_deg.to_radians()).to_array();
+            let m = &trip.mount;
+            trip.event.seat_pos = m.riders[&PLAYER_REF].world(m.pos, m.rot);
+        }
+        trip.event.phase = "gate-ready";
+        {
+            let mut st = bridge.lock();
+            if st.doors.pending.is_some() { return Err(GateNotice::Retry) }
+            st.doors.gate_peer = Some((driver.peer, driver.seq));
+            st.doors.pending = Some(trip.clone());
+        }
+        notify_runtime(rt, sim, &trip, "start");
+        Ok(())
+    }
+}
+
 type Projection = (u32, [f32; 3]);
 #[derive(Default)]
 pub(super) struct State {
     ride: Option<DoorRide>,
+    guest_bike: bool,
     dismount: bool,
     policies: BTreeMap<HandleToken, Policy>,
     any_enabled: bool,
@@ -91,6 +221,9 @@ pub(super) struct State {
     project: Option<Projection>,
     intent: Option<(HandleToken, u32)>,
     rig_intent: Option<u32>,
+    gate: Option<GateSeat>,
+    gate_peer: Option<(u8, u32)>,
+    gate_blocked: Option<(u8, u32)>,
     arrivals: Vec<(u32, crate::coop_vehicles::Msg, HandleToken)>,
     outgoing: Option<(HandleToken, u32, [f32; 3], [f32; 4])>,
     remote: std::collections::VecDeque<(HandleToken, u32, u8, u32)>,
@@ -276,6 +409,8 @@ impl State {
         if self.policies.remove(&t).is_some_and(|p| p.enabled) {
             self.any_enabled = self.policies.values().any(|p| p.enabled);
         }
+        if self.gate.is_some_and(|seat| seat.token == t) { self.gate = None; }
+        if self.frozen(t) { self.gate_peer = None; }
         self.remote.retain(|&(token, ..)| token != t);
         self.rigs.remove(&t);
         self.colliders.remove(&t);
@@ -494,7 +629,8 @@ impl Mount {
         let mut f = fnv_phys::Filter::default();
         f.exclude_layers.insert(fnv_phys::layers::TRIGGER);
         f.exclude.extend(self.phys.into_iter().chain(self.rig_ref).map(fnv_phys::Key::Ref));
-        if let Some(c) = &phys.player {
+        // A host waiting on foot at the exit is an obstacle, like any other bystander.
+        if let Some(c) = phys.player.as_ref().filter(|_| self.phys.is_none() || self.riders.contains_key(&PLAYER_REF)) {
             f.exclude.push(c.key());
         }
         for &a in self.riders.keys() {
@@ -634,6 +770,9 @@ pub(crate) fn pick(
         }
     }
     let mesh = ride.as_deref().and_then(|r| bikes.door_ride(r));
+    // A guest at the bars uses the local pillion representation. Permit
+    // targeting only to explain the refusal, never to send a bike intent.
+    st.doors.guest_bike = st.coop_guest_mode && ride.as_deref().is_some_and(|r| r.lamp_driver_root().is_some());
     st.doors.ride = mesh;
     // Kinematic drive writes the ECS root directly, bypassing UpdateMeshInstance.
     if let Some(r) = mesh.filter(|r| st.doors.policy(r.token).0 && !st.doors.frozen(r.token)) {
@@ -699,7 +838,7 @@ pub(crate) fn pick(
         let physics = phys.as_deref_mut()?;
         let here = loc.as_deref()?;
         if here.interior.is_some()
-            || mesh.is_some_and(|r| !r.driver || st.coop_guest_mode)
+            || mesh.is_some_and(|r| !st.doors.guest_bike && (!r.driver || st.coop_guest_mode))
             || *state.get() != crate::PlayState::Playing
             || st.doors.pending.is_some()
         {
@@ -846,16 +985,25 @@ fn notify_runtime(
     trip: &Trip,
     phase: &'static str,
 ) -> bool {
+    dispatch_door(rt, sim, trip, phase, true)
+}
+
+// A negotiated gate needs a positive mod verdict. Existing local notifications
+// retain their behavior when there is no mod runtime or it is already in use.
+fn dispatch_door(
+    rt: &mut crate::script::Runtime, sim: &mut SimState, trip: &Trip, phase: &'static str,
+    unavailable: bool,
+) -> bool {
     let Some(host) = rt.codemods.as_deref().and_then(|s| s.host.clone()) else {
-        return true;
+        return unavailable;
     };
     let Ok(mut guard) = host.try_lock() else {
-        return true;
+        return unavailable;
     };
     let mut event = trip.event.clone();
     event.phase = phase;
     crate::script::with_world(rt, sim, |rt| {
-        guard.dispatch_door(&mut rt.game, &trip.mount.owner, &event)
+        guard.dispatch_door_with_fallback(&mut rt.game, &trip.mount.owner, &event, unavailable)
     })
 }
 impl Phase2dBridge {
@@ -1051,6 +1199,7 @@ impl Phase2dBridge {
     pub(crate) fn cancel_door(&self, travel: Travel) {
         let mut st = self.lock();
         if st.doors.pending.as_ref().is_some_and(|p| p.travel == travel && p.event.phase != "placed") {
+            st.doors.gate_peer = None;
             st.doors.pending = None;
         }
     }
@@ -1063,7 +1212,9 @@ impl Phase2dBridge {
         let trip = self.lock().doors.pending.clone();
         if let Some(t) = trip.filter(|t| t.event.phase == "placed") {
             notify(script, sim, &t, "done");
-            self.lock().doors.pending = None;
+            let mut st = self.lock();
+            st.doors.gate_peer = None;
+            st.doors.pending = None;
         }
     }
 }
@@ -1391,7 +1542,9 @@ impl Phase2dBridge {
             (st.doors.pending.clone()?, st.doors.project)
         };
         if trip.travel != travel {
-            self.lock().doors.pending = None;
+            let mut st = self.lock();
+            st.doors.gate_peer = None;
+            st.doors.pending = None;
             return None;
         }
         let m = &trip.mount;
@@ -1412,11 +1565,25 @@ impl Phase2dBridge {
                 }
             });
             st.doors.pending = None;
+            st.doors.gate_peer = None;
             return None;
         }
         let replica = trip.event.phase == "replica";
+        let gate = trip.event.phase == "gate-host";
         let landing = if replica {
             Some((trip.event.pos, trip.event.rot))
+        } else if gate {
+            // Recheck the exact staged footprint against the live scene, then
+            // search for another safe position if a new obstacle appeared.
+            let pos = Vec3::from_array(trip.travel.feet);
+            let marker = Vec3::from_array(trip.event.pos);
+            let q = Quat::from_array(trip.event.rot);
+            let clear = landing_check(phys, m, marker, q, false)(pos).ok();
+            clear.map(|p| (p.to_array(), trip.event.rot)).or_else(|| {
+                let mut fallback = trip.clone();
+                fallback.travel.feet = trip.event.pos;
+                placement(phys, &fallback, None)
+            })
         } else {
             placement(phys, &trip, project.as_ref())
         };
@@ -1435,7 +1602,7 @@ impl Phase2dBridge {
                 trip.event.door
             );
             if let Some(corner) = rides.corner.as_deref_mut() {
-                corner.push(Note { text: NO_ROOM.into(), ..Note::default() });
+                corner.push(Note { text: fnv_util::words::tr(NO_ROOM).into(), ..Note::default() });
             }
             let forward = m.forward(m.rot);
             let back = Travel {
@@ -1446,7 +1613,8 @@ impl Phase2dBridge {
                 pitch_deg: None,
             };
             let mut st = self.lock();
-            st.doors.pending = if m.mesh.is_some() {
+            if gate { st.doors.gate_blocked = st.doors.gate_peer.take(); }
+            st.doors.pending = if m.mesh.is_some() || gate || trip.event.phase == "remote-car" {
                 trip.travel = back;
                 trip.event.phase = "return";
                 Some(trip)
@@ -1455,12 +1623,18 @@ impl Phase2dBridge {
             };
             return Some(back);
         };
+        if gate {
+            let cell = FormId(trip.event.to_cell);
+            trip.event.to_cell = sim.refs.exterior_cell_at(cell, pos).unwrap_or(cell).0;
+        }
         trip.event.pos = pos;
         trip.event.rot = rot;
         if !matches!(trip.event.phase, "scripted" | "replica") {
             let cell = Some(FormId(trip.event.to_cell));
             if let Ok(p) = sim.world.get(FormId::PLAYER_REF) {
-                p.pos = pos;
+                p.pos = if gate {
+                    m.riders[&PLAYER_REF].world(pos, rot)
+                } else { pos };
                 p.cell = cell;
                 p.rot[2] = travel.heading_deg.to_radians();
             }
@@ -1604,6 +1778,13 @@ impl Phase2dBridge {
     pub fn release_guest_rider(&self, peer: u8, actors: [u32; 2]) {
         let mut st = self.lock();
         st.doors.remote.retain(|r| r.2 != peer);
+        if st.doors.gate_blocked.is_some_and(|(id, _)| id == peer) { st.doors.gate_blocked = None; }
+        if st.doors.gate_peer.is_some_and(|(id, _)| id == peer) {
+            st.doors.gate_peer = None;
+            if st.doors.pending.as_ref().is_some_and(|t| t.event.phase == "gate-ready") {
+                st.doors.pending = None;
+            }
+        }
         st.doors.arrivals.retain(|(actor, ..)| !actors.contains(actor));
         for policy in st.doors.policies.values_mut() {
             policy.riders.retain(|actor, _| !actors.contains(actor));
@@ -1739,6 +1920,13 @@ impl Phase2dState {
         })
     }
 }
+fn stage_routes(
+    routes: Vec<GateMove>, mut stage: impl FnMut(GateMove) -> Option<GateMove>,
+) -> Option<Vec<(GateMove, GateMove)>> {
+    if routes.is_empty() { return None }
+    routes.into_iter().map(|m| stage(m).map(|landing| (m, landing))).collect()
+}
+
 fn valid_intent(
     owner: crate::vehicle_custom::VehicleOwner,
     peer: u8,
@@ -1748,16 +1936,16 @@ fn valid_intent(
     locked: bool,
 ) -> bool {
     driver
-        && owner == crate::vehicle_custom::VehicleOwner::CoopPlayer(peer)
+        && (owner == crate::vehicle_custom::VehicleOwner::Player
+            || owner == crate::vehicle_custom::VehicleOwner::CoopPlayer(peer))
         && exterior
         && near
         && !locked
 }
 
-/// Whether `door` is not to be driven through on another player's word: its script may ask,
-/// refuse or start a quest first, and only a player who uses it by hand runs that.
+/// Scripted or unavailable doors may never use the legacy raw XTEL path.
 pub(crate) fn asks_its_script(sim: &mut SimState, script: Option<&mut crate::script::ScriptState>, door: u32) -> bool {
-    let Some(rt) = script.and_then(|s| s.rt.as_mut()) else { return false };
+    let Some(rt) = script.and_then(|s| s.rt.as_mut()) else { return true };
     let id = FormId(door);
     crate::script::with_world(rt, sim, |rt| {
         let g = &rt.game;
@@ -1766,6 +1954,134 @@ pub(crate) fn asks_its_script(sim: &mut SimState, script: Option<&mut crate::scr
 }
 
 impl Phase2dBridge {
+    pub(crate) fn guest_bike_at_gate(&self) -> bool {
+        let st = self.lock();
+        st.coop_guest_mode && st.doors.guest_bike && st.doors.ride.is_some()
+    }
+
+    pub(crate) fn ask_gate(&self, door: u32, here: Location, agreed: bool) -> bool {
+        if !agreed { return false }
+        let mut st = self.lock();
+        if !st.coop_guest_mode { return false }
+        let Some((token, _)) = st.doors.target.filter(|(_, p)| p.form_id == door) else { return false };
+        let Some(v) = st.vehicles.get(&token) else { return false };
+        if here.interior.is_some() || st.doors.ride.is_some() || st.doors.pending.is_some()
+            || st.doors.gate.is_some() || st.doors.follow.is_some() { return true }
+        let Some(driver) = driver_seat(v, PLAYER_REF) else { return true };
+        st.doors.gate = Some(GateSeat {
+            door, token, actor: PLAYER_REF, origin: here.world, driver, host_seat: None, ride: token.get(),
+        });
+        true
+    }
+
+    pub(crate) fn take_gate(&self) -> Option<GateSeat> { self.lock().doors.gate.take() }
+
+    pub(crate) fn gate_busy(&self) -> bool { self.lock().doors.pending.is_some() }
+
+    pub(crate) fn remote_car_crossing(&self) -> bool {
+        self.lock().doors.pending.as_ref().is_some_and(|p| p.mount.phys.is_some()
+            && matches!(p.event.phase, "gate-ready" | "gate-host" | "remote-car" | "return"))
+    }
+
+    pub(crate) fn take_gate_blocked(&self) -> Option<(u8, u32)> {
+        self.lock().doors.gate_blocked.take()
+    }
+
+    pub(crate) fn clear_gate(&self) {
+        let mut st = self.lock();
+        st.doors.gate = None;
+        st.doors.gate_blocked = None;
+        st.doors.gate_peer = None;
+        if st.doors.pending.as_ref().is_some_and(|p| p.event.phase == "gate-ready") {
+            st.doors.pending = None;
+        }
+    }
+
+    pub(crate) fn gate_current(&self, sim: &SimState, s: GateSeat) -> bool {
+        let st = self.lock();
+        st.coop_guest_mode && st.doors.pending.is_none() && st.doors.follow.is_none()
+            && st.doors.here == Some(SavedObjectSpace::Exterior(s.origin))
+            && st.vehicles.get(&s.token).and_then(|v| driver_seat(v, PLAYER_REF)) == Some(s.driver)
+            && link(sim, s.door, s.origin).is_some()
+            && st.mount_for(s.token, PLAYER_REF).zip(sim.refs.get(FormId(s.door)))
+                .is_some_and(|(m, d)| m.reaches(d.pos))
+    }
+
+    fn bind_gate(
+        &self, sim: &SimState, phys: &PhysState, who: GateDriver, scripted: bool,
+    ) -> Result<(GateSeat, Trip, HostAtGate), GateNotice> {
+        use GateNotice::{Foot, Retry};
+        let GateDriver { peer, actor, origin, feet, door, ride, .. } = who;
+        let st = self.lock();
+        if st.coop_guest_mode || st.doors.pending.is_some() || st.doors.follow.is_some()
+            || !sim.present(door) || actor == PLAYER_REF { return Err(Retry) }
+        let d = sim.refs.get(FormId(door)).ok_or(Foot)?;
+        if d.flags & fnv_sim::refs::INACCESSIBLE != 0 || !sim.base_of(door).and_then(|id| sim.forms.get(id))
+            .is_some_and(|f| matches!(f.data, BaseData::Door(_))) { return Err(Foot) }
+        let mut cars = st.vehicles.iter().filter(|(_, v)| v.seats.contains(&Some(actor)));
+        let (&token, v) = cars.next().ok_or(Retry)?;
+        if cars.next().is_some() || v.remote_riders.get(&peer) != Some(&actor)
+            || !valid_intent(v.vehicle_owner, peer, true, true, true, false)
+            || st.home_space(v).is_some_and(|w| w != SavedObjectSpace::Exterior(origin)) { return Err(Retry) }
+        let driver = driver_seat(v, actor).ok_or(Retry)?;
+        let host_seat = v.seats.iter().position(|a| *a == Some(PLAYER_REF));
+        let mut mount = st.mount_for(token, actor).ok_or(Retry)?;
+        if host_seat.is_none() { mount.riders.remove(&PLAYER_REF); }
+        let distance = Vec3::from_array(feet).distance(Vec3::from_array(d.pos));
+        if !distance.is_finite() || !mount.reaches(d.pos)
+            || distance > mount.reach + 2. * mount.half.length() + 2. * M { return Err(Retry) }
+        let seat = GateSeat { door, origin, actor, token, driver, ride, host_seat };
+        let trip = gate_trip(sim, seat, mount).ok_or(Foot)?;
+        let host = host_at_gate(v, phys, origin, trip.travel, scripted)?;
+        Ok((seat, trip, host))
+    }
+
+    pub(crate) fn prepare_gate(
+        &self, rt: &mut crate::script::Runtime, sim: &mut SimState, world: &mut GateWorld<'_>,
+        who: GateDriver, expected: Option<GateSeat>, items: &BTreeMap<FormId, i32>,
+    ) -> Result<(GateSeat, PreparedGate), GateNotice> {
+        use GateNotice::{Foot, Retry, Room};
+        let door = FormId(who.door);
+        let scripted = crate::script::with_world(rt, sim, |rt| rt.game.door_has_activate_block(door));
+        let (seat, trip, host) = self.bind_gate(sim, world.phys, who, scripted)?;
+        if expected.is_some_and(|old| seat != old) || rt.game.loading { return Err(Retry) }
+        let locked = |sim: &SimState| sim.world.lock_of(door).is_some_and(|lock| lock.locked
+            && (host == HostAtGate::Waiting || lock.key.is_none_or(|k| items.get(&k).is_none_or(|n| *n <= 0))));
+        if locked(sim) { return Err(GateNotice::Locked) }
+        let routes = crate::script::with_world(rt, sim, |rt| {
+            let g = &mut rt.game;
+            if g.activation_refused(door) || g.parent_activate_only(door) || g.culled(door)
+                || g.player_interaction_disabled(door) || !g.present(door) { return None }
+            g.mounted_routes(door)
+        }).ok_or(Foot)?;
+        if !dispatch_door(rt, sim, &trip, "request", false) { return Err(Retry) }
+        let (current, trip, now) = self.bind_gate(sim, world.phys, who, scripted)?;
+        if current != seat || now != host || locked(sim) { return Err(Retry) }
+        let project = self.lock().doors.project;
+        let routes = stage_routes(routes, |m| {
+            use crate::activate::outcome::{destination, Destination};
+            if !m.pos.iter().chain(&m.rot).all(|n| n.is_finite()) { return None }
+            let Destination::Exterior { world: dest } = destination(world.play.index, Some(m.cell)) else { return None };
+            if sim.refs.world_of(m.cell) != Some(FormId(dest)) { return None }
+            let mut probe = trip.clone();
+            probe.travel = gate_travel(Some(dest), m);
+            probe.event.to_cell = m.cell.0;
+            probe.event.to_worldspace = dest;
+            let projected = project.as_ref().filter(|_| m.pos == trip.travel.feet);
+            let (pos, _) = if world.phys.location().world == dest && world.phys.ready_around(m.pos) {
+                placement(world.phys, &probe, projected)?
+            } else {
+                let phys = &world.phys;
+                let mut staged = phys.staged_like(world.play, probe.travel.destination(phys.location()));
+                staged.load_arrival(&crate::phys::LoadCtx { d: world.play, sim, data: Some(world.data?) }, m.pos);
+                placement(&mut staged, &probe, projected)?
+            };
+            let cell = sim.refs.exterior_cell_at(m.cell, pos).unwrap_or(m.cell);
+            Some(GateMove { cell, pos, ..m })
+        }).ok_or(Room)?;
+        Ok((seat, PreparedGate { trip, host, routes }))
+    }
+
     /// `on_foot`: its script has the say ([`asks_its_script`]), so the host is not asked.
     pub(crate) fn guest_door(&self, door: u32, unlocked: bool, on_foot: bool) -> bool {
         let mut st = self.lock();
@@ -1924,7 +2240,29 @@ pub(crate) fn remote_doors(
         messages.write(crate::loading::TravelRequest(travel));
     };
     let here = phys.location();
-    let (trip, project, driver_actor) = {
+    // The negotiated request already passed the callback and (when
+    // aboard) ran the script. Consume it once, never via raw activation.
+    let approved = {
+        let mut st = b.lock();
+        let owner = st.doors.gate_peer;
+        let ready = st.doors.pending.as_ref().filter(|t| t.event.phase == "gate-ready");
+        if let Some(t) = ready {
+            let driver = owner.and_then(|(peer, _)| st.vehicles.get(&t.mount.token)?.remote_riders.get(&peer).copied());
+            let Some(actor) = driver.filter(|a| t.mount.riders.contains_key(a)) else {
+                st.doors.pending = None;
+                st.doors.gate_peer = None;
+                return;
+            };
+            let mut trip = t.clone();
+            trip.event.phase = "gate-host";
+            st.doors.pending = Some(trip.clone());
+            Some((trip, st.doors.project, actor))
+        } else { None }
+    };
+    let negotiated = approved.is_some();
+    let (trip, project, driver_actor) = if let Some(ready) = approved {
+        ready
+    } else {
         let mut st = b.lock();
         if st.coop_guest_mode {
             if let Some(t) = st.take_follow(sim, here) {
@@ -1941,15 +2279,14 @@ pub(crate) fn remote_doors(
         if here.interior.is_some() {
             return;
         }
-        let Some(mount) = st.mount_for(token, actor) else {
+        let Some(mut mount) = st.mount_for(token, actor) else {
             return;
         };
         let (owner, driver) = if let Some(v) = st.vehicles.get(&token) {
+            if !v.seats.contains(&Some(PLAYER_REF)) { mount.riders.remove(&PLAYER_REF); }
             (
                 v.vehicle_owner,
-                v.seats.iter().zip(&v.spec.seats).any(|(a, s)| {
-                    *a == Some(actor) && s.role == fnv_codemod::phase2d::SeatRole::Driver
-                }),
+                v.remote_riders.get(&peer) == Some(&actor) && driver_seat(v, actor).is_some(),
             )
         } else {
             // The host mod assigns a declared rig's driver. The peer cannot name an actor or a rig.
@@ -1965,7 +2302,13 @@ pub(crate) fn remote_doors(
             return;
         };
         let Some(tp) = d.teleport else { return };
-        let origin = st.doors.worlds.get(&token).copied().unwrap_or(here.world);
+        // The host may have walked through first. Before the car's first gate only
+        // its saved object knows which side it is on. Keep the rig fallback.
+        let origin = match st.vehicles.get(&token).and_then(|v| st.home_space(v)) {
+            Some(SavedObjectSpace::Exterior(world)) => world,
+            Some(SavedObjectSpace::Interior(_)) => return,
+            None => st.doors.worlds.get(&token).copied().unwrap_or(here.world),
+        };
         let dest = link(sim, door, origin);
         let near = mount.reaches(d.pos);
         let locked = !matches!(
@@ -1989,6 +2332,11 @@ pub(crate) fn remote_doors(
             heading_deg: crate::activate::outcome::heading_deg(tp.rot),
             pitch_deg: None,
         };
+        let car = st.vehicles.get(&token);
+        if let Some(v) = car {
+            if host_at_gate(v, phys, origin, travel, false).is_err() { return }
+        }
+        let rider = if car.is_some() && mount.riders.contains_key(&PLAYER_REF) { PLAYER_REF } else { actor };
         let event = DoorEvent {
             token,
             kind: mount.kind(),
@@ -1997,10 +2345,10 @@ pub(crate) fn remote_doors(
             from_cell,
             to_cell,
             to_worldspace,
-            phase: "start",
+            phase: if car.is_some() { "remote-car" } else { "start" },
             pos: mount.pos,
             rot: mount.rot,
-            seat_pos: mount.riders[&actor].world(mount.pos, mount.rot),
+            seat_pos: mount.riders[&rider].world(mount.pos, mount.rot),
         };
         let trip = Trip {
             departed: false,
@@ -2009,30 +2357,37 @@ pub(crate) fn remote_doors(
             travel,
             origin,
         };
+        if car.is_some() && !trip.mount.riders.contains_key(&PLAYER_REF)
+            && placement(phys, &trip, st.doors.project.as_ref()).is_none() { return }
         st.doors.pending = Some(trip.clone());
         (trip, st.doors.project, actor)
     };
-    if !notify(script.as_deref_mut(), sim, &trip, "request") {
-        b.lock().doors.pending = None;
-        return;
+    if !negotiated {
+        if !notify(script.as_deref_mut(), sim, &trip, "request") {
+            b.lock().doors.pending = None;
+            return;
+        }
+        notify(script.as_deref_mut(), sim, &trip, "start");
     }
-    notify(script.as_deref_mut(), sim, &trip, "start");
     if trip.mount.riders.contains_key(&PLAYER_REF) {
         send(trip.travel);
         return;
     }
-    // An unmounted host never changes location. Resolve the landing in a separate physics world.
-    let mut destination = phys.staged_like(play, trip.travel.destination(here));
-    destination.load_arrival(
-        &crate::phys::LoadCtx {
-            d: play,
-            sim,
-            data: data.as_deref(),
-        },
-        trip.travel.feet,
-    );
+    // Waiting cars land in current physics, including the host's body.
+    // The old declared-rig path still stages a separate scene.
+    let mut staged = None;
+    let landing = if trip.mount.phys.is_some() {
+        placement(phys, &trip, project.as_ref())
+    } else {
+        let destination = staged.insert(phys.staged_like(play, trip.travel.destination(here)));
+        destination.load_arrival(
+            &crate::phys::LoadCtx { d: play, sim, data: data.as_deref() },
+            trip.travel.feet,
+        );
+        placement(destination, &trip, project.as_ref())
+    };
     let mut trip = trip;
-    if let Some((pos, rot)) = placement(&mut destination, &trip, project.as_ref()) {
+    if let Some((pos, rot)) = landing {
         let world = trip.event.to_worldspace;
         if b.lock().relocate(phys, &trip.mount, world, pos, rot) {
             trip.event.pos = pos;
@@ -2053,7 +2408,9 @@ pub(crate) fn remote_doors(
                 if !st.doors.frozen(trip.mount.token) {
                     return;
                 }
-                if st.adopt_clear_pose(&mut destination, &trip.mount, &mut trip.event, driver_actor) {
+                if staged.as_mut().is_some_and(|destination| {
+                    st.adopt_clear_pose(destination, &trip.mount, &mut trip.event, driver_actor)
+                }) {
                     for (&actor, &seat) in &trip.mount.riders {
                         if let Ok(r) = sim.world.get(FormId(actor)) {
                             r.pos = seat.world(trip.event.pos, trip.event.rot);
@@ -2065,8 +2422,13 @@ pub(crate) fn remote_doors(
             }
             notify(script.as_deref_mut(), sim, &trip, "done");
         }
+    } else if negotiated {
+        let mut st = b.lock();
+        st.doors.gate_blocked = st.doors.gate_peer.take();
     }
-    b.lock().doors.pending = None;
+    let mut st = b.lock();
+    st.doors.gate_peer = None;
+    st.doors.pending = None;
 }
 
 #[cfg(test)]
@@ -2614,7 +2976,7 @@ pub(crate) mod tests {
         let mut sim = gate_between_two_worlds();
         let mut plain = crate::script::ScriptState::over_no_plugins();
         assert!(!asks_its_script(&mut sim, Some(&mut plain), 42));
-        assert!(!asks_its_script(&mut sim, None, 42), "no scripts run at all");
+        assert!(asks_its_script(&mut sim, None, 42), "no runtime cannot authorize a raw remote intent");
         let mut scripted = crate::script::ScriptState::over_plugins(play.lo.plugins);
         assert!(asks_its_script(&mut sim, Some(&mut scripted), 42));
     }
@@ -2652,6 +3014,10 @@ pub(crate) mod tests {
         assert!(!bridge.request_door(&mut sim, None, 42, here));
 
         aim_from(own);
+        for agreed in [false, true] {
+            assert!(!bridge.ask_gate(42, here, agreed), "own horse stays local with either host");
+            assert!(bridge.take_gate().is_none() && bridge.take_door_intent().is_none());
+        }
         for on_foot in [false, true] {
             assert!(!bridge.guest_door(42, true, on_foot), "the door is used in this game, as on foot");
         }
@@ -2867,6 +3233,239 @@ pub(crate) mod tests {
         (b, t)
     }
 
+    fn remote_car_at_gate(aboard: bool) -> (World, Phase2dBridge, HandleToken) {
+        use fnv_sim::forms::{BaseData, Door};
+        let (b, t) = seated_player();
+        if !aboard {
+            b.engine_dismount_actor(t, PLAYER_REF).unwrap();
+        }
+        b.engine_mount_actor(t, 0, 99).unwrap();
+        b.bind_remote_rider(t, 1, 99);
+        {
+            let mut st = b.lock();
+            st.doors.configure(super::super::tests::owner("test"), t, true, 4.);
+            st.vehicles.get_mut(&t).unwrap().vehicle_owner = crate::vehicle_custom::VehicleOwner::CoopPlayer(1);
+        }
+        let refs = gate_between_two_worlds().refs;
+        let mut forms = fnv_sim::FormStore::default();
+        let mut door = crate::activate::tests::base(0x100, Some("Gate"), BaseData::Door(Door {
+            automatic: false, minimal_use: false,
+        }));
+        door.sig = *b"DOOR";
+        forms.sigs.insert(door.id, door.sig);
+        forms.bases.insert(door.id, door);
+        let forms: &'static fnv_sim::FormStore = Box::leak(Box::new(forms));
+        let sim = SimState { forms, refs, world: fnv_sim::World::new(forms, refs, default()) };
+        let mut world = World::new();
+        world.insert_resource(crate::script_draw::tests::play_over(&[]));
+        world.insert_resource(crate::script::ScriptState::over_no_plugins());
+        world.insert_resource(sim);
+        world.insert_resource(b.clone());
+        world.init_resource::<crate::loading::Loading>();
+        world.init_resource::<Messages<crate::loading::TravelRequest>>();
+        world.init_resource::<crate::furniture::PlayerSeat>();
+        world.insert_resource(Player {
+            heading: 0., pitch: 0., eye_height: 0., feet: [0.; 3],
+            body_eye: None, body_view: None, placed: None,
+        });
+        world.init_resource::<PhysState>();
+        world.resource_mut::<PhysState>().worldspace = 1;
+        (world, b, t)
+    }
+
+    #[test]
+    fn remote_car_follows_a_host_who_walked_through_first() {
+        use bevy::ecs::system::RunSystemOnce;
+        use crate::phys::cells::{wanted, PhysCell};
+        let (mut world, b, t) = remote_car_at_gate(false);
+        let attempt = |world: &mut World| {
+            b.queue_driver_door(t, 99, 1, 42);
+            world.run_system_once(remote_doors).unwrap();
+            assert!(!b.lock().doors.frozen(t));
+            assert!(world.resource::<Messages<crate::loading::TravelRequest>>().is_empty());
+            b.take_door_placement()
+        };
+        // Host outside, then across but still loading, then no ground.
+        assert!(attempt(&mut world).is_none());
+        world.run_system_once(pre_physics_vehicles).unwrap();
+        let pid = b.lock().vehicles[&t].phys_id;
+        assert!(world.resource::<PhysState>().world.vehicle_state(pid).is_some());
+        world.resource_mut::<PhysState>().worldspace = 2;
+        world.run_system_once(pre_physics_vehicles).unwrap();
+        assert!(world.resource::<PhysState>().world.vehicle_state(pid).is_none());
+        assert!(attempt(&mut world).is_none());
+        for (x, y) in wanted((0, 0)) {
+            world.resource_mut::<PhysState>().cells.insert(PhysCell::Exterior(x, y), default());
+        }
+        assert!(attempt(&mut world).is_none());
+        assert_eq!(b.lock().vehicles[&t].last_state.pos, [0.; 3]);
+        assert!(b.still_riding(t, 99));
+        assert!(world.resource_mut::<PhysState>().world.add_static_box(
+            500, [500., 600., -10.], [300., 300., 10.],
+        ));
+        let (token, dest, pos, _) = attempt(&mut world).unwrap();
+        assert_eq!((token, dest), (t, 2));
+        assert!(b.still_riding(t, 99));
+        world.run_system_once(pre_physics_vehicles).unwrap();
+        let road = &world.resource::<PhysState>().world;
+        assert!(road.vehicle_state(pid).is_some());
+        assert_eq!(road.driven_vehicle_anchors().len(), 2);
+        let saved = b.build_save_section(world.resource::<SimState>()).unwrap();
+        assert_eq!(saved.vehicles.len(), 1);
+        assert_eq!(saved.vehicles[0].pos, pos);
+        assert_eq!(saved.vehicles[0].object.as_ref().unwrap().space, Some(SavedObjectSpace::Exterior(2)));
+        // The old door no longer starts in the car's world.
+        assert!(attempt(&mut world).is_none());
+    }
+
+    #[test]
+    fn remote_car_with_host_aboard_still_requests_host_travel() {
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut world, b, t) = remote_car_at_gate(true);
+        b.queue_driver_door(t, 99, 1, 42);
+        world.run_system_once(remote_doors).unwrap();
+        assert_eq!(world.resource::<Messages<crate::loading::TravelRequest>>().len(), 1);
+        assert!(b.lock().doors.frozen(t));
+        assert!(b.take_door_placement().is_none());
+    }
+
+    #[test]
+    fn mounted_gate_binds_driver_title_and_host_before_dispatch() {
+        let (world, bridge, token) = remote_car_at_gate(true);
+        let sim = world.resource::<SimState>();
+        let phys = world.resource::<PhysState>();
+        bridge.lock().vehicles.get_mut(&token).unwrap().vehicle_owner = crate::vehicle_custom::VehicleOwner::Player;
+        {
+            let mut st = bridge.lock();
+            let v = st.vehicles.get_mut(&token).unwrap();
+            let mut rear = v.spec.seats[1].clone();
+            rear.local_pos = [20., -40., 25.];
+            v.spec.seats.push(rear);
+            v.seats.push(Some(0xCAFE));
+        }
+        let bind = |peer, origin, feet, ride| bridge.bind_gate(sim, phys, GateDriver {
+            peer, actor: 99, origin, feet, door: 42, ride, seq: 1,
+        }, true);
+        assert!(bind(2, 1, [0.; 3], 7).is_err());
+        assert!(bind(1, 2, [0.; 3], 7).is_err());
+        assert!(bind(1, 1, [9000.; 3], 7).is_err());
+        let (seat, trip, host) = bind(1, 1, [0.; 3], 7).unwrap();
+        assert_ne!(bind(1, 1, [0.; 3], 8).unwrap().0, seat, "another local ride");
+        assert_eq!(host, HostAtGate::Aboard);
+        assert_eq!(seat.host_seat, Some(1));
+        assert_eq!(seat.driver, 0);
+        assert_ne!(seat, GateSeat { driver: 2, ..seat });
+        assert_ne!(seat, GateSeat { door: 43, ..seat });
+        assert_ne!(seat, GateSeat { token: HandleToken::new(800).unwrap(), ..seat });
+        assert_ne!(seat, GateSeat { actor: 100, ..seat });
+        assert!(trip.mount.riders.contains_key(&PLAYER_REF));
+        assert!(trip.mount.riders.contains_key(&99));
+        assert!(trip.mount.riders.contains_key(&0xCAFE), "rear companion in the landing check");
+        assert_ne!(trip.mount.riders[&0xCAFE].world([90.; 3], trip.mount.rot), trip.mount.pos);
+        bridge.lock().vehicles.get_mut(&token).unwrap().vehicle_owner = crate::vehicle_custom::VehicleOwner::CoopPlayer(1);
+        assert!(bind(1, 1, [0.; 3], 7).is_ok());
+        bridge.lock().doors.pending = Some(trip);
+        assert!(bind(1, 1, [0.; 3], 7).is_err(), "second use during travel");
+        bridge.lock().doors.pending = None;
+        bridge.engine_dismount_actor(token, PLAYER_REF).unwrap();
+        assert!(matches!(bind(1, 1, [0.; 3], 7), Err(GateNotice::Host)));
+        assert!(!bridge.lock().doors.frozen(token));
+        assert_eq!(bridge.lock().vehicles[&token].seats[0], Some(99));
+        bridge.engine_dismount_actor(token, 99).unwrap();
+        assert!(bind(1, 1, [0.; 3], 7).is_err(), "button without driver");
+        bridge.release_guest_rider(1, [98, 99]);
+    }
+
+    #[test]
+    fn mounted_gate_stages_every_possible_exit_or_never_dispatches() {
+        let direct = GateMove { cell: FormId(0x201), pos: [3.; 3], rot: [0.; 3] };
+        let marker = GateMove { pos: [90.; 3], ..direct };
+        let mut calls = 0;
+        let mut runs = 0;
+        let routes = stage_routes(vec![direct, marker], |m| {
+            calls += 1;
+            (m == direct).then_some(m)
+        });
+        if routes.is_some() { runs += 1; }
+        assert_eq!((calls, runs), (2, 0));
+        assert!(stage_routes(vec![], Some).is_none());
+        let mut st = State::default();
+        st.depart_for_test(HandleToken::new(7).unwrap(), gate_travel(Some(2), direct));
+        let trip = st.pending.take().unwrap();
+        let mut physics = PhysState::default();
+        let blocked = stage_routes(vec![direct], |m| {
+            placement(&mut physics, &trip, None).map(|(pos, _)| GateMove { pos, ..m })
+        });
+        assert!(blocked.is_none(), "no ground in the staged destination");
+        assert_eq!(stage_routes(vec![marker], Some), Some(vec![(marker, marker)]));
+    }
+
+    #[test]
+    fn mounted_gate_bike_refusal_has_no_request() {
+        let bridge = Phase2dBridge::new();
+        bridge.set_coop_guest_mode(true);
+        let t = HandleToken::new(8).unwrap();
+        {
+            let mut st = bridge.lock();
+            st.doors.guest_bike = true;
+            st.doors.ride = Some(mesh_ride(t));
+            st.doors.target = Some((t, aim::Pick { form_id: 42, distance: 10., source: aim::Source::Collision }));
+        }
+        assert!(bridge.guest_bike_at_gate());
+        assert!(!bridge.ask_gate(42, Location { world: 1, interior: None }, true));
+        assert!(bridge.take_gate().is_none() && bridge.take_door_intent().is_none() && bridge.take_rig_intent().is_none());
+    }
+
+    #[test]
+    fn mounted_gate_host_beyond_allows_only_a_plain_loaded_exit() {
+        use crate::phys::cells::{wanted, PhysCell};
+        let (mut world, b, _) = remote_car_at_gate(false);
+        let mut phys = world.resource_mut::<PhysState>();
+        phys.worldspace = 2;
+        for (x, y) in wanted((0, 0)) {
+            phys.cells.insert(PhysCell::Exterior(x, y), default());
+        }
+        let who = GateDriver { peer: 1, actor: 99, origin: 1, feet: [0.; 3], door: 42, ride: 7, seq: 1 };
+        let sim = world.resource::<SimState>();
+        let phys = world.resource::<PhysState>();
+        assert!(matches!(b.bind_gate(sim, phys, who, true), Err(GateNotice::Foot)));
+        assert!(matches!(b.bind_gate(sim, phys, who, false), Ok((_, _, HostAtGate::Waiting))));
+        assert!(!b.gate_busy());
+    }
+
+    #[test]
+    fn mounted_gate_blocked_after_script_returns_seated_and_cannot_save_between() {
+        use bevy::ecs::system::RunSystemOnce;
+        fn arrive(
+            b: Res<Phase2dBridge>, mut phys: ResMut<PhysState>, mut player: ResMut<Player>,
+            mut sim: ResMut<SimState>, mut rides: DoorPlacement,
+        ) -> Option<Travel> {
+            let travel = b.lock().doors.pending.as_ref().unwrap().travel;
+            b.place_door(travel, &mut phys, &mut player, &mut sim, None, &mut rides)
+        }
+        let (mut world, b, token) = remote_car_at_gate(true);
+        let who = GateDriver { peer: 1, actor: 99, origin: 1, feet: [0.; 3], door: 42, ride: 7, seq: 12 };
+        let (_, mut trip, _) = b.bind_gate(world.resource::<SimState>(), world.resource::<PhysState>(), who, true).unwrap();
+        trip.event.phase = "gate-host";
+        trip.event.seat_pos = trip.mount.riders[&PLAYER_REF].world(trip.mount.pos, trip.mount.rot);
+        let source = trip.event.seat_pos;
+        {
+            let mut st = b.lock();
+            st.doors.pending = Some(trip);
+            st.doors.gate_peer = Some((1, 12));
+        }
+        assert!(crate::save::not_now(&world).is_some());
+        world.resource_mut::<PhysState>().worldspace = 2;
+        let back = world.run_system_once(arrive).unwrap().unwrap();
+        assert_eq!((back.world, back.feet), (Some(1), source));
+        assert_eq!(b.take_gate_blocked(), Some((1, 12)));
+        assert!(b.remote_car_crossing());
+        world.resource_mut::<PhysState>().worldspace = 1;
+        assert!(world.run_system_once(arrive).unwrap().is_none());
+        assert!(b.still_riding(token, 99) && b.still_riding(token, PLAYER_REF));
+        assert!(!b.remote_car_crossing() && b.take_door_placement().is_none());
+    }
+
     #[test]
     fn a_restarted_driver_loses_the_car_and_queued_door_but_the_passenger_stays() {
         let (bridge, token) = seated_player();
@@ -3039,9 +3638,10 @@ pub(crate) mod tests {
         assert_eq!(row.pos, [22.; 3]);
     }
     #[test]
-    fn only_owner_driver_at_unlocked_exterior_can_request() {
+    fn host_or_guest_title_still_requires_driver_and_exterior_reach() {
         use crate::vehicle_custom::VehicleOwner::CoopPlayer;
         assert!(valid_intent(CoopPlayer(1), 1, true, true, true, false));
+        assert!(valid_intent(crate::vehicle_custom::VehicleOwner::Player, 1, true, true, true, false));
         assert!(!valid_intent(CoopPlayer(2), 1, true, true, true, false));
         for (driver, ext, near, locked) in [
             (false, true, true, false),

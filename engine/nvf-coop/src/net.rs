@@ -143,6 +143,8 @@ pub const RIDER_POSE_FEATURE: u32 = features::RIDER_POSE;
 /// Negotiated: a guest tells the host which terminal item it chose
 /// (`engine/nvf-coop/features/guest-terminal-choice.wire`).
 pub const TERMINAL_CHOICE_FEATURE: u32 = features::TERMINAL_CHOICE;
+/// Per-link authority for mounted hand activation and its continuations.
+pub const MOUNTED_GATES_FEATURE: u32 = features::MOUNTED_GATES;
 
 pub const MAX_GUESTS: usize = 5;
 pub const SEND_HZ: u32 = 20;
