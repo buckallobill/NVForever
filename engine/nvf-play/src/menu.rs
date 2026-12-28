@@ -407,6 +407,39 @@ mod merchant_clear_tests {
         assert_eq!(merchant_stock(None, &mut sim, merchant), stock);
     }
 
+    #[test]
+    fn a_guest_keeps_a_damaged_gift_even_on_store_all() {
+        use crate::sim::test_world::{item_base, placed, sim};
+        let actor = FormId(0x301);
+        let (item, plain) = (FormId(0x302), FormId(0x303));
+        let mut base = item_base(item.0);
+        base.name = Some("Damaged".into());
+        let mut other = item_base(plain.0);
+        other.name = Some("Plain".into());
+        let mut sim = sim(vec![base, other], vec![placed(actor.0, FormId::PLAYER_BASE.0)]);
+        sim.world.add_item_at_condition(FormId::PLAYER_REF, item, 1, Some(0.4)).unwrap();
+        sim.world.add_item(FormId::PLAYER_REF, plain, 1).unwrap();
+        let mut script = crate::script::ScriptState::over_no_plugins();
+        let game = &mut script.rt.as_mut().unwrap().game;
+        game.coop_view.inventory_actor = Some(actor);
+        let mut m = MenuModel::open_container(&mut sim.world, actor).unwrap();
+        m.companion_pack = companion_pack(game, actor);
+        assert!(m.companion_pack);
+        assert!(!companion_pack(game, plain));
+        m.focus = Side::Player;
+        assert_eq!(m.selected_row(Side::Player).unwrap().item, item);
+        assert!(!apply_in_play(&mut m, &mut sim, Some(&mut script), Command::One).changed);
+        assert!(apply_in_play(&mut m, &mut sim, Some(&mut script), Command::StoreAll).changed);
+        assert_eq!(sim.world.item_count(actor, item).unwrap(), 0);
+        assert_eq!(sim.world.item_count(actor, plain).unwrap(), 1);
+        assert_eq!(sim.world.inventory_mut(FormId::PLAYER_REF).unwrap().groups().next().unwrap().1.condition, Some(0.4));
+        let game = &mut script.rt.as_mut().unwrap().game;
+        game.extra.entry(actor).or_default().dead = true;
+        assert!(!companion_pack(game, actor));
+        game.coop_view.inventory_actor = None;
+        assert!(!apply_in_play(&mut m, &mut sim, Some(&mut script), Command::TakeAll).changed);
+    }
+
     /// #7358: a container menu learns a Carry Weight only when it is a teammate's, so the
     /// companion's load shows while trading with it and no other container's does.
     #[test]
@@ -617,6 +650,7 @@ pub(crate) fn open_menus(
             MenuModel::open_container(&mut sim.world, FormId(c.container)).and_then(|mut m| {
                 m.respawn_warning = container_respawn_warning(&sim.world, FormId(c.container), game.map(|g| &g.mod_files));
                 m.teammate_capacity = capacity;
+                m.companion_pack = game.is_some_and(|g| companion_pack(g, FormId(c.container)));
                 if guest {
                     m.guest = true;
                     m.refresh(&mut sim.world)?;
@@ -1599,6 +1633,10 @@ fn publish_jip_menus(mut active: ResMut<ActiveMenu>, script: Option<ResMut<crate
     apply_jip_barter_overrides(&mut active, rt, &mut sim);
 }
 
+fn companion_pack(game: &fnv_game::Game<'_>, actor: FormId) -> bool {
+    game.coop_view.inventory_actor == Some(actor) && !game.is_dead(actor)
+}
+
 /// Apply a menu command with the same pre-pickup check as world activation.
 pub(crate) fn apply_in_play(
     model: &mut MenuModel,
@@ -1606,7 +1644,14 @@ pub(crate) fn apply_in_play(
     script: Option<&mut crate::script::ScriptState>,
     cmd: Command,
 ) -> model::Applied {
-    let Some(rt) = script.and_then(|s| s.rt.as_mut()) else { return model.apply(&mut sim.world, cmd) };
+    let rt = script.and_then(|s| s.rt.as_mut());
+    if model.companion_pack && command_moves_items(model, cmd)
+        && !rt.as_ref().is_some_and(|rt| matches!(model.mode, Mode::Container(a) if companion_pack(&rt.game, a)))
+    {
+        model.status = Some("Reopen the pack to trade again".into());
+        return model::Applied::default();
+    }
+    let Some(rt) = rt else { return model.apply(&mut sim.world, cmd) };
     // The model owns the live world during the command. Give it to the script
     // runtime for the callback, then continue with any changes the handler made.
     model.apply_with_pickup_guard(&mut sim.world, cmd, &mut |world, item, reference| {

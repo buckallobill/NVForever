@@ -94,6 +94,8 @@ pub mod game {
 pub struct Tables {
     /// A co-op session is on.
     pub on: bool,
+    /// A guest must discard its old companion menu on a host stream restart.
+    pub reset_companion_pack: bool,
     /// Follow the host's programme only on a negotiated radio link.
     pub radio_sync: bool,
     /// This player's id in it.

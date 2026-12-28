@@ -261,6 +261,20 @@ pub fn carry_perk_changes(host: &mut BTreeMap<FormId, u8>, before: &BTreeMap<For
     }
 }
 
+/// [design] The pack exchange sends only a base and count. Moving an item takes
+/// it off, and an unspecified condition already means full health.
+pub fn count_only_item(inv: &fnv_sim::inventory::Inventory, item: FormId) -> bool {
+    inv.groups().filter(|g| g.0 == item).all(|g| count_only_unit(g.1))
+}
+
+fn count_only_unit(mut extra: fnv_sim::inventory::Extra) -> bool {
+    extra.equipped = false;
+    if extra.condition == Some(1.0) {
+        extra.condition = None;
+    }
+    extra.is_plain()
+}
+
 /// Which of a guest's `moves` in its companion's inventory menu the host may do, in order,
 /// the companion holding `held` of each item to begin with: a move is of at least one, at
 /// most [`MOVES_MAX`] are taken, and a take is of what the companion holds then (the
@@ -272,7 +286,7 @@ pub fn judge_moves(mut held: BTreeMap<FormId, i32>, moves: &[(FormId, u16, bool)
         .map(|(i, &(item, count, take))| {
             let n = i32::from(count);
             let have = held.entry(item).or_insert(0);
-            if i >= MOVES_MAX || n < 1 || (take && *have < n) {
+            if i >= MOVES_MAX || n < 1 || (take && *have < n) || (!take && have.checked_add(n).is_none()) {
                 return false;
             }
             *have += if take { -n } else { n };
@@ -556,6 +570,8 @@ pub enum Request {
 pub struct View {
     /// The companions this guest leads, with their wheel switches ([`flags`]).
     pub led: BTreeMap<FormId, u8>,
+    /// The guest's open inventory picture, including moves draining on close.
+    pub inventory_actor: Option<FormId>,
     /// The companions' lines this guest may pick now, by companion.
     pub offers: BTreeMap<FormId, Vec<FormId>>,
     /// Requests for the engine to send to the host.
@@ -1204,20 +1220,25 @@ impl Game<'_> {
 
     // -- the companion's inventory, a guest's menu on the host's items --
 
+    fn coop_pack_check(&self, leader: CharacterId, actor: FormId) -> Result<(), Refusal> {
+        self.coop_leads_within_reach(leader, actor)?;
+        // A delayed wheel request must not trade with a body.
+        if self.is_dead(actor) {
+            return Err(Refusal::OutOfReach);
+        }
+        Ok(())
+    }
+
     /// The items of the companion `actor` that `leader` may see and move now (item, count),
     /// at most [`INVENTORY_MAX`], sorted. The host's world holds them; the guest's menu
     /// shows this list.
     pub fn coop_inventory_list(&mut self, leader: CharacterId, actor: FormId) -> Result<Vec<(FormId, i32)>, Refusal> {
-        self.coop_leads_within_reach(leader, actor)?;
-        let mut items: Vec<(FormId, i32)> = self
-            .world
-            .peek(actor)
-            .and_then(|s| s.inventory.as_ref())
-            .map(|i| i.iter().filter(|(_, n)| *n > 0).collect())
-            .unwrap_or_default();
-        items.sort();
-        items.truncate(INVENTORY_MAX);
-        Ok(items)
+        self.coop_pack_check(leader, actor)?;
+        let Ok(inv) = self.world.inventory_mut(actor) else { return Ok(Vec::new()) };
+        // A count-only take would be refused for the entire mixed stack.
+        // Do not lend the guest a plain copy while it waits for that refusal.
+        let hidden: BTreeSet<_> = inv.groups().filter(|g| !count_only_unit(g.1)).map(|g| g.0).collect();
+        Ok(inv.iter().filter(|(item, n)| *n > 0 && !hidden.contains(item)).take(INVENTORY_MAX).collect())
     }
 
     /// `leader` moved items in the companion `actor`'s inventory menu: `take` from the
@@ -1226,7 +1247,7 @@ impl Game<'_> {
     /// holds (a take), an item the game knows (a give: the guest's game took it from its own
     /// items). Returns the moves the host did not do, for the guest to put back.
     pub fn coop_inventory_moves(&mut self, leader: CharacterId, actor: FormId, moves: &[(FormId, u16, bool)]) -> Result<Vec<(FormId, u16, bool)>, Refusal> {
-        self.coop_leads_within_reach(leader, actor)?;
+        self.coop_pack_check(leader, actor)?;
         let held: BTreeMap<FormId, i32> = moves
             .iter()
             .map(|m| m.0)
@@ -1237,10 +1258,13 @@ impl Game<'_> {
             let n = i32::from(count);
             let done = ok
                 && if take {
-                    self.world.remove_item(actor, item, n).is_ok_and(|r| r == n)
+                    self.world.peek(actor).and_then(|s| s.inventory.as_ref())
+                        .is_some_and(|i| count_only_item(i, item) && i.count(item) >= n)
+                        && self.world.remove_item(actor, item, n).is_ok_and(|r| r == n)
                 } else {
-                    // The game says what is an item: anything else is not added.
-                    self.world.add_item(actor, item, n).is_ok()
+                    // An earlier take may have passed the count check but been refused.
+                    self.world.inventory_mut(actor).is_ok_and(|i| i.count(item).checked_add(n).is_some())
+                        && self.world.add_item(actor, item, n).is_ok()
                 };
             if !done {
                 refused.push((item, count, take));
@@ -1254,7 +1278,7 @@ impl Game<'_> {
     /// the inventory the menu shows to the list. The guest's own game never holds the real
     /// items of a companion it does not run, so this is a picture of the host's.
     pub fn coop_inventory_show(&mut self, actor: FormId, items: &[(FormId, i32)], open: bool) {
-        let have: Vec<(FormId, i32)> = self.world.peek(actor).and_then(|s| s.inventory.as_ref()).map(|i| i.iter().collect()).unwrap_or_default();
+        let have: Vec<(FormId, i32)> = self.world.inventory_mut(actor).map(|i| i.iter().collect()).unwrap_or_default();
         for (item, n) in have {
             let _ = self.world.remove_item(actor, item, n);
         }
@@ -1629,6 +1653,20 @@ mod tests {
         let want = party_perks(after.iter().enumerate().filter(|(j, _)| *j != 0).map(|(_, l)| l.as_slice()));
         assert!(!want.contains(&rex), "the perk of a companion who left is not wanted");
         assert!(want.contains(&veronica) && want.contains(&boone));
+    }
+
+    #[test]
+    fn a_count_only_exchange_cannot_flatten_a_mixed_stack() {
+        use fnv_sim::inventory::{Extra, Inventory};
+        let mut inv = Inventory::default();
+        let item = FormId(1);
+        inv.add_extra(item, 1, Extra { equipped: true, condition: Some(1.0), ..Default::default() });
+        assert!(count_only_item(&inv, item));
+        inv.add_extra(item, 1, Extra { mods: 1, ..Default::default() });
+        assert!(!count_only_item(&inv, item));
+        inv.add_extra(FormId(2), 1, Extra { owner: Some(FormId(3)), ..Default::default() });
+        assert!(!count_only_item(&inv, FormId(2)));
+        assert_eq!(judge_moves(BTreeMap::from([(item, i32::MAX)]), &[(item, 1, false)]), [false]);
     }
 
     #[test]

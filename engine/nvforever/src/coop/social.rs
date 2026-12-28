@@ -551,6 +551,15 @@ fn send_party(tables: &mut Tables, waiting: &mut BTreeMap<u32, usize>, action: A
     *n += 1;
 }
 
+/// Leave only unsent pack moves for the guest to reverse on departure.
+fn disconnected(tables: &mut Tables) {
+    use nvf_play::coop_companions::Msg as Companion;
+    tables.actions_out.retain(|(_, kind, blob)| {
+        *kind == game::COMPANION && matches!(Companion::decode(blob), Some(Companion::InvMoves { .. }))
+    });
+    tables.reset_companion_pack = !tables.actions_out.is_empty();
+}
+
 /// The actions out and in (module notes), and the session [`Tables`] shows.
 pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard: Local<Vec<u8>>, arm: Option<Res<nvf_play::armwrestle_coop::ArmBodies>>) {
     let coop = &mut *coop;
@@ -559,7 +568,10 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
     let inbox = std::mem::take(&mut coop.actions_in);
     let Some(link) = coop.link.as_ref() else {
         if tables.on {
+            let queued = std::mem::take(&mut tables.actions_out);
             *tables = Tables::default();
+            tables.actions_out = queued;
+            disconnected(&mut tables);
         }
         return;
     };
@@ -623,13 +635,18 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
         tables.spots = spots;
     }
     if !on {
-        tables.actions_out.clear();
+        disconnected(&mut tables);
         return;
     }
     // The host's own drinking contest messages, noted for its checks before they go.
     super::drink::note_own(&tables);
     let mut waiting = BTreeMap::new();
     for (table, g, blob) in std::mem::take(&mut tables.actions_out) {
+        if !host && g == game::COMPANION && (tables.reset_companion_pack || !matches!(coop.leaving, super::leave::Leaving::No)) {
+            // Leave unsent moves for the guest to undo before it forgets the old pack.
+            tables.actions_out.push((table, g, blob));
+            continue;
+        }
         // A guest's sender byte is never read: the host stamps it.
         let from = if host { me.unwrap_or(0) } else { ANYONE };
         // The host's own invitations open a duel or trade its checks know of.
@@ -641,24 +658,17 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
         if g == game::CHAT && !chat {
             continue;
         }
-        let action = Action { game: g, from, table, blob };
         if g == game::PARTY {
             let to = host.then_some(table as u8);
-            send_party(&mut tables, &mut waiting, action, |item| link.send_reliable(to, item));
+            send_party(&mut tables, &mut waiting, Action { game: g, from, table, blob }, |item| link.send_reliable(to, item));
             continue;
         }
-        let Some(item) = action.encode() else {
-            warn!("co-op actions: an action of game {g} is too long to send");
-            continue;
-        };
-        // The host sends each negotiated player its own copy (`nvf_play::coop_chat`).
-        let to = (host && g == game::CHAT).then(|| u8::try_from(table).ok()).flatten();
+        // Older guests also act on companion replies addressed to somebody else.
+        let to = action_target(host, g, table);
         if host && g == game::CHAT && !to.is_some_and(|target| link.supports_peer(target, nvf_coop::net::CHAT_FEATURE)) {
             continue;
         }
-        if !link.send_reliable(to, item) {
-            warn!("co-op actions: the stream refused an action of game {g} (full)");
-        }
+        send_action(&mut tables, Action { game: g, from, table, blob }, |item| link.send_reliable(to, item));
     }
     for (id, item) in inbox {
         let Some(a) = Action::decode(&item) else { continue };
@@ -691,6 +701,33 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
     }
 }
 
+fn send_action(tables: &mut Tables, action: Action, send: impl FnOnce(Vec<u8>) -> bool) {
+    use nvf_play::coop_companions::Msg as Companion;
+    let g = action.game;
+    let Some(item) = action.encode() else {
+        warn!("co-op actions: an action of game {g} is too long to send");
+        return;
+    };
+    if send(item) {
+        return;
+    }
+    // A guest has just one stream. False means nothing was numbered.
+    // A host broadcast can already have reached some of its recipients.
+    if !tables.host && g == game::COMPANION && matches!(Companion::decode(&action.blob), Some(Companion::InvMoves { .. })) {
+        tables.actions_out.push((action.table, g, action.blob));
+    } else {
+        warn!("co-op actions: the stream refused an action of game {g} (full)");
+    }
+}
+
+fn action_target(host: bool, game: u8, table: u32) -> Option<u8> {
+    if host && matches!(game, game::PARTY | game::CHAT | game::COMPANION) {
+        u8::try_from(table).ok()
+    } else {
+        None
+    }
+}
+
 /// Whether the host passes a guest's action on to the other guests: not a party-mode request or
 /// a chat part (the host's alone), nor a guest's heard-stations list (only the host reads it).
 fn relays_to_guests(a: &Action) -> bool {
@@ -700,6 +737,101 @@ fn relays_to_guests(a: &Action) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pump_holds_a_leaving_guests_page_even_with_room_on_the_live_link() {
+        use nvf_coop::net::{Link, Session};
+        use nvf_coop::seam::{SharedSecret, Transport};
+        use nvf_play::coop_companions::Msg as Companion;
+        use std::net::{Ipv4Addr, SocketAddr};
+        use std::sync::mpsc::{channel, Receiver, Sender};
+
+        // A guest needs a Welcome to reach the send loop. Carry it in memory.
+        struct End(SocketAddr, Sender<(Vec<u8>, SocketAddr)>, Receiver<(Vec<u8>, SocketAddr)>);
+        impl Transport for End {
+            fn send_to(&self, bytes: &[u8], _: SocketAddr) -> std::io::Result<usize> {
+                let _ = self.1.send((bytes.to_vec(), self.0));
+                Ok(bytes.len())
+            }
+            fn recv_from(&mut self, buf: &mut [u8]) -> std::io::Result<Option<(usize, SocketAddr)>> {
+                let Ok((bytes, from)) = self.2.try_recv() else { return Ok(None) };
+                buf[..bytes.len()].copy_from_slice(&bytes);
+                Ok(Some((bytes.len(), from)))
+            }
+            fn local_addr(&self) -> std::io::Result<SocketAddr> { Ok(self.0) }
+        }
+        let (to_host, at_host) = channel();
+        let (to_guest, at_guest) = channel();
+        let addr = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let secret = || Box::new(SharedSecret::new(7).unwrap());
+        let mut host = Session::host_on(Box::new(End(addr(1), to_guest, at_host)), secret());
+        let mut guest = Session::join_on(Box::new(End(addr(2), to_host, at_guest)), secret(), &[addr(1)], 0, "", 9);
+        let now = Instant::now();
+        guest.tick(now);
+        host.tick(now);
+        guest.tick(now);
+        assert_eq!(guest.id(), Some(1));
+
+        let mut coop = Coop::new(String::new());
+        coop.link = Some(Link::new(guest).unwrap());
+        coop.leaving = crate::coop::leave::Leaving::Exit { since: 0.0, asked: false };
+        let mut app = App::new();
+        app.insert_resource(coop).init_resource::<Tables>().add_systems(Update, pump);
+        let page = Companion::InvMoves { actor: 1, moves: vec![(2, 1, true)] }.encode();
+        app.world_mut().resource_mut::<Tables>().actions_out.push((0, game::COMPANION, page.clone()));
+        app.update();
+        let tables = app.world().resource::<Tables>();
+        assert!(tables.on && !tables.host && !tables.reset_companion_pack);
+        assert_eq!(tables.actions_out, [(0, game::COMPANION, page)]);
+        app.world_mut().resource_mut::<Coop>().leaving = crate::coop::leave::Leaving::No;
+        app.update();
+        assert!(app.world().resource::<Tables>().actions_out.is_empty());
+    }
+
+    #[test]
+    fn a_full_guest_stream_keeps_the_page_until_one_send_succeeds_or_the_guest_leaves() {
+        use nvf_coop::rel::{Reliable, MAX_UNACKED};
+        use nvf_play::coop_companions::Msg as Companion;
+        let mut stream = Reliable::new();
+        for _ in 0..MAX_UNACKED {
+            assert!(stream.push(vec![1]));
+        }
+        let mut tables = Tables::default();
+        let blob = Companion::InvMoves { actor: 1, moves: vec![(2, 1, true), (3, 2, false)] }.encode();
+        let page = Action { game: game::COMPANION, from: ANYONE, table: 0, blob: blob.clone() };
+        send_action(&mut tables, page.clone(), |item| stream.push(item));
+        assert_eq!(tables.actions_out, [(0, game::COMPANION, blob.clone())]);
+        let (table, kind, queued) = tables.actions_out.pop().unwrap();
+        stream.acked(MAX_UNACKED as u32);
+        send_action(&mut tables, Action { table, game: kind, from: ANYONE, blob: queued }, |item| stream.push(item));
+        assert_eq!(stream.pending(), 1);
+        assert!(tables.actions_out.is_empty());
+
+        send_action(&mut tables, page, |_| false);
+        disconnected(&mut tables);
+        assert_eq!(tables.actions_out, [(0, game::COMPANION, blob)]);
+        assert!(tables.reset_companion_pack);
+    }
+
+    #[test]
+    fn leaving_keeps_only_unsent_pack_moves_for_rollback() {
+        use nvf_play::coop_companions::Msg as Companion;
+        let moves = Companion::InvMoves { actor: 1, moves: vec![(2, 1, true)] }.encode();
+        let mut tables = Tables::default();
+        tables.actions_out.push((0, game::COMPANION, moves.clone()));
+        tables.actions_out.push((0, game::COMPANION, Companion::InvOpen { actor: 1 }.encode()));
+        tables.actions_out.push((0, game::SOCIAL, vec![]));
+        disconnected(&mut tables);
+        assert!(tables.reset_companion_pack);
+        assert_eq!(tables.actions_out, [(0, game::COMPANION, moves)]);
+    }
+
+    #[test]
+    fn a_companion_reply_goes_to_one_guest_but_the_roster_goes_to_everyone() {
+        assert_eq!(action_target(true, game::COMPANION, 2), Some(2));
+        assert_eq!(action_target(true, game::COMPANION, game::EVERYONE), None);
+        assert_eq!(action_target(false, game::COMPANION, 0), None);
+    }
 
     #[test]
     fn the_host_keeps_a_guests_heard_list_from_the_other_guests() {
