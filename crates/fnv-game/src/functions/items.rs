@@ -57,6 +57,13 @@ pub fn add_item(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     story_items(g, ctx, |g| add_item_now(g, ctx, a))
 }
 
+// [design] On a shared choice the host alone pays a stage's cap grant.
+// The award can reach a second chooser before its own stage even runs.
+fn host_pays_caps(g: &Game, to: FormId, item: FormId, count: i32) -> bool {
+    to == FormId::PLAYER_REF && item == crate::coop_rewards::CAPS && count > 0
+        && g.coop_rewards.stage.is_some() && g.coop_rewards.choice.unit.is_some()
+}
+
 fn add_item_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let to = ctx.subject()?;
     let count = a.int(1)?;
@@ -65,6 +72,9 @@ fn add_item_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     }
     let silent = hide_flag(a, 2);
     for item in items(g, a.form(0)?) {
+        if host_pays_caps(g, to, item, count) {
+            continue;
+        }
         // A weapon or armour given by AddItem comes at 99.9% of its health [observed: the
         // peer's jip-fifth rows, a 10mm pistol 79.92 of 80, leather armour 149.85 of 150].
         let added = match g.data.sig(item) {
@@ -690,7 +700,7 @@ fn add_item_health_percent_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Valu
     let to = ctx.subject()?;
     let item = a.form(0)?;
     let count = a.int(1)?;
-    if count == 0 {
+    if count == 0 || host_pays_caps(g, to, item, count) {
         return none();
     }
     let health = a.num(2)?.clamp(0.0, 1.0) as f32;

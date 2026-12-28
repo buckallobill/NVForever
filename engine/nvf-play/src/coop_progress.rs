@@ -210,6 +210,7 @@ impl CoopProgress {
     /// slot was never empty between two updates.
     pub fn forget_join(&mut self, id: u8) {
         self.inbox.retain(|(from, item)| *from != id || !matches!(item, Shared::JointChoice { .. }));
+        self.returns.keep_copy(id, None);
         self.keep_unsent(id);
         self.joint_peers.remove(&id);
         self.joint_sat_out.remove(&id);
@@ -235,7 +236,7 @@ impl CoopProgress {
                 _ => return true,
             };
             if away.backlog.len() < Returns::KEEP_MAX {
-                away.backlog.push(copy.clone());
+                away.backlog.push((copy.clone(), 0));
             }
             live
         });
@@ -247,6 +248,17 @@ impl CoopProgress {
             let lost: Vec<_> = self.joint_peers.keys().copied().filter(|id| !self.connected.contains(id)).collect();
             for id in lost {
                 self.keep_unsent(id);
+            }
+            // A returning slot may get a live broadcast before its character
+            // is known. Mark only that exact award in each overlapping backlog.
+            // The sender keeps the replay for numbered links and failed sends.
+            if !self.returns.away.is_empty() {
+                let slots = self.connected.iter().filter(|&&id| id < 8).fold(0u8, |mask, &id| mask | (1 << id));
+                for w in &self.outbox {
+                    if let Shared::Reward { award, .. } = w {
+                        self.returns.live(*award, slots);
+                    }
+                }
             }
         }
         std::mem::take(&mut self.outbox)
@@ -284,7 +296,8 @@ struct Away {
     /// It sat out a questline then.
     sat_out: bool,
     since: std::time::Instant,
-    backlog: Vec<Shared>,
+    // Item and the slots already sent this award without a number.
+    backlog: Vec<(Shared, u8)>,
     warned: std::collections::BTreeSet<u32>,
 }
 
@@ -301,6 +314,31 @@ impl Returns {
     pub const WARN_FOR: std::time::Duration = std::time::Duration::from_secs(60);
     /// At most this much is kept for one player.
     pub const KEEP_MAX: usize = 2000;
+
+    fn live(&mut self, award: u64, slots: u8) {
+        for a in self.away.values_mut() {
+            if let Some((_, sent)) = a.backlog.iter_mut().rev().find(|(w, _)| matches!(w, Shared::Reward { award: n, .. } if *n == award)) {
+                *sent |= slots;
+            }
+        }
+    }
+
+    /// Keep the catch-up for a numbered or refused send, or for a new occupant.
+    pub fn keep_copy(&mut self, id: u8, award: Option<u64>) {
+        if id >= 8 {
+            return;
+        }
+        for a in self.away.values_mut() {
+            for (w, sent) in a.backlog.iter_mut().rev() {
+                if award.is_none() || matches!(w, Shared::Reward { award: n, .. } if Some(*n) == award) {
+                    *sent &= !(1 << id);
+                    if award.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
 
     /// Who went away and who came back: `joint` is each player's character and choice by
     /// id, `connected` the ids heard from now. Returns the names of the newly away, and
@@ -323,7 +361,8 @@ impl Returns {
             let items = a
                 .backlog
                 .into_iter()
-                .filter_map(|w| match w {
+                .filter_map(|(w, sent)| match w {
+                    Shared::Reward { .. } if id < 8 && sent & (1 << id) != 0 => None,
                     Shared::Stage { quest, stage, line, line_end, prior, .. } if on && id < 8 => Some(Shared::Stage { quest, stage, line, line_end, prior, to: 1 << id }),
                     Shared::Stage { .. } => None,
                     w => Some(w),
@@ -347,7 +386,7 @@ impl Returns {
         let mut warn = Vec::new();
         for a in self.away.values_mut() {
             if a.backlog.len() < Self::KEEP_MAX {
-                a.backlog.push(what.clone());
+                a.backlog.push((what.clone(), 0));
             }
             let Some(q) = quest else { continue };
             let since = now.saturating_duration_since(a.since);
@@ -1644,6 +1683,46 @@ mod tests {
         let (_, back) = p.returns.track(&joint, &[2, 3].into(), &default(), now);
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].items, [full, next].map(|what| Shared::For { to: 3, what: Box::new(what) }));
+    }
+
+    #[test]
+    fn an_unnumbered_live_award_before_identification_is_not_replayed() {
+        let now = std::time::Instant::now();
+        let reward = |award| Shared::Reward { quest: 0, award, xp: 40, caps: 0 };
+        for replaced in [false, true] {
+            let mut p = CoopProgress { role: Role::Host, ..default() };
+            p.joint_peers.insert(1, (81, false));
+            p.forget_join(1);
+            p.returns.record(&reward(7), |_| None, now);
+            // The next 40 is collected while away and sent just as slot 2 connects.
+            p.returns.record(&reward(8), |_| None, now);
+            p.outbox.push(reward(8));
+            p.connected.insert(2);
+            assert_eq!(p.take_outbox(), [reward(8)]);
+            if replaced {
+                p.forget_join(2);
+            }
+            p.joint_peers.insert(2, (81, false));
+            let (_, back) = p.returns.track(&p.joint_peers, &p.connected, &default(), now);
+            let expected = if replaced { vec![7, 8] } else { vec![7] };
+            let items: Vec<_> = expected.into_iter().map(|n| Shared::For { to: 2, what: Box::new(reward(n)) }).collect();
+            assert_eq!(back[0].items, items);
+        }
+    }
+
+    #[test]
+    fn a_numbered_or_refused_live_send_keeps_the_catch_up() {
+        let now = std::time::Instant::now();
+        let mut p = CoopProgress { role: Role::Host, connected: [2].into(), ..default() };
+        p.joint_peers.insert(1, (81, false));
+        p.forget_join(1);
+        let w = Shared::Reward { quest: 0, award: 42, xp: 40, caps: 0 };
+        p.returns.record(&w, |_| None, now);
+        p.outbox.push(w.clone());
+        assert_eq!(p.take_outbox().len(), 1);
+        p.returns.keep_copy(2, Some(42));
+        let (_, back) = p.returns.track(&[(2, (81, false))].into(), &p.connected, &default(), now);
+        assert_eq!(back[0].items, [Shared::For { to: 2, what: Box::new(w) }]);
     }
 
     #[test]

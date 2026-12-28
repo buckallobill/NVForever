@@ -255,10 +255,18 @@ fn send_out(coop: &mut Coop, p: &mut CoopProgress) {
     for item in out {
         // Lost peers have a catch-up instead. In particular an unnumbered
         // loose reward must not also wait on their live stream.
-        if is_host && matches!(item, Out::Reward { .. }) && coop.peers.values().any(|peer| peer.lost) {
+        let live = match &item {
+            Out::Reward { award, .. } if is_host && (p.returns.away() != 0 || coop.peers.values().any(|peer| peer.lost)) => Some(*award),
+            _ => None,
+        };
+        if let Some(award) = live {
             let bytes = net_of(item).encode();
             for &id in &p.connected {
-                if !link.send_reliable(Some(id), bytes.clone()) {
+                let queued = link.send_reliable(Some(id), bytes.clone());
+                if !queued || link.supports_peer(id, nvf_coop::net::REWARD_EARLY_FEATURE) {
+                    p.returns.keep_copy(id, Some(award));
+                }
+                if !queued {
                     warn!("co-op: a reward was not sent: the stream to player {} is full", id + 1);
                 }
             }

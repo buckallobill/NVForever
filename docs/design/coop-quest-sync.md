@@ -482,9 +482,10 @@ quest) is not told a second time:
    Even if two guests choose the same one-time stage, only one host gain pays.
    A refusal, a dropped request or an already finished stage earns no new
    shared XP. Silence cannot distinguish refusal from a late award.
-   Stage caps stay reversible until settlement. When a choice paid caps,
-   defer the caps in the matching early award. Deliver its XP immediately.
-   Quest notices still use the local record.
+   Only the host pays caps granted directly to the player by a stage on a shared
+   choice. The guest takes them with the early or full award, even if it picks
+   the item after payment. Caps without a host completion stay unpaid. The
+   item's own calls, transfers and quest notices keep their existing rules.
 
 [design] Optional feature 9684 revision 3 uses the short choice. Missing or
 unmatched revisions leave choices local in either direction. With 8652, live

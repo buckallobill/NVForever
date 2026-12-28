@@ -24,8 +24,8 @@
 //!   player;
 //!   the items it gives go to the guests as hand-outs (`crate::coop_rewards`), and the host's
 //!   items stay as they are.
-//! - **Stage rewards.** Only the host awards nested script XP on a shared choice.
-//!   The guest matches stage caps and quest notices locally (coop-quest-sync.md §9).
+//! - **Stage rewards.** Only the host awards nested script XP and direct stage cap grants
+//!   on a shared choice. The guest still tracks transfers and quest notices (coop-quest-sync.md §9).
 //!
 //! Not tied to Party mode: it holds for every guest. With Party mode on, an item that changes a
 //! story quest is not run by the guest at all but by the host in its place
