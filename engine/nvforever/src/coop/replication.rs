@@ -3745,7 +3745,7 @@ mod tests {
         }
         let mut queue = bevy::ecs::world::CommandQueue::default();
         let world = bevy::ecs::world::World::new();
-        guest_side(&mut Commands::new(&mut queue, &world), coop, sim, script, None, (None, None, None), now);
+        guest_side(&mut Commands::new(&mut queue, &world), coop, sim, script, None, (None, None, None, None), now);
     }
 
     #[test]
@@ -3835,7 +3835,7 @@ mod tests {
         let at = |x| PlayerState::at(Place::Exterior(7), [x, 0.0, 0.0], 0.0);
         host.peers.entry(1).or_default().samples.push_back((1.0, at(-1.0)));
         host.repl.host_npcs.push(npc(child.0, 0, 0));
-        host_side(&mut host, &mut sim, None, (None, None), None, 1.0);
+        host_side(&mut host, &mut sim, None, (None, None), (None, &[]), (None, None), 1.0);
         assert!(host.repl.poses[&1].contains_key(&child.0));
         let enabled = |h: &Coop| h.repl.shadows[&1].of(parent.0).find_map(|v| match v {
             Value::Enabled { enabled, .. } => Some(*enabled),
@@ -3848,7 +3848,7 @@ mod tests {
         if let Some(event) = reset {
             host.repl.inbox.push(event);
         }
-        host_side(&mut host, &mut sim, None, (None, None), None, 1.1);
+        host_side(&mut host, &mut sim, None, (None, None), (None, &[]), (None, None), 1.1);
         assert!(host.repl.poses[&1].is_empty());
         assert_eq!(enabled(&host), Some(false), "the dirty flag went out between sweeps");
     }
@@ -3889,7 +3889,7 @@ mod tests {
         let id = 0x4100;
         assert!(world_values(&sim.world, FormId(id), false).is_none());
         host.repl.host_npcs.push(npc(id, 0, 0));
-        host_side(&mut host, &mut sim, None, (None, None), None, 1.0);
+        host_side(&mut host, &mut sim, None, (None, None), (None, &[]), (None, None), 1.0);
         assert!(host.repl.shadows[&1].of(id).any(|v| matches!(v, Value::Anim { .. })));
         assert!(host.repl.forced.get(&1).is_some_and(|refs| refs.contains(&id)));
     }
