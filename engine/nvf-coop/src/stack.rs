@@ -487,7 +487,9 @@ impl Inner {
         }
         for e in o.take_events() {
             match &e {
-                OnlineEvent::HostAt(at) if self.online_path.is_none() => self.online_path = Some(*at),
+                // A reconnect can select a different address. A live session still
+                // comes first in guest_target while the checks finish.
+                OnlineEvent::HostAt(at) => self.online_path = Some(*at),
                 // Through a relay: the handshake goes to the helper, from now on.
                 OnlineEvent::HostVia(at) => {
                     if let Some(h) = self.host_path.take() {
@@ -863,6 +865,31 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         (he, ge)
+    }
+
+    #[test]
+    fn reconnect_uses_the_newly_selected_host_address() {
+        let socks = Sockets::host(0, Scope::Loopback).unwrap();
+        let (mut guest, _) = Inner::new(socks, Identity::generate(), false, None);
+        let old = SocketAddr::from((Ipv4Addr::LOCALHOST, 41001));
+        let new = SocketAddr::from((Ipv4Addr::LOCALHOST, 41002));
+        let now = Instant::now();
+        guest.online = Some(Online::guest_with_event(OnlineEvent::HostAt(old)));
+        guest.pump(now);
+        assert_eq!(guest.guest_target(ONLINE_HOST), Some(old));
+
+        guest.message(Vec::new(), old, now);
+        guest.pump(now + crate::net::LOST_AFTER);
+        assert!(guest.host_lost);
+        assert_eq!(guest.guest_target(ONLINE_HOST), Some(old), "retry until a new path is found");
+        guest.online = Some(Online::guest_with_event(OnlineEvent::HostAt(new)));
+        guest.pump(now + crate::net::LOST_AFTER);
+        assert_eq!(guest.guest_target(ONLINE_HOST), Some(new));
+
+        guest.message(Vec::new(), new, now + crate::net::LOST_AFTER);
+        guest.online = Some(Online::guest_with_event(OnlineEvent::HostAt(old)));
+        guest.pump(now + crate::net::LOST_AFTER);
+        assert_eq!(guest.guest_target(ONLINE_HOST), Some(new), "a live session comes first");
     }
 
     /// A host's lobby on the matchmaking service (the stand-in on loopback): its link, and

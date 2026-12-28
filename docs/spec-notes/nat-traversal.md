@@ -81,6 +81,9 @@ ideas, not its message format]
   is left to try, otherwise after 200 ms. Then it tells the host over that pair.
 - On the chosen pair, a keepalive goes every 1 s while nothing else is sent. After 4 s without
   hearing from the other side, the path counts as lost.
+- [design: coop-networking.md §7.3] A new selection after a lost path replaces the
+  previous destination for the guest's next handshake. While a host session is live
+  its own address still takes priority.
 
 ## Simulated NATs
 
