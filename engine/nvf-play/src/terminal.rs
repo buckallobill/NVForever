@@ -1183,6 +1183,19 @@ fn apply(
     // RefreshTerminalMenu (`fnv_extender::nvse_jg9`): the open menu's list is read again; with
     // no terminal open the request is dropped.
     if let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) {
+        // A peer may have hacked this terminal while our puzzle was open.
+        if let Some(s) = screen.0.as_mut() {
+            if matches!(&s.page, Page::Hacking(h) if h.ended.is_none())
+                && rt.game.terminals.access.get(&s.reference) == Some(&rules::Access::Hacked)
+            {
+                input.clear();
+                if rt.game.menu == Some(MENU_HACKING) {
+                    rt.game.close_menu();
+                }
+                show_hacked_menu(s, rt, &mut sim);
+                return;
+            }
+        }
         if std::mem::take(&mut rt.game.other.jg9.refresh_terminal) {
             if let Some(s) = screen.0.as_mut() {
                 if let Page::Menu(m) = &mut s.page {
@@ -1468,6 +1481,14 @@ fn relist(time: Res<Time<Real>>, mut since: Local<f32>, mut screen: ResMut<Termi
     log_menu(rt, m);
 }
 
+fn show_hacked_menu(s: &mut Session, rt: &mut crate::script::Runtime, sim: &mut SimState) {
+    let (reference, base) = (s.reference, s.base);
+    let m = with_world(rt, sim, |rt| menu_view(rt, reference, base, base));
+    log_menu(rt, &m);
+    rt.game.open_menu(MENU_TERMINAL);
+    s.page = Page::Menu(m);
+}
+
 /// The ended game turns into the menu or the lockout screen.
 fn timers(time: AidTime, mut screen: ResMut<TerminalScreen>, mut sim: ResMut<SimState>, mut script: Option<ResMut<ScriptState>>) {
     let now = time.elapsed_secs();
@@ -1486,11 +1507,7 @@ fn timers(time: AidTime, mut screen: ResMut<TerminalScreen>, mut sim: ResMut<Sim
         rt.game.close_menu();
     }
     if won {
-        let (reference, base) = (s.reference, s.base);
-        let m = with_world(rt, &mut sim, |rt| menu_view(rt, reference, base, base));
-        log_menu(rt, &m);
-        rt.game.open_menu(MENU_TERMINAL);
-        s.page = Page::Menu(m);
+        show_hacked_menu(s, rt, &mut sim);
     } else {
         let lines = lockout_lines(&rt.game);
         info!("terminal: on screen: {} / {}", lines[0], lines[1]);

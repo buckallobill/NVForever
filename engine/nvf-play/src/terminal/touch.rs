@@ -1144,6 +1144,27 @@ mod tests {
         assert_eq!(app.world().resource::<TerminalStats>().guesses, 1);
     }
     #[test]
+    fn a_remote_hack_supersedes_the_last_guess() {
+        use fnv_game::terminal::Access;
+        let (mut app, _) = scene();
+        {
+            let mut screen = app.world_mut().resource_mut::<TerminalScreen>();
+            let Page::Hacking(h) = &mut screen.0.as_mut().unwrap().page else { panic!() };
+            h.puzzle.attempts = 1;
+            h.cursor = 0;
+            h.hidden = false;
+        }
+        app.world_mut().resource_mut::<crate::script::ScriptState>().rt.as_mut().unwrap()
+            .game.terminals.access.insert(FormId(1), Access::Hacked);
+        app.world_mut().write_message(TerminalInput::Select);
+        app.update();
+        let s = app.world().resource::<TerminalScreen>().0.as_ref().unwrap();
+        assert!(matches!(&s.page, Page::Menu(_)));
+        let g = &app.world().resource::<crate::script::ScriptState>().rt.as_ref().unwrap().game;
+        assert_eq!(g.terminals.access.get(&FormId(1)), Some(&Access::Hacked));
+        assert_eq!(app.world().resource::<TerminalStats>().guesses, 0);
+    }
+    #[test]
     fn correct_password_keeps_existing_grant_and_hacked_access_outcome() {
         let (mut app, w) = scene();
         let p = at(&app, 14);
