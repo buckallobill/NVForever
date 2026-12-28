@@ -254,6 +254,14 @@ impl Session {
         self.leaving.map_or(1.0, |(since, _)| (1.0 - (now - since) / LEAVE_SECONDS).clamp(0.0, 1.0))
     }
 
+    fn leave_if_unlocked(&mut self, sim: &SimState, now: f32) {
+        if !self.practice && self.leaving.is_none() && self.ended.is_none()
+            && sim.world.lock_of(self.reference).is_some_and(|lock| !lock.locked)
+        {
+            self.begin_leaving(now, "the lock is already open");
+        }
+    }
+
     fn begin_leaving(&mut self, now: f32, why: &'static str) {
         if self.leaving.is_none() {
             info!("lockpick: leaving ({why})");
@@ -701,6 +709,9 @@ fn apply(
     (mut sounds, mut opened, mut p2b_hooks): (MessageWriter<UiSound>, MessageWriter<LockOpened>, Option<ResMut<crate::codemod_p2b::Phase2bEventQueue>>),
 ) {
     let now = time.elapsed_secs();
+    if let Some(s) = screen.0.as_mut() {
+        s.leave_if_unlocked(&sim, now);
+    }
     for &cmd in input.read() {
         let Some(s) = screen.0.as_mut() else { return };
         let g = &mut s.game;
@@ -830,6 +841,7 @@ fn step(
     // SetGlobalTimeMultiplier) [design: docs/design/tweaks.md].
     let speed = script.as_deref().and_then(|s| s.rt.as_ref()).filter(|rt| rt.game.tweaks.minigames_timescale).map_or(1.0, |rt| rt.game.ui.time_multiplier.unwrap_or(1.0).max(0.0) as f32);
     let dt = time.delta_secs_f64() as f32 * speed;
+    s.leave_if_unlocked(&sim, now);
     if let Some((since, why)) = s.leaving {
         if now - since >= LEAVE_SECONDS {
             leave(&mut next, why);

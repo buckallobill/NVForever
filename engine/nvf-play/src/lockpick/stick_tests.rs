@@ -28,6 +28,26 @@ fn stick_scene() -> (App, Entity) {
     }
     (app, pad)
 }
+
+#[test]
+fn a_remote_unlock_stops_a_pending_force() {
+    use crate::sim::test_world::{door_base, placed, sim};
+    let (mut app, _) = stick_scene();
+    let mut state = sim(vec![door_base(42)], vec![placed(7, 42)]);
+    state.world.lock(FormId(7), Some(10)).unwrap();
+    app.insert_resource(state);
+    app.world_mut().resource_mut::<LockpickScreen>().0.as_mut().unwrap().practice = false;
+    app.update();
+    assert!(app.world().resource::<LockpickScreen>().0.as_ref().unwrap().leaving.is_none());
+    app.world_mut().resource_mut::<SimState>().world.unlock(FormId(7)).unwrap();
+    app.world_mut().write_message(LockpickInput::Force(Some(0.0)));
+    app.update();
+    let s = app.world().resource::<LockpickScreen>().0.as_ref().unwrap();
+    assert!(s.leaving.is_some());
+    assert!(s.ended.is_none());
+    assert_eq!(app.world().resource::<LockpickStats>().forced, 0);
+}
+
 fn stick_axis(app: &mut App, pad: Entity, axis: GamepadAxis, value: f32) {
     use bevy::input::gamepad::{RawGamepadAxisChangedEvent, RawGamepadEvent};
     app.world_mut().write_message(RawGamepadEvent::Axis(RawGamepadAxisChangedEvent::new(pad, axis, value)));
