@@ -95,9 +95,6 @@ const STEP_IN_REACH: f32 = 40.0;
 /// [design] A door a mod's way in never opens this far has something solid in front of it: no body
 /// goes through.
 const DOOR_HALF_OPEN: f32 = 0.5;
-/// [design] How near a car another player drives the host and its companion have to be for the
-/// companion to be offered a place in it.
-const PICK_UP_REACH: f32 = 900.0;
 /// [design] A body this near a seat, across the ground, is on it and not beside the vehicle.
 const ON_SEAT: f32 = 35.0;
 /// The farthest behind (seconds) a guest draws one of the host's NPCs.
@@ -1451,28 +1448,8 @@ fn snap_ground_z(phys: Option<&mut PhysState>, pos: [f32; 3]) -> f32 {
     p.terrain_z(pos[0], pos[1]).unwrap_or(pos[2])
 }
 
-/// What a car another player drives means to the host's own companions.
-#[derive(Clone, Copy)]
-struct Lift<'a> {
-    car: &'a LiveVehicleInfo,
-    /// It stands near the host and has room: more may get in. Those aboard ride on either way.
-    offers: bool,
-}
-
-impl Lift<'_> {
-    fn takes(&self, companion: u32, pos: Option<[f32; 3]>) -> bool {
-        self.car.seats.iter().any(|s| s.occupant == Some(companion))
-            || (self.offers && pos.is_some_and(|p| in_pick_up_reach(self.car, p)))
-    }
-}
-
-fn in_pick_up_reach(v: &LiveVehicleInfo, pos: [f32; 3]) -> bool {
-    Vec3::from_array(v.pos_game).distance_squared(Vec3::from_array(pos)) <= PICK_UP_REACH * PICK_UP_REACH
-}
-
 fn active_followers_for_driver(
     driver_ref: u32,
-    lift: Option<Lift>,
     script: &mut Option<ResMut<ScriptState>>,
     sim: &mut Option<ResMut<SimState>>,
 ) -> Vec<u32> {
@@ -1486,15 +1463,8 @@ fn active_followers_for_driver(
     nvf_play::script::with_world(rt, sim, |rt| {
         let driver = FormId(driver_ref);
         let mut seen = BTreeSet::new();
-        if driver == FormId::PLAYER_REF || lift.is_some() {
+        if driver == FormId::PLAYER_REF {
             for t in rt.game.teammates() {
-                if let Some(lift) = lift {
-                    let held = rt.game.extra.get(&t).is_some_and(|e| e.restrained || e.out_cold());
-                    let pos = rt.game.world.peek(t).filter(|_| !held).map(|r| r.pos);
-                    if t == FormId::PLAYER_REF || rt.game.is_coop_actor(t) || !lift.takes(t.0, pos) {
-                        continue;
-                    }
-                }
                 if t != driver
                     && rt.game.present(t)
                     && !rt.game.coop_led(t)
@@ -3326,27 +3296,6 @@ fn seat_came_free(stage: &CompanionStage, v: &LiveVehicleInfo, reserved: &BTreeS
         && v.seats.iter().any(|s| s.role != SeatRole::Driver && !reserved.contains(&(v.vehicle_id, s.index)))
 }
 
-/// `driver` is another player, here and in the driver's seat of a car boarded by rows.
-fn driven_by_a_peer(state: &VehiclePassengersState, v: &LiveVehicleInfo, driver: u32) -> bool {
-    state.coop_connected && row_entry(v) && state.peer_of(driver).is_some_and(|peer| {
-        state.remote_driver(v.vehicle_id, peer) && state.peers_here.contains(&peer)
-            && state.peer_refs.get(&peer) == Some(&driver)
-    })
-}
-
-/// The car another player drives that the host's own companions may get into: the nearest one
-/// that stands near the host with a seat free, while the host is on foot.
-fn lift_for_companions(state: &VehiclePassengersState, driven: &[(&LiveVehicleInfo, u32)], host: [f32; 3]) -> Option<u32> {
-    let away = |v: &LiveVehicleInfo| Vec3::from_array(host).distance_squared(Vec3::from_array(v.pos_game));
-    driven.iter().filter(|&&(v, driver)| {
-        driven_by_a_peer(state, v, driver) && in_pick_up_reach(v, host)
-            && v.speed_kmh.abs() < 1.0 && v.velocity[0].hypot(v.velocity[1]) <= 12.0
-            && v.seats.iter().any(|s| s.role != SeatRole::Driver && s.occupant.is_none())
-    }).map(|&(v, _)| v)
-        .min_by(|&a, &b| away(a).total_cmp(&away(b)).then(a.vehicle_id.cmp(&b.vehicle_id)))
-        .map(|v| v.vehicle_id)
-}
-
 fn drive_companions(
     state: &mut VehiclePassengersState,
     world_p: &mut PassengerWorldParams,
@@ -3383,10 +3332,6 @@ fn drive_companions(
         }
     }
 
-    let on_foot = !vehicles.iter().any(|v| v.seats.iter().any(|s| s.occupant == Some(PLAYER_REF)));
-    let lift = world_p.player.as_deref().filter(|_| on_foot)
-        .and_then(|host| lift_for_companions(state, &driven_vehicles, host.feet));
-
     // Collect every follower that should ride in or follow one of the currently driven vehicles.
     let mut desired_followers: BTreeMap<u32, u32> = BTreeMap::new(); // companion_id -> vehicle_id
     for &(v, driver_ref) in &driven_vehicles {
@@ -3397,10 +3342,7 @@ fn drive_companions(
             };
             at.interior.unwrap_or(at.world)
         });
-        let same_space = world_p.rig_location.as_deref().is_some_and(|here| here.interior.unwrap_or(here.world) == space);
-        let lift = driven_by_a_peer(state, v, driver_ref)
-            .then_some(Lift { car: v, offers: same_space && lift == Some(v.vehicle_id) });
-        for follower_id in active_followers_for_driver(driver_ref, lift, &mut actor_p.script, &mut actor_p.sim) {
+        for follower_id in active_followers_for_driver(driver_ref, &mut actor_p.script, &mut actor_p.sim) {
             if seated_elsewhere(vehicles, follower_id, v.vehicle_id) { continue; }
             // Keep a passenger already crossing a door with the vehicle. Foot
             // positions in unrelated interiors/worldspaces cannot be compared.
@@ -4984,46 +4926,6 @@ mod tests {
             motions: Default::default(), moves: Default::default(), exits: Default::default(),
             seats: vec![seat(0, SeatRole::Driver, Some(PLAYER_REF)), seat(1, SeatRole::Passenger, None)],
         }
-    }
-
-    /// The host's companions get into a car another player drives while it stands by the host on
-    /// foot. Those aboard ride on.
-    #[test]
-    fn the_hosts_companions_are_offered_a_place_in_a_car_a_present_player_drives() {
-        use nvf_play::codemod_p2a::fnv_codemod::phase2d::SeatMotion;
-        fn offer(car: &LiveVehicleInfo, offers: bool) -> Lift<'_> {
-            Lift { car, offers }
-        }
-        let mut host = VehiclePassengersState::default();
-        host.set_coop_role::<true>(true, true, 0);
-        host.driver_slots.insert(7, 0);
-        host.set_peer_refs(HashMap::from([(2, 42)]));
-        host.put_in_seat((7, 0), VehicleOccupant::Player(2));
-        let mut car = passenger_vehicle(LiveVehicleRef::Car(HandleToken::new(1).unwrap()));
-        car.seats[0].occupant = Some(42);
-        car.seats.push(LiveSeatInfo { index: 2, ..car.seats[1].clone() });
-        let way = SeatMotion { duration: 1.0, keys: Vec::new() };
-        car.motions = Arc::new(BTreeMap::from([((2, true), Arc::new(way))]));
-        let lift = |host: &VehiclePassengersState, car: &LiveVehicleInfo, feet| lift_for_companions(host, &[(car, 42)], feet);
-        assert_eq!(lift(&host, &car, [0.; 3]), None, "that player is not here");
-        host.set_peers_here(BTreeSet::from([2]));
-        assert_eq!(lift(&host, &car, [554., 181., 0.]), Some(7));
-        assert_eq!(lift(&host, &car, [901., 0., 0.]), None);
-        assert!(!driven_by_a_peer(&host, &car, 43));
-        assert!(offer(&car, true).takes(41, Some([10.; 3])));
-        assert!(!offer(&car, true).takes(41, Some([901., 0., 0.])) && !offer(&car, true).takes(41, None));
-        assert!(!offer(&car, false).takes(41, Some([10.; 3])));
-        car.speed_kmh = 20.;
-        assert_eq!(lift(&host, &car, [0.; 3]), None, "it drives");
-        car.speed_kmh = 0.;
-        car.seats[1].occupant = Some(41);
-        assert!(offer(&car, false).takes(41, None), "aboard");
-        assert_eq!(lift(&host, &car, [0.; 3]), Some(7));
-        car.seats[2].occupant = Some(44);
-        assert_eq!(lift(&host, &car, [0.; 3]), None, "full");
-        car.seats[2].occupant = None;
-        host.forget_rider(2, [42, 43]);
-        assert_eq!(lift(&host, &car, [0.; 3]), None);
     }
 
     /// Two back seats behind one opening are taken in turn, and only a car with a drawn way
