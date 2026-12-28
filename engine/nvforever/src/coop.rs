@@ -945,7 +945,7 @@ impl Plugin for CoopPlugin {
             .init_resource::<LitPuppets>()
             .add_systems(
                 Update,
-                (stand_ins, second_listener, draw, one_body_each, scene::hide_players_in_scene, peer_lights, swimmers, peer_pipboys, peer_uses, peer_emotes)
+                (stand_ins, second_listener, draw, one_body_each, scene::hide_players_in_scene, scene::hide_speaker_while_listening, peer_lights, swimmers, peer_pipboys, peer_uses, peer_emotes)
                     .chain()
                     .after(nvf_play::PlaySet::Sync)
                     .before(crate::locomotion::walk_test)
@@ -3043,6 +3043,7 @@ fn take_events(
     (mut opened, mut locked_out): (MessageReader<LockOpened>, MessageReader<nvf_play::terminal::TerminalLockedOut>),
     (solo, mut knock, creator, player): (Option<Res<nvf_play::save::SoloBase>>, Option<ResMut<crate::player_knockdown::PlayerKnockdown>>, Option<Res<nvf_play::creator::CreatorData>>, Option<Res<Player>>),
     loc: Option<Res<Location>>,
+    mut listen: Option<ResMut<nvf_play::coop_listen::Listen>>,
     (mut social, mut audio, mut tables): (Option<ResMut<nvf_play::coop_social::Social>>, Option<ResMut<nvf_play::coop_audio::SharedAudio>>, Option<ResMut<nvf_play::coop_tables::Tables>>),
 ) {
     let now = time.elapsed_secs();
@@ -3076,6 +3077,18 @@ fn take_events(
     let mut refusal: Option<nvf_coop::join_error::JoinError> = None;
     for e in link.events() {
         if let Event::Left(id) | Event::Restarted { id } = &e {
+            use nvf_play::coop_tables::game::LISTEN;
+            // A new player in the slot has lent no skill and cast no vote.
+            if let Some(l) = listen.as_deref_mut() {
+                l.forget_peer(*id);
+            }
+            if let Some(t) = tables.as_deref_mut() {
+                t.actions_in.retain(|a| a.0 != *id || a.2 != LISTEN);
+            }
+            coop.actions_in.retain(|(from, item)| {
+                !nvf_coop::action::Action::decode(item)
+                    .is_some_and(|a| a.game == LISTEN && (if is_host { *from } else { a.from }) == *id)
+            });
             if let (Some(a), Some(t)) = (audio.as_deref_mut(), tables.as_deref_mut()) {
                 forget_station(*id, is_host, a, t, &mut coop.actions_in);
             }

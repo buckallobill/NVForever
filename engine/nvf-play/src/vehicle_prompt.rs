@@ -119,7 +119,7 @@ fn prompt_for(v: &VehicleSeatSnapshot, u: VehicleUse, distance: f32) -> Targeted
 }
 
 /// Shows the vehicle prompt when nothing else is targeted.
-fn show_vehicle_prompt(
+pub(crate) fn show_vehicle_prompt(
     bridge: Option<Res<Phase2dBridge>>,
     player: Option<Res<Player>>,
     seat: Option<Res<PlayerSeat>>,

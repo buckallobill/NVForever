@@ -456,7 +456,7 @@ pub(crate) fn track(
     (phys, sim): (Res<PhysState>, Res<SimState>),
     free: Option<Res<FreeCam>>,
     player: Option<ResMut<Player>>,
-    mut control: ResMut<PlayerControl>,
+    (mut control, listen): (ResMut<PlayerControl>, Option<Res<crate::coop_listen::ListenCamera>>),
     cams: Query<&Projection, With<PlayerCamera>>,
     mut zoom: ResMut<DialogueZoom>,
 ) {
@@ -470,44 +470,51 @@ pub(crate) fn track(
     let base = zoom.underlying(base);
     let game = script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
     let conv = game.and_then(|g| g.dialogue.as_ref());
+    // Co-op: listening to another player's conversation (`crate::coop_listen`): the same
+    // framing, seen from that player's eye. Never with a conversation of this player's own.
+    let heard = listen.as_deref().and_then(|l| l.now).filter(|_| conv.is_none());
+    // Who is framed and from where: (actor, through a talking activator, the eye).
+    let talk = conv.map(|c| (c.actor, c.through.is_some(), None)).or(heard.map(|h| (h.actor, h.through, Some(h.eye))));
     // The Vigor Tester has the field of view for itself (`crate::chargen::vigor`).
     let vigor = game.is_some_and(|g| g.menu == Some(menus::LOVE_TESTER));
     // Something else has the camera.
     let taken = vigor || free.is_some_and(|f| f.on) || control.portrait.is_some() || control.cinematic;
-    let found = match conv.filter(|_| settings.enabled && !taken) {
+    let found = match talk.filter(|_| settings.enabled && !taken) {
         None => Err(None),
-        Some(c) if c.through.is_some() => Err(Some("it goes through a talking activator")),
-        Some(c) if is_dead(script.as_deref(), c.actor.0) => Err(Some("the speaker is dead")),
-        Some(c) => match speaker_face(c.actor, face.0, &phys, &sim) {
+        Some((_, true, _)) => Err(Some("it goes through a talking activator")),
+        Some((actor, ..)) if is_dead(script.as_deref(), actor.0) => Err(Some("the speaker is dead")),
+        // The speaker's face as this game draws it (`SpeakerFace` is this player's own
+        // conversation's; a listener's is the actor's head as found).
+        Some((actor, ..)) => match speaker_face(actor, face.0.filter(|_| heard.is_none()), &phys, &sim) {
             Some((_, FaceFrom::Reference)) | None => Err(Some("the speaker is not drawn")),
-            Some(found) => Ok((c.actor, found)),
+            Some(found) => Ok((actor, found)),
         },
     };
     // The classic VATS style's selected target, framed whole (the module notes).
-    let vats_target = vats.as_deref().and_then(|v| v.classic_target_point(&phys)).filter(|_| conv.is_none() && !taken);
+    let vats_target = vats.as_deref().and_then(|v| v.classic_target_point(&phys)).filter(|_| talk.is_none() && !taken);
     let found = match vats_target.map(|(id, p)| (id, (p, FaceFrom::Volume))) {
         Some(t) => Ok(t),
         None => found,
     };
-    if conv.is_none() {
+    if talk.is_none() {
         zoom.told_none = None;
     }
-    if let (Err(Some(why)), Some(c), Some(g)) = (&found, conv, game) {
-        if zoom.told_none != Some(c.actor) {
-            zoom.told_none = Some(c.actor);
-            info!("dialogue zoom: no zoom in the conversation with {}: {why}", g.data.name(c.actor));
+    if let (Err(Some(why)), Some((actor, ..)), Some(g)) = (&found, talk, game) {
+        if zoom.told_none != Some(actor) {
+            zoom.told_none = Some(actor);
+            info!("dialogue zoom: no zoom in the conversation with {}: {why}", g.data.name(actor));
         }
     }
     let classic_firing = vats.as_deref().is_some_and(crate::vats_mode::VatsMode::classic_firing);
     let instant = vigor || control.cinematic || classic_firing || (*mode == MenuPause::Original && vats_target.is_none());
     // A VATS target's ease is in real time and at its own pace: the world's clock may
     // stand still. The ease out after it is real time too, until it is over.
-    let vats_ease = vats_target.is_some() || (zoom.vats && conv.is_none());
+    let vats_ease = vats_target.is_some() || (zoom.vats && talk.is_none());
     let dt = if vats_ease { real.delta_secs().min(0.25) * if vats_target.is_some() { IN_SECONDS / VATS_IN_SECONDS } else { OUT_SECONDS / VATS_OUT_SECONDS } } else { time.delta_secs() };
     let mut said = None;
     let mut seen = None;
     let want = found.ok().map(|(actor, (point, from))| {
-        let d = distance(player.eye(), point);
+        let d = distance(talk.and_then(|t| t.2).unwrap_or_else(|| player.eye()), point);
         seen = Some(d);
         // From the start of a zoom the distance is taken as it is, then followed.
         let followed = zoom.follow_distance(d, from, dt, instant);
@@ -540,7 +547,7 @@ pub(crate) fn track(
     // The detached camera looks off the player's heading: the close-up looks along it, as
     // `crate::control::detach_camera` does when it stops (it runs only while playing). Here,
     // before the opening turn, so the turn starts from the view the player sees.
-    if want.is_some() && zoom.weight == 0.0 && control.orbit.free && (control.orbit.yaw != 0.0 || control.orbit.pitch != 0.0) {
+    if want.is_some() && heard.is_none() && zoom.weight == 0.0 && control.orbit.free && (control.orbit.yaw != 0.0 || control.orbit.pitch != 0.0) {
         let o = &mut control.orbit;
         player.heading = (player.heading + o.yaw).rem_euclid(std::f32::consts::TAU);
         player.pitch = (player.pitch + o.pitch).clamp(-MAX_PITCH, MAX_PITCH);
@@ -559,7 +566,7 @@ pub(crate) fn track(
             FaceFrom::Volume => "the top of its hit volume: it has no drawn head",
             FaceFrom::Reference | FaceFrom::Activator => "?",
         };
-        let close = if control.own_third_person() { "; third person: the camera at the eye, no body" } else { "" };
+        let close = if heard.is_some() { "; listening in: from the speaking player's eye" } else if control.own_third_person() { "; third person: the camera at the eye, no body" } else { "" };
         let close = if vats_target.is_some() { format!("{close}; a VATS target, framed whole") } else { close.to_string() };
         let size = tall.map_or_else(|| "a human-style actor".to_string(), |h| format!("drawn {h:.0} tall"));
         info!(
@@ -573,7 +580,8 @@ pub(crate) fn track(
         );
     }
     // The third-person camera travels with the zoom.
-    let camera = if control.own_third_person() { zoom.blend() } else { 0.0 };
+    // Not a listener's: its camera stands at the speaker's eye (`crate::coop_listen`).
+    let camera = if control.own_third_person() && heard.is_none() { zoom.blend() } else { 0.0 };
     if control.talk_camera != camera {
         control.talk_camera = camera;
     }

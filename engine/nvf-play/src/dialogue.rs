@@ -316,7 +316,7 @@ pub fn shown_text(text: &str) -> String {
 
 /// The name an actor is shown by: its template's or base form's display name, else its
 /// Editor ID (`SimState::ref_name`).
-fn speaker_name(g: &Game, sim: &SimState, actor: FormId) -> String {
+pub(crate) fn speaker_name(g: &Game, sim: &SimState, actor: FormId) -> String {
     sim.ref_name(Some(g), actor.0).map(std::borrow::Cow::into_owned).unwrap_or_else(|| g.data.name(actor))
 }
 
@@ -390,6 +390,12 @@ pub(crate) fn challenge_name(data: &GameData, form: FormId) -> String {
     }
 }
 
+/// A choice's check tag as the menu shows it ("[Speech 50]"), if it has one and the
+/// player's tweak does not leave tags off [design: docs/design/tweaks.md].
+pub(crate) fn choice_tag(g: &Game, ch: &Choice) -> Option<String> {
+    ch.challenge.as_ref().filter(|_| !g.tweaks.no_skill_tags).map(|t| tag_of(g, t))
+}
+
 /// The rows the menu offers: the conversation's choices, then the entries scripts added
 /// while the list was built ([`view_named`]).
 fn rows(g: &Game, conv: &fnv_game::dialogue::Conversation) -> usize {
@@ -431,10 +437,9 @@ pub(crate) fn view_named(g: &Game, speaker: String) -> Option<MenuView> {
         .iter()
         .map(|ch| {
             let fallback = g.data.name(ch.topic);
-            // The player's tweak leaves the skill tags off [design: docs/design/tweaks.md].
-            let tag = ch.challenge.as_ref().filter(|_| !g.tweaks.no_skill_tags).map(|t| tag_of(g, t));
+            let tag = choice_tag(g, ch);
             let short = ch.challenge.as_ref().is_some_and(|t| matches!((t.needed, t.have), (Some(n), Some(h)) if h < n));
-            ChoiceRow { label: row_label(&g.shown_choice_text(ch), &fallback, tag), darkened: ch.darkened, short }
+            ChoiceRow { label: row_label(&g.shown_choice_text(ch), &fallback, tag), darkened: ch.darkened, short, votes: Vec::new() }
         })
         // Scripts' own entries (ITR's AddDialogueTopicEntry) after the list's choices, as rows
         // like theirs: chosen, they go to `Game::itr_topic_selected` ([`chosen_entry`], #9197).
@@ -873,8 +878,9 @@ pub(crate) fn input(
     touch: Option<ResMut<crate::dialogue_touch::TouchFrame>>,
     classic: Option<ResMut<crate::dialogue_touch::classic_state::State>>,
     classic_menus: crate::dialogue_touch::classic_state::Menus,
+    (listen, voice): (Option<Res<crate::coop_listen::Listen>>, Option<Res<crate::coop_voice::VoiceChat>>),
 ) {
-    let keys = keys.snapshot();
+    let mut keys = keys.snapshot();
     use KeyCode::*;
     // Taken whatever happens below: what a view asked is for this frame only.
     let mut asked = std::mem::take(&mut *view_input);
@@ -1050,6 +1056,36 @@ pub(crate) fn input(
 
     // The player.
     if act.is_none() && *state.get() == PlayState::Dialogue {
+        // The speaker must be able to discuss a vote without choosing a row.
+        // Filter the local snapshot only. Voice still sees the physical input.
+        let mut voice_click = false;
+        if listen.is_some_and(|l| l.listeners().next().is_some()) && crate::coop_listen::push_to_talk(voice.as_deref()) {
+            use crate::pad::{PadInput, StickDir};
+            let binding = controls.bindings.get(Control::VoicePushToTalk);
+            if let Some(k) = binding.key.filter(|&k| keys.just_pressed(k) && (!controls.controller() || controls.keys.physical_just_pressed(k))) {
+                keys.to_mut().reset(k);
+            }
+            if controls.controller() {
+                // The menu turns pad buttons into key presses before dialogue runs.
+                let reserved = |p| crate::coop_listen::voice_pad(&controls, p);
+                for (button, key) in [(GamepadButton::South, Enter), (GamepadButton::East, Tab), (GamepadButton::DPadUp, ArrowUp), (GamepadButton::DPadDown, ArrowDown)] {
+                    if keys.just_pressed(key) && reserved(PadInput::Button(button)) && controls.pads.iter().any(|p| p.pressed(button)) {
+                        keys.to_mut().reset(key);
+                    }
+                }
+                for (dir, key) in [(StickDir::Up, ArrowUp), (StickDir::Down, ArrowDown)] {
+                    if keys.just_pressed(key) && reserved(PadInput::Stick(dir)) && controls.stick_buttons().is_some_and(|s| s.pressed(dir)) {
+                        keys.to_mut().reset(key);
+                    }
+                }
+            }
+            voice_click = binding.mouse == Some(MouseButton::Left) && controls.mouse.just_pressed(MouseButton::Left);
+            if voice_click {
+                asked.pick = None;
+                asked.skip = false;
+                asked.leave = false;
+            }
+        }
         let shift = keys.any_pressed([ShiftLeft, ShiftRight]);
         // On a controller pad A is Enter here (`crate::pad::menu_keys`, as it goes down); an
         // Activate on that button is not read again (#7322).
@@ -1067,7 +1103,7 @@ pub(crate) fn input(
         } else if speaking.is_some() {
             // The player's tweak: spoken lines are not cut short by the player [design: docs/design/tweaks.md].
             let no_skip = rt.game.tweaks.no_skip_dialogue;
-            if !no_skip && (confirm || controls.mouse.just_pressed(MouseButton::Left) || asked.skip) {
+            if !no_skip && (confirm || (!voice_click && controls.mouse.just_pressed(MouseButton::Left)) || asked.skip) {
                 act = Some((Act::Skip, if asked.skip { "tile click" } else { "key or click" }));
             }
         } else if choosing {
@@ -1080,7 +1116,7 @@ pub(crate) fn input(
             let wheel = if camera_holds { 0.0 } else { scroll.delta.y };
             // The hand-built buttons ask as the tiles do, for the list they were spawned or last
             // brought up to date for.
-            for (i, b) in clicks.iter().filter(|(_, b)| !touch_active && b.1 == list_now) {
+            for (i, b) in clicks.iter().filter(|(_, b)| !touch_active && !voice_click && b.1 == list_now) {
                 match i {
                     PointerState::Pressed => asked.pick = Some(b.0),
                     PointerState::Hovered => asked.hover = Some(b.0),
