@@ -235,9 +235,15 @@ pub(super) fn take_heard(coop: &mut Coop, p: &mut CoopProgress, now: std::time::
     }
 }
 
+fn reward_for(p: &CoopProgress, item: &Out, paid: &fnv_game::coop_rewards::PrepaidXp, id: u8) -> Progress {
+    let character = p.joint_peers.get(&id).map_or(0, |&(ch, _)| ch);
+    net_of(item.less_prepaid(paid, character))
+}
+
 /// What `nvf_play::coop_progress` has to send, sent.
 fn send_out(coop: &mut Coop, p: &mut CoopProgress) {
     let out = std::mem::take(&mut p.outbox);
+    let prepaid = std::mem::take(&mut p.prepaid);
     let early = std::mem::take(&mut p.early_outbox);
     let Some(link) = coop.link.as_ref() else { return };
     let is_host = link.is_host();
@@ -248,7 +254,20 @@ fn send_out(coop: &mut Coop, p: &mut CoopProgress) {
             info!("co-op: early reward for quest {:#010X}, award {} ({} XP, {} caps): sent {sent}, guests with the lane: {to:?}", r.quest, r.award, r.xp, r.caps);
         }
     }
-    for what in out.into_iter().map(net_of) {
+    for item in out {
+        // Only awards with a prepaid share need different bytes per link.
+        // Returns already stored the net amount under the returning character.
+        if let Out::Reward { award, .. } = &item {
+            if let Some(paid) = prepaid.get(award).filter(|_| is_host) {
+                for &id in coop.peers.keys() {
+                    if !link.send_reliable(Some(id), reward_for(p, &item, paid, id).encode()) {
+                        warn!("co-op: a reward was not sent: the stream to player {} is full", id + 1);
+                    }
+                }
+                continue;
+            }
+        }
+        let what = net_of(item);
         // A guest sends only its own kinds; the host's are its alone.
         if !is_host && what.host_only() {
             continue;
@@ -367,6 +386,19 @@ pub(super) fn progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_character_that_chose_the_item_gets_a_smaller_live_award() {
+        let mut p = CoopProgress::default();
+        p.joint_peers.insert(1, (81, false));
+        p.joint_peers.insert(2, (82, true));
+        let full = Out::Reward { quest: 0, award: 42, xp: 20, caps: 0 };
+        let paid = [(81, 10)].into();
+        for (id, xp) in [(1, 10), (2, 20), (3, 20)] {
+            let bytes = reward_for(&p, &full, &paid, id).encode();
+            assert_eq!(wire::from_host(0, &bytes), Some(Item::Progress(Progress::Reward { quest: 0, award: 42, xp, caps: 0 })));
+        }
+    }
 
     #[test]
     fn every_progress_maps_to_the_game_and_back() {

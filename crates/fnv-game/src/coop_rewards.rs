@@ -82,6 +82,10 @@ pub const AFTER: u64 = 60;
 /// 5 s before VCG02 completed].
 pub const WAIT: u64 = 900;
 
+/// A guest's own pay from a terminal choice waits this many frames for the host's reward (two
+/// minutes at 60 a second: the host's may wait [`WAIT`] frames of a slower game) [design].
+pub const CHOICE_KEPT: u64 = 7200;
+
 /// The "quest" of script XP no completion claimed (module notes).
 pub const SCRIPT_XP: FormId = FormId(0);
 
@@ -128,12 +132,23 @@ impl QuestReward {
     }
 }
 
+/// Nominal XP already paid by a terminal choice, by joined character. Host memory only.
+pub type PrepaidXp = BTreeMap<u64, u32>;
+
+fn include_payment(totals: &mut PrepaidXp, payment: Option<(u64, u32)>) {
+    if let Some((who, paid)) = payment {
+        let total = totals.entry(who).or_default();
+        *total = total.saturating_add(paid);
+    }
+}
+
 /// A completed quest whose reward window is still open inside [`RewardLedger`].
 #[derive(Debug, Clone)]
 struct OpenReward {
     reward: QuestReward,
     until: u64,
     early_sent: bool,
+    prepaid: PrepaidXp,
 }
 
 /// A gain outside any result script, waiting in [`RewardLedger::recent`] for a nearby
@@ -145,6 +160,7 @@ struct RecentGain {
     /// XP from this gain already emitted early as [`SCRIPT_XP`] (#8656).
     xp_sent: f64,
     caps: i32,
+    prepaid: Option<(u64, u32)>,
 }
 
 /// A gain from a quest's result script, waiting in [`RewardLedger::held`] for that quest
@@ -157,6 +173,7 @@ struct HeldGain {
     /// XP from this gain already emitted early as [`SCRIPT_XP`] (#8656).
     xp_sent: f64,
     caps: i32,
+    prepaid: Option<(u64, u32)>,
 }
 
 /// What the host's scripts gave its player, and the quests they were for (module notes).
@@ -197,6 +214,84 @@ pub struct RewardLedger {
     /// The quest or object script running now outside any result script
     /// ([`RewardLedger::open_script`]).
     scripted: Option<ScriptRun>,
+    /// Host: character and unused prepayment during this one request.
+    pub(crate) terminal_payment: Option<(u64, u32)>,
+    /// A guest: what its own terminal choices paid it.
+    pub choice: ChoicePay,
+}
+
+/// On numbered links only caps wait here after the request leaves. On unnumbered
+/// links keep the old XP matching too. Quest notices and these local payments
+/// expire after [`CHOICE_KEPT`] frames.
+#[derive(Debug, Clone, Default)]
+pub struct ChoicePay {
+    /// The terminal item's own script while it runs (its unit's key): the host pays nothing for
+    /// its own calls.
+    pub unit: Option<std::sync::Arc<str>>,
+    /// Moved to the request as soon as the local item finishes.
+    pub(crate) request_xp: u32,
+    /// (frame, the quest whose stage paid, XP, caps).
+    paid: Vec<(u64, Option<FormId>, f64, i32)>,
+    /// (frame, quest, failed).
+    ended: Vec<(u64, FormId, bool)>,
+}
+
+impl ChoicePay {
+    fn expire(&mut self, frame: u64) {
+        self.paid.retain(|p| frame.saturating_sub(p.0) <= CHOICE_KEPT);
+        self.ended.retain(|e| frame.saturating_sub(e.0) <= CHOICE_KEPT);
+    }
+
+    pub(crate) fn quest_ended(&mut self, frame: u64, quest: FormId, failed: bool) {
+        if self.unit.is_some() {
+            self.expire(frame);
+            self.ended.push((frame, quest, failed));
+        }
+    }
+
+    /// Whether this player's own choice ended `quest` this way just now: its line was shown.
+    pub fn told(&self, frame: u64, quest: FormId, failed: bool) -> bool {
+        self.ended.iter().any(|&(f, q, how)| q == quest && how == failed && frame.saturating_sub(f) <= CHOICE_KEPT)
+    }
+
+    // A completed stage's payment belongs to that completion, even if an
+    // unrelated loose award gets here before its full reward.
+    fn matches_payment(ended: &[(u64, FormId, bool)], frame: u64, quest: FormId, paid: u64, source: Option<FormId>) -> bool {
+        if source == Some(quest) {
+            return true;
+        }
+        let completed = |f, failed: bool| !failed && frame.saturating_sub(f) <= CHOICE_KEPT;
+        // A stage's own quest can claim it even after the cross-quest window closed.
+        if ended.iter().any(|&(f, id, failed)| Some(id) == source && completed(f, failed)) {
+            return false;
+        }
+        quest == SCRIPT_XP || ended.iter().any(|&(f, id, failed)| {
+            id == quest && completed(f, failed) && f.saturating_sub(paid) <= BEFORE && paid.saturating_sub(f) <= AFTER
+        })
+    }
+
+    /// Whether the choices paid something that comes off the host's reward for `quest`
+    /// ([`Self::left`]): its early part waits for the full amount then.
+    pub fn pays(&self, frame: u64, quest: FormId) -> bool {
+        self.paid.iter().any(|p| frame.saturating_sub(p.0) <= CHOICE_KEPT && Self::matches_payment(&self.ended, frame, quest, p.0, p.1))
+    }
+
+    /// What is left of the host's reward for `quest` after what the choices paid already: their
+    /// own quest's, that of a quest they ended, or script XP no completion claimed. Used up by it.
+    pub fn left(&mut self, frame: u64, quest: FormId, mut xp: f64, mut caps: i32) -> (f64, i32) {
+        self.expire(frame);
+        for (paid, q, had_xp, had_caps) in &mut self.paid {
+            if Self::matches_payment(&self.ended, frame, quest, *paid, *q) {
+                let (x, c) = ((*had_xp).min(xp), (*had_caps).min(caps));
+                *had_xp -= x;
+                *had_caps -= c;
+                xp -= x;
+                caps -= c;
+            }
+        }
+        self.paid.retain(|p| p.2 > 0.0 || p.3 > 0);
+        (xp, caps)
+    }
 }
 
 impl Default for RewardLedger {
@@ -215,6 +310,8 @@ impl Default for RewardLedger {
             batch: 0,
             last_award: 0,
             scripted: None,
+            terminal_payment: None,
+            choice: ChoicePay::default(),
         }
     }
 }
@@ -238,13 +335,21 @@ impl RewardLedger {
             return;
         }
         let (xp, caps) = (xp.max(0.0), caps.max(0));
+        // Bind before aggregating. A report can only reduce this character's
+        // share of gains actually made inside this one choice.
+        let prepaid = self.terminal_payment.as_mut().and_then(|(who, left)| {
+            let paid = (*left).min(xp as u32);
+            *left -= paid;
+            (paid != 0).then_some((*who, paid))
+        });
         if let Some(o) = self.open.last_mut() {
+            include_payment(&mut o.prepaid, prepaid);
             o.reward.xp += xp;
             o.reward.caps += caps;
             return;
         }
         if let Some(q) = self.paying {
-            self.held.push(HeldGain { frame, quest: q, xp, xp_sent: 0.0, caps });
+            self.held.push(HeldGain { frame, quest: q, xp, xp_sent: 0.0, caps, prepaid });
             // Pay of quests that never complete (the freeform ones) is not kept for ever: the
             // oldest whose XP has gone to the guests goes. Unsent XP goes within [`WAIT`]
             // (`due`), so it stays.
@@ -256,7 +361,7 @@ impl RewardLedger {
             }
             return;
         }
-        self.recent.push_back(RecentGain { frame, xp, xp_sent: 0.0, caps });
+        self.recent.push_back(RecentGain { frame, xp, xp_sent: 0.0, caps, prepaid });
     }
 
     /// A result script gave the player `count` of `item` (not caps).
@@ -366,9 +471,11 @@ impl RewardLedger {
         }
         self.ended.push((quest, false));
         let mut r = QuestReward { quest, award: self.next_award(), xp: 0.0, caps: 0 };
+        let mut prepaid = PrepaidXp::new();
         self.held.retain(|h| {
             let mine = h.quest == quest || h.frame.saturating_add(BEFORE) >= frame;
             if mine {
+                include_payment(&mut prepaid, h.prepaid);
                 r.xp += (h.xp - h.xp_sent).max(0.0);
                 r.caps += h.caps;
             }
@@ -378,12 +485,13 @@ impl RewardLedger {
         self.recent.retain(|g| {
             let mine = g.frame.saturating_add(BEFORE) >= frame;
             if mine {
+                include_payment(&mut prepaid, g.prepaid);
                 r.xp += (g.xp - g.xp_sent).max(0.0);
                 r.caps += g.caps;
             }
             !mine
         });
-        self.open.push(OpenReward { reward: r, until: frame + AFTER, early_sent: false });
+        self.open.push(OpenReward { reward: r, prepaid, until: frame + AFTER, early_sent: false });
     }
 
     /// The part of each open completion's reward already known at `frame` (before its
@@ -394,9 +502,16 @@ impl RewardLedger {
     pub fn early(&mut self, frame: u64) -> Vec<QuestReward> {
         let mut out = Vec::new();
         for o in &mut self.open {
-            if !o.early_sent && frame < o.until && o.reward.quest != SCRIPT_XP && (o.reward.xp >= 1.0 || o.reward.caps > 0) {
+            if o.early_sent || frame >= o.until || o.reward.quest == SCRIPT_XP {
+                continue;
+            }
+            // This lane broadcasts one amount. Leave the part that differs
+            // by character for the reliable delivery under the same number.
+            let mut early = o.reward.clone();
+            early.xp = (early.xp - f64::from(o.prepaid.values().copied().max().unwrap_or(0))).max(0.0);
+            if early.xp >= 1.0 || early.caps > 0 {
                 o.early_sent = true;
-                out.push(o.reward.clone());
+                out.push(early);
             }
         }
         out
@@ -410,12 +525,19 @@ impl RewardLedger {
     /// caps still wait for a completion. With [`Self::send_loose_now`] off, loose XP waits
     /// [`BEFORE`] frames and held XP waits [`WAIT`] frames.
     pub fn due(&mut self, frame: u64) -> Vec<QuestReward> {
+        self.due_with_prepaid(frame).into_iter().map(|(reward, _)| reward).collect()
+    }
+
+    /// As [`Self::due`], with each character's own prepaid part for delivery.
+    pub fn due_with_prepaid(&mut self, frame: u64) -> Vec<(QuestReward, PrepaidXp)> {
         let mut out = Vec::new();
         // Script XP no completion can claim any more (or all unsent script XP at once when
         // `send_loose_now` is on) goes on its own (module notes); such caps are the host's.
         let mut loose = 0.0;
+        let mut prepaid = PrepaidXp::new();
         while self.recent.front().is_some_and(|g| g.frame.saturating_add(BEFORE) < frame) {
             if let Some(g) = self.recent.pop_front() {
+                include_payment(&mut prepaid, g.prepaid);
                 loose += (g.xp - g.xp_sent).max(0.0);
             }
         }
@@ -423,6 +545,7 @@ impl RewardLedger {
             for g in &mut self.recent {
                 let unsent = (g.xp - g.xp_sent).max(0.0);
                 if unsent > 0.0 {
+                    include_payment(&mut prepaid, g.prepaid.take());
                     loose += unsent;
                     g.xp_sent = g.xp;
                 }
@@ -432,6 +555,7 @@ impl RewardLedger {
             if self.send_loose_now || h.frame.saturating_add(WAIT) < frame {
                 let unsent = (h.xp - h.xp_sent).max(0.0);
                 if unsent > 0.0 {
+                    include_payment(&mut prepaid, h.prepaid.take());
                     loose += unsent;
                     h.xp_sent = h.xp;
                 }
@@ -441,7 +565,7 @@ impl RewardLedger {
         self.open.retain(|o| {
             if o.until <= frame {
                 if !o.reward.is_empty() {
-                    out.push(o.reward.clone());
+                    out.push((o.reward.clone(), o.prepaid.clone()));
                 }
                 false
             } else {
@@ -449,7 +573,7 @@ impl RewardLedger {
             }
         });
         if loose > 0.0 {
-            out.push(QuestReward { quest: SCRIPT_XP, award: self.next_award(), xp: loose, caps: 0 });
+            out.push((QuestReward { quest: SCRIPT_XP, award: self.next_award(), xp: loose, caps: 0 }, prepaid));
         }
         out
     }
@@ -615,6 +739,25 @@ impl Game<'_> {
         Ok(if xp > 0.0 { crate::experience::award_part(self, crate::experience::Source::Script, xp.trunc(), carry) } else { (0.0, 0.0) })
     }
 
+    /// A matching terminal payment waits for the full award. Move only the
+    /// covered XP into the saved receipt now, before a disconnect can clear
+    /// ChoicePay. Caps are still reversible story items until settlement.
+    pub fn defer_choice_reward(&mut self, quest: FormId, award: u64, xp: u32) -> bool {
+        let choice = &mut self.coop_rewards.choice;
+        if quest == SCRIPT_XP || !choice.pays(self.frame, quest) {
+            return false;
+        }
+        let awards = &mut self.player.coop_awards;
+        if award != 0 && xp > 0 && !awards.done.contains(&award) && !awards.early.contains_key(&award) {
+            let (left, _) = choice.left(self.frame, quest, f64::from(xp), 0);
+            let covered = xp - left as u32;
+            if covered > 0 {
+                awards.early.insert(award, Paid { xp: covered, ..Default::default() });
+            }
+        }
+        true
+    }
+
     /// A co-op guest takes the early part of the host's `award` (the optional
     /// `RewardEarly` lane, #8652), once and only before the full amount came
     /// ([`Self::take_coop_award`] then pays the rest). The XP given; `None`: nothing taken.
@@ -631,12 +774,13 @@ impl Game<'_> {
     }
 
     /// A co-op guest takes the full amount of the host's `award` for `quest`, less what its
-    /// early part paid, once however often it comes (live, and again in a catch-up). The XP
-    /// and caps given; `None`: nothing was left to take. A host that names no award (0) goes
+    /// early part and this player's own terminal choice ([`ChoicePay`]) paid, once however
+    /// often it comes (live, and again in a catch-up). The XP and caps given (none of either:
+    /// the choice paid it all); `None`: nothing was left to take. A host that names no award (0) goes
     /// by [`Self::take_coop_quest_reward`].
     pub fn take_coop_award(&mut self, quest: FormId, award: u64, xp: f64, caps: i32) -> Result<Option<(f64, i32)>, String> {
         if award == 0 {
-            return Ok(self.take_coop_quest_reward(quest, xp, caps)?.map(|gained| (gained, caps.max(0))));
+            return self.take_coop_quest_reward_parts(quest, xp, caps);
         }
         if self.player.coop_awards.done.contains(&award) {
             return Ok(None);
@@ -644,9 +788,53 @@ impl Game<'_> {
         let paid = self.player.coop_awards.early.get(&award).copied().unwrap_or_default();
         let xp = (xp.clamp(0.0, f64::from(u32::MAX)).trunc() as u32).saturating_sub(paid.xp);
         let caps = (caps.max(0) - paid.caps).max(0);
-        let (gained, _) = self.take_coop_reward_part(f64::from(xp), caps, paid.dropped)?;
+        let given = self.take_coop_reward_less_choice(quest, f64::from(xp), caps, paid.dropped)?;
         self.player.coop_awards.finish(award);
-        Ok((xp > 0 || caps > 0).then_some((gained, caps)))
+        Ok((xp > 0 || caps > 0).then_some(given))
+    }
+
+    /// [`Self::take_coop_reward_part`] less what this player's own terminal choice paid of it
+    /// ([`ChoicePay`]), which is used up only when the rest was given. The XP and caps given.
+    fn take_coop_reward_less_choice(&mut self, quest: FormId, xp: f64, caps: i32, carry: f64) -> Result<(f64, i32), String> {
+        let before = self.coop_rewards.choice.clone();
+        let offered = caps;
+        let (xp, caps) = self.coop_rewards.choice.left(self.frame, quest, xp, caps);
+        match self.take_coop_reward_part(xp, caps, carry) {
+            Ok((gained, _)) => {
+                // The local stage's AddItem was logged as reversible story loot.
+                // The part that replaces actual shared pay belongs in the save.
+                let kept = offered - caps;
+                if kept > 0 {
+                    self.coop_story.record_items(&[(CAPS, Default::default(), kept)], &[]);
+                }
+                Ok((gained, caps))
+            }
+            Err(e) => {
+                self.coop_rewards.choice = before;
+                Err(e)
+            }
+        }
+    }
+
+    /// Nested XP goes on the exact request on numbered links. Direct user calls
+    /// stay private. For caps and the old XP path, skip stages already done on the host.
+    pub(crate) fn coop_choice_paid(&mut self, unit: Option<&std::sync::Arc<str>>, xp: f64, caps: i32) {
+        let stage = self.coop_rewards.stage;
+        if self.coop_rewards.choice.unit.is_none() || unit == self.coop_rewards.choice.unit.as_ref() || (unit.is_none() && stage.is_none()) {
+            return;
+        }
+        if self.party.terminal_xp && xp > 0.0 {
+            let choice = &mut self.coop_rewards.choice;
+            choice.request_xp = choice.request_xp.saturating_add(xp as u32);
+            return;
+        }
+        let done = stage.is_some_and(|(q, s)| {
+            !self.data.quests.get(&q).is_some_and(|d| d.repeated_stages()) && self.coop_host_story.quests.get(&q).is_some_and(|h| h.stage_done(s))
+        });
+        if !done && (xp > 0.0 || caps > 0) {
+            self.coop_rewards.choice.expire(self.frame);
+            self.coop_rewards.choice.paid.push((self.frame, stage.map(|(q, _)| q), xp.max(0.0), caps.max(0)));
+        }
     }
 
     /// A co-op guest takes the host's reward for `quest` at most once per completion
@@ -657,15 +845,20 @@ impl Game<'_> {
     /// Script XP with no quest ([`SCRIPT_XP`]) has no quest stage and is always taken so
     /// repeated identical-amount script awards (such as speech checks) are not blocked.
     pub fn take_coop_quest_reward(&mut self, quest: FormId, xp: f64, caps: i32) -> Result<Option<f64>, String> {
+        Ok(self.take_coop_quest_reward_parts(quest, xp, caps)?.map(|(gained, _)| gained))
+    }
+
+    /// [`Self::take_coop_quest_reward`], with the caps given too.
+    fn take_coop_quest_reward_parts(&mut self, quest: FormId, xp: f64, caps: i32) -> Result<Option<(f64, i32)>, String> {
         let stage = self.coop_host_story.quests.get(&quest).map(|s| s.stage);
         let xp_key = xp.clamp(0.0, f64::from(u32::MAX)).trunc() as u32;
         let caps_key = caps.max(0);
         if self.coop_rewards_taken.has(quest, stage, xp_key, caps_key) {
             return Ok(None);
         }
-        let gained = self.take_coop_reward(xp, caps)?;
+        let given = self.take_coop_reward_less_choice(quest, xp, caps_key, 0.0)?;
         self.coop_rewards_taken.record(quest, stage, xp_key, caps_key);
-        Ok(Some(gained))
+        Ok(Some(given))
     }
 
     /// Updates the guest's taken-reward guard when the host's story entry for `quest`
@@ -848,6 +1041,50 @@ mod tests {
 
     fn ledger() -> RewardLedger {
         RewardLedger { on: true, ..RewardLedger::default() }
+    }
+
+    #[test]
+    fn terminal_xp_stays_with_the_gain_through_aggregation_and_expiry() {
+        let mut l = ledger();
+        l.terminal_payment = Some((81, 40));
+        l.paying(Some(Q1));
+        l.gain(1, 10.0, 0);
+        l.gain(1, 5.0, 0);
+        l.paying(None);
+        l.terminal_payment = Some((82, 7));
+        l.gain(1, 15.0, 0);
+        l.terminal_payment = None;
+        l.gain(1, 15.0, 0);
+        let (loose, paid) = l.due_with_prepaid(1).pop().unwrap();
+        assert_eq!((loose.quest, loose.xp), (SCRIPT_XP, 45.0));
+        assert_eq!(paid, BTreeMap::from([(81, 15), (82, 7)]));
+        l.completed(2, Q1);
+        l.gain(3, 15.0, 0);
+        let (full, paid) = l.due_with_prepaid(2 + AFTER).pop().unwrap();
+        assert_eq!(full.xp, 15.0);
+        assert!(paid.is_empty(), "a gain sent loose cannot reduce the completion");
+        l.send_loose_now = false;
+        l.terminal_payment = Some((81, 8));
+        l.gain(100, 8.0, 0);
+        l.terminal_payment = None;
+        assert!(l.due_with_prepaid(100 + BEFORE).is_empty());
+        let (_, paid) = l.due_with_prepaid(101 + BEFORE).pop().unwrap();
+        assert_eq!(paid, BTreeMap::from([(81, 8)]));
+    }
+
+    #[test]
+    fn terminal_xp_can_join_an_open_award_after_its_early_send() {
+        let mut l = ledger();
+        l.completed(1, Q1);
+        l.gain(1, 15.0, 0);
+        let early = l.early(1).pop().unwrap();
+        l.terminal_payment = Some((81, 40));
+        l.gain(2, 30.0, 0);
+        l.terminal_payment = None;
+        l.gain(3, 5.0, 0);
+        let (full, paid) = l.due_with_prepaid(1 + AFTER).pop().unwrap();
+        assert_eq!((early.xp, full.xp, full.award), (15.0, 50.0, early.award));
+        assert_eq!(paid, BTreeMap::from([(81, 30)]));
     }
 
     #[test]
@@ -1241,6 +1478,23 @@ mod tests {
         l.completed(12, Q2);
         l.gain(13, 200.0, 0);
         assert_eq!(l.due(12 + AFTER), [QuestReward { quest: Q1, award: 1, xp: 100.0, caps: 30 }, QuestReward { quest: Q2, award: 2, xp: 200.0, caps: 0 }]);
+    }
+
+    #[test]
+    fn a_later_terminal_completion_cannot_consume_an_unrelated_stages_pay() {
+        let mut choice = ChoicePay::default();
+        choice.paid.push((1, Some(Q1), 10.0, 5));
+        let now = BEFORE + 2;
+        choice.ended.push((now, Q2, false));
+        assert!(!choice.pays(now, Q2));
+        assert_eq!(choice.left(now, Q2, 25.0, 3), (25.0, 3));
+        assert_eq!(choice.left(now, SCRIPT_XP, 10.0, 0), (0.0, 0));
+        assert_eq!(choice.left(now, Q1, 0.0, 5), (0.0, 0));
+        assert!(choice.paid.is_empty());
+        choice.paid.push((1, Some(Q1), 10.0, 0));
+        choice.ended.push((now, Q1, false));
+        assert!(!choice.pays(now, SCRIPT_XP));
+        assert_eq!(choice.left(now, Q1, 10.0, 0), (0.0, 0));
     }
 
     #[test]
