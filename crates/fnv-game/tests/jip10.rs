@@ -209,6 +209,7 @@ fn objective_targets_and_texts() {
     assert_eq!(ids(&mut g, "GetQuests 1").trim(), "none");
     q(&mut g, "ForceActiveQuest TestQuest");
     assert_eq!(nums(&mut g, "GetActiveObjectives").trim(), "20");
+    assert_eq!(n(&mut g, "GetActiveQuest"), f64::from(QUEST));
     q(&mut g, "ClearActiveQuest");
     assert_eq!(g.ui.active_quest, None);
 }
@@ -262,6 +263,8 @@ fn variables_added_to_a_script() {
     assert_eq!(n(&mut g, "HasVariableAdded \"fnew\" TestQuest"), 1.0);
     q(&mut g, "SetVariable \"fNew\" 2.5 TestQuest");
     assert_eq!(n(&mut g, "GetVariable \"fNew\" TestQuest"), 2.5);
+    assert_eq!(n(&mut g, "HasVariable \"fNew\" TestQuest"), 1.0);
+    assert_eq!(n(&mut g, "HasVariable \"missing\" TestQuest"), 0.0);
     q(&mut g, "SetRefVariable \"fNew\" MarkRef TestQuest");
     assert_eq!(n(&mut g, "GetRefVariable \"fNew\" TestQuest"), f64::from(MARK));
     assert_eq!(n(&mut g, "RemoveScriptVariable \"fNew\" TestQuest"), 1.0);
@@ -413,4 +416,17 @@ fn variable_writes_and_string_map_foreach_through_the_game_host() {
         "let aList := ar_Map \"b\"::2, \"A\"::1, \"c\"::3\nlet sOut := \"\"\nlet fX := 0\nforeach aEl <- aList\nlet sOut := sOut + aEl[\"key\"]\nlet fX := fX + aEl[\"value\"]\nloop\nlet sOut := sOut + (sv_Construct \"=%g\" fX)\nSetFunctionValue sOut",
     );
     assert_eq!(text, "Abc=6");
+}
+
+#[test]
+fn script_queries_distinguish_scripted_and_plain_bases() {
+    let f = fixture();
+    let mut g = game(&f);
+    let hit = fnv_game::game::event::ON_HIT;
+    assert_eq!(n(&mut g, &format!("ActiRef.HasScriptBlock {hit}")), 1.0);
+    assert_eq!(n(&mut g, &format!("HasScriptBlock {hit} TestStatic")), 0.0);
+    assert_eq!(n(&mut g, "GetScript TestActi"), f64::from(ASCRIPT));
+    assert_eq!(n(&mut g, "IsScripted TestActi"), 1.0);
+    assert_eq!(n(&mut g, "GetScript TestStatic"), 0.0);
+    assert_eq!(n(&mut g, "IsScripted TestStatic"), 0.0);
 }

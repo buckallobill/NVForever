@@ -219,6 +219,11 @@ fn perk_ranks_and_entries() {
     let mut g = game(&f);
     q(&mut g, "PlayerREF.SetPerkRank TestPerk 2");
     assert_eq!(n(&mut g, "PlayerREF.GetPerkRank TestPerk"), 2.0);
+    assert_eq!(n(&mut g, "PlayerREF.HasPerkRank TestPerk"), 2.0);
+    assert_eq!(n(&mut g, "GetPerkEntryCount TestPerk"), 2.0);
+    assert_eq!(n(&mut g, "GetNthPerkEntryType TestPerk 0"), 5.0);
+    assert_eq!(n(&mut g, "GetNthPerkEntryType TestPerk 1"), 1.0);
+    assert_eq!(n(&mut g, "GetNthPerkEntryType TestPerk 2"), 0.0);
     // Cut to the perk's 3 ranks; 0 and negative leave the rank unchanged
     // [observed: lu3 perkrank, b3_lut_13_set_perk_rank_clamp].
     q(&mut g, "PlayerREF.SetPerkRank TestPerk 9");
@@ -286,6 +291,10 @@ fn world_and_deprecated() {
     q(&mut g, "BaseAddItemHealth TestJunk 2 0.5 TestChest");
     let entries = g.world.base_entries(FormId(CONT)).unwrap();
     assert_eq!(entries.iter().map(|e| (e.item, e.count, e.extra.condition)).collect::<Vec<_>>(), vec![(FormId(MISC), 2, Some(0.5))]);
+    q(&mut g, "BaseRemoveItem TestJunk 1 TestChest");
+    assert_eq!(g.world.base_entries(FormId(CONT)).unwrap()[0].count, 1);
+    q(&mut g, "BaseRemoveItem TestJunk 3 TestChest");
+    assert!(g.world.base_entries(FormId(CONT)).unwrap().is_empty());
     // The event names called as functions give 2 and 3 [observed: lu3 events].
     assert_eq!(n(&mut g, "OnCellEnter") * 10.0 + n(&mut g, "OnCellExit"), 23.0);
 }

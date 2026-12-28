@@ -42,6 +42,13 @@
 //!   frames enters it on the next frame and leaves it on the one after
 //!   ([`fnv_phys::trap_zones`]); one that was lying there before does not enter [design,
 //!   #10030].
+//!   A placed volume is entered by an object that one of its trigger blocks names (`Begin
+//!   OnTriggerEnter <reference>`), when a moving body of it overlaps the volume
+//!   ([`Named`], #10116) [observed: `fnvtool script decompile`, Fallout3.esm: the trigger
+//!   under the chandelier in Tranquility Lane has such a block for the chandelier;
+//!   hypothesis: that a held object does not count until it is let go]. Objects no block
+//!   names are not looked at [engineering choice: the cost], so a block without a
+//!   parameter, or one naming a form list, does not run for them.
 //! - **How**: the actor's collision capsule against the volume ([`Capsule`],
 //!   [`crate::script_events::TriggerShape::touches`]) [documented: a collision check of
 //!   the object against the volume, T2; hypothesis: the capsule sizes, the player's
@@ -153,6 +160,8 @@ pub struct Triggers {
     from_model: std::collections::HashSet<FormId>,
     /// The loose objects that were on a trap before the player came ([`objects_on_traps`]).
     lying: Lying,
+    /// The placed volumes whose blocks name objects ([`Named`]).
+    named: Named,
     /// Number of `XPRM` decodes performed for `projectile_zones` (test aid).
     #[cfg(test)]
     projectile_zone_decodes: u64,
@@ -504,7 +513,102 @@ pub fn crossed_projectile_zones(vols: &[(FormId, TriggerShape)], from: [f32; 3],
 /// collision layer 10 sets off none ([`fnv_phys::trap_zones::layer_sets_off_traps`]). One already lying in a volume
 /// when the trap or the object came into the world is not, until it has been out of it
 /// ([`Lying`]).
+///
+/// With them come the objects in the placed volumes whose blocks name them ([`Named`]). A
+/// volume is one or the other, so no object enters one twice.
 pub fn objects_on_traps(t: &mut Triggers, game: &fnv_game::Game, phys: &mut PhysState) -> Vec<(FormId, FormId)> {
+    let mut on = on_plates(t, game, phys);
+    on.extend(in_named(t, game, phys));
+    on
+}
+
+/// The placed volumes whose OnTriggerEnter, OnTrigger or OnTriggerLeave blocks name
+/// objects, and what was seen of those objects (#10116). Only these volumes and objects
+/// are tested, so a cell without one costs nothing.
+#[derive(Default)]
+struct Named {
+    /// Per trigger, the placed references its blocks name, actors left out.
+    names: HashMap<FormId, Vec<FormId>>,
+    /// The named objects that had collision on the last frame.
+    seen: BTreeSet<FormId>,
+    /// Those that came into the world inside a volume: they do not enter it, as on a
+    /// trap's plate [design, #10030]. So one in a volume whose cell unloads leaves it
+    /// without a Leave and does not enter again when the cell is back: the chandelier's
+    /// block kills by script, and would do it once more [design].
+    lying: Lying,
+}
+
+/// The placed references, actors left out, that the trigger blocks of script `u` name.
+fn named_objects(g: &fnv_game::Game, u: &fnv_game::data::Compiled) -> Vec<FormId> {
+    let mut out: Vec<FormId> = u
+        .program
+        .blocks
+        .iter()
+        .filter(|b| TRIGGER_BLOCKS.contains(&b.event))
+        .filter_map(|b| match b.params.as_ref()?.first()? {
+            fnv_script::ir::Arg::Ref(i) => match u.unit.slot(*i)? {
+                fnv_script::unit::RefSlot::Form(f) => Some(FormId(f)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .filter(|&r| r != FormId::PLAYER_REF && g.world.placed.get(r).is_some_and(|p| !is_actor(&p.sig)))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The (trigger, object) pairs of [`Named`]: a moving body of the object overlaps the
+/// volume. An object held where it was placed has none until it is let go, and enters a
+/// volume it hangs in then; one let go again after it had fallen
+/// ([`PhysState::let_go_again`]) does not.
+fn in_named(t: &mut Triggers, game: &fnv_game::Game, phys: &mut PhysState) -> Vec<(FormId, FormId)> {
+    if t.guest || t.named.names.is_empty() {
+        return Vec::new();
+    }
+    let (mut watched, mut there, mut on) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let filter = fnv_phys::world::Filter { no_actors: true, only_dynamic: true, ..Default::default() };
+    for (&trap, names) in &t.named.names {
+        if !game.present(trap) || !trigger_cell_loaded(game, trap) {
+            continue;
+        }
+        watched.insert(trap);
+        let near: Vec<FormId> = names.iter().copied().filter(|&o| game.present(o) && phys.world.ref_has_body(o.0)).collect();
+        if near.is_empty() {
+            continue;
+        }
+        there.extend(near.iter().copied());
+        let Some((_, _, shapes)) = t.shapes.get(&trap) else { continue };
+        let q = phys.world.queries();
+        for s in shapes {
+            let (shape, at) = solid(s);
+            for o in q.overlap(&shape, &at, &filter).unwrap_or_default() {
+                if let fnv_phys::world::Owner::Ref { form_id, .. } = o {
+                    if near.contains(&FormId(form_id)) {
+                        on.insert((trap, FormId(form_id)));
+                    }
+                }
+            }
+        }
+    }
+    let seen = std::mem::replace(&mut t.named.seen, there);
+    let again = &phys.let_go_again;
+    t.named.lying.entering(&watched, &t.inside, on, BTreeSet::new(), |o| !seen.contains(&o) || again.contains(&o.0))
+}
+
+/// A trigger volume as a shape and its place, for the physics queries.
+fn solid(s: &TriggerShape) -> (fnv_collide::Shape, fnv_collide::Iso) {
+    let k = s.scale_or_one();
+    let shape = match s.kind {
+        TriggerKind::Box { half_extents: h } => fnv_collide::Shape::Box { half_extents: h.map(|v| v * k) },
+        TriggerKind::Sphere { radius } => fnv_collide::Shape::Sphere { radius: radius * k },
+    };
+    (shape, fnv_collide::Iso { translation: s.pos, rotation: s.rot })
+}
+
+/// The loose objects on the traps' plates ([`objects_on_traps`]).
+fn on_plates(t: &mut Triggers, game: &fnv_game::Game, phys: &mut PhysState) -> Vec<(FormId, FormId)> {
     let traps: Vec<(FormId, TriggerShape)> = if t.guest {
         Vec::new()
     } else {
@@ -517,12 +621,8 @@ pub fn objects_on_traps(t: &mut Triggers, game: &fnv_game::Game, phys: &mut Phys
     let mut zones: Vec<(u32, fnv_collide::Shape, fnv_collide::Iso)> = traps
         .into_iter()
         .map(|(trap, s)| {
-            let k = s.scale_or_one();
-            let shape = match s.kind {
-                TriggerKind::Box { half_extents: h } => fnv_collide::Shape::Box { half_extents: h.map(|v| v * k) },
-                TriggerKind::Sphere { radius } => fnv_collide::Shape::Sphere { radius: radius * k },
-            };
-            (trap.0, shape, fnv_collide::Iso { translation: s.pos, rotation: s.rot })
+            let (shape, at) = solid(&s);
+            (trap.0, shape, at)
         })
         .collect();
     // In one order from frame to frame, so the same volumes read as the same.
@@ -650,6 +750,12 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, assets: Opti
                 Lookup::Shapes(s) => {
                     rt.triggers.from_model.remove(&r);
                     rt.triggers.shapes.insert(r, (pose, prim, s));
+                    let script = rt.game.world.placed.get(r).and_then(|p| data.script_of_base(p.base)).and_then(|s| data.script(s));
+                    let names = script.map_or_else(Vec::new, |u| named_objects(&rt.game, u));
+                    if !names.is_empty() {
+                        bevy::log::info!("script: trigger {} waits for {} object(s) its blocks name", rt.game.data.name(r), names.len());
+                        rt.triggers.named.names.insert(r, names);
+                    }
                     if guest {
                         continue;
                     }
@@ -731,9 +837,10 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, assets: Opti
                 }
             }
         }
-        // Loose objects on the traps' plates ([`objects_on_traps`]).
+        // Loose objects on the traps' plates, and those that placed volumes' blocks name
+        // ([`objects_on_traps`]).
         if !guest {
-            now.extend(objects.iter().copied().filter(|(t, o)| rt.triggers.from_model.contains(t) && rt.game.present(*o)));
+            now.extend(objects.iter().copied().filter(|(t, o)| (rt.triggers.from_model.contains(t) || rt.triggers.named.names.contains_key(t)) && rt.game.present(*o)));
         }
     }
     // The pairs kept while their trigger's cell was out of reach: those whose cell is
@@ -856,6 +963,9 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, assets: Opti
             }
             bevy::log::info!("script: {} left trigger {}", who(g, a), g.data.name(t));
             g.ref_event(t, event::ON_TRIGGER_LEAVE, Some(Value::Ref(a.0)), Some(a));
+        } else if rt.triggers.named.names.get(&t).is_some_and(|n| n.contains(&a)) {
+            // An object is not kept: back with the cell it would enter a second time.
+            continue;
         } else if kept_away(side, present, loaded) {
             if !rt.triggers.away.contains(&(t, a)) {
                 bevy::log::info!("script: {} kept inside trigger {} while its cell is not loaded", who(g, a), g.data.name(t));
@@ -1168,6 +1278,11 @@ mod tests {
         /// no `XTRI`) far from the other references, for #7547.
         const TRIG_REF: FormId = FormId(0xA35);
         const TRIG_AT: [f32; 3] = [1000.0, -1000.0, 0.0];
+        /// A placed trigger whose OnTriggerEnter block names [`PLAIN_REFR`] (#10116).
+        const NAMED_REF: FormId = FormId(0xA37);
+        const NAMED_AT: [f32; 3] = [1000.0, 3000.0, 0.0];
+        const SCPT_NAMED: FormId = FormId(0xA13);
+        const ACTI_NAMED_BASE: FormId = FormId(0xA25);
         const NO_SCRIPT_BASE: FormId = FormId(0xA24);
         /// An NPC without a script, placed in [`CELL_B`], which is not loaded (#9861).
         const NO_SCRIPT_REF: FormId = FormId(0xA36);
@@ -1185,19 +1300,24 @@ mod tests {
         fn grup(label: [u8; 4], gtype: i32, body: &[u8]) -> Vec<u8> {
             [&b"GRUP"[..], &((24 + body.len()) as u32).to_le_bytes(), &label, &gtype.to_le_bytes(), &[0; 8], body].concat()
         }
-        fn scpt_event(id: FormId, edid: &str, ev: u16) -> Vec<u8> {
+        /// A script with one empty `ev` block, for `named` alone when there is one.
+        fn scpt_event(id: FormId, edid: &str, ev: u16, named: Option<FormId>) -> Vec<u8> {
             let st = |op: u16, body: &[u8]| [op.to_le_bytes().to_vec(), (body.len() as u16).to_le_bytes().to_vec(), body.to_vec()].concat();
             let end = st(0x11, &[]);
             let mut scda = st(0x1D, &[]);
-            scda.extend(st(0x10, &[ev.to_le_bytes().to_vec(), (end.len() as u32).to_le_bytes().to_vec()].concat()));
+            // One parameter, the first entry of the reference list.
+            let param = named.map_or_else(Vec::new, |_| vec![1, 0, b'r', 1, 0]);
+            scda.extend(st(0x10, &[ev.to_le_bytes().to_vec(), (end.len() as u32).to_le_bytes().to_vec(), param].concat()));
             scda.extend(end);
             let mut schr = vec![0u8; 4];
-            schr.extend(0u32.to_le_bytes());
+            schr.extend((named.is_some() as u32).to_le_bytes());
             schr.extend((scda.len() as u32).to_le_bytes());
             schr.extend(0u32.to_le_bytes());
             schr.extend(0u16.to_le_bytes());
             schr.extend(1u16.to_le_bytes());
-            record(b"SCPT", 0, id.0, &[sub(b"EDID", z(edid)), sub(b"SCHR", schr), sub(b"SCDA", scda)])
+            let mut subs = vec![sub(b"EDID", z(edid)), sub(b"SCHR", schr), sub(b"SCDA", scda)];
+            subs.extend(named.map(|r| sub(b"SCRO", r.0.to_le_bytes().to_vec())));
+            record(b"SCPT", 0, id.0, &subs)
         }
         fn xprm_box(half: [f32; 3]) -> Subrecord {
             let mut d: Vec<u8> = half.into_iter().flat_map(f32::to_le_bytes).collect();
@@ -1242,12 +1362,14 @@ mod tests {
             let acti = [
                 record(b"ACTI", 0, ACTI_BASE.0, &[sub(b"EDID", z("ScriptedActi")), sub(b"SCRI", SCPT_HIT.0.to_le_bytes().to_vec())]),
                 record(b"ACTI", 0, ACTI_TRIG_BASE.0, &[sub(b"EDID", z("TriggerActi")), sub(b"SCRI", SCPT_TRIG.0.to_le_bytes().to_vec())]),
+                record(b"ACTI", 0, ACTI_NAMED_BASE.0, &[sub(b"EDID", z("NamedActi")), sub(b"SCRI", SCPT_NAMED.0.to_le_bytes().to_vec())]),
             ]
             .concat();
             let scpts = [
-                scpt_event(SCPT_HIT, "HitScript", event::ON_HIT),
-                scpt_event(SCPT_HIT_WITH, "HitWithScript", event::ON_HIT_WITH),
-                scpt_event(SCPT_TRIG, "TriggerScript", event::ON_TRIGGER_ENTER),
+                scpt_event(SCPT_HIT, "HitScript", event::ON_HIT, None),
+                scpt_event(SCPT_HIT_WITH, "HitWithScript", event::ON_HIT_WITH, None),
+                scpt_event(SCPT_TRIG, "TriggerScript", event::ON_TRIGGER_ENTER, None),
+                scpt_event(SCPT_NAMED, "NamedScript", event::ON_TRIGGER_ENTER, Some(PLAIN_REFR)),
             ]
             .concat();
             let cell_a_refs = [
@@ -1257,6 +1379,7 @@ mod tests {
                 placed_rec(b"ACHR", NPC_REF, "NpcRef", NPC_BASE, [300.0, 200.0, 64.0], None, None),
                 placed_rec(b"ACRE", CREA_REF, "CreaRef", CREA_BASE, [400.0, 200.0, 64.0], None, None),
                 placed_rec(b"REFR", TRIG_REF, "TriggerRef", ACTI_TRIG_BASE, TRIG_AT, Some([50.0, 50.0, 50.0]), None),
+                placed_rec(b"REFR", NAMED_REF, "NamedRef", ACTI_NAMED_BASE, NAMED_AT, Some([50.0, 50.0, 50.0]), None),
             ]
             .concat();
             let cells_inner = [cell_entry(CELL_A, "CacheCellA", &cell_a_refs), cell_entry(CELL_B, "CacheCellB", &cell_b_refs)].concat();
@@ -1571,6 +1694,86 @@ mod tests {
                 phys.world.not_arrived(PLAIN_REFR.0);
                 assert_eq!(look(rt, &mut phys), if seen { (1, 0) } else { (0, 0) }, "inside it, trap: {trap}, layer {layer}");
             }
+        }
+
+        /// #10116: an object that a placed trigger's block names enters the volume once a
+        /// moving body of it is inside, and leaves it. Not while it is held there, nor
+        /// another object, nor one that came into the world inside the volume or was let go
+        /// again; and the cell going out of reach and coming back enters nothing twice.
+        #[test]
+        fn an_object_the_triggers_block_names_enters_a_placed_volume() {
+            use fnv_collide::{CollisionObject, Iso, Motion, Shape};
+            let (mut state, mut sim, play, mut phys) = build_harness();
+            let rt = state.rt.as_mut().unwrap();
+            let far = Capsule { feet: [0.0, 9000.0, 0.0], ..still_player() };
+            let mut look = |rt: &mut Runtime, phys: &mut PhysState, cell: FormId| {
+                let (e, l) = (rt.triggers.entered, rt.triggers.left);
+                with_world(rt, &mut sim, |rt| {
+                    if rt.game.world.get(FormId::PLAYER_REF).unwrap().cell != Some(cell) {
+                        rt.game.world.get(FormId::PLAYER_REF).unwrap().cell = Some(cell);
+                        rt.game.player_entered(Some(cell));
+                    }
+                    let objects = objects_on_traps(&mut rt.triggers, &rt.game, phys);
+                    update(rt, &play, phys, None, Some(far), false, &objects);
+                });
+                (rt.triggers.entered - e, rt.triggers.left - l)
+            };
+            let put = |phys: &mut PhysState, r: FormId, at: [f32; 3], motion: Motion| {
+                let item = CollisionObject {
+                    node: None,
+                    node_block: 0,
+                    node_transform: Iso::IDENTITY,
+                    body_transform: Iso::IDENTITY,
+                    motion,
+                    layer: 10,
+                    mass: 1.0,
+                    friction: 0.5,
+                    restitution: 0.0,
+                    shape: Shape::Box { half_extents: [2.0; 3] }.into(),
+                    shell: 0.0,
+                    material: None,
+                    wind: false,
+                };
+                phys.world.remove_ref(r.0);
+                phys.world.add_ref(&fnv_phys::RefPose { form_id: r.0, position: at, rotation: Iso::IDENTITY.rotation, scale: 1.0 }, &[item]);
+            };
+            let out = [NAMED_AT[0] + 200.0, NAMED_AT[1], NAMED_AT[2]];
+            assert_eq!(look(rt, &mut phys, CELL_A), (0, 0), "the volumes are built");
+            assert_eq!(rt.triggers.named.names, HashMap::from([(NAMED_REF, vec![PLAIN_REFR])]));
+
+            // Hanging in the volume, held; then let go there.
+            put(&mut phys, PLAIN_REFR, NAMED_AT, Motion::Keyframed);
+            put(&mut phys, OTHER_LAYER_REF, NAMED_AT, Motion::Dynamic);
+            for _ in 0..2 {
+                assert_eq!(look(rt, &mut phys, CELL_A), (0, 0), "held, and an object no block names");
+            }
+            put(&mut phys, PLAIN_REFR, NAMED_AT, Motion::Dynamic);
+            assert_eq!(look(rt, &mut phys, CELL_A), (1, 0), "let go");
+            assert_eq!(look(rt, &mut phys, CELL_A), (0, 0), "once");
+
+            // The cell goes out of reach and comes back, the object still in the volume.
+            assert_eq!(look(rt, &mut phys, CELL_B), (0, 0));
+            assert!(rt.triggers.away.is_empty());
+            for _ in 0..2 {
+                assert_eq!(look(rt, &mut phys, CELL_A), (0, 0), "not entered a second time");
+            }
+            // Out of it, and in again.
+            put(&mut phys, PLAIN_REFR, out, Motion::Dynamic);
+            assert_eq!(look(rt, &mut phys, CELL_A), (0, 0), "outside");
+            put(&mut phys, PLAIN_REFR, NAMED_AT, Motion::Dynamic);
+            assert_eq!(look(rt, &mut phys, CELL_A), (1, 0));
+            put(&mut phys, PLAIN_REFR, out, Motion::Dynamic);
+            assert_eq!(look(rt, &mut phys, CELL_A), (0, 1), "left with a Leave");
+
+            // Let go again after it had fallen, and made inside the volume.
+            phys.let_go_again.insert(PLAIN_REFR.0);
+            put(&mut phys, PLAIN_REFR, NAMED_AT, Motion::Dynamic);
+            assert_eq!(look(rt, &mut phys, CELL_A), (0, 0), "let go again");
+            phys.let_go_again.clear();
+            phys.world.remove_ref(PLAIN_REFR.0);
+            assert_eq!(look(rt, &mut phys, CELL_A), (0, 0), "gone");
+            put(&mut phys, PLAIN_REFR, NAMED_AT, Motion::Dynamic);
+            assert_eq!(look(rt, &mut phys, CELL_A), (0, 0), "made in the volume");
         }
 
         /// #7547: SetPrimitiveBound on a trigger that does not move, with a player who does

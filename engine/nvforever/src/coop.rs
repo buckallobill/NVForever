@@ -934,7 +934,7 @@ impl Plugin for CoopPlugin {
             .init_resource::<LitPuppets>()
             .add_systems(
                 Update,
-                (stand_ins, second_listener, draw, one_body_each, scene::hide_players_in_scene, peer_lights, swimmers, peer_pipboys, peer_uses, peer_emotes)
+                (stand_ins, second_listener, draw, one_body_each, scene::hide_players_in_scene, scene::hide_speaker_while_listening, peer_lights, swimmers, peer_pipboys, peer_uses, peer_emotes)
                     .chain()
                     .after(nvf_play::PlaySet::Sync)
                     .before(crate::locomotion::walk_test)
@@ -3092,6 +3092,7 @@ fn take_events(
     (mut opened, mut locked_out): (MessageReader<LockOpened>, MessageReader<nvf_play::terminal::TerminalLockedOut>),
     (solo, mut knock, creator, player): (Option<Res<nvf_play::save::SoloBase>>, Option<ResMut<crate::player_knockdown::PlayerKnockdown>>, Option<Res<nvf_play::creator::CreatorData>>, Option<Res<Player>>),
     loc: Option<Res<Location>>,
+    mut listen: Option<ResMut<nvf_play::coop_listen::Listen>>,
     (mut social, mut audio, mut tables): (Option<ResMut<nvf_play::coop_social::Social>>, Option<ResMut<nvf_play::coop_audio::SharedAudio>>, Option<ResMut<nvf_play::coop_tables::Tables>>),
 ) {
     let now = time.elapsed_secs();
@@ -3128,6 +3129,18 @@ fn take_events(
             forget_slots(id, tables.as_deref_mut(), &mut coop.actions_in);
         }
         if let Event::Left(id) | Event::Restarted { id } = &e {
+            use nvf_play::coop_tables::game::LISTEN;
+            // A new player in the slot has lent no skill and cast no vote.
+            if let Some(l) = listen.as_deref_mut() {
+                l.forget_peer(*id);
+            }
+            if let Some(t) = tables.as_deref_mut() {
+                t.actions_in.retain(|a| a.0 != *id || a.2 != LISTEN);
+            }
+            coop.actions_in.retain(|(from, item)| {
+                !nvf_coop::action::Action::decode(item)
+                    .is_some_and(|a| a.game == LISTEN && (if is_host { *from } else { a.from }) == *id)
+            });
             if let (Some(a), Some(t)) = (audio.as_deref_mut(), tables.as_deref_mut()) {
                 forget_station(*id, is_host, a, t, &mut coop.actions_in);
             }
@@ -3148,6 +3161,9 @@ fn take_events(
                     commands.insert_resource(nvf_play::save::KeepSolo);
                     if let Some(rt) = rt.as_deref_mut() {
                         rt.game.coop_guest = true;
+                        rt.game.coop_scene_partition = coop.link.as_ref().is_some_and(|link| {
+                            link.supports_peer(0, nvf_coop::net::SCENE_CLONES_FEATURE)
+                        });
                     }
                 }
                 coop.joining = Joining::Found;
@@ -4602,7 +4618,7 @@ fn follow_looks(
     for s in newest {
         let r = FormId(s.reference);
         let key = (s.level, s.all_levels, s.rolls);
-        if s.base == 0 || fnv_extender::nvse_data::is_clone_alias(FormId(s.base)) || coop.looks_taken.get(&r.0) == Some(&key) {
+        if s.base == 0 || fnv_game::ext_state::nvse_data::is_clone_alias(FormId(s.base)) || coop.looks_taken.get(&r.0) == Some(&key) {
             continue;
         }
         let name = rt.game.data.name(FormId(s.base));
@@ -4752,7 +4768,13 @@ fn follow_npcs(
             }
             if let Some(g) = game {
                 g.toggles.actors_ai_off = was;
+                if let Some(sim) = sim.as_deref_mut() {
+                    for id in in_world(g, &mut sim.world, |g| g.leave_guest_scenes()) {
+                        changed.write(nvf_play::RefChanged::new(id.0));
+                    }
+                }
                 g.coop_guest = false;
+                g.coop_scene_partition = false;
                 g.coop_disarms.clear();
                 g.world_logic_off = false;
                 g.coop_standing.host_reputation = None;
@@ -4897,6 +4919,7 @@ fn follow_npcs(
     // Kept off (a console `tai` would turn it back on).
     g.toggles.actors_ai_off = true;
     g.coop_guest = true;
+    g.coop_scene_partition = coop.link.as_ref().is_some_and(|l| l.supports_peer(0, nvf_coop::net::SCENE_CLONES_FEATURE));
     // Replication (phase 4): the host runs the world's logic, this game draws it (held
     // already while joining, [`hold_joining_world`]).
     if !g.world_logic_off || std::mem::take(&mut coop.joining_held) {
@@ -9084,6 +9107,28 @@ mod tests {
             assert_eq!(v.weapon, h.weapon.map_or(0, |w| w.0));
             assert_eq!(format!("{:?}", relayed_hit(&v)), format!("{h:?}"));
         }
+    }
+
+    #[test]
+    fn a_far_hits_geometry_survives_the_link_conversion() {
+        let from = [-10.0, 20.0, 30.0];
+        let to = [-10.0, 320.0, 30.0];
+        let hit = RelayedHit {
+            target: FormId(0x100),
+            dealt: 10.0,
+            weapon: None,
+            location: 0,
+            critical: false,
+            power: false,
+            limb: None,
+            more: far_combat::far_hit_more(from, to),
+        };
+        let received = relayed_hit(&hit_view(&hit));
+        assert_eq!(received.more.hit_pos, Some(to));
+        assert_eq!(received.more.hit_dir, Some([0.0, 1.0, 0.0]));
+
+        let coincident = RelayedHit { more: far_combat::far_hit_more(to, to), ..hit };
+        assert!(hit_view(&coincident).at.is_none(), "the link requires a point and a unit direction together");
     }
 
     #[test]

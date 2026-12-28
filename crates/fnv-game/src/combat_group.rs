@@ -133,6 +133,10 @@ pub struct OutOfReach {
     pub since: f64,
     /// When the AI looks for a way to it again (game seconds).
     pub probe_at: f64,
+    /// Nor can it strike it from where it stands (a melee fighter; a gun out of range or
+    /// with no line of fire): set by the engine's combat AI while it is so. The AI then
+    /// looks for another enemy that it can reach ([`crate::awareness::Awareness::turn_from`]).
+    pub helpless: bool,
 }
 
 /// While a fighter's target is out of its reach, a way to it is looked for this often,

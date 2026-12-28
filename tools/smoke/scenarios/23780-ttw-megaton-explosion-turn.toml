@@ -11,6 +11,7 @@ run_seconds = 58
 timeout = 900
 expect = [
   { re = 'combat: explosion MegatonNuke at \(-266\d, -2592\d, 1312\d\)', label = "it goes off at the marker, where Megaton stands" },
+  { re = 'shot fx: explosion MegatonNuke drawn at (\d+\.\d+) times the size of', range = [1.5, 100], label = "its model is as big as its blast (#10168)" },
   { re = 'shot fx: explosion MegatonNuke turned \(.*, 55\.\d\) deg as the reference it was placed at', label = "its model is turned as the marker" },
 ]
 forbid = ["explosion MegatonNuke always uses the world's orientation"]

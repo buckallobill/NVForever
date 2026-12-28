@@ -6,7 +6,6 @@
 //! `build.rs` auto-discovers every `tests/*.rs` not listed as its own `[[test]]` binary in
 //! `Cargo.toml` so adding a new test file requires zero edits here (zero merge conflicts!).
 
-mod legacy_pbr_hooks;
 mod support;
 
 include!(concat!(env!("OUT_DIR"), "/generated_integration_tests.rs"));

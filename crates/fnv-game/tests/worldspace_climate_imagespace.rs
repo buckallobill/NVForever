@@ -289,6 +289,7 @@ fn set_worldspace_imagespace_reaches_exterior_and_cell_precedence() {
     let f = fixture();
     let mut g = game(&f);
 
+    assert_eq!(num(&mut g, "PlayerREF.GetParentWorldspace"), f64::from(WRLD_MAIN));
     // Authored baseline on MainWorld (IMGS_A).
     assert_eq!(g.worldspace_image_space_override(FormId(WRLD_MAIN)), None);
     assert_eq!(g.worldspace_image_space(FormId(WRLD_MAIN)), Some(FormId(IMGS_A)));
@@ -314,6 +315,7 @@ fn set_worldspace_imagespace_reaches_exterior_and_cell_precedence() {
 
     // Indoors: worldspace image space queries return None, cell XCIM / SetCellImageSpace drives current_image_space.
     enter(&mut g, ROOM);
+    assert_eq!(num(&mut g, "PlayerREF.GetParentWorldspace"), 0.0);
     assert_eq!(g.current_worldspace_image_space_override(), None);
     assert_eq!(g.current_worldspace_image_space(), None);
     assert_eq!(num(&mut g, "GetCellImageSpace InteriorRoom"), f64::from(IMGS_CELL));

@@ -349,3 +349,39 @@ fn unavailable_and_invalid_contexts_do_not_cast_or_mutate_and_unused_calls_are_f
         "physical context must not survive its lifetime"
     );
 }
+
+#[test]
+fn front_clearance_tracks_heading() {
+    let f = fixture();
+    let mut g = game(&f);
+    let caster = |from: [f32; 3], to: [f32; 3], kind: CastKind| {
+        assert_eq!(kind, CastKind::CameraClearance);
+        assert_eq!(from[2], to[2]);
+        assert!((to[0] - from[0] - vats::AREA_REACH).abs() < 0.001);
+        assert!((to[1] - from[1]).abs() < 0.001);
+        Some(hit(73.0, from, to))
+    };
+    g.world.get(FormId::PLAYER_REF).unwrap().rot[2] = std::f32::consts::FRAC_PI_2;
+    ray::with_caster(&caster, || {
+        let value = query(&mut g, "", "SetFunctionValue (Player.GetVATSFrontAreaFree)", Default::default());
+        assert_eq!(value, XVal::Num(73.0));
+    });
+}
+
+#[test]
+fn back_clearance_tracks_heading() {
+    let f = fixture();
+    let mut g = game(&f);
+    let caster = |from: [f32; 3], to: [f32; 3], kind: CastKind| {
+        assert_eq!(kind, CastKind::CameraClearance);
+        assert_eq!(from[2], to[2]);
+        assert!((to[0] - from[0] - -vats::AREA_REACH).abs() < 0.001);
+        assert!((to[1] - from[1]).abs() < 0.001);
+        Some(hit(73.0, from, to))
+    };
+    g.world.get(FormId::PLAYER_REF).unwrap().rot[2] = std::f32::consts::FRAC_PI_2;
+    ray::with_caster(&caster, || {
+        let value = query(&mut g, "", "SetFunctionValue (Player.GetVATSBackAreaFree)", Default::default());
+        assert_eq!(value, XVal::Num(73.0));
+    });
+}

@@ -181,6 +181,7 @@ pub fn install_scene(app: &mut App, theme: &str, scene: Scene) {
         label: label.into(),
         short: index == 1,
         darkened: index == 2,
+        ..default()
     })
     .collect();
     let line = if scene == Scene::Speech {

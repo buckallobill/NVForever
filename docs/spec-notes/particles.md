@@ -66,10 +66,20 @@ for models placed in cells (§5: fires, steam, smoke). Code:
   points. For [observed]: the sparks' gravity object is turned so the axis points down
   (strength 360); the flame's is named `Wind…` and points up (900: fire rises); the
   smoke trail's drifts sideways and up (9). `force_type` 1 pulls towards the object.
+  The direction does not turn with the effect: the flame's fire rises whichever way the
+  flamer points, and turned with it the same pull would drive the fire along or down
+  [hypothesis]. Open: a sideways pull in an effect turned about the vertical, and what
+  `world_aligned` changes (nif-engine-gap-audit.md, row 23).
 - **Drag.** The share `percentage` of the speed along `drag_axis` is lost 30 times a
   second (`DRAG_STEPS_PER_SECOND`). The rate is fitted, not read: the flame is thrown
   at 2,700 units/s with 0.14 on each axis, and at 30 steps a second it travels about
   600 units, near its projectile's range of 640.
+  The axis is the drag object's in the file and turns with the effect (rotation only, not
+  its scale) [hypothesis: as the bombs' axes and the colliders' do; #10168]. Until
+  2026-12-26 it was taken in the world's axes, which only an effect standing turned shows:
+  Megaton's cloud, turned with its marker, braked along its width instead of its thin side
+  and hardly spread, while the original's grows for 45 s [observed: #10168]. The flame's
+  three equal drags brake the same whichever way it points.
 - **Grow and fade.** Size goes from `base_scale` to 1 times the radius over
   `grow_time`, and back to `base_scale` over `fade_time` before death.
 - **Simple colour.** Three colours over the life: the first until "color 1 end", a

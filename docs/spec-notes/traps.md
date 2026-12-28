@@ -202,8 +202,9 @@ trap models read with `fnvtool nif decode`, the placed references read from the 
       drawn apart. Each node is now placed under where its parent goes this frame.
     - Measured (`swings:` log lines, the most a joint's two ends come apart): 28-40 units
       before, about 5 after (23 once at the fastest moment).
-  - A trap whose cell unloads loses its ragdoll; drawn again it hangs held as the file
-    draws it [design]. Nothing is saved.
+  - A trap whose cell unloads loses its ragdoll; let go again when it is drawn again, it
+    starts where its bodies were last [design, #10116]. Nothing is saved: after a load it
+    falls again.
   - Checks: fnv-phys `an_object_ragdoll_swings_from_its_fixed_anchor`,
     `an_object_joint_starting_outside_its_limits_is_built_free`; nvforever
     `the_gap_to_an_upright_capsule`; smoke `swing-trap-log` (the log let go in TestTraps
@@ -230,6 +231,31 @@ trap models read with `fnvtool nif decode`, the placed references read from the 
     0x0A03C946: turned 63-65°, the player in the pit, the hole open above).
   - Not checked: what the original does with a shot at the grate (its script reacts
     only to the trigger and to activation).
+- **The chandelier in Tranquility Lane** (#10116, 2026-12-27): `MQ04ChandelierRef`
+  (0x000311CE in Fallout3.esm), let go by `Unequip`.
+  - The trigger under it (`MQ04ChandelierTriggerRef`, 0x00059BAE, a box) has two
+    OnTriggerEnter blocks, each naming one reference: the woman's entry plays the
+    chandelier's `Unequip`; the chandelier's own entry pushes her, kills her by script and
+    marks the task done [observed: `fnvtool script decompile`]. No damage from the fall is
+    involved. The trigger pass let only actors into a placed volume, so she never died. An
+    object that a trigger block names now enters it (nvf-play `script_trigger.rs`,
+    `Named`).
+  - The model (`clutter\questitems\mq04chandellier01.nif`): 11 bodies, one fixed (static
+    layer, no mass), the chandelier (100), nine chain links (5 each); nine ragdoll
+    constraints join the moving ones in a row, none joins the chain to the fixed body
+    [observed: `fnvtool nif decode`].
+  - In a report's log it crept 8 units in 4 s after it was let go, then fell freely
+    [observed: the report's log]. [hypothesis] The top links start inside the fixed body
+    and its contacts held them. A let-go object's moving bodies now pass through the fixed
+    body of their own reference, as its parts pass through each other (above, "The
+    chains"). The log line `let go: … starts touching <references>` names any other
+    reference they start in.
+  - After its cell was drawn again its bodies started at the world's origin [observed: the
+    same log]: the nodes were read in the frame they were made, before they had a place.
+    A rig is now looked at from the next frame.
+  - Checks: fnv-phys `an_object_ragdoll_falls_out_of_its_own_fixed_body`; nvf-play
+    `an_object_the_triggers_block_names_enters_a_placed_volume`; smoke
+    `ttw-chandelier-kills`.
 
 ## 5. Checked
 
