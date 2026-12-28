@@ -210,6 +210,8 @@ impl Game<'_> {
                 restocked = self.roll_again(r, rolls, reset);
             }
             self.stop_combat(r);
+            // A scripted death can skip kill_credit. Its hits belong to the old fight.
+            self.coop_kills.hits.remove(&r);
             if regenerate {
                 self.regive_pick_abilities(r, &old_abilities);
             }

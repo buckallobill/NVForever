@@ -150,6 +150,9 @@ captures tried ResurrectActor only].
      nothing).
 3. A **living** actor is only healed (point 1), with either flag: nothing is rolled again or reset [hypothesis:
    regenerating a living companion would strip its gear; the OnHit call above].
+   In co-op, only raising a **dead** actor clears the hits used to share kill XP.
+   A hit in its previous life cannot earn a share of its next death [design:
+   coop-shared-progress.md §4.2].
 4. **Where**: where its body lies [observed: rs1, the reference follows the ragdoll and
    the actor stands up there], which is where it died or where a script moved the corpse
    [observed: the scripts move the corpse first]. The engine reads the ragdoll's pelvis
