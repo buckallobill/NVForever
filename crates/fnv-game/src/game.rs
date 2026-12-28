@@ -3062,6 +3062,11 @@ pub struct Game<'a> {
     /// quests, so this player talks only to trade, to play and to change chips at a casino's
     /// cashier ([`Game::guest_lines`]) and no script starts a conversation with it.
     pub coop_guest: bool,
+    /// This guest's host did not agree to casino weapon checks. Local dialogue must skip them too.
+    pub coop_skip_weapon_checks: bool,
+    /// Local multi-type checks that have yet to reach weapons. Restored holds
+    /// lack type history, so they keep the original check's protection.
+    pub(crate) coop_nonweapon_only: BTreeSet<FormId>,
     /// Host alias to local scene clone for this session only.
     pub(crate) coop_scene_clones: BTreeMap<FormId, FormId>,
     pub(crate) coop_scene_refs: BTreeMap<FormId, crate::ext_state::nvse_data::GuestScene>,
@@ -3246,12 +3251,15 @@ pub struct Game<'a> {
     /// given back). Taken by the engine each frame.
     pub coop_checkpoints: Vec<(FormId, i32, Option<FormId>, bool)>,
     /// The host's: the containers a checkpoint put the player's items in, until they are
-    /// given back.
+    /// given back. Not kept in a save: a loaded one's is read from the container
+    /// (`Game::coop_host_checked`).
     pub coop_checkpoint_holds: BTreeSet<FormId>,
     /// A guest's: what each checkpoint holds of this player's, by container, until the
     /// host gets its own back (design: guests kept their guns in the
     /// casinos).
     pub coop_checked: BTreeMap<FormId, Vec<(FormId, i32, fnv_sim::inventory::Extra)>>,
+    /// Already checked out, but the inventory rejected these stacks. Retry on load.
+    pub(crate) coop_pending_returns: Vec<(FormId, i32, fnv_sim::inventory::Extra)>,
     /// A co-op guest's: the references whose object script its own dialogue line set
     /// going (a doctor's, `crate::coop_services`), with the seconds left that it runs
     /// here, as a world reference's script otherwise does not on a guest.
@@ -3282,6 +3290,31 @@ pub struct Game<'a> {
     /// guest's own, left on when the host's player no longer wears it [design: taken off, the guest's Pip-Boy fell back to the
     /// screen-only frame]. Not saved.
     pub coop_story_kept: BTreeSet<FormId>,
+    /// A co-op guest's: weapons and armour it just took as hand-outs, with the game time,
+    /// until the host's word says whether a script put them on the host's player too
+    /// ([`Game::coop_wear_hand_outs`]). Not saved.
+    pub coop_hand_outs_new: BTreeMap<FormId, f64>,
+    /// A co-op guest's: hand-outs locked on as they are on the host's player, with the game
+    /// time the host's word last named each ([`Game::coop_wear_hand_outs`]). Not saved.
+    pub coop_hand_outs_locked: BTreeMap<FormId, f64>,
+    /// A co-op guest's: checkpoint gear it was lent though it does not share the quest that
+    /// hands it out ([`Game::coop_checkpoint_lends`]): taken back when the checkpoint gives
+    /// its items back. Saved, with all the gear it did not earn
+    /// ([`Game::coop_lent_in_save`]).
+    pub coop_checkpoint_lent: BTreeSet<FormId>,
+    /// Individual loan sizes. A later reward can be another stack of the same form.
+    pub coop_loan_stacks: BTreeMap<FormId, Vec<i32>>,
+    /// A co-op guest's: the stage hand-outs its checkpoint gear came from (item, quest,
+    /// stage), each taken once: a host that loads a save plays the stage again. Goes with the
+    /// gear. Saved.
+    pub coop_checkpoint_handed: BTreeSet<(FormId, FormId, i32)>,
+    /// A co-op guest's: since when (game time) it is stripped past the stage that hands the
+    /// gear out, infinite once it was looked through ([`Game::coop_lend_missing_gear`]). Not
+    /// saved.
+    pub coop_gear_due: Option<f64>,
+    /// A co-op guest's: the host's word was held against the checkpoint gear of a loaded game
+    /// ([`Game::coop_wear_hand_outs`]), or all that gear came in this run. Not saved.
+    pub coop_gear_checked: bool,
     /// A co-op guest's: the gear of an add-on's checkpoint it was handed while that
     /// checkpoint held its items, by the checkpoint's container, taken away again when the
     /// checkpoint gives its items back (`Game::coop_checkpoint_of`). Saved.
@@ -4124,6 +4157,9 @@ pub struct GameSnapshot {
     /// items back at the way out [design]. Absent in older saves.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub coop_checked: BTreeMap<FormId, Vec<(FormId, i32, fnv_sim::inventory::Extra)>>,
+    /// Personal items still owed after checkout, independent of any new hold.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coop_pending_returns: Vec<(FormId, i32, fnv_sim::inventory::Extra)>,
     /// A co-op host's presence record (`crate::coop_joint::SessionPresence`); absent in
     /// a solo save and older saves.
     #[serde(default, skip_serializing_if = "crate::coop_joint::SessionPresence::is_empty")]
@@ -4143,6 +4179,14 @@ pub struct GameSnapshot {
     /// with the above so it still leaves at the way out after a load.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub coop_checkpoint_gear: BTreeMap<FormId, Vec<(FormId, i32)>>,
+    /// Which of that gear is only lent ([`Game::coop_checkpoint_lent`]).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub coop_checkpoint_lent: BTreeSet<FormId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub coop_loan_stacks: BTreeMap<FormId, Vec<i32>>,
+    /// The stage hand-outs that gear came from ([`Game::coop_checkpoint_handed`]).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub coop_checkpoint_handed: BTreeSet<(FormId, FormId, i32)>,
     /// The placed corpses laid out so far ([`Game::corpses_laid_out`]): a load lays out
     /// those of plugins added since (issue #7984); absent in older saves, whose new game's
     /// corpses are known by their `extra` entries.
@@ -5108,6 +5152,8 @@ impl<'a> Game<'a> {
             coop_trigger_run: None,
             guest_quest_pass: false,
             coop_guest: false,
+            coop_skip_weapon_checks: false,
+            coop_nonweapon_only: BTreeSet::new(),
             coop_scene_clones: BTreeMap::new(),
             coop_scene_refs: BTreeMap::new(),
             coop_scene_partition: false,
@@ -5144,6 +5190,7 @@ impl<'a> Game<'a> {
             coop_checkpoints: Vec::new(),
             coop_checkpoint_holds: BTreeSet::new(),
             coop_checked: BTreeMap::new(),
+            coop_pending_returns: Vec::new(),
             coop_joint_guests: BTreeMap::new(),
             coop_joint_away: false,
             coop_joint_out: Vec::new(),
@@ -5170,6 +5217,13 @@ impl<'a> Game<'a> {
             script_worn: BTreeMap::new(),
             coop_story_gear: BTreeMap::new(),
             coop_story_kept: BTreeSet::new(),
+            coop_hand_outs_new: BTreeMap::new(),
+            coop_hand_outs_locked: BTreeMap::new(),
+            coop_checkpoint_lent: BTreeSet::new(),
+            coop_loan_stacks: BTreeMap::new(),
+            coop_checkpoint_handed: BTreeSet::new(),
+            coop_gear_due: None,
+            coop_gear_checked: false,
             coop_checkpoint_gear: BTreeMap::new(),
             strip_containers: None,
             coop_session: false,
@@ -5619,12 +5673,19 @@ impl<'a> Game<'a> {
             return false;
         };
         if self.quest(q).stages_done.contains(&stage) && !def.repeated_stages() {
+            // Co-op: what a replay of this stage muted is handed out here, at the
+            // original's own hand-out point (`Game::coop_pay_owed`).
+            self.coop_pay_owed(q, stage);
             self.emit(EventKind::StageIgnored { quest: q, stage, reason: "already_done" });
             return false;
         }
         // Completed before this call, and not by a fail: a Fail Quest flag of this stage
         // leaves it so (above, #8576).
         let was_completed = self.quests.get(&q).is_some_and(|s| s.completed && !s.failed);
+        // The stage's script runs (again): its own lines give what a replay owed.
+        if !self.coop_replaying {
+            self.coop_forget_owed(q, stage);
+        }
         if !self.quest(q).completed {
             self.start_quest(q);
         }
@@ -12626,10 +12687,14 @@ impl<'a> Game<'a> {
             jip10: self.jip10_saved(),
             script_worn: self.script_worn.clone(),
             coop_checked: self.coop_checked.clone(),
+            coop_pending_returns: self.coop_pending_returns.clone(),
             coop_presence: self.coop_presence.clone(),
             coop_places: self.coop_places.clone(),
             coop_party: self.coop_party.clone(),
             coop_checkpoint_gear: self.coop_checkpoint_gear.clone(),
+            coop_checkpoint_lent: self.coop_lent_in_save(),
+            coop_loan_stacks: self.coop_loan_stacks_in_save(),
+            coop_checkpoint_handed: self.coop_checkpoint_handed.clone(),
             corpses_laid_out: self.corpses_laid_out.clone(),
             actor_picks,
         };
@@ -12725,12 +12790,15 @@ impl<'a> Game<'a> {
         g.reconcile_live_explosives();
         g.said = SaidLines::from_pairs(s.said.clone());
         g.script_worn = s.script_worn.clone();
-        g.coop_checked = s.coop_checked.clone();
+        g.coop_restore_checkpoints(s);
         g.coop_presence = s.coop_presence.clone();
         g.coop_places = s.coop_places.clone();
         g.coop_party = s.coop_party.clone();
         g.coop_party.session_ended();
         g.coop_checkpoint_gear = s.coop_checkpoint_gear.clone();
+        g.coop_checkpoint_lent = s.coop_checkpoint_lent.clone();
+        g.coop_loan_stacks = s.coop_loan_stacks.clone();
+        g.coop_checkpoint_handed = s.coop_checkpoint_handed.clone();
         if s.said_day_days_clock {
             g.said_day = s.said_day.clone();
         }

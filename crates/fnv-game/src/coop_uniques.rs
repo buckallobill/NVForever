@@ -418,7 +418,33 @@ impl Game<'_> {
     pub fn coop_story_to_undo(&self) -> crate::coop_story::CoopStory {
         let uniques = self.coop_uniques();
         let claims = &self.player.claims;
-        self.coop_story.without(|f| !uniques.is_companion_perk(f) && uniques.quest_of(f).is_some_and(|q| claimed_any(claims, q))).with_hand_outs_settled(|h| hand_out_earned(claims, h))
+        self.coop_story.without(|f| !uniques.is_companion_perk(f) && uniques.quest_of(f).is_some_and(|q| claimed_any(claims, q))).with_hand_outs_settled(|h| hand_out_earned(claims, h) || self.coop_gear_held(h))
+    }
+
+    /// Whether `h` is gear of an add-on checkpoint that still holds this guest's items. It
+    /// stays in the guest's own save as the items stay out of it: a load inside the add-on
+    /// must not leave the guest stripped and with nothing. Whatever ends the hold takes it
+    /// back ([`Game::coop_check_out`], [`Game::coop_check_out_all`]).
+    fn coop_gear_held(&self, h: &crate::coop_story::HandOut) -> bool {
+        h.kind == crate::coop_story::HandOutKind::Item
+            && h.quest.is_some_and(|q| self.coop_checkpoint_gear.iter().any(|(c, gear)| c.0 >> 24 == q.0 >> 24 && gear.iter().any(|(item, _)| *item == h.item)))
+    }
+
+    /// The checkpoint gear a save marks as lent: what this guest was lent, and what it was
+    /// handed of a stage it did not claim, which leaves with the hold after a load too.
+    pub(crate) fn coop_lent_in_save(&self) -> BTreeSet<FormId> {
+        let unearned = self.coop_story.hand_outs.iter().filter(|h| self.coop_gear_held(h) && !hand_out_earned(&self.player.claims, h)).map(|h| h.item);
+        self.coop_checkpoint_lent.iter().copied().chain(unearned).collect()
+    }
+
+    pub(crate) fn coop_loan_stacks_in_save(&self) -> BTreeMap<FormId, Vec<i32>> {
+        let mut stacks = self.coop_loan_stacks.clone();
+        for h in &self.coop_story.hand_outs {
+            if self.coop_gear_held(h) && !hand_out_earned(&self.player.claims, h) {
+                stacks.entry(h.item).or_default().push(h.count);
+            }
+        }
+        stacks
     }
 }
 
