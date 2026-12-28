@@ -2221,6 +2221,13 @@ fn collect_loaded_candidates(
     ids.extend(phys.npcs.keys().copied());
     ids.extend(phys.created.keys().copied());
     ids.extend(phys.ref_cell.keys().copied());
+    // An actor made at run time (PlaceAtMe, a code mod's `spawn_world_ref`) is in none of
+    // these while it stands idle: its cell does not list it, and it gets a body only once
+    // it moves. Those in the player's interior or worldspace count as loaded.
+    let space = |cell: Option<FormId>| cell.map(|c| sim.world.placed.world_of(c).unwrap_or(c));
+    if let Some(here) = space(sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.cell)) {
+        ids.extend(sim.world.created().filter(|(id, s)| space(s.cell) == Some(here) && sim.is_actor(id.0)).map(|(id, _)| id.0));
+    }
 
     let mut out = Vec::with_capacity(ids.len());
     for raw in ids {
