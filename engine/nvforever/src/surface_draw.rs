@@ -330,6 +330,15 @@ impl Models<'_, '_> {
         out
     }
 
+    /// Whether a part that can be taken off is off: its own gate hides it at morph weight one
+    /// (`nvfHideAtOne`). A part that only waits for its look is not off.
+    fn off(&self, part: Entity, stores: &Stores) -> bool {
+        let Ok(MeshMorphWeights::Value { weights }) = stores.morphs.get(part) else { return false };
+        let gate = self.names.get(part).ok().and_then(|(_, parent)| parent).map(ChildOf::parent);
+        crate::codemod_gltf::morph_visibility(weights) == Visibility::Hidden
+            && gate.is_some_and(|gate| stores.shown.get(gate).is_ok_and(|v| *v == Visibility::Hidden))
+    }
+
     /// The parts of a model, not those of another model on it.
     fn parts(&self, root: Entity) -> Vec<Entity> {
         let (mut open, mut out) = (vec![root], Vec::new());
@@ -981,6 +990,10 @@ fn place(request: &SpaceRequest, root: Entity, state: Option<&SurfaceState>, mod
     let (at, normal) = (to_bevy(at), request.normal.map(to_bevy));
     let mut drawn = Vec::new();
     for entity in parts {
+        // A saddle that is off must not take the hit on the hide under it.
+        if models.off(entity, stores) {
+            continue;
+        }
         let Ok((rest, mesh, _, _, _, skin)) = stores.parts.get(entity) else { continue };
         let source = crate::codemod_gltf::far::source(mesh, stores.far.get(entity).ok());
         let (Some(mesh), Ok(place)) = (stores.meshes.get(source), stores.places.get(entity)) else { continue };
@@ -1551,5 +1564,28 @@ mod tests {
         let hit = ask(&mut world, root, at, Some(out)).expect("the door");
         assert_eq!(hit.parts, ["door"]);
         assert!(Vec3::from(hit.at).distance(Vec3::new(0.8, 0.3, 0.0)) < 1e-3, "{hit:?}");
+    }
+
+    #[test]
+    fn a_hit_goes_past_a_part_that_is_taken_off() {
+        let (mut world, root, _) = car(0.0);
+        let stands = *world.get::<GlobalTransform>(root).expect("root");
+        let out = stands.affine().transform_vector3(Vec3::Z).normalize();
+        // Gear a little in front of the panel, on a gate of its own.
+        let gear = world.resource_mut::<Assets<Mesh>>().add(panel([[-1.0, 0.0, 0.05], [0.4, 0.0, 0.05], [-1.0, 1.0, 0.05]]));
+        let gate = world.spawn((Name::new("gear"), Transform::IDENTITY, Visibility::Hidden, ChildOf(root))).id();
+        let weight = |to: f32| MeshMorphWeights::Value { weights: vec![to] };
+        let gear = world.spawn((RestFromMesh(Mat4::IDENTITY), Mesh3d(gear), weight(1.0), Transform::IDENTITY, stands, ChildOf(gate))).id();
+        let at = stands.transform_point(Vec3::new(-0.6, 0.3, 0.05));
+
+        let hit = ask(&mut world, root, at, Some(out)).expect("the panel");
+        assert!(hit.parts.is_empty() && hit.at[2].abs() < 1e-3, "{hit:?}");
+        // Put on, it takes the hit itself.
+        world.entity_mut(gate).insert(Visibility::Inherited);
+        world.entity_mut(gear).insert(weight(0.0));
+        assert_eq!(ask(&mut world, root, at, Some(out)).expect("the gear").parts, ["gear"]);
+        // A dent is a morph too, and a part that waits for its look is still there.
+        world.entity_mut(gear).insert((weight(1.0), Visibility::Hidden));
+        assert_eq!(ask(&mut world, root, at, Some(out)).expect("the gear").parts, ["gear"]);
     }
 }
