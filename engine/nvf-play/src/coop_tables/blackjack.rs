@@ -420,6 +420,8 @@ pub struct BlackjackNet {
     /// The tells not yet followed, in order: two in one frame (the end of a hand and the
     /// next deal) are both played, so no step of this seat's round is skipped.
     pub queue: Vec<View>,
+    /// The closed menu may have paid a hand that the host is still showing.
+    closed: std::collections::VecDeque<(u32, View)>,
     /// Told this game's player was turned away.
     pub refused: Option<Why>,
     /// Asked of the host, to be sent: table, what.
@@ -463,8 +465,13 @@ impl BlackjackNet {
 
     /// Stop following a table whose host has already been told we left.
     pub fn detach(&mut self) {
-        self.at = None;
-        self.view = None;
+        if let (Some(t), Some(v)) = (self.at.take(), self.view.take()) {
+            if v.phase == Phase::Over {
+                self.closed.retain(|(table, _)| *table != t);
+                self.closed.push_front((t, v));
+                self.closed.truncate(MAX_TABLES);
+            }
+        }
         self.queue.clear();
         self.refused = None;
     }
@@ -475,6 +482,17 @@ impl BlackjackNet {
         }
         match tell {
             Tell::State(v) => {
+                if self.view.is_none() {
+                    // An old roster can arrive before the host sees our new Arrive.
+                    let Some(seat) = v.seat(me) else { return };
+                    if let Some(deal) = seat.steps.first() {
+                        if self.closed.iter().any(|(t, old)| {
+                            *t == table && old.round == v.round && old.seat(me).and_then(|s| s.steps.first()) == Some(deal)
+                        }) {
+                            return;
+                        }
+                    }
+                }
                 if self.view.as_ref().is_none_or(|held| not_older(held, &v)) {
                     if self.queue.len() >= QUEUE_MAX {
                         self.queue.remove(0);
@@ -499,7 +517,7 @@ fn casino_of(script: Option<&ScriptState>, id: u32) -> Option<CasinoDef> {
 pub fn pump(real: Res<Time<Real>>, tables: Option<ResMut<Tables>>, mut net: ResMut<BlackjackNet>, script: Option<Res<ScriptState>>) {
     let Some(mut tables) = tables else { return };
     if !tables.on {
-        if net.at.is_some() || net.view.is_some() || !net.host.is_empty() || !net.out.is_empty() {
+        if net.at.is_some() || net.view.is_some() || !net.closed.is_empty() || !net.host.is_empty() || !net.out.is_empty() {
             *net = BlackjackNet::default();
         }
         return;
@@ -893,6 +911,37 @@ mod tests {
         host.hear(9, vec![(T, Intent::Deal { chips: 50 }.encode())]);
         host.frame();
         assert_eq!(host.net().host.table(T).unwrap().round, 0, "no hand was started by a stranger");
+    }
+
+    #[test]
+    fn a_returning_menu_cannot_charge_a_settled_hand_twice() {
+        let mut h = TableHost::default();
+        let mut n = BlackjackNet::default();
+        n.arrive(T, 7, 5, 100, 200);
+        n.out.clear();
+        for id in [0, 1] {
+            h.handle(0.0, id, T, &arrive(200), &lookup);
+        }
+        h.stack(T, &cards(DEAL));
+        h.handle(0.0, 0, T, &Intent::Deal { chips: 200 }, &lookup);
+        for id in [0, 1] {
+            h.handle(1.0, id, T, &Intent::Act { action: Action::Stay, chips: 195 }, &lookup);
+        }
+        n.hear(T, Tell::State(h.table(T).unwrap().view()), 1);
+        assert_eq!(n.view.as_ref().unwrap().seat(1).unwrap().chips, 195);
+        n.queue.clear();
+        n.leave();
+        // A roster change repeats the loss before the host receives Leave.
+        h.handle(2.0, 0, T, &Intent::Leave, &lookup);
+        let late = h.table(T).unwrap().view();
+        n.arrive(T, 7, 5, 100, 195);
+        n.hear(T, Tell::State(late), 1);
+        assert!(n.queue.is_empty());
+        h.handle(3.0, 1, T, &Intent::Leave, &lookup);
+        h.handle(3.0, 1, T, &arrive(195), &lookup);
+        n.hear(T, Tell::State(h.table(T).unwrap().view()), 1);
+        assert_eq!(n.queue.len(), 1);
+        assert!(n.queue[0].seat(1).unwrap().steps.is_empty());
     }
 
     #[test]

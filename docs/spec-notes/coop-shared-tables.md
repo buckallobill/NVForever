@@ -29,6 +29,8 @@ The first game on this layer is blackjack (rules: `blackjack.md`); the others ar
   follows the same final view as a guest's before it detaches [design].
 - [design] Keep the result as soon as the dealer pays. Send it before any seat
   removal or new deal processed in the same frame.
+- [design] A later change of seats can repeat a paid hand. On a return to
+  the table, do not charge or pay that hand again.
 - **One game.** The host decides every card; every viewer sees the same dealer, the same
   cards and the same result. **Each player's chips are its own**: a game takes its own
   player's bet and pays its own player's hands [design].
