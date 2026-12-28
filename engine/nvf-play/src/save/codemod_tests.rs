@@ -464,6 +464,14 @@ fn reordered_trunk_stacks_follow_their_plugins() {
     let stack = &mut objects.vehicles[0].trunk_items[0];
     stack.item = 0x0100_1234;
     stack.owner = Some(0x0200_0007);
+    let car = &mut objects.vehicles[0];
+    car.owner_kind = Some("faction".into());
+    car.owner_id = Some(0x0100_0023);
+    let object = car.object.as_mut().unwrap();
+    object.kind = fnv_save::SavedObjectKind::WorldRef {
+        base: 0x0100_0042, cell: Some(0x0200_0009), rotation: [0.; 3], scale: 1.,
+    };
+    object.space = Some(fnv_save::SavedObjectSpace::Interior(0x0200_0009));
     body.codemod_vehicles_v1 = Some(objects);
     let file = dir.path().join("reordered.nvfsave");
     fnv_save::write(&file, &header, &[], &serde_json::to_vec(&body).unwrap(), false).unwrap();
@@ -473,6 +481,12 @@ fn reordered_trunk_stacks_follow_their_plugins() {
     let rows = loaded.codemod_vehicles_v1.unwrap().vehicles;
     let stack = &rows[0].trunk_items[0];
     assert_eq!((stack.item, stack.owner, stack.count), (0x0200_1234, Some(0x0100_0007), 7));
+    assert_eq!(rows[0].owner_id, Some(0x0200_0023));
+    let object = rows[0].object.as_ref().unwrap();
+    assert!(matches!(&object.kind, fnv_save::SavedObjectKind::WorldRef {
+        base: 0x0200_0042, cell: Some(0x0100_0009), ..
+    }));
+    assert_eq!(object.space, Some(fnv_save::SavedObjectSpace::Interior(0x0100_0009)));
     assert_eq!(rows[1].trunk_items[0].item, 0x1234);
 }
 

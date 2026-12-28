@@ -2257,6 +2257,29 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
     // These stacks live outside the ordinary inventory walker.
     if let Some(section) = &mut body.codemod_vehicles_v1 {
         for v in &mut section.vehicles {
+            // A missing plugin's number stays as it was. A player's number is no form.
+            let move_form = |id: &mut u32| {
+                if let Some(current) = remap.map(*id) {
+                    *id = current;
+                }
+            };
+            if let Some(o) = &mut v.object {
+                if let fnv_save::SavedObjectKind::WorldRef { base, cell, .. } = &mut o.kind {
+                    move_form(base);
+                    if let Some(id) = cell {
+                        move_form(id);
+                    }
+                }
+                if let Some(fnv_save::SavedObjectSpace::Exterior(id) | fnv_save::SavedObjectSpace::Interior(id)) = &mut o.space {
+                    move_form(id);
+                }
+            }
+            if v.owner_kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("npc") || k.eq_ignore_ascii_case("faction"))
+            {
+                if let Some(id) = &mut v.owner_id {
+                    move_form(id);
+                }
+            }
             v.trunk_items.retain_mut(|stack| {
                 let Some(id) = remap.map(stack.item) else { return false };
                 stack.item = id;
