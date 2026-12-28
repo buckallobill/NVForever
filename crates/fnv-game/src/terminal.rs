@@ -404,22 +404,16 @@ pub fn choose(g: &mut Game, reference: FormId, base: FormId, item: usize) -> Opt
     g.terminals.back = false;
     let asked = it.unit.and_then(|u| g.party_ask_terminal(reference, base, item, u));
     if let Some(u) = it.unit.filter(|_| asked.is_none()) {
-        // A co-op guest's choice that runs here changes the host's world too
-        // (`crate::coop_terminal`).
-        let request = g.party.out.len();
-        if g.coop_guest {
+        // A local choice must stay local even if a link opens before the queue drains.
+        let shared = g.coop_guest && g.party.terminals_shared && u8::try_from(item).is_ok();
+        let previous = g.coop_rewards.choice.unit.take();
+        if shared {
             g.coop_ask_terminal(reference, base, item);
-            if g.party.terminals_shared {
-                g.coop_rewards.choice.unit = Some(data.unit(u).shared_key().clone());
-            }
+            g.coop_rewards.choice.unit = Some(data.unit(u).shared_key().clone());
         }
         g.emit(EventKind::ResultScript { unit: data.unit(u).key(), on: Some(reference) });
         g.run_result(u, RunCtx { self_ref: Some(reference), action_ref: Some(FormId::PLAYER_REF), quest: None });
-        g.coop_rewards.choice.unit = None;
-        let xp = std::mem::take(&mut g.coop_rewards.choice.request_xp);
-        if let Some(crate::coop_party::Request::TerminalChoice { paid_xp: Some(paid), .. }) = g.party.out.get_mut(request) {
-            *paid = xp;
-        }
+        g.coop_rewards.choice.unit = previous;
     }
     if it.flags & 1 != 0 {
         if let Some(n) = it.note {

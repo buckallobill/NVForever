@@ -42,6 +42,7 @@ pub(super) struct Shared {
     /// The host's quest, level and story, for the guests.
     pub(super) views: HostViews,
     forward: SaveForward,
+    pub(super) renew_join: bool,
     /// A guest's: the host's level and XP as last heard.
     pub(super) host_level: Option<LevelView>,
     /// A guest's: the host's active quest as last heard, and the one last told (its
@@ -184,6 +185,9 @@ pub(super) fn take_heard(coop: &mut Coop, p: &mut CoopProgress, now: std::time::
     if is_host {
         coop.progress.early_heard.clear();
     } else {
+        if std::mem::take(&mut coop.progress.renew_join) {
+            p.joint_sent = false; // Keep the ordinary rate limit.
+        }
         p.early_inbox.extend(std::mem::take(&mut coop.progress.early_heard));
     }
     for (id, item) in std::mem::take(&mut coop.progress.heard) {
@@ -235,15 +239,9 @@ pub(super) fn take_heard(coop: &mut Coop, p: &mut CoopProgress, now: std::time::
     }
 }
 
-fn reward_for(p: &CoopProgress, item: &Out, paid: &fnv_game::coop_rewards::PrepaidXp, id: u8) -> Progress {
-    let character = p.joint_peers.get(&id).map_or(0, |&(ch, _)| ch);
-    net_of(item.less_prepaid(paid, character))
-}
-
 /// What `nvf_play::coop_progress` has to send, sent.
 fn send_out(coop: &mut Coop, p: &mut CoopProgress) {
-    let out = std::mem::take(&mut p.outbox);
-    let prepaid = std::mem::take(&mut p.prepaid);
+    let out = p.take_outbox();
     let early = std::mem::take(&mut p.early_outbox);
     let Some(link) = coop.link.as_ref() else { return };
     let is_host = link.is_host();
@@ -255,17 +253,16 @@ fn send_out(coop: &mut Coop, p: &mut CoopProgress) {
         }
     }
     for item in out {
-        // Only awards with a prepaid share need different bytes per link.
-        // Returns already stored the net amount under the returning character.
-        if let Out::Reward { award, .. } = &item {
-            if let Some(paid) = prepaid.get(award).filter(|_| is_host) {
-                for &id in coop.peers.keys() {
-                    if !link.send_reliable(Some(id), reward_for(p, &item, paid, id).encode()) {
-                        warn!("co-op: a reward was not sent: the stream to player {} is full", id + 1);
-                    }
+        // Lost peers have a catch-up instead. In particular an unnumbered
+        // loose reward must not also wait on their live stream.
+        if is_host && matches!(item, Out::Reward { .. }) && coop.peers.values().any(|peer| peer.lost) {
+            let bytes = net_of(item).encode();
+            for &id in &p.connected {
+                if !link.send_reliable(Some(id), bytes.clone()) {
+                    warn!("co-op: a reward was not sent: the stream to player {} is full", id + 1);
                 }
-                continue;
             }
+            continue;
         }
         let what = net_of(item);
         // A guest sends only its own kinds; the host's are its alone.
@@ -388,16 +385,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_character_that_chose_the_item_gets_a_smaller_live_award() {
-        let mut p = CoopProgress::default();
-        p.joint_peers.insert(1, (81, false));
-        p.joint_peers.insert(2, (82, true));
-        let full = Out::Reward { quest: 0, award: 42, xp: 20, caps: 0 };
-        let paid = [(81, 10)].into();
-        for (id, xp) in [(1, 10), (2, 20), (3, 20)] {
-            let bytes = reward_for(&p, &full, &paid, id).encode();
-            assert_eq!(wire::from_host(0, &bytes), Some(Item::Progress(Progress::Reward { quest: 0, award: 42, xp, caps: 0 })));
-        }
+    fn a_host_load_renews_the_join_even_in_the_same_slot() {
+        let mut coop = Coop::new(String::new());
+        let mut p = CoopProgress { role: Role::Guest, my_id: Some(1), joint_sent: true, joint_sent_as: Some((false, 0)), ..Default::default() };
+        let now = std::time::Instant::now();
+        let _ = coop.host_event(&Event::HostRestarting);
+        let _ = coop.host_event(&Event::HostBack);
+        take_heard(&mut coop, &mut p, now);
+        assert!(!p.joint_sent);
+        assert_eq!(p.my_id, Some(1));
+        p.joint_sent = true;
+        take_heard(&mut coop, &mut p, now);
+        assert!(p.joint_sent, "one introduction per return");
+    }
+
+    #[test]
+    fn live_and_catch_up_carry_the_same_award_before_identification() {
+        let full = Out::Reward { quest: 0, award: 42, xp: 50, caps: 0 };
+        let live = net_of(full.clone());
+        assert_eq!(addressee(&live), None);
+        let back = net_of(Out::For { to: 2, what: Box::new(full) });
+        assert_eq!(addressee(&back), Some(2));
+        let Some(Item::Progress(Progress::For { what, .. })) = wire::from_host(0, &back.encode()) else { panic!() };
+        assert_eq!(*what, live);
     }
 
     #[test]

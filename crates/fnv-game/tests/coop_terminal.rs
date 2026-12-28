@@ -355,8 +355,7 @@ fn a_sub_menus_item_and_one_listed_by_the_guests_note_run() {
 #[test]
 fn a_guest_tells_the_host_what_it_carried_before_the_script_ran() {
     let f = fixture();
-    let mut g = game(&f, 100.0);
-    g.coop_guest = true;
+    let mut g = guest(&f);
     g.world.add_item(FormId::PLAYER_REF, FormId(PASS), 1).unwrap();
     g.party.out.clear();
     terminal::choose(&mut g, FormId(R_TERM), FormId(TERM), 0).unwrap();
@@ -398,66 +397,170 @@ fn a_refused_nonfinal_choice_cannot_spend_an_equal_loose_award() {
     let mut f = fixture();
     f.data.quests.get_mut(&FormId(QUEST)).unwrap().stages.get_mut(&10).unwrap()[0].flags = 0;
     let mut g = guest(&f);
-    g.party.terminal_xp = true;
     let start = g.player.xp;
     choose_stage(&mut g);
-    let [Request::TerminalChoice { pick, paid_xp: Some(paid_xp), .. }] = g.party.out.as_slice() else { panic!() };
-    assert_eq!(*paid_xp, 40);
-    assert_eq!(g.player.xp, start + 40.0);
+    let [Request::TerminalChoice { pick, .. }] = g.party.out.as_slice() else { panic!() };
+    assert_eq!(g.player.xp, start, "the host has not accepted the stage");
     let mut h = game(&f, 5000.0);
     h.coop_rewards.on = true;
-    assert_eq!(h.coop_terminal_prepaid(1, None, &BTreeMap::new(), *pick, 81, *paid_xp), Err(Refusal::OutOfReach));
+    assert_eq!(h.coop_terminal_choose(1, None, &BTreeMap::new(), *pick), Err(Refusal::OutOfReach));
     h.coop_rewards.gain(1, 40.0, 0);
-    let (r, paid) = h.coop_rewards.due_with_prepaid(1).pop().unwrap();
-    assert!(paid.is_empty());
+    let r = h.coop_rewards.due(1).pop().unwrap();
     assert_eq!(r.quest, SCRIPT_XP);
     assert_eq!(g.take_coop_award(r.quest, r.award, r.xp, 0).unwrap(), Some((40.0, 0)));
     assert_eq!(g.take_coop_award(r.quest, r.award, r.xp, 0).unwrap(), None);
-    assert_eq!(g.player.xp, start + 80.0);
-    // The local stage already ran. A fresh request has no old payment to report.
+    assert_eq!(g.player.xp, start + 40.0);
+    // A fresh pick can still run on the host although the local stage is done.
     g.party.out.clear();
     choose_stage(&mut g);
-    assert!(matches!(g.party.out.as_slice(), [Request::TerminalChoice { paid_xp: Some(0), .. }]));
+    let [Request::TerminalChoice { pick, .. }] = g.party.out.as_slice() else { panic!() };
+    h.party.spots = g.party.spots.clone();
+    h.coop_terminal_choose(1, None, &BTreeMap::new(), *pick).unwrap();
+    let retry = h.coop_rewards.due(2).pop().unwrap();
+    assert_ne!(r.award, retry.award);
+    assert_eq!(g.take_coop_award(retry.quest, retry.award, retry.xp, 0).unwrap(), Some((40.0, 0)));
+    assert_eq!(g.player.xp, start + 80.0);
 }
 
 #[test]
-fn an_accepted_nonfinal_choice_covers_only_its_own_share() {
+fn an_accepted_nonfinal_choice_and_equal_neighbours_all_pay() {
     let mut f = fixture();
     f.data.quests.get_mut(&FormId(QUEST)).unwrap().stages.get_mut(&10).unwrap()[0].flags = 0;
     let mut h = game(&f, 100.0);
     h.coop_rewards.on = true;
     let now = h.frame;
+    let mut g = guest(&f);
+    let start = g.player.xp;
+    choose_stage(&mut g);
+    assert_eq!(g.player.xp, start);
     h.coop_rewards.gain(now, 40.0, 0);
-    h.coop_terminal_prepaid(1, None, &BTreeMap::new(), pick(SUB, 1), 81, u32::MAX).unwrap();
+    h.coop_terminal_choose(1, None, &BTreeMap::new(), pick(SUB, 1)).unwrap();
     h.coop_rewards.gain(now, 40.0, 0);
-    let (r, paid) = h.coop_rewards.due_with_prepaid(now).pop().unwrap();
+    let r = h.coop_rewards.due(now).pop().unwrap();
     assert_eq!((r.quest, r.xp), (SCRIPT_XP, 120.0));
-    assert_eq!(paid, BTreeMap::from([(81, 40)]), "neither neighbouring gain belongs to this choice");
+    assert_eq!(g.take_coop_award(r.quest, r.award, r.xp, 0).unwrap(), Some((120.0, 0)));
     // Running the same item again cannot offset anything if the host skips its stage.
-    h.coop_terminal_prepaid(1, None, &BTreeMap::new(), pick(SUB, 1), 81, 40).unwrap();
+    h.coop_terminal_choose(1, None, &BTreeMap::new(), pick(SUB, 1)).unwrap();
     h.coop_rewards.gain(now + 1, 40.0, 0);
-    let (next, paid) = h.coop_rewards.due_with_prepaid(now + 1).pop().unwrap();
-    assert!(paid.is_empty());
+    let next = h.coop_rewards.due(now + 1).pop().unwrap();
     assert_eq!(next.xp, 40.0);
     assert_ne!(next.award, r.award);
+    g.take_coop_award(next.quest, next.award, next.xp, 0).unwrap();
+    assert_eq!(g.player.xp, start + 160.0);
 }
 
 #[test]
-fn a_prepaid_choice_survives_leaving_before_any_receipt() {
+fn two_guests_choosing_the_same_one_shot_stage_take_it_once_each() {
+    for completes in [false, true] {
+        let mut f = fixture();
+        if !completes {
+            f.data.quests.get_mut(&FormId(QUEST)).unwrap().stages.get_mut(&10).unwrap()[0].flags = 0;
+        }
+        let mut h = game(&f, 100.0);
+        h.coop_rewards.on = true;
+        let spot = h.party.spots[&1];
+        h.party.spots.insert(2, spot);
+        let start = h.player.xp;
+        let mut guests = [guest(&f), guest(&f)];
+        for (id, g) in [1, 2].into_iter().zip(&mut guests) {
+            choose_stage(g);
+            assert_eq!(g.player.xp, start);
+            let [Request::TerminalChoice { pick, .. }] = g.party.out.as_slice() else { panic!() };
+            h.coop_terminal_choose(id, None, &BTreeMap::new(), *pick).unwrap();
+        }
+        assert_eq!(h.player.xp, start + 40.0);
+        let now = h.frame;
+        let early = h.coop_rewards.early(now).pop();
+        assert_eq!(early.as_ref().map(|r| r.xp), completes.then_some(40.0));
+        h.coop_rewards.gain(now + 1, 10.0, 0);
+        let due = h.coop_rewards.due(now + AFTER);
+        let [r] = due.as_slice() else { panic!() };
+        assert_eq!(r.xp, 50.0);
+        for (i, g) in guests.iter_mut().enumerate() {
+            if let Some(e) = early.as_ref().filter(|_| i == 0) {
+                g.take_coop_early_reward(e.award, e.xp, 0).unwrap();
+            }
+            g.take_coop_award(r.quest, r.award, r.xp, r.caps).unwrap();
+            if let Some(e) = &early {
+                assert_eq!(g.take_coop_early_reward(e.award, e.xp, 0).unwrap(), None);
+            }
+            assert_eq!(g.take_coop_award(r.quest, r.award, r.xp, r.caps).unwrap(), None);
+            assert_eq!(g.player.xp, start + 50.0);
+        }
+    }
+}
+
+#[test]
+fn distinct_choices_after_an_early_send_pay_both_guests_and_a_bystander() {
+    use fnv_script::vm::{ArgValue, Value};
+    let f = fixture();
+    let mut h = game(&f, 100.0);
+    h.coop_rewards.on = true;
+    let mut guests = [guest(&f), guest(&f), guest(&f)];
+    let start = h.player.xp;
+    let now = h.frame;
+    h.coop_rewards.completed(now, FormId(QUEST));
+    h.coop_rewards.gain(now, 8.0, 0);
+    let early = h.coop_rewards.early(now).pop().unwrap();
+    for (g, n) in guests.iter_mut().zip([40.9, 7.9]) {
+        let ctx = fnv_game::functions::Ctx {
+            unit: "stage".into(), opcode: REWARD_XP, on: None, self_ref: None,
+            action_ref: None, quest: Some(FormId(QUEST)), inst: None, in_condition: false,
+        };
+        let args = [ArgValue::Value(Value::Num(n))];
+        g.coop_rewards.choice.unit = Some("choice".into());
+        g.call_function(&ctx, &args);
+        g.coop_rewards.choice.unit = None;
+        assert_eq!(g.player.xp, start);
+        h.call_function(&ctx, &args);
+    }
+    let full = h.coop_rewards.due(now + AFTER).pop().unwrap();
+    assert_eq!((early.xp, full.xp, full.award), (8.0, 55.0, early.award));
+    for g in &mut guests {
+        g.take_coop_early_reward(early.award, early.xp, 0).unwrap();
+        g.take_coop_award(full.quest, full.award, full.xp, 0).unwrap();
+        assert_eq!(g.player.xp, start + 55.0);
+    }
+}
+
+#[test]
+fn a_shared_choice_keeps_challenge_xp_and_losses_private() {
+    use fnv_script::vm::{ArgValue, Value};
     let f = fixture();
     let mut g = guest(&f);
-    g.party.terminal_xp = true;
+    let start = g.player.xp;
+    g.coop_rewards.choice.unit = Some("item".into());
+    let mut ctx = fnv_game::functions::Ctx {
+        unit: "nested".into(), opcode: REWARD_XP, on: None, self_ref: None,
+        action_ref: None, quest: None, inst: None, in_condition: false,
+    };
+    let amount = |n| [ArgValue::Value(Value::Num(n))];
+    g.call_function(&ctx, &amount(7.9));
+    assert_eq!(g.player.xp, start, "an activated script also waits");
+    g.call_function(&ctx, &amount(-2.9));
+    ctx.inst = Some(fnv_game::game::InstKey::Challenge { challenge: FormId(0x991) });
+    g.call_function(&ctx, &amount(7.9));
+    assert_eq!(g.player.xp, start + 5.0);
+    g.coop_rewards.choice.unit = None;
+    ctx.inst = None;
+    g.call_function(&ctx, &amount(7.9));
+    assert_eq!(g.player.xp, start + 12.0);
+}
+
+#[test]
+fn leaving_before_any_receipt_keeps_the_whole_award_due() {
+    let f = fixture();
+    let mut g = guest(&f);
     let own = g.snapshot();
     let start = g.player.xp;
     choose_stage(&mut g);
-    let [Request::TerminalChoice { pick, paid_xp: Some(paid_xp), .. }] = g.party.out.as_slice() else { panic!() };
+    let [Request::TerminalChoice { pick, .. }] = g.party.out.as_slice() else { panic!() };
     let mut h = game(&f, 100.0);
     h.coop_rewards.on = true;
-    assert_eq!(h.coop_terminal_prepaid(1, None, &BTreeMap::new(), *pick, 0, *paid_xp), Err(Refusal::NoPlace));
-    h.coop_terminal_prepaid(1, None, &BTreeMap::new(), *pick, 81, *paid_xp).unwrap();
+    h.coop_terminal_choose(1, None, &BTreeMap::new(), *pick).unwrap();
     let now = h.frame;
     let early = h.coop_rewards.early(now).pop().unwrap();
-    assert_eq!((early.xp, early.caps), (0.0, 25));
+    assert_eq!((early.xp, early.caps), (40.0, 25));
     g.coop_forget_host_quests();
     let mut current = g.snapshot();
     g.coop_story_to_undo().undo_on(&mut current);
@@ -465,14 +568,12 @@ fn a_prepaid_choice_survives_leaving_before_any_receipt() {
     saved.player = serde_json::from_str(&serde_json::to_string(&saved.player).unwrap()).unwrap();
     let world = World::restore(&f.forms, &f.refs, &saved.sim).unwrap();
     let mut back = Game::restore(&f.data, world, GameConfig::default(), &saved).unwrap();
-    assert_eq!((back.player.xp, count(&mut back, CAPS)), (start + 40.0, 0));
+    assert_eq!((back.player.xp, count(&mut back, CAPS)), (start, 0));
     h.coop_rewards.gain(now + 1, 10.0, 0);
-    let (r, paid) = h.coop_rewards.due_with_prepaid(now + AFTER).pop().unwrap();
+    let r = h.coop_rewards.due(now + AFTER).pop().unwrap();
     assert_eq!((r.award, r.xp, r.caps), (early.award, 50.0, 25));
-    assert_eq!(paid, BTreeMap::from([(81, 40)]));
-    let net = r.xp - f64::from(paid[&81]);
-    assert_eq!(back.take_coop_award(r.quest, r.award, net, r.caps).unwrap(), Some((10.0, 25)));
-    assert_eq!(back.take_coop_award(r.quest, r.award, net, r.caps).unwrap(), None);
+    assert_eq!(back.take_coop_award(r.quest, r.award, r.xp, r.caps).unwrap(), Some((50.0, 25)));
+    assert_eq!(back.take_coop_award(r.quest, r.award, r.xp, r.caps).unwrap(), None);
     assert_eq!((back.player.xp, count(&mut back, CAPS)), (start + 50.0, 25));
 }
 
@@ -492,21 +593,20 @@ fn take(g: &mut Game, rewards: &[QuestReward]) {
 }
 
 #[test]
-fn host_restore_drops_a_pending_terminal_payment() {
+fn host_restore_starts_a_fresh_award_sequence() {
     let f = fixture();
     let mut h = game(&f, 100.0);
     h.coop_rewards.on = true;
-    h.coop_terminal_prepaid(1, None, &BTreeMap::new(), pick(SUB, 1), 81, 40).unwrap();
+    h.coop_terminal_choose(1, None, &BTreeMap::new(), pick(SUB, 1)).unwrap();
     let save = h.snapshot();
     let world = World::restore(&f.forms, &f.refs, &save.sim).unwrap();
     let mut loaded = Game::restore(&f.data, world, GameConfig::default(), &save).unwrap();
     loaded.coop_rewards.on = true;
     loaded.coop_rewards.last_award = 900;
     loaded.coop_rewards.gain(1, 40.0, 0);
-    let due = loaded.coop_rewards.due_with_prepaid(1 + AFTER);
+    let due = loaded.coop_rewards.due(1 + AFTER);
     assert_eq!(due.len(), 1);
-    assert_eq!((due[0].0.quest, due[0].0.award, due[0].0.xp), (SCRIPT_XP, 901, 40.0));
-    assert!(due[0].1.is_empty());
+    assert_eq!((due[0].quest, due[0].award, due[0].xp), (SCRIPT_XP, 901, 40.0));
 }
 
 #[test]
@@ -581,13 +681,13 @@ fn a_guest_is_paid_once_for_the_stage_it_set() {
     let mut g = guest(&f);
     let xp = g.player.xp;
     choose_stage(&mut g);
-    assert_eq!((g.player.xp, count(&mut g, CAPS), count(&mut g, GIFT)), (xp + 40.0, 25, 1), "its own run paid it");
+    assert_eq!((g.player.xp, count(&mut g, CAPS), count(&mut g, GIFT)), (xp, 25, 1), "only XP waits for the host");
     let now = g.frame;
     assert!(g.coop_rewards.choice.told(now, FormId(QUEST), false), "its own completed line shows");
     assert!(!g.coop_rewards.choice.told(now + CHOICE_KEPT + 1, FormId(QUEST), false));
     take(&mut g, &rewards);
     take(&mut g, &rewards);
-    assert_eq!((g.player.xp, count(&mut g, CAPS), count(&mut g, GIFT)), (xp + 40.0, 25, 1), "the host's reward is the same pay");
+    assert_eq!((g.player.xp, count(&mut g, CAPS), count(&mut g, GIFT)), (xp + 40.0, 25, 1), "the host pays XP and settles the caps");
     // The next pay is whole again.
     g.take_coop_quest_reward(SCRIPT_XP, 15.0, 0).unwrap();
     assert_eq!(g.player.xp, xp + 55.0);
@@ -606,9 +706,9 @@ fn an_early_terminal_award_survives_leaving_before_the_full_reward() {
     let now = h.frame;
     let early = h.coop_rewards.early(now).pop().unwrap();
     assert_eq!((early.xp, early.caps), (40.0, 25));
-    for _ in 0..2 {
-        assert!(g.defer_choice_reward(early.quest, early.award, early.xp as u32));
-    }
+    assert!(g.coop_rewards.choice.pays(g.frame, early.quest));
+    assert_eq!(g.take_coop_early_reward(early.award, early.xp, 0).unwrap(), Some(40.0));
+    assert_eq!(g.take_coop_early_reward(early.award, early.xp, 0).unwrap(), None);
     g.coop_forget_host_quests();
     let mut current = g.snapshot();
     g.coop_story_to_undo().undo_on(&mut current);
@@ -633,7 +733,7 @@ fn a_completion_keeps_its_caps_in_the_save_and_leaves_other_xp_alone() {
     choose_stage(&mut g);
     assert_eq!(g.take_coop_award(SCRIPT_XP, 71, 15.0, 0).unwrap(), Some((15.0, 0)));
     let q = FormId(QUEST);
-    assert_eq!(g.take_coop_award(q, 72, 40.0, 25).unwrap(), Some((0.0, 0)));
+    assert_eq!(g.take_coop_award(q, 72, 40.0, 25).unwrap(), Some((40.0, 0)));
     assert_eq!(g.take_coop_award(q, 72, 40.0, 25).unwrap(), None);
     assert_eq!(g.player.xp, xp + 55.0);
     let mut save = g.snapshot();
@@ -644,18 +744,17 @@ fn a_completion_keeps_its_caps_in_the_save_and_leaves_other_xp_alone() {
 }
 
 #[test]
-fn direct_terminal_xp_is_never_reported_as_a_stage_payment() {
+fn direct_terminal_xp_stays_private() {
     let f = fixture();
     let mut g = guest(&f);
-    g.party.terminal_xp = true;
     g.world.add_item(FormId::PLAYER_REF, FormId(PASS), 1).unwrap();
     let start = g.player.xp;
     terminal::choose(&mut g, FormId(R_TERM), FormId(TERM), 0).unwrap();
     assert_eq!(g.player.xp, start + 50.0);
-    assert!(matches!(g.party.out.as_slice(), [Request::TerminalChoice { paid_xp: Some(0), .. }]));
+    assert!(matches!(g.party.out.as_slice(), [Request::TerminalChoice { .. }]));
 }
 
-/// The same with a host that numbers its awards: only what the choice did not pay is given.
+/// Only stage caps can be covered by the local choice.
 #[test]
 fn a_numbered_award_pays_a_guest_only_what_its_choice_did_not() {
     let f = fixture();
@@ -667,8 +766,8 @@ fn a_numbered_award_pays_a_guest_only_what_its_choice_did_not() {
         let xp = g.player.xp;
         choose_stage(&mut g);
         let now = g.frame;
-        assert!(g.coop_rewards.choice.pays(now, r.quest), "the early part waits");
-        assert_eq!(g.take_coop_award(r.quest, r.award, r.xp + more_xp, r.caps + more_caps).unwrap(), Some((more_xp, more_caps)));
+        assert!(g.coop_rewards.choice.pays(now, r.quest), "the caps wait");
+        assert_eq!(g.take_coop_award(r.quest, r.award, r.xp + more_xp, r.caps + more_caps).unwrap(), Some((r.xp + more_xp, more_caps)));
         assert_eq!(g.take_coop_award(r.quest, r.award, r.xp + more_xp, r.caps + more_caps).unwrap(), None, "a catch-up replay");
         assert!(!g.coop_rewards.choice.pays(now, r.quest), "used up");
         assert_eq!((g.player.xp, count(&mut g, CAPS)), (xp + 40.0 + more_xp, 25 + more_caps));
@@ -699,11 +798,13 @@ fn a_guest_loses_no_later_pay_when_the_host_does_not_run_the_stage() {
     old.party.terminals_shared = false;
     let mut done = guest(&f);
     done.coop_host_story.quests.insert(q, fnv_game::coop::HostQuestState { stage: 10, done: [10].into_iter().collect(), ..Default::default() });
-    for mut g in [old, done] {
+    for (mut g, local) in [(old, 40.0), (done, 0.0)] {
         let xp = g.player.xp;
         choose_stage(&mut g);
+        assert_eq!(g.player.xp, xp + local);
+        assert_eq!(g.party.out.is_empty(), !g.party.terminals_shared);
         g.take_coop_quest_reward(q, reward, 0).unwrap();
-        assert_eq!(g.player.xp, xp + 40.0 + reward);
+        assert_eq!(g.player.xp, xp + local + reward);
     }
     // The item's own experience is never the host's to pay.
     let mut g = guest(&f);

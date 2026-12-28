@@ -455,8 +455,7 @@ quest) is not told a second time:
    its choice (`Msg::TerminalChoice`, `T_TERMINAL_CHOICE = 14`, action game 41): the terminal, the menu (its own
    form or a sub menu), the item's index and whether it holds the terminal's password note. Its
    character and items as they were before the script ran go first (`Msg::Stats`, `Msg::Items`).
-   When both sides also use numbered awards, append the XP already paid by nested
-   scripts as a little-endian u32, including zero. There is no separate reply.
+   The choice carries no XP amount and has no separate reply.
 2. **The host runs that item's script in its own world** (`Game::coop_terminal_choose`,
    `crates/fnv-game/src/coop_terminal.rs`) when the reference is a terminal that is there and within
    400 units of the guest, is open (unlocked, hacked, or the guest says it holds its password note and
@@ -476,25 +475,24 @@ quest) is not told a second time:
    link does not grant entry just because it has a script. A script that spends the key can
    still open its child for the same guest at that terminal. A refused pick or another action
    there without a new link keeps the entry. Leaving reach, a reset or a lost link clears it.
-5. **Stage rewards, sync on or off** [design]. With 9684 revision 2 and numbered
-   rewards (8652), the guest puts the nominal XP from nested scripts on the choice
-   that paid it. Direct user XP and challenge XP stay private. No XP credit waits
-   on the guest. The host takes the character from the sender's join record. It
-   refuses a prepaid request without that identity. A repeat of the same request
-   cannot run twice. A new pick reports only what it paid again.
-   During the accepted run each actual gain covers at most the remaining reported
-   XP. Any excess report dies at the end of that run. Carry the covered part with
-   each gain into loose or completion pay, even when several players' gains mix.
-   Broadcast only the XP everyone can take early. The reliable award subtracts
-   each character's own part, including in its catch-up after a change of slot.
-   A host load starts a fresh ledger. Nothing here survives it on the host.
-   Caps and quest notices still use the guest's existing choice records. Caps
-   remain reversible story items until the full award settles them.
+5. **Stage rewards, sync on or off** [design]. On a shared choice only the host
+   awards positive script XP from nested runs. The guest still runs the item,
+   including its own XP, challenge rewards and any losses. The host's actual
+   gains go into the usual loose or completion award for everyone eligible.
+   Even if two guests choose the same one-time stage, only one host gain pays.
+   A refusal, a dropped request or an already finished stage earns no new
+   shared XP. Silence cannot distinguish refusal from a late award.
+   Stage caps stay reversible until settlement. When a choice paid caps,
+   defer the caps in the matching early award. Deliver its XP immediately.
+   Quest notices still use the local record.
 
-[design] `guest-terminal-choice.wire` is optional. A missing or different revision
-(including 1) leaves choices local in either direction. Without 8652 the short
-choice and the old unnumbered settlement remain. On that path a refused choice
-can still offset unrelated loose XP and leaving can lose the local credit.
+[design] Optional feature 9684 revision 3 uses the short choice. Missing or
+unmatched revisions leave choices local in either direction. With 8652, live
+and catch-up copies have the same award number and amount. The saved receipt
+deducts only what arrived early. Without 8652 the usual unnumbered reward
+rules apply, including no replay protection for loose XP. A guest who leaves
+before delivery needs the same host run and its retained catch-up. Loading
+the host starts a fresh ledger.
 
 **Known gaps** [design, a first step]: an actor a terminal tells to attack the player attacks the
 host's player; an item listed by the guest's own quest variables but not by the host's is refused

@@ -5419,7 +5419,7 @@ impl<'a> Game<'a> {
         match acquired {
             Some((crate::coop_rewards::CAPS, count)) => {
                 self.coop_rewards.gain(self.frame, 0.0, count);
-                self.coop_choice_paid(None, 0.0, count);
+                self.coop_choice_caps(count);
             }
             // Anything else a result script hands the player goes to the guests too,
             // quest items included (`crate::coop_rewards`) [design].

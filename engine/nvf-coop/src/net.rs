@@ -2559,6 +2559,7 @@ impl Session {
                     self.acts_in.forget(id);
                     self.push_event(Event::RelReset { id });
                     if restarted {
+                        self.guard.end_run(id);
                         self.push_event(Event::Restarted { id });
                     }
                     if back {
@@ -5279,6 +5280,26 @@ mod tests {
         clock += Duration::from_millis(10);
         host.tick(clock);
         assert!(!host.take_events().iter().any(|e| matches!(e, Event::Hit { .. })));
+    }
+
+    #[test]
+    fn a_new_run_can_identify_its_character_before_the_game_drains_events() {
+        let (_, mut host, a, now) = host_with_raw_guest();
+        let checks = crate::progress::HostChecks::default();
+        for (kind, rule) in checks.rules() {
+            host.add_rule(kind, rule);
+        }
+        let choice = |character| crate::progress::Progress::JointChoice { character, on: false, sat_out: 0 }.encode();
+        assert_eq!(host.guard.admit_item(1, &choice(81), now), Verdict::Accept);
+        let Role::Guest { token, .. } = &a.role else { panic!() };
+        let hello = |token| encode(&Msg::Hello { token, lobby: 0, proof: a.admission.hello(), name: String::new(), offer: Default::default() });
+        host.handle(&hello(*token), addr(2), now);
+        assert_eq!(checks.character(1), Some(81));
+        host.handle(&hello(*token ^ 0x5555), addr(2), now);
+        assert_eq!(host.guard.admit_item(1, &choice(82), now), Verdict::Accept);
+        assert_eq!(checks.character(1), Some(82));
+        host.drop_peer(1);
+        assert_eq!(checks.character(1), None);
     }
 
     /// A known token's Hello (the host was silent a while) starts the stream again but is

@@ -25,7 +25,7 @@ pub(super) const REWARD_EARLY: u32 = 8652;
 /// Real-time V.A.T.S. and its co-op style lock (#5257).
 const VATS_STYLE_LOCK: u32 = 5257;
 pub(super) const WEAPON_CHECK: u32 = 5189;
-/// Revision 2 binds prepaid XP to a terminal choice on links with numbered rewards.
+/// Revision 3 leaves nested script XP to the host and sends no payment on the choice.
 pub(super) const TERMINAL_CHOICE: u32 = 9684;
 /// What an attack or a reload was (#6398, [`crate::acts`]). A peer without it plays plain ones.
 pub(super) const ACTS: u32 = 6398;
@@ -221,10 +221,10 @@ impl Offer {
         self.features.retain(|f| f.id != id);
     }
 
-    pub(crate) fn terminal_revision_one(&mut self) {
+    pub(crate) fn terminal_revision(&mut self, revision: u16) {
         let terminal = self.features.iter_mut().find(|f| f.id == TERMINAL_CHOICE).unwrap();
-        assert_eq!((terminal.id, terminal.revision, terminal.required), (9684, 2, false));
-        terminal.revision = 1;
+        assert_eq!((terminal.id, terminal.revision, terminal.required), (9684, 3, false));
+        terminal.revision = revision;
     }
 
     pub(crate) fn bump_revision(&mut self, id: u32) {

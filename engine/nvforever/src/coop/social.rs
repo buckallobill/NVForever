@@ -562,11 +562,6 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
         (host && !peer.lost && !peer.newest()?.loading() && link.supports_peer(id, nvf_coop::net::TERMINAL_CHOICE_FEATURE)).then_some(id)
     }).collect();
     terminal_peers.sort_unstable();
-    let xp_peers: Vec<_> = terminal_peers.iter().copied().chain(terminals.then_some(0))
-        .filter(|&id| link.supports_peer(id, nvf_coop::net::REWARD_EARLY_FEATURE)).collect();
-    if tables.terminal_xp_peers != xp_peers {
-        tables.terminal_xp_peers = xp_peers;
-    }
     if tables.terminal_peers != terminal_peers {
         tables.terminal_peers = terminal_peers;
     }
@@ -1377,7 +1372,7 @@ mod tests {
         let blast = |x| Msg::Blast { explosion: 5, at: [x, 0.0, 0.0] }.encode();
         assert_eq!(check(&acts, 1, game::PARTY, 0, blast(1.0), now), Verdict::Accept);
         assert_eq!(check(&acts, 1, game::PARTY, 0, blast(f32::NAN), now), Verdict::Drop(Reason::Rule("party: unreadable")));
-        let terminal = |reference, menu| Msg::TerminalChoice { seq: 3, reference, menu, item: 0, password: false, paid_xp: Some(10) }.encode();
+        let terminal = |reference, menu| Msg::TerminalChoice { seq: 3, reference, menu, item: 0, password: false }.encode();
         assert_eq!(check(&acts, 1, game::PARTY, 0, terminal(0xB10, 0x911), now), Verdict::Accept);
         assert_eq!(check(&acts, 1, game::PARTY, 1, terminal(0xB10, 0x911), now), Verdict::Drop(Reason::Rule("party: not for the host")));
         assert_eq!(check(&acts, 1, game::PARTY, 0, terminal(0, 0x911), now), Verdict::Drop(Reason::Bounds));

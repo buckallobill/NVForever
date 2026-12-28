@@ -91,7 +91,7 @@ pub enum Msg {
     /// A guest chose item `item` of menu `menu` at terminal `reference`, and its own game ran it
     /// (one the host runs in its place is a [`Msg::Terminal`]); `password`: it holds the
     /// terminal's password note.
-    TerminalChoice { seq: u32, reference: u32, menu: u32, item: u8, password: bool, paid_xp: Option<u32> },
+    TerminalChoice { seq: u32, reference: u32, menu: u32, item: u8, password: bool },
     /// The host's answer to request `seq`.
     Reply { seq: u32, reply: Reply },
     /// What a result script changed in the guest's character (#8660), sent after the reply it
@@ -258,11 +258,8 @@ impl Msg {
             Msg::Blast { explosion, at } => {
                 w.u8(T_BLAST).u32(*explosion).f32(at[0]).f32(at[1]).f32(at[2]);
             }
-            Msg::TerminalChoice { seq, reference, menu, item, password, paid_xp } => {
+            Msg::TerminalChoice { seq, reference, menu, item, password } => {
                 w.u8(T_TERMINAL_CHOICE).u32(*seq).u32(*reference).u32(*menu).u8(*item).u8(u8::from(*password));
-                if let Some(xp) = paid_xp {
-                    w.u32(*xp);
-                }
             }
             Msg::MenuReply { seq, reply } => {
                 w.u8(T_MENU_REPLY).u32(*seq);
@@ -411,7 +408,6 @@ impl Msg {
             T_TERMINAL_CHOICE => Msg::TerminalChoice {
                 seq: r.u32()?, reference: r.u32()?, menu: r.u32()?, item: r.u8()?,
                 password: match r.u8()? { 0 => false, 1 => true, _ => return None },
-                paid_xp: if r.done() { None } else { Some(r.u32()?) },
             },
             T_MENU_REPLY => {
                 let seq = r.u32()?;
@@ -549,7 +545,6 @@ struct TerminalAsk {
     items: std::collections::BTreeMap<FormId, i32>,
     traits: fnv_game::coop_party::Traits,
     pick: TerminalPick,
-    paid_xp: u32,
 }
 
 pub struct CoopPartyPlugin;
@@ -565,7 +560,6 @@ fn talks(
     mut script: Option<ResMut<ScriptState>>,
     mut tables: Option<ResMut<Tables>>,
     lobby: Option<Res<LobbySettings>>,
-    progress: Option<Res<crate::coop_progress::CoopProgress>>,
     mut corner: Option<ResMut<crate::corner_messages::CornerMessages>>,
     time: Option<Res<Time<Real>>>,
     phys: Option<Res<crate::phys::PhysState>>,
@@ -616,7 +610,7 @@ fn talks(
             host_talks(&mut rt.game, tables, party, &mut held);
             // Kept while the host loads.
             if !rt.game.loading {
-                host_terminals(&mut rt.game, tables, &mut held, progress.as_deref());
+                host_terminals(&mut rt.game, tables, &mut held);
             }
         } else {
             guest_talks(&mut rt.game, tables, party, &mut held, &mut corner);
@@ -763,10 +757,9 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
                 tables.send(u32::from(from), game::PARTY, reply(seq, r));
             }
             // The items that came with it are used up: the same message again finds none.
-            Msg::TerminalChoice { seq, reference, menu, item, password, paid_xp } => {
+            Msg::TerminalChoice { seq, reference, menu, item, password } => {
                 // A late choice cannot consume the next request's items.
                 if tables.terminal_peers.contains(&from) && held.terminal_stats.get(&from) == Some(&Some(seq))
-                    && paid_xp.is_some() == tables.terminal_xp_peers.contains(&from)
                     && held.items.get(&from).is_some_and(|(s, _, whole)| *s == seq && *whole)
                 {
                     held.terminal_stats.remove(&from);
@@ -779,12 +772,12 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
                     held.last_terminal.insert(from, seq);
                     // [design] Keep the first four in order per guest during a load.
                     // Consume later sequences too, so a replay cannot run them after it.
-                    if g.loading && held.terminals.iter().filter(|t| t.from == from).count() >= 4 {
+                    if (g.loading || !g.coop_rewards.on) && held.terminals.iter().filter(|t| t.from == from).count() >= 4 {
                         continue;
                     }
                     let traits = traits.clone();
                     let pick = TerminalPick { reference: FormId(reference), menu: FormId(menu), item: usize::from(item), password };
-                    held.terminals.push(TerminalAsk { from, traits, items: items.into_iter().collect(), pick, paid_xp: paid_xp.unwrap_or(0) });
+                    held.terminals.push(TerminalAsk { from, traits, items: items.into_iter().collect(), pick });
                 } else {
                     info!("co-op terminal: choice {seq} missing its snapshot or feature, or repeated: not run");
                 }
@@ -811,13 +804,17 @@ fn send_traits(g: &mut fnv_game::Game, tables: &mut Tables) {
 
 /// Run the guests' terminal choices in the played world, which `g` holds
 /// (`Game::coop_terminal_choose`).
-fn host_terminals(g: &mut fnv_game::Game, tables: &Tables, held: &mut Held, progress: Option<&crate::coop_progress::CoopProgress>) {
-    for TerminalAsk { from, items, traits, pick, paid_xp } in std::mem::take(&mut held.terminals) {
+fn host_terminals(g: &mut fnv_game::Game, tables: &Tables, held: &mut Held) {
+    // The first frame after a host load may precede reward collection.
+    // Do not run a paying choice until the new ledger has its award seed.
+    if !g.coop_rewards.on {
+        return;
+    }
+    for TerminalAsk { from, items, traits, pick } in std::mem::take(&mut held.terminals) {
         let at = tables.actors.get(&from).copied().map(FormId);
         let Some(current) = g.party.traits.get_mut(&from) else { continue };
         let latest = std::mem::replace(current, traits);
-        let character = progress.and_then(|p| p.joint_peers.get(&from)).map_or(0, |&(ch, _)| ch);
-        let ran = g.coop_terminal_prepaid(from, at, &items, pick, character, paid_xp);
+        let ran = g.coop_terminal_choose(from, at, &items, pick);
         g.party.traits.insert(from, latest);
         info!("co-op terminal: {} chose item {} of {} at {}: {ran:?}", tables.name(from), pick.item, g.data.name(pick.menu), pick.reference);
     }
@@ -949,7 +946,6 @@ fn guest_talks(
         }
     }
     g.party.terminals_shared = tables.terminals;
-    g.party.terminal_xp = tables.terminal_xp_peers.contains(&0);
     for req in std::mem::take(&mut g.party.out) {
         if !on && matches!(req, Request::Activate { .. } | Request::Button { .. } | Request::Terminal { .. }) {
             continue;
@@ -965,13 +961,10 @@ fn guest_talks(
         }
         held.seq = held.seq.wrapping_add(1);
         let seq = held.seq;
-        if let Request::TerminalChoice { pick, items, told, paid_xp } = req {
-            if paid_xp.is_some() != g.party.terminal_xp {
-                continue; // The link changed since the local run.
-            }
+        if let Request::TerminalChoice { pick, items, told } = req {
             let Ok(item) = u8::try_from(pick.item) else { continue };
             send_guest(tables, seq, &items, told);
-            tables.send(0, game::PARTY, Msg::TerminalChoice { seq, reference: pick.reference.0, menu: pick.menu.0, item, password: pick.password, paid_xp }.encode());
+            tables.send(0, game::PARTY, Msg::TerminalChoice { seq, reference: pick.reference.0, menu: pick.menu.0, item, password: pick.password }.encode());
             continue;
         }
         if !matches!(req, Request::Leave) {
@@ -1036,7 +1029,7 @@ mod tests {
             Msg::MenuReply { seq: 12, reply: MenuReply { then: MenuThen::Shown { message: FormId(0x0003_1000), buttons: 0, hidden: vec![], vars: vec![28.0, -0.5, 1e12] }, items: vec![] } },
             Msg::Terminal { seq: 13, reference: 0x0012_0001, base: 0x0012_0002, item: 4 },
             Msg::Blast { explosion: 0x0012_0003, at: [10.5, -20.0, 300.0] },
-            Msg::TerminalChoice { seq: 13, reference: 0xB10, menu: 0x911, item: 4, password: true, paid_xp: Some(17) },
+            Msg::TerminalChoice { seq: 13, reference: 0xB10, menu: 0x911, item: 4, password: true },
             Msg::MenuReply { seq: 12, reply: MenuReply { then: MenuThen::Done, items: vec![(FormId(0x0F), -5)] } },
             Msg::MenuReply { seq: 12, reply: MenuReply::refused(Refusal::OutOfReach) },
             Msg::Reply { seq: 8, reply: Reply { lines: vec![(FormId(1), FormId(2)), (FormId(3), FormId(4))], then: Then::Choices { choices: vec![choice(5, 6), challenge], topic_list: true }, items: vec![(FormId(0x0F), -30), (FormId(0x22), 1)] } },
@@ -1253,7 +1246,7 @@ mod tests {
 
         // 4. A terminal choice (Party mode off): kept to run once, with its items; the same
         // message again, or one without its items, does nothing. It has no answer.
-        let choice = Msg::TerminalChoice { seq: 4, reference: 0xB00, menu: 0x910, item: 2, password: true, paid_xp: None }.encode();
+        let choice = Msg::TerminalChoice { seq: 4, reference: 0xB00, menu: 0x910, item: 2, password: true }.encode();
         tables.actions_out.clear();
         let stats = |value| Msg::Stats { stats: vec![(fnv_game::actor_values::KARMA, value)], perks: vec![], reps: vec![] }.encode();
         tables.actions_in.push((1, 0, game::PARTY, stats(20.0)));
@@ -1275,10 +1268,13 @@ mod tests {
         assert_eq!(ask.pick, TerminalPick { reference: FormId(0xB00), menu: FormId(0x910), item: 2, password: true });
         assert_eq!(ask.items.get(&FormId(0xF)), Some(&10));
         assert_eq!(ask.traits.stats[&fnv_game::actor_values::KARMA], 20.0);
-        host_terminals(&mut g, &tables, &mut held, None);
+        host_terminals(&mut g, &tables, &mut held);
+        assert_eq!(held.terminals.len(), 1, "the host has no reward ledger yet");
+        g.coop_rewards.on = true;
+        host_terminals(&mut g, &tables, &mut held);
         assert_eq!(g.party.traits[&1].stats[&fnv_game::actor_values::KARMA], 30.0);
         // A stale pick must leave a newer request's snapshot intact.
-        let next = Msg::TerminalChoice { seq: 5, reference: 0xB00, menu: 0x910, item: 1, password: false, paid_xp: None }.encode();
+        let next = Msg::TerminalChoice { seq: 5, reference: 0xB00, menu: 0x910, item: 1, password: false }.encode();
         tables.actions_in.push((1, 0, game::PARTY, Msg::Items { seq: 5, last: true, entries: vec![] }.encode()));
         tables.actions_in.push((1, 0, game::PARTY, choice.clone()));
         tables.actions_in.push((1, 0, game::PARTY, next));
@@ -1288,7 +1284,7 @@ mod tests {
         held.terminals.clear();
         // No new character report. The previous guest values must not stand in again.
         tables.actions_in.push((1, 0, game::PARTY, Msg::Items { seq: 6, last: true, entries: vec![] }.encode()));
-        tables.actions_in.push((1, 0, game::PARTY, Msg::TerminalChoice { seq: 6, reference: 0xB00, menu: 0x910, item: 2, password: false, paid_xp: None }.encode()));
+        tables.actions_in.push((1, 0, game::PARTY, Msg::TerminalChoice { seq: 6, reference: 0xB00, menu: 0x910, item: 2, password: false }.encode()));
         host_talks(&mut g, &mut tables, false, &mut held);
         assert!(held.terminals.is_empty());
         for reset in [false, true] {
@@ -1317,7 +1313,7 @@ mod tests {
             for seq in 5..=10 {
                 tables.actions_in.push((from, 0, game::PARTY, stats(20.0)));
                 tables.actions_in.push((from, 0, game::PARTY, Msg::Items { seq, last: true, entries: vec![] }.encode()));
-                let pick = Msg::TerminalChoice { seq, reference: 0xB00, menu: 0x910, item: seq as u8, password: false, paid_xp: None };
+                let pick = Msg::TerminalChoice { seq, reference: 0xB00, menu: 0x910, item: seq as u8, password: false };
                 tables.actions_in.push((from, 0, game::PARTY, pick.encode()));
                 host_talks(&mut g, &mut tables, false, &mut held);
             }
@@ -1330,7 +1326,7 @@ mod tests {
         assert_eq!(held.terminals.len(), 4);
         assert!(held.terminals.iter().all(|t| t.from == 2));
         g.loading = false;
-        host_terminals(&mut g, &tables, &mut held, None);
+        host_terminals(&mut g, &tables, &mut held);
         assert!(held.terminals.is_empty());
 
         // 5. The guest sends its choice with its items to a host that takes it, else nothing.
@@ -1341,7 +1337,6 @@ mod tests {
             pick: TerminalPick { reference: FormId(0xB00), menu: FormId(0x910), item: 2, password: false },
             items: vec![(FormId(0xF), 10)],
             told: Default::default(),
-            paid_xp: None,
         };
         g.party.out = vec![ask.clone()];
         guest_talks(&mut g, &mut guest_tables, false, &mut guest_held, &mut corner);
@@ -1352,22 +1347,20 @@ mod tests {
         let sent: Vec<Msg> = guest_tables.actions_out.iter().filter_map(|(_, _, blob)| Msg::decode(blob)).collect();
         assert!(matches!(sent[0], Msg::Stats { .. }));
         assert_eq!(sent[1], Msg::Items { seq: 1, last: true, entries: vec![(0xF, 10)] });
-        assert_eq!(sent[2], Msg::TerminalChoice { seq: 1, reference: 0xB00, menu: 0x910, item: 2, password: false, paid_xp: None });
+        assert_eq!(sent[2], Msg::TerminalChoice { seq: 1, reference: 0xB00, menu: 0x910, item: 2, password: false });
         assert_eq!(sent.len(), 3);
         assert!(guest_held.pending.is_none() && guest_held.menu_pending.is_none(), "nothing to wait for");
 
-        // Same choice with both features. A complete retry cannot spend its report twice.
-        guest_tables.actions_out.clear();
-        guest_tables.terminal_xp_peers.push(0);
-        g.party.out.push(Request::TerminalChoice {
-            pick: TerminalPick { reference: FormId(0xB00), menu: FormId(0x910), item: 2, password: false },
-            items: vec![], told: Default::default(), paid_xp: Some(17),
-        });
-        guest_talks(&mut g, &mut guest_tables, false, &mut guest_held, &mut corner);
+        // Neither a short read nor the old XP tail is a valid choice.
         let blob = &guest_tables.actions_out[2].2;
-        assert!(matches!(Msg::decode(blob), Some(Msg::TerminalChoice { paid_xp: Some(17), .. })));
+        assert_eq!(blob.len(), 15);
+        for xp in [0_u32, 17, u32::MAX] {
+            let mut old = blob.clone();
+            old.extend_from_slice(&xp.to_le_bytes());
+            assert!(Msg::decode(&old).is_none());
+        }
         assert!(Msg::decode(&blob[..blob.len() - 1]).is_none());
-        let mut host = Tables { on: true, host: true, terminal_peers: vec![1, 2], terminal_xp_peers: vec![1], ..default() };
+        let mut host = Tables { on: true, host: true, terminal_peers: vec![1], ..default() };
         let mut held = Held::default();
         g.loading = true;
         for from in [1, 2, 1] {
@@ -1375,16 +1368,16 @@ mod tests {
             host.actions_in.extend(guest_tables.actions_out.iter().map(|(table, kind, bytes)| (from, *table, *kind, bytes.clone())));
             host_talks(&mut g, &mut host, false, &mut held);
         }
-        assert_eq!(held.terminals.len(), 1, "no replay or unnegotiated tail");
-        assert_eq!((held.terminals[0].from, held.terminals[0].paid_xp), (1, 17));
+        assert_eq!(held.terminals.len(), 1, "no repeated snapshot or unnegotiated sender");
+        assert_eq!(held.terminals[0].from, 1);
         host.party_resets.insert(1);
         host_talks(&mut g, &mut host, false, &mut held);
-        assert!(held.terminals.is_empty(), "a replacement cannot inherit the payment");
+        assert!(held.terminals.is_empty(), "a replacement cannot inherit the choice");
     }
 
     #[test]
     fn a_bad_password_flag_cannot_claim_a_terminal_note() {
-        let mut bytes = Msg::TerminalChoice { seq: 1, reference: 1, menu: 2, item: 0, password: false, paid_xp: None }.encode();
+        let mut bytes = Msg::TerminalChoice { seq: 1, reference: 1, menu: 2, item: 0, password: false }.encode();
         *bytes.last_mut().unwrap() = 2;
         assert!(Msg::decode(&bytes).is_none());
     }

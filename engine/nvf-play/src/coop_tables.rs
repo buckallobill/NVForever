@@ -114,8 +114,6 @@ pub struct Tables {
     /// (`nvf_coop::net::TERMINAL_CHOICE_FEATURE`, `fnv_game::coop_terminal`).
     pub terminals: bool,
     pub terminal_peers: Vec<u8>,
-    /// Terminal choices with numbered awards. On a guest, 0 means the host.
-    pub terminal_xp_peers: Vec<u8>,
     pub party_resets: std::collections::BTreeSet<u8>,
     /// The host: guests that negotiated optional feature 8621 (`nvf_coop::net::PARTY_BOX_VARS_FEATURE`),
     /// whose Party-mode boxes carry their text's numbers (#8621). Others get the box without them.

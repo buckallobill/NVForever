@@ -334,15 +334,15 @@ fn terminal_choices_are_optional_and_need_both_sides() {
 }
 
 #[test]
-fn terminal_xp_requires_revision_two_on_each_link() {
-    for old_host in [false, true] {
+fn host_paid_terminal_choices_require_matching_revisions_on_each_link() {
+    for (old_host, revision) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
         let hub = Hub::new();
         let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
         let mut current = guest(&hub, 2);
         let mut old = guest(&hub, 3);
-        old.offer.terminal_revision_one();
+        old.offer.terminal_revision(revision);
         if old_host {
-            host.offer.terminal_revision_one();
+            host.offer.terminal_revision(revision);
         }
         let now = Instant::now();
         current.tick(now);
@@ -356,6 +356,25 @@ fn terminal_xp_requires_revision_two_on_each_link() {
         assert_eq!(host.supports_peer(2, 9684), old_host);
         assert_eq!(old.supports_peer(0, 9684), old_host);
         assert!(current.supports_peer(0, REWARD_EARLY_FEATURE));
+    }
+}
+
+#[test]
+fn terminal_choices_can_be_negotiated_without_numbered_rewards() {
+    for old_host in [false, true] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut g = guest(&hub, 2);
+        let offer = if old_host { &mut host.offer } else { &mut g.offer };
+        offer.without_reward_early();
+        let now = Instant::now();
+        g.tick(now);
+        host.tick(now);
+        g.tick(now);
+        assert!(host.supports_peer(1, TERMINAL_CHOICE_FEATURE));
+        assert!(g.supports_peer(0, TERMINAL_CHOICE_FEATURE));
+        assert!(!host.supports_peer(1, REWARD_EARLY_FEATURE));
+        assert!(!g.supports_peer(0, REWARD_EARLY_FEATURE));
     }
 }
 

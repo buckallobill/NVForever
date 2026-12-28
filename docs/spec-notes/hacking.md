@@ -274,9 +274,9 @@ words (§8) are NVForever's own and are shown in the chosen language (`lang/READ
   from a sub menu to its parent, else out [hypothesis].
 - In co-op the item a guest chooses also runs in the host's world [design,
   `docs/design/coop-quest-sync.md` §9].
-  [design] With terminal choices revision 2 and numbered awards, the choice carries
-  the nominal XP its nested scripts paid. Only XP from that run on the host can
-  offset it, and only for the character that chose the item.
+  [design] With terminal choices revision 3, the guest keeps the item's own XP.
+  Only the host awards positive script XP from stages and other nested runs.
+  A refused choice earns no shared XP.
 - Scripts see menu 1055 while hacking and 1057 in the menu [documented: GECK wiki
   GetMenuTargetRef]. The world stands still.
 - A successful hack gives the XP of the terminal's difficulty class
