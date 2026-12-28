@@ -8786,6 +8786,7 @@ fn fly(
         let mut world = view(&mut phys, script.as_deref(), Some(&sim));
         let hold = c.tracer_hold;
         let suppress_tracer = kill_cam.as_deref().is_some_and(crate::kill_cam::KillCam::no_tracer) && hold.is_none();
+        let vehicles = vehicles.as_deref().filter(|v| v.vehicle_materials_active());
         for f in &mut c.flying {
             let before = f.p.pos;
             // Where it is drawn: from the muzzle, closing on its path (`Seen`).
@@ -8964,6 +8965,12 @@ fn fly(
                                 delay = 0.0;
                                 normal = rev;
                                 material = None;
+                            }
+                        }
+                        // Keep the contact and its material in the same vehicle pose, even for delayed hits.
+                        if let (None, Some(id), Some(bridge), Some(cars)) = (actor, object, c.phase4b.as_ref(), vehicles) {
+                            if let Some(token) = bridge.vehicle_token_for_hit(id as u32) {
+                                material = cars.shot_material(token, point, normal).or(material);
                             }
                         }
                         let from = if f.p.hitscan { f.origin } else { before };
@@ -9527,14 +9534,7 @@ fn fly(
         c.pending = keep;
         d
     };
-    let vehicles = vehicles.as_deref().filter(|v| v.vehicle_materials_active());
     for mut p in due {
-        // Resolve once, before the projectile event, IPDS, audio and guest FX relay.
-        if let (None, Some(id), Some(bridge), Some(cars)) = (p.actor, p.object, c.phase4b.as_ref(), vehicles) {
-            if let Some(token) = bridge.vehicle_token_for_hit(id as u32) {
-                p.material = cars.shot_material(token, p.point, p.normal).or(p.material);
-            }
-        }
         // What scripts set on the shot (`fnv_extender::nvse_proj`): its base damage and its
         // source, who the hit counts as [observed: proj1, set values held to the hit].
         let struck = match (p.actor, p.object) {
