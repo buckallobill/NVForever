@@ -329,6 +329,10 @@ See [the choice handler](../../engine/nvf-play/src/codemod_p2c.rs#L2312-L2364).
   anybody who is no companion, and while the guest who leads it is not in the session. Only
   the host's game knows this: on a guest, without an actor or with arguments it is an error, as
   it is on a build without it. Wrap it in `pcall`.
+- **Has a companion been told to wait (`IsToldToWait`, Luau, through `script.call`):**
+  `script.call("IsToldToWait", actor, {})` returns 1 for an actor that stays behind when the
+  player goes through a door, as the game itself decides it, else 0. Only the host's game knows
+  this: on a guest, without an actor or with arguments it is an error. Wrap it in `pcall`.
 - **Does the player hold Run, Crouch or another game control (`IsControlPressed`, Luau,
   through `script.call`):** `script.call("IsControlPressed", nil, { 9 })` returns 1 while this
   machine's own player holds the control, whatever key, mouse button or controller button

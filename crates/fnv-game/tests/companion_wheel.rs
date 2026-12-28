@@ -555,17 +555,33 @@ fn a_waiting_teammate_stays_behind_on_any_package() {
     g.extra.entry(c).or_default().teammate = true;
     g.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(CELL));
     g.world.get(c).unwrap().cell = Some(FormId(CELL));
+    use fnv_script::vm::XVal;
+    let ctx = fnv_game::functions::Ctx {
+        unit: "mod".into(), opcode: 0, on: Some(c), self_ref: None, action_ref: None,
+        quest: None, inst: None, in_condition: false,
+    };
+    let waiting = |game: &mut Game| game.invoke_gameplay_extender("IsToldToWait", &ctx, &[]).unwrap();
     g.set_ref_var_named(c, "Waiting", 1.0);
     assert!(g.told_to_wait(c), "Waiting 1, no Guard package");
+    assert_eq!(waiting(&mut g), Ok(XVal::Num(1.0)));
     assert!(!g.bring_teammates(None).contains(&c));
     g.set_ref_var_named(c, "Waiting", 0.0);
     assert!(!g.told_to_wait(c));
+    assert_eq!(waiting(&mut g), Ok(XVal::Num(0.0)));
     assert!(g.bring_teammates(None).contains(&c), "Waiting 0: it comes along");
     // Paused by Wait in its Follow package.
     g.extra.entry(c).or_default().current_package = Some(FormId(FOLLOW));
     g.extra.entry(c).or_default().waiting = Some(FormId(FOLLOW));
     assert!(g.told_to_wait(c), "waits after Wait");
+    assert_eq!(waiting(&mut g), Ok(XVal::Num(1.0)));
     assert!(!g.bring_teammates(None).contains(&c));
+    assert!(g.invoke_gameplay_extender("IsToldToWait", &ctx, &[XVal::Num(1.0)]).unwrap().is_err());
+    let no_actor = fnv_game::functions::Ctx { on: None, ..ctx.clone() };
+    assert!(g.invoke_gameplay_extender("IsToldToWait", &no_actor, &[]).unwrap().is_err());
+    let non_actor = fnv_game::functions::Ctx { on: Some(FormId(QUEST)), ..ctx.clone() };
+    assert!(g.invoke_gameplay_extender("IsToldToWait", &non_actor, &[]).unwrap().is_err());
+    g.coop_guest = true;
+    assert!(waiting(&mut g).is_err());
 }
 
 #[test]

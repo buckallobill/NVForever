@@ -303,6 +303,19 @@ impl Game<'_> {
             let down = self.knockout(actor).is_some() || self.is_dead(actor);
             return Some(Ok(XVal::Num(f64::from(u8::from(down)))));
         }
+        // Use the same decision as native passenger pickup and cell changes.
+        if name == "istoldtowait" {
+            let Some(actor) = subject.filter(|&id| super::misc::is_actor_ref(self, id)) else {
+                return Some(Err("IsToldToWait needs an actor".to_string()));
+            };
+            if !args.is_empty() {
+                return Some(Err("IsToldToWait takes no arguments".to_string()));
+            }
+            if self.coop_guest {
+                return Some(Err("IsToldToWait requires the host's game".to_string()));
+            }
+            return Some(Ok(XVal::Num(f64::from(u8::from(self.told_to_wait(actor))))));
+        }
         // [design] The guest a companion follows, by its stand-in here; 0 for the host's own.
         // A number, as a mod gets every reference it compares this with.
         if name == "getcoopleader" {
