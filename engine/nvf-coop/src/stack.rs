@@ -865,6 +865,31 @@ mod tests {
         (he, ge)
     }
 
+    #[test]
+    fn reconnect_uses_the_newly_selected_host_address() {
+        let socks = Sockets::host(0, Scope::Loopback).unwrap();
+        let (mut guest, _) = Inner::new(socks, Identity::generate(), false, None);
+        let old = SocketAddr::from((Ipv4Addr::LOCALHOST, 41001));
+        let new = SocketAddr::from((Ipv4Addr::LOCALHOST, 41002));
+        let now = Instant::now();
+        guest.online = Some(Online::guest_with_event(OnlineEvent::HostAt(old)));
+        guest.pump(now);
+        assert_eq!(guest.guest_target(ONLINE_HOST), Some(old));
+
+        guest.message(Vec::new(), old, now);
+        guest.pump(now + crate::net::LOST_AFTER);
+        assert!(guest.host_lost);
+        assert_eq!(guest.guest_target(ONLINE_HOST), Some(old), "retry until a new path is found");
+        guest.online = Some(Online::guest_with_event(OnlineEvent::HostAt(new)));
+        guest.pump(now + crate::net::LOST_AFTER);
+        assert_eq!(guest.guest_target(ONLINE_HOST), Some(new));
+
+        guest.message(Vec::new(), new, now + crate::net::LOST_AFTER);
+        guest.online = Some(Online::guest_with_event(OnlineEvent::HostAt(old)));
+        guest.pump(now + crate::net::LOST_AFTER);
+        assert_eq!(guest.guest_target(ONLINE_HOST), Some(new), "a live session comes first");
+    }
+
     /// A host's lobby on the matchmaking service (the stand-in on loopback): its link, and
     /// the code and secret once the service gave them.
     fn online_host(service: &str, again: Option<(&str, &str)>) -> (crate::net::Link, String, String) {

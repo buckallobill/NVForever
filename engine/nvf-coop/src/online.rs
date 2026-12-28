@@ -382,6 +382,17 @@ impl Online {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn guest_with_event(event: OnlineEvent) -> Self {
+        let side = Side::Guest {
+            name: String::new(), client: None, me: None, host_key: None, remotes: Vec::new(),
+            agent: None, load_order_hash: String::new(), plugins: Vec::new(), connected: false,
+        };
+        let mut guest = Self::new("", None, side, Vec::new());
+        guest.events.push(event);
+        guest
+    }
+
     pub fn take_events(&mut self) -> Vec<OnlineEvent> {
         std::mem::take(&mut self.events)
     }
@@ -1648,6 +1659,42 @@ mod tests {
             }
         }
         assert!(ev.contains(&OnlineEvent::Failed(UDP_BLOCKED.into())), "{ev:?}");
+    }
+
+    #[test]
+    fn relay_loss_depends_on_host_confirmation_even_without_stun() {
+        let now = Instant::now();
+        let at = SocketAddr::from((Ipv6Addr::LOCALHOST, 41002));
+        for (confirmed, no_stun) in [(true, true), (false, false), (false, true)] {
+            let mut guest = guest_at(3, &SocketAddr::from((Ipv6Addr::LOCALHOST, 41003)).to_string(), false);
+            guest.no_stun = no_stun;
+            let mut planner = Planner::new(relay::Config::default());
+            planner.set_helpers(&helpers(&[2]), now);
+            planner.start(now);
+            assert_eq!(planner.poll(now), vec![relay::Action::Ask { helper: 2 }]);
+            planner.on_answer(2, Answer::Accept);
+            assert_eq!(planner.poll(now), vec![relay::Action::TryReach { helper: 2 }]);
+            planner.on_reach(2, Some(Duration::from_millis(10)));
+            guest.relays.reached.insert(2, at);
+            guest.relays.planner = Some(planner);
+            guest.poll_relays(now);
+            assert!(guest.take_events().contains(&OnlineEvent::HostVia(at)));
+            if confirmed {
+                guest.session_made(&[7; 32]);
+            }
+
+            guest.on_text(r#"{"type":"helpers","peers":[]}"#, now);
+            guest.poll_relays(now);
+            let events = guest.take_events();
+            if confirmed {
+                assert!(events.contains(&OnlineEvent::Dropped(RELAY_LOST.into())), "{events:?}");
+                assert!(guest.take_failure().is_none());
+            } else {
+                let why = if no_stun { UDP_BLOCKED } else { give_up_text(GiveUp::NoHelpers, false) };
+                assert!(events.contains(&OnlineEvent::Failed(why.into())), "{events:?}");
+                assert!(!events.iter().any(|e| matches!(e, OnlineEvent::Dropped(_))));
+            }
+        }
     }
 
     /// The peer relay's setup (docs/design/coop-networking.md §8), sans service and sockets:

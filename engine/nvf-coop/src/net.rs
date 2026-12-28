@@ -6211,6 +6211,57 @@ mod tests {
         assert!(host.traffic().iter().all(|t| t.pending == 0), "{:?}", host.traffic());
     }
 
+    /// The host sends an area change, then the sync answer. Hold just the first
+    /// reliable datagram on the memory wire until the guest has heard the second.
+    #[test]
+    fn a_guest_gets_the_reordered_sync_answer_before_retry() {
+        use crate::repl::{self, Change, Effect, Value};
+        let (_, mut host, mut guest, now) = host_with_raw_guest();
+        let at = |ms| now + Duration::from_millis(ms);
+        let change = repl::pack_changes(&[Change { reference: 42, value: Value::Open(true) }], ITEM_MAX).remove(0);
+        let answer = repl::pack_effects(&[Effect::Sync { serial: 7, done: true }], ITEM_MAX).remove(0);
+        let reliable = |s: &mut Session| s.take_events().into_iter().filter(|e| matches!(e, Event::Reliable { .. })).collect::<Vec<_>>();
+
+        assert!(host.send_reliable(guest.id(), change.clone()));
+        host.tick(at(10));
+        let mut buf = [0u8; 1500];
+        let (held_len, from) = loop {
+            let (n, from) = guest.transport.recv_from(&mut buf).unwrap().expect("missing area packet");
+            if let Some(Msg::Rel { epoch, frame }) = decode(&buf[..n]) {
+                assert_eq!(epoch, host.peers[0].epoch);
+                assert_eq!(frame.first, 0);
+                assert_eq!(frame.items, vec![change.clone()]);
+                break (n, from);
+            }
+            guest.handle(&buf[..n], from, at(10));
+        };
+
+        // A separate tick keeps the two small items in separate packets.
+        assert!(host.send_reliable(guest.id(), answer.clone()));
+        host.tick(at(20));
+        guest.tick(at(30));
+        assert_eq!(guest.host_epoch, Some(host.peers[0].epoch));
+        assert!(reliable(&mut guest).is_empty());
+        host.tick(at(40));
+        assert_eq!(host.traffic()[0].pending, 2);
+
+        // Let the standalone ACK go back, then cross the second item's retry time.
+        guest.handle(&buf[..held_len], from, at(70));
+        guest.tick(at(70));
+        let mut delivered = reliable(&mut guest);
+        let on_close = delivered.len();
+        host.tick(at(80));
+        let ack = host.traffic()[0];
+        let retry = at(20) + crate::rel::RESEND;
+        host.tick(retry);
+        guest.tick(retry + Duration::from_millis(10));
+        delivered.extend(reliable(&mut guest));
+        host.tick(retry + Duration::from_millis(20));
+        let end = host.traffic()[0];
+        assert_eq!(delivered, vec![Event::Reliable { id: 0, item: change }, Event::Reliable { id: 0, item: answer }]);
+        assert_eq!((on_close, ack.pending, ack.resent, end.pending, end.resent), (2, 0, 0, 0, 0));
+    }
+
     #[test]
     fn guests_learn_every_players_name() {
         let (mut host, mut guests, _) = host_and(2);

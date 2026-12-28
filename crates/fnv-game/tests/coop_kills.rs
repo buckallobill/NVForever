@@ -122,6 +122,30 @@ fn the_killer_gets_all_an_in_combat_player_half_the_others_none() {
 }
 
 #[test]
+fn a_hit_before_a_scripted_death_earns_no_share_after_resurrection() {
+    let f = fixture();
+    let (full, _) = host_alone(&f);
+    assert!(full > 0.0);
+    for animate in [false, true] {
+        let mut g = game(&f);
+        g.hit(TARGET_REF, 1.0, by(GUEST_B));
+        assert!(g.in_combat_with(GUEST_B, TARGET_REF));
+        g.resurrect_actor(TARGET_REF, animate);
+        assert!(g.in_combat_with(GUEST_B, TARGET_REF), "healing a living actor keeps the fight");
+        assert!(g.kill(TARGET_REF, None));
+        g.resurrect_actor(TARGET_REF, animate);
+
+        // Still inside the share window, only A fights the raised target.
+        g.time += 1.0;
+        assert!(g.hit(TARGET_REF, 10_000.0, by(GUEST_A)).died);
+        let credits = g.take_coop_kill_credits();
+        assert_eq!(credits.len(), 1, "{credits:?}");
+        assert!(credits[0].killer && credits[0].player == GUEST_A);
+        assert_eq!(credits[0].xp, full);
+    }
+}
+
+#[test]
 fn the_host_kill_shares_with_a_guest_in_combat() {
     let f = fixture();
     let (full, _) = host_alone(&f);
