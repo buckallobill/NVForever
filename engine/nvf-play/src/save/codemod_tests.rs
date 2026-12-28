@@ -331,6 +331,50 @@ fn parked_ids_leave_holes_free_and_follow_numeric_trunk_cargo() {
 }
 
 #[test]
+fn a_mod_switched_on_in_the_running_game_gets_the_numbers_its_trunk_cargo_has() {
+    use fnv_codemod::phase2c::{Phase2cHost, RuntimeFormKind};
+    let dir = tempfile::tempdir().unwrap();
+    let world = play_world(dir.path());
+    let mut game = world.resource::<ScriptState>().rt.as_ref().unwrap().game.snapshot();
+    let bridge = crate::codemod_p2c::Phase2cBridge::default();
+    let base = fnv_save::CODEMOD_RUNTIME_FORM_BASE;
+    bridge.allocate_runtime_form("other", "now", RuntimeFormKind::Misc).unwrap();
+    let forms = fnv_save::RuntimeFormsSection::new(vec![fnv_save::RuntimeFormBinding {
+        mod_id: "maker".into(), content_key: "coil".into(), kind: "misc".into(), form_id: base,
+        fallback_name: None, fallback_base: None,
+    }]);
+    let (_, gone) = bridge.plan_runtime_forms_restore(&forms, &Default::default());
+    let mut cars = guests_objects("carts");
+    cars.vehicles[0].trunk_items[0].item = base;
+    let mut parked = ParkedContainers::capture(&game, &forms, &gone, Some(&cars));
+    parked.prepare(&mut game, Some(&bridge), Some(&mut cars));
+    let cargo = cars.vehicles[0].trunk_items[0].item;
+    assert_eq!(cargo, base + 1, "the save's number is another mod's now");
+    // Its other forms, in any order, never take that number.
+    let gun = bridge.allocate_runtime_form("maker", "gun", RuntimeFormKind::Weapon).unwrap();
+    assert_ne!(gun, cargo);
+    for _ in 0..2 {
+        assert_eq!(bridge.allocate_runtime_form("maker", "coil", RuntimeFormKind::Misc).unwrap(), cargo);
+    }
+    // What the running mod exports and what is parked stay one form under one number.
+    let mut body = SaveBody::new(game, EngineSnapshot::new());
+    body.runtime_forms_v1 = Some(fnv_save::RuntimeFormsSection::new(vec![
+        fnv_save::RuntimeFormBinding { form_id: cargo, ..forms.bindings[0].clone() },
+    ]));
+    body.codemod_vehicles_v1 = Some(cars);
+    parked.merge(&mut body);
+    let ids: Vec<_> = body.runtime_forms_v1.unwrap().bindings.into_iter().map(|b| b.form_id).collect();
+    assert_eq!(ids, [body.codemod_vehicles_v1.unwrap().vehicles[0].trunk_items[0].item]);
+    // The next load keeps none of this one's.
+    let empty = fnv_save::RuntimeFormsSection::new(Vec::new());
+    let fresh = crate::codemod_p2c::Phase2cBridge::default();
+    fresh.reserve_parked(&forms.bindings);
+    fresh.plan_runtime_forms_restore(&empty, &Default::default());
+    assert_eq!(fresh.allocate_runtime_form("other", "now", RuntimeFormKind::Misc).unwrap(), base);
+    assert_eq!(fresh.allocate_runtime_form("maker", "coil", RuntimeFormKind::Misc).unwrap(), base + 1);
+}
+
+#[test]
 fn parked_world_ref_and_rescued_pack_survive_another_disabled_load() {
     use fnv_codemod::phase2c::{Phase2cHost, RuntimeFormKind};
     use fnv_sim::FormId;

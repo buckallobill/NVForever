@@ -247,6 +247,8 @@ struct Phase2cState {
     next_av_write: u64,
     /// Durable `(mod_id, content_key) -> form_id` bindings (persisted in `runtime_forms_v1`).
     bindings: BTreeMap<(String, String), u32>,
+    /// The numbers this load keeps for a mod that is off, given back if it is switched on.
+    parked_forms: BTreeMap<(String, String), u32>,
     binding_meta: BTreeMap<u32, (String, String, RuntimeFormKind, String, Option<u32>)>,
     /// Active runtime form definitions.
     runtime_forms: BTreeMap<u32, RuntimeFormRecord>,
@@ -698,6 +700,7 @@ impl Phase2cBridge {
         let mut tombstones = BTreeSet::new();
         st.occupied_forms = st.bindings.values().copied().collect();
         st.next_form_id = CODEMOD_RUNTIME_FORM_BASE;
+        st.parked_forms.clear();
         for b in &section.bindings {
             if !fnv_save::is_codemod_runtime_form(b.form_id) {
                 continue;
@@ -744,6 +747,9 @@ impl Phase2cBridge {
             };
             if id != b.form_id {
                 moved.insert(b.form_id, id);
+            }
+            if !st.bindings.contains_key(&key) {
+                st.parked_forms.insert(key, id);
             }
         }
         moved
@@ -1166,7 +1172,9 @@ impl Phase2cHost for Phase2cBridge {
         if let Some(&existing) = st.bindings.get(&map_key) {
             return Ok(existing);
         }
-        let id = st.free_form().ok_or_else(|| "Code Mods 0.2 runtime FormID range exhausted".to_string())?;
+        // A mod switched on in the running game: trunks and the save name its forms by these.
+        let id = st.parked_forms.remove(&map_key).or_else(|| st.free_form())
+            .ok_or_else(|| "Code Mods 0.2 runtime FormID range exhausted".to_string())?;
         st.bindings.insert(map_key, id);
         Ok(id)
     }
