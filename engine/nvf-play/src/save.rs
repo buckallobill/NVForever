@@ -322,13 +322,13 @@ pub struct OrderChange {
     pub missing: Vec<String>,
 }
 
-/// Keep an inactive mod's dynamic containers out of the playable world, but
+/// Keep an inactive mod's dynamic containers and items out of play, but
 /// carry their actual inventory stacks through intermediate saves.
 #[derive(Default)]
 pub(crate) struct ParkedContainers {
     refs: BTreeMap<fnv_sim::FormId, fnv_sim::world::RefState>,
-    /// What the player carries of those mods, worn or not.
-    pack: fnv_sim::Inventory,
+    /// Inactive items in inventories that remain in play, keyed by the saved reference.
+    packs: BTreeMap<fnv_sim::FormId, fnv_sim::Inventory>,
     /// The mods' forms that these, or saved vehicles and their cargo, name.
     bindings: Vec<fnv_save::RuntimeFormBinding>,
     /// Those with another number in this run than in the save read.
@@ -348,9 +348,14 @@ impl ParkedContainers {
         let mut parked = Self::default();
         let mut needed = std::collections::BTreeSet::new();
         if !gone.is_empty() {
-            if let Some(pack) = game.sim.refs.get(&fnv_sim::FormId::PLAYER_REF).and_then(|r| r.inventory.as_ref()) {
+            for (&holder, r) in &game.sim.refs {
+                // A missing container is parked as a whole below.
+                if r.deleted() || gone.contains(&r.base.0) {
+                    continue;
+                }
+                let Some(pack) = &r.inventory else { continue };
                 for (item, extra, n) in pack.groups().filter(|(id, e, _)| gone.contains(&id.0) && !e.live) {
-                    parked.pack.add_extra(item, n, extra);
+                    parked.packs.entry(holder).or_default().add_extra(item, n, extra);
                     needed.insert(item.0);
                     needed.extend(extra.owner.map(|id| id.0));
                 }
@@ -404,8 +409,9 @@ impl ParkedContainers {
         for id in self.refs.keys() {
             game.sim.refs.remove(id);
         }
-        if let Some(pack) = game.sim.refs.get_mut(&fnv_sim::FormId::PLAYER_REF).and_then(|r| r.inventory.as_mut()) {
-            for (item, extra, _) in self.pack.groups() {
+        for (holder, parked) in &self.packs {
+            let Some(pack) = game.sim.refs.get_mut(holder).and_then(|r| r.inventory.as_mut()) else { continue };
+            for (item, extra, _) in parked.groups() {
                 let _ = pack.take_group(item, extra);
             }
         }
@@ -429,6 +435,31 @@ impl ParkedContainers {
             }
         }
         self.assigned = moved;
+    }
+
+    /// After prepare has removed the exact saved groups, the active magazine of
+    /// a missing weapon belongs on its parked unit. Other numbers follow the game.
+    pub(crate) fn rebind_loaded_ammo(
+        &mut self,
+        engine: &mut EngineSnapshot,
+        moved: &BTreeMap<u32, u32>,
+        gone: &std::collections::BTreeSet<u32>,
+    ) {
+        let active = |id: u32| (!gone.contains(&id)).then(|| moved.get(&id).copied().unwrap_or(id));
+        if let Some((weapon, rounds)) = engine.magazine {
+            if let Some(pack) = self.packs.get_mut(&fnv_sim::FormId::PLAYER_REF).filter(|_| gone.contains(&weapon)) {
+                pack.map_equipped(fnv_sim::FormId(weapon), |e| fnv_sim::inventory::Extra {
+                    magazine: Some(rounds), ..e
+                });
+            }
+            engine.magazine = active(weapon).map(|id| (id, rounds));
+        }
+        engine.magazine_ammo = engine.magazine.and(engine.magazine_ammo).and_then(active);
+        engine.chosen_ammo = std::mem::take(&mut engine.chosen_ammo).into_iter()
+            .filter_map(|(w, a)| Some((active(w)?, active(a)?))).collect();
+        for player in &mut engine.coop {
+            player.magazine = player.magazine.and_then(|(w, n)| active(w).map(|id| (id, n)));
+        }
     }
 
     /// Put them into the save about to be written. A form number this run gave to something
@@ -465,15 +496,18 @@ impl ParkedContainers {
                 moved.insert(b.form_id, id);
             }
         }
-        if let Some(pack) = body.game.sim.refs.get_mut(&fnv_sim::FormId::PLAYER_REF).and_then(|r| r.inventory.as_mut()) {
+        for (holder, parked) in &self.packs {
+            // Never resurrect a removed holder or replace its current contents.
+            let Some(pack) = body.game.sim.refs.get_mut(holder).filter(|r| !r.deleted())
+                .and_then(|r| r.inventory.as_mut()) else { continue };
             let remap = |id: fnv_sim::FormId| fnv_sim::FormId(moved.get(&id.0).copied().unwrap_or(id.0));
-            let present: std::collections::BTreeSet<_> = self.pack.iter()
+            let present: std::collections::BTreeSet<_> = parked.iter()
                 .map(|(id, _)| remap(id)).filter(|&id| pack.count(id) > 0).collect();
-            for (item, mut extra, n) in self.pack.groups() {
+            for (item, mut extra, n) in parked.groups() {
                 if gone.contains(&item.0) || present.contains(&remap(item)) {
                     continue;
                 }
-                // It comes back into the pack: the player may wear something else by now.
+                // The holder may wear something else by now.
                 extra.equipped = false;
                 extra.owner = extra.owner.map(remap);
                 let id = remap(item);

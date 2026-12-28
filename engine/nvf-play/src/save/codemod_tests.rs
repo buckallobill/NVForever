@@ -256,6 +256,46 @@ fn disabled_saddlebags_keep_item_extras() {
 }
 
 #[test]
+fn a_disabled_item_waits_in_the_same_surviving_box_across_two_saves() {
+    use fnv_sim::FormId;
+    let dir = tempfile::tempdir().unwrap();
+    let world = play_world(dir.path());
+    let game = world.resource::<ScriptState>().rt.as_ref().unwrap().game.snapshot();
+    let mut body = SaveBody::new(game, EngineSnapshot::new());
+    let item = FormId(fnv_save::CODEMOD_RUNTIME_FORM_BASE);
+    let holder = FormId(0x302);
+    let extra = fnv_sim::inventory::Extra { condition: Some(0.25), mods: 3, ..Default::default() };
+    let mut inv = fnv_sim::Inventory::new();
+    inv.add_extra(item, 2, extra);
+    body.game.sim.refs.insert(holder, serde_json::from_value(serde_json::json!({
+        "base": FormId(0x300), "cell": null, "pos": [0,0,0], "rot": [0,0,0],
+        "enabled": true, "deleted": false, "count": 1, "open": false, "inventory": inv
+    })).unwrap());
+    body.runtime_forms_v1 = Some(fnv_save::RuntimeFormsSection::new(vec![fnv_save::RuntimeFormBinding {
+        mod_id: "tools".into(), content_key: "coil".into(), kind: "weapon".into(),
+        form_id: item.0, fallback_name: None, fallback_base: None,
+    }]));
+    let gone = std::collections::BTreeSet::from([item.0]);
+    for count in 1..=2 {
+        let forms = body.runtime_forms_v1.take().unwrap();
+        let mut parked = ParkedContainers::capture(&body.game, &forms, &gone, None);
+        parked.prepare(&mut body.game, None, None);
+        let mut raw = serde_json::to_value(&body.game).unwrap();
+        fnv_save::rebind_runtime_forms_json(&mut raw, &BTreeMap::new(), &gone);
+        body.game = serde_json::from_value(raw).unwrap();
+        let live = body.game.sim.refs.get_mut(&holder).unwrap().inventory.as_mut().unwrap();
+        assert_eq!(live.count(item), 0);
+        live.add(FormId(123), 1);
+        parked.merge(&mut body);
+        body = serde_json::from_slice(&serde_json::to_vec(&body).unwrap()).unwrap();
+        let saved = body.game.sim.refs[&holder].inventory.as_ref().unwrap();
+        assert!(saved.groups().any(|g| g == (item, extra, 2)));
+        assert_eq!(saved.count(FormId(123)), count);
+        assert_eq!(body.runtime_forms_v1.as_ref(), Some(&forms));
+    }
+}
+
+#[test]
 fn parked_ids_leave_holes_free_and_follow_numeric_trunk_cargo() {
     use fnv_codemod::phase2c::{Phase2cHost, RuntimeFormKind};
     let dir = tempfile::tempdir().unwrap();
@@ -301,7 +341,7 @@ fn parked_world_ref_and_rescued_pack_survive_another_disabled_load() {
     let mut pack = fnv_sim::Inventory::new();
     let extra = fnv_sim::inventory::Extra { mods: 3, magazine: Some(2), ..Default::default() };
     pack.add_extra(FormId(base + 1), 7, extra);
-    pack.add_extra(FormId(base + 1), 1, fnv_sim::inventory::Extra { equipped: true, ..extra });
+    pack.add_extra(FormId(base + 1), 1, fnv_sim::inventory::Extra { equipped: true, magazine: None, ..extra });
     let player: fnv_sim::world::RefState = serde_json::from_value(serde_json::json!({
         "base": FormId::PLAYER_BASE, "cell": null, "pos": [0,0,0], "rot": [0,0,0],
         "enabled": true, "deleted": false, "count": 1, "open": false, "inventory": pack
@@ -323,8 +363,15 @@ fn parked_world_ref_and_rescued_pack_survive_another_disabled_load() {
     let bridge = crate::codemod_p2c::Phase2cBridge::default();
     bridge.allocate_runtime_form("other", "first", RuntimeFormKind::Misc).unwrap();
     let (_, gone) = bridge.plan_runtime_forms_restore(&forms, &Default::default());
+    let mut engine = EngineSnapshot::new();
+    engine.magazine = Some((base + 1, 5));
+    engine.magazine_ammo = Some(123);
+    engine.chosen_ammo.insert(base + 1, 123);
     let mut parked = ParkedContainers::capture(&game, &forms, &gone, Some(&cars));
     parked.prepare(&mut game, Some(&bridge), Some(&mut cars));
+    parked.rebind_loaded_ammo(&mut engine, &BTreeMap::new(), &gone);
+    assert_eq!((engine.magazine, engine.magazine_ammo), (None, None));
+    assert!(engine.chosen_ammo.is_empty());
     assert!(game.sim.refs[&FormId::PLAYER_REF].inventory.as_ref().unwrap().is_empty());
     assert!(matches!(&cars.vehicles[0].object.as_ref().unwrap().kind,
         fnv_save::SavedObjectKind::WorldRef { base: id, .. } if *id == base + 1));
@@ -335,8 +382,106 @@ fn parked_world_ref_and_rescued_pack_survive_another_disabled_load() {
     parked.merge(&mut body);
     let saved: SaveBody = serde_json::from_slice(&serde_json::to_vec(&body).unwrap()).unwrap();
     let pack = saved.game.sim.refs[&FormId::PLAYER_REF].inventory.as_ref().unwrap();
-    assert_eq!(pack.groups().collect::<Vec<_>>(), [(FormId(base + 2), extra, 8)]);
+    let weapon = FormId(base + 2);
+    assert_eq!(pack.count(weapon), 8);
+    assert!(pack.groups().any(|g| g == (weapon, extra, 7)));
+    let worn = fnv_sim::inventory::Extra { magazine: Some(5), ..extra };
+    assert!(pack.groups().any(|g| g == (weapon, worn, 1)));
     assert_eq!(saved.runtime_forms_v1.unwrap().bindings.len(), 3);
+}
+
+#[test]
+fn loaded_rounds_follow_a_mod_weapon_when_its_number_is_reused() {
+    let mut parked = ParkedContainers::default();
+    let mut engine = EngineSnapshot::new();
+    let b = fnv_save::CODEMOD_RUNTIME_FORM_BASE;
+    engine.magazine = Some((b, 3));
+    engine.magazine_ammo = Some(b + 1);
+    engine.chosen_ammo.insert(b, b + 1);
+    let swap = BTreeMap::from([(b, b + 1), (b + 1, b)]);
+    engine.coop.push(CoopEngine { slot: 1, magazine: Some((b, 7)), ..default() });
+    engine.coop.push(CoopEngine { slot: 2, magazine: Some((b + 2, 1)), ..default() });
+    engine.chosen_ammo.insert(123, b + 2);
+    engine.chosen_ammo.insert(b + 2, 456);
+    parked.rebind_loaded_ammo(&mut engine, &swap, &std::collections::BTreeSet::from([b + 2]));
+    assert_eq!(engine.coop[0].magazine, Some((b + 1, 7)));
+    assert_eq!(engine.coop[1].magazine, None);
+    assert_eq!(engine.magazine, Some((b + 1, 3)));
+    assert_eq!(engine.magazine_ammo, Some(b));
+    assert_eq!(engine.chosen_ammo, BTreeMap::from([(b + 1, b)]));
+}
+
+#[test]
+fn disabled_companion_gear_waits_with_each_actor_and_returns_unequipped() {
+    use fnv_codemod::phase2c::{Phase2cHost, RuntimeFormKind};
+    use fnv_sim::{inventory::Extra, FormId, Inventory};
+    let dir = tempfile::tempdir().unwrap();
+    let world = play_world(dir.path());
+    let game = world.resource::<ScriptState>().rt.as_ref().unwrap().game.snapshot();
+    let mut body = SaveBody::new(game, EngineSnapshot::new());
+    let base = fnv_save::CODEMOD_RUNTIME_FORM_BASE;
+    let binding = |key: &str, kind: &str, form_id| fnv_save::RuntimeFormBinding {
+        mod_id: "gear".into(), content_key: key.into(), kind: kind.into(), form_id,
+        fallback_name: None, fallback_base: None,
+    };
+    body.runtime_forms_v1 = Some(fnv_save::RuntimeFormsSection::new(vec![
+        binding("rifle", "weapon", base), binding("owner", "faction", base + 1),
+    ]));
+    let [first, second, removed] = [101, 102, 103].map(FormId);
+    let other = FormId(42);
+    let worn = Extra { equipped: true, condition: Some(0.25), mods: 3, magazine: Some(2),
+        owner: Some(FormId(base + 1)), ..Default::default() };
+    for (holder, n) in [(first, 3), (second, 5), (removed, 1)] {
+        let mut inv = Inventory::new();
+        inv.add_extra(FormId(base), 1, worn);
+        inv.add(FormId(base), n);
+        inv.add(other, 1);
+        // A session-only companion override leaves no teammate flag in the save.
+        if holder == first {
+            body.game.extra.entry(holder).or_default().teammate = true;
+        }
+        body.game.sim.refs.insert(holder, serde_json::from_value(serde_json::json!({
+            "base": FormId(123), "cell": null, "pos": [0,0,0], "rot": [0,0,0],
+            "enabled": true, "deleted": false, "count": 1, "open": false, "inventory": inv
+        })).unwrap());
+    }
+    for pass in 0..2 {
+        let forms = body.runtime_forms_v1.take().unwrap();
+        let bridge = crate::codemod_p2c::Phase2cBridge::default();
+        bridge.allocate_runtime_form("other", "taken", RuntimeFormKind::Misc).unwrap();
+        let (_, gone) = bridge.plan_runtime_forms_restore(&forms, &Default::default());
+        let mut parked = ParkedContainers::capture(&body.game, &forms, &gone, None);
+        parked.prepare(&mut body.game, (pass == 0).then_some(&bridge), None);
+        for holder in [first, second] {
+            let pack = body.game.sim.refs.get_mut(&holder).unwrap().inventory.as_mut().unwrap();
+            assert_eq!(pack.iter().collect::<Vec<_>>(), [(other, 1)]);
+            if pass == 0 { assert!(pack.set_equipped(other)); }
+        }
+        body.game.sim.refs.remove(&removed);
+        let mut value = serde_json::to_value(&body.game).unwrap();
+        fnv_save::rebind_runtime_forms_json(&mut value, &BTreeMap::new(), &gone);
+        body.game = serde_json::from_value(value).unwrap();
+        parked.merge(&mut body);
+        parked.merge(&mut body);
+        body = serde_json::from_slice(&serde_json::to_vec(&body).unwrap()).unwrap();
+        assert!(!body.game.sim.refs.contains_key(&removed));
+    }
+
+    let bridge = crate::codemod_p2c::Phase2cBridge::default();
+    let forms = body.runtime_forms_v1.as_ref().unwrap();
+    let (_, gone) = bridge.plan_runtime_forms_restore(forms, &std::collections::BTreeSet::from(["gear".to_owned()]));
+    assert!(gone.is_empty());
+    let rifle = FormId(bridge.resolve_runtime_form("gear", "rifle").unwrap());
+    let owner = FormId(bridge.resolve_runtime_form("gear", "owner").unwrap());
+    assert_eq!((rifle, owner), (FormId(base + 1), FormId(base + 2)));
+    for (holder, n) in [(first, 3), (second, 5)] {
+        let pack = body.game.sim.refs[&holder].inventory.as_ref().unwrap();
+        assert_eq!(pack.equipped(), [other]);
+        assert_eq!(pack.count(rifle), n + 1);
+        let returned = Extra { equipped: false, owner: Some(owner), ..worn };
+        assert!(pack.groups().any(|g| g == (rifle, returned, 1)));
+        assert!(pack.groups().any(|g| g == (rifle, Extra::default(), n)));
+    }
 }
 
 #[derive(Clone, Default)]

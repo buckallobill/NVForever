@@ -2966,7 +2966,7 @@ type UsesAndLoads<'w> = (
     MessageWriter<'w, crate::lockpick::OpenLockpick>,
     Option<ResMut<'w, crate::doors::Doors>>,
     MessageWriter<'w, crate::save::LoadRefused>,
-    Option<Res<'w, crate::save::PendingEngine>>,
+    Option<ResMut<'w, crate::save::PendingEngine>>,
     // A co-op guest's join in progress: its triggers are not fired (`crate::save::KeepSolo`).
     Option<Res<'w, crate::save::KeepSolo>>,
     Option<Res<'w, crate::tweaks::TweakSettings>>,
@@ -3483,7 +3483,7 @@ pub(crate) fn run_scripts(
     mut travel: MessageWriter<TravelRequest>,
     mut open: MessageWriter<OpenContainer>,
     mut used: MessageReader<ItemUsed>,
-    (mut sit, mut terminals, mut lockpicks, mut doors, mut refused, pending_engine, joining, tweak_settings, new_game_clock, code_mods, frame, assets): UsesAndLoads,
+    (mut sit, mut terminals, mut lockpicks, mut doors, mut refused, mut pending_engine, joining, tweak_settings, new_game_clock, code_mods, frame, assets): UsesAndLoads,
     (paused, hold, (mut seamless, staged_phys, real), (mut player, mut seat), mounts): HoldAndPlayer,
     (cover, mut screen, bindings, tiles, page, mut mods_ticks, menu_to_open, voice, mut active, native_mcm_cfg): ScreenAndMenus,
 ) {
@@ -3565,7 +3565,7 @@ pub(crate) fn run_scripts(
                             .as_deref()
                             .map(|l| l.enabled_mod_ids())
                             .unwrap_or_default();
-                        let (rebind, tombstones) = if let Some(b2c) = code_mods.as_deref().and_then(|l| l.phase2c_bridge()) {
+                        let (mut rebind, tombstones) = if let Some(b2c) = code_mods.as_deref().and_then(|l| l.phase2c_bridge()) {
                             b2c.plan_runtime_forms_restore(rf_section, &active_mods)
                         } else {
                             let ts = rf_section
@@ -3581,17 +3581,22 @@ pub(crate) fn run_scripts(
                         );
                         parked.prepare(&mut snap, bridge, saved_code_mods.codemod_vehicles_v1.as_mut());
                         if !rebind.is_empty() || !tombstones.is_empty() {
-                            match serde_json::to_value(&*snap).ok().and_then(|mut v| {
+                            let rebound = serde_json::to_value(&*snap).ok().and_then(|mut v| {
                                 let rep = fnv_save::rebind_runtime_forms_json(&mut v, &rebind, &tombstones);
                                 info!(
                                     "load: runtime_forms_v1 restored: {} rebound, {} tombstoned forms, {} refs dropped, {} items dropped",
                                     rep.rebound_ids, rep.tombstoned_forms, rep.dropped_refs, rep.dropped_items
                                 );
                                 serde_json::from_value(v).ok()
-                            }) {
-                                Some(rebound) => Box::new(rebound),
-                                None => snap,
+                            });
+                            if let Some(engine) = pending_engine.as_deref_mut() {
+                                // On the existing fallback the surviving forms still have their old IDs.
+                                if rebound.is_none() {
+                                    rebind.clear();
+                                }
+                                parked.rebind_loaded_ammo(&mut engine.0, &rebind, &tombstones);
                             }
+                            rebound.map_or(snap, Box::new)
                         } else {
                             snap
                         }
