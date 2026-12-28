@@ -4955,6 +4955,11 @@ mod tests {
             owner, command: Phase2dCommand::OpenVehicleTrunk { token },
         };
         let base = bridge.lock().vehicles[&token].trunk_base.unwrap();
+        // The saved item's base is there but is no item: the trunk stays shut.
+        world.resource_mut::<crate::sim::SimState>().forms.upsert_runtime_base(BaseForm {
+            id: item_id, sig: *b"CONT", edid: None, name: None, script: None, prompt: None,
+            voice_filter: false, data: BaseData::Container(fnv_sim::forms::Container { respawns: false, entries: vec![] }),
+        });
         bridge.apply_actions(&[open(own.clone(), token)]);
         world.run_system_once(post_physics_vehicles).unwrap();
         assert!(bridge.test_trunk_id(token).is_none());
