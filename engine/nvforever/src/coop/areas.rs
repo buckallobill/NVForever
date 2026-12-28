@@ -13,7 +13,8 @@
 //!   host's actors there where the host's AI has them (`Residents::simulated_undrawn`,
 //!   sent on the actor stream as the drawn ones are, `share_npcs`).
 //!
-//! A guest in the host's drawn cells adds nothing. Doors and fast travel move only the
+//! A guest near the edge of the host's drawn cells can see into undrawn cells.
+//! Doors and fast travel move only the
 //! one who uses them; a script moving the host's player takes everyone (`leash`).
 
 use super::*;
@@ -63,6 +64,7 @@ pub(super) fn coop_areas(
     };
     let here = place_of(&loc);
     let mut areas = Vec::new();
+    let mut edges = Vec::new();
     let mut now_list = Vec::new();
     let mut cells = BTreeSet::new();
     for (&id, p) in coop.peers.iter().filter(|(_, p)| !p.lost) {
@@ -78,18 +80,18 @@ pub(super) fn coop_areas(
             }
             Place::Exterior(w) => {
                 let same_world = here == s.place && w == world.world && streamer.interior.is_none();
-                // In the host's drawn cells: simulated there already.
-                if same_world && streamer.loaded.contains_key(&centre) {
-                    continue;
-                }
-                let around: BTreeSet<_> = exterior_cells_within_reach(s.feet, super::replication::REACH)
-                    .into_iter()
-                    .filter(|c| !same_world || !streamer.loaded.contains_key(c))
-                    .collect();
+                // Even a guest standing in a drawn cell can see across its edge.
+                let drawn = same_world && streamer.loaded.contains_key(&centre);
+                let around = undrawn_cells(s.feet, drawn, |c| same_world && streamer.loaded.contains_key(c));
                 if around.is_empty() {
                     continue;
                 }
-                areas.push(fnv_ai::LoadedArea { space: Space::World(w), cells: around });
+                let area = fnv_ai::LoadedArea { space: Space::World(w), cells: around };
+                if drawn {
+                    edges.push(area);
+                    continue;
+                }
+                areas.push(area);
                 if let Some(c) = game.world.placed.world_grid.get(&FormId(w)).and_then(|g| g.get(&centre)) {
                     cells.insert(*c);
                 }
@@ -108,6 +110,7 @@ pub(super) fn coop_areas(
         }
         coop.areas.last = now_list;
     }
+    append_edges(&mut areas, edges);
     if streamer.coop_areas != areas {
         streamer.coop_areas = areas;
     }
@@ -154,6 +157,16 @@ pub(super) fn coop_areas(
         a.frames = 0;
         a.frame_secs = 0.0;
     }
+}
+
+fn undrawn_cells(feet: [f32; 3], drawn: bool, loaded: impl Fn(&(i32, i32)) -> bool) -> BTreeSet<(i32, i32)> {
+    let reach = if drawn { super::HIDE_REACH } else { super::replication::REACH };
+    exterior_cells_within_reach(feet, reach).into_iter().filter(|c| !loaded(c)).collect()
+}
+
+// The log zips the away guests with the prefix of this list.
+fn append_edges(areas: &mut Vec<fnv_ai::LoadedArea>, edges: Vec<fnv_ai::LoadedArea>) {
+    areas.extend(edges);
 }
 
 /// Exterior grid cells around `feet` whose nearest horizontal point lies within `reach`
@@ -210,6 +223,18 @@ pub(crate) fn private_mb() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_edge_area_does_not_take_an_away_guests_count() {
+        let feet = [fnv_world::CELL_SIZE - 1.0, 0.0, 0.0];
+        let cells = undrawn_cells(feet, true, |c| *c == (0, 0));
+        assert!(cells.contains(&(1, 0)) && !cells.contains(&(0, 0)) && !cells.contains(&(2, 0)));
+        let edge = fnv_ai::LoadedArea { space: Space::World(8), cells };
+        let mut areas = vec![fnv_ai::LoadedArea { space: Space::Interior(9), cells: Default::default() }];
+        append_edges(&mut areas, vec![edge]);
+        assert_eq!(areas[0].space, Space::Interior(9));
+        assert_eq!(areas[1].space, Space::World(8));
+    }
 
     #[test]
     fn guest_at_cell_center_includes_only_25_cells_within_reach() {

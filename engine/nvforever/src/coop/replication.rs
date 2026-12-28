@@ -247,6 +247,8 @@ pub(super) fn vitals_reading(dead: bool, was_hurt: bool, cur: f32, full: f32) ->
 
 #[derive(Default)]
 pub(super) struct Repl {
+    /// Replication ran with a link. A stream reset can empty all NPC tracks before disconnect.
+    linked: bool,
     /// A guest's: where the host's script moved the host's player (interior cell or 0,
     /// worldspace, feet, yaw): this guest goes there too (`coop::leash`).
     pub summon: Option<(u32, u32, [f32; 3], f32)>,
@@ -345,6 +347,8 @@ pub(super) struct Repl {
     summon_arrived: BTreeSet<u8>,
     /// A guest's: the serial of the host's last answer to its `Effect::Sync`.
     pub sync_done: Option<u32>,
+    /// A guest's: when the current stream began, even if the host stayed put.
+    pub(super) npc_stream_since: f32,
     /// A guest's: when the stream last set each reference's enabled flag. The host's
     /// presence list, made up to two seconds before and paged, does not undo it
     /// (`coop::STREAM_WINS`: references enabled by the stream at a join were disabled
@@ -1037,7 +1041,7 @@ pub(super) fn replicate(
         if let Some(s) = sim.as_deref_mut().filter(|_| !coop.repl.held.is_empty()) {
             return_held(s, &mut coop.repl);
         }
-        if !coop.repl.shadows.is_empty() || !coop.repl.slow.is_empty() || !coop.repl.held.is_empty() {
+        if coop.repl.linked || !coop.repl.shadows.is_empty() || !coop.repl.slow.is_empty() || !coop.repl.held.is_empty() {
             coop.repl = Repl::default();
         }
         if let Some(p) = phys.as_deref_mut().filter(|p| !p.follow_only.is_empty()) {
@@ -1048,6 +1052,7 @@ pub(super) fn replicate(
         }
         return;
     };
+    coop.repl.linked = true;
     let host = link.is_host();
     let Some(sim) = sim.as_deref_mut() else { return };
     // What this game's physics carries goes to the other players: a guest's to the host,
@@ -1908,10 +1913,14 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                 info!("replication: the host's stream starts again");
                 r.hit_companions_in = None;
                 r.early_acts.clear();
-                // Its NPCs' attack counts may start again with it.
-                for t in coop.npcs.values_mut() {
-                    t.acts = acts::CopyActs::default();
-                }
+                // A pose from the old world must not undo a hide in the new one.
+                // Wait for the new stream's Anim before accepting poses again.
+                coop.npcs.clear();
+                r.slow.clear();
+                r.npc_stream_since = now;
+                coop.streamed_since = None;
+                coop.unheard.clear();
+                r.enabled_heard.clear();
                 // What it said of its hurt actors is said again.
                 if let Some(g) = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &mut rt.game) {
                     g.coop_vitals.clear();
@@ -1965,6 +1974,11 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                         if let Value::Enabled { enabled, deleted } = c.value {
                             r.enabled_heard.insert(c.reference, now);
                             if enabled && !deleted {
+                                // A forced enable can arrive without a pose. Release
+                                // our hide so another silence can be timed afresh.
+                                if super::release_hide(&mut coop.hidden, &mut coop.unheard, FormId(c.reference)) {
+                                    r.refreshed.push(c.reference);
+                                }
                                 coop.host_disabled.remove(&c.reference);
                             } else if coop.host_disabled.insert(c.reference) && coop.npcs.remove(&c.reference).is_some() {
                                 info!("replication: the host disabled {:#010X}: not followed here any more", c.reference);
@@ -2321,7 +2335,7 @@ fn apply_heard(sim: &mut nvf_play::sim::SimState, r: &mut Repl, c: &Change, resi
 /// Whether `reference` is a live temporary clone of this game's own: another game's
 /// reference of the same number is not it (#9436). A retired clone's number is free
 /// (`World::place_as`).
-fn local_clone_ref(world: &fnv_sim::World, reference: u32) -> bool {
+pub(super) fn local_clone_ref(world: &fnv_sim::World, reference: u32) -> bool {
     world.peek(FormId(reference)).is_some_and(|state| is_clone_alias(state.base))
 }
 
@@ -3569,6 +3583,138 @@ mod tests {
 
     fn npc(reference: u32, flags: u8, attacks: u8) -> NpcState {
         NpcState { reference, feet: [0.0; 3], heading: 0.0, pitch: 0.0, flags, weapon: 0, attacks, blocks: 0, furniture: 0, base: 0, level: 0, all_levels: false, rolls: 0, hostile: false, space: 7 }
+    }
+
+    #[test]
+    fn a_hidden_created_actor_needs_a_fresh_live_match() {
+        let mut sim = gun_world();
+        let id = sim.world.place(FormId(PLAYER_BASE), None, [5.0; 3], [0.0; 3], 1).unwrap();
+        sim.world.set_enabled(id, false).unwrap();
+        let mut coop = Coop::new(String::new());
+        coop.hidden.insert(id);
+        coop.unheard.insert(id.0, 1.0);
+        let live = NpcState { base: PLAYER_BASE, feet: [5.0; 3], ..npc(id.0, 0, 0) };
+        for (at, sample) in [
+            (1.0, live),
+            (9.8, NpcState { base: GUN, ..live }),
+            (9.8, NpcState { flags: npc_flag::DEAD, ..live }),
+            (9.8, NpcState { feet: [0.0; 3], ..live }),
+        ] {
+            coop.npcs.entry(id.0).or_default().samples.push_back((at, sample));
+            assert!(restore_hidden(&mut coop, &mut sim.world, vec![], 2.0, 10.0).is_empty());
+            assert!(!sim.world.present(id));
+        }
+        coop.npcs.get_mut(&id.0).unwrap().samples.push_back((10.0, live));
+        assert_eq!(restore_hidden(&mut coop, &mut sim.world, vec![], 2.0, 10.0), [id]);
+        assert!(sim.world.present(id) && coop.hidden.is_empty() && coop.unheard.is_empty());
+        assert!(restore_hidden(&mut coop, &mut sim.world, vec![], 2.0, 10.1).is_empty());
+    }
+
+    fn linked_coop() -> Coop {
+        let mut coop = Coop::new(String::new());
+        let session = net::Session::host_on(Box::new(crate::coop::tests::NoTransport), Box::new(nvf_coop::seam::SharedSecret::new(7).unwrap()));
+        coop.link = Some(Link::new(session).unwrap());
+        coop
+    }
+
+    #[test]
+    fn disconnect_after_a_stream_reset_returns_the_pickup_but_forgets_its_send() {
+        let guest_link = || {
+            let session = Session::join_on(Box::new(crate::coop::tests::NoTransport), Box::new(SharedSecret::new(7).unwrap()), &[], 0, "", 1);
+            Link::new(session).unwrap()
+        };
+        let extra = worn_gun();
+        let mut host = carrying(&[(extra, 1)]);
+        let made = drop_by_hand(&mut host, 1, &extra);
+        let mut guest = carrying(&[]);
+        host_shows_to(&host, made, &mut guest);
+        let mut coop = Coop::new(String::new());
+        coop.link = Some(guest_link());
+        coop.repl.slow.insert(57, Slow { space: 7, ..default() });
+        coop.repl.inbox.push(Event::RelReset { id: 0 });
+        let mut app = App::new();
+        app.insert_resource(coop).insert_resource(guest).init_resource::<Time>()
+            .insert_resource(nvf_play::save::SoloBase(None))
+            .add_message::<nvf_play::RefRepose>().add_message::<nvf_play::RefChanged>()
+            .add_systems(Update, replicate);
+        app.update();
+        assert!(app.world().resource::<Coop>().repl.slow.is_empty());
+
+        let held = guest_grabs(&mut app.world_mut().resource_mut::<nvf_play::sim::SimState>(), made);
+        let mut coop = app.world_mut().resource_mut::<Coop>();
+        coop.repl.held.insert(made.0, held);
+        coop.repl.loose_out.send(None, repl::pack_loose(&Loose::Took { reference: made.0 }), |_, _| false);
+        assert_eq!(coop.repl.loose_out.waiting.len(), 1);
+        coop.stop_joining();
+        app.update();
+        // Check before a new link could flush the stale send and mask the leak.
+        let r = &app.world().resource::<Coop>().repl;
+        assert!(r.loose_out.waiting.is_empty() && r.held.is_empty());
+        app.update();
+        app.world_mut().resource_mut::<Coop>().link = Some(guest_link());
+        app.update();
+        assert_eq!(gun_groups(app.world().resource::<nvf_play::sim::SimState>()), [(extra, 1)]);
+    }
+
+    #[test]
+    fn a_restarted_stream_can_release_a_hide_without_a_pose() {
+        let mut sim = gun_world();
+        let id = sim.world.place(FormId(PLAYER_BASE), None, [5.0; 3], [0.0; 3], 1).unwrap();
+        sim.world.set_enabled(id, false).unwrap();
+        let mut coop = linked_coop();
+        coop.hidden.insert(id);
+        coop.streamed_since = Some((7, 0.0));
+        coop.unheard.insert(id.0, 0.0);
+        coop.npcs.entry(id.0).or_default().samples.push_back((0.9, npc(id.0, 0, 0)));
+        coop.repl.slow.insert(id.0, Slow { space: 7, ..Default::default() });
+        coop.repl.inbox.push(Event::RelReset { id: 0 });
+        let enable = Change { reference: id.0, value: Value::Enabled { enabled: true, deleted: false } };
+        for item in repl::pack_changes(&[enable.clone(), enable], ITEM) {
+            coop.repl.inbox.push(Event::Reliable { id: 0, item });
+        }
+        let (mut queue, world) = (bevy::ecs::world::CommandQueue::default(), bevy::ecs::world::World::default());
+        guest_side(&mut Commands::new(&mut queue, &world), &mut coop, &mut sim, None, None, (None, None, None), 1.0);
+        assert!(coop.npcs.is_empty() && coop.repl.slow.is_empty() && coop.streamed_since.is_none());
+        assert!(sim.world.present(id) && coop.hidden.is_empty() && coop.unheard.is_empty());
+        assert_eq!(coop.repl.refreshed, [id.0]);
+    }
+
+    #[test]
+    fn a_same_place_stream_restart_waits_for_the_host_then_each_missing_actor() {
+        let mut sim = gun_world();
+        let feet = [5.0; 3];
+        let late = sim.world.place(FormId(PLAYER_BASE), None, feet, [0.0; 3], 1).unwrap();
+        let absent = sim.world.place(FormId(PLAYER_BASE), None, feet, [0.0; 3], 1).unwrap();
+        let drawn = [(late.0, feet), (absent.0, feet)];
+        let mut coop = linked_coop();
+        let here = Place::Exterior(7);
+        coop.host = Some(PlayerState::at(here, feet, 0.0));
+        coop.host_place = Some((here, 0.0));
+        coop.unheard.insert(absent.0, 9.0);
+        coop.repl.inbox.push(Event::RelReset { id: 0 });
+        let (mut queue, world) = (bevy::ecs::world::CommandQueue::default(), bevy::ecs::world::World::default());
+        guest_side(&mut Commands::new(&mut queue, &world), &mut coop, &mut sim, None, None, (None, None, None), 10.0);
+        assert_eq!(coop.host_place, Some((here, 0.0)));
+        assert!(coop.unheard.is_empty());
+
+        // Another NPC arrives at once. Only the host radius covers these two.
+        let mut tick = |coop: &mut Coop, now| {
+            coop.npcs.entry(1).or_default().heard(now, NpcState { feet, ..npc(1, 0, 0) });
+            let host = host_hide_centre(coop, coop.host_place.map(|(_, since)| since), now);
+            let heard = coop.npcs.keys().copied().collect();
+            let missing = not_in_hosts_world(&drawn, &heard, [host, None], |_| false);
+            hide_unheard(coop, &mut sim.world, missing, now)
+        };
+        assert!(tick(&mut coop, 10.0).is_empty());
+        assert!(tick(&mut coop, 12.99).is_empty() && coop.unheard.is_empty());
+        assert!(tick(&mut coop, 13.0).is_empty());
+        assert_eq!(coop.unheard, HashMap::from([(late.0, 13.0), (absent.0, 13.0)]));
+        coop.npcs.entry(late.0).or_default().heard(14.0, NpcState { feet, base: PLAYER_BASE, ..npc(late.0, 0, 0) });
+        assert!(tick(&mut coop, 14.0).is_empty() && !coop.unheard.contains_key(&late.0));
+        assert!(tick(&mut coop, 15.99).is_empty());
+        assert_eq!(tick(&mut coop, 16.0), [absent]);
+        assert!(sim.world.present(late) && !sim.world.present(absent));
+        assert!(host_hide_centre(&coop, Some(15.0), 16.0).is_none(), "a later place change also restarts the wait");
     }
 
     /// A fighter standing still is told as often as one on the move, so the guest does not
