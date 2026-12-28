@@ -435,6 +435,10 @@ impl Phase2dState {
             for v in self.vehicles.values().filter(|v| &v.owner == owner) {
                 if let Some(object) = &v.object {
                     self.saved_vehicles.push(v.capture(owner, object));
+                } else if !v.coop_proxy && (v.claimed_save && v.trunk_base.is_some() || !v.restored_trunk_items.is_empty()) {
+                    // No id: the mod's next one of this kind takes it back, as after a load. An
+                    // empty trunk of a car out of a save too, or its car would take another's.
+                    self.saved_vehicles.push(vehicle_snapshot(v, v.restored_trunk_items.clone()));
                 }
             }
         }

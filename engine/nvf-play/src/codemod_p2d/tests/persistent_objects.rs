@@ -59,6 +59,53 @@ fn trunk_round_trip_keeps_separate_item_groups() {
     assert_eq!(sim.world.inspect_inventory(id).unwrap().count(item), 3);
 }
 
+/// A car out of a save from before cars had ids of their own lost its trunk when its mod was
+/// switched off and on.
+#[test]
+fn a_car_without_an_id_keeps_its_trunk_when_its_mod_starts_again() {
+    let item = FormId(0x1234);
+    let own = owner("objects");
+    let (empty, full) = ([10.0; 3], [90.0; 3]);
+    for reason in [fnv_codemod::RetireReason::Unload, fnv_codemod::RetireReason::Reload] {
+        let play = crate::script_draw::tests::play_over(&[]);
+        let mut sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+        sim.forms.upsert_runtime_base(misc_item(item));
+        let b = Phase2dBridge::new();
+        define(&b, &own, true);
+        for (raw, pos) in [(1, empty), (2, full)] {
+            let t = spawn(&b, &own, raw);
+            b.test_set_vehicle_pose(t, pos, [0.0, 0.0, 0.0, 1.0]);
+        }
+        let old = b.build_save_section(&sim).unwrap();
+        b.restore_from_save(Some(old));
+        let at = |pos: [f32; 3]| b.lock().vehicles.iter().find(|(_, v)| v.last_state.pos == pos).map(|(&t, _)| t).unwrap();
+        define(&b, &own, true);
+        spawn(&b, &own, 3);
+        spawn(&b, &own, 4);
+        let id = ensure_vehicle_trunk(&b, &mut sim, at(full), Some(&own)).unwrap();
+        sim.world.add_item(id, item, 3).unwrap();
+        b.before_object_reload("objects", &sim.world);
+        b.lock().apply_scope(ScopeEvent::OwnerRetired {
+            owner: own.clone(),
+            reason,
+            targets: vec![],
+            released: vec![],
+        });
+        assert!(b.lock().vehicles.is_empty());
+        // A save made while the mod is off has it too.
+        let off = b.build_save_section(&sim).unwrap().vehicles;
+        assert_eq!(off.iter().map(|v| v.trunk_items.iter().map(|i| i.count).sum::<u32>()).sum::<u32>(), 3);
+        define(&b, &own, true);
+        spawn(&b, &own, 5);
+        spawn(&b, &own, 6);
+        for (pos, count) in [(empty, 0), (full, 3)] {
+            let id = ensure_vehicle_trunk(&b, &mut sim, at(pos), Some(&own)).unwrap();
+            assert_eq!(sim.world.inspect_inventory(id).unwrap().count(item), count);
+        }
+        assert!(b.lock().saved_vehicles.is_empty());
+    }
+}
+
 #[test]
 fn failed_model_returns_an_empty_anonymous_record() {
     let play = crate::script_draw::tests::play_over(&[]);

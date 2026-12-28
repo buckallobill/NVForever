@@ -3030,7 +3030,11 @@ impl Phase2dHost for Phase2dBridge {
     }
     fn before_object_reload(&self, mod_id: &str, world: &fnv_sim::world::World<'_>) {
         let mut st = self.lock();
-        for v in st.vehicles.values_mut().filter(|v| v.owner.mod_id.as_ref() == mod_id && v.object.is_some()) {
+        let host = !st.coop_guest_mode;
+        // One without an id of its own too: `retire_bindings` keeps its cargo.
+        for v in st.vehicles.values_mut().filter(|v| {
+            v.owner.mod_id.as_ref() == mod_id && (v.object.is_some() || host && !v.coop_proxy)
+        }) {
             if v.trunk_initialized && v.trunk_world == Some(world.instance_id()) {
                 if let Some(Ok(inv)) = v.trunk_id.map(|id| world.inspect_inventory(FormId(id))) {
                     v.restored_trunk_items = persistence::saved_stacks(inv);
