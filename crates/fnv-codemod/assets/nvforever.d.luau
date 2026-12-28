@@ -876,7 +876,7 @@ declare content: {
     define_armor: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_consumable: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_misc: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
-    define_perk: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
+    define_perk: (spec: { key: string, name: string, clone_from: FormId?, icon: string?, [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_faction: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_npc: (spec: { face_from: FormId?, [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_world_object: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),

@@ -2605,8 +2605,17 @@ fn install_content(lua: &Lua) -> Result<()> {
                 ranks: opt_u8(&t, "ranks")?.unwrap_or(1),
                 playable: opt_bool(&t, "playable")?.unwrap_or(true),
             };
+            let icon = opt_str(&t, "icon")?;
             match content::define_perk(&spec) {
-                Ok(res) => wrap_runtime_form(lua, res),
+                Ok(res) => {
+                    if let Some(icon) = icon {
+                        if let Err(e) = item_looks::set_item_icon(res.form_id, Some(&icon)) {
+                            let _ = mod_scope::release_handle(res.handle);
+                            return multi_err(lua, e);
+                        }
+                    }
+                    wrap_runtime_form(lua, res)
+                }
                 Err(e) => multi_err(lua, e),
             }
         })?,

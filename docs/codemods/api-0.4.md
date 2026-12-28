@@ -488,8 +488,9 @@ API 0.2 is fixed, and no earlier call hides the weapon an actor holds: `body-vis
 player's whole body, and `put-weapon-away` holsters.
 
 - `set-item-icon(item, icon)` gives an item this mod defined a picture for the
-  menus, an `assets/....png` or `.dds` of the mod; `none` takes it away. In Luau
-  it is the `icon` of `content.define_weapon`.
+  menus, an `assets/....png` or `.dds` of the mod; `none` takes it away. A perk this
+  mod defined shows it in the Pip-Boy and the level-up list. In Luau it is the `icon`
+  of `content.define_weapon` and `content.define_perk`.
 - `set-held-shown(actor, weapon, shown)` hides or shows the model of a weapon
   this mod defined while `actor` holds it, in the hand and on the hip. In Luau
   `content.set_held_shown(actor, weapon, shown)`. Use it while the mod draws the
