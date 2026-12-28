@@ -72,6 +72,38 @@ pub struct CodemodProjectileState {
     pub impacts_triggered: u32,
 }
 
+/// Same boundary as native leave_space_shots, including travel within one world.
+/// No time step is required. The next script pass can spawn at the destination.
+pub(crate) fn leave_space(
+    mut commands: Commands,
+    mut travel: MessageReader<nvf_play::Travel>,
+    mut swaps: MessageReader<nvf_play::seamless::PlaceSwap>,
+    bridge: Res<Phase2b1Bridge>,
+    mut state: ResMut<CodemodProjectileState>,
+) {
+    let changed = !travel.is_empty() || !swaps.is_empty();
+    if !changed {
+        return;
+    }
+    travel.clear();
+    swaps.clear();
+    drop(bridge.drain_projectile_impacts());
+    // The projectile queue contains only spawns and scope cleanup. All the
+    // live handles that cleanup could refer to are being retired here too.
+    for action in bridge.drain_projectiles() {
+        if let Phase2b1Action::Command(Phase2b1Command::SpawnProjectile { owner, token, .. }) = action {
+            bridge.report_finished_handle(owner, token);
+        }
+    }
+    for ((owner, token), shot) in std::mem::take(&mut state.projectiles) {
+        commands.entity(shot.entity).try_despawn();
+        bridge.report_finished_handle(owner, token);
+    }
+    for flash in state.flashes.drain(..) {
+        commands.entity(flash.entity).try_despawn();
+    }
+}
+
 fn orient_bevy_along_game_vel(vel: Vec3) -> Quat {
     let bevy_dir = nvf_play::space::to_bevy([vel.x, vel.y, vel.z]);
     if bevy_dir.length_squared() < 1e-6 {
@@ -764,6 +796,69 @@ mod tests {
             impact_radius: 64.0,
             impact_color: Rgba { r: 0.2, g: 0.9, b: 0.4, a: 1.0 },
         }
+    }
+
+    #[test]
+    fn travel_retires_all_projectiles_before_destination_scripts() {
+        use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
+        use fnv_codemod::phase2b1::Phase2b1Host;
+        let mut app = App::new();
+        app.init_resource::<Time>().init_resource::<Phase2b1Bridge>()
+            .init_resource::<CodemodProjectileState>()
+            .init_resource::<Assets<Mesh>>().init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<Image>>()
+            .add_message::<nvf_play::Travel>().add_message::<nvf_play::seamless::PlaceSwap>()
+            .add_systems(Update, (leave_space, drive_codemod_projectiles).chain());
+        let bridge = app.world().resource::<Phase2b1Bridge>().clone();
+        let first = OwnerScope::new(SessionEpoch(1), "alpha", InstanceGeneration(1), TierKind::Gameplay);
+        let second = OwnerScope::new(SessionEpoch(1), "beta", InstanceGeneration(1), TierKind::Gameplay);
+        let shoot = |owner: &OwnerScope, token| {
+            bridge.apply_action(Phase2b1Action::Command(Phase2b1Command::SpawnProjectile {
+                owner: owner.clone(), token, spec: spec(ProjectileVisual::Form(FORM_A)),
+            }));
+        };
+        let a = HandleToken::new(41).unwrap();
+        let b = HandleToken::new(42).unwrap();
+        let c = HandleToken::new(43).unwrap();
+        shoot(&first, a);
+        shoot(&second, b);
+        app.update();
+        let state = app.world().resource::<CodemodProjectileState>();
+        let old = state.projectiles[&(first.clone(), a)].entity;
+        let flash = app.world_mut().spawn_empty().id();
+        app.world_mut().resource_mut::<CodemodProjectileState>().flashes.push(ImpactFlash {
+            entity: flash, age: 0., lifetime: 1.,
+        });
+        shoot(&first, c);
+        bridge.push_projectile_impact(CodemodProjectileImpact {
+            shooter: None, direct_target: None, game_pos: [0.; 3], damage: 10., impact_radius: 100.,
+        });
+        app.world_mut().write_message(nvf_play::Travel {
+            world: None, interior: None, feet: [0.; 3], heading_deg: 0., pitch_deg: None,
+        });
+        app.update();
+        let state = app.world().resource::<CodemodProjectileState>();
+        assert!(state.projectiles.is_empty() && state.flashes.is_empty());
+        assert!(app.world().get_entity(old).is_err() && app.world().get_entity(flash).is_err());
+        assert!(bridge.drain_projectile_impacts().is_empty());
+        let finished = bridge.drain_finished_handles();
+        assert_eq!(finished.len(), 3);
+        for key in [(first.clone(), a), (second, b), (first.clone(), c)] {
+            assert!(finished.contains(&key));
+        }
+        shoot(&first, a);
+        app.update();
+        assert!(app.world().resource::<CodemodProjectileState>().projectiles.contains_key(&(first.clone(), a)));
+        assert!(bridge.drain_finished_handles().is_empty());
+        let from = nvf_play::Location { world: 1, interior: None };
+        app.world_mut().write_message(nvf_play::seamless::PlaceSwap {
+            from, to: nvf_play::Location { interior: Some(7), ..from },
+            door: 2, partner: 3, cell: 7, feet: [0.; 3], heading_deg: 0.,
+            mode: nvf_play::seamless::SwapMode::Cut,
+        });
+        app.update();
+        assert!(app.world().resource::<CodemodProjectileState>().projectiles.is_empty());
+        assert_eq!(bridge.drain_finished_handles(), vec![(first, a)]);
     }
 
     #[test]

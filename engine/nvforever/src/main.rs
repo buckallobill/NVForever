@@ -1713,6 +1713,16 @@ fn register_codemod_asset_consumers(app: &mut App) {
         codemod_vehicles::body_props::capture.after(bevy::transform::TransformSystems::Propagate)
             .after(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
     ).run_if(nvf_play::codemods::host_active));
+    // End the old scene before combat drains hits or scripts issue destination shots.
+    app.add_systems(
+        Update,
+        codemod_projectiles::leave_space
+            .after(nvf_play::PlaySet::Physics)
+            .after(nvf_play::seamless::swap::apply_swap)
+            .before(nvf_play::PlaySet::Activation)
+            .in_set(nvf_play::combat::ShotsLeaveSpace)
+            .run_if(nvf_play::codemods::host_active),
+    );
     app.add_systems(
         Update,
         codemod_vfx::drive_vfx
