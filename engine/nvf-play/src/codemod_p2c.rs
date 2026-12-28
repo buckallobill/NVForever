@@ -135,15 +135,27 @@ pub struct ActiveCodemodVoice {
     /// Normalized 0.0..=1.0 amplitude envelope sampled at ~30 Hz for jaw lip-sync fallback.
     pub envelope: Vec<f32>,
     mouth: crate::codemod_mouth::MouthTrack,
+    lip: Option<fnv_voice::Lip>,
     /// Tells this line's sound from the actor's other ones ([`CodemodVoiceSound`]).
     serial: u64,
 }
 
 impl ActiveCodemodVoice {
-    /// The mouth now: the line's letters shape it, as far as its sound is loud.
+    /// The mouth now: from the line's `.lip` file if present, otherwise its letters
+    /// shaped by how loud the sound is.
     pub fn mouth(&self) -> crate::codemod_mouth::Mouth {
         if self.elapsed >= self.duration {
             return Default::default();
+        }
+        if let Some(lip) = &self.lip {
+            return lip
+                .sample(f64::from(self.elapsed))
+                .map(|frame| {
+                    let mut mouth = [0.0; fnv_voice::lip::PHONEMES];
+                    mouth.copy_from_slice(&frame[..fnv_voice::lip::PHONEMES]);
+                    mouth
+                })
+                .unwrap_or_default();
         }
         let mut mouth = self.mouth.at(self.elapsed);
         if !self.envelope.is_empty() {
@@ -1020,6 +1032,18 @@ impl Phase2cBridge {
         duration: f32,
         envelope: Vec<f32>,
     ) -> u64 {
+        self.push_active_voice_with_lip(owner_mod_id, actor, text, duration, envelope, None)
+    }
+
+    fn push_active_voice_with_lip(
+        &self,
+        owner_mod_id: String,
+        actor: u32,
+        text: String,
+        duration: f32,
+        envelope: Vec<f32>,
+        lip: Option<fnv_voice::Lip>,
+    ) -> u64 {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let live_actor = st.bridge_to_world.get(&actor).copied().unwrap_or(actor);
         if !st.active_voices.contains_key(&live_actor) && st.active_voices.len() >= MAX_ACTIVE_VOICES {
@@ -1039,11 +1063,14 @@ impl Phase2cBridge {
             ActiveCodemodVoice {
                 owner_mod_id,
                 actor: live_actor,
-                mouth: if envelope.is_empty() {
+                mouth: if lip.is_some() {
+                    crate::codemod_mouth::MouthTrack::default()
+                } else if envelope.is_empty() {
                     crate::codemod_mouth::MouthTrack::silent(&text, duration)
                 } else {
                     crate::codemod_mouth::MouthTrack::voiced(&text, duration.max(0.25), &envelope)
                 },
+                lip,
                 serial,
                 text,
                 elapsed: 0.0,
@@ -2226,6 +2253,7 @@ pub(crate) fn sync_phase2c_world(
     for req in voices {
         let mut envelope = Vec::new();
         let mut sound = None;
+        let mut lip = None;
         if let (Some(ref asset_path), Some(ref b2a)) = (&req.audio_asset, &bridge2a) {
             if let Ok(bytes) = b2a.read_mod_asset(
                 &req.owner_mod_id,
@@ -2246,8 +2274,16 @@ pub(crate) fn sync_phase2c_world(
                     }
                 }
             }
+            lip = load_voice_lip(b2a, &req.owner_mod_id, asset_path);
         }
-        let serial = bridge.push_active_voice(req.owner_mod_id, req.actor, req.text, req.duration_secs, envelope);
+        let serial = bridge.push_active_voice_with_lip(
+            req.owner_mod_id,
+            req.actor,
+            req.text,
+            req.duration_secs,
+            envelope,
+            lip,
+        );
         if let Some(handle) = sound {
             commands.spawn((
                 bevy::audio::AudioPlayer(handle),
@@ -2258,6 +2294,44 @@ pub(crate) fn sync_phase2c_world(
                 crate::audio_out::SoundCategory::Voice,
                 CodemodVoiceSound(serial),
             ));
+        }
+    }
+}
+
+const MAX_VOICE_LIP_BYTES: usize = 2 << 20;
+const MAX_VOICE_LIP_UNPACKED: u32 = 4 << 20;
+
+/// Read an optional companion `.lip` file beside a mod's `.ogg`/`.wav` voice asset.
+fn load_voice_lip(
+    bridge2a: &crate::codemod_p2a::Phase2aBridge,
+    owner_mod_id: &str,
+    audio_asset: &str,
+) -> Option<fnv_voice::Lip> {
+    let lower = audio_asset.to_ascii_lowercase();
+    if !lower.ends_with(".ogg") && !lower.ends_with(".wav") {
+        return None;
+    }
+    let lip_path = fnv_voice::lip::lip_path(audio_asset);
+    let bytes = match bridge2a.read_mod_asset(owner_mod_id, &lip_path, &[".lip"], MAX_VOICE_LIP_BYTES) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            if e.starts_with("could not read ") {
+                warn!("codemod[{owner_mod_id}]: ignoring lip file {lip_path:?}: {e}");
+            }
+            return None;
+        }
+    };
+    if bytes.len() < fnv_voice::lip::HEADER_BYTES
+        || u32::from_le_bytes(bytes[4..8].try_into().unwrap()) > MAX_VOICE_LIP_UNPACKED
+    {
+        warn!("codemod[{owner_mod_id}]: ignoring invalid or oversized lip file {lip_path:?}");
+        return None;
+    }
+    match fnv_voice::Lip::parse(&bytes) {
+        Ok(lip) => Some(lip),
+        Err(e) => {
+            warn!("codemod[{owner_mod_id}]: ignoring invalid lip file {lip_path:?}: {e}");
+            None
         }
     }
 }
@@ -2629,44 +2703,44 @@ fn codemod_dialogue_input(
     }
 
     // 3. Handle Escape / Tab / Pad East to close, Up/Down to navigate, Enter/Space/E/Pad South or click to pick.
-    if keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::Tab) || pad_east {
-        bridge.set_active_dialogue(None);
-        menu.view = None;
-        return;
-    }
-    let count = active.choices.len();
-    if count > 0 {
-        if keys.just_pressed(KeyCode::ArrowUp) || keys.just_pressed(KeyCode::KeyW) || pad_up {
-            active.selected = active.selected.saturating_sub(1);
-        }
-        if keys.just_pressed(KeyCode::ArrowDown) || keys.just_pressed(KeyCode::KeyS) || pad_down {
-            active.selected = (active.selected + 1).min(count - 1);
-        }
-    }
     let mut picked: Option<usize> = None;
-    for (ptr, btn) in &clicks {
-        if *ptr == crate::ui_pointer::PointerState::Pressed && btn.0 < count {
-            picked = Some(btn.0);
-        }
-    }
-    if picked.is_none()
-        && count > 0
-        && (keys.just_pressed(KeyCode::Enter)
-            || keys.just_pressed(KeyCode::NumpadEnter)
-            || keys.just_pressed(KeyCode::Space)
-            || keys.just_pressed(KeyCode::KeyE)
-            || pad_south)
-    {
-        picked = Some(active.selected);
-    }
-
-    if let Some(idx) = picked {
-        let choice = active.choices[idx].clone();
-        if choice.goodbye {
+    if keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::Tab) || pad_east {
+        if let Some(idx) = active.choices.iter().position(|c| c.goodbye) {
+            picked = Some(idx);
+        } else {
             bridge.set_active_dialogue(None);
             menu.view = None;
             return;
         }
+    } else {
+        let count = active.choices.len();
+        if count > 0 {
+            if keys.just_pressed(KeyCode::ArrowUp) || keys.just_pressed(KeyCode::KeyW) || pad_up {
+                active.selected = active.selected.saturating_sub(1);
+            }
+            if keys.just_pressed(KeyCode::ArrowDown) || keys.just_pressed(KeyCode::KeyS) || pad_down {
+                active.selected = (active.selected + 1).min(count - 1);
+            }
+        }
+        for (ptr, btn) in &clicks {
+            if *ptr == crate::ui_pointer::PointerState::Pressed && btn.0 < count {
+                picked = Some(btn.0);
+            }
+        }
+        if picked.is_none()
+            && count > 0
+            && (keys.just_pressed(KeyCode::Enter)
+                || keys.just_pressed(KeyCode::NumpadEnter)
+                || keys.just_pressed(KeyCode::Space)
+                || keys.just_pressed(KeyCode::KeyE)
+                || pad_south)
+        {
+            picked = Some(active.selected);
+        }
+    }
+
+    if let Some(idx) = picked {
+        let choice = active.choices[idx].clone();
         let event = fnv_codemod::phase2c::DialogueChoiceEvent {
             npc: active.npc,
             node_id: active.node_id.clone(),
@@ -2677,7 +2751,8 @@ fn codemod_dialogue_input(
             crate::codemods::run_dialogue_choice(rt, &mut sim, &active.owner_mod_id, &event)
         });
         if let Some(resp) = resp {
-            if !resp.text.is_empty() && resp.duration_secs > 0.0 {
+            let has_line = !resp.text.is_empty() && resp.duration_secs > 0.0;
+            if has_line {
                 let mut st = bridge.state.lock().unwrap_or_else(PoisonError::into_inner);
                 push_pending_voice_bounded(
                     &mut st.pending_voice,
@@ -2689,6 +2764,20 @@ fn codemod_dialogue_input(
                         duration_secs: resp.duration_secs,
                     },
                 );
+            }
+            if choice.goodbye {
+                if has_line {
+                    active.line_text = Some(resp.text);
+                    active.line_remaining = resp.duration_secs;
+                    active.choices.clear();
+                    active.selected = 0;
+                    active.close_after_line = true;
+                    bridge.set_active_dialogue(Some(active));
+                } else {
+                    bridge.set_active_dialogue(None);
+                    menu.view = None;
+                }
+                return;
             }
             if resp.close && resp.duration_secs <= 0.0 {
                 bridge.set_active_dialogue(None);
@@ -4182,5 +4271,193 @@ function-prefix = "AiOwn_"
             assert_eq!(actor_value(&mut rt.game, npc, AGGRESSION).unwrap(), 1.0);
             assert_eq!(actor_value(&mut rt.game, npc, CONFIDENCE).unwrap(), 2.0);
         });
+    }
+
+    fn build_dialogue_luau_world(dir: &std::path::Path, mod_id: &str, script: &str) -> (World, Phase2cBridge) {
+        let home = fnv_install::EngineHome::new(dir);
+        let mod_dir = home.root.join("codemods").join(mod_id);
+        std::fs::create_dir_all(&mod_dir).unwrap();
+        std::fs::write(mod_dir.join("main.luau"), script).unwrap();
+        std::fs::write(
+            mod_dir.join("codemod.toml"),
+            format!(
+                r#"id = "{mod_id}"
+name = "Dialogue test"
+version = "0.2.0"
+api = "0.2"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Exercise goodbye dialogue replies."
+permissions = ["dialogue.write"]
+function-prefix = "DlgTest_"
+"#
+            ),
+        )
+        .unwrap();
+        let bridge = Phase2cBridge::default();
+        let mut launch = crate::codemods::Launch::discover(
+            Some(&home),
+            Arc::new(fnv_vfs::Vfs::open(&home.root, &[]).unwrap()),
+            &[],
+            None,
+        )
+        .unwrap();
+        launch.set_phase2c_bridge(bridge.clone());
+        launch.set_enabled(mod_id, Some("dialogue.write")).unwrap();
+        let mut world = build_actor_play_world(dir, &bridge);
+        world.insert_resource(launch);
+        world.init_resource::<ButtonInput<KeyCode>>();
+        world.init_resource::<crate::dialogue_menu::DialogueMenu>();
+        assert!(crate::codemods::sync_live_session(&mut world));
+        (world, bridge)
+    }
+
+    fn open_test_dialogue(bridge: &Phase2cBridge, mod_id: &str, goodbye: bool) {
+        let choices = if goodbye {
+            vec![EvaluatedDialogueChoice {
+                id: "bye".into(),
+                label: "Goodbye.".into(),
+                check_passed: true,
+                has_check: false,
+                goodbye: true,
+            }]
+        } else {
+            vec![EvaluatedDialogueChoice {
+                id: "ask".into(),
+                label: "Ask.".into(),
+                check_passed: true,
+                has_check: false,
+                goodbye: false,
+            }]
+        };
+        bridge.set_active_dialogue(Some(ActiveCodemodDialogue {
+            owner_mod_id: mod_id.into(),
+            root_token: None,
+            npc: SYNC_NPC_REF,
+            speaker_name: "Scout".into(),
+            node_id: "root".into(),
+            line_text: None,
+            line_remaining: 0.0,
+            choices,
+            selected: 0,
+            close_after_line: false,
+        }));
+    }
+
+    #[test]
+    fn goodbye_choice_and_tab_can_speak_a_reply_before_closing() {
+        use bevy::ecs::system::RunSystemOnce;
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"
+local calls = 0
+function on_dialogue_choice(ev)
+    calls = calls + 1
+    if ev.choice_id == "bye" then
+        assert(calls <= 2, "goodbye ran twice for one exit")
+        return { text = "Safe travels.", duration_secs = 0.4, choices = { { id = "no", text = "No" } } }
+    end
+end
+"#;
+        let (mut world, bridge) = build_dialogue_luau_world(dir.path(), "bye-reply", script);
+
+        // Enter on a goodbye choice speaks the reply with no choices, then closes when it ends.
+        open_test_dialogue(&bridge, "bye-reply", true);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        world.run_system_once(codemod_dialogue_input).unwrap();
+        let active = bridge.active_dialogue().expect("goodbye reply stays open");
+        assert_eq!(active.line_text.as_deref(), Some("Safe travels."));
+        assert!(active.choices.is_empty() && active.close_after_line);
+        assert_eq!(bridge.drain_pending_voice().len(), 1);
+        world.insert_resource(ButtonInput::<KeyCode>::default());
+        world.resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(0.25));
+        world.run_system_once(codemod_dialogue_input).unwrap();
+        assert!(bridge.active_dialogue().is_some());
+        world.resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(0.25));
+        world.run_system_once(codemod_dialogue_input).unwrap();
+        assert!(bridge.active_dialogue().is_none());
+
+        // Tab with a goodbye choice speaks the reply and can be skipped without firing twice.
+        open_test_dialogue(&bridge, "bye-reply", true);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Tab);
+        world.run_system_once(codemod_dialogue_input).unwrap();
+        assert!(bridge.active_dialogue().is_some());
+        assert_eq!(bridge.drain_pending_voice().len(), 1);
+        world.insert_resource(ButtonInput::<KeyCode>::default());
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Tab);
+        world.run_system_once(codemod_dialogue_input).unwrap();
+        assert!(bridge.active_dialogue().is_none());
+
+        // Tab with no goodbye choice closes at once without calling the mod.
+        open_test_dialogue(&bridge, "bye-reply", false);
+        world.insert_resource(ButtonInput::<KeyCode>::default());
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Tab);
+        world.run_system_once(codemod_dialogue_input).unwrap();
+        assert!(bridge.active_dialogue().is_none());
+        assert!(bridge.drain_pending_voice().is_empty());
+
+        // A goodbye choice with no reply closes at once.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut world2, bridge2) = build_dialogue_luau_world(dir2.path(), "bye-silent", "function on_dialogue_choice(_) return nil end\n");
+        open_test_dialogue(&bridge2, "bye-silent", true);
+        world2.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        world2.run_system_once(codemod_dialogue_input).unwrap();
+        assert!(bridge2.active_dialogue().is_none());
+        assert!(bridge2.drain_pending_voice().is_empty());
+    }
+
+    #[test]
+    fn voice_line_uses_companion_lip_file_and_falls_back_when_broken() {
+        use bevy::ecs::system::RunSystemOnce;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("assets")).unwrap();
+        let mut frame = [0.0f32; fnv_voice::lip::CHANNELS];
+        frame[2] = 0.75;
+        frame[fnv_voice::lip::PHONEMES] = 1.0;
+        let lip = fnv_voice::Lip { version: 1, flag: 1, start_frame: 0, frames: vec![frame; 16] };
+        std::fs::write(dir.path().join("assets/hi.lip"), lip.to_bytes()).unwrap();
+        std::fs::write(dir.path().join("assets/bad.lip"), b"not a lip").unwrap();
+
+        let bridge = Phase2cBridge::default();
+        let bridge2a = crate::codemod_p2a::Phase2aBridge::default();
+        bridge2a.register_package_root("mod-a", dir.path().to_path_buf());
+        let mut world = build_actor_play_world(dir.path(), &bridge);
+        world.insert_resource(bridge2a);
+        let owner = test_owner("mod-a", 1);
+
+        // Companion `.lip` drives the 16 mouth channels and drops to zero after its end.
+        bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::SayLine {
+            owner: owner.clone(),
+            actor: SYNC_NPC_REF,
+            text: "aaaa".into(),
+            audio_asset: Some("assets/hi.ogg".into()),
+            duration_secs: 2.0,
+        })]);
+        world.run_system_once(sync_phase2c_world).unwrap();
+        let m = bridge.mouth(SYNC_NPC_REF).unwrap();
+        assert!((m[2] - 0.75).abs() < 1e-4 && (m.iter().sum::<f32>() - 0.75).abs() < 1e-4);
+        bridge.tick_voices(0.6);
+        assert_eq!(bridge.mouth(SYNC_NPC_REF), Some([0.0; fnv_voice::lip::PHONEMES]));
+
+        // Loudness gate does not suppress a `.lip` file.
+        bridge.push_active_voice_with_lip("mod-a".into(), SYNC_NPC_REF, "aaaa".into(), 2.0, vec![0.0; 30], Some(lip));
+        assert!((bridge.mouth(SYNC_NPC_REF).unwrap()[2] - 0.75).abs() < 1e-4);
+
+        // Broken `.lip` falls back to the letter guess.
+        bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::SayLine {
+            owner,
+            actor: SYNC_NPC_REF,
+            text: "Hey. What's up?".into(),
+            audio_asset: Some("assets/bad.ogg".into()),
+            duration_secs: 2.0,
+        })]);
+        world.run_system_once(sync_phase2c_world).unwrap();
+        let mut seen = false;
+        for _ in 0..30 {
+            bridge.tick_voices(0.02);
+            seen |= bridge.mouth(SYNC_NPC_REF).is_some_and(|m| m.iter().sum::<f32>() > 0.1);
+        }
+        assert!(seen);
     }
 }

@@ -1013,3 +1013,15 @@ end
 - Owned by the calling mod: cleared on disable, unload, reload, fault, or save
   load. When multiple mods set an hour, the last writer wins; when it clears,
   the previous active request applies.
+
+## Goodbye replies and `.lip` files on mod dialogue
+
+- **Goodbye replies:** picking a `goodbye = true` choice, or pressing `Tab`, `Escape`, or
+  pad `B` while the choices include one, now calls `on_dialogue_choice` with that choice's
+  `id`. If the reply has non-empty `text` and `duration_secs > 0`, the NPC says it with no
+  choices (skippable as usual) and closes when it ends; otherwise, or when no choice is a
+  goodbye, the conversation closes at once.
+- **Voice `.lip` files:** when a line's `audio_asset` is a package `.ogg` or `.wav` and a
+  matching `.lip` sits beside it (at most 2 MiB on disk, 4 MiB unpacked), the actor's mouth
+  follows its 16 phoneme channels at the line's elapsed time. Missing or invalid `.lip`
+  files fall back to the text/envelope mouth animation.
