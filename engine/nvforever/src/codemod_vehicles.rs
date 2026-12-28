@@ -615,6 +615,36 @@ impl CodemodVehiclesRenderState {
     }
 }
 
+// Only refine contacts that already stopped on the body. Never fill an open window.
+fn vehicle_glass(cache: &CodemodAssetCache, meshes: &Assets<Mesh>, owner: &str, asset: &str,
+                 rotation: Quat, scale: f32) -> Vec<[Vec3; 3]> {
+    let key = AssetCacheKey {
+        mod_id: owner.to_owned(), asset_path: asset.to_owned(), legacy_profile: cache.limits.legacy_gltf_import,
+    };
+    let Some(entry) = cache.entries.get(&key) else { return Vec::new() };
+    let mut stack: Vec<_> = entry.roots.iter().collect();
+    let mut glass = Vec::new();
+    while let Some(node) = stack.pop() {
+        stack.extend(&node.children);
+        for prim in &node.primitives {
+            let Some(name) = &prim.material_name else { continue };
+            if !name.eq_ignore_ascii_case("window_glass") && !crate::codemod_gltf::is_dynamic_lens_material(Some(name)) {
+                continue;
+            }
+            let Some(mesh) = meshes.get(&prim.mesh) else { continue };
+            let Some(at) = mesh.attribute(Mesh::ATTRIBUTE_POSITION).and_then(|a| a.as_float3()) else { continue };
+            for tri in crate::surface_draw::rest::triangles(mesh, at.len()) {
+                if glass.len() == 4096 { return glass; }
+                glass.push(tri.map(|i| {
+                    let p = rotation * prim.rest.transform_point3(Vec3::from_array(at[i])) * scale;
+                    Vec3::from_array(nvf_play::space::to_game(p))
+                }));
+            }
+        }
+    }
+    glass
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn drive_vehicles(
     time: Res<Time>,
@@ -775,6 +805,9 @@ pub fn drive_vehicles(
             };
             commands.entity(root).insert(crate::shadow_rate::ShadowMotion::default());
             let (model_rot, model_scale) = model_convention(&parts, &item.model);
+            bridge2d.set_vehicle_glass(item.token, asset_cache.as_deref().map_or_else(Vec::new, |cache| {
+                vehicle_glass(cache, &meshes, &item.mod_id, &item.asset, model_rot, model_scale)
+            }));
             crate::vehicle_passengers::motion::install(&mut commands, root, &parts);
             commands.entity(root).insert((crate::vehicle_paint::AwaitingPaint::default(), crate::vehicle_paint::VehicleOwnerMod(item.mod_id.clone())));
             if model_rot != Quat::IDENTITY || (model_scale - 1.0).abs() > 1e-3 {

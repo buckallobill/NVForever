@@ -237,6 +237,8 @@ struct LiveVehicle {
     trunk_world: Option<u64>,
     vehicle_key: String,
     spec: VehicleSpec,
+    // Rest triangles of glass only, in vehicle axes. Never collision geometry.
+    glass: Arc<[[Vec3; 3]]>,
     spawned_in_phys: bool,
     /// Made from a car in the save, which holds its place, paint and tuning.
     claimed_save: bool,
@@ -478,6 +480,7 @@ impl LiveVehicle {
             trunk_world: None,
             vehicle_key,
             spec,
+            glass: Arc::default(),
             spawned_in_phys: false,
             claimed_save: false,
             trunk_initialized: false,
@@ -1481,6 +1484,23 @@ pub struct Phase2dBridge {
     inner: Arc<BridgeState>,
 }
 
+// A contact can be on the simple box just in front of (or behind) a lens.
+fn strikes_glass(p: Vec3, n: Vec3, [a, b, c]: [Vec3; 3]) -> bool {
+    let face = (b - a).cross(c - a);
+    let den = n.dot(face);
+    if den.abs() <= 1e-5 { return false; }
+    let distance = (a - p).dot(face) / den;
+    if distance.abs() > 14.0 { return false; }
+    let q = p + distance * n;
+    [(a, b), (b, c), (c, a)].iter().all(|&(u, v)| (v - u).cross(q - u).dot(face) >= 0.0)
+}
+
+fn tyre_band(p: Vec3, centre: Vec3, radius: f32) -> bool {
+    let d = p - centre;
+    let r = d.y.hypot(d.z);
+    d.x.abs() <= radius && (0.55 * radius..=radius).contains(&r)
+}
+
 #[derive(Default)]
 struct BridgeState {
     state: Mutex<Phase2dState>,
@@ -1494,7 +1514,8 @@ impl Phase2dBridge {
             | (u8::from(!st.coop_guest_mode && st.rig_collision.active()) << 1)
             | (u8::from(st.attachments.smoothing()) << 2)
             | (u8::from(st.surfaces.active()) << 3)
-            | (u8::from(st.local_rig_collision.active()) << 4);
+            | (u8::from(st.local_rig_collision.active()) << 4)
+            | (u8::from(!st.hit_materials.is_empty()) << 5);
         if self.inner.active.load(std::sync::atomic::Ordering::Relaxed) != flags {
             self.inner.active.store(flags, std::sync::atomic::Ordering::Release);
         }
@@ -2384,6 +2405,46 @@ impl Phase2dBridge {
         Some((st.vehicles.get(&tok)?.owner.mod_id.to_string(), tok.get()))
     }
 
+    pub(crate) fn vehicle_materials_active(&self) -> bool {
+        self.inner.active.load(std::sync::atomic::Ordering::Acquire) & 32 != 0
+    }
+
+    pub fn set_vehicle_glass(&self, token: HandleToken, triangles: Vec<[Vec3; 3]>) {
+        if let Some(v) = self.lock().vehicles.get_mut(&token) {
+            v.glass = triangles.into();
+        }
+    }
+
+    /// The same answer for the physical body, a shot box and the query-only target.
+    pub(crate) fn shot_material(&self, token: HandleToken, point: [f32; 3], normal: [f32; 3]) -> Option<u32> {
+        let st = self.lock();
+        let v = st.vehicles.get(&token)?;
+        let base = st.hit_material(v)?;
+        if Some(base) != fnv_combat::fx::body_material("metal") { return Some(base); }
+        let state = &v.last_state;
+        let raw = Quat::from_array(state.rot);
+        let inv = if raw.length_squared() > 1e-8 { raw.normalize().conjugate() } else { Quat::IDENTITY };
+        let p = inv * (Vec3::from_array(point) - Vec3::from_array(state.pos));
+        let n = inv * Vec3::from_array(normal).normalize_or_zero();
+        if v.spec.drive_kind == DriveKind::Wheeled && v.spec.wheels.iter().enumerate().any(|(i, w)| {
+            let mut centre = Vec3::from_array(w.mount);
+            // Compression is measured up from full extension, even on proxies.
+            let compression = state.wheels.get(i).map_or(0., |c| c.travel.clamp(0., w.travel));
+            centre.z += compression - w.travel;
+            tyre_band(p, centre, w.radius)
+        }) {
+            // No rubber IPDS slot. Use the muted, non-sparking soft impact.
+            return fnv_combat::fx::body_material("cloth");
+        }
+        if v.glass.is_empty() { return Some(base); }
+        let glass = Arc::clone(&v.glass);
+        drop(st);
+        if glass.iter().any(|&tri| strikes_glass(p, n, tri)) {
+            return fnv_combat::fx::body_material("glass");
+        }
+        Some(base)
+    }
+
     /// Return `(vehicle_name, mass_kg, driver_actor_id)` for a live `PhysWorld` vehicle.
     pub(crate) fn vehicle_hit_info(&self, phys_id: u32) -> Option<(String, f32, Option<u32>)> {
         let st = self.lock();
@@ -2775,7 +2836,6 @@ impl Phase2dBridge {
         st.attachments.reset();
         st.rig_collision = Default::default();
         st.local_rig_collision = Default::default();
-        self.publish_activity(&st);
         let active_joints: Vec<HandleToken> = st.joints.keys().copied().collect();
         for jtok in active_joints {
             st.retire_joint(jtok, None);
@@ -2797,6 +2857,7 @@ impl Phase2dBridge {
         st.ride = None;
         st.defs.clear();
         st.hit_materials.clear();
+        self.publish_activity(&st);
         st.shot_boxes.clear();
         st.hit_dismember.clear();
         st.def_owners.clear();
@@ -3158,14 +3219,15 @@ impl Phase2dHost for Phase2dBridge {
                 Phase2dAction::Command { owner, command } => {
                     st.apply_command(owner.clone(), command.clone());
                     if matches!(command, Phase2dCommand::AttachActor { .. }
-                        | Phase2dCommand::RigColliders { .. } | Phase2dCommand::Surface { .. })
+                        | Phase2dCommand::RigColliders { .. } | Phase2dCommand::Surface { .. }
+                        | Phase2dCommand::SetHitMaterial { .. })
                     {
                         self.publish_activity(&st);
                     }
                 }
                 Phase2dAction::Scope(ev) => {
                     st.apply_scope(ev.clone());
-                    if self.colliders_active() || self.local_colliders_active() || self.surfaces_active() {
+                    if self.colliders_active() || self.local_colliders_active() || self.surfaces_active() || self.vehicle_materials_active() {
                         self.publish_activity(&st);
                     }
                 }
@@ -5735,6 +5797,38 @@ mod tests {
 
         set(&host, vec![]);
         assert_eq!(has(&host), [None]);
+    }
+
+    #[test]
+    fn vehicle_shot_material_respects_glass_tread_and_body() {
+        let bridge = Phase2dBridge::new();
+        let own = owner("sample");
+        bridge.apply_actions(&[Phase2dAction::Command {
+            owner: own.clone(),
+            command: Phase2dCommand::DefineVehicle { spec: suspension_spec() },
+        }]);
+        let token = spawn(&bridge, &own, 1);
+        let at = |y| bridge.shot_material(token, [100.0, y, 155.0], Vec3::Y.to_array());
+        bridge.set_vehicle_glass(token, vec![[
+            Vec3::new(-6., 20., 100.), Vec3::new(6., 20., 100.), Vec3::new(0., 20., 110.),
+        ]]);
+        assert_eq!(at(222.), None);
+        assert!(!bridge.vehicle_materials_active());
+        bridge.apply_actions(&[Phase2dAction::Command {
+            owner: own,
+            command: Phase2dCommand::SetHitMaterial { vehicle_key: "buggy".into(), material: Some("metal") },
+        }]);
+        assert!(bridge.vehicle_materials_active());
+        // Mount z = -10, full extension 24, origin z = 50. The hub is at 16.
+        let tread = |z| bridge.shot_material(token, [120., 230., z], Vec3::X.to_array());
+        assert_eq!(tread(16.), fnv_combat::fx::body_material("metal"));
+        assert_eq!(tread(34.), fnv_combat::fx::body_material("cloth"));
+        assert_eq!(tread(90.), fnv_combat::fx::body_material("metal"));
+        assert_eq!(at(222.), fnv_combat::fx::body_material("glass"));
+        assert_eq!(at(250.), fnv_combat::fx::body_material("metal"));
+        assert!(tyre_band(Vec3::new(6., 18., 0.), Vec3::ZERO, 22.));
+        assert!(!tyre_band(Vec3::ZERO, Vec3::ZERO, 22.)); // hub
+        assert!(!tyre_band(Vec3::Z * 24., Vec3::ZERO, 22.)); // arch
     }
 
     #[test]

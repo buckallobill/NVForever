@@ -598,6 +598,9 @@ The names are the game's impact materials: `stone`, `dirt`, `grass`, `glass`, `m
 `wood`, `organic`, `cloth`, `water`, `hollow_metal`, `organic_bug` and `organic_glow`.
 Any other gives `nil` and an error that lists them. `nil` takes the material away.
 
+- A vehicle of `metal` is struck as glass on its `window_glass`, `headlight_glass` and
+  `taillight_glass` parts, and as `cloth` (soft, no sparks) on its tyres. Every other
+  material holds for the whole vehicle.
 - With a material the game leaves no decal of its own on the body: that would hang in
   the air once the body moves. Draw your own marks with the `surface` calls.
 - A rig has one material. Weapon fire meets the box round the whole rig, not the shapes

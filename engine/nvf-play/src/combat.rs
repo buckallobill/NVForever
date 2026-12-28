@@ -8611,7 +8611,7 @@ fn fly(
     mut hud: Option<ResMut<HudMessage>>,
     mut messages: MessageWriter<ActorHit>,
     mut pushes: MessageWriter<ActorPush>,
-    (parts, player): (Res<ActorParts>, Option<Res<Player>>),
+    (parts, player, vehicles): (Res<ActorParts>, Option<Res<Player>>, Option<Res<crate::codemod_p2d::Phase2dBridge>>),
     mut visuals: ResMut<ShotVisuals>,
     anim: Res<WeaponAnim>,
     sfx: Option<Res<Sfx>>,
@@ -9527,7 +9527,14 @@ fn fly(
         c.pending = keep;
         d
     };
+    let vehicles = vehicles.as_deref().filter(|v| v.vehicle_materials_active());
     for mut p in due {
+        // Resolve once, before the projectile event, IPDS, audio and guest FX relay.
+        if let (None, Some(id), Some(bridge), Some(cars)) = (p.actor, p.object, c.phase4b.as_ref(), vehicles) {
+            if let Some(token) = bridge.vehicle_token_for_hit(id as u32) {
+                p.material = cars.shot_material(token, p.point, p.normal).or(p.material);
+            }
+        }
         // What scripts set on the shot (`fnv_extender::nvse_proj`): its base damage and its
         // source, who the hit counts as [observed: proj1, set values held to the hit].
         let struck = match (p.actor, p.object) {
