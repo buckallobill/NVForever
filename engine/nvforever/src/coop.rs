@@ -5204,7 +5204,7 @@ fn follow_npcs(
     }
     // Knockdowns: lying here while the host's lies, getting up when the host's does
     // ([`follow_knockdowns`]).
-    for (id, down) in follow_knockdowns(g, &coop.npcs) {
+    for (id, down) in follow_knockdowns(g, sim.as_deref().map(|s| &s.world), &coop.npcs) {
         if down {
             info!("co-op: {} is knocked down in the host's world: down here too", g.data.name(id));
         } else {
@@ -5222,6 +5222,19 @@ fn in_world<'a, R>(g: &mut fnv_game::Game<'a>, world: &mut fnv_sim::World<'a>, f
     r
 }
 
+/// Whether `id` here is the host's actor of `state`. A placed one is the same in every
+/// game; the number of a created one can still be a shot's, an item's or another actor's
+/// of this game while the host's is not made here ([`ensure_host_actor`]).
+fn matches_host_actor(world: Option<&fnv_sim::World>, id: FormId, state: &NpcState) -> bool {
+    !id.is_dynamic() || world.is_some_and(|w| {
+        w.peek(id).is_some_and(|s| {
+            !s.deleted() && !s.shot && s.base.0 == state.base
+                && !fnv_extender::nvse_data::is_clone_alias(s.base)
+                && fnv_game::ai::is_actor_base(w.forms, s.base)
+        })
+    })
+}
+
 /// A guest's deaths of the host's NPCs (`npcs`) follow the host's: each one dead in the
 /// host's newest state and not yet dead here dies here too, with its death item rolled
 /// into the real `world` (when given) instead of `g`'s stand-in. Returns those that died.
@@ -5229,7 +5242,7 @@ fn follow_deaths<'a>(g: &mut fnv_game::Game<'a>, mut world: Option<&mut fnv_sim:
     let mut died = Vec::new();
     for (&r, t) in npcs {
         let Some(&(_, s)) = t.samples.back() else { continue };
-        if !s.has(npc_flag::DEAD) || g.is_dead(FormId(r)) {
+        if !s.has(npc_flag::DEAD) || !matches_host_actor(world.as_deref(), FormId(r), &s) || g.is_dead(FormId(r)) {
             continue;
         }
         // Dead here too, with its body's death item (an animal's parts and hides): without
@@ -5258,12 +5271,12 @@ fn follow_deaths<'a>(g: &mut fnv_game::Game<'a>, mut world: Option<&mut fnv_sim:
 /// ground [observed: report R-QDRWBUFL, #6094]. A guest knocks down no NPC of the host's
 /// itself (its hits go to the host, `CombatStats::relay`), so whatever lies here and is up
 /// on the host gets up, however it came to lie [design].
-fn follow_knockdowns(g: &mut fnv_game::Game, npcs: &HashMap<u32, NpcTrack>) -> Vec<(FormId, bool)> {
+fn follow_knockdowns(g: &mut fnv_game::Game, world: Option<&fnv_sim::World>, npcs: &HashMap<u32, NpcTrack>) -> Vec<(FormId, bool)> {
     let mut changed = Vec::new();
     for (&r, t) in npcs {
         let Some(&(_, s)) = t.samples.back() else { continue };
         let id = FormId(r);
-        if g.is_dead(id) || s.has(npc_flag::DEAD) {
+        if !matches_host_actor(world, id, &s) || g.is_dead(id) || s.has(npc_flag::DEAD) {
             continue;
         }
         let lying = g.knockout(id).is_some_and(|k| k.lying());
@@ -8094,34 +8107,34 @@ mod tests {
         t.heard(0.0, ede_state(at, 0));
         npcs.insert(EDE, t);
         // Hovering, up on the host: nothing to do here.
-        assert!(follow_knockdowns(&mut g, &npcs).is_empty());
+        assert!(follow_knockdowns(&mut g, None, &npcs).is_empty());
         assert!(!lying(&g, EDE));
         // The host's ED-E goes down from the guest's hit: down here, held down.
         npcs.get_mut(&EDE).unwrap().heard(0.1, ede_state(at, npc_flag::KNOCKED));
-        assert_eq!(follow_knockdowns(&mut g, &npcs), vec![(FormId(EDE), true)]);
+        assert_eq!(follow_knockdowns(&mut g, None, &npcs), vec![(FormId(EDE), true)]);
         assert!(lying(&g, EDE) && g.extra.get(&FormId(EDE)).is_some_and(|e| e.unconscious), "down and held down here");
         // Still down on the host: no change, and this game's own clock does not get it up.
         let flags = lingering_flags(false, true, false);
         npcs.get_mut(&EDE).unwrap().heard(0.2, ede_state(at, flags));
         assert_eq!(lingering_flags(true, true, false), npc_flag::DEAD);
-        assert!(follow_knockdowns(&mut g, &npcs).is_empty());
+        assert!(follow_knockdowns(&mut g, None, &npcs).is_empty());
         g.time += 60.0;
         let _ = g.tick_knockouts(1.0);
         assert!(lying(&g, EDE), "held down while the host's lies");
         // The host's states pause (ED-E forgotten here), and come back with it up.
         npcs.clear();
-        assert!(follow_knockdowns(&mut g, &npcs).is_empty());
+        assert!(follow_knockdowns(&mut g, None, &npcs).is_empty());
         let mut t = NpcTrack::default();
         t.heard(5.0, ede_state(at, 0));
         npcs.insert(EDE, t);
-        assert_eq!(follow_knockdowns(&mut g, &npcs), vec![(FormId(EDE), false)]);
+        assert_eq!(follow_knockdowns(&mut g, None, &npcs), vec![(FormId(EDE), false)]);
         let k = g.knockout(FormId(EDE)).expect("getting up");
         assert!(k.rising.is_some() && !g.extra.get(&FormId(EDE)).is_some_and(|e| e.unconscious), "it gets up");
         // Its get-up clip over (`knockouts.rs`), the knock-down is over.
         g.finish_getting_up(FormId(EDE));
         assert!(g.knockout(FormId(EDE)).is_none() && !g.extra.get(&FormId(EDE)).is_some_and(|e| e.out_cold()));
         // And nothing more happens while the host's stays up.
-        assert!(follow_knockdowns(&mut g, &npcs).is_empty());
+        assert!(follow_knockdowns(&mut g, None, &npcs).is_empty());
     }
 
     /// Lying here however it came to (a knock-down this game started itself, with no
@@ -8137,7 +8150,7 @@ mod tests {
         let mut t = NpcTrack::default();
         t.heard(0.0, ede_state([0.0, 0.0, 100.0], 0));
         npcs.insert(EDE, t);
-        assert_eq!(follow_knockdowns(&mut g, &npcs), vec![(FormId(EDE), false)]);
+        assert_eq!(follow_knockdowns(&mut g, None, &npcs), vec![(FormId(EDE), false)]);
         assert!(!lying(&g, EDE));
         // Dead on the host: not stood up here.
         let mut g = bare_game();
@@ -8146,7 +8159,7 @@ mod tests {
         let mut t = NpcTrack::default();
         t.heard(0.0, ede_state([0.0, 0.0, 100.0], npc_flag::DEAD));
         npcs.insert(EDE, t);
-        assert!(follow_knockdowns(&mut g, &npcs).is_empty());
+        assert!(follow_knockdowns(&mut g, None, &npcs).is_empty());
         assert!(lying(&g, EDE));
     }
 
@@ -8651,6 +8664,26 @@ mod tests {
         assert_eq!(world.item_count(FormId(BEAST), FormId(MEAT)).unwrap(), 1, "death item rolled into the real body");
         assert!(g.world.owed_death_items().is_empty(), "nothing owed on the stand-in world");
         assert_eq!(g.world.item_count(FormId(BEAST), FormId(MEAT)).unwrap(), 0, "stand-in stays untouched");
+
+        let id = world.place(FormId(CREA), None, [0.; 3], [0.; 3], 1).unwrap();
+        let mut track = NpcTrack::default();
+        let mut state = ede_state([0.; 3], npc_flag::DEAD);
+        state.reference = id.0;
+        state.base = CREA + 1;
+        track.heard(11.0, state);
+        let mut other = HashMap::from([(id.0, track)]);
+        assert!(follow_deaths(&mut g, Some(&mut world), &other).is_empty());
+        state.flags = npc_flag::KNOCKED;
+        other.get_mut(&id.0).unwrap().heard(12.0, state);
+        assert!(follow_knockdowns(&mut g, Some(&world), &other).is_empty());
+        assert!(!g.extra.contains_key(&id));
+        state.base = CREA;
+        other.get_mut(&id.0).unwrap().heard(13.0, state);
+        assert_eq!(follow_knockdowns(&mut g, Some(&world), &other), vec![(id, true)]);
+        state.flags = npc_flag::DEAD;
+        other.get_mut(&id.0).unwrap().heard(14.0, state);
+        assert_eq!(follow_deaths(&mut g, Some(&mut world), &other), vec![id.0]);
+        assert!(follow_deaths(&mut g, Some(&mut world), &other).is_empty());
     }
 
     /// A dead actor revived to match the host restocks its carried items in the real
