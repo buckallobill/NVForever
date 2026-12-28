@@ -319,8 +319,9 @@ pub struct VehicleLightsState {
     host_authoritative: BTreeMap<u32, u8>,
     last_logged: BTreeMap<u32, u8>,
     light_roots: BTreeMap<u32, (Entity, Option<HandleToken>)>,
-    spawned_lights: BTreeMap<(u32, VehicleLightSlot), (Entity, LightSpec)>,
+    spawned_lights: BTreeMap<(u32, VehicleLightSlot), (Entity, LightSpec, bool)>,
     applied_lens_masks: BTreeMap<Entity, u8>,
+    head_glass: BTreeMap<Entity, Option<HeadGlass>>,
     lens_mesh: Option<Handle<Mesh>>,
     lens_materials: BTreeMap<u8, Handle<StandardMaterial>>,
 }
@@ -685,6 +686,7 @@ pub struct VehicleLightRenderQueries<'w, 's> {
     globals: Query<'w, 's, &'static GlobalTransform>,
     children: Query<'w, 's, &'static Children>,
     lens_prims: Query<'w, 's, LensPrimData>,
+    lens_meshes: Query<'w, 's, &'static Mesh3d>,
     light_entities: Query<
         'w,
         's,
@@ -926,10 +928,27 @@ pub fn sync_vehicle_lights(
             );
         }
 
-        // Update emissive lens materials when mask changed (or first visit).
-        // A single glTF primitive can contain both lenses. Darken the
-        // shared pair on damage and let independent marker lenses take over.
-        let glass = shared_glass(mask, v.broken);
+        // With independent islands in one primitive keep the authored glass,
+        // hiding only the broken outer lenses. Otherwise use the marker fallback.
+        let mut broken = v.broken;
+        let mut authored = false;
+        if let (Some(left), Some(right), Some(meshes)) = (v.head_l, v.head_r, meshes.as_deref_mut()) {
+            if left.distance_squared(right) > 1.0 {
+                let entry = state.head_glass.entry(v.root).or_insert_with(|| {
+                    HeadGlass::find(v, [left, right], &queries, meshes)
+                });
+                if let Some(head) = entry {
+                    if queries.lens_meshes.contains(head.entity)
+                        && head.sync([broken[0], broken[1]], &mut commands, meshes)
+                    {
+                        broken[0] = false;
+                        broken[1] = false;
+                        authored = true;
+                    }
+                }
+            }
+        }
+        let glass = shared_glass(mask, broken);
         let needs_lens_update = state.applied_lens_masks.get(&v.root).copied() != Some(glass);
         if needs_lens_update {
             apply_lens_emissive(
@@ -962,7 +981,9 @@ pub fn sync_vehicle_lights(
                             .looking_to(dir, v.up);
                         let key = (v.vehicle_id, slot);
                         desired_lights.insert(key, (tf, spec));
-                        lenses.insert(key, (pos + v.fwd * 1.2, head_mode.mask_bits(), 5.0));
+                        if !authored {
+                            lenses.insert(key, (pos + v.fwd * 1.2, head_mode.mask_bits(), 5.0));
+                        }
                     }
                 }
                 // Fallback if a custom car glTF lacks light_head_l/r markers.
@@ -1048,6 +1069,7 @@ pub fn sync_vehicle_lights(
 
     // Clean up lens/log state for despawned vehicles.
     state.applied_lens_masks.retain(|root, _| active_roots.contains(root));
+    state.head_glass.retain(|root, _| active_roots.contains(root));
     state.light_roots.retain(|vid, _| active_ids.contains(vid));
     state.last_logged.retain(|vid, _| active_ids.contains(vid));
     if state.coop_is_host {
@@ -1062,16 +1084,16 @@ pub fn sync_vehicle_lights(
         .filter(|k| !desired_lights.contains_key(k))
         .collect();
     for key in stale_keys {
-        if let Some((entity, _)) = state.spawned_lights.remove(&key) {
+        if let Some((entity, _, _)) = state.spawned_lights.remove(&key) {
             commands.entity(entity).try_despawn();
         }
     }
 
     for (key, (tf, spec)) in desired_lights {
-        if let Some((entity, existing_spec)) = state.spawned_lights.get_mut(&key) {
+        if let Some((entity, existing_spec, cap)) = state.spawned_lights.get_mut(&key) {
             // A mode change also replaces its child lens. In steady state
             // only the parent transform moves.
-            if *existing_spec == spec {
+            if *existing_spec == spec && *cap == lenses.contains_key(&key) {
                 if let Ok(mut t) = queries.light_entities.get_mut(*entity) {
                     *t = tf;
                     continue;
@@ -1095,7 +1117,7 @@ pub fn sync_vehicle_lights(
             light,
         ));
         let parent = e.id();
-        state.spawned_lights.insert(key, (parent, spec));
+        state.spawned_lights.insert(key, (parent, spec, lenses.contains_key(&key)));
         if let (Some(&(pos, signal, radius)), Some(meshes), Some(mats)) =
             (lenses.get(&key), meshes.as_deref_mut(), materials.as_deref_mut())
         {
@@ -1126,6 +1148,96 @@ pub fn sync_vehicle_lights(
             ));
         }
     }
+}
+
+struct HeadGlass {
+    entity: Entity,
+    original: Handle<Mesh>,
+    groups: [Vec<u32>; 3], // left mount, right mount, unmarked glass
+    hidden: [bool; 2],
+}
+
+impl HeadGlass {
+    fn find(v: &ActiveVehicleDesc, mounts: [Vec3; 2], q: &VehicleLightRenderQueries, meshes: &Assets<Mesh>) -> Option<Self> {
+        let mut heads = q.children.iter_descendants(v.root).filter(|&e| {
+            q.lens_prims.get(e).is_ok_and(|(name, _, _)| LensKind::from_material_name(&name.0) == Some(LensKind::Headlight))
+        });
+        let entity = heads.next()?;
+        if heads.next().is_some() { return None; }
+        let original = q.lens_meshes.get(entity).ok()?.0.clone();
+        let mesh = meshes.get(&original)?;
+        let at = mesh.attribute(Mesh::ATTRIBUTE_POSITION)?.as_float3()?;
+        let place = v.moved * q.globals.get(entity).ok()?.affine();
+        let axis = (mounts[1] - mounts[0]).normalize();
+        let x = |p: Vec3| (p - mounts[0]).dot(axis);
+        let sides: Vec<_> = at.iter().map(|&p| x(place.transform_point3(Vec3::from_array(p)))).collect();
+        let groups = Self::split(&sides, x(mounts[1]), crate::surface_draw::rest::triangles(mesh, at.len()))?;
+        Some(Self { entity, original, groups, hidden: [false; 2] })
+    }
+
+    fn split(sides: &[f32], span: f32, triangles: impl Iterator<Item = [usize; 3]>) -> Option<[Vec<u32>; 3]> {
+        // [hypothesis] The four lenses have roughly 170 mm pitch within
+        // each pair. Reject ambiguous geometry and use the stock marker fallback.
+        let reach = 0.085 * UNITS_PER_METRE;
+        if !span.is_finite() || span <= 6. * reach { return None; }
+        let band = |x: f32| {
+            if x.abs() < reach { Some(0usize) }
+            else if (span - x).abs() < reach { Some(1) }
+            else if (reach..3. * reach).contains(&x) { Some(2) }
+            else if (reach..3. * reach).contains(&(span - x)) { Some(3) }
+            else { None }
+        };
+        let mut groups: [Vec<u32>; 3] = Default::default();
+        let mut inner = [false; 2];
+        for tri in triangles {
+            let side = band(sides[tri[0]])?;
+            if tri.iter().any(|&i| band(sides[i]) != Some(side)) { return None; }
+            if side >= 2 { inner[side - 2] = true; }
+            groups[side.min(2)].extend(tri.map(|i| i as u32));
+        }
+        (inner == [true; 2] && groups.iter().all(|g| !g.is_empty())).then_some(groups)
+    }
+
+    fn sync(&mut self, broken: [bool; 2], commands: &mut Commands, meshes: &mut Assets<Mesh>) -> bool {
+        if self.hidden == broken { return true; }
+        let handle = if broken == [false; 2] {
+            self.original.clone()
+        } else {
+            let Some(mesh) = meshes.get(&self.original) else { return false };
+            let indices = visible_glass(&self.groups, broken);
+            meshes.add(mesh.clone().with_inserted_indices(bevy::mesh::Indices::U32(indices)))
+        };
+        commands.entity(self.entity).insert(Mesh3d(handle));
+        self.hidden = broken;
+        true
+    }
+}
+
+fn visible_glass(groups: &[Vec<u32>; 3], broken: [bool; 2]) -> Vec<u32> {
+    groups.iter().zip([broken[0], broken[1], false])
+        .filter(|(_, hidden)| !hidden).flat_map(|(g, _)| g.iter().copied()).collect()
+}
+
+#[test]
+fn vehicle_twin_lenses_keep_both_inner_lamps_and_restore() {
+    let x = [0., 1., 5., 12., 13., 14., 105., 106., 107., 115., 118., 120.];
+    let tris = [[0, 1, 2], [3, 4, 5], [6, 7, 8], [9, 10, 11]];
+    let groups = HeadGlass::split(&x, 120., tris.into_iter()).unwrap();
+    for (left, right, keep) in [
+        (true, false, vec![9, 10, 11, 3, 4, 5, 6, 7, 8]),
+        (false, true, vec![0, 1, 2, 3, 4, 5, 6, 7, 8]),
+        (true, true, vec![3, 4, 5, 6, 7, 8]),
+    ] {
+        assert_eq!(visible_glass(&groups, [left, right]), keep);
+    }
+    assert_eq!(visible_glass(&groups, [false; 2]).len(), 12);
+    assert!(HeadGlass::split(&x, 120., [tris[0], tris[3]].into_iter()).is_none());
+    assert!(HeadGlass::split(&x, 120., tris.into_iter().chain([[1, 2, 3]])).is_none());
+    // An unbroken centre strip is not two independent inner lamps.
+    assert!(HeadGlass::split(&x, 120., tris.into_iter().chain([[3, 4, 6]])).is_none());
+    let mut outside = x;
+    outside[4] = -25.;
+    assert!(HeadGlass::split(&outside, 120., tris.into_iter()).is_none());
 }
 
 fn shared_glass(mut mask: u8, broken: [bool; 4]) -> u8 {
