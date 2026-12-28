@@ -8,6 +8,8 @@
 use bevy::prelude::*;
 use fnv_codemod::phase2d::{ObjectStreamed, ObjectTarget, ParkedObject};
 use fnv_save::{SavedObject, SavedObjectSpace};
+mod worlds;
+use crate::phys::away::Instance;
 mod persistence;
 mod mesh_mounts;
 pub(crate) mod doors;
@@ -239,7 +241,11 @@ struct LiveVehicle {
     spec: VehicleSpec,
     // Rest triangles of glass only, in vehicle axes. Never collision geometry.
     glass: Arc<[[Vec3; 3]]>,
-    spawned_in_phys: bool,
+    body: Option<Instance>,
+    // Session-only origin for a car without a saved object.
+    origin: Option<u32>,
+    away: Option<Instance>,
+    crossing: Option<worlds::Move>,
     /// Made from a car in the save, which holds its place, paint and tuning.
     claimed_save: bool,
     trunk_initialized: bool,
@@ -487,7 +493,10 @@ impl LiveVehicle {
             vehicle_key,
             spec,
             glass: Arc::default(),
-            spawned_in_phys: false,
+            body: None,
+            origin: None,
+            away: None,
+            crossing: None,
             claimed_save: false,
             trunk_initialized: false,
             restored_trunk_items: Vec::new(),
@@ -632,12 +641,13 @@ struct LiveVehicleJoint {
     owner: OwnerScope,
     token: HandleToken,
     spec: VehicleJointSpec,
-    spawned_in_phys: bool,
+    body: Option<Instance>,
     target_rest_length: f32,
     winch_dirty: bool,
 }
 
 struct PendingDismount {
+    body: Option<Instance>,
     actor: u32,
     veh_pos: [f32; 3],
     veh_rot: [f32; 4],
@@ -679,13 +689,14 @@ struct Phase2dState {
     pending_mount: Vec<(OwnerScope, HandleToken, u32, u32)>,
     pending_dismount: Vec<(OwnerScope, HandleToken, u32)>,
     pending_trunk_open: Vec<(OwnerScope, HandleToken)>,
-    pending_despawn_phys: Vec<u32>,
-    pending_despawn_joints: Vec<u64>,
-    pending_joint_broken_events: Vec<EventV02>,
+    pending_despawn_phys: Vec<(Instance, HandleToken, u32)>,
+    pending_despawn_joints: Vec<(Instance, HandleToken)>,
+    hosting: bool,
+    pending_joint_broken_events: Vec<(Option<Instance>, EventV02)>,
     pending_cleanup_trunks: Vec<(u32, Option<u32>, Option<u64>)>,
     pending_dismount_actors: Vec<PendingDismount>,
     /// Taken by nvforever's `vehicle_passengers::throws`.
-    pending_throws: Vec<Throw>,
+    pending_throws: Vec<(Option<Instance>, Throw)>,
     pending_npc_dismount_poses: Vec<(u32, [f32; 3])>,
     saved_vehicles: Vec<SavedCodemodVehicle>,
     /// A trunk could not be read as its vehicle was put among the saved ones: every save says so.
@@ -714,6 +725,7 @@ struct Phase2dState {
     next_phys_offset: u32,
     next_trunk_offset: u32,
     holding_player_seat: bool,
+    reset_car_worlds: bool,
     coop_guest_mode: bool,
     guest_seat_requests: Vec<GuestSeatRequest>,
     guest_driver_controls: Option<(HandleToken, VehicleControls)>,
@@ -827,22 +839,23 @@ impl Phase2dState {
     fn home_space(&self, v: &LiveVehicle) -> Option<SavedObjectSpace> {
         let saved = if self.coop_guest_mode { v.coop_space } else { v.object.as_ref().and_then(|o| o.space) };
         self.doors.worlds.get(&v.token).map(|&w| SavedObjectSpace::Exterior(w)).or(saved)
+            .or_else(|| (!self.coop_guest_mode).then_some(v.origin).flatten().map(SavedObjectSpace::Exterior))
     }
 
     fn retire_joint(&mut self, token: HandleToken, reason: Option<&str>) {
         let Some(j) = self.joints.remove(&token) else {
             return;
         };
-        if j.spawned_in_phys {
-            self.pending_despawn_joints.push(token.get());
+        if let Some(id) = j.body {
+            self.pending_despawn_joints.push((id, token));
         }
         if let Some(reason_str) = reason {
-            self.pending_joint_broken_events.push(EventV02::VehicleJointBroken {
+            self.pending_joint_broken_events.push((j.body, EventV02::VehicleJointBroken {
                 owner_mod_id: Some(j.owner.mod_id.to_string()),
                 handle_token: token.get(),
                 vehicle_a_token: j.spec.vehicle_a.get(),
                 reason: reason_str.to_owned(),
-            });
+            }));
             self.finished_handles.push((j.owner, token));
         }
     }
@@ -864,6 +877,7 @@ impl Phase2dState {
 
     fn retire_vehicle(&mut self, token: HandleToken) {
         self.doors.remove(token);
+        self.pending_throws.retain(|(_, r)| r.token != token);
         let coupled_joints: Vec<HandleToken> = self
             .joints
             .iter()
@@ -885,8 +899,8 @@ impl Phase2dState {
         self.guest_copies.remove(&token);
         self.object_events.retain(|(_, e)| e.token != token);
         self.phys_to_token.remove(&v.phys_id);
-        if v.spawned_in_phys {
-            self.pending_despawn_phys.push(v.phys_id);
+        if let Some(id) = v.body {
+            self.pending_despawn_phys.push((id, token, v.phys_id));
         }
         if let Some(base) = v.trunk_base {
             self.pending_cleanup_trunks.push((base, v.trunk_id, v.trunk_world));
@@ -900,6 +914,7 @@ impl Phase2dState {
                     .map(|s| s.exit_offset)
                     .unwrap_or([-90.0, 0.0, 24.0]);
                 self.pending_dismount_actors.push(PendingDismount {
+                    body: v.body,
                     actor: *actor,
                     veh_pos: v.last_state.pos,
                     veh_rot: v.last_state.rot,
@@ -1307,6 +1322,18 @@ impl Phase2dState {
                 }
                 let Some(v) = self.vehicles.get_mut(&token).filter(|v| v.owner == owner) else { return };
                 let rot = rot.map_or_else(|| upright(v.last_state.rot), unit_quat);
+                v.crossing = None;
+                // With the host aboard the host's own trip loads the other side.
+                if let Some(to) = world.filter(|_| self.hosting && v.body.is_some()
+                    && v.seats.iter().any(Option::is_some) && !v.seats.contains(&Some(PLAYER_REF))) {
+                    let old = self.doors.worlds.get(&token).copied().map(SavedObjectSpace::Exterior)
+                        .or_else(|| v.object.as_ref().and_then(|o| o.space))
+                        .or_else(|| v.origin.map(SavedObjectSpace::Exterior)).or(self.doors.here);
+                    if old != Some(SavedObjectSpace::Exterior(to)) {
+                        v.crossing = v.body.map(|from| worlds::Move { from, to, pos, rot });
+                        return;
+                    }
+                }
                 v.last_state.pos = pos;
                 v.last_state.rot = rot;
                 v.last_state.linear_vel = [0.0; 3];
@@ -1316,6 +1343,7 @@ impl Phase2dState {
                 v.pending_torques.clear();
                 v.teleport = Some((pos, rot));
                 if let Some(world) = world {
+                    if self.hosting && v.object.is_none() { v.origin = Some(world); }
                     if let Some(o) = v.object.as_mut() {
                         o.space = Some(SavedObjectSpace::Exterior(world));
                     }
@@ -1367,7 +1395,7 @@ impl Phase2dState {
                         owner,
                         token,
                         spec,
-                        spawned_in_phys: false,
+                        body: None,
                         target_rest_length,
                         winch_dirty: false,
                     },
@@ -1997,11 +2025,15 @@ impl Phase2dBridge {
             // Every body is made again: dynamic alone, a kinematic proxy as a guest.
             let mut despawn = Vec::new();
             for v in st.vehicles.values_mut() {
-                if v.spawned_in_phys {
-                    v.spawned_in_phys = false;
-                    despawn.push(v.phys_id);
+                v.away = None;
+                v.crossing = None;
+                if let Some(id) = v.body.take() {
+                    despawn.push((id, v.token, v.phys_id));
                 }
             }
+            let joints: Vec<_> = st.joints.values_mut()
+                .filter_map(|j| j.body.take().map(|id| (id, j.token))).collect();
+            st.pending_despawn_joints.extend(joints);
             st.pending_despawn_phys.extend(despawn);
             if guest {
                 // Nobody rides in what is not in the host's world.
@@ -2429,6 +2461,12 @@ impl Phase2dBridge {
         false
     }
 
+    pub(crate) fn body_owner(&self, pid: u32) -> Option<(HandleToken, Instance)> {
+        let st = self.lock();
+        let t = *st.phys_to_token.get(&pid)?;
+        Some((t, st.vehicles.get(&t)?.body?))
+    }
+
     pub(crate) fn impact_owner(&self, phys_id: u32) -> Option<(String, u64)> {
         let st = self.lock();
         let tok = *st.phys_to_token.get(&phys_id)?;
@@ -2650,6 +2688,7 @@ impl Phase2dBridge {
             let Some(va) = st.vehicles.get(&joint.spec.vehicle_a).filter(|v| !st.hidden(v)) else {
                 continue;
             };
+            if st.home_space(va).is_some_and(|space| Some(space) != st.doors.here) { continue; }
             let pa = [
                 va.last_state.pos[0] + joint.spec.anchor_a[0],
                 va.last_state.pos[1] + joint.spec.anchor_a[1],
@@ -2863,6 +2902,7 @@ impl Phase2dBridge {
 
     pub fn restore_from_save(&self, section: Option<CodemodVehiclesSection>) {
         let mut st = self.lock();
+        st.reset_car_worlds = true;
         st.driver_menu = false;
         st.guest_driver_controls = None;
         st.attachments.reset();
@@ -3718,12 +3758,20 @@ pub fn ensure_vehicle_trunk(
     Some(fid)
 }
 
+/// The player's physics, the place beyond an open door, and what tells a host's game.
+type CarWorlds<'w> = (
+    Option<ResMut<'w, crate::phys::PhysState>>,
+    Option<ResMut<'w, crate::phys::StagedPhys>>,
+    Option<Res<'w, crate::PlayWorld>>,
+    Option<Res<'w, crate::coop_tables::Tables>>,
+);
+
 /// Pre-physics sync: spawn/despawn vehicle bodies in `PhysWorld`, push controls/forces/torques,
 /// and apply pending mount/dismount transitions (updating `PlayerSeat`).
 pub(crate) fn pre_physics_vehicles(
     bridge: Option<Res<Phase2dBridge>>,
     p2c: Option<Res<crate::codemod_p2c::Phase2cBridge>>,
-    phys: Option<ResMut<crate::phys::PhysState>>,
+    (phys, mut staged, play, tables): CarWorlds,
     mut seat: ResMut<crate::furniture::PlayerSeat>,
     mut player: ResMut<crate::player::Player>,
     state: Option<Res<State<crate::PlayState>>>,
@@ -3746,62 +3794,82 @@ pub(crate) fn pre_physics_vehicles(
             .unwrap_or(raw)
     };
 
+    if std::mem::take(&mut st.reset_car_worlds) {
+        phys.discard_cars(staged.as_deref_mut());
+    }
     let space = match phys.space {
         crate::phys::cells::Space::Exterior => SavedObjectSpace::Exterior(phys.worldspace),
         crate::phys::cells::Space::Interior(id) => SavedObjectSpace::Interior(id),
     };
     st.doors.here=Some(space);
+    let hosting = !st.coop_guest_mode && tables.is_some_and(|t| t.on && t.host);
+    let mut split = st.hosting && !hosting;
+    let mut occupied_here = false;
+    let tokens: Vec<_> = st.vehicles.iter().map(|(&t, v)| {
+        if hosting {
+            split |= v.away.is_some() || v.crossing.is_some() || v.body.is_some_and(|id| id != phys.instance);
+            if v.seats.iter().flatten().any(|a| *a != PLAYER_REF) {
+                if st.home_space(v).is_some_and(|home| home != space) {
+                    split = true;
+                } else if !st.doors.frozen(t) {
+                    occupied_here = true;
+                }
+            }
+        }
+        t
+    }).collect();
+    if hosting || st.hosting {
+        phys.begin_cars(staged.as_deref_mut());
+        st.hosting = hosting;
+        if split || phys.other_worlds(staged.as_deref_mut()).next().is_some() {
+            st.route_cars(&mut phys, staged.as_deref_mut(), play.as_deref(), space);
+        } else if occupied_here {
+            if let (Some(d), SavedObjectSpace::Exterior(w)) = (play.as_deref(), space) {
+                let _ = phys.pin_car(staged.as_deref_mut(), d, w, [0.; 3]);
+            }
+        }
+    }
     let transitions = st.reconcile_objects(space, |pos| phys.ready_at(pos));
 
     // 1. Remove retired vehicle joints and rigid bodies from PhysWorld.
-    for jid in st.pending_despawn_joints.drain(..) {
-        phys.world.remove_vehicle_joint(jid);
-    }
-    for pid in st.pending_despawn_phys.drain(..) {
-        phys.world.remove_vehicle(pid);
-    }
+    st.remove_retired(&mut phys, staged.as_deref_mut());
 
     // 2. Spawn new vehicles into PhysWorld and push controls/AI/forces/torques.
     let guest = st.coop_guest_mode;
-    let tokens: Vec<HandleToken> = st.vehicles.keys().copied().collect();
     for tok in tokens {
         // An occupied persistent car stays network-visible when the host
         // walks indoors. Its saved exterior still owns the simulation.
         let home = st.vehicles.get(&tok).and_then(|v| st.home_space(v));
-        let away = home.is_some_and(|home| home != space);
+        let away = st.vehicles.get(&tok).and_then(|v| v.away);
+        let outside = away.is_none() && home.is_some_and(|home| home != space);
         let hit_material = st.vehicles.get(&tok).and_then(|v| st.hit_material(v));
         let shot_boxes = st.vehicles.get(&tok).and_then(|v| st.shot_boxes(v));
         let Some(v) = st.vehicles.get_mut(&tok) else { continue };
-        if away {
+        let target = away.unwrap_or(phys.instance);
+        let hidden = outside || (guest && v.coop_net.is_none()) || (!guest && v.parked);
+        if hidden || v.body.is_some_and(|id| id != target) {
             v.pending_forces.clear();
             v.pending_torques.clear();
-        }
-        // A co-op guest's own vehicle with no host vehicle bound to it is not in its world.
-        if away || (guest && v.coop_net.is_none()) || (!guest && v.parked) {
-            if v.spawned_in_phys {
-                v.spawned_in_phys = false;
-                let phys_id = v.phys_id;
-                // Joints come out first, so their handles survive until the car is back.
-                for j in st.joints.values_mut() {
-                    if j.spawned_in_phys
-                        && (j.spec.vehicle_a == tok
-                            || matches!(j.spec.target, VehicleJointTarget::Vehicle(b) if b == tok))
-                    {
-                        phys.world.remove_vehicle_joint(j.token.get());
-                        j.spawned_in_phys = false;
-                    }
-                }
-                phys.world.remove_vehicle(phys_id);
+            if let Some(id) = v.body.take() {
+                let pid = v.phys_id;
+                st.detach_body(&mut phys, staged.as_deref_mut(), tok, id, pid);
             }
+            if hidden { continue; }
+        }
+        let Some(v) = st.vehicles.get_mut(&tok) else { continue };
+        let Some(phys) = phys.owner_mut(staged.as_deref_mut(), target) else { continue };
+        if away.is_some() && v.body.is_none() && !phys.ready_around(v.last_state.pos) {
+            v.pending_forces.clear();
+            v.pending_torques.clear();
             continue;
         }
         if let Some((pos, rot)) = v.teleport.take() {
-            if v.spawned_in_phys {
+            if v.body.is_some() {
                 phys.world.teleport_vehicle(v.phys_id, pos, rot);
             }
         }
         let mut just_spawned = false;
-        if !v.spawned_in_phys || v.tuning_dirty {
+        if v.body.is_none() || v.tuning_dirty {
             // Always rebuild from the mod definition, including restores and host tier changes.
             let spawn_spec = to_phys_spawn_spec(
                 &v.spec,
@@ -3810,13 +3878,18 @@ pub(crate) fn pre_physics_vehicles(
                 v.engine_stage,
                 v.armor_tier,
             );
-            if v.spawned_in_phys {
+            if v.body.is_some() {
                 if !phys.world.apply_vehicle_upgrade(v.phys_id, &spawn_spec) {
                     warn!("codemod[vehicles]: rejected physics upgrade for {}", v.vehicle_key);
                 }
             } else {
                 if let Err(e) = phys.world.add_vehicle(v.phys_id, spawn_spec) {
                     warn!("codemod[vehicles]: failed to spawn physics body for {}: {e}", v.vehicle_key);
+                    if away.is_some() {
+                        v.pending_forces.clear();
+                        v.pending_torques.clear();
+                        continue;
+                    }
                     if v.object.is_some() && !guest {
                         // A full physics world must not destroy a saved object. Retry next step.
                         v.parked = true;
@@ -3827,7 +3900,7 @@ pub(crate) fn pre_physics_vehicles(
                     st.failed_vehicle(tok);
                     continue;
                 }
-                v.spawned_in_phys = true;
+                v.body = Some(phys.instance);
                 just_spawned = true;
             }
             v.tuning_dirty = false;
@@ -3895,7 +3968,7 @@ pub(crate) fn pre_physics_vehicles(
 
     // Only announce a stream-in after the body was successfully created.
     for (owner, event) in transitions {
-        if st.vehicles.get(&event.token).is_some_and(|v| v.spawned_in_phys == event.loaded) {
+        if st.vehicles.get(&event.token).is_some_and(|v| v.body.is_some() == event.loaded) {
             if st.object_events.len() >= 512 {
                 st.object_events.pop_front();
             }
@@ -3909,11 +3982,26 @@ pub(crate) fn pre_physics_vehicles(
         let Some((spec, spawned, target_len, winch_dirty)) = st
             .joints
             .get(&jtok)
-            .map(|j| (j.spec, j.spawned_in_phys, j.target_rest_length, j.winch_dirty))
+            .map(|j| (j.spec, j.body, j.target_rest_length, j.winch_dirty))
         else {
             continue;
         };
-        if !spawned {
+        let a = st.vehicles.get(&spec.vehicle_a).and_then(|v| v.body);
+        let endpoint = match spec.target {
+            VehicleJointTarget::Vehicle(b) => st.vehicles.get(&b).and_then(|v| v.body),
+            VehicleJointTarget::WorldRef(_) => a,
+        };
+        if spawned.is_some() && (spawned != a || a != endpoint) {
+            if let Some(p) = spawned.and_then(|id| phys.owner_mut(staged.as_deref_mut(), id)) {
+                p.world.remove_vehicle_joint(jtok.get());
+            }
+            if let Some(j) = st.joints.get_mut(&jtok) { j.body = None; }
+            continue;
+        }
+        if a != endpoint { continue; }
+        let target = a.unwrap_or(phys.instance);
+        let Some(phys) = phys.owner_mut(staged.as_deref_mut(), target) else { continue };
+        if spawned.is_none() {
             if st.vehicles.get(&spec.vehicle_a).is_some_and(|v| st.hidden(v))
                 || matches!(spec.target, VehicleJointTarget::Vehicle(t) if st.vehicles.get(&t).is_some_and(|v| st.hidden(v)))
             {
@@ -3922,13 +4010,13 @@ pub(crate) fn pre_physics_vehicles(
             let phys_a = st
                 .vehicles
                 .get(&spec.vehicle_a)
-                .filter(|v| v.spawned_in_phys)
+                .filter(|v| v.body == Some(phys.instance))
                 .map(|v| v.phys_id);
             let phys_target = match spec.target {
                 VehicleJointTarget::Vehicle(vb) => st
                     .vehicles
                     .get(&vb)
-                    .filter(|v| v.spawned_in_phys)
+                    .filter(|v| v.body == Some(phys.instance))
                     .map(|v| PhysVehicleJointTarget::Vehicle(v.phys_id)),
                 VehicleJointTarget::WorldRef(raw) => {
                     let resolved = p2c.as_deref().map(|b| b.resolve_world_ref(raw)).unwrap_or(raw);
@@ -3963,7 +4051,7 @@ pub(crate) fn pre_physics_vehicles(
             match phys.world.add_vehicle_joint(jtok.get(), phys_spec) {
                 Ok(()) => {
                     if let Some(j) = st.joints.get_mut(&jtok) {
-                        j.spawned_in_phys = true;
+                        j.body = Some(phys.instance);
                         if j.winch_dirty {
                             let _ = phys.world.set_vehicle_winch_length(jtok.get(), target_len);
                             j.winch_dirty = false;
@@ -3993,6 +4081,7 @@ pub(crate) fn pre_physics_vehicles(
             .vehicles
             .get(&tok)
             .filter(|v| v.owner == owner && !v.parked && !st.hidden(v))
+            .filter(|v| actor != PLAYER_REF || st.home_space(v).is_none_or(|home| home == space))
             .and_then(|v| v.seats.get(seat_idx as usize))
             .is_some_and(|slot| slot.is_none() || *slot == Some(actor));
         if !seat_available {
@@ -4014,7 +4103,9 @@ pub(crate) fn pre_physics_vehicles(
                     // the same frame the menu opens. Replace both stored samples.
                     if driver_menu && v.local_driver() && v.ai_drive.is_none() && v.remote_controls.is_none() {
                         v.controls = VehicleControls::default();
-                        phys.world.set_vehicle_controls(v.phys_id, PhysVehicleControls::default());
+                        if let Some(p) = v.body.and_then(|id| phys.owner_mut(staged.as_deref_mut(), id)) {
+                            p.world.set_vehicle_controls(v.phys_id, PhysVehicleControls::default());
+                        }
                     }
                     let seat_local = v
                         .spec
@@ -4074,7 +4165,9 @@ pub(crate) fn pre_physics_vehicles(
                 }
             }
             if let Some((vp, vr, exit, exits)) = found_exit {
+                let body = v.body;
                 st.pending_dismount_actors.push(PendingDismount {
+                    body,
                     actor,
                     veh_pos: vp,
                     veh_rot: vr,
@@ -4088,15 +4181,18 @@ pub(crate) fn pre_physics_vehicles(
     // 5. Execute all queued dismounts (player AND companion/NPCs, including on despawn/unload/reload!).
     let dismounts = std::mem::take(&mut st.pending_dismount_actors);
     for d in dismounts {
-        let spot = find_seat_exit_spot(&mut phys, d.veh_pos, d.veh_rot, d.exit_offset, d.exits.as_deref().map(Vec::as_slice));
+        let id = d.body.unwrap_or(phys.instance);
+        if d.actor == PLAYER_REF && id != phys.instance { continue; }
+        let Some(phys) = phys.owner_mut(staged.as_deref_mut(), id) else { continue };
+        let spot = find_seat_exit_spot(phys, d.veh_pos, d.veh_rot, d.exit_offset, d.exits.as_deref().map(Vec::as_slice));
         if d.actor == PLAYER_REF {
             seat.hold = None;
             seat.seated = false;
             seat.leave = false;
             st.holding_player_seat = false;
-            place_dismounted_player(&mut phys, &mut player, spot);
+            place_dismounted_player(phys, &mut player, spot);
         } else {
-            let p = &mut *phys;
+            let p = phys;
             if let Some(npc_ch) = p.npcs.get_mut(&d.actor) {
                 p.world.place_character(&mut npc_ch.ch, spot);
                 npc_ch.ch.grounded = true;
@@ -4109,6 +4205,7 @@ pub(crate) fn pre_physics_vehicles(
     // 6. Keep PlayerSeat held if player is currently seated in any live vehicle.
     let mut player_seat_pos = None;
     for (&token, v) in st.vehicles.iter() {
+        if v.away.is_some() && st.doors.arrival_hold(token).is_none() { continue; }
         for (idx, occ) in v.seats.iter().enumerate() {
             if *occ == Some(PLAYER_REF) {
                 let local = v
@@ -4142,7 +4239,7 @@ pub(crate) fn post_physics_vehicles(
     time: Res<Time>,
     bridge: Option<Res<Phase2dBridge>>,
     p2c: Option<Res<crate::codemod_p2c::Phase2cBridge>>,
-    mut phys: Option<ResMut<crate::phys::PhysState>>,
+    (mut phys, mut staged): (Option<ResMut<crate::phys::PhysState>>, Option<ResMut<crate::phys::StagedPhys>>),
     mut seat: ResMut<crate::furniture::PlayerSeat>,
     mut player: ResMut<crate::player::Player>,
     mut sim: Option<ResMut<crate::sim::SimState>>,
@@ -4157,6 +4254,8 @@ pub(crate) fn post_physics_vehicles(
     let Some(bridge) = bridge else { return };
     let running = crate::coop_hold::world_goes_on(*state.get(), hold.as_deref().copied().unwrap_or_default());
     let mut impacts_to_dispatch: Vec<EventV02> = Vec::new();
+    let mut away_events = Vec::new();
+    let mut rider_cells = Vec::new();
     let mut seated_player_tick: Option<([f32; 3], [f32; 3], bool)> = None;
     let mut car_log_sample: Option<CarLogSample> = None;
     let mut trunks_to_open: Vec<(OwnerScope, HandleToken)> = Vec::new();
@@ -4212,6 +4311,13 @@ pub(crate) fn post_physics_vehicles(
         }
         if let Some(phys) = phys.as_deref_mut() {
             let guest = st.coop_guest_mode;
+            let main_id = phys.instance;
+            if st.hosting {
+                st.doors.here = Some(match phys.space {
+                    crate::phys::cells::Space::Exterior => SavedObjectSpace::Exterior(phys.worldspace),
+                    crate::phys::cells::Space::Interior(id) => SavedObjectSpace::Interior(id),
+                });
+            }
             if let Some(feet)=st.doors.declared_hold(){
                 place_dismounted_player(phys,&mut player,feet);
                 phys.codemod_set_velocity(PLAYER_REF,[0.;3]);
@@ -4251,9 +4357,10 @@ pub(crate) fn post_physics_vehicles(
                         });
                     }
                 }
-                if !v.spawned_in_phys {
-                    continue;
-                }
+                let Some(id) = v.body else { continue };
+                let Some(phys) = phys.owner_mut(staged.as_deref_mut(), id) else { continue };
+                let offscreen = id != main_id;
+                if offscreen && v.object.is_none() { v.origin.get_or_insert(phys.worldspace); }
                 if let Some((rpos, rrot, rspeed)) = v.remote_pose_override {
                     v.last_state.pos = rpos;
                     v.last_state.rot = rrot;
@@ -4297,6 +4404,7 @@ pub(crate) fn post_physics_vehicles(
                     // Draw the chassis between its poses before and after the last physics
                     // step (the engine's own per-body record), so frames with zero or two
                     // steps do not jump.
+                    // An extra solver keeps the same clock: its driver sees this pose too.
                     if let Some((pos, rot)) =
                         phys.world.drawn_vehicle_pose(v.phys_id, phys.draw_alpha())
                     {
@@ -4317,6 +4425,7 @@ pub(crate) fn post_physics_vehicles(
                     let world_pos = attached.map_or_else(
                         || transform_point(v.last_state.pos, v.last_state.rot, local), |p| p.pos);
                     if *actor == PLAYER_REF {
+                        if offscreen { continue; }
                         // Between the two places of a door trip the seat is still at the
                         // place left: the rider waits at the arrival, as in
                         // `pre_physics_vehicles`, or the arrival's cells unload again.
@@ -4371,84 +4480,36 @@ pub(crate) fn post_physics_vehicles(
                     } else if doors.arrival_hold(v.token).is_none() {
                         // Between the two places the door writes where they are.
                         npc_seat_updates.push((*actor, world_pos));
-                    }
-                }
-            }
-
-            // 2. Drain vehicle impacts from PhysWorld -> EventV02::VehicleImpact.
-            for imp in phys.world.drain_vehicle_impacts() {
-                let Some(&tok) = st.phys_to_token.get(&imp.vehicle_id) else { continue };
-                let Some(v) = st.vehicles.get(&tok) else { continue };
-                if let Some(raw_hit) = imp.hit_ref {
-                    if v.seats.iter().flatten().any(|&occ| occ == raw_hit) {
-                        continue;
-                    }
-                }
-                let hit_ref = imp.hit_ref.map(|raw| {
-                    p2c.as_deref()
-                        .map(|b| b.resolve_bridge_ref(raw))
-                        .unwrap_or(raw)
-                });
-                if let Some(resolved_hit) = hit_ref {
-                    if v.seats.iter().flatten().any(|&occ| occ == resolved_hit) {
-                        continue;
-                    }
-                }
-                let body_pose = phys.world.vehicle_state(v.phys_id).map(|t| (t.pos, t.rot));
-                impacts_to_dispatch.push(EventV02::VehicleImpact {
-                    owner_mod_id: Some(v.owner.mod_id.to_string()),
-                    handle_token: tok.get(),
-                    hit_ref,
-                    impulse: if imp.chassis_contact.is_some() { imp.total_impulse } else { imp.impulse },
-                    point: imp.point,
-                    normal: imp.normal,
-                });
-                st.record_impact_dent(tok, imp.total_impulse, imp.point, imp.normal, body_pose);
-                if let Some((other, closing, dv)) = imp.chassis_contact {
-                    if let Some(&other_tok) = st.phys_to_token.get(&other) {
-                        if vehicle_contact_aid() {
-                            if let Some([before, after]) = imp.solver_velocities {
-                                let delta = std::array::from_fn::<_, 3, _>(|i| after[i] - before[i]);
-                                info!("vehicle solver: net={} other={} point={:?} normal={:?} before_m_s={before:?} after_m_s={after:?} dv_m_s={delta:?} closing_m_s={closing:.3} impulse_ns={:.2}",
-                                    tok.get(), other_tok.get(), imp.point, imp.normal, imp.total_impulse);
-                            }
-                        }
-                        if let Some(car) = st.vehicles.get_mut(&tok) {
-                            if car.contact.is_none_or(|(_, _, prev)| dv > prev) {
-                                car.contact = Some((other_tok.get(), closing, dv));
+                        if offscreen {
+                            let grid = fnv_world::cell_of(world_pos[0], world_pos[1]);
+                            if let Some(cell) = place.get()
+                                .and_then(|p| p.play.index.worldspaces.get(&phys.worldspace))
+                                .and_then(|w| w.grid.get(&grid)).copied() {
+                                rider_cells.push((*actor, FormId(cell)));
                             }
                         }
                     }
                 }
             }
 
-            // 2b. Drain AI arrival events from PhysWorld -> EventV02::VehicleAiArrived.
-            for arr in phys.world.drain_vehicle_ai_arrivals() {
-                let Some(&tok) = st.phys_to_token.get(&arr.vehicle_id) else { continue };
-                let Some(v) = st.vehicles.get(&tok) else { continue };
-                impacts_to_dispatch.push(EventV02::VehicleAiArrived {
-                    owner_mod_id: Some(v.owner.mod_id.to_string()),
-                    handle_token: tok.get(),
-                    waypoint_index: arr.waypoint_index,
-                    completed: arr.completed,
-                });
-            }
-
-            // 2c. Drain broken-joint events from PhysWorld -> reclaim handle & dispatch.
-            for brk in phys.world.drain_vehicle_joints_broken() {
-                let Some(jtok) = HandleToken::new(brk.joint_id) else { continue };
-                if let Some(j) = st.joints.remove(&jtok) {
-                    impacts_to_dispatch.push(EventV02::VehicleJointBroken {
-                        owner_mod_id: Some(j.owner.mod_id.to_string()),
-                        handle_token: jtok.get(),
-                        vehicle_a_token: j.spec.vehicle_a.get(),
-                        reason: brk.reason.as_str().to_owned(),
-                    });
-                    st.finished_handles.push((j.owner, jtok));
-                }
+            st.drain_car_events(phys, p2c.as_deref(), &mut impacts_to_dispatch);
+            for p in phys.other_worlds(staged.as_deref_mut()) {
+                let mut events = Vec::new();
+                st.drain_car_events(p, p2c.as_deref(), &mut events);
+                if !events.is_empty() { away_events.push((p.instance, events)); }
             }
         }
-        impacts_to_dispatch.append(&mut st.pending_joint_broken_events);
+        for (owner, event) in st.pending_joint_broken_events.drain(..) {
+            let known = |id: Instance| {
+                let (main, staged) = (phys.as_deref_mut()?, staged.as_deref_mut());
+                (id != main.instance && main.owner_mut(staged, id).is_some()).then_some(id)
+            };
+            if let Some(id) = owner.and_then(known) {
+                away_events.push((id, vec![event]));
+            } else {
+                impacts_to_dispatch.push(event);
+            }
+        }
 
         // 3. Collect pending trunk opens & cleanups.
         let pending_trunks = std::mem::take(&mut st.pending_trunk_open);
@@ -4489,6 +4550,9 @@ pub(crate) fn post_physics_vehicles(
                 r.pos = pos;
             }
         }
+        for (npc, cell) in rider_cells {
+            if let Ok(r) = sim.world.get(FormId(npc)) { r.cell = Some(cell); }
+        }
         for (owner, token) in trunks_to_open {
             let Some(fid) = ensure_vehicle_trunk(&bridge, sim, token, Some(&owner)) else { continue };
             if *state.get() == crate::PlayState::Playing {
@@ -4520,6 +4584,17 @@ pub(crate) fn post_physics_vehicles(
                 sim.forms.remove_runtime_base(FormId(base));
             }
         }
+    }
+
+    // No bridge lock across callbacks. A ray must see the contact's road.
+    for (id, events) in away_events {
+        let (Some(rt), Some(sim), Some(main)) = (
+            script.as_deref_mut().and_then(|s| s.rt.as_mut()), sim.as_deref_mut(), phys.as_deref_mut(),
+        ) else { continue };
+        let Some(p) = main.owner_mut(staged.as_deref_mut(), id) else { continue };
+        let at = place.get().map(|mut at| { at.worldspace = p.worldspace; at });
+        let reach = crate::script::WorldReach::new(Some(p), at);
+        crate::codemods::dispatch_events_v02(rt, sim, reach, events);
     }
 
     // A running world still owes seated controllers their steps, just as on foot.

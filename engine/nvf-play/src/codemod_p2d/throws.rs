@@ -27,6 +27,7 @@ pub struct Throw {
 /// The way out of one side of a vehicle, game space.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ThrowLane {
+    instance: Option<Instance>,
     /// The vehicle's physics id.
     pub vehicle: u32,
     pub from: [f32; 3],
@@ -40,6 +41,7 @@ impl ThrowLane {
     /// Whether nothing solid stands between the seat and the free place beside the vehicle. The
     /// vehicle itself and people do not count.
     pub fn open(&self, phys: &mut PhysState) -> bool {
+        let Some(phys) = phys.owner_mut(None, self.instance.unwrap_or(phys.instance)) else { return false };
         let mut filter = fnv_phys::Filter {
             no_actors: true,
             exclude: vec![fnv_phys::Key::Ref(self.vehicle)],
@@ -77,6 +79,7 @@ impl LiveVehicle {
             .into_iter()
             .take(if alone { 2 } else { 1 })
             .map(|side| ThrowLane {
+                instance: self.body,
                 vehicle: self.phys_id,
                 from: from.to_array(),
                 to: (from + right * (side * (wide + BESIDE) - at)).to_array(),
@@ -101,6 +104,12 @@ impl Phase2dBridge {
 
     /// The free way out for a throw, looked for in the physics as it is now.
     pub fn open_throw_lane(&self, throw: &Throw, phys: &mut PhysState) -> Option<ThrowLane> {
+        self.open_throw_lane_in(throw, phys, None)
+    }
+
+    pub fn open_throw_lane_in(&self, throw: &Throw, phys: &mut PhysState, staged: Option<&mut crate::phys::StagedPhys>) -> Option<ThrowLane> {
+        let id = self.lock().vehicles.get(&throw.token)?.body?;
+        let phys = phys.owner_mut(staged, id)?;
         self.throw_lanes(throw.token, throw.actor, throw.velocity).ok()?.into_iter().find(|lane| lane.open(phys))
     }
 
@@ -118,11 +127,15 @@ impl Phase2dBridge {
     }
 
     pub fn vehicle_phys_id(&self, token: HandleToken) -> Option<u32> {
-        self.lock().vehicles.get(&token).filter(|v| v.spawned_in_phys).map(|v| v.phys_id)
+        self.lock().vehicles.get(&token).filter(|v| v.body.is_some()).map(|v| v.phys_id)
     }
 
     pub fn take_throws(&self) -> Vec<Throw> {
-        std::mem::take(&mut self.lock().pending_throws)
+        let mut st = self.lock();
+        std::mem::take(&mut st.pending_throws).into_iter().filter_map(|(id, r)| {
+            let v = st.vehicles.get(&r.token)?;
+            (id.is_none_or(|id| v.body == Some(id)) && v.seats.contains(&Some(r.actor))).then_some(r)
+        }).collect()
     }
 
     pub(super) fn throw_way(&self, owner: &OwnerScope, token: HandleToken, actor: u32, velocity: [f32; 3]) -> Result<[f32; 3], String> {
@@ -146,9 +159,10 @@ impl Phase2dBridge {
 
 impl Phase2dState {
     pub(super) fn ask_throw(&mut self, throw: Throw) {
-        self.pending_throws.retain(|t| t.actor != throw.actor);
+        self.pending_throws.retain(|(_, t)| t.actor != throw.actor);
         if self.pending_throws.len() < MAX_PENDING_DISMOUNTS {
-            self.pending_throws.push(throw);
+            let id = self.vehicles.get(&throw.token).and_then(|v| v.body);
+            self.pending_throws.push((id, throw));
         }
     }
 }
@@ -178,7 +192,7 @@ mod tests {
         let token = v.token;
         b.lock().vehicles.insert(token, v);
         assert_eq!(b.vehicle_phys_id(token), None);
-        b.lock().vehicles.get_mut(&token).unwrap().spawned_in_phys = true;
+        b.lock().vehicles.get_mut(&token).unwrap().body = Some(PhysState::default().instance);
         assert_eq!(b.vehicle_phys_id(token), Some(9));
     }
 

@@ -216,6 +216,7 @@ pub struct ThrowWorld<'w, 's> {
     drawn: Option<Res<'w, CodemodVehiclesRenderState>>,
     state: ResMut<'w, VehiclePassengersState>,
     phys: Option<ResMut<'w, PhysState>>,
+    staged: Option<ResMut<'w, nvf_play::phys::StagedPhys>>,
     player: Option<ResMut<'w, Player>>,
     seat: Option<ResMut<'w, PlayerSeat>>,
     script: Option<ResMut<'w, ScriptState>>,
@@ -300,7 +301,7 @@ impl ThrowWorld<'_, '_> {
     fn throw(&mut self, bridge: &Phase2dBridge, throw: Throw) {
         let Throw { token, actor, spin, .. } = throw;
         let peer = self.state.peer_of(actor);
-        let lane = self.phys.as_deref_mut().and_then(|p| bridge.open_throw_lane(&throw, p));
+        let lane = self.phys.as_deref_mut().and_then(|p| bridge.open_throw_lane_in(&throw, p, self.staged.as_deref_mut()));
         let seated = (actor == PLAYER_REF).then(|| self.seated(bridge)).flatten();
         let lane = lane.filter(|l| peer.is_some() || self.knock_down(actor, l.velocity));
         let vehicle_id = crate::vehicle_lights::car_id(bridge.seat_net(token));

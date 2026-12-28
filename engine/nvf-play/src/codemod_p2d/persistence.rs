@@ -299,7 +299,8 @@ impl Phase2dState {
             let home = *o.space.get_or_insert(space);
             let held = o.held;
             let parked =
-                (held || !v.resident(home, space, &ready)) && v.seats.iter().all(Option::is_none);
+                (held || (v.away.is_none() && !v.resident(home, space, &ready)))
+                    && v.seats.iter().all(Option::is_none);
             if parked {
                 v.pending_forces.clear();
                 v.pending_torques.clear();
@@ -310,18 +311,15 @@ impl Phase2dState {
                 continue;
             }
             v.parked = parked;
-            if parked && v.spawned_in_phys {
+            if let Some(id) = v.body.filter(|_| parked) {
                 for j in self.joints.values_mut() {
-                    if j.spawned_in_phys
-                        && (j.spec.vehicle_a == v.token
-                            || matches!(j.spec.target, VehicleJointTarget::Vehicle(b) if b == v.token))
-                    {
-                        self.pending_despawn_joints.push(j.token.get());
-                        j.spawned_in_phys = false;
+                    if j.body == Some(id) && j.touches(v.token) {
+                        self.pending_despawn_joints.push((id, j.token));
+                        j.body = None;
                     }
                 }
-                self.pending_despawn_phys.push(v.phys_id);
-                v.spawned_in_phys = false;
+                self.pending_despawn_phys.push((id, v.token, v.phys_id));
+                v.body = None;
                 v.last_state.linear_vel = [0.0; 3];
                 v.last_state.angular_vel = [0.0; 3];
                 v.last_state.speed_kmh = 0.0;

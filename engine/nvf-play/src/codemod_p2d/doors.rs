@@ -1484,9 +1484,26 @@ impl Phase2dState {
         rot: [f32; 4],
     ) -> bool {
         let t = m.token;
-        if let Some(v) = self.vehicles.get_mut(&t) {
-            phys.world.remove_vehicle(v.phys_id);
-            v.spawned_in_phys = false;
+        if self.vehicles.contains_key(&t) {
+            // The landing was checked already. The car is made again there, whichever
+            // solver had it, and what it towed stays behind and is told.
+            if let Some(from) = self.vehicles[&t].body {
+                self.part_joints(t);
+                let pid = self.vehicles[&t].phys_id;
+                if phys.owner_mut(None, from).is_some() {
+                    self.detach_body(phys, None, t, from, pid);
+                } else {
+                    self.pending_despawn_phys.push((from, t, pid));
+                }
+            }
+            let v = self.vehicles.get_mut(&t).expect("vehicle");
+            v.body = None;
+            v.away = None;
+            if let Some(origin) = &mut v.origin { *origin = world; }
+            v.teleport = None;
+            v.crossing = None;
+            v.contact = None;
+            v.wheel_speeds.clear();
             v.last_state.pos = pos;
             v.last_state.rot = rot;
             v.last_state.speed_kmh = 0.;
@@ -1802,7 +1819,7 @@ impl Phase2dBridge {
         }
         st.pending_mount.retain(|r| !actors.contains(&r.3));
         st.pending_dismount.retain(|r| !actors.contains(&r.2));
-        st.pending_throws.retain(|r| !actors.contains(&r.actor));
+        st.pending_throws.retain(|(_, r)| !actors.contains(&r.actor));
         st.attachments.release_riders(actors);
         for v in st.vehicles.values_mut() {
             let bound = v.remote_riders.remove(&peer);
@@ -3636,6 +3653,52 @@ pub(crate) mod tests {
         assert_eq!(obj.persist_id, "one");
         assert_eq!(obj.data.as_deref(), Some("state"));
         assert_eq!(row.pos, [22.; 3]);
+    }
+    #[test]
+    fn a_trip_asks_for_no_loaded_ground_and_tells_of_the_parted_hitch() {
+        for elsewhere in [false, true] {
+            let b = Phase2dBridge::new();
+            let o = super::super::tests::owner("test");
+            let (car, trailer) = (HandleToken::new(5).unwrap(), HandleToken::new(6).unwrap());
+            let hitch = HandleToken::new(7).unwrap();
+            let mut phys = PhysState::default();
+            // The body can still be in the place beyond an open door.
+            let from = if elsewhere { PhysState::default().instance } else { phys.instance };
+            let mut st = b.lock();
+            st.apply_command(o.clone(), Phase2dCommand::DefineVehicle { spec: super::super::tests::sample_spec(false) });
+            for token in [car, trailer] {
+                st.apply_command(o.clone(), Phase2dCommand::SpawnPersistentVehicle {
+                    token, vehicle_key: "buggy".into(), pos: [0.; 3], rot: Quat::IDENTITY.to_array(),
+                    persist_id: token.get().to_string(), data: None,
+                });
+            }
+            st.reconcile_objects(SavedObjectSpace::Exterior(1), |_| true);
+            st.apply_command(o.clone(), Phase2dCommand::AttachVehicleJoint {
+                token: hitch,
+                spec: VehicleJointSpec {
+                    kind: VehicleJointKind::Hitch, vehicle_a: car, target: VehicleJointTarget::Vehicle(trailer),
+                    anchor_a: [0., -90., 0.], anchor_b: [0., 90., 0.],
+                    rest_length: 0., break_force: 0., winch_speed: 0.,
+                },
+            });
+            st.doors.configure(o, car, true, 4.);
+            let v = st.vehicles.get_mut(&car).unwrap();
+            let pid = v.phys_id;
+            let spec = to_phys_spawn_spec(&v.spec, [0.; 3], Quat::IDENTITY.to_array(), v.engine_stage, v.armor_tier);
+            v.body = Some(from);
+            if !elsewhere { phys.world.add_vehicle(pid, spec).unwrap(); }
+            st.joints.get_mut(&hitch).unwrap().body = Some(from);
+            drop(st);
+            b.engine_mount_actor(car, 0, PLAYER_REF).unwrap();
+            let mut st = b.lock();
+            let m = st.mount_for(car, PLAYER_REF).unwrap();
+            assert!(st.relocate(&mut phys, &m, 2, [20.; 3], Quat::IDENTITY.to_array()));
+            assert!(phys.world.vehicle_state(pid).is_none());
+            assert!(st.vehicles[&car].body.is_none() && !st.joints.contains_key(&hitch));
+            assert_eq!(st.pending_despawn_phys.contains(&(from, car, pid)), elsewhere);
+            assert!(matches!(st.pending_joint_broken_events.pop(),
+                Some((None, EventV02::VehicleJointBroken { reason, .. })) if reason == "endpoint-removed"));
+        }
     }
     #[test]
     fn host_or_guest_title_still_requires_driver_and_exterior_reach() {

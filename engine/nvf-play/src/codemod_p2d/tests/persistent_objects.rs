@@ -1411,3 +1411,262 @@ fn a_driver_waits_at_the_arrival_while_a_gate_trip_is_under_way() {
         assert_eq!(world.resource::<crate::furniture::PlayerSeat>().hold, Some(ARRIVAL));
     }
 }
+
+fn away_fixture() -> (World, Phase2dBridge, OwnerScope, HandleToken, u32) {
+    let b = Phase2dBridge::new();
+    let own = owner("islands");
+    define(&b, &own, false);
+    let t = persistent(&b, &own, 1, "one");
+    let mut world = vehicle_world(&b);
+    let play = crate::script_draw::tests::play_over(&[]);
+    world.insert_resource(crate::sim::SimState::new(play.lo, play.schema, play.index));
+    world.insert_resource(play);
+    world.insert_resource(crate::coop_tables::Tables { on: true, host: true, ..default() });
+    world.init_resource::<crate::phys::PhysState>();
+    world.init_resource::<crate::phys::StagedPhys>();
+    world.init_resource::<Time>();
+    world.init_resource::<Messages<crate::OpenContainer>>();
+    world.init_resource::<NextState<crate::PlayState>>();
+    world.insert_resource(State::new(crate::PlayState::Playing));
+    away_road(&mut world.resource_mut::<crate::phys::PhysState>());
+    b.engine_mount_actor(t, 0, 42).unwrap();
+    b.bind_remote_rider(t, 1, 42);
+    world.run_system_once(pre_physics_vehicles).unwrap();
+    let pid = b.lock().vehicles[&t].phys_id;
+    (world, b, own, t, pid)
+}
+
+fn away_road(p: &mut crate::phys::PhysState) {
+    for (x, y) in crate::phys::cells::wanted((0, 0)) {
+        p.cells.insert(crate::phys::cells::PhysCell::Exterior(x, y), default());
+    }
+}
+
+fn away_travel(world: &mut World, to: crate::Location) {
+    let d = world.resource::<crate::PlayWorld>().0;
+    assert!(world.resource_mut::<crate::phys::PhysState>().travel_cars(&d, to, [5.; 3]));
+}
+
+#[test]
+fn away_walk_indoors_and_back_keeps_momentum_telemetry_and_seat() {
+    use crate::phys::PhysState;
+    let (mut w, b, own, t, pid) = away_fixture();
+    let id = w.resource::<PhysState>().instance;
+    assert_eq!(b.body_owner(pid), Some((t, id)));
+    {
+        let mut p = w.resource_mut::<PhysState>();
+        assert_eq!(p.other_worlds(None).count(), 0);
+        assert!(p.world.apply_vehicle_hit_response(pid, [2., 0., 0.], [0., 0., 0.2]));
+    }
+    away_travel(&mut w, crate::Location { world: 0, interior: Some(9) });
+    b.lock().apply_command(own.clone(), Phase2dCommand::ApplyForce {
+        token: t, force: [9000., 0., 0.], local_point: [0.; 3],
+    });
+    b.lock().apply_command(own, Phase2dCommand::ApplyTorque { token: t, torque: [0., 0., 200.] });
+    w.run_system_once(pre_physics_vehicles).unwrap();
+    let drawn;
+    let before = {
+        let mut main = w.resource_mut::<PhysState>();
+        assert!(main.world.vehicle_state(pid).is_none());
+        let p = main.owner_mut(None, id).unwrap();
+        assert!(p.player.is_none());
+        assert_eq!(p.world.driven_vehicle_anchors().len(), 2);
+        p.world.step();
+        // The driver is shown the pose between the last two steps, as in the host's place.
+        drawn = p.world.drawn_vehicle_pose(pid, p.draw_alpha()).unwrap();
+        p.world.vehicle_state(pid).unwrap()
+    };
+    assert!(before.linear_vel[0] > 0.);
+    w.run_system_once(post_physics_vehicles).unwrap();
+    {
+        let st = b.lock();
+        let state = &st.vehicles[&t].last_state;
+        assert_eq!((state.pos, state.rot), drawn);
+        assert_eq!(state.linear_vel, before.linear_vel);
+    }
+    assert_eq!(b.lock().vehicles[&t].seats[0], Some(42));
+    assert!(b.render_snapshot().is_empty());
+    assert!(w.resource::<crate::furniture::PlayerSeat>().hold.is_none());
+    away_travel(&mut w, crate::Location { world: 0, interior: None });
+    w.run_system_once(pre_physics_vehicles).unwrap();
+    let mut main = w.resource_mut::<PhysState>();
+    assert_eq!(main.instance, id);
+    assert_eq!(main.other_worlds(None).count(), 0);
+    let after = main.world.vehicle_state(pid).unwrap();
+    assert_eq!((before.pos, before.linear_vel, before.angular_vel), (after.pos, after.linear_vel, after.angular_vel));
+    assert_eq!(b.body_owner(pid), Some((t, id)));
+}
+
+#[test]
+fn away_move_waits_for_road_then_commits_once_and_ignores_stale_work() {
+    use crate::phys::PhysState;
+    let (mut w, b, own, t, pid) = away_fixture();
+    let old = w.resource::<PhysState>().instance;
+    let pos = [250., 250., 100.];
+    b.lock().apply_command(own.clone(), Phase2dCommand::SetPose {
+        token: t, pos, rot: None, world: Some(8),
+    });
+    w.run_system_once(pre_physics_vehicles).unwrap();
+    assert_eq!(b.body_owner(pid), Some((t, old)));
+    assert_eq!(b.lock().vehicles[&t].object.as_ref().unwrap().space, Some(SavedObjectSpace::Exterior(0)));
+    let new = {
+        let mut main = w.resource_mut::<PhysState>();
+        let p = main.other_worlds(None).next().unwrap();
+        assert!(p.world.vehicle_state(pid).is_none());
+        away_road(p);
+        p.instance
+    };
+    b.set_remote_driver_controls(t, VehicleControls { throttle: 1., ..default() });
+    b.lock().apply_command(own, Phase2dCommand::ApplyForce { token: t, force: [99.; 3], local_point: [0.; 3] });
+    w.run_system_once(pre_physics_vehicles).unwrap();
+    assert_eq!(b.body_owner(pid), Some((t, new)));
+    {
+        let st = b.lock();
+        let v = &st.vehicles[&t];
+        assert!(v.teleport.is_none() && v.pending_forces.is_empty() && v.remote_controls.is_none());
+        assert_eq!(v.seats[0], Some(42));
+        assert_eq!(v.object.as_ref().unwrap().space, Some(SavedObjectSpace::Exterior(8)));
+    }
+    let save = b.build_save_section(w.resource::<crate::sim::SimState>()).unwrap();
+    assert_eq!(save.vehicles.len(), 1);
+    assert_eq!(save.vehicles[0].pos, pos);
+    b.lock().pending_despawn_phys.extend([(old, t, pid), (new, HandleToken::new(99).unwrap(), pid)]);
+    w.run_system_once(pre_physics_vehicles).unwrap();
+    {
+        let mut main = w.resource_mut::<PhysState>();
+        assert!(main.world.vehicle_state(pid).is_none());
+        let p = main.owner_mut(None, new).unwrap();
+        assert!(p.world.vehicle_state(pid).is_some());
+        assert_eq!(p.world.driven_vehicle_anchors().len(), 2);
+    }
+    b.lock().retire_vehicle(t);
+    w.run_system_once(pre_physics_vehicles).unwrap();
+    assert!(w.resource_mut::<PhysState>().owner_mut(None, new).unwrap().world.vehicle_state(pid).is_none());
+}
+
+#[test]
+fn away_rejected_insertion_preserves_source_and_its_record() {
+    use crate::phys::PhysState;
+    let (mut w, b, _, t, pid) = away_fixture();
+    let d = w.resource::<crate::PlayWorld>().0;
+    let mut main = w.resource_mut::<PhysState>();
+    let from = main.instance;
+    let before = main.world.vehicle_state(pid).unwrap();
+    let to = main.pin_car(None, &d, 8, before.pos).unwrap();
+    away_road(main.owner_mut(None, to).unwrap());
+    let request = worlds::Move { from, to: 8, pos: before.pos, rot: [f32::NAN; 4] };
+    assert!(!b.lock().commit_car_move(&mut main, None, t, request, to));
+    assert_eq!(b.body_owner(pid), Some((t, from)));
+    assert_eq!(main.world.vehicle_state(pid).unwrap().pos, before.pos);
+    assert!(main.owner_mut(None, to).unwrap().world.vehicle_state(pid).is_none());
+    assert_eq!(b.lock().vehicles[&t].object.as_ref().unwrap().space, Some(SavedObjectSpace::Exterior(0)));
+}
+
+#[test]
+fn away_coupled_anonymous_trailer_stays_in_solver_and_refuses_split() {
+    use crate::phys::PhysState;
+    let (mut w, b, own, tractor, pid) = away_fixture();
+    let trailer = spawn(&b, &own, 2);
+    let hitch = HandleToken::new(3).unwrap();
+    b.lock().apply_command(own.clone(), Phase2dCommand::AttachVehicleJoint {
+        token: hitch, spec: VehicleJointSpec {
+            kind: VehicleJointKind::Hitch, vehicle_a: tractor,
+            target: VehicleJointTarget::Vehicle(trailer),
+            anchor_a: [0., -90., 0.], anchor_b: [0., 90., 0.],
+            rest_length: 0., break_force: 0., winch_speed: 0.,
+        },
+    });
+    w.run_system_once(pre_physics_vehicles).unwrap();
+    let id = w.resource::<PhysState>().instance;
+    assert_eq!(b.lock().joints[&hitch].body, Some(id));
+    away_travel(&mut w, crate::Location { world: 2, interior: None });
+    b.lock().apply_command(own, Phase2dCommand::SetPose {
+        token: tractor, pos: [100.; 3], world: Some(2), rot: None,
+    });
+    w.run_system_once(pre_physics_vehicles).unwrap();
+    assert_eq!(b.body_owner(pid), Some((tractor, id)));
+    assert_eq!(b.lock().vehicles[&trailer].body, Some(id));
+    assert_eq!(b.lock().vehicles[&trailer].origin, Some(0));
+    assert_eq!(b.lock().joints[&hitch].body, Some(id));
+    b.lock().retire_vehicle(trailer);
+    w.run_system_once(pre_physics_vehicles).unwrap();
+    let mut main = w.resource_mut::<PhysState>();
+    let p = main.owner_mut(None, id).unwrap();
+    assert!(!p.world.remove_vehicle_joint(hitch.get()));
+    assert!(p.world.vehicle_state(pid).is_some());
+}
+
+#[test]
+fn away_a_move_with_the_host_aboard_is_the_hosts_own_trip() {
+    let (_w, b, own, t, _) = away_fixture();
+    let to = |world| Phase2dCommand::SetPose { token: t, pos: [9.; 3], rot: None, world: Some(world) };
+    b.lock().apply_command(own.clone(), to(2));
+    assert!(b.lock().vehicles[&t].crossing.is_some(), "a friend alone waits for the ground there");
+    b.engine_dismount_actor(t, 42).unwrap();
+    b.engine_mount_actor(t, 0, PLAYER_REF).unwrap();
+    b.lock().apply_command(own, to(2));
+    let st = b.lock();
+    assert!(st.vehicles[&t].crossing.is_none());
+    assert_eq!(st.vehicles[&t].last_state.pos, [9.; 3]);
+}
+
+#[test]
+fn away_guest_transition_removes_authority_and_cancels_transfer() {
+    use crate::phys::PhysState;
+    let (mut w, b, own, t, pid) = away_fixture();
+    let id = w.resource::<PhysState>().instance;
+    away_travel(&mut w, crate::Location { world: 2, interior: None });
+    w.run_system_once(pre_physics_vehicles).unwrap();
+    b.lock().apply_command(own, Phase2dCommand::SetPose {
+        token: t, pos: [10.; 3], world: Some(7), rot: None,
+    });
+    b.set_coop_guest_mode(true);
+    w.run_system_once(pre_physics_vehicles).unwrap();
+    let mut p = w.resource_mut::<PhysState>();
+    assert!(p.owner_mut(None, id).unwrap().world.vehicle_state(pid).is_none());
+    assert!(p.world.vehicle_state(pid).is_none());
+    assert_eq!(p.other_worlds(None).count(), 1);
+    assert!(b.lock().vehicles[&t].crossing.is_none());
+}
+
+#[test]
+fn away_same_place_teleport_then_park_and_restore_never_targets_the_host() {
+    use crate::phys::PhysState;
+    let (mut w, b, own, t, pid) = away_fixture();
+    let id = w.resource::<PhysState>().instance;
+    away_travel(&mut w, crate::Location { world: 3, interior: None });
+    let at = [111., 222., 333.];
+    b.lock().apply_command(own, Phase2dCommand::SetPose { token: t, pos: at, rot: None, world: None });
+    w.run_system_once(pre_physics_vehicles).unwrap();
+    {
+        let mut main = w.resource_mut::<PhysState>();
+        assert!(main.world.vehicle_state(pid).is_none());
+        let p = main.owner_mut(None, id).unwrap();
+        let actual = p.world.vehicle_state(pid).unwrap().pos;
+        assert!(Vec3::from_array(actual).distance(Vec3::from_array(at)) < 0.01);
+    }
+    b.engine_dismount_actor(t, 42).unwrap();
+    w.run_system_once(pre_physics_vehicles).unwrap();
+    assert!(b.lock().vehicles[&t].parked);
+    assert!(w.resource_mut::<PhysState>().owner_mut(None, id).unwrap().world.vehicle_state(pid).is_none());
+    b.restore_from_save(None);
+    w.run_system_once(pre_physics_vehicles).unwrap();
+    assert!(w.resource_mut::<PhysState>().owner_mut(None, id).is_none());
+}
+
+#[test]
+fn away_solo_and_host_local_seat_leave_no_car_world() {
+    use crate::phys::PhysState;
+    let (mut w, b, _, t, pid) = away_fixture();
+    b.engine_dismount_actor(t, 42).unwrap();
+    b.engine_mount_actor(t, 0, PLAYER_REF).unwrap();
+    let d = w.resource::<crate::PlayWorld>().0;
+    for on in [true, false] {
+        w.resource_mut::<crate::coop_tables::Tables>().on = on;
+        w.run_system_once(pre_physics_vehicles).unwrap();
+        let mut p = w.resource_mut::<PhysState>();
+        assert!(!p.travel_cars(&d, crate::Location { world: 2, interior: None }, [0.; 3]));
+        assert!(p.world.vehicle_state(pid).is_some());
+        assert_eq!(p.other_worlds(None).count(), 0);
+    }
+}

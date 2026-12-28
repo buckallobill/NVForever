@@ -40,6 +40,7 @@ pub mod cells;
 pub mod deck;
 pub mod deferred;
 pub mod drawn;
+pub(crate) mod away;
 mod loader;
 pub mod prepare;
 pub mod sinking;
@@ -81,6 +82,14 @@ pub const CELLS_BEHIND_LOADING_SCREEN: usize = 8;
 /// keeps the player's capsule out (or `world.queries()` after `world.update_queries()`).
 #[derive(Resource)]
 pub struct PhysState {
+    pub(crate) instance: away::Instance,
+    // Only the current state holds the directory. A preview borrows its entry.
+    away: BTreeMap<u32, Box<PhysState>>,
+    cars: Option<Box<away::Lease>>,
+    away_tick: Option<u64>,
+    away_turn: usize,
+    car_pin: bool,
+    pub(crate) car_arrivals: Vec<[f32; 3]>,
     /// Increments after physics applies a player travel, including within one space.
     pub travel_serial: u64,
     /// The world; its frame's last step may run on a thread of its own, and every way in
@@ -304,6 +313,13 @@ impl PhysState {
     /// A state around physics world `world`: nothing loaded, no worldspace set.
     fn with_world(world: PhysWorld) -> PhysState {
         PhysState {
+            instance: away::Instance::fresh(),
+            away: BTreeMap::new(),
+            cars: None,
+            away_tick: None,
+            away_turn: 0,
+            car_pin: false,
+            car_arrivals: Vec::new(),
             travel_serial: 0,
             placed_at: None,
             moved_within: false,
@@ -831,12 +847,16 @@ pub fn group_pose(anim: &fnv_collide::anim::ModelAnim, drawn: Option<&(String, f
 /// choice: a lift or a drawbridge carries and stops actors; a door's leaf is not solid
 /// while it swings, `DoorMotion::swinging`]. Their drawn floors are not used
 /// (`prepare::reference`): those are the file's unposed geometry.
-fn pose_groups(poses: Option<Res<ObjectPoses>>, script: Option<Res<crate::script::ScriptState>>, mut phys: ResMut<PhysState>) {
-    if phys.animated.is_empty() {
-        return;
-    }
+fn pose_groups(poses: Option<Res<ObjectPoses>>, script: Option<Res<crate::script::ScriptState>>,
+    mut phys: ResMut<PhysState>, mut staged: Option<ResMut<StagedPhys>>) {
     let anims = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game.anims);
-    phys.pose_animated(poses.as_deref(), |id| anims.and_then(|a| a.asked(FormId(id))).map(|(_, n)| n));
+    let pose = |p: &mut PhysState| {
+        if !p.animated.is_empty() {
+            p.pose_animated(poses.as_deref(), |id| anims.and_then(|a| a.asked(FormId(id))).map(|(_, n)| n));
+        }
+    };
+    pose(&mut phys);
+    for p in phys.other_worlds(staged.as_deref_mut()) { pose(p); }
 }
 
 impl PhysState {
@@ -3172,6 +3192,7 @@ impl PhysState {
             self.unload(c);
         }
         self.bike_anchors.clear();
+        self.car_arrivals.clear();
         if matches!(space, Space::Interior(_)) {
             self.world.leave_exterior_stream();
         }
@@ -3201,6 +3222,10 @@ impl PhysState {
         known.extend(self.loader.pending());
         let mut anchors = self.world.driven_vehicle_anchors();
         anchors.extend_from_slice(&self.bike_anchors);
+        if let Some(lease) = &self.cars {
+            anchors.extend_from_slice(&lease.anchors);
+        }
+        anchors.extend_from_slice(&self.car_arrivals);
         if self.world.careful_falls() {
             anchors.extend(self.world.thrown_ragdoll_anchors(fnv_sim::FormId::PLAYER_REF.0));
         }
@@ -3415,6 +3440,7 @@ impl PhysState {
         let mut world = PhysWorld::new(self.world.params);
         world.mod_physics = self.world.mod_physics;
         world.set_standalone_hit_volumes(self.world.standalone_hit_volumes());
+        world.take_over_gravity(&self.world);
         let mut s = PhysState {
             models: self.models.clone(),
             reach_by_world: self.reach_by_world.clone(),
@@ -3465,7 +3491,37 @@ impl PhysState {
     /// holding the player is the caller's to let go (`crate::furniture::PlayerSeat::travelled`)
     /// [design, #5771].
     pub fn swap_place(&mut self, staged: &mut PhysState, a: SwapArrival) -> [f32; 3] {
+        self.exchange(staged, a.feet);
+        // The arrival rule starts the step clock again, as door travel does; this one stays.
+        let clock = self.stepper;
+        let how = match self.arrive_player(a.feet).support {
+            Some(h) => format!("put down by the arrival rule, floor z {:.2} (shell {:.2})", h.point[2], h.shell),
+            None => "put down by the arrival rule, no floor found".to_string(),
+        };
+        self.stepper = clock;
+        self.placed_at = self.player.as_ref().map(|c| c.feet);
+        let feet = self.player.as_ref().map_or(a.feet, |c| c.feet);
+        info!(
+            "physics: places swapped: the player {how} at ({:.0}, {:.0}, {:.2}), heading {:.0}, in {}; {} left with {} cells loaded",
+            feet[0],
+            feet[1],
+            feet[2],
+            a.heading_deg,
+            place_name(self.location()),
+            place_name(staged.location()),
+            staged.cells.len()
+        );
+        feet
+    }
+
+    fn exchange(&mut self, staged: &mut PhysState, feet: [f32; 3]) {
+        staged.finish_lease("promote");
         std::mem::swap(self, staged);
+        std::mem::swap(&mut self.away, &mut staged.away);
+        std::mem::swap(&mut self.away_turn, &mut staged.away_turn);
+        if staged.car_pin { staged.bike_anchors.clear(); }
+        staged.car_arrivals.clear();
+        staged.start_lease();
         std::mem::swap(&mut self.stepper, &mut staged.stepper);
         std::mem::swap(&mut self.player_sink, &mut staged.player_sink);
         std::mem::swap(&mut self.sinks_owed, &mut staged.sinks_owed);
@@ -3480,17 +3536,9 @@ impl PhysState {
         self.ref_cell_or_created_rev = self.ref_cell_or_created_rev.max(staged.ref_cell_or_created_rev).wrapping_add(1);
         self.refs_built = self.refs_built.max(staged.refs_built) + 1;
         if let Some(c) = staged.player.take() {
-            self.player = Some(self.world.move_character_to(&mut staged.world, c, a.feet, [0.0; 3]));
+            self.player = Some(self.world.move_character_to(&mut staged.world, c, feet, [0.0; 3]));
         }
         staged.player_script_vel.clear();
-        // The arrival rule starts the step clock again, as door travel does; this one stays.
-        let clock = self.stepper;
-        let how = match self.arrive_player(a.feet).support {
-            Some(h) => format!("put down by the arrival rule, floor z {:.2} (shell {:.2})", h.point[2], h.shell),
-            None => "put down by the arrival rule, no floor found".to_string(),
-        };
-        self.stepper = clock;
-        self.placed_at = self.player.as_ref().map(|c| c.feet);
         for id in staged.npcs.keys().copied().collect::<Vec<_>>() {
             staged.remove_npc(id);
         }
@@ -3504,19 +3552,8 @@ impl PhysState {
             staged.world.remove_actor_volume(id);
         }
         staged.world.release_grip(None);
+        self.take_over_mod_shapes(staged);
         (self.staged_at, staged.staged_at) = (None, None);
-        let feet = self.player.as_ref().map_or(a.feet, |c| c.feet);
-        info!(
-            "physics: places swapped: the player {how} at ({:.0}, {:.0}, {:.2}), heading {:.0}, in {}; {} left with {} cells loaded",
-            feet[0],
-            feet[1],
-            feet[2],
-            a.heading_deg,
-            place_name(self.location()),
-            place_name(staged.location()),
-            staged.cells.len()
-        );
-        feet
     }
 }
 
@@ -3627,6 +3664,9 @@ fn sync_land_friction(
         }),
     };
     phys.world.set_land_friction(value);
+    for p in phys.away.values_mut() {
+        p.world.set_land_friction(value);
+    }
     if let Some(destination) = staged.0.as_deref_mut() {
         destination.world.set_land_friction(value);
     }
@@ -3656,6 +3696,9 @@ pub(crate) fn follow_mods(
     let on = crate::codemods::Launch::vehicle_mods_on(Some(&launch), script.as_deref(), false);
     if phys.world.mod_physics != on {
         phys.world.mod_physics = on;
+        for p in phys.away.values_mut() {
+            p.world.mod_physics = on;
+        }
         if let Some(next) = staged.and_then(|s| s.into_inner().0.as_deref_mut()) {
             next.world.mod_physics = on;
         }
@@ -3707,7 +3750,10 @@ fn travel(
         Some(id) => Space::Interior(id),
         None => Space::Exterior,
     };
-    phys.reset(space);
+    let exchanged = phys.travel_cars(&d, to, t.feet);
+    if !exchanged {
+        phys.reset(space);
+    }
     if to.world != phys.worldspace {
         info!("physics: worldspace {:08X} -> {:08X} ({})", phys.worldspace, to.world, world_name(&d, to.world));
         phys.set_world(&d, to.world);
@@ -3722,7 +3768,18 @@ fn travel(
     // The memory before the cells come in (#5687: a game ran out of memory a second after a
     // travel; `crate::mem_status`).
     info!("travel: memory before it: {}", crate::mem_status::MemNow::read());
-    phys.load_arrival(&ctx, t.feet);
+    if exchanged {
+        // Promotion can find some or all of the neighbourhood live already.
+        if let Some(id) = to.interior {
+            phys.load(&ctx, PhysCell::Interior(id));
+        } else {
+            for (x, y) in cells::wanted(cell_of(t.feet[0], t.feet[1])) {
+                phys.load(&ctx, PhysCell::Exterior(x, y));
+            }
+        }
+    } else {
+        phys.load_arrival(&ctx, t.feet);
+    }
     let mut installed_shell_trimesh = false;
     let mut shell_default_spawn: Option<[f32; 3]> = None;
     if let Some(ref bridge3b) = p3b {
@@ -3882,7 +3939,7 @@ fn ref_changed(
     }
     let moved: BTreeSet<u32> = repose.read().map(|m| m.form_id).collect();
     let staged = staged.0.as_deref_mut();
-    if ids.is_empty() && moved.is_empty() && phys.repose_pending.is_empty() && staged.as_ref().is_none_or(|s| s.repose_pending.is_empty()) {
+    if ids.is_empty() && moved.is_empty() && phys.repose_pending.is_empty() && phys.away.values().all(|s| s.repose_pending.is_empty()) && staged.as_ref().is_none_or(|s| s.repose_pending.is_empty()) {
         return;
     }
     let now = time.elapsed_secs_f64();
@@ -3895,13 +3952,13 @@ fn ref_changed(
     }
     phys.flush_reposes(&ctx, now);
     // The staged place's too (seamless doors, #5771): the references its cells hold.
-    if let Some(s) = staged {
-        for id in ids {
+    for s in staged.into_iter().chain(phys.away.values_mut().map(Box::as_mut)) {
+        for &id in &ids {
             if s.holds(id) {
                 s.sync_ref(&ctx, id);
             }
         }
-        for id in moved {
+        for &id in &moved {
             if s.holds(id) {
                 s.repose_ref(&ctx, id, now);
             }
@@ -3937,6 +3994,9 @@ fn destruction_models(
     if let Some(s) = staged.0.as_deref_mut().filter(|s| !s.destruction_idle(&want)) {
         s.set_destruction_models(&ctx, want.clone());
     }
+    for s in phys.away.values_mut().filter(|s| !s.destruction_idle(&want)) {
+        s.set_destruction_models(&ctx, want.clone());
+    }
     if phys.destruction_idle(&want) {
         return;
     }
@@ -3963,7 +4023,7 @@ pub(crate) fn piles_pass_their_corpses(mut phys: ResMut<PhysState>, script: Opti
 
 /// The settle write-back for dropped items ([`PhysState::settle_created`]) after the
 /// frame's fixed steps (in the player's chain, after its step).
-pub(crate) fn settle_created(d: Res<PlayWorld>, mut sim: ResMut<SimState>, mut phys: ResMut<PhysState>, mut rate: Option<ResMut<crate::phys_rate::PhysRate>>) {
+pub(crate) fn settle_created(d: Res<PlayWorld>, mut sim: ResMut<SimState>, mut phys: ResMut<PhysState>, mut staged: Option<ResMut<StagedPhys>>, mut rate: Option<ResMut<crate::phys_rate::PhysRate>>) {
     // Owed by a step whose last step ran off the chain (`deferred`): first, as it would
     // have been done at the end of the player's step, right before this system.
     if std::mem::take(&mut phys.sinks_owed) {
@@ -3974,6 +4034,9 @@ pub(crate) fn settle_created(d: Res<PlayWorld>, mut sim: ResMut<SimState>, mut p
     // frame's `crate::phys_rate` pace reads it.
     if let (Some(secs), Some(r)) = (phys.world.take_step_secs(), rate.as_deref_mut()) {
         r.frame_secs = Some(r.frame_secs.unwrap_or(0.0) + secs);
+    }
+    if phys.away_tick.is_some() {
+        phys.finish_car_steps(staged.as_deref_mut(), &d, &mut sim);
     }
     phys.moved_now = if phys.placed_dynamic.is_empty() { Vec::new() } else { phys.settle_placed(&mut sim.world) };
     // What is drawn between the steps this frame (after `settle_placed`, which marks
@@ -4029,7 +4092,7 @@ fn stage_events(
     mut travels: MessageReader<Travel>,
     d: Res<PlayWorld>,
     location: Res<Location>,
-    phys: Res<PhysState>,
+    mut phys: ResMut<PhysState>,
     mut staged: ResMut<StagedPhys>,
 ) {
     for e in events.read() {
@@ -4038,31 +4101,36 @@ fn stage_events(
                 if staged.0.as_ref().is_some_and(|s| same_place(s.location(), link.dest)) {
                     continue;
                 }
-                release_staged(&mut staged);
+                release_staged(&mut staged, &mut phys);
                 if same_place(link.dest, *location) {
                     info!("physics: nothing staged for door 0x{:08X}: it leads into {}, where the player is", link.door, place_name(link.dest));
                     continue;
                 }
-                staged.0 = Some(Box::new(phys.staged_like(&d, link.dest)));
+                staged.0 = phys.take_exterior(link.dest)
+                    .or_else(|| Some(Box::new(phys.staged_like(&d, link.dest))));
                 debug!("physics: staging {} for door 0x{:08X}", place_name(link.dest), link.door);
             }
             StageEvent::Restaged(_) => {}
-            StageEvent::Release { .. } => release_staged(&mut staged),
+            StageEvent::Release { .. } => release_staged(&mut staged, &mut phys),
         }
     }
     if travels.read().last().is_some() {
-        release_staged(&mut staged);
+        release_staged(&mut staged, &mut phys);
     }
 }
 
 /// Drop the staged place's physics: its loader's requests are cancelled and the state is
 /// freed on a thread of its own, so that freeing a world's bodies, shapes and tables never
 /// lands on a frame [design, #5771]. (If no thread can be made, it is freed here.)
-fn release_staged(staged: &mut StagedPhys) {
+fn release_staged(staged: &mut StagedPhys, main: &mut PhysState) {
     let Some(mut p) = staged.0.take() else { return };
-    p.loader.clear();
+    if p.cars.is_some() {
+        p.staged_at = None;
+        main.away.insert(p.worldspace, p);
+        return;
+    }
     debug!("physics: staged {} released with {} cells loaded", place_name(p.location()), p.cells.len());
-    let _ = std::thread::Builder::new().name("nvf-phys-release".into()).spawn(move || drop(p));
+    away::free(p);
 }
 
 /// Keep the staged place's cells loaded around its arrival (seamless doors, #5771):
@@ -4072,9 +4140,17 @@ fn release_staged(staged: &mut StagedPhys) {
 /// this, has finished). Not while the staged door leads elsewhere than the staged place (it
 /// would load the wrong squares): [`staged_ready`] stays false then. A frame it takes more
 /// than [`SLOW_STAGED_MS`] of is logged (#5771 review N8: it runs in play).
-fn stream_staged(d: Res<PlayWorld>, sim: Res<SimState>, data: Option<Res<GameData>>, link: Option<Res<Staged>>, mut staged: ResMut<StagedPhys>) {
+fn stream_staged(d: Res<PlayWorld>, sim: Res<SimState>, data: Option<Res<GameData>>, link: Option<Res<Staged>>, mut staged: ResMut<StagedPhys>, mut phys: ResMut<PhysState>) {
+    let preview = link.as_deref().and_then(|l| l.place.as_ref())
+        .filter(|p| staged.0.as_ref().is_some_and(|s| same_place(p.link.dest, s.location())))
+        .map(|p| p.link.arrival.0);
+    if !phys.away.is_empty() || staged.0.as_ref().is_some_and(|s| s.cars.is_some()) {
+        let ctx = LoadCtx { d: &d, sim: &sim, data: data.as_deref() };
+        phys.stream_cars(&mut staged, preview, &ctx);
+    }
     let Some(s) = staged.0.as_deref_mut() else { return };
-    let Some(at) = link.as_deref().and_then(|l| l.place.as_ref()).filter(|p| same_place(p.link.dest, s.location())).map(|p| p.link.arrival.0) else { return };
+    if s.cars.is_some() { return; }
+    let Some(at) = preview else { return };
     let ctx = LoadCtx { d: &d, sim: &sim, data: data.as_deref() };
     let (t0, had) = (std::time::Instant::now(), s.cells.len());
     s.stream_ahead(&ctx, at, CELLS_PER_FRAME);
@@ -4105,6 +4181,7 @@ fn step_staged(
     mut staged: ResMut<StagedPhys>,
 ) {
     let Some(s) = staged.0.as_deref_mut() else { return };
+    if s.cars.is_some() { return; }
     if *state.get() != crate::PlayState::Playing {
         return;
     }
@@ -4227,12 +4304,17 @@ fn report(mut exit: MessageReader<AppExit>, phys: Res<PhysState>, f: Res<FrameTi
 /// Move the keyframed bodies of the loaded doors to their animation's pose
 /// (`crate::doors`), not solid while the door swings, registering doors the renderer has
 /// not drawn yet.
-fn pose_doors(sim: Res<SimState>, mut doors: ResMut<crate::doors::Doors>, mut phys: ResMut<PhysState>) {
-    let phys = &mut *phys;
+fn pose_doors(sim: Res<SimState>, mut doors: ResMut<crate::doors::Doors>, mut phys: ResMut<PhysState>,
+    mut staged: Option<ResMut<StagedPhys>>) {
+    pose_in(&sim, &mut doors, &mut phys);
+    for p in phys.other_worlds(staged.as_deref_mut()) { pose_in(&sim, &mut doors, p); }
+}
+
+fn pose_in(sim: &SimState, doors: &mut crate::doors::Doors, phys: &mut PhysState) {
     for (&id, d) in phys.doors.iter_mut() {
         if doors.get(id).is_none() {
             let Some(timing) = d.timing() else { continue };
-            doors.register(id, crate::doors::initial_open(Some(&sim), id, d.open_by_default), timing);
+            doors.register(id, crate::doors::initial_open(Some(sim), id, d.open_by_default), timing);
         }
         let Some(door) = doors.get(id) else { continue };
         let (open, time) = door.motion.pose();

@@ -143,6 +143,9 @@ fn apply(
                 let own = *gravity.get_or_insert_with(|| p.world.script_gravity());
                 let to = v.unwrap_or(own);
                 p.world.set_script_gravity(to);
+                for other in p.other_worlds(None) {
+                    other.world.set_script_gravity(to);
+                }
                 info!("jip physics: the moving bodies' gravity {to:?}");
             }
             PhysRequest::Shove { r, dir, speed } => {

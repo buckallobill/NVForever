@@ -2129,3 +2129,76 @@ fn phys_state_apply_script_velocity_overlay_and_reset() {
     p.reset(Space::Exterior);
     assert!(p.player_script_vel.is_empty());
 }
+
+#[test]
+fn away_preview_release_and_return_preserve_one_solver_and_one_clock() {
+    let d = play_data();
+    let mut sim = sim();
+    let mut p = state(false);
+    let mut stage = StagedPhys::default();
+    let at = centre(0, 0);
+    let main = p.instance;
+    let id = p.pin_car(Some(&mut stage), &d, 7, at).unwrap();
+    assert_eq!(p.pin_car(Some(&mut stage), &d, 7, centre(8, 0)), Some(id));
+    assert_eq!(p.away.len(), 1);
+    assert!(p.take_exterior(Location { world: 7, interior: Some(7) }).is_none());
+    stage.0 = p.take_exterior(Location { world: 7, interior: None });
+    assert_eq!(p.pin_car(Some(&mut stage), &d, 7, at), Some(id));
+    assert!(p.away.is_empty());
+    p.stream_cars(&mut stage, Some(centre(20, 0)), &LoadCtx { d: &d, sim: &sim, data: None });
+    let s = stage.0.as_mut().unwrap();
+    s.finish_loading(&LoadCtx { d: &d, sim: &sim, data: None });
+    for x in [0, 8, 20] { assert!(s.ready_around(centre(x, 0))); }
+    // Somebody beyond the open door goes on moving though a friend's car is there too.
+    let s = stage.0.as_mut().unwrap();
+    assert!(s.add_npc_in_air(7, [at[0], at[1], 900.]));
+    p.finish_car_steps(Some(&mut stage), &d, &mut sim);
+    assert_eq!(stage.0.as_ref().unwrap().world.steps(), 0);
+    assert_eq!(stage.0.as_ref().unwrap().npcs[&7].ch.feet[2], 900.);
+    p.away_tick = Some(p.world.steps());
+    for _ in 0..3 { p.world.step(); }
+    p.finish_car_steps(Some(&mut stage), &d, &mut sim);
+    p.finish_car_steps(Some(&mut stage), &d, &mut sim);
+    assert_eq!(stage.0.as_ref().unwrap().world.steps(), 3);
+    assert!(stage.0.as_ref().unwrap().npcs[&7].ch.feet[2] < 900.);
+    release_staged(&mut stage, &mut p);
+    assert_eq!(p.away[&7].instance, id);
+    assert_eq!(p.pin_car(None, &d, 0, at), Some(main));
+    assert!(p.travel_cars(&d, Location { world: 7, interior: None }, at));
+    assert_eq!(p.instance, id);
+    assert_eq!(p.away[&0].instance, main);
+    assert!(p.travel_cars(&d, Location { world: 0, interior: None }, at));
+    assert_eq!(p.instance, main);
+    assert!(p.away.is_empty());
+}
+
+#[test]
+fn away_capacity_pause_renewal_and_grace_expiry() {
+    let d = play_data();
+    let mut sim = sim();
+    let mut p = state(false);
+    let at = centre(0, 0);
+    for w in 1..away::MAX_AWAY_WORLDS as u32 {
+        assert!(p.pin_car(None, &d, w, at).is_some());
+    }
+    let first = p.away[&1].instance;
+    assert_eq!(p.pin_car(None, &d, 80, at), None);
+    assert_eq!(p.pin_car(None, &d, 1, at), Some(first));
+    p.begin_cars(None);
+    let advance = |p: &mut PhysState, sim: &mut SimState, n: usize| {
+        p.away_tick = Some(p.world.steps());
+        for _ in 0..n { p.world.step(); }
+        p.finish_car_steps(None, &d, sim);
+    };
+    p.world.set_step(1. / 60.);
+    advance(&mut p, &mut sim, 0);
+    advance(&mut p, &mut sim, 120);
+    assert_eq!(p.owner_mut(None, first).unwrap().world.steps(), 120);
+    assert_eq!(p.pin_car(None, &d, 1, at), Some(first));
+    advance(&mut p, &mut sim, 70);
+    assert_eq!(p.away.len(), 1);
+    p.begin_cars(None);
+    advance(&mut p, &mut sim, 181);
+    assert!(p.owner_mut(None, first).is_none());
+    assert_ne!(p.pin_car(None, &d, 1, at), Some(first));
+}

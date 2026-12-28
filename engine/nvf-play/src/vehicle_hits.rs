@@ -721,6 +721,7 @@ type HitBookkeeping<'w> = (
 /// The physics, simulation and script state the vehicle-hit system works against.
 type HitWorld<'w> = (
     Option<ResMut<'w, PhysState>>,
+    Option<ResMut<'w, crate::phys::StagedPhys>>,
     ResMut<'w, SimState>,
     Option<ResMut<'w, ScriptState>>,
 );
@@ -775,7 +776,7 @@ fn impact_info(hit: &PendingVehicleHit, dir: [f32; 3], damage: f32) -> HitInfo {
 /// so any gore / dismemberment checks queued here resolve in the same frame.
 pub(crate) fn apply_vehicle_hits(
     (time, combat, mut state, mut queue): HitBookkeeping,
-    (mut phys, mut sim, mut script): HitWorld,
+    (mut phys, mut staged, mut sim, mut script): HitWorld,
     (mut tables, mut shared, p2d, p2c, mut ride): VehicleSources,
     (mut stats, mut feedback, mut hud, parts, mut dm): HitCombatIo,
     (mut actor_hits, mut actor_pushes, mut knockbacks, mut forced): HitMessages,
@@ -787,33 +788,47 @@ pub(crate) fn apply_vehicle_hits(
     let mut pending = std::mem::take(&mut queue.pending);
 
     // Pull dynamic Phase 2D vehicle-actor hits from PhysWorld.
-    if let Some(p) = phys.as_deref_mut() {
-        for raw in p.world.drain_vehicle_actor_hits() {
-            let actor_id = p2c
-                .as_deref()
-                .map(|b| b.resolve_bridge_ref(raw.actor_id))
-                .unwrap_or(raw.actor_id);
-            let (vehicle_label, mass_kg, driver) = p2d
-                .as_deref()
-                .and_then(|b| b.vehicle_hit_info(raw.vehicle_id))
-                .unwrap_or_else(|| {
-                    (
-                        format!("vehicle_{:08X}", raw.vehicle_id),
-                        raw.vehicle_mass_kg,
-                        None,
-                    )
-                });
-            pending.push(PendingVehicleHit {
-                source: VehicleHitSource::PhysVehicle(raw.vehicle_id),
-                vehicle_label,
-                vehicle_mass_kg: mass_kg,
-                vehicle_vel_mps: raw.vehicle_vel_mps,
-                actor_id,
-                attacker: driver.map(FormId),
-                point: raw.point,
-                normal: raw.normal,
-            });
-        }
+    let mut offscreen = Vec::new();
+    if let Some(main) = phys.as_deref_mut() {
+        let main_id = main.instance;
+        let mut collect = |p: &mut PhysState| {
+            for raw in p.world.drain_vehicle_actor_hits() {
+                let origin = p2d.as_deref().and_then(|b| b.body_owner(raw.vehicle_id));
+                if origin.is_some_and(|(_, id)| id != p.instance)
+                    || (p.instance != main_id && origin.is_none()) { continue; }
+                let actor_id = p2c
+                    .as_deref()
+                    .map(|b| b.resolve_bridge_ref(raw.actor_id))
+                    .unwrap_or(raw.actor_id);
+                let (vehicle_label, mass_kg, driver) = p2d
+                    .as_deref()
+                    .and_then(|b| b.vehicle_hit_info(raw.vehicle_id))
+                    .unwrap_or_else(|| {
+                        (
+                            format!("vehicle_{:08X}", raw.vehicle_id),
+                            raw.vehicle_mass_kg,
+                            None,
+                        )
+                    });
+                let contact = PendingVehicleHit {
+                    source: VehicleHitSource::PhysVehicle(raw.vehicle_id),
+                    vehicle_label,
+                    vehicle_mass_kg: mass_kg,
+                    vehicle_vel_mps: raw.vehicle_vel_mps,
+                    actor_id,
+                    attacker: driver.map(FormId),
+                    point: raw.point,
+                    normal: raw.normal,
+                };
+                if p.instance == main_id {
+                    pending.push(contact);
+                } else {
+                    offscreen.push((origin, contact));
+                }
+            }
+        };
+        collect(main);
+        for p in main.other_worlds(staged.as_deref_mut()) { collect(p); }
     }
 
     let session = tables.as_deref().filter(|t| t.on);
@@ -892,7 +907,14 @@ pub(crate) fn apply_vehicle_hits(
 
     // Off unless a code mod asks for it (`vehicle-impacts`). A player is revived whole.
     let dismember = p2d.as_deref().is_some_and(|b| b.hit_dismember());
-    for hit in pending {
+    for (origin, hit) in pending.into_iter().map(|hit| (None, hit)).chain(offscreen) {
+        let mut source = phys.as_deref_mut();
+        if let Some((token, id)) = origin {
+            let VehicleHitSource::PhysVehicle(pid) = hit.source else { continue };
+            if p2d.as_deref().and_then(|b| b.body_owner(pid)) != Some((token, id)) { continue; }
+            source = source.and_then(|p| p.owner_mut(staged.as_deref_mut(), id));
+            if source.is_none() || hit.actor_id == FormId::PLAYER_REF.0 { continue; }
+        }
         let target = FormId(hit.actor_id);
         let Some(rt) = script.as_deref().and_then(|s| s.rt.as_ref()) else {
             continue;
@@ -936,7 +958,7 @@ pub(crate) fn apply_vehicle_hits(
             ActorMassClass::classify(is_creature, edid.as_deref(), base_name.as_deref(), scale);
         let target_mass_kg = mass_class.scaled_mass_kg(scale);
 
-        let actor_vel_mps = phys
+        let actor_vel_mps = source
             .as_deref()
             .and_then(|p| p.codemod_get_velocity(hit.actor_id))
             .unwrap_or_default()
@@ -970,7 +992,7 @@ pub(crate) fn apply_vehicle_hits(
         );
         match hit.source {
             VehicleHitSource::PhysVehicle(vid) => {
-                if let Some(p) = phys.as_deref_mut() {
+                if let Some(p) = source {
                     let jolt_scale = response.jolt_intensity * 0.45;
                     let jolt_angvel = [
                         -hit.normal[1] * jolt_scale,
