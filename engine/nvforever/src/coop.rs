@@ -834,6 +834,7 @@ impl Plugin for CoopPlugin {
         app.insert_resource(coop)
             .init_resource::<HoldLeave>()
             .add_message::<PuppetShot>()
+            .add_message::<nvf_play::crime::ItemsTaken>()
             .add_message::<nvf_play::terminal::TerminalLockedOut>()
             .add_message::<nvf_play::coop_voice::VoiceOut>()
             .add_message::<nvf_play::coop_voice::VoiceIn>()
@@ -914,6 +915,16 @@ impl Plugin for CoopPlugin {
             // Like send_uses, consume pickup notices outside a lobby too, so the first
             // shared frame cannot claim an item picked up in single player.
             .add_systems(Update, loot::tick.after(replication::replicate).before(follow_looks))
+            // Always, for the same reason: what a guest takes for itself is kept with its save.
+            .init_resource::<nvf_play::save::GuestLoot>()
+            .add_systems(
+                Update,
+                nvf_play::save::remember_guest_loot
+                    .after(nvf_play::PlaySet::Sync)
+                    .after(games::sync_lobby_settings)
+                    .after(progress::progress)
+                    .before(nvf_play::save::SaveSnapshotSystems),
+            )
             .add_systems(Update, late_throws.after(follow_npcs).run_if(coop_runs))
             .add_systems(Update, traps::traps.after(replication::replicate).run_if(coop_runs))
             .add_systems(Update, (replication::dismember_out.before(replication::replicate), replication::dismember_in.after(replication::replicate)).run_if(coop_runs))
@@ -7124,7 +7135,7 @@ mod tests {
         assert_eq!(coop.joining, Joining::Failed("That is not a lobby code: check it with the host.".into()));
     }
 
-    struct NoTransport;
+    pub(super) struct NoTransport;
     impl nvf_coop::seam::Transport for NoTransport {
         fn send_to(&self, bytes: &[u8], _to: std::net::SocketAddr) -> std::io::Result<usize> {
             Ok(bytes.len())
