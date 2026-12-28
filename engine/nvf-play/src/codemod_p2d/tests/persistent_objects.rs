@@ -134,6 +134,30 @@ fn an_omitted_trunk_rescues_unopened_cargo_and_an_unanswered_legacy_take() {
 }
 
 #[test]
+fn only_the_host_rescues_unmatched_legacy_takes_even_without_a_vehicle_section() {
+    let play = crate::script_draw::tests::play_over(&[]);
+    let sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+    let b = Phase2dBridge::new();
+    let owed = [(1, 7, 2), (1, 8, 3), (2, 7, 1), (2, 0, 5), (2, 9, -1), (0, 7, 1)];
+    for guest in [false, true] {
+        b.set_coop_guest_mode(guest);
+        let mut rescued = Vec::new();
+        let mut lost = None;
+        let section = b.collect_save_section(&sim, &owed, |net, inv| {
+            assert_eq!(net, None);
+            rescued.extend(inv.iter());
+        }, &mut lost);
+        assert!(section.is_none());
+        assert_eq!(lost.is_some(), !guest);
+        if guest {
+            assert!(rescued.is_empty());
+        } else {
+            assert_eq!(rescued, [(FormId(7), 2), (FormId(8), 3), (FormId(7), 1)]);
+        }
+    }
+}
+
+#[test]
 fn reverse_claim_preserves_identity_parked_inventory_damage_and_legacy_matching() {
     let play = crate::script_draw::tests::play_over(&[]);
     let sim = crate::sim::SimState::new(play.lo, play.schema, play.index);

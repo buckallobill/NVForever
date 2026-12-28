@@ -2652,8 +2652,15 @@ impl Phase2dBridge {
     ) -> Option<CodemodVehiclesSection> {
         let st = self.lock();
         if st.lost_trunk { *lost = Some(SAVE_NOT_WHOLE); }
-        // They are of the host's vehicles.
-        let owed = if st.coop_guest_mode { &[][..] } else { owed };
+        // Consume each host grant once, even when its whole trunk has to be rescued.
+        let mut takes = BTreeMap::<u64, Vec<(u32, u32)>>::new();
+        if !st.coop_guest_mode {
+            for &(net, item, count) in owed {
+                if net != 0 && item != 0 && count > 0 {
+                    takes.entry(net).or_default().push((item, count as u32));
+                }
+            }
+        }
         let mut rescue = |net, items: &[SavedVehicleTrunkItem]| {
             let mut cargo = fnv_sim::Inventory::new();
             for it in items {
@@ -2692,8 +2699,8 @@ impl Phase2dBridge {
                 *lost = Some(SAVE_NOT_WHOLE);
                 Vec::new()
             });
-            for &(_, item, count) in owed.iter().filter(|o| o.0 == v.token.get() && o.1 != 0 && o.2 > 0) {
-                persistence::put_back(&mut items, item, count as u32);
+            for (item, count) in takes.remove(&v.token.get()).into_iter().flatten() {
+                persistence::put_back(&mut items, item, count);
             }
             if vehicles.len() >= fnv_save::MAX_CODEMOD_SAVED_VEHICLES
                 || !is_valid_saved_vehicle_pose(v.last_state.pos, v.last_state.rot)
@@ -2712,6 +2719,20 @@ impl Phase2dBridge {
                 continue;
             }
             vehicles.push(objects::vehicle_snapshot(v, items));
+        }
+        // After keep_own_trunks a failed car's record has no handle. Never guess
+        // by definition or pose. Send just the unanswered units to the saved
+        // pack. The rest of the trunk still belongs to its vehicle record.
+        for (net, units) in takes {
+            if lost.is_none() {
+                *lost = Some("A trunk is gone. Check your pack for unconfirmed withdrawals and keep an older save.");
+            }
+            warn!("codemod[vehicles]: saving unanswered takes from retired trunk {net} in the player's pack");
+            let mut items = Vec::new();
+            for (item, count) in units {
+                persistence::put_back(&mut items, item, count);
+            }
+            rescue(None, &items);
         }
         // Preserve inert tombstones for uninstalled mods within remaining budget.
         for saved in saved_records.iter().filter(|s| s.object.is_none()) {

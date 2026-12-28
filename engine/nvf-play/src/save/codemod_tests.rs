@@ -857,6 +857,89 @@ fn engine_save_writer_omits_non_finite_vehicle_pose_and_reader_recovers_corrupt_
     assert!(read_for_load(&bad_base_path, &reordered).is_err());
 }
 
+#[test]
+fn failed_model_saves_unanswered_legacy_takes_once_before_and_after_cleanup() {
+    use crate::codemod_p2d::{ensure_vehicle_trunk, post_physics_vehicles, Phase2dBridge};
+    use crate::coop_tables::{game, Tables};
+    use crate::coop_vehicles::{sync, Msg};
+    use bevy::ecs::{message::Messages, system::RunSystemOnce};
+    use fnv_codemod::modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind};
+    use fnv_codemod::owned_handles::HandleToken;
+    use fnv_codemod::phase2d::{DriveKind, Phase2dAction, Phase2dCommand, Phase2dHost, VehicleSpec};
+    use fnv_sim::FormId;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = play_world(dir.path());
+    let bridge = Phase2dBridge::new();
+    world.insert_resource(bridge.clone());
+    world.init_resource::<Time>();
+    world.init_resource::<CoopVehicles>();
+    world.init_resource::<Messages<crate::OpenContainer>>();
+    world.init_resource::<crate::furniture::PlayerSeat>();
+    world.insert_resource(crate::player::Player {
+        heading: 0., pitch: 0., eye_height: 0., feet: [0.; 3], body_eye: None, body_view: None, placed: None,
+    });
+    world.insert_resource(State::new(PlayState::Playing));
+    world.init_resource::<NextState<PlayState>>();
+    let mut tables = Tables { on: true, host: true, me: Some(0), ..default() };
+    tables.names.insert(1, "guest".into());
+    world.insert_resource(tables);
+    let owner = OwnerScope::new(SessionEpoch(1), "carts", InstanceGeneration(1), TierKind::Gameplay);
+    let command = |command| bridge.apply_actions(&[Phase2dAction::Command { owner: owner.clone(), command }]);
+    command(Phase2dCommand::DefineVehicle { spec: VehicleSpec {
+        vehicle_key: "cart".into(), name: "Cart".into(), asset: "assets/cart.glb".into(),
+        drive_kind: DriveKind::Wheeled, mass: 900., half_extents: [42., 84., 14.],
+        com_offset: [0., 0., -8.], wheels: vec![], seats: vec![], trunk_capacity: Some(250.), tuning: None,
+    } });
+    let item = FormId(0x1234);
+    let player = FormId::PLAYER_REF;
+    let failed = HandleToken::new(1).unwrap();
+    {
+        let mut sim = world.resource_mut::<SimState>();
+        sim.world.get(player).unwrap().inventory = Some(fnv_sim::Inventory::new());
+        for (token, count) in [(failed, 7), (HandleToken::new(2).unwrap(), 9)] {
+            command(Phase2dCommand::SpawnVehicle {
+                token, vehicle_key: "cart".into(), pos: [token.get() as f32, 0., 0.], rot: [0., 0., 0., 1.],
+            });
+            let trunk = ensure_vehicle_trunk(&bridge, &mut sim, token, None).unwrap();
+            sim.world.inventory_mut(trunk).unwrap().add(item, count);
+        }
+    }
+    let send = |world: &mut World, messages: &[Msg]| {
+        world.resource_mut::<Tables>().actions_in = messages.iter()
+            .map(|m| (1, 0, game::VEHICLES, m.encode())).collect();
+        world.run_system_once(sync).unwrap();
+    };
+    let net = failed.get();
+    send(&mut world, &[
+        Msg::Open { net },
+        Msg::Take { net, req: 1, base: item.0, count: 2 },
+        Msg::Take { net, req: 2, base: item.0, count: 1 },
+    ]);
+    assert_eq!(world.resource::<CoopVehicles>().unanswered_takes(), [(net, item.0, 2), (net, item.0, 1)]);
+    bridge.report_load_failed(failed);
+    // Enter the writer directly, as after the wait. Neither save changes the live pack.
+    let saved = |world: &mut World, name: &str| {
+        let path = write_now(world, name, &[]);
+        let (_, body, _) = read_for_load(&path, &[]).unwrap();
+        assert_eq!(world.resource::<SimState>().world.inspect_inventory(player).unwrap().count(item), 0);
+        let pack = body.game.sim.refs[&player].inventory.as_ref().unwrap().count(item);
+        let mut cars = body.codemod_vehicles_v1.unwrap().vehicles;
+        cars.sort_by(|a, b| a.pos[0].total_cmp(&b.pos[0]));
+        assert_eq!(cars.len(), 2);
+        assert!(cars.iter().all(|v| v.trunk_items.len() == 1 && v.trunk_items[0].item == item.0));
+        (pack, cars[0].trunk_items[0].count, cars[1].trunk_items[0].count)
+    };
+    assert_eq!(saved(&mut world, "returning"), (0, 7, 9));
+    world.run_system_once(post_physics_vehicles).unwrap();
+    assert_eq!(saved(&mut world, "retired"), (3, 4, 9));
+    assert_eq!(saved(&mut world, "again"), (3, 4, 9));
+    send(&mut world, &[Msg::Ack { req: 1 }]);
+    assert_eq!(saved(&mut world, "partial"), (1, 4, 9));
+    send(&mut world, &[Msg::Ack { req: 2 }]);
+    assert_eq!(saved(&mut world, "answered"), (0, 4, 9));
+}
+
 /// Two objects of `mod_id`, each with a trunk item; the second has no id.
 fn guests_objects(mod_id: &str) -> fnv_save::CodemodVehiclesSection {
     let object = fnv_save::SavedObject {
