@@ -401,7 +401,8 @@ Not checked: flag 2, a loop asked for again while it plays, and actors (§7). On
   - **Joining a co-op game** [design]: the host's last group can arrive after the
     guest has drawn the object. Use the same pose as on a fresh draw, replacing an
     older waiting request. Keep a matching clip's time and let a different group
-    played once or a guest's own use finish. A live request plays normally. A reset
+    played once or a guest's own use finish, even if the panel first appears
+    during that use. A live request plays normally. A reset
     cancels earlier groups. If the model lacks the new group, give the previous
     group another draw on the guest, even when the request waited off screen.
     A matching clip keeps playing. Only one previous group is remembered.

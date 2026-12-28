@@ -386,6 +386,14 @@ pub fn drive(
                 game.anims.reshow.push(r.on);
             }
         }
+        // An off-screen panel can first be drawn while its guest procedure still runs.
+        if game.coop_guest {
+            for &on in &reshow {
+                if game.guest_own_refs.contains_key(&on) && !rigs.iter().any(|(_, rig, ..)| rig.form_id == on.0) {
+                    game.anims.reshow.push(on);
+                }
+            }
+        }
     }
     if seen.len() > rigs.iter().count() {
         seen.retain(|e| rigs.contains(*e));
@@ -998,6 +1006,35 @@ mod tests {
         field_game(&mut app).guest_own_refs.clear();
         step_app(&mut app, 0.0);
         field_shows(&app, root, "Backward", 7.0);
+    }
+
+    #[test]
+    fn a_panel_first_drawn_during_local_use_waits_unless_asked_live() {
+        for live in [false, true] {
+            let (mut app, root) = field_app();
+            let rig = app.world_mut().entity_mut(root).take::<GroupRig>().unwrap();
+            field_game(&mut app).guest_own_refs.insert(FormId(FIELD), 3.0);
+            snapshot(&mut app, 4, "Backward");
+            step_app(&mut app, 0.0);
+            app.world_mut().entity_mut(root).insert(rig);
+            step_app(&mut app, 0.0);
+            assert!(app.world().get::<Playing>(root).is_none());
+            if live {
+                let game = field_game(&mut app);
+                game.anims.driven = true;
+                game.ask_anim(AnimRequest { on: FormId(FIELD), group: 3, name: Some("Forward".into()), start: Start::Immediate });
+                step_app(&mut app, 0.5);
+                field_shows(&app, root, "Forward", 0.5);
+            }
+            field_game(&mut app).guest_own_refs.clear();
+            step_app(&mut app, 0.0);
+            if live {
+                field_shows(&app, root, "Forward", 0.5);
+            } else {
+                field_shows(&app, root, "Backward", 7.0);
+            }
+            assert_eq!(app.world().resource::<ObjectAnims>().stats.sounds, 0);
+        }
     }
 
     #[test]
