@@ -2099,8 +2099,8 @@ fn apply(sim: &mut nvf_play::sim::SimState, slow: &mut HashMap<u32, Slow>, c: &C
                 return false;
             }
             let items: Vec<FormId> = worn.iter().map(|&i| FormId(i)).filter(|&i| !is_clone_alias(i)).collect();
-            // Not made here yet, or this player's own spent shot still has its number.
-            if rf.is_dynamic() && w.peek(rf).is_none_or(|st| st.shot) {
+            // Not made here yet, or something else of this player's own still has its number.
+            if rf.is_dynamic() && w.peek(rf).is_none_or(|st| st.shot || st.base.0 != *base) {
                 s.pending_worn = Some(items);
                 return false;
             }
@@ -3523,6 +3523,12 @@ mod tests {
         state.reference = mine.0;
         assert!(!super::super::ensure_host_actor(&mut g, &state, cell, "Guard"));
         assert_eq!(g.world.peek(mine).unwrap().base, FormId(0x4300));
+        // Nor is what has that number here dressed in the host's clothes.
+        guest.world = g.world;
+        let value = Value::Look { base: base.0, level: 1, all_levels: false, rolls: 0, worn: vec![0x433C] };
+        super::apply(&mut guest, &mut repl.slow, &Change { reference: mine.0, value }, None, &mut commands, false);
+        assert!(guest.world.peek(mine).unwrap().inventory.is_none());
+        assert_eq!(repl.slow[&mine.0].pending_worn, Some(vec![FormId(0x433C)]));
     }
 
     #[test]
