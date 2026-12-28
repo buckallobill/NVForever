@@ -453,6 +453,14 @@ impl HostChecks {
         self.refused.values().sum()
     }
 
+    /// Host pickups do not go through the guest request path. Check the
+    /// actual references before evicting anything from a full queue.
+    pub fn retain_drops(&mut self, id: u8, mut keep: impl FnMut(u32) -> bool) {
+        if let Some(d) = self.drops.get_mut(&id).filter(|d| d.len() >= DROPS_KEPT) {
+            d.retain(|&rf| keep(rf));
+        }
+    }
+
     /// Guest `id`'s drop `made` lies in the host's world now; the oldest of its drops
     /// to take away, once it has more than [`DROPS_KEPT`].
     pub fn dropped(&mut self, id: u8, made: u32) -> Option<u32> {

@@ -2092,8 +2092,7 @@ impl<'a> World<'a> {
                 Placing::Ahead => ahead,
                 Placing::Ring => self.player_drop_place(&holder),
             };
-            let id = FormId(self.next_dynamic);
-            self.next_dynamic += 1;
+            let id = self.allocate_dynamic();
             self.note_presence(Some(id));
             self.touch(id);
             self.touched_refs.insert(id);
@@ -3101,9 +3100,20 @@ impl<'a> World<'a> {
         if self.forms.sig(base).is_none() {
             return Err(SimError::UnknownForm(base));
         }
-        let id = FormId(self.next_dynamic);
-        self.next_dynamic += 1;
+        let id = self.allocate_dynamic();
         self.put_new(id, base, cell, pos, rot, count)
+    }
+
+    /// A host copy placed by number can be ahead of this game's counter.
+    /// Skip its slot when we get there, without reserving the whole gap.
+    fn allocate_dynamic(&mut self) -> FormId {
+        loop {
+            let id = FormId(self.next_dynamic);
+            self.next_dynamic += 1;
+            if !self.refs.contains_key(&id) && !self.deleted_created.contains_key(&id) {
+                return id;
+            }
+        }
     }
 
     /// Exclude a created reference from generic snapshots when its owner saves it separately.

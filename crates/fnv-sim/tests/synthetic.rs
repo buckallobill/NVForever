@@ -3059,6 +3059,31 @@ fn builtin_default_gmsts_resolve_mutate_and_yield_to_esm_overrides() {
     assert_eq!(w_esm.setting_f32("fCharacterDefaultTurningSpeed"), Some(225.0));
 }
 
+#[test]
+fn a_new_drop_and_a_placement_skip_numbers_already_in_use() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let first = FormId::FIRST_DYNAMIC;
+    let third = FormId(first.0 + 2);
+    for id_here in [first, third] {
+        w.place_as(id_here, id(PISTOL), None, [7.0; 3], [0.0; 3]).unwrap();
+    }
+    let holder = id(SAFE_REF);
+    w.add_item(holder, id(PISTOL), 1).unwrap();
+    assert_eq!(w.drop_item(holder, id(PISTOL), 1).unwrap(), [FormId(first.0 + 1)]);
+    assert_eq!(w.place(id(GUARD), None, [0.0; 3], [0.0; 3], 1).unwrap(), FormId(first.0 + 3));
+    for id_here in [first, third] {
+        let kept = w.peek(id_here).unwrap();
+        assert_eq!((kept.base, kept.pos), (id(PISTOL), [7.0; 3]));
+    }
+    let retired = FormId(first.0 + 4);
+    w.place_as(retired, id(PISTOL), None, [0.0; 3], [0.0; 3]).unwrap();
+    w.set_deleted(retired, true).unwrap();
+    assert!(w.retire_deleted(retired));
+    assert_eq!(w.place(id(GUARD), None, [0.0; 3], [0.0; 3], 1).unwrap(), FormId(first.0 + 5));
+    assert_eq!(w.deleted_base(retired), Some(id(PISTOL)));
+}
+
 /// An actor's death drop is the host's to make in co-op: it is marked as one every player
 /// sees and any one can take, which is what sends it to the guests (`player_drop`); in a
 /// single-player world it stays an ordinary created reference. Either way it is listed
