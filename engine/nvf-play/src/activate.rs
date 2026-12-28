@@ -1682,9 +1682,13 @@ pub(crate) fn activate(
         // A blocked local activation still runs the ordinary OnActivate and
         // OpenLockpick path below, without notifying the travel mod.
         let blocked = sim.world.locked_against(FormId::PLAYER_REF, FormId(t.form_id));
-        if m.guest_door(t.form_id, !blocked && matches!(t.action, Action::Travel { .. })) {
+        let open = !blocked && matches!(t.action, Action::Travel { .. });
+        let on_foot = open && crate::codemod_p2d::doors::asks_its_script(&mut sim, script.as_deref_mut(), t.form_id);
+        if m.guest_door(t.form_id, open, on_foot) {
             if blocked {
                 lockpicks.write(crate::lockpick::OpenLockpick { reference: t.form_id });
+            } else if on_foot {
+                hud.show("Use this door on foot".to_string());
             } else if matches!(t.action, Action::Unlock) {
                 hud.show("Locked".to_string());
             }

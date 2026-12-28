@@ -1753,8 +1753,21 @@ fn valid_intent(
         && near
         && !locked
 }
+
+/// Whether `door` is not to be driven through on another player's word: its script may ask,
+/// refuse or start a quest first, and only a player who uses it by hand runs that.
+pub(crate) fn asks_its_script(sim: &mut SimState, script: Option<&mut crate::script::ScriptState>, door: u32) -> bool {
+    let Some(rt) = script.and_then(|s| s.rt.as_mut()) else { return false };
+    let id = FormId(door);
+    crate::script::with_world(rt, sim, |rt| {
+        let g = &rt.game;
+        g.door_has_activate_block(id) || g.activation_refused(id) || g.culled(id) || g.player_interaction_disabled(id)
+    })
+}
+
 impl Phase2dBridge {
-    pub(crate) fn guest_door(&self, door: u32, unlocked: bool) -> bool {
+    /// `on_foot`: its script has the say ([`asks_its_script`]), so the host is not asked.
+    pub(crate) fn guest_door(&self, door: u32, unlocked: bool, on_foot: bool) -> bool {
         let mut st = self.lock();
         if !st.coop_guest_mode {
             return false;
@@ -1765,6 +1778,9 @@ impl Phase2dBridge {
         if let Some((t, p)) = st.doors.target.filter(|(_, p)| p.form_id == door) {
             if st.guest_takes_rig(t) {
                 return false;
+            }
+            if on_foot {
+                return true;
             }
             let id = p.form_id;
             if st.vehicles.contains_key(&t) {
@@ -1959,6 +1975,7 @@ pub(crate) fn remote_doors(
         if !valid_intent(owner, peer, driver, dest.is_some(), near, locked)
             || !sim.present(door)
             || !matches!(sim.world.is_enabled(FormId(door)), Ok(true))
+            || asks_its_script(sim, script.as_deref_mut(), door)
         {
             return;
         }
@@ -2573,6 +2590,35 @@ pub(crate) mod tests {
         SimState { forms, refs, world: fnv_sim::World::new(forms, refs, fnv_sim::SimConfig::default()) }
     }
 
+    /// The gate at Canyon Wreckage warns, may refuse and starts a quest before it opens. A
+    /// friend at the wheel went through with none of it.
+    #[test]
+    fn a_door_with_a_script_is_not_driven_through_for_a_friend() {
+        use crate::script_draw::tests::{play_over, record, sub, top};
+        let base = crate::sim::placed_ref(42).base.0;
+        let mut header = vec![0; 18];
+        header.extend(1u16.to_le_bytes());
+        let play = play_over(&[
+            top(b"DOOR", &record(b"DOOR", 0, base, &[
+                sub(b"EDID", b"TripGate\0".to_vec()),
+                sub(b"FULL", b"Gate\0".to_vec()),
+                sub(b"SCRI", 0x820u32.to_le_bytes().to_vec()),
+            ])),
+            top(b"SCPT", &record(b"SCPT", 0, 0x820, &[
+                sub(b"EDID", b"TripGateScript\0".to_vec()),
+                sub(b"SCHR", header),
+                sub(b"SCDA", vec![]),
+                sub(b"SCTX", b"scn TripGateScript\nBegin OnActivate\nreturn\nEnd\n".to_vec()),
+            ])),
+        ]);
+        let mut sim = gate_between_two_worlds();
+        let mut plain = crate::script::ScriptState::over_no_plugins();
+        assert!(!asks_its_script(&mut sim, Some(&mut plain), 42));
+        assert!(!asks_its_script(&mut sim, None, 42), "no scripts run at all");
+        let mut scripted = crate::script::ScriptState::over_plugins(play.lo.plugins);
+        assert!(asks_its_script(&mut sim, Some(&mut scripted), 42));
+    }
+
     /// A co-op friend on their own horse could not use a gate: E went to the host, whose
     /// game has no such horse.
     #[test]
@@ -2599,12 +2645,16 @@ pub(crate) mod tests {
         let here = Location { world: 1, interior: None };
 
         aim_from(behind);
-        assert!(bridge.guest_door(42, true), "not the guest's to drive: the host decides, as before");
+        assert!(bridge.guest_door(42, true, true));
+        assert_eq!(bridge.take_rig_intent(), None, "a door with a script is not the host's to go through for them");
+        assert!(bridge.guest_door(42, true, false), "not the guest's to drive: the host decides, as before");
         assert_eq!(bridge.take_rig_intent(), Some(42));
         assert!(!bridge.request_door(&mut sim, None, 42, here));
 
         aim_from(own);
-        assert!(!bridge.guest_door(42, true), "the door is used in this game, as on foot");
+        for on_foot in [false, true] {
+            assert!(!bridge.guest_door(42, true, on_foot), "the door is used in this game, as on foot");
+        }
         assert_eq!(bridge.take_rig_intent(), None);
         assert!(bridge.request_door(&mut sim, None, 42, here));
         let travel = Travel { world: Some(2), interior: None, feet: [500., 600., 10.], heading_deg: 0., pitch_deg: None };
