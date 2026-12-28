@@ -190,6 +190,9 @@ is the placed machine.
 - **Everyone sees it.** The host tells every game each machine in use (player, spins, stops,
   bet); a game draws the others' reels turning on the machines in the world
   (`slots::machines::track`), so a passer-by sees every player's spin and result.
+- When someone joins the session the host tells the occupied machines again [design].
+  A new watcher sees the last stops. The count stays the same, so a player who already
+  saw the roll pays nothing again.
 - **Asks.** 1 sit (casino, least bet, most bet), 2 spin (bet, chips carried), 3 get up.
 - **Host checks.** Numbers in bounds (bet 1 to 1 000 000 within the machine's limits and the
   chips the player says it carries, which only misleads its own spin), a machine the guest sat

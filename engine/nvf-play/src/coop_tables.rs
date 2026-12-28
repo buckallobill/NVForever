@@ -101,6 +101,8 @@ pub struct Tables {
     /// This game hosts the session.
     pub host: bool,
     pub names: HashMap<u8, String>,
+    /// Guest slots whose old seats and views the host must forget before the next spin.
+    pub slot_resets: std::collections::BTreeSet<u8>,
     /// The host: each guest's actor in this world (the reference), when it has one.
     pub actors: HashMap<u8, u32>,
     /// The host: each guest's place by the pose the host heard (space, feet).
