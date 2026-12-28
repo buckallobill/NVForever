@@ -445,6 +445,8 @@ the ticks, so a camera you move by script moves evenly. A move of more than 40 u
   mesh/target, unique short name, or zero-based indices for unnamed parts.
   `clear_rig_morph(rig, target)` restores the underlying voice, clip or default.
   Up to 64 targets per primitive; STEP and LINEAR clip weights are supported.
+  A mesh with a single target and `"nvfHideAtOne": true` in its glTF `extras` is
+  not drawn while that weight is exactly 1, for parts a target folds away.
 - **Voice** (`anim.rig` and `audio.play`): `audio.play_voice_with_lip(rig, spec)`
   returns an ordinary sound handle. Set audio to a package WAV/OGG, lip to a
   package LIP and channels to a map of channel names to targets. Set jaw to a

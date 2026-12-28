@@ -1547,6 +1547,7 @@ struct RigScene<'w, 's> {
     scene: Option<Res<'w, nvf_play::codemod_p3b::Phase3bBridge>>,
     phys: Option<ResMut<'w, nvf_play::phys::PhysState>>,
     faces: Query<'w, 's, &'static mut bevy::mesh::morph::MeshMorphWeights>,
+    morph_parents: Query<'w, 's, &'static mut Visibility>,
 }
 
 #[derive(Default)]
@@ -1601,7 +1602,7 @@ fn advance_skinned_rigs_and_springs(
     mut runtime: ResMut<AnimIkRuntime>,
     mut transforms: Query<&mut Transform>,
     seats: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
-    RigScene { scene, mut phys, mut faces, mut had_colliders, frame, body, player, hooks, mut seat, claims }: RigScene,
+    RigScene { scene, mut phys, mut faces, mut morph_parents, mut had_colliders, frame, body, player, hooks, mut seat, claims }: RigScene,
     mut trace: Local<InterpTrace>,
 ) {
     let dt = time.delta_secs();
@@ -1730,6 +1731,11 @@ fn advance_skinned_rigs_and_springs(
             }
             if let Some(scene) = scene.as_deref() {
                 scene.mix_face(owner, *token, &binding.spec.names, weights);
+            }
+            if let Some(parent) = binding.visibility_parent {
+                if let Ok(mut vis) = morph_parents.get_mut(parent) {
+                    vis.set_if_neq(crate::codemod_gltf::morph_visibility(weights));
+                }
             }
         }
         let drawn = drawn_root(rig, clock);
