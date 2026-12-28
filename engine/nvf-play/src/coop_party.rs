@@ -14,8 +14,8 @@
 //!   game applies them with `Game::party_open` and the others; every check is there, and the
 //!   host's guard only checks that a blob parses and is for the host.
 //! - **A guest's choice in a terminal** ([`Msg::Terminal`], `fnv_game::coop_terminal`) goes the
-//!   same way with Party mode on or off, one way and unanswered, to a host that has the
-//!   optional feature for it ([`Tables::terminals`]).
+//!   same way in Party mode, one way and unanswered, to a host that has the optional
+//!   feature for it ([`Tables::terminals`]).
 //!
 //! Log: `party mode: ...`.
 
@@ -575,6 +575,7 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
     g.party.talks.retain(|id, _| tables.names.contains_key(id));
     if !party {
         g.party.menu.boxes.clear();
+        held.terminals.clear();
     } else {
         g.party.menu.boxes.retain(|id, _| tables.names.contains_key(id));
     }
@@ -668,6 +669,10 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
                         continue;
                     }
                     held.last_terminal.insert(from, seq);
+                    // Consume even a late choice while off. It must not run after a toggle.
+                    if !party {
+                        continue;
+                    }
                     let pick = TerminalPick { reference: FormId(reference), menu: FormId(menu), item: usize::from(item), password };
                     held.terminals.push(TerminalAsk { from, at, traits, items: items.into_iter().collect(), pick });
                 }
@@ -858,7 +863,7 @@ fn guest_talks(
     }
     g.party.terminals_shared = tables.terminals;
     for req in std::mem::take(&mut g.party.out) {
-        if !on && matches!(req, Request::Activate { .. } | Request::Button { .. }) {
+        if !on && matches!(req, Request::Activate { .. } | Request::Button { .. } | Request::Terminal { .. }) {
             continue;
         }
         // An older host does not know the message: the choice stays this game's, as before.
@@ -1119,7 +1124,7 @@ mod tests {
         host_talks(&mut g, &mut tables, false, &mut held);
         assert!(!g.party.on);
 
-        // 4. A terminal choice (Party mode off): kept to run once, with its items; the same
+        // 4. A terminal choice in Party mode is kept to run once with its items. The same
         // message again, or one without its items, does nothing. It has no answer.
         let choice = Msg::Terminal { seq: 4, reference: 0xB00, menu: 0x910, item: 2, password: true }.encode();
         tables.actions_out.clear();
@@ -1127,15 +1132,22 @@ mod tests {
         tables.actions_in.push((1, 0, game::PARTY, stats(20.0)));
         tables.actions_in.push((1, 0, game::PARTY, Msg::Items { seq: 4, last: true, entries: vec![] }.encode()));
         tables.actions_in.push((1, 0, game::PARTY, choice.clone()));
-        host_talks(&mut g, &mut tables, false, &mut held);
+        host_talks(&mut g, &mut tables, true, &mut held);
         assert!(held.terminals.is_empty(), "no agreement");
         tables.terminal_peers.push(1);
+        // A capable peer can still send a pick after the host switched Party mode off.
+        tables.actions_in.push((1, 0, game::PARTY, stats(20.0)));
+        tables.actions_in.push((1, 0, game::PARTY, Msg::Items { seq: 3, last: true, entries: vec![] }.encode()));
+        tables.actions_in.push((1, 0, game::PARTY, Msg::Terminal { seq: 3, reference: 0xB00, menu: 0x910, item: 2, password: true }.encode()));
+        host_talks(&mut g, &mut tables, false, &mut held);
+        assert!(held.terminals.is_empty() && !held.items.contains_key(&1));
+        assert_eq!(held.last_terminal.get(&1), Some(&3));
         tables.actions_in.push((1, 0, game::PARTY, stats(20.0)));
         tables.actions_in.push((1, 0, game::PARTY, Msg::Items { seq: 4, last: true, entries: vec![(0xF, 10)] }.encode()));
         tables.actions_in.push((1, 0, game::PARTY, choice.clone()));
         tables.actions_in.push((1, 0, game::PARTY, choice.clone()));
         tables.actions_in.push((1, 0, game::PARTY, stats(30.0)));
-        host_talks(&mut g, &mut tables, false, &mut held);
+        host_talks(&mut g, &mut tables, true, &mut held);
         assert_eq!(held.terminals.len(), 1);
         let ask = &held.terminals[0];
         assert_eq!(ask.pick, TerminalPick { reference: FormId(0xB00), menu: FormId(0x910), item: 2, password: true });
@@ -1153,11 +1165,29 @@ mod tests {
             host_talks(&mut g, &mut tables, true, &mut held);
             assert_eq!(!held.terminals.is_empty(), reset, "only a new run may reuse the sequence");
         }
+        // Defer the drain as during loading. A second guest picks the same item and sequence.
+        // The first leaves before the host drains either choice.
+        tables.names.insert(2, "Second".into());
+        tables.terminal_peers.push(2);
+        tables.actions_in.push((2, 0, game::PARTY, stats(40.0)));
+        tables.actions_in.push((2, 0, game::PARTY, Msg::Items { seq: 4, last: true, entries: vec![(0xF, 7)] }.encode()));
+        tables.actions_in.push((2, 0, game::PARTY, choice.clone()));
+        host_talks(&mut g, &mut tables, true, &mut held);
+        assert_eq!(held.terminals.iter().map(|t| t.from).collect::<Vec<_>>(), [1, 2]);
+        tables.names.remove(&1);
+        tables.terminal_peers.retain(|&id| id != 1);
         tables.party_resets.insert(1);
+        host_talks(&mut g, &mut tables, true, &mut held);
+        assert!(!held.last_terminal.contains_key(&1) && !g.party.traits.contains_key(&1));
+        assert_eq!(held.terminals.len(), 1);
+        assert_eq!(held.terminals[0].from, 2);
+        assert_eq!(held.terminals[0].items[&FormId(0xF)], 7);
+        // Switching off during the load cancels the other pick, even after switching back on.
         host_talks(&mut g, &mut tables, false, &mut held);
         assert!(held.terminals.is_empty());
-        tables.actions_in.push((1, 0, game::PARTY, choice));
-        host_talks(&mut g, &mut tables, false, &mut held);
+        tables.actions_in.push((2, 0, game::PARTY, Msg::Items { seq: 4, last: true, entries: vec![] }.encode()));
+        tables.actions_in.push((2, 0, game::PARTY, choice));
+        host_talks(&mut g, &mut tables, true, &mut held);
         assert!(held.terminals.is_empty(), "the same message a second time");
         assert!(tables.actions_out.is_empty());
 
@@ -1171,11 +1201,14 @@ mod tests {
             told: Default::default(),
         };
         g.party.out = vec![ask.clone()];
-        guest_talks(&mut g, &mut guest_tables, false, &mut guest_held, &mut corner);
+        guest_talks(&mut g, &mut guest_tables, true, &mut guest_held, &mut corner);
         assert!(guest_tables.actions_out.is_empty() && g.party.out.is_empty(), "an older host");
         guest_tables.terminals = true;
-        g.party.out = vec![ask];
+        g.party.out = vec![ask.clone()];
         guest_talks(&mut g, &mut guest_tables, false, &mut guest_held, &mut corner);
+        assert!(guest_tables.actions_out.is_empty() && g.party.out.is_empty(), "Party mode went off before send");
+        g.party.out = vec![ask];
+        guest_talks(&mut g, &mut guest_tables, true, &mut guest_held, &mut corner);
         let sent: Vec<Msg> = guest_tables.actions_out.iter().filter_map(|(_, _, blob)| Msg::decode(blob)).collect();
         assert!(matches!(sent[0], Msg::Stats { .. }));
         assert_eq!(sent[1], Msg::Items { seq: 1, last: true, entries: vec![(0xF, 10)] });

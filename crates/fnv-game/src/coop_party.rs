@@ -202,7 +202,7 @@ pub enum Request {
     /// The button picked on the box the host sent (`crate::coop_party_menu`).
     Button { index: usize },
     /// An item chosen in a terminal, whose script the host runs in its world too
-    /// (`crate::coop_terminal`): told, not asked, with Party mode on or off. `items` and
+    /// (`crate::coop_terminal`) in Party mode. No reply. `items` and
     /// `told`: what the guest carried and was before the script ran.
     Terminal { pick: crate::coop_terminal::TerminalPick, items: Vec<(FormId, i32)>, told: Told },
 }

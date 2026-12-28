@@ -399,12 +399,10 @@ pub fn choose(g: &mut Game, reference: FormId, base: FormId, item: usize) -> Opt
     let it = self::item(g, base, item)?;
     g.terminals.back = false;
     if let Some(u) = it.unit {
-        // A co-op guest's choice changes the host's world too (`crate::coop_terminal`).
-        if g.coop_guest {
+        // Only a choice the host can run needs a snapshot and guest reward matching.
+        if g.coop_guest && g.party.remote && g.party.terminals_shared && u8::try_from(item).is_ok() {
             g.coop_ask_terminal(reference, base, item);
-            if g.party.terminals_shared {
-                g.coop_rewards.choice.unit = Some(data.unit(u).shared_key().clone());
-            }
+            g.coop_rewards.choice.unit = Some(data.unit(u).shared_key().clone());
         }
         g.emit(EventKind::ResultScript { unit: data.unit(u).key(), on: Some(reference) });
         g.run_result(u, RunCtx { self_ref: Some(reference), action_ref: Some(FormId::PLAYER_REF), quest: None });

@@ -8,9 +8,9 @@
 //! script in its own copy of the world only, so the host never heard of it, and the host's
 //! state then took the change back.
 //!
-//! - **The guest runs the item as it always did** (its notes, items, messages, the menu) and
-//!   also tells the host which item it chose ([`Request::Terminal`]), with the items and the
-//!   character it had before the script ran.
+//! - **The guest runs the item as it always did** (its notes, items, messages, the menu).
+//!   In Party mode it also tells a supporting host which item it chose ([`Request::Terminal`]),
+//!   with the items and the character it had before the script ran.
 //! - **The host runs that item's result script in its own world** ([`Game::coop_terminal_choose`])
 //!   after its own checks: the script named is always one the terminal lists. What it changes
 //!   reaches every player as any change of the host's world does.
@@ -29,7 +29,7 @@
 //!   (`crate::coop_rewards::ChoicePay`). A guest whose game had done the stage was paid nothing by
 //!   its own run and takes the host's reward whole.
 //!
-//! Not tied to Party mode: it holds for every guest. **Known gaps**: an actor told to attack
+//! Hacking the terminal is shared in either mode. **Known gaps**: an actor told to attack
 //! "the player" attacks the host's; a guest's own quest variables can list an item the host's
 //! world does not, which the host then refuses (logged).
 
@@ -105,6 +105,9 @@ impl Game<'_> {
     /// leads to, and the item has a script and is listed now with the guest in the player's
     /// place.
     pub fn coop_terminal_choose(&mut self, guest: u8, at: Option<FormId>, items: &BTreeMap<FormId, i32>, pick: TerminalPick) -> Result<(), Refusal> {
+        if !self.party.on {
+            return Err(Refusal::Off);
+        }
         let TerminalPick { reference, menu, item, password } = pick;
         self.party_reach(guest, at, reference, TALK_REACH)?;
         let base = crate::functions::base_of(self, reference).filter(|b| self.data.terminals.contains_key(b)).ok_or(Refusal::NotAvailable)?;

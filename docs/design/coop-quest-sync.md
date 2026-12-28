@@ -333,7 +333,12 @@ FalloutNV.esm and the add-on masters, TERM result scripts, read with `fnvtool sc
 SetStage]. A guest's game ran the script in its own copy of the world only, so the host's door
 stayed locked and the host's state then locked the guest's again.
 
-[design] With or without Party mode:
+[design] Hacking opens the terminal for everyone. A guest's menu choices can change the
+host's world only with Party mode on. With it off the guest still runs the item locally,
+and the host's world can overwrite local changes such as a door unlock.
+
+The following applies when Party mode is on, both peers support terminal choices and the
+item index fits in a byte.
 
 1. **The guest runs the item as before** (its items, notes, messages, the menu) and tells the host
    its choice (`Msg::Terminal`, `T_TERMINAL = 9`, action game 41): the terminal, the menu (its own
@@ -353,7 +358,9 @@ stayed locked and the host's state then locked the guest's again.
    with the host's own perks, karma and reputation (`Game::terminal_stage`; VES34Vault's stage 30 changes a
    reputation [observed: FalloutNV.esm, QUST stage scripts, read with `fnvtool script decode`]); the items such a
    stage gives go to the guests as hand-outs, and the host's own items never change.
-4. **Once**: the items sent with a choice are used up by it, so the same message again does nothing.
+4. **Once per request**. The host consumes each guest's sequence and items once. It drops
+   pending choices if that guest leaves or Party mode goes off while loading. The host checks queued
+   choices in order against the current world. Repeatable items can run twice.
 5. **Paid once, sync on or off.** A stage the choice sets runs in both games: the guest's own run pays
    the guest, and the host's reward for that quest comes too (§3). What the guest's run gave (XP, caps)
    comes off the host's reward, and a quest it ended shows its line once
@@ -361,9 +368,8 @@ stayed locked and the host's state then locked the guest's again.
    reward whole. When the host's game had done the stage, or the host lacks the feature, only the
    guest's own run pays.
 
-Declared as the optional wire feature in `engine/nvf-coop/features/guest-terminal-choice.wire`: builds
-that differ still join, and a guest tells only a host that has it; else the choice stays the guest's
-own, as before.
+The feature in `engine/nvf-coop/features/guest-terminal-choice.wire` is optional.
+Without it, or for an index above 255, the choice stays local.
 
 **Known gaps** [design, a first step]: an actor a terminal tells to attack the player attacks the
 host's player; an item listed by the guest's own quest variables but not by the host's is refused

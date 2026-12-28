@@ -166,6 +166,7 @@ fn game(f: &Fixture, x: f32) -> Game<'_> {
     let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.new_game();
     g.player_entered(Some(FormId(CELL)));
+    g.party.on = true;
     for door in [R_DOOR, R_DOOR2] {
         g.world.lock(FormId(door), Some(50)).unwrap();
     }
@@ -283,8 +284,7 @@ fn a_sub_menus_item_and_one_listed_by_the_guests_note_run() {
 #[test]
 fn a_guest_tells_the_host_what_it_carried_before_the_script_ran() {
     let f = fixture();
-    let mut g = game(&f, 100.0);
-    g.coop_guest = true;
+    let mut g = guest(&f);
     g.world.add_item(FormId::PLAYER_REF, FormId(PASS), 1).unwrap();
     g.party.out.clear();
     terminal::choose(&mut g, FormId(R_TERM), FormId(TERM), 0).unwrap();
@@ -313,12 +313,70 @@ fn karma(g: &mut Game) -> f64 {
 fn guest(f: &Fixture) -> Game<'_> {
     let mut g = game(f, 100.0);
     g.coop_guest = true;
+    g.party.on = false;
+    g.party.remote = true;
     g.party.terminals_shared = true;
     g
 }
 
 fn choose_stage(g: &mut Game) {
     terminal::choose(g, FormId(R_TERM), FormId(STAGE_ITEM.0), STAGE_ITEM.1).unwrap();
+}
+
+#[test]
+fn party_off_keeps_the_choice_local_even_with_a_capable_peer() {
+    let f = fixture();
+    let mut g = guest(&f);
+    g.party.remote = false;
+    let xp = g.player.xp;
+    choose_stage(&mut g);
+    assert_eq!(g.player.xp, xp + 40.0);
+    assert!(g.party.out.is_empty());
+    assert!(!g.coop_rewards.choice.told(g.frame, FormId(QUEST), false));
+    assert_eq!(g.take_coop_quest_reward_parts(FormId(QUEST), 40.0, 25).unwrap(), Some((40.0, 25)));
+
+    let mut h = game(&f, 100.0);
+    h.party.on = false;
+    h.coop_rewards.on = true;
+    let xp = h.player.xp;
+    let stage = pick(STAGE_ITEM.0, STAGE_ITEM.1);
+    assert_eq!(h.coop_terminal_choose(1, None, &with_pass(), pick(TERM, 0)), Err(Refusal::Off));
+    assert_eq!(h.coop_terminal_choose(1, None, &BTreeMap::new(), stage), Err(Refusal::Off));
+    assert!(locked(&h, R_DOOR) && h.coop_rewards.ended.is_empty());
+    assert_eq!(h.player.xp, xp);
+    // The host can still use that very item.
+    choose_stage(&mut h);
+    assert_eq!(h.player.xp, xp + 40.0);
+}
+
+#[test]
+fn a_script_beyond_the_wire_index_stays_local() {
+    let mut f = fixture();
+    let items = &mut f.data.terminals.get_mut(&FormId(SUB)).unwrap().items;
+    let stage = items[STAGE_ITEM.1].clone();
+    items.resize(257, stage);
+    let mut g = guest(&f);
+    let xp = g.player.xp;
+    terminal::choose(&mut g, FormId(R_TERM), FormId(SUB), 256).unwrap();
+    assert_eq!(g.player.xp, xp + 40.0);
+    assert!(g.party.out.is_empty());
+    assert!(!g.coop_rewards.choice.told(g.frame, FormId(QUEST), false));
+}
+
+#[test]
+fn a_moved_guest_is_refused_after_its_local_choice() {
+    let f = fixture();
+    let mut g = guest(&f);
+    let xp = g.player.xp;
+    choose_stage(&mut g);
+    let [Request::Terminal { pick, items, .. }] = g.party.out.as_slice() else { panic!("expected one pick") };
+    let mut h = game(&f, 5000.0);
+    h.coop_rewards.on = true;
+    let before = h.player.xp;
+    assert_eq!(h.coop_terminal_choose(1, None, &items.iter().copied().collect(), *pick), Err(Refusal::OutOfReach));
+    assert_eq!(h.player.xp, before);
+    assert!(h.coop_rewards.ended.is_empty() && h.coop_rewards.gifts.is_empty());
+    assert_eq!(g.player.xp, xp + 40.0, "the one-way protocol does not undo local play");
 }
 
 /// What the host sends every guest after guest 1 chose the stage item: the rewards.
@@ -357,9 +415,14 @@ fn the_host_shares_a_stages_pay_and_keeps_its_own_items() {
     let now = h.frame;
     assert_eq!(h.coop_rewards.due(now + AFTER), vec![QuestReward { quest: FormId(QUEST), xp: 40.0, caps: 25 }]);
     assert!(h.party.acting.is_none() && h.party.terminal_unit.is_none());
-    // A stage the host's game had done pays nobody again.
+    // A second guest at the same terminal sees the stage the first already set.
     h.coop_rewards.gifts.clear();
-    assert_eq!(h.coop_terminal_choose(1, None, &BTreeMap::new(), pick(STAGE_ITEM.0, STAGE_ITEM.1)), Ok(()));
+    let spot = h.party.spots[&1];
+    h.party.spots.insert(2, spot);
+    h.party.traits.insert(2, Traits::default());
+    assert_eq!(h.coop_terminal_choose(2, None, &BTreeMap::new(), pick(STAGE_ITEM.0, STAGE_ITEM.1)), Ok(()));
+    assert_eq!(h.player.xp, xp + 40.0);
+    assert_eq!(h.coop_rewards.ended, vec![(FormId(QUEST), false)]);
     let now = h.frame;
     assert!(h.coop_rewards.due(now + AFTER).is_empty() && h.coop_rewards.gifts.is_empty());
 }
@@ -454,6 +517,9 @@ fn a_guest_loses_no_later_pay_when_the_host_does_not_run_the_stage() {
     for mut g in [old, done] {
         let xp = g.player.xp;
         choose_stage(&mut g);
+        if !g.party.terminals_shared {
+            assert!(g.party.out.is_empty(), "a legacy host gets no choice");
+        }
         g.take_coop_quest_reward(q, reward, 0).unwrap();
         assert_eq!(g.player.xp, xp + 40.0 + reward);
     }
