@@ -135,6 +135,16 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
   character (at most 12 s), wrapped and at most 6 lines, ending in "..."; the name tag
   stands above it while it shows. The sender has no stand-in on their own screen, so
   their copy appears above the crosshair once the host returns the accepted text [design].
+- [design] **Whisper** (X) on the Social tab addresses the selected player. The host sends
+  the whisper to both participants. Other chat peers overhear it once if the host places them
+  within 210 units (about 3 m) of either participant in the same cell or worldspace.
+- [design] Each game logs every message its player receives, including whispers and overheard
+  lines, under `logs/chat-YYYY-MM-DD.txt` in its own home, by local date. Controls and line
+  separators cannot start another entry. Append each line with its newline, without a file
+  size limit or a lock. Keep earlier days. Only the in-memory history stops at 1,000 lines.
+- [design] The reliable stream delivers parts once and in order. A sender can reuse a number
+  after a message is complete. When a player leaves, keep queued public lines and discard
+  unfinished or queued whispers and overheard copies involving that slot.
 - Negotiated per link as optional feature `8124` (`engine/nvf-coop/features/coop-chat.wire`):
   unpatched peers still join and play normally; `game::CHAT` is gated per peer on agreement.
 

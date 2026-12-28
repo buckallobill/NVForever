@@ -115,6 +115,10 @@ pub struct Tables {
     pub terminals: bool,
     pub terminal_peers: Vec<u8>,
     pub party_resets: std::collections::BTreeSet<u8>,
+    /// The host: chat positions for peers that are connected and out of loading screens.
+    pub chat_spots: HashMap<u8, (u32, [f32; 3])>,
+    /// Slots that changed hands since chat last ran, even if the names match.
+    pub chat_resets: std::collections::BTreeSet<u8>,
     /// The host: guests that negotiated optional feature 8621 (`nvf_coop::net::PARTY_BOX_VARS_FEATURE`),
     /// whose Party-mode boxes carry their text's numbers (#8621). Others get the box without them.
     pub box_vars_peers: Vec<u8>,
