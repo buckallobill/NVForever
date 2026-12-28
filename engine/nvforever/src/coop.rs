@@ -3309,6 +3309,7 @@ fn take_events(
                 }
             }
             Event::Left(id) => {
+                coop.codemod.peer_left(id);
                 coop.progress.awaiting_run.remove(&id);
                 if let Some(t) = tables.as_deref_mut() {
                     t.crossings.forget(id);

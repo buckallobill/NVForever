@@ -21,10 +21,21 @@ pub(super) struct CodemodSync {
     was_connected: bool,
     handshake_sent: bool,
     known_peers: BTreeSet<u32>,
+    left: BTreeSet<u8>,
     ride_power: Vec<(String, f32)>,
 }
 
 impl CodemodSync {
+    // The final roster can already have somebody else in this slot. Drop only
+    // data received before Left, keeping the new player's first handshake.
+    pub(super) fn peer_left(&mut self, peer: u8) {
+        self.inbound_rel.retain(|(from, _)| *from != peer);
+        self.inbound_unrel.retain(|(from, _)| *from != peer);
+        self.rel_resets.retain(|id| *id != peer);
+        self.reassembler.reset_peer(peer);
+        self.left.insert(peer);
+    }
+
     pub(super) fn reset_stream(&mut self, peer: u8) {
         self.rel_resets.push(peer);
         self.inbound_rel.push((peer, None));
@@ -48,6 +59,7 @@ pub(super) fn pump(
     // Even with discovery disabled, compare the other side's list with an empty
     // one. Keep this bridge local to the transport. It has no mods or permissions.
     let loaded = bridge.is_some();
+    let left = std::mem::take(&mut coop.codemod.left);
     if !loaded && coop.link.is_none() && !coop.codemod.was_connected {
         coop.codemod.inbound_rel.clear();
         coop.codemod.inbound_unrel.clear();
@@ -118,9 +130,16 @@ pub(super) fn pump(
         });
     }
 
-    bridge.update_lobby_meta(true, is_host, local_peer_id, peers.clone());
-
     let mut events_to_dispatch: Vec<EventV03> = Vec::new();
+    for id in left {
+        let pid = u32::from(id);
+        let known = coop.codemod.known_peers.remove(&pid);
+        let event = bridge.on_peer_left(pid);
+        if known {
+            events_to_dispatch.push(event);
+        }
+    }
+    bridge.update_lobby_meta(true, is_host, local_peer_id, peers.clone());
 
     if !coop.codemod.was_connected {
         coop.codemod.was_connected = true;
@@ -280,6 +299,7 @@ mod stream_tests {
 
         let mut coop = Coop::new("Host".into());
         coop.host_local(None).unwrap();
+        coop.peers.entry(1).or_default();
         let list = CodemodWireMsg::ManifestHandshake { mods: vec![ModManifestWire {
             mod_id: "ride".into(), version: "1".into(), api: "0.4".into(), sha256: [7; 32],
         }] };
@@ -311,6 +331,19 @@ mod stream_tests {
         corner.step(0.0);
         let text = &corner.showing().unwrap().text;
         assert!(text.contains("You aren't running ride") && text.contains("Player 2"));
+
+        // The slot never looked empty to pump. The next occupant has the
+        // same mismatch and must get a fresh comparison.
+        corner.clear();
+        {
+            let mut coop = app.world_mut().resource_mut::<Coop>();
+            coop.codemod.peer_left(1);
+            for chunk in encode_reliable_chunks(1, &list).unwrap() {
+                coop.codemod.reliable(1, chunk);
+            }
+        }
+        app.update();
+        assert_eq!(app.world().resource::<CornerMessages>().waiting(), 1);
     }
 
     #[test]
