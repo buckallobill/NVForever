@@ -129,7 +129,8 @@ fn draw(
     windows: Query<(Entity,&Window),With<PrimaryWindow>>, roots: Query<Entity,With<TouchNativeRoot>>,
     (state,paused,script,creator): Availability<'_>,
     scale: Option<Res<UiScale>>, glyphs: Option<Res<crate::pad::PadGlyphs>>,
-    mut kit: Local<Option<((bool,u32),Kit)>>, mut shown: Local<Option<Key>>,
+    mut kit: Local<Option<((bool,u32),Kit)>>,
+    (mut shown,mut voters): (Local<Option<Key>>,Local<crate::dialogue_menu::VotePictures>),
     mut reveal: ResMut<RevealRequest>,
     (request,device,classic,split,art): ModelSurfaces<'_>,
 ) {
@@ -180,7 +181,8 @@ fn draw(
     let caption = touch.confirm.then_some((if key.armed {"Confirm selection"}else{"Select a choice first"},48.0*units));
     {
         let _units = crate::interface::original_units();
-        crate::dialogue_menu::spawn_touch_menu(&mut commands,&key.view,&geometry,&adapted,
+        let heads = voters.load(&key.view,data.as_deref(),&mut images,crate::interface::bc_supported(formats.as_deref()));
+        crate::dialogue_menu::spawn_touch_menu(&mut commands,&key.view,&geometry,&adapted,heads,
             menu.selected,menu.list.as_ref(),&glyphs,caption,key.camera);
     }
     reveal.0 = true;

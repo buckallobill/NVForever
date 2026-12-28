@@ -651,6 +651,28 @@ fn a_party_guest_buys_and_cashes_in_chips_with_its_own_items() {
     assert_eq!((carried(&mut host, CASH), carried(&mut host, CHIP)), (0, 0));
 }
 
+#[test]
+fn a_listener_refresh_waits_for_the_guests_cashier_submenu() {
+    let f = fixture();
+    let (mut host, stand_in) = host_at_cashier(&f);
+    let mut guest = guest_with_money(&f);
+    guest.party.remote = true;
+    let cashier = FormId(CASHIER_REF);
+    guest.start_dialogue(cashier, None).unwrap();
+    let items = [(FormId(CASH), 20), (FormId(CHIP), 4)].into();
+    guest.party_reply(host.party_open(1, Some(stand_in), &items, cashier));
+    say_out(&mut guest);
+    guest.party.out.clear();
+    pick(&mut guest, I_MENU);
+    assert!(shown(&guest).contains(&FormId(I_BUY)));
+    guest.coop_listen_boost.insert(fnv_game::actor_values::SPEECH, 80.0);
+    assert!(!guest.refresh_listen_choices());
+    assert!(guest.party.out.is_empty());
+    pick(&mut guest, I_BUY);
+    assert_eq!(carried(&mut guest, CHIP), 14);
+    assert!(guest.refresh_listen_choices());
+}
+
 /// A guest with no chips buys some from a cashier whose cash-in line asks for chips
 /// carried: the line is on offer when the host's list comes back, before the way out, and
 /// goes again with the last chip. The host's own lines stay as they were.
@@ -709,6 +731,24 @@ fn an_exchange_leaves_the_hosts_lines_the_guests_game_never_agreed_with() {
     pick(&mut guest, I_CASH_IN);
     assert_eq!(carried(&mut guest, CHIP), 0);
     assert_eq!(shown(&guest), top);
+}
+
+#[test]
+fn a_listener_cannot_reopen_the_previous_cashier_submenu() {
+    let f = fixture();
+    let mut guest = guest_with_money(&f);
+    let cashier = FormId(CASHIER_REF);
+    guest.start_dialogue(cashier, None).unwrap();
+    let opening = shown(&guest);
+    pick(&mut guest, I_MENU);
+    assert!(shown(&guest).contains(&FormId(I_BUY)));
+    assert_ne!(shown(&guest), opening);
+    assert!(guest.end_dialogue());
+    guest.start_dialogue(cashier, None).unwrap();
+    assert_eq!(shown(&guest), opening);
+    guest.coop_listen_boost.insert(fnv_game::actor_values::SPEECH, 80.0);
+    guest.refresh_listen_choices();
+    assert_eq!(shown(&guest), opening);
 }
 
 /// Without Party mode the guest's own game runs the whole talk: the same exchange.

@@ -1296,6 +1296,7 @@ pub(crate) fn write_system(
     shared: Res<SharedWritten>,
     hint: Res<GoodbyeHint>,
     touch: Option<Res<crate::dialogue_touch::TouchDialogue>>,
+    listen: Option<Res<crate::coop_listen::Listen>>,
 ) {
     if !switch.dialog {
         return;
@@ -1308,7 +1309,9 @@ pub(crate) fn write_system(
         return;
     };
     let game = &mut rt.game;
-    if touch.is_some_and(|t| t.enabled) {
+    // The file's rows have no voter pictures or names. Keep one presenter
+    // throughout the vote, including when the last vote is withdrawn.
+    if touch.is_some_and(|t| t.enabled) || listen.is_some_and(|l| l.listeners().next().is_some()) {
         written.fall_back(&mut game.ui_tree);
         state.set_if_neq(DialogTiles::default());
         return;
