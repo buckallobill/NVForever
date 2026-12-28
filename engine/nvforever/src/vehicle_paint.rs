@@ -697,7 +697,14 @@ pub fn sync_vehicle_paint(
             *c += 1;
             cur
         };
-        let vehicle_id = vehicle_id_for(&label, ord);
+        // A bound bike has the same persistent identity as its seats and lights.
+        // Only legacy, unbound meshes need the asset and draw ordinal.
+        let vehicle_id = inputs.bridge2d.as_deref()
+            .and_then(|bridge| bridge.bound_ride_key(handle_tok?.0))
+            .map_or_else(
+                || vehicle_id_for(&label, ord),
+                |key| crate::vehicle_passengers::mount_seat_id(&key),
+            );
         let mod_id = owner_mod.map_or("moto-test", |m| m.0.as_str());
 
         let local_paint = inputs.custom.as_deref().and_then(|cs| {
@@ -938,6 +945,112 @@ mod tests {
         }
         assert!(state.failed_stages.contains(&key(3)));
         assert!(state.get_or_load_stage("m", "d", 3, &bridge, &limits).is_none() && state.loading.is_empty());
+    }
+
+    #[test]
+    fn bound_bike_paint_follows_the_host_object_across_reorder_and_removal() {
+        use nvf_play::codemod_p2a::fnv_codemod::{
+            modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind},
+            owned_handles::HandleToken,
+            phase2a::{MeshInstanceSpec, MeshTransform},
+            phase2d::{ObjectSpec, Phase2dAction, Phase2dCommand, Phase2dHost},
+        };
+
+        const MOD: &str = "moto-armor";
+        const ASSET: &str = "assets/meshes/moto.glb";
+
+        fn scene(host: bool) -> App {
+            let mut app = App::new();
+            let mut state = VehiclePaintState::default();
+            state.set_coop_role(true, host);
+            // No file reads or GPU needed to exercise material selection.
+            for stage in [1, 4] {
+                state.stage_cache.insert(
+                    PaintStageKey { mod_id: MOD.into(), dir: DEFAULT_PAINT_DIR.into(), stage },
+                    CachedPaintStage {
+                        paint_kw: default(), mrs: default(), decoded_bytes: 0, last_used_seq: 0,
+                    },
+                );
+            }
+            app.insert_resource(state)
+                .insert_resource(Phase2dBridge::new())
+                .init_resource::<Phase2aBridge>()
+                .init_resource::<VehicleCustomState>()
+                .init_resource::<Assets<StandardMaterial>>()
+                .init_resource::<Assets<CodemodPbrMaterial>>()
+                .init_resource::<Assets<Image>>()
+                .add_systems(Update, sync_vehicle_paint);
+            app
+        }
+
+        fn bike(app: &mut App, raw: u64, slot: &str, local: &VehiclePaintSpec) -> Entity {
+            let world = app.world_mut();
+            world.resource::<Phase2dBridge>().apply_actions(&[Phase2dAction::Command {
+                owner: OwnerScope::new(SessionEpoch(1), MOD, InstanceGeneration(1), TierKind::Gameplay),
+                command: Phase2dCommand::BindObject {
+                    token: HandleToken::new(raw).unwrap(),
+                    persist_id: slot.into(),
+                    data: None,
+                    spec: ObjectSpec::Mesh(MeshInstanceSpec {
+                        asset: ASSET.into(),
+                        transform: MeshTransform {
+                            translation: [0.; 3], rotation: [0., 0., 0., 1.], scale: 1.,
+                        },
+                        tint: None,
+                        visible: true,
+                    }),
+                },
+            }]);
+            world.resource_mut::<VehicleCustomState>().set_paint_by_token(raw, Some(local.clone()));
+            let mat = world.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial::default());
+            world.spawn((
+                RideMesh {
+                    rider: Entity::PLACEHOLDER, seat_rear: None, steer: None,
+                    grip_l: None, grip_r: None, peg_l: None, peg_r: None,
+                    wheel_f: None, wheel_r: None, display_name: None, stand: None,
+                },
+                VehicleAssetName(ASSET.into()), VehicleOwnerMod(MOD.into()), VehicleHandleToken(raw),
+                GltfMaterialName(DEFAULT_PAINT_MATERIAL.into()), MeshMaterial3d(mat),
+            )).id()
+        }
+
+        fn sync(host: &mut App, guest: &mut App) {
+            host.update();
+            let wire = host.world().resource::<VehiclePaintState>().wire_paint_entries();
+            guest.world_mut().resource_mut::<VehiclePaintState>().guest_apply_host_paints(&wire);
+            guest.update();
+        }
+
+        fn shown(app: &App, root: Entity) -> Option<([u8; 3], u8)> {
+            app.world().get::<PaintedPrimState>(root).map(|p| (p.applied_rgb, p.applied_stage))
+        }
+
+        let red = VehiclePaintSpec::new([230, 10, 10], 1, None, None);
+        let blue = VehiclePaintSpec::new([10, 10, 230], 4, None, None);
+        let mut host = scene(true);
+        let a = bike(&mut host, 1, "Bike", &red);
+        bike(&mut host, 2, "bike", &blue);
+        // Opposite draw order, unrelated handles, stale local colours and case-sensitive IDs.
+        let mut guest = scene(false);
+        let b_copy = bike(&mut guest, 71, "bike", &red);
+        sync(&mut host, &mut guest);
+        assert_eq!(shown(&guest, b_copy), Some((blue.rgb, blue.stage)));
+        let a_copy = bike(&mut guest, 92, "Bike", &blue);
+        sync(&mut host, &mut guest);
+        let id = crate::vehicle_passengers::mount_seat_id("object:moto-armor/bike");
+        assert_eq!(host.world().resource::<VehiclePaintState>().host_paint_for(id),
+            Some(VehiclePaintSync { vehicle_id: id, rgb: blue.rgb, stage: blue.stage }));
+        assert_eq!(shown(&guest, b_copy), Some((blue.rgb, blue.stage)));
+        assert_eq!(shown(&guest, a_copy), Some((red.rgb, red.stage)));
+
+        // The new snapshot can beat removal of the old mesh on the guest.
+        host.world_mut().despawn(a);
+        sync(&mut host, &mut guest);
+        assert_eq!(shown(&guest, a_copy), None);
+        assert_eq!(shown(&guest, b_copy), Some((blue.rgb, blue.stage)));
+        guest.world_mut().despawn(a_copy);
+        guest.update();
+        assert_eq!(shown(&guest, b_copy), Some((blue.rgb, blue.stage)));
     }
 
     #[test]
