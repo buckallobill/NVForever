@@ -337,6 +337,13 @@ impl Bomb {
     /// the world) [hypothesis: `delta_v` per second away from the object, the line along
     /// its axis or the plane across it, scaled down with the distance by the decay type].
     pub fn push(&self, frame: &Affine3A, pos: Vec3) -> Vec3 {
+        self.push_at(frame, pos, 1.0)
+    }
+
+    /// [`Self::push`] in an effect drawn `size` times its file's size: as hard at `size`
+    /// times the distance, and `size` times as far.
+    pub fn push_at(&self, frame: &Affine3A, pos: Vec3, size: f32) -> Vec3 {
+        let size = if size > 0.0 { size } else { 1.0 };
         let axis = frame.transform_vector3(self.axis).normalize_or(Vec3::Z);
         let off = pos - frame.transform_point3(self.origin);
         let away = match self.symmetry {
@@ -344,13 +351,13 @@ impl Bomb {
             2 => axis * off.dot(axis),
             _ => off,
         };
-        let d = away.length();
+        let d = away.length() / size;
         let k = match self.decay_type {
             1 if self.decay > 0.0 => (1.0 - d / self.decay).max(0.0),
             2 if self.decay > 0.0 => (-d / self.decay).exp(),
             _ => 1.0,
         };
-        away.normalize_or_zero() * self.delta_v * k
+        away.normalize_or_zero() * self.delta_v * k * size
     }
 }
 
@@ -575,7 +582,8 @@ pub struct Rotation {
 /// `NiPSysGravityModifier`: a pull along an axis (force type 0) or towards a point.
 #[derive(Debug, Clone)]
 pub struct Gravity {
-    /// The gravity object's axis in the file's frame (unit), and its place.
+    /// The gravity object's axis in the file's frame (unit), taken in the world's axes
+    /// however the effect is turned (particles.md §2), and its place.
     pub direction: Vec3,
     pub origin: Vec3,
     pub strength: f32,
@@ -611,6 +619,7 @@ impl Gravity {
 /// `NiPSysDragModifier`: the share of the velocity along `axis` lost per step.
 #[derive(Debug, Clone)]
 pub struct Drag {
+    /// The drag object's axis in the file's frame (unit): it turns with the effect.
     pub axis: Vec3,
     pub percentage: f32,
     /// The drag object's place in the file, and how far from it the drag acts in full
@@ -893,6 +902,17 @@ impl ParticleSystemDef {
                 active.by_sequence.push((index, keys(track)));
             }
         }
+    }
+
+    /// The distance its particles fade out over towards the surface behind them, in an
+    /// effect drawn `size` times its file's size: by the width they are drawn at, held to
+    /// the same bounds ([`particle_soft_distance`]; #10168).
+    pub fn soft_at(&self, size: f32) -> f32 {
+        // A keyed radius as it starts, or the field's own if that is larger.
+        let v = self.emitter.values(0.0);
+        // In the system node's units, as drawn (`system_scale`).
+        let k = self.system_scale * size;
+        particle_soft_distance(&EmitterValues { radius: v.radius.max(self.emitter.radius) * k, radius_variation: v.radius_variation.abs().max(self.emitter.radius_variation.abs()) * k, ..v })
     }
 
     /// How the file's places have moved at the emitter's time `t` (identity without a
@@ -2062,13 +2082,8 @@ impl ModelCtx<'_> {
             // body drew at a few percent and no hit on an actor showed its spray
             // (#1074; nif.md §6 "Soft intersections of particles").
             if material.extension.soft.x > 0.0 {
-                // A keyed radius as it starts, or the field's own if that is larger.
-                let v = def.emitter.values(0.0);
-                // In the system node's units, as drawn (`system_scale`).
-                let k = def.system_scale;
-                let v = EmitterValues { radius: v.radius.max(def.emitter.radius) * k, radius_variation: v.radius_variation.abs().max(def.emitter.radius_variation.abs()) * k, ..v };
-                material.extension.soft.x = particle_soft_distance(&v);
-                def.soft = material.extension.soft.x;
+                def.soft = def.soft_at(1.0);
+                material.extension.soft.x = def.soft;
             }
             if material.base.alpha_mode == AlphaMode::Blend {
                 let deep = def.squares_deep(&|name, t| seqs.iter().find(|q| q.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name))).map_or(Affine3A::IDENTITY, |q| moved_by(q, &by_block, anchor, t)));
@@ -2501,6 +2516,8 @@ mod tests {
         let b = Bomb { origin: Vec3::ZERO, axis: Vec3::Z, delta_v: 1000.0, decay: 100.0, decay_type: 1, symmetry: 0, active: ModifierActive::default() };
         assert!((b.push(&I, Vec3::new(25.0, 0.0, 0.0)) - Vec3::new(750.0, 0.0, 0.0)).length() < 1e-3);
         assert_eq!(b.push(&I, Vec3::new(0.0, 200.0, 0.0)), Vec3::ZERO);
+        // In an effect at 4 times its size: 4 times the push at 4 times the distance (#10168).
+        assert!((b.push_at(&I, Vec3::new(100.0, 0.0, 0.0), 4.0) - Vec3::new(3000.0, 0.0, 0.0)).length() < 1e-2);
         // Cylindrical: away from the axis, not along it.
         let c = Bomb { symmetry: 1, ..b.clone() };
         let p = c.push(&I, Vec3::new(0.0, 50.0, 40.0));

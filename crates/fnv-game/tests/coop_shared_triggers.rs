@@ -62,6 +62,7 @@ const SHOWS_BOX: u32 = 24;
 const SHOWS_BUTTONS: u32 = 25;
 const SHOWS_COUNT: u32 = 26;
 const PLACES_WALKER: u32 = 27;
+const PERK_AMBUSH: u32 = 28;
 const BOX: u32 = 0x332;
 const BUTTONS: u32 = 0x333;
 const COUNTS: u32 = 0x334;
@@ -79,7 +80,7 @@ const R_CHAIN: u32 = 0x3E7;
 const B_MARKER: u32 = 0x3E8;
 
 /// Each trigger's editor ID stem and source. `iRuns` counts its runs, `iOuts` its leaves.
-const TRIGGERS: [(&str, &str); 28] = [
+const TRIGGERS: [(&str, &str); 29] = [
     ("Setup", "begin OnTriggerEnter player\nset iRuns to iRuns + 1\nTestSpawnRef.Enable\nShowMessage TestMessage\nend\nbegin OnTriggerLeave player\nset iOuts to iOuts + 1\nend\n"),
     ("Story", "begin OnTriggerEnter player\nset iRuns to iRuns + 1\nTestSpawnRef.Enable\nSetStage TestQuest 10\nend\n"),
     ("MovesPlayer", "begin OnTriggerEnter player\nset iRuns to iRuns + 1\nplayer.MoveTo TestSpawnRef\nend\n"),
@@ -108,6 +109,7 @@ const TRIGGERS: [(&str, &str); 28] = [
     ("ShowsButtons", "begin OnTriggerEnter player\nShowMessage TestButtons\nDisable\nend\n"),
     ("ShowsCount", "begin OnTriggerEnter player\nShowMessage TestCounts iRuns\nDisable\nend\n"),
     ("PlacesWalker", "begin OnTriggerEnter player\nPlaceAtMe TestWalker 1\nend\n"),
+    ("PerkAmbush", "begin OnTriggerEnter player\nif player.HasPerk TestTrait\nTestSpawnRef.Enable\nTestWalkerRef.Enable\nendif\nend\nbegin OnTriggerLeave player\nset iOuts to iOuts + 1\nend\n"),
 ];
 
 /// A script compiled from its source at load (it declares a string variable, which makes
@@ -255,6 +257,20 @@ fn count(g: &Game, i: u32, name: &str) -> f64 {
 
 fn player_cell(g: &Game) -> Option<FormId> {
     g.cell_of(FormId::PLAYER_REF)
+}
+
+#[test]
+fn a_perk_ambush_does_not_turn_a_guest_exit_into_the_hosts() {
+    let f = fixture();
+    let (mut g, guest) = host_game(&f);
+    let t = FormId(R + PERK_AMBUSH);
+    assert!(g.coop_encounter(t) && g.coop_perk_trigger(t));
+    assert!(g.trigger_admits(t, guest, false) && !g.coop_shared_trigger(t));
+    steps(&mut g, PERK_AMBUSH, event::ON_TRIGGER_ENTER, guest);
+    steps(&mut g, PERK_AMBUSH, event::ON_TRIGGER_LEAVE, guest);
+    assert_eq!(count(&g, PERK_AMBUSH, "iOuts"), 0.0);
+    steps(&mut g, PERK_AMBUSH, event::ON_TRIGGER_LEAVE, FormId::PLAYER_REF);
+    assert_eq!(count(&g, PERK_AMBUSH, "iOuts"), 1.0);
 }
 
 #[test]

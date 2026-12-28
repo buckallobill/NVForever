@@ -56,6 +56,8 @@ const DIRECTIONAL_LIGHT_FLAGS_NVF_OUTDOOR_SUN_BIT: u32                  = 1u << 
 const DIRECTIONAL_LIGHT_FLAGS_NVF_PRIMARY_KEY_BIT: u32                  = 1u << 5u;
 // NVForever shadow far fade (#8996, light.rs `NvfShadowFarFade`): the last cascade fades out.
 const DIRECTIONAL_LIGHT_FLAGS_NVF_FAR_FADE_BIT: u32                     = 1u << 6u;
+// NVForever first-person arms shade light (#5883, light.rs `NvfArmsShade`): read only by SHADE_LIGHT arms.
+const DIRECTIONAL_LIGHT_FLAGS_NVF_ARMS_SHADE_BIT: u32                   = 1u << 7u;
 
 struct RectLight {
     color: vec4<f32>,

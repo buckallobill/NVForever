@@ -489,7 +489,7 @@ note = "No-op (script-stubs.md §5); the controller workstream may take it."
 
 [function.PurgeCellBuffers]
 status = "match"
-note = "No-op (script-stubs.md §5)."
+note = "Drops the kept cells, so OnLoad runs again (scripts.md §7.2.1)."
 
 [function.PreloadMagicEffect]
 status = "match"

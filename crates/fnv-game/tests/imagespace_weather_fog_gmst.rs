@@ -392,6 +392,8 @@ fn weather_visual_and_worldspace_imagespace_tokens_track_live_edits_and_isolate_
          SetWeatherRGBColor OwnedWeatherA 3 1 040080120\n\
          SetWeatherRGBColor OwnedWeatherA 2 1 120140160 2",
     );
+    assert_eq!(q(&mut g, "SetFunctionValue (GetWeatherRGBColor OwnedWeatherA 1 1)"), XVal::Num(200100050.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GetWeatherRGBColor OwnedWeatherA 2 1 2)"), XVal::Num(120140160.0));
     let vis_rev1 = g.weather_visual_sync_token().1;
     assert!(vis_rev1 > vis_rev0);
     assert_eq!(g.weather_fog_sync_token().1, fog_rev0, "RGB edits must not bump weather_fog_revision");
@@ -405,6 +407,8 @@ fn weather_visual_and_worldspace_imagespace_tokens_track_live_edits_and_isolate_
     q(&mut g, "SetWeatherRGBColor OwnedWeatherA 1 1 200100050");
     assert_eq!(g.weather_visual_sync_token().1, vis_rev1);
 
+    q(&mut g, "SetImageSpaceModTrait OwnedCartoAdpt 1 0.75");
+    assert_eq!(q(&mut g, "SetFunctionValue (GetImageSpaceModTrait OwnedCartoAdpt 1)"), XVal::Num(0.75));
     // SetWeatherImageSpaceMod (assign and omitted clear to 0) bumps weather_visual_revision;
     // non-IMAD forms and explicit null 0 are no-ops [observed: w6d2p2_17_weather_traits_rgb_imad_textures].
     q(&mut g, "SetWeatherImageSpaceMod OwnedWeatherA 1 OwnedCartoAdpt");

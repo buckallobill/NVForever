@@ -596,7 +596,7 @@ Calls / cond.: the catalogue's script calls and condition uses over the ten mast
 | PlaySound | 0x1026 | 502 / 0 | match | - | - |  |
 | PlaySound3D | 0x10B2 | 120 / 0 | match | - | - |  |
 | PreloadMagicEffect | 0x1163 | 1 / 0 | match | - | - | No-op (script-stubs.md §5). |
-| PurgeCellBuffers | 0x1189 | 32 / 0 | match | - | - | No-op (script-stubs.md §5). |
+| PurgeCellBuffers | 0x1189 | 32 / 0 | match | - | - | Drops the kept cells, so OnLoad runs again (scripts.md §7.2.1). |
 | PushActorAway | 0x118A | 35 / 0 | open | knockdowns and knock-outs | - | Built 2026-10-18 (unconscious.md §5); force scale and time down are design guesses. |
 | ReleaseWeatherOverride | 0x1158 | 11 / 0 | match | - | - |  |
 | RemoveAllItems | 0x10AD | 59 / 0 | match | - | - | retainOwnershipFlag 0 clears moved items' owner [documented]. |

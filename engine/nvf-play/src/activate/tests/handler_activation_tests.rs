@@ -112,6 +112,52 @@ End) 1::player"#);
     assert_eq!((count(&mut app), drinks(&mut app)), (1.0, 2));
 }
 
+/// The player's movement held as by the drinking animation, or free; the crosshair on the
+/// sink or off it.
+fn drinking(app: &mut App, held: bool, on_water: bool) {
+    app.world_mut().resource_mut::<crate::control::ControlLocks>().movement = held;
+    app.world_mut().resource_mut::<Player>().heading = if on_water { std::f32::consts::FRAC_PI_2 } else { -std::f32::consts::FRAC_PI_2 };
+}
+
+/// #10229: Activate held on while the drinking animation takes the crosshair off the sink
+/// drinks again when the sink is the target and the player free; let go meanwhile, or off
+/// the sink with the player free, it does not.
+#[test]
+fn a_held_activate_drinks_on_after_the_animation_took_the_crosshair_away() {
+    let run = |let_go: bool, away_when_free: bool| {
+        let mut app = facing(SINK_REF);
+        app.init_resource::<crate::control::ControlLocks>();
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyE);
+        app.update();
+        assert_eq!(drinks(&mut app), 1);
+        drinking(&mut app, true, false);
+        wait(&mut app, 1.0);
+        wait(&mut app, 0.5);
+        assert_eq!(target(&app), None, "off the sink");
+        if let_go {
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::KeyE);
+            wait(&mut app, 0.1);
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyE);
+            app.update();
+        }
+        if away_when_free {
+            drinking(&mut app, false, false);
+            wait(&mut app, 0.1);
+            wait(&mut app, 0.1);
+        }
+        drinking(&mut app, !away_when_free, true);
+        wait(&mut app, 0.5);
+        wait(&mut app, 0.1);
+        drinking(&mut app, false, true);
+        wait(&mut app, 0.5);
+        drinks(&mut app)
+    };
+    assert_eq!(run(false, false), 1, "held on: a second drink");
+    assert_eq!(run(true, false), 0, "let go during the animation");
+    assert_eq!(run(false, true), 0, "looked away once free");
+}
+
 /// #9253: on a lock without its key a handler hears the activation first and can keep the
 /// lockpicking menu (or its refusal) from coming; one that only looks on does not.
 #[test]

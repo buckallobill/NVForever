@@ -793,6 +793,15 @@ pub(crate) mod tests {
         nif(&[("NiNode", node), ("NiTriStrips", mesh), ("NiTriStripsData", data)], &["Root", shape])
     }
 
+    /// An explosion's model: a `BlastRadiusNode` `at` units from its origin.
+    pub(crate) fn blast_nif(at: f32) -> Vec<u8> {
+        let mut root = av_object(0);
+        words(&mut root, &[1, 1, 0]); // one child, effects
+        let mut node = av_object_at(1, [at, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        words(&mut node, &[0, 0]); // children, effects
+        nif(&[("NiNode", root), ("NiNode", node)], &["Root", "BlastRadiusNode"])
+    }
+
     fn idle_kf() -> Vec<u8> {
         let mut sequence = vec![];
         words(&mut sequence, &[0, 0, 1]); // name, controlled blocks, grow by

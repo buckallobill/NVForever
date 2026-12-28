@@ -135,6 +135,33 @@ fn canonical_critical_damage_preserves_readback_and_reaches_the_combat_view() {
 }
 
 #[test]
+fn button_masks_and_control_enablement_follow_script_input() {
+    let f = fixture();
+    let mut g = game(&f);
+    query(&mut g, "HoldButton 4096");
+    assert_eq!(source(&mut g, "IsButtonPressed 4096"), XVal::Num(1.0));
+    assert_eq!(source(&mut g, "IsButtonPressed 8192"), XVal::Num(0.0));
+    query(&mut g, "ReleaseButton 4096");
+    assert_eq!(source(&mut g, "IsButtonPressed 4096"), XVal::Num(0.0));
+    query(&mut g, "DisableControl 5");
+    assert_eq!(source(&mut g, "IsControlDisabled 5"), XVal::Num(1.0));
+    query(&mut g, "EnableControl 5");
+    assert_eq!(source(&mut g, "IsControlDisabled 5"), XVal::Num(0.0));
+}
+
+#[test]
+fn numeric_ini_settings_update_existing_keys_only() {
+    let mut f = fixture();
+    f.data.ini_texts.push("[Owned]\nfValue=1.5\n".into());
+    let mut g = game(&f);
+    assert_eq!(source(&mut g, r#"GetNumericIniSetting "fValue:Owned""#), XVal::Num(1.5));
+    assert_eq!(source(&mut g, r#"SetNumericINISetting "fValue:Owned" 2.5"#), XVal::Num(1.0));
+    assert_eq!(source(&mut g, r#"GetNumericIniSetting "fvalue:owned""#), XVal::Num(2.5));
+    assert_eq!(source(&mut g, r#"SetNumericINISetting "fAbsent:Owned" 3"#), XVal::Num(0.0));
+    assert_eq!(source(&mut g, r#"GetNumericIniSetting "fAbsent:Owned""#), XVal::Num(-1.0));
+}
+
+#[test]
 fn player_swimming_source_tracks_player_motion_across_call_contexts() {
     let f = fixture();
     let mut g = game(&f);
@@ -143,6 +170,7 @@ fn player_swimming_source_tracks_player_motion_across_call_contexts() {
         g.set_motion(OTHER, Motion { swimming: other, ..Default::default() });
         assert_eq!(source(&mut g, "IsPlayerSwimming"), XVal::Num(f64::from(u8::from(player))));
         assert_eq!(source(&mut g, "OwnedOtherWeapon.IsPlayerSwimming"), XVal::Num(f64::from(u8::from(player))));
+        assert_eq!(source(&mut g, "PlayerREF.GetWaterImmersionPerc"), XVal::Num(f64::from(u8::from(player))));
         assert_eq!(source(&mut g, "PlayerREF.IsSwimming"), XVal::Num(0.0));
     }
     g.set_motion(FormId::PLAYER_REF, Motion { swimming: false, ..Default::default() });

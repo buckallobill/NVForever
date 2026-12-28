@@ -1,0 +1,23 @@
+[[scenario]]
+name = "drink-hold-off-the-water"
+source = "#10229 (player report, 0.10.2; docs/spec-notes/activators.md §9): Activate held on water goes on drinking when the crosshair leaves the water while the drinking animation holds the player and is back on it before the animation lets go [design]"
+note = "drink-pace's sink in Doc Mitchell's house (0x00103E58), E held 4 s from 8 s. In place of the animation moving the view, the aid turns it to the house's door (0x00103E61) at 8.7 s and back to the sink at 9.6 s; the animation lets go at about 10.4 s. Before, the turn ended the hold: one drink. Written without a copy of the game: its first run checks the expectations"
+areas = ["activation", "aid"]
+paths = ["engine/nvf-play/src/activate.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_NEAR = "00103E58", NVF_PLAY_TEST_KEYS = "8:e:4", NVF_PLAY_TEST_CONTROL = "8.7:aimref=00103E61,9.6:aimref=00103E58" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
+run_seconds = 15
+expect = [
+  { re = 'activate 0x00103E58 .*: the player drinks from it', count = 2, label = "two drinks in one hold" },
+]
+order = [[
+  { re = 'activate 0x00103E58 .*: the player drinks from it', label = "the press's drink" },
+  { text = "idle: the player's drink holds controls until it ends (Activate)", label = "its animation holds the player" },
+  { re = 'target (none|0x(?!00103E58))', label = "the crosshair leaves the sink" },
+  { re = 'target 0x00103E58 ', label = "and is back on it" },
+  { text = "idle: the player's drink lets go of controls", label = "the animation lets go" },
+  { re = 'activate 0x00103E58 .*: Activate held, the player drinks again', label = "the held key drinks again" },
+]]
+forbid = [
+  { text = "panicked", label = "no panic" },
+]

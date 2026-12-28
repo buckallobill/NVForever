@@ -182,7 +182,7 @@ fn mark(world: &mut World, on: bool) {
     let marks = &mut script.rt.as_mut().unwrap().game.awareness.tactics.out_of_reach;
     marks.clear();
     if on {
-        marks.insert(BEAST, OutOfReach { target: FormId::PLAYER_REF, since: 0.0, probe_at: f64::MAX });
+        marks.insert(BEAST, OutOfReach { target: FormId::PLAYER_REF, since: 0.0, probe_at: f64::MAX, helpless: false });
     }
 }
 

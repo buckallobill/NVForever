@@ -1,0 +1,13 @@
+[[scenario]]
+name = "kept-cells-primm-bodies-stay"
+source = "#10169 (player report): two Powder Gangers killed outside in Primm were gone after a short visit indoors. Their own script (SCPT 0x0015E237) disables a dead one in its OnLoad, and NVForever ran OnLoad at every return; in the original a cell still in the cell buffer runs none, and PurgeCellBuffers drops it (docs/spec-notes/scripts.md §7.2.1)"
+areas = ["scripts", "world"]
+paths = ["crates/fnv-game/src/kept_cells.rs", "crates/fnv-game/src/game.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_CONSOLE = "8:player.moveto 0015BC9E;8.3:close;16:0015A796.kill;16.2:0015A797.kill;16.5:0015A796.getdead;16.7:0015A797.getdead;17:close;24:coc PrimmNashResidence;24.3:close;34:player.moveto 0015BC9E;34.3:close;42:0015A796.getdisabled;42.3:0015A797.getdisabled;42.6:close;44:coc PrimmNashResidence;44.3:close;52:PurgeCellBuffers;52.5:player.moveto 0015BC9E;52.8:close;60:0015A796.getdisabled;60.3:0015A797.getdisabled;60.6:close" }
+args = ["--play", "--cell", "Goodsprings", "--pos=-68375,4800,8700", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 64
+expect = [
+  { re = 'console: GetDead on 0x0015A79[67] >> 1\.00', count = 2, label = "both are dead" },
+  { re = 'console: GetDisabled on 0x0015A79[67] >> 0\.00', count = 2, label = "both still lie there after the visit indoors" },
+  { re = 'console: GetDisabled on 0x0015A79[67] >> 1\.00', count = 2, label = "with the buffers purged their OnLoad runs and disables them, as in the original" },
+]
