@@ -183,7 +183,7 @@ pub(super) fn guest_exit_hold(
 /// Catch the pause menu and quickload in the frame they ask, before either the
 /// save queue or the handoff can act on that frame's requests.
 pub(super) fn add_guest_leaves(app: &mut App) {
-    app.add_systems(Update, guest_leaves.after(take_events).after(nvf_play::PlaySet::Ui)
+    app.add_systems(Update, guest_leaves.after(replication::replicate).after(nvf_play::PlaySet::Ui)
         .before(nvf_play::save::SaveSnapshotSystems).before(crate::handoff::leave).run_if(coop_runs));
 }
 
@@ -230,6 +230,7 @@ pub(super) fn guest_leaves(
         info!("co-op: the host ended the lobby: autosaving this player's own game");
     }
     let busy = loading.as_deref().is_some_and(|l| l.active());
+    let pending_pickup = coop.is_guest() && !coop.repl.held.is_empty();
     let (since, asked) = match &mut coop.leaving {
         Leaving::No => return,
         Leaving::Ended { since, asked } | Leaving::Quit { since, asked } | Leaving::Left { since, asked } | Leaving::Exit { since, asked } | Leaving::Load { since, asked, .. } => (since, asked),
@@ -238,13 +239,17 @@ pub(super) fn guest_leaves(
     if busy && !late {
         return;
     }
-    if !*asked && !late {
+    let dead = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_dead(fnv_sim::FormId::PLAYER_REF));
+    if !*asked && !late && !dead {
+        // The host can still refuse. Count this wait against the same deadline.
+        if pending_pickup {
+            return;
+        }
         *asked = true;
         // The save is not held up by a menu, a conversation or a script (module notes).
         commands.insert_resource(nvf_play::save::LeaveSave::default());
         return;
     }
-    let dead = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_dead(fnv_sim::FormId::PLAYER_REF));
     if !goes_on(saved.is_some(), late, dead) {
         return;
     }

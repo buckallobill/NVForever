@@ -496,6 +496,28 @@ pub struct SavePlugin;
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SaveSnapshotSystems;
 
+/// Keep a guest's own game and run the snapshot queue without rendering or writing files.
+#[cfg(feature = "test-support")]
+pub fn guest_snapshot_app(app: &mut App) {
+    app.init_resource::<SaveHooks>().init_resource::<SaveQueue>().init_resource::<SaveWrites>()
+        .init_resource::<crate::loading::Loading>().init_resource::<KeepSolo>()
+        .insert_resource(SaveConfig::with_dir(Some(std::env::temp_dir())))
+        .add_systems(Update, write_saves.in_set(SaveSnapshotSystems));
+    keep_solo(app.world_mut());
+    assert!(app.world().resource::<SoloBase>().0.is_some());
+    app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.coop_guest = true;
+}
+
+/// Read back the single queued departure snapshot as the writer would serialize it.
+#[cfg(feature = "test-support")]
+pub fn take_guest_snapshot(world: &mut World) -> SaveBody {
+    let mut writes = world.resource_mut::<SaveWrites>();
+    assert_eq!(writes.waiting.len(), 1);
+    let save = writes.waiting.pop().unwrap();
+    assert!(save.leave.is_some());
+    fnv_game::snapshot_serde::save_body_from_slice(&save.body.into_bytes().unwrap()).unwrap()
+}
+
 impl Plugin for SavePlugin {
     fn build(&self, app: &mut App) {
         let (writes, bridge) = SaveWrites::new_with_bridge();

@@ -22,6 +22,10 @@ NVForever's own design: the original has one player [design]. Companion to
    This drops a blocked request. A write already started can still delay handoff or exit [design].
    Only a successful write of this leave's snapshot counts. An older save can finish while the
    guest waits, even in the same slot. A later leave gets its own confirmation [design].
+   [design] Process pickups before requesting this snapshot. While the host can
+   still answer, wait within the same deadline. A grant adds the held units and
+   a refusal discards them. If the lobby ends or the guest is kicked, apply any
+   answers already received, then return unanswered units as on disconnect.
 4. **Quit and load another save** [design]. A guest in the host's world that quits the game, or
    loads another save, autosaves its own game first by the same path (the quit and the load are held
    back until the autosave is written or the wait ends, `LeaveSave` applies), then quits or loads that
