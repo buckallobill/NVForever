@@ -1,8 +1,8 @@
 //! A small reliable, ordered stream inside the co-op session: each side numbers the items
 //! it sends, the other says how far it has them all (`ack`: the next number it waits
 //! for), and anything not acknowledged after [`RESEND`] goes again. Go-back-N: a packet
-//! carries a run of consecutive items, and a receiver takes only the run that starts at
-//! or before the item it waits for, so items arrive once and in order. One stream per
+//! carries a run of consecutive items. Keep a short run beyond a gap so that reordering
+//! alone need not cost a resend. Only a contiguous prefix is delivered and acknowledged. One stream per
 //! host-guest pair, both ways ([`crate::net`]).
 //!
 //! An item is the layer above's own bytes (`crate::repl`) and must fit a packet
@@ -24,6 +24,9 @@ pub const ITEM_MAX: usize = 1100;
 pub const PACKET_BUDGET: usize = 1150;
 /// An acknowledgement alone goes at most this often when there is nothing to send.
 pub const ACK_EVERY: Duration = Duration::from_millis(30);
+/// Items kept that came before the one awaited: those further ahead wait for the resend, so
+/// one stream holds at most 128 times [`ITEM_MAX`].
+const EARLY_MAX: u32 = 128;
 /// Items waiting for an acknowledgement, at most [design: a join's whole snapshot is a few
 /// hundred items; 4096 items of up to [`ITEM_MAX`] bytes bound one stream's queue near
 /// 4.5 MB, and a peer that acknowledges nothing for that long is lost anyway]. Past it
@@ -40,6 +43,8 @@ pub struct Reliable {
     unacked: VecDeque<(u32, Vec<u8>, Option<Instant>, bool)>,
     /// The next item number this side waits for.
     expected: u32,
+    /// Items that came before the one awaited, by number (which wraps).
+    early: std::collections::BTreeMap<u32, Vec<u8>>,
     /// Something came since the last acknowledgement went.
     ack_due: bool,
     last_ack: Option<Instant>,
@@ -128,14 +133,21 @@ impl Reliable {
             return Vec::new();
         }
         self.ack_due = true;
-        let skip = self.expected.wrapping_sub(frame.first);
-        // A run starting after the one awaited (an item lost on the way): dropped, the
-        // sender goes back to it.
-        if skip > u32::MAX / 2 || skip as usize >= frame.items.len() {
-            return Vec::new();
+        let mut new = Vec::new();
+        let mut seq = frame.first;
+        for item in frame.items {
+            if seq == self.expected {
+                new.push(item);
+                self.expected = self.expected.wrapping_add(1);
+                while let Some(next) = self.early.remove(&self.expected) {
+                    new.push(next);
+                    self.expected = self.expected.wrapping_add(1);
+                }
+            } else if seq.wrapping_sub(self.expected) <= EARLY_MAX && item.len() <= ITEM_MAX {
+                self.early.entry(seq).or_insert(item);
+            }
+            seq = seq.wrapping_add(1);
         }
-        let new: Vec<Vec<u8>> = frame.items.into_iter().skip(skip as usize).collect();
-        self.expected = self.expected.wrapping_add(new.len() as u32);
         new
     }
 
@@ -243,6 +255,23 @@ mod tests {
         }
         assert_eq!(a.pending(), 0);
         assert!(a.resent > 0);
+    }
+
+    #[test]
+    fn reordered_runs_close_a_gap_without_waiting_for_resend() {
+        let mut b = Reliable::new();
+        b.expected = u32::MAX;
+        let run = |first, items| Frame { ack: 0, first, items };
+        assert!(b.receive(run(0, vec![vec![2], vec![3]])).is_empty());
+        assert!(b.receive(run(1, vec![vec![3]])).is_empty());
+        assert!(b.receive(run(128, vec![vec![9]])).is_empty());
+        assert_eq!(b.early.len(), 2);
+        assert_eq!(b.frames(Instant::now(), 1)[0].ack, u32::MAX);
+        let all = b.receive(run(u32::MAX, vec![vec![1], vec![2]]));
+        assert_eq!(all, vec![vec![1], vec![2], vec![3]]);
+        assert_eq!(b.expected, 2);
+        assert!(b.early.is_empty());
+        assert!(b.receive(run(0, vec![vec![2], vec![3]])).is_empty());
     }
 
     #[test]
