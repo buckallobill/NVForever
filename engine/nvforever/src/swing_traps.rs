@@ -17,10 +17,17 @@
 //!   meets an actor's hit capsule (or the player's) is reported ([`TrapHit`]); the trap's
 //!   own variables decide what it does (`nvf_play::swing_traps`) [design: the overlap
 //!   test stands in for Havok's contact; the ragdoll does not push characters].
-//! - A trap whose rig leaves the world (its cell unloads) loses its ragdoll; drawn again,
-//!   it hangs where the file draws it [design].
+//! - A trap whose rig leaves the world (its cell unloads) loses its ragdoll. Let go again
+//!   once it is drawn again, its bodies start where they were last, not where the file
+//!   hangs them ([`SwingTraps::left`]), and enter no trigger by it
+//!   (`PhysState::let_go_again`) [design, #10116]. Where they were is not saved: after a
+//!   load it falls again.
+//! - A rig is looked at from the frame after it was made: before, its nodes have no place
+//!   in the world yet, and the bodies were built at the origin (#10116).
 //!
-//! Log: `swing traps: <ref> let go: <n> bodies (<m> moving), <j> joints`.
+//! Log: `swing traps: <ref> let go: <n> bodies (<m> moving), <j> joints`, with `starts
+//! touching <refs>` when moving bodies overlap other references as they are let go (what
+//! may hold them up) and `again, from where it lay` for a second time.
 
 use crate::ragdoll::{bevy_affine, game_iso};
 use bevy::math::Affine3A;
@@ -84,6 +91,8 @@ struct Swinging {
     log_in: f32,
     /// Lines left to log.
     logs: u32,
+    /// Its bodies' nodes as last seen, for when it is drawn again.
+    last: Vec<Iso>,
 }
 
 #[derive(Resource, Default)]
@@ -93,6 +102,10 @@ struct SwingTraps {
     cache: HashMap<String, Option<Arc<Ragdoll>>>,
     /// Traps let go by [`RELEASE_GROUP`] (logged once each).
     released: std::collections::HashSet<u32>,
+    /// Drawn rigs seen held: one let go without having been held had fallen before.
+    held: std::collections::HashSet<u32>,
+    /// Where the bodies of traps no longer drawn were last.
+    left: HashMap<u32, Vec<Iso>>,
     let_go: u32,
     hits: u32,
 }
@@ -177,6 +190,33 @@ fn turned_degrees(a: &[f32; 9], b: &[f32; 9]) -> f32 {
     ((t - 1.0) / 2.0).clamp(-1.0, 1.0).acos().to_degrees()
 }
 
+/// For the log: the other references whose collision the moving bodies of `rag` overlap at
+/// their nodes' `poses`, which may hold them up as they are let go. Empty for none, and for
+/// a trap drawn at another size than its model's.
+fn starts_touching(phys: &mut PhysState, trap: u32, rag: &Ragdoll, poses: &[Iso], scale: f32) -> String {
+    if (scale - 1.0).abs() > 0.01 {
+        return String::new();
+    }
+    let filter = fnv_phys::world::Filter { no_actors: true, ..Default::default() };
+    let q = phys.world.queries();
+    let mut found = std::collections::BTreeSet::new();
+    for (b, node) in rag.bodies.iter().zip(poses).filter(|(b, _)| b.object.motion == Motion::Dynamic) {
+        for o in q.overlap(&b.object.shape, &node.compose(&b.object.body_transform), &filter).unwrap_or_default() {
+            match o {
+                fnv_phys::world::Owner::Ref { form_id, .. } if form_id != trap => {
+                    found.insert(format!("{form_id:08X}"));
+                }
+                _ => {}
+            }
+        }
+    }
+    if found.is_empty() {
+        String::new()
+    } else {
+        format!(", starts touching {}", found.into_iter().collect::<Vec<_>>().join(", "))
+    }
+}
+
 /// Let go the traps the game has live.
 #[allow(clippy::too_many_arguments)]
 fn let_go(
@@ -184,7 +224,7 @@ fn let_go(
     script: Option<Res<ScriptState>>,
     data: Option<Res<GameData>>,
     phys: Option<ResMut<PhysState>>,
-    rigs: Query<(Entity, &TrapRig)>,
+    rigs: Query<(Entity, Ref<TrapRig>)>,
     globals: Query<&GlobalTransform>,
 ) {
     let (Some(script), Some(data), Some(mut phys)) = (script, data, phys) else { return };
@@ -192,6 +232,9 @@ fn let_go(
     let mut live = rt.game.live_traps();
     // Asked to play the release group (and still asked: no Reset3DState since).
     for (_, rig) in &rigs {
+        if rig.is_added() {
+            continue;
+        }
         let r = fnv_sim::FormId(rig.form_id);
         if !live.contains(&r) && !traps.swinging.contains_key(&rig.form_id) && rt.game.anims.asked(r).is_some_and(|(_, n)| n.eq_ignore_ascii_case(RELEASE_GROUP)) {
             if traps.released.insert(rig.form_id) {
@@ -199,19 +242,26 @@ fn let_go(
             }
             live.push(r);
         }
+        if !live.contains(&r) && !traps.swinging.contains_key(&rig.form_id) {
+            traps.held.insert(rig.form_id);
+            // Held again: reset by a script, or an older save.
+            traps.left.remove(&rig.form_id);
+        }
     }
     // Rigs gone with their cells take their ragdolls along.
     let gone: Vec<u32> = traps.swinging.iter().filter(|(_, s)| rigs.get(s.root).is_err()).map(|(id, _)| *id).collect();
     for id in gone {
         info!("swing traps: {id:08X} is no longer drawn: its ragdoll goes");
         phys.world.remove_ragdoll(id);
-        traps.swinging.remove(&id);
+        if let Some(s) = traps.swinging.remove(&id) {
+            traps.left.insert(id, s.last);
+        }
     }
     for t in live {
         if traps.swinging.contains_key(&t.0) {
             continue;
         }
-        let Some((root, rig)) = rigs.iter().find(|(_, r)| r.form_id == t.0) else { continue };
+        let Some((root, rig)) = rigs.iter().find(|(_, r)| r.form_id == t.0 && !r.is_added()) else { continue };
         let Some(rag) = traps.data(&data, &rig.path) else { continue };
         let (rag, freed_bodies) = released(rag);
         let Ok(root_g) = globals.get(root) else { continue };
@@ -226,6 +276,15 @@ fn let_go(
         if !phys.ready_at(poses[0].translation) {
             continue;
         }
+        let lay = traps.left.remove(&t.0).filter(|l| l.len() == poses.len());
+        let from = if lay.is_some() { ", again, from where it lay" } else { "" };
+        let poses = lay.unwrap_or(poses);
+        if traps.held.remove(&t.0) {
+            phys.let_go_again.remove(&t.0);
+        } else {
+            phys.let_go_again.insert(t.0);
+        }
+        let touching = starts_touching(&mut phys, t.0, &rag, &poses, scale);
         phys.world.set_ref_keyframed_solid(t.0, false);
         let start = RagdollStart { form_id: t.0, ragdoll: &rag, scale, nodes: &poses, velocity: [0.0; 3], parts: &[], asleep: false };
         let r = match guarded(|| Ok(phys.world.add_object_ragdoll(&start))) {
@@ -242,13 +301,13 @@ fn let_go(
         let freed: Vec<String> = r.freed.iter().filter_map(|&k| rag.joints.get(k)).map(|j| format!("{} - {}", name(j.a), name(j.b))).collect();
         let freed = if freed.is_empty() { String::new() } else { format!(" ({} started outside its limits and swings free of them: {})", freed.len(), freed.join(", ")) };
         let keyframed = if freed_bodies.is_empty() { String::new() } else { format!(" (keyframed in the file, now moving: {})", freed_bodies.join(", ")) };
-        info!("swing traps: {:08X} let go: {} bodies ({moving} moving{keyframed}), {} joints{freed}", t.0, r.bodies, r.joints);
+        info!("swing traps: {:08X} let go: {} bodies ({moving} moving{keyframed}), {} joints{freed}{touching}{from}", t.0, r.bodies, r.joints);
         traps.let_go += 1;
         let nodes = rag.bodies.iter().map(|b| node(b).filter(|_| b.object.motion == Motion::Dynamic)).collect();
         let spheres = rag.bodies.iter().map(sphere).collect();
         let weight = rag.bodies.iter().enumerate().filter(|(_, b)| b.object.motion == Motion::Dynamic).max_by(|a, b| a.1.object.mass.total_cmp(&b.1.object.mass)).map_or(0, |(i, _)| i);
         let start = poses.get(weight).map_or(Iso::IDENTITY.rotation, |p| p.rotation);
-        traps.swinging.insert(t.0, Swinging { root, data: rag.clone(), nodes, spheres, scale, weight, start, log_in: 0.0, logs: SWING_LOGS });
+        traps.swinging.insert(t.0, Swinging { root, data: rag.clone(), nodes, spheres, scale, weight, start, log_in: 0.0, logs: SWING_LOGS, last: poses });
     }
 }
 
@@ -275,6 +334,9 @@ fn swing(
             }
             continue;
         };
+        if let Some(all) = bodies.iter().map(|b| b.as_ref().map(|b| Iso { translation: b.translation, rotation: b.rotation })).collect() {
+            s.last = all;
+        }
         // Its swing in the log: the heaviest body's place and speed, once a second.
         s.log_in -= dt;
         if s.logs > 0 && s.log_in <= 0.0 {

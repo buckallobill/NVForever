@@ -868,7 +868,11 @@ marked `NVForever sun visibility`, for nvforever's `sun_visibility.rs`:
   sets `DirectionalLightFlags::NVF_PRIMARY_KEY` (bit 5; `mesh_view_types.wesl`
   `DIRECTIONAL_LIGHT_FLAGS_NVF_PRIMARY_KEY_BIT`) for the scene's primary key directional
   light (outdoor sun/moon or interior key light, never `ArmsShade` or auxiliary lights), so
-  screen-space contact shadows do not assume directional light index 0.
+  screen-space contact shadows do not assume directional light index 0. The companion
+  component `NvfArmsShade` (#5883) sets `DirectionalLightFlags::NVF_ARMS_SHADE` (bit 7;
+  `mesh_view_types.wesl` `DIRECTIONAL_LIGHT_FLAGS_NVF_ARMS_SHADE_BIT`) for the
+  `player_body::ArmsShade` light; `pbr_functions.wesl` skips that light before its shadow
+  fetch and lighting unless the material defines `SHADE_LIGHT`.
 - `src/render/mesh_view_bindings.rs`: the render-world view component
   `NvfSunVisibilityBindings` (a uniform buffer, a filterable float 2D texture for the
   clouds, an unfilterable float 2D texture for the terrain shadow-height map and a
@@ -1933,6 +1937,10 @@ driver checks `contains_resource`), so without it no timestamp is written, resol
 back. `nvforever/src/perf_overlay/split.rs` takes it out while the performance overlay's
 frame split, the only reader that added the render diagnostics, is not shown. With the
 recorder there (every run that does not take it out) the systems do what upstream does.
+
+`NVForever pass name` (`diagnostic/mod.rs`): `PassSpanGuard::end` drops the name before
+forgetting the guard. Otherwise each fullscreen material pass leaks its owned label even
+without a recorder. Remove this change when Bevy releases owned names on span completion.
 
 `NVForever recorded instant` (`diagnostic/internal.rs`, `diagnostic/mod.rs`): each frame's
 `FrameData` notes when it began recording, `RenderDiagnostics` carries that instant, and

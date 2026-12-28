@@ -175,7 +175,7 @@ What the records hold [observed: `fnvtool esm decode`, FalloutNV.esm]:
   actor whose base has no script of its own but may run one through its template chain
   (a list's pick, a list placed directly, or an actor on the way kept when its list
   yields no entry) gets the lifecycle blocks OnLoad and OnReset, so the placeholder's
-  OnLoad runs at each load of its cell, the reset one included. Before, only references
+  OnLoad runs each time its cell is read, the reset one included (scripts.md §7.2.1). Before, only references
   whose own base has `SCRI` got them: the placeholder's OnLoad never ran, a reset left
   it alive at health 1, and as a herd mate (the same base) it heard its herd's alarms,
   ran OnStartCombat, hit the player for 0.3 and kept the detection meter at Caution,

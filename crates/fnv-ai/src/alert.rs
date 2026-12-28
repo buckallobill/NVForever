@@ -27,6 +27,9 @@
 //!   (`fnv_game::combat_group::Tactics::out_of_reach`): the actor closes in no more and goes
 //!   where the combat AI has it hide, or stands facing its target, and every
 //!   `REACH_PROBE_SECONDS` looks for a way that reaches it again; with one it chases again.
+//!   One that cannot strike it from there either turns to another enemy it has a way to,
+//!   first of all one that is hitting it (#10227), and passes the other over until there is
+//!   a way to it.
 //! - **Continue During Combat** (docs/design/alert.md §5.2, #2155): an actor whose
 //!   current package has the flag (`Game::continues_during_combat`) carries its package
 //!   out as if nothing had happened only while the flag holds it ([`Ai::package_holds`]):
@@ -76,7 +79,8 @@ use crate::goal::Goal;
 use fnv_game::package::PackageType;
 use crate::goal;
 use crate::Ai;
-use fnv_game::awareness::{Alarm, Cause, State};
+use fnv_game::awareness::{Alarm, Cause, State, PASSED_OVER_PROBE_SECONDS};
+use fnv_game::detection::Band;
 use fnv_game::combat_group::{FleeBy, Flight, OutOfReach, Post, PostKind, POST_ARRIVAL, REACH_PROBE_SECONDS};
 use fnv_game::game::Game;
 use fnv_nav::{NavGraph, Place, Space};
@@ -246,6 +250,10 @@ pub const REACH_HEIGHT: f32 = 128.0;
 /// reach (docs/design/combat-ai.md §24) [design: #5260, "a path that fails once is not
 /// enough; it must fail again on a retry"].
 pub const REACH_TRIES: u8 = 2;
+/// Of the enemies a fighter could turn to from a target out of its reach, a way is looked
+/// for to this many at a time (docs/design/combat-ai.md §24) [design: a search that finds no
+/// way is the dear kind].
+pub const TURN_TRIES: usize = 3;
 
 /// Why a chase found its target out of reach ([`AiEvent::OutOfReach`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -292,7 +300,16 @@ pub fn chase_goal(feet: [f32; 3], ahead: [f32; 3], stop: f32) -> [f32; 3] {
 /// ([`way_reaches`]), searched without walking it.
 pub fn reaches_unled(nav: &NavGraph, space: Space, feet: [f32; 3], at: [f32; 3], stop: f32, params: &fnv_nav::PathParams) -> bool {
     let Some((_, p)) = nav.nearest(space, chase_goal(feet, at, stop), 512.0) else { return false };
-    way_reaches(p, at, stop) && nav.can_reach(Place { space, pos: feet }, Place { space, pos: p }, params)
+    way_reaches(p, at, stop) && finds_way(nav, Place { space, pos: feet }, Place { space, pos: p }, params)
+}
+
+/// Whether a chase from `from` finds a way to `to`: the walkable areas first
+/// ([`NavGraph::can_reach`], cheap), then the way itself, which alone knows of ground closed
+/// to a large body, a closed door that opens in place, deep water or a steep slope. By the
+/// areas alone a behemoth found its target within reach every 2 s and had no way to it at
+/// the next try (#10153).
+fn finds_way(nav: &NavGraph, from: Place, to: Place, params: &fnv_nav::PathParams) -> bool {
+    nav.can_reach(from, to, params) && nav.find_path(from, to, params).is_ok()
 }
 
 /// Whether a planned combat post route is acceptable: stays in the fighter's current space
@@ -630,26 +647,29 @@ impl Ai {
             // Its target out of its reach (docs/design/combat-ai.md §24): it closes in no
             // more; now and then it looks for a way that reaches it again. Meanwhile it
             // goes where the combat AI has it hide, or stands facing the target.
+            self.probe_passed_over(game, nav, actor);
             let out_of_reach = game.awareness.tactics.out_of_reach.get(&actor).copied();
             if out_of_reach.is_some_and(|o| o.target != target) {
                 // Another target now: the chase finds out about this one afresh.
                 game.awareness.tactics.out_of_reach.remove(&actor);
             } else if let Some(o) = out_of_reach {
                 if now >= o.probe_at && self.reaches_again(game, nav, actor, target, at) {
-                    game.awareness.tactics.out_of_reach.remove(&actor);
-                    if game.awareness.tactics.posts.get(&actor).is_some_and(|p| matches!(p.kind, PostKind::Hide | PostKind::Withdraw)) {
-                        game.awareness.tactics.posts.remove(&actor);
-                    }
-                    let a = self.agents.get_mut(&actor).expect("listed");
-                    a.no_way_to = None;
-                    a.search = None;
-                    a.walker.follower = None;
-                    a.activity = Activity::There;
+                    self.give_up_reach(game, actor);
                     self.log(game, actor, AiEvent::Reachable { target, away });
                 } else {
                     if now >= o.probe_at {
                         if let Some(o) = game.awareness.tactics.out_of_reach.get_mut(&actor) {
                             o.probe_at = now + REACH_PROBE_SECONDS;
+                        }
+                        // It cannot strike it either: an enemy it has a way to instead.
+                        let other = if o.helpless { self.reachable_foe(game, nav, actor, target) } else { None };
+                        if let Some((to, away, struck)) = other {
+                            if let Some(a) = game.awareness.actors.get_mut(&actor) {
+                                a.turn_from(target, to, now);
+                            }
+                            self.give_up_reach(game, actor);
+                            self.log(game, actor, AiEvent::TurnsTo { from: target, to, away, struck });
+                            return true;
                         }
                     }
                     if let Some(post) = game.awareness.tactics.posts.get(&actor).copied() {
@@ -1021,7 +1041,7 @@ impl Ai {
                     a.walker.follower = None;
                     a.activity = Activity::There;
                     a.search = Some(Search::Holding { target });
-                    game.awareness.tactics.out_of_reach.insert(actor, OutOfReach { target, since: now, probe_at: now + REACH_PROBE_SECONDS });
+                    game.awareness.tactics.out_of_reach.insert(actor, OutOfReach { target, since: now, probe_at: now + REACH_PROBE_SECONDS, helpless: false });
                     let end = if why == ReachWhy::WayEndsShort { point } else { None };
                     self.log(game, actor, AiEvent::OutOfReach { target, why, away, end, at: [ahead[0], ahead[1], at[2]] });
                     return;
@@ -1062,9 +1082,59 @@ impl Ai {
             // An actor out of reach only for want of any way ([`Ai::close_in`]): any way
             // to it will do.
             let (space, feet) = (a.walker.space, a.walker.feet);
-            return nav.nearest(space, chase_goal(feet, at, stop), 512.0).is_some_and(|(_, p)| nav.can_reach(Place { space, pos: feet }, Place { space, pos: p }, &params));
+            return nav.nearest(space, chase_goal(feet, at, stop), 512.0).is_some_and(|(_, p)| finds_way(nav, Place { space, pos: feet }, Place { space, pos: p }, &params));
         }
         reaches_unled(nav, a.walker.space, a.walker.feet, at, stop, &params)
+    }
+
+    /// Its target is no longer one out of reach: the mark goes with its hiding post, and the
+    /// chase starts afresh.
+    fn give_up_reach(&mut self, game: &mut Game, actor: FormId) {
+        game.awareness.tactics.out_of_reach.remove(&actor);
+        if game.awareness.tactics.posts.get(&actor).is_some_and(|p| matches!(p.kind, PostKind::Hide | PostKind::Withdraw)) {
+            game.awareness.tactics.posts.remove(&actor);
+        }
+        let a = self.agents.get_mut(&actor).expect("listed");
+        a.no_way_to = None;
+        a.search = None;
+        a.walker.follower = None;
+        a.activity = Activity::There;
+    }
+
+    /// The enemy a fighter that can neither reach nor strike `target` turns to
+    /// (docs/design/combat-ai.md §24, #10227): of the others it detects, or that hit it
+    /// lately, in its space, those hitting it first and then the nearest, the first of
+    /// [`TURN_TRIES`] it has a way to. With where that one stands and whether it is hitting it.
+    fn reachable_foe(&self, game: &mut Game, nav: &NavGraph, actor: FormId, target: FormId) -> Option<(FormId, f32, bool)> {
+        let now = game.time;
+        let (space, feet) = (self.agents[&actor].walker.space, self.agents[&actor].walker.feet);
+        let aw = game.awareness.get(actor)?;
+        let mut foes: Vec<(FormId, [f32; 3], bool)> = aw
+            .targets
+            .iter()
+            .filter(|(id, _)| **id != target && !aw.passed_over.contains_key(id))
+            .map(|(id, t)| (*id, t, aw.struck_lately(*id, now)))
+            .filter(|(id, t, struck)| t.band == Band::Detected || (*struck && aw.held.contains(id)))
+            .filter_map(|(id, _, struck)| goal::place_of_ref(game, id).filter(|p| p.space == space).map(|p| (id, p.pos, struck)))
+            .collect();
+        foes.sort_by(|a, b| b.2.cmp(&a.2).then(goal::dist(feet, a.1).total_cmp(&goal::dist(feet, b.1))));
+        foes.into_iter().take(TURN_TRIES).find(|(id, at, _)| self.reaches_again(game, nav, actor, *id, *at)).map(|(id, at, struck)| (id, goal::dist(feet, at), struck))
+    }
+
+    /// Look for a way to one of the targets `actor` passes over, when it is due
+    /// (`fnv_game::awareness::Awareness::passed_over`): with one it is a target as any other.
+    fn probe_passed_over(&self, game: &mut Game, nav: &NavGraph, actor: FormId) {
+        let now = game.time;
+        let due = game.awareness.get(actor).and_then(|a| a.passed_over.iter().find(|(_, at)| now >= **at).map(|(id, _)| *id));
+        let Some(who) = due else { return };
+        let space = self.agents[&actor].walker.space;
+        let reached = goal::place_of_ref(game, who).filter(|p| p.space == space).is_some_and(|p| self.reaches_again(game, nav, actor, who, p.pos));
+        let Some(a) = game.awareness.actors.get_mut(&actor) else { return };
+        if reached {
+            a.passed_over.remove(&who);
+        } else {
+            a.passed_over.insert(who, now + PASSED_OVER_PROBE_SECONDS);
+        }
     }
 
     /// How fast `actor` goes to `post`: running if the post asks for it, walking while

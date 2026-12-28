@@ -338,14 +338,8 @@ impl Reveal {
 pub const OPENING_GATE_FRAMES: u32 = 6;
 
 /// Real seconds the opening waits without one more pipeline ready before it goes on without
-/// them. Not the loading screens' [`crate::loading::PIPELINE_CAP_SECS`] (15 s): on DX12 with
-/// FXC one mesh pipeline took 14.9 s to create, and the cheap ones queued behind such
-/// compiles another 15.4 s, so no pipeline came for 15.3 s while all were compiling
-/// [observed 2026-12-10, smoke new-game-pipeline-gate-dx12 with NVF_PLAY_TEST_PIPELINE_LOG,
-/// RTX 4070, `pbr_multiply_mesh_pipeline`]. Pipelines Bevy keeps retrying are dropped by the
-/// gate itself (nvforever `pipeline_gate`), so this guards only a compile that never returns
-/// [engineering choice: four such compiles].
-pub const OPENING_STALL_SECS: f64 = 60.0;
+/// them: as long as a loaded save's screen waits, for the reason given there (#7294, #10203).
+pub const OPENING_STALL_SECS: f64 = crate::loading::START_PIPELINE_CAP_SECS;
 
 /// What the opening does this frame while it waits for the world's pipelines.
 #[derive(Debug, Clone, Copy, PartialEq)]

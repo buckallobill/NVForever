@@ -1151,12 +1151,16 @@ fn script_moved_info_and_reticle_positions_persist_until_screen_or_scale_changes
     // One-shot script relocation (e.g. moving HUDMainMenu/Info offscreen to replace the prompt).
     assert!(ui.set_float("HUDMainMenu/Info/x", -5000.0));
     assert!(ui.set_float("HUDMainMenu/ReticleCenter/x", -5000.0));
+    // A mod that shows the corner messages itself moves the original's off the screen once.
+    assert!(ui.set_float("HUDMainMenu/Messages/y", -2000.0));
     for _ in 0..3 {
         ui_hud::write(&mut ui, all_shown(), &texts());
         ui.update();
     }
     assert_eq!(ui.get_float("HUDMainMenu/Info/x"), Some(-5000.0));
     assert_eq!(ui.get_float("HUDMainMenu/ReticleCenter/x"), Some(-5000.0));
+    assert_eq!(ui.get_float("HUDMainMenu/Messages/y"), Some(-2000.0));
+    assert_eq!(ui.get_float("HUDMainMenu/Messages/x"), Some(25.0));
     // A screen-size change recomputes the layout and updates the coordinates.
     screen(&mut ui, 1920.0, 1080.0);
     ui_hud::write(&mut ui, all_shown(), &texts());

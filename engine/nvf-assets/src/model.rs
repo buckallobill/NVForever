@@ -2,7 +2,8 @@
 //! transform) so that thousands of references to the same model share GPU meshes and
 //! materials (Bevy batches identical mesh/material pairs).
 //!
-//! Shapes whose object or ancestors are hidden (flag bit 0), editor markers and helper
+//! Static shapes hidden by flag bit 0 on themselves or an ancestor (unless revealed by a
+//! track or retained for scripted attachments), editor markers and helper
 //! geometry (see `Props::is_helper`) are dropped. Skinned shapes are drawn in their bind
 //! pose: their vertices are stored in the shape's own space (docs/spec-notes/nif.md §6). A
 //! reference posed from its `XRGD` draws them from its posed bones instead ([`ShapeSkin`],
@@ -332,6 +333,15 @@ pub fn attach_light(nodes: &[ModelNode]) -> Option<Affine3A> {
         at = nodes[n].parent;
     }
     Some(t)
+}
+
+/// How far an explosion model's `BlastRadiusNode` stands from the model's origin, with the
+/// nodes above it: the blast radius the model was made for [observed: the
+/// original's sizes, p95b_explosion_size_in_the_air_10168 and p121a_mini_nuke_size_10168;
+/// #10168, docs/spec-notes/explosion-effects.md §11]. `None`: no such node.
+pub fn blast_radius_node(nodes: &[ModelNode]) -> Option<f32> {
+    let i = nodes.iter().position(|n| n.name.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("BlastRadiusNode")))?;
+    Some(node_from_root(nodes, Some(i)).translation.length())
 }
 
 /// The nodes of a file below its roots, parents before children, and each one's index
@@ -2330,10 +2340,11 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
     if shown_emitters > 0 {
         bevy::log::info!("model: {path}: {shown_emitters} particle emitter mesh(es) without the hidden flag not drawn");
     }
+    let helper = |b: usize| {
+        is_editor_marker(by_block.get(&b).and_then(|o| o.name.as_deref())) || emitter_meshes.contains(&b)
+    };
     let hidden_self = |b: usize| {
-        dec.blocks[b].as_ref().ok().and_then(|s| s.int("flags")).unwrap_or(0) & 1 != 0
-            || is_editor_marker(by_block.get(&b).and_then(|o| o.name.as_deref()))
-            || emitter_meshes.contains(&b)
+        dec.blocks[b].as_ref().ok().and_then(|s| s.int("flags")).unwrap_or(0) & 1 != 0 || helper(b)
     };
 
     let mut out = PreparedModel {
@@ -2621,11 +2632,12 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
         // Walk to the root: accumulate the transform below the root's own and look
         // for hidden ancestors.
         let mut t = if o.parent.is_some() { affine(&o.transform) } else { Affine3A::IDENTITY };
-        // Hidden in the file, and hidden for good: no visibility track of the rig
-        // shows the hidden node.
+        // AttachModel spawns the hierarchy with its original flags. A script can reveal
+        // any node later, even without a visibility track (nif-attachments.md).
         let shown_by_track = |b: usize| rig.is_some() && by_block.get(&b).and_then(|x| x.name.as_deref()).is_some_and(|n| vis_nodes.contains(n));
-        let mut hidden = hidden_self(o.block);
-        let mut for_good = hidden && !shown_by_track(o.block);
+        let skip = |b| if attachments { helper(b) } else { hidden_self(b) };
+        let mut hidden = skip(o.block);
+        let mut for_good = hidden && (attachments || !shown_by_track(o.block));
         let mut ancestors = Vec::new();
         // Under a billboard node (`ModelNode::billboard`, below the root as `billboard_above`
         // asks; the flag holds on paths that never turn the node, a ragdoll pose, LOD, an
@@ -2643,8 +2655,9 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
                 billboard |= node_index.get(&p).is_some_and(|&i| out.nodes[i].billboard.is_some());
             }
             scaled |= scale_animated(po);
-            hidden |= hidden_self(p);
-            for_good |= hidden_self(p) && !shown_by_track(p);
+            let skip_parent = skip(p);
+            hidden |= skip_parent;
+            for_good |= skip_parent && (attachments || !shown_by_track(p));
             cur = po.parent;
             depth += 1;
             if depth > 512 {
@@ -3210,6 +3223,15 @@ mod tests {
         for m in [Some(0), Some(6), Some(7), Some(10), Some(-1), None] {
             assert!(!is_dynamic_motion(m), "{m:?}");
         }
+    }
+
+    /// #10168, a made-up model: the node's distance with the nodes above it, in any direction.
+    #[test]
+    fn the_blast_radius_node_is_measured_from_the_origin() {
+        let node = |name: &str, parent, at: Vec3| ModelNode { name: Some(name.into()), parent, local: Affine3A::from_translation(at), billboard: None, addon: None, damage_stages: None };
+        let nodes = [node("Smoke", None, Vec3::Z * 9.0), node("Edge", None, Vec3::X * 30.0), node("blastradiusnode", Some(1), Vec3::NEG_Y * 40.0)];
+        assert_eq!(blast_radius_node(&nodes), Some(50.0));
+        assert_eq!(blast_radius_node(&nodes[..2]), None);
     }
 
     #[test]

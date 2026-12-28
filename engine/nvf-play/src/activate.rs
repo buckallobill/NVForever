@@ -1179,7 +1179,20 @@ impl SipPace {
         self.last = None;
     }
 
-    /// Activate let go or the crosshair off the water: a hold no longer goes on drinking.
+    /// The crosshair is on no water. While the last drink's animation holds the player
+    /// (`locked`) and Activate stays `down`, the hold goes on: the animation moves the view,
+    /// and with it the crosshair, so the same water may be the target again when it lets go
+    /// (#10229). Otherwise the hold ends. Returns whether it goes on.
+    pub fn off_water(&mut self, down: bool, locked: bool) -> bool {
+        let goes_on = down && locked;
+        if !goes_on {
+            self.release();
+        }
+        goes_on
+    }
+
+    /// Activate let go, or the crosshair off the water with the player free
+    /// ([`SipPace::off_water`]): a hold no longer goes on drinking.
     pub fn release(&mut self) {
         if let Some((_, at)) = self.last {
             // Keeps the time, so a fresh press waits out the sip in progress.
@@ -1347,13 +1360,14 @@ pub(crate) fn activate(
         *hold = None;
     }
     // Drinking is paced, and goes on while Activate is held on the water ([`SipPace`],
-    // #5896). After the Hold to Activate tweak: its completed hold is the press.
+    // #5896), also when the drinking animation takes the crosshair off it (#10229). After the Hold to Activate tweak: its completed hold is the press.
+    let locked = locks.as_deref().is_some_and(|l| l.movement);
     match target.0.as_ref().filter(|t| t.action == Action::Drink && queued.is_none() && touched.is_none() && !fired) {
         Some(t) => {
             let down = input.pressed(crate::bindings::Control::Activate);
             let now = elapsed;
             let pressed = pressed_now;
-            pressed_now = sips.sip(t.form_id, pressed, down && needs_hold.is_none(), locks.as_deref().is_some_and(|l| l.movement), now);
+            pressed_now = sips.sip(t.form_id, pressed, down && needs_hold.is_none(), locked, now);
             if pressed && !pressed_now {
                 debug!("activate 0x{:08X} {}: still drinking ({SIP_SECONDS} s a sip)", t.form_id, t.name);
             } else if pressed_now && !pressed {
@@ -1368,8 +1382,11 @@ pub(crate) fn activate(
             }
         }
         None => {
-            end_drink_hold(&mut script);
-            sips.release();
+            // A press here is on something else, a new hold.
+            let down = input.pressed(crate::bindings::Control::Activate) && !input.just_pressed(crate::bindings::Control::Activate);
+            if !sips.off_water(down, locked) {
+                end_drink_hold(&mut script);
+            }
         }
     }
     // Quick Loot has Activate while its list shows (it takes); its Wait asks for the

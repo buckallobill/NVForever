@@ -244,10 +244,14 @@ struct Game {
 
 impl Game {
     fn new(name: &str) -> Game {
+        Self::with_room(name, room(15).0)
+    }
+
+    fn with_room(name: &str, bytes: Vec<u8>) -> Game {
         let dir = std::env::temp_dir().join(format!("nvf-read-again-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("meshes")).unwrap();
-        std::fs::write(dir.join("meshes/room.nif"), room(15).0).unwrap();
+        std::fs::write(dir.join("meshes/room.nif"), bytes).unwrap();
         std::fs::write(dir.join("meshes/gone.nif"), room(14).0).unwrap();
         std::fs::create_dir_all(dir.join("textures")).unwrap();
         std::fs::write(dir.join("textures/wall.dds"), wall()).unwrap();
@@ -383,11 +387,40 @@ fn a_shapes_arrays_are_the_loaders() {
     }
 }
 
-/// Every variant of the file is found with the same blocks, and a mesh that two lists (or two
+#[test]
+fn attachment_retains_script_revealable_geometry() {
+    let _turn = turn();
+    let mut nif = Nif::default();
+    nif.add("BSFadeNode", vec![]);
+    let plain = lit(&mut nif, 0);
+    let data = corners(&mut nif, 1.0, true, None, LIST);
+    let leaf = nif.shape("Leaf", 14, &[plain], data, NONE);
+    let marker = nif.shape("EditorMarkerGuide", 14, &[plain], data, NONE);
+    let folded = nif.node("Fold", 15, NONE, &[leaf, marker]);
+    let parent = nif.add("NiNode", folded);
+    let latch = nif.shape("Latch", 15, &[plain], data, NONE);
+    let base = nif.shape("Base", 14, &[plain], data, NONE);
+    nif.blocks[0].1 = nif.node("Frame", 14, NONE, &[parent, latch, base]);
+    let mut game = Game::with_room("reveal", made_nif::nif(&nif.blocks, &nif.strings));
+
+    let ordinary = game.stores();
+    assert_eq!(ordinary.shapes.len(), 1);
+    assert_eq!(ordinary.shapes[0].block, base);
+    let attached = game.ctx(|c| c.model_for_attachment(PATH)).unwrap();
+    let object = |name: &str| attached.objects.iter().find(|o| o.name.as_deref() == Some(name)).unwrap();
+    assert_eq!(object("Fold").flags & 1, 1);
+    assert_eq!(object("Latch").flags & 1, 1);
+    assert_eq!(attached.shapes[object("Leaf").shape.unwrap()].block, leaf);
+    assert_eq!(attached.shapes[object("Latch").shape.unwrap()].block, latch);
+    assert!(object("EditorMarkerGuide").shape.is_none());
+    assert_eq!(attached.shapes.len(), 3);
+}
+
+/// Every variant shares the ordinary drawable blocks. A mesh that two lists (or two
 /// variants) share once. None of these variants changes a drawn mesh's arrays, so they share
 /// every mesh but the rig's skinned copy, which each makes for itself (`model::SharedGeometry`).
 #[test]
-fn every_variant_names_the_same_blocks() {
+fn every_variant_names_the_shared_blocks() {
     let _turn = turn();
     let mut game = Game::new("variants");
     let swap = AltTexture { shape: "Opaque:0".into(), index: -1, texture_set: 1, textures: Default::default() };
@@ -404,11 +437,30 @@ fn every_variant_names_the_same_blocks() {
         ]
     });
     let all: Vec<_> = models.iter().map(|m| meshes(m.as_ref().expect("the model loads"))).collect();
-    assert!(all.iter().all(|m| m.iter().map(|(_, block, name)| (block, name)).eq(all[0].iter().map(|(_, block, name)| (block, name)))), "the same shapes in the same order");
+    for (model, drawn) in models.iter().zip(&all) {
+        let model = model.as_ref().unwrap();
+        let mut extra = Vec::new();
+        let common = drawn.iter().enumerate().filter_map(|(i, (_, block, name))| {
+            // Both lists retain script-revealable shapes. The blinking shape already
+            // occurs in every rig, but only the attachment retains its static entry.
+            if matches!(name.as_str(), "Hidden:0" | "Gone:0") || (i < model.shapes.len() && name == "Blink:0") {
+                extra.push(name.as_str());
+                None
+            } else {
+                Some((block, name))
+            }
+        });
+        assert!(common.eq(all[0].iter().map(|(_, block, name)| (block, name))), "shared shapes in the same order");
+        if model.objects.is_empty() {
+            assert!(extra.is_empty());
+        } else {
+            assert_eq!(extra, ["Hidden:0", "Gone:0", "Blink:0", "Hidden:0", "Gone:0"]);
+        }
+    }
     let expected: HashMap<_, _> = all.iter().flatten().map(|(id, block, name)| (*id, Some(MeshSource { path: PATH.into(), block: *block, name: name.clone() }))).collect();
     let skinned: HashSet<_> = models.iter().flatten().flat_map(|m| m.rig.iter().flat_map(|r| &r.shapes)).filter(|s| s.skin.is_some()).map(|s| s.mesh.id()).collect();
     assert_eq!(skinned.len(), 7, "the skinned copy is each variant's own");
-    assert_eq!(expected.len(), 7 + 7, "the seven shapes' meshes are shared by every variant, plus the seven skinned copies");
+    assert_eq!(expected.len(), 7 + 7 + 2, "seven shared meshes, seven skinned copies and two attachment-only meshes");
     assert_eq!(game.sources(&expected.keys().copied().collect()), expected);
     assert!(game.sources(&HashSet::new()).is_empty());
 }

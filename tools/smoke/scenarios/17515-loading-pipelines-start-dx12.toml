@@ -1,0 +1,17 @@
+[[scenario]]
+name = "loading-pipelines-start-dx12"
+source = "#10203 (player report on DX12): a save loaded on DX12 passed the loading screen's 15 s without one more pipeline and came up on a flat brown picture. The screen a start or a loaded save comes up behind now waits as long as New Game's opening does (engine/nvf-play/src/loading.rs, START_PIPELINE_CAP_SECS), so on DX12, where every pipeline is compiled anew (FXC, no pipeline cache), it stays until they are ready and the view after it is not flat. Two compile threads (NVF_PIPELINE_THREADS=2) make any machine slow"
+areas = ["renderer", "loading"]
+platforms = ["windows"]
+paths = ["engine/nvf-play/src/loading.rs", "engine/nvf-base/src/loading.rs", "engine/nvforever/src/pipeline_gate.rs"]
+env = { WGPU_BACKEND = "dx12", NVF_PIPELINE_THREADS = "2", NVF_PLAY_TEST_SHOT_FLATNESS = "1", NVF_PLAY_TEST_SHOTS = "0.5:flat_dx12_a.png,2:flat_dx12_b.png" }
+args = ["--play", "--cell", "Goodsprings", "--no-voice", "--no-messages", "--pos=-67900,1400,8500", "--heading", "0", "--pitch", "8", "--hour", "12"]
+run_seconds = 4
+timeout = 400
+expect = [
+  { re = 'renderer: Dx12 ', label = "the run is on DX12" },
+  { re = 'loading screen down after [\d.]+ s \(the start: cells, actors and scripts ready\)', label = "the screen came down with all in" },
+  { re = 'flat_dx12_[ab]\.png: \d+ % of the view is one colour', count = 2, label = "both shots after the screen were judged" },
+  { re = 'flat_dx12_[ab]\.png: (\d+) % of the view is one colour', range = [0, 60], all = true, label = "no shot after the screen is flat", known_failing = "#10259: FXC takes about a minute for one world shader, so the start's pipelines outlast the screen's limits (182 of 234 left after 60 s without one more on a GTX 1050; 120 s in all on an RTX 4070 beside two builds)" },
+]
+forbid = [{ text = "loading screen: pipelines not ready after", label = "the pipelines' cap", known_failing = "#10259: the same" }, { text = "loading screen: the start still waits for", label = "the screen's whole limit", known_failing = "#10259: the same" }]

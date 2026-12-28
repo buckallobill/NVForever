@@ -42,7 +42,7 @@ pub fn show_message(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
         None => None,
     };
     let hidden = g.hidden_buttons(m, ctx.self_ref);
-    // Run on another player's behalf (a perk trigger it walked into): a corner message
+    // Run on another player's behalf (a trigger it walked into): a corner message
     // without buttons or format arguments is that player's alone, shown on its screen
     // (`crate::coop`, the trigger notes). Message boxes, messages with buttons, and
     // messages with format arguments are out of scope and dropped instead of leaking onto

@@ -1,0 +1,14 @@
+[[scenario]]
+name = "combat-out-of-reach-turns-to-attacker"
+source = "issue #10227, docs/design/combat-ai.md §24 [design]: a gecko set on the player on a roof it has no way to, and a Fiend shooting it from open ground some way off: it leaves the player for the Fiend instead of hiding or standing"
+note = "combat-out-of-reach-roof-melee's staging (the gecko 0xFF000000 west of Goodsprings' general store, the god-mode player on its roof from 3 s). At 12 s, when the gecko has found the player out of its reach, a LvlFiendGun (0xFF000001) is made at GSChetRef, moved 900 units west of the gecko, in its sight, and set on it, so that its shots are what calls the gecko. In the runs of 2026-12-27 the gecko's ordinary choice of a target took the Fiend, at 200 units at once and at 900 units 4.5 s after it came, before the turn from a target out of reach (`turns from ..., out of its reach, to ...`) was asked for. So this scene shows only that the gecko leaves the player it cannot reach for an enemy it can; the turn itself is held by crates/fnv-ai/tests/carry/turn_from_unreachable.rs"
+areas = ["combat", "ai"]
+paths = ["crates/fnv-ai/src/alert.rs", "crates/fnv-game/src/awareness.rs", "engine/nvforever/src/npc_combat.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_CONSOLE = "1:killall;1.3:close", NVF_PLAY_TEST_SCRIPT = "2:call:player:PlaceAtMe:NVCrGecko:1,2.3:moveto:0xFF000000:0x00101CA6:-900:0:0,3:moveto:player:0x00101CA6:0:0:700,5:combat:0xFF000000:player,12:call:GSChetRef:PlaceAtMe:LvlFiendGun:1,12.5:moveto:0xFF000001:0xFF000000:-900:0:0,13:combat:0xFF000001:0xFF000000" }
+args = ["--cell", "Goodsprings", "--pos=-69290,2800,8700", "--heading", "0", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 40
+order = [[
+  { re = '0xFF000000: cannot reach the player, \d+ units away: ', label = "its chase finds the player on the roof out of its reach" },
+  { re = 'npc combat: 0xFF000000 .*fights 0xFF000001', label = "it leaves the player for the Fiend, which it can reach" },
+  { re = 'npc combat: 0xFF000000 swings at ', label = "and attacks it" },
+]]

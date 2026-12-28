@@ -1370,12 +1370,18 @@ pub fn owned_shop(world: &World<'_>, merchant: FormId) -> Option<FormId> {
 /// - owned by one of `factions` (the merchant's factions with the Allow Sell flag)
 ///   [documented: GECK Category:Factions, Allow Sell, "vendors of the faction may sell
 ///   items the faction owns" (docs/spec-notes/actor-behaviour.md §3)]; or
-/// - owned by the merchant (its base or its reference) and in a cell other than the one
-///   the plugin places them in: a script moved them there (MoveTo), as Gun Runners'
-///   Arsenal moves Mick's chest (`NVDLC05VendorContainerMickAndRalphREF`, owned by
-///   VFSMick, placed in the holding cell `NVDLC05VendorChestsCell`) to his shop
-///   [observed: fnvtool on the owner's GunRunnersArsenal.esm, 2026-12-06]. The cell now
-///   is the reference's saved state, so it holds after a save and load; or
+/// - owned by the merchant (its base or its reference) and either in a cell other than
+///   the one the plugin places them in — a script moved them there (MoveTo), as Gun
+///   Runners' Arsenal moves Mick's chest (`NVDLC05VendorContainerMickAndRalphREF`, owned
+///   by VFSMick, placed in the holding cell `NVDLC05VendorChestsCell`) to his shop
+///   [observed: fnvtool on the owner's GunRunnersArsenal.esm, 2026-12-06] — or given to
+///   the merchant at run time by a script's SetOwnership (`extra.owner` differs from the
+///   plugin's XOWN), as Fallout 3's `HD01QuestScript` gives `MD01MerchRef` (REFR
+///   0x0007C2D7) and `MD01MerchThemeRef` (REFR 0x0007C2D8) to `MoiraBrown` (NPC_
+///   0x0002D3C0) in place (#8955) [observed: Fallout3.esm, SCPT 0x0007C2D6 read with
+///   fnvtool script decompile, REFR 0x0007C2D7 and 0x0007C2D8 with fnvtool esm decode,
+///   2026-12-24]. The cell and owner now are the reference's saved state, so this holds
+///   after a save and load; or
 /// - owned by the merchant and still where the plugin places them, when the merchant's own
 ///   container is authored empty and they respawn ([`stock_authored_empty`], #9608)
 ///   [hypothesis: the shop's goods can then only be in what it owns]. So the Sink CIU of Old
@@ -1407,10 +1413,13 @@ pub fn owned_stock(world: &World<'_>, merchant: FormId, stock: FormId, factions:
         if r == stock || r == merchant {
             return false;
         }
-        let (item, gone, owner) = match world.peek(r) {
-            Some(s) => (s.base, s.deleted(), s.extra.owner),
+        let (item, gone, owner, runtime_owned) = match world.peek(r) {
+            Some(s) => {
+                let authored = placed.get(r).and_then(|p| p.owner);
+                (s.base, s.deleted(), s.extra.owner, s.extra.owner != authored)
+            }
             None => match placed.get(r) {
-                Some(p) => (p.base, false, p.owner),
+                Some(p) => (p.base, false, p.owner, false),
                 None => return false,
             },
         };
@@ -1418,7 +1427,9 @@ pub fn owned_stock(world: &World<'_>, merchant: FormId, stock: FormId, factions:
         let moved = placed.get(r).is_some_and(|p| p.cell != Some(cell));
         // In place, but the shop's goods: its merchant container has none of its own (#9608).
         let shop_goods = empty_stock && world.container_respawns(item);
-        let sold = owner.is_some_and(|o| factions.contains(&o) || ((moved || shop_goods) && (o == base || o == merchant)));
+        let sold = owner.is_some_and(|o| {
+            factions.contains(&o) || ((moved || runtime_owned || shop_goods) && (o == base || o == merchant))
+        });
         sold && !gone && world.forms.sig(item) == Some(*b"CONT") && world.is_enabled(r).unwrap_or(false)
     });
     here

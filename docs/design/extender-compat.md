@@ -170,6 +170,47 @@ its owner, an unlisted one starts, or two dispatchers answer one name. Update th
 list in the same change as the handler. The test's header gives the command to
 regenerate it.
 
+#### Implementation status
+
+The four tab-separated fields are lowercase name, owner, status and note.
+Search by the exact spelling a script uses. Aliases have their own rows because
+direct calls and compiled source can take different paths. For example, `GetMDT`
+has a direct handler, but a source script evaluates it as text.
+
+| Status | Meaning for a mod author |
+| --- | --- |
+| `unreviewed` | A handler exists. Its behavior has yet to be assessed. |
+| `implemented` | Review of the handler and relevant spec notes supports the stated behavior for NVForever’s target version. This status alone does not imply test coverage. |
+| `partial` | Part of the command works. The note identifies the missing argument, effect or persistence. |
+| `stub` | The requested feature has a placeholder result or no effect. |
+| `intentional` | NVForever deliberately limits the operation, for example by disabling network requests. |
+| `review` | The behavior has been examined, but more evidence is needed to judge compatibility. |
+| `source-text` | A direct handler exists, but the source compiler treats this spelling as literal text. |
+
+For example, `GetStringHash` returns zero for every input. `GetLocalGravity` selects
+a default by axis even after a script changes the gravity vector.
+`GetNVSEVersion` returns 6 by design for the
+[documented xNVSE 6.4.9 target](../spec-notes/ext-version.md#1-the-extenders-own-version-nvse).
+A fixed return value alone cannot determine the status.
+
+For tools, `fnv_extender::nvse::extender_entry(name)` looks up a spelling without regard
+to ASCII case. It returns `None` for a name outside the registry.
+`extender_entries()` lists the typed entries in name order. The existing
+`extender_registry()` continues to expose name and owner pairs.
+
+**Updating a review.** Edit the status and note together. Write a short description
+of the behavior a script can rely on or the limitation it encounters. Use a single
+dash for the note only with `unreviewed`. Check aliases when their shared handler
+changes. For `implemented`, verify the behavior against the relevant spec note and
+name a behavior test where one exists. Record any known gaps in the note. A successful discovery probe alone cannot
+establish that a command works. See the [modlist review](../handoff/extender-registry-review.md)
+for the selection method and behavior tests for frequently used commands.
+
+Regeneration retains both fields by spelling, even after an owner change. It gives
+new names and aliases `unreviewed` status and removes rows that no longer dispatch.
+Review moved and removed rows before committing. Status never gates dispatch or
+changes the version an extender reports.
+
 ### 5.2 Getting the scripts: compile from source
 
 Mods ship both `SCDA` (compiled bytes) and, usually, `SCTX` (source text)

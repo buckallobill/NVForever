@@ -1,0 +1,4 @@
+int iKey
+Begin Function {iKey}
+PrintToConsole "K9404 Up0 received %.0f" iKey
+End

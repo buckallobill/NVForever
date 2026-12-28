@@ -340,6 +340,14 @@ mod actor_addition_tests {
     }
 
     #[test]
+    fn script_changes_leveled_list_flags() {
+        let f = fixture();
+        let mut g = game(&f);
+        source(&mut g, "SetLeveledListFlags NPCTiers 5\n");
+        assert_eq!(g.lev_list(FormId(0x821)).unwrap().flags, 5);
+    }
+
+    #[test]
     fn mod_source_additions_reach_level_selection_nested_lists_and_created_inventory() {
         let f = fixture();
         for (command, list, initial, added, nested) in [

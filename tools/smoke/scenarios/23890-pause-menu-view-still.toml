@@ -1,0 +1,14 @@
+[[scenario]]
+name = "pause-menu-view-still"
+source = "#10249 (player report R-6TSBXXA3): opening the pause menu moved the first-person arms: the sway took one more frame of the stride's bob as the clock stopped (engine/nvforever/src/view_sway.rs StridePhase), and down the sights the zoom went out behind the menu (engine/nvf-play/src/aim_zoom.rs). Five pauses with a pistol out: standing, walking, sneaking still, sneaking aside, down the sights. As each closes, the line (engine/nvforever/src/player_body.rs PauseHeld) says how far the view, the arms and the field of view moved under the menu: nothing"
+areas = ["player-body", "menus"]
+paths = ["engine/nvforever/src/player_body.rs", "engine/nvforever/src/view_sway.rs", "engine/nvforever/src/head_bob.rs", "engine/nvforever/src/weapon_lower.rs", "engine/nvf-play/src/aim_zoom.rs", "engine/nvf-play/src/pause.rs"]
+env = { NVF_PLAY_TEST_EQUIP = "0000434F", NVF_PLAY_TEST_GIVE = "00004241:50", NVF_PLAY_TEST_PAUSE = "10:11,14.2:15.2,19:20,23.3:24.3,29:30", NVF_PLAY_TEST_CONTROL = "6:weapon,17:sneak,26:sneak,27:aim,31:aim", NVF_PLAY_TEST_MOVE = "12:1:0,16:0:0,21:0:-1,25:0:0" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--movement-inertia", "--weapon-handling", "--animation-smoothing", "--weapon-sway"]
+run_seconds = 34
+expect = [
+  { re = 'player view: the pause menu moved the view by', count = 5, label = "each of the five pauses is measured" },
+  { re = 'the pause menu moved the view by 0\.00\d units and 0\.00\d degrees, the arms by 0\.00\d units and 0\.00\d degrees, the field of view by 0\.00\d degrees', count = 5, label = "and none moved the view, the arms or the zoom" },
+  { re = 'aim zoom: .* sight FOV', label = "the gun came down the sights before the last pause" },
+  { re = 'player body summary: weapon sway on', label = "the run reached its end" },
+]

@@ -10,7 +10,7 @@ use fnv_sim::FormId;
 // This module's state in `Game` is defined in `fnv_game::ext_state` (#9648).
 // The rules read these too (#9648).
 pub(crate) use fnv_game::live_reads::{as_form, record_float, record_value, shown_name};
-pub use fnv_game::ext_state::nvse::{extender_registry, EXTENDER_REGISTRY_TSV, OWNER_SCRIPT};
+pub use fnv_game::ext_state::nvse::{extender_entries, extender_entry, extender_registry, ExtenderEntry, ExtenderStatus, EXTENDER_REGISTRY_TSV, OWNER_SCRIPT};
 pub(crate) use fnv_game::ext_state::nvse::next_revision;
 
 #[cfg(test)]
@@ -525,7 +525,7 @@ fn registered_dispatcher(name: &str) -> Option<usize> {
     static IX: std::sync::OnceLock<std::collections::HashMap<&'static str, usize>> = std::sync::OnceLock::new();
     IX.get_or_init(|| {
         let slot: std::collections::HashMap<&str, usize> = dispatcher_names().enumerate().map(|(i, n)| (n, i)).collect();
-        extender_registry().iter().filter_map(|(name, owner)| Some((*name, *slot.get(owner)?))).collect()
+        extender_entries().iter().filter_map(|e| Some((e.name, *slot.get(e.owner)?))).collect()
     })
     .get(name)
     .copied()

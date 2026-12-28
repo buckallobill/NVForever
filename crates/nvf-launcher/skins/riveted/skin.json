@@ -1,0 +1,19 @@
+{
+  "format": 1,
+  "author": "Certified Unlucky",
+  "metrics": {"top_bar_height": 88, "content_margin": 24, "card_margin": 16, "side_bar_margin": 17, "bottom_bar_height": 72, "bottom_bar_padding": 6, "warning_padding": 8},
+  "blend": {"paper": "#D8CBA6", "accent": "#8A4A16", "play": {"light": 0.87, "frame": 3}, "shade": [20, 24], "ink": {"text": "#F6E2BC", "weak": "#E2CDA4", "accent": "#FFD59F", "good": "#B7D98A", "bad": "#FF9E6E", "plate": "#1E1B12"}},
+  "top_bar": {"file": "top_bar.webp", "insets": [392, 22, 54, 22], "edge": "repeat", "text": [18, 14, 60, 14]},
+  "side_bar": {"file": "side_bar.webp", "insets": [16, 63, 16, 64], "edge": "repeat"},
+  "bottom_bar": {"file": "bottom_bar.webp", "insets": [57, 20, 58, 20], "edge": "repeat", "text": [16, 12, 16, 8]},
+  "message_frame": {"file": "message_frame.webp", "insets": [24, 20, 40, 20], "text": [16, 12, 34, 12]},
+  "content_frame": {"file": "content_frame.webp", "insets": [66, 70, 78, 72], "face": [10, 13, 22, 15], "corner": 12, "edge": "tile", "text": [20, 26, 34, 28]},
+  "card_frame": {"file": "card_frame.webp", "insets": [15, 15, 15, 15]},
+  "text_box_frame": {"file": "text_box_frame.webp", "insets": [10, 10, 10, 10]},
+  "heading_ornament": {"file": "heading_ornament.webp", "insets": [100, 0, 48, 0]},
+  "warning_plate": {"file": "warning_plate.webp", "insets": [22, 20, 22, 20], "text": [28, 17, 28, 17]},
+  "button": {"normal": {"file": "button.webp", "insets": [12, 12, 12, 12], "face": [4, 4, 4, 4]}},
+  "page_button": {"normal": {"file": "page_button.webp", "insets": [14, 14, 14, 14], "face": [3, 3, 3, 3]}, "selected": {"file": "page_button_open.webp", "insets": [24, 20, 24, 20], "face": [5, 5, 5, 5], "text": [12, 8, 14, 8]}},
+  "main_button": {"normal": {"file": "main_button.webp", "insets": [16, 10, 16, 10], "face": [8, 5, 8, 7], "text": [12, 8, 12, 8]}},
+  "icons": {"home": {"file": "icon_home.webp"}, "settings": {"file": "icon_settings.webp"}, "mods": {"file": "icon_mods.webp"}, "coop": {"file": "icon_coop.webp"}, "benchmark": {"file": "icon_benchmark.webp"}, "website": {"file": "icon_website.webp"}, "github": {"file": "icon_github.webp"}, "game": {"file": "icon_game.webp"}, "code_mods": {"file": "icon_code_mods.webp"}, "introduction": {"file": "icon_introduction.webp"}}
+}

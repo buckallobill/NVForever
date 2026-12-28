@@ -83,7 +83,7 @@
 //! in the mods folder that is not loaded (a smoke home kept from an earlier run), keeping
 //! the `.bak` as always. `NVF_PLAY_TEST_EDITOR_MO2=<MO2 instance folder>`: save as if that
 //! MO2 instance had started the game (sessions cannot start MO2); a folder without a
-//! `ModOrganizer.ini` gets one naming profile `Smoke`.
+//! `ModOrganizer.ini` gets one naming profile `Smoke`, and the folders of an instance.
 //!
 //! Log: `editor: on`, `editor: off`, `editor: selected <ref>`, `editor: moved <ref> …`.
 
@@ -540,11 +540,9 @@ impl Target {
         let test = std::env::var_os("NVF_PLAY_TEST_EDITOR_MO2").filter(|v| !v.is_empty());
         let mo2 = match test {
             Some(dir) => {
-                // A smoke run's instance: made with profile `Smoke` when it has no INI.
                 let dir = std::path::Path::new(&dir);
-                let ini = dir.join("ModOrganizer.ini");
-                if !ini.exists() && std::fs::create_dir_all(dir).is_ok() {
-                    let _ = std::fs::write(&ini, "[General]\r\nselected_profile=@ByteArray(Smoke)\r\n");
+                if let Err(e) = stand_in_mo2(dir) {
+                    warn!("test aid NVF_PLAY_TEST_EDITOR_MO2: {}: {e}", dir.display());
                 }
                 fnv_install::mo2::Layout::of_instance(dir)
             }
@@ -578,6 +576,23 @@ impl Target {
             None => home.plugins_file().display().to_string(),
         }
     }
+}
+
+/// The INI of the instance [`stand_in_mo2`] makes.
+const STAND_IN_INI: &str = "[General]\r\nselected_profile=@ByteArray(Smoke)\r\n";
+
+/// A smoke run's Mod Organizer 2 instance in `dir`: profile `Smoke` and the folders a real
+/// instance has, without which `fnv_install::mo2::Layout::open` does not take it for one
+/// (#10212). A folder with an INI of its own is somebody's instance and is left as it is.
+fn stand_in_mo2(dir: &std::path::Path) -> std::io::Result<()> {
+    let ini = dir.join("ModOrganizer.ini");
+    if ini.exists() && std::fs::read(&ini)? != STAND_IN_INI.as_bytes() {
+        return Ok(());
+    }
+    for folder in ["mods", "overwrite", "profiles/Smoke"] {
+        std::fs::create_dir_all(dir.join(folder))?;
+    }
+    std::fs::write(&ini, STAND_IN_INI)
 }
 
 /// Write `moved` (at the places `place` gives) into plugin `name` in the mods folder and
@@ -1322,6 +1337,34 @@ mod tests {
         assert_eq!(Op::parse("undo"), Some(Ok(Op::Undo)));
         assert_eq!(Op::parse("save x.esp"), None);
         assert_eq!(Op::parse(""), None);
+    }
+
+    /// The smoke run's stand-in is an instance to `Layout`: a new plugin goes into its
+    /// overwrite folder and on in profile `Smoke`, also when the folder is kept from a run
+    /// that made the INI alone. An instance that is not the aid's gets nothing.
+    #[test]
+    fn the_stand_in_mo2_instance_takes_a_save() {
+        let root = std::env::temp_dir().join(format!("nvf-editor-mo2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for kept in [false, true] {
+            let dir = root.join(if kept { "kept" } else { "fresh" });
+            if kept {
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("ModOrganizer.ini"), STAND_IN_INI).unwrap();
+            }
+            stand_in_mo2(&dir).unwrap();
+            let l = fnv_install::mo2::Layout::of_instance(&dir).expect("an instance");
+            assert_eq!(l.profile, dir.join("profiles").join("Smoke"));
+            let to = l.save_target("New.esp");
+            assert_eq!((to.path, to.exists, to.mod_name), (dir.join("overwrite").join("New.esp"), false, None));
+            assert!(l.turn_on("New.esp", None).unwrap(), "newly on");
+        }
+        let other = root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("ModOrganizer.ini"), "[General]\r\nselected_profile=Mine\r\n").unwrap();
+        stand_in_mo2(&other).unwrap();
+        assert_eq!(std::fs::read_dir(&other).unwrap().count(), 1, "nothing made in it");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

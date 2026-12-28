@@ -9,5 +9,6 @@ args = ["--cell", "Goodsprings", "--play", "--no-voice", "--pos=-67900,1400,8500
 run_seconds = 16
 expect = [
   { re = 'combat: explosion 40mmGrenadeExplosion at' },
+  { re = 'shot fx: explosion 40mmGrenadeExplosion drawn at (\d+\.\d+) times the size of', range = [1.5, 100], label = "its model is as big as its blast (#10168)" },
   { re = 'shot fx: 1 explosions turned to the ground under them, 0 upright', label = "the grenade's explosion follows the ground" },
 ]

@@ -200,6 +200,9 @@ const UNLOCK: u16 = 0x1073;
 /// `SetOpenState`.
 const SET_OPEN_STATE: u16 = 0x10DD;
 
+/// `GetDestroyed`.
+const GET_DESTROYED: u16 = 0x10CB;
+
 /// What a static read looks for in a block ([`AdmitRead`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Want {
@@ -291,6 +294,9 @@ struct AdmitRead<'g, 'a> {
     /// Locals of the object's own script that a statement of its OnActivate blocks sets:
     /// not known before the block runs (the furniture read; empty for doors).
     set_in_block: Vec<u16>,
+    /// Locals the read block sets to `GetActionRef` and to nothing else (`set who to
+    /// GetActionRef`): the actor itself (a trigger's read, §5.5; empty for the others).
+    holds_actor: Vec<u16>,
 }
 
 impl AdmitRead<'_, '_> {
@@ -326,6 +332,13 @@ impl AdmitRead<'_, '_> {
         value.map_or(Known::Unknown, Known::Num)
     }
 
+    /// Whether a reference-list entry is a local that holds the actor
+    /// ([`AdmitRead::holds_actor`]).
+    fn is_actor_local(&self, r: fnv_script::ir::RefIndex) -> bool {
+        use fnv_script::unit::RefSlot;
+        matches!(self.unit.unit.slot(r), Some(RefSlot::Local(v)) if u16::try_from(v).is_ok_and(|v| self.holds_actor.contains(&v)))
+    }
+
     /// The form a call's first argument names, if it is a reference.
     fn arg_form(&self, args: &[fnv_script::ir::Arg]) -> Option<FormId> {
         use fnv_script::ir::Arg;
@@ -349,6 +362,8 @@ impl AdmitRead<'_, '_> {
         for t in &e.0 {
             let item = match t {
                 Token::Num { value, .. } => (Guard::num(*value), false),
+                Token::Var { var: fnv_script::ir::VarRef { on: None, var: fnv_script::ir::VarSlot::Local { index, .. } } } if self.holds_actor.contains(index) => (Guard::num(f64::from(self.actor.0)), true),
+                Token::Ref { r } if self.is_actor_local(*r) => (Guard::num(f64::from(self.actor.0)), true),
                 Token::Var { var } => (Guard { v: self.var(var), named: false }, false),
                 Token::Ref { r } => (self.form(*r).map_or(Guard::UNKNOWN, |f| Guard::num(f64::from(f.0))), false),
                 Token::Call { call } if call.opcode == IS_ACTION_REF && call.on.is_none() => match self.arg_form(&call.args) {
@@ -356,6 +371,11 @@ impl AdmitRead<'_, '_> {
                     None => (Guard::UNKNOWN, false),
                 },
                 Token::Call { call } if call.opcode == GET_ACTION_REF && call.on.is_none() => (Guard::num(f64::from(self.actor.0)), true),
+                // A trigger that waits for something to be destroyed (§5.5, #10153): known now.
+                Token::Call { call } if call.opcode == GET_DESTROYED && matches!(self.want, Want::Opens(_)) => {
+                    let of = call.on.map_or(Some(self.subject), |r| self.form(r));
+                    (of.map_or(Guard::UNKNOWN, |f| Guard::num(if self.game.extra.get(&f).is_some_and(|e| e.destroyed) { 1.0 } else { 0.0 })), false)
+                }
                 Token::Call { .. } => (Guard::UNKNOWN, false),
                 Token::Op { op: Op::Neg } => {
                     let Some((g, _)) = stack.pop() else { return Guard::UNKNOWN };
@@ -548,7 +568,7 @@ impl Game<'_> {
             return false;
         }
         let Some(unit) = self.ref_script(door).and_then(|s| self.data.enabled_script(s)) else { return false };
-        let read = AdmitRead { game: self, unit, subject: door, actor, want: Want::Activate, named_only: true, set_in_block: Vec::new() };
+        let read = AdmitRead { game: self, unit, subject: door, actor, want: Want::Activate, named_only: true, set_in_block: Vec::new(), holds_actor: Vec::new() };
         unit.program.blocks.iter().filter(|b| b.event == event::ON_ACTIVATE).any(|b| read.walk(&b.body, read.block_param(b)).0)
     }
 
@@ -591,7 +611,7 @@ impl Game<'_> {
         if !blocks.iter().all(|b| scan(&b.body, &mut set_in_block)) {
             return false;
         }
-        let read = AdmitRead { game: self, unit, subject: furniture, actor, want: Want::Activate, named_only: false, set_in_block };
+        let read = AdmitRead { game: self, unit, subject: furniture, actor, want: Want::Activate, named_only: false, set_in_block, holds_actor: Vec::new() };
         let mut runs = false;
         for b in blocks {
             let param = read.block_param(b);
@@ -630,6 +650,38 @@ fn calls_in<'p>(body: &'p [fnv_script::ir::Stmt], out: &mut Vec<&'p fnv_script::
             _ => {}
         }
     }
+}
+
+/// The script's own locals that `body` sets, loops and both sides of every `If` included,
+/// to `GetActionRef` and to nothing else.
+fn action_ref_locals(body: &[fnv_script::ir::Stmt]) -> Vec<u16> {
+    use fnv_script::ir::{Stmt, Token, VarSlot};
+    fn scan(body: &[Stmt], actor: &mut Vec<u16>, other: &mut Vec<u16>) {
+        for st in body {
+            match st {
+                Stmt::Set { target, expr } => {
+                    if let (None, VarSlot::Local { index, .. }) = (target.on, target.var) {
+                        let is_ref = matches!(expr.0.as_slice(), [Token::Call { call }] if call.opcode == GET_ACTION_REF && call.on.is_none());
+                        if is_ref { actor.push(index) } else { other.push(index) }
+                    }
+                }
+                Stmt::If { arms, otherwise } => {
+                    for arm in arms {
+                        scan(&arm.body, actor, other);
+                    }
+                    if let Some(o) = otherwise {
+                        scan(o, actor, other);
+                    }
+                }
+                Stmt::While { body, .. } | Stmt::ForEach { body, .. } => scan(body, actor, other),
+                _ => {}
+            }
+        }
+    }
+    let (mut actor, mut other) = (Vec::new(), Vec::new());
+    scan(body, &mut actor, &mut other);
+    actor.retain(|v| !other.contains(v));
+    actor
 }
 
 impl Game<'_> {
@@ -675,9 +727,10 @@ impl Game<'_> {
     /// is in the world, in the door's cell, has an OnTriggerEnter block that reaches
     /// `<door>.Unlock` or `<door>.SetOpenState 1` under conditions that are not false for
     /// `actor` and that name it (`IsActionRef <actor>`, `GetActionRef == <actor>`, `Begin
-    /// OnTriggerEnter <actor>`), read as [`Game::door_script_admits`] reads a door's own
+    /// OnTriggerEnter <actor>`, or a local the block sets to `GetActionRef` and compares),
+    /// read as [`Game::door_script_admits`] reads a door's own
     /// block: variables as they stand (a trigger's `doOnce` already set makes it false),
-    /// other functions not known. Such a locked door is open to the actor's path
+    /// `GetDestroyed` as it is now, other functions not known. Such a locked door is open to the actor's path
     /// planning, so it sets out and can walk into the trigger; the lock itself is kept
     /// until the block runs, and an actor that comes to the door still locked is turned
     /// back ([`Game::npc_door_kept_shut`]). Where the trigger stands is not looked at.
@@ -689,9 +742,29 @@ impl Game<'_> {
                 return false;
             }
             let Some(unit) = self.ref_script(t).and_then(|s| self.data.enabled_script(s)) else { return false };
-            let read = AdmitRead { game: self, unit, subject: t, actor, want: Want::Opens(door), named_only: true, set_in_block: Vec::new() };
-            unit.program.blocks.iter().filter(|b| b.event == event::ON_TRIGGER_ENTER).any(|b| read.walk(&b.body, read.block_param(b)).0)
+            unit.program.blocks.iter().filter(|b| b.event == event::ON_TRIGGER_ENTER).any(|b| {
+                let holds_actor = action_ref_locals(&b.body);
+                let read = AdmitRead { game: self, unit, subject: t, actor, want: Want::Opens(door), named_only: true, set_in_block: Vec::new(), holds_actor };
+                read.walk(&b.body, read.block_param(b)).0
+            })
         })
+    }
+
+    /// The shut doors a trigger would open for `actor` by name
+    /// ([`Game::trigger_opens_door_for`]) and that are not closed to it for now: open to the
+    /// planning of a creature that opens no doors itself, so that it walks into the trigger
+    /// [design, #10153: the behemoth of TTW's Evergreen Mills, whose Travel package leads
+    /// out of a cage that a trigger before the gate opens for it].
+    /// `among`: the doors to look at, of those some trigger opens
+    /// ([`Game::some_trigger_opens`]).
+    pub fn doors_triggers_open_for(&self, actor: FormId, among: &[u32]) -> Vec<u32> {
+        let refused = self.refused_doors(actor);
+        among.iter().copied().filter(|&d| !refused.contains(&d) && self.trigger_opens_door_for(actor, FormId(d))).collect()
+    }
+
+    /// Whether any placed trigger's script opens `door`, whatever its conditions.
+    pub fn some_trigger_opens(&self, door: FormId) -> bool {
+        self.door_openers().contains_key(&door)
     }
 
     /// `actor` came to `door`, which its way was planned through on a trigger's promise
@@ -700,7 +773,7 @@ impl Game<'_> {
     /// #8291: without this it would plan through the door again at once and stand
     /// asking it every step].
     pub fn npc_door_kept_shut(&mut self, actor: FormId, door: FormId) {
-        tracing::info!("npc doors: {} at door {door}: still locked, no trigger opened it", self.data.name(actor));
+        tracing::info!("npc doors: {} at door {door}: still shut, no trigger opened it", self.data.name(actor));
         self.door_gates.insert((actor, door), Gate { answer: DoorAnswer::Refused, until: self.time + REFUSED_SECONDS });
     }
 }

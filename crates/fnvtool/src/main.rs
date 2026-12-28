@@ -9,6 +9,7 @@ mod ai_choice;
 mod ai_cmd;
 mod ai_packages;
 mod ai_run;
+mod ai_ways;
 mod actor_furniture;
 mod actor_locomotion;
 mod actor_tri;

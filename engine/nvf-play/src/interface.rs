@@ -503,9 +503,33 @@ pub fn font_units(units: f32) -> FontSize {
 static VIEW_PX: AtomicU32 = AtomicU32::new(0);
 static VIEW_SCALE: AtomicU32 = AtomicU32::new(0x3F80_0000);
 
+#[cfg(any(test, feature = "test-support"))]
+std::thread_local! {
+    static TEST_VIEW: std::cell::Cell<Option<(f32, f32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Until the guard drops, this thread has a view size of its own ([`view_px`]), which
+/// [`follow_view`] on this thread keeps: another test app's window does not make this one's
+/// menus draw again. The app's systems must run on this thread.
+#[cfg(any(test, feature = "test-support"))]
+pub fn view_at(px: f32, scale: f32) -> impl Drop {
+    struct Restore(Option<(f32, f32)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_VIEW.set(self.0);
+        }
+    }
+    Restore(TEST_VIEW.replace(Some((px, scale))))
+}
+
 /// Keep the view's size for [`line`].
 pub fn follow_view(windows: Query<&Window, With<bevy::window::PrimaryWindow>>) {
     if let Ok(w) = windows.single() {
+        #[cfg(any(test, feature = "test-support"))]
+        if TEST_VIEW.get().is_some() {
+            TEST_VIEW.set(Some((w.physical_height() as f32, w.scale_factor().max(0.01))));
+            return;
+        }
         VIEW_PX.store((w.physical_height() as f32).to_bits(), Ordering::Relaxed);
         VIEW_SCALE.store(w.scale_factor().max(0.01).to_bits(), Ordering::Relaxed);
     }
@@ -517,7 +541,7 @@ pub fn follow_view(windows: Query<&Window, With<bevy::window::PrimaryWindow>>) {
 /// apart [observed: playtest screenshots, 2026-11-27]. With a whole width a line's two
 /// edges round alike wherever it stands.
 pub fn line(units: f32) -> Val {
-    let (h, sf) = (f32::from_bits(VIEW_PX.load(Ordering::Relaxed)), f32::from_bits(VIEW_SCALE.load(Ordering::Relaxed)));
+    let (h, sf) = view_px();
     if h <= 0.0 {
         return u(units);
     }
@@ -527,6 +551,10 @@ pub fn line(units: f32) -> Val {
 /// The view's height in physical pixels as [`follow_view`] last saw it (0 before), and its
 /// physical pixels to a logical one.
 pub fn view_px() -> (f32, f32) {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(view) = TEST_VIEW.get() {
+        return view;
+    }
     (f32::from_bits(VIEW_PX.load(Ordering::Relaxed)), f32::from_bits(VIEW_SCALE.load(Ordering::Relaxed)))
 }
 
@@ -2442,6 +2470,28 @@ pub(crate) mod tests {
         assert_eq!(slot_font_path(21, &extra).as_deref(), Some("textures\\fonts\\mapmo_hud_caps_font.fnt"));
         assert_eq!(slot_font_path(22, &extra).as_deref(), Some("textures\\fonts\\override_22.fnt"));
         assert_eq!(slot_font_path(42, &extra), None);
+    }
+}
+
+#[cfg(test)]
+mod view_at_tests {
+    use super::*;
+
+    /// A thread's own view: its app's window sets it, no other thread sees it, and it ends
+    /// with the guard (#10210).
+    #[test]
+    fn a_threads_own_view_follows_its_window_and_stays_its_own() {
+        let own = |v: (f32, f32)| v.0 == 4321.0 || v.0 == 8642.0;
+        {
+            let _view = view_at(4321.0, 1.0);
+            assert_eq!(view_px(), (4321.0, 1.0));
+            let mut app = App::new();
+            app.world_mut().spawn((Window { resolution: bevy::window::WindowResolution::new(100, 8642), ..default() }, bevy::window::PrimaryWindow));
+            bevy::ecs::system::RunSystemOnce::run_system_once(app.world_mut(), follow_view).unwrap();
+            assert_eq!(view_px(), (8642.0, 1.0));
+            assert!(!own(std::thread::spawn(view_px).join().unwrap()));
+        }
+        assert!(!own(view_px()));
     }
 }
 
