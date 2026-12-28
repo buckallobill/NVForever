@@ -4576,33 +4576,35 @@ const MAKE_WAY_FOR: f32 = 0.5;
 /// How often an actor that could not be made is tried again.
 const NOT_MADE_FOR: f32 = 1.0;
 
-/// Whether `r` is something this guest's game made before it joined (a dropped item, a mine,
-/// a marker), where the host has an actor of `base`. An actor of its own stays, its resident is
-/// known by the number, and so does what a code mod holds. A shot ends by itself.
-fn in_the_way(world: &fnv_sim::World, r: FormId, base: FormId) -> bool {
+/// Whether `r` is something the guest's own game had when it joined (a dropped item, a mine, a
+/// marker) as kept in `before`, where the host has an actor of `base`. An actor of its own stays,
+/// its resident is known by the number, and so does what a code mod holds. A shot ends by itself.
+fn in_the_way(world: &fnv_sim::World, before: &fnv_sim::Snapshot, r: FormId, base: FormId) -> bool {
     let actor = |b| fnv_game::ai::is_actor_base(world.forms, b);
-    r.0 < GUEST_CREATED && actor(base) && !world.is_transient_reference(r) && world.peek(r).is_some_and(|s| !s.shot && !actor(s.base))
+    let had = before.refs.get(&r).map(|s| s.base).or_else(|| before.deleted_created.get(&r).copied());
+    actor(base) && !world.is_transient_reference(r) && world.peek(r).is_some_and(|s| !s.shot && !actor(s.base) && had == Some(s.base))
 }
 
 /// Take away what is [`in_the_way`] of the host's actor `r`: this is the host's world now, and
-/// the guest's own game was kept with it before (`nvf_play::save::SoloBase`). Whether the actor
-/// can be made; `gone` hears what just went.
-fn make_way(world: &mut fnv_sim::World, r: FormId, base: FormId, since: &mut HashMap<u32, f32>, now: f32, gone: impl FnOnce(FormId)) -> bool {
-    if !in_the_way(world, r, base) {
-        return true;
-    }
-    if world.peek(r).is_some_and(|s| !s.deleted()) {
-        let _ = world.set_deleted(r, true);
+/// the guest's own game is kept. Whether its number is free; `gone` hears what just went.
+fn make_way(g: &mut fnv_game::Game, r: FormId, since: &mut HashMap<u32, f32>, now: f32, gone: impl FnOnce()) -> bool {
+    if g.world.peek(r).is_some_and(|s| !s.deleted()) {
+        let _ = g.world.set_deleted(r, true);
         since.insert(r.0, now);
-        gone(r);
+        gone();
         return false;
     }
-    now - *since.entry(r.0).or_insert(now) >= MAKE_WAY_FOR
+    if now - *since.entry(r.0).or_insert(now) < MAKE_WAY_FOR || !g.world.retire_deleted(r) {
+        return false;
+    }
+    g.extra.remove(&r);
+    g.instances.remove(&fnv_game::InstKey::Ref { reference: r });
+    true
 }
 
 /// A guest can have fired a shot under this number before joining. Once its
 /// flight is over, retire the deleted script reference just as saving would.
-/// So with anything else of its own, once [`make_way`] took it away.
+/// A live reference (including a mine at rest) still owns its number.
 fn ensure_host_actor(g: &mut fnv_game::Game, s: &NpcState, cell: Option<FormId>, name: &str) -> bool {
     let (r, base) = (FormId(s.reference), FormId(s.base));
     if let Some(st) = g.world.peek(r) {
@@ -4610,15 +4612,10 @@ fn ensure_host_actor(g: &mut fnv_game::Game, s: &NpcState, cell: Option<FormId>,
         if local == base {
             return true;
         }
-        let own = in_the_way(&g.world, r, base);
-        let spent = st.deleted() && (own || st.shot && !g.gaps.projs.shots.contains_key(&r));
+        let spent = st.shot && st.deleted() && !g.gaps.projs.shots.contains_key(&r);
         if !spent || !fnv_game::ai::is_actor_base(g.world.forms, base) || !g.world.retire_deleted(r) {
             warn!("co-op: the host's {r} is {name}, this game's own {r} is {}: it is not drawn here", g.data.name(local));
             return false;
-        }
-        if own {
-            g.extra.remove(&r);
-            g.instances.remove(&fnv_game::InstKey::Ref { reference: r });
         }
     }
     match g.create_as(r, base, cell, s.feet, [0.0, 0.0, s.heading], None) {
@@ -4688,13 +4685,17 @@ fn follow_looks(
             if coop.not_made.get(&r.0).is_some_and(|at| now - at < NOT_MADE_FOR) {
                 continue;
             }
-            let there = sim.world.peek(r).map(|st| st.base);
-            if !make_way(&mut sim.world, r, FormId(s.base), &mut coop.made_way, now, |r| {
-                info!("co-op: the host's {r} is {name}: this game's own {r} ({}) makes way for it", there.map(|b| rt.game.data.name(b)).unwrap_or_default());
-                // As a load says it: nobody took it.
-                changed_refs.write(nvf_play::RefChanged::restored(r.0));
-            }) {
-                continue;
+            let before = solo.as_deref().and_then(|s| s.0.as_deref()).map(|s| &s.game.sim);
+            if before.is_some_and(|b| in_the_way(&sim.world, b, r, FormId(s.base))) && !coop.repl.knows_item(r.0) {
+                let made_way = &mut coop.made_way;
+                let free = nvf_play::script::with_world(rt, sim, |rt| make_way(&mut rt.game, r, made_way, now, || {
+                    info!("co-op: the host's {r} is {name}: what this game had there before it joined makes way for it");
+                    // As a load says it: nobody took it.
+                    changed_refs.write(nvf_play::RefChanged::restored(r.0));
+                }));
+                if !free {
+                    continue;
+                }
             }
             if !nvf_play::script::with_world(rt, sim, |rt| ensure_host_actor(&mut rt.game, &s, cell, &name)) {
                 coop.not_made.insert(r.0, now);

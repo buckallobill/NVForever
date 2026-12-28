@@ -925,6 +925,8 @@ impl VehiclePassengersState {
             self.newest_pose = None;
             self.travelled_out = None;
             self.placed.clear();
+            // Their times are of the clock that starts again.
+            self.remote_attachments.clear();
             self.attachment_clock = 0.0;
             self.replica_clock = 0.0;
             self.contact_frame = None;

@@ -15,8 +15,8 @@ use std::collections::VecDeque;
 pub const RENDER_DELAY: f64 = 0.055;
 /// Longest time to keep guessing ahead with no new packet (seconds).
 pub const MAX_EXTRAPOLATE: f64 = 0.5;
-/// Poses stamped as they arrive ([`VehicleReplica::push_arrival`]): the time their speed is taken
-/// over, as two alone can be any distance apart, and how long it is kept up with nothing new.
+/// Poses stamped as they arrive ([`VehicleReplica::push_arrival`]): the least time their speed is
+/// taken over, as two alone can be any distance apart, and how long it is kept up with nothing new.
 const ARRIVAL_SPAN: f64 = 0.1;
 const ARRIVAL_AHEAD: f64 = 0.25;
 /// A jump bigger than this (game units, ~8 m) is a teleport: drop history and snap.
@@ -101,14 +101,18 @@ impl VehicleReplica {
     }
 
     /// [`VehicleReplica::sample`] for those. Past the newest it goes on at the speed of the last
-    /// [`ARRIVAL_SPAN`] at least, and holds where they do not reach back that far.
+    /// [`ARRIVAL_SPAN`] or of all it has, the slower: held up on the way, many come at once and
+    /// look fast. Where they do not reach back that far it holds.
     pub fn sample_arrival(&self, now: f64) -> Option<Sample> {
         let last = *self.snaps.back()?;
         let ahead = now - RENDER_DELAY - last.t;
         if ahead <= 0.0 {
             return self.sample(now);
         }
-        let from = self.snaps.iter().rfind(|s| last.t - s.t >= ARRIVAL_SPAN).copied().unwrap_or(last);
+        let speed = |s: &Snap| f64::from(s.pos.distance(last.pos)) / (last.t - s.t);
+        let far = self.snaps.front().copied().filter(|s| last.t - s.t >= ARRIVAL_SPAN).unwrap_or(last);
+        let near = self.snaps.iter().rfind(|s| last.t - s.t >= ARRIVAL_SPAN).copied().unwrap_or(last);
+        let from = if speed(&far) < speed(&near) { far } else { near };
         Some(run_on(from, last, ahead.min(ARRIVAL_AHEAD)))
     }
 
@@ -247,6 +251,13 @@ mod tests {
         let ahead = |s: f64| r.sample_arrival(t + 0.004 + RENDER_DELAY + s).unwrap().pos.x - 180.0;
         assert!((ahead(0.1) - 60.0).abs() < 25.0, "{}", ahead(0.1));
         assert!((ahead(0.25) - ahead(3.0)).abs() < 0.01);
+        // A run held up on the way comes within a tenth of a second: no faster than all of it.
+        let mut late = VehicleReplica::default();
+        for (t, x) in [(0.0, 0.0), (0.5, 20.0), (0.601, 360.0)] {
+            late.push_arrival(t, [x, 0.0, 0.0], q_yaw(0.0));
+        }
+        let on = late.sample_arrival(3.0).unwrap().pos.x - 360.0;
+        assert!((on - 360.0 / 0.601 * 0.25).abs() < 1.0, "{on}");
         // Too few to tell a speed from: it holds.
         let mut new = VehicleReplica::default();
         new.push_arrival(0.0, [0.0; 3], q_yaw(0.0));

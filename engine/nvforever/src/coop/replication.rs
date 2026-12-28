@@ -165,6 +165,12 @@ impl Repl {
         (!s.dead && !npc.has(npc_flag::DEAD)).then_some(items)
     }
 
+    /// Whether `reference` is or was an item of the host's here, or one this player carries or
+    /// has asked for.
+    pub(super) fn knows_item(&self, reference: u32) -> bool {
+        self.host_items.contains(&reference) || self.shared.contains_key(&reference) || self.held.contains_key(&reference) || self.carrying.is_some_and(|(id, _)| id == reference)
+    }
+
     /// A guest's digest goes on its next frame (the syncing screen's ask follows it on
     /// the same stream, so what its own save changed in its area is sent back first).
     pub(super) fn digest_now(&mut self) {
@@ -3537,7 +3543,7 @@ mod tests {
     /// from ever being made there.
     #[test]
     fn what_a_guest_had_before_makes_way_for_the_hosts_actor() {
-        use super::super::{ensure_host_actor, make_way, MAKE_WAY_FOR};
+        use super::super::{ensure_host_actor, in_the_way, make_way, MAKE_WAY_FOR};
         use fnv_sim::forms::{ActorBase, BaseData, BaseForm};
         let (_, guest) = two_worlds();
         let (base, other) = (FormId(0x5020), FormId(0x5021));
@@ -3551,29 +3557,33 @@ mod tests {
         let (held, actor) = (put(&mut g, FormId(0x433C)), put(&mut g, base));
         g.world.mark_transient_reference(held).unwrap();
         g.world.set_deleted(taken, true).unwrap();
-        g.world.number_created_from(GUEST_CREATED);
-        let later = put(&mut g, FormId(0x433C));
+        let before = g.world.snapshot();
+        let since_joined = put(&mut g, FormId(0x433C));
         let mut since = HashMap::new();
         for r in [item, mine, taken] {
+            assert!(in_the_way(&g.world, &before, r, base));
+            assert!(!in_the_way(&g.world, &before, r, FormId(0x433C)), "only for an actor");
             g.extra.entry(r).or_default().dead = true;
             let mut state = npc(r.0, 0, 0);
             state.base = base.0;
             let mut gone = 0;
-            assert!(!make_way(&mut g.world, r, base, &mut since, 10.0, |_| gone += 1));
-            assert!(g.world.peek(r).unwrap().deleted());
-            assert_eq!(gone, i32::from(r != taken));
-            assert!(!make_way(&mut g.world, r, base, &mut since, 10.0 + MAKE_WAY_FOR * 0.5, |_| gone += 1));
-            assert!(make_way(&mut g.world, r, base, &mut since, 10.0 + MAKE_WAY_FOR, |_| gone += 1));
+            for (at, free) in [(10.0, false), (10.0 + MAKE_WAY_FOR * 0.5, false), (10.0 + MAKE_WAY_FOR, true)] {
+                assert_eq!(make_way(&mut g, r, &mut since, at, || gone += 1), free);
+            }
             assert_eq!(gone, i32::from(r != taken));
             assert!(ensure_host_actor(&mut g, &state, None, "Guard"));
             let st = g.world.peek(r).unwrap();
             assert!(st.base == base && !st.deleted() && !g.is_dead(r));
         }
-        // What a mod holds, an actor and what it made since stay.
-        for (r, base) in [(held, base), (actor, other), (later, base)] {
-            assert!(make_way(&mut g.world, r, base, &mut since, 20.0, |_| panic!("{r}")));
-            assert!(!g.world.peek(r).unwrap().deleted());
+        // What a mod holds, an actor, and what came since it joined stay.
+        for (r, base) in [(held, base), (actor, other), (since_joined, base)] {
+            assert!(!in_the_way(&g.world, &before, r, base), "{r}");
         }
+        // The host's own item is the host's, whatever this game had there before.
+        let mut repl = Repl::default();
+        assert!(!repl.knows_item(item.0));
+        repl.host_items.insert(item.0);
+        assert!(repl.knows_item(item.0));
     }
 
     #[test]
