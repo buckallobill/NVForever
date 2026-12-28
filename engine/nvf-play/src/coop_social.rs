@@ -819,7 +819,7 @@ fn target(
     if found.0.as_ref() != Some(&t) {
         found.0 = Some(t);
     }
-    if !input.just_pressed(Control::Activate) || social.frozen() || social.wheel_had_input {
+    if !input.just_pressed(Control::Activate) || input.grey_prompt_up() || social.frozen() || social.wheel_had_input {
         return;
     }
     let now = real.elapsed_secs();

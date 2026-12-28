@@ -1292,7 +1292,7 @@ pub(crate) fn activate(
     let queued = queued.or(tapped);
     // A mod's grey prompt covers what is behind it: drain deferred taps and menu answers too,
     // so none reaches that later.
-    if input.ask.1.as_deref().and_then(|m| m.visible_prompt()).is_some_and(|p| p.grey) {
+    if input.grey_prompt_up() {
         *hold = None;
         sips.release();
         end_drink_hold(&mut script);

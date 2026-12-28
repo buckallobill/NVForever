@@ -8828,7 +8828,7 @@ fn activate(
     if ride.leaving {
         ride.leaving = false;
     }
-    if reserved || rider.vehicle_took_seat()
+    if reserved || input.grey_prompt_up() || rider.vehicle_took_seat()
         || rider.seat.hold.is_some()
         || rider.seat.on.is_some()
         || rider.seat.moved_away
@@ -10299,6 +10299,30 @@ mod tests {
         let w = app.world();
         let hit = w.resource::<Target>().0.as_ref().expect("offered in third person");
         assert_eq!(hit.form_id, w.resource::<RideToggle>().chassis[&root]);
+    }
+
+    #[test]
+    fn a_grey_prompt_stops_getting_on_the_bike_behind_it_but_not_getting_off() {
+        let (mut app, root) = aimed_owner_bike();
+        let press_under_grey = |app: &mut App| {
+            let world = app.world_mut();
+            world.resource_mut::<Target>().0 = None;
+            let mut held = world.resource_mut::<ControlConsumeState>();
+            held.clear_frame();
+            held.request_prompt(0, "tools".into(), crate::reticle::Prompt {
+                action: "Locked".into(), grey: true, ..Default::default()
+            });
+            held.show_prompt(true);
+            let mut keys = world.resource_mut::<ButtonInput<KeyCode>>();
+            keys.reset_all();
+            keys.press(KeyCode::KeyE);
+            app.update();
+            app.world().resource::<RideToggle>().mounted_root()
+        };
+        assert_eq!(press_under_grey(&mut app), None);
+        use_frame(&mut app, true);
+        assert_eq!(app.world().resource::<RideToggle>().mounted_root(), Some(root));
+        assert_eq!(press_under_grey(&mut app), None, "the rider still gets off");
     }
 
     #[test]

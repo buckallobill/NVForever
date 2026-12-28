@@ -2468,6 +2468,12 @@ impl ControlInput<'_, '_> {
         self.ask.1.as_ref().is_some_and(|m| m.is_consumed(c))
     }
 
+    /// A mod's grey prompt covers what is behind it: Activate starts nothing there. It still
+    /// ends what the player is in (a ride, a thing held).
+    pub(crate) fn grey_prompt_up(&self) -> bool {
+        self.ask.1.as_ref().and_then(|m| m.visible_prompt()).is_some_and(|p| p.grey)
+    }
+
     /// [`Self::held`] but for a code mod's consumption: what holds `c` from everyone,
     /// the mod that consumed it included.
     pub(crate) fn wheel_consumed(&self, delta: f32) -> bool {
