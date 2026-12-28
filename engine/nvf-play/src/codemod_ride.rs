@@ -2252,6 +2252,15 @@ impl RideToggle {
         self.guest_controls.weight_shift
     }
 
+    /// A menu neutralizes both halves of a remote sample. A weight packet
+    /// alone must never refresh the timeout of the last pedal packet.
+    pub fn release_remote_input(&mut self, root: Entity) {
+        if let Some(r) = self.remote_bikes.get_mut(&root) {
+            r.controls = RideControls::default();
+            r.weight = 0.0;
+        }
+    }
+
     /// Another player leans on the bike this game moves for them.
     pub fn shift_remote(&mut self, root: Entity, weight: f32) {
         if let Some(r) = self.remote_bikes.get_mut(&root) {
@@ -10266,6 +10275,11 @@ mod tests {
         let bike = &w.resource::<RideToggle>().remote_bikes[&root];
         assert!(bike.age > 0.0);
         assert_eq!((bike.controls.gas, bike.controls.steer, bike.weight), (0.8, 0.2, -0.5));
+        let age = bike.age;
+        let mut ride = w.resource_mut::<RideToggle>();
+        ride.release_remote_input(root);
+        let bike = &ride.remote_bikes[&root];
+        assert_eq!((bike.controls, bike.weight, bike.age), (RideControls::default(), 0.0, age));
     }
 
     #[test]

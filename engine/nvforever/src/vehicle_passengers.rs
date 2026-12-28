@@ -2109,9 +2109,8 @@ fn handle_host_coop_messages(
         let Some(mut msg) = SeatWireMsg::decode(&blob) else {
             continue;
         };
-        if let Some(coop) = actor_p.coop.as_deref().filter(|_| running) {
-            coop.filter_guest_ride_input(from_peer, &mut msg);
-        }
+        let masked = running && actor_p.coop.as_deref()
+            .is_some_and(|coop| coop.filter_guest_ride_input(from_peer, &mut msg));
         let guest_name = world_p
             .tables
             .as_deref()
@@ -2331,6 +2330,9 @@ fn handle_host_coop_messages(
                         if let LiveVehicleRef::Bike(root) = v.kind {
                             if let Some(ride) = world_p.ride.as_deref_mut() {
                                 ride.drive_remote(root, throttle, steer, brake, handbrake);
+                                if masked {
+                                    ride.release_remote_input(root);
+                                }
                             }
                         }
                         if let LiveVehicleRef::Car(tok) = v.kind {
@@ -2356,7 +2358,11 @@ fn handle_host_coop_messages(
                 }
                 let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vehicle_id) else { continue };
                 if let (LiveVehicleRef::Bike(root), Some(ride)) = (v.kind, world_p.ride.as_deref_mut()) {
-                    ride.shift_remote(root, f32::from(shift) / 127.0);
+                    if masked {
+                        ride.release_remote_input(root);
+                    } else {
+                        ride.shift_remote(root, f32::from(shift) / 127.0);
+                    }
                 }
             }
             SeatWireMsg::DoorIntent {vehicle_id,door} => {

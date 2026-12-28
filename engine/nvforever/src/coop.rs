@@ -1246,13 +1246,13 @@ impl Coop {
 
     /// Older guests can resend the same bike pedals and lean throughout a menu.
     /// Only mask actual samples. Silence must still age into the normal safety brake.
-    pub(crate) fn filter_guest_ride_input(&self, id: u8, msg: &mut nvf_play::coop_vehicle_seats::Msg) {
+    pub(crate) fn filter_guest_ride_input(&self, id: u8, msg: &mut nvf_play::coop_vehicle_seats::Msg) -> bool {
         use nvf_play::coop_vehicle_seats::Msg;
         let Some((_, sample)) = self.peers.get(&id).filter(|p| !p.lost).and_then(|p| p.samples.back()) else {
-            return;
+            return false;
         };
         if sample.more & net::more_flag::IN_MENU == 0 {
-            return;
+            return false;
         }
         match msg {
             Msg::DriveInput { throttle, steer, brake, handbrake, .. } => {
@@ -1262,8 +1262,9 @@ impl Coop {
                 *handbrake = false;
             }
             Msg::RiderWeight { shift, .. } => *shift = 0,
-            _ => {}
+            _ => return false,
         }
+        true
     }
 
     /// Host: the last half second of player states can establish reach. The seat
