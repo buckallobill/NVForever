@@ -829,7 +829,7 @@ fn begin_spin(s: &mut Session, sim: &mut SimState, now: f32, pocket: u8, clip: u
 /// this player's own bets (none: it watches); a wheel that turns this player away leaves
 /// the menu playing alone as in single player.
 #[allow(clippy::too_many_arguments)]
-fn follow(net: Res<RouletteNet>, mut screen: ResMut<RouletteScreen>, mut sim: ResMut<SimState>, time: AidTime, mut stats: ResMut<RouletteStats>, mut sounds: MessageWriter<PlaySound>, mut corner: Option<ResMut<crate::corner_messages::CornerMessages>>, tables: Option<Res<Tables>>) {
+fn follow(mut net: ResMut<RouletteNet>, mut screen: ResMut<RouletteScreen>, mut sim: ResMut<SimState>, time: AidTime, mut stats: ResMut<RouletteStats>, mut sounds: MessageWriter<PlaySound>, mut corner: Option<ResMut<crate::corner_messages::CornerMessages>>, tables: Option<Res<Tables>>) {
     let Some(s) = screen.0.as_mut() else { return };
     if s.coop.is_none() {
         return;
@@ -1327,6 +1327,34 @@ mod tests {
         assert!(!r.s().can_finish(), "the host holds it: no second ask");
         assert!(r.s().coop.as_ref().unwrap().wait_line.is_some(), "the player is told who is waited for");
         assert!(r.asks().is_empty());
+    }
+
+    #[test]
+    fn two_bet_rounds_in_one_update_pay_in_order() {
+        let mut r = Rig::new();
+        let mut sim = crate::sim::test_world::sim(vec![crate::sim::test_world::item_base(43)], Vec::new());
+        sim.world.add_item(FormId::PLAYER_REF, FormId(43), 100).unwrap();
+        r.app.init_resource::<Time<Real>>().insert_resource(sim)
+            .add_systems(Update, (shared::pump.before(follow), step.after(apply)));
+        let bets = wire_bets(r.s());
+        for (now, pocket) in [(0.0, rules::DOUBLE_ZERO), (shared::ROUND_SECONDS, 17)] {
+            r.host.handle(now, ME, WHEEL, &Intent::Bets(bets.clone()), &|_| true, None);
+            r.host.handle(now, ME, WHEEL, &Intent::Spin, &|_| true, Some(pocket));
+            let spin = r.host.view(WHEEL).unwrap();
+            r.host.tick(now + shared::ROUND_SECONDS);
+            for v in [spin.clone(), spin, r.host.view(WHEEL).unwrap()] {
+                let blob = shared::Tell::State(v).encode().unwrap();
+                r.app.world_mut().resource_mut::<Tables>().actions_in.push((0, WHEEL, crate::coop_tables::game::ROULETTE, blob));
+            }
+        }
+        for balance in [275, 270] {
+            r.frame(0.1);
+            r.frame(SPIN_SECONDS + 0.1);
+            assert_eq!(r.s().chips, balance);
+            r.frame(RESULT_SECONDS + 0.1);
+        }
+        r.frame(0.1);
+        assert_eq!(r.app.world().resource::<RouletteStats>().spins, 2);
     }
 
     #[test]

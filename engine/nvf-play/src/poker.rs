@@ -922,7 +922,11 @@ fn step(time: AidTime, mut screen: ResMut<PokerScreen>, mut next: ResMut<NextSta
     let now = time.elapsed_secs();
     if let Some(since) = s.leaving {
         // A departing blind can still win by default. An all-in seat never gets a turn.
-        if let Some(c) = s.coop.as_ref().filter(|c| c.seat.is_some() && net.view.is_some() && s.table.street != Street::Over && s.player().in_hand()) {
+        let live = s.table.street != Street::Over && s.player().in_hand();
+        if let Some(c) = s.coop.as_ref().filter(|c| {
+            (c.seat.is_some() && net.view.is_some() && live)
+                || (net.awaiting_deal && (c.seat.is_none() || s.table.street == Street::Over && !s.player().out))
+        }) {
             if progress.is_none_or(|(hand, played, _)| (hand, played) != (c.hand, c.played)) {
                 *progress = Some((c.hand, c.played, now));
             }
@@ -933,6 +937,7 @@ fn step(time: AidTime, mut screen: ResMut<PokerScreen>, mut next: ResMut<NextSta
             }
         }
         if now - since >= LEAVE_SECONDS {
+            *progress = None;
             info!("poker: closed");
             next.set(PlayState::Playing);
         }
@@ -1483,6 +1488,44 @@ mod tests {
         assert_eq!(dealer.table(SHARED).unwrap().seats[2].bet, BIG_BLIND);
         assert_eq!(r.s().hands, 0);
         r
+    }
+
+    #[test]
+    fn a_blind_told_after_the_fade_still_counts_on_exit() {
+        let mut r = blind_in_flight();
+        let mut delayed = std::mem::take(&mut r.app.world_mut().resource_mut::<Tables>().actions_in);
+        r.app.world_mut().write_message(PokerInput::Exit);
+        for _ in 0..4 {
+            r.frame();
+            delayed.append(&mut r.app.world_mut().resource_mut::<Tables>().actions_in);
+        }
+        assert!(r.s().watching());
+        assert!(!matches!(r.app.world().resource::<NextState<PlayState>>(), NextState::Pending(PlayState::Playing)));
+        r.app.world_mut().resource_mut::<Tables>().actions_in = delayed;
+        r.frame();
+        assert_eq!(r.s().stack_on_leaving(), BUY_IN - BIG_BLIND);
+        let dealer = r.far.as_mut().unwrap();
+        for seat in [3, 4, 0, 1] {
+            let p = dealer.human(SHARED, seat).unwrap();
+            dealer.handle(r.t, p, SHARED, &Intent::Act(Move::Fold));
+        }
+        for _ in 0..4 {
+            r.frame();
+        }
+        assert!(matches!(r.app.world().resource::<NextState<PlayState>>(), NextState::Pending(PlayState::Playing)));
+        assert_eq!(r.cash_out(), 400 + SMALL_BLIND);
+    }
+
+    #[test]
+    fn a_silent_table_cannot_keep_a_departing_watcher() {
+        let mut r = blind_in_flight();
+        r.app.world_mut().write_message(PokerInput::Exit);
+        for _ in 0..200 {
+            r.app.world_mut().resource_mut::<Tables>().actions_in.clear();
+            r.frame();
+        }
+        assert!(matches!(r.app.world().resource::<NextState<PlayState>>(), NextState::Pending(PlayState::Playing)));
+        assert_eq!(r.cash_out(), 400);
     }
 
     #[test]

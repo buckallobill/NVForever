@@ -539,8 +539,8 @@ pub struct RouletteNet {
     pub at: Option<u32>,
     /// The wheel as the host last told it.
     pub view: Option<View>,
-    /// Last spin with our chips in it. Betting may reopen in the same batch.
-    last_spin: Option<View>,
+    /// Spins with our chips in them, waiting for the menu to catch up.
+    spins: std::collections::VecDeque<View>,
     /// Told this game's player was turned away.
     pub refused: Option<Why>,
     /// Asked of the host, to be sent: table, what.
@@ -554,7 +554,7 @@ impl RouletteNet {
     pub fn arrive(&mut self, table: u32, casino: u32, min: u32, max: u32) {
         self.at = Some(table);
         self.view = None;
-        self.last_spin = None;
+        self.spins.clear();
         self.refused = None;
         self.out.push((table, Intent::Arrive { casino, min, max }));
     }
@@ -583,13 +583,17 @@ impl RouletteNet {
             }
         }
         self.view = None;
-        self.last_spin = None;
+        self.spins.clear();
         self.refused = None;
     }
 
     /// Only a bettor needs the missed animation and its settlement.
-    pub(crate) fn menu_view(&self, seen: Option<u32>) -> Option<&View> {
-        self.last_spin.as_ref().filter(|v| seen.is_some_and(|round| round < v.round)).or(self.view.as_ref())
+    pub(crate) fn menu_view(&mut self, seen: Option<u32>) -> Option<&View> {
+        // A fresh menu has not sent any bets. Otherwise drop only rounds it played.
+        while self.spins.front().is_some_and(|v| seen.is_none_or(|round| v.round <= round)) {
+            self.spins.pop_front();
+        }
+        self.spins.front().or(self.view.as_ref())
     }
 
     fn hear(&mut self, table: u32, tell: Tell, me: u8) {
@@ -599,8 +603,10 @@ impl RouletteNet {
         match tell {
             Tell::State(v) => {
                 if self.view.as_ref().is_none_or(|held| not_older(held, &v)) {
-                    if v.phase == Phase::Spinning && v.seats.iter().any(|s| s.player == me && s.in_spin) {
-                        self.last_spin = Some(v.clone());
+                    if v.phase == Phase::Spinning && v.seats.iter().any(|s| s.player == me && s.in_spin)
+                        && self.spins.back().is_none_or(|last| last.round < v.round)
+                    {
+                        self.spins.push_back(v.clone());
                     }
                     self.view = Some(v);
                 }

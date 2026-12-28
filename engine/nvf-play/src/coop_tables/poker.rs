@@ -720,6 +720,8 @@ pub struct PokerNet {
     pub view: Option<View>,
     // Keep hearing the host during the fade, without asking for any more plays.
     closing: Option<u32>,
+    // The host may already have dealt us in when we ask to leave.
+    pub(crate) awaiting_deal: bool,
     // A broadcast can still name the seat after close, before the next Arrive.
     last_deals: std::collections::VecDeque<(u32, Start)>,
     /// Told this game's player was turned away.
@@ -733,6 +735,7 @@ impl PokerNet {
     pub fn arrive(&mut self, table: u32, casino: Casino, buy_in: u32) {
         self.at = Some(table);
         self.closing = None;
+        self.awaiting_deal = false;
         self.view = None;
         self.refused = None;
         self.out.push((table, Intent::Arrive { casino: casino_code(casino), buy_in: buy_in.clamp(MIN_CAPS, BUY_IN) }));
@@ -753,6 +756,7 @@ impl PokerNet {
             self.out.retain(|(tb, i)| *tb != t || matches!(i, Intent::Leave));
             if !unsent {
                 self.closing = Some(t);
+                self.awaiting_deal = true;
                 self.out.push((t, Intent::Leave));
             }
         }
@@ -761,6 +765,7 @@ impl PokerNet {
     /// Close also handles a menu taken down without an Exit.
     pub fn leave(&mut self) {
         self.begin_leave();
+        self.awaiting_deal = false;
         if let (Some(t), Some(start)) = (self.closing.take(), self.view.take().and_then(|v| v.start)) {
             self.last_deals.retain(|(table, _)| *table != t);
             self.last_deals.push_front((t, start));
@@ -775,6 +780,11 @@ impl PokerNet {
         }
         match tell {
             Tell::State(v) => {
+                // Removing a waiting player also sends a view. It can confirm
+                // departure even when we keep the previous log for settlement.
+                if self.closing.is_some() && !v.waiting.contains(&me) && self.view.as_ref().is_none_or(|held| not_older(held, &v)) {
+                    self.awaiting_deal = false;
+                }
                 // Another guest's number may be gone from the same deal.
                 let seen = |(t, old): &(u32, Start)| {
                     *t == table && v.start.as_ref().is_some_and(|s| (s.hand, s.button, &s.top) == (old.hand, old.button, &old.top))

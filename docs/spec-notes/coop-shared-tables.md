@@ -178,6 +178,8 @@ the world (its casino when the script gives none).
 - [design] Use the bets the host locked when it threw the ball. An edit that
   crosses the spin in transit cannot change that payout. Wait for a seat before
   sending bets and limit a shared slip to the 24 spots the host can receive.
+- [design] When several spins arrive together, play each round with a stake
+  once, in order. Repeated views of that round add no new bet.
 - **Asks (guest to host).** Little-endian, a tag byte first: 1 walk up (casino, least bet,
   most bet), 2 bets (up to 24 pairs of bet-point index and stake: the player's whole set,
   shown to the others), 3 spin, 4 get up.
@@ -251,6 +253,9 @@ table (or the casino's).
 - **Getting up.** Exit cancels choices still in the menu queue and asks to leave before
   the host's next deal. The host can exclude a guest once the request arrives.
   [design] A seat still in the pot waits for a fold or the result before fading.
+  A guest who has asked to leave can still be on the waiting list locally
+  while the host has posted a blind. Wait for the host's next view without
+  that waiting entry, with the same timeout [design].
   If sharing ends or the log stops advancing for a turn plus the deal interval,
   close with the last known stack. A blind already posted counts.
   Close settles the stack then known locally. Until sharing ends, the menu remembers
