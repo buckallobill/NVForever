@@ -357,6 +357,8 @@ ends. Issue #7762 (superseding #6567).
   2. **Items on bodies** (NPC and creature corpses): the host's body is the one copy
      (`nvf_coop::loot`, item kind 0x17, `nvforever`'s `coop::loot`).
   3. **Items in containers**: the same, the host's container is the one copy.
+     [design] Stock and changes split large counts into steps of at most 65,535 before
+     paging. Repeated rows for one item add up, even across pages.
 - **Opening a container or a body.** A guest's game opens its menu on its own copy at once and tells
   the host (`Loot::Open`); the host checks it (a loaded container that is not locked, or an actor that
   is dead, in the guest's space within `LOOT_REACH`) and answers with what it holds now (`Loot::Stock`),
@@ -365,6 +367,17 @@ ends. Issue #7762 (superseding #6567).
   read-only rather than wiping it. A body the guest's own game never gave a death item to
   (#6222) therefore shows the host's contents when accepted: the host's copy is the truth, whatever
   the guest's copy held. Closing an accepted open is `Loot::Close`.
+  [design] Keep at most 64 unanswered opens and requests per holder across visits.
+  Queue all parts of a guest edit together. If they cannot fit, undo just that
+  edit and request stock again when there is room. Retry failed closes first.
+  A vanished holder sends removals so only an open produces stock. Finish replies
+  already delivered before a reset or disconnect. Pause submissions while
+  replication still has a reset waiting. After 30 seconds without
+  progress, pause new edits and opens for that holder. Even an earlier visit's
+  stock page counts as progress. Keep outstanding replies in order until they
+  arrive or the stream ends. A silent peer can leave that holder read-only.
+  Never replay a transfer or infer a refund from silence. Stock alone cannot
+  identify who moved an item when the answer was lost.
 - **A take or a put** is a request the host validates (the form is an item, the count is there, the
   guest is within reach) and applies to its one copy, answering the asker with what it applied
   (`Loot::Result`) and every other guest looking at the same container with the change (`Loot::Delta`),
@@ -372,9 +385,23 @@ ends. Issue #7762 (superseding #6567).
   `Loot::Request`; any excess of a legitimate larger stack is returned to the guest's pockets via
   `Loot::Result` (`Fix::Player`), so nothing is silently lost. What the host's own player or a script
   takes goes to the guests looking at it too.
+  [design] The host answers even a guarded open or transfer in order, including
+  a rate or item rejection and a request crossing switch-off. A close still ends
+  that guest's watch. Malformed bytes and guest-supplied answers are discarded.
+  A full host stream keeps the unsent replies and stops taking that peer's loot
+  frames until they drain. Changes between replies add up by holder and item.
+  Once changes cancel, drop that item and any empty holder from the queue.
+  Keep replies on their original stream. Switching off closes guest views
+  while still allowing a late result to correct the pack.
 - **Two players taking the last item**: the host decides in the order the requests reach it. The
   loser's take is applied for nothing and its own game gives the item back, so nothing is doubled or
   lost. A take for more than is there is applied for what is there.
+  [design] Before applying replies, the guest records local transfers by condition,
+  mods, owner and saved rounds. Undo matching groups, preferring unworn copies.
+  Reserve pending takes in the pack and deposits in their own holder until
+  answered. Undo only the part of a reverse transfer that would use those units.
+  The host still decides counts only. An item used or changed before the reply
+  may no longer match.
 - **Late joiners and reconnects.** A container's contents are never kept by a guest across a session:
   it asks again each time it opens one, so it always sees the host's copy. A guest whose stream starts
   again is forgotten by the host and opens again. Deleted items of the world come with the host's

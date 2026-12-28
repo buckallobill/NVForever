@@ -3285,7 +3285,9 @@ fn take_events(
                 }
                 coop.state_logged.remove(&id);
                 coop.checks.forget(id);
-                coop.repl.loot.stream_restarted(id);
+                if is_host {
+                    coop.repl.restart_loot(id);
+                }
                 coop.progress.checks.left(id);
                 if id == 0 {
                     coop.host = None;
@@ -3663,6 +3665,8 @@ fn take_events(
                     // A guest's game started again in its slot: its place waits (places.rs).
                     if is_host {
                         coop.progress.places.started_again(*id);
+                    } else {
+                        coop.repl.loot.reset_pending = true;
                     }
                 }
                 coop.repl.inbox.push(e)

@@ -40,7 +40,7 @@
 //! is bounded and a count is never 0. Items only the host sends (`Stock`,
 //! `Result`, `Delta`, `Refused`) are dropped from a guest (`crate::world`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::repl::{kind, Reader};
 
@@ -236,8 +236,21 @@ fn changes(told: &BTreeMap<u32, i32>, now: &BTreeMap<u32, i32>) -> Vec<Move> {
     v
 }
 
+/// [design] Bound each count before paging, in either direction.
+fn steps(changes: impl IntoIterator<Item = Move>) -> Vec<Move> {
+    let mut moves = Vec::new();
+    for (base, mut d) in changes {
+        while d != 0 {
+            let step = d.clamp(-COUNT_MAX, COUNT_MAX);
+            moves.push((base, step));
+            d -= step;
+        }
+    }
+    moves
+}
+
 fn stock(reference: u32, items: &BTreeMap<u32, i32>) -> Vec<Loot> {
-    let all: Vec<Move> = items.iter().map(|(&b, &n)| (b, n)).collect();
+    let all = steps(items.iter().map(|(&b, &n)| (b, n)));
     let mut chunks: Vec<&[Move]> = all.chunks(STOCK_MAX).collect();
     if chunks.is_empty() {
         chunks.push(&[]);
@@ -247,9 +260,66 @@ fn stock(reference: u32, items: &BTreeMap<u32, i32>) -> Vec<Loot> {
 }
 
 fn deltas(reference: u32, to: &BTreeSet<u8>, moves: Vec<Move>, out: &mut Vec<Out>) {
-    for chunk in moves.chunks(MOVES_MAX) {
+    for chunk in steps(moves).chunks(MOVES_MAX) {
         for &g in to {
             out.push((g, Loot::Delta { reference, moves: chunk.to_vec() }));
+        }
+    }
+}
+
+/// [design] Keep the unsent suffix of a host batch in order. While blocked,
+/// the receiver stops admitting more loot from this peer. Other players can
+/// still change a watched box, so fold their changes by holder and item.
+#[derive(Default)]
+pub(crate) struct Backlog {
+    replies: std::collections::VecDeque<Loot>,
+    changes: BTreeMap<u32, BTreeMap<u32, i32>>,
+}
+
+impl Backlog {
+    pub(crate) fn blocked(&self) -> bool {
+        !self.replies.is_empty() || !self.changes.is_empty()
+    }
+
+    fn flush_changes(&mut self) {
+        for (reference, changes) in std::mem::take(&mut self.changes) {
+            for chunk in steps(changes).chunks(MOVES_MAX) {
+                self.replies.push_back(Loot::Delta { reference, moves: chunk.to_vec() });
+            }
+        }
+    }
+
+    pub(crate) fn send(&mut self, stream: &mut crate::rel::Reliable, msg: Loot) {
+        if !self.blocked() && stream.push(pack_loot(&msg)) {
+            return;
+        }
+        if let Loot::Delta { reference, moves } = msg {
+            let changes = self.changes.entry(reference).or_default();
+            for (base, n) in moves {
+                let total = changes.entry(base).or_default();
+                *total += n;
+                if *total == 0 {
+                    changes.remove(&base);
+                }
+            }
+            if changes.is_empty() {
+                self.changes.remove(&reference);
+            }
+        } else {
+            self.flush_changes();
+            self.replies.push_back(msg);
+        }
+    }
+
+    pub(crate) fn retry(&mut self, stream: &mut crate::rel::Reliable) {
+        while self.blocked() && stream.pending() < crate::rel::MAX_UNACKED {
+            if self.replies.is_empty() {
+                self.flush_changes();
+            }
+            if let Some(msg) = self.replies.pop_front() {
+                let queued = stream.push(pack_loot(&msg));
+                debug_assert!(queued);
+            }
         }
     }
 }
@@ -389,9 +459,9 @@ impl Shared {
         let mut gone = Vec::new();
         for (&reference, w) in &mut self.watches {
             let Some(now) = h.items(reference) else {
-                for &g in &w.watchers {
-                    out.extend(stock(reference, &BTreeMap::new()).into_iter().map(|l| (g, l)));
-                }
+                // Only an open generates stock. A late sweep must not be
+                // mistaken for the answer to a subsequent visit.
+                deltas(reference, &w.watchers, changes(&w.told, &BTreeMap::new()), &mut out);
                 gone.push(reference);
                 continue;
             };
@@ -425,6 +495,20 @@ pub enum Fix {
     Player { base: u32, delta: i32 },
 }
 
+/// [design] Bound outstanding answers per holder, including across visits.
+/// Room for a burst and a Take All spanning several requests.
+pub const REPLIES_MAX: usize = 64;
+
+/// [design] Pause new asks on a stalled holder. Silence cannot establish
+/// that the next reply belongs to a new visit.
+const STALLED: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Only the expected reply finishes an open or request.
+enum Reply {
+    Open,
+    Result(Vec<Move>),
+}
+
 /// What a guest keeps of one container it looks at.
 #[derive(Default)]
 struct Seen {
@@ -437,6 +521,15 @@ struct Seen {
     pending: BTreeMap<u32, i32>,
     /// What this guest's copy held as of the last frame this side read or wrote it.
     copy: BTreeMap<u32, i32>,
+    /// [design] One reply per open and request, including requests whose net
+    /// count cancels out. Earlier visits own the first 'prior' replies.
+    due: VecDeque<Reply>,
+    waiting: Option<std::time::Instant>,
+    /// Retry an unsent open, or refresh after an unsent edit.
+    refresh: bool,
+    prior: usize,
+    // Whether the last answered open was refused, even across a reopen.
+    prior_refused: bool,
     /// The menu is closed: kept until every ask is answered.
     closed: bool,
     /// The host refused this open: keep the guest's local copy intact and read-only.
@@ -451,6 +544,43 @@ pub struct Guest {
 }
 
 impl Seen {
+    fn stalled(&self) -> bool {
+        self.waiting.is_some_and(|t| t.elapsed() >= STALLED)
+    }
+
+    fn read_only(&self) -> bool {
+        !self.closed && (self.refused || self.refresh)
+    }
+
+    fn undo_closed(&mut self, reference: u32, moves: &[(u32, i32, i32)]) -> Vec<Fix> {
+        let mut fixes = Vec::new();
+        let mut changes = BTreeMap::<u32, i32>::new();
+        for &(base, asked, applied) in moves {
+            let delta = asked - applied;
+            if delta == 0 {
+                continue;
+            }
+            fixes.push(Fix::Player { base, delta });
+            // A lost race on an accepted visit must not recreate the winner's item.
+            if delta > 0 || self.prior_refused {
+                *changes.entry(base).or_default() += delta;
+            }
+        }
+        for (base, delta) in changes {
+            let have = self.copy.get(&base).copied().unwrap_or(0);
+            let to = have.saturating_sub(delta).max(0);
+            if have != to {
+                fixes.push(Fix::Container { reference, base, to });
+                if to == 0 {
+                    self.copy.remove(&base);
+                } else {
+                    self.copy.insert(base, to);
+                }
+            }
+        }
+        fixes
+    }
+
     /// What the copy should hold of `base`: the host's word plus what this guest asked for
     /// since, never below 0.
     fn target(&self, base: u32) -> i32 {
@@ -492,9 +622,44 @@ impl Guest {
         self.seen.iter().filter(|(_, s)| !s.closed).map(|(&r, _)| r)
     }
 
-    /// The menu of `reference` opened here, its copy holding `copy`: the message to send.
-    pub fn open(&mut self, reference: u32, copy: BTreeMap<u32, i32>) -> Loot {
-        self.seen.insert(reference, Seen { copy, ..Seen::default() });
+    /// [design] Keep the local baseline even when the open cannot be sent.
+    /// A retry never has an answer due until the stream accepts it.
+    pub fn try_open(&mut self, reference: u32, copy: BTreeMap<u32, i32>, send: impl FnOnce(&[Loot]) -> bool) {
+        let old = self.seen.remove(&reference).unwrap_or_default();
+        let prior = old.due.len();
+        let sent = prior < REPLIES_MAX && !old.stalled() && send(&[Loot::Open { reference }]);
+        let mut due = old.due;
+        let mut waiting = old.waiting;
+        if sent {
+            due.push_back(Reply::Open);
+            waiting.get_or_insert_with(std::time::Instant::now);
+        }
+        self.seen.insert(reference, Seen {
+            copy, prior, due, waiting, refresh: !sent, prior_refused: old.prior_refused, ..Seen::default()
+        });
+    }
+
+    /// A quiet link may recover before the reliable stream restarts.
+    pub fn refresh_open(&mut self) {
+        for s in self.seen.values_mut().filter(|s| !s.closed) {
+            s.refresh = true;
+        }
+    }
+
+    pub fn needs_stock(&self, reference: u32) -> bool {
+        self.seen.get(&reference).is_none_or(|s| s.closed || s.refresh)
+    }
+
+    /// The row journal must advance only with an accepted result.
+    pub fn expects(&self, reference: u32, moves: &[(u32, i32, i32)]) -> bool {
+        matches!(self.seen.get(&reference).and_then(|s| s.due.front()),
+            Some(Reply::Result(asked)) if asked.iter().copied().eq(moves.iter().map(|&(b, n, _)| (b, n))))
+    }
+
+    #[cfg(test)]
+    fn open(&mut self, reference: u32, copy: BTreeMap<u32, i32>) -> Loot {
+        self.try_open(reference, copy, |_| true);
+        assert!(!self.needs_stock(reference));
         Loot::Open { reference }
     }
 
@@ -504,7 +669,7 @@ impl Guest {
         let s = self.seen.get_mut(&reference).filter(|s| !s.closed)?;
         s.closed = true;
         let refused = s.refused;
-        if s.pending.is_empty() {
+        if s.due.is_empty() {
             self.seen.remove(&reference);
         }
         (!refused).then_some(Loot::Close { reference })
@@ -519,16 +684,22 @@ impl Guest {
     /// look goes to the host as a request (its takes and puts), in requests of at most
     /// [`MOVES_MAX`] moves each. Moves larger than [`COUNT_MAX`] are split into wire-valid
     /// steps so large stacks are never dropped silently.
-    pub fn frame(&mut self, reference: u32, copy: &BTreeMap<u32, i32>) -> Vec<Loot> {
-        let Some(s) = self.seen.get_mut(&reference).filter(|s| !s.closed && !s.refused) else { return Vec::new() };
-        let mut moves = Vec::new();
-        for (base, mut d) in changes(&s.copy, copy) {
-            while d != 0 {
-                let step = d.clamp(-COUNT_MAX, COUNT_MAX);
-                moves.push((base, step));
-                d -= step;
-            }
+    pub fn try_frame(&mut self, reference: u32, copy: &BTreeMap<u32, i32>, send: impl FnOnce(&[Loot]) -> bool) -> Vec<Loot> {
+        let Some(s) = self.seen.get_mut(&reference).filter(|s| !s.closed && !s.refused && !s.refresh) else { return Vec::new() };
+        let moves = steps(changes(&s.copy, copy));
+        if moves.is_empty() {
+            return Vec::new();
         }
+        if s.stalled() || moves.len() > (REPLIES_MAX - s.due.len()) * MOVES_MAX {
+            s.refresh = true;
+            return Vec::new();
+        }
+        let batch: Vec<_> = moves.chunks(MOVES_MAX).map(|c| Loot::Request { reference, moves: c.to_vec() }).collect();
+        if !send(&batch) {
+            s.refresh = true;
+            return Vec::new();
+        }
+        s.waiting.get_or_insert_with(std::time::Instant::now);
         s.copy = copy.clone();
         for &(base, d) in &moves {
             let p = s.pending.entry(base).or_insert(0);
@@ -537,14 +708,25 @@ impl Guest {
                 s.pending.remove(&base);
             }
         }
-        moves.chunks(MOVES_MAX).map(|c| Loot::Request { reference, moves: c.to_vec() }).collect()
+        s.due.extend(moves.chunks(MOVES_MAX).map(|c| Reply::Result(c.to_vec())));
+        batch
     }
 
-    /// If `reference` is open in refused (read-only) mode and the local copy changed since
+    #[cfg(test)]
+    fn frame(&mut self, reference: u32, copy: &BTreeMap<u32, i32>) -> Vec<Loot> {
+        self.try_frame(reference, copy, |_| true)
+    }
+
+    /// A refused view or an unsent edit cannot authorize local transfers.
+    pub fn read_only(&self, reference: u32) -> bool {
+        self.seen.get(&reference).is_some_and(Seen::read_only)
+    }
+
+    /// If an edit was refused or never sent and the local copy changed since
     /// the last read, return the fixes that restore the local container and undo the player's
     /// move so the refused container stays intact and read-only.
     pub fn revert_refused(&mut self, reference: u32, copy: &BTreeMap<u32, i32>) -> Vec<Fix> {
-        let Some(s) = self.seen.get(&reference).filter(|s| !s.closed && s.refused) else { return Vec::new() };
+        let Some(s) = self.seen.get(&reference).filter(|s| s.read_only()) else { return Vec::new() };
         let moves = changes(&s.copy, copy);
         if moves.is_empty() {
             return Vec::new();
@@ -570,6 +752,52 @@ impl Guest {
 
     /// A message from the host: what the guest's copies must do.
     pub fn hear(&mut self, l: &Loot) -> Vec<Fix> {
+        let reference = match *l {
+            Loot::Stock { reference, .. } | Loot::Refused { reference } | Loot::Result { reference, .. } => Some(reference),
+            _ => None,
+        };
+        if let Some(reference) = reference {
+            if let Loot::Result { moves, .. } = l {
+                if !self.expects(reference, moves) {
+                    return Vec::new();
+                }
+            }
+            let Some(s) = self.seen.get_mut(&reference) else { return Vec::new() };
+            let prior = s.prior != 0;
+            let before = s.due.len();
+            match (s.due.front(), l) {
+                (Some(Reply::Open), Loot::Stock { last: false, .. }) if prior => {
+                    s.waiting = Some(std::time::Instant::now());
+                    return Vec::new();
+                }
+                (Some(Reply::Open), Loot::Stock { last: true, .. } | Loot::Refused { .. }) => {
+                    s.prior_refused = matches!(l, Loot::Refused { .. });
+                    s.due.pop_front();
+                }
+                (Some(Reply::Result(_)), Loot::Result { .. }) => {
+                    s.due.pop_front();
+                }
+                // An older host can send empty stock on a sweep. It must
+                // never consume a pending transfer.
+                (Some(Reply::Open), Loot::Stock { last: false, .. }) => {}
+                (_, Loot::Stock { last: true, items, .. }) if items.is_empty() && !prior && !s.refresh && s.host.is_some() => {}
+                _ => return Vec::new(),
+            }
+            if before != s.due.len() || matches!(l, Loot::Stock { last: false, .. }) {
+                s.waiting = (!s.due.is_empty()).then(std::time::Instant::now);
+            }
+            if prior || s.closed {
+                s.prior = s.prior.saturating_sub(1);
+                let fixes = match l {
+                    Loot::Result { moves, .. } => s.undo_closed(reference, moves),
+                    _ => Vec::new(),
+                };
+                if s.closed && s.due.is_empty() {
+                    self.seen.remove(&reference);
+                }
+                return fixes;
+            }
+        }
         match l {
             Loot::Open { .. } | Loot::Close { .. } | Loot::Request { .. } => Vec::new(),
             Loot::Stock { reference, last, items } => {
@@ -596,7 +824,7 @@ impl Guest {
                 s.settle(*reference)
             }
             Loot::Refused { reference } => {
-                let Some(s) = self.seen.get_mut(reference).filter(|s| !s.closed) else { return Vec::new() };
+                let Some(s) = self.seen.get_mut(reference) else { return Vec::new() };
                 s.refused = true;
                 s.building.clear();
                 // Keep the guest's intact pre-open local inventory (copy - pending) as the
@@ -619,11 +847,10 @@ impl Guest {
                 for &(base, asked, applied) in moves {
                     // The guest's pending ask is answered: what the host did is the host's
                     // word now; what it did not is given back from the guest's pockets.
-                    if let Some(p) = s.pending.get_mut(&base) {
-                        *p -= asked;
-                        if *p == 0 {
-                            s.pending.remove(&base);
-                        }
+                    let p = s.pending.entry(base).or_default();
+                    *p -= asked;
+                    if *p == 0 {
+                        s.pending.remove(&base);
                     }
                     if let Some(h) = s.host.as_mut() {
                         let n = h.entry(base).or_insert(0);
@@ -636,13 +863,7 @@ impl Guest {
                         fixes.push(Fix::Player { base, delta: asked - applied });
                     }
                 }
-                if s.closed {
-                    if s.pending.is_empty() {
-                        self.seen.remove(reference);
-                    }
-                } else {
-                    fixes.extend(s.settle(*reference));
-                }
+                fixes.extend(s.settle(*reference));
                 fixes
             }
         }
@@ -898,8 +1119,10 @@ mod tests {
         assert_eq!(result_of(&out, 1), vec![(CAPS, -5, -1)]);
         assert_eq!(w.count(SAFE, CAPS), 0);
         // A container that is gone from the host's world: the guests see it empty, once.
+        w.0.insert(SAFE, BTreeMap::from([(CAPS, 2)]));
+        assert_eq!(deltas_to(&s.sweep(&mut w), 1), [(CAPS, 2)]);
         w.0.remove(&SAFE);
-        assert_eq!(s.sweep(&mut w), vec![(1, Loot::Stock { reference: SAFE, last: true, items: vec![] })]);
+        assert_eq!(s.sweep(&mut w), vec![(1, Loot::Delta { reference: SAFE, moves: vec![(CAPS, -2)] })]);
         assert_eq!(s.watched().count(), 0);
         assert!(s.sweep(&mut w).is_empty());
     }
@@ -1184,6 +1407,274 @@ mod tests {
     }
 
     #[test]
+    fn full_visit_undoes_only_unsent_edits_and_reopens_after_progress() {
+        let mut g = Guest::default();
+        g.open(SAFE, BTreeMap::new());
+        g.hear(&Loot::Stock { reference: SAFE, last: true, items: vec![] });
+        for n in 1..=REPLIES_MAX as i32 {
+            assert_eq!(g.frame(SAFE, &BTreeMap::from([(CAPS, n)])).len(), 1);
+        }
+        let extra = BTreeMap::from([(CAPS, REPLIES_MAX as i32 + 1)]);
+        assert!(g.try_frame(SAFE, &extra, |_| panic!("over the bound")).is_empty());
+        assert_eq!(g.revert_refused(SAFE, &extra), [
+            Fix::Player { base: CAPS, delta: 1 },
+            Fix::Container { reference: SAFE, base: CAPS, to: REPLIES_MAX as i32 },
+        ]);
+        let copy = BTreeMap::from([(CAPS, REPLIES_MAX as i32)]);
+        g.try_open(SAFE, copy.clone(), |_| panic!("no room for another open"));
+        assert!(g.needs_stock(SAFE));
+        assert_eq!(g.seen[&SAFE].due.len(), REPLIES_MAX);
+        for _ in 0..REPLIES_MAX {
+            assert!(g.hear(&Loot::Result { reference: SAFE, moves: vec![(CAPS, 1, 1)] }).is_empty());
+        }
+        g.open(SAFE, copy);
+        assert_eq!(g.hear(&Loot::Stock { reference: SAFE, last: true, items: vec![] }),
+            [Fix::Container { reference: SAFE, base: CAPS, to: 0 }]);
+    }
+
+    #[test]
+    fn a_stalled_result_cannot_swallow_a_new_edit() {
+        let mut g = Guest::default();
+        g.open(SAFE, BTreeMap::new());
+        g.hear(&Loot::Stock { reference: SAFE, last: true, items: vec![] });
+        g.frame(SAFE, &BTreeMap::from([(CAPS, 1)]));
+        g.seen.get_mut(&SAFE).unwrap().waiting = Some(std::time::Instant::now() - STALLED);
+        let copy = BTreeMap::from([(CAPS, 2)]);
+        assert!(g.try_frame(SAFE, &copy, |_| panic!("stalled")).is_empty());
+        assert_eq!(g.revert_refused(SAFE, &copy), [
+            Fix::Player { base: CAPS, delta: 1 },
+            Fix::Container { reference: SAFE, base: CAPS, to: 1 },
+        ]);
+        g.try_open(SAFE, BTreeMap::from([(CAPS, 1)]), |_| panic!("no progress yet"));
+        assert_eq!(g.hear(&Loot::Result { reference: SAFE, moves: vec![(CAPS, 1, 0)] }), [
+            Fix::Player { base: CAPS, delta: 1 },
+            Fix::Container { reference: SAFE, base: CAPS, to: 0 },
+        ]);
+        assert!(g.needs_stock(SAFE));
+    }
+
+    #[test]
+    fn a_full_holder_waits_for_progress_without_blocking_a_neighbour() {
+        let mut g = Guest::default();
+        for _ in 0..REPLIES_MAX {
+            g.open(SAFE, BTreeMap::new());
+            g.close(SAFE);
+        }
+        g.try_open(SAFE, BTreeMap::new(), |_| panic!("bounded even across visits"));
+        g.open(SAFE + 1, BTreeMap::new());
+        g.hear(&Loot::Stock { reference: SAFE + 1, last: true, items: vec![] });
+        assert!(g.knows(SAFE + 1));
+        g.hear(&Loot::Refused { reference: SAFE });
+        g.open(SAFE, BTreeMap::new());
+        for _ in 1..REPLIES_MAX {
+            assert!(g.hear(&Loot::Refused { reference: SAFE }).is_empty());
+        }
+        assert_eq!(g.hear(&Loot::Stock { reference: SAFE, last: true, items: vec![(CAPS, 3)] }),
+            [Fix::Container { reference: SAFE, base: CAPS, to: 3 }]);
+        assert_eq!(g.frame(SAFE, &BTreeMap::new()).len(), 1);
+    }
+
+    #[test]
+    fn late_stock_cannot_answer_a_reopened_holders_identical_transfer() {
+        for n in [-1, 1] {
+            let mut world = World::with(SAFE, &[(CAPS, 2)]);
+            let mut shared = Shared::default();
+            let mut g = Guest::default();
+            g.open(SAFE, world.0[&SAFE].clone());
+            let mut replies = shared.open(&mut world, 1, SAFE);
+            let edited = BTreeMap::from([(CAPS, 2 + n)]);
+            let first = g.frame(SAFE, &edited);
+            let Loot::Request { moves, .. } = &first[0] else { panic!() };
+            replies.extend(shared.request(&mut world, 1, SAFE, moves, items));
+            g.close(SAFE);
+            shared.close(1, SAFE);
+            g.seen.get_mut(&SAFE).unwrap().waiting = Some(std::time::Instant::now() - STALLED);
+            g.try_open(SAFE, edited.clone(), |_| panic!("still waiting for the old open"));
+            assert!(g.read_only(SAFE));
+            // The old stock unblocks a new visit. Its transfer result is still due.
+            assert!(g.hear(&replies[0].1).is_empty());
+            g.open(SAFE, edited);
+            assert_eq!(g.frame(SAFE, &BTreeMap::from([(CAPS, 2 + 2 * n)])), first);
+            assert!(g.hear(&replies[1].1).is_empty());
+            g.hear(&shared.refuse_open(1, SAFE)[0].1);
+            let fixes = g.hear(&shared.request(&mut world, 1, SAFE, moves, items)[0].1);
+            assert!(fixes.contains(&Fix::Player { base: CAPS, delta: n }));
+            assert_eq!(g.seen[&SAFE].copy, world.0[&SAFE]);
+            assert!(g.seen[&SAFE].due.is_empty());
+        }
+    }
+
+    #[test]
+    fn earlier_pages_allow_progress_without_completing_either_open() {
+        let mut g = Guest::default();
+        g.open(SAFE, BTreeMap::new());
+        g.close(SAFE);
+        g.open(SAFE, BTreeMap::new());
+        g.seen.get_mut(&SAFE).unwrap().waiting = Some(std::time::Instant::now() - STALLED);
+        g.hear(&Loot::Stock { reference: SAFE, last: false, items: vec![(CAPS, 3)] });
+        assert_eq!(g.seen[&SAFE].prior, 1);
+        assert_eq!(g.seen[&SAFE].due.len(), 2);
+        assert_eq!(g.frame(SAFE, &BTreeMap::from([(CAPS, 1)])).len(), 1);
+        g.hear(&Loot::Stock { reference: SAFE, last: true, items: vec![] });
+        assert!(g.hear(&Loot::Stock { reference: SAFE, last: true, items: vec![] }).is_empty());
+    }
+
+    #[test]
+    fn a_lost_link_reopens_without_replaying_a_transfer() {
+        let mut g = Guest::default();
+        g.open(SAFE, BTreeMap::from([(CAPS, 2)]));
+        g.hear(&Loot::Stock { reference: SAFE, last: true, items: vec![(CAPS, 2)] });
+        g.frame(SAFE, &BTreeMap::new());
+        g.refresh_open();
+        assert!(g.needs_stock(SAFE));
+        g.try_open(SAFE, BTreeMap::new(), |_| false);
+        assert_eq!(g.seen[&SAFE].due.len(), 1);
+        let mut sent = Vec::new();
+        g.try_open(SAFE, BTreeMap::new(), |batch| {
+            sent.extend_from_slice(batch);
+            true
+        });
+        assert_eq!(sent, [Loot::Open { reference: SAFE }]);
+        assert!(g.hear(&Loot::Result { reference: SAFE, moves: vec![(CAPS, -2, -2)] }).is_empty());
+        assert!(g.hear(&Loot::Stock { reference: SAFE, last: true, items: vec![] }).is_empty());
+        assert!(g.seen[&SAFE].due.is_empty());
+    }
+
+    #[test]
+    fn unsent_open_and_split_take_all_leave_no_reply_debt() {
+        let mut g = Guest::default();
+        let copy: BTreeMap<_, _> = (1..=MOVES_MAX as u32 + 1).map(|b| (b, 1)).collect();
+        g.try_open(SAFE, copy.clone(), |_| false);
+        assert!(g.needs_stock(SAFE) && g.seen[&SAFE].due.is_empty());
+        g.open(SAFE, copy.clone());
+        g.hear(&Loot::Stock { reference: SAFE, last: true, items: copy.into_iter().collect() });
+        assert!(g.try_frame(SAFE, &BTreeMap::new(), |batch| {
+            assert_eq!(batch.len(), 2);
+            false
+        }).is_empty());
+        assert!(g.seen[&SAFE].due.is_empty() && g.seen[&SAFE].pending.is_empty());
+        assert_eq!(g.revert_refused(SAFE, &BTreeMap::new()).len(), (MOVES_MAX + 1) * 2);
+        assert!(g.needs_stock(SAFE));
+    }
+
+    #[test]
+    fn an_old_refusal_cannot_silence_a_reopen() {
+        for moved in [false, true] {
+            let mut g = Guest::default();
+            g.open(SAFE, BTreeMap::from([(PISTOL, 1)]));
+            if moved {
+                assert_eq!(g.frame(SAFE, &BTreeMap::new()).len(), 1);
+            }
+            assert!(g.close(SAFE).is_some());
+            g.open(SAFE, BTreeMap::new());
+            assert!(g.hear(&Loot::Refused { reference: SAFE }).is_empty());
+            if moved {
+                assert_eq!(g.hear(&Loot::Result { reference: SAFE, moves: vec![(PISTOL, -1, 0)] }),
+                    [Fix::Player { base: PISTOL, delta: -1 }, Fix::Container { reference: SAFE, base: PISTOL, to: 1 }]);
+            }
+            assert_eq!(g.hear(&Loot::Stock { reference: SAFE, last: true, items: vec![(CAPS, 2)] }),
+                if moved { vec![Fix::Container { reference: SAFE, base: CAPS, to: 2 }, Fix::Container { reference: SAFE, base: PISTOL, to: 0 }] } else { vec![Fix::Container { reference: SAFE, base: CAPS, to: 2 }] });
+            assert_eq!(g.frame(SAFE, &BTreeMap::new()),
+                [Loot::Request { reference: SAFE, moves: vec![(CAPS, -2)] }]);
+            assert_eq!(g.close(SAFE), Some(Loot::Close { reference: SAFE }));
+        }
+    }
+
+    #[test]
+    fn a_refused_early_store_undoes_both_sides_after_close() {
+        let mut g = Guest::default();
+        g.open(SAFE, BTreeMap::new());
+        assert_eq!(g.frame(SAFE, &BTreeMap::from([(PISTOL, 1)])).len(), 1);
+        assert!(g.close(SAFE).is_some());
+        g.hear(&Loot::Refused { reference: SAFE });
+        assert_eq!(g.hear(&Loot::Result { reference: SAFE, moves: vec![(PISTOL, 1, 0)] }),
+            [Fix::Player { base: PISTOL, delta: 1 }, Fix::Container { reference: SAFE, base: PISTOL, to: 0 }]);
+        assert!(!g.knows(SAFE));
+    }
+
+    #[test]
+    fn split_take_all_waits_for_both_results_and_clear_forgets_the_visit() {
+        let mut g = Guest::default();
+        let copy: BTreeMap<_, _> = (1..=MOVES_MAX as u32 + 1).map(|b| (b, 1)).collect();
+        g.open(SAFE, copy.clone());
+        let requests = g.frame(SAFE, &BTreeMap::new());
+        assert_eq!(requests.len(), 2);
+        g.close(SAFE);
+        g.hear(&Loot::Refused { reference: SAFE });
+        for (i, request) in requests.iter().enumerate() {
+            let Loot::Request { moves, .. } = request else { panic!("a request") };
+            let answer = Shared::default().refuse(1, SAFE, moves);
+            assert_eq!(g.hear(&answer[0].1).len(), 2 * moves.len());
+            assert_eq!(g.knows(SAFE), i == 0);
+        }
+        g.open(SAFE, copy);
+        g.frame(SAFE, &BTreeMap::new());
+        g.clear();
+        assert!(!g.knows(SAFE));
+        g.open(SAFE, BTreeMap::new());
+        g.hear(&Loot::Refused { reference: SAFE });
+        assert_eq!(g.close(SAFE), None);
+    }
+
+    #[test]
+    fn a_closed_accepted_visit_removes_only_the_refused_part_of_a_put() {
+        let mut g = Guest::default();
+        g.open(SAFE, BTreeMap::new());
+        g.hear(&Loot::Stock { reference: SAFE, last: true, items: vec![] });
+        g.frame(SAFE, &BTreeMap::from([(CAPS, 10)]));
+        g.close(SAFE);
+        assert_eq!(g.hear(&Loot::Result { reference: SAFE, moves: vec![(CAPS, 10, 3)] }),
+            [Fix::Player { base: CAPS, delta: 7 }, Fix::Container { reference: SAFE, base: CAPS, to: 3 }]);
+        assert!(!g.knows(SAFE));
+    }
+
+    #[test]
+    fn opposite_requests_still_have_two_answers() {
+        let mut g = Guest::default();
+        g.open(SAFE, BTreeMap::new());
+        g.hear(&Loot::Stock { reference: SAFE, last: true, items: vec![] });
+        g.frame(SAFE, &BTreeMap::from([(CAPS, 1)]));
+        g.frame(SAFE, &BTreeMap::new());
+        g.close(SAFE);
+        g.hear(&Loot::Result { reference: SAFE, moves: vec![(CAPS, 1, 1)] });
+        assert!(g.knows(SAFE));
+        assert_eq!(g.hear(&Loot::Result { reference: SAFE, moves: vec![(CAPS, -1, 0)] }),
+            [Fix::Player { base: CAPS, delta: -1 }]);
+        assert!(!g.knows(SAFE));
+    }
+
+    #[test]
+    fn a_sweep_does_not_answer_a_request() {
+        let mut g = Guest::default();
+        g.open(SAFE, BTreeMap::new());
+        let empty = Loot::Stock { reference: SAFE, last: true, items: vec![] };
+        g.hear(&empty);
+        g.frame(SAFE, &BTreeMap::from([(CAPS, 1)]));
+        g.hear(&empty);
+        g.close(SAFE);
+        assert!(g.knows(SAFE));
+        g.hear(&Loot::Result { reference: SAFE, moves: vec![(CAPS, 1, 1)] });
+        assert!(!g.knows(SAFE));
+    }
+
+    #[test]
+    fn a_second_refusal_does_not_leave_the_first_deposit_in_the_box() {
+        let mut g = Guest::default();
+        let copy = BTreeMap::from([(CAPS, 1)]);
+        g.open(SAFE, BTreeMap::new());
+        g.frame(SAFE, &copy);
+        g.close(SAFE);
+        g.open(SAFE, copy);
+        g.hear(&Loot::Refused { reference: SAFE });
+        assert_eq!(g.hear(&Loot::Result { reference: SAFE, moves: vec![(CAPS, 1, 0)] }),
+            [Fix::Player { base: CAPS, delta: 1 }, Fix::Container { reference: SAFE, base: CAPS, to: 0 }]);
+        g.hear(&Loot::Refused { reference: SAFE });
+        assert!(g.revert_refused(SAFE, &BTreeMap::new()).is_empty());
+        assert_eq!(g.close(SAFE), None);
+        assert!(!g.knows(SAFE));
+    }
+
+    #[test]
     fn a_take_before_refused_open_arrives_reverts_to_the_intact_local_copy() {
         let mut host = World::with(SAFE, &[(CAPS, 10)]);
         let mut s = Shared::default();
@@ -1206,6 +1697,79 @@ mod tests {
         assert_eq!(k.container, BTreeMap::from([(CAPS, 50)]), "container restored to intact local copy");
         assert!(k.player.is_empty(), "taken caps returned from pockets");
         assert_eq!(host.count(SAFE, CAPS), 10, "host untouched");
+    }
+
+    #[test]
+    fn cancelled_sweeps_release_a_full_stream() {
+        let mut world = World::with(SAFE, &[]);
+        let mut shared = Shared::default();
+        shared.open(&mut world, 1, SAFE);
+        let mut stream = crate::rel::Reliable::new();
+        for _ in 0..crate::rel::MAX_UNACKED {
+            assert!(stream.push(vec![1]));
+        }
+        let mut backlog = Backlog::default();
+        for base in 1..=128 {
+            world.put(SAFE, base, 1);
+            for (_, msg) in shared.sweep(&mut world) {
+                backlog.send(&mut stream, msg);
+            }
+            assert!(backlog.blocked());
+            world.take(SAFE, base, 1);
+            for (_, msg) in shared.sweep(&mut world) {
+                backlog.send(&mut stream, msg);
+            }
+            assert!(!backlog.blocked());
+        }
+    }
+
+    #[test]
+    fn full_stream_retries_stock_changes_and_results_in_order() {
+        use crate::rel::{Reliable, MAX_UNACKED};
+        let mut stream = Reliable::new();
+        for _ in 0..MAX_UNACKED {
+            assert!(stream.push(vec![1]));
+        }
+        let mut backlog = Backlog::default();
+        let open = Loot::Stock { reference: SAFE, last: true, items: vec![] };
+        let answer = Loot::Result { reference: SAFE, moves: vec![(CAPS, 1, 0)] };
+        backlog.send(&mut stream, open.clone());
+        for _ in 0..100 {
+            backlog.send(&mut stream, Loot::Delta { reference: SAFE, moves: vec![(CAPS, 1)] });
+        }
+        assert_eq!(backlog.changes[&SAFE].len(), 1);
+        backlog.send(&mut stream, answer.clone());
+        backlog.retry(&mut stream);
+        assert!(backlog.blocked());
+        stream.acked(MAX_UNACKED as u32);
+        backlog.retry(&mut stream);
+        assert!(!backlog.blocked());
+        let got: Vec<_> = stream.frames(std::time::Instant::now(), 3).into_iter()
+            .flat_map(|f| f.items).map(|item| unpack_loot(&item).unwrap()).collect();
+        assert_eq!(got, [open, Loot::Delta { reference: SAFE, moves: vec![(CAPS, 100)] }, answer]);
+    }
+
+    #[test]
+    fn large_counts_survive_stock_and_both_delta_directions() {
+        let mut host = World::with(SAFE, &[(CAPS, 70_000), (PISTOL, 1)]);
+        let mut shared = Shared::default();
+        let mut guest = Guest::default();
+        guest.open(SAFE, BTreeMap::new());
+        let mut pockets = Pockets::default();
+        let mut deliver = |out: Vec<Out>| {
+            for (_, msg) in out {
+                let heard = unpack_loot(&pack_loot(&msg)).expect("a whole page must decode");
+                pockets.apply(&guest.hear(&heard));
+                guest.wrote(SAFE, &pockets.container);
+            }
+            pockets.container.clone()
+        };
+        let full = BTreeMap::from([(CAPS, 70_000), (PISTOL, 1)]);
+        assert_eq!(deliver(shared.open(&mut host, 1, SAFE)), full);
+        host.0.insert(SAFE, BTreeMap::new());
+        assert!(deliver(shared.sweep(&mut host)).is_empty());
+        host.0.insert(SAFE, full.clone());
+        assert_eq!(deliver(shared.sweep(&mut host)), full);
     }
 
     #[test]

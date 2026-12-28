@@ -186,6 +186,38 @@ impl Repl {
         self.parties.give_back(container.0)
     }
 
+    // [design] Loot runs after replication. Drop messages already buffered
+    // from the old stream before they can reopen a forgotten watch.
+    pub(super) fn restart_loot(&mut self, id: u8) {
+        self.inbox.retain(|e| !matches!(e, Event::Reliable { id: from, item }
+            if *from == id && item.first() == Some(&repl::kind::LOOT)));
+        self.loot_in.retain(|(from, _)| *from != id);
+        self.loot.stream_restarted(id);
+    }
+
+    // The solo snapshot can delay decoding until after the link has gone.
+    // Only replies before the first host reset belong to the current journal.
+    fn finish_loot(&mut self, sim: &mut nvf_play::sim::SimState) {
+        let mut answers = std::mem::take(&mut self.loot_in);
+        let mut current = true;
+        self.inbox.retain(|event| {
+            match event {
+                Event::RelReset { id: 0 } => current = false,
+                Event::Reliable { id, item } if item.first() == Some(&repl::kind::LOOT) => {
+                    if current && *id == 0 {
+                        if let Some(msg) = nvf_coop::loot::unpack_loot(item) {
+                            answers.push((0, msg));
+                        }
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+            true
+        });
+        super::loot::finish_stream(&mut self.loot, sim, answers);
+    }
+
     /// A guest's digest goes on its next frame (the syncing screen's ask follows it on
     /// the same stream, so what its own save changed in its area is sent back first).
     pub(super) fn digest_now(&mut self) {
@@ -1050,6 +1082,7 @@ pub(super) fn replicate(
     let Some(link) = coop.link.as_ref() else {
         if let Some(s) = sim.as_deref_mut() {
             s.world.set_tracking(false);
+            coop.repl.finish_loot(s);
         }
         if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
             rt.game.coop_effects = None;
@@ -1518,7 +1551,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                 r.strips_told.remove(&id);
                 r.hit_companions_sent = None;
                 r.games_sent = None;
-                r.loot.stream_restarted(id);
+                r.restart_loot(id);
                 r.lobby_sent = None;
                 r.standing_sent = None;
                 if !r.anims_for.contains(&id) {
@@ -1951,7 +1984,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                     }
                 }
                 r.perks_sent = None;
-                r.loot.host_restarted();
+                super::loot::finish_stream(&mut r.loot, sim, std::mem::take(&mut r.loot_in));
                 // A host started again counts its clock from zero: the lag is measured over
                 // the new run's lowest (124204 ms read after a load's handoff, 2-6 ms
                 // before, otherwise [observed: buckallobill, in game, FNV 1.4.0.525]). Only the perf line reads it.
@@ -3599,6 +3632,20 @@ fn set_vitals(g: &mut fnv_game::Game, actor: FormId, (health, full, dt, dr, figh
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_loot_reset_discards_only_the_old_streams_buffered_messages() {
+        use nvf_coop::loot::Loot;
+        let mut r = Repl::default();
+        r.loot_in.push((1, Loot::Open { reference: 42 }));
+        r.loot_in.push((2, Loot::Open { reference: 43 }));
+        r.inbox.push(Event::Reliable { id: 1, item: nvf_coop::loot::pack_loot(&Loot::Open { reference: 42 }) });
+        r.restart_loot(1);
+        assert!(r.inbox.is_empty());
+        assert_eq!(r.loot_in, [(2, Loot::Open { reference: 43 })]);
+        r.restart_loot(2);
+        assert!(r.loot_in.is_empty());
+    }
 
     fn npc(reference: u32, flags: u8, attacks: u8) -> NpcState {
         NpcState { reference, feet: [0.0; 3], heading: 0.0, pitch: 0.0, flags, weapon: 0, attacks, blocks: 0, furniture: 0, base: 0, level: 0, all_levels: false, rolls: 0, hostile: false, space: 7 }
