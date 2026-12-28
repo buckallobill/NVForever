@@ -252,7 +252,7 @@ struct Phase2cState {
     runtime_forms: BTreeMap<u32, RuntimeFormRecord>,
     /// Active spawned world refs.
     spawned_refs: BTreeMap<u32, SpawnedRefRecord>,
-    /// Mapping from bridge-allocated ref IDs (`0xFF80_0000..`) to actual `World::place` ref IDs (`0xFF00_0001..`).
+    /// Mapping from bridge-allocated ref IDs ([`WORLD_REF_ALIAS_BASE`] and up) to actual `World::place` ref IDs.
     bridge_to_world: BTreeMap<u32, u32>,
     /// Reverse mapping from actual `World::place` ref IDs back to bridge-allocated ref IDs.
     world_to_bridge: BTreeMap<u32, u32>,
@@ -310,7 +310,12 @@ struct Phase2cState {
     visual_epoch: u64,
 }
 
-const WORLD_REF_ALIAS_BASE: u32 = 0xFF80_0000;
+/// The numbers a mod gets for its spawned references before the world has made them. Lookups
+/// take an alias and a live number alike, so no live one may be in this range: the world numbers
+/// what it creates from `0xFF00_0000`, a co-op guest's from `0xFF80_0000`, more than six million
+/// below. Script sounds start at the end (`0xFFF0_0000`). Never saved and never sent.
+const WORLD_REF_ALIAS_BASE: u32 = 0xFFE0_0000;
+const WORLD_REF_ALIAS_END: u32 = 0xFFF0_0000;
 
 impl Phase2cState {
     fn ensure_allocators(&mut self) {
@@ -336,7 +341,8 @@ impl Phase2cState {
 
     fn actor_key(&self, id: u32) -> Option<u32> {
         self.bridge_to_world.get(&id).copied().or_else(|| {
-            (id < WORLD_REF_ALIAS_BASE || self.spawned_refs.contains_key(&id)).then_some(id)
+            let alias = (WORLD_REF_ALIAS_BASE..WORLD_REF_ALIAS_END).contains(&id);
+            (!alias || self.spawned_refs.contains_key(&id)).then_some(id)
         })
     }
 
@@ -1110,7 +1116,7 @@ impl Phase2cBridge {
         (sets, clears)
     }
 
-    /// Translate a bridge-allocated ref ID (`0xFF80_0000..`) to its live `World::place` ref ID.
+    /// Translate a bridge-allocated ref ID ([`WORLD_REF_ALIAS_BASE`] and up) to its live `World::place` ref ID.
     pub fn resolve_world_ref(&self, ref_id: u32) -> u32 {
         self.state
             .lock()
@@ -1178,10 +1184,10 @@ impl Phase2cHost for Phase2cBridge {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.ensure_allocators();
         let id = st.next_ref_id;
-        st.next_ref_id = st
-            .next_ref_id
-            .checked_add(1)
-            .ok_or("Code Mods 0.2 world reference range exhausted")?;
+        if id >= WORLD_REF_ALIAS_END {
+            return Err("Code Mods 0.2 world reference range exhausted".into());
+        }
+        st.next_ref_id += 1;
         Ok(id)
     }
 
@@ -3778,6 +3784,63 @@ actors.equip(ref, 0x500, true)
             rt.restore_save(&mut sim, body_after_vanilla_edit.game).unwrap();
             assert_eq!(actor_value(&mut rt.game, npc, AGGRESSION).unwrap(), 2.0);
         });
+    }
+
+    /// A co-op guest's world numbers what it creates from 0xFF80_0000, where the aliases once
+    /// began too: the prompt of a mod's first person showed on its second one.
+    #[test]
+    fn a_guests_live_reference_is_never_another_ones_alias() {
+        use bevy::ecs::system::RunSystemOnce;
+        const GUEST_CREATED: u32 = 0xFF80_0000;
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Phase2cBridge::default();
+        let mut world = build_actor_play_world(dir.path(), &bridge);
+        let owner = test_owner("mod-a", 1);
+        let spawn = |world: &mut World, n: u64, text: &str| {
+            let alias = bridge.allocate_world_ref(SYNC_NPC_BASE).unwrap();
+            bridge.apply_actions(&[
+                Phase2cAction::Command(Phase2cCommand::SpawnWorldRef {
+                    owner: owner.clone(),
+                    token: HandleToken::new(n).unwrap(),
+                    ref_id: alias,
+                    spec: SpawnRefSpec {
+                        base: SYNC_NPC_BASE,
+                        cell: Some(SYNC_CELL),
+                        position: [0.0; 3],
+                        rotation: [0.0; 3],
+                        scale: 1.0,
+                    },
+                }),
+                Phase2cAction::Command(Phase2cCommand::RegisterActivatorPrompt {
+                    owner: owner.clone(),
+                    token: HandleToken::new(n + 10).unwrap(),
+                    target: ActivatorTarget::WorldRef(alias),
+                    prompt_text: text.into(),
+                    verb: "Talk".into(),
+                }),
+            ]);
+            world.run_system_once(sync_phase2c_world).unwrap();
+            (alias, bridge.resolve_world_ref(alias))
+        };
+        let (first, first_live) = spawn(&mut world, 1, "First");
+        // The player joins a host between the two.
+        world.resource_mut::<crate::sim::SimState>().world.number_created_from(GUEST_CREATED);
+        let (second, second_live) = spawn(&mut world, 2, "Second");
+        assert_eq!(second_live, GUEST_CREATED, "the number the first alias had");
+        for (alias, live, text) in [(first, first_live, "First"), (second, second_live, "Second")] {
+            assert_eq!(bridge.activator_prompt(live, None).unwrap().prompt_text, text);
+            assert_eq!(bridge.resolve_world_ref(live), live);
+            assert_eq!(bridge.resolve_bridge_ref(live), alias);
+            assert_eq!(bridge.spawn_target(live), SpawnTarget::Live(live));
+        }
+        let mut st = bridge.state.lock().unwrap();
+        assert_eq!(st.actor_key(second_live), Some(second_live));
+        assert_eq!(st.actor_key(second), Some(second_live));
+        assert_eq!(st.actor_key(GUEST_CREATED + 9), Some(GUEST_CREATED + 9), "what the guest made itself");
+        assert_eq!(st.actor_key(second + 1), None, "an alias nobody has");
+        st.next_ref_id = WORLD_REF_ALIAS_END;
+        drop(st);
+        assert!(bridge.allocate_world_ref(SYNC_NPC_BASE).is_err());
     }
 
     #[test]

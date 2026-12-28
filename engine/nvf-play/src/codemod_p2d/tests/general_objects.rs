@@ -229,7 +229,7 @@ fn persistent_mesh() {
 fn persistent_world_ref() {
     lifecycle(
         ObjectSpec::WorldRef {
-            alias: 0xff800001,
+            alias: 0xffe00001,
             spec: SpawnRefSpec {
                 base: 42,
                 cell: Some(44),
