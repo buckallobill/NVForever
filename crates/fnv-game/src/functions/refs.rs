@@ -172,7 +172,7 @@ fn move_offsets(a: &Args) -> [f64; 3] {
 
 /// Keep which script moved the player, for the engine's log ([`Game::player_moved_by`]).
 fn note_player_mover(g: &mut Game, ctx: &Ctx, r: FormId, function: &'static str) {
-    if r == FormId::PLAYER_REF {
+    if r == FormId::PLAYER_REF && g.party.menu.gate.as_ref().is_none_or(|run| ctx.self_ref != Some(run.door)) {
         g.player_moved_by = Some((ctx.unit.clone(), function));
     }
 }
@@ -182,7 +182,7 @@ fn note_player_mover(g: &mut Game, ctx: &Ctx, r: FormId, function: &'static str)
 pub fn move_to(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let marker = a.form(0)?;
-    move_ref(g, r, marker, move_offsets(a))?;
+    move_ref_from(g, r, marker, move_offsets(a), ctx.self_ref)?;
     note_player_mover(g, ctx, r, "MoveTo");
     none()
 }
@@ -202,7 +202,7 @@ pub fn move_to_marker_with_fade(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Val
     let offset = move_offsets(a);
     place(g, marker)?;
     if r == FormId::PLAYER_REF || !g.present(r) {
-        move_ref(g, r, marker, offset)?;
+        move_ref_from(g, r, marker, offset, ctx.self_ref)?;
         note_player_mover(g, ctx, r, "MoveToMarkerWithFade");
         return none();
     }
@@ -276,6 +276,12 @@ pub(crate) fn finish_fade_moves(g: &mut Game) {
 /// Move `r` to `marker`'s cell and position plus `offset` (MoveTo and
 /// MoveToMarkerWithFade).
 pub(crate) fn move_ref(g: &mut Game, r: FormId, marker: FormId, offset: [f64; 3]) -> Result<(), String> {
+    move_ref_from(g, r, marker, offset, None)
+}
+
+fn move_ref_from(
+    g: &mut Game, r: FormId, marker: FormId, offset: [f64; 3], source: Option<FormId>,
+) -> Result<(), String> {
     let (cell, mut pos, mut rot) = place(g, marker)?;
     // Where the player was, for whoever follows them (`Game::bring_teammates`).
     let from = (r == FormId::PLAYER_REF).then(|| g.world.peek(r).map(|p| (p.cell, p.pos))).flatten();
@@ -288,6 +294,13 @@ pub(crate) fn move_ref(g: &mut Game, r: FormId, marker: FormId, offset: [f64; 3]
         rot = [0.0, 0.0, rot[2]];
     }
     let cell = cell.map(|c| g.world.placed.exterior_cell_at(c, pos).unwrap_or(c));
+    // Do not move the host, summon nearby peers or pull the host's followers.
+    if r == FormId::PLAYER_REF {
+        if let Some(run) = g.party.menu.gate.as_mut().filter(|run| source == Some(run.door)) {
+            run.destination = cell.map(|cell| crate::coop_party_menu::GateMove { cell, pos, rot });
+            return Ok(());
+        }
+    }
     {
         let s = g.world.get(r).map_err(|e| e.to_string())?;
         s.cell = cell;

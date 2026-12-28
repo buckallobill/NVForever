@@ -27,7 +27,7 @@
 //!   the guest reads it and its OK goes back as button 0, which a script waiting on an OK box
 //!   reads (`crate::functions::misc` ShowMessage: a box without buttons answers 0).
 //!
-//! Nothing here runs for a game alone or with Party mode off: single player is unchanged.
+//! Mounted requests use their own link feature even when shared dialogue is off.
 
 use crate::coop_party::{Notice, Refusal, Request, PICK_REACH, TALK_REACH, WAIT};
 use crate::game::{event, ActMode, Game, MessageBox};
@@ -78,9 +78,35 @@ pub struct HostBox {
     pub state: MessageBox,
 }
 
+/// A move requested inside one guest's activation or its button handler.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GateMove {
+    pub cell: FormId,
+    pub pos: [f32; 3],
+    pub rot: [f32; 3],
+}
+
+#[derive(Debug)]
+pub(crate) struct GateRun {
+    pub door: FormId,
+    pub actor: Option<FormId>,
+    pub destination: Option<GateMove>,
+}
+
+/// A waiting button owns the door locals for its continuation. Never leave
+/// the host ticking (or saving) a half-answered branch of the guest's script.
+#[derive(Clone, Debug)]
+pub struct GateBox {
+    pub prompt: HostBox,
+    pub locals: Option<crate::game::Instance>,
+}
+
 /// Party mode's state for objects, in one game.
 #[derive(Debug, Default)]
 pub struct MenuState {
+    pub(crate) gate: Option<GateRun>,
+    /// A mounted request uses the same UI even without shared dialogue.
+    pub mounted: bool,
     /// The host: each guest's box waiting for its button.
     pub boxes: BTreeMap<u8, HostBox>,
     /// A guest: a request is out, since this [`PartyState::clock`] time; nothing more is
@@ -161,7 +187,7 @@ impl Game<'_> {
     /// opens here; its button goes back to the host ([`Game::party_menu_tick`]).
     pub fn party_menu_reply(&mut self, reply: MenuReply) {
         self.party.menu.waiting = None;
-        if !self.coop_guest || !self.party.remote {
+        if !self.coop_guest || !(self.party.remote || self.party.menu.mounted) {
             self.party_menu_reply_late(&reply);
             return;
         }
@@ -199,7 +225,7 @@ impl Game<'_> {
     /// in [`WAIT`] real seconds frees the next request and raises [`Notice::NoAnswer`]. Called
     /// each frame after [`PartyState::clock`] is updated.
     pub fn party_menu_tick(&mut self) {
-        if !self.coop_guest || !self.party.remote {
+        if !self.coop_guest || !(self.party.remote || self.party.menu.mounted) {
             self.party_menu_clear();
             return;
         }
@@ -303,6 +329,196 @@ impl Game<'_> {
         tracing::info!("party mode: guest {guest} picked button {index} of {} on {}: GameMode ran {ran}, next box {:?}", self.data.name(hb.state.message), self.data.name(hb.reference), left.as_ref().map(|b| b.message));
         let then = self.party_box_then(guest, hb.reference, left);
         MenuReply { then, items: changed }
+    }
+
+    /// Enumerate every possible direct crossing before invoking any script.
+    /// A variable marker/offset cannot be staged safely. A quest's program
+    /// never supplies permission for the door that starts it, and a script that
+    /// sends the player through another load door is left to somebody on foot:
+    /// that crossing would take the host out of the car.
+    pub fn mounted_routes(&mut self, door: FormId) -> Option<Vec<GateMove>> {
+        use fnv_script::{ir::{Arg, Stmt}, unit::RefSlot};
+        let tp = self.world.placed.get(door)?.teleport?;
+        let cell = self.world.placed.get(tp.door)?.cell?;
+        let link = GateMove {
+            cell: self.world.placed.exterior_cell_at(cell, tp.pos).unwrap_or(cell),
+            pos: tp.pos, rot: tp.rot,
+        };
+        if !self.door_has_activate_block(door) { return Some(vec![link]) }
+        let unit = self.data.enabled_script(self.ref_script(door)?)?;
+        // Only a button can resume this activation. A later standalone
+        // GameMode or a quest's MoveTo is not a direct crossing.
+        let buttons = self.party_menu_object(door);
+        let mut activate = false;
+        let mut moves = Vec::new();
+        let mut unknown = false;
+        let mut visit = |stmt: &Stmt| {
+            let Stmt::Call { call } = stmt else { return };
+            let subject = call.on.and_then(|i| unit.unit.slot(i));
+            match call.opcode {
+                0x100D if call.on.is_none() || matches!(subject, Some(RefSlot::Form(f)) if FormId(f) == door) => {
+                    activate = true;
+                }
+                0x100D => {
+                    let Some(RefSlot::Form(f)) = subject else { return };
+                    let leads_away = self.world.placed.get(FormId(f)).is_some_and(|p| p.teleport.is_some());
+                    let by_player = match call.args.first() {
+                        None => true,
+                        Some(Arg::Ref(i)) => matches!(unit.unit.slot(*i), Some(RefSlot::Form(a)) if FormId(a) == FormId::PLAYER_REF),
+                        Some(_) => false,
+                    };
+                    unknown |= leads_away && by_player;
+                }
+                0x109E | 0x124F => {
+                    let Some(RefSlot::Form(f)) = subject else {
+                        // Dynamic NPC movers are common at the Strip. Only a
+                        // literal player route grants permission here.
+                        return;
+                    };
+                    if FormId(f) != FormId::PLAYER_REF { return }
+                    let Some(Arg::Ref(i)) = call.args.first() else { unknown = true; return };
+                    let Some(RefSlot::Form(id)) = unit.unit.slot(*i) else { unknown = true; return };
+                    if FormId(id) == FormId::PLAYER_REF || call.args.len() > 4 { unknown = true; return }
+                    let mut offset = [0.; 3];
+                    for (v, arg) in offset.iter_mut().zip(call.args.iter().skip(1)) {
+                        *v = match arg {
+                            Arg::Int(n) => *n as f32,
+                            Arg::Float(n) => *n as f32,
+                            _ => { unknown = true; return }
+                        };
+                    }
+                    moves.push((FormId(id), offset));
+                }
+                _ => {}
+            }
+        };
+        unit.program.walk_event(event::ON_ACTIVATE, &mut visit);
+        if buttons {
+            unit.program.walk_event(event::GAME_MODE, &mut visit);
+        }
+        if unknown { return None }
+        let mut routes = Vec::new();
+        if activate { routes.push(link); }
+        for (marker, offset) in moves {
+            let m = self.world.get(marker).ok()?;
+            let (cell, mut pos, rot) = (m.cell?, m.pos, m.rot);
+            for (x, d) in pos.iter_mut().zip(offset) { *x += d; }
+            let cell = self.world.placed.exterior_cell_at(cell, pos).unwrap_or(cell);
+            let route = GateMove { cell, pos, rot };
+            if !routes.contains(&route) { routes.push(route); }
+        }
+        (!routes.is_empty()).then_some(routes)
+    }
+
+    /// The driver's seat and gate were checked by the play bridge. Never expose
+    /// this as a generic Activate request. A choice resumes only its own instance.
+    pub fn mounted_gate(
+        &mut self, guest: u8, actor: FormId, reference: FormId, feet: [f32; 3],
+        items: &BTreeMap<FormId, i32>, answer: Option<(GateBox, usize)>,
+    ) -> (MenuReply, Option<GateBox>, Option<GateMove>) {
+        let refused = || (MenuReply::refused(Refusal::NotAvailable), None, None);
+        if self.mounted_routes(reference).is_none() || self.loading || self.party.menu.gate.is_some()
+            || !self.present(reference) || self.activation_refused(reference)
+            || self.parent_activate_only(reference) || self.culled(reference)
+            || self.player_interaction_disabled(reference)
+        {
+            return refused();
+        }
+        let (pressed, resume_locals) = if let Some((pending, index)) = answer {
+            let hb = pending.prompt;
+            let Ok(button) = i32::try_from(index) else { return refused() };
+            if hb.reference != reference || index >= hb.state.buttons.max(1)
+                || !hb.state.waiting() || hb.state.can_press(button).is_err()
+            {
+                return refused();
+            }
+            (Some(MessageBox { pressed: Some(button), ..hb.state }), pending.locals)
+        } else {
+            (None, None)
+        };
+        let Some(cell) = self.world.placed.get(reference).and_then(|r| r.cell) else { return refused() };
+        let cell = self.world.placed.exterior_cell_at(cell, feet).unwrap_or(cell);
+        let player = FormId::PLAYER_REF;
+        let Ok(p) = self.world.get(player) else { return refused() };
+        // Keep the host's actual record out of the VM. Location reads see
+        // the guest at the source. Only placement commits a crossing.
+        let mut stand_in = p.clone();
+        stand_in.cell = Some(cell);
+        stand_in.pos = feet;
+        let host_record = std::mem::replace(p, stand_in);
+        // A driver choosing to pick despite a key never sends this request.
+        let ignores_keys = self.world.player_ignores_keys();
+        self.world.set_player_ignores_keys(false);
+        let resume = pressed.is_some();
+        let host_menu = self.menu.take();
+        let under = self.menu_under.take();
+        let host_boxes = std::mem::take(&mut self.boxes);
+        let host_queue = std::mem::take(&mut self.queued);
+        let host_answers = std::mem::take(&mut self.answered_boxes);
+        let auto_ok = std::mem::replace(&mut self.cfg.answer_ok_boxes, false);
+        let actions = self.action_refs.clone();
+        let key = crate::game::InstKey::Ref { reference };
+        let old = self.instances.get(&key).cloned();
+        if let Some(locals) = resume_locals {
+            self.instances.insert(key, locals);
+        }
+        let previous_mover = self.player_moved_by.take();
+        let talks = self.script_talks.len();
+        let host_extra = self.extra.get(&player).cloned();
+        let host_ui = (self.closing_menu.take(), self.activate_menu.take());
+        self.party.menu.gate = Some(GateRun { door: reference, actor: Some(actor), destination: None });
+        let mark = self.events.len();
+        let (ran, left, changed) = self.party_box_swap(guest, items, pressed, |g| {
+            // A lock refusal is still before the first script instruction.
+            if g.world.locked_against(player, reference) { return None }
+            g.action_refs.insert(reference, player);
+            Some(if resume {
+                g.ref_blocks(reference, event::GAME_MODE, None, Some(player))
+            } else {
+                g.activate(player, reference, ActMode::Hand).is_ok()
+            })
+        });
+        self.world.set_player_ignores_keys(ignores_keys);
+        self.action_refs = actions;
+        self.boxes = host_boxes;
+        self.queued = host_queue;
+        self.answered_boxes = host_answers;
+        self.cfg.answer_ok_boxes = auto_ok;
+        self.script_talks.truncate(talks);
+        self.player_moved_by = previous_mover;
+        if let Some(extra) = host_extra {
+            self.extra.insert(player, extra);
+        } else {
+            self.extra.remove(&player);
+        }
+        (self.closing_menu, self.activate_menu) = host_ui;
+        self.menu_under = under;
+        let dest = self.party.menu.gate.take().and_then(|run| run.destination);
+        self.menu = host_menu;
+        if let Ok(p) = self.world.get(player) {
+            *p = host_record;
+        }
+        let waiting = dest.is_none() && left.is_some();
+        let locals = if waiting || ran.is_none() {
+            let locals = self.instances.remove(&key);
+            if let Some(old) = old { self.instances.insert(key, old); }
+            locals
+        } else {
+            None
+        };
+        let Some(ran) = ran else { return refused() };
+        if !ran || self.events.iter().skip(mark).any(|e| matches!(e.kind,
+            EventKind::ScriptError { .. } | EventKind::CallFailed { .. })) {
+            tracing::warn!("mounted gate {reference} guest {guest}: script error, keeping effects and captured move");
+        }
+        let saved = self.party.menu.boxes.remove(&guest);
+        let then = self.party_box_then(guest, reference, left.filter(|_| dest.is_none()));
+        let next = self.party.menu.boxes.remove(&guest).map(|prompt| GateBox { prompt, locals });
+        if let Some(saved) = saved {
+            self.party.menu.boxes.insert(guest, saved);
+        }
+        tracing::info!("mounted gate {reference} guest {guest} resume={resume} ran={ran} result={then:?} move={dest:?}");
+        (MenuReply { then, items: changed }, next, dest)
     }
 
     /// Guest `guest` left: its box is forgotten.

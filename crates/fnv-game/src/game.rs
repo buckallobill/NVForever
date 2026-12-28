@@ -10609,7 +10609,8 @@ impl<'a> Game<'a> {
         if by_hand && actor == FormId::PLAYER_REF && self.request_guest_disarm(target) {
             return Ok(serde_json::json!({"result": "pending"}));
         }
-        let Some(done) = self.run_default_activation(actor, target, by_hand, true, false)? else {
+        let guest_gate = actor == FormId::PLAYER_REF && self.party.menu.gate.as_ref().is_some_and(|r| r.door == target);
+        let Some(done) = self.run_default_activation(actor, target, by_hand, !guest_gate, guest_gate)? else {
             return Ok(serde_json::json!({"result": "prevented"}));
         };
         serde_json::to_value(&done.activation).map_err(|e| e.to_string())
@@ -10714,7 +10715,14 @@ impl<'a> Game<'a> {
         if let (false, true, Outcome::Talk { actor: talker }) = (by_hand, actor == FormId::PLAYER_REF, &act.outcome) {
             self.script_talks.push(*talker);
         }
-        self.emit(EventKind::Activated { reference: target, by: actor, outcome: Some(v) });
+        // A deferred guest crossing must not also become a host ScriptEffect.
+        if let (Some(run), true, Outcome::Teleported { cell, pos, rot, .. }) =
+            (self.party.menu.gate.as_mut().filter(|r| r.door == target), actor == FormId::PLAYER_REF, &act.outcome)
+        {
+            run.destination = cell.map(|cell| crate::coop_party_menu::GateMove { cell, pos: *pos, rot: *rot });
+        } else {
+            self.emit(EventKind::Activated { reference: target, by: actor, outcome: Some(v) });
+        }
         let mut item_added_event = None;
         if matches!(act.outcome, Outcome::Activated) {
             self.radio_activated(target);

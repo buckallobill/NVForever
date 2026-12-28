@@ -1092,6 +1092,11 @@ impl<'a> World<'a> {
         self.player_ignores_keys = on;
     }
 
+    /// A temporary player stand-in must use its own key choice.
+    pub fn player_ignores_keys(&self) -> bool {
+        self.player_ignores_keys
+    }
+
     /// Whether encounter zones avoid freezing their level on first visit
     /// (`bNoLockEncounterZoneLevels`; not saved) [design: docs/design/tweaks.md].
     pub fn set_no_lock_encounter_zone_levels(&mut self, on: bool) {
