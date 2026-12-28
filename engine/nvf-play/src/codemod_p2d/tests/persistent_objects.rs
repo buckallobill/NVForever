@@ -1103,7 +1103,7 @@ fn a_guests_own_mesh_stays_out_while_its_mod_shows_the_hosts() {
 fn misc_item(id: FormId) -> BaseForm {
     use fnv_sim::forms::{Item, ItemKind};
     BaseForm {
-        id, sig: *b"MISC", edid: None, name: None, script: None, prompt: None, voice_filter: false,
+        id, sig: *b"MISC", edid: None, name: Some("Scrap Metal".into()), script: None, prompt: None, voice_filter: false,
         data: BaseData::Item(Item { kind: ItemKind::Misc, value: Some(1), money: None, auto_worth: None, weight: Some(0.5),
             slots: None, projectile: None, health: None, non_playable: false, cant_drop: false,
             armor_class: Default::default(), power_armor: false, armor_dr: None, armor_dt: None,
