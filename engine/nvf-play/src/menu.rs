@@ -1677,7 +1677,7 @@ fn publish_jip_menus(mut active: ResMut<ActiveMenu>, script: Option<ResMut<crate
     apply_jip_barter_overrides(&mut active, rt, &mut sim);
 }
 
-fn companion_pack(game: &fnv_game::Game<'_>, actor: FormId) -> bool {
+pub fn companion_pack(game: &fnv_game::Game<'_>, actor: FormId) -> bool {
     game.coop_view.inventory_actor == Some(actor) && !game.is_dead(actor)
 }
 
