@@ -1,5 +1,41 @@
 # Co-op NPC authority
 
+## A guest's companion pack
+
+[design] The guest opens a pack on the host's reply to the wheel. Only that
+guest handles the reply. The pack stays in the companion exchange until its
+last moves go out, even if the menu closes first. Shared loot still handles
+a body opened separately. An appearance update cannot supply missing items
+while the guest is counting moves.
+
+[design] Compare the two inventories the menu changed. Send only matching
+gains and losses, splitting large counts across messages. The exchange carries
+only an item and a count. Leave stacks with damage, modifications or other
+unit details with their owner. Wearing an item ends when it moves.
+
+[design] Keep a page the guest's reliable queue could not take. Retry it
+before sending another page or opening a pack. Never retry an accepted page
+on a timer. A dead actor no longer accepts pack requests.
+
+[design] Lists settle sent pages in order. Match a refusal to the first sent
+page containing every refused move. Skip earlier unanswered pages without
+undoing them, since replies arrive in order. An unknown leader error with
+zero info ends the front sent page and reverses it if no refusal came first
+(older hosts). No page number distinguishes identical moves or the same
+error on a wheel command.
+
+[design] Hold a reverse move until the earlier answer, letting other items
+through. If only reversals remain after close and no pack answer comes for
+ten seconds, undo the unsent changes and allow another open. A late refusal
+still applies until a new opening list replaces the session.
+
+[design] A new host stream or a departure cancels unsent moves. Before the
+guest's leave save, give rollback a frame and allow up to half a second for
+answers, leaving the save its own ten seconds. The existing messages cannot
+settle a sent move if its answer never arrives.
+
+## Residents
+
 [design] The host simulates residents around each player's position. Each guest's
 actor stream covers its interior or nearby exterior in its worldspace, including
 brief departure updates for actors previously in range. The host resends the
