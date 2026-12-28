@@ -1045,7 +1045,6 @@ impl Online {
                                 c.connected("relay");
                             }
                             *connected = true;
-                            r.relayed_once = true;
                             self.events.push(OnlineEvent::Note(format!("path to the host: through guest {helper} at {at} (relayed)")));
                             log::info!("{}", Connect { host: false, path: report::Path::PeerRelay, nat: self.nat, peer_nat, elapsed: self.go_at.map_or(std::time::Duration::ZERO, |t| now.saturating_duration_since(t)) });
                             self.events.push(OnlineEvent::HostVia(at));
@@ -1057,7 +1056,7 @@ impl Online {
                         *connected = false;
                         self.events.push(OnlineEvent::Note(format!("the relay through guest {helper} stopped working")));
                     }
-                    relay::Action::GiveUp(_) if no_stun => {
+                    relay::Action::GiveUp(_) if no_stun && !r.relayed_once => {
                         log::info!("{}", Connect { host: false, path: report::Path::None, nat: self.nat, peer_nat, elapsed: self.go_at.map_or(std::time::Duration::ZERO, |t| now.saturating_duration_since(t)) });
                         record_failure(&mut self.events, &mut self.last_failure, crate::join_error::JoinError::unreachable(UDP_BLOCKED, None));
                     }
@@ -1186,6 +1185,7 @@ impl Online {
                 if let Some(pl) = &mut self.relays.planner {
                     if let Some(h) = pl.current() {
                         pl.on_confirmed(h);
+                        self.relays.relayed_once = true;
                     }
                 }
             }
@@ -1648,6 +1648,42 @@ mod tests {
             }
         }
         assert!(ev.contains(&OnlineEvent::Failed(UDP_BLOCKED.into())), "{ev:?}");
+    }
+
+    #[test]
+    fn relay_loss_depends_on_host_confirmation_even_without_stun() {
+        let now = Instant::now();
+        let at = SocketAddr::from((Ipv6Addr::LOCALHOST, 41002));
+        for (confirmed, no_stun) in [(true, true), (false, false), (false, true)] {
+            let mut guest = guest_at(3, &SocketAddr::from((Ipv6Addr::LOCALHOST, 41003)).to_string(), false);
+            guest.no_stun = no_stun;
+            let mut planner = Planner::new(relay::Config::default());
+            planner.set_helpers(&helpers(&[2]), now);
+            planner.start(now);
+            assert_eq!(planner.poll(now), vec![relay::Action::Ask { helper: 2 }]);
+            planner.on_answer(2, Answer::Accept);
+            assert_eq!(planner.poll(now), vec![relay::Action::TryReach { helper: 2 }]);
+            planner.on_reach(2, Some(Duration::from_millis(10)));
+            guest.relays.reached.insert(2, at);
+            guest.relays.planner = Some(planner);
+            guest.poll_relays(now);
+            assert!(guest.take_events().contains(&OnlineEvent::HostVia(at)));
+            if confirmed {
+                guest.session_made(&[7; 32]);
+            }
+
+            guest.on_text(r#"{"type":"helpers","peers":[]}"#, now);
+            guest.poll_relays(now);
+            let events = guest.take_events();
+            if confirmed {
+                assert!(events.contains(&OnlineEvent::Dropped(RELAY_LOST.into())), "{events:?}");
+                assert!(guest.take_failure().is_none());
+            } else {
+                let why = if no_stun { UDP_BLOCKED } else { give_up_text(GiveUp::NoHelpers, false) };
+                assert!(events.contains(&OnlineEvent::Failed(why.into())), "{events:?}");
+                assert!(!events.iter().any(|e| matches!(e, OnlineEvent::Dropped(_))));
+            }
+        }
     }
 
     /// The peer relay's setup (docs/design/coop-networking.md §8), sans service and sockets:
