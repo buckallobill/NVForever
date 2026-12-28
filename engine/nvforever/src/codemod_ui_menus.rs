@@ -3832,7 +3832,7 @@ fn ui_menus_keyboard_gamepad_system(
                                     panel.dirty = true;
                                 }
                             }
-                            KeyCode::Enter => {
+                            KeyCode::Enter | KeyCode::NumpadEnter => {
                                 submitted = true;
                                 changed_text = Some(ti.text.clone());
                             }
@@ -5150,6 +5150,20 @@ mod tests {
         app.update();
         let evs = bridge.drain_pending_events();
         assert!(evs.iter().any(|e| e.widget_id == "profile" && e.text_value == "ABXY"));
+        for code in [KeyCode::NumpadEnter, KeyCode::Enter] {
+            app.world_mut().write_message(KeyboardInput {
+                key_code: code,
+                logical_key: bevy::input::keyboard::Key::Enter,
+                state: ButtonState::Pressed,
+                text: Some("\r".into()),
+                repeat: false,
+                window: Entity::PLACEHOLDER,
+            });
+            app.update();
+            let evs = bridge.drain_pending_events();
+            assert_eq!(evs.iter().filter(|e| e.widget_id == "profile"
+                && e.kind == UiMenuEventKind::TextSubmitted && e.text_value == "ABXY").count(), 1);
+        }
 
         // OwnerRetired cleans up everything and clears modal_open!
         bridge.apply_actions(&[Phase3fAction::Scope(ScopeEvent::OwnerRetired {
