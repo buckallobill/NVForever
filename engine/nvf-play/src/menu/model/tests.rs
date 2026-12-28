@@ -2001,6 +2001,20 @@ fn a_trunk_takes_nothing_that_could_not_be_taken_out() {
         m.apply(&mut w, Command::StoreAll);
         assert_eq!((count(&mut w, 0x14, BULLETS), count(&mut w, BOX_REF, BULLETS)), (10, held));
     }
+
+    // A mod's own box without rules is the same.
+    let base = FormId(fnv_codemod::phase2c::CODEMOD_RUNTIME_FORM_BASE);
+    f.forms.upsert_runtime_base(fnv_sim::forms::BaseForm {
+        id: base, sig: *b"CONT", edid: None, name: Some("Box".into()), script: None, prompt: None, voice_filter: false,
+        data: BaseData::Container(fnv_sim::forms::Container { respawns: false, entries: Vec::new() }),
+    });
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mod_box = w.place(base, None, [0.0; 3], [0.0; 3], 1).unwrap();
+    let mut m = MenuModel::open_container(&mut w, mod_box).unwrap();
+    select(&mut m, Side::Player, "Ammo");
+    m.apply(&mut w, Command::Stack);
+    m.apply(&mut w, Command::StoreAll);
+    assert_eq!((count(&mut w, 0x14, BULLETS), count(&mut w, mod_box.0, BULLETS)), (10, 0));
 }
 
 /// A vehicle's trunk takes no more stacks than a save keeps, but more of a stack it has.

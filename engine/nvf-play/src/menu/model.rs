@@ -2715,7 +2715,11 @@ impl MenuModel {
     /// How many of `want` units of `r` the container's rules let in, with the line for the
     /// rest.
     fn rules_fit(&self, world: &World<'_>, c: FormId, r: &Row, want: i32) -> (i32, Option<String>) {
-        if self.trunk_limit.is_some() || self.container_rules.is_some() {
+        let mod_box = world.peek(c).is_some_and(|s| {
+            fnv_codemod::phase2c::is_runtime_form_id(s.base.0)
+                && world.forms.get(s.base).is_some_and(|b| b.sig == *b"CONT")
+        });
+        if self.trunk_limit.is_some() || self.container_rules.is_some() || mod_box {
             // The container's side of the menu would not list it, so it could not come back
             // [design: our own words].
             if !shown(world.forms, r.item, false) {

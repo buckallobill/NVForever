@@ -598,6 +598,10 @@ impl HostStore<'_> {
             let Ok(inv) = self.sim.world.inventory_mut(fid) else { return Vec::new() };
             return withdraw(inv, a);
         };
+        // The trunk's list would not show it, so nobody could take it out.
+        if !crate::menu::model::shown(self.sim.forms, a.base, false) {
+            return Vec::new();
+        }
         let held: Vec<_> = trunks.waiting.values().filter(|w| w.net == id.net).map(|w| (w.base, w.count)).collect();
         let Some(limit) = self.sim.world.peek(fid).and_then(|r| self.bridge.trunk_limit(r.base.0)) else { return Vec::new() };
         let n = crate::codemod_p2d::trunk_fits(&self.sim.world, fid, limit, &held, a.base.0, e.mods, a.count);

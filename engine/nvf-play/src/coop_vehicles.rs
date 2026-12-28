@@ -1189,7 +1189,8 @@ impl TrunkStore for HostStore<'_> {
     }
 
     fn remove(&mut self, net: u64, base: u32, n: i32) -> i32 {
-        if n <= 0 {
+        // The host carries the quests, as in `commit_group`.
+        if n <= 0 || self.sim.world.is_quest_item(FormId(base)) {
             return 0;
         }
         let Some(fid) = self.trunk(net) else { return 0 };
@@ -1215,7 +1216,10 @@ impl TrunkStore for HostStore<'_> {
         let Some(fid) = self.trunk(net) else { return 0 };
         // Settlement adds this item directly. A list would roll different items.
         let id = FormId(base);
-        if self.sim.world.resolve_item(id).is_none() || self.sim.forms.leveled(id).is_some() {
+        if self.sim.world.resolve_item(id).is_none() || self.sim.forms.leveled(id).is_some()
+            || self.sim.world.is_quest_item(id)
+            || !crate::menu::model::shown(self.sim.forms, id, false)
+        {
             return 0;
         }
         let limit = self.sim.world.peek(fid).and_then(|r| self.bridge.trunk_limit(r.base.0));
