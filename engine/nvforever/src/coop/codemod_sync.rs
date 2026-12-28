@@ -39,18 +39,22 @@ impl CodemodSync {
 pub(super) fn pump(
     (time, real): (Res<Time>, Res<Time<Real>>),
     mut coop: ResMut<Coop>,
-    bridge: Option<Res<Phase3aBridge>>,
+    (bridge, empty, corner): (Option<Res<Phase3aBridge>>, Local<Phase3aBridge>, Option<ResMut<nvf_play::corner_messages::CornerMessages>>),
     rides: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
     mut script: Option<ResMut<nvf_play::script::ScriptState>>,
     mut sim: Option<ResMut<nvf_play::sim::SimState>>,
     mut reach: nvf_play::script::ScriptReach,
 ) {
-    let Some(bridge) = bridge else {
+    // Even with discovery disabled, compare the other side's list with an empty
+    // one. Keep this bridge local to the transport. It has no mods or permissions.
+    let loaded = bridge.is_some();
+    if !loaded && coop.link.is_none() && !coop.codemod.was_connected {
         coop.codemod.inbound_rel.clear();
         coop.codemod.inbound_unrel.clear();
         coop.codemod.rel_resets.clear();
         return;
-    };
+    }
+    let bridge = bridge.as_deref().unwrap_or(&empty);
 
     let inbound_rel = std::mem::take(&mut coop.codemod.inbound_rel);
     let inbound_unrel = std::mem::take(&mut coop.codemod.inbound_unrel);
@@ -122,10 +126,7 @@ pub(super) fn pump(
         coop.codemod.was_connected = true;
         coop.codemod.handshake_sent = false;
     }
-    if !coop.codemod.handshake_sent
-        && bridge.has_net_sync_mods()
-        && (is_host || coop.link.as_ref().and_then(nvf_coop::net::Link::id).is_some())
-    {
+    if !coop.codemod.handshake_sent {
         bridge.send_handshake(None);
         coop.codemod.handshake_sent = true;
     }
@@ -170,6 +171,9 @@ pub(super) fn pump(
             continue;
         };
         if let Some(wire) = coop.codemod.reassembler.push_item_at(sender, &item, now) {
+            if !loaded && !matches!(&wire, CodemodWireMsg::ManifestHandshake { .. }) {
+                continue;
+            }
             match wire {
                 CodemodWireMsg::Inventory(data) => {
                     if let Some(sim) = sim.as_deref_mut() {
@@ -185,13 +189,20 @@ pub(super) fn pump(
             }
         }
     }
-    for (sender, payload) in inbound_unrel {
+    for (sender, payload) in inbound_unrel.into_iter().filter(|_| loaded) {
         if let Some(wire) = CodemodWireMsg::decode_unreliable(&payload) {
             events_to_dispatch.extend(bridge.ingest_wire(sender, false, wire));
         }
     }
 
-    if let Some(sim) = sim.as_deref() {
+    if let Some(mut corner) = corner {
+        for text in bridge.take_mod_sync_warnings(corner.remaining_capacity()) {
+            info!("co-op: {text}");
+            corner.push(nvf_play::script_events::Note { text, seconds: Some(5.0), ..default() });
+        }
+    }
+
+    if let Some(sim) = sim.as_deref().filter(|_| loaded) {
         bridge.publish_inventory(sim);
     }
     // One long frame (a load) is not the host's silence.
@@ -261,6 +272,46 @@ fn dispatch_events(
 #[cfg(test)]
 mod stream_tests {
     use super::*;
+
+    #[test]
+    fn mixed_pair_split_host_without_mods_gets_a_corner_message() {
+        use nvf_play::corner_messages::CornerMessages;
+        use nvf_coop::codemod_net::ModManifestWire;
+
+        let mut coop = Coop::new("Host".into());
+        coop.host_local(None).unwrap();
+        let list = CodemodWireMsg::ManifestHandshake { mods: vec![ModManifestWire {
+            mod_id: "ride".into(), version: "1".into(), api: "0.4".into(), sha256: [7; 32],
+        }] };
+        for seq in [1, 2] {
+            for chunk in encode_reliable_chunks(seq, &list).unwrap() {
+                coop.codemod.reliable(1, chunk);
+            }
+        }
+        let mut app = App::new();
+        app.insert_resource(coop)
+            .init_resource::<Time>()
+            .init_resource::<Time<Real>>()
+            .init_resource::<CornerMessages>()
+            .add_systems(Update, pump);
+        {
+            let mut corner = app.world_mut().resource_mut::<CornerMessages>();
+            for i in 0..corner.remaining_capacity() {
+                assert!(corner.push(nvf_play::script_events::Note::from(format!("Busy {i}"))));
+            }
+        }
+        app.update();
+        app.world_mut().resource_mut::<CornerMessages>().clear();
+        app.update();
+        let coop = app.world().resource::<Coop>();
+        assert!(coop.is_host() && coop.codemod.handshake_sent);
+        assert!(!app.world().contains_resource::<Phase3aBridge>());
+        let mut corner = app.world_mut().resource_mut::<CornerMessages>();
+        assert_eq!(corner.waiting(), 1);
+        corner.step(0.0);
+        let text = &corner.showing().unwrap().text;
+        assert!(text.contains("You aren't running ride") && text.contains("Player 2"));
+    }
 
     #[test]
     fn a_reset_splits_chunks_and_forgets_only_that_senders_old_datagrams() {

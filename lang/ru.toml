@@ -3883,3 +3883,8 @@ name = "Русский"
 "And {n} more. The log names them all: {log}" = "И ещё {n}. Все они перечислены в журнале: {log}"
 "And {n} more." = "И ещё {n}."
 "To load them, install or turn on what they need, or move them below it in the load order, then start NVForever again. This is not shown again until the list changes." = "Чтобы они загрузились, установите или включите то, что им требуется, либо переместите их ниже в порядке загрузки и запустите NVForever снова. Это сообщение не появится, пока список не изменится."
+# Co-op: a code mod the players do not have alike. {peer} is "The host" or "Player {n}", {id} the mod.
+"You aren't running {id}. {peer} can't sync it." = "У вас не запущен {id}. {peer} не может его синхронизировать."
+"{peer} isn't running {id}. It won't sync." = "{peer}: {id} не запущен. Синхронизации не будет."
+"{peer} has different files for {id}. It won't sync." = "{peer}: другие файлы {id}. Синхронизации не будет."
+"{peer} has a different version of {id}. It won't sync." = "{peer}: другая версия {id}. Синхронизации не будет."

@@ -3882,3 +3882,8 @@ name = "Français"
 "And {n} more. The log names them all: {log}" = "Et {n} de plus. Le journal les cite tous : {log}"
 "And {n} more." = "Et {n} de plus."
 "To load them, install or turn on what they need, or move them below it in the load order, then start NVForever again. This is not shown again until the list changes." = "Pour les charger, installez ou activez ce dont ils ont besoin, ou placez-les en dessous dans l'ordre de chargement, puis relancez NVForever. Ce message ne réapparaît que si la liste change."
+# Co-op: a code mod the players do not have alike. {peer} is "The host" or "Player {n}", {id} the mod.
+"You aren't running {id}. {peer} can't sync it." = "Vous n'avez pas {id}. {peer} ne peut pas le synchroniser."
+"{peer} isn't running {id}. It won't sync." = "{peer} n'a pas {id}. Il ne sera pas synchronisé."
+"{peer} has different files for {id}. It won't sync." = "{peer} a d'autres fichiers pour {id}. Il ne sera pas synchronisé."
+"{peer} has a different version of {id}. It won't sync." = "{peer} a une autre version de {id}. Il ne sera pas synchronisé."

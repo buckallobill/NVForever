@@ -196,6 +196,11 @@ impl CornerMessages {
         self.waiting.len()
     }
 
+    /// How many distinct notices a producer can enqueue before it must wait.
+    pub fn remaining_capacity(&self) -> usize {
+        MAX_WAITING.saturating_sub(self.waiting.len())
+    }
+
     /// Total corner messages queued, including the one currently on screen
     /// (`GetNumQueuedCornerMessages`) [documented: GECK wiki GetNumQueuedCornerMessages;
     /// observed: hud1].

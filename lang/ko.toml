@@ -3824,3 +3824,8 @@ name = "한국어"
 "And {n} more. The log names them all: {log}" = "그 외 {n}개. 전체 목록은 로그에 있습니다: {log}"
 "And {n} more." = "그 외 {n}개."
 "To load them, install or turn on what they need, or move them below it in the load order, then start NVForever again. This is not shown again until the list changes." = "로드하려면 필요한 파일을 설치하거나 켜거나, 로드 순서에서 그 아래로 옮긴 뒤 NVForever를 다시 시작하세요. 이 알림은 목록이 바뀔 때까지 다시 표시되지 않습니다."
+# Co-op: a code mod the players do not have alike. {peer} is "The host" or "Player {n}", {id} the mod.
+"You aren't running {id}. {peer} can't sync it." = "{id}: 이 게임에서 실행 중이 아닙니다. 동기화할 수 없는 상대: {peer}"
+"{peer} isn't running {id}. It won't sync." = "{peer}: {id} 실행 중이 아닙니다. 동기화되지 않습니다."
+"{peer} has different files for {id}. It won't sync." = "{peer}: {id} 파일이 다릅니다. 동기화되지 않습니다."
+"{peer} has a different version of {id}. It won't sync." = "{peer}: {id} 버전이 다릅니다. 동기화되지 않습니다."

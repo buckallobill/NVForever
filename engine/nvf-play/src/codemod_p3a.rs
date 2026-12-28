@@ -12,7 +12,7 @@ use fnv_codemod::phase3a::{
 };
 use fnv_codemod::ScopeEvent;
 use nvf_coop::codemod_net::{CodemodWireMsg, ModManifestWire, CODEMOD_REL_MAX_MSG};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -120,6 +120,8 @@ struct Phase3aInner {
     peer_manifests: BTreeMap<u32, Vec<ModManifestWire>>,
     /// How the mods compare, from the two above alone: emptied whenever either changes.
     mod_sync: std::sync::OnceLock<Vec<ModSyncEntry>>,
+    sync_changed: bool,
+    sync_warnings: BTreeSet<(u32, String)>,
     /// Replicated KV tables: `(mod_id, table_key, entry_key) -> value`.
     replicated_state: BTreeMap<(String, String, String), Vec<u8>>,
     /// Replicated entities: `(mod_id, entity_key) -> InterpolatedEntity`.
@@ -295,6 +297,11 @@ impl Phase3aInner {
 
     fn count_mod_entities(&self, mod_id: &str) -> usize {
         self.entities.keys().filter(|(m, _)| m == mod_id).count()
+    }
+
+    fn invalidate_mod_sync(&mut self) {
+        self.mod_sync = Default::default();
+        self.sync_changed = true;
     }
 
     fn compute_mod_sync(&self) -> Vec<ModSyncEntry> {
@@ -559,6 +566,64 @@ impl Phase3aBridge {
             }).collect()
     }
 
+    /// Only compare accepted lists, after the whole receive batch. Live enable can
+    /// send an empty list and the real one together. Silence is not an empty list.
+    pub fn take_mod_sync_warnings(&self, room: usize) -> Vec<String> {
+        use fnv_util::words::{tr, trf};
+
+        let mut inner = self.lock();
+        if room == 0 || !std::mem::take(&mut inner.sync_changed) {
+            return Vec::new();
+        }
+        // Keep deduplication across a reliable stream reset until a new list arrives.
+        // Leaving a lobby or a player slot clears that history explicitly.
+        let mut current = BTreeSet::new();
+        current.extend(inner.sync_warnings.iter()
+            .filter(|(peer, _)| !inner.peer_manifests.contains_key(peer)).cloned());
+        let entries = inner.mod_sync.get_or_init(|| inner.compute_mod_sync());
+        for row in entries {
+            let id = &row.mod_id;
+            if row.status == ModSyncStatus::Matching || fnv_codemod::validate_id(id).is_err() {
+                continue;
+            }
+            let peer = if row.peer_id == 0 {
+                tr("The host").to_owned()
+            } else {
+                trf("Player {n}", &[("n", &(row.peer_id + 1))])
+            };
+            // Never display a peer-supplied name or free-form version string.
+            let local = inner.local_manifests.iter().find(|m| m.mod_id == *id);
+            let args: &[(&str, &dyn std::fmt::Display)] = &[("peer", &peer), ("id", id)];
+            let message = match local {
+                None => trf("You aren't running {id}. {peer} can't sync it.", args),
+                Some(_) if row.status == ModSyncStatus::Missing =>
+                    trf("{peer} isn't running {id}. It won't sync.", args),
+                Some(m) if m.version == row.version =>
+                    trf("{peer} has different files for {id}. It won't sync.", args),
+                Some(_) => trf("{peer} has a different version of {id}. It won't sync.", args),
+            };
+            current.insert((row.peer_id, message));
+        }
+        // A full corner queue must not mark unseen warnings as delivered. On
+        // retry use the latest manifests, so an already fixed pair stays quiet.
+        let mut notices = Vec::new();
+        let mut deferred = false;
+        current.retain(|entry| {
+            if inner.sync_warnings.contains(entry) {
+                return true;
+            }
+            if notices.len() == room {
+                deferred = true;
+                return false;
+            }
+            notices.push(entry.1.clone());
+            true
+        });
+        inner.sync_changed = deferred;
+        inner.sync_warnings = current;
+        notices
+    }
+
     pub fn has_net_sync_mods(&self) -> bool {
         !self.lock().local_manifests.is_empty()
     }
@@ -585,7 +650,7 @@ impl Phase3aBridge {
             manifests.iter().any(|m| &m.mod_id == id && !inner.local_manifests.contains(m))
         });
         inner.local_manifests = manifests;
-        inner.mod_sync = Default::default();
+        inner.invalidate_mod_sync();
         if !inner.connected {
             return;
         }
@@ -624,7 +689,7 @@ impl Phase3aBridge {
     /// Queue a manifest handshake to `to` (`None` = broadcast / host).
     pub fn send_handshake(&self, to: Option<u8>) {
         let mut inner = self.lock();
-        if !inner.connected || inner.local_manifests.is_empty() {
+        if !inner.connected {
             return;
         }
         let wire = inner.handshake_wire();
@@ -640,14 +705,9 @@ impl Phase3aBridge {
     pub fn on_peer_joined(&self, peer: PeerInfo) -> EventV03 {
         let mut inner = self.lock();
         if let Ok(peer_u8) = u8::try_from(peer.peer_id) {
-            if !inner.local_manifests.is_empty() {
-                let wire = inner.handshake_wire();
-                inner.push_outbound(OutboundPacket {
-                    to: Some(peer_u8),
-                    reliable: true,
-                    wire,
-                });
-            }
+            // A host may already have sent its initial list before this guest arrived.
+            let wire = inner.handshake_wire();
+            inner.push_outbound(OutboundPacket { to: Some(peer_u8), reliable: true, wire });
             if inner.is_host {
                 inner.enqueue_full_snapshot_for(peer_u8);
             }
@@ -662,9 +722,9 @@ impl Phase3aBridge {
         if !inner.connected {
             return;
         }
-        // The other side says its list again on the new stream, if it still has one.
+        // Wait for the other side's list on the new stream.
         inner.peer_manifests.remove(&u32::from(peer_id));
-        inner.mod_sync = Default::default();
+        inner.invalidate_mod_sync();
         inner.early.clear();
         // Nothing vanishes for a moment that the host still has: a rider would fall.
         if inner.is_client() && peer_id == 0 {
@@ -676,15 +736,9 @@ impl Phase3aBridge {
                 unsaid.entities.entry(key.clone()).or_insert(SAID_AGAIN);
             }
         }
-        if !inner.local_manifests.is_empty() {
-            let wire = inner.handshake_wire();
-            let to = if inner.is_host { Some(peer_id) } else { None };
-            inner.push_outbound(OutboundPacket {
-                to,
-                reliable: true,
-                wire,
-            });
-        }
+        let wire = inner.handshake_wire();
+        let to = inner.is_host.then_some(peer_id);
+        inner.push_outbound(OutboundPacket { to, reliable: true, wire });
         if inner.is_host {
             inner.enqueue_full_snapshot_for(peer_id);
         }
@@ -699,7 +753,8 @@ impl Phase3aBridge {
                 || !matches!(&packet.wire, CodemodWireMsg::Inventory(_))
         });
         inner.peer_manifests.remove(&peer_id);
-        inner.mod_sync = Default::default();
+        inner.invalidate_mod_sync();
+        inner.sync_warnings.retain(|(peer, _)| *peer != peer_id);
         inner.peers.retain(|p| p.peer_id != peer_id);
         inner.inbound_limiter.retain(|(p, _), _| *p != peer_id);
         EventV03::PeerLeft { peer_id }
@@ -716,7 +771,8 @@ impl Phase3aBridge {
         inner.local_peer_id = 0;
         inner.peers.clear();
         inner.peer_manifests.clear();
-        inner.mod_sync = Default::default();
+        inner.invalidate_mod_sync();
+        inner.sync_warnings.clear();
         inner.inbound_limiter.clear();
         inner.outbound.clear();
         inner.early.clear();
@@ -906,7 +962,7 @@ impl Phase3aBridge {
             CodemodWireMsg::ManifestHandshake { mods } => {
                 let changed = inner.peer_manifests.get(&authoritative_sender).is_some_and(|old| *old != mods);
                 inner.peer_manifests.insert(authoritative_sender, mods);
-                inner.mod_sync = Default::default();
+                inner.invalidate_mod_sync();
                 // What it refused while its mods were others.
                 if let Some(peer) = u8::try_from(authoritative_sender).ok().filter(|_| changed && inner.is_host) {
                     inner.enqueue_full_snapshot_for(peer);
@@ -2677,6 +2733,161 @@ mod tests {
             guest.ingest_wire(0, packet.reliable, packet.wire);
         }
         assert!(guest.get_replicated_entity("ride", "horse").is_some());
+    }
+
+    #[test]
+    fn mixed_pair_warns_both_sides_once_even_with_equal_version_strings() {
+        let newer = vec![
+            LocalModManifest { mod_id: "moto-armor".into(), version: "0.4.1".into(), api: "0.4".into(), sha256: [1; 32] },
+            LocalModManifest { mod_id: "horse-test".into(), version: "0.3.1".into(), api: "0.4".into(), sha256: [2; 32] },
+        ];
+        let mut older = newer.clone();
+        older[0].version = "0.4.0".into();
+        older[0].sha256 = [3; 32];
+        older[1].sha256 = [4; 32];
+        for (mine, theirs) in [(&newer, &older), (&older, &newer)] {
+            for (host, sender, who) in [(true, 1u8, "Player 2"), (false, 0, "The host")] {
+                let b = Phase3aBridge::new();
+                b.set_local_manifests(mine.clone());
+                b.update_lobby_meta(true, host, u32::from(1 - sender), vec![]);
+                assert!(b.take_mod_sync_warnings(64).is_empty(), "no list yet");
+                let other = Phase3aBridge::new();
+                other.set_local_manifests(theirs.clone());
+                let wire = other.lock().handshake_wire();
+                b.ingest_wire(sender, false, wire.clone());
+                assert!(b.take_mod_sync_warnings(64).is_empty(), "unreliable list rejected");
+                b.ingest_wire(sender, true, wire.clone());
+                let notes = b.take_mod_sync_warnings(64);
+                assert_eq!(notes.len(), 2);
+                assert!(notes.iter().all(|s| s.contains(who) && s.contains("won't sync")));
+                assert!(notes.iter().any(|s| s.contains("horse-test") && s.contains("different files")));
+                assert!(notes.iter().any(|s| s.contains("moto-armor") && s.contains("different version")));
+                assert!(b.lobby_status().connected);
+                assert!(!b.lock().peer_matches_local_mod(u32::from(sender), "horse-test"));
+                b.ingest_wire(sender, true, wire.clone());
+                assert!(b.take_mod_sync_warnings(64).is_empty(), "duplicate");
+                b.on_rel_reset(sender);
+                assert!(b.take_mod_sync_warnings(64).is_empty());
+                b.ingest_wire(sender, true, wire.clone());
+                assert!(b.take_mod_sync_warnings(64).is_empty(), "same peer after stream reset");
+                b.on_peer_left(u32::from(sender));
+                assert!(b.take_mod_sync_warnings(64).is_empty());
+                b.ingest_wire(sender, true, wire);
+                assert_eq!(b.take_mod_sync_warnings(64).len(), 2, "new join");
+                b.set_local_manifests(theirs.clone());
+                assert!(b.take_mod_sync_warnings(64).is_empty());
+                b.set_local_manifests(mine.clone());
+                assert_eq!(b.take_mod_sync_warnings(64).len(), 2, "local change");
+                b.on_disconnected();
+                assert!(b.take_mod_sync_warnings(64).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_pair_names_the_missing_side_and_ignores_order() {
+        let b = Phase3aBridge::new();
+        let both = ["moto-armor", "horse-test"].map(|id| LocalModManifest {
+            mod_id: id.into(), version: "1".into(), api: "0.4".into(), sha256: [1; 32],
+        });
+        b.set_local_manifests(both.to_vec());
+        b.update_lobby_meta(true, false, 1, vec![]);
+        let other = Phase3aBridge::new();
+        let receive = |mods| {
+            other.set_local_manifests(mods);
+            b.ingest_wire(0, true, other.lock().handshake_wire());
+        };
+        receive(both.iter().rev().cloned().collect());
+        assert!(b.take_mod_sync_warnings(64).is_empty());
+        assert!(b.lobby_status().mod_sync.iter().all(|e| e.status == ModSyncStatus::Matching));
+        for i in 0..2 {
+            let one = vec![both[1 - i].clone()];
+            receive(one.clone());
+            let notes = b.take_mod_sync_warnings(64);
+            assert_eq!(notes.len(), 1);
+            assert!(notes[0].contains(&format!("The host isn't running {}", both[i].mod_id)));
+            assert!(b.lock().peer_matches_local_mod(0, &both[1 - i].mod_id));
+            b.set_local_manifests(one);
+            assert!(b.take_mod_sync_warnings(64).is_empty());
+            receive(both.to_vec());
+            let notes = b.take_mod_sync_warnings(64);
+            assert_eq!(notes.len(), 1);
+            assert!(notes[0].contains(&both[i].mod_id) && notes[0].contains("You aren't running"));
+            b.set_local_manifests(both.to_vec());
+            assert!(b.take_mod_sync_warnings(64).is_empty());
+        }
+        b.on_rel_reset(0);
+        assert!(b.take_mod_sync_warnings(64).is_empty(), "reset is not a missing mod");
+        receive(vec![]);
+        receive(both.to_vec());
+        assert!(b.take_mod_sync_warnings(64).is_empty(), "only the final list counts");
+    }
+
+    #[test]
+    fn mixed_pair_empty_list_reaches_both_players_even_after_reset() {
+        for empty_is_host in [false, true] {
+            let empty = Phase3aBridge::new();
+            let loaded = Phase3aBridge::new();
+            let (mine, other) = if empty_is_host { (0u8, 1u8) } else { (1, 0) };
+            loaded.set_local_manifests(vec![LocalModManifest {
+                mod_id: "ride".into(), version: "1".into(), api: "0.4".into(), sha256: [7; 32],
+            }]);
+            empty.update_lobby_meta(true, empty_is_host, u32::from(mine), vec![]);
+            loaded.update_lobby_meta(true, !empty_is_host, u32::from(other), vec![]);
+            empty.send_handshake(None);
+            loaded.send_handshake(None);
+            for (from, to, sender) in [(&empty, &loaded, mine), (&loaded, &empty, other)] {
+                let packets = from.drain_outbound();
+                assert_eq!(packets.len(), 1);
+                for packet in packets {
+                    let mut stream = ChunkReassembler::default();
+                    for chunk in encode_reliable_chunks(1, &packet.wire).unwrap() {
+                        if let Some(wire) = stream.push_item_at(sender, &chunk, Instant::now()) {
+                            to.ingest_wire(sender, packet.reliable, wire);
+                        }
+                    }
+                }
+            }
+            let here = empty.take_mod_sync_warnings(64);
+            let there = loaded.take_mod_sync_warnings(64);
+            assert_eq!((here.len(), there.len()), (1, 1));
+            assert!(here[0].contains("You aren't running ride"));
+            assert!(there[0].contains("isn't running ride"));
+            assert!(empty.lobby_status().connected && loaded.lobby_status().connected);
+            empty.on_rel_reset(other);
+            assert!(empty.drain_outbound().iter().any(|p| matches!(&p.wire,
+                CodemodWireMsg::ManifestHandshake { mods } if mods.is_empty())));
+        }
+    }
+
+    #[test]
+    fn mixed_pair_three_guests_keep_independent_warnings() {
+        let host = Phase3aBridge::new();
+        host.set_local_manifests(vec![LocalModManifest {
+            mod_id: "ride".into(), version: "1".into(), api: "0.4".into(), sha256: [7; 32],
+        }]);
+        host.update_lobby_meta(true, true, 0, vec![]);
+        let matching = host.lock().handshake_wire();
+        let missing = CodemodWireMsg::ManifestHandshake { mods: vec![] };
+        for sender in [3u8, 1, 2] {
+            host.on_peer_joined(PeerInfo {
+                peer_id: u32::from(sender), name: String::new(), is_host: false, ping_ms: 0,
+            });
+            host.ingest_wire(sender, true, if sender == 1 { matching.clone() } else { missing.clone() });
+        }
+        assert!(host.take_mod_sync_warnings(0).is_empty(), "HUD full");
+        let mut warnings = host.take_mod_sync_warnings(1);
+        assert_eq!(warnings.len(), 1);
+        warnings.extend(host.take_mod_sync_warnings(1));
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings.iter().any(|s| s.contains("Player 4")));
+        assert!(warnings.iter().any(|s| s.contains("Player 3")));
+        assert!(host.lock().peer_matches_local_mod(1, "ride"));
+        host.on_peer_left(2);
+        host.ingest_wire(3, true, missing);
+        assert!(host.take_mod_sync_warnings(64).is_empty());
+        host.on_disconnected();
+        assert!(host.take_mod_sync_warnings(64).is_empty());
     }
 
     #[test]
