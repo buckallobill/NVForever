@@ -675,6 +675,11 @@ fn take_inbox(
                 info!("co-op: the host completed {name} (early, {} XP, {} caps): this player completed it in its own game", r.xp, r.caps);
                 continue;
             }
+            // The full reward pays what this player's own terminal choice did not.
+            if rt.game.defer_choice_reward(quest, r.award, r.xp) {
+                info!("co-op: the host's early reward for {name} ({} XP, {} caps): this player's own terminal choice paid of it, waiting for the full one", r.xp, r.caps);
+                continue;
+            }
             let caps_i32 = r.caps.min(i32::MAX as u32) as i32;
             let taken = match sim.as_deref_mut() {
                 Some(sim) => crate::script::with_world(rt, sim, |rt| rt.game.take_coop_early_reward(r.award, f64::from(r.xp), caps_i32)),
@@ -703,6 +708,7 @@ fn take_inbox(
                 // XP, caps and loose script XP (docs/design/coop-quest-sync.md §3).
                 if !rt.game.coop_takes_quest_reward((FormId(quest) != fnv_game::coop_rewards::SCRIPT_XP).then_some(FormId(quest))) {
                     info!("co-op: the host's reward for {name} ({xp} XP, {caps} caps): not taken, this player does not sync it");
+                    rt.game.coop_rewards.choice.left(rt.game.frame, FormId(quest), xp as f64, caps.min(i32::MAX as u32) as i32);
                     continue;
                 }
                 // Completed in this player's own game: its reward was this player's then
@@ -721,6 +727,8 @@ fn take_inbox(
                 };
                 match taken {
                     Ok(None) => info!("co-op: the host's reward for {name} ({xp} XP, {caps} caps): already taken for this completion"),
+                    // (`fnv_game::coop_rewards::ChoicePay`.)
+                    Ok(Some((gained, 0))) if gained <= 0.0 => info!("co-op: the host's reward for {name} ({xp} XP, {caps} caps): this player's own terminal choice paid it"),
                     // Script XP no completion claimed (`fnv_game::coop_rewards::SCRIPT_XP`).
                     Ok(Some((gained, _))) if FormId(quest) == fnv_game::coop_rewards::SCRIPT_XP => say(&mut corner, trf("+{xp} XP, earned with {host}", &[("xp", &gained), ("host", &host)])),
                     // The host by its character's name (its name in the lobby).
@@ -787,6 +795,11 @@ fn take_inbox(
                 let how = if failed { "failed" } else { "completed" };
                 if !rt.game.coop_host_quest_ended(FormId(quest), failed) {
                     info!("co-op: the host {how} {name}: told already");
+                    continue;
+                }
+                // This player's own terminal choice ended it here too, with its line.
+                if rt.game.coop_rewards.choice.told(rt.game.frame, FormId(quest), failed) {
+                    info!("co-op: the host {how} {name}: this player's own choice showed the line");
                     continue;
                 }
                 // Listed as the host's world has it; sync off still gets the "Quest completed"
@@ -1546,6 +1559,41 @@ fn joint_choice_due(sent: bool, sent_as: Option<(bool, u64)>, want: (bool, u64),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_terminal_payment_survives_the_gap_between_early_inbox_and_catch_up() {
+        use fnv_script::vm::{ArgValue, Value};
+        let mut script = ScriptState::over_no_plugins();
+        let g = &mut script.rt.as_mut().unwrap().game;
+        g.new_game();
+        g.coop_guest = true;
+        g.player.quest_sync.on = Some(false);
+        let xp = g.player.xp;
+        let quest = FormId(0x920);
+        // Run the stage's XP call inside a terminal choice. The host pays more.
+        g.coop_rewards.choice.unit = Some("choice".into());
+        g.coop_rewards.stage = Some((quest, 10));
+        let ctx = fnv_game::functions::Ctx { unit: "stage".into(), opcode: 0x1177, on: None, self_ref: None, action_ref: None, quest: Some(quest), inst: None, in_condition: false };
+        g.call_function(&ctx, &[ArgValue::Value(Value::Num(15.0))]);
+        g.coop_rewards.stage = None;
+        g.coop_rewards.choice.unit = None;
+        assert_eq!(g.player.xp, xp + 15.0);
+        let (forms, refs) = (g.world.forms, g.world.placed);
+        let world = std::mem::replace(&mut g.world, fnv_sim::World::new(forms, refs, default()));
+        let sim = crate::sim::SimState { forms, refs, world };
+        let mut progress = CoopProgress { role: Role::Guest, my_id: Some(1), ..default() };
+        progress.early_inbox.push(nvf_coop::reward_early::RewardEarly { quest: quest.0, award: 7, xp: 40, caps: 0 });
+        let mut app = App::new();
+        app.insert_resource(script).insert_resource(sim).insert_resource(progress).add_message::<LoadRequest>().add_systems(Update, take_inbox);
+        app.update();
+        app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.coop_forget_host_quests();
+        let full = Shared::Reward { quest: quest.0, award: 7, xp: 50, caps: 0 };
+        for _ in 0..2 {
+            app.world_mut().resource_mut::<CoopProgress>().inbox.push((0, Shared::For { to: 1, what: Box::new(full.clone()) }));
+            app.update();
+            assert_eq!(app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.player.xp, xp + 50.0);
+        }
+    }
 
     /// The join choice goes to the host again on every new join, even when the role stays Guest.
     #[test]

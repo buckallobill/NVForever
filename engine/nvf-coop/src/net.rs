@@ -137,6 +137,9 @@ pub const FAMILY: u32 = 256;
 
 /// Negotiated optional text chat lane (`engine/nvf-coop/features/coop-chat.wire`).
 pub const CHAT_FEATURE: u32 = features::CHAT;
+/// Negotiated: a guest tells the host which terminal item it chose
+/// (`engine/nvf-coop/features/guest-terminal-choice.wire`).
+pub const TERMINAL_CHOICE_FEATURE: u32 = features::TERMINAL_CHOICE;
 /// Negotiated optional Party-mode box numbers (`engine/nvf-coop/features/party-box-vars.wire`, #8621).
 pub const PARTY_BOX_VARS_FEATURE: u32 = features::PARTY_BOX_VARS;
 /// Negotiated optional early quest reward lane (`engine/nvf-coop/features/reward-early.wire`).
