@@ -5203,13 +5203,13 @@ fn collect_search_keys(
 }
 
 /// A key the pause menu aid presses: its code, what it types and its text.
-fn aid_key(code: KeyCode, logical_key: Key, text: Option<&str>) -> KeyboardInput {
+pub(crate) fn aid_key(code: KeyCode, logical_key: Key, text: Option<&str>) -> KeyboardInput {
     KeyboardInput { key_code: code, logical_key, state: ButtonState::Pressed, text: text.map(Into::into), repeat: false, window: Entity::PLACEHOLDER }
 }
 
 /// `type:<text>`'s keys: each character's key with its text (an unknown key for a
 /// character without one of its own).
-fn typed_keys(text: &str) -> Vec<KeyboardInput> {
+pub(crate) fn typed_keys(text: &str) -> Vec<KeyboardInput> {
     text.chars()
         .map(|ch| {
             let t = ch.to_string();

@@ -117,6 +117,11 @@
 //!   `flashlight` switches the flashlight as a hold of Menu Mode does (`crate::flashlight`).
 //!   `aimvats` aims at the nearest living actor that has no VATS mode mark yet, as
 //!   `aimactor` does, so a click marks it (`crate::vats_mode`, docs/design/vats-mode.md §13).
+//! - `NVF_PLAY_TEST_INPUT=<seconds>:<step>[,...]` uses the world clock. `text:Sage` and
+//!   `submit` type into a focused mod field and press Enter respectively (skipped without
+//!   focus). `mouse:<dx>:<dy>` sends relative counts once, positive right/down. With any
+//!   mouse step and no hands-on, this stream replaces other motion, including scripted
+//!   moves, for the run. Buttons still use KEYS.
 //! - `NVF_PLAY_TEST_KEYS=<seconds>:<key>[:<hold seconds>][,...]` presses a real key or
 //!   mouse button at each time and lets it go after the hold (default: the next frame),
 //!   through Bevy's input state, so the game's bindings (`crate::bindings`) are what
@@ -233,6 +238,7 @@ use std::sync::Mutex;
 
 pub mod melee_knockback;
 pub(crate) mod activation_sweep;
+mod window_input;
 
 /// How far in front of the reference `NVF_PLAY_TEST_FACE` puts the feet (game units;
 /// inside the activation reach).
@@ -959,6 +965,7 @@ pub(crate) fn setup(app: &mut App) {
             .add_systems(Update, wait_crossings.in_set(PlaySet::Input).before(crate::control::read_controls));
     }
     activation_sweep::setup(app);
+    window_input::setup(app);
     // The test aid and the debug switch of the same name do the same; only the test aid
     // makes the run unattended.
     for (name, what) in [("NVF_PLAY_TEST_GIVE", "test aid"), ("NVF_PLAY_DEBUG_GIVE", "debug switch")] {
