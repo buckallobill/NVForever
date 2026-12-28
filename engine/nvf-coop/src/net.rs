@@ -2631,7 +2631,7 @@ impl Session {
                 }
                 p.last_heard = now;
                 let id = p.id;
-                for item in p.rel.receive_at(frame, now) {
+                for item in p.rel.receive_from_guest_at(frame, now) {
                     if crate::action::is_audio(&item) && !self.supports(from, features::RADIO_SYNC) {
                         continue;
                     }
@@ -6091,6 +6091,33 @@ mod tests {
         assert_eq!(host.bad_messages(1), 1);
     }
 
+    #[test]
+    fn a_reordered_sync_retry_waits_for_the_guests_resend() {
+        use crate::repl::{self, Digest, Effect};
+        let (_, mut host, _, now) = host_with_raw_guest();
+        crate::world::add_world_rules(&mut |k, rule| host.add_rule(k, rule));
+        let epoch = host.peers[0].epoch;
+        let packet = |first, item| Msg::Rel { epoch, frame: Frame { ack: 0, first, items: vec![item] } };
+        let ask = |serial| repl::pack_effects(&[Effect::Sync { serial, done: false }], ITEM_MAX).remove(0);
+        let digest = repl::pack_digest(&Digest { refs: vec![(1, 2)] }, ITEM_MAX).remove(0);
+        let at = |ms| now + Duration::from_millis(ms);
+        host.host_handle(packet(0, ask(1)), addr(2), now);
+        // The first ask took longer on the way. The next one overtakes its digest
+        // just before the host's five seconds are up.
+        host.host_handle(packet(2, ask(2)), addr(2), at(4920));
+        host.host_handle(packet(1, digest.clone()), addr(2), at(4940));
+        assert_eq!(host.peers[0].rel.frames(at(4940), 1)[0].ack, 2);
+        assert_eq!(host.take_events(), vec![Event::Reliable { id: 1, item: ask(1) }, Event::Reliable { id: 1, item: digest }]);
+        let retry = at(4920) + crate::rel::RESEND;
+        host.host_handle(packet(2, ask(2)), addr(2), retry);
+        assert_eq!(host.peers[0].rel.frames(retry, 1)[0].ack, 3);
+        assert_eq!(host.take_events(), vec![Event::Reliable { id: 1, item: ask(2) }]);
+        // An actual excess still costs a drop, even in the next packet.
+        host.host_handle(packet(3, ask(3)), addr(2), retry);
+        assert!(host.take_events().is_empty());
+        assert_eq!(host.guard_stats().dropped, vec![(Kind::Item(repl::kind::EFFECTS), Reason::Rate, 1)]);
+    }
+
     /// The per-address byte counts keep to [`TRAFFIC_ADDRS`] however many addresses send,
     /// keeping the guests'.
     #[test]
@@ -6170,6 +6197,23 @@ mod tests {
         }
         assert_eq!(s.events.len(), EVENTS_MAX);
         assert!(s.events_dropped() > 0);
+    }
+
+    #[test]
+    fn early_items_belong_to_one_host_epoch() {
+        let (_, _, mut guest, now) = host_with_raw_guest();
+        let packet = |epoch, first, byte| Msg::Rel { epoch, frame: Frame { ack: 0, first, items: vec![vec![byte]] } };
+        let heard = |byte| Event::Reliable { id: 0, item: vec![byte] };
+        guest.guest_handle(packet(7, 1, 71), addr(1), now);
+        assert_eq!(guest.take_events(), vec![Event::RelReset { id: 0 }]);
+        guest.guest_handle(packet(8, 2, 82), addr(1), now);
+        guest.guest_handle(packet(7, 0, 70), addr(1), now);
+        guest.guest_handle(packet(8, 0, 80), addr(1), now);
+        assert_eq!(guest.take_events(), vec![Event::RelReset { id: 0 }, heard(80)]);
+        assert_eq!(guest.rel.frames(now, 1)[0].ack, 1);
+        guest.guest_handle(packet(8, 1, 81), addr(1), now);
+        assert_eq!(guest.take_events(), vec![heard(81), heard(82)]);
+        assert_eq!(guest.rel.frames(now + crate::rel::ACK_EVERY, 1)[0].ack, 3);
     }
 
     /// The reliable streams: the host's items reach a guest once and in order, the

@@ -1,9 +1,10 @@
 //! A small reliable, ordered stream inside the co-op session: each side numbers the items
 //! it sends, the other says how far it has them all (`ack`: the next number it waits
 //! for), and anything not acknowledged after [`RESEND`] goes again. Go-back-N: a packet
-//! carries a run of consecutive items. Keep a short run beyond a gap so that reordering
-//! alone need not cost a resend. Only a contiguous prefix is delivered and acknowledged. One stream per
-//! host-guest pair, both ways ([`crate::net`]).
+//! carries a run of consecutive items. A guest keeps a short run beyond a gap so that
+//! reordering alone need not cost a resend. The host waits for a retry of early guest
+//! requests to avoid bunching them at its rate checks. Only a contiguous prefix is
+//! delivered and acknowledged. One stream per host-guest pair, both ways ([`crate::net`]).
 //!
 //! An item is the layer above's own bytes (`crate::repl`) and must fit a packet
 //! ([`ITEM_MAX`]). The queue of items waiting for an acknowledgement holds at most
@@ -119,15 +120,21 @@ impl Reliable {
 
     /// A frame came: its acknowledgement, and the items new to this side, in order.
     pub fn receive(&mut self, frame: Frame) -> Vec<Vec<u8>> {
-        self.take(frame, None)
+        self.take(frame, None, EARLY_MAX)
     }
 
     /// As [`Reliable::receive`], at `now`, measuring the round trip ([`Reliable::rtt`]).
     pub fn receive_at(&mut self, frame: Frame, now: Instant) -> Vec<Vec<u8>> {
-        self.take(frame, Some(now))
+        self.take(frame, Some(now), EARLY_MAX)
     }
 
-    fn take(&mut self, frame: Frame, now: Option<Instant>) -> Vec<Vec<u8>> {
+    /// [design] Leave early requests with the sender. Draining them all at the gap's
+    /// close can get a request rate-limited and acknowledged without reaching the game.
+    pub(crate) fn receive_from_guest_at(&mut self, frame: Frame, now: Instant) -> Vec<Vec<u8>> {
+        self.take(frame, Some(now), 0)
+    }
+
+    fn take(&mut self, frame: Frame, now: Option<Instant>, early_max: u32) -> Vec<Vec<u8>> {
         self.acked_at(frame.ack, now);
         if frame.items.is_empty() {
             return Vec::new();
@@ -143,7 +150,7 @@ impl Reliable {
                     new.push(next);
                     self.expected = self.expected.wrapping_add(1);
                 }
-            } else if seq.wrapping_sub(self.expected) <= EARLY_MAX && item.len() <= ITEM_MAX {
+            } else if seq.wrapping_sub(self.expected) <= early_max && item.len() <= ITEM_MAX {
                 self.early.entry(seq).or_insert(item);
             }
             seq = seq.wrapping_add(1);
@@ -264,14 +271,34 @@ mod tests {
         let run = |first, items| Frame { ack: 0, first, items };
         assert!(b.receive(run(0, vec![vec![2], vec![3]])).is_empty());
         assert!(b.receive(run(1, vec![vec![3]])).is_empty());
-        assert!(b.receive(run(128, vec![vec![9]])).is_empty());
-        assert_eq!(b.early.len(), 2);
-        assert_eq!(b.frames(Instant::now(), 1)[0].ack, u32::MAX);
+        let now = Instant::now();
+        assert_eq!(b.frames(now, 1)[0].ack, u32::MAX);
         let all = b.receive(run(u32::MAX, vec![vec![1], vec![2]]));
         assert_eq!(all, vec![vec![1], vec![2], vec![3]]);
-        assert_eq!(b.expected, 2);
-        assert!(b.early.is_empty());
+        assert_eq!(b.frames(now + ACK_EVERY, 1)[0].ack, 2);
         assert!(b.receive(run(0, vec![vec![2], vec![3]])).is_empty());
+    }
+
+    #[test]
+    fn the_early_window_includes_128_but_not_129() {
+        let (mut a, mut b) = (Reliable::new(), Reliable::new());
+        let now = Instant::now();
+        for n in 0..128u8 {
+            assert!(a.push(vec![n]));
+        }
+        let prefix = a.frames(now, 1).remove(0);
+        assert!(a.push(vec![128]));
+        assert!(a.push(vec![129]));
+        assert!(b.receive(a.frames(now, 1).remove(0)).is_empty());
+        assert_eq!(b.frames(now, 1)[0].ack, 0);
+        assert_eq!(b.receive(prefix), (0..=128u8).map(|n| vec![n]).collect::<Vec<_>>());
+        let ack = b.frames(now + ACK_EVERY, 1).remove(0);
+        assert_eq!(ack.ack, 129);
+        a.receive(ack);
+        assert_eq!(a.pending(), 1);
+        assert_eq!(b.receive(a.frames(now + RESEND, 1).remove(0)), vec![vec![129]]);
+        a.receive(b.frames(now + RESEND, 1).remove(0));
+        assert_eq!(a.pending(), 0);
     }
 
     #[test]
