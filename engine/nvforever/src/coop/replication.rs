@@ -3693,7 +3693,7 @@ mod tests {
             coop.repl.inbox.push(Event::Reliable { id: 0, item });
         }
         let (mut queue, world) = (bevy::ecs::world::CommandQueue::default(), bevy::ecs::world::World::default());
-        guest_side(&mut Commands::new(&mut queue, &world), &mut coop, &mut sim, None, None, (None, None, None), 1.0);
+        guest_side(&mut Commands::new(&mut queue, &world), &mut coop, &mut sim, None, None, (None, None, None, None), 1.0);
         assert!(coop.npcs.is_empty() && coop.repl.slow.is_empty() && coop.streamed_since.is_none());
         assert!(sim.world.present(id) && coop.hidden.is_empty() && coop.unheard.is_empty());
         assert_eq!(coop.repl.refreshed, [id.0]);
@@ -3713,7 +3713,7 @@ mod tests {
         coop.unheard.insert(absent.0, 9.0);
         coop.repl.inbox.push(Event::RelReset { id: 0 });
         let (mut queue, world) = (bevy::ecs::world::CommandQueue::default(), bevy::ecs::world::World::default());
-        guest_side(&mut Commands::new(&mut queue, &world), &mut coop, &mut sim, None, None, (None, None, None), 10.0);
+        guest_side(&mut Commands::new(&mut queue, &world), &mut coop, &mut sim, None, None, (None, None, None, None), 10.0);
         assert_eq!(coop.host_place, Some((here, 0.0)));
         assert!(coop.unheard.is_empty());
 
