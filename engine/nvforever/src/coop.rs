@@ -5537,8 +5537,7 @@ fn place_like_host<'a>(
         // unlike the host's, which disabled it again and the next sample enabled it
         // (a raid's actors, children of its markers, were sent again every 6-9 s) [observed: buckallobill, in game, FNV 1.4.0.525].
         let shown = world.is_enabled(id).unwrap_or(false);
-        let by_parent = world.placed.get(id).is_some_and(|p| p.enable_parent.is_some());
-        let enable = !shown && !by_parent;
+        let enable = !shown && world.enable_source(id).is_none();
         let Ok(st_cell) = world.get(id).map(|st| st.cell) else { continue };
         // Where the host has it (`NpcState::space`, protocol 129): another interior than
         // this player's is that interior; this player's space (or none told) is the cell

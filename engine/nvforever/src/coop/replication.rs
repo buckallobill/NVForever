@@ -836,6 +836,17 @@ fn area_changed(last: Option<(Place, [f32; 3])>, place: Place, feet: [f32; 3]) -
     })
 }
 
+/// An actor's walker can be here while its stored placement and its enabler
+/// are both still far away. The area sweep alone would miss the enabler.
+fn actor_enabler(world: &fnv_sim::World, actor: u32) -> Option<FormId> {
+    world.enable_source(FormId(actor)).filter(|r| *r != FormId::PLAYER_REF && world.placed.get(*r).is_some())
+}
+
+fn force_actor(world: &fnv_sim::World, forced: &mut BTreeSet<u32>, actor: u32) {
+    forced.insert(actor);
+    forced.extend(actor_enabler(world, actor).map(|r| r.0));
+}
+
 /// One guest's changes this tick: each reference of `area` (on a sweep, the host's
 /// changed references in the guest's area; else those touched since the last tick) whose
 /// values the guest was not sent, and, whole, every reference a digest found out of step
@@ -1547,6 +1558,13 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
     let rolls = aw.and_then(|w| w.rolls.lock().ok().map(|m| m.clone())).unwrap_or_default();
     let children = super::enable_children(sim.world.placed);
     for &(id, place, feet, yaw) in &guests {
+        // A disable can remove the walker just as a border crossing clears
+        // its last pose. New arrivals force their own enablers below.
+        let enablers: BTreeSet<FormId> = if sweep || !r.dirty.is_empty() {
+            r.poses.get(&id).into_iter().flat_map(|sent| sent.keys()).filter_map(|&actor| actor_enabler(&sim.world, actor)).collect()
+        } else {
+            BTreeSet::new()
+        };
         r.refresh_actor_area(id, place, feet);
         let shadow = r.shadows.entry(id).or_default();
         let mut forced = r.forced.remove(&id).unwrap_or_default();
@@ -1560,7 +1578,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
             if actor_in_area(n.space, n.feet, place, feet) {
                 if sent.get(&n.reference).is_none_or(|s| s.left.is_some()) {
                     sent.remove(&n.reference);
-                    forced.insert(n.reference);
+                    force_actor(&sim.world, &mut forced, n.reference);
                 }
                 scoped.push((n, None));
             } else if let Some(s) = sent.get(&n.reference) {
@@ -1568,12 +1586,13 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                 scoped.push((n, Some(s.left.unwrap_or(now))));
             }
         }
+        let relevant = |&k: &FormId| k != FormId::PLAYER_REF && (enablers.contains(&k) || in_area_or_enabling(&sim.world, &children, k, place, feet));
         let area: Vec<FormId> = if sweep {
-            let refs: Vec<FormId> = sim.world.changed().map(|(k, _)| k).filter(|&k| k != FormId::PLAYER_REF && in_area_or_enabling(&sim.world, &children, k, place, feet)).collect();
+            let refs: Vec<FormId> = sim.world.changed().map(|(k, _)| k).filter(relevant).collect();
             r.interest.insert(id, refs.len());
             refs
         } else {
-            r.dirty.iter().copied().filter(|&k| k != FormId::PLAYER_REF && in_area_or_enabling(&sim.world, &children, k, place, feet)).collect()
+            r.dirty.iter().copied().filter(relevant).collect()
         };
         let scenes = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game)
             .filter(|_| link.supports_peer(id, nvf_coop::net::SCENE_CLONES_FEATURE));
@@ -1626,8 +1645,14 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
             }
             *r.changes_sent.entry(id).or_default() += changes.len() as u64;
             for item in repl::pack_changes(&changes, ITEM) {
-                // A full stream refuses it; the stream starts again and resends the whole state.
-                let _ = link.send_reliable(Some(id), item);
+                if !link.send_reliable(Some(id), item.clone()) {
+                    // A later area sweep may no longer include a distant parent.
+                    if let Some(batch) = repl::unpack_changes(&item) {
+                        r.forced.entry(id).or_default().extend(batch.into_iter().filter_map(|c| {
+                            matches!(c.value, Value::Enabled { .. }).then_some(c.reference)
+                        }));
+                    }
+                }
             }
         }
         // The syncing screen's answer, after the sweep's changes on the same stream.
@@ -1786,10 +1811,10 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                 info!("replication: the host's stream starts again");
                 r.hit_companions_in = None;
                 r.early_acts.clear();
-                // Its NPCs' attack counts may start again with it.
-                for t in coop.npcs.values_mut() {
-                    t.acts = acts::CopyActs::default();
-                }
+                // No old position or space (or attack count) belongs to the new
+                // world. Wait for its reliable Anim before accepting poses again.
+                coop.npcs.clear();
+                r.slow.clear();
                 // What it said of its hurt actors is said again.
                 if let Some(g) = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &mut rt.game) {
                     g.coop_vitals.clear();
@@ -1842,7 +1867,10 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                         // [observed: buckallobill, in game, FNV 1.4.0.525]).
                         if let Value::Enabled { enabled, deleted } = c.value {
                             r.enabled_heard.insert(c.reference, now);
-                            if enabled && !deleted {
+                            // A child can be drawn with its own flag off. Its parent's
+                            // update may come later, so keep the pose that brings it here.
+                            let id = FormId(c.reference);
+                            if !deleted && (enabled || sim.world.enable_source(id).is_some()) {
                                 coop.host_disabled.remove(&c.reference);
                             } else if coop.host_disabled.insert(c.reference) && coop.npcs.remove(&c.reference).is_some() {
                                 info!("replication: the host disabled {:#010X}: not followed here any more", c.reference);
@@ -1884,6 +1912,20 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                             }
                             if matches!(c.value.comp(), comp::PLACE | comp::ITEM) && !moved.contains(&c.reference) {
                                 moved.push(c.reference);
+                            }
+                            // A placed actor on a leveled list can arrive as a reliable
+                            // Place before its pose. Once its cell matches, place_like_host
+                            // won't hand it to the residents. A walker already follows poses.
+                            if let Value::Place { cell, .. } = c.value {
+                                let id = FormId(c.reference);
+                                if !id.is_dynamic() && sim.is_actor(c.reference)
+                                    && sim.world.peek(id).is_some_and(|s| !s.deleted())
+                                    && residents.as_deref().and_then(|res| res.walker_of(c.reference)).is_none()
+                                {
+                                    if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.loaded_cells.contains(&FormId(cell))) {
+                                        rt.game.teleported.insert(id);
+                                    }
+                                }
                             }
                         }
                         // The host's verdict on whether it is hostile to the players,
@@ -3449,10 +3491,13 @@ mod tests {
             pose: ActorPose { reference: 9, feet: [500.0, 100.0, 0.0], heading: 0.0, pitch: 0.0, flags: 0, attacks: 0, blocks: 0 },
             left: None,
         });
+        r.refresh_actor_area(2, place, [100.0, 100.0, 0.0]);
+        r.poses.entry(2).or_default();
         r.refresh_actor_area(1, place, [110.0, 100.0, 0.0]);
         assert!(r.poses[&1].contains_key(&9));
         r.refresh_actor_area(1, place, [800.0, 100.0, 0.0]);
         assert!(!r.poses.contains_key(&1));
+        assert!(r.poses.contains_key(&2), "the other guest did not move");
         assert!(actor_in_area(1, [500.0, 100.0, 0.0], place, [800.0, 100.0, 0.0]));
         let last = Some((place, [100.0, 100.0, 0.0]));
         assert!(area_changed(last, Place::Interior(2), [100.0, 100.0, 0.0]));
@@ -3470,6 +3515,183 @@ mod tests {
             open_by_default: false, primitive: None, activate_parents: Vec::new(), parent_activate_only: false, ignored_by_sandbox: false,
             prompt: None, radiation: None, radius: None, encounter_zone: None, level_modifier: None, map_marker: None, radio: None,
         }
+    }
+
+    // Feed the real guest inbox without a network peer.
+    fn receive(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, script: Option<&mut nvf_play::script::ScriptState>, changes: &[Change], poses: Vec<ActorPose>, now: f32) {
+        if coop.link.is_none() {
+            let session = Session::host_on(Box::new(crate::coop::tests::NoTransport), Box::new(SharedSecret::new(7).unwrap()));
+            coop.link = Some(Link::new(session).unwrap());
+        }
+        coop.repl.inbox.extend(repl::pack_changes(changes, ITEM).into_iter().map(|item| Event::Reliable { id: 0, item }));
+        if !poses.is_empty() {
+            coop.repl.inbox.push(Event::Actors { ms: 1, here_ms: 1, poses });
+        }
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        let world = bevy::ecs::world::World::new();
+        guest_side(&mut Commands::new(&mut queue, &world), coop, sim, script, None, (None, None, None), now);
+    }
+
+    #[test]
+    fn a_moved_actor_follows_its_enable_parent_even_when_its_own_flag_is_off() {
+        const HERE: u32 = 0x1100;
+        const HOLDING: u32 = 0x1200;
+        const PARENT: u32 = 0x1300;
+        const CHILD: u32 = 0x1301;
+        const OFF: u32 = 0x1302;
+        const EDITED: u32 = 0x1303;
+        let mut table = fnv_sim::RefTable::default();
+        table.refs.insert(FormId(PARENT), placed_in(PARENT, HOLDING, true, None));
+        for (id, parent) in [(CHILD, Some(PARENT)), (OFF, None), (EDITED, None)] {
+            let mut actor = placed_in(id, HOLDING, true, parent);
+            actor.sig = *b"ACHR";
+            table.refs.insert(actor.id, actor);
+        }
+        let refs = Box::leak(Box::new(table));
+        let forms: &'static fnv_sim::FormStore = Box::leak(Box::default());
+        let mut sim = nvf_play::sim::SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) };
+        sim.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(HERE));
+        sim.world.set_enable_parent(FormId(EDITED), Some(FormId(PARENT)));
+        let mut game = crate::outfits::tests::game(fnv_sim::World::new(forms, refs, Default::default()));
+        let mut coop = Coop::new(String::new());
+        let flag = |reference, enabled, deleted| Change { reference, value: Value::Enabled { enabled, deleted } };
+        let feet = [10.0, 20.0, 30.0];
+        let mut changes = Vec::new();
+        let mut poses = Vec::new();
+        for reference in [CHILD, OFF, EDITED] {
+            changes.push(flag(reference, false, false));
+            changes.push(Change { reference, value: Value::Anim { furniture: 0, weapon: 0, hostile: false, space: HERE } });
+            poses.push(ActorPose { reference, feet, heading: 0.0, pitch: 0.0, flags: 0, attacks: 0, blocks: 0 });
+        }
+        let late = poses[0];
+        receive(&mut coop, &mut sim, None, &changes, poses, 1.0);
+        assert!(!coop.npcs.contains_key(&OFF), "an ordinary disable still wins");
+        let child = FormId(CHILD);
+        place_like_host(&mut sim.world, &mut game, &coop.npcs, &coop.host_disabled, 0.0, 1.1, |_| false);
+        assert_eq!(sim.world.peek(child).map(|s| (s.cell, s.pos)), Some((Some(FormId(HERE)), feet)));
+        assert!(game.take_teleported().contains(&child));
+        assert!(!sim.world.present(child), "still waiting for its parent");
+        let edited = FormId(EDITED);
+        assert_eq!(sim.world.peek(edited).unwrap().cell, Some(FormId(HERE)));
+        assert!(!sim.world.peek(edited).unwrap().enabled());
+
+        receive(&mut coop, &mut sim, None, &[flag(PARENT, true, false)], vec![], 1.2);
+        assert!(sim.world.present(child));
+        assert!(sim.world.present(edited));
+        assert!(!sim.world.peek(edited).unwrap().enabled());
+        assert!(!sim.world.peek(child).unwrap().enabled(), "its own flag stays off");
+        receive(&mut coop, &mut sim, None, &[flag(CHILD, false, true)], vec![late], 1.3);
+        assert!(!coop.npcs.contains_key(&CHILD) && !sim.world.present(child), "deletion still wins");
+
+        sim.world.keep_own_enable(edited);
+        receive(&mut coop, &mut sim, None, &[flag(EDITED, false, false)], vec![ActorPose { reference: EDITED, ..late }], 1.4);
+        assert!(!coop.npcs.contains_key(&EDITED), "an own-flag override wins over the parent");
+    }
+
+    #[test]
+    fn a_distant_parent_turns_off_as_the_guest_crosses_a_cell_border() {
+        let (child, parent) = (FormId(0x3100), FormId(0x3101));
+        let mut table = fnv_sim::RefTable::default();
+        let mut actor = placed_in(child.0, 1, true, Some(parent.0));
+        actor.sig = *b"ACHR";
+        table.refs.insert(child, actor);
+        table.refs.insert(parent, placed_in(parent.0, 1, true, None));
+        let refs = Box::leak(Box::new(table));
+        let forms: &'static fnv_sim::FormStore = Box::leak(Box::default());
+        let mut sim = nvf_play::sim::SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) };
+        sim.world.set_enabled(parent, true).unwrap();
+        let mut host = Coop::new(String::new());
+        let session = Session::host_on(Box::new(crate::coop::tests::NoTransport), Box::new(SharedSecret::new(7).unwrap()));
+        host.link = Some(Link::new(session).unwrap());
+        let at = |x| PlayerState::at(Place::Exterior(7), [x, 0.0, 0.0], 0.0);
+        host.peers.entry(1).or_default().samples.push_back((1.0, at(-1.0)));
+        host.repl.host_npcs.push(npc(child.0, 0, 0));
+        host_side(&mut host, &mut sim, None, (None, None), None, 1.0);
+        assert!(host.repl.poses[&1].contains_key(&child.0));
+        let enabled = |h: &Coop| h.repl.shadows[&1].of(parent.0).find_map(|v| match v {
+            Value::Enabled { enabled, .. } => Some(*enabled),
+            _ => None,
+        });
+        assert_eq!(enabled(&host), Some(true));
+        sim.world.set_enabled(parent, false).unwrap();
+        host.repl.host_npcs.clear();
+        host.peers.get_mut(&1).unwrap().samples.push_back((1.1, at(1.0)));
+        host_side(&mut host, &mut sim, None, (None, None), None, 1.1);
+        assert!(host.repl.poses[&1].is_empty());
+        assert_eq!(enabled(&host), Some(false), "the dirty flag went out between sweeps");
+    }
+
+    #[test]
+    fn a_late_guest_gets_the_enabler_of_a_walker_far_from_its_placement() {
+        let (child, parent) = (FormId(0x3100), FormId(0x3101));
+        let mut table = fnv_sim::RefTable::default();
+        let mut actor = placed_in(child.0, 1, true, Some(parent.0));
+        actor.sig = *b"ACHR";
+        table.refs.insert(child, actor);
+        table.refs.insert(parent, placed_in(parent.0, 1, true, None));
+        let refs = Box::leak(Box::new(table));
+        let forms: &'static fnv_sim::FormStore = Box::leak(Box::default());
+        let mut host = fnv_sim::World::new(forms, refs, Default::default());
+        host.set_enabled(parent, true).unwrap();
+        let mut forced = BTreeSet::new();
+        force_actor(&host, &mut forced, child.0);
+        let mut guest = fnv_sim::World::new(forms, refs, Default::default());
+        sweep_to_guest(&host, &mut guest, &mut Shadow::default(), &forced, Place::Interior(2));
+        assert!(guest.present(child));
+        assert!(!guest.peek(child).unwrap().enabled());
+    }
+
+    #[test]
+    fn a_restarted_stream_needs_a_fresh_actor_space() {
+        let refs: &'static fnv_sim::RefTable = Box::leak(Box::default());
+        let forms: &'static fnv_sim::FormStore = Box::leak(Box::default());
+        let mut sim = nvf_play::sim::SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) };
+        let mut coop = Coop::new(String::new());
+        let pose = ActorPose { reference: 7, feet: [1.0; 3], heading: 0.0, pitch: 0.0, flags: 0, attacks: 0, blocks: 0 };
+        let anim = |space| Change { reference: 7, value: Value::Anim { furniture: 0, weapon: 0, hostile: false, space } };
+        receive(&mut coop, &mut sim, None, &[anim(1)], vec![pose], 1.0);
+        assert!(coop.npcs.contains_key(&7));
+        coop.repl.inbox.push(Event::RelReset { id: 0 });
+        receive(&mut coop, &mut sim, None, &[], vec![pose], 1.1);
+        assert!(!coop.npcs.contains_key(&7));
+        receive(&mut coop, &mut sim, None, &[anim(2)], vec![pose], 1.2);
+        assert_eq!(coop.npcs[&7].samples.back().unwrap().1.space, 2);
+    }
+
+    #[test]
+    fn a_reliable_place_brings_a_leveled_actor_into_an_already_loaded_cell() {
+        const HERE: u32 = 0x2100;
+        const HOLDING: u32 = 0x2200;
+        let id = FormId(0x2300);
+        let mut actor = placed_in(id.0, HOLDING, false, None);
+        actor.sig = *b"ACHR";
+        let mut forms = fnv_sim::FormStore::default();
+        forms.sigs.insert(actor.base, *b"LVLN");
+        let mut table = fnv_sim::RefTable::default();
+        table.refs.insert(id, actor);
+        let forms = Box::leak(Box::new(forms));
+        let refs = Box::leak(Box::new(table));
+        let mut host = fnv_sim::World::new(forms, refs, Default::default());
+        let state = host.get(id).unwrap();
+        state.cell = Some(FormId(HERE));
+        state.pos = [40.0, 50.0, 60.0];
+        let changes = guest_changes(&mut Shadow::default(), &[], &BTreeSet::from([id.0]), |rf| world_values(&host, rf, false), |rf, v| is_authored(&host, rf, v));
+
+        let mut sim = nvf_play::sim::SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) };
+        let mut script = nvf_play::script::ScriptState::over_plugins(&[]);
+        script.rt.as_mut().unwrap().game.loaded_cells.insert(FormId(HERE));
+        let mut coop = Coop::new(String::new());
+        receive(&mut coop, &mut sim, Some(&mut script), &changes, vec![], 1.0);
+        assert_eq!(sim.world.peek(id).unwrap().cell, Some(FormId(HERE)));
+        assert!(script.rt.as_mut().unwrap().game.take_teleported().contains(&id));
+        receive(&mut coop, &mut sim, Some(&mut script), &changes, vec![], 1.1);
+        assert!(script.rt.as_mut().unwrap().game.take_teleported().is_empty(), "unchanged resend");
+        let moved = |cell| Change { reference: id.0, value: Value::Place { cell, pos: [10.0; 3], rot: [0.0; 3], scale: 0.0 } };
+        receive(&mut coop, &mut sim, Some(&mut script), &[moved(HOLDING)], vec![], 1.2);
+        assert!(script.rt.as_mut().unwrap().game.take_teleported().is_empty(), "destination unloaded");
+        let deleted = Change { reference: id.0, value: Value::Enabled { enabled: false, deleted: true } };
+        receive(&mut coop, &mut sim, Some(&mut script), &[deleted, moved(HERE)], vec![], 1.3);
+        assert!(script.rt.as_mut().unwrap().game.take_teleported().is_empty(), "deleted actor");
     }
 
     /// The host's sweep for a guest at `place`, as `host_side` makes it, applied to the
