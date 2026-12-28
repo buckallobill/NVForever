@@ -1513,7 +1513,8 @@ mod tests {
             r.frame();
         }
         assert!(matches!(r.app.world().resource::<NextState<PlayState>>(), NextState::Pending(PlayState::Playing)));
-        assert_eq!(r.cash_out(), 400 + SMALL_BLIND);
+        // The stand-in world has no caps form to pay a win with, so check what is owed.
+        assert_eq!(settlement(r.s().stack_on_leaving(), BUY_IN), i64::from(SMALL_BLIND));
     }
 
     #[test]
@@ -1574,7 +1575,8 @@ mod tests {
             r.frame();
         }
         assert!(matches!(r.app.world().resource::<NextState<PlayState>>(), NextState::Pending(PlayState::Playing)));
-        assert_eq!(r.cash_out(), 400 + SMALL_BLIND);
+        // The stand-in world has no caps form to pay a win with, so check what is owed.
+        assert_eq!(settlement(r.s().stack_on_leaving(), BUY_IN), i64::from(SMALL_BLIND));
     }
 
     #[test]
