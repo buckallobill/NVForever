@@ -4747,6 +4747,7 @@ fn follow_npcs(
         if let Some(was) = coop.ai_was_off.take() {
             coop.parting = false;
             stats.relay = None;
+            stats.local_blast_shoves.clear();
             if let Some(r) = residents.as_deref_mut() {
                 r.remote = None;
             }
