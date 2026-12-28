@@ -78,6 +78,8 @@ pub(super) struct State {
     pub own_picks: BTreeSet<u32>,
     /// Only words not yet accepted by this peer's reliable stream.
     out: BTreeMap<Option<u8>, VecDeque<Pending>>,
+    /// Guest requests share one allowance, including private reports and fresh opens.
+    next_loot: Option<std::time::Instant>,
     /// Takes and puts applied by the host, and refused (both whole: a move applied in part
     /// counts in the first).
     applied: u64,
@@ -446,11 +448,25 @@ impl State {
 
     // A successful push transfers ownership to Reliable, including retransmission.
     // A refusal blocks just this destination, even half way through a batch.
-    fn retry(&mut self, mut push: impl FnMut(Option<u8>, Vec<u8>) -> bool) {
+    fn retry(&mut self, push: impl FnMut(Option<u8>, Vec<u8>) -> bool) {
+        self.retry_at(std::time::Instant::now(), push);
+    }
+
+    fn retry_at(&mut self, now: std::time::Instant, mut push: impl FnMut(Option<u8>, Vec<u8>) -> bool) {
+        // [design] Start with ten sends, then eight a second. Leave room under the
+        // host's 20/10 limit for packets arriving together. Never pace host replies.
+        const STEP: std::time::Duration = std::time::Duration::from_millis(125);
+        let next = &mut self.next_loot;
         self.out.retain(|&to, queue| {
             while let Some(Pending::Shared(word) | Pending::Private(word)) = queue.front() {
+                if to.is_none() && next.is_some_and(|at| at > now + STEP * 9) {
+                    return true;
+                }
                 if !push(to, wire::pack_loot(word)) {
                     return true;
+                }
+                if to.is_none() {
+                    *next = Some(next.unwrap_or(now).max(now) + STEP);
                 }
                 queue.pop_front();
             }
@@ -1154,6 +1170,60 @@ pub(super) mod tests {
         rel.frames(std::time::Instant::now(), 16).into_iter()
             .flat_map(|frame| frame.items)
             .map(|item| wire::unpack_loot(&item).unwrap()).collect()
+    }
+
+    #[test]
+    fn loot_retry_does_not_drain_a_backlog_in_one_tick() {
+        let mut st = State::default();
+        st.queue((1..=21).map(|reference| Loot::Open { reference }).collect());
+        let mut rel = full_stream();
+        st.retry(|_, bytes| rel.push(bytes));
+        rel.acked(MAX_UNACKED as u32);
+        st.retry(|_, bytes| rel.push(bytes));
+        assert_eq!(rel.pending(), 10);
+        assert_eq!(st.out[&None].len(), 11);
+    }
+
+    #[test]
+    fn loot_retry_paces_the_guest_after_a_full_stream() {
+        use nvf_coop::guard::{Guard, Verdict};
+        use std::time::{Duration, Instant};
+        let mut st = State::default();
+        let private = Loot::Request { reference: CAN, moves: vec![(CAPS, -1)] };
+        st.out.entry(None).or_default().push_back(Pending::Private(private.clone()));
+        let mut expected = vec![private];
+        expected.extend((1..=8).flat_map(|reference| [
+            Loot::Open { reference },
+            Loot::Request { reference, moves: vec![(CAPS, -1)] },
+            Loot::Close { reference },
+        ]));
+        st.queue(expected[1..].to_vec());
+        let mut rel = full_stream();
+        st.retry(|_, bytes| rel.push(bytes));
+        let start = Instant::now();
+        rel.acked(MAX_UNACKED as u32);
+        let mut guard = Guard::default();
+        nvf_coop::world::add_world_rules(&mut |k, r| guard.add_rule(k, r));
+        let mut got = Vec::new();
+        for step in 0..=15 {
+            let now = start + Duration::from_millis(step * 125);
+            // Multiple drains at the same instant must share the same credit.
+            for _ in 0..2 {
+                st.retry_at(now, |to, bytes| {
+                    assert_eq!(to, None);
+                    assert_eq!(guard.admit_item(1, &bytes, now), Verdict::Accept);
+                    got.push(wire::unpack_loot(&bytes).unwrap());
+                    rel.push(bytes)
+                });
+            }
+            assert_eq!(got.len(), 10 + step as usize);
+        }
+        assert_eq!(got, expected);
+        assert!(st.out.is_empty());
+        // Even a large host batch goes at once.
+        st.answers(vec![(1, Loot::Refused { reference: CAN }); 25]);
+        st.retry_at(start + Duration::from_secs(2), |to, _| to == Some(1));
+        assert!(st.out.is_empty());
     }
 
     #[test]
