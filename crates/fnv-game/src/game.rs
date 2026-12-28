@@ -3033,6 +3033,8 @@ pub struct Game<'a> {
     /// A co-op host's: the weapon each other player's actor has in hand, as its player last
     /// told it (none: bare hands). Its inventory in this world does not hold it. Not saved.
     pub coop_weapons: BTreeMap<FormId, FormId>,
+    /// Only while testing a guest's knockdown perk conditions, the hit's weapon.
+    pub(crate) coop_perk_weapon: Option<(FormId, FormId)>,
     /// A co-op host's: the player a trigger's script run is on behalf of, while it runs
     /// (another player's actor that walked into a perk trigger or a trigger that only sets
     /// the world up, [`Game::coop_shared_trigger`]): the script's `player` is
@@ -4464,7 +4466,7 @@ pub(crate) const LAMBDA_SNAPSHOT_FORMAT: &str = "fnv.game.state/2-lambda-handles
 /// `fnv_save::remap_json_with`: in a save's JSON such a tuple looks like a list of form
 /// IDs, and the remap must not shorten it when a plugin is gone (#1981). Every such
 /// field is listed, saved or not (`tests/save_pairs.rs` reads the sources for them).
-pub const SAVE_PAIR_FIELDS: [&str; 14] = ["coop_trigger_run", "trespassing", "then", "tape_playing", "talking_through", "farewell_then", "farewell_said", "set_climate", "recipe_menu", "item_running", "poison_asked", "set_aside", "line_after_menu", "greeted_in"];
+pub const SAVE_PAIR_FIELDS: [&str; 15] = ["coop_trigger_run", "coop_perk_weapon", "trespassing", "then", "tape_playing", "talking_through", "farewell_then", "farewell_said", "set_climate", "recipe_menu", "item_running", "poison_asked", "set_aside", "line_after_menu", "greeted_in"];
 
 /// What the default action of the player's own activation did
 /// ([`Game::default_activation_by_hand`]).
@@ -5134,6 +5136,7 @@ impl<'a> Game<'a> {
             coop_actors: BTreeMap::new(),
             coop_player_perks: BTreeMap::new(),
             coop_weapons: BTreeMap::new(),
+            coop_perk_weapon: None,
             coop_acting: None,
             coop_notices: Vec::new(),
             coop_player_vars: BTreeMap::new(),
