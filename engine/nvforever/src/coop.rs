@@ -1203,6 +1203,17 @@ impl Coop {
         self.peers.get(&id).map_or(PUPPET_REF + id as u32, |p| p.reference(id))
     }
 
+    /// A contest drink needs a live puppet here, including on the host where it
+    /// can have a world actor's reference. Never replay it on a returning peer.
+    pub(crate) fn drinking_puppet(&self, id: u8, here: &Location) -> Option<(u32, Entity)> {
+        let p = self.peers.get(&id)?;
+        // A rebuilt stand-in can share this reference until one_body_each runs.
+        let root = p.root?;
+        let s = p.newest()?;
+        (s.place == place_of(here) && !p.lost && !s.loading() && !s.has(flag::DOWN) && !s.has(flag::LYING) && p.rising.is_none())
+            .then(|| (p.reference(id), root))
+    }
+
     pub(crate) fn is_host(&self) -> bool {
         self.link.as_ref().is_some_and(Link::is_host)
     }
@@ -7664,6 +7675,85 @@ mod tests {
         app.world_mut().resource_mut::<Coop>().peers.get_mut(&1).unwrap().lost = true;
         app.update();
         assert!(wants(&app).is_empty(), "lost");
+    }
+
+    #[test]
+    fn a_contest_sip_only_plays_on_the_kept_body_before_cleanup() {
+        use crate::anim_objects::{hold, AnimObjects, HeldObjects};
+        use crate::idles::{ActorIdle, PlayerIdles};
+        use fnv_game::drink_contest::{Drinker, Event as DrinkAction, Who as DrinkerId};
+        use nvf_play::drink_contest::{Drink, DrinkEvent, DrinkLink, DrinkScreen, DrinkStart};
+        let bar = &fnv_game::drink_table::BARS[0];
+        let here = Location { world: 7, interior: Some(41) };
+        let script = nvf_play::script::ScriptState::over_plugins_with(&[], |data| {
+            data.edids.insert(bar.cell.to_ascii_lowercase(), FormId(41));
+            data.idles.insert(FormId(42), fnv_game::data::IdleDef { model: Some("sip.kf".into()), ..default() });
+        });
+        let mut parts = ActorParts::default();
+        parts.insert_test_clip("meshes/sip.kf", nvf_assets::anim_play::Clip::from_sequence(&fnv_nif::anim::Sequence {
+            block: 0, name: Some("Sip".into()), start_time: 0.0, stop_time: 1.0, frequency: 1.0,
+            cycle_type: 2, accum_root_name: None, text_keys: Vec::new(), tracks: Vec::new(),
+        }));
+        let mut games = nvf_play::extra_games::ExtraGames::default();
+        games.set_own(true);
+        let bottle = bar.bottle().0;
+        let drinkers = [3, 0].into_iter().map(|id| Drinker { who: DrinkerId::Player(id), name: String::new(), endurance: 5 }).collect();
+        let start = DrinkStart { bottle, drinkers, seed: 7, stake: 0 };
+        let screen = DrinkScreen(Some(Drink::new(&start, &DrinkLink { on: true, local: Some(1), ..default() }, 0.0)));
+        let shrink = DrinkEvent { bottle, tick: 1, event: DrinkAction::Shrink { slot: 0, step: 1, radius: 0.5 } };
+        let actor = 0xFF00_0003;
+        let mut coop = Coop::new(String::new());
+        let peer = coop.peers.entry(3).or_default();
+        peer.actor = Some(FormId(actor));
+        peer.spawned = true;
+        peer.samples.push_back((0.0, PlayerState::at(place_of(&here), [0.0; 3], 0.0)));
+        let mut app = App::new();
+        app.insert_resource(coop).add_systems(Update, one_body_each.after(hold));
+        crate::particles::model_ctx_resources(app.world_mut());
+        app.insert_resource(here).insert_resource(script).insert_resource(parts).insert_resource(screen).insert_resource(games)
+            .insert_resource(AnimObjects::for_test(42, "aoDrinkingStandingA"))
+            .init_resource::<Time>().init_resource::<PlayerIdles>()
+            .add_message::<DrinkEvent>().add_message::<ActorHit>().add_message::<nvf_play::combat::ForcedHitReaction>()
+            .add_plugins(crate::drink_stage::DrinkStagePlugin).add_systems(Update, hold);
+        let spare = app.world_mut().spawn((rig(actor), RefVisual(actor))).id();
+        app.world_mut().write_message(shrink);
+        app.update();
+        assert!(app.world().get::<ActorIdle>(spare).is_none(), "no root yet");
+
+        let kept = app.world_mut().spawn((rig(actor), RefVisual(actor), Puppet)).id();
+        app.world_mut().resource_mut::<Coop>().peers.get_mut(&3).unwrap().root = Some(kept);
+        app.world_mut().write_message(shrink);
+        app.update();
+        assert!(app.world().get_entity(spare).is_err());
+        let idle = app.world().get::<ActorIdle>(kept).unwrap();
+        assert_eq!(idle.0.playing().unwrap().idle, 42);
+        assert!(app.world().get::<HeldObjects>(kept).is_some());
+        app.insert_resource(Loading { cover: true, ..default() });
+        app.update();
+        assert!(app.world().get::<ActorIdle>(kept).unwrap().0.is_empty());
+        assert!(app.world().get::<HeldObjects>(kept).is_none());
+    }
+
+    #[test]
+    fn a_contest_sip_follows_the_live_puppet_reference_only_here() {
+        let mut coop = Coop::new(String::new());
+        let here = Location { world: 7, interior: None };
+        let up = PlayerState::at(place_of(&here), [0.0; 3], 0.0);
+        assert_eq!(coop.drinking_puppet(2, &here), None);
+        coop.peers.entry(2).or_default().samples.push_back((0.0, up));
+        assert_eq!(coop.drinking_puppet(2, &here), None);
+        coop.peers.get_mut(&2).unwrap().root = Some(Entity::PLACEHOLDER);
+        assert_eq!(coop.drinking_puppet(2, &here), Some((PUPPET_REF + 2, Entity::PLACEHOLDER)));
+        coop.peers.get_mut(&2).unwrap().actor = Some(FormId(57));
+        assert_eq!(coop.drinking_puppet(2, &here), Some((57, Entity::PLACEHOLDER)));
+        for state in [PlayerState { place: Place::Exterior(8), ..up }, PlayerState { flags: flag::LYING, ..up }, PlayerState { flags: flag::DOWN, ..up }] {
+            coop.peers.get_mut(&2).unwrap().samples.push_back((1.0, state));
+            assert_eq!(coop.drinking_puppet(2, &here), None);
+        }
+        let p = coop.peers.get_mut(&2).unwrap();
+        p.samples.push_back((2.0, up));
+        p.lost = true;
+        assert_eq!(coop.drinking_puppet(2, &here), None);
     }
 
     /// A peer's optional-lane item use reaches its puppet once while the peer is here and
