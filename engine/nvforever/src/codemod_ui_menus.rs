@@ -2251,7 +2251,7 @@ fn rebuild_diagram_ui(
         let own = rgba_to_color(l.color).to_srgba();
         let mut colour = if hud && own.red.min(own.green).min(own.blue) > 0.99 { amber(255.0).with_alpha(own.alpha) } else { own.into() };
         if chosen == Some(part) {
-            colour = colour.mix(&Color::WHITE, 0.55).with_alpha(1.0);
+            colour = colour.mix(&Color::WHITE, 0.35).with_alpha(1.0);
         }
         pictures.push((part.to_owned(), image, colour));
     }
