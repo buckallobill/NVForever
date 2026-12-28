@@ -1,0 +1,17 @@
+[[scenario]]
+name = "mess-hall-meals-on-tables"
+manual = "mess_hall_meals.png: every plate that is in view lies on its table"
+source = "#8593 (player report R-UNLTN63F, 0.10.2): in the Hoover Dam mess hall (0x00175D68) plates hung about 37 units above the tables the engineers eat at; docs/spec-notes/idles.md §10"
+note = "The table tops stand 56.5 above the floor [observed: fnvtool phys cell --ray, 0x00137BF2 and 0x00137C79]. At 12:00 the engineers set off for lunch and sit down after about 60 s, so the run is long [observed 2026-12-27, a joint build with this change: several plates at 55.6, on the tables in the picture]"
+areas = ["idles", "residents"]
+paths = ["engine/nvforever/src/anim_objects.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_LOOK = "90:0:-18", NVF_PLAY_TEST_SHOTS = "100:mess_hall_meals.png" }
+args = ["--cell", "0x00175D68", "--play", "--pos=5980,6080,11700", "--no-voice", "--no-messages", "--hour", "12", "--size", "1280x720"]
+run_seconds = 110
+expect = [
+  { re = 'anim object: \S+ holds meshes\\animobjects\\aogenericmeal\.nif on Bip01 NonAccum', min = 1, label = "someone eats at a table" },
+  { re = 'anim object: \S+ meshes\\animobjects\\aogenericmeal\.nif lies 5[56]\.\d above the root', min = 1, label = "a plate at the table top's height" },
+]
+forbid = [
+  { re = 'anim object: \S+ meshes\\animobjects\\aogenericmeal\.nif lies (?!5[56]\.\d )', label = "a plate at any other height" },
+]

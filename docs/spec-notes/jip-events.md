@@ -69,7 +69,7 @@ page below].
 | SetOnFastTravelEventHandler | — | the marker reference travelled to (not always a MapMarker-based reference, form 0x10; the page shows following linked children to the real marker) | the player fast-travels [documented] |
 | SetOnCraftingEventHandler | — | item base form, quantity | an item is made in the Recipe menu [documented] |
 | SetOnPCTargetChangeEventHandler | — | the new target actor, or null | the actor under the reticle changes (range: fAutoAimMaxDistance) [documented] |
-| SetOnKeyDownEventHandler / …KeyUp… | DirectX scancode | the key | a key is pressed / released. Fires even when the key is disabled with DisableKey [documented] |
+| SetOnKeyDownEventHandler / …KeyUp… | DirectX scancode (optional: omitting the filter matches any key; explicit `0` matches `0` only and is not a wildcard [observed: `port-key-zero.md`, committed probe `tools/capture/probes/jip_key_zero/`]) | the key | a key is pressed / released. Fires even when the key is disabled with DisableKey [documented] |
 | SetOnControlDownEventHandler / …ControlUp… | control code | the control | a control is pressed / released [documented] |
 | SetOnTriggerDownEventHandler / …TriggerUp… | 0 left, 1 right | the trigger | a controller trigger is pressed / released [documented; Controller.xml] |
 | SetOnMenuOpenEventHandler / …MenuClose… | menu ID (optional: any menu) | the menu ID | a menu opens / closes. It must be a **specific** menu ID: a menu *type* such as 1 errors or crashes [documented] |

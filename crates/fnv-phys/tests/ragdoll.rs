@@ -62,6 +62,15 @@ fn start<'a>(form_id: u32, ragdoll: &'a Arc<Ragdoll>, nodes: &'a [Iso]) -> Ragdo
     RagdollStart { form_id, ragdoll, scale: 1.0, nodes, velocity: [0.0; 3], parts: &[], asleep: false }
 }
 
+/// A hollow box of triangles, `h` from its centre to each side.
+fn box_shell(h: f32) -> Shape {
+    let vertices = (0..8).map(|i| [0, 1, 2].map(|b| if i >> b & 1 == 1 { h } else { -h })).collect();
+    // The corners of each side, around it.
+    let sides = [[0u32, 1, 3, 2], [4, 5, 7, 6], [0, 1, 5, 4], [2, 3, 7, 6], [0, 2, 6, 4], [1, 3, 7, 5]];
+    let triangles: Vec<_> = sides.iter().flat_map(|q| [[q[0], q[1], q[2]], [q[0], q[2], q[3]]]).collect();
+    Shape::TriMesh { vertices, materials: vec![0; triangles.len()], triangles }
+}
+
 fn nodes(w: &PhysWorld, id: u32) -> Vec<Iso> {
     w.ragdoll_nodes(id).unwrap().into_iter().map(|b| b.map(|b| Iso { translation: b.translation, rotation: b.rotation }).unwrap()).collect()
 }
@@ -853,6 +862,34 @@ fn an_object_ragdoll_swings_from_its_fixed_anchor() {
         assert!((n[1].translation[2] - 300.0).abs() < 1e-3, "the anchor stays: {:?}", n[1].translation);
     }
     assert!(lowest < 260.0, "the arm swung down: lowest end at z {lowest}");
+}
+
+/// #10116: a chain whose top link starts inside the fixed body its own reference keeps (a
+/// hollow mesh, as the game's are) falls free of it, and still lands on the ground; inside
+/// another reference's body it is held as before.
+#[test]
+fn an_object_ragdoll_falls_out_of_its_own_fixed_body() {
+    const CHAIN: u32 = 0x0010_0AAA;
+    let run = |around: u32| {
+        let mut w = ground();
+        let mut mount = body("mount", box_shell(8.0), 0.0, [0.0; 3]).object;
+        mount.motion = Motion::Static;
+        w.add_ref(&RefPose { form_id: around, position: [0.0, 0.0, 300.0], rotation: Iso::IDENTITY.rotation, scale: 1.0 }, &[mount]);
+        let mut link = body("link", Shape::Sphere { radius: 5.0 }, 5.0, [0.0, 0.0, 300.0]);
+        let mut weight = body("weight", Shape::Sphere { radius: 10.0 }, 100.0, [0.0, 0.0, 270.0]);
+        (link.object.motion, weight.object.motion) = (Motion::Dynamic, Motion::Dynamic);
+        let rag = Arc::new(Ragdoll { bodies: vec![link, weight], joints: vec![joint(0, 1, [0.0, 0.0, -30.0], [0.0; 3], JointKind::Ball)], problems: vec![] });
+        let rest: Vec<Iso> = rag.bodies.iter().map(|b| b.rest()).collect();
+        w.add_object_ragdoll(&start(CHAIN, &rag, &rest));
+        for _ in 0..90 {
+            w.step();
+        }
+        nodes(&w, CHAIN)[1].translation[2]
+    };
+    let own = run(CHAIN);
+    assert!((0.0..60.0).contains(&own), "the weight lies on the ground: z {own}");
+    let other = run(0x0010_0BBB);
+    assert!(other > 200.0, "held up by another reference's body: z {other}");
 }
 
 /// A placed object's joint that starts outside its limits (the swinging log's rear chain

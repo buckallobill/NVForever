@@ -431,3 +431,58 @@ fn own_explosion_spares_player_and_optionally_non_hostiles() {
     assert!(g.kill(ROCK_REF, None));
     assert!(!g.own_explosion_spares(ROCK_REF));
 }
+
+/// `THUG_REF` fighting the player, as a measured fight leaves it.
+fn thug_fights_player(g: &mut Game) {
+    use fnv_game::awareness::{State, Target};
+    let a = g.awareness.actors.entry(THUG_REF).or_default();
+    a.state = State::Combat;
+    a.fighting = Some(FormId::PLAYER_REF);
+    let target = Target { band: fnv_game::detection::Band::Detected, value: 100.0, at: [0.0; 3], detected: Some(0.0), hidden_since: None };
+    a.targets.insert(FormId::PLAYER_REF, target);
+}
+
+/// An enemy knocked down keeps its red compass mark and name until it is up and after
+/// (#10202), though it can attack no one meanwhile; a neutral one gets none.
+#[test]
+fn an_enemy_knocked_down_still_shows_as_one() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.extra.entry(THUG_REF).or_default().actor_values.insert(fnv_game::actor_values::AGGRESSION, 2.0);
+    assert!(g.would_attack_player_in_view(THUG_REF));
+    push(&mut g, Some(HERO_REF), THUG_REF, 10.0);
+    push(&mut g, Some(THUG_REF), HERO_REF, 10.0);
+    assert!(g.is_out_cold(THUG_REF) && g.is_out_cold(HERO_REF));
+    assert!(!g.would_attack(THUG_REF, FormId::PLAYER_REF), "it cannot fight");
+    assert!(g.would_attack_player_in_view(THUG_REF));
+    assert!(!g.would_attack_player_in_view(HERO_REF), "a neutral one on the ground");
+    // Held down by a script as well, or dead: no enemy.
+    g.extra.get_mut(&THUG_REF).unwrap().unconscious = true;
+    assert!(!g.would_attack_player_in_view(THUG_REF));
+    g.extra.get_mut(&THUG_REF).unwrap().unconscious = false;
+    assert!(g.would_attack_player_in_view(THUG_REF));
+    g.kill(THUG_REF, None);
+    assert!(!g.would_attack_player_in_view(THUG_REF));
+}
+
+/// One out cold shows as an enemy only while its fight with the player goes on; one
+/// knocked down keeps the fight that nothing but the fight itself explains.
+#[test]
+fn an_enemy_out_cold_shows_as_one_only_while_its_fight_lasts() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.extra.entry(THUG_REF).or_default().actor_values.insert(fnv_game::actor_values::AGGRESSION, 2.0);
+    thug_fights_player(&mut g);
+    assert!(g.knock_out(THUG_REF, Cause::Fatigue, None));
+    assert!(g.would_attack_player_in_view(THUG_REF), "still in combat");
+    g.awareness.actors.remove(&THUG_REF);
+    assert!(!g.would_attack_player_in_view(THUG_REF), "out cold, its fight over");
+
+    let mut g = game(&f);
+    g.extra.entry(THUG_REF).or_default().actor_values.insert(fnv_game::actor_values::AGGRESSION, 0.0);
+    thug_fights_player(&mut g);
+    assert!(g.knock_out(THUG_REF, Cause::KnockedDown, None));
+    assert!(g.would_attack_player_in_view(THUG_REF));
+    g.awareness.actors.remove(&THUG_REF);
+    assert!(!g.would_attack_player_in_view(THUG_REF));
+}

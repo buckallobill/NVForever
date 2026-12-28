@@ -499,6 +499,8 @@ fn jip_hit_info_queries_cover_projectile_melee_explosion_fatigue_base_and_3d_dat
     assert_eq!(q(&mut g, "SetFunctionValue (Ar_Size (GuardRef.GetHit3DData 1))"), XVal::Num(-1.0));
     assert_eq!(q(&mut g, "SetFunctionValue (Ar_Size (GuardRef.GetHit3DData 2))"), XVal::Num(-1.0));
 
+    assert_eq!(q(&mut g, "SetFunctionValue (GuardRef.GetHitAttacker)"), XVal::Ref(0));
+
     // Register an OnHit handler that captures all JIP hit-info getters before health damage applies.
     q(
         &mut g,
@@ -562,6 +564,8 @@ fn jip_hit_info_queries_cover_projectile_melee_explosion_fatigue_base_and_3d_dat
             ..HitInfo::default()
         },
     );
+    assert_eq!(q(&mut g, "SetFunctionValue (GuardRef.GetHitWeapon)"), XVal::Ref(PISTOL));
+    assert_eq!(q(&mut g, "SetFunctionValue (GuardRef.GetHitAttacker)"), XVal::Ref(FormId::PLAYER_REF.0));
     assert_eq!(aux_ref(&mut g, "*hi_proj", 0), proj_ref);
     assert_eq!(aux_flt(&mut g, "*hi_base", 0), 222.0);
     assert_eq!(aux_flt(&mut g, "*hi_fat", 0), 125.0);

@@ -148,6 +148,26 @@ fn dof_ramp(z: f32) -> f32 {
     return select(0.0, 1.0, x >= d);
 }
 
+// The share of the depth of field a point takes (before its strength). A multisampled
+// picture's edge pixel is a mix of what its samples saw, so its share is the mix of theirs
+// [design, #10228]: by sample 0 alone (at 4x it lies near the pixel's top) a mixed pixel was
+// all blurred or all sharp, a line one pixel high along the level edges of what is blurred.
+// nvf-shader-tests dof_samples.rs mirrors this on the CPU.
+fn dof_share(uv: vec2<f32>) -> f32 {
+@if(MULTISAMPLED) {
+    let p = depth_texel(uv);
+    let samples = i32(textureNumSamples(depth));
+    var sum = 0.0;
+    for (var i = 0; i < samples; i++) {
+        let d = textureLoad(depth, p, i);
+        sum += dof_ramp(select(grade.dof_mode.z / max(d, 1.0e-30), 1.0e30, d <= 0.0));
+    }
+    return sum / f32(samples);
+}
+@if(!MULTISAMPLED)
+    return dof_ramp(view_distance(uv));
+}
+
 fn blur(uv: vec2<f32>, dir: vec2<f32>) -> vec4<f32> {
     let centre = textureSampleLevel(screen, screen_sampler, uv, 0.0);
     if near(uv) {
@@ -157,7 +177,7 @@ fn blur(uv: vec2<f32>, dir: vec2<f32>) -> vec4<f32> {
     if grade.dof.x == 0.0 {
         return base;
     }
-    let w = grade.dof.x * dof_ramp(view_distance(uv));
+    let w = grade.dof.x * dof_share(uv);
     if w == 0.0 {
         return base;
     }

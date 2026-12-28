@@ -283,6 +283,13 @@ fn note_notices(mut script: Option<ResMut<crate::script::ScriptState>>, mut corn
     }
 }
 
+/// Whether a script moved the original's message area off the screen (`Messages` far above
+/// or left of it, a mod showing the messages itself): the hand-built area is hidden then
+/// too, its clock running [design: 1000 units, well past any place on the screen].
+fn moved_away(g: &fnv_game::Game) -> bool {
+    ["x", "y"].iter().any(|t| g.ui_tree.get_float(&format!("HUDMainMenu/Messages/{t}")).is_some_and(|v| v < -1000.0 || v > 10000.0))
+}
+
 // The area's root; the marker lives with the tile HUD's, which hides it while the HUD is
 // drawn from tiles (`crate::tiles::vanilla::hide_hand_built`).
 pub(crate) use crate::tiles::vanilla::MessagesArea as AreaRoot;
@@ -383,9 +390,10 @@ fn draw(
     // rest of the HUD (`crate::photo_mode`; its "Photo saved" is its own).
     let photo = photo.is_some_and(|p| p.on);
     let held = held(panel.view.is_some(), state.map(|s| *s.get()), driven.is_some_and(|d| d.0), cut || photo);
+    let away = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| moved_away(&rt.game));
     if !despawned {
         for (_, mut v) in &mut roots {
-            v.set_if_neq(if held { Visibility::Hidden } else { Visibility::Inherited });
+            v.set_if_neq(if held || away { Visibility::Hidden } else { Visibility::Inherited });
         }
     }
     let sync_count = |script: &mut Option<ResMut<crate::script::ScriptState>>, total: usize| {

@@ -4,8 +4,9 @@ source = "owner 2026-11-01 (local editor design §21.2 item 4): under Mod Organi
 areas = ["editor"]
 paths = ["engine/nvf-play/src/editor.rs", "crates/fnv-install/src/mo2.rs"]
 # NVF_PLAY_TEST_EDITOR_MO2 stands in for MO2 (sessions cannot start it): a fresh instance
-# folder gets profile Smoke, no mods, so a new plugin goes to its overwrite folder.
-env = { NVFOREVER_HOME = "editor-home-mo2", NVF_PLAY_TEST_EDITOR = "1", NVF_PLAY_TEST_EDITOR_REPLACE = "1", NVF_PLAY_TEST_EDITOR_MO2 = "editor-mo2", NVF_PLAY_TEST_GOTO = "1:-68375:4800:8600", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "16:editor;17:editor select 0010A202;17.5:editor move 64 0 0;18:editor save EditMo2;19:editor;19.5:close" }
+# folder gets profile Smoke, no mods, so a new plugin goes to its overwrite folder. The
+# folder is `smoke/editor-mo2` under the run's, so the paths below hold whatever `--out` is.
+env = { NVFOREVER_HOME = "editor-home-mo2", NVF_PLAY_TEST_EDITOR = "1", NVF_PLAY_TEST_EDITOR_REPLACE = "1", NVF_PLAY_TEST_EDITOR_MO2 = "smoke/editor-mo2", NVF_PLAY_TEST_GOTO = "1:-68375:4800:8600", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "16:editor;17:editor select 0010A202;17.5:editor move 64 0 0;18:editor save EditMo2;19:editor;19.5:close" }
 args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700", "--no-voice"]
 run_seconds = 22
 expect = [

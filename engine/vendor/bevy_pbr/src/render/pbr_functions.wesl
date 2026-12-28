@@ -1123,6 +1123,13 @@ fn nvf_apply_pbr_lighting(
         // note point and spot lights aren't skippable, as the relevant lights are filtered in `assign_lights_to_clusters`
         let light = &view_bindings::lights.directional_lights[i];
 
+        // NVForever (#5883): the first-person arms shade light exists only for SHADE_LIGHT
+        // materials; skip its shadow fetch and lighting on every world pixel.
+        @if(!SHADE_LIGHT)
+        if ((*light).flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_NVF_ARMS_SHADE_BIT) != 0u {
+            continue;
+        }
+
         // If we're lightmapped, disable diffuse contribution from the light if
         // requested, to avoid double-counting light.
         @if(LIGHTMAP)

@@ -4,26 +4,31 @@
 //! visibility's, the ambient occlusion's, the subsurface scattering's, the bounce light's and
 //! the RT lamp shadows' hooks, and the reflection gate or pairing).
 //!
-//! `every_run_composes_what_the_patches_made` is the refactor's proof: for every set of run-wide
-//! choices it resolves the vendored file's `NVF_LIGHTS_*` conditions the way Bevy's shader cache
-//! does (WESL conditional translation), and compares the result with what the frozen patchers
-//! (`legacy_pbr_hooks/`) made of the file they were written against. Both are compared as WESL
-//! syntax trees (comments and layout aside): once with every other condition kept as written, and
-//! again with each of 64 seeded assignments of all the conditions' flags. It is pinned to the
-//! file as it was vendored when the hooks went in: a later intended change to
-//! `pbr_functions.wesl` makes it fail, and then this one test (with `legacy_pbr_hooks/`) is to be
-//! deleted; the other tests here keep the hooks checked.
+//! The frozen legacy-patcher comparison (`legacy_pbr_hooks/`) was deleted when #5883 added
+//! its intended `pbr_functions.wesl` change; the tests here keep the hooks checked against
+//! WESL's conditional translation and Naga validation.
 
-use crate::legacy_pbr_hooks;
 use crate::support;
 
-use legacy_pbr_hooks::Run;
 use support::production_hook_resolve::resolve;
 use support::Compiler;
 use std::collections::BTreeSet;
 
 use wesl::syntax::TranslationUnit;
 use wesl::{Feature, Features};
+
+/// One run's choices that decided which patches went in (lights.rs `patch_display_sum`).
+#[derive(Clone, Copy, Debug)]
+struct Run {
+    /// Physical lighting (`nvf_assets::authored::physical_pbr`), else the display-value sum.
+    physical: bool,
+    /// `nvf_assets::authored::sss_enabled`.
+    sss: bool,
+    /// The RT lamp shadows' hard arm (`rt_shadows::arm() == Arm::Hard`; display-value only).
+    rt_hard: bool,
+    /// Physical lighting with the reflection cube (`reflection_cube::enabled`): the pairing.
+    pairing: bool,
+}
 
 const VENDORED: &str = include_str!("../../vendor/bevy_pbr/src/render/pbr_functions.wesl");
 
@@ -122,49 +127,6 @@ fn keep_all_but(run: &[&str]) -> Features {
         features.set(def, run.contains(&def));
     }
     features
-}
-
-#[test]
-fn every_run_composes_what_the_patches_made() {
-    // (what the run is called, the defs lights.rs gives, the text the patchers made)
-    let mut cases = Vec::new();
-    for run in runs() {
-        cases.push((format!("{run:?}"), run_defs(run), legacy_pbr_hooks::patched(run)));
-    }
-    let vendored = VENDORED.replace("\r\n", "\n");
-    for (name, defs, patched) in &cases {
-        assert!(!patched.contains("NVF_LIGHTS_"), "{name}: the patchers never named a run def");
-        // Every other condition kept as written.
-        let old = translated(patched, &Features { default: Feature::Keep, ..Default::default() });
-        let new = translated(&vendored, &keep_all_but(defs));
-        assert!(old == new, "{name}, other conditions kept: {}", first_difference(&old, &new));
-        // Every flag set: 64 assignments from a fixed seed, the run defs as the run has them.
-        let names: Vec<String> =
-            flags(patched).union(&flags(&vendored)).filter(|f| !RUN_DEFS.contains(&f.as_str())).cloned().collect();
-        let mut seed = 0x6219_u64;
-        for round in 0..64 {
-            let mut features = Features::default();
-            for def in RUN_DEFS {
-                features.set(def, defs.contains(&def));
-            }
-            let mut assignment = Vec::new();
-            for flag in &names {
-                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                let on = match round {
-                    0 => false,
-                    1 => true,
-                    _ => (seed >> 33) & 1 == 1,
-                };
-                features.set(flag, on);
-                if on {
-                    assignment.push(flag.as_str());
-                }
-            }
-            let old = translated(patched, &features);
-            let new = translated(&vendored, &features);
-            assert!(old == new, "{name}, flags on {assignment:?}: {}", first_difference(&old, &new));
-        }
-    }
 }
 
 /// The text resolver nvforever's tests read the hooks with (lights/hook_resolve.rs) gives what

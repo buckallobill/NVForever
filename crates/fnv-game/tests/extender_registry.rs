@@ -1,9 +1,10 @@
-//! The ratchet on the registry of implemented extender functions (#7895).
+//! The ratchet on the registry of reachable extender functions (#7895).
 //!
 //! `crates/fnv-game/data/extender_registry.tsv` lists every extender name and alias of
 //! the function catalogue (`schemas/script/functions.json`, family `extender`) that
-//! reaches a handler, with its owner (`fnv_extender::nvse::extender_registry`). This test
-//! probes each catalogue name on an empty game (`fnv_extender::nvse::probe_handler`), retrying
+//! reaches a handler, with its owner and manual implementation review
+//! (`fnv_extender::nvse::extender_entries`). This test probes each catalogue name on an
+//! empty game (`fnv_extender::nvse::probe_handler`), retrying
 //! unresolved setters with arguments. It fails when:
 //! - a listed name reaches no handler any more, or another owner (an implementation was
 //!   dropped or moved: edit the list in the same change, so review sees it);
@@ -12,8 +13,8 @@
 //! - the list is not sorted, repeats a name, names an unknown owner, or lists a name the
 //!   catalogue no longer has.
 //!
-//! To write the list from what the code answers now (then read the diff before
-//! committing: every removed line is a function that no longer works):
+//! Regenerate names and owners, preserving reviews by name. Check the diff for
+//! dropped commands and revisit the status of any command that changed owners.
 //!
 //! ```text
 //! NVF_BLESS_EXTENDER_REGISTRY=1 cargo test --release --locked -p fnv-game --test extender_registry
@@ -56,16 +57,39 @@ fn catalogue_names(catalogue: &serde_json::Value) -> BTreeSet<String> {
 }
 
 const HEADER: &str = "\
-# The registry of implemented extender functions (#7895): every extender name and alias of
-# schemas/script/functions.json that reaches a handler, lower case, a tab, and its owner:
-# the dispatcher of fnv_extender::nvse::NVSE_DISPATCHERS that answers it (named by module),
-# `call` (nvse::call's own arms) or `script` (the script VM, Game::ext_call's handlers or
-# the compiler's flow statements). nvse::call reads it to go straight to a dispatcher.
-# The test crates/fnv-game/tests/extender_registry.rs checks it against the code: a name
-# that stops reaching its owner fails it, so dropping an implementation needs this file
-# edited in the same change. To write it from the code (read the diff before committing):
+# Reachable extender names and aliases from schemas/script/functions.json (#7895).
+# Tab-separated columns: name, owner, status, note. See docs/design/extender-compat.md §5.1.
+# Owner (a dispatcher of fnv_extender::nvse::NVSE_DISPATCHERS, `call`, or `script`)
+# controls dispatch. Status and note record a manual review of this spelling.
+# New names start as unreviewed with a dash for the note. Review changes of owner.
+# Regenerate names and owners, preserving reviews by name, then inspect the diff:
 #   NVF_BLESS_EXTENDER_REGISTRY=1 cargo test --release --locked -p fnv-game --test extender_registry
 ";
+
+/// Only name and owner come from probing. Preserve the review even when a handler moves.
+fn render(actual: &BTreeMap<&str, &str>, previous: &[nvse::ExtenderEntry]) -> String {
+    let reviews: BTreeMap<_, _> = previous.iter().map(|e| (e.name, (e.status, e.note))).collect();
+    assert_eq!(reviews.len(), previous.len(), "duplicate extender name, refusing to overwrite reviews");
+    let mut text = HEADER.to_string();
+    for (name, owner) in actual {
+        let (status, note) = reviews.get(name).copied().unwrap_or((nvse::ExtenderStatus::Unreviewed, None));
+        writeln!(text, "{name}\t{owner}\t{}\t{}", status.as_str(), note.unwrap_or("-")).unwrap();
+    }
+    text
+}
+
+#[test]
+fn regenerating_preserves_reviews_and_defaults_new_names_to_unreviewed() {
+    let old = nvse::ExtenderEntry {
+        name: "moved",
+        owner: OWNER_SCRIPT,
+        status: nvse::ExtenderStatus::Partial,
+        note: Some("Only the first slot works."),
+    };
+    let actual = BTreeMap::from([("moved", OWNER_CALL), ("new", OWNER_SCRIPT)]);
+    let output = render(&actual, &[old]);
+    assert_eq!(output.strip_prefix(HEADER).unwrap(), "moved\tcall\tpartial\tOnly the first slot works.\nnew\tscript\tunreviewed\t-\n");
+}
 
 #[test]
 fn extender_registry_matches_what_the_code_answers() {
@@ -79,6 +103,9 @@ fn extender_registry_matches_what_the_code_answers() {
     let refs = RefTable::build(&lo, &schema);
     let data = GameData::build(&lo, &schema, table, &catalogue, &refs);
     let mut g = fnv_extender::new_game(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+
+    // Validate the embedded rows before suppressing the panic hook or writing any file.
+    let entries = nvse::extender_entries();
 
     // Probe every catalogue name; a handler that panics took the name (quietly here).
     let names = catalogue_names(&catalogue);
@@ -116,26 +143,14 @@ fn extender_registry_matches_what_the_code_answers() {
     std::panic::set_hook(hook);
 
     if std::env::var_os(BLESS).is_some_and(|v| v == "1") {
-        let mut text = HEADER.to_string();
-        for (name, owner) in &actual {
-            writeln!(text, "{name}\t{owner}").unwrap();
-        }
-        std::fs::write(registry_path(), text).unwrap();
-        assert!(problems.is_empty(), "the list is written, but:\n{}", problems.join("\n"));
+        assert!(problems.is_empty(), "refusing to write an ambiguous registry:\n{}", problems.join("\n"));
+        std::fs::write(registry_path(), render(&actual, entries)).unwrap();
         return;
     }
 
     // The file's own shape.
     let owners: BTreeSet<&str> = nvse::dispatcher_names().chain([OWNER_CALL, OWNER_SCRIPT]).collect();
     assert_eq!(owners.len(), nvse::dispatcher_names().count() + 2, "two dispatchers share a name, or one is named `call`/`script`");
-    let text = nvse::EXTENDER_REGISTRY_TSV;
-    let data_lines = text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#'));
-    for line in data_lines {
-        let ok = line.split_once('\t').is_some_and(|(n, o)| !n.is_empty() && n == n.to_ascii_lowercase() && !o.contains('\t'));
-        if !ok {
-            problems.push(format!("not `name<TAB>owner` in lower case: {line:?}"));
-        }
-    }
     let listed = nvse::extender_registry();
     for pair in listed.windows(2) {
         if pair[0].0 >= pair[1].0 {
@@ -162,7 +177,7 @@ fn extender_registry_matches_what_the_code_answers() {
     }
     for (name, owner) in &actual {
         if !listed.contains_key(name) {
-            problems.push(format!("{name}: reaches a handler ({owner}) and is not listed: add `{name}\t{owner}`"));
+            problems.push(format!("{name}: reaches a handler ({owner}) and is not listed: add `{name}\t{owner}\tunreviewed\t-`"));
         }
     }
     assert!(

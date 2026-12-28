@@ -1319,6 +1319,9 @@ fn an_assault_alarm_without_a_faction_turns_the_caller() {
 fn an_assault_alarm_after_the_factions_members_were_killed_turns_nobody() {
     let f = fixture();
     let mut g = game(&f);
+    let count = eval_num(&mut g, "GetNumRefs 200 0");
+    assert!(count > 0.0);
+    assert_eq!(eval_num(&mut g, "Ar_Size (GetRefs 200 0)"), count);
     let script = "Begin Function { }\nref rActor\nint iKilled\nlet rActor := GetFirstRef 200 0\nwhile rActor\n  if rActor.GetInFaction Gang\n    rActor.Kill\n    let iKilled += 1\n  endif\n  let rActor := GetNextRef\nloop\nSetFunctionValue iKilled\nEnd\n";
     let killed = g.run_query(script, Default::default());
     assert_eq!(killed, Ok(fnv_script::vm::XVal::Num(1.0)), "{:?}", g.events);
@@ -1484,6 +1487,8 @@ fn live_ownership_edits_flow_to_get_owner_is_owned_and_get_owner_of_cell() {
     // Baseline authored ownership.
     assert_eq!(eval_ref(&mut g, "GangTrinketRef.GetOwner"), GANG);
     assert_eq!(eval_ref(&mut g, "TrinketRef.GetOwner"), 0);
+    assert_eq!(eval_num(&mut g, "TrinketRef.IsCrimeOrEnemy"), 1.0);
+    assert_eq!(eval_ref(&mut g, "TrinketRef.GetParentCellOwner"), SHOPKEEPER);
     assert_eq!(eval_ref(&mut g, "GetOwnerOfCell Shop"), SHOPKEEPER);
     assert_eq!(eval_num(&mut g, "TrinketRef.IsOwned ShopkeeperRef"), 1.0);
     assert_eq!(eval_num(&mut g, "ShopkeeperRef.HasOwnership TrinketRef"), 1.0);
@@ -1513,6 +1518,7 @@ fn live_ownership_edits_flow_to_get_owner_is_owned_and_get_owner_of_cell() {
 
     // SetCellOwnership flows to GetOwnerOfCell and inherited reference ownership.
     run_stmt(&mut g, "SetCellOwnership Shop Town");
+    assert_eq!(eval_ref(&mut g, "TrinketRef.GetParentCellOwner"), TOWN);
     assert_eq!(eval_ref(&mut g, "GetOwnerOfCell Shop"), TOWN);
     assert_eq!(eval_num(&mut g, "GangTrinketRef.IsOwned TownsmanRef"), 1.0);
     assert_eq!(eval_num(&mut g, "TownsmanRef.HasOwnership GangTrinketRef"), 1.0);

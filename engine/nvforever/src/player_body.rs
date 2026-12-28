@@ -94,7 +94,10 @@ use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems
 use bevy::light::CascadeShadowConfigBuilder;
 use bevy::math::Affine3A;
 use bevy::mesh::VertexAttributeValues;
+use bevy::pbr::NvfArmsShade;
 use bevy::prelude::*;
+use bevy::render::sync_world::RenderEntity;
+use bevy::render::{Extract, ExtractSchedule, RenderApp};
 use fnv_actor::clip_names;
 use fnv_actor::first_person::{self, is_first_person_shape, shape_shows, ArmsSource, Show};
 use fnv_actor::player_clips::{
@@ -608,6 +611,26 @@ pub const ARMS_SHADE_DEPTH_BIAS: f32 = 0.28;
 fn no_arms_shade() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFF.get_or_init(|| std::env::var("NVF_PLAY_TEST_NO_ARMS_SHADE").is_ok_and(|v| v == "1"))
+}
+
+/// Mirror [`ArmsShade`] onto the light's render-world entity as [`NvfArmsShade`], so
+/// `prepare_lights` flags its GPU light and the PBR shader skips it on non-`SHADE_LIGHT`
+/// world pixels (#5883).
+fn extract_arms_shade(
+    mut commands: Commands,
+    shades: Extract<Query<RenderEntity, With<ArmsShade>>>,
+    marked: Query<Entity, With<NvfArmsShade>>,
+) {
+    for e in &marked {
+        if !shades.iter().any(|s| s == e) {
+            commands.entity(e).try_remove::<NvfArmsShade>();
+        }
+    }
+    for e in &shades {
+        if !marked.contains(e) {
+            commands.entity(e).try_insert(NvfArmsShade);
+        }
+    }
 }
 
 /// Keep the [`ArmsShade`] light: there while the arms rig is drawn and the sun casts
@@ -2061,6 +2084,54 @@ impl StepCount {
     }
 }
 
+/// The first person as drawn: the eye, the view's turn, the right hand (the arms' node in a
+/// rig without one) as the camera node sees it, and the camera's vertical field of view.
+#[derive(Debug, Clone, Copy)]
+struct FirstPersonSeen {
+    eye: Vec3,
+    view: Quat,
+    hand: (Vec3, Quat),
+    fov: f32,
+}
+
+impl FirstPersonSeen {
+    fn of(player: &Player, rig: &Rig, fov: f32) -> Option<FirstPersonSeen> {
+        let a = &rig.animator;
+        let hand = a.skel.by_name.get("Bip01 R Hand").copied().or(rig.translate)?;
+        let (_, turn, at) = (a.model_space(rig.camera?).inverse() * a.model_space(hand)).to_scale_rotation_translation();
+        let view = player.body_view.unwrap_or_else(|| crate::sprint_view::rolled_view(player.heading, player.pitch, 0.0));
+        Some(FirstPersonSeen { eye: Vec3::from(player.body_eye?), view, hand: (at, turn), fov })
+    }
+}
+
+/// How far the pause menu has moved the first person since the frame before it (#10249):
+/// said as it closes, so a run or a player's log shows whether the picture stood still.
+#[derive(Debug, Clone, Copy)]
+struct PauseHeld {
+    from: FirstPersonSeen,
+    /// The most so far: the eye (units), the view's turn (degrees), the hand (units), its
+    /// turn (degrees), the field of view (degrees).
+    moved: [f32; 5],
+}
+
+impl PauseHeld {
+    fn see(&mut self, now: FirstPersonSeen) {
+        // From the turn between the two (`angle_between`'s arc cosine reads 0.03 degrees and
+        // more for two equal turns).
+        let turned = |a: Quat, b: Quat| 2.0 * (a.inverse() * b).xyz().length().min(1.0).asin().to_degrees();
+        let f = self.from;
+        let moved = [f.eye.distance(now.eye), turned(f.view, now.view), f.hand.0.distance(now.hand.0), turned(f.hand.1, now.hand.1), (f.fov - now.fov).abs().to_degrees()];
+        for (most, m) in self.moved.iter_mut().zip(moved) {
+            *most = most.max(m);
+        }
+    }
+
+    fn line(&self) -> String {
+        let [eye, view, hand, turn, fov] = self.moved;
+        format!("player view: the pause menu moved the view by {eye:.3} units and {view:.3} degrees, the arms by {hand:.3} units and {turn:.3} degrees, the field of view by {fov:.3} degrees")
+    }
+}
+
 /// State kept across body rebuilds (an outfit change rebuilds the body).
 struct Motion {
     weapon: Option<FormId>,
@@ -2123,6 +2194,8 @@ struct Motion {
     /// The stride's phase the walking bob and the head bob follow: the arms rig's, else the
     /// ground covered (`view_sway::StridePhase`, #7866).
     stride: crate::view_sway::StridePhase,
+    /// The first-person view under the pause menu ([`PauseHeld`]), while it is open.
+    pause_held: Option<PauseHeld>,
     /// The arms' bob with Weapon Inertia off (`view_sway::PlainBob`, #9603).
     plain_bob: crate::view_sway::PlainBob,
     /// Under the full Pip-Boy: seconds of its clock since it came up, and whether the
@@ -2243,6 +2316,7 @@ impl Default for Motion {
             velocity: Vec2::ZERO,
             sway: ViewSway::default(),
             stride: crate::view_sway::StridePhase::default(),
+            pause_held: None,
             plain_bob: crate::view_sway::PlainBob::default(),
             pipboy_rig: None,
             head: crate::head_bob::HeadBob::default(),
@@ -2924,6 +2998,9 @@ impl Plugin for PlayerBodyPlugin {
             .add_systems(PostUpdate, near_shade_casters.after(bevy::light::SimulationLightSystems::CheckLightVisibility))
             .add_systems(PostUpdate, sequence_pose_aid::observe.after(bevy::transform::TransformSystems::Propagate))
             .add_systems(Last, report);
+        if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            render_app.add_systems(ExtractSchedule, extract_arms_shade);
+        }
     }
 }
 
@@ -6520,6 +6597,18 @@ fn drive_body(
     }
     // Photo mode's Hide Player: no rig is drawn (the shadow stays).
     let hidden = photo.as_deref().is_some_and(|p| p.hides_player());
+    // Under the pause menu: the view as the frame before the menu left it ([`PauseHeld`]).
+    // The clock stops a frame after the menu is asked for; that frame still moves.
+    let pause_open = paused.as_deref().is_some_and(|p| p.0) && time.0.delta_secs() == 0.0;
+    let seen_fov = || cams.single().ok().and_then(|p| if let Projection::Perspective(p) = p { Some(p.fov) } else { None }).unwrap_or(0.0);
+    if !pause_open {
+        if let Some(held) = state.motion.pause_held.take() {
+            info!("{}", held.line());
+        }
+    } else if state.motion.pause_held.is_none() && !control.third_person_view() {
+        let rig = state.body.as_ref().and_then(|b| b.first.as_ref());
+        state.motion.pause_held = rig.and_then(|r| FirstPersonSeen::of(&player, r, seen_fov())).map(|from| PauseHeld { from, moved: [0.0; 5] });
+    }
     player.body_view = None;
     // Set again below while the body's attack clip carries the player.
     let was_carrying = std::mem::replace(&mut lunge.carrying, false);
@@ -7540,6 +7629,11 @@ fn drive_body(
         Some(e)
     });
     player.body_eye = eye.map(|e| e.to_array());
+    if let Some(held) = m.pause_held.as_mut() {
+        if let Some(now) = body.first.as_ref().and_then(|r| FirstPersonSeen::of(&player, r, seen_fov())) {
+            held.see(now);
+        }
+    }
     // Test aid: one line a frame of the first-person motion (`MotionTrace`).
     if trace.wanted() {
         let left = body.first.as_ref().and_then(|f| {
@@ -7578,6 +7672,8 @@ fn drive_body(
         // From the feet without the drawn ground's share of the lift, as the eye.
         let base = feet[2] - ground_lift;
         let up = e.z - base;
+        // A lying head is too near the ground for the camera.
+        let up = if control.knockdown_cam { up.max(nvf_play::control::KNOCKDOWN_HEAD) } else { up };
         let up = if third_view { m.head.pivot_height(up, dt) } else { up };
         [feet[0], feet[1], base + up + 5.0 + body_motion.pivot_z]
     });

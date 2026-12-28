@@ -72,6 +72,10 @@
 // fragment that would leave the frame exactly as it is is dropped before the lighting
 // (`blended_draws_nothing`), and an added one whose lit colour is exactly black before the
 // fog and the read of the frame behind.
+//
+// NIF_MAY_DISCARD (nif_material.rs `NifSurfaceKey::may_discard`): the extension's alpha cut
+// or holes test can discard. Opaque shapes without either compile both tests out, leaving no
+// `discard` in the fragment shader so hidden fragments retain hardware Early-Z (#5883).
 
 import bevy_pbr::{
     render::pbr_fragment::pbr_input_from_standard_material,
@@ -1099,7 +1103,7 @@ fn nif_fragment(
     @if(PIPBOY_SCREEN && VERTEX_UVS_A) let screen_dy = dpdy(screen_uv);
     // Holes (nif_material.rs "Holes"): 1 in the edge band, 0 elsewhere.
     var holes_band = 0.0;
-    @if(VERTEX_UVS_A) if surface.holes.x >= 0.0 && surface.holes.x < 255.0 {
+    @if(NIF_MAY_DISCARD && VERTEX_UVS_A) if surface.holes.x >= 0.0 && surface.holes.x < 255.0 {
         let h = holes_alpha(in.instance_index, in.uv) * 255.0;
         let cut_out = (surface.holes.z > 0.5);
         if select((h >= surface.holes.x), (h < surface.holes.x), cut_out) {
@@ -1458,7 +1462,7 @@ fn nif_fragment(
         tilt += normal_map_texel(in.instance_index, scrolled).rg * 2.0 - 1.0;
     }
     // A cut-out (hair, a refracting actor's alpha-tested parts) keeps its outline.
-    @if(REFRACT) if pbr_input.material.base_color.a < surface.alpha_cut {
+    @if(REFRACT && NIF_MAY_DISCARD) if pbr_input.material.base_color.a < surface.alpha_cut {
         discard;
     }
     @if(REFRACT) let shifted = clamp(frag_coord_to_uv(in.position.xy) + vec2(tilt.x, -tilt.y) * surface.refraction, vec2(0.0), vec2(1.0));
@@ -1475,7 +1479,7 @@ fn nif_fragment(
     // samples the prepass wrote.
     @if(PREPASS_COVERAGE) let prepass_alpha = pbr_input.material.base_color.a;
     pbr_input.material.base_color.a *= falloff;
-    if pbr_input.material.base_color.a < surface.alpha_cut {
+    @if(NIF_MAY_DISCARD) if pbr_input.material.base_color.a < surface.alpha_cut {
         discard;
     }
     // Alpha-tested shape in a multisampled view (nif_material.rs `soft_edges`): the share

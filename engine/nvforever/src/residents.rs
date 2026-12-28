@@ -744,12 +744,15 @@ fn loaded_space(space: Space, phys: &PhysState) -> bool {
     }
 }
 
-/// A door known here (drawn, with its animation) is opened and waited for.
-fn open_door(doors: &mut nvf_play::doors::Doors, door: u32) -> bool {
+/// A door known here (drawn, with its animation) is opened for actor `id` and waited for.
+/// Told apart in the log from one a script or an activation opened (#10153).
+fn open_door(doors: &mut nvf_play::doors::Doors, id: u32, door: u32) -> bool {
     if doors.get(door).is_none() {
         return true;
     }
-    doors.set_open(door, true);
+    if doors.set_open(door, true) {
+        info!("actor {id:08X} has door {door:08X} opened on its way");
+    }
     doors.is_open(door) == Some(true)
 }
 
@@ -763,8 +766,8 @@ fn stop_body(phys: Option<&mut PhysState>, id: u32) -> f32 {
 }
 
 impl Mover for PhysMover<'_> {
-    fn open(&mut self, _actor: FormId, door: u32) -> bool {
-        open_door(self.doors, door)
+    fn open(&mut self, actor: FormId, door: u32) -> bool {
+        open_door(self.doors, actor.0, door)
     }
 
     fn walk(&mut self, actor: FormId, walker: &mut Walker, nav: &NavGraph, dt: f32) -> Option<WalkEvent> {
@@ -850,7 +853,8 @@ impl Mover for PhysMover<'_> {
                 return Some(WalkEvent::Arrived);
             }
             Steer::OpenDoor { door, .. } => {
-                if open_door(self.doors, door) {
+                // One that opens no doors has none started for it (`Walker::only_open`, #10153).
+                if walker.may_pass(door) && open_door(self.doors, id, door) {
                     f.door_opened();
                     self.rounds.opened(id, door);
                     (WalkEvent::Moved, [0.0, 0.0])
@@ -4696,6 +4700,7 @@ impl Core {
                         | AiEvent::Cornered { .. }
                         | AiEvent::OutOfReach { .. }
                         | AiEvent::Reachable { .. }
+                        | AiEvent::TurnsTo { .. }
                         | AiEvent::SearchOver { .. }
                         | AiEvent::PackageHolds { .. }
                         | AiEvent::SearchBack { .. }
@@ -5195,6 +5200,10 @@ fn describe(data: &GameData, world: &WorldData, e: &AiEvent) -> String {
             "can reach {} again, {away:.0} units away: it closes in",
             if *target == FormId::PLAYER_REF { "the player".to_string() } else { n(target) }
         ),
+        AiEvent::TurnsTo { from, to, away, struck } => {
+            let who = |r: &FormId| if *r == FormId::PLAYER_REF { "the player".to_string() } else { n(r) };
+            format!("turns from {}, out of its reach, to {}, {away:.0} units away{}", who(from), who(to), if *struck { ", who is hitting it" } else { "" })
+        }
         AiEvent::SearchOver { why } => format!("stops searching: {why}"),
         AiEvent::PackageHolds { package, held: true } => format!("keeps to its package {} in the fight (Continue During Combat)", n(package)),
         AiEvent::PackageHolds { package, held: false } => format!("is let go by its package {} to fight (Continue During Combat)", n(package)),

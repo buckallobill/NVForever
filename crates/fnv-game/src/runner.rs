@@ -543,6 +543,7 @@ fn save_and_load(g: &mut Game) -> Result<usize, String> {
     n.coverage = g.coverage.take();
     n.events = std::mem::take(&mut g.events);
     n.unhandled = std::mem::take(&mut g.unhandled);
+    n.unhandled_by = std::mem::take(&mut g.unhandled_by);
     n.stubbed = std::mem::take(&mut g.stubbed);
     n.code_mod_game_loaded();
     *g = n;

@@ -1392,6 +1392,15 @@ fn a_guest_follows_the_hosts_destroyed_activator() {
 /// ends by itself after its duration, the other stays until removed; menus hold their
 /// time; a snapshot keeps them.
 #[test]
+fn image_modifier_trait_writes_reach_the_renderer_override_table() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.run_source("SetImageSpaceModTrait WhiteTest 45 3.5", Default::default()).unwrap();
+    assert_eq!(g.traits.image_modifier_override(FormId(IMAD_WHITE), 45), Some(3.5));
+    assert_eq!(g.traits.image_modifier_override(FormId(IMAD_FADE), 45), None);
+}
+
+#[test]
 fn image_space_modifiers_play_end_and_are_removed() {
     const APPLY: u16 = 0x1191;
     const REMOVE: u16 = 0x1192;
@@ -2921,6 +2930,21 @@ fn a_planted_explosive_stays_an_item_on_a_child() {
     assert_eq!(g.plant_explosive(FormId(CHILD_REF), FormId(0x4330), frag), Err(fnv_game::pickpocket::NotLive::Child));
     assert!(g.pickpocket.planted.is_empty());
     assert_eq!(g.plant_explosive(FormId(ADULT_REF), FormId(0x4330), frag), Ok(()));
+}
+
+#[test]
+fn list_add_form_inserts_appends_and_can_reject_duplicates() {
+    use fnv_script::vm::XVal;
+    let f = fixture();
+    let mut g = game(&f);
+    let mut query = |expr: &str| g.run_query(&format!("Begin Function {{}}\nSetFunctionValue ({expr})\nEnd\n"), Default::default()).unwrap();
+    assert_eq!(query("ListAddForm GunList Junk"), XVal::Num(1.0));
+    assert_eq!(query("ListAddForm GunList TestHolotape 0"), XVal::Num(0.0));
+    assert_eq!(query("ListAddForm GunList Junk -2 1"), XVal::Num(-1.0));
+    assert_eq!(query("ListGetCount GunList"), XVal::Num(3.0));
+    assert_eq!(query("ListGetNthForm GunList 0"), XVal::Ref(NOTE));
+    assert_eq!(query("ListGetNthForm GunList 2"), XVal::Ref(MISC));
+    assert_eq!(query("ListGetNthForm GunList 3"), XVal::Ref(0));
 }
 
 #[test]

@@ -268,8 +268,10 @@ pub struct PassSpanGuard<'a, R: ?Sized, P> {
 
 impl<R: RecordDiagnostics + ?Sized, P: Pass> PassSpanGuard<'_, R, P> {
     /// End the span. You have to provide the same pass which was used to begin the span.
-    pub fn end(self, pass: &mut P) {
+    pub fn end(mut self, pass: &mut P) {
         self.recorder.end_pass_span_id(pass, self.id);
+        // NVForever pass name: free an owned label before suppressing the guard's panic.
+        drop(core::mem::take(&mut self.name));
         core::mem::forget(self);
     }
 }

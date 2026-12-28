@@ -2325,6 +2325,7 @@ name = "简体中文"
 "Quest sync is off with this host" = "与此主机的任务同步已关闭"
 "Quest sync is on: kept from your last visit to this host" = "任务同步已开启：沿用上次加入此主机时的选择"
 "Quest sync is off: kept from your last visit to this host" = "任务同步已关闭：沿用上次加入此主机时的选择"
+"Share quest progress with the host? If you do, the quests you do together also count in your own save. If you don't, you still get their rewards. You can change this at any time in the Co-op menu." = "要与主机共享任务进度吗？共享后，你们一起完成的任务也会计入你自己的存档。不共享也仍会获得任务奖励。你可以随时在合作菜单中更改。"
 # [design; engine/nvf-play/src/lobby.rs, crates/fnv-game/src/coop_questlines.rs, engine/nvf-play/src/pipboy/data.rs and engine/nvforever/src/coop.rs] Co-op quest sync: a guest's Quest Sync button, the Questlines menu with its confirm box, the host's lobby list and the Pip-Boy line. {state}, {n}, {name}, {names}, {line}, {these}, {list}, {what} and {stay} are filled in.
 "Quest Sync: {state}" = "任务同步：{state}"
 "Quest progression sync: whether the host's quest progress also counts in your own save." = "任务进度同步：主机的任务进度是否也计入你自己的存档。"

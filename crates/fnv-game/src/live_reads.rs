@@ -50,7 +50,7 @@ pub fn record_value(g: &Game, form: FormId, sub: &str, path: &str) -> Option<XVa
     // untouched fields fall back directly to the authored record rather than inheriting
     // post-clone source edits.
     let orig = g.unclone(form);
-    if orig != form && g.data.sig(orig) != Some(*b"PROJ") && sub != "MODL" {
+    if orig != form && !g.is_guest_scene_alias(form) && g.data.sig(orig) != Some(*b"PROJ") && sub != "MODL" {
         if let Some(v) = field_override(g, orig, sub, path) {
             return Some(v);
         }
