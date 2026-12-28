@@ -844,6 +844,15 @@ fn host(
     }) {
         info!("co-op companions: {n}");
     }
+    // [design] A replacement can start at sequence one without a gap in the peer list.
+    // Costs belong to the character and survive a change of slot.
+    for id in std::mem::take(&mut tables.companion_resets) {
+        st.items.remove(&id);
+        st.pending.remove(&id);
+        st.offered.retain(|(guest, _), _| *guest != id);
+        st.lost.remove(&id);
+        st.place_from.remove(&id);
+    }
     // Keep the snapshot chunks and their requests in reliable stream order.
     st.items.retain(|id, _| tables.companion_items_peers.contains(id));
     let actions: Vec<_> = tables.actions_in.extract_if(.., |a| matches!(a.2, game::COMPANION | game::COMPANION_ITEMS)).collect();
@@ -1668,6 +1677,38 @@ mod tests {
         assert!(guest.accept_changes(seq, last, false));
         assert!(!guest.accept_changes(seq, last, false));
         assert!(guest.begin_line(0.0).is_some());
+    }
+
+    #[test]
+    fn a_reused_slot_can_send_its_own_first_companion_snapshot() {
+        let mut script = ScriptState::over_plugins(&[]);
+        let g = &mut script.rt.as_mut().unwrap().game;
+        let (forms, refs) = (g.world.forms, g.world.placed);
+        let world = std::mem::replace(&mut g.world, fnv_sim::World::new(forms, refs, Default::default()));
+        let mut tables = Tables { on: true, host: true, ..Default::default() };
+        tables.companion_items_peers.extend([1, 2]);
+        let part = |id, item, last| (id, 0, game::COMPANION_ITEMS, PartyMsg::Items { seq: 1, last, entries: vec![(item, 1)] }.encode());
+        tables.actions_in.extend([part(1, 3, false), part(2, 5, false)]);
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>().init_resource::<CoopProgress>().init_resource::<HostSide>()
+            .insert_resource(script).insert_resource(SimState { forms, refs, world }).insert_resource(tables).add_systems(Update, host);
+        app.update();
+        let mut st = app.world_mut().resource_mut::<HostSide>();
+        assert_eq!(st.items[&1].items, inv(&[(3, 1)]));
+        st.pending.insert(1, (7, 8, 0.0));
+        st.offered.insert((1, 7), vec![9]);
+        st.costs.entry(42).or_default().entry(FormId(3)).or_default().held = 1;
+        // Leave and join before the next host tick, with the same negotiated IDs.
+        let mut tables = app.world_mut().resource_mut::<Tables>();
+        tables.companion_resets.insert(1);
+        tables.actions_in.push(part(1, 4, true));
+        app.update();
+        let st = app.world().resource::<HostSide>();
+        assert!(st.items[&1].matches(1, 1));
+        assert_eq!(st.items[&1].items, inv(&[(4, 1)]));
+        assert_eq!(st.items[&2].items, inv(&[(5, 1)]));
+        assert!(!st.pending.contains_key(&1) && !st.offered.contains_key(&(1, 7)));
+        assert_eq!(st.costs[&42][&FormId(3)].held, 1);
     }
 
     #[test]

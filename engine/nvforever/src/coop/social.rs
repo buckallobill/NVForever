@@ -962,7 +962,7 @@ mod tests {
         // The guest left co-op and came back: the host's leave handling forgets it (the
         // same call `Event::Left` and `Event::Joined` make), and its counters start again
         // at the same nonce and deal 1.
-        crate::coop::forget_player(&open, 1, None);
+        crate::coop::forget_player(&open, 1);
         open.invited(nonce, 1, 2);
         assert_eq!(ok(buy(1)), Verdict::Accept, "the first buy of the new session passes");
         assert_eq!(ok(buy(1)), replay, "and still only once");
@@ -972,7 +972,7 @@ mod tests {
         let id = crate::coop::guest_started_over(&hello, true).expect("a restarted game starts the guest over");
         // A known token's Hello (the host was silent a while) does not: the session goes on.
         assert_eq!(crate::coop::guest_started_over(&nvf_coop::net::Event::RelReset { id: 1 }, true), None);
-        crate::coop::forget_player(&open, id, None);
+        crate::coop::forget_player(&open, id);
         open.invited(nonce, 1, 2);
         assert_eq!(ok(buy(1)), Verdict::Accept, "the restarted guest's first buy passes");
         assert_eq!(crate::coop::guest_started_over(&hello, false), None, "a guest's own game forgets nothing");
@@ -993,8 +993,35 @@ mod tests {
         }
         let event = nvf_coop::net::Event::Restarted { id: 1 };
         let id = crate::coop::guest_started_over(&event, true).unwrap();
-        crate::coop::forget_player(&Open::default(), id, Some(&mut tables));
+        crate::coop::forget_companion(id, Some(&mut tables), &mut Vec::new());
         assert_eq!(tables.actions_out, [(2, game::COMPANION_ITEMS, blob)]);
+    }
+
+    #[test]
+    fn a_reused_slot_drops_only_its_old_companion_requests_and_replies() {
+        use nvf_coop::net::Event;
+        use nvf_play::{coop_companions::Msg as C, coop_party::Msg as P};
+        let mut tables = Tables::default();
+        let mut inbox = Vec::new();
+        let pick = C::LineWithItems { actor: 2, info: 3, seq: 1, count: 1 }.encode();
+        let part = P::Items { seq: 1, last: false, entries: vec![(4, 1)] }.encode();
+        for (game, blob) in [(game::COMPANION, pick), (game::COMPANION_ITEMS, part)] {
+            let raw = Action { game, from: ANYONE, table: 0, blob: blob.clone() }.encode().unwrap();
+            for id in [1, 2] {
+                inbox.push((id, raw.clone()));
+                tables.actions_in.push((id, 0, game, blob.clone()));
+            }
+        }
+        tables.actions_out.push((1, game::COMPANION, C::Spend { actor: 2, item: 4 }.encode()));
+        tables.actions_out.push((game::EVERYONE, game::COMPANION, vec![]));
+        for event in [Event::Left(1), Event::Joined { id: 1, name: String::new() }] {
+            let id = crate::coop::guest_started_over(&event, true).unwrap();
+            crate::coop::forget_companion(id, Some(&mut tables), &mut inbox);
+        }
+        assert_eq!(inbox.iter().map(|a| a.0).collect::<Vec<_>>(), [2, 2]);
+        assert_eq!(tables.actions_in.iter().map(|a| a.0).collect::<Vec<_>>(), [2, 2]);
+        assert_eq!(tables.actions_out, [(game::EVERYONE, game::COMPANION, vec![])]);
+        assert!(tables.companion_resets.contains(&1));
     }
 
     #[test]

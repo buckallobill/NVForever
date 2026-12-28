@@ -117,6 +117,8 @@ pub struct Tables {
     pub box_vars_peers: Vec<u8>,
     /// Peers that agreed to send items with companion lines (0 for a guest's host).
     pub companion_items_peers: Vec<u8>,
+    /// Guest slots to clear before reading the next companion requests on the host.
+    pub companion_resets: std::collections::BTreeSet<u8>,
     /// A guest's inventory or line could not enter the reliable stream.
     pub refused_companion_line: Option<u32>,
     /// Actions to send: table, game, blob.

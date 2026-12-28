@@ -1610,11 +1610,19 @@ fn guest_started_over(e: &Event, is_host: bool) -> Option<u8> {
     }
 }
 
-/// A new game in the same slot can reuse deal and companion pick numbers.
-fn forget_player(open: &social::Open, id: u8, tables: Option<&mut nvf_play::coop_tables::Tables>) {
+/// A player left or joined: the host forgets its duels, trades and deals (`social::Open`).
+fn forget_player(open: &social::Open, id: u8) {
     open.forget(id);
+}
+
+// [design] Clear the old stream here. Later events in this batch belong to the new game.
+fn forget_companion(id: u8, tables: Option<&mut nvf_play::coop_tables::Tables>, inbox: &mut Vec<(u8, Vec<u8>)>) {
+    use nvf_play::coop_tables::game::{COMPANION, COMPANION_ITEMS};
+    inbox.retain(|(from, item)| *from != id || !matches!(item.as_slice(), [nvf_coop::action::ACTION, COMPANION | COMPANION_ITEMS, ..]));
     if let Some(tables) = tables {
-        tables.actions_out.retain(|(to, game, _)| *to != u32::from(id) || *game != nvf_play::coop_tables::game::COMPANION_ITEMS);
+        tables.companion_resets.insert(id);
+        tables.actions_in.retain(|a| a.0 != id || !matches!(a.2, COMPANION | COMPANION_ITEMS));
+        tables.actions_out.retain(|a| a.0 != u32::from(id) || !matches!(a.1, COMPANION | COMPANION_ITEMS));
     }
 }
 
@@ -3078,7 +3086,8 @@ fn take_events(
             }
         }
         if let Some(id) = guest_started_over(&e, is_host) {
-            forget_player(&coop.social_open, id, tables.as_deref_mut());
+            forget_companion(id, tables.as_deref_mut(), &mut coop.actions_in);
+            forget_player(&coop.social_open, id);
         }
         match e {
             Event::Welcomed(id) => {
