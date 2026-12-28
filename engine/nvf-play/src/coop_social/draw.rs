@@ -237,6 +237,11 @@ const HUD_FONT: &str = crate::interface::FONT_FILES[6];
 /// The line under the crosshair: the invitation first, then the duel's direction, then
 /// the last thing said.
 fn banner(social: &Social, mates: &SocialMates, now: f32) -> Option<BannerShown> {
+    // Listening in on a conversation: its menu is the screen; a question waits until it ends
+    // (`crate::coop_listen`).
+    if crate::coop_listen::holds_input() {
+        return None;
+    }
     if let Some(i) = social.invites.shown() {
         let name = super::name_of(mates, i.with);
         return Some(BannerShown { title: super::invite::invite_line(&name, i.kind), lower: Lower::Keys });
