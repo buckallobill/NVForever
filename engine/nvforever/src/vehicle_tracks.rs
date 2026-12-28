@@ -86,6 +86,7 @@ pub fn roll_tracks(
     globals: Query<&GlobalTransform>,
     mut prims: Query<(
         &Mesh3d,
+        Option<&crate::codemod_gltf::far::Part>,
         Option<&mut TrackBelt>,
         Option<&mut MeshMaterial3d<StandardMaterial>>,
         Option<&mut MeshMaterial3d<CodemodPbrMaterial>>,
@@ -95,7 +96,7 @@ pub fn roll_tracks(
     let dt = time.delta_secs();
     for (root, model_rot, scale, node, speed) in state.track_nodes() {
         for entity in std::iter::once(node).chain(children.iter_descendants(node)) {
-            let Ok((mesh, belt, standard, pbr)) = prims.get_mut(entity) else { continue };
+            let Ok((mesh, far, belt, standard, pbr)) = prims.get_mut(entity) else { continue };
             let Some(mut belt) = belt else {
                 let (Ok(root_gt), Ok(prim_gt)) = (globals.get(root), globals.get(entity)) else { continue };
                 let (root_scale, root_rot, _) = root_gt.to_scale_rotation_translation();
@@ -105,7 +106,7 @@ pub fn roll_tracks(
                     continue;
                 }
                 let to_mesh = prim_rot.inverse() * root_rot;
-                let Some(source) = meshes.get(&mesh.0) else { continue };
+                let Some(source) = meshes.get(crate::codemod_gltf::far::source(mesh, far)) else { continue };
                 let rate = ground_uv_rate(source, to_mesh * (model_rot.inverse() * Vec3::NEG_Z), to_mesh * Vec3::Y);
                 if rate.is_none() {
                     warn!("vehicle track: no ground texture run on its mesh");

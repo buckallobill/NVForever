@@ -370,6 +370,7 @@ struct Stores<'w, 's> {
     images: ResMut<'w, Assets<Image>>,
     binds: Res<'w, Assets<SkinnedMeshInverseBindposes>>,
     parts: Query<'w, 's, PartData>,
+    far: Query<'w, 's, &'static crate::codemod_gltf::far::Part>,
     places: Query<'w, 's, &'static GlobalTransform>,
     transforms: Query<'w, 's, &'static Transform>,
     shown: Query<'w, 's, &'static Visibility>,
@@ -606,7 +607,9 @@ fn sync(
         }
         hold(object, now, &mut commands, &models, &stores);
 
-        object.marks_due |= object.marked.iter().any(|(e, mesh)| stores.parts.get(*e).is_ok_and(|p| p.1.id() != *mesh));
+        object.marks_due |= object.marked.iter().any(|(e, mesh)| stores.parts.get(*e).is_ok_and(|p| {
+            crate::codemod_gltf::far::source(p.1, stores.far.get(*e).ok()).id() != *mesh
+        }));
         let arts: BTreeSet<Art> = object.state.marks.iter().map(Art::from).collect();
         let mut ready = BTreeMap::new();
         let mut waiting = false;
@@ -894,7 +897,11 @@ fn mark(object: &mut Object, root: Entity, inks: &BTreeMap<Art, Ink>, blank: &Ha
     if object.state.marks.is_empty() {
         return true;
     }
-    let parts: Vec<_> = models.parts(root).into_iter().filter_map(|e| stores.parts.get(e).ok().map(|p| (e, p.1 .0.clone(), p.0 .0, models.path(root, e)))).collect();
+    let parts: Vec<_> = models.parts(root).into_iter().filter_map(|e| {
+        let p = stores.parts.get(e).ok()?;
+        let source = crate::codemod_gltf::far::source(p.1, stores.far.get(e).ok());
+        Some((e, source.clone(), p.0 .0, models.path(root, e)))
+    }).collect();
     if parts.is_empty() || parts.iter().any(|(_, mesh, _, _)| !stores.meshes.contains(mesh.id())) {
         return false;
     }
@@ -965,7 +972,8 @@ fn place(request: &SpaceRequest, root: Entity, state: Option<&SurfaceState>, mod
     let boxed = if chosen.is_empty() { &parts } else { &chosen };
     let bounds = rest::bounds(boxed.iter().filter_map(|&e| {
         let part = stores.parts.get(e).ok()?;
-        Some((stores.meshes.get(&part.1 .0)?, part.0 .0))
+        let source = crate::codemod_gltf::far::source(part.1, stores.far.get(e).ok());
+        Some((stores.meshes.get(source)?, part.0 .0))
     }))
     .ok_or("its model has no surface")?;
     let mut out = SpaceHit { at: [0.0; 3], normal: [0.0, 1.0, 0.0], per_unit: 1.0 / root_scale(root, stores), bounds, parts: Vec::new() };
@@ -974,7 +982,8 @@ fn place(request: &SpaceRequest, root: Entity, state: Option<&SurfaceState>, mod
     let mut drawn = Vec::new();
     for entity in parts {
         let Ok((rest, mesh, _, _, _, skin)) = stores.parts.get(entity) else { continue };
-        let (Some(mesh), Ok(place)) = (stores.meshes.get(&mesh.0), stores.places.get(entity)) else { continue };
+        let source = crate::codemod_gltf::far::source(mesh, stores.far.get(entity).ok());
+        let (Some(mesh), Ok(place)) = (stores.meshes.get(source), stores.places.get(entity)) else { continue };
         let Some(vertices) = Vertices::of(mesh) else { continue };
         let skin = skin.and_then(|s| Some((s, stores.binds.get(&s.inverse_bindposes)?)));
         let posed = rest::posed(&vertices, place, skin, &stores.places);

@@ -174,7 +174,11 @@ impl Plugin for CodemodPbrPlugin {
         embedded_asset!(app, "codemod_pbr.wesl");
         app.add_plugins(MaterialPlugin::<CodemodPbrMaterial>::default())
             .init_resource::<CodemodAssetCache>()
-            .add_systems(PreUpdate, sync_import_limits);
+            .add_systems(PreUpdate, sync_import_limits)
+            .add_systems(PostUpdate, crate::codemod_gltf::far::select
+                .after(bevy::transform::TransformSystems::Propagate)
+                .after(bevy::camera::CameraUpdateSystems)
+                .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility));
     }
 }
 
@@ -529,6 +533,7 @@ pub struct AssetCacheKey {
 #[derive(Clone)]
 pub struct CachedGltfPrimitive {
     pub mesh: Handle<Mesh>,
+    pub far_mesh: Option<Handle<Mesh>>,
     /// Its vertices to the model's rest space ([`crate::surface_draw::rest`]).
     pub rest: Mat4,
     pub morphs: Option<std::sync::Arc<crate::codemod_gltf::MorphSpec>>,

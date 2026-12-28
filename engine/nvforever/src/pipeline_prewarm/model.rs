@@ -164,6 +164,7 @@ mod tests {
         CachedGltfNode {
             node_index: 0, name: None, transform: Transform::IDENTITY, skin: None,
             primitives: vec![CachedGltfPrimitive {
+                far_mesh: None,
                 mesh: default(), rest: Mat4::IDENTITY, morphs: None, material_name: None,
                 base_material: default(), standard_handle: Some(default()),
                 pbr_ext: None, pbr_ext_handle: None,

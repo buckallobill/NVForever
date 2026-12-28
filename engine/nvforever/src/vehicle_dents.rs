@@ -37,6 +37,7 @@ pub struct VehicleDentsState {
 /// A vehicle model primitive's mesh, dent state and material handles.
 pub type DentPrimData = (
     &'static Mesh3d,
+    Option<&'static crate::codemod_gltf::far::Part>,
     Option<&'static DentedPrim>,
     Option<&'static MeshMaterial3d<StandardMaterial>>,
     Option<&'static MeshMaterial3d<CodemodPbrMaterial>>,
@@ -185,11 +186,12 @@ pub fn sync_vehicle_dents(
             .collect();
         let mut visited = false;
         for e in entities {
-            let Ok((mesh3d, dented, std_h, pbr_h)) = q.prims.get(e) else {
+            let Ok((mesh3d, far, dented, std_h, pbr_h)) = q.prims.get(e) else {
                 continue;
             };
             visited = true;
-            let orig = dented.map_or_else(|| mesh3d.0.clone(), |d| d.orig.clone());
+            let source = crate::codemod_gltf::far::source(mesh3d, far);
+            let orig = dented.map_or_else(|| source.clone(), |d| d.orig.clone());
             let mut next = None;
             if !dmg.dents.is_empty() && !is_glass(std_h, pbr_h, &std_mats, pbr_mats.as_deref()) {
                 if let Some(m_root) = mesh_to_root(e, rv.root, &q) {

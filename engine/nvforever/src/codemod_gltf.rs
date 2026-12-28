@@ -26,6 +26,7 @@ use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 pub(crate) mod budget;
+pub(crate) mod far;
 mod prepared_images;
 use prepared_images::{prepare_images, ParsedImage};
 
@@ -571,6 +572,8 @@ pub(crate) fn is_dynamic_lens_material(name: Option<&str>) -> bool {
 /// and `occlusionTexture.strength`).
 pub struct ParsedGltfPrimitive {
     pub mesh: Mesh,
+    pub far_mesh: Option<Box<Mesh>>,
+    far_accessor: Option<usize>,
     pub morphs: Option<std::sync::Arc<MorphSpec>>,
     pub material_name: Option<String>,
     pub material: StandardMaterial,
@@ -1308,7 +1311,7 @@ impl ParsedGltfAsset {
         fn bytes(node: &ParsedGltfNode) -> usize {
             node.primitives
                 .iter()
-                .map(|p| estimate_mesh_gpu_bytes(&p.mesh))
+                .map(|p| estimate_mesh_gpu_bytes(&p.mesh) + p.far_mesh.as_deref().map_or(0, estimate_mesh_gpu_bytes))
                 .chain(node.children.iter().map(bytes))
                 .sum()
         }
@@ -1368,6 +1371,7 @@ fn upload_parsed_to_cache_entry(
             };
             prims.push(CachedGltfPrimitive {
                 morphs: prim.morphs,
+                far_mesh: prim.far_mesh.map(|mesh| meshes.add(*mesh)),
                 mesh: mesh_h,
                 rest: rest.get(&node.node_index).and_then(|parts| parts.get(i)).copied().unwrap_or(Mat4::IDENTITY),
                 material_name: prim.material_name,
@@ -1506,6 +1510,7 @@ pub fn spawn_cached_gltf_named(
         materials: &mut Assets<StandardMaterial>,
         pbr_materials: &mut Assets<CodemodPbrMaterial>,
         tint: Option<Rgb>,
+        root: Entity,
         parent: Entity,
         node: &CachedGltfNode,
         named: &mut BTreeMap<String, (Entity, Transform)>,
@@ -1575,6 +1580,7 @@ pub fn spawn_cached_gltf_named(
                     .id()
             };
             commands.entity(prim_entity).insert(crate::surface_draw::rest::RestFromMesh(prim.rest));
+            far::bind(commands, root, prim_entity, prim);
             if let Some(name) = &prim.material_name {
                 commands
                     .entity(prim_entity)
@@ -1582,11 +1588,11 @@ pub fn spawn_cached_gltf_named(
             }
         }
         for child in &node.children {
-            spawn_rec(commands, materials, pbr_materials, tint, entity, child, named);
+            spawn_rec(commands, materials, pbr_materials, tint, root, entity, child, named);
         }
     }
     for node in &entry.roots {
-        spawn_rec(commands, materials, pbr_materials, tint, root, node, &mut named);
+        spawn_rec(commands, materials, pbr_materials, tint, root, root, node, &mut named);
     }
     (root, named)
 }
@@ -1640,6 +1646,7 @@ pub fn spawn_cached_gltf_skinned(
         materials: &mut Assets<StandardMaterial>,
         pbr_materials: &mut Assets<CodemodPbrMaterial>,
         tint: Option<Rgb>,
+        root: Entity,
         parent_entity: Entity,
         parent_idx: Option<usize>,
         node: &CachedGltfNode,
@@ -1718,6 +1725,7 @@ pub fn spawn_cached_gltf_skinned(
                     .id()
             };
             commands.entity(prim_entity).insert(crate::surface_draw::rest::RestFromMesh(prim.rest));
+            far::bind(commands, root, prim_entity, prim);
             if let Some(name) = &prim.material_name {
                 commands
                     .entity(prim_entity)
@@ -1736,6 +1744,7 @@ pub fn spawn_cached_gltf_skinned(
                 materials,
                 pbr_materials,
                 tint,
+                root,
                 entity,
                 Some(node.node_index),
                 child,
@@ -1755,6 +1764,7 @@ pub fn spawn_cached_gltf_skinned(
             materials,
             pbr_materials,
             tint,
+            root,
             root,
             None,
             node,
@@ -2072,7 +2082,7 @@ where
         if budget.primitives == 0 {
             return Err("glTF asset contains no renderable triangle primitives".into());
         }
-        return Ok(ParsedGltfAsset {
+        return Ok(far::finish(&root, &buffers, ParsedGltfAsset {
             images: prepare_images(decoded_images, &roots),
             roots,
             skins: Vec::new(),
@@ -2080,7 +2090,7 @@ where
             total_vertices: budget.vertices,
             total_indices: budget.indices,
             total_primitives: budget.primitives,
-        });
+        }, budget));
     } else {
         return Err("glTF asset contains no scenes, nodes, or meshes".into());
     };
@@ -2112,7 +2122,7 @@ where
         return Err("glTF asset contains no renderable triangle primitives".into());
     }
 
-    Ok(ParsedGltfAsset {
+    Ok(far::finish(&root, &buffers, ParsedGltfAsset {
         images: prepare_images(decoded_images, &roots),
         roots,
         skins,
@@ -2120,7 +2130,7 @@ where
         total_vertices: budget.vertices,
         total_indices: budget.indices,
         total_primitives: budget.primitives,
-    })
+    }, budget))
 }
 
 fn validate_morph_weights(w: &[f32], expected: usize) -> Result<(), String> {
@@ -2474,7 +2484,7 @@ where
         .get(mesh_idx)
         .ok_or_else(|| format!("glTF mesh index {mesh_idx} out of bounds"))?;
     let mut out = Vec::with_capacity(gltf_mesh.primitives.len());
-    for prim in &gltf_mesh.primitives {
+    for (slot, prim) in gltf_mesh.primitives.iter().enumerate() {
         // Default primitive mode in glTF 2.0 is 4 (TRIANGLES).
         let mode = prim.mode.unwrap_or(4);
         if mode != 4 {
@@ -2797,8 +2807,16 @@ where
                     .and_then(serde_json::Value::as_bool) == Some(true);
             Some(std::sync::Arc::new(MorphSpec { names, defaults, hide_at_one }))
         };
+        let far_accessor = gltf_mesh.extras.as_ref()
+            .and_then(|v| v.get("nvfFar20"))
+            .and_then(|v| v.as_array())
+            .filter(|slots| slots.len() == gltf_mesh.primitives.len())
+            .and_then(|slots| slots[slot].as_u64())
+            .and_then(|i| usize::try_from(i).ok());
         out.push(ParsedGltfPrimitive {
             morphs,
+            far_mesh: None,
+            far_accessor,
             mesh,
             material_name: built.material_name,
             material: built.material,
@@ -4287,6 +4305,8 @@ pub(crate) mod tests {
             mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_INDEX, VertexAttributeValues::Uint16x4(vec![[0; 4]; 3]));
             mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, VertexAttributeValues::Float32x4(vec![[1., 0., 0., 0.]; 3]));
             let part = ParsedGltfPrimitive {
+                far_mesh: None,
+                far_accessor: None,
                 mesh,
                 morphs: None,
                 material_name: None,
