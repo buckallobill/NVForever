@@ -1134,6 +1134,11 @@ impl PhysWorld {
     /// [`World::push_dynamic`] leaving out the bodies of the references `spared` names
     /// (by FormID).
     pub fn push_dynamic_but(&mut self, center: [f32; 3], radius: f32, speed: f32, spared: &dyn Fn(u32) -> bool) -> usize {
+        self.push_dynamic_reporting(center, radius, speed, spared, &mut |_| {})
+    }
+
+    /// As [`Self::push_dynamic_but`], reporting each ragdoll part given a nonzero impulse.
+    pub fn push_dynamic_reporting(&mut self, center: [f32; 3], radius: f32, speed: f32, spared: &dyn Fn(u32) -> bool, moved: &mut dyn FnMut(u32)) -> usize {
         let k = self.k;
         let c = vec3(center) * k;
         let r = (radius * k).max(1e-4);
@@ -1161,7 +1166,12 @@ impl PhysWorld {
             b.apply_impulse(dir * (dv * m), true);
             // A query before the next step must not lose the wake-up (`update_queries`).
             self.struck.push(h);
-            struck_ragdolls.extend(self.ragdoll_of.get(&h).map(|o| o.0));
+            if let Some(&(id, _)) = self.ragdoll_of.get(&h) {
+                struck_ragdolls.push(id);
+                if dv * m != 0.0 {
+                    moved(id);
+                }
+            }
             n += 1;
         }
         for id in struck_ragdolls {

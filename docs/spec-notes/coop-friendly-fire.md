@@ -11,7 +11,11 @@ comes from the skipped contact.
 Guests use the host's companion roster and lobby rule for presentation. Blasts,
 weapon area effects and lingering fire or radiation skip protected recipients
 when the engine has an attacking actor. The blast itself still plays.
-Friendly fire on and solo play use the existing hit paths.
+
+[design] With friendly fire on, a refused blast forwarded to another player
+keeps its bounded damage but loses the weapon along with the blast and round.
+Otherwise the recipient would apply the weapon's direct effect. The host
+keeps the weapon on its own NPCs.
 
 [design] The host sends protected companions as EFFECTS tag 13. A zero reference
 starts a roster, and a last flag commits it on the guest, including an empty roster.
