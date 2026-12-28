@@ -184,6 +184,83 @@ fn failed_model_keeps_claimed_cargo() {
 }
 
 #[test]
+fn an_item_of_a_missing_mod_waits_while_the_rest_of_the_trunk_opens() {
+    let play = crate::script_draw::tests::play_over(&[]);
+    let mut sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+    let (first, missing, last) = (FormId(0x1234), FormId(fnv_save::CODEMOD_RUNTIME_FORM_BASE), FormId(0x1235));
+    for id in [first, last] { sim.forms.upsert_runtime_base(misc_item(id)); }
+    let b = Phase2dBridge::new();
+    let own = owner("objects");
+    define(&b, &own, true);
+    let t = persistent(&b, &own, 1, "cart");
+    let hidden = SavedVehicleTrunkItem { item: missing.0, count: 2, mods: 3, condition: Some(0.25), magazine: Some(4), ..Default::default() };
+    let plain = |item: FormId, count| SavedVehicleTrunkItem { item: item.0, count, ..Default::default() };
+    b.lock().vehicles.get_mut(&t).unwrap().restored_trunk_items = vec![plain(first, 3), hidden.clone(), plain(last, 5)];
+    let id = ensure_vehicle_trunk(&b, &mut sim, t, None).unwrap();
+    let counts = |sim: &crate::sim::SimState, id| {
+        let inv = sim.world.inspect_inventory(id).unwrap();
+        [first, missing, last].map(|item| inv.count(item))
+    };
+    assert_eq!(counts(&sim, id), [3, 0, 5]);
+    sim.world.remove_item(id, first, 1).unwrap();
+    // Opened again without the mod: the same trunk, the item still waits.
+    assert_eq!(ensure_vehicle_trunk(&b, &mut sim, t, None), Some(id));
+    let section = b.build_save_section(&sim).unwrap();
+    let rows = &section.vehicles[0].trunk_items;
+    assert_eq!(rows.len(), 3);
+    for row in [plain(first, 2), hidden.clone(), plain(last, 5)] { assert!(rows.contains(&row), "{row:?}"); }
+    // Its mod reloads twice: nothing is counted double.
+    b.before_object_reload("objects", &sim.world);
+    b.before_object_reload("objects", &sim.world);
+    assert_eq!(b.lock().vehicles[&t].restored_trunk_items.len(), 3);
+    assert_eq!(b.build_save_section(&sim).unwrap().vehicles[0].trunk_items.len(), 3);
+
+    // Loaded with the mod back.
+    let section = serde_json::from_slice(&serde_json::to_vec(&section).unwrap()).unwrap();
+    sim.forms.upsert_runtime_base(misc_item(missing));
+    b.restore_from_save(Some(section));
+    define(&b, &own, true);
+    let t = persistent(&b, &own, 2, "cart");
+    let id = ensure_vehicle_trunk(&b, &mut sim, t, None).unwrap();
+    assert_eq!(counts(&sim, id), [2, 2, 5]);
+    assert!(b.lock().vehicles[&t].trunk_aside.is_empty());
+    assert!(b.build_save_section(&sim).unwrap().vehicles[0].trunk_items.contains(&hidden));
+}
+
+#[test]
+fn a_waiting_item_comes_back_once_when_its_mod_is_on_again() {
+    let play = crate::script_draw::tests::play_over(&[]);
+    let mut sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+    let missing = FormId(fnv_save::CODEMOD_RUNTIME_FORM_BASE);
+    let b = Phase2dBridge::new();
+    let own = owner("objects");
+    define(&b, &own, true);
+    let t = persistent(&b, &own, 1, "cart");
+    let row = |item: FormId| SavedVehicleTrunkItem { item: item.0, count: 2, ..Default::default() };
+    b.lock().vehicles.get_mut(&t).unwrap().restored_trunk_items = vec![row(missing)];
+    let id = ensure_vehicle_trunk(&b, &mut sim, t, None).unwrap();
+    sim.forms.upsert_runtime_base(misc_item(missing));
+    for _ in 0..2 {
+        assert_eq!(ensure_vehicle_trunk(&b, &mut sim, t, None), Some(id));
+        assert_eq!(sim.world.inspect_inventory(id).unwrap().count(missing), 2);
+    }
+    assert_eq!(b.build_save_section(&sim).unwrap().vehicles[0].trunk_items, [row(missing)]);
+
+    // A base that is there but is no item still closes the trunk, and all of it is saved.
+    let crate_base = FormId(0x1236);
+    sim.forms.upsert_runtime_base(BaseForm {
+        data: BaseData::Container(fnv_sim::forms::Container { respawns: false, entries: vec![] }),
+        sig: *b"CONT", ..misc_item(crate_base)
+    });
+    let t = persistent(&b, &own, 2, "other");
+    let rows = vec![row(missing), row(crate_base)];
+    b.lock().vehicles.get_mut(&t).unwrap().restored_trunk_items = rows.clone();
+    assert_eq!(ensure_vehicle_trunk(&b, &mut sim, t, None), None);
+    let saved = b.build_save_section(&sim).unwrap();
+    assert!(saved.vehicles.iter().any(|v| v.trunk_items == rows));
+}
+
+#[test]
 fn an_omitted_trunk_rescues_unopened_cargo_and_an_unanswered_legacy_take() {
     let play = crate::script_draw::tests::play_over(&[]);
     let mut sim = crate::sim::SimState::new(play.lo, play.schema, play.index);

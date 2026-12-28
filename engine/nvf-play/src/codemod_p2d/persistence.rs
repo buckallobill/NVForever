@@ -19,7 +19,15 @@ pub(super) fn trunk_items(v: &LiveVehicle, sim: &crate::sim::SimState) -> Option
         return Some(v.restored_trunk_items.clone());
     }
     let id = existing_trunk(v, sim)?;
-    Some(saved_stacks(sim.world.inspect_inventory(id).ok()?))
+    // Those set aside first: a save that is too full cuts the end.
+    let stacks = saved_stacks(sim.world.inspect_inventory(id).ok()?);
+    Some(v.trunk_aside.iter().cloned().chain(stacks).collect())
+}
+
+/// Put a saved stack into the trunk `fid`.
+pub(super) fn fill(sim: &mut crate::sim::SimState, fid: FormId, it: &SavedVehicleTrunkItem) -> Result<(), fnv_sim::world::SimError> {
+    let count = i32::try_from(it.count).unwrap_or(i32::MAX);
+    sim.world.add_item_extra(fid, FormId(it.item), count, trunk_extra(it)).map(|_| ())
 }
 
 pub(super) fn trunk_extra(it: &SavedVehicleTrunkItem) -> fnv_sim::inventory::Extra {
@@ -59,14 +67,15 @@ impl Phase2dBridge {
                 // Once: a trunk that cannot be read now never can be.
                 let items = trunk_items(v, sim);
                 lost |= items.is_none();
-                v.restored_trunk_items = items.unwrap_or_default();
+                let aside = std::mem::take(&mut v.trunk_aside);
+                v.restored_trunk_items = items.unwrap_or(aside);
                 v.trunk_initialized = false;
             }
         }
         for v in std::mem::take(&mut st.returning) {
             let items = trunk_items(&v, sim);
             lost |= items.is_none();
-            st.saved_vehicles.push(objects::vehicle_snapshot(&v, items.unwrap_or_default()));
+            st.saved_vehicles.push(objects::vehicle_snapshot(&v, items.unwrap_or_else(|| v.trunk_aside.clone())));
         }
         st.lost_trunk |= lost;
     }

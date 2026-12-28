@@ -250,6 +250,8 @@ struct LiveVehicle {
     claimed_save: bool,
     trunk_initialized: bool,
     restored_trunk_items: Vec<SavedVehicleTrunkItem>,
+    /// Of an opened trunk: what a mod that is off defined, kept for the save.
+    trunk_aside: Vec<SavedVehicleTrunkItem>,
     controls: VehicleControls,
     remote_controls: Option<VehicleControls>,
     remote_age: f32,
@@ -500,6 +502,7 @@ impl LiveVehicle {
             claimed_save: false,
             trunk_initialized: false,
             restored_trunk_items: Vec::new(),
+            trunk_aside: Vec::new(),
             controls: VehicleControls::default(),
             remote_controls: None,
             remote_age: 0.0,
@@ -2733,7 +2736,7 @@ impl Phase2dBridge {
             let Some(id) = existing_trunk(v, sim) else { continue };
             let Ok(inv) = sim.world.inspect_inventory(id) else { continue };
             let held: std::collections::BTreeSet<u32> = owed.iter().filter(|o| o.0 == v.token.get()).map(|o| o.1).collect();
-            let over = trunk_stacks(inv, &held).saturating_sub(fnv_save::MAX_CODEMOD_TRUNK_ITEMS);
+            let over = (trunk_stacks(inv, &held) + v.trunk_aside.len()).saturating_sub(fnv_save::MAX_CODEMOD_TRUNK_ITEMS);
             // Plain units a guest may give more of back stay: their stack is saved either way.
             let mut free: Vec<_> = inv.groups()
                 .filter(|(item, extra, _)| !(extra.live || extra.is_plain() && held.contains(&item.0)))
@@ -2827,7 +2830,7 @@ impl Phase2dBridge {
             // and outstanding legacy takes whether the vehicle fits or not.
             let mut items = persistence::trunk_items(v, sim).unwrap_or_else(|| {
                 *lost = Some(SAVE_NOT_WHOLE);
-                Vec::new()
+                v.trunk_aside.clone()
             });
             for (item, count) in takes.remove(&v.token.get()).into_iter().flatten() {
                 persistence::put_back(&mut items, item, count);
@@ -3109,7 +3112,7 @@ impl Phase2dHost for Phase2dBridge {
         }) {
             if v.trunk_initialized && v.trunk_world == Some(world.instance_id()) {
                 if let Some(Ok(inv)) = v.trunk_id.map(|id| world.inspect_inventory(FormId(id))) {
-                    v.restored_trunk_items = persistence::saved_stacks(inv);
+                    v.restored_trunk_items = v.trunk_aside.iter().cloned().chain(persistence::saved_stacks(inv)).collect();
                 }
             }
         }
@@ -3702,7 +3705,16 @@ pub fn ensure_vehicle_trunk(
     }?;
     let base = vehicle.trunk_base?;
     if vehicle.trunk_id.is_some() {
-        return existing_trunk(&vehicle, sim);
+        let fid = existing_trunk(&vehicle, sim)?;
+        if !vehicle.trunk_aside.is_empty() {
+            // Its mod may be on again.
+            let mut aside = vehicle.trunk_aside;
+            aside.retain(|it| persistence::fill(sim, fid, it).is_err());
+            if let Some(v) = bridge.lock().vehicles.get_mut(&token) {
+                v.trunk_aside = aside;
+            }
+        }
+        return Some(fid);
     }
     let base_id = FormId(base);
     sim.forms.upsert_runtime_base(BaseForm {
@@ -3728,14 +3740,17 @@ pub fn ensure_vehicle_trunk(
     };
     sim.world.mark_transient_reference(fid).expect("newly created trunk reference");
     let mut success = true;
+    let mut aside = Vec::new();
     for it in &vehicle.restored_trunk_items {
-        let count = i32::try_from(it.count).unwrap_or(i32::MAX);
-        let extra = persistence::trunk_extra(it);
-        // It answers with how many of the item there are now, every group of it together.
-        if let Err(error) = sim.world.add_item_extra(fid, FormId(it.item), count, extra) {
-            warn!("codemod vehicle trunk restore failed: {error}");
-            success = false;
-            break;
+        match persistence::fill(sim, fid, it) {
+            Ok(()) => {}
+            // Its mod or plugin is off: the rest of the trunk opens without it.
+            Err(fnv_sim::world::SimError::UnknownForm(id)) if id.0 == it.item => aside.push(it.clone()),
+            Err(error) => {
+                warn!("codemod vehicle trunk restore failed: {error}");
+                success = false;
+                break;
+            }
         }
     }
     if !success {
@@ -3755,6 +3770,10 @@ pub fn ensure_vehicle_trunk(
     v.trunk_world = Some(sim.world.instance_id());
     v.trunk_initialized = true;
     v.restored_trunk_items.clear();
+    if !aside.is_empty() {
+        info!("codemod vehicle trunk of {}: {} stacks of a mod that is off are kept aside", v.vehicle_key, aside.len());
+    }
+    v.trunk_aside = aside;
     Some(fid)
 }
 
