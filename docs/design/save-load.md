@@ -99,6 +99,7 @@ original lacks it); **Save?**: *yes* (must be saved), *have* (already in the sna
 | Pip-Boy radio on/station, NPC radios | `radio: Radios` (`pipboy`, `npc_radios`) | global type 10 holds a song path (§6.3) [hypothesis] | **yes: add** those two fields |
 | Placed radios switched on | `radios_switched` (`Radios::switched_receivers`) | not found | have (#8284). A save without it: the receivers whose OnLoad script switched them on (docs/spec-notes/radio.md §4) [design] |
 | Long-lived provocations | `provocations.grudges/forgiven` | not found | **yes: add** (cheap) |
+| Cells kept after the player leaves, who had OnLoad there | `kept` (`fnv_game::kept_cells`) | the cell buffer | drop: a load starts with nothing kept, so its cells run OnLoad (scripts.md §7.2.1) |
 | Package scan time | `package_scan_due` | none | rebuild (reset on load) |
 | Trespass warnings | `crimes.warnings/trespassing` | not found | drop |
 | Explosions' references (created, `EXPL` base) | `World::refs`, `deleted_created` | not found | drop: a blast that is over leaves nothing in a save, not even its FormID, and a load leaves out those an older save holds (#9550) [design: `World::snapshot`, `GameSnapshot::drop_explosions`] |

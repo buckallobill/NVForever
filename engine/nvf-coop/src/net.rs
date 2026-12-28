@@ -137,10 +137,14 @@ pub const FAMILY: u32 = 256;
 
 /// Negotiated optional text chat lane (`engine/nvf-coop/features/coop-chat.wire`).
 pub const CHAT_FEATURE: u32 = features::CHAT;
+/// Negotiated optional Listen to Conversation (`engine/nvf-coop/features/coop-listen.wire`).
+pub const LISTEN_FEATURE: u32 = features::LISTEN;
 /// Negotiated optional Party-mode box numbers (`engine/nvf-coop/features/party-box-vars.wire`, #8621).
 pub const PARTY_BOX_VARS_FEATURE: u32 = features::PARTY_BOX_VARS;
 /// Negotiated optional early quest reward lane (`engine/nvf-coop/features/reward-early.wire`).
 pub const REWARD_EARLY_FEATURE: u32 = features::REWARD_EARLY;
+/// Temporary scene placements with guest-local base identities.
+pub const SCENE_CLONES_FEATURE: u32 = features::SCENE_CLONES;
 
 pub const MAX_GUESTS: usize = 5;
 pub const SEND_HZ: u32 = 20;

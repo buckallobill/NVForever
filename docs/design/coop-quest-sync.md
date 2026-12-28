@@ -17,8 +17,19 @@ filter, the choices sent to the host), `engine/nvf-play/src/lobby.rs` (the menus
 - **Quest Sync** (On/Off), in the guest's Co-op screen (pause menu › Co-op). It is the
   join question's answer (`coop_progress::CoopProgress::joint_ask`) kept: once a character
   has answered either way, the question is not asked again and the toggle changes it at
-  any time, also mid-session. Until the screen that asks the question lands, the toggle
-  (or `NVF_COOP_JOINT`) is how a guest answers.
+  any time, also mid-session.
+- **The question [design, #10222]** is a message box like the game's own (Not now, Yes, No), so
+  the keyboard, the mouse and the controller work it. It opens once the guest stands in the
+  host's world: the syncing screen is down, no menu, conversation or other box is up, the
+  lobby screen it joined from is closed, and the guest is not down. An answer is kept as the toggle's is. "Not now", which is framed when
+  the box opens and is what a box closed from outside answers, decides nothing: the question
+  is asked again at the next join. A load that restarts the guest's game is a new join.
+  `NVF_COOP_JOINT` (test runs) answers without the box.
+- **While the question is open** nothing is shared, and the host already has the guest's
+  character: `Progress::JointChoice` goes with sharing off, then again with the answer when that is
+  yes. So what needs only the character (companions in Party mode) does not
+  wait for the answer, and the host's player list says "not sharing quests" meanwhile. No wire
+  change.
 - **Per host [design].** A guest that joined by online code has the host's proven key
   (the one the matchmaking service gave and the host answered with). The choice made with
   that host is kept under that key (`QuestSync::by_host`, hex, at most 64 hosts), and

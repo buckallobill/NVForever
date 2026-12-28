@@ -145,8 +145,13 @@ pub struct StridePhase {
 impl StridePhase {
     /// The stride's phase this frame: `rig` (the arms rig's synced phase) when it moved
     /// since last frame, else the last phase moved on by `speed` (units/s) × `dt` over the
-    /// stride of the gait (`fast`: running). Paused (`dt` 0) it holds.
+    /// stride of the gait (`fast`: running). Paused (`dt` 0) it holds, `rig` moved or not: the
+    /// rig's clips go on after the sway is worked out, so the phase read is the last frame's,
+    /// and a pause's first frame would show one more frame of the bob (#10249).
     pub fn update(&mut self, rig: f32, speed: f32, fast: bool, dt: f32) -> f32 {
+        if dt <= 0.0 && self.last_rig.is_some() {
+            return self.phase;
+        }
         let rig_moved = self.last_rig.is_none_or(|p| p.to_bits() != rig.to_bits());
         self.last_rig = Some(rig);
         if rig_moved {
@@ -635,7 +640,9 @@ impl ViewSway {
         // Aiming's own share is left out (AIM_SHARE): its trail and settle made a second
         // movement after the gun reached the eye (the sixth playtest's trace); the aim's
         // eased cross-over is its inertia now.
-        let raise_speed = if dt > 0.0 { ((self.raise.value - before) * AIM_TRAVEL * AIM_SHARE + (self.draw.value - drawn_before) * DRAW_TRAVEL) / dt } else { 0.0 };
+        // A frame of no time (a pause) keeps the speed: at 0, the first frame after it read as
+        // a sudden start and jolted the gun (#10249).
+        let raise_speed = if dt > 0.0 { ((self.raise.value - before) * AIM_TRAVEL * AIM_SHARE + (self.draw.value - drawn_before) * DRAW_TRAVEL) / dt } else { self.raise_speed };
         let raise_accel = if dt > 0.0 { (raise_speed - self.raise_speed) / dt } else { 0.0 };
         self.raise_speed = raise_speed;
         let aim_omega = AIM_OMEGA / slow;
@@ -799,6 +806,10 @@ mod tests {
         assert_eq!(s.update(0.25, 0.0, true, 1.0 / 60.0), p);
         // The rig moving again takes over.
         assert_eq!(s.update(0.6, 300.0, true, 1.0 / 60.0), 0.6);
+        // #10249: the rig's phase of the frame before a pause arrives in the pause's first
+        // frame; the stride holds there too, and takes it up after.
+        assert_eq!(s.update(0.63, 300.0, true, 0.0), 0.6);
+        assert_eq!(s.update(0.63, 300.0, true, 1.0 / 60.0), 0.63);
     }
 
     #[test]
@@ -846,6 +857,20 @@ mod tests {
             }
         }
         (hi - lo, z.windows(3).filter(|w| w[1] < w[0] && w[1] <= w[2]).count())
+    }
+
+    #[test]
+    fn a_paused_draw_goes_on_as_if_it_had_not_been_paused() {
+        // #10249: the hand's speed on its way up is kept through frames of no time. Taken as
+        // 0 there, the first frame after a pause read as a sudden start and jolted the gun.
+        let i = |k: usize| SwayInput { drawn: (k as f32 / 30.0).min(1.0), heft: 1.5, ..input(0.0, Vec2::ZERO, 0.0) };
+        let (mut a, mut b) = (ViewSway::default(), ViewSway::default());
+        for k in 0..60 {
+            if k == 15 {
+                b.update(SwayInput { dt: 0.0, ..i(14) });
+            }
+            assert_eq!(a.update(i(k)), b.update(i(k)), "frame {k}");
+        }
     }
 
     #[test]

@@ -328,6 +328,9 @@ fn trigger_down_and_up_events_match_exact_codes_edges_and_removal() {
     g.page_tick(fnv_game::game::menus::INVENTORY);
     assert_eq!((global(&g, LT_UP), global(&g, ANY_UP)), (2.0, 3.0));
 
+    assert_eq!(q(&mut g, "SetFunctionValue (IsTriggerDisabled 0)"), XVal::Num(1.0));
+    q(&mut g, "EnableTrigger 0");
+    assert_eq!(q(&mut g, "SetFunctionValue (IsTriggerDisabled 0)"), XVal::Num(0.0));
     // Removing LtDownUdf (filter 0) and RtUpUdf (filter 1) stops those handlers while others still run.
     q(&mut g, "SetOnTriggerDownEventHandler LtDownUdf 0 0\nSetOnTriggerUpEventHandler RtUpUdf 0 1");
     g.set_pad_triggers(1.0, 1.0);
@@ -386,6 +389,7 @@ fn publish_pad_triggers_sanitizes_non_finite_values_and_drives_jip_keys_edges() 
     g.publish_pad_triggers(1.5, 0.05);
     assert_eq!(g.jip2.told.pad.triggers, [1.0, 0.05]);
     assert_eq!(global(&g, LT_DOWN), 0.0, "publish_pad_triggers does not dispatch before tick");
+    assert_eq!(q(&mut g, "SetFunctionValue (GetRightTrigger)"), XVal::Num(f64::from(0.05_f32)));
     assert_eq!(q(&mut g, "SetFunctionValue (GetLeftTrigger)"), XVal::Num(1.0));
     g.tick();
     g.tick();

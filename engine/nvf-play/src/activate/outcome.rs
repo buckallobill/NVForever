@@ -67,6 +67,9 @@ pub enum Action {
     /// An NPC in a conversation with another player (co-op): E only says to wait for
     /// them (`host`: that player's name) [design: one conversation per NPC].
     HostOnly { host: String },
+    /// Co-op: an NPC another player talks to, or that player: E listens to their
+    /// conversation (`crate::coop_listen`; `player`: their id).
+    Listen { player: u8 },
     /// A knocked-out companion a Stimpak gets up (the player's Revive Unconscious
     /// Companions tweak, docs/design/tweaks.md).
     ReviveCompanion,
@@ -147,6 +150,8 @@ impl Action {
             Action::Player => tr("Interact").into(),
             // [design: "Wait for <name>"]
             Action::HostOnly { host } => trf("Wait for {host}", &[("host", host)]),
+            // [design: "Listen to Conversation"]
+            Action::Listen { .. } => tr("Listen to Conversation").into(),
             // Our word for the tweak's prompt.
             Action::ReviveCompanion => tr("Revive").into(),
             // The mod's own words, shown as it registered them.

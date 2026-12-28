@@ -235,6 +235,13 @@ pub fn reset_interior(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, Strin
     none()
 }
 
+/// `PurgeCellBuffers`: the cells left and still kept are dropped, so that coming back runs
+/// their OnLoad blocks (`crate::kept_cells`) [observed: observer capture p101].
+pub fn purge_cell_buffers(g: &mut Game, _ctx: &Ctx, _a: &Args) -> Result<Value, String> {
+    g.purge_kept_cells();
+    none()
+}
+
 /// `SetZoneRespawns zone flag`: the encounter zone's cells reset (1) or never (0), over
 /// its "Never Resets" flag (`fnv_sim::World::set_zone_respawns`, saved) [documented:
 /// catalogue summary].

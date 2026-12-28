@@ -1092,6 +1092,7 @@ name = "Deutsch"
 "Quest sync is off with this host" = "Quest-Abgleich ist bei diesem Gastgeber aus"
 "Quest sync is on: kept from your last visit to this host" = "Quest-Abgleich ist an: von deinem letzten Besuch bei diesem Gastgeber übernommen"
 "Quest sync is off: kept from your last visit to this host" = "Quest-Abgleich ist aus: von deinem letzten Besuch bei diesem Gastgeber übernommen"
+"Share quest progress with the host? If you do, the quests you do together also count in your own save. If you don't, you still get their rewards. You can change this at any time in the Co-op menu." = "Quest-Fortschritt mit dem Gastgeber teilen? Dann zählen gemeinsame Quests auch in Ihrem eigenen Spielstand. Wenn nicht, bekommen Sie trotzdem die Belohnungen. Im Koop-Menü jederzeit änderbar."
 # [design; engine/nvf-play/src/lobby.rs, crates/fnv-game/src/coop_questlines.rs, engine/nvf-play/src/pipboy/data.rs and engine/nvforever/src/coop.rs] Co-op quest sync: a guest's Quest Sync button, the Questlines menu with its confirm box, the host's lobby list and the Pip-Boy line. {state}, {n}, {name}, {names}, {line}, {these}, {list}, {what} and {stay} are filled in.
 "Quest Sync: {state}" = "Quest-Abgleich: {state}"
 "Quest progression sync: whether the host's quest progress also counts in your own save." = "Quest-Abgleich: ob der Quest-Fortschritt des Gastgebers auch in Ihrem eigenen Spielstand zählt."
@@ -3896,6 +3897,13 @@ name = "Deutsch"
 "And {n} more. The log names them all: {log}" = "Und {n} weitere. Das Protokoll nennt sie alle: {log}"
 "And {n} more." = "Und {n} weitere."
 "To load them, install or turn on what they need, or move them below it in the load order, then start NVForever again. This is not shown again until the list changes." = "Um sie zu laden, installieren oder aktivieren Sie das Benötigte oder verschieben Sie sie in der Ladereihenfolge darunter. Dann NVForever neu starten. Erscheint erst wieder, wenn sich die Liste ändert."
+
+# [design; engine/nvf-play/src/coop_listen.rs, lobby_settings.rs] Listen to Conversation (#5218): the prompt and the Lobby menu rows.
+"Listen to Conversation" = "Gespräch mitverfolgen"
+"Listen to Conversations" = "Gespräche mithören"
+"On: you can listen in to another player's conversation, and they to yours. Off: neither; others see Wait for you." = "Ein: Sie können Gespräche anderer Spieler mithören und diese Ihre. Aus: keins von beidem; andere sehen „Warten auf“ Sie."
+"Listeners' skills count in conversations" = "Fähigkeiten der Zuhörer zählen in Gesprächen"
+"On: a listener's higher skills and S.P.E.C.I.A.L. count in the checks of the conversation it listens to. Off: only the speaker's own count. The host's choice counts for all." = "An: Die höheren Fähigkeiten und S.P.E.C.I.A.L.-Werte eines Zuhörers zählen bei den Prüfungen des Gesprächs, dem er zuhört. Aus: Nur die des Sprechers zählen. Die Wahl des Gastgebers gilt für alle."
 
 # [design, #6511] The pause menu's Load and Save pages (engine/nvf-play/src/save_words.rs, pause.rs, pause/save_rename.rs). {n}, {h} and {m} are numbers, {ago} and {time} the lines above them, {kind} "manual", "quick", "auto" or "system", {name} a save's name.
 "{h} h {m} min" = "{h} Std. {m} Min."

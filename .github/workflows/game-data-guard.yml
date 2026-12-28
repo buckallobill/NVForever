@@ -48,6 +48,8 @@ jobs:
       # winit/examples/data/cross2.png SHA256 fbeeb71e5d6f24898017739d088acefb522d85108a6f1f96183e60e6b4b1f6e6
       # winit/examples/data/gradient.png SHA256 8f80c21867a59959b84f9ced19ff3aba7bf4e1cf0e2c24dea2c8465c8705c7ca
       # winit/examples/data/icon.png SHA256 4340d72fb8b5d95a10e3b2c02230f1060dff0950a137bd1d830c63dbc020dd45
+      # crates/nvf-launcher/skins/: the pictures of the launcher's styles, by the artist Certified Unlucky and
+      # used with their permission; no game art went into them (LEGAL.md, "Licence"; CREDITS in each folder).
       # The contributor's AI-generated Classic frame is project-owned art (see its README).
       - name: Verify Classic dialogue artwork
         run: echo '8c84a4dffd64c6ef85a560a355da5c11d08db9ece1af4f5f1519a428c4561b46  engine/nvf-play/assets/dialogue/classic.png' | sha256sum --check --strict
@@ -78,6 +80,106 @@ jobs:
             ':(exclude)crates/nvf-launcher/assets/icon-64.png' \
             ':(exclude)crates/nvf-launcher/assets/logo-256.png' \
             ':(exclude)crates/nvf-launcher/assets/nvf-launcher.ico' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/bottom_bar.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/bottom_bar_strip.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/button.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/card_frame.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/content_decoration.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/content_frame.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/heading_ornament.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/icon_benchmark.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/icon_benchmark_open.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/icon_code_mods.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/icon_code_mods_open.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/icon_coop.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/icon_coop_open.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/icon_game.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/icon_game_open.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/icon_github.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/icon_home.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/icon_home_open.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/icon_introduction.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/icon_introduction_open.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/icon_mods.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/icon_mods_open.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/icon_settings.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/icon_settings_open.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/icon_website.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/main_button.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/message_frame.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/page_button.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/page_button_open.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/selected_marker.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/side_bar.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/text_box_frame.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/title_ornament.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/top_bar.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/top_bar_centre.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/top_bar_readout.webp' \
+            ':(exclude)crates/nvf-launcher/skins/atomic/warning_plate.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/bottom_bar.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/bottom_bar_strip.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/button.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/card_frame.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/content_frame.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/heading_ornament.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/heading_ornament_light.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/icon_benchmark.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/icon_benchmark_open.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/icon_code_mods.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/icon_code_mods_open.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/icon_coop.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/icon_coop_open.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/icon_game.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/icon_game_open.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/icon_github.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/icon_home.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/icon_home_open.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/icon_introduction.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/icon_introduction_open.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/icon_mods.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/icon_mods_open.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/icon_settings.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/icon_settings_open.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/icon_website.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/main_button.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/message_frame.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/page_button.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/page_button_open.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/page_scene.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/page_scene_light.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/section_ornament.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/section_ornament_light.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/selected_marker.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/side_bar.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/text_box_frame.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/top_bar.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/top_bar_centre.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/top_bar_readout.webp' \
+            ':(exclude)crates/nvf-launcher/skins/dusk/warning_plate.webp' \
+            ':(exclude)crates/nvf-launcher/skins/riveted/bottom_bar.webp' \
+            ':(exclude)crates/nvf-launcher/skins/riveted/button.webp' \
+            ':(exclude)crates/nvf-launcher/skins/riveted/card_frame.webp' \
+            ':(exclude)crates/nvf-launcher/skins/riveted/content_frame.webp' \
+            ':(exclude)crates/nvf-launcher/skins/riveted/heading_ornament.webp' \
+            ':(exclude)crates/nvf-launcher/skins/riveted/icon_benchmark.webp' \
+            ':(exclude)crates/nvf-launcher/skins/riveted/icon_code_mods.webp' \
+            ':(exclude)crates/nvf-launcher/skins/riveted/icon_coop.webp' \
+            ':(exclude)crates/nvf-launcher/skins/riveted/icon_game.webp' \
+            ':(exclude)crates/nvf-launcher/skins/riveted/icon_github.webp' \
+            ':(exclude)crates/nvf-launcher/skins/riveted/icon_home.webp' \
+            ':(exclude)crates/nvf-launcher/skins/riveted/icon_introduction.webp' \
+            ':(exclude)crates/nvf-launcher/skins/riveted/icon_mods.webp' \
+            ':(exclude)crates/nvf-launcher/skins/riveted/icon_settings.webp' \
+            ':(exclude)crates/nvf-launcher/skins/riveted/icon_website.webp' \
+            ':(exclude)crates/nvf-launcher/skins/riveted/main_button.webp' \
+            ':(exclude)crates/nvf-launcher/skins/riveted/message_frame.webp' \
+            ':(exclude)crates/nvf-launcher/skins/riveted/page_button.webp' \
+            ':(exclude)crates/nvf-launcher/skins/riveted/page_button_open.webp' \
+            ':(exclude)crates/nvf-launcher/skins/riveted/side_bar.webp' \
+            ':(exclude)crates/nvf-launcher/skins/riveted/text_box_frame.webp' \
+            ':(exclude)crates/nvf-launcher/skins/riveted/top_bar.webp' \
+            ':(exclude)crates/nvf-launcher/skins/riveted/warning_plate.webp' \
             ':(exclude)engine/vendor/*')
           if [ -n "$found" ]; then
             echo "::error::Images may be screenshots or textures from the game; only the allow-list in game-data-guard.yml is accepted:"

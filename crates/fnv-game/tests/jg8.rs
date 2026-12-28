@@ -519,3 +519,16 @@ fn xmarker_filter_acts_as_wildcard_for_crosshair_and_jg8_events() {
     fnv_game::functions::reputation_store(&mut g, FormId(REPU), 1, 5.0);
     assert_eq!(global(&mut g), 1.0, "XMarker wildcard matches reputation change");
 }
+
+#[test]
+fn quest_and_challenge_completion_handlers_register_separately() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "SetJohnnyOnCompleteQuestEventHandler 1 (begin function {ref rQ}\nlet TestGlobal := 1\nend) 0 TestQuest");
+    q(&mut g, "SetJohnnyOnChallengeCompleteEventHandler 1 (begin function {ref rC}\nlet TestGlobal := 2\nend)");
+    let handlers = &g.gaps.jip3.jg_handlers;
+    assert_eq!(handlers.len(), 2);
+    assert_ne!(handlers[0].0, handlers[1].0);
+    assert!(handlers[0].2.is_some());
+    assert_eq!(handlers[1].2, None);
+}

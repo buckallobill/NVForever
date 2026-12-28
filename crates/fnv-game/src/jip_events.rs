@@ -273,8 +273,10 @@ fn slots(event: &str) -> &'static [Slot] {
         // `ret=1,0,1,0|n1=1,n2=0|s0=1,qOk=1,arg=10,in=10,post=10`; no DLL, PDB, or
         // third-party source consulted].
         "queststage" => &[Slot::Arg(0), Slot::ExactArg(1)],
-        "controldown" | "controlup" | "triggerdown" | "triggerup" => &[Slot::ExactArg(0)],
-        "useaiditem" | "dialogtopic" | "keydown" | "keyup" | "menuopen" | "menuclose" | "mouseoverchange" => &[Slot::Arg(0)],
+        // A key code of 0 is no key, not "any key": True Leaning's Settings.ini ships
+        // KeyLeft = 0 / KeyRight = 0 for "no lean keys" (from forever-sunset c9d232c85).
+        "controldown" | "controlup" | "triggerdown" | "triggerup" | "keydown" | "keyup" => &[Slot::ExactArg(0)],
+        "useaiditem" | "dialogtopic" | "menuopen" | "menuclose" | "mouseoverchange" => &[Slot::Arg(0)],
         _ => &[],
     }
 }

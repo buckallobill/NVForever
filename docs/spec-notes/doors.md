@@ -372,6 +372,13 @@ to the player.
   trigger stands (it need not lie on the way); triggers of other cells; blocks that open
   the door for anyone without naming the actor; quest stages and other scripts that
   unlock a door.
+- A creature flagged "Can't Open Doors" at a shut door without a lock: the same rule
+  (packages.md §7.1, #10153) [design].
+- The trigger of Evergreen Mills' cage (TTW) keeps `GetActionRef` in a local, compares that with
+  the behemoth, and opens the gate only once the generator's `GetDestroyed` is 1 [observed:
+  its script, read for #10238]; it is the second way out, the first being the end script of the
+  behemoth's own package (packages.md §7.1). So a local that the block sets to `GetActionRef` and to
+  nothing else names the actor, and `GetDestroyed` is read as it is now.
 - Code: `fnv_game::Game::trigger_opens_door_for`, `npc_door_kept_shut`
   (`crates/fnv-game/src/npc_doors.rs`), `fnv_ai` `path_params` and `ask_door`
   (`crates/fnv-ai/src/carry.rs`). Tests (synthetic data): `crates/fnv-ai/tests/carry.rs`

@@ -750,6 +750,12 @@ pub struct Walker {
     /// (`Follower::passed`; issue #2123).
     #[serde(skip)]
     pub passed: Vec<u32>,
+    /// For one that opens no doors itself: the doors that open in place it may go through
+    /// now, those standing open. `None`: it opens what it comes to. Whoever moves a walker
+    /// asks [`Walker::may_pass`] before it has a door opened, whatever the path was planned
+    /// for [design, #10153]. Set by its owner before each step.
+    #[serde(skip)]
+    pub only_open: Option<Vec<u32>>,
 }
 
 /// Where a [`Walker`] was last asked to go: the place as asked for, not where the path
@@ -869,7 +875,14 @@ impl Walker {
             height_searches: 0,
             height_waivers: 0,
             passed: Vec::new(),
+            only_open: None,
         }
+    }
+
+    /// Whether it may go through `door`, one that opens in place, or have it opened
+    /// ([`Self::only_open`]). Where not, it is held at the door.
+    pub fn may_pass(&self, door: u32) -> bool {
+        self.only_open.as_ref().is_none_or(|open| open.contains(&door))
     }
 
     /// The speed it moves at: [`Self::speed`] times [`Self::pace`].
@@ -1019,7 +1032,7 @@ impl Walker {
                 }
                 Steer::Arrived | Steer::OffPath => return if moved { WalkEvent::Arrived } else { WalkEvent::Idle },
                 Steer::OpenDoor { door, .. } => {
-                    if open(door) {
+                    if self.may_pass(door) && open(door) {
                         f.door_opened();
                         continue;
                     }

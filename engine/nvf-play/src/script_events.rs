@@ -692,6 +692,13 @@ impl TriggerShape {
                 d2 <= reach * reach
             }
             TriggerKind::Box { half_extents: h } => {
+                // A capsule whose axis AABB, widened by its radius, misses the box's
+                // cannot touch it: skip the search below for the far-away pairs that are
+                // most of the work (the same answer: no point of the axis is then within
+                // `r` of the box).
+                if (0..3).any(|i| a[i].min(b[i]) - r > h[i] || a[i].max(b[i]) + r < -h[i]) {
+                    return false;
+                }
                 // The distance from a point of the axis to the box is convex along the
                 // axis: a golden-section search finds its minimum.
                 let dist2 = |t: f32| -> f32 {
@@ -1498,6 +1505,81 @@ mod tests {
         assert_eq!(ch.entered, vec![(FormId(2), FormId(7))]);
         assert_eq!(ch.inside, vec![(FormId(1), FormId(8)), (FormId(2), FormId(7))]);
         assert_eq!(ch.left, vec![(FormId(1), FormId(7))]);
+    }
+
+    /// The box contact test before the capsule-AABB early-out in [`TriggerShape::touches`]:
+    /// the golden-section search over the capsule's axis.
+    fn box_touches_before_aabb(t: &TriggerShape, c: &Capsule) -> bool {
+        let TriggerKind::Box { half_extents: h } = t.kind else { return t.touches(c) };
+        let (a, b) = c.axis();
+        let (a, b) = (t.local(a), t.local(b));
+        let r = c.radius.max(0.0) / t.scale_or_one();
+        let at = |u: f32| [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u];
+        let dist2 = |u: f32| -> f32 {
+            let p = at(u);
+            (0..3).map(|i| (p[i].abs() - h[i]).max(0.0)).map(|v| v * v).sum()
+        };
+        let (mut lo, mut hi) = (0.0f32, 1.0f32);
+        const G: f32 = 0.618_034;
+        let (mut x1, mut x2) = (hi - G * (hi - lo), lo + G * (hi - lo));
+        let (mut f1, mut f2) = (dist2(x1), dist2(x2));
+        for _ in 0..40 {
+            if f1 <= f2 {
+                hi = x2;
+                (x2, f2) = (x1, f1);
+                x1 = hi - G * (hi - lo);
+                f1 = dist2(x1);
+            } else {
+                lo = x1;
+                (x1, f1) = (x2, f2);
+                x2 = lo + G * (hi - lo);
+                f2 = dist2(x2);
+            }
+        }
+        let best = [dist2(0.0), dist2(1.0), f1, f2].into_iter().fold(f32::INFINITY, f32::min);
+        best <= r * r + 1e-4
+    }
+
+    #[test]
+    fn box_touches_aabb_early_out_agrees_with_the_axis_search() {
+        let shapes = [
+            TriggerShape {
+                pos: [10.0, -5.0, 20.0],
+                rot: ref_rotation([0.0; 3]),
+                scale: 1.0,
+                kind: TriggerKind::Box { half_extents: [216.0, 92.8, 100.0] },
+            },
+            TriggerShape {
+                pos: [10.0, -5.0, 20.0],
+                rot: ref_rotation([0.3, 0.7, 1.1]),
+                scale: 1.75,
+                kind: TriggerKind::Box { half_extents: [12.0, 40.0, 7.0] },
+            },
+            TriggerShape {
+                pos: [0.0; 3],
+                rot: ref_rotation([0.0, 0.0, std::f32::consts::FRAC_PI_2]),
+                scale: 2.0,
+                kind: TriggerKind::Box { half_extents: [5.0, 30.0, 8.0] },
+            },
+        ];
+        let mut checked = 0;
+        for t in &shapes {
+            for &x in &[-260.0f32, -120.0, -20.0, 0.0, 15.0, 60.0, 130.0, 260.0] {
+                for &y in &[-160.0f32, -100.0, -8.0, 0.0, 25.0, 100.0, 160.0] {
+                    for &z in &[-80.0f32, 0.0, 45.0, 140.0] {
+                        for &(radius, height) in &[(22.0f32, 128.0f32), (0.0, 0.0), (5.0, 10.0)] {
+                            let cap = Capsule { feet: [t.pos[0] + x, t.pos[1] + y, t.pos[2] + z], radius, height };
+                            assert_eq!(t.touches(&cap), box_touches_before_aabb(t, &cap), "{t:?} {cap:?}");
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 3 * 8 * 7 * 4 * 3);
+        // Clearly outside the box's capsule AABB: the early-out takes this path.
+        let far = Capsule { feet: [400.0, 400.0, 400.0], radius: 22.0, height: 128.0 };
+        assert!(!shapes[0].touches(&far));
     }
 
     #[test]

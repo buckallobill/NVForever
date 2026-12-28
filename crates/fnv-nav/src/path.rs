@@ -95,8 +95,8 @@ pub struct PathParams {
     /// in front of it ([`NavGraph::square_approach`]).
     pub open_doors: Vec<u32>,
     /// Whether the actor opens doors. One that does not (a creature flagged "Can't Open
-    /// Doors") uses no teleport door; doors that open in place are left to how it is
-    /// walked (docs/spec-notes/packages.md §7.1).
+    /// Doors") uses no teleport door, and a door that opens in place only while it stands
+    /// open ([`PathParams::open_doors`]) (docs/spec-notes/packages.md §7.1).
     pub opens_doors: bool,
     /// Doors whose script did not let this actor through when it last tried (a door's
     /// OnActivate block that called no `Activate` for it): closed to its paths as a

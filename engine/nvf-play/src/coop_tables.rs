@@ -74,6 +74,10 @@ pub mod game {
     /// answers back (`crate::coop_companions`; table 0 to the host, a guest's id or
     /// [`EVERYONE`] from it).
     pub const COMPANION: u8 = 61;
+    /// Listen to Conversation (`crate::coop_listen`; the conversation's own part of the
+    /// action kind's range [design: 0x58-0x5F]; to the speaker, table its id, and from it,
+    /// table its own id).
+    pub const LISTEN: u8 = 0x58;
     /// The table of an action for every player.
     pub const EVERYONE: u32 = u32::MAX;
 
@@ -110,6 +114,11 @@ pub struct Tables {
     pub chat: bool,
     /// The host: players in the session that negotiated text chat (the host too).
     pub chat_peers: Vec<u8>,
+    /// Negotiated Listen to Conversation (`nvf_coop::net::LISTEN_FEATURE`) is active with our
+    /// peer link (as [`Tables::chat`]).
+    pub listen: bool,
+    /// The host: players in the session that negotiated Listen to Conversation (the host too).
+    pub listen_peers: Vec<u8>,
     /// The host: guests that negotiated optional feature 8621 (`nvf_coop::net::PARTY_BOX_VARS_FEATURE`),
     /// whose Party-mode boxes carry their text's numbers (#8621). Others get the box without them.
     pub box_vars_peers: Vec<u8>,

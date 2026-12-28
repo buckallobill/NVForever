@@ -74,6 +74,20 @@ drawing in `engine/nvforever/src/decals.rs`; the actor struck travels in
   front of the plane) a world decal fades out within 3 units, not its depth, so a body that
   falls onto blood on the ground, or a thing standing on a mark, keeps its own look
   [design, #6939: the ground blood lay across corpses so they looked see-through].
+- **Ends with its square and its surface** [design, #10155]: what is drawn at a pixel is
+  carried along the normal onto the mark's square, and shows the mark only inside it. Until
+  then the depth from the plane was the only limit, and the plane has no end: past a rock's
+  edge, seen along the rock's face, ground far behind lay "within the depth" of it and took
+  the texture's next marks, a streak with no rock under it (player report R-SQAYNEAB,
+  [hypothesis] that this is what it saw: the fault was shown on made-up geometry, not on
+  that rock). On a mark turned by its random angle the place in the texture was wrong too
+  wherever the surface lay off the plane. A mark on the world also fades out on faces turned
+  60 to 75 degrees from its plane, so it does not run down the side of a box; a mark on a
+  body does not have this limit. A mark on flat ground or a flat wall is as before.
+  Still so: a second surface straight behind the first and within the depth (a floor
+  under a thin ledge) takes the part of the mark that passes the edge, faded by its depth.
+  A collision shape larger than the drawn model puts the square before the model, and the
+  model within the depth takes the mark, fainter by that gap.
 - **Turned about the normal at random** [design].
 - **Colour**: the base image × the DODT colour (as sRGB), alpha from the base image.
   Blood splattered on the world from a greyscale texture is the exception: the texture is
@@ -259,9 +273,9 @@ impact with decals disabled. A subsequent hit on the bed can leave its own mater
 
 - **Angle threshold** ("how far around in degrees a decal renders"): read as the largest
   angle between the decal's normal and a surface it is drawn on (glass 180, flesh 90,
-  the big scorches 65, bullet holes in stone 15) [hypothesis]; the forward decal knows
-  only depth, not the surface's normal, so a decal drawn on a corner bends round it within
-  its depth whatever the threshold.
+  the big scorches 65, bullet holes in stone 15) [hypothesis]; not read: every mark on the
+  world has the same limit of our own (§2, #10155), so one drawn on a corner of less than
+  60 degrees bends round it within its depth whatever the threshold.
 - Parallax (`TX04`, the Parallax flag, scale and passes), alpha testing (every decal is
   blended), the height range (§2), decals on water, `bDecalOcclusionQuery`.
 - Blood decals of dismemberment (BPTD "Decal Count") and `AddDecal`.

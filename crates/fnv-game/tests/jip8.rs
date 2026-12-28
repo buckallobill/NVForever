@@ -49,6 +49,8 @@ const CLMT2: u32 = 0xA1F;
 const SOUN: u32 = 0xA20;
 const SOUN2: u32 = 0xA21;
 const CREA_REF: u32 = 0xA22;
+const AMMO: u32 = 0xA25;
+const HAIR: u32 = 0xA26;
 
 fn f32b(v: f32) -> Vec<u8> {
     v.to_le_bytes().to_vec()
@@ -133,7 +135,7 @@ fn plugin_bytes() -> Vec<u8> {
     let calc_crdt = [30u16.to_le_bytes().to_vec(), vec![0, 0], f32b(2.0), vec![0; 4], u32s(&[0])].concat();
     let weap = [
         edid(b"WEAP", WEAP, "TestGun", &[sub(b"MODL", z("weapons\\gun.nif")), sub(b"VNAM", u32s(&[1]))]),
-        edid(b"WEAP", WEAP_CALC, "CalcGun", &[sub(b"DATA", calc_data), sub(b"DNAM", calc_dnam), sub(b"CRDT", calc_crdt)]),
+        edid(b"WEAP", WEAP_CALC, "CalcGun", &[sub(b"NAM0", u32s(&[AMMO])), sub(b"DATA", calc_data), sub(b"DNAM", calc_dnam), sub(b"CRDT", calc_crdt)]),
     ]
     .concat();
     let cont = edid(b"CONT", CONT, "TestBox", &[sub(b"DATA", [vec![0], f32b(0.0)].concat())]);
@@ -192,6 +194,9 @@ fn plugin_bytes() -> Vec<u8> {
         top(b"MGEF", &mgefs),
         top(b"SCPT", &scpt),
         top(b"ENCH", &ench),
+        top(b"AVIF", &edid(b"AVIF", 0xA24, "AVSmallGuns", &[sub(b"FULL", z("Guns"))])),
+        top(b"AMMO", &edid(b"AMMO", AMMO, "TestAmmo", &[])),
+        top(b"HAIR", &edid(b"HAIR", HAIR, "TestHair", &[])),
         top(b"WEAP", &weap),
         top(b"IMOD", &imod),
         top(b"IDLE", &idle),
@@ -250,9 +255,46 @@ fn s(g: &mut Game, expr: &str) -> String {
 }
 
 #[test]
+fn reference_lookup_distinguishes_exact_matches_from_base_forms() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "ListAddForm TestFactionList TestNPC");
+    assert_eq!(n(&mut g, "ListGetFormIndex TestFactionList TestNPC"), 1.0);
+    assert_eq!(n(&mut g, "ListGetFormIndex TestFactionList TestNpcRef"), -1.0);
+    assert_eq!(n(&mut g, "IsRefInList TestFactionList TestNpcRef"), 1.0);
+    q(&mut g, "ListAddForm TestFactionList TestNpcRef");
+    assert_eq!(n(&mut g, "IsRefInList TestFactionList TestNpcRef"), 2.0);
+    assert_eq!(n(&mut g, "ListRemoveForm TestFactionList TestNPC"), 1.0);
+    assert_eq!(n(&mut g, "ListRemoveForm TestFactionList TestNPC"), -1.0);
+    assert_eq!(n(&mut g, "ListGetFormIndex TestFactionList TestNpcRef"), 1.0);
+    assert_eq!(n(&mut g, "TestBoxRef.GetRefCount"), 1.0);
+}
+
+#[test]
+fn reference_queries_follow_movement_and_base_name_changes() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert_eq!(n(&mut g, "TestNpcRef.GetBaseForm"), f64::from(NPC));
+    q(&mut g, r#"TestNpcRef.LNSetName "New name""#);
+    assert_eq!(s(&mut g, "GetName TestNPC"), "New name");
+    assert_eq!(s(&mut g, "LNGetName TestNpcRef"), "New name");
+    assert_eq!(n(&mut g, "TestNpcRef.GetParentCell"), f64::from(CELL));
+    assert_eq!(n(&mut g, "TestNpcRef.GetParentWorldspace"), 0.0);
+    q(&mut g, "TestNpcRef.SetHair TestHair");
+    assert_eq!(n(&mut g, "GetHair TestNPC"), f64::from(HAIR));
+    q(&mut g, "TestBoxRef.SetPos X 3\nTestBoxRef.SetPos Z 4");
+    assert_eq!(n(&mut g, "TestBoxRef.GetDistance2D TestNpcRef"), 3.0);
+    assert_eq!(n(&mut g, "TestBoxRef.GetDistance3D TestNpcRef"), 5.0);
+    q(&mut g, "TestBoxRef.MoveToEditorPosition 1");
+    assert_eq!(n(&mut g, "TestBoxRef.GetDistance3D TestNpcRef"), 0.0);
+}
+
+#[test]
 fn actor_base_data() {
     let f = fixture();
     let mut g = game(&f);
+    q(&mut g, "TestNpcRef.SetBaseKarma 123");
+    assert_eq!(n(&mut g, "GetBaseKarma TestNPC"), 123.0);
     // Death item and template [documented: the pages' `F … baseForm` form].
     assert_eq!(n(&mut g, "GetDeathItem TestNPC"), f64::from(MISC));
     q(&mut g, "SetDeathItem TestDeathItem2 TestNPC");
@@ -361,9 +403,201 @@ fn actor_effects_ingestibles_and_base_effects() {
 }
 
 #[test]
+fn sound_playback_filters_source_and_observes_frame_boundaries() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "TestNpcRef.PlaySound3D TestSound");
+    g.frame += 1;
+    assert_eq!(n(&mut g, "IsSoundPlaying TestSound"), 0.0);
+    g.frame += 1;
+    assert_eq!(n(&mut g, "IsSoundPlaying TestSound TestNpcRef"), 1.0);
+    assert_eq!(n(&mut g, "IsSoundPlaying TestSound TestBoxRef"), 0.0);
+    q(&mut g, "StopSound TestSound");
+    assert_eq!(n(&mut g, "IsSoundPlaying TestSound"), 1.0);
+    g.frame += 1;
+    assert_eq!(n(&mut g, "IsSoundPlaying TestSound"), 0.0);
+}
+
+#[test]
+fn inventory_reference_transfers_only_the_requested_quantity() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "TestNpcRef.AddItem CalcGun 3 1\nTestNpcRef.EquipItem CalcGun 0 1");
+    assert_eq!(n(&mut g, "TestNpcRef.GetEquipped CalcGun"), 1.0);
+    q(&mut g, "TestNpcRef.UnequipItemAlt CalcGun 1 1");
+    assert_eq!(n(&mut g, "TestNpcRef.GetEquipped CalcGun"), 0.0);
+    q(&mut g, "array_var a\nref r\nlet a := TestNpcRef.GetInvRefsForItem CalcGun\nlet r := a[0]\nr.RemoveMeIRAlt 2 0 TestBoxRef");
+    assert_eq!(n(&mut g, "TestNpcRef.GetItemCount CalcGun"), 1.0);
+    assert_eq!(n(&mut g, "TestBoxRef.GetItemCount CalcGun"), 2.0);
+}
+
+#[test]
+fn recorded_killer_follows_scripted_death() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert_eq!(n(&mut g, "TestNpcRef.GetKiller"), 0.0);
+    q(&mut g, "TestNpcRef.KillActor PlayerREF");
+    assert_eq!(n(&mut g, "TestNpcRef.GetKiller"), f64::from(FormId::PLAYER_REF.0));
+}
+
+#[test]
+fn mod_ini_settings_round_trip_numbers_and_text() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, r#"SetModINISetting "Test/Main/Value" 3.125"#);
+    assert_eq!(n(&mut g, r#"GetModINISetting "Test/main/value""#), 3.125);
+    q(&mut g, r#"SetModINISetting "Test/Main/Value" "new value""#);
+    assert_eq!(s(&mut g, r#"GetModINISetting "Test/Main/Value""#), "new value");
+}
+
+#[test]
+fn enable_button_clears_only_selected_bits() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "DisableButton 3\nEnableButton 1");
+    assert_eq!(n(&mut g, "IsButtonDisabled 1"), 0.0);
+    assert_eq!(n(&mut g, "IsButtonDisabled 2"), 1.0);
+}
+
+#[test]
+fn attack_damage_override_reaches_script_calculation() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "PlayerREF.ForceAV Guns 50");
+    assert_eq!(n(&mut g, "GetCalculatedWeaponDamage CalcGun"), 15.0);
+    q(&mut g, "SetAttackDamage 32 CalcGun");
+    assert_eq!(n(&mut g, "GetAttackDamage CalcGun"), 32.0);
+    assert_eq!(n(&mut g, "GetCalculatedWeaponDamage CalcGun"), 24.0);
+    // Known limitation: the simulation still sees the original weapon damage.
+    assert_eq!(g.world.forms.item(FormId(WEAP_CALC)).unwrap().weapon_damage, Some(20.0));
+}
+
+#[test]
+fn actor_flags_speed_and_controller_connection() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert_eq!(n(&mut g, "TestNpcRef.ActorHasBaseFlag 0"), 1.0);
+    assert_eq!(n(&mut g, "ActorHasBaseFlag 32 TestNPC"), 0.0);
+    q(&mut g, "TestNpcRef.SetSpeedMult 125");
+    assert_eq!(n(&mut g, "TestNpcRef.GetAV SpeedMult"), 125.0);
+    g.jip2.told.pad.connected = true;
+    assert_eq!(n(&mut g, "GetController"), 1.0);
+    g.jip2.told.pad.connected = false;
+    assert_eq!(n(&mut g, "GetController"), 0.0);
+}
+
+#[test]
+fn script_inventory_input_and_motion_queries() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert_eq!(n(&mut g, "GetNVSEVersionFull"), 6.49);
+    q(&mut g, r#"SetNameEx "Item %.0f" 42 CalcGun"#);
+    assert_eq!(s(&mut g, "GetName CalcGun"), "Item 42");
+    assert_eq!(n(&mut g, "GetItemValue CalcGun"), 100.0);
+    assert_eq!(n(&mut g, "GetItemValue TestChem"), 0.0);
+    q(&mut g, "TestBoxRef.AddItem CalcGun 3 1");
+    assert_eq!(n(&mut g, "TestBoxRef.GetInventoryObject 0"), f64::from(WEAP_CALC));
+    assert_eq!(n(&mut g, "TestBoxRef.GetInventoryObject 1"), 0.0);
+    assert_eq!(q(&mut g, "array_var a\nlet a := GetListForms TestFactionList\nSetFunctionValue a[0]"), XVal::Ref(FACT2));
+    g.jip2.told.pad.buttons = 3;
+    g.jip2.told.pad.held_buttons = 6;
+    assert_eq!(n(&mut g, "GetPressedButtons"), 7.0);
+    assert_eq!(n(&mut g, "LogicalOr 3 6"), 7.0);
+    assert_eq!(n(&mut g, "TestNpcRef.GetActorVelocity"), 0.0);
+    g.jip2.velocity.get_mut(&FormId(NPC_REF)).unwrap().1 = [-3.0, 4.0, 0.0];
+    assert_eq!(n(&mut g, "TestNpcRef.GetActorVelocity X"), -3.0);
+    assert_eq!(n(&mut g, "TestNpcRef.GetActorVelocity"), 5.0);
+}
+
+#[test]
+fn release_key_removes_only_the_requested_script_hold() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "HoldKey 18\nHoldKey 19\nReleaseKey 18");
+    assert!(!g.input.script_held.contains(&18));
+    assert!(g.input.script_held.contains(&19));
+}
+
+#[test]
+fn actor_value_names_inventory_and_record_overrides() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert_eq!(s(&mut g, "ActorValueToStringC 41"), "Guns");
+    assert_eq!(s(&mut g, "Ar_BadStringIndex"), "");
+    q(&mut g, "TestBoxRef.AddItem CalcGun 2 1\nTestBoxRef.AddItem TestAmmo 3 1");
+    assert_eq!(n(&mut g, "Ar_Size (TestBoxRef.GetAllItems)"), 2.0);
+    assert_eq!(n(&mut g, "Ar_Size (TestBoxRef.GetAllItems 40)"), 1.0);
+    q(&mut g, "SetWeaponFlags2 32 CalcGun");
+    assert_eq!(n(&mut g, "GetWeaponFlags2 CalcGun"), 32.0);
+    q(&mut g, r#"SetClimateSunGlareTexture TestClimate "glare.dds""#);
+    assert_eq!(s(&mut g, "GetClimateSunGlareTexture TestClimate"), "glare.dds");
+}
+
+#[test]
+fn texture_path_and_push_origin() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert_eq!(s(&mut g, "GetTexturePath CalcGun"), "");
+    q(&mut g, r#"SetIconPath "test.dds" CalcGun"#);
+    assert_eq!(s(&mut g, "GetTexturePath CalcGun"), "test.dds");
+    q(&mut g, "TestNpcRef.SetPos X 10\nTestBoxRef.PushObject 1 2 3 4 TestNpcRef");
+    assert_eq!(g.gaps.pushes, [(FormId(BOX_REF), [11.0, 2.0, 3.0], 4.0)]);
+}
+
+#[test]
+fn quest_item_inventory_and_player_commands() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "SetWeaponNumProjectiles 3 CalcGun");
+    assert_eq!(n(&mut g, "GetWeaponNumProjectiles CalcGun"), 3.0);
+    q(&mut g, "SetQuestItem 1 CalcGun");
+    assert_eq!(n(&mut g, "IsQuestItem CalcGun"), 1.0);
+    q(&mut g, "SetQuestItem 0 CalcGun");
+    assert_eq!(n(&mut g, "IsQuestItem CalcGun"), 0.0);
+    q(&mut g, "TestNpcRef.AddItem CalcGun 3 1\nTestNpcRef.DropAlt CalcGun 2");
+    assert_eq!(n(&mut g, "TestNpcRef.GetItemCount CalcGun"), 1.0);
+    q(&mut g, "TogglePlayerSneaking 1");
+    assert_eq!(n(&mut g, "PlayerREF.IsSneaking"), 1.0);
+    q(&mut g, "TogglePlayerSneaking 0");
+    assert_eq!(n(&mut g, "PlayerREF.IsSneaking"), 0.0);
+}
+
+#[test]
+fn reference_map_erases_one_key_then_destroys_the_map() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, r#"TestNpcRef.RefMapArraySetFloat "*pairs" 7
+TestBoxRef.RefMapArraySetFloat "*pairs" 8"#);
+    assert_eq!(n(&mut g, r#"RefMapArrayGetSize "*pairs""#), 2.0);
+    assert_eq!(n(&mut g, r#"TestNpcRef.RefMapArrayErase "*pairs""#), 1.0);
+    q(&mut g, r#"RefMapArrayDestroy "*pairs""#);
+    assert_eq!(n(&mut g, r#"RefMapArrayGetSize "*pairs""#), 0.0);
+}
+
+#[test]
 fn weapons() {
     let f = fixture();
     let mut g = game(&f);
+    assert_eq!(n(&mut g, "GetPlayerCurrentAmmo"), 0.0);
+    q(&mut g, "PlayerREF.AddItem CalcGun 1 1\nPlayerREF.AddItem TestAmmo 10 1\nPlayerREF.EquipItem CalcGun 0 1");
+    assert_eq!(n(&mut g, "GetPlayerCurrentAmmo"), f64::from(AMMO));
+    assert_eq!(n(&mut g, "PlayerREF.GetCurrentAmmo"), f64::from(AMMO));
+    assert_eq!(n(&mut g, "GetPlayerCurrentAmmoRounds"), 10.0);
+    q(&mut g, "SetPlayerCurrentAmmoRounds 4");
+    assert_eq!(n(&mut g, "GetPlayerCurrentAmmoRounds"), 4.0);
+    assert_eq!(g.other.set_magazine, Some(4));
+    g.player_magazine = Some(3);
+    assert_eq!(n(&mut g, "GetPlayerCurrentAmmoRounds"), 3.0);
+    assert_eq!(n(&mut g, "GetWeaponAmmo CalcGun"), f64::from(AMMO));
+    assert_eq!(n(&mut g, "GetWeaponAmmo TestGun"), 0.0);
+    q(&mut g, "SetWeaponReloadAnim 4 CalcGun\nSetWeaponAttackAnimation 32 CalcGun");
+    assert_eq!(n(&mut g, "GetWeaponReloadAnim CalcGun"), 4.0);
+    assert_eq!(n(&mut g, "GetWeaponAttackAnimation CalcGun"), 9.0);
+    assert_eq!(n(&mut g, "GetWeaponType CalcGun"), 3.0);
+    assert_eq!(n(&mut g, "GetWeapType CalcGun"), 3.0);
+    q(&mut g, "SetWeaponSkill 42 CalcGun\nSetWeaponRequiredSkill 25 CalcGun");
+    assert_eq!(n(&mut g, "GetWeaponSkill CalcGun"), 42.0);
+    assert_eq!(n(&mut g, "GetWeaponRequiredSkill CalcGun"), 25.0);
     // VNAM [documented: 0 loud, 1 normal, 2 silent].
     assert_eq!(n(&mut g, "GetWeaponDetectionSoundLevel TestGun"), 1.0);
     q(&mut g, "SetWeaponDetectionSoundLevel TestGun 2");
@@ -686,4 +920,144 @@ fn set_equipped_weapon_mod_flags_ignores_out_of_range_values() {
     assert_eq!(n(&mut g, "PlayerREF.GetEquippedWeaponModFlags"), 5.0);
     q(&mut g, "PlayerREF.SetEquippedWeaponModFlags 7");
     assert_eq!(n(&mut g, "PlayerREF.GetEquippedWeaponModFlags"), 7.0);
+}
+
+#[test]
+fn registry_item_fields_lists_and_interpolation() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "SetWeaponAmmo TestAmmo TestGun\nSetWeaponRequiredStrength 6 TestGun");
+    assert_eq!(n(&mut g, "GetWeaponAmmo TestGun"), f64::from(AMMO));
+    assert_eq!(n(&mut g, "GetWeaponRequiredStrength TestGun"), 6.0);
+    q(&mut g, "SetHairColor 197121 TestNPC");
+    assert_eq!(n(&mut g, "GetHairColor 0 TestNPC"), 197121.0);
+    assert!(n(&mut g, "ListGetCount TestFactionList") > 0.0);
+    q(&mut g, "ListClear TestFactionList");
+    assert_eq!(n(&mut g, "ListGetCount TestFactionList"), 0.0);
+    assert_eq!(n(&mut g, "Lerp 10 30 0.25"), 15.0);
+    assert_eq!(n(&mut g, "Lerp 10 30 1.5"), 40.0);
+}
+
+#[test]
+fn map_iteration_ini_sections_and_air_time() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, r#"TestNpcRef.RefMapArraySetFloat "*values" 7"#);
+    let first = r#"array_var a
+let a := RefMapArrayGetFirst "*values"
+SetFunctionValue a[1]"#;
+    assert_eq!(q(&mut g, first), XVal::Num(7.0));
+    assert_eq!(n(&mut g, r#"Ar_Size (RefMapArrayGetNext "*values")"#), -1.0);
+    assert_eq!(q(&mut g, first), XVal::Num(7.0));
+    q(&mut g, r#"SetModINISetting "Test/Main/Value" 3.125"#);
+    assert_eq!(q(&mut g, r#"array_var a
+let a := GetINISection "Main" "Test" 1
+SetFunctionValue a["Value"]"#), XVal::Num(3.125));
+    g.gaps.air_times.insert(FormId(NPC_REF), 1.25);
+    assert_eq!(n(&mut g, "TestNpcRef.GetFallTimeElapsed"), 1.25);
+    q(&mut g, r#"SetClimateNightSkyModel TestClimate "night.nif""#);
+    assert_eq!(s(&mut g, "GetClimateNightSkyModel TestClimate"), "night.nif");
+}
+
+#[test]
+fn platform_plugin_axes_and_actor_queries() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert_eq!(n(&mut g, "GetIsLAA"), 1.0);
+    assert_eq!(s(&mut g, "GetModName 0"), "Jip8");
+    assert_eq!(s(&mut g, "GetModName 0 1"), "Jip8.esm");
+    assert_eq!(s(&mut g, "GetModName 7"), "");
+    assert!((n(&mut g, "ftan 45") - 1.0).abs() < 1e-6);
+    g.jip2.told.pad.sticks = [0.0, 0.0, -0.5, 0.75];
+    assert_eq!(n(&mut g, "GetRightStickX"), -0.5);
+    assert_eq!(n(&mut g, "GetRightStickY"), 0.75);
+    assert_eq!(n(&mut g, "TestNpcRef.GetMerchantContainer"), 0.0);
+    assert_eq!(n(&mut g, "TestNpcRef.IsAttacking"), 0.0);
+    assert_eq!(n(&mut g, "GetNPCHeight TestNPC"), 1.0);
+    q(&mut g, "SetWeaponMinSpread 0.25 CalcGun");
+    assert_eq!(n(&mut g, "GetWeaponMinSpread CalcGun"), 0.25);
+}
+
+#[test]
+fn reference_map_types_keys_and_list_removal() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, r#"TestNpcRef.RefMapArraySetFloat "*prices" 3"#);
+    assert_eq!(n(&mut g, r#"TestNpcRef.RefMapArrayGetType "*prices""#), 1.0);
+    assert_eq!(n(&mut g, r#"Ar_Size (RefMapArrayGetKeys "*prices")"#), 1.0);
+    assert_eq!(n(&mut g, r#"TestNpcRef.RefMapArrayGetRef "*prices""#), 0.0);
+    q(&mut g, "ListAddForm TestFactionList CalcGun");
+    assert_eq!(n(&mut g, "RemoveFormFromFormList TestFactionList CalcGun"), 1.0);
+    assert_eq!(n(&mut g, "RemoveFormFromFormList TestFactionList CalcGun"), -1.0);
+}
+
+#[test]
+fn typed_map_values_inventory_selection_and_local_data() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, r#"TestNpcRef.RefMapArraySetFloat "*values" 7.5
+TestBoxRef.RefMapArraySetRef "*values" TestNpcRef"#);
+    assert_eq!(n(&mut g, r#"TestNpcRef.RefMapArrayGetFloat "*values""#), 7.5);
+    assert_eq!(n(&mut g, r#"TestBoxRef.RefMapArrayGetRef "*values""#), f64::from(NPC_REF));
+    assert_eq!(n(&mut g, r#"TestBoxRef.RefMapArrayGetType "*values""#), 2.0);
+    q(&mut g, "ListAddForm TestFactionList CalcGun");
+    assert_eq!(n(&mut g, "TestNpcRef.PickFromList TestFactionList"), 0.0);
+    q(&mut g, "TestNpcRef.AddItem CalcGun 1 1");
+    assert_eq!(n(&mut g, "TestNpcRef.PickFromList TestFactionList"), f64::from(WEAP_CALC));
+    q(&mut g, r#"SetModLocalData "Price" 3"#);
+    assert_eq!(n(&mut g, r#"RemoveModLocalData "price""#), 1.0);
+    assert_eq!(n(&mut g, r#"RemoveModLocalData "Price""#), 0.0);
+    assert_eq!(n(&mut g, "IsMusicPlaying"), 0.0);
+    g.gaps.music_any = true;
+    assert_eq!(n(&mut g, "IsMusicPlaying"), 2.0);
+}
+
+#[test]
+fn list_replacement_loaded_forms_and_default_objects() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert_eq!(n(&mut g, "ListReplaceForm TestFactionList TestFaction TestFaction2"), 0.0);
+    assert_eq!(n(&mut g, "ListReplaceNthForm TestFactionList TestFaction2 0"), f64::from(FACT));
+    q(&mut g, "GetLoadedType TestFactionList 40 0");
+    assert!(n(&mut g, "ListGetFormIndex TestFactionList CalcGun") >= 0.0);
+    assert_eq!(n(&mut g, "ListGetFormIndex TestFactionList TestFaction2"), -1.0);
+    q(&mut g, "SetNthDefaultForm 2 TestAmmo");
+    assert_eq!(n(&mut g, "GetNthDefaultForm 2"), f64::from(AMMO));
+    assert_eq!(n(&mut g, "GetNthDefaultForm 3"), 0.0);
+}
+
+#[test]
+fn inventory_drop_and_script_hotkeys() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "TestNpcRef.AddItem CalcGun 3 1\narray_var a\nref r\nlet a := TestNpcRef.GetInvRefsForItem CalcGun\nlet r := a[0]\nr.DropMeAlt 1");
+    assert_eq!(n(&mut g, "TestNpcRef.GetItemCount CalcGun"), 2.0);
+    q(&mut g, "PlayerREF.AddItem CalcGun 1 1\nSetHotkey 2 CalcGun");
+    assert_eq!(n(&mut g, "GetHotkeyItem 2"), f64::from(WEAP_CALC));
+    assert_eq!(n(&mut g, "ar_Size (SaveHotkeys)"), 8.0);
+    q(&mut g, "ClearHotkey 2");
+    assert_eq!(n(&mut g, "GetHotkeyItem 2"), 0.0);
+}
+
+#[test]
+fn script_requests_and_map_strings() {
+    use fnv_game::ext_state::nvse_jip13::PhysRequest;
+    use fnv_extender::traits::*;
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "PlayerREF.SetActorVelocity Z 300");
+    assert!(g.console_requests.is_empty());
+    assert_eq!(g.take_phys_requests(), [PhysRequest::ActorVelocity { r: FormId::PLAYER_REF, velocity: [None, None, Some(300.0)] }]);
+    q(&mut g, "Con_ToggleMenus");
+    assert!(g.ui.camera.menus_hidden);
+    q(&mut g, "Con_ToggleMenus");
+    assert!(!g.ui.camera.menus_hidden);
+    q(&mut g, r#"TestNpcRef.RefMapArraySetString "*labels" "example""#);
+    assert_eq!(s(&mut g, r#"TestNpcRef.RefMapArrayGetString "*labels""#), "example");
+    assert!((n(&mut g, "fsin 90") - 1.0).abs() < 1e-6);
+    assert!((n(&mut g, "fcos 180") + 1.0).abs() < 1e-6);
+    q(&mut g, "SetNPCHeight 1.25 TestNPC");
+    assert_eq!(n(&mut g, "GetNPCHeight TestNPC"), 1.25);
+    assert_eq!(n(&mut g, "GetIsItem CalcGun"), 1.0);
+    assert_eq!(n(&mut g, "IsArmorAddon CalcGun"), 0.0);
 }

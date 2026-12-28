@@ -11,6 +11,7 @@ mod upper_body_rating;
 
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
+use fnv_extender::traits::*;
 use fnv_game::combat::worn_armor_class;
 use fnv_game::functions::repair_list;
 use fnv_game::game::{Game, GameConfig, RunCtx};
@@ -201,6 +202,31 @@ fn num(g: &mut Game, expr: &str) -> f64 {
         XVal::Num(x) => x,
         other => panic!("{expr} returned {other:?}"),
     }
+}
+
+#[test]
+fn formatted_biped_path_reaches_the_selected_worn_model() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, r#"SetBipedModelPathAlt TestArmorA 1 "armor%g.nif" 7"#);
+    assert_eq!(g.biped_model_path_overrides(FormId(ARMOR_A)), [None, Some("armor7.nif")]);
+    assert_eq!(q(&mut g, "SetFunctionValue (GetBipedModelPath 1 TestArmorA)"), XVal::Str("armor7.nif".into()));
+}
+
+#[test]
+fn alternate_inventory_commands_add_equip_and_transfer_items() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "player.AddItemAlt TestHat 3 100 0 1");
+    assert_eq!(num(&mut g, "player.GetItemCount TestHat"), 3.0);
+    q(&mut g, "player.EquipItemAlt TestHat 0 1");
+    assert_eq!(num(&mut g, "player.GetEquipped TestHat"), 1.0);
+    q(&mut g, "player.RemoveItemTarget TestHat TestOutfitNpcRef 2");
+    assert_eq!(num(&mut g, "player.GetItemCount TestHat"), 1.0);
+    assert_eq!(num(&mut g, "TestOutfitNpcRef.GetItemCount TestHat"), 2.0);
+    q(&mut g, "player.RemoveItemTarget TestHat TestOutfitNpcRef 0");
+    assert_eq!(num(&mut g, "player.GetItemCount TestHat"), 0.0);
+    assert_eq!(num(&mut g, "TestOutfitNpcRef.GetItemCount TestHat"), 3.0);
 }
 
 #[test]
@@ -521,4 +547,22 @@ fn get_armor_rating_counts_armour_condition_and_the_damage_resist_actor_value() 
     assert_eq!(num(&mut g, "player.GetArmorRating"), 8.0);
     // The combat AI's armour rating reads the same scaled sum, unrounded.
     assert!((g.armour_rating(FormId::PLAYER_REF) - 8.0).abs() < 1e-6);
+}
+
+#[test]
+fn equipped_reference_and_health_follow_the_worn_stack() {
+    let f = fixture();
+    let mut g = game(&f);
+    let slot = "SetFunctionValue (player.GetEquippedItemRef 2)";
+    assert_eq!(q(&mut g, slot), XVal::Ref(0));
+    q(&mut g, "player.AddItemHealthPercent TestArmorA 1 0.5\nplayer.EquipItem TestArmorA");
+    let XVal::Ref(id) = q(&mut g, slot) else { panic!("expected inventory reference") };
+    assert_eq!(g.temp_item(FormId(id)), Some((FormId::PLAYER_REF, FormId(ARMOR_A))));
+    assert_eq!(num(&mut g, "player.GetEquippedCurrentHealth 2"), 50.0);
+    assert_eq!(q(&mut g, "ref rInv\nlet rInv := player.GetEquippedItemRef 2\nSetFunctionValue (rInv.GetItemRefCurrentHealth 1)"), XVal::Num(0.5));
+    q(&mut g, "player.SetEquippedCurrentHealth 25 2");
+    assert_eq!(num(&mut g, "player.GetEquippedCurrentHealth 2"), 25.0);
+    q(&mut g, "player.UnequipItem TestArmorA");
+    assert_eq!(q(&mut g, slot), XVal::Ref(0));
+    assert_eq!(num(&mut g, "player.GetEquippedCurrentHealth 2"), 0.0);
 }

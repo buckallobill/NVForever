@@ -1079,6 +1079,7 @@ pub fn drive_vfx(
                             extension: ForwardDecalMaterialExt {
                                 depth_fade_factor: 4.0,
                                 front_fade_factor: Some(crate::decals::WORLD_FRONT_FADE),
+                                facing_limit: true,
                                 before_transmission: false,
                             },
                         });

@@ -274,10 +274,9 @@ A ring of dust runs along the ground across the whole picture from 9 s on.
 
 ## 11. Size: the model is scaled to the blast radius [2026-12-27, #10168]
 
-The original draws an explosion's model at the EXPL record's radius divided by the distance of
-the model's own `BlastRadiusNode` from its root [observed: p95a_explosion_size_by_radius_10168,
-p95b_explosion_size_in_the_air_10168]. Two pairs of records that share a model were set off in
-the air against the sky, three rounds each:
+The size of an explosion's model goes with the EXPL record's radius [observed:
+p95a_explosion_size_by_radius_10168, p95b_explosion_size_in_the_air_10168]. Two pairs of
+records that share a model were set off in the air against the sky, three rounds each:
 
 | Pair | Ratio of the widths seen | By the rule |
 |---|---|---|
@@ -288,3 +287,48 @@ The smaller of each pair, set off nearer by the rule's factor, looked as wide as
 (243 against 227 pixels, 346 against 350). Smoke has soft edges and a different shape each time:
 single rounds of the first pair range from 4.2 to 5.5. Only the visible width was measured, not
 the damage or the push.
+
+- [observed: the original with TTW, #10168] Megaton's cloud, seen from Tenpenny Tower, is
+  about nine times as wide 9 s after the blast as the model drawn at its file's size.
+- [observed: `fnvtool nif decode`, #10168] 38 of the 46 models explosions use have an empty
+  node `BlastRadiusNode`. For several of them the record's blast radius is the node's
+  distance from the model's origin, as if the model was made at the size of its blast.
+- **Rule**: an explosion's model is drawn at its record's radius over the distance of its
+  `BlastRadiusNode` from the model's origin (the nodes above it included).
+  - That the node's distance is what the radius is divided by [observed: the original,
+    `p95b_explosion_size_in_the_air_10168` and `p121a_mini_nuke_size_10168`, beside
+    NVForever from the same place, view, hour and weather, 2026-12-27]. Two models, set
+    off 3,000 units away; widths in pixels of a 1,280-wide picture, by eye, about ±15:
+
+    | Explosion, moment | Original | At the file's size | By the rule |
+    |---|---|---|---|
+    | `MissileExplosion`, fireball at 0.3 s | 315, 336, 399 | about 130 | about 320 |
+    | `FatManNukeExplosion`, ring of dust at 1.0 s | about 740 | about 300 | about 720 |
+    | `FatManNukeExplosion`, fireball at 2 s | 297, 281, 280 | about 110 | about 250 |
+
+    Open: the mini nuke's fireball is still about a tenth narrower than the original's.
+  - A model without the node, and a record with radius 0, stay at the file's size
+    [hypothesis]. A node within one unit of the origin counts as none [design]. In code the
+    rule is one function, `shot_fx::blast_scale`.
+- What takes the scale: the meshes and the clip's movement (the holder's scale), and the
+  particle systems, the model's own and its add-on nodes': where they start, their speed
+  and gravity (as for any scaled emitter, particles.md §7.7), and for these effects also
+  their radius, the push and reach of their bombs and the distance they fade out over
+  towards a surface behind them (nif.md §6 "Soft intersections", held to the same longest
+  fade) [hypothesis: all of it scales alike]. Effects of one model at different sizes each
+  have a particle system of their own, as a system has one material.
+  The number of particles stays the same, so a larger blast covers more of the screen for
+  the same count.
+- A stump's or gore effect (dismemberment.md §5) is an explosion too and follows the rule,
+  its spray from the bone as well.
+- What does not: the EXPL's own light, whose radius is the LIGH record's; the heat haze's
+  strength, a share of the screen (§7); the water surface thrown up, which is our choice of
+  model and not the record's; a radius changed by a perk or a script, which changes whom
+  the blast reaches, not what is drawn [design].
+- A placed reference's scale still leaves its particles' radius alone (particles.md §7.7,
+  #3673): that question is separate and stays open.
+- Co-op: nothing on the wire; each game reads its own record and model.
+
+Log, once per explosion and model: `shot fx: explosion <name> drawn at <k> times the size of
+<model>, by its blast radius` (smokes `ttw-megaton-explosion-turn`,
+`explosion-ground-orientation`; observer check 10168-explosion-size).

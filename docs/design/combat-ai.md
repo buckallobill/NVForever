@@ -2841,6 +2841,22 @@ fighter or a creature had no answer at all.
   reaches (the chase's own aim, `chase_goal`, searched with `NavGraph::can_reach`, not
   walked). With one it drops its hiding post, logs `can reach … again: it closes in`, and
   chases as before. Another target ends it too.
+- **The look for a way** asks the walkable areas first (`NavGraph::can_reach`, cheap) and then
+  searches the way itself (`alert::finds_way`). The areas alone say nothing of ground closed
+  to a large body, a closed gate, deep water or a steep slope, so a behemoth could reach its
+  target `again` every 2 s and had no way to it, twice, right after [observed: player reports,
+  #10153; hypothesis: that this is why].
+- **Another enemy in reach** (#10227, #10153): a fighter that can neither reach its target nor
+  strike it from where it stands (`OutOfReach::helpless`, set by `npc_combat` when
+  `hides_out_of_reach`) looks, at the same 2 s, for an enemy it has a way to: of those it
+  detects, or that hit it within `STRUCK_LATELY` (10 s), in its space, first those hitting it,
+  then the nearest, at most `TURN_TRIES` (3) at a time. With one it turns to it
+  (`Awareness::turn_from`), its hiding post goes, log `turns from …, out of its reach, to …`
+  (`, who is hitting it`). It passes the first one over (`Awareness::passed_over`) while it
+  has another, however well it detects it, and looks for a way to it every
+  `PASSED_OVER_PROBE_SECONDS` (5); with one, that is a target as any other. With nobody in
+  reach it hides, as below. A gunman that still has its shot does not turn. A hit from an
+  enemy it did not detect tells such a fighter where that one is.
 - **A gunman whose gun still reaches** (`npc_combat::hides_out_of_reach`): no path is no
   reason to stop shooting. A gunman so marked hides only when its gun cannot reach the
   target from where it stands: beyond its gun's reach (`GunReach::holds` says `Far`), or no
@@ -2879,6 +2895,9 @@ fighter or a creature had no answer at all.
   again …: it leaves its hiding place to attack` and the fighter fights as usual.
 - **Summary**: the `npc combat summary` line ends `N hid from a target out of reach (M moved
   to a new spot, K moved away with nowhere to hide, J reached it again)`.
+- **Checks** for the turn to another enemy and the closed gate:
+  `crates/fnv-ai/tests/carry/turn_from_unreachable.rs`; smoke
+  `combat-out-of-reach-turns-to-attacker`.
 - **Checks**: unit tests in `crates/fnv-ai/tests/carry.rs` (a target off the navmesh and one
   on a roof over it: out of reach only on the second try, no more closing in, a hiding post
   walked to, a new one taken, attacked once it comes down; a target running about on the

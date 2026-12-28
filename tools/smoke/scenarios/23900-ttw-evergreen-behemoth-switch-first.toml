@@ -1,0 +1,23 @@
+[[scenario]]
+name = "ttw-evergreen-behemoth-switch-first"
+source = "#10153: the switch by the gate alone lets the Evergreen Mills behemoth out: with the fence's power off (its marker 0x0A01B464 disabled) it wakes, walks its Travel package 0x0A054F2D to a spot inside the cage, and that package's end script opens the gate [observed: fnvtool script decompile, the TTW load order] (docs/spec-notes/packages.md section 7.1, doors.md section 5.5)"
+note = "Needs Tale of Two Wastelands' masters in the Data folder (skipped otherwise). The power goes off at 30 s, the generator (0x0A01B462) gets DamageObject at 45 s, which changes nothing more. The expectation is a corrected one, not a loosened one: it used to want the gate shut until the generator's end, from the trigger before the gate (0x0A04C682) alone. TTW's own version of the behemoth's script (0x0A01B308) wakes it at the marker's Disable, where Fallout3.esm's waits for the generator, and the package's end then opens the gate; in two runs that was about 1.6 s after the Disable. The gate is still never opened by the behemoth itself. The player's place, some 1,500 units from the cage: the behemoth and the raiders see each other from there."
+areas = ["combat", "navigation", "ttw"]
+paths = ["crates/fnv-nav/src/doors.rs", "crates/fnv-ai/src/alert.rs", "crates/fnv-ai/src/carry.rs", "crates/fnv-game/src/npc_doors.rs"]
+data_files = ["Fallout3.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_SCRIPT = "30:call:0x0A01B464:Disable,45:call:0x0A01B462:DamageObject:5000" }
+args = ["--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--world", "Wasteland", "--pos=-71900,-23600,14400", "--play", "--hour", "12", "--no-voice", "--no-messages", "--npc-packages", "all"]
+timeout = 900
+run_seconds = 90
+order = [[
+  { re = 'test aid calls Disable on ', label = "the switch turns the fence's power off" },
+  { re = 'door 0x0A07D376 opening', label = "the gate opens" },
+  { re = 'combat: 0x0A01B462 destruction stage .*, destroyed', label = "before the generator is destroyed" },
+]]
+expect = [
+  { gap = [{ re = 'test aid calls Disable on ' }, "door 0x0A07D376 opening"], range = [0, 30], label = "the behemoth's package lets it out within 30 s of the switch" },
+]
+forbid = [
+  { re = 'actor 0A028FEC has door 0A07D376 opened', label = "it opens the gate itself" },
+  { re = 'npc doors: EvergreenMillsBehemoth01REF at door \S+ \(.*\): Let', label = "the gate's script is asked to let it through" },
+]

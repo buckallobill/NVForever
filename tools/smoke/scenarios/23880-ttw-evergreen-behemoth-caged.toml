@@ -1,0 +1,20 @@
+[[scenario]]
+name = "ttw-evergreen-behemoth-caged"
+source = "#10153: the Evergreen Mills behemoth (0x0A028FEC) has the flag Can't Open Doors, yet it opened the gate of its cage (0x0A07D376) as soon as it was loaded (docs/spec-notes/packages.md section 7.1)"
+note = "Needs Tale of Two Wastelands' masters in the Data folder (skipped otherwise). The fence's power stays on and the generator whole for the whole run: nothing opens the gate and the behemoth stays inside. (An earlier form turned the power off at 60 s and wanted it to stay caged; the data let it out then, see ttw-evergreen-behemoth-switch-first.) The behemoth is named beside `all` so that the closing ai summary lists it: it names only those and the six that walked the most. The player's place, some 1,500 units from the cage: the behemoth and the raiders see each other from there."
+areas = ["packages", "navigation", "ttw"]
+paths = ["crates/fnv-nav/src/doors.rs", "crates/fnv-ai/src/carry.rs", "crates/fnv-game/src/npc_doors.rs"]
+data_files = ["Fallout3.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1" }
+args = ["--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--world", "Wasteland", "--pos=-71900,-23600,14400", "--play", "--hour", "12", "--no-voice", "--no-messages", "--npc-packages", "all,EvergreenMillsBehemoth01REF"]
+timeout = 900
+run_seconds = 100
+expect = [
+  { re = 'EvergreenMillsBehemoth01REF: [^;]*walked (?P<n>\d+) units, 0 doors opened', range = [0, 200], label = "it stays in its cage" },
+]
+forbid = [
+  { re = 'actor 0A028FEC has door 0A07D376 opened', label = "it opens the gate itself" },
+  { re = 'npc doors: EvergreenMillsBehemoth01REF at door \S+ \(.*\): Let', label = "the gate's script is asked to let it through" },
+  { re = 'EvergreenMillsBehemoth\S*.*: opens door 0A07D376', label = "it opens its cage" },
+  { re = 'door 0x0A07D376 opening', label = "the gate opens" },
+]

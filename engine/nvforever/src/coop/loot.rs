@@ -31,7 +31,7 @@
 
 use nvf_play::sim::RefNames as _;
 use super::*;
-use fnv_extender::nvse_data::is_clone_alias;
+use fnv_game::ext_state::nvse_data::is_clone_alias;
 use nvf_coop::loot::{self as wire, Fix, Holder, Loot, Out};
 use nvf_play::menu::model::Mode;
 use nvf_play::menu::ActiveMenu;

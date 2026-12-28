@@ -18,6 +18,11 @@
 //!
 //! Stubs (functions that exist and do nothing on purpose, `Game::stubbed`) are not misses:
 //! `script_stubs` in the report counts them.
+//!
+//! An opcode the function table does not name (#9938: 0x3D55, called 2,856 times in one
+//! player's session) says nothing by its number alone. [`opcode_plugin`] names the script
+//! extender plugin whose documented range holds it, and [`ScriptMisses::unknown`] keeps the
+//! units that called it, so that the script can be opened and the command found.
 
 use std::collections::BTreeMap;
 
@@ -27,6 +32,50 @@ pub const FELL_BACK_KEPT: usize = 50;
 pub const NAMES_KEPT: usize = 100;
 /// The JSON form's schema name, which the smoke runner reads the summary by.
 pub const SCHEMA: &str = "nvf.script-misses/1";
+
+/// How many opcodes without a name the JSON form tells the callers of, the most called first.
+pub const UNKNOWN_KEPT: usize = 20;
+/// How many calling units it names for each (the counts are always whole).
+pub const CALLERS_KEPT: usize = 5;
+
+/// The script extender plugins' opcode ranges, both ends included [documented: GECK wiki
+/// "NVSE Opcode Base", docs/spec-notes/script-compiler.md §7.1]. Only ranges that note
+/// cites: a plugin missing here is not named, never guessed from its neighbours.
+const PLUGIN_RANGES: [(u16, u16, &str); 7] = [
+    (0x1400, 0x1FFF, "NVSE"),
+    (0x2200, 0x2FFF, "JIP LN NVSE"),
+    (0x3100, 0x35FF, "JohnnyGuitar NVSE"),
+    (0x3800, 0x38FF, "TTW"),
+    (0x3961, 0x3A66, "SUP NVSE"),
+    (0x3C93, 0x3D74, "ShowOff NVSE"),
+    (0x3DDD, 0x3DEE, "MaggotHATE"),
+];
+
+/// The script extender plugin whose documented range holds `opcode`.
+pub fn opcode_plugin(opcode: u16) -> Option<&'static str> {
+    PLUGIN_RANGES.iter().find(|(first, last, _)| (*first..=*last).contains(&opcode)).map(|(_, _, plugin)| *plugin)
+}
+
+/// What the reports call an opcode: the function table's name, else its number with the
+/// plugin it belongs to where that is documented (`0x3D55 (ShowOff NVSE)`).
+pub fn opcode_name(table: &fnv_script::FunctionTable, opcode: u16) -> String {
+    match (table.get(opcode).map(|f| f.name.as_str()).filter(|n| !n.is_empty()), opcode_plugin(opcode)) {
+        (Some(name), _) => name.to_string(),
+        (None, Some(plugin)) => format!("0x{opcode:04X} ({plugin})"),
+        (None, None) => format!("0x{opcode:04X}"),
+    }
+}
+
+/// An opcode the function table does not name, and who called it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownOpcode {
+    pub opcode: u16,
+    /// All its calls.
+    pub calls: u64,
+    /// The calling units (`<plugin>|<owner label>`, the label with the form ID; a condition
+    /// or the console by its own words) with their calls, the most calling first.
+    pub callers: Vec<(String, u64)>,
+}
 
 /// The summary of a run so far.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -38,6 +87,8 @@ pub struct ScriptMisses {
     pub fell_back_units: usize,
     /// Their keys (`<plugin>|<owner label>`), the first [`FELL_BACK_KEPT`] in build order.
     pub fell_back: Vec<String>,
+    /// The opcodes among `not_built` that have no name, the most called first.
+    pub unknown: Vec<UnknownOpcode>,
 }
 
 impl ScriptMisses {
@@ -63,15 +114,18 @@ impl ScriptMisses {
                 kept.push(key.to_string());
             }
         }
-        ScriptMisses { not_built: by.into_values().filter(|(_, n)| *n > 0).collect(), fell_back_units, fell_back: kept }
+        ScriptMisses { not_built: by.into_values().filter(|(_, n)| *n > 0).collect(), fell_back_units, fell_back: kept, unknown: Vec::new() }
     }
 
     /// The run's summary from its game.
     pub fn of(game: &crate::game::Game<'_>) -> ScriptMisses {
         let data = game.data;
-        let unhandled = game.unhandled.iter().map(|(op, n)| (data.table.get(*op).map(|f| f.name.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("0x{op:04X}")), *n));
+        let unhandled = game.unhandled.iter().map(|(op, n)| (opcode_name(&data.table, *op), *n));
         let fell_back = data.source_units.iter().filter(|u| u.error.is_some()).map(|u| u.key.as_str());
-        ScriptMisses::new(unhandled, game.not_built.iter().map(|(k, n)| (k.as_str(), *n)), fell_back)
+        let mut m = ScriptMisses::new(unhandled, game.not_built.iter().map(|(k, n)| (k.as_str(), *n)), fell_back);
+        let unnamed = |op: u16| data.table.get(op).is_none_or(|f| f.name.is_empty());
+        m.unknown = unknown_opcodes(game.unhandled_by.iter().filter(|((op, _), _)| unnamed(*op)).map(|((op, unit), n)| (*op, &**unit, *n)));
+        m
     }
 
     /// All calls of functions not built.
@@ -93,6 +147,13 @@ impl ScriptMisses {
             "not_built": by_name,
             "fell_back_units": self.fell_back_units,
             "fell_back": self.fell_back,
+            "unknown_opcodes": self.unknown.iter().take(UNKNOWN_KEPT).map(|u| serde_json::json!({
+                "opcode": format!("0x{:04X}", u.opcode),
+                "extender_plugin": opcode_plugin(u.opcode),
+                "calls": u.calls,
+                "units": u.callers.len(),
+                "called_by": u.callers.iter().take(CALLERS_KEPT).map(|(unit, n)| serde_json::json!({ "unit": unit, "calls": n })).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
         })
     }
 
@@ -108,9 +169,99 @@ impl ScriptMisses {
     }
 }
 
+/// Gather the calls (opcode, unit, count) by opcode, the most called first, each with its
+/// callers in the same order.
+fn unknown_opcodes<'a>(calls: impl IntoIterator<Item = (u16, &'a str, u64)>) -> Vec<UnknownOpcode> {
+    let mut by: BTreeMap<u16, Vec<(String, u64)>> = BTreeMap::new();
+    for (op, unit, n) in calls {
+        by.entry(op).or_default().push((unit.to_string(), n));
+    }
+    let mut out: Vec<UnknownOpcode> = by
+        .into_iter()
+        .map(|(opcode, mut callers)| {
+            callers.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            UnknownOpcode { opcode, calls: callers.iter().map(|(_, n)| n).sum(), callers }
+        })
+        .collect();
+    out.sort_by(|a, b| b.calls.cmp(&a.calls).then(a.opcode.cmp(&b.opcode)));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_opcode_is_named_after_the_plugin_whose_documented_range_holds_it() {
+        for (op, plugin) in [
+            (0x13FF, None),
+            (0x1400, Some("NVSE")),
+            (0x3C92, None),
+            (0x3C93, Some("ShowOff NVSE")),
+            (0x3D55, Some("ShowOff NVSE")),
+            (0x3D74, Some("ShowOff NVSE")),
+            (0x3D75, None),
+            (0x7FFF, None),
+        ] {
+            assert_eq!(opcode_plugin(op), plugin, "0x{op:04X}");
+        }
+    }
+
+    /// The ranges against the opcodes read in the original game with the plugins installed
+    /// (`schemas/script/extender_signatures.tsv`: name, origin, the row's opcodes, the
+    /// observed opcode, parameters).
+    #[test]
+    fn the_showoff_and_sup_ranges_hold_every_opcode_observed_for_them() {
+        let text = include_str!("../../../schemas/script/extender_signatures.tsv");
+        for (origin, plugin) in [("ShowOff", "ShowOff NVSE"), ("SUP", "SUP NVSE")] {
+            let mut seen = 0;
+            for row in text.lines().filter(|l| !l.starts_with('#')) {
+                let c: Vec<&str> = row.split('\t').collect();
+                let Some(op) = (c.len() > 3 && c[1] == origin).then(|| c[3].strip_prefix("0x")).flatten() else { continue };
+                assert_eq!(opcode_plugin(u16::from_str_radix(op, 16).unwrap()), Some(plugin), "{row}");
+                seen += 1;
+            }
+            assert!(seen > 20, "{origin}: {seen}");
+        }
+    }
+
+    #[test]
+    fn the_callers_of_an_unknown_opcode_are_cut_and_its_counts_are_not() {
+        let units: Vec<String> = (0..CALLERS_KEPT + 2).map(|i| format!("Made.esp|SCPT 0x{i:08X}")).collect();
+        let calls = units.iter().enumerate().map(|(i, u)| (0x3D55, u.as_str(), 1 + i as u64)).chain([(0x7FFF, "Console", 1)]);
+        let m = ScriptMisses { unknown: unknown_opcodes(calls), ..Default::default() };
+        let j = m.to_json();
+        let u = &j["unknown_opcodes"][0];
+        assert_eq!((u["opcode"].as_str(), u["extender_plugin"].as_str()), (Some("0x3D55"), Some("ShowOff NVSE")));
+        assert_eq!((u["calls"].as_u64(), u["units"].as_u64()), (Some(28), Some(7)));
+        assert_eq!(u["called_by"].as_array().unwrap().len(), CALLERS_KEPT);
+        assert_eq!(u["called_by"][0], serde_json::json!({ "unit": "Made.esp|SCPT 0x00000006", "calls": 7 }));
+        assert_eq!(j["unknown_opcodes"][1]["extender_plugin"], serde_json::Value::Null);
+    }
+
+    /// A made-up script whose bytes call 0x3D55 names itself in the report, by its plugin
+    /// and form ID; a function with a name is not among the unknown opcodes.
+    #[test]
+    fn a_unit_that_calls_an_unknown_opcode_is_named_with_its_plugin_and_form() {
+        use crate::functions::Ctx;
+        use crate::game::{Game, GameConfig};
+        let (data, forms, placed) = game_data();
+        let world = fnv_sim::World::new(&forms, &placed, fnv_sim::SimConfig::default());
+        let mut g = Game::new(&data, world, GameConfig::default());
+        for (opcode, unit, n) in [(0x3D55, "Made.esp|SCPT 0x01000ABC", 3), (0x3D55, "Made.esp|QUST 0x01000ABD stage 10 entry 0", 1), (0x10BE, "Made.esp|SCPT 0x01000ABC", 2)] {
+            for _ in 0..n {
+                g.call_function(&Ctx { unit: unit.into(), opcode, on: None, self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false }, &[]);
+            }
+        }
+        let m = ScriptMisses::of(&g);
+        assert_eq!(m.not_built, [("0x3D55 (ShowOff NVSE)".to_string(), 4), ("GetAmountSoldStolen".to_string(), 2)]);
+        assert_eq!(
+            m.unknown,
+            [UnknownOpcode { opcode: 0x3D55, calls: 4, callers: vec![("Made.esp|SCPT 0x01000ABC".into(), 3), ("Made.esp|QUST 0x01000ABD stage 10 entry 0".into(), 1)] }]
+        );
+        let traced = g.events.iter().filter(|e| matches!(&e.kind, crate::trace::EventKind::Unhandled { opcode, .. } if opcode == "0x3D55")).count();
+        assert_eq!(traced, 2, "traced once per unit");
+    }
 
     #[test]
     fn both_kinds_of_call_merge_by_name_without_case() {

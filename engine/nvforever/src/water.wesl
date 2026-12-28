@@ -456,57 +456,66 @@ fn ssr(pos: vec3<f32>, R: vec3<f32>) -> SsrHit {
     @if(DEPTH_PREPASS) var t0 = 0.0;
     @if(DEPTH_PREPASS) var t = SSR_FIRST;
     @if(DEPTH_PREPASS) var stride = SSR_FIRST;
-    @if(DEPTH_PREPASS) for (var i = 0; i < SSR_STEPS; i++) {
+    @if(DEPTH_PREPASS) let near = view.clip_from_view[3][2];
+    // The march only finds the step that passes behind something; the rest of the work is
+    // after it. FXC (DX12 without dxcompiler.dll) unrolls a march that returns from inside
+    // the hit's block, for minutes, and then gives up with error X3511 (#10203).
+    @if(DEPTH_PREPASS) var i = 0;
+    @if(DEPTH_PREPASS) var found = false;
+    @if(DEPTH_PREPASS) for (; i < SSR_STEPS; i++) {
         let p = o + d * t;
         if p.z >= -1.0 {
-            return SsrHit(vec3(0.0), 0.0, 0.0);
+            break;
         }
         let clip = view.clip_from_view * vec4(p, 1.0);
         let uv = ndc_to_uv(clip.xy / clip.w);
         if any(uv < vec2(0.0)) || any(uv > vec2(1.0)) {
-            return SsrHit(vec3(0.0), 0.0, 0.0);
+            break;
         }
         let scene = prepass_utils::prepass_depth(vec4(view.main_pass_viewport.xy + uv * size, 0.0, 1.0), 0u);
         // Distance along the view axis of the ray's point and of the scene there
         // (reverse infinite z: distance = near / depth; the sky, depth 0, and the
         // first-person shapes are never hit: the ray passes on).
         let ray_z = -p.z;
-        let near = view.clip_from_view[3][2];
         let scene_z = select(1.0e9, near / scene, is_world_depth(scene));
         // Behind the scene, by less than a step's length (else it passed behind an object
         // it does not touch).
         if ray_z > scene_z && ray_z - scene_z < stride * 2.0 + 20.0 {
-            // Halve the last step four times.
-            var lo = t0;
-            var hi = t;
-            for (var k = 0; k < 4; k++) {
-                let m = 0.5 * (lo + hi);
-                let pm = o + d * m;
-                let cm = view.clip_from_view * vec4(pm, 1.0);
-                let um = ndc_to_uv(cm.xy / cm.w);
-                let sm = prepass_utils::prepass_depth(vec4(view.main_pass_viewport.xy + um * size, 0.0, 1.0), 0u);
-                if is_world_depth(sm) && -pm.z > near / sm {
-                    hi = m;
-                } else {
-                    lo = m;
-                }
-            }
-            let ph = o + d * hi;
-            let ch = view.clip_from_view * vec4(ph, 1.0);
-            if ch.w <= 0.0 {
-                return SsrHit(vec3(0.0), 0.0, 0.0);
-            }
-            let uh = ndc_to_uv(ch.xy / ch.w);
-            let c = textureSampleLevel(view_transmission_texture, view_transmission_sampler, transmission_uv(uh), 0.0).rgb;
-            // Smoothly feather near the picture's edges, toward the end of the march, and for
-            // rays turning back toward the camera.
-            let edge = min(min(uh.x, 1.0 - uh.x), min(uh.y, 1.0 - uh.y));
-            let trust = smoothstep(0.0, SSR_EDGE_FADE, edge) * (1.0 - smoothstep(0.6, 1.0, f32(i) / f32(SSR_STEPS))) * back_fade;
-            return SsrHit(c, trust, length(ph));
+            found = true;
+            break;
         }
         t0 = t;
         stride *= SSR_GROWTH;
         t += stride;
+    }
+    @if(DEPTH_PREPASS) if found {
+        // Halve the last step four times.
+        var lo = t0;
+        var hi = t;
+        for (var k = 0; k < 4; k++) {
+            let m = 0.5 * (lo + hi);
+            let pm = o + d * m;
+            let cm = view.clip_from_view * vec4(pm, 1.0);
+            let um = ndc_to_uv(cm.xy / cm.w);
+            let sm = prepass_utils::prepass_depth(vec4(view.main_pass_viewport.xy + um * size, 0.0, 1.0), 0u);
+            if is_world_depth(sm) && -pm.z > near / sm {
+                hi = m;
+            } else {
+                lo = m;
+            }
+        }
+        let ph = o + d * hi;
+        let ch = view.clip_from_view * vec4(ph, 1.0);
+        if ch.w <= 0.0 {
+            return SsrHit(vec3(0.0), 0.0, 0.0);
+        }
+        let uh = ndc_to_uv(ch.xy / ch.w);
+        let c = textureSampleLevel(view_transmission_texture, view_transmission_sampler, transmission_uv(uh), 0.0).rgb;
+        // Smoothly feather near the picture's edges, toward the end of the march, and for
+        // rays turning back toward the camera.
+        let edge = min(min(uh.x, 1.0 - uh.x), min(uh.y, 1.0 - uh.y));
+        let trust = smoothstep(0.0, SSR_EDGE_FADE, edge) * (1.0 - smoothstep(0.6, 1.0, f32(i) / f32(SSR_STEPS))) * back_fade;
+        return SsrHit(c, trust, length(ph));
     }
     return SsrHit(vec3(0.0), 0.0, 0.0);
 }
