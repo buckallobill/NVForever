@@ -52,6 +52,18 @@ fn in_plain_view() -> Situation {
 }
 
 #[test]
+fn a_zero_push_cancels_the_throw_waiting_for_guests() {
+    let (data, forms, refs) = game_fixture();
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+    let npc = FormId(NPC_REF);
+    g.take_throws(true);
+    assert!(g.push_actor_away(None, npc, 10.0));
+    assert!(g.push_actor_away(None, npc, 0.0));
+    assert_eq!(g.take_shove(npc), Some([0.0; 3]));
+    assert!(g.take_throws(true).is_empty());
+}
+
+#[test]
 fn a_knocked_out_detector_stops_detecting_at_once_and_again_once_up() {
     let (data, forms, refs) = game_fixture();
     let world = World::new(&forms, &refs, SimConfig::default());

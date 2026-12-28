@@ -93,6 +93,7 @@ fn saved(ragdolls: &Ragdolls, phys: Option<&PhysState>, dead: impl Fn(u32) -> bo
 /// Take the save's `bodies` in place of what this run has; how many could be used.
 fn put_back(ragdolls: &mut Ragdolls, bodies: &[Body]) -> usize {
     ragdolls.rest.clear();
+    ragdolls.from_host.clear();
     ragdolls.falling.clear();
     ragdolls.designed.clear();
     ragdolls.settle_from_stored.clear();
