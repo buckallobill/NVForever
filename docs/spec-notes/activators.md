@@ -398,6 +398,16 @@ Not checked: flag 2, a loop asked for again while it plays, and actors (§7). On
     draws the cells before the scripts start). Smoke test: `animated-collision-write`
     and `-load` (a Goodsprings plant played Forward, saved, loaded: `… drawn again,
     shows Forward at its end` and its collision following Forward).
+  - **Joining a co-op game** [design]: the host's last group can arrive after the
+    guest has drawn the object. Use the same pose as on a fresh draw, replacing an
+    older waiting request. Keep a matching clip's time and let a different group
+    played once or a guest's own use finish, even if the panel first appears
+    during that use. A live request plays normally. A reset
+    cancels earlier groups. If the model lacks the new group, give the previous
+    group another draw on the guest, even when the request waited off screen.
+    A matching clip keeps playing. Only one previous group is remembered.
+    [observed: `Game::set_ref_open`, `Effect::Anim`] An activator can use reserved
+    codes for Open and Close. The guest needs their names for both live and saved groups.
   - **Collision follows the drawn model** (issue #1396; nvf-play `phys`): a reference that
     is not a door opening in place (doors: docs/spec-notes/doors.md) and whose model's
     sequences move the node of a collision body physics does not move itself (a gate, a

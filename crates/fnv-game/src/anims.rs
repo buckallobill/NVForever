@@ -121,6 +121,7 @@ impl ObjectAnims {
         self.traced.remove(&on);
         self.asked.remove(&on);
         self.replaced.remove(&on);
+        self.reshow.retain(|&r| r != on);
         self.requests.retain(|r| r.on != on);
         if !self.resets.contains(&on) {
             if self.resets.len() >= crate::sound::MAX_PENDING {
@@ -136,17 +137,20 @@ impl ObjectAnims {
     /// activates itself, which asks its "Open" sequence (`Game::set_ref_open`), a name
     /// `tripwire01.nif` does not have: drawn again after a cell load, the sprung wire
     /// showed whole and armed (issue #2420) [design].
-    pub fn not_in_model(&mut self, on: FormId, name: &str) {
+    /// Returns whether a previous group was put back.
+    pub fn not_in_model(&mut self, on: FormId, name: &str) -> bool {
         if self.asked.get(&on).is_some_and(|(_, n)| n.eq_ignore_ascii_case(name)) {
             match self.replaced.remove(&on) {
                 Some(before) => {
                     self.asked.insert(on, before);
+                    return true;
                 }
                 None => {
                     self.asked.remove(&on);
                 }
             }
         }
+        false
     }
 
     /// The last group asked of `on` (code, name), until a reset ([`ObjectAnims::reset`]).
@@ -163,6 +167,10 @@ impl ObjectAnims {
     /// before this game joined: kept as if asked here, and shown as a draw shows it (a
     /// group played once at its end, a loop from its start), not played from its start.
     pub fn show_asked(&mut self, on: FormId, group: u16, name: String) {
+        // As for a live ask, keep the previous group for not_in_model.
+        if let Some(before) = self.asked.get(&on).filter(|(_, n)| *n != name) {
+            self.replaced.insert(on, before.clone());
+        }
         self.asked.insert(on, (group, name));
         if !self.reshow.contains(&on) {
             self.reshow.push(on);
