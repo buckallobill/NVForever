@@ -510,6 +510,20 @@ impl Guest {
         (!refused).then_some(Loot::Close { reference })
     }
 
+    /// [design] At the end of a visit only edits still outside Reliable
+    /// can be cancelled. Another guest's delta may already have emptied
+    /// the stack, so prefer confirmed stock over reversing the visible edit.
+    pub fn without_unsent(&self, reference: u32, base: u32, delta: i32, local: i32) -> i32 {
+        if let Some(s) = self.seen.get(&reference) {
+            if let Some(host) = &s.host {
+                let pending = s.pending.get(&base).copied().unwrap_or(0);
+                let held = host.get(&base).copied().unwrap_or(0);
+                return held.saturating_add(pending.saturating_sub(delta)).max(0);
+            }
+        }
+        local.saturating_sub(delta).max(0)
+    }
+
     /// Everything forgotten (the session ended, or the host's stream started again).
     pub fn clear(&mut self) {
         self.seen.clear();
