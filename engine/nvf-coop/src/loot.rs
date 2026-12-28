@@ -771,6 +771,9 @@ impl Guest {
 
     fn ask(&mut self, reference: u32, copy: &BTreeMap<u32, i32>, groups: Option<&Groups>) -> Vec<Loot> {
         let Some(s) = self.seen.get_mut(&reference).filter(|s| !s.closed && !s.refused) else { return Vec::new() };
+        if &s.copy == copy && groups.is_some_and(|current| current == &s.copy_groups) {
+            return Vec::new();
+        }
         let named = groups.is_some() && (self.early_groups || s.exact);
         let mut exact: Vec<GroupMove> = Vec::new();
         if let Some(groups) = groups {
