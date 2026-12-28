@@ -1263,7 +1263,7 @@ pub struct Applied {
     /// Power armour the player has no training for was refused: the runtime shows the
     /// game's message (`fnv_game::functions::refuse_power_armor`).
     pub power_armor_refused: bool,
-    /// Pickpocketing: items the player put into the victim's pocket, with their counts.
+    /// Items put into a pocket or a guest's companion pack.
     pub given: Vec<(FormId, i32)>,
     /// Pickpocketing: the roll for this item failed, the victim noticed (the menu closes).
     pub caught: Option<FormId>,
@@ -2921,6 +2921,10 @@ impl MenuModel {
                 let mut recheck = false;
                 // A live explosive's row stays (`Row::live`).
                 for r in self.lists[Side::Container as usize].rows.iter().filter(|r| !r.live) {
+                    if self.companion_pack && (world.is_quest_item(r.item) || world.effective_non_playable(r.item)) {
+                        vetoed = true;
+                        continue;
+                    }
                     let decision = allow_take(world, r.item, r.reference);
                     recheck |= decision.is_some();
                     if decision == Some(false) {
@@ -2957,19 +2961,24 @@ impl MenuModel {
                 let mut left = false;
                 let mut skipped = false;
                 for r in &rows {
-                    if self.companion_pack && !fnv_game::coop_companions::count_only_item(world.inventory_mut(PLAYER)?, r.item) {
+                    if self.companion_pack && (world.is_quest_item(r.item) || world.effective_non_playable(r.item)
+                        || !fnv_game::coop_companions::count_only_item(world.inventory_mut(PLAYER)?, r.item)) {
                         skipped = true;
                         continue;
                     }
                     let fits = self.teammate_fits(world, c, r, r.count);
                     left |= fits < r.count;
                     if fits > 0 {
-                        n += world.transfer_at(PLAYER, c, r.item, fits, r.pick())? as i64;
+                        let moved = world.transfer_at(PLAYER, c, r.item, fits, r.pick())?;
+                        if self.companion_pack && moved > 0 {
+                            out.given.push((r.item, moved));
+                        }
+                        n += i64::from(moved);
                     }
                 }
                 out.changed = n > 0;
                 Ok(if skipped {
-                    format!("Stored {n} items. Items with details this exchange cannot keep stayed with you")
+                    format!("Stored {n} items. Items this exchange cannot return stayed with you")
                 } else if left {
                     self.teammate_full_line(world)
                 } else if n == 0 {
@@ -2984,6 +2993,9 @@ impl MenuModel {
                     Side::Container => (c, PLAYER),
                     Side::Player => (PLAYER, c),
                 };
+                if self.companion_pack && (world.is_quest_item(r.item) || world.effective_non_playable(r.item)) {
+                    return Ok("This item cannot be traded with a companion".into());
+                }
                 if self.companion_pack && from == PLAYER && !fnv_game::coop_companions::count_only_item(world.inventory_mut(PLAYER)?, r.item) {
                     return Ok("This exchange cannot keep the item's details".into());
                 }
@@ -3041,7 +3053,7 @@ impl MenuModel {
                 if self.focus == Side::Container && r.reference.is_none() && n > 0 {
                     out.taken.push((r.item, n));
                 }
-                if self.focus == Side::Player && n > 0 && self.steal.is_some() {
+                if self.focus == Side::Player && n > 0 && (self.steal.is_some() || self.companion_pack) {
                     out.given.push((r.item, n));
                 }
                 if left {

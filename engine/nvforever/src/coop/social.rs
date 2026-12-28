@@ -642,7 +642,12 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
     super::drink::note_own(&tables);
     let mut waiting = BTreeMap::new();
     for (table, g, blob) in std::mem::take(&mut tables.actions_out) {
-        if !host && g == game::COMPANION && (tables.reset_companion_pack || !matches!(coop.leaving, super::leave::Leaving::No)) {
+        let pack_paused = (coop.ended || coop.host_lost)
+            && g == game::COMPANION
+            && matches!(nvf_play::coop_companions::Msg::decode(&blob), Some(nvf_play::coop_companions::Msg::InvMoves { .. }));
+        if !host && g == game::COMPANION
+            && (pack_paused || tables.reset_companion_pack || !matches!(coop.leaving, super::leave::Leaving::No))
+        {
             // Leave unsent moves for the guest to undo before it forgets the old pack.
             tables.actions_out.push((table, g, blob));
             continue;
@@ -738,8 +743,7 @@ fn relays_to_guests(a: &Action) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn pump_holds_a_leaving_guests_page_even_with_room_on_the_live_link() {
+    fn guest_with_queued_pack_page() -> (App, Vec<u8>) {
         use nvf_coop::net::{Link, Session};
         use nvf_coop::seam::{SharedSecret, Transport};
         use nvf_play::coop_companions::Msg as Companion;
@@ -774,11 +778,30 @@ mod tests {
 
         let mut coop = Coop::new(String::new());
         coop.link = Some(Link::new(guest).unwrap());
-        coop.leaving = crate::coop::leave::Leaving::Exit { since: 0.0, asked: false };
         let mut app = App::new();
         app.insert_resource(coop).init_resource::<Tables>().add_systems(Update, pump);
         let page = Companion::InvMoves { actor: 1, moves: vec![(2, 1, true)] }.encode();
         app.world_mut().resource_mut::<Tables>().actions_out.push((0, game::COMPANION, page.clone()));
+        (app, page)
+    }
+
+    #[test]
+    fn the_last_page_stays_local_while_the_host_is_lost_or_gone() {
+        let (mut app, page) = guest_with_queued_pack_page();
+        // A guest still has its id before the leave save starts.
+        for ended in [false, true] {
+            let mut coop = app.world_mut().resource_mut::<Coop>();
+            coop.ended = ended;
+            coop.host_lost = !ended;
+            app.update();
+            assert_eq!(app.world().resource::<Tables>().actions_out, [(0, game::COMPANION, page.clone())]);
+        }
+    }
+
+    #[test]
+    fn pump_holds_a_leaving_guests_page_even_with_room_on_the_live_link() {
+        let (mut app, page) = guest_with_queued_pack_page();
+        app.world_mut().resource_mut::<Coop>().leaving = crate::coop::leave::Leaving::Exit { since: 0.0, asked: false };
         app.update();
         let tables = app.world().resource::<Tables>();
         assert!(tables.on && !tables.host && !tables.reset_companion_pack);

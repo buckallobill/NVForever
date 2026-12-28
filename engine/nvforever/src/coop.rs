@@ -868,7 +868,7 @@ impl Plugin for CoopPlugin {
                         // (`checks::unlock`), so nothing comes of them. `share_npcs`,
                         // `share_doors` and the replication readers likewise.
                         take_events,
-                        (social::pump, voice::pump, matches::near, matches::mirror_extra).chain(),
+                        (social::pump.before(nvf_play::coop_companions::PackReplies), voice::pump, matches::near, matches::mirror_extra).chain(),
                         share_doors,
                         social_mates,
                         areas::coop_areas,

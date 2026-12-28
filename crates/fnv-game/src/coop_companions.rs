@@ -572,6 +572,8 @@ pub struct View {
     pub led: BTreeMap<FormId, u8>,
     /// The guest's open inventory picture, including moves draining on close.
     pub inventory_actor: Option<FormId>,
+    /// Net gains on the player's side of the current pack since the guest tick.
+    pub inventory_changes: BTreeMap<FormId, i32>,
     /// The companions' lines this guest may pick now, by companion.
     pub offers: BTreeMap<FormId, Vec<FormId>>,
     /// Requests for the engine to send to the host.
@@ -1241,6 +1243,20 @@ impl Game<'_> {
         Ok(inv.iter().filter(|(item, n)| *n > 0 && !hidden.contains(item)).take(INVENTORY_MAX).collect())
     }
 
+    fn coop_gift_fits(&mut self, actor: FormId, item: FormId, n: i32) -> bool {
+        let Some(kind) = self.world.resolve_item(item).map(|i| i.kind) else { return false };
+        let unit = self.world.weight_rules(actor).counted_unit(
+            self.world.effective_weight(item).unwrap_or_default().max(0.0),
+            kind, false, self.world.effective_power_armor(item), self.world.config().hardcore,
+        );
+        if unit <= 0.0 {
+            return true;
+        }
+        let Ok(cap) = crate::functions::actor_value(self, actor, crate::actor_values::CARRY_WEIGHT) else { return false };
+        // Same rounding allowance as the menu's teammate_fits.
+        self.world.carried_weight(actor).is_ok_and(|load| load + f64::from(unit) * f64::from(n) <= cap + 1e-4)
+    }
+
     /// `leader` moved items in the companion `actor`'s inventory menu: `take` from the
     /// companion to the guest, else from the guest to the companion. Each move is checked
     /// alone: the leader and the reach, a count of at least one and what the companion
@@ -1255,20 +1271,33 @@ impl Game<'_> {
             .collect();
         let mut refused = Vec::new();
         for (&(item, count, take), ok) in moves.iter().zip(judge_moves(held, moves)) {
+            if self.world.is_quest_item(item) || self.world.effective_non_playable(item) {
+                refused.push((item, count, take));
+                continue;
+            }
             let n = i32::from(count);
             let done = ok
                 && if take {
                     self.world.peek(actor).and_then(|s| s.inventory.as_ref())
                         .is_some_and(|i| count_only_item(i, item) && i.count(item) >= n)
                         && self.world.remove_item(actor, item, n).is_ok_and(|r| r == n)
+                } else if !self.world.inventory_mut(actor).is_ok_and(|i| count_only_item(i, item)) {
+                    // A plain gift would disappear into a hidden stack.
+                    false
                 } else {
                     // An earlier take may have passed the count check but been refused.
                     self.world.inventory_mut(actor).is_ok_and(|i| i.count(item).checked_add(n).is_some())
+                        && self.coop_gift_fits(actor, item, n)
                         && self.world.add_item(actor, item, n).is_ok()
                 };
             if !done {
                 refused.push((item, count, take));
             }
+        }
+        // A guest's menu never closes here. Review the real inventory once
+        // per accepted page, after all of its moves have been decided.
+        if refused.len() < moves.len() {
+            crate::functions::review_after_trade(self, actor);
         }
         Ok(refused)
     }
@@ -1278,12 +1307,18 @@ impl Game<'_> {
     /// the inventory the menu shows to the list. The guest's own game never holds the real
     /// items of a companion it does not run, so this is a picture of the host's.
     pub fn coop_inventory_show(&mut self, actor: FormId, items: &[(FormId, i32)], open: bool) {
+        let worn = self.world.inventory_mut(actor).map(|i| i.equipped()).unwrap_or_default();
         let have: Vec<(FormId, i32)> = self.world.inventory_mut(actor).map(|i| i.iter().collect()).unwrap_or_default();
         for (item, n) in have {
             let _ = self.world.remove_item(actor, item, n);
         }
         for &(item, n) in items {
             let _ = self.world.add_item(actor, item, n);
+        }
+        if let Ok(inv) = self.world.inventory_mut(actor) {
+            for item in worn {
+                inv.set_equipped(item);
+            }
         }
         if open && !self.teammate_containers.contains(&actor) {
             self.teammate_containers.push(actor);

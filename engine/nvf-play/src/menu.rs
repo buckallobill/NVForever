@@ -120,6 +120,9 @@ fn scripts_open_teammate_containers(state: Res<State<PlayState>>, script: Option
         return;
     }
     for r in std::mem::take(&mut rt.game.teammate_containers) {
+        if rt.game.coop_view.inventory_actor == Some(r) && rt.game.is_dead(r) {
+            continue;
+        }
         info!("menu: a script opens {}'s inventory (OpenTeammateContainer)", rt.game.data.name(r));
         out.write(OpenContainer { container: r.0 });
     }
@@ -405,6 +408,44 @@ mod merchant_clear_tests {
         script.rt.as_mut().unwrap().game.extra.entry(merchant).or_default().merchant_container_cleared = true;
         assert_eq!(merchant_stock(Some(&mut script), &mut sim, merchant), merchant);
         assert_eq!(merchant_stock(None, &mut sim, merchant), stock);
+    }
+
+    #[test]
+    fn a_quest_item_cannot_be_given_away_by_confirming_a_pack_quantity() {
+        use crate::sim::test_world::{item_base, placed, sim};
+        let actor = FormId(0x301);
+        let item = FormId(0x302);
+        let mut base = item_base(item.0);
+        base.name = Some("Parcel".into());
+        let mut sim = sim(vec![base], vec![placed(actor.0, FormId::PLAYER_BASE.0)]);
+        sim.world.add_item(FormId::PLAYER_REF, item, 8).unwrap();
+        let mut script = crate::script::ScriptState::over_no_plugins();
+        script.rt.as_mut().unwrap().game.coop_view.inventory_actor = Some(actor);
+        let mut menu = MenuModel::open_container(&mut sim.world, actor).unwrap();
+        menu.companion_pack = true;
+        menu.focus = Side::Player;
+        apply_in_play(&mut menu, &mut sim, Some(&mut script), Command::One);
+        assert!(menu.quantity.is_some());
+        sim.world.set_quest_object(item, true);
+        assert!(!apply_in_play(&mut menu, &mut sim, Some(&mut script), Command::AmountOk).changed);
+        assert_eq!(sim.world.item_count(FormId::PLAYER_REF, item).unwrap(), 8);
+    }
+
+    #[test]
+    fn take_all_leaves_a_row_that_became_a_quest_item() {
+        use crate::sim::test_world::{item_base, placed, sim};
+        let actor = FormId(0x301);
+        let item = FormId(0x302);
+        let mut base = item_base(item.0);
+        base.name = Some("Parcel".into());
+        let mut sim = sim(vec![base], vec![placed(actor.0, FormId::PLAYER_BASE.0)]);
+        sim.world.add_item(actor, item, 1).unwrap();
+        let mut menu = MenuModel::open_container(&mut sim.world, actor).unwrap();
+        menu.companion_pack = true;
+        assert_eq!(menu.selected_row(Side::Container).unwrap().item, item);
+        sim.world.set_quest_object(item, true);
+        assert!(!menu.apply(&mut sim.world, Command::TakeAll).changed);
+        assert_eq!(sim.world.item_count(actor, item).unwrap(), 1);
     }
 
     #[test]
@@ -837,6 +878,9 @@ fn command_moves_items(m: &MenuModel, cmd: Command) -> bool {
 /// A companion whose outfit was taken or who was given armour puts on the best he carries as
 /// his inventory closes (#6092).
 fn review_companion(m: &MenuModel, script: Option<&mut crate::script::ScriptState>, sim: &mut SimState) {
+    if m.companion_pack {
+        return;
+    }
     if let (Mode::Container(c), true, Some(rt)) = (m.mode, m.moved_items, script.and_then(|s| s.rt.as_mut())) {
         crate::script::with_world(rt, sim, |rt| fnv_game::functions::review_after_trade(&mut rt.game, c));
     }
@@ -1654,12 +1698,22 @@ pub(crate) fn apply_in_play(
     let Some(rt) = rt else { return model.apply(&mut sim.world, cmd) };
     // The model owns the live world during the command. Give it to the script
     // runtime for the callback, then continue with any changes the handler made.
-    model.apply_with_pickup_guard(&mut sim.world, cmd, &mut |world, item, reference| {
+    let applied = model.apply_with_pickup_guard(&mut sim.world, cmd, &mut |world, item, reference| {
         std::mem::swap(&mut rt.game.world, world);
         let allowed = rt.game.pre_pickup(FormId::PLAYER_REF, item, reference);
         std::mem::swap(&mut rt.game.world, world);
         allowed
-    })
+    });
+    if model.companion_pack {
+        let changes = &mut rt.game.coop_view.inventory_changes;
+        for &(item, n) in &applied.taken {
+            *changes.entry(item).or_default() += n;
+        }
+        for &(item, n) in &applied.given {
+            *changes.entry(item).or_default() -= n;
+        }
+    }
+    applied
 }
 
 /// Whether this command drops items and the loaded rounds of the weapon in hand go with it:

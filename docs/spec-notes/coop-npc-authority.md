@@ -2,20 +2,31 @@
 
 ## A guest's companion pack
 
+[design] Refuse a gift if another copy in the companion's pack would
+hide it from the guest because that copy has details the list omits.
+
 [design] The guest opens a pack on the host's reply to the wheel. Only that
 guest handles the reply. The pack stays in the companion exchange until its
 last moves go out, even if the menu closes first. Shared loot still handles
 a body opened separately. An appearance update cannot supply missing items
 while the guest is counting moves.
+If the menu cannot open in time, discard its pending opening. Death or
+loss of leadership cancels local moves. Sent pages can still be refused.
 
 [design] Compare the two inventories the menu changed. Send only matching
 gains and losses, splitting large counts across messages. The exchange carries
 only an item and a count. Leave stacks with damage, modifications or other
 unit details with their owner. Wearing an item ends when it moves.
 
+[design] Keep the menu's player-side changes until the exchange reads them.
+Using an item or picking up another copy between pages cannot cancel a move.
+
 [design] Keep a page the guest's reliable queue could not take. Retry it
 before sending another page or opening a pack. Never retry an accepted page
 on a timer. A dead actor no longer accepts pack requests.
+
+[design] Copying counts must keep the guest's worn marks for equipment
+still on the list. Never add a missing item to recover its worn mark.
 
 [design] Lists settle sent pages in order. Match a refusal to the first sent
 page containing every refused move. Skip earlier unanswered pages without
@@ -24,15 +35,25 @@ zero info ends the front sent page and reverses it if no refusal came first
 (older hosts). No page number distinguishes identical moves or the same
 error on a wheel command.
 
+[design] The host reviews the companion's equipment after a page changes
+its inventory. Only the host runs equipment events for this exchange.
+
 [design] Hold a reverse move until the earlier answer, letting other items
 through. If only reversals remain after close and no pack answer comes for
 ten seconds, undo the unsent changes and allow another open. A late refusal
 still applies until a new opening list replaces the session.
 
+[design] Quest items and non-playable gear stay with their holder. Check
+both the guest's menu and the host's current flags before trading.
+
 [design] A new host stream or a departure cancels unsent moves. Before the
 guest's leave save, give rollback a frame and allow up to half a second for
 answers, leaving the save its own ten seconds. The existing messages cannot
 settle a sent move if its answer never arrives.
+
+[design] The host checks the actual load before accepting each gift,
+including gear that is missing from the guest's list. Refuse the whole
+move if it no longer fits. Weightless gifts still fit.
 
 ## Residents
 
