@@ -181,6 +181,8 @@ pub struct PresetEditor {
     pub intents: Vec<Intent>,
     /// The presets' folder in NVForever's home (`tone_presets::presets_dir`).
     dir: Option<PathBuf>,
+    /// Whether the editor itself owns the active sky preview hour.
+    pub(crate) previewing: bool,
 }
 
 pub struct PresetEditorPlugin;
@@ -195,6 +197,7 @@ impl Plugin for PresetEditorPlugin {
                     .chain()
                     .before(crate::tool_panel::attach)
                     .before(crate::imagespace::update_grade)
+                    .before(crate::sync_local_sky)
                     .before(crate::sky_follows_game)
                     .before(crate::sky::update_sky),
             )
@@ -305,7 +308,11 @@ fn open_editor(editor: &mut PresetEditor, live: &mut LiveTool, panel: &mut ToolP
     panel.open = true;
 }
 
-fn clear_preview(sky: Option<&mut SkyState>) {
+fn clear_preview(editor: &mut PresetEditor, sky: Option<&mut SkyState>) {
+    if !editor.previewing {
+        return;
+    }
+    editor.previewing = false;
     if let Some(saved) = sky.and_then(SkyState::clear_preview_hour) {
         info!("visual preset editor: preview hour restored ({saved:.2})");
     }
@@ -319,7 +326,7 @@ fn close_editor(editor: &mut PresetEditor, live: &mut LiveTool, panel: &mut Tool
     editor.intents.clear();
     live.close();
     panel.open = false;
-    clear_preview(sky);
+    clear_preview(editor, sky);
 }
 
 /// Opens and closes the editor: its binding, Esc, the panel's Close and the test aid's
@@ -336,8 +343,8 @@ fn toggle(
     mut panel: ResMut<ToolPanel>,
     mut notes: Option<ResMut<nvf_play::corner_messages::CornerMessages>>,
 ) {
-    if (!editor.open || sky.as_deref().is_some_and(|s| s.interior.is_some())) && sky.as_deref().is_some_and(SkyState::is_previewing_hour) {
-        clear_preview(sky.as_deref_mut());
+    if (!editor.open || sky.as_deref().is_some_and(|s| s.interior.is_some())) && editor.previewing {
+        clear_preview(&mut editor, sky.as_deref_mut());
     }
     let pressed = input.just_pressed(Control::VisualPresetEditor);
     let esc = editor.open && input.key_just_pressed(KeyCode::Escape);
@@ -598,26 +605,32 @@ fn apply(world: &mut World, intent: Intent) {
             }
         }
         Intent::PreviewHour { hour, log } => {
-            let Some(mut sky) = world.get_resource_mut::<SkyState>() else { return };
-            if sky.interior.is_some() {
-                if log {
-                    info!("visual preset editor: preview hour ignored (indoors)");
+            let was_active = world.resource::<PresetEditor>().previewing;
+            let result = {
+                let Some(mut sky) = world.get_resource_mut::<SkyState>() else { return };
+                if sky.interior.is_some() {
+                    if log {
+                        info!("visual preset editor: preview hour ignored (indoors)");
+                    }
+                    return;
                 }
-                return;
-            }
-            let was_active = sky.is_previewing_hour();
-            if sky.set_preview_hour(hour) {
-                let shown = sky.hour;
-                let saved = sky.preview_saved_hour().unwrap_or(shown);
+                sky.set_preview_hour(hour).then(|| {
+                    let shown = sky.hour;
+                    (shown, sky.preview_saved_hour().unwrap_or(shown))
+                })
+            };
+            if let Some((shown, saved)) = result {
+                world.resource_mut::<PresetEditor>().previewing = true;
                 if log || !was_active {
                     info!("visual preset editor: preview hour {shown:.2} (saved {saved:.2})");
                 }
             }
         }
         Intent::ResetPreviewHour => {
-            if let Some(mut sky) = world.get_resource_mut::<SkyState>() {
-                clear_preview(Some(&mut sky));
-            }
+            world.resource_scope(|world, mut editor: Mut<PresetEditor>| {
+                let mut sky = world.get_resource_mut::<SkyState>();
+                clear_preview(&mut editor, sky.as_deref_mut());
+            });
         }
     }
 }

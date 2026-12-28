@@ -4196,6 +4196,9 @@ fn install_code_mods(
         let surface = nvf_play::codemods::SurfaceWeatherBridge::default();
         launch.set_surface_weather_bridge(surface.clone());
         app.insert_resource(surface);
+        let local_sky = nvf_play::codemods::LocalSkyBridge::default();
+        launch.set_local_sky_bridge(local_sky.clone());
+        app.insert_resource(local_sky);
         nvf_play::save::add_save_hook(app, surface_weather::SAVE_HOOK);
         app.add_plugins(weather_curtains::WeatherCurtainsPlugin);
         app.add_plugins(codemod_render_fx::CodemodRenderFxPlugin);
@@ -4553,7 +4556,7 @@ fn keys(
 pub(crate) fn add_play_sky_chain(app: &mut App) {
     app.add_systems(
         Update,
-        (sky::fade_cadence, sky::sync_weather_fog, sky::sync_weather_visuals, script_weather, worldspace::script_sky, sky_follows_game).chain().before(codemod_weather::sync_and_fold).before(sky::update_sky),
+        (sky::fade_cadence, sky::sync_weather_fog, sky::sync_weather_visuals, script_weather, worldspace::script_sky, sync_local_sky, sky_follows_game).chain().before(codemod_weather::sync_and_fold).before(sky::update_sky),
     );
 }
 
@@ -4611,6 +4614,27 @@ fn report_script_weather(g: &mut fnv_game::Game<'_>, sky: &sky::SkyState) {
     g.set_shown_weather_sample(sky.fade, sky.weather.classification, sky.prev.is_none());
 }
 
+/// A code mod's own sky hour on this screen (`local_sky`). Whatever preview is up while the
+/// preset editor has none is this one's, also one a cell change carried over.
+pub(crate) fn sync_local_sky(
+    bridge: Option<Res<nvf_play::codemods::LocalSkyBridge>>,
+    editor: Option<Res<preset_editor::PresetEditor>>,
+    mut sky: ResMut<sky::SkyState>,
+) {
+    if editor.as_deref().is_some_and(|e| e.previewing) {
+        return;
+    }
+    match bridge.as_deref().and_then(nvf_play::codemods::LocalSkyBridge::active) {
+        Some(req) => {
+            sky.set_preview_hour(req.hour);
+        }
+        None if sky.is_previewing_hour() => {
+            sky.clear_preview_hour();
+        }
+        None => {}
+    }
+}
+
 pub(crate) fn sky_follows_game(
     mut sim: ResMut<nvf_play::sim::SimState>,
     mut sky: ResMut<sky::SkyState>,
@@ -4645,6 +4669,13 @@ pub(crate) fn sky_follows_game(
         sky.game_time_scale = scale;
     }
     if sky.time_scale > 0.0 || args.still_sky || sky.is_previewing_hour() {
+        return;
+    }
+    if sky.take_preview_catchup() {
+        if let Ok(c) = sim.world.calendar() {
+            sky.snap_to_game_clock(&c, sim.world.instance_id());
+        }
+        *shown = Some(sky.hour);
         return;
     }
     // The New Game sky follows the calendar. Script startup applies any

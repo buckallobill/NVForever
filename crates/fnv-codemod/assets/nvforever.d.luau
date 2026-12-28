@@ -433,6 +433,14 @@ declare surface_weather: {
     impulse: (pos: Vec3, radius: number, strength: number) -> (boolean?, HostError?),
 }
 
+-- Local-only sky hour override (API 0.3+, weather.write + interop.call).
+declare local_sky: {
+    available: () -> boolean,
+    -- 0 <= hour < 24, finite; hold_clock pauses the game clock when alone.
+    set_hour: (hour: number, hold_clock: boolean?) -> (boolean?, HostError?),
+    clear: () -> (boolean?, HostError?),
+}
+
 declare weather: {
     set_layer: (spec: LayerSpec, patch: WeatherLayerPatch) -> (boolean?, HostError?),
     clear_layer: (name: string) -> (boolean?, HostError?),

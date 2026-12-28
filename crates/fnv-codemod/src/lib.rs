@@ -32,6 +32,7 @@ pub mod phase4b;
 pub mod phase4c_bridge;
 pub mod phase4c_procedural;
 pub mod phase4c_world;
+pub mod local_sky;
 pub mod surface_weather;
 mod plan;
 mod runtime;

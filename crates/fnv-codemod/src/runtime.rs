@@ -1076,6 +1076,12 @@ impl Host {
         Ok(())
     }
 
+    pub fn set_local_sky(&mut self, local_sky: crate::local_sky::LocalSky) -> Result<()> {
+        ensure!(self.mods.is_empty(), "configure local sky before loading mods");
+        ownership::lock(&self.scope).local_sky = Some(local_sky);
+        Ok(())
+    }
+
     /// Attach the engine's 0.4 Cut 4A bridge (radio/stems, VATS/cinematics, destructibles).
     pub fn set_phase4b_host(
         &mut self,
@@ -4038,6 +4044,8 @@ mod phase3c_tests;
 #[cfg(test)]
 mod phase3d_tests;
 
+#[cfg(test)]
+mod local_sky_tests;
 #[cfg(test)]
 mod surface_weather_tests;
 #[cfg(test)]

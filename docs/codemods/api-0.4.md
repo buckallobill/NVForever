@@ -983,3 +983,33 @@ forgotten when the player gets off.
 Waiting is always refused in a seat or on a mount (the Wait Anywhere tweak excepted). Fast travel
 from one is allowed on the ground and at no more than a little over a running player's speed.
 A car stays where it is when the player fast travels out of it.
+
+## Local sky hour (`local_sky`, `weather.write` + `interop.call`)
+
+`local_sky` pins the rendered outdoor sky to a chosen hour on this machine only.
+Nothing is sent in co-op or saved, and `GameHour` / `GameDaysPassed` are never
+written. Available in Luau under API `0.3`, `0.3.1`, and `0.4` when both
+`weather.write` and `interop.call` are granted.
+
+```luau
+if local_sky and local_sky.available() then
+    assert(local_sky.set_hour(12, true)) -- noon, hold clock while alone
+    -- ...
+    assert(local_sky.clear())
+end
+```
+
+- `local_sky.available() -> boolean`: true when the engine provides the hook.
+- `local_sky.set_hour(hour, hold_clock?) -> (boolean?, HostError?)`: `hour` must
+  be finite and in `[0, 24)`. Repeat calls are cheap. When `hold_clock` is
+  `true`, the game clock pauses while no other co-op player is in play; with
+  others in play the shared clock runs on. Waiting, sleeping, and fast travel
+  still work normally.
+- `local_sky.clear() -> (boolean?, HostError?)`: clears this mod's request. The
+  first frame after clear shows the live game hour with no weather fade or roll.
+- Outdoors only; requests made indoors apply once outdoors and reapply after
+  cell or worldspace changes. The Visual Preset Editor's preview hour wins while
+  active, and closing it brings back the mod's hour.
+- Owned by the calling mod: cleared on disable, unload, reload, fault, or save
+  load. When multiple mods set an hour, the last writer wins; when it clears,
+  the previous active request applies.
