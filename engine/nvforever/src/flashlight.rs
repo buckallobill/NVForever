@@ -319,7 +319,32 @@ impl Plugin for FlashlightPlugin {
         app.init_resource::<FlashlightLook>()
             .init_resource::<FlashlightRuntime>()
             .add_systems(Startup, crate::flashlight_ini::load_from_vfs)
-            .add_systems(Update, (sync, show_pipboy_glow).chain().after(nvf_play::PlaySet::Physics));
+            .add_systems(Update, (sync, show_pipboy_glow).chain().after(nvf_play::PlaySet::Physics))
+            .add_systems(
+                PostUpdate,
+                follow_attached_eye
+                    .after(nvf_play::camera_attach::CameraAttachSet)
+                    .before(bevy::transform::TransformSystems::Propagate),
+            );
+    }
+}
+
+/// A mod's camera that stands for the player's own eye (one attached to a seat or a moving
+/// cabin) looks on its own: the player's heading and pitch do not turn with it. The light
+/// goes where that view does, placed after the camera is.
+fn follow_attached_eye(
+    attached: Option<Res<nvf_play::camera_attach::AttachedCamera>>,
+    body: Option<Res<PlayerBody>>,
+    cameras: Query<&Transform, (With<nvf_play::PlayerCamera>, Without<PlayerFlashlight>)>,
+    mut lights: Query<&mut Transform, With<PlayerFlashlight>>,
+) {
+    if !attached.is_some_and(|a| a.is_attached()) || body.is_some_and(|b| b.head_eye().is_some()) {
+        return;
+    }
+    let Ok(eye) = cameras.single() else { return };
+    for mut light in &mut lights {
+        light.translation = eye.translation + eye.rotation * Vec3::new(0.0, -DOWN, -AHEAD);
+        light.rotation = eye.rotation;
     }
 }
 

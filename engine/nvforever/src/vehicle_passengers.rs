@@ -563,6 +563,9 @@ pub struct VehiclePassengersState {
     seats: BTreeMap<(u32, usize), VehicleOccupant>,
     /// Active companion state machines keyed by companion FormID (solo & host only).
     companions: BTreeMap<u32, TrackedCompanion>,
+    /// People a mod attached to something here (`attachments.attach_actor`): their AI has
+    /// them where they ride, or it keeps them where they got on, out of the loaded area.
+    held_riders: BTreeSet<u32>,
     /// Keep ejected followers on foot until their driver leaves.
     ejected: BTreeMap<u32, u32>,
     /// Reliable launch actions may arrive before the seat snapshot.
@@ -3572,6 +3575,7 @@ fn apply_seated_actor_poses(
     }
 
     state.draw_riders.clear();
+    let mut held_riders = BTreeSet::new();
     let local = world_p.bridge2d.as_deref().filter(|b| b.attachments_active());
     if local.is_some() || !state.remote_attachments.is_empty() || state.held_attachment.is_some() {
         let guest = state.coop_connected && !state.coop_is_host;
@@ -3634,6 +3638,9 @@ fn apply_seated_actor_poses(
                 continue;
             }
             targets.insert(pose.actor, (pose.pos, rot, heading, pose.sit));
+            if !guest && !state.peer_refs.values().any(|&id| id == pose.actor) {
+                held_riders.insert(pose.actor);
+            }
         }
         if previous.is_some() && state.held_attachment.is_none() {
             if let Some(ps) = world_p.player_seat.as_deref_mut() { ps.attached = false; }
@@ -3650,13 +3657,20 @@ fn apply_seated_actor_poses(
         }
     }
 
+    let left = std::mem::replace(&mut state.held_riders, held_riders);
+    if let Some(res) = actor_p.residents.as_deref_mut() {
+        for id in left.difference(&state.held_riders).filter(|id| !state.companions.contains_key(*id)) {
+            res.release_pose(*id);
+        }
+    }
+
     // Keep physics collision OFF for every seated actor (companions + remote co-op puppets)
-    // and hold companion AI at its seat.
+    // and hold companion AI at its seat, and that of a person a mod attached.
     for (&actor_ref, &(pos, _, heading, _)) in &targets {
         if let Some(phys) = world_p.phys.as_deref_mut() {
             phys.remove_npc(actor_ref);
         }
-        if state.companions.contains_key(&actor_ref) {
+        if state.companions.contains_key(&actor_ref) || state.held_riders.contains(&actor_ref) {
             if let Some(res) = actor_p.residents.as_deref_mut() {
                 res.hold_pose(
                     actor_ref,
