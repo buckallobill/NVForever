@@ -403,6 +403,16 @@ pub fn pump(real: Res<Time<Real>>, tables: Option<ResMut<Tables>>, mut net: ResM
     let now = real.elapsed_secs();
     let me = tables.me.unwrap_or(0);
     let host = tables.host;
+    if host && !tables.slot_resets.is_empty() {
+        let reset = std::mem::take(&mut tables.slot_resets);
+        net.host.gone(|p| !reset.contains(&p));
+        // [design] A replacement missed the last spin even if the list of IDs never changed.
+        if reset.iter().any(|p| tables.names.contains_key(p)) {
+            for machine in net.host.machines.values_mut() {
+                machine.dirty = true;
+            }
+        }
+    }
     let lookup = |id: u32| reel_len_of(script.as_deref(), id);
     for (from, table, blob) in tables.take_actions(game::SLOTS) {
         if host {

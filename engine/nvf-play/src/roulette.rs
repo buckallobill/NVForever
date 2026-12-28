@@ -154,9 +154,10 @@ pub struct Session {
 pub struct Coop {
     /// The wheel's name in the session.
     pub id: u32,
-    /// The round of the host's state followed up to now; `None` before the first state
-    /// (the spin under way when a player walks up is watched by nobody, not played).
+    /// The last round followed, including a spin already under way on arrival.
     pub seen: Option<u32>,
+    /// Watching without a stake, so the host can reopen betting before our animation ends.
+    pub watching: bool,
     /// Finish Bet pressed: waiting for the others' bets and the host's ball (until the
     /// bets change, the spin comes, or the host turns out not to hold it: `ask_dropped`).
     pub asked: Option<f32>,
@@ -181,7 +182,11 @@ pub struct OtherBets {
 impl Session {
     /// Whether the current bet can go where the marker is.
     pub fn can_place(&self) -> bool {
-        self.phase == Phase::Betting && self.table.can_place(&self.cursor, self.bet, self.chips).is_ok()
+        self.phase == Phase::Betting && self.shared_spot_available() && self.table.can_place(&self.cursor, self.bet, self.chips).is_ok()
+    }
+
+    fn shared_spot_available(&self) -> bool {
+        self.coop.is_none() || self.table.bets.len() < shared::MAX_BETS || self.table.on(&self.cursor) != 0
     }
 
     /// The chips not on the table: while betting the bets are not taken yet; once the
@@ -479,7 +484,7 @@ fn open(
         let id = asked.table.map_or(asked.casino.0, |t| t.0);
         net.arrive(id, asked.casino.0, table.min_bet.min(shared::BET_MAX), table.max_bet.clamp(table.min_bet.min(shared::BET_MAX), shared::BET_MAX));
         info!("roulette: at the shared wheel {id:08X}");
-        Coop { id, seen: None, asked: None, synced: None, others: Vec::new(), wait_line: None }
+        Coop { id, seen: None, watching: false, asked: None, synced: None, others: Vec::new(), wait_line: None }
     });
     screen.0 = Some(Session {
         casino: asked.casino,
@@ -733,6 +738,10 @@ fn apply(mut input: MessageReader<RouletteInput>, mut screen: ResMut<RouletteScr
                     play(if up { sounds::INCREASE } else { sounds::DECREASE });
                 }
             }
+            RouletteInput::Place if !s.shared_spot_available() => {
+                s.status = Some([refusal_line(Refusal::Limit).into(), String::new()]);
+                play(sounds::INVALID);
+            }
             RouletteInput::Place => match s.table.place(&s.cursor.clone(), s.bet, s.chips) {
                 Ok(on) => {
                     stats.placed += 1;
@@ -791,7 +800,9 @@ fn tell_bets(s: &mut Session, net: &mut RouletteNet) {
     if let Some(c) = s.coop.as_mut() {
         // New bets take Finish Bet back (the host does the same).
         c.asked = None;
-        net.ask(Intent::Bets(bets));
+        if c.seen.is_some() {
+            net.ask(Intent::Bets(bets));
+        }
     }
 }
 
@@ -843,7 +854,8 @@ fn follow(net: Res<RouletteNet>, mut screen: ResMut<RouletteScreen>, mut sim: Re
         return;
     }
     let me = tables.as_deref().and_then(|t| t.me).unwrap_or(0);
-    let (Some(v), Some(c)) = (net.view.as_ref(), s.coop.as_mut()) else { return };
+    let Some(c) = s.coop.as_mut() else { return };
+    let Some(v) = net.menu_view(c.seen) else { return };
     // A wheel that turns has taken it: its seats are cleared for the next round then.
     let held = v.phase != shared::Phase::Betting || v.seats.iter().any(|x| x.player == me && x.done);
     if ask_dropped(c, held, time.elapsed_secs()) {
@@ -863,18 +875,39 @@ fn follow(net: Res<RouletteNet>, mut screen: ResMut<RouletteScreen>, mut sim: Re
     if c.wait_line != line {
         c.wait_line = line;
     }
-    let Some(seen) = c.seen else {
-        c.seen = Some(v.round);
+    if c.seen.is_some_and(|seen| v.round <= seen) {
         return;
-    };
-    if v.round <= seen {
-        return;
+    }
+    // A watcher can be a whole spin behind. Never skip a bettor's settlement.
+    if c.watching {
+        if let Phase::Spinning { pocket, .. } | Phase::Paid { pocket, .. } = s.phase {
+            s.last = Some(pocket);
+            s.phase = Phase::Betting;
+        }
+        c.watching = false;
     }
     match v.phase {
         shared::Phase::Spinning if s.phase == Phase::Betting => {
+            // A newly opened menu has sent no bets yet. A delayed spin can
+            // still name this number from the previous visit.
+            let seat = v.seats.iter().find(|x| c.seen.is_some() && x.player == me && x.in_spin);
             c.seen = Some(v.round);
             c.asked = None;
             c.wait_line = None;
+            c.watching = seat.is_none();
+            // The local slip may already include a change the host missed.
+            s.table.bets.clear();
+            if let Some(seat) = seat {
+                for &(index, amount) in &seat.bets {
+                    if let Some(spot) = shared::point_of(index).and_then(|p| rules::spot(&p)) {
+                        s.table.bets.push((spot, amount));
+                    }
+                }
+                if s.table.total() > s.chips {
+                    s.table.bets.clear();
+                    c.watching = true;
+                }
+            }
             let (pocket, clip) = (v.pocket, v.clip);
             let others = v.seats.iter().filter(|x| x.player != me && x.in_spin).count();
             let now = time.elapsed_secs();
@@ -885,7 +918,8 @@ fn follow(net: Res<RouletteNet>, mut screen: ResMut<RouletteScreen>, mut sim: Re
             }
             sounds.write(PlaySound { sound: sounds::SPIN, at: None });
         }
-        shared::Phase::Betting => betting_again(c, v.round),
+        shared::Phase::Betting if v.seats.iter().any(|x| x.player == me) => betting_again(c, v.round),
+        shared::Phase::Betting => {}
         // A spin told while the last one is still being paid waits for the wheel.
         shared::Phase::Spinning => {}
     }
@@ -929,6 +963,11 @@ fn wire_bets(s: &Session) -> Vec<shared::Bet> {
 /// again (and Finish Bet is back for the player to press).
 fn resync(mut net: ResMut<RouletteNet>, mut screen: ResMut<RouletteScreen>, tables: Option<Res<Tables>>) {
     let Some(s) = screen.0.as_mut() else { return };
+    // Our animation may be behind the host. These chips belong to the
+    // previous spin until step has paid it and cleared the slip.
+    if s.phase != Phase::Betting {
+        return;
+    }
     let me = tables.as_deref().and_then(|t| t.me).unwrap_or(0);
     let mine = wire_bets(s);
     let Some(c) = s.coop.as_mut() else { return };
@@ -1073,7 +1112,7 @@ mod tests {
 
     #[test]
     fn a_finish_bet_the_host_dropped_while_spinning_can_be_asked_again() {
-        let mut c = Coop { id: 1, seen: Some(3), asked: Some(10.0), synced: None, others: Vec::new(), wait_line: Some("Waiting for other bets...".into()) };
+        let mut c = Coop { id: 1, seen: Some(3), watching: false, asked: Some(10.0), synced: None, others: Vec::new(), wait_line: Some("Waiting for other bets...".into()) };
         // The host's wheel comes back to betting at round 4 and never threw this player's ball.
         betting_again(&mut c, 4);
         assert_eq!((c.seen, c.asked, c.wait_line.clone()), (Some(4), None, None));
@@ -1114,7 +1153,7 @@ mod tests {
                 rng: ChaCha8Rng::seed_from_u64(1),
                 luck_tilt: 0.0,
                 table_ref: None,
-                coop: Some(Coop { id: WHEEL, seen: Some(0), asked: None, synced: Some(0), others: Vec::new(), wait_line: None }),
+                coop: Some(Coop { id: WHEEL, seen: Some(0), watching: false, asked: None, synced: Some(0), others: Vec::new(), wait_line: None }),
             };
             let mut tables = Tables { on: true, me: Some(ME), host: false, ..Default::default() };
             tables.names.insert(0, "Host".into());
@@ -1169,6 +1208,72 @@ mod tests {
     }
 
     #[test]
+    fn a_guest_arriving_during_a_spin_watches_for_free_then_can_bet() {
+        let mut r = Rig::new();
+        let known = |id| id == 7;
+        // The first view to reach the menu is a live spin. Its local five never got in.
+        r.app.world_mut().resource_mut::<RouletteScreen>().0.as_mut().unwrap().coop.as_mut().unwrap().seen = None;
+        r.host.handle(0.0, ME, WHEEL, &Intent::Leave, &known, None);
+        let arrive = Intent::Arrive { casino: 7, min: 1, max: 100 };
+        r.host.handle(0.0, 0, WHEEL, &arrive, &known, None);
+        r.host.handle(0.0, 0, WHEEL, &Intent::Bets(vec![(0, 10)]), &known, None);
+        r.host.handle(0.0, 0, WHEEL, &Intent::Spin, &known, Some(17));
+        r.host.handle(1.0, ME, WHEEL, &arrive, &known, None);
+        r.tell();
+        r.frame(0.1);
+        assert!(matches!(r.s().phase, Phase::Spinning { pocket: 17, .. }));
+        assert_eq!((r.s().table.total(), r.s().chips), (0, 100));
+        assert!(!r.s().can_place());
+        r.frame(0.1);
+        assert_eq!(r.app.world().resource::<RouletteStats>().spins, 1);
+        r.host.tick(shared::ROUND_SECONDS);
+        r.tell();
+        r.app.world_mut().write_message(RouletteInput::Place);
+        r.frame(0.1);
+        assert_eq!((r.s().last, r.s().phase), (Some(17), Phase::Betting));
+        assert_eq!((r.s().table.total(), r.s().chips), (5, 100));
+        r.link();
+        let view = r.host.view(WHEEL).unwrap();
+        assert_eq!(view.seats.iter().find(|s| s.player == ME).unwrap().bets, wire_bets(r.s()));
+    }
+
+    #[test]
+    fn a_change_in_flight_cannot_change_the_bet_the_host_spun() {
+        let mut r = Rig::new();
+        let mut sim = crate::sim::test_world::sim(vec![crate::sim::test_world::item_base(43)], Vec::new());
+        sim.world.add_item(FormId::PLAYER_REF, FormId(43), 100).unwrap();
+        r.app.insert_resource(sim).add_systems(Update, step.after(apply));
+        let locked = wire_bets(r.s());
+        r.host.handle(0.0, ME, WHEEL, &Intent::Bets(locked), &|_| true, None);
+        r.host.handle(0.0, ME, WHEEL, &Intent::Spin, &|_| true, Some(rules::DOUBLE_ZERO));
+        r.app.world_mut().write_message(RouletteInput::Place);
+        r.frame(0.1);
+        assert_eq!(r.s().table.total(), 10);
+        r.link();
+        r.frame(0.1);
+        assert_eq!((r.s().table.total(), r.s().chips), (5, 95));
+        r.frame(SPIN_SECONDS + 0.1);
+        assert_eq!(r.s().chips, 275);
+    }
+
+    #[test]
+    fn the_shared_slip_cannot_show_a_spot_that_will_not_fit() {
+        let mut r = Rig::new();
+        let world = r.app.world_mut();
+        let s = world.resource_mut::<RouletteScreen>().into_inner().0.as_mut().unwrap();
+        s.table.bets.clear();
+        let points = rules::points();
+        for point in &points[..shared::MAX_BETS] {
+            s.table.place(point, 1, 100).unwrap();
+        }
+        s.cursor = points[shared::MAX_BETS].clone();
+        assert!(!s.can_place());
+        world.write_message(RouletteInput::Place);
+        r.frame(0.1);
+        assert_eq!(r.s().table.bets.len(), shared::MAX_BETS);
+    }
+
+    #[test]
     fn a_finish_bet_the_host_dropped_can_be_pressed_again_and_the_bets_are_told_again() {
         let mut r = Rig::new();
         r.app.world_mut().write_message(RouletteInput::Spin);
@@ -1189,6 +1294,22 @@ mod tests {
     }
 
     #[test]
+    fn reopening_betting_does_not_send_an_unpaid_spin_as_new_bets() {
+        let mut r = Rig::new();
+        let locked = wire_bets(r.s());
+        r.host.handle(0.0, ME, WHEEL, &Intent::Bets(locked), &|_| true, None);
+        r.host.handle(0.0, ME, WHEEL, &Intent::Spin, &|_| true, Some(17));
+        r.host.tick(shared::ROUND_SECONDS);
+        r.tell();
+        let s = r.app.world_mut().resource_mut::<RouletteScreen>().into_inner().0.as_mut().unwrap();
+        s.phase = Phase::Spinning { since: 0.0, pocket: 17, clip: 1 };
+        s.coop.as_mut().unwrap().seen = Some(1);
+        r.frame(0.1);
+        assert!(r.asks().is_empty());
+        assert_eq!(r.s().table.total(), 5);
+    }
+
+    #[test]
     fn a_finish_bet_the_host_holds_waits_for_the_others() {
         let mut r = Rig::new();
         // Another player has a bet down and has not finished.
@@ -1206,6 +1327,28 @@ mod tests {
         assert!(!r.s().can_finish(), "the host holds it: no second ask");
         assert!(r.s().coop.as_ref().unwrap().wait_line.is_some(), "the player is told who is waited for");
         assert!(r.asks().is_empty());
+    }
+
+    #[test]
+    fn a_spin_and_reopened_betting_in_one_batch_still_cost_the_bettor_once() {
+        let mut r = Rig::new();
+        let mut sim = crate::sim::test_world::sim(vec![crate::sim::test_world::item_base(43)], Vec::new());
+        sim.world.add_item(FormId::PLAYER_REF, FormId(43), 100).unwrap();
+        r.app.init_resource::<Time<Real>>().insert_resource(sim).add_systems(Update, shared::pump.before(follow));
+        let bets = wire_bets(r.s());
+        r.host.handle(0.0, ME, WHEEL, &Intent::Bets(bets), &|_| true, None);
+        r.host.handle(0.0, ME, WHEEL, &Intent::Spin, &|_| true, Some(17));
+        let spin = r.host.view(WHEEL).unwrap();
+        r.host.tick(shared::ROUND_SECONDS);
+        for v in [spin.clone(), spin, r.host.view(WHEEL).unwrap()] {
+            let blob = shared::Tell::State(v).encode().unwrap();
+            r.app.world_mut().resource_mut::<Tables>().actions_in.push((0, WHEEL, crate::coop_tables::game::ROULETTE, blob));
+        }
+        r.frame(0.1);
+        assert!(matches!(r.s().phase, Phase::Spinning { pocket: 17, .. }));
+        assert_eq!(r.s().chips, 95);
+        r.frame(0.1);
+        assert_eq!(r.app.world().resource::<RouletteStats>().spins, 1);
     }
 
     #[test]

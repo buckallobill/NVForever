@@ -18,7 +18,7 @@
 //!
 //! **Seats.** Five seats; a player that walks up waits for the next hand (a seat of the
 //! table's opponents is given up for it), a player that leaves is replaced by an opponent
-//! at the next hand; a hand it is in is folded for it. Each player's caps are its own: it
+//! at the next hand and folds on its next turn, if any. Each player's caps are its own: it
 //! buys in with its own caps and takes what is left of its stack when it leaves, in its
 //! own game (as the single table does). [design: NVForever's own co-op addition.]
 //!
@@ -441,8 +441,7 @@ impl PTable {
         self.start.is_some() && self.table.street != Street::Over
     }
 
-    /// A player gets up: its waiting place goes, its seat is an opponent's from the next
-    /// hand and plays this one out folded.
+    /// A player gets up: give up its waiting place and fold on its next turn, if any.
     fn leave(&mut self, player: u8) {
         let before = self.waiting.len();
         self.waiting.retain(|w| w.0 != player);
@@ -451,7 +450,9 @@ impl PTable {
             // Said once: the seat is stood for at once, not after the wait a player has.
             self.leaving[i] = true;
             changed = true;
-            self.next_choice = None;
+            if self.table.to_act == Some(i) {
+                self.next_choice = None;
+            }
         }
         self.dirty |= changed;
     }
@@ -545,10 +546,10 @@ impl PTable {
         true
     }
 
-    /// The seat on turn is stood for: a fold, or a check when nothing is owed.
+    /// Only a player still here may check when stood for.
     fn stand(&mut self, seat: usize, now: f32) {
-        let owed = self.table.legal(seat).to_call > 0;
-        self.choose(seat, if owed { Move::Fold } else { Move::Call }, now);
+        let fold = self.leaving[seat] || self.table.legal(seat).to_call > 0;
+        self.choose(seat, if fold { Move::Fold } else { Move::Call }, now);
     }
 
     fn tick(&mut self, now: f32) {
@@ -717,6 +718,10 @@ pub struct PokerNet {
     pub at: Option<u32>,
     /// The table as the host last told it.
     pub view: Option<View>,
+    // Keep hearing the host during the fade, without asking for any more plays.
+    closing: Option<u32>,
+    // A broadcast can still name the seat after close, before the next Arrive.
+    last_deals: std::collections::VecDeque<(u32, Start)>,
     /// Told this game's player was turned away.
     pub refused: Option<Why>,
     /// Asked of the host, to be sent: table, what.
@@ -727,6 +732,7 @@ impl PokerNet {
     /// The menu walks up to a table.
     pub fn arrive(&mut self, table: u32, casino: Casino, buy_in: u32) {
         self.at = Some(table);
+        self.closing = None;
         self.view = None;
         self.refused = None;
         self.out.push((table, Intent::Arrive { casino: casino_code(casino), buy_in: buy_in.clamp(MIN_CAPS, BUY_IN) }));
@@ -739,28 +745,53 @@ impl PokerNet {
         }
     }
 
-    /// The menu gets up.
-    pub fn leave(&mut self) {
+    /// Get up before the deal, cancelling any choice the pump hasn't sent.
+    pub(crate) fn begin_leave(&mut self) {
         if let Some(t) = self.at.take() {
-            // No seat was taken if the Arrive has not gone out yet: nothing to give up, and
-            // nothing more to send for this table.
+            // Keep a previous Leave, even if the next Arrive hasn't gone out yet.
             let unsent = self.out.iter().any(|(tb, i)| *tb == t && matches!(i, Intent::Arrive { .. }));
-            if unsent {
-                self.out.retain(|(tb, _)| *tb != t);
-            } else {
+            self.out.retain(|(tb, i)| *tb != t || matches!(i, Intent::Leave));
+            if !unsent {
+                self.closing = Some(t);
                 self.out.push((t, Intent::Leave));
             }
         }
-        self.view = None;
+    }
+
+    /// Close also handles a menu taken down without an Exit.
+    pub fn leave(&mut self) {
+        self.begin_leave();
+        if let (Some(t), Some(start)) = (self.closing.take(), self.view.take().and_then(|v| v.start)) {
+            self.last_deals.retain(|(table, _)| *table != t);
+            self.last_deals.push_front((t, start));
+            self.last_deals.truncate(MAX_TABLES);
+        }
         self.refused = None;
     }
 
     fn hear(&mut self, table: u32, tell: Tell, me: u8) {
-        if self.at != Some(table) {
+        if self.at.or(self.closing) != Some(table) {
             return;
         }
         match tell {
             Tell::State(v) => {
+                // Another guest's number may be gone from the same deal.
+                let seen = |(t, old): &(u32, Start)| {
+                    *t == table && v.start.as_ref().is_some_and(|s| (s.hand, s.button, &s.top) == (old.hand, old.button, &old.top))
+                };
+                if !v.waiting.contains(&me) && self.last_deals.iter().any(seen) {
+                    return;
+                }
+                // A later deal without us must not displace a final log in the same batch.
+                if self.closing.is_some() && v.start.as_ref().is_none_or(|s| s.seats.iter().all(|p| p.0 != Some(me))) {
+                    return;
+                }
+                // A busted seat needs the same protection before Exit. No later
+                // deal without that player should swallow the last call.
+                let seated = |v: &View| v.start.as_ref().is_some_and(|s| s.seats.iter().any(|p| p.0 == Some(me)));
+                if !v.waiting.contains(&me) && !seated(&v) && self.view.as_ref().is_some_and(|old| !old.waiting.contains(&me) && seated(old)) {
+                    return;
+                }
                 if self.view.as_ref().is_none_or(|held| not_older(held, &v)) {
                     self.view = Some(v);
                 }
@@ -777,7 +808,7 @@ pub fn pump(real: Res<Time<Real>>, tables: Option<ResMut<Tables>>, mut net: ResM
     // Poker is an extra game (the original has none): with the host's Extra Co-op Games off
     // the table is not shared, and a guest's message for it is not taken (`extra_games`).
     if !super::matches::native_on(Some(&tables), extra.as_deref()) {
-        if net.at.is_some() || net.view.is_some() || !net.host.is_empty() || !net.out.is_empty() {
+        if net.at.is_some() || net.closing.is_some() || !net.last_deals.is_empty() || net.view.is_some() || !net.host.is_empty() || !net.out.is_empty() {
             *net = PokerNet::default();
         }
         // A guest's poker message that still arrives is dropped (once per batch, for the log).
@@ -789,6 +820,21 @@ pub fn pump(real: Res<Time<Real>>, tables: Option<ResMut<Tables>>, mut net: ResM
     let now = real.elapsed_secs();
     let me = tables.me.unwrap_or(0);
     let host = tables.host;
+    if let Some(reset) = tables.seat_resets.remove(&game::POKER) {
+        for p in net.host.tables.values_mut() {
+            for &player in &reset {
+                p.leave(player);
+                // Keep the old hand's stacks and automatic fold, but release the ID.
+                if let Some(start) = &mut p.start {
+                    for (owner, _) in &mut start.seats {
+                        if *owner == Some(player) {
+                            *owner = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
     for (from, table, blob) in tables.take_actions(game::POKER) {
         if host {
             if from != me && tables.names.contains_key(&from) {
@@ -1053,6 +1099,36 @@ mod tests {
     }
 
     #[test]
+    fn leaving_the_big_blind_keeps_the_other_clock_and_folds_at_a_free_check() {
+        for dropped in [false, true] {
+            let mut h = PokerHost::default();
+            for p in 0..SEATS as u8 {
+                h.handle(0.0, p, T, &arrive(150));
+            }
+            h.tick(1.0);
+            h.tick(2.0); // Seat 3's clock starts.
+            let blind = h.human(T, 2).unwrap();
+            if dropped {
+                h.gone(|p| p != blind);
+            } else {
+                h.handle(10.0, blind, T, &Intent::Leave);
+            }
+            h.tick(10.0);
+            h.tick(2.0 + TURN_SECONDS);
+            assert!(h.table(T).unwrap().seats[3].folded, "the original deadline still applies");
+            for seat in [4, 0, 1] {
+                let p = h.human(T, seat).unwrap();
+                h.handle(50.0, p, T, &Intent::Act(Move::Call));
+            }
+            assert_eq!(h.table(T).unwrap().to_act, Some(2));
+            assert_eq!(h.table(T).unwrap().legal(2).to_call, 0);
+            h.tick(50.0);
+            h.tick(51.0);
+            assert!(h.table(T).unwrap().seats[2].folded);
+        }
+    }
+
+    #[test]
     fn a_player_that_leaves_has_its_hand_folded_and_its_seat_given_to_an_opponent() {
         let mut h = PokerHost::default();
         h.handle(0.0, 0, T, &arrive(150));
@@ -1201,6 +1277,30 @@ mod tests {
     }
 
     #[test]
+    fn a_deal_without_the_busted_seat_cannot_hide_its_last_call() {
+        let mut n = PokerNet::default();
+        n.arrive(T, Casino::Tops, 100);
+        let start = Start {
+            hand: 1,
+            button: 4,
+            seats: [(Some(0), 200), (None, 200), (None, 200), (Some(1), 100), (Some(2), 150)],
+            top: "6h 8h 3c Ac Kc 6s 8s 5d Ad Kd Qs 2s 4c 7h Qh 9d Qd Jh Tc Ts"
+                .split_whitespace().map(|s| Card::parse(s).unwrap()).collect(),
+        };
+        let log = [(3, Move::AllIn), (4, Move::AllIn), (0, Move::Call), (1, Move::Fold), (2, Move::Fold)]
+            .into_iter().map(|(seat, what)| Rec { seat, what }).collect();
+        let last = View { round: 6, casino: 0, start: Some(start.clone()), log, waiting: vec![] };
+        let mut copy = Follower::new(1);
+        copy.follow(&last);
+        assert_eq!(copy.seats().iter().map(|s| s.0).collect::<Vec<_>>(), [50, 195, 190, 0, 415]);
+        n.hear(T, Tell::State(last.clone()), 1);
+        let mut next = Start { hand: 2, button: 0, ..start };
+        next.seats[3] = (None, 200);
+        n.hear(T, Tell::State(View { round: 7, casino: 0, start: Some(next), log: vec![], waiting: vec![] }), 1);
+        assert_eq!(n.view, Some(last));
+    }
+
+    #[test]
     fn the_game_follows_the_table_and_keeps_only_the_newest_state() {
         let mut n = PokerNet::default();
         n.arrive(T, Casino::Gomorrah, 150);
@@ -1239,6 +1339,28 @@ mod tests {
         };
         assert!(run(false), "off: the host seats nobody");
         assert!(!run(true), "on: the guest is seated");
+    }
+
+    #[test]
+    fn visiting_a_second_table_does_not_reopen_the_first_tables_stack() {
+        let mut n = PokerNet::default();
+        let mut old = View { round: 7, casino: 0, start: Some(some_start()), log: vec![], waiting: vec![] };
+        for table in [T, T + 1] {
+            n.arrive(table, Casino::Tops, 150);
+            n.out.clear();
+            n.hear(table, Tell::State(old.clone()), 1);
+            assert!(n.view.is_some());
+            n.leave();
+        }
+        n.arrive(T, Casino::Tops, 150);
+        n.hear(T, Tell::State(old.clone()), 1);
+        assert!(n.view.is_none());
+        old.start.as_mut().unwrap().seats[3].0 = None;
+        n.hear(T, Tell::State(old.clone()), 1);
+        assert!(n.view.is_none());
+        old.waiting.push(1);
+        n.hear(T, Tell::State(old), 1);
+        assert_eq!(n.view.unwrap().waiting, [1]);
     }
 
     #[test]

@@ -225,6 +225,18 @@ impl Session {
         &self.table.seats[PLAYER]
     }
 
+    fn watching(&self) -> bool {
+        self.coop.as_ref().is_some_and(|c| c.seat.is_none())
+    }
+
+    fn stop_watching(&mut self, now: f32) {
+        if self.watching() && self.table.hand != 0 {
+            // A public table cannot play on alone. Start with the watcher's own buy-in.
+            self.table = opening_table(self.buy_in, seed_now(now));
+            self.status = None;
+        }
+    }
+
     /// A hand's cards were dealt to the player: alone, each hand the table starts; at a
     /// shared table, each hand the host deals this player into (not one it only watches).
     fn dealt_in(&mut self) {
@@ -245,7 +257,7 @@ impl Session {
 
     /// What the player keeps on leaving now: the stack, less what is in the pot.
     pub fn stack_on_leaving(&self) -> u32 {
-        self.player().stack
+        if self.watching() { self.buy_in } else { self.player().stack }
     }
 
     pub fn fade(&self, now: f32) -> f32 {
@@ -370,7 +382,16 @@ impl Plugin for PokerPlugin {
             .add_message::<PokerInput>()
             .add_systems(
                 Update,
-                (crate::coop_tables::poker::pump, run_aid, open, (keys, buttons, follow, apply, step).chain().run_if(in_state(PlayState::Menu)), screen::draw, screen::fade, sound::sound)
+                (
+                    run_aid,
+                    (keys, buttons, leave_before_deal).chain().run_if(in_state(PlayState::Menu)),
+                    shared::pump,
+                    open,
+                    (follow, apply, step).chain().run_if(in_state(PlayState::Menu)),
+                    screen::draw,
+                    screen::fade,
+                    sound::sound,
+                )
                     .chain()
                     .after(crate::menu::open_menus)
                     .in_set(PlaySet::Ui),
@@ -427,6 +448,17 @@ pub fn refusal_line() -> String {
     format!("You need at least {MIN_CAPS} caps to play.")
 }
 
+fn opening_table(buy_in: u32, seed: u64) -> Table {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed ^ 0x5EA7);
+    let mut seats = vec![Seat::new("You", buy_in, Style { tightness: 0.5, aggression: 0.5, bluff: 0.05 })];
+    for i in 1..=OPPONENTS {
+        let (lo, hi) = OPPONENT_STACK;
+        let stack = (lo + ((hi - lo) as f32 * rules::unit(&mut rng)) as u32) / SMALL_BLIND * SMALL_BLIND;
+        seats.push(Seat::new(&format!("Seat {i}"), stack, Style::random(&mut rng)));
+    }
+    Table::new(seats, SMALL_BLIND, BIG_BLIND, seed)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open(
     mut requests: MessageReader<OpenPoker>,
@@ -467,14 +499,7 @@ fn open(
     }
     let buy_in = have.min(BUY_IN);
     let seed = aid.seed.unwrap_or_else(|| seed_now(now));
-    let mut rng = ChaCha8Rng::seed_from_u64(seed ^ 0x5EA7);
-    let mut seats = vec![Seat::new("You", buy_in, Style { tightness: 0.5, aggression: 0.5, bluff: 0.05 })];
-    for i in 1..=OPPONENTS {
-        let (lo, hi) = OPPONENT_STACK;
-        let stack = (lo + ((hi - lo) as f32 * rules::unit(&mut rng)) as u32) / SMALL_BLIND * SMALL_BLIND;
-        seats.push(Seat::new(&format!("Seat {i}"), stack, Style::random(&mut rng)));
-    }
-    let table = Table::new(seats, SMALL_BLIND, BIG_BLIND, seed);
+    let table = opening_table(buy_in, seed);
     info!(
         "poker: open at {} (seed {seed}): buy-in {buy_in} of {have} caps, blinds {SMALL_BLIND}/{BIG_BLIND}; opponents {}",
         asked.casino.title(),
@@ -532,6 +557,11 @@ fn keys(keys: crate::pad::ActionButtons<KeyCode>, scroll: Option<Res<Accumulated
         out.write(PokerInput::Exit);
         return;
     }
+    // Input belongs to the screen the player saw. The pump can deal this
+    // watcher into the first turn before apply reads these commands.
+    if s.watching() {
+        return;
+    }
     if keys.just_pressed(KeyCode::Space) {
         out.write(PokerInput::Next);
     }
@@ -571,6 +601,15 @@ fn buttons(screen: Res<PokerScreen>, pressed: Query<(&PointerState, &screen::Pok
         if *i == PointerState::Pressed {
             out.write(b.0);
         }
+    }
+}
+
+/// Get up before the host ticks its deal timer. Keep following the host until close
+/// in case it already took a bet or posted a blind.
+fn leave_before_deal(mut input: MessageReader<PokerInput>, screen: Res<PokerScreen>, mut net: ResMut<PokerNet>) {
+    let exit = input.read().any(|cmd| *cmd == PokerInput::Exit);
+    if screen.0.as_ref().is_some_and(|s| s.coop.is_some() && (exit || s.leaving.is_some())) {
+        net.begin_leave();
     }
 }
 
@@ -669,6 +708,29 @@ fn log_events(s: &mut Session, events: &[Event], now: f32) {
     }
 }
 
+/// Replay only here. Give the screen a fresh table without the deck, hole cards or
+/// hand values. The next change can replay the bounded log from scratch.
+fn public_table(start: &shared::Start, log: &[shared::Rec], names: &Tables) -> Option<Table> {
+    let name = |p: Option<u8>, i| p.map_or_else(|| format!("Seat {i}"), |q| names.name(q));
+    let (mut full, _) = shared::replica(start, 0, &name)?;
+    for rec in log {
+        shared::play(&mut full, rec, 0).ok()?;
+    }
+    for seat in &mut full.seats {
+        seat.hole = Vec::new();
+    }
+    let mut public = Table::new(full.seats, SMALL_BLIND, BIG_BLIND, 0);
+    public.hand = full.hand;
+    public.button = full.button;
+    public.community = full.community;
+    public.street = full.street;
+    public.to_act = full.to_act;
+    public.current_bet = full.current_bet;
+    public.showdown = full.showdown;
+    public.winners = full.winners.into_iter().map(|(i, amount, _)| (i, amount, None)).collect();
+    Some(public)
+}
+
 /// At a shared table: what the host tells. A hand it deals is dealt on this game's copy of
 /// the table, turned so that this player's seat is the bottom one; the choices of its log
 /// are played on the copy in order (`crate::coop_tables::poker`). A table that turns this
@@ -686,11 +748,15 @@ fn follow(
     let Some(s) = screen.0.as_mut() else { return };
     let Some(mut c) = s.coop.clone() else { return };
     if !crate::coop_tables::native_on(tables.as_deref(), extra.as_deref()) {
+        if s.leaving.is_some() {
+            return;
+        }
         // The session ended under the menu, or the host turned Extra Co-op Games off (the
         // shared tables are let go then, `shared::pump`): the copy plays on as the single
         // table [design]. A copy's own shuffle is always the same one (the host picks the
         // cards), so the table gets a new seed for the hands it deals from now on.
         let now = time.elapsed_secs();
+        s.stop_watching(now);
         if s.table.street == Street::Over {
             info!("poker: the table is not shared any more: the next hand is dealt alone");
         } else {
@@ -702,6 +768,7 @@ fn follow(
         return;
     }
     if let Some(why) = net.refused {
+        s.stop_watching(time.elapsed_secs());
         info!("poker: turned away from the shared table ({why:?})");
         if let Some(m) = corner.as_deref_mut() {
             m.push(fnv_util::words::tr("The table is full.").into());
@@ -713,26 +780,38 @@ fn follow(
     let (Some(v), Some(names)) = (net.view.as_ref(), tables.as_deref()) else { return };
     let Some(start) = v.start.as_ref() else { return };
     let now = time.elapsed_secs();
+    // A returning player can still be named in the old deal. The waiting list wins.
+    if v.waiting.contains(&c.me) {
+        if c.seat.is_some() || c.hand != start.hand || c.played != v.log.len() {
+            let Some(public) = public_table(start, &v.log, names) else { return };
+            s.table = public;
+            // A delayed view from the previous visit may have reached this menu first.
+            if c.seat.is_some() {
+                s.cues.clear();
+                s.wins.clear();
+                (s.hands, s.won) = (0, 0);
+                s.ended = None;
+                s.status = Some(fnv_util::words::tr("Waiting for the next hand...").to_string());
+            }
+            s.street_at = [now - 10.0; 3];
+            (c.hand, c.played, c.seat, c.asked) = (start.hand, v.log.len(), None, None);
+            s.coop = Some(c);
+        }
+        return;
+    }
     let mut live = true;
     if c.hand != start.hand {
         // A hand dealt while this game watches is dealt live; one already under way when
         // it walked up is rebuilt from its log, without its sounds.
         live = c.hand != 0 || v.log.is_empty();
-        // A player who walked up again while its old hand is on waits for the next deal: the
-        // told hand still names it in the old seat, which is not its own now.
-        let seat = start.seats.iter().position(|(p, _)| *p == Some(c.me)).filter(|_| !v.waiting.contains(&c.me));
-        if seat.is_none() {
-            // A hand this player is not in (it waits for the next deal, or it is out of
-            // chips): its table stays as it was, its stack is its own.
-            s.coop = Some(c);
-            return;
-        }
+        // A busted player keeps the last stack until the menu closes.
+        let Some(seat) = start.seats.iter().position(|(p, _)| *p == Some(c.me)) else { return };
         let name = |p: Option<u8>, l: usize| match p {
             Some(q) if q == c.me => "You".to_string(),
             Some(q) => names.name(q),
             None => format!("Seat {l}"),
         };
-        let Some((table, ev)) = shared::replica(start, seat.unwrap_or(0), &name) else {
+        let Some((table, ev)) = shared::replica(start, seat, &name) else {
             warn!("poker: the host's hand {} does not deal on this copy", start.hand);
             return;
         };
@@ -742,8 +821,7 @@ fn follow(
         s.ended = None;
         s.next_choice = None;
         s.next_hand = None;
-        (c.hand, c.played, c.seat, c.asked) = (start.hand, 0, seat, None);
-        // Seated in this hand (a hand it is not in returned above): it was dealt to it.
+        (c.hand, c.played, c.seat, c.asked) = (start.hand, 0, Some(seat), None);
         s.dealt_in();
         if live {
             log_events(s, &ev, now);
@@ -751,11 +829,12 @@ fn follow(
             s.dealt_at = now - 10.0;
             s.street_at = [now - 10.0; 3];
         }
-        info!("poker: hand {} at the shared table ({}): {}", start.hand, if seat.is_some() { "seated" } else { "watching" }, if live { "dealt" } else { "joined in play" });
+        info!("poker: hand {} at the shared table (seated): {}", start.hand, if live { "dealt" } else { "joined in play" });
     }
+    let Some(seat) = c.seat else { return };
     while c.played < v.log.len() {
         let rec = v.log[c.played];
-        match shared::play(&mut s.table, &rec, c.seat.unwrap_or(0)) {
+        match shared::play(&mut s.table, &rec, seat) {
             Ok(ev) => {
                 if live {
                     log_events(s, &ev, now);
@@ -781,9 +860,10 @@ fn apply(mut input: MessageReader<PokerInput>, mut screen: ResMut<PokerScreen>, 
         }
         match cmd {
             PokerInput::Exit => {
-                let why = if s.table.street != Street::Over && s.player().in_hand() { "the player left in the middle of a hand" } else { "the player left" };
+                let why = if !s.watching() && s.table.street != Street::Over && s.player().in_hand() { "the player left in the middle of a hand" } else { "the player left" };
                 s.begin_leaving(now, why);
             }
+            _ if s.watching() => {}
             PokerInput::Next => {
                 if s.next_hand.is_some() {
                     s.next_hand = Some(now);
@@ -837,16 +917,28 @@ fn apply(mut input: MessageReader<PokerInput>, mut screen: ResMut<PokerScreen>, 
 }
 
 /// The table's frame: opponents' choices, the next deal, the game's end, leaving.
-fn step(time: AidTime, mut screen: ResMut<PokerScreen>, mut next: ResMut<NextState<PlayState>>, mut net: ResMut<PokerNet>) {
+fn step(time: AidTime, mut screen: ResMut<PokerScreen>, mut next: ResMut<NextState<PlayState>>, mut net: ResMut<PokerNet>, mut progress: Local<Option<(u32, usize, f32)>>) {
     let Some(s) = screen.0.as_mut() else { return };
     let now = time.elapsed_secs();
     if let Some(since) = s.leaving {
+        // A departing blind can still win by default. An all-in seat never gets a turn.
+        if let Some(c) = s.coop.as_ref().filter(|c| c.seat.is_some() && net.view.is_some() && s.table.street != Street::Over && s.player().in_hand()) {
+            if progress.is_none_or(|(hand, played, _)| (hand, played) != (c.hand, c.played)) {
+                *progress = Some((c.hand, c.played, now));
+            }
+            // [design] Don't strand a menu if the last update never reaches this game.
+            if progress.is_some_and(|(_, _, at)| now - at < shared::TURN_SECONDS + NEXT_HAND_SECONDS) {
+                s.leaving = Some(now);
+                return;
+            }
+        }
         if now - since >= LEAVE_SECONDS {
             info!("poker: closed");
             next.set(PlayState::Playing);
         }
         return;
     }
+    *progress = None;
     if let Some((since, _)) = &s.ended {
         if now - since >= END_SECONDS {
             s.begin_leaving(now, "the game is over");
@@ -1113,7 +1205,7 @@ mod tests {
                 .insert_resource(extra)
                 .insert_resource(PokerScreen(Some(s)))
                 .add_message::<PokerInput>()
-                .add_systems(Update, (shared::pump, follow, apply, step).chain());
+                .add_systems(Update, (leave_before_deal, shared::pump, follow, apply, step).chain());
             Rig { app, far: (!host).then(shared::PokerHost::default), t: 0.0 }
         }
 
@@ -1141,6 +1233,19 @@ mod tests {
             self.app.world().resource::<PokerScreen>().0.as_ref().unwrap()
         }
 
+        fn cash_out(&mut self) -> u32 {
+            use bevy::ecs::system::RunSystemOnce;
+            let world = self.app.world_mut();
+            world.init_resource::<PokerStats>();
+            world.get_resource_or_insert_with(|| {
+                let mut sim = SimState::over_placed([]);
+                sim.world.get(FormId::PLAYER_REF).unwrap().inventory.get_or_insert_default().add(CAPS, 400);
+                sim
+            });
+            world.run_system_once(close).unwrap();
+            caps(&mut world.resource_mut::<SimState>())
+        }
+
         /// Frames until `done`, at most `secs`.
         fn until(&mut self, what: &str, secs: u32, done: impl Fn(&Session) -> bool) {
             for _ in 0..secs * 4 {
@@ -1151,6 +1256,95 @@ mod tests {
             }
             assert!(done(self.s()), "not in {secs} s: {what}");
         }
+    }
+
+    fn watching_flop(returning: bool) -> (Rig, shared::View) {
+        let mut r = Rig::new(false);
+        let mut seats = [(None, BUY_IN); shared::SEATS];
+        seats[0] = (Some(0), 150);
+        // Back while the old hand still names this player. It no longer owns that seat.
+        seats[4] = (returning.then_some(1), 120);
+        let start = shared::Start { hand: 7, button: 4, seats, top: (0..shared::TOP as u8).map(rules::Card).collect() };
+        let log = [(3, Move::Fold), (4, Move::Call), (0, Move::Call), (1, Move::Call), (2, Move::Call),
+                   (1, Move::Raise(20)), (2, Move::Call), (4, Move::Call)]
+            .into_iter().map(|(seat, what)| shared::Rec { seat, what }).collect();
+        let v = shared::View { round: 9, casino: 0, start: Some(start), log, waiting: vec![1] };
+        r.app.world_mut().resource_mut::<PokerNet>().view = Some(v.clone());
+        r.app.update();
+        (r, v)
+    }
+
+    #[test]
+    fn a_watcher_sees_the_public_hand_until_dealt_in() {
+        let (mut r, mut v) = watching_flop(true);
+        let s = r.s();
+        assert!(s.watching() && !s.players_turn());
+        assert_eq!(s.table.to_act, Some(PLAYER));
+        assert_eq!(s.table.community, vec![rules::Card(11), rules::Card(12), rules::Card(13)]);
+        assert_eq!((s.table.pot(), s.table.seats[1].bet, s.table.seats[0].stack), (100, 20, 140));
+        assert_eq!(screen::seat_lines(s, 3).1, "FOLDED");
+        assert!(s.table.seats.iter().all(|x| x.hole.is_empty()));
+        assert_eq!(settlement(s.stack_on_leaving(), s.buy_in), 0);
+        assert_eq!(screen::choices(s).iter().map(|c| c.1).collect::<Vec<_>>(), [PokerInput::Exit]);
+        for cmd in [PokerInput::Auto, PokerInput::Adjust(1), PokerInput::AllIn] {
+            r.app.world_mut().write_message(cmd);
+        }
+        r.app.update();
+        assert!(!r.s().auto && r.s().cues.is_empty());
+        assert!(r.app.world().resource::<PokerNet>().out.is_empty());
+
+        // The bottom seat folds. The other three check through to showdown.
+        v.log.push(shared::Rec { seat: 0, what: Move::Fold });
+        v.log.extend([1, 2, 4, 1, 2, 4].map(|seat| shared::Rec { seat, what: Move::Call }));
+        r.app.world_mut().resource_mut::<PokerNet>().view = Some(v.clone());
+        r.app.update();
+        let s = r.s();
+        assert!(s.table.showdown && s.table.seats[0].folded);
+        assert_eq!(s.table.community.len(), 5);
+        assert!(s.table.seats.iter().all(|x| x.hole.is_empty()));
+        assert!(s.table.winners.iter().all(|w| w.2.is_none()));
+        assert!(s.wins.is_empty() && s.cues.is_empty());
+        assert_eq!((s.hands, s.won, s.stack_on_leaving()), (0, 0, BUY_IN));
+
+        let start = v.start.as_mut().unwrap();
+        start.hand += 1;
+        start.seats[4] = (Some(1), BUY_IN);
+        v.waiting.clear();
+        v.log.clear();
+        r.app.world_mut().resource_mut::<PokerNet>().view = Some(v);
+        r.app.update();
+        assert_eq!(r.s().coop.as_ref().unwrap().seat, Some(4));
+        assert_eq!((r.s().hands, r.s().player().hole.len()), (1, 2));
+        assert!(!r.s().watching());
+    }
+
+    #[test]
+    fn a_key_pressed_while_watching_cannot_bet_on_the_incoming_deal() {
+        let (mut r, mut v) = watching_flop(false);
+        let start = v.start.as_mut().unwrap();
+        start.hand += 1;
+        start.seats[3] = (Some(1), BUY_IN);
+        v.waiting.clear();
+        v.log.clear();
+        let mut input = ButtonInput::<KeyCode>::default();
+        input.press(KeyCode::KeyA);
+        r.app.insert_resource(input).add_systems(Update, keys.before(leave_before_deal));
+        r.app.world_mut().resource_mut::<PokerNet>().view = Some(v);
+        r.app.update();
+        assert!(r.s().players_turn());
+        assert!(r.app.world().resource::<PokerNet>().out.is_empty());
+    }
+
+    #[test]
+    fn a_watcher_starts_with_its_own_buy_in_when_sharing_ends() {
+        let (mut r, _) = watching_flop(false);
+        assert_eq!(r.s().table.street, Street::Flop);
+        r.app.world_mut().resource_mut::<crate::extra_games::ExtraGames>().set_host(Some(false));
+        r.app.update();
+        let s = r.s();
+        assert!(s.coop.is_none());
+        assert_eq!((s.table.hand, s.table.pot(), s.player().stack), (0, 0, BUY_IN));
+        assert!(s.table.community.is_empty());
     }
 
     /// The host turns Extra Co-op Games off while a hand is on and it is this player's turn:
@@ -1189,6 +1383,181 @@ mod tests {
             r.until("the next hand", 10, |s| s.table.hand == before.0 + 1 && s.table.street != Street::Over);
             assert_eq!(r.s().player().hole.len(), 2, "{who}: dealt in");
         }
+    }
+
+    #[test]
+    fn exit_on_the_deal_frame_gives_up_the_next_big_blind_before_the_fade() {
+        for host in [true, false] {
+            let mut r = Rig::new(host);
+            let me = if host { 0 } else { 1 };
+            let mut dealer = shared::PokerHost::default();
+            // Fill seats 4 through 0. Seat 3 folds first and owes the next big blind.
+            for p in [2, me, 3, 4, 5] {
+                r.app.world_mut().resource_mut::<Tables>().names.entry(p).or_default();
+                dealer.handle(-1.0, p, SHARED, &Intent::Arrive { casino: 0, buy_in: BUY_IN });
+            }
+            dealer.tick(0.0);
+            for p in [me, 2, 5, 4] {
+                dealer.handle(0.0, p, SHARED, &Intent::Act(Move::Fold));
+            }
+            if host {
+                r.app.world_mut().resource_mut::<PokerNet>().host = dealer;
+            } else {
+                r.far = Some(dealer);
+            }
+            while r.t + 0.25 < NEXT_HAND_SECONDS {
+                r.frame();
+            }
+            assert_eq!(r.s().coop.as_ref().unwrap().seat, Some(3));
+            assert_eq!((r.s().table.hand, r.s().table.street, r.s().player().stack), (1, Street::Over, BUY_IN));
+            r.app.world_mut().write_message(PokerInput::Exit);
+            r.frame();
+            assert!(r.s().leaving.is_some());
+            let net = r.app.world().resource::<PokerNet>();
+            assert!(net.at.is_none());
+            assert_eq!(net.view.as_ref().unwrap().start.as_ref().unwrap().hand, 1);
+            let dealer = r.far.as_ref().unwrap_or(&net.host);
+            let next = dealer.view(SHARED).unwrap().start.unwrap();
+            assert_eq!(next.hand, 2);
+            assert!(next.seats.iter().all(|s| s.0 != Some(me)));
+            assert_eq!(dealer.table(SHARED).unwrap().seats[3].bet, BIG_BLIND);
+            r.frame();
+            assert_eq!((r.s().hands, r.s().table.hand, r.s().stack_on_leaving()), (1, 1, BUY_IN));
+        }
+    }
+
+    #[test]
+    fn exit_cancels_a_call_still_in_the_menu_queue() {
+        let mut r = Rig::new(true);
+        r.app.world_mut().resource_mut::<PokerNet>().host.handle(0.0, 1, SHARED, &Intent::Arrive { casino: 0, buy_in: BUY_IN });
+        r.until("first to act", 3, Session::players_turn);
+        r.app.world_mut().write_message(PokerInput::CheckCall);
+        r.frame();
+        assert_eq!(r.app.world().resource::<PokerNet>().out, [(SHARED, Intent::Act(Move::Call))]);
+        r.app.world_mut().write_message(PokerInput::Exit);
+        r.frame();
+        let net = r.app.world().resource::<PokerNet>();
+        assert_eq!(net.host.table(SHARED).unwrap().pot(), SMALL_BLIND + BIG_BLIND);
+        assert_eq!(r.cash_out(), 400);
+    }
+
+    #[test]
+    fn a_call_confirmed_on_exit_or_during_the_fade_costs_once() {
+        for delayed in [false, true] {
+            let mut r = Rig::new(false);
+            r.far.as_mut().unwrap().handle(0.0, 0, SHARED, &Intent::Arrive { casino: 0, buy_in: BUY_IN });
+            r.until("first to act", 3, Session::players_turn);
+            r.app.world_mut().write_message(PokerInput::CheckCall);
+            r.frame();
+            r.frame(); // The host took the call. Its reply is in the inbox.
+            assert_eq!(r.far.as_ref().unwrap().table(SHARED).unwrap().seats[3].stack, BUY_IN - BIG_BLIND);
+            assert_eq!(r.s().player().stack, BUY_IN);
+            r.app.world_mut().write_message(PokerInput::Exit);
+            if delayed {
+                let reply = std::mem::take(&mut r.app.world_mut().resource_mut::<Tables>().actions_in);
+                r.frame();
+                r.app.world_mut().resource_mut::<Tables>().actions_in.extend(reply);
+            }
+            r.frame();
+            assert_eq!(r.s().stack_on_leaving(), BUY_IN - BIG_BLIND);
+            r.frame(); // Leave also broadcasts the same call.
+            assert_eq!(r.cash_out(), 400 - BIG_BLIND);
+        }
+    }
+
+    fn blind_in_flight() -> Rig {
+        let mut r = Rig::new(false);
+        let dealer = r.far.as_mut().unwrap();
+        for p in [0, 2] {
+            dealer.handle(0.0, p, SHARED, &Intent::Arrive { casino: 0, buy_in: BUY_IN });
+        }
+        r.frame(); // The third arrival gets seat 2. Fill the last two seats.
+        for p in [3, 4] {
+            r.far.as_mut().unwrap().handle(r.t, p, SHARED, &Intent::Arrive { casino: 0, buy_in: BUY_IN });
+        }
+        for _ in 1..4 {
+            r.frame();
+        }
+        let dealer = r.far.as_ref().unwrap();
+        assert_eq!(dealer.human(SHARED, 2), Some(1));
+        assert_eq!(dealer.table(SHARED).unwrap().seats[2].bet, BIG_BLIND);
+        assert_eq!(r.s().hands, 0);
+        r
+    }
+
+    #[test]
+    fn a_blind_already_in_the_hosts_pot_is_paid_on_exit() {
+        let mut r = blind_in_flight();
+        r.app.world_mut().write_message(PokerInput::Exit);
+        r.frame();
+        r.frame();
+        assert!(r.s().leaving.is_some());
+        assert_eq!((r.s().hands, r.s().stack_on_leaving()), (1, BUY_IN - BIG_BLIND));
+        assert_eq!(r.cash_out(), 400 - BIG_BLIND);
+    }
+
+    #[test]
+    fn a_win_before_the_departed_seats_turn_reaches_the_fading_menu() {
+        let mut r = blind_in_flight();
+        r.frame();
+        r.app.world_mut().write_message(PokerInput::Exit);
+        r.frame();
+        let dealer = r.far.as_mut().unwrap();
+        for seat in [3, 4, 0, 1] {
+            let p = dealer.human(SHARED, seat).unwrap();
+            dealer.handle(r.t, p, SHARED, &Intent::Act(Move::Fold));
+        }
+        assert_eq!(dealer.table(SHARED).unwrap().seats[2].stack, BUY_IN + SMALL_BLIND);
+        r.frame();
+        r.frame();
+        assert_eq!((r.s().won, r.s().stack_on_leaving()), (1, BUY_IN + SMALL_BLIND));
+    }
+
+    #[test]
+    fn a_live_blind_waits_past_the_fade_for_the_hosts_result() {
+        let mut r = blind_in_flight();
+        r.frame();
+        r.app.world_mut().write_message(PokerInput::Exit);
+        for _ in 0..5 {
+            r.frame();
+        }
+        assert!(!matches!(r.app.world().resource::<NextState<PlayState>>(), NextState::Pending(PlayState::Playing)));
+        let dealer = r.far.as_mut().unwrap();
+        for seat in [3, 4, 0, 1] {
+            let p = dealer.human(SHARED, seat).unwrap();
+            dealer.handle(r.t, p, SHARED, &Intent::Act(Move::Fold));
+        }
+        for _ in 0..4 {
+            r.frame();
+        }
+        assert!(matches!(r.app.world().resource::<NextState<PlayState>>(), NextState::Pending(PlayState::Playing)));
+        assert_eq!(r.cash_out(), 400 + SMALL_BLIND);
+    }
+
+    #[test]
+    fn returning_before_the_waiting_list_arrives_cannot_take_the_old_stack() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut r = blind_in_flight();
+        r.frame();
+        r.app.world_mut().write_message(PokerInput::Exit);
+        r.frame();
+        // Hold the host's broadcast after Leave until the next visit.
+        let stale = std::mem::take(&mut r.app.world_mut().resource_mut::<Tables>().actions_in);
+        assert!(!stale.is_empty());
+        let paid = r.cash_out();
+        assert_eq!(paid, 400 - BIG_BLIND);
+        r.app.init_resource::<Paused>().init_resource::<PokerAid>().insert_resource(State::new(PlayState::Playing)).add_message::<OpenPoker>();
+        let world = r.app.world_mut();
+        world.write_message(OpenPoker { casino: Casino::Tops, table: Some(FormId(SHARED)) });
+        world.run_system_once(open).unwrap();
+        world.resource_mut::<Tables>().actions_in = stale;
+        r.frame();
+        assert!(r.s().watching() && r.s().cues.is_empty());
+        assert_eq!((r.s().hands, r.s().stack_on_leaving()), (0, BUY_IN));
+        r.frame(); // Now the waiting list names us. The same hand is public.
+        assert!(r.s().watching() && r.s().table.seats.iter().all(|s| s.hole.is_empty()));
+        assert_eq!(r.s().table.hand, 1);
+        assert_eq!(r.cash_out(), paid);
     }
 
     fn press_key_a(session: Session) -> Session {

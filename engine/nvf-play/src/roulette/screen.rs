@@ -254,7 +254,7 @@ mod tests {
             rng: rand_chacha::ChaCha8Rng::seed_from_u64(1),
             luck_tilt: 0.0,
             table_ref: None,
-            coop: Some(super::super::Coop { id: 1, seen: Some(1), asked, synced: None, others: Vec::new(), wait_line: None }),
+            coop: Some(super::super::Coop { id: 1, seen: Some(1), watching: false, asked, synced: None, others: Vec::new(), wait_line: None }),
         }
     }
 

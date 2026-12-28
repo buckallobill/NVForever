@@ -24,8 +24,7 @@ use std::collections::BTreeMap;
 pub const BLOB_MAX: usize = 1024;
 /// The largest stake a bet may be [design: far past any casino's].
 pub const BET_MAX: u32 = 1_000_000;
-/// The most bets a player shows the others [design: bounds the blob; a player with more
-/// bets down than this still plays them all, the others see the first ones].
+/// A shared spin pays the host's list, so all the player's bets must fit [design].
 pub const MAX_BETS: usize = 24;
 /// The most bet points: the grid and the outside places (`fnv_game::roulette::points`).
 pub const POINTS: usize = rules::GRID_ROWS.len() * rules::GRID_COLUMNS as usize + rules::OUTSIDE_SPOTS as usize;
@@ -540,6 +539,8 @@ pub struct RouletteNet {
     pub at: Option<u32>,
     /// The wheel as the host last told it.
     pub view: Option<View>,
+    /// Last spin with our chips in it. Betting may reopen in the same batch.
+    last_spin: Option<View>,
     /// Told this game's player was turned away.
     pub refused: Option<Why>,
     /// Asked of the host, to be sent: table, what.
@@ -553,6 +554,7 @@ impl RouletteNet {
     pub fn arrive(&mut self, table: u32, casino: u32, min: u32, max: u32) {
         self.at = Some(table);
         self.view = None;
+        self.last_spin = None;
         self.refused = None;
         self.out.push((table, Intent::Arrive { casino, min, max }));
     }
@@ -581,7 +583,13 @@ impl RouletteNet {
             }
         }
         self.view = None;
+        self.last_spin = None;
         self.refused = None;
+    }
+
+    /// Only a bettor needs the missed animation and its settlement.
+    pub(crate) fn menu_view(&self, seen: Option<u32>) -> Option<&View> {
+        self.last_spin.as_ref().filter(|v| seen.is_some_and(|round| round < v.round)).or(self.view.as_ref())
     }
 
     fn hear(&mut self, table: u32, tell: Tell, me: u8) {
@@ -591,6 +599,9 @@ impl RouletteNet {
         match tell {
             Tell::State(v) => {
                 if self.view.as_ref().is_none_or(|held| not_older(held, &v)) {
+                    if v.phase == Phase::Spinning && v.seats.iter().any(|s| s.player == me && s.in_spin) {
+                        self.last_spin = Some(v.clone());
+                    }
                     self.view = Some(v);
                 }
             }
@@ -613,6 +624,9 @@ pub fn pump(real: Res<Time<Real>>, tables: Option<ResMut<Tables>>, mut net: ResM
     let now = real.elapsed_secs();
     let me = tables.me.unwrap_or(0);
     let host = tables.host;
+    if let Some(reset) = tables.seat_resets.remove(&game::ROULETTE) {
+        net.host.gone(|p| !reset.contains(&p));
+    }
     let known = |id: u32| script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.data.casinos.contains_key(&fnv_sim::FormId(id)));
     for (from, table, blob) in tables.take_actions(game::ROULETTE) {
         if host {
