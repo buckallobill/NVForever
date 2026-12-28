@@ -3355,7 +3355,7 @@ pub(crate) mod tests {
         {
             let mut st = bridge.lock();
             let v = st.vehicles.get_mut(&token).unwrap();
-            let mut rear = v.spec.seats[1].clone();
+            let mut rear = v.spec.seats[1];
             rear.local_pos = [20., -40., 25.];
             v.spec.seats.push(rear);
             v.seats.push(Some(0xCAFE));
