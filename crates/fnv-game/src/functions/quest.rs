@@ -238,6 +238,7 @@ pub fn reset_quest(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     g.coop_replay_hold.remove(&q);
     g.quests.insert(q, crate::quest::QuestState { running, delay, ..Default::default() });
     g.instances.remove(&InstKey::Quest { quest: q });
+    g.scripted_quest_reset(q);
     none()
 }
 
