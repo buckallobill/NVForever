@@ -1331,6 +1331,12 @@ impl Coop {
         }
     }
 
+    /// The host loads a save and its new run has not answered yet: nothing here follows the
+    /// old one meanwhile. Not once this player left, or its own NPCs would never run again.
+    fn awaits_new_run(&self) -> bool {
+        self.host_restarting && self.link.is_some() && !self.ended
+    }
+
     /// The references a guest rides by here: its puppet's and its actor's.
     fn rider_actors(&self, id: u8) -> [u32; 2] {
         let puppet = PUPPET_REF + u32::from(id);
@@ -1392,6 +1398,20 @@ impl Coop {
         let host = self.peers.get(&0).map_or_else(|| label(0, ""), |p| label(0, &p.name));
         match e {
             Event::HostRestarting => {
+                // Of the old run, as `Repl::forget_host_objects`: where its NPCs were, what
+                // they looked like and wore, and which of its references it had disabled.
+                self.npcs.clear();
+                self.npc_moves.clear();
+                self.npc_limps.clear();
+                self.reactions.clear();
+                self.looks_taken.clear();
+                self.wear_heard.clear();
+                self.wear_taken.clear();
+                self.host_disabled.clear();
+                self.presence = HostPresence::default();
+                self.made_way.clear();
+                self.not_made.clear();
+                self.repl.forget_host_objects();
                 info!("co-op: {host} is loading a save: waiting for the host's new run");
                 self.host_lost = true;
                 self.host_restarting = true;
@@ -1700,6 +1720,7 @@ impl Coop {
         self.joining = Joining::Idle;
         self.host = None;
         self.host_lost = false;
+        self.host_restarting = false;
         self.forget_peers();
         self.progress.reset();
         self.story = Default::default();
@@ -3343,7 +3364,6 @@ fn take_events(
             Event::HostLost | Event::HostRestarting | Event::HostBack | Event::HostGone => {
                 if matches!(e, Event::HostRestarting) {
                     coop.restart_peer(0, &mut fighters);
-                    coop.repl.forget_host_objects();
                 }
                 if let Some(n) = coop.host_event(&e) {
                     notes.push(n);
@@ -4686,6 +4706,9 @@ fn follow_looks(
 ) {
     let coop = &mut *coop;
     let now = time.elapsed_secs();
+    if coop.awaits_new_run() {
+        return;
+    }
     let guest = coop.link.as_ref().is_some_and(|l| !l.is_host() && l.id().is_some()) && !at_main_menu(main_menu.as_deref()) && solo.is_some();
     if !guest {
         coop.looks_taken.clear();
@@ -4717,7 +4740,10 @@ fn follow_looks(
                 continue;
             }
             let before = solo.as_deref().and_then(|s| s.0.as_deref()).map(|s| &s.game.sim);
-            if before.is_some_and(|b| in_the_way(&sim.world, b, r, FormId(s.base))) && !coop.repl.protects_reference(r.0) {
+            // Or something made here for the host's run before this one.
+            let old_copy = coop.repl.old_copy(&sim.world, r)
+                && fnv_game::ai::is_actor_base(sim.world.forms, FormId(s.base));
+            if (old_copy || before.is_some_and(|b| in_the_way(&sim.world, b, r, FormId(s.base)))) && !coop.repl.protects_reference(r.0) {
                 let made_way = &mut coop.made_way;
                 let free = nvf_play::script::with_world(rt, sim, |rt| make_way(&mut rt.game, r, made_way, now, || {
                     info!("co-op: the host's {r} is {name}: what this game had there before it joined makes way for it");
@@ -4732,6 +4758,7 @@ fn follow_looks(
                 coop.not_made.insert(r.0, now);
                 continue;
             }
+            coop.repl.copied.remove(&r.0);
             coop.made_way.remove(&r.0);
             coop.not_made.remove(&r.0);
             if let Some(items) = coop.repl.take_pending_worn(&s) {
@@ -4845,6 +4872,9 @@ fn follow_npcs(
 ) {
     let now = time.elapsed_secs();
     let coop = &mut *coop;
+    if coop.awaits_new_run() {
+        return;
+    }
     // The host's NPCs reach this game once it is kept as the guest's own (module notes).
     let guest = coop.link.as_ref().is_some_and(|l| !l.is_host() && l.id().is_some()) && !at_main_menu(main_menu.as_deref()) && solo.is_some();
     // A guest on its way out (the host ended the lobby, or it chose the main menu) still
@@ -6972,7 +7002,11 @@ mod tests {
         let mut g = Coop::new("Guest".into());
         g.peers.entry(0).or_default().name = "Courier".into();
         g.host_place = Some((Place::Exterior(0x3C), 5.0));
+        g.npcs.insert(EDE, NpcTrack::default());
+        g.looks_taken.insert(EDE, (5, false, 1));
+        g.made_way.insert(EDE, 1.);
         let told = g.host_event(&Event::HostRestarting).expect("a note");
+        assert!(g.npcs.is_empty() && g.looks_taken.is_empty() && g.made_way.is_empty());
         assert!(told.contains("Courier") && told.contains("loading a save"), "{told}");
         assert!(g.host_lost && g.host_restarting && !g.ended);
         assert_eq!(g.host_event(&Event::HostLost), None, "said once");
@@ -7021,6 +7055,10 @@ mod tests {
         assert!(!seen.contains(&Event::HostGone), "no goodbye: {seen:?}");
         let note = guest.host_event(&Event::HostRestarting).expect("a note");
         assert!(note.contains("The host is loading a save"), "{note}");
+        assert!(guest.awaits_new_run());
+        // Left meanwhile: its own NPCs run again, and the next lobby is not waited for.
+        guest.stop_joining();
+        assert!(!guest.awaits_new_run() && !guest.host_restarting);
     }
 
     /// A lobby a load handed over whose new run cannot host it again: the host's lobby

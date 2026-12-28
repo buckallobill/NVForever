@@ -179,7 +179,43 @@ impl Repl {
     /// The host loads another game: what the old one made is not its any more, and must not
     /// keep an actor of the new one from its number.
     pub(super) fn forget_host_objects(&mut self) {
+        // An item of the old host's that still lies here is not this player's own drop to
+        // send; the new run's Item or Exists protects its number again.
+        self.drops_sent.append(&mut self.host_items);
+        self.shared.clear();
+        self.host_took.clear();
         self.host_objects.clear();
+        self.slow.clear();
+        self.heard_place.clear();
+        self.enabled_heard.clear();
+        self.poses_in.clear();
+        self.early_acts.clear();
+        self.summon = None;
+        self.digest_now();
+        for event in self.inbox.drain(..) {
+            if let Event::Reliable { item, .. } = event {
+                if let Some(answer @ (Loose::Granted { .. } | Loose::Refused { .. })) = repl::unpack_loose(&item) {
+                    self.old_answers.push(answer);
+                }
+            }
+        }
+        // This player's own drop that never went is found and sent again. A pickup is not:
+        // the number can be another item's in the save the host loads.
+        for (_, bytes) in self.loose_out.waiting.drain(..) {
+            if let Some(Loose::Dropped { local, .. }) = repl::unpack_loose(&bytes) {
+                self.drops_sent.remove(&local);
+            }
+        }
+        self.settle_old = true;
+    }
+
+    /// Whether `id` here is still what this game made for the host's run before this one (an
+    /// item or a mine, no actor), so that the new run's actor of that number may take it.
+    pub(super) fn old_copy(&self, w: &fnv_sim::World, id: FormId) -> bool {
+        !w.is_transient_reference(id) && w.peek(id).is_some_and(|s| {
+            self.copied.get(&id.0) == Some(&s.base) && !s.shot
+                && !fnv_game::ai::is_actor_base(w.forms, s.base)
+        })
     }
 
     /// A guest's digest goes on its next frame (the syncing screen's ask follows it on
@@ -454,6 +490,13 @@ pub(super) struct Repl {
     host_items: BTreeSet<u32>,
     /// Successful Exists placements can reuse a pre-join tombstone with the same base.
     host_objects: BTreeSet<u32>,
+    /// What this guest itself made for the host, by number and base: only where nothing had
+    /// the number ([`Repl::old_copy`]). Kept when the host loads.
+    pub(super) copied: HashMap<u32, FormId>,
+    /// The old run's answers to this guest's pickups, heard before the host loaded, and
+    /// whether they and the pickups it never answered are still to be settled here.
+    old_answers: Vec<Loose>,
+    settle_old: bool,
     /// Players' drops made, taken and refused (both sides).
     pub(super) loose: u64,
     /// Drop, pickup and answer messages a full stream refused, to go again ([`LooseOut`]).
@@ -871,7 +914,7 @@ pub(super) fn replicate(
             return_held(s, &mut coop.repl);
         }
         if !coop.repl.shadows.is_empty() || !coop.repl.slow.is_empty() || !coop.repl.held.is_empty()
-            || !coop.repl.host_objects.is_empty() || !coop.repl.host_items.is_empty()
+            || !coop.repl.host_objects.is_empty() || !coop.repl.host_items.is_empty() || !coop.repl.copied.is_empty() || coop.repl.settle_old
         {
             coop.repl = Repl::default();
         }
@@ -885,6 +928,9 @@ pub(super) fn replicate(
     };
     let host = link.is_host();
     let Some(sim) = sim.as_deref_mut() else { return };
+    if coop.awaits_new_run() {
+        return;
+    }
     // What this game's physics carries goes to the other players: a guest's to the host,
     // the host's to every guest.
     send_carry(coop, &sim.world, grab.as_deref(), phys.as_deref(), now);
@@ -1617,6 +1663,12 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
     let Some(link) = coop.link.as_ref() else { return moved };
     let r = &mut coop.repl;
     let shared_items = r.shared_items;
+    if std::mem::take(&mut r.settle_old) {
+        for answer in std::mem::take(&mut r.old_answers) {
+            guest_loose(link, r, sim, answer, &mut moved);
+        }
+        return_held(sim, r);
+    }
     // Drops and pickups a full stream refused go first, in order.
     r.loose_out.flush(|to, item| link.send_reliable(to, item));
     for e in std::mem::take(&mut r.inbox) {
@@ -1965,8 +2017,23 @@ fn apply_heard(sim: &mut nvf_play::sim::SimState, r: &mut Repl, c: &Change, resi
     if r.held.contains_key(&c.reference) && matches!(c.value, Value::Enabled { deleted: false, .. }) {
         return false;
     }
+    let id = FormId(c.reference);
+    let placement = matches!(c.value, Value::Exists { .. } | Value::Item { .. });
+    let vacant = placement && sim.world.peek(id).is_none();
+    if let Value::Exists { base, .. } = c.value {
+        if r.copied.get(&c.reference) == Some(&FormId(base))
+            && sim.world.peek(id).is_some_and(|s| s.base.0 == base) {
+            r.host_objects.insert(c.reference);
+        }
+    }
     if !apply(sim, &mut r.slow, c, residents, commands, r.shared_items) {
         return false;
+    }
+    if vacant {
+        if let Some(s) = sim.world.peek(id) {
+            r.copied.insert(c.reference, s.base);
+            r.host_objects.insert(c.reference);
+        }
     }
     if matches!(c.value, Value::Exists { .. }) {
         r.host_objects.insert(c.reference);
@@ -2438,6 +2505,7 @@ fn guest_made(r: &mut Repl, sim: &mut nvf_play::sim::SimState, lf: FormId, hf: F
     let Some(s) = sim.world.peek(lf).filter(|s| !s.deleted() && s.enabled() && !is_clone_alias(s.base)).cloned() else { return false };
     let _ = sim.world.set_deleted(lf, true);
     if sim.world.peek(hf).is_none() && sim.world.place_as(hf, s.base, s.cell, s.pos, s.rot).is_ok() {
+        r.copied.insert(hf.0, s.base);
         if let Ok(n) = sim.world.get(hf) {
             n.count = s.count;
             n.extra = s.extra;
@@ -3622,8 +3690,15 @@ mod tests {
         let change = Change { reference: id.0, value };
         assert!(apply_heard(&mut guest, &mut repl, &change, None, &mut commands));
         assert!(repl.protects_reference(id.0));
+        repl.slow.insert(id.0, Slow { base: 7, space: 4, ..Default::default() });
+        repl.host_items.insert(id.0);
+        repl.shared.insert(id.0, (base.0, 1));
         repl.forget_host_objects();
         assert!(!repl.protects_reference(id.0), "the host loaded another game");
+        assert!(repl.slow.is_empty() && repl.shared.is_empty());
+        assert!(repl.drops_sent.contains(&id.0) && repl.old_copy(&guest.world, id));
+        assert!(!apply_heard(&mut guest, &mut repl, &change, None, &mut commands));
+        assert!(repl.protects_reference(id.0), "the next game still has this mine");
     }
 
     #[test]
@@ -4312,6 +4387,8 @@ mod tests {
         let held = guest_grabs(&mut guest, made);
         let mut r = Repl::default();
         r.held.insert(made.0, held);
+        r.forget_host_objects();
+        assert!(r.protects_reference(made.0));
         assert_eq!(return_held(&mut guest, &mut r), 1);
         assert!(r.held.is_empty());
         assert_eq!(gun_groups(&guest), vec![(e, 1)], "the very unit, back in");
