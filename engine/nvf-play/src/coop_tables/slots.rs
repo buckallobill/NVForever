@@ -213,6 +213,8 @@ fn seed(table: u32) -> u64 {
 #[derive(Default)]
 pub struct SlotsHost {
     machines: BTreeMap<u32, Machine>,
+    /// Session members who have already been sent the occupied machines.
+    viewers: Vec<u8>,
 }
 
 impl SlotsHost {
@@ -435,6 +437,14 @@ pub fn pump(real: Res<Time<Real>>, tables: Option<ResMut<Tables>>, mut net: ResM
     }
     let names: Vec<u8> = tables.names.keys().copied().collect();
     net.host.gone(|p| names.contains(&p));
+    // A guest joining the session missed the last roll, even at a machine still in use.
+    // Send the same stops once, without asking for another spin.
+    if names.iter().any(|p| !net.host.viewers.contains(p)) {
+        for machine in net.host.machines.values_mut() {
+            machine.dirty = true;
+        }
+    }
+    net.host.viewers = names;
     for (table, view) in net.host.tells() {
         match Tell::State(view.clone()).encode() {
             Some(blob) => tables.send(table, game::SLOTS, blob),
@@ -622,6 +632,35 @@ mod tests {
             n.hear(1000 + i, Tell::State(v(Some(3), 1)), 0);
         }
         assert!(n.seen.len() <= MAX_MACHINES);
+    }
+
+    #[test]
+    fn a_guest_joining_after_a_spin_hears_the_occupied_machine_once() {
+        let mut app = App::new();
+        let mut tables = Tables { on: true, host: true, me: Some(0), ..Default::default() };
+        tables.names.insert(0, String::new());
+        tables.names.insert(1, String::new());
+        let mut net = SlotsNet::default();
+        net.host.handle(0.0, 1, T, &arrive(), &reel, None);
+        net.host.handle(1.0, 1, T, &Intent::Spin { bet: 5, chips: 50 }, &reel, Some([2, 4, 6]));
+        app.init_resource::<Time<Real>>().insert_resource(tables).insert_resource(net).add_systems(Update, pump);
+        app.update();
+        let sent = |app: &mut App| std::mem::take(&mut app.world_mut().resource_mut::<Tables>().actions_out);
+        let first = sent(&mut app);
+        assert_eq!(first.len(), 1);
+        app.update();
+        assert!(sent(&mut app).is_empty());
+        app.world_mut().resource_mut::<Tables>().names.insert(2, String::new());
+        app.update();
+        let replay = sent(&mut app);
+        assert_eq!(replay, first);
+        let mut guest = SlotsNet::default();
+        guest.hear(T, Tell::decode(&replay[0].2).unwrap(), 2);
+        assert!(guest.busy(T, 2));
+        assert_eq!((guest.seen[&T].spins, guest.seen[&T].stops), (1, [2, 4, 6]));
+        assert!(guest.view.is_none(), "the watcher has no spin to pay");
+        app.update();
+        assert!(sent(&mut app).is_empty());
     }
 
     #[test]
