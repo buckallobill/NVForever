@@ -5100,6 +5100,26 @@ mod tests {
     }
 
     #[test]
+    fn solo_load_removes_borrowed_gear_even_without_a_deposit() {
+        use bevy::ecs::system::RunSystemOnce;
+        use nvf_play::script::ScriptState;
+        use nvf_play::sim::SimState;
+
+        let mut world = checkout_world(true);
+        {
+            let mut script = world.resource_mut::<ScriptState>();
+            let game = &mut script.rt.as_mut().unwrap().game;
+            game.coop_guest = false;
+            game.coop_checked.clear();
+            game.coop_checkpoint_gear.insert(FormId(0x30), vec![(FormId(GUN), 1)]);
+        }
+        world.resource_mut::<SimState>().world.add_item(FormId::PLAYER_REF, FormId(GUN), 1).unwrap();
+        world.run_system_once_with(checkpoint::guest_checkout, (false, None)).unwrap();
+        assert!(world.resource::<ScriptState>().rt.as_ref().unwrap().game.coop_checkpoint_gear.is_empty());
+        assert_eq!(world.resource_mut::<SimState>().world.item_count(FormId::PLAYER_REF, FormId(GUN)).unwrap(), 0);
+    }
+
+    #[test]
     fn a_refused_link_returns_a_claimed_strip_once_after_the_hosts_way_out() {
         use checkpoint::STRIP_OVER_FOR;
         use fnv_game::coop::HostQuestState;
@@ -5133,6 +5153,15 @@ mod tests {
         g.coop_host_story.quests.insert(EXIT, HostQuestState { stage: 100, running: true, done: vec![100], ..Default::default() });
 
         let mut world = checkout_world_with(script, LOCKER, true);
+        {
+            let mut script = world.resource_mut::<ScriptState>();
+            let game = &mut script.rt.as_mut().unwrap().game;
+            assert!(!checkpoint::leave_due(game), "only the kept strip remains");
+            let other = FormId(0x42);
+            game.coop_checked.insert(other, Vec::new());
+            assert!(checkpoint::leave_due(game), "another locker still needs checkout");
+            game.coop_checked.remove(&other);
+        }
         world.insert_resource(SoloBase(Some(Box::new(solo))));
         world.resource_mut::<Coop>().story.host_run.hear_quest(EXIT.0);
         // Reuse the system so its local timer survives from one frame to the next.

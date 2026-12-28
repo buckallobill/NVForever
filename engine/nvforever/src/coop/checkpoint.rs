@@ -557,6 +557,19 @@ pub(super) fn not_guest_back(handed_off: bool, join_pending: bool, was_in_hosts_
     }
 }
 
+// A kept bunker hold can survive many frames after the link ends.
+pub(super) fn leave_due(game: &mut fnv_game::Game<'_>) -> bool {
+    if game.coop_checked.is_empty() && game.coop_checkpoint_gear.is_empty() {
+        return false;
+    }
+    if game.coop_checked.len() == 1 && game.coop_strip_kept_on_leave() {
+        if let Some(kept) = game.coop_dead_money_hold() {
+            return game.coop_checkpoint_gear.keys().any(|&id| id != kept);
+        }
+    }
+    true
+}
+
 /// A real leave from a host's game: every checkpoint gives this player its own back (the
 /// add-on's gear the host's story handed it goes first), before anything saves the character
 /// ([`super::leave::guest_leaves`]) or the game plays on without the host. Dead Money's strip
@@ -565,7 +578,7 @@ pub(super) fn not_guest_back(handed_off: bool, join_pending: bool, was_in_hosts_
 /// back at the way out.
 pub(super) fn check_out_on_leave(coop: &mut Coop, rt: &mut nvf_play::script::Runtime, sim: &mut nvf_play::sim::SimState) {
     coop.repl.held_typed.clear();
-    if rt.game.coop_checked.is_empty() && rt.game.coop_checkpoint_gear.is_empty() {
+    if !leave_due(&mut rt.game) {
         return;
     }
     let (n, kept) = nvf_play::script::with_world(rt, sim, |rt| rt.game.coop_check_out_on_leave());
