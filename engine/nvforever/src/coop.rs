@@ -1276,6 +1276,8 @@ impl Coop {
                 info!("co-op: {host} is loading a save: waiting for the host's new run");
                 self.host_lost = true;
                 self.host_restarting = true;
+                // The next calendar belongs to another save, even on a quick restart.
+                self.clock_heard = None;
                 // The old run's destination cannot be used in the new world.
                 self.scene.clear_story();
                 self.repl.summon = None;
@@ -3540,8 +3542,7 @@ fn take_events(
                 // Not before this game is kept as the guest's own.
                 if let Some(sim) = sim.as_deref_mut().filter(|_| solo.is_some()) {
                     let ahead = take_clock(&mut sim.world, c);
-                    let steady = coop.clock_heard.replace(now).is_some_and(|t| now - t <= CLOCK_STEADY);
-                    if let (Some(h), Some(rt)) = (guest_hours_passed(ahead, steady), rt.as_deref_mut()) {
+                    if let (Some(h), Some(rt)) = (heard_hours(&mut coop.clock_heard, now, ahead), rt.as_deref_mut()) {
                         let p = nvf_play::script::with_world(rt, sim, |rt| rt.game.pass_hours(h, false));
                         let needs: Vec<String> = p.needs.iter().map(|&(c, a, b)| format!("{c}: {a:.0} -> {b:.0}")).collect();
                         info!("co-op: the host's clock went {h:.2} h ahead (a wait or a sleep): they pass for this player too; needs {}", needs.join(", "));
@@ -5162,6 +5163,11 @@ const CLOCK_JUMP_MAX: f64 = 72.0;
 /// The host's clock comes this often or more (seconds); a gap longer than this, a
 /// guest's next clock is a fresh start, not hours passed.
 const CLOCK_STEADY: f32 = 10.0;
+
+fn heard_hours(last: &mut Option<f32>, now: f32, ahead: f64) -> Option<f64> {
+    let steady = last.replace(now).is_some_and(|t| now - t <= CLOCK_STEADY);
+    guest_hours_passed(ahead, steady)
+}
 
 /// A guest takes the host's clock when they differ by more than [`CLOCK_SLACK`]. The game
 /// hours the guest's clock went forward (negative: back; 0: kept).
@@ -7721,6 +7727,16 @@ mod tests {
     fn a_state_is_logged_with_its_place_and_rounded_feet() {
         let s = PlayerState::at(Place::Exterior(0x1234), [-68375.4, 4800.6, 8700.0], std::f32::consts::FRAC_PI_2);
         assert_eq!(state_line(1, &s), "player 2 at worldspace 00001234 feet (-68375, 4801, 8700) yaw 90");
+    }
+
+    #[test]
+    fn a_host_load_starts_a_new_clock_even_within_ten_seconds() {
+        let mut g = Coop::new(String::new());
+        g.clock_heard = Some(12.0);
+        let _ = g.host_event(&Event::HostRestarting);
+        let _ = g.host_event(&Event::HostBack);
+        assert_eq!(heard_hours(&mut g.clock_heard, 15.0, 8.0), None);
+        assert_eq!(heard_hours(&mut g.clock_heard, 17.0, 1.0), Some(1.0));
     }
 
     /// The host's wait or sleep is time passed for a guest; drift, a clock
