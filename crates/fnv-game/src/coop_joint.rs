@@ -277,6 +277,16 @@ pub struct ClaimLedger {
     /// set gets them when it is written (`nvf-play` `save::guest_engine`), without the notice.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub markers: BTreeSet<FormId>,
+    /// Stages whose item hand-outs this character took live in another player's world
+    /// (`Game::take_coop_gift_as`): their replay owes nothing.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub given: BTreeMap<FormId, BTreeSet<i32>>,
+    /// The item lines a replayed stage's result script would have run on the player and
+    /// the replay muted, for a character that did not get them live ([`OwedLine`]). Its
+    /// own world's script pays them once, when it sets that stage itself
+    /// ([`Game::coop_pay_owed`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub owed: BTreeMap<FormId, BTreeMap<i32, Vec<OwedLine>>>,
     /// What came live and waits for its source's replay, which leaves it out. Cleared when the
     /// own world has replayed: no claim is left that could give it again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -284,6 +294,26 @@ pub struct ClaimLedger {
     /// What a replay gave with no live award seen: one that still comes is dropped, once.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paid: Vec<LiveAward>,
+}
+
+/// One muted item line of a replayed stage's result script, on the player, with the
+/// script's own arguments.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum OwedLine {
+    /// `player.AddItem item count [silent]`.
+    Add { item: FormId, count: i32, silent: bool },
+    /// `player.AddItemHealthPercent item count health [hidden]`.
+    AddHealth { item: FormId, count: i32, health: f64, hidden: bool },
+    /// `player.EquipItem item [NoUnequip] [HideMessage]` of an item owed by the same stage.
+    Equip { item: FormId, no_unequip: bool, hidden: bool },
+}
+
+impl OwedLine {
+    pub fn item(&self) -> FormId {
+        match *self {
+            OwedLine::Add { item, .. } | OwedLine::AddHealth { item, .. } | OwedLine::Equip { item, .. } => item,
+        }
+    }
 }
 
 impl ClaimLedger {
@@ -339,7 +369,7 @@ impl ClaimLedger {
         self.live.retain(|a| a.source != source);
     }
     pub fn is_empty(&self) -> bool {
-        self.stages.is_empty() && self.done.is_empty() && self.order.is_empty() && self.reputation.is_empty() && self.markers.is_empty() && self.live.is_empty() && self.paid.is_empty()
+        self.stages.is_empty() && self.done.is_empty() && self.order.is_empty() && self.reputation.is_empty() && self.markers.is_empty() && self.given.is_empty() && self.owed.is_empty() && self.live.is_empty() && self.paid.is_empty()
     }
     pub fn claimed(&self, q: FormId, stage: i32) -> bool {
         self.stages.get(&q).is_some_and(|s| s.iter().any(|c| c.stage == stage)) || self.done.get(&q).is_some_and(|s| s.contains(&stage))
@@ -516,6 +546,109 @@ impl Game<'_> {
         self.player.character_id
     }
 
+    /// A muted item line while claimed stages replay (`functions::items`): owed to the
+    /// character when a stage's result script ran it on the player and the character did
+    /// not get that stage's hand-outs live ([`ClaimLedger::given`]). An item it already
+    /// holds is not owed (kept through a leave, or its own), and an EquipItem is owed only
+    /// with its item. The original gives these at the stage's own SetStage; a replay sets
+    /// the stage before the character's own world comes to that point, so they wait for it
+    /// ([`Game::coop_pay_owed`]) [design: a claimed stage must not cost the character the
+    /// items its own story hands out there].
+    pub(crate) fn coop_owe(&mut self, line: OwedLine) {
+        let Some((q, stage)) = self.coop_rewards.stage else { return };
+        if !self.coop_replaying || self.player.claims.given.get(&q).is_some_and(|g| g.contains(&stage)) {
+            return;
+        }
+        let item = line.item();
+        let owed_already = self.player.claims.owed.get(&q).and_then(|o| o.get(&stage)).is_some_and(|l| l.iter().any(|o| o.item() == item));
+        let wanted = match line {
+            OwedLine::Equip { .. } => owed_already,
+            _ => owed_already || self.world.item_count(FormId::PLAYER_REF, item).unwrap_or(0) <= 0,
+        };
+        if wanted {
+            self.player.claims.owed.entry(q).or_default().entry(stage).or_default().push(line);
+        }
+    }
+
+    /// The character's own world sets a stage a replay already set (`Game::set_stage`,
+    /// its already-done branch): the item lines the replay muted run now, once, in the
+    /// script's order, and the entry is cleared. Returns how many lines ran.
+    pub(crate) fn coop_pay_owed(&mut self, q: FormId, stage: i32) -> usize {
+        if self.coop_replaying {
+            return 0;
+        }
+        let Some(lines) = self.coop_forget_owed(q, stage) else { return 0 };
+        use crate::functions::{items, Args, Ctx};
+        use fnv_script::vm::{ArgValue, Value};
+        let ctx = Ctx { unit: "co-op: owed hand-out".into(), opcode: 0, on: Some(FormId::PLAYER_REF), self_ref: None, action_ref: None, quest: Some(q), inst: None, in_condition: false };
+        let num = |n: f64| ArgValue::Value(Value::Num(n));
+        let flag = |b: bool| ArgValue::Value(Value::Num(if b { 1.0 } else { 0.0 }));
+        let outer = self.coop_rewards.stage.replace((q, stage));
+        for line in &lines {
+            let form = ArgValue::Value(Value::Ref(line.item().0));
+            let r = match *line {
+                OwedLine::Add { count, silent, .. } => items::add_item(self, &ctx, &Args(&[form, num(f64::from(count)), flag(silent)])),
+                OwedLine::AddHealth { count, health, hidden, .. } => items::add_item_health_percent(self, &ctx, &Args(&[form, num(f64::from(count)), num(health), flag(hidden)])),
+                OwedLine::Equip { no_unequip, hidden, .. } => items::equip_item(self, &ctx, &Args(&[form, flag(no_unequip), flag(hidden)])),
+            };
+            if let Err(e) = r {
+                tracing::warn!("co-op: an owed hand-out of {q} stage {stage} did not run: {line:?}: {e}");
+            }
+        }
+        self.coop_rewards.stage = outer;
+        tracing::info!("co-op: {q} stage {stage} is set by this world's own script after its replay: the {} item line(s) the replay muted run now, once", lines.len());
+        lines.len()
+    }
+
+    /// Nothing is owed for this stage any more (paid, or the character has the items).
+    pub(crate) fn coop_forget_owed(&mut self, q: FormId, stage: i32) -> Option<Vec<OwedLine>> {
+        let of_quest = self.player.claims.owed.get_mut(&q)?;
+        let lines = of_quest.remove(&stage);
+        if of_quest.is_empty() {
+            self.player.claims.owed.remove(&q);
+        }
+        lines
+    }
+
+    /// Whether this replay is about to set Dead Money's bunker stage (NVDLC01MQ01 stage 5)
+    /// in a world that has not reached it.
+    fn coop_bunker_stage_waits(&self) -> bool {
+        let Some(bunker) = self.data.by_edid("NVDLC01MQ01") else { return false };
+        self.player.claims.stages.get(&bunker).is_some_and(|waiting| waiting.iter().any(|c| c.stage == 5))
+            && !self.quests.get(&bunker).is_some_and(|s| s.completed || s.failed || s.stages_done.contains(&5))
+    }
+
+    /// A replayed NVDLC01MQ01 stage 5 comes with where the original game has the player at
+    /// that stage: in the Villa, at the add-on's arrival marker. The intro's last step moves
+    /// the player to DLC01StartMarker (SCPT 0x01010AF0 NVDLC01VillaTransitionTimerScript;
+    /// the marker is REFR 0x0100527B in the Villa's cell 0x010012B2), and stage 5 is set
+    /// there by the fountain's start sequence (SCPT 0x010118E3) [observed: DeadMoney.esm,
+    /// fnvtool script decompile, 2026-12-24]. Only when the strip is kept ([`Game::coop_strip_kept_on_solo_load`]:
+    /// shared progression, between the bunker and the way out) on a character that left stripped: the player is collared and
+    /// stripped, and the only way on is the add-on's own, so it stands where that begins
+    /// [design, owner 2026-12-09: nobody soft-locked]. Every other load stays where the
+    /// character's own game was.
+    fn coop_arrive_in_the_villa(&mut self) {
+        if !self.coop_strip_kept_on_solo_load() {
+            return;
+        }
+        // Only a character that left stripped: one that was elsewhere while its host set
+        // the stage holds no strip, stays where its own game was and gets the stage's
+        // items at its own fountain ([`Game::coop_pay_owed`]).
+        if self.coop_checkpoint_gear.is_empty() && self.coop_dead_money_hold().is_none() {
+            return;
+        }
+        // Collared and in its gear already: the fountain's SetStage owes it nothing.
+        if let Some(bunker) = self.data.by_edid("NVDLC01MQ01") {
+            self.coop_forget_owed(bunker, 5);
+        }
+        let Some(marker) = self.data.by_edid("DLC01StartMarker") else { return };
+        match crate::functions::refs::move_ref(self, FormId::PLAYER_REF, marker, [0.0; 3]) {
+            Ok(()) => tracing::info!("co-op: Dead Money's bunker stage replayed with the strip kept: the player arrives in the Villa at the add-on's start marker {marker}"),
+            Err(e) => tracing::warn!("co-op: Dead Money's bunker stage replayed with the strip kept, but the player could not be moved to the add-on's start marker {marker}: {e}"),
+        }
+    }
+
     /// Replay the ledger's claimed stages in this, the character's own world (module
     /// notes; coop-shared-progress.md §3.5). Returns one line per quest for the HUD ("From co-op: <quest>").
     /// Rewards were given live, so `RewardXP`, caps and items to the player and
@@ -525,6 +658,8 @@ impl Game<'_> {
             self.player.claims.live.clear();
             return Vec::new();
         }
+        // Dead Money's arrival ([`Game::coop_arrive_in_the_villa`]): asked before the claims are taken.
+        let arrives = self.coop_bunker_stage_waits();
         let claims = std::mem::take(&mut self.player.claims.stages);
         let order = std::mem::take(&mut self.player.claims.order);
         let reputation = std::mem::take(&mut self.player.claims.reputation);
@@ -574,6 +709,9 @@ impl Game<'_> {
                 tracing::info!("co-op: replayed {n} claimed stage(s) of {name}");
                 lines.push(fnv_util::words::trf("From co-op: {name}", &[("name", &name)]));
             }
+        }
+        if arrives {
+            self.coop_arrive_in_the_villa();
         }
         // The character's own acts' reputation in claimed quests (coop-shared-progress.md §3.6).
         for (r, axes) in reputation {
