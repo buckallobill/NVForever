@@ -897,6 +897,8 @@ pub(super) fn replicate(
     (grab, mut phys, mut repose, mut changed): (Option<Res<nvf_play::grab::GrabState>>, Option<ResMut<nvf_play::phys::PhysState>>, MessageWriter<nvf_play::RefRepose>, MessageWriter<nvf_play::RefChanged>),
     (solo, nav): (Option<Res<nvf_play::save::SoloBase>>, Option<Res<crate::nav::NavState>>),
     hooks: Option<Res<nvf_play::codemod_p2b::Phase2bEventQueue>>,
+    mounts: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
+    mut seat_tables: Option<ResMut<nvf_play::coop_tables::Tables>>,
 ) {
     let started = Instant::now();
     let now = time.elapsed_secs();
@@ -936,7 +938,7 @@ pub(super) fn replicate(
     send_carry(coop, &sim.world, grab.as_deref(), phys.as_deref(), now);
     let moved = if host {
         let hear_blasts = hooks.is_some_and(|q| q.wants(nvf_play::codemod_p2b::Phase2bHook::Explosion));
-        host_side(coop, sim, script.as_deref_mut(), (actor_world.as_deref(), nav.as_deref().map(|n| n.graph.as_ref()), hear_blasts), phys.as_deref(), now)
+        host_side(coop, sim, script.as_deref_mut(), (actor_world.as_deref(), nav.as_deref().map(|n| n.graph.as_ref()), hear_blasts), phys.as_deref(), now, (mounts.as_deref(), seat_tables.as_deref_mut()))
     } else if solo.is_none() {
         // Not before this game is kept as the guest's own (`nvf_play::save::SoloBase`,
         // coop.rs module notes): what the host's stream changes here (an NPC dressed as the
@@ -1037,7 +1039,7 @@ fn send_carry(coop: &mut Coop, world: &fnv_sim::World, grab: Option<&nvf_play::g
 }
 
 /// The host's side; the references a guest's carry moved (their collision follows).
-fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Option<&mut nvf_play::script::ScriptState>, (aw, nav, hear_blasts): (Option<&ActorWorld>, Option<&fnv_nav::NavGraph>, bool), phys: Option<&nvf_play::phys::PhysState>, now: f32) -> Vec<u32> {
+fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Option<&mut nvf_play::script::ScriptState>, (aw, nav, hear_blasts): (Option<&ActorWorld>, Option<&fnv_nav::NavGraph>, bool), phys: Option<&nvf_play::phys::PhysState>, now: f32, (mounts, mut tables): (Option<&nvf_play::codemod_p2d::Phase2dBridge>, Option<&mut nvf_play::coop_tables::Tables>)) -> Vec<u32> {
     let mut moved = Vec::new();
     let Some(link) = coop.link.as_ref() else { return moved };
     let r = &mut coop.repl;
@@ -1247,7 +1249,21 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
             for id in to {
                 for item in repl::pack_effects(std::slice::from_ref(&summon), ITEM) {
                     // A full stream refuses it; the stream starts again and resends the whole state.
-                    let _ = link.send_reliable(Some(id), item);
+                    if !link.send_reliable(Some(id), item) {
+                        continue;
+                    }
+                    // What it rides here is left at once: a pose sent after the summon
+                    // would take the guest back to it.
+                    if let (Some(b), Effect::Summon { pos, yaw, .. }) = (mounts, &summon) {
+                        let puppet = PUPPET_REF + u32::from(id);
+                        b.summon_rider([puppet, actors_of.get(&id).map_or(puppet, |r| r.0)],
+                            super::scene::beside_slot(*pos, *yaw, id));
+                        if let Some(t) = tables.as_deref_mut() {
+                            t.actions_out.retain(|(_, game, bytes)| {
+                                !crate::vehicle_passengers::attachment_for(*game, bytes, id)
+                            });
+                        }
+                    }
                 }
             }
         }

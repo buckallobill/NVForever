@@ -881,7 +881,30 @@ impl RemoteParts {
     }
 }
 
+/// Whether an action on `channel` is the pose of what holds the player `peer`.
+pub(crate) fn attachment_for(channel: u8, bytes: &[u8], peer: u8) -> bool {
+    channel == game::VEHICLE_SEATS && matches!(SeatWireMsg::decode(bytes),
+        Some(SeatWireMsg::Attachment { peer: Some(id), active: true, .. }) if id == peer)
+}
+
 impl VehiclePassengersState {
+    /// This guest, `peer`, is summoned: the host has ended what it rode, so the last pose of
+    /// that and those still waiting here go. What it gets on later starts anew.
+    pub(crate) fn summoned(&mut self, peer: u8, tables: Option<&mut Tables>, seat: &mut PlayerSeat) {
+        if let Some(t) = tables {
+            t.actions_in.retain(|(from, _, channel, bytes)| {
+                *from != 0 || !attachment_for(*channel, bytes, peer)
+            });
+        }
+        self.remote_attachments.remove(&PLAYER_REF);
+        if self.held_attachment.take().is_some() && seat.attached {
+            seat.travelled();
+            seat.attached = false;
+            seat.seated = false;
+            seat.leave = false;
+        }
+    }
+
     /// The seats NPCs sit in.
     fn npc_seats(&self) -> Vec<((u32, usize), u32)> {
         self.seats.iter()
@@ -5296,6 +5319,29 @@ mod tests {
         guest.set_coop_role::<true>(true, false, 3);
         guest.guest_apply_host_seats(&host.wire_seat_entries());
         assert!(!guest.has_a_seat(3));
+    }
+
+    #[test]
+    fn summoned_guest_forgets_only_the_old_local_attachment() {
+        let mut g = VehiclePassengersState::default();
+        let mut t = Tables::default();
+        let pos = [0.; 3];
+        let rot = Quat::IDENTITY.to_array();
+        let pose = |peer| SeatWireMsg::Attachment {
+            space: 3, actor: 55, peer: Some(peer), pos, rot, sit: true, active: true,
+        }.encode();
+        for id in [1, 2] {
+            t.actions_in.push((0, 0, game::VEHICLE_SEATS, pose(id)));
+        }
+        g.remote_attachments.entry(PLAYER_REF).or_default();
+        g.remote_attachments.entry(55).or_default();
+        g.held_attachment = Some((pos, rot));
+        let mut seat = PlayerSeat { attached: true, seated: true, hold: Some(pos), ..default() };
+        g.summoned(1, Some(&mut t), &mut seat);
+        assert!(seat.hold.is_none() && !seat.attached && !seat.seated);
+        assert!(g.held_attachment.is_none() && !g.remote_attachments.contains_key(&PLAYER_REF));
+        assert!(g.remote_attachments.contains_key(&55));
+        assert_eq!(t.take_actions(game::VEHICLE_SEATS), vec![(0, 0, pose(2))]);
     }
 
     #[test]

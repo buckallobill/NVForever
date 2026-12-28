@@ -438,11 +438,27 @@ impl Phase2dBridge {
     pub fn door_wait(&self, actor: u32) -> Option<[f32; 3]> {
         self.lock().doors.waiting(actor, None)
     }
+    /// A summon puts a guest (its `actors`) down at `feet`: what a mod attached it to ends
+    /// there, with no getting off beside it. Not a vehicle's seat, which the guest itself
+    /// leaves, nor while a door trip takes it along.
+    pub fn summon_rider(&self, actors: [u32; 2], feet: [f32; 3]) {
+        let mut st = self.lock();
+        if actors.iter().any(|&actor| st.doors.rider_frozen(actor)) {
+            return;
+        }
+        for a in st.attachments.live.values_mut() {
+            if actors.contains(&a.actor) && !matches!(a.spec.anchor, ActorAnchor::Vehicle(..)) {
+                a.travel(feet);
+            }
+        }
+    }
+
     pub fn attachment_poses(&self) -> Vec<AttachmentPose> {
         let st = self.lock();
         st.attachments
             .live
             .values()
+            .filter(|a| !a.travelled())
             .filter_map(|a| {
                 if let ActorAnchor::Vehicle(id, _) = a.spec.anchor {
                     let v = st.vehicles.get(&id)?;

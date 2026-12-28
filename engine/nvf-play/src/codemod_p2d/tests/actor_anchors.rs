@@ -408,6 +408,17 @@ fn camera_lag_never_moves_the_body() {
     assert_eq!(world.resource::<Player>().feet, [110., 0., 20.]);
 }
 
+#[test]
+fn summoned_rig_rider_stops_publishing_before_the_next_follow() {
+    let (mut world, b, own) = setup();
+    sample(&mut world, &b, &own, [0.; 3], Quat::IDENTITY);
+    b.summon_rider([70, 71], [200., 0., 0.]);
+    assert_eq!(b.attachment_poses().len(), 1);
+    b.summon_rider([70, PLAYER_REF], [200., 0., 0.]);
+    assert!(b.attachment_poses().is_empty());
+    assert!(!b.is_actor_seated(PLAYER_REF));
+}
+
 /// Fast travel, MoveTo and coc: the player stays where the travel put them, also when the
 /// furniture code took the seat's mark first and the mount is unloaded with its cells.
 #[test]

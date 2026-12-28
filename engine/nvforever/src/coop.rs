@@ -3723,6 +3723,8 @@ fn leash(
     main_menu: Option<Res<nvf_play::main_menu::MainMenu>>,
     mut travel: MessageWriter<TravelRequest>,
     solo: Option<Res<nvf_play::save::SoloBase>>,
+    passengers: Option<ResMut<crate::vehicle_passengers::VehiclePassengersState>>,
+    tables: Option<ResMut<nvf_play::coop_tables::Tables>>,
 ) {
     // A downed guest stays down where it fell (it respawns by the host, `downed`). Not
     // moved before its own game is kept (module notes).
@@ -3752,6 +3754,9 @@ fn leash(
     if loc.as_deref().map(place_of) == Some(there) {
         if let (Some(player), Some(phys)) = (player.as_deref_mut(), phys.as_deref_mut().filter(|p| p.player.is_some() && p.ready_at(feet))) {
             if let Some(mut seat) = seat {
+                if let Some(mut p) = passengers {
+                    p.summoned(slot, tables.map(|t| t.into_inner()), &mut seat);
+                }
                 nvf_play::phys::release_travel_seat(&mut seat, mounts.as_deref(), &to);
             }
             phys.place_player(feet, 60.0, 200.0);
