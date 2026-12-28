@@ -11,6 +11,7 @@ use bevy::prelude::*;
 
 use crate::codemod_ride::CameraBlock;
 use crate::control::{PlayerControl, Pov};
+use crate::photo_mode::PhotoMode;
 use crate::player::Player;
 use crate::{space, PlayerCamera};
 
@@ -315,6 +316,8 @@ pub struct ViewEase {
     /// view last frame.
     view_key: f32,
     seen_pov: Option<Pov>,
+    /// Photo mode had the camera last frame.
+    photo: bool,
 }
 
 impl ViewEase {
@@ -420,6 +423,15 @@ impl ViewEase {
         if changed && self.armed <= 0.0 {
             self.ask(self.view_key, false);
         }
+    }
+
+    /// Photo mode has the camera, or gave it back this frame. It changes the player's view and holds the clock
+    /// under it: a move begun for that would stand on its first picture for as long as photo mode is open.
+    fn stand_aside(&mut self, pov: Option<Pov>) {
+        self.cut();
+        self.aim = false;
+        self.seen_pov = pov.or(self.seen_pov);
+        (self.asked, self.drawn) = (None, None);
     }
 
     /// How this frame's move changed the camera, for what was posed against it before:
@@ -545,10 +557,14 @@ fn lead(
     mut ease: ResMut<ViewEase>,
     player: Option<ResMut<Player>>,
     control: Option<ResMut<PlayerControl>>,
+    photo: Option<Res<PhotoMode>>,
 ) {
     let (Some(mut player), Some(mut control)) = (player, control) else {
         return;
     };
+    if ease.photo || photo.is_some_and(|p| p.on) {
+        ease.stand_aside(Some(control.pov));
+    }
     // The view key's change, before the body is posed: seen only once the camera was placed, the body was
     // already drawn by the new view while the picture was still the old one.
     ease.saw(control.pov);
@@ -587,10 +603,16 @@ fn ease_view(
     (vats, paused): (Option<Res<crate::vats_mode::VatsMode>>, Option<Res<crate::pause::Paused>>),
     control: Option<Res<PlayerControl>>,
     player: Option<Res<Player>>,
+    photo: Option<Res<PhotoMode>>,
     mut ease: ResMut<ViewEase>,
     mut cameras: Query<&mut Transform, With<PlayerCamera>>,
 ) {
     ease.shift = None;
+    let open = photo.is_some_and(|p| p.on);
+    if std::mem::replace(&mut ease.photo, open) || open {
+        ease.stand_aside(control.map(|c| c.pov));
+        return;
+    }
     if let Some(control) = control {
         ease.saw(control.pov);
     }
@@ -657,6 +679,53 @@ impl Plugin for ViewEasePlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn photo_mode_moves_its_camera_freely_where_the_view_key_eases() {
+        let mut app = App::new();
+        app.add_plugins(ViewEasePlugin)
+            .init_resource::<Time>()
+            .insert_resource(PlayerControl {
+                pov: Pov::First,
+                ..default()
+            });
+        app.world_mut().resource_mut::<ViewEase>().keep(0.35);
+        let seat = Transform::from_xyz(0.0, 100.0, 0.0);
+        let camera = app.world_mut().spawn((PlayerCamera, seat)).id();
+        let frame = |app: &mut App, ms: u64, put: Transform| {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_millis(ms));
+            *app.world_mut().get_mut::<Transform>(camera).unwrap() = put;
+            app.update();
+            *app.world().get::<Transform>(camera).unwrap()
+        };
+        for _ in 0..3 {
+            assert_eq!(frame(&mut app, 16, seat), seat);
+        }
+        // Photo mode opens: third person, the clock held, and its camera flies and turns.
+        app.insert_resource(crate::photo_mode::open_for_test(false));
+        app.world_mut().resource_mut::<PlayerControl>().pov = Pov::Third;
+        for i in 1..=20 {
+            let i = i as f32;
+            let put = Transform::from_xyz(0.0, 150.0, 40.0 * i)
+                .with_rotation(Quat::from_rotation_y(0.2 * i));
+            assert_eq!(frame(&mut app, 0, put), put, "frame {i}");
+        }
+        // Closed: straight back in the seat, and the view key eases again after.
+        app.world_mut().remove_resource::<PhotoMode>();
+        app.world_mut().resource_mut::<PlayerControl>().pov = Pov::First;
+        for _ in 0..3 {
+            assert_eq!(frame(&mut app, 16, seat), seat);
+        }
+        app.world_mut().resource_mut::<PlayerControl>().pov = Pov::Third;
+        let behind = Transform::from_xyz(0.0, 150.0, 300.0);
+        assert_ne!(
+            frame(&mut app, 16, behind),
+            behind,
+            "the view key's own change is a move"
+        );
+    }
 
     const UNEVEN: [f32; 3] = [0.007, 0.016, 0.033];
 
