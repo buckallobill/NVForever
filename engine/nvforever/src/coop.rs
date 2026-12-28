@@ -3671,6 +3671,8 @@ fn leash(
     time: Res<Time>,
     mut coop: ResMut<Coop>,
     (mut player, mut phys): (Option<ResMut<Player>>, Option<ResMut<nvf_play::phys::PhysState>>),
+    seat: Option<ResMut<nvf_play::furniture::PlayerSeat>>,
+    mounts: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
     loc: Option<Res<Location>>,
     loading: Option<Res<Loading>>,
     main_menu: Option<Res<nvf_play::main_menu::MainMenu>>,
@@ -3700,8 +3702,13 @@ fn leash(
     coop.last_leash = Some(now);
     // Already in the host's place: put there at once, with no loading screen (the Dead Money summon within the bunker showed a loading screen for a step).
     let there = if interior != 0 { Place::Interior(interior) } else { Place::Exterior(w) };
+    let (world, interior) = if interior != 0 { (None, Some(interior)) } else { (Some(w), None) };
+    let to = Travel { world, interior, feet, heading_deg: yaw.to_degrees(), pitch_deg: None };
     if loc.as_deref().map(place_of) == Some(there) {
         if let (Some(player), Some(phys)) = (player.as_deref_mut(), phys.as_deref_mut().filter(|p| p.player.is_some() && p.ready_at(feet))) {
+            if let Some(mut seat) = seat {
+                nvf_play::phys::release_travel_seat(&mut seat, mounts.as_deref(), &to);
+            }
             phys.place_player(feet, 60.0, 200.0);
             let at = phys.player.as_ref().map_or(feet, |c| c.feet);
             player.feet = at;
@@ -3711,9 +3718,8 @@ fn leash(
             return;
         }
     }
-    let (world, interior) = if interior != 0 { (None, Some(interior)) } else { (Some(w), None) };
     info!("co-op: summoned: to the host at {:?} {:?} {feet:?} (guest place {slot})", world, interior);
-    travel.write(TravelRequest(Travel { world, interior, feet, heading_deg: yaw.to_degrees(), pitch_deg: None }));
+    travel.write(TravelRequest(to));
 }
 
 /// Draw each other player where the link last put it, in this game's space only.

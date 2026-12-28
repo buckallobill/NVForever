@@ -3640,6 +3640,24 @@ pub(crate) fn follow_mods(
     }
 }
 
+/// A placement in already loaded space must notify the same seat owners as a
+/// full travel. The bridge also records guest departures with no local mirror.
+pub fn release_travel_seat(
+    seat: &mut crate::furniture::PlayerSeat,
+    mounts: Option<&crate::codemod_p2d::Phase2dBridge>,
+    t: &Travel,
+) {
+    if mounts.is_some_and(|m| m.player_travels(t)) {
+        info!("travel: the player leaves the mod seat they were in");
+        (seat.seated, seat.leave) = (false, false);
+    }
+    // Furniture holding the player lets go: the body is not on it any more (#5325).
+    if seat.hold.is_some() || seat.on.is_some() {
+        info!("travel: the player was held by furniture ({:08X}); it lets go", seat.on.unwrap_or(0));
+        seat.travelled();
+    }
+}
+
 /// Door travel: drop every cell, switch worldspace if the destination lies in another,
 /// load the destination's own cell now and put the player there by the arrival rule (the
 /// rest streams in over the next frames).
@@ -3657,16 +3675,7 @@ fn travel(
     mounts: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
 ) {
     let Some(t) = msgs.read().last().copied() else { return };
-    // So does a mod's mount or car the player does not travel with.
-    if mounts.is_some_and(|m| m.player_travels(&t)) {
-        info!("travel: the player leaves the mod seat they were in");
-        (seat.seated, seat.leave) = (false, false);
-    }
-    // Furniture holding the player lets go: the body is not on it any more (#5325).
-    if seat.hold.is_some() || seat.on.is_some() {
-        info!("travel: the player was held by furniture ({:08X}); it lets go", seat.on.unwrap_or(0));
-        seat.travelled();
-    }
+    release_travel_seat(&mut seat, mounts.as_deref(), &t);
     let to = t.destination(*location);
     let space = match to.interior {
         Some(id) => Space::Interior(id),

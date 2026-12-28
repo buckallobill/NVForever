@@ -3324,10 +3324,9 @@ fn near_move(from: [f32; 3], to: [f32; 3]) -> NearMove {
 /// travel puts them (`phys::travel`) without the reload: furniture holding them lets go
 /// (kept, the next step put them back on it, #9791), and the interior safety net counts the
 /// move as an arrival (`PhysState::moved_within`). Returns where their feet rest.
-fn move_within(phys: &mut PhysState, player: Option<&mut crate::player::Player>, seat: Option<&mut crate::furniture::PlayerSeat>, t: &Travel) -> [f32; 3] {
-    if let Some(seat) = seat.filter(|s| s.hold.is_some() || s.on.is_some()) {
-        info!("script: the player was held by furniture ({:08X}); it lets go", seat.on.unwrap_or(0));
-        seat.travelled();
+fn move_within(phys: &mut PhysState, player: Option<&mut crate::player::Player>, seat: Option<&mut crate::furniture::PlayerSeat>, mounts: Option<&crate::codemod_p2d::Phase2dBridge>, t: &Travel) -> [f32; 3] {
+    if let Some(seat) = seat {
+        crate::phys::release_travel_seat(seat, mounts, t);
     }
     phys.arrive_player(t.feet);
     let at = phys.player.as_ref().map_or(t.feet, |c| c.feet);
@@ -3441,17 +3440,29 @@ mod script_move_tests {
         let (mut phys, mut player) = (PhysState::default(), player());
         let mut seat = PlayerSeat { hold: Some(FEET), on: Some(0x0010_4C13), seated: true, ..Default::default() };
         let t = to(Some(CELL), None, [-1648.0, 2640.0, 3808.0]);
-        let at = move_within(&mut phys, Some(&mut player), Some(&mut seat), &t);
+        let at = move_within(&mut phys, Some(&mut player), Some(&mut seat), None, &t);
         assert_eq!((seat.hold, seat.moved_away), (None, true));
         assert_eq!((at, player.feet, player.placed), (t.feet, t.feet, Some(t.feet)));
         assert_eq!((player.heading, player.pitch), (90f32.to_radians(), 0.0));
+    }
+
+    #[test]
+    fn loaded_move_reports_a_guest_departure_even_before_seat_mirroring() {
+        let bridge = crate::codemod_p2d::Phase2dBridge::new();
+        bridge.set_coop_guest_mode(true);
+        let mut seat = PlayerSeat { hold: Some(FEET), seated: true, ..Default::default() };
+        let t = to(Some(CELL), None, [-1648.0, 2640.0, 3808.0]);
+        move_within(&mut PhysState::default(), None, Some(&mut seat), Some(&bridge), &t);
+        assert!(seat.hold.is_none() && seat.moved_away);
+        assert_eq!(bridge.take_guest_travel(), Some(t.feet));
+        assert_eq!(bridge.take_guest_travel(), None);
     }
 
     /// Nobody seated: the holder is told nothing.
     #[test]
     fn a_move_within_the_interior_leaves_an_empty_seat_alone() {
         let (mut phys, mut seat) = (PhysState::default(), PlayerSeat::default());
-        move_within(&mut phys, None, Some(&mut seat), &to(Some(CELL), None, [-1648.0, 2640.0, 3808.0]));
+        move_within(&mut phys, None, Some(&mut seat), None, &to(Some(CELL), None, [-1648.0, 2640.0, 3808.0]));
         assert_eq!(seat, PlayerSeat::default());
     }
 
@@ -3461,7 +3472,7 @@ mod script_move_tests {
     fn a_move_within_the_interior_is_told_to_the_net() {
         let mut phys = PhysState::default();
         let t = to(Some(CELL), None, [-1648.0, 2640.0, 3808.0]);
-        move_within(&mut phys, None, None, &t);
+        move_within(&mut phys, None, None, None, &t);
         assert!(phys.moved_within);
         assert_eq!(phys.placed_at, Some(t.feet));
     }
@@ -4203,7 +4214,7 @@ pub(crate) fn run_scripts(
                     let at = phys.player.as_ref().map_or(t.feet, |c| c.feet);
                     info!("script: the player is moved a step to {:?} (asked {:?}); no travel", at, t.feet);
                 } else if near == NearMove::Within {
-                    let at = move_within(&mut phys, player.as_deref_mut(), seat.as_deref_mut(), &t);
+                    let at = move_within(&mut phys, player.as_deref_mut(), seat.as_deref_mut(), mounts.as_deref(), &t);
                     info!("script: the player is moved within interior {:?} to {:?} (asked {:?}) heading {:.1}; no travel", t.interior, at, t.feet, t.heading_deg);
                 } else {
                     // `+ 0.0` prints a level -0.0 as 0.0.

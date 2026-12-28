@@ -265,6 +265,8 @@ pub(super) fn share_scene(
     mut travel: MessageWriter<TravelRequest>,
     solo: Option<Res<nvf_play::save::SoloBase>>,
     mut phys: Option<ResMut<nvf_play::phys::PhysState>>,
+    seat: Option<ResMut<nvf_play::furniture::PlayerSeat>>,
+    mounts: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
 ) {
     let now = time.elapsed_secs();
     let coop = &mut *coop;
@@ -383,10 +385,18 @@ pub(super) fn share_scene(
     // meanwhile ([`hide_players_in_scene`]).
     if scene_holds_view(held) && place_of(&loc) == host.place && dx * dx + dy * dy > ON_SPOT * ON_SPOT {
         coop.last_leash = Some(now);
+        let (world, interior) = match host.place {
+            Place::Interior(c) => (None, Some(c)),
+            Place::Exterior(w) => (Some(w), None),
+        };
+        let to = Travel { world, interior, feet: host.feet, heading_deg: host.yaw.to_degrees(), pitch_deg: None };
         // Already in the host's place: put there at once, with no loading screen (a
         // second loading screen for a step of a few hundred units in the same cell
         // otherwise).
         if let Some(phys) = phys.as_deref_mut().filter(|p| p.player.is_some() && p.ready_at(host.feet)) {
+            if let Some(mut seat) = seat {
+                nvf_play::phys::release_travel_seat(&mut seat, mounts.as_deref(), &to);
+            }
             phys.place_player(host.feet, 60.0, 200.0);
             let feet = phys.player.as_ref().map_or(host.feet, |c| c.feet);
             player.feet = feet;
@@ -395,12 +405,8 @@ pub(super) fn share_scene(
             info!("co-op: scene: on the host's spot at {:?} {feet:?}: the scene holds the view (put there, same place)", host.place);
             return;
         }
-        let (world, interior) = match host.place {
-            Place::Interior(c) => (None, Some(c)),
-            Place::Exterior(w) => (Some(w), None),
-        };
         info!("co-op: scene: on the host's spot at {:?} {:?}: the scene holds the view", host.place, host.feet);
-        travel.write(TravelRequest(Travel { world, interior, feet: host.feet, heading_deg: host.yaw.to_degrees(), pitch_deg: None }));
+        travel.write(TravelRequest(to));
         return;
     }
     if coop.last_leash.is_some_and(|t| now - t < super::LEASH_EVERY) {
@@ -623,6 +629,7 @@ pub(super) fn slide_spot(
     loading: Option<Res<Loading>>,
     mut player: Option<ResMut<Player>>,
     mut phys: Option<ResMut<nvf_play::phys::PhysState>>,
+    (seat, mounts): (Option<ResMut<nvf_play::furniture::PlayerSeat>>, Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>),
 ) {
     let room = loc.as_deref().and_then(|l| l.interior).filter(|_| coop.is_guest() && in_slideshow(loc.as_deref(), sim.as_deref()));
     let marker = room.and_then(|cell| {
@@ -645,6 +652,10 @@ pub(super) fn slide_spot(
         // The room is streamed in by now; until it is, try again next frame.
         let Some(phys) = phys.as_deref_mut().filter(|p| p.player.is_some() && p.ready_at(pos)) else { return };
         let was = player.feet;
+        if let Some(mut seat) = seat {
+            let to = Travel { world: None, interior: room, feet: pos, heading_deg: rot[2].to_degrees(), pitch_deg: None };
+            nvf_play::phys::release_travel_seat(&mut seat, mounts.as_deref(), &to);
+        }
         phys.place_player(pos, 60.0, 200.0);
         let at = phys.player.as_ref().map_or(pos, |c| c.feet);
         player.feet = at;
