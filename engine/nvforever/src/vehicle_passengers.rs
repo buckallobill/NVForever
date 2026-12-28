@@ -92,6 +92,9 @@ const WALK_ROUND_CLEAR: f32 = 90.0;
 /// [design] How near the place a drawn way in starts from: its feet stay where they stood while the
 /// hands and head go to the vehicle, so from a step farther away the body is pulled flat.
 const STEP_IN_REACH: f32 = 40.0;
+/// [design] A door a mod's way in never opens this far has something solid in front of it: no body
+/// goes through.
+const DOOR_HALF_OPEN: f32 = 0.5;
 /// [design] A body this near a seat, across the ground, is on it and not beside the vehicle.
 const ON_SEAT: f32 = 35.0;
 /// The farthest behind (seconds) a guest draws one of the host's NPCs.
@@ -557,6 +560,17 @@ impl LiveVehicleInfo {
     /// A mod gave `seat` a way in, which is drawn for whoever takes it.
     fn shows_way_in(&self, seat: usize) -> bool {
         self.motions.contains_key(&(seat as u8, true))
+    }
+
+    /// How far a mod's way into `seat` opens its door at most. `None`: it moves none.
+    fn door_opens(&self, seat: usize) -> Option<f32> {
+        self.motions.get(&(seat as u8, true))?.keys.iter()
+            .filter(|k| k.part == SeatPart::Door).map(|k| k.pos[0]).reduce(f32::max)
+    }
+
+    /// The way into `seat` is shut for now: its mod holds the door at 0 all the way in.
+    fn door_held_shut(&self, seat: usize) -> bool {
+        self.door_opens(seat).is_some_and(|open| open <= 0.0)
     }
 
     /// Where somebody at `pos` goes to get into `seat`: where a mod's way in has the hips first, if
@@ -3225,11 +3239,13 @@ fn row_entry(v: &LiveVehicleInfo) -> bool {
         && v.motions.keys().any(|&(seat, entering)| seat >= 2 && entering)
 }
 
-// Whether nothing fixed stands where somebody gets into seat `i`.
+// Whether the door of seat `i` opens and nothing fixed stands where somebody gets in. One its mod
+// holds shut for now is waited for beside it.
 fn entry_clear(v: &LiveVehicleInfo, i: usize, phys: Option<&mut PhysState>) -> bool {
     if i >= v.seats.len() { return false }
     // Without a drawn way in there is no doorway: the seat is taken from close by.
     if !v.shows_way_in(i) { return true }
+    if !v.door_held_shut(i) && v.door_opens(i).is_some_and(|open| open < DOOR_HALF_OPEN) { return false }
     let Some(phys) = phys else { return true };
     let at = Vec3::from_array(v.seats[i].exit_offset);
     let (axis, half) = if at.x.abs() < v.half_extents.x && at.y.abs() >= v.half_extents.y {
@@ -3652,7 +3668,9 @@ fn drive_companions(
                     target == door && to_door.truncate().length() <= reach
                 } else if by_the_door { to_door.truncate().length() <= STEP_IN_REACH }
                     else { dist_to_door <= BOARD_REACH_U || dist_to_seat <= BOARD_REACH_U };
-                if there {
+                // Beside a door its mod holds shut for now they stand and wait.
+                let waits = there && by_the_door && v.door_held_shut(sidx);
+                if there && !waits {
                     // Mount in vehicle physics/state now so collision turns off and seat is locked.
                     let mounted = match v.kind {
                         LiveVehicleRef::Car(tok) => world_p
@@ -3696,14 +3714,11 @@ fn drive_companions(
                     } else {
                         APPROACH_WALK_SPEED
                     };
-                    let (next_pos, next_heading, moving) = step_toward_target(
-                        *pos,
-                        target,
-                        speed,
-                        20.0,
-                        dt,
-                        world_p.phys.as_deref_mut(),
-                    );
+                    let (next_pos, next_heading, moving) = if waits {
+                        (*pos, *heading, false)
+                    } else {
+                        step_toward_target(*pos, target, speed, 20.0, dt, world_p.phys.as_deref_mut())
+                    };
                     *pos = next_pos;
                     *heading = next_heading;
                     if let Some(res) = actor_p.residents.as_deref_mut() {
@@ -4934,6 +4949,35 @@ mod tests {
         car.motions = std::sync::Arc::new(BTreeMap::from([((2, true), std::sync::Arc::new(way))]));
         assert!(row_entry(&car));
         assert_eq!(held(&car), [2, 3]);
+    }
+
+    /// A way in whose door hits something solid is not taken. One its mod holds shut is waited for.
+    #[test]
+    fn a_door_that_hardly_opens_is_no_way_in_and_one_held_shut_is_waited_for() {
+        use nvf_play::codemod_p2a::fnv_codemod::phase2d::{SeatKey, SeatMotion};
+        let mut car = passenger_vehicle(LiveVehicleRef::Car(HandleToken::new(1).unwrap()));
+        assert!(entry_clear(&car, 1, None) && !car.door_held_shut(1));
+        let way = |door: &[f32]| Arc::new(SeatMotion {
+            duration: 2.0,
+            keys: door.iter().enumerate().map(|(i, &open)| SeatKey {
+                part: SeatPart::Door, time: 0.3 * i as f32, anchor: SeatAnchor::Vehicle,
+                pos: [open, 0.0, 0.0], lift: 0.0,
+            }).collect(),
+        });
+        // (the door's keys, a way in, held shut)
+        let cases: [(&[f32], bool, bool); 6] = [
+            (&[], true, false),
+            (&[0.0], true, true),
+            (&[0.0, 0.041, 0.0], false, false),
+            (&[0.0, 0.49], false, false),
+            (&[0.0, 0.5], true, false),
+            (&[0.0, 0.98, 0.0], true, false),
+        ];
+        for (door, clear, shut) in cases {
+            // The way out opens wide: only the way in counts.
+            car.motions = Arc::new(BTreeMap::from([((1, true), way(door)), ((1, false), way(&[1.0]))]));
+            assert_eq!((entry_clear(&car, 1, None), car.door_held_shut(1)), (clear, shut), "{door:?}");
+        }
     }
 
     #[test]

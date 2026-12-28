@@ -188,6 +188,10 @@ a `time`, an `anchor` and `x, y, z` in game units, right, forward and up along t
 - Arms and legs keep their length: a hand or foot that cannot reach a key stops short of it, so
   bring the hips along. The back bends to bring the head to its keys.
 - Keys for one part must go forward in time.
+- Companions and followers get in by themselves. They take no seat of a vehicle with a way into a back
+  seat whose getting in opens the `door` less than half (say because a wall stops it), and look for
+  another. A way in whose `door` keys all say 0 is shut for now, such as a ramp that is still up: they
+  walk to it and wait there until the mod sets the way in again without them.
 - The door shuts by itself at the end. A `door` key at the very end of getting in leaves it that far
   open for as long as the seat is taken, like a hatch the driver looks out of.
 
