@@ -162,6 +162,11 @@ impl Repl {
         self.last_digest = f32::MIN;
     }
 
+    /// In the loose queue, so a full stream only delays it.
+    pub(super) fn ask_pickup(&mut self, link: &Link, reference: u32) {
+        send_loose(link, &mut self.loose_out, None, &Loose::Took { reference });
+    }
+
     fn refresh_actor_area(&mut self, id: u8, place: Place, feet: [f32; 3]) {
         if area_changed(self.actor_area.insert(id, (place, feet)), place, feet) {
             self.poses.remove(&id);

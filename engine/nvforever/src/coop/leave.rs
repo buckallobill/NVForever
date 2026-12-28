@@ -183,7 +183,7 @@ pub(super) fn guest_exit_hold(
 /// Catch the pause menu and quickload in the frame they ask, before either the
 /// save queue or the handoff can act on that frame's requests.
 pub(super) fn add_guest_leaves(app: &mut App) {
-    app.add_systems(Update, guest_leaves.after(replication::replicate).after(nvf_play::PlaySet::Ui)
+    app.add_systems(Update, guest_leaves.after(replication::replicate).after(loot::tick).after(nvf_play::PlaySet::Ui)
         .before(nvf_play::save::SaveSnapshotSystems).before(crate::handoff::leave).run_if(coop_runs));
 }
 
