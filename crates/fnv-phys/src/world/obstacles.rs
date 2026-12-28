@@ -13,7 +13,7 @@ pub(super) struct BodyBounds {
     footprint: Footprint,
     enabled: bool,
     /// No character steps up onto it ([`PhysWorld::set_ref_no_step`]).
-    no_step: bool,
+    pub(super) no_step: bool,
 }
 
 impl BodyBounds {

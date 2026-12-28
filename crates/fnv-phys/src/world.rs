@@ -19,6 +19,7 @@ use rapier3d::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+mod handover;
 mod obstacles;
 
 /// World parameters. The defaults are engineering choices or [hypothesis] values to be
@@ -2270,6 +2271,15 @@ impl PhysWorld {
             }
         }
         out
+    }
+    /// Live solver payload only. Excludes spare capacity, shape buffers and caches.
+    pub fn collision_payload(&self) -> (usize, usize) {
+        let bodies = self.w.bodies.len();
+        let bytes = std::mem::size_of_val(self)
+            + bodies * std::mem::size_of::<RigidBody>()
+            + self.w.colliders.len() * std::mem::size_of::<Collider>()
+            + self.w.impulse_joints.len() * std::mem::size_of::<ImpulseJoint>();
+        (bodies, bytes)
     }
 
     pub fn stats(&self) -> Stats {

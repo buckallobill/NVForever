@@ -459,6 +459,7 @@ pub(crate) struct VehicleBody {
     pub(crate) before_solve: Vector,
     /// The gravity scale to give back once the ground under it is loaded again.
     ground_hold: Option<f32>,
+    stream_hold: bool,
     /// Reference colliders that belong to this vehicle (its VATS box): its own wheel and
     /// height rays pass through them ([`PhysWorld::set_vehicle_own_refs`]).
     pub own_refs: BTreeSet<u32>,
@@ -849,6 +850,7 @@ impl PhysWorld {
                 proxy: false,
                 before_solve: Vector::ZERO,
                 ground_hold: None,
+                stream_hold: false,
                 own_refs: BTreeSet::new(),
                 shot_boxes: Vec::new(),
             },
@@ -940,6 +942,11 @@ impl PhysWorld {
     /// Remove a vehicle rigid body and collider from the physics world.
     pub fn remove_vehicle(&mut self, vehicle_id: u32) -> bool {
         self.break_joints_for_vehicle(vehicle_id);
+        // A reused ID must not inherit undrained contacts or route completion.
+        self.vehicle_impacts.retain(|e| e.vehicle_id != vehicle_id
+            && !e.chassis_contact.is_some_and(|(other, _, _)| other == vehicle_id));
+        self.vehicle_actor_hits.retain(|e| e.vehicle_id != vehicle_id);
+        self.vehicle_ai_arrivals.retain(|e| e.vehicle_id != vehicle_id);
         let Some(v) = self.vehicles.remove(&vehicle_id) else {
             return false;
         };
@@ -1246,6 +1253,7 @@ impl PhysWorld {
 
     /// Remove a vehicle joint cleanly (including any underlying Rapier impulse joint).
     pub fn remove_vehicle_joint(&mut self, joint_id: u64) -> bool {
+        self.vehicle_joints_broken.retain(|e| e.joint_id != joint_id);
         let Some(j) = self.vehicle_joints.remove(&joint_id) else {
             return false;
         };
@@ -1599,6 +1607,21 @@ impl PhysWorld {
         self.landless_cells = None;
     }
 
+    /// Additional streaming fence for an offscreen solver. Include the swept
+    /// footprint through the next substep, even with the chassis turned sideways.
+    pub fn fence_vehicle_stream(&mut self, mut ready: impl FnMut([f32; 3], f32) -> bool) {
+        let k = self.k;
+        for v in self.vehicles.values_mut().filter(|v| !v.proxy) {
+            let Some(b) = self.w.bodies.get(v.body) else { continue };
+            let from = b.translation() / k;
+            let half = b.linvel() / k * (self.params.dt * 0.5);
+            let mid = from + half;
+            let [x, y, z] = v.spec.half_extents;
+            let radius = x.hypot(y).hypot(z) + half.x.hypot(half.y);
+            v.stream_hold = !ready([mid.x, mid.y, mid.z], radius);
+        }
+    }
+
     /// Wait for collision under the body, including during a cold exterior load.
     fn hold_over_unloaded_ground(&mut self, vehicle_id: u32) -> bool {
         let k = self.k;
@@ -1606,7 +1629,7 @@ impl PhysWorld {
         let Some(body) = self.w.bodies.get_mut(v.body) else { return false };
         let p = body.translation();
         let grid = fnv_world::cell_of(p.x / k, p.y / k);
-        if self.landless_cells.as_ref().is_some_and(|cells| !cells.contains(&grid))
+        if v.stream_hold || self.landless_cells.as_ref().is_some_and(|cells| !cells.contains(&grid))
             && !self.terrain.contains_key(&grid)
         {
             // These inputs belong to this substep. Never replay a backlog on release.
@@ -3011,6 +3034,56 @@ mod tests {
             BoundsMeaning::HalfExtents,
         )
         .expect("static box")
+    }
+
+    #[test]
+    fn away_swept_hold_discards_force_and_torque_and_restores_gravity() {
+        let mut w = flat_ground_world();
+        let id = VEHICLE_PHYS_ID_BASE + 44;
+        w.add_vehicle(id, highwayman_spec([0., 0., 200.])).unwrap();
+        w.apply_vehicle_hit_response(id, [10., 0., 0.], [0.; 3]);
+        w.apply_vehicle_force(id, [10000.; 3], [1.; 3]).unwrap();
+        w.apply_vehicle_torque(id, [200.; 3]).unwrap();
+        w.fence_vehicle_stream(|mid, radius| {
+            assert!(mid[0] > 0. && radius > mid[0]);
+            false
+        });
+        w.step();
+        let v = &w.vehicles[&id];
+        assert!(v.ground_hold.is_some());
+        assert!(v.pending_forces.is_empty() && v.pending_torques.is_empty());
+        assert_eq!(w.vehicle_state(id).unwrap().linear_vel, [0.; 3]);
+        w.fence_vehicle_stream(|_, _| true);
+        w.step();
+        assert!(w.vehicles[&id].ground_hold.is_none());
+        assert!(w.vehicle_state(id).unwrap().linear_vel[2] < 0.);
+    }
+
+    #[test]
+    fn away_retirement_purges_only_the_old_solvers_contacts_and_arrivals() {
+        let mut a = flat_ground_world();
+        let mut b = flat_ground_world();
+        let id = VEHICLE_PHYS_ID_BASE + 42;
+        for p in [&mut a, &mut b] {
+            p.add_vehicle(id, highwayman_spec([0., 0., 40.])).unwrap();
+            p.vehicle_impacts.push(VehicleImpact {
+                vehicle_id: id + 1, hit_ref: None, chassis_contact: Some((id, 2., 1.)),
+                solver_velocities: None, impulse: 1., total_impulse: 1., point: [0.; 3], normal: [0.; 3],
+            });
+            p.vehicle_actor_hits.push(VehicleActorHit {
+                vehicle_id: id, actor_id: 17, point: [0.; 3], normal: [0.; 3],
+                vehicle_vel_mps: [0.; 3], vehicle_mass_kg: 900.,
+            });
+            p.vehicle_ai_arrivals.push(VehicleAiArrived { vehicle_id: id, waypoint_index: 0, completed: true });
+        }
+        assert!(a.remove_vehicle(id));
+        a.add_vehicle(id, highwayman_spec([0., 0., 40.])).unwrap();
+        assert!(a.drain_vehicle_impacts().is_empty());
+        assert!(a.drain_vehicle_actor_hits().is_empty());
+        assert!(a.drain_vehicle_ai_arrivals().is_empty());
+        assert_eq!(b.drain_vehicle_impacts().len(), 1);
+        assert_eq!(b.drain_vehicle_actor_hits().len(), 1);
+        assert_eq!(b.drain_vehicle_ai_arrivals().len(), 1);
     }
 
     fn flat_ground_world() -> PhysWorld {
