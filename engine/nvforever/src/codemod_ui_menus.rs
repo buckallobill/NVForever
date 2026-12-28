@@ -206,6 +206,23 @@ impl LivePanel {
             .into_iter()
             .find(|id| self.widgets.get(id).is_some_and(|w| matches!(w.kind, UiWidgetKind::TextInput(_))))
     }
+
+    /// The text field of a HUD-styled window that asks for one line of text: that field, its buttons and at most
+    /// some words. Such a window is drawn as the game's own name box.
+    fn name_field(&self) -> Option<&str> {
+        if !self.spec.modal || !self.spec.panel_key.starts_with(HUD_PANEL_PREFIX) || PanelLayoutKind::from_spec(&self.spec).is_specialized() {
+            return None;
+        }
+        let mut field = None;
+        for (id, w) in &self.widgets {
+            match &w.kind {
+                UiWidgetKind::TextInput(_) if field.is_none() => field = Some(id.as_str()),
+                UiWidgetKind::Button(_) | UiWidgetKind::Label(_) => {}
+                _ => return None,
+            }
+        }
+        field
+    }
 }
 
 fn is_widget_focusable(kind: &UiWidgetKind) -> bool {
@@ -1122,7 +1139,9 @@ fn load_icon_handle(
     let bytes = p2a
         .read_mod_asset(mod_id, asset, &[".png", ".dds"], MAX_MOD_ASSET_BYTES)
         .ok()?;
-    let img = crate::codemod_vfx::decode_mod_texture_bytes(asset, &bytes)?;
+    let mut img = crate::codemod_vfx::decode_mod_texture_bytes(asset, &bytes)?;
+    // A diagram asks what is under the mouse, so the picture stays readable here.
+    img.asset_usage |= bevy::asset::RenderAssetUsages::MAIN_WORLD;
     let handle = images.add(img);
     icon_cache.insert(key, handle.clone());
     Some(handle)
@@ -1148,7 +1167,7 @@ fn ui_text_font_bold(font: &Handle<bevy::text::Font>, px: f32) -> TextFont {
 
 /// Built-in specialized panel layouts selected via `UiPanelSpec::title`
 /// (prefix `"layout:carousel"`, `"layout:carousel_side_l"`, `"layout:carousel_side_r"`,
-/// or `"layout:split_work"`, with an optional `|<display title>` suffix).
+/// `"layout:split_work"` or `"layout:diagram"`), with an optional `|<display title>` suffix).
 /// Keeping the layout directive in `title` preserves the frozen API 0.3 WIT enum ABI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PanelLayoutKind {
@@ -1157,6 +1176,7 @@ enum PanelLayoutKind {
     CarouselSideLeft,
     CarouselSideRight,
     SplitWork,
+    Diagram,
 }
 
 impl PanelLayoutKind {
@@ -1170,12 +1190,13 @@ impl PanelLayoutKind {
             "carousel_side_l" => Self::CarouselSideLeft,
             "carousel_side_r" => Self::CarouselSideRight,
             "split_work" => Self::SplitWork,
+            "diagram" => Self::Diagram,
             _ => Self::Standard,
         }
     }
 
     fn is_specialized(self) -> bool {
-        self != Self::Standard
+        !matches!(self, Self::Standard | Self::Diagram)
     }
 }
 
@@ -2118,6 +2139,339 @@ fn rebuild_split_work_ui(
     panel.dirty = false;
 }
 
+/// The brackets over and under a box drawn as one of the game's own.
+fn spawn_brackets(commands: &mut Commands, panel_root: Entity) {
+    let line = Val::Px(2.0);
+    for top in [true, false] {
+        commands.spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                right: Val::Px(0.0),
+                top: if top { Val::Px(0.0) } else { Val::Auto },
+                bottom: if top { Val::Auto } else { Val::Px(0.0) },
+                height: u(if top { 50.0 } else { 40.0 }),
+                border: UiRect {
+                    left: line,
+                    right: line,
+                    top: if top { line } else { Val::Px(0.0) },
+                    bottom: if top { Val::Px(0.0) } else { line },
+                },
+                ..default()
+            },
+            BorderColor::all(Color::WHITE),
+            Pickable::IGNORE,
+            ChildOf(panel_root),
+        ));
+    }
+}
+
+/// The start of a label's name in a `layout:diagram` panel whose text is a picture; the rest is the button it stands for.
+const DIAGRAM_PICTURE: &str = "pic:";
+/// The start of the name of a label shown only while the button it is named after is the chosen one.
+const DIAGRAM_NOTE: &str = "say:";
+
+/// The picture area of a `layout:diagram` panel: the pictures that stand for a button, the topmost last.
+#[derive(Component)]
+struct DiagramMarker {
+    owner: OwnerScope,
+    token: HandleToken,
+    parts: Vec<(String, Handle<Image>)>,
+}
+
+/// Whether a picture has something at `at` (0 to 1 across and down).
+fn picture_covers(image: &Image, at: Vec2) -> bool {
+    let size = image.size();
+    if !(0.0..1.0).contains(&at.x) || !(0.0..1.0).contains(&at.y) || size.x == 0 || size.y == 0 {
+        return false;
+    }
+    let (x, y) = ((at.x * size.x as f32) as u32, (at.y * size.y as f32) as u32);
+    image.get_color_at(x, y).is_ok_and(|c| c.alpha() > 0.1)
+}
+
+/// Pictures over one another on the left, one for each button that has one, and the buttons in a list on the right
+/// (`layout:diagram`, [design]). The label `pic:<button>` names a mod picture as its text and gives its colour (white is
+/// the HUD's in a HUD-styled panel); one naming no button is the ground under them. `say:<button>` is shown under the list
+/// while that button is chosen. The pictures are all of one size, so each part is drawn in its place.
+#[allow(clippy::too_many_arguments)]
+fn rebuild_diagram_ui(
+    commands: &mut Commands,
+    ui_root: Entity,
+    owner: &OwnerScope,
+    token: HandleToken,
+    panel: &mut LivePanel,
+    focused: Option<&FocusTarget>,
+    icon_cache: &mut BTreeMap<(String, String), Handle<Image>>,
+    p2a: Option<&Phase2aBridge>,
+    images: &mut Assets<Image>,
+    font_handle: &Handle<bevy::text::Font>,
+) {
+    use nvf_play::interface::{amber, font_units, u};
+    const DIM: Color = Color::srgba(0.6, 0.6, 0.6, 1.0);
+    let letters = |units: f32| TextFont { font_size: font_units(units), ..ui_text_font(font_handle, 16.0) };
+    let chosen = focused.filter(|f| f.owner == *owner && f.token == token).map(|f| f.widget_id.as_str());
+    let hud = panel.spec.panel_key.starts_with(HUD_PANEL_PREFIX);
+    let ordered = panel.ordered_widget_ids();
+    let panel_root = commands
+        .spawn((
+            PanelRootMarker,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Percent(panel.spec.x * 100.0),
+                top: Val::Percent(panel.spec.y * 100.0),
+                width: Val::Percent(panel.spec.w * 100.0),
+                height: Val::Percent(panel.spec.h * 100.0),
+                flex_direction: FlexDirection::Column,
+                row_gap: u(8.0),
+                padding: UiRect::all(u(16.0)),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.9)),
+            if panel.visible { Visibility::Inherited } else { Visibility::Hidden },
+            ChildOf(ui_root),
+        ))
+        .id();
+    spawn_brackets(commands, panel_root);
+    let title = panel.spec.title.split_once('|').map_or("", |(_, t)| t).to_owned();
+    commands.spawn((Text::new(title), letters(30.0), TextColor(Color::WHITE), ChildOf(panel_root)));
+    let body = commands
+        .spawn((
+            Node { width: Val::Percent(100.0), flex_grow: 1.0, min_height: Val::Px(0.0), column_gap: u(20.0), ..default() },
+            ChildOf(panel_root),
+        ))
+        .id();
+
+    let mut pictures = Vec::new();
+    for id in &ordered {
+        let Some(part) = id.strip_prefix(DIAGRAM_PICTURE) else { continue };
+        let Some(UiWidgetKind::Label(l)) = panel.widgets.get(id).map(|w| &w.kind) else { continue };
+        let Some(image) = load_icon_handle(icon_cache, p2a, &owner.mod_id, &l.text, images) else { continue };
+        let own = rgba_to_color(l.color).to_srgba();
+        let mut colour = if hud && own.red.min(own.green).min(own.blue) > 0.99 { amber(255.0).with_alpha(own.alpha) } else { own.into() };
+        if chosen == Some(part) {
+            colour = colour.mix(&Color::WHITE, 0.55).with_alpha(1.0);
+        }
+        pictures.push((part.to_owned(), image, colour));
+    }
+    let size = pictures.first().and_then(|(_, image, _)| images.get(image)).map_or(Vec2::ONE, |i| i.size_f32().max(Vec2::ONE));
+    let parts = pictures
+        .iter()
+        .filter(|(part, _, _)| matches!(panel.widgets.get(part).map(|w| &w.kind), Some(UiWidgetKind::Button(_))))
+        .map(|(part, image, _)| (part.clone(), image.clone()))
+        .collect();
+    let drawing = commands
+        .spawn((
+            UiButton,
+            bevy::ui::RelativeCursorPosition::default(),
+            DiagramMarker { owner: owner.clone(), token, parts },
+            Node { height: Val::Percent(100.0), aspect_ratio: Some(size.x / size.y), flex_shrink: 0.0, ..default() },
+            ChildOf(body),
+        ))
+        .id();
+    for (_, image, color) in pictures {
+        commands.spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                top: Val::Px(0.0),
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                ..default()
+            },
+            ImageNode { image, color, ..default() },
+            Pickable::IGNORE,
+            ChildOf(drawing),
+        ));
+    }
+
+    let list = commands
+        .spawn((
+            Node { flex_grow: 1.0, flex_basis: Val::Px(0.0), min_width: Val::Px(0.0), flex_direction: FlexDirection::Column, row_gap: u(2.0), ..default() },
+            ChildOf(body),
+        ))
+        .id();
+    for id in &ordered {
+        let Some(widget) = panel.widgets.get(id) else { continue };
+        match &widget.kind {
+            UiWidgetKind::Button(b) => {
+                let button = commands
+                    .spawn((
+                        UiButton,
+                        WidgetButtonMarker { owner: owner.clone(), token, widget_id: id.clone() },
+                        Node { padding: UiRect::axes(u(10.0), u(4.0)), border: UiRect::all(Val::Px(2.0)), ..default() },
+                        BorderColor::all(if chosen == Some(id.as_str()) { Color::WHITE } else { Color::NONE }),
+                        ChildOf(list),
+                    ))
+                    .id();
+                commands.spawn((Text::new(b.label.clone()), letters(23.0), TextColor(if b.enabled { Color::WHITE } else { DIM }), ChildOf(button)));
+            }
+            UiWidgetKind::Label(l) if !id.starts_with(DIAGRAM_PICTURE) && !id.starts_with(DIAGRAM_NOTE) => {
+                commands.spawn((Text::new(l.text.clone()), letters(20.0), TextColor(DIM), ChildOf(list)));
+            }
+            _ => {}
+        }
+    }
+    let note = chosen.map(|id| label_text(panel, &format!("{DIAGRAM_NOTE}{id}")).to_owned()).unwrap_or_default();
+    commands.spawn((Text::new(note), letters(23.0), TextColor(Color::WHITE), Node { margin: UiRect::top(Val::Auto), ..default() }, ChildOf(list)));
+    let keys = if panel.pad { "A) Select   B) Close" } else { "Click) Select   Esc) Close" };
+    commands.spawn((Text::new(keys), letters(20.0), TextColor(DIM), ChildOf(list)));
+    panel.root_entity = Some(panel_root);
+    panel.dirty = false;
+}
+
+/// In a `layout:diagram` panel the part or row under the mouse is the chosen one, and a click on a part is a click on its
+/// button.
+fn diagram_pointer(
+    mut state: ResMut<CodemodUiMenusState>,
+    bridge: Option<Res<Phase3fBridge>>,
+    images: Res<Assets<Image>>,
+    photo: Option<Res<nvf_play::photo_mode::PhotoMode>>,
+    pictures: Query<(Ref<PointerState>, &bevy::ui::RelativeCursorPosition, &DiagramMarker)>,
+    rows: Query<(&PointerState, &WidgetButtonMarker), Changed<PointerState>>,
+) {
+    let Some(bridge) = bridge else { return };
+    if photo.is_some_and(|p| p.on) {
+        return;
+    }
+    let mut over: Option<(OwnerScope, HandleToken, String, bool)> = None;
+    for (pointer, cursor, marker) in &pictures {
+        // The cursor is measured from the middle of the node.
+        let Some(at) = cursor.normalized.filter(|_| *pointer != PointerState::None) else { continue };
+        let hit = marker.parts.iter().rev().find(|(_, image)| images.get(image).is_some_and(|i| picture_covers(i, at + 0.5)));
+        if let Some((part, _)) = hit {
+            over = Some((marker.owner.clone(), marker.token, part.clone(), *pointer == PointerState::Pressed && pointer.is_changed()));
+        }
+    }
+    for (pointer, marker) in &rows {
+        let diagram = || state.panels.get(&(marker.owner.clone(), marker.token)).is_some_and(|p| PanelLayoutKind::from_spec(&p.spec) == PanelLayoutKind::Diagram);
+        if *pointer != PointerState::None && over.is_none() && diagram() {
+            over = Some((marker.owner.clone(), marker.token, marker.widget_id.clone(), false));
+        }
+    }
+    let Some((owner, token, widget_id, clicked)) = over else { return };
+    let target = FocusTarget { owner, token, widget_id, grid_slot: 0 };
+    let key = (target.owner.clone(), target.token);
+    if !state.panels.get(&key).is_some_and(|p| p.visible) {
+        return;
+    }
+    if clicked {
+        let panel = &state.panels[&key];
+        if let Some(UiWidgetKind::Button(b)) = panel.widgets.get(&target.widget_id).map(|w| &w.kind) {
+            if b.enabled {
+                let (panel_key, label) = (&panel.spec.panel_key, b.label.clone());
+                push_ui_event(&bridge, &target.owner, target.token, panel_key, &target.widget_id, UiMenuEventKind::Clicked, 1, 0.0, label, 0, 0);
+            }
+        }
+    }
+    if state.focused.as_ref() != Some(&target) {
+        state.focused = Some(target);
+        if let Some(panel) = state.panels.get_mut(&key) {
+            panel.dirty = true;
+        }
+    }
+}
+
+/// A window that asks for one line of text ([`LivePanel::name_field`]), drawn as the character's name is asked for
+/// (`nvf_play::chargen::name`): the panel's title as the question, the text under it in the middle of the box, the
+/// buttons at its foot with the first one outermost. The panel's own place and size are not used [design].
+#[allow(clippy::too_many_arguments)]
+fn rebuild_name_box_ui(
+    commands: &mut Commands,
+    ui_root: Entity,
+    owner: &OwnerScope,
+    token: HandleToken,
+    panel: &mut LivePanel,
+    field: &str,
+    focused: Option<&FocusTarget>,
+    font_handle: &Handle<bevy::text::Font>,
+) {
+    use nvf_play::chargen::name::BOX;
+    use nvf_play::interface::{font_units, u};
+    const BRIGHT: Color = Color::WHITE;
+    const DIM: Color = Color::srgba(0.6, 0.6, 0.6, 1.0);
+    let line = Val::Px(2.0);
+    let letters = |units: f32| TextFont { font_size: font_units(units), ..ui_text_font(font_handle, 16.0) };
+    let is_focused = |id: &str| focused.is_some_and(|f| f.owner == *owner && f.token == token && f.widget_id == id);
+    let panel_root = commands
+        .spawn((
+            PanelRootMarker,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                right: Val::Px(0.0),
+                top: Val::Px(0.0),
+                bottom: Val::Px(0.0),
+                margin: UiRect::all(Val::Auto),
+                width: u(BOX.x),
+                max_width: Val::Percent(94.0),
+                height: u(BOX.y + 40.0),
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::SpaceBetween,
+                padding: UiRect::new(u(16.0), u(16.0), u(24.0), u(14.0)),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.9)),
+            if panel.visible { Visibility::Inherited } else { Visibility::Hidden },
+            ChildOf(ui_root),
+        ))
+        .id();
+    spawn_brackets(commands, panel_root);
+    commands.spawn((Text::new(panel.spec.title.clone()), letters(32.0), TextColor(BRIGHT), TextLayout::justify(Justify::Center), ChildOf(panel_root)));
+
+    let editing = is_focused(field);
+    if let Some(UiWidgetKind::TextInput(ti)) = panel.widgets.get(field).map(|w| &w.kind) {
+        let row = commands
+            .spawn((
+                UiButton,
+                TextInputMarker { owner: owner.clone(), token, widget_id: field.to_owned() },
+                Node { width: Val::Percent(100.0), justify_content: JustifyContent::Center, padding: UiRect::vertical(u(6.0)), ..default() },
+                ChildOf(panel_root),
+            ))
+            .id();
+        let (shown, colour) = match (ti.text.is_empty(), editing) {
+            (true, false) => (ti.placeholder.clone(), DIM),
+            (_, true) => (format!("{}_", ti.text), BRIGHT),
+            (false, false) => (ti.text.clone(), BRIGHT),
+        };
+        commands.spawn((Text::new(shown), letters(32.0), TextColor(colour), ChildOf(row)));
+    }
+
+    // What the panel says, and how to type with a controller, at the left of the foot.
+    let ordered = panel.ordered_widget_ids();
+    let said = ordered.iter().map(|id| label_text(panel, id)).filter(|t| !t.trim().is_empty()).collect::<Vec<_>>().join("  ");
+    let hint = match (panel.pad && editing, said.is_empty()) {
+        (false, _) => said,
+        (true, true) => "D-pad) Letters   A) Accept   B) Cancel".to_owned(),
+        (true, false) => format!("{said}\nD-pad) Letters   A) Accept   B) Cancel"),
+    };
+    let foot = commands
+        .spawn((
+            Node { width: Val::Percent(100.0), justify_content: JustifyContent::SpaceBetween, align_items: AlignItems::Center, column_gap: u(12.0), ..default() },
+            ChildOf(panel_root),
+        ))
+        .id();
+    commands.spawn((Text::new(hint), letters(20.0), TextColor(DIM), Node { flex_shrink: 1.0, ..default() }, ChildOf(foot)));
+    let buttons = commands
+        .spawn((Node { flex_direction: FlexDirection::RowReverse, flex_shrink: 0.0, column_gap: u(8.0), ..default() }, ChildOf(foot)))
+        .id();
+    for id in &ordered {
+        let Some(UiWidgetKind::Button(b)) = panel.widgets.get(id).map(|w| &w.kind) else { continue };
+        let button = commands
+            .spawn((
+                UiButton,
+                WidgetButtonMarker { owner: owner.clone(), token, widget_id: id.clone() },
+                Node { padding: UiRect::axes(u(10.0), u(5.0)), border: UiRect::all(line), ..default() },
+                BorderColor::all(if is_focused(id) { BRIGHT } else { Color::NONE }),
+                ChildOf(buttons),
+            ))
+            .id();
+        commands.spawn((Text::new(b.label.clone()), letters(26.0), TextColor(if b.enabled { BRIGHT } else { DIM }), ChildOf(button)));
+    }
+    panel.root_entity = Some(panel_root);
+    panel.dirty = false;
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rebuild_panel_ui(
     commands: &mut Commands,
@@ -2152,7 +2506,15 @@ fn rebuild_panel_ui(
             rebuild_carousel_side_preview_ui(commands, ui_root, owner, token, panel, false);
             return;
         }
+        PanelLayoutKind::Diagram => {
+            rebuild_diagram_ui(commands, ui_root, owner, token, panel, focused, icon_cache, p2a, images, font_handle);
+            return;
+        }
         PanelLayoutKind::Standard => {}
+    }
+    if let Some(field) = panel.name_field().map(str::to_owned) {
+        rebuild_name_box_ui(commands, ui_root, owner, token, panel, &field, focused, font_handle);
+        return;
     }
     let border_col = rgba_to_color(panel.spec.border_color);
     let accent_col = rgba_to_color(panel.spec.accent_color);
@@ -3677,6 +4039,12 @@ fn ui_menus_keyboard_gamepad_system(
                 panel.dirty = true;
                 state.focused = Some(FocusTarget { owner: panel_key.0.clone(), token: panel_key.1, widget_id, grid_slot: 0 });
                 state.pad_rests = false;
+            } else if PanelLayoutKind::from_spec(&panel.spec) == PanelLayoutKind::Diagram {
+                // A diagram opens with its first row chosen.
+                if let Some(widget_id) = panel.focusable_widget_ids().into_iter().next() {
+                    panel.dirty = true;
+                    state.focused = Some(FocusTarget { owner: panel_key.0.clone(), token: panel_key.1, widget_id, grid_slot: 0 });
+                }
             }
             return;
         }
@@ -4420,6 +4788,7 @@ impl Plugin for CodemodUiMenusPlugin {
                 (
                     apply_phase3f_ops_system,
                     ui_menus_mouse_input_system,
+                    diagram_pointer,
                     ui_menus_keyboard_gamepad_system,
                     tick_preview_3d_system,
                     dispatch_ui_menu_events_system,
@@ -5537,8 +5906,48 @@ mod tests {
         assert_eq!(PanelLayoutKind::from_spec(&spec), PanelLayoutKind::CarouselSideRight);
         spec.title = "layout:split_work|WORK".into();
         assert_eq!(PanelLayoutKind::from_spec(&spec), PanelLayoutKind::SplitWork);
+        spec.title = "layout:diagram|Repair".into();
+        assert_eq!(PanelLayoutKind::from_spec(&spec), PanelLayoutKind::Diagram);
+        assert!(!PanelLayoutKind::Diagram.is_specialized(), "its rows are moved through as an ordinary panel's");
         spec.title = "layout:unknown".into();
         assert_eq!(PanelLayoutKind::from_spec(&spec), PanelLayoutKind::Standard);
+    }
+
+    #[test]
+    fn a_part_is_picked_only_where_its_picture_is_drawn() {
+        use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+        let size = Extent3d { width: 2, height: 1, depth_or_array_layers: 1 };
+        let pixels = vec![255, 255, 255, 0, 255, 255, 255, 200];
+        let image = Image::new(size, TextureDimension::D2, pixels, TextureFormat::Rgba8UnormSrgb, Default::default());
+        assert!(!picture_covers(&image, Vec2::new(0.2, 0.5)), "clear");
+        assert!(picture_covers(&image, Vec2::new(0.8, 0.5)));
+        assert!(!picture_covers(&image, Vec2::new(1.0, 0.5)), "past the edge");
+        assert!(!picture_covers(&image, Vec2::new(-0.1, 0.5)));
+    }
+
+    #[test]
+    fn a_window_asking_for_one_line_is_drawn_as_the_name_box() {
+        let widget = |id: &str, kind: UiWidgetKind| UiWidgetSpec { widget_id: id.into(), kind, parent_tab: None, order: 1, grid_span: 1 };
+        let field = |id: &str| {
+            widget(id, UiWidgetKind::TextInput(UiTextInputSpec { label: "Name".into(), placeholder: String::new(), text: String::new(), max_len: 24 }))
+        };
+        let mut spec = sample_panel_spec(true);
+        spec.panel_key = "hud.name".into();
+        let mut panel = LivePanel::new(spec);
+        assert_eq!(panel.name_field(), None, "nothing to fill in");
+        panel.widgets.insert("name".into(), field("name"));
+        let ok = UiWidgetKind::Button(UiButtonSpec { label: "Accept".into(), enabled: true, accent: false });
+        panel.widgets.insert("save".into(), widget("save", ok));
+        assert_eq!(panel.name_field(), Some("name"));
+        panel.spec.panel_key = "name".into();
+        assert_eq!(panel.name_field(), None, "a window in the mod's own style keeps it");
+        panel.spec.panel_key = "hud.name".into();
+        let toggle = UiWidgetKind::Toggle(UiToggleSpec { label: "Shared".into(), checked: false });
+        panel.widgets.insert("shared".into(), widget("shared", toggle));
+        assert_eq!(panel.name_field(), None, "a form with more to set");
+        panel.widgets.remove("shared");
+        panel.widgets.insert("second".into(), field("second"));
+        assert_eq!(panel.name_field(), None, "a form of two fields");
     }
 
     fn preview_widget(id: &str, path: &str, parent_tab: Option<u32>) -> UiWidgetSpec {
