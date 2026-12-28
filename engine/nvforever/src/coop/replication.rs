@@ -165,10 +165,21 @@ impl Repl {
         (!s.dead && !npc.has(npc_flag::DEAD)).then_some(items)
     }
 
-    /// Whether `reference` is or was an item of the host's here, or one this player carries or
-    /// has asked for.
-    pub(super) fn knows_item(&self, reference: u32) -> bool {
-        self.host_items.contains(&reference) || self.shared.contains_key(&reference) || self.held.contains_key(&reference) || self.carrying.is_some_and(|(id, _)| id == reference)
+    /// Never retire a host-created object, a shared drop or a reference still
+    /// owned by an inventory or carry operation.
+    pub(super) fn protects_reference(&self, reference: u32) -> bool {
+        self.host_objects.contains(&reference)
+            || self.host_items.contains(&reference)
+            || self.shared.contains_key(&reference)
+            || self.held.contains_key(&reference)
+            || self.carrying.is_some_and(|(id, _)| id == reference)
+            || self.loot.watching(reference)
+    }
+
+    /// The host loads another game: what the old one made is not its any more, and must not
+    /// keep an actor of the new one from its number.
+    pub(super) fn forget_host_objects(&mut self) {
+        self.host_objects.clear();
     }
 
     /// A guest's digest goes on its next frame (the syncing screen's ask follows it on
@@ -441,6 +452,8 @@ pub(super) struct Repl {
     /// named as its copy of this player's drop (`Loose::Made`), for this session. None of
     /// them is this player's own drop to send ([`own_drops`]), whatever its number (#6098).
     host_items: BTreeSet<u32>,
+    /// Successful Exists placements can reuse a pre-join tombstone with the same base.
+    host_objects: BTreeSet<u32>,
     /// Players' drops made, taken and refused (both sides).
     pub(super) loose: u64,
     /// Drop, pickup and answer messages a full stream refused, to go again ([`LooseOut`]).
@@ -857,7 +870,9 @@ pub(super) fn replicate(
         if let Some(s) = sim.as_deref_mut().filter(|_| !coop.repl.held.is_empty()) {
             return_held(s, &mut coop.repl);
         }
-        if !coop.repl.shadows.is_empty() || !coop.repl.slow.is_empty() || !coop.repl.held.is_empty() {
+        if !coop.repl.shadows.is_empty() || !coop.repl.slow.is_empty() || !coop.repl.held.is_empty()
+            || !coop.repl.host_objects.is_empty() || !coop.repl.host_items.is_empty()
+        {
             coop.repl = Repl::default();
         }
         if let Some(p) = phys.as_deref_mut().filter(|p| !p.follow_only.is_empty()) {
@@ -1952,6 +1967,9 @@ fn apply_heard(sim: &mut nvf_play::sim::SimState, r: &mut Repl, c: &Change, resi
     }
     if !apply(sim, &mut r.slow, c, residents, commands, r.shared_items) {
         return false;
+    }
+    if matches!(c.value, Value::Exists { .. }) {
+        r.host_objects.insert(c.reference);
     }
     if matches!(c.value, Value::Enabled { .. } | Value::Exists { .. } | Value::Item { .. }) && !sim.is_actor(c.reference) {
         r.refreshed.push(c.reference);
@@ -3581,9 +3599,31 @@ mod tests {
         }
         // The host's own item is the host's, whatever this game had there before.
         let mut repl = Repl::default();
-        assert!(!repl.knows_item(item.0));
+        assert!(!repl.protects_reference(item.0));
         repl.host_items.insert(item.0);
-        assert!(repl.knows_item(item.0));
+        assert!(repl.protects_reference(item.0));
+    }
+
+    #[test]
+    fn a_host_mine_created_over_a_matching_tombstone_is_not_the_guests() {
+        let (_, mut guest) = two_worlds();
+        let base = FormId(0x4300);
+        let id = guest.world.place(base, None, [0.; 3], [0.; 3], 1).unwrap();
+        guest.world.set_deleted(id, true).unwrap();
+        assert!(guest.world.retire_deleted(id));
+        let before = guest.world.snapshot();
+        assert_eq!(before.deleted_created.get(&id), Some(&base));
+        assert!(guest.world.peek(id).is_none());
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        let world = bevy::ecs::world::World::new();
+        let mut commands = Commands::new(&mut queue, &world);
+        let mut repl = Repl::default();
+        let value = Value::Exists { base: base.0, cell: 0x200, pos: [1., 2., 3.], rot: [0.; 3] };
+        let change = Change { reference: id.0, value };
+        assert!(apply_heard(&mut guest, &mut repl, &change, None, &mut commands));
+        assert!(repl.protects_reference(id.0));
+        repl.forget_host_objects();
+        assert!(!repl.protects_reference(id.0), "the host loaded another game");
     }
 
     #[test]

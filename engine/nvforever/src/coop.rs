@@ -3341,6 +3341,7 @@ fn take_events(
             Event::HostLost | Event::HostRestarting | Event::HostBack | Event::HostGone => {
                 if matches!(e, Event::HostRestarting) {
                     coop.restart_peer(0, &mut fighters);
+                    coop.repl.forget_host_objects();
                 }
                 if let Some(n) = coop.host_event(&e) {
                     notes.push(n);
@@ -4714,7 +4715,7 @@ fn follow_looks(
                 continue;
             }
             let before = solo.as_deref().and_then(|s| s.0.as_deref()).map(|s| &s.game.sim);
-            if before.is_some_and(|b| in_the_way(&sim.world, b, r, FormId(s.base))) && !coop.repl.knows_item(r.0) {
+            if before.is_some_and(|b| in_the_way(&sim.world, b, r, FormId(s.base))) && !coop.repl.protects_reference(r.0) {
                 let made_way = &mut coop.made_way;
                 let free = nvf_play::script::with_world(rt, sim, |rt| make_way(&mut rt.game, r, made_way, now, || {
                     info!("co-op: the host's {r} is {name}: what this game had there before it joined makes way for it");
