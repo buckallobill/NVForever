@@ -2322,16 +2322,20 @@ fn rebuild_diagram_ui(
 }
 
 /// In a `layout:diagram` panel the part or row under the mouse is the chosen one, and a click on a part is a click on its
-/// button.
+/// button. A mouse at rest chooses nothing, so the keys and a controller can move on from under it.
 fn diagram_pointer(
     mut state: ResMut<CodemodUiMenusState>,
     bridge: Option<Res<Phase3fBridge>>,
     images: Res<Assets<Image>>,
     photo: Option<Res<nvf_play::photo_mode::PhotoMode>>,
     pictures: Query<(Ref<PointerState>, &bevy::ui::RelativeCursorPosition, &DiagramMarker)>,
-    rows: Query<(&PointerState, &WidgetButtonMarker), Changed<PointerState>>,
+    rows: Query<(&PointerState, &WidgetButtonMarker)>,
+    window: Query<&Window, With<PrimaryWindow>>,
+    mut last: Local<Option<Vec2>>,
 ) {
     let Some(bridge) = bridge else { return };
+    let cursor = window.single().ok().and_then(Window::cursor_position);
+    let moved = std::mem::replace(&mut *last, cursor) != cursor;
     if photo.is_some_and(|p| p.on) {
         return;
     }
@@ -2340,13 +2344,14 @@ fn diagram_pointer(
         // The cursor is measured from the middle of the node.
         let Some(at) = cursor.normalized.filter(|_| *pointer != PointerState::None) else { continue };
         let hit = marker.parts.iter().rev().find(|(_, image)| images.get(image).is_some_and(|i| picture_covers(i, at + 0.5)));
-        if let Some((part, _)) = hit {
-            over = Some((marker.owner.clone(), marker.token, part.clone(), *pointer == PointerState::Pressed && pointer.is_changed()));
+        let clicked = *pointer == PointerState::Pressed && pointer.is_changed();
+        if let Some((part, _)) = hit.filter(|_| moved || clicked) {
+            over = Some((marker.owner.clone(), marker.token, part.clone(), clicked));
         }
     }
     for (pointer, marker) in &rows {
         let diagram = || state.panels.get(&(marker.owner.clone(), marker.token)).is_some_and(|p| PanelLayoutKind::from_spec(&p.spec) == PanelLayoutKind::Diagram);
-        if *pointer != PointerState::None && over.is_none() && diagram() {
+        if moved && *pointer != PointerState::None && over.is_none() && diagram() {
             over = Some((marker.owner.clone(), marker.token, marker.widget_id.clone(), false));
         }
     }
