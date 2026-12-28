@@ -2975,7 +2975,10 @@ pub(crate) mod tests {
     fn a_door_with_a_script_is_not_driven_through_for_a_friend() {
         use crate::script_draw::tests::{play_over, record, sub, top};
         let base = crate::sim::placed_ref(42).base.0;
+        // `scn` alone as bytecode, and a `string_var`, so the build compiles the source.
+        let code = [0x1Du16.to_le_bytes(), 0u16.to_le_bytes()].concat();
         let mut header = vec![0; 18];
+        header[8..12].copy_from_slice(&(code.len() as u32).to_le_bytes());
         header.extend(1u16.to_le_bytes());
         let play = play_over(&[
             top(b"DOOR", &record(b"DOOR", 0, base, &[
@@ -2986,8 +2989,8 @@ pub(crate) mod tests {
             top(b"SCPT", &record(b"SCPT", 0, 0x820, &[
                 sub(b"EDID", b"TripGateScript\0".to_vec()),
                 sub(b"SCHR", header),
-                sub(b"SCDA", vec![]),
-                sub(b"SCTX", b"scn TripGateScript\nBegin OnActivate\nreturn\nEnd\n".to_vec()),
+                sub(b"SCDA", code),
+                sub(b"SCTX", b"scn TripGateScript\nstring_var sSource\nBegin OnActivate\nreturn\nEnd\n".to_vec()),
             ])),
         ]);
         let mut sim = gate_between_two_worlds();
