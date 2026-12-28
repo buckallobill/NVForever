@@ -432,12 +432,15 @@ impl Phase2dState {
             }
         }
         if reload && !self.coop_guest_mode {
+            let loaded: std::collections::BTreeSet<_> = self.vehicles.values()
+                .filter(|v| &v.owner == owner && v.object.is_none() && !v.coop_proxy && !v.restored_trunk_items.is_empty())
+                .map(|v| v.vehicle_key.as_str()).collect();
             for v in self.vehicles.values().filter(|v| &v.owner == owner) {
                 if let Some(object) = &v.object {
                     self.saved_vehicles.push(v.capture(owner, object));
-                } else if !v.coop_proxy && (v.claimed_save && v.trunk_base.is_some() || !v.restored_trunk_items.is_empty()) {
-                    // No id: the mod's next one of this kind takes it back, as after a load. An
-                    // empty trunk of a car out of a save too, or its car would take another's.
+                } else if !v.coop_proxy && (v.claimed_save && v.trunk_base.is_some() || loaded.contains(v.vehicle_key.as_str())) {
+                    // No id: the next one of its kind takes it back, as after a load. An empty one goes
+                    // along if another has cargo, or it would take that one's: they claim in order.
                     self.saved_vehicles.push(vehicle_snapshot(v, v.restored_trunk_items.clone()));
                 }
             }

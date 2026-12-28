@@ -106,6 +106,42 @@ fn a_car_without_an_id_keeps_its_trunk_when_its_mod_starts_again() {
     }
 }
 
+/// The first of two new cars is empty: started again it took the other's cargo and place.
+#[test]
+fn a_new_empty_car_does_not_take_the_other_ones_trunk_when_its_mod_starts_again() {
+    let item = FormId(0x1234);
+    let own = owner("objects");
+    let (empty, full) = ([10.0; 3], [90.0; 3]);
+    for reason in [fnv_codemod::RetireReason::Unload, fnv_codemod::RetireReason::Reload] {
+        let play = crate::script_draw::tests::play_over(&[]);
+        let mut sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+        sim.forms.upsert_runtime_base(misc_item(item));
+        let b = Phase2dBridge::new();
+        define(&b, &own, true);
+        let first = spawn(&b, &own, 1);
+        let second = spawn(&b, &own, 2);
+        b.test_set_vehicle_pose(first, empty, [0.0, 0.0, 0.0, 1.0]);
+        b.test_set_vehicle_pose(second, full, [0.0, 0.0, 0.0, 1.0]);
+        let id = ensure_vehicle_trunk(&b, &mut sim, second, Some(&own)).unwrap();
+        sim.world.add_item(id, item, 3).unwrap();
+        b.before_object_reload("objects", &sim.world);
+        b.lock().apply_scope(ScopeEvent::OwnerRetired {
+            owner: own.clone(),
+            reason,
+            targets: vec![],
+            released: vec![],
+        });
+        define(&b, &own, true);
+        for (raw, pos, count) in [(3, empty, 0), (4, full, 3)] {
+            let t = spawn(&b, &own, raw);
+            assert_eq!(b.lock().vehicles[&t].last_state.pos, pos);
+            let id = ensure_vehicle_trunk(&b, &mut sim, t, Some(&own)).unwrap();
+            assert_eq!(sim.world.inspect_inventory(id).unwrap().count(item), count);
+        }
+        assert!(b.lock().saved_vehicles.is_empty());
+    }
+}
+
 #[test]
 fn failed_model_returns_an_empty_anonymous_record() {
     let play = crate::script_draw::tests::play_over(&[]);
