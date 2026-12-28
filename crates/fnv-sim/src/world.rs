@@ -2550,7 +2550,14 @@ impl<'a> World<'a> {
     /// [hypothesis: GECK wiki "Enable Parent"; to be captured] Does not materialise
     /// anything, so it never consumes randomness.
     pub fn is_enabled(&self, id: FormId) -> Result<bool, SimError> {
-        self.enabled_inner(id, false)
+        self.enabled_inner(id, false).map(|(enabled, _)| enabled)
+    }
+
+    /// The other reference whose flag decides this one's state, if any.
+    /// Broken chains and own-flag overrides use the reference's own flag.
+    pub fn enable_source(&self, id: FormId) -> Option<FormId> {
+        let (_, source) = self.enabled_inner(id, false).ok()?;
+        (source != id).then_some(source)
     }
 
     /// Whether the reference exists, has not been deleted, and is effectively enabled.
@@ -2560,13 +2567,13 @@ impl<'a> World<'a> {
 
     /// Use the caller's presence policy for reference kinds absent from the simulation.
     pub fn present_or(&self, id: FormId, untracked: bool) -> bool {
-        self.enabled_inner(id, true).unwrap_or(untracked)
+        self.enabled_inner(id, true).map_or(untracked, |(enabled, _)| enabled)
     }
 
-    fn enabled_inner(&self, id: FormId, require_present: bool) -> Result<bool, SimError> {
+    fn enabled_inner(&self, id: FormId, require_present: bool) -> Result<(bool, FormId), SimError> {
         let state = self.refs.get(&id);
         if require_present && state.is_some_and(RefState::deleted) {
-            return Ok(false);
+            return Ok((false, id));
         }
         let own_override = !self.own_enable.is_empty() && self.own_enable.contains(&id);
         let edit = self.enable_parent_edits.get(&id);
@@ -2580,7 +2587,7 @@ impl<'a> World<'a> {
             .or_else(|| placed.map(|p| p.flags & PlacedHot::DISABLED == 0))
             .ok_or(SimError::UnknownRef(id))?;
         let Some(mut parent) = Self::effective_parent(placed, own_override, edit) else {
-            return Ok(start);
+            return Ok((start, id));
         };
         let mut invert = false;
         let mut seen_inline = [FormId(0); 8];
@@ -2590,7 +2597,7 @@ impl<'a> World<'a> {
         loop {
             let (cur, slot, opposite) = parent;
             if seen_inline[..seen_len].contains(&cur) || seen_overflow.contains(&cur) {
-                return Ok(start);
+                return Ok((start, id));
             }
             if seen_len < seen_inline.len() {
                 seen_inline[seen_len] = cur;
@@ -2615,12 +2622,12 @@ impl<'a> World<'a> {
                 .map(RefState::enabled)
                 .or_else(|| placed.map(|p| p.flags & PlacedHot::DISABLED == 0))
             else {
-                return Ok(start);
+                return Ok((start, id));
             };
             invert ^= opposite;
             match Self::effective_parent(placed, own_override, edit) {
                 Some(next) => parent = next,
-                None => return Ok(enabled ^ invert),
+                None => return Ok((enabled ^ invert, cur)),
             }
         }
     }
