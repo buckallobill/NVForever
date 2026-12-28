@@ -214,7 +214,7 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
 
 - [design] A guest's game decides its player's hits and sends each to the host, which applies
   it to the one world's actor. A hit carries what it was beyond its damage (required
-  feature 7765 revision 1): a flag byte (a sneak attack), the ammunition of a shot, the
+  feature 7765 revision 1): a flag byte (a sneak attack), the ammunition of a shot or its blast, the
   explosion a blast's hit is, the weapon poison the hit gave, and where it struck with the way
   it was going. Nothing is carried that the host can read from its own records.
 - What the host does with it, as its own hit would: the weapon's object effect (or, for a blow
@@ -230,7 +230,10 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
   guest's blast has them only with a weapon that can set that explosion off. A blast's hit
   fills the message's place with the blast's centre and its way with the push on that target,
   for the way the body is thrown. The message's layout is the same, and a game from before
-  this drops both for a blast; without them the body is thrown level away from the shooter.
+  this drops both for a blast. Without them living knockdown points away from the shooter.
+- [design] The host checks a named round against the explosion. Without a round
+  any possible load counts. A kill or corpse gets [one shove](../spec-notes/coop-blast-shove.md)
+  from an accepted centre, using the host's explosion force and radius.
 - As before, the scripts' hit blocks read no place for a blast.
 - The host's checks (guard rules): the ammunition must be one the weapon loads; the blast
   form must be an explosion and the poison form an item a player can carry; a point must lie within
@@ -238,6 +241,7 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
   (768 units, [design]: a large creature's reach and about a second of a fast one's run) of the
   target, as the guest's copy of a moving actor is a little behind. A hit that fails a check
   is dropped; a point that is too far off is dropped and the hit still lands.
+  An unresolved weapon uses unarmed bounds and loses the ammunition effects [design].
 - An effect is only given by a weapon that can give it: a blast's effect only for a weapon
   that can set that explosion off (`blast_effect`), a poison only on a weapon that takes one
   (melee and unarmed, not a gun).

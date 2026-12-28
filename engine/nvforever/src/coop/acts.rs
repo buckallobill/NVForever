@@ -528,12 +528,15 @@ pub(super) fn kills_out(time: Res<Time>, mut coop: ResMut<Coop>, mut hits: Messa
 
 /// A guest's: which bodies its own shots shove as they lie here (knocked down). The host's
 /// word of the kill has that same shove in it.
-pub(super) fn own_shoves(time: Res<Time>, mut coop: ResMut<Coop>, phys: Option<Res<nvf_play::phys::PhysState>>, mut pushes: MessageReader<nvf_play::combat::ActorPush>) {
+pub(super) fn own_shoves(time: Res<Time>, mut coop: ResMut<Coop>, phys: Option<Res<nvf_play::phys::PhysState>>, mut pushes: MessageReader<nvf_play::combat::ActorPush>, stats: Option<ResMut<nvf_play::combat::CombatStats>>) {
     if coop.is_host() {
         pushes.clear();
         return;
     }
     let now = time.elapsed_secs();
+    if let Some(mut stats) = stats {
+        coop.shoved.extend(std::mem::take(&mut stats.local_blast_shoves).into_iter().map(|id| (id, now)));
+    }
     for p in pushes.read() {
         if phys.as_deref().is_some_and(|w| w.world.ragdoll_nodes(p.form_id).is_some()) {
             coop.shoved.insert(p.form_id, now);
@@ -1103,6 +1106,30 @@ mod tests {
         app.update();
         app.update();
         assert_eq!(app.world().resource::<Coop>().repl.npc_acts, [act]);
+    }
+
+    #[test]
+    fn a_kill_only_shoves_a_body_the_guests_blast_did_not_move() {
+        use nvf_play::combat::{ActorPush, CombatStats};
+        for force in [100.0, 0.0] {
+            let mut phys = crate::ragdoll::tests::fallen(7);
+            let mut stats = CombatStats { relay: Some(Vec::new()), ..Default::default() };
+            let blast = fnv_combat::data::ExplosionStats { radius: 160.0, force, ..Default::default() };
+            stats.push_blast(&mut phys, [0.0; 3], &blast, true, &|_| false);
+
+            let mut script = nvf_play::script::ScriptState::over_plugins(&[]);
+            script.rt.as_mut().unwrap().game.extra.entry(FormId(7)).or_default().dead = true;
+            let mut coop = Coop::new(String::new());
+            coop.killed.insert(7, Killed { at: 0.0, location: -1, point: [0.0; 3], dv: [0.0, 0.0, 100.0] });
+            let mut app = App::new();
+            app.init_resource::<Time>().add_message::<ActorPush>()
+                .insert_resource(phys).insert_resource(stats).insert_resource(script).insert_resource(coop)
+                .add_systems(Update, (own_shoves, kill_shoves).chain());
+            app.update();
+            assert!(app.world().resource::<Coop>().killed.is_empty());
+            assert_eq!(app.world().resource::<Messages<ActorPush>>().len(), usize::from(force == 0.0));
+            assert!(app.world().resource::<CombatStats>().local_blast_shoves.is_empty());
+        }
     }
 
     /// A shove whose body never falls here is let go.

@@ -221,6 +221,30 @@ fn make_app() -> App {
     a
 }
 
+#[test]
+fn a_guests_blast_leaves_a_protected_ragdoll_at_rest() {
+    let mut a = make_app();
+    let id = crate::coop_downed::PUPPET_BASE;
+    a.insert_resource(super::tests::corpse_world(id, false));
+    a.world_mut().resource_mut::<CombatStats>().relay = Some(Vec::new());
+    for off in [true, false] {
+        {
+            let mut script = a.world_mut().resource_mut::<ScriptState>();
+            let g = &mut script.rt.as_mut().unwrap().game;
+            g.coop_guest = true;
+            g.coop_no_friendly_fire = off;
+        }
+        {
+            let mut c = a.world_mut().resource_mut::<Combat>();
+            c.forms.explosions.get_mut(&EXPL_MED).unwrap().force = 100.0;
+            c.mine_explodes(EXPL_MED, [90.0, 0.0, 10.0], Some((FormId::PLAYER_REF, FormId(0xb99))));
+        }
+        step(&mut a, 0.05);
+        assert_eq!(a.world().resource::<PhysState>().world.is_ragdoll_at_rest(id), off);
+        assert_eq!(a.world().resource::<CombatStats>().local_blast_shoves.contains(&id), !off);
+    }
+}
+
 fn step(a: &mut App, dt_secs: f64) -> Vec<ExplosionFx> {
     a.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f64(dt_secs));
     a.update();
