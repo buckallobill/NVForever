@@ -98,6 +98,23 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
     a refusal for nothing held takes exactly the units it names, none if there are none; a
     pickup in the frame the host's word that it took the item arrives is asked of the host
     like any other. Negotiated games require feature 7761 revision 1 (see coop-net-core.md).
+  - [design] Disabling a drop transfers nothing. A guest asks for a pickup
+    on deletion, even if it took its own drop back before the host named it.
+    Older item and enable messages cannot restore the drop while the guest
+    waits. A timeout returns the held units. The guest still waits for an
+    answer or a stream restart before showing the drop again. A repeated
+    answer has no effect until another request uses that number.
+  - [design] A guest sends new drops from its saved counter or the start of
+    the guest range, whichever is higher. Local drops and placements skip
+    occupied numbers. A host drop can reuse a deleted dynamic entry once
+    no pickup, pending send or copy needs it. A live saved item keeps its
+    number even if the drop has the same base. The guest uses its sent copy
+    or makes a fresh local copy and uses the host's number on the wire.
+    On disconnect the guest removes every copy of a host drop, mapped or not.
+    This protection covers drops only. A host-made mine or activator can
+    still change a saved item at the same number. After a load the host
+    can reuse a drop number in either range. A replacement retires the
+    known host copy and its collision. No new messages are needed.
 
 ## One conversation per NPC (`nvf_play::coop_talk`)
 
