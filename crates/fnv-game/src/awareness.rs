@@ -1090,12 +1090,30 @@ impl Game<'_> {
     /// the guest, whose own table would keep that faction an enemy (#8264), and its quest
     /// stages make people hostile the guest's table does not know (VMS16's Powder Gangers).
     /// An actor the host has said nothing of yet: this game's own rule, or the host's word
-    /// of hostility.
+    /// of hostility. An enemy lying knocked down stays one ([`Game::downed_foe`]).
     pub fn would_attack_player_in_view(&mut self, actor: FormId) -> bool {
         if self.coop_guest && self.coop_verdicts.contains(&actor) {
             return self.coop_hostile.contains(&actor);
         }
-        self.coop_hostile.contains(&actor) || self.would_attack(actor, FormId::PLAYER_REF)
+        self.coop_hostile.contains(&actor) || self.would_attack(actor, FormId::PLAYER_REF) || self.downed_foe(actor)
+    }
+
+    /// Whether `actor`, down on the ground, is still the player's enemy: for what the
+    /// player sees only, since `would_attack` is rightly false for one that cannot fight
+    /// (#10202: a deathclaw knocked down by a perk lost its red name and compass mark until
+    /// it got up). Knocked down or paralysed: when it would attack the player standing
+    /// (StartCombat, a grudge, a crime, its records). Down for any cause: while it is still
+    /// in combat with the player [design; documented for the records' rule: GECK wiki
+    /// GetFactionCombatReaction; unconscious.md §3: a knockout does not end its fight].
+    /// Not one a script set unconscious or restrained, nor a dead one.
+    pub fn downed_foe(&mut self, actor: FormId) -> bool {
+        let player = FormId::PLAYER_REF;
+        let Some(cause) = self.extra.get(&actor).filter(|e| !e.dead && !e.set_unconscious() && !e.restrained).and_then(|e| e.knocked_out).map(|k| k.cause) else { return false };
+        if self.is_dead(actor) || self.is_dead(player) || self.is_ghost(player) || self.is_fixture(actor) || self.combat_disabled(actor) || self.has_teammate_flag(actor) || self.is_coop_actor(actor) {
+            return false;
+        }
+        let standing = |g: &mut Self| g.awareness.forced.contains(&(actor, player)) || g.provocations.holds(actor, player) || g.crime_enemy(actor) || g.attacks_player_on_sight(actor);
+        self.combat_target_of(actor) == Some(player) || (cause.awake() && standing(self))
     }
 
     /// Whether `actor`'s records alone set it on the player on sight: its Aggression

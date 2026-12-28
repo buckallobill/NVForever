@@ -960,7 +960,10 @@ fn actor_action_in(g: &mut fnv_game::Game, creature: bool, id: u32, talkers: &mu
     // buckallobill, in game, NVForever co-op: the Powder Gangers fighting in Goodsprings
     // offered Talk on the guest], and its scripts make factions neutral the guest's table
     // keeps hostile (Hidden Valley's Brotherhood, #8264).
-    if fighting_player || g.would_attack_player_in_view(r) {
+    // One lying pushed down and in no fight with the player can be searched
+    // (unconscious.md §5.2 rule 7), an enemy too (#10202: it still counts as one).
+    let searchable = !g.coop_guest && g.knockout(r).is_some_and(|k| k.pushed && k.lying());
+    if fighting_player || (!searchable && g.would_attack_player_in_view(r)) {
         return Action::Hostile;
     }
     // In a conversation with another player (co-op): no second one, "Wait for <them>"

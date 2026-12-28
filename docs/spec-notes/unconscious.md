@@ -271,6 +271,14 @@ on screen).
   as the scheduled sleepers of §5.1 lie in bed [hypothesis, from those scripts]. Neither
   plays its package's or idle marker's idle collection, and a knocked-out actor's idles
   stop but for one a script asked for (`idles.rs`, #7043).
+- **An enemy on the ground still shows as one** (#10202) [design]: the compass's red tick,
+  the red name and crosshair, the hostile prompt, VATS and the aim aids go by
+  `Game::would_attack_player_in_view`, which counts a downed enemy too
+  (`Game::downed_foe`). One knocked down or paralysed counts when it would attack the
+  player standing; one down for any cause counts while it is still in combat with the
+  player. One dead, restrained, set unconscious by a script, or out cold with its fight
+  over does not. What actors decide by (`would_attack`) is unchanged. How the original
+  marks them was not looked at.
 - Dialogue: `Game::start_dialogue` refuses a knocked-out or SetUnconscious actor; the
   player's activation shows "<Name> is unconscious." in the corner (the GMST's text after
   the name) [hypothesis: what the setting's name says it is for].

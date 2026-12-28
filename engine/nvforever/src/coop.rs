@@ -4273,7 +4273,7 @@ fn share_npcs(
                     continue;
                 }
                 let fighting = g.awareness.get(id).and_then(|a| a.combat_target()).is_some_and(|(t, _)| t == FormId::PLAYER_REF || others.contains(&t));
-                if fighting || g.would_attack(id, FormId::PLAYER_REF) {
+                if fighting || g.would_attack(id, FormId::PLAYER_REF) || g.downed_foe(id) {
                     hostile.insert(r);
                 }
                 if let Some(w) = g.active_weapon_use(id).and_then(|u| u.weapon) {
