@@ -452,14 +452,15 @@ fn loaded_scene_ends_the_actual_car_slot_and_pose_for_either_occupant() {
     let car = spawn(&b, &own, 1);
     b.lock().coop_guest_mode = true;
     b.lock().vehicles.get_mut(&car).unwrap().seats = vec![None; 2];
-    let to = crate::Travel { world: Some(1), interior: None, feet: [900., 200., 50.], heading_deg: 0., pitch_deg: None };
+    // Inside the save restoration radius, but clearly off the car.
+    let to = crate::Travel { world: Some(1), interior: None, feet: [300., 200., 50.], heading_deg: 0., pitch_deg: None };
     for taken in [[Some(PLAYER_REF), None], [None, Some(PLAYER_REF)]] {
         b.sync_remote_seats(car, &taken);
         let mut seat = PlayerSeat { hold: Some([100., 200., 50.]), seated: true, leave: true, ..Default::default() };
         crate::phys::release_travel_seat(&mut seat, Some(&b), &to);
         assert!(!b.is_actor_seated(PLAYER_REF));
         assert!(seat.hold.is_none() && seat.moved_away && !seat.seated && !seat.leave);
-        assert_eq!(b.take_guest_travel(), Some(to.feet));
+        assert_eq!(b.take_guest_placement(), Some((to.feet, true)));
         assert_eq!(b.take_guest_travel(), None);
     }
 }

@@ -719,7 +719,7 @@ struct Phase2dState {
     guest_driver_controls: Option<(HandleToken, VehicleControls)>,
     driver_menu: bool,
     /// Co-op guest: where a travel of their own put the player ([`Phase2dBridge::take_guest_travel`]).
-    guest_travel: Option<[f32; 3]>,
+    guest_travel: Option<([f32; 3], bool)>,
     /// The owner that defined each mod's vehicles, for the guest's co-op proxies.
     def_owners: BTreeMap<String, OwnerScope>,
     /// How each `(mod_id, vehicle_key)` model maps to game space, as its mod set it.
@@ -2193,6 +2193,11 @@ impl Phase2dBridge {
     /// player arrives where the seat is (a load of a save made in it) [design]. Whether a
     /// seat ended.
     pub(crate) fn player_travels(&self, to: &crate::Travel) -> bool {
+        self.place_player_for_travel(to, false)
+    }
+
+    /// A scripted placement in a loaded cell is never a saved-seat restoration.
+    pub(crate) fn place_player_for_travel(&self, to: &crate::Travel, scripted: bool) -> bool {
         let left = {
             let mut st = self.lock();
             let at_seat = |v: &LiveVehicle| {
@@ -2200,16 +2205,16 @@ impl Phase2dBridge {
             };
             let followed = st.doors.take_followed(to);
             let trip = st.doors.carries_player(to);
-            if trip || st.vehicles.values().any(at_seat) {
+            if trip || (!scripted && st.vehicles.values().any(at_seat)) {
                 if trip {
                     st.doors.depart(to);
                 }
                 return false;
             }
             if st.coop_guest_mode && !followed {
-                st.guest_travel = Some(to.feet);
+                st.guest_travel = Some((to.feet, scripted));
             }
-            st.attachments.player_travels(to.feet)
+            st.attachments.player_travels(to.feet, scripted)
         };
         self.leave_seat_for_travel() || left
     }
@@ -2217,6 +2222,11 @@ impl Phase2dBridge {
     /// Where a co-op guest's own travel put them since the last call. The host has the seats, so
     /// it must hear that they left theirs. Not for a trip with the vehicle, or back to its seat.
     pub fn take_guest_travel(&self) -> Option<[f32; 3]> {
+        self.take_guest_placement().map(|(feet, _)| feet)
+    }
+
+    /// Destination and whether a script or scene placed the guest in loaded space.
+    pub fn take_guest_placement(&self) -> Option<([f32; 3], bool)> {
         self.lock().guest_travel.take()
     }
 

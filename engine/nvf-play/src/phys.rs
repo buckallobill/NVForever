@@ -3647,7 +3647,11 @@ pub fn release_travel_seat(
     mounts: Option<&crate::codemod_p2d::Phase2dBridge>,
     t: &Travel,
 ) {
-    if mounts.is_some_and(|m| m.player_travels(t)) {
+    release_seat(seat, mounts.is_some_and(|m| m.place_player_for_travel(t, true)));
+}
+
+fn release_seat(seat: &mut crate::furniture::PlayerSeat, left_mod_seat: bool) {
+    if left_mod_seat {
         info!("travel: the player leaves the mod seat they were in");
         (seat.seated, seat.leave) = (false, false);
     }
@@ -3675,7 +3679,7 @@ fn travel(
     mounts: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
 ) {
     let Some(t) = msgs.read().last().copied() else { return };
-    release_travel_seat(&mut seat, mounts.as_deref(), &t);
+    release_seat(&mut seat, mounts.as_deref().is_some_and(|m| m.player_travels(&t)));
     let to = t.destination(*location);
     let space = match to.interior {
         Some(id) => Space::Interior(id),

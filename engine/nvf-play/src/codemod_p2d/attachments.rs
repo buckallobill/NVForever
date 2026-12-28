@@ -213,11 +213,11 @@ impl Seats {
     }
     /// A travel put the player down at `feet`: their seat ends there. The mod hears it now,
     /// before its first movement tick at the new place. Whether there was a seat.
-    pub(super) fn player_travels(&mut self, feet: [f32; 3]) -> bool {
+    pub(super) fn player_travels(&mut self, feet: [f32; 3], scripted: bool) -> bool {
         let mut left = false;
         let mut events = Vec::new();
         for a in self.live.values_mut().filter(|a| a.actor == PLAYER_REF) {
-            if a.last.is_some_and(|f| arrives_at(f.pos, feet)) {
+            if !scripted && a.last.is_some_and(|f| arrives_at(f.pos, feet)) {
                 continue;
             }
             a.travel(feet);

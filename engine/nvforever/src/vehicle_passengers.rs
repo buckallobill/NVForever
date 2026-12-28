@@ -2899,9 +2899,11 @@ fn handle_guest_coop_sync(
 
     // A travel of the player's own ends their seat. It has put them down already: they are not
     // placed beside the vehicle, as when they get off.
-    let travelled = world_p.bridge2d.as_deref().and_then(Phase2dBridge::take_guest_travel);
+    let travelled = world_p.bridge2d.as_deref().and_then(Phase2dBridge::take_guest_placement);
     let place = |id: u32| vehicles.iter().find(|v| v.vehicle_id == id).map(|v| v.pos_game);
-    if travelled.and_then(|feet| state.travel_out(feet, place)).is_some() {
+    if travelled.and_then(|(feet, scripted)| {
+        state.travel_out(feet, |id| if scripted { None } else { place(id) })
+    }).is_some() {
         info!("vehicle seat: Player {} left by a travel", state.local_peer_id + 1);
         if let Some(ride) = world_p.ride.as_deref_mut() {
             ride.set_local_pillion(None, None);
