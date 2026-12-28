@@ -146,7 +146,7 @@ pub(super) fn tick(
         host_tick(link, &mut coop.repl.loot, &mut coop.checks, &guests, &mut sim, active.as_deref_mut(), &dead, on, inbox, time.elapsed_secs());
     } else {
         guest_tick(link, &mut coop.repl.loot, &mut sim, active.as_deref_mut(), on, inbox, history.as_deref_mut());
-        if on {
+        if on && !coop.ended {
             ask_for_pickups(link, &mut coop.repl, &mut sim, &picks, time.elapsed_secs(), history);
         }
     }
@@ -186,8 +186,7 @@ fn ask_for_pickups(link: &Link, r: &mut replication::Repl, sim: &mut nvf_play::s
         if let Some(loot) = history.as_deref_mut() {
             loot.submitted_pickup(k);
         }
-        // A full stream refuses it; the stream starts again and resends the whole state.
-        let _ = link.send_reliable(None, nvf_coop::repl::pack_loose(&nvf_coop::repl::Loose::Took { reference: k }));
+        r.ask_pickup(link, k);
     }
 }
 

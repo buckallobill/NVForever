@@ -162,6 +162,11 @@ impl Repl {
         self.last_digest = f32::MIN;
     }
 
+    /// In the loose queue, so a full stream only delays it.
+    pub(super) fn ask_pickup(&mut self, link: &Link, reference: u32) {
+        send_loose(link, &mut self.loose_out, None, &Loose::Took { reference });
+    }
+
     fn refresh_actor_area(&mut self, id: u8, place: Place, feet: [f32; 3]) {
         if area_changed(self.actor_area.insert(id, (place, feet)), place, feet) {
             self.poses.remove(&id);
@@ -2134,6 +2139,11 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
     }
     r.early_acts.retain(|(_, at)| now - at < acts::WAIT);
     guest_drops(link, r, sim, phys, now);
+    // HostGone and Kicked leave the link in place until the guest saves.
+    // The inbox above held the last possible answers.
+    if coop.ended {
+        return_held(sim, r);
+    }
     // The perks and traits of this game's character, for the host's scripts that run for
     // it (a perk trigger it walks into that asks `player.HasPerk`).
     if let Some(rt) = script.as_deref().and_then(|s| s.rt.as_ref()) {
@@ -5540,6 +5550,54 @@ mod tests {
         assert_eq!(prev, Some(7));
         nvf_play::combat::unstash_magazine(&mut c.world, FormId(GUN), prev);
         assert_eq!(c.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).unwrap().equipped_magazine(FormId(GUN)), Some(7));
+    }
+
+    #[test]
+    fn leaving_saves_the_host_decision_on_a_pending_pickup() {
+        use nvf_play::save::{self, LeaveSave, SaveWrites};
+        let data = crate::outfits::tests::empty_world_data();
+        let play = nvf_play::PlayWorld(nvf_play::PlayData {
+            lo: data.lo, schema: data.schema, index: data.index, world: 0, interior: None, eye: [0.0; 3],
+            heading_deg: 0.0, pitch_deg: 0.0, auto_walk: 0.0, start_at_cell_spot: false, packages: false,
+        });
+        let extra = worn_gun();
+        let mut host = carrying(&[(extra, 1)]);
+        let made = drop_by_hand(&mut host, 1, &extra);
+        let grant = Loose::Granted { reference: made.0 };
+        let refuse = || Loose::Refused { reference: made.0, base: GUN, count: 1, data: data_of(&extra) };
+        for (answer, ended, count) in [(Some(grant), false, 1), (Some(refuse()), false, 0), (None, true, 1), (Some(refuse()), true, 0)] {
+            let mut app = App::new();
+            app.insert_resource(play).insert_resource(carrying(&[]))
+                .insert_resource(nvf_play::script::ScriptState::over_plugins(&[]))
+                .init_resource::<Time>().init_resource::<Time<Real>>().init_resource::<HoldLeave>()
+                .add_message::<nvf_play::RefRepose>().add_message::<nvf_play::RefChanged>()
+                .add_message::<nvf_play::pause::MainMenuRequest>().add_message::<save::LoadRequest>();
+            save::guest_snapshot_app(&mut app);
+            let mut guest = app.world_mut().resource_mut::<nvf_play::sim::SimState>();
+            host_shows_to(&host, made, &mut guest);
+            pick_up(&mut guest, made);
+            let mut coop = Coop::new(String::new());
+            let session = Session::join_on(Box::new(crate::coop::tests::NoTransport), Box::new(SharedSecret::new(7).unwrap()), &[], 0, "", 1);
+            coop.link = Some(Link::new(session).unwrap());
+            coop.repl.shared.insert(made.0, (GUN, 1));
+            coop.leaving = leave::Leaving::Left { since: 0.0, asked: false };
+            app.insert_resource(coop).add_systems(Update, replicate);
+            leave::add_guest_leaves(&mut app);
+            app.update();
+            assert!(app.world().resource::<Coop>().repl.held.contains_key(&made.0));
+            assert!(!app.world().contains_resource::<LeaveSave>() && !app.world().resource::<SaveWrites>().busy());
+
+            let mut coop = app.world_mut().resource_mut::<Coop>();
+            coop.ended = ended;
+            if let Some(answer) = answer {
+                coop.repl.inbox.push(Event::Reliable { id: 0, item: repl::pack_loose(&answer) });
+            }
+            app.update();
+            assert!(app.world().resource::<Coop>().repl.held.is_empty());
+            let saved = save::take_guest_snapshot(app.world_mut());
+            let inventory = saved.game.sim.refs[&FormId::PLAYER_REF].inventory.as_ref().unwrap();
+            assert_eq!(inventory.count(FormId(GUN)), count);
+        }
     }
 
     /// The link goes with a pickup held: its units go back in the inventory.

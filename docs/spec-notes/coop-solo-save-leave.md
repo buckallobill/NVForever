@@ -16,14 +16,25 @@ NVForever's own design: the original has one player [design]. Companion to
    says so.
 3. **The autosave is not held up** [design]. A leaving guest's autosave ignores an open Pip-Boy or
    other menu, a conversation, a script's message box and a script that turned saving off
-   (`nvf_play::save::LeaveSave`); only the saves' ordinary refusals for a loading screen and a
-   dead player stand. The wait for it ([`SAVE_WAIT`], 10 s) restarts under a loading screen.
+   (`nvf_play::save::LeaveSave`). Loading, death and a seamless door crossing still block
+   saving. Each loading frame restarts the ten-second wait. On the first update at or after
+   two minutes from the start of leaving, the guest stops waiting even under a loading screen.
+   This drops a blocked request. A write already started can still delay handoff or exit [design].
+   Only a successful write of this leave's snapshot counts. An older save can finish while the
+   guest waits, even in the same slot. A later leave gets its own confirmation [design].
+   [design] Process pickups before requesting this snapshot. While the host can
+   still answer, wait within the same deadline. A grant adds the held units and
+   a refusal discards them. If the lobby ends or the guest is kicked, apply any
+   answers already received, then return unanswered units as on disconnect.
 4. **Quit and load another save** [design]. A guest in the host's world that quits the game, or
    loads another save, autosaves its own game first by the same path (the quit and the load are held
    back until the autosave is written or the wait ends, `LeaveSave` applies), then quits or loads that
    save. A host's quit, single player, and a guest with no game of its own kept go as before. A
    guest that crashes has the save of the last time its game saved (the host's saves reach guests,
    `nvf_coop::progress::SaveForward`).
+   Handle the menu and quickload requests before taking snapshots or handing over. A load
+   keeps its chosen path. If the lobby ends during that wait, keep the same request and
+   deadline and go to the main menu instead [design].
 5. **Private loot on a return** [design, proposed, #6098]. The guest keeps an optional
    `engine.extra.guest_loot` map of visits by host in its own save. Each visit lists loose
    references and, per container, the host day, ceilings on taken forms and the remainder

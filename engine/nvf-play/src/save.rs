@@ -90,7 +90,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicU64, AtomicU8, Ordering},
-    mpsc, Arc, Mutex,
+    mpsc, Arc, Mutex, OnceLock,
 };
 
 mod death_recovery;
@@ -395,6 +395,7 @@ impl UnwrittenBody {
 
 /// A save whose snapshot is taken, waiting for its picture.
 struct Unwritten {
+    leave: Option<Arc<OnceLock<PathBuf>>>,
     path: PathBuf,
     header: SaveHeader,
     body: UnwrittenBody,
@@ -496,6 +497,28 @@ pub struct SavePlugin;
 /// Updates that can take a save snapshot and run code-mod BeforeSave handlers.
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SaveSnapshotSystems;
+
+/// Keep a guest's own game and run the snapshot queue without rendering or writing files.
+#[cfg(feature = "test-support")]
+pub fn guest_snapshot_app(app: &mut App) {
+    app.init_resource::<SaveHooks>().init_resource::<SaveQueue>().init_resource::<SaveWrites>()
+        .init_resource::<crate::loading::Loading>().init_resource::<KeepSolo>()
+        .insert_resource(SaveConfig::with_dir(Some(std::env::temp_dir())))
+        .add_systems(Update, write_saves.in_set(SaveSnapshotSystems));
+    keep_solo(app.world_mut());
+    assert!(app.world().resource::<SoloBase>().0.is_some());
+    app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.coop_guest = true;
+}
+
+/// Read back the single queued departure snapshot as the writer would serialize it.
+#[cfg(feature = "test-support")]
+pub fn take_guest_snapshot(world: &mut World) -> SaveBody {
+    let mut writes = world.resource_mut::<SaveWrites>();
+    assert_eq!(writes.waiting.len(), 1);
+    let save = writes.waiting.pop().unwrap();
+    assert!(save.leave.is_some());
+    fnv_game::snapshot_serde::save_body_from_slice(&save.body.into_bytes().unwrap()).unwrap()
+}
 
 impl Plugin for SavePlugin {
     fn build(&self, app: &mut App) {
@@ -667,7 +690,18 @@ fn player_dead(world: &World) -> bool {
 /// (XP, level, perks) reaches its own save [design]. Still refused: a loading screen, a
 /// dead player. Present only while that autosave is asked for.
 #[derive(Resource, Default)]
-pub struct LeaveSave;
+pub struct LeaveSave {
+    // None until dispatched. Only this snapshot's writer gets the other handle, even
+    // when an older save to the very same slot finishes after the guest starts leaving.
+    receipt: Option<Arc<OnceLock<PathBuf>>>,
+}
+
+impl LeaveSave {
+    /// This leave's autosave, once the write succeeded.
+    pub fn written(&self) -> Option<&PathBuf> {
+        self.receipt.as_ref()?.get()
+    }
+}
 
 /// Which of the play states the game is in, for [`refusal`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -779,7 +813,8 @@ pub(crate) fn leave_out_menu_under_pause(game: &mut fnv_game::game::GameSnapshot
 }
 
 fn write_saves(world: &mut World) {
-    if world.resource::<SaveQueue>().0.is_empty() || world.contains_resource::<PendingEngine>() {
+    let leaving = world.get_resource::<LeaveSave>().is_some_and(|l| l.receipt.is_none());
+    if (!leaving && world.resource::<SaveQueue>().0.is_empty()) || world.contains_resource::<PendingEngine>() {
         return;
     }
     if let Some(why) = not_now(world) {
@@ -810,7 +845,15 @@ fn write_saves(world: &mut World) {
         }
         return;
     }
-    let reqs = std::mem::take(&mut world.resource_mut::<SaveQueue>().0);
+    let mut reqs = std::mem::take(&mut world.resource_mut::<SaveQueue>().0);
+    // The resource is the request, so a leave that times out while refused leaves no
+    // queued save behind. Take it last, once, even if travel asked for the same slot.
+    if world.contains_resource::<LeaveSave>() {
+        reqs.retain(|r| r.kind != SaveKind::Auto);
+    }
+    if leaving {
+        reqs.push(SaveRequest { name: fnv_save::AUTO_NAME.into(), kind: SaveKind::Auto });
+    }
     // One file per slot and name in a frame.
     let mut done: Vec<(SaveKind, String)> = Vec::new();
     for r in reqs {
@@ -842,7 +885,7 @@ pub fn plugin_list(d: &crate::PlayData) -> Vec<PluginEntry> {
 /// A followed save taken now, at quit or load, for [`flush_on_exit`] to write
 /// (`coop_progress`).
 pub(crate) fn save_now_for_exit(world: &mut World, r: &SaveRequest) -> Result<(), String> {
-    save_as(world, r, true)
+    save_as(world, r, true, None)
 }
 
 /// The extender's events for a save file the player deleted or renamed (#9155), after the
@@ -892,12 +935,15 @@ fn save_file_names(path: &std::path::Path, dir: Option<&std::path::Path>) -> (St
 
 fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
     let ends = world.contains_resource::<LeaveSave>();
-    save_as(world, r, ends)
+    let leave = world.get_resource_mut::<LeaveSave>()
+        .filter(|l| r.kind == SaveKind::Auto && l.receipt.is_none())
+        .map(|mut l| l.receipt.insert(Arc::default()).clone());
+    save_as(world, r, ends, leave)
 }
 
 /// [`save_now`]; `ends`: this run ends after the save, so what the player is told of it
 /// waits for the next run (`story_back`).
-fn save_as(world: &mut World, r: &SaveRequest, ends: bool) -> Result<(), String> {
+fn save_as(world: &mut World, r: &SaveRequest, ends: bool, leave: Option<Arc<OnceLock<PathBuf>>>) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let cfg = world.resource::<SaveConfig>().clone();
     let name = match r.kind {
@@ -994,6 +1040,7 @@ fn save_as(world: &mut World, r: &SaveRequest, ends: bool) -> Result<(), String>
         });
     let snapshot_ms = t0.elapsed().as_secs_f64() * 1e3;
     world.resource_mut::<SaveWrites>().waiting.push(Unwritten {
+        leave,
         path,
         header,
         body: UnwrittenBody::Pending(Box::new(body)),
@@ -1350,6 +1397,9 @@ fn start_writer(w: &mut SaveWrites, batch: Vec<Unwritten>, shot: Option<Shot>) {
                     .map(|()| (bytes.len(), png.len()))
                     .map_err(|e| e.to_string())
             });
+            if let Some(receipt) = u.leave.filter(|_| result.is_ok()) {
+                let _ = receipt.set(u.path.clone());
+            }
             let _ = tx.send(Written { path: u.path, kind: u.kind, result, refs: u.refs, t0: u.t0, snapshot_ms: u.snapshot_ms });
         }
     }));
@@ -2022,6 +2072,74 @@ mod lambda_remap_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blocked_leave_cannot_save_after_its_wait_ends() {
+        let (mut world, path, before) = csty_save_world(fnv_save::AUTO_NAME, "");
+        world.init_resource::<crate::loading::Loading>();
+        world.init_resource::<SaveQueue>();
+        join(&mut world);
+        world.init_resource::<LeaveSave>();
+        world.resource_mut::<crate::loading::Loading>().cover = true;
+        write_saves(&mut world);
+        assert!(world.resource::<SaveWrites>().waiting.is_empty());
+        assert!(world.resource::<LeaveSave>().receipt.is_none());
+        world.remove_resource::<LeaveSave>();
+        world.resource_mut::<crate::loading::Loading>().cover = false;
+        write_saves(&mut world);
+        assert!(world.resource::<SaveWrites>().waiting.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn only_the_leave_snapshot_can_confirm_its_write() {
+        let (mut world, path, _) = csty_save_world(fnv_save::AUTO_NAME, "");
+        world.init_resource::<crate::loading::Loading>();
+        world.init_resource::<SaveLog>();
+        world.init_resource::<Messages<SaveDone>>();
+        join(&mut world);
+        let auto = SaveRequest { name: fnv_save::AUTO_NAME.into(), kind: SaveKind::Auto };
+        save_now(&mut world, &auto).unwrap();
+        world.init_resource::<LeaveSave>();
+        // A followed save can bypass the queue, even after leave was requested.
+        save_now_for_exit(&mut world, &auto).unwrap();
+        world.insert_resource(SaveQueue(vec![auto.clone(), SaveRequest { name: "other".into(), kind: SaveKind::Manual }]));
+        write_saves(&mut world);
+        world.resource_mut::<SaveQueue>().0.push(auto);
+        write_saves(&mut world);
+        let mut batch = std::mem::take(&mut world.resource_mut::<SaveWrites>().waiting);
+        assert_eq!(batch.len(), 4, "one leave snapshot, sharing the travel slot");
+        let leave = batch.pop().unwrap();
+        let finish = |world: &mut World, batch| {
+            let mut w = world.resource_mut::<SaveWrites>();
+            start_writer(&mut w, batch, None);
+            for thread in std::mem::take(&mut w.threads) {
+                thread.join().unwrap();
+            }
+            report_written(world);
+        };
+        finish(&mut world, batch);
+        assert!(world.resource::<LeaveSave>().written().is_none());
+        // The first leave timed out. Its delayed success cannot settle a second leave.
+        let first = world.remove_resource::<LeaveSave>().unwrap();
+        world.init_resource::<LeaveSave>();
+        write_saves(&mut world);
+        finish(&mut world, vec![leave]);
+        assert_eq!(first.written(), Some(&path));
+        assert!(world.resource::<LeaveSave>().written().is_none());
+        let second = world.resource_mut::<SaveWrites>().waiting.pop().unwrap();
+        finish(&mut world, vec![second]);
+        assert_eq!(world.resource::<LeaveSave>().written(), Some(&path));
+        // A file cannot be a directory. A failed write gives no success signal.
+        world.insert_resource(LeaveSave::default());
+        write_saves(&mut world);
+        let mut failed = world.resource_mut::<SaveWrites>().waiting.pop().unwrap();
+        failed.path = path.join("unwritable");
+        finish(&mut world, vec![failed]);
+        assert!(world.resource::<LeaveSave>().written().is_none());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
 
     fn engine_with_found(ids: &[u32]) -> EngineSnapshot {
         let mut e = EngineSnapshot::default();
@@ -2808,6 +2926,7 @@ mod tests {
 
         let (mut writes, bridge) = SaveWrites::new_with_bridge();
         writes.waiting.push(Unwritten {
+            leave: None,
             path: path.clone(),
             header: SaveHeader::new(SaveKind::Quick),
             body: UnwrittenBody::Bytes(b"{}".to_vec()),
@@ -2858,6 +2977,7 @@ mod tests {
         // cleared and the save still writes without a thumbnail, still without hiding UI.
         let timeout_path = dir.join("timeout.nvfsave");
         world.resource_mut::<SaveWrites>().waiting.push(Unwritten {
+            leave: None,
             path: timeout_path.clone(),
             header: SaveHeader::new(SaveKind::Quick),
             body: UnwrittenBody::Bytes(b"{}".to_vec()),
@@ -2884,6 +3004,7 @@ mod tests {
         // request 3 is active is discarded and never misattributed to save 3.
         let later_path = dir.join("later.nvfsave");
         world.resource_mut::<SaveWrites>().waiting.push(Unwritten {
+            leave: None,
             path: later_path.clone(),
             header: SaveHeader::new(SaveKind::Quick),
             body: UnwrittenBody::Bytes(b"{}".to_vec()),
