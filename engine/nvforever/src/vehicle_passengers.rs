@@ -2617,7 +2617,7 @@ fn handle_guest_coop_sync(
             if !active { state.remote_attachments.remove(&id); }
             else if state.remote_attachments.len() < 128 || state.remote_attachments.contains_key(&id) {
                 let entry = state.remote_attachments.entry(id).or_default();
-                entry.0.push(now, pos, rot, 0.);
+                entry.0.push_arrival(now, pos, rot);
                 entry.1 = now;
                 entry.2 = sit;
             }
@@ -4106,7 +4106,7 @@ fn apply_seated_actor_poses(
         }
         let poses = if guest {
             state.remote_attachments.iter().filter_map(|(&actor, (history, _, sit))| {
-                let sample = history.sample(state.attachment_clock)?;
+                let sample = history.sample_arrival(state.attachment_clock)?;
                 Some(nvf_play::codemod_p2d::AttachmentPose {
                     actor, pos: sample.pos.to_array(), rot: sample.rot.to_array(), sit: *sit,
                 })

@@ -15,6 +15,10 @@ use std::collections::VecDeque;
 pub const RENDER_DELAY: f64 = 0.055;
 /// Longest time to keep guessing ahead with no new packet (seconds).
 pub const MAX_EXTRAPOLATE: f64 = 0.5;
+/// Poses stamped as they arrive ([`VehicleReplica::push_arrival`]): the time their speed is taken
+/// over, as two alone can be any distance apart, and how long it is kept up with nothing new.
+const ARRIVAL_SPAN: f64 = 0.1;
+const ARRIVAL_AHEAD: f64 = 0.25;
 /// A jump bigger than this (game units, ~8 m) is a teleport: drop history and snap.
 pub const SNAP_DISTANCE: f32 = 8.0 / 0.0142875;
 const KEEP: usize = 8;
@@ -87,6 +91,26 @@ impl VehicleReplica {
         }
     }
 
+    /// [`VehicleReplica::push`] for poses with no time of their own, in the order they were sent:
+    /// `t` is when this one came. Of several in one frame the last counts.
+    pub fn push_arrival(&mut self, t: f64, pos: [f32; 3], rot: [f32; 4]) {
+        if self.snaps.back().is_some_and(|s| s.t == t) {
+            self.snaps.pop_back();
+        }
+        self.push(t, pos, rot, 0.0);
+    }
+
+    /// [`VehicleReplica::sample`] for those. Past the newest it goes on at the speed of the last
+    /// [`ARRIVAL_SPAN`] at least, and holds where they do not reach back that far.
+    pub fn sample_arrival(&self, now: f64) -> Option<Sample> {
+        let last = *self.snaps.back()?;
+        let ahead = now - RENDER_DELAY - last.t;
+        if ahead <= 0.0 {
+            return self.sample(now);
+        }
+        let from = self.snaps.iter().rfind(|s| last.t - s.t >= ARRIVAL_SPAN).copied().unwrap_or(last);
+        Some(run_on(from, last, ahead.min(ARRIVAL_AHEAD)))
+    }
 
     pub fn push_host(&mut self, t: f64, pos: [f32; 3], rot: [f32; 4], speed: f32, velocity: [f32; 3]) {
         if self.snaps.back().is_some_and(|s| s.t >= t) { return; }
@@ -146,25 +170,29 @@ impl VehicleReplica {
         let n = self.snaps.len();
         let b = self.snaps[n - 1];
         let a = self.snaps[n - 2];
-        let dt = (b.t - a.t).max(1e-3) as f32;
-        let limit = if b.velocity.is_some() { 0.035 } else { MAX_EXTRAPOLATE };
-        let ahead = ahead.min(limit) as f32;
-        let vel = b.velocity.unwrap_or_else(|| (b.pos - a.pos) / dt);
-        let yaw_rate = yaw_of(b.rot, a.rot) / dt;
-        // Integrate a constant turn: rotate velocity about Z as time passes.
-        let pos = if yaw_rate.abs() < 1e-4 {
-            b.pos + vel * ahead
-        } else {
-            let th = yaw_rate * ahead;
-            let (s, c) = th.sin_cos();
-            let (vx, vy) = (vel.x, vel.y);
-            let dx = (vx * s - vy * (1.0 - c)) / yaw_rate;
-            let dy = (vy * s + vx * (1.0 - c)) / yaw_rate;
-            b.pos + Vec3::new(dx, dy, vel.z * ahead)
-        };
-        let rot = Quat::from_rotation_z(yaw_rate * ahead) * b.rot;
-        Sample { pos, rot, speed_kmh: b.speed_kmh, extrapolating: true }
+        run_on(a, b, ahead.min(if b.velocity.is_some() { 0.035 } else { MAX_EXTRAPOLATE }))
     }
+}
+
+/// `ahead` seconds on from `b`, at the speed and turn rate from `a` to it.
+fn run_on(a: Snap, b: Snap, ahead: f64) -> Sample {
+    let dt = (b.t - a.t).max(1e-3) as f32;
+    let ahead = ahead as f32;
+    let vel = b.velocity.unwrap_or_else(|| (b.pos - a.pos) / dt);
+    let yaw_rate = yaw_of(b.rot, a.rot) / dt;
+    // Integrate a constant turn: rotate velocity about Z as time passes.
+    let pos = if yaw_rate.abs() < 1e-4 {
+        b.pos + vel * ahead
+    } else {
+        let th = yaw_rate * ahead;
+        let (s, c) = th.sin_cos();
+        let (vx, vy) = (vel.x, vel.y);
+        let dx = (vx * s - vy * (1.0 - c)) / yaw_rate;
+        let dy = (vy * s + vx * (1.0 - c)) / yaw_rate;
+        b.pos + Vec3::new(dx, dy, vel.z * ahead)
+    };
+    let rot = Quat::from_rotation_z(yaw_rate * ahead) * b.rot;
+    Sample { pos, rot, speed_kmh: b.speed_kmh, extrapolating: true }
 }
 
 /// Signed yaw (about +Z) taking `from` to `to`, wrapped to (-pi, pi].
@@ -200,6 +228,30 @@ mod tests {
 
     fn q_yaw(y: f32) -> [f32; 4] {
         Quat::from_rotation_z(y).to_array()
+    }
+
+    #[test]
+    fn poses_that_arrive_bunched_neither_lag_nor_fling_their_rider() {
+        let step = 1.0 / 30.0;
+        let speed = 600.0_f32;
+        let mut r = VehicleReplica::default();
+        for k in 0..=6 {
+            r.push_arrival(f64::from(k) * step, [speed * k as f32 * step as f32, 0.0, 0.0], q_yaw(0.0));
+        }
+        // Two late ones in one frame, and the next 4 ms after them.
+        let t = 8.0 * step;
+        r.push_arrival(t, [140.0, 0.0, 0.0], q_yaw(0.0));
+        r.push_arrival(t, [160.0, 0.0, 0.0], q_yaw(0.0));
+        assert!((r.sample_arrival(t + RENDER_DELAY).unwrap().pos.x - 160.0).abs() < 0.01);
+        r.push_arrival(t + 0.004, [180.0, 0.0, 0.0], q_yaw(0.0));
+        let ahead = |s: f64| r.sample_arrival(t + 0.004 + RENDER_DELAY + s).unwrap().pos.x - 180.0;
+        assert!((ahead(0.1) - 60.0).abs() < 25.0, "{}", ahead(0.1));
+        assert!((ahead(0.25) - ahead(3.0)).abs() < 0.01);
+        // Too few to tell a speed from: it holds.
+        let mut new = VehicleReplica::default();
+        new.push_arrival(0.0, [0.0; 3], q_yaw(0.0));
+        new.push_arrival(0.004, [20.0, 0.0, 0.0], q_yaw(0.0));
+        assert_eq!(new.sample_arrival(0.5).unwrap().pos.x, 20.0);
     }
 
     #[test]
