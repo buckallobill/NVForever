@@ -4653,7 +4653,7 @@ impl ScriptState {
 
     /// [`ScriptState::over_plugins`], the game's data adjusted by `tweak` before it is
     /// shared (tests that need records no plugin of theirs authors, such as casinos and Caravan cards).
-    pub(crate) fn over_plugins_with(plugins: &[fnv_esm::Plugin], tweak: impl FnOnce(&mut GameData)) -> ScriptState {
+    pub fn over_plugins_with(plugins: &[fnv_esm::Plugin], tweak: impl FnOnce(&mut GameData)) -> ScriptState {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
         let lo = fnv_esm::LoadOrder::new(plugins).unwrap();
         let schema = fnv_esm::Schema::load_dir(root.join("fnv")).unwrap();

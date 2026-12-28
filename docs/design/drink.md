@@ -39,6 +39,15 @@ from each mark meet nothing; the level ray along the heading first meets a wall 
 The unit test `the_contest_view_sees_every_drinker_across_the_counter_and_none_faces_a_wall`
 (`drink_world.rs`) checks these against the counter's outline.
 
+**Sips.** [design] `drink_stage.rs` reads each slot's `DrinkEvent::event` after the screen
+has applied the whole tick. During loading or outside the bar's interior it cuts active
+sips and skips new ones. Otherwise an eligible drinker's shrink plays one pass on
+`PlayerIdles::third` or the NPC's or puppet's `ActorIdle`. The standing drink object's link
+supplies the IDLE number, so `anim_objects::hold` attaches the prop and removes it when
+the sip ends. A hit, a fall, getting up, a lost puppet or the end of play cuts that sip
+even during a cross-fade.
+The roster and seed already reach each participant. No item is consumed or sent.
+
 **Passing out.** A drinker who passes out is tipped straight backwards, away from the counter, onto
 open floor [design].
 
@@ -49,9 +58,10 @@ light between. The stage is more than 60 from every mark and from where each bod
 nothing is within 60 at the waist but the wall's end, and the line from the chest to the camera is
 clear.
 
-**Smoke tests.** `drink-contest-solo` (the gate, the stake page, a contest against the NPCs, the
-win shot) and `drink-contest-coop-invite` (an invitation in a session, answered by nobody),
-in `tools/smoke/scenarios/`.
+**Smoke tests.** `drink-contest-solo` (the stake page and a loss against NPCs),
+`drink-contest-win` (player and NPC sips, attached props and the win shot),
+`drink-contest-gate-off` (no contest or sip) and `drink-contest-coop-invite`
+(an invitation in a session, answered by nobody) in `tools/smoke/scenarios/`.
 
 **Caps.** [design] A contest led by a guest may include the host only at stake 0: the host's game
 declines a guest's invitation with a stake above 0, and the host's guard drops a guest leader's
