@@ -4205,6 +4205,7 @@ fn apply_seated_actor_poses(
     for (&actor_ref, &(pos, _, heading, _)) in &targets {
         if let Some(phys) = world_p.phys.as_deref_mut() {
             phys.remove_npc(actor_ref);
+            phys.show_actor_at(actor_ref, pos);
         }
         if state.companions.contains_key(&actor_ref) {
             if let Some(res) = actor_p.residents.as_deref_mut() {

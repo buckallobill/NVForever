@@ -5573,6 +5573,9 @@ pub fn drive(
             }
             r.failed = true;
         }
+        if let Some(p) = phys.as_deref_mut().filter(|_| r.spawned && drawn_at == Some(Root::Current)) {
+            p.show_actor_at(r.actor.0, feet);
+        }
         if r.spawned {
             r.at_once = false;
         }

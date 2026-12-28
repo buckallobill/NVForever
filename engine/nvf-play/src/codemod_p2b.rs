@@ -2238,6 +2238,10 @@ fn ref_live_pos(sim: &SimState, phys: &PhysState, player: Option<&Player>, id: F
     if let Some(npc) = phys.npcs.get(&id.0) {
         return Some(npc.ch.feet);
     }
+    // Without a character the world's state may still have where the data placed them.
+    if let Some(&feet) = phys.actors_shown().get(&id.0) {
+        return Some(feet);
+    }
     if let Some(st) = sim.world.peek(id) {
         return Some(st.pos);
     }
@@ -2261,6 +2265,8 @@ fn collect_loaded_candidates(
     ids.extend(phys.npcs.keys().copied());
     ids.extend(phys.created.keys().copied());
     ids.extend(phys.ref_cell.keys().copied());
+    // A co-op player's stand-in the world does not have yet is no reference.
+    ids.extend(phys.actors_shown().keys().copied().filter(|&id| sim.base_of(id).is_some()));
 
     let mut out = Vec::with_capacity(ids.len());
     for raw in ids {
@@ -5513,6 +5519,38 @@ mod tests {
         // Filtered by form_type = STAT.
         let stats = filter_and_sort_spatial(candidates, [0.0; 3], 200.0, false, Some(&[*b"STAT"]), 10);
         assert_eq!(stats.iter().map(|h| h.form_id).collect::<Vec<_>>(), vec![FormId(20)]);
+    }
+
+    /// Sunny, led to a vehicle's ramp far from Goodsprings, has no character and her home cell
+    /// is not loaded: the search found nobody 20 units from her.
+    #[test]
+    fn a_led_actor_whose_home_cell_is_not_loaded_is_found_where_they_are_drawn() {
+        const SUNNY: u32 = 0x30;
+        const RAMP: [f32; 3] = [5000.0, 0.0, 10.0];
+        let mut sunny = crate::sim::placed_ref(SUNNY);
+        sunny.sig = *b"ACHR";
+        let home = sunny.pos;
+        let sim = SimState::over_placed([sunny]);
+        let mut phys = PhysState::default();
+        let ids = |hits: Vec<SpatialRefHit>| hits.iter().map(|h| h.form_id.0).collect::<Vec<_>>();
+        let near = [RAMP[0] + 20.0, RAMP[1], RAMP[2]];
+        assert!(ids(actors_in_radius(&sim, &phys, None, near, 60.0, 8)).is_empty());
+
+        phys.begin_standing_drawn();
+        phys.show_actor_at(SUNNY, RAMP);
+        assert_eq!(ids(actors_in_radius(&sim, &phys, None, near, 60.0, 8)), [SUNNY]);
+        assert_eq!(ids(refs_in_radius(&sim, &phys, None, near, 60.0, None, 8)), [SUNNY]);
+        assert!(ids(actors_in_radius(&sim, &phys, None, home, 60.0, 8)).is_empty(), "not where she was placed");
+
+        phys.show_actor_at(0xFE00_C002, RAMP);
+        assert_eq!(ids(refs_in_radius(&sim, &phys, None, near, 60.0, None, 8)), [SUNNY], "a stand-in not made yet");
+
+        // The seat, said after the residents, counts.
+        phys.show_actor_at(SUNNY, [6000.0, 0.0, 10.0]);
+        assert!(ids(actors_in_radius(&sim, &phys, None, near, 60.0, 8)).is_empty());
+        // Not drawn here any more.
+        phys.begin_standing_drawn();
+        assert!(ids(actors_in_radius(&sim, &phys, None, [6000.0, 0.0, 10.0], 60.0, 8)).is_empty());
     }
 
     #[test]

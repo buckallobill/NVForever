@@ -208,6 +208,9 @@ pub struct PhysState {
     standing: HashMap<u32, ([f32; 3], bool, f32)>,
     /// Actors drawn standing in the current place this frame ([`PhysState::standing_drawn`]).
     standing_shown: HashSet<u32>,
+    /// Where each actor drawn in the current place is this frame, by whoever draws them: the
+    /// residents, and the vehicle or rig an actor rides ([`PhysState::show_actor_at`]).
+    shown_at: HashMap<u32, [f32; 3]>,
     /// Named NVForever option `sneak-bounding-box` (off by default; #3845): shrink crouch
     /// collider height for the player and crouching human companions, synced live from
     /// `crate::player::SneakBoundingBox`.
@@ -343,6 +346,7 @@ impl PhysState {
             actor_block_radii: HashMap::new(),
             standing: HashMap::new(),
             standing_shown: HashSet::new(),
+            shown_at: HashMap::new(),
             sneak_bounding_box_fix: false,
             left: HashMap::new(),
             under_landscape: HashSet::new(),
@@ -3066,6 +3070,21 @@ impl PhysState {
     /// Keeps the cached sinks; only forgets who was drawn in the previous pass.
     pub fn begin_standing_drawn(&mut self) {
         self.standing_shown.clear();
+        self.shown_at.clear();
+    }
+
+    /// Actor `id` is drawn at `feet` in the current place this frame, until the next
+    /// [`PhysState::begin_standing_drawn`]. The last to say so counts: a vehicle's seat after
+    /// the residents. An actor led to a vehicle or carried by one has no character, and their
+    /// home cell need not be loaded, so nothing else here knows of them.
+    pub fn show_actor_at(&mut self, id: u32, feet: [f32; 3]) {
+        self.shown_at.insert(id, feet);
+    }
+
+    /// The actors drawn in the current place this frame and where
+    /// ([`PhysState::show_actor_at`]).
+    pub(crate) fn actors_shown(&self) -> &HashMap<u32, [f32; 3]> {
+        &self.shown_at
     }
 
     /// Mark actor `id` as drawn standing in the current place this frame
@@ -3145,6 +3164,7 @@ impl PhysState {
         }
         self.standing.clear();
         self.standing_shown.clear();
+        self.shown_at.clear();
         self.left.clear();
         self.loader.clear();
         let all: Vec<PhysCell> = self.cells.keys().copied().collect();
@@ -3477,6 +3497,8 @@ impl PhysState {
         staged.standing.clear();
         staged.standing_shown.clear();
         self.standing_shown.clear();
+        staged.shown_at.clear();
+        self.shown_at.clear();
         staged.left.clear();
         for id in staged.world.actor_volumes().collect::<Vec<_>>() {
             staged.world.remove_actor_volume(id);
