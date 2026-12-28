@@ -3,7 +3,7 @@
 //!
 //! - **A guest asks, the host decides.** The guest picks a companion's own hire or fire line
 //!   in its conversation menu, or gives a command on the companion wheel of a companion it
-//!   leads; its game sends that to the host as [`Msg::Line`] or [`Msg::Wheel`]
+//!   leads. Its game sends [`Msg::LineWithItems`] (older links use [`Msg::Line`]) or [`Msg::Wheel`]
 //!   ([`game::COMPANION`], table 0). The host runs the line or command in its world with
 //!   that guest's own party limits (`Game::coop_companion_line`,
 //!   `Game::coop_wheel_command`) and answers with [`Msg::Answer`] (what the guest reads in
@@ -23,9 +23,10 @@
 //!   and when the menu closes); the host checks each move (the companion holds what is
 //!   taken, the game knows what is given), does the ones that stand, answers with the moves
 //!   it did not do ([`Msg::InvRefused`], which the guest puts back) and the list as it is.
-//!   A guest's own items are in its own game: the host never sees them, so a move is as
-//!   far as the host can check it (as in a trade, the owner's game answers for its items).
-//!   The wheel's Use Stimpak is the same: the host checks, asks the guest's game to spend
+//!   As in a trade, the owner's game answers for its items. For a line on a link with
+//!   feature 9211, the guest sends a private snapshot first and receives the changes
+//!   on the same private channel, even outside Party mode.
+//!   For the wheel's Use Stimpak the host checks, asks the guest's game to spend
 //!   the item ([`Msg::Spend`], [`Msg::Spent`]) and heals only when it did.
 //! - **The host's tick.** Each frame the host gives its game who leads in the session now
 //!   (the roster's grace, a companion following its leader's stand-in, the dismissal after
@@ -36,6 +37,7 @@
 //!
 //! Log: `co-op companions: …` (requests, answers, the party's changes).
 
+use crate::coop_party::{item_chunks, items_msgs, spendable_items, Msg as PartyMsg, ITEMS_MAX};
 use crate::coop_progress::CoopProgress;
 use crate::coop_tables::{game, Tables, R, W};
 use crate::script::{with_world, ScriptState};
@@ -161,6 +163,8 @@ impl Answer {
 pub enum Msg {
     /// Guest to host: the guest picked this line of this companion.
     Line { actor: u32, info: u32 },
+    /// The line after a private snapshot. Check its length too in case a chunk was dropped.
+    LineWithItems { actor: u32, info: u32, seq: u32, count: u16 },
     /// Guest to host: the guest gave this companion a wheel command (`Command::id`).
     Wheel { actor: u32, command: u8 },
     /// Guest to host: what the guest is, for the conditions of its companions' lines and
@@ -219,6 +223,9 @@ impl Msg {
         match self {
             Msg::Line { actor, info } => {
                 w.u8(1).u32(*actor).u32(*info);
+            }
+            Msg::LineWithItems { actor, info, seq, count } => {
+                w.u8(15).u32(*actor).u32(*info).u32(*seq).u16(*count);
             }
             Msg::Wheel { actor, command } => {
                 w.u8(2).u32(*actor).u8(*command);
@@ -381,6 +388,7 @@ impl Msg {
                 }
             }
             14 => Msg::NoPlace { lost: r.u8()? != 0 },
+            15 => Msg::LineWithItems { actor: r.u32()?, info: r.u32()?, seq: r.u32()?, count: r.u16()? },
             5 => Msg::Answer {
                 actor: r.u32()?,
                 info: r.u32()?,
@@ -396,6 +404,7 @@ impl Msg {
         matches!(
             self,
             Msg::Line { .. }
+                | Msg::LineWithItems { .. }
                 | Msg::Wheel { .. }
                 | Msg::Stats { .. }
                 | Msg::Stimpak { .. }
@@ -431,9 +440,74 @@ fn take_asked(pending: &mut BTreeMap<u8, (u32, u32, f32)>, from: u8, actor: u32,
     pending.remove(&from).is_some_and(|(a, i, at)| a == actor && i == item && now - at <= SPEND_WAIT)
 }
 
+/// [design] One bounded snapshot per sender. A missing part must never make a
+/// negotiated line fall back to the host's inventory.
+#[derive(Default)]
+struct LineItems {
+    seq: u32,
+    items: BTreeMap<FormId, i32>,
+    whole: bool,
+}
+
+impl LineItems {
+    fn receive(&mut self, seq: u32, last: bool, entries: Vec<(u32, i32)>) {
+        if self.seq != seq {
+            *self = Self { seq, ..Default::default() };
+        }
+        let room = ITEMS_MAX.saturating_sub(self.items.len());
+        self.items.extend(entries.into_iter().take(room).map(|(i, n)| (FormId(i), n)));
+        self.whole = last;
+    }
+
+    fn matches(&self, seq: u32, count: u16) -> bool {
+        self.whole && self.seq == seq && self.items.len() == usize::from(count)
+    }
+}
+
+/// [design] A fresh count can still include a payment whose reply is on the way.
+/// Remember costs, never scripts or rewards (docs/spec-notes/coop-companion-items.md).
+#[derive(Default)]
+struct LineCost {
+    seq: u32,
+    latest: i32,
+    held: i32,
+}
+
+impl LineItems {
+    fn withhold(&mut self, costs: &mut BTreeMap<FormId, LineCost>) {
+        let clipped = self.items.len() == ITEMS_MAX;
+        costs.retain(|item, cost| {
+            // A consecutive pick was made after the previous final arrived.
+            if self.seq == cost.seq.wrapping_add(1) {
+                cost.held -= cost.latest;
+            }
+            cost.latest = 0;
+            let Some(n) = self.items.get_mut(item) else { return clipped && cost.held > 0 };
+            // A smaller stack can mean unrelated spending. Keep the whole
+            // debt even if the guest replenishes a partly depleted stack.
+            *n = (*n - cost.held).max(0);
+            cost.held > 0
+        });
+        self.items.retain(|_, n| *n > 0);
+    }
+
+    fn record_costs(&self, costs: &mut BTreeMap<FormId, LineCost>, changes: &[(FormId, i32)]) {
+        for &(item, delta) in changes {
+            if delta < 0 {
+                let cost = costs.entry(item).or_default();
+                cost.seq = self.seq;
+                cost.latest = -delta;
+                cost.held += cost.latest;
+            }
+        }
+    }
+}
+
 /// What the host keeps between frames.
 #[derive(Resource, Default)]
 struct HostSide {
+    items: BTreeMap<u8, LineItems>,
+    costs: BTreeMap<CharacterId, BTreeMap<FormId, LineCost>>,
     /// Each guest's stimpak the host asked its game to spend: (companion, item, when).
     pending: BTreeMap<u8, (u32, u32, f32)>,
     on: bool,
@@ -451,10 +525,63 @@ struct HostSide {
 /// What a guest keeps between frames: the perks it holds from the party.
 #[derive(Resource, Default)]
 struct GuestSide {
+    seq: u32,
+    line_sent: Option<f64>,
+    warned: bool,
+    /// First possible late change on the ordered private stream.
+    late_from: Option<u32>,
     /// The companion inventory menu this guest has open.
     inv: Option<InvSession>,
     on: bool,
     mirrored: Vec<FormId>,
+}
+
+impl GuestSide {
+    // [design] Use Party's real-time wait. Skip a number if the previous payment
+    // might still be in the snapshot. The public answer has no sequence.
+    fn begin_line(&mut self, now: f64) -> Option<u32> {
+        if let Some(at) = self.line_sent {
+            if now - at < fnv_game::coop_party::WAIT {
+                return None;
+            }
+            self.late_from.get_or_insert(self.seq);
+            self.seq = self.seq.wrapping_add(1);
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.line_sent = Some(now);
+        self.warned = false;
+        Some(self.seq)
+    }
+
+    fn refused(&mut self, seq: u32) {
+        if self.seq == seq {
+            self.line_sent = None;
+        }
+    }
+
+    fn accept_changes(&mut self, seq: u32, last: bool, empty: bool) -> bool {
+        if self.seq == seq {
+            if self.line_sent.is_none() {
+                return false;
+            }
+            if last {
+                self.line_sent = None;
+            }
+            // A rate refusal can get ahead of a line still in the host's inbox.
+            if !empty {
+                self.late_from = None;
+            }
+        } else {
+            let Some(first) = self.late_from else { return false };
+            if empty || seq.wrapping_sub(first) >= self.seq.wrapping_sub(first) {
+                return false;
+            }
+            if last {
+                self.late_from = Some(seq.wrapping_add(1));
+            }
+        }
+        true
+    }
 }
 
 /// A guest's open view of a companion's inventory: what the menu showed (and the host
@@ -717,8 +844,28 @@ fn host(
     }) {
         info!("co-op companions: {n}");
     }
-    // What the guests asked.
-    for (from, table, blob) in tables.take_actions(game::COMPANION) {
+    // [design] A replacement can start at sequence one without a gap in the peer list.
+    // Costs belong to the character and survive a change of slot.
+    for id in std::mem::take(&mut tables.companion_resets) {
+        st.items.remove(&id);
+        st.pending.remove(&id);
+        st.offered.retain(|(guest, _), _| *guest != id);
+        st.lost.remove(&id);
+        st.place_from.remove(&id);
+    }
+    // Keep the snapshot chunks and their requests in reliable stream order.
+    st.items.retain(|id, _| tables.companion_items_peers.contains(id));
+    let actions: Vec<_> = tables.actions_in.extract_if(.., |a| matches!(a.2, game::COMPANION | game::COMPANION_ITEMS)).collect();
+    for (from, table, channel, blob) in actions {
+        let with_items = tables.companion_items_peers.contains(&from);
+        if channel == game::COMPANION_ITEMS {
+            if with_items && table == 0 && from != 0 {
+                if let Some(PartyMsg::Items { seq, last, entries }) = PartyMsg::decode(&blob) {
+                    st.items.entry(from).or_default().receive(seq, last, entries);
+                }
+            }
+            continue;
+        }
         let Some(msg) = Msg::decode(&blob).filter(|m| m.from_guest()) else {
             continue;
         };
@@ -833,7 +980,34 @@ fn host(
             (Msg::InvOpen { actor } | Msg::InvMoves { actor, .. }, None) => {
                 (actor, 0, Err(Refusal::UnknownLeader))
             }
-            (Msg::Line { actor, info }, Some(ch)) => (
+            (Msg::LineWithItems { actor, info, seq, count }, leader) if with_items => {
+                let snapshot = st.items.remove(&from).filter(|s| s.matches(seq, count));
+                // At most one reply with changes per guest can wait for stream space.
+                let queued = tables.actions_out.iter().any(|(id, channel, blob)| {
+                    *id == u32::from(from) && *channel == game::COMPANION_ITEMS
+                        && matches!(PartyMsg::decode(blob), Some(PartyMsg::Items { entries, .. }) if !entries.is_empty())
+                });
+                let (result, changes) = match (leader, snapshot) {
+                    _ if queued => (Err(Refusal::Conditions("previous item changes still queued".into())), Vec::new()),
+                    (Some(ch), Some(mut snapshot)) => {
+                        let costs = st.costs.entry(ch).or_default();
+                        snapshot.withhold(costs);
+                        let (result, changes) = with_world(rt, sim, |rt| {
+                            rt.game.coop_companion_line_with_items(ch, FormId(actor), FormId(info), &snapshot.items)
+                        });
+                        snapshot.record_costs(costs, &changes);
+                        (result, changes)
+                    }
+                    (None, _) => (Err(Refusal::UnknownLeader), Vec::new()),
+                    (_, None) => (Err(Refusal::Conditions("incomplete inventory".into())), Vec::new()),
+                };
+                // Even a refusal or a line with no changes needs a final, empty reply.
+                for m in item_chunks(seq, &changes) {
+                    tables.send(u32::from(from), game::COMPANION_ITEMS, m.encode());
+                }
+                (actor, info, result.map(|joined| if joined { Answer::Joined } else { Answer::Left }))
+            }
+            (Msg::Line { actor, info }, Some(ch)) if !with_items => (
                 actor,
                 info,
                 with_world(rt, sim, |rt| {
@@ -1014,11 +1188,38 @@ fn guest(
             rt.game.coop_view = Default::default();
         }
         st.inv = None;
+        // Leaving with a pick in flight does not confirm its payment.
+        if st.line_sent.take().is_some() {
+            st.seq = st.seq.wrapping_add(1);
+        }
+        st.late_from = None;
         return;
     }
     st.on = true;
     let me = tables.me;
     let now = time.elapsed_secs();
+    let with_items = tables.companion_items_peers.contains(&0);
+    if let Some(seq) = tables.refused_companion_line.take() {
+        st.refused(seq);
+    }
+    for (from, table, blob) in tables.take_actions(game::COMPANION_ITEMS) {
+        if !with_items || from != 0 || u8::try_from(table).ok() != me {
+            continue;
+        }
+        if let Some(PartyMsg::Items { seq, last, entries }) = PartyMsg::decode(&blob) {
+            if !st.accept_changes(seq, last, entries.is_empty()) {
+                continue;
+            }
+            let changes: Vec<_> = entries.into_iter().filter(|&(_, n)| n != i32::MIN).map(|(i, n)| (FormId(i), n)).collect();
+            if !with_world(rt, sim, |rt| rt.game.party_apply_items(&changes)) {
+                say(&mut corner, tr("Some items needed for the companion payment were missing.").to_string());
+            }
+        }
+    }
+    if !st.warned && st.line_sent.is_some_and(|at| time.elapsed_secs_f64() - at >= fnv_game::coop_party::WAIT) {
+        st.warned = true;
+        say(&mut corner, tr("The host has not confirmed your companion items. Changes may still arrive.").to_string());
+    }
     for (from, _, blob) in tables.take_actions(game::COMPANION) {
         // Only the host speaks to a guest here.
         let Some(msg) = Msg::decode(&blob)
@@ -1164,6 +1365,7 @@ fn guest(
                 );
             }
             Msg::Line { .. }
+            | Msg::LineWithItems { .. }
             | Msg::Wheel { .. }
             | Msg::Stats { .. }
             | Msg::Stimpak { .. }
@@ -1233,6 +1435,14 @@ fn guest(
                 item: item.0,
             },
             Request::Inventory { actor } => Msg::InvOpen { actor: actor.0 },
+            Request::Line { actor, info } if with_items => {
+                let Some(seq) = st.begin_line(time.elapsed_secs_f64()) else { continue };
+                let items = with_world(rt, sim, |rt| spendable_items(&rt.game));
+                for m in items_msgs(seq, &items) {
+                    tables.send(0, game::COMPANION_ITEMS, m.encode());
+                }
+                Msg::LineWithItems { actor: actor.0, info: info.0, seq, count: items.len() as u16 }
+            }
             Request::Line { actor, info } => Msg::Line {
                 actor: actor.0,
                 info: info.0,
@@ -1364,8 +1574,162 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_send_releases_only_its_own_pick_at_once() {
+        let mut guest = GuestSide::default();
+        let seq = guest.begin_line(0.0).unwrap();
+        guest.refused(seq);
+        let next = guest.begin_line(0.0).unwrap();
+        assert_ne!(seq, next);
+        guest.refused(seq);
+        assert!(!guest.accept_changes(seq, true, false));
+        assert_eq!(guest.begin_line(0.0), None);
+    }
+
+    #[test]
+    fn a_dropped_pick_blocks_only_until_the_party_wait() {
+        use fnv_game::coop_party::WAIT;
+        let mut guest = GuestSide::default();
+        let seq = guest.begin_line(0.0).unwrap();
+        assert_eq!(guest.begin_line(WAIT - 0.01), None);
+        let next = guest.begin_line(WAIT).unwrap();
+        assert_eq!(next, seq + 2);
+        assert!(guest.accept_changes(next, true, true));
+        assert_eq!(guest.begin_line(WAIT), Some(next + 1));
+    }
+
+    #[test]
+    fn a_rate_refusal_can_overtake_a_late_payment() {
+        use fnv_game::coop_party::WAIT;
+        let mut guest = GuestSide::default();
+        let old = guest.begin_line(0.0).unwrap();
+        let next = guest.begin_line(WAIT).unwrap();
+        assert!(guest.accept_changes(next, true, true));
+        let current = guest.begin_line(WAIT).unwrap();
+        assert!(guest.accept_changes(old, false, false));
+        assert!(guest.accept_changes(old, true, false));
+        assert!(!guest.accept_changes(old, true, false));
+        assert_eq!(guest.begin_line(WAIT), None);
+        assert!(guest.accept_changes(current, true, false));
+    }
+
+    #[test]
+    fn one_missing_payment_cannot_buy_two_lines() {
+        let mut costs = BTreeMap::new();
+        let first = LineItems { seq: 1, items: inv(&[(3, 1)]), whole: true };
+        first.record_costs(&mut costs, &[(FormId(3), -1)]);
+        // The guest timed out and still counts the item. Even a later empty
+        // refusal does not make that item spendable again.
+        for seq in [3, 4] {
+            let mut fresh = LineItems { seq, items: inv(&[(3, 1), (4, 2)]), whole: true };
+            fresh.withhold(&mut costs);
+            assert_eq!(fresh.items, inv(&[(4, 2)]));
+        }
+        let mut paid = LineItems { seq: 5, ..Default::default() };
+        paid.withhold(&mut costs);
+        assert!(costs.is_empty());
+    }
+
+    #[test]
+    fn only_one_line_can_spend_a_guests_last_item() {
+        let mut guest = GuestSide::default();
+        let seq = guest.begin_line(0.0).unwrap();
+        assert_eq!(guest.begin_line(0.0), None);
+        assert!(!guest.accept_changes(seq - 1, true, false));
+        assert_eq!(guest.begin_line(0.0), None);
+        let reply = item_chunks(seq, &[]);
+        let [PartyMsg::Items { seq, last, entries }] = reply.as_slice() else { panic!() };
+        assert!(guest.accept_changes(*seq, *last, entries.is_empty()));
+        assert_eq!(guest.begin_line(0.0), Some(*seq + 1));
+    }
+
+    #[test]
+    fn a_settled_cost_does_not_hide_a_replacement_item() {
+        let mut costs = BTreeMap::new();
+        let mut pick = LineItems { seq: 1, items: inv(&[(3, 1)]), whole: true };
+        pick.record_costs(&mut costs, &[(FormId(3), -1)]);
+        pick.seq += 1;
+        pick.withhold(&mut costs);
+        assert_eq!(pick.items, inv(&[(3, 1)]));
+        assert!(costs.is_empty());
+    }
+
+    #[test]
+    fn a_full_stream_cannot_settle_a_line_with_only_part_of_the_changes() {
+        use nvf_coop::rel::{Reliable, MAX_UNACKED};
+        let mut guest = GuestSide::default();
+        let seq = guest.begin_line(0.0).unwrap();
+        let changes: Vec<_> = (1..=ITEMS_MAX + 1).map(|i| (FormId(i as u32), -1)).collect();
+        let mut parts = item_chunks(seq, &changes);
+        let final_part = parts.pop().unwrap();
+        let mut stream = Reliable::new();
+        for _ in 0..MAX_UNACKED - parts.len() {
+            assert!(stream.push(Vec::new()));
+        }
+        for part in parts {
+            assert!(stream.push(part.encode()));
+            let PartyMsg::Items { seq, last, .. } = part else { panic!() };
+            assert!(guest.accept_changes(seq, last, false));
+        }
+        assert!(!stream.push(final_part.encode()));
+        assert_eq!(guest.begin_line(0.0), None);
+        // If the last part does arrive late, it still counts exactly once.
+        let PartyMsg::Items { seq, last, .. } = final_part else { panic!() };
+        assert!(guest.accept_changes(seq, last, false));
+        assert!(!guest.accept_changes(seq, last, false));
+        assert!(guest.begin_line(0.0).is_some());
+    }
+
+    #[test]
+    fn a_reused_slot_can_send_its_own_first_companion_snapshot() {
+        let mut script = ScriptState::over_plugins(&[]);
+        let g = &mut script.rt.as_mut().unwrap().game;
+        let (forms, refs) = (g.world.forms, g.world.placed);
+        let world = std::mem::replace(&mut g.world, fnv_sim::World::new(forms, refs, Default::default()));
+        let mut tables = Tables { on: true, host: true, ..Default::default() };
+        tables.companion_items_peers.extend([1, 2]);
+        let part = |id, item, last| (id, 0, game::COMPANION_ITEMS, PartyMsg::Items { seq: 1, last, entries: vec![(item, 1)] }.encode());
+        tables.actions_in.extend([part(1, 3, false), part(2, 5, false)]);
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>().init_resource::<CoopProgress>().init_resource::<HostSide>()
+            .insert_resource(script).insert_resource(SimState { forms, refs, world }).insert_resource(tables).add_systems(Update, host);
+        app.update();
+        let mut st = app.world_mut().resource_mut::<HostSide>();
+        assert_eq!(st.items[&1].items, inv(&[(3, 1)]));
+        st.pending.insert(1, (7, 8, 0.0));
+        st.offered.insert((1, 7), vec![9]);
+        st.costs.entry(42).or_default().entry(FormId(3)).or_default().held = 1;
+        // Leave and join before the next host tick, with the same negotiated IDs.
+        let mut tables = app.world_mut().resource_mut::<Tables>();
+        tables.companion_resets.insert(1);
+        tables.actions_in.push(part(1, 4, true));
+        app.update();
+        let st = app.world().resource::<HostSide>();
+        assert!(st.items[&1].matches(1, 1));
+        assert_eq!(st.items[&1].items, inv(&[(4, 1)]));
+        assert_eq!(st.items[&2].items, inv(&[(5, 1)]));
+        assert!(!st.pending.contains_key(&1) && !st.offered.contains_key(&(1, 7)));
+        assert_eq!(st.costs[&42][&FormId(3)].held, 1);
+    }
+
+    #[test]
+    fn a_companion_line_needs_its_own_complete_inventory() {
+        let mut snapshot = LineItems::default();
+        assert!(!snapshot.matches(0, 0));
+        snapshot.receive(1, false, vec![(3, 1)]);
+        assert!(!snapshot.matches(1, 1));
+        snapshot.receive(1, true, vec![(4, 2)]);
+        assert!(snapshot.matches(1, 2));
+        assert!(!snapshot.matches(2, 2));
+        snapshot.receive(2, true, vec![(4, 1)]);
+        assert!(!snapshot.matches(2, 2), "missing first part");
+        snapshot.receive(3, true, vec![]);
+        assert!(snapshot.matches(3, 0));
+    }
+
+    #[test]
     fn every_message_comes_back_whole() {
         let all = [
+            Msg::LineWithItems { actor: 3, info: 4, seq: 5, count: 110 },
             Msg::Line {
                 actor: 0x0010_4E85,
                 info: 0x0015_F30D,

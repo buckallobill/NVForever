@@ -135,6 +135,7 @@ pub mod dialogue;
 pub mod dialogue_edits;
 pub mod difficulty;
 pub mod experience;
+pub mod engine_box;
 pub mod ext_save;
 pub mod observe_job;
 pub mod functions;

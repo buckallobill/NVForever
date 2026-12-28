@@ -86,6 +86,9 @@ pub fn relay(from: u8, mut action: Action) -> Action {
 pub trait GameRule: Send + Sync {
     /// `from` is the guest by its address; `ctx.last` is its last accepted state.
     fn check(&self, ctx: &Ctx, from: u8, table: u32, blob: &[u8]) -> Verdict;
+
+    /// A dropped request may need a refusal. Its blob has not passed the game's checks.
+    fn rate_limited(&self, _from: u8, _table: u32, _blob: &[u8]) {}
 }
 
 /// A rule that takes every blob (a game with only the rate to keep).
@@ -143,6 +146,7 @@ impl Rule for Actions {
         let Some(from) = ctx.from_id else { return Verdict::Drop(Reason::Rule("action from no guest")) };
         let Some((rate, rule)) = self.games.get(&a.game) else { return Verdict::Drop(Reason::Rule("action of no known game")) };
         if !self.within_rate(from, a.game, *rate, ctx.now) {
+            rule.rate_limited(from, a.table, &a.blob);
             return Verdict::Drop(Reason::Rate);
         }
         rule.check(ctx, from, a.table, &a.blob)

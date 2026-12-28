@@ -1088,6 +1088,7 @@ name = "Français"
 "Quest sync is off with this host" = "La synchro des quêtes est désactivée avec cet hôte"
 "Quest sync is on: kept from your last visit to this host" = "Synchro des quêtes activée : conservée de votre dernière visite chez cet hôte"
 "Quest sync is off: kept from your last visit to this host" = "Synchro des quêtes désactivée : conservée de votre dernière visite chez cet hôte"
+"Share quest progress with the host? If you do, the quests you do together also count in your own save. If you don't, you still get their rewards. You can change this at any time in the Co-op menu." = "Partager la progression des quêtes avec l'hôte ? Si oui, les quêtes faites ensemble comptent dans votre sauvegarde. Sinon, vous avez quand même les récompenses. Modifiable dans le menu Coop."
 # [design; engine/nvf-play/src/lobby.rs, crates/fnv-game/src/coop_questlines.rs, engine/nvf-play/src/pipboy/data.rs and engine/nvforever/src/coop.rs] Co-op quest sync: a guest's Quest Sync button, the Questlines menu with its confirm box, the host's lobby list and the Pip-Boy line. {state}, {n}, {name}, {names}, {line}, {these}, {list}, {what} and {stay} are filled in.
 "Quest Sync: {state}" = "Synchro des quêtes : {state}"
 "Quest progression sync: whether the host's quest progress also counts in your own save." = "Synchronisation des quêtes : si la progression de l'hôte compte aussi dans votre propre sauvegarde."

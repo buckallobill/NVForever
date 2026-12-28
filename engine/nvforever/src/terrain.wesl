@@ -335,16 +335,17 @@ fn layer_normal_grad(k: u32, instance_index: u32, uv: vec2<f32>, dx: vec2<f32>, 
     }
 }
 
-// Height blending's reads beside the ordinary ones. The base's diffuse once more, as
-// pbr_input_from_standard_material reads it (same texture, sampler, coordinate and bias:
-// texels already in cache), for its colour before the tint, which the height is taken from.
-@if(TERRAIN_HEIGHT_BLEND) fn base_diffuse(instance_index: u32, uv: vec2<f32>) -> vec4<f32> {
+// Height blending's reads beside the ordinary ones. The base's diffuse once more with
+// explicit gradients (`dx`, `dy`: the coordinate's screen derivatives scaled by the view's
+// mip bias, as in [`layer_diffuse_grad`]): it sits inside a zero-share branch, and the
+// explicit gradient keeps the mip level defined when neighbouring fragments skip the read.
+@if(TERRAIN_HEIGHT_BLEND) fn base_diffuse(instance_index: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
     @if(BINDLESS) {
         let slot = material_slot(instance_index);
-        return textureSampleBias(bindless_textures_2d[material_indices[slot].base_color_texture], bindless_samplers_filtering[material_indices[slot].base_color_sampler], uv, view.mip_bias);
+        return textureSampleGrad(bindless_textures_2d[material_indices[slot].base_color_texture], bindless_samplers_filtering[material_indices[slot].base_color_sampler], uv, dx, dy);
     }
     @if(!BINDLESS) {
-        return textureSampleBias(pbr_bindings::base_color_texture, pbr_bindings::base_color_sampler, uv, view.mip_bias);
+        return textureSampleGrad(pbr_bindings::base_color_texture, pbr_bindings::base_color_sampler, uv, dx, dy);
     }
 }
 
@@ -1047,28 +1048,30 @@ fn fragment(
             }
             @if(!TERRAIN_PARALLAX) {
                 let params = height_params(in.instance_index);
-                let base_raw = base_diffuse(in.instance_index, uv);
-                var texels = array<vec4<f32>, 6>(vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
                 var paint = array<f32, 6>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-                var layer_n = array<vec3<f32>, 6>(plain, plain, plain, plain, plain, plain);
                 for (var k = 0u; k < n; k += 1u) {
-                    let texel = layer_diffuse(k, in.instance_index, uv);
-                    texels[k] = texel;
                     paint[k] = saturate(opacity[k]);
-                    @if(VERTEX_TANGENTS) if (counts.y & (1u << k)) != 0u {
-                        layer_n[k] = apply_normal_mapping(layer_normal_flags(standard.flags, counts.y, k), tbn, false, is_front, layer_normal(k, in.instance_index, uv));
-                    }
                 }
-                var w = terrain_ordered_shares(paint, n);
+                let w = terrain_ordered_shares(paint, n);
+                let bias_scale = exp2(view.mip_bias);
+                let uv_dx = height_dx * bias_scale;
+                let uv_dy = height_dy * bias_scale;
+                var texels = array<vec4<f32>, 6>(vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
                 // One reference read per contributing texture, global or local. Heights
                 // use raw decoded colour before tint. A base without a texture is flat.
+                // Exact zero shares skip their diffuse fetches (tiny shares count); the
+                // gated reads use explicit gradients (#2868) so mip selection stays defined
+                // when neighbouring fragments skip a share.
                 var height = array<f32, 7>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
                 if w[0] > 0.0 && (standard.flags & STANDARD_MATERIAL_FLAGS_BASE_COLOR_TEXTURE_BIT) != 0u {
+                    let base_raw = base_diffuse(in.instance_index, uv, uv_dx, uv_dy);
                     height[0] = terrain_height(base_raw.rgb, base_reference(in.instance_index, uv, height_dx, height_dy, params.z), params.y);
                 }
                 for (var k = 0u; k < n; k += 1u) {
                     if w[k + 1u] > 0.0 {
-                        height[k + 1u] = terrain_height(texels[k].rgb, layer_reference(k, in.instance_index, uv, height_dx, height_dy, params.z), params.y);
+                        let texel = layer_diffuse_grad(k, in.instance_index, uv, uv_dx, uv_dy);
+                        texels[k] = texel;
+                        height[k + 1u] = terrain_height(texel.rgb, layer_reference(k, in.instance_index, uv, height_dx, height_dy, params.z), params.y);
                     }
                 }
                 let f = terrain_height_weights(w, height, params.x);
@@ -1081,11 +1084,19 @@ fn fragment(
                     }
                 }
                 // Colour and normal with the same weights; the normal made unit length once.
+                // A layer the height weights leave at zero skips its normal fetch too.
                 colour = f[0] * colour;
                 normal = f[0] * normal;
                 for (var k = 0u; k < n; k += 1u) {
-                    colour += f[k + 1u] * (texels[k].rgb * tint * standard.base_color.rgb);
-                    normal += f[k + 1u] * layer_n[k];
+                    let fk = f[k + 1u];
+                    if fk > 0.0 {
+                        colour += fk * (texels[k].rgb * tint * standard.base_color.rgb);
+                        var layer_n = plain;
+                        @if(VERTEX_TANGENTS) if (counts.y & (1u << k)) != 0u {
+                            layer_n = apply_normal_mapping(layer_normal_flags(standard.flags, counts.y, k), tbn, false, is_front, layer_normal_grad(k, in.instance_index, uv, uv_dx, uv_dy));
+                        }
+                        normal += fk * layer_n;
+                    }
                 }
                 pbr_input.material.base_color = vec4(colour, 1.0);
                 pbr_input.N = select(plain, normalize(normal), dot(normal, normal) > 1e-12);

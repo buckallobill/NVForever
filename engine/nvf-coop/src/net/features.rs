@@ -12,11 +12,13 @@ pub(super) const GUEST_PLACE: u32 = 5942;
 pub(super) const RESTART: u32 = 5908;
 pub(super) const PARTY_GUEST_MENU: u32 = 8122;
 pub(super) const ITEM_USE: u32 = 7758;
+pub(super) const SCENE_CLONES: u32 = 9437;
 pub(super) const SNEAK: u32 = 8176;
 pub(super) const CHAT: u32 = 8124;
 /// A relayed Party-mode box carries its text's numbers (#8621): sent only to a guest that
 /// has it; one without gets the box as before and shows the text as written.
 pub(super) const PARTY_BOX_VARS: u32 = 8621;
+pub(super) const COMPANION_ITEMS: u32 = 9211;
 /// Early quest completion rewards (#8652): host-only [`super::Msg::RewardEarly`] on the
 /// kind-32 lane, sent in three copies so guests get quest XP/caps at once, and the award
 /// number on the reliable [`crate::progress::Progress::Reward`] that pays the rest.
@@ -74,10 +76,12 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         8119 => Some("Friendly Fire Effects"),
         8120 => Some("Quest Log Sync"),
         PARTY_GUEST_MENU => Some("Party Guest Menu"),
+        SCENE_CLONES => Some("Temporary Scene Clones"),
         CHAT => Some("Co-op Chat"),
         8167 => Some("Party Host Busy"),
         RADIO_SYNC => Some("Radio Sync"),
         PARTY_BOX_VARS => Some("Party Box Numbers"),
+        COMPANION_ITEMS => Some("Companion Dialogue Items"),
         10012 => Some("Guest Quest Tools"),
         REWARD_EARLY => Some("Early Quest Rewards"),
         VATS_STYLE_LOCK => Some("V.A.T.S. Style Lock"),
@@ -235,10 +239,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scene_clones_require_matching_optional_offers() {
+        let current = Offer::default();
+        let mut older = current.clone();
+        older.features.iter_mut().find(|f| f.id == SCENE_CLONES).unwrap().revision = 1;
+        assert!(!older.select(&current).unwrap().has(SCENE_CLONES));
+        assert!(!current.select(&older).unwrap().has(SCENE_CLONES));
+        older.without(SCENE_CLONES);
+        assert!(current.select(&current).unwrap().has(SCENE_CLONES));
+        assert!(!older.select(&current).unwrap().has(SCENE_CLONES));
+        assert!(!current.select(&older).unwrap().has(SCENE_CLONES));
+    }
+
+    #[test]
     fn every_local_feature_has_a_name() {
         for feature in LOCAL {
             assert!(feature_name(feature.id).is_some_and(|name| !name.trim().is_empty()), "unnamed feature {}", feature.id);
         }
+    }
+
+    #[test]
+    fn companion_items_require_agreement_in_both_directions() {
+        let current = Offer::default();
+        let mut older = current.clone();
+        older.without(COMPANION_ITEMS);
+        assert!(current.select(&current).unwrap().has(COMPANION_ITEMS));
+        assert!(!current.select(&older).unwrap().has(COMPANION_ITEMS));
+        assert!(!older.select(&current).unwrap().has(COMPANION_ITEMS));
     }
 
     #[test]

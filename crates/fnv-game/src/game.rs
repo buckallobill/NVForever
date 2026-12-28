@@ -2710,6 +2710,8 @@ pub struct Game<'a> {
     pub box_callback: Option<fnv_script::vm::XVal>,
     next_box_callback: Option<fnv_script::vm::XVal>,
     queued_box_callbacks: BTreeMap<u64, fnv_script::vm::XVal>,
+    /// NVForever's own questions (`crate::engine_box`), by showing: the button pressed.
+    pub(crate) engine_boxes: BTreeMap<u64, Option<usize>>,
     pub answered_box_callbacks: Vec<(fnv_script::vm::XVal, i32)>,
     /// The rounds in the player's magazine, as the engine's combat has them (None without
     /// the engine).
@@ -3035,7 +3037,8 @@ pub struct Game<'a> {
     /// (another player's actor that walked into a perk trigger or a trigger that only sets
     /// the world up, [`Game::coop_shared_trigger`]): the script's `player` is
     /// that player for `HasPerk`, and what it shows or plays for "the player" goes to that
-    /// player alone ([`Game::coop_notices`]). Not set for random encounters.
+    /// player alone ([`Game::coop_notices`]). A random encounter's trigger is run so too;
+    /// its blocks nobody walks into (GameMode) are not.
     pub coop_acting: Option<FormId>,
     /// A co-op host's: messages and sounds scripts showed or played for one other player,
     /// for the network side to send to that player (`crate::coop::CoopNotice`).
@@ -3059,6 +3062,10 @@ pub struct Game<'a> {
     /// quests, so this player talks only to trade, to play and to change chips at a casino's
     /// cashier ([`Game::guest_lines`]) and no script starts a conversation with it.
     pub coop_guest: bool,
+    /// Host alias to local scene clone for this session only.
+    pub(crate) coop_scene_clones: BTreeMap<FormId, FormId>,
+    pub(crate) coop_scene_refs: BTreeMap<FormId, crate::ext_state::nvse_data::GuestScene>,
+    pub coop_scene_partition: bool,
     pub coop_no_friendly_fire: bool,
     /// The host's roster, for hit presentation on a guest.
     pub coop_hit_companions: std::collections::BTreeSet<FormId>,
@@ -4940,6 +4947,7 @@ impl<'a> Game<'a> {
             box_callback: None,
             next_box_callback: None,
             queued_box_callbacks: BTreeMap::new(),
+            engine_boxes: BTreeMap::new(),
             answered_box_callbacks: Vec::new(),
             other: Default::default(),
             repair_entry_events: Default::default(),
@@ -5089,6 +5097,9 @@ impl<'a> Game<'a> {
             coop_trigger_run: None,
             guest_quest_pass: false,
             coop_guest: false,
+            coop_scene_clones: BTreeMap::new(),
+            coop_scene_refs: BTreeMap::new(),
+            coop_scene_partition: false,
             coop_no_friendly_fire: false,
             coop_hit_companions: Default::default(),
             coop_disarms: BTreeSet::new(),
@@ -5333,10 +5344,10 @@ impl<'a> Game<'a> {
                 self.queue_code_mod_event(event);
             }
         }
-        // The items a party-mode talk gives or takes are one guest's, not the party's
-        // hand-outs nor the host's acquisitions (`crate::coop_party`).
+        // A Party talk or companion line returns the guest's gains in its item changes.
+        // The inventory can be there even before the guest's traits arrive.
         let acquired = match kind {
-            EventKind::ItemAdded { to: FormId::PLAYER_REF, item, count, .. } if self.party.acting.is_none() => Some((item, count)),
+            EventKind::ItemAdded { to: FormId::PLAYER_REF, item, count, .. } if !self.party.guest_items => Some((item, count)),
             _ => None,
         };
         // A script run's quest and exchanges, for its co-op hand-outs.
@@ -8022,24 +8033,25 @@ impl<'a> Game<'a> {
     /// [`Game::ref_event`] without the NVSE event handlers: the reference's own blocks
     /// only, for an event whose blocks take a `subject` its handlers are not given.
     pub(crate) fn ref_blocks(&mut self, r: FormId, event: u16, mut subject: Option<Value>, mut action_ref: Option<FormId>) -> bool {
-        // Another player's hit, kill or step into a co-op random encounter is the
-        // player's (`crate::coop`, the encounter notes): `OnHit player`, `OnDeath player`
-        // and `OnTriggerEnter player` take it, while keeping the host's perks, messages
-        // and sounds as before.
+        // Another player's hit or kill in a co-op random encounter is the player's
+        // (`crate::coop`, the encounter notes): `OnHit player` and `OnDeath player` take
+        // it, with the host's perks, messages and sounds.
         // A guest stepping into a perk trigger (`Game::coop_perk_trigger`) runs
         // `OnTriggerEnter player` / `OnTrigger player` on that player's behalf: its
         // `HasPerk` and what it shows or plays for the player are that player's
         // ([`Game::coop_acting`]). So does one stepping into or out of a trigger that only
-        // sets the world up (`Game::coop_shared_trigger`, #6200). In both the action
+        // sets the world up (`Game::coop_shared_trigger`, #6200), a random encounter's
+        // among them (#8260). In both the action
         // reference stays the guest's own actor: a script that hurts or moves whoever
         // walked in must not do it to the host's player.
         let trigger_event = matches!(event, crate::game::event::ON_TRIGGER_ENTER | crate::game::event::ON_TRIGGER);
         let perk_trigger = trigger_event && self.coop_perk_trigger(r);
-        let shared_trigger = (trigger_event || event == crate::game::event::ON_TRIGGER_LEAVE) && self.coop_shared_trigger(r);
+        let volume_event = trigger_event || event == crate::game::event::ON_TRIGGER_LEAVE;
+        let shared_trigger = volume_event && self.coop_shared_trigger(r);
         let for_guest = perk_trigger || shared_trigger;
         let mut acting = None;
         // In Party mode a guest's hit or kill counts as the player's on any world actor.
-        if self.coop_encounter(r) || for_guest || self.party_hit_counts(event) {
+        if (self.coop_encounter(r) && !volume_event) || for_guest || self.party_hit_counts(event) {
             if let Some(Value::Ref(a)) = subject {
                 if self.is_coop_actor(FormId(a)) {
                     if for_guest {
@@ -9118,7 +9130,7 @@ impl<'a> Game<'a> {
         }
     }
 
-    fn enqueue_box(&mut self, message: FormId, buttons: usize, formless: Option<FormlessBox>, callback: Option<fnv_script::vm::XVal>) {
+    pub(crate) fn enqueue_box(&mut self, message: FormId, buttons: usize, formless: Option<FormlessBox>, callback: Option<fnv_script::vm::XVal>) {
         self.align_queued();
         let mut entry = self.next_queued(Some(buttons));
         entry.formless = formless;
@@ -9228,6 +9240,12 @@ impl<'a> Game<'a> {
                 let q = &mut self.queued[0];
                 let boxed = q.formless.as_mut().unwrap();
                 boxed.state.pressed = Some(button);
+                let serial = q.serial;
+                if self.answer_engine_box(serial, button) {
+                    return;
+                }
+                let q = &mut self.queued[0];
+                let boxed = q.formless.as_mut().unwrap();
                 if self.code_mod_events.as_mut().is_some_and(|state| state.answer_box(q.serial, button as u32)) {
                     return;
                 }
@@ -12466,13 +12484,12 @@ impl<'a> Game<'a> {
         let clone_sequence_floor = (!retired_scene_bases.is_empty()).then_some(self.clone_seq);
         let mut queued = self.queued.clone();
         let mut boxes = self.boxes.clone();
-        if let Some(state) = &self.code_mod_events {
-            for (i, entry) in self.queued.iter().enumerate().rev() {
-                if state.boxes.contains_key(&entry.serial) {
-                    queued.remove(i);
-                    if i < boxes.len() {
-                        boxes.remove(i);
-                    }
+        for (i, entry) in self.queued.iter().enumerate().rev() {
+            let code_mods = self.code_mod_events.as_ref().is_some_and(|state| state.boxes.contains_key(&entry.serial));
+            if code_mods || self.engine_boxes.contains_key(&entry.serial) {
+                queued.remove(i);
+                if i < boxes.len() {
+                    boxes.remove(i);
                 }
             }
         }

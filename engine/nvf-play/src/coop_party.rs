@@ -468,10 +468,21 @@ impl Msg {
     }
 }
 
+/// Only units that a later removal can take, in FormID order.
+pub(crate) fn spendable_items(g: &fnv_game::Game) -> Vec<(FormId, i32)> {
+    g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref())
+        .map(|inv| inv.free_iter().take(ITEMS_MAX).collect()).unwrap_or_default()
+}
+
 /// A guest's items as the messages that carry them: at most [`ITEMS_MAX`] kinds, the
 /// whole list marked `last` on the final one (an empty list is one empty message).
 pub fn items_msgs(seq: u32, items: &[(FormId, i32)]) -> Vec<Msg> {
-    let items = &items[..items.len().min(ITEMS_MAX)];
+    item_chunks(seq, &items[..items.len().min(ITEMS_MAX)])
+}
+
+/// A line can both take and give items, so its changes need not fit a snapshot.
+/// Mark only the very last part, even when the changes span more than ITEMS_MAX.
+pub(crate) fn item_chunks(seq: u32, items: &[(FormId, i32)]) -> Vec<Msg> {
     let mut chunks: Vec<&[(FormId, i32)]> = items.chunks(ITEMS_PER_MSG).collect();
     if chunks.is_empty() {
         chunks.push(&[]);
@@ -584,6 +595,9 @@ fn talks(
 fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &mut Held) {
     if g.party.on != party {
         info!("party mode: {} for this host: another player's hit or kill is the player's in a world actor's OnHit and OnDeath blocks", if party { "on" } else { "off" });
+        if !party {
+            g.party.clear_hires();
+        }
         g.party.on = party;
     }
     g.party.spots = tables.spots.iter().map(|(&id, &(space, feet))| (id, (FormId(space), feet))).collect();
@@ -843,8 +857,7 @@ fn guest_talks(
         held.seq = held.seq.wrapping_add(1);
         let seq = held.seq;
         if !matches!(req, Request::Leave) {
-            let mut items: Vec<(FormId, i32)> = g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).map(|i| i.iter().filter(|(_, n)| *n > 0).collect()).unwrap_or_default();
-            items.sort_by_key(|(i, _)| i.0);
+            let items = spendable_items(g);
             let told = g.party_my_traits();
             let (perks, reps) = (told.perks.iter().map(|(p, r)| (p.0, *r)).collect(), told.reps.iter().map(|(r, [i, f])| (r.0, *i, *f)).collect());
             tables.send(0, game::PARTY, Msg::Stats { stats: told.stats, perks, reps }.encode());
@@ -1269,11 +1282,13 @@ mod tests {
     const CLERK: FormId = FormId(0x320);
     const SHOP: FormId = FormId(0x200);
     const DELIVER: FormId = FormId(0xA03);
+    const HIRE: u32 = 0xA06;
+    const DISMISS: u32 = 0xA05;
 
     /// A clerk in a shop with a greeting, a chat, a goodbye and a delivery: offered to a player
     /// holding a token (`GetItemCount >= 1` on the target), its result takes the token and
     /// gives five of the pay.
-    fn clerk_plugin() -> fnv_esm::Plugin {
+    fn clerk_plugin(companion: bool) -> fnv_esm::Plugin {
         use fnv_esm::raw::{write_subrecords, Subrecord};
         let sub = |sig: &[u8; 4], data: Vec<u8>| Subrecord { sig: *sig, data, extended: false };
         let z = |text: &str| [text.as_bytes(), &[0]].concat();
@@ -1311,6 +1326,22 @@ mod tests {
             [record(b"DIAL", form, &subs), group(form.to_le_bytes(), 7, &record(b"INFO", info, &line))].concat()
         };
         let deliver = unit(&[call(0x1052, 2, 1), call(0x1002, 3, 5)].concat(), &[FormId::PLAYER_REF.0, TOKEN.0, PAY.0]);
+        // Two synthetic companion lines. Joining and leaving each cost one token.
+        let paid_line = |info, name: &str, join: u32| {
+            if !companion {
+                return Vec::new();
+            }
+            let mut code = call(0x1052, 2, 1);
+            // SetPlayerTeammate on the clerk in reference slot 3, as in
+            // fnv-game's synthetic Party fixture.
+            for word in [0x1Cu16, 3, 0x11C5, 7, 1] {
+                code.extend(word.to_le_bytes());
+            }
+            code.push(b'n');
+            code.extend(id(join));
+            let result = unit(&code, &[FormId::PLAYER_REF.0, TOKEN.0, CLERK.0]);
+            topic(0x934 + join, name, 0, 2, info, 0, Some(holds_token.clone()), result)
+        };
         let misc = |form: u32, edid: &str| record(b"MISC", form, &[sub(b"EDID", z(edid)), sub(b"DATA", [1i32.to_le_bytes(), 0f32.to_le_bytes()].concat())]);
         let npc = |form: u32, edid: &str| record(b"NPC_", form, &[sub(b"EDID", z(edid))]);
         let quest = record(b"QUST", 0x900, &[sub(b"EDID", z("ShopQuest")), sub(b"DATA", vec![1, 50, 0, 0, 0, 0, 0, 0])]);
@@ -1328,8 +1359,10 @@ mod tests {
                 &[
                     topic(0x930, "GREETING", 0, 0, 0xA01, 0, None, end()),
                     topic(0x931, "GOODBYE", 1, 0, 0xA02, 1, None, end()),
-                    topic(0x932, "ShopDeliver", 0, 2, DELIVER.0, 0, Some(holds_token), deliver),
+                    topic(0x932, "ShopDeliver", 0, 2, DELIVER.0, 0, Some(holds_token.clone()), deliver),
                     topic(0x933, "ShopChat", 0, 2, 0xA04, 0, None, end()),
+                    paid_line(HIRE, "ShopHire", 1),
+                    paid_line(DISMISS, "ShopDismiss", 0),
                 ]
                 .concat(),
             ),
@@ -1342,7 +1375,11 @@ mod tests {
     /// One player's game with [`talks`], as the engine keeps it: the played world in
     /// [`SimState`], an empty stand-in in the game.
     fn player_app(host: bool) -> App {
-        let mut script = ScriptState::over_plugins(&[clerk_plugin()]);
+        player_with_clerk(host, false)
+    }
+
+    fn player_with_clerk(host: bool, companion: bool) -> App {
+        let mut script = ScriptState::over_plugins(&[clerk_plugin(companion)]);
         let rt = script.rt.as_mut().unwrap();
         let (forms, refs) = (rt.game.world.forms, rt.game.world.placed);
         let world = std::mem::replace(&mut rt.game.world, fnv_sim::World::new(forms, refs, Default::default()));
@@ -1412,13 +1449,143 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_charge_and_a_smaller_stack_cannot_pay_for_a_second_line() {
+        use crate::coop_companions::{CoopCompanionsPlugin, Msg as C};
+        use crate::coop_progress::CoopProgress;
+        let mut app = player_with_clerk(true, true);
+        let mut progress = CoopProgress::default();
+        progress.connected.insert(1);
+        progress.joint_peers.insert(1, (7, false));
+        progress.peer_spots.insert(1, (SHOP.0, [100.0, 0.0, 0.0]));
+        let stand = play(&mut app, |g| g.world.place(FormId::PLAYER_BASE, Some(SHOP), [100.0, 0.0, 0.0], [0.0; 3], 1).unwrap());
+        progress.peer_actors.insert(1, stand);
+        app.insert_resource(progress).init_resource::<Time<Real>>().add_plugins(CoopCompanionsPlugin);
+        app.world_mut().resource_mut::<Tables>().companion_items_peers.push(1);
+        let pick = |app: &mut App, seq, info, n| {
+            let snapshot = Msg::Items { seq, last: true, entries: vec![(TOKEN.0, n)] };
+            let line = C::LineWithItems { actor: CLERK.0, info, seq, count: 1 };
+            app.world_mut().resource_mut::<Tables>().actions_in.extend([
+                (1, 0, game::COMPANION_ITEMS, snapshot.encode()),
+                (1, 0, game::COMPANION, line.encode()),
+            ]);
+            app.update();
+            let out = &app.world().resource::<Tables>().actions_out;
+            out.iter().find_map(|(to, channel, blob)| {
+                if *to != 1 || *channel != game::COMPANION_ITEMS {
+                    return None;
+                }
+                match Msg::decode(blob)? {
+                    Msg::Items { seq: s, last: true, entries } if s == seq => Some(entries),
+                    _ => None,
+                }
+            }).unwrap()
+        };
+        assert_eq!(pick(&mut app, 1, HIRE, 2), [(TOKEN.0, -1)]);
+        assert!(pick(&mut app, 3, DISMISS, 2).is_empty(), "first reply still queued");
+        app.world_mut().resource_mut::<Tables>().actions_out.clear();
+        assert!(pick(&mut app, 4, DISMISS, 1).is_empty(), "one spent elsewhere");
+        assert_eq!(play(&mut app, |g| g.coop_party.leader_of(CLERK)), Some(7));
+        assert_eq!(pick(&mut app, 5, DISMISS, 2), [(TOKEN.0, -1)]);
+        assert_eq!(play(&mut app, |g| g.coop_party.leader_of(CLERK)), None);
+        // Neither debit is confirmed. A partial dip and refill cannot free one.
+        app.world_mut().resource_mut::<Tables>().actions_out.clear();
+        assert!(pick(&mut app, 7, HIRE, 1).is_empty());
+        assert!(pick(&mut app, 8, HIRE, 2).is_empty());
+        assert_eq!(pick(&mut app, 9, HIRE, 3), [(TOKEN.0, -1)]);
+    }
+
+    #[test]
+    fn a_late_short_payment_reports_only_units_taken_and_warns_the_guest() {
+        use crate::corner_messages::CornerMessages;
+        use fnv_game::trace::EventKind;
+        let mut app = player_app(false);
+        app.init_resource::<Time<Real>>().init_resource::<CornerMessages>().add_plugins(crate::coop_companions::CoopCompanionsPlugin);
+        app.world_mut().resource_mut::<Tables>().companion_items_peers.push(0);
+        give(&mut app, TOKEN, 3);
+        play(&mut app, |g| {
+            assert!(g.world.get(FormId::PLAYER_REF).unwrap().inventory.as_mut().unwrap().mark_live(TOKEN));
+            g.coop_view.out.push(fnv_game::coop_companions::Request::Line { actor: CLERK, info: DELIVER });
+        });
+        app.update();
+        let seq = app.world().resource::<Tables>().actions_out.iter().find_map(|(_, channel, blob)| {
+            if *channel != game::COMPANION_ITEMS {
+                return None;
+            }
+            let Msg::Items { seq, entries, .. } = Msg::decode(blob)? else { return None };
+            assert_eq!(entries, [(TOKEN.0, 2)]);
+            Some(seq)
+        }).unwrap();
+        assert_eq!(app.world().resource::<CornerMessages>().total(), 0);
+        app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs_f64(fnv_game::coop_party::WAIT));
+        app.update();
+        assert_eq!(app.world_mut().resource_mut::<CornerMessages>().clear(), 1);
+        app.update();
+        assert_eq!(app.world().resource::<CornerMessages>().total(), 0);
+        let mark = play(&mut app, |g| {
+            assert_eq!(g.world.remove_item(FormId::PLAYER_REF, TOKEN, 1).unwrap(), 1);
+            g.events.len()
+        });
+        let late = Msg::Items { seq, last: true, entries: vec![(TOKEN.0, -2)] };
+        app.world_mut().resource_mut::<Tables>().actions_in.push((0, 1, game::COMPANION_ITEMS, late.encode()));
+        app.update();
+        assert_eq!(carried(&mut app, TOKEN), 1, "the live unit stays");
+        assert_eq!(app.world().resource::<CornerMessages>().total(), 1);
+        let removed = play(&mut app, |g| g.events[mark..].iter().filter_map(|e| match e.kind {
+            EventKind::ItemRemoved { item: TOKEN, count, .. } => Some(count),
+            _ => None,
+        }).collect::<Vec<_>>());
+        assert_eq!(removed, [1]);
+    }
+
+    #[test]
+    fn a_late_companion_payment_changes_the_played_inventory_but_cannot_release_a_new_pick() {
+        use crate::coop_companions::CoopCompanionsPlugin;
+        use fnv_game::coop_companions::Request as Ask;
+        let mut app = player_app(false);
+        app.init_resource::<Time<Real>>().add_plugins(CoopCompanionsPlugin);
+        app.world_mut().resource_mut::<Tables>().companion_items_peers.push(0);
+        let pick = |app: &mut App| {
+            play(app, |g| g.coop_view.out.push(Ask::Line { actor: CLERK, info: DELIVER }));
+            app.update();
+            let out = std::mem::take(&mut app.world_mut().resource_mut::<Tables>().actions_out);
+            out.into_iter().find_map(|(_, channel, blob)| {
+                if channel != game::COMPANION_ITEMS {
+                    return None;
+                }
+                let Msg::Items { seq, entries, .. } = Msg::decode(&blob)? else { return None };
+                Some((seq, entries))
+            })
+        };
+        give(&mut app, TOKEN, 1);
+        let (old, _) = pick(&mut app).unwrap();
+        give(&mut app, PAY, 2);
+        app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs_f64(fnv_game::coop_party::WAIT));
+        let (new, entries) = pick(&mut app).unwrap();
+        assert_ne!(old, new);
+        assert_eq!(entries, vec![(TOKEN.0, 1), (PAY.0, 2)]);
+        let late = Msg::Items { seq: old, last: true, entries: vec![(TOKEN.0, -1), (PAY.0, 1)] }.encode();
+        app.world_mut().resource_mut::<Tables>().actions_in.push((0, 1, game::COMPANION_ITEMS, late.clone()));
+        assert_eq!(pick(&mut app), None);
+        assert_eq!((carried(&mut app, TOKEN), carried(&mut app, PAY)), (0, 3));
+        let mut tables = app.world_mut().resource_mut::<Tables>();
+        tables.actions_in.push((0, 1, game::COMPANION_ITEMS, late));
+        tables.actions_in.push((0, 1, game::COMPANION_ITEMS, Msg::Items { seq: new, last: true, entries: vec![] }.encode()));
+        assert_eq!(pick(&mut app).unwrap().1, vec![(PAY.0, 3)]);
+    }
+
+    #[test]
     fn a_guests_own_items_reach_the_host_and_show_the_choice_they_open() {
-        for tokens in [0, 2] {
+        for (tokens, live) in [(0, false), (2, false), (0, true), (2, true)] {
             let (mut host, mut guest) = (player_app(true), player_app(false));
             // The host's own token never counts for the guest.
             give(&mut host, TOKEN, 1);
-            if tokens > 0 {
-                give(&mut guest, TOKEN, tokens);
+            if tokens > 0 || live {
+                give(&mut guest, TOKEN, tokens + i32::from(live));
+            }
+            if live {
+                play(&mut guest, |g| {
+                    assert!(g.world.get(FormId::PLAYER_REF).unwrap().inventory.as_mut().unwrap().mark_live(TOKEN));
+                });
             }
             let asked = open_talk(&mut guest, &mut host);
             let told: Vec<(u32, i32)> = (tokens > 0).then_some((TOKEN.0, tokens)).into_iter().collect();
