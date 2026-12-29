@@ -14,7 +14,7 @@
 //! - **Deterministic spatial batch queries** ([`actors_in_radius`], [`refs_in_radius`],
 //!   [`sample_terrain_height`], [`get_biome`]).
 
-use crate::bindings::{Bindings, Control, ControlInput, InputDevice};
+use crate::bindings::{Binding, Bindings, Control, ControlInput, InputDevice};
 use crate::camera_attach::{Anchor, AttachSpec, AttachedCamera, CameraAttachSet, CameraWantSet, Look, LookLimits, Want};
 use crate::pad::{ActionPads, PadInput};
 use crate::phys::PhysState;
@@ -131,6 +131,8 @@ struct RegisteredAction {
     default_bind: DynamicBind,
     active_bind: DynamicBind,
     conflicts_with_vanilla: Option<Control>,
+    /// Bound to whatever key and mouse button the player has this control on ([`followed_control`]).
+    follows: Option<Control>,
     pressed: bool,
     just_pressed: bool,
     just_released: bool,
@@ -316,6 +318,7 @@ impl DynamicInputRegistry {
             default_bind,
             active_bind,
             conflicts_with_vanilla: conflict,
+            follows: None,
             pressed: false,
             just_pressed: false,
             just_released: false,
@@ -324,12 +327,42 @@ impl DynamicInputRegistry {
         entry.default_bind = default_bind;
         entry.active_bind = active_bind;
         entry.conflicts_with_vanilla = conflict;
+        entry.follows = None;
         Ok(ActionRegistration {
             namespaced_id: key,
             active_bind,
             used_user_override,
             conflicts_with_vanilla: conflict,
         })
+    }
+
+    /// Register (or refresh) an action on the player's own key and mouse button for `control`,
+    /// also after they change it. One they left unbound is never pressed until they bind it.
+    pub fn register_following(&mut self, owner: &str, name: &str, control: Control, vanilla_bindings: &Bindings) -> Result<(), ActionRegError> {
+        // Any key passes the check for an empty bind: the refresh sets the real one.
+        self.register_action(owner, name, DynamicBind::key(KeyCode::F24), vanilla_bindings)?;
+        if let Some(action) = self.actions.get_mut(&namespaced_action_key(owner, name)) {
+            action.follows = Some(control);
+        }
+        self.refresh_followed(vanilla_bindings);
+        Ok(())
+    }
+
+    /// Bring the actions that follow a control up to the player's present bindings.
+    pub fn refresh_followed(&mut self, vanilla_bindings: &Bindings) {
+        for (key, action) in &mut self.actions {
+            let Some(control) = action.follows else { continue };
+            let Binding { key: k, mouse } = vanilla_bindings.get(control);
+            let bind = DynamicBind { key: k, mouse, ..default() };
+            if action.default_bind == bind {
+                continue;
+            }
+            action.default_bind = bind;
+            if !self.user_overrides.contains_key(key) {
+                action.active_bind = bind;
+                action.conflicts_with_vanilla = vanilla_conflict(vanilla_bindings, bind);
+            }
+        }
     }
 
     /// Persist a user override for a namespaced action (e.g. from Settings UI).
@@ -634,6 +667,7 @@ fn snapshot_dynamic_input(
             registry.set_window_focused(ev.focused);
         }
     }
+    registry.refresh_followed(&bindings);
     if hold.holds() {
         // The sticks' readings go on being followed, for where they are after it.
         if let Some(mut r) = raw_pad {
@@ -3310,6 +3344,13 @@ fn to_event_v02(ev: Phase2bEvent) -> EventV02 {
     }
 }
 
+/// The control of a bind such as `"control:Activate"`: the action is on whatever key and mouse
+/// button the player has that control on. A controller button is bound by its own name.
+pub fn followed_control(raw: &str) -> Option<Control> {
+    let (kind, name) = raw.split_once(':')?;
+    kind.trim().eq_ignore_ascii_case("control").then(|| parse_control_name(name)).flatten()
+}
+
 /// Parse a string key/mouse/gamepad bind token (e.g. `"KeyE"`, `"Space"`, `"MouseRight"`, `"PadLB"`)
 /// into a [`DynamicBind`].
 pub fn parse_dynamic_bind(raw: &str) -> Option<DynamicBind> {
@@ -4770,13 +4811,13 @@ fn drive_phase2b_play(
                     name,
                     default_bind,
                 } => {
-                    let registered = matches!(
-                        (parse_dynamic_bind(&default_bind), bindings.as_deref()),
-                        (Some(bind), Some(vanilla))
-                            if input
-                                .register_action(&owner.mod_id, &name, bind, vanilla)
-                                .is_ok()
-                    );
+                    let registered = bindings.as_deref().is_some_and(|vanilla| {
+                        if let Some(control) = followed_control(&default_bind) {
+                            return input.register_following(&owner.mod_id, &name, control, vanilla).is_ok();
+                        }
+                        parse_dynamic_bind(&default_bind)
+                            .is_some_and(|bind| input.register_action(&owner.mod_id, &name, bind, vanilla).is_ok())
+                    });
                     if registered {
                         runtime.actions.insert((owner, token), name);
                     } else {
@@ -5248,6 +5289,37 @@ mod tests {
             .unwrap();
         assert!(reloaded.used_user_override);
         assert_eq!(reloaded.active_bind, DynamicBind::key(KeyCode::KeyG));
+    }
+
+    #[test]
+    fn an_action_on_a_control_follows_the_players_key() {
+        assert_eq!(followed_control("control:Activate"), Some(Control::Activate));
+        assert_eq!(followed_control("Control: toggle-pov"), Some(Control::TogglePov));
+        assert_eq!((followed_control("KeyE"), followed_control("control:Nothing")), (None, None));
+        let mut vanilla = Bindings::game_defaults();
+        let mut reg = DynamicInputRegistry::new();
+        reg.register_following("car", "enter", Control::Activate, &vanilla).unwrap();
+        let bind = |reg: &DynamicInputRegistry| reg.actions["car:enter"].active_bind;
+        assert_eq!(bind(&reg), DynamicBind::key(KeyCode::KeyE));
+        assert_eq!(reg.actions["car:enter"].conflicts_with_vanilla, Some(Control::Activate));
+        // Rebound in the menu, to a key no bind name of a mod's has.
+        vanilla.set(Control::Activate, Binding { key: Some(KeyCode::Slash), mouse: Some(MouseButton::Middle) });
+        reg.refresh_followed(&vanilla);
+        assert_eq!((bind(&reg).key, bind(&reg).mouse), (Some(KeyCode::Slash), Some(MouseButton::Middle)));
+        vanilla.set(Control::Activate, Binding::default());
+        reg.refresh_followed(&vanilla);
+        assert!(bind(&reg).is_empty(), "unbound");
+        // The player's own choice for the mod's action stays.
+        assert!(reg.set_user_override("car", "enter", DynamicBind::key(KeyCode::KeyG), &vanilla));
+        vanilla.set(Control::Activate, Binding { key: Some(KeyCode::KeyF), mouse: None });
+        reg.refresh_followed(&vanilla);
+        assert_eq!(bind(&reg), DynamicBind::key(KeyCode::KeyG));
+        assert!(reg.clear_user_override("car", "enter", &vanilla));
+        assert_eq!(bind(&reg), DynamicBind::key(KeyCode::KeyF));
+        // A plain key again.
+        reg.register_action("car", "enter", DynamicBind::key(KeyCode::KeyH), &vanilla).unwrap();
+        reg.refresh_followed(&vanilla);
+        assert_eq!(bind(&reg), DynamicBind::key(KeyCode::KeyH));
     }
 
     #[test]

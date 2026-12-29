@@ -318,6 +318,18 @@ impl Game<'_> {
             let held = !self.in_menu() && self.input.control_played(control);
             return Some(Ok(XVal::Num(f64::from(u8::from(held)))));
         }
+        // What the player has a control on, and a key's name: for a mod's own text about it.
+        // Reading only, as above.
+        if name == "getcontrol" || name == "getkeyname" {
+            let whole = |a: &XVal| matches!(a, XVal::Num(n) if n.fract() == 0.0 && (0.0..=511.0).contains(n));
+            if subject.is_some_and(|actor| actor != fnv_sim::FormId::PLAYER_REF)
+                || !(1..=if name == "getcontrol" { 2 } else { 1 }).contains(&args.len())
+                || !args.iter().all(whole)
+            {
+                return Some(Err(format!("{name} takes whole numbers and answers for the player only")));
+            }
+            return crate::script_input::call(&mut self.input, &name, args).map(Ok);
+        }
         // Whether the actor lies knocked down or knocked out, from its fall until it is up
         // again, or is dead: `GetIsRagdolled` as scripts have it.
         if name == "getisragdolled" {

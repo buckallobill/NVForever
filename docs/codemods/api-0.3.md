@@ -348,6 +348,15 @@ See [the choice handler](../../engine/nvf-play/src/codemod_p2c.rs#L2312-L2364).
   default**. It takes one number and answers for the player only; anything else is an error. On
   a co-op guest it answers for the guest. A build without it raises a Luau error: wrap it in
   `pcall`.
+- **An action on the player's own key (`"control:Activate"`):** `input.register_action` takes
+  `control:` and the name of a game control (as `consume-control` names them) in place of a key.
+  The action is then on whatever key and mouse button the player has that control on, also after
+  they change it. A controller button is still bound by its own name (`PadA`). An older build
+  knows no such bind and leaves the action as it was: register a plain key first.
+- **What key a control is on (`GetControl`, `GetKeyName`, Luau, through `script.call`):** for a
+  mod's own text. `script.call("GetControl", nil, { 5, 0 })` is the key's code, `{ 5, 1 }` the
+  mouse button's, -1 for none; `script.call("GetKeyName", nil, { code })` is its name. The
+  control numbers are those above. A build without them raises a Luau error: wrap it in `pcall`.
 - **Is a use prompt on screen (`GetIsActivationPromptShown`, Luau, through `script.call`):**
   `script.call("GetIsActivationPromptShown", nil, {})` returns 1 while the thing under this
   machine's crosshair shows its prompt and no menu is open. A mod's own prompt counts, also

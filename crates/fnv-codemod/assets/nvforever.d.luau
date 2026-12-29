@@ -629,6 +629,8 @@ declare physics: {
 declare input: {
     set_input_consumed: (name: string, consumed: boolean) -> (boolean?, HostError?),
     set_bind_consumed: (name: string, consumed: boolean) -> (boolean?, HostError?),
+    -- default_bind is a key ("KeyE", "MouseRight", "PadLB"), or "control:Activate" for whatever key
+    -- the player has a game control on, also after they change it.
     register_action: (name: string, default_bind: string) -> (OwnedHandle?, HostError?),
     -- While the game stands still (the pause menu, and photo mode outside co-op) no callback
     -- runs, so a mod sees no press, release or axis. After it an action still down goes on being

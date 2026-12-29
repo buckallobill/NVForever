@@ -538,6 +538,11 @@ fn code_mod_is_control_pressed_reads_the_players_controls() {
     ctx.on = Some(FormId(0x7A01));
     assert!(matches!(g.invoke_gameplay_extender("IsControlPressed", &ctx, &[XVal::Num(9.0)]), Some(Err(_))));
     ctx.on = None;
+    // What a control is on, by its number and by name.
+    g.input.bindings = vec![(None, None), (None, None), (None, None), (None, None), (None, None), (Some(33), None)];
+    assert_eq!(g.invoke_gameplay_extender("GetControl", &ctx, &[XVal::Num(5.0), XVal::Num(0.0)]), Some(Ok(XVal::Num(33.0))));
+    assert_eq!(g.invoke_gameplay_extender("GetKeyName", &ctx, &[XVal::Num(33.0)]), Some(Ok(XVal::Str("F".into()))));
+    assert!(matches!(g.invoke_gameplay_extender("GetControl", &ctx, &[]), Some(Err(_))));
     for writes in ["TapControl", "HoldControl", "ReleaseControl", "DisableControl", "EnableControl", "SetControl"] {
         assert_eq!(g.invoke_gameplay_extender(writes, &ctx, &[XVal::Num(9.0)]), None, "{writes}");
     }
