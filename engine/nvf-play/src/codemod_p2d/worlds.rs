@@ -65,7 +65,7 @@ impl Phase2dState {
     /// the old solver still owns the untouched body, including suspension state.
     pub(super) fn commit_car_move(&mut self, main: &mut PhysState, mut stage: Option<&mut StagedPhys>,
         t: HandleToken, m: Move, to: Instance) -> bool {
-        if m.from == to || self.joints.values().any(|j| j.touches(t)) { return false; }
+        if self.joints.values().any(|j| j.touches(t)) { return false; }
         let Some(v) = self.vehicles.get_mut(&t).filter(|v| v.body == Some(m.from)) else { return false };
         let pid = v.phys_id;
         if !main.owner_mut(stage.as_deref_mut(), m.from).is_some_and(|p| p.world.vehicle_mass(pid).is_some()) {
@@ -73,15 +73,21 @@ impl Phase2dState {
         }
         let Some(dest) = main.owner_mut(stage.as_deref_mut(), to) else { return false };
         if dest.location() != (crate::Location { world: m.to, interior: None })
-            || !dest.ready_around(m.pos) || dest.world.vehicle_mass(pid).is_some() { return false; }
-        let spec = to_phys_spawn_spec(&v.spec, m.pos, m.rot, v.engine_stage, v.armor_tier);
-        if dest.world.add_vehicle(pid, spec).is_err() { return false; }
-        dest.world.set_vehicle_occupants(pid, v.seats.iter().flatten().copied());
-        if !main.owner_mut(stage.as_deref_mut(), m.from).is_some_and(|p| p.world.remove_vehicle(pid)) {
-            if let Some(p) = main.owner_mut(stage, to) { p.world.remove_vehicle(pid); }
-            return false;
+            || !dest.ready_around(m.pos) { return false; }
+        if m.from == to {
+            if !dest.world.teleport_vehicle(pid, m.pos, m.rot) { return false; }
+        } else {
+            if dest.world.vehicle_mass(pid).is_some() { return false; }
+            let spec = to_phys_spawn_spec(&v.spec, m.pos, m.rot, v.engine_stage, v.armor_tier);
+            if dest.world.add_vehicle(pid, spec).is_err() { return false; }
+            dest.world.set_vehicle_occupants(pid, v.seats.iter().flatten().copied());
+            if !main.owner_mut(stage.as_deref_mut(), m.from).is_some_and(|p| p.world.remove_vehicle(pid)) {
+                if let Some(p) = main.owner_mut(stage, to) { p.world.remove_vehicle(pid); }
+                return false;
+            }
         }
         v.body = Some(to);
+        v.solved = Some(SolvedCar { owner: to, pos: m.pos, rot: m.rot });
         v.away = (to != main.instance).then_some(to);
         v.origin = Some(m.to);
         if let Some(o) = &mut v.object { o.space = Some(SavedObjectSpace::Exterior(m.to)); }
@@ -125,6 +131,7 @@ impl Phase2dState {
             }
         }
         let Some(d) = play.filter(|_| self.hosting) else { return };
+        self.doors.pin_landings(main, stage.as_deref_mut(), d);
         for (t, m) in transfers {
             if self.joints.values().any(|j| j.touches(t)) {
                 warn!("codemod[vehicles]: vehicle {} stays where it is: it is tied to something", t.get());
@@ -150,7 +157,8 @@ impl Phase2dState {
             let occupied = v.seats.iter().any(Option::is_some);
             let braking = !occupied && v.body.is_some_and(|id| id != main.instance)
                 && Vec3::from_array(v.last_state.linear_vel).length_squared() > 1.;
-            if !occupied && !braking { continue; }
+            let approaching = !occupied && self.traffic.approached(v);
+            if !occupied && !braking && !approaching && !self.traffic.fires.contains(&t) { continue; }
             let home = self.doors.worlds.get(&t).copied().map(SavedObjectSpace::Exterior)
                 .or_else(|| v.object.as_ref().and_then(|o| o.space))
                 .or_else(|| v.origin.map(SavedObjectSpace::Exterior)).unwrap_or(here);
@@ -160,9 +168,15 @@ impl Phase2dState {
                 continue;
             }
             let Some(id) = main.pin_car(stage.as_deref_mut(), d, world, v.last_state.pos) else { continue };
+            if approaching && !braking {
+                if id == main.instance { main.car_arrivals.push(v.last_state.pos); }
+                if !main.owner_mut(stage.as_deref_mut(), id).is_some_and(|p| p.ready_around(v.last_state.pos)) {
+                    continue;
+                }
+            }
             if id != main.instance {
                 v.away = Some(id);
-                if braking {
+                if braking || approaching {
                     v.controls = VehicleControls { brake: 1., handbrake: true, ..default() };
                     v.remote_controls = None;
                     v.ai_drive = None;

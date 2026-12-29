@@ -978,6 +978,8 @@ pub trait Phase2dHost: Send + Sync {
     /// Reading a waiting press tells the engine the mod still has it.
     fn use_state(&self, _owner: &OwnerScope, _token: HandleToken) -> UseState { UseState::Idle }
     fn remote_ride_step(&self, _owner: &OwnerScope, _token: HandleToken) -> Option<RemoteRideStep> { None }
+    /// Area and fire lifecycle for an owned vehicle. Only the host can change it.
+    fn vehicle_area(&self, _owner: &OwnerScope, _token: HandleToken, _action: &str, _form: u32) -> Option<String> { None }
     fn remote_pedals(&self, _owner: &OwnerScope, _token: HandleToken) -> Option<(f32, f32, bool)> { None }
     fn ride_place(&self, _owner: &OwnerScope, _token: HandleToken) -> Option<RidePlace> { None }
     fn track_speeds(&self, _owner: &OwnerScope, _token: HandleToken) -> Result<[f32; 2], String> {

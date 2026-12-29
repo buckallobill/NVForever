@@ -720,6 +720,7 @@ struct ActiveVehicleDesc {
     fwd: Vec3,
     up: Vec3,
     broken: [bool; 4],
+    blackout: bool,
     head_l: Option<Vec3>,
     head_r: Option<Vec3>,
     tail_l: Option<Vec3>,
@@ -785,6 +786,9 @@ pub fn sync_vehicle_lights(
                 broken: ["light_head_l", "light_head_r", "light_tail_l", "light_tail_r"]
                     .map(|name| item.part_transforms.get(name)
                         .is_some_and(|part| part.local_scale == [0.001; 3])),
+                // A master cutout leaves individual lenses and the saved switch alone.
+                blackout: item.part_transforms.get("light_power")
+                    .is_some_and(|part| part.local_scale == [0.001; 3]),
                 head_l: marker("light_head_l"),
                 head_r: marker("light_head_r"),
                 tail_l: marker("light_tail_l"),
@@ -840,6 +844,7 @@ pub fn sync_vehicle_lights(
             fwd,
             up,
             broken: [false; 4],
+            blackout: false,
             head_l: None,
             head_r: None,
             tail_l: None,
@@ -910,7 +915,7 @@ pub fn sync_vehicle_lights(
                 }
             }
         }
-        let mask = state.effective_mask(v.vehicle_id);
+        let mask = if v.blackout { 0 } else { state.effective_mask(v.vehicle_id) };
 
         // Log on change: "mod vehicle lights: <vehicle> head=<off|low|high> brake=<0|1>".
         let log_key = mask;

@@ -145,6 +145,8 @@ pub const RIDER_POSE_FEATURE: u32 = features::RIDER_POSE;
 pub const TERMINAL_CHOICE_FEATURE: u32 = features::TERMINAL_CHOICE;
 /// Per-link authority for mounted hand activation and its continuations.
 pub const MOUNTED_GATES_FEATURE: u32 = features::MOUNTED_GATES;
+/// A guest can run a reserved gate in its own world.
+pub const SOLO_CAR_GATES_FEATURE: u32 = features::SOLO_CAR_GATES;
 
 pub const MAX_GUESTS: usize = 5;
 pub const SEND_HZ: u32 = 20;

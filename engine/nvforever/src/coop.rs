@@ -1267,6 +1267,12 @@ impl Coop {
         true
     }
 
+    pub(crate) fn driver_here(&self, id: u8, here: Location, now: f32) -> bool {
+        self.peers.get(&id).filter(|p| !p.lost).and_then(|p| p.samples.back())
+            .is_some_and(|(at, s)| (0.0..=0.5).contains(&(now - *at))
+                && !s.loading() && !s.has(flag::DOWN) && s.place == place_of(&here))
+    }
+
     /// Host: the last half second of player states can establish reach. The seat
     /// request itself carries a preferred marker, which can be anywhere on the vehicle.
     pub(crate) fn guest_can_board(
@@ -3110,6 +3116,7 @@ pub(super) fn note_bad(coop: &mut Coop) {
 /// host's world for a guest, and a guest's acts in it for the host, checked first.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn take_events(
+    mut car_hooks: Option<ResMut<nvf_play::codemod_p2b::Phase2bEventQueue>>,
     mut commands: Commands,
     time: Res<Time>,
     mut coop: ResMut<Coop>,
@@ -3408,10 +3415,47 @@ fn take_events(
             // actor's (module notes).
             Event::Hit { id, hit, .. } if is_host => {
                 let mut h = relayed_hit(&hit);
-                if let Some((net, _, _)) = h.more.vehicle {
+                if let Some((net, form, normal)) = h.more.vehicle {
+                    let Some(p) = coop.peers.get(&id).filter(|p| !p.lost) else { continue };
+                    let Some(&(at, sample)) = p.samples.back() else { continue };
+                    if sample.loading() || sample.has(flag::DOWN) || !(0.0..=0.5).contains(&(now - at)) { continue; }
+                    let drawn = combat.as_deref().and_then(|c| c.phase4b.as_ref())
+                        .and_then(|b| b.vehicle_ref_for_host_token(net));
+                    if loc.as_deref().map(place_of) != Some(sample.place) || drawn.is_none() {
+                        let Place::Exterior(world) = sample.place else { continue };
+                        let (Some(b), Some(q), Some(c), Some(sim), Some(by), Some(point)) =
+                            (bridge.as_deref(), car_hooks.as_deref_mut(), combat.as_deref(), sim.as_deref(), p.actor, h.more.hit_pos)
+                            else { continue };
+                        if let Some(pos) = b.road_target(net, world, point) {
+                            let target = checks::Thing { kind: checks::ThingKind::Other, space: world, pos,
+                                locked: false, key_only: false, player_drop: false, loose: true };
+                            let g = checks::Guest { space: world, feet: sample.feet };
+                            let w = checks::SimWorld { sim, combat: Some(c), phys: phys.as_deref() };
+                            if let Err(why) = checks::hit_at_target(&w, &g, &hit_view(&h), target) {
+                                refused_hit(coop, id, &hit_view(&h), why, now);
+                                continue;
+                            }
+                            let projectile = match h.weapon {
+                                Some(weapon) => {
+                                    let Some(pid) = c.forms.chain(weapon, h.more.ammo).and_then(|ch| ch.projectile) else { continue };
+                                    pid
+                                }
+                                None => FormId(form),
+                            };
+                            use nvf_play::codemod_p2b::{Phase2bEvent, Phase2bHook, VehicleContact};
+                            if q.wants(Phase2bHook::VehicleHit) {
+                                q.push(Phase2bEvent::VehicleHit(net, VehicleContact {
+                                    point, normal, damage: h.dealt, weapon: hit.weapon,
+                                    projectile: projectile.0, shooter: by.0,
+                                    hitscan: h.weapon.is_some() && c.forms.projectiles.get(&projectile).is_some_and(|p| p.has("Hitscan")),
+                                }));
+                            }
+                            continue;
+                        }
+                        continue;
+                    }
                     // A guest's proxy, body and VATS reference are all local IDs.
-                    let Some(reference) = combat.as_deref().and_then(|c| c.phase4b.as_ref())
-                        .and_then(|b| b.vehicle_ref_for_host_token(net)) else { continue };
+                    let Some(reference) = drawn else { continue };
                     h.target = FormId(reference);
                 }
                 let fallback = if h.more.vehicle.is_some() { FormId(0) } else { FormId::PLAYER_REF };
@@ -4271,7 +4315,7 @@ fn share_npcs(
     (mut told, mut sent_at): (Local<usize>, Local<HashMap<u32, [f32; 3]>>),
     (mut sim, actor_world, time, combat): (Option<ResMut<nvf_play::sim::SimState>>, Option<Res<ActorWorld>>, Res<Time>, Option<Res<nvf_play::combat::Combat>>),
     (residents, streamer, world, mut script): (Option<Res<Residents>>, Res<Streamer>, Option<Res<WorldData>>, Option<ResMut<nvf_play::script::ScriptState>>),
-    (motion, phys, ragdolls): (Option<Res<nvf_play::codemod_p4a::MotionFrame>>, Option<Res<nvf_play::phys::PhysState>>, Option<Res<crate::ragdoll::Ragdolls>>),
+    (motion, phys, ragdolls, cars): (Option<Res<nvf_play::codemod_p4a::MotionFrame>>, Option<Res<nvf_play::phys::PhysState>>, Option<Res<crate::ragdoll::Ragdolls>>, Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>),
 ) {
     let coop = &mut *coop;
     let Some(link) = coop.link.as_ref().filter(|l| l.is_host()) else {
@@ -4303,6 +4347,7 @@ fn share_npcs(
     turns.retain(|(b, _)| coop.npc_begun.contains(b));
     coop.npc_turns = turns;
     if coop.peers.is_empty() {
+        if let Some(b) = cars.as_deref() { b.road_actors([], Vec::new(), 0.); }
         coop.repl.npc_acts.clear();
         coop.repl.host_npcs.clear();
         coop.repl.host_vitals.clear();
@@ -4333,6 +4378,26 @@ fn share_npcs(
             let (fnv_nav::Space::Interior(c) | fnv_nav::Space::World(c)) = space;
             (FormId(r), (FormId(c), feet))
         }).collect();
+    }
+    if let Some(b) = cars.as_deref() {
+        use nvf_play::codemod_p2d::RoadActor;
+        let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
+        let residents = undrawn.iter().filter_map(|&(id, _, space, feet, ..)| {
+            let fnv_nav::Space::World(world) = space else { return None };
+            if players.contains(&id) { return None; }
+            Some(RoadActor { id, world, feet, dead: game.is_some_and(|g| g.is_dead(FormId(id))) })
+        });
+        let peers = coop.peers.values().filter_map(|p| {
+            let &(at, sample) = p.samples.back()?;
+            let Place::Exterior(world) = sample.place else { return None };
+            if p.lost || sample.loading() || sample.has(flag::DOWN) || !(0.0..=0.5).contains(&(time.elapsed_secs() - at)) {
+                return None;
+            }
+            Some(RoadActor { id: p.actor?.0, world, feet: p.hit_feet(time.elapsed_secs(), sample.place)?, dead: false })
+        });
+        let peers: Vec<_> = peers.collect();
+        let visitors = peers.iter().map(|a| (a.world, a.feet)).collect();
+        b.road_actors(residents.chain(peers), visitors, time.delta_secs());
     }
     // Hostile to the players in this game: fighting one or ready to attack one, as this
     // game's compass judges it for its own player. A guest's game runs none of the
@@ -6005,6 +6070,7 @@ fn vehicle_lights_offline<const MODDED: bool>(
 /// assignments and paint. Each is missing when its plugin is not installed.
 #[derive(bevy::ecs::system::SystemParam)]
 struct PeerVehicleSync<'w> {
+    cars: Option<Res<'w, nvf_play::codemod_p2d::Phase2dBridge>>,
     lights: Option<ResMut<'w, crate::vehicle_lights::VehicleLightsState>>,
     passengers: Option<ResMut<'w, crate::vehicle_passengers::VehiclePassengersState>>,
     paint: Option<ResMut<'w, crate::vehicle_paint::VehiclePaintState>>,
@@ -6036,7 +6102,7 @@ fn peer_lights<const MODDED: bool>(
     let linked = MODDED && coop.link.is_some()
         && nvf_play::codemods::Launch::vehicle_mods_on(launch.as_deref(), script.as_deref(), true);
     let PeerLightScene { mut lights, mut lit, mut puppets } = scene;
-    let PeerVehicleSync { lights: mut vehicle_lights, passengers: mut vehicle_passengers, paint: mut vehicle_paint } =
+    let PeerVehicleSync { cars, lights: mut vehicle_lights, passengers: mut vehicle_passengers, paint: mut vehicle_paint } =
         vehicles;
     let here = loc.as_deref().map(place_of);
     let visible_vehicle_state = |state: &PlayerState| {
@@ -6097,7 +6163,9 @@ fn peer_lights<const MODDED: bool>(
                 } else if MODDED {
                     let away = coop.peers.get(&0).filter(|p| !p.lost).and_then(|p| p.samples.back());
                     if let Some((_, state)) = away {
-                        vp.guest_apply_away_host_seats(state.vehicle_seats());
+                        let ids: Vec<_> = cars.as_deref().map(|b| b.visible_car_ids()).unwrap_or_default()
+                            .into_iter().map(crate::vehicle_lights::car_id).collect();
+                        vp.guest_apply_away_host_seats(state.vehicle_seats(), &ids);
                     } else {
                         vp.guest_no_host_snapshot();
                     }

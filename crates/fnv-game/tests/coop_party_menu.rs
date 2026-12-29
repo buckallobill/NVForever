@@ -173,6 +173,30 @@ fn count(g: &mut Game, item: u32) -> i32 {
 }
 
 #[test]
+fn solo_gate_changes_only_the_guest_and_captures_the_button_destination() {
+    let mut f = fixture();
+    f.refs.refs.get_mut(&FormId(GATE)).unwrap().teleport = Some(fnv_sim::refs::Teleport {
+        door: FormId(R_SIGN), pos: [900., 40., 20.], rot: [0.; 3], no_alarm: false,
+    });
+    let h = host(&f, 10.);
+    let mut g = game(&f);
+    g.coop_guest = true;
+    g.party.remote = true;
+    let player = FormId::PLAYER_REF;
+    let before = g.world.get(player).unwrap().pos;
+    g.world.add_item(player, FormId(SCRAP), 1).unwrap();
+    let (_, prompt, dest) = g.solo_gate(FormId(GATE), None).unwrap();
+    assert!(dest.is_none());
+    let (_, prompt, dest) = g.solo_gate(FormId(GATE), Some((prompt.unwrap(), 1))).unwrap();
+    assert!(prompt.is_none());
+    assert_eq!(dest.unwrap().pos, [900., 40., 20.]);
+    assert_eq!(g.world.get(player).unwrap().pos, before);
+    assert_eq!(var(&g, GATE, "iUse"), 1.);
+    assert_eq!(var(&h, GATE, "iUse"), 0.);
+    assert!(g.party.out.is_empty());
+}
+
+#[test]
 fn mounted_gate_runs_once_in_the_guests_inventory_and_never_moves_the_host() {
     let mut f = fixture();
     f.refs.refs.get_mut(&FormId(GATE)).unwrap().teleport = Some(fnv_sim::refs::Teleport {

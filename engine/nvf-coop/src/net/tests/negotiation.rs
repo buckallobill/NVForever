@@ -197,6 +197,24 @@ fn mounted_gates_are_optional_in_both_directions() {
 }
 
 #[test]
+fn solo_car_gates_are_optional_in_both_directions() {
+    for (h, g) in [(true, true), (false, true), (true, false), (false, false)] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        if !h { host.offer.without_feature(features::SOLO_CAR_GATES); }
+        if !g { guest.offer.without_feature(features::SOLO_CAR_GATES); }
+        let now = Instant::now();
+        guest.tick(now);
+        host.tick(now);
+        guest.tick(now);
+        assert_eq!(guest.id(), Some(1));
+        assert_eq!(guest.supports_peer(0, SOLO_CAR_GATES_FEATURE), h && g);
+        assert_eq!(host.supports_peer(1, SOLO_CAR_GATES_FEATURE), h && g);
+    }
+}
+
+#[test]
 fn guest_place_requires_matching_builds() {
     for missing_on_host in [false, true] {
         let hub = Hub::new();
@@ -1121,7 +1139,7 @@ fn only_code_mods_offer_what_they_need() {
     let hub = Hub::new();
     let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret())).with_game_mods(Some(true));
     let mut plain = guest(&hub, 2).with_game_mods(None);
-    let of_mods = [features::PEER_CHARACTER, features::RIDER_POSE, features::MOUNTED_GATES];
+    let of_mods = [features::PEER_CHARACTER, features::RIDER_POSE, features::MOUNTED_GATES, features::SOLO_CAR_GATES];
     assert!(of_mods.iter().all(|&f| host.offer.has(f) && !plain.offer.has(f)));
     assert!(!guest(&hub, 3).with_game_mods(Some(false)).offer.has(features::RIDER_POSE), "no mod with poses");
     let now = Instant::now();

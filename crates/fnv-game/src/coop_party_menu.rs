@@ -123,7 +123,9 @@ impl Game<'_> {
     /// object, not an actor, whose script has an OnActivate block and calls
     /// `GetButtonPressed`, and that this game does not run itself.
     pub fn party_routes_activation(&self, target: FormId) -> bool {
-        self.coop_guest && self.party.remote && !self.guest_own_refs.contains_key(&target) && self.party_menu_object(target)
+        self.coop_guest && self.party.remote && !self.guest_own_refs.contains_key(&target)
+            && self.party.menu.gate.as_ref().is_none_or(|r| r.door != target)
+            && self.party_menu_object(target)
     }
 
     /// `target` is an object (not an actor) whose script has an OnActivate block and calls
@@ -408,6 +410,60 @@ impl Game<'_> {
             if !routes.contains(&route) { routes.push(route); }
         }
         (!routes.is_empty()).then_some(routes)
+    }
+
+    /// A private crossing uses the guest's real player, inventory and script locals.
+    /// Capture only the move. The seat mirror follows the host's eventual placement.
+    pub fn solo_gate(
+        &mut self, door: FormId, answer: Option<(HostBox, usize)>,
+    ) -> Option<(MenuThen, Option<HostBox>, Option<GateMove>)> {
+        if !self.coop_guest || self.loading || self.party.menu.gate.is_some()
+            || self.message_box.as_ref().is_some_and(|b| b.waiting())
+            || !self.present(door) || self.activation_refused(door) || self.culled(door)
+            || self.parent_activate_only(door) || self.player_interaction_disabled(door)
+            || self.world.locked_against(FormId::PLAYER_REF, door) { return None }
+        if self.guest_own_refs.contains_key(&door) { return None }
+        self.mounted_routes(door)?;
+        let pressed = if let Some((b, i)) = answer {
+            if b.reference != door || !b.state.waiting() || i >= b.state.buttons.max(1) { return None }
+            let button = i32::try_from(i).ok()?;
+            b.state.can_press(button).ok()?;
+            Some(MessageBox { pressed: Some(button), ..b.state })
+        } else { None };
+        let resume = pressed.is_some();
+        let saved = std::mem::replace(&mut self.message_box, pressed);
+        let modal = std::mem::replace(&mut self.cfg.modal_message_boxes, false);
+        let auto = std::mem::replace(&mut self.cfg.answer_ok_boxes, false);
+        let mark = self.events.len();
+        let player = FormId::PLAYER_REF;
+        self.party.menu.gate = Some(GateRun { door, actor: None, destination: None });
+        self.action_refs.insert(door, player);
+        if resume {
+            self.ref_blocks(door, event::GAME_MODE, None, Some(player));
+        } else {
+            let _ = self.activate(player, door, ActMode::Hand);
+            // This continuation belongs to the mounted UI, never to a later panel tick.
+            self.guest_own_refs.remove(&door);
+        }
+        let dest = self.party.menu.gate.take().and_then(|run| run.destination);
+        self.cfg.modal_message_boxes = modal;
+        self.cfg.answer_ok_boxes = auto;
+        let left = std::mem::replace(&mut self.message_box, saved)
+            .filter(|b| dest.is_none() && b.owner.is_some() && b.waiting());
+        // Reuse the mounted box UI, and deliver the button locally exactly once.
+        if let Some(b) = &left {
+            let mut n = 0;
+            self.events.retain(|e| {
+                n += 1;
+                n <= mark || !matches!(e.kind, EventKind::MessageShown { message, .. } if message == b.message)
+            });
+        }
+        let previous = self.party.menu.boxes.remove(&0);
+        let then = self.party_box_then(0, door, left);
+        let next = self.party.menu.boxes.remove(&0);
+        if let Some(old) = previous { self.party.menu.boxes.insert(0, old); }
+        tracing::info!("solo gate {door} resume={resume} move={dest:?}");
+        Some((then, next, dest))
     }
 
     /// The driver's seat and gate were checked by the play bridge. Never expose

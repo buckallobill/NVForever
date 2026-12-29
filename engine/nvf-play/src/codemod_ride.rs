@@ -896,6 +896,8 @@ struct RemoteBike {
     actor: u32,
     /// Handle of this ride while the host's seat table confirms this live guest.
     pillion_token: Option<u64>,
+    gate_driver: Option<(u8, u32, u64)>,
+    awaiting_driver: bool,
     controls: RideControls,
     /// How far the rider leans forward (1) or back (-1).
     weight: f32,
@@ -2043,6 +2045,8 @@ impl RideToggle {
         self.guest_driver_speed = speed;
     }
 
+    pub fn mirrored_driver_speed(&self) -> Option<f32> { self.guest_driver_speed }
+
     pub fn release_driver(&mut self, root: Entity) {
         if let (Some(bike), Some(parked)) = (self.remote_bikes.remove(&root), self.parked.get_mut(&root)) {
             bike.park(parked);
@@ -3030,7 +3034,8 @@ fn sync_ride_state(
         let Some(token) = tokens.get(root).ok().and_then(|t| fnv_codemod::owned_handles::HandleToken::new(t.0)) else { continue };
         let held = driver.age > 0.4 || driver.stand.as_ref().is_some_and(Settle::lying);
         steps.insert(token, fnv_codemod::phase2d::RemoteRideStep {
-            generation: driver.generation, waiting: driver.waiting_for_road,
+            generation: driver.generation,
+            waiting: driver.waiting_for_road || driver.awaiting_driver || bridge.bike_crossing(root),
             speed_kmh: driver.speed.abs() / UNITS_PER_M * 3.6,
             gas: if held { 0. } else { driver.controls.gas.clamp(0., 1.) },
             airborne: s.airborne(), pitch: s.pitch, bank: driver.lean,
@@ -4029,7 +4034,7 @@ fn step_parked(
         let Ok((mut tf, vis, mesh, profile)) = roots.get_mut(root) else {
             continue;
         };
-        if *vis == Visibility::Hidden {
+        if *vis == Visibility::Hidden || vehicles.as_deref().is_some_and(|b| b.bike_crossing(root)) {
             continue;
         }
         let parked_yaw = || {
@@ -4040,6 +4045,9 @@ fn step_parked(
         let bike = chassis.get(&root).copied();
         if let Some(r) = remote_bikes.get_mut(&root) {
             phys.bike_anchors.push(pos.to_array());
+            // The guest starts loading only after the host has landed. Do not
+            // coast away, burn fuel or age into the safety brake under black.
+            if r.awaiting_driver { continue }
             let yaw = *r.yaw.get_or_insert_with(parked_yaw);
             let dt = time.delta_secs().min(MAX_DT);
             r.age += dt;
@@ -8042,6 +8050,87 @@ pub(crate) struct DoorRide {
     pub driver: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct BikeSeats {
+    pub root: Entity,
+    pub actor: u32,
+    pub generation: u32,
+    pub rear: Option<(u32, u32)>,
+}
+
+type ConfirmedBike = (BikeSeats, u8, u32, u64);
+
+impl RideToggle {
+    /// Refresh only from the host's rebuilt seat table, never from an intent.
+    pub fn confirm_gate_drivers(&mut self, mut lookup: impl FnMut(Entity, u32) -> Option<(u8, u32, u64)>) {
+        for (&root, bike) in &mut self.remote_bikes {
+            bike.gate_driver = lookup(root, bike.actor);
+        }
+    }
+
+    pub fn awaiting_gate_driver(&self, root: Entity) -> bool {
+        self.remote_bikes.get(&root).is_some_and(|b| b.awaiting_driver)
+    }
+
+    /// A live sample in the destination, or loss of the reservation, ends the hold.
+    pub fn resume_gate_drivers(&mut self, mut present: impl FnMut(u8) -> bool) {
+        for bike in self.remote_bikes.values_mut().filter(|b| b.awaiting_driver) {
+            bike.awaiting_driver = bike.gate_driver.is_some_and(|(peer, ..)| !present(peer));
+        }
+    }
+
+    pub(crate) fn gate_drivers(&self) -> impl Iterator<Item = ConfirmedBike> + '_ {
+        self.remote_bikes.iter().filter_map(|(&root, r)| {
+            if r.awaiting_driver { return None }
+            let (peer, id, raw) = r.gate_driver?;
+            Some((self.gate_seats(root)?, peer, id, raw))
+        })
+    }
+
+    /// Keep the lower axle on the road while the other wheel is up.
+    pub(crate) fn gate_lift(&self, root: Entity) -> f32 {
+        self.parked.get(&root).map_or(0., |s| s.half_wheelbase_u() * s.pitch.sin().abs())
+    }
+
+    pub(crate) fn gate_seats(&self, root: Entity) -> Option<BikeSeats> {
+        let driver = self.remote_bikes.get(&root)?;
+        if !self.enabled || self.coop_guest || driver.actor == FormId::PLAYER_REF.0
+            || driver.stand.as_ref().is_some_and(Settle::lying)
+            || !self.parked.contains_key(&root)
+        {
+            return None;
+        }
+        let rear = match self.pillion(root) {
+            Some(id) if id == driver.actor => return None,
+            Some(id) if id == FormId::PLAYER_REF.0
+                && (self.host_pillion_root() != Some(root) || !self.host_pillion_live()) => return None,
+            Some(id) => Some((id, self.passenger_generation(root)?)),
+            None => None,
+        };
+        Some(BikeSeats { root, actor: driver.actor, generation: driver.generation, rear })
+    }
+
+    fn guest_at_bars(&self, root: Entity) -> bool {
+        self.coop_guest && !self.leaving && self.local_pillion == Some(root)
+            && self.guest_driver_speed.is_some()
+            && self.drivers_elsewhere.get(&root) == Some(&FormId::PLAYER_REF.0)
+    }
+
+    fn turn_remote_at_gate(&mut self, root: Entity, rotation: Quat) {
+        let Some(driver) = self.remote_bikes.get_mut(&root) else { return };
+        let yaw = bike_angles(rotation).0;
+        let turn = yaw - driver.yaw.unwrap_or(yaw);
+        driver.yaw = Some(yaw);
+        driver.flight_yaw = driver.flight_yaw.map(|a| a + turn);
+        driver.last_rotation = Some(rotation);
+        driver.waiting_for_road = false;
+        driver.stop.ground = None;
+        driver.awaiting_driver = true;
+        // Keep signed speed, weight, steering, wheel state, bank and pitch dynamics.
+        // Do not refresh the input timeout on behalf of the driver.
+    }
+}
+
 impl Bikes<'_, '_> {
     fn place(&self, root: Entity, mesh: &RideMesh, tf: &Transform) -> fnv_codemod::phase2d::RidePlace {
         let forward = tf.rotation * Vec3::X;
@@ -8059,8 +8148,12 @@ impl Bikes<'_, '_> {
     }
 
     pub(crate) fn door_ride(&self, ride: &RideToggle) -> Option<DoorRide> {
-        let driver = ride.mounted_root();
-        let root = driver.or(ride.local_pillion_root())?;
+        let root = ride.mounted_root().or_else(|| ride.local_pillion_root())?;
+        let driver = if ride.coop_guest { ride.guest_at_bars(root) } else { ride.mounted_root() == Some(root) };
+        self.gate_ride(ride, root, driver)
+    }
+
+    pub(crate) fn gate_ride(&self, ride: &RideToggle, root: Entity, driver: bool) -> Option<DoorRide> {
         let token = HandleToken::new(self.handle_tokens.get(root).ok()?.0)?;
         let (_, mesh, tf, visibility) = self.roots.get(root).ok()?;
         if *visibility == Visibility::Hidden {
@@ -8079,9 +8172,9 @@ impl Bikes<'_, '_> {
             rot: (basis * tf.rotation * basis.inverse()).normalize().to_array(),
             half: Vec3::from_array(HALF),
             chassis: ride.chassis_ref(root),
-            seat: if driver.is_some() { space::to_game(rider) } else { pillion },
-            passenger: driver.and_then(|_| ride.pillion(root)).map(|id| (id, pillion)),
-            driver: driver.is_some(),
+            seat: if driver { space::to_game(rider) } else { pillion },
+            passenger: ride.pillion(root).filter(|_| driver).map(|id| (id, pillion)),
+            driver,
         })
     }
 
@@ -8659,6 +8752,55 @@ pub(crate) struct DoorPlacement<'w, 's> {
 }
 
 impl DoorPlacement<'_, '_> {
+    pub(crate) fn gate_current(&mut self, seats: BikeSeats, token: HandleToken) -> bool {
+        let Some(ride) = self.ride.as_deref() else { return false };
+        if ride.gate_seats(seats.root) != Some(seats) { return false }
+        self.roots.p0().gate_ride(ride, seats.root, true).is_some_and(|r| r.token == token)
+    }
+
+    pub(crate) fn put_driver(&mut self, root: Entity, pos: [f32; 3], rot: [f32; 4]) {
+        let basis = Quat::from_rotation_x(FRAC_PI_2);
+        let rotation = (basis.inverse() * Quat::from_array(rot) * basis).normalize();
+        let mut roots = self.roots.p1();
+        // gate_current validated this exact root with no intervening world mutation.
+        let mut tf = roots.get_mut(root).expect("live gate bike");
+        tf.translation = space::to_bevy(pos);
+        tf.rotation = rotation;
+        let ride = self.ride.as_deref_mut().expect("live gate driver");
+        ride.turn_remote_at_gate(root, rotation);
+        ride.driver_feet.remove(&root);
+        if let Some(rear) = ride.host_pillion.as_mut().filter(|r| r.root == root) {
+            rear.chase = default();
+        }
+    }
+
+    pub(crate) fn align_bike(&mut self, root: Entity, pos: [f32; 3], feet: [f32; 3], rot: [f32; 4]) {
+        let Some(ride) = self.ride.as_deref_mut().filter(|r| r.local_pillion == Some(root)) else { return };
+        let basis = Quat::from_rotation_x(FRAC_PI_2);
+        let rotation = (basis.inverse() * Quat::from_array(rot) * basis).normalize();
+        if let Some(pose) = ride.local_pillion_pose.as_mut() {
+            let frame = bike_frame_from_rotation(rotation);
+            let turn = frame * pose.bike_frame.inverse();
+            let origin = Vec3::from_array(pos);
+            for point in pose.grips.iter_mut().chain(&mut pose.pegs).flatten() {
+                *point = origin + turn * (*point - pose.bike_origin);
+            }
+            pose.left_ground = None;
+            pose.bike_origin = origin;
+            pose.bike_frame = frame;
+            let (yaw, pitch, lean) = bike_angles(rotation);
+            pose.pitch = pitch;
+            pose.lean = lean;
+            pose.heading = FRAC_PI_2 - yaw;
+            pose.rider = Vec3::from_array(feet);
+            pose.eye = pose.rider + pose.bike_frame * Vec3::Z * 49.;
+        }
+        ride.guest_foot = default();
+        ride.guest_wheels = default();
+        ride.guest_height = None;
+        ride.guest_fall = None;
+    }
+
     pub(crate) fn place(
         &mut self,
         root: Entity,
@@ -8679,7 +8821,12 @@ impl DoorPlacement<'_, '_> {
             let mut roots = self.roots.p1();
             let Ok(mut tf) = roots.get_mut(root) else { return false };
             tf.translation = space::to_bevy(pos);
-            tf.rotation = Quat::from_rotation_y(yaw);
+            tf.rotation = if ride.local_pillion == Some(root) {
+                let basis = Quat::from_rotation_x(FRAC_PI_2);
+                (basis.inverse() * Quat::from_array(rot) * basis).normalize()
+            } else {
+                Quat::from_rotation_y(yaw)
+            };
         }
         seat.moved_away = false;
         if let Some(m) = ride.mounted.as_mut() {
@@ -8724,13 +8871,9 @@ impl DoorPlacement<'_, '_> {
             // Retain the selected POV and orbit, discard source-world camera smoothing.
             m.chase = m.chase.as_ref().map(|_| Chase { yaw, ..default() });
             self.roots.p0().snap(m, 0., seat, player, view);
-        } else if let Some(pose) = &mut ride.local_pillion_pose {
-            pose.bike_origin = Vec3::from_array(pos);
-            pose.bike_frame = bike_frame_from_rotation(Quat::from_rotation_y(yaw));
-            pose.heading = FRAC_PI_2 - yaw;
-            pose.rider = Vec3::from_array(player.feet);
-            pose.eye = pose.rider + Vec3::Z * 49.;
         }
+        // The network seat and its world-space grip targets are turned together
+        // by align_bike once the authoritative rider position is known.
         true
     }
 }
@@ -8752,6 +8895,8 @@ fn sync_seat(
     if ride.host_pillion.as_ref().is_some_and(|rear| rear.thrown) {
         return;
     }
+    if ride.host_pillion_root().is_some_and(|root| rider.vehicles.as_deref()
+        .is_some_and(|b| b.bike_crossing(root))) { return; }
     if ride.host_pillion.is_some() {
         if rider.seat.hold.is_none() || !rider.snap_pillion(&mut ride, &bikes) {
             rider.leave_pillion(&mut ride);
@@ -9869,6 +10014,60 @@ mod tests {
                 assert_eq!((state.lean(), state.bars()), (0.0, 0.0));
             }
         }
+    }
+
+    #[test]
+    fn bike_gate_only_the_mirrored_driver_at_the_bars_can_tap() {
+        let (mut app, root) = aimed_owner_bike();
+        let mut ride = app.world_mut().resource_mut::<RideToggle>();
+        ride.set_coop_guest(true);
+        ride.set_local_pillion(Some(root), None);
+        ride.set_driver_elsewhere(root, Some(42));
+        ride.set_guest_driver_speed(Some(0.));
+        assert!(!ride.guest_at_bars(root));
+        ride.set_driver_elsewhere(root, Some(FormId::PLAYER_REF.0));
+        assert!(ride.guest_at_bars(root));
+        ride.set_guest_driver_speed(None);
+        assert!(!ride.guest_at_bars(root));
+    }
+
+    #[test]
+    fn bike_gate_keeps_reverse_wheelie_and_both_reservations() {
+        let (mut app, root, _) = guest_at_bars();
+        let mut ride = app.world_mut().resource_mut::<RideToggle>();
+        ride.set_pillion(root, Some(43));
+        let seats = ride.gate_seats(root).unwrap();
+        let suspension = ride.parked.get_mut(&root).unwrap();
+        suspension.pitch = 0.32;
+        suspension.pitch_mode = PitchMode::Wheelie;
+        suspension.pitch_rate = 0.2;
+        suspension.wheelbase_m = 1.6;
+        assert!((ride.gate_lift(root) - 0.8 * UNITS_PER_M * 0.32_f32.sin()).abs() < 0.001);
+        let bike = ride.remote_bikes.get_mut(&root).unwrap();
+        bike.speed = -125.;
+        bike.lean = 0.12;
+        bike.weight = -0.8;
+        bike.yaw = Some(1.);
+        bike.flight_yaw = Some(1.2);
+        let rotation = bike_rotation(-0.4, 0.32, 0.12);
+        ride.turn_remote_at_gate(root, rotation);
+        let bike = &ride.remote_bikes[&root];
+        assert_eq!((bike.speed, bike.lean, bike.weight), (-125., 0.12, -0.8));
+        assert!((bike.flight_yaw.unwrap() + 0.2).abs() < 0.001);
+        assert_eq!(bike.last_rotation, Some(rotation));
+        assert!(ride.awaiting_gate_driver(root));
+        ride.confirm_gate_drivers(|_, _| Some((2, 77, 7)));
+        ride.resume_gate_drivers(|_| false);
+        assert!(ride.awaiting_gate_driver(root));
+        ride.resume_gate_drivers(|peer| peer == 2);
+        assert!(!ride.awaiting_gate_driver(root));
+        let s = &ride.parked[&root];
+        assert!(matches!(s.pitch_mode, PitchMode::Wheelie));
+        assert_eq!((s.pitch, s.pitch_rate), (0.32, 0.2));
+        assert_eq!(ride.gate_seats(root), Some(seats));
+        ride.set_pillion(root, None);
+        ride.set_pillion(root, Some(43));
+        assert_ne!(ride.gate_seats(root), Some(seats));
     }
 
     #[test]

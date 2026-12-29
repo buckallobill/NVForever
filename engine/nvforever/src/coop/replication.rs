@@ -2820,12 +2820,23 @@ pub(super) fn dismember_in(mut coop: ResMut<Coop>, mut script: Option<ResMut<nvf
 /// sets off by itself as before (a destructible's stage blast, gas) does not go,
 /// and neither does a body part's own blast (`gore`: it goes as its part does,
 /// `Effect::Dismember`) or one [`blasts_in`] showed (`remote`).
-pub(super) fn blasts_out(mut coop: ResMut<Coop>, mut booms: MessageReader<nvf_play::combat::ExplosionFx>) {
+pub(super) fn blasts_out(cars: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>, mut coop: ResMut<Coop>, mut booms: MessageReader<nvf_play::combat::ExplosionFx>) {
+    let flashes = cars.as_deref().map(|c| c.take_road_flashes()).unwrap_or_default();
     let Some(link) = coop.link.as_ref() else {
         booms.clear();
         return;
     };
     let host = link.is_host();
+    if host {
+        for (world, explosion, pos) in flashes {
+            let b = Blast { explosion, pos, look: Blast::OWN };
+            for (&id, peer) in &coop.peers {
+                if peer.newest().is_some_and(|s| !peer.lost && !s.loading() && s.place == Place::Exterior(world) && near_blast(&b, s.feet)) {
+                    let _ = link.send_reliable(Some(id), repl::pack_blast(&b));
+                }
+            }
+        }
+    }
     // With the guest whose stand-in caused it, if one did (a guest's Meltdown): the blast
     // follows that guest's place, and goes to it too.
     let sent: Vec<(Option<u8>, Blast)> = booms
@@ -2964,7 +2975,10 @@ pub(super) fn blasts_in(
         if !q.wants(Phase2bHook::Explosion) {
             continue;
         }
-        let shooter = coop.peers.get(&id).and_then(|p| p.actor);
+        let Some(peer) = coop.peers.get(&id).filter(|p| !p.lost) else { continue };
+        if !peer.newest().is_some_and(|s| !s.loading() && near_blast(&b, s.feet)) { continue; }
+        let Some(shooter) = peer.actor else { continue };
+        let shooter = Some(shooter);
         if let Some(blast) = c.explosion_contact(FormId(b.explosion), b.pos, shooter) {
             q.push(Phase2bEvent::Explosion(blast));
         }

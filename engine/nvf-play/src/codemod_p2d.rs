@@ -9,6 +9,8 @@ use bevy::prelude::*;
 use fnv_codemod::phase2d::{ObjectStreamed, ObjectTarget, ParkedObject};
 use fnv_save::{SavedObject, SavedObjectSpace};
 mod worlds;
+mod traffic;
+pub use traffic::RoadActor;
 use crate::phys::away::Instance;
 mod persistence;
 mod mesh_mounts;
@@ -275,6 +277,8 @@ struct LiveVehicle {
     /// The last writes of the parts a mod writes, for drawing them between movement ticks.
     part_tracks: BTreeMap<String, crate::tick_interp::TickTrack<PartTransform>>,
     props: Arc<BTreeMap<HandleToken, VehicleProp>>,
+    // Authoritative chassis pose before render interpolation, tied to its solver.
+    solved: Option<SolvedCar>,
     last_state: VehicleState,
     /// How fast each wheel turns, radians a second.
     wheel_speeds: Vec<f32>,
@@ -417,7 +421,18 @@ fn vehicle_rear_signals_follow_pedals_and_engaged_gear() {
     assert_eq!(rear_signals(false, hand, -1), (false, false));
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SolvedCar {
+    owner: Instance,
+    pos: [f32; 3],
+    rot: [f32; 4],
+}
+
 impl LiveVehicle {
+    fn solved_pose(&self) -> Option<SolvedCar> {
+        self.solved.filter(|p| Some(p.owner) == self.body && self.teleport.is_none())
+    }
+
     /// Off the ground, and its riders with it: every wheel is. A hover boat rides what is
     /// under it and never is; an aircraft without wheels is, a metre up.
     fn aloft(&self) -> bool {
@@ -498,6 +513,7 @@ impl LiveVehicle {
             vehicle_key,
             spec,
             glass: Arc::default(),
+            solved: None,
             body: None,
             origin: None,
             away: None,
@@ -700,6 +716,7 @@ struct Phase2dState {
     pending_despawn_phys: Vec<(Instance, HandleToken, u32)>,
     pending_despawn_joints: Vec<(Instance, HandleToken)>,
     hosting: bool,
+    traffic: traffic::Traffic,
     pending_joint_broken_events: Vec<(Option<Instance>, EventV02)>,
     pending_cleanup_trunks: Vec<(u32, Option<u32>, Option<u64>)>,
     pending_dismount_actors: Vec<PendingDismount>,
@@ -884,6 +901,7 @@ impl Phase2dState {
     }
 
     fn retire_vehicle(&mut self, token: HandleToken) {
+        self.traffic.fires.remove(&token);
         self.doors.remove(token);
         self.pending_throws.retain(|(_, r)| r.token != token);
         let coupled_joints: Vec<HandleToken> = self
@@ -2000,6 +2018,8 @@ impl Phase2dBridge {
             st.cancel_rear_request();
             st.doors.worlds.clear();
             st.doors.forget_follow();
+            st.traffic.reset();
+            st.doors.cancel_solo();
             if !guest {
                 st.remote_ride_power.clear();
             }
@@ -2168,6 +2188,7 @@ impl Phase2dBridge {
         actor: u32,
     ) -> Result<(), String> {
         let mut st = self.lock();
+        if st.doors.solo_reserved(token) { return Err("car at gate".into()); }
         if st.attachments.occupied(actor) { return Err("actor already attached".into()); }
         let Some(v) = st.vehicles.get(&token) else {
             return Err("vehicle not found".into());
@@ -2227,6 +2248,10 @@ impl Phase2dBridge {
                 matches!(s.role, fnv_codemod::phase2d::SeatRole::Driver)
             });
             if is_driver {
+                v.crossing = None;
+                if v.remote_controls.is_some() {
+                    v.controls = VehicleControls { brake: 1., handbrake: true, ..default() };
+                }
                 v.remote_controls = None;
             }
         }
@@ -2921,6 +2946,7 @@ impl Phase2dBridge {
 
     pub fn restore_from_save(&self, section: Option<CodemodVehiclesSection>) {
         let mut st = self.lock();
+        st.traffic.reset();
         st.reset_car_worlds = true;
         st.driver_menu = false;
         st.guest_driver_controls = None;
@@ -3045,7 +3071,11 @@ impl Phase2dHost for Phase2dBridge {
         if st.coop_guest_mode { return None; }
         let step = st.remote_steps.get(&token)?;
         st.mesh.live.values().any(|(o, m)| o == owner && m.token == token && m.generation == step.generation)
-            .then(|| step.clone())
+            .then(|| {
+                let mut snapshot = step.clone();
+                snapshot.waiting |= st.doors.frozen(token);
+                snapshot
+            })
     }
 
     fn remote_pedals(&self, owner: &OwnerScope, token: HandleToken) -> Option<(f32, f32, bool)> {
@@ -3056,6 +3086,10 @@ impl Phase2dHost for Phase2dBridge {
         let driver = v.spec.seats.iter().zip(&v.seats)
             .find(|(s, _)| s.role == fnv_codemod::phase2d::SeatRole::Driver)?.1.as_ref()?;
         v.remote_riders.values().any(|id| id == driver).then_some((c.throttle, c.brake, c.handbrake))
+    }
+
+    fn vehicle_area(&self, owner: &OwnerScope, token: HandleToken, action: &str, form: u32) -> Option<String> {
+        self.lock().vehicle_area(owner, token, action, form)
     }
 
     fn ride_place(&self, owner: &OwnerScope, token: HandleToken) -> Option<fnv_codemod::phase2d::RidePlace> {
@@ -3140,7 +3174,7 @@ impl Phase2dHost for Phase2dBridge {
     }
     fn capture_mesh(&self, token: HandleToken, transform: fnv_codemod::phase2a::MeshTransform, visible: bool) {
         let mut st = self.lock();
-        if st.coop_guest_mode { return; }
+        if st.coop_guest_mode || st.doors.frozen(token) { return; }
         if let Some(ObjectSpec::Mesh(mesh)) = st.bindings.get_mut(&token).map(|b| &mut b.spec) {
             mesh.transform = transform;
             mesh.visible = visible;
@@ -3844,7 +3878,8 @@ pub(crate) fn pre_physics_vehicles(
     };
     st.doors.here=Some(space);
     let hosting = !st.coop_guest_mode && tables.is_some_and(|t| t.on && t.host);
-    let mut split = st.hosting && !hosting;
+    let mut split = (st.hosting && !hosting) || !st.traffic.fires.is_empty() || st.doors.has_reservation()
+        || (hosting && st.vehicles.values().any(|v| st.traffic.approached(v)));
     let mut occupied_here = false;
     let tokens: Vec<_> = st.vehicles.iter().map(|(&t, v)| {
         if hosting {
@@ -3870,6 +3905,7 @@ pub(crate) fn pre_physics_vehicles(
             }
         }
     }
+    st.sync_road_actors(&mut phys, staged.as_deref_mut(), hosting);
     let transitions = st.reconcile_objects(space, |pos| phys.ready_at(pos));
 
     // 1. Remove retired vehicle joints and rigid bodies from PhysWorld.
@@ -3880,6 +3916,7 @@ pub(crate) fn pre_physics_vehicles(
     for tok in tokens {
         // An occupied persistent car stays network-visible when the host
         // walks indoors. Its saved exterior still owns the simulation.
+        let reserved = st.doors.solo_reserved(tok);
         let home = st.vehicles.get(&tok).and_then(|v| st.home_space(v));
         let away = st.vehicles.get(&tok).and_then(|v| v.away);
         let outside = away.is_none() && home.is_some_and(|home| home != space);
@@ -3906,7 +3943,12 @@ pub(crate) fn pre_physics_vehicles(
         }
         if let Some((pos, rot)) = v.teleport.take() {
             if v.body.is_some() {
-                phys.world.teleport_vehicle(v.phys_id, pos, rot);
+                // Taking the request must not make the old solver pose valid again.
+                v.solved = if phys.world.teleport_vehicle(v.phys_id, pos, rot) {
+                    phys.world.vehicle_state(v.phys_id).map(|p| SolvedCar {
+                        owner: phys.instance, pos: p.pos, rot: p.rot,
+                    })
+                } else { None };
             }
         }
         let mut just_spawned = false;
@@ -3942,6 +3984,7 @@ pub(crate) fn pre_physics_vehicles(
                     continue;
                 }
                 v.body = Some(phys.instance);
+                v.solved = Some(SolvedCar { owner: phys.instance, pos: v.last_state.pos, rot: v.last_state.rot });
                 just_spawned = true;
             }
             v.tuning_dirty = false;
@@ -3980,7 +4023,9 @@ pub(crate) fn pre_physics_vehicles(
             }
         }
         if v.ai_drive.is_none() {
-            let src = v.driving_controls();
+            let src = if reserved {
+                VehicleControls { brake: 1., handbrake: true, ..default() }
+            } else { v.driving_controls() };
             let controls = PhysVehicleControls {
                 throttle: src.throttle,
                 steer: src.steer,
@@ -4409,6 +4454,7 @@ pub(crate) fn post_physics_vehicles(
                 } else if guest || v.teleport.is_some() {
                     // A co-op proxy stays at the host's last pose, a moved vehicle at its new one.
                 } else if let Some(tel) = phys.world.vehicle_state(v.phys_id) {
+                    v.solved = Some(SolvedCar { owner: id, pos: tel.pos, rot: tel.rot });
                     if let Some(pivots) = v.pivots.as_mut() {
                         for (node, pivot) in pivots {
                             if let Some(part) = v.part_transforms.get_mut(node) {

@@ -1711,15 +1711,18 @@ fn away_same_place_teleport_then_park_and_restore_never_targets_the_host() {
     use crate::phys::PhysState;
     let (mut w, b, own, t, pid) = away_fixture();
     let id = w.resource::<PhysState>().instance;
+    let world = w.resource::<PhysState>().worldspace;
     away_travel(&mut w, crate::Location { world: 3, interior: None });
     let at = [111., 222., 333.];
     b.lock().apply_command(own, Phase2dCommand::SetPose { token: t, pos: at, rot: None, world: None });
+    assert!(b.road_target(t.get(), world, at).is_none());
     w.run_system_once(pre_physics_vehicles).unwrap();
     {
         let mut main = w.resource_mut::<PhysState>();
         assert!(main.world.vehicle_state(pid).is_none());
         let p = main.owner_mut(None, id).unwrap();
         let actual = p.world.vehicle_state(pid).unwrap().pos;
+        assert_eq!(b.road_target(t.get(), world, at), Some(actual));
         assert!(Vec3::from_array(actual).distance(Vec3::from_array(at)) < 0.01);
     }
     b.engine_dismount_actor(t, 42).unwrap();
@@ -1729,6 +1732,71 @@ fn away_same_place_teleport_then_park_and_restore_never_targets_the_host() {
     b.restore_from_save(None);
     w.run_system_once(pre_physics_vehicles).unwrap();
     assert!(w.resource_mut::<PhysState>().owner_mut(None, id).is_none());
+}
+
+#[test]
+fn away_walk_back_to_parked_car_wakes_before_boarding() {
+    use crate::phys::PhysState;
+    let (mut w, b, _, t, pid) = away_fixture();
+    let id = w.resource::<PhysState>().instance;
+    away_travel(&mut w, crate::Location { world: 3, interior: None });
+    b.release_guest_rider(1, [42, 43]);
+    w.run_system_once(pre_physics_vehicles).unwrap();
+    assert!(b.lock().vehicles[&t].parked);
+    assert!(!b.car_ready_to_board(t));
+    let at = b.lock().vehicles[&t].last_state.pos;
+    b.road_actors([], vec![(3, at)], 0.1);
+    w.run_system_once(pre_physics_vehicles).unwrap();
+    assert!(!b.car_ready_to_board(t));
+    b.road_actors([], vec![(0, at)], 0.1);
+    w.run_system_once(pre_physics_vehicles).unwrap();
+    assert!(b.car_ready_to_board(t));
+    assert!(w.resource_mut::<PhysState>().owner_mut(None, id).unwrap().world.vehicle_state(pid).is_some());
+    b.engine_mount_actor(t, 0, 42).unwrap();
+    assert!(b.engine_mount_actor(t, 0, 44).is_err());
+}
+
+#[test]
+fn away_one_actor_volume_one_fire_and_one_saved_car() {
+    use crate::phys::PhysState;
+    let (mut w, b, own, t, _) = away_fixture();
+    let id = w.resource::<PhysState>().instance;
+    let world = w.resource::<PhysState>().worldspace;
+    away_travel(&mut w, crate::Location { world, interior: Some(9) });
+    let a = RoadActor { id: 33, world, feet: [5.; 3], dead: false };
+    b.road_actors([a, RoadActor { id: 42, ..a }, RoadActor { id: 44, world: world + 1, ..a }], vec![], 0.1);
+    w.run_system_once(pre_physics_vehicles).unwrap();
+    {
+        let mut main = w.resource_mut::<PhysState>();
+        assert!(main.world.actor_volume(33).is_none());
+        let p = main.owner_mut(None, id).unwrap();
+        assert!(p.world.actor_volume(33).is_some());
+        assert!(p.world.actor_volume(42).is_none());
+        assert!(p.world.actor_volume(44).is_none());
+    }
+    let center = b.lock().vehicles[&t].solved_pose().unwrap().pos;
+    assert_eq!(b.road_target(t.get(), world, center), Some(center));
+    assert_eq!(b.road_target(t.get(), world + 1, center), None);
+    assert_eq!(b.road_target(t.get(), world, [f32::NAN; 3]), None);
+    assert_eq!(b.road_target(t.get(), world, [100_000.; 3]), None);
+    assert!(b.vehicle_area(&own, t, "BeginVehicleFire", 0).is_some());
+    b.release_guest_rider(1, [42, 43]);
+    w.run_system_once(pre_physics_vehicles).unwrap();
+    assert!(!b.car_ready_to_board(t));
+    assert!(b.vehicle_area(&own, t, "DetonateVehicle", 0x25c20).is_some());
+    assert!(b.vehicle_area(&own, t, "DetonateVehicle", 0x25c20).is_none());
+    let blasts = b.take_detonations();
+    assert_eq!(blasts.len(), 1);
+    assert_eq!(blasts[0].victims.keys().copied().collect::<Vec<_>>(), [33]);
+    b.road_actors([], Vec::new(), 0.1);
+    w.run_system_once(pre_physics_vehicles).unwrap();
+    assert!(w.resource_mut::<PhysState>().owner_mut(None, id).is_none_or(|p| p.world.actor_volume(33).is_none()));
+    let saved = b.build_save_section(w.resource::<crate::sim::SimState>()).unwrap();
+    assert_eq!(saved.vehicles.len(), 1);
+    assert_eq!(saved.vehicles[0].object.as_ref().unwrap().space, Some(SavedObjectSpace::Exterior(world)));
+    b.restore_from_save(Some(saved));
+    assert!(b.take_detonations().is_empty());
+    assert!(b.vehicles_snapshot().iter().all(|v| v.seats.iter().all(|s| s.occupant.is_none())));
 }
 
 #[test]

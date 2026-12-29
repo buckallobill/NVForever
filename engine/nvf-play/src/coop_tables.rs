@@ -123,6 +123,8 @@ pub struct Tables {
     pub terminal_peers: Vec<u8>,
     /// Peers with mounted gates. On guests the host is peer zero.
     pub gate_peers: Vec<u8>,
+    /// Negotiated private activations. A host includes only fresh exterior drivers.
+    pub solo_gate_peers: Vec<u8>,
     pub party_resets: std::collections::BTreeSet<u8>,
     /// Actions to send: table, game, blob.
     pub actions_out: Vec<(u32, u8, Vec<u8>)>,

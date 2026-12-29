@@ -215,6 +215,10 @@ fn near(g: &Guest, t: &Thing, reach: f32) -> bool {
 /// own records, and never for a pair no game could fire.
 pub fn hit(w: &dyn HostWorld, g: &Guest, h: &HitView) -> Verdict {
     let t = w.hit_target(h.target).ok_or(why::HIT_TARGET)?;
+    hit_at_target(w, g, h, t)
+}
+
+pub(super) fn hit_at_target(w: &dyn HostWorld, g: &Guest, h: &HitView, t: Thing) -> Verdict {
     let object = h.location == HitView::OBJECT;
     match (object, t.kind) {
         (false, ThingKind::Actor) => {}

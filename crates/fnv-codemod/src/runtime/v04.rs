@@ -165,6 +165,14 @@ impl Data {
         self.permit("script.functions")?;
         if on.is_some() { return Err(invalid_arg("expected no calling reference")); }
         if args.is_empty() { return Ok(types::Value::Number(1.)); }
+        let (args, form) = if name == "DetonateVehicle" || (name == "GetVehicleArea" && args.len() == 2) {
+            let form = match args {
+                [_, types::Value::Int(n)] if *n > 0 => *n as u32,
+                [_, types::Value::Number(n)] if (1.0..=f64::from(u32::MAX)).contains(n) && n.fract() == 0. => *n as u32,
+                _ => return Err(invalid_arg("expected vehicle token and explosion form")),
+            };
+            (&args[..1], form)
+        } else { (args, 0) };
         let bike = name.eq_ignore_ascii_case("GetRemoteRideStep");
         let (args, pivot) = if name.eq_ignore_ascii_case("GetRemotePivot") {
             let [_, types::Value::Text(node)] = args else {
@@ -191,6 +199,13 @@ impl Data {
             if bike && entry.resource.backend != 0 { return Err(invalid_arg("expected a root mesh")); }
             state.phase2d().ok_or_else(|| invalid_arg("vehicle host unavailable"))?
         };
+        if matches!(name, "GetVehicleArea" | "BeginVehicleFire" | "EndVehicleFire" | "DetonateVehicle") {
+            if name != "GetVehicleArea" {
+                self.permit("combat.write")?;
+                if host.is_guest() { return Err(denied("host only")); }
+            }
+            return Ok(host.vehicle_area(owner, token, name, form).map_or(types::Value::None, types::Value::Text));
+        }
         if let Some(node) = pivot {
             if !host.is_guest() { return Ok(types::Value::None); }
             return Ok(host.pivot_angle(owner, token, node).ok()

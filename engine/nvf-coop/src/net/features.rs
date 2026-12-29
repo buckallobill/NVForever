@@ -24,6 +24,7 @@ pub(super) const SHOVE: u32 = 10038;
 pub(super) const TRUNK_JOURNAL: u32 = 10039;
 pub(super) const LOOT_GROUPS: u32 = 10041;
 pub(super) const MOUNTED_GATES: u32 = 10042;
+pub(super) const SOLO_CAR_GATES: u32 = 10043;
 /// The side a knocked-down player lies on, in `Msg::State`, for the others' picture of the get-up.
 pub(super) const GET_UP_SIDE: u32 = 10040;
 const LIMIT: usize = 128;
@@ -67,6 +68,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         GET_UP_SIDE => Some("Get-Up Side"),
         TERMINAL_CHOICE => Some("Guest Terminal Choices"),
         MOUNTED_GATES => Some("Mounted Gates"),
+        SOLO_CAR_GATES => Some("Solo car gates"),
         TRUNK_JOURNAL => Some("Shared Trunk Journal"),
         LOOT_GROUPS => Some("Shared Loot Groups"),
         _ => None,
@@ -106,7 +108,7 @@ impl Offer {
         self.features = LOCAL.iter().copied().filter(|f| match f.id {
             RIDER_POSE => poses == Some(true),
             TRUNK_JOURNAL => false,
-            PEER_CHARACTER | MOUNTED_GATES => poses.is_some(),
+            PEER_CHARACTER | MOUNTED_GATES | SOLO_CAR_GATES => poses.is_some(),
             // SHOVE and GET_UP_SIDE are offered without mods too: players are knocked down there as well, and the host can turn Experimental ragdolls on at any time.
             _ => true,
         }).collect();

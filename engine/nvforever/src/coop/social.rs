@@ -345,8 +345,8 @@ impl GameRule for Party {
             }
             Some(Msg::Terminal { reference: 0, .. } | Msg::Terminal { menu: 0, .. }) => Verdict::Drop(Reason::Bounds),
             Some(Msg::Terminal { .. }) => Verdict::Accept,
-            Some(Msg::GateEnd { .. } | Msg::GateStats { .. } | Msg::Gate { .. } | Msg::Items { .. } | Msg::Stats { .. } | Msg::Pick { .. } | Msg::Leave { .. } | Msg::Button { .. }) => Verdict::Accept,
-            Some(Msg::GateBlocked { .. } | Msg::GateReply { .. } | Msg::Reply { .. } | Msg::MenuReply { .. } | Msg::Traits { .. }) => Verdict::Drop(Reason::HostOnly),
+            Some(Msg::GateCommit { .. } | Msg::GateEnd { .. } | Msg::GateStats { .. } | Msg::Gate { .. } | Msg::Items { .. } | Msg::Stats { .. } | Msg::Pick { .. } | Msg::Leave { .. } | Msg::Button { .. }) => Verdict::Accept,
+            Some(Msg::GateReady { .. } | Msg::GateBlocked { .. } | Msg::GateReply { .. } | Msg::Reply { .. } | Msg::MenuReply { .. } | Msg::Traits { .. }) => Verdict::Drop(Reason::HostOnly),
             None => Verdict::Drop(Reason::Rule("party: unreadable")),
         }
     }
@@ -686,6 +686,14 @@ pub(super) fn pump(
         vec![0]
     } else { Vec::new() };
     if tables.gate_peers != gate_peers { tables.gate_peers = gate_peers; }
+    let solo: Vec<_> = tables.gate_peers.iter().copied().filter(|&id| {
+        link.supports_peer(id, nvf_coop::net::SOLO_CAR_GATES_FEATURE)
+            && (!host || coop.peers.get(&id).is_some_and(|p| !p.lost && p.samples.back().is_some_and(|(at, s)|
+                !s.loading() && !s.has(nvf_coop::net::flag::DOWN)
+                && matches!(s.place, nvf_coop::net::Place::Exterior(_))
+                && time.as_deref().is_some_and(|t| (0.0..=0.5).contains(&(t.elapsed_secs() - *at))))))
+    }).collect();
+    if tables.solo_gate_peers != solo { tables.solo_gate_peers = solo; }
     let terminals = on && !host && link.supports_peer(0, nvf_coop::net::TERMINAL_CHOICE_FEATURE);
     if tables.terminals != terminals {
         tables.terminals = terminals;
@@ -1702,6 +1710,8 @@ mod tests {
         assert_eq!(check(&acts, 1, game::PARTY, 0, tap, now), Verdict::Accept);
         let forged = Msg::GateReply { seq: 1, part: 0, more: false, reply: MenuReply::refused(Refusal::Busy), notice: None }.encode();
         assert_eq!(check(&acts, 1, game::PARTY, 0, forged, now), Verdict::Drop(Reason::HostOnly));
+        let ready = Msg::GateReady { seq: 1 }.encode();
+        assert_eq!(check(&acts, 1, game::PARTY, 0, ready, now), Verdict::Drop(Reason::HostOnly));
         let terminal = |reference, menu| Msg::Terminal { seq: 3, reference, menu, item: 0, password: false }.encode();
         assert_eq!(check(&acts, 1, game::PARTY, 0, terminal(0xB10, 0x911), now), Verdict::Accept);
         assert_eq!(check(&acts, 1, game::PARTY, 1, terminal(0xB10, 0x911), now), Verdict::Drop(Reason::Rule("party: not for the host")));

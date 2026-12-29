@@ -800,6 +800,7 @@ pub(crate) fn apply_vehicle_hits(
                     .as_deref()
                     .map(|b| b.resolve_bridge_ref(raw.actor_id))
                     .unwrap_or(raw.actor_id);
+                if p2d.as_deref().is_some_and(|b| b.is_actor_seated(actor_id)) { continue; }
                 let (vehicle_label, mass_kg, driver) = p2d
                     .as_deref()
                     .and_then(|b| b.vehicle_hit_info(raw.vehicle_id))
@@ -905,6 +906,31 @@ pub(crate) fn apply_vehicle_hits(
         return;
     }
 
+    // A marker placed at PLAYER_REF would detonate in the host's street.
+    // Consume the captured victims once, even if the last car has since parked.
+    if let Some(b) = p2d.as_deref() {
+        for blast in b.take_detonations() {
+            let Some(x) = combat.explosion_contact(FormId(blast.form), blast.point, None) else { continue };
+            if x.radius <= 0. || x.damage <= 0. { continue; }
+            for (id, feet) in blast.victims {
+                let delta = Vec3::from_array(feet) - Vec3::from_array(blast.point);
+                let factor = (1. - delta.length() / x.radius).clamp(0., 1.);
+                if factor <= 0. { continue; }
+                let target = FormId(id);
+                let Some(rt) = script.as_deref().and_then(|s| s.rt.as_ref()) else { continue };
+                if !sim.is_actor(id) && !rt.game.is_coop_actor(target) { continue; }
+                if rt.game.is_dead(target) { continue; }
+                let info = HitInfo {
+                    location: -1, explosion: true, projectile: Some(FormId(blast.form)),
+                    hit_pos: Some(feet), hit_dir: Some(delta.normalize_or_zero().to_array()),
+                    base_weapon_damage: f64::from(x.damage), ..default()
+                };
+                let _ = apply_hit(script.as_deref_mut(), &mut sim, target, x.damage * factor, info,
+                    &mut stats, &mut feedback, None, &mut actor_hits, &[], false, None);
+            }
+            info!("vehicle fire: one detonation in {:08X} at {:?}", blast.world, blast.point);
+        }
+    }
     // Off unless a code mod asks for it (`vehicle-impacts`). A player is revived whole.
     let dismember = p2d.as_deref().is_some_and(|b| b.hit_dismember());
     for (origin, hit) in pending.into_iter().map(|hit| (None, hit)).chain(offscreen) {
@@ -960,7 +986,8 @@ pub(crate) fn apply_vehicle_hits(
 
         let actor_vel_mps = source
             .as_deref()
-            .and_then(|p| p.codemod_get_velocity(hit.actor_id))
+            .and_then(|p| p2d.as_deref().and_then(|b| b.road_velocity(p.instance, hit.actor_id))
+                .or_else(|| p.codemod_get_velocity(hit.actor_id)))
             .unwrap_or_default()
             .map(|v| v / UNITS_PER_METRE);
         let Some(normal) = Vec3::from_array(hit.normal).try_normalize() else {

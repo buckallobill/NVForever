@@ -1686,12 +1686,11 @@ pub(crate) fn activate(
         // OpenLockpick path below, without notifying the travel mod.
         let blocked = sim.world.locked_against(FormId::PLAYER_REF, FormId(t.form_id));
         let open = !blocked && matches!(t.action, Action::Travel { .. });
-        if m.guest_bike_at_gate() {
-            hud.show(tr("Guests cannot ride bikes through gates. Get off and go through on foot.").to_string());
-            return;
-        }
         let agreed = match_tables.as_deref().is_some_and(|t| t.on && !t.host && t.gate_peers.contains(&0));
-        if !blocked && matches!(t.action, Action::Travel { .. } | Action::Unlock) && m.ask_gate(t.form_id, *here, agreed) { return }
+        // A mounted guest bike cannot open a local lockpick menu. The host
+        // checks the current lock and the driver's inventory, including a key.
+        if (m.guest_drives_bike() || !blocked && matches!(t.action, Action::Travel { .. } | Action::Unlock))
+            && m.ask_gate(t.form_id, *here, agreed) { return }
         let on_foot = open && crate::codemod_p2d::doors::asks_its_script(&mut sim, script.as_deref_mut(), t.form_id);
         if m.guest_door(t.form_id, open, on_foot) {
             if blocked {
