@@ -170,10 +170,22 @@ fn seconds(n: &QuestNotice) -> f32 {
     }
 }
 
+type Source = Option<std::sync::Weak<(String, String)>>;
+
+fn same_source(a: &Source, b: &Source) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.ptr_eq(b),
+        _ => false,
+    }
+}
+
 /// The lines waiting and the one on screen.
 #[derive(Resource, Default)]
 pub struct QuestMessages {
-    waiting: VecDeque<QuestNotice>,
+    waiting: VecDeque<(QuestNotice, Source)>,
+    showing_source: Source,
+    mod_waiting: bool,
     /// The line on screen and the seconds it has been there.
     showing: Option<(QuestNotice, f32)>,
     /// AutoDisplayObjectives is on (`fnv_game::game::PlayerState::auto_objectives`): a
@@ -210,20 +222,41 @@ impl Hidden {
 impl QuestMessages {
     /// Whether this line waits or is on screen now.
     pub fn holds(&self, n: &QuestNotice) -> bool {
-        self.showing.as_ref().is_some_and(|(s, _)| s == n) || self.waiting.contains(n)
+        self.showing() == Some(n) || self.waiting.iter().any(|(line, _)| line == n)
     }
 
     /// Add a line behind those waiting. Objectives join a list of their own quest's that
     /// waits last; a line
     /// that says what the last one says is left out, and so is any when too many wait.
     pub fn push(&mut self, n: QuestNotice) {
+        self.push_from(n, None);
+    }
+
+    fn discard_retired(&mut self) {
+        if self.mod_waiting {
+            self.mod_waiting = false;
+            self.waiting.retain(|(_, source)| {
+                let Some(source) = source else {
+                    return true;
+                };
+                let live = source.strong_count() != 0;
+                self.mod_waiting |= live;
+                live
+            });
+        }
+    }
+
+    pub(crate) fn push_from(&mut self, n: QuestNotice, source: Source) {
         if self.hidden.hides(&n) {
             return;
         }
         let quest = |l: &[Objective]| l.first().map(|o| o.quest);
-        if let (QuestNotice::Objectives(more), Some(QuestNotice::Objectives(list))) = (&n, self.waiting.back_mut()) {
-            if quest(more) != quest(list) {
-                return self.queue(n);
+        self.discard_retired();
+        if let (QuestNotice::Objectives(more), Some((QuestNotice::Objectives(list), prior))) =
+            (&n, self.waiting.back_mut())
+        {
+            if !same_source(&source, prior) || quest(more) != quest(list) {
+                return self.queue(n, source);
             }
             // One completed before its list was on screen is shown completed, once.
             for o in more {
@@ -234,19 +267,24 @@ impl QuestMessages {
             }
             return;
         }
-        self.queue(n);
+        self.queue(n, source);
     }
 
-    fn queue(&mut self, n: QuestNotice) {
-        let last = self.waiting.back().or(self.showing.as_ref().map(|s| &s.0));
-        if last != Some(&n) && self.waiting.len() < MAX_WAITING {
-            self.waiting.push_back(n);
+    fn queue(&mut self, n: QuestNotice, source: Source) {
+        let duplicate = match self.waiting.back() {
+            Some((last, prior)) => last == &n && same_source(prior, &source),
+            None => self.showing() == Some(&n) && same_source(&self.showing_source, &source),
+        };
+        if !duplicate && self.waiting.len() < MAX_WAITING {
+            self.mod_waiting |= source.is_some();
+            self.waiting.push_back((n, source));
         }
     }
 
     /// Let `dt` seconds pass; `true` when another line (or none) is now on screen.
     pub fn step(&mut self, dt: f32) -> bool {
         let mut changed = false;
+        self.discard_retired();
         let hold = self.hold_objectives && self.waiting.is_empty();
         if let Some((n, age)) = &mut self.showing {
             *age += dt;
@@ -255,11 +293,13 @@ impl QuestMessages {
             }
             if *age >= seconds(n) + FADE {
                 self.showing = None;
+                self.showing_source = None;
                 changed = true;
             }
         }
         if self.showing.is_none() {
-            if let Some(next) = self.waiting.pop_front() {
+            if let Some((next, source)) = self.waiting.pop_front() {
+                self.showing_source = source;
                 self.showing = Some((next, 0.0));
                 changed = true;
             }
