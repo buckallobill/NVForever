@@ -3011,6 +3011,18 @@ impl<'a> World<'a> {
         Ok(())
     }
 
+    /// Apply the co-op host's own lock state to this reference. An absent lock lets a
+    /// load door read its partner again. Calling `unlock` here could change that partner.
+    pub fn sync_own_lock(&mut self, id: FormId, lock: Option<(bool, u8)>) -> Result<bool, SimError> {
+        let was = self.own_lock(id);
+        if was.map(|l| (l.locked, l.level)) == lock {
+            return Ok(false);
+        }
+        self.get(id)?.lock = lock.map(|(locked, level)| LockState { locked, level, key: was.and_then(|l| l.key) });
+        self.lock_serial += 1;
+        Ok(true)
+    }
+
     /// [hypothesis, #2538] Change the applicable source lock's key without changing
     /// its level or access state, as `unlock` shares the source. A reference with no
     /// applicable lock gets an open level-zero lock [hypothesis: existing fallback].
@@ -3023,7 +3035,7 @@ impl<'a> World<'a> {
     }
 
     /// [design] Goes up with every lock change ([`World::lock`], [`World::unlock`],
-    /// [`World::set_open_key`]): a reader that
+    /// [`World::sync_own_lock`], [`World::set_open_key`]): a reader that
     /// saw the same number has nothing new to learn about locks.
     pub fn lock_serial(&self) -> u64 {
         self.lock_serial

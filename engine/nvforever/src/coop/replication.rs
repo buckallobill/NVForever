@@ -7,9 +7,8 @@
 //!   guest, so a reference coming into a guest's area goes too), and sends each guest
 //!   what differs from what it last sent that guest ([`nvf_coop::repl::Shadow`]), on the
 //!   reliable stream. A value still as the plugins place it is not sent: both games
-//!   have it. A guest's area takes in the enable parents of what is in it, wherever
-//!   they stand (`in_area_or_enabling`, issue #7743: the host's Wild Wasteland
-//!   enabler is far from the items it enables).
+//!   have it. A guest's area includes the enable parents of nearby references and
+//!   the locks their load doors read, wherever those sources stand (`in_guest_area`).
 //! - **Desync detector.** Every [`DIGEST_EVERY`] a guest hashes what it holds of the
 //!   references it has made in its area; the host compares with its own, logs each one
 //!   that differs (`replication desync:`) and sends it whole again. That also takes
@@ -650,9 +649,12 @@ fn world_values(world: &fnv_sim::World, r: FormId, shared_items: bool) -> Option
     if placed.is_some_and(|p| p.teleport.is_none()) && matches!(data, Some(fnv_sim::forms::BaseData::Door(_))) {
         out.push(Value::Open(st.map_or(placed.is_some_and(|p| p.open_by_default), |s| s.open)));
     }
-    if let Some(l) = world.lock_of(r) {
+    // Send a shared lock once, on its source. Copying it onto the other end with
+    // Lock would give that door a lock of its own, masking later source changes.
+    if let Some(l) = world.own_lock(r) {
         out.push(Value::Lock { has: true, locked: l.locked, level: l.level });
-    } else if placed.is_some_and(|p| p.lock.is_some()) {
+    } else if placed.is_some_and(|p| p.lock.is_some()) || matches!(data, Some(fnv_sim::forms::BaseData::Door(_) | fnv_sim::forms::BaseData::Container(_))) {
+        // A forced correction can also clear a lock only the guest's save added.
         out.push(Value::Lock { has: false, locked: false, level: 0 });
     }
     Some(out)
@@ -665,7 +667,11 @@ fn is_authored(world: &fnv_sim::World, r: FormId, v: &Value) -> bool {
         Value::Enabled { enabled, deleted } => *enabled == !p.initially_disabled() && !*deleted,
         Value::Place { cell, pos, rot, scale } => *cell == p.cell.map_or(0, |c| c.0) && *pos == p.pos && *rot == p.rot && *scale == 0.0,
         Value::Open(o) => *o == p.open_by_default,
-        Value::Lock { has, locked, .. } => *has == p.lock.is_some() && (*locked || !*has),
+        Value::Lock { has, locked, level } => match p.lock {
+            // A leveled lock can start at a different level in each save.
+            Some(l) => *has && *locked && !l.leveled && *level == l.level,
+            None => !*has,
+        },
         _ => false,
     }
 }
@@ -717,16 +723,20 @@ fn destroyed_changes(shadow: &mut Shadow, destroyed: &BTreeSet<u32>) -> Vec<Chan
     changes
 }
 
-/// Whether reference `r` belongs to the area of a player at `place`, `feet`: it is in it,
-/// or it is the enable parent (or a parent's parent) of a reference that is
-/// (`children`: `coop::enable_children`). Whether a reference is there follows its
-/// parent, and a parent can stand anywhere: Wild Wasteland's items follow one enabler,
+/// A nearby load door can read a lock across a worldspace boundary. Only the lock
+/// source is touched by Unlock, and the nearby door may have no state at all. Follow
+/// incoming XTEL links (even one-way ones) for ticks, sweeps and guest digests.
+///
+/// Include enable parents too (`children`: `coop::enable_children`). A reference's
+/// presence follows its parent, which can stand anywhere. Wild Wasteland's items follow one enabler,
 /// `WildWastelandEnabler` 0x000ED563, Initially Disabled and enabled by the trait's quest
 /// script [documented: docs/spec-notes/dead-on-spawn.md §5.3]. Without this the host's
 /// enabler, far from the guest, never reached it, and a guest without the trait had the
 /// host's Wild Wasteland items disabled (issue #7743).
-fn in_area_or_enabling(world: &fnv_sim::World, children: &HashMap<FormId, Vec<FormId>>, r: FormId, place: Place, feet: [f32; 3]) -> bool {
-    in_area(world, r, place, feet) || super::enables_near(children, r, |c| in_area(world, c, place, feet))
+fn in_guest_area(world: &fnv_sim::World, children: &HashMap<FormId, Vec<FormId>>, r: FormId, place: Place, feet: [f32; 3]) -> bool {
+    in_area(world, r, place, feet)
+        || super::enables_near(children, r, |c| in_area(world, c, place, feet))
+        || world.placed.refs.doors_to(r).iter().any(|&door| in_area(world, door, place, feet) && world.lock_source(door) == r)
 }
 
 /// The walker may be in a different cell than its stored placement.
@@ -785,7 +795,9 @@ fn guest_changes(shadow: &mut Shadow, area: &[FormId], forced: &BTreeSet<u32>, v
 /// time [design]. What it is, and whether it is gone, still count.
 fn digest_of_ref(rf: FormId, values: &[Value]) -> u32 {
     if !rf.is_dynamic() {
-        return repl::digest_of(values);
+        // An explicit absence lets a correction remove a guest-only lock. Keep
+        // the same digest as a peer that omits the component for a lockless ref.
+        return repl::digest_of(values.iter().filter(|v| !matches!(v, Value::Lock { has: false, .. })));
     }
     let kept: Vec<Value> = values
         .iter()
@@ -1487,11 +1499,11 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
             }
         }
         let area: Vec<FormId> = if sweep {
-            let refs: Vec<FormId> = sim.world.changed().map(|(k, _)| k).filter(|&k| k != FormId::PLAYER_REF && in_area_or_enabling(&sim.world, &children, k, place, feet)).collect();
+            let refs: Vec<FormId> = sim.world.changed().map(|(k, _)| k).filter(|&k| k != FormId::PLAYER_REF && in_guest_area(&sim.world, &children, k, place, feet)).collect();
             r.interest.insert(id, refs.len());
             refs
         } else {
-            r.dirty.iter().copied().filter(|&k| k != FormId::PLAYER_REF && in_area_or_enabling(&sim.world, &children, k, place, feet)).collect()
+            r.dirty.iter().copied().filter(|&k| k != FormId::PLAYER_REF && in_guest_area(&sim.world, &children, k, place, feet)).collect()
         };
         let mut changes = guest_changes(shadow, &area, &forced, |rf| world_values(&sim.world, rf, shared_items), |rf, v| is_authored(&sim.world, rf, v));
         changes.extend(destroyed_changes(shadow, &destroyed));
@@ -1995,7 +2007,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
         // (issue #7743).
         let children = super::enable_children(sim.world.placed);
         for rf in refs {
-            if in_area_or_enabling(&sim.world, &children, rf, place, feet) {
+            if in_guest_area(&sim.world, &children, rf, place, feet) {
                 if let Some(v) = world_values(&sim.world, rf, shared_items) {
                     d.refs.push((rf.0, digest_of_ref(rf, &v)));
                 }
@@ -2120,14 +2132,7 @@ fn apply(sim: &mut nvf_play::sim::SimState, slow: &mut HashMap<u32, Slow>, c: &C
             st.open = *o;
             changed
         }
-        Value::Lock { has, locked, level } => {
-            let was = w.lock_of(rf).map(|l| (l.locked, l.level));
-            let _ = match (has, locked) {
-                (true, true) => w.lock(rf, Some(*level)),
-                _ => w.unlock(rf),
-            };
-            w.lock_of(rf).map(|l| (l.locked, l.level)) != was
-        }
+        Value::Lock { has, locked, level } => w.sync_own_lock(rf, has.then_some((*locked, *level))).unwrap_or(false),
         Value::Exists { base, cell, pos, rot } => {
             if w.peek(rf).is_some() || is_clone_alias(FormId(*base)) {
                 return false;
@@ -3395,11 +3400,119 @@ mod tests {
         }
     }
 
+    const NEAR_DOOR: FormId = FormId(0x810);
+    const FAR_DOOR: FormId = FormId(0x811);
+    const CHEST: FormId = FormId(0x812);
+
+    fn lock_worlds() -> (nvf_play::sim::SimState, nvf_play::sim::SimState) {
+        use fnv_sim::forms::{BaseData, BaseForm, Container, Door};
+        use fnv_sim::refs::{Lock, Teleport, FLAG_PERSISTENT};
+        let mut forms = fnv_sim::FormStore::default();
+        for (id, sig, data) in [
+            (FormId(0x30), *b"DOOR", BaseData::Door(Door { automatic: false, minimal_use: false })),
+            (FormId(0x31), *b"CONT", BaseData::Container(Container { respawns: false, entries: Vec::new() })),
+        ] {
+            forms.sigs.insert(id, sig);
+            forms.bases.insert(id, BaseForm { id, sig, edid: None, name: None, script: None, prompt: None, voice_filter: false, data });
+        }
+        let mut table = fnv_sim::RefTable::default();
+        for (id, other, world, grid, persistent) in [(NEAR_DOOR, FAR_DOOR, 1, 10, 11), (FAR_DOOR, NEAR_DOOR, 2, 20, 21)] {
+            table.cell_world.insert(FormId(grid), FormId(world));
+            table.cell_world.insert(FormId(persistent), FormId(world));
+            table.world_persistent.insert(FormId(world), FormId(persistent));
+            let mut p = placed_in(id.0, grid, false, None);
+            p.base = FormId(0x30);
+            p.flags = FLAG_PERSISTENT;
+            p.in_persistent_group = true;
+            p.stored_in = Some(FormId(persistent));
+            p.teleport = Some(Teleport { door: other, pos: [0.0; 3], rot: [0.0; 3], no_alarm: false });
+            p.lock = (id == FAR_DOOR).then_some(Lock { level: 255, key: Some(FormId(0x40)), leveled: false });
+            table.refs.insert(id, p);
+        }
+        let mut chest = placed_in(CHEST.0, 10, false, None);
+        chest.base = FormId(0x31);
+        chest.lock = Some(Lock { level: 25, key: None, leveled: false });
+        table.refs.insert(CHEST, chest);
+        let forms: &'static fnv_sim::FormStore = Box::leak(Box::new(forms));
+        let refs: &'static fnv_sim::RefTable = Box::leak(Box::new(table));
+        let make = || nvf_play::sim::SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) };
+        (make(), make())
+    }
+
+    fn lock_changes(host: &fnv_sim::World, shadow: &mut Shadow, refs: impl Iterator<Item = FormId>) -> Vec<Change> {
+        let children = crate::coop::enable_children(host.placed);
+        let area: Vec<_> = refs.filter(|&r| in_guest_area(host, &children, r, Place::Exterior(1), [0.0; 3])).collect();
+        guest_changes(shadow, &area, &BTreeSet::new(), |r| world_values(host, r, false), |r, v| is_authored(host, r, v))
+    }
+
+    #[test]
+    fn a_first_unlock_reaches_a_guest_at_the_other_end_of_a_load_door() {
+        let (mut host, mut guest) = lock_worlds();
+        let w = &mut host.world;
+        w.set_tracking(true);
+        assert_eq!(guest.world.lock_status(NEAR_DOOR).unwrap(), 1);
+        assert_eq!(guest.world.changed().len(), 0, "no guest state to prompt a digest repair");
+        w.unlock(NEAR_DOOR).unwrap();
+        let touched = w.take_touched();
+        assert_eq!(touched, BTreeSet::from([FAR_DOOR]));
+        assert!(w.peek(NEAR_DOOR).is_none());
+        assert!(!in_area(w, FAR_DOOR, Place::Exterior(1), [0.0; 3]));
+        let mut shadow = Shadow::default();
+        let sent = lock_changes(w, &mut shadow, touched.into_iter());
+        assert_eq!(sent, vec![Change { reference: FAR_DOOR.0, value: Value::Lock { has: true, locked: false, level: 255 } }]);
+        let sweep = || w.changed().map(|(id, _)| id);
+        assert!(lock_changes(w, &mut shadow, sweep()).is_empty());
+        assert_eq!(lock_changes(w, &mut Shadow::default(), sweep()), sent, "another guest arriving on a sweep");
+
+        let mut bevy = World::new();
+        assert!(super::apply(&mut guest, &mut HashMap::new(), &sent[0], None, &mut bevy.commands(), false));
+        assert_eq!(guest.world.lock_status(NEAR_DOOR).unwrap(), 0);
+        assert_eq!(guest.world.lock_of(NEAR_DOOR), w.lock_of(NEAR_DOOR));
+        assert!(guest.world.own_lock(NEAR_DOOR).is_none());
+        assert!(in_guest_area(&guest.world, &HashMap::new(), FAR_DOOR, Place::Exterior(1), [0.0; 3]), "guest digest includes the source");
+        assert!(!in_guest_area(w, &HashMap::new(), FAR_DOOR, Place::Exterior(3), [0.0; 3]));
+    }
+
+    #[test]
+    fn a_digest_repair_removes_a_guests_private_lock_without_unlocking_the_partner() {
+        let (host, mut guest) = lock_worlds();
+        guest.world.lock(NEAR_DOOR, Some(50)).unwrap();
+        let values = |r| world_values(&host.world, r, false);
+        let theirs = digest_of_ref(NEAR_DOOR, &world_values(&guest.world, NEAR_DOOR, false).unwrap());
+        let forced = out_of_step(&[(NEAR_DOOR.0, theirs)], &HashMap::new(), 0.0, values).into_iter().map(|(r, _)| r).collect();
+        let sent = guest_changes(&mut Shadow::default(), &[], &forced, values, |r, v| is_authored(&host.world, r, v));
+        let mut bevy = World::new();
+        for change in &sent {
+            super::apply(&mut guest, &mut HashMap::new(), change, None, &mut bevy.commands(), false);
+        }
+        assert_eq!(guest.world.lock_source(NEAR_DOOR), FAR_DOOR);
+        assert_eq!(guest.world.lock_of(NEAR_DOOR), host.world.lock_of(NEAR_DOOR));
+    }
+
+    #[test]
+    fn a_door_keeps_its_own_lock_and_a_containers_first_level_change_is_sent() {
+        let (mut host, mut guest) = lock_worlds();
+        let w = &mut host.world;
+        w.lock(NEAR_DOOR, Some(50)).unwrap();
+        w.unlock(NEAR_DOOR).unwrap();
+        w.lock(CHEST, Some(75)).unwrap();
+        w.unlock(FAR_DOOR).unwrap();
+        let sent = lock_changes(w, &mut Shadow::default(), w.changed().map(|(id, _)| id));
+        assert_eq!(sent.len(), 2, "the far lock is independent now");
+        let mut bevy = World::new();
+        for change in &sent {
+            super::apply(&mut guest, &mut HashMap::new(), change, None, &mut bevy.commands(), false);
+        }
+        assert_eq!(guest.world.own_lock(NEAR_DOOR), w.own_lock(NEAR_DOOR));
+        assert_eq!(guest.world.lock_status(FAR_DOOR).unwrap(), 1);
+        assert_eq!(guest.world.lock_of(CHEST).unwrap().level, 75);
+    }
+
     /// The host's sweep for a guest at `place`, as `host_side` makes it, applied to the
     /// guest's world as `guest_side` applies the enabled flags.
     fn sweep_to_guest(host: &fnv_sim::World, guest: &mut fnv_sim::World, shadow: &mut Shadow, forced: &BTreeSet<u32>, place: Place) {
         let children = crate::coop::enable_children(host.placed);
-        let area: Vec<FormId> = host.changed().map(|(k, _)| k).filter(|&k| k != FormId::PLAYER_REF && in_area_or_enabling(host, &children, k, place, [0.0; 3])).collect();
+        let area: Vec<FormId> = host.changed().map(|(k, _)| k).filter(|&k| k != FormId::PLAYER_REF && in_guest_area(host, &children, k, place, [0.0; 3])).collect();
         for c in guest_changes(shadow, &area, forced, |rf| world_values(host, rf, false), |rf, v| is_authored(host, rf, v)) {
             if let Value::Enabled { enabled, .. } = c.value {
                 guest.set_enabled(FormId(c.reference), enabled).unwrap();
@@ -3436,8 +3549,8 @@ mod tests {
         host.set_enabled(FormId(ENABLER), true).unwrap();
         assert!(host.is_enabled(FormId(SKELETON)).unwrap() && host.is_enabled(FormId(UNDER_SKELETON)).unwrap());
         assert!(!in_area(&host, FormId(ENABLER), here, [0.0; 3]), "the enabler stands elsewhere");
-        assert!(in_area_or_enabling(&host, &children, FormId(ENABLER), here, [0.0; 3]), "it enables what is here");
-        assert!(!in_area_or_enabling(&host, &children, FormId(ENABLER), Place::Interior(0x0010_0300), [0.0; 3]), "nothing it enables is there");
+        assert!(in_guest_area(&host, &children, FormId(ENABLER), here, [0.0; 3]), "it enables what is here");
+        assert!(!in_guest_area(&host, &children, FormId(ENABLER), Place::Interior(0x0010_0300), [0.0; 3]), "nothing it enables is there");
 
         // The guest has not.
         let mut guest = fnv_sim::World::new(&forms, table, Default::default());
@@ -3454,7 +3567,7 @@ mod tests {
         let digest: Vec<(u32, u32)> = guest
             .changed()
             .map(|(k, _)| k)
-            .filter(|&k| in_area_or_enabling(&guest, &children, k, here, [0.0; 3]))
+            .filter(|&k| in_guest_area(&guest, &children, k, here, [0.0; 3]))
             .filter_map(|k| world_values(&guest, k, false).map(|v| (k.0, repl::digest_of(&v))))
             .collect();
         assert_eq!(digest.iter().map(|d| d.0).collect::<Vec<_>>(), vec![ENABLER], "the guest's digest names its enabler");

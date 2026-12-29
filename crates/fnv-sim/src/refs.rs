@@ -295,6 +295,8 @@ pub struct PlacedRefs {
     /// Enable-parent -> children (XESP), in FormID order; built on first use and
     /// dropped by every edit, like `hot`.
     by_parent: std::sync::OnceLock<HashMap<FormId, Vec<FormId>>>,
+    /// XTEL destination -> doors leading to it, including one-way links.
+    by_destination: std::sync::OnceLock<HashMap<FormId, Vec<FormId>>>,
 }
 
 impl Clone for PlacedRefs {
@@ -306,6 +308,7 @@ impl Clone for PlacedRefs {
             hot: std::sync::OnceLock::new(),
             by_sig: std::sync::OnceLock::new(),
             by_parent: std::sync::OnceLock::new(),
+            by_destination: std::sync::OnceLock::new(),
         }
     }
 }
@@ -347,6 +350,7 @@ impl PlacedRefs {
         self.hot.take();
         self.by_sig.take();
         self.by_parent.take();
+        self.by_destination.take();
         Some(&mut self.entries[slot])
     }
 
@@ -383,6 +387,22 @@ impl PlacedRefs {
             .map_or(&[], Vec::as_slice)
     }
 
+    /// Placed doors that can read `destination`'s lock (when they have none of their own).
+    pub fn doors_to(&self, destination: FormId) -> &[FormId] {
+        self.by_destination
+            .get_or_init(|| {
+                let mut map: HashMap<FormId, Vec<FormId>> = HashMap::new();
+                for (&id, p) in self.iter() {
+                    if let Some(t) = p.teleport {
+                        map.entry(t.door).or_default().push(id);
+                    }
+                }
+                map
+            })
+            .get(&destination)
+            .map_or(&[], Vec::as_slice)
+    }
+
     fn sig_index(&self) -> &SigIndex {
         self.by_sig.get_or_init(|| {
             let mut ix = SigIndex::default();
@@ -409,6 +429,7 @@ impl PlacedRefs {
         self.hot.take();
         self.by_sig.take();
         self.by_parent.take();
+        self.by_destination.take();
         let slot = if self.keys.last().is_none_or(|&last| last < id) {
             self.keys.len()
         } else {
@@ -425,6 +446,7 @@ impl PlacedRefs {
         self.hot.take();
         self.by_sig.take();
         self.by_parent.take();
+        self.by_destination.take();
         self.keys.remove(slot);
         let value = self.entries.remove(slot);
         self.reindex_from(slot);
