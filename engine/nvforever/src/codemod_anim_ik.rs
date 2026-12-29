@@ -1137,6 +1137,7 @@ struct RigScene<'w, 's> {
     scene: Option<Res<'w, nvf_play::codemod_p3b::Phase3bBridge>>,
     phys: Option<ResMut<'w, nvf_play::phys::PhysState>>,
     faces: Query<'w, 's, &'static mut bevy::mesh::morph::MeshMorphWeights>,
+    morph_parents: Query<'w, 's, &'static mut Visibility>,
 }
 
 fn advance_skinned_rigs_and_springs(
@@ -1146,7 +1147,12 @@ fn advance_skinned_rigs_and_springs(
     mut pushes: MessageReader<ActorPush>,
     mut runtime: ResMut<AnimIkRuntime>,
     mut transforms: Query<&mut Transform>,
-    RigScene { scene, mut phys, mut faces }: RigScene,
+    RigScene {
+        scene,
+        mut phys,
+        mut faces,
+        mut morph_parents,
+    }: RigScene,
 ) {
     let dt = time.delta_secs();
     let Some(bridge) = bridge else {
@@ -1263,6 +1269,11 @@ fn advance_skinned_rigs_and_springs(
             }
             if let Some(scene) = scene.as_deref() {
                 scene.mix_face(owner, *token, &binding.spec.names, weights);
+            }
+            if let Some(parent) = binding.visibility_parent {
+                if let Ok(mut visibility) = morph_parents.get_mut(parent) {
+                    visibility.set_if_neq(crate::codemod_gltf::morph_visibility(weights));
+                }
             }
         }
         let mut local_poses = evaluate_rig_blend_tree(rig);

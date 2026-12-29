@@ -633,15 +633,27 @@ pub struct ParsedGltfAsset {
 pub struct MorphSpec {
     pub names: Vec<String>,
     pub defaults: Vec<f32>,
+    hide_at_one: bool,
 }
 #[derive(Debug, Clone)]
 pub struct RigMorph {
     pub entity: Entity,
     pub node: usize,
     pub spec: std::sync::Arc<MorphSpec>,
+    pub(crate) visibility_parent: Option<Entity>,
 }
+
+pub(crate) fn morph_visibility(weights: &[f32]) -> Visibility {
+    if weights == [1.0] {
+        Visibility::Hidden
+    } else {
+        Visibility::Inherited
+    }
+}
+
 fn attach_morph(
     commands: &mut Commands,
+    parent: Entity,
     entity: Entity,
     node: usize,
     spec: std::sync::Arc<MorphSpec>,
@@ -652,7 +664,24 @@ fn attach_morph(
         .insert(bevy::mesh::morph::MeshMorphWeights::Value {
             weights: spec.defaults.clone(),
         });
-    morphs.push(RigMorph { entity, node, spec });
+    // Keep the primitive's own visibility and its siblings independent of the fold.
+    let visibility_parent = spec.hide_at_one.then(|| {
+        let gate = commands
+            .spawn((
+                Transform::IDENTITY,
+                morph_visibility(&spec.defaults),
+                ChildOf(parent),
+            ))
+            .id();
+        commands.entity(entity).insert(ChildOf(gate));
+        gate
+    });
+    morphs.push(RigMorph {
+        entity,
+        node,
+        spec,
+        visibility_parent,
+    });
 }
 
 /// Spawned skinned/animated glTF rig metadata returned by [`spawn_parsed_gltf_skinned`].
@@ -1002,7 +1031,7 @@ pub fn spawn_parsed_gltf_skinned_pbr(
                 prim,
             );
             if let Some(spec) = spec {
-                attach_morph(commands, prim_entity, node.node_index, spec, morphs);
+                attach_morph(commands, entity, prim_entity, node.node_index, spec, morphs);
             }
             if is_skinned {
                 if let Some(skin_idx) = node.skin {
@@ -1479,7 +1508,14 @@ pub fn spawn_cached_gltf_skinned(
                     .id()
             };
             if let Some(spec) = &prim.morphs {
-                attach_morph(commands, prim_entity, node.node_index, spec.clone(), morphs);
+                attach_morph(
+                    commands,
+                    entity,
+                    prim_entity,
+                    node.node_index,
+                    spec.clone(),
+                    morphs,
+                );
             }
             if let Some(skin_idx) = node.skin {
                 skinned_prims.push((prim_entity, skin_idx));
@@ -2508,7 +2544,18 @@ where
                 }
                 names.push(qualified);
             }
-            Some(std::sync::Arc::new(MorphSpec { names, defaults }))
+            let hide_at_one = width == 1
+                && gltf_mesh
+                    .extras
+                    .as_ref()
+                    .and_then(|v| v.get("nvfHideAtOne"))
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true);
+            Some(std::sync::Arc::new(MorphSpec {
+                names,
+                defaults,
+                hide_at_one,
+            }))
         };
         out.push(ParsedGltfPrimitive {
             morphs,
@@ -4085,6 +4132,49 @@ mod tests {
     }
 
     #[test]
+    fn folding_only_hides_the_opted_in_part_and_preserves_its_visibility() {
+        use Visibility::{Hidden, Inherited};
+
+        let mut world = World::new();
+        let node = world.spawn(Inherited).id();
+        let part = world.spawn((Hidden, ChildOf(node))).id();
+        let plain = world.spawn((Inherited, ChildOf(node))).id();
+        let mut bindings = Vec::new();
+        for (entity, hide_at_one) in [(part, true), (plain, false)] {
+            let spec = MorphSpec {
+                names: vec!["fin/fold".into()],
+                defaults: vec![1.0],
+                hide_at_one,
+            };
+            attach_morph(
+                &mut world.commands(),
+                node,
+                entity,
+                0,
+                spec.into(),
+                &mut bindings,
+            );
+        }
+        world.flush();
+        let gate = bindings[0].visibility_parent.unwrap();
+        assert_eq!(world.get::<ChildOf>(part).unwrap().parent(), gate);
+        assert_eq!(world.get::<ChildOf>(gate).unwrap().parent(), node);
+        assert_eq!(world.get::<Visibility>(gate), Some(&Hidden));
+        assert!(bindings[1].visibility_parent.is_none());
+        assert_eq!(world.get::<ChildOf>(plain).unwrap().parent(), node);
+        for (weight, want) in [(0.999, Inherited), (1.0, Hidden), (0.0, Inherited)] {
+            world
+                .get_mut::<Visibility>(gate)
+                .unwrap()
+                .set_if_neq(morph_visibility(&[weight]));
+            assert_eq!(world.get::<Visibility>(gate), Some(&want));
+            assert_eq!(world.get::<Visibility>(part), Some(&Hidden));
+            assert_eq!(world.get::<Visibility>(plain), Some(&Inherited));
+        }
+        assert_eq!(morph_visibility(&[1.0, 0.0]), Inherited);
+    }
+
+    #[test]
     fn morph_deltas_are_shared_but_node_weights_override_mesh_defaults() {
         let glb = build_minimal_glb([0.; 3]);
         let (json, bin) = split_glb_chunks(&glb).unwrap();
@@ -4110,8 +4200,22 @@ mod tests {
         assert_eq!(m.names, ["face/jaw"]);
         assert_eq!(m.defaults, [0.75]);
         assert_eq!(p.mesh.morph_targets().unwrap().len(), 3);
+        assert!(!m.hide_at_one);
+        let hides = |v: &serde_json::Value| {
+            let asset = parse(v).unwrap();
+            let prim = &asset.roots[0].primitives[0];
+            prim.morphs.as_ref().unwrap().hide_at_one
+        };
+        v["meshes"][0]["extras"]["nvfHideAtOne"] = "true".into();
+        assert!(!hides(&v));
+        v["meshes"][0]["extras"]["nvfHideAtOne"] = true.into();
+        assert!(hides(&v));
         v["nodes"][0]["weights"] = serde_json::json!([0.75, 0.1]);
         assert!(parse(&v).is_err());
+        v["meshes"][0]["weights"] = serde_json::json!([1.0, 0.0]);
+        v["meshes"][0]["primitives"][0]["targets"] =
+            serde_json::json!([{"POSITION":0}, {"POSITION":0}]);
+        assert!(!hides(&v));
     }
 
     #[test]
