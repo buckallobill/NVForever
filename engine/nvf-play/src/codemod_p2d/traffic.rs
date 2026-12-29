@@ -72,6 +72,9 @@ impl Traffic {
     }
 }
 
+const HELD: &str = "vehicle is held";
+const PARKED: &str = "vehicle is parked outside the simulation";
+
 impl Phase2dBridge {
     /// The network pump also runs while gameplay and physics are suspended.
     /// Leave installed volumes on the removal list until the solver is borrowed.
@@ -110,11 +113,25 @@ impl Phase2dBridge {
         self.check_car_boarding(t).is_ok()
     }
 
+    /// Host only. Explain a missing seat candidate without waking a parked car.
+    pub fn inactive_car_reason(&self, matches: impl Fn(u64) -> bool) -> Option<&'static str> {
+        self.lock().vehicles.values().find_map(|v| {
+            let reason = if v.object.as_ref().is_some_and(|o| o.held) {
+                HELD
+            } else if v.parked {
+                PARKED
+            } else {
+                return None;
+            };
+            matches(v.token.get()).then_some(reason)
+        })
+    }
+
     fn check_car_boarding(&self, t: HandleToken) -> Result<(), &'static str> {
         let st = self.lock();
         let v = st.vehicles.get(&t).ok_or("vehicle not found")?;
         if v.object.as_ref().is_some_and(|o| o.held) {
-            return Err("vehicle is held");
+            return Err(HELD);
         }
         if st.traffic.fires.contains_key(&t) {
             return Err("vehicle is on fire");
@@ -123,7 +140,7 @@ impl Phase2dBridge {
             return Err("vehicle is crossing a gate");
         }
         if v.parked {
-            return Err("vehicle is parked outside the simulation");
+            return Err(PARKED);
         }
         if v.body.is_none() {
             return Err("vehicle physics is not ready");

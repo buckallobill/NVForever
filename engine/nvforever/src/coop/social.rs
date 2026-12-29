@@ -583,16 +583,40 @@ pub(super) fn host_rules(open: Open) -> Actions {
     a
 }
 
-/// A full stream did not enqueue this unicast. Retry the original request
-/// number, never an accepted send or a partially successful broadcast. A guest's way out of
-/// its seat is said once too.
-fn retry_trunk_transfer(tables: &mut Tables, action: Action) {
+fn gate_end(table: u32, g: u8, blob: &[u8]) -> bool {
+    use nvf_play::coop_party::Msg as PartyMsg;
+    table == 0
+        && g == game::PARTY
+        && matches!(PartyMsg::decode(blob), Some(PartyMsg::GateEnd { .. }))
+}
+
+/// A new session can reuse both the player ID and the gate sequence.
+pub(super) fn discard_gate_ends(tables: &mut Tables) {
+    tables
+        .actions_out
+        .retain(|(table, g, blob)| !gate_end(*table, *g, blob));
+}
+
+/// Only after a failed enqueue. Keep the original request number and never
+/// repeat a partially successful broadcast.
+fn failed_enqueue(tables: &mut Tables, action: Action, refusal: Option<u8>) {
     use nvf_play::coop_vehicle_seats::Msg as Seat;
     use nvf_play::coop_vehicles::Msg as Vehicle;
-    if action.game == game::VEHICLE_SEATS
-        && (action.table == 0 && matches!(Seat::decode(&action.blob), Some(Seat::Leave { .. } | Seat::BikeReady { .. }))
-            || refusal_target(action.table, &action.blob).is_some())
-    {
+    // A guest clears its request on cancellation. Only this copy can release the car.
+    let cancel = !tables.host && gate_end(action.table, action.game, &action.blob);
+    if refusal.is_none() && !cancel {
+        warn!(
+            "co-op actions: the stream refused an action of game {} (full)",
+            action.game
+        );
+    }
+    let seat_retry = action.game == game::VEHICLE_SEATS
+        && action.table == 0
+        && matches!(
+            Seat::decode(&action.blob),
+            Some(Seat::Leave { .. } | Seat::BikeReady { .. })
+        );
+    if cancel || refusal.is_some() || seat_retry {
         tables.send(action.table, action.game, action.blob);
         return;
     }
@@ -714,6 +738,14 @@ pub(super) fn pump(
     };
     let me = link.id();
     let host = link.is_host();
+    if tables.me != me
+        || tables.host != host
+        || coop.joining == super::Joining::Finding
+        || coop.host_restarting
+        || coop.ended
+    {
+        discard_gate_ends(&mut tables);
+    }
     let names = coop.peers.iter().map(|(&id, p)| (id, label(id, &p.name))).chain(me.map(|id| (id, coop.name.clone()))).collect();
     let on = me.is_some();
     let chat = on && link.supports_peer(0, nvf_coop::net::CHAT_FEATURE);
@@ -869,8 +901,7 @@ pub(super) fn pump(
             }
         }
         if !link.send_reliable(to, item) {
-            warn!("co-op actions: the stream refused an action of game {g} (full)");
-            retry_trunk_transfer(&mut tables, action);
+            failed_enqueue(&mut tables, action, refusal);
         }
     }
     if host && enabled {
@@ -1033,10 +1064,50 @@ mod tests {
         let action = Action { table, game, from: 0, blob: blob.clone() };
         assert_eq!(guest_refusal(Some(2), &action), Some(reply));
         assert_eq!(guest_refusal(Some(1), &action), None);
-        retry_trunk_transfer(&mut tables, action);
+        failed_enqueue(&mut tables, action, refusal_target(table, &blob));
         assert_eq!(tables.actions_out, [(table, game, blob.clone())]);
         let acts = host_rules(Open::default());
         assert_eq!(check(&acts, 1, game, 0, blob, Instant::now()), Verdict::Drop(Reason::HostOnly));
+    }
+
+    #[test]
+    fn a_full_stream_keeps_only_the_guests_gate_end_for_this_session() {
+        use nvf_play::coop_party::Msg as PartyMsg;
+        let mut tables = Tables::default();
+        (tables.on, tables.me) = (true, Some(2));
+        let party = |table, msg: &PartyMsg| Action {
+            game: game::PARTY,
+            from: ANYONE,
+            table,
+            blob: msg.encode(),
+        };
+        let end = PartyMsg::GateEnd { seq: 73 };
+        let leave = PartyMsg::Leave { seq: 74 };
+        failed_enqueue(&mut tables, party(2, &end), None);
+        failed_enqueue(&mut tables, party(0, &leave), None);
+        assert!(tables.actions_out.is_empty());
+
+        failed_enqueue(&mut tables, party(0, &end), None);
+        let (table, game, blob) = tables.actions_out.pop().unwrap();
+        assert_eq!((table, game), (0, game::PARTY));
+        assert_eq!(blob, end.encode());
+        let retry = Action {
+            table,
+            game,
+            from: ANYONE,
+            blob,
+        };
+        failed_enqueue(&mut tables, retry, None);
+        assert_eq!(tables.actions_out, [(0, game::PARTY, end.encode())]);
+
+        // Another welcome can reuse player 2 before the pump sees a disconnect.
+        tables.send(0, game::PARTY, leave.encode());
+        discard_gate_ends(&mut tables);
+        assert_eq!(tables.actions_out, [(0, game::PARTY, leave.encode())]);
+        tables.actions_out.clear();
+        tables.host = true;
+        failed_enqueue(&mut tables, party(0, &end), None);
+        assert!(tables.actions_out.is_empty());
     }
 
     #[test]
@@ -1049,8 +1120,8 @@ mod tests {
             game: game::VEHICLES, from: ANYONE, table, blob: msg.encode(),
         };
         let ack = Vehicle::Ack { req: 9 };
-        retry_trunk_transfer(&mut tables, refused(0, ack.clone()));
-        retry_trunk_transfer(&mut tables, refused(game::EVERYONE, Vehicle::Gone { net: 7 }));
+        failed_enqueue(&mut tables, refused(0, ack.clone()), None);
+        failed_enqueue(&mut tables, refused(game::EVERYONE, Vehicle::Gone { net: 7 }), None);
         let seat = |msg: SeatMsg| Action { game: game::VEHICLE_SEATS, from: ANYONE, table: 0, blob: msg.encode() };
         let leave = SeatMsg::Leave { vehicle_id: 7 };
         let ready = SeatMsg::BikeReady {
@@ -1058,15 +1129,16 @@ mod tests {
             door: 42,
             world: 1,
         };
-        retry_trunk_transfer(
+        failed_enqueue(
             &mut tables,
             seat(SeatMsg::RiderWeight {
                 vehicle_id: 7,
                 shift: 1,
             }),
+            None,
         );
-        retry_trunk_transfer(&mut tables, seat(ready));
-        retry_trunk_transfer(&mut tables, seat(leave));
+        failed_enqueue(&mut tables, seat(ready), None);
+        failed_enqueue(&mut tables, seat(leave), None);
         assert_eq!(
             tables.actions_out,
             vec![

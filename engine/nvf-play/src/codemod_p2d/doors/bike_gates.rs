@@ -170,7 +170,7 @@ impl Phase2dState {
         Some((Company::Driving(t), Some(other), source))
     }
 
-    fn bike_mount(&self, who: GateDriver) -> Result<Mount, GateFailure> {
+    fn bike_mount(&self, who: GateDriver) -> Result<(Mount, Identity), GateFailure> {
         use GateNotice::Retry;
         let GateDriver {
             peer,
@@ -246,13 +246,14 @@ impl Phase2dState {
         let (company, other, source) = self
             .company(&m)
             .ok_or(Retry.because("host cannot accompany bike"))?;
+        let key = Identity { seats, company };
         m.group = Some(Box::new(Group {
-            key: Identity { seats, company },
+            key,
             other,
             source,
             lift: driver.lift,
         }));
-        Ok(m)
+        Ok((m, key))
     }
 }
 
@@ -285,12 +286,7 @@ pub(super) fn bind(
             here.world, st.doors.here
         )));
     }
-    let m = st.bike_mount(who)?;
-    let group = m
-        .group
-        .as_ref()
-        .ok_or(Retry.because("missing bike group"))?;
-    let key = group.key;
+    let (m, key) = st.bike_mount(who)?;
     let distance = Vec3::from_array(feet).distance(Vec3::from_array(m.pos));
     let limit = 2. * m.half.length() + 2. * M;
     if !distance.is_finite() || distance > limit {

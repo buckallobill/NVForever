@@ -2303,7 +2303,12 @@ fn handle_host_coop_messages(
                     continue;
                 }
                 let Some(v) = vehicles.iter_mut().find(|v| v.vehicle_id == vehicle_id) else {
-                    refuse("vehicle is not active on the host");
+                    let reason = world_p.bridge2d.as_deref().and_then(|bridge| {
+                        bridge.inactive_car_reason(|net| {
+                            crate::vehicle_lights::car_id(net) == vehicle_id
+                        })
+                    });
+                    refuse(reason.unwrap_or("vehicle is not active on the host"));
                     continue;
                 };
                 let (Some(coop), Some(here)) = (actor_p.coop.as_deref(), world_p.rig_location.as_deref()) else {
@@ -2368,8 +2373,8 @@ fn handle_host_coop_messages(
                     LiveVehicleRef::Car(tok) => world_p
                         .bridge2d
                         .as_deref()
-                        .ok_or_else(|| "vehicle system is unavailable".to_owned())
-                        .and_then(|b| b.mount_guest(tok, chosen, from_peer, guest_actor)),
+                        .expect("collect_live_vehicles takes cars from this bridge")
+                        .mount_guest(tok, chosen, from_peer, guest_actor),
                     LiveVehicleRef::Bike(root) => {
                         let Some(ride) = world_p.ride.as_deref_mut() else {
                             refuse("bike system is unavailable");

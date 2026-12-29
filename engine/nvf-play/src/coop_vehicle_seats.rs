@@ -41,7 +41,10 @@ pub struct EnterRefused<'a> {
 impl<'a> EnterRefused<'a> {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = W::default();
-        w.u8(ENTER_REFUSED).u32(self.vehicle_id).str(self.reason);
+        let end = self.reason.floor_char_boundary(255);
+        w.u8(ENTER_REFUSED)
+            .u32(self.vehicle_id)
+            .str(&self.reason[..end]);
         w.0
     }
 
@@ -665,6 +668,17 @@ impl Msg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_seat_refusal_truncates_at_a_utf8_boundary() {
+        let reason = "é".repeat(128);
+        let bytes = EnterRefused {
+            vehicle_id: 7,
+            reason: &reason,
+        }
+        .encode();
+        assert_eq!(EnterRefused::decode(&bytes).unwrap().reason, &reason[..254]);
+    }
 
     #[test]
     fn rig_seat_adds_no_local_handle_and_cannot_grant_a_seat() {

@@ -128,9 +128,7 @@ impl Phase2dBridge {
             .get(&seat.token)
             .and_then(|v| v.body)
             .ok_or(Retry.because("missing solo car body"))?;
-        if routes.is_empty() {
-            return Err(Foot.because("no solo routes"));
-        }
+        debug_assert!(!routes.is_empty(), "mounted_routes guarantees an exit");
         let mut exits = Vec::new();
         for marker in routes {
             use crate::activate::outcome::{destination, Destination};

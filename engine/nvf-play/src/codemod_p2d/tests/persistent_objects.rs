@@ -1764,12 +1764,14 @@ fn a_guest_can_drive_a_local_car_with_the_stock_prompt_hidden() {
     guest.set_coop_guest_mode(true);
     let rec = heard_from(&host).remove(0);
     assert_eq!(rec.owner, crate::vehicle_custom::VehicleOwner::Player);
+    guest.lock().doors.here = Some(rec.space.expect("host car has a home"));
     assert!(matches!(
         guest.coop_apply_host_vehicle(&rec),
         CoopBind::Proxy(_)
     ));
     let copy = persistent(&guest, &own, 2, "one");
     assert_eq!(guest.seat_net(copy), host.seat_net(car));
+    guest.validate_mount(&own, copy, 0, PLAYER_REF).unwrap();
     guest.lock().apply_command(
         own.clone(),
         Phase2dCommand::MountActor {
@@ -1793,6 +1795,27 @@ fn a_guest_can_drive_a_local_car_with_the_stock_prompt_hidden() {
     assert_eq!(host.remote_seat(&own, car, 2), None);
     guest.sync_remote_seats(copy, &[Some(PLAYER_REF)]);
     assert_eq!(guest.local_seat(&own, copy), Some(0));
+}
+
+#[test]
+fn a_missing_car_reports_its_own_park_or_hold_without_becoming_a_candidate() {
+    let host = Phase2dBridge::new();
+    let own = owner("objects");
+    define(&host, &own, false);
+    let token = persistent(&host, &own, 1, "one");
+    let net = host.seat_net(token);
+    let reason = || host.inactive_car_reason(|id| id == net);
+    assert_eq!(reason(), None);
+    host.lock()
+        .reconcile_objects(SavedObjectSpace::Exterior(5), |_| true);
+    host.lock()
+        .reconcile_objects(SavedObjectSpace::Interior(9), |_| true);
+    assert_eq!(reason(), Some("vehicle is parked outside the simulation"));
+    assert_eq!(host.inactive_car_reason(|id| id != net), None);
+    host.lock()
+        .apply_command(own, Phase2dCommand::HoldObject { token, held: true });
+    assert_eq!(reason(), Some("vehicle is held"));
+    assert!(host.vehicles_snapshot().is_empty());
 }
 
 #[test]

@@ -3178,6 +3178,11 @@ fn take_events(
     coop.progress.awaiting_run.retain(|id| says_run.contains(id));
     let mut left = BTreeMap::new();
     for e in link.events() {
+        if !is_host && matches!(e, Event::Welcomed(_) | Event::HostRestarting) {
+            if let Some(t) = tables.as_deref_mut() {
+                social::discard_gate_ends(t);
+            }
+        }
         if !is_host && matches!(e, Event::HostBack | Event::Welcomed(_) | Event::RelReset { id: 0 }) {
             if let Some(v) = vehicles.as_deref_mut() {
                 v.host_stream_reset();
