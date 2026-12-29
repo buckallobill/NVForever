@@ -889,6 +889,17 @@ impl WheelMode {
     }
 }
 
+// Allow the guest's full loading budget plus the fade and a network round trip.
+const GATE_DRIVER_TIMEOUT: f32 = crate::loading::TIMEOUT_SECS as f32 + 5.0;
+
+struct GateWait {
+    driver: (u8, u32),
+    door: u32,
+    world: u32,
+    elapsed: f32,
+    ready: bool,
+}
+
 #[derive(Default)]
 struct RemoteBike {
     generation: u32,
@@ -897,7 +908,7 @@ struct RemoteBike {
     /// Handle of this ride while the host's seat table confirms this live guest.
     pillion_token: Option<u64>,
     gate_driver: Option<(u8, u32, u64)>,
-    awaiting_driver: bool,
+    gate_wait: Option<GateWait>,
     controls: RideControls,
     /// How far the rider leans forward (1) or back (-1).
     weight: f32,
@@ -3033,14 +3044,25 @@ fn sync_ride_state(
         let Some(s) = ride.parked.get(&root) else { continue };
         let Some(token) = tokens.get(root).ok().and_then(|t| fnv_codemod::owned_handles::HandleToken::new(t.0)) else { continue };
         let held = driver.age > 0.4 || driver.stand.as_ref().is_some_and(Settle::lying);
-        steps.insert(token, fnv_codemod::phase2d::RemoteRideStep {
-            generation: driver.generation,
-            waiting: driver.waiting_for_road || driver.awaiting_driver || bridge.bike_crossing(root),
-            speed_kmh: driver.speed.abs() / UNITS_PER_M * 3.6,
-            gas: if held { 0. } else { driver.controls.gas.clamp(0., 1.) },
-            airborne: s.airborne(), pitch: s.pitch, bank: driver.lean,
-            power_key: ride_power_key(root, &bridge, &tokens, &assets).unwrap_or_default(),
-        });
+        steps.insert(
+            token,
+            fnv_codemod::phase2d::RemoteRideStep {
+                generation: driver.generation,
+                waiting: driver.waiting_for_road
+                    || driver.gate_wait.is_some()
+                    || bridge.bike_crossing(root),
+                speed_kmh: driver.speed.abs() / UNITS_PER_M * 3.6,
+                gas: if held {
+                    0.
+                } else {
+                    driver.controls.gas.clamp(0., 1.)
+                },
+                airborne: s.airborne(),
+                pitch: s.pitch,
+                bank: driver.lean,
+                power_key: ride_power_key(root, &bridge, &tokens, &assets).unwrap_or_default(),
+            },
+        );
     }
     bridge.set_remote_steps(steps);
     for (&root, &actor) in &ride.pillion {
@@ -4047,7 +4069,9 @@ fn step_parked(
             phys.bike_anchors.push(pos.to_array());
             // The guest starts loading only after the host has landed. Do not
             // coast away, burn fuel or age into the safety brake under black.
-            if r.awaiting_driver { continue }
+            if r.gate_wait.is_some() {
+                continue;
+            }
             let yaw = *r.yaw.get_or_insert_with(parked_yaw);
             let dt = time.delta_secs().min(MAX_DT);
             r.age += dt;
@@ -8069,19 +8093,64 @@ impl RideToggle {
     }
 
     pub fn awaiting_gate_driver(&self, root: Entity) -> bool {
-        self.remote_bikes.get(&root).is_some_and(|b| b.awaiting_driver)
+        self.remote_bikes
+            .get(&root)
+            .is_some_and(|b| b.gate_wait.is_some())
     }
 
-    /// A live sample in the destination, or loss of the reservation, ends the hold.
-    pub fn resume_gate_drivers(&mut self, mut present: impl FnMut(u8) -> bool) {
-        for bike in self.remote_bikes.values_mut().filter(|b| b.awaiting_driver) {
-            bike.awaiting_driver = bike.gate_driver.is_some_and(|(peer, ..)| !present(peer));
+    /// The driver's reliable seat stream puts this after all source-side input.
+    /// Even a same-world PlayerState alone cannot establish that the fade ended.
+    pub fn gate_driver_ready(&mut self, root: Entity, peer: u8, door: u32, world: u32) {
+        let Some(bike) = self.remote_bikes.get_mut(&root) else {
+            return;
+        };
+        if let Some(wait) = &mut bike.gate_wait {
+            if wait.driver.0 == peer && (wait.door, wait.world) == (door, world) {
+                wait.ready = true;
+            }
         }
+    }
+
+    /// Called only with a new pedal sample, immediately before drive_remote resets its age.
+    pub fn resume_gate_driver(&mut self, root: Entity, peer: u8) -> bool {
+        let Some(bike) = self.remote_bikes.get_mut(&root) else {
+            return false;
+        };
+        let Some(wait) = &bike.gate_wait else {
+            return false;
+        };
+        if !wait.ready
+            || wait.driver.0 != peer
+            || bike.gate_driver.map(|d| (d.0, d.1)) != Some(wait.driver)
+        {
+            return false;
+        }
+        bike.gate_wait = None;
+        true
+    }
+
+    /// A refused or lost arrival must eventually free the bars and any host pillion.
+    pub fn expire_gate_drivers(&mut self, dt: f32) -> Vec<(Entity, u8, u32)> {
+        let mut expired = Vec::new();
+        for (&root, bike) in &mut self.remote_bikes {
+            if let Some(wait) = &mut bike.gate_wait {
+                wait.elapsed += dt;
+                if wait.elapsed >= GATE_DRIVER_TIMEOUT {
+                    expired.push((root, wait.driver.0, wait.driver.1));
+                }
+            }
+        }
+        for &(root, ..) in &expired {
+            self.release_driver(root);
+        }
+        expired
     }
 
     pub(crate) fn gate_drivers(&self) -> impl Iterator<Item = ConfirmedBike> + '_ {
         self.remote_bikes.iter().filter_map(|(&root, r)| {
-            if r.awaiting_driver { return None }
+            if r.gate_wait.is_some() {
+                return None;
+            }
             let (peer, id, raw) = r.gate_driver?;
             Some((self.gate_seats(root)?, peer, id, raw))
         })
@@ -8116,7 +8185,14 @@ impl RideToggle {
             && self.drivers_elsewhere.get(&root) == Some(&FormId::PLAYER_REF.0)
     }
 
-    fn turn_remote_at_gate(&mut self, root: Entity, rotation: Quat) {
+    fn turn_remote_at_gate(
+        &mut self,
+        root: Entity,
+        rotation: Quat,
+        seat: (u8, u32),
+        door: u32,
+        world: u32,
+    ) {
         let Some(driver) = self.remote_bikes.get_mut(&root) else { return };
         let yaw = bike_angles(rotation).0;
         let turn = yaw - driver.yaw.unwrap_or(yaw);
@@ -8125,7 +8201,13 @@ impl RideToggle {
         driver.last_rotation = Some(rotation);
         driver.waiting_for_road = false;
         driver.stop.ground = None;
-        driver.awaiting_driver = true;
+        driver.gate_wait = Some(GateWait {
+            driver: seat,
+            door,
+            world,
+            elapsed: 0.0,
+            ready: false,
+        });
         // Keep signed speed, weight, steering, wheel state, bank and pitch dynamics.
         // Do not refresh the input timeout on behalf of the driver.
     }
@@ -8758,7 +8840,15 @@ impl DoorPlacement<'_, '_> {
         self.roots.p0().gate_ride(ride, seats.root, true).is_some_and(|r| r.token == token)
     }
 
-    pub(crate) fn put_driver(&mut self, root: Entity, pos: [f32; 3], rot: [f32; 4]) {
+    pub(crate) fn put_driver(
+        &mut self,
+        root: Entity,
+        pos: [f32; 3],
+        rot: [f32; 4],
+        seat: (u8, u32),
+        door: u32,
+        world: u32,
+    ) {
         let basis = Quat::from_rotation_x(FRAC_PI_2);
         let rotation = (basis.inverse() * Quat::from_array(rot) * basis).normalize();
         let mut roots = self.roots.p1();
@@ -8767,7 +8857,7 @@ impl DoorPlacement<'_, '_> {
         tf.translation = space::to_bevy(pos);
         tf.rotation = rotation;
         let ride = self.ride.as_deref_mut().expect("live gate driver");
-        ride.turn_remote_at_gate(root, rotation);
+        ride.turn_remote_at_gate(root, rotation, seat, door, world);
         ride.driver_feet.remove(&root);
         if let Some(rear) = ride.host_pillion.as_mut().filter(|r| r.root == root) {
             rear.chase = default();
@@ -10050,16 +10140,26 @@ mod tests {
         bike.yaw = Some(1.);
         bike.flight_yaw = Some(1.2);
         let rotation = bike_rotation(-0.4, 0.32, 0.12);
-        ride.turn_remote_at_gate(root, rotation);
+        bike.age = 0.39;
+        ride.turn_remote_at_gate(root, rotation, (2, 77), 42, 1);
         let bike = &ride.remote_bikes[&root];
         assert_eq!((bike.speed, bike.lean, bike.weight), (-125., 0.12, -0.8));
         assert!((bike.flight_yaw.unwrap() + 0.2).abs() < 0.001);
         assert_eq!(bike.last_rotation, Some(rotation));
         assert!(ride.awaiting_gate_driver(root));
         ride.confirm_gate_drivers(|_, _| Some((2, 77, 7)));
-        ride.resume_gate_drivers(|_| false);
+        assert!(!ride.resume_gate_driver(root, 2));
+        ride.gate_driver_ready(root, 1, 42, 1);
+        ride.gate_driver_ready(root, 2, 42, 3);
+        ride.gate_driver_ready(root, 2, 41, 1);
+        assert!(!ride.resume_gate_driver(root, 2));
+        ride.gate_driver_ready(root, 2, 42, 1);
         assert!(ride.awaiting_gate_driver(root));
-        ride.resume_gate_drivers(|peer| peer == 2);
+        assert!(!ride.resume_gate_driver(root, 1));
+        assert!(ride.resume_gate_driver(root, 2));
+        ride.drive_remote(root, 0.5, -0.3, 0., false);
+        assert_eq!(ride.remote_bikes[&root].age, 0.);
+        assert_eq!(ride.remote_bikes[&root].controls.steer, -0.3);
         assert!(!ride.awaiting_gate_driver(root));
         let s = &ride.parked[&root];
         assert!(matches!(s.pitch_mode, PitchMode::Wheelie));
@@ -10068,6 +10168,26 @@ mod tests {
         ride.set_pillion(root, None);
         ride.set_pillion(root, Some(43));
         assert_ne!(ride.gate_seats(root), Some(seats));
+    }
+
+    #[test]
+    fn missing_gate_driver_leaves_a_parked_bike() {
+        let (mut app, root, bridge) = guest_at_bars();
+        assert_eq!(seat_now(&mut app, &bridge, Some(1)), UseState::Seated);
+        let mut ride = app.world_mut().resource_mut::<RideToggle>();
+        ride.confirm_gate_drivers(|_, _| Some((2, 77, 7)));
+        ride.turn_remote_at_gate(root, Quat::IDENTITY, (2, 77), 42, 2);
+        assert!(ride
+            .expire_gate_drivers(GATE_DRIVER_TIMEOUT - 1.)
+            .is_empty());
+        assert!(ride.awaiting_gate_driver(root));
+        assert!(ride.host_pillion_live());
+        assert_eq!(ride.expire_gate_drivers(1.), [(root, 2, 77)]);
+        assert!(ride.remote_driver(root).is_none());
+        assert!(!ride.host_pillion_live());
+        assert!(ride.parked[&root].settle.is_some());
+        assert!(!ride.awaiting_gate_driver(root));
+        assert!(ride.expire_gate_drivers(GATE_DRIVER_TIMEOUT).is_empty());
     }
 
     #[test]

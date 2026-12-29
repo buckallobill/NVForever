@@ -341,6 +341,8 @@ enum LightTick {
 
 struct Data {
     id: String,
+    // Only set while delivering a hit or blast to this instance.
+    fire_source: Option<(Option<u64>, u32)>,
     time: GameTime,
     rng: SharedRng,
     loaded: Loaded,
@@ -1940,6 +1942,7 @@ impl Host {
             pre.instance_pre().engine(),
             Data {
                 id: id.clone(),
+                fire_source: None,
                 api: manifest.api_version()?,
                 scope: ownership::TierScope::new(
                     Arc::clone(&self.scope),
@@ -2417,6 +2420,7 @@ impl Host {
             self.script_engine,
             Data {
                 id: scratch_id.clone(),
+                fire_source: None,
                 api: ApiVersion::V04,
                 scope: ownership::TierScope::new(
                     Arc::new(Mutex::new(ScopeState::default())),

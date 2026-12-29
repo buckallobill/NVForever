@@ -999,7 +999,14 @@ impl script::Host for Data {
         // Resolve owned tokens here, before the generic VM loses the caller's scope.
         if name.eq_ignore_ascii_case("GetRemoteRideStep") || name.eq_ignore_ascii_case("GetRemotePedals")
             || name.eq_ignore_ascii_case("GetRemotePivot")
-            || matches!(name.as_str(), "GetVehicleArea" | "BeginVehicleFire" | "EndVehicleFire" | "DetonateVehicle")
+            || (matches!(
+                name.as_str(),
+                "GetVehicleArea" | "BeginVehicleFire" | "EndVehicleFire" | "DetonateVehicle"
+            ) && self
+                .scope
+                .state()
+                .phase2d()
+                .is_some_and(|h| h.is_hosting() || h.is_guest()))
         {
             return Ok(self.remote_drive_read(&name, on, &args));
         }

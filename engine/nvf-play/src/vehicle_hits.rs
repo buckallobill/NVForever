@@ -745,6 +745,19 @@ fn contact_allowed(
     !guest && driver != Some(target) && (!allies || friendly_fire)
 }
 
+fn road_blast_blocked(
+    game: &fnv_game::Game<'_>,
+    off: bool,
+    by: Option<FormId>,
+    target: FormId,
+) -> bool {
+    (off || game.coop_no_friendly_fire)
+        && by.map_or_else(
+            || game.is_coop_player(target) || game.is_coop_companion(target),
+            |_| game.coop_friendly_hit(by, target),
+        )
+}
+
 pub(crate) fn lethal_damage(
     game: &mut fnv_game::Game<'_>,
     by: Option<FormId>,
@@ -910,23 +923,75 @@ pub(crate) fn apply_vehicle_hits(
     // Consume the captured victims once, even if the last car has since parked.
     if let Some(b) = p2d.as_deref() {
         for blast in b.take_detonations() {
-            let Some(x) = combat.explosion_contact(FormId(blast.form), blast.point, None) else { continue };
-            if x.radius <= 0. || x.damage <= 0. { continue; }
-            for (id, feet) in blast.victims {
-                let delta = Vec3::from_array(feet) - Vec3::from_array(blast.point);
-                let factor = (1. - delta.length() / x.radius).clamp(0., 1.);
-                if factor <= 0. { continue; }
+            if !session.is_some_and(|t| t.host) {
+                continue;
+            }
+            let Some(p) = phys
+                .as_deref_mut()
+                .and_then(|main| main.owner_mut(staged.as_deref_mut(), blast.owner))
+            else {
+                continue;
+            };
+            let by = blast.attacker.map(FormId);
+            let form = FormId(blast.form);
+            let hits = crate::combat::road_blast_hits(
+                &combat,
+                p,
+                script.as_deref(),
+                &sim,
+                form,
+                blast.point,
+                &blast.victims,
+            );
+            for hit in hits {
+                let id = hit.actor as u32;
                 let target = FormId(id);
                 let Some(rt) = script.as_deref().and_then(|s| s.rt.as_ref()) else { continue };
-                if !sim.is_actor(id) && !rt.game.is_coop_actor(target) { continue; }
-                if rt.game.is_dead(target) { continue; }
-                let info = HitInfo {
-                    location: -1, explosion: true, projectile: Some(FormId(blast.form)),
-                    hit_pos: Some(feet), hit_dir: Some(delta.normalize_or_zero().to_array()),
-                    base_weapon_damage: f64::from(x.damage), ..default()
+                let game = &rt.game;
+                let remote = game.is_coop_actor(target);
+                if (!remote && !sim.is_actor(id)) || game.is_dead(target) {
+                    continue;
+                }
+                if road_blast_blocked(game, stats.coop_friendly_fire_off, by, target) {
+                    continue;
+                }
+                // A stand-in relays the hit. Its own game applies armour once.
+                let dealt = if remote {
+                    hit.damage
+                } else {
+                    crate::combat::road_blast_damage(
+                        &combat,
+                        script.as_deref_mut(),
+                        &mut sim,
+                        by,
+                        target,
+                        hit.damage,
+                    )
                 };
-                let _ = apply_hit(script.as_deref_mut(), &mut sim, target, x.damage * factor, info,
-                    &mut stats, &mut feedback, None, &mut actor_hits, &[], false, None);
+                let info = HitInfo {
+                    attacker: by,
+                    location: -1,
+                    explosion: true,
+                    blast: Some(form),
+                    hit_pos: Some(blast.victims[&id]),
+                    hit_dir: Some(hit.push),
+                    base_weapon_damage: f64::from(hit.damage),
+                    ..default()
+                };
+                let _ = apply_hit(
+                    script.as_deref_mut(),
+                    &mut sim,
+                    target,
+                    dealt,
+                    info,
+                    &mut stats,
+                    &mut feedback,
+                    None,
+                    &mut actor_hits,
+                    &[],
+                    false,
+                    None,
+                );
             }
             info!("vehicle fire: one detonation in {:08X} at {:?}", blast.world, blast.point);
         }
@@ -1274,6 +1339,31 @@ mod tests {
             .filter(|&guest| contact_allowed(guest, driver, target, false, false))
             .count();
         assert_eq!(applications, 1);
+    }
+
+    #[test]
+    fn road_blast_respects_friendly_fire_even_when_the_driver_is_gone() {
+        let mut script = ScriptState::over_no_plugins();
+        let g = &mut script.rt.as_mut().unwrap().game;
+        let guest = FormId(42);
+        g.coop_actors.insert(guest, "guest".into());
+        g.coop_no_friendly_fire = false;
+        assert!(road_blast_blocked(g, true, Some(FormId::PLAYER_REF), guest));
+        assert!(road_blast_blocked(g, true, None, guest));
+        assert!(!road_blast_blocked(
+            g,
+            false,
+            Some(FormId::PLAYER_REF),
+            guest
+        ));
+        assert!(!road_blast_blocked(g, true, Some(FormId(77)), guest));
+        g.coop_no_friendly_fire = true;
+        assert!(road_blast_blocked(
+            g,
+            false,
+            Some(FormId::PLAYER_REF),
+            guest
+        ));
     }
 
     #[test]

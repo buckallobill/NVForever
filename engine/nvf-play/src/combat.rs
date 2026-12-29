@@ -4736,6 +4736,50 @@ fn view<'p>(phys: &'p mut PhysState, script: Option<&ScriptState>, sim: Option<&
     PhysView { physics: std::cell::RefCell::new(&mut phys.world), player, npcs, actors, actor_block_radii: &phys.actor_block_radii, corpses, ghosts, protected: Vec::new(), passes: layers::shot_ignores(), only: std::cell::Cell::new(None), held, seat_car: phys.seat_car, seat_mates: &phys.seat_mates, shot_boxes: true }
 }
 
+/// Use the solver that owned the burning car for cover, including terrain.
+pub(crate) fn road_blast_hits(
+    c: &Combat,
+    phys: &mut PhysState,
+    script: Option<&ScriptState>,
+    sim: &SimState,
+    id: FormId,
+    point: V3,
+    victims: &std::collections::BTreeMap<u32, V3>,
+) -> Vec<fnv_combat::projectile::BlastHit> {
+    let Some(x) = c.forms.explosions.get(&id) else {
+        return Vec::new();
+    };
+    let mut world = view(phys, script, Some(sim));
+    world.corpses.clear();
+    world.actors = victims
+        .iter()
+        .map(|(&actor, &feet)| {
+            let volume = world.physics.borrow().actor_volume(actor);
+            let (center, radius) = volume.map_or((feet, 0.), |v| (v.center(), v.radius));
+            (ActorId::from(actor), center, radius)
+        })
+        .collect();
+    blast(&world, &c.tuning, x, point, None)
+}
+
+pub(crate) fn road_blast_damage(
+    c: &Combat,
+    mut script: Option<&mut ScriptState>,
+    sim: &mut SimState,
+    by: Option<FormId>,
+    target: FormId,
+    raw: f32,
+) -> f32 {
+    let (dt, dr) = target_armor(c, script.as_deref_mut(), sim, target);
+    let cause = by.map(|actor| Cause {
+        actor,
+        weapon: FormId(0),
+        vats: false,
+    });
+    let (ap, tp) = blast_perks(script, sim, cause, target);
+    damage::blast_hit(&c.rules, &c.tuning, raw, dt, dr, &ap, &tp).dealt
+}
+
 fn coop_blocks_hit(script: Option<&ScriptState>, by: Option<FormId>, target: FormId) -> bool {
     script.and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.coop_blocks_hit(by, target))
 }
@@ -11284,6 +11328,33 @@ mod tests {
         assert_eq!(struck(&mut phys, &[0x1234]), Some(id as ActorId), "another's shot still strikes it");
         phys.world.release_grip(None);
         assert_eq!(struck(&mut phys, &[PLAYER]), Some(id as ActorId), "let go: struck again");
+    }
+
+    #[test]
+    fn road_blast_uses_the_cars_cover_and_only_the_captured_targets() {
+        let mut phys = PhysState::default();
+        let mut c = Combat::from_forms(Default::default());
+        let sim = crate::codemods::m3b_tests::sim();
+        let id = FormId(17);
+        c.forms.explosions.insert(
+            id,
+            fnv_combat::data::ExplosionStats {
+                damage: 100.,
+                radius: 300.,
+                ..default()
+            },
+        );
+        let victims =
+            std::collections::BTreeMap::from([(42, [100., 0., 50.]), (43, [-100., 0., 50.])]);
+        let hits =
+            |p: &mut PhysState| road_blast_hits(&c, p, None, &sim, id, [0., 0., 50.], &victims);
+        assert_eq!(hits(&mut phys).len(), 2);
+        assert!(phys
+            .world
+            .add_static_box(500, [50., 0., 50.], [8., 100., 200.]));
+        let visible = hits(&mut phys);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].actor, 43);
     }
 
     #[test]

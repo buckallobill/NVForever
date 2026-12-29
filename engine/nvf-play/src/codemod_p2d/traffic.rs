@@ -18,12 +18,14 @@ pub(super) struct Traffic {
     pub(super) visitors: Vec<(u32, [f32; 3])>,
     velocity: BTreeMap<u32, [f32; 3]>,
     installed: BTreeMap<(Instance, u32), fnv_phys::HitVolume>,
-    pub(super) fires: BTreeSet<HandleToken>,
+    pub(super) fires: BTreeMap<HandleToken, Option<u32>>,
     blasts: Vec<Detonation>,
     flashes: Vec<(u32, u32, [f32; 3])>,
 }
 
 pub(crate) struct Detonation {
+    pub owner: Instance,
+    pub attacker: Option<u32>,
     pub world: u32,
     pub point: [f32; 3],
     pub victims: BTreeMap<u32, [f32; 3]>,
@@ -53,21 +55,50 @@ impl Traffic {
         }
     }
 
-    pub(super) fn approached(&self, v: &LiveVehicle) -> bool {
-        let Some(o) = v.object.as_ref().filter(|o| !o.held) else { return false };
-        let Some(SavedObjectSpace::Exterior(w)) = o.space else { return false };
-        let radius = Vec3::from_array(v.spec.half_extents).length() + crate::vehicle_prompt::USE_RANGE + 128.;
-        self.visitors.iter().any(|&(world, feet)| world == w &&
-            Vec3::from_array(feet).distance(Vec3::from_array(v.last_state.pos)) <= radius)
+    pub(super) fn approached(&self, v: &LiveVehicle, home: SavedObjectSpace) -> bool {
+        if v.object.as_ref().is_some_and(|o| o.held) {
+            return false;
+        }
+        let SavedObjectSpace::Exterior(w) = home else {
+            return false;
+        };
+        let radius = Vec3::from_array(v.spec.half_extents).length()
+            + crate::vehicle_prompt::USE_RANGE
+            + 128.;
+        self.visitors.iter().any(|&(world, feet)| {
+            world == w
+                && Vec3::from_array(feet).distance(Vec3::from_array(v.last_state.pos)) <= radius
+        })
     }
 }
 
 impl Phase2dBridge {
+    /// The network pump also runs while gameplay and physics are suspended.
+    /// Leave installed volumes on the removal list until the solver is borrowed.
+    pub fn end_road_session(&self) {
+        let mut st = self.lock();
+        if !st.hosting {
+            return;
+        }
+        st.hosting = false;
+        st.traffic.reset();
+        st.doors.cancel_solo();
+        st.reset_car_worlds = true;
+        for v in st.vehicles.values_mut() {
+            v.away = None;
+            v.crossing = None;
+        }
+    }
+
     pub fn car_ready_to_board(&self, t: HandleToken) -> bool {
         let st = self.lock();
-        st.vehicles.get(&t).is_some_and(|v| v.body.is_some() && !v.parked && !st.doors.frozen(t)
-            && !st.traffic.fires.contains(&t) && !matches!(v.use_prompt, VehicleUsePrompt::None)
-            && !v.object.as_ref().is_some_and(|o| o.held))
+        st.vehicles.get(&t).is_some_and(|v| {
+            v.body.is_some()
+                && !v.parked
+                && !st.doors.frozen(t)
+                && !st.traffic.fires.contains_key(&t)
+                && !v.object.as_ref().is_some_and(|o| o.held)
+        })
     }
 
     pub fn visible_car_ids(&self) -> Vec<u64> {
@@ -113,8 +144,20 @@ impl Phase2dBridge {
         let pose = v.solved_pose()?;
         let local = Quat::from_array(pose.rot).inverse()
             * (Vec3::from_array(point) - Vec3::from_array(pose.pos));
-        let half = Vec3::from_array(v.spec.half_extents);
-        (local.is_finite() && local.distance(local.clamp(-half, half)) <= 70.).then_some(pose.pos)
+        if !local.is_finite() {
+            return None;
+        }
+        let near = |p: Vec3, half: [f32; 3]| {
+            let half = Vec3::from_array(half);
+            p.distance(p.clamp(-half, half)) <= 70.
+        };
+        (near(local, v.spec.half_extents)
+            || st.shot_boxes(v).is_some_and(|boxes| {
+                boxes
+                    .iter()
+                    .any(|b| near(local - Vec3::from_array(b.center), b.half_extents))
+            }))
+        .then_some(pose.pos)
     }
 }
 
@@ -127,9 +170,7 @@ impl Phase2dState {
             }
         }
         if !hosting {
-            t.visitors.clear();
-            t.samples.clear();
-            t.velocity.clear();
+            t.reset();
             return;
         }
         let seated: BTreeSet<_> = self.vehicles.values().flat_map(|v| v.seats.iter().flatten().copied()).collect();
@@ -149,7 +190,16 @@ impl Phase2dState {
         }
     }
 
-    pub(super) fn vehicle_area(&mut self, owner: &OwnerScope, token: HandleToken, action: &str, form: u32) -> Option<String> {
+    pub(super) fn vehicle_area(
+        &mut self,
+        owner: &OwnerScope,
+        token: HandleToken,
+        action: &str,
+        form: u32,
+    ) -> Option<String> {
+        if !self.hosting && !self.coop_guest_mode {
+            return None;
+        }
         let v = self.vehicles.get(&token).filter(|v| &v.owner == owner)?;
         let home = self.home_space(v).or(self.doors.here)?;
         let key = match home {
@@ -163,12 +213,25 @@ impl Phase2dState {
         if action == "GetVehicleArea" { return Some(result); }
         if self.coop_guest_mode || v.object.as_ref().is_some_and(|o| o.held) { return None; }
         match action {
-            "BeginVehicleFire" => { self.traffic.fires.insert(token); }
+            "BeginVehicleFire" => {
+                // The shooter is scoped to the callback. A scripted fire without
+                // a shooter belongs to the driver at ignition, even after ejection.
+                let by = (form != 0).then_some(form).or_else(|| {
+                    v.spec
+                        .seats
+                        .iter()
+                        .zip(&v.seats)
+                        .find(|(s, _)| s.role == fnv_codemod::phase2d::SeatRole::Driver)
+                        .and_then(|(_, id)| *id)
+                });
+                self.traffic.fires.entry(token).or_insert(by);
+            }
             "EndVehicleFire" => { self.traffic.fires.remove(&token); }
             "DetonateVehicle" if !here && form != 0 => {
                 let SavedObjectSpace::Exterior(world) = home else { return None };
-                let point = v.solved_pose()?.pos;
-                if !self.traffic.fires.remove(&token) { return None; }
+                let pose = v.solved_pose()?;
+                let (owner, point) = (pose.owner, pose.pos);
+                let attacker = self.traffic.fires.remove(&token)?;
                 let mut victims: BTreeMap<_, _> = self.traffic.samples.values()
                     .filter(|a| a.world == world && !a.dead).map(|a| (a.id, a.feet)).collect();
                 for car in self.vehicles.values().filter(|c| self.home_space(c) == Some(home)) {
@@ -180,7 +243,14 @@ impl Phase2dState {
                     }
                 }
                 self.traffic.flashes.push((world, form, point));
-                self.traffic.blasts.push(Detonation { world, point, victims, form });
+                self.traffic.blasts.push(Detonation {
+                    owner,
+                    attacker,
+                    world,
+                    point,
+                    victims,
+                    form,
+                });
             }
             _ => return None,
         }

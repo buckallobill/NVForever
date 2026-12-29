@@ -2,7 +2,7 @@
 //! Only the host chooses a solver and coordinates. A confirmation names one
 //! exact script result, never a car pose or a guest-supplied landing.
 use super::*;
-use crate::phys::{cells::{wanted, PhysCell}, LoadCtx, StagedPhys};
+use crate::phys::StagedPhys;
 
 struct Exit {
     marker: GateMove,
@@ -19,10 +19,13 @@ pub(crate) struct Reservation {
     exits: Vec<Exit>,
     key: Option<FormId>,
     remaining: f32,
+    granted: bool,
 }
 
 impl State {
-    pub(in crate::codemod_p2d) fn has_reservation(&self) -> bool { self.solo.is_some() }
+    pub(in crate::codemod_p2d) fn has_reservation(&self) -> bool {
+        self.solo.is_some() || !self.warming.is_empty()
+    }
 
     pub(in crate::codemod_p2d) fn solo_reserved(&self, token: HandleToken) -> bool {
         self.solo.as_ref().is_some_and(|r| r.seat.token == token)
@@ -30,27 +33,46 @@ impl State {
 
     pub(in crate::codemod_p2d) fn cancel_solo(&mut self) {
         self.solo = None;
+        self.warming.clear();
         self.guest_gate = false;
     }
 
     pub(in crate::codemod_p2d) fn pin_landings(
-        &self, main: &mut PhysState, mut stage: Option<&mut StagedPhys>, play: &crate::PlayWorld,
+        &mut self,
+        main: &mut PhysState,
+        mut stage: Option<&mut StagedPhys>,
+        play: &crate::PlayWorld,
     ) {
+        for (world, point) in self.warming.drain(..) {
+            if main.pin_car(stage.as_deref_mut(), play, world, point) == Some(main.instance) {
+                main.car_arrivals.push(point);
+            }
+        }
         let Some(r) = &self.solo else { return };
         for e in &r.exits {
-            if main.pin_car(stage.as_deref_mut(), play, e.world, e.landed.pos) == Some(main.instance) {
-                main.car_arrivals.push(e.landed.pos);
+            for point in [e.marker.pos, e.landed.pos] {
+                if main.pin_car(stage.as_deref_mut(), play, e.world, point) == Some(main.instance) {
+                    main.car_arrivals.push(point);
+                }
             }
         }
     }
 }
 
-// A retained solver can already contain streamed cells and dynamic bodies.
-// load() skips present cells and cancels duplicate loader requests.
-fn ground(p: &mut PhysState, ctx: &LoadCtx, point: [f32; 3]) -> bool {
-    let PhysCell::Exterior(x, y) = p.cell_at(point) else { return false };
-    for (x, y) in wanted((x, y)) { p.load(ctx, PhysCell::Exterior(x, y)); }
-    p.ready_around(point)
+impl Phase2dState {
+    fn solo_current(&self, seat: GateSeat, peer: u8, trip: &Trip) -> bool {
+        self.doors.frozen(seat.token)
+            && self.vehicles.get(&seat.token).is_some_and(|v| {
+                driver_seat(v, seat.actor) == Some(seat.driver)
+                    && v.remote_riders.get(&peer) == Some(&seat.actor)
+            })
+            && self.mount_for(seat.token, seat.actor).is_some_and(|m| {
+                m.riders
+                    .keys()
+                    .filter(|&&id| id != PLAYER_REF)
+                    .eq(trip.mount.riders.keys())
+            })
+    }
 }
 
 impl Phase2dBridge {
@@ -61,7 +83,11 @@ impl Phase2dBridge {
     pub(crate) fn expire_solo(&self, dt: f32, peers: &[u8], resets: &std::collections::BTreeSet<u8>) -> Option<(u8, u32)> {
         let mut st = self.lock();
         let r = st.doors.solo.as_mut()?;
-        r.remaining -= dt;
+        // After the grant only a cancellation, lost driver or session reset
+        // can release this slot. A prompt or a commit in transit has no clock.
+        if !r.granted {
+            r.remaining -= dt;
+        }
         let (peer, seq, seat, remaining) = (r.driver.peer, r.driver.seq, r.seat, r.remaining);
         if remaining > 0. && peers.contains(&peer) && !resets.contains(&peer)
             && st.vehicles.get(&seat.token).is_some_and(|v| driver_seat(v, seat.actor) == Some(seat.driver)
@@ -83,34 +109,130 @@ impl Phase2dBridge {
         &self, sim: &SimState, env: &mut GateWorld<'_>, driver: GateDriver, seat: GateSeat,
         trip: Trip, routes: Vec<GateMove>,
     ) -> Result<(GateSeat, PreparedGate), GateNotice> {
-        use GateNotice::{Foot, Retry, Room};
-        let ctx = LoadCtx { d: env.play, sim, data: Some(env.data.ok_or(Retry)?) };
+        use GateNotice::{Foot, Retry};
+        env.data.ok_or(Retry)?;
         let source = self.lock().vehicles.get(&seat.token).and_then(|v| v.body).ok_or(Retry)?;
         if routes.is_empty() { return Err(Foot) }
         let mut exits = Vec::new();
         for marker in routes {
             use crate::activate::outcome::{destination, Destination};
-            if !marker.pos.iter().chain(&marker.rot).all(|x| x.is_finite()) { return Err(Foot) }
-            let Destination::Exterior { world } = destination(env.play.index, Some(marker.cell)) else { return Err(Foot) };
-            if sim.refs.world_of(marker.cell) != Some(FormId(world)) { return Err(Foot) }
-            let owner = env.phys.pin_car(env.stage.as_deref_mut(), env.play, world, marker.pos).ok_or(Retry)?;
-            let p = env.phys.owner_mut(env.stage.as_deref_mut(), owner).ok_or(Retry)?;
-            if !ground(p, &ctx, marker.pos) { return Err(Room) }
-            let mut probe = trip.clone();
-            probe.travel = gate_travel(Some(world), marker);
-            probe.event.to_cell = marker.cell.0;
-            probe.event.to_worldspace = world;
-            let (pos, rot) = placement(p, &probe, None).ok_or(Room)?;
-            if !ground(p, &ctx, pos) || placement(p, &probe, None) != Some((pos, rot)) { return Err(Room) }
-            let cell = sim.refs.exterior_cell_at(marker.cell, pos).unwrap_or(marker.cell);
-            exits.push(Exit { marker, landed: GateMove { cell, pos, ..marker }, world, owner, rot });
+            if !marker.pos.iter().chain(&marker.rot).all(|x| x.is_finite()) {
+                return Err(Foot);
+            }
+            let Destination::Exterior { world } = destination(env.play.index, Some(marker.cell))
+            else {
+                return Err(Foot);
+            };
+            if sim.refs.world_of(marker.cell) != Some(FormId(world)) {
+                return Err(Foot);
+            }
+            let owner = env
+                .phys
+                .pin_car(env.stage.as_deref_mut(), env.play, world, marker.pos)
+                .ok_or(Retry)?;
+            exits.push(Exit {
+                marker,
+                landed: marker,
+                world,
+                owner,
+                rot: Quat::IDENTITY.to_array(),
+            });
         }
         let key = sim.world.lock_of(FormId(seat.door)).filter(|l| l.locked).and_then(|l| l.key);
         let mut st = self.lock();
-        if st.doors.solo.is_some() || st.doors.pending.is_some() { return Err(Retry) }
-        st.doors.solo = Some(Reservation { seat, driver, source, exits, key, remaining: 30. });
-        info!("solo gate {:08X} peer {} seq {} reserved", seat.door, driver.peer, driver.seq);
-        Ok((seat, PreparedGate { trip, host: HostAtGate::Away, routes: Vec::new() }))
+        if st.doors.solo.is_some() || st.doors.pending.is_some() {
+            return Err(Retry);
+        }
+        st.doors.solo = Some(Reservation {
+            seat,
+            driver,
+            source,
+            exits,
+            key,
+            remaining: 30.,
+            granted: false,
+        });
+        info!(
+            "solo gate {:08X} peer {} seq {} reserved",
+            seat.door, driver.peer, driver.seq
+        );
+        Ok((
+            seat,
+            PreparedGate {
+                trip,
+                host: HostAtGate::Away,
+                routes: Vec::new(),
+            },
+        ))
+    }
+
+    pub(crate) fn preparing_solo(&self) -> Option<GateDriver> {
+        self.lock()
+            .doors
+            .solo
+            .as_ref()
+            .filter(|r| !r.granted)
+            .map(|r| r.driver)
+    }
+
+    /// The existing car streamer loads all pinned markers and candidate footprints.
+    /// No guest activation until every possible route passes in the same frame.
+    pub(crate) fn ready_solo(
+        &self,
+        sim: &SimState,
+        main: &mut PhysState,
+        mut stage: Option<&mut StagedPhys>,
+        who: GateDriver,
+    ) -> Result<bool, GateNotice> {
+        use GateNotice::{Retry, Room};
+        let (seat, mut probe, host) = self.bind_gate(sim, main, who, true, true)?;
+        let mut st = self.lock();
+        let source = st
+            .vehicles
+            .get(&seat.token)
+            .and_then(|v| v.body)
+            .ok_or(Retry)?;
+        let r = st.doors.solo.as_mut().ok_or(Retry)?;
+        if host != HostAtGate::Away
+            || r.seat != seat
+            || r.granted
+            || source != r.source
+            || (who.peer, who.seq) != (r.driver.peer, r.driver.seq)
+        {
+            return Err(Retry);
+        }
+        if sim
+            .world
+            .lock_of(FormId(seat.door))
+            .is_some_and(|l| l.locked && (l.key.is_none() || l.key != r.key))
+        {
+            return Err(GateNotice::Locked);
+        }
+        for e in &mut r.exits {
+            let p = main.owner_mut(stage.as_deref_mut(), e.owner).ok_or(Retry)?;
+            if !p.ready_around(e.marker.pos) {
+                return Ok(false);
+            }
+            probe.travel = gate_travel(Some(e.world), e.marker);
+            probe.event.to_cell = e.marker.cell.0;
+            probe.event.to_worldspace = e.world;
+            let (pos, rot) = placement(p, &probe, None).ok_or(Room)?;
+            let cell = sim
+                .refs
+                .exterior_cell_at(e.marker.cell, pos)
+                .unwrap_or(e.marker.cell);
+            e.landed = GateMove {
+                cell,
+                pos,
+                ..e.marker
+            };
+            e.rot = rot;
+            if !p.ready_around(pos) {
+                return Ok(false);
+            }
+        }
+        r.granted = true;
+        Ok(true)
     }
 
     pub(crate) fn finish_solo(
@@ -118,8 +240,13 @@ impl Phase2dBridge {
         r: Reservation, actual: GateMove, spot: (u32, [f32; 3]),
     ) -> Result<(), GateNotice> {
         use GateNotice::{Retry, Room};
-        let who = GateDriver { feet: spot.1, ..r.driver };
-        if !env.solo || rt.game.loading || spot.0 != who.origin { return Err(Retry) }
+        let who = GateDriver {
+            feet: spot.1,
+            ..r.driver
+        };
+        if !r.granted || !env.solo || rt.game.loading || spot.0 != who.origin {
+            return Err(Retry);
+        }
         let door = FormId(who.door);
         if sim.world.lock_of(door).is_some_and(|l| l.locked && (l.key.is_none() || l.key != r.key)) {
             return Err(GateNotice::Locked);
@@ -141,16 +268,29 @@ impl Phase2dBridge {
         let rot = e.rot;
         let p = env.phys.owner_mut(env.stage.as_deref_mut(), e.owner).ok_or(Retry)?;
         if !p.ready_around(pos) || placement(p, &trip, None) != Some((pos, rot)) { return Err(Room) }
+        trip.event.phase = "gate-host";
+        self.lock().doors.pending = Some(trip.clone());
+        notify_runtime(rt, sim, &trip, "start");
         {
             let mut st = self.lock();
+            if !st.solo_current(seat, who.peer, &trip) {
+                st.doors.pending = None;
+                return Err(Retry);
+            }
             let m = super::super::worlds::Move { from: r.source, to: e.world, pos, rot };
             if st.doors.outgoing.is_some() || !st.commit_car_move(env.phys, env.stage.as_deref_mut(), seat.token, m, e.owner) {
+                st.doors.pending = None;
                 return Err(Room);
             }
-            trip.event.phase = "gate-host";
-            st.doors.pending = Some(trip.clone());
         }
-        notify_runtime(rt, sim, &trip, "start");
+        if r.key.is_some()
+            && sim
+                .world
+                .lock_of(door)
+                .is_some_and(|l| l.locked && l.key == r.key)
+        {
+            let _ = sim.world.unlock(door);
+        }
         trip.event.pos = pos;
         trip.event.rot = rot;
         for (&actor, &a) in &trip.mount.riders {
@@ -166,6 +306,12 @@ impl Phase2dBridge {
         {
             let mut st = self.lock();
             st.doors.landing = false;
+            // The transfer is already committed. Never charge for a second
+            // crossing or publish a deleted mount after the placed callback.
+            if !st.solo_current(seat, who.peer, &trip) {
+                st.doors.pending = None;
+                return Ok(());
+            }
             st.doors.replicate(&trip.mount, who.door, e.world, pos, rot);
         }
         notify_runtime(rt, sim, &trip, "done");
@@ -180,6 +326,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cold_exit_waits_and_a_callback_cannot_keep_a_removed_car_alive() {
+        let (world, b, token) = super::super::tests::remote_car_at_gate(false);
+        let sim = world.resource::<SimState>();
+        let mut dest = PhysState::default();
+        dest.worldspace = 2;
+        let source = world.resource::<PhysState>().instance;
+        {
+            let mut st = b.lock();
+            let v = st.vehicles.get_mut(&token).unwrap();
+            v.body = Some(source);
+            v.solved = Some(SolvedCar {
+                owner: source,
+                pos: [0.; 3],
+                rot: Quat::IDENTITY.to_array(),
+            });
+        }
+        let driver = GateDriver {
+            peer: 1,
+            actor: 99,
+            origin: 1,
+            feet: [0.; 3],
+            door: 42,
+            ride: 7,
+            seq: 3,
+        };
+        let (seat, trip, _) = b.bind_gate(sim, &dest, driver, true, true).unwrap();
+        let marker = GateMove {
+            cell: FormId(0x201),
+            pos: trip.travel.feet,
+            rot: [0.; 3],
+        };
+        let exit = Exit {
+            marker,
+            landed: marker,
+            world: 2,
+            owner: dest.instance,
+            rot: Quat::IDENTITY.to_array(),
+        };
+        b.lock().doors.solo = Some(Reservation {
+            seat,
+            driver,
+            source,
+            exits: vec![exit],
+            key: None,
+            remaining: 30.,
+            granted: false,
+        });
+        assert_eq!(b.ready_solo(sim, &mut dest, None, driver), Ok(false));
+        assert!(b.preparing_solo().is_some());
+        let mut st = b.lock();
+        st.doors.solo = None;
+        st.doors.pending = Some(trip.clone());
+        assert!(st.solo_current(seat, 1, &trip));
+        st.vehicles.get_mut(&token).unwrap().seats[seat.driver] = None;
+        assert!(!st.solo_current(seat, 1, &trip));
+        st.retire_vehicle(token);
+        assert!(!st.solo_current(seat, 1, &trip));
+        assert!(st.doors.outgoing.is_none());
+    }
+
+    #[test]
     fn solo_gate_release_is_bound_to_peer_sequence_and_driver() {
         let b = Phase2dBridge::car_for_test(44);
         let t = HandleToken::new(1).unwrap();
@@ -189,7 +396,15 @@ mod tests {
         let driver = GateDriver { peer: 1, actor: 99, origin: 1, feet: [0.; 3], door: 42, ride: 7, seq: 5 };
         let source = PhysState::default().instance;
         let hold = || {
-            b.lock().doors.solo = Some(Reservation { seat, driver, source, exits: vec![], key: None, remaining: 1. });
+            b.lock().doors.solo = Some(Reservation {
+                seat,
+                driver,
+                source,
+                exits: vec![],
+                key: None,
+                remaining: 1.,
+                granted: false,
+            });
         };
         hold();
         assert!(b.remote_car_crossing());
@@ -201,6 +416,8 @@ mod tests {
         assert_eq!(b.expire_solo(0.1, &[1], &default()), None);
         assert_eq!(b.expire_solo(1., &[1], &default()), Some((1, 5)));
         hold();
+        b.lock().doors.solo.as_mut().unwrap().granted = true;
+        assert_eq!(b.expire_solo(60., &[1], &default()), None);
         b.release_guest_rider(1, [99, 100]);
         assert!(!b.remote_car_crossing());
         assert_eq!(b.lock().vehicles[&t].seats[1], Some(44));

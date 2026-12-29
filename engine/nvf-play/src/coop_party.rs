@@ -567,9 +567,17 @@ struct Held {
     gate_stats: HashMap<u8, (u32, fnv_game::coop_party::Traits)>,
     gates: Vec<GateAsk>,
     decisions: Vec<(u8, u32, Option<GateMove>)>,
+    // A grant binds the only commit that may create a paid passage.
+    grants: HashMap<u8, (u32, u32)>,
+    // The script already ran. Retry only placement at this peer's same door.
+    passages: HashMap<(u8, u32), GateMove>,
+    placing: Option<(u8, u32, u32, MenuReply)>,
+    committed: HashMap<u8, u32>,
     local_box: Option<(u32, HostBox)>,
     boxes: HashMap<u8, (u32, GateSeat, GateBox)>,
     activated: Option<u32>,
+    // A sent decision survives a lost seat mirror and a menu timeout.
+    committing: Option<(u32, GateMove)>,
     last_gate: HashMap<u8, u32>,
     riding: Option<(u32, GateSeat)>,
     outbound: Option<(GateSeat, GateChoice)>,
@@ -588,6 +596,104 @@ struct Held {
     /// The host: the guests' terminal choices to run, once it is not loading ([`host_terminals`]).
     terminals: Vec<TerminalAsk>,
     last_terminal: HashMap<u8, u32>,
+}
+
+impl Held {
+    fn forget_driver(&mut self, peer: u8) {
+        self.grants.remove(&peer);
+        self.committed.remove(&peer);
+        self.passages.retain(|&(id, _), _| id != peer);
+        self.decisions.retain(|d| d.0 != peer);
+        if self.placing.as_ref().is_some_and(|p| p.0 == peer) {
+            self.placing = None;
+        }
+    }
+
+    fn settle_placement(&mut self, tables: &mut Tables, placed: bool) {
+        let Some((peer, seq, door, reply)) = self.placing.take() else {
+            return;
+        };
+        let notice = if placed {
+            self.passages.remove(&(peer, door));
+            None
+        } else {
+            Some(GateNotice::Retry)
+        };
+        send_gate_reply(tables, peer, seq, reply, notice);
+    }
+
+    fn settle_commit(
+        &mut self,
+        tables: &mut Tables,
+        peer: u8,
+        seq: u32,
+        exit: GateMove,
+        placed: bool,
+    ) {
+        let reply = MenuReply {
+            then: MenuThen::Done,
+            items: Vec::new(),
+        };
+        if self.committed.get(&peer) == Some(&seq) {
+            send_gate_reply(tables, peer, seq, reply, None);
+            return;
+        }
+        let Some((_, door)) = self.grants.get(&peer).copied().filter(|g| g.0 == seq) else {
+            refuse_gate(tables, peer, seq, GateNotice::Retry);
+            return;
+        };
+        self.grants.remove(&peer);
+        if placed {
+            self.passages.remove(&(peer, door));
+            self.committed.insert(peer, seq);
+        } else {
+            self.passages.insert((peer, door), exit);
+        }
+        send_gate_reply(
+            tables,
+            peer,
+            seq,
+            reply,
+            (!placed).then_some(GateNotice::Retry),
+        );
+    }
+
+    fn decide(&mut self, peer: u8, seq: u32, exit: Option<GateMove>) {
+        if let Some(d) = self
+            .decisions
+            .iter_mut()
+            .find(|d| (d.0, d.1) == (peer, seq))
+        {
+            // A timeout/cancel cannot overtake an already sent commit.
+            if d.2.is_none() {
+                d.2 = exit;
+            }
+        } else {
+            self.decisions.push((peer, seq, exit));
+        }
+    }
+}
+
+fn refuse_gate(tables: &mut Tables, peer: u8, seq: u32, why: GateNotice) {
+    send_gate_reply(
+        tables,
+        peer,
+        seq,
+        MenuReply::refused(Refusal::NotAvailable),
+        Some(why),
+    );
+}
+
+fn send_gate_reply(
+    tables: &mut Tables,
+    peer: u8,
+    seq: u32,
+    reply: MenuReply,
+    notice: Option<GateNotice>,
+) {
+    for msg in gate_replies(seq, reply, notice) {
+        tables.send(u32::from(peer), game::PARTY, msg.encode());
+    }
 }
 
 struct GateAsk {
@@ -696,11 +802,20 @@ fn talks(
     if !tables.host {
         if !tables.gate_peers.contains(&0) {
             held.receipts.clear();
+            held.committing = None;
             held.last_sent = None;
         }
-        if held.riding.is_some_and(|(_, s)| !tables.gate_peers.contains(&0)
-            || bridge.as_deref().is_none_or(|b| !b.gate_current(sim, s))) {
-            if let Some((seq, _)) = held.riding.take().filter(|_| tables.gate_peers.contains(&0)) {
+        if held.committing.is_none()
+            && held.riding.is_some_and(|(_, s)| {
+                !tables.gate_peers.contains(&0)
+                    || bridge.as_deref().is_none_or(|b| !b.gate_current(sim, s))
+            })
+        {
+            if let Some((seq, _)) = held
+                .riding
+                .take()
+                .filter(|_| tables.gate_peers.contains(&0))
+            {
                 tables.send(0, game::PARTY, Msg::GateEnd { seq }.encode());
             }
             rt.game.party.menu.mounted = false;
@@ -715,14 +830,7 @@ fn talks(
             }
         }
     }
-    if let Some(b) = bridge.as_deref().filter(|_| tables.host) {
-        let dt = time.as_deref().map_or(0., |t| t.delta_secs());
-        if let Some((peer, seq)) = b.expire_solo(dt, &tables.solo_gate_peers, &tables.party_resets) {
-            if tables.gate_peers.contains(&peer) {
-                tables.send(u32::from(peer), game::PARTY, Msg::GateBlocked { seq }.encode());
-            }
-        }
-    }
+    let resets = tables.party_resets.clone();
     with_world(rt, sim, |rt| {
         if tables.host {
             host_talks(&mut rt.game, tables, party, &mut held);
@@ -735,12 +843,26 @@ fn talks(
         }
     });
     let Some(bridge) = bridge.as_deref() else {
-        held.gates.clear();
-        held.decisions.clear();
+        for ask in held.gates.drain(..) {
+            refuse_gate(tables, ask.from, ask.seq, GateNotice::Retry);
+        }
+        for (peer, seq, exit) in std::mem::take(&mut held.decisions) {
+            if let Some(exit) = exit {
+                held.settle_commit(tables, peer, seq, exit, false);
+            }
+        }
+        held.settle_placement(tables, false);
         held.outbound = None;
         return;
     };
-    if let Some((peer, seq)) = bridge.take_gate_blocked() {
+    let placed = bridge.take_gate_placed();
+    let blocked = bridge.take_gate_blocked();
+    if let Some(&(peer, seq, ..)) = held.placing.as_ref() {
+        let owner = Some((peer, seq));
+        if placed == owner || blocked == owner || !bridge.gate_busy() {
+            held.settle_placement(tables, placed == owner);
+        }
+    } else if let Some((peer, seq)) = blocked {
         if tables.host && tables.gate_peers.contains(&peer) {
             tables.send(u32::from(peer), game::PARTY, Msg::GateBlocked { seq }.encode());
         }
@@ -762,26 +884,93 @@ fn talks(
         if held.riding.is_none() { held.local_box = None; held.activated = None; }
         bridge.guest_gate_wait(held.riding.is_some());
     }
+    let loading_now = rt.game.loading || loading.as_deref().is_some_and(|l| l.active());
     for (peer, seq, exit) in std::mem::take(&mut held.decisions) {
-        let Some(reservation) = bridge.take_solo(peer, seq) else { continue };
-        let Some(exit) = exit else { continue };
+        let grant = held.grants.get(&peer).copied().filter(|g| g.0 == seq);
+        let Some(exit) = exit else {
+            let _ = bridge.take_solo(peer, seq);
+            if grant.is_some() {
+                held.grants.remove(&peer);
+            }
+            continue;
+        };
+        if grant.is_none() {
+            held.settle_commit(tables, peer, seq, exit, false);
+            continue;
+        }
+        if loading_now && tables.gate_peers.contains(&peer) {
+            held.decide(peer, seq, Some(exit));
+            continue;
+        }
         let result = (|| {
             let retry = GateNotice::Retry;
-            if !tables.host || loading.as_deref().is_none_or(|l| l.active()) { return Err(retry) }
+            let reservation = bridge.take_solo(peer, seq).ok_or(retry)?;
+            if !tables.host || !tables.gate_peers.contains(&peer) {
+                return Err(retry);
+            }
             let mut env = GateWorld {
                 bike_panel: None,
                 phys: phys.as_deref_mut().ok_or(retry)?, stage: stage.as_deref_mut(),
                 play: play.as_deref().ok_or(retry)?, data: data.as_deref(),
-                solo: tables.solo_gate_peers.contains(&peer),
+                // Capability and freshness were checked before issuing this grant.
+                solo: true,
             };
             let spot = tables.spots.get(&peer).copied().ok_or(retry)?;
             bridge.finish_solo(rt, sim, &mut env, reservation, exit, spot)
         })();
-        let notice = result.err();
-        if let Some(why) = notice { info!("solo gate peer {peer} seq {seq} stayed at source: {why:?}"); }
-        let reply = MenuReply { then: MenuThen::Done, items: Vec::new() };
-        for msg in gate_replies(seq, reply, notice) {
-            tables.send(u32::from(peer), game::PARTY, msg.encode());
+        if let Err(why) = result {
+            info!("solo gate peer {peer} seq {seq} stayed at source: {why:?}");
+        }
+        held.settle_commit(tables, peer, seq, exit, result.is_ok());
+    }
+    if tables.host {
+        let dt = time.as_deref().map_or(0., |t| t.delta_secs());
+        if let Some((peer, seq)) = bridge.expire_solo(dt, &tables.gate_peers, &resets) {
+            if tables.gate_peers.contains(&peer) && !resets.contains(&peer) {
+                if held.grants.contains_key(&peer) {
+                    tables.send(
+                        u32::from(peer),
+                        game::PARTY,
+                        Msg::GateBlocked { seq }.encode(),
+                    );
+                } else {
+                    refuse_gate(tables, peer, seq, GateNotice::Retry);
+                }
+            }
+        }
+        if let Some(mut who) = bridge
+            .preparing_solo()
+            .filter(|w| !loading_now && tables.solo_gate_peers.contains(&w.peer))
+        {
+            let (peer, seq) = (who.peer, who.seq);
+            let ready = (|| {
+                let &(origin, feet) = tables.spots.get(&peer).ok_or(GateNotice::Retry)?;
+                if origin != who.origin {
+                    return Err(GateNotice::Retry);
+                }
+                who.feet = feet;
+                let main = phys.as_deref_mut().ok_or(GateNotice::Retry)?;
+                bridge.ready_solo(sim, main, stage.as_deref_mut(), who)
+            })();
+            match ready {
+                Ok(true) => {
+                    held.grants.insert(peer, (seq, who.door));
+                    if let Some(exit) = held.passages.get(&(peer, who.door)).copied() {
+                        held.decide(peer, seq, Some(exit));
+                    } else {
+                        tables.send(
+                            u32::from(peer),
+                            game::PARTY,
+                            Msg::GateReady { seq }.encode(),
+                        );
+                    }
+                }
+                Ok(false) => {}
+                Err(why) => {
+                    let _ = bridge.take_solo(peer, seq);
+                    refuse_gate(tables, peer, seq, why);
+                }
+            }
         }
     }
     for ask in std::mem::take(&mut held.gates) {
@@ -789,9 +978,10 @@ fn talks(
         let GateAsk { from, seq, door, ride, choice, items, traits } = ask;
         if !tables.host || !tables.gate_peers.contains(&from) { continue }
         let result = (|| -> Result<_, Option<GateNotice>> {
-            let (expected, answer) = gate_answer(choice, held.boxes.remove(&from))?;
-            if bridge.gate_busy() { return Err(None) }
-            if loading.as_deref().is_none_or(|l| l.active()) || rt.game.loading
+            let prior = held.boxes.remove(&from);
+            let (expected, answer) = gate_answer(choice, prior.clone())?;
+            if bridge.gate_busy()
+                || loading_now
                 || held.boxes.values().any(|(_, s, _)| s.door == door)
                 || rt.game.party.menu.boxes.values().any(|b| b.reference.0 == door)
             {
@@ -805,7 +995,23 @@ fn talks(
                 phys: phys.as_deref_mut().ok_or(Retry)?, play: play.as_deref().ok_or(Retry)?, data: data.as_deref(),
                 stage: stage.as_deref_mut(), solo: tables.solo_gate_peers.contains(&from),
             };
-            let (seat, prepared) = bridge.prepare_gate(rt, sim, &mut world, driver, expected, &items)?;
+            let Some((seat, prepared)) =
+                bridge.prepare_gate(rt, sim, &mut world, driver, expected, &items)?
+            else {
+                if let Some(prior) = prior {
+                    held.boxes.insert(from, prior);
+                }
+                held.gates.push(GateAsk {
+                    from,
+                    seq,
+                    door,
+                    ride,
+                    choice,
+                    items,
+                    traits,
+                });
+                return Ok(None);
+            };
             if prepared.private() { return Ok(None) }
             // A plain door with the host already beyond it is only a car
             // placement. Do not activate anything in the host's game.
@@ -814,34 +1020,47 @@ fn talks(
                 prepared.start(bridge, rt, sim, driver, None)?;
                 return Ok(Some((MenuReply { then: MenuThen::Done, items: Vec::new() }, None)));
             }
-            let (reply, next, movement) = with_world(rt, sim, |rt| {
-                let g = &mut rt.game;
-                g.party.traits.insert(from, traits);
-                g.mounted_gate(from, FormId(actor), FormId(door), feet, &items, answer)
-            });
+            let (reply, next, movement) = if let Some(&exit) = held.passages.get(&(from, door)) {
+                (
+                    MenuReply {
+                        then: MenuThen::Done,
+                        items: Vec::new(),
+                    },
+                    None,
+                    Some(exit),
+                )
+            } else {
+                with_world(rt, sim, |rt| {
+                    let g = &mut rt.game;
+                    g.party.traits.insert(from, traits);
+                    g.mounted_gate(from, FormId(actor), FormId(door), feet, &items, answer)
+                })
+            };
             if matches!(reply.then, MenuThen::Refused(_)) { return Err(Some(Retry)) }
             if let Some(hb) = next {
                 held.boxes.insert(from, (seq, seat, hb));
             }
-            // Beyond this point the script has run. Even an unmatched
-            // destination must deliver all the driver's edits.
-            let notice = movement.and_then(|m| prepared.start(bridge, rt, sim, driver, Some(m)).err());
-            Ok(Some((reply, notice)))
+            if let Some(exit) = movement {
+                held.passages.insert((from, door), exit);
+                if prepared.start(bridge, rt, sim, driver, Some(exit)).is_err() {
+                    return Ok(Some((reply, Some(Retry))));
+                }
+                // Settle the item deltas once, when live placement answers.
+                held.placing = Some((from, seq, door, reply));
+                send_traits(&mut rt.game, tables);
+                return Ok(None);
+            }
+            Ok(Some((reply, None)))
         })();
         let (reply, notice) = match result {
-            Ok(None) => {
-                tables.send(u32::from(from), game::PARTY, Msg::GateReady { seq }.encode());
-                continue;
-            }
+            Ok(None) => continue,
             Ok(Some(pair)) => pair,
             Err(reason) => {
                 info!("mounted gate {door:08X} guest {from} refused before passage: {reason:?}");
                 (MenuReply::refused(Refusal::NotAvailable), reason)
             }
         };
-        for msg in gate_replies(seq, reply, notice) {
-            tables.send(u32::from(from), game::PARTY, msg.encode());
-        }
+        send_gate_reply(tables, from, seq, reply, notice);
         send_traits(&mut rt.game, tables);
     }
 }
@@ -903,6 +1122,7 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
         g.party.menu.boxes.retain(|id, _| tables.names.contains_key(id));
     }
     for id in std::mem::take(&mut tables.party_resets) {
+        held.forget_driver(id);
         held.last_gate.remove(&id);
         g.party_menu_forget(id);
         held.boxes.remove(&id);
@@ -913,7 +1133,16 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
         held.terminals.retain(|t| t.from != id);
         g.party.traits.remove(&id);
     }
-    held.last_gate.retain(|id, _| tables.names.contains_key(id) && tables.gate_peers.contains(id));
+    let gone: Vec<_> = held
+        .last_gate
+        .keys()
+        .copied()
+        .filter(|id| !tables.names.contains_key(id) || !tables.gate_peers.contains(id))
+        .collect();
+    for id in gone {
+        held.forget_driver(id);
+        held.last_gate.remove(&id);
+    }
     held.boxes.retain(|id, _| tables.names.contains_key(id) && tables.gate_peers.contains(id));
     held.gate_stats.retain(|id, _| tables.gate_peers.contains(id));
     held.last_terminal.retain(|id, _| tables.names.contains_key(id));
@@ -967,14 +1196,12 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
                 tables.send(u32::from(from), game::PARTY, reply(seq, r));
             }
             Msg::GateEnd { seq } => {
-                held.decisions.push((from, seq, None));
+                held.decide(from, seq, None);
                 held.gates.retain(|a| a.from != from || a.seq != seq);
                 if held.boxes.get(&from).is_some_and(|(old, ..)| *old == seq) { held.boxes.remove(&from); }
             }
             Msg::GateCommit { seq, exit } => {
-                if tables.solo_gate_peers.contains(&from) && held.last_gate.get(&from) == Some(&seq) {
-                    held.decisions.push((from, seq, Some(exit)));
-                }
+                held.decide(from, seq, Some(exit));
             }
             Msg::GateReady { .. } => {}
             Msg::GateStats { seq, stats, perks, reps } => {
@@ -1143,7 +1370,23 @@ fn run_private_gate(
     g: &mut fnv_game::Game, tables: &mut Tables, held: &mut Held, seq: u32, answer: Option<(HostBox, usize)>,
 ) {
     let Some((_, seat)) = held.riding.filter(|(s, _)| *s == seq) else { return };
-    let result = g.solo_gate(FormId(seat.door), answer);
+    let door = FormId(seat.door);
+    let lock = g
+        .world
+        .lock_of(door)
+        .filter(|l| l.locked && l.key.is_some());
+    let result = g.solo_gate(door, answer);
+    // Activation can use the key, but only the host commits the shared
+    // unlock. Its normal lock replication covers both ends of the door.
+    if let Some(old) = lock {
+        if g.world
+            .lock_of(door)
+            .is_some_and(|l| !l.locked && l.key == old.key)
+        {
+            let source = g.world.lock_source(door);
+            let _ = g.world.lock(source, Some(old.level));
+        }
+    }
     match result {
         Some((then, Some(prompt), None)) => {
             held.local_box = Some((seq, prompt));
@@ -1152,6 +1395,7 @@ fn run_private_gate(
         Some((_, _, Some(exit))) => {
             // No more local activations for this request, including a duplicate grant.
             held.receipts.insert(seq, 0);
+            held.committing = Some((seq, exit));
             g.party.menu.waiting = Some(g.party.clock);
             tables.send(0, game::PARTY, Msg::GateCommit { seq, exit }.encode());
         }
@@ -1213,6 +1457,10 @@ fn guest_talks(
                 run_private_gate(g, tables, held, seq, None);
             }
             Some(Msg::GateBlocked { seq }) if tables.gate_peers.contains(&0) && held.last_sent == Some(seq) => {
+                // A prior cancellation may be racing the host's commit answer.
+                if held.committing.is_some_and(|c| c.0 == seq) {
+                    continue;
+                }
                 held.last_sent = None;
                 if held.activated == Some(seq) && held.riding.is_some_and(|(s, _)| s == seq) {
                     held.riding = None;
@@ -1232,10 +1480,27 @@ fn guest_talks(
                     continue;
                 }
                 held.receipts.remove(&seq);
+                if held.committing.is_some_and(|c| c.0 == seq) {
+                    held.committing = None;
+                }
                 let shown = matches!(reply.then, MenuThen::Shown { .. });
+                let saved =
+                    notice == Some(GateNotice::Retry) && matches!(reply.then, MenuThen::Done);
+                let message = |why: GateNotice| {
+                    if saved {
+                        tr("Try this gate again. You won't be charged twice.").to_string()
+                    } else {
+                        why.line()
+                    }
+                };
                 if held.riding.is_none_or(|(s, _)| s != seq) || g.party.menu.waiting.is_none() {
                     g.party_menu_reply_late(&reply);
-                    if shown { tables.send(0, game::PARTY, Msg::GateEnd { seq }.encode()); }
+                    if let (Some(c), Some(reason)) = (corner.as_mut(), notice) {
+                        c.push(message(reason).into());
+                    }
+                    if shown {
+                        tables.send(0, game::PARTY, Msg::GateEnd { seq }.encode());
+                    }
                     continue;
                 }
                 let occupied = shown && g.message_box.as_ref().is_some_and(|b| b.waiting());
@@ -1246,8 +1511,14 @@ fn guest_talks(
                 } else {
                     g.party_menu_reply(reply);
                 }
-                let notice = if occupied { Some(GateNotice::Retry) } else { notice };
-                if let (Some(c), Some(reason)) = (corner.as_mut(), notice) { c.push(reason.line().into()); }
+                let notice = if occupied {
+                    Some(GateNotice::Retry)
+                } else {
+                    notice
+                };
+                if let (Some(c), Some(reason)) = (corner.as_mut(), notice) {
+                    c.push(message(reason).into());
+                }
                 if !shown || occupied {
                     held.riding = None;
                     g.party.menu.mounted = false;
@@ -1268,6 +1539,11 @@ fn guest_talks(
     }
     g.party_tick();
     g.party_menu_tick();
+    if let Some((seq, exit)) = held.committing.filter(|_| g.party.menu.waiting.is_none()) {
+        // Ask again with the identical sequence, never with another activation.
+        tables.send(0, game::PARTY, Msg::GateCommit { seq, exit }.encode());
+        g.party.menu.waiting = Some(g.party.clock);
+    }
     if g.party.menu.mounted && g.party.menu.waiting.is_none()
         && g.message_box.as_ref().is_none_or(|b| b.owner.as_deref() != Some(fnv_game::coop_party_menu::HOST_BOX))
     {
@@ -1284,6 +1560,9 @@ fn guest_talks(
             }
         }
         let line = match notice {
+            Notice::NoAnswer if held.committing.is_some() => {
+                tr("Still waiting for the host to confirm the crossing.")
+            }
             Notice::NoAnswer => tr("The host did not answer."),
             Notice::PickRefused(Refusal::Busy | Refusal::HostBusy) => tr("The host is busy. Try again in a moment."),
             Notice::PickRefused(Refusal::OutOfReach) => tr("Too far away to talk."),
@@ -1432,6 +1711,90 @@ mod tests {
             cell: FormId(42), pos: [f32::INFINITY; 3], rot: [0.; 3],
         }};
         assert!(Msg::decode(&bad.encode()).is_none());
+    }
+
+    #[test]
+    fn private_commit_beats_cancel_and_retries_without_another_activation() {
+        let mut held = Held::default();
+        let mut tables = Tables {
+            on: true,
+            host: true,
+            ..default()
+        };
+        let exit = GateMove {
+            cell: FormId(47),
+            pos: [1.; 3],
+            rot: [0.; 3],
+        };
+        held.grants.insert(1, (8, 42));
+        held.decide(1, 8, Some(exit));
+        held.decide(1, 8, None);
+        held.decide(1, 8, Some(exit));
+        assert_eq!(held.decisions, [(1, 8, Some(exit))]);
+        held.settle_commit(&mut tables, 2, 8, exit, false);
+        assert!(held.passages.is_empty());
+        held.settle_commit(&mut tables, 1, 8, exit, false);
+        assert_eq!(held.passages[&(1, 42)], exit);
+        held.grants.insert(1, (9, 42));
+        held.settle_commit(&mut tables, 1, 9, exit, true);
+        held.settle_commit(&mut tables, 1, 9, exit, false);
+        assert!(held.passages.is_empty());
+        assert_eq!(tables.actions_out.len(), 4);
+        for (i, (_, _, blob)) in tables.actions_out.iter().enumerate() {
+            let Some(Msg::GateReply { notice, reply, .. }) = Msg::decode(blob) else {
+                panic!()
+            };
+            assert_eq!(notice, (i < 2).then_some(GateNotice::Retry));
+            assert_eq!(matches!(reply.then, MenuThen::Refused(_)), i == 0);
+            assert!(reply.items.is_empty());
+        }
+    }
+
+    #[test]
+    fn blocked_bike_passage_keeps_only_the_exit_and_delivers_the_toll_once() {
+        let mut held = Held::default();
+        let mut tables = Tables {
+            on: true,
+            host: true,
+            ..default()
+        };
+        let exit = GateMove {
+            cell: FormId(47),
+            pos: [1.; 3],
+            rot: [0.; 3],
+        };
+        held.passages.insert((1, 42), exit);
+        let reply = MenuReply {
+            then: MenuThen::Done,
+            items: vec![(FormId(15), -10)],
+        };
+        held.placing = Some((1, 8, 42, reply.clone()));
+        held.settle_placement(&mut tables, false);
+        held.settle_placement(&mut tables, false);
+        assert_eq!(held.passages[&(1, 42)], exit);
+        assert_eq!(tables.actions_out.len(), 1);
+        assert_eq!(
+            Msg::decode(&tables.actions_out[0].2),
+            Some(Msg::GateReply {
+                seq: 8,
+                part: 0,
+                more: false,
+                notice: Some(GateNotice::Retry),
+                reply,
+            })
+        );
+        held.placing = Some((
+            1,
+            9,
+            42,
+            MenuReply {
+                then: MenuThen::Done,
+                items: vec![],
+            },
+        ));
+        held.settle_placement(&mut tables, true);
+        assert!(held.passages.is_empty());
+        assert_eq!(tables.actions_out.len(), 2);
     }
 
     #[test]

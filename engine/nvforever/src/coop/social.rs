@@ -461,8 +461,16 @@ impl GameRule for VehicleSeats {
         }
         match V::decode(blob) {
             None => Verdict::Drop(Reason::Rule("vehicle seats: unreadable")),
-            Some(V::Enter { .. } | V::Leave { .. } | V::DriveInput { .. } | V::DoorIntent { .. }
-                | V::CancelMotion { .. } | V::Throw { .. } | V::RiderWeight { .. }) => Verdict::Accept,
+            Some(
+                V::Enter { .. }
+                | V::Leave { .. }
+                | V::DriveInput { .. }
+                | V::DoorIntent { .. }
+                | V::CancelMotion { .. }
+                | V::Throw { .. }
+                | V::RiderWeight { .. }
+                | V::BikeReady { .. },
+            ) => Verdict::Accept,
             // How its own body is thrown as it falls: the host passes it on.
             Some(V::Shove { actor, .. }) if actor == fnv_sim::FormId::PLAYER_REF.0 => Verdict::Accept,
             Some(V::Attachment { .. } | V::VehiclePose { .. } | V::DoorPlaced { .. } | V::Launch { .. } | V::Shove { .. }
@@ -575,9 +583,14 @@ pub(super) fn host_rules(open: Open) -> Actions {
 /// number, never an accepted send or a partially successful broadcast. A guest's way out of
 /// its seat is said once too.
 fn retry_trunk_transfer(tables: &mut Tables, action: Action) {
+    use nvf_play::coop_vehicle_seats::Msg as Seat;
     use nvf_play::coop_vehicles::Msg as Vehicle;
-    if action.game == game::VEHICLE_SEATS && action.table == 0
-        && matches!(nvf_play::coop_vehicle_seats::Msg::decode(&action.blob), Some(nvf_play::coop_vehicle_seats::Msg::Leave { .. }))
+    if action.game == game::VEHICLE_SEATS
+        && action.table == 0
+        && matches!(
+            Seat::decode(&action.blob),
+            Some(Seat::Leave { .. } | Seat::BikeReady { .. })
+        )
     {
         tables.send(action.table, action.game, action.blob);
         return;
@@ -660,6 +673,17 @@ pub(super) fn pump(
     coop.social_open.set_extra(coop.extra_games);
     coop.social_open.set_arm_table(arm.and_then(|a| a.table));
     let inbox = std::mem::take(&mut coop.actions_in);
+    if tables.on
+        && tables.host
+        && !coop
+            .link
+            .as_ref()
+            .is_some_and(|l| l.is_host() && l.id().is_some())
+    {
+        if let Some(b) = bridge.as_deref() {
+            b.end_road_session();
+        }
+    }
     let Some(link) = coop.link.as_ref() else {
         if tables.on {
             *tables = Tables::default();
@@ -961,9 +985,28 @@ mod tests {
         retry_trunk_transfer(&mut tables, refused(game::EVERYONE, Vehicle::Gone { net: 7 }));
         let seat = |msg: SeatMsg| Action { game: game::VEHICLE_SEATS, from: ANYONE, table: 0, blob: msg.encode() };
         let leave = SeatMsg::Leave { vehicle_id: 7 };
-        retry_trunk_transfer(&mut tables, seat(SeatMsg::RiderWeight { vehicle_id: 7, shift: 1 }));
+        let ready = SeatMsg::BikeReady {
+            vehicle_id: 7,
+            door: 42,
+            world: 1,
+        };
+        retry_trunk_transfer(
+            &mut tables,
+            seat(SeatMsg::RiderWeight {
+                vehicle_id: 7,
+                shift: 1,
+            }),
+        );
+        retry_trunk_transfer(&mut tables, seat(ready));
         retry_trunk_transfer(&mut tables, seat(leave));
-        assert_eq!(tables.actions_out, vec![(0, game::VEHICLES, ack.encode()), (0, game::VEHICLE_SEATS, leave.encode())]);
+        assert_eq!(
+            tables.actions_out,
+            vec![
+                (0, game::VEHICLES, ack.encode()),
+                (0, game::VEHICLE_SEATS, ready.encode()),
+                (0, game::VEHICLE_SEATS, leave.encode()),
+            ]
+        );
     }
 
     #[test]

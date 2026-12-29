@@ -204,6 +204,13 @@ impl Data {
                 self.permit("combat.write")?;
                 if host.is_guest() { return Err(denied("host only")); }
             }
+            let form = if name == "BeginVehicleFire" {
+                self.fire_source
+                    .filter(|(vehicle, _)| vehicle.is_none_or(|v| v == token.get()))
+                    .map_or(0, |(_, shooter)| shooter)
+            } else {
+                form
+            };
             return Ok(host.vehicle_area(owner, token, name, form).map_or(types::Value::None, types::Value::Text));
         }
         if let Some(node) = pivot {
@@ -3741,6 +3748,7 @@ mod tests {
         );
         Data {
             id: "joints".into(),
+            fire_source: None,
             api,
             scope: super::super::ownership::TierScope::new(
                 Arc::clone(&host.scope),

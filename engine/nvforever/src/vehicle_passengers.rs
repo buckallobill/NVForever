@@ -1974,7 +1974,20 @@ pub fn drive_passengers(
             ride.follow_bikes_elsewhere([]);
             ride.clear_drivers_elsewhere();
         }
-        if !is_host { ride.clear_remote_drivers(); }
+        if !is_host {
+            ride.clear_remote_drivers();
+        } else {
+            // Rebuilding preserves a missing guest seat during puppet sync. Remove
+            // the reservation explicitly before collecting the newly parked bike.
+            for (_, peer, id) in ride.expire_gate_drivers(dt) {
+                if state.seats.get(&(id, 0)) == Some(&VehicleOccupant::Player(peer)) {
+                    state.seats.remove(&(id, 0));
+                    if let Some(tables) = world_p.tables.as_deref_mut() {
+                        tables.crossings.forget(peer);
+                    }
+                }
+            }
+        }
     }
 
     if !is_guest && state.rig_sync.needs_sync() {
@@ -2104,7 +2117,6 @@ pub fn drive_passengers(
                     && mount_seat_id(&key) == id && vehicles.iter().filter(|v| v.vehicle_id == id).count() == 1)
                     .then_some((peer, id, raw))
             });
-            ride.resume_gate_drivers(|peer| state.peers_here.contains(&peer));
             let returning = ride.host_pillion_root().filter(|&r| ride.awaiting_gate_driver(r));
             ride.confirm_pillion_drivers(|root, actor| {
                 let v = vehicles.iter().find(|v| matches!(v.kind, LiveVehicleRef::Bike(r) if r == root))?;
@@ -2463,6 +2475,22 @@ fn handle_host_coop_messages(
                     info!("vehicle seat: {} left", guest_name);
                 }
             }
+            SeatWireMsg::BikeReady {
+                vehicle_id,
+                door,
+                world,
+            } => {
+                if !state.remote_driver(vehicle_id, from_peer) {
+                    continue;
+                }
+                if let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vehicle_id) {
+                    if let (LiveVehicleRef::Bike(root), Some(ride)) =
+                        (v.kind, world_p.ride.as_deref_mut())
+                    {
+                        ride.gate_driver_ready(root, from_peer, door, world);
+                    }
+                }
+            }
             SeatWireMsg::DriveInput {
                 vehicle_id,
                 throttle,
@@ -2475,9 +2503,20 @@ fn handle_host_coop_messages(
                     if v.seats.iter().any(|s| s.role == SeatRole::Driver
                         && state.seats.get(&(vehicle_id, s.index)) == Some(&VehicleOccupant::Player(from_peer))) {
                         if let LiveVehicleRef::Bike(root) = v.kind {
-                            if world_p.bridge2d.as_deref().is_some_and(|b| b.bike_crossing(root))
-                                || world_p.ride.as_deref().is_some_and(|r| r.awaiting_gate_driver(root)) { continue }
+                            if world_p
+                                .bridge2d
+                                .as_deref()
+                                .is_some_and(|b| b.bike_crossing(root))
+                            {
+                                continue;
+                            }
                             if let Some(ride) = world_p.ride.as_deref_mut() {
+                                if ride.awaiting_gate_driver(root)
+                                    && (!state.peers_here.contains(&from_peer)
+                                        || !ride.resume_gate_driver(root, from_peer))
+                                {
+                                    continue;
+                                }
                                 ride.drive_remote(root, throttle, steer, brake, handbrake);
                                 if masked {
                                     ride.release_remote_input(root);
@@ -3217,6 +3256,15 @@ fn handle_guest_coop_sync(
     }
     if let Some((vid, sidx)) = host_assigned {
         if let Some(v) = vehicles.iter_mut().find(|v| v.vehicle_id == vid) {
+            // A streamed-out bike can miss the first collection after the fade.
+            let ready = if world_p.ride.is_some() && world_p.tables.is_some() {
+                world_p
+                    .bridge2d
+                    .as_deref()
+                    .and_then(Phase2dBridge::take_bike_ready)
+            } else {
+                None
+            };
             if sidx == 0 && matches!(v.kind, LiveVehicleRef::Bike(_))
                 && state.guest_local_seat == host_assigned && !state.replicas.contains_key(&vid)
             {
@@ -3265,10 +3313,21 @@ fn handle_guest_coop_sync(
                     if sidx == 0 {
                         state.drive_input_accum += dt;
                         state.sent_weight.1 += dt;
-                        if state.drive_input_accum >= DRIVE_INPUT_INTERVAL {
+                        let arrived = ready.filter(|r| r.0 == root);
+                        if arrived.is_some() || state.drive_input_accum >= DRIVE_INPUT_INTERVAL {
                             state.drive_input_accum %= DRIVE_INPUT_INTERVAL;
                             if let (Some(ride), Some(tables)) = (world_p.ride.as_deref(), world_p.tables.as_deref_mut()) {
                                 let shift = (ride.rider_weight() * 127.0).round() as i8;
+                                if let Some((_, door, world)) = arrived {
+                                    let msg = SeatWireMsg::BikeReady {
+                                        vehicle_id: vid,
+                                        door,
+                                        world,
+                                    };
+                                    tables.send(0, game::VEHICLE_SEATS, msg.encode());
+                                    // The first pedal sample releases the hold. Weight must follow it.
+                                    state.sent_weight = (shift, 0.0);
+                                }
                                 let msg = if let Some(weight) = state.weight_message(vid, shift) {
                                     weight
                                 } else {
@@ -3276,6 +3335,13 @@ fn handle_guest_coop_sync(
                                     SeatWireMsg::DriveInput { vehicle_id: vid, throttle, steer, brake, handbrake }
                                 };
                                 tables.send(0, game::VEHICLE_SEATS, msg.encode());
+                                if arrived.is_some() {
+                                    let weight = SeatWireMsg::RiderWeight {
+                                        vehicle_id: vid,
+                                        shift,
+                                    };
+                                    tables.send(0, game::VEHICLE_SEATS, weight.encode());
+                                }
                             }
                         }
                     }
@@ -3338,6 +3404,9 @@ fn handle_guest_coop_sync(
             }
         }
     } else if let Some((prev_vid, prev_sidx)) = state.guest_local_seat {
+        if let Some(bridge) = world_p.bridge2d.as_deref() {
+            let _ = bridge.take_bike_ready();
+        }
         info!("vehicle seat: Player {} left", my_peer + 1);
         // Clear the local pose even if the ride streamed out before its empty seat arrived.
         if let Some(ride) = world_p.ride.as_deref_mut() {

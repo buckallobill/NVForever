@@ -27,6 +27,7 @@ const THROW: u8 = 14;
 const WALKER: u8 = 16;
 // Host-only adjunct to ATTACHMENT. Older peers still get the complete world pose.
 const RIG_SEAT: u8 = 17;
+const BIKE_READY: u8 = 18;
 
 /// Host lease only. Pose samples travel with the mod's craft snapshots.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -271,7 +272,18 @@ pub enum Msg {
     /// to the side `out` (the level part of a way one long, world; the rest is upwards).
     Throw { vehicle_id: u32, peer: u8, actor: u32, velocity: [f32; 3], spin: [f32; 3], out: [f32; 2] },
     DoorIntent {vehicle_id:u32,door:u32},
-    DoorPlaced {vehicle_id:u32,world:u32,pos:[f32;3],rot:[f32;4]},
+    /// Sent by the driver after the replicated trip's fade, before the first new pedals.
+    BikeReady {
+        vehicle_id: u32,
+        door: u32,
+        world: u32,
+    },
+    DoorPlaced {
+        vehicle_id: u32,
+        world: u32,
+        pos: [f32; 3],
+        rot: [f32; 4],
+    },
     /// Guest -> Host: `pos` ranks seats. The host checks reach against the guest's recent player state.
     Enter { vehicle_id: u32, pos: [f32; 3] },
     /// Guest -> Host: request to exit `vehicle_id`. A guest who travelled retries until the seat clears.
@@ -366,7 +378,16 @@ impl Msg {
                     for n in v { w.f32(n); }
                 }
             }
-            Msg::DoorIntent{vehicle_id,door}=>{w.u8(5).u32(vehicle_id).u32(door);}
+            Msg::DoorIntent { vehicle_id, door } => {
+                w.u8(5).u32(vehicle_id).u32(door);
+            }
+            Msg::BikeReady {
+                vehicle_id,
+                door,
+                world,
+            } => {
+                w.u8(BIKE_READY).u32(vehicle_id).u32(door).u32(world);
+            }
             Msg::DoorPlaced{vehicle_id,world,pos,rot}=>{
                 w.u8(6).u32(vehicle_id).u32(world);
                 for x in pos.into_iter().chain(rot){w.f32(x);}
@@ -424,6 +445,17 @@ impl Msg {
         let mut r = R(blob);
         let tag = r.u8()?;
         let msg = match tag {
+            BIKE_READY => {
+                let (vehicle_id, door, world) = (r.u32()?, r.u32()?, r.u32()?);
+                if vehicle_id == 0 || door == 0 || world == 0 {
+                    return None;
+                }
+                Msg::BikeReady {
+                    vehicle_id,
+                    door,
+                    world,
+                }
+            }
             PARTS => {
                 let (vehicle_id, stamp_ms) = (r.u32()?, r.u32()?);
                 let steer = i8::from_le_bytes([r.u8()?]);
@@ -658,8 +690,20 @@ mod tests {
     #[test]
     fn round_trip_vehicle_seat_messages() {
         let msgs = [
-            Msg::CancelMotion { peer: 1, vehicle: 7, slot: 9 },
-            Msg::DoorIntent { vehicle_id: 1, door: 2 },
+            Msg::CancelMotion {
+                peer: 1,
+                vehicle: 7,
+                slot: 9,
+            },
+            Msg::DoorIntent {
+                vehicle_id: 1,
+                door: 2,
+            },
+            Msg::BikeReady {
+                vehicle_id: 7,
+                door: 42,
+                world: 1,
+            },
             Msg::DoorPlaced {
                 vehicle_id: 1, world: 3, pos: [0.; 3], rot: [0., 0., 0., 1.],
             },
@@ -720,7 +764,7 @@ mod tests {
             Msg::RiderWeight { vehicle_id: 7, shift: -127 },
         ];
         // Both VehiclePose payloads use tag 4, with and without contact.
-        let expected = [9, 5, 6, 11, 8, THROW, 7, 1, 2, 3, 4, 4, 12, 13];
+        let expected = [9, 5, 18, 6, 11, 8, THROW, 7, 1, 2, 3, 4, 4, 12, 13];
         assert_eq!(RIG_COLLISION, 10);
         assert_eq!(msgs.len(), expected.len());
         for (m, tag) in msgs.into_iter().zip(expected) {

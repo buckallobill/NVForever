@@ -334,7 +334,10 @@ impl GuestCall<'_> {
             }
             Self::EventV02(super::v02::EventCallback::VehicleHit(hit)) => {
                 if let Some(f) = tier.on_vehicle_hit {
-                    f.call_async(&mut tier.store, (hit,)).await?;
+                    tier.store.data_mut().fire_source = Some((Some(hit.vehicle), hit.shooter));
+                    let result = f.call_async(&mut tier.store, (hit,)).await;
+                    tier.store.data_mut().fire_source = None;
+                    result?;
                 }
             }
             Self::EventV02(super::v02::EventCallback::VehicleActorHit(hit)) => {
@@ -344,7 +347,10 @@ impl GuestCall<'_> {
             }
             Self::EventV02(super::v02::EventCallback::Explosion(blast)) => {
                 if let Some(f) = tier.on_explosion {
-                    f.call_async(&mut tier.store, (blast,)).await?;
+                    tier.store.data_mut().fire_source = Some((None, blast.shooter));
+                    let result = f.call_async(&mut tier.store, (blast,)).await;
+                    tier.store.data_mut().fire_source = None;
+                    result?;
                 }
             }
             Self::EventV02(super::v02::EventCallback::Standard(event)) => {

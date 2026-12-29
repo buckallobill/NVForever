@@ -3418,14 +3418,28 @@ fn take_events(
                 if let Some((net, form, normal)) = h.more.vehicle {
                     let Some(p) = coop.peers.get(&id).filter(|p| !p.lost) else { continue };
                     let Some(&(at, sample)) = p.samples.back() else { continue };
-                    if sample.loading() || sample.has(flag::DOWN) || !(0.0..=0.5).contains(&(now - at)) { continue; }
                     let drawn = combat.as_deref().and_then(|c| c.phase4b.as_ref())
                         .and_then(|b| b.vehicle_ref_for_host_token(net));
                     if loc.as_deref().map(place_of) != Some(sample.place) || drawn.is_none() {
-                        let Place::Exterior(world) = sample.place else { continue };
-                        let (Some(b), Some(q), Some(c), Some(sim), Some(by), Some(point)) =
-                            (bridge.as_deref(), car_hooks.as_deref_mut(), combat.as_deref(), sim.as_deref(), p.actor, h.more.hit_pos)
-                            else { continue };
+                        if sample.loading()
+                            || sample.has(flag::DOWN)
+                            || !(0.0..=0.5).contains(&(now - at))
+                        {
+                            continue;
+                        }
+                        let Place::Exterior(world) = sample.place else {
+                            continue;
+                        };
+                        let (Some(b), Some(q), Some(c), Some(sim), Some(by), Some(point)) = (
+                            bridge.as_deref(),
+                            car_hooks.as_deref_mut(),
+                            combat.as_deref(),
+                            sim.as_deref(),
+                            p.actor,
+                            h.more.hit_pos,
+                        ) else {
+                            continue;
+                        };
                         if let Some(pos) = b.road_target(net, world, point) {
                             let target = checks::Thing { kind: checks::ThingKind::Other, space: world, pos,
                                 locked: false, key_only: false, player_drop: false, loose: true };

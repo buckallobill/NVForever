@@ -992,7 +992,12 @@ pub trait Phase2dHost: Send + Sync {
     fn pivot_angle(&self, _owner: &OwnerScope, _token: HandleToken, _node: &str) -> Result<f32, String> {
         Err("pivot unavailable".into())
     }
-    fn is_guest(&self) -> bool { false }
+    fn is_guest(&self) -> bool {
+        false
+    }
+    fn is_hosting(&self) -> bool {
+        false
+    }
     /// Whether `op` can follow `staged`, the calls on `target` in the open transaction, which
     /// also makes the object if `spawning`. For a new mark, its id.
     fn check_surface(

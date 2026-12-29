@@ -46,6 +46,18 @@ pub(super) fn cookie(st: &Phase2dState, t: HandleToken) -> Option<u64> {
 pub(super) fn is_bike(ride: u64) -> bool { ride >> 32 == BIKE >> 32 }
 
 impl State {
+    pub(super) fn clear_bike_samples(&mut self) {
+        self.bikes.clear();
+        self.host_feet = None;
+    }
+
+    pub(super) fn forget_bike(&mut self, token: HandleToken) {
+        self.bikes.retain(|_, d| d.ride.token != token);
+        if self.bikes.is_empty() {
+            self.host_feet = None;
+        }
+    }
+
     pub(super) fn sample_bikes(&mut self, bikes: &Bikes, ride: Option<&RideToggle>) {
         self.bikes.clear();
         let Some(ride) = ride else { return };
@@ -143,6 +155,10 @@ impl Phase2dState {
             _ => return None,
         };
         let Some(t) = token else {
+            // A cached foot position cannot speak for a host now aboard a moving space.
+            if self.walking.is_some() {
+                return None;
+            }
             let host = self.doors.host_feet?;
             return m.reaches(host).then_some((Company::Walking, None, host));
         };
@@ -245,6 +261,7 @@ pub(super) type Pose = ([f32; 3], [f32; 4]);
 
 pub(super) struct Landing {
     pub(super) bike: Pose,
+    pub(super) driver: [f32; 3],
     pub(super) other: Option<Pose>,
     pub(super) host: [f32; 3],
 }
@@ -308,7 +325,13 @@ pub(super) fn landing(phys: &mut PhysState, trip: &Trip, project: Option<&Projec
             single_spot(phys, &foot, project, Some((pos, margin + 27.)))?.0
         }
     };
-    Some(Landing { bike: (pos, rot), other, host })
+    let driver = m.riders.get(&group.key.seats.actor)?.world(pos, rot);
+    Some(Landing {
+        bike: (pos, rot),
+        driver,
+        other,
+        host,
+    })
 }
 
 impl Phase2dBridge {
@@ -320,8 +343,15 @@ impl Phase2dBridge {
         let seats = group.key.seats;
         if !rides.gate_current(seats, m.token) { return false }
         let mut st = self.lock();
-        if !st.reserved(m.token, seats) || !st.doors.frozen(m.token)
-            || cookie(&st, m.token).is_none() || st.vehicles.contains_key(&m.token)
+        let Some((peer, _)) = st.doors.gate_peer else {
+            return false;
+        };
+        let Some(ride) = cookie(&st, m.token) else {
+            return false;
+        };
+        if !st.reserved(m.token, seats)
+            || !st.doors.frozen(m.token)
+            || st.vehicles.contains_key(&m.token)
             || st.bindings.get(&m.token).is_none_or(|b| b.owner != m.owner
                 || Some(&b.object.persist_id) != m.persist_id.as_ref()) { return false }
         let world = trip.event.to_worldspace;
@@ -343,14 +373,28 @@ impl Phase2dBridge {
             });
         }
         let (pos, rot) = spot.bike;
-        rides.put_driver(seats.root, pos, rot);
+        rides.put_driver(
+            seats.root,
+            pos,
+            rot,
+            (peer, ride as u32),
+            trip.event.door,
+            world,
+        );
         st.relocate(phys, m, world, pos, rot)
     }
 
-    pub(super) fn place_company(&self, trip: &Trip, landing: &Landing, sim: &mut SimState,
-        phys: &mut PhysState, script: Option<&mut crate::script::ScriptState>)
-    {
-        let (Some(mut second), Some((pos, rot))) = (trip.alongside(), landing.other) else { return };
+    pub(super) fn place_company(
+        &self,
+        trip: &Trip,
+        landing: &Landing,
+        sim: &mut SimState,
+        phys: &mut PhysState,
+        script: Option<&mut crate::script::ScriptState>,
+    ) -> bool {
+        let (Some(mut second), Some((pos, rot))) = (trip.alongside(), landing.other) else {
+            return true;
+        };
         second.event.phase = "placed";
         second.event.pos = pos;
         second.event.rot = rot;
@@ -369,7 +413,17 @@ impl Phase2dBridge {
         }
         self.notify_placed(script, sim, &second, false);
         let mut st = self.lock();
-        st.doors.replicate(&second.mount, second.event.door, second.event.to_worldspace, pos, rot);
+        if !st.doors.frozen(second.mount.token) {
+            return false;
+        }
+        st.doors.replicate(
+            &second.mount,
+            second.event.door,
+            second.event.to_worldspace,
+            pos,
+            rot,
+        );
+        true
     }
 }
 

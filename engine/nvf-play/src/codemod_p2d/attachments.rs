@@ -129,6 +129,11 @@ pub(super) struct Seats {
 }
 
 impl Seats {
+    #[cfg(test)]
+    pub(super) fn landing_for_test(&self, token: HandleToken) -> Option<[f32; 3]> {
+        self.live.get(&token)?.landing
+    }
+
     pub(super) fn active(&self) -> bool { !self.live.is_empty() }
     pub(super) fn smoothing(&self) -> bool { self.camera.is_some() }
 

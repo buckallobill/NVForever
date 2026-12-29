@@ -1757,6 +1757,99 @@ fn away_walk_back_to_parked_car_wakes_before_boarding() {
 }
 
 #[test]
+fn hosting_end_discards_fire_damage_and_flashes_before_solo_or_rehost() {
+    let (mut w, b, own, t, _) = away_fixture();
+    away_travel(
+        &mut w,
+        crate::Location {
+            world: 0,
+            interior: Some(9),
+        },
+    );
+    w.run_system_once(pre_physics_vehicles).unwrap();
+    assert!(b.vehicle_area(&own, t, "BeginVehicleFire", 31).is_some());
+    assert!(b.vehicle_area(&own, t, "DetonateVehicle", 55).is_some());
+    assert!(b.vehicle_area(&own, t, "BeginVehicleFire", 32).is_some());
+    w.resource_mut::<crate::coop_tables::Tables>().on = false;
+    w.run_system_once(pre_physics_vehicles).unwrap();
+    for action in [
+        "GetVehicleArea",
+        "BeginVehicleFire",
+        "EndVehicleFire",
+        "DetonateVehicle",
+    ] {
+        assert!(b.vehicle_area(&own, t, action, 55).is_none());
+    }
+    assert!(b.lock().traffic.fires.is_empty());
+    w.resource_mut::<crate::coop_tables::Tables>().on = true;
+    w.run_system_once(pre_physics_vehicles).unwrap();
+    assert!(b.take_detonations().is_empty());
+    assert!(b.take_road_flashes().is_empty());
+    b.end_road_session();
+    assert!(b.vehicle_area(&own, t, "BeginVehicleFire", 0).is_none());
+}
+
+#[test]
+fn away_anonymous_car_with_a_custom_prompt_wakes_in_its_own_world() {
+    let (mut w, b, _, t, _) = away_fixture();
+    let at = {
+        let mut st = b.lock();
+        let v = st.vehicles.get_mut(&t).unwrap();
+        v.use_prompt = VehicleUsePrompt::None;
+        v.object = None;
+        v.origin = Some(0);
+        v.last_state.pos
+    };
+    away_travel(
+        &mut w,
+        crate::Location {
+            world: 3,
+            interior: None,
+        },
+    );
+    b.release_guest_rider(1, [42, 43]);
+    w.run_system_once(pre_physics_vehicles).unwrap();
+    assert!(!b.car_ready_to_board(t));
+    b.road_actors([], vec![(0, at)], 0.1);
+    w.run_system_once(pre_physics_vehicles).unwrap();
+    assert!(b.car_ready_to_board(t));
+    assert!(b.lock().vehicles[&t].controls.handbrake);
+}
+
+#[test]
+fn approach_brakes_a_parked_car_in_the_main_solver() {
+    use crate::phys::PhysState;
+    let (mut w, b, _, t, _) = away_fixture();
+    b.release_guest_rider(1, [42, 43]);
+    w.resource_mut::<PhysState>().cells.clear();
+    w.run_system_once(pre_physics_vehicles).unwrap();
+    let at = {
+        let mut st = b.lock();
+        let v = st.vehicles.get_mut(&t).unwrap();
+        assert!(v.parked);
+        v.ai_drive = Some(AiDriveSpec {
+            waypoints: vec![[800., 0., 50.]],
+            max_speed: 10.,
+            loop_route: false,
+            arrival_radius: 5.,
+            cruise_altitude: None,
+        });
+        v.remote_controls = Some(VehicleControls {
+            throttle: 1.,
+            ..default()
+        });
+        v.last_state.pos
+    };
+    away_road(&mut w.resource_mut::<PhysState>());
+    b.road_actors([], vec![(0, at)], 0.1);
+    w.run_system_once(pre_physics_vehicles).unwrap();
+    let st = b.lock();
+    let v = &st.vehicles[&t];
+    assert!(!v.parked && v.controls.handbrake && v.controls.brake == 1.);
+    assert!(v.remote_controls.is_none() && v.ai_drive.is_none());
+}
+
+#[test]
 fn away_one_actor_volume_one_fire_and_one_saved_car() {
     use crate::phys::PhysState;
     let (mut w, b, own, t, _) = away_fixture();
@@ -1779,6 +1872,25 @@ fn away_one_actor_volume_one_fire_and_one_saved_car() {
     assert_eq!(b.road_target(t.get(), world + 1, center), None);
     assert_eq!(b.road_target(t.get(), world, [f32::NAN; 3]), None);
     assert_eq!(b.road_target(t.get(), world, [100_000.; 3]), None);
+    let roof = [0., 0., 800.];
+    let point = transform_point(
+        center,
+        b.lock().vehicles[&t].solved_pose().unwrap().rot,
+        roof,
+    );
+    assert_eq!(b.road_target(t.get(), world, point), None);
+    b.lock().apply_command(
+        own.clone(),
+        Phase2dCommand::SetShotBoxes {
+            vehicle_key: sample_spec(true).vehicle_key,
+            boxes: vec![fnv_codemod::phase2d::ShotBox {
+                center: roof,
+                half_extents: [25.; 3],
+            }],
+        },
+    );
+    assert_eq!(b.road_target(t.get(), world, point), Some(center));
+    assert!(b.vehicle_area(&own, t, "BeginVehicleFire", 77).is_some());
     assert!(b.vehicle_area(&own, t, "BeginVehicleFire", 0).is_some());
     b.release_guest_rider(1, [42, 43]);
     w.run_system_once(pre_physics_vehicles).unwrap();
@@ -1787,6 +1899,8 @@ fn away_one_actor_volume_one_fire_and_one_saved_car() {
     assert!(b.vehicle_area(&own, t, "DetonateVehicle", 0x25c20).is_none());
     let blasts = b.take_detonations();
     assert_eq!(blasts.len(), 1);
+    assert_eq!(blasts[0].attacker, Some(77));
+    assert_eq!(blasts[0].owner, id);
     assert_eq!(blasts[0].victims.keys().copied().collect::<Vec<_>>(), [33]);
     b.road_actors([], Vec::new(), 0.1);
     w.run_system_once(pre_physics_vehicles).unwrap();

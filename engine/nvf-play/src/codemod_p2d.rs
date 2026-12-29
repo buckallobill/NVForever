@@ -3124,7 +3124,12 @@ impl Phase2dHost for Phase2dBridge {
             .map(|v| v.steering(st.coop_guest_mode)).ok_or_else(|| "vehicle unavailable".into())
     }
 
-    fn is_guest(&self) -> bool { self.lock().coop_guest_mode }
+    fn is_guest(&self) -> bool {
+        self.lock().coop_guest_mode
+    }
+    fn is_hosting(&self) -> bool {
+        self.lock().hosting
+    }
 
     fn check_surface(
         &self, owner: &OwnerScope, target: &fnv_codemod::surface::SurfaceTarget, spawning: bool,
@@ -3878,8 +3883,14 @@ pub(crate) fn pre_physics_vehicles(
     };
     st.doors.here=Some(space);
     let hosting = !st.coop_guest_mode && tables.is_some_and(|t| t.on && t.host);
-    let mut split = (st.hosting && !hosting) || !st.traffic.fires.is_empty() || st.doors.has_reservation()
-        || (hosting && st.vehicles.values().any(|v| st.traffic.approached(v)));
+    let mut split = (st.hosting && !hosting)
+        || !st.traffic.fires.is_empty()
+        || st.doors.has_reservation()
+        || (hosting
+            && st
+                .vehicles
+                .values()
+                .any(|v| st.traffic.approached(v, st.home_space(v).unwrap_or(space))));
     let mut occupied_here = false;
     let tokens: Vec<_> = st.vehicles.iter().map(|(&t, v)| {
         if hosting {

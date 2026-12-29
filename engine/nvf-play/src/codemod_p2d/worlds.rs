@@ -157,17 +157,25 @@ impl Phase2dState {
             let occupied = v.seats.iter().any(Option::is_some);
             let braking = !occupied && v.body.is_some_and(|id| id != main.instance)
                 && Vec3::from_array(v.last_state.linear_vel).length_squared() > 1.;
-            let approaching = !occupied && self.traffic.approached(v);
-            if !occupied && !braking && !approaching && !self.traffic.fires.contains(&t) { continue; }
             let home = self.doors.worlds.get(&t).copied().map(SavedObjectSpace::Exterior)
                 .or_else(|| v.object.as_ref().and_then(|o| o.space))
                 .or_else(|| v.origin.map(SavedObjectSpace::Exterior)).unwrap_or(here);
+            let approaching = !occupied && self.traffic.approached(v, home);
+            if !occupied && !braking && !approaching && !self.traffic.fires.contains_key(&t) { continue; }
             let SavedObjectSpace::Exterior(world) = home else { continue };
             if v.seats.contains(&Some(PLAYER_REF)) && (self.doors.frozen(t)
                 || v.seats.iter().flatten().all(|a| *a == PLAYER_REF)) {
                 continue;
             }
             let Some(id) = main.pin_car(stage.as_deref_mut(), d, world, v.last_state.pos) else { continue };
+            // Main-world streaming can wake the body as soon as its own
+            // cell loads. Stop a parked car before even that first step.
+            if braking || (approaching && (id != main.instance || v.parked || v.body != Some(id))) {
+                v.controls = VehicleControls { brake: 1., handbrake: true, ..default() };
+                v.remote_controls = None;
+                v.ai_drive = None;
+                v.ai_drive_dirty = true;
+            }
             if approaching && !braking {
                 if id == main.instance { main.car_arrivals.push(v.last_state.pos); }
                 if !main.owner_mut(stage.as_deref_mut(), id).is_some_and(|p| p.ready_around(v.last_state.pos)) {
@@ -176,12 +184,6 @@ impl Phase2dState {
             }
             if id != main.instance {
                 v.away = Some(id);
-                if braking || approaching {
-                    v.controls = VehicleControls { brake: 1., handbrake: true, ..default() };
-                    v.remote_controls = None;
-                    v.ai_drive = None;
-                    v.ai_drive_dirty = true;
-                }
             }
         }
         if main.other_worlds(stage.as_deref_mut()).next().is_none() { return; }
