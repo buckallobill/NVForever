@@ -639,6 +639,77 @@ fn activation_prompt_shown_tracks_promoted_door_and_interaction_disabled_targets
     assert_eq!(query(&mut app, "SetFunctionValue (GetIsActivationPromptShown)"), XVal::Num(1.0));
 }
 
+#[test]
+fn a_mod_sees_its_own_prompt_outside_menus_and_game_scripts_do_not() {
+    use fnv_codemod::modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind};
+    use fnv_codemod::phase3b::{Interaction, Phase3bHost};
+
+    let mut app = scene(&[]);
+    app.insert_resource(ScriptState::over_no_plugins());
+    app.insert_resource(State::new(PlayState::Playing));
+    app.insert_resource(crate::Location {
+        world: 0,
+        interior: None,
+    });
+    let bridge = crate::codemod_p3b::Phase3bBridge::new();
+    let owner = OwnerScope::new(
+        SessionEpoch(1),
+        "demo",
+        InstanceGeneration(1),
+        TierKind::Gameplay,
+    );
+    let id = bridge
+        .register_interactable(
+            &owner,
+            Interaction {
+                key: "switch".into(),
+                label: "Switch".into(),
+                action: "Press".into(),
+                world: 0,
+                interior: None,
+                rig: None,
+                position: [60.0, 0.0, 100.0],
+                radius: 10.0,
+            },
+        )
+        .unwrap();
+    app.insert_resource(bridge);
+    let ask = |app: &mut App, menu| {
+        let ctx = fnv_game::functions::Ctx {
+            unit: "mod".into(),
+            opcode: 0,
+            on: None,
+            self_ref: None,
+            action_ref: None,
+            quest: None,
+            inst: None,
+            in_condition: false,
+        };
+        let mut script = app.world_mut().resource_mut::<ScriptState>();
+        let game = &mut script.rt.as_mut().unwrap().game;
+        game.menu = menu;
+        game.invoke_gameplay_extender("GetIsActivationPromptShown", &ctx, &[])
+            .unwrap()
+            .unwrap()
+    };
+    app.update();
+    assert_eq!(target(&app).map(|t| t.0), Some(id));
+    assert_eq!(ask(&mut app, None), XVal::Num(1.0));
+    let native = "SetFunctionValue (GetIsActivationPromptShown)";
+    assert_eq!(query(&mut app, native), XVal::Num(0.0));
+    let menu = Some(fnv_game::game::menus::INVENTORY);
+    assert_eq!(ask(&mut app, menu), XVal::Num(0.0));
+    assert_eq!(ask(&mut app, None), XVal::Num(1.0));
+    set_ray_target(&mut app, None, Some(CHEST_REF));
+    app.update();
+    assert_eq!(ask(&mut app, None), XVal::Num(1.0));
+    assert_eq!(query(&mut app, native), XVal::Num(1.0));
+    set_ray_target(&mut app, Some(CHEST_REF), None);
+    app.world_mut().resource_mut::<Player>().heading += std::f32::consts::PI;
+    app.update();
+    assert_eq!(ask(&mut app, None), XVal::Num(0.0));
+}
+
 /// Dynamic Interaction Prompts asks GetIsActivationPromptShown inside its OnCrosshairOn
 /// handler (`DIP_HandlerUDF.gek`) and shows its own prompt only when it answers 1. The
 /// answer is the new target's, never the last frame's: a look from nothing to a chest

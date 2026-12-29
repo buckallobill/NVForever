@@ -122,6 +122,10 @@ declare config: {
 declare script: {
     register_function: (name: string, params: { ScriptParam }, returns: ParamKind) -> number,
     -- API 0.2 and newer. Calling gameplay functions requires game.write.
+    -- Local player: GetDebugModeState (mode 0), IsAiming, GetIsActivationPromptShown,
+    -- GetControl (control, optional device), GetKeyName (code), IsControlPressed (0..27).
+    -- Actor: GetIsRagdolled, StopIdle. Host only: IsToldToWait, GetCoopLeader.
+    -- Weapon: GetAttackDamage and GetWeaponNumProjectiles take { { form = weapon } }.
     call: (name: string, on_ref: FormId?, args: { ScriptValue }?) -> ScriptValue,
 }
 

@@ -66,6 +66,9 @@ pub struct ScriptInput {
     /// Selected-device control snapshot for event edges (control-input-events.md).
     /// None lets headless runtimes derive it from held keys and their bindings.
     pub event_controls: Option<u32>,
+    /// Selected-device holds during gameplay, before scripts inject taps or holds.
+    /// Headless callers can still derive them from the event snapshot.
+    pub played_controls: Option<u32>,
     /// The controls the controller holds this frame, a bit each, while it is the selected
     /// device and no menu has the button for its own (IsControlPressed reads them;
     /// ext-input.md §2, #9280). The key and button functions do not.
@@ -147,6 +150,31 @@ impl ScriptInput {
                 let (k, m) = self.binding(i64::from(c));
                 k == Some(code) || m == Some(code)
             })
+    }
+
+    /// Code mods see physical gameplay input even when they consume the action.
+    pub fn control_played(&self, control: usize) -> bool {
+        if control >= CONTROLS || self.disabled_controls.contains(&(control as u8)) {
+            return false;
+        }
+        let mask = self
+            .played_controls
+            .unwrap_or_else(|| self.controls_for_events());
+        let bit = 1 << control;
+        if mask & bit == 0 {
+            return false;
+        }
+        if self.pad_controls & bit != 0 {
+            return self.pad_closed & bit == 0;
+        }
+        if self.disabled_keys.is_empty() && self.disabled_controls.is_empty() {
+            return true;
+        }
+        let (key, mouse) = self.binding(control as i64);
+        [key, mouse]
+            .into_iter()
+            .flatten()
+            .any(|code| self.held.contains(&code) && !self.key_disabled(code))
     }
 
     /// Whether a game control uses the key or button.

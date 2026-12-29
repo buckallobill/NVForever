@@ -434,6 +434,11 @@ pub(crate) fn find_target(
             }
         }
     }
+    // Game scripts keep the native pick. A code mod also sees its own prompt.
+    if let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) {
+        rt.game.senses.any_prompt_shown =
+            (p2c.is_some() || p3b.is_some()).then(|| new.as_ref().is_some_and(Targeted::prompted));
+    }
     // Logged when what this pick finds changes (the reference, its action, owned, empty,
     // seen through), not whenever the target differs: co-op's social targeting
     // (`crate::coop_social`) takes back a target this pick finds again every frame.

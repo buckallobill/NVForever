@@ -553,11 +553,19 @@ the code]:
 | Family | Functions |
 | --- | --- |
 | Pip-Boy | `TogglePipBoy` |
+| Player and HUD | `GetDebugModeState`, `IsAiming`, `GetIsActivationPromptShown` |
+| Controls | `GetControl`, `GetKeyName`, `IsControlPressed` |
+| Actors and idles | `GetIsRagdolled`, `StopIdle` |
+| Weapon records | `GetAttackDamage`, `GetWeaponNumProjectiles` |
 | Actor queries | `GetPlayerGrabbedRef`, `GetPackageTarget`, `RemoveMerchantContainer` |
 | Faction reactions | `GetFactionReaction`, `ModFactionReaction` |
 | References | `GetFirstRef`, `GetFirstRefInCell`, `GetNextRef`, `GetNumRefs`, `GetNumRefsInCell`, `GetRefs`, `GetRefsInCell`, `GetParentWorldspace`, `IsPersistent`, `GetOwner` |
 | Leveled lists | `AddNPCToLeveledList`, `AddCreatureToLeveledList`, `GetNumLevItems`, `GetNthLevItem`, `GetNthLevItemCount`, `GetNthLevItemLevel`, `GetLevItemIndexByLevel`, `GetLevItemIndexByForm`, `LeveledListHasFormDeep`, `GetChanceNone`, `SetChanceNone`, `SetChanceNoneGlobal`, `GetLeveledListFlags`, `SetLeveledListFlags`, `LeveledListAddForm`, `LeveledListRemoveForm`, `RemoveFormFromLeveledList`, `LeveledListReplaceForm`, `LeveledListClear`, `RemoveNthLevItem`, `SetNthLevItem`, `SetNthLevItemCount`, `SetNthLevItemLevel` |
 <!-- script-call-extenders: end -->
+
+Two host-only companion queries use the same gate [design]. `IsToldToWait`
+and `GetCoopLeader` are NVForever names outside the extender catalogue.
+See the [examples and argument rules](../codemods/api-0.3.md#gameplay-functions-through-scriptcall).
 
 The gate is `Game::invoke_gameplay_extender`: the unrestricted dispatcher also has disk
 and script-loading commands. Which more to let through is an open question (#10036).

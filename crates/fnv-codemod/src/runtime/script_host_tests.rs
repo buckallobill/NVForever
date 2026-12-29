@@ -980,6 +980,77 @@ end
 }
 
 #[test]
+fn luau_get_debug_mode_state_reads_only_local_god_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = r#"id = "god-read"
+name = "God mode read"
+version = "0.1.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.lua"]
+authors = ["Test"]
+license = "MIT"
+description = "GetDebugModeState through script.call"
+permissions = ["script.functions", "game.write", "save"]
+function-prefix = "GodRead_"
+"#;
+    let pkg = package(
+        dir.path(),
+        manifest,
+        r#"
+function on_init()
+    local ok, err = pcall(script.call, "GetDebugModeState", 0x14, {0})
+    assert(not ok and string.find(tostring(err), "no game attached", 1, true))
+end
+
+function on_config_changed(key)
+    local expected = tonumber(key)
+    assert(script.call("GetDebugModeState", 0x14, {0}) == expected)
+    assert(script.call("getdebugmodestate", nil, {0}) == expected)
+    for _, args in ipairs({{}, {1}, {4}, {99}, {-1}, {0.5}, {"0"}, {{form=0}}, {0, 0}}) do
+        assert(not pcall(script.call, "GetDebugModeState", nil, args))
+    end
+    assert(not pcall(script.call, "GetDebugModeState", 0xA01, {0}))
+    assert(not pcall(script.call, "ToggleGodMode"))
+    for _, name in ipairs({"TapControl", "HoldControl", "ReleaseControl", "DisableControl", "EnableControl", "SetControl"}) do
+        assert(not pcall(script.call, name, nil, {9}))
+    end
+    storage.set(key, "ok")
+end
+"#,
+    );
+    let world = WorldFixture::new();
+    for guest in [false, true] {
+        let mut h = host();
+        h.load_package(&pkg, dir.path()).unwrap();
+        let mut game = world.game();
+        game.coop_guest = guest;
+        for enabled in [false, true] {
+            let key = if enabled { "1" } else { "0" };
+            game.toggles.god_mode = enabled;
+            h.config_changed_in_game("god-read", key, &mut game)
+                .unwrap();
+            // Luau callback errors are logged. Require the final line to have run.
+            assert_eq!(h.snapshot()["god-read"].storage[key], b"ok");
+            assert_eq!(game.toggles.god_mode, enabled);
+            assert!(game.toggles.asked.is_empty());
+        }
+    }
+
+    let denied = package(
+        dir.path(),
+        &manifest.replace("\"game.write\", ", ""),
+        r#"function on_init()
+    local ok, err = pcall(script.call, "GetDebugModeState", 0x14, {0})
+    assert(not ok and string.find(tostring(err), "game.write", 1, true))
+end"#,
+    );
+    host()
+        .load_package_in_game(&denied, dir.path(), None, &mut world.game())
+        .unwrap();
+}
+
+#[test]
 fn luau_v04_inherits_v02_content_api() {
     // #8471: `api = "0.4"` is newer than 0.2, so the 0.2 `content` API (installed
     // on "0.2 or newer") must be present and usable. Before the fix the gate was

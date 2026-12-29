@@ -283,6 +283,38 @@ the same frame to keep the quest open. When all objectives have ended, the
 quest fails if all failed and completes otherwise. Loading a save does not
 repeat notices. The game's quest message setting applies.
 
+## Gameplay functions through `script.call`
+
+These calls use `game.write` even for reads. Pass `nil` or the player
+reference (`0x14`) for local queries. A co-op guest reads their own player.
+Use `pcall` on older hosts, before a game is attached or when a call might
+be refused. Flags return the number 1 or 0, both truthy in Luau.
+
+| Example | Result |
+| --- | --- |
+| `script.call("GetDebugModeState", nil, {0})` | Local god mode. Only mode 0 is accepted. |
+| `script.call("GetIsRagdolled", actor, {})` | 1 during a knockdown or knockout, through the end of get-up, and for a dead actor. |
+| `script.call("IsToldToWait", actor, {})` | On the host, 1 if the actor has been told to stay behind. Guests get an error. |
+| `script.call("GetCoopLeader", actor, {})` | On the host, the numeric reference of the guest leading this companion. Returns 0 for no current guest leader, including after disconnect. Guests get an error. |
+| `script.call("GetControl", nil, {5, 0})` | Activate's key code. Use 1 for the mouse button, or omit the second argument for the key. An unbound input returns −1. |
+| `script.call("GetKeyName", nil, {code})` | The game's label for a key or mouse code. Skip this call when the binding is −1. |
+| `script.call("IsControlPressed", nil, {9})` | 1 while Run is held on the selected device. Returns 0 in menus, while typing, without focus or when disabled. A mod consuming a control can still read it. |
+| `script.call("GetAttackDamage", nil, {{form = weapon}})` | Base damage for the whole shot, shared across pellets, before skill, condition, ammo or perks. |
+| `script.call("GetWeaponNumProjectiles", nil, {{form = weapon}})` | Base projectile count. Ammo and weapon mods can change the number fired. |
+| `script.call("GetIsActivationPromptShown", nil, {})` | 1 while the resolved target shows a prompt outside menus. Includes the calling mod's interactables and portals. Game scripts still see only native prompts. |
+| `script.call("IsAiming", nil, {})` | 1 while aiming with a gun out, whether the player holds or toggles aim. |
+| `script.call("StopIdle", actor, {})` | Cancels the actor's queued special idle and asks the engine to stop the current one next frame. AI can start another immediately. On a guest this affects only the local copy. |
+
+Control numbers run from 0 to 27. Movement uses 0–3, attack 4, activate 5,
+aim 6, ready item 7, crouch 8, run 9 and jump 12. Check the binding before
+showing a hint, for example when Activate has only a mouse button.
+
+```luau
+local code = script.call("GetControl", nil, {5})
+if code == -1 then code = script.call("GetControl", nil, {5, 1}) end
+local label = if code == -1 then nil else script.call("GetKeyName", nil, {code})
+```
+
 ## Live session & input ergonomics
 
 - **In-game live enable/disable (`sync_live_session`):** toggling a code mod on
