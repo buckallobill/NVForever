@@ -264,6 +264,21 @@ are Wasm-only.
 - Subscribe to `events-v04::dialogue-choice` and `dialogue-closed`. Modal input
   leases always release cleanly on close, `Esc`, interrupt, or mod unload.
 
+#### Lip files for voiced lines (`dialogue-audio`, `dialogue.write`)
+
+[design] With `dialogue.write`, a decoded package `.ogg` or `.wav` used by
+`say_line` or a dialogue reply can have a matching `.lip` beside it. For example,
+package `assets/guide.lip` alongside the sound used here.
+
+```luau
+dialogue_audio.say_line(actor, "Meet me outside.", "assets/guide.ogg", 1.5)
+```
+
+The face uses the 16 phoneme weights at the line's elapsed time and rests outside
+the file's frames. Missing, unreadable, empty or malformed files leave the usual
+jaw motion in place. The file limit is 2 MiB and the declared unpacked size limit
+is 4 MiB.
+
 ### 11. Apparel stats (`forms-v04`, `game.read`)
 - `apparel(form)` answers for an ARMO form: `damage-threshold`,
   `damage-resistance` (percent), `slots`, `full-condition` (item health in full

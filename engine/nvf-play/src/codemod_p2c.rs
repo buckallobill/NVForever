@@ -106,9 +106,49 @@ pub struct ActiveCodemodVoice {
     pub duration: f32,
     /// Normalized 0.0..=1.0 amplitude envelope sampled at ~30 Hz for jaw lip-sync fallback.
     pub envelope: Vec<f32>,
+    lip: Option<fnv_voice::Lip>,
+}
+
+// [design] Use the same package limits as facial voices in codemod_p2a.
+fn load_voice_lip(
+    bridge: &crate::codemod_p2a::Phase2aBridge,
+    owner: &str,
+    audio: &str,
+) -> Option<fnv_voice::Lip> {
+    let path = fnv_voice::lip::lip_path(audio);
+    let bytes = bridge
+        .read_mod_asset(owner, &path, &[".lip"], 2 << 20)
+        .ok()?;
+    let declared = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?);
+    if declared > 4 << 20 {
+        return None;
+    }
+    let mut lip = fnv_voice::Lip::parse(&bytes).ok()?;
+    if lip.frames.is_empty() {
+        return None;
+    }
+    // Bound guest weights before interpolation. Ignore head and expression channels.
+    for frame in &mut lip.frames {
+        for weight in &mut frame[..fnv_voice::lip::PHONEMES] {
+            *weight = weight.clamp(0.0, 1.0);
+        }
+    }
+    Some(lip)
 }
 
 impl ActiveCodemodVoice {
+    fn phonemes(&self) -> [f32; fnv_voice::lip::PHONEMES] {
+        let mut mouth = [0.0; fnv_voice::lip::PHONEMES];
+        if let Some(lip) = &self.lip {
+            if let Some(frame) = lip.sample(f64::from(self.elapsed)) {
+                mouth.copy_from_slice(&frame[..fnv_voice::lip::PHONEMES]);
+            }
+        } else {
+            mouth[0] = self.jaw_open();
+        }
+        mouth
+    }
+
     pub fn jaw_open(&self) -> f32 {
         if self.duration <= 0.0 || self.elapsed >= self.duration {
             return 0.0;
@@ -895,6 +935,19 @@ impl Phase2cBridge {
     /// Return active PCM amplitude jaw-open amount (`0.0..=1.0`) for `actor`, if speaking a
     /// Code Mod `say-line` / dialogue response (resolving bridge/world ref aliases).
     pub fn jaw_open(&self, actor: u32) -> Option<f32> {
+        self.with_voice(actor, ActiveCodemodVoice::jaw_open)
+    }
+
+    /// Sample just the mouth, falling back to the usual jaw weight without a sidecar.
+    pub fn phonemes(&self, actor: u32) -> Option<[f32; fnv_voice::lip::PHONEMES]> {
+        self.with_voice(actor, ActiveCodemodVoice::phonemes)
+    }
+
+    fn with_voice<T>(
+        &self,
+        actor: u32,
+        sample: impl FnOnce(&ActiveCodemodVoice) -> T,
+    ) -> Option<T> {
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.active_voices
             .get(&actor)
@@ -908,7 +961,7 @@ impl Phase2cBridge {
                     .get(&actor)
                     .and_then(|w| st.active_voices.get(w))
             })
-            .map(ActiveCodemodVoice::jaw_open)
+            .map(sample)
     }
 
     /// Return the most recent active subtitle from `say-line`, if any.
@@ -932,6 +985,18 @@ impl Phase2cBridge {
         duration: f32,
         envelope: Vec<f32>,
     ) {
+        self.push_active_voice_with_lip(owner_mod_id, actor, text, duration, envelope, None);
+    }
+
+    fn push_active_voice_with_lip(
+        &self,
+        owner_mod_id: String,
+        actor: u32,
+        text: String,
+        duration: f32,
+        envelope: Vec<f32>,
+        lip: Option<fnv_voice::Lip>,
+    ) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let live_actor = st.bridge_to_world.get(&actor).copied().unwrap_or(actor);
         if !st.active_voices.contains_key(&live_actor) && st.active_voices.len() >= MAX_ACTIVE_VOICES {
@@ -953,6 +1018,7 @@ impl Phase2cBridge {
                 elapsed: 0.0,
                 duration: duration.max(0.25),
                 envelope,
+                lip,
             },
         );
     }
@@ -2095,6 +2161,7 @@ pub(crate) fn sync_phase2c_world(
 
     // 4. Play any queued `say-line` voice clips + compute PCM amplitude envelope for `lips.rs`.
     for req in voices {
+        let mut lip = None;
         let mut envelope = Vec::new();
         if let (Some(ref asset_path), Some(ref b2a)) = (&req.audio_asset, &bridge2a) {
             if let Ok(bytes) = b2a.read_mod_asset(
@@ -2109,6 +2176,7 @@ pub(crate) fn sync_phase2c_world(
                     crate::sfx::PcmSound::from_encoded(bytes)
                 };
                 if let Ok(pcm) = decoded {
+                    lip = load_voice_lip(b2a, &req.owner_mod_id, asset_path);
                     envelope = pcm.pcm_envelope_30hz();
                     if let Some(ref mut assets) = pcm_assets {
                         let handle = assets.add(pcm);
@@ -2124,7 +2192,14 @@ pub(crate) fn sync_phase2c_world(
                 }
             }
         }
-        bridge.push_active_voice(req.owner_mod_id, req.actor, req.text, req.duration_secs, envelope);
+        bridge.push_active_voice_with_lip(
+            req.owner_mod_id,
+            req.actor,
+            req.text,
+            req.duration_secs,
+            envelope,
+            lip,
+        );
     }
 }
 
@@ -3002,6 +3077,74 @@ mod tests {
         let (rebind, tombstones) = bridge.plan_runtime_forms_restore(&section, &loaded);
         assert!(rebind.is_empty(), "vanilla FormIDs must never be rebound");
         assert!(tombstones.is_empty(), "vanilla FormIDs must never be tombstoned");
+    }
+
+    #[test]
+    fn voiced_lines_use_only_their_own_lip_phonemes_or_the_usual_jaw() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_voice::lip::{CHANNELS, PHONEMES};
+
+        let dir = tempfile::tempdir().unwrap();
+        let assets = dir.path().join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        let package = crate::codemod_p2a::Phase2aBridge::default();
+        package.register_package_root("speaker", dir.path().to_path_buf());
+        let bridge = Phase2cBridge::default();
+        let mut world = build_actor_play_world(dir.path(), &bridge);
+        world.insert_resource(package.clone());
+        assert!(bridge.phonemes(SYNC_NPC_REF).is_none());
+
+        // A made-up mono PCM clip at 8000 Hz.
+        let mut wav = b"RIFF\x24\x02\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        wav.extend(8000u32.to_le_bytes());
+        wav.extend(16000u32.to_le_bytes());
+        wav.extend(b"\x02\0\x10\0data\0\x02\0\0");
+        wav.extend([0u8, 64].repeat(256));
+        std::fs::write(assets.join("line.wav"), wav).unwrap();
+        let play = |world: &mut World| {
+            bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::SayLine {
+                owner: test_owner("speaker", 1),
+                actor: SYNC_NPC_REF,
+                text: "Over here.".into(),
+                audio_asset: Some("assets/line.wav".into()),
+                duration_secs: 1.0,
+            })]);
+            world.run_system_once(sync_phase2c_world).unwrap();
+            bridge.phonemes(SYNC_NPC_REF).unwrap()
+        };
+        let plain = play(&mut world);
+        assert!(plain[0] > 0.0 && plain[1..].iter().all(|&w| w == 0.0));
+
+        let path = assets.join("line.lip");
+        let mut frame = [0.0; CHANNELS];
+        frame[2] = 0.75;
+        frame[PHONEMES] = 1.0;
+        let lip = fnv_voice::Lip {
+            version: 1,
+            flag: 1,
+            start_frame: 0,
+            frames: vec![frame; 2],
+        };
+        std::fs::write(&path, lip.to_bytes()).unwrap();
+        assert!(load_voice_lip(&package, "other", "assets/line.wav").is_none());
+        let mut expected = [0.0; PHONEMES];
+        expected[2] = 0.75;
+        assert_eq!(play(&mut world), expected);
+        bridge.tick_voices(0.1);
+        assert_eq!(bridge.phonemes(SYNC_NPC_REF), Some([0.0; PHONEMES]));
+
+        std::fs::write(&path, b"bad").unwrap();
+        assert_eq!(play(&mut world), plain);
+        let mut truncated = lip.to_bytes();
+        truncated.truncate(fnv_voice::lip::HEADER_BYTES);
+        std::fs::write(&path, truncated).unwrap();
+        assert_eq!(play(&mut world), plain);
+        let mut oversized = lip.to_bytes();
+        oversized[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        std::fs::write(path, oversized).unwrap();
+        assert_eq!(play(&mut world), plain);
+        bridge.tick_voices(1.0);
+        assert!(bridge.phonemes(SYNC_NPC_REF).is_none());
     }
 
     #[test]
