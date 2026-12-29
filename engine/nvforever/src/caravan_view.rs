@@ -52,7 +52,8 @@ use nvf_assets::model::ModelCtx;
 use nvf_assets::{nif_material, NifMaterial};
 use nvf_play::caravan::screen::{card_texture, money_zones, table_cards, text_zones, view_width, TableCard, FRAME_W};
 use nvf_play::caravan::{CaravanScreen, CaravanView, Session, Stage};
-use crate::caravan_pot::PotSim;
+use crate::caravan_layers::{lifts, Surface};
+use crate::caravan_pot::{PotSim, Shown};
 use nvf_play::pause::AidTime;
 use std::collections::HashMap;
 use std::f32::consts::PI;
@@ -590,6 +591,53 @@ fn place_money(commands: &mut Commands, models: &mut ModelCtx, b: &mut Built, po
     b.pot = Some(PotDrawn { sim, pieces: drawn, pot, told: false });
 }
 
+/// How each piece of the pot is drawn now (`None` before it falls): where its body is, a
+/// note's bend held over the planks, and each lifted clear of what it lies on
+/// ([`crate::caravan_layers`]).
+fn lay_pot(sim: &mut PotSim, dt: f32) -> Vec<Option<Shown>> {
+    let mut all: Vec<Option<Shown>> = (0..sim.pieces.len()).map(|k| sim.shown(k, dt)).collect();
+    let (mut on, mut rounds) = (Vec::new(), Vec::new());
+    for (k, sh) in all.iter_mut().enumerate() {
+        let Some(sh) = sh else { continue };
+        let kind = sim.pieces[k].piece.kind;
+        sh.at.z += NOTE_UP;
+        if kind.note() {
+            let bend = bend_above_table(sh.at.z, sh.rot, kind.size(), sh.grow, sh.bend);
+            sh.bend = if bend.abs() < 0.05 { 0.0 } else { bend };
+            on.push(k);
+        } else {
+            rounds.push(Surface::round(sh.at, sh.rot, sh.grow, kind.size().x, kind.thick()));
+        }
+    }
+    // The one let go later lies over.
+    on.sort_by(|&a, &b| sim.let_go(a).total_cmp(&sim.let_go(b)));
+    let notes = on.iter().filter_map(|&k| Some(note_surface(all[k].as_ref()?, sim.pieces[k].piece.kind.size()))).collect();
+    let (by, round) = lifts(notes, &rounds);
+    for (k, by) in on.into_iter().zip(by) {
+        if let Some(sh) = &mut all[k] {
+            sh.at.z += by;
+        }
+    }
+    for (k, sh) in all.iter_mut().enumerate() {
+        if let Some(sh) = sh.as_mut().filter(|_| !sim.pieces[k].piece.kind.note()) {
+            sh.at.z += round;
+        }
+    }
+    all
+}
+
+/// A drawn note's surface: as [`note_shape`] bends its mesh.
+fn note_surface(sh: &Shown, size: Vec2) -> Surface {
+    let strips = if sh.bend == 0.0 { 1 } else { NOTE_STRIPS };
+    let profile: Vec<(f32, f32)> = (0..=strips)
+        .map(|i| {
+            let x = i as f32 / strips as f32 - 0.5;
+            (x, sh.bend * (4.0 * x * x - 1.0 / 3.0))
+        })
+        .collect();
+    Surface::note(sh.at, sh.rot, sh.grow, size, &profile)
+}
+
 /// Runs the pot on by `dt` and draws each piece where its body is.
 fn move_money(models: &mut ModelCtx, b: &mut Built, transforms: &mut Query<&mut Transform>, visible: &mut Query<&mut Visibility>, dt: f32) {
     let Some(pot) = b.pot.as_mut() else { return };
@@ -601,8 +649,8 @@ fn move_money(models: &mut ModelCtx, b: &mut Built, transforms: &mut Query<&mut 
         pot.told = true;
         info!("caravan view: the pot of {} settled: {}", pot.pot, pot.sim.report());
     }
-    for k in 0..pot.pieces.len() {
-        let Some(sh) = pot.sim.shown(k, dt) else { continue };
+    for (k, laid) in lay_pot(&mut pot.sim, dt).into_iter().enumerate() {
+        let Some(sh) = laid else { continue };
         let (e, note) = &mut pot.pieces[k];
         if let Ok(mut v) = visible.get_mut(*e) {
             if *v != Visibility::Inherited {
@@ -612,13 +660,11 @@ fn move_money(models: &mut ModelCtx, b: &mut Built, transforms: &mut Query<&mut 
         // Seen from straight above: bigger the higher it falls, so the fall shows.
         let grow = sh.grow;
         if let Ok(mut t) = transforms.get_mut(*e) {
-            *t = Transform::from_translation(sh.at + Vec3::Z * NOTE_UP).with_rotation(sh.rot).with_scale(Vec3::splat(grow));
+            *t = Transform::from_translation(sh.at).with_rotation(sh.rot).with_scale(Vec3::splat(grow));
         }
         if let Some((mesh, drawn)) = note {
-            let size = pot.sim.pieces[k].piece.kind.size();
-            let bend = bend_above_table(sh.at.z + NOTE_UP, sh.rot, size, grow, sh.bend);
-            let bend = if bend.abs() < 0.05 { 0.0 } else { bend };
-            if (bend - *drawn).abs() >= 0.05 || (bend == 0.0 && *drawn != 0.0) {
+            let bend = sh.bend;
+            if bend != *drawn {
                 if let Some(mut m) = models.meshes.get_mut(&*mesh) {
                     let (pos, normals) = note_shape(bend, pot.sim.pieces[k].piece.kind.size().x);
                     m.insert_attribute(Mesh::ATTRIBUTE_POSITION, pos);
@@ -1070,6 +1116,70 @@ mod tests {
                 assert!(p.at.y - reach.y >= NOTE_EDGE - 0.01 && p.at.y + reach.y <= 960.0 - NOTE_EDGE + 0.01, "pot {pot}: {:?} at {} turned {} off the top or bottom", p.kind, p.at, p.turn);
             }
         }
+    }
+
+    /// The height of a drawn note at `at`, from its mesh's own points; `None` beside it.
+    fn drawn_height(sh: &Shown, size: Vec2, at: Vec2) -> Option<f32> {
+        let (pos, _) = note_shape(sh.bend, size.x);
+        let p: Vec<Vec3> = pos[..2 * (NOTE_STRIPS + 1)].iter().map(|p| sh.at + sh.rot * (Vec3::new(p[0] * size.x, p[1] * size.y, p[2]) * sh.grow)).collect();
+        (0..NOTE_STRIPS).flat_map(|i| [[2 * i, 2 * i + 2, 2 * i + 3], [2 * i, 2 * i + 3, 2 * i + 1]]).find_map(|t| {
+            let [a, b, c] = t.map(|i| p[i]);
+            let all = (b - a).truncate().perp_dot((c - a).truncate());
+            let u = (at - a.truncate()).perp_dot((c - a).truncate()) / all;
+            let v = (b - a).truncate().perp_dot(at - a.truncate()) / all;
+            (all.abs() > 1e-3 && u >= 0.0 && v >= 0.0 && u + v <= 1.0).then(|| a.z + u * (b.z - a.z) + v * (c.z - a.z))
+        })
+    }
+
+    #[test]
+    fn no_note_shows_through_another_at_any_time() {
+        let mut bodies_clip = 0;
+        for pot in [100, 108, 164, 400, 1000, 2000, 10_434, 100_000] {
+            for seed in [0, 50] {
+                let mut zones = money_zones(MONEY_WALL);
+                zones.extend(text_zones(MONEY_WALL));
+                let mut sim = PotSim::new(&zones);
+                sim.add(&money(pot), seed);
+                let notes: Vec<usize> = (0..sim.pieces.len()).filter(|&k| sim.pieces[k].piece.kind.note()).collect();
+                for frame in 0..1200 {
+                    let done = sim.settled();
+                    sim.advance(1.0 / 60.0);
+                    let bare: Vec<Option<Shown>> = if frame % 6 == 0 { (0..sim.pieces.len()).map(|k| sim.shown(k, 0.0)).collect() } else { Vec::new() };
+                    let laid = lay_pot(&mut sim, 1.0 / 60.0);
+                    if frame % 6 != 0 && !done {
+                        continue;
+                    }
+                    let mut notes: Vec<usize> = notes.iter().copied().filter(|&k| laid[k].is_some()).collect();
+                    notes.sort_by(|&a, &b| sim.let_go(a).total_cmp(&sim.let_go(b)));
+                    for (n, &top) in notes.iter().enumerate() {
+                        let Some(t) = &laid[top] else { continue };
+                        let size = sim.pieces[top].piece.kind.size();
+                        for &low in &notes[..n] {
+                            let Some(l) = &laid[low] else { continue };
+                            if (t.at - l.at).truncate().length() > size.length() * t.grow.max(l.grow) {
+                                continue;
+                            }
+                            for i in 0..=40 {
+                                for j in 0..=24 {
+                                    let on = |s: &Shown| (s.at + s.rot * (Vec3::new((i as f32 / 40.0 - 0.5) * size.x, (j as f32 / 24.0 - 0.5) * size.y, 0.0) * s.grow)).truncate();
+                                    let at = if i % 2 == 0 { on(t) } else { on(l) };
+                                    let (Some(zt), Some(zl)) = (drawn_height(t, size, at), drawn_height(l, size, at)) else { continue };
+                                    assert!(zt > zl, "pot {pot}, seed {seed}, frame {frame}: note {low} shows through note {top} at {at}: {zl} over {zt}");
+                                    if let (Some(Some(bt)), Some(Some(bl))) = (bare.get(top), bare.get(low)) {
+                                        bodies_clip += usize::from(drawn_height(bt, size, at).zip(drawn_height(bl, size, at)).is_some_and(|(a, b)| a < b));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if done {
+                        break;
+                    }
+                }
+                assert!(sim.settled(), "pot {pot} settles");
+            }
+        }
+        assert!(bodies_clip > 0, "the bodies alone clip: without that this shows nothing");
     }
 
     #[test]

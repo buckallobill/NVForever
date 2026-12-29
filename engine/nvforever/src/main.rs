@@ -257,6 +257,7 @@ mod scope_lens;
 mod scope_view;
 mod poker_view;
 mod slots_view;
+mod caravan_layers;
 mod caravan_pot;
 mod caravan_view;
 mod card_shape;

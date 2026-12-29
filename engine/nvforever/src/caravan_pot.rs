@@ -737,6 +737,11 @@ impl PotSim {
         h
     }
 
+    /// When piece `k` was let go (on the pot's own clock).
+    pub fn let_go(&self, k: usize) -> f32 {
+        self.pieces[k].release_clock
+    }
+
     /// How piece `k` is drawn now; `None` before it falls. Eases a note's bend.
     pub fn shown(&mut self, k: usize, dt: f32) -> Option<Shown> {
         let p = &self.pieces[k];
