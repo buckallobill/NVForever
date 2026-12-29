@@ -147,6 +147,8 @@ pub const TERMINAL_CHOICE_FEATURE: u32 = features::TERMINAL_CHOICE;
 pub const MOUNTED_GATES_FEATURE: u32 = features::MOUNTED_GATES;
 /// A guest can run a reserved gate in its own world.
 pub const SOLO_CAR_GATES_FEATURE: u32 = features::SOLO_CAR_GATES;
+/// Lock changes and digests name the reference that owns the lock.
+pub const OWN_LOCKS_FEATURE: u32 = features::OWN_LOCKS;
 
 pub const MAX_GUESTS: usize = 5;
 pub const SEND_HZ: u32 = 20;

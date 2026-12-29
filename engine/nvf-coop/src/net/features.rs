@@ -27,6 +27,9 @@ pub(super) const MOUNTED_GATES: u32 = 10042;
 pub(super) const SOLO_CAR_GATES: u32 = 10043;
 /// The side a knocked-down player lies on, in `Msg::State`, for the others' picture of the get-up.
 pub(super) const GET_UP_SIDE: u32 = 10040;
+/// Replicate a load door's lock on its owner. Older peers read the effective lock
+/// on each door and treat an absent lock as an unlock.
+pub(super) const OWN_LOCKS: u32 = 10695;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
 const _: () = assert!(LOCAL.len() <= LIMIT);
@@ -71,6 +74,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         SOLO_CAR_GATES => Some("Solo car gates"),
         TRUNK_JOURNAL => Some("Shared Trunk Journal"),
         LOOT_GROUPS => Some("Shared Loot Groups"),
+        OWN_LOCKS => Some("Reference Lock Ownership"),
         _ => None,
     }
 }
@@ -246,6 +250,20 @@ mod tests {
         assert!(a.select(&b).unwrap().has(TRUNK_JOURNAL));
         b.bump_revision(TRUNK_JOURNAL);
         assert!(!a.select(&b).unwrap().has(TRUNK_JOURNAL));
+    }
+
+    #[test]
+    fn own_locks_require_matching_optional_offers() {
+        let current = Offer::default();
+        assert!(current.features.contains(&Feature { id: OWN_LOCKS, revision: 1, required: false }));
+        assert!(current.select(&current).unwrap().has(OWN_LOCKS));
+        let mut other = current.clone();
+        other.bump_revision(OWN_LOCKS);
+        assert!(!current.select(&other).unwrap().has(OWN_LOCKS));
+        assert!(!other.select(&current).unwrap().has(OWN_LOCKS));
+        other.without(OWN_LOCKS);
+        assert!(!current.select(&other).unwrap().has(OWN_LOCKS));
+        assert!(!other.select(&current).unwrap().has(OWN_LOCKS));
     }
 
     #[test]
