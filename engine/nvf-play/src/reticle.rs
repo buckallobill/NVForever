@@ -363,13 +363,15 @@ fn laid_out(p: &Prompt, font: &Font, wg_word: &str) -> Layout {
     let glyph = p.key_text().strip_suffix(')').and_then(crate::pad::Glyph::named).filter(|g| g.is_face()).filter(|_| !p.action.is_empty());
     let key = line(if glyph.is_some() { ")" } else { p.key_text() });
     let name = line(&p.name);
-    // The action's line and the mods' under it; the name follows the last. Past two added
-    // lines the block grows upward, so the name stays in the view [design].
+    // The action's line and the mods' under it; the name follows the last. Added lines grow
+    // the block upward, so the name stays where it is with one action, clear of a compass
+    // at the foot of the view [design].
     let first_added = usize::from(!p.action.is_empty());
     // Make room for the divider below a note, including with all four action rows.
     let extra = usize::from(p.note.is_some() && p.figures.is_some());
-    let top = ACTION_BASE - LINE_PITCH * (p.lines.len().saturating_sub(2) + extra) as f32;
-    let name_base = top + LINE_PITCH * (first_added + p.lines.len()).max(1) as f32;
+    let rows = (first_added + p.lines.len()).max(1);
+    let top = ACTION_BASE - LINE_PITCH * (rows - 1 + extra) as f32;
+    let name_base = top + LINE_PITCH * rows as f32;
     // The second action's key and word, when there is one (a cold campfire).
     // Its key gets a glyph the same way as the first [design, #1452].
     let face = |k: &str| k.strip_suffix(')').and_then(crate::pad::Glyph::named).filter(|g| g.is_face());
@@ -1380,12 +1382,13 @@ mod tests {
         let two = Prompt { lines: vec![("G)".into(), "Actions".into())], ..prompt("Ride", "Shedwin", None) };
         let l = layout(&two, &font());
         let [key, action, key2, word, name] = &l.texts[..] else { panic!("{:?}", l.texts) };
-        // The action line as it was; the added line under it at the same left edge.
-        assert_eq!((key, action), (&one.texts[0], &one.texts[1]));
-        assert_eq!((key2.x, key2.base, word.base), (key.x, ACTION_BASE + LINE_PITCH, ACTION_BASE + LINE_PITCH));
+        // The action line one up; the added line in its place at the same left edge.
+        assert_eq!((key.x, action.x), (one.texts[0].x, one.texts[1].x));
+        assert_eq!((key.base, action.base), (ACTION_BASE - LINE_PITCH, ACTION_BASE - LINE_PITCH));
+        assert_eq!((key2.x, key2.base, word.base), (key.x, ACTION_BASE, ACTION_BASE));
         assert_eq!(key2.x + key2.line.width, word.x - KEY_GAP);
-        // The name one line lower, across as before.
-        assert_eq!((name.x, name.base), (one.texts[2].x, one.texts[2].base + LINE_PITCH));
+        // The name where it was.
+        assert_eq!((name.x, name.base), (one.texts[2].x, one.texts[2].base));
         // With no action the added line takes the action's line, centred, the name under it.
         let alone = Prompt { lines: vec![("G)".into(), "Actions".into())], ..prompt("", "Shedwin", None) };
         let l = layout(&alone, &font());
@@ -1399,10 +1402,10 @@ mod tests {
         };
         let l = layout(&more, &font());
         let bases: Vec<f32> = l.texts.iter().map(|t| t.base).collect();
-        let [a, b, c] = [0.0, 1.0, 2.0].map(|i| ACTION_BASE + LINE_PITCH * i);
+        let [a, b, c] = [-2.0, -1.0, 0.0].map(|i| ACTION_BASE + LINE_PITCH * i);
         assert_eq!(bases, vec![a, a, b, b, c, c, c + LINE_PITCH]);
         assert!(((l.texts[6].x + l.texts[6].line.width / 2.0) - NAME_X).abs() < 0.01);
-        // A third grows the block upward: the name stays where it was with two.
+        // A third grows the block upward again: the name stays.
         let mut three = more.clone();
         three.lines.push(("J)".into(), "Pack".into()));
         let up = layout(&three, &font());

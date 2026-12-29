@@ -2323,6 +2323,7 @@ fn rebuild_diagram_ui(
 
 /// In a `layout:diagram` panel the part or row under the mouse is the chosen one, and a click on a part is a click on its
 /// button. A mouse at rest chooses nothing, so the keys and a controller can move on from under it.
+#[allow(clippy::too_many_arguments)]
 fn diagram_pointer(
     mut state: ResMut<CodemodUiMenusState>,
     bridge: Option<Res<Phase3fBridge>>,
