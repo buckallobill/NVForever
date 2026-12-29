@@ -5482,7 +5482,7 @@ fn draw_previews(
     mut placed: Local<Vec<[f32; 4]>>,
     mut tint: Local<Option<[u8; 3]>>,
     mut labels: Query<(Entity, &mut PreviewLabel, &mut Node, &mut Visibility)>,
-    mut bars: Query<(&PreviewBar, &mut Node, &mut Visibility), (Without<PreviewLabel>, Without<ClassicHeader>)>,
+    mut bars: Query<(&PreviewBar, &mut Node, &mut Visibility, &mut BackgroundColor), (Without<PreviewLabel>, Without<ClassicHeader>)>,
     mut header: Query<(Entity, &mut ClassicHeader, &mut Node, &mut Visibility), (Without<PreviewLabel>, Without<PreviewBar>)>,
     tiles: Option<Res<crate::tiles::vats_menu::VatsTiles>>,
 ) {
@@ -5586,7 +5586,11 @@ fn draw_previews(
         node.left = Val::Px(width / 2.0 - h.width * px / 2.0);
         node.top = Val::Px(top);
     }
-    for (bar, mut node, mut vis) in &mut bars {
+    let fill = hud.map_or(LABEL_COLOUR, |[r, g, b]| Color::srgb_u8(r, g, b));
+    for (bar, mut node, mut vis, mut ground) in &mut bars {
+        if bar.fill && ground.0 != fill {
+            ground.0 = fill;
+        }
         let at = bar_at.get(bar.i).copied().flatten();
         let want = if at.is_some() { Visibility::Inherited } else { Visibility::Hidden };
         if *vis != want {

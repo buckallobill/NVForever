@@ -1440,7 +1440,8 @@ marking targets [design: the fork owner 2026-12-10]. `nvf_play::vats_mode::realt
 - The actor under the crosshair, else the best one in sight within `realtime::CONE` (25°),
   has one part lit: the one under the crosshair, else the one in sight nearest the crosshair's
   line. An enemy goes before a bystander, and the actor lit already is kept out to `HOLD_CONE`
-  (35°) until another is clearly nearer. A companion is lit only under the crosshair. Down the
+  (35°) until another is clearly nearer. The angle is to its middle or its highest part,
+  whichever is nearer the line, and of two much alike the closer one goes first. A companion is lit only under the crosshair. Down the
   sights no one outside the view is lit [design: the fork owner 2026-12-29, "it should have
   some more forgiveness"].
   It is lit with the classic style's highlight (nvforever `vats_highlight`) and its name and

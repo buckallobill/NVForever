@@ -54,29 +54,54 @@ pub const HOLD_CONE: f32 = 35.0;
 const ENEMY_LEAD: f32 = 12.0;
 /// The actor lit already counts as this much nearer than another [design].
 const HELD_LEAD: f32 = 8.0;
-/// The label's point is this far over the middle of the head, game units [design].
+/// How far to each side of its middle and top an actor's body reaches, game units: one at
+/// arm's length fills more of the view than its middle's angle says [design].
+const BODY_HALF: f32 = 20.0;
+/// An actor counts as a degree further off the crosshair for every so many units away, so
+/// the near one of two goes first [design].
+const FAR_DEGREE: f32 = 400.0;
+/// The label's point is this far over the middle of the highest part, game units [design].
 const OVER_HEAD: f32 = 16.0;
 
-/// An actor near the crosshair: its `angle` off the line in degrees.
+/// An actor near the crosshair: its `angle` off the line in degrees ([`body_angle`]) and
+/// how `far` it is.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Near {
     pub actor: u32,
     pub angle: f32,
+    pub far: f32,
     pub enemy: bool,
     pub held: bool,
+}
+
+/// Degrees between the line from `from` along `dir` (a unit vector) and the nearest of the
+/// body's `points`, less what [`BODY_HALF`] covers at that distance; `None` without points.
+pub fn body_angle(from: [f32; 3], dir: [f32; 3], points: impl IntoIterator<Item = [f32; 3]>) -> Option<f32> {
+    let one = |p: [f32; 3]| {
+        let d = [p[0] - from[0], p[1] - from[1], p[2] - from[2]];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-3);
+        let angle = ((d[0] * dir[0] + d[1] * dir[1] + d[2] * dir[2]) / len).clamp(-1.0, 1.0).acos();
+        (angle - (BODY_HALF / len).atan()).max(0.0).to_degrees()
+    };
+    points.into_iter().map(one).min_by(f32::total_cmp)
+}
+
+/// The highest of `points`: a person's head.
+pub fn highest(points: impl IntoIterator<Item = [f32; 3]>) -> Option<[f32; 3]> {
+    points.into_iter().max_by(|a, b| a[2].total_cmp(&b[2]))
 }
 
 /// The actors to try, best first; those too far off the crosshair are left out. `widest`
 /// is what the view shows to each side, so no one off the screen is lit through a scope.
 pub fn ranked(mut near: Vec<Near>, widest: f32) -> Vec<Near> {
-    let lead = |n: &Near| n.angle - if n.enemy { ENEMY_LEAD } else { 0.0 } - if n.held { HELD_LEAD } else { 0.0 };
+    let lead = |n: &Near| n.angle + n.far / FAR_DEGREE - if n.enemy { ENEMY_LEAD } else { 0.0 } - if n.held { HELD_LEAD } else { 0.0 };
     near.retain(|n| n.angle <= (if n.held { HOLD_CONE } else { CONE }).min(widest));
     near.sort_by(|a, b| lead(a).total_cmp(&lead(b)));
     near
 }
 
 /// The actor real time lights and, with the crosshair on it, the part it is on: the one
-/// under the crosshair, else the first of [`ranked`] whose middle or head is in sight. A
+/// under the crosshair, else the first of [`ranked`] whose middle or highest part is in sight. A
 /// companion is lit only under the crosshair, another player never ([`preview_actor`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn target(
@@ -106,7 +131,8 @@ pub(super) fn target(
         if !(1.0..=reach).contains(&len) {
             continue;
         }
-        let angle = ((d[0] * dir[0] + d[1] * dir[1] + d[2] * dir[2]) / len).clamp(-1.0, 1.0).acos().to_degrees();
+        let top = highest(phys.world.actor_part_centers(actor));
+        let Some(angle) = body_angle(from, dir, std::iter::once(p).chain(top)) else { continue };
         if angle > HOLD_CONE || crate::combat::is_dead(script.as_deref(), actor) {
             continue;
         }
@@ -117,16 +143,13 @@ pub(super) fn target(
             (player || g.is_teammate(id), !player && crate::hud_target::hostile_to_player(g, id))
         });
         if !friend {
-            near.push(Near { actor, angle, enemy, held: held == Some(actor) });
+            near.push(Near { actor, angle, far: len, enemy, held: held == Some(actor) });
         }
     }
     ranked(near, widest).into_iter().map(|n| n.actor).find(|&actor| {
-        [None, Some(HEAD_PART)].into_iter().any(|part| point_of(phys, actor, part).is_some_and(|p| in_sight(phys, from, p))).then_some(()).is_some()
+        [phys.world.actor_aim_point(actor), highest(phys.world.actor_part_centers(actor))].into_iter().flatten().any(|p| in_sight(phys, from, p))
     }).map(|actor| (actor, None))
 }
-
-/// The head's index in the body part data [documented: xEdit, BPND Part Type 1 is Head 1].
-const HEAD_PART: u8 = 1;
 
 /// Why the style ends when the AP run out (also the HUD's line).
 const OUT_OF_AP: &str = "out of action points";
@@ -522,11 +545,8 @@ pub(super) fn frame(
     let open: Vec<[f32; 3]> = seen.iter().map(|&i| points[i]).collect();
     let part = under.or_else(|| nearest(from, dir, &open).map(|i| seen[i])).or_else(|| lit_part(None, from, dir, &points));
     let lit = v.preview.target.and_then(ClassicTarget::actor).and_then(|actor| part.map(|i| (actor, i)));
-    // The label stands over the head, else over the highest part.
-    v.preview.above = lit.and_then(|(actor, _)| {
-        let top = phys.world.actor_part_center(actor, HEAD_PART).or_else(|| points.iter().copied().max_by(|a, b| a[2].total_cmp(&b[2])))?;
-        Some([top[0], top[1], top[2] + OVER_HEAD])
-    });
+    // The label stands over the highest part, a person's head.
+    v.preview.above = lit.and_then(|(actor, _)| highest(phys.world.actor_part_centers(actor)).or_else(|| highest(points.iter().copied()))).map(|top| [top[0], top[1], top[2] + OVER_HEAD]);
     for (i, p) in v.preview.parts.iter_mut().enumerate() {
         let on = lit.is_some_and(|(_, l)| l == i);
         (p.under, p.shown) = (on, on);
@@ -601,6 +621,31 @@ pub(super) fn frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_enemy_wide_of_the_crosshair_is_lit_and_stays_lit() {
+        let near = |actor, angle, enemy, held| Near { actor, angle, far: 400.0, enemy, held };
+        let first = |list: &[Near], widest| ranked(list.to_vec(), widest).first().map(|n| n.actor);
+        assert_eq!(first(&[near(1, 20.0, true, false)], f32::MAX), Some(1), "wide of the old 10 degrees");
+        assert_eq!(first(&[near(1, 30.0, true, false)], f32::MAX), None);
+        assert_eq!(first(&[near(1, 30.0, true, true)], f32::MAX), Some(1), "lit already: kept further out");
+        assert_eq!(first(&[near(1, 5.0, false, false), near(2, 14.0, true, false)], f32::MAX), Some(2), "an enemy before a bystander");
+        assert_eq!(first(&[near(1, 12.0, true, true), near(2, 8.0, true, false)], f32::MAX), Some(1), "no flicker between two");
+        assert_eq!(first(&[near(1, 20.0, true, true), near(2, 2.0, true, false)], f32::MAX), Some(2), "aiming at another takes it");
+        assert_eq!(first(&[near(1, 20.0, true, true)], 10.0), None, "out of the scope's view");
+        let far = Near { far: 4000.0, ..near(1, 6.0, true, false) };
+        assert_eq!(first(&[far, near(2, 10.0, true, false)], f32::MAX), Some(2), "the near one of two");
+    }
+
+    #[test]
+    fn someone_at_arms_length_is_measured_to_the_head_too() {
+        // 18 degrees to the side: the middle alone, below the eye, is further off.
+        let (sin, cos) = 18f32.to_radians().sin_cos();
+        let (middle, head) = ([80.0 * cos, 80.0 * sin, -45.0], [80.0 * cos, 80.0 * sin, -4.0]);
+        let angle = |points: &[[f32; 3]]| body_angle([0.0; 3], [1.0, 0.0, 0.0], points.iter().copied()).unwrap();
+        assert!(angle(&[middle, head]) < angle(&[middle]) && angle(&[middle, head]) < CONE);
+        assert_eq!(highest([middle, head]), Some(head));
+    }
 
     #[test]
     fn a_released_pull_keeps_its_aim_without_a_lit_part_until_the_cycle_fires() {
