@@ -14,18 +14,18 @@ jobs:
       matrix:
         include:
           - { name: peer-poses-ortho, sha: af7ec5502a1d6d1a35844c554a43ed23b9c7409f }
-          - { name: activate-prompt, sha: 9336cabff97c3169caf6c9eb0bc0af356928a08c }
-          - { name: big-integers, sha: 4391c9f4d2904a4973e227c3d249e891a0ac0062 }
-          - { name: container-rules, sha: 29a13057bc32c69a11db5dd9986ce6f01327fd62 }
-          - { name: controls-hud, sha: d71612beafd980cae53e9066d83057dcc90ba7d3 }
-          - { name: dust-puff, sha: 3460e1b0c04584c05fd1bf145dcdfdafa850bb55 }
-          - { name: face-donor, sha: 1e94b899674d2e6989bdf75663ea573cc967f1de }
-          - { name: game-events, sha: 5f602c47dc9fbb9c6fd08f2d48d16c224e2f4951 }
-          - { name: part-drawing, sha: 887ac28356e76c5f19e8fc3fc2a2c0cbc11abcf7 }
-          - { name: radio-source, sha: 58bca28b97e3751abd604348a6e040b72f6119d3 }
-          - { name: vehicle-hits, sha: 48a10e572e324d9a163ac86268ab772808e79d0a }
-          - { name: vehicle-setup, sha: 6b730fc05c244837acc415381dcc9361f1c64874 }
-          - { name: world-reads, sha: b83472f808c306bcc12c7070492622673ebb1fd6 }
+          - { name: activate-prompt, sha: adf9de157784bd2f18f7b8a7a477d00d41f1eee7 }
+          - { name: big-integers, sha: cb087c2fe3ec4baf1481b0517c8a40a8c41b03dd }
+          - { name: container-rules, sha: 1837d12b411a37c38e6c906df153f62782e044be }
+          - { name: controls-hud, sha: ee21929914b86b863625950a8565b67184eb55e3 }
+          - { name: dust-puff, sha: 8e00afa1ac2637b60df36beef4422c99e6014fa3 }
+          - { name: face-donor, sha: 19676aeb76a562d73a3a0a22248f30e6dade98f9 }
+          - { name: game-events, sha: 25305b7a41bc3496facaba9276304dd023f2e706 }
+          - { name: part-drawing, sha: db795a8c4c04e28eeaac3157cec2c4ac3cc79d81 }
+          - { name: radio-source, sha: ba25b5dfcd6d6d84955d4ae35a348cfc507c21bd }
+          - { name: vehicle-hits, sha: ae87d87fcfa94880e7e15d05ea23b85d97a0c77a }
+          - { name: vehicle-setup, sha: fd38bbc63599756856f029a0ca34788c70e530b3 }
+          - { name: world-reads, sha: 322f01fd26b5887510b467572ac96c364adb0aa9 }
     env:
       WASI_SDK_VERSION: "34.0"
       WASI_SDK_SHA256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
