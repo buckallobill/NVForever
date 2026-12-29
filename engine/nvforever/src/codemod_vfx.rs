@@ -14,7 +14,6 @@ use bevy::camera::visibility::RenderLayers;
 use bevy::light::NotShadowCaster;
 use bevy::pbr::decal::{ForwardDecal, ForwardDecalMaterial, ForwardDecalMaterialExt};
 use bevy::prelude::*;
-use nvf_play::codemod_p2a::fnv_codemod;
 use fnv_codemod::modifiers::{BlendMode, LayerName, OwnerScope};
 use fnv_codemod::owned_handles::{HandleKind, HandleToken};
 use fnv_codemod::phase2a::{
@@ -23,6 +22,7 @@ use fnv_codemod::phase2a::{
 };
 use fnv_codemod::ScopeEvent;
 use nvf_assets::actor::LiveSkeleton;
+use nvf_play::codemod_p2a::fnv_codemod;
 use nvf_play::codemod_p2a::{Phase2aBridge, MAX_MOD_ASSET_BYTES};
 use std::collections::{BTreeMap, HashMap};
 
@@ -174,13 +174,22 @@ impl CodemodVfxState {
         self.meshes.get(&(owner.clone(), token)).map(|e| e.entity)
     }
 
-    pub(crate) fn mesh_visibility(&self, owner: &OwnerScope, token: HandleToken) -> Option<Visibility> {
-        self.meshes.get(&(owner.clone(), token)).map(|e| e.requested_visibility)
+    pub(crate) fn mesh_visibility(
+        &self,
+        owner: &OwnerScope,
+        token: HandleToken,
+    ) -> Option<Visibility> {
+        self.meshes
+            .get(&(owner.clone(), token))
+            .map(|e| e.requested_visibility)
     }
 
     /// The mesh drawn for a handle, and who owns it.
     pub(crate) fn mesh_by_token(&self, token: HandleToken) -> Option<(&OwnerScope, Entity)> {
-        self.meshes.iter().find(|((_, tok), _)| *tok == token).map(|((owner, _), entry)| (owner, entry.entity))
+        self.meshes
+            .iter()
+            .find(|((_, tok), _)| *tok == token)
+            .map(|((owner, _), entry)| (owner, entry.entity))
     }
 
     pub fn mesh_root_by_token(&self, token: HandleToken) -> Option<Entity> {
@@ -199,9 +208,7 @@ impl CodemodVfxState {
         self.meshes
             .iter()
             .find(|((owner, tok), _)| {
-                owner.mod_id.as_ref() == mod_id
-                    && owner.generation.0 == owner_gen
-                    && *tok == token
+                owner.mod_id.as_ref() == mod_id && owner.generation.0 == owner_gen && *tok == token
             })
             .map(|(_, entry)| entry.entity)
     }
@@ -223,7 +230,9 @@ impl CodemodVfxState {
     }
 
     fn allow_shadow(&self, owner: &OwnerScope, token: HandleToken, requested: bool) -> bool {
-        if !requested { return false; }
+        if !requested {
+            return false;
+        }
         let mut total = 0;
         let mut owned = 0;
         for ((o, t), light) in &self.lights {
@@ -233,8 +242,16 @@ impl CodemodVfxState {
             }
         }
         let allowed = total < MAX_SHADOW_CASTING_LIGHTS && owned < MAX_MOD_SHADOWS;
-        if !allowed && !self.lights.get(&(owner.clone(), token)).is_some_and(|l| l.spec.casts_shadows) {
-            warn!("codemod[{}]: shadow budget full, using an unshadowed light", owner.mod_id);
+        if !allowed
+            && !self
+                .lights
+                .get(&(owner.clone(), token))
+                .is_some_and(|l| l.spec.casts_shadows)
+        {
+            warn!(
+                "codemod[{}]: shadow budget full, using an unshadowed light",
+                owner.mod_id
+            );
         }
         allowed
     }
@@ -277,13 +294,20 @@ pub(crate) fn fold_post_layers(
     }
     let mut ordered: Vec<(&(OwnerScope, LayerName), &PostLayerEntry)> = layers.iter().collect();
     ordered.sort_by(|((a_owner, a_name), a), ((b_owner, b_name), b)| {
-        (a.spec.priority, a.load_ordinal, &a_owner.mod_id, a_name, a_owner).cmp(&(
-            b.spec.priority,
-            b.load_ordinal,
-            &b_owner.mod_id,
-            b_name,
-            b_owner,
-        ))
+        (
+            a.spec.priority,
+            a.load_ordinal,
+            &a_owner.mod_id,
+            a_name,
+            a_owner,
+        )
+            .cmp(&(
+                b.spec.priority,
+                b.load_ordinal,
+                &b_owner.mod_id,
+                b_name,
+                b_owner,
+            ))
     });
     let mut out = ResolvedPostProcess::default();
     for (_, entry) in ordered {
@@ -381,14 +405,7 @@ fn build_beam_mesh(start: Vec3, end: Vec3, width: f32, sag: f32, segments: u16) 
         // Ribbon A (0-1)
         indices.extend_from_slice(&[base, base + 1, next + 1, base, next + 1, next]);
         // Orthogonal Ribbon B (2-3)
-        indices.extend_from_slice(&[
-            base + 2,
-            base + 3,
-            next + 3,
-            base + 2,
-            next + 3,
-            next + 2,
-        ]);
+        indices.extend_from_slice(&[base + 2, base + 3, next + 3, base + 2, next + 3, next + 2]);
     }
     let mut mesh = Mesh::new(
         bevy::mesh::PrimitiveTopology::TriangleList,
@@ -424,8 +441,13 @@ fn beam_material(spec: &BeamSpec) -> StandardMaterial {
 
 fn game_transform_to_bevy(tf: MeshTransform) -> Transform {
     let pos = nvf_play::space::to_bevy(tf.translation);
-    let q = Quat::from_xyzw(tf.rotation[0], tf.rotation[1], tf.rotation[2], tf.rotation[3])
-        .normalize();
+    let q = Quat::from_xyzw(
+        tf.rotation[0],
+        tf.rotation[1],
+        tf.rotation[2],
+        tf.rotation[3],
+    )
+    .normalize();
     // Conjugate the Fallout Z-up rotation into Bevy/glTF Y-up space so an
     // identity transform keeps +Y-up glTF/procedural meshes upright and a
     // game-space yaw around +Z rotates cleanly around Bevy +Y.
@@ -841,33 +863,45 @@ fn retire_vfx_handle(
 
 /// Parts this frame's actions into those to run and those that wait. A mesh whose model `waits` is held back, with
 /// the later changes to that mesh; everything else runs now. A mesh released while it waits is forgotten.
-fn hold_waiting(actions: Vec<Phase2aAction>, mut waits: impl FnMut(&OwnerScope, &str) -> bool) -> (Vec<Phase2aAction>, Vec<Phase2aAction>) {
+fn hold_waiting(
+    actions: Vec<Phase2aAction>,
+    mut waits: impl FnMut(&OwnerScope, &str) -> bool,
+) -> (Vec<Phase2aAction>, Vec<Phase2aAction>) {
     let (mut run, mut held) = (Vec::with_capacity(actions.len()), Vec::new());
     let mut waiting: Vec<(OwnerScope, HandleToken)> = Vec::new();
-    let retired: Vec<_> = actions.iter().filter_map(|action| match action {
-        Phase2aAction::Scope(ScopeEvent::OwnerRetired { owner, .. }) => Some(owner.clone()),
-        _ => None,
-    }).collect();
+    let retired: Vec<_> = actions
+        .iter()
+        .filter_map(|action| match action {
+            Phase2aAction::Scope(ScopeEvent::OwnerRetired { owner, .. }) => Some(owner.clone()),
+            _ => None,
+        })
+        .collect();
     for action in actions {
         match &action {
             // A held spawn comes before its retirement in this batch. Starting
             // it now would tag an old request with the new cache generation.
             Phase2aAction::Command(
                 Phase2aCommand::SpawnMeshInstance { owner, .. }
-                | Phase2aCommand::UpdateMeshInstance { owner, .. }
+                | Phase2aCommand::UpdateMeshInstance { owner, .. },
             ) if retired.contains(owner) => continue,
-            Phase2aAction::Command(Phase2aCommand::SpawnMeshInstance { owner, token, spec }) if waits(owner, &spec.asset) => {
+            Phase2aAction::Command(Phase2aCommand::SpawnMeshInstance { owner, token, spec })
+                if waits(owner, &spec.asset) =>
+            {
                 waiting.push((owner.clone(), *token));
                 held.push(action);
                 continue;
             }
-            Phase2aAction::Command(Phase2aCommand::UpdateMeshInstance { owner, token, .. }) if waiting.iter().any(|(o, t)| o == owner && t == token) => {
+            Phase2aAction::Command(Phase2aCommand::UpdateMeshInstance { owner, token, .. })
+                if waiting.iter().any(|(o, t)| o == owner && t == token) =>
+            {
                 held.push(action);
                 continue;
             }
             Phase2aAction::Scope(event) => {
                 let gone = |o: &OwnerScope, t: &HandleToken| match event {
-                    ScopeEvent::HandlesReleased { owner, released } => o == owner && released.iter().any(|(r, _)| r == t),
+                    ScopeEvent::HandlesReleased { owner, released } => {
+                        o == owner && released.iter().any(|(r, _)| r == t)
+                    }
                     ScopeEvent::OwnerRetired { owner, .. } => o == owner,
                     ScopeEvent::LayersCleared { .. } => false,
                 };
@@ -921,9 +955,21 @@ pub fn drive_vfx(
 
     if state.dust.running() {
         if let Some(mats) = pbr_materials.as_deref_mut() {
-            let eye = cam.single().map_or(Vec3::INFINITY, GlobalTransform::translation);
-            let wind = sky.as_deref().and_then(crate::wind_dust::game_wind_velocity).unwrap_or_default();
-            state.dust.advance(&mut commands, mats, &mut transforms, (eye, cam_rot), wind, dt);
+            let eye = cam
+                .single()
+                .map_or(Vec3::INFINITY, GlobalTransform::translation);
+            let wind = sky
+                .as_deref()
+                .and_then(crate::wind_dust::game_wind_velocity)
+                .unwrap_or_default();
+            state.dust.advance(
+                &mut commands,
+                mats,
+                &mut transforms,
+                (eye, cam_rot),
+                wind,
+                dt,
+            );
         }
     }
 
@@ -931,167 +977,192 @@ pub fn drive_vfx(
         let mut actions = std::mem::take(&mut state.held);
         actions.extend(bridge.drain_vfx());
         if state.models.ready() {
-            if let (Some(cache), Some(pbr), Some(bindposes)) = (asset_cache.as_deref_mut(), pbr_materials.as_deref_mut(), inverse_bindposes.as_deref_mut()) {
-                state.models.keep(cache, &mut meshes, &mut materials, pbr, &mut images, bindposes);
+            if let (Some(cache), Some(pbr), Some(bindposes)) = (
+                asset_cache.as_deref_mut(),
+                pbr_materials.as_deref_mut(),
+                inverse_bindposes.as_deref_mut(),
+            ) {
+                state.models.keep(
+                    cache,
+                    &mut meshes,
+                    &mut materials,
+                    pbr,
+                    &mut images,
+                    bindposes,
+                );
             }
         }
         let cached = pbr_materials.is_some() && inverse_bindposes.is_some();
         // Reading a model here stopped the game for half a second.
         let models = &mut state.models;
-        let (actions, held) = hold_waiting(actions, |owner, asset| cached && models.waits(asset_cache.as_deref(), Some(bridge), &owner.mod_id, asset, true));
+        let (actions, held) = hold_waiting(actions, |owner, asset| {
+            cached
+                && models.waits(
+                    asset_cache.as_deref(),
+                    Some(bridge),
+                    &owner.mod_id,
+                    asset,
+                    true,
+                )
+        });
         state.held = held;
         let mut post_dirty = false;
         let mut beams_this_frame: HashMap<String, usize> = HashMap::new();
         for action in actions {
             match action {
-                Phase2aAction::Command(cmd) => match cmd {
-                    Phase2aCommand::DrawBeam { owner, spec } => {
-                        let count = beams_this_frame.entry(owner.mod_id.to_string()).or_insert(0);
-                        if *count >= MAX_BEAMS_PER_MOD_PER_FRAME {
-                            continue;
-                        }
-                        if let (BeamAnchor::World(a), BeamAnchor::World(b)) =
-                            (&spec.start, &spec.end)
-                        {
-                            let start_b = nvf_play::space::to_bevy(*a);
-                            let end_b = nvf_play::space::to_bevy(*b);
-                            if !start_b.is_finite() || !end_b.is_finite() {
+                Phase2aAction::Command(cmd) => {
+                    match cmd {
+                        Phase2aCommand::DrawBeam { owner, spec } => {
+                            let count = beams_this_frame
+                                .entry(owner.mod_id.to_string())
+                                .or_insert(0);
+                            if *count >= MAX_BEAMS_PER_MOD_PER_FRAME {
                                 continue;
                             }
-                            let mesh = meshes.add(build_beam_mesh(
-                                start_b,
-                                end_b,
-                                spec.width,
-                                spec.sag,
-                                spec.segments,
-                            ));
-                            let mat = materials.add(beam_material(&spec));
-                            let e = commands
-                                .spawn((
-                                    Mesh3d(mesh),
-                                    MeshMaterial3d(mat),
-                                    Transform::IDENTITY,
-                                    NotShadowCaster,
-                                ))
-                                .id();
-                            state.frame_beams.push(e);
-                            state.beams_drawn += 1;
-                            *count += 1;
-                        }
-                    }
-                    Phase2aCommand::SetRope { owner, token, spec } => {
-                        let key = (owner, token);
-                        if let Some(existing) = state.ropes.get_mut(&key) {
-                            existing.spec = spec;
-                        } else {
-                            let start = match &spec.start {
-                                BeamAnchor::World(p) => nvf_play::space::to_bevy(*p),
-                                BeamAnchor::Bone { .. } => Vec3::ZERO,
-                            };
-                            let end = match &spec.end {
-                                BeamAnchor::World(p) => nvf_play::space::to_bevy(*p),
-                                BeamAnchor::Bone { .. } => Vec3::Y,
-                            };
-                            if !start.is_finite() || !end.is_finite() {
-                                continue;
+                            if let (BeamAnchor::World(a), BeamAnchor::World(b)) =
+                                (&spec.start, &spec.end)
+                            {
+                                let start_b = nvf_play::space::to_bevy(*a);
+                                let end_b = nvf_play::space::to_bevy(*b);
+                                if !start_b.is_finite() || !end_b.is_finite() {
+                                    continue;
+                                }
+                                let mesh = meshes.add(build_beam_mesh(
+                                    start_b,
+                                    end_b,
+                                    spec.width,
+                                    spec.sag,
+                                    spec.segments,
+                                ));
+                                let mat = materials.add(beam_material(&spec));
+                                let e = commands
+                                    .spawn((
+                                        Mesh3d(mesh),
+                                        MeshMaterial3d(mat),
+                                        Transform::IDENTITY,
+                                        NotShadowCaster,
+                                    ))
+                                    .id();
+                                state.frame_beams.push(e);
+                                state.beams_drawn += 1;
+                                *count += 1;
                             }
-                            let mesh = meshes.add(build_beam_mesh(
-                                start,
-                                end,
-                                spec.width,
-                                spec.sag,
-                                spec.segments,
-                            ));
-                            let mat = materials.add(beam_material(&spec));
-                            let entity = commands
-                                .spawn((
-                                    Mesh3d(mesh.clone()),
-                                    MeshMaterial3d(mat),
-                                    Transform::IDENTITY,
-                                    NotShadowCaster,
-                                ))
-                                .id();
-                            state.ropes.insert(key, RopeEntry { spec, entity, mesh });
                         }
-                    }
-                    Phase2aCommand::SpawnLight { owner, token, spec } => {
-                        if state.mod_light_count(&owner.mod_id) >= MAX_LIGHTS_PER_MOD {
-                            bridge.report_finished_handle(owner, token);
-                            continue;
+                        Phase2aCommand::SetRope { owner, token, spec } => {
+                            let key = (owner, token);
+                            if let Some(existing) = state.ropes.get_mut(&key) {
+                                existing.spec = spec;
+                            } else {
+                                let start = match &spec.start {
+                                    BeamAnchor::World(p) => nvf_play::space::to_bevy(*p),
+                                    BeamAnchor::Bone { .. } => Vec3::ZERO,
+                                };
+                                let end = match &spec.end {
+                                    BeamAnchor::World(p) => nvf_play::space::to_bevy(*p),
+                                    BeamAnchor::Bone { .. } => Vec3::Y,
+                                };
+                                if !start.is_finite() || !end.is_finite() {
+                                    continue;
+                                }
+                                let mesh = meshes.add(build_beam_mesh(
+                                    start,
+                                    end,
+                                    spec.width,
+                                    spec.sag,
+                                    spec.segments,
+                                ));
+                                let mat = materials.add(beam_material(&spec));
+                                let entity = commands
+                                    .spawn((
+                                        Mesh3d(mesh.clone()),
+                                        MeshMaterial3d(mat),
+                                        Transform::IDENTITY,
+                                        NotShadowCaster,
+                                    ))
+                                    .id();
+                                state.ropes.insert(key, RopeEntry { spec, entity, mesh });
+                            }
                         }
-                        if let VfxAnchor::World(p) = spec.anchor {
-                            if !nvf_play::space::to_bevy(p).is_finite() {
+                        Phase2aCommand::SpawnLight { owner, token, spec } => {
+                            if state.mod_light_count(&owner.mod_id) >= MAX_LIGHTS_PER_MOD {
                                 bridge.report_finished_handle(owner, token);
                                 continue;
                             }
-                        }
-                        let casts_shadows = state.allow_shadow(&owner, token, spec.casts_shadows);
-                        let entity = spawn_light_entity(&mut commands, &spec, casts_shadows);
-                        state.lights.insert(
-                            (owner, token),
-                            LightEntry {
-                                spec,
-                                entity,
-                                casts_shadows,
-                                age: 0.0,
-                            },
-                        );
-                        state.lights_spawned += 1;
-                    }
-                    Phase2aCommand::UpdateLight { owner, token, spec } => {
-                        let shadow = state.allow_shadow(&owner, token, spec.casts_shadows);
-                        if let Some(entry) = state.lights.get_mut(&(owner, token)) {
-                            if entry.casts_shadows != shadow || entry.spec.kind != spec.kind {
-                                commands.entity(entry.entity).try_despawn();
-                                entry.entity = spawn_light_entity(&mut commands, &spec, shadow);
-                                entry.casts_shadows = shadow;
-                            }
-                            let world_pos = match &spec.anchor {
-                                VfxAnchor::World(p) => {
-                                    let pos = nvf_play::space::to_bevy(*p);
-                                    if !pos.is_finite() {
-                                        continue;
-                                    }
-                                    Some(pos)
+                            if let VfxAnchor::World(p) = spec.anchor {
+                                if !nvf_play::space::to_bevy(p).is_finite() {
+                                    bridge.report_finished_handle(owner, token);
+                                    continue;
                                 }
-                                VfxAnchor::Bone { .. } => None,
-                            };
-                            let color = Color::LinearRgba(LinearRgba::rgb(
-                                spec.color.r,
-                                spec.color.g,
-                                spec.color.b,
-                            ));
-                            let lumens = (spec.intensity * 80.0).clamp(0.0, 5_000_000.0);
-                            if let Ok((mut tf, mut vis)) = transforms.get_mut(entry.entity) {
-                                if let Some(pos) = world_pos {
-                                    *vis = Visibility::Inherited;
-                                    tf.translation = pos;
-                                    if let Some(dir) = spec.direction {
-                                        let d =
-                                            nvf_play::space::to_bevy(dir).normalize_or(Vec3::NEG_Z);
-                                        if d.is_finite() {
-                                            *tf = Transform::from_translation(pos)
-                                                .looking_to(d, Vec3::Y);
+                            }
+                            let casts_shadows =
+                                state.allow_shadow(&owner, token, spec.casts_shadows);
+                            let entity = spawn_light_entity(&mut commands, &spec, casts_shadows);
+                            state.lights.insert(
+                                (owner, token),
+                                LightEntry {
+                                    spec,
+                                    entity,
+                                    casts_shadows,
+                                    age: 0.0,
+                                },
+                            );
+                            state.lights_spawned += 1;
+                        }
+                        Phase2aCommand::UpdateLight { owner, token, spec } => {
+                            let shadow = state.allow_shadow(&owner, token, spec.casts_shadows);
+                            if let Some(entry) = state.lights.get_mut(&(owner, token)) {
+                                if entry.casts_shadows != shadow || entry.spec.kind != spec.kind {
+                                    commands.entity(entry.entity).try_despawn();
+                                    entry.entity = spawn_light_entity(&mut commands, &spec, shadow);
+                                    entry.casts_shadows = shadow;
+                                }
+                                let world_pos = match &spec.anchor {
+                                    VfxAnchor::World(p) => {
+                                        let pos = nvf_play::space::to_bevy(*p);
+                                        if !pos.is_finite() {
+                                            continue;
+                                        }
+                                        Some(pos)
+                                    }
+                                    VfxAnchor::Bone { .. } => None,
+                                };
+                                let color = Color::LinearRgba(LinearRgba::rgb(
+                                    spec.color.r,
+                                    spec.color.g,
+                                    spec.color.b,
+                                ));
+                                let lumens = (spec.intensity * 80.0).clamp(0.0, 5_000_000.0);
+                                if let Ok((mut tf, mut vis)) = transforms.get_mut(entry.entity) {
+                                    if let Some(pos) = world_pos {
+                                        *vis = Visibility::Inherited;
+                                        tf.translation = pos;
+                                        if let Some(dir) = spec.direction {
+                                            let d = nvf_play::space::to_bevy(dir)
+                                                .normalize_or(Vec3::NEG_Z);
+                                            if d.is_finite() {
+                                                *tf = Transform::from_translation(pos)
+                                                    .looking_to(d, Vec3::Y);
+                                            }
                                         }
                                     }
                                 }
+                                if let Ok(mut pl) = point_lights.get_mut(entry.entity) {
+                                    pl.color = color;
+                                    pl.intensity = lumens;
+                                    pl.range = spec.radius.max(1.0);
+                                }
+                                if let Ok(mut sl) = spot_lights.get_mut(entry.entity) {
+                                    sl.color = color;
+                                    sl.intensity = lumens;
+                                    sl.range = spec.radius.max(1.0);
+                                    sl.inner_angle =
+                                        spec.inner_angle.clamp(0.0, std::f32::consts::FRAC_PI_2);
+                                    sl.outer_angle = spec
+                                        .outer_angle
+                                        .clamp(sl.inner_angle, std::f32::consts::FRAC_PI_2);
+                                }
+                                entry.spec = spec;
                             }
-                            if let Ok(mut pl) = point_lights.get_mut(entry.entity) {
-                                pl.color = color;
-                                pl.intensity = lumens;
-                                pl.range = spec.radius.max(1.0);
-                            }
-                            if let Ok(mut sl) = spot_lights.get_mut(entry.entity) {
-                                sl.color = color;
-                                sl.intensity = lumens;
-                                sl.range = spec.radius.max(1.0);
-                                sl.inner_angle =
-                                    spec.inner_angle.clamp(0.0, std::f32::consts::FRAC_PI_2);
-                                sl.outer_angle = spec
-                                    .outer_angle
-                                    .clamp(sl.inner_angle, std::f32::consts::FRAC_PI_2);
-                            }
-                            entry.spec = spec;
                         }
                         Phase2aCommand::SpawnParticleEmitter { owner, token, spec } => {
                             let sprite =
@@ -1101,7 +1172,7 @@ pub fn drive_vfx(
                             let resolved_pos = match &spec.anchor {
                                 VfxAnchor::World(p) => {
                                     let v = nvf_play::space::to_bevy(*p);
-                                    entry.resolved_pos = v.is_finite().then_some(v);
+                                    v.is_finite().then_some(v)
                                 }
                                 VfxAnchor::Bone { .. } => None,
                             };
@@ -1146,59 +1217,42 @@ pub fn drive_vfx(
                                         }
                                     }
                                 }
+                                entry.spec = spec;
                             }
-                            entry.spec = spec;
                         }
-                    }
-                    Phase2aCommand::EmitDust { spec, motion, facing_light } => {
-                        let VfxAnchor::World(pos) = &spec.anchor else { continue };
-                        let Ok(camera) = cam.single() else { continue };
-                        let origin = nvf_play::space::to_bevy(*pos);
-                        if !dust::nearby(origin, camera.translation()) {
-                            continue;
-                        }
-                        let quality = quality.as_deref().copied().unwrap_or_default();
-                        let count = quality.slices(pbr_materials.is_some());
-                        if state.particles.len() + state.dust.len() + count > MAX_CODEMOD_PARTICLES {
-                            continue;
-                        }
-                        let mut rng = 0xD1B5_4A32_D192_ED03 ^ u64::from(state.particles_emitted);
-                        if count == 1 {
-                            let spec = match &motion {
-                                Some(m) => {
-                                    let wind = sky.as_deref().and_then(crate::wind_dust::game_wind_velocity).unwrap_or_default();
-                                    dust::simple(&spec, m, wind)
-                                }
-                                None => spec,
+                        Phase2aCommand::EmitDust {
+                            spec,
+                            motion,
+                            facing_light,
+                        } => {
+                            let VfxAnchor::World(pos) = &spec.anchor else {
+                                continue;
                             };
-                            spawn_one_particle(
-                                &mut commands, &mut state, &mut meshes, &mut images,
-                                &mut materials, cam_rot, origin, &spec, &mut rng,
-                            );
-                        } else if let Some(mats) = pbr_materials.as_deref_mut() {
-                            if !state.dust.room(count) {
+                            let Ok(camera) = cam.single() else { continue };
+                            let origin = nvf_play::space::to_bevy(*pos);
+                            if !dust::nearby(origin, camera.translation()) {
                                 continue;
                             }
-                            let mesh = state.particle_mesh.get_or_insert_with(|| {
-                                meshes.add(Rectangle::new(1.0, 1.0))
-                            }).clone();
-                            let tex = state.particle_tex.get_or_insert_with(|| {
-                                images.add(crate::codemod_weather::soft_radial_puff_image())
-                            }).clone();
-                            state.dust.emit(&mut commands, mats, (mesh, tex), (&spec, motion, facing_light), origin, &mut rng);
-                            state.particles_emitted = state.particles_emitted.wrapping_add(count as u32);
-                        }
-                    }
-                    Phase2aCommand::BurstParticles { spec, .. } => match &spec.anchor {
-                        VfxAnchor::World(p) => {
-                            let origin = nvf_play::space::to_bevy(*p);
-                            if !origin.is_finite() {
+                            let quality = quality.as_deref().copied().unwrap_or_default();
+                            let count = quality.slices(pbr_materials.is_some());
+                            if state.particles.len() + state.dust.len() + count
+                                > MAX_CODEMOD_PARTICLES
+                            {
                                 continue;
                             }
-                            let mut rng = 0xD1B5_4A32_D192_ED03_u64
-                                ^ (state.particles_emitted as u64).wrapping_mul(0x9E37_79B9);
-                            let count = spec.burst_count.min(256);
-                            for _ in 0..count {
+                            let mut rng =
+                                0xD1B5_4A32_D192_ED03 ^ u64::from(state.particles_emitted);
+                            if count == 1 {
+                                let spec = match &motion {
+                                    Some(m) => {
+                                        let wind = sky
+                                            .as_deref()
+                                            .and_then(crate::wind_dust::game_wind_velocity)
+                                            .unwrap_or_default();
+                                        dust::simple(&spec, m, wind)
+                                    }
+                                    None => spec,
+                                };
                                 spawn_one_particle(
                                     &mut commands,
                                     &mut state,
@@ -1211,6 +1265,30 @@ pub fn drive_vfx(
                                     None,
                                     &mut rng,
                                 );
+                            } else if let Some(mats) = pbr_materials.as_deref_mut() {
+                                if !state.dust.room(count) {
+                                    continue;
+                                }
+                                let mesh = state
+                                    .particle_mesh
+                                    .get_or_insert_with(|| meshes.add(Rectangle::new(1.0, 1.0)))
+                                    .clone();
+                                let tex = state
+                                    .particle_tex
+                                    .get_or_insert_with(|| {
+                                        images.add(crate::codemod_weather::soft_radial_puff_image())
+                                    })
+                                    .clone();
+                                state.dust.emit(
+                                    &mut commands,
+                                    mats,
+                                    (mesh, tex),
+                                    (&spec, motion, facing_light),
+                                    origin,
+                                    &mut rng,
+                                );
+                                state.particles_emitted =
+                                    state.particles_emitted.wrapping_add(count as u32);
                             }
                         }
                         Phase2aCommand::BurstParticles { owner, spec } => {
@@ -1452,265 +1530,210 @@ pub fn drive_vfx(
                             state.decals.insert((owner, token), entry);
                             state.decals_spawned += 1;
                         }
-                        if let Some(pos) = position {
-                            entry.place.translation = Vec3::from_array(pos);
-                        }
-                        if let Some(rad) = rotation {
-                            entry.place.rotation = entry.alignment * Quat::from_rotation_y(rad);
-                        }
-                        if position.is_some() || rotation.is_some() {
-                            commands.entity(entry.entity).try_insert(entry.place);
-                        }
-                        if let Some(scale) = scale {
-                            // Deferred inserts also work in the same batch as the spawn.
-                            let size = (entry.size * scale).min(1e5);
-                            entry.place.scale = Vec3::new(size.max(0.001), 1.0, size.max(0.001));
-                            let visibility = if size == 0.0 { Visibility::Hidden } else { Visibility::Inherited };
-                            commands.entity(entry.entity).try_insert((entry.place, visibility));
-                        }
-                    }
-                    Phase2aCommand::SpawnDecal { owner, token, spec } => {
-                        if state.decals.len() >= MAX_CODEMOD_DECALS {
-                            bridge.report_finished_handle(owner, token);
-                            continue;
-                        }
-                        let tex = load_mod_texture(
-                            &mut state,
-                            bridge,
-                            &owner.mod_id,
-                            &spec.texture,
-                            &mut images,
-                        );
-                        let mat = decal_mats.add(ForwardDecalMaterial {
-                            base: StandardMaterial {
-                                base_color: Color::LinearRgba(LinearRgba::new(
-                                    spec.color.r,
-                                    spec.color.g,
-                                    spec.color.b,
-                                    spec.alpha,
-                                )),
-                                base_color_texture: tex,
-                                alpha_mode: AlphaMode::Blend,
-                                ..default()
-                            },
-                            extension: ForwardDecalMaterialExt {
-                                depth_fade_factor: 4.0,
-                                front_fade_factor: Some(crate::decals::WORLD_FRONT_FADE),
-                                before_transmission: false,
-                            },
-                        });
-                        let normal = Vec3::from_array(spec.normal).normalize_or(Vec3::Z);
-                        let place = Transform {
-                            translation: Vec3::from_array(spec.position),
-                            rotation: Quat::from_rotation_arc(Vec3::Y, normal)
-                                * Quat::from_rotation_y(spec.rotation),
-                            scale: Vec3::new(spec.size, 1.0, spec.size),
-                        };
-                        if !place.translation.is_finite()
-                            || !place.rotation.is_finite()
-                            || !place.scale.is_finite()
-                        {
-                            bridge.report_finished_handle(owner, token);
-                            continue;
-                        }
-                        let entity = if let Ok(root) = world_root.single() {
-                            commands
-                                .spawn((
-                                    ForwardDecal,
-                                    MeshMaterial3d(mat.clone()),
-                                    place,
-                                    Visibility::default(),
-                                    RenderLayers::layer(crate::decals::DECAL_LAYER),
-                                    ChildOf(root),
-                                ))
-                                .id()
-                        } else {
-                            commands
-                                .spawn((
-                                    ForwardDecal,
-                                    MeshMaterial3d(mat.clone()),
-                                    place,
-                                    Visibility::default(),
-                                    RenderLayers::layer(crate::decals::DECAL_LAYER),
-                                ))
-                                .id()
-                        };
-                        state.decals.insert(
-                            (owner, token),
-                            DecalEntry {
-                                entity,
-                                material: mat,
-                                size: spec.size,
-                                alignment: Quat::from_rotation_arc(Vec3::Y, normal),
-                                place,
-                                age: 0.0,
-                                lifetime_secs: spec.lifetime_secs,
-                            },
-                        );
-                        state.decals_spawned += 1;
-                    }
-                    Phase2aCommand::SetPostProcessLayer {
-                        owner,
-                        load_ordinal,
-                        spec,
-                        patch,
-                    } => {
-                        let name = spec.name.clone();
-                        state.post_layers.insert(
-                            (owner, name),
-                            PostLayerEntry {
-                                load_ordinal,
-                                spec,
-                                patch,
-                            },
-                        );
-                        post_dirty = true;
-                    }
-                    Phase2aCommand::ClearPostProcessLayer { owner, name } => {
-                        if state.post_layers.remove(&(owner, name)).is_some() {
+                        Phase2aCommand::SetPostProcessLayer {
+                            owner,
+                            load_ordinal,
+                            spec,
+                            patch,
+                        } => {
+                            let name = spec.name.clone();
+                            state.post_layers.insert(
+                                (owner, name),
+                                PostLayerEntry {
+                                    load_ordinal,
+                                    spec,
+                                    patch,
+                                },
+                            );
                             post_dirty = true;
                         }
-                    }
-                    Phase2aCommand::SpawnMeshInstance { owner, token, spec } => {
-                        let tf = game_transform_to_bevy(spec.transform);
-                        if !tf.translation.is_finite()
-                            || !tf.rotation.is_finite()
-                            || !tf.scale.is_finite()
-                        {
-                            bridge.report_finished_handle(owner, token);
-                            continue;
+                        Phase2aCommand::ClearPostProcessLayer { owner, name } => {
+                            if state.post_layers.remove(&(owner, name)).is_some() {
+                                post_dirty = true;
+                            }
                         }
-                        let vis = if spec.visible {
-                            Visibility::Inherited
-                        } else {
-                            Visibility::Hidden
-                        };
-                        let entity = if let Some(mesh) = procedural_mesh(&spec.asset) {
-                            let tint = spec.tint.unwrap_or(Rgb::new(1.0, 1.0, 1.0));
-                            let mat = materials.add(StandardMaterial {
-                                base_color: Color::LinearRgba(LinearRgba::rgb(
-                                    tint.r, tint.g, tint.b,
-                                )),
-                                ..default()
-                            });
-                            commands
-                                .spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(mat), tf, vis))
-                                .id()
-                        } else {
-                            let lower = spec.asset.to_ascii_lowercase();
-                            if lower.ends_with(".glb") || lower.ends_with(".gltf") {
-                                match crate::codemod_gltf::load_and_spawn_gltf(
-                                    &mut commands,
-                                    bridge,
-                                    &owner.mod_id,
-                                    &spec.asset,
-                                    spec.tint,
-                                    tf,
-                                    vis,
-                                    asset_cache.as_deref_mut(),
-                                    &mut meshes,
-                                    &mut materials,
-                                    pbr_materials.as_deref_mut(),
-                                    &mut images,
-                                    inverse_bindposes.as_deref_mut(),
-                                ) {
-                                    Ok((root, named)) => {
-                                        if let Some(&(rider, _)) = named.get("rider") {
-                                            // Optional, bounded data beside the model. Only the host's remote
-                                            // simulation reads it. No script or guest supplies a physics packet.
-                                            let profile = format!("{}.ride.json", spec.asset);
-                                            if let Ok(bytes) = bridge.read_mod_asset(&owner.mod_id, &profile, &[".json"], 4096) {
-                                                if let Some(settings) = nvf_play::codemod_ride::RemoteHandling::decode(&bytes) {
+                        Phase2aCommand::SpawnMeshInstance { owner, token, spec } => {
+                            let tf = game_transform_to_bevy(spec.transform);
+                            if !tf.translation.is_finite()
+                                || !tf.rotation.is_finite()
+                                || !tf.scale.is_finite()
+                            {
+                                bridge.report_finished_handle(owner, token);
+                                continue;
+                            }
+                            let vis = if spec.visible {
+                                Visibility::Inherited
+                            } else {
+                                Visibility::Hidden
+                            };
+                            let entity = if let Some(mesh) = procedural_mesh(&spec.asset) {
+                                let tint = spec.tint.unwrap_or(Rgb::new(1.0, 1.0, 1.0));
+                                let mat = materials.add(StandardMaterial {
+                                    base_color: Color::LinearRgba(LinearRgba::rgb(
+                                        tint.r, tint.g, tint.b,
+                                    )),
+                                    ..default()
+                                });
+                                commands
+                                    .spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(mat), tf, vis))
+                                    .id()
+                            } else {
+                                let lower = spec.asset.to_ascii_lowercase();
+                                if lower.ends_with(".glb") || lower.ends_with(".gltf") {
+                                    match crate::codemod_gltf::load_and_spawn_gltf(
+                                        &mut commands,
+                                        bridge,
+                                        &owner.mod_id,
+                                        &spec.asset,
+                                        spec.tint,
+                                        tf,
+                                        vis,
+                                        asset_cache.as_deref_mut(),
+                                        &mut meshes,
+                                        &mut materials,
+                                        pbr_materials.as_deref_mut(),
+                                        &mut images,
+                                        inverse_bindposes.as_deref_mut(),
+                                    ) {
+                                        Ok((root, named)) => {
+                                            if let Some(&(rider, _)) = named.get("rider") {
+                                                // Optional, bounded data beside the model. Only the host's remote
+                                                // simulation reads it. No script or guest supplies a physics packet.
+                                                let profile = format!("{}.ride.json", spec.asset);
+                                                if let Ok(bytes) = bridge.read_mod_asset(
+                                                    &owner.mod_id,
+                                                    &profile,
+                                                    &[".json"],
+                                                    4096,
+                                                ) {
+                                                    if let Some(settings) = nvf_play::codemod_ride::RemoteHandling::decode(&bytes) {
                                                     commands.entity(root).insert(settings);
                                                 } else {
                                                     warn!("mod ride: invalid remote handling, using shared settings");
                                                 }
-                                            }
-                                            if let Some(side) = nvf_play::codemod_ride::get_off_side(named.keys().map(String::as_str)) {
-                                                commands.entity(root).insert(nvf_play::codemod_ride::RideGetOff(side));
-                                            }
-                                            crate::vehicle_passengers::motion::install(&mut commands, root, &named);
-                                            let reloads = asset_cache.as_deref().map_or(0, |c| c.reloads_of(&owner.mod_id));
-                                            let pose = state.poses.entry(owner.mod_id.to_string()).and_modify(|p| {
+                                                }
+                                                if let Some(side) =
+                                                    nvf_play::codemod_ride::get_off_side(
+                                                        named.keys().map(String::as_str),
+                                                    )
+                                                {
+                                                    commands.entity(root).insert(
+                                                        nvf_play::codemod_ride::RideGetOff(side),
+                                                    );
+                                                }
+                                                crate::vehicle_passengers::motion::install(
+                                                    &mut commands,
+                                                    root,
+                                                    &named,
+                                                );
+                                                let reloads = asset_cache
+                                                    .as_deref()
+                                                    .map_or(0, |c| c.reloads_of(&owner.mod_id));
+                                                let pose = state.poses.entry(owner.mod_id.to_string()).and_modify(|p| {
                                                 if p.0 != reloads {
                                                     *p = (reloads, crate::player_body::ride::BasePose::load(bridge, &owner.mod_id));
                                                 }
                                             });
-                                            if let Some(clip) = pose.or_insert_with(|| (reloads, crate::player_body::ride::BasePose::load(bridge, &owner.mod_id))).1.clone() {
+                                                if let Some(clip) = pose.or_insert_with(|| (reloads, crate::player_body::ride::BasePose::load(bridge, &owner.mod_id))).1.clone() {
                                                 commands.entity(root).insert(clip);
                                             }
-                                            commands.entity(root).insert((
-                                                nvf_play::codemod_ride::RideMesh {
-                                                    rider,
-                                                    seat_rear: named.get("seat_rear").map(|n| n.0),
-                                                    steer: named.get("steer").map(|n| n.0),
-                                                    grip_l: named.get("grip_l").map(|n| n.0),
-                                                    grip_r: named.get("grip_r").map(|n| n.0),
-                                                    peg_l: named.get("peg_l").map(|n| n.0),
-                                                    peg_r: named.get("peg_r").map(|n| n.0),
-                                                    wheel_f: named.get("wheel_f").map(|n| n.0),
-                                                    wheel_r: named.get("wheel_r").map(|n| n.0),
-                                                    stand: named.get("kickstand").copied(),
-                                                    display_name: named.keys().find_map(|k| {
-                                                        k.strip_prefix("display_name:")
-                                                            .map(str::trim)
-                                                            .filter(|t| !t.is_empty())
-                                                            .map(str::to_owned)
-                                                    }),
-                                                },
-                                                crate::vehicle_lights::VehicleAssetName(spec.asset.clone()),
-                                                crate::vehicle_paint::VehicleOwnerMod(owner.mod_id.to_string()),
-                                                crate::vehicle_paint::AwaitingPaint::default(),
-                                                nvf_play::vehicle_custom::VehicleHandleToken(token.get()),
-                                                nvf_play::codemod_ride::RideOwner(owner.clone()),
-                                            ));
+                                                commands.entity(root).insert((
+                                                    nvf_play::codemod_ride::RideMesh {
+                                                        rider,
+                                                        seat_rear: named
+                                                            .get("seat_rear")
+                                                            .map(|n| n.0),
+                                                        steer: named.get("steer").map(|n| n.0),
+                                                        grip_l: named.get("grip_l").map(|n| n.0),
+                                                        grip_r: named.get("grip_r").map(|n| n.0),
+                                                        peg_l: named.get("peg_l").map(|n| n.0),
+                                                        peg_r: named.get("peg_r").map(|n| n.0),
+                                                        wheel_f: named.get("wheel_f").map(|n| n.0),
+                                                        wheel_r: named.get("wheel_r").map(|n| n.0),
+                                                        stand: named.get("kickstand").copied(),
+                                                        display_name: named.keys().find_map(|k| {
+                                                            k.strip_prefix("display_name:")
+                                                                .map(str::trim)
+                                                                .filter(|t| !t.is_empty())
+                                                                .map(str::to_owned)
+                                                        }),
+                                                    },
+                                                    crate::vehicle_lights::VehicleAssetName(
+                                                        spec.asset.clone(),
+                                                    ),
+                                                    crate::vehicle_paint::VehicleOwnerMod(
+                                                        owner.mod_id.to_string(),
+                                                    ),
+                                                    crate::vehicle_paint::AwaitingPaint::default(),
+                                                    nvf_play::vehicle_custom::VehicleHandleToken(
+                                                        token.get(),
+                                                    ),
+                                                    nvf_play::codemod_ride::RideOwner(
+                                                        owner.clone(),
+                                                    ),
+                                                ));
+                                            }
+                                            root
                                         }
-                                        root
-                                    }
-                                    Err(err) => {
-                                        warn!(
+                                        Err(err) => {
+                                            warn!(
                                             "codemod[{}]: spawn-mesh-instance {:?} failed: {err}",
                                             owner.mod_id, spec.asset
                                         );
-                                        bridge.report_finished_handle(owner, token);
-                                        continue;
+                                            bridge.report_finished_handle(owner, token);
+                                            continue;
+                                        }
                                     }
+                                } else {
+                                    bridge.report_finished_handle(owner, token);
+                                    continue;
                                 }
-                            } else {
-                                bridge.report_finished_handle(owner, token);
+                            };
+                            commands
+                                .entity(entity)
+                                .insert(crate::shadow_rate::ShadowMotion::default());
+                            state.meshes.insert(
+                                (owner, token),
+                                MeshEntry {
+                                    entity,
+                                    requested_visibility: vis,
+                                },
+                            );
+                            state.meshes_spawned += 1;
+                        }
+                        Phase2aCommand::UpdateMeshInstance {
+                            owner,
+                            token,
+                            transform,
+                            visible,
+                        } => {
+                            let next_tf = game_transform_to_bevy(transform);
+                            if !next_tf.translation.is_finite()
+                                || !next_tf.rotation.is_finite()
+                                || !next_tf.scale.is_finite()
+                            {
                                 continue;
                             }
-                        };
-                        commands.entity(entity).insert(crate::shadow_rate::ShadowMotion::default());
-                        state.meshes.insert((owner, token), MeshEntry { entity, requested_visibility: vis });
-                        state.meshes_spawned += 1;
-                    }
-                    Phase2aCommand::UpdateMeshInstance {
-                        owner,
-                        token,
-                        transform,
-                        visible,
-                    } => {
-                        let next_tf = game_transform_to_bevy(transform);
-                        if !next_tf.translation.is_finite()
-                            || !next_tf.rotation.is_finite()
-                            || !next_tf.scale.is_finite()
-                        {
-                            continue;
-                        }
-                        if let Some(entry) = state.meshes.get_mut(&(owner, token)) {
-                            let next_vis = if visible { Visibility::Inherited } else { Visibility::Hidden };
-                            entry.requested_visibility = next_vis;
-                            if let Ok((mut tf, mut vis)) = transforms.get_mut(entry.entity) {
-                                (*tf, *vis) = (next_tf, next_vis);
-                            } else {
-                                // Spawned in this run, as a held spawn and its updates are: not there to read yet.
-                                commands.entity(entry.entity).try_insert((next_tf, next_vis));
+                            if let Some(entry) = state.meshes.get_mut(&(owner, token)) {
+                                let next_vis = if visible {
+                                    Visibility::Inherited
+                                } else {
+                                    Visibility::Hidden
+                                };
+                                entry.requested_visibility = next_vis;
+                                if let Ok((mut tf, mut vis)) = transforms.get_mut(entry.entity) {
+                                    (*tf, *vis) = (next_tf, next_vis);
+                                } else {
+                                    // Spawned in this run, as a held spawn and its updates are: not there to read yet.
+                                    commands
+                                        .entity(entry.entity)
+                                        .try_insert((next_tf, next_vis));
+                                }
                             }
                         }
+                        _ => {}
                     }
-                    _ => {}
-                },
+                }
                 Phase2aAction::Scope(event) => match event {
                     ScopeEvent::LayersCleared { owner, name, .. } => {
                         if state.post_layers.remove(&(owner, name)).is_some() {
@@ -2100,7 +2123,9 @@ pub fn update_ropes_post_propagate(
 mod tests {
     use super::*;
     use fnv_codemod::phase2a::Phase2aHost;
-    use nvf_play::codemod_p2a::fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
+    use nvf_play::codemod_p2a::fnv_codemod::modifiers::{
+        InstanceGeneration, SessionEpoch, TierKind,
+    };
 
     fn owner(id: &str, gen: u64) -> OwnerScope {
         OwnerScope::new(
@@ -2119,17 +2144,27 @@ mod tests {
             let token = HandleToken::new(id).unwrap();
             let allowed = state.allow_shadow(&owner, token, true);
             assert_eq!(allowed, expected);
-            state.lights.insert((owner, token), LightEntry {
-                entity: Entity::PLACEHOLDER,
-                casts_shadows: allowed,
-                age: 0.0,
-                spec: LightSpec {
-                    kind: LightKind::Spot, anchor: VfxAnchor::World([0.0; 3]),
-                    direction: Some([1.0, 0.0, 0.0]), color: Rgb::new(1.0, 1.0, 1.0),
-                    intensity: 2.0, radius: 40.0, inner_angle: 0.1, outer_angle: 0.4,
-                    casts_shadows: true, flicker_amplitude: 0.0, flicker_hz: 0.0,
+            state.lights.insert(
+                (owner, token),
+                LightEntry {
+                    entity: Entity::PLACEHOLDER,
+                    casts_shadows: allowed,
+                    age: 0.0,
+                    spec: LightSpec {
+                        kind: LightKind::Spot,
+                        anchor: VfxAnchor::World([0.0; 3]),
+                        direction: Some([1.0, 0.0, 0.0]),
+                        color: Rgb::new(1.0, 1.0, 1.0),
+                        intensity: 2.0,
+                        radius: 40.0,
+                        inner_angle: 0.1,
+                        outer_angle: 0.4,
+                        casts_shadows: true,
+                        flicker_amplitude: 0.0,
+                        flicker_hz: 0.0,
+                    },
                 },
-            });
+            );
         };
         light("a", 1, 1, true);
         light("a", 1, 2, true);
@@ -2145,33 +2180,91 @@ mod tests {
         use fnv_codemod::phase2a::MeshInstanceSpec;
         let (mut app, bridge) = setup_bone_vfx_test_app(0x14, &[]);
         let (owner, token) = (owner("m", 1), HandleToken::new(5).unwrap());
-        let at = |x| MeshTransform { translation: [x, 0.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], scale: 1.0 };
-        let spec = MeshInstanceSpec { asset: "procedural:box".into(), transform: at(0.0), tint: None, visible: false };
-        bridge.apply_action(Phase2aAction::Command(Phase2aCommand::SpawnMeshInstance { owner: owner.clone(), token, spec }));
-        bridge.apply_action(Phase2aAction::Command(Phase2aCommand::UpdateMeshInstance { owner: owner.clone(), token, transform: at(64.0), visible: true }));
+        let at = |x| MeshTransform {
+            translation: [x, 0.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: 1.0,
+        };
+        let spec = MeshInstanceSpec {
+            asset: "procedural:box".into(),
+            transform: at(0.0),
+            tint: None,
+            visible: false,
+        };
+        bridge.apply_action(Phase2aAction::Command(Phase2aCommand::SpawnMeshInstance {
+            owner: owner.clone(),
+            token,
+            spec,
+        }));
+        bridge.apply_action(Phase2aAction::Command(Phase2aCommand::UpdateMeshInstance {
+            owner: owner.clone(),
+            token,
+            transform: at(64.0),
+            visible: true,
+        }));
         app.update();
-        let entity = app.world().resource::<CodemodVfxState>().mesh_root_entity(&owner, token).unwrap();
-        assert_eq!(app.world().get::<Visibility>(entity), Some(&Visibility::Inherited));
-        assert_eq!(app.world().get::<Transform>(entity).unwrap().translation, game_transform_to_bevy(at(64.0)).translation);
+        let entity = app
+            .world()
+            .resource::<CodemodVfxState>()
+            .mesh_root_entity(&owner, token)
+            .unwrap();
+        assert_eq!(
+            app.world().get::<Visibility>(entity),
+            Some(&Visibility::Inherited)
+        );
+        assert_eq!(
+            app.world().get::<Transform>(entity).unwrap().translation,
+            game_transform_to_bevy(at(64.0)).translation
+        );
     }
 
     #[test]
     fn only_the_mesh_that_waits_is_held_with_what_is_asked_of_it() {
         use fnv_codemod::phase2a::MeshInstanceSpec;
         let owner = owner("m", 1);
-        let transform = MeshTransform { translation: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], scale: 1.0 };
+        let transform = MeshTransform {
+            translation: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: 1.0,
+        };
         let [a, b] = [1, 2].map(|n| HandleToken::new(n).unwrap());
         let spawn = |token, asset: &str| {
-            let spec = MeshInstanceSpec { asset: asset.into(), transform, tint: None, visible: true };
-            Phase2aAction::Command(Phase2aCommand::SpawnMeshInstance { owner: owner.clone(), token, spec })
+            let spec = MeshInstanceSpec {
+                asset: asset.into(),
+                transform,
+                tint: None,
+                visible: true,
+            };
+            Phase2aAction::Command(Phase2aCommand::SpawnMeshInstance {
+                owner: owner.clone(),
+                token,
+                spec,
+            })
         };
-        let update = |token| Phase2aAction::Command(Phase2aCommand::UpdateMeshInstance { owner: owner.clone(), token, transform, visible: true });
-        let asked = vec![spawn(a, "slow.glb"), update(a), spawn(b, "read.glb"), update(b)];
+        let update = |token| {
+            Phase2aAction::Command(Phase2aCommand::UpdateMeshInstance {
+                owner: owner.clone(),
+                token,
+                transform,
+                visible: true,
+            })
+        };
+        let asked = vec![
+            spawn(a, "slow.glb"),
+            update(a),
+            spawn(b, "read.glb"),
+            update(b),
+        ];
         let (run, held) = hold_waiting(asked, |_, asset| asset == "slow.glb");
         assert_eq!(run, [spawn(b, "read.glb"), update(b)]);
         assert_eq!(held, [spawn(a, "slow.glb"), update(a)]);
         // Released while it waits: forgotten, and the release still runs.
-        let release = Phase2aAction::Scope(ScopeEvent::OwnerRetired { owner: owner.clone(), reason: fnv_codemod::RetireReason::Unload, targets: vec![], released: vec![] });
+        let release = Phase2aAction::Scope(ScopeEvent::OwnerRetired {
+            owner: owner.clone(),
+            reason: fnv_codemod::RetireReason::Unload,
+            targets: vec![],
+            released: vec![],
+        });
         let (run, held) = hold_waiting([held, vec![release.clone()]].concat(), |_, _| {
             panic!("retired mesh must not restart a read")
         });
@@ -2301,7 +2394,10 @@ mod tests {
         for _ in 0..64 {
             let off = sample_sphere_offset(25.0, &mut rng);
             assert!(off.is_finite());
-            assert!(off.length() <= 25.0 + 1e-4, "offset {off:?} exceeded radius");
+            assert!(
+                off.length() <= 25.0 + 1e-4,
+                "offset {off:?} exceeded radius"
+            );
         }
         assert_eq!(sample_sphere_offset(0.0, &mut rng), Vec3::ZERO);
 
@@ -2373,11 +2469,14 @@ mod tests {
     #[test]
     fn bone_local_offset_avoids_double_rotation_and_zero_scale_panic() {
         // Under WorldRoot (Rx(-90 deg)), bone-local +Z maps to Bevy +Y.
-        let world_root = GlobalTransform::from(Transform::from_rotation(
-            Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
-        ));
+        let world_root = GlobalTransform::from(Transform::from_rotation(Quat::from_rotation_x(
+            -std::f32::consts::FRAC_PI_2,
+        )));
         let pos = world_root.transform_point(Vec3::new(0.0, 0.0, 25.0));
-        assert!((pos - Vec3::new(0.0, 25.0, 0.0)).length() < 1e-4, "pos={pos:?}");
+        assert!(
+            (pos - Vec3::new(0.0, 25.0, 0.0)).length() < 1e-4,
+            "pos={pos:?}"
+        );
 
         // Zero-scaled NIF bone must not panic when transforming local_offset.
         let zero_scale = GlobalTransform::from(
@@ -2419,15 +2518,19 @@ mod tests {
             emit_radius: 0.0,
         };
         let bridge = app.world().resource::<Phase2aBridge>().clone();
-        bridge.apply_action(Phase2aAction::Command(Phase2aCommand::SpawnParticleEmitter {
-            owner: m.clone(),
-            token: tok,
-            spec: base_spec.clone(),
-        }));
+        bridge.apply_action(Phase2aAction::Command(
+            Phase2aCommand::SpawnParticleEmitter {
+                owner: m.clone(),
+                token: tok,
+                spec: base_spec.clone(),
+            },
+        ));
         app.update();
-        assert!(app.world().resource::<CodemodVfxState>().emitters[&(m.clone(), tok)]
-            .resolved_pos
-            .is_some());
+        assert!(
+            app.world().resource::<CodemodVfxState>().emitters[&(m.clone(), tok)]
+                .resolved_pos
+                .is_some()
+        );
 
         // Switching World -> Bone must clear resolved_pos until PostUpdate resolves the bone.
         let mut bone_spec = base_spec.clone();
@@ -2436,11 +2539,13 @@ mod tests {
             bone: "Weapon".into(),
             local_offset: [0.0, 0.0, 5.0],
         };
-        bridge.apply_action(Phase2aAction::Command(Phase2aCommand::UpdateParticleEmitter {
-            owner: m.clone(),
-            token: tok,
-            spec: bone_spec.clone(),
-        }));
+        bridge.apply_action(Phase2aAction::Command(
+            Phase2aCommand::UpdateParticleEmitter {
+                owner: m.clone(),
+                token: tok,
+                spec: bone_spec.clone(),
+            },
+        ));
         app.update();
         assert_eq!(
             app.world().resource::<CodemodVfxState>().emitters[&(m.clone(), tok)].resolved_pos,
@@ -2455,11 +2560,13 @@ mod tests {
             .unwrap()
             .resolved_pos = Some(Vec3::new(1.0, 2.0, 3.0));
         bone_spec.rate = 30.0;
-        bridge.apply_action(Phase2aAction::Command(Phase2aCommand::UpdateParticleEmitter {
-            owner: m.clone(),
-            token: tok,
-            spec: bone_spec,
-        }));
+        bridge.apply_action(Phase2aAction::Command(
+            Phase2aCommand::UpdateParticleEmitter {
+                owner: m.clone(),
+                token: tok,
+                spec: bone_spec,
+            },
+        ));
         app.update();
         assert_eq!(
             app.world().resource::<CodemodVfxState>().emitters[&(m, tok)].resolved_pos,
@@ -2473,7 +2580,7 @@ mod tests {
     ) -> (App, Phase2aBridge) {
         use bevy::time::{TimePlugin, TimeUpdateStrategy};
         use bevy::transform::TransformPlugin;
-        use nvf_assets::actor::{PreparedSkeleton, spawn_actor};
+        use nvf_assets::actor::{spawn_actor, PreparedSkeleton};
         use std::sync::Arc;
         use std::time::Duration;
 
@@ -2727,18 +2834,30 @@ mod tests {
         let (mut app, bridge) = setup_bone_vfx_test_app(1, &[]);
         app.init_resource::<Assets<CodemodPbrMaterial>>();
         app.world_mut().spawn((
-            crate::FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 }, Transform::IDENTITY,
+            crate::FlyCam {
+                yaw: 0.0,
+                pitch: 0.0,
+                speed: 0.0,
+            },
+            Transform::IDENTITY,
         ));
         let emit = |x| {
             let mut spec = test_bone_emitter_spec(1, "Root", [0.0; 3], 0.0);
             spec.anchor = VfxAnchor::World([x, 0.0, 0.0]);
             spec.lifetime = 0.12;
-            bridge.apply_action(Phase2aAction::Command(Phase2aCommand::EmitDust { spec, motion: None, facing_light: false }));
+            bridge.apply_action(Phase2aAction::Command(Phase2aCommand::EmitDust {
+                spec,
+                motion: None,
+                facing_light: false,
+            }));
         };
         app.update();
         emit(9000.0);
         app.update();
-        assert!(app.world().resource::<Assets<CodemodPbrMaterial>>().is_empty());
+        assert!(app
+            .world()
+            .resource::<Assets<CodemodPbrMaterial>>()
+            .is_empty());
         for quality in [DustQuality::Off, DustQuality::Low] {
             app.insert_resource(quality);
             emit(5.0);
@@ -2754,7 +2873,10 @@ mod tests {
             }
             app.update();
             assert_eq!(app.world().resource::<CodemodVfxState>().dust.len(), 384);
-            assert_eq!(app.world().resource::<Assets<CodemodPbrMaterial>>().len(), 384);
+            assert_eq!(
+                app.world().resource::<Assets<CodemodPbrMaterial>>().len(),
+                384
+            );
             for _ in 0..4 {
                 app.update();
             }
@@ -2768,7 +2890,10 @@ mod tests {
         let bone_pos = [10.0, 20.0, 30.0];
         let (mut app, bridge) = setup_bone_vfx_test_app(
             actor,
-            &[("Weapon", Transform::from_translation(Vec3::from_array(bone_pos)))],
+            &[(
+                "Weapon",
+                Transform::from_translation(Vec3::from_array(bone_pos)),
+            )],
         );
 
         let m = owner("vfx-offset-test", 1);
@@ -2777,11 +2902,13 @@ mod tests {
 
         // Frame 1 (first activation): Update does not emit while bone origin is unresolved;
         // PostUpdate resolves [10, 20, 30] + [0, 0, 5].
-        bridge.apply_action(Phase2aAction::Command(Phase2aCommand::SpawnParticleEmitter {
-            owner: m.clone(),
-            token: tok,
-            spec: spec.clone(),
-        }));
+        bridge.apply_action(Phase2aAction::Command(
+            Phase2aCommand::SpawnParticleEmitter {
+                owner: m.clone(),
+                token: tok,
+                spec: spec.clone(),
+            },
+        ));
         app.update();
         let expected_old = nvf_play::space::to_bevy([10.0, 20.0, 35.0]);
         {
@@ -2789,7 +2916,10 @@ mod tests {
             assert_eq!(state.particles_emitted, 0);
             assert!(state.particles.is_empty());
             let resolved = state.emitters[&(m.clone(), tok)].resolved_pos.unwrap();
-            assert!((resolved - expected_old).length() < 1e-4, "resolved={resolved:?}");
+            assert!(
+                (resolved - expected_old).length() < 1e-4,
+                "resolved={resolved:?}"
+            );
         }
 
         // Frame 2: emission occurs at the resolved [0, 0, 5] offset.
@@ -2833,7 +2963,10 @@ mod tests {
             );
             assert_eq!(state.particles.len(), 1);
             let resolved = state.emitters[&(m.clone(), tok)].resolved_pos.unwrap();
-            assert!((resolved - expected_new).length() < 1e-4, "resolved={resolved:?}");
+            assert!(
+                (resolved - expected_new).length() < 1e-4,
+                "resolved={resolved:?}"
+            );
         }
 
         // Frame 4: subsequent emission occurs at the new [0, 0, 25] offset.
@@ -2863,7 +2996,10 @@ mod tests {
                     "Weapon",
                     Transform::from_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
                 ),
-                ("Hand", Transform::from_translation(Vec3::new(100.0, 0.0, 0.0))),
+                (
+                    "Hand",
+                    Transform::from_translation(Vec3::new(100.0, 0.0, 0.0)),
+                ),
             ],
         );
 
@@ -2872,11 +3008,13 @@ mod tests {
         let mut spec = test_bone_emitter_spec(actor, "Weapon", [0.0, 0.0, 5.0], 20.0);
 
         // Frame 1: first activation defers emission until PostUpdate resolves rotated bone+offset.
-        bridge.apply_action(Phase2aAction::Command(Phase2aCommand::SpawnParticleEmitter {
-            owner: m.clone(),
-            token: tok,
-            spec: spec.clone(),
-        }));
+        bridge.apply_action(Phase2aAction::Command(
+            Phase2aCommand::SpawnParticleEmitter {
+                owner: m.clone(),
+                token: tok,
+                spec: spec.clone(),
+            },
+        ));
         app.update();
         // Rx(+90 deg) in game space maps local [0, 0, 5] -> [0, -5, 0], which in Bevy space is [0, 0, 5].
         let expected_rot_5 = Vec3::new(0.0, 0.0, 5.0);
@@ -2884,12 +3022,18 @@ mod tests {
             let state = app.world().resource::<CodemodVfxState>();
             assert_eq!(state.particles_emitted, 0);
             let resolved = state.emitters[&(m.clone(), tok)].resolved_pos.unwrap();
-            assert!((resolved - expected_rot_5).length() < 1e-4, "resolved={resolved:?}");
+            assert!(
+                (resolved - expected_rot_5).length() < 1e-4,
+                "resolved={resolved:?}"
+            );
         }
 
         // Frame 2: emits 1 particle at rotated [0, 0, 5].
         app.update();
-        assert_eq!(app.world().resource::<CodemodVfxState>().particles_emitted, 1);
+        assert_eq!(
+            app.world().resource::<CodemodVfxState>().particles_emitted,
+            1
+        );
 
         // Frame 3: rate/color-only update with unchanged actor, bone, and local_offset
         // must preserve continuity and emit immediately on the same frame.
@@ -3007,7 +3151,10 @@ mod tests {
         let actor = 0x2002;
         let (mut app, bridge) = setup_bone_vfx_test_app(
             actor,
-            &[("Weapon", Transform::from_translation(Vec3::new(10.0, 20.0, 30.0)))],
+            &[(
+                "Weapon",
+                Transform::from_translation(Vec3::new(10.0, 20.0, 30.0)),
+            )],
         );
 
         let m = owner("vfx-signed-zero-test", 1);
@@ -3015,18 +3162,26 @@ mod tests {
         let mut spec = test_bone_emitter_spec(actor, "Weapon", [0.0, 0.0, 5.0], 20.0);
 
         // Frame 1: resolve initial [0.0, 0.0, 5.0] offset in PostUpdate.
-        bridge.apply_action(Phase2aAction::Command(Phase2aCommand::SpawnParticleEmitter {
-            owner: m.clone(),
-            token: tok,
-            spec: spec.clone(),
-        }));
+        bridge.apply_action(Phase2aAction::Command(
+            Phase2aCommand::SpawnParticleEmitter {
+                owner: m.clone(),
+                token: tok,
+                spec: spec.clone(),
+            },
+        ));
         app.update();
         let expected = nvf_play::space::to_bevy([10.0, 20.0, 35.0]);
-        assert_eq!(app.world().resource::<CodemodVfxState>().particles_emitted, 0);
+        assert_eq!(
+            app.world().resource::<CodemodVfxState>().particles_emitted,
+            0
+        );
 
         // Frame 2: confirm baseline emission at [0.0, 0.0, 5.0].
         app.update();
-        assert_eq!(app.world().resource::<CodemodVfxState>().particles_emitted, 1);
+        assert_eq!(
+            app.world().resource::<CodemodVfxState>().particles_emitted,
+            1
+        );
 
         // Frames 3..6: alternating signed-zero equivalent offsets must keep resolved_pos
         // and emit one additional particle at the expected position on every frame.
@@ -3057,7 +3212,10 @@ mod tests {
                 "signed-zero equivalent local_offset {local_offset:?} must not clear resolved_pos or drop emission"
             );
             let resolved = state.emitters[&(m.clone(), tok)].resolved_pos.unwrap();
-            assert!((resolved - expected).length() < 1e-4, "resolved={resolved:?}");
+            assert!(
+                (resolved - expected).length() < 1e-4,
+                "resolved={resolved:?}"
+            );
             let p = &state.particles[idx + 1];
             assert!((p.pos - expected).length() < 1e-4, "pos={:?}", p.pos);
             let tf = app.world().get::<Transform>(p.entity).unwrap();
