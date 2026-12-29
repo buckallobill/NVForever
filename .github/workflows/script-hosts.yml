@@ -1,0 +1,63 @@
+name: script-hosts
+# Fork only: rebuilds the bundled Luau host for several branches with the compiler ci.yml's codemod-wasm job pins.
+on:
+  push:
+    branches: [ghb/wasm-all]
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        include:
+          - { name: peer-poses-ortho, sha: af7ec5502a1d6d1a35844c554a43ed23b9c7409f }
+          - { name: activate-prompt, sha: 9336cabff97c3169caf6c9eb0bc0af356928a08c }
+          - { name: big-integers, sha: 4391c9f4d2904a4973e227c3d249e891a0ac0062 }
+          - { name: container-rules, sha: 29a13057bc32c69a11db5dd9986ce6f01327fd62 }
+          - { name: controls-hud, sha: d71612beafd980cae53e9066d83057dcc90ba7d3 }
+          - { name: dust-puff, sha: 3460e1b0c04584c05fd1bf145dcdfdafa850bb55 }
+          - { name: face-donor, sha: 1e94b899674d2e6989bdf75663ea573cc967f1de }
+          - { name: game-events, sha: 5f602c47dc9fbb9c6fd08f2d48d16c224e2f4951 }
+          - { name: part-drawing, sha: 887ac28356e76c5f19e8fc3fc2a2c0cbc11abcf7 }
+          - { name: radio-source, sha: 58bca28b97e3751abd604348a6e040b72f6119d3 }
+          - { name: vehicle-hits, sha: 48a10e572e324d9a163ac86268ab772808e79d0a }
+          - { name: vehicle-setup, sha: 6b730fc05c244837acc415381dcc9361f1c64874 }
+          - { name: world-reads, sha: b83472f808c306bcc12c7070492622673ebb1fd6 }
+    env:
+      WASI_SDK_VERSION: "34.0"
+      WASI_SDK_SHA256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.sha }}
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: "1.100.1"
+          targets: wasm32-wasip2
+      - name: Fetch and verify pinned WASI SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          url="https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-${WASI_SDK_VERSION}-x86_64-linux.tar.gz"
+          curl --fail --location --retry 3 "$url" --output "$RUNNER_TEMP/wasi-sdk.tar.gz"
+          echo "$WASI_SDK_SHA256  $RUNNER_TEMP/wasi-sdk.tar.gz" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/wasi-sdk"
+          tar -xzf "$RUNNER_TEMP/wasi-sdk.tar.gz" -C "$RUNNER_TEMP/wasi-sdk" --strip-components=1
+          echo "WASI_SDK_PATH=$RUNNER_TEMP/wasi-sdk" >> "$GITHUB_ENV"
+      - run: bash tools/codemod_wasm/build.sh
+      - name: Compare with the tracked files
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          mapfile -t licenses < <(find "${CARGO_HOME:-$HOME/.cargo}/registry/src" -path '*/foldhash-0.2.0/LICENSE' -type f)
+          python3 tools/codemod_wasm/verify.py --built "$RUNNER_TEMP/codemod-wasm-output" --foldhash-license "${licenses[0]}" --report "$RUNNER_TEMP/codemod-wasm-output/verification.json"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: host-${{ matrix.name }}
+          path: ${{ runner.temp }}/codemod-wasm-output/
+          retention-days: 7
