@@ -433,6 +433,27 @@ fn crosshair_prompt_suppression_retains_both_strings_with_eager_and_deferred_hud
 }
 
 #[test]
+fn a_mod_can_hide_the_tile_prompt_without_losing_the_target() {
+    use crate::codemod_p2b::ControlConsumeState;
+
+    for eager in [false, true] {
+        let mut app = item_prompt_scene();
+        hud_snapshot(&mut app, eager, None);
+        set_ray_target(&mut app, None, Some(COLA));
+        app.update();
+        let mut held = ControlConsumeState::default();
+        assert!(held.consume_control("sample", "prompt"));
+        app.insert_resource(held);
+        assert!(!crate::tiles::settle_hud_for_test(app.world_mut(), eager));
+        assert!(target(&app).is_some());
+        app.world_mut()
+            .resource_mut::<ControlConsumeState>()
+            .clear_frame();
+        assert!(crate::tiles::settle_hud_for_test(app.world_mut(), eager));
+    }
+}
+
+#[test]
 fn crosshair_prompt_suppression_preserves_explicit_callback_writes() {
     for eager in [false, true] {
         let mut app = item_prompt_scene();

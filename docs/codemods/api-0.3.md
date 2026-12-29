@@ -289,6 +289,25 @@ Perform the action in `on_dialogue_choice` and return `{ close = true }`.
 If the response includes a timed line, the dialogue closes after the line.
 See [the choice handler](../../engine/nvf-play/src/codemod_p2c.rs#L2312-L2364).
 
+## Holding the activation prompt and pause key
+
+[design] With `input.bind`, register an action once with
+`input.register_action("dismiss", "Escape")` (`"Esc"` also works). In the gameplay tick:
+
+```luau
+if menu_open and input.just_pressed("dismiss") then menu_open = false end
+if menu_open then
+    input.consume_control("prompt")
+    input.consume_control("pause")
+end
+```
+
+`prompt` hides the game's activation prompt for this draw. Activate still works.
+`pause` applies to the next frame's pause key in gameplay, so closing the mod's
+menu does not also pause. Renew each request only while needed. The third pause
+press gets through if each gap is at most three real seconds. Leaving gameplay
+or unloading the owner releases its holds.
+
 ## Live session & input ergonomics
 
 - **In-game live enable/disable (`sync_live_session`):** toggling a code mod on

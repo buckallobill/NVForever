@@ -872,7 +872,7 @@ fn draw(
     (combat, hostile, bar, camera, time, dynamic, control): (Option<Res<crate::combat::Combat>>, Option<Res<crate::hud_target::AimHostile>>, Option<Res<crate::hud_target::HudTarget>>, Query<&Projection, With<crate::PlayerCamera>>, Res<Time>, Option<Res<DynamicCrosshair>>, Option<Res<crate::control::PlayerControl>>),
     (mut spread, mut tile_logged, mut info_logged): (Local<f32>, Local<Option<bool>>, Local<Option<bool>>),
     mut logged: Local<(bool, i32, bool, Option<String>, Option<bool>, Option<String>, Option<CrosshairStyle>, Option<bool>)>,
-    (locks, bindings, creator, sights, scope, driven, kill_cam, tweaks, vats): (
+    (locks, bindings, creator, sights, scope, driven, kill_cam, tweaks, vats, consumed): (
         Option<Res<ControlLocks>>,
         Option<Res<crate::bindings::Bindings>>,
         Option<Res<crate::creator::CreatorMenu>>,
@@ -882,6 +882,7 @@ fn draw(
         Option<Res<crate::kill_cam::KillCam>>,
         Option<Res<crate::tweaks::TweakSettings>>,
         Option<Res<crate::vats_mode::VatsMode>>,
+        Option<Res<crate::codemod_p2b::ControlConsumeState>>,
     ),
     data: Option<Res<GameData>>,
     mut images: ResMut<Assets<Image>>,
@@ -1112,7 +1113,15 @@ fn draw(
     // Quick Loot's list stands for the prompt while it shows (`crate::quick_loot`);
     // a HUD mod that hides or moves `HUDMainMenu/Info` (or `InfoWrap`) offscreen
     // suppresses the hand-built prompt so no duplicate draws alongside its replacement.
-    let want = target.0.as_ref().filter(|t| !info_hidden && !locks.rollover && t.prompted() && !barred(t) && !crate::quick_loot::holds_input()).map(|t| {
+    let hide_prompt = consumed.as_deref().is_some_and(|c| c.holds_prompt_off());
+    let want = target.0.as_ref().filter(|t| {
+        !hide_prompt
+            && !info_hidden
+            && !locks.rollover
+            && t.prompted()
+            && !barred(t)
+            && !crate::quick_loot::holds_input()
+    }).map(|t| {
         let claim = p2c.as_deref().and_then(|b| b.second_action_for(t.form_id));
         let own = Prompt::bound(t, &sim, bindings.as_deref()).with_second(t, campfires.as_deref(), bindings.as_deref());
         // The Tweaks tab's crosshair key hides the prompt with the crosshair (`Root` above).

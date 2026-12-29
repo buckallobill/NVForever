@@ -1397,6 +1397,7 @@ pub(crate) struct Drawn {
     /// ITR texture transforms, and scale are all unchanged (compass strip heading updates
     /// separately via `scroll()`) [design].
     hidden_parts: [bool; 6],
+    prompt_hidden: bool,
     hud_cache: Option<HudCacheKey>,
     /// True when the last `paint()` deferred a `texmod::shift_in_place` bake to the next
     /// frame, preventing `hud()` from skipping the retry [design].
@@ -1748,6 +1749,7 @@ fn origins(ui: &Ui, menu: TileId) -> (usize, usize) {
 #[derive(SystemParam)]
 pub(crate) struct View<'w, 's> {
     render_fx: Option<Res<'w, crate::codemod_p3c::Phase3cBridge>>,
+    consumed: Option<Res<'w, crate::codemod_p2b::ControlConsumeState>>,
     menus: Option<Res<'w, TileMenus>>,
     readability: Option<Res<'w, crate::menu_readability::MenuReadability>>,
     hud: Option<Res<'w, HudView>>,
@@ -2416,6 +2418,17 @@ pub(super) fn archived_names<'a>(ui: &Ui, menu: TileId, files: &dyn fnv_ui::Sour
     kept.as_ref().and_then(|(_, names)| names.as_ref())
 }
 
+fn hud_omissions(ui: &Ui, hide_prompt: bool) -> Vec<TileId> {
+    let mut kept = kept_pieces(ui);
+    if hide_prompt {
+        let info = ui
+            .find_tile("HUDMainMenu/Info")
+            .or_else(|| ui.find_tile("HUDMainMenu/InfoWrap/Info"));
+        kept.extend(info);
+    }
+    kept
+}
+
 /// The HUD's pieces (T5's mods' tiles, or with `[UI] TileMenus=HUDMainMenu` the whole menu)
 /// drawn ([`paint`]).
 #[allow(clippy::too_many_arguments)]
@@ -2436,6 +2449,16 @@ fn hud(commands: &mut Commands, script: &ScriptState, view: &View, kit: &mut Fon
     });
     let hidden = ["hp", "ap", "ammo", "compass", "sneak", "crosshair"]
         .map(|part| view.render_fx.as_deref().is_some_and(|b| b.hud_hidden(part)));
+    // Scripts can take the prompt after the tile snapshot but before this draw.
+    let hide_prompt = whole
+        && view
+            .consumed
+            .as_deref()
+            .is_some_and(|c| c.holds_prompt_off());
+    if drawn.prompt_hidden != hide_prompt {
+        drawn.hud_cache = None;
+        drawn.prompt_hidden = hide_prompt;
+    }
     let filtered = hidden.contains(&true);
     if drawn.hidden_parts == hidden && hud_key.is_some() && !drawn.tex_waiting && drawn.hud_cache == hud_key {
         return;
@@ -2465,7 +2488,7 @@ fn hud(commands: &mut Commands, script: &ScriptState, view: &View, kit: &mut Fon
                     info!("{}", drawn_line(file, code, &KEPT_PIECES));
                     drawn.told = true;
                 }
-                let kept = kept_pieces(ui);
+                let kept = hud_omissions(ui, hide_prompt);
                 pieces_with_fonts(ui, menu, &measured, &resolve, Select::Whole { kept: &kept, strip: ui.find_tile(STRIP_TILE) }, t15)
             } else {
                 let vanilla = files.and_then(|files| archived_names(ui, menu, files, &mut drawn.vanilla));
@@ -3527,7 +3550,10 @@ mod tests {
         let (mut ui, src, menu) = vanilla_hud();
         // Off (T5): none of them.
         assert_eq!(pieces(&ui, menu, &plain, Select::Mods { vanilla: None, by_locus: false }, false).0, Vec::new());
-        let kept = [ui.find_tile("HUDMainMenu/Info").unwrap()];
+        let info = ui.find_tile("HUDMainMenu/Info").unwrap();
+        assert!(!hud_omissions(&ui, false).contains(&info));
+        let kept = hud_omissions(&ui, true);
+        assert!(kept.contains(&info));
         let strip = ui.find_tile("HUDMainMenu/HitPoints/compass_window");
         let whole = |ui: &Ui| pieces(ui, menu, &plain, Select::Whole { kept: &kept, strip }, false);
         let (drawn, roots) = whole(&ui);
