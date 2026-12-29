@@ -2110,29 +2110,77 @@ pub fn parse_control_name(name: &str) -> Option<Control> {
 }
 
 /// Per-frame vanilla control intercept state (`consume_control(owner, control_name)`).
-/// Cleared automatically every frame in `PreUpdate` AND on owner retirement so no vanilla
-/// control can ever remain permanently suppressed!
+/// Scripts run after input and before the HUD and pause menu. A prompt request
+/// applies to this draw. A pause request applies to the next input sample.
 #[derive(Resource, Debug, Default, Clone)]
 pub struct ControlConsumeState {
     wheel: [bool; 2],
     entries: Vec<(String, Control)>,
+    prompt: Vec<String>,
+    pause: PauseHold,
+}
+
+#[derive(Debug, Default, Clone)]
+struct PauseHold {
+    asked: Vec<String>,
+    held: Vec<String>,
+    presses: u8,
+    last: f64,
 }
 
 impl ControlConsumeState {
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && !self.wheel.contains(&true)
+        self.entries.is_empty()
+            && !self.wheel.contains(&true)
+            && self.prompt.is_empty()
+            && self.pause.asked.is_empty()
+            && self.pause.held.is_empty()
     }
 
     pub fn wheel_consumed(&self, delta: f32) -> bool {
         delta != 0.0 && self.wheel[usize::from(delta > 0.0)]
     }
 
+    pub fn holds_prompt_off(&self) -> bool {
+        !self.prompt.is_empty()
+    }
+
+    /// Count only presses that would otherwise open pause. The third gets through
+    /// if consecutive presses are at most three real seconds apart [design].
+    pub fn takes_pause_press(&mut self, now: f64) -> bool {
+        let pause = &mut self.pause;
+        if pause.held.is_empty() {
+            return false;
+        }
+        if now - pause.last > 3.0 {
+            pause.presses = 0;
+        }
+        pause.last = now;
+        if pause.presses >= 2 {
+            pause.presses = 0;
+            return false;
+        }
+        pause.presses += 1;
+        true
+    }
+
     /// Suppress a named vanilla [`Control`] for the current frame only.
     pub fn consume_control(&mut self, owner: &str, control_name: &str) -> bool {
-        let Some(control) = parse_control_name(control_name) else {
+        if owner.is_empty() {
             return false;
+        }
+        let name = control_name.trim();
+        let holders = if name.eq_ignore_ascii_case("prompt") {
+            &mut self.prompt
+        } else if name.eq_ignore_ascii_case("pause") {
+            &mut self.pause.asked
+        } else {
+            return parse_control_name(name).is_some_and(|control| self.consume(owner, control));
         };
-        self.consume(owner, control)
+        if !holders.iter().any(|o| o == owner) {
+            holders.push(owner.to_owned());
+        }
+        true
     }
 
     /// Suppress `control` for the current frame only.
@@ -2151,17 +2199,31 @@ impl ControlConsumeState {
         self.entries.iter().any(|(_, c)| *c == control)
     }
 
-    /// Clear all per-frame suppressions (runs automatically every `PreUpdate`).
+    /// After activation, keep last frame's pause request through the UI pass,
+    /// even when the mod closes its menu on this press and stops asking.
     pub fn clear_frame(&mut self) {
         self.wheel = [false; 2];
         self.entries.clear();
+        self.prompt.clear();
+        std::mem::swap(&mut self.pause.held, &mut self.pause.asked);
+        self.pause.asked.clear();
     }
 
     /// Retire all suppressions owned by `owner`.
     pub fn retire_owner(&mut self, owner: &str) -> usize {
         let before = self.entries.len();
         self.entries.retain(|(o, _)| o != owner);
-        before - self.entries.len()
+        let mut removed = before - self.entries.len();
+        for holders in [
+            &mut self.prompt,
+            &mut self.pause.asked,
+            &mut self.pause.held,
+        ] {
+            let before = holders.len();
+            holders.retain(|o| o != owner);
+            removed += before - holders.len();
+        }
+        removed
     }
 }
 
@@ -2181,9 +2243,22 @@ fn restore_consumed(input: Res<DynamicInputRegistry>, mut consumed: ResMut<Contr
     publish_consumed(&input, &mut consumed);
 }
 
-fn clear_consumed_controls(mut consumed: ResMut<ControlConsumeState>) {
-    if !consumed.is_empty() {
+fn drop_consumed_controls(mut consumed: ResMut<ControlConsumeState>) {
+    *consumed = ControlConsumeState::default();
+}
+
+fn clear_consumed_controls(
+    mut consumed: ResMut<ControlConsumeState>,
+    script: Option<Res<crate::script::ScriptState>>,
+) {
+    if consumed.is_empty() {
+        return;
+    }
+    if crate::codemods::host_active_or_standalone(script) {
         consumed.clear_frame();
+    } else {
+        // The last host went away before it could publish owner retirements.
+        drop_consumed_controls(consumed);
     }
 }
 
@@ -2281,7 +2356,7 @@ impl Plugin for CodemodPhase2bPlugin {
                 restore_camera_cosmetics.run_if(crate::codemods::host_active_or_standalone),
             )
             .add_systems(OnEnter(PlayState::Playing), restore_consumed)
-            .add_systems(OnExit(PlayState::Playing), clear_consumed_controls)
+            .add_systems(OnExit(PlayState::Playing), drop_consumed_controls)
             .add_systems(
                 Update,
                 (
@@ -2295,10 +2370,12 @@ impl Plugin for CodemodPhase2bPlugin {
             )
             .add_systems(
                 Update,
-                (observe_weapon_fire, clear_consumed_controls)
+                (
+                    observe_weapon_fire.run_if(crate::codemods::host_active_or_standalone),
+                    clear_consumed_controls,
+                )
                     .after(PlaySet::Activation)
-                    .before(PlaySet::Scripts)
-                    .run_if(crate::codemods::host_active_or_standalone),
+                    .before(PlaySet::Scripts),
             )
             .add_systems(
                 Update,
@@ -2325,10 +2402,13 @@ impl Plugin for CodemodPhase2bPlugin {
 }
 
 fn clear_body_visibility_on_travel(
+    mut consumed: ResMut<ControlConsumeState>,
     travels: Option<MessageReader<crate::Travel>>,
     mut camera: ResMut<CameraLayerState>,
 ) {
     if travels.is_some_and(|mut r| r.read().count() > 0) {
+        consumed.prompt.clear();
+        consumed.pause = PauseHold::default();
         camera.clear_body_visibility_overrides();
     }
 }
@@ -2576,6 +2656,7 @@ pub fn parse_dynamic_bind(raw: &str) -> Option<DynamicBind> {
         "9" | "digit9" => Some(KeyCode::Digit9),
         "space" => Some(KeyCode::Space),
         "tab" => Some(KeyCode::Tab),
+        "escape" | "esc" => Some(KeyCode::Escape),
         "enter" | "return" => Some(KeyCode::Enter),
         "shiftleft" | "lshift" | "leftshift" => Some(KeyCode::ShiftLeft),
         "shiftright" | "rshift" | "rightshift" => Some(KeyCode::ShiftRight),
@@ -4318,6 +4399,63 @@ mod tests {
     }
 
     #[test]
+    fn prompt_holds_expire_without_taking_activate() {
+        let mut c = ControlConsumeState::default();
+        assert!(!c.holds_prompt_off() && !c.consume_control("", "prompt"));
+        assert!(c.consume_control("one", " Prompt "));
+        assert!(c.consume_control("one", "prompt"));
+        assert!(c.consume_control("two", "prompt"));
+        assert_eq!(c.retire_owner("one"), 1);
+        assert!(c.holds_prompt_off() && !c.is_consumed(Control::Activate));
+        c.clear_frame();
+        assert!(!c.holds_prompt_off() && c.is_empty());
+        assert!(c.consume_control("two", "prompt"));
+        c.retire_owner("two");
+        assert!(c.is_empty());
+    }
+
+    #[test]
+    fn pause_belongs_to_the_menu_that_asked_before_the_press() {
+        for key in ["Escape", "Esc"] {
+            assert_eq!(
+                parse_dynamic_bind(key).and_then(|b| b.key),
+                Some(KeyCode::Escape)
+            );
+        }
+        let mut c = ControlConsumeState::default();
+        assert!(!c.takes_pause_press(0.0) && !c.consume_control("", "pause"));
+        assert!(c.consume_control("one", " PAUSE "));
+        assert!(!c.takes_pause_press(0.0));
+        c.clear_frame();
+        assert!(c.takes_pause_press(1.0));
+        c.clear_frame();
+        assert!(!c.takes_pause_press(1.1) && c.is_empty());
+
+        c.consume_control("one", "pause");
+        c.consume_control("two", "pause");
+        c.clear_frame();
+        c.consume_control("one", "pause");
+        assert_eq!(c.retire_owner("one"), 2);
+        assert!(c.takes_pause_press(10.0));
+        c.retire_owner("two");
+        assert!(!c.takes_pause_press(10.1) && c.is_empty());
+        assert!(!c.is_consumed(Control::MenuMode));
+    }
+
+    #[test]
+    fn a_stuck_menu_cannot_keep_the_third_pause_press() {
+        let mut c = ControlConsumeState::default();
+        let mut press = |now| {
+            c.consume_control("stuck", "pause");
+            c.clear_frame();
+            c.takes_pause_press(now)
+        };
+        assert!(press(0.0) && press(0.5) && !press(1.0));
+        assert!(press(10.0) && press(12.0) && !press(14.0));
+        assert!(press(20.0) && press(24.0) && press(28.0));
+    }
+
+    #[test]
     fn camera_full_pose_takeover_and_movement_lock_revert_cleanly() {
         let mut cam = CameraLayerState::default();
         assert!(!cam.locks_player_movement());
@@ -4413,6 +4551,8 @@ mod tests {
             // Frame 4: assert again before leaving PlayState::Playing.
             if harness.frame == 1 || harness.frame == 4 {
                 assert!(consumed.consume_control("dodge_mod", "Jump"));
+                assert!(consumed.consume_control("dodge_mod", "prompt"));
+                assert!(consumed.consume_control("dodge_mod", "pause"));
             }
         }
 

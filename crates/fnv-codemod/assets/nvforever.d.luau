@@ -555,11 +555,15 @@ declare physics: {
 declare input: {
     set_input_consumed: (name: string, consumed: boolean) -> (boolean?, HostError?),
     set_bind_consumed: (name: string, consumed: boolean) -> (boolean?, HostError?),
+    -- input.bind: Escape and Esc both name the Escape key.
     register_action: (name: string, default_bind: string) -> (OwnedHandle?, HostError?),
     is_pressed: (name: string) -> boolean,
     just_pressed: (name: string) -> boolean,
     just_released: (name: string) -> boolean,
     axis: (kind: AxisKind) -> number,
+    -- input.bind: "prompt" hides this frame's prompt without taking Activate.
+    -- "pause" holds the next frame's pause key (Escape or controller Start).
+    -- The third press gets through when each gap is at most three real seconds.
     consume_control: (control_name: string) -> (boolean?, HostError?),
 }
 
