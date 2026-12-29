@@ -1277,17 +1277,26 @@ impl Coop {
     /// request itself carries a preferred marker, which can be anywhere on the vehicle.
     pub(crate) fn guest_can_board(
         &self, id: u8, here: &Location, now: f32, center: Vec3, frame: Quat, half: Vec3,
-    ) -> bool {
+    ) -> Result<(), &'static str> {
         let Some((at, state)) = self.peers.get(&id).filter(|p| !p.lost).and_then(|p| p.samples.back()) else {
-            return false;
+            return Err("host has no player position");
         };
-        if !(0.0..=0.5).contains(&(now - *at)) || state.loading()
-            || state.has(flag::DOWN) || state.place != place_of(here)
-        {
-            return false;
+        if !(0.0..=0.5).contains(&(now - *at)) {
+            return Err("host needs a recent player position");
+        }
+        if state.loading() {
+            return Err("still loading");
+        }
+        if state.has(flag::DOWN) {
+            return Err("you are down");
+        }
+        if state.place != place_of(here) {
+            return Err("vehicle is in another area");
         }
         let local = frame.inverse() * (Vec3::from_array(state.feet) - center);
-        local.distance(local.clamp(-half, half)) <= nvf_play::VEHICLE_USE_RANGE
+        (local.distance(local.clamp(-half, half)) <= nvf_play::VEHICLE_USE_RANGE)
+            .then_some(())
+            .ok_or("too far from the vehicle")
     }
 
     /// A guest's: where the host's player is, as last heard (the quest pilot's follower,
@@ -7730,19 +7739,26 @@ mod tests {
             let turned = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
             host.guest_can_board(1, &here, now, Vec3::ZERO, turned, Vec3::new(20., 90., 30.))
         };
-        assert!(!can_board(&host, 1.0));
+        assert_eq!(can_board(&host, 1.0), Err("host has no player position"));
         let sample = |place, x| (1.0, PlayerState::at(place, [x, 0., 0.], 0.0));
         host.peers.entry(1).or_default().samples.push_back(sample(Place::Exterior(7), 220.));
-        assert!(can_board(&host, 1.1), "beside the rotated chassis");
-        assert!(!can_board(&host, 1.6), "stale");
-        host.peers.get_mut(&1).unwrap().samples.push_back(sample(Place::Interior(7), 0.));
-        assert!(!can_board(&host, 1.1), "another space");
+        assert_eq!(can_board(&host, 1.1), Ok(()), "beside the rotated chassis");
+        assert_eq!(
+            can_board(&host, 1.6),
+            Err("host needs a recent player position")
+        );
+        host.peers
+            .get_mut(&1)
+            .unwrap()
+            .samples
+            .push_back(sample(Place::Interior(7), 0.));
+        assert_eq!(can_board(&host, 1.1), Err("vehicle is in another area"));
         host.peers.get_mut(&1).unwrap().samples.push_back(sample(Place::Exterior(7), 5000.));
-        assert!(!can_board(&host, 1.1), "a distant guest cannot take even an empty driver seat");
+        assert_eq!(can_board(&host, 1.1), Err("too far from the vehicle"));
         let (at, mut down) = sample(Place::Exterior(7), 0.);
         down.flags |= flag::DOWN;
         host.peers.get_mut(&1).unwrap().samples.push_back((at, down));
-        assert!(!can_board(&host, 1.1), "an earlier Enter arrived after death");
+        assert_eq!(can_board(&host, 1.1), Err("you are down"));
     }
 
     /// A player who opens their Pip-Boy in a vehicle's seat keeps the pose of that seat here;

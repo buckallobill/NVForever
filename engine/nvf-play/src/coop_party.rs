@@ -148,7 +148,31 @@ const T_GATE_COMMIT: u8 = 21;
 #[repr(u8)]
 pub enum GateNotice { Host = 1, Foot = 2, Room = 3, Locked = 4, Retry = 5 }
 
+/// Keep the local decision separate from the small, stable wire vocabulary.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct GateFailure {
+    pub notice: GateNotice,
+    pub reason: std::borrow::Cow<'static, str>,
+}
+
+impl GateFailure {
+    fn log(self, peer: u8, seq: u32, door: u32) -> GateNotice {
+        info!(
+            "mounted gate {door:08X} guest {peer} seq {seq} refused ({:?}): {}",
+            self.notice, self.reason
+        );
+        self.notice
+    }
+}
+
 impl GateNotice {
+    pub(crate) fn because(self, reason: impl Into<std::borrow::Cow<'static, str>>) -> GateFailure {
+        GateFailure {
+            notice: self,
+            reason: reason.into(),
+        }
+    }
+
     fn line(self) -> String {
         match self {
             Self::Host => tr("The host has to come along in the car."),
@@ -639,6 +663,7 @@ impl Held {
             return;
         }
         let Some((_, door)) = self.grants.get(&peer).copied().filter(|g| g.0 == seq) else {
+            info!("solo gate guest {peer} seq {seq} refused: no matching grant");
             refuse_gate(tables, peer, seq, GateNotice::Retry);
             return;
         };
@@ -825,8 +850,23 @@ fn talks(
             if tables.gate_peers.contains(&0) && held.riding.is_none()
                 && rt.game.party.menu.waiting.is_none() && rt.game.message_box.as_ref().is_none_or(|b| !b.waiting()) {
                 held.outbound = Some((seat, None));
-            } else if held.riding.is_none() {
-                if let Some(c) = corner.as_deref_mut() { c.push(GateNotice::Retry.line().into()); }
+            } else {
+                let why = if !tables.gate_peers.contains(&0) {
+                    "gate protocol unavailable"
+                } else if held.riding.is_some() {
+                    "request already active"
+                } else if rt.game.party.menu.waiting.is_some() {
+                    "waiting for menu reply"
+                } else {
+                    "message box open"
+                };
+                info!(
+                    "mounted gate {:08X} guest refused locally: {why}",
+                    seat.door
+                );
+                if let Some(c) = corner.as_deref_mut().filter(|_| held.riding.is_none()) {
+                    c.push(GateNotice::Retry.line().into());
+                }
             }
         }
     }
@@ -844,15 +884,30 @@ fn talks(
     });
     let Some(bridge) = bridge.as_deref() else {
         for ask in held.gates.drain(..) {
+            info!(
+                "mounted gate {:08X} guest {} seq {} refused: bridge unavailable",
+                ask.door, ask.from, ask.seq
+            );
             refuse_gate(tables, ask.from, ask.seq, GateNotice::Retry);
         }
         for (peer, seq, exit) in std::mem::take(&mut held.decisions) {
             if let Some(exit) = exit {
+                if held.grants.get(&peer).is_some_and(|g| g.0 == seq) {
+                    info!("solo gate guest {peer} seq {seq} refused: bridge lost before commit");
+                }
                 held.settle_commit(tables, peer, seq, exit, false);
             }
         }
+        if let Some((peer, seq, door, _)) = &held.placing {
+            info!("mounted gate {door:08X} guest {peer} seq {seq} refused: bridge lost before placement");
+        }
         held.settle_placement(tables, false);
-        held.outbound = None;
+        if let Some((seat, _)) = held.outbound.take() {
+            info!(
+                "mounted gate {:08X} guest refused locally: bridge lost before send",
+                seat.door
+            );
+        }
         return;
     };
     let placed = bridge.take_gate_placed();
@@ -860,6 +915,11 @@ fn talks(
     if let Some(&(peer, seq, ..)) = held.placing.as_ref() {
         let owner = Some((peer, seq));
         if placed == owner || blocked == owner || !bridge.gate_busy() {
+            if placed != owner && blocked != owner {
+                info!(
+                    "mounted gate guest {peer} seq {seq} refused: transfer ended without placement"
+                );
+            }
             held.settle_placement(tables, placed == owner);
         }
     } else if let Some((peer, seq)) = blocked {
@@ -868,9 +928,17 @@ fn talks(
         }
     }
     if let Some((seat, choice)) = held.outbound.take() {
-        let sent = bridge.gate_current(sim, seat) && with_world(rt, sim, |rt| {
-            send_gate(&mut rt.game, tables, &mut held, seat, choice)
-        });
+        let sent = if bridge.gate_current(sim, seat) {
+            with_world(rt, sim, |rt| {
+                send_gate(&mut rt.game, tables, &mut held, seat, choice)
+            })
+        } else {
+            info!(
+                "mounted gate {:08X} guest refused locally: seat or door no longer current",
+                seat.door
+            );
+            false
+        };
         if !sent {
             if let Some(c) = corner.as_deref_mut() { c.push(GateNotice::Retry.line().into()); }
             if let Some((seq, _)) = held.riding.take().filter(|_| tables.gate_peers.contains(&0)) {
@@ -904,22 +972,35 @@ fn talks(
         }
         let result = (|| {
             let retry = GateNotice::Retry;
-            let reservation = bridge.take_solo(peer, seq).ok_or(retry)?;
+            let reservation = bridge
+                .take_solo(peer, seq)
+                .ok_or(retry.because("no matching reservation"))?;
             if !tables.host || !tables.gate_peers.contains(&peer) {
-                return Err(retry);
+                return Err(retry.because("gate agreement lost"));
             }
             let mut env = GateWorld {
                 bike_panel: None,
-                phys: phys.as_deref_mut().ok_or(retry)?, stage: stage.as_deref_mut(),
-                play: play.as_deref().ok_or(retry)?, data: data.as_deref(),
+                phys: phys
+                    .as_deref_mut()
+                    .ok_or(retry.because("host physics lost"))?,
+                stage: stage.as_deref_mut(),
+                play: play.as_deref().ok_or(retry.because("host world lost"))?,
+                data: data.as_deref(),
                 // Capability and freshness were checked before issuing this grant.
                 solo: true,
             };
-            let spot = tables.spots.get(&peer).copied().ok_or(retry)?;
+            let spot = tables
+                .spots
+                .get(&peer)
+                .copied()
+                .ok_or(retry.because("guest position lost"))?;
             bridge.finish_solo(rt, sim, &mut env, reservation, exit, spot)
         })();
-        if let Err(why) = result {
-            info!("solo gate peer {peer} seq {seq} stayed at source: {why:?}");
+        if let Err(why) = &result {
+            info!(
+                "solo gate peer {peer} seq {seq} stayed at source ({:?}): {}",
+                why.notice, why.reason
+            );
         }
         held.settle_commit(tables, peer, seq, exit, result.is_ok());
     }
@@ -944,12 +1025,17 @@ fn talks(
         {
             let (peer, seq) = (who.peer, who.seq);
             let ready = (|| {
-                let &(origin, feet) = tables.spots.get(&peer).ok_or(GateNotice::Retry)?;
+                let &(origin, feet) = tables
+                    .spots
+                    .get(&peer)
+                    .ok_or(GateNotice::Retry.because("missing guest position"))?;
                 if origin != who.origin {
-                    return Err(GateNotice::Retry);
+                    return Err(GateNotice::Retry.because("guest left source world"));
                 }
                 who.feet = feet;
-                let main = phys.as_deref_mut().ok_or(GateNotice::Retry)?;
+                let main = phys
+                    .as_deref_mut()
+                    .ok_or(GateNotice::Retry.because("missing host physics"))?;
                 bridge.ready_solo(sim, main, stage.as_deref_mut(), who)
             })();
             match ready {
@@ -968,7 +1054,7 @@ fn talks(
                 Ok(false) => {}
                 Err(why) => {
                     let _ = bridge.take_solo(peer, seq);
-                    refuse_gate(tables, peer, seq, why);
+                    refuse_gate(tables, peer, seq, why.log(peer, seq, who.door));
                 }
             }
         }
@@ -977,23 +1063,56 @@ fn talks(
         use GateNotice::{Foot, Retry};
         let GateAsk { from, seq, door, ride, choice, items, traits } = ask;
         if !tables.host || !tables.gate_peers.contains(&from) { continue }
-        let result = (|| -> Result<_, Option<GateNotice>> {
+        let result = (|| -> Result<_, GateFailure> {
             let prior = held.boxes.remove(&from);
-            let (expected, answer) = gate_answer(choice, prior.clone())?;
-            if bridge.gate_busy()
-                || loading_now
-                || held.boxes.values().any(|(_, s, _)| s.door == door)
-                || rt.game.party.menu.boxes.values().any(|b| b.reference.0 == door)
-            {
-                return Err(Some(Retry));
+            let (expected, answer) = gate_answer(choice, prior.clone())
+                .map_err(|n| n.because("stale or missing gate choice"))?;
+            if bridge.gate_busy() {
+                return Err(Retry.because("another transfer in progress"));
             }
-            let &(origin, feet) = tables.spots.get(&from).ok_or(Retry)?;
-            let actor = tables.actors.get(&from).copied().unwrap_or(crate::coop_downed::PUPPET_BASE + u32::from(from));
-            let driver = GateDriver { peer: from, actor, origin, feet, door, ride, seq };
+            if loading_now {
+                return Err(Retry.because("host loading"));
+            }
+            if held.boxes.values().any(|(_, s, _)| s.door == door) {
+                return Err(Retry.because("another mounted choice at this door"));
+            }
+            if rt
+                .game
+                .party
+                .menu
+                .boxes
+                .values()
+                .any(|b| b.reference.0 == door)
+            {
+                return Err(Retry.because("another menu at this door"));
+            }
+            let &(origin, feet) = tables
+                .spots
+                .get(&from)
+                .ok_or(Retry.because("missing guest position"))?;
+            let actor = tables
+                .actors
+                .get(&from)
+                .copied()
+                .unwrap_or(crate::coop_downed::PUPPET_BASE + u32::from(from));
+            let driver = GateDriver {
+                peer: from,
+                actor,
+                origin,
+                feet,
+                door,
+                ride,
+                seq,
+            };
             let mut world = GateWorld {
                 bike_panel: bridge.bike_panel(driver, &visuals),
-                phys: phys.as_deref_mut().ok_or(Retry)?, play: play.as_deref().ok_or(Retry)?, data: data.as_deref(),
-                stage: stage.as_deref_mut(), solo: tables.solo_gate_peers.contains(&from),
+                phys: phys
+                    .as_deref_mut()
+                    .ok_or(Retry.because("missing host physics"))?,
+                play: play.as_deref().ok_or(Retry.because("missing host world"))?,
+                data: data.as_deref(),
+                stage: stage.as_deref_mut(),
+                solo: tables.solo_gate_peers.contains(&from),
             };
             let Some((seat, prepared)) =
                 bridge.prepare_gate(rt, sim, &mut world, driver, expected, &items)?
@@ -1016,7 +1135,9 @@ fn talks(
             // A plain door with the host already beyond it is only a car
             // placement. Do not activate anything in the host's game.
             if prepared.waiting() {
-                if answer.is_some() { return Err(Some(Foot)) }
+                if answer.is_some() {
+                    return Err(Foot.because("cannot resume a choice from beyond the gate"));
+                }
                 prepared.start(bridge, rt, sim, driver, None)?;
                 return Ok(Some((MenuReply { then: MenuThen::Done, items: Vec::new() }, None)));
             }
@@ -1036,13 +1157,17 @@ fn talks(
                     g.mounted_gate(from, FormId(actor), FormId(door), feet, &items, answer)
                 })
             };
-            if matches!(reply.then, MenuThen::Refused(_)) { return Err(Some(Retry)) }
+            // The game logs its own activation refusal, before it becomes NotAvailable.
+            if matches!(reply.then, MenuThen::Refused(_)) {
+                return Ok(Some((reply, Some(Retry))));
+            }
             if let Some(hb) = next {
                 held.boxes.insert(from, (seq, seat, hb));
             }
             if let Some(exit) = movement {
                 held.passages.insert((from, door), exit);
-                if prepared.start(bridge, rt, sim, driver, Some(exit)).is_err() {
+                if let Err(why) = prepared.start(bridge, rt, sim, driver, Some(exit)) {
+                    why.log(from, seq, door);
                     return Ok(Some((reply, Some(Retry))));
                 }
                 // Settle the item deltas once, when live placement answers.
@@ -1055,10 +1180,10 @@ fn talks(
         let (reply, notice) = match result {
             Ok(None) => continue,
             Ok(Some(pair)) => pair,
-            Err(reason) => {
-                info!("mounted gate {door:08X} guest {from} refused before passage: {reason:?}");
-                (MenuReply::refused(Refusal::NotAvailable), reason)
-            }
+            Err(reason) => (
+                MenuReply::refused(Refusal::NotAvailable),
+                Some(reason.log(from, seq, door)),
+            ),
         };
         send_gate_reply(tables, from, seq, reply, notice);
         send_traits(&mut rt.game, tables);
@@ -1081,10 +1206,23 @@ fn send_gate(
     g: &mut fnv_game::Game, tables: &mut Tables, held: &mut Held,
     seat: GateSeat, choice: Option<(u32, u8)>,
 ) -> bool {
-    if tables.host || !tables.on || !tables.gate_peers.contains(&0) { return false }
+    if tables.host || !tables.on || !tables.gate_peers.contains(&0) {
+        info!(
+            "mounted gate {:08X} guest refused locally: host gate channel unavailable",
+            seat.door
+        );
+        return false;
+    }
     let mut items: Vec<_> = g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref())
         .map(|inv| inv.iter().filter(|(_, n)| *n > 0).collect()).unwrap_or_default();
-    if items.len() > ITEMS_MAX { return false }
+    if items.len() > ITEMS_MAX {
+        info!(
+            "mounted gate {:08X} guest refused locally: {} inventory kinds exceed {ITEMS_MAX}",
+            seat.door,
+            items.len()
+        );
+        return false;
+    }
     items.sort_by_key(|(id, _)| id.0);
     let told = g.party_my_traits();
     held.seq = held.seq.wrapping_add(1);
@@ -1214,19 +1352,22 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
             Msg::Gate { seq, door, ride, count, choice } => {
                 if !tables.gate_peers.contains(&from) || !newer(seq, held.last_gate.get(&from)) { continue }
                 held.last_gate.insert(from, seq);
-                if let (Some((s, items, true)), Some((t, traits))) =
-                    (held.items.remove(&from), held.gate_stats.remove(&from))
-                {
-                    if s == seq && t == seq && tables.names.contains_key(&from)
-                        && items.len() == usize::from(count)
-                        && items.iter().all(|(id, n)| id.0 != 0 && *n > 0)
-                        && items.windows(2).all(|w| w[0].0 < w[1].0)
-                    {
+                let why = match (held.items.remove(&from), held.gate_stats.remove(&from)) {
+                    (None, _) => "missing inventory",
+                    (Some((_, _, false)), _) => "incomplete inventory",
+                    (_, None) => "missing traits",
+                    (Some((s, ..)), Some((t, _))) if s != seq || t != seq => "snapshot sequence mismatch",
+                    _ if !tables.names.contains_key(&from) => "unknown guest",
+                    (Some((_, items, _)), _) if items.len() != usize::from(count) => "inventory count mismatch",
+                    (Some((_, items, _)), _) if items.iter().any(|(id, n)| id.0 == 0 || *n <= 0) => "invalid item",
+                    (Some((_, items, _)), _) if items.windows(2).any(|w| w[0].0 >= w[1].0) => "unsorted or repeated item",
+                    (Some((_, items, true)), Some((_, traits))) => {
                         held.gates.push(GateAsk { from, seq, door, ride, choice, traits, items: items.into_iter().collect() });
                         continue;
                     }
-                }
+                };
                 held.boxes.remove(&from);
+                info!("mounted gate {door:08X} guest {from} seq {seq} refused: {why}");
                 tables.send(u32::from(from), game::PARTY, Msg::GateReply {
                     seq, part: 0, more: false, reply: MenuReply::refused(Refusal::Busy), notice: Some(GateNotice::Retry),
                 }.encode());
@@ -1512,6 +1653,7 @@ fn guest_talks(
                     g.party_menu_reply(reply);
                 }
                 let notice = if occupied {
+                    info!("mounted gate guest seq {seq} refused locally: message box occupied on reply");
                     Some(GateNotice::Retry)
                 } else {
                     notice

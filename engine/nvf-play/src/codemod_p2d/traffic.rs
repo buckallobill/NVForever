@@ -90,15 +90,45 @@ impl Phase2dBridge {
         }
     }
 
+    /// Bind a guest only after both the road and the seat admit the request.
+    pub fn mount_guest(
+        &self,
+        t: HandleToken,
+        seat: usize,
+        peer: u8,
+        actor: u32,
+    ) -> Result<(), String> {
+        self.check_car_boarding(t)?;
+        self.engine_mount_actor(t, seat, actor)?;
+        self.bind_remote_rider(t, peer, actor);
+        Ok(())
+    }
+
+    /// A mod can hide the stock prompt to draw its own. Only the car's state
+    /// matters here, never which prompt the host is looking at.
     pub fn car_ready_to_board(&self, t: HandleToken) -> bool {
+        self.check_car_boarding(t).is_ok()
+    }
+
+    fn check_car_boarding(&self, t: HandleToken) -> Result<(), &'static str> {
         let st = self.lock();
-        st.vehicles.get(&t).is_some_and(|v| {
-            v.body.is_some()
-                && !v.parked
-                && !st.doors.frozen(t)
-                && !st.traffic.fires.contains_key(&t)
-                && !v.object.as_ref().is_some_and(|o| o.held)
-        })
+        let v = st.vehicles.get(&t).ok_or("vehicle not found")?;
+        if v.object.as_ref().is_some_and(|o| o.held) {
+            return Err("vehicle is held");
+        }
+        if st.traffic.fires.contains_key(&t) {
+            return Err("vehicle is on fire");
+        }
+        if st.doors.frozen(t) {
+            return Err("vehicle is crossing a gate");
+        }
+        if v.parked {
+            return Err("vehicle is parked outside the simulation");
+        }
+        if v.body.is_none() {
+            return Err("vehicle physics is not ready");
+        }
+        Ok(())
     }
 
     pub fn visible_car_ids(&self) -> Vec<u64> {

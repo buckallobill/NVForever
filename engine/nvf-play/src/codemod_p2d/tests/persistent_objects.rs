@@ -1735,6 +1735,67 @@ fn away_same_place_teleport_then_park_and_restore_never_targets_the_host() {
 }
 
 #[test]
+fn a_guest_can_drive_a_local_car_with_the_stock_prompt_hidden() {
+    let (_world, host, own, car, _) = away_fixture();
+    host.release_guest_rider(1, [42, 43]);
+    host.lock().apply_command(
+        own.clone(),
+        Phase2dCommand::SetOwner {
+            token: car,
+            kind: "player".into(),
+            id: 0,
+            reference: None,
+        },
+    );
+    host.lock().apply_command(
+        own.clone(),
+        Phase2dCommand::SetUsePrompt {
+            token: car,
+            prompt: VehicleUsePrompt::None,
+        },
+    );
+    assert_eq!(
+        host.lock().vehicles[&car].use_prompt,
+        VehicleUsePrompt::None
+    );
+
+    let guest = Phase2dBridge::new();
+    define(&guest, &own, false);
+    guest.set_coop_guest_mode(true);
+    let rec = heard_from(&host).remove(0);
+    assert_eq!(rec.owner, crate::vehicle_custom::VehicleOwner::Player);
+    assert!(matches!(
+        guest.coop_apply_host_vehicle(&rec),
+        CoopBind::Proxy(_)
+    ));
+    let copy = persistent(&guest, &own, 2, "one");
+    assert_eq!(guest.seat_net(copy), host.seat_net(car));
+    guest.lock().apply_command(
+        own.clone(),
+        Phase2dCommand::MountActor {
+            token: copy,
+            seat_index: 0,
+            actor: PLAYER_REF,
+        },
+    );
+    assert_eq!(
+        guest.take_guest_seat_requests(),
+        [GuestSeatRequest::Enter {
+            token: copy,
+            preferred_seat: 0,
+        }]
+    );
+    assert_eq!(guest.local_seat(&own, copy), None);
+
+    host.mount_guest(car, 0, 1, 42).unwrap();
+    assert_eq!(host.remote_seat(&own, car, 1), Some(0));
+    assert!(host.mount_guest(car, 0, 2, 43).is_err());
+    assert_eq!(host.remote_seat(&own, car, 2), None);
+    guest.sync_remote_seats(copy, &[Some(PLAYER_REF)]);
+    assert_eq!(guest.local_seat(&own, copy), Some(0));
+}
+
+#[test]
 fn away_walk_back_to_parked_car_wakes_before_boarding() {
     use crate::phys::PhysState;
     let (mut w, b, _, t, pid) = away_fixture();
@@ -1895,8 +1956,16 @@ fn away_one_actor_volume_one_fire_and_one_saved_car() {
     b.release_guest_rider(1, [42, 43]);
     w.run_system_once(pre_physics_vehicles).unwrap();
     assert!(!b.car_ready_to_board(t));
-    assert!(b.vehicle_area(&own, t, "DetonateVehicle", 0x25c20).is_some());
-    assert!(b.vehicle_area(&own, t, "DetonateVehicle", 0x25c20).is_none());
+    assert_eq!(
+        b.mount_guest(t, 0, 1, 42).unwrap_err(),
+        "vehicle is on fire"
+    );
+    assert!(b
+        .vehicle_area(&own, t, "DetonateVehicle", 0x25c20)
+        .is_some());
+    assert!(b
+        .vehicle_area(&own, t, "DetonateVehicle", 0x25c20)
+        .is_none());
     let blasts = b.take_detonations();
     assert_eq!(blasts.len(), 1);
     assert_eq!(blasts[0].attacker, Some(77));

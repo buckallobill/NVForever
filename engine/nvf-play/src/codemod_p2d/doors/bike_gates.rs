@@ -170,29 +170,89 @@ impl Phase2dState {
         Some((Company::Driving(t), Some(other), source))
     }
 
-    fn bike_mount(&self, who: GateDriver) -> Option<Mount> {
-        let GateDriver { peer, actor, ride, origin, .. } = who;
-        let driver = self.doors.bikes.get(&peer)?;
-        let Driver { seats, ride: r, id, .. } = *driver;
+    fn bike_mount(&self, who: GateDriver) -> Result<Mount, GateFailure> {
+        use GateNotice::Retry;
+        let GateDriver {
+            peer,
+            actor,
+            ride,
+            origin,
+            ..
+        } = who;
+        let driver = self
+            .doors
+            .bikes
+            .get(&peer)
+            .ok_or(Retry.because("no confirmed bike driver sample"))?;
+        let Driver {
+            seats, ride: r, id, ..
+        } = *driver;
         let t = r.token;
-        let p = self.doors.policies.get(&t)?;
-        let b = self.bindings.get(&t)?;
-        if peer == 0 || actor != seats.actor || ride != (BIKE | u64::from(id))
-            || cookie(self, t)? != ride || !self.reserved(t, seats) || b.owner != p.owner
-            || b.object.space != Some(SavedObjectSpace::Exterior(origin))
-            || self.doors.worlds.get(&t).is_some_and(|&w| w != origin)
-            || !valid_intent(b.gameplay_owner, peer, true, true, true, false)
-            || r.passenger.map(|a| a.0) != seats.rear.map(|a| a.0)
-            || !Quat::from_array(r.rot).is_normalized() || !Vec3::from_array(r.pos).is_finite()
-        { return None }
+        let p = self
+            .doors
+            .policies
+            .get(&t)
+            .ok_or(Retry.because("missing bike door policy"))?;
+        let b = self
+            .bindings
+            .get(&t)
+            .ok_or(Retry.because("missing bike binding"))?;
+        if peer == 0 || actor != seats.actor {
+            return Err(Retry.because(format!(
+                "bike driver mismatch actor={actor:08X} seats={seats:?}"
+            )));
+        }
+        if ride != (BIKE | u64::from(id)) || cookie(self, t) != Some(ride) {
+            return Err(Retry.because(format!(
+                "bike identity mismatch ride={ride:016X} id={id} token={t:?}"
+            )));
+        }
+        if !self.reserved(t, seats) {
+            return Err(Retry.because(format!(
+                "bike seats no longer reserved token={t:?} seats={seats:?}"
+            )));
+        }
+        if b.owner != p.owner {
+            return Err(Retry.because("bike policy belongs to another mod"));
+        }
+        if b.object.space != Some(SavedObjectSpace::Exterior(origin)) {
+            return Err(Retry.because(format!(
+                "bike space {:?} differs from origin {origin:08X}",
+                b.object.space
+            )));
+        }
+        if self.doors.worlds.get(&t).is_some_and(|&w| w != origin) {
+            return Err(Retry.because("bike door world differs from origin"));
+        }
+        if !valid_intent(b.gameplay_owner, peer, true, true, true, false) {
+            return Err(Retry.because(format!(
+                "bike title owner={:?} requires Player or CoopPlayer({peer}) token={} slot={}",
+                b.gameplay_owner,
+                t.get(),
+                b.object.persist_id
+            )));
+        }
+        if r.passenger.map(|a| a.0) != seats.rear.map(|a| a.0) {
+            return Err(Retry.because("bike rear passenger changed"));
+        }
+        if !Quat::from_array(r.rot).is_normalized() || !Vec3::from_array(r.pos).is_finite() {
+            return Err(Retry.because("invalid bike pose"));
+        }
         let mut m = Mount {
             group: None, mesh: Some(r.root), owner: p.owner.clone(), token: t, pos: r.pos, rot: r.rot,
             scale: 1., half: r.half, clearance: 0., phys: None, rig_ref: r.chassis,
             riders: riders(r, actor), reach: p.reach * M, persist_id: Some(b.object.persist_id.clone()),
         };
-        let (company, other, source) = self.company(&m)?;
-        m.group = Some(Box::new(Group { key: Identity { seats, company }, other, source, lift: driver.lift }));
-        Some(m)
+        let (company, other, source) = self
+            .company(&m)
+            .ok_or(Retry.because("host cannot accompany bike"))?;
+        m.group = Some(Box::new(Group {
+            key: Identity { seats, company },
+            other,
+            source,
+            lift: driver.lift,
+        }));
+        Ok(m)
     }
 }
 
@@ -204,36 +264,92 @@ impl Group {
     }
 }
 
-pub(super) fn bind(st: &Phase2dState, sim: &SimState, phys: &PhysState, who: GateDriver,
-) -> Result<(GateSeat, Trip, HostAtGate), GateNotice>
-{
+pub(super) fn bind(
+    st: &Phase2dState,
+    sim: &SimState,
+    phys: &PhysState,
+    who: GateDriver,
+) -> Result<(GateSeat, Trip, HostAtGate), GateFailure> {
     use GateNotice::{Foot, Retry};
     let GateDriver { actor, origin, feet, door, ride, .. } = who;
     let here = phys.location();
-    if here.interior.is_some() || st.vehicles.values().any(|v| v.seats.contains(&Some(actor))) {
-        return Err(Retry)
+    if here.interior.is_some() {
+        return Err(Retry.because("host is indoors"));
+    }
+    if st.vehicles.values().any(|v| v.seats.contains(&Some(actor))) {
+        return Err(Retry.because("bike driver also seated in a car"));
     }
     if here.world != origin || st.doors.here != Some(SavedObjectSpace::Exterior(origin)) {
-        return Err(Retry)
+        return Err(Retry.because(format!(
+            "bike source world mismatch host={:08X} origin={origin:08X} sampled={:?}",
+            here.world, st.doors.here
+        )));
     }
-    let m = st.bike_mount(who).ok_or(Retry)?;
-    let group = m.group.as_ref().ok_or(Retry)?;
+    let m = st.bike_mount(who)?;
+    let group = m
+        .group
+        .as_ref()
+        .ok_or(Retry.because("missing bike group"))?;
     let key = group.key;
     let distance = Vec3::from_array(feet).distance(Vec3::from_array(m.pos));
-    if !distance.is_finite() || distance > 2. * m.half.length() + 2. * M { return Err(Retry) }
-    let seat = GateSeat { door, origin, actor, token: m.token, driver: 0, ride,
-        host_seat: (key.company == Company::Pillion).then_some(1), bike: Some(key) };
-    let trip = gate_trip(sim, seat, m).ok_or(Foot)?;
+    let limit = 2. * m.half.length() + 2. * M;
+    if !distance.is_finite() || distance > limit {
+        return Err(Retry.because(format!(
+            "bike driver distance={distance} limit={limit} feet={feet:?} bike={:?}",
+            m.pos
+        )));
+    }
+    let seat = GateSeat {
+        door,
+        origin,
+        actor,
+        token: m.token,
+        driver: 0,
+        ride,
+        host_seat: (key.company == Company::Pillion).then_some(1),
+        bike: Some(key),
+    };
+    let trip =
+        gate_trip(sim, seat, m).ok_or(Foot.because("no exterior bike trip for door and rider"))?;
     Ok((seat, trip, HostAtGate::Aboard))
 }
 
-pub(super) fn near(trip: &Trip, sim: &SimState, world: &mut GateWorld<'_>) -> bool {
+pub(super) fn near(
+    trip: &Trip,
+    sim: &SimState,
+    world: &mut GateWorld<'_>,
+) -> Result<(), GateFailure> {
+    use GateNotice::Retry;
     let m = &trip.mount;
-    if !world.phys.ready_at(m.pos) { return false }
+    if !world.phys.ready_at(m.pos) {
+        return Err(Retry.because("bike source physics not ready"));
+    }
     let id = trip.event.door;
-    let Some(near) = world.bike_panel.or_else(|| sim.refs.get(FormId(id)).map(|d| d.pos)) else { return false };
-    Vec3::from_array(near).is_finite() && m.reaches(near)
-        && m.clear_segment(world.phys, sim, &DoorBounds { id, entry: None, near })
+    let near = world
+        .bike_panel
+        .or_else(|| sim.refs.get(FormId(id)).map(|d| d.pos))
+        .ok_or(Retry.because("missing gate panel and reference"))?;
+    if !Vec3::from_array(near).is_finite() || !m.reaches(near) {
+        return Err(Retry.because(format!(
+            "gate out of reach bike={:?} panel={near:?} reach={}",
+            m.pos, m.reach
+        )));
+    }
+    if !m.clear_segment(
+        world.phys,
+        sim,
+        &DoorBounds {
+            id,
+            entry: None,
+            near,
+        },
+    ) {
+        return Err(Retry.because(format!(
+            "obstructed path from bike {:?} to gate {near:?}",
+            m.pos
+        )));
+    }
+    Ok(())
 }
 
 impl Trip {

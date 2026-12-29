@@ -2196,6 +2196,17 @@ pub(crate) fn guests_throw(peer: u8, velocity: [f32; 3]) -> Option<([f32; 3], Se
     Some((velocity, SeatWireMsg::Shove { actor: nvf_play::coop_downed::PUPPET_BASE + u32::from(peer), velocity }))
 }
 
+/// One diagnostic and one private reply per refused Enter, even if the stream
+/// has to retry the reply. The seat table remains the only grant.
+pub(crate) fn refuse_enter(tables: &mut Tables, peer: u8, vehicle_id: u32, reason: &str) {
+    info!(
+        "vehicle seat: refused Player {} vehicle={vehicle_id}: {reason}",
+        peer + 1
+    );
+    let reply = nvf_play::coop_vehicle_seats::EnterRefused { vehicle_id, reason };
+    tables.send(u32::from(peer), game::VEHICLE_SEATS, reply.encode());
+}
+
 fn handle_host_coop_messages(
     state: &mut VehiclePassengersState,
     world_p: &mut PassengerWorldParams,
@@ -2282,23 +2293,36 @@ fn handle_host_coop_messages(
                 }
             }
             SeatWireMsg::Enter { vehicle_id, pos } => {
-                // If already seated somewhere, ignore duplicate enter until they leave.
-                if state
-                    .seats
-                    .values()
-                    .any(|&occ| occ == VehicleOccupant::Player(from_peer))
-                {
+                // The request came from this table. Never disturb an existing grant.
+                let Some(tables) = world_p.tables.as_deref_mut() else {
+                    continue;
+                };
+                let mut refuse = |reason: &str| refuse_enter(tables, from_peer, vehicle_id, reason);
+                if state.has_a_seat(from_peer) {
+                    refuse("you are already seated");
                     continue;
                 }
                 let Some(v) = vehicles.iter_mut().find(|v| v.vehicle_id == vehicle_id) else {
+                    refuse("vehicle is not active on the host");
                     continue;
                 };
                 let (Some(coop), Some(here)) = (actor_p.coop.as_deref(), world_p.rig_location.as_deref()) else {
+                    refuse("host location is not ready");
                     continue;
                 };
                 if let LiveVehicleRef::Bike(root) = v.kind {
-                    if world_p.bridge2d.as_deref().is_some_and(|b| b.bike_crossing(root))
-                        || world_p.ride.as_deref().is_some_and(|r| r.awaiting_gate_driver(root)) { continue }
+                    if world_p
+                        .bridge2d
+                        .as_deref()
+                        .is_some_and(|b| b.bike_crossing(root))
+                        || world_p
+                            .ride
+                            .as_deref()
+                            .is_some_and(|r| r.awaiting_gate_driver(root))
+                    {
+                        refuse("bike is crossing a gate");
+                        continue;
+                    }
                 }
                 let mut center = Vec3::from_array(v.pos_game);
                 if matches!(v.kind, LiveVehicleRef::Bike(_)) {
@@ -2308,11 +2332,11 @@ fn handle_host_coop_messages(
                     (LiveVehicleRef::Car(token), Some(bridge)) => bridge.boarding_location(token, *here),
                     _ => *here,
                 };
-                if !coop.guest_can_board(from_peer, &location, now, center, v.frame, v.half_extents) {
+                if let Err(reason) =
+                    coop.guest_can_board(from_peer, &location, now, center, v.frame, v.half_extents)
+                {
+                    refuse(reason);
                     continue;
-                }
-                if let LiveVehicleRef::Car(token) = v.kind {
-                    if !world_p.bridge2d.as_deref().is_some_and(|b| b.car_ready_to_board(token)) { continue; }
                 }
                 let allow_driver = true;
                 let candidates: Vec<SeatCandidate> = v
@@ -2328,46 +2352,48 @@ fn handle_host_coop_messages(
                     .collect();
                 let tracked = matches!(v.kind, LiveVehicleRef::Car(tok)
                     if world_p.bridge2d.as_deref().is_some_and(|b| b.tracked_crew(tok)));
-                let chosen = if matches!(v.kind, LiveVehicleRef::Bike(_)) && !candidates[0].occupied {
+                let chosen = if matches!(v.kind, LiveVehicleRef::Bike(_))
+                    && candidates.first().is_some_and(|s| !s.occupied)
+                {
                     Some(0)
                 } else {
                     let front_first = !tracked && !asks_for_back_seat(&candidates, pos);
                     rank_free_seats(&candidates, pos, allow_driver, front_first)
                 };
                 let Some(chosen) = chosen else {
-                    info!(
-                        "vehicle seat: {} follows on foot (no free seat)",
-                        guest_name
-                    );
+                    refuse("no free seat");
                     continue;
                 };
-                let ok = match v.kind {
+                let mounted = match v.kind {
                     LiveVehicleRef::Car(tok) => world_p
                         .bridge2d
                         .as_deref()
-                        .is_some_and(|b| b.engine_mount_actor(tok, chosen, guest_actor).is_ok()),
+                        .ok_or_else(|| "vehicle system is unavailable".to_owned())
+                        .and_then(|b| b.mount_guest(tok, chosen, from_peer, guest_actor)),
                     LiveVehicleRef::Bike(root) => {
-                        if let Some(ride) = world_p.ride.as_deref_mut() {
-                            if chosen == 0 {
-                                let turned = nvf_play::codemod_ride::bike_rotation_from_frame(v.frame);
-                                let rise = world_p.bridge2d.as_deref()
-                                    .and_then(|b| b.ride_rise(world_p.handle_tokens.get(root).ok()?.0));
-                                ride.reserve_driver(root, guest_actor) || ride.reserve_lying(root, guest_actor, turned, rise)
-                            } else {
-                                ride.set_pillion(root, Some(guest_actor));
-                                true
-                            }
+                        let Some(ride) = world_p.ride.as_deref_mut() else {
+                            refuse("bike system is unavailable");
+                            continue;
+                        };
+                        if chosen == 0 {
+                            let turned = nvf_play::codemod_ride::bike_rotation_from_frame(v.frame);
+                            let rise = world_p
+                                .bridge2d
+                                .as_deref()
+                                .and_then(|b| b.ride_rise(world_p.handle_tokens.get(root).ok()?.0));
+                            (ride.reserve_driver(root, guest_actor)
+                                || ride.reserve_lying(root, guest_actor, turned, rise))
+                            .then_some(())
+                            .ok_or_else(|| "bike driver seat is unavailable".to_owned())
                         } else {
-                            false
+                            ride.set_pillion(root, Some(guest_actor));
+                            Ok(())
                         }
                     }
                 };
-                if ok {
-                    if let LiveVehicleRef::Car(tok) = v.kind {
-                        if let Some(bridge) = world_p.bridge2d.as_deref() {
-                            bridge.bind_remote_rider(tok, from_peer, guest_actor);
-                        }
-                    }
+                if let Err(reason) = mounted {
+                    refuse(&reason);
+                } else {
                     if let Some(seat) = v.seats.get_mut(chosen) {
                         seat.occupant = Some(guest_actor);
                     }
@@ -2415,9 +2441,12 @@ fn handle_host_coop_messages(
                         } else {
                             (0, 0.0)
                         };
-                        if let Some(tables) = world_p.tables.as_deref_mut() {
-                            nvf_play::coop_party::send_vehicle_karma(tables, from_peer, FormId(guest_actor), karma);
-                        }
+                        nvf_play::coop_party::send_vehicle_karma(
+                            tables,
+                            from_peer,
+                            FormId(guest_actor),
+                            karma,
+                        );
                         info!(
                             "vehicle: steal vehicle={} guest={} owner=0x{:08X} witnesses={}",
                             v.label, guest_name, victim, witnesses

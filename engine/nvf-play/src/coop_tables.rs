@@ -62,8 +62,8 @@ pub mod game {
     /// [`EVERYONE`] from it).
     pub const COMPANION: u8 = 61;
     /// Co-op vehicle seat enter/leave requests, guest driver controls, and host-authoritative
-    /// vehicle pose updates (`crate::coop_vehicle_seats`; table 0 to the host, [`EVERYONE`]
-    /// from the host).
+    /// vehicle pose updates (`crate::coop_vehicle_seats`; table 0 to the host, a guest's
+    /// ID for a refusal or placement, [`EVERYONE`] for a broadcast).
     pub const VEHICLE_SEATS: u8 = 62;
     /// The host's code-mod vehicles and their shared trunks (`crate::coop_vehicles`): the
     /// host's vehicles, dents, trunk contents and answers (table [`EVERYONE`] or the guest's

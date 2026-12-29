@@ -3,6 +3,7 @@
 //!
 //! - Guests send [`Msg::Enter`], [`Msg::Leave`], [`Msg::DriveInput`] and [`Msg::RiderWeight`] to the host
 //!   (`table = 0`).
+//! - The host sends [`EnterRefused`] only to the requesting guest (table = guest ID).
 //! - The host broadcasts [`Msg::VehiclePose`] (`table = game::EVERYONE`) for occupied
 //!   or moving mod vehicles so guests' local rendered vehicles track host-authoritative
 //!   physics cleanly.
@@ -28,6 +29,36 @@ const WALKER: u8 = 16;
 // Host-only adjunct to ATTACHMENT. Older peers still get the complete world pose.
 const RIG_SEAT: u8 = 17;
 const BIKE_READY: u8 = 18;
+const ENTER_REFUSED: u8 = 19;
+
+/// Host to the requesting guest only. Like a seat binding, this never changes occupancy.
+#[derive(Debug, PartialEq, Eq)]
+pub struct EnterRefused<'a> {
+    pub vehicle_id: u32,
+    pub reason: &'a str,
+}
+
+impl<'a> EnterRefused<'a> {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = W::default();
+        w.u8(ENTER_REFUSED).u32(self.vehicle_id).str(self.reason);
+        w.0
+    }
+
+    pub fn decode(blob: &'a [u8]) -> Option<Self> {
+        let mut r = R(blob);
+        if r.u8()? != ENTER_REFUSED {
+            return None;
+        }
+        let vehicle_id = r.u32()?;
+        let reason = std::str::from_utf8(r.bytes()?).ok()?;
+        if !r.done() || vehicle_id == 0 || reason.is_empty() || reason.chars().any(char::is_control)
+        {
+            return None;
+        }
+        Some(Self { vehicle_id, reason })
+    }
+}
 
 /// Host lease only. Pose samples travel with the mod's craft snapshots.
 #[derive(Clone, Debug, PartialEq, Eq)]

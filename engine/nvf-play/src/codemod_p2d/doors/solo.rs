@@ -95,6 +95,17 @@ impl Phase2dBridge {
             return None;
         }
         st.doors.solo = None;
+        if peers.contains(&peer) && !resets.contains(&peer) {
+            let why = if remaining <= 0. {
+                "reservation timed out"
+            } else {
+                "driver or seat changed"
+            };
+            info!(
+                "solo gate {:08X} guest {peer} seq {seq} refused: {why}",
+                seat.door
+            );
+        }
         Some((peer, seq))
     }
 
@@ -108,28 +119,35 @@ impl Phase2dBridge {
     pub(super) fn reserve_solo(
         &self, sim: &SimState, env: &mut GateWorld<'_>, driver: GateDriver, seat: GateSeat,
         trip: Trip, routes: Vec<GateMove>,
-    ) -> Result<(GateSeat, PreparedGate), GateNotice> {
+    ) -> Result<(GateSeat, PreparedGate), GateFailure> {
         use GateNotice::{Foot, Retry};
-        env.data.ok_or(Retry)?;
-        let source = self.lock().vehicles.get(&seat.token).and_then(|v| v.body).ok_or(Retry)?;
-        if routes.is_empty() { return Err(Foot) }
+        env.data.ok_or(Retry.because("missing solo game data"))?;
+        let source = self
+            .lock()
+            .vehicles
+            .get(&seat.token)
+            .and_then(|v| v.body)
+            .ok_or(Retry.because("missing solo car body"))?;
+        if routes.is_empty() {
+            return Err(Foot.because("no solo routes"));
+        }
         let mut exits = Vec::new();
         for marker in routes {
             use crate::activate::outcome::{destination, Destination};
             if !marker.pos.iter().chain(&marker.rot).all(|x| x.is_finite()) {
-                return Err(Foot);
+                return Err(Foot.because("non-finite solo marker"));
             }
             let Destination::Exterior { world } = destination(env.play.index, Some(marker.cell))
             else {
-                return Err(Foot);
+                return Err(Foot.because("solo exit is not exterior"));
             };
             if sim.refs.world_of(marker.cell) != Some(FormId(world)) {
-                return Err(Foot);
+                return Err(Foot.because("solo exit world mismatch"));
             }
             let owner = env
                 .phys
                 .pin_car(env.stage.as_deref_mut(), env.play, world, marker.pos)
-                .ok_or(Retry)?;
+                .ok_or(Retry.because("could not pin solo destination"))?;
             exits.push(Exit {
                 marker,
                 landed: marker,
@@ -141,7 +159,7 @@ impl Phase2dBridge {
         let key = sim.world.lock_of(FormId(seat.door)).filter(|l| l.locked).and_then(|l| l.key);
         let mut st = self.lock();
         if st.doors.solo.is_some() || st.doors.pending.is_some() {
-            return Err(Retry);
+            return Err(Retry.because("another transfer during reservation"));
         }
         st.doors.solo = Some(Reservation {
             seat,
@@ -183,7 +201,7 @@ impl Phase2dBridge {
         main: &mut PhysState,
         mut stage: Option<&mut StagedPhys>,
         who: GateDriver,
-    ) -> Result<bool, GateNotice> {
+    ) -> Result<bool, GateFailure> {
         use GateNotice::{Retry, Room};
         let (seat, mut probe, host) = self.bind_gate(sim, main, who, true, true)?;
         let mut st = self.lock();
@@ -191,32 +209,39 @@ impl Phase2dBridge {
             .vehicles
             .get(&seat.token)
             .and_then(|v| v.body)
-            .ok_or(Retry)?;
-        let r = st.doors.solo.as_mut().ok_or(Retry)?;
+            .ok_or(Retry.because("solo car body lost"))?;
+        let r = st
+            .doors
+            .solo
+            .as_mut()
+            .ok_or(Retry.because("solo reservation lost"))?;
         if host != HostAtGate::Away
             || r.seat != seat
             || r.granted
             || source != r.source
             || (who.peer, who.seq) != (r.driver.peer, r.driver.seq)
         {
-            return Err(Retry);
+            return Err(Retry.because("solo reservation no longer matches driver or source"));
         }
         if sim
             .world
             .lock_of(FormId(seat.door))
             .is_some_and(|l| l.locked && (l.key.is_none() || l.key != r.key))
         {
-            return Err(GateNotice::Locked);
+            return Err(GateNotice::Locked.because("solo lock changed before grant"));
         }
         for e in &mut r.exits {
-            let p = main.owner_mut(stage.as_deref_mut(), e.owner).ok_or(Retry)?;
+            let p = main
+                .owner_mut(stage.as_deref_mut(), e.owner)
+                .ok_or(Retry.because("solo destination physics lost"))?;
             if !p.ready_around(e.marker.pos) {
                 return Ok(false);
             }
             probe.travel = gate_travel(Some(e.world), e.marker);
             probe.event.to_cell = e.marker.cell.0;
             probe.event.to_worldspace = e.world;
-            let (pos, rot) = placement(p, &probe, None).ok_or(Room)?;
+            let (pos, rot) =
+                placement(p, &probe, None).ok_or(Room.because("no safe solo landing"))?;
             let cell = sim
                 .refs
                 .exterior_cell_at(e.marker.cell, pos)
@@ -238,36 +263,49 @@ impl Phase2dBridge {
     pub(crate) fn finish_solo(
         &self, rt: &mut crate::script::Runtime, sim: &mut SimState, env: &mut GateWorld<'_>,
         r: Reservation, actual: GateMove, spot: (u32, [f32; 3]),
-    ) -> Result<(), GateNotice> {
+    ) -> Result<(), GateFailure> {
         use GateNotice::{Retry, Room};
         let who = GateDriver {
             feet: spot.1,
             ..r.driver
         };
         if !r.granted || !env.solo || rt.game.loading || spot.0 != who.origin {
-            return Err(Retry);
+            return Err(Retry.because("solo grant or origin no longer valid"));
         }
         let door = FormId(who.door);
         if sim.world.lock_of(door).is_some_and(|l| l.locked && (l.key.is_none() || l.key != r.key)) {
-            return Err(GateNotice::Locked);
+            return Err(GateNotice::Locked.because("solo lock changed before commit"));
         }
-        let e = r.exits.into_iter().find(|e| e.marker == actual).ok_or(Retry)?;
+        let e = r
+            .exits
+            .into_iter()
+            .find(|e| e.marker == actual)
+            .ok_or(Retry.because("solo exit not reserved"))?;
         let valid = crate::script::with_world(rt, sim, |rt| {
             let g = &mut rt.game;
             g.present(door) && !g.culled(door) && !g.activation_refused(door)
                 && !g.parent_activate_only(door) && !g.player_interaction_disabled(door)
                 && g.mounted_routes(door).is_some_and(|routes| routes.contains(&actual))
         });
-        if !valid { return Err(Retry) }
+        if !valid {
+            return Err(Retry.because("solo door or route no longer usable"));
+        }
         let (seat, mut trip, host) = self.bind_gate(sim, env.phys, who, true, true)?;
-        if seat != r.seat || host != HostAtGate::Away { return Err(Retry) }
+        if seat != r.seat || host != HostAtGate::Away {
+            return Err(Retry.because("solo seat or host changed"));
+        }
         trip.travel = gate_travel(Some(e.world), e.marker);
         trip.event.to_cell = e.landed.cell.0;
         trip.event.to_worldspace = e.world;
         let pos = e.landed.pos;
         let rot = e.rot;
-        let p = env.phys.owner_mut(env.stage.as_deref_mut(), e.owner).ok_or(Retry)?;
-        if !p.ready_around(pos) || placement(p, &trip, None) != Some((pos, rot)) { return Err(Room) }
+        let p = env
+            .phys
+            .owner_mut(env.stage.as_deref_mut(), e.owner)
+            .ok_or(Retry.because("solo landing physics lost"))?;
+        if !p.ready_around(pos) || placement(p, &trip, None) != Some((pos, rot)) {
+            return Err(Room.because("solo landing no longer clear"));
+        }
         trip.event.phase = "gate-host";
         self.lock().doors.pending = Some(trip.clone());
         notify_runtime(rt, sim, &trip, "start");
@@ -275,12 +313,12 @@ impl Phase2dBridge {
             let mut st = self.lock();
             if !st.solo_current(seat, who.peer, &trip) {
                 st.doors.pending = None;
-                return Err(Retry);
+                return Err(Retry.because("solo reservation changed during start"));
             }
             let m = super::super::worlds::Move { from: r.source, to: e.world, pos, rot };
             if st.doors.outgoing.is_some() || !st.commit_car_move(env.phys, env.stage.as_deref_mut(), seat.token, m, e.owner) {
                 st.doors.pending = None;
-                return Err(Room);
+                return Err(Room.because("solo car move failed"));
             }
         }
         if r.key.is_some()

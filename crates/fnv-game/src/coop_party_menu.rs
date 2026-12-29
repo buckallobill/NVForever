@@ -210,6 +210,8 @@ impl Game<'_> {
                     self.queued.last().filter(|_| self.cfg.modal_message_boxes && self.boxes.last() == Some(&message)).map(|q| q.serial);
             }
             MenuThen::Done => {}
+            // Mounted requests already log the specific decision on the host.
+            MenuThen::Refused(_) if self.party.menu.mounted => {}
             // Logged only: the conversation's refusal lines (`Game::party_reply`) speak of a talk.
             MenuThen::Refused(why) => tracing::info!("party mode: the host did not run the object: {why:?}"),
         }
@@ -417,19 +419,63 @@ impl Game<'_> {
     pub fn solo_gate(
         &mut self, door: FormId, answer: Option<(HostBox, usize)>,
     ) -> Option<(MenuThen, Option<HostBox>, Option<GateMove>)> {
-        if !self.coop_guest || self.loading || self.party.menu.gate.is_some()
-            || self.message_box.as_ref().is_some_and(|b| b.waiting())
-            || !self.present(door) || self.activation_refused(door) || self.culled(door)
-            || self.parent_activate_only(door) || self.player_interaction_disabled(door)
-            || self.world.locked_against(FormId::PLAYER_REF, door) { return None }
-        if self.guest_own_refs.contains_key(&door) { return None }
-        self.mounted_routes(door)?;
+        let refused = |reason: &str| {
+            tracing::info!("solo gate {:08X} guest refused locally: {reason}", door.0);
+            None
+        };
+        if !self.coop_guest {
+            return refused("guest session ended");
+        }
+        if self.loading {
+            return refused("loading");
+        }
+        if self.party.menu.gate.is_some() {
+            return refused("gate already running");
+        }
+        if self.message_box.as_ref().is_some_and(|b| b.waiting()) {
+            return refused("message box open");
+        }
+        if !self.present(door) {
+            return refused("door absent");
+        }
+        if self.activation_refused(door) {
+            return refused("activation refused");
+        }
+        if self.culled(door) {
+            return refused("door culled");
+        }
+        if self.parent_activate_only(door) {
+            return refused("activation requires parent");
+        }
+        if self.player_interaction_disabled(door) {
+            return refused("interaction disabled");
+        }
+        if self.world.locked_against(FormId::PLAYER_REF, door) {
+            return refused("locked against driver");
+        }
+        if self.guest_own_refs.contains_key(&door) {
+            return refused("door already in local use");
+        }
+        if self.mounted_routes(door).is_none() {
+            return refused("no supported route");
+        }
         let pressed = if let Some((b, i)) = answer {
-            if b.reference != door || !b.state.waiting() || i >= b.state.buttons.max(1) { return None }
-            let button = i32::try_from(i).ok()?;
-            b.state.can_press(button).ok()?;
-            Some(MessageBox { pressed: Some(button), ..b.state })
-        } else { None };
+            if b.reference != door || !b.state.waiting() || i >= b.state.buttons.max(1) {
+                return refused("invalid or stale gate choice");
+            }
+            let Ok(button) = i32::try_from(i) else {
+                return refused("button index overflow");
+            };
+            if b.state.can_press(button).is_err() {
+                return refused("button unavailable");
+            }
+            Some(MessageBox {
+                pressed: Some(button),
+                ..b.state
+            })
+        } else {
+            None
+        };
         let resume = pressed.is_some();
         let saved = std::mem::replace(&mut self.message_box, pressed);
         let modal = std::mem::replace(&mut self.cfg.modal_message_boxes, false);
@@ -472,30 +518,65 @@ impl Game<'_> {
         &mut self, guest: u8, actor: FormId, reference: FormId, feet: [f32; 3],
         items: &BTreeMap<FormId, i32>, answer: Option<(GateBox, usize)>,
     ) -> (MenuReply, Option<GateBox>, Option<GateMove>) {
-        let refused = || (MenuReply::refused(Refusal::NotAvailable), None, None);
-        if self.mounted_routes(reference).is_none() || self.loading || self.party.menu.gate.is_some()
-            || !self.present(reference) || self.activation_refused(reference)
-            || self.parent_activate_only(reference) || self.culled(reference)
-            || self.player_interaction_disabled(reference)
-        {
-            return refused();
+        let refused = |reason: &str| {
+            tracing::info!(
+                "mounted gate {:08X} guest {guest} refused during activation: {reason}",
+                reference.0
+            );
+            (MenuReply::refused(Refusal::NotAvailable), None, None)
+        };
+        if self.mounted_routes(reference).is_none() {
+            return refused("no supported route");
+        }
+        if self.loading {
+            return refused("loading");
+        }
+        if self.party.menu.gate.is_some() {
+            return refused("gate already running");
+        }
+        if !self.present(reference) {
+            return refused("door absent");
+        }
+        if self.activation_refused(reference) {
+            return refused("activation refused");
+        }
+        if self.parent_activate_only(reference) {
+            return refused("activation requires parent");
+        }
+        if self.culled(reference) {
+            return refused("door culled");
+        }
+        if self.player_interaction_disabled(reference) {
+            return refused("interaction disabled");
         }
         let (pressed, resume_locals) = if let Some((pending, index)) = answer {
             let hb = pending.prompt;
-            let Ok(button) = i32::try_from(index) else { return refused() };
-            if hb.reference != reference || index >= hb.state.buttons.max(1)
-                || !hb.state.waiting() || hb.state.can_press(button).is_err()
+            let Ok(button) = i32::try_from(index) else {
+                return refused("button index overflow");
+            };
+            if hb.reference != reference
+                || index >= hb.state.buttons.max(1)
+                || !hb.state.waiting()
+                || hb.state.can_press(button).is_err()
             {
-                return refused();
+                return refused("invalid or stale gate choice");
             }
             (Some(MessageBox { pressed: Some(button), ..hb.state }), pending.locals)
         } else {
             (None, None)
         };
-        let Some(cell) = self.world.placed.get(reference).and_then(|r| r.cell) else { return refused() };
-        let cell = self.world.placed.exterior_cell_at(cell, feet).unwrap_or(cell);
+        let Some(cell) = self.world.placed.get(reference).and_then(|r| r.cell) else {
+            return refused("no source cell");
+        };
+        let cell = self
+            .world
+            .placed
+            .exterior_cell_at(cell, feet)
+            .unwrap_or(cell);
         let player = FormId::PLAYER_REF;
-        let Ok(p) = self.world.get(player) else { return refused() };
+        let Ok(p) = self.world.get(player) else {
+            return refused("no host player record");
+        };
         // Keep the host's actual record out of the VM. Location reads see
         // the guest at the source. Only placement commits a crossing.
         let mut stand_in = p.clone();
@@ -562,9 +643,17 @@ impl Game<'_> {
         } else {
             None
         };
-        let Some(ran) = ran else { return refused() };
-        if !ran || self.events.iter().skip(mark).any(|e| matches!(e.kind,
-            EventKind::ScriptError { .. } | EventKind::CallFailed { .. })) {
+        let Some(ran) = ran else {
+            return refused("locked against driver inventory");
+        };
+        if !ran
+            || self.events.iter().skip(mark).any(|e| {
+                matches!(
+                    e.kind,
+                    EventKind::ScriptError { .. } | EventKind::CallFailed { .. }
+                )
+            })
+        {
             tracing::warn!("mounted gate {reference} guest {guest}: script error, keeping effects and captured move");
         }
         let saved = self.party.menu.boxes.remove(&guest);

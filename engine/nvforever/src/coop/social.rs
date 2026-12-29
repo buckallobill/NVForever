@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use nvf_play::coop_tables::{game, Tables, R};
+use nvf_play::coop_vehicle_seats::EnterRefused;
 use nvf_play::world_marks::PingMsg;
 
 /// Players' ids: the host 0, the guests 1 to [`MAX_GUESTS`].
@@ -459,6 +460,9 @@ impl GameRule for VehicleSeats {
         if table != 0 {
             return Verdict::Drop(Reason::Bounds);
         }
+        if EnterRefused::decode(blob).is_some() {
+            return Verdict::Drop(Reason::HostOnly);
+        }
         match V::decode(blob) {
             None => Verdict::Drop(Reason::Rule("vehicle seats: unreadable")),
             Some(
@@ -586,11 +590,8 @@ fn retry_trunk_transfer(tables: &mut Tables, action: Action) {
     use nvf_play::coop_vehicle_seats::Msg as Seat;
     use nvf_play::coop_vehicles::Msg as Vehicle;
     if action.game == game::VEHICLE_SEATS
-        && action.table == 0
-        && matches!(
-            Seat::decode(&action.blob),
-            Some(Seat::Leave { .. } | Seat::BikeReady { .. })
-        )
+        && (action.table == 0 && matches!(Seat::decode(&action.blob), Some(Seat::Leave { .. } | Seat::BikeReady { .. }))
+            || refusal_target(action.table, &action.blob).is_some())
     {
         tables.send(action.table, action.game, action.blob);
         return;
@@ -644,6 +645,26 @@ fn takes_action(enabled: bool, game_id: u8) -> bool {
     enabled || !matches!(game_id, game::VEHICLE_SEATS | game::VEHICLES | game::SURFACES)
 }
 
+fn refusal_target(table: u32, blob: &[u8]) -> Option<u8> {
+    if table == 0 || !a_player(table) { return None; }
+    EnterRefused::decode(blob).map(|_| table as u8)
+}
+
+fn guest_refusal(me: Option<u8>, action: &Action) -> Option<EnterRefused<'_>> {
+    if action.game != game::VEHICLE_SEATS || action.from != 0 || action.table != u32::from(me?) {
+        return None;
+    }
+    EnterRefused::decode(&action.blob)
+}
+
+fn refuse_disabled_enter(tables: &mut Tables, peer: u8, blob: &[u8]) {
+    if let Some(nvf_play::coop_vehicle_seats::Msg::Enter { vehicle_id, .. }) =
+        nvf_play::coop_vehicle_seats::Msg::decode(blob)
+    {
+        crate::vehicle_passengers::refuse_enter(tables, peer, vehicle_id, "host vehicle mods are off");
+    }
+}
+
 fn host_withdrawal(host: bool, table: u32, g: u8, blob: &[u8]) -> bool {
     host && table == game::EVERYONE && g == game::VEHICLES
         && matches!(nvf_play::coop_vehicles::Msg::decode(blob), Some(nvf_play::coop_vehicles::Msg::Gone { .. }))
@@ -668,6 +689,7 @@ pub(super) fn pump(
     time: Option<Res<Time>>,
     mut script: Option<ResMut<nvf_play::script::ScriptState>>,
     mut phys: Option<ResMut<nvf_play::phys::PhysState>>,
+    mut corner: Option<ResMut<nvf_play::corner_messages::CornerMessages>>,
 ) {
     let coop = &mut *coop;
     coop.social_open.set_extra(coop.extra_games);
@@ -759,6 +781,11 @@ pub(super) fn pump(
     }
     let enabled = bridge.is_some() && nvf_play::codemods::Launch::vehicle_mods_on(launch.as_deref(), script.as_deref(), true);
     let takes = |g: u8| takes_action(enabled, g);
+    if host && !enabled && !tables.actions_in.is_empty() {
+        for (peer, _, blob) in tables.take_actions(game::VEHICLE_SEATS) {
+            refuse_disabled_enter(&mut tables, peer, &blob);
+        }
+    }
     if bridge.is_some() && !enabled {
         // What came or waited while the last mod was still on.
         tables.actions_in.retain(|a| takes(a.2));
@@ -777,9 +804,11 @@ pub(super) fn pump(
     // The host's own drinking contest messages, noted for its checks before they go.
     super::drink::note_own(&tables);
     for (table, g, blob) in std::mem::take(&mut tables.actions_out) {
+        // A refusal goes only to the requester, even if the mod just went off.
+        let refusal = if host && g == game::VEHICLE_SEATS { refusal_target(table, &blob) } else { None };
         // How a body is thrown goes out without mods too ([`on_foot`]), and a guest's way out of
         // its seat after the last one went off.
-        if !takes(g) && !host_withdrawal(host, table, g, &blob)
+        if !takes(g) && refusal.is_none() && !host_withdrawal(host, table, g, &blob)
             && !(g == game::VEHICLE_SEATS && match nvf_play::coop_vehicle_seats::Msg::decode(&blob) {
             Some(nvf_play::coop_vehicle_seats::Msg::Shove { .. }) => true,
             Some(nvf_play::coop_vehicle_seats::Msg::Leave { .. }) => !host && table == 0,
@@ -813,8 +842,11 @@ pub(super) fn pump(
         // is a chat part: the host sends each negotiated player its own copy (`nvf_play::coop_chat`).
         // So is the host's answer about a shared vehicle's trunk (`nvf_play::coop_vehicles`);
         // its table [`game::EVERYONE`] goes to all.
-        let to = (observer || host && matches!(g, game::PARTY | game::CHAT | game::VEHICLES | game::SURFACES))
-            .then(|| u8::try_from(table).ok()).flatten();
+        let to = if observer || host && matches!(g, game::PARTY | game::CHAT | game::VEHICLES | game::SURFACES) {
+            u8::try_from(table).ok()
+        } else {
+            refusal
+        };
         if g == game::VEHICLES && nvf_play::coop_vehicles::is_journal(&action.blob)
             && !tables.trunk_peers.contains(&to.unwrap_or(0)) {
             continue;
@@ -851,7 +883,19 @@ pub(super) fn pump(
     }
     for (id, item) in inbox {
         let Some(a) = Action::decode(&item) else { continue };
+        if !host {
+            if let Some(reply) = guest_refusal(me, &a) {
+                info!("vehicle seat: host refused vehicle={}: {}", reply.vehicle_id, reply.reason);
+                if let Some(c) = corner.as_deref_mut() {
+                    c.show_now(format!("Can't board: {}.", reply.reason).into());
+                }
+                continue;
+            }
+        }
         if !takes(a.game) {
+            if host && a.game == game::VEHICLE_SEATS {
+                refuse_disabled_enter(&mut tables, id, &a.blob);
+            }
             if a.game == game::VEHICLE_SEATS
                 && link.supports_peer(if host { id } else { 0 }, nvf_coop::net::SHOVE_FEATURE)
                 && phys.as_deref().is_some_and(|p| p.world.limp_feel_of_all().is_some())
@@ -969,6 +1013,30 @@ mod tests {
     fn check(acts: &Actions, from: u8, g: u8, table: u32, blob: Vec<u8>, now: Instant) -> Verdict {
         let item = Action { game: g, from: ANYONE, table, blob }.encode().unwrap();
         acts.check(&Ctx { from_id: Some(from), kind: Actions::kind(), now, last: None, forms: None }, &Subject::Item(&item))
+    }
+
+    #[test]
+    fn a_refused_enter_goes_only_to_its_sender_and_retries_without_another_decision() {
+        use nvf_play::coop_vehicle_seats::Msg as Seat;
+        let mut tables = Tables::default();
+        (tables.on, tables.host) = (true, true);
+        let enter = Seat::Enter { vehicle_id: 7, pos: [0.; 3] }.encode();
+        refuse_disabled_enter(&mut tables, 2, &enter);
+        refuse_disabled_enter(&mut tables, 2, &Seat::Leave { vehicle_id: 7 }.encode());
+        let reply = EnterRefused { vehicle_id: 7, reason: "host vehicle mods are off" };
+        let blob = reply.encode();
+        assert_eq!(tables.actions_out, [(2, game::VEHICLE_SEATS, blob.clone())]);
+        assert_eq!(refusal_target(2, &blob), Some(2));
+        assert_eq!(refusal_target(game::EVERYONE, &blob), None);
+        assert!(EnterRefused::decode(&blob[..blob.len() - 1]).is_none());
+        let (table, game, blob) = tables.actions_out.pop().unwrap();
+        let action = Action { table, game, from: 0, blob: blob.clone() };
+        assert_eq!(guest_refusal(Some(2), &action), Some(reply));
+        assert_eq!(guest_refusal(Some(1), &action), None);
+        retry_trunk_transfer(&mut tables, action);
+        assert_eq!(tables.actions_out, [(table, game, blob.clone())]);
+        let acts = host_rules(Open::default());
+        assert_eq!(check(&acts, 1, game, 0, blob, Instant::now()), Verdict::Drop(Reason::HostOnly));
     }
 
     #[test]
