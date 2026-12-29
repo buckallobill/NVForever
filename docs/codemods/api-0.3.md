@@ -284,6 +284,24 @@ menu does not also pause. Renew each request only while needed. The third pause
 press gets through if each gap is at most three real seconds. Leaving gameplay
 or unloading the owner releases its holds.
 
+## Quest notices
+
+With `content.define`, the first active objective of a new quest shows its
+title and objective in the usual quest area. For a registered quest, use
+the same objective ID when the player completes it.
+
+```luau
+quests_world.set_quest_objective("repair", 10, "Find a bolt", target, "active")
+-- When the player finds it
+quests_world.set_quest_objective("repair", 10, "Find a bolt", target, "completed")
+```
+
+The target still guides the player through the normal quest markers. Updating
+only the text, target or journal stage is silent. Add the next objective in
+the same frame to keep the quest open. When all objectives have ended, the
+quest fails if all failed and completes otherwise. Loading a save does not
+repeat notices. The game's quest message setting applies.
+
 ## Live session & input ergonomics
 
 - **In-game live enable/disable (`sync_live_session`):** toggling a code mod on

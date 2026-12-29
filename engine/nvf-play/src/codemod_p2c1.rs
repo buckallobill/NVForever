@@ -6,6 +6,7 @@
 //! barter (`menu.rs`), interactive multi-page terminal UI, and bounded `.nvfsave`
 //! persistence (`codemod_world_v1`).
 
+use crate::script_events::{Objective, QuestNotice};
 use bevy::prelude::*;
 use fnv_codemod::modifiers::OwnerScope;
 use fnv_codemod::owned_handles::HandleToken;
@@ -28,6 +29,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 /// Maximum pending barter requests queued per frame [design].
 pub const MAX_PENDING_BARTER: usize = 4;
+/// Bound the quest lines waiting for the next world sync [design].
+const MAX_QUEST_NOTICES: usize = 64;
 /// Maximum simultaneous active status effects owned by a single mod [design].
 pub const MAX_ACTIVE_EFFECTS_PER_MOD: usize = 64;
 
@@ -150,6 +153,9 @@ struct Phase2c1State {
     quests: BTreeMap<(String, String), CodemodQuestRecord>,
     quest_by_form: BTreeMap<u32, (String, String)>,
     force_active_quest: Option<u32>,
+    quest_notices: Vec<(u32, QuestNotice)>,
+    /// Whether each changed quest was already over before this frame's updates.
+    quest_was_done: BTreeMap<u32, bool>,
 
     markers: BTreeMap<(String, String), CodemodMarkerRecord>,
     marker_by_form: BTreeMap<u32, (String, String)>,
@@ -295,6 +301,8 @@ impl Phase2c1State {
                 }
                 self.quest_by_form.insert(form_id, key.clone());
                 if let Some(prev) = self.quests.insert(key, rec) {
+                    self.quest_notices.retain(|(id, _)| *id != form_id);
+                    self.quest_was_done.remove(&form_id);
                     if prev.token != token {
                         self.finished_handles.push((prev.owner, prev.token));
                     }
@@ -307,7 +315,7 @@ impl Phase2c1State {
                 log_entry,
             } => {
                 let key = (owner.mod_id.to_string(), quest_key);
-                if let Some(q) = self.quests.get_mut(&key) {
+                if let Some(q) = self.quests.get_mut(&key).filter(|q| q.owner == owner) {
                     q.stage = stage;
                     if let Some(entry) = log_entry {
                         q.log_entry = Some(entry);
@@ -323,10 +331,37 @@ impl Phase2c1State {
                 state,
             } => {
                 let key = (owner.mod_id.to_string(), quest_key);
-                if let Some(q) = self.quests.get_mut(&key) {
+                if let Some(q) = self.quests.get_mut(&key).filter(|q| q.owner == owner) {
                     if q.objectives.contains_key(&obj_id)
                         || q.objectives.len() < fnv_save::MAX_CODEMOD_QUEST_OBJECTIVES
                     {
+                        let before = q.objectives.get(&obj_id).map(|o| o.state);
+                        if before != Some(state) {
+                            self.quest_was_done
+                                .entry(q.form_id)
+                                .or_insert_with(|| q.is_done());
+                        }
+                        let show = matches!(
+                            (before, state),
+                            (None, ObjectiveState::Active)
+                                | (Some(ObjectiveState::Active), ObjectiveState::Completed)
+                        );
+                        let first = q.objectives.is_empty();
+                        if show && self.quest_notices.len() + usize::from(first) < MAX_QUEST_NOTICES
+                        {
+                            if first {
+                                self.quest_notices
+                                    .push((q.form_id, QuestNotice::Added(q.title.clone())));
+                            }
+                            let line = Objective {
+                                quest: q.form_id,
+                                index: i32::try_from(obj_id).unwrap_or(i32::MAX),
+                                text: text.clone(),
+                                completed: state == ObjectiveState::Completed,
+                            };
+                            self.quest_notices
+                                .push((q.form_id, QuestNotice::Objectives(vec![line])));
+                        }
                         q.objectives.insert(
                             obj_id,
                             CodemodObjectiveRecord {
@@ -587,9 +622,36 @@ impl Phase2c1State {
         }
     }
 
+    /// A mod can complete an objective and add the next in either order in one frame.
+    fn take_quest_notices(&mut self) -> Vec<QuestNotice> {
+        let mut lines: Vec<_> = self.quest_notices.drain(..).map(|(_, n)| n).collect();
+        for (id, was_done) in std::mem::take(&mut self.quest_was_done) {
+            if was_done || lines.len() == MAX_QUEST_NOTICES {
+                continue;
+            }
+            let Some(q) = self.quest_by_form.get(&id).and_then(|k| self.quests.get(k)) else {
+                continue;
+            };
+            if q.is_done() {
+                let failed = q
+                    .objectives
+                    .values()
+                    .all(|o| o.state == ObjectiveState::Failed);
+                lines.push(if failed {
+                    QuestNotice::Failed(q.title.clone())
+                } else {
+                    QuestNotice::Completed(q.title.clone())
+                });
+            }
+        }
+        lines
+    }
+
     fn release_token(&mut self, owner: &OwnerScope, token: HandleToken) {
         self.quests.retain(|_, q| {
             if q.owner == *owner && q.token == token {
+                self.quest_notices.retain(|(id, _)| *id != q.form_id);
+                self.quest_was_done.remove(&q.form_id);
                 self.quest_by_form.remove(&q.form_id);
                 if self.force_active_quest == Some(q.form_id) {
                     self.force_active_quest = None;
@@ -677,6 +739,8 @@ impl Phase2c1State {
     fn retire_owner(&mut self, owner: &OwnerScope) {
         self.quests.retain(|_, q| {
             if q.owner == *owner {
+                self.quest_notices.retain(|(id, _)| *id != q.form_id);
+                self.quest_was_done.remove(&q.form_id);
                 self.quest_by_form.remove(&q.form_id);
                 if self.force_active_quest == Some(q.form_id) {
                     self.force_active_quest = None;
@@ -970,6 +1034,8 @@ impl Phase2c1Bridge {
     ) {
         let mut st = self.lock();
         st.saved_quests.clear();
+        st.quest_notices.clear();
+        st.quest_was_done.clear();
         st.saved_markers.clear();
         st.saved_effects.clear();
         st.active_effects.clear();
@@ -1151,6 +1217,7 @@ pub fn sync_phase2c1_world(
     state: Res<State<crate::PlayState>>,
     mut next_state: ResMut<NextState<crate::PlayState>>,
     time: Res<Time>,
+    quest_lines: Option<ResMut<crate::quest_messages::QuestMessages>>,
 ) {
     let resolve_ref = |raw: u32| -> u32 {
         p2c.as_deref()
@@ -1166,6 +1233,19 @@ pub fn sync_phase2c1_world(
     };
 
     let mut st = bridge.lock();
+
+    if !st.quest_notices.is_empty() || !st.quest_was_done.is_empty() {
+        let notices = st.take_quest_notices();
+        let muted = script
+            .as_deref()
+            .and_then(|s| s.rt.as_ref())
+            .is_some_and(|rt| rt.game.ui.quest_messages_off);
+        if let Some(mut lines) = quest_lines.filter(|_| !muted) {
+            for notice in notices {
+                lines.push(notice);
+            }
+        }
+    }
 
     // 1. Tick active status effects during Playing state.
     if dt > 0.0 && !st.active_effects.is_empty() {
@@ -1734,6 +1814,91 @@ mod tests {
             InstanceGeneration(1),
             TierKind::Gameplay,
         )
+    }
+
+    #[test]
+    fn quest_notices_follow_objectives_once_and_stay_quiet_on_load() {
+        let bridge = Phase2c1Bridge::new();
+        let owner = test_owner("salvage");
+        let register = || {
+            Phase2c1Action::Command(Phase2c1Command::RegisterQuest {
+                owner: owner.clone(),
+                token: HandleToken::new(10).unwrap(),
+                spec: QuestSpec {
+                    quest_key: "repair".into(),
+                    title: "Scrap Run".into(),
+                    description: String::new(),
+                    priority: 50,
+                    active: false,
+                },
+            })
+        };
+        let set = |obj_id, text: &str, state| {
+            Phase2c1Action::Command(Phase2c1Command::SetQuestObjective {
+                owner: owner.clone(),
+                quest_key: "repair".into(),
+                obj_id,
+                text: text.into(),
+                target: ObjectiveTarget::None,
+                state,
+            })
+        };
+        let line = |index, text: &str, completed| {
+            QuestNotice::Objectives(vec![Objective {
+                quest: CODEMOD_QUEST_FORM_BASE,
+                index,
+                text: text.into(),
+                completed,
+            }])
+        };
+        let take = || bridge.lock().take_quest_notices();
+        assert!(take().is_empty());
+        bridge.apply_actions(&[register()]);
+        assert!(take().is_empty());
+        bridge.apply_actions(&[set(10, "Find parts", ObjectiveState::Active)]);
+        assert_eq!(
+            take(),
+            [
+                QuestNotice::Added("Scrap Run".into()),
+                line(10, "Find parts", false)
+            ]
+        );
+        bridge.apply_actions(&[set(10, "Find a bolt", ObjectiveState::Active)]);
+        assert!(take().is_empty());
+        bridge.apply_actions(&[
+            set(10, "Find a bolt", ObjectiveState::Completed),
+            set(20, "Fix it", ObjectiveState::Active),
+        ]);
+        assert_eq!(
+            take(),
+            [line(10, "Find a bolt", true), line(20, "Fix it", false)]
+        );
+        bridge.apply_actions(&[set(20, "Fix it", ObjectiveState::Completed)]);
+        assert_eq!(
+            take(),
+            [
+                line(20, "Fix it", true),
+                QuestNotice::Completed("Scrap Run".into())
+            ]
+        );
+        assert!(take().is_empty());
+        let section = bridge.export_world_section();
+        let loaded = BTreeSet::from(["salvage".to_string()]);
+        let other = Phase2c1Bridge::new();
+        other.import_world_section(section.clone(), &loaded);
+        other.apply_actions(&[register(), set(20, "Fix it", ObjectiveState::Completed)]);
+        assert!(other.lock().take_quest_notices().is_empty());
+
+        bridge.apply_actions(&[register(), set(10, "Find parts", ObjectiveState::Active)]);
+        bridge.import_world_section(section, &loaded);
+        assert!(take().is_empty());
+        bridge.apply_actions(&[register(), set(10, "Find parts", ObjectiveState::Failed)]);
+        assert_eq!(take(), [QuestNotice::Failed("Scrap Run".into())]);
+        bridge.apply_actions(&[set(10, "Find parts", ObjectiveState::Failed)]);
+        assert!(take().is_empty());
+        bridge.apply_actions(&[set(20, "Fix it", ObjectiveState::Active)]);
+        bridge.lock().retire_owner(&owner);
+        assert!(take().is_empty());
     }
 
     #[test]
