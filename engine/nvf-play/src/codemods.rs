@@ -2,8 +2,11 @@
 
 use bevy::prelude::*;
 pub use fnv_codemod as host_api;
+pub use fnv_codemod::local_sky::LocalSkyRequest;
 pub use fnv_codemod::surface_weather::{SurfaceWeatherLayer, SurfaceWeatherSample, WaterImpulse};
+mod local_sky;
 mod surface_weather;
+pub use local_sky::LocalSkyBridge;
 pub use surface_weather::SurfaceWeatherBridge;
 use fnv_codemod::{Discovery, DiscoveryOptions, GameTime, Host, PinnedPackage, Plan, Settings};
 use fnv_game::{functions::codemod::ParamKind, game::RunCtx, Game};
@@ -284,6 +287,7 @@ pub struct Launch {
     audio_live: Option<crate::codemod_audio_live::AudioLiveBridge>,
     phase4a: Option<crate::codemod_p4a::Phase4aBridge>,
     surface_weather: Option<SurfaceWeatherBridge>,
+    local_sky: Option<LocalSkyBridge>,
     phase4b: Option<crate::codemod_p4b::Phase4bBridge>,
     phase4c_procedural: Option<crate::codemod_p4c_procedural::Phase4cProceduralBridge>,
     phase4c_bridge: Option<crate::codemod_p4c_bridge::Phase4cBridge>,
@@ -469,6 +473,7 @@ impl Launch {
             audio_live: None,
             phase4a: None,
             surface_weather: None,
+            local_sky: None,
             phase4b: None,
             phase4c_procedural: None,
             phase4c_bridge: None,
@@ -871,6 +876,10 @@ impl Launch {
 
     pub fn set_surface_weather_bridge(&mut self, bridge: SurfaceWeatherBridge) {
         self.surface_weather = Some(bridge);
+    }
+
+    pub fn set_local_sky_bridge(&mut self, bridge: LocalSkyBridge) {
+        self.local_sky = Some(bridge);
     }
 
     pub fn set_phase4b_bridge(&mut self, bridge: crate::codemod_p4b::Phase4bBridge) {
@@ -1309,6 +1318,8 @@ pub(crate) struct Session {
     pinned: BTreeMap<String, PinnedPackage>,
     load_order: Vec<String>,
     dependents: BTreeMap<String, Vec<String>>,
+    phase2c: Option<crate::codemod_p2c::Phase2cBridge>,
+    phase2c1: Option<crate::codemod_p2c1::Phase2c1Bridge>,
     phase3g: Option<crate::codemod_p3g::Phase3gBridge>,
     phase4c_world: Option<crate::codemod_p4c_world::Phase4cWorldBridge>,
     pub(crate) live_pipboy_page: Option<u16>,
@@ -1353,12 +1364,21 @@ impl Session {
             pinned: BTreeMap::new(),
             load_order: Vec::new(),
             dependents: BTreeMap::new(),
+            phase2c: launch.and_then(|l| l.phase2c.clone()),
+            phase2c1: launch.and_then(|l| l.phase2c1.clone()),
             phase3g: launch.and_then(|l| l.phase3g.clone()),
             phase4c_world: launch.and_then(|l| l.phase4c_world.clone()),
             live_pipboy_page: None,
             engine_frame: None,
         });
         if let Some(launch) = launch {
+            // The bridge survives save loads. Clear local input before guest init.
+            if let Some(bridge) = &launch.phase2b {
+                bridge.replace_light_frame(Default::default());
+            }
+            if let Some(bridge) = launch.phase4b_bridge() {
+                bridge.clear_radio_picks();
+            }
             game.expect_code_mods();
             session.index(launch);
             if !launch.plan.order.is_empty()
@@ -1438,6 +1458,10 @@ impl Session {
                         }
                         if let Some(bridge) = &launch.surface_weather {
                             host.set_surface_weather(bridge.0.clone())
+                                .expect("fresh code-mod host has no guests");
+                        }
+                        if let Some(bridge) = &launch.local_sky {
+                            host.set_local_sky(bridge.0.clone())
                                 .expect("fresh code-mod host has no guests");
                         }
                         if let Some(bridge) = &launch.phase4b {
@@ -1923,6 +1947,52 @@ pub(crate) fn console_command(
         return Some(vec![result.unwrap_or_else(|error| error)]);
     }
     None
+}
+
+/// `movetoqt` for the active quest of a code mod: a journey to one of its active objectives
+/// with a target (`args[0]` from 0, else the first), and its name. `None` when the active
+/// quest is not a mod's.
+pub(crate) fn move_to_quest_target(
+    rt: &crate::script::Runtime,
+    active: Option<u32>,
+    args: &[String],
+) -> Option<Result<(String, fnv_game::functions::console::ConsoleRequest), String>> {
+    use fnv_codemod::phase2c1::{ObjectiveState, ObjectiveTarget};
+    use fnv_game::functions::console::ConsoleRequest;
+    let session = rt.codemods.as_deref()?;
+    let quest = session.phase2c1.as_ref()?.quest_by_form(active?)?;
+    let g = &rt.game;
+    let mut ways = Vec::new();
+    for o in quest.objectives.values().filter(|o| o.state == ObjectiveState::Active) {
+        let (world, interior, feet, heading_deg) = match o.target {
+            ObjectiveTarget::None => continue,
+            ObjectiveTarget::WorldPos { worldspace, position } => (Some(FormId(worldspace)), None, position, 0.0),
+            ObjectiveTarget::RefTarget(raw) => {
+                let r = FormId(session.phase2c.as_ref().map_or(raw, |b| b.resolve_world_ref(raw)));
+                let found = g
+                    .world
+                    .peek(r)
+                    .map(|s| (s.cell, s.pos, s.rot))
+                    .or_else(|| g.world.placed.get(r).map(|p| (p.cell, p.pos, p.rot)));
+                let Some((Some(cell), pos, rot)) = found else { continue };
+                let world = g.world.placed.cell_world.get(&cell).copied();
+                (world, if world.is_some() { None } else { Some(cell) }, pos, rot[2].to_degrees())
+            }
+        };
+        let label = format!("{} objective {}", quest.title, o.obj_id);
+        ways.push((label.clone(), ConsoleRequest::Travel { world, interior, feet, heading_deg, label }));
+    }
+    let i = match args.first() {
+        Some(w) => match w.parse::<usize>() {
+            Ok(i) => i,
+            Err(_) => return Some(Err(format!("{w:?} is not an index"))),
+        },
+        None => 0,
+    };
+    let n = ways.len();
+    Some(ways.into_iter().nth(i).ok_or_else(|| {
+        if n == 0 { "No quest target to move to".to_string() } else { format!("Only {n} quest target(s)") }
+    }))
 }
 
 /// [`begin_frame`]'s set: before the frame's script input (`crate::script_input`, #7899).

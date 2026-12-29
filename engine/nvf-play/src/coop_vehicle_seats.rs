@@ -23,6 +23,104 @@ const MAX_SPEED_KMH: f32 = 500.0;
 const PARTS: u8 = 12;
 const RIDER_WEIGHT: u8 = 13;
 const THROW: u8 = 14;
+// Leave 15 reserved across the two vehicle lines.
+const WALKER: u8 = 16;
+// Host-only adjunct to ATTACHMENT. Older peers still get the complete world pose.
+const RIG_SEAT: u8 = 17;
+
+/// Host lease only. Pose samples travel with the mod's craft snapshots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalkerGrant {
+    pub space: u32,
+    pub peer: u8,
+    pub ticket: u32,
+    pub owner: String,
+    pub active: bool,
+}
+
+impl WalkerGrant {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = W::default();
+        if (1..=255).contains(&self.owner.len()) {
+            w.u8(WALKER).u32(self.space).u8(self.peer).u32(self.ticket)
+                .str(&self.owner).u8(u8::from(self.active));
+        }
+        w.0
+    }
+
+    pub fn decode(from: u8, here: u32, blob: &[u8]) -> Option<Self> {
+        let mut r = R(blob);
+        if from != 0 || r.u8()? != WALKER || r.u32()? != here { return None; }
+        let peer = r.u8()?;
+        let ticket = r.u32()?;
+        let owner = std::str::from_utf8(r.bytes()?).ok()?;
+        let active = match r.u8()? { 0 => false, 1 => true, _ => return None };
+        if !r.done() || owner.is_empty() || peer == NO_PEER || ticket == 0 { return None; }
+        Some(Self { space: here, peer, ticket, owner: owner.into(), active })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RigSeat {
+    pub owner: String,
+    pub bone: Option<String>,
+    pub offset: [f32; 3],
+    pub turn: [f32; 4],
+}
+
+/// Reliable and ordered after the actor's ordinary attachment. Never creates a seat.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeatBinding {
+    pub space: u32,
+    pub actor: u32,
+    pub peer: Option<u8>,
+    pub socket: Option<RigSeat>,
+}
+
+impl SeatBinding {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = W::default();
+        w.u8(RIG_SEAT).u32(self.space).u32(self.actor).u8(self.peer.unwrap_or(NO_PEER));
+        if let Some(s) = &self.socket {
+            // Never truncate an identifier into another mod's name.
+            if !s.owner.is_empty() && s.owner.len() <= 255 && s.bone.as_ref().is_none_or(|b| (1..=128).contains(&b.len())) {
+                w.str(&s.owner).str(s.bone.as_deref().unwrap_or_default());
+                for x in s.offset.into_iter().chain(s.turn) { w.f32(x); }
+                return w.0;
+            }
+        }
+        // A release has an explicit empty owner. A truncated header is invalid.
+        w.str("");
+        w.0
+    }
+
+    pub fn decode(blob: &[u8]) -> Option<Self> {
+        let mut r = R(blob);
+        if r.u8()? != RIG_SEAT { return None; }
+        let space = r.u32()?;
+        let actor = r.u32()?;
+        let peer = r.u8()?;
+        if actor == 0 { return None; }
+        let owner = std::str::from_utf8(r.bytes()?).ok()?;
+        let socket = if owner.is_empty() && r.done() {
+            None
+        } else {
+            let bone = std::str::from_utf8(r.bytes()?).ok()?;
+            let offset = [r.f32()?, r.f32()?, r.f32()?];
+            let turn = [r.f32()?, r.f32()?, r.f32()?, r.f32()?];
+            if !r.done() || owner.is_empty() || bone.len() > 128
+                || offset.iter().any(|x| x.abs() > 100_000.)
+                || (turn.iter().map(|x| x * x).sum::<f32>() - 1.).abs() > 0.02 {
+                return None;
+            }
+            Some(RigSeat {
+                owner: owner.into(), bone: (!bone.is_empty()).then(|| bone.into()), offset, turn,
+            })
+        };
+        Some(Self { space, actor, peer: (peer != NO_PEER).then_some(peer), socket })
+    }
+}
+
 /// [`Msg::Throw`]'s `peer` for someone who is no player.
 pub const NO_PEER: u8 = u8::MAX;
 /// The most wheels a vehicle has.
@@ -504,6 +602,52 @@ impl Msg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rig_seat_adds_no_local_handle_and_cannot_grant_a_seat() {
+        let mut binding = SeatBinding {
+            space: 3, actor: 20, peer: Some(0),
+            socket: Some(RigSeat {
+                owner: "mount".into(), bone: Some("Saddle".into()),
+                offset: [0., -11., 26.], turn: [0., 0., 1., 0.],
+            }),
+        };
+        let bytes = binding.encode();
+        assert_eq!(bytes[0], 17);
+        assert_eq!(SeatBinding::decode(&bytes), Some(binding.clone()));
+        assert_eq!(Msg::decode(&bytes), None);
+        for n in 0..bytes.len() {
+            assert!(SeatBinding::decode(&bytes[..n]).is_none());
+        }
+        binding.socket.as_mut().unwrap().turn = [0., 0., 0., 1.1];
+        assert!(SeatBinding::decode(&binding.encode()).is_none());
+        let mut bad = bytes;
+        bad.push(0);
+        assert!(SeatBinding::decode(&bad).is_none());
+        binding.socket.as_mut().unwrap().turn = [0.; 4];
+        assert!(SeatBinding::decode(&binding.encode()).is_none());
+        binding.socket.as_mut().unwrap().bone = Some(String::new());
+        assert!(SeatBinding::decode(&binding.encode()).unwrap().socket.is_none());
+        binding.socket = None;
+        assert_eq!(SeatBinding::decode(&binding.encode()), Some(binding));
+    }
+
+    #[test]
+    fn walker_requires_host_space_and_whole_unambiguous_packet() {
+        let grant = WalkerGrant { space: 9, peer: 0, ticket: 42, owner: "deck".into(), active: true };
+        let mut bytes = grant.encode();
+        assert_eq!(bytes[0], 16);
+        assert_eq!(WalkerGrant::decode(0, 9, &bytes), Some(grant));
+        assert!(Msg::decode(&bytes).is_none() && SeatBinding::decode(&bytes).is_none());
+        assert!(WalkerGrant::decode(1, 9, &bytes).is_none());
+        assert!(WalkerGrant::decode(0, 8, &bytes).is_none());
+        for n in 0..bytes.len() { assert!(WalkerGrant::decode(0, 9, &bytes[..n]).is_none()); }
+        bytes.push(0);
+        assert!(WalkerGrant::decode(0, 9, &bytes).is_none());
+        bytes.pop();
+        *bytes.last_mut().unwrap() = 2;
+        assert!(WalkerGrant::decode(0, 9, &bytes).is_none());
+    }
 
     fn car_parts() -> PartsWire {
         PartsWire::new(-1.0, (0..4).map(|i| WheelMotion {

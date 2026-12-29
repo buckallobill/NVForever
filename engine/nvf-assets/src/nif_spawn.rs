@@ -7,6 +7,8 @@
 //! inverse bind pose Bevy expects. Gamebryo is Z-up, Bevy Y-up: the root entity rotates
 //! by −90° about X.
 
+pub mod rig;
+
 use crate::data::GameData;
 use crate::nif_material::{display_emissive, emissive_in_display, nif_material, Falloff, NifMaterial};
 use crate::tangents::{StoredArrays, Tangents};
@@ -2070,8 +2072,7 @@ pub fn refraction_material(material: &mut NifMaterial, strength: f32, fire_perio
     crate::authored::recheck_height(material);
 }
 
-/// Numeric mesh admission is an Android-only engine policy; see nif-numeric-admission.md.
-#[cfg(any(target_os = "android", test))]
+/// Also used for opt-in rigid mod assets on every platform.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NumericStream {
     Position,
@@ -2079,19 +2080,19 @@ pub(crate) enum NumericStream {
     Uv,
     Tangent,
     Color,
+    #[cfg(any(target_os = "android", test))]
     Weight,
     NormalizedWeight,
+    #[cfg(any(target_os = "android", test))]
     InverseBind,
 }
 
-#[cfg(any(target_os = "android", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NumericError {
     stream: NumericStream,
     element: usize,
 }
 
-#[cfg(any(target_os = "android", test))]
 fn finite_stream<const N: usize>(values: &[[f32; N]], stream: NumericStream) -> Result<(), NumericError> {
     match values.iter().position(|v| v.iter().any(|x| !x.is_finite())) {
         Some(element) => Err(NumericError { stream, element }),
@@ -2101,7 +2102,6 @@ fn finite_stream<const N: usize>(values: &[[f32; N]], stream: NumericStream) -> 
 
 /// Check the actual streams after material preparation, including repaired colours
 /// and generated tangents. Does not rewrite values or discard individual vertices.
-#[cfg(any(target_os = "android", test))]
 fn finite_mesh(mesh: &Mesh) -> Result<(), NumericError> {
     for (attribute, stream) in [
         (Mesh::ATTRIBUTE_POSITION, NumericStream::Position),
@@ -2250,7 +2250,6 @@ fn build_mesh_desktop(data: &Struct) -> Option<(Mesh, usize, StoredArrays)> {
 
 /// The mesh of a shape-data block, its triangle count, and the tangent arrays it stores
 /// (for [`Tangents::Stored`]; empty when it stores none) — Android finite-admission path.
-#[cfg(any(target_os = "android", test))]
 pub(crate) fn build_mesh(data: &Struct) -> Result<Option<(Mesh, usize, StoredArrays)>, NumericError> {
     let md = mesh_data(data);
     if md.positions.is_empty() || md.triangles.is_empty() {

@@ -1290,9 +1290,9 @@ pub(crate) fn activate(
     // that E came up before the hold picked it up.
     let tapped = grab.as_mut().and_then(|g| g.released_tap(input.pressed(crate::bindings::Control::Activate)));
     let queued = queued.or(tapped);
-    // A mod's grey prompt covers what is behind it: drain deferred taps and menu answers too,
-    // so none reaches that later.
-    if input.grey_prompt_up() {
+    // Drain deferred taps and menu answers so they cannot reach the world behind
+    // a grey prompt or replay after the player leaves a moving space.
+    if mounts.as_deref().is_some_and(|b| b.walking_active()) || input.grey_prompt_up() {
         *hold = None;
         sips.release();
         end_drink_hold(&mut script);
@@ -1490,14 +1490,17 @@ pub(crate) fn activate(
                         .map(|c| crate::codemod_p2c::evaluate_dialogue_choice(c, &mut rt.game))
                         .collect::<Vec<_>>()
                 });
+                if !bridge2c.is_talking(guest_ref_id) {
+                    bridge2c.push_active_voice(root.owner.mod_id.to_string(), guest_ref_id, root.greeting.clone(), crate::codemod_p2c::reading_secs(&root.greeting), Vec::new());
+                }
                 bridge2c.set_active_dialogue(Some(crate::codemod_p2c::ActiveCodemodDialogue {
                     owner_mod_id: root.owner.mod_id.to_string(),
                     root_token: Some(root.token.get()),
                     npc: guest_ref_id,
                     speaker_name,
                     node_id: root.node_id,
+                    line_remaining: crate::codemod_p2c::reading_secs(&root.greeting),
                     line_text: Some(root.greeting),
-                    line_remaining: 0.0,
                     choices: evaluated,
                     selected: 0,
                     close_after_line: false,

@@ -464,6 +464,89 @@ fn a_held_mod_hears_nothing_and_goes_on_from_the_same_moment() {
 }
 
 #[test]
+fn take_light_toggle_is_tick_only_permission_gated_and_first_in_load_order() {
+    use crate::phase2b::{LightToggle, Phase2bHost};
+    #[derive(Default)]
+    struct LightInput {
+        pending: Mutex<bool>,
+        winners: Mutex<Vec<String>>,
+    }
+    impl Phase2bHost for LightInput {
+        fn light_toggle(&self) -> LightToggle {
+            LightToggle { fired: *self.pending.lock().unwrap(), hint: Some(("LB + A".into(), false)) }
+        }
+        fn commit_light_toggle(&self, owner: &OwnerScope) {
+            assert!(std::mem::take(&mut *self.pending.lock().unwrap()));
+            self.winners.lock().unwrap().push(owner.mod_id.to_string());
+        }
+        fn apply_action(&self, _: Phase2bAction) {}
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    let mut h = host();
+    let input = Arc::new(LightInput::default());
+    h.set_phase2b_host(input.clone()).unwrap();
+    *input.pending.lock().unwrap() = true;
+    for (id, extra) in [("denied", ""), ("zfirst", ", \"input.bind\""), ("asecond", ", \"input.bind\"")] {
+        let root = dir.path().join(id);
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("codemod.toml"), format!(r#"
+id = "{id}"
+name = "{id}"
+version = "1.0.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Light input"
+permissions = ["events", "save"{extra}]
+function-prefix = "{id}_"
+"#)).unwrap();
+        fs::write(root.join("main.luau"), r#"
+function on_init()
+    events.subscribe("tick")
+    local fired = input.take_light_toggle()
+    assert(not fired)
+end
+function on_event(kind)
+    if kind ~= "tick" then return end
+    local ok, fired, label, hold = pcall(input.take_light_toggle)
+    assert(ok)
+    if fired == nil then storage.set("seen", label.code) return end
+    local again = input.take_light_toggle()
+    storage.set("seen", tostring(fired) .. "/" .. tostring(label) .. "/" .. tostring(hold) .. "/" .. tostring(again))
+end
+"#).unwrap();
+        let package = Package::open(&root).unwrap();
+        h.load_package_in_game(&package, dir.path(), None, &mut game).unwrap();
+    }
+    let seen = |h: &Host, id: &str| String::from_utf8(h.snapshot()[id].storage["seen"].clone()).unwrap();
+    for _ in 0..2 {
+        *input.pending.lock().unwrap() = true;
+        h.gameplay_stage(&mut game, Some(0.016));
+        assert_eq!(seen(&h, "denied"), "denied");
+        assert_eq!(seen(&h, "zfirst"), "true/LB + A/false/false");
+        assert_eq!(seen(&h, "asecond"), "false/LB + A/false/false");
+    }
+    h.gameplay_stage(&mut game, Some(0.016));
+    assert_eq!(seen(&h, "zfirst"), "false/LB + A/false/false");
+    game.extra.entry(FormId::PLAYER_REF).or_default().dead = true;
+    *input.pending.lock().unwrap() = true;
+    h.gameplay_stage(&mut game, Some(0.016));
+    assert_eq!(seen(&h, "zfirst"), "false/nil/nil/false");
+    assert!(std::mem::take(&mut *input.pending.lock().unwrap()));
+    game.extra.entry(FormId::PLAYER_REF).or_default().dead = false;
+    assert!(h.unload("zfirst").unwrap());
+    *input.pending.lock().unwrap() = true;
+    h.gameplay_stage(&mut game, Some(0.016));
+    assert_eq!(seen(&h, "asecond"), "true/LB + A/false/false");
+    assert_eq!(*input.winners.lock().unwrap(), ["zfirst", "zfirst", "asecond"]);
+}
+
+#[test]
 fn a_luau_mod_reads_which_device_looks() {
     const SRC: &str = r#"
 function on_init()

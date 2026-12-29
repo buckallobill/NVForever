@@ -134,17 +134,41 @@ pub struct ActiveCodemodVoice {
     pub duration: f32,
     /// Normalized 0.0..=1.0 amplitude envelope sampled at ~30 Hz for jaw lip-sync fallback.
     pub envelope: Vec<f32>,
+    mouth: crate::codemod_mouth::MouthTrack,
+    lip: Option<fnv_voice::Lip>,
+    /// Tells this line's sound from the actor's other ones ([`CodemodVoiceSound`]).
+    serial: u64,
 }
 
 impl ActiveCodemodVoice {
-    pub fn jaw_open(&self) -> f32 {
-        if self.duration <= 0.0 || self.elapsed >= self.duration {
-            return 0.0;
+    /// The mouth now: from the line's `.lip` file if present, otherwise its letters
+    /// shaped by how loud the sound is.
+    pub fn mouth(&self) -> crate::codemod_mouth::Mouth {
+        if self.elapsed >= self.duration {
+            return Default::default();
         }
-        if self.envelope.is_empty() {
-            // Smooth synthetic speech cadence fallback when no PCM audio asset was provided.
-            let t = self.elapsed;
-            return ((t * 14.0).sin().abs() * 0.55 + (t * 7.3).cos().abs() * 0.25).clamp(0.0, 0.85);
+        if let Some(lip) = &self.lip {
+            return lip
+                .sample(f64::from(self.elapsed))
+                .map(|frame| {
+                    let mut mouth = [0.0; fnv_voice::lip::PHONEMES];
+                    mouth.copy_from_slice(&frame[..fnv_voice::lip::PHONEMES]);
+                    mouth
+                })
+                .unwrap_or_default();
+        }
+        let mut mouth = self.mouth.at(self.elapsed);
+        if !self.envelope.is_empty() {
+            let open = crate::codemod_mouth::opening(&self.envelope, self.elapsed, self.duration);
+            mouth.iter_mut().for_each(|x| *x *= open);
+        }
+        mouth
+    }
+
+    /// How far the sound opens the jaw; 0 for a line without one.
+    pub fn jaw_open(&self) -> f32 {
+        if self.duration <= 0.0 || self.elapsed >= self.duration || self.envelope.is_empty() {
+            return 0.0;
         }
         let frac = (self.elapsed / self.duration).clamp(0.0, 0.999);
         let idx = ((frac * self.envelope.len() as f32) as usize).min(self.envelope.len() - 1);
@@ -297,6 +321,9 @@ struct Phase2cState {
     /// Pending & active `say-line` voice playback + jaw lip-sync state.
     pending_voice: Vec<CodemodVoiceRequest>,
     active_voices: BTreeMap<u32, ActiveCodemodVoice>,
+    voice_serial: u64,
+    /// Lines cut short since [`stop_ended_voices`] last looked.
+    ended_voices: Vec<u64>,
     /// Own pictures of runtime items (`item-looks.set-item-icon`), by form.
     item_icons: BTreeMap<u32, String>,
     /// Counts the changes of what [`Phase2cBridge::defined_looks`] gives.
@@ -986,6 +1013,29 @@ impl Phase2cBridge {
     /// Return active PCM amplitude jaw-open amount (`0.0..=1.0`) for `actor`, if speaking a
     /// Code Mod `say-line` / dialogue response (resolving bridge/world ref aliases).
     pub fn jaw_open(&self, actor: u32) -> Option<f32> {
+        self.with_voice(actor, ActiveCodemodVoice::jaw_open)
+    }
+
+    /// The mouth of an actor saying a code mod's line.
+    pub fn mouth(&self, actor: u32) -> Option<crate::codemod_mouth::Mouth> {
+        self.with_voice(actor, ActiveCodemodVoice::mouth)
+    }
+
+    /// End what the actor is saying, its sound too: the line was skipped.
+    fn end_voice(&self, actor: u32) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let live = st.bridge_to_world.get(&actor).copied().unwrap_or(actor);
+        if let Some(v) = st.active_voices.remove(&live) {
+            st.ended_voices.push(v.serial);
+        }
+    }
+
+    /// Whether the actor is saying a code mod's line now.
+    pub(crate) fn is_talking(&self, actor: u32) -> bool {
+        self.with_voice(actor, |_| ()).is_some()
+    }
+
+    fn with_voice<T>(&self, actor: u32, f: impl Fn(&ActiveCodemodVoice) -> T) -> Option<T> {
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.active_voices
             .get(&actor)
@@ -999,7 +1049,7 @@ impl Phase2cBridge {
                     .get(&actor)
                     .and_then(|w| st.active_voices.get(w))
             })
-            .map(ActiveCodemodVoice::jaw_open)
+            .map(f)
     }
 
     /// Return the most recent active subtitle from `say-line`, if any.
@@ -1022,7 +1072,19 @@ impl Phase2cBridge {
         text: String,
         duration: f32,
         envelope: Vec<f32>,
-    ) {
+    ) -> u64 {
+        self.push_active_voice_with_lip(owner_mod_id, actor, text, duration, envelope, None)
+    }
+
+    fn push_active_voice_with_lip(
+        &self,
+        owner_mod_id: String,
+        actor: u32,
+        text: String,
+        duration: f32,
+        envelope: Vec<f32>,
+        lip: Option<fnv_voice::Lip>,
+    ) -> u64 {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let live_actor = st.bridge_to_world.get(&actor).copied().unwrap_or(actor);
         if !st.active_voices.contains_key(&live_actor) && st.active_voices.len() >= MAX_ACTIVE_VOICES {
@@ -1035,17 +1097,33 @@ impl Phase2cBridge {
                 st.active_voices.remove(&evict);
             }
         }
-        st.active_voices.insert(
+        st.voice_serial += 1;
+        let serial = st.voice_serial;
+        let said = st.active_voices.insert(
             live_actor,
             ActiveCodemodVoice {
                 owner_mod_id,
                 actor: live_actor,
+                mouth: if lip.is_some() {
+                    crate::codemod_mouth::MouthTrack::default()
+                } else if envelope.is_empty() {
+                    crate::codemod_mouth::MouthTrack::silent(&text, duration)
+                } else {
+                    crate::codemod_mouth::MouthTrack::voiced(&text, duration.max(0.25), &envelope)
+                },
+                lip,
+                serial,
                 text,
                 elapsed: 0.0,
                 duration: duration.max(0.25),
                 envelope,
             },
         );
+        // Nobody says two lines at once.
+        if let Some(v) = said {
+            st.ended_voices.push(v.serial);
+        }
+        serial
     }
 
     /// Advance active voice timers and retire finished lines.
@@ -1954,9 +2032,12 @@ pub(crate) fn sync_phase2c_world(
             // A registered perk is a PERK to the game: the level-up list, the Pip-Boy and
             // the perk functions read it from the game's data (#6540).
             if let Some(RuntimeFormSpec::Perk(perk)) = &spec_opt {
-                rt.game
-                    .data
-                    .upsert_runtime_perk(fid, runtime_perk_def(rt.game.data, perk, full_name.as_deref()));
+                let mut def = runtime_perk_def(rt.game.data, perk, full_name.as_deref());
+                // Its own picture (`item-looks.set-item-icon`), as a runtime item's.
+                if let Some(icon) = &look.icon {
+                    def.icon = Some(icon.clone());
+                }
+                rt.game.data.upsert_runtime_perk(fid, def);
             }
             rt.game
                 .data
@@ -2210,6 +2291,8 @@ pub(crate) fn sync_phase2c_world(
     // 4. Play any queued `say-line` voice clips + compute PCM amplitude envelope for `lips.rs`.
     for req in voices {
         let mut envelope = Vec::new();
+        let mut sound = None;
+        let mut lip = None;
         if let (Some(ref asset_path), Some(ref b2a)) = (&req.audio_asset, &bridge2a) {
             if let Ok(bytes) = b2a.read_mod_asset(
                 &req.owner_mod_id,
@@ -2226,19 +2309,86 @@ pub(crate) fn sync_phase2c_world(
                     envelope = pcm.pcm_envelope_30hz();
                     if let Some(ref mut assets) = pcm_assets {
                         let handle = assets.add(pcm);
-                        commands.spawn((
-                            bevy::audio::AudioPlayer(handle),
-                            bevy::audio::PlaybackSettings {
-                                mode: bevy::audio::PlaybackMode::Despawn,
-                                ..default()
-                            },
-                            crate::audio_out::SoundCategory::Voice,
-                        ));
+                        sound = Some(handle);
                     }
                 }
             }
+            lip = load_voice_lip(b2a, &req.owner_mod_id, asset_path);
         }
-        bridge.push_active_voice(req.owner_mod_id, req.actor, req.text, req.duration_secs, envelope);
+        let serial = bridge.push_active_voice_with_lip(
+            req.owner_mod_id,
+            req.actor,
+            req.text,
+            req.duration_secs,
+            envelope,
+            lip,
+        );
+        if let Some(handle) = sound {
+            commands.spawn((
+                bevy::audio::AudioPlayer(handle),
+                bevy::audio::PlaybackSettings {
+                    mode: bevy::audio::PlaybackMode::Despawn,
+                    ..default()
+                },
+                crate::audio_out::SoundCategory::Voice,
+                CodemodVoiceSound(serial),
+            ));
+        }
+    }
+}
+
+const MAX_VOICE_LIP_BYTES: usize = 2 << 20;
+const MAX_VOICE_LIP_UNPACKED: u32 = 4 << 20;
+
+/// Read an optional companion `.lip` file beside a mod's `.ogg`/`.wav` voice asset.
+fn load_voice_lip(
+    bridge2a: &crate::codemod_p2a::Phase2aBridge,
+    owner_mod_id: &str,
+    audio_asset: &str,
+) -> Option<fnv_voice::Lip> {
+    let lower = audio_asset.to_ascii_lowercase();
+    if !lower.ends_with(".ogg") && !lower.ends_with(".wav") {
+        return None;
+    }
+    let lip_path = fnv_voice::lip::lip_path(audio_asset);
+    let bytes = match bridge2a.read_mod_asset(owner_mod_id, &lip_path, &[".lip"], MAX_VOICE_LIP_BYTES) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            if e.starts_with("could not read ") {
+                warn!("codemod[{owner_mod_id}]: ignoring lip file {lip_path:?}: {e}");
+            }
+            return None;
+        }
+    };
+    if bytes.len() < fnv_voice::lip::HEADER_BYTES
+        || u32::from_le_bytes(bytes[4..8].try_into().unwrap()) > MAX_VOICE_LIP_UNPACKED
+    {
+        warn!("codemod[{owner_mod_id}]: ignoring invalid or oversized lip file {lip_path:?}");
+        return None;
+    }
+    match fnv_voice::Lip::parse(&bytes) {
+        Ok(lip) => Some(lip),
+        Err(e) => {
+            warn!("codemod[{owner_mod_id}]: ignoring invalid lip file {lip_path:?}: {e}");
+            None
+        }
+    }
+}
+
+/// The sound of a code mod's spoken line.
+#[derive(Component)]
+struct CodemodVoiceSound(u64);
+
+/// Silence the lines that were skipped, or that the actor's next line cut short.
+fn stop_ended_voices(bridge: Res<Phase2cBridge>, sounds: Query<(Entity, &CodemodVoiceSound)>, mut commands: Commands) {
+    let ended = std::mem::take(&mut bridge.state.lock().unwrap_or_else(PoisonError::into_inner).ended_voices);
+    if ended.is_empty() {
+        return;
+    }
+    for (e, sound) in &sounds {
+        if ended.contains(&sound.0) {
+            commands.entity(e).despawn();
+        }
     }
 }
 
@@ -2494,6 +2644,15 @@ fn apply_spec_to_base_form(base: &mut BaseForm, spec: &RuntimeFormSpec) {
     }
 }
 
+/// The seconds a greeting stays before the choices come: it has no voice to time it. A key
+/// skips it, as any line [design].
+pub(crate) fn reading_secs(text: &str) -> f32 {
+    if text.trim().is_empty() {
+        return 0.0;
+    }
+    (1.0 + text.chars().count() as f32 * 0.06).clamp(2.0, 14.0)
+}
+
 /// Process pending `open-dialogue` calls, keyboard/click choice selection, and
 /// `on-dialogue-choice` responses for Code Mods 0.2 programmatic dialogue.
 #[allow(clippy::too_many_arguments)]
@@ -2530,14 +2689,18 @@ fn codemod_dialogue_input(
                         .map(|c| evaluate_dialogue_choice(c, &mut rt.game))
                         .collect::<Vec<_>>()
                 });
+                // The mod may be saying it with a sound of its own (`say-line`).
+                if !bridge.is_talking(npc) {
+                    bridge.push_active_voice(owner_mod_id.clone(), npc, root.greeting.clone(), reading_secs(&root.greeting), Vec::new());
+                }
                 bridge.set_active_dialogue(Some(ActiveCodemodDialogue {
                     owner_mod_id,
                     root_token: Some(root.token.get()),
                     npc,
                     speaker_name,
                     node_id: root.node_id,
+                    line_remaining: reading_secs(&root.greeting),
                     line_text: Some(root.greeting),
-                    line_remaining: 0.0,
                     choices: evaluated,
                     selected: 0,
                     close_after_line: false,
@@ -2567,6 +2730,9 @@ fn codemod_dialogue_input(
             || pad_east;
         active.line_remaining = if skip { 0.0 } else { (active.line_remaining - dt).max(0.0) };
         if active.line_remaining <= 0.0 {
+            if skip {
+                bridge.end_voice(active.npc);
+            }
             if active.close_after_line {
                 bridge.set_active_dialogue(None);
                 menu.view = None;
@@ -2579,44 +2745,44 @@ fn codemod_dialogue_input(
     }
 
     // 3. Handle Escape / Tab / Pad East to close, Up/Down to navigate, Enter/Space/E/Pad South or click to pick.
-    if esc || keys.just_pressed(KeyCode::Tab) || pad_east {
-        bridge.set_active_dialogue(None);
-        menu.view = None;
-        return;
-    }
-    let count = active.choices.len();
-    if count > 0 {
-        if keys.just_pressed(KeyCode::ArrowUp) || keys.just_pressed(KeyCode::KeyW) || pad_up {
-            active.selected = active.selected.saturating_sub(1);
-        }
-        if keys.just_pressed(KeyCode::ArrowDown) || keys.just_pressed(KeyCode::KeyS) || pad_down {
-            active.selected = (active.selected + 1).min(count - 1);
-        }
-    }
     let mut picked: Option<usize> = None;
-    for (ptr, btn) in &clicks {
-        if *ptr == crate::ui_pointer::PointerState::Pressed && btn.0 < count {
-            picked = Some(btn.0);
-        }
-    }
-    if picked.is_none()
-        && count > 0
-        && (keys.just_pressed(KeyCode::Enter)
-            || keys.just_pressed(KeyCode::NumpadEnter)
-            || keys.just_pressed(KeyCode::Space)
-            || keys.just_pressed(KeyCode::KeyE)
-            || pad_south)
-    {
-        picked = Some(active.selected);
-    }
-
-    if let Some(idx) = picked {
-        let choice = active.choices[idx].clone();
-        if choice.goodbye {
+    if esc || keys.just_pressed(KeyCode::Tab) || pad_east {
+        if let Some(idx) = active.choices.iter().position(|c| c.goodbye) {
+            picked = Some(idx);
+        } else {
             bridge.set_active_dialogue(None);
             menu.view = None;
             return;
         }
+    } else {
+        let count = active.choices.len();
+        if count > 0 {
+            if keys.just_pressed(KeyCode::ArrowUp) || keys.just_pressed(KeyCode::KeyW) || pad_up {
+                active.selected = active.selected.saturating_sub(1);
+            }
+            if keys.just_pressed(KeyCode::ArrowDown) || keys.just_pressed(KeyCode::KeyS) || pad_down {
+                active.selected = (active.selected + 1).min(count - 1);
+            }
+        }
+        for (ptr, btn) in &clicks {
+            if *ptr == crate::ui_pointer::PointerState::Pressed && btn.0 < count {
+                picked = Some(btn.0);
+            }
+        }
+        if picked.is_none()
+            && count > 0
+            && (keys.just_pressed(KeyCode::Enter)
+                || keys.just_pressed(KeyCode::NumpadEnter)
+                || keys.just_pressed(KeyCode::Space)
+                || keys.just_pressed(KeyCode::KeyE)
+                || pad_south)
+        {
+            picked = Some(active.selected);
+        }
+    }
+
+    if let Some(idx) = picked {
+        let choice = active.choices[idx].clone();
         let event = fnv_codemod::phase2c::DialogueChoiceEvent {
             npc: active.npc,
             node_id: active.node_id.clone(),
@@ -2627,7 +2793,8 @@ fn codemod_dialogue_input(
             crate::codemods::run_dialogue_choice(rt, &mut sim, &active.owner_mod_id, &event)
         });
         if let Some(resp) = resp {
-            if !resp.text.is_empty() && resp.duration_secs > 0.0 {
+            let has_line = !resp.text.is_empty() && resp.duration_secs > 0.0;
+            if has_line {
                 let mut st = bridge.state.lock().unwrap_or_else(PoisonError::into_inner);
                 push_pending_voice_bounded(
                     &mut st.pending_voice,
@@ -2639,6 +2806,20 @@ fn codemod_dialogue_input(
                         duration_secs: resp.duration_secs,
                     },
                 );
+            }
+            if choice.goodbye {
+                if has_line {
+                    active.line_text = Some(resp.text);
+                    active.line_remaining = resp.duration_secs;
+                    active.choices.clear();
+                    active.selected = 0;
+                    active.close_after_line = true;
+                    bridge.set_active_dialogue(Some(active));
+                } else {
+                    bridge.set_active_dialogue(None);
+                    menu.view = None;
+                }
+                return;
             }
             if resp.close && resp.duration_secs <= 0.0 {
                 bridge.set_active_dialogue(None);
@@ -2725,7 +2906,7 @@ impl Plugin for Phase2cPlugin {
         app.init_resource::<Phase2cBridge>()
             .add_systems(
                 Update,
-                (sync_phase2c_world, codemod_dialogue_input)
+                (sync_phase2c_world, codemod_dialogue_input, stop_ended_voices)
                     .chain()
                     .in_set(crate::ScriptStep::CodeModForms)
                     .run_if(in_playing_or_dialogue)
@@ -2978,6 +3159,53 @@ mod tests {
         })]);
         assert!(bridge.active_dialogue().is_none());
         assert!(bridge.find_dialogue_root(0x14, None, Some("root")).is_none());
+    }
+
+    #[test]
+    fn a_line_without_a_sound_moves_the_mouth_by_its_letters_until_it_is_skipped() {
+        let bridge = Phase2cBridge::default();
+        bridge.push_active_voice("mod-a".into(), 0x100, "Hey. What's up?".into(), 3.0, Vec::new());
+        let moved = |b: &Phase2cBridge| b.mouth(0x100).is_some_and(|m| m.iter().sum::<f32>() > 0.1);
+        let mut seen = false;
+        for _ in 0..30 {
+            bridge.tick_voices(0.02);
+            seen |= moved(&bridge);
+            assert_eq!(bridge.jaw_open(0x100), Some(0.0));
+        }
+        assert!(seen);
+        bridge.end_voice(0x100);
+        assert!(!bridge.is_talking(0x100) && bridge.mouth(0x100).is_none());
+    }
+
+    #[test]
+    fn a_line_with_a_sound_moves_the_mouth_as_loud_as_it_is_and_the_next_line_ends_it() {
+        let bridge = Phase2cBridge::default();
+        let ended = |b: &Phase2cBridge| std::mem::take(&mut b.state.lock().unwrap().ended_voices);
+        // Loud, then silent.
+        let first = bridge.push_active_voice("mod-a".into(), 0x100, "aaaaaaaa".into(), 2.0, vec![1.0, 0.0]);
+        let open = |b: &Phase2cBridge| b.mouth(0x100).unwrap().iter().sum::<f32>();
+        bridge.tick_voices(0.5);
+        assert!(open(&bridge) > 0.3);
+        bridge.tick_voices(1.0);
+        assert_eq!(open(&bridge), 0.0);
+        assert!(ended(&bridge).is_empty());
+        let second = bridge.push_active_voice("mod-a".into(), 0x100, "bb".into(), 2.0, Vec::new());
+        assert_eq!(ended(&bridge), [first]);
+        bridge.end_voice(0x100);
+        assert_eq!(ended(&bridge), [second]);
+        // One that ran out has nothing to stop.
+        bridge.push_active_voice("mod-a".into(), 0x100, "c".into(), 1.0, Vec::new());
+        bridge.tick_voices(1.1);
+        bridge.end_voice(0x100);
+        assert!(ended(&bridge).is_empty());
+    }
+
+    #[test]
+    fn a_greeting_stays_long_enough_to_read() {
+        assert_eq!(reading_secs(" "), 0.0);
+        assert_eq!(reading_secs("Hey."), 2.0);
+        assert!((reading_secs(&"a".repeat(100)) - 7.0).abs() < 1e-3);
+        assert_eq!(reading_secs(&"a".repeat(1000)), 14.0);
     }
 
     #[test]
@@ -3331,6 +3559,15 @@ mod tests {
             assert!(sheet.can_take(first) && sheet.perks.contains(&second) && !sheet.can_take(second));
             assert_eq!(fnv_game::perks::gain_rank(&mut rt.game, first), 1);
         }
+        // Its own picture reaches the game's data once its file is found; the clone keeps its own.
+        bridge.set_resolved_looks([(first.0, ResolvedLook { icon: Some("own.dds".into()), ..Default::default() })].into());
+        world.run_system_once(sync_phase2c_world).unwrap();
+        {
+            let mut script = world.resource_mut::<crate::script::ScriptState>();
+            let rt = script.rt.as_mut().unwrap();
+            assert_eq!(rt.game.data.perk(first).unwrap().icon.as_deref(), Some("own.dds"));
+            assert_eq!(rt.game.data.perk(second).unwrap().icon, None);
+        }
         bridge.apply_actions(&[Phase2cAction::Scope(ScopeEvent::OwnerRetired {
             owner,
             reason: RetireReason::Unload,
@@ -3417,6 +3654,84 @@ mod tests {
         assert!(bridge.container_rules(PLACED + 1).is_none(), "another box made from the same form");
         bridge.apply_actions(&[Phase2cAction::Scope(ScopeEvent::OwnerRetired { owner: owner.clone(), reason: RetireReason::Unload, targets: Vec::new(), released: Vec::new() })]);
         assert!(bridge.container_rules(PLACED).is_none(), "gone with the mod");
+    }
+
+    #[test]
+    fn spawned_misc_reports_the_taker_and_saves_only_the_inventory_copy() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_game::code_mod::Event;
+        use crate::script::ScriptState;
+        use crate::sim::SimState;
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Phase2cBridge::default();
+        let mut world = build_actor_play_world(dir.path(), &bridge);
+        let owner = test_owner("tools", 1);
+        let id = bridge.allocate_runtime_form("tools", "pump", RuntimeFormKind::Misc).unwrap();
+        let alias = bridge.allocate_world_ref(id).unwrap();
+        bridge.apply_actions(&[
+            Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm {
+                owner: owner.clone(), token: HandleToken::new(1).unwrap(), form_id: id,
+                spec: RuntimeFormSpec::Misc(fnv_codemod::phase2c::MiscDef {
+                    key: "pump".into(), clone_from: None, name: "Pump".into(),
+                    model: Some("assets/pump.nif".into()), weight: Some(1.25), value: Some(35),
+                }),
+            }),
+            Phase2cAction::Command(Phase2cCommand::SpawnWorldRef {
+                owner, token: HandleToken::new(2).unwrap(), ref_id: alias,
+                spec: SpawnRefSpec {
+                    base: id, cell: Some(SYNC_CELL), position: [0.0; 3], rotation: [0.0; 3], scale: 1.0,
+                },
+            }),
+        ]);
+        world.run_system_once(sync_phase2c_world).unwrap();
+        let live = bridge.resolve_world_ref(alias);
+        assert_ne!(live, alias);
+        let player = FormId::PLAYER_REF;
+        world.resource_scope(|world, mut sim: Mut<SimState>| {
+            let index = world.resource::<crate::PlayWorld>().0.index;
+            let (name, action) = crate::activate::describe(&sim, index, live).unwrap();
+            assert_eq!(name, "Pump");
+            assert_eq!(action, crate::activate::outcome::Action::Take { count: 1 });
+            assert_eq!(crate::reticle::item_figures(&sim, live, &action), Some(["1.25".into(), "35".into()]));
+            assert!(crate::menu::model::shown(sim.forms, FormId(id), true));
+            assert!(sim.world.is_transient_reference(FormId(live)));
+            let mut script = world.resource_mut::<ScriptState>();
+            let host = fnv_codemod::Host::new(None, 777, std::time::Duration::ZERO).unwrap();
+            fnv_codemod::Host::attach_to_game(Arc::new(Mutex::new(host)), &mut script.rt.as_mut().unwrap().game);
+            let done = crate::script::activate_by_hand(Some(&mut script), &mut sim, live).unwrap();
+            assert!(matches!(done, crate::script::ByHand::Default(a)
+                if matches!(a.outcome, fnv_sim::world::Outcome::PickedUp { item, count: 1, .. } if item == FormId(id))));
+            assert!(!sim.present(live));
+            let rt = script.rt.as_mut().unwrap();
+            let events: Vec<_> = std::iter::from_fn(|| rt.game.next_code_mod_event()).collect();
+            assert!(events.iter().any(|e| matches!(e, Event::Activate { target, by }
+                if *target == FormId(live) && *by == player)));
+            assert_eq!(events.iter().filter(|e| matches!(e, Event::Item { holder, item, count: 1, .. }
+                if *holder == player && *item == FormId(id))).count(), 1);
+            let added = rt.game.events.iter().position(|e| matches!(e.kind,
+                fnv_game::trace::EventKind::ItemAdded { item, silent: false, .. } if item == FormId(id))).unwrap();
+            assert!(!rt.is_event_skipped(added), "the corner queue needs the added event");
+            rt.game.set_code_mod_runtime(None);
+        });
+        let body = save_and_read_body(&mut world, "picked-pump");
+        assert!(!body.game.sim.refs.contains_key(&FormId(live)));
+        let section = body.runtime_forms_v1.as_ref().unwrap();
+        let (rebind, gone) = Phase2cBridge::default().plan_runtime_forms_restore(section, &BTreeSet::new());
+        assert!(gone.contains(&id));
+        let mut without = serde_json::to_value(&body.game).unwrap();
+        fnv_save::rebind_runtime_forms_json(&mut without, &rebind, &gone);
+        world.resource_scope(|world, mut sim: Mut<SimState>| {
+            let mut script = world.resource_mut::<ScriptState>();
+            script.rt.as_mut().unwrap().restore_save(&mut sim, body.game).unwrap();
+            assert!(sim.world.peek(FormId(live)).is_none());
+            assert_eq!(sim.world.inspect_inventory(player).unwrap().count(FormId(id)), 1);
+        });
+        let mut clean = build_actor_play_world(dir.path(), &Phase2cBridge::default());
+        clean.resource_scope(|world, mut sim: Mut<SimState>| {
+            let mut script = world.resource_mut::<ScriptState>();
+            script.rt.as_mut().unwrap().restore_save(&mut sim, serde_json::from_value(without).unwrap()).unwrap();
+            assert_eq!(sim.world.inspect_inventory(player).unwrap().count(FormId(id)), 0);
+        });
     }
 
     #[test]
@@ -4055,5 +4370,193 @@ function-prefix = "AiOwn_"
             assert_eq!(actor_value(&mut rt.game, npc, AGGRESSION).unwrap(), 1.0);
             assert_eq!(actor_value(&mut rt.game, npc, CONFIDENCE).unwrap(), 2.0);
         });
+    }
+
+    fn build_dialogue_luau_world(dir: &std::path::Path, mod_id: &str, script: &str) -> (World, Phase2cBridge) {
+        let home = fnv_install::EngineHome::new(dir);
+        let mod_dir = home.root.join("codemods").join(mod_id);
+        std::fs::create_dir_all(&mod_dir).unwrap();
+        std::fs::write(mod_dir.join("main.luau"), script).unwrap();
+        std::fs::write(
+            mod_dir.join("codemod.toml"),
+            format!(
+                r#"id = "{mod_id}"
+name = "Dialogue test"
+version = "0.2.0"
+api = "0.2"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Exercise goodbye dialogue replies."
+permissions = ["dialogue.write"]
+function-prefix = "DlgTest_"
+"#
+            ),
+        )
+        .unwrap();
+        let bridge = Phase2cBridge::default();
+        let mut launch = crate::codemods::Launch::discover(
+            Some(&home),
+            Arc::new(fnv_vfs::Vfs::open(&home.root, &[]).unwrap()),
+            &[],
+            None,
+        )
+        .unwrap();
+        launch.set_phase2c_bridge(bridge.clone());
+        launch.set_enabled(mod_id, Some("dialogue.write")).unwrap();
+        let mut world = build_actor_play_world(dir, &bridge);
+        world.insert_resource(launch);
+        world.init_resource::<ButtonInput<KeyCode>>();
+        world.init_resource::<crate::dialogue_menu::DialogueMenu>();
+        assert!(crate::codemods::sync_live_session(&mut world));
+        (world, bridge)
+    }
+
+    fn open_test_dialogue(bridge: &Phase2cBridge, mod_id: &str, goodbye: bool) {
+        let choices = if goodbye {
+            vec![EvaluatedDialogueChoice {
+                id: "bye".into(),
+                label: "Goodbye.".into(),
+                check_passed: true,
+                has_check: false,
+                goodbye: true,
+            }]
+        } else {
+            vec![EvaluatedDialogueChoice {
+                id: "ask".into(),
+                label: "Ask.".into(),
+                check_passed: true,
+                has_check: false,
+                goodbye: false,
+            }]
+        };
+        bridge.set_active_dialogue(Some(ActiveCodemodDialogue {
+            owner_mod_id: mod_id.into(),
+            root_token: None,
+            npc: SYNC_NPC_REF,
+            speaker_name: "Scout".into(),
+            node_id: "root".into(),
+            line_text: None,
+            line_remaining: 0.0,
+            choices,
+            selected: 0,
+            close_after_line: false,
+        }));
+    }
+
+    #[test]
+    fn goodbye_choice_and_tab_can_speak_a_reply_before_closing() {
+        use bevy::ecs::system::RunSystemOnce;
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"
+local calls = 0
+function on_dialogue_choice(ev)
+    calls = calls + 1
+    if ev.choice_id == "bye" then
+        assert(calls <= 2, "goodbye ran twice for one exit")
+        return { text = "Safe travels.", duration_secs = 0.4, choices = { { id = "no", text = "No" } } }
+    end
+end
+"#;
+        let (mut world, bridge) = build_dialogue_luau_world(dir.path(), "bye-reply", script);
+
+        // Enter on a goodbye choice speaks the reply with no choices, then closes when it ends.
+        open_test_dialogue(&bridge, "bye-reply", true);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        world.run_system_once(codemod_dialogue_input).unwrap();
+        let active = bridge.active_dialogue().expect("goodbye reply stays open");
+        assert_eq!(active.line_text.as_deref(), Some("Safe travels."));
+        assert!(active.choices.is_empty() && active.close_after_line);
+        assert_eq!(bridge.drain_pending_voice().len(), 1);
+        world.insert_resource(ButtonInput::<KeyCode>::default());
+        world.resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(0.25));
+        world.run_system_once(codemod_dialogue_input).unwrap();
+        assert!(bridge.active_dialogue().is_some());
+        world.resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(0.25));
+        world.run_system_once(codemod_dialogue_input).unwrap();
+        assert!(bridge.active_dialogue().is_none());
+
+        // Tab with a goodbye choice speaks the reply and can be skipped without firing twice.
+        open_test_dialogue(&bridge, "bye-reply", true);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Tab);
+        world.run_system_once(codemod_dialogue_input).unwrap();
+        assert!(bridge.active_dialogue().is_some());
+        assert_eq!(bridge.drain_pending_voice().len(), 1);
+        world.insert_resource(ButtonInput::<KeyCode>::default());
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Tab);
+        world.run_system_once(codemod_dialogue_input).unwrap();
+        assert!(bridge.active_dialogue().is_none());
+
+        // Tab with no goodbye choice closes at once without calling the mod.
+        open_test_dialogue(&bridge, "bye-reply", false);
+        world.insert_resource(ButtonInput::<KeyCode>::default());
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Tab);
+        world.run_system_once(codemod_dialogue_input).unwrap();
+        assert!(bridge.active_dialogue().is_none());
+        assert!(bridge.drain_pending_voice().is_empty());
+
+        // A goodbye choice with no reply closes at once.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut world2, bridge2) = build_dialogue_luau_world(dir2.path(), "bye-silent", "function on_dialogue_choice(_) return nil end\n");
+        open_test_dialogue(&bridge2, "bye-silent", true);
+        world2.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        world2.run_system_once(codemod_dialogue_input).unwrap();
+        assert!(bridge2.active_dialogue().is_none());
+        assert!(bridge2.drain_pending_voice().is_empty());
+    }
+
+    #[test]
+    fn voice_line_uses_companion_lip_file_and_falls_back_when_broken() {
+        use bevy::ecs::system::RunSystemOnce;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("assets")).unwrap();
+        let mut frame = [0.0f32; fnv_voice::lip::CHANNELS];
+        frame[2] = 0.75;
+        frame[fnv_voice::lip::PHONEMES] = 1.0;
+        let lip = fnv_voice::Lip { version: 1, flag: 1, start_frame: 0, frames: vec![frame; 16] };
+        std::fs::write(dir.path().join("assets/hi.lip"), lip.to_bytes()).unwrap();
+        std::fs::write(dir.path().join("assets/bad.lip"), b"not a lip").unwrap();
+
+        let bridge = Phase2cBridge::default();
+        let bridge2a = crate::codemod_p2a::Phase2aBridge::default();
+        bridge2a.register_package_root("mod-a", dir.path().to_path_buf());
+        let mut world = build_actor_play_world(dir.path(), &bridge);
+        world.insert_resource(bridge2a);
+        let owner = test_owner("mod-a", 1);
+
+        // Companion `.lip` drives the 16 mouth channels and drops to zero after its end.
+        bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::SayLine {
+            owner: owner.clone(),
+            actor: SYNC_NPC_REF,
+            text: "aaaa".into(),
+            audio_asset: Some("assets/hi.ogg".into()),
+            duration_secs: 2.0,
+        })]);
+        world.run_system_once(sync_phase2c_world).unwrap();
+        let m = bridge.mouth(SYNC_NPC_REF).unwrap();
+        assert!((m[2] - 0.75).abs() < 1e-4 && (m.iter().sum::<f32>() - 0.75).abs() < 1e-4);
+        bridge.tick_voices(0.6);
+        assert_eq!(bridge.mouth(SYNC_NPC_REF), Some([0.0; fnv_voice::lip::PHONEMES]));
+
+        // Loudness gate does not suppress a `.lip` file.
+        bridge.push_active_voice_with_lip("mod-a".into(), SYNC_NPC_REF, "aaaa".into(), 2.0, vec![0.0; 30], Some(lip));
+        assert!((bridge.mouth(SYNC_NPC_REF).unwrap()[2] - 0.75).abs() < 1e-4);
+
+        // Broken `.lip` falls back to the letter guess.
+        bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::SayLine {
+            owner,
+            actor: SYNC_NPC_REF,
+            text: "Hey. What's up?".into(),
+            audio_asset: Some("assets/bad.ogg".into()),
+            duration_secs: 2.0,
+        })]);
+        world.run_system_once(sync_phase2c_world).unwrap();
+        let mut seen = false;
+        for _ in 0..30 {
+            bridge.tick_voices(0.02);
+            seen |= bridge.mouth(SYNC_NPC_REF).is_some_and(|m| m.iter().sum::<f32>() > 0.1);
+        }
+        assert!(seen);
     }
 }

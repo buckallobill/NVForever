@@ -274,7 +274,15 @@ fn coop_world_runs(hold: Res<crate::coop_hold::CoopHold>, state: Res<State<PlayS
     hold.world_runs() && *state.get() != PlayState::Loading
 }
 
-fn advance_clock(time: Res<Time>, mut sim: ResMut<SimState>) {
+fn advance_clock(
+    time: Res<Time>,
+    mut sim: ResMut<SimState>,
+    coop: Res<crate::coop_hold::CoopHold>,
+    local_sky: Option<Res<crate::codemods::LocalSkyBridge>>,
+) {
+    if local_sky.is_some_and(|s| s.holds_clock_with(coop.world_runs())) {
+        return;
+    }
     if let Err(e) = sim.world.advance_real_seconds(time.delta_secs_f64()) {
         warn_once!("game clock: {e}");
     }

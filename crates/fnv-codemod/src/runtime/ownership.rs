@@ -204,6 +204,7 @@ type StagedSimUpdate = (Option<[f32; 3]>, Option<Vec<u8>>);
 #[derive(Default)]
 struct Transaction {
     weather: crate::surface_weather::Pending,
+    local_sky: crate::local_sky::Pending,
     undo: Vec<Undo>,
     actions: Vec<ScopeAction>,
     staged_state_sets: BTreeSet<(String, String)>,
@@ -239,6 +240,7 @@ struct Transaction {
 /// Registries and adapter shared by every store of one host.
 pub struct ScopeState {
     pub(super) weather: Option<crate::surface_weather::SurfaceWeather>,
+    pub(super) local_sky: Option<crate::local_sky::LocalSky>,
     layers: LayeredModifierRegistry<ScopeTarget, f64>,
     handles: OwnedHandleRegistry,
     adapter: Box<dyn ScopeAdapter>,
@@ -302,6 +304,7 @@ impl ScopeState {
             new_sounds_this_frame: BTreeMap::new(),
             phase4a: None,
             weather: None,
+            local_sky: None,
             phase4b: None,
             phase4c_procedural: None,
             phase4c_bridge: None,
@@ -1486,11 +1489,25 @@ impl ScopeState {
         weather.request(owner, &mut tx.weather, op, bytes)
     }
 
+    pub(super) fn local_sky_request(
+        &mut self,
+        owner: &OwnerScope,
+        op: &str,
+        bytes: &[u8],
+    ) -> Result<Vec<u8>, &'static str> {
+        let sky = self.local_sky.as_ref().ok_or("local sky unavailable")?;
+        let tx = self.open.get_mut(owner).ok_or("no active guest transaction")?;
+        sky.request(&mut tx.local_sky, op, bytes)
+    }
+
     /// Publish `owner`'s staged changes to the adapters in exact chronological order.
     pub(super) fn commit(&mut self, owner: &OwnerScope) {
         if let Some(transaction) = self.open.remove(owner) {
             if let Some(weather) = &self.weather {
                 weather.commit(owner, transaction.weather);
+            }
+            if let Some(local_sky) = &self.local_sky {
+                local_sky.commit(owner, transaction.local_sky);
             }
             for action in transaction.actions {
                 match action {
@@ -1552,7 +1569,7 @@ impl ScopeState {
                         }
                         if let Some(host) = &self.phase2d {
                             match &command {
-                                Phase3eCommand::SpawnSkinnedRig {token,spec} => host.capture_rig(*token,spec.pos,spec.rot,spec.scale),
+                                Phase3eCommand::SpawnSkinnedRig {token,spec,..} => host.capture_rig(*token,spec.pos,spec.rot,spec.scale),
                                 Phase3eCommand::DestroySkinnedRig {token} => host.forget_rig(*token),
                                 _ => {}
                             }
@@ -2182,7 +2199,7 @@ impl ScopeState {
             for action in &tx.actions {
                 let ScopeAction::Phase3e { command, .. } = action else { continue };
                 match command {
-                    Phase3eCommand::SpawnSkinnedRig { token: t, spec } if *t == token => {
+                    Phase3eCommand::SpawnSkinnedRig { token: t, spec, .. } if *t == token => {
                         registry = Some(ChainRegistry { path: spec.asset_path.clone(), ..Default::default() });
                     }
                     Phase3eCommand::RigChain { token: t, id, change } if *t == token => {
@@ -2236,6 +2253,8 @@ impl ScopeState {
                     | Phase3eCommand::SetRigJointOverride { .. }
                     | Phase3eCommand::ClearRigJointOverride { .. }
                     | Phase3eCommand::RigChain { .. }
+                    | Phase3eCommand::SetRigCutouts { .. }
+                    | Phase3eCommand::SetRigPhotoCutouts { .. }
                     | Phase3eCommand::SetRigDrawing { .. }
                     | Phase3eCommand::SetRigHitMaterial { .. }
                     | Phase3eCommand::TieRigJoint { .. }
@@ -2560,6 +2579,9 @@ impl ScopeState {
         self.rollback(owner);
         if let Some(weather) = &self.weather {
             weather.retire(owner);
+        }
+        if let Some(local_sky) = &self.local_sky {
+            local_sky.retire(owner);
         }
         let mut targets: Vec<_> = self
             .layers

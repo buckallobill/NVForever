@@ -2098,6 +2098,7 @@ type CombatIn<'w> = (Option<Res<'w, Combat>>, Res<'w, WeaponAnim>, Res<'w, Actor
 /// for ([`VatsMode::take_shot`]).
 #[allow(clippy::too_many_arguments)]
 fn update(
+    spaces: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
     (real, time): (Res<Time<Real>>, Res<Time>),
     (state, settings): (Res<State<PlayState>>, ClassicIn),
     mut vats: ResMut<VatsMode>,
@@ -2124,6 +2125,10 @@ fn update(
     v.shot_crit_roll = None;
     v.shot_dismember_roll = None;
     let mut keys = std::mem::take(&mut v.keys);
+    if v.phase == Phase::Off && v.rt.is_none() && spaces.as_deref().is_some_and(|b| b.walking_active()) {
+        keys.toggle = false;
+        v.rt_ask = false;
+    }
     let playing = *state.get() == PlayState::Playing;
     let dead = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_dead(FormId::PLAYER_REF));
     // A conversation (a forced greeting too) or a script's menu, caught before the state

@@ -241,6 +241,21 @@ pub fn install(lua: &Lua) -> Result<()> {
     let globals = lua.globals();
     let nvf: Table = globals.get("nvf")?;
 
+    let input: Table = globals.get("input")?;
+    input.set("take_light_toggle", lua.create_function(|lua, ()| {
+        match nvforever_codemod::v04::light_input::take_light_toggle() {
+            Ok(toggle) => Ok(MultiValue::from_iter([
+                Value::Boolean(toggle.fired),
+                match toggle.label {
+                    Some(label) => Value::String(lua.create_string(label)?),
+                    None => Value::Nil,
+                },
+                toggle.hold.map_or(Value::Nil, Value::Boolean),
+            ])),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+
     let hud: Table = nvf.get("hud_overlay")?;
     hud.set("prompt", lua.create_function(|lua, value: Value| {
         let spec = match parse_prompt(value) {
@@ -312,6 +327,12 @@ fn install_radio_audio(lua: &Lua, nvf: &Table) -> Result<()> {
         "unregister_radio_station",
         lua.create_function(|lua, h: f64| {
             map_bool(lua, radio_audio::unregister_radio_station(parse_u64_arg(h, "handle")?))
+        })?,
+    )?;
+    m.set(
+        "take_tune",
+        lua.create_function(|lua, h: f64| {
+            map_bool(lua, radio_audio::take_tune(parse_u64_arg(h, "handle")?))
         })?,
     )?;
     m.set(

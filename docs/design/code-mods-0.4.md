@@ -86,10 +86,24 @@ Tags follow the charter: **[documented]** and **[observed]** cite their source;
 ### WIT Surface (`radio-audio`)
 - `register-radio-station(spec) -> result<u64, error>`
 - `unregister-radio-station(handle) -> result<bool, error>`
+- `take-tune(handle) -> result<bool, error>` consumes one pending local Pip-Boy
+  pick. A single flag lives on the owned station and clears on session start.
 - `queue-radio-dj-line(station, asset, subtitle, interrupt) -> result<_, error>`
 - `set-music-stems(spec) -> result<u64, error>`
 - `update-music-stem-weights(handle, weights, crossfade-ms) -> result<_, error>`
 - `clear-music-stems(handle, fade-ms) -> result<bool, error>`
+
+### Local light input [design]
+
+`light-input.take-light-toggle` uses `input.bind` and returns the decision,
+binding label and hold prefix flag. Keep tap timing, split controls and driver
+headlights in `flashlight::menu_key`. Offer only the personal light decision to
+gameplay ticks, with the native scope choice captured at input time. Tick event
+subscribers run in load order, followed by exported ticks in load order. Mark
+the first read within a tick and drain on successful return so a Wasm trap
+leaves the decision available. Resolve any remaining input in `script_light`
+before script synchronization and detection. The bridge retains no owner and
+discards the frame even when no tick ran. Clear it on session replacement too.
 
 ### Frame-local activation prompt [design]
 

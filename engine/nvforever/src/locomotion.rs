@@ -510,6 +510,9 @@ pub struct Locomotion {
     /// the `mt` and `h2h` limping clips over it, `ClipSet::load_hurt`); `None`: `hurt`.
     pub hurt_alert: Option<Arc<ClipSet>>,
     pub sneaking: bool,
+    /// Consumed by the next puppet update. A deck pose is sampled after that
+    /// update and owns this fade while the local track continues.
+    pub(crate) walker_stance: bool,
     pub limping: bool,
     /// The swimming set (skeletons whose folder has swimming clips, [`SWIM_STANCES`]) and
     /// whether it plays: while the actor's character swims ([`Locomotion::set_swimming`]).
@@ -615,7 +618,7 @@ impl Locomotion {
     pub fn new(set: Arc<ClipSet>, phase: f32) -> Locomotion {
         let mut blend = Blend::new(Move::Idle, phase);
         blend.set_off_at_once = true;
-        Locomotion { stand: set.clone(), set, blend, prev_set: None, velocity: [0.0; 2], turn: 0.0, hold: false, sneak: None, hurt: None, hurt_alert: None, sneaking: false, limping: false, swim: None, swimming: false, alert: None, alerted: false, pace: 1.0, gait_speed: 0.0, in_air: false, jump: Default::default(), armed: None, armed_on: false, armed_logged: Vec::new(), idle_under: false, under: Under::default(), clipless_logged: 0, baseless_logged: false, bed_fade: false, set_off_across_sets: false }
+        Locomotion { stand: set.clone(), set, blend, prev_set: None, velocity: [0.0; 2], turn: 0.0, hold: false, sneak: None, hurt: None, hurt_alert: None, sneaking: false, walker_stance: false, limping: false, swim: None, swimming: false, alert: None, alerted: false, pace: 1.0, gait_speed: 0.0, in_air: false, jump: Default::default(), armed: None, armed_on: false, armed_logged: Vec::new(), idle_under: false, under: Under::default(), clipless_logged: 0, baseless_logged: false, bed_fade: false, set_off_across_sets: false }
     }
 
     /// The standing set now (kNVSE's SetActorAnimationPath swaps it, anim_paths.rs).

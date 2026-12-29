@@ -25,10 +25,11 @@ checks.
 
 | Capability token | WIT interface (`nvforever:api@0.4.0`) | Purpose |
 | --- | --- | --- |
-| `audio.radio` | `radio-audio` | Zero-ESP Pip-Boy radio stations, DJ queues, and adaptive multi-stem music |
+| `audio.radio` | `radio-audio` | Zero-ESP Pip-Boy radio stations, local picks for owned stations, DJ queues, and adaptive multi-stem music |
 | `ui.menus` *(0.3+)* | `balance-game` | A balance ring the player steers (`ui_menus.balance_start`) |
 | `render.material` *(0.3+)* | `surface` | Layers, wiping and marks on a mod's own rigs, meshes and vehicles |
 | `net.sync` *(0.3+)* | `coop-players` | Other players' actors and the friendly-fire setting |
+| `input.bind` *(0.2+)* | `light-input` | Take the local player's light toggle for one gameplay tick |
 | `ui.overlay` *(0.2+)* | `crosshair` | Crosshair visibility, HUD colour and the native activation prompt |
 | `game.read` *(0.1+)* | `water` | How high the water stands at a point |
 | `game.write` *(0.1+)* | `container-rules` | What the player may put into a mod's own container, and what the menu says when not |
@@ -42,6 +43,7 @@ checks.
 | `world.build` *(0.3+)* | `world-builder-v04` | Streaming worldspaces/cells, static chunks, heightfields, lighting volumes, save-only `PlaceKey` |
 | `vfx.draw` / `render.material` / `assets.preload` *(0.2+/0.3+/0.3.1+)* | `vfx-render-v04` | Static prop batches, local reflection probes, GPU texture capability queries |
 | `anim.rig` / `combat.vats` *(0.3+/0.4)* | `anim-ik-v04` | `NavGraph` rig locomotion and joint-bound physics/VATS hit proxies |
+| `world.walk` | `moving-spaces` | Walk inside an owned rig and, with `net.sync`, draw its walkers (experimental) |
 | `dialogue.scene` | `dialogue-v04` | Authored modal dialogue scenes (list/wheel choices, optional voice lip-sync) |
 | `events` *(0.1+)* | `events-v04` | Subscribe to `0.4` events (`on-event-v04`) |
 
@@ -135,6 +137,15 @@ are Wasm-only.
   position, radius, and static falloff), unregister with
   `unregister-radio-station`, and queue up to `32` DJ lines per station with
   `queue-radio-dj-line`.
+- With `audio.radio`, call `nvf.radio_audio.take_tune(handle)` (WIT `take-tune`)
+  for your own registered station. It returns `true` once if the local player
+  selected its Pip-Boy row, then `false` until the next pick. Picks survive
+  paused ticks and coalesce per station. Turning the row off leaves any earlier
+  pick pending. Reception, track changes and other players never set the flag.
+  Unregistering, retiring the mod or loading a save discards it. The flag is
+  never saved or replicated. A stale or foreign handle returns `nil, HostError`
+  with code `not-found`. Missing permission returns `nil, HostError` with code
+  `denied`.
 - Drive phase-locked adaptive music with `set-music-stems` (up to `8` stem
   sets per mod, `1..=8` stems per set), smooth `update-music-stem-weights`
   (`crossfade-ms <= 30_000`), and `clear-music-stems`.
@@ -269,6 +280,36 @@ in one go that loses. Tab or the pad's B gives up. The player's movement, view
 and attack are held while it runs. It runs on the calling machine only, one at a
 time; poll `balance_state()` for `countdown`, `running`, `won` or `lost`, and
 call `balance_stop()` when done. See `examples/codemods/balance-ring`.
+
+## Taking the light toggle (`input.bind`) [design]
+
+Call `input.take_light_toggle()` each gameplay tick while your mod handles the
+local player's light. In Rust the import is `v04::light_input::take_light_toggle()`.
+The mod decides when to call. Skipping a tick immediately leaves that tick's
+decision to another caller or to the usual scope night vision or flashlight.
+
+```lua
+if controlsLamp and input.take_light_toggle then
+    local fired, label, hold = input.take_light_toggle()
+    if fired then switchLamp() end
+    if type(label) == "string" then
+        showHint((hold and "Hold " or "") .. label .. ") Light")
+    end
+end
+```
+
+The first caller in gameplay tick dispatch order gets `true` once. Idle,
+repeated and later calls return `false`. The optional label and hold flag are
+available even while idle. The default hint is `Hold Tab) Light` or `Hold B) Light`.
+A separate Toggle Light binding supplies its own display text with `hold = false`,
+including any controller gesture. A keyboard Menu Mode hold still works alongside
+a separate key and reports the held binding when it fires. With no binding or no
+active input, both hint values can be `nil`. A permission error returns `nil, err`.
+
+Menu Mode taps still open the Pip-Boy. Native drivers keep their headlights.
+The call neither consumes the underlying key nor changes the personal light
+directly. No claim or input carries over on focus loss, death, unload or a new
+session. [documented: `light-input@0.4.0`, `engine/nvf-play/src/flashlight.rs`]
 
 ## Holding the shot and the crosshair (`input.bind`, `crosshair`)
 
@@ -447,8 +488,9 @@ API 0.2 is fixed, and no earlier call hides the weapon an actor holds: `body-vis
 player's whole body, and `put-weapon-away` holsters.
 
 - `set-item-icon(item, icon)` gives an item this mod defined a picture for the
-  menus, an `assets/....png` or `.dds` of the mod; `none` takes it away. In Luau
-  it is the `icon` of `content.define_weapon`.
+  menus, an `assets/....png` or `.dds` of the mod; `none` takes it away. A perk this
+  mod defined shows it in the Pip-Boy and the level-up list. In Luau it is the `icon`
+  of `content.define_weapon` and `content.define_perk`.
 - `set-held-shown(actor, weapon, shown)` hides or shows the model of a weapon
   this mod defined while `actor` holds it, in the hand and on the hip. In Luau
   `content.set_held_shown(actor, weapon, shown)`. Use it while the mod draws the
@@ -658,6 +700,81 @@ end
 - Players never lose limbs this way.
 - A co-op guest gets `nil` and an error: the host's game decides what its vehicles do.
 
+## Walking on an owned rig (experimental)
+
+`moving-spaces@0.4.0` requires `world.walk` and `anim.rig` on the gameplay instance. Each peer
+controls its own player in one active room. The host approves guest membership.
+Use an owned, unit-scale glTF or rigid NIF rig, game-space Z up and local +Y forward.
+Check each function on `rig_collision` for availability. These writes return
+`true` when staged, or `nil, error`. Read back after commit and a physics frame.
+
+- `enter_space(rig, boxes, feet, yaw)` uses 1..48 local boxes with Vec3
+  `center`, positive Vec3 half extents `half` and optional `gate` (0 fixed,
+  1..8 switchable). Start inside, within 384 units of your player, on clear
+  support. All panels start closed. Local yaw in radians clockwise from +Y.
+  Use a dense list. The component limits are ±4096 for local positions and
+  0.1–4096 for half extents. The yaw limit is ±100 radians.
+- `drive_space(rig, velocity, omega, closed)` updates world units/s, world
+  right-handed angular velocity in rad/s and closed-panel bits (gate 1 = bit 0).
+  Refresh at least every 250 ms of play. Obstructed panels stay open.
+  Velocity components are limited to ±5000, angular velocity to ±10.
+- `space_state(rig)` returns nil while absent or pending, or local feet
+  `{x,y,z,yaw,grounded,crouched,closed}`. Errors return nil plus the error.
+- `leave_space(rig, outside, airborne)` requests a clear local point within
+  256 units. Ground exits also require support. A refused exit keeps membership.
+  Nil outside is emergency release. Loss of owner, rig or heartbeat also releases.
+
+Release a seat before entering and wait for the room to clear before reseating.
+Loss of the root for 0.5 seconds or of drive for 0.75 seconds of play requests
+emergency release. Travel and load discard the room. A manual save of this
+position is refused while inside or attached to an airborne ride. Autosaves
+wait. A guest saving a preserved solo world can still save it.
+
+### Co-op walkers
+
+[documented: `moving-spaces@0.4.0`, `engine/nvf-play/src/codemod_p2d/walkers.rs`]
+Add `net.sync` to both permission lists for `rig_collision.draw_walker`.
+
+```lua
+local ok, err = rig_collision.draw_walker(rig, peer, ticket, {
+    x = x, y = y, z = z, yaw = yaw, crouched = crouched, grounded = grounded
+})
+-- On departure or before transferring to another rig
+local cleared, why = rig_collision.draw_walker(rig, peer, ticket, nil)
+```
+
+The host mod decides who may board. Assign a fresh nonzero u32 ticket for
+each boarding across all of the mod's rigs, including transfers and re-entry.
+Send the peer ID (0 for host, up to 254), ticket, rig identity and validated
+local pose alongside the rig snapshot. Never send a machine's handle. Use
+finite local feet within ±8192 per axis, clockwise yaw within ±100 radians,
+and two booleans. A `space_state` result also fits. Validate pose changes on
+the host. This function checks bounds and membership, not paths through walls.
+
+Call on **every machine**, including the host, the walker and observers, for
+each admitted peer with each rig pose write. Use that machine's owned rig and
+the same snapshot time for both writes. Seed the boarding pose before waiting
+for `space_state`. Blend only samples with the same ticket. Only the walker
+calls `enter_space` and `drive_space`. Solo play needs no ticket.
+
+The host renews membership independently of pose data. A guest waits up to
+0.5 seconds for a matching grant and the old seat to release. Retry entry if
+membership is still pending after a packet gap. A missing local write for
+0.75 seconds or missing host refresh for 1 second drops the binding. A nil
+pose clears only the matching rig, peer and ticket. At most 16 peers can be
+tracked per machine. An accepted write means staged, not admitted.
+
+[documented: `engine/nvforever/src/vehicle_passengers.rs`] The observer
+samples local feet and yaw on the rig's drawing clock and applies the drawn
+root, including bank. Local motion drives the legs, with crouch where the
+skeleton has sneaking clips. A live seat takes precedence. Drawing a walker
+does not create a seat, grant control or move the physics proxy.
+
+Experimental. Use on loaded ground. Firing, melee, VATS, activation, grabbing
+and quick loot are blocked while walking. No interior shooting or use queries,
+carrier hull, save restoration or NPC walking. Keep public sessions disabled
+until tested.
+
 ## A rig only the own player bumps into
 
 `rig_collision.set_rig_colliders` is the world host's. For a rig that each game draws for
@@ -725,11 +842,100 @@ physics.set_limp_feel(actor, nil)   -- as the player's setting has it again
 - In co-op each player's game works out the fall itself. Set it in every player's game;
   the `explosion` event comes on the host only, so tell the others.
 
+## Rigid NIFs as owned rigs
+
+Gameplay API 0.4, `anim.rig`, WIT `rig-joints.spawn-nif-rig`. Check for the
+function before calling it on an older installation.
+
+```luau
+local rig, err = anim_ik.spawn_nif_rig({
+    asset_path = "assets/meshes/example.nif",
+    root_node = "Body", joints = {"Arm", "Pin"},
+    pos = p, rot = q, scale = 1,
+})
+if rig then
+    anim_ik.set_rig_joint_override(rig, "Arm", {x=0,y=0,z=20}, {x=0,y=0,z=0}, 1)
+end
+```
+
+Use `meshes/...` for a mounted game NIF (including loose overrides) or
+`assets/...` for your package. Use forward slashes, no drive, leading slash
+or `..`. Package NIFs look first for same-name DDS files under the package's
+`assets/textures/` in lowercase, then use game textures. Nothing is installed.
+Supply a game-space position. Rotation defaults to the identity quaternion
+and scale to 1. Without `root_node`, keep the file roots. With it, keep only
+that node and descendants and reset its local transform to identity. The
+optional `joints` array exports exact node names. Omit it for all named nodes,
+use an empty array for a fixed model. Ambiguous joint names are rejected.
+Unselected ancestors inside the subtree still position their children.
+
+This loads rigid triangles in bind pose. No skin, clip, controller, embedded
+light, particle or Havok simulation runs. Joint rotation deltas are XYZ degrees
+on the NIF's local axes, with offsets in its parent frame. Use the normal
+`set_rig_transform`, joint, tie, attachment, collision and `destroy_skinned_rig`
+calls. The mod must replicate poses and create its own local copy on each peer.
+No persistent binding is created.
+
+A bad request returns the usual host error. File loading happens after commit.
+A handle acknowledges the request. A file, geometry or node selection failure
+logs the owner, path and reason and retires the handle. Missing diffuse maps
+warn and use the ordinary material fallback. Spawn outside the movement loop.
+Shared limits are 16 live rigs per mod, 64 overall. Each NIF must have a valid
+Fallout 20.2.0.7 block table (user 11, Bethesda 14–34) and fit 4 MiB, 4096 blocks, 512 scene
+objects, depth 64, 128 joints of up to 96 bytes, 192 parts, 120000 vertices,
+240000 triangles and 64 texture roles. Private DDS files have a 32 MiB
+combined budget per rig, 4096 pixels per side (1024 for cubes).
+
+## Rig cutouts
+
+[documented: `rig-joints` in `schemas/codemod/wit-v04/world.wit`,
+`engine/nvforever/src/codemod_anim_ik/cutouts.rs`] Gameplay 0.4 with
+`anim.rig` in both lists. Use a local owned rig on each machine.
+
+```luau
+type RigCutout = {center: Vec3, half_extents: Vec3}
+-- anim_ik.set_rig_cutouts(rig: AnimIkOwnedHandle, joint: string,
+--     volumes: {RigCutout}) -> (boolean?, HostError?)
+local ok, err = anim_ik.set_rig_cutouts(rig, "Panel", {
+    {center={x=0,y=0,z=20}, half_extents={x=10,y=3,z=16}},
+})
+-- Show the whole cabin in photo mode. Keep the opening for the seated camera.
+anim_ik.set_rig_photo_cutouts(rig, "Panel", {})
+```
+
+[documented: `engine/nvforever/src/codemod_anim_ik/cutouts.rs`] Both functions
+take the same arguments and return the same result. Each replaces only its
+own list. Until you call `anim_ik.set_rig_photo_cutouts`, the normal list
+applies in every view. Once set, the photo list takes over on the frame
+photo mode opens, solo or in co-op. Set it in advance so it works while
+scripts are frozen. Closing photo mode immediately restores the latest
+normal list, including writes made during co-op photo mode. Pass `{}` to
+either function to draw the uncut rig in that view.
+
+[documented: `crates/fnv-codemod/src/phase3e.rs`] Each list accepts up to
+four axis-aligned boxes in a dense array. Use finite centers
+within ±100000 per axis and half extents from 0.001 to 8192. Include the
+joint in the NIF spawn selection. Coordinates use the joint's original local
+axes and units (Z up for NIF, Y up for glTF), before the rig's scale and pose.
+
+[documented: `cutouts.rs`, `engine/nvf-play/src/codemod_p3e.rs`] The last
+write per list on each rig before a draw wins. Success acknowledges staging. The renderer
+clips rigid triangle lists under the joint in bind pose and interpolates
+vertex attributes on the edges. The openings move with the parts in colour,
+depth and shadow passes. Skinned and morphing primitives are skipped. No
+caps are added. Specify collision shapes separately. Weapon target bounds
+are unchanged. Unknown joints, unsupported streams or exceeding the budget
+(120000 source vertices, 240000 triangles, 120000 new vertices per edit)
+log a warning and leave the previous result in place. Submit at spawn when
+possible. A later first nonempty edit can reopen the NIF. Both lists share
+the original geometry. Switching views reuses the cached meshes. Destroying
+the rig releases both lists and the originals. No save or network state is added.
+
 ## Rigs drawn between writes, and joints held at a bone
 
 A mod writes its rig once a movement step; the screen draws more often than that,
 or less. `rig-joints@0.4.0` has two options for what happens in between, both for
-any rig from `anim_ik.spawn_skinned_rig`, under `anim.rig`. Neither changes what
+any rig from `anim_ik.spawn_skinned_rig` or `anim_ik.spawn_nif_rig`, under `anim.rig`. Neither changes what
 the mod, the physics or other players read.
 
 **`anim_ik.set_rig_drawing(rig, drawing)`** is for the rig's place, its joints and
@@ -746,6 +952,22 @@ Leave `"ahead"` for whatever keeps moving as it did: a vehicle, a mount. Take
 on from a sudden change draws a shape the mod never wrote. It costs time instead.
 A mod that hears of a frame's steps in the next frame is drawn that many steps
 later, at most two, so beside an `"ahead"` rig it trails a little.
+
+**Drawing a replicated rig seat.** The host calls `attachments.attach_actor` as
+usual. For each confirmed rider, each guest (observers too) calls
+`mounts.set_rider(local_rig, local_actor, {seat_offset = root_offset})` on its
+own copy. Use the local player's 20 or the local actor returned by
+`coop_net.peer_actor`. This requires `anim.rig`. Leave door travel disabled
+unless the mount actually travels through doors. Clear with
+`mounts.set_rider(local_rig, local_actor, nil)` on release, space change or
+replacement, before declaring another copy. Reconcile again on late join.
+
+The declaration identifies the replica only. The host supplies the joint,
+joint-local actor offset and turn. The renderer uses the local drawn joint,
+including scale on the joint ancestry, with offsets in game units. Ambiguous
+declarations, missing joints and old peers retain the world pose. Only a live
+host attachment can hold the rider. Physics, aim and release stay on that
+stream. Keep seat joints independent of post-propagation hand ties.
 
 **`anim_ik.tie_rig_joint(rig, joint, tie)`** holds a joint at the bone of a living
 actor. The bone is taken as this very frame draws it, with animation, IK, the view's
@@ -798,6 +1020,14 @@ A player in a vehicle's seat, on a ride or attached to a mount counts as in the 
 that is: a car or bike by its own wheels, a mount the engine only carries the player on by what
 its mod says. Waiting, fast travel, scripts and falls all go by this, so a parked car is on the
 ground and a long drive downhill is no fall.
+
+During gameplay tick, `script.call` (`game.write`) also exposes local collision streaming.
+`script.call("GetCollisionReady", nil, {x, y, margin})` returns 1 if every cell in the
+XY square is installed, 0 otherwise. Margin is the half-width in game units, 0–4096.
+Check support separately, since a loaded cell can be empty.
+`script.call("RequestCollisionAhead", nil, {dx, dy})` returns 1 for an accepted hint,
+0 when unavailable. The last accepted offset across mods (length at most 8192 units
+from local feet) adds an anchor for one exterior streaming pass. Loading is asynchronous.
 
 [design] `script.call("SetRideWobble", nil, { from, full })` sets the thresholds for all
 ridden bikes on the host, including bikes other players drive. The setting starts off and
@@ -874,3 +1104,45 @@ The following two calls describe the current mount and are forgotten on dismount
 Waiting is always refused in a seat or on a mount (the Wait Anywhere tweak excepted). Fast travel
 from one is allowed on the ground and at no more than a little over a running player's speed.
 A car stays where it is when the player fast travels out of it.
+
+## Local sky hour (`local_sky`, `weather.write` + `interop.call`)
+
+`local_sky` pins the rendered outdoor sky to a chosen hour on this machine only.
+Nothing is sent in co-op or saved, and `GameHour` / `GameDaysPassed` are never
+written. Available in Luau under API `0.3`, `0.3.1`, and `0.4` when both
+`weather.write` and `interop.call` are granted.
+
+```luau
+if local_sky and local_sky.available() then
+    assert(local_sky.set_hour(12, true)) -- noon, hold clock while alone
+    -- ...
+    assert(local_sky.clear())
+end
+```
+
+- `local_sky.available() -> boolean`: true when the engine provides the hook.
+- `local_sky.set_hour(hour, hold_clock?) -> (boolean?, HostError?)`: `hour` must
+  be finite and in `[0, 24)`. Repeat calls are cheap. When `hold_clock` is
+  `true`, the game clock pauses while no other co-op player is in play; with
+  others in play the shared clock runs on. Waiting, sleeping, and fast travel
+  still work normally.
+- `local_sky.clear() -> (boolean?, HostError?)`: clears this mod's request. The
+  first frame after clear shows the live game hour with no weather fade or roll.
+- Outdoors only; requests made indoors apply once outdoors and reapply after
+  cell or worldspace changes. The Visual Preset Editor's preview hour wins while
+  active, and closing it brings back the mod's hour.
+- Owned by the calling mod: cleared on disable, unload, reload, fault, or save
+  load. When multiple mods set an hour, the last writer wins; when it clears,
+  the previous active request applies.
+
+## Goodbye replies and `.lip` files on mod dialogue
+
+- **Goodbye replies:** picking a `goodbye = true` choice, or pressing `Tab`, `Escape`, or
+  pad `B` while the choices include one, now calls `on_dialogue_choice` with that choice's
+  `id`. If the reply has non-empty `text` and `duration_secs > 0`, the NPC says it with no
+  choices (skippable as usual) and closes when it ends; otherwise, or when no choice is a
+  goodbye, the conversation closes at once.
+- **Voice `.lip` files:** when a line's `audio_asset` is a package `.ogg` or `.wav` and a
+  matching `.lip` sits beside it (at most 2 MiB on disk, 4 MiB unpacked), the actor's mouth
+  follows its 16 phoneme channels at the line's elapsed time. Missing or invalid `.lip`
+  files fall back to the text/envelope mouth animation.

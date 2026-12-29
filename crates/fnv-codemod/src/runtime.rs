@@ -330,6 +330,15 @@ impl ResourceLimiter for Limits {
 /// The bytes a mod's gameplay tier hands its visual tier (`visual-share`).
 type VisualShare = Arc<Mutex<Option<Vec<u8>>>>;
 
+/// A guest may drain the light once in its tick. Only publish the drain on success.
+#[derive(Default, PartialEq, Eq)]
+enum LightTick {
+    #[default]
+    Closed,
+    Ready,
+    Taken,
+}
+
 struct Data {
     id: String,
     time: GameTime,
@@ -355,6 +364,7 @@ struct Data {
     extensions: extensions::State,
     in_hook: bool,
     in_shutdown: bool,
+    light_tick: LightTick,
     in_audio_decide: bool,
     audio_hook_registered: bool,
     audio_hook_categories: std::collections::BTreeSet<String>,
@@ -1115,6 +1125,12 @@ impl Host {
     pub fn set_surface_weather(&mut self, weather: crate::surface_weather::SurfaceWeather) -> Result<()> {
         ensure!(self.mods.is_empty(), "configure surface weather before loading mods");
         ownership::lock(&self.scope).weather = Some(weather);
+        Ok(())
+    }
+
+    pub fn set_local_sky(&mut self, local_sky: crate::local_sky::LocalSky) -> Result<()> {
+        ensure!(self.mods.is_empty(), "configure local sky before loading mods");
+        ownership::lock(&self.scope).local_sky = Some(local_sky);
         Ok(())
     }
 
@@ -1952,6 +1968,7 @@ impl Host {
                 extensions,
                 in_hook: false,
                 in_shutdown: false,
+                light_tick: LightTick::Closed,
                 in_audio_decide: false,
                 audio_hook_registered: false,
                 audio_hook_categories: std::collections::BTreeSet::new(),
@@ -2431,6 +2448,7 @@ impl Host {
                 extensions: extensions::State::default(),
                 in_hook: false,
                 in_shutdown: false,
+                light_tick: LightTick::Closed,
                 in_audio_decide: false,
                 audio_hook_registered: false,
                 audio_hook_categories: std::collections::BTreeSet::new(),
@@ -3598,12 +3616,24 @@ impl Host {
             let bridge = tier.store.data().bridge.clone();
             tier.store.data_mut().in_hook = matches!(call, GuestCall::Hook(..));
             tier.store.data_mut().in_shutdown = matches!(call, GuestCall::Shutdown);
+            if is_tick && tier.store.data().permissions.contains("input.bind")
+                && game.as_deref().is_some_and(|g| !g.is_dead(fnv_sim::FormId::PLAYER_REF))
+            {
+                tier.store.data_mut().light_tick = LightTick::Ready;
+            }
             tier.store.data().scope.begin();
             let result = bridge.drive(running.frame.host, game.as_deref_mut(), call.run(tier));
             tier.store.data_mut().in_hook = false;
             tier.store.data_mut().in_shutdown = false;
+            let light_tick = std::mem::take(&mut tier.store.data_mut().light_tick);
             let result = result?;
             tier.store.data().scope.commit();
+            if light_tick == LightTick::Taken {
+                let data = tier.store.data();
+                if let Some(input) = data.phase2b_host() {
+                    input.commit_light_toggle(&data.scope.owner);
+                }
+            }
             Ok(result)
         });
         let used = (budget + reserve).saturating_sub(tier.store.get_fuel()?);
@@ -4079,6 +4109,8 @@ mod phase3c_tests;
 #[cfg(test)]
 mod phase3d_tests;
 
+#[cfg(test)]
+mod local_sky_tests;
 #[cfg(test)]
 mod surface_weather_tests;
 #[cfg(test)]

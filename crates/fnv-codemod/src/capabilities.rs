@@ -150,7 +150,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v02(
         "input.bind",
         "Add controls and camera changes",
-        &["input-camera", "pad-input", "input-camera-ext", "render-ext"],
+        &["input-camera", "pad-input", "input-camera-ext", "render-ext", "light-input"],
     ),
     v02("anim.play", "Play animations", &["animations", "render-ext"]),
     v02(
@@ -261,7 +261,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     ),
     v04(
         "audio.radio",
-        "Register Zero-ESP Pip-Boy radio stations, DJ hooks, and adaptive multi-stem music",
+        "Register Pip-Boy stations, read local picks for your stations, queue DJ lines and control adaptive music",
         &["radio-audio"],
     ),
     v04(
@@ -299,6 +299,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
         "Open authored modal dialogue scenes with choices and voice lip-sync",
         &["dialogue-v04"],
     ),
+    v04("world.walk", "Carry your player in a moving collision space", &["moving-spaces"]),
 ];
 
 /// Whether a permission token belongs to the compiled-Wasm-only 0.4 motion tier.
@@ -423,22 +424,22 @@ const V04_UNGATED: &[&str] = &["motion-types"];
 
 /// Gated interfaces in `nvforever:api@0.4.0`.
 const V04_GATED: &[&str] = &[
-    "rig-joints",
-    "rig-chains",
-    "surface",
+    "ride-crash",
+    "dust",
+    "vehicle-motion",
     "pose-control",
     "movement-control",
     "anim-assets",
     "motion-kernels",
     "anim-events",
     "physical-rig",
+    "rig-joints",
+    "rig-chains",
+    "surface",
     "motion-debug",
     "radio-audio",
     "combat-vats",
     "camera-cinematic",
-    "ride-crash",
-    "dust",
-    "vehicle-motion",
     "world-destruct",
     "procedural-gfx",
     "external-bridge",
@@ -450,6 +451,7 @@ const V04_GATED: &[&str] = &[
     "balance-game",
     "coop-players",
     "item-looks",
+    "light-input",
     "crosshair",
     "water",
     "container-rules",
@@ -457,6 +459,7 @@ const V04_GATED: &[&str] = &[
     "local-rig-colliders",
     "vehicle-impacts",
     "vehicle-shot-boxes",
+    "moving-spaces",
 ];
 
 /// How preflight treats one `nvforever:api/<interface>@<version>` import.
@@ -622,7 +625,7 @@ pub(crate) fn import_any_permissions(
         "ui-menus" | "balance-game" => &["ui.menus"],
         "world-sim" => &["world.sim"],
         "events-v03" => &["events"],
-        "pad-input" => &["input.bind"],
+        "pad-input" | "light-input" => &["input.bind"],
         "player-facing" => &["physics.write"],
         "visual-share" => &["visual.bones"],
         "input-camera-ext" => &["input.bind"],
@@ -661,6 +664,7 @@ pub(crate) fn import_any_permissions(
             _ => &["anim.rig"],
         },
         "dialogue-v04" => &["dialogue.scene"],
+        "moving-spaces" => &["world.walk"],
         "events-v04" => &["events"],
         _ => &[],
     }
@@ -702,12 +706,26 @@ mod tests {
     }
 
     #[test]
+    fn moving_space_is_a_separate_permission() {
+        assert!(validate_permission(ApiVersion::V031, "world.walk").is_err());
+        validate_permission(ApiVersion::V04, "world.walk").unwrap();
+        assert_eq!(import_permission("moving-spaces", None), Some("world.walk"));
+    }
+
+    #[test]
     fn surfaces_require_v04_and_the_material_permission() {
         for api in [ApiVersion::V03, ApiVersion::V031] {
             assert!(import_rule(api, (0, 4, 0), "surface").is_err());
         }
         assert_eq!(import_rule(ApiVersion::V04, (0, 4, 0), "surface").unwrap(), ImportRule::Gated);
         assert_eq!(import_permission("surface", None), Some("render.material"));
+    }
+
+    #[test]
+    fn light_input_uses_the_existing_input_permission_only_in_v04() {
+        assert!(import_rule(ApiVersion::V031, (0, 4, 0), "light-input").is_err());
+        assert_eq!(import_rule(ApiVersion::V04, (0, 4, 0), "light-input").unwrap(), ImportRule::Gated);
+        assert_eq!(import_permission("light-input", Some("take-light-toggle")), Some("input.bind"));
     }
 
     #[test]
@@ -808,6 +826,7 @@ mod tests {
                 "net.localhost",
                 "net.http",
                 "dialogue.scene",
+                "world.walk",
             ]
         );
         let mut unique: Vec<_> = CAPABILITIES.iter().map(|c| c.token).collect();

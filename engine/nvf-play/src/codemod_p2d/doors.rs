@@ -275,6 +275,16 @@ impl State {
             }
         }
     }
+    /// A local mod can name its replica with set_rider even when travel is disabled.
+    /// Two declarations during a handoff are ambiguous. Never guess by distance.
+    pub(super) fn declared_rig(&self, actor: u32, owner: &str) -> Option<(OwnerScope, HandleToken)> {
+        let mut found = self.policies.iter().filter(|(_, p)| {
+            p.owner.mod_id.as_ref() == owner && matches!(p.riders.get(&actor), Some(Attachment::Declared(_)))
+        });
+        let (&token, policy) = found.next()?;
+        (found.next().is_none() && !self.frozen(token)).then(|| (policy.owner.clone(), token))
+    }
+
     pub(super) fn local_rider(&self, t: HandleToken) -> bool {
         self.policies
             .get(&t)
@@ -1794,6 +1804,8 @@ impl Phase2dBridge {
     /// Forget a previous run before either door processing or a seat rebuild.
     pub fn release_guest_rider(&self, peer: u8, actors: [u32; 2]) {
         let mut st = self.lock();
+        st.walkers.forget(peer);
+        self.publish_activity(&st);
         st.doors.remote.retain(|r| r.2 != peer);
         if st.doors.gate_blocked.is_some_and(|(id, _)| id == peer) { st.doors.gate_blocked = None; }
         if st.doors.gate_peer.is_some_and(|(id, _)| id == peer) {

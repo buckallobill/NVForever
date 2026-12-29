@@ -3453,6 +3453,14 @@ fn run_line(rt: &mut Runtime, call: &ConsoleCall) -> Result<ConsoleReply, String
         if let Some(lines) = crate::codemods::console_command(rt, &func, args) {
             return Ok(ConsoleReply { lines, ..Default::default() });
         }
+        // `movetoqt` with a code mod's quest active: the mod's own objective targets, which
+        // the game's quest records do not hold.
+        if func.eq_ignore_ascii_case("MoveToQT") || func.eq_ignore_ascii_case("MoveToQuestTarget") {
+            if let Some(found) = crate::codemods::move_to_quest_target(rt, call.active_quest, args) {
+                let (label, request) = found?;
+                return Ok(ConsoleReply { lines: vec![format!("Moving to {label}")], requests: vec![request], ..Default::default() });
+            }
+        }
     }
     if let Some(n) = &on_name {
         if rt.game.has_console_local(n) {

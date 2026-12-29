@@ -598,7 +598,41 @@ pub struct AttachmentExit {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct SpaceBox {
+    pub center: [f32; 3],
+    pub half: [f32; 3],
+    /// 0 permanent, 1..8 bit index plus one.
+    pub gate: u8,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpaceEdit {
+    Draw { peer: u8, ticket: u32, pose: Option<WalkerPose> },
+    Enter(Vec<SpaceBox>, [f32; 3], f32),
+    Drive([f32; 3], [f32; 3], u8),
+    Leave(Option<[f32; 3]>, bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WalkerPose {
+    pub feet: [f32; 3],
+    pub yaw: f32,
+    pub crouched: bool,
+    pub grounded: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Walker {
+    pub feet: [f32; 3],
+    pub yaw: f32,
+    pub grounded: bool,
+    pub crouched: bool,
+    pub closed: u8,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Phase2dCommand {
+    Space { token: HandleToken, edit: SpaceEdit },
     /// A write to an object's surface state, checked by [`Phase2dHost::check_surface`].
     Surface { target: crate::surface::SurfaceTarget, op: crate::surface::SurfaceOp },
     /// `local`: the set that stops only this machine's own player, on a guest too.
@@ -927,6 +961,7 @@ pub fn validate_dent_limits(limits: &VehicleDentLimits) -> Result<(), String> {
 }
 
 pub trait Phase2dHost: Send + Sync {
+    fn space_state(&self, _owner: &OwnerScope, _token: HandleToken) -> Option<Walker> { None }
     fn object_owner(&self, _owner: &OwnerScope, _token: HandleToken) -> (&'static str, u32) {
         ("none", 0)
     }

@@ -337,6 +337,23 @@ impl Data {
         })
     }
 
+    fn local_sky_call(&self, op: &str, payload: &[u8]) -> Result<Vec<u8>, types::Error> {
+        self.v03_stage("local-sky", "weather.write", op != "available")?;
+        self.permit("interop.call")?;
+        if payload.len() > 256 || op.len() > 16 {
+            return Err(invalid_arg("local sky request too large"));
+        }
+        let mut scope = self.scope.state();
+        if !scope.interop_mut().check_call_rate(&self.id, payload.len() + op.len()) {
+            return Err(failed("local sky rate limit exceeded"));
+        }
+        scope.local_sky_request(&self.scope.owner, op, payload).map_err(|message| match message {
+            "no active guest transaction" => gameplay::error(ErrorCode::WrongStage, message),
+            "invalid local sky request" => invalid_arg(message),
+            _ => failed(message),
+        })
+    }
+
     pub(super) fn mint_rig(&self) -> Result<HandleToken, types::Error> {
         let owner = self.scope.owner.clone();
         let mut state = self.scope.state();
@@ -1658,6 +1675,9 @@ impl mod_interop::Host for Data {
         if target_mod_id == ":surface-weather" {
             return self.surface_call(&fn_name, &payload);
         }
+        if target_mod_id == ":local-sky" {
+            return self.local_sky_call(&fn_name, &payload);
+        }
         // Fuel-carved override is installed via `linker_v03` `func_wrap_async`;
         // this fallback keeps the trait impl complete and safe.
         self.v03_stage("mod-interop", "interop.call", true)?;
@@ -1737,6 +1757,9 @@ pub(super) async fn call_mod_with_fuel(
 ) -> Result<Vec<u8>, types::Error> {
     if target_mod_id == ":surface-weather" {
         return store.data().surface_call(&fn_name, &payload);
+    }
+    if target_mod_id == ":local-sky" {
+        return store.data().local_sky_call(&fn_name, &payload);
     }
     store
         .data()
@@ -1839,6 +1862,30 @@ pub(super) fn parse_rig_handle(handle: anim_ik::OwnedHandle) -> Result<HandleTok
     HandleToken::new(handle.token).ok_or_else(|| invalid_arg("handle token cannot be 0"))
 }
 
+impl Data {
+    pub(super) fn queue_rig(
+        &self,
+        validated: SkinnedRigSpec,
+        nif: Option<phase3e::NifSelection>,
+    ) -> Result<anim_ik::OwnedHandle, types::Error> {
+        let token = self.mint_rig()?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        state.record_phase3e_command(
+            &owner,
+            Phase3eCommand::SpawnSkinnedRig {
+                token,
+                spec: validated,
+                nif,
+            },
+        );
+        Ok(anim_ik::OwnedHandle {
+            token: token.get(),
+            kind: anim_ik::AnimIkHandleKind::SkinnedRig,
+        })
+    }
+}
+
 impl anim_ik::Host for Data {
     fn spawn_skinned_rig(
         &mut self,
@@ -1855,20 +1902,7 @@ impl anim_ik::Host for Data {
             speed: spec.speed,
         };
         let validated = phase3e::validate_skinned_rig_spec(&domain).map_err(invalid_arg)?;
-        let token = self.mint_rig()?;
-        let owner = self.scope.owner.clone();
-        let mut state = self.scope.state();
-        state.record_phase3e_command(
-            &owner,
-            Phase3eCommand::SpawnSkinnedRig {
-                token,
-                spec: validated,
-            },
-        );
-        Ok(anim_ik::OwnedHandle {
-            token: token.get(),
-            kind: anim_ik::AnimIkHandleKind::SkinnedRig,
-        })
+        self.queue_rig(validated, None)
     }
 
     fn set_rig_transform(

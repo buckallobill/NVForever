@@ -68,7 +68,7 @@ pub(super) fn draw(
     let preview = sky.as_deref().map(|s| PreviewHour {
         hour: s.hour,
         outdoors: s.interior.is_none(),
-        active: s.is_previewing_hour(),
+        active: editor.previewing && s.is_previewing_hour(),
     });
     ui(ctx, &mut editor, &presets, crate::lights::linear_tonemap_active(), preview);
     Ok(())

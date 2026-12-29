@@ -567,6 +567,10 @@ fn by_edid(sfx: &Sfx) -> HashMap<String, FormId> {
 /// no record links them].
 fn item_sound(ws: &mut WorldSounds, sfx: Option<&Sfx>, item: FormId, up: bool) -> Option<FormId> {
     let &(u, d) = ws.forms.items.get(&item)?;
+    item_pair_sound(ws, sfx, (u, d), up)
+}
+
+fn item_pair_sound(ws: &mut WorldSounds, sfx: Option<&Sfx>, (u, d): (Option<FormId>, Option<FormId>), up: bool) -> Option<FormId> {
     let named = if up { u } else { d };
     if named.is_some() {
         return named;
@@ -735,9 +739,15 @@ fn objects(
     let took = crate::quick_loot::took_this_frame() | menu_open;
     for &RefChanged { form_id: id, restored, .. } in changed.read() {
         let Some(s) = sim.world.peek(FormId(id)) else { continue };
-        if !ws.forms.items.contains_key(&s.base) {
+        // Runtime items are absent from the plugin sound index. Read their donor's
+        // current pickup/drop pair, falling back to the normal generic sounds.
+        let sounds = if let Some(pair) = ws.forms.items.get(&s.base) {
+            *pair
+        } else if let Some(look) = sim.forms.runtime_look(s.base) {
+            look.source.and_then(|id| ws.forms.items.get(&id).copied()).unwrap_or_default()
+        } else {
             continue;
-        }
+        };
         // In the save as picked up or dropped: heard before it.
         if restored {
             if s.deleted() {
@@ -757,7 +767,7 @@ fn objects(
             }
             if ws.picked.insert(id) {
                 ws.stats.pickups += 1;
-                let sound = item_sound(ws, sfx, base, true);
+                let sound = item_pair_sound(ws, sfx, sounds, true);
                 info!("world sounds: {id:08X} ({base}) picked up, sound {}", sound_name(sfx, sound));
                 if let Some(sound) = sound {
                     out.write(PlaySound { sound, at: Some(pos) });
@@ -765,7 +775,7 @@ fn objects(
             }
         } else if id >= 0xFF00_0000 && ws.dropped.insert(id) {
             ws.stats.drops += 1;
-            let sound = item_sound(ws, sfx, base, false);
+            let sound = item_pair_sound(ws, sfx, sounds, false);
             info!("world sounds: {id:08X} ({base}) dropped, sound {}", sound_name(sfx, sound));
             if let Some(sound) = sound {
                 out.write(PlaySound { sound, at: Some(pos) });
@@ -1654,6 +1664,25 @@ mod tests {
         }
         app.update();
         app.world_mut().resource_mut::<bevy::ecs::message::Messages<PlaySound>>().drain().map(|s| s.sound).collect()
+    }
+
+    #[test]
+    fn runtime_items_play_the_donor_or_generic_sound_once_on_pickup() {
+        use fnv_sim::forms::RuntimeLook;
+        let (mut app, _, _) = objects_app();
+        let generic = FormId(0x905);
+        app.world_mut().resource_mut::<WorldSounds>().by_edid = Some(HashMap::from([("UIItemGenericUp".into(), generic)]));
+        for (id, source, expected) in [(0xFE7F_8001, Some(FormId(CARTON)), UP), (0xFE7F_8002, None, generic)] {
+            let picked = {
+                let mut sim = app.world_mut().resource_mut::<SimState>();
+                sim.forms.upsert_runtime_base(crate::sim::test_world::item_base(id));
+                sim.forms.set_runtime_look(FormId(id), Some(RuntimeLook { source, model: None }));
+                let r = sim.world.place(FormId(id), None, [0.0; 3], [0.0; 3], 1).unwrap();
+                sim.world.activate(FormId::PLAYER_REF, r).unwrap();
+                RefChanged::new(r.0)
+            };
+            assert_eq!(hear(&mut app, &[picked, picked]), vec![expected]);
+        }
     }
 
     #[test]

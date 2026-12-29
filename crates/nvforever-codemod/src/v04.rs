@@ -98,17 +98,17 @@ pub mod bindings {
 
 pub use anim_events::AnimKey;
 pub use rig_chains::{RigChainDrive, RigChainSpec};
-pub use rig_joints::{JointTie, RigDrawing};
+pub use rig_joints::{JointTie, NifRigSpec, RigCutout, RigDrawing, set_rig_cutouts, set_rig_photo_cutouts};
 pub use bindings::nvforever::api0_4_0::{
-    anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats, dialogue_v04,
-    events_v04, external_bridge, motion_debug, motion_kernels, motion_types, movement_control,
-    physical_rig, pose_control, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04,
-    world_destruct,
-    dust, rig_chains, rig_joints, ride_crash, vehicle_motion, balance_game, coop_players, crosshair,
-    item_looks, limp_bodies, local_rig_colliders, surface, water, container_rules,
-    vehicle_impacts, vehicle_shot_boxes,
+    ride_crash, dust, vehicle_motion, motion_types, pose_control, movement_control,
+    anim_assets, motion_kernels, anim_events, physical_rig, rig_joints, rig_chains, surface,
+    motion_debug, radio_audio, combat_vats, camera_cinematic, world_destruct, procedural_gfx,
+    external_bridge, world_builder_v04, vfx_render_v04, anim_ik_v04, dialogue_v04, events_v04,
+    balance_game, coop_players, item_looks, light_input, crosshair, water, container_rules,
+    limp_bodies, local_rig_colliders, vehicle_impacts, vehicle_shot_boxes, moving_spaces,
 };
 pub use anim_ik_v04::{ProxyShape, RigProxySpec};
+pub use moving_spaces::{Solid as SpaceBox, Walker as SpaceWalker, WalkerPose};
 pub use camera_cinematic::{ActorCue, CameraKeyframe, CutsceneSpec, CutsceneState, SubtitleCue};
 pub use combat_vats::{VatsPartSpec, VatsTarget};
 pub use dialogue_v04::{

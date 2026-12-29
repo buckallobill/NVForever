@@ -29,8 +29,13 @@
 //! frames, each held cascade kept with the matrices of the frame that drew it, as above.
 //! A moving thing's shadow in the far cascades moves at a half or a quarter of the frame
 //! rate, and on a fast turn the edge of the view can lie outside a held cascade for up to
-//! three frames. Test aid `NVF_PLAY_TEST_SHADOW_STAGGER=0` draws
-//! every cascade every frame.
+//! three frames. Test aid `NVF_PLAY_TEST_SHADOW_STAGGER=0` draws every Quality cascade
+//! every frame.
+//!
+//! In either mode a large, fast-moving caster visible near the camera can run into its
+//! own old shadow. [`FastCasters`] takes just the slices its bounds sample (including the
+//! blend between neighbours) out of that frame's hold. Motion is measured in world units
+//! per rendered frame, even when the camera keeps pace. The schedule itself never shifts.
 //!
 //! In either mode a moving code-mod model can release individual holds (motion.rs).
 //! The decision precedes matrix restoration, CPU caster culling and render extraction.
@@ -45,10 +50,9 @@
 //! While multiple active 3D views consume directional shadows, all cascades draw
 //! every frame: the renderer reuses view-local shadow array layers between cameras.
 //! Holding the last camera's maps would pair them with another camera's matrices.
-//! The water mirror (reflection.rs) is the exception: on a schedule it is given the
-//! main camera's cascades every frame, so both views draw the same maps into the same
-//! layers and a held layer is right for either (#2674). Its reflected shadows then
-//! cover what the main camera's cascades cover; past that the reflection is sunlit.
+//! The water mirror (reflection.rs) and compatible extra cameras take the main camera's
+//! cascades every frame. They share its maps, so a held layer is right for all of them
+//! (#2674). Past the main camera's cascade coverage the reflection is sunlit.
 //!
 //! What it costs and saves: docs/design/frame-rate-audit.md §9 and §10.
 
@@ -57,8 +61,10 @@ pub(crate) use motion::ShadowMotion;
 
 use crate::fly::FlyCam;
 use crate::sky::{CascadeLayout, SkyState};
-use bevy::camera::visibility::RenderLayers;
+use bevy::camera::primitives::Aabb;
+use bevy::camera::visibility::{NoCpuCulling, RenderLayers, VisibleEntities};
 use bevy::ecs::entity::EntityHashMap;
+use bevy::ecs::system::SystemParam;
 use bevy::light::{CascadeShadowConfig, Cascades, DirectionalLight, DirectionalLightShadowMap, NotShadowCaster};
 use bevy::pbr::HoldDirectionalShadowMaps;
 use bevy::prelude::*;
@@ -256,14 +262,14 @@ fn far_trees_cast_no_shadow(
 /// How often each cascade's map is drawn, nearest cascade first: `(n, phase)` draws it on
 /// the frames where (frame + phase) is a multiple of n; a cascade past the list is drawn
 /// every frame. With the switch on, the first two cascades every other frame, together,
-/// and the third every fourth frame, on a frame the other two are not drawn (#2843): never
-/// more than two drawn in a frame, 1.25 of 3 on average against 1 of the 2 of before. The
+/// and the third every fourth frame, on a frame the other two are not drawn (#2843). The
+/// schedule alone draws at most two in a frame, 1.25 of 3 on average. The
 /// third holds the farthest and coarsest shadows, where a moving thing's shadow moving at a
 /// quarter of the frame rate shows least.
 pub const PERFORMANCE_SCHEDULE: [(u32, u32); 3] = [(2, 0), (2, 0), (4, 1)];
 /// With the switch off: the nearest cascade every frame, the second every other frame,
-/// the third and the fourth every fourth frame, all on different frames, so exactly two
-/// are drawn in each frame (2 of 4 on average; 1.75 of 3 with the 3 cascades of before
+/// the third and the fourth every fourth frame, all on different frames, so the schedule
+/// alone draws two in each frame (2 of 4 on average; 1.75 of 3 with the 3 cascades of before
 /// #2843, which drew the farthest every fourth frame: `--graphics-cycle cascades=3` still
 /// does). The far cascades hold most of the casters (with 3 cascades the farthest held
 /// about 1,150 of 1,400 at Goodsprings, 1,570 of 2,140 at Novac), and their shadows are
@@ -278,6 +284,117 @@ pub fn held_mask(schedule: &[(u32, u32)], frame: u64, cascades: usize) -> u32 {
         let (n, phase) = schedule.get(i).copied().unwrap_or((1, 0));
         if n > 1 && !(frame + u64::from(phase)).is_multiple_of(u64::from(n)) { mask | 1 << i } else { mask }
     })
+}
+
+/// The shader selects by forward depth and blends only into the next slice
+/// (bevy_pbr/src/render/shadows.wesl, `fetch_directional_shadow`). The light's boxes
+/// themselves extend far beyond those slices toward the sun.
+fn caster_slices(config: &CascadeShadowConfig, count: usize, depth: f32, reach: f32) -> u32 {
+    let mut mask = 0;
+    let mut near = config.minimum_distance;
+    let mut previous_far = near;
+    for (i, &far) in config.bounds.iter().take(count.min(32)).enumerate() {
+        if depth + reach >= near && depth - reach < far {
+            mask |= 1 << i;
+        }
+        // Even a wide blend cannot start until this slice becomes the primary one.
+        near = previous_far.max(far * (1.0 - config.overlap_proportion));
+        previous_far = far;
+    }
+    mask
+}
+
+/// [Engineering choices] An 8-unit step can leave the map 24 units behind after three
+/// holds. Give priority to shapes at least 160 units long inside about 36 m. Separate
+/// exit thresholds let the frame time, animated bounds and camera distance vary a bit.
+const FAST_STEP: f32 = 8.0;
+const FAST_KEEP_STEP: f32 = 5.0;
+const FAST_NEAR: f32 = 2500.0;
+const FAST_KEEP_NEAR: f32 = 2800.0;
+const LARGE_HALF: f32 = 80.0;
+const LARGE_KEEP_HALF: f32 = 72.0;
+
+struct CasterSample {
+    centre: Vec3,
+    fast_frame: Option<u64>,
+}
+
+type CasterBounds = (Entity, &'static GlobalTransform, &'static Aabb, Option<&'static RenderLayers>);
+type MovedCaster = (
+    With<Mesh3d>,
+    Without<NotShadowCaster>,
+    Without<NoCpuCulling>,
+    Or<(Changed<GlobalTransform>, Changed<Aabb>)>,
+);
+
+/// Follow the actual mesh bounds, including child meshes and skinned bounds. The motion
+/// vector prepass (and hence PreviousGlobalTransform) can be off. Only changed shapes
+/// need sampling: a still shape's last centre remains correct, but its fast latch expires.
+#[derive(SystemParam)]
+pub(crate) struct FastCasters<'w, 's> {
+    cameras: Query<'w, 's, (&'static GlobalTransform, &'static VisibleEntities)>,
+    suns: Query<'w, 's, Option<&'static RenderLayers>, With<crate::sky::Sun>>,
+    moved: Query<'w, 's, CasterBounds, MovedCaster>,
+    previous: Local<'s, EntityHashMap<CasterSample>>,
+    gone: RemovedComponents<'w, 's, Mesh3d>,
+    unbounded: RemovedComponents<'w, 's, Aabb>,
+    resumed: RemovedComponents<'w, 's, NotShadowCaster>,
+}
+
+impl FastCasters<'_, '_> {
+    /// Sample even on a scheduled draw, so the next hold sees exactly one frame's travel.
+    fn fresh_mask(&mut self, frame: u64, view: Option<Entity>, lights: &[Lit]) -> u32 {
+        let sun = view.and_then(|view| {
+            let (eye, visible) = self.cameras.get(view).ok()?;
+            lights.iter().find_map(|(light, cascades, config)| {
+                let layers = self.suns.get(*light).ok()?;
+                let list = cascades.cascades.get(&view).filter(|c| !c.is_empty())?;
+                Some((eye, visible, layers.unwrap_or_default(), (*config)?, list.len()))
+            })
+        });
+        let Some((eye, visible, sun_layers, config, count)) = sun else {
+            self.previous.clear();
+            return 0;
+        };
+        for entity in self.gone.read().chain(self.unbounded.read()).chain(self.resumed.read()) {
+            self.previous.remove(&entity);
+        }
+        let meshes = visible.get(std::any::TypeId::of::<Mesh3d>());
+        let forward = eye.forward().as_vec3();
+        let mut fresh = 0;
+        for (entity, at, bounds, layers) in &self.moved {
+            let affine = at.affine();
+            let m = affine.matrix3;
+            let h = bounds.half_extents;
+            let half_sq = (m.x_axis * h.x).length_squared().max((m.y_axis * h.y).length_squared()).max((m.z_axis * h.z).length_squared());
+            if half_sq < LARGE_KEEP_HALF * LARGE_KEEP_HALF {
+                self.previous.remove(&entity);
+                continue;
+            }
+            let centre = Vec3::from(affine.transform_point3a(bounds.center));
+            let sample = self.previous.entry(entity).or_insert(CasterSample { centre, fast_frame: None });
+            let was_fast = sample.fast_frame.take() == Some(frame.wrapping_sub(1));
+            let step_sq = centre.distance_squared(sample.centre);
+            sample.centre = centre;
+            let (step, near, half) = if was_fast {
+                (FAST_KEEP_STEP, FAST_KEEP_NEAR, LARGE_KEEP_HALF)
+            } else {
+                (FAST_STEP, FAST_NEAR, LARGE_HALF)
+            };
+            let offset = centre - eye.translation();
+            // CheckVisibility has sorted the main view's meshes, excluding hidden,
+            // out-of-range and off-screen shapes. A shared mirror has its own list.
+            if step_sq >= step * step && half_sq >= half * half && offset.length_squared() <= near * near
+                && sun_layers.intersects(layers.unwrap_or_default())
+                && meshes.binary_search(&entity).is_ok()
+            {
+                sample.fast_frame = Some(frame);
+                let reach = bounds.relative_radius(&forward.into(), &m);
+                fresh |= caster_slices(config, count, forward.dot(offset), reach);
+            }
+        }
+        fresh
+    }
 }
 
 /// A light's cascades kept from the frame that drew them, with what its
@@ -453,6 +570,7 @@ pub(crate) fn hold_cascades(
     >,
     (mut kept, mut frame, mut said): (Local<EntityHashMap<Kept>>, Local<u64>, Local<Option<bool>>),
     mut models: motion::Models,
+    mut fast: FastCasters,
 ) {
     *frame = frame.wrapping_add(1);
     if let Some(share) = share.as_mut().filter(|s| s.0.is_some()) {
@@ -529,6 +647,7 @@ pub(crate) fn hold_cascades(
         // Forget matrices as well as the hold mask. On return to one view, draw
         // fresh maps first, even if its layout still matches the old cache.
         kept.clear();
+        fast.previous.clear();
         if hold.0 != 0 { hold.0 = 0; }
         return;
     }
@@ -540,6 +659,9 @@ pub(crate) fn hold_cascades(
     if mask != 0 && !(same_maps && same_layout(&kept, &lights)) {
         mask = 0;
     }
+    // Clear bits before restoring any matrices. CPU culling, shared views and the
+    // renderer all consume the same final decision, including an unscheduled draw.
+    mask &= !fast.fresh_mask(*frame, view.filter(|_| !schedule.is_empty()), &lights);
     if let Some(view) = view.filter(|_| !schedule.is_empty()) {
         mask = models.release_holds(view, &lights, &mut kept, mask);
     }
@@ -676,6 +798,166 @@ mod tests {
         let mut c = Cascades::default();
         c.cascades.insert(view, vec![Cascade::default(); n]);
         c
+    }
+
+    /// Start in Performance with a mirror sharing the main view. Give each frame's newly built
+    /// cascades a distinct texel size to tell a fresh matrix from a restored one.
+    struct MovingScene {
+        world: World,
+        schedule: Schedule,
+        main: Entity,
+        mirror: Entity,
+        sun: Entity,
+        mesh: Entity,
+        frame: u32,
+    }
+
+    impl MovingScene {
+        fn new() -> Self {
+            let mut world = World::new();
+            world.insert_resource(PerformanceShadows(true));
+            world.init_resource::<HoldDirectionalShadowMaps>();
+            world.init_resource::<bevy::light::NvfSkipDirLightShadowView>();
+            let mut schedule = Schedule::default();
+            schedule.add_systems(hold_cascades);
+            let half = Vec3::new(100.0, 40.0, 30.0);
+            let mesh = world.spawn((Mesh3d::default(), Aabb::from_min_max(-half, half))).id();
+            let mut visible = VisibleEntities::default();
+            visible.get_mut(std::any::TypeId::of::<Mesh3d>()).push(mesh);
+            let fly = FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 };
+            let main = world.spawn((Camera3d::default(), Camera::default(), fly, visible)).id();
+            let mirror = world.spawn((Camera3d::default(), Camera::default(), crate::reflection::ReflectionCamera)).id();
+            let config = crate::sky::shadow_cascades(8000.0, 1.0, CascadeLayout::Performance, 2048);
+            let sun = world.spawn((crate::sky::Sun, DirectionalLight { shadow_maps_enabled: true, ..default() }, config)).id();
+            Self { world, schedule, main, mirror, sun, mesh, frame: 0 }
+        }
+
+        fn draw(&mut self, x: f32, depth: f32) -> (u32, Vec<f32>) {
+            // The camera follows exactly. Relative motion alone would miss this.
+            self.world.entity_mut(self.main).insert(GlobalTransform::from_xyz(x, 0.0, 0.0));
+            self.world.entity_mut(self.mesh).insert(GlobalTransform::from_xyz(x, 0.0, -depth));
+            self.render()
+        }
+
+        fn render(&mut self) -> (u32, Vec<f32>) {
+            self.frame += 1;
+            let k = self.frame as f32;
+            let count = self.world.get::<CascadeShadowConfig>(self.sun).unwrap().bounds.len();
+            let mut built = Cascades::default();
+            built.cascades.insert(self.main, vec![Cascade { texel_size: k, ..default() }; count]);
+            built.cascades.insert(self.mirror, vec![Cascade { texel_size: 100.0 + k, ..default() }; count]);
+            self.world.entity_mut(self.sun).insert(built);
+            self.schedule.run(&mut self.world);
+            let held = self.world.resource::<HoldDirectionalShadowMaps>().0;
+            assert_eq!(self.world.resource::<bevy::light::NvfSkipDirLightShadowView>().held_mask, held);
+            let cs = self.world.get::<Cascades>(self.sun).unwrap();
+            let texels = |view: Entity| cs.cascades[&view].iter().map(|c| c.texel_size).collect::<Vec<_>>();
+            assert_eq!(texels(self.main), texels(self.mirror));
+            (held, texels(self.main))
+        }
+    }
+
+    #[test]
+    fn slow_near_and_fast_far_casters_leave_every_scheduled_hold_alone() {
+        for (step, depth) in [(4.0, 1000.0), (90.0, 4000.0)] {
+            let mut scene = MovingScene::new();
+            for frame in 1..=9 {
+                let expected = if frame == 1 { 0 } else { held_mask(&PERFORMANCE_SCHEDULE, frame, 3) };
+                assert_eq!(scene.draw(step * frame as f32, depth).0, expected, "step {step}, depth {depth}, frame {frame}");
+            }
+        }
+    }
+
+    #[test]
+    fn fast_near_caster_refreshes_only_its_slice_and_holding_resumes() {
+        let mut scene = MovingScene::new();
+        scene.draw(0.0, 1000.0);
+        scene.draw(0.0, 1000.0);
+        assert_eq!(scene.draw(80.0, 1000.0), (0b010, vec![3.0, 2.0, 3.0]));
+        scene.draw(86.0, 1000.0);
+        // Between the two speed thresholds, still fast. The farthest map stays at 3.
+        assert_eq!(scene.draw(92.0, 1000.0), (0b110, vec![5.0, 4.0, 3.0]));
+        scene.draw(92.0, 1000.0);
+        assert_eq!(scene.draw(98.0, 1000.0), (0b011, vec![6.0, 6.0, 7.0]));
+        // The box reaches into the blend at 1200 even though its centre does not.
+        scene.draw(220.0, 1180.0);
+        assert_eq!(scene.draw(300.0, 1180.0), (0b100, vec![9.0, 9.0, 7.0]));
+    }
+
+    #[test]
+    fn a_fast_caster_crossing_the_near_limit_has_hysteresis_but_no_timeout() {
+        let mut scene = MovingScene::new();
+        scene.draw(0.0, 2400.0);
+        scene.draw(80.0, 2400.0);
+        assert_eq!(scene.draw(160.0, 2600.0).0, 0b001, "still near on the way out");
+        scene.draw(240.0, 2900.0);
+        assert_eq!(scene.draw(320.0, 2600.0).0, 0b111, "still far on the way in");
+        scene.draw(400.0, 2400.0);
+        assert_eq!(scene.render().0, 0b011, "no motion this frame");
+    }
+
+    #[test]
+    fn a_short_shadow_distance_moves_the_fast_caster_into_the_last_slice() {
+        let mut scene = MovingScene::new();
+        scene.draw(0.0, 1000.0);
+        scene.draw(80.0, 1000.0);
+        let short = crate::sky::shadow_cascades(1600.0, 1.0, CascadeLayout::Performance, 2048);
+        scene.world.entity_mut(scene.sun).insert(short);
+        assert_eq!(scene.draw(160.0, 1000.0), (0, vec![3.0; 3]), "config change draws all");
+        assert_eq!(scene.draw(240.0, 1000.0), (0, vec![4.0; 3]), "only the last was due to hold");
+        assert_eq!(scene.draw(240.0, 1000.0), (0b111, vec![4.0; 3]), "keep the unscheduled draw's matrices");
+    }
+
+    #[test]
+    fn small_invisible_and_non_casting_meshes_do_not_break_a_hold() {
+        for case in ["small", "hidden", "other layer", "no shadow"] {
+            let mut scene = MovingScene::new();
+            match case {
+                "small" => { scene.world.entity_mut(scene.mesh).insert(Aabb::from_min_max(-Vec3::ONE, Vec3::ONE)); }
+                "hidden" => { scene.world.entity_mut(scene.main).insert(VisibleEntities::default()); }
+                "other layer" => { scene.world.entity_mut(scene.mesh).insert(RenderLayers::layer(3)); }
+                _ => { scene.world.entity_mut(scene.mesh).insert(NotShadowCaster); }
+            }
+            scene.draw(0.0, 1000.0);
+            scene.draw(80.0, 1000.0);
+            assert_eq!(scene.draw(160.0, 1000.0).0, 0b011, "{case}");
+        }
+    }
+
+    #[test]
+    fn quality_refreshes_the_sampled_slices_including_the_wide_blend() {
+        let normal = crate::sky::shadow_cascades(8000.0, 1.0, CascadeLayout::Quality, 2048);
+        let wide = crate::sky::shadow_cascades(8000.0, 1.0, CascadeLayout::Quality, 4096);
+        let held = held_mask(&STAGGERED_SCHEDULE, 4, 4);
+        assert_eq!(held, 0b0110);
+        assert_eq!(held & !caster_slices(&normal, 4, 1450.0, 30.0), 0b0100);
+        // At 1450 the wide map blends 0 and 1. Only at 1500 can it blend 1 and 2.
+        assert_eq!(caster_slices(&wide, 4, 1450.0, 30.0), 0b0011);
+        assert_eq!(held & !caster_slices(&wide, 4, 1550.0, 30.0), 0);
+        assert_eq!(caster_slices(&normal, 4, 8200.0, 30.0), 0);
+    }
+
+    #[test]
+    fn quality_follows_moving_bounds_even_when_the_mesh_transform_stays_put() {
+        // With the test aid the mirror draws independently and there are no holds.
+        if !staggered() {
+            return;
+        }
+        let mut scene = MovingScene::new();
+        scene.world.insert_resource(PerformanceShadows(false));
+        scene.world.entity_mut(scene.sun).insert(crate::sky::shadow_cascades(8000.0, 1.0, CascadeLayout::Quality, 2048));
+        let transform = Transform::from_xyz(0.0, 0.0, -1000.0).with_scale(Vec3::splat(2.0));
+        scene.world.entity_mut(scene.mesh).insert(GlobalTransform::from(transform));
+        let half = Vec3::new(50.0, 20.0, 15.0);
+        let mut pose = |x| {
+            let centre = Vec3::new(x, 0.0, 0.0);
+            scene.world.entity_mut(scene.mesh).insert(Aabb::from_min_max(centre - half, centre + half));
+            scene.render()
+        };
+        pose(0.0);
+        assert_eq!(pose(40.0), (0b1000, vec![2.0, 2.0, 2.0, 1.0]));
+        pose(80.0);
+        assert_eq!(pose(80.0), (0b0110, vec![4.0, 3.0, 2.0, 4.0]));
     }
 
     #[test]

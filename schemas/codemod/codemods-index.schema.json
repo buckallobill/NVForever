@@ -148,7 +148,8 @@
               "vfx.procedural",
               "net.localhost",
               "net.http",
-              "dialogue.scene"
+              "dialogue.scene",
+              "world.walk"
             ]
           }
         },
@@ -226,7 +227,8 @@
               "vfx.procedural",
               "net.localhost",
               "net.http",
-              "dialogue.scene"
+              "dialogue.scene",
+              "world.walk"
             ]
           },
           "uniqueItems": true

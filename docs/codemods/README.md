@@ -170,6 +170,49 @@ What `content.define_misc`, `define_armor`, `define_ammo` and
 without one, as the item `clone_from` names. It used to be there without being
 seen.
 
+### Adding an item players can pick up
+
+Give the mod `content.define`, `game.read`, `events` and `save`. Ship the model
+below or replace `model` with `clone_from` set to an installed misc item's
+form ID. Use a distinct base for this one-off pickup.
+
+```luau
+local player, pump, placed = 0x14, nil, false
+
+function on_init()
+    pump = assert(content.define_misc({
+        key = "pump", name = "Coolant Pump", model = "assets/pump.nif",
+        weight = 1.25, value = 35,
+    }))
+    events.subscribe("item-added", player, pump.form_id)
+    events.subscribe("tick")
+end
+
+function on_event(kind, data)
+    if kind == "item-added" then
+        storage.set("taken", tostring(data.holder))
+        placed = true
+    elseif kind == "tick" and not placed then
+        if storage.get("taken") then placed = true return end
+        local p = actors.get_position(player)
+        if not p then return end
+        placed = content.spawn_world_ref({
+            base = pump.form_id, position = {x = p.x + 64, y = p.y, z = p.z + 32},
+        }) `= nil
+    end
+end
+```
+
+This puts the pump near the player. Choose a clear spot in a known cell for
+a fixed placement. Leave Activate to the game for the Take prompt, weight,
+value, pickup sound, added message and Pip-Boy entry. No overlay is needed.
+
+The loose reference lasts for this session. Save the **pickup**, so an
+untaken pump can be placed again on load. Keep the definition key stable
+for the inventory copy. `item-added` identifies the holder and base for any
+acquisition of that item. `activate` reports an attempt against the live
+reference. Neither event guarantees a single shared pickup across co-op peers.
+
 ### Weapons
 
 With `content.define`, `content.define_weapon` makes a weapon of the mod's own.

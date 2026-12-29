@@ -1268,6 +1268,9 @@ pub struct SkyState {
     /// of day (`set_preview_hour` / `clear_preview_hour`) [design, #7524]. Never written back
     /// to the game simulation (`sky_follows_game`) or saves.
     preview_clock: Option<PreviewClock>,
+    /// Set by `clear_preview_hour` so `sky_follows_game` snaps to the live calendar at once
+    /// without a weather fade or roll when the shared clock moved on meanwhile.
+    preview_catchup: bool,
 }
 
 /// Saved clock state during a live tool's temporary time-of-day preview [design, #7524].
@@ -1528,6 +1531,7 @@ impl SkyState {
             display_lights: DisplayLights::default(),
             codemod_override: None,
             preview_clock: None,
+            preview_catchup: false,
         })
     }
 
@@ -2132,25 +2136,57 @@ impl SkyState {
         if self.interior.is_some() || !hour.is_finite() {
             return false;
         }
+        let h = hour.rem_euclid(24.0);
+        self.preview_catchup = false;
+        if self.preview_clock.is_some() && self.hour == h && self.sun_hour.is_none() {
+            return true;
+        }
         if self.preview_clock.is_none() {
             self.preview_clock = Some(PreviewClock { hour: self.hour, sun_hour: self.sun_hour, clock_running: self.clock_running });
             self.clock_running = false;
         }
-        self.hour = hour.rem_euclid(24.0);
+        self.hour = h;
         self.sun_hour = None;
         self.changed = true;
         true
     }
 
     /// End any temporary time-of-day preview and restore the saved `(hour, sun_hour,
-    /// clock_running)` [design, #7524]. Returns the restored hour if a preview was active.
+    /// clock_running)` [design, #7524]. When the shared clock has moved on meanwhile, that
+    /// saved hour is stale and a normal `follow_game_clock_with` step would treat the gap as
+    /// elapsed hours (rolling volatility weather and starting a fade); `preview_catchup`
+    /// tells `sky_follows_game` to call [`Self::snap_to_game_clock`] instead on the same frame.
     pub fn clear_preview_hour(&mut self) -> Option<f32> {
         let saved = self.preview_clock.take()?;
         self.hour = saved.hour;
         self.sun_hour = saved.sun_hour;
         self.clock_running = saved.clock_running;
+        self.preview_catchup = true;
         self.changed = true;
         Some(saved.hour)
+    }
+
+    pub(crate) fn take_preview_catchup(&mut self) -> bool {
+        std::mem::take(&mut self.preview_catchup)
+    }
+
+    /// Snap the sky's clock to the live calendar `c` after a preview ends, with no weather
+    /// roll or fade and without writing `GameHour` / `GameDaysPassed`.
+    pub fn snap_to_game_clock(&mut self, c: &fnv_sim::clock::Calendar, world: u64) {
+        self.note_calendar(c, world);
+        let h_now = if c.hour.is_finite() { c.hour.rem_euclid(24.0) } else { 0.0 };
+        let days = if c.days_passed.is_finite() { c.days_passed } else { self.days_passed };
+        self.clock_seen = true;
+        self.hour = h_now;
+        self.sun_hour = Some(h_now);
+        self.days_passed = days.floor();
+        self.days_at_step = Some(days);
+        self.clock_ahead = 0.0;
+        self.look.fade_given = 0.0;
+        if self.hour_index.is_some() {
+            self.hour_index = Some(self.hour_index_now());
+        }
+        self.changed = true;
     }
 
     /// Keep the weather through the next change the sky would make (the Improved Weather
@@ -5164,6 +5200,7 @@ mod tests {
             display_lights: DisplayLights::default(),
             codemod_override: None,
             preview_clock: None,
+            preview_catchup: false,
         };
         sky.place(Some(None), false);
         assert_eq!((sky.rolls, sky.pick), (0, SAVED), "the first look keeps the saved weather");
@@ -5249,6 +5286,7 @@ mod tests {
             display_lights: DisplayLights::default(),
             codemod_override: None,
             preview_clock: None,
+            preview_catchup: false,
         }
     }
 
@@ -8500,5 +8538,47 @@ mod tests {
         assert_eq!(lit.real_sun_dir_game(), day_sun_dir, "real_sun_dir_game stays at real hour");
         assert_ne!(lit.sun_dir_game(), day_sun_dir, "visual sun_dir_game moves to preview hour");
         assert_eq!(lit.color_bytes(ColorType::Fog), day_fog, "color_bytes stays at real hour");
+    }
+
+    #[test]
+    fn clear_preview_hour_catches_up_without_fade_or_weather_roll() {
+        use fnv_sim::clock::Calendar;
+        let mut sky = SkyState {
+            climate: Climate { volatility: 255, ..Default::default() },
+            weather: Weather { form_id: 1, ..Default::default() },
+            hour: 10.0,
+            days_passed: 5.0,
+            fade: 1.0,
+            look: Look { fade: 1.0, ..Default::default() },
+            choices: vec![
+                Choice { weather: Weather { form_id: 1, ..Default::default() }, chance: 50, global: None },
+                Choice { weather: Weather { form_id: 2, ..Default::default() }, chance: 50, global: None },
+            ],
+            pick: 1,
+            rng: DEFAULT_WEATHER_SEED,
+            ..Default::default()
+        };
+        let at_10 = Calendar { year: 2281.0, month: 9.0, day: 18.0, hour: 10.0, days_passed: 5.0 };
+        sky.note_calendar(&at_10, 1);
+        sky.place(Some(None), true);
+        let (rolls, rng, weather_id) = (sky.rolls, sky.rng, sky.weather.form_id);
+
+        assert!(sky.set_preview_hour(12.0));
+        assert_eq!(sky.hour, 12.0);
+
+        // Shared clock advances 6 hours while previewing.
+        let at_16 = Calendar { hour: 16.0, days_passed: 5.25, ..at_10 };
+        assert_eq!(sky.clear_preview_hour(), Some(10.0));
+        assert!(sky.take_preview_catchup());
+        sky.snap_to_game_clock(&at_16, 1);
+
+        assert_eq!((sky.hour, sky.sun_light_hour(), sky.days_passed), (16.0, 16.0, 5.0));
+        assert_eq!((sky.rolls, sky.rng, sky.weather.form_id), (rolls, rng, weather_id));
+        assert!(sky.prev.is_none() && sky.look.prev.is_none() && sky.fade == 1.0 && sky.look.fade == 1.0);
+
+        // Next normal half-minute step does not trigger accumulated volatility rolls.
+        sky.follow_game_clock(16.0 + 1.0 / 120.0, 5.25 + 1.0 / (120.0 * 24.0));
+        assert_eq!((sky.rolls, sky.weather.form_id), (rolls, weather_id));
+        assert!(sky.prev.is_none() && sky.look.prev.is_none());
     }
 }

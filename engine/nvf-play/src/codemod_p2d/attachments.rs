@@ -386,6 +386,37 @@ impl Phase2dState {
 }
 
 impl Phase2dBridge {
+    /// The host's socket in joint-local game units. Do not transmit the handle.
+    pub fn rig_seat(&self, actor: u32) -> Option<(OwnerScope, HandleToken, crate::coop_vehicle_seats::RigSeat, bool)> {
+        let st = self.lock();
+        let a = st.attachments.live.values().find(|a| a.actor == actor)?;
+        let ActorAnchor::Rig(token, bone) = &a.spec.anchor else { return None };
+        if a.exit.is_some() || a.last.is_none() || a.held.is_some() || a.landing.is_some()
+            || st.doors.frozen(*token) {
+            return None;
+        }
+        let local = Frame { pos: [0.; 3], rot: Quat::IDENTITY.to_array() }.apply(a.spec.options);
+        Some((a.owner.clone(), *token, crate::coop_vehicle_seats::RigSeat {
+            owner: a.owner.mod_id.to_string(), bone: bone.clone(), offset: local.pos, turn: local.rot,
+        }, a.spec.gunner))
+    }
+
+    /// The rig `owner` carries `actor` on, on the host or as a guest's own copy of it.
+    pub fn rig_under(&self, actor: u32, owner: &OwnerScope) -> Option<HandleToken> {
+        let held = self.lock().attachments.live.values().find_map(|a| match &a.spec.anchor {
+            ActorAnchor::Rig(token, _) if a.actor == actor && &a.owner == owner && a.exit.is_none() => Some(*token),
+            _ => None,
+        });
+        held.or_else(|| self.replica_rig(actor, owner.mod_id.as_ref()).filter(|(o, _)| o == owner).map(|(_, t)| t))
+    }
+
+    /// Only the corresponding mod on this machine may identify its local copy.
+    pub fn replica_rig(&self, actor: u32, owner: &str) -> Option<(OwnerScope, HandleToken)> {
+        let st = self.lock();
+        if !st.coop_guest_mode || st.doors.waiting(actor, None).is_some() { return None; }
+        st.doors.declared_rig(actor, owner)
+    }
+
     /// Visual seat in game space. `offset` gets the socket-space offset the player's `feet`
     /// stand at, not the one set last: a mod that moves its offset this frame has not moved
     /// the feet yet, and its pose is laid from them. It returns the offset to draw. Physics
@@ -398,6 +429,7 @@ impl Phase2dBridge {
         let st = self.lock();
         let a = st.attachments.live.values().find(|a| {
             a.actor == PLAYER_REF && &a.owner == owner && a.exit.is_none() && a.last.is_some()
+                && a.held.is_none() && a.landing.is_none() && !st.doors.frozen(token)
                 && matches!(a.spec.anchor, ActorAnchor::Rig(id, _) if id == token)
         })?;
         let ActorAnchor::Rig(_, bone) = &a.spec.anchor else { return None };
@@ -684,6 +716,10 @@ pub(super) fn follow(
         if !first && a.actor != PLAYER_REF && sim.as_deref().is_none_or(|s| !s.present(a.actor)) {
             a.stop("actor-gone");
         }
+        let dead = crate::combat::is_dead(script.as_deref(), a.actor);
+        if dead {
+            a.stop("dead");
+        }
         if st.coop_guest_mode {
             a.stop("guest");
         }
@@ -768,7 +804,7 @@ pub(super) fn follow(
                         seat.look = [0.; 2];
                     }
                 }
-                if wait.is_none() && !matches!(reason, "travel" | "load" | "actor-gone") {
+                if !dead && wait.is_none() && !matches!(reason, "travel" | "load" | "actor-gone") {
                     let verified = landing(&mut phys, a, frame, exit);
                     spot = verified.unwrap_or_else(|| frame.apply(a.spec.options).pos);
                     let p = &mut *phys;

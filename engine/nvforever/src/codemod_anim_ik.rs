@@ -40,6 +40,8 @@ use fnv_codemod::phase3e::{
 
 mod chains;
 pub(crate) mod drawn;
+mod cutouts;
+mod nif;
 mod ties;
 
 const PLAYER_REF: u32 = FormId::PLAYER_REF.0;
@@ -66,6 +68,13 @@ impl Plugin for CodemodAnimIkPlugin {
                     // After the scripts ran, so the rig poses they wrote answer the steps
                     // taken so far this frame (`nvf_play::tick_interp`).
                     .after(nvf_play::PlaySet::Scripts),
+            )
+            .add_systems(
+                PostUpdate,
+                // Photo mode toggles in Update, even when no mod ticks.
+                cutouts::sync
+                    .before(bevy::camera::visibility::VisibilitySystems::CalculateBounds)
+                    .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
             )
             .add_systems(
                 PostUpdate,
@@ -97,6 +106,24 @@ impl Plugin for CodemodAnimIkPlugin {
                     .after(BoneOverrideSystems::Apply)
                     .before(bevy::transform::TransformSystems::Propagate)
                     .run_if(|runtime: Res<AnimIkRuntime>| !runtime.chains.is_empty()),
+            )
+            .add_systems(
+                Update,
+                crate::vehicle_passengers::prepare_walkers
+                    .after(advance_skinned_rigs_and_springs)
+                    .after(crate::vehicle_passengers::drive_passengers)
+                    .before(crate::locomotion::walk_test)
+                    .run_if(resource_exists::<crate::vehicle_passengers::VehiclePassengersState>)
+                    .run_if(|b: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>| b.is_some_and(|b| b.walkers_active())),
+            )
+            .add_systems(
+                PostUpdate,
+                crate::vehicle_passengers::lock_rig_riders
+                    .after(chains::simulate)
+                    .after(crate::nif_mirror::MirrorSystems)
+                    .before(crate::vehicle_passengers::lock_seated_rigs)
+                    .before(bevy::transform::TransformSystems::Propagate)
+                    .run_if(crate::vehicle_passengers::has_draw_riders),
             );
         chains::check_new_chains(app.world());
     }
@@ -247,6 +274,8 @@ impl WriteLag {
 
 #[derive(Default)]
 pub(crate) struct RigTracks {
+    /// Keep the original request for a first cut after render-only upload.
+    nif: Option<(String, fnv_codemod::phase3e::NifSelection)>,
     drawing: RigDrawing,
     lag: WriteLag,
     root: TickTrack<PoseSample>,
@@ -285,6 +314,13 @@ impl RigTracks {
             RigDrawing::Between => track.sample(time - self.lag.steps as f64, 0.0),
             RigDrawing::Written => None,
         }
+    }
+
+    pub(crate) fn walker(
+        &self, samples: &TickTrack<nvf_play::codemod_p2d::WalkerSample>, clock: TickClock,
+    ) -> Option<fnv_codemod::phase2d::WalkerPose> {
+        self.draw(Some(samples), Some(clock), |t, time| t.sample(time, MAX_EXTRAPOLATE_TICKS))
+            .or_else(|| samples.newest().copied()).map(|s| s.0)
     }
 
     fn joint(&self, node: usize, latest: RigJointOverride, clock: Option<TickClock>) -> JointSample {
@@ -331,7 +367,7 @@ impl ClipClock {
 }
 
 
-/// Live spawned `.glb`/`.gltf` skinned rig state.
+/// Live owned rig state, shared by glTF skins and rigid NIF scenes.
 pub struct LiveSkinnedRig {
     #[allow(dead_code)]
     pub owner: OwnerScope,
@@ -573,6 +609,16 @@ const NO_PLACE: &str = "its bones have no place yet";
 const MAX_TOLD: usize = 256;
 
 impl AnimIkRuntime {
+    /// The mod wrote the rider's targets against its last rig pose. Solve against the drawn one.
+    fn rider_frame(
+        &self, seats: Option<&nvf_play::codemod_p2d::Phase2dBridge>, actor: u32,
+        owner: &OwnerScope, transform: impl FnOnce(Entity) -> Option<Transform>,
+    ) -> Option<(Transform, Transform)> {
+        let token = seats?.rig_under(actor, owner)?;
+        let rig = self.rigs.get(&(owner.clone(), token))?;
+        Some((rig.root_transform, transform(rig.root)?))
+    }
+
     /// Say once in the log that `layer` does nothing, and why: the call itself was accepted.
     fn tell_unapplied(&mut self, layer: &ActiveIkLayer, actor: u32, why: &'static str) {
         let mod_id = layer.owner.mod_id.to_string();
@@ -825,7 +871,10 @@ fn evaluate_rig_blend_tree(rig: &LiveSkinnedRig, clock: Option<TickClock>, autho
     // Apply per-joint procedural overrides on top of blended (or base) poses.
     for (&node_idx, ov) in &rig.joint_overrides {
         if let Some(tf) = out.get_mut(&node_idx) {
-            let ov = rig.tracks.joint(node_idx, *ov, clock);
+            let mut ov = rig.tracks.joint(node_idx, *ov, clock);
+            if rig.tracks.nif.is_some() {
+                ov = nif::joint_sample(ov);
+            }
             let w = ov.weight.clamp(0.0, 1.0);
             if w > 1e-5 {
                 let target_q = (tf.rotation * ov.rotation).normalize();
@@ -1078,10 +1127,16 @@ fn chain_bones(skel: &LiveSkeleton, spec: &IkTargetSpec) -> Option<Vec<u32>> {
 
 /// What brings a chain to its target: how each bone but the last turns, in its parent's frame.
 /// `world` is where the bones are, `locals` the same places under their parents.
-fn chain_turns(spec: &IkTargetSpec, world: &[Transform], locals: &[Transform]) -> Vec<Quat> {
+fn chain_turns(
+    spec: &IkTargetSpec, world: &[Transform], locals: &[Transform], ride: Option<(Transform, Transform)>,
+) -> Vec<Quat> {
     let orig_pos: Vec<Vec3> = world.iter().map(|t| t.translation).collect();
-    let target = nvf_play::space::to_bevy(spec.target_pos);
-    let pole = spec.pole_vec.map(nvf_play::space::to_bevy);
+    let place = |p| {
+        let p = nvf_play::space::to_bevy(p);
+        ride.map_or(p, |(written, drawn)| carried(written, drawn, p))
+    };
+    let target = place(spec.target_pos);
+    let pole = spec.pole_vec.map(place);
     let solved_pos: Vec<Vec3> = match spec.solver {
         IkSolver::TwoBone if orig_pos.len() >= 3 => {
             let (new_mid, new_end) = solve_two_bone_ik(orig_pos[0], orig_pos[1], orig_pos[2], target, pole);
@@ -1127,6 +1182,7 @@ fn resolve_actor_entity(
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn drain_anim_ik_ops(
+    (mut nif_assets, cut_sources): (nif::RigAssets, Query<&cutouts::Originals>),
     mounts: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
     mut commands: Commands,
     bridge: Option<Res<Phase3eBridge>>,
@@ -1152,30 +1208,43 @@ fn drain_anim_ik_ops(
     let Some(bridge) = bridge else {
         return;
     };
+    // Both lists can arrive before deferred commands install the shared source.
+    let mut reloaded = HashSet::new();
     for op in bridge.drain_engine_ops() {
         match op {
-            Phase3eEngineOp::SpawnSkinnedRig { owner, token, spec } => {
+            Phase3eEngineOp::SpawnSkinnedRig { owner, token, spec, nif } => {
                 let Some(b2a) = p2a.as_deref() else {
                     warn!("codemod[anim-ik]: Phase2aBridge missing for {}", spec.asset_path);
+                    if nif.is_some() {
+                        nif::failed(mounts.as_deref(), &owner, token);
+                    }
                     bridge.report_finished_handle(owner, token);
                     continue;
                 };
                 let root_tf = game_transform_to_bevy(spec.pos, spec.rot, spec.scale);
-                match load_and_spawn_gltf_skinned(
-                    &mut commands,
-                    b2a,
-                    &owner.mod_id,
-                    &spec.asset_path,
-                    None,
-                    root_tf,
-                    Visibility::Visible,
-                    asset_cache.as_deref_mut(),
-                    &mut meshes,
-                    &mut materials,
-                    pbr_materials.as_deref_mut(),
-                    &mut images,
-                    &mut inverse_bindposes,
-                ) {
+                let result = if let Some(selection) = &nif {
+                    nif_assets.spawn(
+                        &mut commands, b2a, &owner.mod_id, &spec.asset_path, selection,
+                        root_tf, &mut meshes, &mut images,
+                    )
+                } else {
+                    load_and_spawn_gltf_skinned(
+                        &mut commands,
+                        b2a,
+                        &owner.mod_id,
+                        &spec.asset_path,
+                        None,
+                        root_tf,
+                        Visibility::Visible,
+                        asset_cache.as_deref_mut(),
+                        &mut meshes,
+                        &mut materials,
+                        pbr_materials.as_deref_mut(),
+                        &mut images,
+                        &mut inverse_bindposes,
+                    )
+                };
+                match result {
                     Ok(spawned) => {
                         commands.entity(spawned.root).insert(crate::shadow_rate::ShadowMotion::default());
                         let mut live = LiveSkinnedRig {
@@ -1189,7 +1258,7 @@ fn drain_anim_ik_ops(
                             animations: spawned.animations,
                             active_clips: Vec::new(),
                             joint_overrides: BTreeMap::new(),
-                            tracks: RigTracks::default(),
+                            tracks: RigTracks { nif: nif.map(|n| (spec.asset_path, n)), ..default() },
                             morphs: spawned.morphs,
                             vats_ref_id: None,
                             hit_material: None,
@@ -1233,10 +1302,14 @@ fn drain_anim_ik_ops(
                         }
                     }
                     Err(e) => {
+                        let kind = if nif.is_some() { "rigid NIF" } else { "skinned glTF" };
                         warn!(
-                            "codemod[anim-ik]: failed to load skinned glTF {} for mod {}: {e}",
+                            "codemod[anim-ik]: failed to load {kind} {} for mod {}: {e}",
                             spec.asset_path, owner.mod_id
                         );
+                        if nif.is_some() {
+                            nif::failed(mounts.as_deref(), &owner, token);
+                        }
                         bridge.report_finished_handle(owner, token);
                     }
                 }
@@ -1301,6 +1374,36 @@ fn drain_anim_ik_ops(
                 if let Some(rig) = runtime.rigs.get_mut(&(owner, token)) {
                     rig.tracks.drawing = drawing;
                 }
+            }
+            Phase3eEngineOp::SetRigCutouts { owner, token, joint, volumes, photo } => {
+                let Some(rig) = runtime.rigs.get(&(owner, token)) else { continue };
+                let Some(node) = rig.find_node_index(&joint) else {
+                    warn!("codemod[anim-ik]: unknown cutout joint {joint:?}");
+                    continue;
+                };
+                let cached = cut_sources.get(rig.root).ok();
+                if cached.is_some_and(|c| c.matches(photo, node, &volumes)) { continue; }
+                if !photo && volumes.is_empty() && cached.is_none() { continue; }
+                // A cut in the spawn callback can read the fresh meshes directly.
+                let mut reload = None;
+                if let Some((path, selection)) = &rig.tracks.nif {
+                    if !volumes.is_empty() && !cached.is_some_and(cutouts::Originals::has_source)
+                        && transforms.get(rig.root).is_ok() && !reloaded.contains(&rig.root)
+                    {
+                        let Some(b2a) = p2a.as_deref() else { continue };
+                        match nif_assets.prepare(b2a, &rig.owner.mod_id, path, selection, &mut images) {
+                            Ok(model) => {
+                                reload = Some(model.parts);
+                                reloaded.insert(rig.root);
+                            }
+                            Err(e) => {
+                                warn!("codemod[anim-ik]: cannot reopen {path:?} for cutouts: {e}");
+                                continue;
+                            }
+                        }
+                    }
+                }
+                cutouts::queue(&mut commands, rig, photo, node, volumes, reload);
             }
             Phase3eEngineOp::SetRigHitMaterial { owner, token, material } => {
                 if let Some(rig) = runtime.rigs.get_mut(&(owner, token)) {
@@ -1538,7 +1641,7 @@ impl SeatTrack {
 #[derive(bevy::ecs::system::SystemParam)]
 struct RigScene<'w, 's> {
     body: Option<Res<'w, crate::player_body::PlayerBody>>,
-    player: Option<Res<'w, nvf_play::player::Player>>,
+    player: Option<ResMut<'w, nvf_play::player::Player>>,
     hooks: Option<Res<'w, nvf_play::codemod_p2b::Phase2bEventQueue>>,
     seat: Local<'s, SeatTrack>,
     claims: Option<Res<'w, nvf_play::codemod_p4a::Phase4aBridge>>,
@@ -1602,7 +1705,7 @@ fn advance_skinned_rigs_and_springs(
     mut runtime: ResMut<AnimIkRuntime>,
     mut transforms: Query<&mut Transform>,
     seats: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
-    RigScene { scene, mut phys, mut faces, mut morph_parents, mut had_colliders, frame, body, player, hooks, mut seat, claims }: RigScene,
+    RigScene { scene, mut phys, mut faces, mut morph_parents, mut had_colliders, frame, body, mut player, hooks, mut seat, claims }: RigScene,
     mut trace: Local<InterpTrace>,
 ) {
     let dt = time.delta_secs();
@@ -1666,6 +1769,7 @@ fn advance_skinned_rigs_and_springs(
     let local = seats.is_some_and(|b| b.local_colliders_active());
     let reconcile_local = local || phys.as_deref().is_some_and(|p| p.world.has_local_rig_colliders());
     if runtime.rigs.is_empty() && !reconcile && !reconcile_local { return; }
+    let walking = seats.filter(|b| b.walking_active());
     let sample = seats.filter(|b| solid || local || b.attachments_active());
     if let Some(b) = seats.filter(|_| solid || local) { b.begin_rig_frame(); }
 
@@ -1739,6 +1843,26 @@ fn advance_skinned_rigs_and_springs(
             }
         }
         let drawn = drawn_root(rig, clock);
+        if let Some((b, p)) = walking.zip(player.as_deref_mut()) {
+            let pose = |t: Transform| {
+                let basis = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+                (nvf_play::space::to_game(t.translation), (basis * t.rotation * basis.conjugate()).to_array(), t.scale.x)
+            };
+            let old = Vec3::from_array(p.feet);
+            let heading = p.heading;
+            if b.draw_walk(owner, *token, pose(rig.root_transform), pose(drawn), clock.map_or(1., |c| c.alpha), p) {
+                let turn = Quat::from_rotation_z(heading - p.heading);
+                let feet = Vec3::from_array(p.feet);
+                if let Some(eye) = p.body_eye.as_mut() { *eye = (feet + turn * (Vec3::from_array(*eye) - old)).to_array(); }
+                if let Some(view) = p.body_view.as_mut() { *view = turn * *view; }
+                if let Some(root) = body.as_deref().and_then(crate::player_body::PlayerBody::third_person_root) {
+                    if let Ok(mut tf) = transforms.get_mut(root) {
+                        tf.translation = feet + turn * (tf.translation - old);
+                        tf.rotation = turn * tf.rotation;
+                    }
+                }
+            }
+        }
         // Gameplay sockets and colliders must never follow predicted visual targets.
         let evaluate = |root, at, authoritative| {
             let mut poses = evaluate_rig_blend_tree(rig, at, authoritative);
@@ -1919,6 +2043,12 @@ fn prepare_anim_ik_actors(
     runtime.tracked_actors = needed_actors;
 }
 
+/// A point held on a rig, moved from where the rig was written to where this frame draws it.
+/// Between two steps the two differ, by another amount every frame.
+fn carried(written: Transform, drawn: Transform, point: Vec3) -> Vec3 {
+    drawn.translation + drawn.rotation * (written.rotation.inverse() * (point - written.translation))
+}
+
 /// The layers on the player's own body. Everyone else's are laid by [`drawn`].
 #[allow(clippy::too_many_arguments)]
 fn apply_anim_ik_actor_overrides(
@@ -1930,6 +2060,8 @@ fn apply_anim_ik_actor_overrides(
     live_skels: Query<&LiveSkeleton, Without<Corpse>>,
     skeletons_flag: Query<(), (With<LiveSkeleton>, Without<Corpse>)>,
     mut overrides: ResMut<BoneOverrides>,
+    seats: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
+    roots: Query<&Transform>,
 ) {
     let Some(bridge) = bridge else {
         return;
@@ -1985,7 +2117,8 @@ fn apply_anim_ik_actor_overrides(
         let mod_key = format!("{ANIM_IK_OVERRIDE_PREFIX}{}", layer.owner.mod_id);
         runtime.active_override_mods.insert(mod_key.clone());
 
-        let turns = chain_turns(&layer.spec, &world, &locals);
+        let ride = runtime.rider_frame(seats.as_deref(), PLAYER_REF, &layer.owner, |e| roots.get(e).ok().copied());
+        let turns = chain_turns(&layer.spec, &world, &locals, ride);
         for ((&bone_idx, &base), by) in bone_indices.iter().zip(&locals).zip(turns) {
             let key = (mod_key.clone(), root, bone_idx);
             let mut local_tf = staged.get(&key).copied().unwrap_or(base);
@@ -2439,6 +2572,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_riders_target_keeps_its_place_on_the_drawn_rig() {
+        let written = Transform::from_xyz(100.0, 20.0, -40.0).with_rotation(Quat::from_rotation_y(0.4));
+        let drawn = Transform::from_xyz(108.0, 21.0, -43.0).with_rotation(Quat::from_rotation_y(0.45));
+        let grip = Vec3::new(12.0, 30.0, -7.0);
+        let point = written.translation + written.rotation * grip;
+        let held = drawn.rotation.inverse() * (carried(written, drawn, point) - drawn.translation);
+        assert!(held.abs_diff_eq(grip, 1e-4), "{held}");
+        assert!(carried(written, written, point).abs_diff_eq(point, 1e-4));
+    }
+
+    #[test]
     fn fast_circular_foot_path_preserves_radius_between_and_beyond_ticks() {
         let mut track = TickTrack::default();
         let point = |t: f32| Vec3::new(20.0, 30.0, -5.0)
@@ -2533,7 +2677,7 @@ mod tests {
         assert_eq!(at(6, 0.5, -0.25), 0.625);
     }
 
-    fn bare_rig(owner: OwnerScope) -> LiveSkinnedRig {
+    pub(super) fn bare_rig(owner: OwnerScope) -> LiveSkinnedRig {
         LiveSkinnedRig {
             owner,
             root: Entity::PLACEHOLDER,
@@ -2550,6 +2694,34 @@ mod tests {
             hit_material: None,
             bounds: None,
             tracks: RigTracks::default(),
+        }
+    }
+
+    #[test]
+    fn walker_and_turning_root_share_every_draw_mode_and_write_lag() {
+        use nvf_play::codemod_p2d::WalkerSample;
+        use fnv_codemod::phase2d::WalkerPose;
+        let mut tracks = RigTracks::default();
+        let mut walkers = TickTrack::default();
+        for tick in 1..=4 {
+            let x = tick as f32;
+            tracks.write_root(Transform::from_xyz(10. * x, 0., 0.).with_rotation(Quat::from_rotation_y(x * 0.1)));
+            tracks.commit(tick);
+            walkers.write(WalkerSample(WalkerPose { feet: [x, 0., 0.], yaw: x * 0.2, crouched: tick >= 3, grounded: true }));
+            walkers.commit(tick);
+        }
+        tracks.lag.steps = 1;
+        for mode in [RigDrawing::Ahead, RigDrawing::Between, RigDrawing::Written] {
+            tracks.drawing = mode;
+            for frame in 0..=16 {
+                let clock = TickClock { tick: 4, alpha: frame as f32 / 16. };
+                let root = tracks.draw(Some(&tracks.root), Some(clock), |t, time| t.sample(time, MAX_EXTRAPOLATE_TICKS))
+                    .unwrap_or_else(|| *tracks.root.newest().unwrap()).0;
+                let local = tracks.walker(&walkers, clock).unwrap();
+                assert!((root.translation.x - local.feet[0] * 10.).abs() < 0.001);
+                assert!((local.yaw - local.feet[0] * 0.2).abs() < 0.001);
+                assert_eq!(local.crouched, local.feet[0] >= 2.5);
+            }
         }
     }
 

@@ -40,6 +40,50 @@ pub const MAX_RAGDOLL_IMPULSE_DURATION: f32 = 5.0;
 pub const IK_LAYER_TARGET_PREFIX: &str = "anim_ik.ik";
 pub const RAGDOLL_LAYER_TARGET_PREFIX: &str = "anim_ik.ragdoll";
 
+/// Present only on a transient 0.4 NIF spawn. No change to the saved glTF spec.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NifSelection {
+    pub root_node: Option<String>,
+    pub joints: Option<Vec<String>>,
+}
+
+impl NifSelection {
+    pub fn validate(&self, path: &str) -> Result<(), String> {
+        // Use the package segment rules for VFS names too. Never pass this
+        // synthetic path to a reader. The prefix selects exactly one source.
+        if path.contains("..") {
+            return Err("NIF path cannot contain '..'".into());
+        }
+        if let Some(rest) = path.strip_prefix("meshes/") {
+            validate_asset_path(&format!("assets/{rest}"), &[".nif"], false, "mesh")?;
+        } else {
+            validate_asset_path(path, &[".nif"], false, "NIF asset")?;
+        }
+        let name = |n: &str| {
+            if validate_name("NIF node", n)? != n {
+                return Err("NIF node cannot have surrounding whitespace".to_string());
+            }
+            Ok(())
+        };
+        if let Some(root) = &self.root_node {
+            name(root)?;
+        }
+        if let Some(joints) = &self.joints {
+            if joints.len() > 128 {
+                return Err("at most 128 NIF joints".into());
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for joint in joints {
+                name(joint)?;
+                if !seen.insert(joint.to_ascii_lowercase()) {
+                    return Err(format!("duplicate NIF joint {joint:?}"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Specification for spawning a skinned & animated `.glb`/`.gltf` rig.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SkinnedRigSpec {
@@ -233,12 +277,30 @@ pub struct ActiveRagdollSpec {
     pub max_angle_deg: f32,
 }
 
+/// A box in the named joint's bind axes, before the world transform.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RigCutout {
+    pub center: [f32; 3],
+    pub half_extents: [f32; 3],
+}
+
+pub fn validate_cutouts(volumes: &[RigCutout]) -> Result<(), String> {
+    if volumes.len() > 4 || volumes.iter().any(|v| {
+        v.center.iter().any(|x| !x.is_finite() || x.abs() > 100_000.)
+            || v.half_extents.iter().any(|x| !(0.001..=8192.).contains(x))
+    }) {
+        return Err("expected up to four boxes, centers within +/-100000 and half extents 0.001..8192".into());
+    }
+    Ok(())
+}
+
 /// Committed Phase 3E command emitted by a guest call transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase3eCommand {
     SpawnSkinnedRig {
         token: HandleToken,
         spec: SkinnedRigSpec,
+        nif: Option<NifSelection>,
     },
     SetRigTransform {
         token: HandleToken,
@@ -271,6 +333,8 @@ pub enum Phase3eCommand {
         joint_name: String,
     },
     RigChain { token: HandleToken, id: String, change: ChainChange },
+    SetRigCutouts { token: HandleToken, joint: String, volumes: Vec<RigCutout> },
+    SetRigPhotoCutouts { token: HandleToken, joint: String, volumes: Vec<RigCutout> },
     SetRigDrawing { token: HandleToken, drawing: RigDrawing },
     /// What the rig is struck as ([`crate::phase2d::hit_material`]).
     SetRigHitMaterial { token: HandleToken, material: Option<&'static str> },
@@ -421,6 +485,10 @@ pub fn validate_blend_secs(label: &str, secs: f32) -> Result<f32, String> {
 
 pub fn validate_skinned_rig_spec(spec: &SkinnedRigSpec) -> Result<SkinnedRigSpec, String> {
     validate_asset_path(&spec.asset_path, &[".glb", ".gltf"], false, "asset-path")?;
+    validate_rig_pose(spec)
+}
+
+pub(crate) fn validate_rig_pose(spec: &SkinnedRigSpec) -> Result<SkinnedRigSpec, String> {
     validate_vec3(spec.pos, "rig pos")?;
     let rot = validate_quat("rig rot", spec.rot)?;
     let scale = validate_rig_scale(spec.scale)?;

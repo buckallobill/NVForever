@@ -29,6 +29,7 @@ pub enum Phase3eEngineOp {
         owner: OwnerScope,
         token: HandleToken,
         spec: SkinnedRigSpec,
+        nif: Option<fnv_codemod::phase3e::NifSelection>,
     },
     SetRigTransform {
         owner: OwnerScope,
@@ -66,6 +67,10 @@ pub enum Phase3eEngineOp {
         joint_name: String,
     },
     RigChain { owner: OwnerScope, token: HandleToken, id: String, change: ChainChange },
+    SetRigCutouts {
+        owner: OwnerScope, token: HandleToken, joint: String, photo: bool,
+        volumes: Vec<fnv_codemod::phase3e::RigCutout>,
+    },
     SetRigDrawing { owner: OwnerScope, token: HandleToken, drawing: RigDrawing },
     SetRigHitMaterial { owner: OwnerScope, token: HandleToken, material: Option<&'static str> },
     TieRigJoint { owner: OwnerScope, token: HandleToken, joint: String, tie: Option<JointTie> },
@@ -239,6 +244,40 @@ impl Phase3eBridge {
 }
 
 #[test]
+fn cutout_replacements_coalesce_only_within_one_owned_rig() {
+    use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
+    use fnv_codemod::phase3e::RigCutout;
+    let bridge = Phase3eBridge::new();
+    let edit = |name: &str, id: u64, clear: bool| Phase3eAction::Command {
+        owner: OwnerScope::new(SessionEpoch(1), name, InstanceGeneration(1), TierKind::Gameplay),
+        command: Phase3eCommand::SetRigCutouts {
+            token: HandleToken::new(id).unwrap(),
+            joint: "Panel".to_owned(),
+            volumes: if clear { vec![] } else { vec![RigCutout { center: [0.; 3], half_extents: [1.; 3] }] },
+        },
+    };
+    let photo = |joint: &str| Phase3eAction::Command {
+        owner: OwnerScope::new(SessionEpoch(1), "a", InstanceGeneration(1), TierKind::Gameplay),
+        command: Phase3eCommand::SetRigPhotoCutouts {
+            token: HandleToken::new(1).unwrap(), joint: joint.to_owned(), volumes: vec![],
+        },
+    };
+    bridge.apply_actions(&[
+        edit("a", 1, false), photo("Panel"), edit("b", 1, false), edit("a", 2, false),
+        photo("Door"), edit("a", 1, true),
+    ]);
+    let ops = bridge.drain_engine_ops();
+    assert_eq!(ops.len(), 4);
+    for (op, (expected, is_photo)) in ops.iter().zip([(1, false), (1, false), (0, true), (0, false)]) {
+        let Phase3eEngineOp::SetRigCutouts { volumes, photo, joint, .. } = op else { panic!() };
+        assert_eq!(*photo, is_photo);
+        assert_eq!(joint, if is_photo { "Door" } else { "Panel" });
+        assert_eq!(volumes.len(), expected);
+    }
+    assert!(bridge.drain_engine_ops().is_empty());
+}
+
+#[test]
 fn actor_bone_samples_expire_and_stay_with_the_requesting_generation() {
     use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
     let bridge = Phase3eBridge::new();
@@ -284,12 +323,13 @@ impl Phase3eHost for Phase3eBridge {
         for action in actions {
             match action {
                 Phase3eAction::Command { owner, command } => match command {
-                    Phase3eCommand::SpawnSkinnedRig { token, spec } => {
+                    Phase3eCommand::SpawnSkinnedRig { token, spec, nif } => {
                         inner
                             .rigs
                             .insert((owner.clone(), *token), spec.asset_path.clone());
                         inner.engine_ops.push(Phase3eEngineOp::SpawnSkinnedRig {
                             owner: owner.clone(),
+                            nif: nif.clone(),
                             token: *token,
                             spec: spec.clone(),
                         });
@@ -386,6 +426,17 @@ impl Phase3eHost for Phase3eBridge {
                     Phase3eCommand::SetRigDrawing { token, drawing } => {
                         inner.engine_ops.push(Phase3eEngineOp::SetRigDrawing {
                             owner: owner.clone(), token: *token, drawing: *drawing,
+                        });
+                    }
+                    Phase3eCommand::SetRigCutouts { token, joint, volumes }
+                    | Phase3eCommand::SetRigPhotoCutouts { token, joint, volumes } => {
+                        // Each list has its own last write, even within one callback.
+                        let photo = matches!(command, Phase3eCommand::SetRigPhotoCutouts { .. });
+                        inner.engine_ops.retain(|op| !matches!(op,
+                            Phase3eEngineOp::SetRigCutouts { owner: o, token: t, photo: p, .. }
+                                if o == owner && t == token && *p == photo));
+                        inner.engine_ops.push(Phase3eEngineOp::SetRigCutouts {
+                            owner: owner.clone(), token: *token, photo, joint: joint.clone(), volumes: volumes.clone(),
                         });
                     }
                     Phase3eCommand::SetRigHitMaterial { token, material } => {

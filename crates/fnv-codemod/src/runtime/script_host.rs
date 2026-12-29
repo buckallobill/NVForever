@@ -55,14 +55,21 @@ impl PackageSource {
                 );
                 // [design] Use the existing byte transport without changing component imports.
                 let m = &package.manifest;
-                if matches!(m.api.as_str(), "0.3" | "0.3.1")
-                    && m.permissions.contains("weather.write")
+                if m.permissions.contains("weather.write")
                     && m.permissions.contains("interop.call")
                 {
-                    scripts.insert(0, (
-                        "@nvf/surface_weather.luau".into(),
-                        include_bytes!("../../assets/surface_weather.luau").to_vec(),
-                    ));
+                    if matches!(m.api.as_str(), "0.3" | "0.3.1") {
+                        scripts.insert(0, (
+                            "@nvf/surface_weather.luau".into(),
+                            include_bytes!("../../assets/surface_weather.luau").to_vec(),
+                        ));
+                    }
+                    if matches!(m.api.as_str(), "0.3" | "0.3.1" | "0.4") {
+                        scripts.insert(0, (
+                            "@nvf/local_sky.luau".into(),
+                            include_bytes!("../../assets/local_sky.luau").to_vec(),
+                        ));
+                    }
                 }
                 Ok(Self::ScriptHost(scripts))
             }

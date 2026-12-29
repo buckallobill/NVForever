@@ -441,6 +441,14 @@ end
     assert_eq!(trace[..3], own);
     assert_eq!(trace[3], format!("held:00104c0c:{id:08x}:false"));
 
+    // A perk takes its picture the same way.
+    let trace = load("0.4", "\"content.define\"", r#"
+assert(content.define_perk({ key = "wings", name = "Wings", icon = "assets/wings.png" }))
+local bad, why = content.define_perk({ key = "bad", name = "Bad", icon = "../wings.png" })
+assert(bad == nil and why.code == "invalid-arg")
+"#);
+    assert_eq!(trace[1], format!("icon:{id:08x}:Some(\"assets/wings.png\")"));
+
     // Older mods define weapons as before; the new parts want api 0.4.
     let trace = load("0.2", "\"content.define\"", r#"
 local coil = assert(content.define_weapon({ key = "coil", name = "Coil", clone_from = 0x4344 }))

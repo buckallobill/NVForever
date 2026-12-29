@@ -433,6 +433,14 @@ declare surface_weather: {
     impulse: (pos: Vec3, radius: number, strength: number) -> (boolean?, HostError?),
 }
 
+-- Local-only sky hour override (API 0.3+, weather.write + interop.call).
+declare local_sky: {
+    available: () -> boolean,
+    -- 0 <= hour < 24, finite; hold_clock pauses the game clock when alone.
+    set_hour: (hour: number, hold_clock: boolean?) -> (boolean?, HostError?),
+    clear: () -> (boolean?, HostError?),
+}
+
 declare weather: {
     set_layer: (spec: LayerSpec, patch: WeatherLayerPatch) -> (boolean?, HostError?),
     clear_layer: (name: string) -> (boolean?, HostError?),
@@ -658,6 +666,9 @@ declare input: {
     -- sound or recoil, and a trigger still pulled fires once the mod stops calling. Melee and
     -- VATS mode's shots are not held. The same as consume_control("gunfire"). Needs input.bind.
     hold_fire: () -> (boolean?, HostError?),
+    -- API 0.4, input.bind. Call each gameplay tick to take only the light decision.
+    -- Returns fired, the active binding label and whether to prefix it with "Hold".
+    take_light_toggle: () -> (boolean, string?, boolean?),
 }
 
 --- hide-head shows the local third-person body and weapon without the head or separate arms rig. The layer supplies the eye.
@@ -877,7 +888,7 @@ declare content: {
     define_armor: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_consumable: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_misc: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
-    define_perk: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
+    define_perk: (spec: { key: string, name: string, clone_from: FormId?, icon: string?, [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_faction: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_npc: (spec: { face_from: FormId?, [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_world_object: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
@@ -1097,14 +1108,14 @@ declare vehicles: {
     -- What this mod's vehicles of that key are struck as, once defined: the game's effect, sound and
     -- debris on them, and none of its decals. None: struck as dirt, as without it.
     set_hit_material: ((vehicle_key: string, material: HitMaterial?) -> (boolean?, HostError?))?,
+    -- Host only. Whether who a vehicle kills can lose limbs, by its speed and mass. Off unless a mod
+    -- turns it on, for every vehicle of the game; never a player. Older engines lack it.
+    set_hit_dismember: ((enabled: boolean) -> (boolean?, HostError?))?,
     -- Up to 4 boxes that shots meet on this mod's vehicles of that key, once defined, as they meet
     -- the chassis: for a cabin that stands out of half_extents. Same units and axes, about the
     -- vehicle's origin. Nothing but weapon fire meets them, and they shield nobody inside. None:
     -- the chassis alone. Older engines lack it.
     set_shot_boxes: ((vehicle_key: string, boxes: { { center: Vec3, half_extents: Vec3 } }?) -> (boolean?, HostError?))?,
-    -- Host only. Whether who a vehicle kills can lose limbs, by its speed and mass. Off unless a mod
-    -- turns it on, for every vehicle of the game; never a player. Older engines lack it.
-    set_hit_dismember: ((enabled: boolean) -> (boolean?, HostError?))?,
     get_track_speeds: ((handle: OwnedHandle) -> ({ left: number, right: number }?, HostError?))?,
     -- The steering its driver gives it, -1 to 1, positive right, whichever player drives.
     get_steering: ((handle: OwnedHandle) -> (number?, HostError?))?,
@@ -1516,13 +1527,33 @@ type RigCollider = {
 type RigCollisionSpec = {
     shapes: {RigCollider}, ignore: {number}?, collides_with: ("actors" | "all" | "world-only")?,
 }
+type SpaceBox = {center: Vec3, half: Vec3, gate: number?}
+type SpaceWalker = {x: number, y: number, z: number, yaw: number, grounded: boolean, crouched: boolean, closed: number}
+type WalkerPose = {x: number, y: number, z: number, yaw: number, crouched: boolean, grounded: boolean}
 declare rig_collision: {
+    -- 0.4 world.walk + anim.rig + net.sync. One host ticket per boarding. nil releases.
+    draw_walker: (rig: AnimIkOwnedHandle, peer: number, ticket: number, pose: WalkerPose?) -> (boolean?, HostError?),
+    -- 0.4 world.walk. Writes are staged. Poll for confirmed membership.
+    enter_space: (rig: AnimIkOwnedHandle, boxes: {SpaceBox}, feet: Vec3, yaw: number) -> (boolean?, HostError?),
+    drive_space: (rig: AnimIkOwnedHandle, velocity: Vec3, omega: Vec3, closed: number) -> (boolean?, HostError?),
+    space_state: (rig: AnimIkOwnedHandle) -> (SpaceWalker?, HostError?),
+    leave_space: (rig: AnimIkOwnedHandle, outside: Vec3?, airborne: boolean) -> (boolean?, HostError?),
     set_rig_colliders: (rig: AnimIkOwnedHandle, spec: RigCollisionSpec) -> (boolean?, HostError?),
     clear_rig_colliders: (rig: AnimIkOwnedHandle) -> (boolean?, HostError?),
     -- API 0.4, on the host and on a guest: stops only this machine's own player and the vehicles
     -- it drives, and nothing is sent. Reads only the shapes. Older engines lack it: check type(...) == "function".
     set_local_rig_colliders: (rig: AnimIkOwnedHandle, spec: RigCollisionSpec) -> (boolean?, HostError?),
     clear_local_rig_colliders: (rig: AnimIkOwnedHandle) -> (boolean?, HostError?),
+}
+
+type RigCutout = {center: Vec3, half_extents: Vec3}
+type NifRigSpec = {
+    asset_path: string,
+    root_node: string?,
+    joints: {string}?,
+    pos: Vec3,
+    rot: Quat?,
+    scale: number?,
 }
 
 type SkinnedRigSpec = {
@@ -1672,6 +1703,10 @@ declare anim_ik: {
     cancel_motion: (ticket: number) -> (boolean?, HostError?),
     set_rig_morph: (rig: AnimIkOwnedHandle, name: string, weight: number) -> (boolean?, HostError?),
     clear_rig_morph: (rig: AnimIkOwnedHandle, name: string) -> (boolean?, HostError?),
+    set_rig_cutouts: (rig: AnimIkOwnedHandle, joint: string, volumes: {RigCutout}) -> (boolean?, HostError?),
+    -- Independent photo mode list. An empty array shows the whole rig.
+    set_rig_photo_cutouts: (rig: AnimIkOwnedHandle, joint: string, volumes: {RigCutout}) -> (boolean?, HostError?),
+    spawn_nif_rig: (spec: NifRigSpec) -> (AnimIkOwnedHandle?, HostError?),
     spawn_skinned_rig: (spec: SkinnedRigSpec) -> (AnimIkOwnedHandle?, HostError?),
     set_rig_transform: (handle: AnimIkOwnedHandle, pos: Vec3, rot: Quat, scale: number) -> (boolean?, HostError?),
     play_rig_clip: (handle: AnimIkOwnedHandle, clip_name: string, weight: number, speed: number, looping: boolean, blend_secs: number) -> (boolean?, HostError?),
@@ -2258,6 +2293,8 @@ declare nvf: {
     radio_audio: {
         register_radio_station: (spec: RadioStationSpec) -> (number?, HostError?),
         unregister_radio_station: (handle: number) -> (boolean?, HostError?),
+        -- True once per pending local Pip-Boy selection. Multiple picks coalesce.
+        take_tune: (handle: number) -> (boolean?, HostError?),
         queue_radio_dj_line: (station: number, asset: string, subtitle: string?, interrupt: boolean?) -> (boolean?, HostError?),
         set_music_stems: (spec: MusicStemsSpec) -> (number?, HostError?),
         update_music_stem_weights: (handle: number, weights: { [string]: number }, crossfade_ms: number?) -> (boolean?, HostError?),

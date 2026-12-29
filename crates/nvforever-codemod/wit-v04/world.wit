@@ -504,6 +504,8 @@ interface radio-audio {
 
     register-radio-station: func(spec: radio-station-spec) -> result<u64, error>;
     unregister-radio-station: func(handle: u64) -> result<bool, error>;
+    /// Consume a pending local Pip-Boy selection of this owned station.
+    take-tune: func(handle: u64) -> result<bool, error>;
     queue-radio-dj-line: func(
         station: u64,
         asset: string,
@@ -1540,6 +1542,27 @@ interface rig-joints {
     use nvforever:api/types@0.1.0.{vec3, quat, error};
     use nvforever:api/anim-ik@0.3.0.{owned-handle};
 
+    /// A rigid scene from a mounted meshes/ path or the caller's assets/ folder.
+    record nif-rig-spec {
+        asset-path: string,
+        root-node: option<string>,
+        joints: option<list<string>>,
+        pos: vec3,
+        rot: quat,
+        scale: f32,
+    }
+    spawn-nif-rig: func(spec: nif-rig-spec) -> result<owned-handle, error>;
+
+    /// Replace bind-local openings on rigid geometry under this joint. Empty restores.
+    record rig-cutout {
+        center: vec3,
+        half-extents: vec3,
+    }
+    set-rig-cutouts: func(rig: owned-handle, joint: string, volumes: list<rig-cutout>) -> result<_, error>;
+    /// Replace the independent photo mode list. Empty shows the whole rig.
+    /// Until first set, photo mode uses the normal list.
+    set-rig-photo-cutouts: func(rig: owned-handle, joint: string, volumes: list<rig-cutout>) -> result<_, error>;
+
     /// Where the rig is drawn between the mod's writes (its place, joints and IK targets).
     enum rig-drawing {
         /// Between the writes, and on along the last movement for at most two steps while
@@ -1673,6 +1696,19 @@ interface limp-bodies {
     set-limp-feel: func(actor: u32, feel: option<limp-feel>) -> result<_, error>;
 }
 
+// Local control under world.walk. Replica drawing also requires net.sync.
+interface moving-spaces {
+    use nvforever:api/types@0.1.0.{error, vec3};
+    record solid { center: vec3, half: vec3, gate: u8 }
+    record walker { feet: vec3, yaw: f32, grounded: bool, crouched: bool, closed: u8 }
+    record walker-pose { feet: vec3, yaw: f32, crouched: bool, grounded: bool }
+    draw-walker: func(rig: u64, peer: u8, ticket: u32, pose: option<walker-pose>) -> result<_, error>;
+    enter-space: func(rig: u64, boxes: list<solid>, feet: vec3, yaw: f32) -> result<_, error>;
+    drive-space: func(rig: u64, velocity: vec3, omega: vec3, closed: u8) -> result<_, error>;
+    space-state: func(rig: u64) -> result<option<walker>, error>;
+    leave-space: func(rig: u64, outside: option<vec3>, airborne: bool) -> result<_, error>;
+}
+
 // Gated by `world.collide` (api = "0.4"). A rig the mod owns as an obstacle for this
 // machine's own player and nothing else, on the host and on a guest. `rig-collision` is in
 // the 0.2 package, which stays as it is, and is the world host's.
@@ -1684,6 +1720,15 @@ interface local-rig-colliders {
     /// first. They follow the rig and go with it. A player well inside one is not held.
     set-local-rig-colliders: func(rig: u64, shapes: list<shape>) -> result<_, error>;
     clear-local-rig-colliders: func(rig: u64) -> result<_, error>;
+}
+
+// Gated by `input.bind` (api = "0.4"). Gameplay ticks only.
+interface light-input {
+    use nvforever:api/types@0.1.0.{error};
+
+    record light-toggle { fired: bool, label: option<string>, hold: option<bool> }
+    /// Take this frame's personal light decision once. A tap and driver lights stay native.
+    take-light-toggle: func() -> result<light-toggle, error>;
 }
 
 // Gated by `ui.overlay` (api = "0.4"). No 0.4 interface covered the HUD, and `hud-overlay`
@@ -1824,6 +1869,7 @@ world code-mod-host-v04 {
     import balance-game;
     import coop-players;
     import item-looks;
+    import light-input;
     import crosshair;
     import water;
     import container-rules;
@@ -1831,6 +1877,7 @@ world code-mod-host-v04 {
     import local-rig-colliders;
     import vehicle-impacts;
     import vehicle-shot-boxes;
+    import moving-spaces;
 }
 
 world code-mod-v04 {
@@ -1863,6 +1910,7 @@ world code-mod-v04 {
     import balance-game;
     import coop-players;
     import item-looks;
+    import light-input;
     import crosshair;
     import water;
     import container-rules;
@@ -1870,6 +1918,7 @@ world code-mod-v04 {
     import local-rig-colliders;
     import vehicle-impacts;
     import vehicle-shot-boxes;
+    import moving-spaces;
     use motion-types.{actor-frame-in, motion-out, actor-post, pose-out};
     use events-v04.{event-v04};
     // Motion tier (docs/design/code-mods-0.4-animation.md §4-5). Only called on

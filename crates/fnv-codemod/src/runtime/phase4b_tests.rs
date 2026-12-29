@@ -57,6 +57,64 @@ permissions = ["anim.pose"]
 }
 
 #[test]
+fn luau_take_tune_checks_permission_and_station_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = super::gameplay_tests::WorldFixture::new();
+    let mut game = world.game();
+    let mut host = super::tests::host();
+    let recorder = std::sync::Arc::new(RecordingPhase4bHost::default());
+    host.set_phase4b_host(recorder.clone()).unwrap();
+    let mut load = |id: &str, permissions: &str, body: &str| {
+        let root = dir.path().join(id);
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("codemod.toml"), format!(r#"
+id = "{id}"
+name = "{id}"
+version = "1.0.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Radio selection"
+function-prefix = "{id}_"
+permissions = [{permissions}]
+script-permissions = [{permissions}]
+"#)).unwrap();
+        std::fs::write(root.join("main.luau"), format!("function on_init()\n{body}\nend\n")).unwrap();
+        let package = Package::open(&root).unwrap();
+        host.load_package_in_game(&package, dir.path(), None, &mut game).unwrap();
+    };
+    let radio = r#""audio.radio""#;
+    load("tuner", radio, r#"
+        local r = nvf.radio_audio
+        local function station(key)
+            return assert(r.register_radio_station({
+                key = key, name = key,
+                tracks = {{id = "one", asset = "audio/one.wav", title = "One"}}
+            }))
+        end
+        local h = station("first")
+        local pick, err = r.take_tune(h)
+        assert(pick == false and err == nil)
+        assert(r.unregister_radio_station(h))
+        pick, err = r.take_tune(h)
+        assert(pick == nil and err.code == "not-found")
+        station("second")
+    "#);
+    let handle = recorder.commands().into_iter().find_map(|cmd| match cmd {
+        Phase4bCommand::RegisterRadioStation { token, spec, .. } if spec.key == "second" => Some(token.get()),
+        _ => None,
+    }).unwrap();
+    for (id, permissions, code) in [("foreign", radio, "not-found"), ("denied", "", "denied")] {
+        load(id, permissions, &format!(r#"
+            local pick, err = nvf.radio_audio.take_tune({handle})
+            assert(pick == nil and err.code == "{code}")
+        "#));
+    }
+}
+
+#[test]
 fn validate_radio_station_and_stems_bounds() {
     let valid_station = RadioStationSpec {
         key: "mojave_indie".into(),

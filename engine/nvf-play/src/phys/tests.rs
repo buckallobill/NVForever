@@ -489,6 +489,27 @@ fn two_runs_are_identical() {
 }
 
 #[test]
+fn a_pending_neighbour_is_not_collision_ready() {
+    use fnv_game::phys_ask::PhysAsk;
+    let (d, sim) = (play_data(), sim());
+    let ctx = LoadCtx { d: &d, sim: &sim, data: None };
+    let mut p = state(true);
+    let at = [-8., 100.];
+    p.stream(&ctx, centre(-1, 0), CELLS_PER_FRAME);
+    {
+        let cell = std::cell::RefCell::new(&mut p);
+        let answer = crate::jip_physics::PhysAnswer(&cell);
+        assert!(answer.collision_ready(at, 7.));
+        assert!(!answer.collision_ready(at, 8.));
+        let _busy = cell.borrow_mut();
+        assert!(!answer.collision_ready(at, 0.));
+    }
+    p.stream(&ctx, centre(0, 0), CELLS_PER_FRAME);
+    let cell = std::cell::RefCell::new(&mut p);
+    assert!(crate::jip_physics::PhysAnswer(&cell).collision_ready(at, 8.));
+}
+
+#[test]
 fn the_cell_underfoot_never_waits_for_the_loader() {
     let (d, sim) = (play_data(), sim());
     let ctx = LoadCtx { d: &d, sim: &sim, data: None };
@@ -512,6 +533,39 @@ fn the_cell_underfoot_never_waits_for_the_loader() {
     }
     assert_eq!(p.cells.len(), 12);
     assert_eq!(p.world.stats().refs, bodies + 10 * 6, "ten more cells of six references");
+}
+
+#[test]
+fn collision_hint_is_local_coalesced_and_consumed_even_with_a_stalled_loader() {
+    use fnv_game::phys_ask::PhysAsk;
+    let (d, sim) = (play_data(), sim());
+    let ctx = LoadCtx { d: &d, sim: &sim, data: None };
+    let mut p = state(true);
+    let feet = centre(0, 0);
+    assert!(!p.request_collision_ahead([4200., 0.]));
+    p.stream(&ctx, feet, CELLS_PER_FRAME);
+    p.place_player(feet, 200., 1000.).expect("ground");
+    {
+        let cell = std::cell::RefCell::new(&mut p);
+        let answer = crate::jip_physics::PhysAnswer(&cell);
+        assert!(answer.request_collision_ahead([-4200., 0.]));
+        assert!(answer.request_collision_ahead([2. * CELL_SIZE, 0.]));
+        assert!(!answer.request_collision_ahead([f32::NAN, 0.]));
+        assert!(!answer.request_collision_ahead([2. * CELL_SIZE, 16.]));
+    }
+    p.stream(&ctx, feet, CELLS_PER_FRAME);
+    assert!(p.collision_ahead.is_none());
+    assert!(p.loader.pending().any(|c| c == PhysCell::Exterior(3, 0)));
+    assert!(!p.loader.pending().any(|c| c == PhysCell::Exterior(-2, 0)));
+    assert!(!p.ready_at(centre(3, 0)));
+    assert_eq!(p.stats.loaded_inline, 0);
+    // Without renewal, ordinary hysteresis keeps ring two but drops ring three.
+    p.stream(&ctx, feet, CELLS_PER_FRAME);
+    assert!(!p.loader.pending().any(|c| c == PhysCell::Exterior(3, 0)));
+    assert!(p.request_collision_ahead([4200., 0.]));
+    p.reset(Space::Interior(7));
+    assert!(p.collision_ahead.is_none());
+    assert!(!p.request_collision_ahead([4200., 0.]));
 }
 
 #[test]

@@ -157,6 +157,15 @@ impl Phase2aBridge {
         max_bytes: usize,
     ) -> Result<Vec<u8>, String> {
         validate_asset_path(relative_path, allowed_extensions, false, "asset")?;
+        let anchor = self.package_anchor(mod_id)?;
+        let (file, meta) = anchor
+            .open_relative_file(Path::new(relative_path))
+            .map_err(|e| format!("could not open {relative_path:?} in {mod_id}: {e}"))?;
+        read_bounded_handle(file, meta, max_bytes)
+            .map_err(|e| format!("could not read {relative_path:?} in {mod_id}: {e}"))
+    }
+
+    fn package_anchor(&self, mod_id: &str) -> Result<AnchoredDir, String> {
         let root = self
             .package_roots
             .read()
@@ -164,13 +173,24 @@ impl Phase2aBridge {
             .get(mod_id)
             .cloned()
             .ok_or_else(|| format!("code mod {mod_id:?} has no registered package root"))?;
-        let anchor = AnchoredDir::open(&root)
-            .map_err(|e| format!("could not anchor mod folder for {mod_id}: {e}"))?;
-        let (file, meta) = anchor
-            .open_relative_file(Path::new(relative_path))
-            .map_err(|e| format!("could not open {relative_path:?} in {mod_id}: {e}"))?;
-        read_bounded_handle(file, meta, max_bytes)
-            .map_err(|e| format!("could not read {relative_path:?} in {mod_id}: {e}"))
+        AnchoredDir::open(&root)
+            .map_err(|e| format!("could not anchor mod folder for {mod_id}: {e}"))
+    }
+
+    /// Missing package textures can fall back to the mounted game's copy.
+    /// A rejected open or an oversized file is an error, even on that path.
+    pub fn read_optional_mod_dds(
+        &self, mod_id: &str, path: &str, limit: usize,
+    ) -> Result<Option<Vec<u8>>, String> {
+        validate_asset_path(path, &[".dds"], false, "texture")?;
+        let anchor = self.package_anchor(mod_id)?;
+        let (file, meta) = match anchor.open_relative_file(Path::new(path)) {
+            Ok(opened) => opened,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("could not open texture {path:?}: {e}")),
+        };
+        read_bounded_handle(file, meta, limit).map(Some)
+            .map_err(|e| format!("could not read texture {path:?}: {e}"))
     }
 
     /// Update the live effective weather snapshot published by `nvforever::codemod_weather`.

@@ -60,7 +60,7 @@ fn placed(mut bone: Entity, transforms: &Query<&mut Transform>, parents: &Query<
 
 fn bend(
     bridge: Option<Res<Phase3eBridge>>,
-    p2c: Option<Res<Phase2cBridge>>,
+    (p2c, seats): (Option<Res<Phase2cBridge>>, Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>),
     mut runtime: ResMut<AnimIkRuntime>,
     (rigs, live): (LivingActorRigQuery, Query<&LiveSkeleton, Without<Corpse>>),
     parents: Query<&ChildOf>,
@@ -98,7 +98,8 @@ fn bend(
             runtime.tell_unapplied(&layer, actor, NO_PLACE);
             continue;
         };
-        for (&bone, by) in chain.iter().zip(chain_turns(&layer.spec, &world, &locals)) {
+        let ride = runtime.rider_frame(seats.as_deref(), actor, &layer.owner, |e| transforms.get(e).ok().copied());
+        for (&bone, by) in chain.iter().zip(chain_turns(&layer.spec, &world, &locals, ride)) {
             turn(&mut transforms, bone, by, weight);
         }
     }

@@ -383,6 +383,21 @@ fn the_key_plays_the_unlock_sound() {
 }
 
 #[test]
+fn moving_room_blocks_world_use_and_does_not_replay_it_on_exit() {
+    let mut app = scene(&[(CHEST_REF, 100.)]);
+    visual(&mut app, STIM_REF, [60., 0., 100.]);
+    app.insert_resource(crate::codemod_p2d::Phase2dBridge::pending_walk_for_test());
+    app.update();
+    press_e(&mut app);
+    assert!(drain::<RefChanged>(&mut app).is_empty());
+    app.world_mut().remove_resource::<crate::codemod_p2d::Phase2dBridge>();
+    app.update();
+    assert!(app.world().resource::<SimState>().present(STIM_REF));
+    press_e(&mut app);
+    assert!(!app.world().resource::<SimState>().present(STIM_REF));
+}
+
+#[test]
 fn take_an_item_by_its_bounds_then_open_the_chest_behind_it() {
     let mut app = scene(&[(CHEST_REF, 100.0)]);
     let stim = visual(&mut app, STIM_REF, [60.0, 0.0, 100.0]);
@@ -498,6 +513,33 @@ fn no_target_no_activation() {
     assert_eq!(target(&app), None);
     assert!(drain::<RefChanged>(&mut app).is_empty());
     assert!(app.world().resource::<SimState>().world.peek(FormId::PLAYER_REF).is_none(), "nothing materialised");
+}
+
+#[test]
+fn a_transient_runtime_misc_is_picked_by_bounds_and_taken_only_once() {
+    let mut app = scene(&[]);
+    let id = fnv_codemod::phase2c::CODEMOD_RUNTIME_FORM_BASE;
+    let position = [60.0, 0.0, 100.0];
+    let reference = {
+        let mut sim = app.world_mut().resource_mut::<SimState>();
+        sim.forms.upsert_runtime_base(base(id, Some("Pump"), item(ItemKind::Misc)));
+        let r = sim.world.place(FormId(id), Some(FormId(CELL_EXT)), position, [0.0; 3], 1).unwrap();
+        sim.world.mark_transient_reference(r).unwrap();
+        r.0
+    };
+    visual(&mut app, reference, position);
+    app.update();
+    assert_eq!(target(&app), Some((reference, Source::Bounds)));
+    assert_eq!(app.world().resource::<Target>().0.as_ref().unwrap().action, Action::Take { count: 1 });
+    press_e(&mut app);
+    assert_eq!(app.world().resource::<HudMessage>().text(), "Pump added");
+    press_e(&mut app);
+    let changes = drain::<RefChanged>(&mut app);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].transfer, Some((FormId(id), 1)));
+    let sim = app.world().resource::<SimState>();
+    assert!(!sim.present(reference));
+    assert_eq!(sim.world.peek(FormId::PLAYER_REF).unwrap().inventory.as_ref().unwrap().count(FormId(id)), 1);
 }
 
 #[test]

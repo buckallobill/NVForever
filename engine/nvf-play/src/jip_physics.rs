@@ -34,11 +34,20 @@ const GROUND_REACH: f32 = 24.0;
 pub(crate) struct PhysAnswer<'a, 'b>(pub(crate) &'a std::cell::RefCell<&'b mut PhysState>);
 
 impl fnv_game::phys_ask::PhysAsk for PhysAnswer<'_, '_> {
+    fn request_collision_ahead(&self, offset: [f32; 2]) -> bool {
+        self.0.try_borrow_mut().is_ok_and(|mut p| p.request_collision_ahead(offset))
+    }
+
     fn view(&self, r: FormId) -> Option<PhysView> {
         // Taken while a ray cast holds it: unanswered then, told from the next frame.
         let mut p = self.0.try_borrow_mut().ok()?;
         p.world.update_queries_no_hitvol();
         view_of(&mut p, r)
+    }
+
+    fn collision_ready(&self, [x, y]: [f32; 2], margin: f32) -> bool {
+        (0.0..=fnv_world::CELL_SIZE).contains(&margin) && x.is_finite() && y.is_finite()
+            && self.0.try_borrow().is_ok_and(|p| p.ready_near([x, y, 0.0], margin))
     }
 
     fn velocity(&self, r: FormId) -> Option<[f32; 3]> {

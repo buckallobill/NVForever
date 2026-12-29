@@ -2605,8 +2605,17 @@ fn install_content(lua: &Lua) -> Result<()> {
                 ranks: opt_u8(&t, "ranks")?.unwrap_or(1),
                 playable: opt_bool(&t, "playable")?.unwrap_or(true),
             };
+            let icon = opt_str(&t, "icon")?;
             match content::define_perk(&spec) {
-                Ok(res) => wrap_runtime_form(lua, res),
+                Ok(res) => {
+                    if let Some(icon) = icon {
+                        if let Err(e) = item_looks::set_item_icon(res.form_id, Some(&icon)) {
+                            let _ = mod_scope::release_handle(res.handle);
+                            return multi_err(lua, e);
+                        }
+                    }
+                    wrap_runtime_form(lua, res)
+                }
                 Err(e) => multi_err(lua, e),
             }
         })?,
@@ -3972,6 +3981,12 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                 Err(e) => multi_err(lua, e),
             }
         })?)?;
+        lib.set("set_hit_dismember", lua.create_function(|lua, enabled: bool| {
+            match nvforever_codemod::v04::vehicle_impacts::set_hit_dismember(enabled) {
+                Ok(()) => Ok(MultiValue::from_iter([Value::Boolean(true)])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
         lib.set("set_shot_boxes", lua.create_function(|lua, (key, boxes): (String, Option<Vec<Table>>)| {
             use nvforever_codemod::v04::vehicle_shot_boxes::{set_shot_boxes, ShotBox};
             let boxes = boxes.unwrap_or_default().iter().map(|t| Ok(ShotBox {
@@ -3979,12 +3994,6 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                 half_extents: parse_vec3_value(&t.get::<Value>("half_extents")?, "half_extents")?,
             })).collect::<Result<Vec<_>>>()?;
             match set_shot_boxes(&key, &boxes) {
-                Ok(()) => Ok(MultiValue::from_iter([Value::Boolean(true)])),
-                Err(e) => multi_err(lua, e),
-            }
-        })?)?;
-        lib.set("set_hit_dismember", lua.create_function(|lua, enabled: bool| {
-            match nvforever_codemod::v04::vehicle_impacts::set_hit_dismember(enabled) {
                 Ok(()) => Ok(MultiValue::from_iter([Value::Boolean(true)])),
                 Err(e) => multi_err(lua, e),
             }
