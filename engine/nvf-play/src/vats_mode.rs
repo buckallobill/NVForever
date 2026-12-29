@@ -3831,6 +3831,8 @@ struct Preview {
     built_at: f64,
     /// The classic style: the actor's health now and at most.
     health: Option<(f32, f32)>,
+    /// The real-time style: the point over the target's head its label stands on.
+    above: Option<[f32; 3]>,
 }
 
 /// The preview's actor, when the crosshair is not on one, is the nearest valid actor
@@ -3994,7 +3996,14 @@ fn preview(
         Some((target, _)) => (Some(target), None),
         None => {
             let filter = shot_filter(phys);
-            match preview_target(phys, script.as_deref(), from, dir, reach, &filter) {
+            let found = if v.real_time_active() {
+                let held = v.preview.target.and_then(ClassicTarget::actor);
+                let sight = if control.aiming { v.weapon.as_ref().map_or(0.0, |w| w.sight_fov) } else { 0.0 };
+                realtime::target(phys, script.as_deref_mut(), from, dir, reach, &filter, held, sight)
+            } else {
+                preview_target(phys, script.as_deref(), from, dir, reach, &filter)
+            };
+            match found {
                 Some((actor, part)) => (Some(ClassicTarget::Actor(actor)), part),
                 None => (None, None),
             }
@@ -5471,6 +5480,7 @@ fn draw_previews(
     mut face_: Local<crate::interface::Kept<Face>>,
     mut text: Local<String>,
     mut placed: Local<Vec<[f32; 4]>>,
+    mut tint: Local<Option<[u8; 3]>>,
     mut labels: Query<(Entity, &mut PreviewLabel, &mut Node, &mut Visibility)>,
     mut bars: Query<(&PreviewBar, &mut Node, &mut Visibility), (Without<PreviewLabel>, Without<ClassicHeader>)>,
     mut header: Query<(Entity, &mut ClassicHeader, &mut Node, &mut Visibility), (Without<PreviewLabel>, Without<PreviewBar>)>,
@@ -5480,7 +5490,11 @@ fn draw_previews(
     // (`crate::tiles::vats_menu`, vats-classic.md §11); the header stays this drawing's.
     let from_file = tiles.is_some_and(|t| t.drawn);
     // New letters (`crate::vector_font::screen_face`): every label drawn again.
-    let stale = face_.stale();
+    let mut stale = face_.stale();
+    // Real time's label is in the HUD's colour, over the target's head.
+    let hud = vats.real_time_active().then(crate::interface::hud_rgb);
+    stale |= std::mem::replace(&mut *tint, hud) != hud;
+    let above = hud.and(vats.preview.above);
     // Each bar's place and share this frame: left, top, width, share.
     let mut bar_at: [Option<[f32; 4]>; MAX_PREVIEW] = [None; MAX_PREVIEW];
     // The HUD's lengths at the UI scale (`crate::interface::hud_units`, #1631): the
@@ -5502,7 +5516,7 @@ fn draw_previews(
     for e in order.into_iter().flatten() {
         let Ok((e, mut label, mut node, mut vis)) = labels.get_mut(e) else { continue };
         let next = shown.next();
-        let at = next.zip(camera).and_then(|((_, p), (cam, t))| cam.world_to_viewport(t, space::to_bevy(p)).ok());
+        let at = next.zip(camera).and_then(|((_, p), (cam, t))| cam.world_to_viewport(t, space::to_bevy(above.unwrap_or(p))).ok());
         let want = if at.is_some() { Visibility::Inherited } else { Visibility::Hidden };
         if *vis != want {
             *vis = want;
@@ -5515,7 +5529,11 @@ fn draw_previews(
         }
         if label.shown != *text || stale {
             let f = face_.get_or_make(|| crate::interface::screen_face(LABEL_FONT, plain_font(36.0, 15.0), data.as_deref(), &mut images, bc_supported(formats.as_deref())));
-            let colour = if p.under { PREVIEW_UNDER_COLOUR } else { LABEL_COLOUR };
+            let colour = match hud {
+                Some([r, g, b]) => Color::srgb_u8(r, g, b),
+                None if p.under => PREVIEW_UNDER_COLOUR,
+                None => LABEL_COLOUR,
+            };
             let line = f.font.lines(&text, None).into_iter().next();
             label.width = line.as_ref().map_or(0.0, |l| l.width);
             commands.entity(e).despawn_related::<Children>().with_children(|c| {
@@ -5526,7 +5544,11 @@ fn draw_previews(
             label.shown.clone_from(&text);
         }
         let w = label.width * px;
-        let (x, mut y) = (at.x - w / 2.0, at.y - tall / 2.0);
+        let (mut x, mut y) = (at.x - w / 2.0, at.y - tall / 2.0);
+        if above.is_some() {
+            // On the point, and on the screen when the head is not.
+            (x, y) = (x.min(width - w).max(0.0), (at.y - tall).min(height - tall).max(0.0));
+        }
         while placed.iter().any(|r| x < r[0] + r[2] && r[0] < x + w && y < r[1] + r[3] && r[1] < y + tall) {
             y += tall;
         }

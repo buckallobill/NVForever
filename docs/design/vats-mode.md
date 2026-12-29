@@ -1437,10 +1437,15 @@ marking targets [design: the fork owner 2026-12-10]. `nvf_play::vats_mode::realt
   meanwhile: the world runs at its own speed and the player moves and aims as always.
   Thrown weapons are refused ("Real-time V.A.T.S. needs a gun or a melee weapon."), and
   so is entering with less than one round's AP ("Not enough action points.").
-- The actor under the crosshair, else the nearest within `PREVIEW_CONE` (§17.5's preview),
-  has one part lit: the one under the crosshair, else the one nearest the crosshair's line.
+- The actor under the crosshair, else the best one in sight within `realtime::CONE` (25°),
+  has one part lit: the one under the crosshair, else the one in sight nearest the crosshair's
+  line. An enemy goes before a bystander, and the actor lit already is kept out to `HOLD_CONE`
+  (35°) until another is clearly nearer. A companion is lit only under the crosshair. Down the
+  sights no one outside the view is lit [design: the fork owner 2026-12-29, "it should have
+  some more forgiveness"].
   It is lit with the classic style's highlight (nvforever `vats_highlight`) and its name and
-  chance (§17) are drawn on it as the one label. Other co-op players are never lit.
+  chance (§17) are drawn over the target's head, in the HUD's colour, as the one label
+  [design: the fork owner 2026-12-29]. Other co-op players are never lit.
 - Guns: with a part lit and the trigger held, rounds follow the weapon's normal firing
   cycle [design: 2026-12-11, "hold to fire"]. If the trigger is released during an accepted
   wind-up, the shot keeps the point and roll from the start of the wind-up. The cycle
