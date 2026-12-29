@@ -210,6 +210,7 @@ impl ScriptHost {
         }
         if is_v04() {
             api_v04::install(&lua).map_err(|e| e.to_string())?;
+            api_v02::effects::install(&lua).map_err(|e| e.to_string())?;
             api_v031::install_spatial_v04(&lua).map_err(|e| e.to_string())?;
             api_v02::surface::install(&lua).map_err(|e| e.to_string())?;
         }
@@ -595,6 +596,10 @@ impl Guest for GuestHost {
         _posts: Vec<nvforever_codemod::v04::ActorPost>,
     ) -> Vec<nvforever_codemod::v04::PoseOut> {
         Vec::new()
+    }
+
+    fn on_effect_events(batch: Vec<nvforever_codemod::v04::events_v04::EffectEvent>) {
+        log_error(with_host(|host| api_v02::effects::dispatch(&host.lua, batch).map_err(|e| format!("on-effect-events: {e}"))));
     }
 
     fn on_event_v04(e: nvforever_codemod::v04::EventV04) {

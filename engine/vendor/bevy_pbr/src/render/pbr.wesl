@@ -29,7 +29,7 @@ import package::meshlet::visibility_buffer_resolve::resolve_vertex_output;
 import bevy_core_pipeline::oit::draw::oit_draw;
 
 @if(FORWARD_DECAL)
-import package::decal::forward::get_forward_decal_info;
+import package::decal::forward::{apply_liquid, get_forward_decal_info};
 // NVForever surface buffer, the general writer's encoding (#8634).
 @if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE)
 import nvf_assets::surface_buffer::{nvf_surface_0, nvf_surface_1, MARK_NONE, KIND_SOLID};
@@ -64,6 +64,8 @@ fn fragment(
 
     // generate a PbrInput struct from the StandardMaterial bindings
     var pbr_input = pbr_input_from_standard_material(in, is_front);
+@if(FORWARD_DECAL)
+    apply_liquid(&pbr_input, forward_decal_info);
 
     // alpha discard
     pbr_input.material.base_color = alpha_discard(

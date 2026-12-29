@@ -651,8 +651,28 @@ interface world-destruct {
 
 // Gated by `events` (api = "0.4"). Gameplay tier.
 interface events-v04 {
-    use nvforever:api/types@0.1.0.{form-id, vec3};
+    use nvforever:api/types@0.1.0.{form-id, vec3, error};
     use camera-cinematic.{cutscene-state};
+
+    // Local gameplay observations (game.read). Kept out of the existing event variant
+    // so components with the old on-event-v04 export continue to link.
+    record effect-profile-info { child: bool, kind: string, fluid: option<string> }
+    enum observation { impact, fragment-contact, fragment-motion }
+    record impact-info {
+        target: form-id, attacker: option<form-id>, weapon: option<form-id>,
+        damage-kind: string, weapon-kind: option<s32>, base-damage: f32, damage: f32, is-critical: bool,
+        is-headshot: bool, unarmed: bool, body-part: s32, material: string,
+        victim-kind: option<string>, hit-pos: option<vec3>, direction: option<vec3>,
+        source-pos: option<vec3>, victim-pos: option<vec3>, blast-center: option<vec3>,
+        severed: bool, exploded: bool, bone: option<string>,
+    }
+    record fragment-info {
+        actor: form-id, id: u32, point: vec3, normal: option<vec3>, velocity: vec3,
+        body-part: option<s32>, landed: bool,
+    }
+    variant effect-event { impact(impact-info), contact(fragment-info), motion(fragment-info) }
+    effect-profile: func(actor: form-id) -> result<option<effect-profile-info>, error>;
+    observe-effects: func(kind: observation, enabled: bool) -> result<_, error>;
 
     record radio-track-event {
         station: u64,
@@ -999,6 +1019,16 @@ interface world-builder-v04 {
 interface vfx-render-v04 {
     use nvforever:api/types@0.1.0.{vec3, error};
     use nvforever:api/weather-sky@0.2.0.{rgb};
+
+    use nvforever:api/vfx-render@0.2.0.{decal-spec};
+    use nvforever:api/modifier-types@0.2.0.{owned-handle};
+
+    record decal-options {
+        actor: option<u32>, bone: option<string>, age: f32, grow-secs: f32,
+        thickness: f32, gloss: option<f32>, normal-map: option<string>, orm: option<string>,
+    }
+    spawn-surface-decal: func(spec: decal-spec, options: decal-options) -> result<owned-handle, error>;
+    set-default-impacts-hidden: func(kind: string, hidden: bool) -> result<_, error>;
 
     record batch-instance {
         position: vec3,
@@ -1920,11 +1950,12 @@ world code-mod-v04 {
     import vehicle-shot-boxes;
     import moving-spaces;
     use motion-types.{actor-frame-in, motion-out, actor-post, pose-out};
-    use events-v04.{event-v04};
+    use events-v04.{event-v04, effect-event};
     // Motion tier (docs/design/code-mods-0.4-animation.md §4-5). Only called on
     // the motion instance, with every actor the mod holds a pose claim on.
     export on-motion-prepare: func(dt: f32, frames: list<actor-frame-in>) -> list<motion-out>;
     export on-pose-finalize: func(dt: f32, posts: list<actor-post>) -> list<pose-out>;
     // Gameplay tier 0.4 extension events.
     export on-event-v04: func(e: event-v04);
+    export on-effect-events: func(batch: list<effect-event>);
 }

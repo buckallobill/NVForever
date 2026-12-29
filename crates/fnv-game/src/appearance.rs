@@ -93,6 +93,91 @@ pub enum PlayerWalkSet {
 /// The longest walk along a race's age links (a guard against a looping chain).
 const MAX_STEPS: i32 = 16;
 
+/// Local cosmetic classification. A missing profile is never an adult classification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EffectProfile {
+    pub child: bool,
+    pub kind: &'static str,
+}
+
+fn creature_effect_kind(code: i64) -> Option<&'static str> {
+    // CREA types, docs/spec-notes/actors.md.
+    Some(match code {
+        4 => "mutant",
+        5 => "ghoul",
+        6 => "robot",
+        0..=3 | 7 => "creature",
+        _ => return None,
+    })
+}
+
+impl Game<'_> {
+    /// Resolve exactly the same pick both inside a game turn and between turns.
+    pub fn runtime_effect_profile(
+        &self,
+        actor: FormId,
+        base: FormId,
+        seed: FormId,
+        at: fnv_sim::zones::LevelAt,
+    ) -> Option<EffectProfile> {
+        let (_, own) = self.runtime_template_source(base, seed, at, |_| false)?;
+        let (_, traits) = self.runtime_template_source(base, seed, at, |d| d.template_traits)?;
+        let creature = match &own.sig {
+            b"CREA" => true,
+            b"NPC_" => false,
+            _ => return None,
+        };
+        let race = if actor == FormId::PLAYER_REF {
+            self.actor_race(actor)
+        } else {
+            self.itr_race(actor)
+                .or_else(|| self.extra.get(&actor).and_then(|e| e.race))
+                .or_else(|| match self.face_from_base.get(&base) {
+                    Some(src) => self.data.actors.get(src)?.race,
+                    None => traits.race,
+                })
+        };
+        let child = match race {
+            Some(race)
+                if self.data.sig(race) == Some(*b"RACE")
+                    && !self.data.missing_race_flags.contains(&race) =>
+            {
+                self.data.child_races.contains(&race)
+            }
+            None if creature => false, // CREA normally has no race. Child is a race flag.
+            _ => return None,
+        };
+        let kind = if creature {
+            creature_effect_kind(traits.creature_type?)?
+        } else {
+            let name = self.data.edid_of.get(&race?)?;
+            if name.to_ascii_lowercase().contains("ghoul") {
+                "ghoul"
+            } else {
+                "human"
+            }
+        };
+        Some(EffectProfile { child, kind })
+    }
+
+    pub fn effect_profile(&self, actor: FormId) -> Option<EffectProfile> {
+        if !self.effects_loaded(actor) {
+            return None;
+        }
+        let base = crate::functions::base_of(self, actor)?;
+        self.runtime_effect_profile(actor, base, self.pick_seed(actor), self.leveled_at(actor))
+    }
+}
+
+#[test]
+fn cosmetic_creature_kinds_reject_unknown_type_codes() {
+    assert_eq!(creature_effect_kind(4), Some("mutant"));
+    assert_eq!(creature_effect_kind(5), Some("ghoul"));
+    assert_eq!(creature_effect_kind(6), Some("robot"));
+    assert_eq!(creature_effect_kind(7), Some("creature"));
+    assert_eq!(creature_effect_kind(8), None);
+}
+
 impl Game<'_> {
     /// The actor's race now: a script's change, the character creator's choice for the
     /// player, else the record's (template flag "Traits").

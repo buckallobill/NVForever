@@ -1280,6 +1280,8 @@ pub struct GameData {
     pub enchantment_types: HashMap<FormId, u32>,
     /// Races with the Child flag (RACE DATA).
     pub child_races: HashSet<FormId>,
+    /// A race with no readable flags cannot establish that an actor is an adult.
+    pub(crate) missing_race_flags: HashSet<FormId>,
     /// RACE ONAM and YNAM: the older and the younger race of a race (AgeRace)
     /// [documented: xEdit wbDefinitionsFNV.pas RACE "Older", "Younger"].
     pub race_older: HashMap<FormId, FormId>,
@@ -1806,7 +1808,7 @@ struct Read {
     object_effect: Option<FormId>,
     repair_list: Option<FormId>,
     enchantment_type: Option<u32>,
-    child_race: bool,
+    child_race: Option<bool>,
     race_older: Option<FormId>,
     race_younger: Option<FormId>,
     faction: Option<Vec<(FormId, i64)>>,
@@ -2357,6 +2359,7 @@ impl GameData {
             armor_enchantments: HashMap::new(),
             enchantment_types: HashMap::new(),
             child_races: HashSet::new(),
+            missing_race_flags: HashSet::new(),
             race_older: HashMap::new(),
             race_younger: HashMap::new(),
             race_hair_eye,
@@ -2479,6 +2482,9 @@ impl GameData {
             });
             for (id, sig, r) in reads {
                 d.sigs.insert(id, sig);
+                if &sig == b"RACE" && r.as_ref().and_then(|row| row.child_race).is_none() {
+                    d.missing_race_flags.insert(id);
+                }
                 let Some(r) = r else { continue };
                 if let Some(e) = r.edid {
                     d.edids.entry(e.to_ascii_lowercase()).or_insert(id);
@@ -2621,7 +2627,7 @@ impl GameData {
                 if let Some(v) = r.enchantment_type {
                     d.enchantment_types.insert(id, v);
                 }
-                if r.child_race {
+                if r.child_race == Some(true) {
                     d.child_races.insert(id);
                 }
                 if let Some(v) = r.race_older {
@@ -4551,8 +4557,15 @@ fn read_one(lo: &LoadOrder, schema: &Schema, types: &ParamTypes, g: u32, pi: usi
             out.child_race = decoded
                 .iter()
                 .find(|(s, _)| *s == b"DATA")
-                .is_some_and(|(_, v)| has_flag(v.as_ref().and_then(|v| v.get("flags")), "Child"));
-            let link = |sub: &[u8; 4]| decoded.iter().find(|(s, _)| *s == sub).and_then(|(_, v)| fid(v)).filter(|f| f.0 != 0);
+                .and_then(|(_, v)| v.as_ref()?.get("flags")?.get("set")?.as_array())
+                .map(|names| names.iter().any(|n| n.as_str() == Some("Child")));
+            let link = |sub: &[u8; 4]| {
+                decoded
+                    .iter()
+                    .find(|(s, _)| *s == sub)
+                    .and_then(|(_, v)| fid(v))
+                    .filter(|f| f.0 != 0)
+            };
             out.race_older = link(b"ONAM");
             out.race_younger = link(b"YNAM");
         }

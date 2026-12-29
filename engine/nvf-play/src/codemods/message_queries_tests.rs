@@ -72,6 +72,7 @@ function-prefix = "Asker_"
         pinned: BTreeMap::new(),
         load_order: Vec::new(),
         dependents: BTreeMap::new(),
+        phase2a: None,
         phase2c: None,
         phase2c1: None,
         phase3g: None,

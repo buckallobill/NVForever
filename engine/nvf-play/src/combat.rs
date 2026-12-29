@@ -4311,11 +4311,88 @@ fn impact_for(s: &Sfx, script: Option<&ScriptState>, sim: &SimState, weapon: For
     (set.and_then(|set| s.forms.impact_id(set, material)), material)
 }
 
+/// Built-in visual categories for this loaded subject. Resolve the played world's
+/// pick here, since the script world is detached between turns.
+pub fn hidden_impacts(
+    script: Option<&ScriptState>,
+    sim: &SimState,
+    actor: u32,
+    material: &str,
+) -> u8 {
+    let Some(rt) = script.and_then(|s| s.rt.as_ref()) else {
+        return 0;
+    };
+    let Some(bridge) = rt.codemods.as_ref().and_then(|s| s.phase2a.as_ref()) else {
+        return 0;
+    };
+    let mask = bridge.effect_mask() & fnv_codemod::phase2a::HIDE_ALL;
+    if mask == 0 || !matches!(material, "organic" | "organic_bug" | "organic_glow") {
+        return 0;
+    }
+    let id = FormId(actor);
+    let Some(base) = sim.base_of(actor) else {
+        return 0;
+    };
+    if id != FormId::PLAYER_REF {
+        let cell = match sim.world.peek(id) {
+            Some(state) if !state.deleted() => state.cell,
+            Some(_) => return 0,
+            None => sim.refs.get(id).and_then(|p| p.cell),
+        };
+        if !cell.is_some_and(|c| rt.game.loaded_cells.contains(&c))
+            || !sim.world.is_enabled(id).unwrap_or(false)
+        {
+            return 0;
+        }
+    }
+    let (seed, at) = sim.pick(&rt.game, id);
+    if rt
+        .game
+        .runtime_effect_profile(id, base, seed, at)
+        .is_some_and(|p| !p.child)
+    {
+        mask
+    } else {
+        0
+    }
+}
+
+/// An organic slot can also carry a scorch or a spark. Limit replacement to the
+/// identified impact or its named visual assets, never the whole material slot.
+fn blood_visual(forms: &fnv_combat::fx::FxForms, id: FormId) -> bool {
+    let Some(impact) = forms.impacts.get(&id) else {
+        return false;
+    };
+    let diffuse = impact
+        .texture_set
+        .and_then(|set| forms.texture_sets.get(&set))
+        .and_then(|set| set.diffuse.as_deref());
+    [impact.edid.as_deref(), impact.model.as_deref(), diffuse]
+        .into_iter()
+        .flatten()
+        .any(|name| {
+            name.as_bytes()
+                .windows(5)
+                .any(|part| part.eq_ignore_ascii_case(b"blood"))
+        })
+}
+
 /// Show an impact (the renderer's model and debris, `ImpactFx`) and play its sounds there.
 fn show_impact(s: &Sfx, script: Option<&ScriptState>, sim: &SimState, mut fx: ImpactFx, sounds: &mut MessageWriter<PlaySound>, impacts: &mut MessageWriter<ImpactFx>) {
     if let Some(a) = fx.actor {
         let (spray, decal) = blood_flags(script, sim, a);
         (fx.no_spray, fx.no_decal) = (fx.no_spray || spray, fx.no_decal || decal);
+        if script
+            .and_then(|s| s.rt.as_ref())
+            .and_then(|rt| rt.codemods.as_ref())
+            .and_then(|mods| mods.phase2a.as_ref())
+            .is_some_and(|bridge| bridge.effect_mask() & fnv_codemod::phase2a::HIDE_ALL != 0)
+            && blood_visual(&s.forms, fx.impact)
+        {
+            let mask = hidden_impacts(script, sim, a, actor_material(s, script, sim, a));
+            fx.no_spray |= mask & fnv_codemod::phase2a::HIDE_SPRAY != 0;
+            fx.no_decal |= mask & fnv_codemod::phase2a::HIDE_BODY != 0;
+        }
     }
     impacts.write(fx);
     if let Some(i) = s.forms.impacts.get(&fx.impact) {
@@ -6916,6 +6993,81 @@ fn classify_pre_damage_kind(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn observe_hit(
+    rt: &crate::script::Runtime,
+    sim: &SimState,
+    target: FormId,
+    info: HitInfo,
+    base_damage: f32,
+    result: &HitResult,
+    blast_center: Option<V3>,
+    has_blast: bool,
+) {
+    use fnv_codemod::phase2a::{ActorImpact, OBSERVE_IMPACT};
+    use fnv_codemod::phase2b1::DamageKind;
+    let Some(bridge) = rt.codemods.as_ref().and_then(|s| s.phase2a.as_ref()) else {
+        return;
+    };
+    if bridge.effect_mask() & OBSERVE_IMPACT == 0
+        || (result.immune && !result.corpse)
+        || info.location == OBJECT_LOCATION
+    {
+        return;
+    }
+    let data = rt.game.data;
+    let damage_kind = match classify_pre_damage_kind(
+        &data.weapon_anim_types,
+        &data.weapon_skills,
+        &info,
+        has_blast,
+    ) {
+        DamageKind::Ballistic => "ballistic",
+        DamageKind::Projectile => "projectile",
+        DamageKind::Explosion => "explosion",
+        DamageKind::Melee => "melee",
+        DamageKind::Fall => "fall",
+        DamageKind::Trap => "trap",
+        DamageKind::Other => "other",
+    };
+    let victim_pos = ref_pos(sim, target);
+    let source_pos = info.attacker.and_then(|a| ref_pos(sim, a));
+    let direction = info
+        .hit_dir
+        .and_then(fnv_game::combat::unit_hit_dir)
+        .or_else(|| {
+            fnv_game::combat::unit_hit_dir(vec::sub(victim_pos?, blast_center.or(source_pos)?))
+        });
+    bridge.impact(ActorImpact {
+        target: target.0,
+        attacker: info.attacker.map(|a| a.0),
+        weapon: info.weapon.map(|w| w.0),
+        weapon_kind: info
+            .weapon
+            .and_then(|w| i32::try_from(*data.weapon_anim_types.get(&w)?).ok()),
+        damage_kind,
+        base_damage,
+        damage: result.dealt as f32,
+        is_critical: info.critical,
+        is_headshot: info.location == 1
+            || info
+                .limb
+                .is_some_and(|l| l.condition == fnv_game::combat::HEAD),
+        unarmed: damage_kind == "melee"
+            && info.weapon.is_none_or(|w| {
+                data.weapon_skills.get(&w) == Some(&45)
+                    || data.weapon_anim_types.get(&w) == Some(&0)
+            }),
+        body_part: info.location,
+        hit_pos: info.hit_pos.or(victim_pos),
+        direction,
+        source_pos,
+        victim_pos,
+        blast_center,
+        ..Default::default()
+    });
+}
+
 /// [`apply_hit`] with an explosion's limb damage (`blast`, [`blast_limb_hits`]; empty for
 /// any other hit), which goes on after the health damage and counts as the hit's own: a
 /// limb it cripples disarms, shows on the HUD and makes the hit a crippling one for the
@@ -6966,6 +7118,7 @@ fn hit_actor_inner(
             return None;
         }
     }
+    let base_damage = dealt;
     // Code Mods 0.2 Phase 2B.1: authoritative `on-pre-damage` hook before any HP subtraction.
     // Skipped for reflected hits (`allow_pre_damage == false`) to prevent infinite reflection loops.
     if allow_pre_damage && dealt > 0.0 {
@@ -7060,7 +7213,18 @@ fn hit_actor_inner(
             }
             None => dealt,
         };
-        return hit_player(rt, sim, dealt, info, stats, hud, effects, feedback, blast).map(|r| (r, None));
+        let r = hit_player(rt, sim, dealt, info, stats, hud, effects, feedback, blast)?;
+        observe_hit(
+            rt,
+            sim,
+            target,
+            info,
+            base_damage,
+            &r,
+            contact.1,
+            !blast.is_empty(),
+        );
+        return Some((r, None));
     }
     // Another co-op player's: their game takes it, with their own armour (`remote_hits`).
     if rt.game.is_coop_actor(target) {
@@ -7074,6 +7238,16 @@ fn hit_actor_inner(
     let span = info_span!("combat::game_hit").entered();
     let mut r = with_world(rt, sim, |rt| rt.game.hit(target, dealt as f64, info));
     drop(span);
+    observe_hit(
+        rt,
+        sim,
+        target,
+        info,
+        base_damage,
+        &r,
+        contact.1,
+        !blast.is_empty(),
+    );
     if r.corpse {
         // Keep the result for selection without live events, disarms or HUD feedback.
         return Some((r, None));
@@ -9901,7 +10075,13 @@ fn fly(
                     *by = (by.0 + 1, by.1 + u32::from(fx.is_some()));
                     if let Some(fx) = fx {
                         stats.blood_sent += 1;
-                        effects.1.write(fx);
+                        if !struck.is_some_and(|actor| {
+                            hidden_impacts(script.as_deref(), &sim, actor, material)
+                                & fnv_codemod::phase2a::HIDE_WORLD
+                                != 0
+                        }) {
+                            effects.1.write(fx);
+                        }
                     }
                 }
             }
@@ -10418,6 +10598,32 @@ mod tests {
         assert_eq!(super::throw_hold_share(0.0, wind_up, false), 0.5);
         // A throw with no wind-up keeps its speed.
         assert_eq!(super::throw_hold_share(0.1, 0.0, false), 1.0);
+    }
+
+    #[test]
+    fn only_blood_visuals_are_replaced_in_organic_slots() {
+        use fnv_combat::fx::{FxForms, Impact, TextureSet};
+        use fnv_sim::FormId;
+        let mut forms = FxForms::default();
+        let id = FormId(12);
+        assert!(!super::blood_visual(&forms, id));
+        forms.impacts.insert(
+            id,
+            Impact {
+                model: Some("organic/scorch.nif".into()),
+                texture_set: Some(FormId(13)),
+                ..Default::default()
+            },
+        );
+        assert!(!super::blood_visual(&forms, id));
+        forms.texture_sets.insert(
+            FormId(13),
+            TextureSet {
+                diffuse: Some("decals/BLOOD.dds".into()),
+                ..Default::default()
+            },
+        );
+        assert!(super::blood_visual(&forms, id));
     }
 
     #[test]

@@ -102,6 +102,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
             "forms",
             "refs",
             "actor-query",
+            "events-v04",
             "render-ext",
             "actors",
             "inventory",
@@ -665,7 +666,10 @@ pub(crate) fn import_any_permissions(
         },
         "dialogue-v04" => &["dialogue.scene"],
         "moving-spaces" => &["world.walk"],
-        "events-v04" => &["events"],
+        "events-v04" => match function {
+            Some("effect-profile" | "observe-effects") => &["game.read"],
+            _ => &["events"],
+        },
         _ => &[],
     }
 }
@@ -751,6 +755,26 @@ mod tests {
         assert!(import_rule(ApiVersion::V031, (0, 4, 0), "vehicle-shot-boxes").is_err());
         assert_eq!(import_rule(ApiVersion::V04, (0, 4, 0), "vehicle-shot-boxes").unwrap(), ImportRule::Gated);
         assert_eq!(import_permission("vehicle-shot-boxes", None), Some("vehicles.control"));
+    }
+
+    #[test]
+    fn impact_observation_does_not_grant_other_events_or_drawing() {
+        for function in ["effect-profile", "observe-effects"] {
+            assert_eq!(
+                import_permission("events-v04", Some(function)),
+                Some("game.read")
+            );
+        }
+        assert_eq!(
+            import_permission("events-v04", Some("subscribe-v04")),
+            Some("events")
+        );
+        for function in ["spawn-surface-decal", "set-default-impacts-hidden"] {
+            assert_eq!(
+                import_permission("vfx-render-v04", Some(function)),
+                Some("vfx.draw")
+            );
+        }
     }
 
     #[test]

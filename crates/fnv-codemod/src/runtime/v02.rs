@@ -330,7 +330,7 @@ fn from_wit_particle_spec(spec: vfx_render::ParticleEmitterSpec) -> phase2a::Par
     }
 }
 
-fn from_wit_decal_spec(spec: vfx_render::DecalSpec) -> phase2a::DecalSpec {
+pub(super) fn from_wit_decal_spec(spec: vfx_render::DecalSpec) -> phase2a::DecalSpec {
     phase2a::DecalSpec {
         position: from_wit_vec3(spec.position),
         normal: from_wit_vec3(spec.normal),
@@ -854,6 +854,7 @@ impl vfx_render::Host for Data {
         self.scope.state().record_command(
             &owner,
             Phase2aCommand::SpawnDecal {
+                options: None,
                 owner: owner.clone(),
                 token,
                 spec,

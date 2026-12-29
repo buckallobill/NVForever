@@ -229,6 +229,29 @@ impl WorldFixture {
     }
 }
 
+#[test]
+fn effect_profile_requires_a_loaded_actor_and_follows_race_changes() {
+    let mut fixture = WorldFixture::combat();
+    let adult = FormId(0x210);
+    let child = FormId(0x211);
+    for (id, name) in [(adult, "SyntheticRace"), (child, "SyntheticYoung")] {
+        fixture.data.sigs.insert(id, *b"RACE");
+        fixture.data.edid_of.insert(id, name.into());
+    }
+    fixture.data.child_races.insert(child);
+    fixture.data.actors.get_mut(&COLD_ACTOR_BASE).unwrap().race = Some(adult);
+    let mut game = fixture.game();
+    let actor = FormId(COLD_ACTOR);
+    game.loaded_cells.clear();
+    assert!(game.effect_profile(actor).is_none());
+    game.loaded_cells.insert(CELL);
+    assert!(!game.effect_profile(actor).unwrap().child);
+    game.change_race(actor, child);
+    assert!(game.effect_profile(actor).unwrap().child);
+    game.change_race(actor, FormId(0xdead));
+    assert!(game.effect_profile(actor).is_none());
+}
+
 fn allowed() -> Manifest {
     Manifest::parse(&format!(
         "{MANIFEST}\npermissions = [\"game.read\", \"game.write\", \"script.functions\", \"save\"]"

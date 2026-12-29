@@ -72,7 +72,14 @@ struct LightEntry {
     age: f32,
 }
 
+#[derive(Clone)]
+struct ParticleImage {
+    owner: OwnerScope,
+    image: Handle<Image>,
+}
+
 struct EmitterEntry {
+    sprite: Option<ParticleImage>,
     spec: ParticleEmitterSpec,
     resolved_pos: Option<Vec3>,
     accumulator: f32,
@@ -80,6 +87,7 @@ struct EmitterEntry {
 }
 
 struct LiveParticle {
+    sprite_owner: Option<OwnerScope>,
     entity: Entity,
     material: Handle<StandardMaterial>,
     pos: Vec3,
@@ -99,10 +107,27 @@ struct DecalEntry {
     entity: Entity,
     material: Handle<ForwardDecalMaterial<StandardMaterial>>,
     size: f32,
+    bone: Option<Entity>,
+    base_scale: Vec3,
+    location: Option<nvf_play::Location>,
+    scale: f32,
+    grow_secs: f32,
     alignment: Quat,
     place: Transform,
     age: f32,
     lifetime_secs: f32,
+}
+
+impl DecalEntry {
+    fn resize(&mut self) {
+        let growth = if self.grow_secs > 0.0 {
+            (self.age / self.grow_secs).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let side = (self.size * self.scale * growth).clamp(0.001, 1e5);
+        self.place.scale = self.base_scale * Vec3::new(side, 1.0, side);
+    }
 }
 
 struct MeshEntry {
@@ -116,12 +141,13 @@ pub struct CodemodVfxState {
     ropes: BTreeMap<(OwnerScope, HandleToken), RopeEntry>,
     lights: BTreeMap<(OwnerScope, HandleToken), LightEntry>,
     emitters: BTreeMap<(OwnerScope, HandleToken), EmitterEntry>,
-    pending_bone_bursts: Vec<ParticleEmitterSpec>,
+    pending_bone_bursts: Vec<(ParticleEmitterSpec, Option<ParticleImage>)>,
+    sprite_counts: BTreeMap<OwnerScope, usize>,
     particles: Vec<LiveParticle>,
     dust: dust::Pool,
     particle_mesh: Option<Handle<Mesh>>,
     particle_tex: Option<Handle<Image>>,
-    decal_tex_cache: BTreeMap<(String, String), Handle<Image>>,
+    decal_tex_cache: BTreeMap<(String, String, bool), Handle<Image>>,
     decals: BTreeMap<(OwnerScope, HandleToken), DecalEntry>,
     meshes: BTreeMap<(OwnerScope, HandleToken), MeshEntry>,
     /// Mesh models being read off the frame, and what is asked of the meshes waiting for one, in order.
@@ -514,25 +540,45 @@ fn load_mod_texture(
     mod_id: &str,
     path: &str,
     images: &mut Assets<Image>,
+    linear: bool,
 ) -> Option<Handle<Image>> {
-    let key = (mod_id.to_owned(), path.to_owned());
+    let key = (mod_id.to_owned(), path.to_owned(), linear);
     if let Some(cached) = state.decal_tex_cache.get(&key) {
         return Some(cached.clone());
     }
     let mod_cache_count = state
         .decal_tex_cache
         .keys()
-        .filter(|(m, _)| m == mod_id)
+        .filter(|(m, _, _)| m == mod_id)
         .count();
+    if mod_cache_count >= MAX_DECAL_TEXTURES_PER_MOD {
+        return None;
+    }
     let bytes = bridge
         .read_mod_asset(mod_id, path, &[".dds", ".png"], MAX_MOD_ASSET_BYTES)
         .ok()?;
-    let image = decode_mod_texture_bytes(path, &bytes)?;
-    let handle = images.add(image);
-    if mod_cache_count < MAX_DECAL_TEXTURES_PER_MOD {
-        state.decal_tex_cache.insert(key, handle.clone());
+    let mut image = decode_mod_texture_bytes(path, &bytes)?;
+    if linear {
+        image.texture_descriptor.format = bevy::render::render_resource::TextureFormat::Rgba8Unorm;
     }
+    let handle = images.add(image);
+    state.decal_tex_cache.insert(key, handle.clone());
     Some(handle)
+}
+
+fn particle_image(
+    state: &mut CodemodVfxState,
+    bridge: &Phase2aBridge,
+    owner: &OwnerScope,
+    spec: &ParticleEmitterSpec,
+    images: &mut Assets<Image>,
+) -> Option<ParticleImage> {
+    let path = spec.texture.as_deref()?;
+    let image = load_mod_texture(state, bridge, &owner.mod_id, path, images, false)?;
+    Some(ParticleImage {
+        owner: owner.clone(),
+        image,
+    })
 }
 
 fn resolve_anchor_world<F: bevy::ecs::query::QueryFilter>(
@@ -626,6 +672,7 @@ fn spawn_one_particle(
     cam_rot: Quat,
     origin_bevy: Vec3,
     spec: &ParticleEmitterSpec,
+    sprite: Option<&ParticleImage>,
     rng: &mut u64,
 ) {
     if state.particles.len() + state.dust.len() >= MAX_CODEMOD_PARTICLES {
@@ -635,10 +682,17 @@ fn spawn_one_particle(
         .particle_mesh
         .get_or_insert_with(|| meshes.add(Rectangle::new(1.0, 1.0)))
         .clone();
-    let tex = state
-        .particle_tex
-        .get_or_insert_with(|| images.add(crate::codemod_weather::soft_radial_puff_image()))
-        .clone();
+    let tex = if let Some(sprite) = sprite {
+        if state.sprite_counts.get(&sprite.owner).copied().unwrap_or(0) >= 512 {
+            return;
+        }
+        sprite.image.clone()
+    } else {
+        state
+            .particle_tex
+            .get_or_insert_with(|| images.add(crate::codemod_weather::soft_radial_puff_image()))
+            .clone()
+    };
     let peak_alpha = if spec.additive {
         spec.alpha.clamp(0.0, 1.0)
     } else {
@@ -681,7 +735,12 @@ fn spawn_one_particle(
             NotShadowCaster,
         ))
         .id();
+    let sprite_owner = sprite.map(|s| s.owner.clone());
+    if let Some(owner) = &sprite_owner {
+        *state.sprite_counts.entry(owner.clone()).or_default() += 1;
+    }
     state.particles.push(LiveParticle {
+        sprite_owner,
         entity,
         material: mat,
         pos: base_pos,
@@ -835,10 +894,19 @@ pub fn drive_vfx(
     (mut pbr_materials, mut asset_cache, mut inverse_bindposes): crate::codemod_gltf_pbr::CodemodGltfCacheParams,
     cam: Query<&GlobalTransform, With<crate::FlyCam>>,
     world_root: Query<Entity, With<WorldRoot>>,
+    (rigs, nodes, shapes): (
+        Query<&ActorRig>,
+        Query<&GlobalTransform>,
+        Query<crate::decals::DrawnShape>,
+    ),
     mut point_lights: Query<&mut PointLight>,
     mut spot_lights: Query<&mut SpotLight>,
     mut transforms: Query<(&mut Transform, &mut Visibility)>,
-    (quality, sky): (Option<Res<DustQuality>>, Option<Res<crate::sky::SkyState>>),
+    (quality, sky, location): (
+        Option<Res<DustQuality>>,
+        Option<Res<crate::sky::SkyState>>,
+        Option<Res<nvf_play::Location>>,
+    ),
 ) {
     // Expire previous frame's one-shot `draw-beam` meshes.
     for e in state.frame_beams.drain(..) {
@@ -1025,50 +1093,57 @@ pub fn drive_vfx(
                             }
                             entry.spec = spec;
                         }
-                    }
-                    Phase2aCommand::SpawnParticleEmitter { owner, token, spec } => {
-                        let seed = token.get().wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A;
-                        let resolved_pos = match &spec.anchor {
-                            VfxAnchor::World(p) => {
-                                let v = nvf_play::space::to_bevy(*p);
-                                v.is_finite().then_some(v)
-                            }
-                            VfxAnchor::Bone { .. } => None,
-                        };
-                        state.emitters.insert(
-                            (owner, token),
-                            EmitterEntry {
-                                spec,
-                                resolved_pos,
-                                accumulator: 0.0,
-                                rng: seed,
-                            },
-                        );
-                    }
-                    Phase2aCommand::UpdateParticleEmitter { owner, token, spec } => {
-                        if let Some(entry) = state.emitters.get_mut(&(owner, token)) {
-                            match &spec.anchor {
+                        Phase2aCommand::SpawnParticleEmitter { owner, token, spec } => {
+                            let sprite =
+                                particle_image(&mut state, bridge, &owner, &spec, &mut images);
+                            let seed =
+                                token.get().wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A;
+                            let resolved_pos = match &spec.anchor {
                                 VfxAnchor::World(p) => {
                                     let v = nvf_play::space::to_bevy(*p);
                                     entry.resolved_pos = v.is_finite().then_some(v);
                                 }
-                                VfxAnchor::Bone {
-                                    actor,
-                                    bone,
-                                    local_offset,
-                                } => {
-                                    let same_bone_anchor = matches!(
-                                        &entry.spec.anchor,
-                                        VfxAnchor::Bone {
-                                            actor: prev_actor,
-                                            bone: prev_bone,
-                                            local_offset: prev_offset,
-                                        } if prev_actor == actor
-                                            && prev_bone == bone
-                                            && prev_offset == local_offset
-                                    );
-                                    if !same_bone_anchor {
-                                        entry.resolved_pos = None;
+                                VfxAnchor::Bone { .. } => None,
+                            };
+                            state.emitters.insert(
+                                (owner, token),
+                                EmitterEntry {
+                                    sprite,
+                                    spec,
+                                    resolved_pos,
+                                    accumulator: 0.0,
+                                    rng: seed,
+                                },
+                            );
+                        }
+                        Phase2aCommand::UpdateParticleEmitter { owner, token, spec } => {
+                            let sprite =
+                                particle_image(&mut state, bridge, &owner, &spec, &mut images);
+                            if let Some(entry) = state.emitters.get_mut(&(owner, token)) {
+                                entry.sprite = sprite;
+                                match &spec.anchor {
+                                    VfxAnchor::World(p) => {
+                                        let v = nvf_play::space::to_bevy(*p);
+                                        entry.resolved_pos = v.is_finite().then_some(v);
+                                    }
+                                    VfxAnchor::Bone {
+                                        actor,
+                                        bone,
+                                        local_offset,
+                                    } => {
+                                        let same_bone_anchor = matches!(
+                                            &entry.spec.anchor,
+                                            VfxAnchor::Bone {
+                                                actor: prev_actor,
+                                                bone: prev_bone,
+                                                local_offset: prev_offset,
+                                            } if prev_actor == actor
+                                                && prev_bone == bone
+                                                && prev_offset == local_offset
+                                        );
+                                        if !same_bone_anchor {
+                                            entry.resolved_pos = None;
+                                        }
                                     }
                                 }
                             }
@@ -1133,22 +1208,249 @@ pub fn drive_vfx(
                                     cam_rot,
                                     origin,
                                     &spec,
+                                    None,
                                     &mut rng,
                                 );
                             }
                         }
-                        VfxAnchor::Bone { .. } => {
-                            if state.pending_bone_bursts.len() < 32 {
-                                state.pending_bone_bursts.push(spec);
+                        Phase2aCommand::BurstParticles { owner, spec } => {
+                            let sprite =
+                                particle_image(&mut state, bridge, &owner, &spec, &mut images);
+                            match &spec.anchor {
+                                VfxAnchor::World(p) => {
+                                    let origin = nvf_play::space::to_bevy(*p);
+                                    if !origin.is_finite() {
+                                        continue;
+                                    }
+                                    let mut rng = 0xD1B5_4A32_D192_ED03_u64
+                                        ^ (state.particles_emitted as u64)
+                                            .wrapping_mul(0x9E37_79B9);
+                                    let count = spec.burst_count.min(256);
+                                    for _ in 0..count {
+                                        spawn_one_particle(
+                                            &mut commands,
+                                            &mut state,
+                                            &mut meshes,
+                                            &mut images,
+                                            &mut materials,
+                                            cam_rot,
+                                            origin,
+                                            &spec,
+                                            sprite.as_ref(),
+                                            &mut rng,
+                                        );
+                                    }
+                                }
+                                VfxAnchor::Bone { .. } => {
+                                    if state.pending_bone_bursts.len() < 32 {
+                                        state.pending_bone_bursts.push((spec, sprite));
+                                    }
+                                }
                             }
                         }
-                    },
-                    Phase2aCommand::UpdateDecal { owner, token, alpha, scale, position, rotation } => {
-                        let Some(entry) = state.decals.get_mut(&(owner, token)) else { continue };
-                        if let Some(alpha) = alpha {
-                            if let Some(mut mat) = decal_mats.get_mut(&entry.material) {
-                                mat.base.base_color.set_alpha(alpha);
+                        Phase2aCommand::UpdateDecal {
+                            owner,
+                            token,
+                            alpha,
+                            scale,
+                            position,
+                            rotation,
+                        } => {
+                            let Some(entry) = state.decals.get_mut(&(owner, token)) else {
+                                continue;
+                            };
+                            if let Some(alpha) = alpha {
+                                if let Some(mut mat) = decal_mats.get_mut(&entry.material) {
+                                    mat.base.base_color.set_alpha(alpha);
+                                }
                             }
+                            if let Some(pos) = position {
+                                let point = Vec3::from_array(pos);
+                                if let Some(bone) = entry.bone {
+                                    let Ok(root) = world_root.single() else {
+                                        continue;
+                                    };
+                                    let (Ok(root), Ok(joint)) = (nodes.get(root), nodes.get(bone))
+                                    else {
+                                        continue;
+                                    };
+                                    entry.place.translation = joint
+                                        .affine()
+                                        .inverse()
+                                        .transform_point3(root.transform_point(point));
+                                } else {
+                                    entry.place.translation = point;
+                                }
+                            }
+                            if let Some(rad) = rotation {
+                                entry.place.rotation = entry.alignment * Quat::from_rotation_y(rad);
+                            }
+                            if let Some(scale) = scale {
+                                entry.scale = scale;
+                                entry.resize();
+                                let visibility = if scale == 0.0 {
+                                    Visibility::Hidden
+                                } else {
+                                    Visibility::Inherited
+                                };
+                                commands.entity(entry.entity).try_insert(visibility);
+                            }
+                            if position.is_some() || rotation.is_some() || scale.is_some() {
+                                commands.entity(entry.entity).try_insert(entry.place);
+                            }
+                        }
+                        Phase2aCommand::SpawnDecal {
+                            owner,
+                            token,
+                            spec,
+                            options,
+                        } => {
+                            if state.decals.len() >= MAX_CODEMOD_DECALS {
+                                bridge.report_finished_handle(owner, token);
+                                continue;
+                            }
+                            let opts = options.as_deref();
+                            let actor = opts.and_then(|o| o.actor);
+                            let mut point = Vec3::from_array(spec.position);
+                            let mut normal = Vec3::from_array(spec.normal).normalize_or(Vec3::Z);
+                            let mut parent = world_root.single().ok();
+                            let mut basis = bevy::math::Affine3A::IDENTITY;
+                            if let Some(actor) = actor {
+                                let Some(root) = parent.and_then(|e| nodes.get(e).ok()) else {
+                                    bridge.report_finished_handle(owner, token);
+                                    continue;
+                                };
+                                let Some(binds) = inverse_bindposes.as_deref() else {
+                                    bridge.report_finished_handle(owner, token);
+                                    continue;
+                                };
+                                let Some((p, n)) = crate::decals::project_actor(
+                                    actor, point, normal, -normal, root, &shapes, &nodes, &meshes,
+                                    binds, false,
+                                )
+                                .0
+                                else {
+                                    bridge.report_finished_handle(owner, token);
+                                    continue;
+                                };
+                                point = p;
+                                normal = n;
+                                let name = opts.and_then(|o| o.bone.as_deref());
+                                let Some((bone, global)) = crate::decals::decal_bone(
+                                    actor,
+                                    name,
+                                    root.transform_point(point),
+                                    &rigs,
+                                    &nodes,
+                                ) else {
+                                    bridge.report_finished_handle(owner, token);
+                                    continue;
+                                };
+                                basis = global.affine().inverse() * root.affine();
+                                parent = Some(bone);
+                            }
+                            let aligned = Transform::from_translation(point)
+                                .with_rotation(Quat::from_rotation_arc(Vec3::Y, normal));
+                            let mut place = if actor.is_some() {
+                                Transform::from_matrix(Mat4::from(basis * aligned.compute_affine()))
+                            } else {
+                                aligned
+                            };
+                            let alignment = place.rotation;
+                            place.rotation *= Quat::from_rotation_y(spec.rotation);
+                            if !place.translation.is_finite()
+                                || !place.rotation.is_finite()
+                                || !place.scale.is_finite()
+                            {
+                                bridge.report_finished_handle(owner, token);
+                                continue;
+                            }
+                            let mut load = |path: &str, linear| {
+                                load_mod_texture(
+                                    &mut state,
+                                    bridge,
+                                    &owner.mod_id,
+                                    path,
+                                    &mut images,
+                                    linear,
+                                )
+                            };
+                            let tex = load(&spec.texture, false);
+                            let normal_map_texture = opts
+                                .and_then(|o| o.normal_map.as_deref())
+                                .and_then(|path| load(path, true));
+                            let orm = opts
+                                .and_then(|o| o.orm.as_deref())
+                                .and_then(|path| load(path, true));
+                            if opts.is_some() && tex.is_none() {
+                                bridge.report_finished_handle(owner, token);
+                                continue;
+                            }
+                            let mut base = StandardMaterial {
+                                base_color: Color::LinearRgba(LinearRgba::new(
+                                    spec.color.r,
+                                    spec.color.g,
+                                    spec.color.b,
+                                    spec.alpha,
+                                )),
+                                base_color_texture: tex,
+                                normal_map_texture,
+                                alpha_mode: AlphaMode::Blend,
+                                ..default()
+                            };
+                            if let Some(map) = orm {
+                                base.occlusion_texture = Some(map.clone());
+                                base.metallic_roughness_texture = Some(map);
+                                base.metallic = 1.0;
+                                base.perceptual_roughness = 1.0;
+                            }
+                            if let Some(gloss) = opts.and_then(|o| o.gloss) {
+                                base.perceptual_roughness = (1.0 - gloss).max(0.089);
+                            }
+                            let depth = opts.map_or(4.0, |o| o.thickness);
+                            let mat = decal_mats.add(ForwardDecalMaterial {
+                                base,
+                                extension: ForwardDecalMaterialExt {
+                                    depth_fade_factor: if actor.is_some() {
+                                        depth.min(crate::decals::ACTOR_DEPTH)
+                                    } else {
+                                        depth
+                                    },
+                                    front_fade_factor: crate::decals::front_fade(actor.is_some()),
+                                    // A glossy mark on the ground is a liquid: it lies in the ground's shape.
+                                    liquid_depth: opts
+                                        .filter(|o| o.actor.is_none() && o.gloss.is_some())
+                                        .map(|o| o.thickness),
+                                    before_transmission: false,
+                                },
+                            });
+                            let mut entity = commands.spawn((
+                                ForwardDecal,
+                                MeshMaterial3d(mat.clone()),
+                                Visibility::default(),
+                                RenderLayers::layer(crate::decals::DECAL_LAYER),
+                            ));
+                            if let Some(parent) = parent {
+                                entity.insert(ChildOf(parent));
+                            }
+                            let mut entry = DecalEntry {
+                                entity: entity.id(),
+                                material: mat,
+                                size: spec.size,
+                                alignment,
+                                place,
+                                location: opts.and(location.as_deref().copied()),
+                                bone: parent.filter(|_| actor.is_some()),
+                                base_scale: place.scale,
+                                scale: 1.0,
+                                age: opts.map_or(0.0, |o| o.age),
+                                grow_secs: opts.map_or(0.0, |o| o.grow_secs),
+                                lifetime_secs: spec.lifetime_secs,
+                            };
+                            entry.resize();
+                            entity.insert(entry.place);
+                            state.decals.insert((owner, token), entry);
+                            state.decals_spawned += 1;
                         }
                         if let Some(pos) = position {
                             entry.place.translation = Vec3::from_array(pos);
@@ -1452,6 +1754,17 @@ pub fn drive_vfx(
                             );
                         }
                         state.emitters.retain(|(o, _), _| o != &owner);
+                        state
+                            .pending_bone_bursts
+                            .retain(|(_, s)| s.as_ref().is_none_or(|s| s.owner != owner));
+                        state.sprite_counts.remove(&owner);
+                        state.particles.retain(|p| {
+                            if p.sprite_owner.as_ref() != Some(&owner) {
+                                return true;
+                            }
+                            commands.entity(p.entity).try_despawn();
+                            false
+                        });
                         let decal_keys: Vec<_> = state
                             .decals
                             .keys()
@@ -1484,7 +1797,7 @@ pub fn drive_vfx(
                         }
                         state
                             .decal_tex_cache
-                            .retain(|(m, _), _| m != owner.mod_id.as_ref());
+                            .retain(|(m, _, _), _| m != owner.mod_id.as_ref());
                         let before = state.post_layers.len();
                         state.post_layers.retain(|(o, _), _| o != &owner);
                         if state.post_layers.len() != before {
@@ -1518,7 +1831,7 @@ pub fn drive_vfx(
     // Emit from retained particle emitters (world-anchored emitters use their world
     // position immediately; bone-anchored emitters use the authoritative bone world
     // position refreshed after `TransformSystems::Propagate`).
-    let mut to_spawn: Vec<(Vec3, ParticleEmitterSpec, u64)> = Vec::new();
+    let mut to_spawn = Vec::new();
     for emitter in state.emitters.values_mut() {
         if emitter.spec.rate <= 0.0 {
             continue;
@@ -1531,10 +1844,15 @@ pub fn drive_vfx(
         emitter.accumulator -= count as f32;
         for _ in 0..count {
             let _ = next_lcg(&mut emitter.rng);
-            to_spawn.push((origin, emitter.spec.clone(), emitter.rng));
+            to_spawn.push((
+                origin,
+                emitter.spec.clone(),
+                emitter.sprite.clone(),
+                emitter.rng,
+            ));
         }
     }
-    for (origin, spec, mut seed) in to_spawn {
+    for (origin, spec, sprite, mut seed) in to_spawn {
         spawn_one_particle(
             &mut commands,
             &mut state,
@@ -1544,23 +1862,38 @@ pub fn drive_vfx(
             cam_rot,
             origin,
             &spec,
+            sprite.as_ref(),
             &mut seed,
         );
     }
 
     // Simulate active soft-sprite billboard particles with smooth lifetime fade.
     let mut expired_particles = Vec::new();
-    state.particles.retain_mut(|p| {
+    let CodemodVfxState {
+        particles,
+        sprite_counts,
+        ..
+    } = &mut *state;
+    particles.retain_mut(|p| {
+        let mut expire = || {
+            if let Some(count) = p
+                .sprite_owner
+                .as_ref()
+                .and_then(|owner| sprite_counts.get_mut(owner))
+            {
+                *count = count.saturating_sub(1);
+            }
+            expired_particles.push(p.entity);
+            false
+        };
         p.age += dt;
         if p.age >= p.lifetime {
-            expired_particles.push(p.entity);
-            return false;
+            return expire();
         }
         p.vel.y += p.gravity * dt;
         p.pos += p.vel * dt;
         if !p.pos.is_finite() || !p.vel.is_finite() {
-            expired_particles.push(p.entity);
-            return false;
+            return expire();
         }
         let t = (p.age / p.lifetime).clamp(0.0, 1.0);
         let size = p.size_start + (p.size_end - p.size_start) * t;
@@ -1593,11 +1926,20 @@ pub fn drive_vfx(
     // Age & expire timed decals, reporting expired handles back to the host.
     let mut expired_decals = Vec::new();
     for (key, entry) in &mut state.decals {
-        if entry.lifetime_secs > 0.0 {
+        let growing = entry.age < entry.grow_secs;
+        if growing || entry.lifetime_secs > 0.0 {
             entry.age += dt;
-            if entry.age >= entry.lifetime_secs {
-                expired_decals.push((key.clone(), entry.entity));
-            }
+        }
+        if (entry.lifetime_secs > 0.0 && entry.age >= entry.lifetime_secs)
+            || entry.bone.is_some_and(|bone| !nodes.contains(bone))
+            || entry
+                .location
+                .is_some_and(|at| Some(&at) != location.as_deref())
+        {
+            expired_decals.push((key.clone(), entry.entity));
+        } else if growing && dt > 0.0 {
+            entry.resize();
+            commands.entity(entry.entity).try_insert(entry.place);
         }
     }
     for (key, entity) in expired_decals {
@@ -1697,10 +2039,10 @@ pub fn update_ropes_post_propagate(
     }
 
     // Resolve queued bone-anchored bursts.
-    let bone_bursts: Vec<(Vec3, ParticleEmitterSpec)> = state
+    let bone_bursts: Vec<_> = state
         .pending_bone_bursts
         .drain(..)
-        .filter_map(|spec| {
+        .filter_map(|(spec, sprite)| {
             let origin = resolve_vfx_anchor_world(
                 &spec.anchor,
                 &rigs,
@@ -1708,7 +2050,7 @@ pub fn update_ropes_post_propagate(
                 &skeletons,
                 &readonly_globals,
             )?;
-            Some((origin, spec))
+            Some((origin, spec, sprite))
         })
         .collect();
 
@@ -1732,7 +2074,7 @@ pub fn update_ropes_post_propagate(
             .single()
             .ok()
             .map_or(Quat::IDENTITY, |gt| gt.to_scale_rotation_translation().1);
-        for (origin, spec) in bone_bursts {
+        for (origin, spec, sprite) in bone_bursts {
             let mut rng = 0xD1B5_4A32_D192_ED03_u64
                 ^ (state.particles_emitted as u64).wrapping_mul(0x9E37_79B9);
             let count = spec.burst_count.min(256);
@@ -1746,6 +2088,7 @@ pub fn update_ropes_post_propagate(
                     cam_rot,
                     origin,
                     &spec,
+                    sprite.as_ref(),
                     &mut rng,
                 );
             }
@@ -1998,6 +2341,7 @@ mod tests {
             Quat::IDENTITY,
             Vec3::new(1.0, 2.0, 3.0),
             &spec,
+            None,
             &mut rng,
         );
         assert_eq!(state.particles.len(), 1);
@@ -2198,6 +2542,154 @@ mod tests {
 
         let bridge = app.world().resource::<Phase2aBridge>().clone();
         (app, bridge)
+    }
+
+    #[test]
+    fn actor_decal_projects_grows_and_expires_with_its_joint() {
+        use bevy::asset::RenderAssetUsages;
+        use bevy::mesh::{skinning::SkinnedMeshInverseBindposes, Indices, PrimitiveTopology};
+        use fnv_codemod::phase2a::{DecalOptions, DecalSpec};
+        use nvf_assets::actor::LimbShape;
+        use std::sync::Arc;
+
+        let (mut app, bridge) = setup_bone_vfx_test_app(12, &[("Joint", Transform::IDENTITY)]);
+        app.init_resource::<Assets<SkinnedMeshInverseBindposes>>();
+        let world = app.world_mut();
+        let mut mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        mesh.insert_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![[-5.0f32, -5., 0.], [5., -5., 0.], [0., 5., 0.]],
+        );
+        mesh.insert_indices(Indices::U32(vec![0, 1, 2]));
+        let handle = world.resource_mut::<Assets<Mesh>>().add(mesh.clone());
+        world.spawn((
+            nvf_play::RefVisual(12),
+            LimbShape {
+                cap: false,
+                partitions: Arc::new(Vec::new()),
+                cpu: Arc::new(mesh),
+                bones: Vec::new(),
+                binds: None,
+            },
+            Mesh3d(handle),
+            Transform::from_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)),
+            InheritedVisibility::VISIBLE,
+        ));
+        for (path, linear) in [
+            ("assets/a.png", false),
+            ("assets/n.png", true),
+            ("assets/o.png", true),
+        ] {
+            world
+                .resource_mut::<CodemodVfxState>()
+                .decal_tex_cache
+                .insert(("paint".into(), path.into(), linear), Handle::default());
+        }
+        app.update();
+        let owner = owner("paint", 1);
+        let token = HandleToken::new(1).unwrap();
+        bridge.apply_action(Phase2aAction::Command(Phase2aCommand::SpawnDecal {
+            owner: owner.clone(),
+            token,
+            spec: DecalSpec {
+                position: [0., 0., 1.],
+                normal: [0., 0., 1.],
+                size: 10.,
+                rotation: 0.,
+                color: Rgb::new(1., 1., 1.),
+                alpha: 1.,
+                texture: "assets/a.png".into(),
+                lifetime_secs: 5.,
+            },
+            options: Some(Box::new(DecalOptions {
+                actor: Some(12),
+                bone: Some("joint".into()),
+                age: 1.,
+                grow_secs: 2.,
+                thickness: 2.,
+                gloss: Some(0.75),
+                normal_map: Some("assets/n.png".into()),
+                orm: Some("assets/o.png".into()),
+            })),
+        }));
+        bridge.apply_action(Phase2aAction::Command(Phase2aCommand::UpdateDecal {
+            owner: owner.clone(),
+            token,
+            alpha: Some(0.5),
+            scale: Some(2.),
+            position: None,
+            rotation: None,
+        }));
+        app.update();
+        let world = app.world();
+        let entry = &world.resource::<CodemodVfxState>().decals[&(owner, token)];
+        let bone = entry.bone.unwrap();
+        assert_eq!(world.get::<ChildOf>(entry.entity).unwrap().parent(), bone);
+        assert!(entry.place.translation.length() < 0.001);
+        assert!((10.0..11.0).contains(&entry.place.scale.x));
+        let mat = world
+            .resource::<Assets<ForwardDecalMaterial<StandardMaterial>>>()
+            .get(&entry.material)
+            .unwrap();
+        assert_eq!(mat.base.base_color.alpha(), 0.5);
+        assert_eq!(mat.base.perceptual_roughness, 0.25);
+        assert_eq!(mat.extension.liquid_depth, None);
+        assert!(mat.base.normal_map_texture.is_some());
+        assert!(
+            mat.base.occlusion_texture.is_some() && mat.base.metallic_roughness_texture.is_some()
+        );
+        app.world_mut().despawn(bone);
+        app.update();
+        assert!(app.world().resource::<CodemodVfxState>().decals.is_empty());
+    }
+
+    #[test]
+    fn burst_uses_the_package_sprite_and_retires_with_its_owner() {
+        let (mut app, bridge) = setup_bone_vfx_test_app(1, &[]);
+        let owner = owner("dust", 1);
+        let texture = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::default());
+        app.world_mut()
+            .resource_mut::<CodemodVfxState>()
+            .decal_tex_cache
+            .insert(
+                ("dust".into(), "assets/leaf.png".into(), false),
+                texture.clone(),
+            );
+        let mut spec = test_bone_emitter_spec(1, "Root", [0.; 3], 0.);
+        spec.anchor = VfxAnchor::World([0.; 3]);
+        spec.burst_count = 1;
+        spec.texture = Some("assets/leaf.png".into());
+        bridge.apply_action(Phase2aAction::Command(Phase2aCommand::BurstParticles {
+            owner: owner.clone(),
+            spec,
+        }));
+        app.update();
+        let world = app.world();
+        let particle = &world.resource::<CodemodVfxState>().particles[0];
+        let mat = world
+            .resource::<Assets<StandardMaterial>>()
+            .get(&particle.material)
+            .unwrap();
+        assert_eq!(mat.base_color_texture.as_ref(), Some(&texture));
+        bridge.apply_action(Phase2aAction::Scope(ScopeEvent::OwnerRetired {
+            owner,
+            reason: fnv_codemod::RetireReason::Unload,
+            targets: vec![],
+            released: vec![],
+        }));
+        app.update();
+        let state = app.world().resource::<CodemodVfxState>();
+        assert!(
+            state.particles.is_empty()
+                && state.sprite_counts.is_empty()
+                && state.decal_tex_cache.is_empty()
+        );
     }
 
     fn test_bone_emitter_spec(

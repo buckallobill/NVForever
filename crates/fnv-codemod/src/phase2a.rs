@@ -198,6 +198,102 @@ pub struct PuffMotion {
     pub camera_fade: f32,
 }
 
+/// Committed through the scope journal. Each owner has a single mask.
+pub const OBSERVE_IMPACT: u8 = 1;
+pub const OBSERVE_CONTACT: u8 = 2;
+pub const OBSERVE_MOTION: u8 = 4;
+pub const HIDE_SPRAY: u8 = 8;
+pub const HIDE_WORLD: u8 = 16;
+pub const HIDE_BODY: u8 = 32;
+pub const HIDE_ALL: u8 = HIDE_SPRAY | HIDE_WORLD | HIDE_BODY;
+pub const MAX_EFFECT_EVENTS: usize = 128;
+pub const MAX_SURFACE_DECALS: usize = 64;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DecalOptions {
+    pub actor: Option<u32>,
+    pub bone: Option<String>,
+    pub age: f32,
+    pub grow_secs: f32,
+    pub thickness: f32,
+    pub gloss: Option<f32>,
+    pub normal_map: Option<String>,
+    pub orm: Option<String>,
+}
+
+impl DecalOptions {
+    pub fn validate(&self, spec: &DecalSpec) -> Result<(), String> {
+        validate_decal_spec(spec)?;
+        if let Some(id) = self.actor {
+            crate::phase2b::validate_ref_id(id, "actor")?;
+        }
+        if let Some(bone) = &self.bone {
+            if self.actor.is_none()
+                || bone.trim().is_empty()
+                || bone.len() > 128
+                || bone.contains(char::is_control)
+            {
+                return Err("bone needs an actor and a name of 1 to 128 bytes".into());
+            }
+        }
+        for path in [&self.normal_map, &self.orm].into_iter().flatten() {
+            validate_asset_path(path, &[".dds", ".png"], false, "material map")?;
+        }
+        if let Some(gloss) = self.gloss {
+            validate_unit(gloss, "gloss")?;
+        }
+        validate_range(self.age, 0.0, 600.0, "age")?;
+        if spec.lifetime_secs > 0.0 && self.age >= spec.lifetime_secs {
+            return Err("decal has already expired".into());
+        }
+        validate_range(self.grow_secs, 0.0, 600.0, "grow-secs")?;
+        validate_range(self.thickness, 0.05, 128.0, "thickness")
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ActorImpact {
+    pub target: u32,
+    pub attacker: Option<u32>,
+    pub weapon: Option<u32>,
+    pub damage_kind: &'static str,
+    pub weapon_kind: Option<i32>,
+    pub base_damage: f32,
+    pub damage: f32,
+    pub is_critical: bool,
+    pub is_headshot: bool,
+    pub unarmed: bool,
+    pub body_part: i32,
+    pub material: &'static str,
+    pub victim_kind: Option<&'static str>,
+    pub hit_pos: Option<[f32; 3]>,
+    pub direction: Option<[f32; 3]>,
+    pub source_pos: Option<[f32; 3]>,
+    pub victim_pos: Option<[f32; 3]>,
+    pub blast_center: Option<[f32; 3]>,
+    pub severed: bool,
+    pub exploded: bool,
+    pub bone: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FragmentSample {
+    pub actor: u32,
+    pub id: u32,
+    pub point: [f32; 3],
+    pub normal: Option<[f32; 3]>,
+    pub velocity: [f32; 3],
+    pub body_part: Option<i32>,
+    pub landed: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum EffectEvent {
+    Impact(ActorImpact),
+    Contact(FragmentSample),
+    Motion(FragmentSample),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecalSpec {
     pub position: [f32; 3],
@@ -342,6 +438,12 @@ pub enum Phase2aCommand {
         owner: OwnerScope,
         token: HandleToken,
         spec: DecalSpec,
+        options: Option<Box<DecalOptions>>,
+    },
+    EffectFlags {
+        owner: OwnerScope,
+        mask: u8,
+        enabled: bool,
     },
     SetPostProcessLayer {
         owner: OwnerScope,
@@ -939,6 +1041,42 @@ pub fn validate_puff_motion(m: &PuffMotion) -> Result<(), String> {
     validate_range(m.drag, 0.0, 20.0, "drag")?;
     validate_range(m.swirl, 0.0, 1000.0, "swirl")?;
     validate_range(m.camera_fade, 0.0, 4096.0, "camera-fade")
+}
+
+#[test]
+fn surface_decal_limits_reject_invalid_options() {
+    let spec = DecalSpec {
+        texture: "assets/a.png".into(),
+        position: [0.; 3],
+        normal: [0., 0., 1.],
+        color: Rgb::new(1., 1., 1.),
+        alpha: 1.,
+        size: 5.,
+        rotation: 0.,
+        lifetime_secs: 8.,
+    };
+    let mut opts = DecalOptions {
+        actor: Some(12),
+        bone: Some("Joint".into()),
+        age: 0.,
+        grow_secs: 2.,
+        thickness: 3.,
+        gloss: Some(0.5),
+        normal_map: Some("assets/normal.dds".into()),
+        orm: None,
+    };
+    assert!(opts.validate(&spec).is_ok());
+    opts.age = 8.;
+    assert!(opts.validate(&spec).is_err());
+    opts.age = 1.;
+    opts.gloss = Some(f32::NAN);
+    assert!(opts.validate(&spec).is_err());
+    opts.gloss = None;
+    opts.thickness = 0.;
+    assert!(opts.validate(&spec).is_err());
+    opts.thickness = 2.;
+    opts.actor = None;
+    assert!(opts.validate(&spec).is_err());
 }
 
 pub fn validate_decal_spec(spec: &DecalSpec) -> Result<(), String> {

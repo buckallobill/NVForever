@@ -1,0 +1,11 @@
+id = "impact-probe"
+name = "Local impact probe"
+version = "0.1.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+license = "GPL-3.0-or-later"
+authors = ["NVForever"]
+description = "Observe a local hit and return the built-in body marks."
+permissions = ["game.read", "vfx.draw"]
+function-prefix = "ImpactProbe_"

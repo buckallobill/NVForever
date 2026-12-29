@@ -776,6 +776,27 @@ world code-mod {
 A component imports only what it uses, so only those imports need permissions (§7).
 Exports a mod does not need are filled in with no-ops by the SDK.
 
+### Local impact observations and material decals (0.4)
+
+[design] `actors.effect_profile`, `combat.on_impact`, `combat.on_fragment_motion`
+and `combat.on_fragment_contact` use `game.read`. The gameplay instance subscribes
+through the existing command journal. Only a committed subscription enables
+capture. A bounded queue per owner delivers up to 128 records together through
+the optional `on-effect-events` export before a gameplay tick. No extra event
+variant is required of an older guest. Part loss is recorded after acceptance.
+An inactive observer mask skips queue locks, pose work and contact graph reads.
+
+[design] `vfx.set_default_impacts_hidden` combines owner requests for built-in
+sprays, world marks and body marks independently. It leaves unknown subjects and
+children alone. `vfx.spawn_actor_decal`, `vfx.spawn_material_decal` and extended
+`vfx.spawn_decal` share `vfx.draw`, decal handles, update and release. Posed
+triangle projection runs once at spawn, then a joint carries the projector.
+World marks use rendered depth and a supplied surface normal. Growth and initial
+age share the lifetime clock. Package colour and linear material images share
+the existing bounded cache with particle sprites. All of this is local and ends
+with the owner. See the [API guide](../codemods/api-0.4.md#local-impacts-and-surface-marks)
+and [implementation notes](../spec-notes/code-mod-impact-effects.md).
+
 ## 9. Calling model
 
 ### 9.1 Where code mods run in a frame

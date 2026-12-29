@@ -142,7 +142,16 @@ fn roll(c: &Combat, d: &mut Dismemberment, sim: &mut SimState, rt: &mut Runtime,
         let locations = locations_gone(data, &gone);
         let new = with_world(rt, sim, |rt| rt.game.finish_vetoed_scripted_kill(kill, &locations));
         let name = sim.ref_name(Some(&rt.game), k.target.0);
-        announce(d, out, &k, (id, data), gone, &new, (name.as_deref(), "KillActor"));
+        announce(
+            rt,
+            d,
+            out,
+            &k,
+            (id, data),
+            gone,
+            &new,
+            (name.as_deref(), "KillActor"),
+        );
     }
     if d.checks.is_empty() {
         return;
@@ -184,7 +193,16 @@ fn roll(c: &Combat, d: &mut Dismemberment, sim: &mut SimState, rt: &mut Runtime,
         let locations = locations_gone(data, &gone);
         let new = with_world(rt, sim, |rt| rt.game.dismember(k.target, &locations, k.by));
         let name = sim.ref_name(Some(&rt.game), k.target.0);
-        announce(d, out, &k, (data_id, data), gone, &new, (name.as_deref(), &why));
+        announce(
+            rt,
+            d,
+            out,
+            &k,
+            (data_id, data),
+            gone,
+            &new,
+            (name.as_deref(), &why),
+        );
     }
 }
 
@@ -201,7 +219,9 @@ fn locations_gone(data: &BodyPartData, gone: &[(usize, Fate)]) -> Vec<(i32, bool
     gone.iter().filter_map(|&(i, fate)| Some((data.parts.get(i)?.location(), fate == Fate::Explode))).collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn announce(
+    rt: &Runtime,
     d: &mut Dismemberment,
     out: &mut MessageWriter<Dismembered>,
     k: &Check,
@@ -226,8 +246,27 @@ fn announce(
             d.severed += 1;
         }
         let name = name.map_or_else(|| k.target.to_string(), str::to_string);
-        info!("dismember: {name} {}: {} {} ({why})", k.target, part.name.as_deref().unwrap_or("part"), if exploded { "exploded" } else { "severed" });
-        out.write(Dismembered { form_id: k.target.0, data: data_id, part: i, location: part.location(), exploded, point: k.point, dir: k.dir, dressing: k.dressing });
+        info!(
+            "dismember: {name} {}: {} {} ({why})",
+            k.target,
+            part.name.as_deref().unwrap_or("part"),
+            if exploded { "exploded" } else { "severed" }
+        );
+        if !k.dressing {
+            if let Some(bridge) = rt.codemods.as_ref().and_then(|s| s.phase2a.as_ref()) {
+                bridge.part_lost(k, part.location(), exploded, part.node.as_deref());
+            }
+        }
+        out.write(Dismembered {
+            form_id: k.target.0,
+            data: data_id,
+            part: i,
+            location: part.location(),
+            exploded,
+            point: k.point,
+            dir: k.dir,
+            dressing: k.dressing,
+        });
     }
 }
 

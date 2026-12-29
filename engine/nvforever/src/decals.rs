@@ -391,7 +391,126 @@ pub fn quarter(k: u32) -> Affine2 {
 }
 
 /// An actor's drawn shape, for the line cast onto the body.
-type DrawnShape = (&'static RefVisual, &'static LimbShape, &'static Mesh3d, Option<&'static SkinnedMesh>, &'static GlobalTransform, &'static InheritedVisibility);
+pub(crate) type DrawnShape = (
+    &'static RefVisual,
+    &'static LimbShape,
+    &'static Mesh3d,
+    Option<&'static SkinnedMesh>,
+    &'static GlobalTransform,
+    &'static InheritedVisibility,
+);
+
+/// Shared shot and code-mod projection. The triangle normal faces the incoming ray.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn project_actor(
+    actor: u32,
+    point: Vec3,
+    normal_game: Vec3,
+    travel: Vec3,
+    root_place: &GlobalTransform,
+    shapes: &Query<DrawnShape>,
+    nodes: &Query<&GlobalTransform>,
+    meshes: &Assets<Mesh>,
+    binds: &Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>,
+    measure_miss: bool,
+) -> (Option<(Vec3, Vec3)>, u32, f32) {
+    let place = root_place.affine();
+    let to_game = place.inverse();
+    let shot = place.transform_vector3(travel).normalize_or_zero();
+    let dir = if shot == Vec3::ZERO {
+        -place
+            .transform_vector3(normal_game)
+            .normalize_or(Vec3::NEG_Z)
+    } else {
+        shot
+    };
+    let from = place.transform_point3(point) - dir * ACTOR_REACH;
+    let mut best: Option<(f32, Vec3)> = None;
+    let (mut tried, mut nearest) = (0u32, f32::INFINITY);
+    let at = place.transform_point3(point);
+    for (r, shape, mesh3d, skin, g, seen) in shapes {
+        if r.0 != actor || !seen.get() {
+            continue;
+        }
+        // Only a mesh still held in the main world can be read (one extracted to
+        // the render world panics on access): else the shape's own CPU copy.
+        let drawn = meshes.get(&mesh3d.0).filter(|m| {
+            m.asset_usage
+                .contains(bevy::asset::RenderAssetUsages::MAIN_WORLD)
+        });
+        // A shape drawn without triangles (an exploded part's) is not there.
+        if drawn.is_some_and(|m| m.indices().is_some_and(|i| i.is_empty())) {
+            continue;
+        }
+        let mats: Option<Vec<Mat4>> = match skin {
+            Some(sk) => {
+                let Some(inv) = binds.get(&sk.inverse_bindposes) else {
+                    continue;
+                };
+                sk.joints
+                    .iter()
+                    .zip(inv.iter())
+                    .map(|(&j, ib)| nodes.get(j).ok().map(|jg| jg.to_matrix() * *ib))
+                    .collect()
+            }
+            None => Some(vec![g.to_matrix()]),
+        };
+        let Some(mats) = mats else { continue };
+        let mesh = drawn
+            .filter(|m| m.attribute(Mesh::ATTRIBUTE_POSITION).is_some())
+            .unwrap_or(&shape.cpu);
+        tried += 1;
+        if measure_miss {
+            nearest = nearest
+                .min(nearest_vertex(mesh, skin.is_some(), &mats, at).unwrap_or(f32::INFINITY));
+        }
+        if let Some(h) = ray_shape(mesh, skin.is_some(), &mats, from, dir, 2.0 * ACTOR_REACH) {
+            if best.is_none_or(|b| h.0 < b.0) {
+                best = Some(h);
+            }
+        }
+    }
+    let surface = best.map(|(t, n)| {
+        (
+            to_game.transform_point3(from + dir * t),
+            to_game.transform_vector3(n).normalize_or(normal_game),
+        )
+    });
+    (surface, tried, nearest)
+}
+
+/// An explicit node name or the nearest skeleton bone, in the current pose.
+pub(crate) fn decal_bone(
+    actor: u32,
+    name: Option<&str>,
+    at: Vec3,
+    rigs: &Query<&ActorRig>,
+    nodes: &Query<&GlobalTransform>,
+) -> Option<(Entity, GlobalTransform)> {
+    rigs.iter()
+        .filter(|r| r.reference == actor)
+        .flat_map(|r| {
+            r.nodes
+                .iter()
+                .zip(&r.skel.names)
+                .filter_map(|(&entity, bone)| {
+                    let bone = bone.as_deref()?;
+                    let matches = match name {
+                        Some(name) => bone.eq_ignore_ascii_case(name),
+                        None => bone
+                            .get(..5)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("bip01")),
+                    };
+                    matches.then_some(entity)
+                })
+        })
+        .filter_map(|e| Some((e, *nodes.get(e).ok()?)))
+        .min_by(|a, b| {
+            a.1.translation()
+                .distance_squared(at)
+                .total_cmp(&b.1.translation().distance_squared(at))
+        })
+}
 
 #[allow(clippy::too_many_arguments)]
 fn place(
@@ -434,49 +553,22 @@ fn place(
                 continue;
             }
             // Onto the drawn body, along the shot (module notes).
-            let place = root_place.affine();
-            let to_game = place.inverse();
-            let shot = place.transform_vector3(Vec3::from_array(hit.dir)).normalize_or_zero();
-            let dir = if shot == Vec3::ZERO { -place.transform_vector3(normal_game).normalize_or(Vec3::NEG_Z) } else { shot };
-            let from = place.transform_point3(point) - dir * ACTOR_REACH;
-            let mut best: Option<(f32, Vec3)> = None;
-            let (mut tried, mut nearest) = (0u32, f32::INFINITY);
-            let at = place.transform_point3(point);
-            let (meshes, binds) = (&models.meshes, &models.bindposes);
-            for (r, shape, mesh3d, skin, g, seen) in &shapes {
-                if r.0 != actor || !seen.get() {
-                    continue;
-                }
-                // Only a mesh still held in the main world can be read (one extracted to
-                // the render world panics on access): else the shape's own CPU copy.
-                let drawn = meshes.get(&mesh3d.0).filter(|m| m.asset_usage.contains(bevy::asset::RenderAssetUsages::MAIN_WORLD));
-                // A shape drawn without triangles (an exploded part's) is not there.
-                if drawn.is_some_and(|m| m.indices().is_some_and(|i| i.is_empty())) {
-                    continue;
-                }
-                let mats: Option<Vec<Mat4>> = match skin {
-                    Some(sk) => {
-                        let Some(inv) = binds.get(&sk.inverse_bindposes) else { continue };
-                        sk.joints.iter().zip(inv.iter()).map(|(&j, ib)| nodes.get(j).ok().map(|jg| jg.to_matrix() * *ib)).collect()
-                    }
-                    None => Some(vec![g.to_matrix()]),
-                };
-                let Some(mats) = mats else { continue };
-                let mesh = drawn.filter(|m| m.attribute(Mesh::ATTRIBUTE_POSITION).is_some()).unwrap_or(&shape.cpu);
-                tried += 1;
-                if st.off_body < MISSES_LOGGED {
-                    nearest = nearest.min(nearest_vertex(mesh, skin.is_some(), &mats, at).unwrap_or(f32::INFINITY));
-                }
-                if let Some(h) = ray_shape(mesh, skin.is_some(), &mats, from, dir, 2.0 * ACTOR_REACH) {
-                    if best.is_none_or(|b| h.0 < b.0) {
-                        best = Some(h);
-                    }
-                }
-            }
+            let (best, tried, nearest) = project_actor(
+                actor,
+                point,
+                normal_game,
+                Vec3::from_array(hit.dir),
+                root_place,
+                &shapes,
+                &nodes,
+                &models.meshes,
+                &models.bindposes,
+                st.off_body < MISSES_LOGGED,
+            );
             match best {
-                Some((t, n)) => {
-                    point = to_game.transform_point3(from + dir * t);
-                    normal_game = to_game.transform_vector3(n).normalize_or(normal_game);
+                Some((p, n)) => {
+                    point = p;
+                    normal_game = n;
                 }
                 // No drawn shape at all (the player in first person): no body, as before.
                 None if tried == 0 => {
@@ -504,13 +596,14 @@ fn place(
         let bone = match hit.actor {
             None => None,
             Some(actor) => {
-                let near = rigs.iter().filter(|r| r.reference == actor).flat_map(|r| {
-                    r.nodes.iter().enumerate().filter(|(i, _)| r.skel.names.get(*i).and_then(|n| n.as_deref()).is_some_and(|n| n.to_ascii_lowercase().starts_with("bip01"))).map(|(_, &e)| e)
-                });
-                let at = root_place.transform_point(point);
-                let nearest = near.filter_map(|e| Some((e, nodes.get(e).ok()?))).min_by(|a, b| a.1.translation().distance_squared(at).total_cmp(&b.1.translation().distance_squared(at)));
-                match nearest {
-                    Some((e, g)) => Some((e, *g)),
+                match decal_bone(
+                    actor,
+                    None,
+                    root_place.transform_point(point),
+                    &rigs,
+                    &nodes,
+                ) {
+                    Some(bone) => Some(bone),
                     None => {
                         st.no_body += 1;
                         continue;
@@ -570,6 +663,7 @@ fn place(
             extension: ForwardDecalMaterialExt {
                 depth_fade_factor: if hit.actor.is_some() { data.depth.clamp(1.0, ACTOR_DEPTH) } else { data.depth.max(MIN_DEPTH) },
                 front_fade_factor: front_fade(hit.actor.is_some()),
+                liquid_depth: None,
                 // A placed pool can have a thin physics volume above its bed. Its
                 // visible surface still refracts marks deeper than the volume [design].
                 before_transmission: hit.actor.is_none()

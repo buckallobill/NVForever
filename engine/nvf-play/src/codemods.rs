@@ -1310,6 +1310,7 @@ pub fn restore_place_key_from_records(
 }
 
 pub(crate) struct Session {
+    pub(crate) phase2a: Option<crate::codemod_p2a::Phase2aBridge>,
     pub(crate) host: Option<Arc<Mutex<Host>>>,
     parked: Records,
     pub(crate) parked_objects: Option<crate::save::OwnedObjects>,
@@ -1364,6 +1365,7 @@ impl Session {
             pinned: BTreeMap::new(),
             load_order: Vec::new(),
             dependents: BTreeMap::new(),
+            phase2a: launch.and_then(|l| l.phase2a.clone()),
             phase2c: launch.and_then(|l| l.phase2c.clone()),
             phase2c1: launch.and_then(|l| l.phase2c1.clone()),
             phase3g: launch.and_then(|l| l.phase3g.clone()),
@@ -1613,6 +1615,46 @@ impl Session {
     pub(crate) fn set_held(&self, held: bool) {
         if let Some(host) = &self.host {
             host.lock().unwrap().set_held(held);
+        }
+    }
+
+    pub(crate) fn deliver_effects(
+        &self,
+        game: &mut Game<'_>,
+        sfx: Option<&crate::sfx::Sfx>,
+        parts: Option<&crate::hitvol::ActorParts>,
+        combat: Option<&crate::combat::Combat>,
+    ) {
+        use fnv_codemod::phase2a::EffectEvent;
+        let (Some(bridge), Some(host)) = (&self.phase2a, &self.host) else {
+            return;
+        };
+        for (owner, mut batch) in bridge.take_effects() {
+            for event in &mut batch {
+                let EffectEvent::Impact(e) = event else {
+                    continue;
+                };
+                let actor = FormId(e.target);
+                e.victim_kind = game.effect_profile(actor).map(|p| p.kind);
+                if e.bone.is_none() && e.body_part >= 0 {
+                    e.bone = parts
+                        .and_then(|p| p.data_of(e.target))
+                        .and_then(|id| combat?.forms.body_parts.get(&id))
+                        .and_then(|data| {
+                            data.parts
+                                .iter()
+                                .find(|part| part.location() == e.body_part)
+                        })
+                        .and_then(|part| part.node.clone());
+                }
+                e.material = fnv_game::functions::base_of(game, actor)
+                    .and_then(|b| game.template_source_id(b, actor, |d| d.template_model))
+                    .and_then(|b| sfx?.forms.actor_material(b))
+                    .unwrap_or("organic");
+            }
+            host.lock()
+                .unwrap()
+                .dispatch_effect_events(game, &owner, batch);
         }
     }
 

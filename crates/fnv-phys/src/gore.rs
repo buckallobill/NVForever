@@ -40,6 +40,85 @@ pub struct GoreStart {
 pub const GORE_FRICTION: f32 = 0.8;
 pub const GORE_RESTITUTION: f32 = 0.25;
 
+/// A dynamic actor fragment or a rigid body separated from a ragdoll.
+#[derive(Clone, Copy)]
+pub enum Fragment {
+    Piece(u32),
+    Limb { actor: u32, body: usize },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FragmentContact {
+    pub point: [f32; 3],
+    pub normal: [f32; 3],
+}
+
+impl PhysWorld {
+    /// Read the existing narrow phase. A contact with another actor or fragment
+    /// is not a floor or wall. Normals point from the environment into the piece.
+    pub fn fragment_state(
+        &self,
+        fragment: Fragment,
+    ) -> Option<(BodyState, Option<FragmentContact>)> {
+        let handle = match fragment {
+            Fragment::Piece(id) => *self.gore.get(&id)?,
+            Fragment::Limb { actor, body } => self
+                .ragdolls
+                .get(&actor)?
+                .bodies
+                .get(body)
+                .copied()
+                .flatten()?,
+        };
+        let body = self.w.bodies.get(handle)?;
+        let state = body_state(body, self.k);
+        let mut best = None;
+        let mut depth = f32::INFINITY;
+        for &c in body.colliders() {
+            for pair in self
+                .w
+                .contact_pairs_with(c)
+                .filter(|p| p.has_any_active_contact())
+            {
+                let first = pair.collider1 == c;
+                let Some(other) = self.w.colliders.get(if first {
+                    pair.collider2
+                } else {
+                    pair.collider1
+                }) else {
+                    continue;
+                };
+                if matches!(
+                    Owner::decode(other.user_data),
+                    Some(Owner::Actor { .. } | Owner::Character { .. })
+                ) {
+                    continue;
+                }
+                let Some((m, p)) = pair.find_deepest_contact() else {
+                    continue;
+                };
+                if p.dist >= depth {
+                    continue;
+                }
+                let point =
+                    other
+                        .position()
+                        .transform_point(if first { p.local_p2 } else { p.local_p1 })
+                        / self.k;
+                let normal = if first { -m.data.normal } else { m.data.normal };
+                if point.is_finite() && normal.is_finite() && normal.length_squared() > 0.5 {
+                    depth = p.dist;
+                    best = Some(FragmentContact {
+                        point: point.to_array(),
+                        normal: normal.to_array(),
+                    });
+                }
+            }
+        }
+        Some((state, best))
+    }
+}
+
 impl PhysWorld {
     /// Add (or replace) a gore piece.
     pub fn add_gore(&mut self, s: &GoreStart) {
@@ -105,4 +184,37 @@ impl PhysWorld {
     pub(crate) fn is_gore(owner: Option<Owner>) -> bool {
         matches!(owner, Some(Owner::Actor { part: GORE_PART, .. }))
     }
+}
+
+#[test]
+fn fragment_contacts_use_the_world_side_in_game_units() {
+    let mut world = PhysWorld::new(crate::PhysParams::default());
+    world.add_terrain(
+        (0, 0),
+        &vec![0.0; fnv_world::land::SIDE * fnv_world::land::SIDE],
+    );
+    world.add_gore(&GoreStart {
+        id: 17,
+        actor: 2,
+        translation: [311., 271., 15.],
+        rotation: [1., 0., 0., 0., 1., 0., 0., 0., 1.],
+        half_extents: [3.; 3],
+        center: [0.; 3],
+        mass: 0.5,
+        linvel: [0.; 3],
+        angvel: [0.; 3],
+    });
+    let piece = Fragment::Piece(17);
+    assert!(world.fragment_state(piece).unwrap().1.is_none());
+    let hit = (0..180)
+        .find_map(|_| {
+            world.step();
+            world.fragment_state(piece)?.1
+        })
+        .expect("a falling fragment meets the flat terrain");
+    assert!(hit.normal[2] > 0.99);
+    assert!(hit.point[2].abs() < 0.5);
+    assert!((hit.point[0] - 311.).abs() < 6.);
+    world.remove_gore(17);
+    assert!(world.fragment_state(piece).is_none());
 }

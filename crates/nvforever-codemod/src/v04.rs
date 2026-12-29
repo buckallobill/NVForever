@@ -280,6 +280,7 @@ pub trait CodeModV04 {
     fn on_sounds_stop(_ids: Vec<SoundId>) {}
 
     fn on_event_v04(_event: EventV04) {}
+    fn on_effect_events(_batch: Vec<events_v04::EffectEvent>) {}
 }
 
 /// Export one API 0.4 guest entry point from a `cdylib`. Keep the invocation
@@ -386,6 +387,9 @@ macro_rules! export_codemod_v04 {
             }
             fn on_sounds_stop(ids: Vec<$crate::v031::SoundId>) {
                 <$guest as $crate::v04::CodeModV04>::on_sounds_stop(ids);
+            }
+            fn on_effect_events(batch: Vec<$crate::v04::events_v04::EffectEvent>) {
+                <$guest as $crate::v04::CodeModV04>::on_effect_events(batch);
             }
             fn on_event_v04(event: $crate::v04::EventV04) {
                 <$guest as $crate::v04::CodeModV04>::on_event_v04(event);

@@ -269,6 +269,108 @@ are Wasm-only.
 - Subscribe to `events-v04::dialogue-choice` and `dialogue-closed`. Modal input
   leases always release cleanly on close, `Esc`, interrupt, or mod unload.
 
+## Local impacts and surface marks
+
+[design] API 0.4 adds methods to `actors`, `combat` and `vfx`. Positions, normals and
+velocities are in game space, with distances in game units and time in seconds. The
+observations and visuals stay local. No save record or network message is added.
+
+### Observing an actor (`game.read`)
+
+`actors.effect_profile(ref)` returns the current loaded actor's `child` flag and
+`kind` (`human`, `ghoul`, `mutant`, `creature` or `robot`). A missing subject,
+unresolved traits, unreadable race flags or unknown creature type can give `nil`.
+Treat that as unknown. A creature without a race has no Child race flag. NPCs use
+the live race, including overrides, with ghoul races recognized by editor ID.
+`fluid` is reserved and currently nil.
+
+Register one gameplay callback per method. A replacement takes over and passing
+`nil` unsubscribes. Successful registration returns true. The host batches up to
+128 observations per owner between gameplay deliveries, dropping excess records.
+These callbacks observe resolved actions and have no damage decision return value.
+
+* `combat.on_impact(cb)` supplies the fields of `PreDamageEvent` plus `damage`
+  (dealt), optional `weapon_kind` (numeric weapon animation type), `unarmed`,
+  `body_part` (location, negative if unknown), `material` (actor impact material,
+  default organic), optional `victim_kind`, `direction` and `bone`, and flags
+  `severed` and `exploded`. A missing contact can fall back to the victim position
+  and travel from the blast or source. Each newly lost part can produce a record.
+  An unmatched part removal has kind `other` and zero damage. Avoid adding up
+  these observations as a damage total. No exit, swing or retained-joint data is
+  inferred. Co-op coverage is limited to hits resolved here.
+* `combat.on_fragment_motion(cb)` reports `actor`, `id`, centre `point`,
+  `velocity`, optional `body_part` and `landed` (touching the environment) at
+  first observation and after a unit of travel. Key by actor and ID together.
+  IDs are local to the simulated piece or separated ragdoll body.
+* `combat.on_fragment_contact(cb)` reports the surface `point` and outward
+  `normal` with those fields on contact, recontact and after four units of
+  contact displacement. A wall can count. At most 128 bodies are sampled per
+  observed physics step across mods. Short contacts between samples can be missed.
+
+### Drawing and replacing marks (`vfx.draw`)
+
+`vfx.set_default_impacts_hidden(kind, hidden)` accepts `"blood_spray"`,
+`"blood_world"`, `"blood_body"` or `"blood"` for all three. It changes future
+built-in effects on known non-child organic subjects. Other owners keep their
+own choices. Passing false clears the requested bits for the caller. Unload
+clears all its choices. Existing marks, sounds and damage are unaffected.
+
+`vfx.spawn_decal(spec)` accepts the following optional fields on the existing
+`DecalSpec`. `vfx.spawn_actor_decal(ref, spec)` supplies `actor` and
+`vfx.spawn_material_decal(spec, normal_map, orm, gloss)` supplies the three
+material fields. All three return the same kind of owned handle.
+
+* `actor` casts from the supplied position along the inward direction
+  (`-normal`) onto visible posed triangles. The mark follows `bone` (name,
+  case insensitive, up to 128 bytes) or the closest Bip01 joint. It follows
+  that joint through animation and ragdoll. It can slide on a bending surface.
+* For a world mark use a surface point and normal from a ray or contact. The
+  forward decal projects onto rendered depth along that normal. `thickness`
+  controls projection depth (0.05–128, default 4, capped at 4 on actors).
+  Setting `gloss` on a world mark selects liquid shading. Depth reconstructs the
+  receiving surface, darkening low areas and leaving a thinner film on rises.
+  The effect does not simulate flow.
+* `age` and `grow_secs` are 0–600, default zero. The side grows linearly to
+  `size` over `grow_secs`. Initial age must precede any positive `lifetime_secs`.
+  `vfx.update_decal` changes alpha, scale relative to the growing side, rotation
+  or position. A new position moves the projector without another surface cast.
+* Supply a colour `texture`, optional tangent-space `normal_map` and optional
+  linear `orm` (red occlusion, green roughness, blue metallic). `gloss` ranges
+  from 0 to 1 and sets the roughness factor to max(0.089, 1 − gloss). PNG and
+  DDS paths stay under package `assets/`. Each file is limited to 16 MiB and
+  2048 pixels per axis. A package caches 64 images shared with particles.
+  Colour and linear reads of one file count separately.
+
+```luau
+function on_init()
+    assert(combat.on_fragment_contact(function(hit)
+        local subject = actors.effect_profile(hit.actor)
+        if not subject or subject.child then return end
+        vfx.spawn_decal({
+            position = hit.point, normal = hit.normal, size = 8,
+            texture = "assets/mud.png", gloss = 0.65, thickness = 2,
+            grow_secs = 0.4, lifetime_secs = 8,
+        })
+    end))
+end
+```
+
+A handle confirms the request was queued. A projection miss, missing joint,
+unavailable albedo or full renderer retires an extended request. Missing optional
+maps are omitted. Use `mod_scope.release_handle(h)` to end a mark early.
+Extended spawns require fewer than 64 owned decals, and the renderer admits 128
+code-mod decals overall. Changing location or losing a parent ends the extended
+mark. Owner retirement releases remaining marks and subscriptions.
+
+`vfx.burst_particles`, `vfx.spawn_particle_emitter` and
+`vfx.update_particle_emitter` use the supplied `texture` on world and bone
+billboards. Missing images use the shared puff. Up to 512 textured particles
+per owner share the 1024 particle and dust slots.
+
+Rust guests use `events_v04::effect_profile`, `events_v04::observe_effects` and
+`CodeModV04::on_effect_events`. The rendering imports are
+`vfx_render_v04::spawn_surface_decal` and `set_default_impacts_hidden`.
+
 ## Balance ring (`balance-game`, `ui.menus`)
 
 `ui_menus.balance_start(spec)` puts a ring on the screen with a small circle the

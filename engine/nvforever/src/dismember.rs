@@ -36,6 +36,10 @@ use fnv_phys::gore::GoreStart;
 use fnv_sim::FormId;
 use nvf_assets::actor::{dismember_mesh, sever_mesh, skin_weights, LimbShape};
 use nvf_assets::model::{ModelCtx, PreparedModel};
+use nvf_play::codemod_p2a::{
+    fnv_codemod::phase2a::{FragmentSample, OBSERVE_CONTACT, OBSERVE_MOTION},
+    Phase2aBridge,
+};
 use nvf_play::combat::{Combat, ExplosionFx, ExplosionLook, ImpactFx};
 use nvf_play::dismember::Dismembered;
 use nvf_play::phys::PhysState;
@@ -77,6 +81,7 @@ struct CutMesh(AssetId<Mesh>);
 /// A flying piece of gore.
 #[derive(Component)]
 struct GorePiece {
+    location: Option<i32>,
     id: u32,
     actor: u32,
     /// It has come to rest (and been measured, [`move_pieces`]).
@@ -170,6 +175,15 @@ impl Plugin for DismemberPlugin {
             .add_systems(
                 Update,
                 dressing_busy.after(throw_gore).after(move_pieces).after(nvf_play::PlaySet::Activation).run_if(resource_exists::<nvf_play::dismember::Dressing>),
+            )
+            .add_systems(
+                Update,
+                observe_fragments
+                    .after(move_pieces)
+                    .after(cut_ragdolls)
+                    .run_if(fragment_observers)
+                    .run_if(resource_exists::<PhysState>)
+                    .run_if(resource_exists::<Combat>),
             )
             .add_systems(Last, report);
     }
@@ -565,6 +579,153 @@ fn apply_skins(
     }
 }
 
+fn fragment_observers(bridge: Option<Res<Phase2aBridge>>) -> bool {
+    bridge.is_some_and(|b| b.effect_mask() & (OBSERVE_CONTACT | OBSERVE_MOTION) != 0)
+}
+
+#[derive(Default)]
+struct FragmentTrack {
+    last_touch: Option<Vec3>,
+    last_position: Option<Vec3>,
+    seen: u64,
+}
+
+impl FragmentTrack {
+    /// Skip stationary samples. A bounce starts a new contact even at the same spot.
+    fn contact(&mut self, point: Option<Vec3>) -> bool {
+        let Some(at) = point else {
+            self.last_touch = None;
+            return false;
+        };
+        if self
+            .last_touch
+            .is_some_and(|p| p.distance_squared(at) < 16.0)
+        {
+            return false;
+        }
+        self.last_touch = Some(at);
+        true
+    }
+}
+
+#[derive(Default)]
+struct FragmentTracks {
+    step: Option<u64>,
+    location: Option<nvf_play::Location>,
+    by_piece: HashMap<(u32, u32), FragmentTrack>,
+}
+
+/// The piece's own id or the actor's ragdoll body number with bit 31 set.
+/// Sample once per changed physics step, never on the render-only frames between.
+fn observe_fragments(
+    bridge: Res<Phase2aBridge>,
+    phys: Res<PhysState>,
+    combat: Res<Combat>,
+    pieces: Query<&GorePiece>,
+    corpses: Query<(&ActorRig, &Corpse, Option<&LimbRig>)>,
+    script: Option<Res<ScriptState>>,
+    location: Option<Res<nvf_play::Location>>,
+    mut tracks: Local<FragmentTracks>,
+) {
+    use fnv_phys::gore::Fragment;
+    let step = phys.world.steps();
+    if tracks.location != location.as_deref().copied() {
+        tracks.location = location.as_deref().copied();
+        tracks.by_piece.clear();
+        tracks.step = None;
+    }
+    if tracks.step == Some(step) {
+        return;
+    }
+    if tracks.step.is_some_and(|s| s > step) {
+        tracks.by_piece.clear();
+    }
+    tracks.step = Some(step);
+    let mask = bridge.effect_mask();
+    let mut sampled = 0;
+    let mut observe = |actor, id, location, key| {
+        if sampled >= 128 {
+            return;
+        }
+        let Some((state, contact)) = phys.world.fragment_state(key) else {
+            return;
+        };
+        sampled += 1;
+        let track = tracks.by_piece.entry((actor, id)).or_default();
+        track.seen = step;
+        let sample = FragmentSample {
+            actor,
+            id,
+            point: state.translation,
+            velocity: state.linvel,
+            normal: None,
+            body_part: Some(location),
+            landed: contact.is_some(),
+        };
+        if mask & OBSERVE_CONTACT != 0 && track.contact(contact.map(|h| Vec3::from(h.point))) {
+            if let Some(hit) = contact {
+                bridge.fragment(FragmentSample {
+                    point: hit.point,
+                    normal: Some(hit.normal),
+                    ..sample
+                });
+            }
+        }
+        let pos = Vec3::from(state.translation);
+        if mask & OBSERVE_MOTION != 0
+            && track
+                .last_position
+                .is_none_or(|p| p.distance_squared(pos) >= 1.0)
+        {
+            track.last_position = Some(pos);
+            bridge.fragment(sample);
+        }
+    };
+    for piece in &pieces {
+        if let Some(location) = piece.location {
+            observe(piece.actor, piece.id, location, Fragment::Piece(piece.id));
+        }
+    }
+    if let Some(rt) = script.as_deref().and_then(|s| s.rt.as_ref()) {
+        for (rig, corpse, limb) in &corpses {
+            if !corpse.live {
+                continue;
+            }
+            let actor = rig.reference;
+            for (location, exploded) in rt.game.limbs_gone(FormId(actor)) {
+                if exploded {
+                    continue;
+                }
+                let Some(data) = body_parts(&combat, rig, limb) else {
+                    continue;
+                };
+                let nodes = part_nodes(rig, data, location);
+                for (body, node) in corpse.body_bones().iter().enumerate() {
+                    if nodes.contains(node) {
+                        observe(
+                            actor,
+                            0x8000_0000 | body as u32,
+                            location,
+                            Fragment::Limb { actor, body },
+                        );
+                    }
+                }
+            }
+        }
+    }
+    tracks.by_piece.retain(|_, entry| entry.seen == step);
+}
+
+#[test]
+fn rolling_contacts_are_spaced_and_bounces_rearm() {
+    let mut track = FragmentTrack::default();
+    assert!(track.contact(Some(Vec3::ZERO)));
+    assert!(!track.contact(Some(Vec3::X)));
+    assert!(track.contact(Some(4.0 * Vec3::X)));
+    assert!(!track.contact(None));
+    assert!(track.contact(Some(4.0 * Vec3::X)));
+}
+
 /// Cut each severed part's ragdoll bodies from the rest (idempotent; again after the
 /// ragdoll is built anew).
 fn cut_ragdolls(script: Option<Res<ScriptState>>, combat: Res<Combat>, corpses: Query<(&ActorRig, &Corpse, Option<&LimbRig>)>, mut phys: ResMut<PhysState>, mut gore: ResMut<Gore>) {
@@ -717,11 +878,29 @@ fn throw_gore(
             let base = sim.base_of(e.form_id).map(|b| script.as_deref().and_then(|s| s.rt.as_ref()).map_or(b, |rt| { let (seed, at) = sim.pick(&rt.game, r); rt.game.runtime_template_source_id(b, seed, at, |d| d.template_model).unwrap_or(b) }));
             let material = base.and_then(|b| s.forms.actor_material(b)).unwrap_or("organic");
             if let Some(impact) = s.forms.impact_id(set, material) {
+                use nvf_play::codemod_p2a::fnv_codemod::phase2a::{HIDE_SPRAY, HIDE_WORLD};
+                let mask =
+                    nvf_play::combat::hidden_impacts(script.as_deref(), &sim, e.form_id, material);
                 for k in 0..decals.min(MAX_BLOOD) {
                     let along = if e.dressing { Vec3::NEG_Z * 2.0 } else { Vec3::from(e.dir) * 0.5 };
                     let d = (random_dir(&mut gore.rng) + along).normalize_or_zero();
-                    let shooter = if e.dressing { FormId(0) } else { FormId(e.form_id) };
-                    impacts.write(ImpactFx { impact, shooter, point: (at + d * 4.0).to_array(), normal: (-d).to_array(), dir: d.to_array(), actor: None, no_spray: false, no_decal: false, splatter: e.dressing, shot: None });
+                    let shooter = if e.dressing {
+                        FormId(0)
+                    } else {
+                        FormId(e.form_id)
+                    };
+                    impacts.write(ImpactFx {
+                        impact,
+                        shooter,
+                        point: (at + d * 4.0).to_array(),
+                        normal: (-d).to_array(),
+                        dir: d.to_array(),
+                        actor: None,
+                        no_spray: mask & HIDE_SPRAY != 0,
+                        no_decal: mask & HIDE_WORLD != 0,
+                        splatter: e.dressing,
+                        shot: None,
+                    });
                     if k == 0 && !e.dressing {
                         if let Some(i) = s.forms.impacts.get(&impact) {
                             for sound in i.sound_1.into_iter().chain(i.sound_2) {
@@ -735,7 +914,22 @@ fn throw_gore(
         // The pieces, at the size the actor is drawn: the reference's scale times a
         // creature's base scale (#1587: giant ants threw pieces at a full ant's size).
         let actor_scale = sim.ref_scale(e.form_id) * rig.map_or(1.0, |r| r.base_scale);
-        let (thrown, farthest, lowest) = throw_pieces(&mut commands, world_root, &models.meshes, &mut phys, &mut gore, e.form_id, origin, frame, actor_scale, &wanted, &loaded, (!e.dressing).then_some(Vec3::from(e.dir)), true);
+        let (thrown, farthest, lowest) = throw_pieces(
+            &mut commands,
+            world_root,
+            &models.meshes,
+            &mut phys,
+            &mut gore,
+            e.form_id,
+            origin,
+            frame,
+            actor_scale,
+            &wanted,
+            &loaded,
+            (!e.dressing).then_some(Vec3::from(e.dir)),
+            true,
+            Some(e.location),
+        );
         gore.thrown += thrown;
         gore.landed.entry(e.form_id).or_default().thrown += thrown;
         while gore.pieces.len() > MAX_PIECES {
@@ -783,6 +977,7 @@ fn throw_pieces(
     loaded: &[Option<Arc<PreparedModel>>],
     dir: Option<Vec3>,
     bound: bool,
+    location: Option<i32>,
 ) -> (u32, f32, f32) {
     let mut thrown = 0;
     let mut farthest = 0.0f32;
@@ -813,7 +1008,24 @@ fn throw_pieces(
                 angvel: spin.to_array(),
                 mass: PIECE_MASS,
             });
-            let holder = commands.spawn((Transform::from_translation(t).with_rotation(q).with_scale(Vec3::splat(k)), Visibility::Inherited, ChildOf(world_root), GorePiece { id, actor: owner, settled: false, start: t, bound, laid: dir.is_none().then(|| phys.world.steps()) })).id();
+            let holder = commands
+                .spawn((
+                    Transform::from_translation(t)
+                        .with_rotation(q)
+                        .with_scale(Vec3::splat(k)),
+                    Visibility::Inherited,
+                    ChildOf(world_root),
+                    GorePiece {
+                        id,
+                        location,
+                        actor: owner,
+                        settled: false,
+                        start: t,
+                        bound,
+                        laid: dir.is_none().then(|| phys.world.steps()),
+                    },
+                ))
+                .id();
             farthest = farthest.max(t.distance(origin));
             lowest = lowest.min(t.z);
             for (rel, si) in shapes {
@@ -867,7 +1079,22 @@ fn throw_object_debris(
         // Debris that outlives its reference (a blown-up turret's, which is removed) belongs
         // to nobody: the crosshair names no piece of it and it opens no inventory [design].
         let owner = if d.outlives { 0 } else { d.reference.0 };
-        let (thrown, farthest, _) = throw_pieces(&mut commands, world_root, &models.meshes, &mut phys, &mut gore, owner, at, Mat3::IDENTITY, 1.0, &wanted, &loaded, Some(Vec3::ZERO), !d.outlives);
+        let (thrown, farthest, _) = throw_pieces(
+            &mut commands,
+            world_root,
+            &models.meshes,
+            &mut phys,
+            &mut gore,
+            owner,
+            at,
+            Mat3::IDENTITY,
+            1.0,
+            &wanted,
+            &loaded,
+            Some(Vec3::ZERO),
+            !d.outlives,
+            None,
+        );
         gore.thrown += thrown;
         while gore.pieces.len() > MAX_PIECES {
             let (id, ent) = gore.pieces.remove(0);

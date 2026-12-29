@@ -158,7 +158,12 @@ declare quests: {
     stop: (id: FormId) -> (),
 }
 
+export type EffectProfile = {
+    child: boolean, kind: "human" | "ghoul" | "mutant" | "creature" | "robot", fluid: string?,
+}
 declare actors: {
+    -- 0.4 game.read. Unknown or unloaded subjects return nil.
+    effect_profile: (actor: FormId) -> (EffectProfile?, HostError?),
     get_position: (actor: FormId) -> (Vec3?, HostError?),
     get_heading: (actor: FormId) -> (number?, HostError?),
     get_equipped_weapon: (actor: FormId) -> (FormId?, HostError?),
@@ -325,6 +330,10 @@ export type ParticleEmitterSpec = {
 }
 
 export type DecalSpec = {
+    -- 0.4 vfx.draw. Project onto an actor or onto the world along -normal.
+    actor: FormId?, bone: string?, age: number?, grow_secs: number?, thickness: number?,
+    -- Supplying gloss on a world mark selects liquid shading. Maps use linear RGB.
+    normal_map: string?, orm: string?, gloss: number?,
     position: Vec3,
     normal: Vec3,
     size: number,
@@ -466,6 +475,9 @@ declare vfx: {
     -- API 0.3.1, vfx.draw. Absolute alpha, scale relative to spawn size, rotation in radians.
     update_decal: (handle: OwnedHandle, patch: { alpha: number?, scale: number?, position: Vec3?, rotation: number? }) -> (boolean?, HostError?),
     spawn_decal: (spec: DecalSpec) -> (OwnedHandle?, HostError?),
+    spawn_actor_decal: (actor: FormId, spec: DecalSpec) -> (OwnedHandle?, HostError?),
+    spawn_material_decal: (spec: DecalSpec, normal_map: string, orm: string, gloss: number) -> (OwnedHandle?, HostError?),
+    set_default_impacts_hidden: (kind: "blood" | "blood_spray" | "blood_world" | "blood_body", hidden: boolean) -> (boolean?, HostError?),
     set_post_process_layer: (spec: LayerSpec, patch: PostProcessPatch) -> (boolean?, HostError?),
     clear_post_process_layer: (name: string) -> (boolean?, HostError?),
     spawn_mesh_instance: (spec: MeshInstanceSpec) -> (OwnedHandle?, HostError?),
@@ -808,6 +820,14 @@ export type PreDamageEvent = {
     damage_kind: DamageKind, is_critical: boolean, is_headshot: boolean, hit_pos: Vec3?,
     blast_center: Vec3?, source_pos: Vec3?, victim_pos: Vec3?,
 }
+export type ActorImpact = PreDamageEvent & {
+    damage: number, weapon_kind: number?, unarmed: boolean, body_part: number, material: string,
+    victim_kind: string?, direction: Vec3?, bone: string?, severed: boolean, exploded: boolean,
+}
+export type FragmentSample = {
+    actor: FormId, id: number, point: Vec3, velocity: Vec3, body_part: number?, landed: boolean,
+}
+export type FragmentContact = FragmentSample & { normal: Vec3 }
 export type DamageDecision = {
     scale: number?, flat_delta: number?, cancel: boolean?, reflect_to_attacker: number?,
 }
@@ -855,6 +875,10 @@ declare hud_overlay: {
 }
 
 declare combat: {
+    -- 0.4 game.read. Pass nil to unsubscribe.
+    on_impact: (cb: ((e: ActorImpact) -> ())?) -> (boolean?, HostError?),
+    on_fragment_contact: (cb: ((e: FragmentContact) -> ())?) -> (boolean?, HostError?),
+    on_fragment_motion: (cb: ((e: FragmentSample) -> ())?) -> (boolean?, HostError?),
     subscribe_pre_damage: () -> (boolean?, HostError?),
     unsubscribe_pre_damage: () -> (boolean?, HostError?),
     on_pre_damage: (cb: (event: PreDamageEvent) -> DamageDecision?) -> (boolean?, HostError?),

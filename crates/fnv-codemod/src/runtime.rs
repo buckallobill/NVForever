@@ -2047,6 +2047,10 @@ impl Host {
             .get_func(&mut store, "on-event-v031")
             .map(|f| f.typed(&store))
             .transpose()?;
+        let on_effect_events = instance
+            .get_func(&mut store, "on-effect-events")
+            .map(|f| f.typed(&store))
+            .transpose()?;
         let on_event_v04 = instance
             .get_func(&mut store, "on-event-v04")
             .map(|f| f.typed(&store))
@@ -2162,6 +2166,7 @@ impl Host {
             on_event_v03,
             on_pipboy_input,
             on_event_v031,
+            on_effect_events,
             on_event_v04,
             on_interop_call,
             on_pre_damage,
@@ -2844,6 +2849,34 @@ impl Host {
                 && data.permissions.contains("events") && data.scope.owner == *owner
         })) {
             let _ = self.run_gameplay(index, Some(game), GuestCall::PipboyInput(action.to_owned()));
+        }
+    }
+
+    /// One bounded batch for a subscriber, never forwarded to a replacement generation.
+    pub fn dispatch_effect_events(
+        &mut self,
+        game: &mut Game<'_>,
+        owner: &crate::modifiers::OwnerScope,
+        batch: Vec<crate::phase2a::EffectEvent>,
+    ) {
+        if batch.is_empty() || self.held || !self.call_stack.is_empty() {
+            return;
+        }
+        if let Some(index) = self.mods.iter().position(|m| {
+            m.gameplay.as_ref().is_some_and(|tier| {
+                let data = tier.store.data();
+                tier.on_effect_events.is_some()
+                    && data.api >= ApiVersion::V04
+                    && data.permissions.contains("game.read")
+                    && data.scope.owner == *owner
+            })
+        }) {
+            let events = batch
+                .into_iter()
+                .take(crate::phase2a::MAX_EFFECT_EVENTS)
+                .map(v04::effect_event)
+                .collect();
+            let _ = self.run_gameplay(index, Some(game), GuestCall::EffectEvents(events));
         }
     }
 
@@ -3935,6 +3968,7 @@ struct Tier {
     on_event_v03: Option<TypedFunc<(v03::events_v03::EventV03,), ()>>,
     on_pipboy_input: Option<TypedFunc<(String,), ()>>,
     on_event_v031: Option<TypedFunc<(v031::events_v031::ExtensionEvent,), ()>>,
+    on_effect_events: Option<v04::EffectEventsFunc>,
     on_event_v04: Option<v04::EventV04Func>,
     on_interop_call: Option<InteropCallFunc>,
     on_pre_damage: Option<

@@ -228,6 +228,7 @@ pub(super) enum GuestCall<'a> {
     PipboyInput(String),
     EventV031(super::v031::events_v031::ExtensionEvent),
     EventV04(super::v04::events_v04::EventV04),
+    EffectEvents(Vec<super::v04::events_v04::EffectEvent>),
     PreDamage(
         super::v02::combat_pipeline::PreDamageEvent,
         super::v02::combat_pipeline::DamageOrigins,
@@ -255,7 +256,11 @@ impl GuestCall<'_> {
         match self {
             // A mod switched on in the pause menu is told of the game it joins there.
             Self::Event(e) => !matches!(e, events::Event::GameLoaded),
-            Self::Tick | Self::EventV02(_) | Self::EventV031(_) | Self::EventV04(_) => true,
+            Self::Tick
+            | Self::EventV02(_)
+            | Self::EventV031(_)
+            | Self::EventV04(_)
+            | Self::EffectEvents(_) => true,
             Self::EventV03(e) => !matches!(e, super::v03::events_v03::EventV03::UiMenu(_)),
             Self::GameLoaded
             | Self::Config(_)
@@ -284,6 +289,7 @@ impl GuestCall<'_> {
             Self::EventV03(_) => "on-event-v03",
             Self::EventV031(_) => "on-event-v031",
             Self::EventV04(_) => "on-event-v04",
+            Self::EffectEvents(_) => "on-effect-events",
             Self::PreDamage(..) => "on-pre-damage",
             Self::DialogueChoice(_) => "on-dialogue-choice",
             Self::Hook(..) => "on-hook",
@@ -371,6 +377,11 @@ impl GuestCall<'_> {
             Self::EventV031(event) => {
                 if let Some(f) = tier.on_event_v031 {
                     f.call_async(&mut tier.store, (event,)).await?;
+                }
+            }
+            Self::EffectEvents(batch) => {
+                if let Some(f) = tier.on_effect_events {
+                    f.call_async(&mut tier.store, (batch,)).await?;
                 }
             }
             Self::EventV04(event) => {

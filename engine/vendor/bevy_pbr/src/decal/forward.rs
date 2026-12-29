@@ -98,6 +98,11 @@ pub struct ForwardDecalMaterialExt {
     /// it. `None`: `depth_fade_factor`, as upstream (both sides alike). A body lying over a
     /// ground decal stands in front of its plane, so a small value keeps the decal off it.
     pub front_fade_factor: Option<f32>,
+    /// NVForever liquid decal: how deep a liquid lying on the surface may get, in world units.
+    /// The surface is then read from the depth prepass, not blended towards the decal's plane:
+    /// the liquid fills what lies below one level, darkens with its depth, clings as a thin
+    /// film to what stands a little above it and leaves the rest dry. `None`: a plain decal.
+    pub liquid_depth: Option<f32>,
     /// Include this decal in the scene color behind refractive surfaces.
     pub before_transmission: bool,
 }
@@ -107,6 +112,8 @@ pub struct ForwardDecalMaterialExtUniform {
     pub inv_depth_fade_factor: f32,
     /// NVForever decal front fade ([`ForwardDecalMaterialExt::front_fade_factor`]).
     pub inv_front_fade_factor: f32,
+    /// NVForever liquid decal ([`ForwardDecalMaterialExt::liquid_depth`]), 0 for a plain one.
+    pub liquid_depth: f32,
 }
 
 impl AsBindGroupShaderType<ForwardDecalMaterialExtUniform> for ForwardDecalMaterialExt {
@@ -121,6 +128,7 @@ impl AsBindGroupShaderType<ForwardDecalMaterialExtUniform> for ForwardDecalMater
                     .front_fade_factor
                     .unwrap_or(self.depth_fade_factor)
                     .max(0.001),
+            liquid_depth: self.liquid_depth.unwrap_or(0.0).max(0.0),
         }
     }
 }
@@ -192,6 +200,7 @@ impl Default for ForwardDecalMaterialExt {
         Self {
             depth_fade_factor: 8.0,
             front_fade_factor: None,
+            liquid_depth: None,
             before_transmission: false,
         }
     }

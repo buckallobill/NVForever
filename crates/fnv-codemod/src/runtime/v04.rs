@@ -27,7 +27,10 @@ mod wit_v04 {
     wasmtime::component::bindgen!({
         path: "../../schemas/codemod/wit-v04",
         world: "code-mod-host-v04",
-        imports: { "nvforever:api/container-rules": async },
+        imports: {
+            "nvforever:api/container-rules": async,
+            "nvforever:api/events-v04.effect-profile": async,
+        },
         exports: { default: async },
         with: {
             "nvforever:api/types@0.1.0": crate::runtime::nvforever::api::types,
@@ -109,6 +112,49 @@ pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
 
 /// `on-event-v04`: `(event) -> ()`.
 pub(super) type EventV04Func = wasmtime::component::TypedFunc<(events_v04::EventV04,), ()>;
+pub(super) type EffectEventsFunc =
+    wasmtime::component::TypedFunc<(Vec<events_v04::EffectEvent>,), ()>;
+
+pub(super) fn effect_event(event: crate::phase2a::EffectEvent) -> events_v04::EffectEvent {
+    use crate::phase2a::{EffectEvent, FragmentSample};
+    use events_v04::{EffectEvent as Out, FragmentInfo, ImpactInfo};
+    let fragment = |f: FragmentSample| FragmentInfo {
+        actor: f.actor,
+        id: f.id,
+        point: to_vec3(f.point),
+        normal: f.normal.map(to_vec3),
+        velocity: to_vec3(f.velocity),
+        body_part: f.body_part,
+        landed: f.landed,
+    };
+    match event {
+        EffectEvent::Contact(f) => Out::Contact(fragment(f)),
+        EffectEvent::Motion(f) => Out::Motion(fragment(f)),
+        EffectEvent::Impact(e) => Out::Impact(ImpactInfo {
+            target: e.target,
+            attacker: e.attacker,
+            weapon: e.weapon,
+            damage_kind: e.damage_kind.into(),
+            weapon_kind: e.weapon_kind,
+            base_damage: e.base_damage,
+            damage: e.damage,
+            is_critical: e.is_critical,
+            is_headshot: e.is_headshot,
+            unarmed: e.unarmed,
+            body_part: e.body_part,
+            material: e.material.into(),
+            victim_kind: e.victim_kind.map(str::to_owned),
+            hit_pos: e.hit_pos.map(to_vec3),
+            direction: e.direction.map(to_vec3),
+            source_pos: e.source_pos.map(to_vec3),
+            victim_pos: e.victim_pos.map(to_vec3),
+            blast_center: e.blast_center.map(to_vec3),
+            severed: e.severed,
+            exploded: e.exploded,
+            bone: e.bone,
+        }),
+    }
+}
 
 /// `on-motion-prepare`: `(dt, frames) -> motion-outs`.
 pub(super) type MotionPrepareFunc = wasmtime::component::TypedFunc<
@@ -2623,6 +2669,47 @@ impl ride_crash::Host for Data {
 }
 
 impl events_v04::Host for Data {
+    async fn effect_profile(
+        &mut self,
+        actor: u32,
+    ) -> Result<Option<events_v04::EffectProfileInfo>, types::Error> {
+        self.v04_read_stage("events-v04", "game.read")?;
+        self.game("game.read", move |game| {
+            Ok(game
+                .effect_profile(fnv_sim::FormId(actor))
+                .map(|p| events_v04::EffectProfileInfo {
+                    child: p.child,
+                    kind: p.kind.into(),
+                    fluid: None,
+                }))
+        })
+        .await
+    }
+
+    fn observe_effects(
+        &mut self,
+        kind: events_v04::Observation,
+        enabled: bool,
+    ) -> Result<(), types::Error> {
+        use crate::phase2a::*;
+        self.v04_claim_stage("events-v04", "game.read")?;
+        let mask = match kind {
+            events_v04::Observation::Impact => OBSERVE_IMPACT,
+            events_v04::Observation::FragmentContact => OBSERVE_CONTACT,
+            events_v04::Observation::FragmentMotion => OBSERVE_MOTION,
+        };
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_command(
+            &owner,
+            Phase2aCommand::EffectFlags {
+                owner: owner.clone(),
+                mask,
+                enabled,
+            },
+        );
+        Ok(())
+    }
+
     fn subscribe_v04(&mut self, kind: events_v04::EventV04Kind) {
         if self.api < crate::ApiVersion::V04 || !self.permissions.contains("events") {
             return;
@@ -3225,6 +3312,66 @@ impl world_builder_v04::Host for Data {
 }
 
 impl vfx_render_v04::Host for Data {
+    fn set_default_impacts_hidden(
+        &mut self,
+        kind: String,
+        hidden: bool,
+    ) -> Result<(), types::Error> {
+        use crate::phase2a::*;
+        self.v04_claim_stage("vfx-render-v04", "vfx.draw")?;
+        let mask = match kind.as_str() {
+            "blood" => HIDE_ALL,
+            "blood_spray" => HIDE_SPRAY,
+            "blood_world" => HIDE_WORLD,
+            "blood_body" => HIDE_BODY,
+            _ => return Err(invalid_arg("unknown impact category")),
+        };
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_command(
+            &owner,
+            Phase2aCommand::EffectFlags {
+                owner: owner.clone(),
+                mask,
+                enabled: hidden,
+            },
+        );
+        Ok(())
+    }
+
+    fn spawn_surface_decal(
+        &mut self,
+        spec: super::v02::vfx_render::DecalSpec,
+        options: vfx_render_v04::DecalOptions,
+    ) -> Result<super::v02::modifier_types::OwnedHandle, types::Error> {
+        use crate::phase2a::{DecalOptions, Phase2aCommand, MAX_SURFACE_DECALS};
+        self.v04_claim_stage("vfx-render-v04", "vfx.draw")?;
+        let spec = super::v02::from_wit_decal_spec(spec);
+        let options = DecalOptions {
+            actor: options.actor,
+            bone: options.bone,
+            age: options.age,
+            grow_secs: options.grow_secs,
+            thickness: options.thickness,
+            gloss: options.gloss,
+            normal_map: options.normal_map,
+            orm: options.orm,
+        };
+        options.validate(&spec).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        let (token, handle) =
+            self.mint_bounded_handle(HandleKind::Decal, 0, MAX_SURFACE_DECALS, "decal")?;
+        self.scope.state().record_command(
+            &owner,
+            Phase2aCommand::SpawnDecal {
+                owner: owner.clone(),
+                token,
+                spec,
+                options: Some(Box::new(options)),
+            },
+        );
+        Ok(handle)
+    }
+
     fn spawn_static_batch(
         &mut self,
         spec: vfx_render_v04::StaticBatchSpec,

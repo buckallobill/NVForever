@@ -18,6 +18,7 @@ use bevy::prelude::*;
 pub use fnv_codemod;
 use fnv_codemod::modifiers::{LayerName, OwnerScope};
 use fnv_codemod::owned_handles::{HandleKind, HandleToken};
+use fnv_codemod::phase2a::{self, ActorImpact, EffectEvent, FragmentSample};
 use fnv_codemod::phase2a::{
     validate_asset_path, validate_vfs_sound_path, InitialAudioDecision, MusicLayerSpec,
     Phase2aAction, Phase2aCommand, Phase2aHost, SoundSource, WeatherStateSnapshot,
@@ -38,6 +39,7 @@ pub const MAX_CODEMOD_SOUNDS: usize = 128;
 
 #[derive(Default)]
 struct BridgeQueues {
+    effects: BTreeMap<OwnerScope, EffectInbox>,
     weather_actions: Vec<Phase2aAction>,
     vfx_actions: Vec<Phase2aAction>,
     audio_actions: Vec<Phase2aAction>,
@@ -82,10 +84,148 @@ fn sound_assets(root: &Path) -> Vec<String> {
 /// to `nvf-play` (`audio-3d`) and `nvforever` (`weather-sky`, `vfx-render`).
 #[derive(Resource, Clone, Default)]
 pub struct Phase2aBridge {
+    interest: Arc<std::sync::atomic::AtomicU8>,
     queues: Arc<Mutex<BridgeQueues>>,
     weather: Arc<RwLock<WeatherStateSnapshot>>,
     package_roots: Arc<RwLock<BTreeMap<String, PathBuf>>>,
     ahead: Arc<Mutex<Ahead>>,
+}
+
+#[derive(Default)]
+struct EffectInbox {
+    mask: u8,
+    events: Vec<EffectEvent>,
+}
+
+impl EffectInbox {
+    fn push(&mut self, event: EffectEvent) {
+        if self.events.len() < phase2a::MAX_EFFECT_EVENTS {
+            self.events.push(event);
+        }
+    }
+
+    fn part_lost(
+        &mut self,
+        k: &crate::dismember::Check,
+        location: i32,
+        exploded: bool,
+        bone: Option<&str>,
+    ) {
+        let source = k.by.map(|f| f.0);
+        // Resolution follows combat. Attach the result to its actual strike when possible.
+        // A script can remove a part without a hit. Never borrow an earlier weapon for it.
+        let hit = self.events.iter_mut().rev().find_map(|event| match event {
+            EffectEvent::Impact(e)
+                if k.scripted.is_none()
+                    && e.target == k.target.0
+                    && e.attacker == source
+                    && (e.hit_pos == Some(k.point)
+                        || e.damage_kind == "explosion"
+                        || (e.damage_kind == "melee"
+                            && e.hit_pos.is_some_and(|p| {
+                                Vec3::from_array(p).distance_squared(Vec3::from_array(k.point))
+                                    <= 24.0 * 24.0
+                            }))) =>
+            {
+                Some(e)
+            }
+            _ => None,
+        });
+        let mut event = match hit {
+            Some(e) if !e.severed => {
+                e.severed = true;
+                e.exploded = exploded;
+                e.body_part = location;
+                e.hit_pos = Some(k.point);
+                e.direction = fnv_game::combat::unit_hit_dir(k.dir).or(e.direction);
+                e.bone = bone.map(str::to_owned);
+                return;
+            }
+            Some(e) => e.clone(),
+            None => ActorImpact {
+                target: k.target.0,
+                attacker: source,
+                damage_kind: "other",
+                direction: fnv_game::combat::unit_hit_dir(k.dir),
+                hit_pos: Some(k.point),
+                ..Default::default()
+            },
+        };
+        event.hit_pos = Some(k.point);
+        event.direction = fnv_game::combat::unit_hit_dir(k.dir).or(event.direction);
+        event.body_part = location;
+        event.severed = true;
+        event.exploded = exploded;
+        event.bone = bone.map(str::to_owned);
+        self.push(EffectEvent::Impact(event));
+    }
+}
+
+impl Phase2aBridge {
+    /// A cold mask avoids taking the queue lock or reading the physics contact graph.
+    pub fn effect_mask(&self) -> u8 {
+        self.interest.load(Ordering::Acquire)
+    }
+
+    fn publish_interest(&self, q: &BridgeQueues) {
+        self.interest.store(
+            q.effects.values().fold(0, |bits, item| bits | item.mask),
+            Ordering::Release,
+        );
+    }
+
+    fn for_observers(&self, bit: u8, mut send: impl FnMut(&mut EffectInbox)) {
+        if self.effect_mask() & bit == 0 {
+            return;
+        }
+        let mut q = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+        for inbox in q.effects.values_mut().filter(|i| i.mask & bit != 0) {
+            send(inbox);
+        }
+    }
+
+    pub(crate) fn impact(&self, hit: ActorImpact) {
+        self.for_observers(phase2a::OBSERVE_IMPACT, |i| {
+            i.push(EffectEvent::Impact(hit.clone()))
+        });
+    }
+
+    pub(crate) fn part_lost(
+        &self,
+        k: &crate::dismember::Check,
+        location: i32,
+        exploded: bool,
+        bone: Option<&str>,
+    ) {
+        self.for_observers(phase2a::OBSERVE_IMPACT, |i| {
+            i.part_lost(k, location, exploded, bone)
+        });
+    }
+
+    pub fn fragment(&self, f: FragmentSample) {
+        if f.normal.is_some() {
+            self.for_observers(phase2a::OBSERVE_CONTACT, |i| {
+                i.push(EffectEvent::Contact(f))
+            });
+        } else {
+            self.for_observers(phase2a::OBSERVE_MOTION, |i| i.push(EffectEvent::Motion(f)));
+        }
+    }
+
+    pub(crate) fn take_effects(&self) -> Vec<(OwnerScope, Vec<EffectEvent>)> {
+        if self.effect_mask()
+            & (phase2a::OBSERVE_IMPACT | phase2a::OBSERVE_CONTACT | phase2a::OBSERVE_MOTION)
+            == 0
+        {
+            return Vec::new();
+        }
+        let mut q = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+        q.effects
+            .iter_mut()
+            .filter(|(_, inbox)| !inbox.events.is_empty())
+            .map(|(owner, inbox)| (owner.clone(), std::mem::take(&mut inbox.events)))
+            .collect()
+    }
 }
 
 impl Phase2aBridge {
@@ -276,6 +416,30 @@ impl Phase2aHost for Phase2aBridge {
         let mut q = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
         match action {
             Phase2aAction::Command(command) => match command {
+                Phase2aCommand::EffectFlags {
+                    owner,
+                    mask,
+                    enabled,
+                } => {
+                    let inbox = q.effects.entry(owner.clone()).or_default();
+                    if enabled {
+                        inbox.mask |= mask;
+                    } else {
+                        inbox.mask &= !mask;
+                        inbox.events.retain(|e| {
+                            mask & (match e {
+                                EffectEvent::Impact(_) => phase2a::OBSERVE_IMPACT,
+                                EffectEvent::Contact(_) => phase2a::OBSERVE_CONTACT,
+                                EffectEvent::Motion(_) => phase2a::OBSERVE_MOTION,
+                            }) == 0
+                        });
+                    }
+                    if inbox.mask == 0 {
+                        q.effects.remove(&owner);
+                    }
+                    self.publish_interest(&q);
+                }
+
                 Phase2aCommand::SetWeatherLayer { .. }
                 | Phase2aCommand::ClearWeatherLayer { .. }
                 | Phase2aCommand::TriggerLightning { .. } => {
@@ -311,6 +475,11 @@ impl Phase2aHost for Phase2aBridge {
                 }
             },
             Phase2aAction::Scope(event) => {
+                if let ScopeEvent::OwnerRetired { owner, .. } = &event {
+                    if q.effects.remove(owner).is_some() {
+                        self.publish_interest(&q);
+                    }
+                }
                 q.weather_actions.push(Phase2aAction::Scope(event.clone()));
                 q.vfx_actions.push(Phase2aAction::Scope(event.clone()));
                 q.audio_actions.push(Phase2aAction::Scope(event));
@@ -1577,6 +1746,97 @@ mod tests {
             InstanceGeneration(gen),
             TierKind::Gameplay,
         )
+    }
+
+    #[test]
+    fn confirmed_loss_enriches_the_hit_and_scripted_loss_has_no_weapon() {
+        use fnv_combat::dismember::{Fate, OnHit};
+        let mut inbox = EffectInbox::default();
+        let mut check = crate::dismember::Check {
+            target: FormId(42),
+            part: 0,
+            on_hit: OnHit::Normal,
+            crippled: true,
+            corpse: false,
+            overkill: 2.,
+            max_health: 80.,
+            by: Some(FormId(20)),
+            point: [1., 2., 3.],
+            dir: [0., 2., 0.],
+            scripted: None,
+            roll: None,
+            dressing: false,
+        };
+        inbox.push(EffectEvent::Impact(ActorImpact {
+            target: 42,
+            attacker: Some(20),
+            hit_pos: Some(check.point),
+            weapon: Some(8),
+            damage: 10.,
+            damage_kind: "ballistic",
+            ..Default::default()
+        }));
+        inbox.part_lost(&check, 3, false, Some("Joint"));
+        check.scripted = Some(Fate::Explode);
+        inbox.part_lost(&check, 4, true, None);
+        let [EffectEvent::Impact(hit), EffectEvent::Impact(script)] = inbox.events.as_slice()
+        else {
+            panic!("expected the strike and an independent part loss");
+        };
+        assert!(hit.severed && !hit.exploded);
+        assert_eq!(
+            (hit.body_part, hit.weapon, hit.bone.as_deref()),
+            (3, Some(8), Some("Joint"))
+        );
+        assert_eq!(hit.direction, Some([0., 1., 0.]));
+        assert!(script.severed && script.exploded);
+        assert_eq!(
+            (script.body_part, script.weapon, script.damage),
+            (4, None, 0.)
+        );
+    }
+
+    #[test]
+    fn effect_subscriptions_and_visibility_end_with_their_generation() {
+        use phase2a::{HIDE_BODY, HIDE_SPRAY, HIDE_WORLD, MAX_EFFECT_EVENTS, OBSERVE_IMPACT};
+        let bridge = Phase2aBridge::default();
+        let change = |owner, mask, enabled| {
+            bridge.apply_action(Phase2aAction::Command(Phase2aCommand::EffectFlags {
+                owner,
+                mask,
+                enabled,
+            }))
+        };
+        let retire = |owner| {
+            bridge.apply_action(Phase2aAction::Scope(ScopeEvent::OwnerRetired {
+                owner,
+                reason: RetireReason::Unload,
+                targets: vec![],
+                released: vec![],
+            }))
+        };
+        let a = owner("paint", 1);
+        let b = owner("dust", 1);
+        change(a.clone(), HIDE_BODY | HIDE_SPRAY | OBSERVE_IMPACT, true);
+        change(b.clone(), HIDE_SPRAY | HIDE_WORLD, true);
+        change(a.clone(), HIDE_SPRAY, false);
+        assert_eq!(
+            bridge.effect_mask(),
+            HIDE_BODY | HIDE_SPRAY | HIDE_WORLD | OBSERVE_IMPACT
+        );
+        for _ in 0..=MAX_EFFECT_EVENTS {
+            bridge.impact(ActorImpact::default());
+        }
+        let batch = bridge.take_effects();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].0, a);
+        assert_eq!(batch[0].1.len(), MAX_EFFECT_EVENTS);
+        bridge.impact(ActorImpact::default());
+        retire(a);
+        assert!(bridge.take_effects().is_empty());
+        assert_eq!(bridge.effect_mask(), HIDE_SPRAY | HIDE_WORLD);
+        retire(b);
+        assert_eq!(bridge.effect_mask(), 0);
     }
 
     #[test]

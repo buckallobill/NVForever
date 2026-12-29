@@ -4,6 +4,8 @@
 //!
 //! Host errors return `nil, { code = "...", message = "..." }` with the WIT
 //! error-code spelling. Wrong Luau argument types raise a Luau error.
+#[path = "effects.rs"]
+pub(crate) mod effects;
 use mlua::{AnyUserData, Error, Lua, LuaString, MultiValue, Result, Table, UserData, Value};
 use nvforever_codemod::types::{Error as HostError, ErrorCode, Quat, Transform, Vec3};
 use nvforever_codemod::v03::pad_input;
@@ -790,6 +792,9 @@ fn install_vfx(lua: &Lua) -> Result<()> {
     lib.set(
         "spawn_decal",
         lua.create_function(|lua, spec_tbl: Table| {
+            if crate::is_v04() && effects::extended(&spec_tbl)? {
+                return effects::world(lua, spec_tbl);
+            }
             let spec = parse_decal_spec(&spec_tbl)?;
             match vfx_render::spawn_decal(&spec) {
                 Ok(h) => wrap_handle(lua, h),

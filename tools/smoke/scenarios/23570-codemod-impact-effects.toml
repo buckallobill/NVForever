@@ -1,0 +1,11 @@
+[[scenario]]
+name = "codemod-impact-effects"
+source = "[design] Local observations and independent replacement of impact visuals (docs/spec-notes/code-mod-impact-effects.md)."
+note = "Requires the rebuilt embedded Luau host. The probe listens for a resolved pistol hit, checks the loaded target and clears its claim."
+areas = ["codemod", "combat", "render"]
+paths = ["engine/nvf-play/src/combat.rs", "engine/nvf-play/src/codemod_p2a.rs", "engine/nvf-play/src/codemods.rs", "engine/nvforever/src/codemod_vfx.rs", "crates/fnv-codemod/luau-host/src/effects.rs", "tools/smoke/fixtures/impact-effects/**"]
+env = { NVFOREVER_HOME = "codemod-impact-home", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_NO_SPREAD = "1", NVF_PLAY_TEST_EQUIP = "0000434F", NVF_PLAY_TEST_GIVE = "00004241:20", NVF_PLAY_TEST_CONTROL = "10:weapon,14:aimnpc=0.6,14.1:fire,14.5:aimnpc=0.6,14.6:fire" }
+args = ["--cell", "GSGeneralStore", "--play", "--hour", "12", "--no-voice", "--codemod", "{repo}/tools/smoke/fixtures/impact-effects"]
+run_seconds = 30
+order = [["codemod[impact-probe]: observing impacts", "codemod[impact-probe]: confirmed local impact"]]
+forbid = ["codemod[impact-probe]: gameplay stopped", "codemod[impact-probe]: init failed"]

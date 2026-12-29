@@ -676,6 +676,114 @@ end
 }
 
 #[test]
+fn impact_effects_luau_uses_owned_decals_and_local_observations() {
+    use crate::phase2a::{ActorImpact, EffectEvent, Phase2aCommand, RecordingPhase2aHost};
+    let tmp = tempdir().unwrap();
+    let pkg = write_p3c_package(
+        tmp.path(),
+        "impact-probe",
+        "0.4",
+        r#""game.read", "vfx.draw""#,
+        GuestKind::Luau,
+        Some(
+            r#"
+function on_init()
+    assert(actors.effect_profile(0xdead) == nil)
+    assert(vfx.set_default_impacts_hidden("blood_body", true))
+    assert(not vfx.set_default_impacts_hidden("everything", true))
+    local s = {position={x=1,y=2,z=3},normal={x=0,y=0,z=1},size=8,texture="assets/a.png",age=1,grow_secs=2}
+    assert(not vfx.spawn_material_decal(s, "assets/../n.png", "assets/o.png", 1))
+    local h = assert(vfx.spawn_material_decal(s, "assets/n.png", "assets/o.png", 0.8))
+    assert(vfx.update_decal(h, {scale=2,alpha=0.6}))
+    assert(mod_scope.release_handle(h))
+    assert(not vfx.update_decal(h, {alpha=0.4}))
+    s.bone = "Root"
+    assert(vfx.spawn_actor_decal(12, s))
+    assert(combat.on_impact(function(e)
+        assert(e.target == 12 and e.hit_pos.z == 42 and e.weapon_kind == 3 and e.severed)
+        assert(vfx.set_default_impacts_hidden("blood_body", false))
+    end))
+end
+"#,
+        ),
+    );
+    let fixture = WorldFixture::new();
+    let mut game = fixture.game();
+    let bridge = Arc::new(RecordingPhase2aHost::default());
+    let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+    host.set_phase2a_host(bridge.clone()).unwrap();
+    host.load_package_in_game(&pkg, tmp.path(), None, &mut game)
+        .unwrap();
+    let commands = bridge.take_commands();
+    let decals: Vec<_> = commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            Phase2aCommand::SpawnDecal {
+                options: Some(o), ..
+            } => Some(o),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(decals.len(), 2);
+    assert_eq!(decals[0].orm.as_deref(), Some("assets/o.png"));
+    assert_eq!(decals[1].actor, Some(12));
+    let owner = commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            Phase2aCommand::EffectFlags {
+                owner,
+                enabled: true,
+                ..
+            } => Some(owner),
+            _ => None,
+        })
+        .unwrap();
+    host.dispatch_effect_events(
+        &mut game,
+        owner,
+        vec![EffectEvent::Impact(ActorImpact {
+            target: 12,
+            hit_pos: Some([0., 0., 42.]),
+            weapon_kind: Some(3),
+            severed: true,
+            ..Default::default()
+        })],
+    );
+    assert!(bridge
+        .commands()
+        .iter()
+        .any(|c| matches!(c, Phase2aCommand::EffectFlags { enabled: false, .. })));
+}
+
+#[test]
+fn impact_effects_luau_requires_each_permission() {
+    let tmp = tempdir().unwrap();
+    let pkg = write_p3c_package(
+        tmp.path(),
+        "impact-denied",
+        "0.4",
+        "",
+        GuestKind::Luau,
+        Some(
+            r#"
+function on_init()
+    local profile, err = actors.effect_profile(1)
+    assert(not profile and err.code == "denied")
+    assert(not combat.on_fragment_contact(function() end))
+    assert(not vfx.set_default_impacts_hidden("blood", true))
+    assert(not vfx.spawn_actor_decal(1, {position={x=0,y=0,z=0},normal={x=0,y=0,z=1},size=2,texture="assets/a.png"}))
+end
+"#,
+        ),
+    );
+    let fixture = WorldFixture::new();
+    let mut game = fixture.game();
+    let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+    host.load_package_in_game(&pkg, tmp.path(), None, &mut game)
+        .unwrap();
+}
+
+#[test]
 fn render_ext_luau_tracks_menu_edges_and_validates_decal_patches() {
     use crate::phase2a::{Phase2aAction, Phase2aCommand, RecordingPhase2aHost};
     let tmp = tempdir().unwrap();

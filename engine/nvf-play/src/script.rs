@@ -3528,7 +3528,23 @@ pub(crate) fn run_scripts(
     mut hud: ResMut<ScriptHud>,
     mut corner: ResMut<crate::corner_messages::CornerMessages>,
     mut quest_lines: ResMut<crate::quest_messages::QuestMessages>,
-    (mut changed, mut fades, mut repose, mut script_sounds): (MessageWriter<RefChanged>, MessageWriter<crate::fade::RefFade>, MessageWriter<crate::RefRepose>, Option<ResMut<crate::sfx::ScriptSounds>>),
+    (
+        mut changed,
+        mut fades,
+        mut repose,
+        mut script_sounds,
+        (effect_sfx, effect_parts, effect_combat),
+    ): (
+        MessageWriter<RefChanged>,
+        MessageWriter<crate::fade::RefFade>,
+        MessageWriter<crate::RefRepose>,
+        Option<ResMut<crate::sfx::ScriptSounds>>,
+        (
+            Option<Res<crate::sfx::Sfx>>,
+            Option<Res<crate::hitvol::ActorParts>>,
+            Option<Res<crate::combat::Combat>>,
+        ),
+    ),
     mut travel: MessageWriter<TravelRequest>,
     mut open: MessageWriter<OpenContainer>,
     mut used: MessageReader<ItemUsed>,
@@ -4085,12 +4101,25 @@ pub(crate) fn run_scripts(
             .chain(phys.npcs.iter().map(|(&r, b)| (FormId(r), b.ch.air_time)))
             .filter(|(_, t)| *t > 0.0)
             .collect();
-        with_ray_and_p2b(&mut phys, &play.0, location.world, &p2b_candidates, p2b_data.map(|d| &d.regions), || {
-            rt.game.tick();
-            if let Some(mods) = rt.codemods.as_deref_mut() {
-                mods.tick(&mut rt.game);
-            }
-        });
+        with_ray_and_p2b(
+            &mut phys,
+            &play.0,
+            location.world,
+            &p2b_candidates,
+            p2b_data.map(|d| &d.regions),
+            || {
+                rt.game.tick();
+                if let Some(mods) = rt.codemods.as_deref_mut() {
+                    mods.deliver_effects(
+                        &mut rt.game,
+                        effect_sfx.as_deref(),
+                        effect_parts.as_deref(),
+                        effect_combat.as_deref(),
+                    );
+                    mods.tick(&mut rt.game);
+                }
+            },
+        );
         apply_pushes(&mut rt.game, &mut phys);
         apply_clamps(&mut rt.game, &mut phys, play.index);
         rt.ticked = true;
