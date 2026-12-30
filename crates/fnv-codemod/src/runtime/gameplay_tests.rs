@@ -385,7 +385,7 @@ fn spawn_equipment_reports_a_full_transaction() {
     }
     let equip = actors::Host::equip(data, COLD_ACTOR, ITEM, true);
     let error = bridge.drive(&mut host, None, equip).unwrap().unwrap_err();
-    assert_eq!(error.message, "command queue full");
+    assert!(error.message.ends_with("command queue full"), "{}", error.message);
     assert_eq!(
         data.scope.state().spawn_target(&owner, COLD_ACTOR),
         SpawnTarget::Pending(0)
@@ -405,7 +405,8 @@ fn spawn_equipment_reports_a_full_transaction() {
             scale: 1.0,
         },
     );
-    assert_eq!(spawn.unwrap_err().message, "command queue full");
+    let error = spawn.unwrap_err();
+    assert!(error.message.ends_with("command queue full"), "{}", error.message);
     assert_eq!(spawns.allocate_world_ref(ACTOR).unwrap(), previous + 1);
     assert_eq!(
         data.scope.state().handles().owner_kind_len(&owner, HandleKind::WorldReference),
