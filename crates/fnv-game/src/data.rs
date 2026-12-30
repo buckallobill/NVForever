@@ -33,6 +33,8 @@ pub struct Compiled {
     /// synthetic fixtures and runtime-compiled units; [`GameData::build`] sets it from
     /// `SCHR.flags & 1 != 0` for loaded `SCPT` records.
     enabled: bool,
+    /// Shared by all placements. Filled only on the first co-op use (#9023).
+    pub(crate) mechanism: OnceLock<bool>,
 }
 
 impl Compiled {
@@ -46,7 +48,7 @@ impl Compiled {
     /// for #1389]. Such a change would have to build a new `Compiled`.
     pub fn new(unit: ScriptUnit, program: Program, raw: usize) -> Self {
         let key: Arc<str> = Arc::from(unit.key());
-        Compiled { unit, program, raw, nvse: 0, key, enabled: true }
+        Compiled { unit, program, raw, nvse: 0, key, enabled: true, mechanism: OnceLock::new() }
     }
 
     /// `<plugin>|<owner label>` ([`ScriptUnit::key`]).

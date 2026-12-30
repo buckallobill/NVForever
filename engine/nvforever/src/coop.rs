@@ -647,6 +647,8 @@ pub(crate) struct Coop {
     actions_in: Vec<(u8, Vec<u8>)>,
     /// The duels and trades the host's checks know of (`social::Open`).
     social_open: social::Open,
+    /// The host: guests that started over ([`guest_started_over`]), for `Tables::started_over`.
+    started_over: Vec<u8>,
     /// Shared progress's state on this side (`progress`).
     progress: progress::Shared,
     /// The host's story for the guests (`story`).
@@ -779,6 +781,7 @@ impl Coop {
             checks: Default::default(),
             actions_in: Vec::new(),
             social_open: social::Open::default(),
+            started_over: Vec::new(),
             progress: Default::default(),
             story: Default::default(),
             codemod: Default::default(),
@@ -1677,6 +1680,7 @@ impl Coop {
     /// the next frame, and their aims with them ([`draw`]).
     fn forget_peers(&mut self) {
         self.vacant_seats.clear();
+        self.started_over.clear();
         self.new_runs.clear();
         self.restarts.clear();
         self.told_again.clear();
@@ -3309,6 +3313,11 @@ fn take_events(
         }
         if let Some(id) = guest_started_over(&e, is_host) {
             forget_player(&coop.social_open, id);
+            // Only actions after this event belong to the new occupant of the slot.
+            coop.actions_in.retain(|(from, item)| {
+                *from != id || nvf_coop::action::Action::decode(item).is_none_or(|a| a.game != nvf_play::coop_tables::game::PARTY)
+            });
+            coop.started_over.push(id);
             if seat_replaced(&mut coop.vacant_seats, &e) {
                 coop.new_runs.push(id);
             }
@@ -6882,11 +6891,12 @@ mod tests {
         let mut coop = Coop::new(String::new());
         seat_replaced(&mut coop.vacant_seats, &Event::Left(2));
         coop.new_runs.push(2);
+        coop.started_over.push(2);
         coop.restarts.insert(2, 1);
         coop.told_again.push(1);
         coop.forget_peers();
         assert!(!seat_replaced(&mut coop.vacant_seats, &Event::Joined { id: 2, name: String::new() }));
-        assert!(coop.new_runs.is_empty() && coop.restarts.is_empty() && coop.told_again.is_empty());
+        assert!(coop.new_runs.is_empty() && coop.restarts.is_empty() && coop.told_again.is_empty() && coop.started_over.is_empty());
     }
 
     #[test]

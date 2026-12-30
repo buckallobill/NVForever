@@ -233,7 +233,7 @@ both maps and journal, including completed and failed quests on a late join.
 
 [design] The host's lobby choice "Party mode" (a row on the Social tab of the Lobby menu, `lobby_settings.rs`; off by default; "Everyone plays as
 equals: any player can talk to anyone and move the shared quests on.").
-Off, everything above and the guest's limits are as they were.
+Off, the guest's conversation limits remain. Shared mechanisms below work in either mode.
 
 **What limits a guest today** [observed in the code]:
 
@@ -290,6 +290,55 @@ Off, everything above and the guest's limits are as they were.
    text with them. Another guest gets the box as revision 1 sends it and shows the text's raw
    `%` codes, e.g. in a trap's refusal, whose text takes the skill needed as a number, as before
    #8621 [design].
+
+   **Which menus reach the host** [observed: `Game::run_activation`, `party_routes_activation`,
+   `party_menu_object`, `guest_panel_activated` and `run_frame_blocks`, #9023]. The menu relay applies
+   only to the guest player's hand use in Party mode. It skips placed actors and references
+   already running for the guest. The script must have an `OnActivate` block, call
+   `GetButtonPressed` somewhere and have no call recognised by `opens_screen_menu`, or
+   change a story quest ("Quest panels and terminals" below, #10012).
+   The guest runs a crafting station's own button and screen menu locally. A linked panel
+   that activates its door with the player also gets local frame time after its local press,
+   so the guest travels. Both grants start **after** the routing decision on the first press.
+
+   **Shared mechanisms with either Party setting** [design, #9023]. Ordinary guest
+   world references get no frame blocks and `HostStory` carries no writes upstream.
+   With optional feature 9023 revision 1 agreed on this link, a hand press on a placed,
+   enabled ACTI can therefore use the same object request and `MenuReply`. A distinct
+   activation tag (`T_MECHANISM = 12`, same sequence and reference as `Activate`)
+   prevents a changed script from turning the request into a menu.
+   Without agreement the old local and Party menu rules stand.
+
+   [design] Share the compiled script's cached decision only across placements
+   the script cannot name directly or through a link to self. Every use block
+   must stay on self, with at least one group play across them. Allow local assignments,
+   conditions on locals or own playback and player identity tests. Another block
+   must read own playback or a local written by the press. Exclude linked travel
+   panels, button and screen menus, and existing guest grants. This is a syntactic
+   test. It does not prove which branch runs or what later world scripts do.
+
+   [design] Check every later branch too. Alongside bookkeeping, allow literal
+   group playback on self in frame and load blocks. Frame conditions may query
+   playback, disabled state or identity against a fixed non-player reference
+   on a local assigned only from the object's link. A qualified write to the
+   same slot on this placement counts as a local assignment too. This check
+   covers the script's assignments and leaves saved values unexamined. Counter
+   access through a variable requires the same link assignment. A fixed counter
+   write may not target a quest.
+   No remote commands or inventory calls are allowed.
+
+   [design] The host checks the sender, reach, space, current placement, script,
+   availability, loaded cell and drawn rig. It runs only the reference blocks with
+   the player as subject and action reference. Hand callbacks already ran on the
+   guest. During this press the object's PlayGroup does not dispatch the host's
+   JIP handlers. There is no character or inventory swap. Later blocks are ordinary world
+   work. The guest waits for replicated playback, with no predicted pose, local
+   latch or automatic retry. A refusal or a late answer cannot close the switch.
+   The blocks read the playback the host's own press reads. A switch may act only
+   while a group its own script started plays. An undrawn object reports no group
+   [observed: `object_anims::drive`, `is_anim_playing`]. Refuse it until drawn.
+   A refused press shows the guest nothing.
+
    A talking activator (an intercom, a Sink appliance) is talked to where it stands, while the
    actor that speaks through it may be rooms away. The request names that actor, as it always
    did, because a host's check on guests' messages drops one that names any other placed reference
