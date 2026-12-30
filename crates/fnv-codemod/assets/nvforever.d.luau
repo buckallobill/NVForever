@@ -3,6 +3,8 @@
 -- Point luau-lsp at this file (definitionFiles) for full autocomplete & typechecking.
 
 export type FormId = number
+-- Luau sends whole signed 32-bit values as int and other finite numbers as number.
+-- Numeric script.call results use int only for a declared int return. Integers through ±2^53 are exact.
 export type ScriptValue = nil | number | string | { form: FormId }
 
 export type ParamKind = "int" | "number" | "form" | "ref" | "text" | "actor-value" | "any"

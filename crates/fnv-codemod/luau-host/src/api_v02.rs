@@ -4,7 +4,9 @@
 //!
 //! Host errors return `nil, { code = "...", message = "..." }` with the WIT
 //! error-code spelling. Wrong Luau argument types raise a Luau error.
-use mlua::{AnyUserData, Error, Lua, LuaString, MultiValue, Result, Table, UserData, Value};
+use mlua::{
+    AnyUserData, Error, IntoLua, Lua, LuaString, MultiValue, Result, Table, UserData, Value,
+};
 use nvforever_codemod::types::{Error as HostError, ErrorCode, Quat, Transform, Vec3};
 use nvforever_codemod::v02::{
     ai_patrols, animations, audio_3d, combat_pipeline, content, dialogue_audio, events_v02,
@@ -119,7 +121,9 @@ fn req_u32(t: &Table, key: &str) -> Result<u32> {
 pub(crate) fn opt_i32(t: &Table, key: &str) -> Result<Option<i32>> {
     match t.get::<Value>(key)? {
         Value::Nil => Ok(None),
-        Value::Integer(n) => Ok(Some(n)),
+        Value::Integer(n) => crate::lua_integer_to_i32(n)
+            .map(Some)
+            .map_err(|_| Error::runtime(format!("expected integer for {key}"))),
         Value::Number(n)
             if n.is_finite()
                 && n.fract() == 0.0
@@ -1130,7 +1134,7 @@ fn install_physics(lua: &Lua) -> Result<()> {
                     upward_lift.unwrap_or(0.0),
                     affect_actors.unwrap_or(false),
                 ) {
-                    Ok(count) => Ok(MultiValue::from_iter([Value::Integer(count as i32)])),
+                    Ok(count) => Ok(MultiValue::from_iter([count.into_lua(lua)?])),
                     Err(error) => multi_err(lua, error),
                 }
             },

@@ -14,6 +14,11 @@ mod api_v031;
 mod api_v04;
 mod payload;
 
+fn lua_integer_to_i32(value: mlua::Integer) -> Result<i32, std::num::TryFromIntError> {
+    // Widen exactly first so the checked conversion works for either Lua integer width.
+    i32::try_from(i128::from(value))
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "the canonical ABI flattens WIT records"
@@ -663,3 +668,24 @@ fn truncate_repl_str(mut s: String) -> String {
 }
 
 bindings::export!(GuestHost with_types_in bindings);
+
+#[cfg(all(test, target_pointer_width = "64"))]
+#[test]
+fn wide_integer_signed_fields_check_both_limits() {
+    let lua = Lua::new();
+    let fields = lua.create_table().unwrap();
+    let min = i64::from(i32::MIN);
+    let max = i64::from(i32::MAX);
+    for n in [min - 1, max + 1] {
+        let value = LuaValue::Integer(n);
+        fields.set("priority", value.clone()).unwrap();
+        assert!(api_v02::opt_i32(&fields, "priority").is_err(), "accepted {n}");
+        assert!(api_v03::checked_i32(&value, "priority").is_err(), "accepted {n}");
+    }
+    for n in [i32::MIN, i32::MAX] {
+        let value = LuaValue::Integer(i64::from(n));
+        fields.set("priority", value.clone()).unwrap();
+        assert_eq!(api_v02::opt_i32(&fields, "priority").unwrap(), Some(n));
+        assert_eq!(api_v03::checked_i32(&value, "priority").unwrap(), n);
+    }
+}
