@@ -633,7 +633,7 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
     }
     g.party.spots = tables.spots.iter().map(|(&id, &(space, feet))| (id, (FormId(space), feet))).collect();
     // A guest that left takes its talk with it; turning party mode off clears all open host boxes.
-    g.party.talks.retain(|id, _| tables.names.contains_key(id));
+    g.party.retain_talks(|id| tables.names.contains_key(id));
     if !party {
         g.party.menu.boxes.clear();
     } else {
