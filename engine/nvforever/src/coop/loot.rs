@@ -152,7 +152,7 @@ pub(super) fn tick(
         ) {
             pack.shared_body(FormId(reference));
         }
-        guest_tick(link, &mut coop.repl.loot, &mut sim, active.as_deref_mut(), on, inbox);
+        guest_tick(|l| send(link, None, &l), &mut coop.repl.loot, &mut sim, active.as_deref_mut(), on, inbox);
         if on {
             ask_for_pickups(link, &mut coop.repl, &mut sim, &picks, time.elapsed_secs());
         }
@@ -340,16 +340,20 @@ fn apply_fixes(st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Op
 }
 
 /// A guest: the host's switch and words, what its player did at the containers it has open.
-fn guest_tick(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Option<&mut ActiveMenu>, on: bool, inbox: Vec<(u8, Loot)>) {
-    let words: Vec<Loot> = inbox.into_iter().map(|(_, l)| l).collect();
+fn guest_tick(mut tell_host: impl FnMut(Loot), st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Option<&mut ActiveMenu>, on: bool, inbox: Vec<(u8, Loot)>) {
     if !on {
         st.guest.clear();
         return;
     }
-    // The host's words first: the copies follow them, and the player's moves since the last
-    // read are read after.
-    for l in &words {
-        let fixes = st.guest.hear(l);
+    for (_, l) in inbox {
+        // A fix can overwrite both the local stack and the count we compare it with.
+        // Report the player's move first, even if the menu just closed.
+        if let Loot::Stock { reference, last: true, .. } | Loot::Delta { reference, .. } | Loot::Result { reference, .. } = &l {
+            for request in unreported_moves(st, sim, *reference) {
+                tell_host(request);
+            }
+        }
+        let fixes = st.guest.hear(&l);
         apply_fixes(st, sim, active.as_deref_mut(), &fixes);
     }
     // Any refused open stays intact and read-only: revert local edits before reading/closing.
@@ -361,7 +365,7 @@ fn guest_tick(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, mu
     // Which container's menu is open.
     let current = active.as_deref().and_then(|a| a.0.as_ref()).and_then(shared_container);
     for l in guest_reads(st, sim, current) {
-        send(link, None, &l);
+        tell_host(l);
     }
 }
 
@@ -404,13 +408,17 @@ fn guest_reads(st: &mut State, sim: &mut nvf_play::sim::SimState, current: Optio
 /// A guest, about to dress `reference` as the host has it: what its player did at the
 /// container (if it is open) goes to the host first.
 pub(super) fn flush(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, reference: u32) {
-    if !st.watching(reference) {
-        return;
-    }
-    let local = local_items(&mut sim.world, reference);
-    for l in st.guest.frame(reference, &local) {
+    for l in unreported_moves(st, sim, reference) {
         send(link, None, &l);
     }
+}
+
+fn unreported_moves(st: &mut State, sim: &mut nvf_play::sim::SimState, reference: u32) -> Vec<Loot> {
+    if !st.watching(reference) {
+        return Vec::new();
+    }
+    let local = local_items(&mut sim.world, reference);
+    st.guest.frame(reference, &local)
 }
 
 /// A guest, having dressed `reference`: the copy is taken as it is (a worn item added to it is
@@ -638,6 +646,53 @@ pub(super) mod tests {
         sim.world.remove_item(FormId(CAN), FormId(CAPS), 30).unwrap();
         let out = decide(&mut st, &mut sim, true, vec![]);
         assert_eq!(deltas_to(&out, 0), vec![(CAPS, -30)]);
+    }
+
+    #[test]
+    fn a_local_take_reaches_the_host_before_stock_or_a_large_delta_can_erase_it() {
+        use nvf_play::menu::model::MenuModel;
+
+        for before_stock in [false, true] {
+            let (mut host, mut guest) = (host_world(), host_world());
+            let (mut host_st, mut guest_st) = (State::default(), State::default());
+            let (can, item, player) = (FormId(CAN), FormId(CAPS), FormId::PLAYER_REF);
+            for sim in [&mut host, &mut guest] {
+                sim.forms.upsert_runtime_base(base(FormId::PLAYER_BASE.0, b"NPC_", BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })));
+                sim.world.add_item(can, item, 69_900).unwrap();
+            }
+            let mut menu = ActiveMenu(Some(MenuModel::open_container(&mut guest.world, can).unwrap()));
+            let mut sent = Vec::new();
+            guest_tick(|l| sent.push((0, l)), &mut guest_st, &mut guest, Some(&mut menu), true, vec![]);
+            assert_eq!(sent, vec![(0, Loot::Open { reference: CAN })]);
+            if !before_stock {
+                let stock = decide(&mut host_st, &mut host, true, std::mem::take(&mut sent));
+                guest_tick(|_| panic!("the copies agree"), &mut guest_st, &mut guest, Some(&mut menu), true, stock);
+            }
+
+            // The host wins the stack. The guest takes one before hearing about it,
+            // either in the initial stock or in a two-row change to an open menu.
+            assert_eq!(host.world.transfer(can, player, item, 70_000).unwrap(), 70_000);
+            let update = decide(&mut host_st, &mut host, true, std::mem::take(&mut sent));
+            assert_eq!(guest.world.transfer(can, player, item, 1).unwrap(), 1);
+            if before_stock {
+                menu.0 = None; // Also close in the frame of the take.
+            } else {
+                assert_eq!(deltas_to(&update, 0), vec![(CAPS, -65_535), (CAPS, -4_465)]);
+            }
+            guest_tick(|l| sent.push((0, l)), &mut guest_st, &mut guest, Some(&mut menu), true, update);
+            let mut expected = vec![(0, Loot::Request { reference: CAN, moves: vec![(CAPS, -1)] })];
+            if before_stock {
+                expected.push((0, Loot::Close { reference: CAN }));
+            }
+            assert_eq!(sent, expected);
+            let answer = decide(&mut host_st, &mut host, true, sent);
+            assert_eq!(results_to(&answer, 0), vec![(CAPS, -1, 0)]);
+            guest_tick(|_| panic!("no second request"), &mut guest_st, &mut guest, Some(&mut menu), true, answer);
+            assert_eq!(host.world.item_count(player, item).unwrap(), 70_000);
+            assert_eq!(guest.world.item_count(player, item).unwrap(), 0);
+            assert_eq!(host.world.item_count(can, item).unwrap(), 0);
+            assert_eq!(guest.world.item_count(can, item).unwrap(), 0);
+        }
     }
 
     /// What a script added to a host's container whose base lacks the Respawns flag (#9609) is
