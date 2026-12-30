@@ -447,8 +447,16 @@ pub struct SeatSnapshotView {
     pub occupant: Option<u32>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VehicleUsePromptView {
+    Default,
+    None,
+    Label(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct VehicleSeatSnapshotView {
+    pub use_prompt: VehicleUsePromptView,
     pub name: String,
     pub pos: [f32; 3],
     pub rot: [f32; 4],

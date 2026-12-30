@@ -127,6 +127,7 @@ pub struct VehicleControls {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct WheelState {
     pub grounded: bool,
+    pub surface: &'static str,
     pub slip: f32,
     pub travel: f32,
     pub contact_pos: [f32; 3],
@@ -143,6 +144,7 @@ pub struct VehicleState {
     pub rpm: f32,
     pub altitude: f32,
     pub submerged: f32,
+    pub surface: &'static str,
     pub wheels: Vec<WheelState>,
 }
 
@@ -157,6 +159,7 @@ impl Default for VehicleState {
             rpm: 800.0,
             altitude: 0.0,
             submerged: 0.0,
+            surface: "road",
             wheels: Vec::new(),
         }
     }
@@ -197,10 +200,82 @@ pub struct VehicleJointSpec {
     pub winch_speed: f32,
 }
 
+/// The model axis (glTF, +Y up) that points to a vehicle's front.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelForward {
+    PosX,
+    NegX,
+    PosZ,
+    NegZ,
+}
+
+/// How a defined vehicle's model maps to game space (`vehicles.set-model-transform`);
+/// a field left out keeps the engine's guess from the model's wheel nodes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ModelTransform {
+    /// Game units per model unit (70 for a metre model).
+    pub scale: Option<f32>,
+    pub forward: Option<ModelForward>,
+}
+
+pub fn validate_model_transform(transform: &ModelTransform) -> Result<(), String> {
+    if let Some(scale) = transform.scale {
+        if !(scale.is_finite() && (0.001..=1000.0).contains(&scale)) {
+            return Err(format!("model_scale must be in 0.001..=1000, got {scale}"));
+        }
+    }
+    Ok(())
+}
+
+/// What the `[E]` prompt offers on a mod's vehicle (`vehicles.set-use-prompt`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum VehicleUsePrompt {
+    /// The nearest free seat or the trunk, named by the engine ("Drive", "Open Trunk").
+    #[default]
+    Default,
+    /// No prompt at all.
+    None,
+    /// This text in place of the seat or trunk verb.
+    Label(String),
+}
+
+/// Longest `label` a mod may give its vehicle's prompt.
+pub const MAX_USE_PROMPT_LABEL_BYTES: usize = 160;
+
+pub fn validate_use_prompt(prompt: &VehicleUsePrompt) -> Result<(), String> {
+    if let VehicleUsePrompt::Label(text) = prompt {
+        if text.trim().is_empty() || text.len() > MAX_USE_PROMPT_LABEL_BYTES {
+            return Err(format!(
+                "prompt label must be 1..={MAX_USE_PROMPT_LABEL_BYTES} bytes"
+            ));
+        }
+        if text.chars().any(char::is_control) {
+            return Err("prompt label contains control characters".into());
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase2dCommand {
     DefineVehicle {
         spec: VehicleSpec,
+    },
+    SetModelTransform {
+        vehicle_key: String,
+        transform: ModelTransform,
+    },
+    SetUsePrompt {
+        token: HandleToken,
+        prompt: VehicleUsePrompt,
+    },
+    SetPowerLimit {
+        token: HandleToken,
+        limit: f32,
+    },
+    SetPassThrough {
+        token: HandleToken,
+        refs: Vec<u32>,
     },
     SpawnVehicle {
         token: HandleToken,
@@ -277,6 +352,14 @@ pub trait Phase2dHost: Send + Sync {
         owner: &OwnerScope,
         token: HandleToken,
     ) -> Result<VehicleState, String>;
+
+    fn power_limit(&self, owner: &OwnerScope, token: HandleToken) -> Result<f32, String> {
+        self.get_vehicle_state(owner, token).map(|_| 1.0)
+    }
+
+    fn steering(&self, owner: &OwnerScope, token: HandleToken) -> Result<f32, String> {
+        self.get_vehicle_state(owner, token).map(|_| 0.0)
+    }
 
     fn validate_mount(
         &self,

@@ -148,9 +148,19 @@ impl VehicleControls {
     }
 }
 
+fn wheel_surface(material: Option<u32>) -> &'static str {
+    match material.filter(|&code| code < 128).map(|code| code % 32) {
+        Some(2 | 4) => "dirt",
+        Some(10 | 19) => "rock",
+        Some(18) => "sand",
+        _ => "road",
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct WheelTelemetry {
     pub grounded: bool,
+    pub surface: &'static str,
     pub slip: f32,
     pub travel: f32,
     pub contact_pos: [f32; 3],
@@ -168,6 +178,25 @@ pub struct VehicleTelemetry {
     pub altitude: f32,
     pub submerged: f32,
     pub wheels: Vec<WheelTelemetry>,
+}
+
+impl VehicleTelemetry {
+    pub fn dominant_surface(&self) -> &'static str {
+        let mut best = "road";
+        let mut count = 0;
+        for wheel in self.wheels.iter().filter(|w| w.grounded) {
+            let votes = self
+                .wheels
+                .iter()
+                .filter(|w| w.grounded && w.surface == wheel.surface)
+                .count();
+            if votes > count {
+                best = wheel.surface;
+                count = votes;
+            }
+        }
+        best
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -278,6 +307,7 @@ pub(crate) struct VehicleBody {
     pub spec: VehicleSpawnSpec,
     pub controls: VehicleControls,
     pub ai_drive: Option<VehicleAiDrive>,
+    power_limit: f32,
     pub occupants: BTreeSet<u32>,
     pub wheel_state: Vec<WheelTelemetry>,
     prev_compression_m: Vec<f32>,
@@ -437,8 +467,15 @@ impl PhysWorld {
                 spec,
                 controls: VehicleControls::default(),
                 ai_drive: None,
+                power_limit: 1.0,
                 occupants: BTreeSet::new(),
-                wheel_state: vec![WheelTelemetry::default(); wheel_count],
+                wheel_state: vec![
+                    WheelTelemetry {
+                        surface: "road",
+                        ..Default::default()
+                    };
+                    wheel_count
+                ],
                 prev_compression_m: vec![0.0; wheel_count],
                 rpm: 800.0,
                 altitude: 0.0,
@@ -457,6 +494,7 @@ impl PhysWorld {
         let Some(v) = self.vehicles.remove(&vehicle_id) else {
             return false;
         };
+        self.pass_through.remove(&v.body);
         self.vehicle_bodies.remove(&v.body);
         self.before.forget(v.body);
         self.w.remove_body(v.body);
@@ -466,6 +504,47 @@ impl PhysWorld {
 
     pub(crate) fn is_vehicle_body(&self, h: RigidBodyHandle) -> bool {
         self.vehicle_bodies.contains_key(&h)
+    }
+
+    /// Scale propulsion after driver/AI input, without changing tire or brake tuning.
+    pub fn set_vehicle_power_limit(&mut self, id: u32, limit: f32) {
+        if let Some(v) = self
+            .vehicles
+            .get_mut(&id)
+            .filter(|_| (0.0..=1.0).contains(&limit))
+        {
+            v.power_limit = limit;
+        }
+    }
+
+    pub fn set_vehicle_pass_through(
+        &mut self,
+        vehicle_id: u32,
+        refs: impl IntoIterator<Item = u32>,
+    ) -> bool {
+        let Some(body) = self.vehicles.get(&vehicle_id).map(|v| v.body) else {
+            return false;
+        };
+        let refs: BTreeSet<u32> = refs.into_iter().collect();
+        if refs.is_empty() {
+            self.pass_through.remove(&body);
+        } else if self.pass_through.get(&body) != Some(&refs) {
+            let colliders = self
+                .w
+                .bodies
+                .get(body)
+                .map(|b| b.colliders().to_vec())
+                .unwrap_or_default();
+            for handle in colliders {
+                if let Some(collider) = self.w.colliders.get_mut(handle) {
+                    collider.set_active_hooks(
+                        collider.active_hooks() | ActiveHooks::FILTER_CONTACT_PAIRS,
+                    );
+                }
+            }
+            self.pass_through.insert(body, refs);
+        }
+        true
     }
 
     pub fn set_vehicle_controls(&mut self, vehicle_id: u32, controls: VehicleControls) -> bool {
@@ -827,25 +906,40 @@ impl PhysWorld {
         let vehicle_ids: Vec<u32> = self.vehicles.keys().copied().collect();
 
         for vid in vehicle_ids {
-            let Some((body_h, drive_kind, mass, half_extents, wheels, tuning, mut controls, mut ai_drive, occupants, prev_comp, prev_spins, pending_forces, pending_torques)) =
-                self.vehicles.get_mut(&vid).map(|v| {
-                    let spins: Vec<f32> = v.wheel_state.iter().map(|w| w.spin_rad).collect();
-                    (
-                        v.body,
-                        v.spec.drive_kind,
-                        v.spec.mass,
-                        v.spec.half_extents,
-                        v.spec.wheels.clone(),
-                        v.spec.tuning,
-                        v.controls,
-                        v.ai_drive.clone(),
-                        v.occupants.clone(),
-                        v.prev_compression_m.clone(),
-                        spins,
-                        std::mem::take(&mut v.pending_forces),
-                        std::mem::take(&mut v.pending_torques),
-                    )
-                })
+            let Some((
+                body_h,
+                drive_kind,
+                mass,
+                half_extents,
+                wheels,
+                tuning,
+                power_limit,
+                mut controls,
+                mut ai_drive,
+                occupants,
+                prev_comp,
+                prev_spins,
+                pending_forces,
+                pending_torques,
+            )) = self.vehicles.get_mut(&vid).map(|v| {
+                let spins: Vec<f32> = v.wheel_state.iter().map(|w| w.spin_rad).collect();
+                (
+                    v.body,
+                    v.spec.drive_kind,
+                    v.spec.mass,
+                    v.spec.half_extents,
+                    v.spec.wheels.clone(),
+                    v.spec.tuning,
+                    v.power_limit,
+                    v.controls,
+                    v.ai_drive.clone(),
+                    v.occupants.clone(),
+                    v.prev_compression_m.clone(),
+                    spins,
+                    std::mem::take(&mut v.pending_forces),
+                    std::mem::take(&mut v.pending_torques),
+                )
+            })
             else {
                 continue;
             };
@@ -1021,6 +1115,9 @@ impl PhysWorld {
                 filter.exclude.push(Key::Actor(*occ));
             }
             filter.exclude.extend(self.vehicles.get(&vid).into_iter().flat_map(|v| v.own_refs.iter().map(|r| Key::Ref(*r))));
+            if let Some(refs) = self.pass_through.get(&body_h) {
+                filter.exclude.extend(refs.iter().copied().map(Key::Ref));
+            }
 
             // Cast wheel rays (read-only borrow of self via Queries).
             let mut wheel_hits: Vec<Option<crate::world::RayHit>> = Vec::with_capacity(wheels.len());
@@ -1065,6 +1162,7 @@ impl PhysWorld {
                 let Some(hit) = wheel_hits[idx] else {
                     new_wheel_state.push(WheelTelemetry {
                         grounded: false,
+                        surface: "road",
                         slip: 0.0,
                         travel: 0.0,
                         contact_pos: [0.0; 3],
@@ -1126,8 +1224,15 @@ impl PhysWorld {
                 if w.driven && controls.throttle.abs() > 1e-3 && !controls.handbrake {
                     let speed_ratio = (fwd_speed_mps.abs() / max_speed_mps).clamp(0.0, 1.0);
                     let same_dir = controls.throttle * fwd_speed_mps >= 0.0;
-                    let taper = if same_dir { (1.0 - speed_ratio).max(0.05) } else { 1.0 };
-                    f_long += controls.throttle * (tuning.engine_force / (driven_count.max(1) as f32)) * taper;
+                    let taper = if same_dir {
+                        (1.0 - speed_ratio).max(0.05)
+                    } else {
+                        1.0
+                    };
+                    f_long += controls.throttle
+                        * power_limit
+                        * (tuning.engine_force / (driven_count.max(1) as f32))
+                        * taper;
                 }
                 let brake_eff = if controls.handbrake { 1.0 } else { controls.brake };
                 if brake_eff > 1e-3 {
@@ -1161,6 +1266,7 @@ impl PhysWorld {
                 let spin_rad = (prev_spin + (v_long / wheel_r_m) * dt) % std::f32::consts::TAU;
                 new_wheel_state.push(WheelTelemetry {
                     grounded: true,
+                    surface: wheel_surface(hit.material),
                     slip,
                     travel: comp_u,
                     contact_pos: hit.point,
@@ -1283,7 +1389,10 @@ impl PhysWorld {
                     .unwrap_or(Vector::new(0.0, 1.0, 0.0));
                 let flat_right = Vector::new(flat_fwd.y, -flat_fwd.x, 0.0);
                 let speed_ratio = (linvel.length() / max_speed_mps).clamp(0.0, 1.0);
-                let thrust_f = controls.throttle * tuning.engine_force * (1.0 - speed_ratio * 0.85);
+                let thrust_f = controls.throttle
+                    * power_limit
+                    * tuning.engine_force
+                    * (1.0 - speed_ratio * 0.85);
                 total_impulse += flat_fwd * (thrust_f * dt);
                 // Keel lateral drag.
                 let lat_v = linvel.dot(flat_right);
@@ -1296,11 +1405,13 @@ impl PhysWorld {
             // 4. DriveKind::VtolAircraft collective lift + cyclic pitch/roll/yaw + aero drag.
             if matches!(drive_kind, DriveKind::VtolAircraft) {
                 let collective = (0.5 + 0.5 * controls.lift).clamp(0.0, 1.0);
-                let lift_f = collective * tuning.vtol_lift_force.clamp(0.0, MAX_VEHICLE_FORCE_N);
+                let lift_f = collective * power_limit
+                    * tuning.vtol_lift_force.clamp(0.0, MAX_VEHICLE_FORCE_N);
                 total_impulse += up_w * (lift_f * dt);
                 // Forward cruise thrust.
                 if controls.throttle.abs() > 1e-3 {
-                    total_impulse += fwd_w * (controls.throttle * tuning.engine_force * dt);
+                    total_impulse +=
+                        fwd_w * (controls.throttle * power_limit * tuning.engine_force * dt);
                 }
                 // Cyclic pitch (around +X right), roll (around +Y forward), yaw (around +Z up).
                 let t_mag = tuning.vtol_torque.clamp(0.0, MAX_VEHICLE_TORQUE_NM);
@@ -1661,6 +1772,59 @@ mod tests {
     }
 
     #[test]
+    fn regular_wheels_keep_order_and_only_grounded_contacts_vote() {
+        let mut w = PhysWorld::new(PhysParams::default());
+        for (i, (wheel, code)) in buggy_wheels().iter().zip([2, 18, 19, 4]).enumerate() {
+            let mut pad = static_box([40.0, 60.0, 20.0], layers::GROUND);
+            pad.material = Some(code);
+            w.add_ref(
+                &RefPose {
+                    form_id: i as u32 + 1,
+                    position: [wheel.mount[0], wheel.mount[1], -20.0],
+                    rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                    scale: 1.0,
+                },
+                &[pad],
+            );
+        }
+        w.update_queries();
+        let vid = VEHICLE_PHYS_ID_BASE + 1;
+        w.add_vehicle(
+            vid,
+            VehicleSpawnSpec {
+                drive_kind: DriveKind::Wheeled,
+                mass: 900.0,
+                half_extents: [52.0, 96.0, 28.0],
+                com_offset: [0.0, 0.0, -8.0],
+                wheels: buggy_wheels(),
+                tuning: VehicleTuning::default(),
+                position: [0.0, 0.0, 60.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+        )
+        .expect("spawn buggy");
+        assert_eq!(w.vehicle_state(vid).unwrap().dominant_surface(), "road");
+        w.step();
+        let state = w.vehicle_state(vid).unwrap();
+        assert_eq!(state.dominant_surface(), "dirt");
+        assert_eq!(state.wheels[1].surface, "sand");
+        assert_eq!(state.wheels[2].surface, "rock");
+        assert!(w.set_vehicle_pass_through(vid, [1]));
+        w.step();
+        let state = w.vehicle_state(vid).unwrap();
+        assert!(!state.wheels[0].grounded);
+        assert_eq!(state.dominant_surface(), "sand");
+        assert!(w.set_vehicle_pass_through(vid, []));
+        w.step();
+        assert!(w
+            .vehicle_state(vid)
+            .unwrap()
+            .wheels
+            .iter()
+            .all(|wheel| wheel.grounded));
+    }
+
+    #[test]
     fn wheeled_buggy_suspension_accelerates_steers_and_brakes_without_nan() {
         let mut w = flat_ground_world();
         let vid = VEHICLE_PHYS_ID_BASE + 1;
@@ -1893,6 +2057,11 @@ mod tests {
         )
         .expect("spawn vtol");
 
+        w.set_vehicle_controls(vid, VehicleControls { lift: 1.0, ..Default::default() });
+        w.set_vehicle_power_limit(vid, 0.0);
+        w.step();
+        assert!(w.vehicle_state(vid).unwrap().linear_vel[2] < 0.0);
+        w.set_vehicle_power_limit(vid, 1.0);
         w.set_vehicle_controls(vid, VehicleControls { lift: 0.8, throttle: 0.4, ..Default::default() });
         for _ in 0..90 {
             w.step();

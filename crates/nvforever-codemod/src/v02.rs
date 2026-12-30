@@ -89,9 +89,9 @@ pub use rpg_economy::{
 };
 pub use status_effects::{EffectAvMod, EffectCategory, StatusEffectSpec};
 pub use vehicles::{
-    AiDriveSpec, DriveKind, Quat, SeatRole, SeatSpec, VehicleControls, VehicleJointKind,
-    VehicleJointSpec, VehicleJointTarget, VehicleSpec, VehicleState, VehicleTuning, WheelSpec,
-    WheelState,
+    AiDriveSpec, DriveKind, ModelForward, ModelTransform, Quat, SeatRole, SeatSpec, UsePrompt,
+    VehicleControls, VehicleJointKind, VehicleJointSpec, VehicleJointTarget, VehicleSpec,
+    VehicleState, VehicleTuning, WheelSpec, WheelState,
 };
 
 use crate::{types, CallCtx, Event, HookInput, HookOutput, Value};
