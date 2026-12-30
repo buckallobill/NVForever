@@ -1273,6 +1273,25 @@ interface screen-v04 {
     size: func() -> option<screen-size>;
 }
 
+// Gameplay water query gated by game.read (API 0.4).
+// The visual tier uses world-query.water-height-at.
+interface water {
+    use nvforever:api/types@0.1.0.{vec3, error};
+
+    /// The height of the surface of the water a point is in or over, the one characters swim
+    /// at; none where there is no water. Dry ground in a cell that has water gets an answer
+    /// too: compare it with the ground. Placed water counts down to its own bottom.
+    surface-at: func(point: vec3) -> result<option<f32>, error>;
+}
+
+// Gated by net.sync (api = "0.4").
+interface coop-players {
+    use nvforever:api/types@0.1.0.{error};
+
+    /// Whether the host lets players hurt each other. True outside co-op.
+    friendly-fire-on: func() -> result<bool, error>;
+}
+
 // Host link surface. Optional exports are resolved separately.
 world code-mod-host-v04 {
     include nvforever:api/code-mod-host-v031@0.3.1;
@@ -1303,6 +1322,8 @@ world code-mod-host-v04 {
     import split-premades-v04;
     import actor-control-v04;
     import screen-v04;
+    import water;
+    import coop-players;
     import events-v04;
 }
 
@@ -1335,6 +1356,8 @@ world code-mod-v04 {
     import split-premades-v04;
     import actor-control-v04;
     import screen-v04;
+    import water;
+    import coop-players;
     import events-v04;
     use motion-types.{actor-frame-in, motion-out, actor-post, pose-out};
     use events-v04.{event-v04};

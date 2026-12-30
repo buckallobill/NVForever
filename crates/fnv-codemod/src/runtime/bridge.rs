@@ -377,6 +377,10 @@ impl GuestCall<'_> {
                 let (value,) = f
                     .call_async(&mut tier.store, (id, args.to_vec(), context.clone()))
                     .await?;
+                if value.is_err() {
+                    let scope = &tier.store.data().scope;
+                    scope.state().callback_failed(&scope.owner);
+                }
                 return Ok(GuestOutput::Function(value));
             }
             Self::InteropCall {

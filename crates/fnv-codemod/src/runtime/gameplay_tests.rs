@@ -342,6 +342,13 @@ fn typed_imports_operate_on_a_real_game_and_enforce_stage_and_budget() {
     );
     assert_eq!(run!(forms::Host::form_type(data, ITEM)).unwrap(), "MISC");
     assert_eq!(run!(forms::Host::value(data, ITEM)), Some(12));
+    data.in_audio_decide = true;
+    let weight = Bridge::without_game(forms::Host::weight(data, ITEM)).unwrap_err();
+    assert!(weight.to_string().contains("no game access during audio callbacks"));
+    let flags = Bridge::without_game(forms::Host::keywords_or_flags(data, ITEM)).unwrap_err();
+    assert!(flags.to_string().contains("no game access during audio callbacks"));
+    data.in_audio_decide = false;
+    assert_eq!(run!(forms::Host::weight(data, ITEM)), Some(2.0));
     assert_eq!(run!(refs::Host::base(data, PLAYER)).unwrap(), ACTOR);
     run!(refs::Host::set_position(
         data,
@@ -1070,6 +1077,65 @@ pub(super) fn hello_vm_round_trip(bytes: &[u8], manifest: &Manifest) {
         next.lock().unwrap().snapshot()["hello"].storage["calls"],
         3_u64.to_le_bytes()
     );
+}
+
+/// A Luau mod reads what an item is called, what one of it weighs and whether a quest needs it.
+#[test]
+fn a_luau_mod_asks_what_an_item_is() {
+    for quest_item in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mod_dir = dir.path().join("CodeMods").join("item-facts");
+        std::fs::create_dir_all(&mod_dir).unwrap();
+        let flags = if quest_item { "Quest Item,Weapon" } else { "" };
+        std::fs::write(
+            mod_dir.join("mod.luau"),
+            format!(
+                r#"
+function on_init()
+    assert(forms.name({ITEM}) == "Synthetic item")
+    assert(table.find(forms.keywords_or_flags(0x110), "Armor"))
+    assert(forms.weight({ITEM}) == 2)
+    assert(table.concat(forms.keywords_or_flags({ITEM}), ",") == "{flags}")
+    assert(forms.name(0x7FF) == nil and forms.weight(0x7FF) == nil)
+    assert(#forms.keywords_or_flags(0x7FF) == 0)
+end
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            mod_dir.join("codemod.toml"),
+            r#"
+id = "item-facts"
+name = "Item facts"
+version = "0.3.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["mod.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Item facts test"
+permissions = ["game.read"]
+function-prefix = "Item_"
+"#,
+        )
+        .unwrap();
+        let pkg = Package::open(&mod_dir).unwrap();
+        let mut fixture_game = WorldFixture::apparel();
+        let item = fixture_game.forms.bases.get_mut(&FormId(ITEM)).unwrap();
+        let BaseData::Item(item) = &mut item.data else {
+            panic!("the fixture's item")
+        };
+        item.quest_item = quest_item;
+        if quest_item {
+            item.kind = ItemKind::Weapon;
+        }
+        let mut game = fixture_game.game();
+        Host::new(None, 7, Duration::ZERO)
+            .unwrap()
+            .load_package_in_game(&pkg, dir.path(), None, &mut game)
+            .unwrap();
+    }
 }
 
 /// Maps one `spawn-world-ref` id to a live reference, as the engine's bridge does once

@@ -368,6 +368,10 @@ interface anim-ik {
     clear-rig-joint-override: func(handle: owned-handle, joint-name: string) -> result<_, error>;
     destroy-skinned-rig: func(handle: owned-handle) -> result<_, error>;
 
+    /// Last propagated living actor pose in game space. Poll to renew the sample.
+    record bone-pose { pos: vec3, rot: quat }
+    actor-bone: func(actor: u32, name: string) -> result<option<bone-pose>, error>;
+
     set-ik-target: func(layer: string, spec: ik-target-spec) -> result<_, error>;
     clear-ik-target: func(layer: string) -> result<_, error>;
     clear-all-ik-targets: func() -> result<_, error>;

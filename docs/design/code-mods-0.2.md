@@ -336,6 +336,9 @@ across the Rust SDK (`nvforever_codemod::v02`) and Luau (`physics`, `input`, `ca
     is not read again until the mod reloads (a new owner); retiring the owner drops its
     cached meshes.
 - **`spatial-query` (`game.read`):**
+  - `find-refs` (`world.find_refs` in Luau) returns up to 256 loaded placements
+    matching 1–64 base IDs around a point, sorted by distance and reference ID.
+    It skips disabled and runtime-created references.
   - Deterministic batch queries (`actors-in-radius`, `refs-in-radius` up to `256` results
     sorted by `(distance, FormId)`), `find-navmesh-path` (`NavGraph::find_path`),
     `sample-terrain-height` (`Surface::height_at`), `get-biome` (`region_at` + `RegionDef`),

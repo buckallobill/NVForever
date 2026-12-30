@@ -26,6 +26,7 @@ mod bindings {
 
         world sandbox {
             include nvforever:api/rust-sdk-v04@0.4.0;
+            import callback-failed: func();
             export prepare-scripts: func(files: list<tuple<string, list<u8>>>) -> result<_, string>;
             export eval-repl: func(source: string) -> result<string, string>;
         }
@@ -126,6 +127,8 @@ mod bindings {
             "nvforever:api/split-premades-v04@0.4.0": nvforever_codemod::v04::split_premades_v04,
             "nvforever:api/actor-control-v04@0.4.0": nvforever_codemod::v04::actor_control_v04,
             "nvforever:api/screen-v04@0.4.0": nvforever_codemod::v04::screen_v04,
+            "nvforever:api/water@0.4.0": nvforever_codemod::v04::water,
+            "nvforever:api/coop-players@0.4.0": nvforever_codemod::v04::coop_players,
             "nvforever:api/events-v04@0.4.0": nvforever_codemod::v04::events_v04,
         },
     });
@@ -159,7 +162,7 @@ thread_local! {
 
 /// The manifest's API version as a comparable `(major, minor, patch)` tuple, so a
 /// check is "this version or newer" rather than a list a newer version falls
-/// through (#8471). Spellings are `0.1`, `0.2`, `0.3`, `0.3.1`, `0.4`.
+/// through (#8471). Spellings include `0.3.1`, `0.4` and `0.4.1`.
 fn api_version_tuple() -> (u32, u32, u32) {
     let v = nvforever_codemod::codemod::api_version();
     let mut parts = v.split('.');
@@ -184,7 +187,7 @@ fn is_v031_or_newer() -> bool {
 }
 
 fn is_v04() -> bool {
-    nvforever_codemod::codemod::api_version() == "0.4"
+    api_version_tuple() >= (0, 4, 0)
 }
 
 impl ScriptHost {
@@ -258,6 +261,7 @@ fn with_host<R>(f: impl FnOnce(&mut ScriptHost) -> Result<R, String>) -> Result<
 
 fn log_error(result: Result<(), String>) {
     if let Err(error) = result {
+        bindings::callback_failed();
         nvforever_codemod::log::write(nvforever_codemod::log::Level::Warn, &error);
     }
 }
