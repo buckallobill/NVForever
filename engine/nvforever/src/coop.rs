@@ -8741,8 +8741,8 @@ mod tests {
         let mut net = SlotsNet::default();
         let arrive = Intent::Arrive { casino: 7, min: 1, max: 20 };
         let spin = Intent::Spin { bet: 5, chips: 10 };
-        net.host.handle(0.0, 1, 42, &arrive, &|_| Some(14), None);
-        net.host.handle(1.0, 1, 42, &spin, &|_| Some(14), Some([2, 4, 6]));
+        net.host.handle(0.0, 1, 42, &arrive, &|_| Some(vec![0; 14]), None);
+        net.host.handle(1.0, 1, 42, &spin, &|_| Some(vec![0; 14]), Some([2, 4, 6]));
         let mut app = App::new();
         app.init_resource::<Time<Real>>().insert_resource(tables).insert_resource(net).add_systems(Update, pump);
         app.update();
