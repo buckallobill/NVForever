@@ -2658,6 +2658,8 @@ fn a_farewell_ending_inside_another_farewells_end_script_keeps_the_outer_hand_of
         look: fnv_game::game::LineLook::Both,
         response: 0,
         force_subtitles: false,
+        local_subtitles: false,
+        remote_source: None,
         two_d: false,
         end_ran: false,
         leads_on: false,
@@ -2715,6 +2717,8 @@ fn a_farewell_ending_inside_a_conversation_lines_end_script_leaves_the_conversat
         look: fnv_game::game::LineLook::Both,
         response: 0,
         force_subtitles: false,
+        local_subtitles: false,
+        remote_source: None,
         two_d: false,
         end_ran: false,
         leads_on: false,
@@ -3962,6 +3966,63 @@ fn a_hello_to_the_player_is_one_line() {
 }
 
 #[test]
+fn a_forced_say_to_repeating_a_say_only_overrides_overheard() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.coop_game = true;
+    let topic = || ArgValue::Value(Value::Ref(T_ASK));
+    let force = || ArgValue::Value(Value::Num(1.0));
+    call(&mut g, 0x1033, NPC1_REF, &[topic()]);
+    assert_eq!(g.speech[0].info, FormId(B_ASK));
+    let old = serde_json::to_value(&g.speech[0]).unwrap();
+    assert!(old.get("local_subtitles").is_none());
+    let legacy: fnv_game::game::Speech = serde_json::from_value(old).unwrap();
+    assert!(!legacy.local_subtitles && legacy.remote_source.is_none());
+    let remaining = g.speech[0].remaining;
+    call(&mut g, 0x1034, NPC1_REF, &[ArgValue::Value(Value::Ref(FormId::PLAYER_REF.0)), topic(), force()]);
+    assert_eq!(g.speech.len(), 1);
+    let line = &g.speech[0];
+    assert_eq!((line.remaining, line.say_to, line.target), (remaining, false, None));
+    assert!(!line.force_subtitles);
+    assert!(line.local_subtitles);
+    let snap: GameSnapshot = serde_json::from_str(&serde_json::to_string(&g.snapshot()).unwrap()).unwrap();
+    let world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
+    let restored = fnv_extender::restore(&f.data, world, g.cfg, &snap).unwrap();
+    assert!(restored.speech[0].local_subtitles && !restored.speech[0].force_subtitles);
+    call(&mut g, 0x1033, NPC1_REF, &[topic(), force()]);
+    assert!(g.speech[0].force_subtitles);
+    assert!(!g.speech[0].local_subtitles);
+}
+
+#[test]
+fn a_replacement_say_does_not_inherit_the_callers_force_flag() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.coop_game = true;
+    // The first line's begin script calls Say on the same speaker, without a force flag.
+    call(&mut g, 0x1034, NPC1_REF, &[ArgValue::Value(Value::Ref(FormId::PLAYER_REF.0)), ArgValue::Value(Value::Ref(T_BEGIN_SAY)), ArgValue::Value(Value::Num(1.0))]);
+    assert_eq!(g.speech.len(), 1);
+    assert_eq!(g.speech[0].info, FormId(B_ASK));
+    assert!(!g.speech[0].force_subtitles);
+    assert!(!g.speech[0].local_subtitles);
+}
+
+#[test]
+fn a_begin_script_renewing_the_same_info_gets_the_last_word() {
+    let mut f = fixture();
+    // Have TestBeginSay's unforced Say renew that very line. A lookup by
+    // place, topic and INFO after the callback would still find it.
+    let begin = f.data.infos[&FormId(H_BEGIN_SAY)].begin;
+    assert!(begin.is_some());
+    f.data.infos.get_mut(&FormId(B_ASK)).unwrap().begin = begin;
+    let mut g = game(&f);
+    call(&mut g, 0x1033, NPC1_REF, &[ArgValue::Value(Value::Ref(T_ASK)), ArgValue::Value(Value::Num(1.0))]);
+    assert_eq!(g.speech.len(), 1);
+    assert_eq!(g.speech[0].info, FormId(B_ASK));
+    assert!(!g.speech[0].force_subtitles);
+}
+
+#[test]
 fn say_to_uses_the_same_selection() {
     let f = fixture();
     let mut g = game(&f);
@@ -4469,6 +4530,8 @@ fn the_hosts_lines_are_said_without_their_scripts() {
         look: LineLook::Both,
         response: 0,
         force_subtitles: false,
+        local_subtitles: false,
+        remote_source: None,
         two_d: false,
         end_ran: false,
         remote: false,
@@ -4515,6 +4578,8 @@ fn a_hosts_line_come_late_is_not_said_again() {
         look: LineLook::Both,
         response: 0,
         force_subtitles: false,
+        local_subtitles: false,
+        remote_source: None,
         two_d: false,
         end_ran: false,
         remote: false,

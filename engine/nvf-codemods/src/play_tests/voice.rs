@@ -214,6 +214,8 @@ end
         look: LineLook::Both,
         response: 0,
         force_subtitles: false,
+        local_subtitles: false,
+        remote_source: None,
         two_d: false,
         end_ran: false,
         remote: false,

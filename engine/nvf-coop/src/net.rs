@@ -561,6 +561,17 @@ pub struct LineView {
     pub flags: u8,
     /// A line of a conversation between two actors: its number in it, 0 for none.
     pub conversation: u16,
+    /// The original kind-17 lane implies the speaker and no extra override.
+    pub source: LineSource,
+}
+
+/// Where a line is heard and whether it overrides Overheard locally. Keep this
+/// separate from FORCE_SUBTITLES, which can make a Say an announcement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LineSource {
+    /// The talking activator's reference, zero for the speaker, u32::MAX for a host-only activator.
+    pub through: u32,
+    pub local_subtitles: bool,
 }
 
 impl LineView {
@@ -1220,7 +1231,7 @@ struct WorldWire {
     last_scene: Option<(Instant, SceneView)>,
     /// The host's NPCs' lines, and the last sent (when, which); a guest's newest heard.
     lines: Vec<LineView>,
-    last_lines: Option<(Instant, Vec<(u32, u32)>)>,
+    last_lines: Option<(Instant, Vec<LineView>)>,
     lines_seq: u32,
     heard_lines: Option<u32>,
     /// The host's lists ([`Msg::Presence`]), and when the last pages went.
@@ -2262,7 +2273,9 @@ impl Session {
             w.wear_page = (page + 1) % pages;
             w.last_wear = Some(now);
         }
-        let said: Vec<(u32, u32)> = w.lines.iter().map(|l| (l.speaker, l.info)).collect();
+        // A repeat can change the source or force flags without changing INFO.
+        // Only the countdown can wait for the periodic refresh.
+        let said: Vec<_> = w.lines.iter().map(|l| LineView { remaining: 0.0, ..*l }).collect();
         let lines_due = match &w.last_lines {
             None => !said.is_empty(),
             Some((t, sent)) => *sent != said || (!said.is_empty() && since(*t) >= LINES_EVERY),
@@ -2383,7 +2396,10 @@ impl Session {
         if matches!(msg, Msg::OutCold(_)) && !self.supports(to, features::OUT_COLD) {
             return;
         }
-        let bytes = encode(msg);
+        let bytes = match msg {
+            Msg::Lines { .. } if !self.supports(to, features::LINE_SOURCES) => encode_for_peer(msg, false),
+            _ => encode(msg),
+        };
         let known = |a: SocketAddr| known_addr(&self.role, &self.peers, a);
         tally(&mut self.sent.borrow_mut(), to, bytes.len() as u64 + UDP_OVERHEAD, known);
         let _ = self.transport.send_to(&bytes, to);
@@ -3964,6 +3980,10 @@ fn put_name(b: &mut Vec<u8>, name: &str) {
 }
 
 pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
+    encode_for_peer(msg, true)
+}
+
+fn encode_for_peer(msg: &Msg, line_sources: bool) -> Vec<u8> {
     let mut b = Vec::with_capacity(64);
     b.extend_from_slice(&MAGIC);
     match msg {
@@ -4149,9 +4169,18 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
         Msg::Revive { target, by, perks } => b.extend_from_slice(&[14, *target, *by, *perks]),
         Msg::ReviveAnswer { target, by, answer } => b.extend_from_slice(&[15, *target, *by, *answer]),
         Msg::Lines { seq, lines } => {
-            b.push(17);
-            b.extend_from_slice(&seq.to_le_bytes());
             let lines = &lines[..lines.len().min(LINES_MAX)];
+            // One complete snapshot per peer. A separate update could arrive late
+            // and briefly put the line at the actor instead of the intercom.
+            let sources = line_sources && lines.iter().any(|l| l.source != LineSource::default());
+            if sources {
+                b.push(32);
+                b.extend_from_slice(&features::LINE_SOURCES.to_le_bytes());
+                b.extend_from_slice(&((5 + 28 * lines.len()) as u16).to_le_bytes());
+            } else {
+                b.push(17);
+            }
+            b.extend_from_slice(&seq.to_le_bytes());
             b.push(lines.len() as u8);
             for l in lines {
                 for v in [l.speaker, l.target, l.topic, l.info] {
@@ -4160,6 +4189,10 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
                 b.extend_from_slice(&l.remaining.to_le_bytes());
                 b.push(l.flags);
                 b.extend_from_slice(&l.conversation.to_le_bytes());
+                if sources {
+                    b.extend_from_slice(&l.source.through.to_le_bytes());
+                    b.push(u8::from(l.source.local_subtitles));
+                }
             }
         }
         Msg::Presence { list, serial, page, pages, refs } => {
@@ -4331,6 +4364,32 @@ fn extension(bytes: &[u8]) -> Option<(u32, &[u8])> {
     (id != 0 && len <= 1024 && r.0.len() == len).then_some((id, r.0))
 }
 
+fn read_lines(r: &mut Reader<'_>, sources: bool) -> Option<Msg> {
+    let seq = r.u32()?;
+    let n = r.u8()? as usize;
+    if n > LINES_MAX {
+        return None;
+    }
+    let mut lines = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (speaker, target, topic, info) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+        let (remaining, flags, conversation) = (r.finite()?, r.u8()?, r.u16()?);
+        let source = if sources {
+            let through = r.u32()?;
+            let local_subtitles = match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            LineSource { through, local_subtitles }
+        } else {
+            LineSource::default()
+        };
+        lines.push(LineView { speaker, target, topic, info, remaining, flags, conversation, source });
+    }
+    r.0.is_empty().then_some(Msg::Lines { seq, lines })
+}
+
 /// A message as [`encode`] wrote it; None for anything else. Every list has its bound,
 /// and every float read must be finite.
 pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
@@ -4488,20 +4547,7 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
         13 => Msg::Clock(ClockView { year: r.finite()?, month: r.finite()?, day: r.finite()?, hour: r.finite()?, days_passed: r.finite()? }),
         14 => Msg::Revive { target: r.u8()?, by: r.u8()?, perks: r.u8()? },
         15 => Msg::ReviveAnswer { target: r.u8()?, by: r.u8()?, answer: r.u8()? },
-        17 => {
-            let seq = r.u32()?;
-            let n = r.u8()? as usize;
-            if n > LINES_MAX {
-                return None;
-            }
-            let mut lines = Vec::with_capacity(n);
-            for _ in 0..n {
-                let (speaker, target, topic, info) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
-                let remaining = r.finite()?;
-                lines.push(LineView { speaker, target, topic, info, remaining, flags: r.u8()?, conversation: r.u16()? });
-            }
-            Msg::Lines { seq, lines }
-        }
+        17 => read_lines(&mut r, false)?,
         19 => {
             let (list, serial, page, pages, n) = (r.u8()?, r.u32()?, r.u16()?, r.u16()?, r.u16()? as usize);
             if n > PRESENCE_PAGE || page >= pages || list as usize >= LISTS {
@@ -4572,6 +4618,7 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
         }
         32 => {
             let msg = match extension(b)? {
+                (features::LINE_SOURCES, body) => read_lines(&mut Reader(body), true)?,
                 (features::VOICE, body) => Msg::Voice(voice::decode(body)?),
                 (features::JOIN_DIAG, body) => Msg::JoinDiag(join_diag::decode(body)?),
                 (features::RESTART, []) => Msg::Restarting,
@@ -4896,7 +4943,7 @@ mod tests {
     }
 
     fn line() -> LineView {
-        LineView { speaker: 0x00AB_C106, target: LineView::HOST, topic: 0x0011_2233, info: 0x0011_2244, remaining: 3.25, flags: LineView::SAY_TO | LineView::TWO_D, conversation: 2 }
+        LineView { speaker: 0x00AB_C106, target: LineView::HOST, topic: 0x0011_2233, info: 0x0011_2244, remaining: 3.25, flags: LineView::SAY_TO | LineView::TWO_D, conversation: 2, source: Default::default() }
     }
 
     fn scene() -> SceneView {
@@ -4926,6 +4973,8 @@ mod tests {
             Msg::StoryWait(None),
             Msg::Lines { seq: 3, lines: Vec::new() },
             Msg::Lines { seq: u32::MAX, lines: vec![line(); LINES_MAX] },
+            Msg::Lines { seq: 5, lines: vec![line(), LineView { source: LineSource { through: u32::MAX, local_subtitles: false }, ..line() }] },
+            Msg::Lines { seq: 4, lines: vec![LineView { source: LineSource { through: 42, local_subtitles: true }, ..line() }; LINES_MAX] },
             Msg::Presence { list: LIST_ENABLED, serial: 7, page: 0, pages: 1, refs: Vec::new() },
             Msg::Presence { list: LIST_OPEN, serial: 8, page: 2, pages: 3, refs: vec![(0x00AB_C107, true); PRESENCE_PAGE] },
             Msg::Wear { npcs: vec![(0x0010_C0DE, vec![0x00AB_C102, 0x00AB_C103]), (0xFF00_0643, Vec::new())] },
@@ -4941,6 +4990,22 @@ mod tests {
             let bytes = encode(&msg);
             assert!(bytes.len() <= 1500, "{} bytes: {msg:?}", bytes.len());
             assert_eq!(decode(&bytes), Some(msg));
+        }
+    }
+
+    #[test]
+    fn line_sources_reject_bad_counts_flags_and_trailing_data() {
+        let line = LineView { source: LineSource { through: 37, local_subtitles: true }, ..line() };
+        let bytes = encode(&Msg::Lines { seq: 1, lines: vec![line] });
+        let (feature, body) = extension(&bytes).unwrap();
+        assert_eq!((feature, body.len()), (features::LINE_SOURCES, 33));
+        let mut bad = bytes.clone();
+        *bad.last_mut().unwrap() = 2;
+        assert!(decode(&bad).is_none());
+        for n in [0, 2, LINES_MAX as u8 + 1] {
+            let mut bad = bytes.clone();
+            bad[bytes.len() - body.len() + 4] = n;
+            assert!(decode(&bad).is_none());
         }
     }
 
