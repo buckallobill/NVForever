@@ -261,7 +261,7 @@ pub(super) const KEY: &str = "shared-loot";
 /// Every frame, after replication: the host decides what the guests asked, a guest follows
 /// the host and asks for what its player did (module notes). `picked` is what this game's
 /// player picked up this frame ([`nvf_play::RefChanged`]).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn tick(
     mut coop: ResMut<Coop>,
     sim: Option<ResMut<nvf_play::sim::SimState>>,
