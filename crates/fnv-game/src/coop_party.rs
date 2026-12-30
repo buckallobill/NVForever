@@ -228,6 +228,8 @@ pub enum Request {
     Leave,
     /// Use a story object the host runs (`crate::coop_party_menu`).
     Activate { reference: FormId },
+    /// The same hand request for a shared mechanism, with no character snapshot (#9023).
+    Mechanism { reference: FormId },
     /// The button picked on the box the host sent (`crate::coop_party_menu`).
     Button { index: usize },
     /// Build the choices on screen again ([`Game::party_refresh`]): players began or stopped
@@ -475,6 +477,10 @@ pub const PERKS_MAX: usize = 64;
 /// Party mode's state in one game.
 #[derive(Debug, Default)]
 pub struct PartyState {
+    /// Guest and host agreed to share self-animating mechanisms, in either Party mode.
+    pub mechanisms: bool,
+    /// The host is running this object's remote OnActivate without a character swap.
+    pub(crate) mechanism_run: Option<FormId>,
     /// A guest: party mode is on (the host's setting). Set by the engine (`nvf_play::coop_party`).
     pub remote: bool,
     /// The host: party mode is on (its own lobby row). Set by the engine

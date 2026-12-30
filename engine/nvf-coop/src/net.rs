@@ -137,6 +137,8 @@ pub const FAMILY: u32 = 256;
 
 /// Negotiated optional text chat lane (`engine/nvf-coop/features/coop-chat.wire`).
 pub const CHAT_FEATURE: u32 = features::CHAT;
+/// Optional self-animating object requests on the Party action stream.
+pub const MECHANISMS_FEATURE: u32 = features::MECHANISMS;
 /// Negotiated optional Listen to Conversation (`engine/nvf-coop/features/coop-listen.wire`).
 pub const LISTEN_FEATURE: u32 = features::LISTEN;
 /// Negotiated optional Party-mode box numbers (`engine/nvf-coop/features/party-box-vars.wire`, #8621).
