@@ -259,9 +259,9 @@ impl SlotsHost {
                 if m.player != Some(from) || m.casino != id || m.min != min || m.max != max {
                     // Keep the machine's spin gap, but use this visit's script and casino.
                     if m.casino != id {
-                        let Some(n) = casino(id).filter(|&n| (1..STOPS_MAX as usize).contains(&n)) else { return Some(Why::Closed) };
+                        let Some(reel) = casino(id).filter(|r| (1..STOPS_MAX as usize).contains(&r.len())) else { return Some(Why::Closed) };
                         m.casino = id;
-                        m.reel_len = n;
+                        m.reel = reel;
                         m.stops = [0; REELS];
                     }
                     m.min = min;
@@ -769,11 +769,11 @@ mod tests {
         h.handle(6.0, 2, T, &pull(85), &reel, Some([13; REELS]));
         assert_eq!(h.view(T).unwrap().bet, 85);
         h.handle(7.0, 2, T, &Intent::Leave, &reel, None);
-        let short = |id| (id == 8).then_some(2);
+        let short = |id| (id == 8).then(|| vec![0; 2]);
         assert_eq!(h.handle(7.0, 1, T, &sit(8), &short, None), None);
         let v = h.view(T).unwrap();
         assert_eq!((v.casino, v.stops, v.bet), (8, [0; REELS], 0));
-        assert_eq!(h.machines[&T].reel_len, 2);
+        assert_eq!(h.machines[&T].reel, [0; 2]);
     }
 
     #[test]
@@ -829,7 +829,7 @@ mod tests {
 
     #[test]
     fn a_reset_after_a_lost_leave_uses_the_reopened_machines_settings() {
-        let lookup = |id| if id == 8 { Some(2) } else { reel(id) };
+        let lookup = |id| if id == 8 { Some(vec![0; 2]) } else { reel(id) };
         let pull = |bet| Intent::Spin { bet, chips: 100 };
         for (casino, min, max, bet) in [(8, 1, 75, 5), (7, 10, 75, 10), (7, 1, 90, 85), (7, 1, 75, 5)] {
             let mut host = SlotsHost::default();
@@ -858,7 +858,7 @@ mod tests {
             let v = host.view(T).unwrap();
             assert_eq!((v.player, v.casino, v.spins, v.bet), (Some(1), casino, 0, 0));
             if casino == 8 {
-                assert_eq!((host.machines[&T].reel_len, v.stops), (2, [0; REELS]));
+                assert_eq!((host.machines[&T].reel.len(), v.stops), (2, [0; REELS]));
             }
             host.handle(1.0, 1, T, &pull(bet), &lookup, None);
             assert_eq!(host.view(T).unwrap().spins, 0, "the old spin gap still applies");
