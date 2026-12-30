@@ -147,6 +147,15 @@ impl Rt {
     }
 }
 
+impl VatsMode {
+    /// Only shots that gun_cycle will aim count as VATS for a mod's fire hold.
+    pub(crate) fn rt_aimed_shot(&self, weapon: FormId, was_winding: bool, trigger: bool) -> bool {
+        self.rt_weapon_matches(weapon) && self.rt.as_ref().is_some_and(|rt| {
+            self.rt_aim.is_some() || (was_winding && !trigger && rt.wind_up.is_some())
+        })
+    }
+}
+
 /// AP one round of an attack takes: the attack's `cost` (one shot, one burst, one swing)
 /// shared out over its `rounds` [design: the fork owner 2026-12-11, "a 3-shot burst
 /// costing 9 AP means 3 AP per shot"].
@@ -540,6 +549,52 @@ mod tests {
     }
 
     #[test]
+    fn a_fire_hold_allows_only_aimed_real_time_rounds_including_a_released_tap() {
+        use crate::{codemod_hooks::ControlConsumeState, combat::CombatStats};
+
+        for delayed in [false, true] {
+            let (mut app, gun) = crate::vats_mode::tests::rifle_app();
+            let mut holds = ControlConsumeState::default();
+            assert!(holds.consume_control("aim", "gunfire"));
+            app.insert_resource(holds).insert_resource(VatsMode {
+                rt: Some(Rt::default()),
+                weapon: Some(gun),
+                ..Default::default()
+            });
+            app.world_mut().resource_mut::<WeaponAnim>().ready = true;
+            app.world_mut().resource_mut::<PlayerControl>().trigger = true;
+            app.update();
+            assert_eq!(app.world().resource::<CombatStats>().shots, 0);
+
+            // Supply the point and its roll together, as frame does for a lit part.
+            if delayed {
+                app.world_mut().resource_mut::<WeaponAnim>().timing.hit_time = Some(0.1);
+            }
+            {
+                let mut mode = app.world_mut().resource_mut::<VatsMode>();
+                mode.rt_aim = Some([653.0, 0.0, 112.0]);
+                mode.rt.as_mut().unwrap().shown = Some(Out {
+                    name: "Target".into(), part: "Arm".into(), chance: 50.0,
+                    rolled: 10.0, hit: true, rounds: 1,
+                });
+            }
+            app.update();
+            if delayed {
+                assert_eq!(app.world().resource::<CombatStats>().shots, 0);
+                assert_eq!(app.world().resource::<WeaponAnim>().wind_ups, 1);
+                app.world_mut().resource_mut::<PlayerControl>().trigger = false;
+                app.world_mut().resource_mut::<VatsMode>().rt.as_mut().unwrap().shown = None;
+                app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs(1));
+                app.update();
+            }
+            assert_eq!(app.world().resource::<CombatStats>().shots, 1);
+            let rt = app.world().resource::<VatsMode>().rt.as_ref().unwrap();
+            assert_eq!(rt.out.len(), 1);
+            assert_eq!((rt.out[0].rolled, rt.out[0].rounds), (10.0, 1));
+        }
+    }
+
+    #[test]
     fn an_interrupted_wind_up_does_not_aim_a_later_round() {
         let point = [1.0, 2.0, 3.0];
         let out = Out { name: "Target".into(), part: "Arm".into(), chance: 50.0, rolled: 10.0, hit: true, rounds: 1 };
@@ -770,6 +825,7 @@ mod tests {
             }),
             ..Default::default()
         };
+        assert!(!v.rt_aimed_shot(FormId(2), false, true));
         assert!(!v.rt_weapon_matches(FormId(2)));
         assert_eq!(v.rt_gun_cycle(FormId(2), false, false, true, 1), None);
         assert!(!v.rt.as_ref().unwrap().attacked);

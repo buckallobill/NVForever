@@ -34,6 +34,7 @@ mod bindings {
             include nvforever:api/rust-sdk-v04@0.4.0;
             import callback-failed: func();
             import discard-callback-pivots: func(count: u32);
+            import camera-allowed: func() -> bool;
             export prepare-scripts: func(files: list<tuple<string, list<u8>>>) -> result<_, string>;
             export eval-repl: func(source: string) -> result<string, string>;
         }
@@ -142,6 +143,7 @@ mod bindings {
             "nvforever:api/screen-v04@0.4.0": nvforever_codemod::v04::screen_v04,
             "nvforever:api/water@0.4.0": nvforever_codemod::v04::water,
             "nvforever:api/coop-players@0.4.0": nvforever_codemod::v04::coop_players,
+            "nvforever:api/light-input@0.4.0": nvforever_codemod::v04::light_input,
             "nvforever:api/events-v04@0.4.0": nvforever_codemod::v04::events_v04,
         },
     });

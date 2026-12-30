@@ -113,8 +113,9 @@ checks.
 | `ui.overlay` *(0.2+)* | `screen-v04` | The screen's size in logical pixels |
 | `game.read` *(0.1+)* | `water` | Read the swimming surface height at a point |
 | `net.sync` *(0.3+)* | `coop-players` | Read the host's friendly fire policy |
-| `ui.overlay` *(0.2+)* | `crosshair` | Replace the local activation prompt for one frame |
+| `ui.overlay` *(0.2+)* | `crosshair` | Replace the local activation prompt for one frame, read crosshair visibility and the HUD colour |
 | `game.write` *(0.1+)* | `container-rules` | Set deposit rules for a container owned by the mod |
+| `input.bind` *(0.2+)* | `light-input` | Claim the personal light toggle during a gameplay tick |
 | `events` *(0.1+)* | `events-v04` | Subscribe to `0.4` events (`on-event-v04`) |
 
 ### Character motion tier capabilities (`api = "0.4"`, Wasm-only)
@@ -198,8 +199,9 @@ permissions = ["events", "audio.radio"]
 | `screen-v04` | `nvf.screen_v04` | `v04::screen_v04` |
 | `water` | `spatial.water_height` | `v04::water` |
 | `coop-players` | `coop_net.friendly_fire` | `v04::coop_players` |
-| `crosshair` | `nvf.hud_overlay.prompt` | `v04::crosshair` |
+| `crosshair` | `nvf.hud_overlay.prompt`, `hud_overlay.crosshair`, `hud_overlay.color` | `v04::crosshair` |
 | `container-rules` | `inventory.set_rules` | `v04::container_rules` |
+| `light-input` | `input.take_light_toggle` | `v04::light_input` |
 | `events-v04` | `nvf.events_v04` | `v04::events_v04` |
 
 API `0.4` adds the `on_event_v04(event)` Luau callback (`CodeModV04::on_event_v04`
@@ -687,3 +689,34 @@ let angle = previous_angle + (current_angle - previous_angle) * fraction;
 
 This example assumes consecutive steps. Capture and replay preserve the clock
 answer when queried. Without a query no clock answer is added to the tape.
+
+### The local HUD and controls
+
+With `ui.overlay`, use `local c, err = hud_overlay.color()` when drawing.
+The current HUD colour has `r`, `g`, `b` channels from 0 to 1.
+`local mark = hud_overlay.crosshair()` gives the native crosshair's last
+drawn `visible` state before code mods hide it. Neither read changes the HUD.
+
+With `input.bind`, call `hud_overlay.hide_crosshair()` each frame you draw a
+replacement. The activation prompt stays. Call `input.hold_fire()` before the
+trigger can be pulled and renew it every tick. It blocks ordinary shots and
+throws in the next combat update. A held trigger can fire when the hold expires.
+Melee and VATS shots continue. These helpers wrap
+`input.consume_control("crosshair")` and `input.consume_control("gunfire")`.
+Each owner releases its own hold on unload. To block a bound control across
+frames, use `input.set_control_blocked(name, true)` (0.3.1+, `input.bind`).
+`input.control_state(name)` reports it as unpressed until all owners release it.
+A gunfire hold leaves the bound control available to other actions.
+
+With `input.bind` in a 0.4 gameplay tick, use
+`local fired, label, hold = input.take_light_toggle()`. When `fired` is true,
+switch your own light. A label may be absent. Prefix it with “Hold” when
+`hold` is true. A permission error returns nil and an error instead.
+When the key controls a scope's night vision, `fired` is false and the
+scope handles the switch.
+Only the first successful tick taking a fired toggle claims it. Otherwise the
+engine handles the switch. A Menu Mode tap still opens the inventory.
+An uncaught event error logs a warning and discards that callback's light
+claim, gunfire and crosshair holds, and view request. The callback can still
+consume other controls, set or release control blocks, and mark actions as
+consumed or unconsumed. Later events still run.

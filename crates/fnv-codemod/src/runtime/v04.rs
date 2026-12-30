@@ -32,6 +32,7 @@ pub(super) use wit_v04::nvforever::api0_4_0::{
 };
 pub(super) use wit_v04::nvforever::api0_4_0::{actor_control_v04, coop_revive_v04, lang_v04, screen_v04, second_action_v04, split_premades_v04, world_read_v04};
 use wit_v04::nvforever::api0_4_0::{water, coop_players};
+use wit_v04::nvforever::api0_4_0::light_input;
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
 
 /// `on-event-v04`: `(event) -> ()`.
@@ -1245,6 +1246,20 @@ impl Data {
 }
 
 impl crosshair::Host for Data {
+    fn visible(&mut self) -> Result<bool, types::Error> {
+        self.v04_read_stage("crosshair", "ui.overlay")?;
+        Ok(self.phase2b_host().is_some_and(|h| h.crosshair_visible()))
+    }
+
+    fn hud_color(&mut self) -> Result<crosshair::Rgb, types::Error> {
+        self.v04_read_stage("crosshair", "ui.overlay")?;
+        let host = self
+            .phase2b1_host()
+            .ok_or_else(|| failed("no HUD to read"))?;
+        let [r, g, b] = host.hud_color();
+        Ok(crosshair::Rgb { r, g, b })
+    }
+
     fn discard_prompt(&mut self) {
         self.scope.state().discard_prompt(&self.scope.owner);
     }
@@ -2991,6 +3006,30 @@ impl water::Host for Data {
         let host = self.phase2b_host()
             .ok_or_else(|| gameplay::error(ErrorCode::NotLoaded, "no spatial host"))?;
         host.water_surface_at(point).map_err(|msg| gameplay::error(ErrorCode::NotLoaded, msg))
+    }
+}
+
+impl light_input::Host for Data {
+    fn take_light_toggle(&mut self) -> Result<light_input::LightToggle, types::Error> {
+        use super::LightTick;
+        self.v04_claim_stage("light-input", "input.bind")?;
+        if self.light_tick == LightTick::Closed {
+            return Ok(light_input::LightToggle {
+                fired: false,
+                label: None,
+                hold: None,
+            });
+        }
+        let toggle = self
+            .phase2b_host()
+            .map(|h| h.light_toggle())
+            .unwrap_or_default();
+        let fired = toggle.fired && self.light_tick == LightTick::Ready;
+        if fired {
+            self.light_tick = LightTick::Taken;
+        }
+        let (label, hold) = toggle.hint.unzip();
+        Ok(light_input::LightToggle { fired, label, hold })
     }
 }
 

@@ -163,13 +163,25 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v02(
         "input.bind",
         "Add controls and camera changes",
-        &["input-camera", "pad-input", "input-camera-ext", "render-ext", "second-action-v04", "game-controls"],
+        &[
+            "input-camera",
+            "pad-input",
+            "input-camera-ext",
+            "render-ext",
+            "second-action-v04",
+            "game-controls",
+            "light-input",
+        ],
     ),
-    v02("anim.play", "Play animations", &["animations", "render-ext", "viewmodel"]),
+    v02(
+        "anim.play",
+        "Play animations",
+        &["animations", "render-ext", "viewmodel"],
+    ),
     v02(
         "ui.overlay",
         "Draw 2D HUD overlays",
-        &["hud-overlay", "crosshair", "render-ext", "screen-v04"],
+        &["hud-overlay", "render-ext", "screen-v04", "crosshair"],
     ),
     v02(
         "combat.write",
@@ -475,6 +487,7 @@ const V04_GATED: &[&str] = &[
     "screen-v04",
     "water",
     "coop-players",
+    "light-input",
     "events-v04",
 ];
 
@@ -684,6 +697,7 @@ pub(crate) fn import_any_permissions(
         "screen-v04" => &["ui.overlay"],
         "water" => &["game.read"],
         "coop-players" => &["net.sync"],
+        "light-input" => &["input.bind"],
         "world-read-v04" => &["game.read"],
         "coop-revive-v04" => match function {
             Some("set-revive-item") => &["game.write"],
@@ -732,6 +746,19 @@ mod tests {
     #[test]
     fn water_and_related_reads_require_v04() {
         for (interface, permission) in [("water", "game.read"), ("coop-players", "net.sync")] {
+            assert!(import_rule(ApiVersion::V031, (0, 4, 0), interface).is_err());
+            assert_eq!(
+                import_rule(ApiVersion::V04, (0, 4, 0), interface).unwrap(),
+                ImportRule::Gated
+            );
+            assert_eq!(import_permission(interface, None), Some(permission));
+        }
+    }
+
+    #[test]
+    fn light_input_and_related_reads_require_v04() {
+        for (interface, permission) in [("light-input", "input.bind"), ("crosshair", "ui.overlay")]
+        {
             assert!(import_rule(ApiVersion::V031, (0, 4, 0), interface).is_err());
             assert_eq!(
                 import_rule(ApiVersion::V04, (0, 4, 0), interface).unwrap(),

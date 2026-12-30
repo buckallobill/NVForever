@@ -786,6 +786,93 @@ fn an_npcs_semi_automatic_gun_follows_its_attack_clip() {
     assert_eq!(auto.interval, interval(&minigun, &ClipTiming::default()).interval);
 }
 
+#[test]
+fn holding_fire_during_reload_clears_the_queue_and_preserves_the_trigger_latch() {
+    let tuning = CombatTuning::default();
+    let weapon = gun(1);
+    let timing = Timing::of(&weapon, &ClipTiming::default(), &tuning);
+    let mut cycle = Cycle::new(&weapon, timing, false, 1);
+    let pull = Input {
+        trigger: true,
+        carried: 1,
+        dt: 0.01,
+        ..Default::default()
+    };
+    cycle.phase = Phase::ReloadRound {
+        left: 0.5,
+        stop: false,
+        taken: 0,
+    };
+    cycle.step_held(&tuning, pull);
+    cycle.step(&tuning, pull);
+    assert!(matches!(
+        cycle.phase,
+        Phase::ReloadRound { stop: false, .. }
+    ));
+
+    for queued in [false, true] {
+        cycle.phase = Phase::ReloadClose {
+            left: 0.04,
+            taken: 1,
+        };
+        cycle.step(&tuning, Input::default());
+        if queued {
+            cycle.step(&tuning, pull);
+        }
+        // Close inside SHOT_GRACE so age alone cannot discard a queued shot.
+        let close = Input { dt: 0.05, trigger: false, ..pull };
+        assert_eq!(shots(&cycle.clone().step(&tuning, close)), usize::from(queued));
+        let events = cycle.step_held(&tuning, close);
+        assert_eq!(events, [Event::Reloaded { taken: 1 }]);
+        assert_eq!(cycle.magazine, 1);
+    }
+}
+
+#[test]
+fn holding_fire_cancels_a_pending_shot_and_allows_a_fresh_pull() {
+    let tuning = CombatTuning::default();
+    let weapon = WeaponStats {
+        automatic: true,
+        fire_rate: 10.0,
+        clip_size: 8,
+        ..gun(1)
+    };
+    let clips = ClipTiming {
+        spin_up: Some(0.5),
+        ..Default::default()
+    };
+    let timing = Timing::of(&weapon, &clips, &tuning);
+    let mut cycle = Cycle::new(&weapon, timing, false, 8);
+    let dt = 0.01;
+    assert_eq!(
+        run(&mut cycle, &tuning, 25, dt, |_| true, 0),
+        [Event::SpinUp]
+    );
+    cycle.step_held(&tuning, Input { trigger: true, dt, ..Default::default() });
+    assert_eq!(cycle.phase, Phase::Ready);
+    assert_eq!(shots(&run(&mut cycle, &tuning, 60, dt, |_| false, 0)), 0);
+    assert_eq!(cycle.magazine, 8);
+    assert_eq!(shots(&run(&mut cycle, &tuning, 40, dt, |_| true, 0)), 0);
+    assert!(shots(&run(&mut cycle, &tuning, 20, dt, |_| true, 0)) > 0);
+}
+
+#[test]
+fn a_hold_cancels_a_delayed_shot_even_after_release() {
+    let tuning = CombatTuning::default();
+    let weapon = gun(1);
+    let clips = ClipTiming { hit_time: Some(0.1), ..Default::default() };
+    let timing = Timing::of(&weapon, &clips, &tuning);
+    let mut cycle = Cycle::new(&weapon, timing, true, 0);
+    let pull = Input { trigger: true, dt: 0.01, ..Default::default() };
+    cycle.step(&tuning, pull);
+    assert!(matches!(cycle.phase, Phase::WindUp { .. }));
+    let release = Input { dt: 0.2, ..Default::default() };
+    assert_eq!(shots(&cycle.clone().step(&tuning, release)), 1);
+    assert!(cycle.step_held(&tuning, release).is_empty());
+    assert_eq!(cycle.phase, Phase::Ready);
+    assert_eq!(shots(&cycle.step(&tuning, Input { dt: 0.2, ..pull })), 1);
+}
+
 /// A minigun: its attack clip puts the first shot 0.967 s in (`2hhattackspin.kf`).
 #[test]
 fn a_spinning_weapon_fires_after_its_spin_up() {

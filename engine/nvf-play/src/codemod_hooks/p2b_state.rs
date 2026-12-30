@@ -1561,7 +1561,8 @@ pub fn parse_control_name(name: &str) -> Option<Control> {
     })
 }
 
-/// Per-frame vanilla control intercept state (`consume_control(owner, control_name)`).
+/// Per-frame requests clear before scripts run. Persistent control blocks last until
+/// explicitly released or their owner retires.
 /// Scripts run after input and before the HUD and pause menu. A prompt request
 /// applies to this draw. A pause request applies to the next input sample.
 #[derive(Resource, Debug, Default, Clone)]
@@ -1569,6 +1570,8 @@ pub struct ControlConsumeState {
     pub wheel: [bool; 2],
     entries: Vec<(String, Control)>,
     prompts: BTreeMap<(u32, String), crate::reticle::Prompt>,
+    gunfire: Vec<String>,
+    crosshair: Vec<String>,
     /// Persistent game-controls.set-blocked requests survive frame and menu changes.
     blocked: Vec<(String, Control)>,
     prompt: Vec<String>,
@@ -1588,6 +1591,8 @@ impl ControlConsumeState {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
             && !self.wheel.contains(&true)
+            && self.gunfire.is_empty()
+            && self.crosshair.is_empty()
             && self.prompts.is_empty()
             && self.prompt.is_empty()
             && self.pause.asked.is_empty()
@@ -1609,6 +1614,14 @@ impl ControlConsumeState {
 
     pub fn wheel_consumed(&self, delta: f32) -> bool {
         delta != 0.0 && self.wheel[usize::from(delta > 0.0)]
+    }
+
+    pub fn holds_gunfire(&self) -> bool {
+        !self.gunfire.is_empty()
+    }
+
+    pub fn holds_crosshair_off(&self) -> bool {
+        !self.crosshair.is_empty()
     }
 
     pub fn holds_prompt_off(&self) -> bool {
@@ -1651,7 +1664,11 @@ impl ControlConsumeState {
             return false;
         }
         let name = control_name.trim();
-        let holders = if name.eq_ignore_ascii_case("prompt") {
+        let holders = if name.eq_ignore_ascii_case("gunfire") {
+            &mut self.gunfire
+        } else if name.eq_ignore_ascii_case("crosshair") {
+            &mut self.crosshair
+        } else if name.eq_ignore_ascii_case("prompt") {
             &mut self.prompt
         } else if name.eq_ignore_ascii_case("pause") {
             &mut self.pause.asked
@@ -1700,6 +1717,8 @@ impl ControlConsumeState {
         self.wheel = [false; 2];
         self.prompts.clear();
         self.entries.clear();
+        self.gunfire.clear();
+        self.crosshair.clear();
         self.prompt.clear();
         std::mem::swap(&mut self.pause.held, &mut self.pause.asked);
         self.pause.asked.clear();
@@ -1713,6 +1732,8 @@ impl ControlConsumeState {
         self.blocked.retain(|(o, _)| o != owner);
         let mut removed = before - self.entries.len() - self.blocked.len() - self.prompts.len();
         for holders in [
+            &mut self.gunfire,
+            &mut self.crosshair,
             &mut self.prompt,
             &mut self.pause.asked,
             &mut self.pause.held,

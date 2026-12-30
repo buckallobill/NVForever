@@ -302,9 +302,11 @@ fn function_result(
     };
     scope.state().discard_sources(&scope.owner);
     scope.state().discard_dust(&scope.owner);
-    scope.state().callback_failed(&scope.owner);
     scope.state().discard_prompt(&scope.owner);
     scope.state().discard_failed_callback(&scope.owner);
+    // Mark the failure last. A full rollback starts a new transaction, and the
+    // commit must still see that this call's light and view requests are void.
+    scope.state().callback_failed(&scope.owner);
     Err(error)
 }
 

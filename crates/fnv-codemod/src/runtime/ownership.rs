@@ -213,6 +213,8 @@ pub(super) const MAX_TRANSACTION_ACTIONS: usize = 4096;
 struct Transaction {
     // Audio callbacks share a transaction. Only the current callback can be discarded.
     callback_start: usize,
+    // A gameplay call that failed publishes no light or view request.
+    callback_failed: bool,
     // Warn once per transaction, even after a callback is discarded.
     overflow_reported: bool,
     undo: Vec<Undo>,
@@ -1517,22 +1519,28 @@ impl ScopeState {
 
     pub(super) fn callback_failed(&mut self, owner: &OwnerScope) {
         if let Some(tx) = self.open.get_mut(owner) {
+            tx.callback_failed = true;
             // Audio callbacks share a transaction. Keep earlier requests and all
             // unrelated actions, and free the failed callback's sample slots.
-            if tx.pending.staged_bones.is_empty() {
-                return;
-            }
-            for action in tx.actions.split_off(tx.callback_start) {
-                match action {
+            // Warned callbacks still publish legacy input commands. Only the two
+            // new holds are discarded, using the same names as the play adapter.
+            let bones = &mut tx.pending.staged_bones;
+            tx.actions
+                .extract_if(tx.callback_start.., |action| match action {
                     ScopeAction::Phase3e {
                         command: Phase3eCommand::SampleBone { actor, name },
                         ..
                     } => {
-                        tx.pending.staged_bones.remove(&(actor, name));
+                        bones.remove(&(*actor, name.clone()));
+                        true
                     }
-                    other => tx.actions.push(other),
-                }
-            }
+                    ScopeAction::Phase2b(Phase2bCommand::ConsumeControl { control_name, .. }) => {
+                        let name = control_name.trim();
+                        name.eq_ignore_ascii_case("gunfire") || name.eq_ignore_ascii_case("crosshair")
+                    }
+                    _ => false,
+                })
+                .for_each(drop);
         }
     }
 
@@ -3147,6 +3155,17 @@ impl TierScope {
             })
             .for_each(drop);
         tx.pending.staged_parts.clear();
+    }
+
+    /// Light and view requests are published outside the adapter action queue.
+    pub(super) fn commit_gameplay(&self) -> bool {
+        let mut state = self.state();
+        let failed = state
+            .open
+            .get(&self.owner)
+            .is_some_and(|tx| tx.callback_failed);
+        state.commit(&self.owner);
+        !failed
     }
 
     pub(super) fn commit(&self) {
