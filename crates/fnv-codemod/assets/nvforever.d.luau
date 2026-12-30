@@ -1223,6 +1223,7 @@ declare anim_ik: {
     move_rig_to: (rig: AnimIkOwnedHandle, destination: Vec3, speed: number, ground: boolean?) -> (number?, HostError?),
     motion_status: (ticket: number) -> (("moving" | "arrived" | "cancelled" | "blocked" | "no-support")?, HostError?),
     cancel_motion: (ticket: number) -> (boolean?, HostError?),
+    -- anim.rig: a single-target mesh with extras.nvfHideAtOne = true skips drawing only at final weight 1.
     set_rig_morph: (rig: AnimIkOwnedHandle, name: string, weight: number) -> (boolean?, HostError?),
     clear_rig_morph: (rig: AnimIkOwnedHandle, name: string) -> (boolean?, HostError?),
     spawn_skinned_rig: (spec: SkinnedRigSpec) -> (AnimIkOwnedHandle?, HostError?),
