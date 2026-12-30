@@ -121,6 +121,17 @@ of the second objective screenshot break at the same words.
   the same quest (so a completed objective and the next one show together, as in the
   screenshot); one completed while still waiting is shown completed, once. Another
   quest's objectives wait in a list of their own. A line that says what the one before it says is left out.
+- **Code mods** [design, `quests-world`]. An active first objective adds the quest
+  banner. Opening or reopening an objective, or completing an active one, updates
+  the last waiting list if it belongs to that registration. Each ID keeps its
+  place and takes the new text and checkbox. Text, target and stage edits alone
+  are silent. After the frame's mod callbacks, a newly ended quest fails if all
+  its objectives failed and completes otherwise. On the first frame after
+  restoration, objectives that finish in their saved state stay silent.
+  Release, replacement, owner retirement and save import cancel pending and
+  displayed notices at the next HUD step. A mod's banner cannot stand in for
+  a native quest result with the same title. When the queue is full, a native
+  line displaces the last waiting mod line if there is one.
 - **Times** [design]. "Quest added" and its kind stay 4 seconds; a list 4 seconds, and
   1.5 more for each objective after the first. Each comes and goes over 0.25 seconds
   (the HUD menu's fade time); the name's letters come one after another over 0.6
