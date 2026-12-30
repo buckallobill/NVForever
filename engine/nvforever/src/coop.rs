@@ -1240,6 +1240,17 @@ impl Coop {
         self.peers.get(&id).map_or(PUPPET_REF + id as u32, |p| p.reference(id))
     }
 
+    /// A contest drink needs a live puppet here, including on the host where it
+    /// can have a world actor's reference. Never replay it on a returning peer.
+    pub(crate) fn drinking_puppet(&self, id: u8, here: &Location) -> Option<(u32, Entity)> {
+        let p = self.peers.get(&id)?;
+        // A rebuilt stand-in can share this reference until one_body_each runs.
+        let root = p.root?;
+        let s = p.newest()?;
+        (s.place == place_of(here) && !p.lost && !s.loading() && !s.has(flag::DOWN) && !s.has(flag::LYING) && p.rising.is_none())
+            .then(|| (p.reference(id), root))
+    }
+
     pub(crate) fn is_host(&self) -> bool {
         self.link.as_ref().is_some_and(Link::is_host)
     }
@@ -8107,6 +8118,216 @@ mod tests {
         app.world_mut().resource_mut::<Coop>().peers.get_mut(&1).unwrap().lost = true;
         app.update();
         assert!(wants(&app).is_empty(), "lost");
+    }
+
+    fn sip_rig(world: &mut World, reference: u32, bone: &str) -> crate::limbs::ActorRig {
+        let mut r = rig(reference);
+        r.nodes = vec![world.spawn(Transform::IDENTITY).id(), world.spawn(Transform::IDENTITY).id()];
+        let skel = Arc::make_mut(&mut r.skel);
+        skel.names = vec![Some("Root".into()), Some(bone.into())];
+        skel.by_name = HashMap::from([("Root".into(), 0), (bone.into(), 1)]);
+        skel.locals = vec![Transform::IDENTITY; 2];
+        skel.bind_world = vec![bevy::math::Affine3A::IDENTITY; 2];
+        r
+    }
+
+    fn sip_app(opponent: fnv_game::drink_contest::Who) -> (App, nvf_minigames::drink_contest::DrinkEvent) {
+        use crate::anim_objects::{hold, AnimObjects};
+        use crate::idles::PlayerIdles;
+        use fnv_game::drink_contest::{Drinker, Event as DrinkAction, Who as DrinkerId};
+        use fnv_nif::anim::{Channel, TransformTrack};
+        use nvf_assets::model::{PreparedModel, Rig, RigNode, RigShape};
+        use nvf_minigames::drink_contest::{Drink, DrinkEvent, DrinkLink, DrinkScreen, DrinkStart};
+        let bar = &fnv_game::drink_table::BARS[0];
+        let here = Location { world: 7, interior: Some(41) };
+        let script = nvf_play::script::ScriptState::over_plugins_with(&[], |data| {
+            data.edids.insert(bar.cell.to_ascii_lowercase(), FormId(41));
+            data.idles.insert(FormId(43), fnv_game::data::IdleDef { model: Some("sip.kf".into()), ..default() });
+            data.idles.insert(FormId(42), fnv_game::data::IdleDef { model: Some("sip.kf".into()), ..default() });
+        });
+        let mut parts = ActorParts::default();
+        let mut clip = nvf_assets::anim_play::Clip::from_sequence(&fnv_nif::anim::Sequence {
+            block: 0, name: Some("Sip".into()), start_time: 0.0, stop_time: 1.0, frequency: 1.0,
+            cycle_type: 2, accum_root_name: None, text_keys: Vec::new(), tracks: Vec::new(),
+        });
+        clip.tracks.push(("Hand".into(), Arc::new(TransformTrack {
+            translation: Channel::Static(Some([1.0, 0.0, 0.0])), rotation: Channel::Static(None),
+            scale: Channel::Static(None), euler: None, per_cycle: None,
+        })));
+        clip.priorities.push(1);
+        parts.insert_test_clip("meshes/sip.kf", clip);
+        let mut games = nvf_play::extra_games::ExtraGames::default();
+        games.set_own(true);
+        let bottle = bar.bottle().0;
+        let drinkers = [opponent, DrinkerId::Player(0)].into_iter().map(|who| Drinker { who, name: String::new(), endurance: 5 }).collect();
+        let start = DrinkStart { bottle, drinkers, seed: 7, stake: 0 };
+        let link = DrinkLink { on: matches!(opponent, DrinkerId::Player(_)), local: Some(1), ..default() };
+        let screen = DrinkScreen(Some(Drink::new(&start, &link, 0.0)));
+        let shrink = DrinkEvent { bottle, tick: 1, event: DrinkAction::Shrink { slot: 0, step: 1, radius: 0.5 } };
+        let mut app = App::new();
+        crate::particles::model_ctx_resources(app.world_mut());
+        // Both IDLEs have a readable KF. Only B has a model with a mesh.
+        let cup = PreparedModel { root: bevy::math::Affine3A::IDENTITY, rig: Some(Rig {
+            nodes: vec![RigNode { name: Some("Cup".into()), parent: None, local: Transform::IDENTITY, hidden: false, billboard: None }],
+            shapes: vec![RigShape { node: 0, mesh: default(), material: default(), skin: None, morph: None,
+                look: ("Cup".into(), [0.0; 3], 1.0, 1.0), refraction: 0.0, animated: false, external_emittance: false, block: 0 }],
+            idle: None, door: None, groups: Vec::new(), effect: None,
+        }), ..default() };
+        let mut empty = cup.clone();
+        empty.rig.as_mut().unwrap().shapes.clear();
+        let mut models = app.world_mut().resource_mut::<nvf_assets::ModelCache>();
+        models.insert_test_idle_model("empty.nif", 43, empty, HashMap::new());
+        models.insert_test_idle_model("cup.nif", 42, cup, HashMap::from([("Cup".into(), "Hand".into())]));
+        app.insert_resource(here).insert_resource(script).insert_resource(parts).insert_resource(screen).insert_resource(games)
+            .insert_resource(AnimObjects::for_test(&[(43, "aoDrinkingStandingA", "missing.nif"), (42, "aoDrinkingStandingB", "cup.nif")]))
+            .init_resource::<Time>().init_resource::<PlayerIdles>()
+            .add_message::<DrinkEvent>().add_message::<ActorHit>().add_message::<nvf_play::combat::ForcedHitReaction>()
+            .add_message::<TravelRequest>().add_message::<nvf_play::loading::CoverRequest>()
+            .add_plugins(crate::drink_stage::DrinkStagePlugin).add_systems(Update, hold);
+        (app, shrink)
+    }
+
+    #[test]
+    fn a_contest_sip_only_plays_on_the_kept_body_before_cleanup() {
+        use crate::anim_objects::{hold, HeldObjects};
+        use crate::idles::ActorIdle;
+        let (mut app, shrink) = sip_app(fnv_game::drink_contest::Who::Player(3));
+        let here = *app.world().resource::<Location>();
+        let actor = 0xFF00_0003;
+        let mut coop = Coop::new(String::new());
+        let peer = coop.peers.entry(3).or_default();
+        peer.actor = Some(FormId(actor));
+        peer.spawned = true;
+        peer.samples.push_back((0.0, PlayerState::at(place_of(&here), [0.0; 3], 0.0)));
+        app.insert_resource(coop).add_systems(Update, one_body_each.after(hold));
+        let stand_in = sip_rig(app.world_mut(), actor, "Hand");
+        let spare = app.world_mut().spawn((stand_in, RefVisual(actor))).id();
+        app.world_mut().write_message(shrink);
+        app.update();
+        assert!(app.world().get::<ActorIdle>(spare).is_none(), "no root yet");
+
+        let puppet = sip_rig(app.world_mut(), actor, "Hand");
+        let hand = puppet.nodes[1];
+        let kept = app.world_mut().spawn((puppet, RefVisual(actor), Puppet)).id();
+        app.world_mut().resource_mut::<Coop>().peers.get_mut(&3).unwrap().root = Some(kept);
+        app.world_mut().write_message(shrink);
+        app.update();
+        assert!(app.world().get_entity(spare).is_err());
+        let idle = app.world().get::<ActorIdle>(kept).unwrap();
+        assert_eq!(idle.0.playing().unwrap().idle, 42);
+        assert_eq!(idle.0.playing().unwrap().clip.tracks[0].0, 1);
+        assert!(app.world().get::<HeldObjects>(kept).is_some());
+        let prop = app.world().get::<Children>(hand).unwrap()[0];
+        assert!(app.world().get::<Mesh3d>(prop).is_some());
+        assert!(app.world().get::<nvf_assets::anim_play::Playing>(prop).is_some());
+        app.insert_resource(Loading { cover: true, ..default() });
+        app.update();
+        assert!(app.world().get::<ActorIdle>(kept).unwrap().0.is_empty());
+        assert!(app.world().get::<HeldObjects>(kept).is_none());
+        assert!(app.world().get_entity(prop).is_err());
+    }
+
+    #[test]
+    fn a_contest_sip_discards_shrinks_on_cover_and_stops_on_travel_request() {
+        use crate::anim_objects::HeldObjects;
+        use crate::idles::ActorIdle;
+        let (mut app, shrink) = sip_app(fnv_game::drink_contest::Who::Npc(71));
+        let npc = sip_rig(app.world_mut(), 71, "Hand");
+        let actor = app.world_mut().spawn((npc, RefVisual(71))).id();
+        app.init_resource::<Loading>();
+        app.world_mut().write_message(nvf_play::loading::CoverRequest { to: None });
+        app.world_mut().write_message(shrink);
+        app.update();
+        assert!(app.world().get::<ActorIdle>(actor).is_none());
+        app.update();
+        assert!(app.world().get::<HeldObjects>(actor).is_none(), "no replay");
+        app.world_mut().write_message(shrink);
+        app.update();
+        assert!(app.world().get::<HeldObjects>(actor).is_some());
+        app.world_mut().write_message(TravelRequest(Travel { world: None, interior: Some(99), feet: [0.0; 3], heading_deg: 0.0, pitch_deg: None }));
+        app.update();
+        assert!(app.world().get::<HeldObjects>(actor).is_none());
+        assert!(app.world().get::<ActorIdle>(actor).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn a_contest_sip_yields_to_injection_and_combat_after_open() {
+        use crate::idles::ActorIdle;
+        use fnv_game::idles::IdleSource;
+        let (mut app, shrink) = sip_app(fnv_game::drink_contest::Who::Npc(71));
+        let npc = sip_rig(app.world_mut(), 71, "Hand");
+        let actor = app.world_mut().spawn((npc, RefVisual(71))).id();
+        app.world_mut().write_message(shrink);
+        app.update();
+        let mut current = app.world_mut().get_mut::<ActorIdle>(actor).unwrap();
+        let p = current.0.playing().unwrap();
+        let (clip, play) = (p.clip.clone(), p.play);
+        current.0.start_clip(IdleSource::Stimpak, clip, play);
+        current.0.cur.as_mut().unwrap().idle = 57;
+        app.world_mut().write_message(shrink);
+        app.update();
+        assert_eq!(app.world().get::<ActorIdle>(actor).unwrap().0.playing().unwrap().source, IdleSource::Stimpak);
+        app.world_mut().entity_mut(actor).remove::<ActorIdle>();
+        app.world_mut().write_message(shrink);
+        app.update();
+        assert!(app.world().get::<ActorIdle>(actor).unwrap().0.playing().is_some());
+        app.world_mut().resource_mut::<nvf_play::script::ScriptState>().rt.as_mut().unwrap()
+            .game.awareness.actors.entry(FormId(71)).or_default().state = fnv_game::awareness::State::Combat;
+        app.world_mut().write_message(shrink);
+        app.update();
+        assert!(app.world().get::<ActorIdle>(actor).unwrap().0.is_empty());
+        assert!(app.world().get::<crate::anim_objects::HeldObjects>(actor).is_none());
+    }
+
+    #[test]
+    fn a_contest_sip_checks_both_skeletons_and_skips_an_empty_model() {
+        use crate::anim_objects::AnimObjects;
+        use crate::idles::{ActorIdle, PlayerIdles};
+        use crate::player_body::PlayerBody;
+        use fnv_game::drink_contest::Event as DrinkAction;
+        let (mut app, shrink) = sip_app(fnv_game::drink_contest::Who::Npc(71));
+        let npc = sip_rig(app.world_mut(), 71, "Other");
+        let actor = app.world_mut().spawn((npc, RefVisual(71))).id();
+        let local = nvf_minigames::drink_contest::DrinkEvent { event: DrinkAction::Shrink { slot: 1, step: 1, radius: 0.5 }, ..shrink };
+        let player = sip_rig(app.world_mut(), FormId::PLAYER_REF.0, "Other");
+        app.insert_resource(PlayerBody::synthetic_script_models((player.nodes[0], player), None));
+        app.world_mut().write_message(shrink);
+        app.world_mut().write_message(local);
+        app.update();
+        assert!(app.world().get::<ActorIdle>(actor).is_none());
+        assert!(app.world().resource::<PlayerIdles>().third.is_empty());
+
+        let player = sip_rig(app.world_mut(), FormId::PLAYER_REF.0, "Hand");
+        let hand = player.nodes[1];
+        app.insert_resource(PlayerBody::synthetic_script_models((player.nodes[0], player), None));
+        app.insert_resource(AnimObjects::for_test(&[(43, "aoDrinkingStandingA", "empty.nif"), (42, "aoDrinkingStandingB", "cup.nif")]));
+        app.world_mut().write_message(local);
+        app.update();
+        assert_eq!(app.world().resource::<PlayerIdles>().third.playing().unwrap().idle, 42);
+        let prop = app.world().get::<Children>(hand).unwrap()[0];
+        assert!(app.world().get::<Mesh3d>(prop).is_some());
+    }
+
+    #[test]
+    fn a_contest_sip_follows_the_live_puppet_reference_only_here() {
+        let mut coop = Coop::new(String::new());
+        let here = Location { world: 7, interior: None };
+        let up = PlayerState::at(place_of(&here), [0.0; 3], 0.0);
+        assert_eq!(coop.drinking_puppet(2, &here), None);
+        coop.peers.entry(2).or_default().samples.push_back((0.0, up));
+        assert_eq!(coop.drinking_puppet(2, &here), None);
+        coop.peers.get_mut(&2).unwrap().root = Some(Entity::PLACEHOLDER);
+        assert_eq!(coop.drinking_puppet(2, &here), Some((PUPPET_REF + 2, Entity::PLACEHOLDER)));
+        coop.peers.get_mut(&2).unwrap().actor = Some(FormId(57));
+        assert_eq!(coop.drinking_puppet(2, &here), Some((57, Entity::PLACEHOLDER)));
+        for state in [PlayerState { place: Place::Exterior(8), ..up }, PlayerState { flags: flag::LYING, ..up }, PlayerState { flags: flag::DOWN, ..up }] {
+            coop.peers.get_mut(&2).unwrap().samples.push_back((1.0, state));
+            assert_eq!(coop.drinking_puppet(2, &here), None);
+        }
+        let p = coop.peers.get_mut(&2).unwrap();
+        p.samples.push_back((2.0, up));
+        p.lost = true;
+        assert_eq!(coop.drinking_puppet(2, &here), None);
     }
 
     /// A peer's optional-lane item use reaches its puppet once while the peer is here and
