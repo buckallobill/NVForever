@@ -3439,6 +3439,9 @@ pub struct Game<'a> {
     /// The dead talking actor whose lines the conversation now running says through a
     /// talking activator ([`Game::open_dialogue`]), so its death is not what ends it.
     pub(crate) dead_through: Option<FormId>,
+    /// The actor killed by a script of the line it was saying in the player's conversation,
+    /// and that line ([`Game::killed_by_own_line`]). Not saved.
+    pub(crate) killed_by_line: Option<(FormId, FormId)>,
     /// The actor that started the player's conversation now running by a force greet
     /// ([`Game::force_greet`]: StartConversation or its Dialogue package); `None` when the
     /// player started it (GetDialogueSubject, `crate::nvse_actor`, #7074). Saved.
@@ -5438,6 +5441,7 @@ impl<'a> Game<'a> {
             coop_rewards: crate::coop_rewards::RewardLedger::default(),
             coop_rewards_taken: crate::coop_rewards::TakenRewards::default(),
             dead_through: None,
+            killed_by_line: None,
             force_greeter: None,
             coop_kills: crate::coop_kills::CoopKills::default(),
             form_lists: BTreeMap::new(),
