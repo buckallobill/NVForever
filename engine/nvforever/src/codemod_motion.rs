@@ -470,6 +470,7 @@ fn actor_state(actor: u32, player: &Player, phys: &PhysState, frame: &MotionFram
 #[allow(clippy::too_many_arguments)]
 fn pose_finalize(
     bridge: Option<Res<Phase4aBridge>>,
+    coop: Option<Res<nvf_play::coop_progress::CoopProgress>>,
     script: Option<Res<ScriptState>>,
     player: Option<Res<Player>>,
     phys: Option<ResMut<PhysState>>,
@@ -491,11 +492,14 @@ fn pose_finalize(
         actors.last_writes.clear();
         return;
     };
+    let guest = coop.is_some_and(|p| p.role == nvf_play::coop_progress::Role::Guest);
+    frame.refresh_rig_control(&bridge, script.as_deref(), guest);
     if actors.roots.is_empty() {
         actors.last_writes.clear();
         return;
     }
-    let claims = bridge.pose_claims();
+    let mut claims = bridge.pose_claims();
+    frame.retain_in_range(&bridge, &mut claims);
     let dt = frame.dt;
     if dt <= 0.0 {
         let MotionActors {
@@ -610,7 +614,7 @@ fn pose_finalize(
             bridge.set_motion_load(&mod_id, frame.load(&mod_id));
             let result = result.map(|mut f| {
                 frame.take_keys(&mod_id, std::mem::take(&mut f.keys));
-                frame.take_rig(&mod_id, std::mem::take(&mut f.rig));
+                frame.take_rig(&bridge, &mod_id, std::mem::take(&mut f.rig));
                 frame.take_debug(&mod_id, std::mem::take(&mut f.debug));
                 f
             });

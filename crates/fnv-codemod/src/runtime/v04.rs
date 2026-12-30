@@ -462,19 +462,43 @@ impl motion_kernels::Host for Data {
     }
 }
 
+fn rig_error(reason: phase4a::RigRefusal) -> types::Error {
+    use phase4a::{RigRefusal, SuspendReason};
+    match reason {
+        RigRefusal::Guest => denied("only the co-op host can drive this actor"),
+        RigRefusal::NotOwned => denied("this mod does not hold a rig on this actor"),
+        RigRefusal::Suspended(why) => denied(match why {
+            SuspendReason::Dialogue => "the actor is in dialogue",
+            SuspendReason::Dead => "the actor is dead",
+            SuspendReason::OutCold => "the actor is unconscious",
+            SuspendReason::Scripted => "the actor is in a scripted animation",
+            SuspendReason::Other => "the engine controls the actor",
+        }),
+        RigRefusal::MissingRig => gameplay::error(ErrorCode::NotFound, "no rig built for this actor"),
+        RigRefusal::MissingBody(body) => {
+            gameplay::error(ErrorCode::NotFound, format!("rig body {body} is missing"))
+        }
+    }
+}
+
 impl Data {
     /// Rig commands: the motion instance, inside a motion stage.
     fn rig_command(&mut self, command: phase4a::RigCommand) -> Result<(), types::Error> {
         self.v04_api("physical-rig")?;
         self.check_permission("physics.rig")?;
+        let host = self.phase4a_host();
         let Some(buffer) = self.keys.as_mut() else {
             return Err(wrong_stage(
                 "physical-rig commands run only inside on-motion-prepare or on-pose-finalize",
             ));
         };
         buffer
-            .push_rig(command)
-            .map_err(|e| invalid_arg(e.to_string()))
+            .check_rig(&command)
+            .map_err(|e| invalid_arg(e.to_string()))?;
+        host?.check_rig_command(&self.scope.owner, &command)
+            .map_err(rig_error)?;
+        buffer.rig.push(command);
+        Ok(())
     }
 
     /// Rig reads: the motion instance.
@@ -2847,6 +2871,23 @@ impl dialogue_v04::Host for Data {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physical_rig_reports_missing_and_denied_separately() {
+        use phase4a::{RigRefusal, SuspendReason};
+        assert_eq!(rig_error(RigRefusal::MissingRig).code, ErrorCode::NotFound);
+        assert_eq!(rig_error(RigRefusal::MissingBody(5)).code, ErrorCode::NotFound);
+        for (reason, text) in [
+            (SuspendReason::Dialogue, "dialogue"),
+            (SuspendReason::OutCold, "unconscious"),
+            (SuspendReason::Dead, "dead"),
+            (SuspendReason::Scripted, "scripted"),
+        ] {
+            let error = rig_error(RigRefusal::Suspended(reason));
+            assert_eq!(error.code, ErrorCode::Denied);
+            assert!(error.message.contains(text));
+        }
+    }
 
     #[test]
     fn flags_convert_bit_for_bit() {

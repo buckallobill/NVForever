@@ -8,7 +8,7 @@
 //!   (`PhysWorld::add_living_ragdoll`). Its layout (bones, joint parents) is
 //!   published for the mod's `layout` read.
 //! - **Each frame, after the transforms are propagated**: the frame's rig
-//!   commands ([`MotionFrame::rig`]) are applied in order (modes, motor
+//!   commands ([`MotionFrame::drain_rig`]) are applied in order (modes, motor
 //!   targets, impulses), then every kinematic body is moved to its bone as the
 //!   animation (and the mods' poses) left it. They take effect at the next
 //!   physics step: a frame late [design]. The bodies' states after the step
@@ -41,6 +41,7 @@ use nvf_assets::bone_overrides::BoneOverrideSystems;
 use nvf_assets::data::GameData;
 use nvf_codemods::codemod_p4a::fnv_codemod::phase4a::{BodyMode, RigBalance, RigBodyState, RigCommand, RigContact, RigInfo};
 use nvf_codemods::codemod_p4a::{MotionFrame, Phase4aBridge, PLAYER};
+use nvf_play::coop_progress::{CoopProgress, Role};
 use nvf_play::phys::PhysState;
 use nvf_play::player::Player;
 use nvf_play::DrawOnly;
@@ -217,6 +218,7 @@ type Living<'w, 's> = Query<
 #[allow(clippy::too_many_arguments)]
 fn drive_rigs(
     bridge: Option<Res<Phase4aBridge>>,
+    coop: Option<Res<CoopProgress>>,
     frame: Option<ResMut<MotionFrame>>,
     mut phys: ResMut<PhysState>,
     mut rigs: ResMut<PoweredRigs>,
@@ -230,7 +232,10 @@ fn drive_rigs(
 ) {
     let Some(mut frame) = frame else { return };
     let dt = time.delta_secs();
-    let wanted: HashSet<u32> = bridge.as_deref().map(|b| b.rig_actors().into_iter().collect()).unwrap_or_default();
+    let guest = coop.is_some_and(|p| p.role == Role::Guest);
+    let wanted: HashSet<u32> = bridge.as_deref().map(|b| {
+        b.rig_actors().into_iter().filter(|&id| !guest || id == PLAYER).collect()
+    }).unwrap_or_default();
     if wanted.is_empty() && rigs.rigs.is_empty() {
         frame.stunned.clear();
         frame.own_reactions.clear();
@@ -257,8 +262,10 @@ fn drive_rigs(
         let state = found.get(&id);
         let same_body = state.is_some_and(|(rig, _, _)| rigs.rigs[&id].rig.nodes.first() == rig.nodes.first());
         let corpse = state.is_some_and(|s| s.2);
-        let has_ragdoll = phys.world.has_ragdoll(id);
-        if wanted.contains(&id) && same_body && !corpse && has_ragdoll {
+        // A corpse may already have replaced the living ragdoll under this
+        // reference, even when joining as a guest removed it from 'wanted'.
+        let living = phys.world.has_living_ragdoll(id);
+        if wanted.contains(&id) && same_body && !corpse && living {
             continue;
         }
         let why = if !wanted.contains(&id) {
@@ -277,7 +284,7 @@ fn drive_rigs(
         if corpse {
             // The engine's ragdoll takes over from the bones' pose (`ragdoll.rs`).
             rigs.handed_over += 1;
-        } else {
+        } else if living {
             phys.world.remove_ragdoll(id);
         }
         if let Some(b) = bridge.as_deref() {
@@ -330,14 +337,18 @@ fn drive_rigs(
         rigs.built += 1;
     }
     // The frame's commands, in order.
-    for (_, command) in std::mem::take(&mut frame.rig) {
+    let commands = bridge.as_deref().map(|b| frame.drain_rig(b)).unwrap_or_default();
+    for (handle, command) in commands {
         match command {
             RigCommand::SetModes { actor, modes } => {
                 let Some(p) = rigs.rigs.get_mut(&actor) else { continue };
                 let was_stunned = p.stunned();
-                for (body, mode) in modes {
-                    let body = usize::from(body);
+                for (index, mode) in modes {
+                    let body = usize::from(index);
                     if body < p.modes.len() && phys.world.set_ragdoll_body_mode(actor, body, phys_mode(mode)) {
+                        if let Some(b) = bridge.as_deref().filter(|_| body == p.root) {
+                            b.set_root_driver(actor, &handle, (mode != BodyMode::Kinematic).then_some(index));
+                        }
                         if mode == BodyMode::Kinematic && p.modes[body] != BodyMode::Kinematic {
                             p.ease.resize(p.modes.len(), (0.0, None));
                             p.ease[body].0 = EASE_BACK;
@@ -471,9 +482,22 @@ fn stand_up(phys: &mut PhysState, player: Option<&mut Player>, actor: u32, root:
 
 /// Bones of bodies that are not kinematic, where the bodies are drawn; bones
 /// of bodies just set kinematic eased from there into the pose ([`EASE_BACK`]).
-pub(crate) fn pose_rigs(mut rigs: ResMut<PoweredRigs>, time: Res<Time>, phys: Res<PhysState>, globals: Query<&GlobalTransform>, mut transforms: Query<&mut Transform>, parents: Query<&ChildOf>) {
+pub(crate) fn pose_rigs(
+    mut rigs: ResMut<PoweredRigs>,
+    time: Res<Time>,
+    phys: Res<PhysState>,
+    globals: Query<&GlobalTransform>,
+    mut transforms: Query<&mut Transform>,
+    parents: Query<&ChildOf>,
+    coop: Option<Res<CoopProgress>>,
+) {
+    let guest = coop.is_some_and(|p| p.role == Role::Guest);
     let dt = time.delta_secs();
     for (&id, p) in &mut rigs.rigs {
+        // On the join frame drive_rigs has not dropped the old local rigs yet.
+        if guest && id != PLAYER {
+            continue;
+        }
         ease_back(p, dt, &mut transforms, &parents);
         if p.modes.iter().all(|m| *m == BodyMode::Kinematic) {
             continue;

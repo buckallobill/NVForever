@@ -23,7 +23,7 @@ use fnv_codemod::owned_handles::{HandleKind, HandleToken};
 use fnv_codemod::phase4a::{
     ActionFlags, ActorFrameIn, AnalogPush, AnimEvent, AnimKey, ClaimSpec, DebugShape, FrameFlags,
     GroundSample, HitInfo, Intent, Phase4aAction, Phase4aCommand, Phase4aHost, RigBalance,
-    RigBodyState, RigCommand, RigInfo, RootMotionMode, RootTransform, SkeletonInfo, SpeedClass,
+    RigBodyState, RigCommand, RigInfo, RigRefusal, RootMotionMode, RootTransform, SkeletonInfo, SpeedClass,
     Stance, SuspendReason, MAX_PACKAGE_FILE_BYTES,
 };
 use fnv_codemod::phase4a::{
@@ -67,6 +67,9 @@ pub struct MovementClaimInfo {
     pub mode: RootMotionMode,
 }
 
+/// The gameplay instance and token that own one physical rig.
+pub type RigHandle = (OwnerScope, HandleToken);
+
 #[derive(Default)]
 struct Inner {
     pose: BTreeMap<(OwnerScope, HandleToken), (u32, ClaimSpec)>,
@@ -79,7 +82,12 @@ struct Inner {
     /// The player's Cache per mod, bytes; `None`: `mod_cache::MAX_CACHE_TOTAL_BYTES`.
     cache_most: Option<u64>,
     /// Committed physical rigs: actor by (owner, token).
-    rigs: BTreeMap<(OwnerScope, HandleToken), u32>,
+    rigs: BTreeMap<RigHandle, u32>,
+    /// The handle that last put a root under physics, and that body's index.
+    drivers: HashMap<u32, (RigHandle, u16)>,
+    /// Control lost at prepare or before finalize, including first-frame suspensions.
+    suspended: HashMap<u32, SuspendReason>,
+    guest: bool,
     /// Published by the engine's rig system for `physical-rig` reads.
     layouts: HashMap<u32, RigInfo>,
     body_states: HashMap<u32, Vec<RigBodyState>>,
@@ -88,6 +96,16 @@ struct Inner {
     loads: HashMap<String, f32>,
     /// Whether `motion-debug` shapes are drawn (`--codemod-dev`).
     debug_shown: bool,
+}
+
+impl Inner {
+    fn remove_rig(&mut self, owner: &OwnerScope, token: HandleToken) {
+        let key = (owner.clone(), token);
+        let Some(actor) = self.rigs.remove(&key) else { return };
+        if self.drivers.get(&actor).is_some_and(|(handle, _)| *handle == key) {
+            self.drivers.remove(&actor);
+        }
+    }
 }
 
 /// Thread-safe engine bridge for API 0.4 (`pose-control`, `movement-control`,
@@ -194,6 +212,55 @@ impl Phase4aBridge {
         actors
     }
 
+    /// Remember only successfully applied root mode changes.
+    pub fn set_root_driver(&self, actor: u32, handle: &RigHandle, root: Option<u16>) {
+        let mut inner = self.lock();
+        if let Some(root) = root {
+            inner.drivers.insert(actor, (handle.clone(), root));
+        } else {
+            inner.drivers.remove(&actor);
+        }
+    }
+
+    /// Distance follows the moving root. A released or replaced handle cannot
+    /// carry a claim past the cutoff, even when another mod keeps the rig alive.
+    fn driven_lods(
+        &self,
+        player: [f32; 3],
+        loaded: impl Fn(u32) -> bool,
+        controlled: impl Fn(u32) -> bool,
+    ) -> HashMap<u32, DrivenLod> {
+        let inner = self.lock();
+        let mut lods = HashMap::new();
+        let mut distant = Vec::new();
+        for (&actor, (handle, root)) in &inner.drivers {
+            let owner = &handle.0;
+            if actor == PLAYER || !loaded(actor) || inner.rigs.get(handle) != Some(&actor)
+                || !inner.pose.iter().any(|((o, _), (id, _))| o == owner && *id == actor)
+            {
+                continue;
+            }
+            let Some(body) = inner.body_states.get(&actor)
+                .and_then(|states| states.iter().find(|s| s.body == *root))
+            else { continue };
+            let d = (body.pos[0] - player[0]).hypot(body.pos[1] - player[1]);
+            if let Some(lod) = lod_for(d) {
+                lods.insert(actor, DrivenLod { owner: owner.clone(), lod: Some(lod), distant: false });
+            } else if d.is_finite() && controlled(actor) {
+                distant.push((d, actor, owner));
+            }
+        }
+        distant.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut counts = HashMap::new();
+        for (_, actor, owner) in distant {
+            let count = counts.entry(&owner.mod_id).or_insert(0);
+            let lod = (*count < MAX_DISTANT_RIGS_PER_MOD).then_some(2);
+            lods.insert(actor, DrivenLod { owner: owner.clone(), lod, distant: true });
+            *count += 1;
+        }
+        lods
+    }
+
     /// Publish an actor's rig layout (`None`: the rig is gone).
     pub fn set_rig_layout(&self, actor: u32, layout: Option<RigInfo>) {
         let mut inner = self.lock();
@@ -202,6 +269,7 @@ impl Phase4aBridge {
                 inner.layouts.insert(actor, l);
             }
             None => {
+                inner.drivers.remove(&actor);
                 inner.layouts.remove(&actor);
                 inner.body_states.remove(&actor);
                 inner.balances.remove(&actor);
@@ -338,7 +406,7 @@ impl Phase4aHost for Phase4aBridge {
                         inner.rigs.insert((owner.clone(), *token), *actor);
                     }
                     Phase4aCommand::DestroyRig { token } => {
-                        inner.rigs.remove(&(owner.clone(), *token));
+                        inner.remove_rig(owner, *token);
                     }
                 },
                 Phase4aAction::Scope(event) => match event {
@@ -352,7 +420,7 @@ impl Phase4aHost for Phase4aBridge {
                                     inner.movement.remove(&(owner.clone(), *token));
                                 }
                                 HandleKind::PhysicalRig => {
-                                    inner.rigs.remove(&(owner.clone(), *token));
+                                    inner.remove_rig(owner, *token);
                                 }
                                 _ => {}
                             }
@@ -362,6 +430,7 @@ impl Phase4aHost for Phase4aBridge {
                         inner.pose.retain(|(o, _), _| o != owner);
                         inner.movement.retain(|(o, _), _| o != owner);
                         inner.rigs.retain(|(o, _), _| o != owner);
+                        inner.drivers.retain(|_, ((o, _), _)| o != owner);
                     }
                     ScopeEvent::LayersCleared { .. } => {}
                 },
@@ -424,6 +493,36 @@ impl Phase4aHost for Phase4aBridge {
         }
         cache.insert(path.to_owned(), sampled.clone());
         Ok((*sampled).clone())
+    }
+
+    fn check_rig_command(&self, owner: &OwnerScope, command: &RigCommand) -> Result<(), RigRefusal> {
+        let inner = self.lock();
+        let actor = command.actor();
+        if inner.guest && actor != PLAYER {
+            return Err(RigRefusal::Guest);
+        }
+        // All motion workers share their generation's gameplay handles.
+        let gameplay = OwnerScope::new(owner.session, owner.mod_id.clone(), owner.generation, TierKind::Gameplay);
+        if !inner.rigs.iter().any(|((o, _), &id)| id == actor && *o == gameplay) {
+            return Err(RigRefusal::NotOwned);
+        }
+        if let Some(&reason) = inner.suspended.get(&actor) {
+            return Err(RigRefusal::Suspended(reason));
+        }
+        let states = inner.body_states.get(&actor).filter(|s| !s.is_empty())
+            .ok_or(RigRefusal::MissingRig)?;
+        // Failed shapes leave holes. The published states are ordered by body.
+        let check = |body| {
+            states.binary_search_by_key(&body, |s| s.body)
+                .map(|_| ())
+                .map_err(|_| RigRefusal::MissingBody(body))
+        };
+        match command {
+            RigCommand::SetModes { modes, .. } => modes.iter().try_for_each(|m| check(m.0)),
+            RigCommand::SetTargets { targets, .. } => targets.iter().try_for_each(|t| check(t.body)),
+            RigCommand::Impulse { body, .. } => check(*body),
+            RigCommand::HitReactions { .. } | RigCommand::DeathHold { .. } => Ok(()),
+        }
     }
 
     fn rig_info(&self, actor: u32) -> Option<RigInfo> {
@@ -517,6 +616,8 @@ pub struct MotionFrame {
     pub skeletons: HashMap<u32, SkeletonInfo>,
     /// Actors' root position when prepare ran, for `actual-displacement`.
     pub prepared_root: HashMap<u32, [f32; 3]>,
+    /// Outside normal range only the root driver's claims run, in both stages.
+    rig_only: HashMap<u32, OwnerScope>,
     /// Time the motion tier spent this frame.
     pub spent: Duration,
     /// This frame's budget (the player's Frame time).
@@ -544,7 +645,7 @@ pub struct MotionFrame {
     /// Keys mods emitted this frame, for the engine's consumers.
     pub keys: Vec<(String, u32, AnimKey)>,
     /// Rig commands mods queued this frame, in order, for the rig system.
-    pub rig: Vec<(String, RigCommand)>,
+    rig: Vec<(RigHandle, RigCommand)>,
     /// `motion-debug` shapes mods drew this frame, for the overlay.
     pub debug: Vec<(String, DebugShape)>,
     /// Actors the engine owns this frame (dead, out cold, in conversation):
@@ -619,6 +720,31 @@ pub fn weapon_prefix(forms: &fnv_combat::CombatForms, weapon: Option<FormId>) ->
 }
 
 impl MotionFrame {
+    fn npc_lod(&mut self, actor: u32, feet_distance: f32, driven: Option<&DrivenLod>) -> Option<u8> {
+        let normal = lod_for(feet_distance);
+        let Some(driven) = driven else { return normal };
+        if normal.is_none() || driven.distant {
+            self.rig_only.insert(actor, driven.owner.clone());
+        }
+        driven.lod
+    }
+
+    /// Apply the same range restriction to prepare, finalize and held poses.
+    pub fn retain_in_range(&self, bridge: &Phase4aBridge, claims: &mut Vec<PoseClaimInfo>) {
+        if self.rig_only.is_empty() {
+            return;
+        }
+        let inner = bridge.lock();
+        claims.retain(|c| {
+            let Some(owner) = self.rig_only.get(&c.actor) else { return true };
+            // Gameplay can destroy and recreate a rig without releasing the
+            // pose claim. A new token has never driven this root.
+            !inner.guest && *owner == c.owner && inner.drivers.get(&c.actor).is_some_and(|(handle, _)| {
+                handle.0 == c.owner && inner.rigs.get(handle) == Some(&c.actor)
+            })
+        });
+    }
+
     /// Whether the engine's own animation (a special idle, furniture) holds `actor`'s
     /// pose: never the player's, and an idle the engine plays (a cower) does not take
     /// the pose of an actor the mod has down or getting up ([`Self::rising`]) [observed in
@@ -626,6 +752,39 @@ impl MotionFrame {
     /// CowerIdles, was suspended and never rose].
     fn busy(&self, actor: u32) -> bool {
         actor != PLAYER && self.npc_busy.contains(&actor) && !self.rising.contains(&actor)
+    }
+
+    fn suspension(&self, script: Option<&ScriptState>, actor: u32) -> (u8, bool) {
+        let busy = self.busy(actor);
+        let mut flags = actor_suspension(script, actor);
+        if busy {
+            flags |= FrameFlags::SUSPENDED;
+        }
+        if self.death_held.contains(&actor) {
+            flags &= !FrameFlags::SUSPENDED;
+        }
+        let scripted = busy && flags & (FrameFlags::DEAD | FrameFlags::RAGDOLLED) == 0
+            && !actor_talking(script, actor);
+        (flags, scripted)
+    }
+
+    /// Activation, scripts and co-op can take control after prepare. Keep
+    /// prepare's refusals for this frame and add any new ones before finalize.
+    pub fn refresh_rig_control(&self, bridge: &Phase4aBridge, script: Option<&ScriptState>, guest: bool) {
+        if self.prepared_root.is_empty() && self.rig_only.is_empty() {
+            return;
+        }
+        let mut inner = bridge.lock();
+        inner.guest = guest;
+        if inner.rigs.is_empty() {
+            return;
+        }
+        for &actor in self.prepared_root.keys() {
+            let (flags, scripted) = self.suspension(script, actor);
+            if flags & FrameFlags::SUSPENDED != 0 {
+                inner.suspended.insert(actor, suspension_reason(flags, scripted));
+            }
+        }
     }
 
     /// Budget left this frame.
@@ -663,19 +822,37 @@ impl MotionFrame {
     }
 
     /// Keep a call's rig commands, except for actors the engine owns now.
-    pub fn take_rig(&mut self, mod_id: &str, commands: Vec<RigCommand>) {
+    pub fn take_rig(&mut self, bridge: &Phase4aBridge, mod_id: &str, commands: Vec<RigCommand>) {
+        if commands.is_empty() {
+            return;
+        }
+        let inner = bridge.lock();
         for c in commands {
-            let actor = match &c {
-                RigCommand::SetModes { actor, .. }
-                | RigCommand::SetTargets { actor, .. }
-                | RigCommand::Impulse { actor, .. }
-                | RigCommand::HitReactions { actor, .. }
-                | RigCommand::DeathHold { actor, .. } => *actor,
-            };
-            if !self.suspended.contains(&actor) {
-                self.rig.push((mod_id.to_owned(), c));
+            if self.suspended.contains(&c.actor()) {
+                continue;
+            }
+            if let Some((handle, _)) = inner.rigs.iter()
+                .find(|((owner, _), id)| **id == c.actor() && owner.mod_id.as_ref() == mod_id)
+            {
+                self.rig.push((handle.clone(), c));
             }
         }
+    }
+
+    /// Gameplay may have released a rig between prepare and the physics step.
+    pub fn drain_rig(&mut self, bridge: &Phase4aBridge) -> Vec<(RigHandle, RigCommand)> {
+        let mut commands = std::mem::take(&mut self.rig);
+        if !commands.is_empty() {
+            let inner = bridge.lock();
+            commands.retain(|(key, cmd)| {
+                let actor = cmd.actor();
+                (!inner.guest || actor == PLAYER)
+                    && !inner.suspended.contains_key(&actor)
+                    && inner.rigs.get(key) == Some(&actor)
+                    && inner.body_states.contains_key(&actor)
+            });
+        }
+        commands
     }
 
     /// Keep a call's debug shapes for this frame's drawing.
@@ -756,6 +933,8 @@ impl MotionFrame {
     pub fn forget_all(&mut self) {
         self.states.clear();
         self.sent_skeleton.clear();
+        self.rig.clear();
+        self.rig_only.clear();
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -922,9 +1101,20 @@ fn view_targets(c: &nvf_play::control::PlayerControl, player: &Player) -> (Optio
     (Some(at), (c.aiming && c.weapon_out).then_some(at))
 }
 
-/// Actors farther than this from the player are not sent (design §5.3, LOD 3);
-/// they move and are posed by the engine alone [design; value hypothesis].
+/// Ordinary motion cutoff (design §5.3, LOD 3). Driven roots have a separate
+/// allowance beyond it [design; value hypothesis].
 pub const MOTION_RANGE: f32 = 4096.0;
+
+/// Additional loaded, physically driven roots per mod at LOD 2 [design, #10632].
+const MAX_DISTANT_RIGS_PER_MOD: usize = 4;
+
+struct DrivenLod {
+    owner: OwnerScope,
+    /// None when the moving root is beyond the mod's allowance.
+    lod: Option<u8>,
+    /// The root itself is outside normal range, even if the feet stayed near.
+    distant: bool,
+}
 
 /// Within this distance of the player an actor runs every frame (LOD 0)
 /// [design §5.3; value hypothesis].
@@ -972,6 +1162,18 @@ pub fn derive_events(prev: Option<&Seen>, now: &ActorFrameIn) -> (Vec<AnimEvent>
     derive_events_scripted(prev, now, false)
 }
 
+fn suspension_reason(flags: u8, scripted: bool) -> SuspendReason {
+    if flags & FrameFlags::DEAD != 0 {
+        SuspendReason::Dead
+    } else if flags & FrameFlags::RAGDOLLED != 0 {
+        SuspendReason::OutCold
+    } else if scripted {
+        SuspendReason::Scripted
+    } else {
+        SuspendReason::Dialogue
+    }
+}
+
 /// [`derive_events`], for an actor suspended because the engine animates it
 /// itself (`scripted`: furniture, a special idle), so a suspension not for
 /// death or a knock-out is said to be `scripted` rather than `dialogue`.
@@ -991,17 +1193,7 @@ pub fn derive_events_scripted(prev: Option<&Seen>, now: &ActorFrameIn, scripted:
     let rose = |bit: u8| seen.actions & bit != 0 && prev.actions & bit == 0;
     let flag_rose = |bit: u8| seen.flags & bit != 0 && prev.flags & bit == 0;
     if flag_rose(FrameFlags::SUSPENDED) {
-        events.push(AnimEvent::PoseSuspended(
-            if seen.flags & FrameFlags::DEAD != 0 {
-                SuspendReason::Dead
-            } else if seen.flags & FrameFlags::RAGDOLLED != 0 {
-                SuspendReason::OutCold
-            } else if scripted {
-                SuspendReason::Scripted
-            } else {
-                SuspendReason::Dialogue
-            },
-        ));
+        events.push(AnimEvent::PoseSuspended(suspension_reason(seen.flags, scripted)));
     } else if prev.flags & FrameFlags::SUSPENDED != 0 && seen.flags & FrameFlags::SUSPENDED == 0 {
         events.push(AnimEvent::PoseResumed);
     }
@@ -1358,6 +1550,7 @@ pub fn motion_prepare(
     time: Res<Time>,
     script: Option<Res<ScriptState>>,
     bridge: Option<Res<Phase4aBridge>>,
+    coop: Option<Res<nvf_play::coop_progress::CoopProgress>>,
     intent: Res<MoveIntent>,
     speeds: Res<MoveSpeeds>,
     player: Res<Player>,
@@ -1425,8 +1618,20 @@ pub fn motion_prepare(
     if frame.dt <= 0.0 {
         return;
     }
-    let claims = bridge.pose_claims();
+    let mut claims = bridge.pose_claims();
     let movement = bridge.movement_claims();
+    let guest = coop.is_some_and(|p| p.role == nvf_play::coop_progress::Role::Guest);
+    let driven = if guest {
+        HashMap::new()
+    } else {
+        bridge.driven_lods(
+            player.feet,
+            |id| phys.npcs.contains_key(&id) || frame.npc_feet.contains_key(&id),
+            |id| frame.suspension(script.as_deref(), id).0 & FrameFlags::SUSPENDED == 0,
+        )
+    };
+    frame.rig_only.clear();
+    let mut suspended_rigs = HashMap::new();
     let first_person = !control.as_deref().is_some_and(|c| c.own_third_person());
     let sprint = sprinting
         .0
@@ -1457,7 +1662,7 @@ pub fn motion_prepare(
     let mut inputs: HashMap<u32, ActorFrameIn> = HashMap::new();
     let mut unsent: HashMap<u32, &'static str> = HashMap::new();
     for actor in claims.iter().map(|c| c.actor) {
-        if inputs.contains_key(&actor) {
+        if inputs.contains_key(&actor) || frame.held.contains(&actor) {
             continue;
         }
         let (mut input, runs) = if actor == PLAYER {
@@ -1470,7 +1675,7 @@ pub fn motion_prepare(
                 continue;
             };
             let d = (f[0] - player.feet[0]).hypot(f[1] - player.feet[1]);
-            let Some(lod) = lod_for(d) else {
+            let Some(lod) = frame.npc_lod(actor, d, driven.get(&actor)) else {
                 unsent.insert(actor, "it is out of the motion range");
                 continue;
             };
@@ -1482,22 +1687,19 @@ pub fn motion_prepare(
             input.intent.look_target = frame.npc_looks.get(&actor).copied();
             (input, lod_runs(lod, frame.tick, actor))
         };
-        let busy = frame.busy(actor);
-        let mut suspension = actor_suspension(script.as_deref(), actor) | if busy { FrameFlags::SUSPENDED } else { 0 };
-        // Killed and held: the mod plays its death on the rig (`set-death-hold`).
-        if frame.death_held.contains(&actor) {
-            suspension &= !FrameFlags::SUSPENDED;
-        }
-        let scripted = busy && suspension & (FrameFlags::DEAD | FrameFlags::RAGDOLLED) == 0 && !actor_talking(script.as_deref(), actor);
+        let (suspension, scripted) = frame.suspension(script.as_deref(), actor);
         input.flags.0 |= suspension;
-        if frame.stunned.contains(&actor) {
-            input.flags.0 |= FrameFlags::RAGDOLLED;
-        }
         if suspension & FrameFlags::SUSPENDED != 0 {
             frame.suspended.insert(actor);
+            suspended_rigs.insert(actor, suspension_reason(suspension, scripted));
         }
         // Events are seen every frame and wait while LOD holds the actor.
         let (events, seen) = derive_events_scripted(frame.seen.get(&actor), &input, scripted);
+        // A mod-driven root is also flagged ragdolled for the mod, but
+        // that flag alone must not turn a dialogue event into OutCold.
+        if frame.stunned.contains(&actor) {
+            input.flags.0 |= FrameFlags::RAGDOLLED;
+        }
         frame.seen.insert(actor, seen);
         let pending = frame.pending.entry(actor).or_default();
         pending.extend(events);
@@ -1554,6 +1756,12 @@ pub fn motion_prepare(
     if inputs.is_empty() {
         return;
     }
+    {
+        let mut inner = bridge.lock();
+        inner.guest = guest;
+        inner.suspended = suspended_rigs;
+    }
+    frame.retain_in_range(&bridge, &mut claims);
     let dt = frame.dt;
     let mut displacements: HashMap<(String, u32), MotionResult> = HashMap::new();
     {
@@ -1603,7 +1811,7 @@ pub fn motion_prepare(
                         frame.states.insert((mod_id.clone(), out.actor), out.state);
                     }
                     frame.take_keys(&mod_id, prepared.keys);
-                    frame.take_rig(&mod_id, prepared.rig);
+                    frame.take_rig(&bridge, &mod_id, prepared.rig);
                     frame.take_debug(&mod_id, prepared.debug);
                 }
                 Err(fnv_codemod::MotionCallError::NoMotionTier) => {}
@@ -2349,8 +2557,168 @@ mod tests {
         assert_eq!(root.npcs[&8], [3.0, 3.0], "others walk on");
     }
 
+    fn claimed_rig(bridge: &Phase4aBridge, id: &str, actor: u32) -> RigHandle {
+        let owner = owner(id);
+        let token = HandleToken::new(u64::from(actor)).unwrap();
+        bridge.apply_actions(&[
+            Phase4aAction::Command {
+                owner: owner.clone(),
+                command: claim(1000 + u64::from(actor), actor, 1),
+            },
+            Phase4aAction::Command {
+                owner: owner.clone(),
+                command: Phase4aCommand::CreateRig { token, actor },
+            },
+        ]);
+        (owner, token)
+    }
+
+    fn rig_body(body: u16, x: f32) -> RigBodyState {
+        RigBodyState {
+            body,
+            pos: [x, 0.0, 0.0],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            lin_vel: [0.0; 3],
+            ang_vel: [0.0; 3],
+        }
+    }
+
+    #[test]
+    fn rig_writes_distinguish_missing_bodies_from_refused_control() {
+        use fnv_codemod::phase4a::BodyMode;
+        let bridge = Phase4aBridge::new();
+        let (mut worker, _) = claimed_rig(&bridge, "m", 7);
+        worker.tier = TierKind::Motion;
+        worker.worker = 2;
+        let cmd = RigCommand::SetModes {
+            actor: 7,
+            modes: vec![(0, BodyMode::Powered), (1, BodyMode::Limp)],
+        };
+        let check = || bridge.check_rig_command(&worker, &cmd);
+        assert_eq!(check(), Err(RigRefusal::MissingRig));
+        for why in [SuspendReason::Dead, SuspendReason::Dialogue, SuspendReason::OutCold, SuspendReason::Scripted] {
+            bridge.lock().suspended.insert(7, why);
+            assert_eq!(check(), Err(RigRefusal::Suspended(why)));
+        }
+        bridge.lock().suspended.clear();
+        bridge.set_rig_body_states(7, vec![rig_body(0, 0.0), rig_body(2, 1.0)]);
+        assert_eq!(check(), Err(RigRefusal::MissingBody(1)), "hole in the middle");
+        let target = fnv_codemod::phase4a::MotorTarget {
+            body: 1, rot: [0.0, 0.0, 0.0, 1.0], stiffness: 1.0, damping: 0.0, max_torque: 1.0,
+        };
+        let targets = RigCommand::SetTargets {
+            actor: 7,
+            targets: vec![fnv_codemod::phase4a::MotorTarget { body: 0, ..target }, target],
+        };
+        let impulse = RigCommand::Impulse { actor: 7, body: 1, point: [0.0; 3], impulse: [1.0; 3] };
+        for command in [targets, impulse] {
+            assert_eq!(bridge.check_rig_command(&worker, &command), Err(RigRefusal::MissingBody(1)));
+        }
+        bridge.set_rig_body_states(7, vec![rig_body(0, 0.0), rig_body(1, 1.0)]);
+        assert_eq!(check(), Ok(()));
+        assert_eq!(bridge.check_rig_command(&owner("other"), &cmd), Err(RigRefusal::NotOwned));
+        let mut stale = worker.clone();
+        stale.generation = InstanceGeneration(2);
+        assert_eq!(bridge.check_rig_command(&stale, &cmd), Err(RigRefusal::NotOwned));
+        let mut frame = MotionFrame::default();
+        frame.prepared_root.insert(7, [0.0; 3]);
+        frame.take_rig(&bridge, "m", vec![cmd.clone()]);
+        frame.refresh_rig_control(&bridge, None, true);
+        assert!(frame.drain_rig(&bridge).is_empty());
+        assert_eq!(check(), Err(RigRefusal::Guest));
+        claimed_rig(&bridge, "m", PLAYER);
+        bridge.set_rig_body_states(PLAYER, vec![rig_body(0, 0.0)]);
+        let local = RigCommand::HitReactions { actor: PLAYER, engine: true };
+        assert_eq!(bridge.check_rig_command(&worker, &local), Ok(()));
+    }
+
+    #[test]
+    fn losing_control_after_prepare_blocks_finalize_and_the_queued_write() {
+        let bridge = Phase4aBridge::new();
+        claimed_rig(&bridge, "m", 7);
+        bridge.set_rig_body_states(7, vec![rig_body(0, 1.0)]);
+        let worker = owner("m").with_tier(TierKind::Motion);
+        let cmd = RigCommand::DeathHold { actor: 7, seconds: 1.0 };
+        let mut frame = MotionFrame::default();
+        frame.prepared_root.insert(7, [0.0; 3]);
+        assert_eq!(bridge.check_rig_command(&worker, &cmd), Ok(()));
+        frame.take_rig(&bridge, "m", vec![cmd.clone()]);
+        frame.npc_busy.insert(7);
+        frame.refresh_rig_control(&bridge, None, false);
+        assert_eq!(bridge.check_rig_command(&worker, &cmd), Err(RigRefusal::Suspended(SuspendReason::Scripted)));
+        assert!(frame.drain_rig(&bridge).is_empty());
+    }
+
+    #[test]
+    fn only_the_current_root_driver_gets_extra_motion_range() {
+        let bridge = Phase4aBridge::new();
+        let handle = claimed_rig(&bridge, "driver", 7);
+        claimed_rig(&bridge, "other", 7);
+        let far = MOTION_RANGE + 100.0;
+        bridge.set_rig_body_states(7, vec![rig_body(0, far), rig_body(3, 1.0)]);
+        let lods = || bridge.driven_lods([0.0; 3], |_| true, |_| true);
+        assert!(lods().is_empty(), "a handle alone gains no range");
+        bridge.set_root_driver(7, &handle, Some(3));
+        let mut frame = MotionFrame::default();
+        assert_eq!(frame.npc_lod(7, far, lods().get(&7)), Some(0), "near moving root");
+        let mut claims = bridge.pose_claims();
+        frame.retain_in_range(&bridge, &mut claims);
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].owner, handle.0);
+        frame.rig_only.clear();
+        bridge.set_rig_body_states(7, vec![rig_body(3, far)]);
+        assert_eq!(frame.npc_lod(7, 1.0, lods().get(&7)), Some(2), "far moving root");
+        assert_eq!(frame.rig_only[&7], handle.0);
+        bridge.set_root_driver(7, &handle, None);
+        assert!(lods().is_empty(), "kinematic again");
+        bridge.set_root_driver(7, &handle, Some(3));
+        bridge.apply_actions(&[Phase4aAction::Command {
+            owner: handle.0,
+            command: Phase4aCommand::DestroyRig { token: handle.1 },
+        }]);
+        assert_eq!(bridge.rig_actors(), [7]);
+        assert!(lods().is_empty(), "another holder cannot inherit the extra range");
+        bridge.apply_actions(&[Phase4aAction::Command {
+            owner: owner("driver"),
+            command: Phase4aCommand::CreateRig { token: HandleToken::new(99).unwrap(), actor: 7 },
+        }]);
+        let mut claims = bridge.pose_claims();
+        frame.retain_in_range(&bridge, &mut claims);
+        assert!(claims.is_empty(), "replacement before finalize cannot inherit range");
+    }
+
+    #[test]
+    fn distant_root_budget_is_per_mod_nearest_first_and_stable_on_ties() {
+        let bridge = Phase4aBridge::new();
+        for (actor, id, offset) in [
+            (1, "a", 20.0), (2, "a", 20.0), (3, "a", 10.0), (4, "a", 8.0),
+            (5, "a", 5.0), (6, "a", 1.0), (7, "b", 30.0), (8, "a", -1.0),
+        ] {
+            let handle = claimed_rig(&bridge, id, actor);
+            bridge.set_root_driver(actor, &handle, Some(1));
+            bridge.set_rig_body_states(actor, vec![rig_body(1, MOTION_RANGE + offset)]);
+        }
+        let lods = bridge.driven_lods([0.0; 3], |id| id != 6, |_| true);
+        assert!(!lods.contains_key(&6), "unloaded");
+        assert_eq!(lods[&2].lod, None);
+        for id in [1, 3, 4, 5, 7, 8] {
+            assert_eq!(lods[&id].lod, Some(2));
+        }
+        let active = bridge.driven_lods([0.0; 3], |id| id != 6, |id| id != 1);
+        assert!(!active.contains_key(&1), "suspended");
+        assert_eq!(active[&2].lod, Some(2));
+        bridge.set_rig_layout(1, None);
+        assert_eq!(bridge.driven_lods([0.0; 3], |id| id != 6, |_| true)[&2].lod, Some(2));
+    }
+
     #[test]
     fn rig_commands_of_suspended_actors_are_dropped() {
+        let bridge = Phase4aBridge::new();
+        let handle = claimed_rig(&bridge, "m", 1);
+        claimed_rig(&bridge, "m", 2);
+        claimed_rig(&bridge, "other", 1);
+        bridge.set_rig_body_states(2, vec![rig_body(0, 1.0)]);
+        bridge.set_rig_body_states(1, vec![rig_body(0, 1.0)]);
         let mut frame = MotionFrame::default();
         frame.suspended.insert(2);
         let impulse = |actor| RigCommand::Impulse {
@@ -2359,8 +2727,14 @@ mod tests {
             point: [0.0; 3],
             impulse: [0.0, 0.0, 1.0],
         };
-        frame.take_rig("m", vec![impulse(1), impulse(2)]);
-        assert_eq!(frame.rig, vec![("m".to_owned(), impulse(1))]);
+        frame.take_rig(&bridge, "m", vec![impulse(1), impulse(2)]);
+        assert_eq!(frame.drain_rig(&bridge), vec![(handle.clone(), impulse(1))]);
+        frame.take_rig(&bridge, "m", vec![impulse(1)]);
+        bridge.apply_actions(&[Phase4aAction::Command {
+            owner: handle.0,
+            command: Phase4aCommand::DestroyRig { token: handle.1 },
+        }]);
+        assert!(frame.drain_rig(&bridge).is_empty(), "released before the step");
     }
 
     #[test]
