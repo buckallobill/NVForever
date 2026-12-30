@@ -573,6 +573,7 @@ declare physics: {
 declare input: {
     set_input_consumed: (name: string, consumed: boolean) -> (boolean?, HostError?),
     set_bind_consumed: (name: string, consumed: boolean) -> (boolean?, HostError?),
+    -- input.bind. "control:Activate" follows keyboard and mouse remaps. Bind pads separately.
     register_action: (name: string, default_bind: string) -> (OwnedHandle?, HostError?),
     is_pressed: (name: string) -> boolean,
     just_pressed: (name: string) -> boolean,

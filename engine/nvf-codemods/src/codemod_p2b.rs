@@ -14,7 +14,7 @@
 //! - **Deterministic spatial batch queries** ([`actors_in_radius`], [`refs_in_radius`],
 //!   [`sample_terrain_height`], [`get_biome`]).
 
-use nvf_play::bindings::{Bindings, Control, ControlInput, InputDevice};
+use nvf_play::bindings::{Binding, Bindings, Control, ControlInput, InputDevice};
 use nvf_play::pad::{ActionPads, PadInput};
 use nvf_play::phys::PhysState;
 use nvf_play::player::MoveIntent;
@@ -74,6 +74,23 @@ pub struct DynamicBind {
 }
 
 impl DynamicBind {
+    fn for_control(bindings: &Bindings, control: Control) -> Self {
+        let Binding { key, mouse } = bindings.get(control);
+        Self {
+            key,
+            mouse,
+            ..default()
+        }
+    }
+
+    // A shared key can match several controls. A followed default names the one to consume.
+    fn conflict(self, bindings: &Bindings, follows: Option<Control>) -> Option<Control> {
+        if self.is_empty() {
+            return None;
+        }
+        follows.or_else(|| vanilla_conflict(bindings, self))
+    }
+
     pub const fn key(key: KeyCode) -> Self {
         Self { wheel: 0, key: Some(key), mouse: None, pad: None }
     }
@@ -211,6 +228,8 @@ pub fn apply_held_facing(mut held: ResMut<HeldFacing>, mut player: ResMut<nvf_pl
 pub struct DynamicInputRegistry {
     /// Active registrations keyed by `"{owner}:{name}"`.
     actions: BTreeMap<String, RegisteredAction>,
+    /// Only actions that need refreshing when the player rebinds a game control.
+    followed: BTreeMap<String, Control>,
     /// Persisted user rebind overrides keyed by `"{owner}:{name}"` (survive mod reload).
     user_overrides: BTreeMap<String, DynamicBind>,
     /// Last per-frame axis snapshot.
@@ -282,13 +301,35 @@ impl DynamicInputRegistry {
         default_bind: DynamicBind,
         vanilla_bindings: &Bindings,
     ) -> Result<ActionRegistration, ActionRegError> {
+        self.register(owner, name, default_bind, None, vanilla_bindings)
+    }
+
+    fn register_following(
+        &mut self,
+        owner: &str,
+        name: &str,
+        control: Control,
+        bindings: &Bindings,
+    ) -> Result<ActionRegistration, ActionRegError> {
+        let bind = DynamicBind::for_control(bindings, control);
+        self.register(owner, name, bind, Some(control), bindings)
+    }
+
+    fn register(
+        &mut self,
+        owner: &str,
+        name: &str,
+        default_bind: DynamicBind,
+        follows: Option<Control>,
+        vanilla_bindings: &Bindings,
+    ) -> Result<ActionRegistration, ActionRegError> {
         if owner.is_empty() {
             return Err(ActionRegError::EmptyOwner);
         }
         if !valid_action_segment(name) {
             return Err(ActionRegError::InvalidName);
         }
-        if default_bind.is_empty() {
+        if follows.is_none() && default_bind.is_empty() {
             return Err(ActionRegError::EmptyBind);
         }
         let key = namespaced_action_key(owner, name);
@@ -296,27 +337,52 @@ impl DynamicInputRegistry {
             Some(ov) if !ov.is_empty() => (ov, true),
             _ => (default_bind, false),
         };
-        let conflict = vanilla_conflict(vanilla_bindings, active_bind);
-        let entry = self.actions.entry(key.clone()).or_insert_with(|| RegisteredAction {
-            consumed: false,
-            owner: owner.to_string(),
-            name: name.to_string(),
-            default_bind,
-            active_bind,
-            conflicts_with_vanilla: conflict,
-            pressed: false,
-            just_pressed: false,
-            just_released: false,
-        });
+        let conflict = active_bind.conflict(vanilla_bindings, follows.filter(|_| !used_user_override));
+        let entry = self
+            .actions
+            .entry(key.clone())
+            .or_insert_with(|| RegisteredAction {
+                consumed: false,
+                owner: owner.to_string(),
+                name: name.to_string(),
+                default_bind,
+                active_bind,
+                conflicts_with_vanilla: conflict,
+                pressed: false,
+                just_pressed: false,
+                just_released: false,
+            });
         entry.default_bind = default_bind;
         entry.active_bind = active_bind;
         entry.conflicts_with_vanilla = conflict;
+        if let Some(control) = follows {
+            self.followed.insert(key.clone(), control);
+        } else {
+            self.followed.remove(&key);
+        }
         Ok(ActionRegistration {
             namespaced_id: key,
             active_bind,
             used_user_override,
             conflicts_with_vanilla: conflict,
         })
+    }
+
+    /// Update the default even under an override so clearing it uses the latest binding.
+    fn refresh_followed(&mut self, bindings: &Bindings) {
+        for (key, &control) in &self.followed {
+            let Some(action) = self.actions.get_mut(key) else {
+                continue;
+            };
+            action.default_bind = DynamicBind::for_control(bindings, control);
+            let overridden = self.user_overrides.contains_key(key);
+            if !overridden {
+                action.active_bind = action.default_bind;
+            }
+            // Other controls can move onto or off the override even if the default did not change.
+            action.conflicts_with_vanilla = action.active_bind
+                .conflict(bindings, (!overridden).then_some(control));
+        }
     }
 
     /// Persist a user override for a namespaced action (e.g. from Settings UI).
@@ -344,8 +410,12 @@ impl DynamicInputRegistry {
         let key = namespaced_action_key(owner, name);
         let removed = self.user_overrides.remove(&key).is_some();
         if let Some(action) = self.actions.get_mut(&key) {
+            let follows = self.followed.get(&key).copied();
+            if let Some(control) = follows {
+                action.default_bind = DynamicBind::for_control(vanilla_bindings, control);
+            }
             action.active_bind = action.default_bind;
-            action.conflicts_with_vanilla = vanilla_conflict(vanilla_bindings, action.active_bind);
+            action.conflicts_with_vanilla = action.active_bind.conflict(vanilla_bindings, follows);
         }
         removed
     }
@@ -362,6 +432,7 @@ impl DynamicInputRegistry {
             .collect();
         for key in to_remove {
             if let Some(action) = self.actions.remove(&key) {
+                self.followed.remove(&key);
                 if action.pressed {
                     self.push_synthetic_event(DynamicInputEvent {
                         owner: action.owner,
@@ -461,6 +532,7 @@ impl DynamicInputRegistry {
         let Some(action) = self.actions.remove(&key) else {
             return false;
         };
+        self.followed.remove(&key);
         if action.pressed {
             self.push_synthetic_event(DynamicInputEvent {
                 owner: action.owner,
@@ -564,6 +636,9 @@ fn snapshot_dynamic_input(
     }
     for ev in focus_events.read() {
         registry.set_window_focused(ev.focused);
+    }
+    if !registry.followed.is_empty() && bindings.is_changed() {
+        registry.refresh_followed(&bindings);
     }
     let allowed = *state.get() == PlayState::Playing && !control_input.suppressed();
     let (look_x, look_y) = if bindings.device == InputDevice::Controller {
@@ -1031,6 +1106,14 @@ fn to_event_v02(ev: Phase2bEvent) -> EventV02 {
             wall_normal,
         },
     }
+}
+
+fn followed_control(raw: &str) -> Option<Control> {
+    let (kind, name) = raw.split_once(':')?;
+    if !kind.trim().eq_ignore_ascii_case("control") {
+        return None;
+    }
+    parse_control_name(name)
 }
 
 /// Parse a string key/mouse/gamepad bind token (e.g. `"KeyE"`, `"Space"`, `"MouseRight"`, `"PadLB"`)
@@ -2311,13 +2394,18 @@ fn drive_phase2b_play(
                     name,
                     default_bind,
                 } => {
-                    let registered = matches!(
-                        (parse_dynamic_bind(&default_bind), bindings.as_deref()),
-                        (Some(bind), Some(vanilla))
-                            if input
+                    let registered = bindings.as_deref().is_some_and(|vanilla| {
+                        if let Some(control) = followed_control(&default_bind) {
+                            return input
+                                .register_following(&owner.mod_id, &name, control, vanilla)
+                                .is_ok();
+                        }
+                        parse_dynamic_bind(&default_bind).is_some_and(|bind| {
+                            input
                                 .register_action(&owner.mod_id, &name, bind, vanilla)
                                 .is_ok()
-                    );
+                        })
+                    });
                     if registered {
                         runtime.actions.insert((owner, token), name);
                     } else {
@@ -2485,6 +2573,7 @@ fn drive_phase2b_play(
 mod tests {
     use super::*;
     use fnv_world::sky::RegionWeather;
+    use nvf_play::bindings::Input;
 
     /// `game-controls.state` (#8650): a game control's edges across frames, nothing
     /// pressed while mod input is not allowed or the window is unfocused, and the bridge
@@ -2569,6 +2658,177 @@ mod tests {
             .unwrap();
         assert!(reloaded.used_user_override);
         assert_eq!(reloaded.active_bind, DynamicBind::key(KeyCode::KeyG));
+    }
+
+    #[test]
+    fn an_action_on_a_control_follows_the_players_key() {
+        assert_eq!(
+            followed_control("control:Activate"),
+            Some(Control::Activate)
+        );
+        assert_eq!(
+            followed_control("Control: toggle-pov"),
+            Some(Control::TogglePov)
+        );
+        assert_eq!(followed_control("control:Nothing"), None);
+        assert_eq!(followed_control("KeyE"), None);
+        let mut vanilla = Bindings::game_defaults();
+        let mut reg = DynamicInputRegistry::new();
+        reg.refresh_followed(&vanilla);
+        assert!(reg.is_empty());
+        let control = Control::Activate;
+        let plain = DynamicBind::key(KeyCode::KeyG);
+        reg.register_action("demo", "use", plain, &vanilla).unwrap();
+        vanilla.set(control, Binding::default());
+        reg.refresh_followed(&vanilla);
+        let bind = |reg: &DynamicInputRegistry| reg.actions["demo:use"].active_bind;
+        assert_eq!(bind(&reg), plain);
+        reg.register_following("demo", "use", control, &vanilla)
+            .unwrap();
+        assert!(bind(&reg).is_empty());
+        vanilla.set(
+            control,
+            Binding {
+                key: Some(KeyCode::Slash),
+                mouse: Some(MouseButton::Middle),
+            },
+        );
+        reg.refresh_followed(&vanilla);
+        assert_eq!(bind(&reg).key, Some(KeyCode::Slash));
+        assert_eq!(bind(&reg).mouse, Some(MouseButton::Middle));
+        reg.snapshot_with(true, AxisSnapshot::default(), |b| {
+            b.mouse == Some(MouseButton::Middle)
+        });
+        assert!(reg.just_pressed("demo", "use"));
+        assert!(reg.set_user_override("demo", "use", plain, &vanilla));
+        vanilla.set(control, Binding::default());
+        reg.refresh_followed(&vanilla);
+        assert_eq!(bind(&reg), plain);
+        assert!(reg.clear_user_override("demo", "use", &vanilla));
+        assert!(bind(&reg).is_empty());
+        reg.register_action("demo", "use", plain, &vanilla).unwrap();
+        reg.refresh_followed(&Bindings::game_defaults());
+        assert_eq!(bind(&reg), plain);
+        assert!(reg.followed.is_empty());
+        reg.register_following("demo", "use", control, &vanilla)
+            .unwrap();
+        assert_eq!(reg.retire_owner("demo"), 1);
+        assert!(reg.followed.is_empty());
+    }
+
+    #[test]
+    fn consumed_followed_action_targets_the_named_control_on_shared_keys() {
+        use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
+
+        let mut vanilla = Bindings::game_defaults();
+        vanilla.allow_duplicates = true;
+        assert!(vanilla.rebind(Control::Activate, Input::Key(KeyCode::Space)).is_empty());
+        let mut app = App::new();
+        app.add_plugins(bevy::state::app::StatesPlugin)
+            .insert_state(PlayState::Playing)
+            .insert_resource(vanilla)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<AccumulatedMouseMotion>()
+            .init_resource::<MoveIntent>()
+            .init_resource::<Phase2bBridge>()
+            .init_resource::<Phase2bPlayRuntime>()
+            .init_resource::<DynamicInputRegistry>()
+            .init_resource::<ControlConsumeState>()
+            .init_resource::<CameraLayerState>()
+            .init_resource::<TimeScaleLayerState>()
+            .init_resource::<Phase2bEventQueue>()
+            .add_message::<WindowFocused>()
+            .add_systems(
+                Update,
+                (
+                    snapshot_dynamic_input,
+                    sync_phase2b_inputs_and_events,
+                    clear_consumed_controls,
+                    drive_phase2b_play,
+                )
+                    .chain(),
+            );
+
+        let owner = OwnerScope::new(SessionEpoch(1), "demo", InstanceGeneration(1), TierKind::Gameplay);
+        let bridge = app.world().resource::<Phase2bBridge>();
+        for (id, bind) in [(1, "KeyG"), (2, "control:Jump")] {
+            bridge.apply_action(Phase2bAction::Command(Phase2bCommand::RegisterAction {
+                owner: owner.clone(),
+                token: HandleToken::new(id).unwrap(),
+                name: "hop".into(),
+                default_bind: bind.into(),
+            }));
+        }
+        bridge.apply_action(Phase2bAction::Command(Phase2bCommand::ConsumeAction {
+            owner: owner.clone(),
+            name: "hop".into(),
+            consumed: true,
+        }));
+        app.update();
+        let consumed = app.world().resource::<ControlConsumeState>();
+        assert!(consumed.is_consumed(Control::Jump));
+        assert!(!consumed.is_consumed(Control::Activate));
+
+        // Move Jump onto another shared key. The mod still sees the new press.
+        assert!(app.world_mut().resource_mut::<Bindings>()
+            .rebind(Control::Jump, Input::Key(KeyCode::KeyW)).is_empty());
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyW);
+        app.update();
+        assert!(app.world().resource::<Phase2bBridge>().just_pressed(&owner, "hop"));
+        let mut controls = bevy::ecs::system::SystemState::<ControlInput>::new(app.world_mut());
+        let input = controls.get(app.world()).unwrap();
+        assert!(!input.just_pressed(Control::Jump));
+        assert!(input.pressed(Control::Forward));
+    }
+
+    #[test]
+    fn followed_override_tracks_the_control_on_the_override_key() {
+        let mut vanilla = Bindings::game_defaults();
+        let mut reg = DynamicInputRegistry::new();
+        reg.register_following("demo", "hop", Control::Jump, &vanilla).unwrap();
+        reg.actions.get_mut("demo:hop").unwrap().consumed = true;
+        let bind = DynamicBind::key(KeyCode::KeyS);
+        assert!(reg.set_user_override("demo", "hop", bind, &vanilla));
+
+        // Back and Slide Right swap keys while Jump itself stays unchanged.
+        assert_eq!(vanilla.rebind(Control::SlideRight, Input::Key(KeyCode::KeyS)), [Control::Back]);
+        reg.refresh_followed(&vanilla);
+        let mut consumed = ControlConsumeState::default();
+        publish_consumed(&reg, &mut consumed);
+        assert_eq!(reg.actions["demo:hop"].active_bind, bind);
+        assert!(consumed.is_consumed(Control::SlideRight));
+        assert!(!consumed.is_consumed(Control::Back));
+        assert!(!consumed.is_consumed(Control::Jump));
+    }
+
+    #[test]
+    fn clearing_a_followed_override_uses_the_current_binding_before_refresh() {
+        let mut vanilla = Bindings::game_defaults();
+        let mut reg = DynamicInputRegistry::new();
+        let bind = DynamicBind::key(KeyCode::KeyS);
+        assert!(reg.set_user_override("demo", "hop", bind, &vanilla));
+        let registered = reg.register_following("demo", "hop", Control::Jump, &vanilla).unwrap();
+        assert_eq!(registered.conflicts_with_vanilla, Some(Control::Back));
+        reg.actions.get_mut("demo:hop").unwrap().consumed = true;
+
+        // Add Use's mouse button to Jump, then clear before the next input snapshot.
+        vanilla.allow_duplicates = true;
+        assert!(vanilla.rebind(Control::Jump, Input::Mouse(MouseButton::Left)).is_empty());
+        assert!(reg.clear_user_override("demo", "hop", &vanilla));
+        let active = reg.actions["demo:hop"].active_bind;
+        assert_eq!(active.key, Some(KeyCode::Space));
+        assert_eq!(active.mouse, Some(MouseButton::Left));
+        let mut consumed = ControlConsumeState::default();
+        publish_consumed(&reg, &mut consumed);
+        assert!(consumed.is_consumed(Control::Jump));
+        assert!(!consumed.is_consumed(Control::Use));
+
+        vanilla.set(Control::Jump, Binding::default());
+        reg.refresh_followed(&vanilla);
+        consumed.clear_frame();
+        publish_consumed(&reg, &mut consumed);
+        assert!(consumed.is_empty());
     }
 
     #[test]

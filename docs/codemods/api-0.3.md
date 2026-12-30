@@ -230,6 +230,18 @@ and the [Render FX design](../design/code-mods-0.3.md) for the budgets and
   Case, `-`, `_` and spaces are ignored. `PadLeftTrigger`/`PadRightTrigger` keep
   their old meaning: the bumpers.
 
+- With `input.bind`, use `control:Activate` or `control:TogglePOV` to follow the
+  player's key and mouse button, including later remaps. Names match
+  `consume-control`. An unbound control stays up. A player's override for the
+  mod action takes priority. Register a plain key first for older hosts that
+  ignore the control name, and give a controller button its own action.
+
+  ```luau
+  input.register_action("use", "KeyE")
+  input.register_action("use", "control:Activate")
+  input.register_action("use_pad", "PadA")
+  ```
+
 ### 10. The player's heading (`player-facing`, `physics.write`)
 For a mod that moves the player itself (a board, a rail, a scripted dash) with
 `physics-movement.set-velocity`: the look input turns the player otherwise.
