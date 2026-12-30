@@ -131,6 +131,11 @@ pub const GOODBYE_HINT: &str = "[Tab] Goodbye";
 /// [`GOODBYE_HINT`] for the device in use: with a controller its B, which leaves as Tab
 /// does ("[B] Goodbye", `crate::pad::menu_buttons`) [design, #1662].
 pub fn goodbye_hint() -> String {
+    // Co-op, listening in on another player's conversation (`crate::coop_listen`): the
+    // menu key leaves it, and says nothing.
+    if crate::coop_listen::holds_input() {
+        return format!("[{}] {}", crate::bindings::mode_key(crate::bindings::Control::MenuMode), fnv_util::words::tr("Leave"));
+    }
     let at = crate::pad::at_menu(fnv_game::game::menus::DIALOGUE);
     format!("{} {}", crate::pad::hint_bracketed(&[KeyCode::Tab], at), fnv_util::words::tr("Goodbye"))
 }
@@ -178,13 +183,13 @@ pub struct ChoiceRow {
     /// A check the player falls short of: its frame is red.
     pub short: bool,
     /// Co-op: the players listening in who voted for it (`crate::coop_listen`), each shown
-    /// as their Vault Boy head with the name under it at the row's right end.
+    /// as their Vault Boy head and name beside the box, level with the row ([`vote_spots`]).
     pub votes: Vec<Vote>,
     /// Explicit ITR `SetDialogueTopicEntryAlpha` override (0-255), when set [design].
     pub alpha: Option<u8>,
 }
 
-/// A listener's vote on a choice: their name and the head drawn over it, an icon's path under
+/// A listener's vote on a choice: their name and the head drawn before it, an icon's path under
 /// `textures\` (the plain Vault Boy picture for every voter, `crate::coop_listen`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Vote {
@@ -265,6 +270,9 @@ pub struct Layout {
     pub hint_back: Option<Area>,
     /// The first choice shown.
     pub first: usize,
+    /// How far right the screen may be used (co-op votes beside the box, [`vote_spots`]);
+    /// 0 where there is no room at the side.
+    pub edge: f32,
 }
 
 /// The height of a text of `lines` lines in font 6.
@@ -431,7 +439,7 @@ pub fn original_layout(view: &MenuView, first: usize, selected: usize, width: f3
         let right = width - 2.0 * crop_x(width) - NAME_RIGHT;
         Placed { x: right - line.width, base: 2.0 * CROP_Y + NAME_TOP + NAME_BASE, line }
     });
-    let mut out = Layout { name, band: None, text: Vec::new(), list: None, hint: None, hint_back: None, first: 0 };
+    let mut out = Layout { name, band: None, text: Vec::new(), list: None, hint: None, hint_back: None, first: 0, edge: width - crop_x(width) };
     if view.choices.is_empty() {
         let Some(text) = view.line.as_deref().map(str::trim).filter(|t| !t.is_empty()) else { return out };
         let lines = body.lines(text, Some(BAND_WIDTH - 2.0 * TEXT_IN));
@@ -508,7 +516,7 @@ fn sharp_layout_at(place: f32, scale: f32, view: &MenuView, first: usize, select
     // One line of the name's own text (font 7's line pitch; the line's and the choices' is
     // font 6's, [`LINE`]).
     let name_pitch = crate::tiles::draw::line_pitch(7, name_font);
-    let mut out = Layout { name: None, band: None, text: Vec::new(), list: None, hint: None, hint_back: None, first: 0 };
+    let mut out = Layout { name: None, band: None, text: Vec::new(), list: None, hint: None, hint_back: None, first: 0, edge: width - crop_x(width) };
     if view.choices.is_empty() {
         let Some(text) = view.line.as_deref().map(str::trim).filter(|t| !t.is_empty()) else { return out };
         let lines = body.lines(text, Some(BAND_WIDTH - 2.0 * TEXT_IN));
@@ -619,38 +627,56 @@ fn reach(font: &Font) -> f32 {
 /// file names them by number; Fallout_default.ini `sFontFile_6`, `_7`].
 const BODY_FONT: &str = "textures\\fonts\\glow_monofonto_vl_dialogs.fnt";
 const NAME_FONT: &str = "textures\\fonts\\baked-in_monofonto_large.fnt";
-/// Font 3, for a voter's name under their head [documented: Fallout_default.ini
+/// Font 3, for a voter's name after their head [documented: Fallout_default.ini
 /// `sFontFile_3`; the companion wheel's small text].
 const VOTER_FONT: &str = "textures\\fonts\\glow_monofonto_medium.fnt";
 
 // ---- a listener's vote (co-op, `crate::coop_listen`) [design: NVForever's own] -----------
 
-/// A voter's head, square: the smallest, and its share of the row's height [design: a
-/// fixed 34-unit head is about a third of a row, too small to make out; three quarters of
-/// the row reads at any size].
-const VOTE_HEAD: f32 = 34.0;
-const VOTE_HEAD_OF_ROW: f32 = 0.75;
-/// The room between two voters and from the row's right end.
-const VOTE_GAP: f32 = 8.0;
-const VOTE_RIGHT: f32 = 12.0;
-/// The name's baseline under the head.
-const VOTE_NAME_BASE: f32 = 15.0;
+/// A voter's head, square: as high as a row of one line. The picture has a wide clear edge
+/// of its own, so the head drawn is about half of that.
+const VOTE_HEAD: f32 = 58.0;
+/// How much of the picture's clear edge the name after it covers.
+const VOTE_HEAD_EDGE: f32 = 10.0;
+/// The room between two voters, and at the ends of their backing.
+const VOTE_GAP: f32 = 12.0;
 
-/// Where each vote of a row goes, from the row's right end leftward: the slot's left edge
-/// and width (the head's or the name's, the wider), in row units, given the head's size and
-/// each name's width.
-pub fn vote_slots(row_width: f32, head: f32, name_widths: &[f32]) -> Vec<(f32, f32)> {
-    let mut right = row_width - VOTE_RIGHT;
-    name_widths
+/// A row's voters: the left edge and width of their backing, whether their names are drawn,
+/// and each one's left edge.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoteSpots {
+    pub back: (f32, f32),
+    pub names: bool,
+    pub at: Vec<f32>,
+}
+
+/// Where a row's voters stand, from left to right, given each name's width. `beside` is where
+/// the box ends and `edge` how far the screen may be used: they stand beside the box, clear
+/// of the choice's words, with their names if those fit, else the heads alone. On a screen
+/// too narrow for that they stand inside, ending at `inside`, the row's right end.
+pub fn vote_spots(beside: f32, edge: f32, inside: f32, name_widths: &[f32]) -> VoteSpots {
+    let wide = |names: bool| {
+        let each: f32 = name_widths.iter().map(|w| VOTE_HEAD + if names { w - VOTE_HEAD_EDGE } else { 0.0 }).sum();
+        each + VOTE_GAP * (name_widths.len() + 1) as f32
+    };
+    let room = edge - beside;
+    let (left, names) = if wide(true) <= room {
+        (beside, true)
+    } else if wide(false) <= room {
+        (beside, false)
+    } else {
+        (inside - wide(false), false)
+    };
+    let mut x = left + VOTE_GAP;
+    let at = name_widths
         .iter()
         .map(|w| {
-            let slot = w.max(head);
-            right -= slot;
-            let at = (right, slot);
-            right -= VOTE_GAP;
-            at
+            let here = x;
+            x += VOTE_HEAD + if names { w - VOTE_HEAD_EDGE } else { 0.0 } + VOTE_GAP;
+            here
         })
-        .collect()
+        .collect();
+    VoteSpots { back: (left, wide(names)), names, at }
 }
 
 #[derive(Clone)]
@@ -963,13 +989,21 @@ fn spawn_menu_on(commands: &mut Commands, view: &MenuView, l: &Layout, kit: &Kit
                     if !row.votes.is_empty() {
                         let names: Vec<Line> = row.votes.iter().map(|v| kit.voter.font.lines(v.name.trim(), None).into_iter().next().unwrap_or_default()).collect();
                         let widths: Vec<f32> = names.iter().map(|n| n.width).collect();
-                        let head = (h * VOTE_HEAD_OF_ROW).max(VOTE_HEAD);
-                        let top = ((h - head - VOTE_NAME_BASE) / 2.0).max(0.0);
-                        for ((vote, name), (left, slot)) in row.votes.iter().zip(&names).zip(vote_slots(cw, head, &widths)) {
+                        // In the row's own units. The original's band reaches past its brackets;
+                        // the sharp box ends at its line.
+                        let beside = if sharp { bx + bw + VOTE_GAP } else { l.band.map_or(bx + bw, |b| b[0] + b[2]) } - x;
+                        let spots = vote_spots(beside, l.edge - x, cw, &widths);
+                        let (left, wide) = spots.back;
+                        r.spawn((at(left, 0.0, wide, h), BackgroundColor(Color::srgba(0.0, 0.0, 0.0, SHADE))));
+                        let top = (h - VOTE_HEAD) / 2.0;
+                        let base = h / 2.0 + crate::interface::line_base(&kit.voter) / 2.0;
+                        for ((vote, name), left) in row.votes.iter().zip(&names).zip(spots.at) {
                             if let Some(i) = image(heads.get(&vote.head).and_then(Option::as_ref), bright) {
-                                r.spawn((at(left + (slot - head) / 2.0, top, head, head), i));
+                                r.spawn((at(left, top, VOTE_HEAD, VOTE_HEAD), i));
                             }
-                            set_line(r, &kit.voter, name, left + (slot - name.width) / 2.0, top + head + VOTE_NAME_BASE, bright);
+                            if spots.names {
+                                set_line(r, &kit.voter, name, left + VOTE_HEAD - VOTE_HEAD_EDGE, base, bright);
+                            }
                         }
                     }
                 });

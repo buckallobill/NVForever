@@ -48,7 +48,7 @@ fn layout(view: &crate::dialogue_menu::MenuView, kit: &Kit, width: f32, row_min:
         Placed {x: width - 50.0 - line.width, base: 200.0, line}
     });
     let mut out = Layout {name, band: None, text: Vec::new(), list: None,
-        hint: None, hint_back: None, first: 0};
+        hint: None, hint_back: None, first: 0, edge: 0.0};
     let baseline = crate::interface::line_base(&kit.body);
     let line_height = kit.body.font.size * 1.2;
     if view.choices.is_empty() {
