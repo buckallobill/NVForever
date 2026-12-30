@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Unified Luau script host for NVForever Code Mods (`api = "0.1"` and `api = "0.2"`).
+//! Unified Luau script host for NVForever Code Mods.
 //!
 //! Built with `mlua` (vendored Luau) targeting `wasm32-wasip2`. At load time it
-//! queries `codemod.api-version()` and exposes `0.2`-only modules (`mod_scope`)
-//! strictly when `api == "0.2"`.
+//! queries `codemod.api-version()` and installs each API supported by the manifest.
 use mlua::{Function, Lua, LuaOptions, MultiValue, RegistryKey, StdLib, Value as LuaValue};
 use std::cell::RefCell;
 
@@ -26,6 +25,7 @@ mod bindings {
 
         world sandbox {
             include nvforever:api/rust-sdk-v04@0.4.0;
+            import callback-failed: func();
             export prepare-scripts: func(files: list<tuple<string, list<u8>>>) -> result<_, string>;
             export eval-repl: func(source: string) -> result<string, string>;
         }
@@ -159,7 +159,7 @@ thread_local! {
 
 /// The manifest's API version as a comparable `(major, minor, patch)` tuple, so a
 /// check is "this version or newer" rather than a list a newer version falls
-/// through (#8471). Spellings are `0.1`, `0.2`, `0.3`, `0.3.1`, `0.4`.
+/// through (#8471). Both `0.4` and `0.4.1` include the 0.4 bindings.
 fn api_version_tuple() -> (u32, u32, u32) {
     let v = nvforever_codemod::codemod::api_version();
     let mut parts = v.split('.');
@@ -183,8 +183,8 @@ fn is_v031_or_newer() -> bool {
     api_version_tuple() >= (0, 3, 1)
 }
 
-fn is_v04() -> bool {
-    nvforever_codemod::codemod::api_version() == "0.4"
+fn is_v04_or_newer() -> bool {
+    api_version_tuple() >= (0, 4, 0)
 }
 
 impl ScriptHost {
@@ -201,7 +201,7 @@ impl ScriptHost {
         if is_v031_or_newer() {
             api_v031::install(&lua).map_err(|e| e.to_string())?;
         }
-        if is_v04() {
+        if is_v04_or_newer() {
             api_v04::install(&lua).map_err(|e| e.to_string())?;
         }
         // Freeze standard libraries and installed API tables before compiling/running
@@ -258,6 +258,7 @@ fn with_host<R>(f: impl FnOnce(&mut ScriptHost) -> Result<R, String>) -> Result<
 
 fn log_error(result: Result<(), String>) {
     if let Err(error) = result {
+        bindings::callback_failed();
         nvforever_codemod::log::write(nvforever_codemod::log::Level::Warn, &error);
     }
 }
@@ -279,6 +280,18 @@ impl Guest for GuestHost {
         log_error(with_host(|host| {
             host.callback("on_event", |lua| payload::event(lua, event), |_, _| Ok(()))
         }));
+    }
+
+    fn on_explosion(blast: nvforever_codemod::v02::ExplosionInfo) {
+        if is_v02_or_newer() {
+            log_error(with_host(|host| {
+                host.callback(
+                    "on_event_v02",
+                    |lua| api_v02::explosion_args(lua, blast),
+                    |_, _| Ok(()),
+                )
+            }));
+        }
     }
 
     fn on_event_v02(event: nvforever_codemod::v02::EventV02) {
@@ -519,7 +532,7 @@ impl Guest for GuestHost {
     }
 
     fn on_event_v04(e: nvforever_codemod::v04::EventV04) {
-        if is_v04() {
+        if is_v04_or_newer() {
             log_error(with_host(|host| {
                 host.callback(
                     "on_event_v04",
@@ -534,7 +547,7 @@ impl Guest for GuestHost {
     }
 
     fn on_second_action(target: u32) {
-        if is_v04() {
+        if is_v04_or_newer() {
             log_error(with_host(|host| {
                 host.callback(
                     "on_second_action",
@@ -546,7 +559,7 @@ impl Guest for GuestHost {
     }
 
     fn on_coop_revive_event(e: nvforever_codemod::v04::CoopReviveEvent) {
-        if is_v04() {
+        if is_v04_or_newer() {
             log_error(with_host(|host| {
                 host.callback(
                     "on_coop_revive_event",

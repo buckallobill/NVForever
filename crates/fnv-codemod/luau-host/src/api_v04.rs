@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Luau API 0.4 bindings (Cut 4A + Cut 4B + Cut 4C non-motion interfaces),
-//! installed strictly when `codemod.api-version() == "0.4"`.
+//! installed for manifest API 0.4 and newer.
 
 use crate::api;
 use crate::api_v02::{multi_err, multi_ok_unit};
@@ -256,6 +256,12 @@ fn install_radio_audio(lua: &Lua, nvf: &Table) -> Result<()> {
         "unregister_radio_station",
         lua.create_function(|lua, h: f64| {
             map_bool(lua, radio_audio::unregister_radio_station(parse_u64_arg(h, "handle")?))
+        })?,
+    )?;
+    m.set(
+        "take_tune",
+        lua.create_function(|lua, h: f64| {
+            map_bool(lua, radio_audio::take_tune(parse_u64_arg(h, "handle")?))
         })?,
     )?;
     m.set(

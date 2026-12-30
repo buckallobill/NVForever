@@ -461,3 +461,25 @@ with no mod at all. A mod can do two things around it.
   of the screen but their widths and radii in logical pixels; with the size you can
   convert between the two, for example to place a dot at a given distance inside a circle.
 - Luau: `local s = nvf.screen_v04.size()` then `s.width`, `s.height`.
+
+## Local radio picks
+
+With `audio.radio`, poll your own registered station when you want to react to
+a local Pip-Boy selection. A selection leaves one pending pick. Several picks
+before a read coalesce. Switching off, automatic playback and track changes
+do not create picks. A fresh station returns false.
+
+```luau
+local picked, err = nvf.radio_audio.take_tune(station)
+if picked then
+    log.info("The player selected this station")
+end
+```
+
+The first successful read consumes the pick. A failed callback restores it.
+An uncaught Luau event error logs a warning. The next callback can retry the pick.
+[design] Travel queued by the input stage clears pending picks before physics.
+When the world builder publishes travel after scripts, it clears picks before
+portal and audio callbacks. Loading a save, unregistering and owner retirement
+also clear pending picks.
+An invalid or foreign handle returns an error. In Rust use `radio_audio::take_tune`.

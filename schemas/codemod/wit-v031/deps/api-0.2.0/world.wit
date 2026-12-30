@@ -392,6 +392,22 @@ interface events-v02 {
         dir: option<vec3>,
     }
 
+    /// One resolved blast in world game units, even when it hits nobody.
+    /// In co-op only host-simulated detonations count. Guest effects never count.
+    record explosion-info {
+        point: vec3,
+        radius: f32,
+        /// The explosion's own damage, before distance, armour or perks.
+        damage: f32,
+        force: f32,
+        /// The weapon behind it, or 0.
+        weapon: form-id,
+        /// The explosion record.
+        explosion: form-id,
+        /// Who set it off, or 0.
+        shooter: ref-id,
+    }
+
     record projectile-hit-info {
         shooter: ref-id,
         weapon: form-id,
@@ -553,6 +569,8 @@ interface events-v02 {
         vehicle-joint-broken(vehicle-joint-broken-info),
     }
 
+    // Additive hooks keep the existing enum and variant ABI for compiled guests.
+    subscribe-explosion: func(enabled: bool) -> result<_, error>;
     subscribe: func(kind: event-kind-v02) -> result<_, error>;
     unsubscribe: func(kind: event-kind-v02) -> result<_, error>;
 }
@@ -676,6 +694,13 @@ interface combat-pipeline {
         hit-pos: option<vec3>,
     }
 
+    /// Only available inside on-pre-damage. Keep the original callback ABI.
+    record damage-origins {
+        blast-center: option<vec3>,
+        source-pos: option<vec3>,
+        victim-pos: option<vec3>,
+    }
+
     record damage-decision {
         scale: f32,
         flat-delta: f32,
@@ -704,6 +729,7 @@ interface combat-pipeline {
         lifetime-secs: f32,
     }
 
+    get-damage-origins: func() -> option<damage-origins>;
     subscribe-pre-damage: func() -> result<_, error>;
     unsubscribe-pre-damage: func() -> result<_, error>;
     spawn-projectile: func(spec: projectile-spec) -> result<owned-handle, error>;
@@ -1261,10 +1287,11 @@ world code-mod-v02 {
     import vehicles;
     use nvforever:api/types@0.1.0.{value};
     use nvforever:api/script@0.1.0.{call-ctx};
-    use events-v02.{event-v02};
+    use events-v02.{event-v02, explosion-info};
     use combat-pipeline.{pre-damage-event, damage-decision};
     use dialogue-audio.{dialogue-choice-event, dialogue-response};
     export call-function: func(id: u32, args: list<value>, ctx: call-ctx) -> result<value, string>;
+    export on-explosion: func(blast: explosion-info);
     export on-event-v02: func(e: event-v02);
     export on-pre-damage: func(e: pre-damage-event) -> damage-decision;
     export on-dialogue-choice: func(e: dialogue-choice-event) -> dialogue-response;

@@ -1240,6 +1240,13 @@ impl radio_audio::Host for Data {
         Ok(true)
     }
 
+    fn take_tune(&mut self, handle: u64) -> Result<bool, types::Error> {
+        self.v04_api("radio-audio")?;
+        self.permit_mutation("audio.radio")?;
+        let token = self.check_phase4b_handle(handle, HandleKind::RadioStation)?;
+        Ok(self.scope.state().take_tune(&self.scope.owner, token))
+    }
+
     fn queue_radio_dj_line(
         &mut self,
         station: u64,

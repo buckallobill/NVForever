@@ -60,7 +60,7 @@ pub use input_camera::{AxisKind, CameraLayerPatch};
 pub use spatial_query::RayHit;
 pub use events_v02::{
     CraftInfo, CraftOutput, CrosshairTargetInfo, CustomActivateInfo, EffectEndInfo,
-    EffectEndReason, EffectTickInfo, EventKindV02, EventV02, FootstepInfo, HackInfo,
+    EffectEndReason, EffectTickInfo, EventKindV02, EventV02, ExplosionInfo, FootstepInfo, HackInfo,
     InputActionInfo, JumpInfo, LockpickInfo, MovementTickInfo, ProjectileHitInfo,
     RadialSelectInfo, ReloadInfo, TerminalChoiceInfo, VehicleAiArrivedInfo, VehicleImpactInfo,
     VehicleJointBrokenInfo, WeaponFireInfo, WeatherTickInfo,
@@ -70,7 +70,7 @@ pub use hud_overlay::{
     ScreenPoint, TextAlign,
 };
 pub use combat_pipeline::{
-    DamageDecision, DamageKind, PreDamageEvent, ProjectileSpec, ProjectileVisual,
+    DamageDecision, DamageKind, DamageOrigins, PreDamageEvent, ProjectileSpec, ProjectileVisual,
 };
 pub use content::{
     AmmoDef, ArmorDef, ConsumableDef, FactionDef, FactionDisposition, FactionRelation,
@@ -460,6 +460,7 @@ pub trait CodeModV02 {
     fn on_event(_event: Event) {}
 
     fn on_event_v02(_event: EventV02) {}
+    fn on_explosion(_blast: crate::v02::ExplosionInfo) {}
 
     fn on_pre_damage(_event: PreDamageEvent) -> DamageDecision {
         DamageDecision {
@@ -510,6 +511,9 @@ macro_rules! export_codemod_v02 {
             }
             fn on_event(event: $crate::Event) {
                 <$guest as $crate::v02::CodeModV02>::on_event(event);
+            }
+            fn on_explosion(blast: $crate::v02::ExplosionInfo) {
+                <$guest as $crate::v02::CodeModV02>::on_explosion(blast);
             }
             fn on_event_v02(event: $crate::v02::EventV02) {
                 <$guest as $crate::v02::CodeModV02>::on_event_v02(event);
