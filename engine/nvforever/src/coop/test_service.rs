@@ -9,6 +9,8 @@
 //!   window joins it from this process (with the host's password, if any) through the
 //!   service, its checks and its encrypted session, as a second game would, with a key of
 //!   its own.
+//! - `NVF_COOP_TEST_GUEST_WHISPER=<text>`: whisper once to the host after receiving
+//!   its negotiated roster. The test log records only endpoints, kind and part length.
 //! - `NVF_COOP_TEST_GUEST_CHARACTER=<hex>`: the test guest shares quest progress as that
 //!   character (a join choice, `nvf_coop::progress::Progress::JointChoice`) and stands in the
 //!   host's place, `NVF_COOP_TEST_GUEST_OFFSET=<x>,<y>` units from the host's feet (default
@@ -196,6 +198,29 @@ impl GuestEmote {
     }
 }
 
+fn whisper_to_host(guest: &mut Session, roster: &[u8], text: &str) -> bool {
+    use nvf_coop::action::{Action, ANYONE};
+    use nvf_play::coop_chat::{Chat, Kind, LIMIT_DEFAULT};
+    use nvf_play::coop_tables::{game, Tables};
+    if !guest.supports_peer(0, nvf_coop::net::WHISPER_FEATURE) || !guest.supports_peer(0, nvf_coop::net::CHAT_FEATURE) {
+        return false;
+    }
+    let mut t = Tables::default();
+    (t.me, t.chat) = (guest.id(), true);
+    if super::social::take_roster(&mut t, roster).is_none() {
+        return false;
+    }
+    t.names.insert(0, t.whisper_keys[&0].1.clone());
+    for (table, part) in Chat::default().say(text, Kind::Whisper, Some(0), LIMIT_DEFAULT) {
+        let Some(blob) = super::social::address_request(&t, &part) else { return false };
+        let Some(item) = (Action { game: game::CHAT, from: ANYONE, table, blob }).encode() else { return false };
+        if !guest.send_reliable(None, item) {
+            return false;
+        }
+    }
+    true
+}
+
 /// `NVF_COOP_TEST_GUEST`: the host's lobby has `code`; a guest joins it on a thread.
 pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
     let Some(name) = std::env::var(GUEST_ENV).ok().filter(|n| !n.trim().is_empty()) else { return };
@@ -256,6 +281,7 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
             let mut last_walk = Instant::now();
             let mut sent: Option<(bool, bool)> = None;
             let mut host_at: Option<nvf_coop::net::PlayerState> = None;
+            let mut whisper = std::env::var("NVF_COOP_TEST_GUEST_WHISPER").ok();
             let mut chosen = false;
             let initial_state = std::env::var(AT_ENV).ok().and_then(|v| guest_state(&v));
             // Seed the position once. Reapplying it every tick would clear the menu
@@ -270,6 +296,17 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
                     match e {
                         nvf_coop::net::Event::State { id: 0, state, .. } => host_at = Some(state),
                         nvf_coop::net::Event::Reliable { id: 0, item } => {
+                            if let Some(a) = nvf_coop::action::Action::decode(&item).filter(|a| {
+                                a.game == nvf_play::coop_tables::game::CHAT && a.from == 0 && Some(a.table) == guest.id().map(u32::from)
+                            }) {
+                                if let Some(p) = nvf_play::coop_chat::Part::decode(&a.blob) {
+                                    info!("co-op test guest: {name} got {:?} from slot {} for slot {} ({} bytes)", p.kind, p.sender, p.other, p.text.len());
+                                } else if let Some(text) = whisper.as_deref() {
+                                    if whisper_to_host(&mut guest, &a.blob, text) {
+                                        whisper = None;
+                                    }
+                                }
+                            }
                             if let Some(nvf_coop::progress::Item::Progress(nvf_coop::progress::Progress::For { what, .. })) =
                                 nvf_coop::progress::from_host(0, &item)
                             {

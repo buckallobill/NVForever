@@ -27,11 +27,18 @@ use crate::guard::{Ctx, Kind, Rate, Reason, Rule, Subject, Verdict};
 /// The reliable item kind of an action [design: the first of the social layer's range,
 /// 0x40-0x5F; 0x41-0x57 are kept for its later parts, 0x58-0x5F for the conversation's].
 pub const ACTION: u8 = 0x40;
+/// Reliable chat actions require agreement on feature 8124.
+pub const CHAT: u8 = 70;
 /// Reliable radio actions require agreement on feature 5462.
 pub const AUDIO: u8 = 13;
 
 pub(crate) fn is_audio(item: &[u8]) -> bool {
     item.starts_with(&[ACTION, AUDIO])
+}
+
+/// Optional chat envelopes use tags 253 through 255, outside the original kinds.
+pub(crate) fn extended_chat(item: &[u8]) -> bool {
+    item.starts_with(&[ACTION, CHAT]) && item.get(HEAD).is_some_and(|&tag| tag >= 253)
 }
 
 /// The most an action's blob takes [design: one stock page of a trade, with room].
