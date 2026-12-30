@@ -2956,6 +2956,7 @@ impl MenuModel {
                         None => world.transfer_at(c, PLAYER, r.item, r.count, r.pick())?,
                     };
                     if n > 0 {
+                        world.guest_menu_take(c, r.item, n);
                         moved.push((r.item, n));
                     }
                 }
@@ -3054,6 +3055,7 @@ impl MenuModel {
                 };
                 out.changed = n > 0;
                 if self.focus == Side::Container && n > 0 {
+                    world.guest_menu_take(c, r.item, n);
                     out.taken.push((r.item, n));
                 }
                 if self.focus == Side::Player && n > 0 && self.steal.is_some() {

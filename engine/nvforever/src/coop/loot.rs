@@ -123,6 +123,8 @@ pub(super) fn tick(
     mut active: Option<ResMut<ActiveMenu>>,
     lobby: Option<Res<LobbySettings>>,
     mut picked: MessageReader<nvf_play::RefChanged>,
+    mut taken: MessageReader<nvf_play::crime::ItemsTaken>,
+    mut history: Option<ResMut<nvf_play::save::GuestLoot>>,
     time: Res<Time>,
 ) {
     let coop = &mut *coop;
@@ -130,6 +132,14 @@ pub(super) fn tick(
     // The replication reads this for the world's items (`Repl::shared_items`).
     coop.repl.shared_items = on && coop.link.is_some();
     let picks: Vec<u32> = picked.read().filter(|c| c.taker == Some(FormId::PLAYER_REF.0) && !c.restored && !c.bought).map(|c| c.form_id).collect();
+    // Save only receipts already visible to this reader when the host turns
+    // sharing on. Keep this boundary by reference, as for submitted pickups.
+    if !on && (!picks.is_empty() || !taken.is_empty()) && coop.host_lobby.as_ref().is_some_and(|rows| rows.iter().any(|(k, v)| k == KEY && v == "1")) {
+        if let Some(loot) = history.as_deref_mut() {
+            loot.closing_pickups(picks.iter().copied().chain(taken.read().map(|t| t.container.0)));
+        }
+    }
+    taken.clear();
     let Some(link) = coop.link.as_ref() else {
         if !coop.repl.loot_in.is_empty() {
             coop.repl.loot_in.clear();
@@ -144,9 +154,9 @@ pub(super) fn tick(
         let dead = |x: FormId| script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_dead(x) || rt.game.starts_dead(x));
         host_tick(link, &mut coop.repl.loot, &mut coop.checks, &guests, &mut sim, active.as_deref_mut(), &dead, on, inbox, time.elapsed_secs());
     } else {
-        guest_tick(link, &mut coop.repl.loot, &mut sim, active.as_deref_mut(), on, inbox);
+        guest_tick(link, &mut coop.repl.loot, &mut sim, active.as_deref_mut(), on, inbox, history.as_deref_mut());
         if on {
-            ask_for_pickups(link, &mut coop.repl, &mut sim, &picks, time.elapsed_secs());
+            ask_for_pickups(link, &mut coop.repl, &mut sim, &picks, time.elapsed_secs(), history);
         }
     }
 }
@@ -180,8 +190,11 @@ fn take_world_picks(r: &mut replication::Repl, sim: &mut nvf_play::sim::SimState
     ask
 }
 
-fn ask_for_pickups(link: &Link, r: &mut replication::Repl, sim: &mut nvf_play::sim::SimState, picks: &[u32], now: f32) {
+fn ask_for_pickups(link: &Link, r: &mut replication::Repl, sim: &mut nvf_play::sim::SimState, picks: &[u32], now: f32, mut history: Option<ResMut<nvf_play::save::GuestLoot>>) {
     for k in take_world_picks(r, sim, picks, now) {
+        if let Some(loot) = history.as_deref_mut() {
+            loot.submitted_pickup(k);
+        }
         // A full stream refuses it; the stream starts again and resends the whole state.
         let _ = link.send_reliable(None, nvf_coop::repl::pack_loose(&nvf_coop::repl::Loose::Took { reference: k }));
     }
@@ -332,7 +345,7 @@ fn apply_fixes(st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Op
 }
 
 /// A guest: the host's switch and words, what its player did at the containers it has open.
-fn guest_tick(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Option<&mut ActiveMenu>, on: bool, inbox: Vec<(u8, Loot)>) {
+fn guest_tick(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Option<&mut ActiveMenu>, on: bool, inbox: Vec<(u8, Loot)>, mut history: Option<&mut nvf_play::save::GuestLoot>) {
     let words: Vec<Loot> = inbox.into_iter().map(|(_, l)| l).collect();
     if !on {
         st.guest.clear();
@@ -356,6 +369,12 @@ fn guest_tick(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, mu
         _ => None,
     });
     for l in guest_reads(st, sim, current) {
+        // Lobby sync can turn sharing off before the private history reads ItemsTaken.
+        if let (Loot::Request { reference, moves }, Some(loot)) = (&l, history.as_deref_mut()) {
+            if moves.iter().any(|&(_, n)| n < 0) {
+                loot.submitted_pickup(*reference);
+            }
+        }
         send(link, None, &l);
     }
 }
