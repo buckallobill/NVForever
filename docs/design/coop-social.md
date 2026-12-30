@@ -235,10 +235,10 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
 
 - [design] A guest's game decides its player's hits and sends each to the host, which applies
   it to the one world's actor. A hit carries what it was beyond its damage (required
-  feature 7765 revision 1): a flag byte (a sneak attack; with
-  required feature 5574, a gas cloud and whether it is set alight), the ammunition of a shot, the
-  explosion a blast's hit is, the weapon poison the hit gave, and where it struck with the way
-  it was going. Nothing is carried that the host can read from its own records.
+  feature 7765 revision 1). The flag byte marks a sneak attack and, with required feature
+  5574, a gas cloud and whether it is set alight. The hit also names the ammunition of a
+  shot or its blast on an actor, the explosion, the weapon poison the hit gave, and where
+  it struck with the way it was going. The host reads the rest from its own records.
 - What the host does with it, as its own hit would: the weapon's object effect (or, for a blow
   with no weapon, the attacker's unarmed attack effect), the weapon's critical effect on a
   critical hit, a blast's object effect, the ammunition's fatigue damage (a bean bag takes
@@ -251,15 +251,24 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
   the target as it is there and its own roll (`blast_knockdown`, `blast_limb_hits`). A
   guest's blast has them only with a weapon that can set that explosion off. A blast's hit
   fills the message's place with the blast's centre and its way with the push on that target,
-  for the way the body is thrown. The message's layout is the same, and a game from before
-  this drops both for a blast; without them the body is thrown level away from the shooter.
+  for the way the body is thrown. The layout is unchanged. A game that lacks the push
+  direction throws a living target away from the shooter.
+- [design] For blast effects on an actor, the host checks that the named round produces
+  the explosion. Without a round any possible load counts. A kill or corpse gets
+  [one shove](../spec-notes/coop-blast-shove.md) from an accepted centre within the
+  host's explosion radius, with the force falling to zero at the edge.
 - As before, the scripts' hit blocks read no place for a blast.
 - The host's checks (guard rules): the ammunition must be one the weapon loads; the blast
   form must be an explosion and the poison form an item a player can carry; a point must lie within
   `BLAST_REACH` (30000 units) of the guest's feet, and is only used within `HIT_POINT_REACH`
   (768 units, [design]: a large creature's reach and about a second of a fast one's run) of the
-  target, as the guest's copy of a moving actor is a little behind. A hit that fails a check
-  is dropped; a point that is too far off is dropped and the hit still lands.
+  target, as the guest's copy of a moving actor is a little behind. The host first checks
+  a blast's damage and centre against its explosion record, allowing for perks and target
+  size. A missing centre or a failed check drops the blast hit. If only the tighter
+  `HIT_POINT_REACH` limit fails, the damage still lands without a body shove.
+  For an actor blast, both distance checks and the point limit use the host's
+  ragdoll part nearest the centre when available. An unresolved weapon still
+  uses unarmed bounds for direct hits and the explosion's bounds for blasts [design].
 - An effect is only given by a weapon that can give it: a blast's effect only for a weapon
   that can set that explosion off (`blast_effect`), a poison only on a weapon that takes one
   (melee and unarmed, not a gun).

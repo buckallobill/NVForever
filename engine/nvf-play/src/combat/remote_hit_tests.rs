@@ -114,6 +114,25 @@ fn a_hit_with_a_weapon_without_an_object_effect_applies_none() {
 }
 
 #[test]
+fn only_the_blast_loses_its_round_when_the_weapon_is_unknown() {
+    let mut a = app();
+    let (forms, _, _, explosion, _) = weapon_forms();
+    a.world_mut().resource_mut::<Combat>().forms = forms;
+    a.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.coop_actors.insert(TARGET, String::new());
+    let ammo = Some(FormId(0x200));
+    for blast in [Some(explosion), None] {
+        let more = HitMore { ammo, blast, ..Default::default() };
+        let hit = RelayedHit { target: TARGET, weapon: Some(FormId(0xb99)), more, ..player_relay(10.0, -1) };
+        a.world_mut().write_message(RemoteHit { from_guest: true, by: SHOOTER, hit });
+        a.update();
+        let (_, sent) = a.world_mut().resource_mut::<CombatStats>().coop_hits.pop().unwrap();
+        assert_eq!(sent.dealt, hit.dealt);
+        assert_eq!(sent.more.blast, None);
+        assert_eq!(sent.more.ammo, ammo.filter(|_| blast.is_none()));
+    }
+}
+
+#[test]
 fn a_poison_the_hitter_used_goes_on_a_melee_hit_only() {
     let more = HitMore { poison: Some(POISON), ..HitMore::default() };
     let mut melee = app();
@@ -605,9 +624,36 @@ fn a_blast_goes_on_to_another_guest_only_with_a_weapon_that_has_it() {
     };
     let gun = forwarded(GUN);
     assert_eq!((gun.more.blast, gun.more.hit_pos, gun.more.hit_dir), (None, None, None), "refused here, so not passed on as this host's word");
-    assert_eq!((gun.dealt, gun.weapon), (10.0, Some(GUN)), "its damage goes on");
+    assert_eq!((gun.dealt, gun.weapon), (10.0, None), "its damage goes on without the weapon");
     let grenade = forwarded(GRENADE);
-    assert_eq!((grenade.more.blast, grenade.more.hit_dir), (Some(BLAST), Some([1.0, 0.0, 0.0])));
+    assert_eq!((grenade.weapon, grenade.more.blast, grenade.more.hit_dir), (Some(GRENADE), Some(BLAST), Some([1.0, 0.0, 0.0])));
+}
+
+#[test]
+fn a_refused_launcher_blast_does_not_burn_the_receiving_player() {
+    with_god_mode_off("a_refused_launcher_blast_does_not_burn_the_receiving_player", |guest| {
+        let mut host = app();
+        host.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.coop_actors.insert(TARGET, String::new());
+        let install = |a: &mut App| {
+            let (mut forms, launcher, _, blast, _) = weapon_forms();
+            forms.weapons.get_mut(&launcher).unwrap().enchantment = Some(BURNING);
+            a.world_mut().resource_mut::<Combat>().forms = forms;
+            (launcher, blast)
+        };
+        let (launcher, blast) = install(&mut host);
+        install(guest);
+        let more = HitMore { ammo: Some(FormId(0x201)), blast: Some(blast), ..Default::default() };
+        let hit = RelayedHit { target: TARGET, weapon: Some(launcher), more, ..player_relay(10.0, -1) };
+        host.world_mut().write_message(RemoteHit { from_guest: true, by: SHOOTER, hit });
+        host.update();
+        let (_, sent) = host.world_mut().resource_mut::<CombatStats>().coop_hits.pop().unwrap();
+        assert_eq!((sent.more.blast, sent.more.ammo), (None, None));
+        land_player_relay(guest, RelayedHit { target: FormId::PLAYER_REF, ..sent });
+        assert_eq!(guest.world().resource::<CombatStats>().player_damage, 10.0);
+        assert_eq!(applied(guest), 0);
+        land_player_relay(guest, RelayedHit { weapon: Some(launcher), ..player_relay(10.0, -1) });
+        assert_eq!(applied(guest), 1, "a real direct hit still burns");
+    });
 }
 
 #[test]
@@ -619,4 +665,86 @@ fn a_refused_blast_still_lands_on_this_worlds_actor_with_its_damage_alone() {
     assert_eq!(applied(&a), 0, "not the weapon's own object effect");
     assert!(thrown(&mut a).is_none());
     assert!(a.world_mut().resource_mut::<Messages<ActorPush>>().drain().next().is_none());
+}
+
+#[test]
+fn guest_blasts_never_carry_a_direct_limb_hit() {
+    let mut a = blast_app(&[]);
+    let limb = Some(LimbHit { condition: fnv_game::combat::HEAD, health_percent: 100.0, damage: 5.0, points: true });
+    let head = |a: &mut App| query(a, "ref t\nlet t := StringToRef \"00000B46\"\nSetFunctionValue (t.GetAV PerceptionCondition)");
+    let before = head(&mut a);
+    for weapon in [GRENADE, GUN] {
+        let more = HitMore { blast: Some(BLAST), sneak_attack: true, ..Default::default() };
+        let hit = RelayedHit { target: TARGET, weapon: Some(weapon), critical: true, limb, more, ..player_relay(10.0, 1) };
+        a.world_mut().write_message(RemoteHit { from_guest: true, by: SHOOTER, hit });
+        a.update();
+        assert_eq!(head(&mut a), before);
+        let mut host = blast_app(&[]);
+        host.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.coop_actors.insert(TARGET, String::new());
+        host.world_mut().write_message(RemoteHit { from_guest: true, by: SHOOTER, hit });
+        host.update();
+        let (_, sent) = host.world_mut().resource_mut::<CombatStats>().coop_hits.pop().unwrap();
+        assert_eq!((sent.location, sent.critical, sent.more.sneak_attack), (-1, false, false));
+        assert!(sent.limb.is_none());
+        assert_eq!(sent.more.blast, (weapon == GRENADE).then_some(BLAST));
+    }
+    let hit = RelayedHit { target: TARGET, limb, ..player_relay(10.0, 1) };
+    a.world_mut().write_message(RemoteHit { from_guest: true, by: SHOOTER, hit });
+    a.update();
+    assert_ne!(head(&mut a), before, "a direct hit still damages the head");
+}
+
+#[test]
+fn a_blast_pushes_a_kill_and_a_corpse_once_each_by_the_hosts_force() {
+    let mut a = blast_app(&["Knock Down - Always"]);
+    {
+        let mut combat = a.world_mut().resource_mut::<Combat>();
+        let x = combat.forms.explosions.get_mut(&BLAST).unwrap();
+        x.radius = 160.0;
+        x.force = 100.0;
+    }
+    let more = HitMore { blast: Some(BLAST), hit_pos: Some([0.0; 3]), hit_dir: Some([-1.0, 0.0, 0.0]), ..Default::default() };
+    let hit = RelayedHit { target: TARGET, weapon: Some(GRENADE), more, ..player_relay(5000.0, -1) };
+    for _ in 0..2 {
+        a.world_mut().write_message(RemoteHit { from_guest: true, by: SHOOTER, hit });
+        a.update();
+        let pushes: Vec<_> = a.world_mut().resource_mut::<Messages<ActorPush>>().drain().collect();
+        assert_eq!(pushes.len(), 1);
+        assert_eq!((pushes[0].form_id, pushes[0].dv), (TARGET.0, [0.0, 50.0, 0.0]));
+        assert!(a.world_mut().resource_mut::<CombatStats>().local_blast_shoves.remove(&TARGET.0));
+    }
+    assert_eq!(a.world().resource::<CombatStats>().knockdowns, 0);
+    let boundary = HitMore { hit_pos: Some([0.0, -80.0, 0.0]), ..more };
+    for more in [boundary, HitMore { hit_pos: None, ..more }, HitMore { ammo: Some(FormId(0xb99)), ..more }] {
+        a.world_mut().write_message(RemoteHit { from_guest: true, by: SHOOTER, hit: RelayedHit { more, ..hit } });
+        a.update();
+        assert!(a.world_mut().resource_mut::<Messages<ActorPush>>().drain().next().is_none());
+    }
+    assert!(a.world().resource::<CombatStats>().local_blast_shoves.is_empty());
+}
+
+#[test]
+fn a_guest_launchers_named_round_must_produce_the_blast() {
+    let (mut f, launcher, _, expl, _) = weapon_forms();
+    let x = f.explosions.get_mut(&expl).unwrap();
+    x.radius = 160.0;
+    x.force = 100.0;
+    x.enchantment = Some(BURNING);
+    let mut a = app();
+    a.world_mut().resource_mut::<Combat>().forms = f;
+    let more = HitMore { blast: Some(expl), hit_pos: Some([0.0; 3]), hit_dir: Some([0.0, 1.0, 0.0]), ..Default::default() };
+    let hit = RelayedHit { target: TARGET, weapon: Some(launcher), more, ..player_relay(5000.0, -1) };
+    let send = |a: &mut App, ammo| {
+        let hit = RelayedHit { more: HitMore { ammo, ..more }, ..hit };
+        a.world_mut().write_message(RemoteHit { from_guest: true, by: SHOOTER, hit });
+        a.update();
+        a.world_mut().resource_mut::<Messages<ActorPush>>().drain().count()
+    };
+    assert_eq!(send(&mut a, Some(FormId(0x201))), 0, "the plain round");
+    assert_eq!(applied(&a), 0);
+    let game = &a.world().resource::<ScriptState>().rt.as_ref().unwrap().game;
+    assert!(!game.extra[&TARGET].last_hit.unwrap().explosion);
+    assert_eq!(send(&mut a, Some(FormId(0x999))), 0, "no fallback for an unknown round");
+    assert_eq!(send(&mut a, Some(FormId(0x200))), 1, "the explosive round");
+    assert_eq!(send(&mut a, None), 1, "a sender without the round");
 }

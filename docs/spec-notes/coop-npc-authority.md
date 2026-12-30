@@ -39,3 +39,11 @@ even while the enemy still has it in its combat targets.
 [Party membership](../../crates/fnv-game/src/companion_wheel.rs),
 [world presence](../../crates/fnv-game/src/game.rs),
 [loading case](../../crates/fnv-game/tests/coop_companion_downed_leader.rs).
+
+## A guest's blast and the host's death report
+
+[design] A [blast](coop-blast-shove.md) can push a ragdoll directly on the
+firing guest. Count bodies given a nonzero impulse in the same two-second
+window as local shots. The host's death report can then push a newly fallen
+body without repeating a recent local shove. The window is per body, so two
+different hits close together can share it.
