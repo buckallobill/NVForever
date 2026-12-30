@@ -3191,6 +3191,37 @@ pub(super) fn note_bad(coop: &mut Coop) {
     }
 }
 
+fn refresh_slots(host: bool, tables: &mut nvf_play::coop_tables::Tables, inbox: &mut Vec<(u8, Vec<u8>)>) {
+    use nvf_coop::action::{Action, ACTION};
+    use nvf_minigames::coop_tables::slots::Tell;
+    use nvf_play::coop_tables::game::SLOTS;
+    tables.slot_refresh = true;
+    if host {
+        return;
+    }
+    // Discard old watcher snapshots before the new stream's items are appended.
+    // Preserve delivered rolls for the open menu, even across a stream change.
+    let me = tables.me;
+    let own = |blob: &[u8]| matches!(Tell::decode(blob), Some(Tell::State(v)) if me.is_some() && v.player == me);
+    tables.actions_in.retain(|a| a.2 != SLOTS || own(&a.3));
+    inbox.retain(|(_, item)| !item.starts_with(&[ACTION, SLOTS]) || Action::decode(item).is_some_and(|a| own(&a.blob)));
+}
+
+fn forget_slots(id: u8, tables: Option<&mut nvf_play::coop_tables::Tables>, inbox: &mut Vec<(u8, Vec<u8>)>) {
+    use nvf_minigames::coop_tables::slots::{Tell, View};
+    use nvf_play::coop_tables::game::SLOTS;
+    inbox.retain(|(from, item)| *from != id || !item.starts_with(&[nvf_coop::action::ACTION, SLOTS]));
+    if let Some(t) = tables {
+        t.slot_resets.insert(id);
+        t.actions_in.retain(|a| a.0 != id || a.2 != SLOTS);
+        // The table names the machine. The old player is in the queued view or refusal.
+        t.actions_out.retain(|(_, game, blob)| {
+            *game != SLOTS || !matches!(Tell::decode(blob),
+                Some(Tell::State(View { player: Some(p), .. }) | Tell::Refused { player: p, .. }) if p == id)
+        });
+    }
+}
+
 fn forget_station(id: u8, host: bool, audio: &mut nvf_play::coop_audio::SharedAudio, tables: &mut nvf_play::coop_tables::Tables, inbox: &mut Vec<(u8, Vec<u8>)>) {
     use nvf_coop::action::{Action, AUDIO};
     audio.set_pipboy(id, None);
@@ -3272,6 +3303,9 @@ fn take_events(
     let mut notes = Vec::new();
     let mut refusal: Option<nvf_coop::join_error::JoinError> = None;
     for e in link.events() {
+        if let Some(id) = guest_started_over(&e, is_host) {
+            forget_slots(id, tables.as_deref_mut(), &mut coop.actions_in);
+        }
         if let Event::Left(id) | Event::Restarted { id } = &e {
             use nvf_play::coop_tables::game::LISTEN;
             // A new player in the slot has lent no skill and cast no vote.
@@ -3898,6 +3932,9 @@ fn take_events(
             // progress views again from the start.
             e @ (Event::Reliable { .. } | Event::RelReset { .. } | Event::Actors { .. }) => {
                 if let Event::RelReset { id } = &e {
+                    if let Some(t) = tables.as_deref_mut() {
+                        refresh_slots(is_host, t, &mut coop.actions_in);
+                    }
                     coop.progress.views.again();
                     coop.codemod.rel_resets.push(*id);
                     // A guest's game started again in its slot: its place waits (places.rs).
@@ -8668,6 +8705,83 @@ mod tests {
         assert!(g.knockout(FormId(EDE)).is_none() && !g.extra.get(&FormId(EDE)).is_some_and(|e| e.out_cold()));
         // And nothing more happens while the host's stays up.
         assert!(follow_knockdowns(&mut g, &npcs, &HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn a_fresh_stream_discards_old_watcher_views_but_keeps_my_roll() {
+        use nvf_coop::action::Action;
+        use nvf_minigames::coop_tables::slots::{Tell, View};
+        use nvf_play::coop_tables::{game::SLOTS, Tables};
+        let mut tables = Tables::default();
+        (tables.on, tables.me) = (true, Some(1));
+        let mut inbox = Vec::new();
+        for id in [1, 2] {
+            let blob = Tell::State(View { player: Some(id), casino: 7, spins: 1, bet: 5, stops: [1; 3] }).encode().unwrap();
+            let table = u32::from(id);
+            inbox.push((0, Action { game: SLOTS, from: 0, table, blob: blob.clone() }.encode().unwrap()));
+            tables.actions_in.push((0, table, SLOTS, blob));
+        }
+        refresh_slots(false, &mut tables, &mut inbox);
+        assert!(tables.slot_refresh);
+        assert_eq!((inbox.len(), tables.actions_in.len()), (1, 1));
+        assert_eq!(Action::decode(&inbox[0].1).unwrap().table, 1);
+        assert_eq!(tables.actions_in[0].1, 1);
+    }
+
+    #[test]
+    fn a_reused_slot_hears_the_idle_machine_once_and_inherits_no_seat() {
+        use nvf_coop::action::{Action, ANYONE};
+        use nvf_minigames::coop_tables::slots::{pump, Intent, SlotsNet, Tell, Why};
+        use nvf_play::coop_tables::{game, Tables};
+        let mut tables = Tables { on: true, host: true, me: Some(0), ..Default::default() };
+        for id in [0, 1, 2] {
+            tables.names.insert(id, String::new());
+        }
+        let mut net = SlotsNet::default();
+        let arrive = Intent::Arrive { casino: 7, min: 1, max: 20 };
+        let spin = Intent::Spin { bet: 5, chips: 10 };
+        net.host.handle(0.0, 1, 42, &arrive, &|_| Some(14), None);
+        net.host.handle(1.0, 1, 42, &spin, &|_| Some(14), Some([2, 4, 6]));
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>().insert_resource(tables).insert_resource(net).add_systems(Update, pump);
+        app.update();
+        let sent = |app: &mut App| std::mem::take(&mut app.world_mut().resource_mut::<Tables>().actions_out);
+        let first = sent(&mut app);
+        assert_eq!(first.len(), 1);
+        {
+            let mut tables = app.world_mut().resource_mut::<Tables>();
+            refresh_slots(true, &mut tables, &mut Vec::new());
+        }
+        app.update();
+        assert_eq!(sent(&mut app), first, "a new stream needs the same seat and stops");
+        app.update();
+        assert!(sent(&mut app).is_empty());
+        // First replace the watcher, then the seated guest. No tick sees either ID absent.
+        for id in [2, 1] {
+            let mut tables = app.world_mut().resource_mut::<Tables>();
+            let old = Action { game: game::SLOTS, from: ANYONE, table: 42, blob: arrive.encode() };
+            let mut inbox = vec![(id, old.encode().unwrap())];
+            tables.actions_in.push((id, 42, game::SLOTS, old.blob));
+            tables.send(42, game::SLOTS, Tell::Refused { player: id, why: Why::Busy }.encode().unwrap());
+            for event in [Event::Left(id), Event::Joined { id, name: String::new() }] {
+                forget_slots(guest_started_over(&event, true).unwrap(), Some(&mut tables), &mut inbox);
+            }
+            assert!(inbox.is_empty() && tables.actions_in.is_empty() && tables.actions_out.is_empty());
+            if id == 1 {
+                // A new arrival must be able to take the freed seat in this same tick.
+                tables.actions_in.push((2, 42, game::SLOTS, arrive.encode()));
+            }
+            app.update();
+            let replay = sent(&mut app);
+            if id == 2 {
+                assert_eq!(replay, first);
+            } else {
+                let view = app.world().resource::<SlotsNet>().host.view(42).unwrap();
+                assert_eq!((view.player, view.spins, view.bet), (Some(2), 0, 0));
+            }
+            app.update();
+            assert!(sent(&mut app).is_empty());
+        }
     }
 
     #[test]
