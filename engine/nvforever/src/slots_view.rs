@@ -114,6 +114,8 @@ impl Plugin for SlotsViewPlugin {
 
 /// A machine's drums as drawn.
 struct Drawn {
+    /// The casino supplies the pictures and the spacing of the reel faces.
+    casino: FormId,
     /// Despawned when the machine is no longer in use.
     holder: Entity,
     drums: [Entity; REELS],
@@ -515,8 +517,11 @@ fn drums(
     mut reels3d: ResMut<SlotsReels3d>,
 ) {
     let now = time.elapsed_secs();
-    // Take away the drums of machines no longer in use.
-    let gone: Vec<FormId> = views.drawn.keys().filter(|m| !machines.0.contains_key(m)).copied().collect();
+    // A script can reuse the cabinet with a different casino in the same frame.
+    let gone: Vec<FormId> = views.drawn.iter()
+        .filter(|(m, d)| machines.0.get(*m).is_none_or(|spin| spin.casino != d.casino))
+        .map(|(&m, _)| m)
+        .collect();
     for m in gone {
         if let Some(mut d) = views.drawn.remove(&m) {
             commands.entity(d.holder).despawn();
@@ -569,7 +574,7 @@ fn drums(
                     );
                     BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let holder = if fit.how.starts_with("the cabinet") { fit.parent } else { holder };
-                    views.drawn.insert(m, Drawn { holder, drums, hidden, arm: fit.arm, spin: spin.spin, pulled_at: None });
+                    views.drawn.insert(m, Drawn { casino: spin.casino, holder, drums, hidden, arm: fit.arm, spin: spin.spin, pulled_at: None });
                 }
                 None => {
                     info!("slots view: {:08X} has no reels to drive (the menu's flat reels show)", m.0);
