@@ -187,10 +187,8 @@ fn visual_epoch_timeout_preserves_gameplay_and_guest_memory() {
         let start = Instant::now();
         let error = {
             let _epoch = host.ticker.as_ref().unwrap().enter();
-            slot.as_mut()
-                .unwrap()
-                .call_visual(0.016, VISUAL_EPOCHS)
-                .unwrap_err()
+            // Calibrate two epochs as in §6.2: one initial epoch and one renewal.
+            slot.as_mut().unwrap().call_visual(0.016, 1).unwrap_err()
         };
         timings.push(start.elapsed());
         assert_eq!(error.downcast_ref::<Trap>(), Some(&Trap::Interrupt));
@@ -214,6 +212,44 @@ pub(super) fn visual_manifest(id: &str) -> Manifest {
             .replace("\"hello\"", &format!("\"{id}\"")),
     )
     .unwrap()
+}
+
+#[test]
+fn visual_tick_survives_one_expired_deadline_each_frame() {
+    let wasm = fixture(
+        "",
+        "(global $next (mut f32) (f32.const 1))",
+        "",
+        "",
+        "global.get $next local.get 0 f32.ne if unreachable end
+         global.get $next f32.const 1 f32.add global.set $next",
+    );
+    let mut host = host();
+    host.load(&visual_manifest("hello"), &wasm).unwrap();
+    // Force expiry at function entry without relying on a scheduler pause.
+    // Each call must run exactly once and keep the previous call's global.
+    host.set_visual_epochs(0);
+    for dt in [1.0, 2.0, 3.0] {
+        host.visual_frame_with_clock(dt, Duration::from_millis(2), || Duration::ZERO);
+        assert!(host.visual_active("hello"));
+    }
+    // The guest now expects 4. A repeated 3 must reach its own trap.
+    host.visual_frame_with_clock(3.0, Duration::from_millis(2), || Duration::ZERO);
+    assert!(!host.visual_active("hello"));
+    assert!(host.gameplay_active("hello"));
+}
+
+#[test]
+fn visual_deadline_renewal_does_not_mask_a_guest_trap() {
+    let mut host = host();
+    let wasm = fixture("", "", "", "", "unreachable");
+    host.load(&visual_manifest("hello"), &wasm).unwrap();
+    let mut slot = host.mods[0].visual.lock().unwrap();
+    let error = slot.as_mut().unwrap().call_visual(0.016, 0).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<Trap>(),
+        Some(&Trap::UnreachableCodeReached)
+    );
 }
 
 #[test]
