@@ -25,6 +25,7 @@ Code: `fnv_game::coop` (the host's story as a guest reads it, story gate, checkp
 | Base-game main story | Host world. Claimable like a side quest; a guest that wants it host only sits out its questlines (`coop-quest-sync.md` §2). |
 | Side quests, every DLC quest | Host world. With joint progression on, a guest that qualifies claims each stage the host sets (§3). |
 | World state | Host world. |
+| What picking an item up does to a quest (a note, a count, a stage) | Host world, whoever takes the item (§6.1). |
 | XP and level | Character: quest XP, script XP and a share of kill XP (§4.2). |
 | Perks, skills, S.P.E.C.I.A.L. | Character. Perks the host's story gives a guest are taken back when it leaves, unless they are a unique reward of a claimed stage (§4.1). |
 | Karma | Character: a kill moves the killer's karma. |
@@ -296,6 +297,83 @@ Single player is unchanged.
   - Otherwise the wait has no limit.
 - A soft-lock finding on a held host names the NPC whose talk waits for other players
   (`fnv_game::softlock`).
+
+### 6.1 Items whose pickup moves the story [design]
+
+Some items move a quest when a player gets them: the item's own script adds a note, adds one to a
+quest's count, or sets a stage or an objective. When a guest takes such an item, the host's quest
+moves too, once for each item of the host's world, whoever takes it (issue #6105).
+
+- **Why.** The script runs in the game of the player who got the item. For a guest that changed only
+  the guest's copy of the quest, and the host's story pages put it back. The Hidden Valley patrol
+  holotapes (0x0015D9D9, 0x0015D9D8, 0x0015D9DB) are such items: they lie on three dead bodies, not
+  loose in the world [observed: FalloutNV.esm, the CNTO entries of NPC_ 0x0015A7B8, 0x0015A7B5 and
+  0x0015A7B4 (`fnvtool esm decode`), and no placed reference of the three items (`fnvtool world
+  refs`)]. So the rule covers items on bodies and in containers as well as loose ones. What these and
+  the other items' scripts do is in `docs/spec-notes/story-item-pickups.md`.
+- **Which items.** Read from the script, never from a list: an `OnAdd` block that writes a quest's
+  variable or calls one of `coop_story_items::STORY_CALLS`. A script that uses the script extender's
+  own statements in that block is left alone, because its parts cannot be told apart.
+- **A script that does both.** The host runs only the world's part when a guest takes the item: the
+  story calls, writes to other scripts' variables and to globals, map markers, and calls on a named
+  thing other than the player (someone who appears because the item was found). What it does to the
+  player who took it (items, perks, messages, achievements) stays with the guest. When the host later
+  takes its own copy, only that second part runs. Its direct gifts and XP stay with the taker.
+  A stage the script sets runs in full. A call on a
+  named thing that has the player among its arguments (start combat with, move to or greet the player)
+  is the second part's too, except `KillActor`, where the player is only the killer.
+- **A script that guards itself.** Some scripts note in a variable of their own that they ran. The host
+  keeps that variable for the world's part, starting from its own player's, so two placed copies count
+  once whoever takes them, as they do for one player. The host's player still gets its own part. A script that also
+  removes its own item (the weapon schematics) starts afresh with the next copy, as for one player,
+  so each further copy improves the note whoever takes it.
+- **Once.** The host saves how many units at each source it counted for guests (`coop-save.md` §5).
+  Each guest starts at the first unit of its private stack. Two guests taking their first unit count
+  once. The next unit counts when either reaches it. A new game or a new occupant of a slot
+  starts at the first unit and keeps the saved count. A stream reset in the same game keeps
+  the guest's position but discards any unfinished request group. A private pickup marks
+  units only if a block ran. Taking a stack containing both counted and fresh units runs one
+  block for the fresh units.
+- **What a guest drops or puts into a shared container** is known to the story only for as many as
+  guests took and the host counted. When the host picks up more than that (an item the guest bought or
+  brought along), the script runs in full, as for any item new to the host.
+- **Shared loot on.** Quick Loot on a body or container uses the same host decisions as the full
+  menu, including ordinary items. The host counts only grants, using the stock left at each move.
+  It processes takes, puts and drops in receive order and clears deleted drops after the batch.
+  [design] Each direction keeps refused enqueues in order per peer, including menu closes
+  and answers. Once accepted, only the reliable stream retransmits a word. A reset discards
+  the old queue. The guest settles answers already received and reverses shared edits that
+  never entered the stream. A move accepted just before a reset can lose its answer. Its
+  outcome is unknown, so the guest leaves it alone and requests fresh stock on the next open.
+- **Shared loot off.** The guest reports successful transfers of story items from either list.
+  A weapon lying beside a body goes through the loose pickup path. The host keeps its copy.
+  The guest remembers up to 32 recent private container or body requests (`OWN_TAKES_MAX`) to
+  recognize refusals. It tracks loose references separately until answered or the stream resets.
+- **While scripts load.** The host admits up to 1,024 moves per guest (`WAITING_MAX`). Further
+  shared requests are refused, drops stay local and private reports can be lost. A new game or
+  a successful restore clears pending work from the old world.
+- **The host decides.** It checks that the item is there in its own world and that the guest is in
+  reach, as for any take. A guest names a reference and, for a container, an item. It never names a
+  script, a quest or a variable.
+- **On the wire** required feature 6105 revision 1 covers private reports, shared Quick Loot
+  and grouping shared grants. Loose items use `Loose::Took`. Containers and bodies use
+  `Loot::Request`. A move holds up to 65,535 units. A full 64-move private request of
+  one base continues in the next request. A shared take continues when its full single-base
+  request starts with takes of 1 and 65,534 units followed by 62 takes of 65,535.
+  Each shared move gets its own result. The story runs once for the granted stack.
+- **Not covered.** A condition in the script that asks about the player asks the host's player. An
+  item the host put back into the same container can count again. An item that never lay in the host's
+  world (bought, pickpocketed, given by a script) is not told to the host. If a container's reset takes
+  such items away, the host's next pickup of one can miss the story part. A script that waits inside
+  its `OnAdd` block (mods only) does not go on after the wait. A script that uses one function both as
+  a statement and inside an expression gets no answer in the part that leaves it out. If shared loot is
+  switched on while a guest's take is on its way, the guest keeps the item and a take from a container
+  is not counted. When the host takes a copy that was counted already, its part of the script sees the
+  story as moved, so a message can be the one for a further copy. If the world's part gives the host's
+  player the same item again, the two runs share the script's variables. A `KillActor` in the script
+  counts as the host player's kill.
+- **A save that is already stuck** is not repaired: the host's game cannot know what a guest took
+  before. For the Hidden Valley patrols the host can enter `SetStage VMS55 30` in the console.
 
 ## The world's pause (`[design]`)
 - The shared world pauses only when every player in play is in a menu at once; one player in a menu never stops it for the others. Single player is unchanged.

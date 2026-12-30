@@ -345,7 +345,8 @@ The host's **Shared loot** row on the Lobby menu's Gameplay tab (`shared-loot`, 
 ends. Issue #7762 (superseding #6567).
 
 - **Off** (the default): each player loots their own copy of the world, as before. Nothing below
-  runs, and the host ignores a guest's shared-loot messages.
+  runs, and the host ignores a guest's shared-loot messages, except that it checks a guest's take of
+  an item whose pickup moves the story and counts it (coop-shared-progress.md §6.1).
 - **On**: loot is no longer per player, for three kinds of thing, and what one player takes is gone
   for everyone while what one player puts in is there for everyone:
   1. **Items lying in the world** (placed items, a player's drops as before): a guest's pickup is
@@ -366,6 +367,8 @@ ends. Issue #7762 (superseding #6567).
   read-only rather than wiping it. A body the guest's own game never gave a death item to
   (#6222) therefore shows the host's contents when accepted: the host's copy is the truth, whatever
   the guest's copy held. Closing an accepted open is `Loot::Close`.
+  Quick Loot shows no list on what is empty in the guest's own game. The guest asks about it all the
+  same while the crosshair is on it, and the list opens once the host's items are in [design].
 - **A take or a put** is a request the host validates (the form is an item, the count is there, the
   guest is within reach) and applies to its one copy, answering the asker with what it applied
   (`Loot::Result`) and every other guest looking at the same container with the change (`Loot::Delta`),
@@ -402,7 +405,8 @@ ends. Issue #7762 (superseding #6567).
   remain local to its game, a forged guest could still inject up to `PUT_MAX` items per request within
   that rate limit.
 - **Wire.** One new reliable item, kind 0x17 (`nvf_coop::loot::Loot`); the setting itself needs no
-  wire change. Negotiated games require feature 7762 revision 2 (see coop-net-core.md).
+  wire change. Negotiated games require feature 7762 revision 2 and feature 6105 revision 1
+  for story pickups and shared Quick Loot (see coop-net-core.md).
 
 ## How a staked darts or pool match ends (#5457) [design]
 
