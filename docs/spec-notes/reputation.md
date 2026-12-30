@@ -99,6 +99,22 @@ are in scripts.md §7.6 and layer5-captures.md §9.3 a. This note is what play a
   [design; the original gave 2, not 30, in the one seen case: §2]: the
   owner's box for infamy level 3 came from killing Powder Gangers. Opening an owned lock,
   trespass and assault change no reputation.
+- [design] For a direct kill by a co-op guest, the host checks which NPCs
+  detected that guest's stand-in. The same sighting rule feeds infamy, disguise
+  checks and murder reactions. The host's planted-explosive history only applies
+  to its own player. ITR:OnWitnessed reports the killer and the witness's
+  detection of that killer. World hostility and quest attribution remain shared.
+  Only host kills use the host's disguise check. With shared standing on, a
+  guest's non-defensive kill seen by another member of the victim's armour
+  faction suppresses that guest's matching disguise for the usual faction
+  crime interval, even if the host wears the same gear. This session-only
+  change leaves the reported equipment and other players' disguises alone.
+  Self-defence uses the victim's hostility to the killer, including the
+  killer's disguise and any combat order that covers that player. Murder
+  lines address the killer. For a guest kill, only witnesses eligible both
+  at the kill and after OnMurder can turn hostile or trigger ITR:OnWitnessed.
+  The guest's credit includes only the infamy for this kill, even when a
+  callback causes another crime.
 - **Who counts towards what** [design: `functions/reputation.rs` `reputations_of`]: a
   faction that owns the goods counts towards its own reputation. A killed actor is a
   reference: the factions it is in now, run-time changes included. Goods owned by an NPC or
