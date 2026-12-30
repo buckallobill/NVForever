@@ -2045,10 +2045,9 @@ impl<'a> World<'a> {
         if count <= 0 {
             return Err(SimError::BadCount(count));
         }
-        let groups = unequipped(self.inventory(from)?.take_at(item, count, Pick::ANY));
-        self.prune_equip_locks(from);
-        let groups = groups.into_iter().map(|(e, n)| (Extra { owner: e.owner, ..Extra::default() }, n)).collect();
-        self.drop_groups(from, item, groups, Placing::Ahead)
+        self.drop_groups(from, item, Placing::Ahead, |inv| {
+            inv.take_at(item, count, Pick::ANY).into_iter().map(|(e, n)| (Extra { owner: e.owner, ..Extra::default() }, n)).collect()
+        })
     }
 
     /// As [`World::drop_item`], dropping only the units `at` names.
@@ -2056,18 +2055,14 @@ impl<'a> World<'a> {
         if count <= 0 {
             return Err(SimError::BadCount(count));
         }
-        let groups = unequipped(self.inventory(from)?.take_at(item, count, at));
-        self.prune_equip_locks(from);
-        self.drop_groups(from, item, groups, Placing::Ahead)
+        self.drop_groups(from, item, Placing::Ahead, |inv| inv.take_at(item, count, at))
     }
 
     /// Drop the equipped unit of `item` (a weapon that broke in an actor's hand), as
     /// [`World::drop_item`]: the new reference keeps its condition. Nothing is dropped
     /// when none is equipped.
     pub fn drop_equipped(&mut self, from: FormId, item: FormId) -> Result<Vec<FormId>, SimError> {
-        let groups = unequipped(self.inventory(from)?.take_equipped(item));
-        self.prune_equip_locks(from);
-        self.drop_groups(from, item, groups, Placing::Ahead)
+        self.drop_groups(from, item, Placing::Ahead, |inv| inv.take_equipped(item))
     }
 
     /// The weapon an actor drops as it dies: its equipped unit as [`World::drop_equipped`],
@@ -2078,10 +2073,10 @@ impl<'a> World<'a> {
     /// any player takes it for all [design: the host makes the drop, the guests' games
     /// make none].
     pub fn drop_death_weapon(&mut self, actor: FormId, item: FormId, shared: bool) -> Result<Vec<FormId>, SimError> {
-        let refs = match self.drop_equipped(actor, item) {
-            Ok(refs) if !refs.is_empty() => refs,
-            _ => self.drop_item(actor, item, 1)?,
-        };
+        let mut refs = self.drop_equipped(actor, item)?;
+        if refs.is_empty() {
+            refs = self.drop_item(actor, item, 1)?;
+        }
         for r in &refs {
             if let Ok(s) = self.get(*r) {
                 s.dropped_by = Some(actor);
@@ -2103,23 +2098,31 @@ impl<'a> World<'a> {
         Ok(taken > 0)
     }
 
-    fn drop_groups(&mut self, from: FormId, item: FormId, groups: Vec<(Extra, i32)>, placing: Placing) -> Result<Vec<FormId>, SimError> {
+    fn drop_groups(&mut self, from: FormId, item: FormId, placing: Placing, take: impl FnOnce(&mut Inventory) -> Vec<(Extra, i32)>) -> Result<Vec<FormId>, SimError> {
+        // Stage removal in the copy so a failed drop keeps group order.
+        let mut holder = self.get(from)?.clone();
+        if holder.deleted() {
+            return Err(SimError::Deleted(from));
+        }
+        let mut inventory = holder.inventory.take().ok_or(SimError::NoInventory(from))?;
         if self.guest_scene_bases.contains(&item) {
             return Err(SimError::UnsupportedTemporaryBase(item));
         }
-        let holder = self.get(from)?.clone();
+        let groups = unequipped(take(&mut inventory));
+        let mut next = self.next_dynamic;
+        let out = (0..groups.len()).map(|_| self.allocate_dynamic(&mut next)).collect::<Result<Vec<_>, _>>()?;
+        self.get(from)?.inventory = Some(inventory);
+        self.next_dynamic = next;
+        self.prune_equip_locks(from);
         // A z rotation turns clockwise seen from above and 0 faces +Y (world.md §4), so
         // the heading's direction is (sin z, cos z).
         let (sin, cos) = holder.rot[2].sin_cos();
         let ahead = [holder.pos[0] + DROP_AHEAD * sin, holder.pos[1] + DROP_AHEAD * cos, holder.pos[2] + DROP_ABOVE];
-        let mut out = Vec::new();
-        for (extra, n) in groups {
+        for (&id, (extra, n)) in out.iter().zip(groups) {
             let pos = match placing {
                 Placing::Ahead => ahead,
                 Placing::Ring => self.player_drop_place(&holder),
             };
-            let id = FormId(self.next_dynamic);
-            self.next_dynamic += 1;
             self.note_presence(Some(id));
             self.touch(id);
             self.touched_refs.insert(id);
@@ -2153,7 +2156,6 @@ impl<'a> World<'a> {
                 },
             );
             self.note_dynamic_touch(id, Some(item));
-            out.push(id);
         }
         Ok(out)
     }
@@ -2179,9 +2181,7 @@ impl<'a> World<'a> {
             return Err(SimError::BadCount(count));
         }
         let from = FormId::PLAYER_REF;
-        let groups = unequipped(self.inventory(from)?.take_at(item, count, at));
-        self.prune_equip_locks(from);
-        self.drop_groups(from, item, groups, Placing::Ring)
+        self.drop_groups(from, item, Placing::Ring, |inv| inv.take_at(item, count, at))
     }
 
     /// Where the player's next hand-dropped item goes: the first place in the rings around
@@ -3127,9 +3127,22 @@ impl<'a> World<'a> {
         if self.forms.sig(base).is_none() {
             return Err(SimError::UnknownForm(base));
         }
-        let id = FormId(self.next_dynamic);
-        self.next_dynamic += 1;
+        let mut next = self.next_dynamic;
+        let id = self.allocate_dynamic(&mut next)?;
+        self.next_dynamic = next;
         self.put_new(id, base, cell, pos, rot, count)
+    }
+
+    /// A host copy placed by number can be ahead of this game's counter.
+    /// Skip its slot when we get there, without reserving the whole gap.
+    fn allocate_dynamic(&self, next: &mut u32) -> Result<FormId, SimError> {
+        loop {
+            let id = FormId(*next);
+            *next = next.checked_add(1).ok_or(SimError::Taken(id))?;
+            if !self.refs.contains_key(&id) && !self.deleted_created.contains_key(&id) {
+                return Ok(id);
+            }
+        }
     }
 
     /// Exclude a created reference from generic snapshots when its owner saves it separately.

@@ -205,6 +205,7 @@ pub(super) fn guest_leaves(
     (loading, mut loads, mut exit): (Option<Res<nvf_play::loading::Loading>>, ResMut<Messages<nvf_play::save::LoadRequest>>, MessageWriter<AppExit>),
     (menu, script): (Option<Res<nvf_play::main_menu::MainMenu>>, Option<Res<nvf_play::script::ScriptState>>),
     tables: Option<Res<nvf_play::coop_tables::Tables>>,
+    sim: Option<ResMut<nvf_play::sim::SimState>>,
 ) {
     let now = real.elapsed_secs_f64();
     let quit = to_menu.read().last().is_some();
@@ -239,6 +240,8 @@ pub(super) fn guest_leaves(
     }
     let busy = loading.as_deref().is_some_and(|l| l.active());
     let staked = holds_for_stake(&coop.leaving, tables.is_some_and(|t| t.stake_held));
+    let coop = &mut *coop;
+    let ended = coop.ended || coop.link.is_none() || matches!(coop.leaving, Leaving::Ended { .. });
     let (since, asked) = match &mut coop.leaving {
         Leaving::No => return,
         Leaving::Ended { since, asked } | Leaving::Quit { since, asked } | Leaving::Left { since, asked } | Leaving::Exit { since, asked } | Leaving::Load { since, asked, .. } => (since, asked),
@@ -252,6 +255,15 @@ pub(super) fn guest_leaves(
     if !*asked {
         if staked && !late {
             return;
+        }
+        // Held units are missing from the inventory the autosave copies.
+        if !coop.repl.held.is_empty() {
+            if !ended && now - *since < f64::from(replication::HELD_SECONDS) {
+                return;
+            }
+            if let Some(mut sim) = sim {
+                coop.repl.finish_pickups(&mut sim);
+            }
         }
         // The save's own wait starts now.
         *since = now;
