@@ -689,7 +689,7 @@ impl RawStickState {
 }
 
 // Pure engine-side Phase 2B state lives in `nvf_play::codemod_hooks::p2b_state` (#9334).
-use nvf_play::codemod_hooks::p2b_state::{query_loaded_spatial_on_world, SpatialQuery, SpatialRefHit};
+use nvf_play::codemod_hooks::p2b_state::{camera_needs_restore, query_loaded_spatial_on_world, SpatialQuery, SpatialRefHit};
 pub use nvf_play::codemod_hooks::p2b_state::{
     actors_in_radius, apply_camera_cosmetics, clear_consumed_controls,
     collect_loaded_candidates, collect_spatial_candidates, drain_reload_hooks,
@@ -788,7 +788,7 @@ impl Plugin for CodemodPhase2bPlugin {
             .init_resource::<Phase2bPlayRuntime>()
             .add_systems(
                 PreUpdate,
-                restore_camera_cosmetics.run_if(crate::codemods::host_active_or_standalone),
+                restore_camera_cosmetics.run_if(camera_needs_restore),
             )
             .add_systems(OnEnter(PlayState::Playing), restore_consumed)
             .add_systems(OnExit(PlayState::Playing), clear_consumed_controls)
@@ -2569,6 +2569,30 @@ mod tests {
             .unwrap();
         assert!(reloaded.used_user_override);
         assert_eq!(reloaded.active_bind, DynamicBind::key(KeyCode::KeyG));
+    }
+
+    #[test]
+    fn preview_lens_overrides_zoom_and_restores_fov_and_near() {
+        let mut app = App::new();
+        app.init_resource::<CameraLayerState>()
+            .init_resource::<Time>()
+            .insert_resource(State::new(PlayState::Playing))
+            .add_systems(Update, apply_camera_cosmetics)
+            .add_systems(PreUpdate, restore_camera_cosmetics.run_if(camera_needs_restore));
+        let camera = app.world_mut().spawn((nvf_play::PlayerCamera, Transform::IDENTITY)).id();
+        for (base, requested) in [(60_f32, 10_f32), (35.0, 120.0), (38.0, 38.0)] {
+            app.world_mut().entity_mut(camera).insert(Projection::Perspective(PerspectiveProjection {
+                fov: base.to_radians(), near: 5.0, ..default()
+            }));
+            app.world_mut().resource_mut::<CameraLayerState>().set_preview_fov(Some(requested.to_radians()));
+            app.update();
+            let Projection::Perspective(p) = app.world().get::<Projection>(camera).unwrap() else { panic!() };
+            assert_eq!((p.fov, p.near), (requested.to_radians(), 0.1));
+            app.update();
+            let Projection::Perspective(p) = app.world().get::<Projection>(camera).unwrap() else { panic!() };
+            assert_eq!((p.fov, p.near), (base.to_radians(), 5.0));
+            assert!(app.world().resource::<CameraLayerState>().is_empty());
+        }
     }
 
     #[test]

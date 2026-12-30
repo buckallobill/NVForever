@@ -67,6 +67,12 @@ FBX2glTF --binary --input input.fbx --output assets/meshes/output.glb
   the mesh by `70.0` before exporting OR pass `scale = 70.0` in
   `spawn_mesh_instance`'s `transform` (note `transform.scale` is validated in
   `(0, 100]`, so `70.0` fits cleanly). Use `scale = 1.0` for geometry already in game units.
+- **Menu previews [design]**
+  For isolated `preview-3d` models, use 1 model unit per metre
+  without `vehicle=` and 70 model units per metre with `vehicle=`. Supply
+  `distance`, `focus_offset` and `eye_offset` in metres in both cases.
+  Bake the vehicle scale into the export so the non-modal preview and the
+  live vehicle use the same geometry.
 - **World coordinates in `spawn-mesh-instance`:** `transform.translation` is in
   standard Fallout game coordinates (`+X` East, `+Y` North, `+Z` Up). Inside
   the `.glb` file itself, standard glTF `+Y` up is mapped automatically onto
