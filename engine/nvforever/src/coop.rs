@@ -3269,7 +3269,11 @@ fn take_events(
     let mut notes = Vec::new();
     let mut refusal: Option<nvf_coop::join_error::JoinError> = None;
     let guest_mods = mod_launch.as_deref().filter(|_| !is_host);
-    for e in link.events() {
+    let mut events = link.events();
+    if is_host {
+        coop.repl.take_guest_perks(&mut events, &coop.peers, rt.as_deref_mut().map(|rt| &mut rt.game));
+    }
+    for e in events {
         if !is_host && matches!(e, Event::HostRestarting | Event::RelReset { .. }) {
             if let Some(t) = tables.as_deref_mut() {
                 t.reset_companion_pack = true;

@@ -3457,9 +3457,16 @@ fn scribe_counter(script: Option<&mut ScriptState>, sim: &mut SimState) -> Optio
 }
 
 /// Knock `target` down away along `dir`, as a blast's knockdown does; logged with `why`.
-fn knock_down(script: Option<&mut ScriptState>, by: FormId, target: FormId, dir: V3, why: &str) -> bool {
+fn knock_down(script: Option<&mut ScriptState>, sim: &mut SimState, by: FormId, target: FormId, dir: V3, why: &str) -> bool {
     let shove = [dir[0] * BLAST_KNOCKDOWN_SPEED, dir[1] * BLAST_KNOCKDOWN_SPEED, BLAST_KNOCKDOWN_SPEED * fnv_game::unconscious::PUSH_LIFT];
-    let down = script.and_then(|s| s.rt.as_mut()).is_some_and(|rt| rt.game.knock_down(target, Some(by), shove));
+    let down = script.and_then(|s| s.rt.as_mut()).is_some_and(|rt| {
+        if rt.game.is_coop_actor(by) {
+            // The host needs the live base and flags for a guest's hit on a spawned actor.
+            with_world(rt, sim, |rt| rt.game.knock_down(target, Some(by), shove))
+        } else {
+            rt.game.knock_down(target, Some(by), shove)
+        }
+    });
     if down {
         info!("combat: {why} knocks {target} down");
     } else {
@@ -3471,17 +3478,17 @@ fn knock_down(script: Option<&mut ScriptState>, by: FormId, target: FormId, dir:
 /// The Knockdown Chance perks of `attacker`'s hit with `weapon` on `target` (Super Slam
 /// 0.15 / 0.30, And Stay Back 0.1, Elijah's Last Words 0.25; perk-entry-points.md §11):
 /// from 0, rolled once a hit.
-fn perk_knockdown(c: &mut Combat, mut script: Option<&mut ScriptState>, sim: &mut SimState, attacker: FormId, weapon: FormId, target: FormId, dir: V3) {
+fn perk_knockdown(c: &mut Combat, mut script: Option<&mut ScriptState>, sim: &mut SimState, attacker: FormId, weapon: FormId, target: FormId, dir: V3) -> bool {
     let (chance, by) = owner_weapon_perk(script.as_deref_mut(), sim, attacker, fnv_game::perks::KNOCKDOWN_CHANCE, weapon, 0.0);
     if chance <= 0.0 || by.is_empty() {
-        return;
+        return false;
     }
     let roll = c.rng.next_f32();
     if roll >= chance {
         info!("combat: Knockdown Chance {chance:.2} ({}): rolled {roll:.2}, {target} stays up", by.join(", "));
-        return;
+        return false;
     }
-    knock_down(script, attacker, target, dir, &format!("Knockdown Chance {chance:.2} ({}, rolled {roll:.2})", by.join(", ")));
+    knock_down(script, sim, attacker, target, dir, &format!("Knockdown Chance {chance:.2} ({}, rolled {roll:.2})", by.join(", ")))
 }
 
 /// Meltdown (Has Meltdown, perk-entry-points.md §9): a foe the player (or a teammate with
@@ -5154,11 +5161,12 @@ pub(crate) fn player_weapon_perk(script: Option<&mut ScriptState>, sim: &mut Sim
 }
 
 /// [`player_weapon_perk`] for any owner: the player, or a teammate with the teammate
-/// perks (`fnv_game::Game::held_perks`); others hold none.
+/// perks (`fnv_game::Game::held_perks`), or a guest's reported Knockdown Chance perks.
 pub(crate) fn owner_weapon_perk(script: Option<&mut ScriptState>, sim: &mut SimState, owner: FormId, point: u8, weapon: FormId, v: f32) -> (f32, Vec<String>) {
     use damage::PerkHooks;
     let Some(rt) = script.and_then(|s| s.rt.as_mut()) else { return (v, Vec::new()) };
-    if owner != FormId::PLAYER_REF && !rt.game.is_teammate(owner) {
+    let guest_hit = point == fnv_game::perks::KNOCKDOWN_CHANCE && rt.game.is_coop_actor(owner);
+    if owner != FormId::PLAYER_REF && !guest_hit && !rt.game.is_teammate(owner) {
         return (v, Vec::new());
     }
     let ops = with_world(rt, sim, |rt| entry_ops(&mut rt.game, owner, &[point], &[Some(weapon)], None));
@@ -6883,7 +6891,7 @@ fn remote_hits(
         if from_guest && blast.is_none() {
             info.blast = None;
         }
-        let push = remote_blast_push(&sim, by, &hit);
+        let push = remote_push_dir(&sim, by, &hit);
         // On another player's actor it goes on to that player's game, with its push.
         stats.relay_push = blast.as_ref().map(|_| (more.hit_pos.or_else(|| sim.world.peek(hit.target).map(|s| s.pos)).unwrap_or_default(), push));
         let mut reflected = Vec::new();
@@ -6914,6 +6922,25 @@ fn remote_hits(
                 with_world(rt, &mut sim, |rt| rt.game.damage_fatigue(target, f64::from(fatigue)));
                 info!("combat: {target} loses {fatigue:.0} fatigue to {by}'s ammo (another game's hit)");
             }
+        }
+        // The guest's local hit returned before the roll. The host alone knows
+        // whether the NPC survived, and rolls once per direct hit (including pellets).
+        if !from_guest || more.blast.is_some() || hit.target == FormId::PLAYER_REF || r.as_ref().is_none_or(|r| r.died || r.immune || r.corpse) {
+            continue;
+        }
+        let (Some(c), Some(w), Some(s)) = (combat.as_deref_mut(), hit.weapon, script.as_deref_mut()) else { continue };
+        // OnHit can kill the target or make it immune after the initial damage check.
+        let Some(rt) = s.rt.as_mut() else { continue };
+        if !c.forms.weapons.contains_key(&w) || !rt.game.is_coop_actor(by)
+            || with_world(rt, &mut sim, |rt| rt.game.is_dead(hit.target) || rt.game.is_immune(hit.target))
+        {
+            continue;
+        }
+        if !perk_knockdown(c, Some(&mut *s), &mut sim, by, w, hit.target, push) {
+            continue;
+        }
+        if let Some(rt) = s.rt.as_mut() {
+            rt.game.coop_kills.hits_out.push(fnv_game::coop_kills::HitCredit::knockdown(by, hit.target, w));
         }
     }
 }
@@ -7004,10 +7031,10 @@ fn remote_blast(forms: &CombatForms, hit: &RelayedHit, from_guest: bool) -> Opti
     forms.explosions.get(&blast).filter(|_| !from_guest || sets_off(forms, hit.weapon, blast)).cloned()
 }
 
-/// The way a blast from another game pushes its target here: as the hit says, else (a game
+/// The way a hit from another game pushes its target here: as the hit says, else (a game
 /// that does not say) level away from `by`, else straight up, as a blast right under a body
 /// does [design].
-fn remote_blast_push(sim: &SimState, by: FormId, hit: &RelayedHit) -> V3 {
+fn remote_push_dir(sim: &SimState, by: FormId, hit: &RelayedHit) -> V3 {
     let away = || {
         let (from, to) = (sim.world.peek(by)?.pos, sim.world.peek(hit.target)?.pos);
         fnv_game::combat::unit_hit_dir([to[0] - from[0], to[1] - from[1], 0.0])
@@ -8296,7 +8323,7 @@ fn melee(
                 // (Super Slam, Elijah's Last Words) may knock the target down.
                 let away = player.look_dir();
                 if special.is_some_and(|m| m.knock_back) {
-                    knock_down(script.as_deref_mut(), FormId::PLAYER_REF, target, away, "Legion Assault");
+                    knock_down(script.as_deref_mut(), &mut sim, FormId::PLAYER_REF, target, away, "Legion Assault");
                 } else {
                     perk_knockdown(c, script.as_deref_mut(), &mut sim, FormId::PLAYER_REF, id, target, away);
                 }

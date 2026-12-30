@@ -605,6 +605,12 @@ fn say(corner: &mut Option<ResMut<crate::corner_messages::CornerMessages>>, n: S
     }
 }
 
+/// Exercise the real progress mailboxes in combat tests without the save and UI systems.
+#[cfg(test)]
+pub(crate) fn add_credit_systems(app: &mut App) {
+    app.add_message::<LoadRequest>().add_systems(Update, (take_inbox, rewards).chain());
+}
+
 /// What the other players sent: rewards taken, saves to follow, the reload.
 fn take_inbox(
     mut p: ResMut<CoopProgress>,
@@ -926,7 +932,11 @@ fn take_inbox(
                     critical,
                     crippled,
                 };
-                rt.game.take_coop_hit_credit(&h);
+                // Challenge victim filters need the live base of a spawned actor.
+                match sim.as_deref_mut() {
+                    Some(sim) => crate::script::with_world(rt, sim, |rt| rt.game.take_coop_hit_credit(&h)),
+                    None => rt.game.take_coop_hit_credit(&h),
+                }
             }
             other => debug!("co-op: dropped {other:?} from player {}", id + 1),
         }

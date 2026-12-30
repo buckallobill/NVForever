@@ -446,7 +446,17 @@ pub fn unequip_item(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
 /// and weapon equipped once it has been loaded (`fnv_sim::World::outfit`).
 pub fn get_equipped(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let actor = ctx.subject()?;
-    let wanted = items(g, a.form(0)?);
+    let mut wanted = items(g, a.form(0)?);
+    if let Some(hit) = g.coop_perk_hit.filter(|h| ctx.in_condition && h.actor == actor) {
+        if wanted.contains(&hit.weapon) {
+            return yes(true);
+        }
+        // A mixed list can still match armour, but never a different stand-in weapon.
+        wanted.retain(|&i| g.world.resolve_item(i).is_none_or(|f| f.kind != ItemKind::Weapon));
+        if wanted.is_empty() {
+            return yes(false);
+        }
+    }
     // A co-op guest's shot, run as the player's: the weapon it was fired with
     // is what the player has equipped as far as weapons go.
     if let Some(w) = g.shot_for_player.filter(|_| actor == FormId::PLAYER_REF) {
@@ -516,6 +526,9 @@ impl Game<'_> {
 
 /// The weapon an actor has equipped, if any (including `TempCloneForm` weapons).
 pub fn equipped_weapon(g: &mut Game, actor: FormId) -> Option<FormId> {
+    if let Some(hit) = g.coop_perk_hit.filter(|h| h.actor == actor) {
+        return Some(hit.weapon);
+    }
     let forms = g.world.forms;
     let clones = &g.clones;
     let s = g.world.get(actor).ok()?;

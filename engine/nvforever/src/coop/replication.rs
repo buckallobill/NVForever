@@ -165,6 +165,35 @@ pub(super) fn solo_perf() -> bool {
 }
 
 impl Repl {
+    /// Install the last valid list in this batch before any of its hits reach combat.
+    /// A list received before the stand-in exists waits for the next event pass.
+    pub(super) fn take_guest_perks(&mut self, events: &mut Vec<Event>, peers: &BTreeMap<u8, Peer>, game: Option<&mut fnv_game::Game>) {
+        events.retain(|e| match e {
+            Event::Reliable { id, item } if item.first() == Some(&repl::kind::PERKS) => {
+                if let Some(perks) = repl::unpack_perks(item) {
+                    self.perks_in.insert(*id, perks);
+                }
+                false
+            }
+            Event::Left(id) => {
+                self.perks_in.remove(id);
+                true
+            }
+            _ => true,
+        });
+        let Some(g) = game else { return };
+        self.perks_in.retain(|id, list| {
+            let Some(actor) = peers.get(id).and_then(|p| p.actor) else { return true };
+            // A new player in a vacated slot must wait for its own stand-in.
+            if events.contains(&Event::Left(*id)) || !g.is_coop_actor(actor) {
+                return true;
+            }
+            let n = g.set_coop_perks(actor, list);
+            info!("replication: player {} holds {n} perks and traits the host knows", id + 1);
+            false
+        });
+    }
+
     pub(super) fn leave_rests(&mut self) {
         self.carried.clear();
         self.restart_rests();
@@ -1379,8 +1408,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
         return moved;
     }
     sim.world.set_tracking(true);
-    // Each guest's actor in this world, for the perks it told and the messages and sounds
-    // that are its alone.
+    // Each guest's actor in this world, for messages and sounds that are its alone.
     let actors_of: HashMap<u8, FormId> = coop.peers.iter().filter_map(|(&id, p)| Some((id, p.actor?))).collect();
     // The script effects the host's scripts asked for go to every guest (§7, phase 4).
     let mut summons: Vec<(Effect, Vec<u8>)> = Vec::new();
@@ -1571,16 +1599,6 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                 let _ = link.send_reliable(Some(id), item);
             }
         }
-        // The perks each guest's game told, once its actor is in this world.
-        let told: Vec<u8> = r.perks_in.keys().copied().filter(|id| actors_of.contains_key(id)).collect();
-        for id in told {
-            if let Some(list) = r.perks_in.remove(&id) {
-                let n = g.set_coop_perks(actors_of[&id], &list);
-                info!("replication: player {} holds {n} perks and traits the host knows", id + 1);
-            }
-        }
-        // A guest that left before its actor was made takes its perks with it.
-        r.perks_in.retain(|id, _| coop.peers.contains_key(id));
         for (summon, to) in summons {
             r.effects_sent += 1;
             for &id in &to {
@@ -1704,10 +1722,6 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                         r.impacts_in.push(i);
                     }
                     r.impacts.push((Some(id), i));
-                } else if let Some(perks) = repl::unpack_perks(&item) {
-                    // The perks and traits of a guest's character: the newest list is the
-                    // guest's (its actor takes them once it is in this world).
-                    r.perks_in.insert(id, perks);
                 } else if let Some(effects) = repl::unpack_effects(&item) {
                     // A guest behind its syncing screen: its whole area again,
                     // at a sweep now, and then the answer.
@@ -4239,6 +4253,10 @@ fn set_vitals(g: &mut fnv_game::Game, actor: FormId, (health, full, dt, dr, figh
         g.coop_vitals.remove(&actor);
     }
 }
+
+#[cfg(test)]
+#[path = "../../../test-fixtures/remote_hit_records.rs"]
+mod hit_records;
 
 #[cfg(test)]
 mod tests {
@@ -7764,6 +7782,34 @@ mod tests {
         // Destroyed again: it goes again.
         now.insert(0x0013_3881);
         assert_eq!(destroyed_changes(&mut early, &now), vec![Change { reference: 0x0013_3881, value: Value::Destroyed(true) }]);
+    }
+
+    #[test]
+    fn a_guest_hit_uses_the_last_valid_perk_list_in_its_batch() {
+        use hit_records::{plugin, CLUB, KNOCK, SHOOTER, TARGET};
+        let mut script = nvf_play::script::ScriptState::over_plugins(&[plugin()]);
+        let g = &mut script.rt.as_mut().unwrap().game;
+        let mut r = Repl::default();
+        let mut peers = BTreeMap::from([(1, Peer::default())]);
+        let list = |ids: &[u32]| Event::Reliable { id: 1, item: repl::pack_perks(ids) };
+        let hit = HitView { target: TARGET.0, dealt: 1.0, weapon: CLUB.0, location: 1, critical: false, power: false, limb: None, flags: 0, ammo: 0, blast: 0, poison: 0, at: None };
+        let blow = Event::Hit { id: 1, by: 0, hit };
+        r.take_guest_perks(&mut vec![list(&[KNOCK.0])], &peers, Some(g));
+        assert!(r.perks_in.contains_key(&1));
+        peers.get_mut(&1).unwrap().actor = Some(SHOOTER);
+        g.coop_actors.insert(SHOOTER, String::new());
+        for (mut batch, chance) in [
+            (vec![blow.clone()], 1.0),
+            (vec![list(&[KNOCK.0]), blow.clone(), list(&[])], 0.0),
+            (vec![blow.clone(), list(&[KNOCK.0]), list(&[0])], 1.0),
+        ] {
+            r.take_guest_perks(&mut batch, &peers, Some(g));
+            assert!(r.perks_in.is_empty());
+            assert_eq!(batch.as_slice(), std::slice::from_ref(&blow));
+            let Event::Hit { hit, .. } = &batch[0] else { unreachable!() };
+            let weapon = relayed_hit(hit).weapon;
+            assert_eq!(g.entry_point_with(SHOOTER, fnv_game::perks::KNOCKDOWN_CHANCE, &[weapon], 0.0).0, chance);
+        }
     }
 
     #[test]
