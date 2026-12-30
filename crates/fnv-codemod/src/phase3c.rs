@@ -139,6 +139,26 @@ impl ViewmodelOffset {
     }
 }
 
+/// [design] Full projected extents and forward clip distances, in game units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OrthographicLens {
+    pub width: f32,
+    pub height: f32,
+    pub near: f32,
+    pub far: f32,
+}
+
+impl OrthographicLens {
+    pub fn validate(self) -> Result<Self, String> {
+        use crate::phase2a::validate_range;
+        validate_range(self.width, 1.0, 1_000_000.0, "width")?;
+        validate_range(self.height, 1.0, 1_000_000.0, "height")?;
+        validate_range(self.far, 1.0, 1_000_000.0, "far")?;
+        validate_range(self.near, 0.0, self.far - 1.0, "near")?;
+        Ok(self)
+    }
+}
+
 /// Committed Phase 3C command emitted by a guest call transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase3cCommand {
@@ -157,6 +177,10 @@ pub enum Phase3cCommand {
     CreateRenderCamera {
         token: HandleToken,
         spec: RenderCameraSpec,
+    },
+    SetOrthographic {
+        token: HandleToken,
+        lens: Option<OrthographicLens>,
     },
     UpdateRenderCamera {
         token: HandleToken,

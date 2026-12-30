@@ -48,6 +48,17 @@ impl Phase3aHost for RecordingPhase3aHost {
         self.actions.lock().unwrap().extend_from_slice(actions);
     }
 
+    fn peer_poses(&self) -> Vec<crate::phase3a::PeerPose> {
+        let local_host = self.is_host.load(Ordering::Relaxed);
+        vec![crate::phase3a::PeerPose {
+            peer_id: u32::from(local_host),
+            is_host: !local_host,
+            feet: [1.0, 2.0, 3.0],
+            yaw_rad: 0.5,
+            actor_ref: local_host.then_some(0xFF00_0001),
+        }]
+    }
+
     fn lobby_status(&self) -> LobbyStatus {
         LobbyStatus {
             connected: self.connected.load(Ordering::Relaxed),
@@ -122,6 +133,7 @@ fn normalize_commands(actions: &[Phase3aAction]) -> Vec<String> {
         .iter()
         .filter_map(|a| match a {
             Phase3aAction::Command { command, .. } => Some(match command {
+                Phase3aCommand::RequestPeerPoses => "request_peer_poses".into(),
                 Phase3aCommand::SendToPeer {
                     peer_id,
                     channel,
@@ -308,6 +320,8 @@ fn phase3a_enforces_net_sync_permission_host_authority_rate_limit_and_trap_rollb
     // 1. Missing net.sync permission -> denied.
     let denied_luau = r#"
 function on_init()
+    local poses, reason = coop_net.get_peer_poses()
+    assert(poses == nil and reason.code == "denied")
     local ok, err = coop_net.broadcast("ch", "hi", true)
     assert(ok == nil and err.code == "denied", "expected denied without net.sync")
 end
@@ -322,6 +336,10 @@ end
     // 2. Non-host client calling host-authoritative state/entity APIs -> denied!
     let client_luau = r#"
 function on_init()
+    local poses = assert(coop_net.get_peer_poses())
+    assert(#poses == 1 and poses[1].is_host and poses[1].peer_id == 0)
+    assert(coop_net.get_peer_poses())
+    assert(poses[1].feet.z == 3 and poses[1].yaw_rad == 0.5 and poses[1].actor_ref == nil)
     local ok1, err1 = coop_net.set_replicated_state("w", "k", "v")
     assert(ok1 == nil and err1.code == "denied", "client set_replicated_state must be denied")
     local ok2, err2 = coop_net.delete_replicated_state("w", "k")
@@ -347,15 +365,19 @@ end
     let mut game_c = world_c.game();
     let client_rec = RecordingPhase3aHost::client_connected();
     let mut host_client = Host::new(None, 2, Duration::ZERO).unwrap();
-    host_client.set_phase3a_host(client_rec).unwrap();
+    host_client.set_phase3a_host(client_rec.clone()).unwrap();
     host_client
         .load_package_in_game(&pkg_client, dir.path(), None, &mut game_c)
         .unwrap();
+    assert_eq!(normalize_commands(&client_rec.snapshot()), ["request_peer_poses"]);
 
     // 3. Rate limiter rejects flood past MAX_MSGS_PER_SEC cleanly without trapping.
     let flood_luau = format!(
         r#"
 function on_init()
+    local poses = assert(coop_net.get_peer_poses())
+    assert(#poses == 1 and not poses[1].is_host and poses[1].peer_id == 1)
+    assert(poses[1].actor_ref == 0xFF000001)
     local rejected = 0
     for i = 1, {} do
         local ok, err = coop_net.broadcast("spam", "x", false)
@@ -385,9 +407,10 @@ end
         .load_package_in_game(&pkg_flood, dir.path(), None, &mut game_f)
         .unwrap();
 
-    // 4. Trap rollback: staged set_replicated_state + register_replicated_entity are rolled back!
+    // 4. A trap rolls back pose demand along with state and entity changes.
     let trap_luau = r#"
 function on_init()
+    assert(coop_net.get_peer_poses())
     assert(coop_net.set_replicated_state("t", "k", "v"))
     assert(coop_net.register_replicated_entity({
         entity_key = "rolled-back",
@@ -526,6 +549,8 @@ function on_init()
     assert(ok == nil and err.code == "failed")
     assert(string.find(err.message, "backend is unavailable", 1, true))
     assert(not coop_net.get_lobby_status().connected)
+    local poses, reason = coop_net.get_peer_poses()
+    assert(poses == nil and reason.code == "failed")
 end
 "#;
     let package = write_p3a_package(

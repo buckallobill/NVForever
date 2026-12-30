@@ -345,6 +345,8 @@ impl EventV03 {
 /// Commands emitted by `coop-net` host calls, committed transactionally with `ScopeState`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase3aCommand {
+    /// Start local snapshots for this owner on commit. Never sent over the wire.
+    RequestPeerPoses,
     SendToPeer {
         peer_id: u32,
         channel: String,
@@ -396,10 +398,24 @@ pub enum Phase3aAction {
     Scope(ScopeEvent),
 }
 
-/// Engine bridge trait implemented by `nvf_play::codemod_p3a::Phase3aBridge`
+/// Read-only local view of a remote body. IDs are scoped to a connection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PeerPose {
+    pub peer_id: u32,
+    pub is_host: bool,
+    pub feet: [f32; 3],
+    pub yaw_rad: f32,
+    pub actor_ref: Option<u32>,
+}
+
+/// Engine bridge trait implemented by `nvf_codemods::codemod_p3a::Phase3aBridge`
 /// (and test doubles in `fnv-codemod` unit tests).
 pub trait Phase3aHost: Send + Sync {
     fn apply_actions(&self, actions: &[Phase3aAction]);
+
+    fn peer_poses(&self) -> Vec<PeerPose> {
+        Vec::new()
+    }
 
     fn lobby_status(&self) -> LobbyStatus {
         LobbyStatus::default()

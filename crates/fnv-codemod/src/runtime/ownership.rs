@@ -206,6 +206,7 @@ struct Transaction {
     weather: crate::surface_weather::Pending,
     undo: Vec<Undo>,
     actions: Vec<ScopeAction>,
+    requested_peer_poses: bool,
     staged_state_sets: BTreeSet<(String, String)>,
     staged_state_deletes: BTreeSet<(String, String)>,
     staged_entities: BTreeMap<HandleToken, String>,
@@ -1932,6 +1933,12 @@ impl ScopeState {
         match self.open.get_mut(owner) {
             Some(transaction) => {
                 match &command {
+                    Phase3aCommand::RequestPeerPoses => {
+                        if transaction.requested_peer_poses {
+                            return;
+                        }
+                        transaction.requested_peer_poses = true;
+                    }
                     Phase3aCommand::SetReplicatedState {
                         table_key,
                         entry_key,
@@ -2056,6 +2063,7 @@ impl ScopeState {
                         transaction.staged_material_clears.insert(name);
                     }
                     Phase3cCommand::UpdatePostShaderUniforms { .. }
+                    | Phase3cCommand::SetOrthographic { .. }
                     | Phase3cCommand::UpdateRenderCamera { .. }
                     | Phase3cCommand::BindRenderCameraToHud { .. }
                     | Phase3cCommand::CameraShader { .. }

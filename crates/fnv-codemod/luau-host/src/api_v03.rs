@@ -809,6 +809,26 @@ pub fn install(lua: &Lua) -> Result<()> {
     let coop = lua.create_table()?;
 
     coop.set(
+        "get_peer_poses",
+        lua.create_function(|lua, ()| match coop_net::get_peer_poses() {
+            Ok(poses) => {
+                let rows = lua.create_table()?;
+                for (i, pose) in poses.into_iter().enumerate() {
+                    let row = lua.create_table()?;
+                    row.set("peer_id", pose.peer_id)?;
+                    row.set("is_host", pose.is_host)?;
+                    row.set("feet", vec3_table(lua, pose.feet)?)?;
+                    row.set("yaw_rad", pose.yaw_rad)?;
+                    row.set("actor_ref", pose.actor_ref)?;
+                    rows.raw_set(i + 1, row)?;
+                }
+                Ok(MultiValue::from_iter([Value::Table(rows)]))
+            }
+            Err(e) => multi_err(lua, e),
+        })?,
+    )?;
+
+    coop.set(
         "get_lobby_status",
         lua.create_function(|lua, ()| lobby_status_table(lua, &coop_net::get_lobby_status()))?,
     )?;
@@ -1268,6 +1288,27 @@ pub fn install(lua: &Lua) -> Result<()> {
                 update_hz,
             }) {
                 Ok(h) => wrap_render_fx_handle(lua, h),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    rfx.set(
+        "set_render_camera_orthographic",
+        lua.create_function(|lua, (handle, spec): (Value, Option<Table>)| {
+            let h = extract_render_fx_handle(&handle)?;
+            let lens = if let Some(t) = spec {
+                Some(render_fx::OrthographicLens {
+                    width: checked_f32(&t.get::<Value>("width")?, "width")?,
+                    height: checked_f32(&t.get::<Value>("height")?, "height")?,
+                    near: checked_f32(&t.get::<Value>("near")?, "near")?,
+                    far: checked_f32(&t.get::<Value>("far")?, "far")?,
+                })
+            } else {
+                None
+            };
+            match render_fx::set_render_camera_orthographic(h, lens) {
+                Ok(()) => multi_ok_unit(),
                 Err(e) => multi_err(lua, e),
             }
         })?,
