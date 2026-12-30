@@ -948,11 +948,21 @@ impl Online {
         send
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_join_request(peer: PeerNo, key: [u8; 32]) -> Self {
+        let ask = Asking { name: "Guest".into(), key, candidates: Vec::new(), since: Instant::now() };
+        let side = Side::Host { client: Some(HostClient::new("s")), peers: HashMap::new(), asking: HashMap::from([(peer, ask)]), secret: None, code: None };
+        Self::new("", None, side, Vec::new())
+    }
+
     /// The host's answer to player `peer` asking to join.
-    pub fn admit(&mut self, peer: PeerNo, yes: bool) {
+    /// Returns the key of the player let in.
+    pub fn admit(&mut self, peer: PeerNo, yes: bool) -> Option<[u8; 32]> {
+        let mut let_in = None;
         if let Side::Host { client: Some(c), peers, asking, .. } = &mut self.side {
-            let Some(a) = asking.remove(&peer) else { return };
+            let a = asking.remove(&peer)?;
             if yes {
+                let_in = Some(a.key);
                 c.accept(peer);
                 let remotes = hosted_pair(&mut self.events, self.my_key, Some(a.key), hosted::Side::Host, a.candidates);
                 peers.insert(peer, Peer { key: a.key, remotes, agent: None });
@@ -964,6 +974,7 @@ impl Online {
             self.events.push(OnlineEvent::JoinAskOver(peer));
         }
         self.flush();
+        let_in
     }
 
     /// Asks the host has not answered in [`ASK_FOR`]: turned away.
@@ -1739,7 +1750,7 @@ mod tests {
         assert!(o.take_events().contains(&OnlineEvent::JoinAskOver(2)), "unanswered: turned away");
         o.on_text(&format!(r#"{{"type":"join","peer":1,"name":"G","key":"{key}","candidates":[{{"kind":"host","addr":"192.168.1.3:50000"}}]}}"#), now);
         assert!(o.take_events().contains(&OnlineEvent::JoinAsk { peer: 1, name: "G (abab)".into() }));
-        o.admit(1, true);
+        assert_eq!(o.admit(1, true), unhex32(&key));
         assert!(o.take_events().contains(&OnlineEvent::JoinAskOver(1)));
         o.on_text(r#"{"type":"go","peer":1}"#, now);
         let sent = o.tick(now, &[0; 32]);
