@@ -1084,9 +1084,14 @@ pub enum Effect {
     AnimReset { on: u32 },
     /// A checkpoint took the host's player's items of form type `code` (40: weapons) into
     /// `container`, all but those in form list `except` (0: none) (a Strip casino's
-    /// weapon check): each guest hands over its own the same; `back`: the container gave
-    /// them back to the host's player, and each guest gets its own back.
+    /// weapon check). Only guests that agreed to checks take part. `back` ends the party.
     Checkpoint { container: u32, code: i32, except: u32, back: bool },
+    /// The host's verdict at a door: this guest was heard coming into interior `cell`, whose
+    /// weapon check keeps its takings in `container`, while the host's player was not there nor
+    /// on its way: the guest's game hands over its own weapons as that check's guard would
+    /// have it (its own Sneak picks the list). To that guest alone; a guest no longer in
+    /// `cell` when it arrives hands over nothing.
+    DoorCheck { container: u32, cell: u32 },
     /// A body part of `actor` went on the host (severed, or `exploded`): part `part` of
     /// body part data `data`, GetHitLocation's `location`, hit at `point` going `dir`;
     /// each guest takes it off and throws the same gore.
@@ -1180,6 +1185,11 @@ pub fn pack_effects(effects: &[Effect], max: usize) -> Vec<Vec<u8>> {
                 rec.extend_from_slice(&except.to_le_bytes());
                 rec.push(u8::from(*back));
             }
+            Effect::DoorCheck { container, cell } => {
+                rec.push(21);
+                rec.extend_from_slice(&container.to_le_bytes());
+                rec.extend_from_slice(&cell.to_le_bytes());
+            }
             Effect::Shown { message } => {
                 rec.push(16);
                 rec.extend_from_slice(&message.to_le_bytes());
@@ -1260,6 +1270,17 @@ pub fn pack_effects(effects: &[Effect], max: usize) -> Vec<Vec<u8>> {
     out
 }
 
+/// Keep unrelated effects in the same reliable item on a link without weapon checks.
+pub(crate) fn without_weapon_checks(item: Vec<u8>) -> Option<Vec<u8>> {
+    let mut effects = unpack_effects(&item)?;
+    let count = effects.len();
+    effects.retain(|e| !matches!(e, Effect::Checkpoint { .. } | Effect::DoorCheck { .. }));
+    if effects.len() == count {
+        return Some(item);
+    }
+    pack_effects(&effects, item.len()).pop()
+}
+
 /// Whether a guest's item says only that its loading screen ended ([`Effect::Sync`] with
 /// serial 0), which costs the host far less than the syncing screen's ask.
 pub fn loading_ended(item: &[u8]) -> bool {
@@ -1269,8 +1290,8 @@ pub fn loading_ended(item: &[u8]) -> bool {
 /// The effects of a [`kind::EFFECTS`] item (None: it does not parse, or a float is not
 /// finite). Codes 9 and 10 are kept for the grass fire's effects, which this build does
 /// not read. Code 11 is the lobby settings, code 12 the extra-games choice, code 13 a
-/// companion, code 18 the shared faction standing, codes 19 and 20 a critical stage's
-/// shader played and stopped.
+/// companion, code 18 the shared faction standing, codes 19 and 20
+/// a critical stage's shader played and stopped, code 21 a door check.
 pub fn unpack_effects(item: &[u8]) -> Option<Vec<Effect>> {
     let (&k, rest) = item.split_first()?;
     if k != kind::EFFECTS {
@@ -1293,6 +1314,7 @@ pub fn unpack_effects(item: &[u8]) -> Option<Vec<Effect>> {
             20 => Effect::ShaderStop { on: r.u32()?, shader: r.u32()? },
             12 => Effect::Games { extra: r.u8()? != 0 },
             13 => Effect::HitCompanion { actor: r.u32()?, last: r.u8()? != 0 },
+            21 => Effect::DoorCheck { container: r.u32()?, cell: r.u32()? },
             18 => {
                 let shared = r.u8()? != 0;
                 let n = r.u8()? as usize;
@@ -2120,6 +2142,7 @@ mod tests {
             Effect::AnimReset { on: 0x0010_4C16 },
             Effect::Checkpoint { container: 0x0012_795C, code: 40, except: 0x0012_9876, back: false },
             Effect::Checkpoint { container: 0x0012_795C, code: -1, except: 0, back: true },
+            Effect::DoorCheck { container: 0x0012_7D84, cell: 0x0010_D2D4 },
             Effect::Dismember { actor: 0x0008_D74C, data: 0x0001_3F0B, part: 1, location: 1, exploded: true, point: [26574.0, -33489.0, 7043.0], dir: [0.0, -1.0, 0.0] },
             Effect::Shader { on: 0x0010_4C16, shader: 0x000B_DA31, millis: 1800 },
             Effect::Shader { on: 0xFF00_0010, shader: 0x0009_2C49, millis: 0 },
@@ -2145,6 +2168,11 @@ mod tests {
         assert!(unpack_effects(&[kind::EFFECTS, 13, 0, 0, 0, 0]).is_none(), "truncated companion");
         let long = pack_effects(&[Effect::Shader { on: 1, shader: 2, millis: 600_001 }], 1100).remove(0);
         assert!(unpack_effects(&long).is_none());
+        assert!(unpack_effects(&[kind::EFFECTS, 14, 0, 0, 0, 0]).is_none());
+        // The door verdict is its tag, the container and the cell, nine bytes; a short one does not parse.
+        let door = pack_effects(&[Effect::DoorCheck { container: 0x0012_7D84, cell: 0x0010_D2D4 }], 1100).remove(0);
+        assert_eq!(door, [kind::EFFECTS, 21, 0x84, 0x7D, 0x12, 0x00, 0xD4, 0xD2, 0x10, 0x00]);
+        assert!(unpack_effects(&[kind::EFFECTS, 21, 0, 0, 0, 0]).is_none());
     }
 
     #[test]
