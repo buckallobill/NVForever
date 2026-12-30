@@ -42,6 +42,24 @@ struct Stats {
 }
 
 impl AnimObjects {
+    #[cfg(test)]
+    pub(crate) fn for_test(records: &[(u32, &str, &str)]) -> Self {
+        let mut objects = Self::default();
+        for &(idle, name, model) in records {
+            objects.by_idle.entry(idle).or_default().push((name.into(), model.into()));
+        }
+        objects
+    }
+
+    /// Find the actual IDLE linked by an ANIO in this load order. Two records
+    /// playing the same clip need not hold the same prop.
+    pub(crate) fn idle_for_object(&self, edid: &str) -> Option<(u32, &str)> {
+        self.by_idle.iter().find_map(|(&idle, objects)| {
+            let (_, model) = objects.iter().find(|(name, _)| name.eq_ignore_ascii_case(edid))?;
+            Some((idle, model.as_str()))
+        })
+    }
+
     pub fn build(world: &WorldData) -> AnimObjects {
         let mut issues = fnv_sim::extract::Issues::default();
         let all = fnv_actor::idle::anim_objects(world.lo, world.schema, &mut issues);
@@ -61,6 +79,7 @@ impl AnimObjects {
 /// [design, #2685] Complete attachment roots, owned by one idle slot serial.
 #[derive(Component)]
 pub struct HeldObjects {
+    idle: u32,
     serial: u32,
     entities: Vec<Entity>,
 }
@@ -285,7 +304,9 @@ pub fn hold(
         // still in its idle slot (#7043).
         let playing = attachment_idle(idle, &objects).filter(|_| !fallen.contains(e));
         let want = playing.map(|p| (p.idle, p.serial));
-        if held.map(|h| h.serial) == want.map(|w| w.1) {
+        // An empty ActorIdle can be removed and replaced before hold runs.
+        // The replacement's first serial is 1 again, possibly for a different prop.
+        if held.map(|h| (h.idle, h.serial)) == want {
             if let (Some(h), Some(p)) = (held, playing) {
                 for &root in &h.entities {
                     if let Ok(mut player) = players.get_mut(root) {
@@ -324,7 +345,7 @@ pub fn hold(
             objects.stats.drawn += 1;
             info!("anim object: {:08X} holds {model} on {bone_name} ({edid}, idle {idle:08X})", rig.reference);
         }
-        commands.entity(e).insert(HeldObjects { serial, entities });
+        commands.entity(e).insert(HeldObjects { idle, serial, entities });
     }
     // [design] Player ANIOs on both first-person and third-person rigs (`PlayerIdles`).
     let objects = &mut *objects;
@@ -422,6 +443,16 @@ mod tests {
     use fnv_nif::anim::{Channel, Sequence, Track, TrackData, ValueTrack};
     use nvf_assets::anim_play::Clip;
     use nvf_assets::model::{PreparedModel, Rig, RigNode, RigShape};
+
+    #[test]
+    fn the_hand_prop_selects_its_own_idle_from_the_loaded_records() {
+        let objects = AnimObjects {
+            by_idle: HashMap::from([(41, vec![("Cup".into(), "cup.nif".into())]), (42, vec![("Flask".into(), "flask.nif".into())])]),
+            ..default()
+        };
+        assert_eq!(objects.idle_for_object("FLASK"), Some((42, "flask.nif")));
+        assert_eq!(objects.idle_for_object("missing"), None);
+    }
 
     /// #3610, #6944: a meal hung from `Bip01`, the accumulation root the animator holds
     /// at the identity, hangs from `Bip01 NonAccum`, which the eating clip poses; a
@@ -592,7 +623,7 @@ mod tests {
         p.group = None;
         p.play.advance(100.0);
         world.insert_resource(AnimObjects { by_idle: HashMap::from([(9, vec![("Owned".into(), "owned.nif".into())])]), ..default() });
-        world.entity_mut(actor).insert((idle, HeldObjects { serial, entities: vec![root] }));
+        world.entity_mut(actor).insert((idle, HeldObjects { idle: 9, serial, entities: vec![root] }));
         world.run_system_once(hold).unwrap();
         assert_eq!(world.get::<ModelPlaying>(root).unwrap().time, 2.0);
         world.get_mut::<ActorIdle>(actor).unwrap().0.start_group(1, bound, play);
@@ -604,6 +635,27 @@ mod tests {
         queue.apply(&mut world);
         assert_eq!(bone, "Root");
         assert_eq!(world.get::<ChildOf>(fallback).unwrap().parent(), bones[0]);
+    }
+
+    #[test]
+    fn a_new_idle_component_with_the_same_serial_drops_the_old_prop() {
+        let mut world = World::new();
+        crate::particles::model_ctx_resources(&mut world);
+        let old = world.spawn_empty().id();
+        let rig = ActorRig { reference: 7, base: 8, body: 8, skeleton: String::new(), skel: default(), nodes: Vec::new(), base_scale: 1.0 };
+        let clip = Arc::new(Clip::from_sequence(&Sequence {
+            block: 0, name: None, start_time: 0.0, stop_time: 1.0, frequency: 1.0,
+            cycle_type: 2, accum_root_name: None, text_keys: Vec::new(), tracks: Vec::new(),
+        }));
+        let mut next = ActorIdle::default();
+        let bound = Arc::new(BoundClip::bind(clip, |_| None));
+        let play = IdlePlay::new(IdleKeys::read(0.0, 1.0, &[]), Some(1));
+        assert_eq!(next.0.start_clip(fnv_game::idles::IdleSource::Script, bound, play), 1);
+        next.0.cur.as_mut().unwrap().idle = 42;
+        world.insert_resource(AnimObjects::for_test(&[(42, "Cup", "missing.nif")]));
+        world.spawn((rig, next, HeldObjects { idle: 41, serial: 1, entities: vec![old] }));
+        world.run_system_once(hold).unwrap();
+        assert!(world.get_entity(old).is_err());
     }
 
     /// Shown dead (`Dying`) or lying as a ragdoll (`Corpse`): the objects its idle had it
@@ -653,7 +705,7 @@ mod tests {
             p.idle = 9;
             p.group = None;
             world.insert_resource(AnimObjects { by_idle: HashMap::from([(9, vec![("Owned".into(), "owned.nif".into())])]), ..default() });
-            world.entity_mut(actor).insert((idle, HeldObjects { serial, entities: vec![root] }));
+            world.entity_mut(actor).insert((idle, HeldObjects { idle: 9, serial, entities: vec![root] }));
             world.run_system_once(hold).unwrap();
             assert!(world.get_entity(root).is_ok(), "held while it stands: corpse {corpse}");
             if corpse {

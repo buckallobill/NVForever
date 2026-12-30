@@ -12,6 +12,7 @@ expect = [
   { re = 'drink contest: the extra co-op games are off; the start at 00000000 is not taken', label = "the other aid's contest is not taken either" },
 ]
 forbid = [
+  { re = 'drink stage: slot \d+ sip ', label = "no contest sip with the games off" },
   { re = 'drink table: goodsprings: made', label = "no bill or bottle made" },
   { text = "drink coop: the stake page opens", label = "no stake page" },
   { re = 'drink contest: starts at', label = "no contest" },
