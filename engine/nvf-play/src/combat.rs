@@ -1738,6 +1738,8 @@ struct VatsThrow {
 struct Pending {
     // A body slot can be recycled while a hitscan round is in flight.
     vehicle: Option<VehicleShot>,
+    // Remember local geometry even on a guest, where there is no callback.
+    local_vehicle: bool,
     due: f32,
     actor: Option<ActorId>,
     /// The body part hit (step C8).
@@ -1765,6 +1767,7 @@ struct Pending {
 #[derive(Clone, Copy)]
 struct VehicleShot {
     reference: u32,
+    shot_box: bool,
     token: crate::codemod_hooks::HandleId,
     projectile: FormId,
     hitscan: bool,
@@ -4689,6 +4692,8 @@ struct PhysView<'a> {
     /// they pass the player (#6943).
     held: Option<Key>,
     shot_by: Option<u32>,
+    // Only the terminating ray of a projectile step can produce an object hit.
+    shot_box: std::cell::Cell<bool>,
 }
 
 impl PhysView<'_> {
@@ -4770,9 +4775,13 @@ impl CombatWorld for PhysView<'_> {
         }
         let queries = physics.queries_for_ray(from, d, len, &f);
         let h = match self.shot_by {
-            Some(by) => queries.shot_ray(from, d, len, &f, Some(by)),
-            None => queries.ray(from, d, len, &f),
-        }?;
+            Some(by) => {
+                let (hit, shot_box) = queries.shot_ray_with_source(from, d, len, &f, Some(by))?;
+                self.shot_box.set(shot_box);
+                hit
+            }
+            None => queries.ray(from, d, len, &f)?,
+        };
         // A surface without a finite normal or place stops what rolls onto it
         // (fnv-combat `Projectile::stop_at`): say which one it was (#10431).
         if !(vec::finite(h.point) && vec::finite(h.normal) && h.distance.is_finite()) {
@@ -4972,6 +4981,7 @@ fn view<'p>(phys: &'p mut PhysState, script: Option<&ScriptState>, sim: Option<&
         only: std::cell::Cell::new(None),
         held,
         shot_by: None,
+        shot_box: std::cell::Cell::new(false),
     }
 }
 
@@ -9448,6 +9458,7 @@ fn fly(
             world.only.set(f.by.sure.map(|t| if t == FormId::PLAYER_REF { PLAYER } else { t.0 as ActorId }));
             world.shot_by = Some(owner.0);
             let events = f.p.step(&world, dt);
+            let shot_box = world.shot_box.take();
             world.shot_by = None;
             world.only.set(None);
             if snap_active && !at_once {
@@ -9596,16 +9607,19 @@ fn fly(
                         let d = vec::sub(point, from);
                         let dir = if vec::len(d) > 1e-3 { vec::scale(d, 1.0 / vec::len(d)) } else { [0.0; 3] };
                         let since = c.time - f.p.age;
-                        // A listener can subscribe during the delivery delay. VATS also
-                        // needs the query reference when no mod listens for contacts.
+                        // A listener can subscribe during the delivery delay. Only an
+                        // extra shot box borrows its vehicle's VATS query reference.
                         let vehicle = object.filter(|_| stats.relay.is_none()
                             && (watch_vehicles || delay > 0.0 || f.by.vats_weakpoint.is_some()))
                             .and_then(|id| c.phase4b.as_ref()?.0.vehicle_binding_for_hit(id as u32))
                             .map(|(reference, token)| VehicleShot {
-                                reference, token, projectile: f.proj, hitscan: f.p.hitscan,
+                                reference, shot_box, token, projectile: f.proj, hitscan: f.p.hitscan,
                             });
+                        let local_vehicle = vehicle.is_some() || (stats.relay.is_some()
+                            && object.is_some_and(|id| world.physics.borrow().is_vehicle_ref(id as u32)));
                         c.pending.push(Pending {
                             vehicle,
+                            local_vehicle,
                             due: c.time + delay,
                             actor,
                             part,
@@ -9660,6 +9674,7 @@ fn fly(
                             let since = c.time - f.p.age;
                             c.pending.push(Pending {
                                 vehicle: None,
+                                local_vehicle: false,
                                 due: c.time,
                                 actor: Some(aid),
                                 part: None,
@@ -10343,10 +10358,12 @@ fn fly(
                 // the host's world alone damages.
                 if shooter == FormId::PLAYER_REF && (!r.is_dynamic() || follows_host_destruction(script.as_deref(), &sim, r)) {
                     if let Some(out) = stats.relay.as_mut() {
-                        let (ap, _) = hit_perks(script.as_deref_mut(), &mut sim, shooter, id, None);
-                        let d = damage::hit(&c.rules, &c.tuning, &h, &a, &Target::default(), &ap, &NoPerks, roll);
-                        let more = HitMore { ammo: shot_ammo, hit_pos: Some(p.point), hit_dir: fnv_game::combat::unit_hit_dir(p.dir), ..HitMore::default() };
-                        out.push(RelayedHit { target: r, dealt: d.dealt, weapon: Some(id), location: OBJECT_LOCATION, critical: false, power: false, limb: None, more });
+                        if !p.local_vehicle {
+                            let (ap, _) = hit_perks(script.as_deref_mut(), &mut sim, shooter, id, None);
+                            let d = damage::hit(&c.rules, &c.tuning, &h, &a, &Target::default(), &ap, &NoPerks, roll);
+                            let more = HitMore { ammo: shot_ammo, hit_pos: Some(p.point), hit_dir: fnv_game::combat::unit_hit_dir(p.dir), ..HitMore::default() };
+                            out.push(RelayedHit { target: r, dealt: d.dealt, weapon: Some(id), location: OBJECT_LOCATION, critical: false, power: false, limb: None, more });
+                        }
                         let impulse = vec::scale(p.dir, p.force * OBJECT_PUSH * phys.world.params.units_per_metre);
                         phys.world.push_ref(obj as u32, p.point, impulse, OBJECT_PUSH_MAX_SPEED);
                         continue;
@@ -10364,7 +10381,7 @@ fn fly(
                 // A destructible object takes the hit's damage (no armour) (step C7).
                 let (ap, _) = hit_perks(script.as_deref_mut(), &mut sim, shooter, id, None);
                 let d = damage::hit(&c.rules, &c.tuning, &h, &a, &Target::default(), &ap, &NoPerks, roll);
-                let target = p.vehicle.map_or(r, |hit| FormId(hit.reference));
+                let target = p.vehicle.filter(|hit| hit.shot_box).map_or(r, |hit| FormId(hit.reference));
                 let mut dealt = resolve_projectile_vats_weakpoint_damage(c.phase4b.as_ref(), &p.by, target, d.dealt);
                 if let Some((scaled, _)) = c
                     .phase4c_world

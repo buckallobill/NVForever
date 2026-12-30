@@ -2480,9 +2480,22 @@ impl Queries<'_> {
         filter: &Filter,
         shooter: Option<u32>,
     ) -> Option<RayHit> {
+        self.shot_ray_with_source(origin, direction, reach, filter, shooter)
+            .map(|(hit, _)| hit)
+    }
+
+    /// As [`Self::shot_ray`], with a flag set only when an extra box won the ray.
+    pub fn shot_ray_with_source(
+        &self,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        reach: f32,
+        filter: &Filter,
+        shooter: Option<u32>,
+    ) -> Option<(RayHit, bool)> {
         let found = self.ray(origin, direction, reach, filter);
         if self.world.shot_boxes.is_empty() {
-            return found;
+            return found.map(|hit| (hit, false));
         }
         let ray = Ray::new(
             vec3(origin) * self.world.k,

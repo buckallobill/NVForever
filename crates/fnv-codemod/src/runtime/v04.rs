@@ -1612,10 +1612,12 @@ impl vehicle_shot_boxes::Host for Data {
             .collect();
         crate::phase2d::validate_shot_boxes(&boxes).map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
-        self.scope.state().record_phase2d_command(
+        if !self.scope.state().record_phase2d_command(
             &owner,
             crate::phase2d::Phase2dCommand::SetShotBoxes { vehicle_key, boxes },
-        );
+        ) {
+            return Err(failed("per-call command queue is full"));
+        }
         Ok(())
     }
 }

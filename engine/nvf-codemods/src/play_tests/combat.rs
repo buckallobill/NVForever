@@ -9,11 +9,10 @@ fn vehicle_bridge() -> crate::codemod_p4b::Phase4bBridge {
     bridge
 }
 
-#[test]
-fn shot_box_applies_the_selected_vehicle_part_before_reporting_damage() {
+fn vehicle_with_part() -> (crate::codemod_p4b::Phase4bBridge, fnv_codemod::owned_handles::HandleToken) {
     use fnv_codemod::modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind};
     use fnv_codemod::owned_handles::HandleToken;
-    use fnv_codemod::phase4b::{EventV04, Phase4bCommand, Phase4bHost, VatsPartSpec, VatsTarget};
+    use fnv_codemod::phase4b::{Phase4bCommand, Phase4bHost, VatsPartSpec, VatsTarget};
 
     let bridge = vehicle_bridge();
     let part = HandleToken::new(21).unwrap();
@@ -33,6 +32,27 @@ fn shot_box_applies_the_selected_vehicle_part_before_reporting_damage() {
             destructible: true,
         },
     }).unwrap();
+    (bridge, part)
+}
+
+#[test]
+fn ordinary_chassis_hit_does_not_damage_the_query_weakpoint() {
+    use fnv_codemod::owned_handles::HandleToken;
+    use fnv_codemod::phase4b::VatsTarget;
+
+    let (bridge, part) = vehicle_with_part();
+    vehicle_hits::check_chassis(combat_hooks_from_p4b(bridge.clone()), part.get());
+    assert!(bridge.drain_events().is_empty());
+    let parts = bridge.vats_parts_for_target(VatsTarget::Vehicle(HandleToken::new(11).unwrap()));
+    assert_eq!(parts[0].0, part);
+    assert_eq!(parts[0].1.hp, 100.0);
+}
+
+#[test]
+fn shot_box_applies_the_selected_vehicle_part_before_reporting_damage() {
+    use fnv_codemod::phase4b::EventV04;
+
+    let (bridge, part) = vehicle_with_part();
     let reported = vehicle_hits::check_part(combat_hooks_from_p4b(bridge.clone()), part.get());
     let events = bridge.drain_events();
     let [EventV04::VatsPartHit { damage, remaining_hp, .. }] = events.as_slice() else {

@@ -86,18 +86,20 @@ impl LiveProjectile {
     where
         I: IntoIterator<Item = (u32, [f32; 3])>,
     {
-        let vehicle = match (hit.map(|h| h.owner), vehicles) {
-            (Some(fnv_phys::Owner::Ref { form_id, .. }), Some(bridge)) => bridge.vehicle_token_for_hit(form_id),
-            _ => None,
-        };
         let normal = hit.map_or(Vec3::ZERO, |h| Vec3::from_array(h.normal).normalize_or_zero());
         let bounce = self.bounces_left > 0 && normal.length_squared() > 0.5;
         let contact = hit.map_or(self.pos + step, |h| Vec3::from_array(h.point));
-        // Preserve the original wall-bounce segment. For a vehicle, compare against
-        // the actual contact point before consuming the bounce or the first hit.
-        let next_pos = if bounce { contact + normal * 4.0 } else { contact };
-        let end = if vehicle.is_some() { contact } else { next_pos };
-        if hit.is_none() || bounce || vehicle.is_some() {
+        // [design] A solid detonation ends the step. A bounce consumes its charge
+        // before the torso sweep, whose endpoint is offset from the surface.
+        let end = if bounce {
+            self.bounces_left -= 1;
+            let reflected = self.vel - 2.0 * self.vel.dot(normal) * normal;
+            self.vel = reflected * 0.85;
+            contact + normal * 4.0
+        } else {
+            contact
+        };
+        if hit.is_none() || bounce {
             let radius = step.length() * 0.5 + PROJECTILE_ACTOR_HIT_RADIUS + ACTOR_TORSO_Z_OFFSET;
             let mut best: Option<(f32, u32)> = None;
             for (id, feet) in nearby((self.pos + end) * 0.5, radius) {
@@ -107,10 +109,6 @@ impl LiveProjectile {
                 let Some(t) = segment_hits_actor_torso(self.pos, end, feet, PROJECTILE_ACTOR_HIT_RADIUS) else {
                     continue;
                 };
-                // The torso helper clamps projections beyond the vehicle to the endpoint.
-                if vehicle.is_some() && (t >= 1.0 || self.pos.distance_squared(end) <= 1e-6) {
-                    continue;
-                }
                 if best.is_none_or(|(prev, _)| t < prev) {
                     best = Some((t, id));
                 }
@@ -121,7 +119,11 @@ impl LiveProjectile {
             }
         }
 
-        self.pos = next_pos;
+        self.pos = end;
+        let vehicle = match (hit.map(|h| h.owner), vehicles) {
+            (Some(fnv_phys::Owner::Ref { form_id, .. }), Some(bridge)) => bridge.vehicle_token_for_hit(form_id),
+            _ => None,
+        };
         if let (false, Some(token), Some(hit)) = (self.hit_vehicle, vehicle, hit) {
             // Count this contact even if no owner is listening yet.
             self.hit_vehicle = true;
@@ -142,11 +144,6 @@ impl LiveProjectile {
                     },
                 ));
             }
-        }
-        if bounce {
-            self.bounces_left -= 1;
-            let reflected = self.vel - 2.0 * self.vel.dot(normal) * normal;
-            self.vel = reflected * 0.85;
         }
         (hit.is_some() && !bounce, None)
     }
@@ -802,36 +799,45 @@ mod tests {
     }
 
     #[test]
-    fn a_closer_torso_prevents_vehicle_contact_with_or_without_a_bounce() {
+    fn vehicle_binding_preserves_solid_detonation_and_bounce_torso_sweep() {
         let mut world = fnv_phys::PhysWorld::new(Default::default());
         let bridge = Phase4bBridge::new();
         let id = VEHICLE_PHYS_ID_BASE + 1;
         vehicle(&mut world, id, 150.0);
         bridge.bind_vehicle_ref(HandleToken::new(1).unwrap(), 31);
         bridge.bind_vehicle_body(id, 31);
-        let mut hooks = Phase2bEventQueue::default();
-        hooks.subscribe("owner", Phase2bHook::VehicleHit);
-        for bounces in [0, 1] {
+        let step = Vec3::X * 300.0;
+        let hit = projectile(60.0).sweep_world(&mut world, Vec3::X, 300.0).unwrap();
+        let contact = Vec3::from_array(hit.point);
+        for listening in [false, true] {
+            let mut hooks = Phase2bEventQueue::default();
+            if listening {
+                hooks.subscribe("owner", Phase2bHook::VehicleHit);
+            }
             let mut p = projectile(60.0);
-            p.bounces_left = bounces;
-            let hit = p.sweep_world(&mut world, Vec3::X, 300.0).unwrap();
-            let step = Vec3::X * 300.0;
             let result = p.finish_step(step, Some(hit), Some(&bridge), Some(&mut hooks), |_, _| {
                 [(17, [60.0, 30.0, 12.0])]
             });
-            assert_eq!(result, (true, Some(17)));
-            assert!(hooks.is_empty());
-            assert!(!p.hit_vehicle);
-            assert_eq!(p.bounces_left, bounces);
+            assert_eq!(result, (true, None));
+            assert_eq!(p.pos, contact);
+            assert!(p.hit_vehicle);
+            assert_eq!(hooks.drain().len(), usize::from(listening));
 
-            // A torso behind the face but within the endpoint radius loses.
-            let mut p = projectile(60.0);
-            p.bounces_left = bounces;
-            let result = p.finish_step(step, Some(hit), Some(&bridge), Some(&mut hooks), |_, _| {
-                [(17, [hit.point[0] + 10.0, 30.0, 12.0])]
-            });
-            assert_eq!(result, (bounces == 0, None));
-            assert_eq!(hooks.drain().len(), 1);
+            // The sweep includes a torso within radius of its offset endpoint,
+            // even when its centre projects past the face.
+            for x in [60.0, hit.point[0] + 10.0] {
+                let mut p = projectile(60.0);
+                p.bounces_left = 1;
+                let result = p.finish_step(step, Some(hit), Some(&bridge), Some(&mut hooks), |_, _| {
+                    [(17, [x, 30.0, 12.0])]
+                });
+                assert_eq!(result, (true, Some(17)));
+                assert!((p.pos.x - x.min(contact.x - 4.0)).abs() < 0.001);
+                assert_eq!(p.bounces_left, 0);
+                assert!(p.vel.x < 0.0);
+                assert!(!p.hit_vehicle);
+                assert!(hooks.is_empty());
+            }
         }
     }
 

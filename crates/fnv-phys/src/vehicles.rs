@@ -557,6 +557,11 @@ impl PhysWorld {
         true
     }
 
+    /// [design] A local vehicle body or one of its query colliders has no peer reference.
+    pub fn is_vehicle_ref(&self, id: u32) -> bool {
+        self.vehicles.contains_key(&id) || self.vehicles.values().any(|v| v.own_refs.contains(&id))
+    }
+
     /// `found`, or the shot box `ray` (physics units, `reach` game units long) meets before it.
     /// All boxes of a vehicle are passed by the fire of who sits in it, by a ray that starts in
     /// one of them, and by one that would strike somebody sitting there: they shield nobody.
@@ -567,7 +572,7 @@ impl PhysWorld {
         filter: &Filter,
         shooter: Option<u32>,
         found: Option<crate::RayHit>,
-    ) -> Option<crate::RayHit> {
+    ) -> Option<(crate::RayHit, bool)> {
         let struck = found.and_then(|h| match h.owner {
             Owner::Actor { form_id, .. } => Some(form_id),
             // The player's own capsule.
@@ -575,7 +580,7 @@ impl PhysWorld {
             Owner::Character { id } => Some(id),
             _ => None,
         });
-        let mut best = found;
+        let mut best = found.map(|hit| (hit, false));
         for (&id, boxes) in &self.shot_boxes {
             let Some(v) = self.vehicles.get(&id) else {
                 continue;
@@ -614,10 +619,10 @@ impl PhysWorld {
                     continue;
                 };
                 let distance = t / self.k;
-                if distance > reach || best.is_some_and(|b| b.distance <= distance) {
+                if distance > reach || best.is_some_and(|(b, _)| b.distance <= distance) {
                     continue;
                 }
-                best = Some(crate::RayHit {
+                let hit = crate::RayHit {
                     owner: Owner::Ref {
                         form_id: id,
                         object: 0,
@@ -628,7 +633,8 @@ impl PhysWorld {
                     normal: crate::convert::arr3(pose.rotation * normal),
                     material: self.material_of(v.collider, 0),
                     shell: self.shell_of(v.collider),
-                });
+                };
+                best = Some((hit, true));
             }
         }
         best

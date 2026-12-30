@@ -274,7 +274,7 @@ pub mod vehicle_hits {
     pub const REPLACEMENT: u32 = CAR_B.0;
     pub const BODY: u32 = fnv_phys::vehicles::VEHICLE_PHYS_ID_BASE + 1;
 
-    fn vehicle_app(hooks: CodemodCombatHooks) -> App {
+    fn vehicle_app(hooks: CodemodCombatHooks, with_boxes: bool) -> App {
         use fnv_phys::vehicles::{DriveKind, ShotBox, VehicleSpawnSpec};
 
         let mut a = make_app();
@@ -284,22 +284,27 @@ pub mod vehicle_hits {
             phys.world.add_vehicle(BODY, VehicleSpawnSpec {
                 drive_kind: DriveKind::Wheeled,
                 mass: 900.0,
-                half_extents: [30.0; 3],
+                half_extents: if with_boxes { [30.0; 3] } else { [30.0, 60.0, 30.0] },
                 com_offset: [0.0; 3],
                 wheels: vec![],
                 tuning: Default::default(),
                 position: [0.0; 3],
                 rotation: [0.0, 0.0, 0.0, 1.0],
             }).unwrap();
-            assert!(phys.world.set_vehicle_shot_boxes(BODY, &[ShotBox {
-                center: [0.0, -90.0, 0.0],
-                half_extents: [10.0; 3],
-            }]));
+            assert!(phys.world.set_vehicle_own_refs(BODY, [REFERENCE]));
+            if with_boxes {
+                assert!(phys.world.set_vehicle_shot_boxes(BODY, &[ShotBox {
+                    center: [0.0, -90.0, 0.0],
+                    half_extents: [10.0; 3],
+                }]));
+            }
             phys.world.update_queries();
         }
-        let mut queue = Phase2bEventQueue::default();
-        queue.subscribe("owner", Phase2bHook::VehicleHit);
-        a.insert_resource(queue);
+        if with_boxes {
+            let mut queue = Phase2bEventQueue::default();
+            queue.subscribe("owner", Phase2bHook::VehicleHit);
+            a.insert_resource(queue);
+        }
         {
             let mut c = a.world_mut().resource_mut::<Combat>();
             c.phase4b = Some(hooks);
@@ -319,8 +324,24 @@ pub mod vehicle_hits {
         setup(f);
     }
 
+    pub fn check_chassis(hooks: CodemodCombatHooks, part: u64) {
+        // No extra boxes or subscription. The chassis extends past the query at y = -40.
+        let mut a = vehicle_app(hooks, false);
+        vehicle_round(&mut a, 1, |f| {
+            f.p.hitscan = true;
+            f.by.vats_weakpoint = Some((REFERENCE, part));
+        });
+        let _ = step(&mut a, 0.05);
+        let pending = &a.world().resource::<Combat>().pending;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].object, Some(u64::from(BODY)));
+        a.world_mut().resource_mut::<Combat>().time += 1.0;
+        let _ = step(&mut a, 0.05);
+        assert_eq!(a.world().resource::<CombatStats>().world_hits, 1);
+    }
+
     pub fn check_part(hooks: CodemodCombatHooks, part: u64) -> f32 {
-        let mut a = vehicle_app(hooks);
+        let mut a = vehicle_app(hooks, true);
         vehicle_round(&mut a, 1, |f| f.p.motion = Motion::Beam);
         vehicle_round(&mut a, 2, |f| {
             f.p.motion = Motion::Beam;
@@ -337,19 +358,46 @@ pub mod vehicle_hits {
     }
 
     pub fn check_authority(hooks: CodemodCombatHooks) {
-        let mut a = vehicle_app(hooks);
+        let mut a = vehicle_app(hooks, true);
         for guest in [false, true] {
+            let before = a.world().resource::<CombatStats>().world_hits;
             a.world_mut().resource_mut::<CombatStats>().relay = guest.then(Vec::new);
             for id in 1..=2 {
                 vehicle_round(&mut a, id, |f| {
                     f.p.motion = Motion::Beam;
+                    f.p.range = 120.0; // Reaches only the extra box.
                     f.by.harmless = id == 1;
                 });
             }
             let _ = step(&mut a, 0.05);
             let hits = a.world_mut().resource_mut::<Phase2bEventQueue>().drain();
+            assert_eq!(a.world().resource::<CombatStats>().world_hits, before + 1);
             if guest {
                 assert!(hits.is_empty());
+                assert!(a.world().resource::<CombatStats>().relay.as_ref().unwrap().is_empty());
+
+                // Past the extra box, the vehicle's ordinary query is local too.
+                vehicle_round(&mut a, 3, |f| {
+                    f.p.motion = Motion::Beam;
+                    f.p.pos[0] = 20.0;
+                    f.origin = f.p.pos;
+                });
+                let _ = step(&mut a, 0.05);
+                let stats = a.world().resource::<CombatStats>();
+                assert_eq!(stats.world_hits, before + 2);
+                assert!(stats.relay.as_ref().unwrap().is_empty());
+
+                // A shot at the other, placed car must still reach the host.
+                vehicle_round(&mut a, 4, |f| {
+                    f.p.motion = Motion::Beam;
+                    f.p.pos[0] = 150.0;
+                    f.origin = f.p.pos;
+                });
+                let _ = step(&mut a, 0.05);
+                let relay = a.world().resource::<CombatStats>().relay.as_ref().unwrap();
+                assert_eq!(relay.len(), 1);
+                assert_eq!(relay[0].target, CAR_B);
+                assert!(relay[0].dealt > 0.0);
             } else {
                 let [Phase2bEvent::VehicleHit(11, harmless), Phase2bEvent::VehicleHit(11, damaging)] = hits.as_slice() else {
                     panic!("expected both beam contacts");
@@ -363,7 +411,7 @@ pub mod vehicle_hits {
     }
 
     pub fn check_replacement(hooks: CodemodCombatHooks, replace: impl FnOnce()) {
-        let mut a = vehicle_app(hooks);
+        let mut a = vehicle_app(hooks, true);
         vehicle_round(&mut a, 1, |f| f.p.hitscan = true);
         let _ = step(&mut a, 0.05);
         let pending = &a.world().resource::<Combat>().pending;

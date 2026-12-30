@@ -2425,19 +2425,24 @@ impl events_v02::Host for Data {
         let kind = phase2b::EventKindV02::VehicleHit;
         let owner = self.scope.owner.clone();
         let command = if enabled {
-            self.extensions.events_v02_mask |= kind.bit();
             Phase2bCommand::SubscribeEventV02 {
                 owner: owner.clone(),
                 kind,
             }
         } else {
-            self.extensions.events_v02_mask &= !kind.bit();
             Phase2bCommand::UnsubscribeEventV02 {
                 owner: owner.clone(),
                 kind,
             }
         };
-        self.scope.state().record_phase2b_command(&owner, command);
+        if !self.scope.state().record_phase2b_command(&owner, command) {
+            return Err(p2b_host_err("per-call command queue is full".into()));
+        }
+        if enabled {
+            self.extensions.events_v02_mask |= kind.bit();
+        } else {
+            self.extensions.events_v02_mask &= !kind.bit();
+        }
         Ok(())
     }
 

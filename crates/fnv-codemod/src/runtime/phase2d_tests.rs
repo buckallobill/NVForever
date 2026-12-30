@@ -413,6 +413,52 @@ function-prefix = "P2d_"
 }
 
 #[test]
+fn full_callback_rejects_vehicle_subscription_changes_and_box_clears() {
+    use super::v02::events_v02::Host as _;
+    use super::v04::vehicle_shot_boxes::Host as _;
+    use crate::phase2b::{EventKindV02, RecordingPhase2bHost};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let _ = p2d_package(path, ID, Guest::Luau, r#""vehicles.control", "events""#);
+    let manifest = path.join("codemod.toml");
+    let source = fs::read_to_string(&manifest).unwrap();
+    fs::write(manifest, source.replace("api = \"0.2\"", "api = \"0.4\"")).unwrap();
+    fs::write(path.join("main.luau"), "function on_init() end\n").unwrap();
+    let pkg = Package::open(path).unwrap();
+    let world = WorldFixture::new();
+    let mut h = host();
+    let events = Arc::new(RecordingPhase2bHost::default());
+    let vehicles = Arc::new(RecordingPhase2dHost::default());
+    h.set_phase2b_host(events.clone()).unwrap();
+    h.set_phase2d_host(vehicles.clone()).unwrap();
+    h.load_package_in_game(&pkg, path, None, &mut world.game()).unwrap();
+    let data = h.mods[0].gameplay.as_mut().unwrap().store.data_mut();
+    let _ = events.take_actions();
+    let bit = EventKindV02::VehicleHit.bit();
+    for enabled in [true, false] {
+        data.scope.begin();
+        for _ in 0..4096 {
+            data.set_vehicle_hit_subscription(enabled).unwrap();
+        }
+        let mask = data.extensions.events_v02_mask;
+        assert_eq!(mask & bit != 0, enabled);
+        let error = data.set_vehicle_hit_subscription(!enabled).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Failed);
+        assert_eq!(data.extensions.events_v02_mask, mask);
+        let error = data.set_shot_boxes("b".into(), vec![]).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Failed);
+        data.scope.commit();
+        assert_eq!(events.take_actions().len(), 4096);
+        assert!(normalize_commands(&vehicles.snapshot()).is_empty());
+    }
+    data.scope.begin();
+    data.set_shot_boxes("b".into(), vec![]).unwrap();
+    data.scope.commit();
+    assert_eq!(normalize_commands(&vehicles.snapshot()), ["boxes:0"]);
+}
+
+#[test]
 fn shot_boxes_validate_before_commit_in_luau_v04() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();

@@ -2010,11 +2010,8 @@ impl ScopeState {
             .is_some_and(|tx| tx.actions.len() >= MAX_TRANSACTION_ACTIONS)
     }
 
-    fn push_bounded_action(owner: &OwnerScope, transaction: &mut Transaction, action: ScopeAction) {
-        Self::try_push_bounded_action(owner, transaction, action);
-    }
-
-    fn try_push_bounded_action(
+    /// Whether the command was queued. A full queue drops it.
+    fn push_bounded_action(
         owner: &OwnerScope,
         transaction: &mut Transaction,
         action: ScopeAction,
@@ -2044,13 +2041,14 @@ impl ScopeState {
         false
     }
 
-    pub(super) fn record_phase2b_command(&mut self, owner: &OwnerScope, command: Phase2bCommand) {
+    pub(super) fn record_phase2b_command(&mut self, owner: &OwnerScope, command: Phase2bCommand) -> bool {
         match self.open.get_mut(owner) {
             Some(transaction) => match command {
                 Phase2bCommand::Prompt {
                     load_ordinal, spec, ..
                 } => {
                     transaction.prompt = Some((load_ordinal, spec));
+                    true
                 }
                 other => Self::push_bounded_action(owner, transaction, ScopeAction::Phase2b(other)),
             },
@@ -2058,13 +2056,16 @@ impl ScopeState {
                 if let Some(phase2b) = &self.phase2b {
                     phase2b.apply_action(Phase2bAction::Command(command));
                 }
+                true
             }
         }
     }
 
     pub(super) fn record_phase2b1_command(&mut self, owner: &OwnerScope, command: Phase2b1Command) {
         match self.open.get_mut(owner) {
-            Some(transaction) => Self::push_bounded_action(owner, transaction, ScopeAction::Phase2b1(command)),
+            Some(transaction) => {
+                Self::push_bounded_action(owner, transaction, ScopeAction::Phase2b1(command));
+            }
             None => {
                 if let Some(phase2b1) = &self.phase2b1 {
                     phase2b1.apply_action(Phase2b1Action::Command(command));
@@ -2200,7 +2201,7 @@ impl ScopeState {
                 transaction.rollback_on_script_error = true;
             }
             let action = ScopeAction::Phase2c(command);
-            return Self::try_push_bounded_action(owner, transaction, action);
+            return Self::push_bounded_action(owner, transaction, action);
         }
         if let Some(phase2c) = &self.phase2c {
             phase2c.apply_actions(&[Phase2cAction::Command(command)]);
@@ -2215,7 +2216,9 @@ impl ScopeState {
         command: Phase2c1Command,
     ) {
         match self.open.get_mut(owner) {
-            Some(transaction) => Self::push_bounded_action(owner, transaction, ScopeAction::Phase2c1(command)),
+            Some(transaction) => {
+                Self::push_bounded_action(owner, transaction, ScopeAction::Phase2c1(command));
+            }
             None => {
                 if let Some(phase2c1) = &self.phase2c1 {
                     phase2c1.apply_actions(&[Phase2c1Action::Command(command)]);
@@ -2268,7 +2271,7 @@ impl ScopeState {
         &mut self,
         owner: &OwnerScope,
         command: Phase2dCommand,
-    ) {
+    ) -> bool {
         match self.open.get_mut(owner) {
             Some(transaction) => {
                 if let Phase2dCommand::SpawnVehicle { token, .. } = &command {
@@ -2281,7 +2284,7 @@ impl ScopeState {
                         owner: owner.clone(),
                         command,
                     },
-                );
+                )
             }
             None => {
                 if let Some(phase2d) = &self.phase2d {
@@ -2290,6 +2293,7 @@ impl ScopeState {
                         command,
                     }]);
                 }
+                true
             }
         }
     }
