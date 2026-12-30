@@ -199,8 +199,22 @@ pub struct Tables {
     pub names: HashMap<u8, String>,
     /// The host: each guest's actor in this world (the reference), when it has one.
     pub actors: HashMap<u8, u32>,
+    /// A fresh address for each current chat participant, paired with its wire name.
+    pub whisper_keys: nvf_coop::net::ChatRoster,
+    /// The ordered stream from the host restarted. Old fragments cannot cross it.
+    pub chat_stream_reset: bool,
+    /// The host owes the negotiated guests an updated address list.
+    pub whisper_sync: bool,
+    /// Retry only the guests whose reliable stream refused the roster.
+    pub whisper_pending: Vec<u8>,
+    /// Public parts already admitted when a slot was retired, before any replacement's parts.
+    pub chat_departures: Vec<crate::coop_chat::Departure>,
     /// The host: each guest's place by the pose the host heard (space, feet).
     pub spots: HashMap<u8, (u32, [f32; 3])>,
+    /// The host: chat positions for peers that are connected and out of loading screens.
+    pub chat_spots: HashMap<u8, (u32, [f32; 3])>,
+    /// Slots that changed hands since chat last ran, even if the names match.
+    pub chat_resets: std::collections::BTreeSet<u8>,
     /// Negotiated text chat (`nvf_coop::net::CHAT_FEATURE`) is active with our peer link
     /// (for a host, host supports chat; for a guest, host agreed on feature 8124).
     pub chat: bool,
@@ -264,6 +278,19 @@ pub struct Tables {
 }
 
 impl Tables {
+    /// The host knows each agreement. A guest waits for the host's addressed roster.
+    pub fn can_whisper(&self, id: u8) -> bool {
+        if !self.chat || self.me == Some(id) || (self.host && !self.chat_peers.contains(&id)) {
+            return false;
+        }
+        let Some((_, name)) = self.whisper_keys.get(&id) else { return false };
+        // The host keeps the raw wire name. An unnamed guest has a numbered Social row.
+        if self.host && name.is_empty() {
+            return self.names.get(&id) == Some(&trf("Player {n}", &[("n", &(u16::from(id) + 1))]));
+        }
+        self.names.get(&id) == Some(name)
+    }
+
     /// A co-op session is on, from what this game may have of it (`None`: no co-op side in
     /// this app). The social layer (the emote wheel, pings, name tags, the interaction
     /// wheel, one talk per NPC) works only then [owner decision 2026-11-28, #4875: nothing
@@ -482,6 +509,26 @@ impl<'a> R<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_known_chat_recipient_can_be_selected_for_a_whisper() {
+        let mut t = Tables { chat: true, host: true, me: Some(0), ..default() };
+        t.names.insert(2, "Bo".into());
+        assert!(!t.can_whisper(2));
+        t.chat_peers.push(2);
+        assert!(!t.can_whisper(2));
+        t.whisper_keys.insert(2, (12, "Cy".into()));
+        assert!(!t.can_whisper(2), "the Social row still names the old run");
+        t.whisper_keys.insert(2, (12, "Bo".into()));
+        assert!(t.can_whisper(2));
+        t.host = false;
+        t.whisper_keys.clear();
+        assert!(!t.can_whisper(2));
+        t.whisper_keys.insert(2, (12, "Bo".into()));
+        assert!(t.can_whisper(2));
+        t.names.insert(2, "Cy".into());
+        assert!(!t.can_whisper(2));
+    }
 
     #[test]
     fn actions_go_out_only_in_a_session_and_come_in_by_game() {
