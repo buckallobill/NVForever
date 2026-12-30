@@ -7,8 +7,8 @@
 //! world first (`checks::loot`: loaded, a container not locked or an actor that is dead, in the
 //! guest's space within reach), then decided by `nvf_coop::loot::Shared` against what the
 //! container holds right now ([`Inventories`]). What the host's own player (or a script) takes
-//! goes to the guests looking at it by a sweep each frame. Switched off, every open and request
-//! is ignored and every guest is let go.
+//! goes to the guests looking at it by a sweep each frame. Switched off, opens are ignored and outstanding
+//! requests are refused so the guest can settle its inventory.
 //!
 //! **A guest** opens its container menu on its own copy at once, and `nvf_coop::loot::Guest`
 //! keeps what the host confirmed, what it asked for since and what its copy shows. Each frame
@@ -24,7 +24,7 @@
 //! then takes the copy as it is ([`flush`], [`resync`]).
 //!
 //! Not a game's own business: nothing here runs without a lobby, and a game with the switch
-//! off (the host's word for a guest) does nothing. What the original's scripts see of a
+//! off (the host's word for a guest) only settles earlier requests. What the original's scripts see of a
 //! guest's take (an OnRemove, a theft's crime) is the guest's own game's as before; the host's
 //! world applies the move as a plain add and remove (no scripts), so a host with a script on
 //! the container is not told of a guest's take.
@@ -51,7 +51,7 @@ pub(super) struct State {
 }
 
 impl State {
-    /// Forget the guests' views (the stream starts again, or the switch went off).
+    /// Forget the guests' views when the stream ends or starts again.
     pub fn reset(&mut self) {
         self.shared = wire::Shared::default();
         self.guest.clear();
@@ -123,13 +123,27 @@ pub(super) fn tick(
     mut active: Option<ResMut<ActiveMenu>>,
     lobby: Option<Res<LobbySettings>>,
     mut picked: MessageReader<nvf_play::RefChanged>,
+    mut taken: MessageReader<nvf_play::crime::ItemsTaken>,
+    mut history: Option<ResMut<nvf_play::save::GuestLoot>>,
     time: Res<Time>,
 ) {
     let coop = &mut *coop;
-    let on = is_on(lobby.as_deref());
+    // Replication may already have heard "off". Do not submit this frame's
+    // moves against the previous row. The opposite switch still finishes the
+    // private receipts below before lobby sync.
+    let heard = coop.host_lobby.as_ref().and_then(|rows| rows.iter().rev().find(|(k, _)| k == KEY)).map(|(_, v)| v.as_str());
+    let on = is_on(lobby.as_deref()) && !(coop.is_guest() && heard == Some("0"));
     // The replication reads this for the world's items (`Repl::shared_items`).
     coop.repl.shared_items = on && coop.link.is_some();
     let picks: Vec<u32> = picked.read().filter(|c| c.taker == Some(FormId::PLAYER_REF.0) && !c.restored && !c.bought).map(|c| c.form_id).collect();
+    // Save only receipts already visible to this reader when the host turns
+    // sharing on. Keep this boundary by reference, as for submitted pickups.
+    if !on && (!picks.is_empty() || !taken.is_empty()) && heard == Some("1") {
+        if let Some(loot) = history.as_deref_mut() {
+            loot.closing_pickups(picks.iter().copied().chain(taken.read().map(|t| t.container.0)));
+        }
+    }
+    taken.clear();
     let Some(link) = coop.link.as_ref() else {
         if !coop.repl.loot_in.is_empty() {
             coop.repl.loot_in.clear();
@@ -144,9 +158,9 @@ pub(super) fn tick(
         let dead = |x: FormId| script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_dead(x) || rt.game.starts_dead(x));
         host_tick(link, &mut coop.repl.loot, &mut coop.checks, &guests, &mut sim, active.as_deref_mut(), &dead, on, inbox, time.elapsed_secs());
     } else {
-        guest_tick(link, &mut coop.repl.loot, &mut sim, active.as_deref_mut(), on, inbox);
+        guest_tick(link, &mut coop.repl.loot, &mut sim, active.as_deref_mut(), on, inbox, history.as_deref_mut());
         if on {
-            ask_for_pickups(link, &mut coop.repl, &mut sim, &picks, time.elapsed_secs());
+            ask_for_pickups(link, &mut coop.repl, &mut sim, &picks, time.elapsed_secs(), history);
         }
     }
 }
@@ -180,8 +194,11 @@ fn take_world_picks(r: &mut replication::Repl, sim: &mut nvf_play::sim::SimState
     ask
 }
 
-fn ask_for_pickups(link: &Link, r: &mut replication::Repl, sim: &mut nvf_play::sim::SimState, picks: &[u32], now: f32) {
+fn ask_for_pickups(link: &Link, r: &mut replication::Repl, sim: &mut nvf_play::sim::SimState, picks: &[u32], now: f32, mut history: Option<ResMut<nvf_play::save::GuestLoot>>) {
     for k in take_world_picks(r, sim, picks, now) {
+        if let Some(loot) = history.as_deref_mut() {
+            loot.submitted_pickup(k);
+        }
         // A full stream refuses it; the stream starts again and resends the whole state.
         let _ = link.send_reliable(None, nvf_coop::repl::pack_loose(&nvf_coop::repl::Loose::Took { reference: k }));
     }
@@ -197,13 +214,20 @@ fn host_tick(link: &Link, st: &mut State, checks: &mut checks::HostChecks, guest
 
 /// What the host answers and tells the guests, decided against its world (no sending).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn host_decide(st: &mut State, checks: &mut checks::HostChecks, guests: &[(u8, Place, [f32; 3])], sim: &mut nvf_play::sim::SimState, mut active: Option<&mut ActiveMenu>, dead: &dyn Fn(FormId) -> bool, on: bool, inbox: Vec<(u8, Loot)>, now: f32) -> Vec<Out> {
+pub(super) fn host_decide(st: &mut State, checks: &mut checks::HostChecks, guests: &[(u8, Place, [f32; 3])], sim: &mut nvf_play::sim::SimState, mut active: Option<&mut ActiveMenu>, dead: &dyn Fn(FormId) -> bool, on: bool, inbox: Vec<(u8, Loot)>, now: f32) -> Vec<Out> {
     if !on {
-        // Off: nobody looks at anything, and what a guest asked is not heard.
+        // A request sent before the guest heard "off" still needs an answer.
+        // Refuse it without reading or changing the host's inventory.
         if st.shared.watched().next().is_some() {
             st.shared = wire::Shared::default();
         }
-        return Vec::new();
+        let mut out = Vec::new();
+        for (id, l) in inbox {
+            if let Loot::Request { reference, moves } = l {
+                out.extend(st.shared.refuse(id, reference, &moves));
+            }
+        }
+        return out;
     }
     let forms = sim.forms;
     let is_item = |b: u32| !is_clone_alias(FormId(b)) && forms.item(FormId(b)).is_some();
@@ -332,17 +356,20 @@ fn apply_fixes(st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Op
 }
 
 /// A guest: the host's switch and words, what its player did at the containers it has open.
-fn guest_tick(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Option<&mut ActiveMenu>, on: bool, inbox: Vec<(u8, Loot)>) {
-    let words: Vec<Loot> = inbox.into_iter().map(|(_, l)| l).collect();
+fn guest_tick(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Option<&mut ActiveMenu>, on: bool, inbox: Vec<(u8, Loot)>, mut history: Option<&mut nvf_play::save::GuestLoot>) {
     if !on {
-        st.guest.clear();
-        return;
+        // Close without reading private edits. Closed views keep pending asks
+        // and accept only their player corrections, never new container stock.
+        for reference in st.guest.open_ones().collect::<Vec<_>>() {
+            let _ = st.guest.close(reference);
+        }
     }
-    // The host's words first: the copies follow them, and the player's moves since the last
-    // read are read after.
-    for l in &words {
-        let fixes = st.guest.hear(l);
+    for (_, l) in inbox {
+        let fixes = st.guest.hear(&l);
         apply_fixes(st, sim, active.as_deref_mut(), &fixes);
+    }
+    if !on {
+        return;
     }
     // Any refused open stays intact and read-only: revert local edits before reading/closing.
     for reference in st.guest.open_ones().collect::<Vec<_>>() {
@@ -356,6 +383,12 @@ fn guest_tick(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, mu
         _ => None,
     });
     for l in guest_reads(st, sim, current) {
+        // Private history must never claim a take we submitted to the host.
+        if let (Loot::Request { reference, moves }, Some(loot)) = (&l, history.as_deref_mut()) {
+            if moves.iter().any(|&(_, n)| n < 0) {
+                loot.submitted_pickup(*reference);
+            }
+        }
         send(link, None, &l);
     }
 }
@@ -567,13 +600,13 @@ mod tests {
         assert_eq!(held(&mut sim, CAN).get(&CAPS), None, "nothing doubled, nothing lost");
     }
 
-    /// Off: nothing of a guest's is heard or answered, and the host's copy is untouched.
+    /// Off: opens are ignored and in-flight moves refused without changing the host.
     #[test]
-    fn off_nothing_is_shared_and_nothing_is_heard() {
+    fn off_nothing_is_shared_and_outstanding_requests_are_refused() {
         let mut sim = host_world();
         let mut st = State::default();
         let out = decide(&mut st, &mut sim, false, vec![(0, Loot::Open { reference: CAN }), (0, Loot::Request { reference: CAN, moves: vec![(CAPS, -100)] })]);
-        assert!(out.is_empty(), "no answer: the guest's own copy stays its own");
+        assert_eq!(out, vec![(0, Loot::Result { reference: CAN, moves: vec![(CAPS, -100, 0)] })]);
         assert_eq!(held(&mut sim, CAN).get(&CAPS), Some(&100));
         assert!(st.shared.watched().next().is_none());
         // On, then off again: the views end.
