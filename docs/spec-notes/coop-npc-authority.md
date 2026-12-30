@@ -40,12 +40,14 @@ MAX_UNACKED replies can wait for space. Discard them with that stream.
 [design] Copying counts must keep the guest's worn marks for equipment
 still on the list. Never add a missing item to recover its worn mark.
 
-[design] Lists settle sent pages in order. Match a refusal to the first sent
-page containing every refused move. Skip earlier unanswered pages without
-undoing them, since replies arrive in order. An unknown leader error with
-zero info ends the front sent page and reverses it if no refusal came first
-(older hosts). No page number distinguishes identical moves or the same
-error on a wheel command.
+[design] Number each opening and each page of moves. The host's answer
+repeats the page's number and names the refused moves, with the resulting
+list or alone when there is none. It settles only that page: undo the
+refused moves and let the rest stand. Ignore an answer whose number is not
+waiting, or that refuses a move the page did not have. An answer to a later
+page or a general command error settles nothing else. Until its answer
+comes, a closed pack's page keeps its units out of both inventories. Both
+games need required feature 10346 (see ../design/coop-net-core.md).
 
 [design] The host reviews the companion's equipment after a page changes
 its inventory. Only the host runs equipment events for this exchange.
@@ -53,8 +55,8 @@ its inventory. Only the host runs equipment events for this exchange.
 [design] Hold a reverse move until the earlier answer, letting other items
 through. If reversals or a full page window block the remaining moves
 after close and no pack answer comes for ten seconds, undo the unsent
-changes and allow another open. A late refusal still applies until a new
-opening list replaces the session.
+changes and allow another open. A late answer still applies after a new
+opening. Keep up to six older packs with unanswered pages for that.
 
 [design] Quest items and non-playable gear stay with their holder. Check
 both the guest's menu and the host's current flags before trading.

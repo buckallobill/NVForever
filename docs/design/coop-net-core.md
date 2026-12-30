@@ -49,6 +49,10 @@ queue. A UI-only change needs no wire declaration. Keep actual dependencies
   to land in either order but deliberately refuses mixed gameplay semantics.
   Check for overlapping tags and layouts even with a declaration. Reserve a
   new core bit for incompatible changes to the common baseline itself.
+  Companion packs (10346, revision 1) number each opening and page of moves
+  and return the refused moves with the companion's stock. This changes the
+  layout of four companion messages, `InvOpen`, `InvMoves`, `InvList` and
+  `InvRefused` (`engine/nvf-play/src/coop_companions.rs`).
 
 ### Join contract
 
