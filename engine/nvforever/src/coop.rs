@@ -255,6 +255,8 @@ pub const JOIN_PASSWORD_ENV: &str = "NVF_COOP_JOIN_PASSWORD";
 /// with (`nvf_coop::stack::Resume::to_text`): it goes straight back there before it asks
 /// by the lobby's code again ([`carry_join`], [`GoBack`]).
 pub const RESUME_ENV: &str = "NVF_COOP_RESUME";
+/// Last Party request of the character a guest load replaces.
+const PARTY_RESTORE_ENV: &str = "NVF_COOP_PARTY_RESTORE";
 /// A guest's run that a load started asks at the host's address for this long (seconds)
 /// before it joins by the lobby's code again [design: a host that is there answers within
 /// a second; an address that no longer leads to it (a router that forgot the path) never
@@ -644,6 +646,8 @@ pub(crate) struct Coop {
     checks: checks::HostChecks,
     /// The players' actions heard on the reliable stream, by sender (`social`).
     actions_in: Vec<(u8, Vec<u8>)>,
+    /// The host: guests that started over ([`guest_started_over`]), for [`social::pump`].
+    started_over: Vec<u8>,
     /// The duels and trades the host's checks know of (`social::Open`).
     social_open: social::Open,
     /// Shared progress's state on this side (`progress`).
@@ -776,6 +780,7 @@ impl Coop {
             sneak: Default::default(),
             checks: Default::default(),
             actions_in: Vec::new(),
+            started_over: Vec::new(),
             social_open: social::Open::default(),
             progress: Default::default(),
             story: Default::default(),
@@ -833,6 +838,11 @@ impl Plugin for CoopPlugin {
         std::env::remove_var(leave::NO_LOBBY_ENV);
         let join = carried_join();
         let resume = carried_resume();
+        let restore = std::env::var(PARTY_RESTORE_ENV).ok().and_then(|s| s.parse::<u32>().ok());
+        std::env::remove_var(PARTY_RESTORE_ENV);
+        if !ended && join.is_some() && restore.is_some() {
+            app.insert_resource(nvf_play::coop_party::PartyHandoff { restore, last: None });
+        }
         if ended {
             info!("co-op: the lobby ended in the run before: not hosting or joining");
         } else if let Some(port) = c.host {
@@ -1666,6 +1676,7 @@ impl Coop {
     /// the next frame, and their aims with them ([`draw`]).
     fn forget_peers(&mut self) {
         self.vacant_seats.clear();
+        self.started_over.clear();
         self.new_runs.clear();
         self.restarts.clear();
         self.told_again.clear();
@@ -2145,7 +2156,7 @@ fn tell_failed_join(mut coop: ResMut<Coop>, screen: Option<Res<nvf_play::lobby::
     }
 }
 
-fn hand_over_on_load(mut coop: ResMut<Coop>, handoff: Option<Res<crate::handoff::Handoff>>) {
+fn hand_over_on_load(mut coop: ResMut<Coop>, handoff: Option<Res<crate::handoff::Handoff>>, party: Option<Res<nvf_play::coop_party::PartyHandoff>>) {
     let Some(h) = handoff else { return };
     let coop = &mut *coop;
     // Split screen's lobby, for this PC only, is not handed over: the new run opens it
@@ -2170,9 +2181,13 @@ fn hand_over_on_load(mut coop: ResMut<Coop>, handoff: Option<Res<crate::handoff:
         connect::hand_over(coop);
     } else if h.leaving() && h.loading() && coop.is_guest() && !coop.handed_off {
         hand_over_join(coop);
+        if let Some(seq) = party.filter(|_| coop.handed_off).and_then(|p| p.last.or(p.restore)) {
+            std::env::set_var(PARTY_RESTORE_ENV, seq.to_string());
+        }
     } else if !h.leaving() && coop.handed_off && coop.joined_code.is_some() {
         // The new run did not take over: this one joins again.
         coop.handed_off = false;
+        std::env::remove_var(PARTY_RESTORE_ENV);
         let _ = carried_join();
         let code = coop.joined_code.clone().unwrap_or_default();
         if let Some(resume) = carried_resume() {
@@ -3274,6 +3289,14 @@ fn take_events(
         }
         if let Some(id) = guest_started_over(&e, is_host) {
             forget_player(&coop.social_open, id);
+            if let Some(t) = tables.as_deref_mut() {
+                t.party_downed.retain(|&guest| guest != id);
+            }
+            // Only actions after this event belong to the new occupant of the slot.
+            coop.actions_in.retain(|(from, item)| {
+                *from != id || nvf_coop::action::Action::decode(item).is_none_or(|a| a.game != nvf_play::coop_tables::game::PARTY)
+            });
+            coop.started_over.push(id);
             if seat_replaced(&mut coop.vacant_seats, &e) {
                 coop.new_runs.push(id);
             }
@@ -3350,6 +3373,9 @@ fn take_events(
                 }
             }
             Event::State { id, seq, state } => {
+                if let Some(t) = tables.as_deref_mut().filter(|_| is_host) {
+                    nvf_play::coop_party::note_pose(t, id, &state);
+                }
                 if coop.state_logged.get(&id).is_none_or(|&t| now - t >= STATE_LOG_EVERY) {
                     coop.state_logged.insert(id, now);
                     info!("co-op: {}", state_line(id, &state));
@@ -3860,6 +3886,9 @@ fn take_events(
             // progress views again from the start.
             e @ (Event::Reliable { .. } | Event::RelReset { .. } | Event::Actors { .. }) => {
                 if let Event::RelReset { id } = &e {
+                    if let Some(t) = tables.as_deref_mut().filter(|_| coop.link.as_ref().is_some_and(|l| l.supports_peer(*id, nvf_coop::net::PARTY_USE_FEATURE))) {
+                        nvf_play::coop_party::stream_reset(t, &mut coop.actions_in, *id, is_host);
+                    }
                     coop.progress.views.again();
                     coop.codemod.rel_resets.push(*id);
                     // A guest's game started again in its slot: its place waits (places.rs).
@@ -6755,11 +6784,12 @@ mod tests {
         let mut coop = Coop::new(String::new());
         seat_replaced(&mut coop.vacant_seats, &Event::Left(2));
         coop.new_runs.push(2);
+        coop.started_over.push(2);
         coop.restarts.insert(2, 1);
         coop.told_again.push(1);
         coop.forget_peers();
         assert!(!seat_replaced(&mut coop.vacant_seats, &Event::Joined { id: 2, name: String::new() }));
-        assert!(coop.new_runs.is_empty() && coop.restarts.is_empty() && coop.told_again.is_empty());
+        assert!(coop.new_runs.is_empty() && coop.restarts.is_empty() && coop.told_again.is_empty() && coop.started_over.is_empty());
     }
 
     #[test]
