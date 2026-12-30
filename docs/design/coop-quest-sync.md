@@ -290,6 +290,79 @@ Off, everything above and the guest's limits are as they were.
    text with them. Another guest gets the box as revision 1 sends it and shows the text's raw
    `%` codes, e.g. in a trap's refusal, whose text takes the skill needed as a number, as before
    #8621 [design].
+   A script that reads its button in a MenuMode block instead has that block run first for the
+   guest's pick, with the message menu's code (`Game::party_button_in_menu`, #9950), then its
+   GameMode block unless a next box is up or the host has taken over that object's GameMode.
+   The guest's button used to do nothing [observed: two-player run, 2026-12-24].
+   The Sink and the Toaster read GetButtonPressed only in MenuMode 1001 and direct
+   item calls there to the player [observed: `fnvtool script decompile`, OldWorldBlues.esm
+   SCPT `0x0100F05D`, `0x0100F077`]. The inventory swap therefore gives the guest the trade.
+   [design] Skip the guest MenuMode step for load doors and scripts whose message
+   or uncoded MenuMode blocks directly reset health,
+   cast on self, switch controls or write the player's position, angles, actor values
+   or life state. At dispatch, suppress the same operations on the host even when
+   the receiver was a variable. This does not roll back other script effects.
+   MenuMode queries see the guest's message menu during the block. Queued host
+   answers stay local. Host code mods receive no player item events for the
+   temporary inventory. The guest emits its own events as it applies the deltas.
+   **A talk or a box the use opens later** (#9950, `fnv_game::coop_party_use`): some scripts
+   only set a flag in OnActivate, and their GameMode block then activates the object, which is
+   its talk, or shows a box. A line of the talk may set the flag of a box too
+   [observed: `fnvtool script decompile`, the same two scripts and OldWorldBlues.esm
+   INFO `0x0100F07C`]. That block ran in the host's own next frame, so the talk opened on the host's
+   screen [observed: a two-player run, 2026-12-24]. The extra run is for talking activators
+   whose script has OnActivate, reads a button and does not open a separate screen menu
+   (`Game::party_menu_object`). For a guest that negotiated the optional
+   feature 9950 (`engine/nvf-coop/features/party-use-screen.wire`) the block runs once more in
+   the guest's swap: right after OnActivate, after a pick, and when a talk through the object
+   ends. A talk that ends immediately also gets this last run. It can start one further
+   talk per request, so a script cannot keep opening talks in a loop. The guest finishes
+   the previous lines before opening the next talk.
+   The host announces it with party message 11 (`Msg::Show`: the sequence, the speaker, the
+   activator; speaker 0 for a box) and the ordinary `Reply` or `MenuReply` of the same
+   sequence follows. Sequences the host makes have the high bit set, so none is a guest's
+   request. All that comes after is the messages of any talk or box.
+   [design] With 9950, a guest that missed an ordinary box or list of choices
+   returns a numbered `Leave` too. Its top two bits are 11 and its low 30 bits
+   come from the request. Host announcements use 10 with a nonzero counter.
+   Only the matching screen is released. A retry that offers the same box
+   again owns the new number. Late item changes still apply once.
+   A guest waiting for a newer use declines an older talk even if its header
+   arrived before that use. Switching Party mode off closes Party conversations
+   and cancels pending opens. Late replies still deliver committed item changes.
+   The guest checks that the speaker is a placed actor or a talking activator it knows and that
+   it is in no talk or menu; else it answers `Leave` with that sequence, and the host lets that
+   talk go. A successful replacement invalidates the old sequence. A box waits until the
+   guest is free. An unknown message gets a Leave for just that box. If the host is loading
+   or lacks the guest's snapshot, it offers the held box again without trading. While
+   the guest's talk or box is up, another guest cannot use the same talking
+   device or answer an older box on it [design]. Its GameMode does not run in the host's frames, as it
+   does not under a menu in a game of one player. If the guest leaves, starts its game again, is
+   down or out of reach, or Party mode or the session ends, the block runs once with its talk or
+   box dropped, so the host's screen never gets it (after a loading screen, when one is up); a
+   guest still there is sent `Show` with an empty `MenuReply`, which closes its box. A guest that
+   loads a save sends `Leave` with the sequence `0x80000000`: nothing of the host's is open there
+   any more. Until a reply to a new request arrives on the ordered stream, old answers
+   cannot open screens. Standalone grants still arrive, but a trade that takes anything
+   and changes to the old character's traits are dropped. A full stream leaves unsent Party actions
+   in order for that peer to retry, up to `MAX_UNACKED` more actions. Replacing a guest
+   clears its unsent answers. [design] A replacement reliable stream with the same
+   guest also closes both copies of Party screens on a 9950 link. It keeps the
+   character. Answers still in the game's queue keep their item changes, with
+   no replay of requests or greetings. An answer already lost in transport
+   cannot be recovered this way.
+   A busy speaker or blocking host menu prevents a new talking device use.
+   A blocking menu also causes the host to offer its held device box again.
+   If the host runs the same object's OnActivate block meanwhile, its GameMode runs
+   in the host's frames again until the guest is done. A guest without the feature still
+   gets the button change but no unasked screens [design]. DOWN also cancels
+   that guest's talking device or MenuMode trade on the host. A button still in flight when the
+   guest is revived cannot complete the old trade.
+   Limits: what the swap does not carry (notes, health, actor values) is read from the host's
+   player; a talk a script begins some frames later than the use is still the host's; when the host
+   and a guest use one object at once its script has one set of variables, so the first answer to
+   its box counts and the other does nothing, and a box a guest's line asks for then may open for
+   the host.
    A talking activator (an intercom, a Sink appliance) is talked to where it stands, while the
    actor that speaks through it may be rooms away. The request names that actor, as it always
    did, because a host's check on guests' messages drops one that names any other placed reference
@@ -297,7 +370,7 @@ Off, everything above and the guest's limits are as they were.
    within reach of the guest that speaks for it (`Game::party_talked_to`), and the guest's game keeps the
    one its player used for the camera and the voice [design, #9917]. The host replays the lines
    at the resolved activator. Other guests listening in still use the speaker's position
-   for playback, since the speech message has no activator. No message changed: a host
+   for playback, since the speech message has no activator. The ordinary open request is unchanged: a host
    without this still refuses such a talk as too far, and a guest without it gets the talk
    with its view on the speaking actor.
 2. **Items are the guest's.** For one request the host's game seats the guest's items in the

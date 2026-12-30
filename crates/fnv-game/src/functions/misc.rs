@@ -275,7 +275,11 @@ pub fn zero(_g: &mut Game, _ctx: &Ctx, _a: &Args) -> Result<Value, String> {
 /// is any of the Pip-Boy's menus; a loading screen is a menu (1007) [hypothesis]; the
 /// codes: `Game::menu_open`, `game::menus`.
 pub fn menu_mode(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
-    Ok(Value::bool(match a.num(0).ok().filter(|c| *c != 0.0) {
+    let code = a.num(0).ok().filter(|c| *c != 0.0);
+    if g.party.menu.reading_button {
+        return Ok(Value::bool(code.is_none_or(|c| c == f64::from(menus::MESSAGE))));
+    }
+    Ok(Value::bool(match code {
         None => g.in_menu() || g.loading,
         Some(c) => c.fract() == 0.0 && (0.0..=u16::MAX as f64).contains(&c) && g.menu_open(c as u16),
     }))

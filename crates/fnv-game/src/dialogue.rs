@@ -1523,6 +1523,11 @@ impl<'a> Game<'a> {
         if self.cfg.package_interval.is_none() || self.dialogue.is_some() {
             return false;
         }
+        // [design, #9950] The guest used this activator within reach. It cannot walk
+        // to the host, and the talk must open inside the guest's turn.
+        if self.party.acting.is_some_and(|guest| self.party_shows(guest, speaker)) {
+            return false;
+        }
         let far = self.walk_up_far(speaker);
         if far {
             self.walk_up_greets.insert(speaker, topic);
