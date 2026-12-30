@@ -190,6 +190,15 @@ is the placed machine.
 - **Everyone sees it.** The host tells every game each machine in use (player, spins, stops,
   bet); a game draws the others' reels turning on the machines in the world
   (`slots::machines::track`), so a passer-by sees every player's spin and result.
+- When someone joins or a reliable stream restarts, the host tells the occupied
+  machines again [design]. A guest clears old watcher views on a stream reset
+  and repeats its seat request or departure if needed. It never repeats a spin
+  automatically. An unchanged count does not charge the player again.
+- [design] A new seat starts at zero, with its own casino and betting limits.
+  Keep the seated player's matching rolls in order through the win camera.
+  While results wait, do not ask for another spin. Keep at most 64 unanswered
+  bets (oldest retries expire first) and 64 results per visit. A snapshot can
+  recover only the last line if the stream lost several rolls.
 - **Asks.** 1 sit (casino, least bet, most bet), 2 spin (bet, chips carried), 3 get up.
 - **Host checks.** Numbers in bounds (bet 1 to 1 000 000 within the machine's limits and the
   chips the player says it carries, which only misleads its own spin), a machine the guest sat
