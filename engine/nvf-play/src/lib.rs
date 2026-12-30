@@ -152,6 +152,7 @@ pub mod softlock;
 pub mod borders;
 pub mod companion_wheel;
 pub mod challenges;
+pub mod casino_speed;
 pub mod menu;
 pub mod menu_shapes;
 pub mod mod_log;

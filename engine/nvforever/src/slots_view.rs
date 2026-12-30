@@ -592,7 +592,7 @@ fn drums(
             }
         }
         if let (Some((e, stored)), Some(t0)) = (d.arm, d.pulled_at) {
-            let t = now - t0;
+            let t = spin.speed.clock(now - t0);
             if let Ok(mut tr) = transforms.get_mut(e) {
                 *tr = Transform { rotation: stored.rotation * Quat::from_rotation_x(arm_angle(t)), ..stored };
             }
@@ -683,8 +683,11 @@ fn camera(
     }
     // The shot wanted now, and how slowly to get there: in on the reels, out to third
     // person only while a win is celebrated.
-    let celebrating = cam.won.is_some_and(|(at, c)| now >= at && now < at + ZOOM_OUT + c);
-    let (want, length) = if celebrating { (Shot::Third, ZOOM_OUT) } else if cam.shot == Some(Shot::Third) { (Shot::Reels, BACK_IN) } else { (Shot::Reels, OPEN_PAN) };
+    // (`celebrate` and the camera's two moves are in this player's Casino Speed.)
+    let speed = screen.0.as_ref().map_or_else(Default::default, |s| s.speed);
+    let (zoom_out, back_in) = (speed.scale(ZOOM_OUT), speed.scale(BACK_IN));
+    let celebrating = cam.won.is_some_and(|(at, c)| now >= at && now < at + zoom_out + c);
+    let (want, length) = if celebrating { (Shot::Third, zoom_out) } else if cam.shot == Some(Shot::Third) { (Shot::Reels, back_in) } else { (Shot::Reels, OPEN_PAN) };
     if cam.shot != Some(want) {
         cam.from = cam.last;
         cam.shot = Some(want);

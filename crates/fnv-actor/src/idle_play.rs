@@ -124,6 +124,8 @@ pub struct IdlePlay {
     hold: f32,
     /// [design, #2685] Keep effect idles at their end until explicitly replaced/stopped.
     clamp: bool,
+    /// Seconds of the clip and its fades that pass in one ([`IdlePlay::at_rate`]).
+    rate: f32,
     /// Ended by [`IdlePlay::stop`], not by its clip.
     stopped: bool,
     /// Lasts its fades and its clip ([`IdlePlay::after_fade_in`]).
@@ -136,7 +138,13 @@ impl IdlePlay {
     /// Start an idle that plays its loop `passes` times (`None`: until
     /// [`IdlePlay::leave_loop`] or [`IdlePlay::stop`]).
     pub fn new(keys: IdleKeys, passes: Option<u32>) -> IdlePlay {
-        IdlePlay { keys, t: 0.0, age: 0.0, passes: passes.map(|n| n.max(1)), out: None, hold: 0.0, clamp: false, stopped: false, whole: false, cut: None }
+        IdlePlay { keys, t: 0.0, age: 0.0, passes: passes.map(|n| n.max(1)), out: None, hold: 0.0, clamp: false, rate: 1.0, stopped: false, whole: false, cut: None }
+    }
+
+    /// Play `rate` (above 0) times as fast, the fades too.
+    pub fn at_rate(mut self, rate: f32) -> Self {
+        self.rate = rate;
+        self
     }
 
     /// Start at the first loop key without spending any of the fade-in or a pass.
@@ -187,7 +195,7 @@ impl IdlePlay {
     /// its clip on its last pass): from then on it holds its last pose and fades out,
     /// and whatever follows may start [design: so two idles in a row cross-fade].
     pub fn advance(&mut self, dt: f32) -> bool {
-        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        let dt = if dt.is_finite() { dt.max(0.0) * self.rate } else { 0.0 };
         self.age += dt;
         if let Some(o) = self.out.as_mut() {
             *o += dt;
@@ -408,6 +416,34 @@ mod tests {
         play.stop();
         play.advance(1.0);
         assert!(play.gone());
+    }
+
+    #[test]
+    fn an_idle_at_a_rate_plays_its_clip_and_its_fades_that_much_faster() {
+        let mut plain = IdlePlay::new(LOOPED, Some(2));
+        let mut fast = plain.at_rate(2.0);
+        for _ in 0..200 {
+            assert_eq!(plain.advance(0.125), fast.advance(0.0625));
+            assert_eq!((plain.time(), plain.weight(), plain.gone()), (fast.time(), fast.weight(), fast.gone()));
+        }
+        assert!(fast.gone());
+    }
+
+    #[test]
+    fn a_faster_record_keeps_its_full_fades_unless_cut_short() {
+        let mut play = IdlePlay::new(PLAIN, Some(1)).at_rate(2.0).after_fade_in(0.125);
+        play.advance(0.125);
+        assert!(!play.begun());
+        assert_eq!(play.weight(), 0.5);
+        let mut cut = play;
+        cut.stop();
+        assert!(!cut.lasts() && !cut.gone());
+        cut.advance(0.0625);
+        assert!(cut.gone());
+        assert!(play.advance(1.125));
+        assert!(play.lasts());
+        play.advance(0.125);
+        assert!(play.gone() && !play.lasts());
     }
 
     #[test]
