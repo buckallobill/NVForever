@@ -29,6 +29,8 @@ pub mod outcome;
 pub mod pick;
 pub mod see_through;
 pub mod touch;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -434,6 +436,13 @@ pub(crate) fn find_target(
             }
         }
     }
+    // Game scripts keep the native pick. A code mod also sees its own prompt.
+    if let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) {
+        let has_prompts =
+            p2c.is_some() || p3b.as_ref().is_some_and(|h| h.0.has_interaction_provider());
+        rt.game.senses.any_prompt_shown =
+            has_prompts.then(|| new.as_ref().is_some_and(Targeted::prompted));
+    }
     // Logged when what this pick finds changes (the reference, its action, owned, empty,
     // seen through), not whenever the target differs: co-op's social targeting
     // (`crate::coop_social`) takes back a target this pick finds again every frame.
@@ -838,6 +847,8 @@ impl TargetPicker<'_,'_,'_>{
             // resolved target (covering promoted targets like door_behind/boxes/beds
             // and excluding refused, culled, interaction-disabled, or hostile targets).
             rt.game.senses.activation_prompt_shown = Some(chosen.as_ref().is_some_and(Targeted::prompted));
+            // Synchronous mod handlers must not prefer the previous frame's final pick.
+            rt.game.senses.any_prompt_shown = None;
             // The events after the flag (see `publish` above).
             if let Some((now, preview)) = publish {
                 rt.game.set_crosshair_ref_with_prompt(now, preview.as_ref());
@@ -1358,6 +1369,11 @@ pub(crate) fn activate(
     // A reference queued by a lock just opened, or by the perks' choice list answered
     // with the default action: activated as if E were pressed on it.
     let mut script = script;
+    // Refresh the mod answer after vehicle, social and revive systems have
+    // adjusted the target. Game scripts retain the native pick.
+    if let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) {
+        rt.game.senses.any_prompt_shown = Some(target.0.as_ref().is_some_and(Targeted::prompted));
+    }
     let touched=touched.as_deref_mut().and_then(|t|t.take_ready(&input))
         .filter(|_|!input.just_pressed(crate::bindings::Control::Activate));
     let again = script.as_mut().and_then(|s| s.rt.as_mut()).and_then(|rt| rt.activate_again.take()).map(|f| (f.0, "the perks' choice list chose its default action"));

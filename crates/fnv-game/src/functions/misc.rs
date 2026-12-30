@@ -437,7 +437,7 @@ pub fn get_talked_to_pc(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, Str
     Ok(Value::bool(g.extra.get(&who).is_some_and(|e| e.talked_to_pc)))
 }
 
-fn is_actor_ref(g: &Game, who: FormId) -> bool {
+pub(super) fn is_actor_ref(g: &Game, who: FormId) -> bool {
     who == FormId::PLAYER_REF
         || super::base_of(g, who)
             .and_then(|base| g.data.sig(g.unclone(base)))

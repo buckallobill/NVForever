@@ -5,24 +5,6 @@ use crate::tiles::draw::{Look, Select, pieces};
 use fnv_script::vm::XVal;
 use fnv_ui::MemSource;
 
-fn query(a: &mut App, body: &str) -> XVal {
-    let mut script = a.world_mut().resource_mut::<ScriptState>();
-    let g = &mut script.rt.as_mut().unwrap().game;
-    let source = format!("Begin Function {{}}\n{body}\nEnd\n");
-    let compiled = fnv_script::compile::compile_runtime(
-        &source,
-        &g.data.table,
-        &fnv_game::game::GameEnv { g: &*g },
-    );
-    assert!(
-        compiled.errors().next().is_none(),
-        "physical-prompt-compile: {:?}",
-        compiled.diags
-    );
-    g.run_query(&source, Default::default())
-        .unwrap_or_else(|e| panic!("physical-prompt-source: {body}: {e}"))
-}
-
 fn prompt_scene() -> App {
     let mut a = scene(&[(CHEST_REF, 60.0)]);
     let mut script = ScriptState::over_no_plugins();
@@ -293,19 +275,6 @@ SetUIStringAlt "HUDMainMenu/_offValue" (GetUIString "{VALUE}/string")
 SetUIStringAlt "HUDMainMenu/_offWeight" (GetUIString "{WEIGHT}/string")
 End)"#));
     app
-}
-
-fn set_ray_target(app: &mut App, old: Option<u32>, new: Option<u32>) {
-    let mut phys = app.world_mut().resource_mut::<PhysState>();
-    if let Some(old) = old {
-        phys.world.remove_ref(old);
-    }
-    if let Some(new) = new {
-        phys.world.add_ref(
-            &RefPose { form_id: new, position: [60.0, 0.0, 100.0], rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], scale: 1.0 },
-            &[boxed(10.0)],
-        );
-    }
 }
 
 fn read_string(app: &mut App, path: &str) -> XVal {

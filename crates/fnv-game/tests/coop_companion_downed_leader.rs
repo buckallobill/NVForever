@@ -94,6 +94,41 @@ fn downed_host_leaves_guest_and_companion_in_the_fight() {
 }
 
 #[test]
+fn a_mod_reads_the_current_guest_leader_on_the_host() {
+    use fnv_script::vm::XVal;
+
+    let f = fixture();
+    let mut g = game(&f);
+    let ask = |g: &mut Game, on, args: &[XVal]| {
+        let ctx = fnv_game::functions::Ctx {
+            unit: "mod".into(),
+            opcode: 0,
+            on,
+            self_ref: None,
+            action_ref: None,
+            quest: None,
+            inst: None,
+            in_condition: false,
+        };
+        g.invoke_gameplay_extender("GetCoopLeader", &ctx, args)
+            .unwrap()
+    };
+    assert_eq!(ask(&mut g, Some(MATE), &[]), Ok(XVal::Num(0.0)));
+    g.coop_party.claim(MATE, 1).unwrap();
+    assert_eq!(
+        ask(&mut g, Some(MATE), &[]),
+        Ok(XVal::Num(f64::from(GUEST.0)))
+    );
+    assert_eq!(ask(&mut g, Some(FOE), &[]), Ok(XVal::Num(0.0)));
+    assert!(ask(&mut g, None, &[]).is_err());
+    assert!(ask(&mut g, Some(MATE), &[XVal::Num(1.0)]).is_err());
+    g.coop_party.stand_ins.clear();
+    assert_eq!(ask(&mut g, Some(MATE), &[]), Ok(XVal::Num(0.0)));
+    g.coop_guest = true;
+    assert!(ask(&mut g, Some(MATE), &[]).is_err());
+}
+
+#[test]
 fn downed_guest_leader_leaves_companion_defending_host() {
     let f = fixture();
     let mut g = game(&f);
