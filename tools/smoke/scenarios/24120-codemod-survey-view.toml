@@ -1,0 +1,15 @@
+[[scenario]]
+name = "codemod-survey-view"
+source = "[design] Survey View requests an orthographic HUD camera and a player marker, then reads the offline peer list (docs/spec-notes/code-mod-gameplay.md)."
+note = "Check the image and marker alignment visually. Remote markers require a second player."
+areas = ["codemod"]
+paths = ["examples/codemods/survey-view/**", "engine/nvforever/src/codemod_render_fx.rs", "engine/nvforever/src/coop/codemod_sync.rs", "engine/nvf-codemods/src/codemod_p3a.rs", "engine/nvf-codemods/src/codemod_p3c.rs", "engine/nvforever/src/codemod_hud.rs", "crates/fnv-codemod/src/phase3a.rs", "crates/fnv-codemod/src/phase3c.rs", "crates/fnv-codemod/assets/luau_host.wasm", "crates/fnv-codemod/src/runtime/v03.rs", "crates/fnv-codemod/luau-host/src/api_v03.rs", "schemas/codemod/wit-v03/**"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }
+args = ["--play", "--cell", "Goodsprings", "--pos=-68375,4800,8700", "--codemod", "{repo}/examples/codemods/survey-view"]
+run_seconds = 16
+expect = [
+  { text = "codemod[survey-view]: Survey lens width=4200 altitude=1800 below=3000", label = "outdoor lens, HUD binding and local marker accepted" },
+  { text = "render-fx[survey-view]: spawned RTT camera", count = 1, label = "the engine creates one camera" },
+  { text = "codemod[survey-view]: Survey remote count=0", count = 1, label = "the offline snapshot succeeds without a self marker" },
+]
+forbid = ["codemod[survey-view]: Survey peer=", "codemod[survey-view]: gameplay stopped", "codemod[survey-view]: init failed", "panicked"]

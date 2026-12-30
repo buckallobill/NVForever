@@ -43,7 +43,7 @@ use fnv_codemod::modifiers::OwnerScope;
 use fnv_codemod::owned_handles::HandleToken;
 use fnv_codemod::phase2b1::Rgba;
 use fnv_codemod::phase3c::{
-    MaterialOverrideSpec, MaterialTarget, MAX_GLOBAL_POST_SHADERS,
+    MaterialOverrideSpec, MaterialTarget, OrthographicLens, MAX_GLOBAL_POST_SHADERS,
 };
 use nvf_assets::NifMaterial;
 use nvf_codemods::codemod_p2a::fnv_codemod;
@@ -248,6 +248,7 @@ fn prepare_codemod_post_pipelines(
 
 fn build_mod_post_camera_bytes(
     extracted: &ExtractedView,
+    projection: Option<&Projection>,
     has_depth: bool,
 ) -> [u8; MOD_POST_CAMERA_BYTES as usize] {
     let xf = extracted.world_from_view;
@@ -255,22 +256,29 @@ fn build_mod_post_camera_bytes(
     let right = crate::world::bevy_to_game(xf.right().as_vec3()).normalize_or_zero();
     let up = crate::world::bevy_to_game(xf.up().as_vec3()).normalize_or_zero();
     let pos = crate::world::bevy_to_game(xf.translation());
-    let m = extracted.clip_from_view;
-    let py = m.y_axis.y.abs();
-    let px = m.x_axis.x.abs();
-    let tan_half_fov = if py > 1e-5 {
-        (1.0 / py).clamp(0.05, 4.0)
+    let (tan_half_fov, aspect, near) = if let Some(Projection::Orthographic(p)) = projection {
+        // Zero spread marks parallel rays. Recovering near from the rounded
+        // clip matrix loses small offsets when the depth interval is large.
+        let size = p.area.size();
+        (0.0, size.x / size.y, p.near)
     } else {
-        0.57735027
+        let m = extracted.clip_from_view;
+        let py = m.y_axis.y.abs();
+        let px = m.x_axis.x.abs();
+        let tan_half_fov = if py > 1e-5 {
+            (1.0 / py).clamp(0.05, 4.0)
+        } else {
+            0.57735027
+        };
+        let aspect = if px > 1e-5 && py > 1e-5 {
+            (py / px).clamp(0.25, 8.0)
+        } else {
+            let w = extracted.viewport.z.max(1) as f32;
+            let h = extracted.viewport.w.max(1) as f32;
+            (w / h).clamp(0.25, 8.0)
+        };
+        (tan_half_fov, aspect, m.w_axis.z.abs())
     };
-    let aspect = if px > 1e-5 && py > 1e-5 {
-        (py / px).clamp(0.25, 8.0)
-    } else {
-        let w = extracted.viewport.z.max(1) as f32;
-        let h = extracted.viewport.w.max(1) as f32;
-        (w / h).clamp(0.25, 8.0)
-    };
-    let near = m.w_axis.z.abs();
     let vals = [
         fwd.x,
         fwd.y,
@@ -297,20 +305,24 @@ fn build_mod_post_camera_bytes(
     bytes
 }
 
+/// What the passes read from a view. The projection is only there on cameras that have one.
+type PostView = (
+    &'static ViewTarget,
+    &'static ExtractedView,
+    &'static CodemodPostShaders,
+    Option<&'static ViewPrepassTextures>,
+    Option<&'static Projection>,
+);
+
 fn codemod_post_pass(
-    view: ViewQuery<(
-        &ViewTarget,
-        &ExtractedView,
-        &CodemodPostShaders,
-        Option<&ViewPrepassTextures>,
-    )>,
+    view: ViewQuery<PostView>,
     pipelines: Res<CodemodPostPipelines>,
     cache: Res<PipelineCache>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     mut ctx: RenderContext,
 ) {
-    let (target, extracted, post, prepass) = view.into_inner();
+    let (target, extracted, post, prepass, projection) = view.into_inner();
     if post.passes.is_empty() {
         return;
     }
@@ -329,7 +341,7 @@ fn codemod_post_pass(
     } else {
         &pipelines.layout_single
     });
-    let cam_bytes = build_mod_post_camera_bytes(extracted, has_depth);
+    let cam_bytes = build_mod_post_camera_bytes(extracted, projection, has_depth);
     // Slot numbers are global: writes queued for a second camera must never
     // overwrite the uniforms of the first before submission.
     for pass_spec in &post.passes {
@@ -411,6 +423,9 @@ struct LivePostShader {
 }
 
 struct LiveRttCamera {
+    orthographic: bool,
+    perspective_fov: f32,
+    aspect: f32,
     camera_entity: Entity,
     image: Handle<Image>,
     update_hz: f32,
@@ -572,6 +587,29 @@ fn sync_scope_surface(
     });
 }
 
+fn rtt_projection(lens: Option<OrthographicLens>, fov: f32, aspect_ratio: f32) -> Projection {
+    match lens {
+        Some(p) => Projection::Orthographic(OrthographicProjection {
+            scaling_mode: bevy::camera::ScalingMode::Fixed {
+                width: p.width,
+                height: p.height,
+            },
+            // Fog sync can run before Bevy first updates the projection for its target.
+            area: Rect::from_center_size(Vec2::ZERO, Vec2::new(p.width, p.height)),
+            near: p.near,
+            far: p.far,
+            ..OrthographicProjection::default_3d()
+        }),
+        None => Projection::Perspective(PerspectiveProjection {
+            fov,
+            near: 5.0,
+            far: crate::sky::OUTDOOR_FAR,
+            aspect_ratio,
+            ..default()
+        }),
+    }
+}
+
 fn world_rtt_camera(image: Handle<Image>, order: isize, fov: f32, aspect_ratio: f32, pose: Transform) -> impl Bundle {
     (
         CodemodRttCamera,
@@ -583,9 +621,7 @@ fn world_rtt_camera(image: Handle<Image>, order: isize, fov: f32, aspect_ratio: 
         bevy::core_pipeline::tonemapping::Tonemapping::Linear,
         DepthPrepass,
         crate::place_layers::SlotAware,
-        Projection::Perspective(PerspectiveProjection {
-            fov, near: 5.0, far: crate::sky::OUTDOOR_FAR, aspect_ratio, ..default()
-        }),
+        rtt_projection(None, fov, aspect_ratio),
         crate::sky::initial_fog(),
         world_rtt_layers(),
         pose,
@@ -659,7 +695,21 @@ fn sync_world_rtt_views(
             }
         }
         msaa.set_if_neq(*samples);
-        *current_fog = fog.clone();
+        *current_fog = if let Projection::Orthographic(p) = &*projection {
+            // Fog uses radial distance. The far plane only limits axial depth.
+            // Keep the entire visible box clear, including its far corners.
+            let radius = p.far.hypot(p.area.size().length() * 0.5);
+            DistanceFog {
+                color: Color::NONE,
+                falloff: bevy::pbr::FogFalloff::Linear {
+                    start: radius + 1.0,
+                    end: radius + 2.0,
+                },
+                ..default()
+            }
+        } else {
+            fog.clone()
+        };
     }
 }
 
@@ -987,6 +1037,15 @@ fn sync_render_fx(
     }
 
     let ops = bridge.drain_engine_ops();
+    // A lens command opts only its own camera into first-frame updates, even
+    // when the pose update precedes that command or the lens is later cleared.
+    let lens_cameras: BTreeSet<_> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Phase3cEngineOp::SetOrthographic { owner, token, .. } => Some((owner.clone(), *token)),
+            _ => None,
+        })
+        .collect();
     for op in ops {
         match op {
             Phase3cEngineOp::RegisterPostShader { owner, token, spec } => {
@@ -1053,6 +1112,9 @@ fn sync_render_fx(
                 state.rtt_cameras.insert(
                     (owner, token),
                     LiveRttCamera {
+                        orthographic: false,
+                        perspective_fov: spec.fov_deg.to_radians(),
+                        aspect,
                         camera_entity,
                         image,
                         update_hz: spec.update_hz,
@@ -1062,6 +1124,18 @@ fn sync_render_fx(
                     },
                 );
             }
+            Phase3cEngineOp::SetOrthographic { owner, token, lens } => {
+                if let Some(live) = state.rtt_cameras.get_mut(&(owner, token)) {
+                    live.orthographic = lens.is_some();
+                    let view = rtt_projection(lens, live.perspective_fov, live.aspect);
+                    // A newly spawned camera may still be in the deferred command queue.
+                    if let Ok((_, mut projection, _, _)) = rtt_cams.get_mut(live.camera_entity) {
+                        *projection = view;
+                    } else {
+                        commands.entity(live.camera_entity).insert(view);
+                    }
+                }
+            }
             Phase3cEngineOp::UpdateRenderCamera {
                 owner,
                 token,
@@ -1070,16 +1144,32 @@ fn sync_render_fx(
                 fov_deg,
                 enabled,
             } => {
-                if let Some(live) = state.rtt_cameras.get_mut(&(owner, token)) {
+                let key = (owner, token);
+                if let Some(live) = state.rtt_cameras.get_mut(&key) {
                     live.enabled = enabled;
+                    live.perspective_fov = fov_deg.to_radians();
                     if let Ok((mut cam, mut proj, mut tf, _)) = rtt_cams.get_mut(live.camera_entity) {
                         *tf = rtt_camera_transform(pos, rot);
                         if let Projection::Perspective(p) = &mut *proj {
-                            p.fov = fov_deg.to_radians();
+                            p.fov = live.perspective_fov;
                         }
                         if !enabled {
                             cam.is_active = false;
                         }
+                    } else if lens_cameras.contains(&key) {
+                        // The spawn and any earlier lens changes are still queued.
+                        let entity = live.camera_entity;
+                        let fov = live.perspective_fov;
+                        commands.queue(move |world: &mut World| {
+                            let Ok(mut camera) = world.get_entity_mut(entity) else { return };
+                            if let Some(mut cam) = camera.get_mut::<Camera>() {
+                                cam.is_active = enabled;
+                            }
+                            if let Some(Projection::Perspective(p)) = camera.get_mut::<Projection>().as_deref_mut() {
+                                p.fov = fov;
+                            }
+                            camera.insert(rtt_camera_transform(pos, rot));
+                        });
                     }
                 }
             }
@@ -1089,10 +1179,10 @@ fn sync_render_fx(
                 cam_token,
                 rect,
             } => {
-                let Some(cam_image) = state
+                let Some((cam_image, orthographic)) = state
                     .rtt_cameras
                     .get(&(owner.clone(), cam_token))
-                    .map(|c| c.image.clone())
+                    .map(|c| (c.image.clone(), c.orthographic))
                 else {
                     bridge.report_finished_handle(owner, hud_token);
                     continue;
@@ -1158,6 +1248,11 @@ fn sync_render_fx(
                         }
                     })
                     .id();
+                // Opt in at bind time. The ordinary Code Mod HUD root uses 200.
+                // Keep existing perspective and non-negative PiP panels at 205.
+                if orthographic && rect.z_order < 0 {
+                    commands.entity(node_entity).insert(GlobalZIndex(199));
+                }
                 state.hud_rtts.insert(
                     (owner.clone(), hud_token),
                     LiveHudRtt {
@@ -1761,6 +1856,130 @@ impl Plugin for CodemodRenderFxPlugin {
 mod tests {
     use super::*;
 
+    fn rtt_test_app() -> (App, Phase3cBridge, OwnerScope) {
+        use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
+
+        let mut app = App::new();
+        let bridge = Phase3cBridge::new();
+        app.init_resource::<Time>()
+            .init_resource::<Assets<Shader>>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<CodemodRenderFxState>()
+            .insert_resource(bridge.clone())
+            .add_systems(PostUpdate, sync_render_fx);
+        let owner = OwnerScope::new(SessionEpoch::FIRST, "survey", InstanceGeneration(1), TierKind::Gameplay);
+        (app, bridge, owner)
+    }
+
+    fn create_test_camera(token: HandleToken) -> fnv_codemod::phase3c::Phase3cCommand {
+        use fnv_codemod::phase3c::{Phase3cCommand, RenderCameraSpec};
+
+        Phase3cCommand::CreateRenderCamera {
+            token,
+            spec: RenderCameraSpec {
+                camera_key: format!("survey{}", token.get()),
+                pos: [0.0; 3],
+                rot: [0.0, 0.0, 0.0, 1.0],
+                fov_deg: 60.0,
+                width: 128,
+                height: 64,
+                update_hz: 15.0,
+            },
+        }
+    }
+
+    #[test]
+    fn rtt_updates_follow_lens_changes_before_the_first_frame() {
+        use fnv_codemod::phase3c::{Phase3cAction, Phase3cCommand, Phase3cHost};
+
+        let (mut app, bridge, owner) = rtt_test_app();
+        let first = HandleToken::new(1).unwrap();
+        let second = HandleToken::new(2).unwrap();
+        let action = |command| Phase3cAction::Command { owner: owner.clone(), command };
+        let create = |token| action(create_test_camera(token));
+        let set = |token, lens| action(Phase3cCommand::SetOrthographic { token, lens });
+        let pos = [12.0, 34.0, 150.0];
+        let rot = [1.0, 0.0, 0.0, 0.0];
+        let update = |token, fov_deg, enabled| action(Phase3cCommand::UpdateRenderCamera {
+            token, pos, rot, fov_deg, enabled,
+        });
+        let lens = OrthographicLens { width: 1600.0, height: 1200.0, near: 0.0, far: 250.0 };
+        bridge.apply_actions(&[
+            create(first),
+            set(first, Some(lens)),
+            update(first, 75.0, false),
+            create(second),
+            set(second, Some(lens)),
+            set(second, None),
+            update(second, 85.0, true),
+        ]);
+        app.update();
+        let state = app.world().resource::<CodemodRenderFxState>();
+        let id = state.rtt_cameras[&(owner.clone(), first)].camera_entity;
+        let other = state.rtt_cameras[&(owner.clone(), second)].camera_entity;
+        let view = app.world().entity(id);
+        assert_eq!(view.get::<Transform>(), Some(&rtt_camera_transform(pos, rot)));
+        assert!(!view.get::<Camera>().unwrap().is_active);
+        assert!(matches!(view.get::<Projection>(), Some(Projection::Orthographic(_))));
+        let Projection::Perspective(p) = app.world().get::<Projection>(other).unwrap() else {
+            panic!("expected restored perspective")
+        };
+        assert_eq!(p.fov, 85.0_f32.to_radians());
+
+        bridge.apply_actions(&[set(first, None)]);
+        app.update();
+        let Projection::Perspective(p) = app.world().get::<Projection>(id).unwrap() else {
+            panic!("expected restored perspective")
+        };
+        assert_eq!((p.fov, p.aspect_ratio), (75.0_f32.to_radians(), 2.0));
+        assert!(!app.world().get::<Camera>(id).unwrap().is_active);
+    }
+
+    #[test]
+    fn rtt_first_frame_replays_updates_only_for_the_camera_with_a_lens_command() {
+        use fnv_codemod::phase3c::{Phase3cAction, Phase3cCommand, Phase3cHost};
+
+        let (mut app, bridge, owner) = rtt_test_app();
+        let plain = HandleToken::new(1).unwrap();
+        let late_lens = HandleToken::new(2).unwrap();
+        let action = |command| Phase3cAction::Command { owner: owner.clone(), command };
+        let pos = [12.0, 34.0, 150.0];
+        let rot = [1.0, 0.0, 0.0, 0.0];
+        let update = |token| action(Phase3cCommand::UpdateRenderCamera {
+            token, pos, rot, fov_deg: 90.0, enabled: false,
+        });
+        let lens = OrthographicLens { width: 1600.0, height: 1200.0, near: 0.0, far: 250.0 };
+        bridge.apply_actions(&[
+            action(create_test_camera(plain)),
+            update(plain),
+            action(create_test_camera(late_lens)),
+            update(late_lens),
+            action(Phase3cCommand::SetOrthographic { token: late_lens, lens: Some(lens) }),
+        ]);
+        app.update();
+        let state = app.world().resource::<CodemodRenderFxState>();
+        // Without a lens command the pending spawn keeps its original first frame.
+        let plain_id = state.rtt_cameras[&(owner.clone(), plain)].camera_entity;
+        let view = app.world().entity(plain_id);
+        assert!(view.get::<Camera>().unwrap().is_active);
+        let original = rtt_camera_transform([0.0; 3], [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(view.get::<Transform>(), Some(&original));
+        let Some(Projection::Perspective(p)) = view.get::<Projection>() else {
+            panic!("expected creation perspective")
+        };
+        assert_eq!(p.fov, 60.0_f32.to_radians());
+
+        let late_id = state.rtt_cameras[&(owner.clone(), late_lens)].camera_entity;
+        let view = app.world().entity(late_id);
+        assert!(!view.get::<Camera>().unwrap().is_active);
+        assert_eq!(view.get::<Transform>(), Some(&rtt_camera_transform(pos, rot)));
+        assert!(matches!(view.get::<Projection>(), Some(Projection::Orthographic(_))));
+
+        app.update();
+        assert!(!app.world().get::<Camera>(plain_id).unwrap().is_active);
+    }
+
     #[test]
     fn world_rtt_tracks_main_depth_and_samples_without_overwriting_lens_or_pose() {
         let mut app = App::new();
@@ -1793,6 +2012,28 @@ mod tests {
         app.world_mut().entity_mut(main).insert(Msaa::Off);
         app.update();
         assert_eq!(app.world().get::<Msaa>(rtt), Some(&Msaa::Off));
+
+        let lens = OrthographicLens {
+            width: 1600.0,
+            height: 1200.0,
+            near: 5.0,
+            far: 250.0,
+        };
+        app.world_mut()
+            .entity_mut(rtt)
+            .insert(rtt_projection(Some(lens), 0.3, 1.2));
+        app.update();
+        let view = app.world().entity(rtt);
+        let Projection::Orthographic(p) = view.get::<Projection>().unwrap() else {
+            panic!("orthographic")
+        };
+        assert_eq!((p.near, p.far), (lens.near, lens.far));
+        assert_eq!(p.area.size(), Vec2::new(lens.width, lens.height));
+        let fog = view.get::<DistanceFog>().unwrap();
+        let bevy::pbr::FogFalloff::Linear { start, .. } = &fog.falloff else {
+            panic!("linear fog")
+        };
+        assert!(*start > 1000.0_f32.hypot(lens.far));
     }
 
     #[test]
@@ -1886,7 +2127,7 @@ mod tests {
             invert_culling: false,
             target_format: TextureFormat::Rgba8UnormSrgb,
         };
-        let bytes = build_mod_post_camera_bytes(&view, true);
+        let bytes = build_mod_post_camera_bytes(&view, None, true);
         let f = |i: usize| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
         // Bevy identity camera looks down -Z -> Game +Y (north), right = +X (east), up = +Z (up).
         assert!((f(0) - 0.0).abs() < 1e-4 && (f(1) - 1.0).abs() < 1e-4 && (f(2) - 0.0).abs() < 1e-4);
@@ -1898,6 +2139,21 @@ mod tests {
         // Position: bevy_to_game(10, 20, -30) = (10, 30, 20), near = 5.0
         assert!((f(12) - 10.0).abs() < 1e-4 && (f(13) - 30.0).abs() < 1e-4 && (f(14) - 20.0).abs() < 1e-4);
         assert!((f(15) - 5.0).abs() < 1e-4);
+
+        let mut ortho = view;
+        for lens in [
+            OrthographicLens { width: 1600.0, height: 800.0, near: 50.0, far: 250.0 },
+            // The clip matrix rounds its depth offset to 1.0 for this valid lens.
+            OrthographicLens { width: 524_288.0, height: 16_384.0, near: 0.01, far: 524_288.0 },
+        ] {
+            let projection = rtt_projection(Some(lens), 0.3, 1.0);
+            ortho.clip_from_view = projection.get_clip_from_view();
+            let bytes = build_mod_post_camera_bytes(&ortho, Some(&projection), true);
+            let f = |i: usize| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
+            assert_eq!(f(3), 0.0, "parallel rays at every UV");
+            assert_eq!(f(7), lens.width / lens.height);
+            assert_eq!(f(15), lens.near);
+        }
     }
 
 

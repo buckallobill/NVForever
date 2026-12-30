@@ -361,6 +361,26 @@ impl Data {
 }
 
 impl coop_net::Host for Data {
+    fn get_peer_poses(&mut self) -> Result<Vec<coop_net::PeerPose>, types::Error> {
+        self.v03_net_stage(false)?;
+        let snapshots = {
+            let mut state = self.scope.state();
+            state.record_phase3a_command(&self.scope.owner, Phase3aCommand::RequestPeerPoses);
+            state.phase3a().map(|h| h.peer_poses()).unwrap_or_default()
+        };
+        Ok(snapshots
+            .into_iter()
+            .take(255)
+            .map(|p| coop_net::PeerPose {
+                peer_id: p.peer_id,
+                is_host: p.is_host,
+                feet: to_wit_vec3(p.feet),
+                yaw_rad: p.yaw_rad,
+                actor_ref: p.actor_ref,
+            })
+            .collect())
+    }
+
     fn get_lobby_status(&mut self) -> coop_net::LobbyStatus {
         if self.v03_net_stage(false).is_err() {
             return to_wit_lobby_status(LobbyStatus::default());
@@ -1199,6 +1219,38 @@ impl render_fx::Host for Data {
             token: token.get(),
             kind: render_fx::RenderFxHandleKind::RenderCamera,
         })
+    }
+
+    fn set_render_camera_orthographic(
+        &mut self,
+        handle: render_fx::OwnedHandle,
+        lens: Option<render_fx::OrthographicLens>,
+    ) -> Result<(), types::Error> {
+        self.v03_stage("render-fx", "render.rtt", true)?;
+        if handle.kind != render_fx::RenderFxHandleKind::RenderCamera {
+            return Err(invalid_arg("expected a render-camera handle"));
+        }
+        let token = HandleToken::new(handle.token)
+            .ok_or_else(|| invalid_arg("handle token cannot be 0"))?;
+        let lens = lens
+            .map(|p| phase3c::OrthographicLens {
+                width: p.width,
+                height: p.height,
+                near: p.near,
+                far: p.far,
+            })
+            .map(phase3c::OrthographicLens::validate)
+            .transpose()
+            .map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        state.drain_finished_phase2a_handles();
+        state
+            .handles()
+            .get(&owner, token, owned_handles::HandleKind::RenderCamera)
+            .map_err(|e| scope_error(ScopeError::Handle(e)))?;
+        state.record_phase3c_command(&owner, Phase3cCommand::SetOrthographic { token, lens });
+        Ok(())
     }
 
     fn update_render_camera(

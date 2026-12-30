@@ -46,6 +46,11 @@ pub enum Phase3cEngineOp {
         token: HandleToken,
         spec: RenderCameraSpec,
     },
+    SetOrthographic {
+        owner: OwnerScope,
+        token: HandleToken,
+        lens: Option<fnv_codemod::phase3c::OrthographicLens>,
+    },
     UpdateRenderCamera {
         owner: OwnerScope,
         token: HandleToken,
@@ -301,6 +306,13 @@ impl Phase3cHost for Phase3cBridge {
                             owner: owner.clone(),
                             token: *token,
                             spec: spec.clone(),
+                        });
+                    }
+                    Phase3cCommand::SetOrthographic { token, lens } => {
+                        inner.engine_ops.push(Phase3cEngineOp::SetOrthographic {
+                            owner: owner.clone(),
+                            token: *token,
+                            lens: *lens,
                         });
                     }
                     Phase3cCommand::UpdateRenderCamera {
