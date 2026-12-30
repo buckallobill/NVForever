@@ -61,6 +61,9 @@ pub struct SharedStanding {
     /// A co-op host: what each other player's actor wears (ARMO FormIDs), as its player
     /// last told it. The actor's own inventory in this world does not hold it.
     pub worn: BTreeMap<FormId, Vec<FormId>>,
+    /// Game day of exposure by guest and disguise bit. Gear reports keep arriving
+    /// while a disguise is blown, so keep this separate from the equipment.
+    pub(crate) exposed: BTreeMap<(FormId, Worn), f64>,
     /// A co-op guest: the host's real reputations (infamy, fame), while its row is on;
     /// `None`: this game's own. Shown, never written into this game's player.
     pub host_reputation: Option<BTreeMap<FormId, [f64; 2]>>,
@@ -121,6 +124,22 @@ impl Game<'_> {
         bits(self).filter(|(_, d)| matches!(crate::functions::actor::reaction(self, PLAYER_FACTION, d.armor), 2 | 3)).fold(0, |m, (bit, _)| m | bit)
     }
 
+    /// Only the killer loses the benefit of a disguise. Compare the actual gear,
+    /// even if the host wears the same outfit and standing_lens would return None.
+    pub(crate) fn expose_guest_disguises(&mut self, guest: FormId, against: &[FormId], seen_by: &[FormId], day: f64) {
+        if !self.coop_standing.on || !self.is_coop_actor(guest) || seen_by.is_empty() {
+            return;
+        }
+        let Some(items) = self.coop_standing.worn.get(&guest) else { return };
+        let worn = worn_of(self, items);
+        let exposed: Vec<_> = bits(self)
+            .filter(|(bit, d)| worn & bit != 0 && against.contains(&d.armor))
+            .filter(|(_, d)| seen_by.iter().any(|&w| crate::functions::actor::factions_of(self, w).contains(&d.armor)))
+            .map(|(bit, _)| ((guest, bit), day))
+            .collect();
+        self.coop_standing.exposed.extend(exposed);
+    }
+
     /// For another player's actor `guest` while shared standing is on and it does not wear
     /// the host's disguises: what it wears, for the world's actors to judge it by
     /// ([`reaction_wearing`]). `None`: it is judged as the host's player is.
@@ -128,7 +147,10 @@ impl Game<'_> {
         if !self.coop_standing.on || !self.is_coop_actor(guest) {
             return None;
         }
-        let worn = self.coop_standing.worn.get(&guest).map_or(0, |items| worn_of(self, items));
+        let mut worn = self.coop_standing.worn.get(&guest).map_or(0, |items| worn_of(self, items));
+        for (&(_, bit), _) in self.coop_standing.exposed.range((guest, 0)..=(guest, Worn::MAX)) {
+            worn &= !bit;
+        }
         (worn != self.host_disguises()).then_some(worn)
     }
 

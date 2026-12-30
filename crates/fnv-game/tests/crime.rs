@@ -157,8 +157,8 @@ const QUEST: u32 = 0x910;
 /// A script naming Town and Market to SetPCEnemyOfFaction: their flags may be a quest's
 /// (`Game::script_flaggable_factions`); Gang's and the others' only a crime's (#3335).
 const HOSTILITY_SCRIPT: u32 = 0x911;
-/// The Combat-tab topics the fixture says: the NoCrime lines (#974) and Steal (#5551).
-const NO_CRIME_TOPICS: [(u32, &str); 3] = [(0xA00, "StealNoCrime"), (0xA01, "AssaultNoCrime"), (0xA02, "Steal")];
+/// The Combat-tab topics the fixture says: NoCrime lines (#974), Steal (#5551) and Murder.
+const NO_CRIME_TOPICS: [(u32, &str); 5] = [(0xA00, "StealNoCrime"), (0xA01, "AssaultNoCrime"), (0xA02, "Steal"), (0xA03, "MurderNoCrime"), (0xA04, "Murder")];
 
 /// A topic of type Combat (the GECK's Combat tab) with one line, no conditions.
 fn topic(id: u32, edid: &str) -> Vec<u8> {
@@ -564,6 +564,240 @@ fn a_seen_kill_adds_infamy_once_for_each_faction_that_names_the_reputation() {
     let mut g = game(&f);
     let stolen = fnv_game::functions::crime_infamy(&mut g, Kind::Theft, FormId(ELDER), true);
     assert_eq!(stolen, vec![(town, 0.0, 2.0), (gang, 0.0, 2.0)]);
+}
+
+#[test]
+fn murder_no_crime_requires_sighting_the_guest_killer() {
+    let f = fixture();
+    let guest = FormId(STRANGER_REF);
+    for detected in [FormId::PLAYER_REF, guest] {
+        let mut g = game(&f);
+        g.new_game();
+        g.player_entered(Some(FormId(SHOP)));
+        g.coop_actors.insert(guest, String::new());
+        g.forms.faction_reactions.entry(FormId(TOWN)).or_default().insert(FormId(TOWN), 3);
+        g.extra.entry(FormId(SHOPKEEPER_REF)).or_default().ignore_crime = true;
+        let seen = Detection { value: 10.0, band: Band::Detected, ..Default::default() };
+        g.detection.pairs.insert((FormId(SHOPKEEPER_REF), detected), (seen, g.time));
+        assert!(g.kill(FormId(TOWNSMAN_REF), Some(guest)));
+        assert_eq!(said(&mut g, SHOPKEEPER_REF).contains(&"MurderNoCrime"), detected == guest);
+        assert!(infamy(&mut g).is_empty());
+    }
+}
+
+#[test]
+fn murder_lines_address_the_player_the_witness_saw() {
+    let f = fixture();
+    let guest = FormId(STRANGER_REF);
+    let witness = FormId(SHOPKEEPER_REF);
+    for (ignores, topic) in [(false, "Murder"), (true, "MurderNoCrime")] {
+        let mut g = game(&f);
+        g.new_game();
+        g.player_entered(Some(FormId(SHOP)));
+        g.coop_actors.insert(guest, String::new());
+        g.forms.faction_reactions.entry(FormId(TOWN)).or_default().insert(FormId(TOWN), 3);
+        g.extra.entry(witness).or_default().ignore_crime = ignores;
+        g.detection.record(witness, guest, Detection { value: 10.0, band: Band::Detected, ..Default::default() }, g.time);
+        assert!(g.kill(FormId(TOWNSMAN_REF), Some(guest)));
+        assert_eq!(said(&mut g, SHOPKEEPER_REF), vec![topic]);
+        assert_eq!(g.speech.iter().find(|s| s.speaker == witness).unwrap().target, Some(guest));
+    }
+}
+
+#[test]
+fn planted_blast_history_only_witnesses_the_hosts_kill() {
+    let f = fixture();
+    let guest = FormId(STRANGER_REF);
+    for killer in [FormId::PLAYER_REF, guest] {
+        let mut g = game(&f);
+        g.coop_actors.insert(guest, String::new());
+        g.pickpocket.blast_witnesses.push(FormId(SHOPKEEPER_REF));
+        assert!(g.kill(FormId(TOWNSMAN_REF), Some(killer)));
+        let expected = if killer == guest { vec![] } else { vec![FormId(SHOPKEEPER_REF)] };
+        assert!(g.crimes.notes.iter().any(|n| matches!(n, Note::Crime { kind: Kind::Murder, seen_by, .. } if seen_by == &expected)));
+        assert_eq!(infamy(&mut g).is_empty(), killer == guest);
+    }
+}
+
+#[test]
+fn a_witness_exposes_only_the_killers_disguise() {
+    use fnv_game::coop_standing::PLAYER_FACTION as PLAYER_SIDE;
+    let mut f = fixture();
+    let (gear, armor, _) = fnv_game::coop_disguises::FACTION_OUTFITS[0];
+    let hat = FormId(TRINKET);
+    f.data.form_lists.insert(gear, vec![hat]);
+    let host = FormId::PLAYER_REF;
+    let guest = FormId(STRANGER_REF);
+    let other = FormId(TROOPER_REF);
+    let witness = FormId(SHOPKEEPER_REF);
+    let victim = FormId(TOWNSMAN_REF);
+    for (killer, detected, host_wears, guest_wears) in [
+        (guest, guest, true, false),
+        (guest, guest, false, true),
+        (guest, guest, true, true),
+        (guest, host, true, true),
+        (host, guest, true, true),
+        (host, host, true, true),
+    ] {
+        let mut g = game(&f);
+        g.coop_standing.on = true;
+        g.coop_actors.insert(guest, String::new());
+        g.coop_actors.insert(other, String::new());
+        g.coop_standing.worn.insert(other, vec![hat]);
+        // Only Town tracks crime. Its shared murder flag is distinct from the disguise.
+        for actor in [witness, victim] {
+            g.extra.entry(actor).or_default().factions.insert(armor, 0);
+        }
+        g.extra.entry(host).or_default().factions.insert(PLAYER_SIDE, 0);
+        if host_wears {
+            g.forms.faction_reactions.entry(PLAYER_SIDE).or_default().insert(armor, 3);
+            g.forms.faction_reactions.entry(armor).or_default().insert(PLAYER_SIDE, 3);
+        }
+        if guest_wears {
+            g.coop_standing.worn.insert(guest, vec![hat]);
+        }
+        let before = g.standing_lens(guest);
+        let other_before = g.standing_lens(other);
+        let seen = Detection { value: 10.0, band: Band::Detected, ..Default::default() };
+        g.detection.pairs.insert((witness, detected), (seen, g.time));
+        assert!(g.kill(victim, Some(killer)));
+        assert_eq!(g.player.enemy_of.contains(&armor), killer == host && detected == host);
+        assert_eq!(g.standing_lens(other), other_before);
+        let effective = g.standing_lens(guest).unwrap_or_else(|| g.host_disguises());
+        assert_eq!(effective, u64::from(guest_wears && !(killer == guest && detected == guest)));
+        pass_hours(&mut g, 0.19);
+        assert_eq!(g.standing_lens(guest), before);
+    }
+}
+
+#[test]
+fn self_defence_uses_the_killers_disguise() {
+    use fnv_game::coop_standing::PLAYER_FACTION as PLAYER_SIDE;
+    let mut f = fixture();
+    let (gear, armor, _) = fnv_game::coop_disguises::FACTION_OUTFITS[0];
+    let hat = FormId(TRINKET);
+    f.data.form_lists.insert(gear, vec![hat]);
+    let (host, guest) = (FormId::PLAYER_REF, FormId(STRANGER_REF));
+    let (victim, witness) = (FormId(TROOPER_REF), FormId(SHOPKEEPER_REF));
+    for disguised in [guest, host] {
+        let mut g = game(&f);
+        g.coop_standing.on = true;
+        g.coop_actors.insert(guest, String::new());
+        g.extra.entry(host).or_default().factions.insert(PLAYER_SIDE, 0);
+        g.forms.faction_reactions.entry(FormId(REPUBLIC)).or_default().insert(PLAYER_SIDE, 1);
+        for actor in [victim, witness] {
+            g.extra.entry(actor).or_default().factions.insert(armor, 0);
+        }
+        if disguised == guest {
+            g.coop_standing.worn.insert(guest, vec![hat]);
+        } else {
+            g.forms.faction_reactions.entry(PLAYER_SIDE).or_default().insert(armor, 3);
+            g.forms.faction_reactions.entry(armor).or_default().insert(PLAYER_SIDE, 3);
+        }
+        assert_eq!(g.would_attack(victim, host), disguised != host);
+        assert_eq!(g.would_attack(victim, guest), disguised != guest);
+        g.detection.record(witness, guest, Detection { value: 10.0, band: Band::Detected, ..Default::default() }, g.time);
+        if disguised == host {
+            // A downed enemy cannot attack now. Only the on-sight rule can clear the guest.
+            assert!(g.knock_out(victim, fnv_game::unconscious::Cause::KnockedDown, Some(guest)));
+            assert!(!g.would_attack(victim, guest));
+        }
+        assert!(g.kill(victim, Some(guest)));
+        assert_eq!(g.player.murderer, disguised == guest);
+        assert_eq!(g.take_coop_kill_credits()[0].karma, if disguised == guest { -25.0 } else { 0.0 });
+        assert_eq!(g.standing_lens(guest).unwrap_or_else(|| g.host_disguises()), 0);
+    }
+}
+
+#[test]
+fn a_scripted_attack_on_the_guest_is_self_defence() {
+    let f = fixture();
+    let (victim, guest) = (FormId(WATCHMAN_REF), FormId(STRANGER_REF));
+    for ordered in [true, false] {
+        let mut g = game(&f);
+        g.coop_actors.insert(guest, String::new());
+        // Hostility alone is insufficient evidence of self-defence after a guest hit.
+        assert!(g.attacked_by(victim, guest));
+        if ordered {
+            assert!(g.start_combat(victim, guest));
+        }
+        assert!(g.would_attack(victim, guest));
+        assert!(!g.would_attack(victim, FormId::PLAYER_REF));
+        assert!(g.kill(victim, Some(guest)));
+        assert_ne!(g.player.murderer, ordered);
+        assert_eq!(g.take_coop_kill_credits()[0].karma, if ordered { 0.0 } else { -25.0 });
+    }
+}
+
+#[test]
+fn a_witness_handlers_kill_is_not_on_the_guest_credit() {
+    let f = fixture();
+    let mut g = game(&f);
+    let guest = FormId(STRANGER_REF);
+    g.coop_actors.insert(guest, String::new());
+    g.run_query(r#"Begin Function {}
+SetEventHandler "ITR:OnWitnessed" (begin function {}
+ShopkeeperRef.KillActor PlayerREF
+end)
+End
+"#, RunCtx::default()).unwrap();
+    sees(&mut g, TOWNSMAN2_REF);
+    g.detection.record(FormId(WATCHMAN_REF), guest, Detection { value: 10.0, band: Band::Detected, ..Default::default() }, g.time);
+    assert!(g.kill(FormId(TOWNSMAN_REF), Some(guest)));
+    assert!(g.is_dead(FormId(SHOPKEEPER_REF)));
+    assert_eq!(g.player.reputation[&FormId(REP_TOWN)][0], 60.0);
+    let credits = g.take_coop_kill_credits();
+    assert_eq!(credits.len(), 1);
+    assert_eq!(credits[0].infamy, vec![(FormId(REP_TOWN), 30.0)]);
+}
+
+#[test]
+fn on_murder_can_remove_but_not_add_a_guest_kill_witness() {
+    let f = fixture();
+    let (guest, witness) = (FormId(STRANGER_REF), FormId(SHOPKEEPER_REF));
+    for (ignored, command) in [(true, "IgnoreCrime 0"), (false, "IgnoreCrime 1")] {
+        let mut g = game(&f);
+        g.coop_actors.insert(guest, String::new());
+        g.extra.entry(witness).or_default().ignore_crime = ignored;
+        g.detection.record(witness, guest, Detection { value: 10.0, band: Band::Detected, ..Default::default() }, g.time);
+        g.run_query(&format!(r#"Begin Function {{}}
+SetEventHandler "OnMurder" (begin function {{}}
+ShopkeeperRef.{command}
+end)
+End
+"#), RunCtx::default()).unwrap();
+        assert!(g.kill(FormId(TOWNSMAN_REF), Some(guest)));
+        assert_ne!(g.extra[&witness].ignore_crime, ignored);
+        assert!(!g.player.crime_enemies.contains(&witness));
+        assert!(g.crimes.notes.iter().any(|n| matches!(n, Note::Crime { kind: Kind::Murder, seen_by, .. } if seen_by.is_empty())));
+        assert_eq!(infamy(&mut g).is_empty(), ignored);
+    }
+}
+
+#[test]
+fn kill_witness_must_detect_the_killer() {
+    let f = fixture();
+    let host = FormId::PLAYER_REF;
+    let guest = FormId(STRANGER_REF);
+    for killer in [host, guest] {
+        for detected in [host, guest] {
+            let mut g = game(&f);
+            g.coop_actors.insert(guest, String::new());
+            let seen = Detection { value: 10.0, band: Band::Detected, ..Default::default() };
+            g.detection.pairs.insert((FormId(SHOPKEEPER_REF), detected), (seen, g.time));
+            assert!(g.kill(FormId(TOWNSMAN_REF), Some(killer)));
+            let witnesses: Vec<_> = (detected == killer).then_some(FormId(SHOPKEEPER_REF)).into_iter().collect();
+            assert!(g.crimes.notes.iter().any(|n| matches!(n, Note::Crime { kind: Kind::Murder, seen_by, .. } if seen_by == &witnesses)));
+            let expected = if detected == killer { vec![(FormId(REP_TOWN), 0.0, 30.0)] } else { Vec::new() };
+            assert_eq!(infamy(&mut g), expected);
+            if killer == guest {
+                let credits = g.take_coop_kill_credits();
+                assert_eq!(credits.len(), 1);
+                assert_eq!(credits[0].player, guest);
+                assert_eq!(credits[0].infamy, if detected == guest { vec![(FormId(REP_TOWN), 30.0)] } else { Vec::new() });
+            }
+        }
+    }
 }
 
 /// #9873: the victim is no witness of its own death: no infamy, though the kill is a murder
