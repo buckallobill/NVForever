@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 use wasmtime::component::types::{ComponentItem, Type};
 use wasmtime::component::{Component, HasSelf, Linker, TypedFunc};
-use wasmtime::{Config, Engine, ResourceLimiter, Store, Strategy};
+use wasmtime::{Config, Engine, ResourceLimiter, Store, Strategy, UpdateDeadline};
 
 mod bridge;
 mod epoch;
@@ -86,9 +86,7 @@ pub const EPOCH_PERIOD: Duration = Duration::from_micros(500);
 /// A visual tick's target (about 1 ms): the frame's visual budget starts a mod's
 /// tick only with this much left.
 const VISUAL_TARGET_EPOCHS: u64 = 2;
-/// Where a visual tick is stopped (about 8 ms of wall time). Wall time includes time
-/// the OS runs other work, so a tick past the target on a busy machine is not stopped:
-/// only a runaway one (#8093).
+/// One visual deadline window (about 8 ms of wall time), renewable once per tick.
 const VISUAL_EPOCHS: u64 = 16;
 /// Cooperative epoch budget (`4 * 500 us`, guaranteed `>= 1.5 ms`, max `2 ms`) in `AudioDecideSet`
 /// so a 50-sound batch completes even at phase boundary while infinite loops trap promptly.
@@ -501,7 +499,7 @@ pub struct Host {
     interop_root_caller: Option<String>,
     saved: BTreeMap<String, CodeModSaveState>,
     visual_start: usize,
-    /// Epochs a visual tick may run ([`VISUAL_EPOCHS`]); a test that checks something
+    /// Epochs per visual deadline window ([`VISUAL_EPOCHS`]); a test that checks something
     /// other than time raises it, as the tests share one engine whose epoch every
     /// parallel test's frame advances (#7120).
     visual_epochs: u64,
@@ -728,10 +726,8 @@ impl Host {
         self.dev_mode
     }
 
-    /// Tests only: the visual tick's interrupt deadline, in epochs of
-    /// [`EPOCH_PERIOD`] (2 in play, about 1 ms of wall clock). A test that checks
-    /// scheduling rather than the deadline lifts it, so a loaded CI runner that
-    /// pauses the thread for a millisecond does not stop the tier mid-test (#7461).
+    /// Tests only: the visual tick's deadline window, in epochs of [`EPOCH_PERIOD`].
+    /// Scheduling tests lift it so a loaded CI runner does not stop the tier (#7461).
     #[doc(hidden)]
     pub fn set_visual_epochs(&mut self, epochs: u64) {
         self.visual_epochs = epochs;
@@ -1760,6 +1756,18 @@ impl Host {
         );
         store.limiter(|data| &mut data.limits);
         store.set_epoch_deadline(u64::MAX / 2);
+        if visual {
+            // A single preemption can span many epochs. Renew from the first
+            // checkpoint back in Wasm, before a trap makes the instance unusable.
+            store.epoch_deadline_callback(|mut store| {
+                let grace = store
+                    .data_mut()
+                    .visual_state
+                    .as_mut()
+                    .and_then(|state| state.epoch_grace.take());
+                Ok(grace.map_or(UpdateDeadline::Interrupt, UpdateDeadline::Continue))
+            });
+        }
         store.set_hostcall_fuel(match tier {
             TierKind::Gameplay => GAMEPLAY_HOSTCALL_FUEL,
             TierKind::Motion => MOTION_HOSTCALL_FUEL,
@@ -3648,6 +3656,8 @@ impl Tier {
             .expect("visual tier requires a tick export");
         if let Some(state) = &mut self.store.data_mut().visual_state {
             state.in_tick = true;
+            // Wasmtime requires a positive extension even for an immediate deadline.
+            state.epoch_grace = Some(epochs.max(1));
         }
         let result = Bridge::without_game(tick.call_async(&mut self.store, (dt,)));
         if let Some(state) = &mut self.store.data_mut().visual_state {
