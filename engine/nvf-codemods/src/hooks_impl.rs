@@ -270,14 +270,17 @@ impl CodemodSession for Session {
 
     fn run_pre_damage(
         &mut self,
-        game: &mut fnv_game::Game<'_>,
-        event: &PreDamageInput,
+        rt: &mut Runtime,
+        sim: &mut SimState,
+        event: &dyn Fn(&SimState) -> PreDamageInput,
     ) -> Option<FoldedDamageOutput> {
         let host = self.host.as_ref()?;
         let mut guard = host.try_lock().ok()?;
         if !guard.has_pre_damage_subscribers() {
             return None;
         }
+        // Read positions only for listeners, before with_world swaps the live world out of sim.
+        let event = event(sim);
         let native = PreDamageEvent {
             attacker: event.attacker,
             target: event.target,
@@ -287,8 +290,11 @@ impl CodemodSession for Session {
             is_critical: event.is_critical,
             is_headshot: event.is_headshot,
             hit_pos: event.hit_pos,
+            blast_center: event.blast_center,
+            source_pos: event.source_pos,
+            victim_pos: event.victim_pos,
         };
-        let folded = guard.run_pre_damage(Some(game), &native)?;
+        let folded = with_world(rt, sim, |rt| guard.run_pre_damage(Some(&mut rt.game), &native))?;
         Some(FoldedDamageOutput {
             effective_damage: folded.effective_damage,
             reflect_to_attacker: folded.reflect_to_attacker,
@@ -837,6 +843,12 @@ impl CombatVatsAudioHooks for CombatHooksImpl {
             .unwrap_or_default()
     }
 
+    fn note_radio_pick(&self, token: HandleId) {
+        if let Some(bridge) = &self.p4b {
+            bridge.note_radio_pick(from_handle_id(token));
+        }
+    }
+
     fn active_radio_playback(&self, token: HandleId) -> Option<(String, String, f32)> {
         self.p4b.as_ref()?.active_radio_playback(from_handle_id(token))
     }
@@ -1133,6 +1145,11 @@ pub fn install_launch(app: &mut App, launch: Launch) {
 #[cfg(any(test, feature = "test-support"))]
 pub fn combat_hooks_from_p4b(p4b: Phase4bBridge) -> CodemodCombatHooks {
     CodemodCombatHooks(Arc::new(CombatHooksImpl { p2b1: None, p4b: Some(p4b) }))
+}
+
+#[cfg(test)]
+pub(crate) fn combat_hooks_from_p2b1(p2b1: Phase2b1Bridge) -> CodemodCombatHooks {
+    CodemodCombatHooks(Arc::new(CombatHooksImpl { p2b1: Some(p2b1), p4b: None }))
 }
 
 #[cfg(test)]

@@ -343,3 +343,24 @@ See [the choice handler](../../engine/nvf-codemods/src/codemod_p2c.rs#L2312-L236
   package LIP and channels to a map of channel names to targets. Set jaw to a
   target for an amplitude-only fallback without a LIP. Optional fade_ms blends
   facial weights at the ends (0–5000 ms). Explicit weights take priority.
+
+## Pre-damage positions
+
+The inherited API 0.2 combat callback requires `combat.write`. During the callback,
+`blast_center` is the detonation point when known. `source_pos` and `victim_pos`
+are optional world positions of the attacker and target. Each can be absent.
+The existing `hit_pos` field keeps its meaning. For one notification per blast,
+including misses, use the [explosion event](explosion-event.md).
+
+```luau
+combat.on_pre_damage(function(hit)
+    if hit.blast_center and hit.victim_pos then
+        log.info("Height above blast " .. (hit.victim_pos.z - hit.blast_center.z))
+    end
+    return nil
+end)
+```
+
+Compiled mods call `combat_pipeline::get_damage_origins()` inside
+`on_pre_damage`. It returns `None` outside the callback. The original event
+record and damage decision are unchanged.

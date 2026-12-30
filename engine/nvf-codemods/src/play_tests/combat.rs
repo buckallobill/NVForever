@@ -140,3 +140,126 @@ fn vehicle_and_rig_object_impacts_resolve_custom_vats_weakpoints() {
             .any(|e| matches!(e, EventV04::VatsPartDestroyed { .. }))
     );
 }
+
+#[path = "../../../test-fixtures/critical_hit_records.rs"]
+mod records;
+
+#[test]
+fn mod_projectile_reports_one_blast_and_supplies_the_splash_center() {
+    use bevy::prelude::App;
+    use nvf_play::codemod_hooks::{BlastContact, Phase2bEvent, Phase2bEventQueue, Phase2bHook};
+    use nvf_play::combat::{ActorHit, CombatStats, HitFeedback, codemod_test_support::run_projectile_impacts};
+    use nvf_play::phys::PhysState;
+    use nvf_play::player::Player;
+    use nvf_play::script::{ScriptState, with_world};
+    use nvf_play::sim::SimState;
+    use records::{CELL, SHOOTER, TARGET};
+    use crate::codemod_p2b1::{CodemodProjectileImpact, Phase2b1Bridge};
+    use std::{fs, sync::Arc};
+
+    let mut script = ScriptState::over_plugins(&[records::plugin()]);
+    let rt = script.rt.as_mut().unwrap();
+    let (forms, refs) = (rt.game.world.forms, rt.game.world.placed);
+    let mut sim = SimState {
+        forms,
+        refs,
+        world: fnv_sim::World::new(forms, refs, Default::default()),
+    };
+    with_world(rt, &mut sim, |rt| {
+        rt.game.world.get(FormId::PLAYER_REF).unwrap().cell = Some(CELL);
+        rt.game.player_entered(Some(CELL));
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("probe");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("codemod.toml"), r#"id = "probe"
+name = "Probe"
+version = "1.0.0"
+api = "0.2"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Damage origins"
+function-prefix = "Probe_"
+permissions = ["combat.write", "save"]
+"#).unwrap();
+    fs::write(folder.join("main.luau"), r#"
+        function on_init()
+            assert(combat.on_pre_damage(function(hit)
+                if hit.damage_kind == "explosion" then
+                    storage.set("splash", tostring(hit.blast_center.x))
+                elseif not hit.blast_center then
+                    storage.set("direct", tostring(hit.victim_pos.z))
+                    storage.set("source", tostring(hit.source_pos.z))
+                end
+            end))
+        end
+    "#).unwrap();
+    let vfs = fnv_vfs::Vfs::open(dir.path(), &[]).unwrap();
+    let launch = crate::codemods::Launch::discover_for_development(None, Arc::new(vfs), &[], Some(&folder)).unwrap();
+    rt.codemods = crate::codemods::Session::start(Some(&launch), Default::default(), &mut rt.game)
+        .map(|s| s as Box<dyn nvf_play::codemod_hooks::CodemodSession>);
+    let mut q = Phase2bEventQueue::default();
+    q.subscribe("probe", Phase2bHook::Explosion);
+    let bridge = Phase2b1Bridge::default();
+    let mut a = App::new();
+    a.insert_resource(script)
+        .insert_resource(sim)
+        .insert_resource(Player {
+            heading: 0.0,
+            pitch: 0.0,
+            eye_height: 64.0,
+            feet: [0.0; 3],
+            body_eye: None,
+            body_view: None,
+            placed: None,
+        })
+        .init_resource::<PhysState>()
+        .init_resource::<CombatStats>()
+        .init_resource::<HitFeedback>()
+        .add_message::<ActorHit>()
+        .insert_resource(q)
+        .insert_resource(crate::hooks_impl::combat_hooks_from_p2b1(bridge.clone()));
+
+    // TARGET has a hit volume centred at z = 50 and no walking controller.
+    // The nearby player takes the splash, separately from the direct hit.
+    {
+        let mut phys = a.world_mut().resource_mut::<PhysState>();
+        phys.world.set_actor_volume(
+            TARGET.0, nvf_play::hitvol::volume_for([-15.0, 65.0, 0.0], [15.0, 95.0, 100.0], false),
+        );
+        phys.world.set_actor_volume(
+            SHOOTER.0, nvf_play::hitvol::volume_for([-15.0, -95.0, 0.0], [15.0, -65.0, 120.0], false),
+        );
+        phys.world.update_queries();
+    }
+    let point = [12.0, 0.0, 0.0];
+    bridge.push_projectile_impact(CodemodProjectileImpact {
+        shooter: Some(SHOOTER.0), direct_target: Some(TARGET.0), game_pos: point, damage: 5.0, impact_radius: 100.0,
+    });
+    run_projectile_impacts(&mut a);
+    let rt = a.world().resource::<ScriptState>().rt.as_ref().unwrap();
+    let saved = rt.codemods.as_ref().unwrap().snapshot();
+    assert_eq!(saved["probe"].storage["direct"], b"50");
+    assert_eq!(saved["probe"].storage["source"], b"60");
+    assert_eq!(saved["probe"].storage["splash"], b"12");
+    assert_eq!(a.world_mut().resource_mut::<Phase2bEventQueue>().drain(), [Phase2bEvent::Explosion(BlastContact {
+        point, radius: 100.0, damage: 5.0, force: 0.0, weapon: 0, explosion: 0, shooter: SHOOTER.0,
+    })]);
+
+    // A harmless radial impact still detonates. A direct-only shot and
+    // a guest's visual copy produce no additional notifications.
+    let miss = CodemodProjectileImpact {
+        shooter: Some(TARGET.0), direct_target: None, game_pos: point, damage: 0.0, impact_radius: 10.0,
+    };
+    bridge.push_projectile_impact(miss.clone());
+    bridge.push_projectile_impact(CodemodProjectileImpact { impact_radius: 0.0, ..miss.clone() });
+    run_projectile_impacts(&mut a);
+    let events = a.world_mut().resource_mut::<Phase2bEventQueue>().drain();
+    assert!(matches!(events.as_slice(), [Phase2bEvent::Explosion(b)] if b.shooter == TARGET.0 && b.radius == 10.0));
+    a.world_mut().resource_mut::<CombatStats>().relay = Some(Vec::new());
+    bridge.push_projectile_impact(miss);
+    run_projectile_impacts(&mut a);
+    assert!(a.world().resource::<Phase2bEventQueue>().is_empty());
+}

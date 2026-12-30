@@ -908,6 +908,7 @@ pub struct Game<'w> {
     /// The other co-op players (nvforever `coop.rs`): their heads on the maps, travelled to.
     mates: Option<Res<'w, crate::coop_mates::SocialMates>>,
     p2c1: Option<Res<'w, crate::codemod_hooks::CodemodWorldHooks>>,
+    p4b: Option<Res<'w, crate::codemod_hooks::CodemodCombatHooks>>,
     p2c: Option<Res<'w, crate::codemod_hooks::CodemodDialogueHooks>>,
 }
 
@@ -2541,11 +2542,11 @@ fn use_row(st: &mut DataState, tab: usize, i: usize, l: &Lists, game: &mut Game)
             let Some((base, name)) = l.stations.get(i) else { return };
             if let Some(radio) = game.radio.as_deref_mut() {
                 if let Some(cm_handle) = radio.find_codemod_station_by_id(*base) {
-                    if l.playing == Some(*base) {
-                        radio.tune_codemod_station(None);
+                    let playing = l.playing == Some(*base);
+                    radio.toggle_codemod_row(cm_handle, playing, game.p4b.as_deref());
+                    if playing {
                         info!("pipboy data: codemod radio off");
                     } else {
-                        radio.tune_codemod_station(Some(cm_handle));
                         if let Some(rt) = game.script.as_mut().and_then(|s| s.rt.as_mut()) {
                             rt.game.radio.pipboy.on = false;
                         }

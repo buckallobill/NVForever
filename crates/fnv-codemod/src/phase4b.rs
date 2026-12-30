@@ -420,6 +420,14 @@ pub enum Phase4bCommand {
 pub trait Phase4bHost: Send + Sync {
     fn execute(&self, command: Phase4bCommand) -> Result<(), String>;
 
+    /// Consume a local Pip-Boy pick. Hosts without a local player have no picks.
+    fn take_tune(&self, _owner: &OwnerScope, _token: HandleToken) -> bool {
+        false
+    }
+
+    /// Put a consumed pick back if its callback failed.
+    fn restore_tune(&self, _owner: &OwnerScope, _token: HandleToken) {}
+
     fn get_vats_part_hp(&self, _owner: &OwnerScope, _token: HandleToken) -> Option<f32> {
         None
     }

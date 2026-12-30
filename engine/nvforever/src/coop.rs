@@ -3579,7 +3579,7 @@ fn take_events(
                 if let Some(sim) = sim.as_deref() {
                     let w = checks::SimWorld { sim, combat: combat.as_deref(), phys: phys.as_deref() };
                     h = clamp_limb(h, checks::limb_cap(&w, hit.weapon, hit.dealt));
-                    // Where it struck counts only near the target as this world has it.
+                    // A blast's centre passed the radius check. Limit direct hits to the body.
                     h.more.hit_pos = checks::hit_point(&w, &hit_view(&h));
                 }
                 info!("co-op: player {} ({by}) hit {} for {:.1}", id + 1, h.target, h.dealt);
@@ -7685,6 +7685,50 @@ mod tests {
         fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
             Ok("127.0.0.1:1".parse().unwrap())
         }
+    }
+
+    #[test]
+    fn guest_blast_reports_only_show_nearby_effects_and_never_notify_mods() {
+        use nvf_coop::repl::{pack_blast, Blast};
+        use nvf_play::codemod_hooks::{Phase2bEventQueue, Phase2bHook};
+        use nvf_play::combat::{Combat, ExplosionFx, RemoteImpact};
+
+        let session = Session::host_on(Box::new(NoTransport), Box::new(SharedSecret::new(7).unwrap()));
+        let mut coop = Coop::new(String::new());
+        coop.link = Some(Link::new(session).unwrap());
+        let mut sim = nvf_play::sim::SimState::over_placed([]);
+        sim.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(1));
+        let mut combat = Combat::for_test_sighted_gun(FormId(10), 45.0);
+        let mut queue = Phase2bEventQueue::default();
+        queue.subscribe("listener", Phase2bHook::Explosion);
+        // Same coordinates, one guest in the host's room and one elsewhere.
+        for id in [1u8, 2] {
+            let room = u32::from(id);
+            let peer = coop.peers.entry(id).or_default();
+            peer.actor = Some(FormId(0xFF00_0000 + room));
+            peer.samples.push_back((0.0, PlayerState::at(Place::Interior(room), [0.0; 3], 0.0)));
+            let blast = Blast { explosion: 0x700 + room, pos: [0.0; 3], look: Blast::OWN, turn: None };
+            combat.forms.explosions.insert(FormId(blast.explosion), Default::default());
+            coop.repl.inbox.push(Event::Reliable { id, item: pack_blast(&blast) });
+        }
+
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .insert_resource(coop)
+            .insert_resource(sim)
+            .insert_resource(combat)
+            .insert_resource(queue)
+            .add_message::<nvf_play::RefRepose>()
+            .add_message::<nvf_play::RefChanged>()
+            .add_message::<ExplosionFx>()
+            .add_message::<RemoteImpact>()
+            .add_message::<nvf_play::sfx::PlaySound>()
+            .add_systems(Update, (replication::replicate, replication::blasts_in).chain());
+        app.update();
+        let shown: Vec<_> = app.world_mut().resource_mut::<Messages<ExplosionFx>>().drain().collect();
+        assert_eq!(shown.len(), 1);
+        assert!(shown[0].remote && shown[0].explosion == FormId(0x701));
+        assert!(app.world().resource::<Phase2bEventQueue>().is_empty());
     }
 
     /// A host's progress rules go on its link at once, with no world loaded, and again for

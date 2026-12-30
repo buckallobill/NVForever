@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Unified Luau script host for NVForever Code Mods (`api = "0.1"` and `api = "0.2"`).
+//! Unified Luau script host for NVForever Code Mods.
 //!
 //! Built with `mlua` (vendored Luau) targeting `wasm32-wasip2`. At load time it
-//! queries `codemod.api-version()` and exposes `0.2`-only modules (`mod_scope`)
-//! strictly when `api == "0.2"`.
+//! queries `codemod.api-version()` and installs each API supported by the manifest.
 use mlua::{Function, Lua, LuaOptions, MultiValue, RegistryKey, StdLib, Value as LuaValue};
 use std::cell::RefCell;
 
@@ -26,6 +25,7 @@ mod bindings {
 
         world sandbox {
             include nvforever:api/rust-sdk-v04@0.4.0;
+            import callback-failed: func();
             export prepare-scripts: func(files: list<tuple<string, list<u8>>>) -> result<_, string>;
             export eval-repl: func(source: string) -> result<string, string>;
         }
@@ -258,6 +258,7 @@ fn with_host<R>(f: impl FnOnce(&mut ScriptHost) -> Result<R, String>) -> Result<
 
 fn log_error(result: Result<(), String>) {
     if let Err(error) = result {
+        bindings::callback_failed();
         nvforever_codemod::log::write(nvforever_codemod::log::Level::Warn, &error);
     }
 }
@@ -279,6 +280,18 @@ impl Guest for GuestHost {
         log_error(with_host(|host| {
             host.callback("on_event", |lua| payload::event(lua, event), |_, _| Ok(()))
         }));
+    }
+
+    fn on_explosion(blast: nvforever_codemod::v02::ExplosionInfo) {
+        if is_v02_or_newer() {
+            log_error(with_host(|host| {
+                host.callback(
+                    "on_event_v02",
+                    |lua| api_v02::explosion_args(lua, blast),
+                    |_, _| Ok(()),
+                )
+            }));
+        }
     }
 
     fn on_event_v02(event: nvforever_codemod::v02::EventV02) {

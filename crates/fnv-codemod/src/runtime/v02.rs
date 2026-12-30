@@ -1275,9 +1275,16 @@ fn from_wit_event_kind_v02(kind: events_v02::EventKindV02) -> phase2b::EventKind
     }
 }
 
-pub(super) fn to_wit_event_v02(event: &phase2b::EventV02) -> events_v02::EventV02 {
+// Keep the original event variant unchanged for already compiled components.
+#[derive(Clone)]
+pub(super) enum EventCallback {
+    Standard(events_v02::EventV02),
+    Explosion(events_v02::ExplosionInfo),
+}
+
+pub(super) fn to_wit_event_v02(event: &phase2b::EventV02) -> EventCallback {
     use phase2b::EventV02 as E;
-    match event {
+    EventCallback::Standard(match event {
         E::WeaponFire {
             shooter,
             weapon,
@@ -1293,6 +1300,25 @@ pub(super) fn to_wit_event_v02(event: &phase2b::EventV02) -> events_v02::EventV0
             origin: origin.map(to_wit_vec3),
             dir: dir.map(to_wit_vec3),
         }),
+        E::Explosion {
+            point,
+            radius,
+            damage,
+            force,
+            weapon,
+            explosion,
+            shooter,
+        } => {
+            return EventCallback::Explosion(events_v02::ExplosionInfo {
+                point: to_wit_vec3(*point),
+                radius: *radius,
+                damage: *damage,
+                force: *force,
+                weapon: *weapon,
+                explosion: *explosion,
+                shooter: *shooter,
+            })
+        }
         E::ProjectileHit {
             shooter,
             weapon,
@@ -1504,7 +1530,7 @@ pub(super) fn to_wit_event_v02(event: &phase2b::EventV02) -> events_v02::EventV0
             vehicle_a_token: *vehicle_a_token,
             reason: reason.clone(),
         }),
-    }
+    })
 }
 
 pub(super) fn p2b_host_err(msg: String) -> types::Error {
@@ -2361,33 +2387,46 @@ impl spatial_query::Host for Data {
 }
 
 impl events_v02::Host for Data {
+    fn subscribe_explosion(&mut self, enabled: bool) -> Result<(), types::Error> {
+        self.set_event_subscription(phase2b::EventKindV02::Explosion, enabled)
+    }
+
     fn subscribe(&mut self, kind: events_v02::EventKindV02) -> Result<(), types::Error> {
-        self.v02_stage("events-v02", "events", true)?;
-        let k = from_wit_event_kind_v02(kind);
-        self.extensions.events_v02_mask |= k.bit();
-        let owner = self.scope.owner.clone();
-        self.scope.state().record_phase2b_command(
-            &owner,
-            Phase2bCommand::SubscribeEventV02 {
-                owner: owner.clone(),
-                kind: k,
-            },
-        );
-        Ok(())
+        self.set_event_subscription(from_wit_event_kind_v02(kind), true)
     }
 
     fn unsubscribe(&mut self, kind: events_v02::EventKindV02) -> Result<(), types::Error> {
-        self.v02_stage("events-v02", "events", false)?;
-        let k = from_wit_event_kind_v02(kind);
-        self.extensions.events_v02_mask &= !k.bit();
+        self.set_event_subscription(from_wit_event_kind_v02(kind), false)
+    }
+}
+
+impl Data {
+    fn set_event_subscription(
+        &mut self,
+        kind: phase2b::EventKindV02,
+        enabled: bool,
+    ) -> Result<(), types::Error> {
+        self.v02_stage("events-v02", "events", enabled)?;
+        if enabled && kind == phase2b::EventKindV02::Explosion && !self.has_explosion_callback {
+            return Err(invalid_arg(
+                "explosion subscription requires a compatible on-explosion export".into(),
+            ));
+        }
         let owner = self.scope.owner.clone();
-        self.scope.state().record_phase2b_command(
-            &owner,
+        let command = if enabled {
+            self.extensions.events_v02_mask |= kind.bit();
+            Phase2bCommand::SubscribeEventV02 {
+                owner: owner.clone(),
+                kind,
+            }
+        } else {
+            self.extensions.events_v02_mask &= !kind.bit();
             Phase2bCommand::UnsubscribeEventV02 {
                 owner: owner.clone(),
-                kind: k,
-            },
-        );
+                kind,
+            }
+        };
+        self.scope.state().record_phase2b_command(&owner, command);
         Ok(())
     }
 }
@@ -2512,6 +2551,16 @@ pub(super) fn to_wit_pre_damage_event(
         is_critical: event.is_critical,
         is_headshot: event.is_headshot,
         hit_pos: event.hit_pos.map(to_wit_vec3),
+    }
+}
+
+pub(super) fn to_wit_damage_origins(
+    event: &phase2b1::PreDamageEvent,
+) -> combat_pipeline::DamageOrigins {
+    combat_pipeline::DamageOrigins {
+        blast_center: event.blast_center.map(to_wit_vec3),
+        source_pos: event.source_pos.map(to_wit_vec3),
+        victim_pos: event.victim_pos.map(to_wit_vec3),
     }
 }
 
@@ -2782,6 +2831,10 @@ impl hud_overlay::Host for Data {
 }
 
 impl combat_pipeline::Host for Data {
+    fn get_damage_origins(&mut self) -> Option<combat_pipeline::DamageOrigins> {
+        self.extensions.damage_origins
+    }
+
     fn subscribe_pre_damage(&mut self) -> Result<(), types::Error> {
         self.v02_stage("combat-pipeline", "combat.write", true)?;
         self.extensions.pre_damage_subscribed = true;

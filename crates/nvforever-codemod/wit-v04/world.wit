@@ -449,6 +449,9 @@ interface radio-audio {
 
     register-radio-station: func(spec: radio-station-spec) -> result<u64, error>;
     unregister-radio-station: func(handle: u64) -> result<bool, error>;
+    /// Consume a pending local Pip-Boy selection of this owned station.
+    /// Queued travel clears pending picks before the tick runs.
+    take-tune: func(handle: u64) -> result<bool, error>;
     queue-radio-dj-line: func(
         station: u64,
         asset: string,

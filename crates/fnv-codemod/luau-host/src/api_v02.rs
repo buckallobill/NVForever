@@ -1422,9 +1422,14 @@ fn install_events_v02(lua: &Lua) -> Result<()> {
         "subscribe",
         lua.create_function(|lua, kind_s: LuaString| {
             let k = text(&kind_s)?;
-            let kind = EventKindV02::from_name(&k)
-                .ok_or_else(|| Error::runtime(format!("unknown events_v02 kind {k:?}")))?;
-            match events_v02::subscribe(kind) {
+            let result = if k == "explosion" {
+                events_v02::subscribe_explosion(true)
+            } else {
+                let kind = EventKindV02::from_name(&k)
+                    .ok_or_else(|| Error::runtime(format!("unknown events_v02 kind {k:?}")))?;
+                events_v02::subscribe(kind)
+            };
+            match result {
                 Ok(()) => multi_ok_unit(),
                 Err(error) => multi_err(lua, error),
             }
@@ -1434,9 +1439,14 @@ fn install_events_v02(lua: &Lua) -> Result<()> {
         "unsubscribe",
         lua.create_function(|lua, kind_s: LuaString| {
             let k = text(&kind_s)?;
-            let kind = EventKindV02::from_name(&k)
-                .ok_or_else(|| Error::runtime(format!("unknown events_v02 kind {k:?}")))?;
-            match events_v02::unsubscribe(kind) {
+            let result = if k == "explosion" {
+                events_v02::subscribe_explosion(false)
+            } else {
+                let kind = EventKindV02::from_name(&k)
+                    .ok_or_else(|| Error::runtime(format!("unknown events_v02 kind {k:?}")))?;
+                events_v02::unsubscribe(kind)
+            };
+            match result {
                 Ok(()) => multi_ok_unit(),
                 Err(error) => multi_err(lua, error),
             }
@@ -1444,6 +1454,23 @@ fn install_events_v02(lua: &Lua) -> Result<()> {
     )?;
     lua.globals().set("events_v02", lib)?;
     Ok(())
+}
+
+pub fn explosion_args(lua: &Lua, i: events_v02::ExplosionInfo) -> Result<MultiValue> {
+    let data = lua.create_table()?;
+    data.set("point", vec3_table(lua, i.point)?)?;
+    data.set("radius", i.radius)?;
+    data.set("damage", i.damage)?;
+    data.set("force", i.force)?;
+    data.set("weapon", i.weapon)?;
+    data.set("explosion", i.explosion)?;
+    data.set("shooter", i.shooter)?;
+    // An id above 2^31 is lost as a table key; its string form is not.
+    data.set("shooter_key", i.shooter.to_string())?;
+    Ok(MultiValue::from_iter([
+        Value::String(lua.create_string("explosion")?),
+        Value::Table(data),
+    ]))
 }
 
 pub fn event_v02_args(lua: &Lua, event: EventV02) -> Result<MultiValue> {
@@ -2052,6 +2079,18 @@ pub fn invoke_pre_damage(lua: &Lua, event: PreDamageEvent) -> std::result::Resul
         .map_err(|e| e.to_string())?;
     ev.set("is_headshot", event.is_headshot)
         .map_err(|e| e.to_string())?;
+    if let Some(origins) = combat_pipeline::get_damage_origins() {
+        for (name, pos) in [
+            ("blast_center", origins.blast_center),
+            ("source_pos", origins.source_pos),
+            ("victim_pos", origins.victim_pos),
+        ] {
+            if let Some(p) = pos {
+                ev.set(name, vec3_table(lua, p).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
     if let Some(p) = event.hit_pos {
         ev.set("hit_pos", vec3_table(lua, p).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
