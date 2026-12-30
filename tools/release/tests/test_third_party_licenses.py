@@ -1,4 +1,5 @@
 """The release notices on synthetic package metadata (no cargo, no build, no network)."""
+import hashlib
 import re
 import sys
 import tempfile
@@ -175,6 +176,16 @@ class ScriptHostBundle(unittest.TestCase):
 
     def test_every_relative_link_in_the_index_resolves(self):
         self.assert_local_links(tpl.SCRIPT_HOST_ASSETS / "SCRIPT-HOST-NOTICES.md")
+
+    def test_release_identifies_the_embedded_luau_host(self):
+        guest = (tpl.SCRIPT_HOST_ASSETS / "luau_host.wasm").read_bytes()
+        out, _ = tpl.render(self.pkgs, "rustc 1.0.0 (test)")
+        # Historical build records also contain sizes and hashes.
+        records = re.findall(
+            r"The bundled `luau_host\.wasm` is ([\d,]+) bytes, SHA-256\s+`([0-9a-f]{64})`",
+            out,
+        )
+        self.assertEqual(records, [(f"{len(guest):,}", hashlib.sha256(guest).hexdigest())])
 
     def test_provenance_links_do_not_replace_local_licences(self):
         index = Path(self.tmp.name) / "index.md"
