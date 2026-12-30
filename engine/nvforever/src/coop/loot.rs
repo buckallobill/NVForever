@@ -182,8 +182,7 @@ fn take_world_picks(r: &mut replication::Repl, sim: &mut nvf_play::sim::SimState
 
 fn ask_for_pickups(link: &Link, r: &mut replication::Repl, sim: &mut nvf_play::sim::SimState, picks: &[u32], now: f32) {
     for k in take_world_picks(r, sim, picks, now) {
-        // A full stream refuses it; the stream starts again and resends the whole state.
-        let _ = link.send_reliable(None, nvf_coop::repl::pack_loose(&nvf_coop::repl::Loose::Took { reference: k }));
+        r.ask_pickup(link, k);
     }
 }
 

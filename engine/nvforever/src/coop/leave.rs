@@ -34,6 +34,9 @@
 //! - **A staked darts or pool match** the session's end breaks off gives this player's stake
 //!   back first (`nvf_play::coop_tables::Tables::over`): the autosave waits for that, so it is
 //!   not written without those caps [design: #5457].
+//! - **Unanswered pickups** go back in the inventory before the save. A live guest
+//!   gives the host up to 30 real seconds to answer after loading, unless the lobby
+//!   ended or split-screen player two is exiting [design].
 //! - **The autosave is not held up** by a Pip-Boy or a message box left open, a conversation
 //!   or a script that turned saving off ([`nvf_play::save::LeaveSave`]): those would hold a
 //!   leaving guest's save for the whole of [`SAVE_WAIT`] and the experience it earned would
@@ -205,6 +208,8 @@ pub(super) fn guest_leaves(
     (loading, mut loads, mut exit): (Option<Res<nvf_play::loading::Loading>>, ResMut<Messages<nvf_play::save::LoadRequest>>, MessageWriter<AppExit>),
     (menu, script): (Option<Res<nvf_play::main_menu::MainMenu>>, Option<Res<nvf_play::script::ScriptState>>),
     tables: Option<Res<nvf_play::coop_tables::Tables>>,
+    sim: Option<ResMut<nvf_play::sim::SimState>>,
+    player_two: Option<Res<nvf_play::split_screen::PlayerTwo>>,
 ) {
     let now = real.elapsed_secs_f64();
     let quit = to_menu.read().last().is_some();
@@ -237,6 +242,10 @@ pub(super) fn guest_leaves(
             coop.ended = false;
         }
     }
+    let coop = &mut *coop;
+    // Player two can be asked to exit before the goodbye arrives (split::P2_QUIT_ON_EXIT).
+    let ended = coop.ended || matches!(coop.leaving, Leaving::Ended { .. })
+        || (player_two.is_some() && matches!(coop.leaving, Leaving::Exit { .. }));
     let busy = loading.as_deref().is_some_and(|l| l.active());
     let staked = holds_for_stake(&coop.leaving, tables.is_some_and(|t| t.stake_held));
     let (since, asked) = match &mut coop.leaving {
@@ -249,9 +258,19 @@ pub(super) fn guest_leaves(
     if busy {
         return;
     }
+    let dead = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_dead(fnv_sim::FormId::PLAYER_REF));
     if !*asked {
         if staked && !late {
             return;
+        }
+        // Replication has handled this frame's answers. Bound the wait even while paused.
+        if !coop.repl.held.is_empty() {
+            if !ended && !dead && now - *since < f64::from(replication::HELD_SECONDS) {
+                return;
+            }
+            if let Some(mut sim) = sim {
+                replication::return_held(&mut sim, &mut coop.repl);
+            }
         }
         // The save's own wait starts now.
         *since = now;
@@ -261,7 +280,6 @@ pub(super) fn guest_leaves(
         saves.write(nvf_play::save::SaveRequest { name: String::new(), kind: fnv_save::SaveKind::Auto });
         return;
     }
-    let dead = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_dead(fnv_sim::FormId::PLAYER_REF));
     if !goes_on(saved.is_some(), late, dead) {
         return;
     }
