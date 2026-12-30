@@ -64,6 +64,34 @@ before accepting gameplay. A lost Welcome is retried via Hello. A mismatch
 uses kind 41, refusal proof and u32 reason (zero for core, otherwise feature
 ID), without allocating a slot. Full and banned remain separate outcomes.
 
+[design] A second Welcome for the guest's current slot and agreed features can
+arrive after it has acknowledged the first story page (#10015). The guest keeps
+its place in the reliable stream. Starting again at item zero would leave it
+waiting for a page the host has already discarded. Later NPC enables and cell
+changes would then wait forever, even while poses kept arriving. A restart,
+loss, change of host address or Who clears the agreement before the next
+Welcome. Until that Hello goes out, the guest ignores old Welcomes and
+password challenges or refusals. If two valid Welcomes for one exchange
+disagree on the slot, either could be stale after slot reuse. The guest
+discards the disputed slot and any partial profile, then sends a fresh
+Hello as it would after Who. A new reliable epoch still starts a fresh stream.
+
+[design] Optional feature 10015 revision 1 distinguishes answers to successive
+rejoins at the same address. After Restarting, Who, conflicting Welcomes or
+loss (including a partial profile), a guest that negotiated it picks a fresh
+nonzero u64 and reuses it for retries. Kind 32 carries that little-endian number
+and one complete Hello, PasswordReply, PasswordRequest, WrongPassword,
+Full or Welcome. The host checks the enclosed request as usual, selects
+the feature again and echoes the number. This correlates replies only.
+Admission, profiles, kicks and incompatibility keep their existing checks.
+
+Initial joins, moves to another address and links without agreement use
+plain packets. After four seconds of silence alternate numbered retries
+with plain Hellos for an older replacement host. After the first probe,
+plain answers can arrive across retries, but a Welcome selecting 10015
+must still match the number. Legacy replies lack this freshness check.
+Once a Welcome is accepted, even provisionally, ignore Full and WrongPassword.
+
 Required feature 7452 revision 1 keeps family 256 and the Hello layout.
 After admission and feature selection, a password-protected host sends
 PasswordRequest (kind 43, u64 refusal proof) before assigning or reusing a

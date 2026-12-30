@@ -617,7 +617,12 @@ fn late_join_cannot_downgrade_an_active_lobby() {
 
 fn offer_slot(g: &mut Session, given: u8, now: Instant) {
     let proof = secret().answer(2, Some(given));
-    g.handle(&encode(&Msg::Welcome { id: given, proof, agreed: Offer::default() }), addr(1), now);
+    g.handle(&encode_join(&Msg::Welcome { id: given, proof, agreed: Offer::default() }, g.exchange.round), addr(1), now);
+}
+
+fn numbered_packet(bytes: &[u8]) -> Option<(u64, Msg)> {
+    let (features::REJOIN, body) = extension(bytes)? else { return None };
+    decode_rejoin(body)
 }
 
 fn finish_profile(g: &mut Session, plugins: Vec<String>, now: Instant) {
@@ -648,7 +653,7 @@ fn a_restart_during_profile_verification_resumes_hello_and_discards_partial_page
     g.tick(later);
     let mut buf = [0; 1500];
     let (len, _) = host.recv_from(&mut buf).unwrap().unwrap();
-    assert!(matches!(decode(&buf[..len]), Some(Msg::Hello { .. })));
+    assert!(matches!(numbered_packet(&buf[..len]), Some((round, Msg::Hello { .. })) if round != 0));
     offer_slot(&mut g, 2, later);
     finish_profile(&mut g, vec![], later);
     assert_eq!(g.take_events(), [Event::Welcomed(2)]);
@@ -666,20 +671,34 @@ fn a_reassigned_slot_waits_for_the_profile_before_host_back_or_state() {
     assert_eq!(g.take_events(), [Event::Welcomed(1)]);
     g.handle(&encode(&Msg::Restarting), addr(1), now);
     assert_eq!(g.take_events(), [Event::HostRestarting]);
+    // [design] An answer and profile from the old run can arrive together.
+    offer_slot(&mut g, 1, now);
+    finish_profile(&mut g, vec![], now);
+    assert!(g.host_agreement.is_none() && g.pending_welcome.is_none());
+    assert!(g.take_events().is_empty());
+    g.tick(now);
     offer_slot(&mut g, 2, now);
+    // The old slot's answer arrives while the new one still awaits its profile.
+    let disputed = g.exchange.round;
+    offer_slot(&mut g, 1, now);
     let seq = g.seq;
     g.tick(now);
+    assert_ne!(g.exchange.round, disputed);
+    finish_profile(&mut g, vec![], now);
     assert_eq!(g.id(), None);
     assert_eq!(g.seq, seq);
     assert!(g.take_events().is_empty());
+    offer_slot(&mut g, 2, now);
     finish_profile(&mut g, vec![], now);
     assert_eq!(g.id(), Some(2));
     assert_eq!(g.take_events(), [Event::HostBack, Event::Welcomed(2)]);
 
     // Two loads in a row: the last one returns the guest to its original slot.
     g.handle(&encode(&Msg::Restarting), addr(1), now);
+    g.tick(now);
     offer_slot(&mut g, 1, now);
     g.handle(&encode(&Msg::Restarting), addr(1), now);
+    g.tick(now);
     offer_slot(&mut g, 2, now);
     assert_eq!(g.take_events(), [Event::HostRestarting]);
     finish_profile(&mut g, vec![], now);
@@ -719,6 +738,343 @@ fn an_incompatible_restarting_host_can_still_explain_the_refusal() {
 }
 
 #[test]
+fn a_delayed_first_welcome_cannot_answer_who_after_slot_reuse() {
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let mut g = guest(&hub, 2);
+    let now = Instant::now();
+    g.tick(now);
+    host.tick(now);
+    let mut buf = [0; 1500];
+    let (n, _) = g.transport.recv_from(&mut buf).unwrap().unwrap();
+    let delayed = buf[..n].to_vec();
+    assert!(matches!(decode(&delayed), Some(Msg::Welcome { id: 1, .. })));
+
+    // The retry succeeds. Its Ping is still on the way when the slot is freed.
+    let later = now + HELLO_EVERY;
+    g.tick(later);
+    host.tick(later);
+    g.tick(later);
+    assert_eq!(g.id(), Some(1));
+    assert!(host.kick(1, false));
+    // Lose the removal notices. The host answers the unrecognized Ping with Who.
+    while g.transport.recv_from(&mut buf).unwrap().is_some() {}
+    let mut other = guest(&hub, 3);
+    other.tick(later);
+    host.tick(later);
+    assert_eq!(host.peer_at(addr(3)), Some(1));
+    g.tick(later);
+    host.tick(later);
+    assert_eq!(host.peer_at(addr(2)), Some(2));
+
+    // No profile check here. Even a transient acceptance would resume gameplay.
+    g.handle(&delayed, addr(1), later);
+    assert!(g.host_agreement.is_none());
+    g.tick(later);
+    assert_eq!(g.id(), Some(2));
+}
+
+#[test]
+fn conflicting_welcomes_after_slot_reuse_need_a_fresh_hello() {
+    for numbered in [true, false] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        if !numbered {
+            host.offer.without(features::REJOIN);
+        }
+        let mut g = guest(&hub, 2);
+        host.set_join_profile("0.9.2", &[]);
+        g.set_join_profile("0.9.2", &[]);
+        let now = Instant::now();
+        g.tick(now);
+        host.tick(now);
+        g.tick(now);
+        assert_eq!(g.id(), Some(1));
+
+        // Hold the first answer to the rejoin. Lose its profile and the kick notices.
+        host.sock_send(&Msg::Restarting, addr(2));
+        g.tick(now);
+        assert!(g.take_events().contains(&Event::HostRestarting));
+        let disputed = g.exchange.round;
+        assert_eq!(disputed != 0, numbered);
+        host.tick(now);
+        let mut buf = [0; 1500];
+        let (n, _) = g.transport.recv_from(&mut buf).unwrap().unwrap();
+        let delayed = buf[..n].to_vec();
+        assert!(host.kick(1, false));
+        while g.transport.recv_from(&mut buf).unwrap().is_some() {}
+
+        // Another guest takes slot 1 before the retry. Deliver the old answer
+        // first, then the host's slot 2 answer and profile for the same round.
+        let later = now + HELLO_EVERY;
+        let mut other = guest(&hub, 3);
+        other.set_state(state(42.0));
+        other.tick(later);
+        g.tick(later);
+        assert_eq!(g.exchange.round, disputed);
+        host.tick(later);
+        assert_eq!(host.peer_at(addr(3)), Some(1));
+        assert_eq!(host.peer_at(addr(2)), Some(2));
+        g.handle(&delayed, addr(1), later);
+        assert_eq!(g.pending_welcome.as_ref().unwrap().given, 1);
+        g.tick(later);
+        assert_eq!(g.id(), None);
+        assert!(g.host_agreement.is_none() && g.pending_welcome.is_none());
+        assert!(g.take_events().is_empty());
+        assert_eq!(g.exchange.round != 0, numbered);
+        if numbered {
+            assert_ne!(g.exchange.round, disputed);
+        }
+
+        // The fresh Hello reaches the host before the other player's state.
+        other.tick(later);
+        host.tick(later);
+        g.tick(later);
+        assert_eq!(g.id(), host.peer_at(addr(2)));
+        let events = g.take_events();
+        assert!(events.contains(&Event::HostBack));
+        assert!(events.contains(&Event::Welcomed(2)));
+        assert!(events.iter().any(|e| matches!(e, Event::State { id: 1, .. })));
+    }
+}
+
+#[test]
+fn rejoining_without_a_shared_revision_uses_plain_hellos() {
+    for (host_has, guest_has) in [(false, true), (true, false), (true, true)] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut g = guest(&hub, 2);
+        if !host_has {
+            host.offer.without(features::REJOIN);
+        } else if !guest_has {
+            g.offer.without(features::REJOIN);
+        } else {
+            g.offer.bump_revision(features::REJOIN);
+        }
+        let now = Instant::now();
+        g.tick(now);
+        host.tick(now);
+        g.tick(now);
+        assert_eq!(g.id(), Some(1));
+        assert!(!g.supports(addr(1), features::REJOIN));
+        g.handle(&encode(&Msg::Restarting), addr(1), now);
+        g.tick(now);
+        host.tick(now);
+        g.tick(now);
+        assert!(g.take_events().contains(&Event::HostBack));
+    }
+}
+
+#[test]
+fn an_older_replacement_on_the_same_port_can_answer_a_probe() {
+    let hub = Hub::new();
+    let mut g = guest(&hub, 2);
+    let now = Instant::now();
+    g.set_password("example");
+    offer_slot(&mut g, 1, now);
+    g.handle(&encode(&Msg::Restarting), addr(1), now);
+    g.tick(now);
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    host.offer.without(features::REJOIN);
+    host.set_password("example");
+    let later = now + LOST_AFTER;
+    g.tick(later);
+    let old = Msg::Welcome { id: 2, proof: secret().answer(2, Some(2)), agreed: Offer::default() };
+    g.handle(&encode(&old), addr(1), later);
+    assert!(g.host_agreement.is_none());
+    // The old host processes the plain Hello only after the next numbered
+    // retry. Its challenge and subsequent Welcome both cross retry boundaries.
+    let retry = later + HELLO_EVERY;
+    g.tick(retry);
+    host.tick(retry);
+    g.tick(retry);
+    g.tick(retry + HELLO_EVERY);
+    let next = retry + HELLO_EVERY * 2;
+    g.tick(next);
+    host.tick(next);
+    g.tick(next);
+    assert!(g.take_events().contains(&Event::HostBack));
+    assert_eq!(g.id(), Some(1));
+    assert!(!g.supports(addr(1), features::REJOIN));
+}
+
+#[test]
+fn a_late_refusal_cannot_cancel_an_accepted_slot() {
+    let proof = secret().answer(2, None);
+    for refusal in [Msg::Full { proof }, Msg::WrongPassword { proof }] {
+        let hub = Hub::new();
+        let mut g = guest(&hub, 2);
+        let now = Instant::now();
+        g.set_join_profile("0.9.2", &[]);
+        offer_slot(&mut g, 1, now);
+        g.handle(&encode(&refusal), addr(1), now);
+        finish_profile(&mut g, vec![], now);
+        g.handle(&encode(&refusal), addr(1), now);
+        assert_eq!(g.take_events(), [Event::Welcomed(1)]);
+        assert_eq!(g.id(), Some(1));
+        let mut joining = guest(&hub, 2);
+        joining.tick(now);
+        joining.handle(&encode(&refusal), addr(1), now);
+        let expected = if matches!(refusal, Msg::Full { .. }) { Event::Refused } else { Event::WrongPassword };
+        assert_eq!(joining.take_events(), [expected]);
+    }
+}
+
+#[test]
+fn numbered_rejoins_cannot_carry_gameplay_or_skip_admission() {
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let now = Instant::now();
+    assert!(numbered_packet(&encode_join(&Msg::Ping, 7)).is_none());
+    let hello = Msg::Hello { token: 2, lobby: 0, proof: 0, name: "Guest".into(), offer: Offer::default() };
+    host.handle(&encode_join(&hello, 7), addr(2), now);
+    assert!(host.peers.is_empty());
+    assert!(host.guard_stats().dropped.contains(&(Kind::Hello, Reason::Secret, 1)));
+    let mut offer = Offer::default();
+    offer.without(features::REJOIN);
+    let plain = Msg::Hello { token: 2, lobby: 0, proof: secret().hello(), name: "Guest".into(), offer };
+    host.handle(&encode_join(&plain, 7), addr(2), now);
+    assert!(host.peers.is_empty());
+}
+
+#[test]
+fn a_previous_number_cannot_answer_a_second_rejoin_after_loss() {
+    let hub = Hub::new();
+    let mut g = guest(&hub, 2);
+    let now = Instant::now();
+    offer_slot(&mut g, 1, now);
+    g.handle(&encode(&Msg::Who), addr(1), now);
+    g.tick(now);
+    let previous = g.exchange.round;
+    assert_ne!(previous, 0);
+    offer_slot(&mut g, 2, now);
+    assert_eq!(g.id(), Some(2));
+
+    let later = now + LOST_AFTER;
+    g.tick(later);
+    let current = g.exchange.round;
+    assert_ne!(current, 0);
+    assert_ne!(previous, current);
+    let old = Msg::Welcome { id: 2, proof: secret().answer(2, Some(2)), agreed: Offer::default() };
+    g.handle(&encode_join(&old, previous), addr(1), later);
+    let proof = secret().answer(2, None);
+    g.handle(&encode_join(&Msg::WrongPassword { proof }, previous), addr(1), later);
+    assert!(g.host_agreement.is_none());
+    g.tick(later + HELLO_EVERY);
+    assert_eq!(g.exchange.round, current);
+    offer_slot(&mut g, 1, later + HELLO_EVERY);
+    assert_eq!(g.id(), Some(1));
+    assert!(g.take_events().contains(&Event::HostBack));
+}
+
+#[test]
+fn an_answer_before_the_requested_hello_cannot_settle_the_old_slot() {
+    let hub = Hub::new();
+    let mut host = hub.endpoint(addr(1));
+    let mut g = guest(&hub, 2);
+    let now = Instant::now();
+    g.set_join_profile("0.9.2", &[]);
+    offer_slot(&mut g, 1, now);
+    finish_profile(&mut g, vec![], now);
+    assert_eq!(g.id(), Some(1));
+    g.handle(&encode(&Msg::Who), addr(1), now);
+    let proof = secret().answer(2, None);
+    for msg in [Msg::PasswordRequest { proof }, Msg::WrongPassword { proof }, Msg::Full { proof }] {
+        g.handle(&encode_join(&msg, g.exchange.round), addr(1), now);
+    }
+    offer_slot(&mut g, 1, now);
+    assert!(g.host_agreement.is_none());
+    assert_eq!(g.take_events(), [Event::Welcomed(1)]);
+    g.tick(now);
+    let mut buf = [0; 1500];
+    let (n, _) = host.recv_from(&mut buf).unwrap().unwrap();
+    let Some((round, Msg::Hello { .. })) = numbered_packet(&buf[..n]) else { panic!("expected Hello") };
+    assert_ne!(round, 0);
+    g.handle(&encode_join(&Msg::PasswordRequest { proof }, round), addr(1), now);
+    let (n, _) = host.recv_from(&mut buf).unwrap().unwrap();
+    assert!(matches!(numbered_packet(&buf[..n]), Some((r, Msg::PasswordReply { .. })) if r == round));
+    offer_slot(&mut g, 2, now);
+    finish_profile(&mut g, vec![], now);
+    assert_eq!(g.id(), Some(2));
+    // A conflict can also arrive after the profile completed.
+    offer_slot(&mut g, 1, now);
+    assert_eq!(g.id(), None);
+    assert!(g.host_agreement.is_none());
+    g.tick(now);
+    assert_ne!(g.exchange.round, round);
+    offer_slot(&mut g, 2, now);
+    assert_eq!(g.id(), None);
+    finish_profile(&mut g, vec![], now);
+    assert_eq!(g.id(), Some(2));
+}
+
+#[test]
+fn a_late_welcome_after_a_load_does_not_strand_scene_actors() {
+    use crate::repl::{pack_changes, Change, Value};
+    let hub = Hub::new();
+    let mut g = guest(&hub, 2);
+    let now = Instant::now();
+    g.set_join_profile("0.9.2", &[]);
+    offer_slot(&mut g, 1, now);
+    finish_profile(&mut g, vec![], now);
+    g.handle(&encode(&Msg::Restarting), addr(1), now);
+    assert_eq!(g.take_events(), [Event::Welcomed(1), Event::HostRestarting]);
+
+    // The other guest gets back first, so this guest changes slots.
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    host.set_join_profile("0.9.2", &[]);
+    let mut other = guest(&hub, 3);
+    other.tick(now);
+    g.tick(now);
+    host.tick(now);
+    // A Welcome from before the load arrives after Hello but before the new
+    // host's reply. The new profile must never complete the old assignment.
+    assert_eq!(host.peer_at(addr(2)), Some(2));
+    let old = Msg::Welcome { id: 1, proof: secret().answer(2, Some(1)), agreed: Offer::default() };
+    g.handle(&encode(&old), addr(1), now);
+    assert!(g.host_agreement.is_none() && g.pending_welcome.is_none());
+    g.tick(now);
+    assert_eq!(g.id(), Some(2));
+    assert!(g.take_events().contains(&Event::HostBack));
+
+    let story = crate::progress::encode_story(&[crate::story::StoryEntry::Dead { base: 7, count: 1 }]);
+    assert!(host.send_reliable(Some(2), story.clone()));
+    host.tick(now);
+    g.tick(now);
+    assert!(g.take_events().contains(&Event::Reliable { id: 0, item: story }));
+    host.tick(now);
+    assert_eq!(host.peers.iter().find(|p| p.id == 2).unwrap().rel.pending(), 0);
+
+    // A second answer to Hello arrives after the host has retired item zero.
+    offer_slot(&mut g, 2, now);
+    // A copy from before the load still proves the same token.
+    g.handle(&encode(&old), addr(1), now);
+    assert_eq!(g.id(), Some(2));
+    assert!(g.pending_welcome.is_none());
+    assert!(g.take_events().is_empty());
+    let changes = [
+        Change { reference: 9, value: Value::Enabled { enabled: true, deleted: false } },
+        Change { reference: 9, value: Value::Anim { furniture: 0, weapon: 0, hostile: false, space: 8 } },
+    ];
+    let item = pack_changes(&changes, ITEM_MAX).remove(0);
+    assert!(host.send_reliable(Some(2), item.clone()));
+    host.send_actors(2, &[pose(9)]);
+    host.tick(now);
+    g.tick(now);
+    let events = g.take_events();
+    assert!(events.iter().any(|e| matches!(e, Event::Actors { poses, .. } if poses.as_slice() == [pose(9)])));
+    assert!(events.contains(&Event::Reliable { id: 0, item }), "{events:?}");
+    assert!(!events.contains(&Event::RelReset { id: 0 }));
+
+    // A repeated Hello really can start a new stream in the same slot.
+    let epoch = g.host_epoch.unwrap().wrapping_add(1);
+    offer_slot(&mut g, 2, now);
+    let frame = Frame { ack: 0, first: 0, items: vec![vec![7]] };
+    g.handle(&encode(&Msg::Rel { epoch, frame }), addr(1), now);
+    assert_eq!(g.take_events(), [Event::RelReset { id: 0 }, Event::Reliable { id: 0, item: vec![7] }]);
+}
+
+#[test]
 fn a_restart_in_the_same_slot_checks_the_profile_before_reporting_host_back() {
     let hub = Hub::new();
     let mut g = guest(&hub, 2);
@@ -728,10 +1084,12 @@ fn a_restart_in_the_same_slot_checks_the_profile_before_reporting_host_back() {
     finish_profile(&mut g, vec!["one.esp".into()], now);
     assert_eq!(g.take_events(), [Event::Welcomed(1)]);
     g.handle(&encode(&Msg::Restarting), addr(1), now);
+    g.tick(now);
     offer_slot(&mut g, 1, now);
     finish_profile(&mut g, vec!["one.esp".into()], now);
     assert_eq!(g.take_events(), [Event::HostRestarting, Event::HostBack]);
     g.handle(&encode(&Msg::Restarting), addr(1), now);
+    g.tick(now);
     offer_slot(&mut g, 1, now);
     offer_slot(&mut g, 1, now);
     assert!(g.pending_welcome.as_ref().unwrap().same_slot);
