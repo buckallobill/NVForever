@@ -425,6 +425,11 @@ across Rust SDK (`nvforever_codemod::v02`) and Luau (`content`, `ai_patrols`/`ai
     `.gltf`, or `procedural:*`), `spawn-world-ref`, additive `inject-leveled-item` /
     `inject-leveled-actor`, and non-destructive layered `patch-form-layer` / `clear-form-layer`,
     including Base-Object-Swapper-style `.glb`/`.gltf` model swaps (`engine/nvforever/src/codemod_content.rs`).
+  - `spawn-world-ref` returns an alias in `fnv_sim::world::WORLD_REF_ALIASES`. Gameplay
+    calls resolve it to the live reference after placement. Before placement the owner
+    can queue up to 64 `actors.equip` or `actors.unequip` changes per spawn (`game.write`).
+    `actors.equipped` (`game.read`) returns an empty list until the actor exists.
+    Rolling back the callback discards its changes. Releasing a spawn drops its queue.
   - `define-perk` registers a PERK the engine treats as a plugin's (#6540, step 1): the
     game's data holds it (`GameData::perk`, `perk_ids`), so the level-up list offers it
     when it is playable and its least level is 1 or more, the Pip-Boy lists it once

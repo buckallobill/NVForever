@@ -177,6 +177,7 @@ declare actors: {
     race: (id: FormId) -> FormId,
     is_female: (id: FormId) -> boolean,
     faction_rank: (id: FormId, faction: FormId) -> number?,
+    -- game.read. Your spawn's ref_id reports an empty list until placement.
     equipped: (id: FormId) -> { FormId },
     in_combat: (id: FormId) -> boolean,
     combat_target: (id: FormId) -> FormId?,
@@ -184,6 +185,8 @@ declare actors: {
     mod_av: (id: FormId, av: string, delta: number) -> (),
     damage_av: (id: FormId, av: string, value: number) -> (),
     restore_av: (id: FormId, av: string, value: number) -> (),
+    -- game.write. Both calls accept your content.spawn_world_ref result's ref_id.
+    -- Before placement, up to 64 changes run in order when the actor appears.
     equip: (id: FormId, item: FormId, silent: boolean?) -> (),
     unequip: (id: FormId, item: FormId, silent: boolean?) -> (),
     kill: (id: FormId, killer: FormId?) -> (),

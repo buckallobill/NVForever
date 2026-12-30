@@ -348,6 +348,30 @@ decided this frame (a pose's inputs, say), as bytes the mod encodes itself.
 - `init` runs on both instances: call gameplay APIs there only when they succeed
   (the visual instance's calls return `wrong-stage`).
 
+## Equipping a spawned actor
+
+With `content.define` and `game.write`, you can dress an actor in the same
+callback that spawns it. Here `npcBase` carries both items.
+
+```luau
+local actor = assert(content.spawn_world_ref({
+    base = npcBase, position = { x = 0, y = 0, z = 0 },
+    rotation = { x = 0, y = 0, z = 0 }, scale = 1,
+}))
+actors.unequip(actor.ref_id, oldHat, true)
+actors.equip(actor.ref_id, newHat, true)
+```
+
+[design] Your mod can queue up to 64 changes per pending spawn. If the
+callback's 4,096-action queue is full, the equipment call raises a Luau error.
+A failed callback discards its requests. Releasing the spawn before placement drops
+its queue. The engine runs the normal equipment commands in order once the
+actor exists, so acceptance does not guarantee the actor can wear the item.
+With `game.read`, `actors.equipped(actor.ref_id)` returns an empty list until
+placement. Afterwards the same ID addresses the live actor, as it does for
+`refs.position` and `inventory.count`. Only the spawning mod can use its alias
+for equipment. Ordinary actor IDs still take effect immediately.
+
 ## Dialogue actions and exits
 
 > **Warning [design]:** In `dialogue-audio`, `choice.goodbye = true` closes
