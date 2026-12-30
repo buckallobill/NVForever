@@ -1839,32 +1839,38 @@ impl ScopeState {
         }
     }
 
-    fn push_bounded_action(owner: &OwnerScope, transaction: &mut Transaction, action: ScopeAction) {
+    fn push_bounded_action(owner: &OwnerScope, transaction: &mut Transaction, action: ScopeAction) -> bool {
         const MAX_TRANSACTION_ACTIONS: usize = 4096;
         if transaction.actions.len() < MAX_TRANSACTION_ACTIONS {
             transaction.actions.push(action);
-        } else if transaction.actions.len() == MAX_TRANSACTION_ACTIONS {
+            return true;
+        }
+        if transaction.actions.len() == MAX_TRANSACTION_ACTIONS {
             tracing::warn!(
                 "codemod[{owner}]: per-call command queue reached {MAX_TRANSACTION_ACTIONS}; \
                  dropping further commands in this call"
             );
         }
+        false
     }
 
-    pub(super) fn record_phase2b_command(&mut self, owner: &OwnerScope, command: Phase2bCommand) {
+    pub(super) fn record_phase2b_command(&mut self, owner: &OwnerScope, command: Phase2bCommand) -> bool {
         match self.open.get_mut(owner) {
             Some(transaction) => Self::push_bounded_action(owner, transaction, ScopeAction::Phase2b(command)),
             None => {
                 if let Some(phase2b) = &self.phase2b {
                     phase2b.apply_action(Phase2bAction::Command(command));
                 }
+                true
             }
         }
     }
 
     pub(super) fn record_phase2b1_command(&mut self, owner: &OwnerScope, command: Phase2b1Command) {
         match self.open.get_mut(owner) {
-            Some(transaction) => Self::push_bounded_action(owner, transaction, ScopeAction::Phase2b1(command)),
+            Some(transaction) => {
+                Self::push_bounded_action(owner, transaction, ScopeAction::Phase2b1(command));
+            }
             None => {
                 if let Some(phase2b1) = &self.phase2b1 {
                     phase2b1.apply_action(Phase2b1Action::Command(command));
@@ -1875,7 +1881,9 @@ impl ScopeState {
 
     pub(super) fn record_phase2c_command(&mut self, owner: &OwnerScope, command: Phase2cCommand) {
         match self.open.get_mut(owner) {
-            Some(transaction) => Self::push_bounded_action(owner, transaction, ScopeAction::Phase2c(command)),
+            Some(transaction) => {
+                Self::push_bounded_action(owner, transaction, ScopeAction::Phase2c(command));
+            }
             None => {
                 if let Some(phase2c) = &self.phase2c {
                     phase2c.apply_actions(&[Phase2cAction::Command(command)]);
@@ -1890,7 +1898,9 @@ impl ScopeState {
         command: Phase2c1Command,
     ) {
         match self.open.get_mut(owner) {
-            Some(transaction) => Self::push_bounded_action(owner, transaction, ScopeAction::Phase2c1(command)),
+            Some(transaction) => {
+                Self::push_bounded_action(owner, transaction, ScopeAction::Phase2c1(command));
+            }
             None => {
                 if let Some(phase2c1) = &self.phase2c1 {
                     phase2c1.apply_actions(&[Phase2c1Action::Command(command)]);
@@ -1903,7 +1913,7 @@ impl ScopeState {
         &mut self,
         owner: &OwnerScope,
         command: Phase2dCommand,
-    ) {
+    ) -> bool {
         match self.open.get_mut(owner) {
             Some(transaction) => Self::push_bounded_action(
                 owner,
@@ -1920,6 +1930,7 @@ impl ScopeState {
                         command,
                     }]);
                 }
+                true
             }
         }
     }

@@ -1,5 +1,27 @@
 # Code Mods API 0.4 authoring guide
 
+## Shot-only vehicle boxes
+
+With `vehicles.control`, set up to four boxes on a key after defining it.
+Each replaces part of the area that bullets can pass through, leaving movement,
+melee, prompts and sight queries unchanged. The list replaces all previous boxes
+on current and future instances of that definition. Scripted projectiles use
+ordinary collision geometry only. Weapon rays ignore extra boxes when the
+shooter or ordinary ray target occupies that vehicle. Mounts, transfers and
+dismounts affect this exemption in the same physics step.
+
+```luau
+assert(vehicles.set_shot_boxes("cart", {
+    {center = {x=0,y=-10,z=65}, half_extents = {x=35,y=40,z=12}},
+}))
+-- Remove the extra coverage.
+assert(vehicles.set_shot_boxes("cart", {}))
+```
+
+Use game units from the vehicle origin, with X right, Y forward and Z up.
+Center components must be within ±1000. Half extents must be positive and
+at most 1000. Wasm exposes `vehicle-shot-boxes.set-shot-boxes`.
+
 Code Mods `0.4` (`api = "0.4"`) is a superset of API `0.3.1` (including `0.1`,
 `0.2`, `0.3`, and `0.3.1` interfaces) that adds the character motion tier
 (WebAssembly-only, see

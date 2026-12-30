@@ -785,6 +785,11 @@ impl CombatVatsAudioHooks for CombatHooksImpl {
         self.p4b.as_ref()?.vehicle_token_for_ref(ref_id).map(to_handle_id)
     }
 
+    fn vehicle_binding_for_hit(&self, object: u32) -> Option<(u32, HandleId)> {
+        let (reference, token) = self.p4b.as_ref()?.vehicle_binding_for_hit(object)?;
+        Some((reference, to_handle_id(token)))
+    }
+
     fn rig_token_for_ref(&self, ref_id: u32) -> Option<HandleId> {
         self.p4b.as_ref()?.rig_token_for_ref(ref_id).map(to_handle_id)
     }

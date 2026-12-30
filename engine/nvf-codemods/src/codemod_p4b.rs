@@ -164,6 +164,7 @@ struct Phase4bState {
     /// world-reference `FormId`s (distinct identities; never `FormId == HandleToken`).
     vehicle_ref_by_token: BTreeMap<HandleToken, u32>,
     vehicle_token_by_ref: BTreeMap<u32, HandleToken>,
+    vehicle_ref_by_body: BTreeMap<u32, u32>,
     /// Bidirectional bindings between live spawned Rig `HandleToken`s and their
     /// world-reference `FormId`s (distinct identities; never `FormId == HandleToken`).
     rig_ref_by_token: BTreeMap<HandleToken, u32>,
@@ -537,21 +538,64 @@ impl Phase4bBridge {
         let mut s = self.state.lock().unwrap();
         if let Some(old_ref) = s.vehicle_ref_by_token.insert(token, ref_id) {
             if old_ref != ref_id {
+                s.vehicle_ref_by_body.retain(|_, r| *r != old_ref);
                 s.vehicle_token_by_ref.remove(&old_ref);
                 s.bound_object_poses.remove(&old_ref);
             }
         }
         if let Some(old_tok) = s.vehicle_token_by_ref.insert(ref_id, token) {
             if old_tok != token {
+                s.vehicle_ref_by_body.retain(|_, r| *r != ref_id);
                 s.vehicle_ref_by_token.remove(&old_tok);
             }
         }
+    }
+
+    pub fn bind_vehicle_body(&self, body: u32, reference: u32) {
+        self.state
+            .lock()
+            .unwrap()
+            .vehicle_ref_by_body
+            .insert(body, reference);
+    }
+
+    pub fn vehicle_token_for_hit(&self, object: u32) -> Option<HandleToken> {
+        self.vehicle_binding_for_hit(object).map(|(_, token)| token)
+    }
+
+    pub(crate) fn vehicle_binding_for_hit(&self, object: u32) -> Option<(u32, HandleToken)> {
+        let s = self.state.lock().unwrap();
+        let reference = *s.vehicle_ref_by_body.get(&object).unwrap_or(&object);
+        Some((reference, *s.vehicle_token_by_ref.get(&reference)?))
+    }
+
+    pub(crate) fn clear_vehicle_bindings(&self) {
+        let mut s = self.state.lock().unwrap();
+        for reference in std::mem::take(&mut s.vehicle_token_by_ref).into_keys() {
+            s.bound_object_poses.remove(&reference);
+        }
+        s.vehicle_ref_by_token.clear();
+        s.vehicle_ref_by_body.clear();
+    }
+
+    /// A fresh session can reuse the same token and asset between render ticks.
+    /// Only move the cached collider's pose if both bindings still match.
+    pub fn update_vehicle_pose(&self, token: HandleToken, body: u32, reference: u32, pos: [f32; 3]) -> bool {
+        let mut s = self.state.lock().unwrap();
+        if s.vehicle_ref_by_body.get(&body) != Some(&reference)
+            || s.vehicle_token_by_ref.get(&reference) != Some(&token)
+        {
+            return false;
+        }
+        s.bound_object_poses.insert(reference, pos);
+        true
     }
 
     /// Remove the world-reference binding for a despawned/retired Vehicle `HandleToken`.
     pub fn unbind_vehicle_ref(&self, token: HandleToken) {
         let mut s = self.state.lock().unwrap();
         if let Some(ref_id) = s.vehicle_ref_by_token.remove(&token) {
+            s.vehicle_ref_by_body.retain(|_, r| *r != ref_id);
             s.vehicle_token_by_ref.remove(&ref_id);
             s.bound_object_poses.remove(&ref_id);
         }

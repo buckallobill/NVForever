@@ -10,7 +10,7 @@
 //!   running in [`PlaySet::Sync`] after `aim_zoom` and `dialogue_zoom` with an empty-layer
 //!   fast path and pre-frame base restoration so vanilla camera/aim/FOV never drift.
 //! - **Expanded gameplay hook capture queue** ([`Phase2bEventQueue`]) gated by a zero-overhead
-//!   subscription bitmask across all 11 audited commit boundaries.
+//!   subscription bitmask at gameplay commit boundaries.
 //! - **Deterministic spatial batch queries** ([`actors_in_radius`], [`refs_in_radius`],
 //!   [`sample_terrain_height`], [`get_biome`]).
 
@@ -697,7 +697,7 @@ pub use nvf_play::codemod_hooks::p2b_state::{
     restore_camera_cosmetics, sample_terrain_height, set_ragdoll, BodyVisibility,
     CameraLayerSpec, CameraLayerState, CameraPoseLayer, ControlConsumeState, Phase2bEvent,
     Phase2bEventQueue, Phase2bHook, RagdollError, ResolvedCameraPose, SpatialCandidate,
-    TimeScaleLayerState, TraumaShake, MAX_CAMERA_ROLL_RAD, MAX_EFFECTIVE_VFOV_DEG,
+    TimeScaleLayerState, TraumaShake, VehicleContact, MAX_CAMERA_ROLL_RAD, MAX_EFFECTIVE_VFOV_DEG,
     MAX_FOV_OFFSET_DEG, MAX_TIME_SCALE, MAX_TRAUMA_ENTRIES, MAX_TRAUMA_TURN_RAD,
     MIN_EFFECTIVE_VFOV_DEG, MIN_TIME_SCALE,
 };
@@ -784,6 +784,7 @@ impl Plugin for CodemodPhase2bPlugin {
             .init_resource::<CameraLayerState>()
             .init_resource::<TimeScaleLayerState>()
             .init_resource::<Phase2bEventQueue>()
+            .insert_resource(nvf_play::codemod_hooks::ResetVehicleContacts(reset_vehicle_bridge))
             .init_resource::<Phase2bBridge>()
             .init_resource::<Phase2bPlayRuntime>()
             .add_systems(
@@ -871,6 +872,7 @@ fn to_blend_op(mode: BlendMode) -> BlendOp {
 fn to_p2b_hook(kind: EventKindV02) -> Option<Phase2bHook> {
     Some(match kind {
         EventKindV02::WeaponFire => Phase2bHook::WeaponFire,
+        EventKindV02::VehicleHit => Phase2bHook::VehicleHit,
         EventKindV02::ProjectileHit => Phase2bHook::ProjectileHit,
         EventKindV02::Jump => Phase2bHook::Jump,
         EventKindV02::Reload => Phase2bHook::Reload,
@@ -911,6 +913,16 @@ fn to_event_v02(ev: Phase2bEvent) -> EventV02 {
             mods,
             origin,
             dir,
+        },
+        Phase2bEvent::VehicleHit(vehicle, hit) => EventV02::VehicleHit {
+            vehicle,
+            point: hit.point,
+            normal: hit.normal,
+            damage: hit.damage,
+            weapon: hit.weapon,
+            projectile: hit.projectile,
+            shooter: hit.shooter,
+            hitscan: hit.hitscan,
         },
         Phase2bEvent::ProjectileHit {
             shooter,
@@ -1925,6 +1937,20 @@ pub struct Phase2bPlayRuntime {
     actions: BTreeMap<(OwnerScope, HandleToken), String>,
 }
 
+/// Clear bindings and contacts already transferred out of the play queue.
+fn reset_vehicle_bridge(world: &World) {
+    if let Some(vehicles) = world.get_resource::<crate::codemod_p4b::Phase4bBridge>() {
+        vehicles.clear_vehicle_bindings();
+    }
+    if let Some(bridge) = world.get_resource::<Phase2bBridge>() {
+        bridge.queues
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending_events
+            .retain(|ev| !matches!(ev, EventV02::VehicleHit { .. }));
+    }
+}
+
 fn sync_phase2b_inputs_and_events(
     bridge: Res<Phase2bBridge>,
     mut input: ResMut<DynamicInputRegistry>,
@@ -2623,6 +2649,80 @@ mod tests {
         // Owner retirement clears everything cleanly.
         assert!(cam.retire_owner("web_mod") >= 2);
         assert!(cam.is_empty());
+    }
+
+    #[test]
+    fn vehicle_hit_resolves_body_and_query_ref_only_while_bound_and_subscribed() {
+        let mut queue = Phase2bEventQueue::default();
+        let bridge = crate::codemod_p4b::Phase4bBridge::new();
+        let token = fnv_codemod::owned_handles::HandleToken::new(73).unwrap();
+        bridge.bind_vehicle_ref(token, 31);
+        bridge.bind_vehicle_body(32, 31);
+        let combat = crate::hooks_impl::combat_hooks_from_p4b(bridge.clone());
+        let hit = VehicleContact {
+            point: [0.0; 3],
+            normal: [0.0, 0.0, 1.0],
+            damage: 1.0,
+            weapon: 10,
+            projectile: 11,
+            shooter: 12,
+            hitscan: true,
+        };
+        queue.vehicle_hit(&combat, 31, hit.clone());
+        assert!(queue.is_empty());
+        queue.subscribe("observer", Phase2bHook::VehicleHit);
+        for object in [31, 32] {
+            queue.vehicle_hit(&combat, object, hit.clone());
+            assert_eq!(
+                queue.drain(),
+                vec![Phase2bEvent::VehicleHit(73, hit.clone())]
+            );
+        }
+        bridge.unbind_vehicle_ref(token);
+        queue.vehicle_hit(&combat, 32, hit);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn pilot_reload_discards_vehicle_hits_on_both_sides_of_input_sync() {
+        let mut app = App::new();
+        let vehicles = crate::codemod_p4b::Phase4bBridge::new();
+        let token = HandleToken::new(73).unwrap();
+        vehicles.bind_vehicle_ref(token, 31);
+        vehicles.bind_vehicle_body(32, 31);
+        let combat = crate::hooks_impl::combat_hooks_from_p4b(vehicles.clone());
+        vehicles.update_bound_object_pose(31, [0.0; 3]);
+        let events = Phase2bBridge::default();
+        let mut queue = Phase2bEventQueue::default();
+        queue.subscribe("owner", Phase2bHook::VehicleHit);
+        queue.subscribe("owner", Phase2bHook::Jump);
+        let hit = VehicleContact {
+            point: [0.0; 3], normal: [0.0, 0.0, 1.0], damage: 1.0,
+            weapon: 10, projectile: 11, shooter: 12, hitscan: true,
+        };
+        assert!(queue.vehicle_hit(&combat, 32, hit.clone()));
+        queue.push(Phase2bEvent::Jump { actor: FormId(17), feet: [0.0; 3] });
+        app.insert_resource(queue)
+            .insert_resource(events.clone())
+            .insert_resource(DynamicInputRegistry::new())
+            // The plugin sets this up beside the registry.
+            .init_resource::<ControlConsumeState>()
+            .add_systems(Update, sync_phase2b_inputs_and_events);
+        app.update();
+        assert_eq!(events.queues.lock().unwrap().pending_events.len(), 2);
+        assert!(app.world_mut().resource_mut::<Phase2bEventQueue>().vehicle_hit(&combat, 31, hit.clone()));
+
+        app.insert_resource(vehicles.clone())
+            .insert_resource(nvf_play::codemod_hooks::ResetVehicleContacts(reset_vehicle_bridge));
+        nvf_play::codemod_hooks::reset_vehicle_contacts(app.world_mut());
+        assert_eq!(vehicles.vehicle_token_for_hit(32), None);
+        assert_eq!(vehicles.bound_object_pose(31), None);
+        vehicles.bind_vehicle_ref(token, 41);
+        app.update();
+        assert!(matches!(events.drain_events().as_slice(), [EventV02::Jump { .. }]));
+        assert!(app.world_mut().resource_mut::<Phase2bEventQueue>().vehicle_hit(&combat, 41, hit));
+        app.update();
+        assert!(matches!(events.drain_events().as_slice(), [EventV02::VehicleHit { vehicle: 73, .. }]));
     }
 
     #[test]

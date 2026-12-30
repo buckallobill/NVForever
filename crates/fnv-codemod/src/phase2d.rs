@@ -197,10 +197,51 @@ pub struct VehicleJointSpec {
     pub winch_speed: f32,
 }
 
+pub const MAX_SHOT_BOXES: usize = 4;
+pub const MAX_SHOT_BOX_EXTENT: f32 = 1000.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShotBox {
+    pub center: [f32; 3],
+    pub half_extents: [f32; 3],
+}
+
+pub fn validate_shot_boxes(boxes: &[ShotBox]) -> Result<(), String> {
+    if boxes.len() > MAX_SHOT_BOXES {
+        return Err(format!(
+            "a vehicle has at most {MAX_SHOT_BOXES} shot boxes, not {}",
+            boxes.len()
+        ));
+    }
+    for (i, b) in boxes.iter().enumerate() {
+        if !b.center.iter().all(|c| c.abs() <= MAX_SHOT_BOX_EXTENT) {
+            return Err(format!(
+                "shot box {}: center must be within {MAX_SHOT_BOX_EXTENT} units of the vehicle",
+                i + 1
+            ));
+        }
+        if !b
+            .half_extents
+            .iter()
+            .all(|h| *h > 0.0 && *h <= MAX_SHOT_BOX_EXTENT)
+        {
+            return Err(format!(
+                "shot box {}: half_extents must be over 0 and at most {MAX_SHOT_BOX_EXTENT} units",
+                i + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase2dCommand {
     DefineVehicle {
         spec: VehicleSpec,
+    },
+    SetShotBoxes {
+        vehicle_key: String,
+        boxes: Vec<ShotBox>,
     },
     SpawnVehicle {
         token: HandleToken,
@@ -307,6 +348,23 @@ pub trait Phase2dHost: Send + Sync {
     fn drain_finished_handles(&self) -> Vec<(OwnerScope, HandleToken)> {
         Vec::new()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn shot_box_limits_allow_clear_and_reject_bad_geometry() {
+    let mut b = ShotBox {
+        center: [0.0; 3],
+        half_extents: [1.0; 3],
+    };
+    assert!(validate_shot_boxes(&[]).is_ok());
+    assert!(validate_shot_boxes(&[b; 4]).is_ok());
+    assert!(validate_shot_boxes(&[b; 5]).is_err());
+    b.center[1] = f32::NAN;
+    assert!(validate_shot_boxes(&[b]).is_err());
+    b.center[1] = 0.0;
+    b.half_extents[0] = 0.0;
+    assert!(validate_shot_boxes(&[b]).is_err());
 }
 
 pub fn validate_key(key: &str, label: &str) -> Result<(), String> {

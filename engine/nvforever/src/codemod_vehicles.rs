@@ -130,7 +130,9 @@ pub fn drive_vehicles(
     for item in snapshot {
         let tf = chassis_transform(item.pos, item.rot);
         let needs_spawn = match state.vehicles.get(&item.token) {
-            Some(existing) => existing.asset != item.asset,
+            Some(existing) => existing.asset != item.asset || p4b.as_deref().is_some_and(|bridge| {
+                !bridge.update_vehicle_pose(item.token, item.phys_id, existing.ref_id, item.pos)
+            }),
             None => true,
         };
         if needs_spawn {
@@ -206,6 +208,7 @@ pub fn drive_vehicles(
             }
             if let Some(p4b) = p4b.as_deref() {
                 p4b.bind_vehicle_ref(item.token, ref_id);
+                p4b.bind_vehicle_body(item.phys_id, ref_id);
                 p4b.update_bound_object_pose(ref_id, item.pos);
             }
             state.vehicles.insert(
@@ -221,9 +224,6 @@ pub fn drive_vehicles(
         }
 
         if let Some(rv) = state.vehicles.get_mut(&item.token) {
-            if let Some(p4b) = p4b.as_deref() {
-                p4b.update_bound_object_pose(rv.ref_id, item.pos);
-            }
             let dx = item.pos[0] - rv.last_collider_pos[0];
             let dy = item.pos[1] - rv.last_collider_pos[1];
             let dz = item.pos[2] - rv.last_collider_pos[2];
@@ -278,7 +278,7 @@ mod tests {
         let wp_tok = HandleToken::new(89).unwrap();
 
         let p2d = Phase2dBridge::new();
-        p2d.apply_actions(&[
+        let actions = [
             Phase2dAction::Command {
                 owner: owner.clone(),
                 command: Phase2dCommand::DefineVehicle {
@@ -306,7 +306,8 @@ mod tests {
                     rot: [0.0, 0.0, 0.0, 1.0],
                 },
             },
-        ]);
+        ];
+        p2d.apply_actions(&actions);
 
         let p4b = nvf_codemods::codemod_p4b::Phase4bBridge::new();
         p4b.execute(Phase4bCommand::RegisterVatsPart {
@@ -340,6 +341,17 @@ mod tests {
         // 1. Run production `drive_vehicles` (NO manual bind_vehicle_ref or collider setup!).
         app.update();
 
+        // A new host can reuse the same token and asset without an intervening render tick.
+        let old_body = p2d.render_snapshot()[0].phys_id;
+        assert_eq!(p4b.vehicle_token_for_hit(old_body), Some(veh_tok));
+        p2d.restore_from_save(None);
+        p2d.apply_actions(&actions);
+        let new_body = p2d.render_snapshot()[0].phys_id;
+        assert_ne!(old_body, new_body);
+        app.update();
+        assert_eq!(p4b.vehicle_token_for_hit(old_body), None);
+        assert_eq!(p4b.vehicle_token_for_hit(new_body), Some(veh_tok));
+
         // 2. Run production VATS candidate discovery (`classic_targets_for` via `classic_vats_discover_objects`).
         let discovered = {
             let mut phys = app.world_mut().resource_mut::<nvf_play::phys::PhysState>();
@@ -364,6 +376,7 @@ mod tests {
         })]);
         app.update();
 
+        assert_eq!(p4b.vehicle_token_for_hit(new_body), None);
         assert_eq!(p4b.vehicle_token_for_ref(ref_id), None, "despawned vehicle binding must be removed");
         assert_eq!(p4b.bound_object_pose(ref_id), None, "despawned vehicle pose must be removed");
         let removed_again = app

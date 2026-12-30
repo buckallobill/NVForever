@@ -1,6 +1,83 @@
 use crate::hooks_impl::combat_hooks_from_p4b;
 use fnv_sim::FormId;
-use nvf_play::combat::codemod_test_support::{check_delayed, check_impacts};
+use nvf_play::combat::codemod_test_support::{check_delayed, check_impacts, vehicle_hits};
+
+fn vehicle_bridge() -> crate::codemod_p4b::Phase4bBridge {
+    let bridge = crate::codemod_p4b::Phase4bBridge::new();
+    bridge.bind_vehicle_ref(fnv_codemod::owned_handles::HandleToken::new(11).unwrap(), vehicle_hits::REFERENCE);
+    bridge.bind_vehicle_body(vehicle_hits::BODY, vehicle_hits::REFERENCE);
+    bridge
+}
+
+fn vehicle_with_part() -> (crate::codemod_p4b::Phase4bBridge, fnv_codemod::owned_handles::HandleToken) {
+    use fnv_codemod::modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind};
+    use fnv_codemod::owned_handles::HandleToken;
+    use fnv_codemod::phase4b::{Phase4bCommand, Phase4bHost, VatsPartSpec, VatsTarget};
+
+    let bridge = vehicle_bridge();
+    let part = HandleToken::new(21).unwrap();
+    bridge.execute(Phase4bCommand::RegisterVatsPart {
+        owner: OwnerScope::new(SessionEpoch(1), "owner", InstanceGeneration(1), TierKind::Gameplay),
+        token: part,
+        target: VatsTarget::Vehicle(HandleToken::new(11).unwrap()),
+        spec: VatsPartSpec {
+            part_id: "tire".into(),
+            display_name: "Tire".into(),
+            bone_or_node: "Wheel".into(),
+            local_offset: [0.0; 3],
+            hit_radius: 20.0,
+            hit_chance_mod: 0.0,
+            damage_mult: 2.5,
+            max_hp: 100.0,
+            destructible: true,
+        },
+    }).unwrap();
+    (bridge, part)
+}
+
+#[test]
+fn ordinary_chassis_hit_does_not_damage_the_query_weakpoint() {
+    use fnv_codemod::owned_handles::HandleToken;
+    use fnv_codemod::phase4b::VatsTarget;
+
+    let (bridge, part) = vehicle_with_part();
+    vehicle_hits::check_chassis(combat_hooks_from_p4b(bridge.clone()), part.get());
+    assert!(bridge.drain_events().is_empty());
+    let parts = bridge.vats_parts_for_target(VatsTarget::Vehicle(HandleToken::new(11).unwrap()));
+    assert_eq!(parts[0].0, part);
+    assert_eq!(parts[0].1.hp, 100.0);
+}
+
+#[test]
+fn shot_box_applies_the_selected_vehicle_part_before_reporting_damage() {
+    use fnv_codemod::phase4b::EventV04;
+
+    let (bridge, part) = vehicle_with_part();
+    let reported = vehicle_hits::check_part(combat_hooks_from_p4b(bridge.clone()), part.get());
+    let events = bridge.drain_events();
+    let [EventV04::VatsPartHit { damage, remaining_hp, .. }] = events.as_slice() else {
+        panic!("the shot on the box must hit its selected part");
+    };
+    assert_eq!(reported, *damage);
+    assert!((*remaining_hp - (100.0 - *damage)).abs() < 0.001);
+}
+
+#[test]
+fn harmless_and_damaging_contacts_report_only_on_the_authoritative_side() {
+    vehicle_hits::check_authority(combat_hooks_from_p4b(vehicle_bridge()));
+}
+
+#[test]
+fn delayed_hit_cannot_follow_a_recycled_vehicle_body() {
+    use fnv_codemod::owned_handles::HandleToken;
+
+    let bridge = vehicle_bridge();
+    vehicle_hits::check_replacement(combat_hooks_from_p4b(bridge.clone()), || {
+        bridge.unbind_vehicle_ref(HandleToken::new(11).unwrap());
+        bridge.bind_vehicle_ref(HandleToken::new(12).unwrap(), vehicle_hits::REPLACEMENT);
+        bridge.bind_vehicle_body(vehicle_hits::BODY, vehicle_hits::REPLACEMENT);
+    });
+}
 
 #[test]
 fn delayed_projectile_impact_resolves_its_own_vats_weakpoint_not_transient_combat_state() {

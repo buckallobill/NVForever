@@ -108,6 +108,7 @@ pub trait CodeModV031 {
     fn on_event(_event: Event) {}
 
     fn on_event_v02(_event: EventV02) {}
+    fn on_vehicle_hit(_hit: crate::v02::VehicleHitInfo) {}
 
     fn on_event_v03(_event: EventV03) {}
 
@@ -184,6 +185,9 @@ macro_rules! export_codemod_v031 {
             }
             fn on_event_v02(event: $crate::v02::EventV02) {
                 <$guest as $crate::v031::CodeModV031>::on_event_v02(event);
+            }
+            fn on_vehicle_hit(hit: $crate::v02::VehicleHitInfo) {
+                <$guest as $crate::v031::CodeModV031>::on_vehicle_hit(hit);
             }
             fn on_event_v03(event: $crate::v03::EventV03) {
                 <$guest as $crate::v031::CodeModV031>::on_event_v03(event);

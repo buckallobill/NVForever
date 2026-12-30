@@ -247,6 +247,7 @@ struct PilotReload;
 pub fn reload_for_pilot(world: &mut World, load: PendingLoad, start: crate::PlayData) -> Result<(), String> {
     let (engine, scripts) = load.into_parts();
     world.resource_mut::<ScriptState>().queue_pilot_reload(scripts)?;
+    crate::codemod_hooks::reset_vehicle_contacts(world);
     // What the console still held for the game being left is dropped before the new one
     // starts, so none of it can run against the loaded game (#8482).
     if let Some(mut c) = world.get_resource_mut::<crate::console::Console>() {

@@ -544,6 +544,7 @@ pub struct PhysWorld {
     next_mod_grab: u64,
     /// Unified rigid-body vehicles (`crate::vehicles`) solved once per fixed substep.
     pub(crate) vehicles: BTreeMap<u32, crate::vehicles::VehicleBody>,
+    pub(crate) shot_boxes: BTreeMap<u32, Vec<crate::vehicles::ShotBox>>,
     pub(crate) vehicle_bodies: HashMap<RigidBodyHandle, u32>,
     pub(crate) vehicle_impacts: Vec<crate::vehicles::VehicleImpact>,
     pub(crate) vehicle_ai_arrivals: Vec<crate::vehicles::VehicleAiArrived>,
@@ -635,6 +636,7 @@ impl PhysWorld {
             mod_grabs: BTreeMap::new(),
             next_mod_grab: 0,
             vehicles: BTreeMap::new(),
+            shot_boxes: BTreeMap::new(),
             vehicle_bodies: HashMap::new(),
             vehicle_impacts: Vec::new(),
             vehicle_ai_arrivals: Vec::new(),
@@ -2270,6 +2272,7 @@ impl PhysWorld {
             mod_grabs: self.mod_grabs.clone(),
             next_mod_grab: self.next_mod_grab,
             vehicles: self.vehicles.clone(),
+            shot_boxes: self.shot_boxes.clone(),
             vehicle_bodies: self.vehicle_bodies.clone(),
             vehicle_impacts: self.vehicle_impacts.clone(),
             vehicle_ai_arrivals: self.vehicle_ai_arrivals.clone(),
@@ -2430,7 +2433,7 @@ impl Filter {
         self.no_actors || (self.exclude_layers.contains(crate::layers::BIPED) && self.exclude_layers.contains(crate::layers::DEAD_BIP))
     }
 
-    fn accepts(&self, c: &Collider, bodies: &RigidBodySet) -> bool {
+    pub(crate) fn accepts(&self, c: &Collider, bodies: &RigidBodySet) -> bool {
         let Some(owner) = Owner::decode(c.user_data) else { return false };
         if self.no_terrain && matches!(owner, Owner::Terrain { .. }) {
             return false;
@@ -2501,6 +2504,40 @@ impl Queries<'_> {
             filter.accepts(c, &w.bodies)
         };
         f(QueryFilter::default().exclude_sensors().predicate(&pred))
+    }
+
+    /// Weapon fire alone also meets a vehicle's optional local boxes.
+    pub fn shot_ray(
+        &self,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        reach: f32,
+        filter: &Filter,
+        shooter: Option<u32>,
+    ) -> Option<RayHit> {
+        self.shot_ray_with_source(origin, direction, reach, filter, shooter)
+            .map(|(hit, _)| hit)
+    }
+
+    /// As [`Self::shot_ray`], with a flag set only when an extra box won the ray.
+    pub fn shot_ray_with_source(
+        &self,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        reach: f32,
+        filter: &Filter,
+        shooter: Option<u32>,
+    ) -> Option<(RayHit, bool)> {
+        let found = self.ray(origin, direction, reach, filter);
+        if self.world.shot_boxes.is_empty() {
+            return found.map(|hit| (hit, false));
+        }
+        let ray = Ray::new(
+            vec3(origin) * self.world.k,
+            vec3(direction).try_normalize()?,
+        );
+        self.world
+            .meet_shot_boxes(&ray, reach, filter, shooter, found)
     }
 
     /// First hit along the ray from `origin` in `direction` (normalised here) within
