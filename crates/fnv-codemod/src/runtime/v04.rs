@@ -24,7 +24,7 @@ use fnv_sim::{forms::ItemKind, FormId};
 
 use fnv_codemod_wit::v04 as wit_v04;
 pub(super) use wit_v04::nvforever::api0_4_0::{
-    anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats, content_v04,
+    anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats, container_rules, content_v04,
     dialogue_v04, events_v04, external_bridge, forms_v04, motion_debug, motion_kernels, motion_types, movement_control,
     physical_rig, pose_control, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04,
     world_destruct,
@@ -2519,6 +2519,79 @@ fn knockable_actor(g: &fnv_game::Game<'_>, r: u32) -> Result<fnv_sim::FormId, ty
         Ok(id)
     } else {
         Err(gameplay::error(ErrorCode::WrongType, "reference is not an actor".to_string()))
+    }
+}
+
+impl container_rules::Host for Data {
+    async fn set_rules(
+        &mut self,
+        container: u32,
+        rules: Option<container_rules::Rules>,
+    ) -> wasmtime::Result<Result<(), types::Error>> {
+        Ok(self.set_container_rules(container, rules).await)
+    }
+}
+
+impl Data {
+    async fn set_container_rules(
+        &mut self,
+        container: u32,
+        rules: Option<container_rules::Rules>,
+    ) -> Result<(), types::Error> {
+        use crate::phase2c::{self, ContainerItemRule, ContainerRules};
+
+        self.v04_claim_stage("container-rules", "game.write")?;
+        crate::phase2b::validate_ref_id(container, "container").map_err(invalid_arg)?;
+        let rules = rules.map(|r| ContainerRules {
+            only: r.only.map(|rows| {
+                rows.into_iter()
+                    .map(|row| ContainerItemRule {
+                        item: row.item,
+                        most: row.most,
+                        text: row.text,
+                    })
+                    .collect()
+            }),
+            text: r.text,
+            quest_text: r.quest_text,
+            max_weight: r.max_weight,
+            weight_text: r.weight_text,
+        });
+        if let Some(rules) = &rules {
+            phase2c::validate_container_rules(rules).map_err(invalid_arg)?;
+        }
+        let owner = self.scope.owner.clone();
+        let (container, token) = self
+            .phase2c_host()
+            .and_then(|host| host.container_target(&owner, container))
+            .ok_or_else(|| gameplay::error(ErrorCode::NotLoaded, "container is not live"))?;
+        let base = self
+            .game("game.write", move |game| {
+                let id = FormId(container);
+                let world = &game.world;
+                // A retired spawn can remain disabled in the world long after
+                // its alias and handle have gone. Its raw ID is not a new target.
+                if token.is_none() && world.is_transient_reference(id) {
+                    return Err(gameplay::error(
+                        ErrorCode::NotFound,
+                        "no live container handle",
+                    ));
+                }
+                let base = match world.peek(id) {
+                    Some(r) => (!r.deleted()).then_some(r.base),
+                    None => world.placed.get(id).map(|r| r.base),
+                }
+                .ok_or_else(|| gameplay::error(ErrorCode::NotFound, "no such container"))?;
+                // A restored reference can precede its overlay. Check known clones now.
+                if world.forms.sig(base).is_some_and(|sig| sig != *b"CONT") {
+                    return Err(gameplay::error(ErrorCode::Denied, "expected a container"));
+                }
+                Ok(base.0)
+            })
+            .await?;
+        self.scope
+            .state()
+            .stage_container_rules(&owner, container, token, base, rules)
     }
 }
 

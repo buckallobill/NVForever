@@ -76,6 +76,7 @@ checks.
 | `content.define` *(0.2+)* | `split-premades-v04` | Premade characters for split screen's player 2 |
 | `game.write` *(0.1+)* | `actor-control-v04` | Knock an actor down and hold it down, the player included |
 | `ui.overlay` *(0.2+)* | `screen-v04` | The screen's size in logical pixels |
+| `game.write` *(0.1+)* | `container-rules` | Set deposit rules for a container owned by the mod |
 | `events` *(0.1+)* | `events-v04` | Subscribe to `0.4` events (`on-event-v04`) |
 
 ### Character motion tier capabilities (`api = "0.4"`, Wasm-only)
@@ -157,12 +158,53 @@ permissions = ["events", "audio.radio"]
 | `split-premades-v04` | `nvf.split_premades_v04` | `v04::split_premades_v04` |
 | `actor-control-v04` | `nvf.actor_control_v04` | `v04::actor_control_v04` |
 | `screen-v04` | `nvf.screen_v04` | `v04::screen_v04` |
+| `container-rules` | `inventory.set_rules` | `v04::container_rules` |
 | `events-v04` | `nvf.events_v04` | `v04::events_v04` |
 
 API `0.4` adds the `on_event_v04(event)` Luau callback (`CodeModV04::on_event_v04`
 in Rust). Motion-tier interfaces (`pose-control`, `movement-control`,
 `physical-rig`, `anim-assets`, `motion-kernels`, `anim-events`, `motion-debug`)
 are Wasm-only.
+
+## Deposits in a mod's container
+
+With `game.write`, use `inventory.set_rules` (WIT `container-rules.set-rules`)
+on a live reference made from your mod's `content.define_world_object` of
+kind `"container"`. Defining the base requires `content.define`. Wait until
+a new spawn is in the world before setting its rules.
+
+```luau
+assert(inventory.set_rules(rack, {
+    only = { { item = wrench, most = 2, text = "Both hooks are full." } },
+    text = "Only wrenches fit here.",
+    quest_text = "Keep this for the quest.",
+    max_weight = 12.5,
+    weight_text = "The rack cannot hold that much.",
+}))
+-- Later, remove the restrictions on this reference.
+assert(inventory.set_rules(rack, nil))
+```
+
+Omit `only` to allow every item or pass an empty list to block all deposits.
+List up to 64 different nonzero item IDs. Each optional `most` is an unsigned
+32-bit total, including what's already inside. Zero blocks that item. The
+weight limit is a finite nonnegative total. Supply `quest_text` to keep quest
+items with the player. Items the player couldn't retrieve stay with them.
+Messages take one nonblank line of up to 120 characters. Without a matching
+message the menu uses `text`, then “That does not go in here.”
+
+Stack and Store All move what fits. The menu checks a confirmed quantity
+again and refuses it in full if the rules have changed and it no longer fits.
+Withdrawals and scripted transfers are unaffected. Each new call replaces
+the previous rules for that reference. A callback can make up to 32 changes,
+including replacements and clears. Up to 1,024 references can have rules at
+once. Rules are local to this machine and end with the reference, its definition
+or the mod. Reapply them after a load or a change of exterior worldspace.
+
+These rules apply to the local menu. A host does not apply them to another
+machine's deposit messages. A spawned reference is transient and its contents
+are excluded from the ordinary world snapshot. Arrange separate persistence
+or return the items before removing it. Rules alone do not provide safe storage.
 
 ## Extensions overview
 

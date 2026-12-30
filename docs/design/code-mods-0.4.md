@@ -638,5 +638,9 @@ implements all `0.1`–`0.3.1` modules (including `coop_net`) plus all non-motio
 `world_destruct`, `procedural_gfx`, `external_bridge`, `world_builder_v04`,
 `vfx_render_v04`, `anim_ik_v04`, `dialogue_v04`, `forms_v04`, `content_v04`,
 `coop_revive_v04`, `second_action_v04`, `world_read_v04`, `lang_v04`,
-`split_premades_v04`, `actor_control_v04`, `screen_v04`, `events_v04`). Motion-tier
-interfaces remain Wasm-only.
+`split_premades_v04`, `actor_control_v04`, `screen_v04`, `events_v04`). The following
+0.4 interfaces extend existing Luau tables.
+
+- `container-rules` (`game.write`) exposes `inventory.set_rules`.
+
+Motion-tier interfaces remain Wasm-only.

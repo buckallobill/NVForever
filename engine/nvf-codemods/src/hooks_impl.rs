@@ -30,7 +30,7 @@ use nvf_play::codemod_hooks::{
     CodemodProjectileImpactView, CodemodQuestView, CodemodSession, CodemodSettingsRowKind,
     CodemodSettingsRowView, CodemodVehicleHooks, CodemodWorldHooks, CombatVatsAudioHooks,
     ConfigKeyView, ConfigSchemaView, ConfigValueView, ConfigWidgetView, DamageKindView,
-    DialogueHooks, EffectCategoryView, FoldedDamageOutput, HandleId, InteriorCellView,
+    ContainerView, DialogueHooks, EffectCategoryView, FoldedDamageOutput, HandleId, InteriorCellView,
     LaunchHooks, MeleeStrikeSpecView, ObjectiveStateView, ObjectiveTargetView, OwnerScopeKey, PreDamageInput,
     PreparedShellCollisionView, RenderFxHooks, SavedCodemods, SeatRoleView, SeatSnapshotView,
     StemDescriptorView, VatsTargetView, VehicleHooks, VehicleSeatSnapshotView,
@@ -354,6 +354,10 @@ impl RenderFxHooks for Phase3cBridge {
 }
 
 impl DialogueHooks for Phase2cBridge {
+    fn container_view(&self, world_ref: u32, base: u32) -> Option<ContainerView> {
+        Phase2cBridge::container_view(self, world_ref, base)
+    }
+
     fn activator_prompt(&self, world_ref: u32, base_form: Option<u32>) -> Option<ActivatorPromptView> {
         let p = Phase2cBridge::activator_prompt(self, world_ref, base_form)?;
         Some(ActivatorPromptView {

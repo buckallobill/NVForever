@@ -247,7 +247,33 @@ pub struct ActivatorPromptView {
     pub prompt_text: String,
 }
 
+#[derive(Debug)]
+pub struct ContainerItemRuleView {
+    pub item: u32,
+    pub most: Option<u32>,
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct ContainerRulesView {
+    /// None allows any item, an empty list blocks all deposits.
+    pub only: Option<Vec<ContainerItemRuleView>>,
+    pub text: Option<String>,
+    pub quest_text: Option<String>,
+    pub max_weight: Option<f32>,
+    pub weight_text: Option<String>,
+}
+
+/// A live container definition can outlast the rules on a particular reference.
+pub struct ContainerView {
+    pub rules: Option<Arc<ContainerRulesView>>,
+}
+
 pub trait DialogueHooks: Send + Sync {
+    /// None when the base has no live container definition.
+    fn container_view(&self, _world_ref: u32, _base: u32) -> Option<ContainerView> {
+        None
+    }
     fn activator_prompt(&self, world_ref: u32, base_form: Option<u32>) -> Option<ActivatorPromptView>;
     fn resolve_bridge_ref(&self, world_ref: u32) -> u32;
     fn resolve_world_ref(&self, raw_ref: u32) -> u32;

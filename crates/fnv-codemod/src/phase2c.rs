@@ -53,6 +53,9 @@ pub const MAX_PROMPT_VERB_BYTES: usize = 64;
 pub const MAX_PATROL_WAYPOINTS: usize = 64;
 pub const MAX_NPC_FACTIONS: usize = 16;
 pub const MAX_NPC_ITEMS: usize = 64;
+pub const MAX_CONTAINER_RULE_ITEMS: usize = 64;
+pub const MAX_CONTAINER_RULE_TEXT_CHARS: usize = 120;
+pub const MAX_CONTAINER_RULES: usize = 1024;
 pub const MAX_FACTION_RELATIONS: usize = 32;
 pub const MAX_ENCOUNTER_BASES: usize = 16;
 pub const MAX_ENCOUNTER_ALIVE: u16 = 32;
@@ -313,6 +316,24 @@ pub struct WorldObjectDef {
     pub model: Option<String>,
     pub light_radius: Option<f32>,
     pub light_color: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContainerItemRule {
+    pub item: u32,
+    /// Maximum in the container, including items already there.
+    pub most: Option<u32>,
+    pub text: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ContainerRules {
+    /// An empty list blocks all deposits. None allows every item.
+    pub only: Option<Vec<ContainerItemRule>>,
+    pub text: Option<String>,
+    pub quest_text: Option<String>,
+    pub max_weight: Option<f32>,
+    pub weight_text: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -749,6 +770,41 @@ pub fn validate_spawn_ref_spec(spec: &SpawnRefSpec) -> Result<(), String> {
     Ok(())
 }
 
+pub fn validate_container_rules(rules: &ContainerRules) -> Result<(), String> {
+    let only = rules.only.as_deref().unwrap_or_default();
+    if only.len() > MAX_CONTAINER_RULE_ITEMS {
+        return Err(format!(
+            "at most {MAX_CONTAINER_RULE_ITEMS} container items"
+        ));
+    }
+    for (i, row) in only.iter().enumerate() {
+        if row.item == 0 || only[..i].iter().any(|r| r.item == row.item) {
+            return Err("container item IDs must be non-zero and unique".into());
+        }
+    }
+    let texts = [&rules.text, &rules.quest_text, &rules.weight_text];
+    for text in texts
+        .into_iter()
+        .chain(only.iter().map(|r| &r.text))
+        .flatten()
+    {
+        if text.trim().is_empty()
+            || text.chars().count() > MAX_CONTAINER_RULE_TEXT_CHARS
+            || text
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        {
+            return Err(format!(
+                "expected one line of 1 to {MAX_CONTAINER_RULE_TEXT_CHARS} characters"
+            ));
+        }
+    }
+    if rules.max_weight.is_some_and(|w| !w.is_finite() || w < 0.0) {
+        return Err("max_weight must be finite and non-negative".into());
+    }
+    Ok(())
+}
+
 pub fn validate_form_layer_patch(patch: &FormLayerPatch) -> Result<(), String> {
     if let Some(ref name) = patch.name {
         validate_display_name(name, "name")?;
@@ -993,6 +1049,12 @@ pub enum Phase2cCommand {
         owner: OwnerScope,
         actor: u32,
     },
+    SetContainerRules {
+        owner: OwnerScope,
+        container: u32,
+        base: u32,
+        rules: Option<ContainerRules>,
+    },
     SetCompanion {
         owner: OwnerScope,
         actor: u32,
@@ -1154,6 +1216,21 @@ pub trait Phase2cHost: Send + Sync {
     /// Allocate a dynamic world reference FormID for `spawn-world-ref`.
     fn allocate_world_ref(&self, base: u32) -> Result<u32, String>;
 
+    /// Translate a live spawn alias and identify its handle, if any.
+    fn container_target(&self, _owner: &OwnerScope, id: u32) -> Option<(u32, Option<HandleToken>)> {
+        Some((id, None))
+    }
+
+    /// The current definition must still be held by the caller.
+    fn container_token(&self, _owner: &OwnerScope, _base: u32) -> Option<HandleToken> {
+        None
+    }
+
+    /// References with committed rules, for the per-call capacity check.
+    fn ruled_containers(&self) -> Vec<u32> {
+        Vec::new()
+    }
+
     /// Deliver committed commands and scope events in exact chronological order.
     fn apply_actions(&self, actions: &[Phase2cAction]);
 
@@ -1220,6 +1297,24 @@ impl RecordingPhase2cHost {
 }
 
 impl Phase2cHost for RecordingPhase2cHost {
+    fn container_token(&self, owner: &OwnerScope, base: u32) -> Option<HandleToken> {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.actions.iter().rev().find_map(|action| match action {
+            Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm {
+                owner: who,
+                form_id,
+                token,
+                spec,
+            }) if *form_id == base
+                && who == owner
+                && spec.kind() == RuntimeFormKind::WorldContainer =>
+            {
+                Some(*token)
+            }
+            _ => None,
+        })
+    }
+
     fn allocate_runtime_form(
         &self,
         mod_id: &str,
