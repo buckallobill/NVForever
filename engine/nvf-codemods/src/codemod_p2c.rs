@@ -1955,16 +1955,33 @@ pub(crate) fn sync_phase2c_world(
 
         // Mirror metadata (and ActorDef for NPCs) into `GameData`.
         if let Some(ref rt) = script.rt {
+            let mut face_donor = None;
             let actor_def = spec_opt.as_ref().and_then(|s| match s {
                 RuntimeFormSpec::Npc(npc) => {
-                    let mut def = npc
+                    let template = npc
                         .clone_from
-                        .and_then(|src| rt.game.data.actors.get(&FormId(src)).cloned())
-                        .unwrap_or_default();
+                        .and_then(|src| rt.game.data.actors.get(&FormId(src)))
+                        .filter(|actor| npc.face_from.is_none() || actor.sig == *b"NPC_");
+                    let mut def = template.cloned().unwrap_or_default();
                     def.sig = *b"NPC_";
                     def.female = npc.female;
                     if let Some(race) = npc.race {
                         def.race = Some(FormId(race));
+                    }
+                    // Only a loaded NPC base can supply the resident's complete rig.
+                    let donor = npc.face_from.and_then(|id| {
+                        let actor = rt.game.data.actors.get(&FormId(id))?;
+                        (actor.sig == *b"NPC_").then_some((id, actor))
+                    });
+                    if let Some((id, actor)) = donor {
+                        face_donor = Some(id);
+                        def.race = actor.race;
+                        def.female = actor.female;
+                    } else if template.is_some() {
+                        face_donor = npc.clone_from;
+                    }
+                    if npc.face_from.is_some() {
+                        def.template_factions = false;
                     }
                     def.factions = npc
                         .factions
@@ -1989,7 +2006,9 @@ pub(crate) fn sync_phase2c_world(
                 .data
                 .upsert_runtime_form_meta(fid, sig, edid, full_name, actor_def);
             if let Some(RuntimeFormSpec::Npc(npc)) = &spec_opt {
-                if let Some(src) = npc.clone_from {
+                if npc.face_from.is_some() {
+                    rt.game.data.set_runtime_face_donor(fid, face_donor);
+                } else if let Some(src) = npc.clone_from {
                     rt.game.data.set_runtime_template_base(fid, src);
                 }
             }
@@ -2422,7 +2441,10 @@ fn runtime_perk_def(
 
 fn build_base_form(forms: &fnv_sim::FormStore, id: FormId, spec: &RuntimeFormSpec) -> BaseForm {
     if let Some(clone_from) = spec.clone_from() {
-        if let Some(src) = forms.bases.get(&FormId(clone_from)) {
+        if let Some(src) = forms.bases.get(&FormId(clone_from)).filter(|src| {
+            !matches!(spec, RuntimeFormSpec::Npc(n) if n.face_from.is_some())
+                || (src.sig == *b"NPC_" && matches!(&src.data, BaseData::Actor(_)))
+        }) {
             let mut b = src.clone();
             b.id = id;
             b.edid = Some(spec.key().to_string());
@@ -3608,6 +3630,11 @@ mod tests {
 
     const SYNC_NPC_BASE: u32 = 0x200;
     const SYNC_BOONE_BASE: u32 = 0x201;
+    const SYNC_ITEM: u32 = 0x202;
+    const SYNC_CREATURE: u32 = 0x203;
+    const SYNC_FACE: u32 = 0x204;
+    const SYNC_INHERITED: u32 = 0x205;
+    const SYNC_RACE: u32 = 0x206;
     const SYNC_CELL: u32 = 0x300;
     const SYNC_NPC_REF: u32 = 0x400;
     const SYNC_BOONE_REF: u32 = 0x401;
@@ -3635,6 +3662,11 @@ mod tests {
             d.extend(0i32.to_le_bytes());
             sub(b"AIDT", d)
         };
+        let mut female = vec![0; 24];
+        female[0] = 1;
+        let mut inherited = vec![0; 24];
+        inherited[22] = 0x05; // Use Traits and Factions (fnv-game/tests/factions.rs).
+
         let npcs = [
             record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player")), aidt(0, 2)]),
             record(
@@ -3649,6 +3681,12 @@ mod tests {
                 SYNC_BOONE_BASE,
                 &[sub(b"EDID", z("SyncBooneBase")), aidt(1, 3)],
             ),
+            record(b"NPC_", 0, SYNC_FACE, &[
+                sub(b"ACBS", female), sub(b"RNAM", SYNC_RACE.to_le_bytes().to_vec()),
+            ]),
+            record(b"NPC_", 0, SYNC_INHERITED, &[
+                sub(b"ACBS", inherited), sub(b"TPLT", SYNC_FACE.to_le_bytes().to_vec()),
+            ]),
         ]
         .concat();
         let cell = record(
@@ -3680,6 +3718,9 @@ mod tests {
         );
         let groups = vec![
             top(b"NPC_", &npcs),
+            top(b"RACE", &record(b"RACE", 0, SYNC_RACE, &[sub(b"EDID", z("SyncRace"))])),
+            top(b"MISC", &record(b"MISC", 0, SYNC_ITEM, &[sub(b"EDID", z("SyncItem"))])),
+            top(b"CREA", &record(b"CREA", 0, SYNC_CREATURE, &[aidt(1, 4)])),
             top(
                 b"CELL",
                 &cell_group(
@@ -3725,6 +3766,192 @@ mod tests {
         let plugins = nvf_play::save::plugin_list(&world.resource::<nvf_play::PlayWorld>().0);
         let (_header, body, _) = nvf_play::save::read_for_load(&path, &plugins).unwrap();
         body
+    }
+
+    #[test]
+    fn face_donor_changes_appearance_and_keeps_the_clone_and_runtime_identity() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_codemod::phase2c::{NpcDef, NpcItem};
+
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Phase2cBridge::default();
+        let mut world = build_actor_play_world(dir.path(), &bridge);
+        let owner = test_owner("sample", 1);
+        let form_id = bridge
+            .allocate_runtime_form("sample", "scout", RuntimeFormKind::Npc)
+            .unwrap();
+        let fid = FormId(form_id);
+        let clone = Some(SYNC_BOONE_BASE);
+        let donor = Some(SYNC_NPC_BASE);
+        let forms = world.resource::<nvf_play::sim::SimState>().forms;
+        assert_eq!(forms.bases[&FormId(SYNC_ITEM)].sig, *b"MISC");
+        let script = world.resource::<nvf_play::script::ScriptState>();
+        let data = &script.rt.as_ref().unwrap().game.data;
+        assert_eq!(data.actors[&FormId(SYNC_CREATURE)].confidence, Some(4));
+        for (token, clone_from, face_from, expected) in [
+            (1, clone, None, clone),
+            (2, None, None, clone),
+            (3, None, Some(SYNC_CELL), None),
+            (4, clone, Some(SYNC_CELL), clone),
+            (5, clone, donor, donor),
+            (6, None, None, None),
+            (7, Some(SYNC_ITEM), donor, donor),
+            (8, Some(SYNC_CREATURE), Some(SYNC_CELL), None),
+        ] {
+            bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm {
+                owner: owner.clone(),
+                token: HandleToken::new(token).unwrap(),
+                form_id,
+                spec: RuntimeFormSpec::Npc(NpcDef {
+                    key: "scout".into(),
+                    name: "Scout".into(),
+                    clone_from,
+                    face_from,
+                    race: Some(123),
+                    female: true,
+                    level: 1,
+                    health: None,
+                    factions: vec![],
+                    inventory: vec![NpcItem { item: SYNC_ITEM, count: 2, equip: false }],
+                }),
+            })]);
+            world.run_system_once(sync_phase2c_world).unwrap();
+            let script = world.resource::<nvf_play::script::ScriptState>();
+            let data = &script.rt.as_ref().unwrap().game.data;
+            assert_eq!(data.runtime_template_base(fid), expected);
+            assert_eq!(data.name(fid), "Scout");
+            let actor = data.runtime_actor(fid).unwrap();
+            let base = forms.get(fid).unwrap();
+            assert_eq!(base.sig, *b"NPC_");
+            let BaseData::Actor(npc) = &base.data else { panic!("expected an NPC") };
+            if clone_from == clone {
+                assert!(npc.entries.is_empty());
+                let template = data.runtime_actor(FormId(SYNC_BOONE_BASE)).unwrap();
+                assert_eq!(actor.confidence, template.confidence);
+            } else {
+                assert_eq!(npc.entries, [Entry::new(FormId(SYNC_ITEM), 2)]);
+                assert_eq!(actor.confidence, None);
+            }
+            if face_from == donor {
+                let source = data.runtime_actor(FormId(SYNC_NPC_BASE)).unwrap();
+                assert_eq!((actor.race, actor.female), (source.race, source.female));
+            } else {
+                assert_eq!((actor.race, actor.female), (Some(FormId(123)), true));
+            }
+        }
+    }
+
+    #[test]
+    fn spawned_donor_uses_resolved_traits_and_definition_factions() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_codemod::phase2c::{NpcDef, NpcFactionRank};
+
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Phase2cBridge::default();
+        let mut world = build_actor_play_world(dir.path(), &bridge);
+        let owner = test_owner("sample", 1);
+        let form_id = bridge.allocate_runtime_form("sample", "scout", RuntimeFormKind::Npc).unwrap();
+        let faction = FormId(0x207);
+        let mut first = None;
+        for (token, clone_from, face_from, female) in [
+            (1, SYNC_BOONE_BASE, SYNC_INHERITED, true),
+            (3, SYNC_INHERITED, SYNC_CELL, true), // Missing donor falls back to the clone.
+            (5, SYNC_INHERITED, SYNC_NPC_BASE, false),
+            (7, SYNC_ITEM, SYNC_CELL, false), // No valid donor or fallback, still has factions.
+        ] {
+            let alias = bridge.allocate_world_ref(form_id).unwrap();
+            bridge.apply_actions(&[
+                Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm {
+                    owner: owner.clone(),
+                    token: HandleToken::new(token).unwrap(),
+                    form_id,
+                    spec: RuntimeFormSpec::Npc(NpcDef {
+                        key: "scout".into(), name: "Scout".into(),
+                        clone_from: Some(clone_from), face_from: Some(face_from),
+                        race: None, female: false, level: 1, health: None,
+                        factions: vec![NpcFactionRank { faction: faction.0, rank: 3 }],
+                        inventory: vec![],
+                    }),
+                }),
+                Phase2cAction::Command(Phase2cCommand::SpawnWorldRef {
+                    owner: owner.clone(),
+                    token: HandleToken::new(token + 1).unwrap(),
+                    ref_id: alias,
+                    spec: SpawnRefSpec {
+                        base: form_id, cell: Some(SYNC_CELL), position: [0.0; 3],
+                        rotation: [0.0; 3], scale: 1.0,
+                    },
+                }),
+            ]);
+            world.run_system_once(sync_phase2c_world).unwrap();
+            let live = FormId(bridge.resolve_world_ref(alias));
+            let original = *first.get_or_insert(live);
+            world.resource_scope(|world, mut sim: Mut<nvf_play::sim::SimState>| {
+                let mut script = world.resource_mut::<nvf_play::script::ScriptState>();
+                nvf_play::script::with_world(script.rt.as_mut().unwrap(), &mut sim, |rt| {
+                    let game = &mut rt.game;
+                    assert!(game.world.is_transient_reference(live));
+                    assert_eq!(game.world.peek(live).unwrap().base, FormId(form_id));
+                    assert_eq!(game.actor_race(live), female.then_some(FormId(SYNC_RACE)));
+                    assert_eq!(game.actor_female(live), female);
+                    assert!(!game.data.runtime_actor(FormId(form_id)).unwrap().template_factions);
+                    assert_eq!(fnv_game::functions::faction_rank(game, live, faction), 3);
+                    assert_eq!(fnv_game::functions::factions_of(game, live), [faction]);
+                    assert_eq!(game.actor_race(original), Some(FormId(SYNC_RACE)));
+                    assert!(game.actor_female(original));
+                    // The donor must not be sent to the renderer as AgeRace or SexChange.
+                    assert!(game.extra.get(&live).is_none_or(|e| e.race.is_none() && e.female.is_none()));
+                    if face_from == SYNC_NPC_BASE {
+                        // BaseCopyFaceGenFrom takes the copied template's race but
+                        // leaves each spawn's donor sex alone, even on a shared base.
+                        game.face_from_base.insert(FormId(form_id), FormId(SYNC_INHERITED));
+                        assert_eq!(game.actor_race(live), Some(FormId(SYNC_RACE)));
+                        assert!(!game.actor_female(live));
+                        assert!(game.actor_female(original));
+                        game.face_from_base.remove(&FormId(form_id));
+                    }
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn replacing_a_donor_npc_with_an_item_retires_its_actor_metadata() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_codemod::phase2c::NpcDef;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Phase2cBridge::default();
+        let mut world = build_actor_play_world(dir.path(), &bridge);
+        let owner = test_owner("sample", 1);
+        let form_id = bridge.allocate_runtime_form("sample", "scout", RuntimeFormKind::Npc).unwrap();
+        bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm {
+            owner: owner.clone(), token: HandleToken::new(1).unwrap(), form_id,
+            spec: RuntimeFormSpec::Npc(NpcDef {
+                key: "scout".into(), name: "Scout".into(),
+                clone_from: None, face_from: Some(SYNC_NPC_BASE),
+                race: None, female: false, level: 1, health: None,
+                factions: vec![], inventory: vec![],
+            }),
+        })]);
+        world.run_system_once(sync_phase2c_world).unwrap();
+        let data = world.resource::<nvf_play::script::ScriptState>().rt.as_ref().unwrap().game.data;
+        assert!(data.runtime_actor(FormId(form_id)).is_some());
+        assert_eq!(data.runtime_template_base(FormId(form_id)), Some(SYNC_NPC_BASE));
+        let item = bridge.allocate_runtime_form("sample", "scout", RuntimeFormKind::Misc).unwrap();
+        assert_eq!(item, form_id);
+        bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm {
+            owner, token: HandleToken::new(2).unwrap(), form_id: item,
+            spec: RuntimeFormSpec::Misc(fnv_codemod::phase2c::MiscDef {
+                key: "scout".into(), name: "Token".into(), clone_from: None,
+                model: None, value: None, weight: None,
+            }),
+        })]);
+        world.run_system_once(sync_phase2c_world).unwrap();
+        let data = world.resource::<nvf_play::script::ScriptState>().rt.as_ref().unwrap().game.data;
+        assert_eq!(data.sig(FormId(item)), Some(*b"MISC"));
+        assert_eq!(data.runtime_template_base(FormId(item)), None);
+        assert!(data.runtime_actor(FormId(item)).is_none());
     }
 
     /// A perk a mod registers with `define-perk` is a PERK in the game's data: the

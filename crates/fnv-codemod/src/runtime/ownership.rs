@@ -147,8 +147,6 @@ enum Undo {
     Interop(InteropUndo),
 }
 
-const MAX_TRANSACTION_ACTIONS: usize = 4096;
-
 enum ScopeAction {
     RadioSource {
         key: String,
@@ -206,6 +204,8 @@ enum ScopeAction {
 type StagedSimUpdate = (Option<[f32; 3]>, Option<Vec<u8>>);
 
 const MAX_CONTAINER_WRITES: u8 = 32;
+
+pub(super) const MAX_TRANSACTION_ACTIONS: usize = 4096;
 
 /// Changes staged by one guest call. Commit publishes the events; rollback
 /// restores the registries and drops the events.
@@ -1814,6 +1814,9 @@ impl ScopeState {
             .is_some_and(|tx| tx.rollback_on_script_error)
         {
             self.rollback(owner);
+            // An audio pass can still call another export before the outer commit.
+            // Keep those calls staged so a second error can undo them too.
+            self.begin(owner);
         }
     }
 
@@ -1984,6 +1987,12 @@ impl ScopeState {
         }
     }
 
+    pub(super) fn command_queue_full(&self, owner: &OwnerScope) -> bool {
+        self.open
+            .get(owner)
+            .is_some_and(|tx| tx.actions.len() >= MAX_TRANSACTION_ACTIONS)
+    }
+
     fn push_bounded_action(owner: &OwnerScope, transaction: &mut Transaction, action: ScopeAction) {
         if transaction.actions.len() < MAX_TRANSACTION_ACTIONS {
             transaction.actions.push(action);
@@ -2118,7 +2127,19 @@ impl ScopeState {
 
     pub(super) fn record_phase2c_command(&mut self, owner: &OwnerScope, command: Phase2cCommand) {
         match self.open.get_mut(owner) {
-            Some(transaction) => Self::push_bounded_action(owner, transaction, ScopeAction::Phase2c(command)),
+            Some(transaction) => {
+                // A later spawn in this call can depend on the form and its handle.
+                if matches!(
+                    &command,
+                    Phase2cCommand::DefineRuntimeForm {
+                        spec: crate::phase2c::RuntimeFormSpec::Npc(npc),
+                        ..
+                    } if npc.face_from.is_some()
+                ) {
+                    transaction.rollback_on_script_error = true;
+                }
+                Self::push_bounded_action(owner, transaction, ScopeAction::Phase2c(command));
+            }
             None => {
                 if let Some(phase2c) = &self.phase2c {
                     phase2c.apply_actions(&[Phase2cAction::Command(command)]);
@@ -3442,6 +3463,31 @@ mod tests {
             .is_err());
         state.rollback(&m);
         assert!(recording.actions().is_empty());
+    }
+
+    #[test]
+    fn donor_definition_needs_one_free_command_slot() {
+        let mut state = ScopeState::new(Box::new(NullScopeAdapter));
+        let m = owner(1);
+        state.register(&m);
+        state.begin(&m);
+        let action = || {
+            ScopeAction::Scope(ScopeEvent::HandlesReleased {
+                owner: m.clone(),
+                released: Vec::new(),
+            })
+        };
+        state
+            .open
+            .get_mut(&m)
+            .unwrap()
+            .actions
+            .resize_with(MAX_TRANSACTION_ACTIONS - 1, action);
+        assert!(!state.command_queue_full(&m));
+        state.open.get_mut(&m).unwrap().actions.push(action());
+        assert!(state.command_queue_full(&m));
+        state.rollback(&m);
+        assert!(!state.command_queue_full(&m));
     }
 
     #[test]

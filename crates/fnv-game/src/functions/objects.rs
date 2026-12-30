@@ -22,6 +22,11 @@ pub fn note_created(g: &mut Game, r: FormId) {
         None => return,
     };
     g.pin_actor_picks_at(base, g.pick_seed(r), g.leveled_at(r));
+    if let Some(donor) = g.data.runtime_face_donor(base) {
+        // Resolve leveled templates with this reference's picks, like the renderer.
+        g.pin_actor_picks_at(donor, g.pick_seed(r), g.leveled_at(r));
+        g.extra.entry(r).or_default().codemod_face = Some(donor);
+    }
     // An actor whose base stands for another's carried items (a leveled actor list, a
     // template's Inventory source) carries that actor's, as a placed one does
     // (`GameData::inventory_sources`): the pick follows the reference as the engine draws it.

@@ -22,6 +22,28 @@ Organizer 2 under `NVForever/CodeMods/<id>/` in the mod's Data tree. New mods
 start disabled. Enable the mod in NVForever and review its permission prompt
 (toggles while in-game apply live without a save reload).
 
+### NPC appearance
+
+With API 0.2 or later and `content.define`, a runtime NPC can use one base
+for its gameplay template and another for its appearance.
+
+```luau
+local scout = assert(content.define_npc({
+    key = "scout", name = "Scout", clone_from = template_id, face_from = donor_id,
+}))
+```
+
+Use a loaded NPC base FormID for `face_from`. The donor supplies the visual
+template, race and sex for new spawns. Existing residents keep their appearance.
+The definition supplies the new ID, name and factions. A matching NPC clone
+supplies the starting inventory and overrides `inventory`. Without a matching
+clone the definition supplies the inventory. With `face_from`, every supplied
+count must be between 1 and 2,147,483,647, even if a clone overrides it.
+Omit `face_from` for normal clone appearance. An unavailable or non-NPC
+donor falls back to a matching NPC clone. Zero is invalid.
+Rust guests can use `content::define_npc_with_face` with `NpcFaceDef` or keep
+using `define_npc` and the original `NpcDef`.
+
 ## API 0.1
 
 - Guests can log, read deterministic game time, and use a per-mod random stream.
