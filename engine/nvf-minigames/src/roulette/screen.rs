@@ -254,6 +254,8 @@ mod tests {
             forced: None,
             rng: rand_chacha::ChaCha8Rng::seed_from_u64(1),
             table_ref: None,
+            local_speed: Default::default(),
+            speed: Default::default(),
             coop: Some(super::super::Coop { id: 1, seen: Some(1), asked, synced: None, others: Vec::new(), wait_line: None }),
         }
     }

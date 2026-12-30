@@ -205,6 +205,7 @@ pub(super) fn guest_leaves(
     (loading, mut loads, mut exit): (Option<Res<nvf_play::loading::Loading>>, ResMut<Messages<nvf_play::save::LoadRequest>>, MessageWriter<AppExit>),
     (menu, script): (Option<Res<nvf_play::main_menu::MainMenu>>, Option<Res<nvf_play::script::ScriptState>>),
     tables: Option<Res<nvf_play::coop_tables::Tables>>,
+    blackjack: Option<Res<nvf_minigames::blackjack::BlackjackScreen>>,
 ) {
     let now = real.elapsed_secs_f64();
     let quit = to_menu.read().last().is_some();
@@ -238,7 +239,10 @@ pub(super) fn guest_leaves(
         }
     }
     let busy = loading.as_deref().is_some_and(|l| l.active());
-    let staked = holds_for_stake(&coop.leaving, tables.is_some_and(|t| t.stake_held));
+    // The host can be gone before the menu has seen Tables::over. Blackjack
+    // starts its fade only after settling received hands and returning any stake.
+    let at_table = blackjack.as_deref().and_then(|b| b.0.as_ref()).is_some_and(|s| s.coop.is_some() && s.leaving.is_none());
+    let staked = holds_for_stake(&coop.leaving, at_table || tables.is_some_and(|t| t.stake_held));
     let (since, asked) = match &mut coop.leaving {
         Leaving::No => return,
         Leaving::Ended { since, asked } | Leaving::Quit { since, asked } | Leaving::Left { since, asked } | Leaving::Exit { since, asked } | Leaving::Load { since, asked, .. } => (since, asked),
@@ -367,6 +371,33 @@ mod tests {
         assert!(!holds_for_stake(&ended, false));
         assert!(!holds_for_stake(&Leaving::Exit { since: 0.0, asked: false }, true), "a player that quits left the match");
         assert!(!holds_for_stake(&Leaving::No, true));
+    }
+
+    #[test]
+    fn a_guest_waits_for_shared_blackjack_before_requesting_the_end_of_lobby_save() {
+        use nvf_minigames::blackjack::{self, BlackjackScreen};
+        use nvf_play::save::{LoadRequest, SaveDone, SaveRequest};
+
+        let mut coop = Coop::new(String::new());
+        coop.leaving = Leaving::Ended { since: 0.0, asked: false };
+        let mut screen = blackjack::report_progress_fixture(2);
+        screen.0.as_mut().unwrap().coop = Some(blackjack::Coop::new(7, 1));
+        let mut app = App::new();
+        app.insert_resource(coop)
+            .insert_resource(screen)
+            .init_resource::<Time<Real>>()
+            .init_resource::<HoldLeave>()
+            .add_message::<nvf_play::pause::MainMenuRequest>()
+            .add_message::<SaveRequest>()
+            .add_message::<SaveDone>()
+            .add_message::<LoadRequest>()
+            .add_message::<AppExit>()
+            .add_systems(Update, guest_leaves);
+        app.update();
+        assert!(app.world().resource::<Messages<SaveRequest>>().is_empty());
+        app.world_mut().resource_mut::<BlackjackScreen>().0.as_mut().unwrap().leaving = Some((0.0, "the co-op session ended"));
+        app.update();
+        assert_eq!(app.world().resource::<Messages<SaveRequest>>().len(), 1);
     }
 
     #[test]
