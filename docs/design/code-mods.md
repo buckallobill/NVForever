@@ -221,7 +221,7 @@ motion-workers = 1                     # API 0.4 motion instances (code-mods-0.4
 | Work per gameplay call (event, function, hook) | 10 M fuel | **Fuel**, not time: wasmtime counts executed work, about one unit per wasm instruction [documented: wasmtime `Config::consume_fuel`], so the cutoff falls at the same point on every machine (§6.4) |
 | Work per gameplay frame, per mod | 20 M fuel | All of a mod's gameplay calls in one frame together. Running out stops the mod (§6.3), the same on every machine |
 | `init` | 200 M fuel per store | Gameplay initializes first. A visual-enabled mod then initializes its separate instance. |
-| Time per visual tick | 1 ms target per mod; stopped past 8 ms | Cooperative **epoch interruption**. One shared thread advances the engine epoch every 0.5 ms during active ticks. The frame's visual budget starts a mod's tick only with the 1 ms target left; a tick is stopped (and the visual tier retired) only past 16 epochs, as wall time includes time the OS gives other work, and a busy machine made fixed, small ticks miss 1 ms (#8093). The thread shuts down and joins when its last host lease ends. |
+| Time per visual tick | 1 ms target per mod, 8 ms deadline renewed once | Cooperative **epoch interruption**. One shared thread advances the engine epoch every 0.5 ms during active ticks. The frame's visual budget starts a mod's tick only with the 1 ms target left (#8093). The thread shuts down and joins when its last host lease ends. |
 | Visual scheduling budget per frame | 2 ms, `[CodeMods] VisualBudgetMs` in `NVForever.ini` | Start a tick when its full slot fits. Rotate the starting mod each frame. |
 | Motion budget per frame (API 0.4) | 4 ms, Settings › Code Mods › Motion budget › Frame time (`codemod-motion-frame-ms`) | Both motion stages and all motion mods together (code-mods-0.4-animation.md §5.2) |
 | Motion instances per mod (API 0.4) | 2, Motion instances (`codemod-motion-instances`, 1–4) | Only for a mod that asks with `motion-workers`; calls are split between them (code-mods-0.4-animation.md §19) |
@@ -236,6 +236,12 @@ motion-workers = 1                     # API 0.4 motion instances (code-mods-0.4
 | Code-mod save section | 256 mod records, 1,024 bytes per version, 4,096 keys per mod, 4,096 bytes per key, 1,000,000 combined key and value bytes per mod | The host bounds deserialization and validates unloaded records before restoring any state. |
 | Visual host-call transfer | 16,384 host-call fuel per canonical lift | Wasmtime charges each encoded string byte before validation or copying. The limit applies during visual init and ticks. |
 | Visual output | 16 writes and 8,192 payload bytes per visual init or tick | API log messages and WASI stdout and stderr share the quota. Writes beyond it are dropped. |
+
+[design] At the first expired deadline (16 epochs), the visual tick gets 16 more
+epochs from the checkpoint where it resumes. A single pause can span many epochs
+while the guest does no work. Continuing the same call preserves its memory and
+staged changes. A second expiry within that call traps and retires the visual tier
+(§6.3). Each tick starts fresh. See [visual deadlines](../spec-notes/code-mod-visual.md).
 
 The visual deadline is cooperative. Wasmtime checks epochs at guest execution
 checkpoints. OS scheduling, canonical ABI transfers and synchronous host work
@@ -289,8 +295,11 @@ exhaustion, or a fatal host error. Then:
 4. The game carries on. Its saved data stays as it was (§10.3).
 
 A visual initialization failure, ticker startup failure, guest trap, memory
-exhaustion or epoch timeout stops only the visual tier for the session. The
-gameplay instance, random stream and frame fuel remain available.
+exhaustion or expiry of the renewed deadline stops only the visual tier for the
+session. The gameplay instance, random stream and frame fuel remain available.
+
+[design] A visual timeout leaves the mod's replicated gameplay state, entities
+and outbound message budget intact. It does not send `ModRetired` to peers.
 
 ### 6.4 Determinism rules (gameplay tier)
 
