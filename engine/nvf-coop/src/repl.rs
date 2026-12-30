@@ -147,7 +147,8 @@ pub mod comp {
     pub const CRITICAL: u8 = 14;
     pub const PILE: u8 = 15;
     pub const DESTRUCTION: u8 = 16;
-    pub const COUNT: usize = 17;
+    pub const OWN_LOCK: u8 = 17;
+    pub const COUNT: usize = 18;
 }
 
 /// Room for the fixed placement and record headers in a 1000-byte reliable item [design].
@@ -197,6 +198,8 @@ pub enum Value {
     Open(bool),
     /// Locked and the lock's level; `has` false: no lock at all.
     Lock { has: bool, locked: bool, level: u8 },
+    /// Negotiated owner state, independent of the legacy LOCK layout. Zero means no key.
+    OwnLock { has: bool, locked: bool, level: u8, key: u32 },
     /// Dead.
     Life { dead: bool },
     /// What decides how an actor is drawn: its base, the level and rolls its leveled
@@ -295,6 +298,7 @@ impl Value {
             Value::Place { .. } => comp::PLACE,
             Value::Open(_) => comp::OPEN,
             Value::Lock { .. } => comp::LOCK,
+            Value::OwnLock { .. } => comp::OWN_LOCK,
             Value::Life { .. } => comp::LIFE,
             Value::Look { .. } => comp::LOOK,
             Value::Scene(_) => comp::SCENE,
@@ -324,6 +328,11 @@ impl Value {
             Value::Lock { has, locked, level } => {
                 b.push(u8::from(*has) | u8::from(*locked) << 1);
                 b.push(*level);
+            }
+            Value::OwnLock { has, locked, level, key } => {
+                b.push(u8::from(*has) | u8::from(*locked) << 1);
+                b.push(*level);
+                b.extend_from_slice(&key.to_le_bytes());
             }
             Value::Life { dead } => b.push(u8::from(*dead)),
             Value::Destroyed(d) => b.push(u8::from(*d)),
@@ -422,6 +431,10 @@ impl Value {
             comp::LOCK => {
                 let f = r.u8()?;
                 Value::Lock { has: f & 1 != 0, locked: f & 2 != 0, level: r.u8()? }
+            }
+            comp::OWN_LOCK => {
+                let f = r.u8()?;
+                Value::OwnLock { has: f & 1 != 0, locked: f & 2 != 0, level: r.u8()?, key: r.u32()? }
             }
             comp::LIFE => Value::Life { dead: r.u8()? != 0 },
             comp::DESTROYED => Value::Destroyed(r.u8()? != 0),
@@ -1385,6 +1398,11 @@ impl Shadow {
         self.held.keys().filter(|(_, c)| *c == comp).map(|(r, _)| *r).collect()
     }
 
+    /// Whether this component has already been sent since the last forget.
+    pub fn has(&self, reference: u32, component: u8) -> bool {
+        self.held.contains_key(&(reference, component))
+    }
+
     /// What the guest holds of `reference`, as sent.
     pub fn of(&self, reference: u32) -> impl Iterator<Item = &Value> {
         self.held.iter().filter(move |((r, _), _)| *r == reference).map(|(_, v)| v)
@@ -1756,6 +1774,7 @@ mod tests {
             Change { reference: 0x5, value: Value::Place { cell: 0x1234, pos: [1.5, -2.0, 300.25], rot: [0.0, 0.1, 3.0], scale: 0.0 } },
             Change { reference: 0x6, value: Value::Open(true) },
             Change { reference: 0x7, value: Value::Lock { has: true, locked: false, level: 50 } },
+            Change { reference: 0x12, value: Value::OwnLock { has: true, locked: true, level: 255, key: 0x1234 } },
             Change { reference: 0x8, value: Value::Life { dead: true } },
             Change { reference: 0x0013_3881, value: Value::Destroyed(true) },
             Change { reference: 0x0010_2233, value: Value::Destruction { stage: 4, fresh: true } },
@@ -1788,14 +1807,29 @@ mod tests {
     }
 
     #[test]
+    fn lock_records_keep_their_separate_layouts() {
+        let old = Change { reference: 1, value: Value::Lock { has: true, locked: true, level: 255 } };
+        let own = Change { reference: 2, value: Value::OwnLock { has: true, locked: false, level: 75, key: 0x1234_5678 } };
+        let bytes = [kind::CHANGES, 1, 0, 0, 0, 3, 3, 255, 2, 0, 0, 0, 17, 1, 75, 0x78, 0x56, 0x34, 0x12];
+        let changes = [old, own];
+        assert_eq!(pack_changes(&changes, 1000), [bytes.to_vec()]);
+        assert_eq!(unpack_changes(&bytes).unwrap(), changes);
+        assert!(unpack_changes(&bytes[..bytes.len() - 1]).is_none());
+    }
+
+    #[test]
     fn a_change_goes_once_until_it_differs() {
         let mut s = Shadow::default();
         let v = Value::Open(true);
         assert!(s.take(1, &v));
+        assert!(s.has(1, comp::OPEN));
+        assert!(!s.has(1, comp::LOCK));
+        assert!(!s.has(2, comp::OPEN));
         assert!(!s.take(1, &v));
         assert!(s.take(1, &Value::Open(false)));
         assert!(s.take(1, &Value::Enabled { enabled: true, deleted: false }));
         s.forget(1);
+        assert!(!s.has(1, comp::OPEN));
         assert!(s.take(1, &Value::Open(false)));
         s.clear();
         assert!(s.is_empty());

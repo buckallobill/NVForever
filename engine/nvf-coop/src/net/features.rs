@@ -49,6 +49,9 @@ pub(super) const BLAST_TURN: u32 = 10059;
 /// the key's FormID on the lane, guest to host only. A host without it is sent the plain
 /// [`super::Msg::Unlock`], as before, which it refuses for a lock only its key opens.
 pub(super) const KEY_UNLOCK: u32 = 10433;
+/// Revision 2 sends the owner's key as well as its level and locked flag.
+/// Without agreement, each door carries its effective lock and absence means unlock.
+pub(super) const OWN_LOCKS: u32 = 10695;
 /// Which players are cloaked (#10905, [`crate::cloak`]), both ways. A peer without it is told
 /// of none and tells none: its player is measured and drawn as not cloaked, as before.
 pub(super) const CLOAK: u32 = 10905;
@@ -104,6 +107,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         OUT_COLD => Some("Out-Cold Actors"),
         BLAST_TURN => Some("Placed Explosion Turn"),
         KEY_UNLOCK => Some("Key Unlocks"),
+        OWN_LOCKS => Some("Reference Lock Ownership"),
         CLOAK => Some("Player Cloaks"),
         LISTEN => Some("Listen to Conversation"),
         _ => None,
@@ -271,6 +275,20 @@ mod tests {
         assert!(current.select(&current).unwrap().has(SCENE_CLONES));
         assert!(!older.select(&current).unwrap().has(SCENE_CLONES));
         assert!(!current.select(&older).unwrap().has(SCENE_CLONES));
+    }
+
+    #[test]
+    fn own_locks_require_matching_optional_offers() {
+        let current = Offer::default();
+        assert!(current.features.contains(&Feature { id: OWN_LOCKS, revision: 2, required: false }));
+        assert!(current.select(&current).unwrap().has(OWN_LOCKS));
+        let mut other = current.clone();
+        other.features.iter_mut().find(|f| f.id == OWN_LOCKS).unwrap().revision = 1;
+        assert!(!current.select(&other).unwrap().has(OWN_LOCKS));
+        assert!(!other.select(&current).unwrap().has(OWN_LOCKS));
+        other.without(OWN_LOCKS);
+        assert!(!current.select(&other).unwrap().has(OWN_LOCKS));
+        assert!(!other.select(&current).unwrap().has(OWN_LOCKS));
     }
 
     #[test]
