@@ -1,9 +1,14 @@
 # Bundled Script Host Notices
 
 NVForever ships one unified `wasm32-wasip2` script-host component serving API versions
-0.1, 0.2, 0.3, 0.3.1 and 0.4:
+0.1, 0.2, 0.3, 0.3.1, 0.4 and 0.4.1.
 
 - `luau_host.wasm`: corresponding source: [the Luau Script Host guest](../luau-host/) (`mlua 0.12.3`, `luau0-src 0.24.1+luau748`, `wit-bindgen 0.64.0`)
+
+The bundled `luau_host.wasm` is 2,910,422 bytes, SHA-256
+`2a367f5af2cdc0b72a5a32a2be87f148e0a249fd5f85ef3301cdfcb7f54f251d`.
+The build records and link maps below describe earlier binaries. In the
+audit, "shipped guest" refers to the binary distributed at the time.
 
 Each guest package's `Cargo.lock` pins its exact dependency tree. This file
 records third-party notices for components in the locked host dependency
@@ -27,7 +32,7 @@ that must not be conflated:
 The Luau C++ sources were compiled for the target by the target compiler
 and archive commands in the verified build logs, against the SDK sysroot.
 
-The bundled Linux CI host is the unified API 0.4 `luau_host.wasm` (serving
+The previous Linux CI host was the unified API 0.4 `luau_host.wasm` (serving
 API versions 0.1, 0.2, 0.3, 0.3.1 and 0.4), built on Linux (`codemod-wasm` CI,
 Ubuntu 24.04.5 LTS, runner image `ubuntu24` `20261129.29.1`, Rust 1.100.1
 `20ddd0171`, WASI SDK 34.0, `wasi-libc` `2e6fb9d8ee0c`, LLVM/Clang
@@ -496,12 +501,12 @@ The test fixture links no Luau or SDK C++/EH members.
 The documented SDK 34 rebuild environment identifies wasi-libc revision
 `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13` and LLVM revision
 `895aa2c896ada719451be2e3673c83da8ddf1141`. The historical `5c8d3446`
-hosted run reproduced the checked-in bytes with pinned Rust 1.100.1
-and SDK 34.0 (see surviving hashes above); its evidence applies to
-those identical bytes. There is no observed run of the revised
-Luau-only recipe on this candidate or the eventual integrated head —
-prospective exact-head verification is still required and must be
-linked when that head exists. The pinned source texts are included
+hosted run reproduced the bytes checked in at that revision with
+pinned Rust 1.100.1 and SDK 34.0. Its evidence applies only to
+those bytes. Verifying the current guest requires a separate
+rebuild with the Luau-only recipe. Link the verification results
+for the exact revision that ships.
+The pinned source texts are included
 here to preserve the applicable copyright, license and exception
 language; inclusion alone does not assert that any particular component
 was linked or retained — retained components are marked above and in
@@ -563,8 +568,8 @@ the link-map verified associations section below.
 
 ## Link-map verified associations
 
-Production link maps bound to the byte-identical checked-in outputs
-(hashes at the top of this file) positively verify, for the shipped
+The production link maps document the following retained archive
+members and symbols for the earlier API 0.3 build of the
 Luau guest: retained `mlua-sys` native Luau members (62 of 63 extracted;
 `lgcdebug.o` extracted with no positive row); retained SDK C++/EH
 members (above); retained `libc.a` members including the Doug Lea
@@ -592,9 +597,9 @@ every retained byte is not asserted.
 
 Cargo lockfiles and target metadata identify resolved packages, including build
 and proc-macro dependencies; they do not by themselves establish the contents
-of the checked-in Wasm. The shipped host is stripped. The pinned CI byte-match
-jobs prove the checked-in `luau_host.wasm` and `scope_fixture.wasm` are
-locked-source rebuilds, and the link-map associations above bind the named
+of the checked-in Wasm. The pinned CI byte-match jobs verified locked-source
+rebuilds of the audited versions of `luau_host.wasm` and `scope_fixture.wasm`.
+The link maps for those builds bind the named
 retained archive members (including Luau, `dlmalloc`, musl math, `libunwind`,
 and `compiler_builtins`) to those exact bytes within the fat-LTO bounds stated
 above. Every package in `crates/fnv-codemod/luau-host/Cargo.lock` and every

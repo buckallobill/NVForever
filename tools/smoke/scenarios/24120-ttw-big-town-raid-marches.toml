@@ -1,7 +1,7 @@
 [[scenario]]
 name = "ttw-big-town-raid-marches"
 source = "issue #9505 (player report R-GV8EPM2N, Tale of Two Wastelands; in our game): on a fast travel to Big Town, MS01's super mutants (MS01BigTownSuperMutant1Ref, 3Ref, 4Ref) on MS01SuperMutantTravelToBigTown were put in the town, 6,167 to 8,201 units from where they stood: the arrival skipped their whole march. A walk is skipped on arrival only when the actor could have walked it in play since its package began, the trip's hours left out (docs/spec-notes/packages.md §8.2)"
-note = "Needs Tale of Two Wastelands' masters in the Data folder (skipped otherwise). The coordinator's staging (#10625): set MS01.trained to 1 starts the raid, then a real fast travel from the Pip-Boy's map to Big Town's marker 0x0A0032F3 (10.33 game hours). A trip's hours carry nobody along its path (the original, docs/spec-notes/fast-travel.md §4, captures p193c, p193b, p194a, p195a, p185d, p185e), so the mutants walk their march from where they stood"
+note = "Needs Tale of Two Wastelands' masters in the Data folder (skipped otherwise). The coordinator's staging (#10625): set MS01.trained to 1 starts the raid, then a real fast travel from the Pip-Boy's map to Big Town's marker 0x0A0032F3 (2 game hours since #10673, 10.33 before). A trip's hours carry nobody along its path (the original, docs/spec-notes/fast-travel.md §4, captures p193c, p193b, p194a, p195a, p185d, p185e), so the mutants walk their march from where they stood"
 areas = ["ai", "residents", "loading", "ttw"]
 paths = ["crates/fnv-ai/src/arrive.rs", "crates/fnv-game/src/ai.rs", "engine/nvforever/src/residents.rs"]
 data_files = ["Fallout3.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm"]

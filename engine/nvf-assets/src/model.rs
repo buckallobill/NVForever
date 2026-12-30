@@ -746,6 +746,8 @@ fn material_tracks_of_own(file: &NifFile, dec: &Decoded, inactive: bool) -> Vec<
             "NiAlphaController" => MaterialTarget::Alpha,
             // The emissive colour (TC_SELF_ILLUM, 3) [documented: nif.xml MaterialColor];
             // the other colours are not drawn from the material here.
+            // One that only holds a black colour black drives nothing (#3035).
+            "NiMaterialColorController" if crate::nif_spawn::restates_black(file, dec, prop, i as i32) => continue,
             "NiMaterialColorController" if c.int("target_color") == Some(3) => MaterialTarget::SelfIllum,
             "BSMaterialEmittanceMultController" => MaterialTarget::EmissiveMult,
             _ => continue,

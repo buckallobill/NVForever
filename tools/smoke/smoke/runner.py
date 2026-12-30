@@ -35,6 +35,9 @@ FROM_SCRIPTS = "NVF_PLAY_AIDS_FROM_SCRIPTS"
 # logged and is measured as heard (engine/nvf-play/src/audio_out.rs). `run --audible`
 # (Env.audible) leaves it out; a scenario can set it to "0" to be heard.
 MUTE = "NVF_PLAY_TEST_MUTE"
+# Every game launch rolls V.A.T.S. and dismemberment from fixed seeds, so a run repeats
+# (engine/nvf-play/src/roll_seed.rs, #10923); a player's game starts them from the clock.
+FIXED_ROLLS = "NVF_PLAY_FIXED_ROLLS"
 OWNER = "smoke-owner.txt"
 
 
@@ -568,12 +571,13 @@ def aid_free_environ(extra: dict[str, str]) -> dict[str, str]:
 
 def game_env(launch: Launch, audible: bool = False) -> dict[str, str]:
     """The test aids a game launch runs with: its own, FROM_SCRIPTS on for `--play`, and
-    MUTE on unless the run is `audible`."""
+    MUTE on unless the run is `audible`, and the rolls fixed unless a scenario says "0"."""
     env = dict(launch.env)
     if "--play" in launch.args:
         env.setdefault(FROM_SCRIPTS, "1")
     if not audible:
         env.setdefault(MUTE, "1")
+    env.setdefault(FIXED_ROLLS, "1")
     return env
 
 

@@ -422,6 +422,12 @@ pub fn cut_parts(data: &Ragdoll, cut: &[usize]) -> Vec<usize> {
     piece.iter().map(|p| severed.iter().position(|s| s == p).map_or(0, |i| i + 1)).collect()
 }
 
+/// The stored joints between a body in `bodies` and one outside them: those that go when
+/// dismemberment parts `bodies` from the rest.
+pub fn cut_joints(data: &Ragdoll, bodies: &[usize]) -> Vec<usize> {
+    data.joints.iter().enumerate().filter(|(_, j)| bodies.contains(&j.a) != bodies.contains(&j.b)).map(|(i, _)| i).collect()
+}
+
 /// Whether a stored constraint's pivots (and a spring's length or prismatic limits) are
 /// finite once scaled by `s`: a NaN pivot or limit in a joint would poison every body of
 /// the ragdoll.
@@ -590,14 +596,23 @@ impl PhysWorld {
     /// unloaded, or it is lifted out of the terrain): as [`PhysWorld::remove_ragdoll`], but
     /// the joints dismemberment cut stay cut in the next [`PhysWorld::add_ragdoll`] (#6140:
     /// built again whole, a radscorpion whose limbs lay apart from it was yanked together
-    /// and flung before dismemberment cut them again). Returns false without a ragdoll.
+    /// and flung before dismemberment cut them again). Returns false without a ragdoll; one
+    /// set aside already stays so, its cuts still kept (#10272).
     pub fn set_ragdoll_aside(&mut self, form_id: u32) -> bool {
-        let cut = self.ragdolls.get(&form_id).map(|r| r.cut.clone()).unwrap_or_default();
+        let Some(cut) = self.ragdolls.get(&form_id).map(|r| r.cut.clone()) else { return false };
         let removed = self.remove_ragdoll(form_id);
-        if removed && !cut.is_empty() {
-            self.kept_cuts.insert(form_id, cut);
-        }
+        self.keep_ragdoll_cuts(form_id, &cut);
         removed
+    }
+
+    /// Leave the joints `cut` out of the next [`PhysWorld::add_ragdoll`] of actor `form_id`,
+    /// in place of any kept from a ragdoll set aside (those stay when `cut` is empty): what the game knows to be severed from
+    /// a corpse this world has not held, one from a save (#10272). Nothing while its ragdoll
+    /// is in the world ([`PhysWorld::cut_ragdoll`]).
+    pub fn keep_ragdoll_cuts(&mut self, form_id: u32, cut: &[usize]) {
+        if !cut.is_empty() && !self.ragdolls.contains_key(&form_id) {
+            self.kept_cuts.insert(form_id, cut.to_vec());
+        }
     }
 
     /// Add the jointed bodies of placed object `s.form_id` (a swinging trap,
@@ -796,8 +811,9 @@ impl PhysWorld {
         let mut handles = Vec::new();
         let mut woken = Vec::new();
         let mut newly = 0;
-        for (ji, j) in r.data.joints.iter().enumerate() {
-            if bodies.contains(&j.a) != bodies.contains(&j.b) && !r.cut.contains(&ji) {
+        for ji in cut_joints(&r.data, bodies) {
+            if !r.cut.contains(&ji) {
+                let j = &r.data.joints[ji];
                 r.cut.push(ji);
                 newly += 1;
                 handles.extend(r.joints.get_mut(ji).map(std::mem::take).unwrap_or_default());

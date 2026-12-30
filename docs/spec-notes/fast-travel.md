@@ -193,27 +193,78 @@ uses (`crate::phys`, simulation.md §7), facing the destination's heading.
 `TravelRequest` brings the loading screen up (`crate::loading`) [design: the same
 path for doors, scripts and the console].
 
-**The clock** [hypothesis: no source read gives the original's rule]: the game time the
-player would take to walk the straight line from where they stand to the destination at
-the observed walking speed (`MoveSpeeds::OBSERVED.walk`, 86.8 units a second) at the
-game's TimeScale (30 when the plugins lack it): hours = distance / 86.8 × TimeScale /
-3600. Goodsprings' marker to Primm's (about 57,000 units) is about 5.5 hours, to
-Novac's (about 100,000) about 9.6 [observed: the markers' places]. The hours
+**The clock** [observed in the original, 2026-12-30: the measurements below, #10673]: the
+game time the player would take to run the straight line from where they stand to the arrival
+spot (not to the map marker) at the game's TimeScale (30 when the plugins lack it):
+hours = distance / speed × TimeScale / 3600. Under one hour the time counts as it is; from
+one hour on only the whole hours count, never rounded up. The speed is the player's own run:
+
+- `fMoveBaseSpeed` (77) × `fMoveRunMult` (4) = 308 units a second with a weapon out;
+- × `fMoveNoWeaponMult` (1.1) = 338.8 with the weapon holstered or none;
+- × Speed Mult / 100;
+- × (1 − the body armour's penalty − `fMove2HBigPenalty` with a two-handed weapon out): the
+  two are added;
+- × `fMoveOneCrippledLegSpeedMult` or `fMoveTwoCrippledLegsSpeedMult`.
+
+The carried weight does not change it. The original takes a new Speed Mult or a changed
+setting into account only after the next change of equipment; NVForever takes it at once, as
+for the player's own run (actors.md §8.10, The player) [design]. Goodsprings to Primm is
+1 hour, to Novac 2. NVForever: `fnv_game::Game::travel_speed`, `travel_hours`. The hours
 pass for the player's effects and needs (`fnv_game::Game::pass_hours`) and, a whole
-hour at a time, for the people (`wait::HourPassed`, as after a wait) [design]. A trip
-within one cell's width (4096 units) passes no time [design].
+hour at a time, for the people (`wait::HourPassed`, as after a wait) [design].
 
-**The original's clock is shorter** [observed: captures `p193c`, `p193b`, `p194a` and
-`p195a_ttw_bigtown_*_trip_9505`, 2026-12-29, Tale of Two Wastelands 3.4, trips to Big Town
-(0x0032F3)]. Whether the base game keeps the same time is not measured, nor is the rule:
-the hours do not grow in line with the distance, nor with the TimeScale.
+**The measurements** [observed: the original game with its own data, 2026-12-30, capture jobs
+r1 to r43 and t10673d: one trip each through the real map from the same save in Goodsprings,
+alone, the clock read on the click on Yes and 60 frames after the arrival. The last four rows:
+Tale of Two Wastelands 3.4, 2026-12-29, captures `p193c`, `p193b`, `p194a` and
+`p195a_ttw_bigtown_*_trip_9505`, to Big Town (0x0032F3)]. About 0.004 of an hour of each time
+is play before and after the trip, at TimeScale 30.
 
-| Distance to the marker (units) | TimeScale | Hours passed | The rule above |
-|---|---|---|---|
-| 6,186 | 30 | 0.17 | 0.59 |
-| 30,310 | 30 | 0.76 | 2.91 |
-| 98,839 | 30 | 2.00 | 9.49 |
-| 98,839 | 150 | 12.01 | 47.4 |
+| To | Distance (units) | TimeScale | Hours passed | distance / 338.8 × TimeScale / 3600 |
+|---|---|---|---|---|
+| Goodsprings | 686 | 30 | 0.021 | 0.017 |
+| Devil's Gullet | 13,642 | 30 | 0.339 | 0.336 |
+| Great Khan Encampment | 22,962 | 30 | 0.569 | 0.565 |
+| NCR Correctional Facility | 42,198 | 30 | 1.00 | 1.04 |
+| Quarry Junction | 45,295 | 10 | 0.373 | 0.371 |
+| Quarry Junction | 45,295 | 30, 35, 37 | 1.00 each | 1.11, 1.30, 1.37 |
+| Primm | 57,308 | 30 | 1.00 | 1.41 |
+| Primm | 57,308 | 60 | 2.01 | 2.82 |
+| Vault 22 | 103,804 | 30, 35 | 2.00 each | 2.55, 2.98 |
+| Vault 22 | 103,804 | 37 | 3.00 | 3.15 |
+| Vault 22 | 103,804 | 150 | 12.02 | 12.77 |
+| Cottonwood Cove | 157,465 | 30 | 3.00 | 3.87 |
+| Nellis Array | 186,446 | 30 | 4.00 | 4.59 |
+| Big Town, to the marker | 6,186 | 30 | 0.17 | 0.15 |
+| Big Town, to the marker | 30,310 | 30 | 0.76 | 0.75 |
+| Big Town, to the marker | 98,839 | 30 | 2.00 | 2.43 |
+| Big Town, to the marker | 98,839 | 150 | 12.01 | 12.16 |
+
+What the speed is made of: always the trip to Great Khan Encampment at TimeScale 30, the
+0.004 taken off. "Then equipped" is a weapon or armour put on after the change:
+
+| Changed | Units a second | The rule |
+|---|---|---|
+| nothing; the weight carried 2,193; Speed Mult 200 alone; `fMoveRunMult` 6 or `fMoveBaseSpeed` 100 alone | 338 to 339 | 338.8 |
+| a 10mm pistol drawn | 308 | 308 |
+| the same, `fMoveBaseSpeed` 100 | 400 | 400 |
+| the same, Speed Mult 150 | 462 | 462 |
+| the same, `fMoveRunMult` 6 | 462 | 462 |
+| `fMoveBaseSpeed` 100, then equipped, holstered | 440 | 440 |
+| `fMoveNoWeaponMult` 1.5, then equipped, holstered | 462 | 462 |
+| metal armour (heavy), holstered | 288 | 288.0 |
+| one leg crippled, both, holstered | 288, 254 | 288.0, 254.1 |
+| a service rifle drawn, a minigun drawn | 277 | 277.2 |
+| metal armour and a service rifle drawn | 231 | 231.0 (multiplied: 235.6) |
+
+A teammate does not change it: the same trip with one took 0.565 h, as alone, also when the
+teammate had Speed Mult 50; it stood beside the player on arrival [observed: jobs f1, f2, a
+person made by PlaceAtMe and SetPlayerTeammate].
+
+Over-encumbered (693 carried, god mode off) a click on the marker led to no trip [observed: job
+f3; §2].
+
+Not measured: medium armour, a perk's run speed.
 
 **Followers** [documented: GECK wiki, "Changing cells will teleport the teammate to the
 player"]: the teammates following the player come along, put beside them
@@ -245,6 +296,6 @@ scenarios `fast-travel-*` in `tools/smoke/scenarios/`.
 
 ## 6. Open
 
-The original's travel-time rule and its settings (four trips measured, §4); what CELL `DATA` bit 2 does (check
+What CELL `DATA` bit 2 does (check
 285); the box's exact size and fonts (the screenshot is the only picture); the
 refusals' texts; random encounters on the way (none in New Vegas that we know of).

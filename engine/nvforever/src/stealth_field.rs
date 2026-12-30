@@ -27,7 +27,8 @@
 //! ([`HostFields`], sent by `coop::stealth` on the optional lane of #9147): every actor but
 //! the players' (the player and the puppets, `nvf_play::coop_downed::is_player_actor`),
 //! 0 for one the host did not list. Without a snapshot from the host (single player, the
-//! host, an older host) the game's own values are drawn [design].
+//! host, an older host) the game's own values are drawn [design]. Another player is drawn with
+//! the Chameleon their own game tells ([`PlayerCloaks`], `coop::cloak`, #10905).
 //!
 //! Log lines: `stealth field: on (Chameleon 75): <n> meshes see-through (refracting,
 //! strength 0.036)`, `stealth field: <n> Pip-Boy button glows drawn plain while the menus
@@ -86,10 +87,18 @@ const BLEND_CUT: f32 = 0.5;
 #[derive(Resource, Default)]
 pub struct HostFields(pub Option<HashMap<u32, f64>>);
 
-/// The Chameleon an actor's field is drawn with: the host's when this is a guest that has
+/// In co-op, the other players' Chameleon as their own games have it (#10905, `coop::cloak`),
+/// by the reference each is drawn under: a puppet or a stand-in holds no effects of its own.
+#[derive(Resource, Default)]
+pub struct PlayerCloaks(pub HashMap<u32, f64>);
+
+/// The Chameleon an actor's field is drawn with: another player's own game's, the host's when this is a guest that has
 /// the host's snapshot (0 for an actor not in it), else this game's own. The players'
-/// actors always draw their own [design, #9147].
-fn chameleon_of(own: impl FnOnce() -> f64, host: Option<&HashMap<u32, f64>>, reference: u32) -> f64 {
+/// actors never draw the host's list [design, #9147].
+fn chameleon_of(own: impl FnOnce() -> f64, host: Option<&HashMap<u32, f64>>, players: Option<&HashMap<u32, f64>>, reference: u32) -> f64 {
+    if let Some(c) = players.and_then(|p| p.get(&reference)) {
+        return *c;
+    }
     match host {
         Some(h) if !nvf_play::coop_downed::is_player_actor(reference, false) => h.get(&reference).copied().unwrap_or(0.0),
         _ => own(),
@@ -125,6 +134,7 @@ impl Plugin for StealthFieldPlugin {
         app.init_resource::<StealthField>()
             .init_resource::<ActorFields>()
             .init_resource::<HostFields>()
+            .init_resource::<PlayerCloaks>()
             .add_systems(Update, apply.after(nvf_play::player::BodySet).after(crate::pipboy_arm::show_screen))
             .add_systems(PostUpdate, apply_actors);
     }
@@ -516,19 +526,22 @@ impl ActorDrawing<'_, '_> {
 
 /// [design, #2557; actors.rs] ActorRig + RefVisual identifies loaded actor visual roots,
 /// including bind-pose actors. PostUpdate sees scripts and newly attached outfits/weapons.
-fn apply_actors(script: Option<Res<ScriptState>>, host: Option<Res<HostFields>>, actors: Query<(Entity, &ActorRig), With<RefVisual>>, mut drawing: ActorDrawing) {
+fn apply_actors(script: Option<Res<ScriptState>>, host: Option<Res<HostFields>>, players: Option<Res<PlayerCloaks>>, actors: Query<(Entity, &ActorRig), With<RefVisual>>, mut drawing: ActorDrawing) {
     let game = script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
     let host = host.as_deref().and_then(|h| h.0.as_ref());
+    let players = players.as_deref().map(|p| &p.0);
     drawing.sync(actors.iter().filter(|(_, rig)| rig.reference != FormId::PLAYER_REF.0).map(|(root, rig)| {
         let reference = FormId(rig.reference);
         let dead = game.is_some_and(|g| g.is_dead(reference));
         let own = || game.map_or(0.0, |g| cloak_magnitude(g, reference));
-        let chameleon = if dead { 0.0 } else { chameleon_of(own, host, rig.reference) };
+        let chameleon = if dead { 0.0 } else { chameleon_of(own, host, players, rig.reference) };
         let (name, from) = if !dead && chameleon >= 1.0 {
             let name = game.map_or_else(|| format!("0x{:08X}", rig.base), |g| g.data.name(FormId(rig.base)));
             // A guest drawing the host's value has no sources of its own to name (#9147).
             let from_host = host.is_some() && !nvf_play::coop_downed::is_player_actor(rig.reference, false);
-            let from = if from_host { ": from the host's game".to_string() } else { game.map(|g| chameleon_sources(g, reference, chameleon)).unwrap_or_default() };
+            let from = if players.is_some_and(|p| p.contains_key(&rig.reference)) {
+                ": another player".to_string()
+            } else if from_host { ": from the host's game".to_string() } else { game.map(|g| chameleon_sources(g, reference, chameleon)).unwrap_or_default() };
             (name, from)
         } else {
             (String::new(), String::new())
@@ -723,11 +736,14 @@ mod tests {
     #[test]
     fn the_hosts_value_stands_for_every_actor_but_the_players() {
         let host: HashMap<u32, f64> = [(0x10, 75.0)].into();
-        assert_eq!(chameleon_of(|| 5.0, None, 0x10), 5.0);
-        assert_eq!(chameleon_of(|| 5.0, Some(&host), 0x10), 75.0);
-        assert_eq!(chameleon_of(|| 5.0, Some(&host), 0x11), 0.0, "not listed: not cloaked on the host");
-        assert_eq!(chameleon_of(|| 5.0, Some(&host), FormId::PLAYER_REF.0), 5.0);
-        assert_eq!(chameleon_of(|| 5.0, Some(&host), nvf_play::coop_downed::PUPPET_BASE + 1), 5.0);
+        assert_eq!(chameleon_of(|| 5.0, None, None, 0x10), 5.0);
+        assert_eq!(chameleon_of(|| 5.0, Some(&host), None, 0x10), 75.0);
+        assert_eq!(chameleon_of(|| 5.0, Some(&host), None, 0x11), 0.0, "not listed: not cloaked on the host");
+        assert_eq!(chameleon_of(|| 5.0, Some(&host), None, FormId::PLAYER_REF.0), 5.0);
+        assert_eq!(chameleon_of(|| 5.0, Some(&host), None, nvf_play::coop_downed::PUPPET_BASE + 1), 5.0);
+        let players = HashMap::from([(nvf_play::coop_downed::PUPPET_BASE + 1, 75.0)]);
+        assert_eq!(chameleon_of(|| 0.0, Some(&host), Some(&players), nvf_play::coop_downed::PUPPET_BASE + 1), 75.0, "a cloaked player (#10905)");
+        assert_eq!(chameleon_of(|| 0.0, Some(&host), Some(&players), nvf_play::coop_downed::PUPPET_BASE), 0.0, "another who is not");
     }
 
     #[test]

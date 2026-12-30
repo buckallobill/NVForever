@@ -1,0 +1,18 @@
+[[scenario]]
+name = "temp-clone-pickups"
+source = "#9453, #9132: a pickup-animation mod shows one temporary clone for item after item; each time the item taken now is drawn, never the one before (docs/spec-notes/temporary-scene-bases.md)"
+note = "The fixture home's ln_nvfpickups.txt clones a barrel once (TempCloneForm), then every 2 s sets the clone's model, places it before the player in the same script and takes it away a second later: an assault carbine, a frag mine, a frag grenade, a book, the mine again"
+areas = ["extender", "scripts"]
+paths = ["engine/nvf-play/src/dropped.rs", "crates/fnv-sim/src/**", "crates/fnv-extender/src/nvse.rs", "tools/smoke/fixtures/temp-clone-pickups-home/"]
+env = { NVFOREVER_HOME = "{repo}/tools/smoke/fixtures/temp-clone-pickups-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
+run_seconds = 22
+expect = [{ re = 'dropped reference 0x\w+ drawn: ', count = 5, label = "five items shown, one drawing each" }]
+order = [[
+  { text = "script runner: ln_nvfpickups.txt ran (new game)" },
+  { re = '(?i)dropped reference 0x\w+ drawn: \S*assaultcarbine\.nif' },
+  { re = '(?i)dropped reference 0x\w+ drawn: \S*minefrag\.nif' },
+  { re = '(?i)dropped reference 0x\w+ drawn: \S*grenadefrag\.nif' },
+  { re = '(?i)dropped reference 0x\w+ drawn: \S*bookduckandcover\.nif' },
+  { re = '(?i)dropped reference 0x\w+ drawn: \S*minefrag\.nif' },
+]]

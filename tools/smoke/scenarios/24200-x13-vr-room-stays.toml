@@ -1,0 +1,18 @@
+[[scenario]]
+name = "x13-vr-room-stays"
+source = "issue #9774 (player reports R-FG43DB8F, R-VC8R39HZ): the X-13 facility's VR room lost its floor, walls and ceiling some 7 s after the player came in, because the holes of NVDLC03HoloRmShader ate its shell. In the original only the glow over the shell breaks up; the holes cut an actor's own surface and nothing else (docs/spec-notes/effect-shaders.md §7, effect_shaders.rs cuts_surface)"
+note = "The player stands where the report did. Frames in target/smoke: x13_vr_room_2s.png shows the glow over the shell, x13_vr_room_13s.png the room whole without it: floor, walls and ceiling drawn, no void"
+areas = ["effect-shaders", "render"]
+paths = ["engine/nvforever/src/effect_shaders.rs", "crates/fnv-world/src/effect_shader.rs"]
+data_files = ["OldWorldBlues.esm"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_SHOTS = "2:x13_vr_room_2s.png,13:x13_vr_room_13s.png" }
+args = ["--cell", "NVDLC03X13", "--pos=-16,-36,1001", "--heading", "180", "--play", "--no-voice", "--no-messages"]
+run_seconds = 15
+expect = [
+  { re = 'effect shader: NVDLC03HoloRmShader on NVDLC03X13HoloRm01RmEffects \(fill and edge, until stopped\)', label = "the room's script plays its shader" },
+  { re = 'effect shader: NVDLC03HoloRmShader holes in the glow over NVDLC03X13HoloRm01RmEffects only', label = "the holes open in the glow only" },
+  { re = 'effect shader: NVDLC03HoloRmShader covers 2 meshes of NVDLC03X13HoloRm01RmEffects', label = "the glow lies over the shell" },
+]
+forbid = [
+  { re = 'effect shader: NVDLC03HoloRmShader holes on \d+ meshes', label = "the shell's own surface is not cut" },
+]

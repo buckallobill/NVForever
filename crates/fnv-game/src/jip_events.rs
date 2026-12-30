@@ -399,11 +399,19 @@ impl Game<'_> {
             match self.main_loop_callable(&func) {
                 Ok(key) => key,
                 Err(reason) => {
+                    let error = format!("cannot register {reason} {}", diagnostic_value(&func));
+                    // One message for each script that asks: an add-on asks at every look at
+                    // a body, 2,035 lines on 18 installs [design, #10441].
+                    if let Some(script) = registrar.as_deref().and_then(Registrar::mod_script) {
+                        if !self.unusable_reported.insert((script, error.clone())) {
+                            return;
+                        }
+                    }
                     let receiver = on.map_or_else(|| "none".into(), |r| format!("0x{:08X}", r.0));
                     let callable = diagnostic_value(&func);
                     self.handler_failed_with_registrar(
                         "JIP main-loop callback".into(),
-                        format!("cannot register {reason} {callable}"),
+                        error,
                         || Some(format!("registration=0 callable={callable} receiver={receiver} delay={} flags={flags}", delay.max(1))),
                         registrar.as_deref(),
                     );

@@ -615,6 +615,33 @@ fn sneak_counts_to_100_at_most() {
     }
 }
 
+/// #10905: a guest's stand-in holds no effects, so the host's actors measure it by what the
+/// guest's own game says: cloaked as the host's cloaked player is, and plain once that ends.
+#[test]
+fn a_cloaked_guest_is_measured_as_the_cloaked_host_is() {
+    let f = fixture();
+    let settings = Settings::default();
+    let sit = Situation { distance: 122.0, exterior: true, line_of_sight: true, in_view: true, light: 100.0, ..Default::default() };
+    let mut g = game(&f);
+    g.run_source("player.SetActorValue Chameleon 75", Default::default()).unwrap();
+    let host = g.detection_pair(FIRST, PLAYER);
+    assert!(host.target_invisible);
+    let guest = SECOND;
+    g.coop_actors.insert(guest, "B".into());
+    let plain = g.detection_pair(FIRST, guest);
+    assert!(!plain.target_invisible);
+    assert!(!g.is_cloaked(guest));
+    g.coop_cloaked.insert(guest);
+    assert!(g.is_cloaked(guest) && g.is_cloaked(PLAYER) && !g.is_cloaked(FIRST), "for V.A.T.S. and the crosshair (#10926)");
+    let cloaked = g.detection_pair(FIRST, guest);
+    assert!(cloaked.target_invisible);
+    assert_eq!(settings.evaluate(&cloaked, &sit).visual, settings.evaluate(&host, &sit).visual);
+    assert!(settings.evaluate(&cloaked, &sit).value < settings.evaluate(&plain, &sit).value);
+    assert!(!g.detection_pair(guest, FIRST).target_invisible, "the others are not");
+    g.coop_cloaked.clear();
+    assert!(!g.detection_pair(FIRST, guest).target_invisible);
+}
+
 /// A measurement of the sneaking player with a clear line to it.
 fn sneaker(band: Band) -> Detection {
     Detection { target_sneaking: true, clear: true, ..seen(band) }

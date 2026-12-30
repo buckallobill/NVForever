@@ -189,6 +189,7 @@ pub mod repeat;
 pub mod reputation;
 pub mod quick_loot;
 pub mod reticle;
+pub mod roll_seed;
 pub mod rumble;
 pub mod safe_zone;
 pub mod save;
