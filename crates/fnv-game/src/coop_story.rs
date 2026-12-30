@@ -15,7 +15,8 @@
 //!   (`Game::coop_story_to_undo`): the guest's own save holds what its own game's story
 //!   reaches, not what it merely saw in the host's quest log [design: only progress made together reaches the own save,
 //!   docs/design/coop-shared-progress.md §2 "other story items are taken back
-//!   when it leaves"].
+//!   when it leaves"]. An add-on checkpoint's gear stays too while that checkpoint holds the
+//!   guest's own items: a load there must not leave it with nothing (`Game::coop_check_in`).
 //! - **What does not.** What the player picks up, buys, loots or is paid, its XP, and
 //!   the rewards shared when the host finishes a quest (`crate::coop_rewards`): XP and
 //!   caps are the character's (a quest the guest does not hold still pays it) [design: normal loot and rewards the guest earns stay]. The console's lines do not count either
@@ -61,6 +62,39 @@ pub struct HandOut {
     pub stage: Option<i32>,
 }
 
+/// A guest can save before checkout. Only story changes that predate these
+/// stacks can be charged to them. Claims are settled later, at save time.
+#[derive(Debug, Clone)]
+pub struct Deposit {
+    pub(crate) container: FormId,
+    range: std::ops::Range<usize>,
+    items: Vec<(FormId, Extra, i32)>,
+    hand_outs: Vec<HandOut>,
+}
+
+impl Deposit {
+    fn take(held: &mut [(FormId, i32, Extra)], item: FormId, extra: Extra, limit: i32) -> i32 {
+        // Use the same condition, magazine, mod and owner preferences as a
+        // carried stack. Equal groups may have merged when unequipped.
+        let mut inventory = fnv_sim::inventory::Inventory::default();
+        for &(base, count, data) in held.iter() {
+            if base == item && count > 0 {
+                inventory.add_extra(base, count, data);
+            }
+        }
+        let mut took = 0;
+        for (data, mut count) in inventory.take_like(item, limit, extra) {
+            for stack in held.iter_mut().filter(|s| s.0 == item && s.2 == data) {
+                let used = count.min(stack.1);
+                stack.1 -= used;
+                took += used;
+                count -= used;
+            }
+        }
+        took
+    }
+}
+
 /// The host's story's net changes to the guest's player (see the module notes).
 #[derive(Debug, Clone, Default)]
 pub struct CoopStory {
@@ -68,6 +102,8 @@ pub struct CoopStory {
     pub hand_outs: Vec<HandOut>,
     /// Items by base form and extra data (not equipped), net count added (taken: < 0).
     pub items: Vec<(FormId, Extra, i32)>,
+    /// Live checkpoint deposits in order, omitted from saves.
+    pub deposits: Vec<Deposit>,
     /// Perks changed, with the rank the player had before the first change.
     pub perks: BTreeMap<FormId, u8>,
     /// Spells added (true) or removed (false), net.
@@ -75,6 +111,11 @@ pub struct CoopStory {
     /// Items the story put on the player (equipped, maybe locked on) that the guest
     /// carried before: only taken off and unlocked in the guest's save ([`CoopStory::story_gear`]).
     pub unequip: BTreeSet<FormId>,
+    /// Hand-outs the host's story locked on this guest ([`Game::coop_wear_hand_outs`]):
+    /// taken off and unlocked in the guest's save, also one it keeps. Its own world locks
+    /// it on again if its story does. An add-on checkpoint's gear is not listed: the
+    /// checkpoint's rules decide on it.
+    pub locked: BTreeSet<FormId>,
     /// Test aid: the console's lines count as the story's.
     pub console_counts: bool,
     /// The items the guest was told its own save leaves out ([`CoopStory::untold`]).
@@ -123,7 +164,7 @@ fn add_group(list: &mut Vec<(FormId, Extra, i32)>, item: FormId, extra: Extra, n
 
 impl CoopStory {
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty() && self.perks.is_empty() && self.spells.is_empty() && self.unequip.is_empty() && self.hand_outs.is_empty()
+        self.items.is_empty() && self.perks.is_empty() && self.spells.is_empty() && self.unequip.is_empty() && self.locked.is_empty() && self.hand_outs.is_empty()
     }
 
     /// The items of `taken` ([`Undone::items`]) the guest was not told of yet; they count
@@ -132,9 +173,26 @@ impl CoopStory {
         taken.iter().copied().filter(|&(item, _)| self.told.insert(item)).collect()
     }
 
+    pub(crate) fn record_deposit(&mut self, container: FormId, start: usize, held: &[(FormId, i32, Extra)]) {
+        let forms: BTreeSet<_> = held[start..].iter().map(|g| g.0).collect();
+        let items: Vec<_> = self.items.iter().copied().filter(|g| forms.contains(&g.0)).collect();
+        let hand_outs: Vec<_> = self.hand_outs.iter().copied().filter(|h| h.kind == HandOutKind::Item && forms.contains(&h.item)).collect();
+        if !items.is_empty() || !hand_outs.is_empty() {
+            self.deposits.push(Deposit { container, range: start..held.len(), items, hand_outs });
+        }
+    }
+
     /// Record a hand-out this guest took.
     pub fn record_hand_out(&mut self, h: HandOut) {
         self.hand_outs.push(h);
+    }
+
+    /// `count` of a handed-out item was taken back already: its record goes, or the guest's
+    /// save would give up as many of its own of that item.
+    pub fn forget_hand_out(&mut self, item: FormId, count: i32) {
+        if let Some(i) = self.hand_outs.iter().rposition(|h| h.kind == HandOutKind::Item && h.item == item && h.count == count) {
+            self.hand_outs.remove(i);
+        }
     }
 
     /// This record with the hand-outs `earned` returns true for left out (they stay in
@@ -151,6 +209,11 @@ impl CoopStory {
             match h.kind {
                 HandOutKind::Item => add_group(&mut s.items, h.item, Extra::default(), h.count),
                 HandOutKind::Note | HandOutKind::Card => s.hand_outs.push(*h),
+            }
+        }
+        for d in &mut s.deposits {
+            for h in d.hand_outs.drain(..).filter(|h| !earned(h)) {
+                add_group(&mut d.items, h.item, Extra::default(), h.count);
             }
         }
         s
@@ -206,6 +269,9 @@ impl CoopStory {
     pub fn without(&self, keep: impl Fn(FormId) -> bool) -> CoopStory {
         let mut s = self.clone();
         s.items.retain(|&(item, _, n)| n <= 0 || !keep(item));
+        for d in &mut s.deposits {
+            d.items.retain(|&(item, _, n)| n <= 0 || !keep(item));
+        }
         s.unequip.retain(|item| !keep(*item));
         s.perks.retain(|&perk, _| !keep(perk));
         s.spells.retain(|&spell, &mut added| !added || !keep(spell));
@@ -223,7 +289,7 @@ impl CoopStory {
             // Another given item's worn units stay worn unless they are taken below: they
             // may be the guest's own (#9521).
             let given = self.items.iter().filter(|g| g.2 > 0).map(|g| g.0);
-            let off: BTreeSet<FormId> = given.filter(|i| r.equip_locks.contains_key(i)).chain(self.unequip.iter().copied()).collect();
+            let off: BTreeSet<FormId> = given.filter(|i| r.equip_locks.contains_key(i)).chain(self.unequip.iter().copied()).chain(self.locked.iter().copied()).collect();
             for item in &off {
                 r.equip_locks.remove(item);
                 if let Some(inv) = r.inventory.as_mut() {
@@ -236,12 +302,28 @@ impl CoopStory {
             if !self.unequip.is_empty() {
                 done.push(format!("{} story items taken off", self.unequip.len()));
             }
+            if !self.locked.is_empty() {
+                done.push(format!("{} locked hand-outs taken off", self.locked.len()));
+            }
         }
         if let Some(inv) = s.sim.refs.get_mut(&p).and_then(|r| r.inventory.as_mut()) {
             for &(item, extra, n) in &self.items {
                 if n > 0 {
-                    // Given: take it back, those units first, then any of the item.
-                    let took: i32 = inv.take_like(item, n, extra).iter().map(|g| g.1).sum();
+                    // Each deposit sees the cumulative debt at its check-in.
+                    // Charge it once, even across several lockers of the same form.
+                    let mut took = 0;
+                    for d in &self.deposits {
+                        let Some(&(_, _, due)) = d.items.iter().find(|g| g.0 == item && g.1 == extra) else { continue };
+                        if due.min(n) <= took {
+                            continue;
+                        }
+                        if let Some(held) = s.coop_checked.get_mut(&d.container).and_then(|h| h.get_mut(d.range.clone())) {
+                            took += Deposit::take(held, item, extra, due.min(n) - took);
+                        }
+                    }
+                    if took < n {
+                        took += inv.take_like(item, n - took, extra).iter().map(|g| g.1).sum::<i32>();
+                    }
                     if took > 0 {
                         undone.took(item, took);
                         done.push(format!("{took} x {item} given by the story taken back"));
@@ -250,6 +332,12 @@ impl CoopStory {
                     inv.add_extra(item, -n, extra);
                     done.push(format!("{} x {item} the story took given back", -n));
                 }
+            }
+        }
+        // Keep the empty hold. Remove spent groups only after using all ranges.
+        for d in &self.deposits {
+            if let Some(held) = s.coop_checked.get_mut(&d.container) {
+                held.retain(|g| g.1 > 0);
             }
         }
         for h in &self.hand_outs {

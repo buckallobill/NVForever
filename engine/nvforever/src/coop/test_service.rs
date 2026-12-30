@@ -287,6 +287,13 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
                                     stock_rows = 0;
                                 }
                             }
+                            if let Some(effects) = nvf_coop::repl::unpack_effects(&item) {
+                                for effect in effects {
+                                    if let nvf_coop::repl::Effect::Checkpoint { container, code, back, .. } = effect {
+                                        info!("co-op test guest: {name} checkpoint {container:#010X} type {code} back {back}");
+                                    }
+                                }
+                            }
                             if let Some(nvf_coop::progress::Item::Progress(nvf_coop::progress::Progress::For { what, .. })) =
                                 nvf_coop::progress::from_host(0, &item)
                             {

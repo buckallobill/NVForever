@@ -174,6 +174,7 @@ use std::sync::Arc;
 mod acts;
 mod player_clock;
 mod browse;
+mod checkpoint;
 mod connect;
 mod edition;
 mod error_dialog;
@@ -540,6 +541,10 @@ pub(crate) struct Coop {
     /// A guest's: welcomed by this host and not yet taken beside it (`rejoin`); the
     /// syncing screen holds its ask meanwhile (`syncing`).
     join_trip: bool,
+    /// A guest's: this link's trip beside the host is over (`rejoin`): it stands in its place
+    /// in the session. Until then its states say so ([`net::more_flag::JOINING`]): its place
+    /// is its own save's, not where it plays.
+    placed: bool,
     /// This player is down: since when (seconds of `Time`), and whether it was told it
     /// can respawn.
     downed_at: Option<f32>,
@@ -736,6 +741,7 @@ impl Coop {
             clock_heard: None,
             host_place: None,
             join_trip: false,
+            placed: false,
             downed_at: None,
             told_respawn: false,
             alone_down: false,
@@ -923,6 +929,11 @@ impl Plugin for CoopPlugin {
                         // Always: the settings page's friendly fire and join approval rows
                         // are what the next lobby opens with (`Coop::start_hosting`).
                         games::sync_lobby_settings,
+                        // A guest's weapon holds and casino door checks (`checkpoint`): they
+                        // settle on their own when the link goes, so they run always too.
+                        checkpoint::agreement.pipe(checkpoint::guest_checkout),
+                        checkpoint::guest_door,
+                        checkpoint::strips_in_step.run_if(coop_runs),
                     )
                         .chain(),
                     (scene::share_scene, downed, revive::bodies, replication::hud).chain().run_if(coop_runs),
@@ -936,6 +947,13 @@ impl Plugin for CoopPlugin {
                     .after(take_events)
                     .before(nvf_play::PlaySet::Scripts)
                     .before(codemod_sync::pump),
+            )
+            .add_systems(
+                Update,
+                checkpoint::strip_opened
+                    .in_set(nvf_play::PlaySet::Ui)
+                    .after(nvf_play::menu::ContainerOpenSet::Requests)
+                    .before(nvf_play::menu::ContainerOpenSet::Build),
             )
             .add_systems(Update, hold_joining_world.before(nvf_play::PlaySet::Scripts).run_if(coop_runs))
             .add_systems(Update, test_service::test_pickup.run_if(test_service::pickup_wanted))
@@ -991,7 +1009,9 @@ impl Plugin for CoopPlugin {
             // `progress` always: it empties `nvf_play::coop_progress`'s outbox and keeps its
             // role current, in single player too. `codemod_sync::pump` always: it dispatches
             // the code mods' local events in single player too.
-            .add_systems(Update, (progress::progress, story::share_story.run_if(coop_runs), opening_kit::give.run_if(coop_runs), codemod_sync::pump, codemod_revive::pump).chain().after(take_events));
+            // After `replicate`: a frame that brings Dead Money's strip and the hand-outs behind
+            // it (a guest coming out of a loading screen) has to hold the gear first (`checkpoint`).
+            .add_systems(Update, (progress::progress, story::share_story.run_if(coop_runs), opening_kit::give.run_if(coop_runs), codemod_sync::pump, codemod_revive::pump).chain().after(replication::replicate));
         add_story_offer(app);
         error_dialog::add(app);
     }
@@ -1348,6 +1368,7 @@ impl Coop {
                     // The host's place as its new run sends it, not the old run's.
                     self.host = None;
                     self.host_place = None;
+                    self.story.host_run = Default::default();
                     self.forget_host_npcs();
                     self.repl.forget_host_actors();
                     Some(trf("Reconnected to {host}: back in their game", &[("host", &host)]))
@@ -1667,6 +1688,7 @@ impl Coop {
         self.progress.views.again();
         self.codemod.rel_resets.push(id);
         if is_host {
+            self.repl.checkpoint_stream_restarted(id);
             // A guest's game started again in its slot: its place waits (places.rs).
             self.told_again.push(id);
             self.progress.places.started_again(id);
@@ -1721,6 +1743,7 @@ impl Coop {
         self.restarts.clear();
         self.told_again.clear();
         for (id, p) in std::mem::take(&mut self.peers) {
+            self.repl.forget_checkpoint_guest(id);
             self.strays.extend(p.references(id));
         }
     }
@@ -2845,6 +2868,10 @@ fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>
     if local_in_menu(&doing, state.as_deref().map(|s| *s.get())) {
         s.more |= net::more_flag::IN_MENU;
     }
+    // A guest not yet beside the host (`rejoin`): this place is not where it plays.
+    if coop.is_guest() && !coop.placed {
+        s.more |= net::more_flag::JOINING;
+    }
     if blocking {
         s.more |= net::more_flag::BLOCKING;
     }
@@ -3372,6 +3399,7 @@ fn take_events(
                 forget_quest_blast(id, t, &mut coop.actions_in);
             }
             coop.repl.forget_guest_actors(id);
+            coop.repl.forget_checkpoint_guest(id);
             if seat_replaced(&mut coop.vacant_seats, &e) {
                 coop.new_runs.push(id);
             }
@@ -3384,6 +3412,7 @@ fn take_events(
                     commands.insert_resource(nvf_play::save::KeepSolo);
                     if let Some(rt) = rt.as_deref_mut() {
                         rt.game.coop_guest = true;
+                        rt.game.coop_skip_weapon_checks = coop.link.as_ref().and_then(Link::guest_weapon_checks) != Some(true);
                         rt.game.coop_scene_partition = coop.link.as_ref().is_some_and(|link| {
                             link.supports_peer(0, nvf_coop::net::SCENE_CLONES_FEATURE)
                         });
@@ -3432,6 +3461,8 @@ fn take_events(
             // The host crashed and hosts again: its new run is in no match either.
             Event::HostNewRun => {
                 info!("co-op: the host's game started again");
+                // A crash has no HostRestarting notice. Wait for this run's quests before returning gear.
+                coop.story.host_run = Default::default();
                 coop.restart_peer(0, &mut fighters, now);
                 coop.new_runs.push(0);
             }
@@ -6799,6 +6830,7 @@ fn downed_body(
         if respawn_taken(just_downed, pressed) {
             g.resurrect(FormId::PLAYER_REF, false);
             if let Some((name, q)) = target {
+                checkpoint::respawning(&mut coop.repl.held_typed, here, q.place);
                 let (world, interior) = match q.place {
                     Place::Interior(c) => (None, Some(c)),
                     Place::Exterior(w) => (Some(w), None),
@@ -7644,6 +7676,7 @@ mod tests {
         g.host_place = Some((Place::Exterior(0x3C), 5.0));
         g.scene.waiting = Some(((7, vec![1]), 0.0));
         g.repl.summon = Some((7, 0, [0.0; 3], 0.0));
+        g.story.host_run.hear_quest(7);
         let told = g.host_event(&Event::HostRestarting).expect("a note");
         assert!(g.scene.waiting.is_none() && g.repl.summon.is_none());
         assert!(told.contains("Courier") && told.contains("loading a save"), "{told}");
@@ -7653,6 +7686,7 @@ mod tests {
         assert!(back.contains("Reconnected to Courier"), "{back}");
         assert!(!g.host_lost && !g.host_restarting && g.trip_again);
         assert!(g.host_place.is_none() && g.host.is_none(), "the new run's place, not the old one's");
+        assert!(!g.story.host_run.heard(FormId(7)), "the new run's story too");
         assert_eq!(g.host_event(&Event::HostLost).as_deref(), Some("Lost the host: reconnecting"));
         assert_eq!(g.host_event(&Event::HostBack).as_deref(), Some("Reconnected to the host"));
     }
