@@ -669,6 +669,13 @@ pub enum Phase2bAction {
     Scope(ScopeEvent),
 }
 
+/// Local light decision and optional (binding label, prefix with "Hold") for this tick.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LightToggle {
+    pub fired: bool,
+    pub hint: Option<(String, bool)>,
+}
+
 /// Engine bridge for Phase 2B (`physics-movement`, `input-camera`, `animations`,
 /// `spatial-query`, `events-v02`).
 pub trait Phase2bHost: Send + Sync {
@@ -734,9 +741,23 @@ pub trait Phase2bHost: Send + Sync {
         0.0
     }
 
+    /// Peek before committing so a trapping tick cannot eat the player's input.
+    fn light_toggle(&self) -> LightToggle {
+        LightToggle::default()
+    }
+
+    /// Called only for a successful tick that saw `fired`, before the next mod runs.
+    fn commit_light_toggle(&self, _owner: &OwnerScope) {}
+
     /// This frame's controller state for `pad-input` (API 0.3, #8003).
     fn pad_snapshot(&self) -> PadSnapshot {
         PadSnapshot::default()
+    }
+
+    /// Whether the engine's own crosshair shows, as last drawn; a mod's `crosshair` hold
+    /// does not count.
+    fn crosshair_visible(&self) -> bool {
+        false
     }
 
     fn actors_in_radius(

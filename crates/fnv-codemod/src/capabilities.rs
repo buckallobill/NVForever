@@ -147,10 +147,26 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v02(
         "input.bind",
         "Add controls and camera changes",
-        &["input-camera", "pad-input", "input-camera-ext", "render-ext", "second-action-v04", "game-controls"],
+        &[
+            "input-camera",
+            "pad-input",
+            "input-camera-ext",
+            "render-ext",
+            "second-action-v04",
+            "game-controls",
+            "light-input",
+        ],
     ),
-    v02("anim.play", "Play animations", &["animations", "render-ext", "viewmodel"]),
-    v02("ui.overlay", "Draw 2D HUD overlays", &["hud-overlay", "render-ext", "screen-v04"]),
+    v02(
+        "anim.play",
+        "Play animations",
+        &["animations", "render-ext", "viewmodel"],
+    ),
+    v02(
+        "ui.overlay",
+        "Draw 2D HUD overlays",
+        &["hud-overlay", "render-ext", "screen-v04", "crosshair"],
+    ),
     v02(
         "combat.write",
         "Modify combat damage and spawn projectiles",
@@ -443,6 +459,8 @@ const V04_GATED: &[&str] = &[
     "split-premades-v04",
     "actor-control-v04",
     "screen-v04",
+    "light-input",
+    "crosshair",
     "events-v04",
 ];
 
@@ -648,6 +666,8 @@ pub(crate) fn import_any_permissions(
         "second-action-v04" => &["input.bind"],
         "actor-control-v04" => &["game.write"],
         "screen-v04" => &["ui.overlay"],
+        "light-input" => &["input.bind"],
+        "crosshair" => &["ui.overlay"],
         "world-read-v04" => &["game.read"],
         "coop-revive-v04" => match function {
             Some("set-revive-item") => &["game.write"],
@@ -678,6 +698,19 @@ mod tests {
         assert_eq!(import_permission("visual-share", Some("publish")), Some("visual.bones"));
         assert_eq!(import_permission("visual-share", Some("latest")), Some("visual.bones"));
         assert!(V03_GATED.contains(&"visual-share"));
+    }
+
+    #[test]
+    fn light_input_and_related_reads_require_v04() {
+        for (interface, permission) in [("light-input", "input.bind"), ("crosshair", "ui.overlay")]
+        {
+            assert!(import_rule(ApiVersion::V031, (0, 4, 0), interface).is_err());
+            assert_eq!(
+                import_rule(ApiVersion::V04, (0, 4, 0), interface).unwrap(),
+                ImportRule::Gated
+            );
+            assert_eq!(import_permission(interface, None), Some(permission));
+        }
     }
 
     #[test]

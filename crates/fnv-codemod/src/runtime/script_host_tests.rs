@@ -1064,6 +1064,31 @@ end
 
 
 #[test]
+fn luau_controls_hud_alongside_v031_controls() {
+    for api in ["0.3.1", "0.4", "0.4.1"] {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = HELLO.replace("api = \"0.1\"", &format!("api = \"{api}\""));
+        let has_v04 = api != "0.3.1";
+        let script = format!(
+            r#"
+function on_init()
+    assert(type(input.control_state) == "function")
+    assert(type(input.set_control_blocked) == "function")
+    assert((type(input.take_light_toggle) == "function") == {has_v04})
+    assert((type(hud_overlay.crosshair) == "function") == {has_v04})
+    assert((type(hud_overlay.color) == "function") == {has_v04})
+end
+"#
+        );
+        let pkg = package(dir.path(), &manifest, &script);
+        let world = WorldFixture::new();
+        host()
+            .load_package_in_game(&pkg, dir.path(), None, &mut world.game())
+            .unwrap();
+    }
+}
+
+#[test]
 fn luau_v04_inherits_v031_bindings() {
     // #8471: `api = "0.4"` is newer than 0.3.1, so the 0.3.1 bindings (installed on
     // "0.3.1 or newer") must be present. `audio.play_voice_with_lip` is added only by

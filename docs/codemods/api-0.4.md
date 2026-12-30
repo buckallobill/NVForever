@@ -76,6 +76,8 @@ checks.
 | `content.define` *(0.2+)* | `split-premades-v04` | Premade characters for split screen's player 2 |
 | `game.write` *(0.1+)* | `actor-control-v04` | Knock an actor down and hold it down, the player included |
 | `ui.overlay` *(0.2+)* | `screen-v04` | The screen's size in logical pixels |
+| `input.bind` *(0.2+)* | `light-input` | Claim the personal light toggle during a gameplay tick |
+| `ui.overlay` *(0.2+)* | `crosshair` | Read crosshair visibility and the HUD colour |
 | `events` *(0.1+)* | `events-v04` | Subscribe to `0.4` events (`on-event-v04`) |
 
 ### Character motion tier capabilities (`api = "0.4"`, Wasm-only)
@@ -157,6 +159,8 @@ permissions = ["events", "audio.radio"]
 | `split-premades-v04` | `nvf.split_premades_v04` | `v04::split_premades_v04` |
 | `actor-control-v04` | `nvf.actor_control_v04` | `v04::actor_control_v04` |
 | `screen-v04` | `nvf.screen_v04` | `v04::screen_v04` |
+| `light-input` | `input.take_light_toggle` | `v04::light_input` |
+| `crosshair` | `hud_overlay.crosshair`, `hud_overlay.color` | `v04::crosshair` |
 | `events-v04` | `nvf.events_v04` | `v04::events_v04` |
 
 API `0.4` adds the `on_event_v04(event)` Luau callback (`CodeModV04::on_event_v04`
@@ -461,3 +465,33 @@ with no mod at all. A mod can do two things around it.
   of the screen but their widths and radii in logical pixels; with the size you can
   convert between the two, for example to place a dot at a given distance inside a circle.
 - Luau: `local s = nvf.screen_v04.size()` then `s.width`, `s.height`.
+
+### The local HUD and controls
+
+With `ui.overlay`, use `local c, err = hud_overlay.color()` when drawing.
+The current HUD colour has `r`, `g`, `b` channels from 0 to 1.
+`local mark = hud_overlay.crosshair()` gives the native crosshair's last
+drawn `visible` state before code mods hide it. Neither read changes the HUD.
+
+With `input.bind`, call `hud_overlay.hide_crosshair()` each frame you draw a
+replacement. The activation prompt stays. Call `input.hold_fire()` before the
+trigger can be pulled and renew it every tick. It blocks ordinary shots and
+throws in the next combat update. A held trigger can fire when the hold expires.
+Melee and VATS shots continue. These helpers wrap
+`input.consume_control("crosshair")` and `input.consume_control("gunfire")`.
+Each owner releases its own hold on unload. To block a bound control across
+frames, use `input.set_control_blocked(name, true)` (0.3.1+, `input.bind`).
+`input.control_state(name)` reports it as unpressed until all owners release it.
+A gunfire hold leaves the bound control available to other actions.
+
+With `input.bind` in a 0.4 gameplay tick, use
+`local fired, label, hold = input.take_light_toggle()`. When `fired` is true,
+switch your own light. A label may be absent. Prefix it with “Hold” when
+`hold` is true. A permission error returns nil and an error instead.
+When the key controls a scope's night vision, `fired` is false and the
+scope handles the switch.
+Only the first successful tick taking a fired toggle claims it. Otherwise the
+engine handles the switch. A Menu Mode tap still opens the inventory.
+An uncaught event error logs a warning and discards that callback's light
+claim, new control holds and view request. Explicit releases of existing
+control blocks and consumed bindings still take effect. Later events still run.

@@ -21,6 +21,7 @@ use nvforever_codemod::v02::{
     RadialEntry, RadialMenuSpec, Rgb, Rgba, SoundSource, SpawnRefSpec, SwingMode, TextAlign,
     VfxAnchor, WeaponDef, WeatherLayerPatch, WorldObjectDef, WorldObjectKind,
 };
+use nvforever_codemod::v03::pad_input;
 
 /// Opaque handle userdata. Scripts can only pass it back to host APIs.
 #[derive(Clone, Copy)]
@@ -1186,6 +1187,13 @@ fn install_physics(lua: &Lua) -> Result<()> {
     Ok(())
 }
 
+fn consume_control(lua: &Lua, name: &str) -> Result<MultiValue> {
+    match input_camera::consume_control(name) {
+        Ok(()) => multi_ok_unit(),
+        Err(error) => multi_err(lua, error),
+    }
+}
+
 fn install_input(lua: &Lua) -> Result<()> {
     let lib = lua.create_table()?;
     lib.set(
@@ -1218,14 +1226,36 @@ fn install_input(lua: &Lua) -> Result<()> {
             Ok(input_camera::axis(kind))
         })?,
     )?;
+    if crate::api_version_tuple() >= (0, 3, 0) {
+        lib.set(
+            "pad_active",
+            lua.create_function(|_, ()| Ok(pad_input::pad_active()))?,
+        )?;
+        lib.set(
+            "pad_axis",
+            lua.create_function(|_, name: LuaString| {
+                use pad_input::PadAxisKind::*;
+                let axis = match text(&name)?.as_str() {
+                    "left-x" => LeftX,
+                    "left-y" => LeftY,
+                    "right-x" => RightX,
+                    "right-y" => RightY,
+                    "left-trigger" => LeftTrigger,
+                    "right-trigger" => RightTrigger,
+                    _ => return Err(Error::runtime("unknown pad axis")),
+                };
+                Ok(pad_input::pad_axis(axis))
+            })?,
+        )?;
+    }
     lib.set(
         "consume_control",
-        lua.create_function(|lua, name: LuaString| {
-            match input_camera::consume_control(&text(&name)?) {
-                Ok(()) => multi_ok_unit(),
-                Err(error) => multi_err(lua, error),
-            }
-        })?,
+        lua.create_function(|lua, name: LuaString| consume_control(lua, &text(&name)?))?,
+    )?;
+    // `consume_control("gunfire")` under a name of its own: call it each frame.
+    lib.set(
+        "hold_fire",
+        lua.create_function(|lua, ()| consume_control(lua, "gunfire"))?,
     )?;
     lua.globals().set("input", lib)?;
     Ok(())
@@ -1959,6 +1989,40 @@ fn install_hud_overlay(lua: &Lua) -> Result<()> {
                 Err(e) => multi_err(lua, e),
             }
         })?,
+    )?;
+    if crate::api_version_tuple() >= (0, 4, 0) {
+        lib.set(
+            "crosshair",
+            lua.create_function(
+                |lua, ()| match nvforever_codemod::v04::crosshair::visible() {
+                    Ok(visible) => {
+                        let t = lua.create_table()?;
+                        t.set("visible", visible)?;
+                        Ok(MultiValue::from_iter([Value::Table(t)]))
+                    }
+                    Err(e) => multi_err(lua, e),
+                },
+            )?,
+        )?;
+        lib.set(
+            "color",
+            lua.create_function(
+                |lua, ()| match nvforever_codemod::v04::crosshair::hud_color() {
+                    Ok(c) => {
+                        let t = lua.create_table()?;
+                        t.set("r", c.r)?;
+                        t.set("g", c.g)?;
+                        t.set("b", c.b)?;
+                        Ok(MultiValue::from_iter([Value::Table(t)]))
+                    }
+                    Err(e) => multi_err(lua, e),
+                },
+            )?,
+        )?;
+    }
+    lib.set(
+        "hide_crosshair",
+        lua.create_function(|lua, ()| consume_control(lua, "crosshair"))?,
     )?;
     lua.globals().set("hud_overlay", lib.clone())?;
     ensure_nvf_table(lua)?.set("hud_overlay", lib)?;

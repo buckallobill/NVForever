@@ -236,6 +236,16 @@ impl Game<'_> {
         if let Err(error) = validate_extender_numbers(&self.data.table, &name, args) {
             return Some(Err(error));
         }
+        // File the ordinary engine request. IsPC1stPerson still reports the last drawn view.
+        if name == "togglefirstperson" {
+            let first = match args {
+                [] => true,
+                [XVal::Num(n)] if *n == 0.0 || *n == 1.0 => *n != 0.0,
+                _ => return Some(Err("ToggleFirstPerson takes 0 or 1".to_string())),
+            };
+            self.gaps.view_request = Some(first);
+            return Some(Ok(XVal::from_value(Value::ZERO)));
+        }
         // [design] Admit only the Pip-Boy toggle from this family. Its existing
         // handler updates the menu and queues the engine request together.
         if name == "togglepipboy" && !matches!(args, [] | [XVal::Num(_)]) {

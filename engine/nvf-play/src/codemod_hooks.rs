@@ -177,6 +177,56 @@ pub fn with_live_phase2b_queries_scope<R>(
     }
 }
 
+/// The native light decision and optional (binding label, prefix with "Hold").
+pub struct LightToggleView {
+    pub fired: bool,
+    pub hint: Option<(String, bool)>,
+}
+
+#[derive(Default)]
+struct InputState {
+    crosshair: std::sync::atomic::AtomicBool,
+    light: std::sync::Mutex<crate::flashlight::LightFrame>,
+}
+
+/// Shared with the Phase 2B host. The light is staged before scripts and drained
+/// afterwards. The reticle publishes visibility before applying a one-frame hold.
+#[derive(Resource, Default, Clone)]
+pub struct CodemodInputHooks(Arc<InputState>);
+
+impl CodemodInputHooks {
+    pub(crate) fn set_crosshair_visible(&self, visible: bool) {
+        self.0.crosshair.store(visible, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn crosshair_visible(&self) -> bool {
+        self.0.crosshair.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn light(&self) -> std::sync::MutexGuard<'_, crate::flashlight::LightFrame> {
+        self.0.light.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn replace_light_frame(
+        &self,
+        frame: crate::flashlight::LightFrame,
+    ) -> crate::flashlight::LightFrame {
+        std::mem::replace(&mut *self.light(), frame)
+    }
+
+    pub fn clear_light_frame(&self) {
+        *self.light() = Default::default();
+    }
+
+    pub fn light_toggle(&self) -> LightToggleView {
+        self.light().snapshot()
+    }
+
+    pub fn claim_light_toggle(&self) {
+        self.light().claim();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Modal & DevTools Hooks (Phase 3F / 3G) — lock-free AtomicBool state
 // ---------------------------------------------------------------------------
@@ -582,6 +632,7 @@ pub struct CodemodCombatHooks(pub Arc<dyn CombatVatsAudioHooks>);
 /// Runtime Code Mod session stored on `script::Runtime` without naming `fnv-codemod`.
 pub trait CodemodSession: Send + Sync {
     fn is_host_active(&self) -> bool;
+    fn accepts_light_input(&self) -> bool;
     fn begin_frame(&mut self, game: &fnv_game::Game<'_>, world: &fnv_sim::World<'_>, frame: Option<u32>);
     fn game_loaded(&mut self, game: &mut fnv_game::Game<'_>);
     fn tick(&mut self, game: &mut fnv_game::Game<'_>);
