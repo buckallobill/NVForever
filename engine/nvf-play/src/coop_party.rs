@@ -700,7 +700,7 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
         g.party.traits.remove(&id);
     }
     // A guest that left takes its talk with it; turning party mode off clears all open host boxes.
-    g.party.talks.retain(|id, _| tables.names.contains_key(id));
+    g.party.retain_talks(|id| tables.names.contains_key(id));
     if !party {
         g.party.menu.boxes.clear();
     } else {
@@ -844,7 +844,7 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
             Msg::Listeners { seq, refresh: true, .. } => {
                 let items: std::collections::BTreeMap<FormId, i32> = held.items[&from].1.iter().copied().collect();
                 let r = g.party_refresh(from, at, &items);
-                info!("party mode: {} asks for its choices again (its listeners changed): {}", tables.name(from), outcome(&r));
+                info!("party mode: {} asks for its choices again: {}", tables.name(from), outcome(&r));
                 tables.send(u32::from(from), game::PARTY, reply(seq, r));
             }
             // The items that came with it are used up: the same message again finds none.
@@ -954,6 +954,8 @@ fn guest_talks(
         info!("party mode: {} for this game", if on { "on" } else { "off" });
         g.party.remote = on;
     }
+    // Only a host with Listen to Conversation answers a refresh ([`Msg::Listeners`]).
+    g.party.asks_first = tables.listen;
     if !on {
         g.party_menu_clear();
         held.menu_pending = None;
@@ -2032,6 +2034,7 @@ mod tests {
         set_listening(&mut guest, true, &[]);
         let asked = open_talk(&mut guest, &mut host);
         assert!(!asked.iter().any(|m| matches!(m, Msg::Listeners { .. })), "nobody listens: {asked:?}");
+        assert!(play(&mut guest, |g| g.party.asks_first), "and this host is asked before a trade");
         assert!(listened_to(&mut guest), "the choices are on screen");
         guest.update();
         let asked = deliver_messages(&mut guest, 1, &mut host);
@@ -2077,6 +2080,7 @@ mod tests {
         listened_to(&mut guest);
         guest.update();
         assert!(guest.world().resource::<Tables>().actions_out.is_empty(), "no refresh goes out");
+        assert!(!play(&mut guest, |g| g.party.asks_first), "a trade is said at once");
         play(&mut guest, |g| g.choose(0)).unwrap();
         guest.update();
         let asked = deliver_messages(&mut guest, 1, &mut host);
