@@ -2298,6 +2298,18 @@ impl ScopeState {
         }
     }
 
+    pub(super) fn try_record_phase2d_command(
+        &mut self,
+        owner: &OwnerScope,
+        command: Phase2dCommand,
+    ) -> Result<(), &'static str> {
+        if self.record_phase2d_command(owner, command) {
+            Ok(())
+        } else {
+            Err("per-call command queue is full")
+        }
+    }
+
     pub(super) fn record_phase3a_command(
         &mut self,
         owner: &OwnerScope,

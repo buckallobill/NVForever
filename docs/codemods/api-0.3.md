@@ -56,6 +56,8 @@ steering or braking.
 Only the host can replace the list of up to 64 references ignored by this
 vehicle's chassis and wheel rays. Both settings last for the current handle.
 Reads return committed values, so read back changes in a later callback.
+If the callback's command queue is full, the model, prompt, power and
+pass-through setters return an error and leave earlier requests in place.
 
 ```luau
 assert(vehicles.set_power_limit(cart, 0.4))
@@ -67,7 +69,7 @@ assert(vehicles.set_pass_through(cart, {}))
 ```
 
 `vehicles.get_vehicle_state(cart, true)` adds `surface` to the vehicle and each
-wheel in definition order. Omit the flag or pass `false` to skip the surface
+wheel in definition order. Only the boolean `true` requests the surface
 query. If that query fails, the call returns `nil` and the error.
 The values are `road`, `dirt`, `rock` and `sand`. Only grounded wheels
 vote. The first wheel breaks ties. Unknown materials and no contact give

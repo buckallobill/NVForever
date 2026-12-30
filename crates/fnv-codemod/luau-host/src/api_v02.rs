@@ -3559,7 +3559,7 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
     }
     lib.set(
         "get_vehicle_state",
-        lua.create_function(|lua, (hval, surfaces): (Value, Option<bool>)| {
+        lua.create_function(|lua, (hval, surfaces): (Value, Value)| {
             let h = handle(&hval)?;
             match vehicles::get_vehicle_state(h) {
                 Ok(st) => {
@@ -3572,7 +3572,7 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                     out.set("rpm", st.rpm)?;
                     out.set("altitude", st.altitude)?;
                     out.set("submerged", st.submerged)?;
-                    let wheel_surfaces = if surfaces.unwrap_or(false) {
+                    let wheel_surfaces = if matches!(surfaces, Value::Boolean(true)) {
                         let (surface, wheels) = match vehicles::get_vehicle_surfaces(h) {
                             Ok(pair) => pair,
                             Err(e) => return multi_err(lua, e),

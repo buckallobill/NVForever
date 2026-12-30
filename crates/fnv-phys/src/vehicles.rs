@@ -148,19 +148,10 @@ impl VehicleControls {
     }
 }
 
-fn wheel_surface(material: Option<u32>) -> &'static str {
-    match material.filter(|&code| code < 128).map(|code| code % 32) {
-        Some(2 | 4) => "dirt",
-        Some(10 | 19) => "rock",
-        Some(18) => "sand",
-        _ => "road",
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct WheelTelemetry {
     pub grounded: bool,
-    pub surface: &'static str,
+    pub material: Option<u32>,
     pub slip: f32,
     pub travel: f32,
     pub contact_pos: [f32; 3],
@@ -178,25 +169,6 @@ pub struct VehicleTelemetry {
     pub altitude: f32,
     pub submerged: f32,
     pub wheels: Vec<WheelTelemetry>,
-}
-
-impl VehicleTelemetry {
-    pub fn dominant_surface(&self) -> &'static str {
-        let mut best = "road";
-        let mut count = 0;
-        for wheel in self.wheels.iter().filter(|w| w.grounded) {
-            let votes = self
-                .wheels
-                .iter()
-                .filter(|w| w.grounded && w.surface == wheel.surface)
-                .count();
-            if votes > count {
-                best = wheel.surface;
-                count = votes;
-            }
-        }
-        best
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -341,6 +313,8 @@ pub(crate) struct VehicleBody {
     pub controls: VehicleControls,
     pub ai_drive: Option<VehicleAiDrive>,
     power_limit: f32,
+    /// Only colliders whose contact filter was enabled by pass-through.
+    pass_through_hooks: Vec<ColliderHandle>,
     pub occupants: BTreeSet<u32>,
     pub wheel_state: Vec<WheelTelemetry>,
     prev_compression_m: Vec<f32>,
@@ -501,14 +475,9 @@ impl PhysWorld {
                 controls: VehicleControls::default(),
                 ai_drive: None,
                 power_limit: 1.0,
+                pass_through_hooks: Vec::new(),
                 occupants: BTreeSet::new(),
-                wheel_state: vec![
-                    WheelTelemetry {
-                        surface: "road",
-                        ..Default::default()
-                    };
-                    wheel_count
-                ],
+                wheel_state: vec![WheelTelemetry::default(); wheel_count],
                 prev_compression_m: vec![0.0; wheel_count],
                 rpm: 800.0,
                 altitude: 0.0,
@@ -656,12 +625,19 @@ impl PhysWorld {
         vehicle_id: u32,
         refs: impl IntoIterator<Item = u32>,
     ) -> bool {
-        let Some(body) = self.vehicles.get(&vehicle_id).map(|v| v.body) else {
+        let Some(vehicle) = self.vehicles.get_mut(&vehicle_id) else {
             return false;
         };
+        let body = vehicle.body;
+        let filter = ActiveHooks::FILTER_CONTACT_PAIRS;
         let refs: BTreeSet<u32> = refs.into_iter().collect();
         if refs.is_empty() {
             self.pass_through.remove(&body);
+            for handle in vehicle.pass_through_hooks.drain(..) {
+                if let Some(collider) = self.w.colliders.get_mut(handle) {
+                    collider.set_active_hooks(collider.active_hooks() & !filter);
+                }
+            }
         } else if self.pass_through.get(&body) != Some(&refs) {
             let colliders = self
                 .w
@@ -670,10 +646,12 @@ impl PhysWorld {
                 .map(|b| b.colliders().to_vec())
                 .unwrap_or_default();
             for handle in colliders {
-                if let Some(collider) = self.w.colliders.get_mut(handle) {
-                    collider.set_active_hooks(
-                        collider.active_hooks() | ActiveHooks::FILTER_CONTACT_PAIRS,
-                    );
+                let Some(collider) = self.w.colliders.get_mut(handle) else {
+                    continue;
+                };
+                if !collider.active_hooks().contains(filter) {
+                    collider.set_active_hooks(collider.active_hooks() | filter);
+                    vehicle.pass_through_hooks.push(handle);
                 }
             }
             self.pass_through.insert(body, refs);
@@ -1296,7 +1274,7 @@ impl PhysWorld {
                 let Some(hit) = wheel_hits[idx] else {
                     new_wheel_state.push(WheelTelemetry {
                         grounded: false,
-                        surface: "road",
+                        material: None,
                         slip: 0.0,
                         travel: 0.0,
                         contact_pos: [0.0; 3],
@@ -1400,7 +1378,7 @@ impl PhysWorld {
                 let spin_rad = (prev_spin + (v_long / wheel_r_m) * dt) % std::f32::consts::TAU;
                 new_wheel_state.push(WheelTelemetry {
                     grounded: true,
-                    surface: wheel_surface(hit.material),
+                    material: hit.material,
                     slip,
                     travel: comp_u,
                     contact_pos: hit.point,
@@ -1955,9 +1933,51 @@ mod tests {
     }
 
     #[test]
-    fn regular_wheels_keep_order_and_only_grounded_contacts_vote() {
+    fn clearing_pass_through_restores_only_the_hooks_it_added() {
         let mut w = PhysWorld::new(PhysParams::default());
-        for (i, (wheel, code)) in buggy_wheels().iter().zip([2, 18, 19, 4]).enumerate() {
+        let a = VEHICLE_PHYS_ID_BASE + 1;
+        let b = a + 1;
+        for (id, x) in [(a, 0.0), (b, 300.0)] {
+            w.add_vehicle(
+                id,
+                VehicleSpawnSpec {
+                    drive_kind: DriveKind::Wheeled,
+                    mass: 900.0,
+                    half_extents: [52.0, 96.0, 28.0],
+                    com_offset: [0.0; 3],
+                    wheels: buggy_wheels(),
+                    tuning: VehicleTuning::default(),
+                    position: [x, 0.0, 60.0],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                },
+            )
+            .unwrap();
+        }
+        let ca = w.vehicles[&a].collider;
+        let cb = w.vehicles[&b].collider;
+        let filter = ActiveHooks::FILTER_CONTACT_PAIRS;
+        let other = ActiveHooks::FILTER_INTERSECTION_PAIR;
+        w.w.colliders[ca].set_active_hooks(other);
+        assert!(w.set_vehicle_pass_through(a, [1]));
+        assert!(w.set_vehicle_pass_through(a, [2]));
+        assert!(w.set_vehicle_pass_through(b, [3]));
+        assert_eq!(w.w.colliders[ca].active_hooks(), filter | other);
+        assert!(w.set_vehicle_pass_through(a, []));
+        assert_eq!(w.w.colliders[ca].active_hooks(), other);
+        assert_eq!(w.w.colliders[cb].active_hooks(), filter);
+        assert!(w.pass_through.contains_key(&w.vehicles[&b].body));
+
+        // A filter already owned by another user must survive an enable/clear cycle.
+        w.w.colliders[ca].set_active_hooks(filter | other);
+        assert!(w.set_vehicle_pass_through(a, [4]));
+        assert!(w.set_vehicle_pass_through(a, []));
+        assert_eq!(w.w.colliders[ca].active_hooks(), filter | other);
+    }
+
+    #[test]
+    fn regular_wheels_keep_raw_materials_in_order_and_clear_missed_contacts() {
+        let mut w = PhysWorld::new(PhysParams::default());
+        for (i, (wheel, code)) in buggy_wheels().iter().zip([34, 18, 19, 4]).enumerate() {
             let mut pad = static_box([40.0, 60.0, 20.0], layers::GROUND);
             pad.material = Some(code);
             w.add_ref(
@@ -1986,17 +2006,20 @@ mod tests {
             },
         )
         .expect("spawn buggy");
-        assert_eq!(w.vehicle_state(vid).unwrap().dominant_surface(), "road");
+        let materials = |state: VehicleTelemetry| {
+            state.wheels.iter().map(|w| w.material).collect::<Vec<_>>()
+        };
+        assert_eq!(materials(w.vehicle_state(vid).unwrap()), [None; 4]);
         w.step();
-        let state = w.vehicle_state(vid).unwrap();
-        assert_eq!(state.dominant_surface(), "dirt");
-        assert_eq!(state.wheels[1].surface, "sand");
-        assert_eq!(state.wheels[2].surface, "rock");
+        assert_eq!(
+            materials(w.vehicle_state(vid).unwrap()),
+            [Some(34), Some(18), Some(19), Some(4)]
+        );
         assert!(w.set_vehicle_pass_through(vid, [1]));
         w.step();
         let state = w.vehicle_state(vid).unwrap();
         assert!(!state.wheels[0].grounded);
-        assert_eq!(state.dominant_surface(), "sand");
+        assert_eq!(materials(state), [None, Some(18), Some(19), Some(4)]);
         assert!(w.set_vehicle_pass_through(vid, []));
         w.step();
         assert!(w

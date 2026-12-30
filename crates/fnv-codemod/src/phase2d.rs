@@ -127,7 +127,8 @@ pub struct VehicleControls {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct WheelState {
     pub grounded: bool,
-    pub surface: &'static str,
+    /// Raw contact code. Only a surface query needs its effect category.
+    pub material: Option<u32>,
     pub slip: f32,
     pub travel: f32,
     pub contact_pos: [f32; 3],
@@ -144,8 +145,45 @@ pub struct VehicleState {
     pub rpm: f32,
     pub altitude: f32,
     pub submerged: f32,
-    pub surface: &'static str,
     pub wheels: Vec<WheelState>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SURFACE_VOTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl VehicleState {
+    /// Classify the committed contacts once, only for get-vehicle-surfaces.
+    pub(crate) fn surfaces(&self) -> (String, Vec<String>) {
+        #[cfg(test)]
+        SURFACE_VOTES.set(SURFACE_VOTES.get() + 1);
+
+        const NAMES: [&str; 4] = ["road", "dirt", "rock", "sand"];
+        let mut counts = [0; NAMES.len()];
+        let mut first = [usize::MAX; NAMES.len()];
+        let mut best = 0;
+        let mut wheels = Vec::with_capacity(self.wheels.len());
+        for (i, wheel) in self.wheels.iter().enumerate() {
+            let kind = match wheel.material.filter(|&code| code < 128).map(|code| code % 32) {
+                Some(2 | 4) => 1,
+                Some(10 | 19) => 2,
+                Some(18) => 3,
+                _ => 0,
+            };
+            wheels.push(NAMES[kind].to_owned());
+            if wheel.grounded {
+                counts[kind] += 1;
+                first[kind] = first[kind].min(i);
+                if counts[kind] > counts[best]
+                    || (counts[kind] == counts[best] && first[kind] < first[best])
+                {
+                    best = kind;
+                }
+            }
+        }
+        (NAMES[best].to_owned(), wheels)
+    }
 }
 
 impl Default for VehicleState {
@@ -159,7 +197,6 @@ impl Default for VehicleState {
             rpm: 800.0,
             altitude: 0.0,
             submerged: 0.0,
-            surface: "road",
             wheels: Vec::new(),
         }
     }
@@ -762,6 +799,30 @@ pub fn validate_winch_length(rest_length: f32) -> Result<f32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn surface_query_counts_only_grounded_wheels_and_breaks_ties_in_wheel_order() {
+        let contact = |code| WheelState {
+            grounded: true,
+            material: Some(code),
+            ..Default::default()
+        };
+        let mut state = VehicleState {
+            wheels: vec![WheelState::default(), contact(34), contact(18), contact(19), contact(4)],
+            ..Default::default()
+        };
+        let (best, wheels) = state.surfaces();
+        assert_eq!(best, "dirt");
+        assert_eq!(wheels, ["road", "dirt", "sand", "rock", "dirt"]);
+        state.wheels[1] = WheelState::default();
+        assert_eq!(state.surfaces().0, "sand");
+        // Rock reaches two votes first, but sand has the earlier grounded wheel.
+        state.wheels.extend([contact(10), contact(18)]);
+        assert_eq!(state.surfaces().0, "sand");
+        state.wheels = vec![contact(130), WheelState::default()];
+        assert_eq!(state.surfaces().1, ["road", "road"]);
+        assert_eq!(VehicleState::default().surfaces().0, "road");
+    }
 
     fn vehicle_with_asset(asset: &str) -> VehicleSpec {
         VehicleSpec {

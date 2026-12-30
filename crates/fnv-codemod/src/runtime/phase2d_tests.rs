@@ -501,7 +501,56 @@ end
 }
 
 #[test]
+fn full_transaction_rejects_all_four_vehicle_settings() {
+    use super::tests::{fixture, MANIFEST};
+    use super::v02::vehicles;
+
+    let manifest = Manifest::parse(&format!(
+        "{}\npermissions = [\"vehicles.control\"]",
+        MANIFEST.replace("api = \"0.1\"", "api = \"0.2\"")
+    ))
+    .unwrap();
+    let mut h = host();
+    let rec = Arc::new(RecordingPhase2dHost::default());
+    h.set_phase2d_host(rec.clone()).unwrap();
+    h.load(&manifest, &fixture("", "", "", "", "")).unwrap();
+    let data = h.mods[0].gameplay.as_mut().unwrap().store.data_mut();
+    let (_, car) = data.mint_handle(crate::owned_handles::HandleKind::Vehicle).unwrap();
+    data.scope.begin();
+    for _ in 0..4095 {
+        vehicles::Host::set_power_limit(data, car, 0.5).unwrap();
+    }
+    vehicles::Host::set_pass_through(data, car, vec![42]).unwrap();
+    for result in [
+        vehicles::Host::set_model_transform(
+            data,
+            "car".into(),
+            vehicles::ModelTransform {
+                model_scale: Some(1.0),
+                model_forward: None,
+            },
+        ),
+        vehicles::Host::set_use_prompt(data, car, vehicles::UsePrompt::Default),
+        vehicles::Host::set_pass_through(data, car, vec![]),
+        vehicles::Host::set_power_limit(data, car, 1.0),
+    ] {
+        assert_eq!(result.unwrap_err().code, ErrorCode::Failed);
+    }
+    data.scope.commit();
+    let commands = normalize_commands(&rec.snapshot());
+    assert_eq!(commands.len(), 4096);
+    assert_eq!(commands[4095], "through:[42]");
+
+    data.scope.begin();
+    vehicles::Host::set_pass_through(data, car, vec![]).unwrap();
+    data.scope.commit();
+    assert_eq!(normalize_commands(&rec.snapshot())[4096], "through:[]");
+}
+
+#[test]
 fn local_steering_and_surface_readings_in_luau_v04() {
+    use crate::phase2d::SURFACE_VOTES;
+
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
     let _ = p2d_package(path, ID, Guest::Luau, r#""vehicles.control", "events", "save""#);
@@ -510,6 +559,7 @@ fn local_steering_and_surface_readings_in_luau_v04() {
     fs::write(manifest, source.replace("api = \"0.2\"", "api = \"0.4\"")).unwrap();
     fs::write(path.join("main.luau"), r#"
 local a
+local plain_reads_done = false
 function on_init()
     assert(vehicles.define_vehicle({
         vehicle_key = "b",
@@ -527,9 +577,16 @@ function on_init()
 end
 function on_event(kind, _)
     if kind ~= "tick" then return end
-    local plain = assert(vehicles.get_vehicle_state(a))
-    assert(plain.surface == nil and plain.wheels[1].surface == nil)
-    assert(vehicles.get_vehicle_state(a, false).surface == nil)
+    if not plain_reads_done then
+        local plain = assert(vehicles.get_vehicle_state(a))
+        assert(plain.surface == nil and plain.wheels[1].surface == nil)
+        for _, flag in ipairs({false, 0, "false"}) do
+            local legacy = assert(vehicles.get_vehicle_state(a, flag))
+            assert(legacy.surface == nil and legacy.wheels[1].surface == nil)
+        end
+        plain_reads_done = true
+        return
+    end
     local detailed = assert(vehicles.get_vehicle_state(a, true))
     assert(detailed.surface == "dirt" and detailed.wheels[1].surface == "dirt")
     local missing, err = vehicles.get_vehicle_state(a, true)
@@ -549,20 +606,24 @@ end
     let mut game = world.game();
     h.load_package_in_game(&pkg, path, None, &mut game).unwrap();
     let state = VehicleState {
-        surface: "dirt",
         wheels: vec![crate::phase2d::WheelState {
             grounded: true,
-            surface: "dirt",
+            material: Some(34),
             ..Default::default()
         }],
         ..Default::default()
     };
-    // Two plain reads, then two state/surface pairs. Fail the last surface query.
+    // Four plain reads, then two state/surface pairs. Fail the last surface query.
     let mut reads = rec.reads.lock().unwrap();
-    reads.extend(vec![Ok(state); 5]);
+    reads.extend(vec![Ok(state); 7]);
     reads.push_back(Err("surface unavailable".into()));
     drop(reads);
+    SURFACE_VOTES.set(0);
     h.gameplay_stage(&mut game, Some(0.016));
+    assert_eq!(rec.reads.lock().unwrap().len(), 4, "unexpected extra query");
+    assert_eq!(SURFACE_VOTES.get(), 0);
+    h.gameplay_stage(&mut game, Some(0.016));
+    assert_eq!(SURFACE_VOTES.get(), 1);
     assert!(h.snapshot().get(ID).is_some_and(|r| r.storage.contains_key("reads_passed")));
     let commands = normalize_commands(&rec.snapshot());
     assert!(commands.iter().any(|c| c.starts_with("model:")));

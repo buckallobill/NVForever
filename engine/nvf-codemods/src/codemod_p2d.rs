@@ -446,13 +446,7 @@ impl Phase2dState {
                         last_state: VehicleState {
                             pos: spawn_pos,
                             rot: spawn_rot,
-                            wheels: vec![
-                                WheelState {
-                                    surface: "road",
-                                    ..Default::default()
-                                };
-                                wheel_count
-                            ],
+                            wheels: vec![WheelState::default(); wheel_count],
                             ..VehicleState::default()
                         },
                     },
@@ -1427,13 +1421,12 @@ pub(crate) fn post_physics_vehicles(
                         rpm: tel.rpm,
                         altitude: tel.altitude,
                         submerged: tel.submerged,
-                        surface: tel.dominant_surface(),
                         wheels: tel
                             .wheels
                             .into_iter()
                             .map(|w| WheelState {
                                 grounded: w.grounded,
-                                surface: w.surface,
+                                material: w.material,
                                 slip: w.slip,
                                 travel: w.travel,
                                 contact_pos: w.contact_pos,

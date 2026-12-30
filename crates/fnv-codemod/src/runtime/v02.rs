@@ -4603,14 +4603,16 @@ impl vehicles::Host for Data {
         };
         crate::phase2d::validate_model_transform(&transform).map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
-        self.scope.state().record_phase2d_command(
-            &owner,
-            crate::phase2d::Phase2dCommand::SetModelTransform {
-                vehicle_key,
-                transform,
-            },
-        );
-        Ok(())
+        self.scope
+            .state()
+            .try_record_phase2d_command(
+                &owner,
+                crate::phase2d::Phase2dCommand::SetModelTransform {
+                    vehicle_key,
+                    transform,
+                },
+            )
+            .map_err(|msg| gameplay::error(ErrorCode::Failed, msg))
     }
 
     fn set_use_prompt(
@@ -4627,11 +4629,13 @@ impl vehicles::Host for Data {
         };
         crate::phase2d::validate_use_prompt(&prompt).map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
-        self.scope.state().record_phase2d_command(
-            &owner,
-            crate::phase2d::Phase2dCommand::SetUsePrompt { token, prompt },
-        );
-        Ok(())
+        self.scope
+            .state()
+            .try_record_phase2d_command(
+                &owner,
+                crate::phase2d::Phase2dCommand::SetUsePrompt { token, prompt },
+            )
+            .map_err(|msg| gameplay::error(ErrorCode::Failed, msg))
     }
 
     fn set_pass_through(
@@ -4653,11 +4657,12 @@ impl vehicles::Host for Data {
                 "only the host says what a vehicle drives through",
             ));
         }
-        state.record_phase2d_command(
-            &self.scope.owner,
-            crate::phase2d::Phase2dCommand::SetPassThrough { token, refs },
-        );
-        Ok(())
+        state
+            .try_record_phase2d_command(
+                &self.scope.owner,
+                crate::phase2d::Phase2dCommand::SetPassThrough { token, refs },
+            )
+            .map_err(|msg| gameplay::error(ErrorCode::Failed, msg))
     }
 
     fn set_power_limit(
@@ -4677,11 +4682,12 @@ impl vehicles::Host for Data {
                 "send a power request to the host",
             ));
         }
-        state.record_phase2d_command(
-            &self.scope.owner,
-            crate::phase2d::Phase2dCommand::SetPowerLimit { token, limit },
-        );
-        Ok(())
+        state
+            .try_record_phase2d_command(
+                &self.scope.owner,
+                crate::phase2d::Phase2dCommand::SetPowerLimit { token, limit },
+            )
+            .map_err(|msg| gameplay::error(ErrorCode::Failed, msg))
     }
 
     fn get_power_limit(
@@ -4711,10 +4717,7 @@ impl vehicles::Host for Data {
                 .map_err(p2b_host_err)?,
             None => crate::phase2d::VehicleState::default(),
         };
-        Ok((
-            state.surface.into(),
-            state.wheels.iter().map(|w| w.surface.into()).collect(),
-        ))
+        Ok(state.surfaces())
     }
 
     fn get_vehicle_state(
