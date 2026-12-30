@@ -71,6 +71,7 @@ use crate::acts::{self, Act, Receiver as ActsReceiver, Who};
 use crate::guard::{FormCheck, Guard, Kind, Rate, Reason, Rule, Stats, Verdict, HIT_SEND};
 use crate::item_use::{self, ItemUse, Receiver as ItemUseReceiver, Sender as ItemUseSender};
 use crate::sneak::{self, Receiver as SneakReceiver, Sender as SneakSender, SneakView};
+use crate::cloak::Cloak;
 use crate::stealth::{self, Cloaked, Fields as StealthFields, Receiver as StealthReceiver};
 use crate::out_cold::{self, Downed, Fields as OutColdFields, Receiver as OutColdReceiver};
 use crate::rel::{Frame, Reliable, ITEM_MAX, PACKET_BUDGET};
@@ -877,6 +878,9 @@ pub enum Msg {
     /// The host's cloaked actors near one guest ([`crate::stealth`]), optional kind-32 lane
     /// (#9147): host to guest only.
     Stealth(StealthFields),
+    /// One player's cloak ([`crate::cloak`]), optional kind-32 lane (#10905): a guest's own to
+    /// the host, the host's and the other guests' to each guest.
+    Cloak(Cloak),
     /// The host's out-cold and compass-hidden actors near one guest ([`crate::out_cold`]),
     /// optional kind-32 lane (#9276): host to guest only.
     OutCold(OutColdFields),
@@ -916,6 +920,7 @@ impl Msg {
             Msg::JoinDiag(_) => Kind::JoinDiag,
             Msg::CodemodUnreliable { .. } => Kind::CodemodUnreliable,
             Msg::ItemUse(_) => Kind::ItemUse,
+            Msg::Cloak(_) => Kind::Cloak,
             Msg::RewardEarly(_) => Kind::RewardEarly,
             Msg::Acts(_) => Kind::Acts,
             Msg::Sneak(_) => Kind::Sneak,
@@ -1051,6 +1056,9 @@ pub enum Event {
     /// The host's newest snapshot of its cloaked actors near this guest (guests only, on the
     /// optional lane, #9147): it replaces the last one whole. Late and repeated ones dropped.
     Stealth(StealthFields),
+    /// Another player's cloak ([`crate::cloak`]), the newest: late and repeated ones dropped.
+    /// On the host, a guest's has gone on to the other guests.
+    Cloak(Cloak),
     /// The host's newest snapshot of its out-cold and compass-hidden actors near this guest
     /// (guests only, on the optional lane, #9276): it replaces the last one whole. Late and
     /// repeated ones dropped.
@@ -1065,7 +1073,7 @@ impl Event {
             Event::Welcomed(id) | Event::Lost(id) | Event::Back(id) | Event::Left(id) => Some(*id),
             Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } | Event::Restarted { id } | Event::CodemodUnreliable { id, .. } => Some(*id),
             Event::Incompatible(_) | Event::JoinRejected(_) | Event::WrongPassword | Event::Refused | Event::HostLost | Event::HostRestarting | Event::HostNewRun | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
-            Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::KeyUnlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::StoryWait(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::ReviveAnswered { .. } | Event::Actors { .. } | Event::Voice(_) | Event::ItemUse(_) | Event::Acts { .. } | Event::Sneak(_) | Event::Stealth(_) | Event::LockedOut { .. } | Event::OutCold(_) | Event::RewardEarly(_) => None,
+            Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::KeyUnlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::StoryWait(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::ReviveAnswered { .. } | Event::Actors { .. } | Event::Voice(_) | Event::ItemUse(_) | Event::Acts { .. } | Event::Sneak(_) | Event::Stealth(_) | Event::Cloak(_) | Event::LockedOut { .. } | Event::OutCold(_) | Event::RewardEarly(_) => None,
         }
     }
 
@@ -1342,6 +1350,9 @@ pub struct Session {
     /// The optional item-use lane: local event numbers and duplicate/order check on heard ones.
     item_use_out: ItemUseSender,
     item_use_in: ItemUseReceiver,
+    /// The cloak lane (#10905): this player's numbers, and the order check on the others'.
+    cloak_seq: u16,
+    cloak_in: ItemUseReceiver,
     /// The optional early-reward lane: burst-copy deduplication on heard host messages (guest only).
     reward_early_in: RewardEarlyReceiver,
     /// The optional lane of acts: each act heard is taken once.
@@ -1426,6 +1437,8 @@ impl Session {
             diag_pages: join_diag::pack_profile(1, &crate::join_error::JoinProfile::default()),
             item_use_out: ItemUseSender::default(),
             item_use_in: ItemUseReceiver::default(),
+            cloak_seq: 0,
+            cloak_in: ItemUseReceiver::default(),
             reward_early_in: RewardEarlyReceiver::default(),
             acts_in: ActsReceiver::default(),
             sneak_out: SneakSender::default(),
@@ -1450,6 +1463,7 @@ impl Session {
         self.pending_welcome = None;
         self.host_build = None;
         self.item_use_in.clear();
+        self.cloak_in.clear();
         self.reward_early_in.clear();
         self.acts_in.clear();
         self.sneak_in.clear();
@@ -1966,6 +1980,22 @@ impl Session {
         true
     }
 
+    /// This player's own cloak ([`crate::cloak`]), numbered anew: to the host, or from the
+    /// host to every guest, where the lane was agreed; [`COPIES`] times (`copies`: it
+    /// changed) or once. False while this player has no id or a guest awaits negotiation.
+    pub fn send_cloak(&mut self, chameleon: u8, invisibility: u8, copies: bool) -> bool {
+        let Some(player) = self.id() else { return false };
+        if !self.is_host() && self.host_agreement.is_none() {
+            return false;
+        }
+        self.cloak_seq = self.cloak_seq.wrapping_add(1);
+        let msg = Msg::Cloak(Cloak { player, seq: self.cloak_seq, chameleon, invisibility });
+        for _ in 0..if copies { COPIES } else { 1 } {
+            self.to_all(&msg);
+        }
+        true
+    }
+
     /// What the host's NPCs know of guest `to`'s player ([`crate::sneak`]): to that guest
     /// alone, once, numbered here, when it negotiated the lane (host only; the game sends it
     /// every [`sneak::EVERY`]). The detectors past [`sneak::DETECTORS_MAX`] are left out.
@@ -2188,6 +2218,7 @@ impl Session {
                     *last_hello = None;
                 }
                 self.item_use_in.clear();
+                self.cloak_in.clear();
                 self.reward_early_in.clear();
                 self.acts_in.clear();
                 self.sneak_in.clear();
@@ -2421,6 +2452,9 @@ impl Session {
         {
             return;
         }
+        if matches!(msg, Msg::Cloak(_)) && !self.supports(to, features::CLOAK) {
+            return;
+        }
         if matches!(msg, Msg::ItemUse(_)) && !self.supports(to, features::ITEM_USE) {
             return;
         }
@@ -2511,6 +2545,7 @@ impl Session {
         if let Event::Left(id) = &e {
             self.voice_in.forget(*id);
             self.item_use_in.forget(*id);
+            self.cloak_in.forget(*id);
             self.acts_in.forget(*id);
         }
         if let Event::State { id, .. } | Event::Look { id, .. } = &e {
@@ -2537,6 +2572,11 @@ impl Session {
                     break;
                 }
             }
+        }
+        // Of a player's cloaks only the newest counts.
+        if let Event::Cloak(c) = &e {
+            let player = c.player;
+            self.events.retain(|o| !matches!(o, Event::Cloak(old) if old.player == player));
         }
         // Voice never crowds the others out: a talker's backlog drops its own oldest first.
         if matches!(e, Event::Voice(_)) {
@@ -2693,6 +2733,7 @@ impl Session {
                     // A game started again numbers its voice and item-use runs from 0, so the order checks forget the old run.
                     self.voice_in.forget(id);
                     self.item_use_in.forget(id);
+                    self.cloak_in.forget(id);
                     self.acts_in.forget(id);
                     self.push_event(Event::RelReset { id });
                     if restarted {
@@ -2938,6 +2979,13 @@ impl Session {
                     self.push_event(Event::ItemUse(u));
                 }
             }
+            // Checked by the guard (its own player's, rate); copies end here.
+            Msg::Cloak(c) => {
+                if peer.is_some() && self.cloak_in.take(c.player, c.seq, now) {
+                    self.relay_from(c.player, &Msg::Cloak(c));
+                    self.push_event(Event::Cloak(c));
+                }
+            }
             // Checked by the guard (its own player's attacks, rate); copies end here. The rest
             // go on to the other guests at once, as the state that counts them does, or that
             // state would get there first.
@@ -3076,6 +3124,7 @@ impl Session {
                 self.pending_welcome = None;
                 self.host_agreement = None;
                 self.item_use_in.clear();
+                self.cloak_in.clear();
                 self.reward_early_in.clear();
                 self.acts_in.clear();
                 self.sneak_in.clear();
@@ -3095,6 +3144,7 @@ impl Session {
                 *restarting = false;
                 self.host_agreement = None;
                 self.item_use_in.clear();
+                self.cloak_in.clear();
                 self.reward_early_in.clear();
                 self.acts_in.clear();
                 self.sneak_in.clear();
@@ -3142,6 +3192,7 @@ impl Session {
                 self.pending_welcome = None;
                 self.exchange = JoinExchange::after(self.host_agreement.take());
                 self.item_use_in.clear();
+                self.cloak_in.clear();
                 self.acts_in.clear();
                 self.sneak_in.clear();
                 self.stealth_in.clear();
@@ -3206,6 +3257,7 @@ impl Session {
                 self.exchange = JoinExchange::after(self.host_agreement.take());
                 self.pending_welcome = None;
                 self.item_use_in.clear();
+                self.cloak_in.clear();
                 self.reward_early_in.clear();
                 self.acts_in.clear();
                 self.sneak_in.clear();
@@ -3407,6 +3459,12 @@ impl Session {
             Msg::ItemUse(u) => {
                 if Some(u.player) != me && self.item_use_in.take(u.player, u.seq, now) {
                     self.push_event(Event::ItemUse(u));
+                }
+            }
+            // From the host: the host's own or another guest's (never this one's).
+            Msg::Cloak(c) => {
+                if Some(c.player) != me && self.cloak_in.take(c.player, c.seq, now) {
+                    self.push_event(Event::Cloak(c));
                 }
             }
             // From the host on the optional kind-32 lane: dedupe the three UDP copies.
@@ -3983,6 +4041,11 @@ impl Link {
         self.with(|s| s.send_actors(to, poses));
     }
 
+    /// [`Session::send_cloak`].
+    pub fn send_cloak(&self, chameleon: u8, invisibility: u8, copies: bool) -> bool {
+        self.with(|s| s.send_cloak(chameleon, invisibility, copies))
+    }
+
     /// [`Session::send_stealth`].
     pub fn send_stealth(&self, to: u8, actors: Vec<Cloaked>, copies: bool) -> bool {
         self.with(|s| s.send_stealth(to, actors, copies))
@@ -4397,6 +4460,13 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
                 b.extend_from_slice(&body);
             }
         }
+        Msg::Cloak(c) => {
+            let body = crate::cloak::encode(c);
+            b.push(32);
+            b.extend_from_slice(&features::CLOAK.to_le_bytes());
+            b.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            b.extend_from_slice(&body);
+        }
         Msg::Sneak(v) => {
             let body = sneak::encode(v);
             b.push(32);
@@ -4721,6 +4791,7 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
                 (features::ACTS, body) => Msg::Acts(acts::decode(body)?),
                 (features::SNEAK, body) => Msg::Sneak(sneak::decode(body)?),
                 (features::STEALTH, body) => Msg::Stealth(stealth::decode(body)?),
+                (features::CLOAK, body) => Msg::Cloak(crate::cloak::decode(body)?),
                 (features::LOCKOUT, &[a, b, c, d]) => Msg::Lockout { reference: u32::from_le_bytes([a, b, c, d]) },
                 (features::KEY_UNLOCK, &[a, b, c, d, e, f, g, h]) => Msg::KeyUnlock { reference: u32::from_le_bytes([a, b, c, d]), key: u32::from_le_bytes([e, f, g, h]) },
                 (features::OUT_COLD, body) => Msg::OutCold(out_cold::decode(body)?),
@@ -4937,6 +5008,7 @@ mod tests {
             Msg::Sneak(SneakView { seq: 4, fighting: 0x0010_4F0A, searching: 0x0001_0203, detected_by: vec![0x0010_4F0A, 7] }),
             Msg::Stealth(StealthFields { seq: 9, actors: vec![Cloaked { reference: 0x000B_9A2D, chameleon: 75, shaders: vec![0x0015_8A64] }, Cloaked { reference: 0x000B_9A40, chameleon: 0, shaders: Vec::new() }] }),
             Msg::Stealth(StealthFields { seq: u16::MAX, actors: Vec::new() }),
+            Msg::Cloak(Cloak { player: 2, seq: 9, chameleon: 75, invisibility: 0 }),
             Msg::OutCold(OutColdFields { seq: 9, actors: vec![Downed { reference: 0x000F_3D6D, flags: out_cold::flag::UNCONSCIOUS }, Downed { reference: 0x000F_3D74, flags: out_cold::flag::KNOWN }] }),
             Msg::OutCold(OutColdFields { seq: u16::MAX, actors: Vec::new() }),
             Msg::Bye { id: 3 },
@@ -5231,7 +5303,7 @@ mod tests {
         let take = || crate::repl::pack_loose(&crate::repl::Loose::Took { reference: 7 });
         let frame = || Frame { ack: 0, first: 0, items: Vec::new() };
         let epoch = guest.host_epoch.unwrap_or(0).wrapping_add(1);
-        guest.guest_handle(Msg::Rel { epoch, frame: frame() }, addr(1), now);
+        guest.guest_handle(Msg::Rel { epoch, frame: frame() }, addr(1), now, 0);
         assert!(!guest.send_reliable(None, take()));
         let carry = crate::repl::Carry { reference: 7, pos: [0.0; 3], rot: [0.0; 3], done: true };
         assert!(!guest.send_reliable(None, crate::repl::pack_carry(&carry)));
@@ -5243,11 +5315,11 @@ mod tests {
         assert!(!guest.send_reliable(None, take()), "waiting for the first new epoch");
         guest.events.resize(EVENTS_MAX - 1, Event::Lost(2));
         let epoch = epoch.wrapping_add(20_000);
-        guest.guest_handle(Msg::Rel { epoch, frame: frame() }, addr(1), now);
+        guest.guest_handle(Msg::Rel { epoch, frame: frame() }, addr(1), now, 0);
         assert!(!guest.send_reliable(None, take()));
         assert!(guest.take_events().ends_with(&[Event::HostNewRun, Event::RelReset { id: 0 }]));
         assert!(guest.send_reliable(None, take()));
-        guest.guest_handle(Msg::Bye { id: 0 }, addr(1), now);
+        guest.guest_handle(Msg::Bye { id: 0 }, addr(1), now, 0);
         assert!(!guest.send_reliable(None, take()));
     }
 

@@ -62,6 +62,9 @@ DIFFERENCES: tuple[tuple[str, str], ...] = (
     ("NVF_PLAY_AIDS_FROM_SCRIPTS=1",
      "for --play: the world aids count from the scripts' first run, so a slow start does not "
      "run them early; a scenario can set 0"),
+    ("NVF_PLAY_FIXED_ROLLS=1",
+     "V.A.T.S. and dismemberment roll from fixed seeds, so a run repeats; a player's game "
+     "starts them from the clock (#10923), and so does a scenario that sets 0"),
     ("the scenario's NVF_PLAY_TEST_* aids",
      "make the run unattended (test_aid::Unattended): the desktop's input is left out (unless "
      "--hands-on), script menus and boxes are answered after a while, films and credits are "

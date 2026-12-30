@@ -2400,7 +2400,7 @@ fn take_clouds(world: &mut World, text: &str) -> bool {
 const NO_INTERIOR_SUN_SHADOWS_NOTE: &str = "On: in a room with its own light the sun casts no shadows, which saves frame time. Off keeps them. Whether the original casts them indoors is not known yet.";
 
 /// The Cloud shadows row's note (#2670; docs/design/sun-visibility.md): the label says the
-/// feature is experimental (as 3D scopes' says "(test)"), the note that its look is still
+/// feature is experimental, the note that its look is still
 /// being tuned (the relative rule, §7a, and the calibration, §8).
 const CLOUD_SHADOWS_NOTE: &str = "On: the weather's clouds cast soft shadows that drift over the land, only where the cover is heavier than around it. Still being tuned. Not in the original.";
 

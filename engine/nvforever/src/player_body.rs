@@ -1424,10 +1424,10 @@ struct Rig {
     /// Toggle Sighting Node key switches to (docs/design/tweaks.md), and its entity.
     sighting2: Option<Vec<(Option<usize>, Transform)>>,
     sighting2_entity: Option<Entity>,
-    /// The weapon model's scope eyepiece, when `scope_lens` knows the model (3D scopes),
-    /// and the entity the lens is drawn on (`scope_lens::LensMount`, under the model).
+    /// The weapon model's scope eyepiece, when `scope_lens` knows the model, for a
+    /// scope a code mod draws (its display goes on `scope_lens::LensMount`, under the model).
     scope_eye: Option<crate::scope_lens::Eyepiece>,
-    /// While a 3D scope is up: the eye goes behind the eyepiece instead of on the
+    /// While a code mod draws the scope: the eye goes behind the eyepiece instead of on the
     /// sighting node (`line_up_sights`).
     use_lens: bool,
     /// The equipped weapon has WEAP DNAM flags 1 bit 6, "Don't Use 1st Person IS
@@ -1729,7 +1729,7 @@ impl Rig {
     /// combat-rules.md §3: aimed, the Anti-Materiel Rifle, Sniper Rifle and Hunting Revolver,
     /// which have the flag, nod by `2hrattack9is`, `2haattackleftis` and `1hpattackleftis`].
     /// A flagged gun without a scope (the lasers) keeps its hip fire clip [hypothesis], as
-    /// does one whose 3D scope leaves the arms in view [design].
+    /// does one whose scope a code mod draws, the arms staying in view [design].
     fn sights_fire(&self, aiming: bool) -> bool {
         self.sights_clips(aiming) || (aiming && self.view == View::First && self.behind_scope)
     }
@@ -1778,7 +1778,7 @@ impl Rig {
         Some(m)
     }
 
-    /// The point the true iron sights put on the eye (a 3D scope's point behind the
+    /// The point the true iron sights put on the eye (for a code mod's scope the point behind the
     /// eyepiece, else the sighting node), the barrel's axis, and whether they are iron
     /// sights, in model space. Walks the sighting node's live Bevy parent chain up to
     /// `Weapon` so script-inserted parents (`InsertNode`) and `SetNifBlockTranslation` /
@@ -1971,7 +1971,7 @@ impl Rig {
         if up.is_none() {
             return;
         }
-        // A 3D scope: the point behind the eyepiece (`scope_lens`); else the sighting node.
+        // A code mod's scope: the point behind the eyepiece (`scope_lens`); else the sighting node.
         let Some((sight, barrel, iron)) = self.sight_point((parents, transforms, script_edited)) else { return };
         let a = &self.animator;
         let eye: Vec3 = a.model_space(camera).translation.into();
@@ -1979,7 +1979,7 @@ impl Rig {
         // Iron sights: the gun pushed on along the line of sight so the gripping hand is
         // not at the eye (`iron_sights::eye_relief`), and never pulled nearer the eye than
         // a clip whose own pose is already down the sights holds it (a kNVSE pack's,
-        // `iron_sights::kept_relief`, #6373); a 3D scope keeps its own eye point.
+        // `iron_sights::kept_relief`, #6373); a code mod's scope keeps its own eye point.
         if iron && (!busy || self.sight_relief.is_none()) {
             let grip = a.skel.by_name.get("Bip01 R Hand").map(|&h| Vec3::from(a.model_space(h).translation));
             let replaced = self.sights_line.replaced_aim;
@@ -3955,7 +3955,7 @@ fn ensure_body(
                 // A new weapon starts on its first sight (the Toggle Sighting Node key).
                 nvf_play::tweaks::SECOND_SIGHT.store(false, std::sync::atomic::Ordering::Relaxed);
                 if rig.view == View::First {
-                    // 3D scopes: the lens is drawn on an entity at the eyepiece, its disc
+                    // A code mod's scope display goes on an entity at the eyepiece, its disc
                     // (+Z of a Bevy circle) facing back up the barrel (−X), its up the
                     // model's +Y, its right +Z.
                     rig.scope_eye = crate::scope_lens::eyepiece(&path);
@@ -7144,7 +7144,7 @@ fn drive_body(
     mut transforms: Query<&mut Transform>,
     mut visibility: Query<&mut Visibility>,
     mut anim: ResMut<WeaponAnim>,
-    (furniture, mut idles, mut seat, (mut pip, glance, mut check, mut glance_face), cams, first_fov, limbs, (death, knock), (zoom, combat, script, mut true_sights, scope, (scope_overlay, render_fx), mut lens3d, lens_sway), (ahead, mut lunge, s1st, vats, inertia, mut blows, photo)): (
+    (furniture, mut idles, mut seat, (mut pip, glance, mut check, mut glance_face), cams, first_fov, limbs, (death, knock), (zoom, combat, script, mut true_sights, scope, (scope_overlay, render_fx), lens_sway), (ahead, mut lunge, s1st, vats, inertia, mut blows, photo)): (
         Res<crate::furniture::BodyOverride>,
         ResMut<PlayerIdles>,
         ResMut<nvf_play::furniture::PlayerSeat>,
@@ -7153,7 +7153,7 @@ fn drive_body(
         (Option<Res<nvf_play::free_cam::FirstPersonFov>>, Option<Res<crate::Args>>, Option<Res<nvf_play::pipboy::touch_presentation::PipBoySize>>, Option<Res<crate::split::view::HalfAspect>>, Option<Res<nvf_play::pipboy::glance::GlanceSize>>),
         Option<Res<nvf_play::combat::PlayerLimbs>>,
         (Res<crate::death_cam::DeathCam>, Res<crate::player_knockdown::PlayerKnockdown>),
-        (Option<Res<nvf_play::aim_zoom::AimZoom>>, Option<Res<nvf_play::combat::Combat>>, Option<Res<ScriptState>>, Option<ResMut<nvf_play::aim_zoom::TrueSights>>, Option<Res<nvf_play::aim_zoom::Scope>>, (Option<Res<crate::scope_view::ScopeCompositeTargets>>, Option<Res<nvf_codemods::codemod_p3c::Phase3cBridge>>), Option<ResMut<nvf_play::aim_zoom::Scope3d>>, Option<Res<nvf_play::aim_zoom::LensSway>>),
+        (Option<Res<nvf_play::aim_zoom::AimZoom>>, Option<Res<nvf_play::combat::Combat>>, Option<Res<ScriptState>>, Option<ResMut<nvf_play::aim_zoom::TrueSights>>, Option<Res<nvf_play::aim_zoom::Scope>>, (Option<Res<crate::scope_view::ScopeCompositeTargets>>, Option<Res<nvf_codemods::codemod_p3c::Phase3cBridge>>), Option<Res<nvf_play::aim_zoom::LensSway>>),
         (Res<crate::weapon_lower::Ahead>, ResMut<nvf_play::player::Lunge>, Option<Res<nvf_play::console::ShowFirstPerson>>, Option<Res<nvf_play::vats_mode::VatsMode>>, Option<Res<nvf_play::inertia::MovementInertia>>, Option<ResMut<PlayerBlows>>, Option<Res<nvf_play_photo::photo_mode::PhotoMode>>),
     ),
     (mut driven, parents, sighting_nodes, sighting_changed, mut toddler, script_nodes, script_edited, location, free_turn, (posed_by_mod, root_by_mod, view_motions)): (ResMut<nvf_play::player::ViewDriven>, Query<&ChildOf>, Query<(Option<&Name>, Option<&Children>)>, SightingChangedQuery, Option<ResMut<nvf_play::player::PlayerToddler>>, ScriptNodes, ScriptEditedQuery, Option<Res<nvf_play::Location>>, Option<Res<nvf_play::control::FreeTurn>>, (Option<Res<nvf_codemods::codemod_p4a::PlayerPosedByMod>>, Option<Res<nvf_codemods::codemod_p4a::RootMotionOverride>>, Option<Res<crate::codemod_viewmodel::CodemodViewMotions>>)),
@@ -8000,19 +8000,12 @@ fn drive_body(
     // True iron sights: brought up at their own pace while the view zooms in, for the
     // guns whose model has a sighting node, while the player looks through the arms rig
     // by themself.
-    // A 3D scope brings the gun's eyepiece to the eye the same way (`scope_lens`), on its
-    // own switch, for scoped guns whose model the table knows.
+    // A scope a code mod draws brings the gun's eyepiece to the eye the same way
+    // (`scope_lens`), for scoped guns whose model the table knows.
     let mount = body.first.as_ref().and_then(|f| f.scope_eye);
-    let has_lens = mount.is_some_and(|e| !e.custom_only);
-    if let Some(l) = lens3d.as_deref_mut() {
-        if l.lens != has_lens {
-            l.lens = has_lens;
-        }
-    }
     let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
     let mod_lens = render_fx.as_deref().is_some_and(|b| b.suppress_vanilla_scope());
-    let native_lens = lens3d.as_deref().is_some_and(|l| l.on) && has_lens;
-    let scoped = (mod_lens || native_lens) && combat.as_deref().is_some_and(|c| c.player_weapon_scoped(game));
+    let mod_scope = mod_lens && combat.as_deref().is_some_and(|c| c.player_weapon_scoped(game));
     if let Some(f) = body.first.as_mut() {
         f.refresh_sighting_entity_gated(&sighting_nodes, !sighting_changed.is_empty());
     }
@@ -8020,7 +8013,7 @@ fn drive_body(
     // A scoped model can also carry a separate iron sight. Use the
     // measured glass for optics and the live node for other sights.
     let alignment = crate::iron_sights::alignment(
-        state.true_iron_sights, has_node, mount.is_some(), native_lens && scoped, mod_lens && scoped,
+        state.true_iron_sights, has_node, mount.is_some(), mod_scope,
     );
     let lens_aim = alignment == crate::iron_sights::Alignment::Lens;
     if let Some(f) = body.first.as_mut() {
@@ -8033,7 +8026,7 @@ fn drive_body(
         pipboy.is_some(),
         combat.as_deref(),
         game,
-        mod_lens && scoped,
+        mod_scope,
         lens_aim,
         state.true_iron_sights,
         body.first.as_ref(),
@@ -8084,8 +8077,8 @@ fn drive_body(
         m.marking_aim = None;
     }
     let sights_in = (m.sights_share > 0.0).then_some(m.sights_eased);
-    // The view's direction in the arms rig's own frame (turned by the heading only); a 3D
-    // scope's sway turns the gun off it (`scope_view.rs`).
+    // The view's direction in the arms rig's own frame (turned by the heading only); the
+    // sway of a code mod's scope turns the gun off it (`scope_view.rs`).
     let gun_dir = match lens_sway.as_deref().filter(|_| lens_aim) {
         Some(s) => s.look_dir(player.heading, player.pitch),
         None => nvf_play::space::look_dir(player.heading, player.pitch),
@@ -8380,8 +8373,8 @@ fn drive_body(
         Seen { body: third_view || !has_first, head: third_view || has_first, arms: true, weapon: !(m.hands.in_hand && check.0.hides_weapon()) }
     };
     // Through a scope the arms rig is not drawn (docs/spec-notes/weapon-scopes.md §2),
-    // unless the scope is shown in its lens (3D scopes) or the active scope NIF has zero
-    // drawable shapes (no 2D mask drawn, e.g. scripted 3D PiP scopes) [design].
+    // unless a code mod draws the scope or the active scope NIF has zero drawable shapes (no
+    // 2D mask drawn, e.g. a mod's scripted picture-in-picture scopes) [design].
     let scoped = should_suppress_first_person(scope.as_deref(), scope_overlay.as_deref())
         && !mod_lens;
     // The console's Show1stPerson shows it in third person too, at the eye.
@@ -8429,10 +8422,10 @@ fn should_suppress_first_person(
     scope: Option<&nvf_play::aim_zoom::Scope>,
     scope_overlay: Option<&crate::scope_view::ScopeCompositeTargets>,
 ) -> bool {
-    scope.is_some_and(|s| s.on && !s.lens_3d) && !scope_overlay.is_some_and(|c| c.empty_model)
+    scope.is_some_and(|s| s.on) && !scope_overlay.is_some_and(|c| c.empty_model)
 }
 
-/// Whether true iron sights (or a 3D scope eyepiece) may align the first-person weapon
+/// Whether true iron sights (or the eyepiece of a code mod's scope) may align the first-person weapon
 /// onto the eye: honors live `SetSightFOV` overrides via `Combat::sight_fov_with` and
 /// live renamed/attached `##SightingNode` entities via `Rig::has_sighting` [design].
 #[allow(clippy::too_many_arguments)]
@@ -11596,13 +11589,11 @@ mod tests {
 
     #[test]
     fn empty_scope_overlay_keeps_first_person_rig_visible() {
-        let on_2d = nvf_play::aim_zoom::Scope { on: true, lens_3d: false, ..default() };
-        let on_3d = nvf_play::aim_zoom::Scope { on: true, lens_3d: true, ..default() };
+        let up = nvf_play::aim_zoom::Scope { on: true, ..default() };
         let mut empty = crate::scope_view::ScopeCompositeTargets::default();
         empty.empty_model = true;
-        assert!(should_suppress_first_person(Some(&on_2d), None));
-        assert!(!should_suppress_first_person(Some(&on_3d), None));
-        assert!(!should_suppress_first_person(Some(&on_2d), Some(&empty)));
+        assert!(should_suppress_first_person(Some(&up), None));
+        assert!(!should_suppress_first_person(Some(&up), Some(&empty)));
     }
 
     #[test]

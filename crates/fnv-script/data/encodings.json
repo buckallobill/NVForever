@@ -140,7 +140,11 @@
       "242": "JumpLandBackward", "243": "JumpLandLeft", "244": "JumpLandRight"
     },
     "sex": {"0": "Male", "1": "Female"},
-    "form_type": {"27": "Container"},
+    "form_type": {
+      "21": "Activator", "23": "Terminal", "24": "Armor", "25": "Book", "27": "Container", "30": "Light",
+      "32": "Static", "37": "Tree", "38": "Flora", "39": "Furniture", "40": "Weapon", "41": "Ammo",
+      "43": "Creature", "46": "Key", "49": "Note", "51": "Projectile", "81": "Explosion"
+    },
     "misc_stat": {
       "0": "Quests Completed", "1": "Locations Discovered", "2": "People Killed",
       "3": "Creatures Killed", "4": "Locks Picked", "5": "Computers Hacked",

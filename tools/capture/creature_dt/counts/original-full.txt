@@ -1,0 +1,92 @@
+RUN 1.360 creaturedt full 6.48 57.3
+JIP bIgnoreDTDRFix 0 bProjImpactDmgFix 0 bLocalizedDTDR 0
+CHECK 18.157 0 1 0 36979.6 -117168.2 2 0 0 0 50000 0 0 100 2 1 441.5
+CHECK 79.047 1 1 0 36994.0 -117174.3 2 0 0 0 50000 0 0 100 2 1 106.7
+CHECK 114.704 2 1 0 37103.5 -117183.2 2 0 0 0 49950 0 0 100 2 1 248.4
+CHECK 153.219 3 1 0 37000.3 -117159.6 2 0 0 0 50000 0 0 100 2 1 86.0
+CHECK 205.125 4 1 0 37000.0 -117160.0 2 0 0 0 50000 0 0 100 2 1 222.9
+CHECK 342.766 5 1 0 36861.2 -117362.2 2 0 0 0 49925 0 0 100 2 1 309.7
+CHECK 381.594 6 1 0 37004.6 -117175.1 2 0 0 0 50000 0 0 100 3 1 299.6
+CHECK 406.657 7 1 0 36993.0 -117176.9 2 0 0 0 50000 0 30 100 2 1 250.1
+CHECK 432.282 8 0 0 37000.3 -117159.6 4 0 1 0 50000 0 0 100 2 1 230.8
+FAIL 432.282 8
+CHECK 437.829 9 0 0 36994.8 -117172.6 4 0 1 0 50000 0 0 100 2 1 100.5
+FAIL 437.829 9
+CHECK 446.891 10 0 0 36999.2 -117158.2 4 0 1 0 50000 0 0 100 2 1 250.0
+FAIL 446.891 10
+DONE 449.422 11
+
+Giant Radscorpion: damage 60, 24 hits, 28 blows
+  pace in real time, 27 gaps: average 1.90 s, median 1.72 (1.03-3.62)
+  only between two blows that both hit, 19 gaps: average 2.05 s
+  blows without a hit, at distance: [525, 201, 204, 196]
+  DT 0: lost [60.0] on 4 | rule 60.00
+  DT 10: lost [50.0] on 3 | rule 50.00
+  DT 10 critical: lost [110.0] on 1 | rule 110.00
+  DT 20: lost [40.0] on 4 | rule 40.00
+  DT 40: lost [20.0] on 3 | rule 20.00
+  DT 40 critical: lost [80.0] on 1 | rule 80.00
+  DT 80: lost [12.0] on 4 | rule 12.00
+  DT 200: lost [12.0] on 4 | rule 12.00
+
+Deathclaw: damage 125, 24 hits, 24 blows
+  pace in real time, 23 gaps: average 1.13 s, median 1.20 (0.70-1.67)
+  DT 0: lost [125.0] on 4 | rule 125.00
+  DT 10: lost [115.0] on 3 | rule 115.00
+  DT 10 critical: lost [240.0] on 1 | rule 240.00
+  DT 20: lost [105.0] on 4 | rule 105.00
+  DT 40: lost [85.0] on 4 | rule 85.00
+  DT 80: lost [45.0] on 3 | rule 45.00
+  DT 80 critical: lost [170.0] on 1 | rule 170.00
+  DT 200: lost [25.0] on 4 | rule 25.00
+
+Cazador: damage 50, 24 hits, 24 blows
+  pace in real time, 23 gaps: average 1.24 s, median 1.11 (1.03-1.66)
+  DT 0: lost [50.0] on 4 | rule 50.00
+  DT 10: lost [40.0] on 4 | rule 40.00
+  DT 20: lost [30.0] on 2 | rule 30.00
+  DT 20 critical: lost [80.0] on 2 | rule 80.00
+  DT 40: lost [10.0] on 3 | rule 10.00
+  DT 40 critical: lost [60.0] on 1 | rule 60.00
+  DT 80: lost [10.0] on 4 | rule 10.00
+  DT 200: lost [10.0] on 4 | rule 10.00
+
+Gecko: damage 30, 24 hits, 24 blows
+  pace in real time, 23 gaps: average 1.85 s, median 1.77 (1.42-2.94)
+  DT 0: lost [30.0] on 4 | rule 30.00
+  DT 10: lost [20.0] on 4 | rule 20.00
+  DT 20: lost [10.0] on 2 | rule 10.00
+  DT 20 critical: lost [40.0] on 2 | rule 40.00
+  DT 40: lost [6.0] on 4 | rule 6.00
+  DT 80: lost [6.0] on 4 | rule 6.00
+  DT 200: lost [6.0] on 4 | rule 6.00
+
+Spore Carrier: damage 50, 0 hits, 0 blows
+  NOT VALID: no hit
+
+Green Gecko: damage 75, 24 hits, 28 blows
+  pace in real time, 27 gaps: average 1.08 s, median 0.91 (0.39-3.14)
+  only between two blows that both hit, 20 gaps: average 1.24 s
+  blows without a hit, at distance: [272, 250, 279, 277]
+  DT 0: lost [75.0] on 4 | rule 75.00
+  DT 10: lost [65.0] on 3 | rule 65.00
+  DT 10 critical: lost [140.0] on 1 | rule 140.00
+  DT 20: lost [55.0] on 4 | rule 55.00
+  DT 40: lost [35.0] on 4 | rule 35.00
+  DT 80: lost [15.0] on 4 | rule 15.00
+  DT 200: lost [15.0] on 4 | rule 15.00
+
+Giant Radscorpion Hard: damage 60, 8 hits, 9 blows
+  pace in real time, 8 gaps: average 1.88 s, median 1.66 (1.03-2.70)
+  only between two blows that both hit, 6 gaps: average 2.07 s
+  blows without a hit, at distance: [202]
+  DT 0: lost [90.0] on 3 | rule 90.00 (difficulty before armor 90.00)
+  DT 0 critical: lost [180.0] on 1 | rule 180.00 (difficulty before armor 180.00)
+  DT 20: lost [60.0] on 4 | rule 60.00 (difficulty before armor 70.00)
+
+Giant Radscorpion DR 30: damage 60, 8 hits, 9 blows
+  pace in real time, 8 gaps: average 1.97 s, median 1.94 (1.09-2.75)
+  only between two blows that both hit, 6 gaps: average 1.98 s
+  blows without a hit, at distance: [499]
+  DT 0 DR 30: lost [42.0] on 4 | rule 42.00 (DT first 42.00; if DR also cut the minimum 42.00)
+  DT 20 DR 30: lost [22.0] on 4 | rule 22.00 (DT first 28.00; if DR also cut the minimum 22.00)

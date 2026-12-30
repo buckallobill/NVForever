@@ -1,0 +1,21 @@
+[[scenario]]
+name = "traps-item-lying"
+source = "#10031: an item already lying on a trap when its cell loads does not set it off; a sprung trap stays sprung (docs/spec-notes/traps.md §1.1)"
+note = "Started in Doc Mitchell's house: a battery (0x00033BC6) each is put on the plate 0x00165267, on the bear trap 0x00165274 and on the floor under the tripwire 0x00165269 of TestTraps, not loaded yet; at 14 s the player goes there, 600 units off, and nothing goes off. At 24 s a garden gnome (0x0005B634) falls on the bear trap from 40 units and it snaps shut; at 28 s another falls on the sprung trap and nothing more happens"
+areas = ["traps", "scripts", "physics"]
+paths = ["engine/nvf-play/src/script_trigger.rs", "crates/fnv-phys/src/trap_zones.rs", "crates/fnv-game/src/traps.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "8:player.placeatme 00033BC6 1;8.2:player.placeatme 00033BC6 1;8.4:player.placeatme 00033BC6 1;9:ff000000.moveto 00165267 0 0 4;9.2:ff000001.moveto 00165274 0 0 4;9.4:ff000002.moveto 00165269 0 0 -14;14:player.moveto 00165268 -600 120 10;14.4:close;22:player.placeatme 0005B634 1;22.2:player.placeatme 0005B634 1;24:ff000003.moveto 00165274 0 0 40;24.4:close;28:ff000004.moveto 00165274 0 0 40;28.4:close" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 33
+expect = [
+  { re = 'script: .*FF000000\S* was already lying in trigger .*00165267', label = "the battery lies on the plate as the cell loads" },
+  { re = 'script: .*FF000001\S* was already lying in trigger .*00165274', label = "and one in the bear trap" },
+  { re = 'script: .*FF000002\S* was already lying in trigger .*00165269', label = "and one under the tripwire" },
+  { re = 'script: .*FF000003\S* entered trigger .*00165274', label = "the gnome that falls on the bear trap enters" },
+  { text = "playgroup: 0x00165274 plays Forward", count = 1, label = "and it snaps shut, once" },
+  { re = 'script: .*FF000004\S* entered trigger .*00165274', label = "the second enters the sprung trap" },
+]
+forbid = [
+  { re = 'script: .*FF00000[0-2]\S* entered trigger', label = "what lay there sets off nothing" },
+  { re = 'script: activate parent 0x0016526[79] sets off', label = "the plate and the wire stay quiet" },
+]

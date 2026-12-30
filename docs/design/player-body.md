@@ -757,8 +757,8 @@ fade (at most about a second) is over [design]:
 | The stance cross-over | `pose_rig` | Movement Inertia |
 
 Not Advanced Movement, each on its own row: the weapon lowered at a wall or a friend
-(`weapon_lower.rs`, "Lower weapon near walls"), true iron sights and a 3D scope
-(`iron_sights.rs`, `scope_view.rs`), the viewmodel field of view. `Layer::aligned` (the
+(`weapon_lower.rs`, "Lower weapon near walls"), true iron sights
+(`iron_sights.rs`), the viewmodel field of view. `Layer::aligned` (the
 blend keeping a rotation on its side of the sphere) is a fix of the shared blend, not an
 effect, and the turn clips (`_1stperson\mtturnleft.kf`, `Blend: 9`) are the original's:
 they key `Bip01 Translate` and `Bip01 Rotate` where the hold clips do (0, 0, −118 and

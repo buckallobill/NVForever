@@ -2559,6 +2559,21 @@ Textures2.bsa`, `Fallout - Misc.bsa`, DLC archives]:
   mostly vault lamps and Old World Blues crystals. Of these only the Tops' panes were compared
   with the original [hypothesis for the rest].
 
+  A controller that only holds a stored black emissive colour black counts as none (#3035,
+  2026-12-30) [hypothesis]. Germantown's office ceiling lamp (`offrmlight02b.nif`, reference
+  0x9E702 of Fallout3.esm, source `OfficeLightKeyCool` 0x0003C2DB) has bit 29, a glow map and
+  a black emissive colour on its shape `:0`, with a `NiMaterialColorController` whose four
+  keys are all 0 [observed: `fnvtool nif decode`]. In the original its tubes glow pale and
+  steady, the same 1 to 20 s after arriving [observed: capture
+  `p217_ttw_three_surfaces_3035_3037_9510`, Tale of Two Wastelands]. The tubes' brightest
+  pixels from the same place: (255, 255, 255) there, (230, 255, 248) here, (98, 111, 101)
+  before the rule. The original has no cover between the lamp's ribs either, so none is
+  missing here [observed: the same capture]. One whose keys leave
+  black, such as the 2.3 s flicker of the lamp's shape `:2`, plays its keys and takes no
+  source; whether `:2` flickers in the original was not seen, and the pictures may have
+  missed it. The rule reaches this one model: 112 references that name a light in the
+  Fallout 3 files, none in the base game and its DLC [observed, `black_emittance_survey`].
+
   Other lit shapes, and a driven one without a
   glow map, keep the linear rule (nif.md §6 "Emissive light"). The driven material is
   also given to the shapes of animated models, except those whose material a clip drives
@@ -2868,7 +2883,7 @@ claimed by authored CPU fixtures.
 
 [design: engine render scheduling] The water fog override is composed after the current
 camera transform propagates, before auxiliary world cameras copy that fog (the reflection
-camera in `reflection.rs`, the 3D scope lens fog sync in `scope_view.rs`, and JIP extra
+camera in `reflection.rs` and JIP extra
 cameras in `extra_camera.rs`). Active `RemapWaterType` remaps (`WaterRemaps`) apply to
 underwater fog in both classic and enhanced water modes, matching `water::water_material`.
 The weather/interior composition is shared with the ordinary sky updater. Leaving water

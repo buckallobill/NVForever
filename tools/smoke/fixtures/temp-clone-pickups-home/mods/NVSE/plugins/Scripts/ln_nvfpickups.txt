@@ -1,0 +1,76 @@
+; NVForever smoke (temp-clone-pickups): one temporary clone shown for item after item, its
+; model set before each placement and the reference taken away before the next, as a
+; pickup-animation mod does (#9132, #9453).
+ref rClone
+let rClone := TempCloneForm Barrel03static 1
+player.AuxVarSetRef "*nvfclone" rClone
+CallAfterSeconds 8 (begin function {}
+	ref rBase
+	ref rShown
+	let rBase := player.AuxVarGetRef "*nvfclone"
+	SetModelPath "Weapons\2handautomatic\assaultCarbine.NIF" rBase
+	let rShown := player.PlaceAtMe rBase 1 100 0
+	player.AuxVarSetRef "*nvfshown" rShown
+end)
+CallAfterSeconds 9 (begin function {}
+	ref rShown
+	let rShown := player.AuxVarGetRef "*nvfshown"
+	rShown.Disable
+	rShown.MarkForDelete
+end)
+CallAfterSeconds 10 (begin function {}
+	ref rBase
+	ref rShown
+	let rBase := player.AuxVarGetRef "*nvfclone"
+	SetModelPath "Weapons\1handMineDrop\MineFrag.NIF" rBase
+	let rShown := player.PlaceAtMe rBase 1 100 0
+	player.AuxVarSetRef "*nvfshown" rShown
+end)
+CallAfterSeconds 11 (begin function {}
+	ref rShown
+	let rShown := player.AuxVarGetRef "*nvfshown"
+	rShown.Disable
+	rShown.MarkForDelete
+end)
+CallAfterSeconds 12 (begin function {}
+	ref rBase
+	ref rShown
+	let rBase := player.AuxVarGetRef "*nvfclone"
+	SetModelPath "weapons\1handgrenadethrow\grenadefrag.nif" rBase
+	let rShown := player.PlaceAtMe rBase 1 100 0
+	player.AuxVarSetRef "*nvfshown" rShown
+end)
+CallAfterSeconds 13 (begin function {}
+	ref rShown
+	let rShown := player.AuxVarGetRef "*nvfshown"
+	rShown.Disable
+	rShown.MarkForDelete
+end)
+CallAfterSeconds 14 (begin function {}
+	ref rBase
+	ref rShown
+	let rBase := player.AuxVarGetRef "*nvfclone"
+	SetModelPath "Clutter\Junk\BookDuckandCover.NIF" rBase
+	let rShown := player.PlaceAtMe rBase 1 100 0
+	player.AuxVarSetRef "*nvfshown" rShown
+end)
+CallAfterSeconds 15 (begin function {}
+	ref rShown
+	let rShown := player.AuxVarGetRef "*nvfshown"
+	rShown.Disable
+	rShown.MarkForDelete
+end)
+CallAfterSeconds 16 (begin function {}
+	ref rBase
+	ref rShown
+	let rBase := player.AuxVarGetRef "*nvfclone"
+	SetModelPath "Weapons\1handMineDrop\MineFrag.NIF" rBase
+	let rShown := player.PlaceAtMe rBase 1 100 0
+	player.AuxVarSetRef "*nvfshown" rShown
+end)
+CallAfterSeconds 17 (begin function {}
+	ref rShown
+	let rShown := player.AuxVarGetRef "*nvfshown"
+	rShown.Disable
+	rShown.MarkForDelete
+end)

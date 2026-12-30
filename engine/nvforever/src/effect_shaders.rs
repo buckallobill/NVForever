@@ -18,8 +18,9 @@
 //!   third-person body. Both are unlit, cast no shadow and sit a decal's depth step in
 //!   front of the surface. Their alpha follows the record's cycle every frame; a mesh drawn later
 //!   (a cell loaded again, armour put on) gets its overlays then.
-//! - **Holes** (§7 of the notes): a shader with a holes texture gives every mesh it
-//!   covers (and its own overlays) a copy of the mesh's material that the holes texture
+//! - **Holes** (§7 of the notes): a shader with a holes texture eats its own overlays
+//!   away. On an actor it gives every mesh it covers a copy of the mesh's material too
+//!   ([`cuts_surface`]; a still object keeps its surface, #9774) that the holes texture
 //!   eats away as the record's value moves (`nvf_assets::nif_material`, "Holes"), the
 //!   band next to the holes in the holes' edge colour; an opaque mesh's copy is drawn
 //!   alpha-tested so the depth passes cut the same holes. When the play ends the mesh
@@ -49,7 +50,9 @@
 //! meshes)` when the alpha its actor is drawn with changes under it, `effect shaders by
 //! script on <who>: <EDIDs, or none>` when a reference's set of script-played shaders
 //! changes,
-//! `effect shader: <EDID> holes on <n> meshes of <who> (…)`, `effect shader: <EDID> puts
+//! `effect shader: <EDID> holes on <n> meshes of <who> (…)`, on anything but an actor
+//! `effect shader: <EDID> holes in the glow over <who> only: it is no actor and keeps its
+//! surface`, `effect shader: <EDID> puts
 //! <n> add-on models of DEBR <id> on <who> (…)`, `actor alpha: <who> <a> (<n> meshes)`,
 //! and at exit `effect shaders summary: …`.
 
@@ -156,6 +159,7 @@ impl Active {
             covered: covered.iter().map(|e| (*e, Vec::new())).collect(),
             camera_sees: None,
             holes_texture: None,
+            cuts_surface: true,
             holed: HashMap::new(),
             addons: Vec::new(),
             faded_by: 1.0,
@@ -203,6 +207,9 @@ pub(crate) struct Active {
     coverage_state: HashMap<Entity, (AssetId<NifMaterial>, bool)>,
     /// The holes texture, when the shader has holes and it was found.
     holes_texture: Option<Handle<Image>>,
+    /// The holes cut the reference's own meshes too, not only the overlays
+    /// ([`cuts_surface`]).
+    cuts_surface: bool,
     /// Meshes given a material with holes: their own material and the copy.
     holed: HashMap<Entity, (Handle<NifMaterial>, Handle<NifMaterial>)>,
     /// The add-on models put on the reference: (entity above the model, rig root that
@@ -553,7 +560,11 @@ fn play(
                 (None, Source::Perk(..)) => "while the player aims (a companion perk)".to_string(),
             }
         );
-        st.active.insert(k, Active { on, shader: s, since: now, until, persist, fill, edge, cut: HashMap::new(), covered: HashMap::new(), coverage_state: HashMap::new(), camera_sees: None, holes_texture, holed: HashMap::new(), addons: Vec::new(), faded_by: 1.0, logged_fade: 1.0, hologram });
+        let cuts_surface = cuts_surface(game.world.forms, fnv_game::functions::base_of(game, FormId(on)));
+        if holes_texture.is_some() && !cuts_surface {
+            info!("effect shader: {} holes in the glow over {} only: it is no actor and keeps its surface", s.edid, game.data.name(FormId(on)));
+        }
+        st.active.insert(k, Active { on, shader: s, since: now, until, persist, fill, edge, cut: HashMap::new(), covered: HashMap::new(), coverage_state: HashMap::new(), camera_sees: None, holes_texture, cuts_surface, holed: HashMap::new(), addons: Vec::new(), faded_by: 1.0, logged_fade: 1.0, hologram });
     }
 
     // #3017: the script-played shaders on each reference, logged when the set changes
@@ -620,11 +631,12 @@ fn play(
             }
         }
         let t = now - a.since;
-        // Holes: each mesh drawn with a copy of its material that the holes eat away.
+        // Holes: an actor's meshes drawn each with a copy of its material that the holes eat
+        // away; the overlays of any reference open with the value returned.
         let holes = if let (Some(h), Some(tex)) = (a.shader.holes.as_ref(), a.holes_texture.as_ref()) {
             let value = h.value(t);
             let first = a.holed.is_empty();
-            for &(e, _, _, mat) in meshes {
+            for &(e, _, _, mat) in if a.cuts_surface { meshes } else { &[] } {
                 // The mesh's own material: beneath a cloak, or the original a fade's
                 // see-through copy is made from (#5134).
                 let fading = see_through.get(e).ok();
@@ -1025,6 +1037,15 @@ fn texture_path(t: &str) -> String {
     } else {
         format!("textures\\{path}")
     }
+}
+
+/// Whether a shader's holes cut the surface of a reference of `base`, or only the glow over
+/// it. An actor's body goes with the glow; a still object (a room's shell, a rock, a
+/// refrigerator) stays whole under it [observed: the original, `p216a_x13_vr_room_9774`,
+/// `p216c_laser_effect_still_and_person_9774`, `p216d_laser_effect_fridge_and_person_9774`].
+/// A base that is not known counts as an actor's, as before [design].
+fn cuts_surface(forms: &fnv_sim::FormStore, base: Option<FormId>) -> bool {
+    base.filter(|b| forms.sig(*b).is_some()).is_none_or(|b| fnv_game::ai::is_actor_base(forms, b))
 }
 
 /// Give a material the shader's holes at `value` (nif_material.rs, "Holes").
@@ -1968,5 +1989,36 @@ mod tests {
         assert_eq!(worn_by(&app, mesh), own);
         assert!(holed_mark(&app, mesh).is_none());
         assert!(!app.world().resource::<Assets<NifMaterial>>().contains(holed.id()));
+    }
+
+    /// #9774: the holes cut an actor's body, and only the glow over anything else.
+    #[test]
+    fn holes_cut_the_surface_of_actors_only() {
+        let mut forms = fnv_sim::FormStore::default();
+        for (id, sig) in [(1, b"NPC_"), (2, b"CREA"), (3, b"LVLN"), (4, b"LVLC"), (5, b"ACTI"), (6, b"STAT"), (7, b"MSTT"), (8, b"CONT")] {
+            forms.sigs.insert(FormId(id), *sig);
+        }
+        for id in 1..=8 {
+            assert_eq!(cuts_surface(&forms, Some(FormId(id))), id <= 4, "base {id}");
+        }
+        assert!(cuts_surface(&forms, None) && cuts_surface(&forms, Some(FormId(9))), "not known: as an actor");
+    }
+
+    /// #9774: on a still object the glow over it opens with the record's value, and the
+    /// object's mesh wears its own material from beginning to end.
+    #[test]
+    fn a_still_object_keeps_its_surface_under_the_glows_holes() {
+        let (mut app, _files, mesh, own, source) = holes_fixture(0xFF00_0015);
+        app.world_mut().resource_mut::<Shaders>().active.get_mut(&source).unwrap().cuts_surface = false;
+        for seconds in [0.0, 5.0, 7.0] {
+            pass(&mut app, seconds);
+            assert_eq!(worn_by(&app, mesh), own);
+            assert!(holed_mark(&app, mesh).is_none());
+            let fill = app.world().resource::<Shaders>().active[&source].fill.clone().unwrap();
+            assert_eq!(mat(&app, &fill).extension.holes.x, holes_at(&app, source, app.world().resource::<Time>().elapsed_secs()));
+        }
+        assert_eq!(app.world().resource::<Shaders>().holed, 0);
+        end_holes(&mut app);
+        assert_eq!(worn_by(&app, mesh), own);
     }
 }

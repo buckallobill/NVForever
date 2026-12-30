@@ -1,0 +1,58 @@
+RUN 0.000 creaturedt worn 6.49 57.3
+JIP bIgnoreDTDRFix 1 bProjImpactDmgFix 1 bLocalizedDTDR 0
+CHECK 8.484 0 1 0 36911.7 -117159.6 4 0 1 2 49995.9 0 0 100 2 1 92.6
+CHECK 30.220 1 1 0 37000.3 -117224.7 4 0 1 2 50000 0 0 100 2 1 72.0
+CHECK 43.432 2 1 0 37000.3 -117247.2 4 0 1 2 50000 0 0 100 2 1 92.6
+CHECK 52.802 3 1 0 36923.5 -117191.4 4 0 1 2 50000 0 0 100 2 1 92.6
+CHECK 64.406 4 1 0 36926.4 -117184.0 4 0 1 2 50000 0 0 100 2 1 92.6
+DONE 70.685 5
+
+Giant Radscorpion worn: damage 60, 10 hits, 10 blows
+  pace by the game's clock, 9 gaps: average 1.81 s, median 1.31 (1.27-2.68)
+  pace in real time, 9 gaps: average 1.83 s, median 1.31 (1.27-2.68); the clock ran 0.99 times as fast
+  55 losses under 2 left out, 1.23 Health in all (not looked into)
+  t 9.8 lost 35.00, DT read 0, DR 0, DT that fits 25.00, body 641.25, head 100.00
+  t 11.9 lost 35.00, DT read 0, DR 0, DT that fits 25.00, body 632.50, head 100.00, worn by 8.75 and 0.00
+  t 13.2 lost 35.00, DT read 0, DR 0, DT that fits 25.00, body 623.75, head 100.00, worn by 8.75 and 0.00
+  t 14.5 lost 35.00, DT read 0, DR 0, DT that fits 25.00, body 615.00, head 100.00, worn by 8.75 and 0.00
+  t 17.3 lost 35.00, DT read 0, DR 0, DT that fits 25.00, body 606.25, head 100.00, worn by 8.75 and 0.00
+  t 19.4 lost 35.00, DT read 0, DR 0, DT that fits 25.00, body 597.50, head 100.00, worn by 8.75 and 0.00
+  t 20.7 lost 35.00, DT read 0, DR 0, DT that fits 25.00, body 588.75, head 100.00, worn by 8.75 and 0.00
+  t 21.9 lost 35.00, DT read 0, DR 0, DT that fits 25.00, body 580.00, head 100.00, worn by 8.75 and 0.00
+  t 24.6 lost 35.00, DT read 0, DR 0, DT that fits 25.00, body 571.25, head 100.00, worn by 8.75 and 0.00
+  t 25.9 lost 35.00, DT read 0, DR 0, DT that fits 25.00, body 562.50, head 100.00, worn by 8.75 and 0.00
+
+Deathclaw worn: damage 125, 8 hits, 8 blows
+  pace by the game's clock, 7 gaps: average 1.21 s, median 0.97 (0.97-1.60)
+  pace in real time, 7 gaps: average 1.21 s, median 0.98 (0.97-1.60); the clock ran 1.00 times as fast
+  t 30.5 lost 100.00, DT read 0, DR 0, DT that fits 25.00, body 641.25, head 100.00
+  t 32.1 lost 100.00, DT read 0, DR 0, DT that fits 25.00, body 632.50, head 100.00, worn by 8.75 and 0.00
+  t 33.1 lost 100.00, DT read 0, DR 0, DT that fits 25.00, body 623.75, head 100.00, worn by 8.75 and 0.00
+  t 34.1 lost 100.00, DT read 0, DR 0, DT that fits 25.00, body 615.00, head 100.00, worn by 8.75 and 0.00
+  t 35.6 lost 100.00, DT read 0, DR 0, DT that fits 25.00, body 606.25, head 100.00, worn by 8.75 and 0.00
+  t 36.5 lost 100.00, DT read 0, DR 0, DT that fits 25.00, body 597.50, head 100.00, worn by 8.75 and 0.00
+  t 37.5 lost 100.00, DT read 0, DR 0, DT that fits 25.00, body 588.75, head 100.00, worn by 8.75 and 0.00
+  t 39.1 lost 100.00, DT read 0, DR 0, DT that fits 25.00, body 580.00, head 100.00, worn by 8.75 and 0.00
+
+Giant Radscorpion worn 60%: damage 60, 4 hits, 4 blows
+  pace by the game's clock, 3 gaps: average 1.44 s, median 1.30 (1.00-2.02)
+  pace in real time, 3 gaps: average 1.44 s, median 1.30 (1.00-2.02); the clock ran 1.00 times as fast
+  t 43.9 lost 35.00, DT read 0, DR 0, DT that fits 25.00, body 381.25, head 60.00
+  t 45.1 lost 95.00 critical, DT read 0, DR 0, DT that fits 25.00, body 372.50, head 60.00, worn by 8.75 and 0.00
+  t 46.5 lost 35.00, DT read 0, DR 0, DT that fits 25.00, body 363.75, head 60.00, worn by 8.75 and 0.00
+  t 48.5 lost 35.00, DT read 0, DR 0, DT that fits 25.00, body 355.00, head 60.00, worn by 8.75 and 0.00
+
+Giant Radscorpion worn 30%: damage 60, 4 hits, 4 blows
+  pace by the game's clock, 3 gaps: average 2.10 s, median 1.99 (1.27-3.05)
+  pace in real time, 3 gaps: average 2.11 s, median 1.99 (1.27-3.05); the clock ran 1.00 times as fast
+  t 54.2 lost 39.00, DT read 0, DR 0, DT that fits 21.00, body 187.65, head 30.00
+  t 56.0 lost 39.18, DT read 0, DR 0, DT that fits 20.82, body 180.36, head 30.00, worn by 7.29 and 0.00
+  t 58.8 lost 99.36 critical, DT read 0, DR 0, DT that fits 20.64, body 173.14, head 30.00, worn by 7.22 and 0.00
+  t 60.1 lost 39.54, DT read 0, DR 0, DT that fits 20.46, body 165.98, head 30.00, worn by 7.16 and 0.00
+
+Giant Radscorpion worn, DT set to 0: damage 60, 3 hits, 3 blows
+  pace by the game's clock, 2 gaps: average 2.12 s, median 2.12 (1.85-2.40)
+  pace in real time, 2 gaps: average 2.12 s, median 2.12 (1.85-2.40); the clock ran 1.00 times as fast
+  t 65.8 lost 35.00, DT read 0, DR 0, DT that fits 25.00, body 641.25, head 100.00
+  t 67.5 lost 95.00 critical, DT read 0, DR 0, DT that fits 25.00, body 632.50, head 100.00, worn by 8.75 and 0.00
+  t 70.1 lost 35.00, DT read 0, DR 0, DT that fits 25.00, body 623.75, head 100.00, worn by 8.75 and 0.00

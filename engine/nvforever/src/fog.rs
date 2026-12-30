@@ -103,7 +103,8 @@ pub fn installed() -> bool {
 }
 
 /// The systems that write into the main camera's fog after the sky does (haze.rs, aerial.rs):
-/// the cameras that copy that fog (the 3D scope's lens) run after them.
+/// the reflection's and the extender functions' cameras copy that fog in PostUpdate, after
+/// them; the Code Mods' cameras copy it in Update, in no fixed order against them.
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FogWriters;
 

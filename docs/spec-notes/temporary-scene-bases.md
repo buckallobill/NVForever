@@ -263,5 +263,9 @@ reference's model, never the base's, so no frame draws the item before. [hypothe
 assault rifle a player saw for a second in place of a frag mine was #9132: their mod sets
 the clone's model before each placement (#9132's log), and until then every set after the
 first placement was refused. Their build was not told.
+[observed in NVForever, 2026-12-30, build f99355eddf, smoke `temp-clone-pickups`] In the
+running game one clone shown for a carbine, a frag mine, a frag grenade, a book and the
+mine again, its model set before each placement, is drawn once each time, with the model of
+the item shown then. The mod itself was not run: it is not on the test machine.
 A script that places first and sets the model after still shows the model at placing here
 [hypothesis; observer check 9132-placed-clone-model-change].

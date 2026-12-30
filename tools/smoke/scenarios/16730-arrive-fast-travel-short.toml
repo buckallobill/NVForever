@@ -1,7 +1,7 @@
 [[scenario]]
 name = "arrive-fast-travel-short"
 source = "issue #1208: a short fast travel inside the loaded area moves nobody who was in it (docs/spec-notes/packages.md §8)"
-note = "Novac at 12:00 by the dinosaur; a fast travel to Novac's own marker 2,427 units away (no time passes). Every resident in the loaded area before the trip stays where it is: Manny Vargas, on his way up to the dinosaur's mouth, goes on walking. Residents of the rooms behind Novac's doors are near the player and unseen: some are put at their package's place (6 on 2026-11-01)"
+note = "Novac at 12:00 by the dinosaur; a fast travel to Novac's own marker 2,427 units away (3 to 4 game minutes pass). Every resident in the loaded area before the trip stays where it is: Manny Vargas, on his way up to the dinosaur's mouth, goes on walking. Residents of the rooms behind Novac's doors are near the player and unseen: some are put at their package's place (6 on 2026-11-01)"
 areas = ["ai", "residents", "fast-travel"]
 paths = ["crates/fnv-ai/src/arrive.rs", "engine/nvforever/src/residents.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_SCRIPT = "6:call:-:ShowMap:0x0009289B:1", NVF_PLAY_TEST_PIPBOY = "12:open,14:page=data,15:tab=1,16:travel=0009289B,17:key=use" }

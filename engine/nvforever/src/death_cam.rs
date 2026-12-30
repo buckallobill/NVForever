@@ -269,7 +269,7 @@ pub(crate) fn watch(
             cam.revived = None;
             let third = control.third_person_view();
             // A pose kept from an earlier death would put the body back at rest there.
-            ragdolls.rest.remove(&player);
+            ragdolls.forget(player);
             let templates = crate::ragdoll::worn_templates(actor_world.as_deref(), body.worn());
             let corpse = body.third_rig().and_then(|(root, rig)| Some((root, data.as_deref().and_then(|d| ragdolls.corpse(d, &rig, &templates))?, rig)));
             let body = corpse.map(|(root, c, rig)| {
@@ -344,7 +344,7 @@ pub(crate) fn watch(
             if let Some(p) = phys.as_deref_mut() {
                 p.world.remove_ragdoll(player);
             }
-            ragdolls.rest.remove(&player);
+            ragdolls.forget(player);
             cam.down = None;
             info!("death camera: the player lives again: the body, the view and the clock are the player's");
         }

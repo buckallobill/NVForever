@@ -1931,7 +1931,7 @@ The combat controls are the tab's own rows (above); after Block stands how aimin
   are drawn. High draws them into a buffer of two
   fifths of the render size, Normal a third, Performance a quarter; Normal and Performance
   also look for cloud along each ray at twice the spacing. A prototype. The water's
-  reflection, the scope's lens and a mod's extra cameras keep the weather's flat clouds while
+  reflection and a mod's extra cameras keep the weather's flat clouds while
   it is drawn. With Cloud shadows on, switching it rebuilds the world's material pipelines.
   Off in every preset; not in the original. Outdoors only.
 - Shown as a list since 2026-11-23; an INI written while it was an on/off switch (`1`/`0`,

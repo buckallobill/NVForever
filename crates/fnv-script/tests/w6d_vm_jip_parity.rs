@@ -365,6 +365,58 @@ end
     assert_eq!(host.vars[&6], Value::Ref(0), "StringToRef must keep bare-hex-only Vm::plugin_form");
 }
 
+/// What GetFormFromMod gives for these arguments, in a load order of made-up plugins.
+fn looked_up(args: &str) -> Value {
+    struct Mods(TestHost);
+    impl Host for Mods {
+        fn var_kind(&mut self, v: &VarRef) -> VarKind { self.0.var_kind(v) }
+        fn ext(&mut self) -> Option<&mut ExtStore> { self.0.ext() }
+        fn get_var(&mut self, v: &VarRef) -> Result<Value, String> { self.0.get_var(v) }
+        fn set_var(&mut self, v: &VarRef, x: Value) -> Result<(), String> { self.0.set_var(v, x) }
+        fn ref_value(&mut self, r: RefIndex) -> Result<Value, String> { self.0.ref_value(r) }
+        fn call(&mut self, o: u16, on: Option<Value>, a: &[ArgValue]) -> Result<Value, String> { self.0.call(o, on, a) }
+        fn mod_index(&mut self, name: &str) -> Option<u32> {
+            ["Base.esm", "Loot.esp", "Both.esp", "Both.esm", "Loot 1.2.esp"].iter().position(|m| m.eq_ignore_ascii_case(name)).map(|i| i as u32)
+        }
+        fn form_sig(&mut self, form: u32) -> Option<[u8; 4]> { (form & 0x00FF_FFFF == 0x1234).then_some(*b"SCPT") }
+    }
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+    let table = FunctionTable::load(&p).expect("functions.json loads");
+    let src = format!("ref rA\nfloat fId\nbegin GameMode\nlet fId := 1234\nlet rA := GetFormFromMod {args}\nend\n");
+    // As a mod's file is compiled at run time.
+    let compiled = fnv_script::compile::compile_mod_runtime(&src, &table, &NoForms);
+    assert!(compiled.errors().next().is_none(), "{args}: {:?}", compiled.diags);
+    let dec = decode(&compiled.bytes, &table);
+    let mut host = Mods(TestHost { ext: ExtStore::default(), vars: HashMap::new() });
+    Vm::new(&table, &mut host, RunOpts { strict: true, ..RunOpts::default() }).run(&dec.program.blocks[0].body).expect("runs");
+    host.0.vars[&1]
+}
+
+#[test]
+fn getformfrommod_takes_an_id_written_as_a_number() {
+    assert_eq!(looked_up(r#""Loot.esp" "1234""#), Value::Ref(0x0100_1234));
+    assert_eq!(looked_up(r#""Loot.esp" 1234"#), Value::Ref(0x0100_1234), "the digits, not the number's own hex");
+    assert_eq!(looked_up(r#""Loot.esp" 001234"#), Value::Ref(0x0100_1234));
+    assert_eq!(looked_up(r#""Loot.esp" 0x1234"#), Value::Ref(0x0100_1234), "as typed, not 4660");
+    assert_eq!(looked_up(r#""Loot.esp" 0X1234"#), Value::Ref(0x0100_1234));
+    // A number a script worked out or keeps is no ID, whatever its digits spell.
+    for no_id in ["1234.5", "-1234", "123400000000", "4660", "fId", "(1234)", "(1000 + 234)"] {
+        assert_eq!(looked_up(&format!(r#""Loot.esp" {no_id}"#)), Value::Ref(0), "{no_id}");
+    }
+}
+
+#[test]
+fn getformfrommod_finds_a_plugin_named_without_its_extension() {
+    assert_eq!(looked_up(r#""loot" "1234""#), Value::Ref(0x0100_1234));
+    assert_eq!(looked_up(r#""Loot" 1234"#), Value::Ref(0x0100_1234), "both at once, as the add-on writes it");
+    assert_eq!(looked_up(r#""Both" 1234"#), Value::Ref(0x0300_1234), "the master first");
+    assert_eq!(looked_up(r#""Both.esp" 1234"#), Value::Ref(0x0200_1234), "a full name is that plugin");
+    assert_eq!(looked_up(r#""Loot 1.2" 1234"#), Value::Ref(0x0400_1234), "a dot in the name is no extension");
+    for none in ["Loot.esm", "NoSuchMod", ""] {
+        assert_eq!(looked_up(&format!(r#""{none}" 1234"#)), Value::Ref(0), "{none:?}");
+    }
+}
+
 }
 
 mod w6d11_refmap_getall_tests {

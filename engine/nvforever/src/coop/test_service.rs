@@ -33,6 +33,8 @@
 //! - `NVF_COOP_TEST_GUEST_DOWN=<from>:<to>`: from `from` to `to` seconds after it is let in,
 //!   the guest says it is down (`flag::DOWN`); after, up again as a revived player is, so the
 //!   host's run can check the downed stand-in stays in its world and is drawn (#6095).
+//! - `NVF_COOP_TEST_GUEST_CLOAK=<from>:<to>`: from `from` to `to` seconds after it is let in,
+//!   the guest tells a Stealth Boy's cloak (Chameleon 75), again every second (#10905).
 //! - `NVF_COOP_TEST_GUEST_PICK=<from>:<to>`: from `from` to `to` seconds after it is let in,
 //!   the guest stays in touch but tells no place, as a game on its character picker does
 //!   (#10895). Not with `_WALK`, `_EMOTE` or `_CHARACTER`, which keep telling one.
@@ -257,6 +259,8 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
                 let n: Vec<f32> = v.split(':').filter_map(|p| p.trim().parse().ok()).collect();
                 <[f32; 5]>::try_from(n).ok().filter(|w| w[4] > 0.0)
             });
+            let cloak_window = std::env::var("NVF_COOP_TEST_GUEST_CLOAK").ok().and_then(|v| window(&v));
+            let mut cloak_told: Option<(bool, Instant)> = None;
             let mut last_walk = Instant::now();
             let mut sent: Option<(bool, bool, bool)> = None;
             let mut host_at: Option<nvf_coop::net::PlayerState> = None;
@@ -308,6 +312,14 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
                     let secs = (now - at).as_secs_f32();
                     let in_menu = menu_window.is_some_and(|(from, to)| secs >= from && secs < to);
                     let down = down_window.is_some_and(|(from, to)| secs >= from && secs < to);
+                    let cloaked = cloak_window.is_some_and(|(from, to)| secs >= from && secs < to);
+                    let changed = cloaked != cloak_told.is_some_and(|(c, _)| c);
+                    if (changed || cloaked && cloak_told.is_some_and(|(_, t)| now - t >= Duration::from_secs(1))) && guest.send_cloak(if cloaked { 75 } else { 0 }, 0, changed) {
+                        cloak_told = Some((cloaked, now));
+                        if changed {
+                            info!("co-op test guest: {name} is {}", if cloaked { "cloaked" } else { "no longer cloaked" });
+                        }
+                    }
                     let picks = pick_window.is_some_and(|(from, to)| secs >= from && secs < to);
                     if sent != Some((in_menu, down, picks)) {
                         let mut state = initial_state.unwrap_or_else(|| nvf_coop::net::PlayerState::at(nvf_coop::net::Place::Exterior(0x000D_A726), [0.0, 0.0, 100.0], 0.0));

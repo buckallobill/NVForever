@@ -202,7 +202,7 @@ pub const ENV: &str = "NVF_PLAY_DEBUG_SCENE_CUBE";
 /// A face's side in texels (a power of two: Bevy's filter asks it, generate.rs).
 pub const SIDE: u32 = 128;
 /// The capture camera's order: before the water mirror (-1), the minimap (-2) and the
-/// scope's lens cameras (-4, -5), after the extra cameras (-10 and below) [design].
+/// scope's picture cameras, after the extra cameras (-10 and below) [design].
 pub const CAPTURE_ORDER: isize = -7;
 /// Distance the world camera moves from the last capture's eye before the next capture,
 /// game units (Bevy's are the same, world.rs `game_to_bevy`) [design: about a room's width;

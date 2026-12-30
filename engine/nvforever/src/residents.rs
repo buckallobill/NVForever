@@ -6566,6 +6566,16 @@ pub(crate) mod tests {
         residents
     }
 
+    pub(crate) fn with_undrawn_walker(world: &crate::world::WorldData, game: &fnv_game::Game<'_>, actor: FormId) -> super::Residents {
+        let mut residents = with_test_walker(world, game, actor);
+        let p = game.world.placed.get(actor).unwrap();
+        residents.core.add_resident(actor, p.base.0, false, 1.0, p.pos, String::new(), false);
+        let r = residents.core.list.iter_mut().find(|r| r.actor == actor).unwrap();
+        r.joined = true;
+        r.present = true;
+        residents
+    }
+
     use super::{carries_cell, drawn_twice, level_for, newly_loaded, package_cells, recently_loaded, RunEnd, StopRun, RECENTLY_LOADED_HOURS};
     use crate::world::CellKey;
     use fnv_ai::ProcessLevel;

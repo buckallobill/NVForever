@@ -1051,6 +1051,21 @@ fn drop_part(
     );
 }
 
+/// The ragdoll bodies of each part the game's record has severed (not exploded) from the
+/// actor, by location: part by part, as one can lie within another (a forearm of its arm).
+pub(crate) fn severed_bodies(game: &fnv_game::Game, combat: &Combat, rig: &ActorRig, corpse: &Corpse, limb: Option<&LimbRig>) -> Vec<(i32, Vec<usize>)> {
+    let gone = game.limbs_gone(FormId(rig.reference));
+    if !gone.iter().any(|g| !g.1) {
+        return Vec::new();
+    }
+    let Some(data) = body_parts(combat, rig, limb) else { return Vec::new() };
+    let bodies = |location| {
+        let nodes = part_nodes(rig, data, location);
+        corpse.body_bones().iter().enumerate().filter(|(_, b)| nodes.contains(b)).map(|(i, _)| i).collect::<Vec<_>>()
+    };
+    gone.iter().filter(|g| !g.1).map(|&(l, _)| (l, bodies(l))).filter(|(_, b)| !b.is_empty()).collect()
+}
+
 /// Cut each severed part's ragdoll bodies from the rest (idempotent; again after the
 /// ragdoll is built anew).
 fn cut_ragdolls(script: Option<Res<ScriptState>>, combat: Res<Combat>, corpses: Query<(&ActorRig, &Corpse, Option<&LimbRig>)>, mut phys: ResMut<PhysState>, mut gore: ResMut<Gore>) {
@@ -1059,17 +1074,7 @@ fn cut_ragdolls(script: Option<Res<ScriptState>>, combat: Res<Combat>, corpses: 
         if !corpse.live {
             continue;
         }
-        let gone = game.limbs_gone(FormId(rig.reference));
-        if !gone.iter().any(|g| !g.1) {
-            continue;
-        }
-        let Some(data) = body_parts(&combat, rig, limb) else { continue };
-        for &(location, _) in gone.iter().filter(|g| !g.1) {
-            let nodes = part_nodes(rig, data, location);
-            let bodies: Vec<usize> = corpse.body_bones().iter().enumerate().filter(|(_, b)| nodes.contains(b)).map(|(i, _)| i).collect();
-            if bodies.is_empty() {
-                continue;
-            }
+        for (location, bodies) in severed_bodies(game, &combat, rig, corpse, limb) {
             let n = phys.world.cut_ragdoll(rig.reference, &bodies);
             if n > 0 {
                 gore.joints_cut += n as u32;

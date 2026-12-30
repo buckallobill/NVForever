@@ -397,6 +397,23 @@ pub fn leg_speed(g: &Game, crippled: usize) -> f64 {
     .clamp(0.0, 1.0)
 }
 
+/// `fMoveBaseSpeed`, `fMoveRunMult` and `fMove2HBigPenalty` when the load order lacks them
+/// [observed: 77, 4 and 0.1 in FalloutNV.esm].
+pub const MOVE_BASE_SPEED: f64 = 77.0;
+pub const MOVE_RUN_MULT: f64 = 4.0;
+pub const MOVE_2H_PENALTY: f64 = 0.1;
+/// `fMoveNoWeaponMult`, which FalloutNV.esm does not set [documented: GECK wiki Movement
+/// Settings, 1.1; observed: fast-travel.md §4].
+pub const NO_WEAPON_MOVE_MULT: f64 = 1.1;
+/// [`Game::travel_speed`] of a healthy player in light armour with no weapon out.
+pub const TRAVEL_SPEED: f64 = MOVE_BASE_SPEED * MOVE_RUN_MULT * NO_WEAPON_MOVE_MULT;
+
+/// The two-handed weapon stances, by WEAP DNAM animation type: Melee (2 Hand) 2, the
+/// rifles 5-7, Handle (2 Hand) 8 and Launcher (2 Hand) 9 [documented: xEdit
+/// wbWeaponAnimTypeEnum, schemas/fnv/objects.json], the "(2 Hand)" types
+/// `fnv_combat::WeaponStats::two_handed` reads.
+pub const TWO_HANDED_ANIM_TYPES: [i64; 6] = [2, 5, 6, 7, 8, 9];
+
 /// `fMoveMediumArmorPenalty` and `fMoveHeavyArmorPenalty` when the load order lacks
 /// them [observed: 0.075 and 0.15 in FalloutNV.esm].
 pub const MEDIUM_ARMOR_MOVE_PENALTY: f64 = 0.075;
@@ -1661,6 +1678,32 @@ impl Game<'_> {
         let per = self.tweaks.agility_speed_per_point;
         let agility = if per != 0.0 { (1.0 + per * (actor::actor_value(self, r, crate::actor_values::AGILITY).unwrap_or(5.0) - 5.0)).max(0.1) } else { 1.0 };
         (mult / 100.0).clamp(0.0, 10.0) * self.armor_speed_mult(r) * agility
+    }
+
+    /// The speed (units a second) the clock counts a fast travel at: the actor's run now
+    /// [observed: the original's trips, fast-travel.md §4]. `fMoveBaseSpeed` × `fMoveRunMult`,
+    /// × `fMoveNoWeaponMult` with no weapon out, × its Speed Mult, × what its legs allow, × 1
+    /// less the body armour's penalty and, with a two-handed weapon out (`weapon_slows`),
+    /// `fMove2HBigPenalty`: the two penalties add up. The original takes a changed Speed Mult
+    /// or setting only after a change of equipment; here it counts at once, as it does for
+    /// the player's own run ([`Game::move_speed_mult`]) [design].
+    pub fn travel_speed(&mut self, r: FormId, weapon_slows: bool) -> f64 {
+        let run = setting(self, "fMoveBaseSpeed", MOVE_BASE_SPEED) * setting(self, "fMoveRunMult", MOVE_RUN_MULT);
+        let armor = self.armor_speed_mult(r);
+        let (hand, two_handed) = if self.weapon_is_out(r) {
+            (1.0, if weapon_slows && self.holds_two_handed(r) { setting(self, "fMove2HBigPenalty", MOVE_2H_PENALTY) } else { 0.0 })
+        } else {
+            (setting(self, "fMoveNoWeaponMult", NO_WEAPON_MOVE_MULT), 0.0)
+        };
+        let speed = run * hand * (self.move_speed_mult(r) / armor) * (armor - two_handed).clamp(0.1, 1.0) * self.leg_speed_mult(r);
+        if speed.is_finite() { speed.max(0.0) } else { 0.0 }
+    }
+
+    /// Whether the weapon the actor has equipped is one of the two-handed ones.
+    fn holds_two_handed(&self, r: FormId) -> bool {
+        let items = self.world.equipment(r).unwrap_or_default();
+        let weapon = items.into_iter().find(|&i| self.world.forms.item(i).is_some_and(|it| it.kind == fnv_sim::forms::ItemKind::Weapon));
+        weapon.and_then(|w| self.data.weapon_anim_types.get(&w)).is_some_and(|t| TWO_HANDED_ANIM_TYPES.contains(t))
     }
 
     /// An actor's limb conditions, codes 25–31 in order.

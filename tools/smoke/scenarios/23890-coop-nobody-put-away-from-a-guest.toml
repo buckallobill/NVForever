@@ -1,10 +1,10 @@
 [[scenario]]
 name = "coop-nobody-put-away-from-a-guest"
 source = "#10218 (docs/spec-notes/packages.md §8.1): an actor nobody has seen yet is put at its first package's place, but not from or to a co-op guest's surroundings; the rule asked only for the host's loaded area, so one beside a far guest could vanish, or appear there"
-note = "coop-far-guest-host-cost's setup: the host far north of Goodsprings, a guest with no window in Goodsprings at noon, so its residents have their first update beside the guest. The squares forbidden are within about 3,500 units of the guest (-68375, 4800). Compare with a build from before the change: whether anyone was put there in this setup is not known, so a pass alone does not show the fix"
+note = "coop-far-guest-host-cost's setup: the host far north of Goodsprings, a guest with no window in Goodsprings at noon, so its residents have their first update beside the guest. The squares forbidden are within about 3,500 units of the guest (-68375, 4800). Compare with a build from before the change: whether anyone was put there in this setup is not known, so a pass alone does not show the fix. UDP port 27986 since 2026-12-30: it shared 27984 with coop-far-guest-host-cost, and when both ran at once its lobby could not open"
 areas = ["coop", "ai"]
 paths = ["crates/fnv-ai/src/arrive.rs", "crates/fnv-ai/src/process.rs", "engine/nvforever/src/coop/areas.rs"]
-env = { NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "27984", NVF_COOP_SIGNAL = "local", NVF_COOP_TEST_GUEST = "SmokeGuest", NVF_PLAY_TEST_LOBBY = "10:admit,13:admit,16:admit", NVF_COOP_TEST_GUEST_AT = "000DA726:-68375:4800:8352" }
+env = { NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "27986", NVF_COOP_SIGNAL = "local", NVF_COOP_TEST_GUEST = "SmokeGuest", NVF_PLAY_TEST_LOBBY = "10:admit,13:admit,16:admit", NVF_COOP_TEST_GUEST_AT = "000DA726:-68375:4800:8352" }
 args = ["--cell", "Goodsprings", "--pos=-45600,65000,7000", "--play", "--no-voice", "--no-messages", "--hour", "12"]
 run_seconds = 60
 expect = [

@@ -1,0 +1,43 @@
+slots_payouts.py luck_slots1.log ... luck_slots13.log luck_reels1.log luck_reels2.log luck_reels4.log luck_pay1.log --reels reels.csv   (2026-12-29)
+reels.csv: reel_pictures.py reeltrial reels.csv w-reels1 w-reels2 w-reels4
+134123 spins; the chips moved by another number than the line said in 0
+times the bet, on top of it (-1: the bet lost):
+  bet  1: 126026 spins: -1 94592, +2 27480, +5 2213, +10 369, +20 256, +30 333, +40 281, +60 290, +100 212
+  bet  2: 2000 spins: -1 1267, +2 619, +5 41, +10 15, +20 13, +30 12, +40 9, +60 18, +100 6
+  bet  5: 3097 spins: -1 1981, +2 923, +5 73, +10 12, +20 18, +30 23, +40 27, +60 29, +100 11
+  bet 25: 3000 spins: -1 1936, +2 881, +5 67, +10 25, +20 13, +30 27, +40 17, +60 19, +100 15
+three alike without "You feel lucky.": 516, mean prize 39.8: 10 145, 20 64, 30 88, 40 63, 60 74, 100 82
+three alike with "You feel lucky.": 1534, mean prize 39.5: 10 276, 20 236, 30 307, 40 271, 60 282, 100 162
+chips brought back for each chip bet (95%), and by the rule:
+  Luck  1: 8700 spins, 0.49 +- 0.04, rule 0.49
+  Luck  2: 9000 spins, 0.58 +- 0.05, rule 0.57
+  Luck  3: 9000 spins, 0.69 +- 0.07, rule 0.65
+  Luck  4: 9020 spins, 0.73 +- 0.07, rule 0.73
+  Luck  5: 8700 spins, 0.87 +- 0.07, rule 0.86
+  Luck  6: 16500 spins, 0.99 +- 0.06, rule 1.00
+  Luck  7: 16506 spins, 1.29 +- 0.09, rule 1.24
+  Luck  8: 16500 spins, 1.45 +- 0.09, rule 1.57
+  Luck  9: 16500 spins, 2.14 +- 0.13, rule 2.00
+  Luck 10: 23697 spins, 2.56 +- 0.12, rule 2.52
+pictures: 4487, on 4455 the reels show what was paid by the table below, on 32 not
+  three lemons: paid 0 1 times
+  three cherries: paid 10 13 times
+  three bells: paid 10 12 times
+  three BARs: paid 20 25 times
+  three sevens: paid 30 27 times
+  three lemons: paid 40 25 times
+  three grapes: paid 60 33 times
+  three oranges: paid 100 13 times
+cherries (C) on the left, middle and right reel:
+  ..C: paid 0 2 times
+  ..C: paid 2 657 times
+  .C.: paid 0 2 times
+  .C.: paid 2 628 times
+  C..: paid 0 5 times
+  C..: paid 2 606 times
+  .CC: paid 2 2 times
+  .CC: paid 5 54 times
+  C.C: paid 2 4 times
+  C.C: paid 5 56 times
+  CC.: paid 2 4 times
+  CC.: paid 5 53 times

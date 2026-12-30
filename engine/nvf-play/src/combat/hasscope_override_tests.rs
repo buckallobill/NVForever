@@ -1,6 +1,6 @@
 use super::*;
 use crate::PlayerCamera;
-use crate::aim_zoom::{AimZoom, Scope, Scope3d, ZOOM_SECONDS, zoom};
+use crate::aim_zoom::{AimZoom, Scope, ZOOM_SECONDS, zoom};
 use crate::touch_action_presentation::{
     AdaptiveTouchActions, AimPresentation, TouchActionPresentationPlugin,
 };
@@ -123,8 +123,7 @@ fn fixture() -> App {
         })
         .init_resource::<Time<Real>>()
         .init_resource::<AimZoom>()
-        .init_resource::<Scope>()
-        .init_resource::<Scope3d>();
+        .init_resource::<Scope>();
     app.world_mut()
         .spawn((PlayerCamera, Projection::Perspective(default())));
     app
@@ -169,7 +168,6 @@ fn check(app: &mut App, weapon: FormId, scoped: bool) {
     assert_eq!(scope.on, scoped);
     assert_eq!(scope.model.as_deref(), scoped.then_some(MODEL));
     assert_eq!(scope.weapon, scoped.then_some(weapon));
-    assert!(!scope.lens_3d);
 }
 
 #[test]

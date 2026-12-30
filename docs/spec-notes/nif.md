@@ -471,6 +471,10 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   indoors its far faces and inner panels painted over its near face from one side [observed: player report on 0.10.0,
   `fnvtool nif decode` and the texture's counts as the issue gives them]. Whether the original shows it solid from
   every side: observer check 8960-mutagen-tank-from-every-side.
+  A shape marked for an environment map in its shader flags has the core of its solid texels alone (alpha 0.98 and above),
+  however few: the virtual reality pod's lid (`furniture\tlpod01.nif`, `PodLid01:1`, flags 4333, no map named, 11.6 % of
+  `MQ04TranquilityPodGlass.dds` solid) drew its far ribs over its near ones [observed: `fnvtool nif decode`, the pods of
+  NellisHangar2 in NVForever, 2026-12-30, #10908] [engineering choice; the original not looked at].
   The same kind of shape with a plain environment map (not a window's) writes its depth in the main pass
   while it blends, as hair does, wherever it is drawn, an actor's hands and first person included, where no core is made
   (`nif_spawn::blend_writes_depth`, #6174): fragments below alpha 0.05 are dropped (`BLEND_DEPTH_CUT`), the rest
@@ -593,6 +597,20 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   `pbr_input_from_standard_material` fills the emissive light in only for lit materials
   [observed: bevy_pbr 0.19 `pbr_fragment.wgsl`], so an unlit shape's stayed black. The
   shader now reads the material's emissive light for unlit shapes itself.
+- **Two odd-looking Fallout 3 surfaces are the files' own** (2026-12-30, Tale of Two
+  Wastelands) [observed: the original, `p220_ttw_pad_and_vault87_3037_9510`,
+  `p221_ttw_vault87_light_first_9510_3037`, and our pictures from the same places]:
+  - **`PFallsEulogysPad`, #3037.** Pale joints between the floor tiles
+    (`NeoclassicalMainTile01.dds` and its normal map) and broken plaster along the foot of
+    the wall (`neormpittotallwall02.nif` shape `:3`, alpha-tested at 200). At three joints,
+    light on, the brightest point was 2.3 to 4.1 times the tile beside it in the original
+    and 1.9 to 3.7 in ours with a point light. The plaster has the same outline in both.
+  - **`Vault87b`, #9510.** The floor of `vhallsmexsmr01.nif` (0x181B7 of Fallout3.esm)
+    has one corner normal, at world (1536, -2624, 8192), tilted about 44 degrees, so a
+    piece of floor with a straight edge takes no light from the player. It is there in the
+    original too, with the same edge: 8 of 255 inside with the light on, 37 beside it (ours
+    10 and 62). Ours looks more like a wedge because our light also reaches the floor
+    behind it (48, the original 7): the flashlight's reach is ours [design, flashlight.rs].
 - **Missing textures** (2026-12-27, #9218). A mod's model can name a texture that is in no
   archive or folder. [observed: player report R-8XV32ZCA] a mod's `ashpile01.nif` names
   four that did not load (the pile's diffuse, normal and glow map, and the smoke's own
@@ -1189,8 +1207,7 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   grass_fire_fx.rs). Weapons (weapons.rs) also multiply in a root, but they are actor
   parts, whose materials never mark a billboard; the dialogue Pip-Boy clears the soft
   fade; the terminal, roulette and scope overlay cameras have no depth prepass, so no
-  distance fade runs there, only the near fade (the scope's lens camera has one, but
-  draws the world's references). Shapes built outside the model loader (particles, which
+  distance fade runs there, only the near fade. Shapes built outside the model loader (particles, which
   take their distance from the emitter's radius, actor parts, the viewer's spawn) are
   never billboard glow cards and keep the rule and distance they had.
 

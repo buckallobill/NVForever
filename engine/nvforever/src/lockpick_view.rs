@@ -38,7 +38,7 @@
 //!   from their tiles, and gets sharp again as the menu fades out [hypothesis: a player's
 //!   memory of the original; design: how strongly, and the fade].
 
-use crate::imagespace::{ImageSpaceGrade, LensGrade, TILE_MENU_BLUR};
+use crate::imagespace::{ImageSpaceGrade, TILE_MENU_BLUR};
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{ImageRenderTarget, RenderTarget};
@@ -89,8 +89,8 @@ fn room_blur(own: f32, shown: f32) -> f32 {
 }
 
 /// The room behind the lock, blurred. After `Update`: `update_grade` writes every grade
-/// afresh there, so nothing stays when the menu goes. A 3D scope's lens keeps its own grade.
-fn room(screen: Res<LockpickScreen>, time: AidTime, mut grades: Query<&mut ImageSpaceGrade, Without<LensGrade>>, mut on: Local<bool>) {
+/// afresh there, so nothing stays when the menu goes.
+fn room(screen: Res<LockpickScreen>, time: AidTime, mut grades: Query<&mut ImageSpaceGrade>, mut on: Local<bool>) {
     let shown = screen.0.as_ref().map(|s| s.fade(time.elapsed_secs()));
     if shown.is_some() != *on {
         *on = shown.is_some();

@@ -101,6 +101,8 @@ pub enum Kind {
     CodemodUnreliable,
     /// Optional item-use animations (`crate::item_use`): unreliable kind-32 lane in both directions.
     ItemUse,
+    /// A player's own cloak (`crate::cloak`): optional kind-32 lane in both directions.
+    Cloak,
     /// Optional early quest completion rewards (`crate::reward_early`): kind-32 lane, from the host only.
     RewardEarly,
     /// What an actor did (`crate::acts`): unreliable kind-32 lane in both directions.
@@ -163,6 +165,7 @@ pub fn default_rate(kind: Kind) -> Option<Rate> {
         Kind::Voice => Some(crate::voice::RATE),
         Kind::JoinDiag => r(64.0, 32.0),
         Kind::ItemUse => Some(crate::item_use::RATE),
+        Kind::Cloak => copies(8.0, 4.0),
         Kind::Acts => Some(crate::acts::RATE),
         Kind::Npcs | Kind::Lines | Kind::Presence | Kind::Wear | Kind::Clock | Kind::Scene | Kind::Actors | Kind::Sneak | Kind::Stealth | Kind::OutCold => r(10.0, 10.0),
         Kind::State | Kind::Ping => r(2.0 * SEND_HZ as f32, 3.0 * SEND_HZ as f32),
@@ -551,6 +554,8 @@ impl Guard {
                 Some(Ok(())) | None => Ok(None),
                 Some(Err(_)) => Err(Reason::Bounds),
             },
+            // Its own player's cloak only (`crate::cloak`).
+            Msg::Cloak(c) => bounded(peer.is_none_or(|id| id == c.player)),
             // Its own player's attacks only: the NPCs are the host's (`crate::acts::check`).
             Msg::Acts(acts) => bounded(peer.is_none_or(|id| crate::acts::check(id, acts))),
             Msg::Look { look, .. } => bounded(look.len() <= LOOK_MAX),

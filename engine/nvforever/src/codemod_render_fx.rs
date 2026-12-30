@@ -516,7 +516,6 @@ fn sync_scope_surface(
     bridge: Option<Res<Phase3cBridge>>,
     state: Res<CodemodRenderFxState>,
     vfx: Option<Res<CodemodVfxState>>,
-    scope: Option<Res<nvf_play::aim_zoom::Scope>>,
     body: Option<Res<crate::player_body::PlayerBody>>,
     mounts: Query<(Entity, &ChildOf, &crate::scope_lens::LensMount)>,
     surfaces: Query<&MeshMaterial3d<NifMaterial>>,
@@ -527,9 +526,6 @@ fn sync_scope_surface(
     let wanted = (|| {
         let bridge = bridge.as_deref()?;
         let vfx = vfx.as_deref()?;
-        if scope.as_deref().is_some_and(|s| s.lens_3d) {
-            return None;
-        }
         let model = body.as_deref()?.aimed_lens_model()?;
         let (mount, _, lens) = mounts.iter().find(|(_, parent, _)| parent.parent() == model)?;
         state.mesh_rtt_bindings.iter().rev().find_map(|b| {
@@ -583,7 +579,7 @@ fn world_rtt_camera(image: Handle<Image>, order: isize, fov: f32, aspect_ratio: 
         Camera { order, ..default() },
         RenderTarget::Image(ImageRenderTarget::from(image)),
         Hdr,
-        // The main pass grades the displayed texture, as for the native lens.
+        // The main pass grades the displayed texture.
         bevy::core_pipeline::tonemapping::Tonemapping::Linear,
         DepthPrepass,
         crate::place_layers::SlotAware,
@@ -871,7 +867,7 @@ fn apply_mesh_rtt(world: &mut World, entity: Entity, image: Handle<Image>, viewm
         viewmodel: saved,
     });
     if viewmodel {
-        // Same depth range as the arms and native lens in scope_view::draw_lens.
+        // Same depth range as the arms (docs/design/first-person-depth.md).
         let handle = world.resource_mut::<Assets<NifMaterial>>().add(viewmodel_display(image));
         world.entity_mut(entity).insert((
             MeshMaterial3d(handle),

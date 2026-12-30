@@ -3,7 +3,7 @@ name = "coop-story-scene-picking-guest"
 source = "#10895 (docs/design/coop-shared-progress.md §6): in Zion's arrival a guest who is in touch but on its character picker tells no place and cannot come, so once it has told none for 30 s (AWAY_AFTER) Jed's greeting does not wait for it; it gives the host's controls back"
 note = "as coop-story-scene-down-guest, with the windowless guest telling no place from just after it is let in to the end of the run (NVF_COOP_TEST_GUEST_PICK). Not in the area coop for the same reason as that one"
 areas = ["quests"]
-paths = ["engine/nvforever/src/coop/replication.rs", "crates/fnv-game/src/coop.rs"]
+paths = ["engine/nvforever/src/coop.rs", "engine/nvforever/src/coop/replication.rs", "engine/nvf-coop/src/net.rs", "crates/fnv-game/src/coop.rs"]
 env = { NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "27959", NVF_COOP_SIGNAL = "local", NVF_COOP_TEST_GUEST = "SmokeGuest", NVF_PLAY_TEST_LOBBY = "10:admit,13:admit,16:admit", NVF_COOP_TEST_GUEST_AT = "000DA726:-68375:4800:8352", NVF_COOP_TEST_GUEST_PICK = "2:600", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "26:setstage NVDLC02MQ00 100;26.5:close" }
 args = ["--cell", "GSGeneralStore", "--play", "--no-voice", "--no-messages", "--hour", "12"]
 run_seconds = 100

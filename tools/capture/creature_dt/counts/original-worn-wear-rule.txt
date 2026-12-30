@@ -1,0 +1,28 @@
+== worn
+RUN 1.297 creaturedt worn 6.48 57.3
+JIP bIgnoreDTDRFix 0 bProjImpactDmgFix 0 bLocalizedDTDR 0
+DONE 74.468 5
+Giant Radscorpion worn: D 60, DT 25, DR 0, part not logged, 10 hits, Health [35.0], wear [8.05] | plain 8.050, jip defaults 8.750 | fits plain
+Deathclaw worn: D 125, DT 25, DR 0, part not logged, 8 hits, Health [100.0], wear [8.75] | plain 8.750, jip defaults 8.750 | fits plain, jip defaults
+Giant Radscorpion worn 60: D 60, DT 25, DR 0, part not logged, 4 hits, Health [35.0], wear [8.05] | plain 8.050, jip defaults 8.750 | fits plain
+Giant Radscorpion worn 30: D 60, DT 20, DR 0, part not logged, 4 hits, Health [40.0], wear [7.0] | plain 7.000, jip defaults 7.000 | fits plain, jip defaults
+Giant Radscorpion worn, DT set to 0: D 60, DT 0, DR 0, part not logged, 3 hits, Health [60.0], wear [0.0] | plain 0.000, jip defaults 0.000 | fits plain, jip defaults
+== wear
+RUN 1.296 creaturedt wear 6.48 57.3
+JIP bIgnoreDTDRFix 0 bProjImpactDmgFix 0 bLocalizedDTDR 0
+DONE 77.953 5
+Giant Radscorpion worn 10: D 60, DT 15, DR 0, part not logged, 2 hits, Health [45.0], wear [5.25] | plain 5.250, jip defaults 5.250 | fits plain, jip defaults
+Giant Radscorpion worn 20: D 60, DT 18, DR 0, part not logged, 2 hits, Health [42.0], wear [6.3] | plain 6.300, jip defaults 6.300 | fits plain, jip defaults
+Giant Radscorpion worn 40: D 120 critical, DT 23, DR 0, part not logged, 1 hits, Health [97.0], wear [8.05] | plain 8.050, jip defaults 8.050 | fits plain, jip defaults
+Giant Radscorpion worn 40: D 60, DT 23, DR 0, part not logged, 1 hits, Health [37.0], wear [8.05] | plain 8.050, jip defaults 8.050 | fits plain, jip defaults
+Giant Radscorpion wear by DT: D 60, DT 25, DR 0, part not logged, 4 hits, Health [35.0], wear [8.05] | plain 8.050, jip defaults 8.750 | fits plain
+Giant Radscorpion wear by DT: D 60, DT 15, DR 0, part not logged, 1 hits, Health [45.0], wear [5.25] | plain 5.250, jip defaults 5.250 | fits plain, jip defaults
+Giant Radscorpion wear by DT: D 120 critical, DT 15, DR 0, part not logged, 1 hits, Health [105.0], wear [5.25] | plain 5.250, jip defaults 5.250 | fits plain, jip defaults
+Giant Radscorpion wear by DT: D 60, DT 22, DR 0, part not logged, 2 hits, Health [38.0], wear [7.7] | plain 7.700, jip defaults 7.700 | fits plain, jip defaults
+Giant Radscorpion wear by DT: D 60, DT 24, DR 0, part not logged, 2 hits, Health [36.0], wear [8.4] | plain 8.400, jip defaults 8.400 | fits plain, jip defaults
+Giant Radscorpion wear by DT: D 60, DT 30, DR 0, part not logged, 2 hits, Health [30.0], wear [6.3] | plain 6.300, jip defaults 10.500 | fits plain
+Giant Radscorpion wear by DT: D 60, DT 40, DR 0, part not logged, 2 hits, Health [20.0], wear [2.8] | plain 2.800, jip defaults 7.000 | fits plain
+Giant Radscorpion wear by DT, DR 40: D 60, DT 25, DR 40, part not logged, 2 hits, Health [12.0], wear [8.05] | plain 8.050, jip defaults 6.930 | fits plain
+Giant Radscorpion wear by DT, DR 40: D 60, DT 5, DR 40, part not logged, 2 hits, Health [31.0], wear [10.15] | plain 10.150, jip defaults 2.730 | fits plain
+Giant Radscorpion wear by DT, DR 40: D 60, DT 15, DR 40, part not logged, 2 hits, Health [21.0], wear [11.55] | plain 11.550, jip defaults 4.830 | fits plain
+Giant Radscorpion wear by DT, DR 40: D 60, DT 40, DR 40, part not logged, 2 hits, Health [12.0], wear [2.8] | plain 2.800, jip defaults 5.880 | fits plain

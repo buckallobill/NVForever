@@ -118,8 +118,9 @@ nvfairport; goldens private). They read to eight or ten decimals, more than the 
   338.8 while Speed Mult (50), Agility (10), `fMoveRunMult` (5) and `fMoveBaseSpeed` (100)
   were changed one at a time, and while sneaking [observed: rules2]. 338.8 is
   `fMoveBaseSpeed` 77 × 4.4, and no human run clip moves at it (`fnvtool actor
-  locomotion`); where the number comes from is open [hypothesis: worked out when the actor
-  loads, so live setting changes do not reach it]. Not built.
+  locomotion`). It is the run with the weapon holstered, 77 × 4 × `fMoveNoWeaponMult` 1.1, and
+  such a change reaches it only after the next change of equipment [hypothesis for this
+  function; observed for the speed a fast travel is counted at, fast-travel.md §4].
 - **The reference walk in Doc Mitchell's house**: the one reference the game counts only
   with taken references included is `VCG01CasualHardcoreMessageREF` (0011F293), a
   persistent reference the opening quest's state in the owner's save has taken away

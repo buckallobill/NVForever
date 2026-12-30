@@ -608,6 +608,9 @@ fn a_ragdoll_set_aside_is_built_again_with_its_cuts() {
     assert!(w.set_ragdoll_aside(0x10));
     assert!(!w.has_ragdoll(0x10));
     assert_eq!(w.ragdoll_cut(0x10), vec![2], "kept while set aside");
+    // Set aside once more (a script moves it while the player is away, #10272).
+    assert!(!w.set_ragdoll_aside(0x10), "nothing in the world to set aside");
+    assert_eq!(w.ragdoll_cut(0x10), vec![2], "kept all the same");
     w.add_ragdoll(&start(0x10, &rag, &poses));
     assert_eq!(w.ragdoll_cut(0x10), vec![2], "cut again in the new build");
     for _ in 0..120 {
@@ -625,6 +628,17 @@ fn a_ragdoll_set_aside_is_built_again_with_its_cuts() {
     let whole: Vec<Iso> = rag.bodies.iter().map(|b| at([100.0, 100.0, 6.0]).compose(&b.rest())).collect();
     w.add_ragdoll(&start(0x10, &rag, &whole));
     assert!(w.ragdoll_cut(0x10).is_empty());
+    // Told what is cut, as of a corpse from a save (#10272): not while it is in the world.
+    w.keep_ragdoll_cuts(0x10, &[2]);
+    w.add_ragdoll(&start(0x10, &rag, &whole));
+    assert!(w.ragdoll_cut(0x10).is_empty(), "the one in the world knows better");
+    assert!(w.remove_ragdoll(0x10));
+    let cut = fnv_phys::ragdoll::cut_joints(&rag, &[3, 4]);
+    assert_eq!(cut, vec![2]);
+    w.keep_ragdoll_cuts(0x10, &cut);
+    w.add_ragdoll(&start(0x10, &rag, &poses));
+    assert_eq!(w.ragdoll_cut(0x10), vec![2]);
+    assert_eq!(w.cut_ragdoll(0x10, &[3, 4]), 0, "cut already");
 }
 
 /// A whole pose holds its joints' pivots together; a leg pulled away opens its hip,

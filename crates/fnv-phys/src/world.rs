@@ -464,6 +464,8 @@ pub struct PhysWorld {
     /// The moving bodies (reference, object) whose own model puts them on a layer that
     /// sets off no trap (`crate::trap_zones`).
     pub(crate) off_traps: BTreeSet<(u32, u16)>,
+    /// References whose bodies, once added, fell where they lie ([`Self::will_have_fallen`]).
+    pub(crate) fallen: BTreeSet<u32>,
     /// The keyframed bodies of each reference (a subset of `refs`), kept because they are
     /// fixed bodies like the static ones and so cannot be told apart by body type. A door's
     /// moving parts are keyframed; its static frame is not.
@@ -599,6 +601,7 @@ impl PhysWorld {
             ref_nodes: BTreeMap::new(),
             script_pins: HashSet::new(),
             off_traps: BTreeSet::new(),
+            fallen: BTreeSet::new(),
             keyframed: BTreeMap::new(),
             wind: BTreeMap::new(),
             actors: BTreeMap::new(),
@@ -898,7 +901,8 @@ impl PhysWorld {
             handles.push(body);
         }
         report.bodies = handles.len();
-        if self.zones.any() && handles.iter().any(|&b| self.w.bodies[b].is_dynamic()) {
+        let fell = self.fallen.remove(&p.form_id);
+        if self.zones.any() && !fell && handles.iter().any(|&b| self.w.bodies[b].is_dynamic()) {
             self.zones.events.arrived.insert(p.form_id);
         }
         if !handles.is_empty() {
@@ -2193,6 +2197,7 @@ impl PhysWorld {
             ref_nodes: self.ref_nodes.clone(),
             script_pins: self.script_pins.clone(),
             off_traps: self.off_traps.clone(),
+            fallen: self.fallen.clone(),
             keyframed: self.keyframed.clone(),
             wind: self.wind.clone(),
             actors: self.actors.clone(),
