@@ -18,7 +18,7 @@ use fnv_codemod::modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierK
 use fnv_codemod::owned_handles::HandleToken;
 use fnv_codemod::phase2b1::{DamageKind, PreDamageEvent};
 use fnv_codemod::phase2c1::{EffectCategory, ObjectiveState, ObjectiveTarget};
-use fnv_codemod::phase2d::SeatRole;
+use fnv_codemod::phase2d::{SeatRole, VehicleUsePrompt};
 use fnv_codemod::phase4b::VatsTarget;
 use fnv_codemod::{ConfigKey, ConfigSchema, ConfigValue, ConfigWidget};
 use fnv_sim::FormId;
@@ -34,8 +34,7 @@ use nvf_play::codemod_hooks::{
     LaunchHooks, MeleeStrikeSpecView, ObjectiveStateView, ObjectiveTargetView, OwnerScopeKey, PreDamageInput,
     PreparedShellCollisionView, RenderFxHooks, SavedCodemods, SeatRoleView, SeatSnapshotView,
     RadioSourceLineView, RadioSourceView, StemDescriptorView, VatsTargetView, VehicleHooks,
-    VehicleSeatSnapshotView,
-    WorldHooks,
+    VehicleSeatSnapshotView, VehicleUsePromptView, WorldHooks,
 };
 use nvf_play::phys::PhysState;
 use nvf_play::script::{with_world, Runtime, ScriptState};
@@ -666,6 +665,11 @@ impl VehicleHooks for Phase2dBridge {
         self.vehicles_snapshot()
             .into_iter()
             .map(|v| VehicleSeatSnapshotView {
+                use_prompt: match v.use_prompt {
+                    VehicleUsePrompt::Default => VehicleUsePromptView::Default,
+                    VehicleUsePrompt::None => VehicleUsePromptView::None,
+                    VehicleUsePrompt::Label(label) => VehicleUsePromptView::Label(label),
+                },
                 name: v.name,
                 pos: v.pos,
                 rot: v.rot,

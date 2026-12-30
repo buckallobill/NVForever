@@ -837,6 +837,14 @@ declare vehicles: {
     -- API 0.4, vehicles.control. Pass {} to clear.
     -- Weapon rays only. Scripted projectiles use ordinary collision geometry.
     set_shot_boxes: ((vehicle_key: string, boxes: { { center: Vec3, half_extents: Vec3 } }) -> (boolean?, HostError?))?,
+    -- vehicles.control. Power and pass-through writes require host authority.
+    set_pass_through: ((handle: OwnedHandle, refs: { FormId }) -> (boolean?, HostError?))?,
+    set_power_limit: (handle: OwnedHandle, limit: number) -> (boolean?, HostError?),
+    get_power_limit: (handle: OwnedHandle) -> (number?, HostError?),
+    set_model_transform: (vehicle_key: string, transform: { scale: number?, forward: ("+x" | "-x" | "+z" | "-z")? }) -> (boolean?, HostError?),
+    set_use_prompt: (handle: OwnedHandle, prompt: "default" | "none" | { label: string }) -> (boolean?, HostError?),
+    -- API 0.4 only, positive right.
+    get_steering: ((handle: OwnedHandle) -> (number?, HostError?))?,
     set_controls: (handle: OwnedHandle, controls: { throttle: number?, steer: number?, brake: number?, handbrake: boolean?, pitch: number?, roll: number?, lift: number? }) -> (boolean?, HostError?),
     apply_force: (handle: OwnedHandle, force: Vec3, local_point: Vec3?) -> (boolean?, HostError?),
     apply_torque: (handle: OwnedHandle, torque: Vec3) -> (boolean?, HostError?),
@@ -844,7 +852,8 @@ declare vehicles: {
     mount_actor: (handle: OwnedHandle, seat_index: number, actor: FormId) -> (boolean?, HostError?),
     dismount_actor: (handle: OwnedHandle, actor: FormId) -> (boolean?, HostError?),
     open_vehicle_trunk: (handle: OwnedHandle) -> (boolean?, HostError?),
-    get_vehicle_state: (handle: OwnedHandle) -> ({ pos: Vec3, rot: { x: number, y: number, z: number, w: number }, linear_vel: Vec3, angular_vel: Vec3, speed_kmh: number, rpm: number, altitude: number, submerged: number, wheels: { { grounded: boolean, slip: number, travel: number, contact_pos: Vec3, spin_rad: number } } }?, HostError?),
+    -- Pass true to include the vehicle and wheel surfaces.
+    get_vehicle_state: (handle: OwnedHandle, surfaces: boolean?) -> ({ pos: Vec3, rot: { x: number, y: number, z: number, w: number }, linear_vel: Vec3, angular_vel: Vec3, speed_kmh: number, rpm: number, altitude: number, submerged: number, surface: string?, wheels: { { grounded: boolean, surface: string?, slip: number, travel: number, contact_pos: Vec3, spin_rad: number } } }?, HostError?),
     ai_drive_to: (handle: OwnedHandle, spec: {
         waypoints: { Vec3 },
         max_speed: number?,

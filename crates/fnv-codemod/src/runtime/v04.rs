@@ -27,7 +27,7 @@ pub(super) use wit_v04::nvforever::api0_4_0::{
     anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats, content_v04,
     dialogue_v04, events_v04, external_bridge, forms_v04, motion_debug, motion_kernels,
     motion_types, movement_control, physical_rig, pose_control, procedural_gfx, radio_audio,
-    vehicle_shot_boxes, vfx_render_v04, world_builder_v04, world_destruct,
+    vehicle_motion, vehicle_shot_boxes, vfx_render_v04, world_builder_v04, world_destruct,
 };
 pub(super) use wit_v04::nvforever::api0_4_0::{actor_control_v04, coop_revive_v04, lang_v04, screen_v04, second_action_v04, split_premades_v04, world_read_v04};
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
@@ -1428,6 +1428,22 @@ impl vehicle_shot_boxes::Host for Data {
             crate::phase2d::Phase2dCommand::SetShotBoxes { vehicle_key, boxes },
         );
         Ok(())
+    }
+}
+
+impl vehicle_motion::Host for Data {
+    fn get_steering(
+        &mut self,
+        handle: super::v02::modifier_types::OwnedHandle,
+    ) -> Result<f32, types::Error> {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle(handle, HandleKind::Vehicle)?;
+        let state = self.scope.state();
+        let host = state
+            .phase2d()
+            .ok_or_else(|| invalid_arg("vehicle host unavailable"))?;
+        host.steering(&self.scope.owner, token)
+            .map_err(super::v02::p2b_host_err)
     }
 }
 

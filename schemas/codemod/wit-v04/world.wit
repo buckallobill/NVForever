@@ -1303,6 +1303,13 @@ interface vehicle-shot-boxes {
     set-shot-boxes: func(vehicle-key: string, boxes: list<shot-box>) -> result<_, error>;
 }
 
+interface vehicle-motion {
+    use nvforever:api/types@0.1.0.{error};
+    use nvforever:api/modifier-types@0.2.0.{owned-handle};
+    /// Local steering input, positive right, zero unless the local player drives without an AI override.
+    get-steering: func(handle: owned-handle) -> result<f32, error>;
+}
+
 // Host link surface. Optional exports are resolved separately.
 world code-mod-host-v04 {
     include nvforever:api/code-mod-host-v031@0.3.1;
@@ -1316,6 +1323,7 @@ world code-mod-host-v04 {
     import motion-debug;
     import radio-audio;
     import vehicle-shot-boxes;
+    import vehicle-motion;
     import combat-vats;
     import camera-cinematic;
     import world-destruct;
@@ -1349,6 +1357,7 @@ world code-mod-v04 {
     import motion-debug;
     import radio-audio;
     import vehicle-shot-boxes;
+    import vehicle-motion;
     import combat-vats;
     import camera-cinematic;
     import world-destruct;

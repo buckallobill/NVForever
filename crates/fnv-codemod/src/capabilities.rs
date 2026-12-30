@@ -166,7 +166,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v02(
         "vehicles.control",
         "Spawn and drive vehicles",
-        &["vehicles", "vehicle-shot-boxes"],
+        &["vehicles", "vehicle-shot-boxes", "vehicle-motion"],
     ),
     v03(
         "net.sync",
@@ -431,6 +431,7 @@ const V04_GATED: &[&str] = &[
     "motion-debug",
     "radio-audio",
     "vehicle-shot-boxes",
+    "vehicle-motion",
     "combat-vats",
     "camera-cinematic",
     "world-destruct",
@@ -630,6 +631,7 @@ pub(crate) fn import_any_permissions(
         "motion-debug" => &["debug.draw"],
         "radio-audio" => &["audio.radio"],
         "vehicle-shot-boxes" => &["vehicles.control"],
+        "vehicle-motion" => &["vehicles.control"],
         "combat-vats" => &["combat.vats"],
         "camera-cinematic" => &["camera.cinematic"],
         "world-destruct" => &["world.destruct"],

@@ -1019,6 +1019,24 @@ impl Phase2cBridge {
         (sets, clears)
     }
 
+    /// Apply the known exclusions now. Keep the request until the next world sync
+    /// gives newly spawned references their live IDs (or retires failed spawns).
+    pub(crate) fn take_vehicle_exclusions(&self, request: &mut Option<Vec<u32>>) -> Option<Vec<u32>> {
+        let refs = request.as_ref()?;
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let live: Vec<_> = refs
+            .iter()
+            .filter_map(|&id| match st.spawned_refs.get(&id) {
+                Some(rec) => rec.world_ref_id,
+                None => Some(id),
+            })
+            .collect();
+        if live.len() == refs.len() {
+            *request = None;
+        }
+        Some(live)
+    }
+
     /// Translate a bridge-allocated ref ID (`0xFF80_0000..`) to its live `World::place` ref ID.
     pub fn resolve_world_ref(&self, ref_id: u32) -> u32 {
         self.state

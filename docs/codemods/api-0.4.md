@@ -22,6 +22,19 @@ Use game units from the vehicle origin, with X right, Y forward and Z up.
 Center components must be within ±1000. Half extents must be positive and
 at most 1000. Wasm exposes `vehicle-shot-boxes.set-shot-boxes`.
 
+## Steering a model part
+
+With `vehicles.control`, read the local driver's signed steering input through
+`vehicle-motion.get-steering`. It ranges from −1 to 1, positive to the right,
+and returns zero unless the local player drives without an AI override.
+
+```luau
+local turn = assert(vehicles.get_steering(cart))
+local half = -turn * 0.5
+assert(vehicles.set_part_transform(cart, "wheel", {x=0,y=0,z=0},
+    {x=0,y=math.sin(half),z=0,w=math.cos(half)}, {x=1,y=1,z=1}))
+```
+
 Code Mods `0.4` (`api = "0.4"`) is a superset of API `0.3.1` (including `0.1`,
 `0.2`, `0.3`, and `0.3.1` interfaces) that adds the character motion tier
 (WebAssembly-only, see

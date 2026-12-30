@@ -3365,8 +3365,98 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
         })?,
     )?;
     lib.set(
+        "set_model_transform",
+        lua.create_function(|lua, (key, t): (LuaString, Table)| {
+            let model_forward = match opt_str(&t, "forward")?.as_deref() {
+                None => None,
+                Some("+x") => Some(vehicles::ModelForward::PosX),
+                Some("-x") => Some(vehicles::ModelForward::NegX),
+                Some("+z") => Some(vehicles::ModelForward::PosZ),
+                Some("-z") => Some(vehicles::ModelForward::NegZ),
+                Some(other) => {
+                    return Err(Error::runtime(format!(
+                        "forward must be \"+x\", \"-x\", \"+z\" or \"-z\", got \"{other}\""
+                    )))
+                }
+            };
+            let transform = vehicles::ModelTransform {
+                model_scale: opt_f32(&t, "scale")?,
+                model_forward,
+            };
+            match vehicles::set_model_transform(&text(&key)?, transform) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    lib.set(
+        "set_use_prompt",
+        lua.create_function(|lua, (hval, p): (Value, Value)| {
+            let prompt = match &p {
+                Value::String(s) => match text(s)?.as_str() {
+                    "default" => vehicles::UsePrompt::Default,
+                    "none" => vehicles::UsePrompt::None,
+                    other => {
+                        return Err(Error::runtime(format!(
+                            "prompt must be \"default\", \"none\" or {{ label = text }}, got \"{other}\""
+                        )))
+                    }
+                },
+                Value::Table(t) => vehicles::UsePrompt::Label(req_str(t, "label")?),
+                _ => return Err(Error::runtime("prompt must be \"default\", \"none\" or { label = text }")),
+            };
+            match vehicles::set_use_prompt(handle(&hval)?, &prompt) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    lib.set(
+        "set_pass_through",
+        lua.create_function(|lua, (v, refs): (Value, Table)| {
+            let refs = refs
+                .sequence_values::<u32>()
+                .take(65)
+                .collect::<Result<Vec<_>>>()?;
+            match vehicles::set_pass_through(handle(&v)?, &refs) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    lib.set(
+        "set_power_limit",
+        lua.create_function(|lua, (v, limit): (Value, f32)| {
+            match vehicles::set_power_limit(handle(&v)?, limit) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    lib.set(
+        "get_power_limit",
+        lua.create_function(
+            |lua, v: Value| match vehicles::get_power_limit(handle(&v)?) {
+                Ok(limit) => Ok(MultiValue::from_iter([Value::Number(limit as f64)])),
+                Err(e) => multi_err(lua, e),
+            },
+        )?,
+    )?;
+    if crate::is_v04() {
+        use nvforever_codemod::v04::vehicle_motion;
+        lib.set(
+            "get_steering",
+            lua.create_function(
+                |lua, v: Value| match vehicle_motion::get_steering(handle(&v)?) {
+                    Ok(steer) => Ok(MultiValue::from_iter([Value::Number(f64::from(steer))])),
+                    Err(e) => multi_err(lua, e),
+                },
+            )?,
+        )?;
+    }
+    lib.set(
         "get_vehicle_state",
-        lua.create_function(|lua, hval: Value| {
+        lua.create_function(|lua, (hval, surfaces): (Value, Option<bool>)| {
             let h = handle(&hval)?;
             match vehicles::get_vehicle_state(h) {
                 Ok(st) => {
@@ -3379,11 +3469,24 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                     out.set("rpm", st.rpm)?;
                     out.set("altitude", st.altitude)?;
                     out.set("submerged", st.submerged)?;
+                    let wheel_surfaces = if surfaces.unwrap_or(false) {
+                        let (surface, wheels) = match vehicles::get_vehicle_surfaces(h) {
+                            Ok(pair) => pair,
+                            Err(e) => return multi_err(lua, e),
+                        };
+                        out.set("surface", surface)?;
+                        Some(wheels)
+                    } else {
+                        None
+                    };
                     let wt = lua.create_table()?;
                     for (idx, w) in st.wheels.into_iter().enumerate() {
                         let row = lua.create_table()?;
                         row.set("grounded", w.grounded)?;
                         row.set("slip", w.slip)?;
+                        if let Some(surface) = wheel_surfaces.as_ref().and_then(|s| s.get(idx)) {
+                            row.set("surface", surface.as_str())?;
+                        }
                         row.set("travel", w.travel)?;
                         row.set("contact_pos", vec3_table(lua, w.contact_pos)?)?;
                         row.set("spin_rad", w.spin_rad)?;
